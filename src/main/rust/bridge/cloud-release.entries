@@ -17,6 +17,7 @@ META-INF/services/io.grpc.NameResolverProvider
 META-INF/services/io.grpc.ServerProvider
 META-INF/services/io.grpc.xds.XdsCredentialsProvider
 META-INF/services/java.nio.file.spi.FileSystemProvider
+META-INF/services/org.slf4j.spi.SLF4JServiceProvider
 META-INF/services/org.threeten.bp.zone.ZoneRulesProvider
 META-INF/services/reactor.blockhound.integration.BlockHoundIntegration
 android/annotation/SuppressLint.class
@@ -16700,6 +16701,19 @@ org/apache/http/util/NetUtils.class
 org/apache/http/util/TextUtils.class
 org/apache/http/util/VersionInfo.class
 org/apache/http/version.properties
+org/apache/logging/slf4j/Log4jEventBuilder.class
+org/apache/logging/slf4j/Log4jLogger.class
+org/apache/logging/slf4j/Log4jLoggerFactory.class
+org/apache/logging/slf4j/Log4jMDCAdapter$1.class
+org/apache/logging/slf4j/Log4jMDCAdapter$ThreadLocalMapOfStacks.class
+org/apache/logging/slf4j/Log4jMDCAdapter.class
+org/apache/logging/slf4j/Log4jMarker.class
+org/apache/logging/slf4j/Log4jMarkerFactory.class
+org/apache/logging/slf4j/SLF4JLoggingException.class
+org/apache/logging/slf4j/SLF4JServiceProvider.class
+org/apache/logging/slf4j/message/ThrowableConsumingMessageFactory.class
+org/apache/logging/slf4j/message/package-info.class
+org/apache/logging/slf4j/package-info.class
 org/broadinstitute/hellbender/relocated/com/google/common/annotations/Beta.class
 org/broadinstitute/hellbender/relocated/com/google/common/annotations/GwtCompatible.class
 org/broadinstitute/hellbender/relocated/com/google/common/annotations/GwtIncompatible.class

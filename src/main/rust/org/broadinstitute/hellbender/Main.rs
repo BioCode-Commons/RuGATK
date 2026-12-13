@@ -161,3 +161,21 @@ pub(crate) fn unknownCommandInEmptyPackage(
         format!("'{name}' is not a valid command.\n"),
     ))
 }
+
+/// Finish the top-level native executable after all command calls have returned.
+/// Embedding callers retain the runtime across invocations.
+///
+/// # Safety
+/// The calling executable must own process termination, with no live or future
+/// attachments or callbacks to the shared read JVM.
+#[doc(hidden)]
+pub unsafe fn finish_cli(status: ExitCode) -> ExitCode {
+    #[cfg(feature = "htsjdk-jni")]
+    if let Err(error) = unsafe { crate::read_runtime::shutdown_cli_vm() } {
+        eprintln!("{}", error.1);
+        if status == ExitCode::SUCCESS {
+            return ExitCode::from(error.0);
+        }
+    }
+    status
+}

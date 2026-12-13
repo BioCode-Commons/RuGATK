@@ -5,5 +5,7 @@ fn main() -> ExitCode {
     let Some((tool, args)) = args.split_first() else {
         return ExitCode::FAILURE;
     };
-    gatk_rs::run_read_cli(tool, args)
+    let status = gatk_rs::run_read_cli(tool, args);
+    // The fallback worker owns its VM and has returned from its only command.
+    unsafe { gatk_rs::main_program::finish_cli(status) }
 }

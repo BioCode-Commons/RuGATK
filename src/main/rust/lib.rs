@@ -394,3 +394,9 @@ mod utils;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "bridge/java_stack_trace.rs"]
 mod java_stack_trace;
+
+#[path = "org/broadinstitute/hellbender/utils/Nucleotide.rs"]
+pub mod nucleotide;
+
+#[path = "org/broadinstitute/hellbender/tools/copynumber/formats/records/AllelicCount.rs"]
+pub mod allelic_count;

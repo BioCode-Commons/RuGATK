@@ -276,10 +276,7 @@ pub(crate) fn open_vcf(
     } else {
         "false"
     };
-    let mut stream = htsjdk_io::open_stream(
-        "org.biocodecommons.rugatk.io.VariantInput",
-        &[OsStr::new(path), OsStr::new(index)],
-    )?;
+    let mut stream = htsjdk_io::open_variant_stream(&[OsStr::new(path), OsStr::new(index)])?;
     let mut signature = String::new();
     stream
         .read_line(&mut signature)

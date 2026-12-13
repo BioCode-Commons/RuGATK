@@ -113,6 +113,17 @@ pub(crate) fn open_stream(class: &str, args: &[&OsStr]) -> Result<JavaStream, St
     pipe_output(java_command(class)?.args(args))
 }
 
+pub(crate) fn open_variant_stream(args: &[&OsStr]) -> Result<JavaStream, String> {
+    check_io_mode()?;
+    let worker = match env::var_os("RUGATK_VARIANT_INPUT_BIN") {
+        Some(path) => PathBuf::from(path),
+        None => env::current_exe()
+            .map_err(|e| format!("Cannot locate the Rust variant reader: {e}"))?
+            .with_file_name(format!("gatk-variant-input{}", env::consts::EXE_SUFFIX)),
+    };
+    pipe_output(Command::new(worker).arg("records").args(args))
+}
+
 fn pipe_output(command: &mut Command) -> Result<JavaStream, String> {
     let mut child = command
         .stdout(Stdio::piped())

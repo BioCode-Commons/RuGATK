@@ -1,6 +1,5 @@
 //! Sample names from read group metadata, following tools/GetSampleName.java.
 
-use noodles_sam::header::record::value::map::read_group::tag::SAMPLE;
 use std::{collections::HashSet, fmt::Write, fs};
 
 fn encode_name(name: &str) -> String {
@@ -34,8 +33,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let (header, output) = crate::read_walker::header_and_output(&common)?;
     let mut seen = HashSet::new();
     let mut names = Vec::new();
-    for group in header.read_groups().values() {
-        let name = group.other_fields().get(&SAMPLE).map(|s| s.as_slice());
+    for (_, group) in &header.groups {
+        let name = group.get(b"SM").map(|s| s.as_slice());
         if seen.insert(name) {
             let name = match name {
                 Some(bytes) => std::str::from_utf8(bytes).map_err(|err| err.to_string())?,

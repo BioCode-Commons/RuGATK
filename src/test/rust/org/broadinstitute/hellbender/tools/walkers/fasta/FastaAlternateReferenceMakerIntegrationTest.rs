@@ -37,5 +37,37 @@ fn compare_hg001_reference_substitutions() {
         options.extend(extra);
         support::compare(&dir, "FastaAlternateReferenceMaker", &options, label);
     }
+    // Select an observed simple deletion from the supplied GIAB excerpt.
+    // Start within its REF span, then select its anchor with a disjoint interval.
+    if vcf.extension().and_then(|s| s.to_str()) == Some("vcf") {
+        let text = fs::read_to_string(&vcf).unwrap();
+        let deletion = text
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .find_map(|line| {
+                let c: Vec<_> = line.split('\t').collect();
+                if c[0] != "20" || c[3].len() <= 1 || c[4].len() != 1 || !c[3].starts_with(c[4]) {
+                    return None;
+                }
+                Some((c[1].parse::<i32>().unwrap(), c[3].len() as i32))
+            })
+            .expect("HG001 validation interval must contain a measured simple deletion");
+        let (pos, len) = deletion;
+        let inside = format!("20:{}-{}", pos + 1, pos + len);
+        let anchor = format!("20:{pos}");
+        let later = format!("20:{}-{}", pos + len + 10, pos + len + 10 + len);
+        support::compare(
+            &dir,
+            "FastaAlternateReferenceMaker",
+            &["-V", path, "-L", &inside],
+            "starts-in-deletion",
+        );
+        support::compare(
+            &dir,
+            "FastaAlternateReferenceMaker",
+            &["-V", path, "-L", &anchor, "-L", &later],
+            "ends-at-deletion-anchor",
+        );
+    }
     fs::remove_dir_all(dir).unwrap();
 }

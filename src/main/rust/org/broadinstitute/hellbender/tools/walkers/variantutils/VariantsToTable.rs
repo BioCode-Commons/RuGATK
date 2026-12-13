@@ -1,23 +1,29 @@
 //! Port of org.broadinstitute.hellbender.tools.walkers.variantutils.VariantsToTable.
+use crate::io_utils::write_outputs;
 use crate::variant_walker::{open_input, symbolic, Header, Options, Record, SITE_COLUMNS};
 use std::collections::{BTreeSet, HashSet};
 use std::{
-    fs::File,
-    io::{self, BufRead, BufWriter, Write},
+    io::{self, BufRead, Write},
+    path::{Path, PathBuf},
 };
-fn java_double(value: f64) -> String {
+fn java_double(value: f64) -> Result<String, String> {
+    // JDK 17's FloatingDecimal may emit a longer mantissa than a shortest-roundtrip
+    // conversion for very large integral doubles and subnormals.
+    if value.is_subnormal() || (value.is_finite() && value.abs() > 9_007_199_254_740_992.0) {
+        return Err("JDK 17 rendering of extreme QUAL values is unsupported".into());
+    }
     if value.is_infinite() {
-        return if value.is_sign_negative() {
+        return Ok(if value.is_sign_negative() {
             "-Infinity"
         } else {
             "Infinity"
         }
-        .into();
+        .into());
     }
     if value.is_nan() {
-        return "NaN".into();
+        return Ok("NaN".into());
     }
-    if value != 0.0 && !(0.001..1e7).contains(&value.abs()) {
+    Ok(if value != 0.0 && !(0.001..1e7).contains(&value.abs()) {
         let s = format!("{value:e}");
         let (m, e) = s.split_once('e').unwrap();
         format!("{m}{}E{e}", if m.contains('.') { "" } else { ".0" })
@@ -28,7 +34,7 @@ fn java_double(value: f64) -> String {
         } else {
             format!("{s}.0")
         }
-    }
+    })
 }
 
 fn missing(key: &str, strict: bool) -> Result<String, String> {
@@ -65,9 +71,11 @@ fn site_value(
             None if rec.alts.is_empty() => ".".into(),
             None => rec.alts.join(","),
         },
-        "QUAL" => java_double(rec.qual),
+        "QUAL" if rec.htsjdk => rec.columns[5].into(),
+        "QUAL" => java_double(rec.qual)?,
         "FILTER" => match rec.columns[6] {
             "." | "PASS" => "PASS".into(),
+            filters if rec.htsjdk => filters.replace(';', ","),
             filters => java_filter_order(filters),
         },
         "TYPE" => rec.variant_type().into(),
@@ -162,7 +170,34 @@ fn genotype_value(
     alt: Option<usize>,
     strict: bool,
 ) -> Result<String, String> {
-    let Some(raw) = rec.format_value(sample, key) else {
+    let raw_value = rec.format_value(sample, key);
+    if key == "PL" && raw_value.is_none_or(|v| v == ".") {
+        if let Some(gl) = rec.format_value(sample, "GL") {
+            let values: Vec<_> = gl.split(',').collect();
+            if values.iter().all(|v| *v == ".") {
+                return missing(key, strict);
+            }
+            let likelihoods: Vec<f64> = values
+                .iter()
+                .map(|v| v.parse::<f64>())
+                .collect::<Result<_, _>>()
+                .map_err(|_| "invalid or partly missing GL")?;
+            if likelihoods.iter().any(|v| !v.is_finite()) {
+                return Err("non-finite genotype log likelihoods are unsupported".into());
+            }
+            let best = likelihoods
+                .iter()
+                .copied()
+                .fold(f64::NEG_INFINITY, f64::max);
+            let pls = likelihoods
+                .iter()
+                .map(|v| ((-10.0 * (v - best)).min(i32::MAX as f64).round() as i32).to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            return Ok(split_value(&pls, alt, rec.alts.len()));
+        }
+    }
+    let Some(raw) = raw_value else {
         return missing(key, strict);
     };
     if key == "GT" {
@@ -305,7 +340,14 @@ fn project<R: BufRead, W: Write>(
 pub fn run(args: &[String]) -> Result<(), String> {
     let opts = Options::parse(args, true)?;
     let (reader, header) = open_input(&opts)?;
-    let path = opts.output.as_deref().unwrap();
-    let file = File::create(path).map_err(|e| format!("{path}: {e}"))?;
-    project(reader, &header, opts, BufWriter::new(file))
+    let path = opts.output.clone().unwrap();
+    let input = opts.input.as_deref().unwrap();
+    let sources = [
+        PathBuf::from(input),
+        format!("{input}.idx").into(),
+        format!("{input}.tbi").into(),
+    ];
+    write_outputs(&[Path::new(&path)], &sources, |out| {
+        project(reader, &header, opts, &mut out[0])
+    })
 }

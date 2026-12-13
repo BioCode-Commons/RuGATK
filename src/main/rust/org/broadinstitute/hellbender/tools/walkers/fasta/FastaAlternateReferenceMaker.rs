@@ -1,17 +1,14 @@
 //! Simple indel, SNP, SNP mask and sample-IUPAC rules of FastaAlternateReferenceMaker.
 use crate::{
-    fasta_reference_maker::{generate, Args},
-    variant_walker::{open_vcf, read_header, symbolic, Interval, Record},
+    fasta_reference_maker::{generate, Args, Dictionary},
+    variant_walker::{open_vcf, symbolic, Interval, Record},
 };
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    io::BufRead,
-    path::Path,
-};
+use std::{collections::BTreeMap, io::BufRead, path::Path};
 
 enum Change {
     Deletion(usize),
     Replace(Vec<u8>),
+    Invalid(String),
 }
 
 fn iupac(a: u8, b: u8) -> u8 {
@@ -51,6 +48,7 @@ fn sample_base(record: &Record<'_>, sample: usize) -> Result<Vec<u8>, String> {
         };
         return Ok(concrete.as_bytes().into());
     }
+    // GATK returns the first allele for mixed and non-heterozygous genotypes.
     if alleles.contains(&".") || !alleles.iter().any(|a| *a != first) {
         return Ok(first.as_bytes().into());
     }
@@ -64,16 +62,15 @@ fn change(record: &Record<'_>, sample: Option<usize>) -> Result<Option<Change>, 
     }
     let kind = record.variant_type();
     if kind == "SNP" {
+        let alternate = record
+            .alts
+            .iter()
+            .find(|a| a.as_str() != "*" && !symbolic(a))
+            .ok_or("missing concrete ALT allele")?;
         let bases = if let Some(sample) = sample {
             sample_base(record, sample)?
         } else {
-            record
-                .alts
-                .iter()
-                .find(|a| a.as_str() != "*" && !symbolic(a))
-                .ok_or("missing concrete ALT allele")?
-                .as_bytes()
-                .to_vec()
+            alternate.as_bytes().to_vec()
         };
         return Ok(Some(Change::Replace(bases)));
     }
@@ -96,6 +93,7 @@ fn visit_calls<F>(
     path: &str,
     sample: Option<&str>,
     intervals: &[Interval],
+    index: &Dictionary,
     mut visit: F,
 ) -> Result<(), String>
 where
@@ -107,8 +105,23 @@ where
     {
         return Err(format!("indexed VCF is required for {path}"));
     }
-    let mut reader = open_vcf(path)?;
-    let header = read_header(&mut *reader)?;
+    let (reader, header) = open_vcf(path, true)?;
+    if !header.lengths.is_empty() {
+        let mut shared = false;
+        for (contig, ref_length) in index {
+            if let Some(&length) = header.lengths.get(contig) {
+                if length > 0 && length != *ref_length {
+                    return Err(format!(
+                        "VCF and reference disagree on the length of {contig}"
+                    ));
+                }
+                shared = true;
+            }
+        }
+        if !shared {
+            return Err("VCF and reference dictionaries share no contigs".into());
+        }
+    }
     let sample = sample
         .map(|name| {
             header
@@ -123,7 +136,7 @@ where
         let record = Record::parse(&line, &header)?;
         if intervals
             .iter()
-            .any(|i| i.contig == record.columns[0] && i.start <= record.pos && record.pos <= i.end)
+            .any(|i| i.contig == record.columns[0] && i.start <= record.end && record.pos <= i.end)
         {
             visit(&record, sample)?;
         }
@@ -133,33 +146,52 @@ where
 
 pub fn run(args: &[String]) -> Result<(), String> {
     let opts = Args::parse(args, true)?;
-    generate(&opts, |intervals| {
+    generate(&opts, |intervals, index| {
         let mut changes: BTreeMap<String, BTreeMap<i32, Change>> = BTreeMap::new();
         visit_calls(
             opts.variants.as_deref().unwrap(),
             opts.sample.as_deref(),
             intervals,
+            index,
             |rec, sample| {
                 let sites = changes.entry(rec.columns[0].into()).or_default();
                 if let std::collections::btree_map::Entry::Vacant(entry) = sites.entry(rec.pos) {
-                    if let Some(action) = change(rec, sample)? {
-                        entry.insert(action);
+                    // Apply errors only if traversal reaches this SNP. A deletion or priority mask
+                    // can suppress the site before GATK asks for the genotype.
+                    match change(rec, sample) {
+                        Ok(Some(action)) => {
+                            entry.insert(action);
+                        }
+                        Err(error) => {
+                            entry.insert(Change::Invalid(error));
+                        }
+                        Ok(None) => {}
                     }
                 }
                 Ok(())
             },
         )?;
-        let mut masks: BTreeMap<String, BTreeSet<i32>> = BTreeMap::new();
+        let mut masks: BTreeMap<String, BTreeMap<i32, i32>> = BTreeMap::new();
         if let Some(mask) = opts.mask.as_deref() {
-            visit_calls(mask, None, intervals, |rec, _| {
+            visit_calls(mask, None, intervals, index, |rec, _| {
                 if rec.variant_type() == "SNP" {
                     masks
                         .entry(rec.columns[0].into())
                         .or_default()
-                        .insert(rec.pos);
+                        .entry(rec.pos)
+                        .and_modify(|end| *end = (*end).max(rec.end))
+                        .or_insert(rec.end);
                 }
                 Ok(())
             })?;
+        }
+        // Prefix maxima allow SNP annotations with INFO/END to mask every overlapping locus.
+        for sites in masks.values_mut() {
+            let mut farthest = 0;
+            for end in sites.values_mut() {
+                farthest = farthest.max(*end);
+                *end = farthest;
+            }
         }
         let mut deletion_remaining = 0;
         let priority = opts.mask_priority;
@@ -172,7 +204,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     deletion_remaining -= 1;
                     continue;
                 }
-                let masked = mask.is_some_and(|set| set.contains(&pos));
+                let masked = mask
+                    .and_then(|sites| sites.range(..=pos).next_back())
+                    .is_some_and(|(_, end)| pos <= *end);
                 if masked && priority {
                     result.push(b'N');
                     continue;
@@ -183,6 +217,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
                         result.push(base);
                     }
                     Some(Change::Replace(alleles)) => result.extend(alleles),
+                    Some(Change::Invalid(error)) => {
+                        return Err(format!("{}:{pos}: {error}", iv.contig))
+                    }
                     None if masked => result.push(b'N'),
                     None => result.push(base),
                 }

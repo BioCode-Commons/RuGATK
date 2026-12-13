@@ -10,6 +10,10 @@ mod model;
 #[path = "../QualityUtils.rs"]
 mod quality_utils;
 
+pub use math_utils::{ElementaryMath, Log10Math, NativeMath};
+#[cfg(feature = "jdk-math")]
+#[path = "JdkMath.rs"]
+pub mod jdk_math;
 use model::{qual_to_trans_probs_log10, Transitions};
 use quality_utils::{qual_to_error_prob_log10, qual_to_prob_log10};
 
@@ -43,7 +47,9 @@ const IMPOSSIBLE: Cell = Cell {
     deleted: f64::NEG_INFINITY,
 };
 
-/// Returns log10 P(read | haplotype) using GATK's scalar three-state model.
+/// Returns log10 P(read | haplotype) using native floating-point operations.
+/// For the verified JDK configuration, use `log10_likelihood_with_math` with
+/// a `Log10Math` wrapping `jdk_math::JdkMath` (Cargo feature `jdk-math`).
 ///
 /// Set `tristate_correction` to true for the GATK default mismatch emission.
 /// Each quality slice must have the length of `read`. Gap qualities span 0–127.
@@ -58,6 +64,20 @@ pub fn log10_likelihood(
     mode: Log10Mode,
     tristate_correction: bool,
 ) -> Result<f64, &'static str> {
+    static NATIVE: Log10Math<NativeMath> = Log10Math::new(NativeMath);
+    log10_likelihood_with_math(haplotype, read, quality, mode, tristate_correction, &NATIVE)
+}
+
+/// Scores one read using an explicit elementary-math backend and its cache.
+pub fn log10_likelihood_with_math(
+    haplotype: &[u8],
+    read: &[u8],
+    quality: Qualities<'_>,
+    mode: Log10Mode,
+    tristate_correction: bool,
+    math: &Log10Math<impl ElementaryMath>,
+) -> Result<f64, &'static str> {
+    math.ops.check()?;
     if haplotype.is_empty() {
         return Err("haplotype must contain at least one base");
     }
@@ -72,7 +92,7 @@ pub fn log10_likelihood(
         }
     }
 
-    let initial = (1.0 / haplotype.len() as f64).log10();
+    let initial = math.ops.log10(1.0 / haplotype.len() as f64);
     let mut row = vec![
         Cell {
             deleted: initial,
@@ -81,7 +101,7 @@ pub fn log10_likelihood(
         haplotype.len() + 1
     ];
     let mismatch_correction = if tristate_correction {
-        3f64.log10()
+        math.ops.log10(3.0)
     } else {
         0.0
     };
@@ -98,9 +118,9 @@ pub fn log10_likelihood(
             gap_extend,
             gap_close,
             stay_matched,
-        } = qual_to_trans_probs_log10(ins, del, gcp)?;
+        } = qual_to_trans_probs_log10(ins, del, gcp, math)?;
         let base_q = quality.base[i];
-        let match_emission = qual_to_prob_log10(base_q);
+        let match_emission = qual_to_prob_log10(base_q, &math.ops);
         let mismatch_emission = qual_to_error_prob_log10(base_q) - mismatch_correction;
 
         // The row holds the preceding read position to the right of column j
@@ -121,13 +141,22 @@ pub fn log10_likelihood(
             };
             row[j] = Cell {
                 matched: emission
-                    + mode.sum(&[
-                        diagonal.matched + stay_matched,
-                        diagonal.inserted + gap_close,
-                        diagonal.deleted + gap_close,
-                    ]),
-                inserted: mode.sum(&[above.matched + insertion_open, above.inserted + gap_extend]),
-                deleted: mode.sum(&[left.matched + deletion_open, left.deleted + gap_extend]),
+                    + math.sum(
+                        mode,
+                        &[
+                            diagonal.matched + stay_matched,
+                            diagonal.inserted + gap_close,
+                            diagonal.deleted + gap_close,
+                        ],
+                    ),
+                inserted: math.sum(
+                    mode,
+                    &[above.matched + insertion_open, above.inserted + gap_extend],
+                ),
+                deleted: math.sum(
+                    mode,
+                    &[left.matched + deletion_open, left.deleted + gap_extend],
+                ),
             };
             diagonal = above;
         }
@@ -135,11 +164,11 @@ pub fn log10_likelihood(
 
     // Free haplotype suffix: sum over all final match and insertion states.
     let first = row[1];
-    let result = row[2..]
-        .iter()
-        .fold(mode.sum(&[first.matched, first.inserted]), |total, cell| {
-            mode.sum(&[total, cell.matched, cell.inserted])
-        });
+    let result = row[2..].iter().fold(
+        math.sum(mode, &[first.matched, first.inserted]),
+        |total, cell| math.sum(mode, &[total, cell.matched, cell.inserted]),
+    );
+    math.ops.check()?;
     if result <= 0.0 {
         Ok(result)
     } else {

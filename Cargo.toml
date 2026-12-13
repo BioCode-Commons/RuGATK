@@ -13,8 +13,13 @@ path = "src/main/rust/lib.rs"
 name = "gatk-rs"
 path = "src/main/rust/org/broadinstitute/hellbender/Main.rs"
 
+[features]
+jdk-math = ["dep:jni"]
+
 [dependencies]
+jni = { version = "=0.21.1", optional = true, features = ["invocation"] }
 flate2 = "1"
+sha2 = "0.10"
 md-5 = "0.10"
 noodles-util = { version = "0.73.0", features = ["alignment"] }
 noodles-sam = "0.81.0"
@@ -44,7 +49,7 @@ path = "src/test/rust/org/broadinstitute/hellbender/tools/FlagStatIntegrationTes
 name = "get_sample_name"
 path = "src/test/rust/org/broadinstitute/hellbender/tools/GetSampleNameIntegrationTest.rs"
 
-[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+[target.'cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(target_os = "linux", target_arch = "x86_64")))'.dependencies]
 libm = "=0.2.8"
 
 [[test]]
@@ -54,3 +59,7 @@ path = "src/test/rust/org/broadinstitute/hellbender/tools/walkers/fasta/FastaRef
 [[test]]
 name = "fasta_alternate_reference_maker"
 path = "src/test/rust/org/broadinstitute/hellbender/tools/walkers/fasta/FastaAlternateReferenceMakerIntegrationTest.rs"
+
+[[test]]
+name = "genotype_allele_counts"
+path = "src/test/rust/org/broadinstitute/hellbender/tools/walkers/genotyper/GenotypeAlleleCountsUnitTest.rs"

@@ -1,6 +1,8 @@
 //! Shared local VCF input and argument handling for native variant walkers.
+use crate::htsjdk_io;
 use flate2::read::MultiGzDecoder;
 use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 pub(crate) const SITE_COLUMNS: [&str; 8] = [
@@ -111,6 +113,9 @@ pub(crate) struct Interval {
 impl Interval {
     pub(crate) fn parse(spec: &str, lengths: &BTreeMap<String, i32>) -> Result<Self, String> {
         if let Some(length) = lengths.get(spec) {
+            if *length == 0 {
+                return Err(format!("unknown length for interval {spec}"));
+            }
             return Ok(Self {
                 contig: spec.to_string(),
                 start: 1,
@@ -148,7 +153,8 @@ impl Interval {
 }
 
 pub(crate) struct Header {
-    lengths: BTreeMap<String, i32>,
+    htsjdk: bool,
+    pub(crate) lengths: BTreeMap<String, i32>,
     intervals: Vec<Interval>,
     pub(crate) info: Vec<(String, bool)>,
     pub(crate) format: Vec<String>,
@@ -160,18 +166,14 @@ impl Header {
         if self.intervals.is_empty() {
             return true;
         }
-        let end = record
-            .info
-            .get("END")
-            .and_then(|v| v.parse::<i32>().ok())
-            .unwrap_or_else(|| record.pos.saturating_add(record.reference.len() as i32 - 1));
+        let end = record.end;
         self.intervals
             .iter()
             .any(|i| record.columns[0] == i.contig && i.start <= end && record.pos <= i.end)
     }
 }
 
-pub(crate) fn read_header(reader: &mut dyn BufRead) -> Result<Header, String> {
+fn read_header(reader: &mut dyn BufRead, htsjdk: bool) -> Result<Header, String> {
     let mut lines = reader.lines();
     let version = lines
         .next()
@@ -181,9 +183,12 @@ pub(crate) fn read_header(reader: &mut dyn BufRead) -> Result<Header, String> {
         version.as_str(),
         "##fileformat=VCFv4.0" | "##fileformat=VCFv4.1" | "##fileformat=VCFv4.2"
     ) {
-        return Err("expected a VCFv4.0, VCFv4.1 or VCFv4.2 file".into());
+        return Err(format!(
+            "unsupported VCF format header {version:?}; this port reads VCFv4.0 through VCFv4.2"
+        ));
     }
     let mut header = Header {
+        htsjdk,
         lengths: BTreeMap::new(),
         intervals: Vec::new(),
         info: Vec::new(),
@@ -192,13 +197,20 @@ pub(crate) fn read_header(reader: &mut dyn BufRead) -> Result<Header, String> {
     };
     for line in lines {
         let line = line.map_err(|e| e.to_string())?;
+        if line.starts_with("##fileformat=") {
+            return Err("VCF header contains a second fileformat declaration".into());
+        }
         if line.starts_with("##contig=") {
             let attrs = meta_fields(&line)?;
-            if let (Some(id), Some(length)) = (attrs.get("ID"), attrs.get("length")) {
-                let length = length
-                    .parse::<i32>()
-                    .map_err(|_| format!("invalid contig length for {id}"))?;
-                header.lengths.insert(id.to_string(), length);
+            let id = attrs.get("ID").ok_or("missing contig ID")?;
+            let length = attrs
+                .get("length")
+                .map(|v| v.parse::<i32>())
+                .transpose()
+                .map_err(|_| format!("invalid contig length for {id}"))?
+                .unwrap_or(0);
+            if length < 0 || header.lengths.insert(id.clone(), length).is_some() {
+                return Err(format!("duplicate contig or invalid length for {id}"));
             }
         } else if line.starts_with("##INFO=") || line.starts_with("##FORMAT=") {
             let attrs = meta_fields(&line)?;
@@ -265,27 +277,59 @@ fn meta_fields(line: &str) -> Result<BTreeMap<String, String>, String> {
     Ok(out)
 }
 
-pub(crate) fn open_vcf(path: &str) -> Result<Box<dyn BufRead>, String> {
-    let mut reader = BufReader::new(File::open(path).map_err(|e| format!("{path}: {e}"))?);
-    let compressed_extension = [".gz", ".gzip", ".bgz", ".bgzf"]
+pub(crate) fn open_vcf(
+    path: &str,
+    require_index: bool,
+) -> Result<(Box<dyn BufRead>, Header), String> {
+    let lower = path.to_ascii_lowercase();
+    let compressed = [".gz", ".gzip", ".bgz", ".bgzf"]
         .iter()
-        .any(|suffix| path.to_ascii_lowercase().ends_with(suffix));
-    if compressed_extension && !std::path::Path::new(&format!("{path}.tbi")).is_file() {
-        return Err(format!(
-            "a tabix index is required for block-compressed input {path}"
-        ));
-    }
-    let prefix = reader.fill_buf().map_err(|e| e.to_string())?;
-    if prefix.starts_with(&[0x1f, 0x8b]) {
-        Ok(Box::new(BufReader::new(MultiGzDecoder::new(reader))))
+        .any(|suffix| lower.ends_with(suffix));
+    let htsjdk = htsjdk_io::use_htsjdk()?;
+    let mut reader: Box<dyn BufRead> = if htsjdk {
+        let index = if require_index || compressed {
+            "true"
+        } else {
+            "false"
+        };
+        let mut stream = htsjdk_io::open_stream(
+            "org.biocodecommons.rugatk.io.VariantInput",
+            &[OsStr::new(path), OsStr::new(index)],
+        )?;
+        let mut signature = String::new();
+        stream
+            .read_line(&mut signature)
+            .map_err(|e| e.to_string())?;
+        if signature.trim_end() != "RuGATK-HTSJDK-variant-1" {
+            return Err("invalid HTSJDK variant transport signature".into());
+        }
+        Box::new(stream)
     } else {
-        Ok(Box::new(reader))
-    }
+        if compressed && !std::path::Path::new(&format!("{path}.tbi")).is_file() {
+            return Err(format!(
+                "a tabix index is required for block-compressed input {path}"
+            ));
+        }
+        let mut file = BufReader::new(File::open(path).map_err(|e| format!("{path}: {e}"))?);
+        if file
+            .fill_buf()
+            .map_err(|e| e.to_string())?
+            .starts_with(&[0x1f, 0x8b])
+        {
+            Box::new(BufReader::new(MultiGzDecoder::new(file)))
+        } else {
+            Box::new(file)
+        }
+    };
+    let header = read_header(&mut *reader, htsjdk)?;
+    Ok((reader, header))
 }
 
 pub(crate) struct Record<'a> {
+    pub(crate) htsjdk: bool,
     pub(crate) columns: Vec<&'a str>,
     pub(crate) pos: i32,
+    pub(crate) end: i32,
     pub(crate) reference: String,
     pub(crate) alts: Vec<String>,
     pub(crate) qual: f64,
@@ -342,14 +386,23 @@ impl<'a> Record<'a> {
                 alts.push(value);
             }
         }
-        let qual = match columns[5] {
-            "." | "-1" | "-1.0" => -10.0,
-            text => {
-                let q = text.parse::<f64>().map_err(|_| "invalid QUAL")?;
-                if q < 0.0 {
-                    return Err("invalid QUAL".into());
+        let qual = if header.htsjdk {
+            columns[5]
+                .parse::<f64>()
+                .map_err(|_| "invalid HTSJDK QUAL")?
+        } else {
+            match columns[5] {
+                "." => -10.0,
+                text => {
+                    let q = text.parse::<f64>().map_err(|_| "invalid QUAL")?;
+                    if q < 0.0 && (q + 1.0).abs() < 0.00005 {
+                        -10.0
+                    } else if q < 0.0 {
+                        return Err("invalid QUAL".into());
+                    } else {
+                        (q / -10.0) * -10.0 + 0.0
+                    }
                 }
-                (q / -10.0) * -10.0 + 0.0
             }
         };
         if columns[6] == "0" {
@@ -380,14 +433,21 @@ impl<'a> Record<'a> {
                 info.insert(key, value);
             }
         }
-        if let Some(end) = info.get("END") {
-            if end.parse::<i32>().map_err(|_| "invalid INFO/END")? < pos {
-                return Err("INFO/END precedes POS".into());
-            }
+        let end = if let Some(value) = info.get("END") {
+            value.parse::<i32>().map_err(|_| "invalid INFO/END")?
+        } else {
+            let span = i32::try_from(reference.len() - 1).map_err(|_| "REF length overflow")?;
+            pos.checked_add(span)
+                .ok_or("reference coordinate overflow")?
+        };
+        if end < pos {
+            return Err("INFO/END precedes POS".into());
         }
         Ok(Self {
+            htsjdk: header.htsjdk,
             columns,
             pos,
+            end,
             reference,
             alts,
             qual,
@@ -418,7 +478,10 @@ impl<'a> Record<'a> {
     pub(crate) fn format_value(&self, sample: usize, key: &str) -> Option<&str> {
         let fields = self.columns.get(8)?;
         let index = fields.split(':').position(|v| v == key)?;
-        self.columns[9 + sample].split(':').nth(index)
+        self.columns[9 + sample]
+            .split(':')
+            .nth(index)
+            .filter(|value| !(self.htsjdk && key == "GT" && *value == "~"))
     }
 
     pub(crate) fn genotype(&self, sample: usize) -> Result<Vec<Option<usize>>, String> {
@@ -467,12 +530,12 @@ impl<'a> Record<'a> {
 
 pub(crate) fn open_input(opts: &Options) -> Result<(Box<dyn BufRead>, Header), String> {
     let input = opts.input.as_deref().unwrap();
-    let mut reader = open_vcf(input)?;
-    let mut header = read_header(&mut *reader)?;
+    let (reader, mut header) = open_vcf(input, !opts.intervals.is_empty())?;
     if !opts.intervals.is_empty() {
-        if ![".idx", ".tbi"]
-            .iter()
-            .any(|suffix| std::path::Path::new(&format!("{input}{suffix}")).is_file())
+        if !header.htsjdk
+            && ![".idx", ".tbi"]
+                .iter()
+                .any(|suffix| std::path::Path::new(&format!("{input}{suffix}")).is_file())
         {
             return Err(format!(
                 "an index is required for interval queries on {input}"

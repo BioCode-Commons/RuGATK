@@ -21,13 +21,24 @@ def main():
         metadata, path = row.split("\t")
         objects[path] = metadata.split()[-1]
     rows = csv.writer(sys.stdout, delimiter="\t", lineterminator="\n")
-    rows.writerow(["rust", "upstream_java", "upstream_git_blob"])
+    rows.writerow(["rust", "upstream_source", "upstream_git_blob", "relationship"])
+    external = {
+        "JdkMath.rs": ("java.lang.Math", "JNI adapter for elementary functions"),
+        "FdLibmLog10.rs": ("https://netlib.org/fdlibm/", "platform-specific elementary function"),
+    }
     for path in sorted((ROOT / "src/main/rust/org").rglob("*.rs")):
         native = path.relative_to(ROOT).as_posix()
         original = native.replace("/rust/", "/java/", 1).removesuffix(".rs") + ".java"
+        if path.name in external:
+            source, kind = external[path.name]
+            rows.writerow([native, source, "", kind])
+            continue
         if original not in objects:
             raise SystemExit(f"missing an upstream source mapping for {native}")
-        rows.writerow([native, original, objects[original]])
+        rows.writerow([native, original, objects[original], "corresponding class or subsystem (partial)"])
+    for pattern in ["src/main/rust/bridge/*.rs", "src/main/java/org/biocodecommons/rugatk/io/*.java"]:
+        for path in sorted(ROOT.glob(pattern)):
+            rows.writerow([path.relative_to(ROOT).as_posix(), "HTSJDK 5.0.0", "", "compatibility adapter"])
 
 if __name__ == "__main__":
     main()

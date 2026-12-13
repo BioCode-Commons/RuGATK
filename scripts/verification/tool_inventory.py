@@ -28,7 +28,13 @@ def main():
     rows = csv.writer(sys.stdout, delimiter="\t", lineterminator="\n")
     rows.writerow(["tool", "upstream", "rust_status"])
     for name in sorted(tools):
-        rows.writerow([name, tools[name], "partial" if name in native else "pending"])
+        if name in native:
+            status = "partial"
+        elif tools[name] == "Picard":
+            status = "upstream Picard"
+        else:
+            status = "pending"
+        rows.writerow([name, tools[name], status])
 
 if __name__ == "__main__":
     main()

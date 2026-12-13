@@ -1,0 +1,240 @@
+//! A sparse unphased genotype and its index in VCF genotype-likelihood order.
+//! Mirrors tools/walkers/genotyper/GenotypeAlleleCounts.java from GATK 4.7.0.0.
+
+use crate::genotype_index_calculator::genotype_count;
+use std::{
+    cmp::Ordering,
+    fmt,
+    hash::{Hash, Hasher},
+};
+
+#[derive(Debug, Clone)]
+pub struct GenotypeAlleleCounts {
+    ploidy: u32,
+    index: u32,
+    // Java retains unused pairs after increase(). Its equals() compares that
+    // entire array. Keep its logical length separately to preserve this behavior.
+    pairs: Vec<(u32, u32)>,
+    distinct: usize,
+}
+
+impl GenotypeAlleleCounts {
+    pub fn first(ploidy: u32) -> Self {
+        let pairs = if ploidy == 0 {
+            vec![]
+        } else {
+            vec![(0, ploidy)]
+        };
+        Self {
+            ploidy,
+            index: 0,
+            distinct: pairs.len(),
+            pairs,
+        }
+    }
+
+    pub fn ploidy(&self) -> u32 {
+        self.ploidy
+    }
+    pub fn index(&self) -> u32 {
+        self.index
+    }
+    pub fn distinct_allele_count(&self) -> usize {
+        self.distinct
+    }
+    pub fn allele_counts(&self) -> &[(u32, u32)] {
+        &self.pairs[..self.distinct]
+    }
+
+    pub fn increase(&mut self) {
+        if self.distinct == 0 {
+            return;
+        }
+        let (allele, copies) = self.pairs[0];
+        let next = allele + 1;
+        let consecutive = self.distinct > 1 && self.pairs[1].0 == next;
+
+        if copies == 1 && consecutive {
+            self.pairs.copy_within(1..self.distinct, 0);
+            self.distinct -= 1;
+            self.pairs[0].1 += 1;
+        } else if copies == 1 {
+            self.pairs[0] = (next, 1);
+        } else {
+            self.pairs[0] = (0, copies - 1);
+            if consecutive {
+                self.pairs[1].1 += 1;
+            } else {
+                if self.pairs.len() == self.distinct {
+                    self.pairs.push((0, 0));
+                }
+                self.pairs.copy_within(1..self.distinct, 2);
+                self.pairs[1] = (next, 1);
+                self.distinct += 1;
+            }
+        }
+        self.index += 1;
+    }
+
+    pub fn increase_by(&mut self, steps: u32) {
+        for _ in 0..steps {
+            self.increase();
+        }
+    }
+
+    pub fn next_genotype(&self) -> Self {
+        let mut next = self.clone();
+        next.increase();
+        let preserves_array =
+            self.distinct > 1 && self.pairs[0].1 > 1 && self.pairs[1].0 == self.pairs[0].0 + 1;
+        if !preserves_array {
+            next.pairs.truncate(next.distinct);
+        }
+        next
+    }
+
+    pub fn iterable(
+        ploidy: u32,
+        allele_count: u32,
+    ) -> Result<impl ExactSizeIterator<Item = Self>, &'static str> {
+        let limit = genotype_count(ploidy, allele_count)?;
+        let mut current = Self::first(ploidy);
+        Ok((0..limit).map(move |index| {
+            if index != 0 {
+                current.increase();
+            }
+            current.clone()
+        }))
+    }
+
+    pub fn allele_index_at(&self, rank: usize) -> Option<u32> {
+        self.allele_counts().get(rank).map(|pair| pair.0)
+    }
+
+    pub fn allele_count_at(&self, rank: usize) -> Option<u32> {
+        self.allele_counts().get(rank).map(|pair| pair.1)
+    }
+
+    pub fn allele_rank_for(&self, allele: u32) -> i64 {
+        match self
+            .allele_counts()
+            .binary_search_by_key(&allele, |pair| pair.0)
+        {
+            Ok(rank) => rank as i64,
+            Err(insert_at) => -(insert_at as i64) - 1,
+        }
+    }
+
+    pub fn contains_allele(&self, allele: u32) -> bool {
+        self.allele_rank_for(allele) >= 0
+    }
+
+    pub fn allele_count_for(&self, allele: u32) -> u32 {
+        self.allele_counts()
+            .binary_search_by_key(&allele, |pair| pair.0)
+            .map(|rank| self.pairs[rank].1)
+            .unwrap_or(0)
+    }
+
+    pub fn minimum_allele_index(&self) -> Option<u32> {
+        self.allele_counts().first().map(|p| p.0)
+    }
+    pub fn maximum_allele_index(&self) -> Option<u32> {
+        self.allele_counts().last().map(|p| p.0)
+    }
+
+    pub fn as_allele_list<'a, T>(&self, alleles: &'a [T]) -> Result<Vec<&'a T>, &'static str> {
+        let mut output = Vec::with_capacity(self.ploidy as usize);
+        for &(index, copies) in self.allele_counts() {
+            let allele = alleles
+                .get(index as usize)
+                .ok_or("allele index outside allele list")?;
+            output.extend(std::iter::repeat_n(allele, copies as usize));
+        }
+        Ok(output)
+    }
+
+    pub fn for_each_allele_index_and_count(&self, mut action: impl FnMut(u32, u32)) {
+        for &(index, count) in self.allele_counts() {
+            action(index, count);
+        }
+    }
+
+    pub fn for_each_absent_allele_index(
+        &self,
+        allele_count: u32,
+        mut action: impl FnMut(u32),
+    ) -> Result<(), &'static str> {
+        if self.distinct == 0 {
+            return Err("no present allele for absent-allele traversal");
+        }
+        let mut present = self.allele_counts().iter().peekable();
+        for index in 0..allele_count {
+            if present.peek().is_some_and(|pair| pair.0 == index) {
+                present.next();
+            } else {
+                action(index);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn sum_over_allele_indices_and_counts(&self, mut f: impl FnMut(u32, u32) -> f64) -> f64 {
+        self.allele_counts()
+            .iter()
+            .fold(0.0, |sum, &(allele, count)| sum + f(allele, count))
+    }
+
+    pub fn log10_combination_count(&self) -> f64 {
+        fn log_factorial(n: u32) -> f64 {
+            if n <= 20 {
+                ((1..=u64::from(n)).product::<u64>() as f64).ln()
+            } else {
+                (2..=n).map(|i| f64::from(i).ln()).sum()
+            }
+        }
+        let sum = self.sum_over_allele_indices_and_counts(|_, n| log_factorial(n));
+        (log_factorial(self.ploidy) - sum) * std::f64::consts::LOG10_E
+    }
+
+    pub fn compare_to(&self, other: &Self) -> Ordering {
+        (self.ploidy, self.index).cmp(&(other.ploidy, other.index))
+    }
+
+    pub fn java_hash_code(&self) -> i32 {
+        (31i32.wrapping_add(self.ploidy as i32))
+            .wrapping_mul(31)
+            .wrapping_add(self.index as i32)
+    }
+
+    pub fn to_unphased_genotype_string(&self) -> String {
+        self.to_string()
+    }
+}
+
+impl PartialEq for GenotypeAlleleCounts {
+    fn eq(&self, other: &Self) -> bool {
+        self.ploidy == other.ploidy && self.pairs == other.pairs
+    }
+}
+impl Eq for GenotypeAlleleCounts {}
+impl Hash for GenotypeAlleleCounts {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.java_hash_code().hash(state);
+    }
+}
+impl fmt::Display for GenotypeAlleleCounts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut first = true;
+        for &(allele, copies) in self.allele_counts() {
+            for _ in 0..copies {
+                if !first {
+                    f.write_str("/")?;
+                }
+                write!(f, "{allele}")?;
+                first = false;
+            }
+        }
+        Ok(())
+    }
+}

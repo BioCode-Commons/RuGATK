@@ -1,6 +1,6 @@
 //! Flag statistics from GATK 4.7.0.0 tools/FlagStat.java.
 
-use noodles_sam::{self as sam, alignment::Record};
+use crate::read_walker::source::ReadData;
 use std::io;
 
 #[derive(Default)]
@@ -20,42 +20,27 @@ struct FlagStatus {
 }
 
 impl FlagStatus {
-    fn add(&mut self, record: &dyn Record, header: &sam::Header) -> io::Result<()> {
-        let flags = record.flags()?;
+    fn add(&mut self, r: &ReadData) -> io::Result<()> {
         self.total += 1;
-        self.failed_qc += u64::from(flags.is_qc_fail());
-        self.duplicates += u64::from(flags.is_duplicate());
-        let mapped = !flags.is_unmapped()
-            && record.reference_sequence_id(header).is_some()
-            && record.alignment_start().transpose()?.is_some();
-        self.mapped += u64::from(mapped);
-        if !flags.is_segmented() {
+        self.failed_qc += u64::from(r.flags & 0x200 != 0);
+        self.duplicates += u64::from(r.flags & 0x400 != 0);
+        self.mapped += u64::from(r.mapped());
+        if r.flags & 1 == 0 {
             return Ok(());
         }
         self.paired += 1;
-        if flags.is_last_segment() {
+        if r.flags & 0x80 != 0 {
             self.read2 += 1;
-        } else if flags.is_first_segment() {
+        } else if r.flags & 0x40 != 0 {
             self.read1 += 1;
         }
-        self.proper += u64::from(flags.is_properly_segmented());
-        if mapped {
-            let mate_mapped = !flags.is_mate_unmapped()
-                && record.mate_reference_sequence_id(header).is_some()
-                && record.mate_alignment_start().transpose()?.is_some();
-            if mate_mapped {
+        self.proper += u64::from(r.flags & 2 != 0);
+        if r.mapped() {
+            if r.mate_mapped() {
                 self.both_mapped += 1;
-                if record.reference_sequence_id(header).transpose()?
-                    != record.mate_reference_sequence_id(header).transpose()?
-                {
+                if r.reference != r.mate_reference {
                     self.different_contig += 1;
-                    // HTSJDK preserves MAPQ 255; noodles represents it as None.
-                    let mapq = record
-                        .mapping_quality()
-                        .transpose()?
-                        .map(u8::from)
-                        .unwrap_or(255);
-                    self.different_contig_q5 += u64::from(mapq >= 5);
+                    self.different_contig_q5 += u64::from(r.mapq >= 5);
                 }
             } else {
                 self.singletons += 1;
@@ -101,7 +86,6 @@ impl FlagStatus {
 
 pub fn run(args: &[String]) -> Result<(), String> {
     let mut stats = FlagStatus::default();
-    let output =
-        crate::read_walker::visit(args, &mut |record, header, _| stats.add(record, header))?;
+    let output = crate::read_walker::visit(args, &mut |record, _, _| stats.add(record))?;
     crate::read_walker::emit_result(output, &stats.report())
 }

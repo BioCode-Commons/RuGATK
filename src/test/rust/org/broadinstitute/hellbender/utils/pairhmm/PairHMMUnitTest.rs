@@ -1,8 +1,10 @@
 use super::*;
 
 fn decode_phred_hex(hex: &str) -> Vec<u8> {
-    hex.as_bytes()
-        .chunks_exact(2)
+    let (pairs, rest) = hex.as_bytes().as_chunks::<2>();
+    assert!(rest.is_empty(), "incomplete hex-encoded quality");
+    pairs
+        .iter()
         .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
         .collect()
 }
@@ -10,6 +12,28 @@ fn decode_phred_hex(hex: &str) -> Vec<u8> {
 #[test]
 #[ignore = "run scripts/verify_read_kernels.py with observed SAM/BAM reads and their reference FASTA"]
 fn real_read_pairhmm() {
+    compare_reference(log10_likelihood);
+}
+
+#[cfg(feature = "jdk-math")]
+#[test]
+#[ignore = "run scripts/verify_read_kernels.py --pairhmm-math jdk with observed inputs"]
+fn real_read_jdk_math() {
+    use jni::{InitArgsBuilder, JNIVersion, JavaVM};
+    let options = InitArgsBuilder::new()
+        .version(JNIVersion::V8)
+        .build()
+        .unwrap();
+    let vm = JavaVM::new(options).unwrap();
+    let math = Log10Math::new(jdk_math::JdkMath::new(&vm).unwrap());
+    compare_reference(|hap, read, quals, mode, tristate| {
+        log10_likelihood_with_math(hap, read, quals, mode, tristate, &math)
+    });
+}
+
+fn compare_reference(
+    likelihood: impl Fn(&[u8], &[u8], Qualities<'_>, Log10Mode, bool) -> Result<f64, &'static str>,
+) {
     let directory = std::env::var_os("GATK_RS_READ_ORACLES").expect("supply real read oracles");
     let cases =
         std::fs::read_to_string(std::path::Path::new(&directory).join("pairhmm.tsv")).unwrap();
@@ -37,7 +61,7 @@ fn real_read_pairhmm() {
             (Log10Mode::Original, false),
         ];
         for (j, (mode, correction)) in modes.into_iter().enumerate() {
-            let rust = log10_likelihood(
+            let rust = likelihood(
                 columns[0].as_bytes(),
                 columns[1].as_bytes(),
                 quality,

@@ -1,6 +1,10 @@
 //! Port of org.broadinstitute.hellbender.tools.walkers.CountVariants.
+use crate::io_utils::write_outputs;
 use crate::variant_walker::{open_input, Options, Record};
-use std::{fs, io::BufRead};
+use std::{
+    io::{BufRead, Write},
+    path::{Path, PathBuf},
+};
 
 pub fn run(args: &[String]) -> Result<(), String> {
     let opts = Options::parse(args, false)?;
@@ -14,7 +18,15 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
     }
     if let Some(path) = opts.output {
-        fs::write(&path, count.to_string()).map_err(|e| format!("{path}: {e}"))?;
+        let input = opts.input.unwrap();
+        let sources = [
+            PathBuf::from(&input),
+            format!("{input}.idx").into(),
+            format!("{input}.tbi").into(),
+        ];
+        write_outputs(&[Path::new(&path)], &sources, |out| {
+            write!(out[0], "{count}").map_err(|e| e.to_string())
+        })?;
     }
     println!("Tool returned:\n{count}");
     Ok(())

@@ -1,7 +1,9 @@
 //! Native tool dispatch, corresponding to Main.java in GATK 4.7.0.0.
 use std::{env, process::ExitCode};
 
-use gatk_rs::{count_bases, count_reads, count_variants, flag_stat, get_sample_name, variants_to_table};
+use gatk_rs::{
+    count_bases, count_reads, count_variants, flag_stat, get_sample_name, variants_to_table,
+};
 
 fn main() -> ExitCode {
     let argv: Vec<_> = env::args().skip(1).collect();
@@ -26,7 +28,10 @@ fn main() -> ExitCode {
             Ok(())
         }
         "--version" if args.is_empty() => {
-            println!("RuGATK {} (GATK 4.7.0.0 baseline)", env!("CARGO_PKG_VERSION"));
+            println!(
+                "RuGATK {} (GATK 4.7.0.0 baseline)",
+                env!("CARGO_PKG_VERSION")
+            );
             Ok(())
         }
         _ => Err(format!("unknown native tool or option: {tool}")),

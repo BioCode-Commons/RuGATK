@@ -1,20 +1,30 @@
-rust	upstream_java	upstream_git_blob
-src/main/rust/org/broadinstitute/hellbender/Main.rs	src/main/java/org/broadinstitute/hellbender/Main.java	b9a69ca44aaf5e441cbf9a3a840d9c10e49a962b
-src/main/rust/org/broadinstitute/hellbender/engine/ReadWalker.rs	src/main/java/org/broadinstitute/hellbender/engine/ReadWalker.java	163f3fc3da2c138278652d0e79009b85706f61c3
-src/main/rust/org/broadinstitute/hellbender/engine/VariantWalker.rs	src/main/java/org/broadinstitute/hellbender/engine/VariantWalker.java	678136d7a68b387932726792126374b659c47022
-src/main/rust/org/broadinstitute/hellbender/engine/filters/WellformedReadFilter.rs	src/main/java/org/broadinstitute/hellbender/engine/filters/WellformedReadFilter.java	9549a0ec8ade7e2c49cbb1115b88a96fd2bf2cc1
-src/main/rust/org/broadinstitute/hellbender/tools/CountBases.rs	src/main/java/org/broadinstitute/hellbender/tools/CountBases.java	9de68025376a94cb9f7f4ab01d10c881c6a1f806
-src/main/rust/org/broadinstitute/hellbender/tools/CountReads.rs	src/main/java/org/broadinstitute/hellbender/tools/CountReads.java	ea2fc6382b41338490c0b22360506548e1f6feac
-src/main/rust/org/broadinstitute/hellbender/tools/FlagStat.rs	src/main/java/org/broadinstitute/hellbender/tools/FlagStat.java	5829419f1c023687b2b2948cac6ee8e183af8526
-src/main/rust/org/broadinstitute/hellbender/tools/GetSampleName.rs	src/main/java/org/broadinstitute/hellbender/tools/GetSampleName.java	6aa20a9dc5c6c0a969a88908643129be28eb7609
-src/main/rust/org/broadinstitute/hellbender/tools/walkers/CountVariants.rs	src/main/java/org/broadinstitute/hellbender/tools/walkers/CountVariants.java	4893dd05785eda42f58c7f36b41b254e0405f7e5
-src/main/rust/org/broadinstitute/hellbender/tools/walkers/fasta/FastaAlternateReferenceMaker.rs	src/main/java/org/broadinstitute/hellbender/tools/walkers/fasta/FastaAlternateReferenceMaker.java	0406ad861d508579daefb665412f90d2140063f2
-src/main/rust/org/broadinstitute/hellbender/tools/walkers/fasta/FastaReferenceMaker.rs	src/main/java/org/broadinstitute/hellbender/tools/walkers/fasta/FastaReferenceMaker.java	f99037088be6a2d0b233a480573c35440325464b
-src/main/rust/org/broadinstitute/hellbender/tools/walkers/variantutils/VariantsToTable.rs	src/main/java/org/broadinstitute/hellbender/tools/walkers/variantutils/VariantsToTable.java	db5d4e2e63cca7cf47d25481243d7a3fed1c1c91
-src/main/rust/org/broadinstitute/hellbender/utils/MathUtils.rs	src/main/java/org/broadinstitute/hellbender/utils/MathUtils.java	2a25803345250dc54a0324fc4ead121035a8bbbf
-src/main/rust/org/broadinstitute/hellbender/utils/QualityUtils.rs	src/main/java/org/broadinstitute/hellbender/utils/QualityUtils.java	b92ae68fe641722f4f7c506f0dadaf20dc0164d3
-src/main/rust/org/broadinstitute/hellbender/utils/pairhmm/Log10PairHMM.rs	src/main/java/org/broadinstitute/hellbender/utils/pairhmm/Log10PairHMM.java	4ea433e3aac0ef7c7770f3a385c1b113d36e8d9d
-src/main/rust/org/broadinstitute/hellbender/utils/pairhmm/PairHMMModel.rs	src/main/java/org/broadinstitute/hellbender/utils/pairhmm/PairHMMModel.java	cd891afdf55ab960f476c05787daf318c4a41b9f
-src/main/rust/org/broadinstitute/hellbender/utils/smithwaterman/SmithWatermanAlignment.rs	src/main/java/org/broadinstitute/hellbender/utils/smithwaterman/SmithWatermanAlignment.java	9231dd995a872533401425c3661757b72e0b3f08
-src/main/rust/org/broadinstitute/hellbender/utils/smithwaterman/SmithWatermanAlignmentConstants.rs	src/main/java/org/broadinstitute/hellbender/utils/smithwaterman/SmithWatermanAlignmentConstants.java	b9a4474fe414e7061eab73bd8d0feb467e40e651
-src/main/rust/org/broadinstitute/hellbender/utils/smithwaterman/SmithWatermanJavaAligner.rs	src/main/java/org/broadinstitute/hellbender/utils/smithwaterman/SmithWatermanJavaAligner.java	440e2d7195a17f4321c0e5c84a0ec80c8cbd7168
+rust	upstream_source	upstream_git_blob	relationship
+src/main/rust/org/broadinstitute/hellbender/Main.rs	src/main/java/org/broadinstitute/hellbender/Main.java	b9a69ca44aaf5e441cbf9a3a840d9c10e49a962b	corresponding class or subsystem (partial)
+src/main/rust/org/broadinstitute/hellbender/engine/ReadWalker.rs	src/main/java/org/broadinstitute/hellbender/engine/ReadWalker.java	163f3fc3da2c138278652d0e79009b85706f61c3	corresponding class or subsystem (partial)
+src/main/rust/org/broadinstitute/hellbender/engine/ReadsPathDataSource.rs	src/main/java/org/broadinstitute/hellbender/engine/ReadsPathDataSource.java	8d24ac7fec753b7e52a127fb88b43e9aeb822348	corresponding class or subsystem (partial)
+src/main/rust/org/broadinstitute/hellbender/engine/VariantWalker.rs	src/main/java/org/broadinstitute/hellbender/engine/VariantWalker.java	678136d7a68b387932726792126374b659c47022	corresponding class or subsystem (partial)
+src/main/rust/org/broadinstitute/hellbender/engine/filters/WellformedReadFilter.rs	src/main/java/org/broadinstitute/hellbender/engine/filters/WellformedReadFilter.java	9549a0ec8ade7e2c49cbb1115b88a96fd2bf2cc1	corresponding class or subsystem (partial)
+src/main/rust/org/broadinstitute/hellbender/tools/CountBases.rs	src/main/java/org/broadinstitute/hellbender/tools/CountBases.java	9de68025376a94cb9f7f4ab01d10c881c6a1f806	corresponding class or subsystem (partial)
+src/main/rust/org/broadinstitute/hellbender/tools/CountReads.rs	src/main/java/org/broadinstitute/hellbender/tools/CountReads.java	ea2fc6382b41338490c0b22360506548e1f6feac	corresponding class or subsystem (partial)
+src/main/rust/org/broadinstitute/hellbender/tools/FlagStat.rs	src/main/java/org/broadinstitute/hellbender/tools/FlagStat.java	5829419f1c023687b2b2948cac6ee8e183af8526	corresponding class or subsystem (partial)
+src/main/rust/org/broadinstitute/hellbender/tools/GetSampleName.rs	src/main/java/org/broadinstitute/hellbender/tools/GetSampleName.java	6aa20a9dc5c6c0a969a88908643129be28eb7609	corresponding class or subsystem (partial)
+src/main/rust/org/broadinstitute/hellbender/tools/walkers/CountVariants.rs	src/main/java/org/broadinstitute/hellbender/tools/walkers/CountVariants.java	4893dd05785eda42f58c7f36b41b254e0405f7e5	corresponding class or subsystem (partial)
+src/main/rust/org/broadinstitute/hellbender/tools/walkers/fasta/FastaAlternateReferenceMaker.rs	src/main/java/org/broadinstitute/hellbender/tools/walkers/fasta/FastaAlternateReferenceMaker.java	0406ad861d508579daefb665412f90d2140063f2	corresponding class or subsystem (partial)
+src/main/rust/org/broadinstitute/hellbender/tools/walkers/fasta/FastaReferenceMaker.rs	src/main/java/org/broadinstitute/hellbender/tools/walkers/fasta/FastaReferenceMaker.java	f99037088be6a2d0b233a480573c35440325464b	corresponding class or subsystem (partial)
+src/main/rust/org/broadinstitute/hellbender/tools/walkers/genotyper/GenotypeAlleleCounts.rs	src/main/java/org/broadinstitute/hellbender/tools/walkers/genotyper/GenotypeAlleleCounts.java	61a26fee7fc904386d0c86a2b493ad6ca669dfc1	corresponding class or subsystem (partial)
+src/main/rust/org/broadinstitute/hellbender/tools/walkers/genotyper/GenotypeIndexCalculator.rs	src/main/java/org/broadinstitute/hellbender/tools/walkers/genotyper/GenotypeIndexCalculator.java	07845ef52abea3d06ef9aa3f9eba65e94ee9cb30	corresponding class or subsystem (partial)
+src/main/rust/org/broadinstitute/hellbender/tools/walkers/variantutils/VariantsToTable.rs	src/main/java/org/broadinstitute/hellbender/tools/walkers/variantutils/VariantsToTable.java	db5d4e2e63cca7cf47d25481243d7a3fed1c1c91	corresponding class or subsystem (partial)
+src/main/rust/org/broadinstitute/hellbender/utils/FdLibmLog10.rs	https://netlib.org/fdlibm/		platform-specific elementary function
+src/main/rust/org/broadinstitute/hellbender/utils/MathUtils.rs	src/main/java/org/broadinstitute/hellbender/utils/MathUtils.java	2a25803345250dc54a0324fc4ead121035a8bbbf	corresponding class or subsystem (partial)
+src/main/rust/org/broadinstitute/hellbender/utils/QualityUtils.rs	src/main/java/org/broadinstitute/hellbender/utils/QualityUtils.java	b92ae68fe641722f4f7c506f0dadaf20dc0164d3	corresponding class or subsystem (partial)
+src/main/rust/org/broadinstitute/hellbender/utils/io/IOUtils.rs	src/main/java/org/broadinstitute/hellbender/utils/io/IOUtils.java	1a3e93ad19be5d408911a20632574535386559ef	corresponding class or subsystem (partial)
+src/main/rust/org/broadinstitute/hellbender/utils/pairhmm/JdkMath.rs	java.lang.Math		JNI adapter for elementary functions
+src/main/rust/org/broadinstitute/hellbender/utils/pairhmm/Log10PairHMM.rs	src/main/java/org/broadinstitute/hellbender/utils/pairhmm/Log10PairHMM.java	4ea433e3aac0ef7c7770f3a385c1b113d36e8d9d	corresponding class or subsystem (partial)
+src/main/rust/org/broadinstitute/hellbender/utils/pairhmm/PairHMMModel.rs	src/main/java/org/broadinstitute/hellbender/utils/pairhmm/PairHMMModel.java	cd891afdf55ab960f476c05787daf318c4a41b9f	corresponding class or subsystem (partial)
+src/main/rust/org/broadinstitute/hellbender/utils/smithwaterman/SmithWatermanAlignment.rs	src/main/java/org/broadinstitute/hellbender/utils/smithwaterman/SmithWatermanAlignment.java	9231dd995a872533401425c3661757b72e0b3f08	corresponding class or subsystem (partial)
+src/main/rust/org/broadinstitute/hellbender/utils/smithwaterman/SmithWatermanAlignmentConstants.rs	src/main/java/org/broadinstitute/hellbender/utils/smithwaterman/SmithWatermanAlignmentConstants.java	b9a4474fe414e7061eab73bd8d0feb467e40e651	corresponding class or subsystem (partial)
+src/main/rust/org/broadinstitute/hellbender/utils/smithwaterman/SmithWatermanJavaAligner.rs	src/main/java/org/broadinstitute/hellbender/utils/smithwaterman/SmithWatermanJavaAligner.java	440e2d7195a17f4321c0e5c84a0ec80c8cbd7168	corresponding class or subsystem (partial)
+src/main/rust/bridge/htsjdk_io.rs	HTSJDK 5.0.0		compatibility adapter
+src/main/java/org/biocodecommons/rugatk/io/ReadInput.java	HTSJDK 5.0.0		compatibility adapter
+src/main/java/org/biocodecommons/rugatk/io/ReferenceInput.java	HTSJDK 5.0.0		compatibility adapter
+src/main/java/org/biocodecommons/rugatk/io/VariantInput.java	HTSJDK 5.0.0		compatibility adapter

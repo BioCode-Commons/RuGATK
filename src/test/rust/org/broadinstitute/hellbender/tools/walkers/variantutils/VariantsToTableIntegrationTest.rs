@@ -48,3 +48,24 @@ fn compare_phase3_bgzf_overlapping_deletion() {
         "bgzf-table-interval",
     );
 }
+
+#[test]
+fn failed_projection_preserves_existing_real_table() {
+    let input = support::phase3();
+    let expected =
+        fs::read(input.with_file_name("expected.noFieldsSpecifiedWithSamples.table")).unwrap();
+    let dir = env::temp_dir().join(format!("rugatk-output-integrity-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let output = dir.join("table.tsv");
+    fs::write(&output, &expected).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_gatk-rs"))
+        .args(["VariantsToTable", "-V"])
+        .arg(&input)
+        .args(["-F", "UNDECLARED_FIELD", "--error-if-missing-data", "-O"])
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert_eq!(fs::read(&output).unwrap(), expected);
+    fs::remove_dir_all(dir).unwrap();
+}

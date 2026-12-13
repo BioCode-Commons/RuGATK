@@ -30,6 +30,8 @@ def main():
     parser.add_argument("--reads", required=True, type=Path)
     parser.add_argument("--reference", required=True, type=Path)
     parser.add_argument("--gatk-jar", required=True, type=Path)
+    parser.add_argument("--pairhmm-math", choices=["native", "jdk", "both"], default="jdk",
+                        help="select native math, java.lang.Math via JNI, or test each backend")
     parser.add_argument("--release", action="store_true", help="test optimized Rust code")
     parser.add_argument("--limit", default=64, type=int)
     args = parser.parse_args()
@@ -54,11 +56,17 @@ def main():
         # Both Rust tests read the same temporary files containing the observed
         # inputs and the independent JAR results. A missing comparison is fatal.
         failed = []
-        for name in ("smithwaterman", "pairhmm"):
-            tsv = scratch / (name + ".tsv")
+        checks = [("smithwaterman", "smithwaterman")]
+        if args.pairhmm_math in ("native", "both"):
+            checks.append(("pairhmm", "pairhmm"))
+        if args.pairhmm_math in ("jdk", "both"):
+            checks.append(("jdk_math", "pairhmm"))
+        for name, oracle in checks:
+            tsv = scratch / (oracle + ".tsv")
             print(f"{name} Java oracle SHA-256 {sha256(tsv)}", flush=True)
             profile = ["--release"] if args.release else []
-            proc = subprocess.run(["cargo", "test", "--locked", *profile, "--lib", "real_read_" + name,
+            features = ["--features", "jdk-math"] if name == "jdk_math" else []
+            proc = subprocess.run(["cargo", "test", "--locked", *profile, *features, "--lib", "real_read_" + name,
                                    "--", "--ignored", "--nocapture"], env=env, cwd=project,
                                   stdout=subprocess.PIPE, text=True)
             print(proc.stdout, end="")

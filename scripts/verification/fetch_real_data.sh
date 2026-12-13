@@ -37,9 +37,18 @@ if [[ ! -s reference.fasta ]]; then
     cmp source.fai reference.fasta.part.fai
     mv reference.fasta.part reference.fasta
 fi
+echo '65add55817fc9a5de8221caf36e84bf8670f94bef9cff7889093692b271a765d  reference.fasta' | sha256sum -c -
 samtools faidx reference.fasta
 samtools dict -u "$ref" -o reference.dict reference.fasta
 samtools view --no-PG -C -T reference.fasta --output-fmt-option version=3.0 -o NA12878.cram NA12878.bam
 samtools view --no-PG -C -T reference.fasta --output-fmt-option version=2.1 -o NA12878.v21.cram NA12878.bam
 samtools view -c NA12878.bam
 awk '!/^#/ { n++ } END { print n+0 }' HG001.vcf
+
+# Upstream's STAR RNA-seq alignment of NA12878 includes naturally spliced reads.
+rna=https://media.githubusercontent.com/media/broadinstitute/gatk/4.7.0.0/src/test/resources/large/NA12878.RNAseq.bam
+get "$rna" NA12878.RNAseq.bam
+echo '0507bbbe367c26e328e6ec733b90acd1e240c54470b9d3dbf8b1d2ba63141e14  NA12878.RNAseq.bam' | sha256sum -c -
+samtools view --no-PG -h -o NA12878.RNAseq.sam NA12878.RNAseq.bam
+samtools view --no-PG -C -T reference.fasta --output-fmt-option version=3.0 -o NA12878.RNAseq.cram NA12878.RNAseq.bam
+samtools view --no-PG -C -T reference.fasta --output-fmt-option version=2.1 -o NA12878.RNAseq.v21.cram NA12878.RNAseq.bam

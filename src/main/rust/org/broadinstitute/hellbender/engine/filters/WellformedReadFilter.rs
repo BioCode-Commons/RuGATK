@@ -1,65 +1,44 @@
-//! Default ReadWalker filter in GATK 4.7.0.0. Its constituents are specified
-//! in WellformedReadFilter.createFilter() and ReadFilterLibrary.java.
-
+//! The default ReadWalker filter, applied in Rust after either decoder.
+use crate::read_walker::source::{Header, ReadData};
 use std::io;
 
-use noodles_sam::{
-    alignment::{
-        record::{
-            cigar::op::Kind,
-            data::field::{Tag, Value},
-        },
-        Record,
-    },
-    Header,
-};
-
-pub(crate) fn test(record: &dyn Record, header: &Header, read_length: usize) -> io::Result<bool> {
-    let start = record.alignment_start().transpose()?;
-    let mapped = !record.flags()?.is_unmapped()
-        && start.is_some()
-        && record.reference_sequence_id(header).is_some();
-    if mapped {
-        let reference = match record.reference_sequence(header) {
-            Some(Ok((_, reference))) => reference,
-            None => return Ok(false),
-            // AlignmentAgreesWithHeader rejects mapped SAM records on an unknown contig.
-            Some(Err(err)) if err.kind() == io::ErrorKind::InvalidData => return Ok(false),
-            Some(Err(err)) => return Err(err),
+pub(crate) fn test(read: &ReadData, header: &Header) -> io::Result<bool> {
+    if read.mapped() {
+        let Some((_, length, _)) = usize::try_from(read.ref_id)
+            .ok()
+            .and_then(|i| header.seqs.get(i))
+        else {
+            return Ok(false);
         };
-        if start.is_some_and(|s| usize::from(s) > reference.length().get()) {
+        if read.start <= 0 || read.start > *length {
             return Ok(false);
         }
     }
-
-    match record.data().get(&Tag::READ_GROUP).transpose()? {
+    match read.tags.get(b"RG").and_then(|v| v.first()) {
         None => return Ok(false),
-        Some(Value::String(_)) => {}
-        Some(_) => {
+        Some(b'Z') => {}
+        _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "non-string RG tag",
             ))
         }
     }
-    if read_length == 0 || read_length != record.quality_scores().len() {
+    if read.bases.is_empty() || read.bases.len() != read.qualities.len() {
         return Ok(false);
     }
-
-    let mut cigar_read_length = 0i32;
-    let mut alignment_span = 0i32;
-    for result in record.cigar().iter() {
-        let op = result?;
-        if op.kind() == Kind::Skip {
+    let mut read_length = 0i32;
+    let mut span = 0i32;
+    for &(n, op) in &read.cigar {
+        if op == b'N' {
             return Ok(false);
         }
-        if op.kind().consumes_read() {
-            cigar_read_length = cigar_read_length.wrapping_add(op.len() as i32);
+        if b"MIS=X".contains(&op) {
+            read_length = read_length.wrapping_add(n);
         }
-        if op.kind().consumes_reference() {
-            alignment_span = alignment_span.wrapping_add(op.len() as i32);
+        if b"MD=X".contains(&op) {
+            span = span.wrapping_add(n);
         }
     }
-    // GATK evaluates end - start + 1 using Java int arithmetic.
-    Ok(!mapped || (alignment_span >= 0 && cigar_read_length as usize == read_length))
+    Ok(!read.mapped() || (span >= 0 && read_length as usize == read.bases.len()))
 }

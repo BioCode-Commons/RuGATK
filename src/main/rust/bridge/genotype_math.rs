@@ -131,8 +131,13 @@ pub(crate) fn binomial(n: i32, k: i32) -> Result<i64, String> {
     integer("binomial", [n, k])
 }
 
-pub(crate) fn approximate_binomial_diagnostic(n: i32, k: i32) -> Result<String, String> {
-    evaluate("approx", [n, k])
+pub(crate) fn approximate_binomial_diagnostic(
+    n: i32,
+    k: i32,
+    ploidy: i32,
+    allele_count: i32,
+) -> Result<String, String> {
+    evaluate("approx", [n, k, ploidy, allele_count])
 }
 
 pub(crate) fn factorial_log(n: u32) -> Result<f64, String> {
@@ -141,4 +146,14 @@ pub(crate) fn factorial_log(n: u32) -> Result<f64, String> {
 
 pub(crate) fn log10_e() -> Result<f64, String> {
     integer("log10E", []).map(|bits| f64::from_bits(bits as u64))
+}
+
+/// Carry a double argument without rounding through the numeric worker's integer protocol.
+pub(crate) fn unary_double(name: &str, value: f64) -> Result<f64, String> {
+    let bits = value.to_bits();
+    integer(name, [(bits >> 32) as i32, bits as i32]).map(|bits| f64::from_bits(bits as u64))
+}
+
+pub(crate) fn binomial_log(n: i32, k: i32) -> Result<f64, String> {
+    integer("binomialLog", [n, k]).map(|bits| f64::from_bits(bits as u64))
 }

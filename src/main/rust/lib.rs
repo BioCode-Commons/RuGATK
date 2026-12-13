@@ -38,6 +38,8 @@ mod io_utils;
 pub mod pairhmm;
 #[path = "org/broadinstitute/hellbender/engine/ReadWalker.rs"]
 mod read_walker;
+#[path = "org/broadinstitute/hellbender/tools/walkers/ReferenceConfidenceVariantContextMerger.rs"]
+pub mod reference_confidence_variant_context_merger;
 #[path = "org/broadinstitute/hellbender/engine/ReferenceWalker.rs"]
 mod reference_walker;
 #[path = "org/broadinstitute/hellbender/utils/SimpleInterval.rs"]

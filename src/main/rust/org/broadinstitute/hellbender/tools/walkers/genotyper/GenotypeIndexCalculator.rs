@@ -28,12 +28,15 @@ pub fn indexOfFirstGenotypeWithAllele(ploidy: u32, allele: u32) -> Result<i64, S
 }
 
 pub fn genotypeCount(ploidy: u32, allele_count: u32) -> Result<i32, String> {
-    let (ploidy, allele_count) = (java_int(ploidy)?, java_int(allele_count)?);
+    signed_genotype_count(java_int(ploidy)?, java_int(allele_count)?)
+}
+
+fn signed_genotype_count(ploidy: i32, allele_count: i32) -> Result<i32, String> {
     let result = first_index(ploidy, allele_count)?;
     if result == -1 || result >= i64::from(i32::MAX) {
         let (n, k) = binomial_args(ploidy, allele_count);
-        let approx = approximate_binomial_diagnostic(n, k)?;
-        return Err(format!("java.lang.IllegalArgumentException: the number of genotypes is too large for ploidy {ploidy} and {allele_count} alleles: approx. {approx}"));
+        let message = approximate_binomial_diagnostic(n, k, ploidy, allele_count)?;
+        return Err(format!("java.lang.IllegalArgumentException: {message}"));
     }
     Ok(result as i32)
 }
@@ -129,4 +132,63 @@ pub mod remapped {
         sorted.sort_unstable_by_key(|&(allele, _)| allele);
         super::calculateIndex(ploidy, sorted.into_iter().rev())
     }
+}
+
+/// GATK computeMaxAcceptableAlleleCount(int ploidy, int maxGenotypeCount).
+pub fn computeMaxAcceptableAlleleCount(
+    ploidy: i32,
+    max_genotype_count: i32,
+) -> Result<i32, String> {
+    use crate::genotype_math::{binomial_log, factorial_log, unary_double};
+    if ploidy < 0 {
+        return Err(format!(
+            "java.lang.IllegalArgumentException: negative ploidy {ploidy}"
+        ));
+    }
+    if ploidy == 1 {
+        return Ok(max_genotype_count);
+    }
+    let log_limit = unary_double("log", f64::from(max_genotype_count))?;
+    let x = unary_double(
+        "exp",
+        (factorial_log(ploidy as u32)? + log_limit) / f64::from(ploidy),
+    )?;
+    // Rust's saturating float-to-int cast matches Java d2i, including NaN.
+    let lower = (unary_double("floor", x)? as i32)
+        .wrapping_sub(ploidy)
+        .wrapping_sub(1);
+    let mut a = unary_double("ceil", x)? as i32;
+    while a >= lower {
+        let (n, k) = binomial_args(ploidy, a);
+        if log_limit >= binomial_log(n, k)? {
+            return Ok(a);
+        }
+        a = a.wrapping_sub(1);
+    }
+    Err("org.broadinstitute.hellbender.exceptions.GATKException$ShouldNeverReachHereException: This method must have implemented its search wrong.".into())
+}
+
+/// GATK newToOldGenotypeMap(int ploidy, int[] newToOldAlleleMap).
+pub fn newToOldGenotypeMap(
+    ploidy: i32,
+    new_to_old_allele_map: Option<&[i32]>,
+) -> Result<Vec<i32>, String> {
+    use crate::genotype_allele_counts::GenotypeAlleleCounts;
+    let map = new_to_old_allele_map
+        .ok_or("java.lang.IllegalArgumentException: Null object is not allowed here.")?;
+    let allele_count =
+        i32::try_from(map.len()).map_err(|_| "allele map exceeds the Java int range")?;
+    let count = signed_genotype_count(ploidy, allele_count)?;
+    if count < 0 {
+        return Err(format!("java.lang.NegativeArraySizeException: {count}"));
+    }
+    let mut result = vec![0; count as usize];
+    // The Java iterator constructs first(ploidy) even when count is zero.
+    if ploidy < 0 {
+        return Err("java.lang.IllegalArgumentException: the ploidy must be 0 or greater".into());
+    }
+    for genotype in GenotypeAlleleCounts::iterable(ploidy as u32, allele_count as u32)? {
+        result[genotype.index() as usize] = remapped::alleleCountsToIndex(&genotype, map)?;
+    }
+    Ok(result)
 }

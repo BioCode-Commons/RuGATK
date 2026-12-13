@@ -18,7 +18,9 @@ const LOCK: &str = include_str!("commons-math3-3.5.sha256");
 
 enum Primitive {
     Binomial(i32, i32),
-    ApproximateBinomial(i32, i32),
+    ApproximateBinomial(i32, i32, i32, i32),
+    UnaryDouble(&'static str, &'static str, f64),
+    BinomialLog(i32, i32),
     FactorialLog(i32),
     Log10E,
 }
@@ -35,7 +37,23 @@ impl Primitive {
         };
         let request = match name {
             Some("binomial") => Self::Binomial(integer()?, integer()?),
-            Some("approx") => Self::ApproximateBinomial(integer()?, integer()?),
+            Some("approx") => {
+                Self::ApproximateBinomial(integer()?, integer()?, integer()?, integer()?)
+            }
+            Some(name @ ("log" | "exp" | "floor" | "ceil")) => {
+                let hi = integer()? as u32;
+                let lo = integer()? as u32;
+                let value = f64::from_bits((u64::from(hi) << 32) | u64::from(lo));
+                match name {
+                    "exp" => {
+                        Self::UnaryDouble("org/apache/commons/math3/util/FastMath", "exp", value)
+                    }
+                    "log" => Self::UnaryDouble("java/lang/Math", "log", value),
+                    "floor" => Self::UnaryDouble("java/lang/Math", "floor", value),
+                    _ => Self::UnaryDouble("java/lang/Math", "ceil", value),
+                }
+            }
+            Some("binomialLog") => Self::BinomialLog(integer()?, integer()?),
             Some("factorialLog") => Self::FactorialLog(integer()?),
             Some("log10E") => Self::Log10E,
             _ => return Err("unknown genotype math operation".into()),
@@ -59,7 +77,24 @@ impl Primitive {
                     .j()?;
                 Ok(result.to_string())
             }
-            Self::ApproximateBinomial(n, k) => {
+            Self::UnaryDouble(class, method, value) => {
+                let v = env
+                    .call_static_method(class, method, "(D)D", &[value.into()])?
+                    .d()?;
+                Ok((v.to_bits() as i64).to_string())
+            }
+            Self::BinomialLog(n, k) => {
+                let v = env
+                    .call_static_method(
+                        COMMONS,
+                        "binomialCoefficientLog",
+                        "(II)D",
+                        &[n.into(), k.into()],
+                    )?
+                    .d()?;
+                Ok((v.to_bits() as i64).to_string())
+            }
+            Self::ApproximateBinomial(n, k, ploidy, allele_count) => {
                 let value = env
                     .call_static_method(
                         COMMONS,
@@ -76,8 +111,20 @@ impl Primitive {
                         &[value.into()],
                     )?
                     .l()?;
-                let arguments = env.new_object_array(1, "java/lang/Object", boxed)?;
-                let format = env.new_string("%.0f")?;
+                let arguments = env.new_object_array(3, "java/lang/Object", JObject::null())?;
+                env.set_object_array_element(&arguments, 2, boxed)?;
+                for (index, number) in [ploidy, allele_count].into_iter().enumerate() {
+                    let number = env
+                        .call_static_method(
+                            "java/lang/Integer",
+                            "valueOf",
+                            "(I)Ljava/lang/Integer;",
+                            &[number.into()],
+                        )?
+                        .l()?;
+                    env.set_object_array_element(&arguments, index as i32, number)?;
+                }
+                let format = env.new_string("the number of genotypes is too large for ploidy %d and %d alleles: approx. %.0f")?;
                 let result = env
                     .call_static_method(
                         "java/lang/String",

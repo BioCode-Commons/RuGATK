@@ -1,9 +1,11 @@
-//! Reuse one Java arithmetic session per calling thread.
+//! Reuse one external-library JVM in a Rust helper process per calling thread.
 use std::{
     cell::RefCell,
+    env,
     fmt::Write as _,
     io::{self, BufRead, BufReader, Write},
-    process::{Child, ChildStdin, ChildStdout, Stdio},
+    path::PathBuf,
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
 };
 
 struct Session {
@@ -14,19 +16,45 @@ struct Session {
 
 impl Session {
     fn start() -> Result<Self, String> {
-        let mut child =
-            crate::htsjdk_io::java_command("org.biocodecommons.rugatk.io.GenotypeMath")?
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()
-                .map_err(|e| format!("Cannot start genotype math adapter: {e}"))?;
-        let input = child.stdin.take().expect("piped Java stdin");
-        let output = BufReader::new(child.stdout.take().expect("piped Java stdout"));
-        Ok(Self {
+        let worker = match env::var_os("RUGATK_GENOTYPE_MATH_BIN") {
+            Some(path) => PathBuf::from(path),
+            None => env::current_exe()
+                .map_err(|e| format!("Cannot locate genotype math helper: {e}"))?
+                .with_file_name(format!("gatk-genotype-math{}", env::consts::EXE_SUFFIX)),
+        };
+        let mut child = Command::new(&worker)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                format!(
+                    "Cannot start genotype math helper {}: {e}",
+                    worker.display()
+                )
+            })?;
+        let input = child.stdin.take().expect("piped helper stdin");
+        let output = BufReader::new(child.stdout.take().expect("piped helper stdout"));
+        let mut session = Self {
             child,
             input,
             output,
-        })
+        };
+        let mut reply = String::new();
+        session
+            .output
+            .read_line(&mut reply)
+            .map_err(|e| e.to_string())?;
+        if reply.trim_end_matches(['\r', '\n']) == "READY" {
+            Ok(session)
+        } else {
+            Err(format!(
+                "Cannot initialize genotype math helper: {}",
+                reply
+                    .trim_end()
+                    .strip_prefix("ERR ")
+                    .unwrap_or("missing startup response")
+            ))
+        }
     }
 
     fn evaluate(&mut self, request: &str) -> io::Result<Result<String, String>> {

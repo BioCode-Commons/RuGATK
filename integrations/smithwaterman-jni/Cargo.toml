@@ -11,5 +11,5 @@ crate-type = ["cdylib"]
 path = "src/main/rust/org/broadinstitute/hellbender/utils/smithwaterman/SmithWatermanJni.rs"
 
 [dependencies]
-gatk-rs = { path = "../.." }
+gatk-rs = { path = "../..", default-features = false }
 jni = { version = "=0.21.1", default-features = false }

@@ -186,6 +186,11 @@ impl GenotypeAlleleCounts {
     }
 
     pub fn log10_combination_count(&self) -> Result<f64, String> {
+        self.log10CombinationCount()
+    }
+
+    #[allow(non_snake_case)] // Same method name as the upstream Java class.
+    pub fn log10CombinationCount(&self) -> Result<f64, String> {
         let ploidy_log = crate::genotype_math::factorial_log(self.ploidy)?;
         let mut allele_sum = 0.0;
         for &(_, copies) in self.allele_counts() {

@@ -15,12 +15,15 @@ pub mod flag_stat;
 pub mod genotype_allele_counts;
 #[path = "org/broadinstitute/hellbender/tools/walkers/genotyper/GenotypeIndexCalculator.rs"]
 pub mod genotype_index_calculator;
+#[path = "bridge/genotype_math.rs"]
+mod genotype_math;
 #[path = "org/broadinstitute/hellbender/tools/GetSampleName.rs"]
 pub mod get_sample_name;
 #[path = "bridge/htsjdk_io.rs"]
 mod htsjdk_io;
 #[path = "org/broadinstitute/hellbender/utils/io/IOUtils.rs"]
 mod io_utils;
+#[cfg(feature = "jdk-math")]
 #[path = "org/broadinstitute/hellbender/utils/pairhmm/Log10PairHMM.rs"]
 pub mod pairhmm;
 #[path = "org/broadinstitute/hellbender/engine/ReadWalker.rs"]

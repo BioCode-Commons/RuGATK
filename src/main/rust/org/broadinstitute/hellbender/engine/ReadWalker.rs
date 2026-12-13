@@ -1,15 +1,10 @@
-//! Local count traversal shared by CountReads and CountBases.
+//! Traverse local alignments decoded by HTSJDK.
 
 use std::{
     fs::{self, File},
-    io::{self, BufRead, BufReader, Read},
-    path::{Path, PathBuf},
-    process::{Command, Stdio},
+    io::{self, BufRead, BufReader},
+    path::Path,
 };
-
-use noodles_fasta as fasta;
-use noodles_sam as sam;
-use noodles_util::alignment;
 
 #[path = "ReadsPathDataSource.rs"]
 pub(crate) mod source;
@@ -76,22 +71,6 @@ fn parse_options(args: &[String]) -> Result<Options<'_>, String> {
     Ok(options)
 }
 
-fn sequence_dictionary(path: &Path) -> io::Result<Dictionary> {
-    let fasta_path = match path.extension().and_then(|s| s.to_str()) {
-        Some("gz") => path.with_extension(""),
-        _ => PathBuf::from(path),
-    };
-    let dict_path = fasta_path.with_extension("dict");
-    let dict = File::open(&dict_path)
-        .map_err(|err| io::Error::new(err.kind(), format!("{}: {err}", dict_path.display())))?;
-    let header = sam::io::Reader::new(BufReader::new(dict)).read_header()?;
-    Ok(header
-        .reference_sequences()
-        .iter()
-        .map(|(name, record)| (name.to_vec(), record.length().get() as i32))
-        .collect())
-}
-
 fn validate_dictionary(reference: &Dictionary, reads: &Header, cram: bool) -> io::Result<()> {
     let mut common = 0;
     for (name, length, _) in &reads.seqs {
@@ -121,34 +100,23 @@ fn apply(
     }
     Ok(())
 }
-fn visit_records<R: Read>(
-    mut reader: alignment::io::Reader<R>,
-    dictionary: Option<&Dictionary>,
-    cram: bool,
-    wellformed: bool,
-    visitor: Option<&mut Visit<'_>>,
-) -> io::Result<Header> {
-    let source = reader.read_header()?;
-    let header = Header::from_noodles(&source);
-    if let Some(dictionary) = dictionary {
-        validate_dictionary(dictionary, &header, cram)?;
-    }
-    if let Some(visit) = visitor {
-        for record in reader.records(&source) {
-            let read = ReadData::from_noodles(record?.as_ref(), &source)?;
-            apply(visit, &read, &header, wellformed)?;
-        }
-    }
-    Ok(header)
-}
 
-fn visit_htsjdk(
+fn traverse(
+    options: &Options<'_>,
     input: &Path,
-    reference: Option<&str>,
-    cram: bool,
-    wellformed: bool,
     visitor: Option<&mut Visit<'_>>,
 ) -> io::Result<Header> {
+    let reference = options.reference;
+    let cram = BufReader::new(File::open(input)?)
+        .fill_buf()?
+        .starts_with(b"CRAM");
+    if cram && reference.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "CRAM input requires --reference (-R)",
+        ));
+    }
+    let wellformed = !options.disable_all && !options.disable_wellformed;
     let mode = if visitor.is_some() {
         "records"
     } else {
@@ -185,77 +153,6 @@ fn visit_htsjdk(
         parse().map_err(|e| e.to_string())
     })
     .map_err(io::Error::other)
-}
-
-fn visit_cram(
-    input: &Path,
-    reference: &str,
-    dictionary: &Dictionary,
-    wellformed: bool,
-    visitor: Option<&mut Visit<'_>>,
-) -> io::Result<Header> {
-    // HTSlib streams CRAM records against the indexed reference. All read
-    // filters and aggregations run on this same decoded record stream.
-    let mode = if visitor.is_some() { "-h" } else { "-H" };
-    let mut child = Command::new("samtools")
-        .args(["view", "--no-PG", mode, "-T", reference, "--"])
-        .arg(input)
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|err| {
-            io::Error::new(
-                err.kind(),
-                format!("CRAM input requires samtools on PATH: {err}"),
-            )
-        })?;
-    let stdout = child.stdout.take().expect("piped stdout");
-    let result = alignment::io::Reader::new(stdout)
-        .and_then(|reader| visit_records(reader, Some(dictionary), true, wellformed, visitor));
-    let status = child.wait()?;
-    let header = result?;
-    if !status.success() {
-        return Err(io::Error::other(format!("samtools exited with {status}")));
-    }
-    Ok(header)
-}
-
-fn traverse(
-    options: &Options<'_>,
-    input: &Path,
-    visitor: Option<&mut Visit<'_>>,
-) -> io::Result<Header> {
-    let mut file = BufReader::new(File::open(input)?);
-    let prefix = file.fill_buf()?;
-    let cram = prefix.starts_with(b"CRAM");
-    let wellformed = !options.disable_all && !options.disable_wellformed;
-    if cram && options.reference.is_none() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "CRAM input requires --reference (-R)",
-        ));
-    }
-    if crate::htsjdk_io::use_htsjdk().map_err(io::Error::other)? {
-        return visit_htsjdk(input, options.reference, cram, wellformed, visitor);
-    }
-    let dictionary = if let Some(reference) = options.reference {
-        let dict = sequence_dictionary(Path::new(reference))?;
-        fasta::io::indexed_reader::Builder::default().build_from_path(reference)?;
-
-        Some(dict)
-    } else {
-        None
-    };
-    if cram {
-        return visit_cram(
-            input,
-            options.reference.unwrap(),
-            dictionary.as_ref().unwrap(),
-            wellformed,
-            visitor,
-        );
-    }
-    let reader = alignment::io::Reader::new(file)?;
-    visit_records(reader, dictionary.as_ref(), cram, wellformed, visitor)
 }
 
 pub(crate) fn visit<'a>(

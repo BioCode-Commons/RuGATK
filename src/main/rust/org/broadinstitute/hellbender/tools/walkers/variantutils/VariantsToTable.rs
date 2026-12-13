@@ -1,41 +1,11 @@
 //! Port of org.broadinstitute.hellbender.tools.walkers.variantutils.VariantsToTable.
 use crate::io_utils::write_outputs;
 use crate::variant_walker::{open_input, symbolic, Header, Options, Record, SITE_COLUMNS};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::{
     io::{self, BufRead, Write},
     path::{Path, PathBuf},
 };
-fn java_double(value: f64) -> Result<String, String> {
-    // JDK 17's FloatingDecimal may emit a longer mantissa than a shortest-roundtrip
-    // conversion for very large integral doubles and subnormals.
-    if value.is_subnormal() || (value.is_finite() && value.abs() > 9_007_199_254_740_992.0) {
-        return Err("JDK 17 rendering of extreme QUAL values is unsupported".into());
-    }
-    if value.is_infinite() {
-        return Ok(if value.is_sign_negative() {
-            "-Infinity"
-        } else {
-            "Infinity"
-        }
-        .into());
-    }
-    if value.is_nan() {
-        return Ok("NaN".into());
-    }
-    Ok(if value != 0.0 && !(0.001..1e7).contains(&value.abs()) {
-        let s = format!("{value:e}");
-        let (m, e) = s.split_once('e').unwrap();
-        format!("{m}{}E{e}", if m.contains('.') { "" } else { ".0" })
-    } else {
-        let s = value.to_string();
-        if s.contains('.') {
-            s
-        } else {
-            format!("{s}.0")
-        }
-    })
-}
 
 fn missing(key: &str, strict: bool) -> Result<String, String> {
     if strict {
@@ -71,12 +41,10 @@ fn site_value(
             None if rec.alts.is_empty() => ".".into(),
             None => rec.alts.join(","),
         },
-        "QUAL" if rec.htsjdk => rec.columns[5].into(),
-        "QUAL" => java_double(rec.qual)?,
+        "QUAL" => rec.columns[5].into(),
         "FILTER" => match rec.columns[6] {
             "." | "PASS" => "PASS".into(),
-            filters if rec.htsjdk => filters.replace(';', ","),
-            filters => java_filter_order(filters),
+            filters => filters.replace(';', ","),
         },
         "TYPE" => rec.variant_type().into(),
         "MULTI-ALLELIC" => (rec.alts.len() > 1).to_string(),
@@ -144,23 +112,6 @@ fn site_value(
         _ => return missing(key, strict),
     };
     Ok(value)
-}
-
-// HTSJDK builds this set with Java HashSet(Collection). Iteration visits buckets in index order.
-fn java_filter_order(raw: &str) -> String {
-    let mut filters = raw.split(';').collect::<Vec<_>>();
-    let capacity = ((filters.len() as f32 / 0.75 + 1.0) as usize)
-        .next_power_of_two()
-        .max(16);
-    filters.sort_by_key(|s| {
-        let hash = s
-            .encode_utf16()
-            .fold(0u32, |h, c| h.wrapping_mul(31).wrapping_add(c as u32));
-        (hash ^ (hash >> 16)) as usize & (capacity - 1)
-    });
-    let mut seen = HashSet::new();
-    filters.retain(|s| seen.insert(*s));
-    filters.join(",")
 }
 
 fn genotype_value(

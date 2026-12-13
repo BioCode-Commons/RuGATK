@@ -2,6 +2,8 @@
 //!
 //! Reference: [Log10PairHMM and PairHMMModel](https://github.com/broadinstitute/gatk/tree/0cde69eed30339f5978cbb1ac6e5cf3662f9e1f8/src/main/java/org/broadinstitute/hellbender/utils/pairhmm).
 //! Each call scores one prepared read against one nonempty haplotype.
+//! Enable `jdk-math` and attach the scoring thread to the same JDK runtime
+//! used by GATK to provide its elementary math functions.
 
 #[path = "../MathUtils.rs"]
 mod math_utils;
@@ -10,8 +12,7 @@ mod model;
 #[path = "../QualityUtils.rs"]
 mod quality_utils;
 
-pub use math_utils::{ElementaryMath, Log10Math, NativeMath};
-#[cfg(feature = "jdk-math")]
+pub use math_utils::Log10Math;
 #[path = "JdkMath.rs"]
 pub mod jdk_math;
 use model::{qual_to_trans_probs_log10, Transitions};
@@ -47,9 +48,7 @@ const IMPOSSIBLE: Cell = Cell {
     deleted: f64::NEG_INFINITY,
 };
 
-/// Returns log10 P(read | haplotype) using native floating-point operations.
-/// For the verified JDK configuration, use `log10_likelihood_with_math` with
-/// a `Log10Math` wrapping `jdk_math::JdkMath` (Cargo feature `jdk-math`).
+/// Returns log10 P(read | haplotype) using the supplied JVM for elementary math.
 ///
 /// Set `tristate_correction` to true for the GATK default mismatch emission.
 /// Each quality slice must have the length of `read`. Gap qualities span 0–127.
@@ -57,25 +56,13 @@ const IMPOSSIBLE: Cell = Cell {
 /// rows. Bases are compared as bytes, with uppercase N matching every base.
 /// Computation takes O(read length × haplotype length) time and O(haplotype
 /// length) space.
-pub fn log10_likelihood(
-    haplotype: &[u8],
-    read: &[u8],
-    quality: Qualities<'_>,
-    mode: Log10Mode,
-    tristate_correction: bool,
-) -> Result<f64, &'static str> {
-    static NATIVE: Log10Math<NativeMath> = Log10Math::new(NativeMath);
-    log10_likelihood_with_math(haplotype, read, quality, mode, tristate_correction, &NATIVE)
-}
-
-/// Scores one read using an explicit elementary-math backend and its cache.
 pub fn log10_likelihood_with_math(
     haplotype: &[u8],
     read: &[u8],
     quality: Qualities<'_>,
     mode: Log10Mode,
     tristate_correction: bool,
-    math: &Log10Math<impl ElementaryMath>,
+    math: &Log10Math<'_>,
 ) -> Result<f64, &'static str> {
     math.ops.check()?;
     if haplotype.is_empty() {

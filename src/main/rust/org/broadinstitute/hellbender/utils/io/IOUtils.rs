@@ -66,9 +66,31 @@ pub(crate) fn write_outputs<F>(paths: &[&Path], inputs: &[PathBuf], write: F) ->
 where
     F: FnOnce(&mut [BufWriter<File>]) -> Result<(), String>,
 {
+    write_output_paths(paths, inputs, |staged| {
+        let mut streams = staged
+            .iter()
+            .map(|path| File::options().write(true).open(path).map(BufWriter::new))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        write(&mut streams)?;
+        for stream in &mut streams {
+            stream.flush().map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn write_output_paths<F>(
+    paths: &[&Path],
+    inputs: &[PathBuf],
+    write: F,
+) -> Result<(), String>
+where
+    F: FnOnce(&[PathBuf]) -> Result<(), String>,
+{
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut stages: Vec<Pending> = Vec::new();
-    let mut streams = Vec::new();
+    let mut staged_paths = Vec::new();
     for &path in paths {
         let target = target_path(path)?;
         if inputs.iter().any(|p| same_file(&target, p))
@@ -95,7 +117,7 @@ where
             backed_up: false,
         };
         let new_path = stage.temp.join("new");
-        let stream = File::create(&new_path).map_err(|e| e.to_string())?;
+        File::create(&new_path).map_err(|e| e.to_string())?;
         if stage.target.exists() {
             File::options()
                 .write(true)
@@ -104,16 +126,12 @@ where
             let permissions = fs::metadata(&stage.target)
                 .map_err(|e| e.to_string())?
                 .permissions();
-            fs::set_permissions(new_path, permissions).map_err(|e| e.to_string())?;
+            fs::set_permissions(&new_path, permissions).map_err(|e| e.to_string())?;
         }
-        streams.push(BufWriter::new(stream));
+        staged_paths.push(new_path);
         stages.push(stage);
     }
-    write(&mut streams)?;
-    for stream in &mut streams {
-        stream.flush().map_err(|e| e.to_string())?;
-    }
-    drop(streams);
+    write(&staged_paths)?;
     let install = (|| -> std::io::Result<()> {
         for stage in &mut stages {
             if stage.target.exists() {

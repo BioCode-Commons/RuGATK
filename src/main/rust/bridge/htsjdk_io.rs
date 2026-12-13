@@ -1,22 +1,12 @@
 //! One JVM per input stream. The pinned HTSJDK decodes each record before it crosses this boundary.
-use sha2::{Digest, Sha256};
 use std::{
     env,
     ffi::OsStr,
-    fs::File,
-    io::{self, BufRead, BufReader, Read},
-    path::PathBuf,
+    io::{self, BufRead, BufReader, Read, Write},
+    path::{Path, PathBuf},
     process::{Child, ChildStdout, Command, Stdio},
     sync::OnceLock,
 };
-
-pub(crate) fn use_htsjdk() -> Result<bool, String> {
-    match env::var("RUGATK_IO").as_deref() {
-        Ok("htsjdk") | Err(env::VarError::NotPresent) => Ok(true),
-        Ok("alternative") => Ok(false),
-        _ => Err("RUGATK_IO must be htsjdk or alternative".into()),
-    }
-}
 
 pub(crate) struct JavaStream {
     child: Option<Child>,
@@ -66,15 +56,19 @@ impl Drop for JavaStream {
 
 const RELEASE_SHA256: &str = "882e180707e0e6887885853fc486fa54098620fe9a80bdcdaaa655c7e3861365";
 
-fn verified_release() -> Result<&'static PathBuf, String> {
+fn verified_release(bridge: &Path) -> Result<&'static PathBuf, String> {
     static RELEASE: OnceLock<Result<PathBuf, String>> = OnceLock::new();
     RELEASE.get_or_init(|| {
         let path = env::var_os("GATK_LOCAL_JAR").or_else(|| env::var_os("GATK_JAR"))
             .map(PathBuf::from).ok_or("Set GATK_LOCAL_JAR to the official GATK 4.7.0.0 local jar")?;
-        let mut file = File::open(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-        let mut digest = Sha256::new();
-        io::copy(&mut file, &mut digest).map_err(|error| error.to_string())?;
-        let actual = format!("{:x}", digest.finalize());
+        let java = env::var_os("JAVA").unwrap_or_else(|| "java".into());
+        let run = Command::new(java).arg("-cp").arg(bridge)
+            .arg("org.biocodecommons.rugatk.io.ReleaseDigest").arg(&path)
+            .output().map_err(|e| format!("Cannot verify the GATK local jar: {e}"))?;
+        if !run.status.success() {
+            return Err(format!("Cannot read release digest: {}", String::from_utf8_lossy(&run.stderr).trim()));
+        }
+        let actual = std::str::from_utf8(&run.stdout).map_err(|e| e.to_string())?.trim();
         if actual != RELEASE_SHA256 {
             return Err(format!("The HTSJDK compatibility backend requires the official GATK 4.7.0.0 local jar (SHA-256 {RELEASE_SHA256}, found {actual})"));
         }
@@ -82,16 +76,22 @@ fn verified_release() -> Result<&'static PathBuf, String> {
     }).as_ref().map_err(Clone::clone)
 }
 
-pub(crate) fn open_stream(class: &str, args: &[&OsStr]) -> Result<JavaStream, String> {
+pub(crate) fn java_command(class: &str) -> Result<Command, String> {
+    if let Some(mode) = env::var_os("RUGATK_IO") {
+        if mode != "htsjdk" {
+            return Err("RUGATK_IO must be htsjdk for the production backend".into());
+        }
+    }
     let bridge = env::var_os("RUGATK_BRIDGE_JAR")
         .map(PathBuf::from)
         .or_else(|| env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join("rugatk-htsjdk.jar"))))
         .filter(|path| path.is_file())
         .ok_or("Build the HTSJDK adapter with scripts/build_htsjdk_bridge.sh and set RUGATK_BRIDGE_JAR")?;
-    let classpath = env::join_paths([bridge.as_path(), verified_release()?.as_path()])
+    let classpath = env::join_paths([bridge.as_path(), verified_release(&bridge)?.as_path()])
         .map_err(|e| e.to_string())?;
     let java = env::var_os("JAVA").unwrap_or_else(|| "java".into());
-    let mut child = Command::new(java)
+    let mut command = Command::new(java);
+    command
         .args([
             "-Dsamjdk.use_async_io_read_samtools=false",
             "-Dsamjdk.use_async_io_write_samtools=true",
@@ -100,7 +100,12 @@ pub(crate) fn open_stream(class: &str, args: &[&OsStr]) -> Result<JavaStream, St
             "-cp",
         ])
         .arg(classpath)
-        .arg(class)
+        .arg(class);
+    Ok(command)
+}
+
+pub(crate) fn open_stream(class: &str, args: &[&OsStr]) -> Result<JavaStream, String> {
+    let mut child = java_command(class)?
         .args(args)
         .stdout(Stdio::piped())
         .spawn()
@@ -121,4 +126,28 @@ pub(crate) fn with_stream<T>(
     let result = read(&mut stream)?;
     io::copy(&mut stream, &mut io::sink()).map_err(|err| err.to_string())?;
     Ok(result)
+}
+
+pub(crate) fn with_stdin<T>(
+    class: &str,
+    args: &[&OsStr],
+    send: impl FnOnce(&mut dyn Write) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut child = java_command(class)?
+        .args(args)
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Cannot start HTSJDK writer: {e}"))?;
+    let mut input = child.stdin.take().expect("piped Java stdin");
+    let result = send(&mut input);
+    drop(input);
+    if result.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    let value = result?;
+    if !status.success() {
+        return Err(format!("HTSJDK writer exited with {status}"));
+    }
+    Ok(value)
 }

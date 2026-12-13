@@ -1,12 +1,10 @@
-//! ReferenceWalker FASTA output, including HTSJDK-compatible index and dictionary files.
-use crate::{htsjdk_io, io_utils::write_outputs, variant_walker::Interval};
-use md5::{Digest, Md5};
-use noodles_fasta as fasta;
+//! ReferenceWalker traversal with HTSJDK FASTA input, output, index and dictionary.
+use crate::{htsjdk_io, io_utils::write_output_paths, variant_walker::Interval};
 use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
-    fs::{self, File},
-    io::{BufRead, Write},
+    fs,
+    io::BufRead,
     path::{Path, PathBuf},
 };
 
@@ -95,94 +93,62 @@ impl Args {
 
 pub(crate) type Dictionary = Vec<(String, i32)>;
 
-enum ReferenceInput {
-    Htsjdk(PathBuf),
-    Native(Box<fasta::io::IndexedReader<fasta::io::BufReader<File>>>),
-}
+struct ReferenceInput(PathBuf);
 
 const REFERENCE_CLASS: &str = "org.biocodecommons.rugatk.io.ReferenceInput";
 
 impl ReferenceInput {
     fn open(path: &Path) -> Result<(Self, Dictionary), String> {
-        if htsjdk_io::use_htsjdk()? {
-            let dictionary = htsjdk_io::with_stream(
-                REFERENCE_CLASS,
-                &[path.as_os_str(), OsStr::new("dictionary")],
-                |reader| {
-                    reader
-                        .lines()
-                        .map(|line| {
-                            let line = line.map_err(|e| e.to_string())?;
-                            let (name, length) = line
-                                .split_once('\t')
-                                .ok_or("invalid HTSJDK dictionary row")?;
-                            let length = length
-                                .parse::<i32>()
-                                .map_err(|_| "invalid HTSJDK contig length")?;
-                            Ok((name.to_string(), length))
-                        })
-                        .collect::<Result<Dictionary, String>>()
-                },
-            )?;
-            Ok((Self::Htsjdk(path.to_owned()), dictionary))
-        } else {
-            let reader = fasta::io::indexed_reader::Builder::default()
-                .build_from_path(path)
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-            let dictionary = reader
-                .index()
-                .as_ref()
-                .iter()
-                .map(|r| {
-                    let length = i32::try_from(r.length())
-                        .map_err(|_| "reference contig exceeds GATK length limit")?;
-                    Ok((r.name().to_string(), length))
-                })
-                .collect::<Result<Dictionary, String>>()?;
-            Ok((Self::Native(Box::new(reader)), dictionary))
-        }
+        let dictionary = htsjdk_io::with_stream(
+            REFERENCE_CLASS,
+            &[path.as_os_str(), OsStr::new("dictionary")],
+            |reader| {
+                reader
+                    .lines()
+                    .map(|line| {
+                        let line = line.map_err(|e| e.to_string())?;
+                        let (name, length) = line
+                            .split_once('\t')
+                            .ok_or("invalid HTSJDK dictionary row")?;
+                        let length = length
+                            .parse::<i32>()
+                            .map_err(|_| "invalid HTSJDK contig length")?;
+                        Ok((name.to_string(), length))
+                    })
+                    .collect::<Result<Dictionary, String>>()
+            },
+        )?;
+        Ok((Self(path.to_owned()), dictionary))
     }
 
-    fn visit<F>(&mut self, intervals: &[Interval], mut visit: F) -> Result<(), String>
+    fn visit<F>(&self, intervals: &[Interval], mut visit: F) -> Result<(), String>
     where
         F: FnMut(&Interval, Vec<u8>) -> Result<(), String>,
     {
-        match self {
-            Self::Native(reader) => {
-                for iv in intervals {
-                    let label = format!("{}:{}-{}", iv.contig, iv.start, iv.end);
-                    let region = label.parse().map_err(|e| format!("{label}: {e}"))?;
-                    let record = reader.query(&region).map_err(|e| e.to_string())?;
-                    visit(iv, record.sequence().as_ref().to_vec())?;
-                }
+        // Keep the argument list bounded and use one JVM for each batch of slices.
+        for batch in intervals.chunks(128) {
+            let mut args = vec![self.0.as_os_str().to_owned(), OsString::from("slices")];
+            for iv in batch {
+                args.extend([
+                    OsString::from(&iv.contig),
+                    iv.start.to_string().into(),
+                    iv.end.to_string().into(),
+                ]);
             }
-            Self::Htsjdk(path) => {
-                // Keep the argument list bounded and use one JVM for each batch of slices.
-                for batch in intervals.chunks(128) {
-                    let mut args = vec![path.as_os_str().to_owned(), OsString::from("slices")];
-                    for iv in batch {
-                        args.extend([
-                            OsString::from(&iv.contig),
-                            iv.start.to_string().into(),
-                            iv.end.to_string().into(),
-                        ]);
-                    }
-                    let argv = args.iter().map(OsString::as_os_str).collect::<Vec<_>>();
-                    htsjdk_io::with_stream(REFERENCE_CLASS, &argv, |reader| {
-                        for iv in batch {
-                            let mut bases = vec![0; (iv.end - iv.start + 1) as usize];
-                            reader
-                                .read_exact(&mut bases)
-                                .map_err(|e| format!("truncated HTSJDK reference slice: {e}"))?;
-                            visit(iv, bases)?;
-                        }
-                        if !reader.fill_buf().map_err(|e| e.to_string())?.is_empty() {
-                            return Err("extra HTSJDK reference bytes".into());
-                        }
-                        Ok(())
-                    })?;
+            let argv = args.iter().map(OsString::as_os_str).collect::<Vec<_>>();
+            htsjdk_io::with_stream(REFERENCE_CLASS, &argv, |reader| {
+                for iv in batch {
+                    let mut bases = vec![0; (iv.end - iv.start + 1) as usize];
+                    reader
+                        .read_exact(&mut bases)
+                        .map_err(|e| format!("truncated HTSJDK reference slice: {e}"))?;
+                    visit(iv, bases)?;
                 }
-            }
+                if !reader.fill_buf().map_err(|e| e.to_string())?.is_empty() {
+                    return Err("extra HTSJDK reference bytes".into());
+                }
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -281,7 +247,7 @@ where
     P: FnOnce(&[Interval], &Dictionary) -> Result<T, String>,
     T: FnMut(&Interval, Vec<u8>) -> Result<Vec<u8>, String>,
 {
-    let (mut reader, reference_dictionary) = ReferenceInput::open(&opts.reference)?;
+    let (reader, reference_dictionary) = ReferenceInput::open(&opts.reference)?;
     if !dict_path(&opts.reference).is_file() && !with_suffix(&opts.reference, ".dict").is_file() {
         return Err(format!(
             "missing reference sequence dictionary for {}",
@@ -322,65 +288,52 @@ where
             .map(PathBuf::from)
             .filter(|p| p.is_file()),
     );
-    write_outputs(&[out, &fai, &dict], &inputs, |streams| {
-        let [fasta, idx, dictionary] = streams else {
-            unreachable!()
-        };
-        let io_err = |e: std::io::Error| e.to_string();
-        dictionary.write_all(b"@HD\tVN:1.6\n").map_err(io_err)?;
-        let mut offset = 0u64;
-        let mut id = 0;
-        reader.visit(&intervals, |iv, mut sequence| {
-            id += 1;
-            let region_text = format!("{}:{}-{}", iv.contig, iv.start, iv.end);
-            if sequence.len() != (iv.end - iv.start + 1) as usize {
-                return Err(format!("truncated reference sequence at {region_text}"));
-            }
-            for b in &mut sequence {
-                *b = match b.to_ascii_uppercase() {
-                    c @ (b'A' | b'C' | b'G' | b'T' | b'N') => c,
-                    b'R' | b'Y' | b'K' | b'M' | b'S' | b'W' | b'B' | b'D' | b'H' | b'V' => b'N',
-                    _ => return Err(format!("invalid reference base at {region_text}")),
-                };
-            }
-            let bases = transform(iv, sequence)?;
-            if bases.is_empty() || !bases.iter().all(|b| b".ACGTNRYKMSWBDHV".contains(b)) {
-                return Err(format!(
-                    "empty or invalid output sequence for {region_text}"
-                ));
-            }
-            let header = format!(">{id} {region_text}\n");
-            fasta.write_all(header.as_bytes()).map_err(io_err)?;
-            offset += header.len() as u64;
-            writeln!(
-                idx,
-                "{id}\t{}\t{offset}\t{}\t{}",
-                bases.len(),
-                opts.width,
-                opts.width + 1
-            )
-            .map_err(io_err)?;
-            writeln!(
-                dictionary,
-                "@SQ\tSN:{id}\tLN:{}\tM5:{:x}",
-                bases.len(),
-                Md5::digest(&bases)
-            )
-            .map_err(io_err)?;
-            for line in bases.chunks(opts.width) {
-                fasta
-                    .write_all(line)
-                    .and_then(|_| fasta.write_all(b"\n"))
-                    .map_err(io_err)?;
-                offset += line.len() as u64 + 1;
-            }
-            Ok(())
-        })?;
-        fasta
-            .flush()
-            .and_then(|_| idx.flush())
-            .and_then(|_| dictionary.flush())
-            .map_err(io_err)
+    write_output_paths(&[out, &fai, &dict], &inputs, |paths| {
+        let width = opts.width.to_string();
+        let count = intervals.len().to_string();
+        let args = [
+            paths[0].as_os_str(),
+            paths[1].as_os_str(),
+            paths[2].as_os_str(),
+            OsStr::new(&width),
+            OsStr::new(&count),
+        ];
+        htsjdk_io::with_stdin(
+            "org.biocodecommons.rugatk.io.ReferenceOutput",
+            &args,
+            |stream| {
+                reader.visit(&intervals, |iv, mut sequence| {
+                    let region_text = format!("{}:{}-{}", iv.contig, iv.start, iv.end);
+                    if sequence.len() != (iv.end - iv.start + 1) as usize {
+                        return Err(format!("truncated reference sequence at {region_text}"));
+                    }
+                    for b in &mut sequence {
+                        *b = match b.to_ascii_uppercase() {
+                            c @ (b'A' | b'C' | b'G' | b'T' | b'N') => c,
+                            b'R' | b'Y' | b'K' | b'M' | b'S' | b'W' | b'B' | b'D' | b'H' | b'V' => {
+                                b'N'
+                            }
+                            _ => return Err(format!("invalid reference base at {region_text}")),
+                        };
+                    }
+                    let bases = transform(iv, sequence)?;
+                    if bases.is_empty() || !bases.iter().all(|b| b".ACGTNRYKMSWBDHV".contains(b)) {
+                        return Err(format!(
+                            "empty or invalid output sequence for {region_text}"
+                        ));
+                    }
+                    for field in [region_text.as_bytes(), &bases] {
+                        let length = i32::try_from(field.len())
+                            .map_err(|_| "FASTA writer record exceeds HTSJDK length limit")?;
+                        stream
+                            .write_all(&length.to_be_bytes())
+                            .and_then(|_| stream.write_all(field))
+                            .map_err(|e| e.to_string())?;
+                    }
+                    Ok(())
+                })
+            },
+        )
     })
 }
 

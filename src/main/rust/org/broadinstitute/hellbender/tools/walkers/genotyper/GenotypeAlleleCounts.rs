@@ -96,7 +96,7 @@ impl GenotypeAlleleCounts {
     pub fn iterable(
         ploidy: u32,
         allele_count: u32,
-    ) -> Result<impl ExactSizeIterator<Item = Self>, &'static str> {
+    ) -> Result<impl ExactSizeIterator<Item = Self>, String> {
         let limit = genotype_count(ploidy, allele_count)?;
         let mut current = Self::first(ploidy);
         Ok((0..limit).map(move |index| {
@@ -185,16 +185,11 @@ impl GenotypeAlleleCounts {
             .fold(0.0, |sum, &(allele, count)| sum + f(allele, count))
     }
 
-    pub fn log10_combination_count(&self) -> f64 {
-        fn log_factorial(n: u32) -> f64 {
-            if n <= 20 {
-                ((1..=u64::from(n)).product::<u64>() as f64).ln()
-            } else {
-                (2..=n).map(|i| f64::from(i).ln()).sum()
-            }
-        }
-        let sum = self.sum_over_allele_indices_and_counts(|_, n| log_factorial(n));
-        (log_factorial(self.ploidy) - sum) * std::f64::consts::LOG10_E
+    pub fn log10_combination_count(&self) -> Result<f64, String> {
+        let args = std::iter::once(self.ploidy)
+            .chain(self.allele_counts().iter().map(|&(_, copies)| copies));
+        let bits = crate::genotype_math::evaluate("log", args)?;
+        Ok(f64::from_bits(bits as u64))
     }
 
     pub fn compare_to(&self, other: &Self) -> Ordering {

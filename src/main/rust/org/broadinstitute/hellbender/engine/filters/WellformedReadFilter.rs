@@ -1,4 +1,4 @@
-//! The default ReadWalker filter, applied in Rust after either decoder.
+//! The default ReadWalker filter, applied to an HTSJDK alignment record in Rust.
 use crate::read_walker::source::{Header, ReadData};
 use std::io;
 

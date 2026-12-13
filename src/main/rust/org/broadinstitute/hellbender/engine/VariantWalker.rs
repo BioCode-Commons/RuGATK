@@ -1,10 +1,9 @@
 //! Shared local VCF input and argument handling for native variant walkers.
 use crate::htsjdk_io;
-use flate2::read::MultiGzDecoder;
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::fs;
+use std::io::BufRead;
 pub(crate) const SITE_COLUMNS: [&str; 8] = [
     "#CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER", "INFO",
 ];
@@ -153,7 +152,6 @@ impl Interval {
 }
 
 pub(crate) struct Header {
-    htsjdk: bool,
     pub(crate) lengths: BTreeMap<String, i32>,
     intervals: Vec<Interval>,
     pub(crate) info: Vec<(String, bool)>,
@@ -173,7 +171,7 @@ impl Header {
     }
 }
 
-fn read_header(reader: &mut dyn BufRead, htsjdk: bool) -> Result<Header, String> {
+fn read_header(reader: &mut dyn BufRead) -> Result<Header, String> {
     let mut lines = reader.lines();
     let version = lines
         .next()
@@ -188,7 +186,6 @@ fn read_header(reader: &mut dyn BufRead, htsjdk: bool) -> Result<Header, String>
         ));
     }
     let mut header = Header {
-        htsjdk,
         lengths: BTreeMap::new(),
         intervals: Vec::new(),
         info: Vec::new(),
@@ -280,59 +277,37 @@ fn meta_fields(line: &str) -> Result<BTreeMap<String, String>, String> {
 pub(crate) fn open_vcf(
     path: &str,
     require_index: bool,
-) -> Result<(Box<dyn BufRead>, Header), String> {
+) -> Result<(htsjdk_io::JavaStream, Header), String> {
     let lower = path.to_ascii_lowercase();
     let compressed = [".gz", ".gzip", ".bgz", ".bgzf"]
         .iter()
         .any(|suffix| lower.ends_with(suffix));
-    let htsjdk = htsjdk_io::use_htsjdk()?;
-    let mut reader: Box<dyn BufRead> = if htsjdk {
-        let index = if require_index || compressed {
-            "true"
-        } else {
-            "false"
-        };
-        let mut stream = htsjdk_io::open_stream(
-            "org.biocodecommons.rugatk.io.VariantInput",
-            &[OsStr::new(path), OsStr::new(index)],
-        )?;
-        let mut signature = String::new();
-        stream
-            .read_line(&mut signature)
-            .map_err(|e| e.to_string())?;
-        if signature.trim_end() != "RuGATK-HTSJDK-variant-1" {
-            return Err("invalid HTSJDK variant transport signature".into());
-        }
-        Box::new(stream)
+    let index = if require_index || compressed {
+        "true"
     } else {
-        if compressed && !std::path::Path::new(&format!("{path}.tbi")).is_file() {
-            return Err(format!(
-                "a tabix index is required for block-compressed input {path}"
-            ));
-        }
-        let mut file = BufReader::new(File::open(path).map_err(|e| format!("{path}: {e}"))?);
-        if file
-            .fill_buf()
-            .map_err(|e| e.to_string())?
-            .starts_with(&[0x1f, 0x8b])
-        {
-            Box::new(BufReader::new(MultiGzDecoder::new(file)))
-        } else {
-            Box::new(file)
-        }
+        "false"
     };
-    let header = read_header(&mut *reader, htsjdk)?;
-    Ok((reader, header))
+    let mut stream = htsjdk_io::open_stream(
+        "org.biocodecommons.rugatk.io.VariantInput",
+        &[OsStr::new(path), OsStr::new(index)],
+    )?;
+    let mut signature = String::new();
+    stream
+        .read_line(&mut signature)
+        .map_err(|e| e.to_string())?;
+    if signature.trim_end() != "RuGATK-HTSJDK-variant-1" {
+        return Err("invalid HTSJDK variant transport signature".into());
+    }
+    let header = read_header(&mut stream)?;
+    Ok((stream, header))
 }
 
 pub(crate) struct Record<'a> {
-    pub(crate) htsjdk: bool,
     pub(crate) columns: Vec<&'a str>,
     pub(crate) pos: i32,
     pub(crate) end: i32,
     pub(crate) reference: String,
     pub(crate) alts: Vec<String>,
-    pub(crate) qual: f64,
     pub(crate) info: BTreeMap<&'a str, &'a str>,
 }
 
@@ -386,25 +361,6 @@ impl<'a> Record<'a> {
                 alts.push(value);
             }
         }
-        let qual = if header.htsjdk {
-            columns[5]
-                .parse::<f64>()
-                .map_err(|_| "invalid HTSJDK QUAL")?
-        } else {
-            match columns[5] {
-                "." => -10.0,
-                text => {
-                    let q = text.parse::<f64>().map_err(|_| "invalid QUAL")?;
-                    if q < 0.0 && (q + 1.0).abs() < 0.00005 {
-                        -10.0
-                    } else if q < 0.0 {
-                        return Err("invalid QUAL".into());
-                    } else {
-                        (q / -10.0) * -10.0 + 0.0
-                    }
-                }
-            }
-        };
         if columns[6] == "0" {
             return Err("invalid VCF4 filter".into());
         }
@@ -444,13 +400,11 @@ impl<'a> Record<'a> {
             return Err("INFO/END precedes POS".into());
         }
         Ok(Self {
-            htsjdk: header.htsjdk,
             columns,
             pos,
             end,
             reference,
             alts,
-            qual,
             info,
         })
     }
@@ -481,7 +435,7 @@ impl<'a> Record<'a> {
         self.columns[9 + sample]
             .split(':')
             .nth(index)
-            .filter(|value| !(self.htsjdk && key == "GT" && *value == "~"))
+            .filter(|value| !(key == "GT" && *value == "~"))
     }
 
     pub(crate) fn genotype(&self, sample: usize) -> Result<Vec<Option<usize>>, String> {
@@ -528,19 +482,10 @@ impl<'a> Record<'a> {
     }
 }
 
-pub(crate) fn open_input(opts: &Options) -> Result<(Box<dyn BufRead>, Header), String> {
+pub(crate) fn open_input(opts: &Options) -> Result<(htsjdk_io::JavaStream, Header), String> {
     let input = opts.input.as_deref().unwrap();
     let (reader, mut header) = open_vcf(input, !opts.intervals.is_empty())?;
     if !opts.intervals.is_empty() {
-        if !header.htsjdk
-            && ![".idx", ".tbi"]
-                .iter()
-                .any(|suffix| std::path::Path::new(&format!("{input}{suffix}")).is_file())
-        {
-            return Err(format!(
-                "an index is required for interval queries on {input}"
-            ));
-        }
         header.intervals = opts
             .intervals
             .iter()

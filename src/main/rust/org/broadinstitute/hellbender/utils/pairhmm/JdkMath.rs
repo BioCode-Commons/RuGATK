@@ -5,21 +5,21 @@
 //! on each scoring thread, and pass it to `log10_likelihood_with_math`.
 //! This backend needs the matching JDK runtime. GATK classes are unnecessary.
 
-use super::ElementaryMath;
 use jni::errors::Result;
-use jni::objects::{GlobalRef, JStaticMethodID};
+use jni::objects::{GlobalRef, JStaticMethodID, JValue};
 use jni::signature::{Primitive, ReturnType};
 use jni::sys::jvalue;
 use jni::{AttachGuard, JavaVM};
 use std::cell::{Cell, RefCell};
 
-/// Thread-affine JNI handle for three static methods in `java.lang.Math`.
+/// Thread-affine JNI handle for the JDK math operations used by scalar PairHMM.
 pub struct JdkMath<'vm> {
     env: RefCell<AttachGuard<'vm>>,
     class: GlobalRef,
     pow: JStaticMethodID,
     log10: JStaticMethodID,
     log1p: JStaticMethodID,
+    pub(super) inv_ln10: f64,
     failed: Cell<bool>,
 }
 
@@ -32,12 +32,16 @@ impl<'vm> JdkMath<'vm> {
         let pow = env.get_static_method_id(&class, "pow", "(DD)D")?;
         let log10 = env.get_static_method_id(&class, "log10", "(D)D")?;
         let log1p = env.get_static_method_id(&class, "log1p", "(D)D")?;
+        let ln10 = env
+            .call_static_method(&class, "log", "(D)D", &[JValue::Double(10.0)])?
+            .d()?;
         Ok(Self {
             env: RefCell::new(env),
             class,
             pow,
             log10,
             log1p,
+            inv_ln10: 1.0 / ln10,
             failed: Cell::new(false),
         })
     }
@@ -66,20 +70,18 @@ impl<'vm> JdkMath<'vm> {
             }
         }
     }
-}
 
-impl ElementaryMath for JdkMath<'_> {
-    fn pow10(&self, x: f64) -> f64 {
+    pub(super) fn pow10(&self, x: f64) -> f64 {
         self.call(self.pow, &[jvalue { d: 10.0 }, jvalue { d: x }])
     }
-    fn log10(&self, x: f64) -> f64 {
+    pub(super) fn log10(&self, x: f64) -> f64 {
         self.call(self.log10, &[jvalue { d: x }])
     }
-    fn log1p(&self, x: f64) -> f64 {
+    pub(super) fn log1p(&self, x: f64) -> f64 {
         self.call(self.log1p, &[jvalue { d: x }])
     }
 
-    fn check(&self) -> std::result::Result<(), &'static str> {
+    pub(super) fn check(&self) -> std::result::Result<(), &'static str> {
         if self.failed.get() {
             Err("java.lang.Math invocation failed")
         } else {

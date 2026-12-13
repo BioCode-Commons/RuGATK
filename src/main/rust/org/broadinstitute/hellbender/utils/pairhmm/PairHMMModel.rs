@@ -1,7 +1,7 @@
 //! Transition probabilities from GATK PairHMMModel.
 
 use super::quality_utils::{qual_to_error_prob_log10, qual_to_prob_log10};
-use super::{ElementaryMath, Log10Math};
+use super::Log10Math;
 
 pub(super) struct Transitions {
     pub(super) insertion_open: f64,
@@ -16,7 +16,7 @@ pub(super) fn qual_to_trans_probs_log10(
     ins: u8,
     del: u8,
     gcp: u8,
-    math: &Log10Math<impl ElementaryMath>,
+    math: &Log10Math<'_>,
 ) -> Result<Transitions, &'static str> {
     if ins > 127 || del > 127 || gcp > 127 {
         return Err("gap quality exceeds the signed Java byte range");
@@ -32,9 +32,9 @@ pub(super) fn qual_to_trans_probs_log10(
     })
 }
 
-fn log_match_to_match(insertion: f64, deletion: f64, math: &Log10Math<impl ElementaryMath>) -> f64 {
+fn log_match_to_match(insertion: f64, deletion: f64, math: &Log10Math<'_>) -> f64 {
     // The transition cache uses the Jacobian table even in EXACT mode.
     let combined = insertion.max(deletion) + math.jacobian_correction((insertion - deletion).abs());
     let error = math.ops.pow10(combined).min(1.0);
-    math.ops.log1p(-error) * (1.0 / std::f64::consts::LN_10)
+    math.ops.log1p(-error) * math.ops.inv_ln10
 }

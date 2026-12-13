@@ -13,6 +13,6 @@ RUGATK_BACKEND=rust python3 gatk CountReads -I reads.bam
 target/release/gatk-rs --list
 ```
 
-The Python launcher defaults to upstream GATK. Selecting Rust runs the ported command with the original HTSJDK 5.0.0 decoder under Java 17. Set `RUGATK_IO=alternative` for the independent Rust readers, with samtools required for CRAM.
+The Python launcher defaults to upstream GATK. Select that path with the pinned release for jobs requiring upstream behavior across all inputs. The Rust commands implement selected options. They read inputs with the original HTSJDK 5.0.0 on Java 17 and use its FASTA writer for reference output.
 
-The Rust library provides scalar PairHMM, Smith–Waterman and genotype indexing. The optional `jdk-math` feature exposes the JDK-backed math interface. An optional JNI integration runs Rust Smith–Waterman inside the upstream HaplotypeCaller. [Hybrid caller usage](integrations/smithwaterman-jni/README.md)
+The Rust library implements the scalar PairHMM recurrence, Smith–Waterman alignment and genotype enumeration. PairHMM requires the `jdk-math` feature and uses `java.lang.Math` through JNI. Genotype indexing and combinatorial math call the original release. The optional hybrid caller runs Rust Smith–Waterman inside upstream HaplotypeCaller. [Hybrid caller usage](integrations/smithwaterman-jni/README.md)

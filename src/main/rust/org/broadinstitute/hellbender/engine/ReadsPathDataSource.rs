@@ -1,12 +1,4 @@
-//! Records exposed to the Rust walkers by HTSJDK and the optional noodles reader.
-use noodles_sam::{
-    self as sam,
-    alignment::{
-        record::cigar::op::Kind,
-        record_buf::data::field::{value::Array, Value},
-        Record,
-    },
-};
+//! Header and alignment records received from the HTSJDK reader.
 use std::{
     collections::BTreeMap,
     io::{self, Read},
@@ -42,154 +34,12 @@ pub(crate) fn invalid(s: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, s)
 }
 
-impl Header {
-    pub fn from_noodles(h: &sam::Header) -> Self {
-        let seqs = h
-            .reference_sequences()
-            .iter()
-            .map(|(name, seq)| {
-                let tags = seq
-                    .other_fields()
-                    .iter()
-                    .map(|(k, v)| (*k.as_ref(), v.to_vec()))
-                    .collect();
-                (name.to_vec(), seq.length().get() as i32, tags)
-            })
-            .collect();
-        let groups = h
-            .read_groups()
-            .iter()
-            .map(|(name, g)| {
-                let tags = g
-                    .other_fields()
-                    .iter()
-                    .map(|(k, v)| (*k.as_ref(), v.to_vec()))
-                    .collect();
-                (name.to_vec(), tags)
-            })
-            .collect();
-        Self { seqs, groups }
-    }
-}
-
-fn encoded_aux(value: Value) -> Vec<u8> {
-    if let Some(i) = value.as_int() {
-        let mut v = vec![b'i'];
-        v.extend(i.to_be_bytes());
-        return v;
-    }
-    let mut v = Vec::new();
-    match value {
-        Value::Character(b) => v.extend([b'A', b]),
-        Value::String(s) => {
-            v.push(b'Z');
-            v.extend(s.as_slice());
-        }
-        Value::Hex(s) => {
-            v.push(b'H');
-            v.extend(s.as_slice());
-        }
-        Value::Float(x) => {
-            v.push(b'f');
-            v.extend(x.to_bits().to_be_bytes());
-        }
-        Value::Array(a) => {
-            v.push(b'B');
-            macro_rules! array {
-                ($t:expr, $a:expr) => {{
-                    v.push($t);
-                    for n in $a {
-                        v.extend(n.to_be_bytes());
-                    }
-                }};
-            }
-            match a {
-                Array::Int8(a) => array!(b'c', a),
-                Array::UInt8(a) => array!(b'C', a),
-                Array::Int16(a) => array!(b's', a),
-                Array::UInt16(a) => array!(b'S', a),
-                Array::Int32(a) => array!(b'i', a),
-                Array::UInt32(a) => array!(b'I', a),
-                Array::Float(a) => array!(b'f', a),
-            }
-        }
-        _ => unreachable!("integer values handled above"),
-    }
-    v
-}
-
 impl ReadData {
     pub fn mapped(&self) -> bool {
         self.flags & 0x4 == 0 && self.reference != b"*" && self.start != 0
     }
     pub fn mate_mapped(&self) -> bool {
         self.flags & 0x8 == 0 && self.mate_reference != b"*" && self.mate_start != 0
-    }
-
-    pub fn from_noodles(r: &dyn Record, h: &sam::Header) -> io::Result<Self> {
-        let ref_id = r.reference_sequence_id(h).transpose()?;
-        let mate_id = r.mate_reference_sequence_id(h).transpose()?;
-        let contig = |id: Option<usize>| -> io::Result<Vec<u8>> {
-            match id {
-                None => Ok(b"*".to_vec()),
-                Some(i) => h
-                    .reference_sequences()
-                    .get_index(i)
-                    .map(|(n, _)| n.to_vec())
-                    .ok_or_else(|| invalid("unknown reference ID")),
-            }
-        };
-        let mut tags = Tags::new();
-        for field in r.data().iter() {
-            let (tag, val) = field?;
-            if tags
-                .insert(*tag.as_ref(), encoded_aux(val.try_into()?))
-                .is_some()
-            {
-                return Err(invalid("duplicate auxiliary tag"));
-            }
-        }
-        let mut cigar = Vec::new();
-        for op in r.cigar().iter() {
-            let op = op?;
-            let kind = match op.kind() {
-                Kind::Match => b'M',
-                Kind::Insertion => b'I',
-                Kind::Deletion => b'D',
-                Kind::Skip => b'N',
-                Kind::SoftClip => b'S',
-                Kind::HardClip => b'H',
-                Kind::Pad => b'P',
-                Kind::SequenceMatch => b'=',
-                Kind::SequenceMismatch => b'X',
-            };
-            cigar.push((op.len() as i32, kind));
-        }
-        Ok(Self {
-            name: r
-                .name()
-                .map(|n| n.to_vec())
-                .unwrap_or_else(|| b"*".to_vec()),
-            flags: r.flags()?.bits(),
-            reference: contig(ref_id)?,
-            ref_id: ref_id.map_or(-1, |i| i as i32),
-            start: r
-                .alignment_start()
-                .transpose()?
-                .map_or(0, |p| usize::from(p) as i32),
-            mapq: r.mapping_quality().transpose()?.map_or(255, u8::from),
-            mate_reference: contig(mate_id)?,
-            mate_id: mate_id.map_or(-1, |i| i as i32),
-            mate_start: r
-                .mate_alignment_start()
-                .transpose()?
-                .map_or(0, |p| usize::from(p) as i32),
-            tlen: r.template_length()?,
-            cigar,
-            bases: r.sequence().iter().collect(),
-            qualities: r.quality_scores().iter().collect::<io::Result<_>>()?,
-            tags,
-        })
     }
 }
 

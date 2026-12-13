@@ -109,12 +109,14 @@ pub(crate) fn iterator_with_reference(
                     return Err(Failure(2, format!("Input {pathname} must support random access to enable traversal by intervals. If it's a file, please index it using the bundled tool IndexFeatureFile")));
                 }
                 walker.onTraversalStart(env, &header)?;
-                return queryNextInterval(env, &reader, dict, intervals, walker);
+                let pipeline=crate::variant_walker_base::VariantWalkerBase::new(walker);
+                return queryNextInterval(env, &reader, dict, intervals, walker,&pipeline);
             }
         }
         walker.onTraversalStart(env, &header)?;
         let it = env.call_method(&reader, "iterator", "()Lhtsjdk/samtools/util/CloseableIterator;", &[])?.l()?;
-        consume(env, &it, None, walker)
+        let pipeline=crate::variant_walker_base::VariantWalkerBase::new(walker);
+        consume(env, &it, None, walker,&pipeline)
     })().map_err(|e| pending(env, e));
     let closed = env
         .call_method(&reader, "close", "()V", &[])

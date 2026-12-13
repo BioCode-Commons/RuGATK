@@ -10,6 +10,16 @@ pub(crate) const SITE_COLUMNS: [&str; 8] = [
 #[cfg(feature = "htsjdk-jni")]
 #[allow(non_snake_case)]
 pub(crate) trait VariantWalker {
+    fn makeVariantFilter(&self) -> crate::counting_variant_filter::CountingVariantFilter {
+        crate::variant_walker_base::makeVariantFilter()
+    }
+    fn makePreVariantFilterTransformer(&self) -> crate::variant_transformer::VariantTransformer {
+        crate::variant_transformer::VariantTransformer::identity()
+    }
+    fn makePostVariantFilterTransformer(&self) -> crate::variant_transformer::VariantTransformer {
+        crate::variant_transformer::VariantTransformer::identity()
+    }
+
     fn onTraversalStart(
         &mut self,
         _env: &mut jni::JNIEnv,

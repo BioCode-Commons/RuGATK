@@ -445,3 +445,23 @@ pub mod gatk_variant_context_utils;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/utils/variant/VcfUtils.rs"]
 pub mod vcf_utils;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/filters/VariantFilter.rs"]
+pub mod variant_filter;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/filters/VariantFilterLibrary.rs"]
+pub mod variant_filter_library;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/filters/CountingVariantFilter.rs"]
+pub mod counting_variant_filter;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/transformers/VariantTransformer.rs"]
+pub mod variant_transformer;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/VariantWalkerBase.rs"]
+mod variant_walker_base;

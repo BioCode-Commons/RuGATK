@@ -15,11 +15,19 @@ fn featureIsNovel(previous: Option<&SimpleInterval>, feature: &SimpleInterval) -
     previous.is_none_or(|before| !before.overlaps(Some(feature)))
 }
 
+fn location(env: &mut JNIEnv, record: &JObject) -> HtsResult<SimpleInterval> {
+    let contig = text(env, record, "getContig")?;
+    let start = env.call_method(record, "getStart", "()I", &[])?.i()?;
+    let stop = env.call_method(record, "getEnd", "()I", &[])?.i()?;
+    SimpleInterval::new(Some(&contig), start, stop)
+        .map_err(|e| crate::reference_types::Failure(3, e.to_string()))
+}
 pub(crate) fn consume(
     env: &mut JNIEnv,
     iterator: &JObject,
     previous: Option<&SimpleInterval>,
     walker: &mut impl VariantWalker,
+    pipeline: &crate::variant_walker_base::VariantWalkerBase,
 ) -> HtsResult<()> {
     let result = (|| {
         while env.call_method(iterator, "hasNext", "()Z", &[])?.z()? {
@@ -27,13 +35,23 @@ pub(crate) fn consume(
                 let record = env
                     .call_method(iterator, "next", "()Ljava/lang/Object;", &[])?
                     .l()?;
-                let contig = text(env, &record, "getContig")?;
-                let start = env.call_method(&record, "getStart", "()I", &[])?.i()?;
-                let stop = env.call_method(&record, "getEnd", "()I", &[])?.i()?;
-                let interval = SimpleInterval::new(Some(&contig), start, stop)
-                    .map_err(|e| crate::reference_types::Failure(3, e.to_string()))?;
-                if featureIsNovel(previous, &interval) {
-                    walker.apply(env, &record, &interval)?;
+                let original = if previous.is_some() {
+                    Some(location(env, &record)?)
+                } else {
+                    None
+                };
+                if original
+                    .as_ref()
+                    .is_some_and(|feature| !featureIsNovel(previous, feature))
+                {
+                    return Ok(());
+                }
+                if let Some(variant) = pipeline.getTransformedVariantStream(env, record)? {
+                    let interval = match original {
+                        Some(coordinates) if pipeline.preserves_record() => coordinates,
+                        _ => location(env, &variant)?,
+                    };
+                    walker.apply(env, &variant, &interval)?;
                 }
                 Ok(())
             })?;
@@ -54,6 +72,7 @@ pub(crate) fn queryNextInterval(
     dict: &JObject,
     intervals: &[GenomeLoc],
     walker: &mut impl VariantWalker,
+    pipeline: &crate::variant_walker_base::VariantWalkerBase,
 ) -> HtsResult<()> {
     let mut previous = None;
     for interval in intervals {
@@ -83,7 +102,7 @@ pub(crate) fn queryNextInterval(
                     ],
                 )?
                 .l()?;
-            consume(env, &query, previous.as_ref(), walker)?;
+            consume(env, &query, previous.as_ref(), walker, pipeline)?;
             SimpleInterval::new(Some(&name), interval.start, interval.stop)
                 .map_err(|e| crate::reference_types::Failure(3, e.to_string()))
         })?;

@@ -3,6 +3,8 @@
 pub mod allele_subsetting_utils;
 #[path = "org/broadinstitute/hellbender/utils/BaseUtils.rs"]
 pub mod base_utils;
+#[path = "org/broadinstitute/hellbender/utils/recalibration/covariates/ContextCovariate.rs"]
+pub mod context_covariate;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/CountBases.rs"]
 pub mod count_bases;

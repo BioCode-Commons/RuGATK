@@ -1,4 +1,6 @@
 //! Native implementations mapped to the matching GATK source package paths.
+#[path = "org/broadinstitute/hellbender/tools/walkers/genotyper/AlleleSubsettingUtils.rs"]
+pub mod allele_subsetting_utils;
 #[path = "org/broadinstitute/hellbender/tools/CountBases.rs"]
 pub mod count_bases;
 #[path = "org/broadinstitute/hellbender/tools/walkers/fasta/CountBasesInReference.rs"]
@@ -19,6 +21,8 @@ pub mod genotype_allele_counts;
 pub mod genotype_index_calculator;
 #[path = "bridge/genotype_math.rs"]
 mod genotype_math;
+#[path = "org/broadinstitute/hellbender/tools/walkers/genotyper/GenotypesCache.rs"]
+pub mod genotypes_cache;
 #[path = "org/broadinstitute/hellbender/tools/GetSampleName.rs"]
 pub mod get_sample_name;
 #[path = "bridge/htsjdk_io.rs"]

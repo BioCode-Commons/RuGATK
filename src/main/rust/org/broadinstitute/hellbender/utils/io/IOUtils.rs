@@ -142,3 +142,116 @@ where
     }
     Ok(())
 }
+
+#[cfg(feature = "htsjdk-jni")]
+#[allow(non_snake_case)]
+pub(crate) fn getPath<'j>(
+    env: &mut jni::JNIEnv<'j>,
+    value: &str,
+) -> crate::reference_types::HtsResult<jni::objects::JObject<'j>> {
+    use crate::reference_types::{exception_if, text, Failure};
+    use jni::objects::JObject;
+    let input = env.new_string(value)?;
+    let empty = env.new_object_array(0, "java/lang/String", JObject::null())?;
+    let from_string = |env: &mut jni::JNIEnv<'j>| {
+        Ok(env
+            .call_static_method(
+                "java/nio/file/Paths",
+                "get",
+                "(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;",
+                &[(&input).into(), (&empty).into()],
+            )?
+            .l()?)
+    };
+    let uri = match env.call_static_method(
+        "java/net/URI",
+        "create",
+        "(Ljava/lang/String;)Ljava/net/URI;",
+        &[(&input).into()],
+    ) {
+        Ok(uri) => uri.l()?,
+        Err(e) => {
+            if exception_if(env, "java/lang/IllegalArgumentException")?.is_some() {
+                return from_string(env);
+            }
+            return Err(e.into());
+        }
+    };
+    let scheme = env
+        .call_method(&uri, "getScheme", "()Ljava/lang/String;", &[])?
+        .l()?;
+    if scheme.is_null() {
+        return from_string(env);
+    }
+    if text(env, &scheme, "toString")? == "gs" {
+        return crate::bucket_utils::getPathOnGcs(env, value);
+    }
+    match env.call_static_method(
+        "java/nio/file/Paths",
+        "get",
+        "(Ljava/net/URI;)Ljava/nio/file/Path;",
+        &[(&uri).into()],
+    ) {
+        Ok(path) => Ok(path.l()?),
+        Err(error) => {
+            let Some(e) = exception_if(env, "java/nio/file/FileSystemNotFoundException")? else {
+                return Err(error.into());
+            };
+            let thread = env
+                .call_static_method(
+                    "java/lang/Thread",
+                    "currentThread",
+                    "()Ljava/lang/Thread;",
+                    &[],
+                )?
+                .l()?;
+            let loader = env
+                .call_method(
+                    thread,
+                    "getContextClassLoader",
+                    "()Ljava/lang/ClassLoader;",
+                    &[],
+                )?
+                .l()?;
+            if loader.is_null() {
+                env.throw(jni::objects::JThrowable::from(e))?;
+                return Err(error.into());
+            }
+            let map = env.new_object("java/util/HashMap", "()V", &[])?;
+            match env.call_static_method(
+                "java/nio/file/FileSystems",
+                "newFileSystem",
+                "(Ljava/net/URI;Ljava/util/Map;Ljava/lang/ClassLoader;)Ljava/nio/file/FileSystem;",
+                &[(&uri).into(), (&map).into(), (&loader).into()],
+            ) {
+                Ok(fs) => {
+                    let provider = env
+                        .call_method(
+                            fs.l()?,
+                            "provider",
+                            "()Ljava/nio/file/spi/FileSystemProvider;",
+                            &[],
+                        )?
+                        .l()?;
+                    Ok(env
+                        .call_method(
+                            provider,
+                            "getPath",
+                            "(Ljava/net/URI;)Ljava/nio/file/Path;",
+                            &[(&uri).into()],
+                        )?
+                        .l()?)
+                }
+                Err(e) => {
+                    if exception_if(env, "java/nio/file/ProviderNotFoundException")?.is_some() {
+                        return from_string(env);
+                    }
+                    if exception_if(env, "java/io/IOException")?.is_some() {
+                        return Err(Failure(2, format!("{value} is not a supported path")));
+                    }
+                    Err(e.into())
+                }
+            }
+        }
+    }
+}

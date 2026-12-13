@@ -86,15 +86,7 @@ fn loadFile(env: &mut JNIEnv, loaders: &JObject, properties: &JObject, raw: &str
     loadURI(env, loaders, properties, &uri)
 }
 fn prepare<'j>(env: &mut JNIEnv<'j>) -> HtsResult<JObject<'j>> {
-    let US = env
-        .get_static_field("java/util/Locale", "US", "Ljava/util/Locale;")?
-        .l()?;
-    env.call_static_method(
-        "java/util/Locale",
-        "setDefault",
-        "(Ljava/util/Locale;)V",
-        &[(&US).into()],
-    )?;
+    crate::utils::forceJVMLocaleToUSEnglish(env)?;
     let props = env.new_object("java/util/Properties", "()V", &[])?;
     for field in FIELDS {
         let key = env.new_string(field.key)?;

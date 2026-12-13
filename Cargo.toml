@@ -12,7 +12,7 @@ path = "src/main/rust/lib.rs"
 
 [[bin]]
 name = "gatk-rs"
-path = "src/main/rust/org/broadinstitute/hellbender/Main.rs"
+path = "src/main/rust/bridge/NativeMain.rs"
 
 [features]
 default = ["genotype-jni", "htsjdk-jni"]

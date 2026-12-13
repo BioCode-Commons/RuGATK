@@ -29,12 +29,22 @@ pub(crate) fn initialize(env: &mut JNIEnv) -> HtsResult<()> {
             &[],
         )?
         .l()?;
-    env.call_method(
-        &thread,
-        "setContextClassLoader",
-        "(Ljava/lang/ClassLoader;)V",
-        &[(&loader).into()],
-    )?;
+    let previous = env
+        .call_method(
+            &thread,
+            "getContextClassLoader",
+            "()Ljava/lang/ClassLoader;",
+            &[],
+        )?
+        .l()?;
+    if previous.is_null() {
+        env.call_method(
+            &thread,
+            "setContextClassLoader",
+            "(Ljava/lang/ClassLoader;)V",
+            &[(&loader).into()],
+        )?;
+    }
     let ctx = env.call_static_method(
         "org/apache/logging/log4j/core/config/Configurator", "initialize",
         "(Ljava/lang/ClassLoader;Lorg/apache/logging/log4j/core/config/ConfigurationSource;)Lorg/apache/logging/log4j/core/LoggerContext;",
@@ -77,36 +87,43 @@ pub(crate) fn initialize(env: &mut JNIEnv) -> HtsResult<()> {
 }
 pub(crate) fn log(env: &mut JNIEnv, owner: &str, level: &str, message: &str) -> HtsResult<()> {
     env.with_local_frame(6, |env| {
-        let name = env.new_string(owner)?;
-        let loader = env
-            .call_static_method(
-                "java/lang/ClassLoader",
-                "getSystemClassLoader",
-                "()Ljava/lang/ClassLoader;",
-                &[],
-            )?
-            .l()?;
-        let ctx = env
-            .call_static_method(
-                "org/apache/logging/log4j/LogManager",
-                "getContext",
-                "(Ljava/lang/ClassLoader;Z)Lorg/apache/logging/log4j/spi/LoggerContext;",
-                &[(&loader).into(), false.into()],
-            )?
-            .l()?;
-        let logger = env
-            .call_method(
-                &ctx,
-                "getLogger",
-                "(Ljava/lang/String;)Lorg/apache/logging/log4j/core/Logger;",
-                &[(&name).into()],
-            )?
-            .l()?;
+        let logger = getLogger(env, owner)?;
         let msg = env.new_string(message)?;
-        env.call_method(&logger, level, "(Ljava/lang/String;)V", &[(&msg).into()])?;
+        env.call_method(logger, level, "(Ljava/lang/String;)V", &[(&msg).into()])?;
         Ok(())
     })
 }
+
+#[allow(non_snake_case)]
+pub(crate) fn getLogger<'j>(env: &mut JNIEnv<'j>, owner: &str) -> HtsResult<JObject<'j>> {
+    let name = env.new_string(owner)?;
+    let loader = env
+        .call_static_method(
+            "java/lang/ClassLoader",
+            "getSystemClassLoader",
+            "()Ljava/lang/ClassLoader;",
+            &[],
+        )?
+        .l()?;
+    let ctx = env
+        .call_static_method(
+            "org/apache/logging/log4j/LogManager",
+            "getContext",
+            "(Ljava/lang/ClassLoader;Z)Lorg/apache/logging/log4j/spi/LoggerContext;",
+            &[(&loader).into(), false.into()],
+        )?
+        .l()?;
+    let logger = env
+        .call_method(
+            &ctx,
+            "getLogger",
+            "(Ljava/lang/String;)Lorg/apache/logging/log4j/core/Logger;",
+            &[(&name).into()],
+        )?
+        .l()?;
+    Ok(logger)
+}
+
 /// Preserve the formatting of java.lang.String.format used by ProgressMeter.
 pub(crate) fn format(env: &mut JNIEnv, pattern: &str, args: &[&JObject]) -> HtsResult<String> {
     let arr = env.new_object_array(args.len() as i32, "java/lang/Object", JObject::null())?;

@@ -338,3 +338,37 @@ pub(crate) fn setGlobalNIODefaultOptions(
     )?;
     setGlobalHttpNioDefaultOptions(env, retries)
 }
+
+#[allow(non_snake_case)]
+pub(crate) fn getPathOnGcs<'j>(env: &mut JNIEnv<'j>, value: &str) -> HtsResult<JObject<'j>> {
+    let empty = env.new_object_array(0, "java/lang/String", JObject::null())?;
+    // BucketUtils.getPathOnGcs splits the user's spelling, preserving trailing slashes.
+    let parts: Vec<_> = value.split('/').collect();
+    let Some(bucket) = parts.get(2) else {
+        return Err(Failure(
+            3,
+            format!(
+                "java.lang.ArrayIndexOutOfBoundsException: Index 2 out of bounds for length {}",
+                parts.len()
+            ),
+        ));
+    };
+    let bucket = env.new_string(bucket)?;
+    let sub = env.new_string(parts[3..].join("/"))?;
+    let fs = env
+        .call_static_method(
+            "com/google/cloud/storage/contrib/nio/CloudStorageFileSystem",
+            "forBucket",
+            "(Ljava/lang/String;)Lcom/google/cloud/storage/contrib/nio/CloudStorageFileSystem;",
+            &[(&bucket).into()],
+        )?
+        .l()?;
+    Ok(env
+        .call_method(
+            &fs,
+            "getPath",
+            "(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;",
+            &[(&sub).into(), (&empty).into()],
+        )?
+        .l()?)
+}

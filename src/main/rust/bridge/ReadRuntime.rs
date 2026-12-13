@@ -24,16 +24,22 @@ fn dependency_directory() -> HtsResult<PathBuf> {
 }
 
 pub(crate) fn with_jvm<T>(use_env: impl FnOnce(&mut JNIEnv) -> HtsResult<T>) -> HtsResult<T> {
-    with_read_runtime(false, use_env)
+    with_read_runtime(false, |env, _| use_env(env))
 }
 pub(crate) fn with_header_jvm<T>(
     use_env: impl FnOnce(&mut JNIEnv) -> HtsResult<T>,
+) -> HtsResult<T> {
+    with_read_runtime(true, |env, _| use_env(env))
+}
+/// Report whether the embedding caller had already attached the current thread to HotSpot.
+pub(crate) fn with_command_jvm<T>(
+    use_env: impl FnOnce(&mut JNIEnv, bool) -> HtsResult<T>,
 ) -> HtsResult<T> {
     with_read_runtime(true, use_env)
 }
 fn with_read_runtime<T>(
     header: bool,
-    use_env: impl FnOnce(&mut JNIEnv) -> HtsResult<T>,
+    use_env: impl FnOnce(&mut JNIEnv, bool) -> HtsResult<T>,
 ) -> HtsResult<T> {
     let dir = dependency_directory()?;
     let lock = if header || dir.join("rugatk-cloud-dependencies.jar").is_file() {
@@ -58,13 +64,18 @@ fn with_read_runtime<T>(
         }
         slot.as_ref().expect("VM initialized").clone()
     };
+    let already_attached = match jvm.get_env() {
+        Ok(_) => true,
+        Err(jni::errors::Error::JniCall(jni::errors::JniError::ThreadDetached)) => false,
+        Err(error) => return Err(error.into()),
+    };
     if header {
         crate::reference_jvm::with_verified_classpath(&jvm, &classpath, |env| {
-            Ok(use_env(env).map_err(|e| pending(env, e)))
+            Ok(use_env(env, already_attached).map_err(|e| pending(env, e)))
         })
         .map_err(|e| Failure(1, e))?
     } else {
-        with_env(&jvm, &classpath, use_env)
+        with_env(&jvm, &classpath, |env| use_env(env, already_attached))
     }
 }
 

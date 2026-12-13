@@ -1,4 +1,5 @@
 //! PrintReadsHeader.traverse and the Rust command-line entry point for local header I/O.
+const OWNER: &str = "org.broadinstitute.hellbender.tools.PrintReadsHeader";
 use crate::command_line_program::{Argument, Cardinality};
 use crate::gatk_tool::GATKTool;
 use crate::reference_types::{hts_path, pending, Failure, HtsResult as Result};
@@ -44,13 +45,15 @@ impl Options {
         values: Vec<(&Argument, Vec<String>)>,
         enabled: &mut Option<Vec<String>>,
     ) -> Result<Self> {
-        let mut opt = Self::default();
-        opt.verbosity = Some("INFO".to_owned());
+        let mut opt = Self {
+            verbosity: Some("INFO".to_owned()),
+            cloud_data: Some(config.cloudPrefetchBuffer()),
+            cloud_index: Some(config.cloudIndexPrefetchBuffer()),
+            retries: Some(config.gcsMaxRetries()),
+            payer: Some(config.gcsProjectForRequesterPays().to_owned()),
+            ..Self::default()
+        };
         opt.read_filters.discovered = config.discoveredReadFilters();
-        opt.retries = Some(config.gcsMaxRetries());
-        opt.payer = Some(config.gcsProjectForRequesterPays().to_owned());
-        opt.cloud_data = Some(config.cloudPrefetchBuffer());
-        opt.cloud_index = Some(config.cloudIndexPrefetchBuffer());
         opt.writers.createOutputBamIndex = config.createOutputBamIndex();
         opt.writers.outputCramVersion = Some(config.outputCramVersion().to_owned());
         for (field, values) in values {
@@ -62,29 +65,6 @@ impl Options {
             }
             let val = values.first().map(String::as_str);
             let boolean = val.is_some_and(|v| v.eq_ignore_ascii_case("true"));
-            let mut integer = || -> Result<i32> {
-                let raw = val.unwrap_or("null");
-                let string = env.new_string(raw)?;
-                match env.call_static_method(
-                    "java/lang/Integer",
-                    "parseInt",
-                    "(Ljava/lang/String;)I",
-                    &[(&string).into()],
-                ) {
-                    Ok(value) => Ok(value.i()?),
-                    Err(e) => {
-                        if env.exception_check()? {
-                            let exception = env.exception_occurred()?;
-                            env.exception_clear()?;
-                            if env.is_instance_of(&exception, "java/lang/NumberFormatException")? {
-                                return Err(Failure(1,format!("Argument {} has a bad value: {raw}. Failure constructing 'Integer' from the string '{raw}'.",field.name)));
-                            }
-                            env.throw(exception)?;
-                        }
-                        Err(e.into())
-                    }
-                }
-            };
             match field.name {
                 "seconds-between-progress-updates" => {
                     let v = val.unwrap_or("null");
@@ -126,23 +106,7 @@ impl Options {
                 "use-jdk-inflater" => opt.use_jdk_inflater = Some(boolean),
                 "gatk-config-file" => {}
                 "verbosity" => {
-                    if val.is_some_and(|v| !matches!(v, "ERROR" | "WARNING" | "INFO" | "DEBUG")) {
-                        let cls = env.find_class("htsjdk/samtools/util/Log$LogLevel")?;
-                        let opts = env
-                            .call_static_method(
-                                "org/broadinstitute/barclay/argparser/ArgumentDefinition",
-                                "getEnumOptions",
-                                "(Ljava/lang/Class;)Ljava/lang/String;",
-                                &[(&cls).into()],
-                            )?
-                            .l()?;
-                        return Err(bad_enum(
-                            field,
-                            val.unwrap(),
-                            &crate::reference_types::text(env, &opts, "toString")?,
-                        ));
-                    }
-                    opt.verbosity = val.map(str::to_owned);
+                    opt.verbosity = crate::command_line_program::verbosityValue(env, field, val)?
                 }
                 "read-validation-stringency" => {
                     if val.is_some_and(|v| !matches!(v, "SILENT" | "LENIENT" | "STRICT")) {
@@ -181,22 +145,34 @@ impl Options {
                         })
                         .transpose()?
                 }
-                "interval-padding" => opt.intervals.intervalPadding = Some(integer()?),
+                "interval-padding" => {
+                    opt.intervals.intervalPadding =
+                        Some(crate::command_line_program::integerValue(env, field, val)?)
+                }
                 "interval-exclusion-padding" => {
-                    opt.intervals.intervalExclusionPadding = Some(integer()?)
+                    opt.intervals.intervalExclusionPadding =
+                        Some(crate::command_line_program::integerValue(env, field, val)?)
                 }
                 "create-output-bam-index" => opt.writers.createOutputBamIndex = boolean,
                 "create-output-bam-md5" => opt.writers.createOutputBamMD5 = boolean,
                 "output-cram-version" => opt.writers.outputCramVersion = val.map(str::to_owned),
                 "create-output-variant-index" => opt.writers.createOutputVariantIndex = boolean,
                 "create-output-variant-md5" => opt.writers.createOutputVariantMD5 = boolean,
-                "cloud-prefetch-buffer" => opt.cloud_data = Some(integer()?),
-                "cloud-index-prefetch-buffer" => opt.cloud_index = Some(integer()?),
-                "gcs-max-retries" => opt.retries = Some(integer()?),
+                "cloud-prefetch-buffer" => {
+                    opt.cloud_data =
+                        Some(crate::command_line_program::integerValue(env, field, val)?)
+                }
+                "cloud-index-prefetch-buffer" => {
+                    opt.cloud_index =
+                        Some(crate::command_line_program::integerValue(env, field, val)?)
+                }
+                "gcs-max-retries" => {
+                    opt.retries = Some(crate::command_line_program::integerValue(env, field, val)?)
+                }
                 "gcs-project-for-requester-pays" => opt.payer = val.map(str::to_owned),
                 "max-variants-per-shard" => {
                     opt.writers.maxVariantsPerShard = {
-                        let n = integer()?;
+                        let n = crate::command_line_program::integerValue(env, field, val)?;
                         if n < 0 {
                             return Err(Failure(
                                 1,
@@ -350,6 +326,7 @@ fn execute_in_jvm(args: Vec<String>, env: &mut JNIEnv) -> Result<()> {
         crate::logging_utils::setLoggingLevel(env, verbosity)?;
         crate::command_line_program::instanceMainPostParseArgs(
             env,
+            OWNER,
             options.tmp_dir.as_deref(),
             options.use_jdk_deflater.unwrap_or(false),
             options.use_jdk_inflater.unwrap_or(false),
@@ -360,6 +337,7 @@ fn execute_in_jvm(args: Vec<String>, env: &mut JNIEnv) -> Result<()> {
         if !options.quiet {
             if let Err(e) = printStartupMessage(
                 env,
+                OWNER,
                 &start,
                 retries,
                 options.payer.as_deref(),
@@ -380,28 +358,29 @@ fn execute_in_jvm(args: Vec<String>, env: &mut JNIEnv) -> Result<()> {
         }
         let mut engine = None;
         let execution = (|| -> Result<()> {
-            toolInfo(env, "Initializing engine")?;
+            toolInfo(env, OWNER, "Initializing engine")?;
             engine = Some(GATKTool::onStartup(env, &options)?);
             let mut meter = crate::progress_meter::ProgressMeter::new(
                 options.seconds_between_updates.unwrap_or(10.0),
             )?;
-            toolInfo(env, "Done initializing engine")?;
+            toolInfo(env, OWNER, "Done initializing engine")?;
             meter.start(env)?;
             let path = options.output.as_deref().expect("validated output");
             traverse(env, engine.as_ref().expect("initialized"), path)?;
             toolInfo(
                 env,
+                OWNER,
                 &format!("Successfully wrote reads header to destination: {path}"),
             )?;
             meter.stop(env)
         })()
         .map_err(|e| pending(env, e));
-        let shutdown = toolInfo(env, "Shutting down engine");
+        let shutdown = toolInfo(env, OWNER, "Shutting down engine");
         let closed = engine.map_or(Ok(()), |v| v.close(env));
         let done = if options.quiet {
             Ok(())
         } else {
-            printCompletion(env, &start)
+            printCompletion(env, OWNER, &start)
         };
         execution.and(shutdown).and(closed).and(done)
     })();
@@ -522,8 +501,6 @@ const ARGUMENTS: &[Argument] = &[
     Argument {name:"read-validation-stringency",short:"VS",kind:"ValidationStringency",cardinality:Cardinality::Stringency,doc:"Validation stringency for all SAM/BAM/CRAM/SRA files read by this program.  The default stringency value SILENT can improve performance when processing a BAM file in which variable-length data (read, qualities, tags) do not otherwise need to be decoded."},
     // cmdline/argumentcollections/OptionalReferenceInputArgumentCollection.referenceInputPathSpecifier
     Argument {name:"reference",short:"R",kind:"GATKPath",cardinality:Cardinality::Optional,doc:"Reference sequence"},
-    // cmdline/CommandLineProgram.useJdkDeflater
-    Argument {name:"use-jdk-deflater",short:"jdk-deflater",kind:"Boolean",cardinality:Cardinality::Bool,doc:"Whether to use the JdkDeflater (as opposed to IntelDeflater)"},
-    // cmdline/CommandLineProgram.useJdkInflater
-    Argument {name:"use-jdk-inflater",short:"jdk-inflater",kind:"Boolean",cardinality:Cardinality::Bool,doc:"Whether to use the JdkInflater (as opposed to IntelInflater)"},
+    crate::command_line_program::useJdkDeflater,
+    crate::command_line_program::useJdkInflater,
 ];

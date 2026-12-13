@@ -12,9 +12,11 @@ def write_contents(original, archive):
         raise ValueError("Invalid header dependency names")
     counts = Counter(original.namelist())
     excluded = ("org/broadinstitute/hellbender/", "org/biocodecommons/",
-                "htsjdk/samtools/SAMRecordSparkCodec", "picard/")
+                "htsjdk/samtools/SAMRecordSparkCodec")
     for name in names:
-        if counts[name] != 1 or name.startswith(excluded):
+        if name.startswith("picard/") and name != "picard/cmdline/CommandLineProgram.class":
+            raise ValueError(f"Unexpected Picard command class {name}")
+        if counts[name] != 1 or (name.startswith(excluded) and name != "org/broadinstitute/hellbender/"):
             raise ValueError(f"Unexpected release dependency {name}")
         write_entry(archive, name, original.read(name))
 

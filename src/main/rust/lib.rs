@@ -43,6 +43,8 @@ mod io_utils;
 #[cfg(feature = "jdk-math")]
 #[path = "org/broadinstitute/hellbender/utils/genotyper/LikelihoodMatrix.rs"]
 pub mod likelihood_matrix;
+#[path = "org/broadinstitute/hellbender/Main.rs"]
+pub mod main_program;
 #[cfg(feature = "jdk-math")]
 #[path = "org/broadinstitute/hellbender/utils/pairhmm/Log10PairHMM.rs"]
 pub mod pairhmm;
@@ -374,3 +376,10 @@ mod config_factory;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/utils/config/GATKConfig.rs"]
 mod gatk_config;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/PrintBGZFBlockInformation.rs"]
+pub mod print_bgzf_block_information;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/Utils.rs"]
+mod utils;

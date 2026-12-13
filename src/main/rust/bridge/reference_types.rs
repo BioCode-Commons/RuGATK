@@ -106,3 +106,18 @@ pub(crate) fn get_sequences(env: &mut JNIEnv, dict: &JObject) -> HtsResult<Vec<(
     }
     Ok(records)
 }
+
+// Return an exception of the requested type, keeping other exceptions pending for the caller.
+pub(crate) fn exception_if<'j>(env: &mut JNIEnv<'j>, kind: &str) -> HtsResult<Option<JObject<'j>>> {
+    if !env.exception_check()? {
+        return Ok(None);
+    }
+    let exc = env.exception_occurred()?;
+    env.exception_clear()?;
+    if env.is_instance_of(&exc, kind)? {
+        Ok(Some(exc.into()))
+    } else {
+        env.throw(exc)?;
+        Ok(None)
+    }
+}

@@ -1,16 +1,17 @@
-//! Compression factory setup in CommandLineProgram.instanceMainPostParseArgs for the local read-header command.
+//! Shared GATK command-line parsing, runtime initialization and logging.
 #![allow(non_snake_case)]
 use crate::reference_types::HtsResult;
 use jni::JNIEnv;
 
 pub(crate) fn instanceMainPostParseArgs(
     env: &mut JNIEnv,
+    owner: &str,
     tmp_dir: Option<&str>,
-    useJdkDeflater: bool,
-    useJdkInflater: bool,
+    use_jdk_deflater: bool,
+    use_jdk_inflater: bool,
 ) -> HtsResult<()> {
-    initializeTmpDir(env, tmp_dir)?;
-    if !useJdkDeflater {
+    initializeTmpDir(env, owner, tmp_dir)?;
+    if !use_jdk_deflater {
         let factory =
             env.new_object("com/intel/gkl/compression/IntelDeflaterFactory", "()V", &[])?;
         env.call_static_method(
@@ -20,7 +21,7 @@ pub(crate) fn instanceMainPostParseArgs(
             &[(&factory).into()],
         )?;
     }
-    if !useJdkInflater {
+    if !use_jdk_inflater {
         let factory =
             env.new_object("com/intel/gkl/compression/IntelInflaterFactory", "()V", &[])?;
         env.call_static_method(
@@ -814,7 +815,11 @@ pub(crate) fn commandLineException(env: &mut JNIEnv, error: Failure) -> Failure 
 }
 
 /// CommandLineProgram's POSIX temporary-file probe. No contents are executed.
-fn tryToWriteAnExecutableFileAndWarnOnFailure(env: &mut JNIEnv, path: &JObject) -> HtsResult<()> {
+fn tryToWriteAnExecutableFileAndWarnOnFailure(
+    env: &mut JNIEnv,
+    owner: &str,
+    path: &JObject,
+) -> HtsResult<()> {
     let mut temp = JObject::null();
     let attempt = (|| -> HtsResult<()> {
         let fs = env
@@ -879,35 +884,45 @@ fn tryToWriteAnExecutableFileAndWarnOnFailure(env: &mut JNIEnv, path: &JObject) 
             )?
             .z()?
         {
-            eprintln!("WARN  PrintReadsHeader - User has permissions to create executable files within the configured temporary directory, but cannot execute those files. It is possible the directory has been mounted using the 'noexec' flag. This can cause issues for some GATK tools. You can specify a different directory using --tmp-dir");
+            crate::logging_utils::log(env, owner, "warn", "User has permissions to create executable files within the configured temporary directory, but cannot execute those files. It is possible the directory has been mounted using the 'noexec' flag. This can cause issues for some GATK tools. You can specify a different directory using --tmp-dir")?;
         }
         Ok(())
     })();
     if let Err(e) = attempt {
-        if !env.exception_check()? {
+        let Some(thrown) = crate::reference_types::exception_if(env, "java/lang/Exception")? else {
             return Err(e);
-        }
-        env.exception_clear()?;
-        eprintln!("WARN  PrintReadsHeader - Cannot create executable files within the configured temporary directory. It is possible this user does not have the proper permissions to execute files within this directory. This can cause issues for some GATK tools. You can specify a different directory using --tmp-dir");
+        };
+        crate::logging_utils::log(env, owner, "warn", "Cannot create executable files within the configured temporary directory. It is possible this user does not have the proper permissions to execute files within this directory. This can cause issues for some GATK tools. You can specify a different directory using --tmp-dir")?;
+        let logger = crate::logging_utils::getLogger(env, owner)?;
+        env.call_method(
+            logger,
+            "debug",
+            "(Ljava/lang/Object;)V",
+            &[(&thrown).into()],
+        )?;
     }
-    if env
-        .call_static_method(
-            "java/nio/file/Files",
-            "deleteIfExists",
-            "(Ljava/nio/file/Path;)Z",
-            &[(&temp).into()],
-        )
-        .is_err()
-    {
-        if env.exception_check()? {
-            env.exception_clear()?;
-        }
-        eprintln!("WARN  PrintReadsHeader - Failed to delete temp file for testing temp dir");
+    if let Err(e) = env.call_static_method(
+        "java/nio/file/Files",
+        "deleteIfExists",
+        "(Ljava/nio/file/Path;)Z",
+        &[(&temp).into()],
+    ) {
+        let Some(thrown) = crate::reference_types::exception_if(env, "java/lang/Exception")? else {
+            return Err(e.into());
+        };
+        let logger = crate::logging_utils::getLogger(env, owner)?;
+        let message = env.new_string("Failed to delete temp file for testing temp dir")?;
+        env.call_method(
+            logger,
+            "warn",
+            "(Ljava/lang/String;Ljava/lang/Throwable;)V",
+            &[(&message).into(), (&thrown).into()],
+        )?;
     }
     Ok(())
 }
 
-fn initializeTmpDir(env: &mut JNIEnv, value: Option<&str>) -> HtsResult<()> {
+fn initializeTmpDir(env: &mut JNIEnv, owner: &str, value: Option<&str>) -> HtsResult<()> {
     let prop = env.new_string("java.io.tmpdir")?;
     let name = if let Some(s) = value {
         s.to_owned()
@@ -973,7 +988,7 @@ fn initializeTmpDir(env: &mut JNIEnv, value: Option<&str>) -> HtsResult<()> {
         };
         return Err(Failure(2,format!("Failure working with the tmp directory {absolute}. Try changing the tmp dir with with --tmp-dir on the command line.  Exact error was {why}")));
     }
-    tryToWriteAnExecutableFileAndWarnOnFailure(env, &path)?;
+    tryToWriteAnExecutableFileAndWarnOnFailure(env, owner, &path)?;
     let absolute = env.new_string(absolute)?;
     env.call_static_method(
         "java/lang/System",
@@ -1007,7 +1022,6 @@ pub(crate) const QUIET: Argument = Argument {
     cardinality: Cardinality::Bool,
     doc: "Whether to suppress job-summary info on System.err.",
 };
-const TOOL_LOG: &str = "org.broadinstitute.hellbender.tools.PrintReadsHeader";
 
 fn system_property(env: &mut JNIEnv, name: &str) -> HtsResult<String> {
     let key = env.new_string(name)?;
@@ -1099,22 +1113,23 @@ fn attribute(env: &mut JNIEnv, attrs: &JObject, name: &str) -> HtsResult<String>
         text(env, &s, "toString")
     }
 }
-pub(crate) fn toolInfo(env: &mut JNIEnv, s: &str) -> HtsResult<()> {
-    crate::logging_utils::log(env, TOOL_LOG, "info", s)
+pub(crate) fn toolInfo(env: &mut JNIEnv, owner: &str, s: &str) -> HtsResult<()> {
+    crate::logging_utils::log(env, owner, "info", s)
 }
-fn printLibraryVersions(env: &mut JNIEnv, attrs: &JObject) -> HtsResult<()> {
+fn printLibraryVersions(env: &mut JNIEnv, owner: &str, attrs: &JObject) -> HtsResult<()> {
     for (label, key) in [
         ("HTSJDK Version", "htsjdk-Version"),
         ("Picard Version", "Picard-Version"),
         ("Built for Spark Version", "Spark-Version"),
     ] {
         let v = attribute(env, attrs, key)?;
-        toolInfo(env, &format!("{label}: {v}"))?;
+        toolInfo(env, owner, &format!("{label}: {v}"))?;
     }
     Ok(())
 }
 fn printSettings(
     env: &mut JNIEnv,
+    owner: &str,
     retries: i32,
     payer: Option<&str>,
     verbosity: &str,
@@ -1152,7 +1167,7 @@ fn printSettings(
                 } else {
                     text(env, &value, "toString")?
                 };
-                toolInfo(env, &format!("HTSJDK Defaults.{key} : {value}"))
+                toolInfo(env, owner, &format!("HTSJDK Defaults.{key} : {value}"))
             })?;
         }
         crate::config_factory::logConfigFields(env, config)?;
@@ -1160,7 +1175,11 @@ fn printSettings(
         let level = env
             .get_static_field("htsjdk/samtools/Defaults", "COMPRESSION_LEVEL", "I")?
             .i()?;
-        toolInfo(env, &format!("HTSJDK Defaults.COMPRESSION_LEVEL : {level}"))?;
+        toolInfo(
+            env,
+            owner,
+            &format!("HTSJDK Defaults.COMPRESSION_LEVEL : {level}"),
+        )?;
         for n in [
             "USE_ASYNC_IO_READ_FOR_SAMTOOLS",
             "USE_ASYNC_IO_WRITE_FOR_SAMTOOLS",
@@ -1169,10 +1188,10 @@ fn printSettings(
             let v = env
                 .get_static_field("htsjdk/samtools/Defaults", n, "Z")?
                 .z()?;
-            toolInfo(env, &format!("HTSJDK Defaults.{n} : {v}"))?;
+            toolInfo(env, owner, &format!("HTSJDK Defaults.{n} : {v}"))?;
         }
     }
-    for (factory, owner, name) in [
+    for (factory, factory_class, name) in [
         (
             "Deflater",
             "htsjdk/samtools/util/BlockCompressedOutputStream",
@@ -1186,7 +1205,7 @@ fn printSettings(
     ] {
         let v = env
             .call_static_method(
-                owner,
+                factory_class,
                 format!("getDefault{factory}Factory"),
                 format!("()Lhtsjdk/samtools/util/zip/{factory}Factory;"),
                 &[],
@@ -1199,6 +1218,7 @@ fn printSettings(
                 .z()?;
         toolInfo(
             env,
+            owner,
             &format!("{factory}: {}{name}", if using { "Intel" } else { "Jdk" }),
         )?;
     }
@@ -1206,17 +1226,19 @@ fn printSettings(
     let actual = env
         .call_method(config, "maxChannelReopens", "()I", &[])?
         .i()?;
-    toolInfo(env, &format!("GCS max retries/reopens: {actual}"))?;
+    toolInfo(env, owner, &format!("GCS max retries/reopens: {actual}"))?;
     match payer.filter(|s| !s.is_empty()) {
         Some(project) => toolInfo(
             env,
+            owner,
             &format!("Requester pays: enabled. Billed to: {project}"),
         ),
-        None => toolInfo(env, "Requester pays: disabled"),
+        None => toolInfo(env, owner, "Requester pays: disabled"),
     }
 }
 pub(crate) fn printStartupMessage(
     env: &mut JNIEnv,
+    owner: &str,
     start: &JObject,
     retries: i32,
     payer: Option<&str>,
@@ -1226,10 +1248,11 @@ pub(crate) fn printStartupMessage(
     let attrs = releaseManifest(env)?;
     let title = attribute(env, &attrs, "Implementation-Title")?;
     let version = attribute(env, &attrs, "Implementation-Version")?;
-    toolInfo(env, &"-".repeat(60))?;
-    toolInfo(env, &format!("{title} v{version}"))?;
+    toolInfo(env, owner, &"-".repeat(60))?;
+    toolInfo(env, owner, &format!("{title} v{version}"))?;
     toolInfo(
         env,
+        owner,
         "For support and documentation go to https://software.broadinstitute.org/gatk/",
     )?;
     let user = system_property(env, "user.name")?;
@@ -1247,19 +1270,20 @@ pub(crate) fn printStartupMessage(
     let arch = system_property(env, "os.arch")?;
     toolInfo(
         env,
+        owner,
         &format!("Executing as {user}@{host} on {os} v{ver} {arch}"),
     )?;
     let jvm = system_property(env, "java.vm.name")?;
     let runtime = system_property(env, "java.runtime.version")?;
-    toolInfo(env, &format!("Java runtime: {jvm} v{runtime}"))?;
+    toolInfo(env, owner, &format!("Java runtime: {jvm} v{runtime}"))?;
     let date = getDateTimeForDisplay(env, start)?;
-    toolInfo(env, &format!("Start Date/Time: {date}"))?;
-    toolInfo(env, &"-".repeat(60))?;
-    toolInfo(env, &"-".repeat(60))?;
-    printLibraryVersions(env, &attrs)?;
-    printSettings(env, retries, payer, verbosity, config)
+    toolInfo(env, owner, &format!("Start Date/Time: {date}"))?;
+    toolInfo(env, owner, &"-".repeat(60))?;
+    toolInfo(env, owner, &"-".repeat(60))?;
+    printLibraryVersions(env, owner, &attrs)?;
+    printSettings(env, owner, retries, payer, verbosity, config)
 }
-pub(crate) fn printCompletion(env: &mut JNIEnv, start: &JObject) -> HtsResult<()> {
+pub(crate) fn printCompletion(env: &mut JNIEnv, owner: &str, start: &JObject) -> HtsResult<()> {
     let end = now(env)?;
     let date = getDateTimeForDisplay(env, &end)?;
     let elapsed = env
@@ -1286,7 +1310,7 @@ pub(crate) fn printCompletion(env: &mut JNIEnv, start: &JObject) -> HtsResult<()
         )?
         .l()?;
     let value = text(env, &value, "toString")?;
-    eprintln!("[{date}] {TOOL_LOG} done. Elapsed time: {value} minutes.");
+    eprintln!("[{date}] {owner} done. Elapsed time: {value} minutes.");
     let runtime = env
         .call_static_method(
             "java/lang/Runtime",
@@ -1414,4 +1438,70 @@ pub(crate) fn validateGATKPaths(
         }
     }
     Ok(())
+}
+
+#[allow(non_upper_case_globals)]
+pub(crate) const useJdkDeflater: Argument = Argument {
+    name: "use-jdk-deflater",
+    short: "jdk-deflater",
+    kind: "Boolean",
+    cardinality: Cardinality::Bool,
+    doc: "Whether to use the JdkDeflater (as opposed to IntelDeflater)",
+};
+
+#[allow(non_upper_case_globals)]
+pub(crate) const useJdkInflater: Argument = Argument {
+    name: "use-jdk-inflater",
+    short: "jdk-inflater",
+    kind: "Boolean",
+    cardinality: Cardinality::Bool,
+    doc: "Whether to use the JdkInflater (as opposed to IntelInflater)",
+};
+
+pub(crate) fn integerValue(
+    env: &mut JNIEnv,
+    field: &Argument,
+    val: Option<&str>,
+) -> HtsResult<i32> {
+    let raw = val.unwrap_or("null");
+    let string = env.new_string(raw)?;
+    match env.call_static_method(
+        "java/lang/Integer",
+        "parseInt",
+        "(Ljava/lang/String;)I",
+        &[(&string).into()],
+    ) {
+        Ok(value) => Ok(value.i()?),
+        Err(e) => {
+            if env.exception_check()? {
+                let exception = env.exception_occurred()?;
+                env.exception_clear()?;
+                if env.is_instance_of(&exception, "java/lang/NumberFormatException")? {
+                    return Err(Failure(1,format!("Argument {} has a bad value: {raw}. Failure constructing 'Integer' from the string '{raw}'.",field.name)));
+                }
+                env.throw(exception)?;
+            }
+            Err(e.into())
+        }
+    }
+}
+pub(crate) fn verbosityValue(
+    env: &mut JNIEnv,
+    field: &Argument,
+    val: Option<&str>,
+) -> HtsResult<Option<String>> {
+    if val.is_some_and(|v| !matches!(v, "ERROR" | "WARNING" | "INFO" | "DEBUG")) {
+        let v = val.unwrap();
+        let cls = env.find_class("htsjdk/samtools/util/Log$LogLevel")?;
+        let opts = env
+            .call_static_method(
+                "org/broadinstitute/barclay/argparser/ArgumentDefinition",
+                "getEnumOptions",
+                "(Ljava/lang/Class;)Ljava/lang/String;",
+                &[(&cls).into()],
+            )?
+            .l()?;
+        return Err(Failure(1,format!("Argument {} has a bad value: {v}. '{v}' is not a valid value for {}. Allowed values are {}",field.name,field.kind,text(env,&opts,"toString")?)));
+    }
+    Ok(val.map(str::to_owned))
 }

@@ -1703,7 +1703,9 @@ org/broadinstitute/barclay/argparser/TaggedArgument.class
 org/broadinstitute/barclay/argparser/TaggedArgumentParser$ParsedArgument.class
 org/broadinstitute/barclay/argparser/TaggedArgumentParser.class
 org/broadinstitute/barclay/utils/Utils.class
+org/broadinstitute/hellbender/
 org/tukaani/xz/LZMAInputStream.class
 org/tukaani/xz/LZMAOutputStream.class
 org/tukaani/xz/rangecoder/RangeDecoderFromStream.class
 org/tukaani/xz/rangecoder/RangeEncoderToStream.class
+picard/cmdline/CommandLineProgram.class

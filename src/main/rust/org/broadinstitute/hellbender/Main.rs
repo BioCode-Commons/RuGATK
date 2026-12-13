@@ -1,7 +1,7 @@
 //! Native tool dispatch, corresponding to Main.java in GATK 4.7.0.0.
 use std::{env, process::ExitCode};
 
-use gatk_rs::{count_variants, variants_to_table};
+use crate::{count_variants, variants_to_table};
 
 /// Version fields from the checksum-locked GATK 4.7.0.0 release manifest.
 #[allow(non_snake_case)]
@@ -11,7 +11,8 @@ fn printVersionInfo() {
     );
 }
 
-fn main() -> ExitCode {
+#[allow(non_snake_case)]
+pub fn mainEntry() -> ExitCode {
     let argv: Vec<_> = env::args_os().skip(1).collect();
     let (tool, args) = match argv.split_first() {
         Some(parts) => parts,
@@ -25,8 +26,12 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     #[cfg(feature = "htsjdk-jni")]
+    if tool == "PrintBGZFBlockInformation" {
+        return crate::print_bgzf_block_information::run_os(args);
+    }
+    #[cfg(feature = "htsjdk-jni")]
     if tool == "PrintReadsHeader" {
-        return gatk_rs::print_reads_header::run_os(args);
+        return crate::print_reads_header::run_os(args);
     }
     if !matches!(tool, "-h" | "--help")
         && argv
@@ -37,26 +42,26 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     match tool {
-        "CountFalsePositives" => return gatk_rs::count_false_positives::run_cli_os(args),
+        "CountFalsePositives" => return crate::count_false_positives::run_cli_os(args),
         "CountVariants" => return count_variants::run_cli_os(args),
         _ => {}
     }
     let args: Vec<_> = env::args().skip(2).collect();
     let args = &args[..];
     let result = match tool {
-        "IndexFeatureFile" => return gatk_rs::index_feature_file::run_cli(args),
-        "CompareIntervalLists" => return gatk_rs::compare_interval_lists::run_cli(args),
-        "FastaReferenceMaker" => return gatk_rs::fasta_reference_maker::run_cli(args),
+        "IndexFeatureFile" => return crate::index_feature_file::run_cli(args),
+        "CompareIntervalLists" => return crate::compare_interval_lists::run_cli(args),
+        "FastaReferenceMaker" => return crate::fasta_reference_maker::run_cli(args),
         "FastaAlternateReferenceMaker" => {
-            return gatk_rs::fasta_alternate_reference_maker::run_cli(args)
+            return crate::fasta_alternate_reference_maker::run_cli(args)
         }
-        "CountBasesInReference" => return gatk_rs::count_bases_in_reference::run_cli(args),
+        "CountBasesInReference" => return crate::count_bases_in_reference::run_cli(args),
         "CountReads" | "CountBases" | "FlagStat" | "GetSampleName" => {
-            return gatk_rs::run_read_cli(tool, args)
+            return crate::run_read_cli(tool, args)
         }
         "VariantsToTable" => return variants_to_table::run_cli(args),
         "--list" | "--help" | "-h" if args.is_empty() => {
-            println!("CompareIntervalLists\nCountBases\nCountBasesInReference\nCountFalsePositives\nCountReads\nCountVariants\nFastaAlternateReferenceMaker\nFastaReferenceMaker\nFlagStat\nGetSampleName\nIndexFeatureFile{}\nVariantsToTable", if cfg!(feature="htsjdk-jni") {"\nPrintReadsHeader"} else {""});
+            println!("CompareIntervalLists\nCountBases\nCountBasesInReference\nCountFalsePositives\nCountReads\nCountVariants\nFastaAlternateReferenceMaker\nFastaReferenceMaker\nFlagStat\nGetSampleName\nIndexFeatureFile{}\nVariantsToTable", if cfg!(feature="htsjdk-jni") {"\nPrintBGZFBlockInformation\nPrintReadsHeader"} else {""});
             Ok(())
         }
         _ => Err(format!("unknown native tool or option: {tool}")),
@@ -68,4 +73,91 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+// Main.extractCommandLineProgram asks the caller's context ClassLoader for the program packages.
+// The original empty package directory is retained in the locked JAR so a host's delegation
+// policy can expose or hide the native GATK namespace as it does the original Java namespace.
+#[cfg(feature = "htsjdk-jni")]
+#[allow(non_snake_case)]
+pub(crate) fn discoverProgramPackage(
+    env: &mut jni::JNIEnv,
+) -> crate::reference_types::HtsResult<bool> {
+    let finder = env.new_object(
+        "org/broadinstitute/barclay/argparser/ClassFinder",
+        "()V",
+        &[],
+    )?;
+    let system = env
+        .call_static_method(
+            "java/lang/ClassLoader",
+            "getSystemClassLoader",
+            "()Ljava/lang/ClassLoader;",
+            &[],
+        )?
+        .l()?;
+    let name = env.new_string("picard.cmdline.CommandLineProgram")?;
+    let base = env
+        .call_static_method(
+            "java/lang/Class",
+            "forName",
+            "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;",
+            &[(&name).into(), false.into(), (&system).into()],
+        )?
+        .l()?;
+    for package in ["org.broadinstitute.hellbender", "picard"] {
+        let package = env.new_string(package)?;
+        env.call_method(
+            &finder,
+            "find",
+            "(Ljava/lang/String;Ljava/lang/Class;)V",
+            &[(&package).into(), (&base).into()],
+        )?;
+    }
+
+    let thread = env
+        .call_static_method(
+            "java/lang/Thread",
+            "currentThread",
+            "()Ljava/lang/Thread;",
+            &[],
+        )?
+        .l()?;
+    let loader = env
+        .call_method(
+            thread,
+            "getContextClassLoader",
+            "()Ljava/lang/ClassLoader;",
+            &[],
+        )?
+        .l()?;
+    let package = env.new_string("org/broadinstitute/hellbender")?;
+    let urls = env
+        .call_method(
+            loader,
+            "getResources",
+            "(Ljava/lang/String;)Ljava/util/Enumeration;",
+            &[(&package).into()],
+        )?
+        .l()?;
+    Ok(env.call_method(urls, "hasMoreElements", "()Z", &[])?.z()?)
+}
+
+#[cfg(feature = "htsjdk-jni")]
+#[allow(non_snake_case)]
+pub(crate) fn unknownCommandInEmptyPackage(
+    env: &mut jni::JNIEnv,
+    name: &str,
+) -> crate::reference_types::HtsResult<()> {
+    // Main.printUsage with no discovered program groups, followed by getSuggestedAlternateCommand.
+    const BOLDRED: &str = "\x1b[1m\x1b[31m";
+    const GREEN: &str = "\x1b[32m";
+    const WHITE: &str = "\x1b[37m";
+    const KNRM: &str = "\x1b[0m";
+    let usage=format!("{BOLDRED}USAGE:  {GREEN}<program name>{BOLDRED} [-h]\n\n{KNRM}{BOLDRED}Available Programs:\n{KNRM}{WHITE}{}\n{KNRM}", "-".repeat(86));
+    crate::command_line_program::printErrorLine(env, &usage)?;
+    Err(crate::reference_types::Failure(
+        2,
+        format!("'{name}' is not a valid command.\n"),
+    ))
 }

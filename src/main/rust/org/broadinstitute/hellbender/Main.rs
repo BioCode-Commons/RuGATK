@@ -22,7 +22,7 @@ fn main() -> ExitCode {
         "FlagStat" => flag_stat::run(args),
         "GetSampleName" => get_sample_name::run(args),
         "CountReads" => count_reads::run(args),
-        "CountBasesInReference" => gatk_rs::count_bases_in_reference::run(args),
+        "CountBasesInReference" => return gatk_rs::count_bases_in_reference::run_cli(args),
         "CountBases" => count_bases::run(args),
         "CountVariants" => count_variants::run(args),
         "VariantsToTable" => variants_to_table::run(args),

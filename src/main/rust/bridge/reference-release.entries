@@ -684,6 +684,13 @@ htsjdk/tribble/TribbleIndexedFeatureReader$QueryIterator.class
 htsjdk/tribble/TribbleIndexedFeatureReader$WFIterator.class
 htsjdk/tribble/TribbleIndexedFeatureReader.class
 htsjdk/tribble/annotation/Strand.class
+htsjdk/tribble/bed/BEDCodec$StartOffset.class
+htsjdk/tribble/bed/BEDCodec.class
+htsjdk/tribble/bed/BEDFeature.class
+htsjdk/tribble/bed/FullBEDFeature$Exon.class
+htsjdk/tribble/bed/FullBEDFeature$Exon2.class
+htsjdk/tribble/bed/FullBEDFeature.class
+htsjdk/tribble/bed/SimpleBEDFeature.class
 htsjdk/tribble/index/AbstractIndex$BlockStats.class
 htsjdk/tribble/index/AbstractIndex$IndexType.class
 htsjdk/tribble/index/AbstractIndex.class

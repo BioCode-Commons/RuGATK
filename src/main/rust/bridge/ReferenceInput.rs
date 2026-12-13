@@ -132,6 +132,12 @@ fn slices(
 
 fn read() -> Result<ExitCode, String> {
     let args: Vec<_> = env::args().skip(1).collect();
+    if let Some((_, options)) = args
+        .split_first()
+        .filter(|(cmd, _)| *cmd == "CountBasesInReference")
+    {
+        return with_jvm(|env| Ok(gatk_rs::count_bases_in_reference::run_worker(env, options)));
+    }
     let [path, operation, rest @ ..] = args.as_slice() else {
         return Err("java.lang.IllegalArgumentException: expected FASTA path and operation".into());
     };

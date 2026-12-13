@@ -40,6 +40,7 @@ pub mod pairhmm;
 mod read_walker;
 #[path = "org/broadinstitute/hellbender/tools/walkers/ReferenceConfidenceVariantContextMerger.rs"]
 pub mod reference_confidence_variant_context_merger;
+#[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/engine/ReferenceWalker.rs"]
 mod reference_walker;
 #[path = "org/broadinstitute/hellbender/utils/SimpleInterval.rs"]
@@ -52,3 +53,39 @@ mod variant_walker;
 pub mod variants_to_table;
 #[path = "org/broadinstitute/hellbender/engine/filters/WellformedReadFilter.rs"]
 mod wellformed_read_filter;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/GenomeLoc.rs"]
+mod genome_loc;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/GenomeLocParser.rs"]
+mod genome_loc_parser;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/GenomeLocSortedSet.rs"]
+mod genome_loc_sorted_set;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/IntervalSetRule.rs"]
+mod interval_set_rule;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/IntervalMergingRule.rs"]
+mod interval_merging_rule;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/cmdline/argumentcollections/IntervalArgumentCollection.rs"]
+mod interval_argument_collection;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/cmdline/argumentcollections/OptionalTextOutputArgumentCollection.rs"]
+mod optional_text_output;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/fasta/CachingIndexedFastaSequenceFile.rs"]
+mod cached_reference;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "bridge/reference_types.rs"]
+mod reference_types;

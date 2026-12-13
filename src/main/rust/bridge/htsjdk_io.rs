@@ -160,14 +160,6 @@ fn read_to_completion<T>(
     Ok(result)
 }
 
-pub(crate) fn with_stdin<T>(
-    class: &str,
-    args: &[&OsStr],
-    send: impl FnOnce(&mut dyn Write) -> Result<T, String>,
-) -> Result<T, String> {
-    pipe_input(java_command(class)?.args(args), send)
-}
-
 /// The reference writer process hosts only the pinned HTSJDK and its upstream dependencies.
 pub(crate) fn with_reference_writer<T>(
     args: &[&OsStr],

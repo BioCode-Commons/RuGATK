@@ -76,7 +76,7 @@ fn verified_release(bridge: &Path) -> Result<&'static PathBuf, String> {
     }).as_ref().map_err(Clone::clone)
 }
 
-fn check_io_mode() -> Result<(), String> {
+pub(crate) fn check_io_mode() -> Result<(), String> {
     if let Some(mode) = env::var_os("RUGATK_IO") {
         if mode != "htsjdk" {
             return Err("RUGATK_IO must be htsjdk for the production backend".into());

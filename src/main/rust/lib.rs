@@ -89,3 +89,15 @@ mod cached_reference;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "bridge/reference_types.rs"]
 mod reference_types;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/FeatureDataSource.rs"]
+mod feature_data_source;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/FeatureIntervalIterator.rs"]
+mod feature_interval_iterator;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/IndexUtils.rs"]
+mod index_utils;

@@ -1,0 +1,97 @@
+//! Traversal of a local VCF or BCF feature source with the release HTSJDK reader.
+#![allow(non_snake_case)]
+use crate::{
+    feature_interval_iterator::{consume, queryNextInterval},
+    index_utils::createSequenceDictionaryFromFeatureIndex,
+    interval_argument_collection::IntervalArgumentCollection,
+    reference_types::{exists, hts_path, nio, pending, text, Failure, HtsResult},
+    simple_interval::SimpleInterval,
+};
+use jni::{objects::JObject, JNIEnv};
+
+fn getSequenceDictionary<'a>(
+    env: &mut JNIEnv<'a>,
+    reader: &JObject,
+    path: &JObject,
+    has_index: bool,
+) -> HtsResult<JObject<'a>> {
+    let header = env
+        .call_method(
+            reader,
+            "getFileHeader",
+            "()Lhtsjdk/variant/vcf/VCFHeader;",
+            &[],
+        )?
+        .l()?;
+    let dict = env
+        .call_method(
+            header,
+            "getSequenceDictionary",
+            "()Lhtsjdk/samtools/SAMSequenceDictionary;",
+            &[],
+        )?
+        .l()?;
+    if !dict.is_null() && !env.call_method(&dict, "isEmpty", "()Z", &[])?.z()? {
+        return Ok(dict);
+    }
+    if has_index {
+        return createSequenceDictionaryFromFeatureIndex(env, path);
+    }
+    Ok(JObject::null())
+}
+
+pub(crate) fn iterator(
+    env: &mut JNIEnv,
+    input: &str,
+    args: &IntervalArgumentCollection,
+    mut apply: impl FnMut(&SimpleInterval),
+) -> HtsResult<()> {
+    let hts = hts_path(env, input)?;
+    let path = nio(env, &hts)?;
+    let absolute = env
+        .call_method(&path, "toAbsolutePath", "()Ljava/nio/file/Path;", &[])?
+        .l()?;
+    let pathname = text(env, &absolute, "toString")?;
+    if !exists(env, &path)? {
+        let uri = env
+            .call_method(&absolute, "toUri", "()Ljava/net/URI;", &[])?
+            .l()?;
+        let uri = text(env, &uri, "toString")?;
+        return Err(Failure(
+            2,
+            format!("Couldn't read file {uri}. Error was: It doesn't exist."),
+        ));
+    }
+    let reader = env.new_object(
+        "htsjdk/variant/vcf/VCFFileReader",
+        "(Ljava/nio/file/Path;Z)V",
+        &[(&path).into(), false.into()],
+    )?;
+    let result=(||{
+        let has_index=env.call_method(&reader,"isQueryable","()Z",&[])?.z()?;
+        if !has_index && env.call_static_method("htsjdk/samtools/util/IOUtil","hasBlockCompressedExtension","(Ljava/nio/file/Path;)Z",&[(&path).into()])?.z()? {
+            return Err(Failure(2,format!("An index is required but was not found for file drivingVariantFile:{pathname}. Support for unindexed block-compressed files has been temporarily disabled. Try running IndexFeatureFile on the input.")));
+        }
+        if args.intervalsSpecified() {
+            let dict=getSequenceDictionary(env,&reader,&path,has_index)?;
+            if dict.is_null() { return Err(Failure(2,concat!(
+                "We require a sequence dictionary from a reference, a source of reads, or a source of variants to process intervals.  ",
+                "Since reference and reads files generally contain sequence dictionaries, this error most commonly occurs ",
+                "for VariantWalkers that do not require a reference or reads.  You can fix the problem by passing a reference file with a sequence dictionary ",
+                "via the -R argument or you can run the tool UpdateVCFSequenceDictionary on your vcf."
+            ).into()));}
+            let intervals=&args.getTraversalParameters(env,&dict)?.0;
+            if !intervals.is_empty(){
+                if !has_index {return Err(Failure(2,format!("Input {pathname} must support random access to enable traversal by intervals. If it's a file, please index it using the bundled tool IndexFeatureFile")));}
+                return queryNextInterval(env,&reader,&dict,intervals,&mut apply);
+            }
+        }
+        let it=env.call_method(&reader,"iterator","()Lhtsjdk/samtools/util/CloseableIterator;",&[])?.l()?;
+        consume(env,&it,None,&mut apply)
+    })().map_err(|e|pending(env,e));
+    let closed = env
+        .call_method(&reader, "close", "()V", &[])
+        .map(|_| ())
+        .map_err(|e| pending(env, e.into()));
+    result.and(closed)
+}

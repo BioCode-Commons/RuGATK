@@ -24,7 +24,7 @@ fn main() -> ExitCode {
         "CountReads" => count_reads::run(args),
         "CountBasesInReference" => return gatk_rs::count_bases_in_reference::run_cli(args),
         "CountBases" => count_bases::run(args),
-        "CountVariants" => count_variants::run(args),
+        "CountVariants" => return count_variants::run_cli(args),
         "VariantsToTable" => variants_to_table::run(args),
         "--list" | "--help" | "-h" if args.is_empty() => {
             println!("CountBases\nCountBasesInReference\nCountReads\nCountVariants\nFastaAlternateReferenceMaker\nFastaReferenceMaker\nFlagStat\nGetSampleName\nVariantsToTable");

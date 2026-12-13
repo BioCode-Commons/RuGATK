@@ -37,3 +37,8 @@ required-features = ["htsjdk-jni"]
 name = "gatk-reference-input"
 path = "src/main/rust/bridge/ReferenceInput.rs"
 required-features = ["htsjdk-jni"]
+
+[[bin]]
+name = "gatk-variant-input"
+path = "src/main/rust/bridge/VariantInput.rs"
+required-features = ["htsjdk-jni"]

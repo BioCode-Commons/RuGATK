@@ -2,7 +2,8 @@
 use crate::{
     base_utils::basesToIUPAC,
     fasta_reference_maker::{generate, Args, Dictionary, FastaError, Traversal},
-    variant_walker::{open_vcf, symbolic, Interval, Record},
+    simple_interval::SimpleInterval,
+    variant_walker::{open_vcf, symbolic, Record},
 };
 use std::{collections::BTreeMap, io::BufRead, path::Path, process::ExitCode};
 
@@ -92,7 +93,7 @@ fn change(record: &Record<'_>, sample: Option<usize>) -> Result<Option<Change>, 
 fn visit_calls<F>(
     path: &str,
     sample: Option<&str>,
-    intervals: &[Interval],
+    intervals: &[SimpleInterval],
     index: &Dictionary,
     mut visit: F,
 ) -> Result<bool, FastaError>
@@ -143,10 +144,11 @@ where
     for line in reader.lines() {
         let line = line.map_err(|e| e.to_string())?;
         let record = Record::parse(&line, &header)?;
-        if intervals
-            .iter()
-            .any(|i| i.contig == record.columns[0] && i.start <= record.end && record.pos <= i.end)
-        {
+        if intervals.iter().any(|i| {
+            i.getContig() == record.columns[0]
+                && i.getStart() <= record.end
+                && record.pos <= i.getEnd()
+        }) {
             visit(&record, sample)?;
         }
     }
@@ -210,18 +212,21 @@ impl AlternateSites<'_> {
         }
     }
 
-    fn stopping_point(&self, intervals: &[Interval]) -> Result<Option<(usize, String)>, String> {
+    fn stopping_point(
+        &self,
+        intervals: &[SimpleInterval],
+    ) -> Result<Option<(usize, String)>, String> {
         if self.missing_calls.is_none() && self.missing_mask.is_none() {
             return Ok(None);
         }
         let mut deletion = 0;
         for (i, iv) in intervals.iter().enumerate() {
-            for pos in iv.start..=iv.end {
-                match self.handlePosition(&iv.contig, pos, &mut deletion) {
+            for pos in iv.getStart()..=iv.getEnd() {
+                match self.handlePosition(iv.getContig(), pos, &mut deletion) {
                     Ok(_) => {}
                     Err(SiteError::MissingIndex(path)) => {
                         // A new disjoint sequence flushes its predecessor only after its first base succeeds.
-                        let completed = if pos == iv.start {
+                        let completed = if pos == iv.getStart() {
                             i.saturating_sub(1)
                         } else {
                             i
@@ -229,7 +234,7 @@ impl AlternateSites<'_> {
                         return Ok(Some((completed, missing_index(path))));
                     }
                     Err(SiteError::Invalid(error)) => {
-                        return Err(format!("{}:{pos}: {error}", iv.contig))
+                        return Err(format!("{}:{pos}: {error}", iv.getContig()))
                     }
                 }
             }
@@ -307,14 +312,14 @@ fn generate_alternate(args: &[String]) -> Result<(), FastaError> {
         let mut deletion = 0;
         Ok(Traversal {
             stopped,
-            transform: move |iv: &Interval, bases: Vec<u8>| {
+            transform: move |iv: &SimpleInterval, bases: Vec<u8>| {
                 let mut result = Vec::with_capacity(bases.len());
-                for (pos, base) in (iv.start..=iv.end).zip(bases) {
-                    match sites.handlePosition(&iv.contig, pos, &mut deletion) {
+                for (pos, base) in (iv.getStart()..=iv.getEnd()).zip(bases) {
+                    match sites.handlePosition(iv.getContig(), pos, &mut deletion) {
                         Ok(Some(bases)) => result.extend_from_slice(bases),
                         Ok(None) => result.push(base),
                         Err(SiteError::Invalid(error)) => {
-                            return Err(format!("{}:{pos}: {error}", iv.contig))
+                            return Err(format!("{}:{pos}: {error}", iv.getContig()))
                         }
                         Err(SiteError::MissingIndex(path)) => return Err(missing_index(path)),
                     }

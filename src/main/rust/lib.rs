@@ -29,6 +29,8 @@ pub mod genotypes_cache;
 pub mod get_sample_name;
 #[path = "bridge/htsjdk_io.rs"]
 mod htsjdk_io;
+#[path = "org/broadinstitute/hellbender/utils/IntervalUtils.rs"]
+pub mod interval_utils;
 #[path = "org/broadinstitute/hellbender/utils/io/IOUtils.rs"]
 mod io_utils;
 #[cfg(feature = "jdk-math")]
@@ -38,6 +40,8 @@ pub mod pairhmm;
 mod read_walker;
 #[path = "org/broadinstitute/hellbender/engine/ReferenceWalker.rs"]
 mod reference_walker;
+#[path = "org/broadinstitute/hellbender/utils/SimpleInterval.rs"]
+pub mod simple_interval;
 #[path = "org/broadinstitute/hellbender/utils/smithwaterman/SmithWatermanJavaAligner.rs"]
 pub mod smith_waterman;
 #[path = "org/broadinstitute/hellbender/engine/VariantWalker.rs"]

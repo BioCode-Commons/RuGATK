@@ -1,5 +1,8 @@
 //! ReferenceWalker traversal with HTSJDK FASTA input, output, index and dictionary.
-use crate::{htsjdk_io, io_utils::write_output_paths, variant_walker::Interval};
+use crate::{
+    htsjdk_io, io_utils::write_output_paths, simple_interval::SimpleInterval,
+    variant_walker::parse_traversal_interval,
+};
 use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
@@ -121,24 +124,24 @@ impl ReferenceInput {
         Ok((Self(path.to_owned()), dictionary))
     }
 
-    fn visit<F>(&self, intervals: &[Interval], mut visit: F) -> Result<(), String>
+    fn visit<F>(&self, intervals: &[SimpleInterval], mut visit: F) -> Result<(), String>
     where
-        F: FnMut(&Interval, Vec<u8>) -> Result<(), String>,
+        F: FnMut(&SimpleInterval, Vec<u8>) -> Result<(), String>,
     {
         // Keep the argument list bounded and use one JVM for each batch of slices.
         for batch in intervals.chunks(128) {
             let mut args = vec![self.0.as_os_str().to_owned(), OsString::from("slices")];
             for iv in batch {
                 args.extend([
-                    OsString::from(&iv.contig),
-                    iv.start.to_string().into(),
-                    iv.end.to_string().into(),
+                    OsString::from(iv.getContig()),
+                    iv.getStart().to_string().into(),
+                    iv.getEnd().to_string().into(),
                 ]);
             }
             let argv = args.iter().map(OsString::as_os_str).collect::<Vec<_>>();
             htsjdk_io::with_stream(REFERENCE_CLASS, &argv, |reader| {
                 for iv in batch {
-                    let mut bases = vec![0; (iv.end - iv.start + 1) as usize];
+                    let mut bases = vec![0; iv.size() as usize];
                     reader
                         .read_exact(&mut bases)
                         .map_err(|e| format!("truncated HTSJDK reference slice: {e}"))?;
@@ -154,7 +157,7 @@ impl ReferenceInput {
     }
 }
 
-fn query_intervals(opts: &Args, dictionary: &Dictionary) -> Result<Vec<Interval>, String> {
+fn query_intervals(opts: &Args, dictionary: &Dictionary) -> Result<Vec<SimpleInterval>, String> {
     let mut lengths = BTreeMap::new();
     let mut order = BTreeMap::new();
     for (i, (name, length)) in dictionary.iter().enumerate() {
@@ -200,20 +203,19 @@ fn query_intervals(opts: &Args, dictionary: &Dictionary) -> Result<Vec<Interval>
                 } else {
                     line.into()
                 };
-                intervals.push(Interval::parse(&literal, &lengths)?);
+                intervals.push(parse_traversal_interval(&literal, &lengths)?);
             }
         } else {
-            intervals.push(Interval::parse(&spec, &lengths)?);
+            intervals.push(parse_traversal_interval(&spec, &lengths)?);
         }
     }
-    intervals.sort_by_key(|i| (order[&i.contig], i.start, i.end));
-    let mut merged: Vec<Interval> = Vec::new();
+    intervals.sort_by_key(|i| (order[i.getContig()], i.getStart(), i.getEnd()));
+    let mut merged: Vec<SimpleInterval> = Vec::new();
     for iv in intervals {
-        if let Some(last) = merged
-            .last_mut()
-            .filter(|last| last.contig == iv.contig && iv.start <= last.end.saturating_add(1))
-        {
-            last.end = last.end.max(iv.end);
+        if let Some(last) = merged.last_mut().filter(|last| {
+            last.getContig() == iv.getContig() && iv.getStart() <= last.getEnd().saturating_add(1)
+        }) {
+            *last = last.spanWith(Some(&iv))?;
         } else {
             merged.push(iv);
         }
@@ -296,8 +298,8 @@ pub(crate) struct Traversal<T> {
 
 pub(crate) fn generate<P, T>(opts: &Args, prepare: P) -> Result<(), FastaError>
 where
-    P: FnOnce(&[Interval], &Dictionary) -> Result<Traversal<T>, FastaError>,
-    T: FnMut(&Interval, Vec<u8>) -> Result<Vec<u8>, String>,
+    P: FnOnce(&[SimpleInterval], &Dictionary) -> Result<Traversal<T>, FastaError>,
+    T: FnMut(&SimpleInterval, Vec<u8>) -> Result<Vec<u8>, String>,
 {
     let (reader, reference_dictionary) = ReferenceInput::open(&opts.reference)?;
     if !dict_path(&opts.reference).is_file() && !with_suffix(&opts.reference, ".dict").is_file() {
@@ -364,8 +366,8 @@ where
             &args,
             |stream| {
                 reader.visit(intervals, |iv, mut sequence| {
-                    let region_text = format!("{}:{}-{}", iv.contig, iv.start, iv.end);
-                    if sequence.len() != (iv.end - iv.start + 1) as usize {
+                    let region_text = iv.toString();
+                    if sequence.len() != iv.size() as usize {
                         return Err(format!("truncated reference sequence at {region_text}"));
                     }
                     for b in &mut sequence {
@@ -394,7 +396,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let opts = Args::parse(args, false)?;
     generate(&opts, |_, _| {
         Ok(Traversal {
-            transform: |_: &Interval, bases| Ok(bases),
+            transform: |_: &SimpleInterval, bases| Ok(bases),
             stopped: None,
         })
     })

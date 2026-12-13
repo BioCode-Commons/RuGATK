@@ -1,5 +1,5 @@
 //! Shared local VCF input and argument handling for native variant walkers.
-use crate::htsjdk_io;
+use crate::{htsjdk_io, simple_interval::SimpleInterval};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
@@ -104,56 +104,45 @@ impl Options {
     }
 }
 
-pub(crate) struct Interval {
-    pub(crate) contig: String,
-    pub(crate) start: i32,
-    pub(crate) end: i32,
-}
-impl Interval {
-    pub(crate) fn parse(spec: &str, lengths: &BTreeMap<String, i32>) -> Result<Self, String> {
-        if let Some(length) = lengths.get(spec) {
-            if *length == 0 {
-                return Err(format!("unknown length for interval {spec}"));
-            }
-            return Ok(Self {
-                contig: spec.to_string(),
-                start: 1,
-                end: *length,
-            });
+// CLI traversal resolves contig names and open ends against the input dictionary.
+pub(crate) fn parse_traversal_interval(
+    spec: &str,
+    lengths: &BTreeMap<String, i32>,
+) -> Result<SimpleInterval, String> {
+    if let Some(length) = lengths.get(spec) {
+        if *length == 0 {
+            return Err(format!("unknown length for interval {spec}"));
         }
-        let (contig, bounds) = spec
-            .rsplit_once(':')
-            .ok_or_else(|| format!("unknown contig or unsupported interval file {spec}"))?;
-        let length = lengths
-            .get(contig)
-            .ok_or_else(|| format!("unknown contig {contig}"))?;
-        let coordinate = |v: &str| {
-            v.replace(',', "")
-                .parse::<i32>()
-                .map_err(|_| format!("invalid interval {spec}"))
-        };
-        let (start, end) = if let Some((start, end)) = bounds.split_once('-') {
-            (coordinate(start)?, coordinate(end)?)
-        } else if let Some(start) = bounds.strip_suffix('+') {
-            (coordinate(start)?, *length)
-        } else {
-            let pos = coordinate(bounds)?;
-            (pos, pos)
-        };
-        if start < 1 || start > end || end > *length {
-            return Err(format!("interval outside contig or reversed: {spec}"));
-        }
-        Ok(Self {
-            contig: contig.into(),
-            start,
-            end,
-        })
+        return Ok(SimpleInterval::new(Some(spec), 1, *length)?);
     }
+    let (contig, bounds) = spec
+        .rsplit_once(':')
+        .ok_or_else(|| format!("unknown contig or unsupported interval file {spec}"))?;
+    let length = lengths
+        .get(contig)
+        .ok_or_else(|| format!("unknown contig {contig}"))?;
+    let coordinate = |v: &str| {
+        v.replace(',', "")
+            .parse::<i32>()
+            .map_err(|_| format!("invalid interval {spec}"))
+    };
+    let (start, end) = if let Some((start, end)) = bounds.split_once('-') {
+        (coordinate(start)?, coordinate(end)?)
+    } else if let Some(start) = bounds.strip_suffix('+') {
+        (coordinate(start)?, *length)
+    } else {
+        let pos = coordinate(bounds)?;
+        (pos, pos)
+    };
+    if start < 1 || start > end || end > *length {
+        return Err(format!("interval outside contig or reversed: {spec}"));
+    }
+    Ok(SimpleInterval::new(Some(contig), start, end)?)
 }
 
 pub(crate) struct Header {
     pub(crate) lengths: BTreeMap<String, i32>,
-    intervals: Vec<Interval>,
+    intervals: Vec<SimpleInterval>,
     pub(crate) info: Vec<(String, bool)>,
     pub(crate) format: Vec<String>,
     pub(crate) samples: Vec<String>,
@@ -165,9 +154,9 @@ impl Header {
             return true;
         }
         let end = record.end;
-        self.intervals
-            .iter()
-            .any(|i| record.columns[0] == i.contig && i.start <= end && record.pos <= i.end)
+        self.intervals.iter().any(|i| {
+            record.columns[0] == i.getContig() && i.getStart() <= end && record.pos <= i.getEnd()
+        })
     }
 }
 
@@ -489,7 +478,7 @@ pub(crate) fn open_input(opts: &Options) -> Result<(htsjdk_io::JavaStream, Heade
         header.intervals = opts
             .intervals
             .iter()
-            .map(|i| Interval::parse(i, &header.lengths))
+            .map(|i| parse_traversal_interval(i, &header.lengths))
             .collect::<Result<_, _>>()?;
     }
     if let Some(output) = opts.output.as_deref() {

@@ -45,7 +45,18 @@ Of the 5,818 WGS records, 5,795 were mapped primary unspliced alignments with us
 | Rust Log10PairHMM without the JVM | **Three of 23,180** likelihoods failed the same bitwise test. Each differed by one ULP. There was one mismatch each for EXACT with tristate on, EXACT with tristate off, and ORIGINAL with tristate on. |
 | GenotypeAlleleCounts and GenotypeIndexCalculator | **218** observed GT calls and **27** observed PL entries matched the original genotype enumeration and indexing methods on w2. The tested calls were diploid and included biallelic and triallelic sites. The checks cover genotype rank, allele multiplicities, index and log10 combination count, including raw binary64 comparisons for floating results. |
 
-The PL checks use indices present in the two source call sets. They verify genotype ordering and indexing, without evaluating the upstream pipeline that produced those likelihoods. End-to-end calling and formal equivalence for all inputs remain open.
+The PL checks use indices present in the two source call sets. They verify genotype ordering and indexing. The pipeline that produced those source likelihoods is outside this check.
+
+### HaplotypeCaller with Rust Smith–Waterman
+
+On w0 the stock caller and the same GATK release with Rust replacing its scalar Smith–Waterman aligner ran on the indexed NA12878 DNA BAM, hs37d5 and interval `20:10000000-10100000`. The rest of HaplotypeCaller ran upstream. Both used `--smith-waterman JAVA`, one native PairHMM thread, and disabled the VCF command-line provenance header and output index. Each row compares the complete uncompressed file, including the other headers.
+
+| Output | Records | Bytes | SHA-256 of both files | Rust alignments |
+| --- | ---: | ---: | --- | ---: |
+| VCF | 168 | 38,405 | `72680525755565372685290a822d1e28dc4b7997cf1cc0e06bbcb254d4c23c52` | 1,307 |
+| gVCF | 10,510 | 885,984 | `2d2b575f87e9d418aff4f9469939a7031a8bf734f48f57d95add2476395c6fcb` | 1,307 |
+
+The Rust implementation reported 1,279 SOFTCLIP and 28 LEADING_INDEL alignments in each caller run. IGNORE and INDEL had zero invocations in this interval. Reproduction requires a BAM index (`samtools index NA12878.bam`), the matching FASTA index and sequence dictionary. [Hybrid build and verification](../integrations/smithwaterman-jni/README.md)
 
 ## Data
 

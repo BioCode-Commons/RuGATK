@@ -28,3 +28,5 @@ src/main/rust/bridge/htsjdk_io.rs	HTSJDK 5.0.0		compatibility adapter
 src/main/java/org/biocodecommons/rugatk/io/ReadInput.java	HTSJDK 5.0.0		compatibility adapter
 src/main/java/org/biocodecommons/rugatk/io/ReferenceInput.java	HTSJDK 5.0.0		compatibility adapter
 src/main/java/org/biocodecommons/rugatk/io/VariantInput.java	HTSJDK 5.0.0		compatibility adapter
+integrations/smithwaterman-jni/src/main/java/org/broadinstitute/hellbender/utils/smithwaterman/SmithWatermanJavaAligner.java	src/main/java/org/broadinstitute/hellbender/utils/smithwaterman/SmithWatermanJavaAligner.java	440e2d7195a17f4321c0e5c84a0ec80c8cbd7168	optional hybrid caller JNI adapter
+integrations/smithwaterman-jni/src/main/rust/org/broadinstitute/hellbender/utils/smithwaterman/SmithWatermanJni.rs	src/main/java/org/broadinstitute/hellbender/utils/smithwaterman/SmithWatermanJavaAligner.java	440e2d7195a17f4321c0e5c84a0ec80c8cbd7168	optional hybrid caller JNI adapter

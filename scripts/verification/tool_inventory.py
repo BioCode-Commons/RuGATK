@@ -30,6 +30,8 @@ def main():
     for name in sorted(tools):
         if name in native:
             status = "partial"
+        elif name == "HaplotypeCaller":
+            status = "upstream caller; optional Rust Smith-Waterman kernel"
         elif tools[name] == "Picard":
             status = "upstream Picard"
         else:

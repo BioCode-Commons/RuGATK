@@ -15,6 +15,8 @@ RuGATK is an incremental Rust port of [GATK 4.7.0.0](https://github.com/broadins
 
 The official release lists 312 commands. Eight have partial Rust implementations. Picard supplies 121 external commands. HaplotypeCaller, Mutect2, GenotypeGVCFs and the rest of the GATK pipelines still require upstream execution. Global argument compatibility, failure paths and complete program equivalence remain open.
 
+An opt-in HaplotypeCaller integration runs the Rust Smith–Waterman kernel inside the original Java caller. Its complete VCF and gVCF outputs matched upstream on the tested NA12878 interval. Both runs performed 1,307 Rust alignments apiece. Assembly, PairHMM and genotyping in this configuration use the upstream implementation. [Build and run the hybrid caller](integrations/smithwaterman-jni/README.md)
+
 ## Run
 
 Use JDK 17 and a Rust toolchain on the test server. Set `GATK_LOCAL_JAR` to the absolute path of the local jar in the official [release archive](https://github.com/broadinstitute/gatk/releases/tag/4.7.0.0).

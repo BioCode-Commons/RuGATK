@@ -39,6 +39,14 @@ def main():
     for pattern in ["src/main/rust/bridge/*.rs", "src/main/java/org/biocodecommons/rugatk/io/*.java"]:
         for path in sorted(ROOT.glob(pattern)):
             rows.writerow([path.relative_to(ROOT).as_posix(), "HTSJDK 5.0.0", "", "compatibility adapter"])
+    sw = "org/broadinstitute/hellbender/utils/smithwaterman/"
+    upstream = "src/main/java/" + sw + "SmithWatermanJavaAligner.java"
+    for filename in ["src/main/java/" + sw + "SmithWatermanJavaAligner.java",
+                     "src/main/rust/" + sw + "SmithWatermanJni.rs"]:
+        adapter = Path("integrations/smithwaterman-jni") / filename
+        if not (ROOT / adapter).is_file():
+            raise SystemExit(f"missing Smith-Waterman adapter: {adapter}")
+        rows.writerow([adapter.as_posix(), upstream, objects[upstream], "optional hybrid caller JNI adapter"])
 
 if __name__ == "__main__":
     main()

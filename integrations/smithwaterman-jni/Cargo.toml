@@ -1,0 +1,15 @@
+[package]
+name = "gatk-sw-jni"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+name = "gatk_sw_jni"
+crate-type = ["cdylib"]
+path = "src/main/rust/org/broadinstitute/hellbender/utils/smithwaterman/SmithWatermanJni.rs"
+
+[dependencies]
+gatk-rs = { path = "../.." }
+jni = { version = "=0.21.1", default-features = false }

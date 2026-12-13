@@ -182,7 +182,7 @@ GroupedSVCluster	GATK	pending
 GtcToVcf	Picard	upstream Picard
 GtfToBed	GATK	pending
 HaplotypeBasedVariantRecaller	GATK	pending
-HaplotypeCaller	GATK	pending
+HaplotypeCaller	GATK	upstream caller; optional Rust Smith-Waterman kernel
 HaplotypeCallerSpark	GATK	pending
 HtsgetReader	GATK	pending
 IdentifyContaminant	Picard	upstream Picard

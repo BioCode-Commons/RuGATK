@@ -2,6 +2,10 @@
 
 RuGATK is an incremental Rust port of [GATK 4.7.0.0](https://github.com/broadinstitute/gatk/tree/0cde69eed30339f5978cbb1ac6e5cf3662f9e1f8). Rust sources follow the upstream package directories and class names. Run `gatk-rs --list` for the commands with a Rust implementation.
 
+## Source correspondence
+
+For a ported Java class, replace `src/main/java` with `src/main/rust` and `.java` with `.rs`. Keep the package path, file stem and capitalization. Preserve upstream method names, including acronyms such as `BaseUtils.basesToIUPAC`. For overloads, use the Java parameter types to identify each Rust implementation in its source comment. Constructors use `new` and Rust trait methods follow the trait signature. Existing Rust aliases can name the same implementation. CLI options and external file formats retain their upstream spelling. Some earlier ports still use Rust-style names.
+
 ## Build and run
 
 Use a Rust toolchain and JDK 17. Set `GATK_LOCAL_JAR` to the absolute path of the official local jar from the [GATK release](https://github.com/broadinstitute/gatk/releases/tag/4.7.0.0).

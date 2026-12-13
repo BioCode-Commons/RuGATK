@@ -1,4 +1,5 @@
 //! Deterministic byte-level nucleotide utilities from GATK 4.7.0.0 BaseUtils.
+#![allow(non_snake_case)] // Match the Java symbols used for source-level verification.
 
 pub const BASES: [u8; 4] = *b"ACGT";
 pub const BASE_CHARS: [char; 4] = ['A', 'C', 'G', 'T'];
@@ -17,17 +18,18 @@ pub enum Base {
 }
 
 impl Base {
+    /// Value of the Java enum field Base.base.
     pub const fn byte(self) -> u8 {
         BASES_EXTENDED[self as usize]
     }
 }
 
-pub fn is_n_base(base: u8) -> bool {
+pub fn isNBase(base: u8) -> bool {
     matches!(base, b'N' | b'n')
 }
 
 /// The wildcard has the same index as A in the upstream simple base map.
-pub fn simple_base_to_base_index(base: u8) -> i32 {
+pub fn simpleBaseToBaseIndex(base: u8) -> i32 {
     match base.to_ascii_uppercase() {
         b'A' | b'*' => Base::A as i32,
         b'C' => Base::C as i32,
@@ -37,32 +39,32 @@ pub fn simple_base_to_base_index(base: u8) -> i32 {
     }
 }
 
-pub fn extended_base_to_base_index(base: u8) -> i32 {
+pub fn extendedBaseToBaseIndex(base: u8) -> i32 {
     match base.to_ascii_uppercase() {
         b'N' => Base::N as i32,
         b'D' => Base::D as i32,
-        _ => simple_base_to_base_index(base),
+        _ => simpleBaseToBaseIndex(base),
     }
 }
 
-pub fn base_index_to_simple_base(index: i32) -> u8 {
+pub fn baseIndexToSimpleBase(index: i32) -> u8 {
     BASES.get(index as usize).copied().unwrap_or(b'.')
 }
 
-pub fn bases_are_equal(first: u8, second: u8) -> bool {
-    simple_base_to_base_index(first) == simple_base_to_base_index(second)
+pub fn basesAreEqual(first: u8, second: u8) -> bool {
+    simpleBaseToBaseIndex(first) == simpleBaseToBaseIndex(second)
 }
 
-pub fn is_regular_base(base: u8) -> bool {
-    simple_base_to_base_index(base) >= 0
+pub fn isRegularBase(base: u8) -> bool {
+    simpleBaseToBaseIndex(base) >= 0
 }
 
-pub fn is_nucleotide(base: u8) -> bool {
-    base != b'*' && is_regular_base(base)
+pub fn isNucleotide(base: u8) -> bool {
+    base != b'*' && isRegularBase(base)
 }
 
-pub fn is_all_regular_bases(bases: &[u8]) -> bool {
-    bases.iter().copied().all(is_regular_base)
+pub fn isAllRegularBases(bases: &[u8]) -> bool {
+    bases.iter().copied().all(isRegularBase)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -71,18 +73,15 @@ pub enum BaseSubstitutionType {
     Transversion,
 }
 
-pub fn is_transition(first: u8, second: u8) -> bool {
+pub fn isTransition(first: u8, second: u8) -> bool {
     matches!(
-        (
-            simple_base_to_base_index(first),
-            simple_base_to_base_index(second)
-        ),
+        (simpleBaseToBaseIndex(first), simpleBaseToBaseIndex(second)),
         (0, 2) | (2, 0) | (1, 3) | (3, 1)
     )
 }
 
-pub fn snp_substitution_type(first: u8, second: u8) -> BaseSubstitutionType {
-    if is_transition(first, second) {
+pub fn SNPSubstitutionType(first: u8, second: u8) -> BaseSubstitutionType {
+    if isTransition(first, second) {
         BaseSubstitutionType::Transition
     } else {
         BaseSubstitutionType::Transversion
@@ -91,7 +90,7 @@ pub fn snp_substitution_type(first: u8, second: u8) -> BaseSubstitutionType {
 
 /// Preserve the case of A, C, G and T. Change ambiguities to uppercase N.
 /// On failure the prefix preceding the first invalid byte has already been converted.
-pub fn convert_iupac_to_n(
+pub fn convertIUPACtoN(
     bases: &mut [u8],
     error_on_bad_reference_base: bool,
     ignore_first_byte: bool,
@@ -111,7 +110,7 @@ pub fn convert_iupac_to_n(
     Ok(bases)
 }
 
-pub fn simple_complement(base: u8) -> u8 {
+pub fn simpleComplement(base: u8) -> u8 {
     match base.to_ascii_uppercase() {
         b'A' => b'T',
         b'C' => b'G',
@@ -121,14 +120,14 @@ pub fn simple_complement(base: u8) -> u8 {
     }
 }
 
-pub fn simple_reverse_complement(bases: &[u8]) -> Vec<u8> {
-    bases.iter().rev().copied().map(simple_complement).collect()
+pub fn simpleReverseComplement(bases: &[u8]) -> Vec<u8> {
+    bases.iter().rev().copied().map(simpleComplement).collect()
 }
 
-pub fn get_complement(base: u8) -> Result<u8, String> {
-    if is_nucleotide(base) {
-        Ok(simple_complement(base))
-    } else if is_n_base(base) {
+pub fn getComplement(base: u8) -> Result<u8, String> {
+    if isNucleotide(base) {
+        Ok(simpleComplement(base))
+    } else if isNBase(base) {
         Ok(b'N')
     } else {
         let ch = char::from_u32(u32::from(base as i8 as u16)).expect("sign-extended Java byte");
@@ -137,6 +136,8 @@ pub fn get_complement(base: u8) -> Result<u8, String> {
         ))
     }
 }
+
+pub const BASES_COMPARATOR: fn(&[u8], &[u8]) -> i32 = bases_comparator;
 
 /// GATK compares Java signed byte values, then the lengths of matching prefixes.
 pub fn bases_comparator(first: &[u8], second: &[u8]) -> i32 {
@@ -148,7 +149,7 @@ pub fn bases_comparator(first: &[u8], second: &[u8]) -> i32 {
     first.len().cmp(&second.len()) as i32
 }
 
-pub fn bases_to_iupac(first: u8, second: u8) -> u8 {
+pub fn basesToIUPAC(first: u8, second: u8) -> u8 {
     // Java orders the original bytes before applying its case-insensitive index map.
     // Its final ambiguity-code branches compare the original bytes to uppercase bases.
     let (a, b) = if (first as i8) <= second as i8 {
@@ -156,10 +157,10 @@ pub fn bases_to_iupac(first: u8, second: u8) -> u8 {
     } else {
         (second, first)
     };
-    if !is_regular_base(a) || !is_regular_base(b) {
+    if !isRegularBase(a) || !isRegularBase(b) {
         return b'N';
     }
-    if bases_are_equal(a, b) {
+    if basesAreEqual(a, b) {
         return a;
     }
     match (a, b) {
@@ -172,28 +173,82 @@ pub fn bases_to_iupac(first: u8, second: u8) -> u8 {
     }
 }
 
-/// Iterate consecutive runs of identical bytes (case-sensitive homopolymers).
+/// Java BaseUtils.HmerIterator, for arrays whose length fits a Java int.
+pub struct HmerIterator<'a> {
+    bases: &'a [u8],
+    next_offset: i32,
+}
+
+impl<'a> HmerIterator<'a> {
+    pub fn new(bases: &'a [u8]) -> Self {
+        Self {
+            bases,
+            next_offset: 0,
+        }
+    }
+
+    pub fn hasNext(&self) -> bool {
+        i64::from(self.next_offset) < self.bases.len() as i64
+    }
+
+    /// Java evaluates nextOffset++ before checking the array bounds.
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> Result<(u8, usize), String> {
+        let starting_offset = self.next_offset;
+        self.next_offset = self.next_offset.wrapping_add(1);
+        let base = *self.bases.get(starting_offset as usize).ok_or_else(|| {
+            format!("java.lang.ArrayIndexOutOfBoundsException: Index {starting_offset} out of bounds for length {}", self.bases.len())
+        })?;
+        while self.hasNext() && self.bases[self.next_offset as usize] == base {
+            self.next_offset += 1;
+        }
+        Ok((base, (self.next_offset - starting_offset) as usize))
+    }
+}
+
 pub fn hmer_iterator(bases: &[u8]) -> impl Iterator<Item = (u8, usize)> + '_ {
-    bases.chunk_by(|a, b| a == b).map(|run| (run[0], run.len()))
+    let mut iter = HmerIterator::new(bases);
+    std::iter::from_fn(move || {
+        iter.hasNext()
+            .then(|| iter.next().expect("position within bases"))
+    })
 }
 
 /// Allow a length difference in at most one homopolymer with matching run bases.
-pub fn equal_up_to_hmer_change(first: &[u8], second: &[u8]) -> bool {
-    let mut left = hmer_iterator(first);
-    let mut right = hmer_iterator(second);
+pub fn equalUpToHmerChange(first: &[u8], second: &[u8]) -> bool {
+    let mut left = HmerIterator::new(first);
+    let mut right = HmerIterator::new(second);
     let mut length_difference = false;
-    loop {
-        match (left.next(), right.next()) {
-            (None, None) => return true,
-            (Some((a, n)), Some((b, m))) if a == b => {
-                if n != m {
-                    if length_difference {
-                        return false;
-                    }
-                    length_difference = true;
-                }
+    while left.hasNext() && right.hasNext() {
+        let (base1, count1) = left.next().expect("position within first sequence");
+        let (base2, count2) = right.next().expect("position within second sequence");
+        if base1 != base2 {
+            return false;
+        }
+        if count1 != count2 {
+            if length_difference {
+                return false;
             }
-            _ => return false,
+            length_difference = true;
         }
     }
+    left.hasNext() == right.hasNext()
 }
+
+// Alternate Rust spellings refer to the same functions.
+pub use baseIndexToSimpleBase as base_index_to_simple_base;
+pub use basesAreEqual as bases_are_equal;
+pub use basesToIUPAC as bases_to_iupac;
+pub use convertIUPACtoN as convert_iupac_to_n;
+pub use equalUpToHmerChange as equal_up_to_hmer_change;
+pub use extendedBaseToBaseIndex as extended_base_to_base_index;
+pub use getComplement as get_complement;
+pub use isAllRegularBases as is_all_regular_bases;
+pub use isNBase as is_n_base;
+pub use isNucleotide as is_nucleotide;
+pub use isRegularBase as is_regular_base;
+pub use isTransition as is_transition;
+pub use simpleBaseToBaseIndex as simple_base_to_base_index;
+pub use simpleComplement as simple_complement;
+pub use simpleReverseComplement as simple_reverse_complement;
+pub use SNPSubstitutionType as snp_substitution_type;

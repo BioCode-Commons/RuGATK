@@ -6,6 +6,14 @@ use std::{
     path::Path,
 };
 
+#[path = "../cmdline/GATKPlugin/GATKReadFilterPluginDescriptor.rs"]
+mod filter_options;
+#[path = "filters/FragmentLengthReadFilter.rs"]
+mod fragment_length_filter;
+#[path = "filters/MappingQualityReadFilter.rs"]
+mod mapping_quality_filter;
+#[path = "filters/ReadLengthReadFilter.rs"]
+mod read_length_filter;
 #[path = "ReadsPathDataSource.rs"]
 pub(crate) mod source;
 use source::{Dictionary, Header, ReadData};
@@ -17,10 +25,12 @@ struct Options<'a> {
     reference: Option<&'a str>,
     disable_all: bool,
     disable_wellformed: bool,
+    filters: Vec<filter_options::Filter>,
 }
 
-fn parse_options(args: &[String]) -> Result<Options<'_>, String> {
+fn parse_options(args: &[String], user_filters: bool) -> Result<Options<'_>, String> {
     let mut options = Options::default();
+    let mut filter_args = filter_options::FilterArguments::default();
     let mut args = args.iter().map(String::as_str).peekable();
     while let Some(flag) = args.next() {
         if flag == "--disable-tool-default-read-filters" {
@@ -29,6 +39,27 @@ fn parse_options(args: &[String]) -> Result<Options<'_>, String> {
                 _ => true,
             };
             continue;
+        }
+        if user_filters {
+            if matches!(flag, "-RF" | "--read-filter") {
+                let name = args
+                    .next()
+                    .ok_or_else(|| format!("Missing filter name for {flag}"))?;
+                filter_args.enable(name)?;
+                continue;
+            }
+            if let Some(field) = filter_args.number(flag) {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("Missing integer for {flag}"))?;
+                let integer = value
+                    .parse::<i32>()
+                    .map_err(|_| format!("Invalid integer for {flag}: {value}"))?;
+                if field.replace(integer).is_some() {
+                    return Err(format!("{flag} was specified more than once"));
+                }
+                continue;
+            }
         }
         if !matches!(
             flag,
@@ -68,6 +99,7 @@ fn parse_options(args: &[String]) -> Result<Options<'_>, String> {
     if options.inputs.is_empty() {
         return Err("Missing required argument --input (-I)".into());
     }
+    options.filters = filter_args.resolve(options.disable_all, options.disable_wellformed)?;
     Ok(options)
 }
 
@@ -93,12 +125,20 @@ fn apply(
     visit: &mut Visit<'_>,
     record: &ReadData,
     header: &Header,
-    wellformed: bool,
+    options: &Options<'_>,
 ) -> io::Result<()> {
-    if !wellformed || crate::wellformed_read_filter::test(record, header)? {
-        visit(record, header, record.bases.len())?;
+    if !options.disable_all
+        && !options.disable_wellformed
+        && !crate::wellformed_read_filter::test(record, header)?
+    {
+        return Ok(());
     }
-    Ok(())
+    for filter in &options.filters {
+        if !filter.test(record, header)? {
+            return Ok(());
+        }
+    }
+    visit(record, header, record.bases.len())
 }
 
 fn traverse(
@@ -116,7 +156,6 @@ fn traverse(
             "CRAM input requires --reference (-R)",
         ));
     }
-    let wellformed = !options.disable_all && !options.disable_wellformed;
     let mode = if visitor.is_some() {
         "records"
     } else {
@@ -138,7 +177,7 @@ fn traverse(
             if let Some(visit) = visitor {
                 while let Some(packet) = source::packet(reader)? {
                     let read = source::wire_record(&packet)?;
-                    apply(visit, &read, &header, wellformed)?;
+                    apply(visit, &read, &header, options)?;
                 }
             } else if source::packet(reader)?.is_some() {
                 return Err(source::invalid(
@@ -159,7 +198,7 @@ pub(crate) fn visit<'a>(
     args: &'a [String],
     visitor: &mut Visit<'_>,
 ) -> Result<Option<&'a str>, String> {
-    let options = parse_options(args)?;
+    let options = parse_options(args, true)?;
     let mut first_header: Option<Header> = None;
     for &path in &options.inputs {
         let header = traverse(&options, Path::new(path), Some(visitor))
@@ -184,7 +223,7 @@ pub(crate) fn visit<'a>(
 }
 
 pub(crate) fn header_and_output(args: &[String]) -> Result<(Header, &str), String> {
-    let options = parse_options(args)?;
+    let options = parse_options(args, false)?;
     let output = options
         .output
         .ok_or("Missing required argument --output (-O)")?;

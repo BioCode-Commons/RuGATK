@@ -7,6 +7,16 @@ use jni::{
 pub(crate) struct Failure(pub u8, pub String);
 pub(crate) type HtsResult<T> = std::result::Result<T, Failure>;
 
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self(1, message)
+    }
+}
+impl From<&str> for Failure {
+    fn from(message: &str) -> Self {
+        Self(1, message.to_owned())
+    }
+}
 impl From<JniError> for Failure {
     fn from(e: JniError) -> Self {
         Self(3, e.to_string())

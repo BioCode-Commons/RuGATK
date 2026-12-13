@@ -1,7 +1,6 @@
 //! Flag statistics from GATK 4.7.0.0 tools/FlagStat.java.
 
-use crate::read_walker::source::ReadData;
-use std::io;
+use crate::{reference_types::HtsResult, sam_record_read::ReadData};
 
 #[derive(Default)]
 struct FlagStatus {
@@ -20,27 +19,27 @@ struct FlagStatus {
 }
 
 impl FlagStatus {
-    fn add(&mut self, r: &ReadData) -> io::Result<()> {
+    fn add(&mut self, r: &mut ReadData) -> HtsResult<()> {
         self.total += 1;
-        self.failed_qc += u64::from(r.flags & 0x200 != 0);
-        self.duplicates += u64::from(r.flags & 0x400 != 0);
-        self.mapped += u64::from(r.mapped());
-        if r.flags & 1 == 0 {
+        self.failed_qc += u64::from(r.flags() & 0x200 != 0);
+        self.duplicates += u64::from(r.flags() & 0x400 != 0);
+        self.mapped += u64::from(r.mapped()?);
+        if r.flags() & 1 == 0 {
             return Ok(());
         }
         self.paired += 1;
-        if r.flags & 0x80 != 0 {
+        if r.flags() & 0x80 != 0 {
             self.read2 += 1;
-        } else if r.flags & 0x40 != 0 {
+        } else if r.flags() & 0x40 != 0 {
             self.read1 += 1;
         }
-        self.proper += u64::from(r.flags & 2 != 0);
-        if r.mapped() {
-            if r.mate_mapped() {
+        self.proper += u64::from(r.flags() & 2 != 0);
+        if r.mapped()? {
+            if r.mate_mapped()? {
                 self.both_mapped += 1;
-                if r.reference != r.mate_reference {
+                if !r.sameContig()? {
                     self.different_contig += 1;
-                    self.different_contig_q5 += u64::from(r.mapq >= 5);
+                    self.different_contig_q5 += u64::from(r.getMappingQuality()? >= 5);
                 }
             } else {
                 self.singletons += 1;
@@ -85,7 +84,10 @@ impl FlagStatus {
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
+    execute(args).map_err(|e| e.1)
+}
+pub(crate) fn execute(args: &[String]) -> crate::reference_types::HtsResult<()> {
     let mut stats = FlagStatus::default();
-    let output = crate::read_walker::visit(args, &mut |record, _, _| stats.add(record))?;
+    let output = crate::read_walker::visit(args, &mut |record, _| stats.add(record))?;
     crate::read_walker::emit_result(output, &stats.report())
 }

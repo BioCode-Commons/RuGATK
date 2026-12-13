@@ -1,6 +1,6 @@
 //! Strict reference I/O uses only the SHA-locked classes extracted from the GATK release.
 #[path = "pinned_jvm.rs"]
-mod pinned_jvm;
+pub(super) mod pinned_jvm;
 
 use jni::{
     errors::{Error, Result as JniResult},
@@ -62,6 +62,10 @@ pub(crate) fn with_jvm<T>(
     use_env: impl FnOnce(&mut JNIEnv) -> Result<T, String>,
 ) -> Result<T, String> {
     let classpath = classpath()?;
+    in_verified_jvm(&create_jvm(&classpath)?, &classpath, use_env)
+}
+
+pub(crate) fn create_jvm(classpath: &str) -> Result<JavaVM, String> {
     let option = format!("-Djava.class.path={classpath}");
     let init = InitArgsBuilder::new()
         .version(JNIVersion::V8)
@@ -72,7 +76,14 @@ pub(crate) fn with_jvm<T>(
         .option("-Dsamjdk.compression_level=2")
         .build()
         .map_err(|e| e.to_string())?;
-    let jvm = JavaVM::new(init).map_err(|e| e.to_string())?;
+    JavaVM::new(init).map_err(|e| e.to_string())
+}
+
+pub(crate) fn in_verified_jvm<T>(
+    jvm: &JavaVM,
+    classpath: &str,
+    use_env: impl FnOnce(&mut JNIEnv) -> Result<T, String>,
+) -> Result<T, String> {
     let mut env = jvm.attach_current_thread().map_err(|e| e.to_string())?;
     let key = env
         .new_string("java.class.path")

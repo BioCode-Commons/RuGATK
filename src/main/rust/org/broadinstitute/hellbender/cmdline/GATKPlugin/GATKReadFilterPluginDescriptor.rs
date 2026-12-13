@@ -1,11 +1,10 @@
 //! Resolve the read filters implemented by the Rust ReadWalker.
 use super::{
     fragment_length_filter::FragmentLengthReadFilter,
-    mapping_quality_filter::MappingQualityReadFilter,
-    read_length_filter::ReadLengthReadFilter,
-    source::{Header, ReadData},
+    mapping_quality_filter::MappingQualityReadFilter, read_length_filter::ReadLengthReadFilter,
+    source::Header,
 };
-use std::io;
+use crate::{reference_types::HtsResult, sam_record_read::ReadData};
 
 const WELLFORMED: &str = "WellformedReadFilter";
 const MAPPING: &str = "MappingQualityReadFilter";
@@ -20,13 +19,12 @@ pub(super) enum Filter {
 }
 
 impl Filter {
-    pub fn test(&self, read: &ReadData, header: &Header) -> io::Result<bool> {
+    pub fn test(&self, read: &mut ReadData, header: &Header) -> HtsResult<bool> {
         Ok(match self {
             Self::Wellformed => return crate::wellformed_read_filter::test(read, header),
-            Self::Mapping(f) => f.test(read.mapq),
-            // The HTSJDK frame encodes each byte array length as a Java int.
-            Self::Length(f) => f.test(read.bases.len() as i32),
-            Self::Fragment(f) => f.test(read.flags & 1 != 0, read.tlen),
+            Self::Mapping(f) => f.test(read.getMappingQuality()?),
+            Self::Length(f) => f.test(read.getLength()? as i32),
+            Self::Fragment(f) => f.test(read.flags() & 1 != 0, read.getFragmentLength()?),
         })
     }
 }
@@ -107,7 +105,7 @@ impl<'a> FilterArguments<'a> {
                     minimum: self.length_min.unwrap_or(1),
                     maximum: self
                         .length_max
-                        .ok_or("ReadLengthReadFilter requires --max-read-length")?,
+                        .ok_or("Argument max-read-length was missing: Argument 'max-read-length' is required")?,
                 }),
                 FRAGMENT => Filter::Fragment(FragmentLengthReadFilter {
                     minimum: self.fragment_min.unwrap_or(0),

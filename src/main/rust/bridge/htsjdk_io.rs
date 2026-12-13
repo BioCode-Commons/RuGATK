@@ -3,9 +3,8 @@ use std::{
     env,
     ffi::OsStr,
     io::{self, BufRead, BufReader, Read, Write},
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::{Child, ChildStdout, Command, Stdio},
-    sync::OnceLock,
 };
 
 pub(crate) struct JavaStream {
@@ -54,28 +53,6 @@ impl Drop for JavaStream {
     }
 }
 
-const RELEASE_SHA256: &str = "882e180707e0e6887885853fc486fa54098620fe9a80bdcdaaa655c7e3861365";
-
-fn verified_release(bridge: &Path) -> Result<&'static PathBuf, String> {
-    static RELEASE: OnceLock<Result<PathBuf, String>> = OnceLock::new();
-    RELEASE.get_or_init(|| {
-        let path = env::var_os("GATK_LOCAL_JAR").or_else(|| env::var_os("GATK_JAR"))
-            .map(PathBuf::from).ok_or("Set GATK_LOCAL_JAR to the official GATK 4.7.0.0 local jar")?;
-        let java = env::var_os("JAVA").unwrap_or_else(|| "java".into());
-        let run = Command::new(java).arg("-cp").arg(bridge)
-            .arg("org.biocodecommons.rugatk.io.ReleaseDigest").arg(&path)
-            .output().map_err(|e| format!("Cannot verify the GATK local jar: {e}"))?;
-        if !run.status.success() {
-            return Err(format!("Cannot read release digest: {}", String::from_utf8_lossy(&run.stderr).trim()));
-        }
-        let actual = std::str::from_utf8(&run.stdout).map_err(|e| e.to_string())?.trim();
-        if actual != RELEASE_SHA256 {
-            return Err(format!("The HTSJDK compatibility backend requires the official GATK 4.7.0.0 local jar (SHA-256 {RELEASE_SHA256}, found {actual})"));
-        }
-        Ok(path)
-    }).as_ref().map_err(Clone::clone)
-}
-
 pub(crate) fn check_io_mode() -> Result<(), String> {
     if let Some(mode) = env::var_os("RUGATK_IO") {
         if mode != "htsjdk" {
@@ -83,34 +60,6 @@ pub(crate) fn check_io_mode() -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-pub(crate) fn java_command(class: &str) -> Result<Command, String> {
-    check_io_mode()?;
-    let bridge = env::var_os("RUGATK_BRIDGE_JAR")
-        .map(PathBuf::from)
-        .or_else(|| env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join("rugatk-htsjdk.jar"))))
-        .filter(|path| path.is_file())
-        .ok_or("Build the HTSJDK adapter with scripts/build_htsjdk_bridge.sh and set RUGATK_BRIDGE_JAR")?;
-    let classpath = env::join_paths([bridge.as_path(), verified_release(&bridge)?.as_path()])
-        .map_err(|e| e.to_string())?;
-    let java = env::var_os("JAVA").unwrap_or_else(|| "java".into());
-    let mut command = Command::new(java);
-    command
-        .args([
-            "-Dsamjdk.use_async_io_read_samtools=false",
-            "-Dsamjdk.use_async_io_write_samtools=true",
-            "-Dsamjdk.use_async_io_write_tribble=false",
-            "-Dsamjdk.compression_level=2",
-            "-cp",
-        ])
-        .arg(classpath)
-        .arg(class);
-    Ok(command)
-}
-
-pub(crate) fn open_stream(class: &str, args: &[&OsStr]) -> Result<JavaStream, String> {
-    pipe_output(java_command(class)?.args(args))
 }
 
 pub(crate) fn open_variant_stream(args: &[&OsStr]) -> Result<JavaStream, String> {
@@ -134,14 +83,6 @@ fn pipe_output(command: &mut Command) -> Result<JavaStream, String> {
         child: Some(child),
         output: BufReader::new(stdout),
     })
-}
-
-pub(crate) fn with_stream<T>(
-    class: &str,
-    args: &[&OsStr],
-    read: impl FnOnce(&mut dyn BufRead) -> Result<T, String>,
-) -> Result<T, String> {
-    read_to_completion(open_stream(class, args)?, read)
 }
 
 pub(crate) fn with_reference_reader<T>(
@@ -205,4 +146,29 @@ fn pipe_input<T>(
         return Err(format!("HTSJDK writer exited with {status}"));
     }
     Ok(value)
+}
+
+#[cfg(not(feature = "htsjdk-jni"))]
+pub(crate) fn external_read_status(
+    tool: &str,
+    args: &[String],
+) -> Result<std::process::ExitStatus, String> {
+    check_io_mode()?;
+    let exe = env::current_exe()
+        .map_err(|e| e.to_string())?
+        .with_file_name("gatk-read-input");
+    Command::new(exe)
+        .arg(tool)
+        .args(args)
+        .status()
+        .map_err(|e| e.to_string())
+}
+#[cfg(not(feature = "htsjdk-jni"))]
+pub(crate) fn external_read_tool(tool: &str, args: &[String]) -> Result<(), String> {
+    let status = external_read_status(tool, args)?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{tool} exited with {status}"))
+    }
 }

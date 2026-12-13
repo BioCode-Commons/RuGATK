@@ -3,10 +3,12 @@
 pub mod allele_subsetting_utils;
 #[path = "org/broadinstitute/hellbender/utils/BaseUtils.rs"]
 pub mod base_utils;
+#[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/CountBases.rs"]
 pub mod count_bases;
 #[path = "org/broadinstitute/hellbender/tools/walkers/fasta/CountBasesInReference.rs"]
 pub mod count_bases_in_reference;
+#[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/CountReads.rs"]
 pub mod count_reads;
 #[path = "org/broadinstitute/hellbender/tools/walkers/CountVariants.rs"]
@@ -15,6 +17,7 @@ pub mod count_variants;
 pub mod fasta_alternate_reference_maker;
 #[path = "org/broadinstitute/hellbender/tools/walkers/fasta/FastaReferenceMaker.rs"]
 pub mod fasta_reference_maker;
+#[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/FlagStat.rs"]
 pub mod flag_stat;
 #[path = "org/broadinstitute/hellbender/tools/walkers/genotyper/GenotypeAlleleCounts.rs"]
@@ -28,6 +31,7 @@ pub mod genotype_likelihood_calculator;
 mod genotype_math;
 #[path = "org/broadinstitute/hellbender/tools/walkers/genotyper/GenotypesCache.rs"]
 pub mod genotypes_cache;
+#[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/GetSampleName.rs"]
 pub mod get_sample_name;
 #[path = "bridge/htsjdk_io.rs"]
@@ -42,6 +46,7 @@ pub mod likelihood_matrix;
 #[cfg(feature = "jdk-math")]
 #[path = "org/broadinstitute/hellbender/utils/pairhmm/Log10PairHMM.rs"]
 pub mod pairhmm;
+#[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/engine/ReadWalker.rs"]
 mod read_walker;
 #[path = "org/broadinstitute/hellbender/tools/walkers/ReferenceConfidenceVariantContextMerger.rs"]
@@ -57,6 +62,7 @@ pub mod smith_waterman;
 mod variant_walker;
 #[path = "org/broadinstitute/hellbender/tools/walkers/variantutils/VariantsToTable.rs"]
 pub mod variants_to_table;
+#[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/engine/filters/WellformedReadFilter.rs"]
 mod wellformed_read_filter;
 
@@ -107,3 +113,72 @@ mod feature_interval_iterator;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/utils/IndexUtils.rs"]
 mod index_utils;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "bridge/ReadRuntime.rs"]
+mod read_runtime;
+#[cfg(feature = "htsjdk-jni")]
+#[allow(dead_code)]
+#[path = "bridge/reference_jvm.rs"]
+mod reference_jvm;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/read/SAMRecordToGATKReadAdapter.rs"]
+mod sam_record_read;
+#[cfg(not(feature = "htsjdk-jni"))]
+macro_rules! read_entry {
+    ($module:ident, $tool:literal) => {
+        pub mod $module {
+            pub fn run(args: &[String]) -> Result<(), String> {
+                crate::htsjdk_io::external_read_tool($tool, args)
+            }
+        }
+    };
+}
+#[cfg(not(feature = "htsjdk-jni"))]
+read_entry!(count_bases, "CountBases");
+#[cfg(not(feature = "htsjdk-jni"))]
+read_entry!(count_reads, "CountReads");
+#[cfg(not(feature = "htsjdk-jni"))]
+read_entry!(flag_stat, "FlagStat");
+#[cfg(not(feature = "htsjdk-jni"))]
+read_entry!(get_sample_name, "GetSampleName");
+
+/// Process exit codes for the four read commands, including GATK user and runtime errors.
+pub fn run_read_cli(tool: &str, args: &[String]) -> std::process::ExitCode {
+    #[cfg(feature = "htsjdk-jni")]
+    {
+        let result = match tool {
+            "CountReads" => count_reads::execute(args),
+            "CountBases" => count_bases::execute(args),
+            "FlagStat" => flag_stat::execute(args),
+            "GetSampleName" => get_sample_name::execute(args),
+            _ => Err(reference_types::Failure(
+                1,
+                format!("Unknown read tool {tool}"),
+            )),
+        };
+        match result {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(reference_types::Failure(code, reason)) => {
+                if code == 1 || code == 2 {
+                    eprintln!("A USER ERROR has occurred: {reason}")
+                } else {
+                    eprintln!("{reason}")
+                }
+                std::process::ExitCode::from(code)
+            }
+        }
+    }
+    #[cfg(not(feature = "htsjdk-jni"))]
+    {
+        match htsjdk_io::external_read_status(tool, args) {
+            Ok(s) => std::process::ExitCode::from(
+                s.code().and_then(|c| u8::try_from(c).ok()).unwrap_or(1),
+            ),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::ExitCode::FAILURE
+            }
+        }
+    }
+}

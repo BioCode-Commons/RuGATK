@@ -1,9 +1,7 @@
 //! Native tool dispatch, corresponding to Main.java in GATK 4.7.0.0.
 use std::{env, process::ExitCode};
 
-use gatk_rs::{
-    count_bases, count_reads, count_variants, flag_stat, get_sample_name, variants_to_table,
-};
+use gatk_rs::{count_variants, variants_to_table};
 
 fn main() -> ExitCode {
     let argv: Vec<_> = env::args().skip(1).collect();
@@ -19,11 +17,10 @@ fn main() -> ExitCode {
         "FastaAlternateReferenceMaker" => {
             return gatk_rs::fasta_alternate_reference_maker::run_cli(args)
         }
-        "FlagStat" => flag_stat::run(args),
-        "GetSampleName" => get_sample_name::run(args),
-        "CountReads" => count_reads::run(args),
         "CountBasesInReference" => return gatk_rs::count_bases_in_reference::run_cli(args),
-        "CountBases" => count_bases::run(args),
+        "CountReads" | "CountBases" | "FlagStat" | "GetSampleName" => {
+            return gatk_rs::run_read_cli(tool, args)
+        }
         "CountVariants" => return count_variants::run_cli(args),
         "VariantsToTable" => variants_to_table::run(args),
         "--list" | "--help" | "-h" if args.is_empty() => {

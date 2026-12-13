@@ -1,191 +1,323 @@
-//! Header and alignment records received from the HTSJDK reader.
-use std::{
-    collections::BTreeMap,
-    io::{self, Read},
+//! Local HTSJDK readers for ReadWalker and GetSampleName.
+use crate::{
+    reference_types::{dictionary, hts_path, nio, pending, text, Failure, HtsResult},
+    sam_record_read::{Methods, ReadData},
+};
+use jni::{
+    objects::{JObject, JString},
+    signature::{Primitive, ReturnType},
+    JNIEnv,
 };
 
-pub(crate) type Dictionary = BTreeMap<Vec<u8>, i32>;
-pub(crate) type Tags = BTreeMap<[u8; 2], Vec<u8>>;
-#[derive(Default, PartialEq, Eq)]
+#[derive(Default)]
 pub(crate) struct Header {
-    pub seqs: Vec<(Vec<u8>, i32, Tags)>,
-    pub groups: Vec<(Vec<u8>, Tags)>,
+    pub seqs: Vec<(String, i32)>,
+    pub samples: Vec<Option<String>>,
 }
-
-#[derive(PartialEq, Eq)]
-pub(crate) struct ReadData {
-    pub name: Vec<u8>,
-    pub flags: u16,
-    pub ref_id: i32,
-    pub reference: Vec<u8>,
-    pub start: i32,
-    pub mapq: u8,
-    pub mate_id: i32,
-    pub mate_reference: Vec<u8>,
-    pub mate_start: i32,
-    pub tlen: i32,
-    pub cigar: Vec<(i32, u8)>,
-    pub bases: Vec<u8>,
-    pub qualities: Vec<u8>,
-    pub tags: Tags,
+pub(crate) type Dictionary = Vec<(String, i32)>;
+#[allow(non_snake_case)]
+fn makeSamReaderFactory<'j>(
+    env: &mut JNIEnv<'j>,
+    reference: Option<&str>,
+) -> HtsResult<JObject<'j>> {
+    let cls = "htsjdk/samtools/SamReaderFactory";
+    let factory = env
+        .call_static_method(
+            cls,
+            "makeDefault",
+            "()Lhtsjdk/samtools/SamReaderFactory;",
+            &[],
+        )?
+        .l()?;
+    let stringency = env
+        .get_static_field(
+            "htsjdk/samtools/ValidationStringency",
+            "SILENT",
+            "Lhtsjdk/samtools/ValidationStringency;",
+        )?
+        .l()?;
+    env.call_method(
+        &factory,
+        "validationStringency",
+        "(Lhtsjdk/samtools/ValidationStringency;)Lhtsjdk/samtools/SamReaderFactory;",
+        &[(&stringency).into()],
+    )?;
+    if let Some(name) = reference {
+        let p = hts_path(env, name)?;
+        let path = nio(env, &p)?;
+        env.call_method(
+            &factory,
+            "referenceSequence",
+            "(Ljava/nio/file/Path;)Lhtsjdk/samtools/SamReaderFactory;",
+            &[(&path).into()],
+        )?;
+    }
+    Ok(factory)
 }
-
-pub(crate) fn invalid(s: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, s)
+fn get_sequences(env: &mut JNIEnv, dict: &JObject) -> HtsResult<Vec<(String, i32)>> {
+    let n = env.call_method(dict, "size", "()I", &[])?.i()?;
+    let mut records = Vec::with_capacity(n as usize);
+    for i in 0..n {
+        records.push(env.with_local_frame(8, |env| -> HtsResult<_> {
+            let s = env
+                .call_method(
+                    dict,
+                    "getSequence",
+                    "(I)Lhtsjdk/samtools/SAMSequenceRecord;",
+                    &[i.into()],
+                )?
+                .l()?;
+            Ok((
+                text(env, &s, "getSequenceName")?,
+                env.call_method(&s, "getSequenceLength", "()I", &[])?.i()?,
+            ))
+        })?);
+    }
+    Ok(records)
 }
-
-impl ReadData {
-    pub fn mapped(&self) -> bool {
-        self.flags & 0x4 == 0 && self.reference != b"*" && self.start != 0
-    }
-    pub fn mate_mapped(&self) -> bool {
-        self.flags & 0x8 == 0 && self.mate_reference != b"*" && self.mate_start != 0
-    }
-}
-
-struct Packet<'a>(&'a [u8]);
-impl<'a> Packet<'a> {
-    fn take(&mut self, n: usize) -> io::Result<&'a [u8]> {
-        let (field, tail) = self
-            .0
-            .split_at_checked(n)
-            .ok_or_else(|| invalid("truncated HTSJDK field"))?;
-        self.0 = tail;
-        Ok(field)
-    }
-    fn int(&mut self) -> io::Result<i32> {
-        Ok(i32::from_be_bytes(self.take(4)?.try_into().unwrap()))
-    }
-    fn count(&mut self) -> io::Result<usize> {
-        usize::try_from(self.int()?).map_err(|_| invalid("negative HTSJDK length"))
-    }
-    fn bytes(&mut self) -> io::Result<Vec<u8>> {
-        let n = self.count()?;
-        Ok(self.take(n)?.to_vec())
-    }
-    fn byte(&mut self) -> io::Result<u8> {
-        Ok(self.take(1)?[0])
-    }
-    fn tags(&mut self, auxiliary: bool) -> io::Result<Tags> {
-        let mut tags = Tags::new();
-        for _ in 0..self.count()? {
-            let tag = self.take(2)?.try_into().unwrap();
-            let value = self.bytes()?;
-            if auxiliary {
-                validate_aux(&value)?;
+#[allow(non_snake_case)]
+fn getHeader(env: &mut JNIEnv, h: &JObject) -> HtsResult<Header> {
+    let d = dictionary(env, h)?;
+    let seqs = get_sequences(env, &d)?;
+    let groups = env
+        .call_method(h, "getReadGroups", "()Ljava/util/List;", &[])?
+        .l()?;
+    let n = env.call_method(&groups, "size", "()I", &[])?.i()?;
+    let mut samples = Vec::with_capacity(n as usize);
+    for i in 0..n {
+        samples.push(env.with_local_frame(6, |env| -> HtsResult<_> {
+            let g = env
+                .call_method(&groups, "get", "(I)Ljava/lang/Object;", &[i.into()])?
+                .l()?;
+            let v = env
+                .call_method(&g, "getSample", "()Ljava/lang/String;", &[])?
+                .l()?;
+            if v.is_null() {
+                Ok(None)
+            } else {
+                let s = JString::from(v);
+                let v: String = env.get_string(&s)?.into();
+                Ok(Some(v))
             }
-            if tags.insert(tag, value).is_some() {
-                return Err(invalid("duplicate HTSJDK tag"));
-            }
-        }
-        Ok(tags)
+        })?)
     }
-    fn end(self) -> io::Result<()> {
-        if self.0.is_empty() {
-            Ok(())
-        } else {
-            Err(invalid("trailing HTSJDK frame bytes"))
-        }
-    }
+    Ok(Header { seqs, samples })
 }
-
-fn validate_aux(v: &[u8]) -> io::Result<()> {
-    let valid = match v {
-        [b'i', rest @ ..] => rest.len() == 8,
-        [b'f', rest @ ..] => rest.len() == 4,
-        [b'A', _] | [b'Z', ..] => true,
-        [b'B', b'c' | b'C', ..] => true,
-        [b'B', b's' | b'S', rest @ ..] => rest.len() % 2 == 0,
-        [b'B', b'i' | b'I' | b'f', rest @ ..] => rest.len() % 4 == 0,
-        _ => false,
-    };
-    if valid {
+fn close(env: &mut JNIEnv, obj: &JObject) -> HtsResult<()> {
+    env.call_method(obj, "close", "()V", &[])
+        .map(|_| ())
+        .map_err(|e| pending(env, e.into()))
+}
+fn reference_dictionary(env: &mut JNIEnv, name: &str) -> HtsResult<Dictionary> {
+    let h = hts_path(env, name)?;
+    let p = nio(env, &h)?;
+    let reader = env
+        .call_static_method(
+            "htsjdk/samtools/reference/ReferenceSequenceFileFactory",
+            "getReferenceSequenceFile",
+            "(Ljava/nio/file/Path;)Lhtsjdk/samtools/reference/ReferenceSequenceFile;",
+            &[(&p).into()],
+        )?
+        .l()?;
+    let result = (|| -> HtsResult<_> {
+        if !env.call_method(&reader, "isIndexed", "()Z", &[])?.z()? {
+            return Err(Failure(1, "reference FASTA must have an index".into()));
+        }
+        let d = dictionary(env, &reader)?;
+        if d.is_null() || env.call_method(&d, "isEmpty", "()Z", &[])?.z()? {
+            return Err(Failure(1, "reference FASTA must have a dictionary".into()));
+        }
+        get_sequences(env, &d)
+    })()
+    .map_err(|e| pending(env, e));
+    let closed = close(env, &reader);
+    let d = result?;
+    closed?;
+    Ok(d)
+}
+fn records(
+    env: &mut JNIEnv,
+    it: JObject,
+    visit: &mut dyn FnMut(&mut ReadData) -> HtsResult<()>,
+) -> HtsResult<()> {
+    let result = (|| -> HtsResult<()> {
+        let methods = Methods::new(env)?;
+        let has = env.get_method_id("java/util/Iterator", "hasNext", "()Z")?;
+        let next = env.get_method_id("java/util/Iterator", "next", "()Ljava/lang/Object;")?;
+        // SAFETY: SamReader.iterator returns a java.util.Iterator of SAMRecord. Both method IDs are resolved for the specified signatures.
+        while unsafe {
+            env.call_method_unchecked(&it, has, ReturnType::Primitive(Primitive::Boolean), &[])
+        }?
+        .z()?
+        {
+            env.with_local_frame(40, |env| -> HtsResult<()> {
+                let obj = unsafe { env.call_method_unchecked(&it, next, ReturnType::Object, &[]) }?
+                    .l()?;
+                visit(&mut ReadData::new(env, &methods, obj)?)
+            })?;
+        }
         Ok(())
-    } else {
-        Err(invalid("invalid HTSJDK auxiliary type or width"))
-    }
+    })()
+    .map_err(|e| pending(env, e));
+    let closed = close(env, &it);
+    result.and(closed)
 }
-
-pub(crate) fn packet(r: &mut dyn Read) -> io::Result<Option<Vec<u8>>> {
-    let mut len = [0; 4];
-    r.read_exact(&mut len)?;
-    let size = usize::try_from(i32::from_be_bytes(len))
-        .map_err(|_| invalid("negative HTSJDK frame length"))?;
-    if size == 0 {
-        return Ok(None);
-    }
-    let mut bytes = Vec::new();
-    r.take(size as u64).read_to_end(&mut bytes)?;
-    if bytes.len() != size {
-        return Err(invalid("truncated HTSJDK frame"));
-    }
-    Ok(Some(bytes))
-}
-pub(crate) fn wire_header(r: &mut dyn Read) -> io::Result<(Header, Dictionary)> {
-    let mut prefix = [0; 4];
-    r.read_exact(&mut prefix)?;
-    if prefix != *b"RGR2" {
-        return Err(invalid("invalid HTSJDK read stream version"));
-    }
-    let bytes = packet(r)?.ok_or_else(|| invalid("missing HTSJDK header"))?;
-    let mut p = Packet(&bytes);
-    let mut header = Header::default();
-    for _ in 0..p.count()? {
-        header.seqs.push((p.bytes()?, p.int()?, p.tags(false)?));
-    }
-    for _ in 0..p.count()? {
-        header.groups.push((p.bytes()?, p.tags(false)?));
-    }
-    let mut dictionary = Dictionary::new();
-    for _ in 0..p.count()? {
-        let name = p.bytes()?;
-        let length = p.int()?;
-        if length < 0 || dictionary.insert(name, length).is_some() {
-            return Err(invalid("invalid HTSJDK reference dictionary entry"));
+type Visitor<'a> = dyn FnMut(&mut ReadData, &Header) -> HtsResult<()> + 'a;
+#[allow(non_snake_case)]
+fn createHeaderMerger<'j>(env: &mut JNIEnv<'j>, headers: &[JObject<'j>]) -> HtsResult<JObject<'j>> {
+    let list = env.new_object("java/util/ArrayList", "()V", &[])?;
+    let mut order = JObject::null();
+    for header in headers {
+        env.call_method(&list, "add", "(Ljava/lang/Object;)Z", &[header.into()])?;
+        let current = env
+            .call_method(
+                header,
+                "getSortOrder",
+                "()Lhtsjdk/samtools/SAMFileHeader$SortOrder;",
+                &[],
+            )?
+            .l()?;
+        if order.is_null() {
+            order = current
+        } else if !env.is_same_object(&order, &current)? {
+            order = env
+                .get_static_field(
+                    "htsjdk/samtools/SAMFileHeader$SortOrder",
+                    "unsorted",
+                    "Lhtsjdk/samtools/SAMFileHeader$SortOrder;",
+                )?
+                .l()?;
         }
     }
-    p.end()?;
-    Ok((header, dictionary))
+    Ok(env.new_object(
+        "htsjdk/samtools/SamFileHeaderMerger",
+        "(Lhtsjdk/samtools/SAMFileHeader$SortOrder;Ljava/util/Collection;Z)V",
+        &[(&order).into(), (&list).into(), true.into()],
+    )?)
 }
-pub(crate) fn wire_record(bytes: &[u8]) -> io::Result<ReadData> {
-    let mut p = Packet(bytes);
-    let name = p.bytes()?;
-    let flags = u16::from_be_bytes(p.take(2)?.try_into().unwrap());
-    let ref_id = p.int()?;
-    let reference = p.bytes()?;
-    let start = p.int()?;
-    let mapq = p.byte()?;
-    let mate_id = p.int()?;
-    let mate_reference = p.bytes()?;
-    let mate_start = p.int()?;
-    let tlen = p.int()?;
-    let mut cigar = Vec::new();
-    for _ in 0..p.count()? {
-        let len = p.int()?;
-        let op = p.byte()?;
-        if len < 0 || !b"MIDNSHP=X".contains(&op) {
-            return Err(invalid("invalid HTSJDK CIGAR element"));
-        }
-        cigar.push((len, op));
+#[allow(non_snake_case)]
+fn prepareIteratorsForTraversal<'j>(
+    env: &mut JNIEnv<'j>,
+    readers: &[JObject<'j>],
+    merger: Option<&JObject>,
+) -> HtsResult<JObject<'j>> {
+    let iterator = |env: &mut JNIEnv<'j>, r: &JObject| -> HtsResult<JObject<'j>> {
+        Ok(env
+            .call_method(r, "iterator", "()Lhtsjdk/samtools/SAMRecordIterator;", &[])?
+            .l()?)
+    };
+    let Some(merger) = merger else {
+        return iterator(env, &readers[0]);
+    };
+    let map = env.new_object("java/util/LinkedHashMap", "()V", &[])?;
+    for r in readers {
+        let it = iterator(env, r)?;
+        env.call_method(
+            &map,
+            "put",
+            "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+            &[r.into(), (&it).into()],
+        )?;
     }
-    let bases = p.bytes()?;
-    let qualities = p.bytes()?;
-    let tags = p.tags(true)?;
-    p.end()?;
-    Ok(ReadData {
-        name,
-        flags,
-        ref_id,
-        reference,
-        start,
-        mapq,
-        mate_id,
-        mate_reference,
-        mate_start,
-        tlen,
-        cigar,
-        bases,
-        qualities,
-        tags,
-    })
+    Ok(env.new_object(
+        "htsjdk/samtools/MergingSamRecordIterator",
+        "(Lhtsjdk/samtools/SamFileHeaderMerger;Ljava/util/Map;Z)V",
+        &[merger.into(), (&map).into(), true.into()],
+    )?)
+}
+pub(super) fn traverse(
+    env: &mut JNIEnv,
+    inputs: &[&str],
+    reference: Option<&str>,
+    visitor: Option<&mut Visitor>,
+) -> HtsResult<Header> {
+    let factory = makeSamReaderFactory(env, reference)?;
+    let mut readers = Vec::with_capacity(inputs.len());
+    let mut headers = Vec::with_capacity(inputs.len());
+    let mut cram = false;
+    let result = (|| -> HtsResult<_> {
+        let cram_type = env
+            .get_static_field(
+                "htsjdk/samtools/SamReader$Type",
+                "CRAM_TYPE",
+                "Lhtsjdk/samtools/SamReader$Type;",
+            )?
+            .l()?;
+        for &input in inputs {
+            let raw = hts_path(env, input)?;
+            let path = nio(env, &raw)?;
+            if !crate::reference_types::exists(env,&path)? {
+                let uri=env.call_method(&path,"toUri","()Ljava/net/URI;",&[])?.l()?;
+                let uri=text(env,&uri,"toString")?;
+                return Err(Failure(2,format!("Couldn't read file. Error was: {input} with exception: Cannot read non-existent file: {uri}")));
+            }
+            let reader = env
+                .call_method(
+                    &factory,
+                    "open",
+                    "(Ljava/nio/file/Path;)Lhtsjdk/samtools/SamReader;",
+                    &[(&path).into()],
+                )?
+                .l()?;
+            readers.push(reader);
+            let reader = readers.last().expect("reader opened");
+            let kind = env
+                .call_method(reader, "type", "()Lhtsjdk/samtools/SamReader$Type;", &[])?
+                .l()?;
+            if env.is_same_object(&kind, &cram_type)? {
+                cram = true;
+                if reference.is_none() {
+                    return Err(Failure(2,"A reference file is required when using CRAM files.  A reference is specified with the -R command line argument.".into()));
+                }
+            }
+            headers.push(
+                env.call_method(
+                    reader,
+                    "getFileHeader",
+                    "()Lhtsjdk/samtools/SAMFileHeader;",
+                    &[],
+                )?
+                .l()?,
+            );
+        }
+        let merger = if readers.len() > 1 {
+            Some(createHeaderMerger(env, &headers)?)
+        } else {
+            None
+        };
+        let merged;
+        let header = if let Some(m) = &merger {
+            merged = env
+                .call_method(
+                    m,
+                    "getMergedHeader",
+                    "()Lhtsjdk/samtools/SAMFileHeader;",
+                    &[],
+                )?
+                .l()?;
+            &merged
+        } else {
+            &headers[0]
+        };
+        let header = getHeader(env, header)?;
+        if let Some(path) = reference {
+            super::validate_dictionary(&reference_dictionary(env, path)?, &header, cram)?;
+        }
+        if let Some(visit) = visitor {
+            let it = prepareIteratorsForTraversal(env, &readers, merger.as_ref())?;
+            records(env, it, &mut |r| visit(r, &header))?
+        }
+        Ok(header)
+    })()
+    .map_err(|e| pending(env, e));
+    let mut closed = Ok(());
+    for reader in readers {
+        let next = close(env, &reader);
+        if closed.is_ok() {
+            closed = next
+        }
+    }
+    let header = result?;
+    closed?;
+    Ok(header)
 }

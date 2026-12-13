@@ -1,0 +1,16 @@
+com/fulcrumgenomics/jlibdeflate/LibdeflateChecksum$Adler32Checksum.class
+com/fulcrumgenomics/jlibdeflate/LibdeflateChecksum$Crc32Checksum.class
+com/fulcrumgenomics/jlibdeflate/LibdeflateChecksum.class
+com/intel/gkl/NativeLibraryLoader$NATIVE_LIB.class
+com/intel/gkl/NativeLibraryLoader.class
+com/intel/gkl/compression/IntelDeflater.class
+com/intel/gkl/compression/IntelDeflaterFactory.class
+com/intel/gkl/compression/IntelInflater.class
+com/intel/gkl/compression/IntelInflaterFactory.class
+com/intel/gkl/native/libgkl_compression.dylib
+com/intel/gkl/native/libgkl_compression.so
+htsjdk/samtools/ComparableSamRecordIterator.class
+htsjdk/samtools/MergingSamRecordIterator$1.class
+htsjdk/samtools/MergingSamRecordIterator$MergedSequenceDictionaryCoordinateOrderComparator.class
+htsjdk/samtools/MergingSamRecordIterator.class
+org/broadinstitute/gatk/nativebindings/NativeLibrary.class

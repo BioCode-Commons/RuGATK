@@ -1,10 +1,6 @@
 //! Traverse local alignments decoded by HTSJDK.
 
-use std::{
-    fs::{self, File},
-    io::{self, BufRead, BufReader},
-    path::Path,
-};
+use std::fs;
 
 #[path = "../cmdline/GATKPlugin/GATKReadFilterPluginDescriptor.rs"]
 mod filter_options;
@@ -16,7 +12,11 @@ mod mapping_quality_filter;
 mod read_length_filter;
 #[path = "ReadsPathDataSource.rs"]
 pub(crate) mod source;
-use source::{Dictionary, Header, ReadData};
+use crate::{
+    reference_types::{Failure, HtsResult},
+    sam_record_read::ReadData,
+};
+use source::{Dictionary, Header};
 
 #[derive(Default)]
 struct Options<'a> {
@@ -103,30 +103,48 @@ fn parse_options(args: &[String], user_filters: bool) -> Result<Options<'_>, Str
     Ok(options)
 }
 
-fn validate_dictionary(reference: &Dictionary, reads: &Header, cram: bool) -> io::Result<()> {
+fn validate_dictionary(reference: &Dictionary, reads: &Header, cram: bool) -> HtsResult<()> {
+    let index: std::collections::HashMap<_, _> =
+        reference.iter().map(|(n, len)| (n, len)).collect();
     let mut common = 0;
-    for (name, length, _) in &reads.seqs {
-        match reference.get(name) {
-            Some(reference_length) if reference_length == length => common += 1,
-            Some(_) => return Err(source::invalid("sequence length mismatch with reference")),
-            None if cram => return Err(source::invalid("reference is missing a CRAM sequence")),
-            None => {}
+    let mut missing = Vec::new();
+    let mut unequal = None;
+    for (name, len) in &reads.seqs {
+        if let Some(&other) = index.get(name) {
+            common += 1;
+            if *len != 0 && *other != 0 && len != other && unequal.is_none() {
+                unequal = Some((name, other, len))
+            }
+        } else {
+            missing.push(name.as_str())
         }
     }
-    if common == 0 {
-        return Err(source::invalid("no common reference sequences"));
-    }
-    Ok(())
+    let reason = if common == 0 {
+        "No overlapping contigs found".to_string()
+    } else if let Some((name, a, b)) = unequal {
+        format!("Found contigs with the same name but different lengths:\n  contig reference = {name} / {a}\n  contig reads = {name} / {b}")
+    } else if cram && !missing.is_empty() {
+        format!("Dictionary reference is missing contigs found in dictionary reads.  Missing contigs: \n {} \n",missing.join(", "))
+    } else {
+        return Ok(());
+    };
+    let names = |dict: &Dictionary| {
+        dict.iter()
+            .map(|(n, _)| n.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    Err(Failure(2,format!("Input files reference and reads have incompatible contigs: {reason}.\n  reference contigs = [{}]\n  reads contigs = [{}]",names(reference),names(&reads.seqs))))
 }
 
-type Visit<'a> = dyn FnMut(&ReadData, &Header, usize) -> io::Result<()> + 'a;
+type Visit<'a> = dyn FnMut(&mut ReadData, &Header) -> HtsResult<()> + 'a;
 
 fn apply(
     visit: &mut Visit<'_>,
-    record: &ReadData,
+    record: &mut ReadData,
     header: &Header,
     options: &Options<'_>,
-) -> io::Result<()> {
+) -> HtsResult<()> {
     if !options.disable_all
         && !options.disable_wellformed
         && !crate::wellformed_read_filter::test(record, header)?
@@ -138,115 +156,55 @@ fn apply(
             return Ok(());
         }
     }
-    visit(record, header, record.bases.len())
+    visit(record, header)
 }
 
-fn traverse(
-    options: &Options<'_>,
-    input: &Path,
-    visitor: Option<&mut Visit<'_>>,
-) -> io::Result<Header> {
-    let reference = options.reference;
-    let cram = BufReader::new(File::open(input)?)
-        .fill_buf()?
-        .starts_with(b"CRAM");
-    if cram && reference.is_none() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "CRAM input requires --reference (-R)",
-        ));
-    }
-    let mode = if visitor.is_some() {
-        "records"
-    } else {
-        "header"
-    };
-    let args = [
-        input.as_os_str(),
-        std::ffi::OsStr::new(reference.unwrap_or("")),
-        std::ffi::OsStr::new(mode),
-    ];
-    crate::htsjdk_io::with_stream("org.biocodecommons.rugatk.io.ReadInput", &args, |reader| {
-        let parse = || -> io::Result<Header> {
-            let (header, dictionary) = source::wire_header(reader)?;
-            if reference.is_some() {
-                validate_dictionary(&dictionary, &header, cram)?;
-            } else if !dictionary.is_empty() {
-                return Err(source::invalid("unexpected HTSJDK reference dictionary"));
-            }
-            if let Some(visit) = visitor {
-                while let Some(packet) = source::packet(reader)? {
-                    let read = source::wire_record(&packet)?;
-                    apply(visit, &read, &header, options)?;
-                }
-            } else if source::packet(reader)?.is_some() {
-                return Err(source::invalid(
-                    "unexpected record after a header-only request",
-                ));
-            }
-            if !reader.fill_buf()?.is_empty() {
-                return Err(source::invalid("trailing bytes after HTSJDK terminator"));
-            }
-            Ok(header)
-        };
-        parse().map_err(|e| e.to_string())
-    })
-    .map_err(io::Error::other)
-}
-
-pub(crate) fn visit<'a>(
-    args: &'a [String],
-    visitor: &mut Visit<'_>,
-) -> Result<Option<&'a str>, String> {
+pub(crate) fn visit<'a>(args: &'a [String], visitor: &mut Visit<'_>) -> HtsResult<Option<&'a str>> {
     let options = parse_options(args, true)?;
-    let mut first_header: Option<Header> = None;
-    for &path in &options.inputs {
-        let header = traverse(&options, Path::new(path), Some(visitor))
-            .map_err(|err| format!("{path}: {err}"))?;
-        if let Some(first) = &first_header {
-            if !first
-                .seqs
-                .iter()
-                .map(|(name, len, _)| (name, len))
-                .eq(header.seqs.iter().map(|(name, len, _)| (name, len)))
-            {
-                return Err(
-                    "Multiple inputs currently require identical contig names, lengths and order"
-                        .into(),
-                );
-            }
-        } else {
-            first_header = Some(header);
-        }
-    }
+    crate::read_runtime::with_jvm(|env| {
+        source::traverse(
+            env,
+            &options.inputs,
+            options.reference,
+            Some(&mut |r, h| apply(visitor, r, h, &options)),
+        )
+        .map(|_| ())
+    })?;
     Ok(options.output)
 }
 
-pub(crate) fn header_and_output(args: &[String]) -> Result<(Header, &str), String> {
+pub(crate) fn header_and_output(args: &[String]) -> HtsResult<(Header, &str)> {
     let options = parse_options(args, false)?;
     let output = options
         .output
         .ok_or("Missing required argument --output (-O)")?;
-    let [path] = options.inputs.as_slice() else {
-        return Err("GetSampleName currently requires a single input".into());
-    };
-    let header =
-        traverse(&options, Path::new(path), None).map_err(|err| format!("{path}: {err}"))?;
+    let header = crate::read_runtime::with_jvm(|env| {
+        source::traverse(env, &options.inputs, options.reference, None)
+    })?;
     Ok((header, output))
 }
 
-pub(crate) fn emit_result(output: Option<&str>, result: &str) -> Result<(), String> {
+pub(crate) fn emit_result(output: Option<&str>, result: &str) -> HtsResult<()> {
     if let Some(output) = output {
-        fs::write(output, result).map_err(|err| format!("{output}: {err}"))?;
+        if output.starts_with("file:") {
+            crate::read_runtime::with_jvm(|env| {
+                crate::optional_text_output::print(env, Some(output), result)
+            })?;
+        } else {
+            fs::write(output, result).map_err(|_| Failure(2, output.into()))?;
+        }
     }
     println!("Tool returned:\n{result}");
     Ok(())
 }
 
-pub(crate) fn run(args: &[String], contribution: fn(usize) -> u64) -> Result<(), String> {
+pub(crate) fn run(
+    args: &[String],
+    contribution: fn(&mut ReadData) -> HtsResult<u64>,
+) -> HtsResult<()> {
     let mut count = 0u64;
-    let output = visit(args, &mut |_, _, length| {
-        count += contribution(length);
+    let output = visit(args, &mut |read, _| {
+        count += contribution(read)?;
         Ok(())
     })?;
     emit_result(output, &count.to_string())

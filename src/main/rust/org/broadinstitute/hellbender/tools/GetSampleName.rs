@@ -17,6 +17,9 @@ fn encode_name(name: &str) -> String {
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
+    execute(args).map_err(|e| e.1)
+}
+pub(crate) fn execute(args: &[String]) -> crate::reference_types::HtsResult<()> {
     let mut encode = false;
     let mut common = Vec::new();
     let mut args = args.iter().peekable();
@@ -33,11 +36,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let (header, output) = crate::read_walker::header_and_output(&common)?;
     let mut seen = HashSet::new();
     let mut names = Vec::new();
-    for (_, group) in &header.groups {
-        let name = group.get(b"SM").map(|s| s.as_slice());
+    for sample in &header.samples {
+        let name = sample.as_deref();
         if seen.insert(name) {
             let name = match name {
-                Some(bytes) => std::str::from_utf8(bytes).map_err(|err| err.to_string())?,
+                Some(name) => name,
                 None if encode => return Err("Cannot URL-encode a missing sample name".into()),
                 None => "null",
             };
@@ -49,7 +52,33 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
     }
     if names.is_empty() {
-        return Err("The given bam input has no sample names".into());
+        return Err(crate::reference_types::Failure(
+            2,
+            "Bad input: The given bam input has no sample names.".into(),
+        ));
     }
-    fs::write(output, names.join("\n")).map_err(|err| format!("{output}: {err}"))
+    let value = names.join("\n");
+    if !output.starts_with("file:") && fs::write(output, &value).is_ok() {
+        return Ok(());
+    }
+    crate::read_runtime::with_jvm(|env| {
+        use crate::reference_types::{hts_path, nio, text, Failure};
+        let h = hts_path(env, output)?;
+        let path = nio(env, &h)?;
+        if output.starts_with("file:")
+            && crate::optional_text_output::print(env, Some(output), &value).is_ok()
+        {
+            return Ok(());
+        }
+        let uri = env
+            .call_method(&path, "toUri", "()Ljava/net/URI;", &[])?
+            .l()?;
+        Err(Failure(
+            3,
+            format!(
+                "java.lang.RuntimeException: Could not open output stream for {output} (as URI {})",
+                text(env, &uri, "toString")?
+            ),
+        ))
+    })
 }

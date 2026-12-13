@@ -3,16 +3,6 @@ use crate::reference_types::HtsResult;
 use jni::{objects::JObject, JNIEnv};
 
 pub(crate) fn initialize(env: &mut JNIEnv) -> HtsResult<()> {
-    let input = env.byte_array_from_slice(include_bytes!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/src/main/resources/log4j2.xml"
-    )))?;
-    let stream = env.new_object("java/io/ByteArrayInputStream", "([B)V", &[(&input).into()])?;
-    let src = env.new_object(
-        "org/apache/logging/log4j/core/config/ConfigurationSource",
-        "(Ljava/io/InputStream;)V",
-        &[(&stream).into()],
-    )?;
     let loader = env
         .call_static_method(
             "java/lang/ClassLoader",
@@ -45,44 +35,13 @@ pub(crate) fn initialize(env: &mut JNIEnv) -> HtsResult<()> {
             &[(&loader).into()],
         )?;
     }
-    let ctx = env.call_static_method(
-        "org/apache/logging/log4j/core/config/Configurator", "initialize",
-        "(Ljava/lang/ClassLoader;Lorg/apache/logging/log4j/core/config/ConfigurationSource;)Lorg/apache/logging/log4j/core/LoggerContext;",
-        &[(&loader).into(),(&src).into()],
-    )?.l()?;
-    let config = env
-        .call_method(
-            &ctx,
-            "getConfiguration",
-            "()Lorg/apache/logging/log4j/core/config/Configuration;",
-            &[],
-        )?
-        .l()?;
-    if env.is_instance_of(
-        &config,
-        "org/apache/logging/log4j/core/config/DefaultConfiguration",
-    )? {
-        // A prior library command may have initialized Log4j before this tool supplied
-        // the original configuration. Configurator.initialize leaves a started context alone.
-        let factory = env
-            .call_static_method(
-                "org/apache/logging/log4j/core/config/ConfigurationFactory",
-                "getInstance",
-                "()Lorg/apache/logging/log4j/core/config/ConfigurationFactory;",
-                &[],
-            )?
-            .l()?;
-        let selected = env.call_method(&factory, "getConfiguration",
-            "(Lorg/apache/logging/log4j/core/LoggerContext;Lorg/apache/logging/log4j/core/config/ConfigurationSource;)Lorg/apache/logging/log4j/core/config/Configuration;",
-            &[(&ctx).into(),(&src).into()],
-        )?.l()?;
-        env.call_method(
-            &ctx,
-            "start",
-            "(Lorg/apache/logging/log4j/core/config/Configuration;)V",
-            &[(&selected).into()],
-        )?;
-    }
+    // Let the release Log4j implementation discover its configuration on the classpath.
+    env.call_static_method(
+        "org/apache/logging/log4j/LogManager",
+        "getContext",
+        "(Ljava/lang/ClassLoader;Z)Lorg/apache/logging/log4j/spi/LoggerContext;",
+        &[(&loader).into(), false.into()],
+    )?;
     Ok(())
 }
 pub(crate) fn log(env: &mut JNIEnv, owner: &str, level: &str, message: &str) -> HtsResult<()> {

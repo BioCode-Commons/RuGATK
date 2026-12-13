@@ -14,6 +14,8 @@ The eight ported commands run their traversal and analysis in Rust. By default, 
 
 The eight commands are **CountReads, CountBases, FlagStat, GetSampleName, CountVariants, VariantsToTable, FastaReferenceMaker and FastaAlternateReferenceMaker**. Select upstream execution for tools that still need it, including HaplotypeCaller, Mutect2 and GenotypeGVCFs. The inventory identifies each partial Rust port and its upstream origin. [Command inventory](tools.tsv)
 
+On w2, each of the eight prebuilt Rust commands ran twice on the observed data with a restricted executable search path. The default run could launch only `java`. The alternative run could launch only `samtools`, with the GATK jar and JVM environment variables removed and `JAVA` set to a missing executable. The read tools used CRAM with the matching reference. For every command, stdout and output files matched the official jar, including both FASTA sidecars. A separate w2 check supplied a different jar to the default backend and confirmed that the SHA-256 guard rejected it.
+
 The scalar genotype and Smith–Waterman library routines can run without Java. The scalar PairHMM library supports native elementary math and a separate `jdk-math` Cargo feature. Its JDK-backed entry point receives a JVM and calls `java.lang.Math.pow`, `log10` and `log1p` through JNI. That configuration needs a loadable matching JVM. Its production math calls have no dependency on GATK classes. The Java oracle used during development requires the release jar. [PairHMM library interface](../src/main/rust/org/broadinstitute/hellbender/utils/pairhmm/Log10PairHMM.rs)
 
 ## Build on Sphere

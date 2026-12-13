@@ -133,12 +133,32 @@ pub(crate) fn with_stdin<T>(
     args: &[&OsStr],
     send: impl FnOnce(&mut dyn Write) -> Result<T, String>,
 ) -> Result<T, String> {
-    let mut child = java_command(class)?
-        .args(args)
+    pipe_input(java_command(class)?.args(args), send)
+}
+
+/// The reference writer process hosts only the pinned HTSJDK and its upstream dependencies.
+pub(crate) fn with_reference_writer<T>(
+    args: &[&OsStr],
+    send: impl FnOnce(&mut dyn Write) -> Result<T, String>,
+) -> Result<T, String> {
+    let worker = match env::var_os("RUGATK_REFERENCE_OUTPUT_BIN") {
+        Some(path) => PathBuf::from(path),
+        None => env::current_exe()
+            .map_err(|e| format!("Cannot locate the Rust FASTA writer: {e}"))?
+            .with_file_name(format!("gatk-reference-output{}", env::consts::EXE_SUFFIX)),
+    };
+    pipe_input(Command::new(worker).args(args), send)
+}
+
+fn pipe_input<T>(
+    command: &mut Command,
+    send: impl FnOnce(&mut dyn Write) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut child = command
         .stdin(Stdio::piped())
         .spawn()
         .map_err(|e| format!("Cannot start HTSJDK writer: {e}"))?;
-    let mut input = child.stdin.take().expect("piped Java stdin");
+    let mut input = child.stdin.take().expect("piped writer stdin");
     let result = send(&mut input);
     drop(input);
     if result.is_err() {

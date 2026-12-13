@@ -15,7 +15,8 @@ name = "gatk-rs"
 path = "src/main/rust/org/broadinstitute/hellbender/Main.rs"
 
 [features]
-default = ["genotype-jni"]
+default = ["genotype-jni", "htsjdk-jni"]
+htsjdk-jni = ["dep:jni"]
 genotype-jni = ["dep:jni"]
 jdk-math = ["dep:jni"]
 
@@ -26,3 +27,8 @@ jni = { version = "=0.21.1", optional = true, features = ["invocation"] }
 name = "gatk-genotype-math"
 path = "src/main/rust/bridge/GenotypeMathWorker.rs"
 required-features = ["genotype-jni"]
+
+[[bin]]
+name = "gatk-reference-output"
+path = "src/main/rust/bridge/ReferenceOutput.rs"
+required-features = ["htsjdk-jni"]

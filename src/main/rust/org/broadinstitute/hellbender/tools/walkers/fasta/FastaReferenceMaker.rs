@@ -348,10 +348,6 @@ where
             .filter(|p| p.is_file()),
     );
     write_output_paths(&[out, &fai, &dict], &inputs, |paths| {
-        if intervals.is_empty() {
-            // HTSJDK 5.0.0 closes an empty FASTA and FAI and leaves the SAM dictionary header.
-            return fs::write(&paths[2], b"@HD\tVN:1.6\n").map_err(|e| e.to_string());
-        }
         let width = opts.width.to_string();
         let count = intervals.len().to_string();
         let args = [
@@ -361,29 +357,23 @@ where
             OsStr::new(&width),
             OsStr::new(&count),
         ];
-        htsjdk_io::with_stdin(
-            "org.biocodecommons.rugatk.io.ReferenceOutput",
-            &args,
-            |stream| {
-                reader.visit(intervals, |iv, mut sequence| {
-                    let region_text = iv.toString();
-                    if sequence.len() != iv.size() as usize {
-                        return Err(format!("truncated reference sequence at {region_text}"));
-                    }
-                    for b in &mut sequence {
-                        *b = match b.to_ascii_uppercase() {
-                            c @ (b'A' | b'C' | b'G' | b'T' | b'N') => c,
-                            b'R' | b'Y' | b'K' | b'M' | b'S' | b'W' | b'B' | b'D' | b'H' | b'V' => {
-                                b'N'
-                            }
-                            _ => return Err(format!("invalid reference base at {region_text}")),
-                        };
-                    }
-                    let bases = transform(iv, sequence)?;
-                    finalizeSequence(stream, &region_text, &bases)
-                })
-            },
-        )
+        htsjdk_io::with_reference_writer(&args, |stream| {
+            reader.visit(intervals, |iv, mut sequence| {
+                let region_text = iv.toString();
+                if sequence.len() != iv.size() as usize {
+                    return Err(format!("truncated reference sequence at {region_text}"));
+                }
+                for b in &mut sequence {
+                    *b = match b.to_ascii_uppercase() {
+                        c @ (b'A' | b'C' | b'G' | b'T' | b'N') => c,
+                        b'R' | b'Y' | b'K' | b'M' | b'S' | b'W' | b'B' | b'D' | b'H' | b'V' => b'N',
+                        _ => return Err(format!("invalid reference base at {region_text}")),
+                    };
+                }
+                let bases = transform(iv, sequence)?;
+                finalizeSequence(stream, &region_text, &bases)
+            })
+        })
     })?;
     if let Some((_, reason)) = stopped {
         Err(FastaError::User(reason))

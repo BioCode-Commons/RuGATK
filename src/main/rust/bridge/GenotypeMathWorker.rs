@@ -10,7 +10,7 @@ use jni::{
 use std::{
     env,
     io::{self, BufRead, Write},
-    path::Path,
+    path::PathBuf,
 };
 
 const COMMONS: &str = "org/apache/commons/math3/util/CombinatoricsUtils";
@@ -130,9 +130,15 @@ fn evaluate(env: &mut JNIEnv<'_>, line: &str) -> Result<String, String> {
 }
 
 fn serve() -> Result<(), String> {
-    let dir = env::var_os("RUGATK_COMMONS_MATH_DIR")
-        .ok_or("set RUGATK_COMMONS_MATH_DIR to the directory containing commons-math3-3.5.jar")?;
-    let classpath = pinned_jvm::verified_classpath(Path::new(&dir), LOCK)?;
+    let dir = match env::var_os("RUGATK_COMMONS_MATH_DIR") {
+        Some(dir) => PathBuf::from(dir),
+        None => env::current_exe()
+            .map_err(|e| e.to_string())?
+            .parent()
+            .ok_or("cannot locate the genotype math helper directory")?
+            .to_path_buf(),
+    };
+    let classpath = pinned_jvm::verified_classpath(&dir, LOCK)?;
     let option = format!("-Djava.class.path={classpath}");
     let options = InitArgsBuilder::new()
         .version(JNIVersion::V8)

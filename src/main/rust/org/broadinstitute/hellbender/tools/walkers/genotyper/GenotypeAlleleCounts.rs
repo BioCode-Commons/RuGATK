@@ -186,10 +186,12 @@ impl GenotypeAlleleCounts {
     }
 
     pub fn log10_combination_count(&self) -> Result<f64, String> {
-        let args = std::iter::once(self.ploidy)
-            .chain(self.allele_counts().iter().map(|&(_, copies)| copies));
-        let bits = crate::genotype_math::evaluate("log", args)?;
-        Ok(f64::from_bits(bits as u64))
+        let ploidy_log = crate::genotype_math::factorial_log(self.ploidy)?;
+        let mut allele_sum = 0.0;
+        for &(_, copies) in self.allele_counts() {
+            allele_sum += crate::genotype_math::factorial_log(copies)?;
+        }
+        Ok((ploidy_log - allele_sum) * crate::genotype_math::log10_e()?)
     }
 
     pub fn compare_to(&self, other: &Self) -> Ordering {

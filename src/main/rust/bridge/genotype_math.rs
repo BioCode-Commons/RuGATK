@@ -29,7 +29,7 @@ impl Session {
         })
     }
 
-    fn evaluate(&mut self, request: &str) -> io::Result<Result<i64, String>> {
+    fn evaluate(&mut self, request: &str) -> io::Result<Result<String, String>> {
         self.input.write_all(request.as_bytes())?;
         self.input.flush()?;
         let mut reply = String::new();
@@ -44,12 +44,9 @@ impl Session {
         if let Some(message) = line.strip_prefix("ERR ") {
             return Ok(Err(message.to_owned()));
         }
-        let result = line
-            .strip_prefix("OK ")
-            .and_then(|s| s.parse::<i64>().ok())
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "invalid genotype math response")
-            })?;
+        let result = line.strip_prefix("OK ").map(str::to_owned).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid genotype math response")
+        })?;
         Ok(Ok(result))
     }
 }
@@ -65,10 +62,9 @@ thread_local! {
     static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
 }
 
-pub(crate) fn evaluate(command: &str, args: impl IntoIterator<Item = u32>) -> Result<i64, String> {
+fn evaluate(command: &str, args: impl IntoIterator<Item = i32>) -> Result<String, String> {
     let mut request = command.to_owned();
     for value in args {
-        let value = i32::try_from(value).map_err(|_| "argument exceeds the Java int range")?;
         write!(request, " {value}").expect("writing to String");
     }
     request.push('\n');
@@ -93,10 +89,28 @@ pub(crate) fn evaluate(command: &str, args: impl IntoIterator<Item = u32>) -> Re
     })
 }
 
-pub(crate) fn evaluate_int(
-    command: &str,
-    args: impl IntoIterator<Item = u32>,
-) -> Result<i32, String> {
-    i32::try_from(evaluate(command, args)?)
-        .map_err(|_| "genotype math response exceeds Java int range".into())
+pub(crate) fn java_int(value: u32) -> Result<i32, String> {
+    i32::try_from(value).map_err(|_| "argument exceeds the Java int range".into())
+}
+
+fn integer(command: &str, args: impl IntoIterator<Item = i32>) -> Result<i64, String> {
+    evaluate(command, args)?
+        .parse()
+        .map_err(|_| "invalid integer from genotype math adapter".into())
+}
+
+pub(crate) fn binomial(n: i32, k: i32) -> Result<i64, String> {
+    integer("binomial", [n, k])
+}
+
+pub(crate) fn approximate_binomial_diagnostic(n: i32, k: i32) -> Result<String, String> {
+    evaluate("approx", [n, k])
+}
+
+pub(crate) fn factorial_log(n: u32) -> Result<f64, String> {
+    integer("factorialLog", [java_int(n)?]).map(|bits| f64::from_bits(bits as u64))
+}
+
+pub(crate) fn log10_e() -> Result<f64, String> {
+    integer("log10E", []).map(|bits| f64::from_bits(bits as u64))
 }

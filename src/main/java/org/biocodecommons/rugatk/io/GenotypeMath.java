@@ -6,28 +6,18 @@ import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
 import org.apache.commons.math3.util.CombinatoricsUtils;
-import org.broadinstitute.hellbender.tools.walkers.genotyper.GenotypeIndexCalculator;
-import org.broadinstitute.hellbender.utils.IndexRange;
-import org.broadinstitute.hellbender.utils.MathUtils;
 
-/** Persistent arithmetic adapter to GATK 4.7.0.0 and its Commons Math dependency. */
+/** Transitional subprocess transport for original Commons Math and JDK operations. */
 public final class GenotypeMath {
-    private static long evaluate(String line) {
+    private static String evaluate(String line) {
         String[] fields = line.split(" ");
         int[] args = new int[fields.length - 1];
         for (int i = 0; i < args.length; i++) args[i] = Integer.parseInt(fields[i + 1]);
         return switch (fields[0]) {
-            case "first" -> GenotypeIndexCalculator.indexOfFirstGenotypeWithAllele(args[0], args[1]);
-            case "count" -> GenotypeIndexCalculator.genotypeCount(args[0], args[1]);
-            case "alleles" -> GenotypeIndexCalculator.allelesToIndex(args);
-            case "counts" -> GenotypeIndexCalculator.alleleCountsToIndex(args);
-            case "log" -> {
-                // GenotypeAlleleCounts.log10CombinationCount uses these methods in this order.
-                // args[0] is the ploidy, followed by present-allele multiplicities in rank order.
-                double value = MathUtils.logToLog10(CombinatoricsUtils.factorialLog(args[0])
-                        - new IndexRange(1, args.length).sum(i -> CombinatoricsUtils.factorialLog(args[i])));
-                yield Double.doubleToRawLongBits(value);
-            }
+            case "binomial" -> Long.toString(CombinatoricsUtils.binomialCoefficient(args[0], args[1]));
+            case "approx" -> String.format("%.0f", CombinatoricsUtils.binomialCoefficientDouble(args[0], args[1]));
+            case "factorialLog" -> Long.toString(Double.doubleToRawLongBits(CombinatoricsUtils.factorialLog(args[0])));
+            case "log10E" -> Long.toString(Double.doubleToRawLongBits(Math.log10(Math.E)));
             default -> throw new IllegalArgumentException("unknown genotype math operation");
         };
     }

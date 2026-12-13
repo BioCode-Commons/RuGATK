@@ -508,6 +508,17 @@ def convertSparkSubmitToDataprocArgs(sparkConfArgs, sparkArgs):
 
 
 if __name__ == "__main__":
+    # RuGATK extension. Select the native implementation explicitly so callers
+    # can compare the same arguments with the pinned Java release.
+    backend = os.environ.get("RUGATK_BACKEND", "upstream")
+    if backend == "rust":
+        executable = os.environ.get("RUGATK_BIN", os.path.join(script, "target", "release", "gatk-rs"))
+        try:
+            os.execvp(executable, [executable] + sys.argv[1:])
+        except OSError as error:
+            sys.exit("Could not start RuGATK: " + str(error))
+    elif backend != "upstream":
+        sys.exit("RUGATK_BACKEND must be rust or upstream")
     main(sys.argv[1:])
 
 

@@ -1,0 +1,56 @@
+[package]
+name = "gatk-rs"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "Native Rust ports of individual GATK algorithms and tools"
+
+[lib]
+path = "src/main/rust/lib.rs"
+
+[[bin]]
+name = "gatk-rs"
+path = "src/main/rust/org/broadinstitute/hellbender/Main.rs"
+
+[dependencies]
+flate2 = "1"
+md-5 = "0.10"
+noodles-util = { version = "0.73.0", features = ["alignment"] }
+noodles-sam = "0.81.0"
+noodles-fasta = "0.58.0"
+
+[[test]]
+name = "count_reads"
+path = "src/test/rust/org/broadinstitute/hellbender/tools/CountReadsIntegrationTest.rs"
+
+[[test]]
+name = "count_bases"
+path = "src/test/rust/org/broadinstitute/hellbender/tools/CountBasesIntegrationTest.rs"
+
+[[test]]
+name = "count_variants_integration"
+path = "src/test/rust/org/broadinstitute/hellbender/tools/CountVariantsIntegrationTest.rs"
+
+[[test]]
+name = "variants_to_table_integration"
+path = "src/test/rust/org/broadinstitute/hellbender/tools/walkers/variantutils/VariantsToTableIntegrationTest.rs"
+
+[[test]]
+name = "flag_stat"
+path = "src/test/rust/org/broadinstitute/hellbender/tools/FlagStatIntegrationTest.rs"
+
+[[test]]
+name = "get_sample_name"
+path = "src/test/rust/org/broadinstitute/hellbender/tools/GetSampleNameIntegrationTest.rs"
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+libm = "=0.2.8"
+
+[[test]]
+name = "fasta_reference_maker"
+path = "src/test/rust/org/broadinstitute/hellbender/tools/walkers/fasta/FastaReferenceMakerIntegrationTest.rs"
+
+[[test]]
+name = "fasta_alternate_reference_maker"
+path = "src/test/rust/org/broadinstitute/hellbender/tools/walkers/fasta/FastaAlternateReferenceMakerIntegrationTest.rs"

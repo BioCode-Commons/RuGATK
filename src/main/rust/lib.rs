@@ -1,0 +1,27 @@
+//! Native implementations mapped to the matching GATK source package paths.
+#[path = "org/broadinstitute/hellbender/tools/CountBases.rs"]
+pub mod count_bases;
+#[path = "org/broadinstitute/hellbender/tools/CountReads.rs"]
+pub mod count_reads;
+#[path = "org/broadinstitute/hellbender/tools/walkers/CountVariants.rs"]
+pub mod count_variants;
+#[path = "org/broadinstitute/hellbender/utils/pairhmm/Log10PairHMM.rs"]
+pub mod pairhmm;
+#[path = "org/broadinstitute/hellbender/engine/ReadWalker.rs"]
+mod read_walker;
+#[path = "org/broadinstitute/hellbender/engine/VariantWalker.rs"]
+mod variant_walker;
+#[path = "org/broadinstitute/hellbender/tools/walkers/variantutils/VariantsToTable.rs"]
+pub mod variants_to_table;
+#[path = "org/broadinstitute/hellbender/engine/filters/WellformedReadFilter.rs"]
+mod wellformed_read_filter;
+#[path = "org/broadinstitute/hellbender/utils/smithwaterman/SmithWatermanJavaAligner.rs"]
+pub mod smith_waterman;
+#[path = "org/broadinstitute/hellbender/tools/FlagStat.rs"]
+pub mod flag_stat;
+#[path = "org/broadinstitute/hellbender/tools/GetSampleName.rs"]
+pub mod get_sample_name;
+#[path = "org/broadinstitute/hellbender/tools/walkers/fasta/FastaReferenceMaker.rs"]
+pub mod fasta_reference_maker;
+#[path = "org/broadinstitute/hellbender/tools/walkers/fasta/FastaAlternateReferenceMaker.rs"]
+pub mod fasta_alternate_reference_maker;

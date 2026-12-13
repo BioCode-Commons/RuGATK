@@ -387,7 +387,6 @@ mod gatk_config;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/PrintBGZFBlockInformation.rs"]
 pub mod print_bgzf_block_information;
-#[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/utils/Utils.rs"]
 mod utils;
 
@@ -400,3 +399,21 @@ pub mod nucleotide;
 
 #[path = "org/broadinstitute/hellbender/tools/copynumber/formats/records/AllelicCount.rs"]
 pub mod allelic_count;
+
+#[path = "org/broadinstitute/hellbender/utils/collections/IndexedSet.rs"]
+pub mod indexed_set;
+
+#[path = "org/broadinstitute/hellbender/utils/genotyper/SampleList.rs"]
+pub mod sample_list;
+
+#[path = "org/broadinstitute/hellbender/utils/genotyper/IndexedSampleList.rs"]
+pub mod indexed_sample_list;
+
+#[path = "org/broadinstitute/hellbender/tools/walkers/genotyper/PloidyModel.rs"]
+pub mod ploidy_model;
+
+#[path = "org/broadinstitute/hellbender/tools/walkers/genotyper/HomogeneousPloidyModel.rs"]
+pub mod homogeneous_ploidy_model;
+
+#[path = "org/broadinstitute/hellbender/tools/walkers/genotyper/HeterogeneousPloidyModel.rs"]
+pub mod heterogeneous_ploidy_model;

@@ -35,12 +35,13 @@ pub fn run_cli(args: &[String]) -> ExitCode {
 #[allow(non_snake_case)]
 mod native {
     use crate::{
-        base_utils::{BaseSubstitutionType, SNPSubstitutionType},
         feature_data_source,
+        gatk_variant_context_utils::{isTransition, GenotypeMergeType},
         interval_argument_collection::IntervalArgumentCollection,
         reference_types::{pending, text, Failure, HtsResult},
         simple_interval::SimpleInterval,
         variant_walker::VariantWalker,
+        vcf_utils::getSortedSampleSet,
     };
     use jni::{
         objects::{GlobalRef, JIntArray, JMethodID, JObject, JString, JValue},
@@ -425,6 +426,7 @@ mod native {
         samples: Vec<Name>,
         genotype_methods: Option<GenotypeMethods>,
         inputHeader: Option<GlobalRef>,
+        drivingVariantName: String,
         outputStream: Option<GlobalRef>,
         out: String,
         splitMultiAllelic: bool,
@@ -930,23 +932,8 @@ mod native {
                             utf8(env, s)?
                         }
                         "TRANSITION" => {
-                            if nalt == 1 && is(env, vc, "isSNP")? {
-                                let reference = object(env, vc, "getReference", ALLELE)?;
-                                let alt = env
-                                    .call_method(
-                                        vc,
-                                        "getAlternateAllele",
-                                        "(I)Lhtsjdk/variant/variantcontext/Allele;",
-                                        &[0.into()],
-                                    )?
-                                    .l()?;
-                                let r = text(env, &reference, "getBaseString")?;
-                                let a = text(env, &alt, "getBaseString")?;
-                                i32::from(
-                                    SNPSubstitutionType(r.as_bytes()[0], a.as_bytes()[0])
-                                        == BaseSubstitutionType::Transition,
-                                )
-                                .to_string()
+                            if is(env, vc, "isSNP")? && is(env, vc, "isBiallelic")? {
+                                i32::from(isTransition(env, vc)?).to_string()
                             } else {
                                 "-1".into()
                             }
@@ -1122,10 +1109,18 @@ mod native {
             }
             if !self.genotypeFieldsToTake.is_empty() || !self.asGenotypeFieldsToTake.is_empty() {
                 self.genotype_methods = Some(GenotypeMethods::new(env)?);
-                let samples = object(env, header, "getGenotypeSamples", LIST)?;
-                let mut names = strings(env, &samples, "toString")?;
-                names.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
-                for sample in names {
+                let track = env.new_string(&self.drivingVariantName)?;
+                let headers = env
+                    .call_static_method(
+                        "java/util/Collections",
+                        "singletonMap",
+                        "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Map;",
+                        &[(&track).into(), header.into()],
+                    )?
+                    .l()?;
+                let samples =
+                    getSortedSampleSet(env, &headers, Some(GenotypeMergeType::REQUIRE_UNIQUE))?;
+                for sample in strings(env, &samples, "toString")? {
                     self.samples.push(Name::new(env, sample)?);
                 }
                 if self.samples.is_empty() {
@@ -1246,6 +1241,7 @@ mod native {
         if opts.out.is_empty() {
             return Err(Failure(1, "VariantsToTable requires -O/--output".into()));
         }
+        opts.drivingVariantName = input.to_owned();
         let result = feature_data_source::iterator(env, input, &intervals, &mut opts)
             .map_err(|e| pending(env, e));
         if let Some(out) = opts.outputStream {

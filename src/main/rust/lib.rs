@@ -438,3 +438,10 @@ pub mod heterogeneous_ploidy_model;
 
 #[path = "org/broadinstitute/hellbender/utils/read/ReadConstants.rs"]
 pub mod read_constants;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/variant/GATKVariantContextUtils.rs"]
+pub mod gatk_variant_context_utils;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/variant/VcfUtils.rs"]
+pub mod vcf_utils;

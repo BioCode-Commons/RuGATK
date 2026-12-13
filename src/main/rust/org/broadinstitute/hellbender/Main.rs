@@ -24,6 +24,10 @@ fn main() -> ExitCode {
         eprintln!("Unknown native tool");
         return ExitCode::FAILURE;
     };
+    #[cfg(feature = "htsjdk-jni")]
+    if tool == "PrintReadsHeader" {
+        return gatk_rs::print_reads_header::run_os(args);
+    }
     if !matches!(tool, "-h" | "--help")
         && argv
             .iter()
@@ -52,7 +56,7 @@ fn main() -> ExitCode {
         }
         "VariantsToTable" => return variants_to_table::run_cli(args),
         "--list" | "--help" | "-h" if args.is_empty() => {
-            println!("CompareIntervalLists\nCountBases\nCountBasesInReference\nCountFalsePositives\nCountReads\nCountVariants\nFastaAlternateReferenceMaker\nFastaReferenceMaker\nFlagStat\nGetSampleName\nIndexFeatureFile\nVariantsToTable");
+            println!("CompareIntervalLists\nCountBases\nCountBasesInReference\nCountFalsePositives\nCountReads\nCountVariants\nFastaAlternateReferenceMaker\nFastaReferenceMaker\nFlagStat\nGetSampleName\nIndexFeatureFile{}\nVariantsToTable", if cfg!(feature="htsjdk-jni") {"\nPrintReadsHeader"} else {""});
             Ok(())
         }
         _ => Err(format!("unknown native tool or option: {tool}")),

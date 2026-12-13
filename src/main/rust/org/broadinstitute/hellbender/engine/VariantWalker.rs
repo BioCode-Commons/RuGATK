@@ -368,10 +368,11 @@ pub(crate) mod arguments {
             short,
             kind,
             cardinality,
+            doc: "",
         }
     }
     const fn fields(interval_cardinality: Cardinality) -> [Argument; 10] {
-        use Cardinality::{ManyOptional, Single};
+        use Cardinality::{ManyOptional, Optional as Single};
         [
             arg("output", "O", "GATKPath", Single),
             arg("variant", "V", "GATKPath", Single),
@@ -462,24 +463,7 @@ pub(crate) mod arguments {
         let mut output_set = false;
         let mut result = VariantArguments::default();
         for (field, values) in values {
-            // GATKPath(String) delegates to HtsPath(String). Barclay constructs the path
-            // while assigning arguments, before it checks required fields or opens files.
-            if field.kind == "GATKPath" {
-                if let Some(value) = values.first() {
-                    let raw = env.new_string(value)?;
-                    if let Err(error) = env.new_object(
-                        "htsjdk/io/HtsPath",
-                        "(Ljava/lang/String;)V",
-                        &[(&raw).into()],
-                    ) {
-                        if !env.exception_check()? {
-                            return Err(error.into());
-                        }
-                        env.exception_clear()?;
-                        return Err(Failure(1, format!("Argument {} has a bad value: {value}. Failure constructing 'GATKPath' from the string '{value}'.", field.name)));
-                    }
-                }
-            }
+            crate::command_line_program::validateGATKPaths(env, field, &values)?;
             match field.name {
                 "intervals" => result.intervals.intervalStrings = values,
                 "exclude-intervals" => result.intervals.excludeIntervalStrings = values,

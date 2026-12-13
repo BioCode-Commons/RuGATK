@@ -4,6 +4,13 @@ META-INF/services/org.apache.logging.log4j.core.util.ContextDataProvider
 META-INF/services/org.apache.logging.log4j.message.ThreadDumpMessage$ThreadInfoFactory
 META-INF/services/org.apache.logging.log4j.spi.Provider
 META-INF/services/org.apache.logging.log4j.util.PropertySource
+META-INF/versions/11/com/fasterxml/jackson/core/io/doubleparser/BigSignificand.class
+META-INF/versions/11/com/fasterxml/jackson/core/io/doubleparser/FastDoubleSwar.class
+META-INF/versions/11/com/fasterxml/jackson/core/io/doubleparser/FastIntegerMath.class
+META-INF/versions/17/com/fasterxml/jackson/core/io/doubleparser/FastDoubleSwar.class
+META-INF/versions/17/com/fasterxml/jackson/core/io/doubleparser/FastIntegerMath.class
+META-INF/versions/21/com/fasterxml/jackson/core/io/doubleparser/FastDoubleSwar.class
+META-INF/versions/21/com/fasterxml/jackson/core/io/doubleparser/FastIntegerMath.class
 META-INF/versions/9/org/apache/logging/log4j/core/impl/ExtendedStackTraceElement.class
 META-INF/versions/9/org/apache/logging/log4j/core/jackson/ExtendedStackTraceElementMixIn.class
 META-INF/versions/9/org/apache/logging/log4j/core/jackson/Log4jStackTraceElementDeserializer.class
@@ -14,6 +21,9 @@ META-INF/versions/9/org/apache/logging/log4j/core/util/internal/UnsafeUtil.class
 META-INF/versions/9/org/apache/logging/log4j/util/ProcessIdUtil.class
 META-INF/versions/9/org/apache/logging/log4j/util/StackLocator.class
 META-INF/versions/9/org/apache/logging/log4j/util/internal/DefaultObjectInputFilter.class
+com/fasterxml/jackson/core/io/doubleparser/BigSignificand.class
+com/fasterxml/jackson/core/io/doubleparser/FastDoubleSwar.class
+com/fasterxml/jackson/core/io/doubleparser/FastIntegerMath.class
 joptsimple/AbstractOptionSpec.class
 joptsimple/AlternativeLongOptionSpec.class
 joptsimple/ArgumentAcceptingOptionSpec.class

@@ -1,19 +1,371 @@
-//! Parse GATK argument declarations with the original Barclay and jopt-simple implementations.
+//! Compression factory setup in CommandLineProgram.instanceMainPostParseArgs for the local read-header command.
 #![allow(non_snake_case)]
-use crate::reference_types::{text, Failure, HtsResult};
-use jni::{objects::JObject, JNIEnv};
+use crate::reference_types::HtsResult;
+use jni::JNIEnv;
+
+pub(crate) fn instanceMainPostParseArgs(
+    env: &mut JNIEnv,
+    tmp_dir: Option<&str>,
+    useJdkDeflater: bool,
+    useJdkInflater: bool,
+) -> HtsResult<()> {
+    initializeTmpDir(env, tmp_dir)?;
+    if !useJdkDeflater {
+        let factory =
+            env.new_object("com/intel/gkl/compression/IntelDeflaterFactory", "()V", &[])?;
+        env.call_static_method(
+            "htsjdk/samtools/util/BlockCompressedOutputStream",
+            "setDefaultDeflaterFactory",
+            "(Lhtsjdk/samtools/util/zip/DeflaterFactory;)V",
+            &[(&factory).into()],
+        )?;
+    }
+    if !useJdkInflater {
+        let factory =
+            env.new_object("com/intel/gkl/compression/IntelInflaterFactory", "()V", &[])?;
+        env.call_static_method(
+            "htsjdk/samtools/util/BlockGunzipper",
+            "setDefaultInflaterFactory",
+            "(Lhtsjdk/samtools/util/zip/InflaterFactory;)V",
+            &[(&factory).into()],
+        )?;
+    }
+    Ok(())
+}
+
+use crate::reference_types::{text, Failure};
+use jni::objects::{JObject, JValue};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy)]
+pub(crate) struct ReadFilterField {
+    pub owner: Option<&'static str>,
+    pub member: &'static str,
+    pub default_value: &'static str,
+    pub collection: bool,
+    pub primitive: bool,
+    pub optional: bool,
+    pub expand: bool,
+    pub advanced: bool,
+    pub mutex: &'static [&'static str],
+    pub allowed: &'static [&'static str],
+}
 #[derive(Clone, Copy)]
 pub(crate) enum Cardinality {
-    Single,
+    Verbosity,
+    ReleaseDefault(&'static str),
+    ReadFilter(ReadFilterField),
+    Required,
     ManyRequired,
+    SetRule,
+    MergeRule,
+    Zero,
+    TenSeconds,
+    Optional,
     ManyOptional,
+    Bool,
+    BoolTrue,
+    CramVersion,
+    Stringency,
 }
+#[derive(Clone, Copy)]
 pub(crate) struct Argument {
     pub name: &'static str,
     pub short: &'static str,
     pub kind: &'static str,
     pub cardinality: Cardinality,
+    pub doc: &'static str,
 }
+
+fn render(
+    env: &mut JNIEnv,
+    formatter: &JObject,
+    config: &crate::gatk_config::GATKConfig,
+    field: &Argument,
+    fields: &[Argument],
+) -> HtsResult<String> {
+    let mut label = format!("--{}", field.name);
+    if !field.short.is_empty() && field.short != field.name {
+        label.push_str(",-");
+        label.push_str(field.short);
+    }
+    label.push_str(&format!(" <{}>", field.kind));
+    let n = label.len();
+    if n > 30 {
+        label.push('\n');
+        label.push_str(&" ".repeat(30));
+    } else {
+        label.push_str(&" ".repeat(30 - n));
+    }
+    let mut raw = format!("{}  ", field.doc);
+    let mut meta_text = String::new();
+    raw.push_str(match field.cardinality {
+        Cardinality::ReleaseDefault(value) => {
+            let key = match field.name {
+                "cloud-prefetch-buffer" => Some("cloudPrefetchBuffer"),
+                "cloud-index-prefetch-buffer" => Some("cloudIndexPrefetchBuffer"),
+                "gcs-max-retries" => Some("gcsMaxRetries"),
+                "gcs-project-for-requester-pays" => Some("gcsProjectForRequesterPays"),
+                _ => None,
+            };
+            meta_text = format!("Default value: {}. ", key.map_or(value, |k| config.get(k)));
+            &meta_text
+        }
+        Cardinality::ReadFilter(meta) => {
+            if meta.collection {
+                meta_text.push_str(if meta.optional {
+                    "This argument may be specified 0 or more times. "
+                } else {
+                    "This argument must be specified at least once. "
+                });
+            }
+            if meta.optional {
+                meta_text.push_str(&format!("Default value: {}. ", meta.default_value));
+            } else {
+                meta_text.push_str("Required. ");
+            }
+            let discovered = config.discoveredReadFilters();
+            let allowed: &[&str] = match field.name {
+                "read-filter" => &discovered,
+                "disable-read-filter" => &["WellformedReadFilter"],
+                _ if field.kind == "Boolean" => &["true", "false"],
+                _ => meta.allowed,
+            };
+            if field.name == "read-filter" && allowed.is_empty() {
+                meta_text.push_str("Any value allowed");
+            }
+            if !allowed.is_empty() {
+                meta_text.push_str(&format!("Possible values: {{{}}} ", allowed.join(", ")));
+            }
+            if !meta.mutex.is_empty() {
+                meta_text.push_str(" Cannot be used in conjunction with argument(s)");
+                for n in meta.mutex {
+                    if let Some(Argument {
+                        short,
+                        cardinality: Cardinality::ReadFilter(other),
+                        ..
+                    }) = fields.iter().find(|f| f.name == *n)
+                    {
+                        meta_text.push(' ');
+                        meta_text.push_str(other.member);
+                        if !short.is_empty() {
+                            meta_text.push_str(&format!(" ({short})"));
+                        }
+                    }
+                }
+            }
+            &meta_text
+        }
+        Cardinality::SetRule => "Default value: UNION. Possible values: {UNION, INTERSECTION} ",
+        Cardinality::MergeRule => "Default value: ALL. Possible values: {ALL, OVERLAPPING_ONLY} ",
+        Cardinality::TenSeconds => "Default value: 10.0. ",
+        Cardinality::Zero => "Default value: 0. ",
+        Cardinality::Required => "Required. ",
+        Cardinality::ManyRequired => "This argument must be specified at least once. Required. ",
+        Cardinality::Optional => "Default value: null. ",
+        Cardinality::ManyOptional => {
+            "This argument may be specified 0 or more times. Default value: null. "
+        }
+        Cardinality::CramVersion => {
+            meta_text = format!("Default value: {}. ", config.get("outputCramVersion"));
+            &meta_text
+        }
+        Cardinality::Verbosity => "Default value: INFO. ",
+        Cardinality::BoolTrue if field.name == "create-output-bam-index" => {
+            meta_text = format!(
+                "Default value: {}. Possible values: {{true, false}} ",
+                config.get("createOutputBamIndex")
+            );
+            &meta_text
+        }
+        Cardinality::BoolTrue => "Default value: true. Possible values: {true, false} ",
+        Cardinality::Bool => "Default value: false. Possible values: {true, false} ",
+        Cardinality::Stringency => "Default value: SILENT. ",
+    });
+    if matches!(
+        field.cardinality,
+        Cardinality::Stringency | Cardinality::Verbosity
+    ) {
+        let stringency =
+            env.find_class(if matches!(field.cardinality, Cardinality::Verbosity) {
+                "htsjdk/samtools/util/Log$LogLevel"
+            } else {
+                "htsjdk/samtools/ValidationStringency"
+            })?;
+        let options = env
+            .call_static_method(
+                "org/broadinstitute/barclay/argparser/ArgumentDefinition",
+                "getEnumOptions",
+                "(Ljava/lang/Class;)Ljava/lang/String;",
+                &[(&stringency).into()],
+            )?
+            .l()?;
+        raw.push_str(&text(env, &options, "toString")?);
+    }
+    let raw = env.new_string(raw)?;
+    let body = env
+        .call_method(
+            formatter,
+            "getFormattedDescription",
+            "(Ljava/lang/String;II)Ljava/lang/String;",
+            &[(&raw).into(), 30.into(), 90.into()],
+        )?
+        .l()?;
+    label.push_str(&text(env, &body, "toString")?);
+    label.push('\n');
+    Ok(label)
+}
+
+/// Barclay owns the standard options, column formatting and word wrapping; Rust supplies
+/// the supported GATK argument declarations, since the GATK annotation classes are absent.
+pub(crate) fn getUsage(
+    env: &mut JNIEnv,
+    tool: &str,
+    summary: &str,
+    config: &crate::gatk_config::GATKConfig,
+    fields: &[Argument],
+    enabled: Option<&[String]>,
+) -> HtsResult<String> {
+    let special = env.new_object(
+        "org/broadinstitute/barclay/argparser/SpecialArgumentsCollection",
+        "()V",
+        &[],
+    )?;
+    let parser = env.new_object(
+        "org/broadinstitute/barclay/argparser/CommandLineArgumentParser",
+        "(Ljava/lang/Object;)V",
+        &[(&special).into()],
+    )?;
+    let definitions = env
+        .call_method(
+            &parser,
+            "getNamedArgumentDefinitions",
+            "()Ljava/util/List;",
+            &[],
+        )?
+        .l()?;
+    let size = env.call_method(&definitions, "size", "()I", &[])?.i()?;
+    let empty_map = env
+        .call_static_method(
+            "java/util/Collections",
+            "emptyMap",
+            "()Ljava/util/Map;",
+            &[],
+        )?
+        .l()?;
+    let empty_plugins = env
+        .call_static_method(
+            "java/util/Collections",
+            "emptyList",
+            "()Ljava/util/List;",
+            &[],
+        )?
+        .l()?;
+    let mut optional = BTreeMap::new();
+    let mut advanced = BTreeMap::new();
+    let mut formatter = JObject::null();
+    for idx in 0..size {
+        let field = env
+            .call_method(&definitions, "get", "(I)Ljava/lang/Object;", &[idx.into()])?
+            .l()?;
+        let name = text(env, &field, "getLongName")?;
+        if matches!(
+            name.as_str(),
+            "help" | "version" | "arguments_file" | "showHidden"
+        ) {
+            let block = env
+                .call_method(
+                    &field,
+                    "getArgumentUsage",
+                    "(Ljava/util/Map;Ljava/util/Collection;II)Ljava/lang/String;",
+                    &[
+                        (&empty_map).into(),
+                        (&empty_plugins).into(),
+                        30.into(),
+                        90.into(),
+                    ],
+                )?
+                .l()?;
+            let section = if name == "showHidden" {
+                &mut advanced
+            } else {
+                &mut optional
+            };
+            section.insert(name.clone(), text(env, &block, "toString")?);
+        }
+        if name == "help" {
+            formatter = field;
+        }
+    }
+    if formatter.is_null() {
+        return Err(Failure(3, "Barclay did not provide its help option".into()));
+    }
+    let mut conditional: BTreeMap<String, (String, BTreeMap<String, String>)> = BTreeMap::new();
+    let mut required = BTreeMap::new();
+    for field in fields {
+        let txt = render(env, &formatter, config, field, fields)?;
+        if let Cardinality::ReadFilter(meta) = field.cardinality {
+            if let Some(owner) = meta.owner {
+                if enabled.is_none_or(|items| items.iter().any(|n| n == owner)) {
+                    conditional
+                        .entry(owner.to_ascii_lowercase())
+                        .or_insert_with(|| (owner.to_owned(), BTreeMap::new()))
+                        .1
+                        .insert(field.name.to_ascii_lowercase(), txt);
+                }
+                continue;
+            }
+            if meta.advanced {
+                advanced.insert(field.name.to_ascii_lowercase(), txt);
+                continue;
+            }
+        }
+        if matches!(
+            field.cardinality,
+            Cardinality::Required | Cardinality::ManyRequired
+        ) {
+            required.insert(field.name.to_owned(), txt);
+        } else {
+            optional.insert(field.name.to_ascii_lowercase(), txt);
+        }
+    }
+    let summary = env.new_string(summary)?;
+    let preamble = env
+        .call_static_method(
+            "org/broadinstitute/barclay/utils/Utils",
+            "wrapParagraph",
+            "(Ljava/lang/String;I)Ljava/lang/String;",
+            &[(&summary).into(), JValue::Int(120)],
+        )?
+        .l()?;
+    let mut output = format!(
+        "USAGE: {tool} [arguments]\n\n{}\nVersion:4.7.0.0\n",
+        text(env, &preamble, "toString")?
+    );
+    output.push_str("\n\nRequired Arguments:\n\n");
+    for block in required.values() {
+        output.push_str(block);
+    }
+    output.push_str("\nOptional Arguments:\n\n");
+    for block in optional.values() {
+        output.push_str(block);
+    }
+    output.push_str("\nAdvanced Arguments:\n\n");
+    for block in advanced.values() {
+        output.push_str(block);
+    }
+    if !conditional.is_empty() {
+        output.push_str("Conditional Arguments for readFilter:\n\n");
+        for (owner, fields) in conditional.values() {
+            output.push_str(&format!("Valid only if \"{owner}\" is specified:\n"));
+            for line in fields.values() {
+                output.push_str(line);
+            }
+        }
+    }
+    Ok(output)
+}
+
 /// CommandLineProgram.getCommandLineParser uses Barclay; the GATK argument
 /// declarations live in Rust, so register their aliases on its own option parser.
 /// Barclay retains its special arguments, tag table and loaded-argument-file set.
@@ -57,7 +409,7 @@ fn getCommandLineParser<'j>(
                 let j = env.new_string(name)?;
                 env.call_method(&aliases, "add", "(Ljava/lang/Object;)Z", &[(&j).into()])?;
             }
-            let doc = env.new_string(field.name)?;
+            let doc = env.new_string(field.doc)?;
             let builder = env
                 .call_method(
                     &opts,
@@ -100,10 +452,10 @@ fn getCommandLineParser<'j>(
     Ok((parser, opts, tags))
 }
 
-pub(crate) enum ParsedArguments {
+pub(crate) enum ParsedArguments<'arguments> {
     Help,
     Version,
-    Values(Vec<(&'static Argument, Vec<String>)>),
+    Values(Vec<(&'arguments Argument, Vec<String>)>),
 }
 fn strings(env: &mut JNIEnv, list: &JObject) -> HtsResult<Vec<String>> {
     let size = env.call_method(list, "size", "()I", &[])?.i()?;
@@ -136,7 +488,7 @@ pub(crate) fn alias(field: &Argument) -> String {
         format!("{}/{}", field.short, field.name)
     }
 }
-/// Barclay resolves tagged GATKPath arguments before the counting tools access their paths.
+/// Barclay resolves tagged GATKPath arguments before a tool consumes the underlying path.
 fn resolveTag(
     env: &mut JNIEnv,
     tags: &JObject,
@@ -177,8 +529,8 @@ fn resolveTag(
     text(env, &raw, "toString")
 }
 
-enum ParseStep {
-    Ready(ParsedArguments),
+enum ParseStep<'a> {
+    Ready(ParsedArguments<'a>),
     Expand(Vec<String>),
 }
 
@@ -206,7 +558,12 @@ fn field_values(
     let orig = strings(env, &list)?;
     let multi = matches!(
         field.cardinality,
-        Cardinality::ManyRequired | Cardinality::ManyOptional
+        Cardinality::ManyRequired
+            | Cardinality::ManyOptional
+            | Cardinality::ReadFilter(ReadFilterField {
+                collection: true,
+                ..
+            })
     );
     if !multi && orig.len() > 1 {
         return Err(Failure(
@@ -237,13 +594,24 @@ fn field_values(
                 let msg=env.new_string(format!("A \"null\" value was detected for an option after values for that option were already set. Clobbering previously set values for this option: {}.",alias(field)))?;
                 env.call_method(logger, "warn", "(Ljava/lang/String;)V", &[(&msg).into()])?;
             }
-            if matches!(field.cardinality, Cardinality::ManyRequired) {
+            if matches!(
+                field.cardinality,
+                Cardinality::ManyRequired
+                    | Cardinality::ReadFilter(ReadFilterField {
+                        optional: false,
+                        collection: true,
+                        ..
+                    })
+            ) {
                 return Err(Failure(
                     1,
                     format!("Non \"null\" value must be provided for '{}'", alias(field)),
                 ));
             }
-            if matches!(field.kind, "Boolean" | "Integer" | "Double") {
+            if match field.cardinality {
+                Cardinality::ReadFilter(m) => m.primitive,
+                _ => matches!(field.kind, "Boolean" | "Integer" | "Double"),
+            } {
                 return Err(Failure(
                     1,
                     format!(
@@ -256,19 +624,40 @@ fn field_values(
             continue;
         }
         let v = env.with_local_frame(12, |env| resolveTag(env, tags, field, value))?;
-        applied.push(v);
+        let expands = matches!(field.name, "input" | "read-index")
+            || matches!(
+                field.cardinality,
+                Cardinality::ReadFilter(ReadFilterField { expand: true, .. })
+            );
+        if expands && (v.ends_with(".args") || v.ends_with(".list")) {
+            let file = env.new_string(v)?;
+            let err = env
+                .get_static_field("java/lang/System", "err", "Ljava/io/PrintStream;")?
+                .l()?;
+            let list = env
+                .call_static_method(
+                    "org/broadinstitute/barclay/argparser/CommandLineArgumentParser",
+                    "loadCollectionListFile",
+                    "(Ljava/lang/String;Ljava/io/PrintStream;)Ljava/util/List;",
+                    &[(&file).into(), (&err).into()],
+                )?
+                .l()?;
+            applied.extend(strings(env, &list)?);
+        } else {
+            applied.push(v);
+        }
     }
     Ok(Some(applied))
 }
 
-fn parse_once(
+fn parse_once<'a>(
     env: &mut JNIEnv,
     parser: &JObject,
     options: &JObject,
     tags: &JObject,
-    fields: &'static [Argument],
+    fields: &'a [Argument],
     raw: &[String],
-) -> HtsResult<ParseStep> {
+) -> HtsResult<ParseStep<'a>> {
     let count = i32::try_from(raw.len())
         .map_err(|_| Failure(3, "Argument array exceeds JVM limit".into()))?;
     let array = env.new_object_array(count, "java/lang/String", JObject::null())?;
@@ -336,15 +725,13 @@ fn parse_once(
     Ok(ParseStep::Ready(ParsedArguments::Values(values)))
 }
 
-pub(crate) fn parseArgs(
+pub(crate) fn platformArguments(
     env: &mut JNIEnv,
-    fields: &'static [Argument],
     args: &[impl AsRef<std::ffi::OsStr>],
-) -> HtsResult<ParsedArguments> {
-    let (parser, options, tags) = getCommandLineParser(env, fields)?;
+) -> HtsResult<Vec<String>> {
     // The Unix Java launcher decodes each argv byte string using its platform charset.
     #[cfg(unix)]
-    let mut raw: Vec<String> = args
+    let raw: Vec<String> = args
         .iter()
         .map(|arg| {
             env.with_local_frame(6, |env| -> HtsResult<String> {
@@ -363,7 +750,7 @@ pub(crate) fn parseArgs(
         })
         .collect::<HtsResult<_>>()?;
     #[cfg(not(unix))]
-    let mut raw: Vec<String> = args
+    let raw: Vec<String> = args
         .iter()
         .map(|arg| {
             arg.as_ref()
@@ -372,6 +759,22 @@ pub(crate) fn parseArgs(
                 .ok_or_else(|| Failure(1, "Invalid command-line argument encoding".into()))
         })
         .collect::<HtsResult<_>>()?;
+    Ok(raw)
+}
+pub(crate) fn parseArgs<'a>(
+    env: &mut JNIEnv,
+    fields: &'a [Argument],
+    args: &[impl AsRef<std::ffi::OsStr>],
+) -> HtsResult<ParsedArguments<'a>> {
+    let raw = platformArguments(env, args)?;
+    parseDecodedArgs(env, fields, raw)
+}
+pub(crate) fn parseDecodedArgs<'a>(
+    env: &mut JNIEnv,
+    fields: &'a [Argument],
+    mut raw: Vec<String>,
+) -> HtsResult<ParsedArguments<'a>> {
+    let (parser, options, tags) = getCommandLineParser(env, fields)?;
     loop {
         let next = env.with_local_frame(64, |env| {
             parse_once(env, &parser, &options, &tags, fields, &raw)
@@ -410,10 +813,516 @@ pub(crate) fn commandLineException(env: &mut JNIEnv, error: Failure) -> Failure 
     error
 }
 
+/// CommandLineProgram's POSIX temporary-file probe. No contents are executed.
+fn tryToWriteAnExecutableFileAndWarnOnFailure(env: &mut JNIEnv, path: &JObject) -> HtsResult<()> {
+    let mut temp = JObject::null();
+    let attempt = (|| -> HtsResult<()> {
+        let fs = env
+            .call_method(path, "getFileSystem", "()Ljava/nio/file/FileSystem;", &[])?
+            .l()?;
+        let views = env
+            .call_method(fs, "supportedFileAttributeViews", "()Ljava/util/Set;", &[])?
+            .l()?;
+        let posix = env.new_string("posix")?;
+        if !env
+            .call_method(
+                views,
+                "contains",
+                "(Ljava/lang/Object;)Z",
+                &[(&posix).into()],
+            )?
+            .z()?
+        {
+            return Ok(());
+        }
+        let prefix = env.new_string("gatk_exec_test")?;
+        let none = JObject::null();
+        let attrs =
+            env.new_object_array(0, "java/nio/file/attribute/FileAttribute", JObject::null())?;
+        temp=env.call_static_method("java/nio/file/Files","createTempFile","(Ljava/nio/file/Path;Ljava/lang/String;Ljava/lang/String;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/file/Path;",&[path.into(),(&prefix).into(),(&none).into(),(&attrs).into()])?.l()?;
+        let opts = env.new_object_array(0, "java/nio/file/LinkOption", JObject::null())?;
+        let perms = env
+            .call_static_method(
+                "java/nio/file/Files",
+                "getPosixFilePermissions",
+                "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Ljava/util/Set;",
+                &[(&temp).into(), (&opts).into()],
+            )?
+            .l()?;
+        for n in ["OWNER_EXECUTE", "GROUP_EXECUTE", "OTHERS_EXECUTE"] {
+            let permission = env
+                .get_static_field(
+                    "java/nio/file/attribute/PosixFilePermission",
+                    n,
+                    "Ljava/nio/file/attribute/PosixFilePermission;",
+                )?
+                .l()?;
+            env.call_method(
+                &perms,
+                "add",
+                "(Ljava/lang/Object;)Z",
+                &[(&permission).into()],
+            )?;
+        }
+        env.call_static_method(
+            "java/nio/file/Files",
+            "setPosixFilePermissions",
+            "(Ljava/nio/file/Path;Ljava/util/Set;)Ljava/nio/file/Path;",
+            &[(&temp).into(), (&perms).into()],
+        )?;
+        if !env
+            .call_static_method(
+                "java/nio/file/Files",
+                "isExecutable",
+                "(Ljava/nio/file/Path;)Z",
+                &[(&temp).into()],
+            )?
+            .z()?
+        {
+            eprintln!("WARN  PrintReadsHeader - User has permissions to create executable files within the configured temporary directory, but cannot execute those files. It is possible the directory has been mounted using the 'noexec' flag. This can cause issues for some GATK tools. You can specify a different directory using --tmp-dir");
+        }
+        Ok(())
+    })();
+    if let Err(e) = attempt {
+        if !env.exception_check()? {
+            return Err(e);
+        }
+        env.exception_clear()?;
+        eprintln!("WARN  PrintReadsHeader - Cannot create executable files within the configured temporary directory. It is possible this user does not have the proper permissions to execute files within this directory. This can cause issues for some GATK tools. You can specify a different directory using --tmp-dir");
+    }
+    if env
+        .call_static_method(
+            "java/nio/file/Files",
+            "deleteIfExists",
+            "(Ljava/nio/file/Path;)Z",
+            &[(&temp).into()],
+        )
+        .is_err()
+    {
+        if env.exception_check()? {
+            env.exception_clear()?;
+        }
+        eprintln!("WARN  PrintReadsHeader - Failed to delete temp file for testing temp dir");
+    }
+    Ok(())
+}
+
+fn initializeTmpDir(env: &mut JNIEnv, value: Option<&str>) -> HtsResult<()> {
+    let prop = env.new_string("java.io.tmpdir")?;
+    let name = if let Some(s) = value {
+        s.to_owned()
+    } else {
+        let v = env
+            .call_static_method(
+                "java/lang/System",
+                "getProperty",
+                "(Ljava/lang/String;)Ljava/lang/String;",
+                &[(&prop).into()],
+            )?
+            .l()?;
+        text(env, &v, "toString")?
+    };
+    let spec = crate::reference_types::hts_path(env, &name)?;
+    let path = crate::reference_types::nio(env, &spec)?;
+    let abs = env
+        .call_method(&path, "toAbsolutePath", "()Ljava/nio/file/Path;", &[])?
+        .l()?;
+    let uri = env
+        .call_method(&abs, "toUri", "()Ljava/net/URI;", &[])?
+        .l()?;
+    let uri = text(env, &uri, "toString")?;
+    let absolute = uri.strip_prefix("file://").unwrap_or(&uri);
+    let fs = env
+        .call_method(&path, "getFileSystem", "()Ljava/nio/file/FileSystem;", &[])?
+        .l()?;
+    let provider = env
+        .call_method(
+            fs,
+            "provider",
+            "()Ljava/nio/file/spi/FileSystemProvider;",
+            &[],
+        )?
+        .l()?;
+    let access = env.new_object_array(2, "java/nio/file/AccessMode", JObject::null())?;
+    for (i, n) in ["READ", "WRITE"].iter().enumerate() {
+        let val = env
+            .get_static_field("java/nio/file/AccessMode", *n, "Ljava/nio/file/AccessMode;")?
+            .l()?;
+        env.set_object_array_element(&access, i as i32, &val)?;
+    }
+    if let Err(err) = env.call_method(
+        provider,
+        "checkAccess",
+        "(Ljava/nio/file/Path;[Ljava/nio/file/AccessMode;)V",
+        &[(&path).into(), (&access).into()],
+    ) {
+        if !env.exception_check()? {
+            return Err(err.into());
+        }
+        let cause = env.exception_occurred()?;
+        env.exception_clear()?;
+        let why = if env.is_instance_of(&cause, "java/nio/file/AccessDeniedException")?
+            || env.is_instance_of(&cause, "java/nio/file/NoSuchFileException")?
+        {
+            "should exist and have read/write access".to_owned()
+        } else if env.is_instance_of(&cause, "java/io/IOException")? {
+            text(env, &cause, "getMessage")?
+        } else {
+            env.throw(cause)?;
+            return Err(err.into());
+        };
+        return Err(Failure(2,format!("Failure working with the tmp directory {absolute}. Try changing the tmp dir with with --tmp-dir on the command line.  Exact error was {why}")));
+    }
+    tryToWriteAnExecutableFileAndWarnOnFailure(env, &path)?;
+    let absolute = env.new_string(absolute)?;
+    env.call_static_method(
+        "java/lang/System",
+        "setProperty",
+        "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+        &[(&prop).into(), (&absolute).into()],
+    )?;
+    Ok(())
+}
+
+#[allow(non_upper_case_globals)]
+pub(crate) const tmpDir: Argument = Argument {
+    name: "tmp-dir",
+    short: "",
+    kind: "GATKPath",
+    cardinality: Cardinality::Optional,
+    doc: "Temp directory to use.",
+};
+
+/// Main.printDecoratedExceptionMessage and handleUserException write this diagnostic.
 pub(crate) fn printDecoratedUserException(message: &str) -> String {
     let stars = "***********************************************************************";
     format!("{stars}\n\nA USER ERROR has occurred: {message}\n\n{stars}\nSet the system property GATK_STACKTRACE_ON_USER_EXCEPTION (--java-options '-DGATK_STACKTRACE_ON_USER_EXCEPTION=true') to print the stack trace.")
 }
+
+#[allow(non_upper_case_globals)]
+pub(crate) const QUIET: Argument = Argument {
+    name: "QUIET",
+    short: "",
+    kind: "Boolean",
+    cardinality: Cardinality::Bool,
+    doc: "Whether to suppress job-summary info on System.err.",
+};
+const TOOL_LOG: &str = "org.broadinstitute.hellbender.tools.PrintReadsHeader";
+
+fn system_property(env: &mut JNIEnv, name: &str) -> HtsResult<String> {
+    let key = env.new_string(name)?;
+    let s = env
+        .call_static_method(
+            "java/lang/System",
+            "getProperty",
+            "(Ljava/lang/String;)Ljava/lang/String;",
+            &[(&key).into()],
+        )?
+        .l()?;
+    text(env, &s, "toString")
+}
+pub(crate) fn now<'j>(env: &mut JNIEnv<'j>) -> HtsResult<JObject<'j>> {
+    Ok(env
+        .call_static_method(
+            "java/time/ZonedDateTime",
+            "now",
+            "()Ljava/time/ZonedDateTime;",
+            &[],
+        )?
+        .l()?)
+}
+fn getDateTimeForDisplay(env: &mut JNIEnv, time: &JObject) -> HtsResult<String> {
+    let style = env
+        .get_static_field(
+            "java/time/format/FormatStyle",
+            "LONG",
+            "Ljava/time/format/FormatStyle;",
+        )?
+        .l()?;
+    let fmt = env
+        .call_static_method(
+            "java/time/format/DateTimeFormatter",
+            "ofLocalizedDateTime",
+            "(Ljava/time/format/FormatStyle;)Ljava/time/format/DateTimeFormatter;",
+            &[(&style).into()],
+        )?
+        .l()?;
+    let date = env
+        .call_method(
+            time,
+            "format",
+            "(Ljava/time/format/DateTimeFormatter;)Ljava/lang/String;",
+            &[(&fmt).into()],
+        )?
+        .l()?;
+    text(env, &date, "toString")
+}
+fn releaseManifest<'j>(env: &mut JNIEnv<'j>) -> HtsResult<JObject<'j>> {
+    // The only manifest on this locked classpath is the original release manifest.
+    let name = env.new_string("META-INF/MANIFEST.MF")?;
+    let input = env
+        .call_static_method(
+            "java/lang/ClassLoader",
+            "getSystemResourceAsStream",
+            "(Ljava/lang/String;)Ljava/io/InputStream;",
+            &[(&name).into()],
+        )?
+        .l()?;
+    let manifest = env.new_object(
+        "java/util/jar/Manifest",
+        "(Ljava/io/InputStream;)V",
+        &[(&input).into()],
+    )?;
+    env.call_method(&input, "close", "()V", &[])?;
+    Ok(env
+        .call_method(
+            manifest,
+            "getMainAttributes",
+            "()Ljava/util/jar/Attributes;",
+            &[],
+        )?
+        .l()?)
+}
+fn attribute(env: &mut JNIEnv, attrs: &JObject, name: &str) -> HtsResult<String> {
+    let key = env.new_string(name)?;
+    let s = env
+        .call_method(
+            attrs,
+            "getValue",
+            "(Ljava/lang/String;)Ljava/lang/String;",
+            &[(&key).into()],
+        )?
+        .l()?;
+    if s.is_null() {
+        Ok("unknown".into())
+    } else {
+        text(env, &s, "toString")
+    }
+}
+pub(crate) fn toolInfo(env: &mut JNIEnv, s: &str) -> HtsResult<()> {
+    crate::logging_utils::log(env, TOOL_LOG, "info", s)
+}
+fn printLibraryVersions(env: &mut JNIEnv, attrs: &JObject) -> HtsResult<()> {
+    for (label, key) in [
+        ("HTSJDK Version", "htsjdk-Version"),
+        ("Picard Version", "Picard-Version"),
+        ("Built for Spark Version", "Spark-Version"),
+    ] {
+        let v = attribute(env, attrs, key)?;
+        toolInfo(env, &format!("{label}: {v}"))?;
+    }
+    Ok(())
+}
+fn printSettings(
+    env: &mut JNIEnv,
+    retries: i32,
+    payer: Option<&str>,
+    verbosity: &str,
+    config: &crate::gatk_config::GATKConfig,
+) -> HtsResult<()> {
+    if verbosity == "DEBUG" {
+        let map = env
+            .call_static_method(
+                "htsjdk/samtools/Defaults",
+                "allDefaults",
+                "()Ljava/util/SortedMap;",
+                &[],
+            )?
+            .l()?;
+        let entries = env
+            .call_method(map, "entrySet", "()Ljava/util/Set;", &[])?
+            .l()?;
+        let it = env
+            .call_method(entries, "iterator", "()Ljava/util/Iterator;", &[])?
+            .l()?;
+        while env.call_method(&it, "hasNext", "()Z", &[])?.z()? {
+            env.with_local_frame(10, |env| -> HtsResult<()> {
+                let entry = env
+                    .call_method(&it, "next", "()Ljava/lang/Object;", &[])?
+                    .l()?;
+                let key = env
+                    .call_method(&entry, "getKey", "()Ljava/lang/Object;", &[])?
+                    .l()?;
+                let value = env
+                    .call_method(entry, "getValue", "()Ljava/lang/Object;", &[])?
+                    .l()?;
+                let key = text(env, &key, "toString")?;
+                let value = if value.is_null() {
+                    "null".to_owned()
+                } else {
+                    text(env, &value, "toString")?
+                };
+                toolInfo(env, &format!("HTSJDK Defaults.{key} : {value}"))
+            })?;
+        }
+        crate::config_factory::logConfigFields(env, config)?;
+    } else {
+        let level = env
+            .get_static_field("htsjdk/samtools/Defaults", "COMPRESSION_LEVEL", "I")?
+            .i()?;
+        toolInfo(env, &format!("HTSJDK Defaults.COMPRESSION_LEVEL : {level}"))?;
+        for n in [
+            "USE_ASYNC_IO_READ_FOR_SAMTOOLS",
+            "USE_ASYNC_IO_WRITE_FOR_SAMTOOLS",
+            "USE_ASYNC_IO_WRITE_FOR_TRIBBLE",
+        ] {
+            let v = env
+                .get_static_field("htsjdk/samtools/Defaults", n, "Z")?
+                .z()?;
+            toolInfo(env, &format!("HTSJDK Defaults.{n} : {v}"))?;
+        }
+    }
+    for (factory, owner, name) in [
+        (
+            "Deflater",
+            "htsjdk/samtools/util/BlockCompressedOutputStream",
+            "Deflater",
+        ),
+        (
+            "Inflater",
+            "htsjdk/samtools/util/BlockGunzipper",
+            "Inflater",
+        ),
+    ] {
+        let v = env
+            .call_static_method(
+                owner,
+                format!("getDefault{factory}Factory"),
+                format!("()Lhtsjdk/samtools/util/zip/{factory}Factory;"),
+                &[],
+            )?
+            .l()?;
+        let intel = format!("com/intel/gkl/compression/Intel{name}Factory");
+        let using = env.is_instance_of(&v, &*intel)?
+            && env
+                .call_method(v, format!("usingIntel{name}"), "()Z", &[])?
+                .z()?;
+        toolInfo(
+            env,
+            &format!("{factory}: {}{name}", if using { "Intel" } else { "Jdk" }),
+        )?;
+    }
+    let config = crate::bucket_utils::getCloudStorageConfiguration(env, retries, None)?;
+    let actual = env
+        .call_method(config, "maxChannelReopens", "()I", &[])?
+        .i()?;
+    toolInfo(env, &format!("GCS max retries/reopens: {actual}"))?;
+    match payer.filter(|s| !s.is_empty()) {
+        Some(project) => toolInfo(
+            env,
+            &format!("Requester pays: enabled. Billed to: {project}"),
+        ),
+        None => toolInfo(env, "Requester pays: disabled"),
+    }
+}
+pub(crate) fn printStartupMessage(
+    env: &mut JNIEnv,
+    start: &JObject,
+    retries: i32,
+    payer: Option<&str>,
+    verbosity: &str,
+    config: &crate::gatk_config::GATKConfig,
+) -> HtsResult<()> {
+    let attrs = releaseManifest(env)?;
+    let title = attribute(env, &attrs, "Implementation-Title")?;
+    let version = attribute(env, &attrs, "Implementation-Version")?;
+    toolInfo(env, &"-".repeat(60))?;
+    toolInfo(env, &format!("{title} v{version}"))?;
+    toolInfo(
+        env,
+        "For support and documentation go to https://software.broadinstitute.org/gatk/",
+    )?;
+    let user = system_property(env, "user.name")?;
+    let addr = env
+        .call_static_method(
+            "java/net/InetAddress",
+            "getLocalHost",
+            "()Ljava/net/InetAddress;",
+            &[],
+        )?
+        .l()?;
+    let host = text(env, &addr, "getHostName")?;
+    let os = system_property(env, "os.name")?;
+    let ver = system_property(env, "os.version")?;
+    let arch = system_property(env, "os.arch")?;
+    toolInfo(
+        env,
+        &format!("Executing as {user}@{host} on {os} v{ver} {arch}"),
+    )?;
+    let jvm = system_property(env, "java.vm.name")?;
+    let runtime = system_property(env, "java.runtime.version")?;
+    toolInfo(env, &format!("Java runtime: {jvm} v{runtime}"))?;
+    let date = getDateTimeForDisplay(env, start)?;
+    toolInfo(env, &format!("Start Date/Time: {date}"))?;
+    toolInfo(env, &"-".repeat(60))?;
+    toolInfo(env, &"-".repeat(60))?;
+    printLibraryVersions(env, &attrs)?;
+    printSettings(env, retries, payer, verbosity, config)
+}
+pub(crate) fn printCompletion(env: &mut JNIEnv, start: &JObject) -> HtsResult<()> {
+    let end = now(env)?;
+    let date = getDateTimeForDisplay(env, &end)?;
+    let elapsed = env
+        .call_static_method(
+            "java/time/Duration",
+            "between",
+            "(Ljava/time/temporal/Temporal;Ljava/time/temporal/Temporal;)Ljava/time/Duration;",
+            &[start.into(), (&end).into()],
+        )?
+        .l()?;
+    let ms = env.call_method(elapsed, "toMillis", "()J", &[])?.j()?;
+    let fmt = env.new_string("#,##0.00")?;
+    let decimal = env.new_object(
+        "java/text/DecimalFormat",
+        "(Ljava/lang/String;)V",
+        &[(&fmt).into()],
+    )?;
+    let value = env
+        .call_method(
+            decimal,
+            "format",
+            "(D)Ljava/lang/String;",
+            &[(ms as f64 / 60000.0).into()],
+        )?
+        .l()?;
+    let value = text(env, &value, "toString")?;
+    eprintln!("[{date}] {TOOL_LOG} done. Elapsed time: {value} minutes.");
+    let runtime = env
+        .call_static_method(
+            "java/lang/Runtime",
+            "getRuntime",
+            "()Ljava/lang/Runtime;",
+            &[],
+        )?
+        .l()?;
+    let mem = env.call_method(runtime, "totalMemory", "()J", &[])?.j()?;
+    eprintln!("Runtime.totalMemory()={mem}");
+    Ok(())
+}
+
+#[allow(non_upper_case_globals)]
+pub(crate) const NIO_MAX_REOPENS:Argument=Argument{ name:"gcs-max-retries", short:"gcs-retries", kind:"Integer", doc:"If the GCS bucket channel errors out, how many times it will attempt to re-initiate the connection", cardinality:Cardinality::ReleaseDefault("20") };
+
+#[allow(non_upper_case_globals)]
+pub(crate) const NIO_PROJECT_FOR_REQUESTER_PAYS:Argument=Argument{ name:"gcs-project-for-requester-pays", short:"", kind:"String", doc:"Project to bill when accessing \"requester pays\" buckets. If unset, these buckets cannot be accessed.  User must have storage.buckets.get permission on the bucket being accessed.", cardinality:Cardinality::ReleaseDefault("") };
+
+#[allow(non_upper_case_globals)]
+pub(crate) const VERBOSITY: Argument = Argument {
+    name: "verbosity",
+    short: "verbosity",
+    kind: "LogLevel",
+    doc: "Control verbosity of logging.",
+    cardinality: Cardinality::Verbosity,
+};
+
+#[allow(non_upper_case_globals)]
+pub(crate) const GATK_CONFIG_FILE: Argument = Argument {
+    name: "gatk-config-file",
+    short: "",
+    kind: "String",
+    doc: "A configuration file to use with the GATK.",
+    cardinality: Cardinality::Optional,
+};
 
 pub(crate) fn print_usage(env: &mut JNIEnv, tool: &str, kind: &str) -> HtsResult<()> {
     use jni::objects::JByteArray;
@@ -462,16 +1371,47 @@ pub(crate) fn report(
         message
     };
     // Use the same PrintStream encoding as the original launcher.
-    let mut write = || -> HtsResult<()> {
-        let err = env
-            .get_static_field("java/lang/System", "err", "Ljava/io/PrintStream;")?
-            .l()?;
-        let line = env.new_string(&message)?;
-        env.call_method(err, "println", "(Ljava/lang/String;)V", &[(&line).into()])?;
-        Ok(())
-    };
-    if write().is_err() {
+    if printErrorLine(env, &message).is_err() {
         eprintln!("{message}");
     }
     std::process::ExitCode::from(code)
+}
+
+pub(crate) fn printErrorLine(env: &mut JNIEnv, message: &str) -> HtsResult<()> {
+    let err = env
+        .get_static_field("java/lang/System", "err", "Ljava/io/PrintStream;")?
+        .l()?;
+    let line = env.new_string(message)?;
+    env.call_method(err, "println", "(Ljava/lang/String;)V", &[(&line).into()])?;
+    Ok(())
+}
+
+/// GATKPath(String) delegates to the release HTSJDK constructor when Barclay assigns each value.
+pub(crate) fn validateGATKPaths(
+    env: &mut JNIEnv,
+    field: &Argument,
+    values: &[String],
+) -> HtsResult<()> {
+    if field.kind != "GATKPath" {
+        return Ok(());
+    }
+    for value in values {
+        let result = env.with_local_frame(4, |env| -> HtsResult<()> {
+            let raw = env.new_string(value)?;
+            env.new_object(
+                "htsjdk/io/HtsPath",
+                "(Ljava/lang/String;)V",
+                &[(&raw).into()],
+            )?;
+            Ok(())
+        });
+        if let Err(error) = result {
+            if !env.exception_check()? {
+                return Err(error);
+            }
+            env.exception_clear()?;
+            return Err(Failure(1,format!("Argument {} has a bad value: {value}. Failure constructing 'GATKPath' from the string '{value}'.",field.name)));
+        }
+    }
+    Ok(())
 }

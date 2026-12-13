@@ -3,7 +3,7 @@ use crate::reference_jvm::pinned_jvm;
 use crate::reference_types::{pending, Failure, HtsResult};
 use jni::JNIEnv;
 use std::{env, path::PathBuf};
-fn classpath(lock: &str) -> HtsResult<String> {
+fn dependency_directory() -> HtsResult<PathBuf> {
     if env::var_os("RUGATK_IO").is_some_and(|m| m != "htsjdk") {
         return Err("RUGATK_IO must be htsjdk for the production backend".into());
     }
@@ -20,11 +20,33 @@ fn classpath(lock: &str) -> HtsResult<String> {
             file
         }
     };
-    Ok(pinned_jvm::verified_classpath(&dir, lock)?)
+    Ok(dir)
 }
 
 pub(crate) fn with_jvm<T>(use_env: impl FnOnce(&mut JNIEnv) -> HtsResult<T>) -> HtsResult<T> {
-    let classpath = classpath(crate::reference_jvm::RELEASE_LOCK)?;
+    with_read_runtime(false, use_env)
+}
+pub(crate) fn with_header_jvm<T>(
+    use_env: impl FnOnce(&mut JNIEnv) -> HtsResult<T>,
+) -> HtsResult<T> {
+    with_read_runtime(true, use_env)
+}
+fn with_read_runtime<T>(
+    header: bool,
+    use_env: impl FnOnce(&mut JNIEnv) -> HtsResult<T>,
+) -> HtsResult<T> {
+    let dir = dependency_directory()?;
+    let lock = if header || dir.join("rugatk-cloud-dependencies.jar").is_file() {
+        concat!(
+            include_str!("reference-release.sha256"),
+            include_str!("read-release.sha256"),
+            include_str!("header-release.sha256"),
+            include_str!("cloud-release.sha256")
+        )
+    } else {
+        crate::reference_jvm::RELEASE_LOCK
+    };
+    let classpath = pinned_jvm::verified_classpath(&dir, lock)?;
     // HotSpot permits one VM per process. Public library callers may run several tools in succession.
     static VM: std::sync::Mutex<Option<std::sync::Arc<jni::JavaVM>>> = std::sync::Mutex::new(None);
     let jvm = {
@@ -36,7 +58,14 @@ pub(crate) fn with_jvm<T>(use_env: impl FnOnce(&mut JNIEnv) -> HtsResult<T>) -> 
         }
         slot.as_ref().expect("VM initialized").clone()
     };
-    with_env(&jvm, &classpath, use_env)
+    if header {
+        crate::reference_jvm::with_verified_classpath(&jvm, &classpath, |env| {
+            Ok(use_env(env).map_err(|e| pending(env, e)))
+        })
+        .map_err(|e| Failure(1, e))?
+    } else {
+        with_env(&jvm, &classpath, use_env)
+    }
 }
 
 /// Only the dedicated gatk-feature-index process uses this VM. Destroying it
@@ -44,11 +73,14 @@ pub(crate) fn with_jvm<T>(use_env: impl FnOnce(&mut JNIEnv) -> HtsResult<T>) -> 
 pub(crate) fn with_feature_index_jvm(
     use_env: impl FnOnce(&mut JNIEnv) -> HtsResult<String>,
 ) -> HtsResult<String> {
-    let classpath = classpath(concat!(
-        include_str!("reference-release.sha256"),
-        include_str!("read-release.sha256"),
-        include_str!("feature-release.sha256")
-    ))?;
+    let classpath = pinned_jvm::verified_classpath(
+        &dependency_directory()?,
+        concat!(
+            include_str!("reference-release.sha256"),
+            include_str!("read-release.sha256"),
+            include_str!("feature-release.sha256")
+        ),
+    )?;
     let vm = crate::reference_jvm::create_jvm(&classpath)?;
     let result = with_env(&vm, &classpath, use_env);
     // The worker owns this VM. The callback returns owned Rust data, all JNI

@@ -94,6 +94,16 @@ pub(crate) fn in_verified_jvm<T>(
     classpath: &str,
     use_env: impl FnOnce(&mut JNIEnv) -> Result<T, String>,
 ) -> Result<T, String> {
+    with_verified_classpath(jvm, classpath, |env| {
+        instanceMainPostParseArgs(env).map_err(|e| diagnostic(env, e))?;
+        use_env(env)
+    })
+}
+pub(crate) fn with_verified_classpath<T>(
+    jvm: &JavaVM,
+    classpath: &str,
+    use_env: impl FnOnce(&mut JNIEnv) -> Result<T, String>,
+) -> Result<T, String> {
     let mut env = jvm.attach_current_thread().map_err(|e| e.to_string())?;
     let key = env
         .new_string("java.class.path")
@@ -114,7 +124,6 @@ pub(crate) fn in_verified_jvm<T>(
     if actual != classpath {
         return Err("JVM classpath differs from the verified HTSJDK classpath".into());
     }
-    instanceMainPostParseArgs(&mut env).map_err(|e| diagnostic(&mut env, e))?;
     use_env(&mut env)
 }
 

@@ -124,3 +124,50 @@ impl IntervalArgumentCollection {
         Ok((incl, unmapped))
     }
 }
+
+use crate::command_line_program::{Argument, Cardinality};
+
+#[allow(non_upper_case_globals)]
+pub(crate) const excludeIntervalStrings: Argument = Argument {
+    name: "exclude-intervals",
+    short: "XL",
+    kind: "String",
+    cardinality: Cardinality::ManyOptional,
+    doc: "One or more genomic intervals to exclude from processing",
+};
+
+#[allow(non_upper_case_globals)]
+pub(crate) const intervalSetRule: Argument = Argument {
+    name: "interval-set-rule",
+    short: "isr",
+    kind: "IntervalSetRule",
+    cardinality: Cardinality::SetRule,
+    doc: "Set merging approach to use for combining interval inputs",
+};
+
+#[allow(non_upper_case_globals)]
+pub(crate) const intervalMergingRule: Argument = Argument {
+    name: "interval-merging-rule",
+    short: "imr",
+    kind: "IntervalMergingRule",
+    cardinality: Cardinality::MergeRule,
+    doc: "Interval merging rule for abutting intervals",
+};
+
+#[allow(non_upper_case_globals)]
+pub(crate) const intervalPadding: Argument = Argument {
+    name: "interval-padding",
+    short: "ip",
+    kind: "Integer",
+    cardinality: Cardinality::Zero,
+    doc: "Amount of padding (in bp) to add to each interval you are including.",
+};
+
+#[allow(non_upper_case_globals)]
+pub(crate) const intervalExclusionPadding: Argument = Argument {
+    name: "interval-exclusion-padding",
+    short: "ixp",
+    kind: "Integer",
+    cardinality: Cardinality::Zero,
+    doc: "Amount of padding (in bp) to add to each interval you are excluding.",
+};

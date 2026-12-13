@@ -3,13 +3,13 @@
 use std::fs;
 
 #[path = "../cmdline/GATKPlugin/GATKReadFilterPluginDescriptor.rs"]
-mod filter_options;
+pub(crate) mod filter_options;
 #[path = "filters/FragmentLengthReadFilter.rs"]
-mod fragment_length_filter;
+pub(crate) mod fragment_length_filter;
 #[path = "filters/MappingQualityReadFilter.rs"]
-mod mapping_quality_filter;
+pub(crate) mod mapping_quality_filter;
 #[path = "filters/ReadLengthReadFilter.rs"]
-mod read_length_filter;
+pub(crate) mod read_length_filter;
 #[path = "ReadsPathDataSource.rs"]
 pub(crate) mod source;
 use crate::{

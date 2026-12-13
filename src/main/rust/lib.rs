@@ -267,5 +267,110 @@ mod pileup_codec;
 #[path = "org/broadinstitute/hellbender/utils/codecs/AnnotatedIntervalCodec.rs"]
 mod annotated_codec;
 
+#[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/cmdline/CommandLineProgram.rs"]
 mod command_line_program;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/PrintReadsHeader.rs"]
+pub mod print_reads_header;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/GATKTool.rs"]
+mod gatk_tool;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/reference/ReferenceUtils.rs"]
+mod reference_utils;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/filters/AmbiguousBaseReadFilter.rs"]
+mod ambiguous_base_read_filter;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/cmdline/GATKPlugin/DefaultGATKReadFilterArgumentCollection.rs"]
+mod default_gatk_read_filter_argument_collection;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/filters/ExcessiveEndClippedReadFilter.rs"]
+mod excessive_end_clipped_read_filter;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/filters/flow/FlowBasedTPAttributeValidReadFilter.rs"]
+mod flow_based_t_p_attribute_valid_read_filter;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/filters/IntervalOverlapReadFilter.rs"]
+mod interval_overlap_read_filter;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/filters/JexlExpressionReadTagValueFilter.rs"]
+mod jexl_expression_read_tag_value_filter;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/filters/LibraryReadFilter.rs"]
+mod library_read_filter;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/filters/MateDistantReadFilter.rs"]
+mod mate_distant_read_filter;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/filters/OverclippedReadFilter.rs"]
+mod overclipped_read_filter;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/filters/PlatformReadFilter.rs"]
+mod platform_read_filter;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/filters/PlatformUnitReadFilter.rs"]
+mod platform_unit_read_filter;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/filters/ReadGroupBlackListReadFilter.rs"]
+mod read_group_black_list_read_filter;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/filters/ReadGroupReadFilter.rs"]
+mod read_group_read_filter;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/filters/ReadNameReadFilter.rs"]
+mod read_name_read_filter;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/filters/ReadStrandFilter.rs"]
+mod read_strand_filter;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/filters/ReadTagValueFilter.rs"]
+mod read_tag_value_filter;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/filters/SampleReadFilter.rs"]
+mod sample_read_filter;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/filters/SoftClippedReadFilter.rs"]
+mod soft_clipped_read_filter;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/ProgressMeter.rs"]
+mod progress_meter;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/LoggingUtils.rs"]
+mod logging_utils;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/gcs/BucketUtils.rs"]
+mod bucket_utils;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/config/ConfigFactory.rs"]
+mod config_factory;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/config/GATKConfig.rs"]
+mod gatk_config;

@@ -4,28 +4,40 @@ mod variant_records;
 use std::{env, process::ExitCode};
 
 fn main() -> ExitCode {
-    let args: Vec<_> = env::args().skip(1).collect();
+    let args: Vec<_> = env::args_os().skip(1).collect();
     let Some((mode, args)) = args.split_first() else {
         return ExitCode::FAILURE;
     };
-    let result = match mode.as_str() {
-        "CountFalsePositives" => {
-            let lock = [
+    let Some(mode) = mode.to_str() else {
+        return ExitCode::FAILURE;
+    };
+    let result = match mode {
+        "CountVariants" | "CountFalsePositives" => {
+            let mut lock = [
                 reference_jvm::RELEASE_LOCK,
-                include_str!("opencsv-release.sha256"),
+                include_str!("header-release.sha256"),
+                include_str!("variant-usage.sha256"),
             ]
             .concat();
+            if mode == "CountFalsePositives" {
+                lock.push_str(include_str!("opencsv-release.sha256"));
+            }
             reference_jvm::with_dependencies(&lock, |env| {
-                Ok(gatk_rs::count_false_positives::run_worker(env, args))
+                Ok(if mode == "CountFalsePositives" {
+                    gatk_rs::count_false_positives::run_worker_os(env, args)
+                } else {
+                    gatk_rs::count_variants::run_worker_os(env, args)
+                })
             })
         }
-        "CountVariants" => {
-            reference_jvm::with_jvm(|env| Ok(gatk_rs::count_variants::run_worker(env, args)))
-        }
         "VariantsToTable" => {
-            reference_jvm::with_jvm(|env| Ok(gatk_rs::variants_to_table::run_worker(env, args)))
+            let args: Vec<_> = env::args().skip(2).collect();
+            reference_jvm::with_jvm(|env| Ok(gatk_rs::variants_to_table::run_worker(env, &args)))
         }
-        "records" => variant_records::run(args).map(|()| ExitCode::SUCCESS),
+        "records" => {
+            let args: Vec<_> = env::args().skip(2).collect();
+            variant_records::run(&args).map(|()| ExitCode::SUCCESS)
+        }
         _ => Err(format!("Unknown variant reader operation: {mode}")),
     };
     match result {

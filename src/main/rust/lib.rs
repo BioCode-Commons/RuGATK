@@ -266,3 +266,6 @@ mod pileup_codec;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/utils/codecs/AnnotatedIntervalCodec.rs"]
 mod annotated_codec;
+
+#[path = "org/broadinstitute/hellbender/cmdline/CommandLineProgram.rs"]
+mod command_line_program;

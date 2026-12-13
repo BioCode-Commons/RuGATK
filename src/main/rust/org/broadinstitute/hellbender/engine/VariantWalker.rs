@@ -350,3 +350,199 @@ impl<'a> Record<'a> {
             .collect()
     }
 }
+
+#[cfg(feature = "htsjdk-jni")]
+pub(crate) mod arguments {
+    use crate::command_line_program::{parseArgs, Argument, Cardinality, ParsedArguments};
+    use crate::interval_argument_collection::IntervalArgumentCollection;
+    use crate::reference_types::{Failure, HtsResult};
+    use jni::JNIEnv;
+    const fn arg(
+        name: &'static str,
+        short: &'static str,
+        kind: &'static str,
+        cardinality: Cardinality,
+    ) -> Argument {
+        Argument {
+            name,
+            short,
+            kind,
+            cardinality,
+        }
+    }
+    const fn fields(interval_cardinality: Cardinality) -> [Argument; 10] {
+        use Cardinality::{ManyOptional, Single};
+        [
+            arg("output", "O", "GATKPath", Single),
+            arg("variant", "V", "GATKPath", Single),
+            arg("reference", "R", "GATKPath", Single),
+            arg("intervals", "L", "String", interval_cardinality),
+            arg("exclude-intervals", "XL", "String", ManyOptional),
+            arg("interval-set-rule", "isr", "IntervalSetRule", Single),
+            arg("interval-padding", "ip", "Integer", Single),
+            arg("interval-exclusion-padding", "ixp", "Integer", Single),
+            arg(
+                "interval-merging-rule",
+                "imr",
+                "IntervalMergingRule",
+                Single,
+            ),
+            arg(
+                "disable-sequence-dictionary-validation",
+                "disable-sequence-dictionary-validation",
+                "Boolean",
+                Single,
+            ),
+        ]
+    }
+    static OPTIONAL: [Argument; 10] = fields(Cardinality::ManyOptional);
+    static REQUIRED: [Argument; 10] = fields(Cardinality::ManyRequired);
+    #[derive(Default)]
+    pub(crate) struct VariantArguments {
+        pub input: Option<String>,
+        pub output: Option<String>,
+        pub reference: Option<String>,
+        pub intervals: IntervalArgumentCollection,
+        pub disable_validation: bool,
+    }
+    fn required(name: &str) -> Failure {
+        Failure(
+            1,
+            format!("Argument {name} was missing: Argument '{name}' is required"),
+        )
+    }
+    fn integer(env: &mut JNIEnv, name: &str, value: &str) -> HtsResult<i32> {
+        let s = env.new_string(value)?;
+        match env.call_static_method(
+            "java/lang/Integer",
+            "parseInt",
+            "(Ljava/lang/String;)I",
+            &[(&s).into()],
+        ) {
+            Ok(n) => Ok(n.i()?),
+            Err(error) => {
+                if !env.exception_check()? {
+                    return Err(error.into());
+                }
+                let exception = env.exception_occurred()?;
+                env.exception_clear()?;
+                if env.is_instance_of(&exception, "java/lang/NumberFormatException")? {
+                    return Err(Failure(1, format!("Argument {name} has a bad value: {value}. Failure constructing 'Integer' from the string '{value}'.")));
+                }
+                env.throw(exception)?;
+                Err(error.into())
+            }
+        }
+    }
+    pub(crate) fn parse(
+        env: &mut JNIEnv,
+        tool: &str,
+        args: &[impl AsRef<std::ffi::OsStr>],
+        requires_intervals: bool,
+        include_conditional: &mut bool,
+    ) -> HtsResult<Option<VariantArguments>> {
+        let fields = if requires_intervals {
+            &REQUIRED
+        } else {
+            &OPTIONAL
+        };
+        let values = match parseArgs(env, fields, args)? {
+            ParsedArguments::Help => {
+                crate::command_line_program::print_usage(env, tool, "help")?;
+                println!("Tool returned:\n0");
+                return Ok(None);
+            }
+            ParsedArguments::Version => {
+                println!("The Genome Analysis Toolkit (GATK) v4.7.0.0\nHTSJDK Version: 5.0.0\nPicard Version: 3.5.0");
+                return Ok(None);
+            }
+            ParsedArguments::Values(v) => v,
+        };
+        let mut input_set = false;
+        let mut output_set = false;
+        let mut result = VariantArguments::default();
+        for (field, values) in values {
+            // GATKPath(String) delegates to HtsPath(String). Barclay constructs the path
+            // while assigning arguments, before it checks required fields or opens files.
+            if field.kind == "GATKPath" {
+                if let Some(value) = values.first() {
+                    let raw = env.new_string(value)?;
+                    if let Err(error) = env.new_object(
+                        "htsjdk/io/HtsPath",
+                        "(Ljava/lang/String;)V",
+                        &[(&raw).into()],
+                    ) {
+                        if !env.exception_check()? {
+                            return Err(error.into());
+                        }
+                        env.exception_clear()?;
+                        return Err(Failure(1, format!("Argument {} has a bad value: {value}. Failure constructing 'GATKPath' from the string '{value}'.", field.name)));
+                    }
+                }
+            }
+            match field.name {
+                "intervals" => result.intervals.intervalStrings = values,
+                "exclude-intervals" => result.intervals.excludeIntervalStrings = values,
+                "output" => {
+                    output_set = true;
+                    result.output = values.into_iter().next();
+                }
+                "reference" => result.reference = values.into_iter().next(),
+                "variant" => {
+                    input_set = true;
+                    result.input = values.into_iter().next();
+                }
+                _ => {
+                    let Some(v) = values.first() else {
+                        continue;
+                    };
+                    let bad = |allowed: &str| {
+                        Failure(1,format!("Argument {} has a bad value: {v}. '{v}' is not a valid value for {}. Allowed values are Possible values: {{{allowed}}} ",field.name,field.kind))
+                    };
+                    match field.name {
+                        "disable-sequence-dictionary-validation" => {
+                            result.disable_validation = v.eq_ignore_ascii_case("true")
+                        }
+                        "interval-padding" => {
+                            result.intervals.intervalPadding = Some(integer(env, field.name, v)?)
+                        }
+                        "interval-exclusion-padding" => {
+                            result.intervals.intervalExclusionPadding =
+                                Some(integer(env, field.name, v)?)
+                        }
+                        "interval-set-rule" => {
+                            result.intervals.intervalSetRule =
+                                Some(v.parse().map_err(|_| bad("UNION, INTERSECTION"))?)
+                        }
+                        "interval-merging-rule" => {
+                            result.intervals.intervalMergingRule =
+                                Some(v.parse().map_err(|_| bad("ALL, OVERLAPPING_ONLY"))?)
+                        }
+                        _ => unreachable!("unexpected variant argument declaration"),
+                    }
+                }
+            }
+        }
+        *include_conditional = false;
+        if requires_intervals && !output_set {
+            return Err(required("output"));
+        }
+        if !input_set {
+            return Err(required("variant"));
+        }
+        if requires_intervals && result.intervals.intervalStrings.is_empty() {
+            return Err(required("intervals"));
+        }
+        Ok(Some(result))
+    }
+    impl VariantArguments {
+        pub fn input(&self) -> HtsResult<&str> {
+            self.input.as_deref().ok_or_else(|| {
+                Failure(
+                    3,
+                    "java.lang.IllegalArgumentException: object cannot be null.".into(),
+                )
+            })
+        }
+    }
+}

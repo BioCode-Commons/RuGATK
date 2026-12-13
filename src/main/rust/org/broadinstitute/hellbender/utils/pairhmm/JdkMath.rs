@@ -71,17 +71,17 @@ impl<'vm> JdkMath<'vm> {
         }
     }
 
-    pub(super) fn pow10(&self, x: f64) -> f64 {
+    pub(crate) fn pow10(&self, x: f64) -> f64 {
         self.call(self.pow, &[jvalue { d: 10.0 }, jvalue { d: x }])
     }
-    pub(super) fn log10(&self, x: f64) -> f64 {
+    pub(crate) fn log10(&self, x: f64) -> f64 {
         self.call(self.log10, &[jvalue { d: x }])
     }
     pub(super) fn log1p(&self, x: f64) -> f64 {
         self.call(self.log1p, &[jvalue { d: x }])
     }
 
-    pub(super) fn check(&self) -> std::result::Result<(), &'static str> {
+    pub(crate) fn check(&self) -> std::result::Result<(), &'static str> {
         if self.failed.get() {
             Err("java.lang.Math invocation failed")
         } else {

@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 
 /// GATK's Jacobian lookup table and the JVM used to compute its entries.
 pub struct Log10Math<'vm> {
-    pub(super) ops: JdkMath<'vm>,
+    pub(crate) ops: JdkMath<'vm>,
     table: OnceLock<Vec<f64>>,
 }
 
@@ -27,6 +27,22 @@ impl<'vm> Log10Math<'vm> {
                 .collect()
         });
         table[(delta * 10000.0 + 0.5) as usize]
+    }
+
+    /// The two-value MathUtils overload used for a biallelic genotype.
+    #[allow(non_snake_case)]
+    pub(crate) fn approximateLog10SumLog10(&self, a: f64, b: f64) -> f64 {
+        let (small, large) = if a > b { (b, a) } else { (a, b) };
+        if small == f64::NEG_INFINITY {
+            return large;
+        }
+        let difference = large - small;
+        large
+            + if difference < 8.0 {
+                self.jacobian_correction(difference)
+            } else {
+                0.0
+            }
     }
 
     pub(super) fn sum(&self, mode: Log10Mode, values: &[f64]) -> f64 {

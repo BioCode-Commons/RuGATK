@@ -82,17 +82,201 @@ mod native {
             })
         }
     }
+    // Compose the released HTSJDK presence check and getter with public JDK method handles.
+    // Function.apply / ToLongFunction.applyAsLong provide ordinary JNI-callable entry points.
+    struct GuardedFields {
+        adapters: Vec<GlobalRef>,
+        apply: JMethodID,
+        as_long: JMethodID,
+    }
+    const MH: &str = "Ljava/lang/invoke/MethodHandle;";
+    const MT: &str = "Ljava/lang/invoke/MethodType;";
+
+    fn descriptor<'a>(
+        env: &mut JNIEnv<'a>,
+        text: &str,
+        loader: &JObject,
+    ) -> HtsResult<JObject<'a>> {
+        let text = env.new_string(text)?;
+        Ok(env
+            .call_static_method(
+                "java/lang/invoke/MethodType",
+                "fromMethodDescriptorString",
+                "(Ljava/lang/String;Ljava/lang/ClassLoader;)Ljava/lang/invoke/MethodType;",
+                &[(&text).into(), loader.into()],
+            )?
+            .l()?)
+    }
+
+    fn virtual_handle<'a>(
+        env: &mut JNIEnv<'a>,
+        class: &JObject,
+        lookup: &JObject,
+        loader: &JObject,
+        name: &str,
+        sig: &str,
+    ) -> HtsResult<JObject<'a>> {
+        let mt = descriptor(env, sig, loader)?;
+        let name = env.new_string(name)?;
+        Ok(env
+            .call_method(
+                lookup,
+                "findVirtual",
+                format!("(Ljava/lang/Class;Ljava/lang/String;{MT}){MH}"),
+                &[class.into(), (&name).into(), (&mt).into()],
+            )?
+            .l()?)
+    }
+    fn bind_arg<'a>(
+        env: &mut JNIEnv<'a>,
+        handle: &JObject,
+        value: &JObject,
+    ) -> HtsResult<JObject<'a>> {
+        let args = env.new_object_array(1, "java/lang/Object", value)?;
+        Ok(env
+            .call_static_method(
+                "java/lang/invoke/MethodHandles",
+                "insertArguments",
+                format!("({MH}I[Ljava/lang/Object;){MH}"),
+                &[handle.into(), 1.into(), (&args).into()],
+            )?
+            .l()?)
+    }
+    impl GuardedFields {
+        fn new(env: &mut JNIEnv) -> HtsResult<Self> {
+            let class = env.find_class("htsjdk/variant/variantcontext/Genotype")?;
+            let loader = env
+                .call_method(&class, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
+                .l()?;
+            let lookup = env
+                .call_static_method(
+                    "java/lang/invoke/MethodHandles",
+                    "publicLookup",
+                    "()Ljava/lang/invoke/MethodHandles$Lookup;",
+                    &[],
+                )?
+                .l()?;
+            let check = virtual_handle(
+                env,
+                &class,
+                &lookup,
+                &loader,
+                "hasAnyAttribute",
+                "(Ljava/lang/String;)Z",
+            )?;
+            let mut adapters = Vec::new();
+            for (name, method, sig) in [
+                ("GT", "getGenotypeString", "(Z)Ljava/lang/String;"),
+                ("DP", "getDP", "()I"),
+                ("GQ", "getGQ", "()I"),
+                ("AD", "getAD", "()[I"),
+                ("PL", "getPL", "()[I"),
+            ] {
+                let proxy = env.with_local_frame(48, |env| -> HtsResult<GlobalRef> {
+                    let key = env.new_string(name)?;
+                    let predicate = bind_arg(env, &check, &key)?;
+                    let mut read = virtual_handle(env, &class, &lookup, &loader, method, sig)?;
+                    let numeric = matches!(name, "DP" | "GQ");
+                    if name == "GT" {
+                        let yes = env
+                            .get_static_field("java/lang/Boolean", "TRUE", "Ljava/lang/Boolean;")?
+                            .l()?;
+                        read = bind_arg(env, &read, &yes)?;
+                    } else if numeric {
+                        let widened = descriptor(
+                            env,
+                            "(Lhtsjdk/variant/variantcontext/Genotype;)J",
+                            &loader,
+                        )?;
+                        read = env
+                            .call_method(
+                                &read,
+                                "asType",
+                                format!("({MT}){MH}"),
+                                &[(&widened).into()],
+                            )?
+                            .l()?;
+                    }
+                    let rt = env
+                        .call_method(&read, "type", format!("(){MT}"), &[])?
+                        .l()?;
+                    let rt = env
+                        .call_method(&rt, "returnType", "()Ljava/lang/Class;", &[])?
+                        .l()?;
+                    let missing = if numeric {
+                        env.call_static_method(
+                            "java/lang/Long",
+                            "valueOf",
+                            "(J)Ljava/lang/Long;",
+                            &[i64::MIN.into()],
+                        )?
+                        .l()?
+                    } else {
+                        JObject::null()
+                    };
+                    let fallback = env
+                        .call_static_method(
+                            "java/lang/invoke/MethodHandles",
+                            "constant",
+                            format!("(Ljava/lang/Class;Ljava/lang/Object;){MH}"),
+                            &[(&rt).into(), (&missing).into()],
+                        )?
+                        .l()?;
+                    let arg = env.new_object_array(1, "java/lang/Class", &class)?;
+                    let fallback = env
+                        .call_static_method(
+                            "java/lang/invoke/MethodHandles",
+                            "dropArguments",
+                            format!("({MH}I[Ljava/lang/Class;){MH}"),
+                            &[(&fallback).into(), 0.into(), (&arg).into()],
+                        )?
+                        .l()?;
+                    let guard = env
+                        .call_static_method(
+                            "java/lang/invoke/MethodHandles",
+                            "guardWithTest",
+                            format!("({MH}{MH}{MH}){MH}"),
+                            &[(&predicate).into(), (&read).into(), (&fallback).into()],
+                        )?
+                        .l()?;
+                    let interface = env.find_class(if numeric {
+                        "java/util/function/ToLongFunction"
+                    } else {
+                        "java/util/function/Function"
+                    })?;
+                    let adapter = env
+                        .call_static_method(
+                            "java/lang/invoke/MethodHandleProxies",
+                            "asInterfaceInstance",
+                            format!("(Ljava/lang/Class;{MH})Ljava/lang/Object;"),
+                            &[(&interface).into(), (&guard).into()],
+                        )?
+                        .l()?;
+                    Ok(env.new_global_ref(adapter)?)
+                })?;
+                adapters.push(proxy);
+            }
+            Ok(Self {
+                adapters,
+                apply: env.get_method_id(
+                    "java/util/function/Function",
+                    "apply",
+                    "(Ljava/lang/Object;)Ljava/lang/Object;",
+                )?,
+                as_long: env.get_method_id(
+                    "java/util/function/ToLongFunction",
+                    "applyAsLong",
+                    "(Ljava/lang/Object;)J",
+                )?,
+            })
+        }
+    }
     /// Fixed HTSJDK classes loaded by this worker's JVM. Hold the classes alive with the IDs.
     struct GenotypeMethods {
         _variant_class: GlobalRef,
         _genotype_class: GlobalRef,
         get_genotype: JMethodID,
-        has_attribute: JMethodID,
-        genotype_string: JMethodID,
-        dp: JMethodID,
-        gq: JMethodID,
-        ad: JMethodID,
-        pl: JMethodID,
+        guarded: GuardedFields,
     }
 
     impl GenotypeMethods {
@@ -107,20 +291,7 @@ mod native {
                     "getGenotype",
                     "(Ljava/lang/String;)Lhtsjdk/variant/variantcontext/Genotype;",
                 )?,
-                has_attribute: env.get_method_id(
-                    &genotype,
-                    "hasAnyAttribute",
-                    "(Ljava/lang/String;)Z",
-                )?,
-                genotype_string: env.get_method_id(
-                    &genotype,
-                    "getGenotypeString",
-                    "(Z)Ljava/lang/String;",
-                )?,
-                dp: env.get_method_id(&genotype, "getDP", "()I")?,
-                gq: env.get_method_id(&genotype, "getGQ", "()I")?,
-                ad: env.get_method_id(&genotype, "getAD", "()[I")?,
-                pl: env.get_method_id(&genotype, "getPL", "()[I")?,
+                guarded: GuardedFields::new(env)?,
             })
         }
 
@@ -149,69 +320,83 @@ mod native {
             env: &mut JNIEnv,
             gt: &JObject,
             field: PrimaryField,
-            name: &Name,
+            _name: &Name,
             rows: &mut Rows,
             integers: &mut Vec<i32>,
         ) -> HtsResult<bool> {
             // SAFETY: gt is a non-null Genotype returned by VariantContext.getGenotype.
             // The field selects the ID resolved above with the corresponding JNI return and argument types.
             unsafe {
-                if !env
-                    .call_method_unchecked(
-                        gt,
-                        self.has_attribute,
-                        ReturnType::Primitive(Primitive::Boolean),
-                        &[JValue::Object(name.key.as_obj()).as_jni()],
-                    )?
-                    .z()?
-                {
-                    return Ok(false);
-                }
+                let adapter = self.guarded.adapters[field as usize].as_obj();
+                let args = [JValue::Object(gt).as_jni()];
                 match field {
                     PrimaryField::Genotype => {
                         let string = env
                             .call_method_unchecked(
-                                gt,
-                                self.genotype_string,
+                                adapter,
+                                self.guarded.apply,
                                 ReturnType::Object,
-                                &[JValue::Bool(1).as_jni()],
+                                &args,
                             )?
                             .l()?;
+                        if string.is_null() {
+                            return Ok(false);
+                        }
                         let string = env.auto_local(JString::from(string));
                         // getGenotypeString(true) returns a String including its actual phase and symbolic-allele rules.
-                        add_scalar(env.get_string_unchecked(&string)?.into(), rows);
+                        let text = env.get_string_unchecked(&string)?;
+                        if let Ok(value) = text.to_str() {
+                            for row in rows {
+                                row.next_value().push_str(value);
+                            }
+                        } else {
+                            add_scalar(text.into(), rows);
+                        }
                     }
                     PrimaryField::Depth | PrimaryField::Quality => {
-                        let id = if matches!(field, PrimaryField::Depth) {
-                            self.dp
-                        } else {
-                            self.gq
-                        };
                         let value = env
                             .call_method_unchecked(
-                                gt,
-                                id,
-                                ReturnType::Primitive(Primitive::Int),
-                                &[],
+                                adapter,
+                                self.guarded.as_long,
+                                ReturnType::Primitive(Primitive::Long),
+                                &args,
                             )?
-                            .i()?;
-                        add_scalar(value.to_string(), rows);
+                            .j()?;
+                        if value == i64::MIN {
+                            return Ok(false);
+                        }
+                        use std::fmt::Write;
+                        for row in rows {
+                            write!(row.next_value(), "{value}").expect("writing to a String");
+                        }
                     }
                     PrimaryField::AlleleDepths | PrimaryField::Likelihoods => {
-                        let id = if matches!(field, PrimaryField::AlleleDepths) {
-                            self.ad
-                        } else {
-                            self.pl
-                        };
                         let array = env
-                            .call_method_unchecked(gt, id, ReturnType::Array, &[])?
+                            .call_method_unchecked(
+                                adapter,
+                                self.guarded.apply,
+                                ReturnType::Object,
+                                &args,
+                            )?
                             .l()?;
+                        if array.is_null() {
+                            return Ok(false);
+                        }
                         let array = env.auto_local(JIntArray::from(array));
                         integers.resize(env.get_array_length(&*array)? as usize, 0);
                         env.get_int_array_region(&*array, 0, integers)?;
-                        if rows.len() != 1 && rows.len() == integers.len() {
+                        use std::fmt::Write;
+                        if let [row] = rows.as_mut_slice() {
+                            let out = row.next_value();
+                            for (index, value) in integers.iter().enumerate() {
+                                if index != 0 {
+                                    out.push(',');
+                                }
+                                write!(out, "{value}").expect("writing to a String");
+                            }
+                        } else if rows.len() == integers.len() {
                             for (row, value) in rows.iter_mut().zip(integers) {
-                                row.push(value.to_string());
+                                write!(row.next_value(), "{value}").expect("writing to a String");
                             }
                         } else {
                             use std::fmt::Write;
@@ -331,7 +516,47 @@ mod native {
         }
         Ok(elements.join(","))
     }
-    type Rows = Vec<Vec<String>>;
+    enum Row {
+        Table { text: String, first: bool },
+        Molten(Vec<String>),
+    }
+
+    impl Row {
+        fn new(molten: bool) -> Self {
+            if molten {
+                Self::Molten(Vec::new())
+            } else {
+                Self::Table {
+                    text: String::new(),
+                    first: true,
+                }
+            }
+        }
+
+        fn next_value(&mut self) -> &mut String {
+            match self {
+                Self::Table { text, first } => {
+                    if !*first {
+                        text.push('\t');
+                    }
+                    *first = false;
+                    text
+                }
+                Self::Molten(fields) => {
+                    fields.push(String::new());
+                    fields.last_mut().unwrap()
+                }
+            }
+        }
+
+        fn push(&mut self, value: String) {
+            match self {
+                Self::Table { .. } => self.next_value().push_str(&value),
+                Self::Molten(fields) => fields.push(value),
+            }
+        }
+    }
+    type Rows = Vec<Row>;
     fn add_scalar(val: String, rows: &mut Rows) {
         if let Some((last, others)) = rows.split_last_mut() {
             for row in others {
@@ -400,7 +625,9 @@ mod native {
                     ),
                 ));
             }
-            add_scalar("NA".into(), rows);
+            for row in rows {
+                row.next_value().push_str("NA");
+            }
             Ok(())
         }
         fn createPrintStream(&self, env: &mut JNIEnv) -> HtsResult<GlobalRef> {
@@ -640,7 +867,9 @@ mod native {
             } else {
                 1
             };
-            let mut rows = (0..n).map(|_| Vec::new()).collect::<Rows>();
+            let mut rows = (0..n)
+                .map(|_| Row::new(self.moltenizeOutput))
+                .collect::<Rows>();
             for field in &self.fieldsToTake {
                 env.with_local_frame(24, |env| -> HtsResult<()> {
                     let v = match field.name.as_str() {
@@ -929,10 +1158,9 @@ mod native {
             if self.showFiltered || is(env, vc, "isNotFiltered")? {
                 self.nRecords = self.nRecords.wrapping_add(1);
                 for row in self.extractFields(env, vc, loc)? {
-                    if self.moltenizeOutput {
-                        self.emitMoltenizedOutput(env, &row)?;
-                    } else {
-                        self.println(env, &row.join("\t"))?;
+                    match row {
+                        Row::Table { text, .. } => self.println(env, &text)?,
+                        Row::Molten(fields) => self.emitMoltenizedOutput(env, &fields)?,
                     }
                 }
             }

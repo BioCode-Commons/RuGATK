@@ -72,7 +72,14 @@ pub(crate) fn with_dependencies<T>(
     use_env: impl FnOnce(&mut JNIEnv) -> Result<T, String>,
 ) -> Result<T, String> {
     let classpath = classpath(lock)?;
-    in_verified_jvm(&create_jvm(&classpath)?, &classpath, use_env)
+    let vm = create_jvm(&classpath)?;
+    let result = in_verified_jvm(&vm, &classpath, use_env);
+    // This worker owns the VM. The callback returns owned data and its JNI
+    // attachment and local references have all been dropped before shutdown.
+    let shutdown = unsafe { vm.destroy() }.map_err(|e| e.to_string());
+    let value = result?;
+    shutdown?;
+    Ok(value)
 }
 
 pub(crate) fn create_jvm(classpath: &str) -> Result<JavaVM, String> {

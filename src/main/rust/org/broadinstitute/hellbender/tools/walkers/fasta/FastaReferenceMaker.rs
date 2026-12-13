@@ -4,7 +4,7 @@ use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
     fs,
-    io::BufRead,
+    io::{BufRead, Write},
     path::{Path, PathBuf},
 };
 
@@ -242,9 +242,61 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     os.into()
 }
 
-pub(crate) fn generate<P, T>(opts: &Args, prepare: P) -> Result<(), String>
+pub(crate) enum FastaError {
+    User(String),
+    Other(String),
+}
+
+impl FastaError {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::User(message) | Self::Other(message) => message,
+        }
+    }
+}
+
+impl From<String> for FastaError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl From<&str> for FastaError {
+    fn from(message: &str) -> Self {
+        Self::Other(message.into())
+    }
+}
+
+/// FastaReferenceMaker.finalizeSequence() sends the description and bases to
+/// FastaReferenceWriter.appendSequence through the HTSJDK output adapter.
+#[allow(non_snake_case)]
+fn finalizeSequence(stream: &mut dyn Write, description: &str, bases: &[u8]) -> Result<(), String> {
+    if bases.is_empty() || !bases.iter().all(|b| b".ACGTNRYKMSWBDHV".contains(b)) {
+        return Err(format!(
+            "empty or invalid output sequence for {description}"
+        ));
+    }
+    for field in [description.as_bytes(), bases] {
+        let length = i32::try_from(field.len())
+            .map_err(|_| "FASTA writer record exceeds HTSJDK length limit")?;
+        stream
+            .write_all(&length.to_be_bytes())
+            .and_then(|_| stream.write_all(field))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+pub(crate) struct Traversal<T> {
+    pub(crate) transform: T,
+    // FastaReferenceMaker.advancePosition(SimpleInterval) finalizes the previous sequence.
+    // closeTool() closes the writer without finalizing the current sequence after a query error.
+    pub(crate) stopped: Option<(usize, String)>,
+}
+
+pub(crate) fn generate<P, T>(opts: &Args, prepare: P) -> Result<(), FastaError>
 where
-    P: FnOnce(&[Interval], &Dictionary) -> Result<T, String>,
+    P: FnOnce(&[Interval], &Dictionary) -> Result<Traversal<T>, FastaError>,
     T: FnMut(&Interval, Vec<u8>) -> Result<Vec<u8>, String>,
 {
     let (reader, reference_dictionary) = ReferenceInput::open(&opts.reference)?;
@@ -252,10 +304,15 @@ where
         return Err(format!(
             "missing reference sequence dictionary for {}",
             opts.reference.display()
-        ));
+        )
+        .into());
     }
     let intervals = query_intervals(opts, &reference_dictionary)?;
-    let mut transform = prepare(&intervals, &reference_dictionary)?;
+    let Traversal {
+        mut transform,
+        stopped,
+    } = prepare(&intervals, &reference_dictionary)?;
+    let intervals = &intervals[..stopped.as_ref().map_or(intervals.len(), |(n, _)| *n)];
     let out = &opts.output;
     if matches!(
         out.extension().and_then(|s| s.to_str()),
@@ -289,6 +346,10 @@ where
             .filter(|p| p.is_file()),
     );
     write_output_paths(&[out, &fai, &dict], &inputs, |paths| {
+        if intervals.is_empty() {
+            // HTSJDK 5.0.0 closes an empty FASTA and FAI and leaves the SAM dictionary header.
+            return fs::write(&paths[2], b"@HD\tVN:1.6\n").map_err(|e| e.to_string());
+        }
         let width = opts.width.to_string();
         let count = intervals.len().to_string();
         let args = [
@@ -302,7 +363,7 @@ where
             "org.biocodecommons.rugatk.io.ReferenceOutput",
             &args,
             |stream| {
-                reader.visit(&intervals, |iv, mut sequence| {
+                reader.visit(intervals, |iv, mut sequence| {
                     let region_text = format!("{}:{}-{}", iv.contig, iv.start, iv.end);
                     if sequence.len() != (iv.end - iv.start + 1) as usize {
                         return Err(format!("truncated reference sequence at {region_text}"));
@@ -317,27 +378,25 @@ where
                         };
                     }
                     let bases = transform(iv, sequence)?;
-                    if bases.is_empty() || !bases.iter().all(|b| b".ACGTNRYKMSWBDHV".contains(b)) {
-                        return Err(format!(
-                            "empty or invalid output sequence for {region_text}"
-                        ));
-                    }
-                    for field in [region_text.as_bytes(), &bases] {
-                        let length = i32::try_from(field.len())
-                            .map_err(|_| "FASTA writer record exceeds HTSJDK length limit")?;
-                        stream
-                            .write_all(&length.to_be_bytes())
-                            .and_then(|_| stream.write_all(field))
-                            .map_err(|e| e.to_string())?;
-                    }
-                    Ok(())
+                    finalizeSequence(stream, &region_text, &bases)
                 })
             },
         )
-    })
+    })?;
+    if let Some((_, reason)) = stopped {
+        Err(FastaError::User(reason))
+    } else {
+        Ok(())
+    }
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
     let opts = Args::parse(args, false)?;
-    generate(&opts, |_, _| Ok(|_: &Interval, bases| Ok(bases)))
+    generate(&opts, |_, _| {
+        Ok(Traversal {
+            transform: |_: &Interval, bases| Ok(bases),
+            stopped: None,
+        })
+    })
+    .map_err(FastaError::into_message)
 }

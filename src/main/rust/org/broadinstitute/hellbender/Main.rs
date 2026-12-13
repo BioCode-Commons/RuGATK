@@ -16,7 +16,9 @@ fn main() -> ExitCode {
     };
     let result = match tool.as_str() {
         "FastaReferenceMaker" => gatk_rs::fasta_reference_maker::run(args),
-        "FastaAlternateReferenceMaker" => gatk_rs::fasta_alternate_reference_maker::run(args),
+        "FastaAlternateReferenceMaker" => {
+            return gatk_rs::fasta_alternate_reference_maker::run_cli(args)
+        }
         "FlagStat" => flag_stat::run(args),
         "GetSampleName" => get_sample_name::run(args),
         "CountReads" => count_reads::run(args),

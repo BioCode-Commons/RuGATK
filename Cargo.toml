@@ -32,3 +32,8 @@ required-features = ["genotype-jni"]
 name = "gatk-reference-output"
 path = "src/main/rust/bridge/ReferenceOutput.rs"
 required-features = ["htsjdk-jni"]
+
+[[bin]]
+name = "gatk-reference-input"
+path = "src/main/rust/bridge/ReferenceInput.rs"
+required-features = ["htsjdk-jni"]

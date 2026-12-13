@@ -335,15 +335,5 @@ pub fn run(args: &[String]) -> Result<(), String> {
 }
 
 pub fn run_cli(args: &[String]) -> ExitCode {
-    match generate_alternate(args) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(FastaError::User(message)) => {
-            eprintln!("A USER ERROR has occurred: {message}");
-            ExitCode::from(2)
-        }
-        Err(FastaError::Other(message)) => {
-            eprintln!("{message}");
-            ExitCode::FAILURE
-        }
-    }
+    FastaError::exit_status(generate_alternate(args))
 }

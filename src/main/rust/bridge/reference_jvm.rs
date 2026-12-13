@@ -1,0 +1,97 @@
+//! Strict reference I/O uses only the SHA-locked classes extracted from the GATK release.
+#[path = "pinned_jvm.rs"]
+mod pinned_jvm;
+
+use jni::{
+    errors::{Error, Result as JniResult},
+    objects::{JObject, JString},
+    InitArgsBuilder, JNIEnv, JNIVersion, JavaVM,
+};
+use std::{
+    env,
+    path::{Path, PathBuf},
+};
+
+pub(crate) fn nio_path<'l>(env: &mut JNIEnv<'l>, name: &str) -> JniResult<JObject<'l>> {
+    let rest = env.new_object_array(0, "java/lang/String", JObject::null())?;
+    let name = env.new_string(name)?;
+    env.call_static_method(
+        "java/nio/file/Path",
+        "of",
+        "(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;",
+        &[(&name).into(), (&rest).into()],
+    )?
+    .l()
+}
+
+pub(crate) fn diagnostic(env: &mut JNIEnv, error: Error) -> String {
+    if !matches!(error, Error::JavaException) {
+        return error.to_string();
+    }
+    let detail = (|| -> JniResult<String> {
+        let pending = env.exception_occurred()?;
+        env.exception_clear()?;
+        let message = JString::from(
+            env.call_method(&pending, "toString", "()Ljava/lang/String;", &[])?
+                .l()?,
+        );
+        let text: String = env.get_string(&message)?.into();
+        Ok(text)
+    })();
+    detail.unwrap_or_else(|e| e.to_string())
+}
+
+const RELEASE_LOCK: &str = include_str!("reference-release.sha256");
+
+fn classpath() -> Result<String, String> {
+    if let Some(dir) = env::var_os("RUGATK_REFERENCE_HTSJDK_DIR") {
+        return pinned_jvm::verified_classpath(Path::new(&dir), RELEASE_LOCK);
+    }
+    let location = match env::var_os("RUGATK_BRIDGE_JAR") {
+        Some(path) => PathBuf::from(path),
+        None => env::current_exe().map_err(|e| e.to_string())?,
+    };
+    let dir = location
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    pinned_jvm::verified_classpath(dir, RELEASE_LOCK)
+}
+
+pub(crate) fn with_jvm<T>(
+    use_env: impl FnOnce(&mut JNIEnv) -> Result<T, String>,
+) -> Result<T, String> {
+    let classpath = classpath()?;
+    let option = format!("-Djava.class.path={classpath}");
+    let init = InitArgsBuilder::new()
+        .version(JNIVersion::V8)
+        .option(&option)
+        .option("-Dsamjdk.use_async_io_read_samtools=false")
+        .option("-Dsamjdk.use_async_io_write_samtools=true")
+        .option("-Dsamjdk.use_async_io_write_tribble=false")
+        .option("-Dsamjdk.compression_level=2")
+        .build()
+        .map_err(|e| e.to_string())?;
+    let jvm = JavaVM::new(init).map_err(|e| e.to_string())?;
+    let mut env = jvm.attach_current_thread().map_err(|e| e.to_string())?;
+    let key = env
+        .new_string("java.class.path")
+        .map_err(|e| e.to_string())?;
+    let actual = env
+        .call_static_method(
+            "java/lang/System",
+            "getProperty",
+            "(Ljava/lang/String;)Ljava/lang/String;",
+            &[(&key).into()],
+        )
+        .and_then(|s| s.l())
+        .map_err(|e| diagnostic(&mut env, e))?;
+    let actual: String = env
+        .get_string(&JString::from(actual))
+        .map_err(|e| e.to_string())?
+        .into();
+    if actual != classpath {
+        return Err("JVM classpath differs from the verified HTSJDK classpath".into());
+    }
+    use_env(&mut env)
+}

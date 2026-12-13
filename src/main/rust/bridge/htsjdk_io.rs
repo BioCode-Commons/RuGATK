@@ -76,12 +76,17 @@ fn verified_release(bridge: &Path) -> Result<&'static PathBuf, String> {
     }).as_ref().map_err(Clone::clone)
 }
 
-pub(crate) fn java_command(class: &str) -> Result<Command, String> {
+fn check_io_mode() -> Result<(), String> {
     if let Some(mode) = env::var_os("RUGATK_IO") {
         if mode != "htsjdk" {
             return Err("RUGATK_IO must be htsjdk for the production backend".into());
         }
     }
+    Ok(())
+}
+
+pub(crate) fn java_command(class: &str) -> Result<Command, String> {
+    check_io_mode()?;
     let bridge = env::var_os("RUGATK_BRIDGE_JAR")
         .map(PathBuf::from)
         .or_else(|| env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join("rugatk-htsjdk.jar"))))
@@ -105,12 +110,15 @@ pub(crate) fn java_command(class: &str) -> Result<Command, String> {
 }
 
 pub(crate) fn open_stream(class: &str, args: &[&OsStr]) -> Result<JavaStream, String> {
-    let mut child = java_command(class)?
-        .args(args)
+    pipe_output(java_command(class)?.args(args))
+}
+
+fn pipe_output(command: &mut Command) -> Result<JavaStream, String> {
+    let mut child = command
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|err| format!("Cannot start HTSJDK reader: {err}"))?;
-    let stdout = child.stdout.take().expect("piped Java stdout");
+    let stdout = child.stdout.take().expect("piped reader stdout");
     Ok(JavaStream {
         child: Some(child),
         output: BufReader::new(stdout),
@@ -122,7 +130,31 @@ pub(crate) fn with_stream<T>(
     args: &[&OsStr],
     read: impl FnOnce(&mut dyn BufRead) -> Result<T, String>,
 ) -> Result<T, String> {
-    let mut stream = open_stream(class, args)?;
+    read_to_completion(open_stream(class, args)?, read)
+}
+
+pub(crate) fn with_reference_reader<T>(
+    args: &[&OsStr],
+    read: impl FnOnce(&mut dyn BufRead) -> Result<T, String>,
+) -> Result<T, String> {
+    read_to_completion(pipe_output(reference_reader_command()?.args(args))?, read)
+}
+
+pub(crate) fn reference_reader_command() -> Result<Command, String> {
+    check_io_mode()?;
+    let worker = match env::var_os("RUGATK_REFERENCE_INPUT_BIN") {
+        Some(path) => PathBuf::from(path),
+        None => env::current_exe()
+            .map_err(|e| format!("Cannot locate the Rust FASTA reader: {e}"))?
+            .with_file_name(format!("gatk-reference-input{}", env::consts::EXE_SUFFIX)),
+    };
+    Ok(Command::new(worker))
+}
+
+fn read_to_completion<T>(
+    mut stream: JavaStream,
+    read: impl FnOnce(&mut dyn BufRead) -> Result<T, String>,
+) -> Result<T, String> {
     let result = read(&mut stream)?;
     io::copy(&mut stream, &mut io::sink()).map_err(|err| err.to_string())?;
     Ok(result)

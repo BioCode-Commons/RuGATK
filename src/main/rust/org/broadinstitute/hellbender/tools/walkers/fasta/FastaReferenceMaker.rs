@@ -98,29 +98,39 @@ pub(crate) type Dictionary = Vec<(String, i32)>;
 
 struct ReferenceInput(PathBuf);
 
-const REFERENCE_CLASS: &str = "org.biocodecommons.rugatk.io.ReferenceInput";
-
 impl ReferenceInput {
-    fn open(path: &Path) -> Result<(Self, Dictionary), String> {
-        let dictionary = htsjdk_io::with_stream(
-            REFERENCE_CLASS,
-            &[path.as_os_str(), OsStr::new("dictionary")],
-            |reader| {
-                reader
-                    .lines()
-                    .map(|line| {
-                        let line = line.map_err(|e| e.to_string())?;
-                        let (name, length) = line
-                            .split_once('\t')
-                            .ok_or("invalid HTSJDK dictionary row")?;
-                        let length = length
-                            .parse::<i32>()
-                            .map_err(|_| "invalid HTSJDK contig length")?;
-                        Ok((name.to_string(), length))
-                    })
-                    .collect::<Result<Dictionary, String>>()
-            },
-        )?;
+    fn open(path: &Path) -> Result<(Self, Dictionary), FastaError> {
+        let response = htsjdk_io::reference_reader_command()?
+            .arg(path)
+            .arg("checked-dictionary")
+            .output()
+            .map_err(|e| e.to_string())?;
+        if response.status.code() == Some(2) {
+            let reason = String::from_utf8(response.stdout).map_err(|e| e.to_string())?;
+            return Err(FastaError::User(reason.trim_end_matches('\n').to_owned()));
+        }
+        if !response.status.success() {
+            return Err(FastaError::Other(
+                String::from_utf8_lossy(&response.stderr)
+                    .trim_end()
+                    .to_owned(),
+            ));
+        }
+        let dictionary = response
+            .stdout
+            .as_slice()
+            .lines()
+            .map(|line| {
+                let line = line.map_err(|e| e.to_string())?;
+                let (name, length) = line
+                    .split_once('\t')
+                    .ok_or("invalid HTSJDK dictionary row")?;
+                let length = length
+                    .parse::<i32>()
+                    .map_err(|_| "invalid HTSJDK contig length")?;
+                Ok((name.to_owned(), length))
+            })
+            .collect::<Result<Dictionary, String>>()?;
         Ok((Self(path.to_owned()), dictionary))
     }
 
@@ -139,7 +149,7 @@ impl ReferenceInput {
                 ]);
             }
             let argv = args.iter().map(OsString::as_os_str).collect::<Vec<_>>();
-            htsjdk_io::with_stream(REFERENCE_CLASS, &argv, |reader| {
+            htsjdk_io::with_reference_reader(&argv, |reader| {
                 for iv in batch {
                     let mut bases = vec![0; iv.size() as usize];
                     reader
@@ -157,12 +167,15 @@ impl ReferenceInput {
     }
 }
 
-fn query_intervals(opts: &Args, dictionary: &Dictionary) -> Result<Vec<SimpleInterval>, String> {
+fn query_intervals(
+    opts: &Args,
+    dictionary: &Dictionary,
+) -> Result<Vec<SimpleInterval>, FastaError> {
     let mut lengths = BTreeMap::new();
     let mut order = BTreeMap::new();
     for (i, (name, length)) in dictionary.iter().enumerate() {
         if *length <= 0 || lengths.insert(name.clone(), *length).is_some() {
-            return Err(format!("invalid reference dictionary entry for {name}"));
+            return Err(format!("invalid reference dictionary entry for {name}").into());
         }
         order.insert(name.clone(), i);
     }
@@ -206,6 +219,13 @@ fn query_intervals(opts: &Args, dictionary: &Dictionary) -> Result<Vec<SimpleInt
                 intervals.push(parse_traversal_interval(&literal, &lengths)?);
             }
         } else {
+            // GenomeLocParser.parseGenomeLoc(String) rejects queries with no matching contig.
+            let contig = spec
+                .rsplit_once(':')
+                .map_or(spec.as_str(), |(name, _)| name);
+            if !lengths.contains_key(&spec) && !lengths.contains_key(contig) {
+                return Err(FastaError::User(format!("Badly formed genome unclippedLoc: Query interval \"{spec}\" is not valid for this input.")));
+            }
             intervals.push(parse_traversal_interval(&spec, &lengths)?);
         }
     }
@@ -215,7 +235,7 @@ fn query_intervals(opts: &Args, dictionary: &Dictionary) -> Result<Vec<SimpleInt
         if let Some(last) = merged.last_mut().filter(|last| {
             last.getContig() == iv.getContig() && iv.getStart() <= last.getEnd().saturating_add(1)
         }) {
-            *last = last.spanWith(Some(&iv))?;
+            *last = last.spanWith(Some(&iv)).map_err(String::from)?;
         } else {
             merged.push(iv);
         }
@@ -250,6 +270,20 @@ pub(crate) enum FastaError {
 }
 
 impl FastaError {
+    pub(crate) fn exit_status(result: Result<(), Self>) -> std::process::ExitCode {
+        match result {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(FastaError::User(message)) => {
+                eprintln!("A USER ERROR has occurred: {message}");
+                std::process::ExitCode::from(2)
+            }
+            Err(FastaError::Other(message)) => {
+                eprintln!("{message}");
+                std::process::ExitCode::FAILURE
+            }
+        }
+    }
+
     pub(crate) fn into_message(self) -> String {
         match self {
             Self::User(message) | Self::Other(message) => message,
@@ -302,13 +336,6 @@ where
     T: FnMut(&SimpleInterval, Vec<u8>) -> Result<Vec<u8>, String>,
 {
     let (reader, reference_dictionary) = ReferenceInput::open(&opts.reference)?;
-    if !dict_path(&opts.reference).is_file() && !with_suffix(&opts.reference, ".dict").is_file() {
-        return Err(format!(
-            "missing reference sequence dictionary for {}",
-            opts.reference.display()
-        )
-        .into());
-    }
     let intervals = query_intervals(opts, &reference_dictionary)?;
     let Traversal {
         mut transform,
@@ -382,7 +409,7 @@ where
     }
 }
 
-pub fn run(args: &[String]) -> Result<(), String> {
+fn generate_reference(args: &[String]) -> Result<(), FastaError> {
     let opts = Args::parse(args, false)?;
     generate(&opts, |_, _| {
         Ok(Traversal {
@@ -390,5 +417,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
             stopped: None,
         })
     })
-    .map_err(FastaError::into_message)
+}
+
+pub fn run(args: &[String]) -> Result<(), String> {
+    generate_reference(args).map_err(FastaError::into_message)
+}
+
+pub fn run_cli(args: &[String]) -> std::process::ExitCode {
+    FastaError::exit_status(generate_reference(args))
 }

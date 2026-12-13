@@ -1,16 +1,16 @@
 //! Rust orchestration of the HTSJDK writer used by FastaReferenceMaker.
-#[path = "pinned_jvm.rs"]
-mod pinned_jvm;
+#[path = "reference_jvm.rs"]
+mod reference_jvm;
+use reference_jvm::{diagnostic, nio_path, with_jvm};
 
 use jni::{
     errors::{Error, Result as JniResult},
-    objects::{JObject, JString},
-    InitArgsBuilder, JNIEnv, JNIVersion, JavaVM,
+    objects::JObject,
+    JNIEnv,
 };
 use std::{
     env,
     io::{self, Read},
-    path::{Path, PathBuf},
     process::ExitCode,
 };
 
@@ -18,20 +18,11 @@ const BUILDER: &str = "htsjdk/samtools/reference/FastaReferenceWriterBuilder";
 
 fn open<'l>(env: &mut JNIEnv<'l>, paths: &[String], width: i32) -> JniResult<JObject<'l>> {
     let builder = env.new_object(BUILDER, "()V", &[])?;
-    let rest = env.new_object_array(0, "java/lang/String", JObject::null())?;
     for (method, path) in ["setFastaFile", "setIndexFile", "setDictFile"]
         .iter()
         .zip(paths)
     {
-        let name = env.new_string(path)?;
-        let path = env
-            .call_static_method(
-                "java/nio/file/Path",
-                "of",
-                "(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;",
-                &[(&name).into(), (&rest).into()],
-            )?
-            .l()?;
+        let path = nio_path(env, path)?;
         env.call_method(
             &builder,
             *method,
@@ -96,40 +87,6 @@ fn write_records(env: &mut JNIEnv, writer: &JObject, width: i32, count: i32) -> 
     Ok(())
 }
 
-fn diagnostic(env: &mut JNIEnv, error: Error) -> String {
-    if !matches!(error, Error::JavaException) {
-        return error.to_string();
-    }
-    let detail = (|| -> JniResult<String> {
-        let pending = env.exception_occurred()?;
-        env.exception_clear()?;
-        let message = JString::from(
-            env.call_method(&pending, "toString", "()Ljava/lang/String;", &[])?
-                .l()?,
-        );
-        let text: String = env.get_string(&message)?.into();
-        Ok(text)
-    })();
-    detail.unwrap_or_else(|e| e.to_string())
-}
-
-const RELEASE_LOCK: &str = include_str!("reference-release.sha256");
-
-fn writer_classpath() -> Result<String, String> {
-    if let Some(dir) = env::var_os("RUGATK_REFERENCE_HTSJDK_DIR") {
-        return pinned_jvm::verified_classpath(Path::new(&dir), RELEASE_LOCK);
-    }
-    let location = match env::var_os("RUGATK_BRIDGE_JAR") {
-        Some(path) => PathBuf::from(path),
-        None => env::current_exe().map_err(|e| e.to_string())?,
-    };
-    let dir = location
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    pinned_jvm::verified_classpath(dir, RELEASE_LOCK)
-}
-
 fn write() -> Result<(), String> {
     let args: Vec<_> = env::args().skip(1).collect();
     let [_, _, _, width, count] = args.as_slice() else {
@@ -140,40 +97,12 @@ fn write() -> Result<(), String> {
     if count < 0 {
         return Err("negative FASTA sequence count".into());
     }
-    let classpath = writer_classpath()?;
-    let option = format!("-Djava.class.path={classpath}");
-    let init = InitArgsBuilder::new()
-        .version(JNIVersion::V8)
-        .option(&option)
-        .option("-Dsamjdk.use_async_io_read_samtools=false")
-        .option("-Dsamjdk.use_async_io_write_samtools=true")
-        .option("-Dsamjdk.use_async_io_write_tribble=false")
-        .option("-Dsamjdk.compression_level=2")
-        .build()
-        .map_err(|e| e.to_string())?;
-    let jvm = JavaVM::new(init).map_err(|e| e.to_string())?;
-    let mut env = jvm.attach_current_thread().map_err(|e| e.to_string())?;
-    let key = env
-        .new_string("java.class.path")
-        .map_err(|e| e.to_string())?;
-    let actual = env
-        .call_static_method(
-            "java/lang/System",
-            "getProperty",
-            "(Ljava/lang/String;)Ljava/lang/String;",
-            &[(&key).into()],
-        )
-        .and_then(|s| s.l())
-        .map_err(|e| diagnostic(&mut env, e))?;
-    let actual: String = env
-        .get_string(&JString::from(actual))
-        .map_err(|e| e.to_string())?
-        .into();
-    if actual != classpath {
-        return Err("JVM classpath differs from the verified HTSJDK classpath".into());
-    }
-    let writer = open(&mut env, &args[..3], width).map_err(|e| diagnostic(&mut env, e))?;
-    let result = write_records(&mut env, &writer, width, count);
+    with_jvm(|env| write_to(env, &args[..3], width, count))
+}
+
+fn write_to(env: &mut JNIEnv, paths: &[String], width: i32, count: i32) -> Result<(), String> {
+    let writer = open(env, paths, width).map_err(|e| diagnostic(env, e))?;
+    let result = write_records(env, &writer, width, count);
     let closed = match env.call_method(&writer, "close", "()V", &[]) {
         Ok(_) => Ok(()),
         Err(Error::JavaException) if count == 0 => {
@@ -187,10 +116,10 @@ fn write() -> Result<(), String> {
                 Ok(())
             } else {
                 env.throw(pending).map_err(|e| e.to_string())?;
-                Err(diagnostic(&mut env, Error::JavaException))
+                Err(diagnostic(env, Error::JavaException))
             }
         }
-        Err(error) => Err(diagnostic(&mut env, error)),
+        Err(error) => Err(diagnostic(env, error)),
     };
     result.and(closed)
 }

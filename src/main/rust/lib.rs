@@ -216,6 +216,10 @@ mod feature_manager;
 pub mod index_feature_file;
 
 #[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/codecs/ProgressReportingDelegatingCodec.rs"]
+mod progress_reporting_delegating_codec;
+
+#[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/utils/codecs/gtf/AbstractGtfCodec.rs"]
 mod gtf_codec;
 #[cfg(feature = "htsjdk-jni")]

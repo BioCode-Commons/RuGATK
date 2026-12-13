@@ -129,9 +129,11 @@ impl Decoder {
         env: &mut JNIEnv,
         lines: &mut Lines,
         name: &str,
+        meter: &mut crate::progress_meter::ProgressMeter,
     ) -> HtsResult<Option<(i64, Feature)>> {
         let pos = lines.position;
         while lines.peek().is_some() {
+            crate::progress_reporting_delegating_codec::beforeDecode(env, meter)?;
             let found = match self {
                 Self::Gtf(codec) => codec.decode(env, lines)?.map(Into::into),
                 Self::Xsv(codec, annotated) => {
@@ -156,10 +158,16 @@ impl Decoder {
                     })?
                 }
             };
+            meter.update(env, |_| {
+                Ok(found
+                    .as_ref()
+                    .map(|f| (f.getContig().to_owned(), f.getStart())))
+            })?;
             if let Some(f) = found {
                 return Ok(Some((pos, f)));
             }
         }
+        crate::progress_reporting_delegating_codec::onEnd(env, meter)?;
         Ok(None)
     }
 }
@@ -249,11 +257,14 @@ pub(crate) fn createIndex<'j>(
     };
     let mut lines = Lines::open(env, path, compressed)?;
     let mut decoder = Decoder::open(env, &mut lines, codec)?;
-    let mut next = decoder.next_feature(env, &mut lines, &name)?;
+    let mut meter = crate::progress_meter::ProgressMeter::new(
+        crate::progress_meter::ProgressMeter::DEFAULT_SECONDS_BETWEEN_UPDATES,
+    )?;
+    let mut next = decoder.next_feature(env, &mut lines, &name, &mut meter)?;
     let mut previous: Option<Feature> = None;
     let mut first = HashMap::new();
     while let Some((offset, current)) = next {
-        next = decoder.next_feature(env, &mut lines, &name)?;
+        next = decoder.next_feature(env, &mut lines, &name, &mut meter)?;
         env.with_local_frame(8,|env|->HtsResult<()>{
             let last=match &previous{Some(p)=>feature(env,p)?,None=>JObject::null()};
             let item=feature(env,&current)?;

@@ -48,6 +48,7 @@ pub fn mainEntry() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     match tool {
+        "IndexFeatureFile" => return crate::index_feature_file::run_cli_os(args),
         "CountFalsePositives" => return crate::count_false_positives::run_cli_os(args),
         "CountVariants" => return count_variants::run_cli_os(args),
         _ => {}
@@ -55,7 +56,6 @@ pub fn mainEntry() -> ExitCode {
     let args: Vec<_> = env::args().skip(2).collect();
     let args = &args[..];
     let result = match tool {
-        "IndexFeatureFile" => return crate::index_feature_file::run_cli(args),
         "CompareIntervalLists" => return crate::compare_interval_lists::run_cli(args),
         "FastaReferenceMaker" => return crate::fasta_reference_maker::run_cli(args),
         "FastaAlternateReferenceMaker" => {

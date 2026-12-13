@@ -81,25 +81,31 @@ fn with_read_runtime<T>(
 
 /// Only the dedicated gatk-feature-index process uses this VM. Destroying it
 /// runs JDK shutdown hooks, including GKL's deleteOnExit for the extracted .so.
-pub(crate) fn with_feature_index_jvm(
-    use_env: impl FnOnce(&mut JNIEnv) -> HtsResult<String>,
-) -> HtsResult<String> {
+pub(crate) fn with_feature_index_jvm<T>(
+    use_env: impl FnOnce(&mut JNIEnv) -> HtsResult<T>,
+) -> HtsResult<T> {
     let classpath = pinned_jvm::verified_classpath(
         &dependency_directory()?,
         concat!(
             include_str!("reference-release.sha256"),
             include_str!("read-release.sha256"),
+            include_str!("header-release.sha256"),
+            include_str!("cloud-release.sha256"),
             include_str!("feature-release.sha256")
         ),
     )?;
     let vm = crate::reference_jvm::create_jvm(&classpath)?;
-    let result = with_env(&vm, &classpath, use_env);
+    let result = crate::reference_jvm::with_verified_classpath(&vm, &classpath, |env| {
+        Ok(use_env(env).map_err(|error| pending(env, error)))
+    })
+    .map_err(|e| Failure(1, e))
+    .and_then(|out| out);
     // The worker owns this VM. The callback returns owned Rust data, all JNI
     // guards are dropped, and the worker has no other attached Rust threads.
     let shutdown = unsafe { vm.destroy() }.map_err(|e| Failure(3, e.to_string()));
-    let name = result?;
+    let value = result?;
     shutdown?;
-    Ok(name)
+    Ok(value)
 }
 fn with_env<T>(
     jvm: &jni::JavaVM,

@@ -153,17 +153,35 @@ pub(crate) fn getCodecForFile<'j>(env: &mut JNIEnv<'j>, path: &JObject) -> HtsRe
     let uri = text(env, &uri, "toString")?;
     let mut candidates = getCandidateCodecsForFile(env, &uri)?;
     let own = gatkCandidate(env, path, &uri)?;
-    if candidates.is_empty() {
-        return match own {
-            Some((_, codec)) => Ok(Codec::Gatk(codec)),
-            None => Err(Failure(
+    let selected = if candidates.is_empty() {
+        let (name, _) = own.as_ref().ok_or_else(|| {
+            Failure(
                 2,
                 format!("Cannot read {uri} because no suitable codecs found"),
-            )),
-        };
-    }
-    if candidates.len() == 1 && own.is_none() {
-        return Ok(Codec::Hts(candidates.pop().unwrap().1));
+            )
+        })?;
+        Some(name.rsplit('.').next().unwrap_or(name))
+    } else if candidates.len() == 1 && own.is_none() {
+        Some(
+            candidates[0]
+                .0
+                .rsplit('/')
+                .next()
+                .unwrap_or(candidates[0].0),
+        )
+    } else {
+        None
+    };
+    if let Some(name) = selected {
+        crate::command_line_program::toolInfo(
+            env,
+            "org.broadinstitute.hellbender.engine.FeatureManager",
+            &format!("Using codec {name} to read file {uri}"),
+        )?;
+        return Ok(match own {
+            Some((_, codec)) => Codec::Gatk(codec),
+            None => Codec::Hts(candidates.pop().unwrap().1),
+        });
     }
     let mut names = candidates
         .iter()

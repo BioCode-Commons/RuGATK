@@ -2,6 +2,10 @@
 #![allow(non_snake_case)]
 use std::process::{Command, ExitCode};
 pub fn run_cli(args: &[String]) -> ExitCode {
+    run_cli_os(args)
+}
+
+pub fn run_cli_os(args: &[impl AsRef<std::ffi::OsStr>]) -> ExitCode {
     let run = (|| -> Result<_, String> {
         crate::htsjdk_io::check_io_mode()?;
         let exe = std::env::current_exe()
@@ -11,7 +15,7 @@ pub fn run_cli(args: &[String]) -> ExitCode {
                 std::env::consts::EXE_SUFFIX
             ));
         Command::new(exe)
-            .args(args)
+            .args(args.iter().map(AsRef::as_ref))
             .status()
             .map_err(|e| format!("Cannot start the feature index worker: {e}"))
     })();
@@ -172,7 +176,19 @@ mod native {
         let codec = feature_manager::getCodecForFile(env, &path)?;
         let index = match codec {
             feature_manager::Codec::Hts(codec) => {
-                createAppropriateIndexInMemory(env, &path, &feature, output.as_ref(), &codec)?
+                crate::progress_reporting_delegating_codec::withCodec(
+                    env,
+                    &codec,
+                    |env, decorated| {
+                        createAppropriateIndexInMemory(
+                            env,
+                            &path,
+                            &feature,
+                            output.as_ref(),
+                            decorated,
+                        )
+                    },
+                )?
             }
             feature_manager::Codec::Gatk(codec) => {
                 match crate::index_lines::createIndex(env, &path, codec, &feature, output.as_ref())
@@ -202,54 +218,221 @@ mod native {
         }
         Ok(name)
     }
-    fn arguments(args: &[String]) -> HtsResult<(&str, Option<&str>)> {
-        let (mut input, mut output) = (None, None);
-        let mut flags = args.iter();
-        while let Some(flag) = flags.next() {
-            let (flag, v) = flag
-                .split_once('=')
-                .map_or((flag.as_str(), None), |(a, b)| (a, Some(b)));
-            let (slot, name) = match flag {
-                "-I" | "--input" => (&mut input, "I/input"),
-                "-O" | "--output" => (&mut output, "O/output"),
-                _ => return Err(Failure(1, format!("Unknown argument {flag}"))),
+    const TOOL: &str = "IndexFeatureFile";
+    const OWNER: &str = "org.broadinstitute.hellbender.tools.IndexFeatureFile";
+    const SUMMARY: &str = "Creates an index for a feature file, e.g. VCF or BED file.";
+    use crate::command_line_program::{self as program, Argument, Cardinality};
+    const FIELDS: &[Argument] = &[
+        Argument { name: "input", short: "I", kind: "GATKPath", cardinality: Cardinality::Required,
+                   doc: "Feature file (eg., VCF or BED file) to index. Must be in a tribble-supported format" },
+        Argument { name: "output", short: "O", kind: "GATKPath", cardinality: Cardinality::Optional,
+                   doc: "The output index file. If missing, the tool will create an index file in the same directory as the input file." },
+        program::GATK_CONFIG_FILE, program::VERBOSITY, program::NIO_PROJECT_FOR_REQUESTER_PAYS,
+        program::NIO_MAX_REOPENS, program::QUIET, program::tmpDir, program::useJdkDeflater, program::useJdkInflater,
+    ];
+
+    struct Options {
+        input: String,
+        output: Option<String>,
+        quiet: bool,
+        tmp: Option<String>,
+        level: Option<String>,
+        retries: i32,
+        payer: Option<String>,
+        jdk_deflater: bool,
+        jdk_inflater: bool,
+    }
+
+    impl Options {
+        fn parse(
+            env: &mut JNIEnv,
+            config: &crate::gatk_config::GATKConfig,
+            values: Vec<(&Argument, Vec<String>)>,
+        ) -> HtsResult<Self> {
+            let mut input = None;
+            let mut options = Self {
+                input: String::new(),
+                output: None,
+                quiet: false,
+                tmp: None,
+                level: Some("INFO".into()),
+                retries: config.gcsMaxRetries(),
+                payer: Some(config.gcsProjectForRequesterPays().to_owned()),
+                jdk_deflater: false,
+                jdk_inflater: false,
             };
-            let v = v
-                .or_else(|| flags.next().map(String::as_str))
-                .ok_or_else(|| Failure(1, format!("{flag} requires a value")))?;
-            if slot.replace(v).is_some() {
-                return Err(Failure(1,format!("Illegal argument value: Argument '{name}' cannot be specified more than once.")));
+            for (field, values) in values {
+                program::validateGATKPaths(env, field, &values)?;
+                let value = values.into_iter().next();
+                let flag = value
+                    .as_deref()
+                    .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+                match field.name {
+                    "input" => input = value,
+                    "output" => options.output = value,
+                    "QUIET" => options.quiet = flag,
+                    "tmp-dir" => options.tmp = value,
+                    "verbosity" => {
+                        options.level = program::verbosityValue(env, field, value.as_deref())?
+                    }
+                    "gcs-max-retries" => {
+                        options.retries = program::integerValue(env, field, value.as_deref())?
+                    }
+                    "gcs-project-for-requester-pays" => options.payer = value,
+                    "use-jdk-deflater" => options.jdk_deflater = flag,
+                    "use-jdk-inflater" => options.jdk_inflater = flag,
+                    _ => {}
+                }
             }
-        }
-        Ok((
-            input.ok_or_else(|| {
+            options.input = input.ok_or_else(|| {
                 Failure(
                     1,
                     "Argument input was missing: Argument 'input' is required".into(),
                 )
-            })?,
-            output,
-        ))
+            })?;
+            Ok(options)
+        }
     }
-    pub fn worker(args: &[String]) -> ExitCode {
-        let result = arguments(args).and_then(|(i, o)| {
-            crate::read_runtime::with_feature_index_jvm(|env| doWork(env, i, o))
-        });
-        match result {
-            Ok(name) => {
-                println!("Tool returned:\n{name}");
-                ExitCode::SUCCESS
+
+    fn write(env: &mut JNIEnv, field: &str, method: &str, value: &str) -> HtsResult<()> {
+        let stream = env
+            .get_static_field("java/lang/System", field, "Ljava/io/PrintStream;")?
+            .l()?;
+        let value = env.new_string(value)?;
+        env.call_method(stream, method, "(Ljava/lang/String;)V", &[(&value).into()])?;
+        Ok(())
+    }
+
+    fn instanceMain(env: &mut JNIEnv, args: &[std::ffi::OsString]) -> HtsResult<()> {
+        let raw = program::platformArguments(env, args)?;
+        let config = crate::config_factory::initializeConfigurationsFromCommandLineArgs(env, &raw)?;
+        crate::logging_utils::initialize(env)?;
+        let options = match program::parseDecodedArgs(env, FIELDS, raw) {
+            Ok(program::ParsedArguments::Help) => {
+                let usage = program::getUsage(env, TOOL, SUMMARY, &config, FIELDS, None)?;
+                write(env, "err", "print", &usage)?;
+                return write(env, "out", "println", "Tool returned:\n0");
             }
-            Err(Failure(code, message)) => {
-                if code <= 2 {
-                    eprintln!("A USER ERROR has occurred: {message}")
-                } else {
-                    eprintln!("{message}")
+            Ok(program::ParsedArguments::Version) => {
+                write(env, "err", "println", "Version:4.7.0.0")?;
+                return write(env, "out", "println", "Tool returned:\n0");
+            }
+            Ok(program::ParsedArguments::Values(values)) => Options::parse(env, &config, values),
+            Err(error) => Err(error),
+        };
+        let options = match options {
+            Err(error @ Failure(1, _)) => {
+                let usage = program::getUsage(env, TOOL, SUMMARY, &config, FIELDS, None)?;
+                write(env, "err", "println", &usage)?;
+                return Err(error);
+            }
+            other => other?,
+        };
+        let start = program::now(env)?;
+        let level = options.level.as_deref().unwrap_or("");
+        crate::logging_utils::setLoggingLevel(env, level)?;
+        program::instanceMainPostParseArgs(
+            env,
+            OWNER,
+            options.tmp.as_deref(),
+            options.jdk_deflater,
+            options.jdk_inflater,
+        )?;
+        crate::bucket_utils::setGlobalNIODefaultOptions(
+            env,
+            options.retries,
+            options.payer.as_deref(),
+        )?;
+        if !options.quiet {
+            if let Err(error) = program::printStartupMessage(
+                env,
+                OWNER,
+                &start,
+                options.retries,
+                options.payer.as_deref(),
+                level,
+                &config,
+            ) {
+                if crate::reference_types::exception_if(env, "java/lang/Exception")?.is_none() {
+                    return Err(error);
                 }
+            }
+        }
+        let result = (|| {
+            program::toolInfo(env, OWNER, "Initializing engine")?;
+            program::toolInfo(env, OWNER, "Done initializing engine")?;
+            let name = doWork(env, &options.input, options.output.as_deref())?;
+            program::toolInfo(env, OWNER, &format!("Successfully wrote index to {name}"))?;
+            Ok(name)
+        })()
+        .map_err(|error| program::commandLineException(env, error));
+        let shutdown = program::toolInfo(env, OWNER, "Shutting down engine");
+        let completion = if options.quiet {
+            Ok(())
+        } else {
+            program::printCompletion(env, OWNER, &start)
+        };
+        let name = result?;
+        shutdown?;
+        completion?;
+        write(env, "out", "println", &format!("Tool returned:\n{name}"))
+    }
+
+    pub fn worker_os(args: &[std::ffi::OsString]) -> ExitCode {
+        let run = crate::read_runtime::with_feature_index_jvm(|env| {
+            let thread = env
+                .call_static_method(
+                    "java/lang/Thread",
+                    "currentThread",
+                    "()Ljava/lang/Thread;",
+                    &[],
+                )?
+                .l()?;
+            let loader = env
+                .call_static_method(
+                    "java/lang/ClassLoader",
+                    "getSystemClassLoader",
+                    "()Ljava/lang/ClassLoader;",
+                    &[],
+                )?
+                .l()?;
+            env.call_method(
+                thread,
+                "setContextClassLoader",
+                "(Ljava/lang/ClassLoader;)V",
+                &[(&loader).into()],
+            )?;
+            match instanceMain(env, args).map_err(|e| program::commandLineException(env, e)) {
+                Ok(()) => Ok(ExitCode::SUCCESS),
+                Err(Failure(code, reason)) => {
+                    let msg = if matches!(code, 1 | 2) {
+                        program::printDecoratedUserException(&reason)
+                    } else {
+                        reason
+                    };
+                    program::printErrorLine(env, &msg)?;
+                    Ok(ExitCode::from(code))
+                }
+            }
+        });
+        match run {
+            Ok(code) => code,
+            Err(Failure(code, message)) => {
+                eprintln!("{message}");
                 ExitCode::from(code)
             }
         }
     }
 }
 #[cfg(feature = "htsjdk-jni")]
-pub use native::worker;
+pub use native::worker_os;
+
+#[cfg(feature = "htsjdk-jni")]
+pub fn worker(args: &[String]) -> ExitCode {
+    worker_os(
+        &args
+            .iter()
+            .map(std::ffi::OsString::from)
+            .collect::<Vec<_>>(),
+    )
+}

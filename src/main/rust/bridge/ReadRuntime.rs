@@ -3,7 +3,7 @@ use crate::reference_jvm::pinned_jvm;
 use crate::reference_types::{pending, Failure, HtsResult};
 use jni::JNIEnv;
 use std::{env, path::PathBuf};
-pub(crate) fn with_jvm<T>(use_env: impl FnOnce(&mut JNIEnv) -> HtsResult<T>) -> HtsResult<T> {
+fn classpath(lock: &str) -> HtsResult<String> {
     if env::var_os("RUGATK_IO").is_some_and(|m| m != "htsjdk") {
         return Err("RUGATK_IO must be htsjdk for the production backend".into());
     }
@@ -20,7 +20,11 @@ pub(crate) fn with_jvm<T>(use_env: impl FnOnce(&mut JNIEnv) -> HtsResult<T>) -> 
             file
         }
     };
-    let classpath = pinned_jvm::verified_classpath(&dir, crate::reference_jvm::RELEASE_LOCK)?;
+    Ok(pinned_jvm::verified_classpath(&dir, lock)?)
+}
+
+pub(crate) fn with_jvm<T>(use_env: impl FnOnce(&mut JNIEnv) -> HtsResult<T>) -> HtsResult<T> {
+    let classpath = classpath(crate::reference_jvm::RELEASE_LOCK)?;
     // HotSpot permits one VM per process. Public library callers may run several tools in succession.
     static VM: std::sync::Mutex<Option<std::sync::Arc<jni::JavaVM>>> = std::sync::Mutex::new(None);
     let jvm = {
@@ -32,7 +36,34 @@ pub(crate) fn with_jvm<T>(use_env: impl FnOnce(&mut JNIEnv) -> HtsResult<T>) -> 
         }
         slot.as_ref().expect("VM initialized").clone()
     };
-    crate::reference_jvm::in_verified_jvm(&jvm, &classpath, |env| {
+    with_env(&jvm, &classpath, use_env)
+}
+
+/// Only the dedicated gatk-feature-index process uses this VM. Destroying it
+/// runs JDK shutdown hooks, including GKL's deleteOnExit for the extracted .so.
+pub(crate) fn with_feature_index_jvm(
+    use_env: impl FnOnce(&mut JNIEnv) -> HtsResult<String>,
+) -> HtsResult<String> {
+    let classpath = classpath(concat!(
+        include_str!("reference-release.sha256"),
+        include_str!("read-release.sha256"),
+        include_str!("feature-release.sha256")
+    ))?;
+    let vm = crate::reference_jvm::create_jvm(&classpath)?;
+    let result = with_env(&vm, &classpath, use_env);
+    // The worker owns this VM. The callback returns owned Rust data, all JNI
+    // guards are dropped, and the worker has no other attached Rust threads.
+    let shutdown = unsafe { vm.destroy() }.map_err(|e| Failure(3, e.to_string()));
+    let name = result?;
+    shutdown?;
+    Ok(name)
+}
+fn with_env<T>(
+    jvm: &jni::JavaVM,
+    classpath: &str,
+    use_env: impl FnOnce(&mut JNIEnv) -> HtsResult<T>,
+) -> HtsResult<T> {
+    crate::reference_jvm::in_verified_jvm(jvm, classpath, |env| {
         Ok(use_env(env).map_err(|e| pending(env, e)))
     })
     .map_err(|e| Failure(1, e))?

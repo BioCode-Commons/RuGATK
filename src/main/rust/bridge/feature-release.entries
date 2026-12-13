@@ -1,0 +1,16 @@
+htsjdk/tribble/SimpleFeature.class
+htsjdk/tribble/example/ExampleBinaryCodec.class
+htsjdk/tribble/gff/Gff3BaseData.class
+htsjdk/tribble/gff/Gff3Codec$1.class
+htsjdk/tribble/gff/Gff3Codec$DecodeDepth.class
+htsjdk/tribble/gff/Gff3Codec$Gff3Directive$1.class
+htsjdk/tribble/gff/Gff3Codec$Gff3Directive$2.class
+htsjdk/tribble/gff/Gff3Codec$Gff3Directive$3.class
+htsjdk/tribble/gff/Gff3Codec$Gff3Directive$4.class
+htsjdk/tribble/gff/Gff3Codec$Gff3Directive.class
+htsjdk/tribble/gff/Gff3Codec.class
+htsjdk/tribble/gff/Gff3Feature.class
+htsjdk/tribble/gff/Gff3FeatureImpl$Gff3Graph.class
+htsjdk/tribble/gff/Gff3FeatureImpl.class
+htsjdk/tribble/gff/Gff3Writer.class
+htsjdk/tribble/gff/SequenceRegion.class

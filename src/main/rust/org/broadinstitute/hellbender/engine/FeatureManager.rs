@@ -1,0 +1,176 @@
+//! Release-default FeatureManager.getCodecForFile(Path), with the discovery set
+//! fixed to GATK 4.7.0.0. All candidates are considered before one is selected.
+#![allow(non_snake_case)]
+use crate::reference_types::{text, Failure, HtsResult};
+use jni::{objects::JObject, JNIEnv};
+const HTSJDK_CODECS: &[&str] = &[
+    "htsjdk/variant/bcf2/BCF2Codec",
+    "htsjdk/variant/vcf/VCF3Codec",
+    "htsjdk/variant/vcf/VCFCodec",
+    "htsjdk/tribble/IntervalList/IntervalListCodec",
+    "htsjdk/tribble/bed/BEDCodec",
+    "htsjdk/tribble/example/ExampleBinaryCodec",
+    "htsjdk/tribble/gff/Gff3Codec",
+];
+
+pub(crate) enum GatkCodec {
+    Gtf(bool),
+    RefSeq,
+    Bci,
+    Baf,
+    ReadDepth,
+    SiteDepth,
+    SplitRead,
+    PairedEnd,
+    Pileup,
+    Count,
+    Table,
+    Annotated(crate::xsv_codec::Config),
+    Xsv(crate::xsv_codec::Config),
+}
+pub(crate) enum Codec<'j> {
+    Hts(JObject<'j>),
+    Gatk(GatkCodec),
+}
+fn getCandidateCodecsForFile<'j>(
+    env: &mut JNIEnv<'j>,
+    uri: &str,
+) -> HtsResult<Vec<(&'static str, JObject<'j>)>> {
+    let uri = env.new_string(uri)?;
+    let mut candidates = Vec::new();
+    for &name in HTSJDK_CODECS {
+        let object = env.new_object(name, "()V", &[])?;
+        if env
+            .call_method(
+                &object,
+                "canDecode",
+                "(Ljava/lang/String;)Z",
+                &[(&uri).into()],
+            )?
+            .z()?
+        {
+            candidates.push((name, object))
+        }
+    }
+    Ok(candidates)
+}
+fn gatkCandidate(
+    env: &mut JNIEnv,
+    path: &JObject,
+    uri: &str,
+) -> HtsResult<Option<(&'static str, GatkCodec)>> {
+    let lower = uri.to_ascii_lowercase();
+    if lower.ends_with(".gtf") {
+        if !crate::xsv_codec::validateInputFileCanBeRead(env, path)? {
+            return Ok(None);
+        }
+        let is_gencode = crate::gtf_codec::canDecodeGencode(env, path)?;
+        let name = if is_gencode {
+            "gtf.GencodeGtfCodec"
+        } else {
+            "gtf.EnsemblGtfCodec"
+        };
+        return Ok(Some((name, GatkCodec::Gtf(is_gencode))));
+    }
+    if uri.ends_with(".refseq") {
+        return Ok(Some(("refseq.RefSeqCodec", GatkCodec::RefSeq)));
+    }
+    let ext = env.new_string(&lower)?;
+    let compressed = env
+        .call_static_method(
+            "htsjdk/samtools/util/IOUtil",
+            "hasBlockCompressedExtension",
+            "(Ljava/lang/String;)Z",
+            &[(&ext).into()],
+        )?
+        .z()?;
+    let stem = if compressed {
+        lower.rsplit_once('.').map_or(lower.as_str(), |(v, _)| v)
+    } else {
+        &lower
+    };
+    for (suffix, name, codec) in [
+        (".sr.txt", "SplitReadEvidenceCodec", GatkCodec::SplitRead),
+        (".rd.txt", "DepthEvidenceCodec", GatkCodec::ReadDepth),
+        (
+            ".pe.txt",
+            "DiscordantPairEvidenceCodec",
+            GatkCodec::PairedEnd,
+        ),
+        (".sd.txt", "SiteDepthCodec", GatkCodec::SiteDepth),
+        (".baf.txt", "BafEvidenceCodec", GatkCodec::Baf),
+        (".pileup", "sampileup.SAMPileupCodec", GatkCodec::Pileup),
+        (".mpileup", "sampileup.SAMPileupCodec", GatkCodec::Pileup),
+    ] {
+        if stem.ends_with(suffix) {
+            return Ok(Some((name, codec)));
+        }
+    }
+    for (suffix, name) in [
+        (".sr.bci", "SplitReadEvidenceBCICodec"),
+        (".rd.bci", "DepthEvidenceBCICodec"),
+        (".pe.bci", "DiscordantPairEvidenceBCICodec"),
+        (".sd.bci", "SiteDepthBCICodec"),
+        (".baf.bci", "BafEvidenceBCICodec"),
+    ] {
+        if lower.ends_with(suffix) {
+            return Ok(Some((name, GatkCodec::Bci)));
+        }
+    }
+    if lower.ends_with(".table") {
+        return Ok(Some(("table.TableCodec", GatkCodec::Table)));
+    }
+    if uri.ends_with(".counts.tsv") || uri.ends_with(".counts.tsv.gz") {
+        return Ok(Some(("copynumber.SimpleCountCodec", GatkCodec::Count)));
+    }
+    if [".seg", ".maf", ".maf.annotated"]
+        .iter()
+        .any(|s| uri.ends_with(s))
+        && crate::xsv_codec::validateInputFileCanBeRead(env, path)?
+    {
+        return Ok(Some((
+            "AnnotatedIntervalCodec",
+            GatkCodec::Annotated(crate::annotated_codec::config(env, path)?),
+        )));
+    }
+    if uri.ends_with(".config") {
+        if let Some(cfg) = crate::xsv_codec::canDecodeFileChecks(env, path, uri)? {
+            return Ok(Some((
+                "xsvLocatableTable.XsvLocatableTableCodec",
+                GatkCodec::Xsv(cfg),
+            )));
+        }
+    }
+    Ok(None)
+}
+pub(crate) fn getCodecForFile<'j>(env: &mut JNIEnv<'j>, path: &JObject) -> HtsResult<Codec<'j>> {
+    let absolute = env
+        .call_method(path, "toAbsolutePath", "()Ljava/nio/file/Path;", &[])?
+        .l()?;
+    let uri = env
+        .call_method(&absolute, "toUri", "()Ljava/net/URI;", &[])?
+        .l()?;
+    let uri = text(env, &uri, "toString")?;
+    let mut candidates = getCandidateCodecsForFile(env, &uri)?;
+    let own = gatkCandidate(env, path, &uri)?;
+    if candidates.is_empty() {
+        return match own {
+            Some((_, codec)) => Ok(Codec::Gatk(codec)),
+            None => Err(Failure(
+                2,
+                format!("Cannot read {uri} because no suitable codecs found"),
+            )),
+        };
+    }
+    if candidates.len() == 1 && own.is_none() {
+        return Ok(Codec::Hts(candidates.pop().unwrap().1));
+    }
+    let mut names = candidates
+        .iter()
+        .map(|(c, _)| c.replace('/', "."))
+        .collect::<Vec<_>>();
+    if let Some((name, _)) = own {
+        names.push(format!("org.broadinstitute.hellbender.utils.codecs.{name}"))
+    }
+    Err(Failure(3,format!("org.broadinstitute.hellbender.exceptions.GATKException: Multiple codecs found able to decode file {uri}. This indicates a misconfiguration on the part of the codec authors. Matching codecs are: {} ",names.join(" "))))
+}

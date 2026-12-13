@@ -1,0 +1,185 @@
+//! AbstractGtfCodec.decode(LineIterator). HTSJDK AbstractFeatureCodec.decodeLoc
+//! delegates to this multi-line gene decoder. Physical positions refer to the
+//! first line in each group, even when a record spans hundreds of source lines.
+#![allow(non_snake_case)]
+use crate::index_lines::Lines;
+use crate::{
+    reference_types::{Failure, HtsResult},
+    simple_interval::SimpleInterval,
+};
+use jni::JNIEnv;
+#[path = "GencodeGtfFeature.rs"]
+mod feature;
+#[path = "GencodeGtfCodec.rs"]
+mod gencode;
+use feature::{malformed, GencodeGtfFeature};
+pub(crate) use gencode::canDecode as canDecodeGencode;
+pub(crate) struct AbstractGtfCodec {
+    version: Option<i32>,
+    line_number: usize,
+}
+impl AbstractGtfCodec {
+    pub fn readHeader(env: &mut JNIEnv, lines: &mut Lines, is_gencode: bool) -> HtsResult<Self> {
+        let mut header = Vec::new();
+        while lines.peek().is_some_and(|s| s.starts_with("##")) {
+            header.push(lines.take(env)?.unwrap());
+        }
+        let version = if is_gencode {
+            gencode::validateHeader(&header)
+        } else {
+            None
+        };
+        if let Some(v) = version {
+            if v < 19 {
+                return Err(malformed(format!(
+                    "GENCODE GTF Header line 1 has an out-of-date (< v19 version number ({v}): {}",
+                    header[0]
+                )));
+            }
+        } else {
+            while lines
+                .peek()
+                .is_some_and(|s| s.starts_with("##") || s.starts_with("#!"))
+            {
+                header.push(lines.take(env)?.unwrap());
+            }
+        }
+        Ok(Self {
+            version,
+            line_number: header.len() + 1,
+        })
+    }
+    pub fn decode(
+        &mut self,
+        env: &mut JNIEnv,
+        lines: &mut Lines,
+    ) -> HtsResult<Option<SimpleInterval>> {
+        let mut gene = None;
+        let mut diagnostic = None;
+        let mut transcript = false;
+        let mut exons = Vec::new();
+        let mut leaves = Vec::new();
+        let mut flush = false;
+        let mut finished = false;
+        while let Some(line) = lines.peek() {
+            if line.starts_with("##") || (self.version.is_none() && line.starts_with("#!")) {
+                lines.take(env)?;
+                return Ok(None);
+            }
+            let record = GencodeGtfFeature::create(env, line, self.line_number)?;
+            match record.kind.as_str() {
+                "gene" if gene.is_some() => {
+                    aggregateRecordsIntoGeneFeature(
+                        true,
+                        transcript,
+                        &mut exons,
+                        &mut leaves,
+                        &mut diagnostic,
+                    )?;
+                    finished = true;
+                    break;
+                }
+                "transcript" if transcript => {
+                    remember(&mut diagnostic, &record);
+                    aggregateRecordsIntoGeneFeature(
+                        gene.is_some(),
+                        true,
+                        &mut exons,
+                        &mut leaves,
+                        &mut diagnostic,
+                    )?;
+                    flush = true;
+                }
+                kind => {
+                    match kind {
+                        "gene" => {
+                            if !record.valid_gene(self.version) {
+                                diagnostic = Some(Vec::new());
+                                remember(&mut diagnostic, &record);
+                            }
+                            gene = Some(record)
+                        }
+                        "transcript" => {
+                            remember(&mut diagnostic, &record);
+                            transcript = true
+                        }
+                        "exon" => exons.push(record),
+                        _ => leaves.push(record),
+                    }
+                    flush = false;
+                }
+            }
+            self.line_number += 1;
+            lines.take(env)?;
+        }
+        if gene.is_some() && (flush || !exons.is_empty() || !leaves.is_empty()) {
+            aggregateRecordsIntoGeneFeature(
+                true,
+                transcript,
+                &mut exons,
+                &mut leaves,
+                &mut diagnostic,
+            )?;
+            finished = true;
+        }
+        if !exons.is_empty() || !leaves.is_empty() {
+            return Err(Failure(3,format!("org.broadinstitute.hellbender.exceptions.GATKException$ShouldNeverReachHereException: Aggregated data left over after parsing complete: Exons: {} ; LeafFeatures: {}",exons.len(),leaves.len())));
+        }
+        let gene = gene
+            .filter(|_| finished)
+            .ok_or_else(|| malformed("Decoded feature is not valid: null"))?;
+        if let Some(mut lines) = diagnostic {
+            lines.sort_by_key(|(n, _)| *n);
+            let records = lines
+                .into_iter()
+                .map(|(_, s)| s)
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Err(malformed(format!(
+                "Decoded feature is not valid: {records}"
+            )));
+        }
+        Ok(Some(gene.pos))
+    }
+}
+fn remember(log: &mut Option<Vec<(usize, String)>>, record: &GencodeGtfFeature) {
+    if let Some(rows) = log {
+        rows.push((record.order, record.serializeToStringHelper()))
+    }
+}
+fn aggregateRecordsIntoGeneFeature(
+    gene: bool,
+    transcript: bool,
+    exons: &mut Vec<GencodeGtfFeature>,
+    leaves: &mut Vec<GencodeGtfFeature>,
+    diagnostic: &mut Option<Vec<(usize, String)>>,
+) -> HtsResult<()> {
+    for exon in exons.drain(..) {
+        remember(diagnostic, &exon);
+        let mut attached = std::collections::HashSet::new();
+        let mut error = None;
+        leaves.retain(|leaf|{
+            if !exon.pos.contains(Some(&leaf.pos)){return true}
+            if matches!(leaf.kind.as_str(),"cds"|"start_codon"|"stop_codon") && !attached.insert(leaf.kind.as_str().to_owned()) {
+                error=Some("java.lang.IllegalArgumentException: Attempting to set cds, but it already contains a value!".to_owned());
+            }
+            if !transcript && matches!(leaf.kind.as_str(),"utr"|"selenocysteine") && error.is_none(){
+                let (method,ty)=if leaf.kind=="utr"{("addUtr","GencodeGtfUTRFeature")}else{("addSelenocysteine","GencodeGtfSelenocysteineFeature")};
+                error=Some(format!("java.lang.NullPointerException: Cannot invoke \"org.broadinstitute.hellbender.utils.codecs.gtf.GencodeGtfTranscriptFeature.{method}(org.broadinstitute.hellbender.utils.codecs.gtf.{ty})\" because \"transcript\" is null"));
+            }
+            remember(diagnostic,leaf);
+            false
+        });
+        if let Some(e) = error {
+            return Err(Failure(3, e));
+        }
+        if !transcript {
+            return Err(Failure(3,"java.lang.NullPointerException: Cannot invoke \"org.broadinstitute.hellbender.utils.codecs.gtf.GencodeGtfTranscriptFeature.addExon(org.broadinstitute.hellbender.utils.codecs.gtf.GencodeGtfExonFeature)\" because \"transcript\" is null".into()));
+        }
+    }
+    if !gene {
+        return Err(Failure(3,"java.lang.NullPointerException: Cannot invoke \"org.broadinstitute.hellbender.utils.codecs.gtf.GencodeGtfGeneFeature.addTranscript(org.broadinstitute.hellbender.utils.codecs.gtf.GencodeGtfTranscriptFeature)\" because \"gene\" is null".into()));
+    }
+    leaves.clear();
+    Ok(())
+}

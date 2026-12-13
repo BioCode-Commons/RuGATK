@@ -47,3 +47,8 @@ required-features = ["htsjdk-jni"]
 name = "gatk-read-input"
 path = "src/main/rust/bridge/ReadInput.rs"
 required-features = ["htsjdk-jni"]
+
+[[bin]]
+name="gatk-feature-index"
+path="src/main/rust/bridge/FeatureIndex.rs"
+required-features=["htsjdk-jni"]

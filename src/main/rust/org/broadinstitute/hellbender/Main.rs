@@ -29,6 +29,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let result = match tool.as_str() {
+        "IndexFeatureFile" => return gatk_rs::index_feature_file::run_cli(args),
         "CompareIntervalLists" => return gatk_rs::compare_interval_lists::run_cli(args),
         "FastaReferenceMaker" => return gatk_rs::fasta_reference_maker::run_cli(args),
         "FastaAlternateReferenceMaker" => {
@@ -42,7 +43,7 @@ fn main() -> ExitCode {
         "CountVariants" => return count_variants::run_cli(args),
         "VariantsToTable" => return variants_to_table::run_cli(args),
         "--list" | "--help" | "-h" if args.is_empty() => {
-            println!("CompareIntervalLists\nCountBases\nCountBasesInReference\nCountFalsePositives\nCountReads\nCountVariants\nFastaAlternateReferenceMaker\nFastaReferenceMaker\nFlagStat\nGetSampleName\nVariantsToTable");
+            println!("CompareIntervalLists\nCountBases\nCountBasesInReference\nCountFalsePositives\nCountReads\nCountVariants\nFastaAlternateReferenceMaker\nFastaReferenceMaker\nFlagStat\nGetSampleName\nIndexFeatureFile\nVariantsToTable");
             Ok(())
         }
         _ => Err(format!("unknown native tool or option: {tool}")),

@@ -203,3 +203,66 @@ mod table_writer;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/utils/SequenceDictionaryUtils.rs"]
 mod sequence_dictionary_utils;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/FeatureManager.rs"]
+mod feature_manager;
+#[path = "org/broadinstitute/hellbender/tools/IndexFeatureFile.rs"]
+pub mod index_feature_file;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/codecs/gtf/AbstractGtfCodec.rs"]
+mod gtf_codec;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "bridge/feature_index_lines.rs"]
+mod index_lines;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/codecs/refseq/RefSeqCodec.rs"]
+mod refseq_codec;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/codecs/xsvLocatableTable/XsvLocatableTableCodec.rs"]
+mod xsv_codec;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/codecs/AbstractBCICodec.rs"]
+mod bci_codec;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "bridge/feature_codec.rs"]
+mod feature_codec;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/codecs/BafEvidenceCodec.rs"]
+mod baf_codec;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/codecs/DepthEvidenceCodec.rs"]
+mod rd_codec;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/codecs/SplitReadEvidenceCodec.rs"]
+mod sr_codec;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/codecs/SiteDepthCodec.rs"]
+mod sd_codec;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/codecs/DiscordantPairEvidenceCodec.rs"]
+mod pe_codec;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/codecs/copynumber/SimpleCountCodec.rs"]
+mod count_codec;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/codecs/table/TableCodec.rs"]
+mod table_codec;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/codecs/sampileup/SAMPileupCodec.rs"]
+mod pileup_codec;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/codecs/AnnotatedIntervalCodec.rs"]
+mod annotated_codec;

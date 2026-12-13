@@ -164,3 +164,16 @@ pub(crate) fn createSequenceDictionaryFromFeatureIndex<'a>(
     }
     Ok(dict)
 }
+
+pub(crate) fn isSequenceDictionaryFromIndex(env: &mut JNIEnv, dict: &JObject) -> HtsResult<bool> {
+    let unknown = env
+        .get_static_field(
+            "htsjdk/samtools/SAMSequenceRecord",
+            "UNKNOWN_SEQUENCE_LENGTH",
+            "I",
+        )?
+        .i()?;
+    Ok(crate::reference_types::get_sequences(env, dict)?
+        .iter()
+        .all(|(_, length)| *length == unknown))
+}

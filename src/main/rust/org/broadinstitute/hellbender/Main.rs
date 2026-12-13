@@ -38,10 +38,11 @@ fn main() -> ExitCode {
         "CountReads" | "CountBases" | "FlagStat" | "GetSampleName" => {
             return gatk_rs::run_read_cli(tool, args)
         }
+        "CountFalsePositives" => return gatk_rs::count_false_positives::run_cli(args),
         "CountVariants" => return count_variants::run_cli(args),
         "VariantsToTable" => return variants_to_table::run_cli(args),
         "--list" | "--help" | "-h" if args.is_empty() => {
-            println!("CompareIntervalLists\nCountBases\nCountBasesInReference\nCountReads\nCountVariants\nFastaAlternateReferenceMaker\nFastaReferenceMaker\nFlagStat\nGetSampleName\nVariantsToTable");
+            println!("CompareIntervalLists\nCountBases\nCountBasesInReference\nCountFalsePositives\nCountReads\nCountVariants\nFastaAlternateReferenceMaker\nFastaReferenceMaker\nFlagStat\nGetSampleName\nVariantsToTable");
             Ok(())
         }
         _ => Err(format!("unknown native tool or option: {tool}")),

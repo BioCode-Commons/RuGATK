@@ -9,6 +9,16 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     let result = match mode.as_str() {
+        "CountFalsePositives" => {
+            let lock = [
+                reference_jvm::RELEASE_LOCK,
+                include_str!("opencsv-release.sha256"),
+            ]
+            .concat();
+            reference_jvm::with_dependencies(&lock, |env| {
+                Ok(gatk_rs::count_false_positives::run_worker(env, args))
+            })
+        }
         "CountVariants" => {
             reference_jvm::with_jvm(|env| Ok(gatk_rs::count_variants::run_worker(env, args)))
         }

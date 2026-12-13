@@ -46,9 +46,9 @@ pub(crate) const RELEASE_LOCK: &str = concat!(
     include_str!("read-release.sha256")
 );
 
-fn classpath() -> Result<String, String> {
+fn classpath(lock: &str) -> Result<String, String> {
     if let Some(dir) = env::var_os("RUGATK_REFERENCE_HTSJDK_DIR") {
-        return pinned_jvm::verified_classpath(Path::new(&dir), RELEASE_LOCK);
+        return pinned_jvm::verified_classpath(Path::new(&dir), lock);
     }
     let location = match env::var_os("RUGATK_BRIDGE_JAR") {
         Some(path) => PathBuf::from(path),
@@ -58,13 +58,20 @@ fn classpath() -> Result<String, String> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    pinned_jvm::verified_classpath(dir, RELEASE_LOCK)
+    pinned_jvm::verified_classpath(dir, lock)
 }
 
 pub(crate) fn with_jvm<T>(
     use_env: impl FnOnce(&mut JNIEnv) -> Result<T, String>,
 ) -> Result<T, String> {
-    let classpath = classpath()?;
+    with_dependencies(RELEASE_LOCK, use_env)
+}
+
+pub(crate) fn with_dependencies<T>(
+    lock: &str,
+    use_env: impl FnOnce(&mut JNIEnv) -> Result<T, String>,
+) -> Result<T, String> {
+    let classpath = classpath(lock)?;
     in_verified_jvm(&create_jvm(&classpath)?, &classpath, use_env)
 }
 

@@ -82,22 +82,32 @@ mod selection {
         value: &str,
         dict: &JObject,
     ) -> Result<Vec<GenomeLoc>> {
+        use crate::simple_interval::{IntervalError, SimpleInterval};
+        let malformed = |e: IntervalError| {
+            Failure(2, format!("Badly formed genome unclippedLoc: Failed to parse Genome Location string: {value}: {}", e.message))
+        };
         let mut found = Vec::new();
         if let Some(loc) = contig(env, dict, value)? {
+            SimpleInterval::validatePositions(Some(value), 1, loc.length).map_err(malformed)?;
             found.push(loc);
         }
         if let Some((name, bounds)) = value.rsplit_once(':') {
             if let Some(loc) = contig(env, dict, name)? {
-                let num = |s: &str| s.replace(',', "").parse::<i32>().ok();
-                let range = if let Some(x) = bounds.strip_suffix('+') {
-                    num(x).map(|start| (start, loc.length))
-                } else if let Some((start, stop)) = bounds.rsplit_once('-') {
-                    num(start).zip(num(stop))
+                let num = |s: &str| SimpleInterval::parsePositionThrowOnFailure(Some(s));
+                let range = if let Some(start) = bounds.strip_suffix('+') {
+                    num(start).map(|start| (start, loc.length))
+                } else if let Some((start, end)) = bounds.rsplit_once('-') {
+                    num(start).and_then(|start| num(end).map(|end| (start, end)))
                 } else {
                     num(bounds).map(|n| (n, n))
                 };
-                if let Some((start, stop)) = range.filter(|(a, b)| *a > 0 && b >= a) {
-                    found.push(GenomeLoc { start, stop, ..loc });
+                match range.and_then(|(start, stop)| {
+                    SimpleInterval::validatePositions(Some(name), start, stop)?;
+                    Ok(GenomeLoc { start, stop, ..loc })
+                }) {
+                    Ok(interval) => found.push(interval),
+                    Err(error) if found.is_empty() => return Err(malformed(error)),
+                    Err(_) => {}
                 }
             }
         }
@@ -139,7 +149,7 @@ mod selection {
                         .ok_or_else(|| Failure(2, format!("Unknown contig: {name}")))?;
                     let start = env.call_method(&f, "getStart", "()I", &[])?.i()?;
                     let stop = env.call_method(&f, "getEnd", "()I", &[])?.i()?;
-                    if start < 1 || stop < start || stop > base.length {
+                    if start < 1 || stop < start || (base.length != 0 && stop > base.length) {
                         return Err(Failure(2, "Feature is outside its reference contig".into()));
                     }
                     Ok(GenomeLoc {
@@ -360,12 +370,172 @@ mod selection {
             .transpose()
     }
 
-    fn getIntervalsWithFlanks(locs: Vec<GenomeLoc>, padding: i32) -> Result<Vec<GenomeLoc>> {
-        let padded = locs
+    // When padding clips a location completely, GATK passes a null GenomeLoc to
+    // Collections.sort and then mergeIntervalLocations. Run the same JDK sort with
+    // Comparable proxies for the remaining GenomeLoc values. A bound Integer.compare
+    // on sorted genomic ranks implements compareTo. UNMAPPED sorts above even null;
+    // every other GenomeLoc tries to access the null argument's contigIndex.
+    fn nullable_padded_intervals(
+        env: &mut JNIEnv,
+        locations: &[Option<GenomeLoc>],
+    ) -> Result<Vec<GenomeLoc>> {
+        use jni::objects::JObject;
+        const HANDLE: &str = "java/lang/invoke/MethodHandles";
+        const MAP: &str = "java/util/IdentityHashMap";
+        const COMPARE_NULL: &str = "java.lang.NullPointerException: Cannot read field \"contigIndex\" because \"that\" is null";
+        fn method_type<'a>(env: &mut JNIEnv<'a>, descriptor: &str) -> Result<JObject<'a>> {
+            let desc = env.new_string(descriptor)?;
+            Ok(env
+                .call_static_method(
+                    "java/lang/invoke/MethodType",
+                    "fromMethodDescriptorString",
+                    "(Ljava/lang/String;Ljava/lang/ClassLoader;)Ljava/lang/invoke/MethodType;",
+                    &[(&desc).into(), (&JObject::null()).into()],
+                )?
+                .l()?)
+        }
+        let public = env
+            .call_static_method(
+                HANDLE,
+                "publicLookup",
+                "()Ljava/lang/invoke/MethodHandles$Lookup;",
+                &[],
+            )?
+            .l()?;
+        let integer = env.find_class("java/lang/Integer")?;
+        let name = env.new_string("compare")?;
+        let signature = method_type(env, "(II)I")?;
+        let compare = env.call_method(&public,"findStatic",
+            "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+            &[(&integer).into(), (&name).into(), (&signature).into()])?.l()?;
+        let mut ranks: Vec<_> = locations.iter().flatten().copied().collect();
+        ranks.sort_unstable();
+        ranks.dedup();
+        let instances =
+            env.new_object_array(ranks.len() as i32, "java/lang/Comparable", JObject::null())?;
+        let comparable = env.find_class("java/lang/Comparable")?;
+        let map_class = env.find_class(MAP)?;
+        let get = env.new_string("get")?;
+        let signature = method_type(env, "(Ljava/lang/Object;)Ljava/lang/Object;")?;
+        let get = env.call_method(&public, "findVirtual", "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;", &[(&map_class).into(), (&get).into(), (&signature).into()])?.l()?;
+        let signature = method_type(env, "(Ljava/lang/Object;)I")?;
+        let regular = env.new_object(MAP, "()V", &[])?;
+        let unmapped = env.new_object(MAP, "()V", &[])?;
+        let minus_one = env
+            .call_static_method(
+                &integer,
+                "valueOf",
+                "(I)Ljava/lang/Integer;",
+                &[(-1).into()],
+            )?
+            .l()?;
+        // obj->int will reject the marker only on a mapped GenomeLoc compared with null.
+        let marker = env.new_string("null GenomeLoc")?;
+        for (map, null_value) in [(&regular, marker.as_ref()), (&unmapped, &minus_one)] {
+            env.call_method(
+                map,
+                "put",
+                "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                &[(&JObject::null()).into(), null_value.into()],
+            )?;
+        }
+        let mut filters = Vec::new();
+        for map in [&regular, &unmapped] {
+            let bound = env
+                .call_method(
+                    &get,
+                    "bindTo",
+                    "(Ljava/lang/Object;)Ljava/lang/invoke/MethodHandle;",
+                    &[map.into()],
+                )?
+                .l()?;
+            let lookup = env
+                .call_method(
+                    bound,
+                    "asType",
+                    "(Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                    &[(&signature).into()],
+                )?
+                .l()?;
+            filters.push(env.new_object_array(1, "java/lang/invoke/MethodHandle", lookup)?);
+        }
+        for (i, region) in ranks.iter().enumerate() {
+            env.with_local_frame(16, |env| -> Result<()> {
+                let rank = env.call_static_method(&integer,"valueOf","(I)Ljava/lang/Integer;", &[(i as i32).into()])?.l()?;
+                let args = env.new_object_array(1,"java/lang/Object",&rank)?;
+                let bound = env.call_static_method(HANDLE,"insertArguments","(Ljava/lang/invoke/MethodHandle;I[Ljava/lang/Object;)Ljava/lang/invoke/MethodHandle;", &[(&compare).into(),0.into(),(&args).into()])?.l()?;
+                let lookup = &filters[usize::from(*region == GenomeLoc::UNMAPPED)];
+                let target = env.call_static_method(HANDLE,"filterArguments","(Ljava/lang/invoke/MethodHandle;I[Ljava/lang/invoke/MethodHandle;)Ljava/lang/invoke/MethodHandle;", &[(&bound).into(),0.into(),lookup.into()])?.l()?;
+                let proxy = env.call_static_method("java/lang/invoke/MethodHandleProxies","asInterfaceInstance","(Ljava/lang/Class;Ljava/lang/invoke/MethodHandle;)Ljava/lang/Object;", &[(&comparable).into(),(&target).into()])?.l()?;
+                for map in [&regular,&unmapped] {
+                    env.call_method(map,"put","(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", &[(&proxy).into(),(&rank).into()])?;
+                }
+                env.set_object_array_element(&instances,i as i32,proxy)?;
+                Ok(())
+            })?;
+        }
+        let list = env.new_object(
+            "java/util/ArrayList",
+            "(I)V",
+            &[(locations.len() as i32).into()],
+        )?;
+        for loc in locations {
+            let proxy = match loc {
+                Some(value) => env.get_object_array_element(
+                    &instances,
+                    ranks.binary_search(value).expect("known interval") as i32,
+                )?,
+                None => JObject::null(),
+            };
+            env.call_method(&list, "add", "(Ljava/lang/Object;)Z", &[(&proxy).into()])?;
+            env.delete_local_ref(proxy)?;
+        }
+        if let Err(e) = env.call_static_method(
+            "java/util/Collections",
+            "sort",
+            "(Ljava/util/List;)V",
+            &[(&list).into()],
+        ) {
+            if !env.exception_check()? {
+                return Err(e.into());
+            }
+            let ex = env.exception_occurred()?;
+            env.exception_clear()?;
+            let message = if env.is_instance_of(&ex, "java/lang/ClassCastException")? {
+                COMPARE_NULL.to_owned()
+            } else {
+                text(env, &ex, "toString")?
+            };
+            return Err(Failure(3, message));
+        }
+        // In a list of at least two, a null also fails the first merge that touches it.
+        let first = env
+            .call_method(&list, "get", "(I)Ljava/lang/Object;", &[0.into()])?
+            .l()?;
+        let message = if first.is_null() {
+            "java.lang.NullPointerException: Cannot invoke \"org.broadinstitute.hellbender.utils.GenomeLoc.overlapsP(org.broadinstitute.hellbender.utils.GenomeLoc)\" because \"prev\" is null"
+        } else {
+            COMPARE_NULL
+        };
+        Err(Failure(3, message.into()))
+    }
+
+    fn getIntervalsWithFlanks(
+        env: &mut JNIEnv,
+        locs: Vec<GenomeLoc>,
+        padding: i32,
+    ) -> Result<Vec<GenomeLoc>> {
+        let padded: Vec<_> = locs
             .into_iter()
             .map(|l| createPaddedGenomeLoc(l, padding))
-            .collect::<Result<Vec<_>>>()?;
-        Ok(sortAndMergeIntervals(padded, true))
+            .collect();
+        if padded.len() > 1 && padded.iter().any(Option::is_none) {
+            return nullable_padded_intervals(env, &padded);
+        }
+        Ok(sortAndMergeIntervals(
+            padded.into_iter().flatten().collect(),
+            true,
+        ))
     }
     pub(crate) fn loadIntervals(
         env: &mut JNIEnv,
@@ -380,7 +550,7 @@ mod selection {
             let mut locs =
                 env.with_local_frame(24, |env| parseIntervalArguments(env, dict, value))?;
             if padding > 0 {
-                locs = getIntervalsWithFlanks(locs, padding)?;
+                locs = getIntervalsWithFlanks(env, locs, padding)?;
             }
             all = mergeListsBySetOperator(locs, all, intersection)?;
         }

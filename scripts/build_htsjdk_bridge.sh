@@ -9,10 +9,12 @@ stage=$(mktemp -d "$(dirname "$output")/.htsjdk-build.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 python3 "$root/scripts/extract_commons_math.py" "$jar_file" "$stage"
 python3 "$root/scripts/extract_reference_htsjdk.py" "$jar_file" "$stage"
+python3 "$root/scripts/extract_opencsv.py" "$jar_file" "$stage"
 python3 "$root/scripts/extract_read_dependencies.py" "$jar_file" "$stage"
 # Preserve the historical output filename for callers that use it to locate the JARs.
 cp "$stage/rugatk-reference-htsjdk.jar" "$stage/bridge.jar"
 mv "$stage/rugatk-reference-htsjdk.jar" "$(dirname "$output")/"
 mv "$stage/rugatk-gatk-4.7.0.0-commons-math3-3.5.jar" "$(dirname "$output")/"
+mv "$stage/rugatk-opencsv.jar" "$(dirname "$output")/"
 mv "$stage/rugatk-read-dependencies.jar" "$(dirname "$output")/"
 mv "$stage/bridge.jar" "$output"

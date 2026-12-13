@@ -104,37 +104,13 @@ fn parse_options(args: &[String], user_filters: bool) -> Result<Options<'_>, Str
 }
 
 fn validate_dictionary(reference: &Dictionary, reads: &Header, cram: bool) -> HtsResult<()> {
-    let index: std::collections::HashMap<_, _> =
-        reference.iter().map(|(n, len)| (n, len)).collect();
-    let mut common = 0;
-    let mut missing = Vec::new();
-    let mut unequal = None;
-    for (name, len) in &reads.seqs {
-        if let Some(&other) = index.get(name) {
-            common += 1;
-            if *len != 0 && *other != 0 && len != other && unequal.is_none() {
-                unequal = Some((name, other, len))
-            }
-        } else {
-            missing.push(name.as_str())
-        }
-    }
-    let reason = if common == 0 {
-        "No overlapping contigs found".to_string()
-    } else if let Some((name, a, b)) = unequal {
-        format!("Found contigs with the same name but different lengths:\n  contig reference = {name} / {a}\n  contig reads = {name} / {b}")
-    } else if cram && !missing.is_empty() {
-        format!("Dictionary reference is missing contigs found in dictionary reads.  Missing contigs: \n {} \n",missing.join(", "))
-    } else {
-        return Ok(());
-    };
-    let names = |dict: &Dictionary| {
-        dict.iter()
-            .map(|(n, _)| n.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    Err(Failure(2,format!("Input files reference and reads have incompatible contigs: {reason}.\n  reference contigs = [{}]\n  reads contigs = [{}]",names(reference),names(&reads.seqs))))
+    crate::sequence_dictionary_utils::validateDictionaries(
+        "reference",
+        reference,
+        "reads",
+        &reads.seqs,
+        cram,
+    )
 }
 
 type Visit<'a> = dyn FnMut(&mut ReadData, &Header) -> HtsResult<()> + 'a;

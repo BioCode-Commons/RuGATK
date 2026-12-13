@@ -84,3 +84,25 @@ pub(crate) fn dictionary<'j>(env: &mut JNIEnv<'j>, source: &JObject) -> HtsResul
         )?
         .l()?)
 }
+
+pub(crate) fn get_sequences(env: &mut JNIEnv, dict: &JObject) -> HtsResult<Vec<(String, i32)>> {
+    let n = env.call_method(dict, "size", "()I", &[])?.i()?;
+    let mut records = Vec::with_capacity(n as usize);
+    for i in 0..n {
+        records.push(env.with_local_frame(8, |env| -> HtsResult<_> {
+            let s = env
+                .call_method(
+                    dict,
+                    "getSequence",
+                    "(I)Lhtsjdk/samtools/SAMSequenceRecord;",
+                    &[i.into()],
+                )?
+                .l()?;
+            Ok((
+                text(env, &s, "getSequenceName")?,
+                env.call_method(&s, "getSequenceLength", "()I", &[])?.i()?,
+            ))
+        })?);
+    }
+    Ok(records)
+}

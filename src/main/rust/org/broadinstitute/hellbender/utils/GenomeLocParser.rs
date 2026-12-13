@@ -14,7 +14,8 @@ pub(crate) fn parseGenomeLoc(
     }
     let found = crate::interval_utils::getResolvedIntervals(env, raw, dictionary)?;
     match found.as_slice() {
-        [one] if one.stop <= one.length => Ok(*one),
+        // SAMSequenceRecord.UNKNOWN_SEQUENCE_LENGTH is zero. GATK skips the end check in this case.
+        [one] if one.length == 0 || one.stop <= one.length => Ok(*one),
         [one] => Err(Failure(2, format!(
             "Badly formed genome unclippedLoc: Parameters to GenomeLocParser are incorrect:The genome loc coordinates {}-{} exceed the contig size ({})",
             one.start, one.stop, one.length
@@ -36,16 +37,16 @@ pub(crate) fn parseGenomeLoc(
         }
     }
 }
-pub(crate) fn createPaddedGenomeLoc(region: GenomeLoc, padding: i32) -> HtsResult<GenomeLoc> {
+pub(crate) fn createPaddedGenomeLoc(region: GenomeLoc, padding: i32) -> Option<GenomeLoc> {
     if region == GenomeLoc::UNMAPPED || padding == 0 {
-        return Ok(region);
+        return Some(region);
     }
     let start = region.start.wrapping_sub(padding).max(1);
     let stop = region.stop.wrapping_add(padding).min(region.length);
     if stop < 1 || start > region.length {
-        return Err(Failure(3, "Padded interval is outside its contig".into()));
+        return None;
     }
-    Ok(GenomeLoc {
+    Some(GenomeLoc {
         start,
         stop,
         ..region

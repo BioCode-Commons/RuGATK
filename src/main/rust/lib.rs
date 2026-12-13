@@ -188,3 +188,18 @@ pub mod compare_interval_lists;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/engine/ReferenceFileSource.rs"]
 mod reference_file_source;
+
+#[path = "org/broadinstitute/hellbender/tools/walkers/validation/CountFalsePositives.rs"]
+pub mod count_false_positives;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/tsv/DataLine.rs"]
+mod data_line;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/tsv/TableWriter.rs"]
+mod table_writer;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/SequenceDictionaryUtils.rs"]
+mod sequence_dictionary_utils;

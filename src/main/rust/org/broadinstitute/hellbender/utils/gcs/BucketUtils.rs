@@ -14,21 +14,6 @@ const RETRY: &str = "com/google/api/gax/retrying/RetrySettings";
 const HTTP_SETTINGS: &str = "org/broadinstitute/http/nio/HttpFileSystemProviderSettings";
 const MAX_TIMEOUT: i32 = 120_000;
 
-pub(crate) fn readPath<'j>(env: &mut JNIEnv<'j>, raw: &str) -> HtsResult<JObject<'j>> {
-    let value = env.new_string(raw)?;
-    let path = env.new_object(
-        "htsjdk/io/HtsPath",
-        "(Ljava/lang/String;)V",
-        &[(&value).into()],
-    )?;
-    match text(env, &path, "getScheme")?.as_str() {
-        "file" | "http" | "https" | "gs" => Ok(path),
-        _ => Err(Failure(
-            1,
-            format!("Unsupported read-input scheme for {raw}"),
-        )),
-    }
-}
 fn isEligibleForPrefetching(env: &mut JNIEnv, path: &JObject) -> HtsResult<bool> {
     let uri = env
         .call_method(path, "toUri", "()Ljava/net/URI;", &[])?

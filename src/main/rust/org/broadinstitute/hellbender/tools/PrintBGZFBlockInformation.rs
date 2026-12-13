@@ -583,7 +583,7 @@ fn instanceMain(env: &mut JNIEnv, raw: Vec<String>, embedded: bool) -> HtsResult
             system_line(env, "err", "Version:4.7.0.0")?;
             return system_line(env, "out", "Tool returned:\n0");
         }
-        Ok(program::ParsedArguments::Values(values)) => Options::parse(env, &config, values),
+        Ok(program::ParsedArguments::Values(values, _)) => Options::parse(env, &config, values),
         Err(e) => Err(e),
     };
     let options = match options {

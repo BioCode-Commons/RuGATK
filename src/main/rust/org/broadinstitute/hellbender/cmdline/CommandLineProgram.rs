@@ -456,7 +456,7 @@ fn getCommandLineParser<'j>(
 pub(crate) enum ParsedArguments<'arguments> {
     Help,
     Version,
-    Values(Vec<(&'arguments Argument, Vec<String>)>),
+    Values(Vec<(&'arguments Argument, Vec<String>)>, BTreeMap<&'static str,Vec<Option<String>>>),
 }
 fn strings(env: &mut JNIEnv, list: &JObject) -> HtsResult<Vec<String>> {
     let size = env.call_method(list, "size", "()I", &[])?.i()?;
@@ -495,6 +495,7 @@ fn resolveTag(
     tags: &JObject,
     field: &Argument,
     value: &str,
+    applied_tag: &mut Option<String>,
 ) -> HtsResult<String> {
     let key = env.new_string(value)?;
     let pair = env
@@ -524,6 +525,7 @@ fn resolveTag(
     }
     let name = env.new_string(field.name)?;
     env.call_static_method("org/broadinstitute/barclay/argparser/TaggedArgumentParser$ParsedArgument","of","(Ljava/lang/String;Ljava/lang/String;)Lorg/broadinstitute/barclay/argparser/TaggedArgumentParser$ParsedArgument;",&[(&name).into(),(&tag).into()])?;
+    *applied_tag = Some(text(env,&tag,"toString")?);
     let raw = env
         .call_method(&pair, "getRight", "()Ljava/lang/Object;", &[])?
         .l()?;
@@ -540,6 +542,7 @@ fn field_values(
     set: &JObject,
     tags: &JObject,
     field: &Argument,
+    path_tags: &mut BTreeMap<&'static str,Vec<Option<String>>>,
 ) -> HtsResult<Option<Vec<String>>> {
     let key = env.new_string(field.name)?;
     if !env
@@ -622,14 +625,17 @@ fn field_values(
                 ));
             }
             applied.clear();
+            path_tags.remove(field.name);
             continue;
         }
-        let v = env.with_local_frame(12, |env| resolveTag(env, tags, field, value))?;
+        let mut tag=None;
+        let v = env.with_local_frame(12, |env| resolveTag(env, tags, field, value, &mut tag))?;
         let expands = matches!(field.name, "input" | "read-index")
             || matches!(
                 field.cardinality,
                 Cardinality::ReadFilter(ReadFilterField { expand: true, .. })
             );
+        let before = applied.len();
         if expands && (v.ends_with(".args") || v.ends_with(".list")) {
             let file = env.new_string(v)?;
             let err = env
@@ -646,6 +652,11 @@ fn field_values(
             applied.extend(strings(env, &list)?);
         } else {
             applied.push(v);
+        }
+        if tag.is_some() {
+            let tags=path_tags.entry(field.name).or_default();
+            tags.resize(before,None);
+            tags.resize(applied.len(),tag);
         }
     }
     Ok(Some(applied))
@@ -709,9 +720,10 @@ fn parse_once<'a>(
         }
     }
     let mut values = Vec::new();
+    let mut reference_tag = BTreeMap::new();
     for field in fields {
         if let Some(applied) =
-            env.with_local_frame(16, |env| field_values(env, &set, tags, field))?
+            env.with_local_frame(16, |env| field_values(env, &set, tags, field, &mut reference_tag))?
         {
             values.push((field, applied));
         }
@@ -723,7 +735,7 @@ fn parse_once<'a>(
     if !positional.is_empty() {
         return Err(Failure(1,format!("Illegal argument value: Positional arguments were provided ',{}}}' but no positional argument is defined for this tool.",positional.join("{"))));
     }
-    Ok(ParseStep::Ready(ParsedArguments::Values(values)))
+    Ok(ParseStep::Ready(ParsedArguments::Values(values, reference_tag)))
 }
 
 pub(crate) fn platformArguments(
@@ -1420,24 +1432,32 @@ pub(crate) fn validateGATKPaths(
         return Ok(());
     }
     for value in values {
-        let result = env.with_local_frame(4, |env| -> HtsResult<()> {
-            let raw = env.new_string(value)?;
-            env.new_object(
-                "htsjdk/io/HtsPath",
-                "(Ljava/lang/String;)V",
-                &[(&raw).into()],
-            )?;
-            Ok(())
-        });
-        if let Err(error) = result {
-            if !env.exception_check()? {
-                return Err(error);
-            }
-            env.exception_clear()?;
-            return Err(Failure(1,format!("Argument {} has a bad value: {value}. Failure constructing 'GATKPath' from the string '{value}'.",field.name)));
-        }
+        env.with_local_frame(4, |env| parseGATKPath(env, field, value).map(|_| ()))?;
     }
     Ok(())
+}
+
+#[allow(non_snake_case)]
+pub(crate) fn parseGATKPath<'j>(
+    env: &mut JNIEnv<'j>,
+    field: &Argument,
+    value: &str,
+) -> HtsResult<JObject<'j>> {
+    let raw = env.new_string(value)?;
+    match env.new_object(
+        "htsjdk/io/HtsPath",
+        "(Ljava/lang/String;)V",
+        &[(&raw).into()],
+    ) {
+        Ok(path) => Ok(path),
+        Err(error) => {
+            if !env.exception_check()? {
+                return Err(error.into());
+            }
+            env.exception_clear()?;
+            Err(Failure(1,format!("Argument {} has a bad value: {value}. Failure constructing 'GATKPath' from the string '{value}'.",field.name)))
+        }
+    }
 }
 
 #[allow(non_upper_case_globals)]

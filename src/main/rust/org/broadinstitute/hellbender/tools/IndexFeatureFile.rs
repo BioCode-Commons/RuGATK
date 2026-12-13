@@ -317,7 +317,7 @@ mod native {
                 write(env, "err", "println", "Version:4.7.0.0")?;
                 return write(env, "out", "println", "Tool returned:\n0");
             }
-            Ok(program::ParsedArguments::Values(values)) => Options::parse(env, &config, values),
+            Ok(program::ParsedArguments::Values(values, _)) => Options::parse(env, &config, values),
             Err(error) => Err(error),
         };
         let options = match options {

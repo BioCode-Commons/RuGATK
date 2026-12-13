@@ -10,16 +10,14 @@ fn requiresReads() -> bool {
     true
 }
 
-#[derive(Default)]
+#[allow(non_snake_case)]
 pub(crate) struct Options {
-    pub(crate) inputs: Vec<String>,
-    pub(crate) indices: Vec<String>,
+    pub(crate) readArguments: crate::required_read_input_argument_collection::RequiredReadInputArgumentCollection,
     verbosity: Option<String>,
     pub(crate) cloud_data: Option<i32>,
     pub(crate) cloud_index: Option<i32>,
     retries: Option<i32>,
     payer: Option<String>,
-    pub(crate) stringency: Option<String>,
     tmp_dir: Option<String>,
     quiet: bool,
     seconds_between_updates: Option<f64>,
@@ -31,7 +29,7 @@ pub(crate) struct Options {
     pub(crate) sequence_dictionary_validation_arguments:
         crate::sequence_dictionary_validation_argument_collection::StandardValidationCollection,
     pub(crate) output: Option<String>,
-    pub(crate) reference: Option<String>,
+    pub(crate) referenceArguments: crate::optional_reference_input_argument_collection::OptionalReferenceInputArgumentCollection,
     pub(crate) intervals: crate::interval_argument_collection::IntervalArgumentCollection,
     pub(crate) master: Option<String>,
 }
@@ -44,6 +42,7 @@ impl Options {
         fields: &[Argument],
         config: &crate::gatk_config::GATKConfig,
         values: Vec<(&Argument, Vec<String>)>,
+        path_tags: std::collections::BTreeMap<&'static str, Vec<Option<String>>>,
         enabled: &mut Option<Vec<String>>,
     ) -> Result<Self> {
         let mut opt = Self {
@@ -52,12 +51,30 @@ impl Options {
             cloud_index: Some(config.cloudIndexPrefetchBuffer()),
             retries: Some(config.gcsMaxRetries()),
             payer: Some(config.gcsProjectForRequesterPays().to_owned()),
-            ..Self::default()
+            readArguments:crate::required_read_input_argument_collection::RequiredReadInputArgumentCollection::new(env)?,
+            tmp_dir:None,quiet:false,seconds_between_updates:None,writers:Default::default(),read_filters:Default::default(),
+            use_jdk_inflater:None,use_jdk_deflater:None,disable_bam_index_caching:None,sequence_dictionary_validation_arguments:Default::default(),
+            output:None,referenceArguments:Default::default(),intervals:Default::default(),master:None
         };
         opt.read_filters.discovered = config.discoveredReadFilters();
         opt.writers.createOutputBamIndex = config.createOutputBamIndex();
         opt.writers.outputCramVersion = Some(config.outputCramVersion().to_owned());
         for (field, values) in values {
+            if field.name == "reference" {
+                opt.referenceArguments = crate::optional_reference_input_argument_collection::OptionalReferenceInputArgumentCollection::with_tag(env, values.first().map(String::as_str), path_tags.get(field.name).and_then(|v| v.first()).and_then(Option::as_deref))?;
+                continue;
+            }
+            let tags = path_tags.get(field.name).map(Vec::as_slice).unwrap_or(&[]);
+            if field.name == "input" {
+                opt.readArguments.set_read_files(env, &values, tags)?;
+                continue;
+            }
+            if field.name == "read-index" {
+                opt.readArguments
+                    .common
+                    .set_read_indices(env, &values, tags)?;
+                continue;
+            }
             crate::command_line_program::validateGATKPaths(env, field, &values)?;
             if let Cardinality::ReadFilter(meta) = field.cardinality {
                 opt.read_filters
@@ -92,10 +109,7 @@ impl Options {
                 }
                 "QUIET" => opt.quiet = boolean,
                 "tmp-dir" => opt.tmp_dir = val.map(str::to_owned),
-                "input" => opt.inputs = values,
-                "read-index" => opt.indices = values,
                 "output" => opt.output = val.map(str::to_owned),
-                "reference" => opt.reference = val.map(str::to_owned),
                 "sequence-dictionary" => opt.master = val.map(str::to_owned),
                 "intervals" => opt.intervals.intervalStrings = values,
                 "exclude-intervals" => opt.intervals.excludeIntervalStrings = values,
@@ -127,7 +141,9 @@ impl Options {
                             &crate::reference_types::text(env, &opts, "toString")?,
                         ));
                     }
-                    opt.stringency = val.map(str::to_owned);
+                    opt.readArguments
+                        .common
+                        .set_validation_stringency(env, val)?;
                 }
                 "interval-set-rule" => {
                     opt.intervals.intervalSetRule = val
@@ -202,7 +218,7 @@ impl Options {
                 "Argument output was missing: Argument 'output' is required".into(),
             ));
         }
-        if requiresReads() && opt.inputs.is_empty() {
+        if requiresReads() && opt.readArguments.readFilesNames.is_none() {
             return Err(Failure(
                 1,
                 "Argument input was missing: Argument 'input' is required".into(),
@@ -308,7 +324,9 @@ fn execute_in_jvm(args: Vec<String>, env: &mut JNIEnv) -> Result<()> {
             println!("Tool returned:\n0");
             return Ok(());
         }
-        Ok(ParsedArguments::Values(v)) => Options::parse(env, &fields, &config, v, &mut enabled),
+        Ok(ParsedArguments::Values(v, reference_tag)) => {
+            Options::parse(env, &fields, &config, v, reference_tag, &mut enabled)
+        }
         Err(e) => Err(e),
     };
     let options = match options {
@@ -372,17 +390,20 @@ fn execute_in_jvm(args: Vec<String>, env: &mut JNIEnv) -> Result<()> {
         let mut engine = None;
         let execution = (|| -> Result<()> {
             toolInfo(env, OWNER, "Initializing engine")?;
-            engine = Some(GATKTool::onStartup(env, &options)?);
             let mut meter = {
-                let _startup = CallerScope::enter(&[
-                    Site::new(PROGRAM, "runTool", "CommandLineProgram.java", 148),
-                    Site::new(
-                        "org.broadinstitute.hellbender.engine.GATKTool",
-                        "onStartup",
-                        "GATKTool.java",
-                        756,
-                    ),
-                ]);
+                let _run = CallerScope::enter(&[Site::new(
+                    PROGRAM,
+                    "runTool",
+                    "CommandLineProgram.java",
+                    148,
+                )]);
+                engine = Some(GATKTool::onStartup(env, &options)?);
+                let _startup = CallerScope::enter(&[Site::new(
+                    "org.broadinstitute.hellbender.engine.GATKTool",
+                    "onStartup",
+                    "GATKTool.java",
+                    756,
+                )]);
                 GATKTool::initializeProgressMeter(
                     options.seconds_between_updates.unwrap_or(
                         crate::progress_meter::ProgressMeter::DEFAULT_SECONDS_BETWEEN_UPDATES,
@@ -494,7 +515,6 @@ const ARGUMENTS: &[Argument] = &[
     crate::read_walker::read_length_filter::minReadLength,
     crate::platform_read_filter::PLFilterNames,
     crate::flow_based_t_p_attribute_valid_read_filter::maxHmer,
-
     crate::gatk_tool::disableBamIndexCaching,
     crate::gatk_tool::createOutputBamIndex,
     crate::gatk_tool::createOutputBamMD5,
@@ -506,28 +526,36 @@ const ARGUMENTS: &[Argument] = &[
     crate::gatk_tool::addOutputSAMProgramRecord,
     crate::gatk_tool::addOutputVCFCommandLine,
     crate::gatk_tool::outputSitesOnlyVCFs,
-
-
     crate::gatk_tool::masterSequenceDictionaryFilename,
     crate::interval_argument_collection::excludeIntervalStrings,
     crate::interval_argument_collection::intervalSetRule,
     crate::interval_argument_collection::intervalMergingRule,
     crate::interval_argument_collection::intervalPadding,
     crate::interval_argument_collection::intervalExclusionPadding,
-
     // cmdline/argumentcollections/RequiredReadInputArgumentCollection.readFilesNames
-    Argument {name:"input",short:"I",kind:"GATKPath",cardinality:Cardinality::ManyRequired,doc:"BAM/SAM/CRAM file containing reads"},
+    crate::required_read_input_argument_collection::readFilesNames,
     // tools/PrintReadsHeader.outputFile
-    Argument {name:"output",short:"O",kind:"GATKPath",cardinality:Cardinality::Required,doc:"file to write the bam header to"},
+    Argument {
+        name: "output",
+        short: "O",
+        kind: "GATKPath",
+        cardinality: Cardinality::Required,
+        doc: "file to write the bam header to",
+    },
     crate::sequence_dictionary_validation_argument_collection::disableSequenceDictionaryValidation,
     // cmdline/argumentcollections/OptionalIntervalArgumentCollection.intervalStrings
-    Argument {name:"intervals",short:"L",kind:"String",cardinality:Cardinality::ManyOptional,doc:"One or more genomic intervals over which to operate"},
+    Argument {
+        name: "intervals",
+        short: "L",
+        kind: "String",
+        cardinality: Cardinality::ManyOptional,
+        doc: "One or more genomic intervals over which to operate",
+    },
     // cmdline/argumentcollections/ReadInputArgumentCollection.readIndices
-    Argument {name:"read-index",short:"",kind:"GATKPath",cardinality:Cardinality::ManyOptional,doc:"Indices to use for the read inputs. If specified, an index must be provided for every read input and in the same order as the read inputs. If this argument is not specified, the path to the index for each input will be inferred automatically."},
+    crate::read_input_argument_collection::readIndices,
     // cmdline/argumentcollections/ReadInputArgumentCollection.readValidationStringency
-    Argument {name:"read-validation-stringency",short:"VS",kind:"ValidationStringency",cardinality:Cardinality::Stringency,doc:"Validation stringency for all SAM/BAM/CRAM/SRA files read by this program.  The default stringency value SILENT can improve performance when processing a BAM file in which variable-length data (read, qualities, tags) do not otherwise need to be decoded."},
-    // cmdline/argumentcollections/OptionalReferenceInputArgumentCollection.referenceInputPathSpecifier
-    Argument {name:"reference",short:"R",kind:"GATKPath",cardinality:Cardinality::Optional,doc:"Reference sequence"},
+    crate::read_input_argument_collection::readValidationStringency,
+    crate::optional_reference_input_argument_collection::referenceInputPathSpecifier,
     crate::command_line_program::useJdkDeflater,
     crate::command_line_program::useJdkInflater,
 ];

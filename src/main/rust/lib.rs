@@ -92,6 +92,24 @@ mod interval_merging_rule;
 #[path = "org/broadinstitute/hellbender/cmdline/argumentcollections/IntervalArgumentCollection.rs"]
 mod interval_argument_collection;
 
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/cmdline/argumentcollections/ReferenceInputArgumentCollection.rs"]
+pub mod reference_input_argument_collection;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/cmdline/argumentcollections/ReadInputArgumentCollection.rs"]
+pub mod read_input_argument_collection;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/cmdline/argumentcollections/RequiredReadInputArgumentCollection.rs"]
+pub mod required_read_input_argument_collection;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/cmdline/argumentcollections/OptionalReferenceInputArgumentCollection.rs"]
+pub mod optional_reference_input_argument_collection;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/GATKPath.rs"]
+mod gatk_path;
+
 #[path = "org/broadinstitute/hellbender/cmdline/argumentcollections/SequenceDictionaryValidationArgumentCollection.rs"]
 pub mod sequence_dictionary_validation_argument_collection;
 
@@ -417,3 +435,6 @@ pub mod homogeneous_ploidy_model;
 
 #[path = "org/broadinstitute/hellbender/tools/walkers/genotyper/HeterogeneousPloidyModel.rs"]
 pub mod heterogeneous_ploidy_model;
+
+#[path = "org/broadinstitute/hellbender/utils/read/ReadConstants.rs"]
+pub mod read_constants;

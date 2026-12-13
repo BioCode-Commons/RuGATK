@@ -457,7 +457,7 @@ pub(crate) mod arguments {
                 println!("The Genome Analysis Toolkit (GATK) v4.7.0.0\nHTSJDK Version: 5.0.0\nPicard Version: 3.5.0");
                 return Ok(None);
             }
-            ParsedArguments::Values(v) => v,
+            ParsedArguments::Values(v, _) => v,
         };
         let mut input_set = false;
         let mut output_set = false;

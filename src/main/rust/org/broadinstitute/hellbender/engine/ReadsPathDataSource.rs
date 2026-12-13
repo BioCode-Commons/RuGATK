@@ -305,7 +305,7 @@ pub(super) fn traverse(
 #[cfg(feature = "htsjdk-jni")]
 pub(crate) mod jni_source {
     #![allow(non_snake_case)]
-    use crate::reference_types::{nio, pending, Failure, HtsResult as Result};
+    use crate::reference_types::{pending, Failure, HtsResult as Result};
     use jni::{objects::JObject, JNIEnv};
 
     pub(crate) struct ReadsPathDataSource<'j> {
@@ -317,7 +317,7 @@ pub(crate) mod jni_source {
             env: &mut JNIEnv<'j>,
             inputs: &[JObject<'j>],
             factory: &JObject,
-            indices: &[String],
+            indices: &[JObject],
             cloud_data: i32,
             cloud_index: i32,
         ) -> Result<Self> {
@@ -329,13 +329,12 @@ pub(crate) mod jni_source {
                 header_merger: None,
             };
             let opened = (|| -> Result<()> {
-                for (i, input) in inputs.iter().enumerate() {
-                    let path = nio(env, input)?;
+                for (i, path) in inputs.iter().enumerate() {
                     if let Err(error) = env.call_static_method(
                         "htsjdk/samtools/util/IOUtil",
                         "assertFileIsReadable",
                         "(Ljava/nio/file/Path;)V",
-                        &[(&path).into()],
+                        &[path.into()],
                     ) {
                         if !env.exception_check()? {
                             return Err(error.into());
@@ -359,7 +358,7 @@ pub(crate) mod jni_source {
                             let text: String = env.get_string(&value)?.into();
                             text
                         };
-                        let name = crate::reference_types::text(env, &path, "toString")?;
+                        let name = crate::reference_types::text(env, path, "toString")?;
                         return Err(Failure(
                             2,
                             format!(
@@ -367,18 +366,15 @@ pub(crate) mod jni_source {
                             ),
                         ));
                     }
-                    let data_wrap=crate::bucket_utils::getPrefetchingWrapper(env,&path,cloud_data)?;
-                    let explicit=indices.get(i).map(|n| {
-                        let h=crate::bucket_utils::readPath(env,n)?;
-                        nio(env,&h)
-                    }).transpose()?;
-                    let index_wrap=crate::bucket_utils::getPrefetchingWrapper(env,explicit.as_ref().unwrap_or(&path),if cloud_index<0 {cloud_data}else{cloud_index})?;
+                    let data_wrap=crate::bucket_utils::getPrefetchingWrapper(env,path,cloud_data)?;
+                    let explicit=indices.get(i);
+                    let index_wrap=crate::bucket_utils::getPrefetchingWrapper(env,explicit.unwrap_or(path),if cloud_index<0 {cloud_data}else{cloud_index})?;
                     let reader=if let Some(index)=explicit {
-                        let src=env.call_static_method("htsjdk/samtools/SamInputResource","of","(Ljava/nio/file/Path;Ljava/util/function/Function;)Lhtsjdk/samtools/SamInputResource;",&[(&path).into(),(&data_wrap).into()])?.l()?;
-                        env.call_method(&src,"index","(Ljava/nio/file/Path;Ljava/util/function/Function;)Lhtsjdk/samtools/SamInputResource;",&[(&index).into(),(&index_wrap).into()])?;
+                        let src=env.call_static_method("htsjdk/samtools/SamInputResource","of","(Ljava/nio/file/Path;Ljava/util/function/Function;)Lhtsjdk/samtools/SamInputResource;",&[path.into(),(&data_wrap).into()])?.l()?;
+                        env.call_method(&src,"index","(Ljava/nio/file/Path;Ljava/util/function/Function;)Lhtsjdk/samtools/SamInputResource;",&[index.into(),(&index_wrap).into()])?;
                         env.call_method(factory,"open","(Lhtsjdk/samtools/SamInputResource;)Lhtsjdk/samtools/SamReader;",&[(&src).into()])?.l()?
                     }else {
-                        env.call_method(factory,"open","(Ljava/nio/file/Path;Ljava/util/function/Function;Ljava/util/function/Function;)Lhtsjdk/samtools/SamReader;",&[(&path).into(),(&data_wrap).into(),(&index_wrap).into()])?.l()?
+                        env.call_method(factory,"open","(Ljava/nio/file/Path;Ljava/util/function/Function;Ljava/util/function/Function;)Lhtsjdk/samtools/SamReader;",&[path.into(),(&data_wrap).into(),(&index_wrap).into()])?.l()?
                     };
                     env.call_method(&reader, "hasIndex", "()Z", &[])?;
                     source.readers.push(reader);

@@ -14,11 +14,16 @@ pub(crate) struct GATKTool<'j> {
 impl<'j> GATKTool<'j> {
     pub(crate) fn onStartup(env: &mut JNIEnv<'j>, options: &Options) -> Result<Self> {
         let master = Self::loadMasterSequenceDictionary(env, options)?;
-        let reference = options
-            .reference
-            .as_deref()
-            .map(|p| Self::initializeReference(env, p))
-            .transpose()?;
+        let reference = {
+            use crate::java_stack_trace::{CallerScope, Site};
+            let _startup = CallerScope::enter(&[Site::new(
+                "org.broadinstitute.hellbender.engine.GATKTool",
+                "onStartup",
+                "GATKTool.java",
+                738,
+            )]);
+            Self::initializeReference(env, &options.referenceArguments)?
+        };
         let (tool, cram) =
             Self::initializeReads(env, options, reference.as_ref().map(|(path, _)| path))?;
         let validated = (|| -> Result<()> {
@@ -84,13 +89,28 @@ impl<'j> GATKTool<'j> {
     }
     fn initializeReference(
         env: &mut JNIEnv<'j>,
-        raw: &str,
-    ) -> crate::reference_types::HtsResult<(JObject<'j>, JObject<'j>)> {
-        use crate::reference_types::{dictionary, hts_path, nio, Failure};
+        arguments: &impl crate::reference_input_argument_collection::ReferenceInputArgumentCollection,
+    ) -> crate::reference_types::HtsResult<Option<(JObject<'j>, JObject<'j>)>> {
+        use crate::java_stack_trace::{CallerScope, Site};
+        use crate::reference_types::{dictionary, Failure};
         use jni::objects::JValue;
         const REFERENCE_FACTORY: &str = "htsjdk/samtools/reference/ReferenceSequenceFileFactory";
-        let hts = hts_path(env, raw)?;
-        let path = nio(env, &hts)?;
+        let reference_path = |env: &mut JNIEnv<'j>| {
+            arguments.getReferencePath(env).map_err(|error| {
+                let mut frames = vec![Site::new(
+                    "org.broadinstitute.hellbender.engine.GATKTool",
+                    "initializeReference",
+                    "GATKTool.java",
+                    455,
+                )];
+                frames.extend(CallerScope::frames());
+                crate::java_stack_trace::diagnostic(env, error, &frames)
+            })
+        };
+        if reference_path(env)?.is_none() {
+            return Ok(None);
+        }
+        let path = reference_path(env)?.expect("optional reference is present");
         if let Some(message) = cached_reference::checkFastaPath(env, &path)? {
             return Err(Failure(2, message));
         }
@@ -107,7 +127,7 @@ impl<'j> GATKTool<'j> {
         }
         let dictionary = dictionary(env, &reader)?;
         env.call_method(reader, "close", "()V", &[])?;
-        Ok((path, dictionary))
+        Ok(Some((path, dictionary)))
     }
 
     fn loadMasterSequenceDictionary(
@@ -131,11 +151,10 @@ impl<'j> GATKTool<'j> {
         options: &Options,
         reference: Option<&JObject>,
     ) -> Result<(Self, bool)> {
-        let mut inputs = Vec::with_capacity(options.inputs.len());
-        for p in &options.inputs {
-            inputs.push(crate::bucket_utils::readPath(env, p)?);
-        }
-        let cram = Self::hasCramInput(env, &inputs)?;
+        use crate::read_input_argument_collection::{elements, ReadInputArgumentCollection};
+        let specifiers = options.readArguments.getReadPathSpecifiers(env)?;
+        let specs = elements(env, &specifiers)?;
+        let cram = Self::hasCramInput(env, &specs)?;
         if cram && reference.is_none() {
             return Err(Failure(
                 2,
@@ -143,13 +162,41 @@ impl<'j> GATKTool<'j> {
             ));
         }
         let factory = Self::makeSamReaderFactory(env, options, reference)?;
+        let diagnostic = |env: &mut JNIEnv, e| {
+            let mut frames = vec![crate::java_stack_trace::Site::new(
+                "org.broadinstitute.hellbender.engine.GATKTool",
+                "initializeReads",
+                "GATKTool.java",
+                468,
+            )];
+            frames.push(crate::java_stack_trace::Site::new(
+                "org.broadinstitute.hellbender.engine.GATKTool",
+                "onStartup",
+                "GATKTool.java",
+                740,
+            ));
+            frames.extend(crate::java_stack_trace::CallerScope::frames());
+            crate::java_stack_trace::diagnostic(env, e, &frames)
+        };
+        let read_paths = options
+            .readArguments
+            .getReadPaths(env)
+            .map_err(|e| diagnostic(env, e))?;
+        let inputs = elements(env, &read_paths)?;
+        let indices = options
+            .readArguments
+            .getReadIndexPaths(env)
+            .map_err(|e| diagnostic(env, e))?
+            .map(|s| elements(env, &s))
+            .transpose()?
+            .unwrap_or_default();
         Ok((
             Self {
                 reads: ReadsPathDataSource::new(
                     env,
                     &inputs,
                     &factory,
-                    &options.indices,
+                    &indices,
                     options.cloud_data.unwrap_or(40),
                     options.cloud_index.unwrap_or(-1),
                 )?,
@@ -182,13 +229,8 @@ impl<'j> GATKTool<'j> {
                 &[],
             )?
             .l()?;
-        let stringency = env
-            .get_static_field(
-                "htsjdk/samtools/ValidationStringency",
-                options.stringency.as_deref().unwrap_or("SILENT"),
-                "Lhtsjdk/samtools/ValidationStringency;",
-            )?
-            .l()?;
+        use crate::read_input_argument_collection::ReadInputArgumentCollection;
+        let stringency = options.readArguments.getReadValidationStringency(env)?;
         env.call_method(
             &factory,
             "validationStringency",

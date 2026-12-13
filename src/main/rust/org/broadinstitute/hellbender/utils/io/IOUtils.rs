@@ -217,31 +217,8 @@ pub(crate) fn getPath<'j>(
                 env.throw(jni::objects::JThrowable::from(e))?;
                 return Err(error.into());
             }
-            let map = env.new_object("java/util/HashMap", "()V", &[])?;
-            match env.call_static_method(
-                "java/nio/file/FileSystems",
-                "newFileSystem",
-                "(Ljava/net/URI;Ljava/util/Map;Ljava/lang/ClassLoader;)Ljava/nio/file/FileSystem;",
-                &[(&uri).into(), (&map).into(), (&loader).into()],
-            ) {
-                Ok(fs) => {
-                    let provider = env
-                        .call_method(
-                            fs.l()?,
-                            "provider",
-                            "()Ljava/nio/file/spi/FileSystemProvider;",
-                            &[],
-                        )?
-                        .l()?;
-                    Ok(env
-                        .call_method(
-                            provider,
-                            "getPath",
-                            "(Ljava/net/URI;)Ljava/nio/file/Path;",
-                            &[(&uri).into()],
-                        )?
-                        .l()?)
-                }
+            match new_file_system_path(env, &uri, &loader) {
+                Ok(path) => Ok(path),
                 Err(e) => {
                     if exception_if(env, "java/nio/file/ProviderNotFoundException")?.is_some() {
                         return from_string(env);
@@ -254,4 +231,36 @@ pub(crate) fn getPath<'j>(
             }
         }
     }
+}
+
+#[cfg(feature = "htsjdk-jni")]
+pub(crate) fn new_file_system_path<'j>(
+    env: &mut jni::JNIEnv<'j>,
+    uri: &jni::objects::JObject,
+    loader: &jni::objects::JObject,
+) -> jni::errors::Result<jni::objects::JObject<'j>> {
+    let map = env.new_object("java/util/HashMap", "()V", &[])?;
+    let fs = env
+        .call_static_method(
+            "java/nio/file/FileSystems",
+            "newFileSystem",
+            "(Ljava/net/URI;Ljava/util/Map;Ljava/lang/ClassLoader;)Ljava/nio/file/FileSystem;",
+            &[uri.into(), (&map).into(), loader.into()],
+        )?
+        .l()?;
+    let provider = env
+        .call_method(
+            fs,
+            "provider",
+            "()Ljava/nio/file/spi/FileSystemProvider;",
+            &[],
+        )?
+        .l()?;
+    env.call_method(
+        provider,
+        "getPath",
+        "(Ljava/net/URI;)Ljava/nio/file/Path;",
+        &[uri.into()],
+    )?
+    .l()
 }

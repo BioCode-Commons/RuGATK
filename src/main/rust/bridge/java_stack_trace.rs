@@ -45,6 +45,63 @@ impl Site {
         )?)
     }
 
+    // Java callback invocations already carry a native frame at the true position of the call.
+    // Replace that frame while preserving the actual JDK provider and stream frames around it.
+    pub(crate) fn callback_frame(self, env: &mut JNIEnv, throwable: &JObject) -> HtsResult<()> {
+        let stack = JObjectArray::from(
+            env.call_method(
+                throwable,
+                "getStackTrace",
+                "()[Ljava/lang/StackTraceElement;",
+                &[],
+            )?
+            .l()?,
+        );
+        let length = env.get_array_length(&stack)?;
+        for i in 0..length.saturating_sub(1) {
+            let frame = env.get_object_array_element(&stack, i)?;
+            if !env.call_method(&frame, "isNativeMethod", "()Z", &[])?.z()?
+                || text(env, &frame, "getClassName")?
+                    != "org.biocodecommons.rugatk.bridge.GATKPathMethods"
+                || text(env, &frame, "getMethodName")? != self.method
+            {
+                continue;
+            }
+            let original = env.get_object_array_element(&stack, i + 1)?;
+            if text(env, &original, "getClassName")? != self.class
+                || text(env, &original, "getMethodName")? != self.method
+            {
+                continue;
+            }
+            let stack_without_adapter =
+                env.new_object_array(length - 1, "java/lang/StackTraceElement", JObject::null())?;
+            for dest in 0..length - 1 {
+                let item = if dest == i {
+                    self.element(env)?
+                } else {
+                    env.get_object_array_element(&stack, if dest < i { dest } else { dest + 1 })?
+                };
+                env.set_object_array_element(&stack_without_adapter, dest, item)?;
+            }
+            env.call_method(
+                throwable,
+                "setStackTrace",
+                "([Ljava/lang/StackTraceElement;)V",
+                &[(&stack_without_adapter).into()],
+            )?;
+            return Ok(());
+        }
+        add_frames(env, throwable, &[self])
+    }
+    pub(crate) fn callback_error(self, env: &mut JNIEnv, error: impl Into<Failure>) -> Failure {
+        let error = error.into();
+        if !env.exception_check().unwrap_or(false) {
+            return self.native(error);
+        }
+        visit_pending(env, |env, exception| self.callback_frame(env, exception))
+            .err()
+            .unwrap_or(error)
+    }
     pub(crate) fn native(self, mut error: Failure) -> Failure {
         use std::fmt::Write;
         // A Rust-only constructor has no JVM. These source locations are supplied at its actual propagation points.

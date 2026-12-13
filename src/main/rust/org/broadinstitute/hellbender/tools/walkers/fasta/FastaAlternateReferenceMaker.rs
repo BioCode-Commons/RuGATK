@@ -103,7 +103,9 @@ where
         .iter()
         .any(|suffix| Path::new(&format!("{path}{suffix}")).is_file())
     {
-        return Err(format!("indexed VCF is required for {path}"));
+        return Err(format!(
+            "Input {path} must support random access to enable queries by interval. Run IndexFeatureFile on this VCF."
+        ));
     }
     let (reader, header) = open_vcf(path, true)?;
     if !header.lengths.is_empty() {

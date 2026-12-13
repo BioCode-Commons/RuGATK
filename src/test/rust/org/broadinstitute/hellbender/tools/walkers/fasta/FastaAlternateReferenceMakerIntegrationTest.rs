@@ -1,7 +1,7 @@
 //! Compare FASTA, FAI and dictionary after applying GIAB HG001 calls to GRCh37.
 #[path = "FastaTestSupport.rs"]
 mod support;
-use std::{env, fs, path::PathBuf};
+use std::{env, fs, path::PathBuf, process::Command};
 
 #[test]
 #[ignore = "requires GATK_JAR, GATK_REAL_VCF and the measured chr20 reference"]
@@ -68,6 +68,65 @@ fn compare_hg001_reference_substitutions() {
             &["-V", path, "-L", &anchor, "-L", &later],
             "ends-at-deletion-anchor",
         );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[ignore = "requires GATK_JAR, GATK_REAL_VCF and the measured chr20 reference"]
+fn missing_index_for_observed_variants_or_snp_mask() {
+    let dir = support::temp_dir("missing-index");
+    let reference = support::reference();
+    let source =
+        PathBuf::from(env::var_os("GATK_REAL_VCF").expect("provide the measured HG001 VCF"));
+    let name = source.file_name().unwrap().to_str().unwrap();
+    let unindexed_name = format!("unindexed-{name}");
+    let unindexed = dir.join(&unindexed_name);
+    let indexed = dir.join(format!("indexed-{name}"));
+    fs::copy(&source, &unindexed).unwrap();
+    fs::copy(&source, &indexed).unwrap();
+    let result = support::java()
+        .arg("IndexFeatureFile")
+        .arg("-I")
+        .arg(&indexed)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+
+    for (role, main_vcf) in [("variant", &unindexed), ("mask", &indexed)] {
+        for (engine, mut command) in [
+            ("java", support::java()),
+            ("rust", Command::new(env!("CARGO_BIN_EXE_gatk-rs"))),
+        ] {
+            command
+                .arg("FastaAlternateReferenceMaker")
+                .arg("-R")
+                .arg(&reference)
+                .arg("-V")
+                .arg(main_vcf)
+                .args(["-L", "20:10000000-10100000"]);
+            if role == "mask" {
+                command.arg("--snp-mask").arg(&unindexed);
+            }
+            let result = command
+                .arg("-O")
+                .arg(dir.join(format!("{engine}-{role}.fa")))
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                !result.status.success(),
+                "{engine} accepted an unindexed {role}"
+            );
+            assert!(
+                stderr.contains(unindexed_name.as_str()) && stderr.contains("IndexFeatureFile"),
+                "{engine} did not identify the unindexed {role} and its remedy: {stderr}"
+            );
+        }
     }
     fs::remove_dir_all(dir).unwrap();
 }

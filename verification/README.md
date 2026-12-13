@@ -34,6 +34,8 @@ Both I/O modes passed the eight command integration suites on the observed input
 | FastaReferenceMaker | Selected GRCh37 intervals, overlapping and adjacent intervals, a single base, and explicit line widths. |
 | FastaAlternateReferenceMaker | GIAB variants applied to the GRCh37 interval, sample IUPAC, SNP masking with both precedence settings, and intervals beginning inside or ending at the anchor of an observed deletion. |
 
+In a separate w2 test, an unindexed copy of the observed HG001 VCF was used first as the primary input and then as the SNP mask paired with an indexed primary input. Upstream and both Rust I/O modes rejected each invocation and identified the VCF and `IndexFeatureFile` in the diagnostic. RuGATK checks for the index before traversal. GATK can defer this error until the first query against the affected feature source. The test compares the rejection and remedy on this interval. Full error streams, precise failure timing and partially written files are outside its scope.
+
 ### Alignment kernels and genotype indexing
 
 Of the 5,818 WGS records, 5,795 were mapped primary unspliced alignments with usable sequence, qualities and a complete reference window. They included 2,904 reverse-strand reads and 1,845 reads whose sequence differed from the reference window. The reads lacked BI and BD tags, so the oracle used upstream defaults for insertion and deletion qualities and the standard gap continuation penalty of 10.

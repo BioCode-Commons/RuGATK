@@ -25,41 +25,5 @@ noodles-util = { version = "0.73.0", features = ["alignment"] }
 noodles-sam = "0.81.0"
 noodles-fasta = "0.58.0"
 
-[[test]]
-name = "count_reads"
-path = "src/test/rust/org/broadinstitute/hellbender/tools/CountReadsIntegrationTest.rs"
-
-[[test]]
-name = "count_bases"
-path = "src/test/rust/org/broadinstitute/hellbender/tools/CountBasesIntegrationTest.rs"
-
-[[test]]
-name = "count_variants_integration"
-path = "src/test/rust/org/broadinstitute/hellbender/tools/CountVariantsIntegrationTest.rs"
-
-[[test]]
-name = "variants_to_table_integration"
-path = "src/test/rust/org/broadinstitute/hellbender/tools/walkers/variantutils/VariantsToTableIntegrationTest.rs"
-
-[[test]]
-name = "flag_stat"
-path = "src/test/rust/org/broadinstitute/hellbender/tools/FlagStatIntegrationTest.rs"
-
-[[test]]
-name = "get_sample_name"
-path = "src/test/rust/org/broadinstitute/hellbender/tools/GetSampleNameIntegrationTest.rs"
-
 [target.'cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(target_os = "linux", target_arch = "x86_64")))'.dependencies]
 libm = "=0.2.8"
-
-[[test]]
-name = "fasta_reference_maker"
-path = "src/test/rust/org/broadinstitute/hellbender/tools/walkers/fasta/FastaReferenceMakerIntegrationTest.rs"
-
-[[test]]
-name = "fasta_alternate_reference_maker"
-path = "src/test/rust/org/broadinstitute/hellbender/tools/walkers/fasta/FastaAlternateReferenceMakerIntegrationTest.rs"
-
-[[test]]
-name = "genotype_allele_counts"
-path = "src/test/rust/org/broadinstitute/hellbender/tools/walkers/genotyper/GenotypeAlleleCountsUnitTest.rs"

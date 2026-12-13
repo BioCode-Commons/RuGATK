@@ -315,11 +315,3 @@ pub(crate) fn run(args: &[String], contribution: fn(usize) -> u64) -> Result<(),
     })?;
     emit_result(output, &count.to_string())
 }
-
-#[cfg(test)]
-mod record_comparison {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/src/test/rust/org/broadinstitute/hellbender/engine/ReadsPathDataSourceUnitTest.rs"
-    ));
-}

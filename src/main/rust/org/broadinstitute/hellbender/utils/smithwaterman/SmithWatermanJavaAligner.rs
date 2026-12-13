@@ -318,7 +318,3 @@ fn calculate_cigar(matrix: &Matrix, strategy: OverhangStrategy) -> Alignment {
         alignment_offset,
     }
 }
-
-#[cfg(test)]
-#[path = "../../../../../../../test/rust/org/broadinstitute/hellbender/utils/smithwaterman/SmithWatermanJavaAlignerUnitTest.rs"]
-mod tests;

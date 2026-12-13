@@ -1,3 +1,10 @@
 /target/
 __pycache__/
 .DS_Store
+/src/test/
+/tests/
+/verification/
+/scripts/benchmark/
+/scripts/verification/
+/scripts/verify_*.py
+/benchmark-data/

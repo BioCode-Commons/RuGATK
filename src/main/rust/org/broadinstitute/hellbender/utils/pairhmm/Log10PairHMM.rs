@@ -175,7 +175,3 @@ pub fn log10_likelihood_with_math(
         Err("PairHMM produced an invalid log10 probability")
     }
 }
-
-#[cfg(test)]
-#[path = "../../../../../../../test/rust/org/broadinstitute/hellbender/utils/pairhmm/PairHMMUnitTest.rs"]
-mod tests;

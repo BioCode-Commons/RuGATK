@@ -1,6 +1,8 @@
 //! Native implementations mapped to the matching GATK source package paths.
 #[path = "org/broadinstitute/hellbender/tools/walkers/genotyper/AlleleSubsettingUtils.rs"]
 pub mod allele_subsetting_utils;
+#[path = "org/broadinstitute/hellbender/utils/BaseUtils.rs"]
+pub mod base_utils;
 #[path = "org/broadinstitute/hellbender/tools/CountBases.rs"]
 pub mod count_bases;
 #[path = "org/broadinstitute/hellbender/tools/walkers/fasta/CountBasesInReference.rs"]

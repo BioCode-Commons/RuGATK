@@ -1,5 +1,6 @@
 //! Simple indel, SNP, SNP mask and sample-IUPAC rules of FastaAlternateReferenceMaker.
 use crate::{
+    base_utils::bases_to_iupac,
     fasta_reference_maker::{generate, Args, Dictionary},
     variant_walker::{open_vcf, symbolic, Interval, Record},
 };
@@ -9,19 +10,6 @@ enum Change {
     Deletion(usize),
     Replace(Vec<u8>),
     Invalid(String),
-}
-
-fn iupac(a: u8, b: u8) -> u8 {
-    match (a.min(b), a.max(b)) {
-        (b'A', b'C') => b'M',
-        (b'A', b'G') => b'R',
-        (b'A', b'T') => b'W',
-        (b'C', b'G') => b'S',
-        (b'C', b'T') => b'Y',
-        (b'G', b'T') => b'K',
-        (x, y) if x == y && b"ACGT".contains(&x) => x,
-        _ => b'N',
-    }
 }
 
 fn sample_base(record: &Record<'_>, sample: usize) -> Result<Vec<u8>, String> {
@@ -53,7 +41,10 @@ fn sample_base(record: &Record<'_>, sample: usize) -> Result<Vec<u8>, String> {
         return Ok(first.as_bytes().into());
     }
     let second = alleles[1];
-    Ok(vec![iupac(first.as_bytes()[0], second.as_bytes()[0])])
+    Ok(vec![bases_to_iupac(
+        first.as_bytes()[0],
+        second.as_bytes()[0],
+    )])
 }
 
 fn change(record: &Record<'_>, sample: Option<usize>) -> Result<Option<Change>, String> {

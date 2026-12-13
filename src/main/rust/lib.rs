@@ -92,6 +92,9 @@ mod interval_merging_rule;
 #[path = "org/broadinstitute/hellbender/cmdline/argumentcollections/IntervalArgumentCollection.rs"]
 mod interval_argument_collection;
 
+#[path = "org/broadinstitute/hellbender/cmdline/argumentcollections/SequenceDictionaryValidationArgumentCollection.rs"]
+pub mod sequence_dictionary_validation_argument_collection;
+
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/cmdline/argumentcollections/OptionalTextOutputArgumentCollection.rs"]
 mod optional_text_output;

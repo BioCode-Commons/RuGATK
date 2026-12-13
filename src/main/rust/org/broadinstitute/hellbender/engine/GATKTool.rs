@@ -3,6 +3,7 @@
 use crate::print_reads_header::Options;
 use crate::read_walker::source::jni_source::ReadsPathDataSource;
 use crate::reference_types::{dictionary, pending, Failure, HtsResult as Result};
+use crate::sequence_dictionary_validation_argument_collection::SequenceDictionaryValidationArgumentCollection;
 use crate::{cached_reference, reference_utils, sequence_dictionary_utils};
 use jni::{objects::JObject, JNIEnv};
 const READER_FACTORY: &str = "htsjdk/samtools/SamReaderFactory";
@@ -29,7 +30,10 @@ impl<'j> GATKTool<'j> {
             let ref_dict = reference.as_ref().map(|(_, d)| d);
             let best = master.as_ref().or(ref_dict).unwrap_or(&reads);
             Self::initializeIntervals(env, options, best)?;
-            if !options.disable_dictionary_validation.unwrap_or(false) {
+            if options
+                .sequence_dictionary_validation_arguments
+                .performSequenceDictionaryValidation()
+            {
                 if let Some(master) = master.as_ref() {
                     validateDictionaryObjects(
                         env,

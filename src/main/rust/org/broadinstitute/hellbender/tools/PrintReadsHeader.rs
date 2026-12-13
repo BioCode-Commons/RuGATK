@@ -28,7 +28,8 @@ pub(crate) struct Options {
     use_jdk_inflater: Option<bool>,
     use_jdk_deflater: Option<bool>,
     pub(crate) disable_bam_index_caching: Option<bool>,
-    pub(crate) disable_dictionary_validation: Option<bool>,
+    pub(crate) sequence_dictionary_validation_arguments:
+        crate::sequence_dictionary_validation_argument_collection::StandardValidationCollection,
     pub(crate) output: Option<String>,
     pub(crate) reference: Option<String>,
     pub(crate) intervals: crate::interval_argument_collection::IntervalArgumentCollection,
@@ -100,7 +101,8 @@ impl Options {
                 "exclude-intervals" => opt.intervals.excludeIntervalStrings = values,
                 "disable-bam-index-caching" => opt.disable_bam_index_caching = Some(boolean),
                 "disable-sequence-dictionary-validation" => {
-                    opt.disable_dictionary_validation = Some(boolean)
+                    opt.sequence_dictionary_validation_arguments
+                        .disableSequenceDictionaryValidation = boolean
                 }
                 "use-jdk-deflater" => opt.use_jdk_deflater = Some(boolean),
                 "use-jdk-inflater" => opt.use_jdk_inflater = Some(boolean),
@@ -517,8 +519,7 @@ const ARGUMENTS: &[Argument] = &[
     Argument {name:"input",short:"I",kind:"GATKPath",cardinality:Cardinality::ManyRequired,doc:"BAM/SAM/CRAM file containing reads"},
     // tools/PrintReadsHeader.outputFile
     Argument {name:"output",short:"O",kind:"GATKPath",cardinality:Cardinality::Required,doc:"file to write the bam header to"},
-    // cmdline/argumentcollections/SequenceDictionaryValidationArgumentCollection.disableSequenceDictionaryValidation
-    Argument {name:"disable-sequence-dictionary-validation",short:"",kind:"Boolean",cardinality:Cardinality::Bool,doc:"If specified, do not check the sequence dictionaries from our inputs for compatibility. Use at your own risk!"},
+    crate::sequence_dictionary_validation_argument_collection::disableSequenceDictionaryValidation,
     // cmdline/argumentcollections/OptionalIntervalArgumentCollection.intervalStrings
     Argument {name:"intervals",short:"L",kind:"String",cardinality:Cardinality::ManyOptional,doc:"One or more genomic intervals over which to operate"},
     // cmdline/argumentcollections/ReadInputArgumentCollection.readIndices

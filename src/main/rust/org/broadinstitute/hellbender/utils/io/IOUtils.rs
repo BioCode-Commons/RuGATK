@@ -264,3 +264,18 @@ pub(crate) fn new_file_system_path<'j>(
     )?
     .l()
 }
+
+/// IOUtils.getGenomicsDBPath as used by feature sources (case-sensitive URI scheme).
+#[cfg(feature = "htsjdk-jni")]
+#[allow(non_snake_case)]
+pub(crate) fn getGenomicsDBPath(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("gendb")?;
+    let (domain, tail) = rest.rsplit_once("://")?;
+    if domain.is_empty() {
+        Some(tail)
+    } else if domain.starts_with('.') && domain.len() > 1 {
+        rest.strip_prefix('.')
+    } else {
+        None
+    }
+}

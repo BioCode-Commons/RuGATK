@@ -30,14 +30,33 @@ pub fn mainEntry() -> ExitCode {
         return crate::print_bgzf_block_information::run_os(args);
     }
     #[cfg(feature = "htsjdk-jni")]
-    if tool == "PrintReadsHeader" {
+    if tool == "ShiftFasta" {
+        return crate::shift_fasta::run_os(args);
+    }
+    #[cfg(feature = "htsjdk-jni")]
+    if matches!(
+        tool,
+        "PrintReadsHeader"
+            | "CountReads"
+            | "CountBases"
+    ) {
         let class = "org.broadinstitute.hellbender.Main";
-        let _dispatch = crate::java_stack_trace::CallerScope::enter(&[
+        let _calls = crate::java_stack_trace::CallerScope::enter(&[
             crate::java_stack_trace::Site::new(class, "main", "Main.java", 306),
             crate::java_stack_trace::Site::new(class, "mainEntry", "Main.java", 209),
             crate::java_stack_trace::Site::new(class, "runCommandLineProgram", "Main.java", 166),
         ]);
-        return crate::print_reads_header::run_os(args);
+        return match tool {
+            "CountReads" => crate::gatk_tool::cli::run_with_args(
+                crate::gatk_tool::cli::ReadTool::CountReads,
+                args,
+            ),
+            "CountBases" => crate::gatk_tool::cli::run_with_args(
+                crate::gatk_tool::cli::ReadTool::CountBases,
+                args,
+            ),
+            _ => crate::print_reads_header::run_os(args),
+        };
     }
     if !matches!(tool, "-h" | "--help")
         && argv
@@ -49,6 +68,7 @@ pub fn mainEntry() -> ExitCode {
     }
     match tool {
         "IndexFeatureFile" => return crate::index_feature_file::run_cli_os(args),
+        "ValidateVariants" => return crate::validate_variants::run_cli_os(args),
         "CountFalsePositives" => return crate::count_false_positives::run_cli_os(args),
         "CountVariants" => return count_variants::run_cli_os(args),
         _ => {}
@@ -67,8 +87,13 @@ pub fn mainEntry() -> ExitCode {
         }
         "VariantsToTable" => return variants_to_table::run_cli(args),
         "--list" | "--help" | "-h" if args.is_empty() => {
-            println!("CompareIntervalLists\nCountBases\nCountBasesInReference\nCountFalsePositives\nCountReads\nCountVariants\nFastaAlternateReferenceMaker\nFastaReferenceMaker\nFlagStat\nGetSampleName\nIndexFeatureFile{}\nVariantsToTable", if cfg!(feature="htsjdk-jni") {"\nPrintBGZFBlockInformation\nPrintReadsHeader"} else {""});
+            println!("CompareIntervalLists\nCountBases\nCountBasesInReference\nCountFalsePositives\nCountReads\nCountVariants\nFastaAlternateReferenceMaker\nFastaReferenceMaker\nFlagStat\nGetSampleName\nIndexFeatureFile{}\nValidateVariants\nVariantsToTable", if cfg!(feature="htsjdk-jni") {"\nPrintBGZFBlockInformation\nPrintReadsHeader\nShiftFasta"} else {""});
             Ok(())
+        }
+        _ if tool.starts_with('-') => {
+            let message = format!("'{tool}' is not a valid command.\n");
+            eprintln!("***********************************************************************\n\nA USER ERROR has occurred: {message}\n\n***********************************************************************\nSet the system property GATK_STACKTRACE_ON_USER_EXCEPTION (--java-options '-DGATK_STACKTRACE_ON_USER_EXCEPTION=true') to print the stack trace.");
+            return ExitCode::from(2);
         }
         _ => Err(format!("unknown native tool or option: {tool}")),
     };

@@ -15,7 +15,7 @@ def write_usage(release, archive):
            if k not in {"JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS", "CLASSPATH"}}
     env.update(LC_ALL="C")
     with tempfile.TemporaryDirectory() as directory:
-        for tool in ("CountFalsePositives", "CountVariants"):
+        for tool in ("CountFalsePositives", "CountVariants", "ValidateVariants", "VariantsToTable"):
             command = [java, "-Duser.language=en", "-Duser.country=US", "-jar", str(release), tool]
             help_text = subprocess.run(command + ["--help"], cwd=directory, env=env, capture_output=True, check=True)
             missing = subprocess.run(command, cwd=directory, env=env, capture_output=True)

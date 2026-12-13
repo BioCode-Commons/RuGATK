@@ -60,3 +60,44 @@ pub(crate) const readFilterTagOp: crate::command_line_program::Argument = crate:
         mutex: &[], allowed: &["LESS", "LESS_OR_EQUAL", "GREATER", "GREATER_OR_EQUAL", "EQUAL", "NOT_EQUAL"],
     }),
 };
+
+#[cfg(feature = "htsjdk-jni")]
+pub(crate) fn test(
+    read: &mut crate::sam_record_read::ReadData,
+    tag: Option<&str>,
+    expected: f32,
+    op: &str,
+) -> crate::reference_types::HtsResult<bool> {
+    use crate::java_stack_trace::{AtJavaSite, Site};
+    let site = Site::new(
+        "org.broadinstitute.hellbender.engine.filters.ReadTagValueFilter",
+        "test",
+        "ReadTagValueFilter.java",
+        73,
+    );
+    if !read.hasAttribute(tag).at_pending(read.env, site)? {
+        return Ok(false);
+    }
+    let actual = read
+        .getAttributeAsFloat(tag)
+        .at_pending(
+            read.env,
+            Site::new(
+                "org.broadinstitute.hellbender.engine.filters.ReadTagValueFilter",
+                "test",
+                "ReadTagValueFilter.java",
+                75,
+            ),
+        )?
+        .expect("hasAttribute checked the same SAMRecord");
+    let equal = actual.to_bits() == expected.to_bits() || actual.is_nan() && expected.is_nan();
+    Ok(match op {
+        "LESS" => actual < expected,
+        "LESS_OR_EQUAL" => actual <= expected,
+        "GREATER" => actual > expected,
+        "GREATER_OR_EQUAL" => actual >= expected,
+        "NOT_EQUAL" => !equal,
+        "EQUAL" => equal,
+        _ => unreachable!("validated operator"),
+    })
+}

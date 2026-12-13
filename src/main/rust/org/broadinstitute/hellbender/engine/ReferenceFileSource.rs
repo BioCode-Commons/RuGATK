@@ -12,7 +12,15 @@ pub(crate) fn with_reference<'j, T>(
 ) -> HtsResult<T> {
     let hts = hts_path(env, raw)?;
     let path = nio(env, &hts)?;
-    if let Some(reason) = checkFastaPath(env, &path)? {
+    with_reference_path(env, &path, use_reader)
+}
+
+pub(crate) fn with_reference_path<'j, T>(
+    env: &mut JNIEnv<'j>,
+    path: &JObject<'j>,
+    use_reader: impl FnOnce(&mut JNIEnv<'j>, &JObject<'j>) -> HtsResult<T>,
+) -> HtsResult<T> {
+    if let Some(reason) = checkFastaPath(env, path)? {
         return Err(Failure(2, reason));
     }
     let reader = env
@@ -20,7 +28,7 @@ pub(crate) fn with_reference<'j, T>(
             "htsjdk/samtools/reference/ReferenceSequenceFileFactory",
             "getReferenceSequenceFile",
             "(Ljava/nio/file/Path;ZZ)Lhtsjdk/samtools/reference/ReferenceSequenceFile;",
-            &[(&path).into(), true.into(), true.into()],
+            &[path.into(), true.into(), true.into()],
         )?
         .l()?;
     let result = (|| {

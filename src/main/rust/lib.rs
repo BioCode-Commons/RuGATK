@@ -5,6 +5,14 @@ pub mod allele_subsetting_utils;
 pub mod base_utils;
 #[path = "org/broadinstitute/hellbender/utils/recalibration/covariates/ContextCovariate.rs"]
 pub mod context_covariate;
+#[path = "org/broadinstitute/hellbender/utils/recalibration/EventType.rs"]
+pub mod event_type;
+#[path = "org/broadinstitute/hellbender/utils/recalibration/covariates/CycleCovariate.rs"]
+pub mod cycle_covariate;
+#[path = "org/broadinstitute/hellbender/utils/recalibration/covariates/QualityScoreCovariate.rs"]
+pub mod quality_score_covariate;
+#[path = "org/broadinstitute/hellbender/utils/recalibration/covariates/ReadGroupCovariate.rs"]
+pub mod read_group_covariate;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/CountBases.rs"]
 pub mod count_bases;
@@ -75,6 +83,9 @@ mod wellformed_read_filter;
 mod genome_loc;
 
 #[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/MRUCachingSAMSequenceDictionary.rs"]
+pub mod mru_caching_sam_sequence_dictionary;
+#[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/utils/GenomeLocParser.rs"]
 mod genome_loc_parser;
 
@@ -104,6 +115,12 @@ pub mod read_input_argument_collection;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/cmdline/argumentcollections/RequiredReadInputArgumentCollection.rs"]
 pub mod required_read_input_argument_collection;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/cmdline/argumentcollections/RequiredReferenceInputArgumentCollection.rs"]
+pub mod required_reference_input_argument_collection;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/fasta/ShiftFasta.rs"]
+pub mod shift_fasta;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/cmdline/argumentcollections/OptionalReferenceInputArgumentCollection.rs"]
 pub mod optional_reference_input_argument_collection;
@@ -173,8 +190,12 @@ pub fn run_read_cli(tool: &str, args: &[String]) -> std::process::ExitCode {
     #[cfg(feature = "htsjdk-jni")]
     {
         let result = match tool {
-            "CountReads" => count_reads::execute(args),
-            "CountBases" => count_bases::execute(args),
+            "CountReads" => {
+                return gatk_tool::cli::run_with_args(gatk_tool::cli::ReadTool::CountReads, args)
+            }
+            "CountBases" => {
+                return gatk_tool::cli::run_with_args(gatk_tool::cli::ReadTool::CountBases, args)
+            }
             "FlagStat" => flag_stat::execute(args),
             "GetSampleName" => get_sample_name::execute(args),
             _ => Err(reference_types::Failure(
@@ -240,8 +261,13 @@ pub mod index_feature_file;
 mod progress_reporting_delegating_codec;
 
 #[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/codecs/gtf/GencodeGTFFieldConstants.rs"]
+pub mod gencode_gtf_field_constants;
+#[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/utils/codecs/gtf/AbstractGtfCodec.rs"]
 mod gtf_codec;
+#[cfg(feature = "htsjdk-jni")]
+pub use gtf_codec::ensembl as ensembl_gtf_codec;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "bridge/feature_index_lines.rs"]
 mod index_lines;
@@ -311,6 +337,23 @@ mod gatk_tool;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/utils/reference/ReferenceUtils.rs"]
 mod reference_utils;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/filters/AlignmentAgreesWithHeaderReadFilter.rs"]
+mod alignment_agrees_with_header_read_filter;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/filters/flow/FlowBasedHmerBasedReadFilterHelper.rs"]
+mod flow_hmer_helper;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/filters/flow/FlowBasedTPAttributeSymetricReadFilter.rs"]
+mod flow_tp_symmetric_filter;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/filters/flow/HmerQualitySymetricReadFilter.rs"]
+mod hmer_quality_symmetric_filter;
+
 
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/engine/filters/AmbiguousBaseReadFilter.rs"]
@@ -405,10 +448,35 @@ mod config_factory;
 mod gatk_config;
 
 #[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/FeatureCache.rs"]
+pub(crate) mod feature_cache;
+#[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/PrintBGZFBlockInformation.rs"]
 pub mod print_bgzf_block_information;
 #[path = "org/broadinstitute/hellbender/utils/Utils.rs"]
 mod utils;
+
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/read/ReadUtils.rs"]
+mod read_utils;
+
+
+#[path = "org/broadinstitute/hellbender/utils/read/CigarUtils.rs"]
+pub mod cigar_utils;
+#[path = "org/broadinstitute/hellbender/utils/read/AlignmentUtils.rs"]
+pub mod alignment_utils;
+#[path = "org/broadinstitute/hellbender/tools/walkers/haplotypecaller/ReferenceConfidenceModel.rs"]
+pub mod reference_confidence_model;
+#[path = "org/broadinstitute/hellbender/utils/pileup/PileupElement.rs"]
+pub mod pileup_element;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/filters/MetricsReadFilter.rs"]
+pub(crate) mod metrics_read_filter;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/filters/ReadFilterLibrary.rs"]
+pub(crate) mod read_filter_library;
+
 
 #[cfg(feature = "htsjdk-jni")]
 #[path = "bridge/java_stack_trace.rs"]
@@ -467,3 +535,16 @@ pub mod variant_transformer;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/engine/VariantWalkerBase.rs"]
 mod variant_walker_base;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/filters/CountingReadFilter.rs"]
+mod counting_read_filter;
+#[path = "org/broadinstitute/hellbender/tools/walkers/variantutils/ValidateVariants.rs"]
+pub mod validate_variants;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/genomicsdb/GATKGenomicsDBUtils.rs"]
+mod gatk_genomicsdb_utils;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/genomicsdb/GenomicsDBOptions.rs"]
+mod genomicsdb_options;

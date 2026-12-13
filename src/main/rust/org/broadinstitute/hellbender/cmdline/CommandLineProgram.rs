@@ -630,7 +630,7 @@ fn field_values(
         }
         let mut tag=None;
         let v = env.with_local_frame(12, |env| resolveTag(env, tags, field, value, &mut tag))?;
-        let expands = matches!(field.name, "input" | "read-index")
+        let expands = matches!(field.name, "input" | "read-index" | "validation-type-to-exclude")
             || matches!(
                 field.cardinality,
                 Cardinality::ReadFilter(ReadFilterField { expand: true, .. })
@@ -1524,4 +1524,74 @@ pub(crate) fn verbosityValue(
         return Err(Failure(1,format!("Argument {} has a bad value: {v}. '{v}' is not a valid value for {}. Allowed values are {}",field.name,field.kind,text(env,&opts,"toString")?)));
     }
     Ok(val.map(str::to_owned))
+}
+
+pub(crate) fn run_native_command(
+    args: &[std::ffi::OsString],
+    instance_main: impl FnOnce(&mut JNIEnv, Vec<String>, bool) -> HtsResult<()>,
+) -> std::process::ExitCode {
+    use std::process::ExitCode;
+    let run = crate::read_runtime::with_command_jvm(|env, already_attached| {
+        let thread = env
+            .call_static_method(
+                "java/lang/Thread",
+                "currentThread",
+                "()Ljava/lang/Thread;",
+                &[],
+            )?
+            .l()?;
+        let previous = env
+            .call_method(
+                &thread,
+                "getContextClassLoader",
+                "()Ljava/lang/ClassLoader;",
+                &[],
+            )?
+            .l()?;
+        if previous.is_null() && !already_attached {
+            // JNI-attached native threads initially lack the application class loader installed by java.main.
+            let loader = env
+                .call_static_method(
+                    "java/lang/ClassLoader",
+                    "getSystemClassLoader",
+                    "()Ljava/lang/ClassLoader;",
+                    &[],
+                )?
+                .l()?;
+            env.call_method(
+                &thread,
+                "setContextClassLoader",
+                "(Ljava/lang/ClassLoader;)V",
+                &[(&loader).into()],
+            )?;
+        }
+        let result = platformArguments(env, args)
+            .and_then(|raw| instance_main(env, raw, already_attached))
+            .map_err(|error| commandLineException(env, error));
+        env.call_method(
+            &thread,
+            "setContextClassLoader",
+            "(Ljava/lang/ClassLoader;)V",
+            &[(&previous).into()],
+        )?;
+        match result {
+            Ok(()) => Ok(ExitCode::SUCCESS),
+            Err(Failure(code, message)) => {
+                let msg = if matches!(code, 1 | 2) {
+                    printDecoratedUserException(&message)
+                } else {
+                    message
+                };
+                printErrorLine(env, &msg)?;
+                Ok(ExitCode::from(code))
+            }
+        }
+    });
+    match run {
+        Ok(code) => code,
+        Err(Failure(code, msg)) => {
+            eprintln!("{msg}");
+            ExitCode::from(code)
+        }
+    }
 }

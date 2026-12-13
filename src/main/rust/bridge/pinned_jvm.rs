@@ -10,9 +10,56 @@ pub(crate) fn verified_classpath(dir: &Path, manifest: &str) -> Result<String, S
     let dir = dir
         .canonicalize()
         .map_err(|e| format!("Java dependency directory: {e}"))?;
+    // The variant CLI uses the release's large cloud-provider archive for NIO
+    // and logging. Verify the same complete archive before starting the JVM.
+    let variant_cloud = manifest.contains("  rugatk-variant-usage.jar\n")
+        && manifest.contains("  rugatk-cloud-dependencies.jar\n");
+    if !variant_cloud || !verified_by_hashlib(&dir, manifest) {
+        verify_with_checksum_command(&dir, manifest)?;
+    }
+    let paths = manifest.lines().map(|line| {
+        dir.join(
+            line.split_once("  ")
+                .expect("embedded digest and filename")
+                .1,
+        )
+    });
+    env::join_paths(paths)
+        .map_err(|e| e.to_string())?
+        .into_string()
+        .map_err(|_| "Java classpath is not Unicode".into())
+}
+
+// The original Python launch environment already supplies hashlib. Compare the
+// individual digests in Rust. A missing accelerator or any disagreement goes
+// through the normal checksum command and its existing diagnostics.
+fn verified_by_hashlib(dir: &Path, manifest: &str) -> bool {
+    const DIGEST: &str = r#"import hashlib, sys
+for name in sys.argv[1:]:
+    digest = hashlib.sha256()
+    with open(name, "rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    print(digest.hexdigest())
+"#;
+    let mut command = Command::new("python3");
+    command.args(["-I", "-S", "-c", DIGEST]).current_dir(dir);
+    let mut expected = String::new();
+    for line in manifest.lines() {
+        let (digest, name) = line.split_once("  ").expect("embedded digest and filename");
+        command.arg(name);
+        expected.push_str(digest);
+        expected.push('\n');
+    }
+    command.output().is_ok_and(|result| {
+        result.status.success() && result.stdout == expected.as_bytes()
+    })
+}
+
+fn verify_with_checksum_command(dir: &Path, manifest: &str) -> Result<(), String> {
     let mut child = match Command::new("sha256sum")
         .args(["-c", "-"])
-        .current_dir(&dir)
+        .current_dir(dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -20,7 +67,7 @@ pub(crate) fn verified_classpath(dir: &Path, manifest: &str) -> Result<String, S
     {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Command::new("shasum")
             .args(["-a", "256", "-c", "-"])
-            .current_dir(&dir)
+            .current_dir(dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -42,15 +89,68 @@ pub(crate) fn verified_classpath(dir: &Path, manifest: &str) -> Result<String, S
             String::from_utf8_lossy(&check.stderr)
         ));
     }
-    let paths = manifest.lines().map(|line| {
-        dir.join(
-            line.split_once("  ")
-                .expect("embedded digest and filename")
-                .1,
-        )
-    });
-    env::join_paths(paths)
-        .map_err(|e| e.to_string())?
+    Ok(())
+}
+
+/// Pass the packaged launcher's user JVM options after the tool defaults.
+pub(crate) fn launcher_options<'a>(
+    mut builder: jni::InitArgsBuilder<'a>,
+) -> Result<jni::InitArgsBuilder<'a>, String> {
+    let Some(raw) = std::env::var_os("RUGATK_LAUNCHER_JVM_OPTIONS") else {
+        return Ok(builder);
+    };
+    // java -jar consumes command-line module options and selects the classpath
+    // from the final -jar option. The JNI invocation API takes joined values.
+    #[cfg(unix)]
+    let bytes = {
+        use std::os::unix::ffi::OsStringExt;
+        raw.into_vec()
+    };
+    #[cfg(not(unix))]
+    let bytes = raw
         .into_string()
-        .map_err(|_| "Java classpath is not Unicode".into())
+        .map_err(|_| "Unrepresentable launcher JVM option")?
+        .into_bytes();
+    let mut tokens = bytes.split(|b| *b == b'\n').filter(|s| !s.is_empty());
+    while let Some(token) = tokens.next() {
+        if matches!(token, b"-cp" | b"-classpath" | b"--class-path") {
+            tokens
+                .next()
+                .ok_or("Java classpath option requires a value")?;
+            continue;
+        }
+        if token.starts_with(b"--class-path=") {
+            continue;
+        }
+        let mut value = token.to_vec();
+        if matches!(
+            token,
+            b"--add-opens"
+                | b"--add-exports"
+                | b"--add-reads"
+                | b"--add-modules"
+                | b"--limit-modules"
+                | b"--module-path"
+                | b"-p"
+                | b"--upgrade-module-path"
+                | b"--patch-module"
+                | b"--enable-native-access"
+        ) {
+            if token == b"-p" {
+                value = b"--module-path".to_vec();
+            }
+            value.push(b'=');
+            value.extend_from_slice(tokens.next().ok_or("Java module option requires a value")?);
+        }
+        #[cfg(unix)]
+        {
+            builder =
+                builder.option_encoded(std::ffi::CString::new(value).map_err(|e| e.to_string())?);
+        }
+        #[cfg(not(unix))]
+        {
+            builder = builder.option(String::from_utf8(value).map_err(|e| e.to_string())?);
+        }
+    }
+    Ok(builder)
 }

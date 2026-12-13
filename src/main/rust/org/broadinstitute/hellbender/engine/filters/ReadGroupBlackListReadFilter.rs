@@ -12,3 +12,73 @@ pub(crate) const blackList: crate::command_line_program::Argument = crate::comma
         mutex: &[], allowed: &[],
     }),
 };
+
+#[cfg(feature = "htsjdk-jni")]
+#[allow(non_snake_case)]
+pub(crate) fn parseReadGroupFilters(
+    raw: &[String],
+) -> crate::reference_types::HtsResult<Vec<(String, String)>> {
+    let mut filters = Vec::new();
+    for expression in raw {
+        let (tag, value) = expression.split_once(':').ok_or_else(|| {
+            crate::reference_types::Failure(
+                2,
+                format!("Invalid read group filter: {expression}, format is <TAG>:<SUBSTRING>"),
+            )
+        })?;
+        if tag.encode_utf16().count() != 2 {
+            return Err(crate::reference_types::Failure(
+                2,
+                format!("Tag is not two characters: {expression}, format is <TAG>:<SUBSTRING>"),
+            ));
+        }
+        filters.push((tag.to_owned(), value.to_owned()));
+    }
+    Ok(filters)
+}
+#[cfg(feature = "htsjdk-jni")]
+pub(crate) fn test(
+    read: &mut crate::sam_record_read::ReadData,
+    sam_header: &jni::objects::JObject,
+    terms: &[(String, String)],
+) -> crate::reference_types::HtsResult<bool> {
+    let Some(group) = read.getReadGroup()? else {
+        return Ok(true);
+    };
+    let id = read.env.new_string(group)?;
+    let row = read
+        .env
+        .call_method(
+            sam_header,
+            "getReadGroup",
+            "(Ljava/lang/String;)Lhtsjdk/samtools/SAMReadGroupRecord;",
+            &[(&id).into()],
+        )?
+        .l()?;
+    if row.is_null() {
+        return Ok(true);
+    }
+    for (tag, expected) in terms {
+        let actual = if matches!(tag.as_str(), "ID" | "RG") {
+            read.env
+                .call_method(&row, "getId", "()Ljava/lang/String;", &[])?
+                .l()?
+        } else {
+            let key = read.env.new_string(tag)?;
+            read.env
+                .call_method(
+                    &row,
+                    "getAttribute",
+                    "(Ljava/lang/String;)Ljava/lang/String;",
+                    &[(&key).into()],
+                )?
+                .l()?
+        };
+        if !actual.is_null()
+            && crate::reference_types::text(read.env, &actual, "toString")? == *expected
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}

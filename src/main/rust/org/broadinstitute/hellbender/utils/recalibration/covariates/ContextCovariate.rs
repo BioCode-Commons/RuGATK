@@ -111,3 +111,72 @@ pub fn maximumKeyValue(mismatchesContextSize: ContextSize, indelsContextSize: Co
     let length = mismatchesContextSize.0.max(indelsContextSize.0);
     i32::from(length) | createMask(ContextSize(length))
 }
+
+pub fn getStrandedOffset(isNegativeStrand: bool, offset: i32, readLength: i32) -> i32 {
+    if isNegativeStrand {
+        readLength.wrapping_sub(offset).wrapping_sub(1)
+    } else {
+        offset
+    }
+}
+
+/// Context configuration after the GATK constructor has validated its two sizes.
+pub struct ContextCovariate {
+    mismatchesContextSize: ContextSize,
+    indelsContextSize: ContextSize,
+    mismatchesKeyMask: i32,
+    indelsKeyMask: i32,
+}
+
+impl ContextCovariate {
+    pub fn new(mismatchesContextSize: ContextSize, indelsContextSize: ContextSize) -> Self {
+        Self {
+            mismatchesContextSize,
+            indelsContextSize,
+            mismatchesKeyMask: createMask(mismatchesContextSize),
+            indelsKeyMask: createMask(indelsContextSize),
+        }
+    }
+
+    /// The caller obtains strandedClippedBases using getStrandedClippedBytes.
+    /// addCovariate writes into the current column of PerReadCovariateMatrix.
+    pub fn recordValues<E>(
+        &self,
+        originalReadLength: i32,
+        strandedClippedBases: &[u8],
+        negativeStrand: bool,
+        recordIndelValues: bool,
+        mut addCovariate: impl FnMut(i32, i32, i32, i32) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mismatches = getReadContextAtEachPosition(
+            strandedClippedBases,
+            self.mismatchesContextSize,
+            self.mismatchesKeyMask,
+        );
+        let readLengthAfterClipping = strandedClippedBases.len() as i32;
+        if readLengthAfterClipping != originalReadLength {
+            for i in 0..originalReadLength {
+                addCovariate(0, 0, 0, i)?;
+            }
+        }
+        if recordIndelValues {
+            let indels = getReadContextAtEachPosition(
+                strandedClippedBases,
+                self.indelsContextSize,
+                self.indelsKeyMask,
+            );
+            for (i, (mismatch, indel)) in mismatches.into_iter().zip(indels).enumerate() {
+                let readOffset =
+                    getStrandedOffset(negativeStrand, i as i32, readLengthAfterClipping);
+                addCovariate(mismatch, indel, indel, readOffset)?;
+            }
+        } else {
+            for (i, mismatch) in mismatches.into_iter().enumerate() {
+                let readOffset =
+                    getStrandedOffset(negativeStrand, i as i32, readLengthAfterClipping);
+                addCovariate(mismatch, 0, 0, readOffset)?;
+            }
+        }
+        Ok(())
+    }
+}

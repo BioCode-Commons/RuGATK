@@ -174,14 +174,211 @@ pub(crate) fn emit_result(output: Option<&str>, result: &str) -> HtsResult<()> {
     Ok(())
 }
 
-pub(crate) fn run(
-    args: &[String],
-    contribution: fn(&mut ReadData) -> HtsResult<u64>,
-) -> HtsResult<()> {
-    let mut count = 0u64;
-    let output = visit(args, &mut |read, _| {
-        count += contribution(read)?;
+/// Propagate an HTSJDK exception thrown on the traversal thread through its JDK stream.
+#[cfg(feature = "htsjdk-jni")]
+fn apply_exception(read: &mut ReadData, error: Failure) -> Failure {
+    use crate::java_stack_trace::{self, CallerScope, Site};
+    let env = &mut *read.env;
+    if !env.exception_check().unwrap_or(false) {
+        return error;
+    }
+    let captured = (|| -> HtsResult<()> {
+        let original = env.exception_occurred()?;
+        env.exception_clear()?;
+        let jdk = crate::jexl_expression_read_tag_value_filter::stream_frames(
+            env, &read.obj, &original, true,
+        )?;
+        let apply_frame = Site::new(
+            "org.broadinstitute.hellbender.engine.ReadWalker",
+            "lambda$traverse$0",
+            "ReadWalker.java",
+            100,
+        )
+        .element(env)?;
+        env.throw(original)?;
+        java_stack_trace::append_external(env, &apply_frame)?;
+        for frame in jdk {
+            java_stack_trace::append_external(env, frame.as_obj())?;
+        }
         Ok(())
-    })?;
-    emit_result(output, &count.to_string())
+    })();
+    if let Err(problem) = captured {
+        return crate::reference_types::pending(env, problem);
+    }
+    java_stack_trace::diagnostic(env, error, &CallerScope::frames())
 }
+
+/// Preserve the JDK stream frames of an exception thrown by a ported ReadWalker.apply.
+#[cfg(feature = "htsjdk-jni")]
+#[cfg(feature = "htsjdk-jni")]
+mod filtering {
+    #![allow(non_snake_case)]
+    use super::{source, HtsResult, ReadData};
+    use jni::{objects::JObject, JNIEnv};
+    struct Filter<'a> {
+        name: &'a str,
+        invert: bool,
+        failed: u64,
+    }
+    fn getResolvedInstances(options: &crate::gatk_tool::cli::Options) -> Vec<Filter<'_>> {
+        let d = &options.read_filters;
+        let mut out = Vec::new();
+        if !d.disableToolDefaultReadFilters
+            && !d
+                .userDisabledReadFilterNames
+                .iter()
+                .any(|n| n == d.defaultReadFilter())
+        {
+            out.push(Filter {
+                name: d.defaultReadFilter(),
+                invert: false,
+                failed: 0,
+            });
+        }
+        for (names, invert) in [
+            (&d.userEnabledReadFilterNames, false),
+            (&d.userEnabledInvertedReadFilterNames, true),
+        ] {
+            for n in names {
+                if !out.iter().any(|f| f.name == n && f.invert == invert) {
+                    out.push(Filter {
+                        name: n,
+                        invert,
+                        failed: 0,
+                    });
+                }
+            }
+        }
+        if out.is_empty() {
+            out.push(Filter {
+                name: "AllowAllReadsReadFilter",
+                invert: false,
+                failed: 0,
+            });
+        }
+        out
+    }
+
+    // Validate the captured input interval before apply. The record retains its immutable
+    // contig in the local JNI frame until ProgressMeter samples the interval.
+    #[allow(non_snake_case)]
+    fn getReadInterval(read: &mut ReadData) -> HtsResult<Option<i32>> {
+        if !read.mapped()? {
+            return Ok(None);
+        }
+        let start = read.getStart()?;
+        if start <= 0 || read.getEnd()? < start {
+            return Ok(None);
+        }
+        Ok(Some(start))
+    }
+
+    pub(crate) fn traverse<'j>(
+        env: &mut JNIEnv<'j>,
+        engine: &crate::gatk_tool::GATKTool<'j>,
+        opt: &crate::gatk_tool::cli::Options,
+        header_obj: &JObject,
+        owner: &str,
+        meter: &mut crate::progress_meter::ProgressMeter,
+        mut apply: impl FnMut(&mut ReadData) -> HtsResult<()>,
+    ) -> HtsResult<()> {
+        let mut filters = getResolvedInstances(opt);
+        let header = source::getHeader(env, header_obj)?;
+        let mut total = 0;
+        let mut context = crate::read_filter_library::FilterContext::default();
+        if filters
+            .iter()
+            .any(|f| !f.invert && f.name == "ReadGroupBlackListReadFilter")
+        {
+            context.blacklist = crate::read_group_black_list_read_filter::parseReadGroupFilters(
+                opt.read_filters
+                    .arguments
+                    .get("read-group-black-list")
+                    .map(Vec::as_slice)
+                    .unwrap_or_default(),
+            )?;
+        }
+        let _stream =
+            crate::java_stack_trace::CallerScope::enter(&[crate::java_stack_trace::Site::new(
+                "org.broadinstitute.hellbender.engine.ReadWalker",
+                "traverse",
+                "ReadWalker.java",
+                98,
+            )]);
+        engine
+            .reads
+            .records(env, engine.bounds.as_ref(), &mut |read| {
+                total += 1;
+                let filter_count = filters.len();
+                for (index, filter) in filters.iter_mut().enumerate() {
+                    // ReadFilterNegate inherits setHeader; it does not initialize its delegate.
+                    let missing = jni::objects::JObject::null();
+                    let sam_header = if filter.invert { &missing } else { header_obj };
+                    if crate::read_filter_library::test(
+                        filter.name,
+                        read,
+                        &header,
+                        sam_header,
+                        opt,
+                        &mut context,
+                    )
+                    .map_err(|e| {
+                        if matches!(
+                            filter.name,
+                            "JexlExpressionReadTagValueFilter" | "ReadTagValueFilter" |
+                            "HmerQualitySymetricReadFilter" | "FlowBasedTPAttributeSymetricReadFilter"
+                        ) {
+                            crate::jexl_expression_read_tag_value_filter::propagate(
+                                read,
+                                e,
+                                index,
+                                filter_count,
+                                filter.invert,
+                            )
+                        } else {
+                            e
+                        }
+                    })? == filter.invert
+                    {
+                        filter.failed += 1;
+                        return Ok(());
+                    }
+                }
+                let interval = getReadInterval(read)?;
+                apply(read).map_err(|error| super::apply_exception(read, error))?;
+                let (env, contig) = read.retainedContig();
+                meter.update(env, |env| match interval {
+                    Some(start) => Ok(Some((
+                        env.get_string(contig.expect("mapped input contig"))?.into(),
+                        start,
+                    ))),
+                    None => Ok(None),
+                })
+            })?;
+        let mut summary = filters
+            .iter()
+            .map(|f| {
+                format!(
+                    "{} read(s) filtered by: {}{} ",
+                    f.failed,
+                    if f.invert { "NOT " } else { "" },
+                    f.name
+                )
+            })
+            .collect::<Vec<_>>();
+        if filters.len() > 1 {
+            summary.push(format!(
+                "{} total reads filtered out of {total} reads processed",
+                filters.iter().map(|f| f.failed).sum::<u64>()
+            ));
+        }
+        let mut message = summary.join("\n");
+        if filters.len() == 1 {
+            message.push('\n');
+        }
+        crate::logging_utils::log(env, owner, "info", &message)?;
+        Ok(())
+    }
+}
+#[cfg(feature = "htsjdk-jni")]
+pub(crate) use filtering::traverse;

@@ -36,3 +36,24 @@ pub(crate) const doNotRequireSoftClipsOnBothEnds: crate::command_line_program::A
         mutex: &[], allowed: &[],
     }),
 };
+
+#[cfg(feature = "htsjdk-jni")]
+pub(crate) fn test(
+    read: &mut crate::sam_record_read::ReadData,
+    minimum: i32,
+    one_end: bool,
+) -> crate::reference_types::HtsResult<bool> {
+    let mut aligned = 0i32;
+    let mut blocks = 0;
+    let mut previous_soft = false;
+    for (op, len) in read.getCigarElements()? {
+        let soft = op == "S";
+        if soft && !previous_soft {
+            blocks += 1
+        } else if matches!(op.as_str(), "M" | "I" | "X" | "EQ") {
+            aligned = aligned.wrapping_add(len);
+        }
+        previous_soft = soft;
+    }
+    Ok(aligned >= minimum || blocks < if one_end { 1 } else { 2 })
+}

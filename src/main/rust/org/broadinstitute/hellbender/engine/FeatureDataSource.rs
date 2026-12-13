@@ -9,7 +9,7 @@ use crate::{
 };
 use jni::{objects::JObject, JNIEnv};
 
-fn getSequenceDictionary<'a>(
+pub(crate) fn getSequenceDictionary<'a>(
     env: &mut JNIEnv<'a>,
     header: &JObject,
     path: &JObject,
@@ -32,6 +32,17 @@ fn getSequenceDictionary<'a>(
     Ok(JObject::null())
 }
 
+pub(crate) fn openVariantFeatureReader<'a>(
+    env: &mut JNIEnv<'a>,
+    path: &JObject,
+    raw: &str,
+) -> HtsResult<JObject<'a>> {
+    let codec = crate::feature_manager::getVariantCodec(env, path)?;
+    let location = env.new_string(raw)?;
+    Ok(env.call_static_method("htsjdk/tribble/AbstractFeatureReader","getFeatureReader",
+        "(Ljava/lang/String;Lhtsjdk/tribble/FeatureCodec;Z)Lhtsjdk/tribble/AbstractFeatureReader;",
+        &[(&location).into(),(&codec).into(),false.into()])?.l()?)
+}
 pub(crate) fn iterator(
     env: &mut JNIEnv,
     input: &str,
@@ -49,43 +60,38 @@ pub(crate) fn iterator_with_reference(
     reference_dict: &JObject,
     disable_dictionary_validation: bool,
 ) -> HtsResult<()> {
-    let hts = hts_path(env, input)?;
-    let path = nio(env, &hts)?;
-    let absolute = env
-        .call_method(&path, "toAbsolutePath", "()Ljava/nio/file/Path;", &[])?
-        .l()?;
-    let pathname = text(env, &absolute, "toString")?;
-    if !exists(env, &path)? {
-        let uri = env
-            .call_method(&absolute, "toUri", "()Ljava/net/URI;", &[])?
-            .l()?;
-        let uri = text(env, &uri, "toString")?;
-        return Err(Failure(
-            2,
-            format!("Couldn't read file {uri}. Error was: It doesn't exist."),
-        ));
-    }
-    let reader = env.new_object(
-        "htsjdk/variant/vcf/VCFFileReader",
-        "(Ljava/nio/file/Path;Z)V",
-        &[(&path).into(), false.into()],
+    let typed = walker.useFeatureCodec();
+    let FeatureReaderInput {
+        reader,
+        path,
+        pathname,
+        hasIndex: has_index,
+        supportsRandomAccess,
+    } = getFeatureReader(
+        env,
+        input,
+        Some("drivingVariantFile"),
+        typed,
+        walker.genomicsDBOptions(),
     )?;
     let result = (|| {
-        let has_index = env.call_method(&reader, "isQueryable", "()Z", &[])?.z()?;
-        let compressed = env.call_static_method(
-            "htsjdk/samtools/util/IOUtil", "hasBlockCompressedExtension", "(Ljava/nio/file/Path;)Z", &[(&path).into()]
-        )?.z()?;
-        if !has_index && compressed {
-            return Err(Failure(2, format!("An index is required but was not found for file drivingVariantFile:{pathname}. Support for unindexed block-compressed files has been temporarily disabled. Try running IndexFeatureFile on the input.")));
-        }
-        let header = env.call_method(&reader, "getFileHeader", "()Lhtsjdk/variant/vcf/VCFHeader;", &[])?.l()?;
-        if args.intervalsSpecified() || (!reference_dict.is_null() && !disable_dictionary_validation) {
+        let header=if typed {env.call_method(&reader,"getHeader","()Ljava/lang/Object;",&[])?}else{env.call_method(&reader,"getFileHeader","()Lhtsjdk/variant/vcf/VCFHeader;",&[])?}.l()?;
+        let secondary=walker.secondaryDictionary();
+        let master=walker.masterDictionary();
+        let reads=walker.readDictionary();
+        let read_dict=reads.as_ref().map(|(d,_)|d.as_obj());
+        let cram=reads.as_ref().is_some_and(|(_,cram)|*cram);
+        if secondary.is_some() || master.is_some() || reads.is_some() || walker.needsTraversalDictionary() || args.intervalsSpecified() || (!reference_dict.is_null() && !disable_dictionary_validation) {
             let feature_dict = getSequenceDictionary(env, &header, &path, has_index)?;
-            let dict = if !reference_dict.is_null() && (feature_dict.is_null() || isSequenceDictionaryFromIndex(env, &feature_dict)?) {
-                reference_dict
+            let fallback=master.as_ref().map(|m|m.as_obj()).or_else(||(!reference_dict.is_null()).then_some(reference_dict)).or(read_dict).unwrap_or(reference_dict);
+            let dict = if !fallback.is_null() && (feature_dict.is_null() || isSequenceDictionaryFromIndex(env, &feature_dict)?) {
+                fallback
+            } else if feature_dict.is_null() {
+                secondary.as_ref().map_or(&feature_dict,|d|d.as_obj())
             } else {
                 &feature_dict
             };
+            walker.setTraversalDictionary(env, dict)?;
             let intervals = if args.intervalsSpecified() {
               if dict.is_null() {
                 return Err(Failure(2, concat!(
@@ -99,13 +105,34 @@ pub(crate) fn iterator_with_reference(
             } else {
                 &[]
             };
-            if !disable_dictionary_validation && !reference_dict.is_null() && !feature_dict.is_null() {
-                let reference = crate::reference_types::get_sequences(env, reference_dict)?;
-                let features = crate::reference_types::get_sequences(env, &feature_dict)?;
-                crate::sequence_dictionary_utils::validateDictionaries("reference", &reference, "features", &features, false)?;
+            if !disable_dictionary_validation {
+                // GATKTool.validateSequenceDictionaries preserves source precedence and CRAM superset requirements.
+                let reference=(!reference_dict.is_null()).then_some(reference_dict);
+                let known=secondary.as_ref().map(|d|d.as_obj());
+                let driving=(!feature_dict.is_null()).then_some(&feature_dict);
+                let features=[known,driving];
+                if let Some(master)=&master {
+                    for (label,other,superset) in [("reads",read_dict,cram),("reference",reference,cram),("features",known,false),("features",driving,false)] {
+                        if let Some(other)=other {
+                            crate::gatk_tool::validateDictionaryObjects(env,"master sequence dictionary",master.as_obj(),label,other,superset)?;
+                        }
+                    }
+                }
+                if let (Some(reference),Some(reads))=(reference, read_dict) {
+                    crate::gatk_tool::validateDictionaryObjects(env,"reference",reference,"reads",reads,cram)?;
+                }
+                for feature in features.into_iter().flatten(){
+                    for (label,other) in [("reference",reference),("reads",read_dict),("best available",(!dict.is_null()).then_some(dict))]{
+                        if let Some(other)=other {
+                            if !env.is_same_object(other,feature)? {
+                                crate::gatk_tool::validateDictionaryObjects(env,label,other,"features",feature,false)?;
+                            }
+                        }
+                    }
+                }
             }
             if !intervals.is_empty() {
-                if !has_index {
+                if !supportsRandomAccess {
                     return Err(Failure(2, format!("Input {pathname} must support random access to enable traversal by intervals. If it's a file, please index it using the bundled tool IndexFeatureFile")));
                 }
                 walker.onTraversalStart(env, &header)?;
@@ -114,7 +141,7 @@ pub(crate) fn iterator_with_reference(
             }
         }
         walker.onTraversalStart(env, &header)?;
-        let it = env.call_method(&reader, "iterator", "()Lhtsjdk/samtools/util/CloseableIterator;", &[])?.l()?;
+        let it = env.call_method(&reader, "iterator", if typed {"()Lhtsjdk/tribble/CloseableTribbleIterator;"} else {"()Lhtsjdk/samtools/util/CloseableIterator;"}, &[])?.l()?;
         let pipeline=crate::variant_walker_base::VariantWalkerBase::new(walker);
         consume(env, &it, None, walker,&pipeline)
     })().map_err(|e| pending(env, e));
@@ -123,4 +150,213 @@ pub(crate) fn iterator_with_reference(
         .map(|_| ())
         .map_err(|e| pending(env, e.into()));
     result.and(closed)
+}
+
+pub(crate) use crate::genomicsdb_options::GenomicsDBOptions;
+pub(crate) struct FeatureReaderInput<'j> {
+    pub(crate) reader: JObject<'j>,
+    pub(crate) path: JObject<'j>,
+    pub(crate) pathname: String,
+    pub(crate) hasIndex: bool,
+    pub(crate) supportsRandomAccess: bool,
+}
+pub(crate) fn getFeatureReader<'j>(
+    env: &mut JNIEnv<'j>,
+    input: &str,
+    tag: Option<&str>,
+    typed: bool,
+    genomics: Option<GenomicsDBOptions>,
+) -> HtsResult<FeatureReaderInput<'j>> {
+    let source = if let (Some(options), Some(ws)) =
+        (genomics, crate::io_utils::getGenomicsDBPath(input))
+    {
+        let (reader, path, pathname) = getGenomicsDBFeatureReader(env, ws, tag, options.reference)?;
+        FeatureReaderInput {
+            reader,
+            path,
+            pathname: absoluteGenomicsDBURI(&pathname),
+            hasIndex: false,
+            supportsRandomAccess: true,
+        }
+    } else {
+        let hts = hts_path(env, input)?;
+        let path = nio(env, &hts)?;
+        let absolute = env
+            .call_method(&path, "toAbsolutePath", "()Ljava/nio/file/Path;", &[])?
+            .l()?;
+        let pathname = text(env, &absolute, "toString")?;
+        if !exists(env, &path)? {
+            let uri = env
+                .call_method(&absolute, "toUri", "()Ljava/net/URI;", &[])?
+                .l()?;
+            return Err(Failure(
+                2,
+                format!(
+                    "Couldn't read file {}. Error was: It doesn't exist.",
+                    text(env, &uri, "toString")?
+                ),
+            ));
+        }
+        let reader = if typed {
+            openVariantFeatureReader(env, &path, input)?
+        } else {
+            env.new_object(
+                "htsjdk/variant/vcf/VCFFileReader",
+                "(Ljava/nio/file/Path;Z)V",
+                &[(&path).into(), false.into()],
+            )?
+        };
+        let hasIndex = env.call_method(&reader, "isQueryable", "()Z", &[])?.z()?;
+        FeatureReaderInput {
+            reader,
+            path,
+            pathname,
+            hasIndex,
+            supportsRandomAccess: hasIndex,
+        }
+    };
+    // FeatureDataSource's block-compressed suffix restriction also applies to GenomicsDB.
+    if !source.hasIndex {
+        let raw = env.new_string(input)?;
+        let blocked = env
+            .call_static_method(
+                "htsjdk/samtools/util/IOUtil",
+                "hasBlockCompressedExtension",
+                "(Ljava/lang/String;)Z",
+                &[(&raw).into()],
+            )?
+            .z()?;
+        if blocked {
+            env.call_method(&source.reader, "close", "()V", &[])?;
+            let name = tag.map(|t| format!("{t}:")).unwrap_or_default();
+            return Err(Failure(2,format!("An index is required but was not found for file {name}{}. Support for unindexed block-compressed files has been temporarily disabled. Try running IndexFeatureFile on the input.",source.pathname)));
+        }
+    }
+    Ok(source)
+}
+
+fn absoluteGenomicsDBURI(workspace: &str) -> String {
+    if workspace.contains("://") {
+        format!("gendb.{workspace}")
+    } else {
+        format!("gendb://{workspace}")
+    }
+}
+/// FeatureDataSource.getGenomicsDBFeatureReader. GenomicsDB has a query interface and no Tribble index.
+#[allow(non_snake_case)]
+pub(crate) fn getGenomicsDBFeatureReader<'j>(
+    env: &mut JNIEnv<'j>,
+    ws: &str,
+    tag: Option<&str>,
+    reference: Option<&str>,
+) -> HtsResult<(JObject<'j>, JObject<'j>, String)> {
+    let rf = reference.ok_or_else(|| {
+        Failure(
+            2,
+            "You must provide a reference if you want to load from GenomicsDB".into(),
+        )
+    })?;
+    let reference = crate::io_utils::getPath(env, rf)?;
+    let absolute = env
+        .call_method(&reference, "toAbsolutePath", "()Ljava/nio/file/Path;", &[])?
+        .l()?;
+    let path = crate::io_utils::getPath(env, ws)?;
+    let absolute_ws = env
+        .call_method(&path, "toAbsolutePath", "()Ljava/nio/file/Path;", &[])?
+        .l()?;
+    let workspace = if ws.contains("://") {
+        ws.to_owned()
+    } else {
+        text(env, &absolute_ws, "toString")?
+    };
+    let options = env.new_object_array(0, "java/nio/file/LinkOption", JObject::null())?;
+    if env
+        .call_static_method(
+            "java/nio/file/Files",
+            "notExists",
+            "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+            &[(&path).into(), (&options).into()],
+        )?
+        .z()?
+    {
+        let name = tag.map(|s| format!("{s}:")).unwrap_or_default();
+        let absolute = absoluteGenomicsDBURI(&workspace);
+        return Err(Failure(
+            2,
+            format!("GenomicsDB workspace {name}{absolute} does not exist"),
+        ));
+    }
+    let child = |env: &mut JNIEnv<'j>, filename: &str| -> HtsResult<String> {
+        let child = env.new_string(filename)?;
+        let p = env
+            .call_method(
+                &absolute_ws,
+                "resolve",
+                "(Ljava/lang/String;)Ljava/nio/file/Path;",
+                &[(&child).into()],
+            )?
+            .l()?;
+        let issue = if !exists(env, &p)? {
+            Some("It doesn't exist.")
+        } else if !env
+            .call_static_method(
+                "java/nio/file/Files",
+                "isRegularFile",
+                "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+                &[(&p).into(), (&options).into()],
+            )?
+            .z()?
+        {
+            Some("It isn't a regular file")
+        } else if !env
+            .call_static_method(
+                "java/nio/file/Files",
+                "isReadable",
+                "(Ljava/nio/file/Path;)Z",
+                &[(&p).into()],
+            )?
+            .z()?
+        {
+            Some("It is not readable, check the file permissions")
+        } else {
+            None
+        };
+        if let Some(msg) = issue {
+            let uri = env.call_method(&p, "toUri", "()Ljava/net/URI;", &[])?.l()?;
+            return Err(Failure(
+                2,
+                format!(
+                    "Couldn't read file {}. Error was: {msg}",
+                    text(env, &uri, "toString")?
+                ),
+            ));
+        }
+        if workspace.contains("://") {
+            let uri = env.call_method(&p, "toUri", "()Ljava/net/URI;", &[])?.l()?;
+            text(env, &uri, "toString")
+        } else {
+            text(env, &p, "toString")
+        }
+    };
+    let callset = child(env, "callset.json")?;
+    let vidmap = child(env, "vidmap.json")?;
+    let header = child(env, "vcfheader.vcf")?;
+    let reference = text(env, &absolute, "toString")?;
+    let cfg = crate::gatk_genomicsdb_utils::createExportConfiguration(
+        env, &workspace, &reference, &callset, &vidmap, &header,
+    )?;
+    let codec = env.new_object("htsjdk/variant/vcf/VCFCodec", "()V", &[])?;
+    let none = env
+        .call_static_method("java/util/Optional", "empty", "()Ljava/util/Optional;", &[])?
+        .l()?;
+    let reader=match env.new_object("org/genomicsdb/reader/GenomicsDBFeatureReader","(Lorg/genomicsdb/model/GenomicsDBExportConfiguration$ExportConfiguration;Lhtsjdk/tribble/FeatureCodec;Ljava/util/Optional;)V",&[(&cfg).into(),(&codec).into(),(&none).into()]) {
+        Ok(r)=>r,
+        Err(e)=>{
+            if crate::reference_types::exception_if(env,"java/io/IOException")?.is_some() {
+                return Err(Failure(2,"Couldn't create GenomicsDBFeatureReader".into()));
+            }
+            return Err(e.into());
+        }
+    };
+    Ok((reader, path, workspace))
 }

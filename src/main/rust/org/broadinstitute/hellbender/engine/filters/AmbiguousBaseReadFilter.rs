@@ -36,3 +36,29 @@ pub(crate) const maxAmbiguousBases: crate::command_line_program::Argument = crat
         mutex: &["ambig-filter-frac"], allowed: &[],
     }),
 };
+
+#[cfg(feature = "htsjdk-jni")]
+pub(crate) fn test(
+    read: &mut crate::sam_record_read::ReadData,
+    maximum: Option<i32>,
+    fraction: f64,
+) -> crate::reference_types::HtsResult<bool> {
+    let limit = maximum.unwrap_or((read.getLength()? as f64 * fraction) as i32);
+    let obj = read
+        .env
+        .call_method(&read.obj, "getReadBases", "()[B", &[])?
+        .l()?;
+    let bases = read
+        .env
+        .convert_byte_array(jni::objects::JByteArray::from(obj))?;
+    let mut ambiguous = 0;
+    for base in bases {
+        if !crate::base_utils::isRegularBase(base) {
+            ambiguous += 1;
+            if ambiguous > limit {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}

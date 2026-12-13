@@ -23,3 +23,21 @@ pub(crate) const maxClippedBases: crate::command_line_program::Argument =
             },
         ),
     };
+
+#[cfg(feature = "htsjdk-jni")]
+pub(crate) fn test(
+    read: &mut crate::sam_record_read::ReadData,
+    maximum: i32,
+) -> crate::reference_types::HtsResult<bool> {
+    let cigar = read.getCigarElements()?;
+    let left = cigar
+        .iter()
+        .take_while(|e| matches!(e.0.as_str(), "S" | "H"))
+        .fold(0i32, |n, e| n.wrapping_add(e.1));
+    let right = cigar
+        .iter()
+        .rev()
+        .take_while(|e| matches!(e.0.as_str(), "S" | "H"))
+        .fold(0i32, |n, e| n.wrapping_add(e.1));
+    Ok(left <= maximum && right <= maximum)
+}

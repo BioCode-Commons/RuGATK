@@ -20,6 +20,31 @@ pub(crate) trait VariantWalker {
         crate::variant_transformer::VariantTransformer::identity()
     }
 
+    fn genomicsDBOptions(&self) -> Option<crate::feature_data_source::GenomicsDBOptions<'_>> {
+        None
+    }
+    fn useFeatureCodec(&self) -> bool {
+        false
+    }
+    fn readDictionary(&self) -> Option<(jni::objects::GlobalRef, bool)> {
+        None
+    }
+    fn masterDictionary(&self) -> Option<jni::objects::GlobalRef> {
+        None
+    }
+    fn secondaryDictionary(&self) -> Option<jni::objects::GlobalRef> {
+        None
+    }
+    fn needsTraversalDictionary(&self) -> bool {
+        false
+    }
+    fn setTraversalDictionary(
+        &mut self,
+        _env: &mut jni::JNIEnv,
+        _dictionary: &jni::objects::JObject,
+    ) -> crate::reference_types::HtsResult<()> {
+        Ok(())
+    }
     fn onTraversalStart(
         &mut self,
         _env: &mut jni::JNIEnv,
@@ -367,7 +392,7 @@ pub(crate) mod arguments {
     use crate::interval_argument_collection::IntervalArgumentCollection;
     use crate::reference_types::{Failure, HtsResult};
     use jni::JNIEnv;
-    const fn arg(
+    pub(crate) const fn arg(
         name: &'static str,
         short: &'static str,
         kind: &'static str,
@@ -381,9 +406,13 @@ pub(crate) mod arguments {
             doc: "",
         }
     }
-    const fn fields(interval_cardinality: Cardinality) -> [Argument; 10] {
+    pub(crate) const fn fields(interval_cardinality: Cardinality) -> [Argument; 14] {
         use Cardinality::{ManyOptional, Optional as Single};
         [
+            crate::command_line_program::QUIET,
+            crate::command_line_program::VERBOSITY,
+            crate::command_line_program::useJdkInflater,
+            crate::command_line_program::useJdkDeflater,
             arg("output", "O", "GATKPath", Single),
             arg("variant", "V", "GATKPath", Single),
             arg("reference", "R", "GATKPath", Single),
@@ -406,8 +435,8 @@ pub(crate) mod arguments {
             ),
         ]
     }
-    static OPTIONAL: [Argument; 10] = fields(Cardinality::ManyOptional);
-    static REQUIRED: [Argument; 10] = fields(Cardinality::ManyRequired);
+    static OPTIONAL: [Argument; 14] = fields(Cardinality::ManyOptional);
+    static REQUIRED: [Argument; 14] = fields(Cardinality::ManyRequired);
     #[derive(Default)]
     pub(crate) struct VariantArguments {
         pub input: Option<String>,
@@ -415,6 +444,8 @@ pub(crate) mod arguments {
         pub reference: Option<String>,
         pub intervals: IntervalArgumentCollection,
         pub disable_validation: bool,
+        output_set: bool,
+        input_set: bool,
     }
     fn required(name: &str) -> Failure {
         Failure(
@@ -422,7 +453,7 @@ pub(crate) mod arguments {
             format!("Argument {name} was missing: Argument '{name}' is required"),
         )
     }
-    fn integer(env: &mut JNIEnv, name: &str, value: &str) -> HtsResult<i32> {
+    pub(crate) fn integer(env: &mut JNIEnv, name: &str, value: &str) -> HtsResult<i32> {
         let s = env.new_string(value)?;
         match env.call_static_method(
             "java/lang/Integer",
@@ -452,12 +483,85 @@ pub(crate) mod arguments {
         requires_intervals: bool,
         include_conditional: &mut bool,
     ) -> HtsResult<Option<VariantArguments>> {
-        let fields = if requires_intervals {
+        parse_tool(
+            env,
+            tool,
+            args,
+            requires_intervals,
+            include_conditional,
+            &[],
+            |_, _, _| Ok(false),
+        )
+    }
+    pub(crate) fn parse_tool(
+        env: &mut JNIEnv,
+        tool: &str,
+        args: &[impl AsRef<std::ffi::OsStr>],
+        requires_intervals: bool,
+        include_conditional: &mut bool,
+        tool_fields: &[Argument],
+        mut set: impl FnMut(&mut JNIEnv, &Argument, &[String]) -> HtsResult<bool>,
+    ) -> HtsResult<Option<VariantArguments>> {
+        let common_fields = if requires_intervals {
             &REQUIRED
         } else {
             &OPTIONAL
         };
-        let values = match parseArgs(env, fields, args)? {
+        let fields = [common_fields.as_slice(), tool_fields].concat();
+        let mut verbosity = Some("INFO".to_owned());
+        let mut jdk_inflater = false;
+        let mut jdk_deflater = false;
+        let Some(result) = parse_fields(
+            env, tool, args, include_conditional, &fields,
+            |env, field, values, _| {
+                if set(env, field, values)? {
+                    return Ok(true);
+                }
+                let first = values.first().map(String::as_str);
+                match field.name {
+                    "QUIET" => {},
+                    "verbosity" => verbosity = crate::command_line_program::verbosityValue(env, field, first)?,
+                    "use-jdk-inflater" => jdk_inflater = first.is_some_and(|v| v.eq_ignore_ascii_case("true")),
+                    "use-jdk-deflater" => jdk_deflater = first.is_some_and(|v| v.eq_ignore_ascii_case("true")),
+                    _ => return Ok(false),
+                }
+                Ok(true)
+            },
+        )? else { return Ok(None); };
+        if tool == "VariantsToTable" && !result.output_set {
+            return Err(required("output"));
+        }
+        result.check_required(requires_intervals)?;
+        let package = match tool {
+            "CountFalsePositives" => "validation.",
+            "VariantsToTable" => "variantutils.",
+            _ => "",
+        };
+        let owner = format!("org.broadinstitute.hellbender.tools.walkers.{package}{tool}");
+        crate::logging_utils::setLoggingLevel(env, verbosity.as_deref().unwrap_or(""))?;
+        crate::command_line_program::instanceMainPostParseArgs(
+            env,
+            &owner,
+            None,
+            jdk_deflater,
+            jdk_inflater,
+        )?;
+        Ok(Some(result))
+    }
+    pub(crate) fn parse_fields(
+        env: &mut JNIEnv,
+        tool: &str,
+        args: &[impl AsRef<std::ffi::OsStr>],
+        include_conditional: &mut bool,
+        fields: &[Argument],
+        mut set_tool_field: impl FnMut(
+            &mut JNIEnv,
+            &Argument,
+            &[String],
+            Option<&str>,
+        ) -> HtsResult<bool>,
+    ) -> HtsResult<Option<VariantArguments>> {
+        let (values, tags) = match parseArgs(env, fields, args)? {
             ParsedArguments::Help => {
                 crate::command_line_program::print_usage(env, tool, "help")?;
                 println!("Tool returned:\n0");
@@ -467,13 +571,17 @@ pub(crate) mod arguments {
                 println!("The Genome Analysis Toolkit (GATK) v4.7.0.0\nHTSJDK Version: 5.0.0\nPicard Version: 3.5.0");
                 return Ok(None);
             }
-            ParsedArguments::Values(v, _) => v,
+            ParsedArguments::Values(v, tags) => (v, tags),
         };
         let mut input_set = false;
         let mut output_set = false;
         let mut result = VariantArguments::default();
+        result.intervals.use_walker_logger = true;
         for (field, values) in values {
             crate::command_line_program::validateGATKPaths(env, field, &values)?;
+            if set_tool_field(env, field, &values, tags.get(field.name).and_then(|v|v.last()).and_then(Option::as_deref))? {
+                continue;
+            }
             match field.name {
                 "intervals" => result.intervals.intervalStrings = values,
                 "exclude-intervals" => result.intervals.excludeIntervalStrings = values,
@@ -518,18 +626,23 @@ pub(crate) mod arguments {
             }
         }
         *include_conditional = false;
-        if requires_intervals && !output_set {
-            return Err(required("output"));
-        }
-        if !input_set {
-            return Err(required("variant"));
-        }
-        if requires_intervals && result.intervals.intervalStrings.is_empty() {
-            return Err(required("intervals"));
-        }
+        result.output_set = output_set;
+        result.input_set = input_set;
         Ok(Some(result))
     }
     impl VariantArguments {
+        pub(crate) fn check_required(&self, requires_intervals: bool) -> HtsResult<()> {
+            if requires_intervals && !self.output_set {
+                return Err(required("output"));
+            }
+            if !self.input_set {
+                return Err(required("variant"));
+            }
+            if requires_intervals && self.intervals.intervalStrings.is_empty() {
+                return Err(required("intervals"));
+            }
+            Ok(())
+        }
         pub fn input(&self) -> HtsResult<&str> {
             self.input.as_deref().ok_or_else(|| {
                 Failure(

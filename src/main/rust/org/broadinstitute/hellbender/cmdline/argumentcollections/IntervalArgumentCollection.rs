@@ -9,6 +9,7 @@ use crate::{
 use jni::{objects::JObject, JNIEnv};
 #[derive(Default)]
 pub(crate) struct IntervalArgumentCollection {
+    pub(crate) use_walker_logger: bool,
     traversalParameters: std::cell::OnceCell<(Vec<GenomeLoc>, bool)>,
     pub intervalStrings: Vec<String>,
     pub excludeIntervalStrings: Vec<String>,
@@ -80,43 +81,26 @@ impl IntervalArgumentCollection {
                     format!("Argument -L,-XL has a bad value: [{}], [{}]. The intervals specified for exclusion with -XL removed all territory specified by -L.",self.intervalStrings.join(", "),self.excludeIntervalStrings.join(", ")),
                 ));
             }
-            eprintln!(
-                "Initial include intervals span {before} loci; exclude intervals span {} loci",
-                coveredSize(&excl)
-            );
+            let excluded =
+                env.new_object("java/lang/Long", "(J)V", &[coveredSize(&excl).into()])?;
+            let initial = env.new_object("java/lang/Long", "(J)V", &[before.into()])?;
+            self.log_interval(
+                env,
+                "Initial include intervals span %d loci; exclude intervals span %d loci",
+                &[&initial, &excluded],
+            )?;
             let removed = before - coveredSize(&incl);
             let percent = (removed as f64) / (0.01 * (before as f64));
-            let a = env
-                .call_static_method(
-                    "java/lang/Long",
-                    "valueOf",
-                    "(J)Ljava/lang/Long;",
-                    &[removed.into()],
-                )?
-                .l()?;
-            let b = env
-                .call_static_method(
-                    "java/lang/Double",
-                    "valueOf",
-                    "(D)Ljava/lang/Double;",
-                    &[percent.into()],
-                )?
-                .l()?;
-            let fields = env.new_object_array(2, "java/lang/Object", &a)?;
-            env.set_object_array_element(&fields, 1, &b)?;
-            let template =
-                env.new_string("Excluding %d loci from original intervals (%.2f%% reduction)")?;
-            let line = env
-                .call_static_method(
-                    "java/lang/String",
-                    "format",
-                    "(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;",
-                    &[(&template).into(), (&fields).into()],
-                )?
-                .l()?;
-            eprintln!("{}", crate::reference_types::text(env, &line, "toString")?);
+            let removed = env.new_object("java/lang/Long", "(J)V", &[removed.into()])?;
+            let percent = env.new_object("java/lang/Double", "(D)V", &[percent.into()])?;
+            self.log_interval(
+                env,
+                "Excluding %d loci from original intervals (%.2f%% reduction)",
+                &[&removed, &percent],
+            )?;
         }
-        eprintln!("Processing {} bp from intervals", coveredSize(&incl));
+        let size = env.new_object("java/lang/Long", "(J)V", &[coveredSize(&incl).into()])?;
+        self.log_interval(env, "Processing %d bp from intervals", &[&size])?;
         let unmapped = incl.last() == Some(&GenomeLoc::UNMAPPED);
         if unmapped {
             incl.pop();
@@ -171,3 +155,19 @@ pub(crate) const intervalExclusionPadding: Argument = Argument {
     cardinality: Cardinality::Zero,
     doc: "Amount of padding (in bp) to add to each interval you are excluding.",
 };
+
+impl IntervalArgumentCollection {
+    fn log_interval(&self, env: &mut JNIEnv, pattern: &str, args: &[&JObject]) -> HtsResult<()> {
+        let message = crate::logging_utils::format(env, pattern, args)?;
+        if !self.use_walker_logger {
+            eprintln!("{message}");
+            return Ok(());
+        }
+        crate::logging_utils::log(
+            env,
+            "org.broadinstitute.hellbender.cmdline.argumentcollections.IntervalArgumentCollection",
+            "info",
+            &message,
+        )
+    }
+}

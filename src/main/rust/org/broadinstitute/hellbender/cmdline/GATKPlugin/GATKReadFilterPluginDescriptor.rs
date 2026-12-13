@@ -6,12 +6,20 @@ use super::{
 };
 use crate::{reference_types::HtsResult, sam_record_read::ReadData};
 
+const ALIGNMENT: &str = "AlignmentAgreesWithHeaderReadFilter";
+const SYMETRIC_TP: &str = "FlowBasedTPAttributeSymetricReadFilter";
+const SYMETRIC_QUAL: &str = "HmerQualitySymetricReadFilter";
+const VALID_TP: &str = "FlowBasedTPAttributeValidReadFilter";
 const WELLFORMED: &str = "WellformedReadFilter";
 const MAPPING: &str = "MappingQualityReadFilter";
 const LENGTH: &str = "ReadLengthReadFilter";
 const FRAGMENT: &str = "FragmentLengthReadFilter";
 
 pub(super) enum Filter {
+    Alignment,
+    SymetricTp,
+    SymetricQuality,
+    ValidTp(crate::flow_based_t_p_attribute_valid_read_filter::FlowBasedTPAttributeValidReadFilter),
     Wellformed,
     Mapping(MappingQualityReadFilter),
     Length(ReadLengthReadFilter),
@@ -21,6 +29,18 @@ pub(super) enum Filter {
 impl Filter {
     pub fn test(&self, read: &mut ReadData, header: &Header) -> HtsResult<bool> {
         Ok(match self {
+            Self::Alignment => {
+                return crate::alignment_agrees_with_header_read_filter::test(read, header)
+            }
+            Self::SymetricTp => {
+                return crate::flow_tp_symmetric_filter::FlowBasedTPAttributeSymetricReadFilter
+                    .test(read)
+            }
+            Self::SymetricQuality => {
+                return crate::hmer_quality_symmetric_filter::HmerQualitySymetricReadFilter
+                    .test(read)
+            }
+            Self::ValidTp(f) => return f.test(read),
             Self::Wellformed => return crate::wellformed_read_filter::test(read, header),
             Self::Mapping(f) => f.test(read.getMappingQuality()?),
             Self::Length(f) => f.test(read.getLength()? as i32),
@@ -32,6 +52,7 @@ impl Filter {
 #[derive(Default)]
 pub(super) struct FilterArguments<'a> {
     enabled: Vec<&'a str>,
+    max_hmer: Option<i32>,
     mapping_min: Option<i32>,
     mapping_max: Option<i32>,
     length_min: Option<i32>,
@@ -42,7 +63,17 @@ pub(super) struct FilterArguments<'a> {
 
 impl<'a> FilterArguments<'a> {
     pub fn enable(&mut self, name: &'a str) -> Result<(), String> {
-        if !matches!(name, WELLFORMED | MAPPING | LENGTH | FRAGMENT) {
+        if !matches!(
+            name,
+            WELLFORMED
+                | MAPPING
+                | LENGTH
+                | FRAGMENT
+                | ALIGNMENT
+                | SYMETRIC_TP
+                | SYMETRIC_QUAL
+                | VALID_TP
+        ) {
             return Err(format!("Unsupported read filter: {name}"));
         }
         if self.enabled.contains(&name) {
@@ -54,6 +85,7 @@ impl<'a> FilterArguments<'a> {
 
     pub fn number(&mut self, flag: &str) -> Option<&mut Option<i32>> {
         match flag {
+            "--read-filter-max-hmer" => Some(&mut self.max_hmer),
             "--minimum-mapping-quality" => Some(&mut self.mapping_min),
             "--maximum-mapping-quality" => Some(&mut self.mapping_max),
             "--min-read-length" => Some(&mut self.length_min),
@@ -70,6 +102,7 @@ impl<'a> FilterArguments<'a> {
         disable_wellformed: bool,
     ) -> Result<Vec<Filter>, String> {
         for (name, supplied) in [
+            (VALID_TP, self.max_hmer.is_some()),
             (
                 MAPPING,
                 self.mapping_min.is_some() || self.mapping_max.is_some(),
@@ -92,6 +125,10 @@ impl<'a> FilterArguments<'a> {
         let mut result = Vec::new();
         for name in self.enabled {
             result.push(match name {
+                ALIGNMENT => Filter::Alignment,
+                SYMETRIC_TP => Filter::SymetricTp,
+                SYMETRIC_QUAL => Filter::SymetricQuality,
+                VALID_TP => Filter::ValidTp(crate::flow_based_t_p_attribute_valid_read_filter::FlowBasedTPAttributeValidReadFilter(self.max_hmer.unwrap_or(12))),
                 WELLFORMED if disable_wellformed => {
                     return Err(format!("{name} is both enabled and disabled"))
                 }
@@ -188,11 +225,13 @@ pub(crate) mod header {
 
     #[derive(Default)]
     pub(crate) struct GATKReadFilterPluginDescriptor {
+        pub(crate) tool_default: Option<&'static str>,
         pub userEnabledReadFilterNames: Vec<String>,
         pub userEnabledInvertedReadFilterNames: Vec<String>,
         pub userDisabledReadFilterNames: Vec<String>,
         pub disableToolDefaultReadFilters: bool,
         pub arguments: BTreeMap<&'static str, Vec<String>>,
+        pub numbers: BTreeMap<&'static str, f64>,
         pub discovered: Vec<&'static str>,
     }
     /// Barclay discovers these additional GATK classes when configured to scan PathSeq;
@@ -211,7 +250,6 @@ pub(crate) mod header {
         }
         Ok(())
     }
-    const DEFAULT: &str = "WellformedReadFilter";
 
     fn list<'j>(env: &mut JNIEnv<'j>, values: &[String]) -> Result<JObject<'j>> {
         let r = env.new_object("java/util/ArrayList", "()V", &[])?;
@@ -281,11 +319,20 @@ pub(crate) mod header {
     fn error(message: String) -> Failure {
         Failure(1, message)
     }
-    fn warn(message: String) {
-        eprintln!("WARN  GATKReadFilterPluginDescriptor - {message}");
+    fn warn(env: &mut JNIEnv, message: String) -> Result<()> {
+        crate::logging_utils::log(
+            env,
+            "org.broadinstitute.hellbender.cmdline.GATKPlugin.GATKReadFilterPluginDescriptor",
+            "warn",
+            &message,
+        )
     }
 
     impl GATKReadFilterPluginDescriptor {
+        pub(crate) fn defaultReadFilter(&self) -> &'static str {
+            self.tool_default.unwrap_or("WellformedReadFilter")
+        }
+
         fn getAllUserEnabledReadFilterNames(&self) -> Vec<String> {
             self.userEnabledReadFilterNames
                 .iter()
@@ -295,11 +342,11 @@ pub(crate) mod header {
         }
         pub(crate) fn allowed(&self) -> Vec<String> {
             let mut enabled = self.getAllUserEnabledReadFilterNames();
-            enabled.push(DEFAULT.into());
+            enabled.push(self.defaultReadFilter().into());
             enabled
         }
         fn isDependentArgumentAllowed(&self, name: &str) -> bool {
-            name == DEFAULT
+            name == self.defaultReadFilter()
                 || self
                     .userEnabledReadFilterNames
                     .iter()
@@ -338,21 +385,36 @@ pub(crate) mod header {
                         };
                         if let Some((class, method, signature)) = conversion {
                             let string = env.new_string(v)?;
-                            if let Err(e) = env.call_static_method(
+                            let parsed = env.call_static_method(
                                 class,
                                 method,
                                 signature,
                                 &[(&string).into()],
-                            ) {
-                                if env.exception_check()? {
-                                    let ex = env.exception_occurred()?;
-                                    env.exception_clear()?;
-                                    if env.is_instance_of(&ex, "java/lang/NumberFormatException")? {
-                                        return Err(error(format!("Argument {} has a bad value: {v}. Failure constructing '{}' from the string '{v}'.",field.name,field.kind)));
-                                    }
-                                    env.throw(ex)?;
+                            );
+                            match parsed {
+                                Ok(value) => {
+                                    let number = match field.kind {
+                                        "Integer" => f64::from(value.i()?),
+                                        "Float" => f64::from(value.f()?),
+                                        "Double" => value.d()?,
+                                        _ => unreachable!("registered numeric conversions"),
+                                    };
+                                    self.numbers.insert(field.name, number);
                                 }
-                                return Err(e.into());
+                                Err(e) => {
+                                    if env.exception_check()? {
+                                        let ex = env.exception_occurred()?;
+                                        env.exception_clear()?;
+                                        if env.is_instance_of(
+                                            &ex,
+                                            "java/lang/NumberFormatException",
+                                        )? {
+                                            return Err(error(format!("Argument {} has a bad value: {v}. Failure constructing '{}' from the string '{v}'.",field.name,field.kind)));
+                                        }
+                                        env.throw(ex)?;
+                                    }
+                                    return Err(e.into());
+                                }
                             }
                         }
                         if !meta.allowed.is_empty() && !meta.allowed.contains(&v.as_str()) {
@@ -411,31 +473,42 @@ pub(crate) mod header {
                     "The read filter(s):  are both enabled and inverted".into(),
                 ));
             }
+            let default = self.defaultReadFilter();
             for n in &self.userDisabledReadFilterNames {
                 if !self.discovered.contains(&n.as_str()) {
                     return Err(error(format!(
                         "Illegal argument value: Disabled filter ({n}) does not exist"
                     )));
                 }
-                if n != DEFAULT {
-                    warn(format!("Disabled filter ({n}) is not enabled by this tool"));
+                if n != self.defaultReadFilter() {
+                    warn(
+                        env,
+                        format!("Disabled filter ({n}) is not enabled by this tool"),
+                    )?;
                 }
             }
-            if self.userEnabledReadFilterNames.iter().any(|s| s == DEFAULT) {
-                warn(format!(
-                    "Redundant enabled filter ({DEFAULT}) is enabled for this tool by default"
-                ));
+            if self
+                .userEnabledReadFilterNames
+                .iter()
+                .any(|s| s == self.defaultReadFilter())
+            {
+                warn(
+                    env,
+                    format!(
+                        "Redundant enabled filter ({default}) is enabled for this tool by default"
+                    ),
+                )?;
             }
             if !self.disableToolDefaultReadFilters
                 && self
                     .userEnabledInvertedReadFilterNames
                     .iter()
-                    .any(|s| s == DEFAULT)
+                    .any(|s| s == self.defaultReadFilter())
             {
-                return Err(error(format!("The read filter(s): [{DEFAULT}] exist as tool default filters and were inverted, disable tool default read filters in order to use this filter")));
+                return Err(error(format!("The read filter(s): [{default}] exist as tool default filters and were inverted, disable tool default read filters in order to use this filter")));
             }
             for n in &enabled {
-                if n != DEFAULT && !self.discovered.contains(&n.as_str()) {
+                if n != self.defaultReadFilter() && !self.discovered.contains(&n.as_str()) {
                     return Err(error(format!("Unrecognized read filter name: {n}")));
                 }
             }

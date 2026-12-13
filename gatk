@@ -74,7 +74,7 @@ def signal_handler(signal, frame):
     sys.exit(1)
 
 
-def main(args):
+def main(args, native=None):
     #suppress stack trace when killed by keyboard interrupt
     signal.signal(signal.SIGINT, signal_handler)
 
@@ -147,11 +147,7 @@ def main(args):
                 debugPort = 5005
   
 
-        javaOptions = getValueForArgument(args, "--java-options")
-        if javaOptions is not None:
-            i = args.index("--java-options")
-            del args[i] #remove javaOptions
-            del args[i] #and its parameter
+        javaOptions = takeJavaOptions(args)
 
         sparkRunner = getValueForArgument(args, "--spark-runner")
         if sparkRunner is not None:
@@ -174,7 +170,7 @@ def main(args):
             del sparkArgs[i] #and its parameter
             gatkArgs += ["--spark-master", sparkMaster]
 
-        runGATK(sparkRunner, sparkSubmitCommand, dryRun, gatkArgs, sparkArgs, javaOptions, debugPort, debugSuspend)
+        runGATK(sparkRunner, sparkSubmitCommand, dryRun, gatkArgs, sparkArgs, javaOptions, debugPort, debugSuspend, native)
 
     except GATKLaunchException as e:
         sys.stderr.write(str(e)+"\n")
@@ -202,19 +198,18 @@ def getGCloudSubmitCommand(gcloudCmd):
     else:
         return gcloudCmd
 
+def localJavaOptions(javaOptions, debugPort, debugSuspend):
+    options = [] if javaOptions is None else javaOptions.split()
+    if debugPort is not None:
+        options.append("-agentlib:jdwp=transport=dt_socket,server=y,suspend=" +
+                       ("y" if debugSuspend else "n") + ",address=" + str(debugPort))
+    return options
+
+
 def getLocalGatkRunCommand(javaOptions, debugPort, debugSuspend):
     localJarFromEnv = getJarFromEnv(GATK_LOCAL_JAR_ENV_VARIABLE)
 
-    # Add java options to our packaged local jar options
-    if javaOptions is not None:
-        PACKAGED_LOCAL_JAR_OPTIONS.extend(javaOptions.split())
-
-    if debugPort is not None:
-        if debugSuspend: 
-            PACKAGED_LOCAL_JAR_OPTIONS.extend(["-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=" + str(debugPort)])
-        else:
-            PACKAGED_LOCAL_JAR_OPTIONS.extend(["-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=" + str(debugPort)])
-            
+    PACKAGED_LOCAL_JAR_OPTIONS.extend(localJavaOptions(javaOptions, debugPort, debugSuspend))
 
     if localJarFromEnv is not None:
         return formatLocalJarCommand(localJarFromEnv)
@@ -354,7 +349,24 @@ def cacheJarOnGCS(jar, dryRun):
             return jar
 
 
-def runGATK(sparkRunner, suppliedSparkSubmitCommand, dryrun, gatkArgs, sparkArgs, javaOptions, debugPort, debugSuspend):
+def runGATK(sparkRunner, suppliedSparkSubmitCommand, dryrun, gatkArgs, sparkArgs, javaOptions, debugPort, debugSuspend, native=None):
+    if native is not None:
+        if sparkRunner in ("SPARK", "GCS"):
+            raise GATKLaunchException("The native backend does not implement distributed Spark traversal")
+        if sparkRunner is None or sparkRunner == "LOCAL":
+            env = os.environ.copy()
+            env.pop("RUGATK_LAUNCHER_JVM_OPTIONS", None)
+            options = localJavaOptions(javaOptions, debugPort, debugSuspend)
+            if options:
+                # Python str.split() excludes newlines from its tokens. exec preserves
+                # Unix argv bytes decoded with the filesystem surrogateescape handler.
+                env["RUGATK_LAUNCHER_JVM_OPTIONS"] = "\n".join(options)
+            cmd = [native] + gatkArgs + sparkArgs
+            try:
+                runCommand(cmd, dryrun, env)
+            except OSError as error:
+                raise GATKLaunchException("Could not start RuGATK: " + str(error))
+            return
     if sparkRunner is None or sparkRunner == "LOCAL":
         cmd = getLocalGatkRunCommand(javaOptions, debugPort, debugSuspend) + gatkArgs + sparkArgs
         runCommand(cmd, dryrun)
@@ -397,7 +409,7 @@ def runGATK(sparkRunner, suppliedSparkSubmitCommand, dryrun, gatkArgs, sparkArgs
     else:
         raise GATKLaunchException("Value: " + sparkRunner + " is not a valid value for --spark-runner.  Choose one of LOCAL, SPARK, GCS")
 
-def runCommand(cmd, dryrun):
+def runCommand(cmd, dryrun, environment=None):
     if dryrun:
         print("\nDry run:\n")
 
@@ -411,7 +423,7 @@ def runCommand(cmd, dryrun):
     else:
         sys.stderr.write( "\nRunning:\n")
         sys.stderr.write("    " + " ".join(cmd)+"\n")
-        gatk_env = os.environ.copy()
+        gatk_env = (os.environ if environment is None else environment).copy()
         gatk_env["SUPPRESS_GCLOUD_CREDS_WARNING"] = "true"
         check_call(cmd, env=gatk_env)
 
@@ -435,6 +447,14 @@ def getSplitArgs(args):
 
 def isDryRun(args):
     return "--dry-run" in args
+
+
+def takeJavaOptions(args):
+    javaOptions = getValueForArgument(args, "--java-options")
+    if javaOptions is not None:
+        i = args.index("--java-options")
+        del args[i:i + 2]
+    return javaOptions
 
 
 def getValueForArgument(args, argument):
@@ -511,15 +531,9 @@ if __name__ == "__main__":
     # RuGATK extension. Select the native implementation explicitly so callers
     # can compare the same arguments with the pinned Java release.
     backend = os.environ.get("RUGATK_BACKEND", "upstream")
-    if backend == "rust":
-        executable = os.environ.get("RUGATK_BIN", os.path.join(script, "target", "release", "gatk-rs"))
-        try:
-            os.execvp(executable, [executable] + sys.argv[1:])
-        except OSError as error:
-            sys.exit("Could not start RuGATK: " + str(error))
-    elif backend != "upstream":
+    if backend not in ("rust", "upstream"):
         sys.exit("RUGATK_BACKEND must be rust or upstream")
-    main(sys.argv[1:])
-
-
-
+    native = None
+    if backend == "rust":
+        native = os.environ.get("RUGATK_BIN", os.path.join(script, "target", "release", "gatk-rs"))
+    main(sys.argv[1:], native)

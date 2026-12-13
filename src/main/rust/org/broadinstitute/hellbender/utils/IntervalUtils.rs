@@ -138,24 +138,68 @@ mod selection {
                     &[],
                 )?
                 .l()?;
+            use crate::mru_caching_sam_sequence_dictionary::{
+                MRUCachingSAMSequenceDictionary, SequenceKey,
+            };
+            use jni::objects::JString;
+            use jni::signature::{Primitive, ReturnType};
+            if iter.is_null() {
+                return Err(jni::errors::Error::NullPtr("call_method obj argument").into());
+            }
+            let iterator = env.find_class("java/util/Iterator")?;
+            let locatable = env.find_class("htsjdk/samtools/util/Locatable")?;
+            let has_next = env.get_method_id(&iterator, "hasNext", "()Z")?;
+            let next = env.get_method_id(&iterator, "next", "()Ljava/lang/Object;")?;
+            let get_contig = env.get_method_id(&locatable, "getContig", "()Ljava/lang/String;")?;
+            let get_start = env.get_method_id(&locatable, "getStart", "()I")?;
+            let get_end = env.get_method_id(&locatable, "getEnd", "()I")?;
+            let get_length = env.get_method_id(
+                "htsjdk/samtools/SAMSequenceRecord",
+                "getSequenceLength",
+                "()I",
+            )?;
+            const INT: ReturnType = ReturnType::Primitive(Primitive::Int);
+            const BOOLEAN: ReturnType = ReturnType::Primitive(Primitive::Boolean);
+            let mut records = MRUCachingSAMSequenceDictionary::new(env, dict)?;
             let mut values = Vec::new();
-            while env.call_method(&iter, "hasNext", "()Z", &[])?.z()? {
+            // The iterator and its features implement the interfaces used to resolve these IDs.
+            while unsafe { env.call_method_unchecked(&iter, has_next, BOOLEAN, &[]) }?.z()? {
                 let region = env.with_local_frame(12, |env| -> Result<_> {
-                    let f = env
-                        .call_method(&iter, "next", "()Ljava/lang/Object;", &[])?
-                        .l()?;
-                    let name = text(env, &f, "getContig")?;
-                    let base = contig(env, dict, &name)?
-                        .ok_or_else(|| Failure(2, format!("Unknown contig: {name}")))?;
-                    let start = env.call_method(&f, "getStart", "()I", &[])?.i()?;
-                    let stop = env.call_method(&f, "getEnd", "()I", &[])?.i()?;
-                    if start < 1 || stop < start || (base.length != 0 && stop > base.length) {
+                    let feature =
+                        unsafe { env.call_method_unchecked(&iter, next, ReturnType::Object, &[]) }?.l()?;
+                    if feature.is_null() {
+                        return Err(jni::errors::Error::NullPtr("call_method obj argument").into());
+                    }
+                    let name = unsafe {
+                        env.call_method_unchecked(&feature, get_contig, ReturnType::Object, &[])
+                    }?
+                    .l()?;
+                    if name.is_null() {
+                        return Err(jni::errors::Error::NullPtr("get_object_class").into());
+                    }
+                    let name = JString::from(name);
+                    let key = SequenceKey::Contig(&name);
+                    if !records.isCached(env, key)? {
+                        if !records.hasContig(env, &name)? {
+                            let label: String = env.get_string(&name)?.into();
+                            return Err(Failure(2, format!("Unknown contig: {label}")));
+                        }
+                        records.getSequence(env, key)?;
+                    }
+                    let (rec, index) = records
+                        .cached_record()
+                        .ok_or_else(|| Failure(3, "null sequence record".into()))?;
+                    let length = unsafe { env.call_method_unchecked(rec, get_length, INT, &[]) }?.i()?;
+                    let start = unsafe { env.call_method_unchecked(&feature, get_start, INT, &[]) }?.i()?;
+                    let stop = unsafe { env.call_method_unchecked(&feature, get_end, INT, &[]) }?.i()?;
+                    if start < 1 || stop < start || (length != 0 && stop > length) {
                         return Err(Failure(2, "Feature is outside its reference contig".into()));
                     }
                     Ok(GenomeLoc {
                         start,
                         stop,
-                        ..base
+                        index,
+                        length,
                     })
                 })?;
                 values.push(region);

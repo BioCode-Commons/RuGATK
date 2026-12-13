@@ -37,7 +37,6 @@ mod native {
     use crate::{
         feature_data_source,
         gatk_variant_context_utils::{isTransition, GenotypeMergeType},
-        interval_argument_collection::IntervalArgumentCollection,
         reference_types::{pending, text, Failure, HtsResult},
         simple_interval::SimpleInterval,
         variant_walker::VariantWalker,
@@ -1162,106 +1161,104 @@ mod native {
             Ok(())
         }
     }
-    fn execute(env: &mut JNIEnv, argv: &[String]) -> HtsResult<()> {
+    fn execute(
+        env: &mut JNIEnv,
+        argv: &[impl AsRef<std::ffi::OsStr>],
+        conditional: &mut bool,
+    ) -> HtsResult<()> {
+        use crate::command_line_program::Cardinality::{Bool, ManyOptional};
+        use crate::variant_walker::arguments::{arg, parse_tool};
+        let fields = [
+            arg("fields", "F", "String", ManyOptional),
+            arg("genotype-fields", "GF", "String", ManyOptional),
+            arg("asFieldsToTake", "ASF", "String", ManyOptional),
+            arg("asGenotypeFieldsToTake", "ASGF", "String", ManyOptional),
+            arg("show-filtered", "raw", "Boolean", Bool),
+            arg("split-multi-allelic", "SMA", "Boolean", Bool),
+            arg("moltenize", "moltenize", "Boolean", Bool),
+            arg("error-if-missing-data", "EMD", "Boolean", Bool),
+        ];
         let mut opts = VariantsToTable::default();
-        let mut intervals = IntervalArgumentCollection::default();
-        let mut input = None;
-        let mut it = argv.iter().peekable();
-        while let Some(arg) = it.next() {
-            let (flag, inline) = arg
-                .split_once('=')
-                .map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
-            let toggle = match flag {
-                "--show-filtered" | "-raw" => Some(&mut opts.showFiltered),
-                "--split-multi-allelic" | "-SMA" => Some(&mut opts.splitMultiAllelic),
-                "--moltenize" | "-moltenize" => Some(&mut opts.moltenizeOutput),
-                "--error-if-missing-data" | "-EMD" => Some(&mut opts.errorIfMissingData),
-                _ => None,
-            };
-            if let Some(slot) = toggle {
-                let explicit = inline.or_else(|| {
-                    if it.peek().is_some_and(|s| {
-                        s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("false")
-                    }) {
-                        it.next().map(String::as_str)
-                    } else {
-                        None
+        let Some(arguments) = parse_tool(
+            env,
+            "VariantsToTable",
+            argv,
+            false,
+            conditional,
+            &fields,
+            |env, field, values| {
+                let enabled = values
+                    .first()
+                    .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+                let names = match field.name {
+                    "fields" => &mut opts.fieldsToTake,
+                    "genotype-fields" => &mut opts.genotypeFieldsToTake,
+                    "asFieldsToTake" => &mut opts.asFieldsToTake,
+                    "asGenotypeFieldsToTake" => &mut opts.asGenotypeFieldsToTake,
+                    "show-filtered" => {
+                        opts.showFiltered = enabled;
+                        return Ok(true);
                     }
-                });
-                *slot = match explicit {
-                    None => true,
-                    Some(v) if v.eq_ignore_ascii_case("true") => true,
-                    Some(v) if v.eq_ignore_ascii_case("false") => false,
-                    _ => return Err(Failure(1, format!("Invalid {flag} boolean"))),
+                    "split-multi-allelic" => {
+                        opts.splitMultiAllelic = enabled;
+                        return Ok(true);
+                    }
+                    "moltenize" => {
+                        opts.moltenizeOutput = enabled;
+                        return Ok(true);
+                    }
+                    "error-if-missing-data" => {
+                        opts.errorIfMissingData = enabled;
+                        return Ok(true);
+                    }
+                    _ => return Ok(false),
                 };
-                continue;
-            }
-            let v = inline
-                .or_else(|| it.next().map(String::as_str))
-                .ok_or_else(|| Failure(1, format!("{flag} requires a value")))?;
-            let invalid = || Failure(1, format!("Invalid {flag} value: {v}"));
-            match flag {
-                "-V" | "--variant" if input.is_none() => input = Some(v),
-                "-O" | "--output" if opts.out.is_empty() => opts.out = v.into(),
-                "-F" | "--fields" => opts.fieldsToTake.push(Name::new(env, v.into())?),
-                "-GF" | "--genotype-fields" => {
-                    opts.genotypeFieldsToTake.push(Name::new(env, v.into())?)
+                for value in values {
+                    names.push(Name::new(env, value.clone())?);
                 }
-                "-ASF" | "--asFieldsToTake" => opts.asFieldsToTake.push(Name::new(env, v.into())?),
-                "-ASGF" | "--asGenotypeFieldsToTake" => {
-                    opts.asGenotypeFieldsToTake.push(Name::new(env, v.into())?)
-                }
-                "-L" | "--intervals" => intervals.intervalStrings.push(v.to_owned()),
-                "-XL" | "--exclude-intervals" => {
-                    intervals.excludeIntervalStrings.push(v.to_owned())
-                }
-                "-ip" | "--interval-padding" if intervals.intervalPadding.is_none() => {
-                    intervals.intervalPadding = Some(v.parse().map_err(|_| invalid())?)
-                }
-                "-ixp" | "--interval-exclusion-padding"
-                    if intervals.intervalExclusionPadding.is_none() =>
-                {
-                    intervals.intervalExclusionPadding = Some(v.parse().map_err(|_| invalid())?)
-                }
-                "-isr" | "--interval-set-rule" if intervals.intervalSetRule.is_none() => {
-                    intervals.intervalSetRule = Some(v.parse().map_err(|_| invalid())?)
-                }
-                "-imr" | "--interval-merging-rule" if intervals.intervalMergingRule.is_none() => {
-                    intervals.intervalMergingRule = Some(v.parse().map_err(|_| invalid())?)
-                }
-                _ => {
-                    return Err(Failure(
-                        1,
-                        format!("Unsupported or duplicate argument {flag}"),
-                    ))
-                }
-            }
-        }
-        let input = input.ok_or_else(|| Failure(1, "missing -V/--variant".into()))?;
-        if opts.out.is_empty() {
-            return Err(Failure(1, "VariantsToTable requires -O/--output".into()));
-        }
+                Ok(true)
+            },
+        )?
+        else {
+            return Ok(());
+        };
+        let input = arguments.input()?;
+        opts.out = arguments.output.clone().unwrap_or_default();
         opts.drivingVariantName = input.to_owned();
-        let result = feature_data_source::iterator(env, input, &intervals, &mut opts)
-            .map_err(|e| pending(env, e));
+        let intervals = &arguments.intervals;
+        let result = if let Some(reference) = arguments.reference.as_deref() {
+            crate::reference_file_source::with_reference(env, reference, |env, reader| {
+                let dictionary = crate::reference_types::dictionary(env, reader)?;
+                feature_data_source::iterator_with_reference(
+                    env,
+                    input,
+                    intervals,
+                    &mut opts,
+                    &dictionary,
+                    arguments.disable_validation,
+                )
+            })
+        } else {
+            feature_data_source::iterator(env, input, intervals, &mut opts)
+        }
+        .map_err(|error| pending(env, error));
         if let Some(out) = opts.outputStream {
             env.call_method(out.as_obj(), "close", "()V", &[])?;
         }
         result
     }
     pub fn run_worker(env: &mut JNIEnv, args: &[String]) -> ExitCode {
-        match execute(env, args).map_err(|e| pending(env, e)) {
+        run_worker_os(env, args)
+    }
+    pub fn run_worker_os(env: &mut JNIEnv, args: &[impl AsRef<std::ffi::OsStr>]) -> ExitCode {
+        let mut conditional = true;
+        match execute(env, args, &mut conditional) {
             Ok(()) => ExitCode::SUCCESS,
-            Err(Failure(2, message)) => {
-                eprintln!("A USER ERROR has occurred: {message}");
-                ExitCode::from(2)
-            }
-            Err(Failure(code, message)) => {
-                eprintln!("{message}");
-                ExitCode::from(code)
+            Err(err) => {
+                crate::command_line_program::report(env, "VariantsToTable", err, conditional)
             }
         }
     }
 }
 #[cfg(feature = "htsjdk-jni")]
-pub use native::run_worker;
+pub use native::{run_worker, run_worker_os};

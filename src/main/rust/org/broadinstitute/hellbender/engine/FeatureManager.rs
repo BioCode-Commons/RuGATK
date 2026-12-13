@@ -67,8 +67,10 @@ fn gatkCandidate(
         let is_gencode = crate::gtf_codec::canDecodeGencode(env, path)?;
         let name = if is_gencode {
             "gtf.GencodeGtfCodec"
-        } else {
+        } else if crate::gtf_codec::ensembl::canDecode(env, path)? {
             "gtf.EnsemblGtfCodec"
+        } else {
+            return Ok(None);
         };
         return Ok(Some((name, GatkCodec::Gtf(is_gencode))));
     }
@@ -144,6 +146,21 @@ fn gatkCandidate(
     Ok(None)
 }
 pub(crate) fn getCodecForFile<'j>(env: &mut JNIEnv<'j>, path: &JObject) -> HtsResult<Codec<'j>> {
+    selectCodec(env, path, false)
+}
+
+// FeatureManager.getCodecForFile(Path, Class), selecting VariantContext data only.
+pub(crate) fn getVariantCodec<'j>(env: &mut JNIEnv<'j>, path: &JObject) -> HtsResult<JObject<'j>> {
+    match selectCodec(env, path, true)? {
+        Codec::Hts(codec) => Ok(codec),
+        Codec::Gatk(_) => unreachable!("no GATK-owned release codec returns VariantContext"),
+    }
+}
+fn selectCodec<'j>(
+    env: &mut JNIEnv<'j>,
+    path: &JObject,
+    variants_only: bool,
+) -> HtsResult<Codec<'j>> {
     let absolute = env
         .call_method(path, "toAbsolutePath", "()Ljava/nio/file/Path;", &[])?
         .l()?;
@@ -152,7 +169,51 @@ pub(crate) fn getCodecForFile<'j>(env: &mut JNIEnv<'j>, path: &JObject) -> HtsRe
         .l()?;
     let uri = text(env, &uri, "toString")?;
     let mut candidates = getCandidateCodecsForFile(env, &uri)?;
-    let own = gatkCandidate(env, path, &uri)?;
+    let mut own = gatkCandidate(env, path, &uri)?;
+    if variants_only && (!candidates.is_empty() || own.is_some()) {
+        let expected = env.find_class("htsjdk/variant/variantcontext/VariantContext")?;
+        let mut matching = Vec::new();
+        let mut observed = Vec::new();
+        for (name, codec) in candidates {
+            let feature = env
+                .call_method(&codec, "getFeatureType", "()Ljava/lang/Class;", &[])?
+                .l()?;
+            observed.push(text(env, &feature, "getSimpleName")?);
+            if env
+                .call_method(
+                    &expected,
+                    "isAssignableFrom",
+                    "(Ljava/lang/Class;)Z",
+                    &[(&feature).into()],
+                )?
+                .z()?
+            {
+                matching.push((name, codec));
+            }
+        }
+        candidates = matching;
+        if let Some((name, codec)) = own.take() {
+            let feature = match codec {
+                GatkCodec::Gtf(_) => "GencodeGtfFeature",
+                GatkCodec::RefSeq => "RefSeqFeature",
+                GatkCodec::Bci => name.trim_end_matches("BCICodec"),
+                GatkCodec::Baf => "BafEvidence",
+                GatkCodec::ReadDepth => "DepthEvidence",
+                GatkCodec::SiteDepth => "SiteDepth",
+                GatkCodec::SplitRead => "SplitReadEvidence",
+                GatkCodec::PairedEnd => "DiscordantPairEvidence",
+                GatkCodec::Pileup => "SAMPileupFeature",
+                GatkCodec::Count => "SimpleCount",
+                GatkCodec::Table => "TableFeature",
+                GatkCodec::Annotated(_) => "AnnotatedInterval",
+                GatkCodec::Xsv(_) => "XsvTableFeature",
+            };
+            observed.push(feature.into());
+        }
+        if candidates.is_empty() {
+            return Err(Failure(2,format!("File {uri} is of the wrong type. It should contain Features of type VariantContext, but instead contains Features of type(s): [{}]",observed.join(", "))));
+        }
+    }
     let selected = if candidates.is_empty() {
         let (name, _) = own.as_ref().ok_or_else(|| {
             Failure(

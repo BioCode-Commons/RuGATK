@@ -4,6 +4,7 @@ use crate::{
     reference_types::{Failure, HtsResult},
     simple_interval::SimpleInterval,
 };
+use crate::gencode_gtf_field_constants::*;
 use std::collections::BTreeMap;
 pub(super) fn malformed(message: impl std::fmt::Display) -> Failure {
     Failure(2, format!("Unknown file is malformed: {message}"))
@@ -72,7 +73,7 @@ impl GencodeGtfFeature {
                     format!("Expected a key/value pair but found several values {key}/{value}"),
                 ));
             }
-            if key == "exon_number" {
+            if key == EXON_NUMBER {
                 value = crate::feature_codec::parseInt(env, &value)
                     .map_err(|_| {
                         malformed(format!(
@@ -82,8 +83,8 @@ impl GencodeGtfFeature {
                     .to_string();
             }
             let key = match key {
-                "gene_biotype" => "gene_type",
-                "transcript_biotype" => "transcript_type",
+                GENE_BIOTYPE => GENE_TYPE,
+                TRANSCRIPT_BIOTYPE => TRANSCRIPT_TYPE,
                 v => v,
             };
             attrs.insert(key.to_owned(), value);
@@ -99,8 +100,8 @@ impl GencodeGtfFeature {
     }
     fn key(name: &str) -> &str {
         match name {
-            "gene_biotype" => "gene_type",
-            "transcript_biotype" => "transcript_type",
+            GENE_BIOTYPE => GENE_TYPE,
+            TRANSCRIPT_BIOTYPE => TRANSCRIPT_TYPE,
             name => name,
         }
     }
@@ -123,29 +124,29 @@ impl GencodeGtfFeature {
             fields[7]
         );
         let keys = [
-            "gene_id",
-            "transcript_id",
-            "gene_type",
-            "gene_status",
-            "gene_name",
-            "transcript_type",
-            "transcript_status",
-            "transcript_name",
-            "exon_number",
-            "exon_id",
-            "level",
+            GENE_ID,
+            TRANSCRIPT_ID,
+            GENE_TYPE,
+            GENE_STATUS,
+            GENE_NAME,
+            TRANSCRIPT_TYPE,
+            TRANSCRIPT_STATUS,
+            TRANSCRIPT_NAME,
+            EXON_NUMBER,
+            EXON_ID,
+            LEVEL,
         ];
         let mut values = Vec::new();
         for key in keys {
             if let Some(value) = self.attrs.get(key) {
                 match key {
-                    "exon_number" => {
+                    EXON_NUMBER => {
                         let n = value.parse::<i32>().expect("validated exon number");
                         if n != -1 {
                             values.push(format!("{key} {n};"))
                         }
                     }
-                    "level" => values.push(format!("{key} {value};")),
+                    LEVEL => values.push(format!("{key} {value};")),
                     _ => values.push(format!("{key} \"{value}\";")),
                 }
             }
@@ -168,17 +169,17 @@ impl GencodeGtfFeature {
             .to_owned()
     }
     pub fn valid_gene(&self, version: Option<i32>) -> bool {
-        ["gene_id", "gene_type", "gene_name"]
+        [GENE_ID, GENE_TYPE, GENE_NAME]
             .iter()
             .all(|k| self.attrs.contains_key(*k))
             && version.is_none_or(|v| {
                 matches!(self.source.as_str(), "ENSEMBL" | "HAVANA")
                     && (v >= 26
-                        || ["gene_status", "transcript_status"]
+                        || [GENE_STATUS, TRANSCRIPT_STATUS]
                             .iter()
                             .all(|k| self.attrs.contains_key(*k)))
                     && (v >= 21
-                        || ["transcript_id", "transcript_type", "transcript_name"]
+                        || [TRANSCRIPT_ID, TRANSCRIPT_TYPE, TRANSCRIPT_NAME]
                             .iter()
                             .all(|k| self.attrs.contains_key(*k)))
             })

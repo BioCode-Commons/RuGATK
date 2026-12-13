@@ -94,7 +94,11 @@ pub(crate) fn queryNextInterval(
                 .call_method(
                     reader,
                     "query",
-                    "(Ljava/lang/String;II)Lhtsjdk/samtools/util/CloseableIterator;",
+                    if walker.useFeatureCodec() {
+                        "(Ljava/lang/String;II)Lhtsjdk/tribble/CloseableTribbleIterator;"
+                    } else {
+                        "(Ljava/lang/String;II)Lhtsjdk/samtools/util/CloseableIterator;"
+                    },
                     &[
                         (&contig).into(),
                         interval.start.into(),

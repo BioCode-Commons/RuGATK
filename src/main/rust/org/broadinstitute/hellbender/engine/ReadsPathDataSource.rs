@@ -5,15 +5,51 @@ use crate::{
     sam_record_read::{Methods, ReadData},
 };
 use jni::{
-    objects::{JObject, JString},
+    objects::{GlobalRef, JMethodID, JObject, JString},
     signature::{Primitive, ReturnType},
     JNIEnv,
 };
 
-#[derive(Default)]
 pub(crate) struct Header {
+    pub(crate) sam_header: GlobalRef,
+    get_sequence_index: JMethodID,
+    // The header and java.lang.String are immutable throughout each read traversal.
+    last_sequence: std::cell::RefCell<Option<(GlobalRef, i32)>>,
     pub seqs: Vec<(String, i32)>,
     pub samples: Vec<Option<String>>,
+}
+impl Header {
+    #[allow(non_snake_case)]
+    pub(crate) fn cachedMappedSequenceIndex(
+        &self,
+        env: &mut JNIEnv,
+        name: &JObject,
+    ) -> HtsResult<Option<i32>> {
+        if let Some((previous, index)) = &*self.last_sequence.borrow() {
+            if env.is_same_object(previous.as_obj(), name)? {
+                return Ok(Some(*index));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Called only for a mapped read after its coordinates have been validated.
+    #[allow(non_snake_case)]
+    pub(crate) fn getSequenceIndex(&self, env: &mut JNIEnv, name: &JObject) -> HtsResult<i32> {
+        // SAFETY: resolved below as SAMFileHeader.getSequenceIndex(String):int on this header.
+        let id = unsafe {
+            env.call_method_unchecked(
+                self.sam_header.as_obj(),
+                self.get_sequence_index,
+                ReturnType::Primitive(Primitive::Int),
+                &[jni::sys::jvalue { l: name.as_raw() }],
+            )
+        }?
+        .i()?;
+        self.last_sequence
+            .replace(Some((env.new_global_ref(name)?, id)));
+        Ok(id)
+    }
 }
 pub(crate) type Dictionary = Vec<(String, i32)>;
 #[allow(non_snake_case)]
@@ -56,7 +92,7 @@ fn makeSamReaderFactory<'j>(
     Ok(factory)
 }
 #[allow(non_snake_case)]
-fn getHeader(env: &mut JNIEnv, h: &JObject) -> HtsResult<Header> {
+pub(crate) fn getHeader(env: &mut JNIEnv, h: &JObject) -> HtsResult<Header> {
     let d = dictionary(env, h)?;
     let seqs = get_sequences(env, &d)?;
     let groups = env
@@ -81,7 +117,17 @@ fn getHeader(env: &mut JNIEnv, h: &JObject) -> HtsResult<Header> {
             }
         })?)
     }
-    Ok(Header { seqs, samples })
+    Ok(Header {
+        seqs,
+        samples,
+        sam_header: env.new_global_ref(h)?,
+        get_sequence_index: env.get_method_id(
+            "htsjdk/samtools/SAMFileHeader",
+            "getSequenceIndex",
+            "(Ljava/lang/String;)I",
+        )?,
+        last_sequence: Default::default(),
+    })
 }
 fn close(env: &mut JNIEnv, obj: &JObject) -> HtsResult<()> {
     env.call_method(obj, "close", "()V", &[])
@@ -181,9 +227,19 @@ fn prepareIteratorsForTraversal<'j>(
     readers: &[JObject<'j>],
     merger: Option<&JObject>,
 ) -> HtsResult<JObject<'j>> {
+    use crate::java_stack_trace::{AtJavaSite, Site};
+    let site = |line| {
+        Site::new(
+            "org.broadinstitute.hellbender.engine.ReadsPathDataSource",
+            "prepareIteratorsForTraversal",
+            "ReadsPathDataSource.java",
+            line,
+        )
+    };
     let iterator = |env: &mut JNIEnv<'j>, r: &JObject| -> HtsResult<JObject<'j>> {
         Ok(env
-            .call_method(r, "iterator", "()Lhtsjdk/samtools/SAMRecordIterator;", &[])?
+            .call_method(r, "iterator", "()Lhtsjdk/samtools/SAMRecordIterator;", &[])
+            .at_pending(env, site(418))?
             .l()?)
     };
     let Some(merger) = merger else {
@@ -199,11 +255,12 @@ fn prepareIteratorsForTraversal<'j>(
             &[r.into(), (&it).into()],
         )?;
     }
-    Ok(env.new_object(
+    env.new_object(
         "htsjdk/samtools/MergingSamRecordIterator",
         "(Lhtsjdk/samtools/SamFileHeaderMerger;Ljava/util/Map;Z)V",
         &[merger.into(), (&map).into(), true.into()],
-    )?)
+    )
+    .at_pending(env, site(429))
 }
 pub(super) fn traverse(
     env: &mut JNIEnv,
@@ -309,8 +366,8 @@ pub(crate) mod jni_source {
     use jni::{objects::JObject, JNIEnv};
 
     pub(crate) struct ReadsPathDataSource<'j> {
-        readers: Vec<JObject<'j>>,
-        header_merger: Option<JObject<'j>>,
+        pub(super) readers: Vec<JObject<'j>>,
+        pub(super) header_merger: Option<JObject<'j>>,
     }
     impl<'j> ReadsPathDataSource<'j> {
         pub(crate) fn new(
@@ -369,13 +426,23 @@ pub(crate) mod jni_source {
                     let data_wrap=crate::bucket_utils::getPrefetchingWrapper(env,path,cloud_data)?;
                     let explicit=indices.get(i);
                     let index_wrap=crate::bucket_utils::getPrefetchingWrapper(env,explicit.unwrap_or(path),if cloud_index<0 {cloud_data}else{cloud_index})?;
-                    let reader=if let Some(index)=explicit {
+                    let (opened_reader, open_line) = if let Some(index) = explicit {
                         let src=env.call_static_method("htsjdk/samtools/SamInputResource","of","(Ljava/nio/file/Path;Ljava/util/function/Function;)Lhtsjdk/samtools/SamInputResource;",&[path.into(),(&data_wrap).into()])?.l()?;
                         env.call_method(&src,"index","(Ljava/nio/file/Path;Ljava/util/function/Function;)Lhtsjdk/samtools/SamInputResource;",&[index.into(),(&index_wrap).into()])?;
-                        env.call_method(factory,"open","(Lhtsjdk/samtools/SamInputResource;)Lhtsjdk/samtools/SamReader;",&[(&src).into()])?.l()?
-                    }else {
-                        env.call_method(factory,"open","(Ljava/nio/file/Path;Ljava/util/function/Function;Ljava/util/function/Function;)Lhtsjdk/samtools/SamReader;",&[path.into(),(&data_wrap).into(),(&index_wrap).into()])?.l()?
+                        (env.call_method(factory,"open","(Lhtsjdk/samtools/SamInputResource;)Lhtsjdk/samtools/SamReader;",&[(&src).into()]), 251)
+                    } else {
+                        (env.call_method(factory,"open","(Ljava/nio/file/Path;Ljava/util/function/Function;Ljava/util/function/Function;)Lhtsjdk/samtools/SamReader;",&[path.into(),(&data_wrap).into(),(&index_wrap).into()]), 245)
                     };
+                    let reader = opened_reader.map_err(|error| {
+                        use crate::java_stack_trace::{self, CallerScope, Site};
+                        const CLASS: &str = "org.broadinstitute.hellbender.engine.ReadsPathDataSource";
+                        let mut frames = vec![
+                            Site::new(CLASS, "<init>", "ReadsPathDataSource.java", open_line),
+                            Site::new(CLASS, "<init>", "ReadsPathDataSource.java", 181),
+                        ];
+                        frames.extend(CallerScope::frames());
+                        java_stack_trace::diagnostic(env, error.into(), &frames)
+                    })?.l()?;
                     env.call_method(&reader, "hasIndex", "()Z", &[])?;
                     source.readers.push(reader);
                 }
@@ -438,5 +505,166 @@ pub(crate) mod jni_source {
             }
             result
         }
+    }
+}
+
+impl<'j> jni_source::ReadsPathDataSource<'j> {
+    #[allow(non_snake_case)]
+    pub(crate) fn setTraversalBounds(&self, env: &mut JNIEnv, paths: &[String]) -> HtsResult<()> {
+        let mut missing = Vec::new();
+        for (reader, path) in self.readers.iter().zip(paths) {
+            if !env.call_method(reader, "hasIndex", "()Z", &[])?.z()? {
+                let hp = crate::gatk_path::parse(env,"input",path,None)?;
+                let p = crate::reference_types::nio(env, &hp)?;
+                missing.push(format!(
+                    "samtools index {}",
+                    crate::reference_types::text(env, &p, "toString")?
+                ));
+            }
+        }
+        if !missing.is_empty() {
+            return Err(Failure(2,format!("Traversal by intervals was requested but some input files are not indexed.\nPlease index all input files:\n\n{}\n",missing.join("\n"))));
+        }
+        Ok(())
+    }
+    pub(crate) fn records(
+        &self,
+        env: &mut JNIEnv<'j>,
+        bounds: Option<&crate::gatk_tool::TraversalBounds>,
+        visit: &mut dyn FnMut(&mut ReadData) -> HtsResult<()>,
+    ) -> HtsResult<()> {
+        if let Some((intervals, unmapped)) = bounds {
+            if !intervals.is_empty() {
+                self.query(env, Some(intervals), visit)?;
+            }
+            if *unmapped {
+                self.query(env, None, visit)?;
+            }
+            Ok(())
+        } else {
+            use crate::java_stack_trace::{self, AtJavaSite, CallerScope, Site};
+            let it = prepareIteratorsForTraversal(env, &self.readers, self.header_merger.as_ref())
+                .at_pending(env,Site::new("org.broadinstitute.hellbender.engine.ReadsPathDataSource","iterator","ReadsPathDataSource.java",336))
+                .map_err(|e|{
+                    if !env.exception_check().unwrap_or(false){return e;}
+                    let captured=(||->HtsResult<()>{
+                        let original=env.exception_occurred()?;env.exception_clear()?;
+                        let frame=crate::jexl_expression_read_tag_value_filter::iterable_spliterator_frame(env)?;
+                        env.throw(original)?;java_stack_trace::append_external(env,frame.as_obj())
+                    })();
+                    if let Err(error)=captured{return pending(env,error);}
+                    let mut frames=vec![Site::new("org.broadinstitute.hellbender.utils.Utils","stream","Utils.java",1182),Site::new("org.broadinstitute.hellbender.engine.GATKTool","getTransformedReadStream","GATKTool.java",393)];
+                    for mut site in CallerScope::frames(){
+                        if site.class=="org.broadinstitute.hellbender.engine.ReadWalker" && site.method=="traverse"{site.line=97;}
+                        frames.push(site);
+                    }
+                    java_stack_trace::diagnostic(env,e,&frames)
+                })?;
+            records(env, it, visit)
+        }
+    }
+    fn query(
+        &self,
+        env: &mut JNIEnv,
+        intervals: Option<&[(String, i32, i32)]>,
+        visit: &mut dyn FnMut(&mut ReadData) -> HtsResult<()>,
+    ) -> HtsResult<()> {
+        let map = env.new_object("java/util/LinkedHashMap", "()V", &[])?;
+        for reader in &self.readers {
+            let it = if let Some(intervals) = intervals {
+                let header = env
+                    .call_method(
+                        reader,
+                        "getFileHeader",
+                        "()Lhtsjdk/samtools/SAMFileHeader;",
+                        &[],
+                    )?
+                    .l()?;
+                let dict = crate::reference_types::dictionary(env, &header)?;
+                let seqs = crate::reference_types::get_sequences(env, &dict)?;
+                let mut contained = Vec::new();
+                for (name, start, end) in intervals {
+                    let index = env.new_string(name)?;
+                    let id = env
+                        .call_method(
+                            &dict,
+                            "getSequenceIndex",
+                            "(Ljava/lang/String;)I",
+                            &[(&index).into()],
+                        )?
+                        .i()?;
+                    if self.header_merger.is_some() {
+                        if id < 0 || *end > seqs[id as usize].1 {
+                            continue;
+                        }
+                    } else if id < 0 {
+                        return Err(Failure(
+                            2,
+                            format!("Contig {name} not present in reads sequence dictionary"),
+                        ));
+                    }
+                    contained.push((id, *start, *end));
+                }
+                if contained.is_empty() {
+                    continue;
+                }
+                let arr = env.new_object_array(
+                    contained.len() as i32,
+                    "htsjdk/samtools/QueryInterval",
+                    JObject::null(),
+                )?;
+                for (i, (id, start, end)) in contained.into_iter().enumerate() {
+                    let q = env.new_object(
+                        "htsjdk/samtools/QueryInterval",
+                        "(III)V",
+                        &[id.into(), start.into(), end.into()],
+                    )?;
+                    env.set_object_array_element(&arr, i as i32, &q)?;
+                    env.delete_local_ref(q)?;
+                }
+                let optimized = env
+                    .call_static_method(
+                        "htsjdk/samtools/QueryInterval",
+                        "optimizeIntervals",
+                        "([Lhtsjdk/samtools/QueryInterval;)[Lhtsjdk/samtools/QueryInterval;",
+                        &[(&arr).into()],
+                    )?
+                    .l()?;
+                env.call_method(
+                    reader,
+                    "queryOverlapping",
+                    "([Lhtsjdk/samtools/QueryInterval;)Lhtsjdk/samtools/SAMRecordIterator;",
+                    &[(&optimized).into()],
+                )?
+                .l()?
+            } else {
+                env.call_method(
+                    reader,
+                    "queryUnmapped",
+                    "()Lhtsjdk/samtools/SAMRecordIterator;",
+                    &[],
+                )?
+                .l()?
+            };
+            if self.header_merger.is_none() {
+                return records(env, it, visit);
+            }
+            env.call_method(
+                &map,
+                "put",
+                "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                &[reader.into(), (&it).into()],
+            )?;
+        }
+        if env.call_method(&map, "isEmpty", "()Z", &[])?.z()? {
+            return Ok(());
+        }
+        let merger = self.header_merger.as_ref().expect("multiple readers");
+        let it = env.new_object(
+            "htsjdk/samtools/MergingSamRecordIterator",
+            "(Lhtsjdk/samtools/SamFileHeaderMerger;Ljava/util/Map;Z)V",
+            &[merger.into(), (&map).into(), true.into()],
+        )?;
+        records(env, it, visit)
     }
 }

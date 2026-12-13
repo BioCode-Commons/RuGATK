@@ -71,9 +71,22 @@ pub(crate) fn with_dependencies<T>(
     lock: &str,
     use_env: impl FnOnce(&mut JNIEnv) -> Result<T, String>,
 ) -> Result<T, String> {
+    with_tool_dependencies(lock, true, use_env)
+}
+
+/// Argument-aware tools defer compression until after setting the logging level.
+pub(crate) fn with_tool_dependencies<T>(
+    lock: &str,
+    initialize_compression: bool,
+    use_env: impl FnOnce(&mut JNIEnv) -> Result<T, String>,
+) -> Result<T, String> {
     let classpath = classpath(lock)?;
     let vm = create_jvm(&classpath)?;
-    let result = in_verified_jvm(&vm, &classpath, use_env);
+    let result = if initialize_compression {
+        in_verified_jvm(&vm, &classpath, use_env)
+    } else {
+        with_verified_classpath(&vm, &classpath, use_env)
+    };
     // This worker owns the VM. The callback returns owned data and its JNI
     // attachment and local references have all been dropped before shutdown.
     let shutdown = unsafe { vm.destroy() }.map_err(|e| e.to_string());
@@ -84,15 +97,17 @@ pub(crate) fn with_dependencies<T>(
 
 pub(crate) fn create_jvm(classpath: &str) -> Result<JavaVM, String> {
     let option = format!("-Djava.class.path={classpath}");
-    let init = InitArgsBuilder::new()
-        .version(JNIVersion::V8)
-        .option(&option)
-        .option("-Dsamjdk.use_async_io_read_samtools=false")
-        .option("-Dsamjdk.use_async_io_write_samtools=true")
-        .option("-Dsamjdk.use_async_io_write_tribble=false")
-        .option("-Dsamjdk.compression_level=2")
-        .build()
-        .map_err(|e| e.to_string())?;
+    let init = pinned_jvm::launcher_options(
+        InitArgsBuilder::new()
+            .version(JNIVersion::V8)
+            .option("-Dsamjdk.use_async_io_read_samtools=false")
+            .option("-Dsamjdk.use_async_io_write_samtools=true")
+            .option("-Dsamjdk.use_async_io_write_tribble=false")
+            .option("-Dsamjdk.compression_level=2"),
+    )?
+    .option(&option)
+    .build()
+    .map_err(|e| e.to_string())?;
     JavaVM::new(init).map_err(|e| e.to_string())
 }
 

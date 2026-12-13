@@ -205,6 +205,31 @@ fn visit_graph(
     })
 }
 
+/// Append one captured external frame to every member of the pending throwable graph.
+pub(crate) fn append_external(env: &mut JNIEnv, frame: &JObject) -> HtsResult<()> {
+    visit_pending(env, |env, t| {
+        let old = JObjectArray::from(
+            env.call_method(t, "getStackTrace", "()[Ljava/lang/StackTraceElement;", &[])?
+                .l()?,
+        );
+        let len = env.get_array_length(&old)?;
+        let new = env.new_object_array(len + 1, "java/lang/StackTraceElement", JObject::null())?;
+        env.call_static_method(
+            "java/lang/System",
+            "arraycopy",
+            "(Ljava/lang/Object;ILjava/lang/Object;II)V",
+            &[(&old).into(), 0.into(), (&new).into(), 0.into(), len.into()],
+        )?;
+        env.set_object_array_element(&new, len, frame)?;
+        env.call_method(
+            t,
+            "setStackTrace",
+            "([Ljava/lang/StackTraceElement;)V",
+            &[(&new).into()],
+        )?;
+        Ok(())
+    })
+}
 fn extend_pending(env: &mut JNIEnv, frames: &[Site]) -> HtsResult<()> {
     visit_pending(env, |env, throwable| add_frames(env, throwable, frames))
 }
@@ -220,6 +245,38 @@ pub(crate) fn visit_pending(
         env.throw(throwable)?;
     }
     Ok(())
+}
+
+// The native catch site has no corresponding Java GATKException class on the production class path.
+// Carry its original checked cause on a JDK wrapper and render the Rust-owned type at the boundary.
+pub(crate) const GATK_EXCEPTION: &str = "org.broadinstitute.hellbender.exceptions.GATKException";
+// Also used by the SplitCRAM member of the shared GATK exception adapter.
+#[allow(dead_code)]
+pub(crate) fn io_wrapper(env: &mut JNIEnv, cause: &JObject, site: Site) -> HtsResult<Failure> {
+    let message = env
+        .call_method(cause, "getMessage", "()Ljava/lang/String;", &[])?
+        .l()?;
+    wrap_native_cause(env, cause, &message, GATK_EXCEPTION, site)
+}
+
+pub(crate) const READ_ATTRIBUTE_TYPE_MISMATCH: &str =
+    "org.broadinstitute.hellbender.exceptions.GATKException$ReadAttributeTypeMismatch";
+
+pub(crate) fn wrap_native_cause(
+    env: &mut JNIEnv,
+    cause: &JObject,
+    message: &JObject,
+    logical_class: &'static str,
+    site: Site,
+) -> HtsResult<Failure> {
+    let wrapper = env.new_object(
+        "java/lang/RuntimeException",
+        "(Ljava/lang/String;Ljava/lang/Throwable;)V",
+        &[message.into(), cause.into()],
+    )?;
+    add_frames(env, &wrapper, &[site])?;
+    env.throw(jni::objects::JThrowable::from(wrapper))?;
+    Ok(Failure(3, logical_class.into()))
 }
 
 pub(crate) fn diagnostic(env: &mut JNIEnv, error: Failure, frames: &[Site]) -> Failure {
@@ -245,7 +302,17 @@ pub(crate) fn diagnostic(env: &mut JNIEnv, error: Failure, frames: &[Site]) -> F
         env.call_method(&printer, "flush", "()V", &[])?;
         let trace = text(env, &writer, "toString")?;
         let trace = trace.strip_suffix('\n').unwrap_or(&trace);
-        Ok(trace.into())
+        if matches!(
+            error.1.as_str(),
+            GATK_EXCEPTION | READ_ATTRIBUTE_TYPE_MISMATCH
+        ) {
+            let suffix = trace
+                .strip_prefix("java.lang.RuntimeException")
+                .ok_or("missing native exception wrapper")?;
+            Ok(format!("{}{suffix}", error.1))
+        } else {
+            Ok(trace.into())
+        }
     })();
     match rendered {
         Ok(trace) => Failure(error.0, trace),
@@ -255,10 +322,22 @@ pub(crate) fn diagnostic(env: &mut JNIEnv, error: Failure, frames: &[Site]) -> F
 
 pub(crate) trait AtJavaSite<T> {
     fn at(self, env: &mut JNIEnv, site: Site) -> HtsResult<T>;
+    /// Extend a pending JDK throwable without decorating a native GATK user error.
+    fn at_pending(self, env: &mut JNIEnv, site: Site) -> HtsResult<T>;
 }
 impl<T, E: Into<Failure>> AtJavaSite<T> for Result<T, E> {
     fn at(self, env: &mut JNIEnv, site: Site) -> HtsResult<T> {
         self.map_err(|error| site.propagates(env, error))
+    }
+    fn at_pending(self, env: &mut JNIEnv, site: Site) -> HtsResult<T> {
+        self.map_err(|error| {
+            let error = error.into();
+            if env.exception_check().unwrap_or(false) {
+                site.propagates(env, error)
+            } else {
+                error
+            }
+        })
     }
 }
 

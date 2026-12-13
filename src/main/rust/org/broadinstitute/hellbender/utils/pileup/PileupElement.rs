@@ -1,0 +1,166 @@
+//! The CIGAR position and neighbouring-indel accessors of GATK 4.7.0.0 PileupElement.
+#![allow(non_snake_case)]
+
+use crate::cigar_utils::CigarElement;
+use std::fmt;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CigarIndexError {
+    pub index: i32,
+    pub size: usize,
+}
+
+impl fmt::Display for CigarIndexError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Index {} out of bounds for length {}",
+            self.index, self.size
+        )
+    }
+}
+
+impl std::error::Error for CigarIndexError {}
+
+/// The GATKRead operations used by PileupElement's CIGAR accessors.
+pub trait PileupRead {
+    fn numCigarElements(&self) -> i32;
+    fn getCigarElement(&self, index: i32) -> Result<&CigarElement, CigarIndexError>;
+}
+
+impl PileupRead for [CigarElement] {
+    fn numCigarElements(&self) -> i32 {
+        self.len() as i32
+    }
+
+    fn getCigarElement(&self, index: i32) -> Result<&CigarElement, CigarIndexError> {
+        self.get(index as usize).ok_or(CigarIndexError {
+            index,
+            size: self.len(),
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Direction {
+    Prev = -1,
+    Next = 1,
+}
+
+pub struct PileupElement<'a, R: PileupRead + ?Sized = [CigarElement]> {
+    read: &'a R,
+    offset: i32,
+    current_cigar_element: &'a CigarElement,
+    current_cigar_offset: i32,
+    offset_in_current_cigar: i32,
+}
+
+impl<'a, R: PileupRead + ?Sized> PileupElement<'a, R> {
+    pub fn new(
+        read: &'a R,
+        base_offset: i32,
+        current_element: &'a CigarElement,
+        current_cigar_offset: i32,
+        offset_in_current_cigar: i32,
+    ) -> Self {
+        Self {
+            read,
+            offset: base_offset,
+            current_cigar_element: current_element,
+            current_cigar_offset,
+            offset_in_current_cigar,
+        }
+    }
+
+    pub fn getRead(&self) -> &'a R {
+        self.read
+    }
+    pub fn getOffset(&self) -> i32 {
+        self.offset
+    }
+    pub fn getCurrentCigarElement(&self) -> &'a CigarElement {
+        self.current_cigar_element
+    }
+    pub fn getCurrentCigarOffset(&self) -> i32 {
+        self.current_cigar_offset
+    }
+    pub fn getOffsetInCurrentCigar(&self) -> i32 {
+        self.offset_in_current_cigar
+    }
+
+    pub fn isDeletion(&self) -> bool {
+        self.current_cigar_element.operator == b'D'
+    }
+    pub fn atEndOfCurrentCigar(&self) -> bool {
+        self.offset_in_current_cigar == self.current_cigar_element.length.wrapping_sub(1)
+    }
+    pub fn atStartOfCurrentCigar(&self) -> bool {
+        self.offset_in_current_cigar == 0
+    }
+
+    pub fn isBeforeDeletionStart(&self) -> Result<bool, CigarIndexError> {
+        Ok(!self.isDeletion()
+            && self.atEndOfCurrentCigar()
+            && self
+                .getNextOnGenomeCigarElement()?
+                .is_some_and(|e| e.operator == b'D'))
+    }
+    pub fn isAfterDeletionEnd(&self) -> Result<bool, CigarIndexError> {
+        Ok(!self.isDeletion()
+            && self.atStartOfCurrentCigar()
+            && self
+                .getPreviousOnGenomeCigarElement()?
+                .is_some_and(|e| e.operator == b'D'))
+    }
+
+    pub fn getPreviousOnGenomeCigarElement(
+        &self,
+    ) -> Result<Option<&CigarElement>, CigarIndexError> {
+        self.getNearestOnGenomeCigarElement(Direction::Prev)
+    }
+    pub fn getNextOnGenomeCigarElement(&self) -> Result<Option<&CigarElement>, CigarIndexError> {
+        self.getNearestOnGenomeCigarElement(Direction::Next)
+    }
+    fn getNearestOnGenomeCigarElement(
+        &self,
+        direction: Direction,
+    ) -> Result<Option<&CigarElement>, CigarIndexError> {
+        let increment = direction as i32;
+        let n = self.read.numCigarElements();
+        let mut i = self.current_cigar_offset.wrapping_add(increment);
+        while i >= 0 && i < n {
+            let e = self.read.getCigarElement(i)?;
+            if matches!(e.operator, b'M' | b'=' | b'X' | b'D') {
+                return Ok(Some(e));
+            }
+            i = i.wrapping_add(increment);
+        }
+        Ok(None)
+    }
+
+    fn getAdjacentOperator(&self, direction: Direction) -> Result<Option<u8>, CigarIndexError> {
+        let i = self.current_cigar_offset.wrapping_add(direction as i32);
+        if i < 0 || i >= self.read.numCigarElements() {
+            return Ok(None);
+        }
+        Ok(Some(self.read.getCigarElement(i)?.operator))
+    }
+    fn isImmediatelyAfter(&self, op: u8) -> Result<bool, CigarIndexError> {
+        Ok(self.atStartOfCurrentCigar() && self.getAdjacentOperator(Direction::Prev)? == Some(op))
+    }
+    fn isImmediatelyBefore(&self, op: u8) -> Result<bool, CigarIndexError> {
+        Ok(self.atEndOfCurrentCigar() && self.getAdjacentOperator(Direction::Next)? == Some(op))
+    }
+    pub fn isAfterInsertion(&self) -> Result<bool, CigarIndexError> {
+        self.isImmediatelyAfter(b'I')
+    }
+    pub fn isBeforeInsertion(&self) -> Result<bool, CigarIndexError> {
+        self.isImmediatelyBefore(b'I')
+    }
+    pub fn isAfterSoftClip(&self) -> Result<bool, CigarIndexError> {
+        self.isImmediatelyAfter(b'S')
+    }
+    pub fn isBeforeSoftClip(&self) -> Result<bool, CigarIndexError> {
+        self.isImmediatelyBefore(b'S')
+    }
+}

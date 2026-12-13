@@ -32,12 +32,21 @@ pub(crate) fn canDecode(env: &mut JNIEnv, path: &JObject) -> HtsResult<bool> {
     let base = env
         .call_method(path, "getFileName", "()Ljava/nio/file/Path;", &[])?
         .l()?;
-    if !text(env, &base, "toString")?
-        .to_ascii_lowercase()
-        .starts_with("gencode")
-    {
+    let name = env
+        .call_method(base, "toString", "()Ljava/lang/String;", &[])?
+        .l()?;
+    let name = text(env, &name, "toLowerCase")?;
+    if !name.starts_with("gencode") || !name.ends_with(".gtf") {
         return Ok(false);
     }
+    Ok(validateHeader(&readHeaderPrefix(env, path, |s| s.starts_with("##"))?).is_some())
+}
+
+pub(super) fn readHeaderPrefix(
+    env: &mut JNIEnv,
+    path: &JObject,
+    is_comment: impl Fn(&str) -> bool,
+) -> HtsResult<Vec<String>> {
     let opts = env.new_object_array(0, "java/nio/file/OpenOption", JObject::null())?;
     let input = env
         .call_static_method(
@@ -68,11 +77,11 @@ pub(crate) fn canDecode(env: &mut JNIEnv, path: &JObject) -> HtsResult<bool> {
         }
         let line: String = env.get_string(&obj)?.into();
         env.delete_local_ref(obj)?;
-        if !line.starts_with("##") {
+        if !is_comment(&line) {
             break;
         }
         prefix.push(line);
     }
     env.call_method(buffer, "close", "()V", &[])?;
-    Ok(validateHeader(&prefix).is_some())
+    Ok(prefix)
 }

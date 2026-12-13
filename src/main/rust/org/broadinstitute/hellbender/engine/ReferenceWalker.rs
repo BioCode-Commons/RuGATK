@@ -13,7 +13,7 @@ use jni::{
 };
 
 /// CachingIndexedFastaSequenceFile.getSubsequenceAt(String,long,long), for successive single-locus requests.
-struct Cache {
+pub(crate) struct Cache {
     contig: i32,
     start: i64,
     stop: i64,
@@ -21,6 +21,91 @@ struct Cache {
 }
 
 impl Cache {
+    pub(crate) fn new() -> Self {
+        Self {
+            contig: -1,
+            start: 0,
+            stop: -1,
+            bases: Vec::new(),
+        }
+    }
+
+    // CachingIndexedFastaSequenceFile.getSubsequenceAt, returning the requested slice.
+    pub(crate) fn subsequence(
+        &mut self,
+        env: &mut JNIEnv,
+        reference: &JObject,
+        dict: &JObject,
+        name: &str,
+        start: i32,
+        stop: i32,
+    ) -> HtsResult<Vec<u8>> {
+        let contig = env.new_string(name)?;
+        if i64::from(stop) - i64::from(start) + 1 > 1_000_000 {
+            let sequence = env
+                .call_method(
+                    reference,
+                    "getSubsequenceAt",
+                    "(Ljava/lang/String;JJ)Lhtsjdk/samtools/reference/ReferenceSequence;",
+                    &[
+                        (&contig).into(),
+                        i64::from(start).into(),
+                        i64::from(stop).into(),
+                    ],
+                )?
+                .l()?;
+            let arr = JByteArray::from(env.call_method(sequence, "getBases", "()[B", &[])?.l()?);
+            let mut bases = env.convert_byte_array(arr)?;
+            bases.make_ascii_uppercase();
+            convertIUPACtoN(&mut bases, true, start < 1).map_err(|e| Failure(2, e))?;
+            return Ok(bases);
+        }
+        let record = env
+            .call_method(
+                dict,
+                "getSequence",
+                "(Ljava/lang/String;)Lhtsjdk/samtools/SAMSequenceRecord;",
+                &[(&contig).into()],
+            )?
+            .l()?;
+        if record.is_null() {
+            let names = crate::reference_types::get_sequences(env, dict)?
+                .into_iter()
+                .map(|r| r.0)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(Failure(
+                2,
+                format!("Contig {name} not present in the sequence dictionary [{names}]\n"),
+            ));
+        }
+        let index = env
+            .call_method(&record, "getSequenceIndex", "()I", &[])?
+            .i()?;
+        let length = env
+            .call_method(&record, "getSequenceLength", "()I", &[])?
+            .i()?;
+        if stop > length {
+            return Err(Failure(3,format!("htsjdk.samtools.SAMException: Query asks for data past end of contig. Query contig {name} start:{start} stop:{stop} contigLength:{length}")));
+        }
+        if self.contig != index || i64::from(start) < self.start || i64::from(stop) > self.stop {
+            self.load(
+                env,
+                reference,
+                name,
+                i64::from(start),
+                GenomeLoc {
+                    index,
+                    length,
+                    start,
+                    stop,
+                },
+            )?;
+        }
+        let first = (i64::from(start) - self.start) as usize;
+        let last = (i64::from(stop) - self.start + 1) as usize;
+        Ok(self.bases[first..last].to_vec())
+    }
     fn load(
         &mut self,
         env: &mut JNIEnv,
@@ -68,12 +153,7 @@ pub(crate) fn traverse(
             all = createSetFromSequenceDictionary(env, &dict)?;
             &all
         };
-        let mut cache = Cache {
-            contig: -1,
-            start: 0,
-            stop: -1,
-            bases: Vec::new(),
-        };
+        let mut cache = Cache::new();
         for &interval in intervals {
             let name = env.with_local_frame(6, |env| -> HtsResult<_> {
                 let rec = env

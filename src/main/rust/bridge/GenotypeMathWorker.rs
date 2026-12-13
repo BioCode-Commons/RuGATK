@@ -187,8 +187,7 @@ fn serve() -> Result<(), String> {
     };
     let classpath = pinned_jvm::verified_classpath(&dir, LOCK)?;
     let option = format!("-Djava.class.path={classpath}");
-    let options = InitArgsBuilder::new()
-        .version(JNIVersion::V8)
+    let options = pinned_jvm::launcher_options(InitArgsBuilder::new().version(JNIVersion::V8))?
         .option(&option)
         .build()
         .map_err(|e| e.to_string())?;

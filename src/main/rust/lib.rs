@@ -1,6 +1,8 @@
 //! Native implementations mapped to the matching GATK source package paths.
 #[path = "org/broadinstitute/hellbender/tools/CountBases.rs"]
 pub mod count_bases;
+#[path = "org/broadinstitute/hellbender/tools/walkers/fasta/CountBasesInReference.rs"]
+pub mod count_bases_in_reference;
 #[path = "org/broadinstitute/hellbender/tools/CountReads.rs"]
 pub mod count_reads;
 #[path = "org/broadinstitute/hellbender/tools/walkers/CountVariants.rs"]
@@ -28,6 +30,8 @@ mod io_utils;
 pub mod pairhmm;
 #[path = "org/broadinstitute/hellbender/engine/ReadWalker.rs"]
 mod read_walker;
+#[path = "org/broadinstitute/hellbender/engine/ReferenceWalker.rs"]
+mod reference_walker;
 #[path = "org/broadinstitute/hellbender/utils/smithwaterman/SmithWatermanJavaAligner.rs"]
 pub mod smith_waterman;
 #[path = "org/broadinstitute/hellbender/engine/VariantWalker.rs"]

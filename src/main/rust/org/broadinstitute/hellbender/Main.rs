@@ -20,11 +20,12 @@ fn main() -> ExitCode {
         "FlagStat" => flag_stat::run(args),
         "GetSampleName" => get_sample_name::run(args),
         "CountReads" => count_reads::run(args),
+        "CountBasesInReference" => gatk_rs::count_bases_in_reference::run(args),
         "CountBases" => count_bases::run(args),
         "CountVariants" => count_variants::run(args),
         "VariantsToTable" => variants_to_table::run(args),
         "--list" | "--help" | "-h" if args.is_empty() => {
-            println!("CountBases\nCountReads\nCountVariants\nFastaAlternateReferenceMaker\nFastaReferenceMaker\nFlagStat\nGetSampleName\nVariantsToTable");
+            println!("CountBases\nCountBasesInReference\nCountReads\nCountVariants\nFastaAlternateReferenceMaker\nFastaReferenceMaker\nFlagStat\nGetSampleName\nVariantsToTable");
             Ok(())
         }
         "--version" if args.is_empty() => {

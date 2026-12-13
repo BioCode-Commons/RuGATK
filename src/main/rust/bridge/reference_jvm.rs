@@ -41,7 +41,10 @@ pub(crate) fn diagnostic(env: &mut JNIEnv, error: Error) -> String {
     detail.unwrap_or_else(|e| e.to_string())
 }
 
-const RELEASE_LOCK: &str = include_str!("reference-release.sha256");
+pub(crate) const RELEASE_LOCK: &str = concat!(
+    include_str!("reference-release.sha256"),
+    include_str!("read-release.sha256")
+);
 
 fn classpath() -> Result<String, String> {
     if let Some(dir) = env::var_os("RUGATK_REFERENCE_HTSJDK_DIR") {
@@ -104,5 +107,25 @@ pub(crate) fn in_verified_jvm<T>(
     if actual != classpath {
         return Err("JVM classpath differs from the verified HTSJDK classpath".into());
     }
+    instanceMainPostParseArgs(&mut env).map_err(|e| diagnostic(&mut env, e))?;
     use_env(&mut env)
+}
+
+#[allow(non_snake_case)]
+fn instanceMainPostParseArgs(env: &mut JNIEnv) -> JniResult<()> {
+    let deflater = env.new_object("com/intel/gkl/compression/IntelDeflaterFactory", "()V", &[])?;
+    env.call_static_method(
+        "htsjdk/samtools/util/BlockCompressedOutputStream",
+        "setDefaultDeflaterFactory",
+        "(Lhtsjdk/samtools/util/zip/DeflaterFactory;)V",
+        &[(&deflater).into()],
+    )?;
+    let inflater = env.new_object("com/intel/gkl/compression/IntelInflaterFactory", "()V", &[])?;
+    env.call_static_method(
+        "htsjdk/samtools/util/BlockGunzipper",
+        "setDefaultInflaterFactory",
+        "(Lhtsjdk/samtools/util/zip/InflaterFactory;)V",
+        &[(&inflater).into()],
+    )?;
+    Ok(())
 }

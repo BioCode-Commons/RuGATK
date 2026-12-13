@@ -34,7 +34,10 @@ pub fn trimIntervalToContig(
 }
 
 #[cfg(feature = "htsjdk-jni")]
-pub(crate) use selection::{getResolvedIntervals, loadIntervals};
+pub(crate) use selection::{
+    equateIntervals, getResolvedIntervals, loadIntervals, parseIntervalArguments,
+    sortAndMergeIntervals,
+};
 
 #[cfg(feature = "htsjdk-jni")]
 mod selection {
@@ -159,7 +162,7 @@ mod selection {
         Ok(value)
     }
 
-    fn parseIntervalArguments(
+    pub(crate) fn parseIntervalArguments(
         env: &mut JNIEnv,
         dict: &JObject,
         value: &str,
@@ -167,7 +170,7 @@ mod selection {
         if value.contains(';') {
             return Err(Failure(
                 1,
-                "Legacy semicolon interval syntax is not supported".into(),
+                format!("Argument -L {value} has a bad value: The legacy -L \"interval1;interval2\" syntax is no longer supported. Please use one -L argument for each interval or an interval file instead."),
             ));
         }
         let path = if value.starts_with("file:") || value.contains("://") {
@@ -213,9 +216,23 @@ mod selection {
                 }
             }
         }
+        if !file
+            && [".list", ".intervals"]
+                .iter()
+                .any(|ext| lower.ends_with(ext))
+        {
+            let uri = env
+                .call_method(&path, "toUri", "()Ljava/net/URI;", &[])?
+                .l()?;
+            let uri = text(env, &uri, "toString")?;
+            return Err(Failure(
+                2,
+                format!("Couldn't read file {uri}. Error was: The interval file does not exist."),
+            ));
+        }
         if lower.ends_with(".list") || lower.ends_with(".intervals") {
-            let path = text(env, &path, "toString")?;
-            let input = std::fs::File::open(&path).map_err(|e| Failure(2, e.to_string()))?;
+            let file_name = text(env, &path, "toString")?;
+            let input = std::fs::File::open(&file_name).map_err(|e| Failure(2, e.to_string()))?;
             let mut regions = Vec::new();
             for raw in BufReader::new(input).lines() {
                 let raw = raw.map_err(|e| Failure(2, e.to_string()))?;
@@ -225,14 +242,27 @@ mod selection {
                 }
             }
             if regions.is_empty() {
-                return Err(Failure(2, format!("Empty interval file: {path}")));
+                let uri = env
+                    .call_method(&path, "toUri", "()Ljava/net/URI;", &[])?
+                    .l()?;
+                let uri = text(env, &uri, "toString")?;
+                return Err(Failure(
+                    2,
+                    format!("File {uri} is malformed: It contains no intervals."),
+                ));
             }
             Ok(regions)
-        } else if file {
-            Err(Failure(
-                2,
-                format!("Unsupported interval feature source: {value}"),
-            ))
+        } else if std::path::Path::new(value).exists() {
+            let full = env
+                .call_method(&path, "toAbsolutePath", "()Ljava/nio/file/Path;", &[])?
+                .l()?;
+            let full = text(env, &full, "toString")?;
+            Err(Failure(2, format!(
+                concat!("Couldn't read file {0}. Error was: The file {0} exists, but does not contain Features ",
+                        "(ie., is not in a supported Feature file format such as vcf, bcf, bed, or interval_list), ",
+                        "and does not have one of the supported interval file extensions ([.list, .intervals]). ",
+                        "Please rename your file with the appropriate extension. If {0} is NOT supposed to be a file, ",
+                        "please move or rename the file at location {1}"), value, full)))
         } else {
             Ok(vec![parseGenomeLoc(env, value, dict)?])
         }
@@ -278,7 +308,10 @@ mod selection {
         }
         Ok(out)
     }
-    fn sortAndMergeIntervals(mut locs: Vec<GenomeLoc>, abutting: bool) -> Vec<GenomeLoc> {
+    pub(crate) fn sortAndMergeIntervals(
+        mut locs: Vec<GenomeLoc>,
+        abutting: bool,
+    ) -> Vec<GenomeLoc> {
         locs.sort_unstable();
         let mut out: Vec<GenomeLoc> = Vec::with_capacity(locs.len());
         for loc in locs {
@@ -294,6 +327,39 @@ mod selection {
         }
         out
     }
+    pub(crate) fn equateIntervals(
+        master: Vec<GenomeLoc>,
+        test: Vec<GenomeLoc>,
+        mut render: impl FnMut(GenomeLoc) -> Result<String>,
+    ) -> Result<Option<String>> {
+        // The Java iterator consumes a test head even if it covers more bases than the master.
+        let mut master = std::collections::VecDeque::from(master);
+        let mut test = test.into_iter();
+        while let Some(master_head) = master.pop_front() {
+            let test_head = test
+                .next()
+                .ok_or_else(|| Failure(3, "java.util.NoSuchElementException".into()))?;
+            if !test_head.overlapsP(master_head) {
+                return Ok(Some(format!(
+                    "Incompatible locs detected masterHead={}, testHead={}",
+                    render(master_head)?,
+                    render(test_head)?
+                )));
+            }
+            for part in master_head.subtract(test_head) {
+                master.push_front(part);
+            }
+        }
+        test.next()
+            .map(|head| {
+                Ok(format!(
+                    "Remaining elements found in test: first={}",
+                    render(head)?
+                ))
+            })
+            .transpose()
+    }
+
     fn getIntervalsWithFlanks(locs: Vec<GenomeLoc>, padding: i32) -> Result<Vec<GenomeLoc>> {
         let padded = locs
             .into_iter()

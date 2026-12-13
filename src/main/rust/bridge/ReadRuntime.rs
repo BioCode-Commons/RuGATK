@@ -3,10 +3,6 @@ use crate::reference_jvm::pinned_jvm;
 use crate::reference_types::{pending, Failure, HtsResult};
 use jni::JNIEnv;
 use std::{env, path::PathBuf};
-const RELEASE: &str = concat!(
-    include_str!("reference-release.sha256"),
-    include_str!("read-release.sha256")
-);
 pub(crate) fn with_jvm<T>(use_env: impl FnOnce(&mut JNIEnv) -> HtsResult<T>) -> HtsResult<T> {
     if env::var_os("RUGATK_IO").is_some_and(|m| m != "htsjdk") {
         return Err("RUGATK_IO must be htsjdk for the production backend".into());
@@ -24,7 +20,7 @@ pub(crate) fn with_jvm<T>(use_env: impl FnOnce(&mut JNIEnv) -> HtsResult<T>) -> 
             file
         }
     };
-    let classpath = pinned_jvm::verified_classpath(&dir, RELEASE)?;
+    let classpath = pinned_jvm::verified_classpath(&dir, crate::reference_jvm::RELEASE_LOCK)?;
     // HotSpot permits one VM per process. Public library callers may run several tools in succession.
     static VM: std::sync::Mutex<Option<std::sync::Arc<jni::JavaVM>>> = std::sync::Mutex::new(None);
     let jvm = {
@@ -37,27 +33,7 @@ pub(crate) fn with_jvm<T>(use_env: impl FnOnce(&mut JNIEnv) -> HtsResult<T>) -> 
         slot.as_ref().expect("VM initialized").clone()
     };
     crate::reference_jvm::in_verified_jvm(&jvm, &classpath, |env| {
-        Ok(instanceMainPostParseArgs(env)
-            .and_then(|()| use_env(env))
-            .map_err(|e| pending(env, e)))
+        Ok(use_env(env).map_err(|e| pending(env, e)))
     })
     .map_err(|e| Failure(1, e))?
-}
-#[allow(non_snake_case)]
-fn instanceMainPostParseArgs(env: &mut JNIEnv) -> HtsResult<()> {
-    let deflater = env.new_object("com/intel/gkl/compression/IntelDeflaterFactory", "()V", &[])?;
-    env.call_static_method(
-        "htsjdk/samtools/util/BlockCompressedOutputStream",
-        "setDefaultDeflaterFactory",
-        "(Lhtsjdk/samtools/util/zip/DeflaterFactory;)V",
-        &[(&deflater).into()],
-    )?;
-    let inflater = env.new_object("com/intel/gkl/compression/IntelInflaterFactory", "()V", &[])?;
-    env.call_static_method(
-        "htsjdk/samtools/util/BlockGunzipper",
-        "setDefaultInflaterFactory",
-        "(Lhtsjdk/samtools/util/zip/InflaterFactory;)V",
-        &[(&inflater).into()],
-    )?;
-    Ok(())
 }

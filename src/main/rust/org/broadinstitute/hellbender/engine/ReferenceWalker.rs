@@ -1,11 +1,11 @@
 //! CountBasesInReference uses the ReferenceWalker default single-locus window.
 use crate::{
     base_utils::convertIUPACtoN,
-    cached_reference::checkFastaPath,
     genome_loc::GenomeLoc,
     genome_loc_sorted_set::createSetFromSequenceDictionary,
     interval_argument_collection::IntervalArgumentCollection,
-    reference_types::{dictionary, hts_path, nio, pending, text, Failure, HtsResult},
+    reference_file_source::with_reference,
+    reference_types::{dictionary, text, Failure, HtsResult},
 };
 use jni::{
     objects::{JByteArray, JObject},
@@ -59,24 +59,8 @@ pub(crate) fn traverse(
     options: &IntervalArgumentCollection,
     mut apply: impl FnMut(&[u8]) -> HtsResult<()>,
 ) -> HtsResult<()> {
-    let hts = hts_path(env, raw)?;
-    let path = nio(env, &hts)?;
-    if let Some(reason) = checkFastaPath(env, &path)? {
-        return Err(Failure(2, reason));
-    }
-    let reader = env
-        .call_static_method(
-            "htsjdk/samtools/reference/ReferenceSequenceFileFactory",
-            "getReferenceSequenceFile",
-            "(Ljava/nio/file/Path;ZZ)Lhtsjdk/samtools/reference/ReferenceSequenceFile;",
-            &[(&path).into(), true.into(), true.into()],
-        )?
-        .l()?;
-    let result = (|| {
-        if !env.call_method(&reader, "isIndexed", "()Z", &[])?.z()? {
-            return Err(Failure(3, "Expected indexed FASTA".into()));
-        }
-        let dict = dictionary(env, &reader)?;
+    with_reference(env, raw, |env, reader| {
+        let dict = dictionary(env, reader)?;
         let all;
         let intervals = if options.intervalsSpecified() {
             &options.getTraversalParameters(env, &dict)?.0
@@ -105,7 +89,7 @@ pub(crate) fn traverse(
             let mut locus = i64::from(interval.start);
             while locus <= i64::from(interval.stop) {
                 if cache.contig != interval.index || locus < cache.start || locus > cache.stop {
-                    cache.load(env, &reader, &name, locus, interval)?;
+                    cache.load(env, reader, &name, locus, interval)?;
                 }
                 let stop = cache.stop.min(i64::from(interval.stop));
                 let start_index = (locus - cache.start) as usize;
@@ -119,11 +103,5 @@ pub(crate) fn traverse(
             }
         }
         Ok(())
-    })()
-    .map_err(|e| pending(env, e));
-    let closed = env
-        .call_method(&reader, "close", "()V", &[])
-        .map(|_| ())
-        .map_err(|e| pending(env, e.into()));
-    result.and(closed)
+    })
 }

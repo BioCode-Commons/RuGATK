@@ -182,3 +182,9 @@ pub fn run_read_cli(tool: &str, args: &[String]) -> std::process::ExitCode {
         }
     }
 }
+
+#[path = "org/broadinstitute/hellbender/tools/CompareIntervalLists.rs"]
+pub mod compare_interval_lists;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/ReferenceFileSource.rs"]
+mod reference_file_source;

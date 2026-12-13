@@ -3,6 +3,14 @@ use std::{env, process::ExitCode};
 
 use gatk_rs::{count_variants, variants_to_table};
 
+/// Version fields from the checksum-locked GATK 4.7.0.0 release manifest.
+#[allow(non_snake_case)]
+fn printVersionInfo() {
+    println!(
+        "The Genome Analysis Toolkit (GATK) v4.7.0.0\nHTSJDK Version: 5.0.0\nPicard Version: 3.5.0"
+    );
+}
+
 fn main() -> ExitCode {
     let argv: Vec<_> = env::args().skip(1).collect();
     let (tool, args) = match argv.split_first() {
@@ -12,7 +20,16 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if !matches!(tool.as_str(), "-h" | "--help")
+        && argv
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "-version" | "--version"))
+    {
+        printVersionInfo();
+        return ExitCode::SUCCESS;
+    }
     let result = match tool.as_str() {
+        "CompareIntervalLists" => return gatk_rs::compare_interval_lists::run_cli(args),
         "FastaReferenceMaker" => return gatk_rs::fasta_reference_maker::run_cli(args),
         "FastaAlternateReferenceMaker" => {
             return gatk_rs::fasta_alternate_reference_maker::run_cli(args)
@@ -24,14 +41,7 @@ fn main() -> ExitCode {
         "CountVariants" => return count_variants::run_cli(args),
         "VariantsToTable" => variants_to_table::run(args),
         "--list" | "--help" | "-h" if args.is_empty() => {
-            println!("CountBases\nCountBasesInReference\nCountReads\nCountVariants\nFastaAlternateReferenceMaker\nFastaReferenceMaker\nFlagStat\nGetSampleName\nVariantsToTable");
-            Ok(())
-        }
-        "--version" if args.is_empty() => {
-            println!(
-                "RuGATK {} (GATK 4.7.0.0 baseline)",
-                env!("CARGO_PKG_VERSION")
-            );
+            println!("CompareIntervalLists\nCountBases\nCountBasesInReference\nCountReads\nCountVariants\nFastaAlternateReferenceMaker\nFastaReferenceMaker\nFlagStat\nGetSampleName\nVariantsToTable");
             Ok(())
         }
         _ => Err(format!("unknown native tool or option: {tool}")),

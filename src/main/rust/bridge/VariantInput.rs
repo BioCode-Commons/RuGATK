@@ -12,6 +12,9 @@ fn main() -> ExitCode {
         "CountVariants" => {
             reference_jvm::with_jvm(|env| Ok(gatk_rs::count_variants::run_worker(env, args)))
         }
+        "VariantsToTable" => {
+            reference_jvm::with_jvm(|env| Ok(gatk_rs::variants_to_table::run_worker(env, args)))
+        }
         "records" => variant_records::run(args).map(|()| ExitCode::SUCCESS),
         _ => Err(format!("Unknown variant reader operation: {mode}")),
     };

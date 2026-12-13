@@ -4,6 +4,7 @@ use crate::{
     genome_loc::GenomeLoc,
     reference_types::{pending, text, HtsResult},
     simple_interval::SimpleInterval,
+    variant_walker::VariantWalker,
 };
 use jni::{
     objects::{JObject, JString},
@@ -18,7 +19,7 @@ pub(crate) fn consume(
     env: &mut JNIEnv,
     iterator: &JObject,
     previous: Option<&SimpleInterval>,
-    apply: &mut impl FnMut(&SimpleInterval),
+    walker: &mut impl VariantWalker,
 ) -> HtsResult<()> {
     let result = (|| {
         while env.call_method(iterator, "hasNext", "()Z", &[])?.z()? {
@@ -32,7 +33,7 @@ pub(crate) fn consume(
                 let interval = SimpleInterval::new(Some(&contig), start, stop)
                     .map_err(|e| crate::reference_types::Failure(3, e.to_string()))?;
                 if featureIsNovel(previous, &interval) {
-                    apply(&interval);
+                    walker.apply(env, &record, &interval)?;
                 }
                 Ok(())
             })?;
@@ -52,7 +53,7 @@ pub(crate) fn queryNextInterval(
     reader: &JObject,
     dict: &JObject,
     intervals: &[GenomeLoc],
-    apply: &mut impl FnMut(&SimpleInterval),
+    walker: &mut impl VariantWalker,
 ) -> HtsResult<()> {
     let mut previous = None;
     for interval in intervals {
@@ -82,7 +83,7 @@ pub(crate) fn queryNextInterval(
                     ],
                 )?
                 .l()?;
-            consume(env, &query, previous.as_ref(), apply)?;
+            consume(env, &query, previous.as_ref(), walker)?;
             SimpleInterval::new(Some(&name), interval.start, interval.stop)
                 .map_err(|e| crate::reference_types::Failure(3, e.to_string()))
         })?;

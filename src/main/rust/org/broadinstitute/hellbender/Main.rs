@@ -39,7 +39,7 @@ fn main() -> ExitCode {
             return gatk_rs::run_read_cli(tool, args)
         }
         "CountVariants" => return count_variants::run_cli(args),
-        "VariantsToTable" => variants_to_table::run(args),
+        "VariantsToTable" => return variants_to_table::run_cli(args),
         "--list" | "--help" | "-h" if args.is_empty() => {
             println!("CompareIntervalLists\nCountBases\nCountBasesInReference\nCountReads\nCountVariants\nFastaAlternateReferenceMaker\nFastaReferenceMaker\nFlagStat\nGetSampleName\nVariantsToTable");
             Ok(())

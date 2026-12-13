@@ -1,7 +1,7 @@
 //! Write complete local output artifacts before replacing any destination.
 use std::{
     fs::{self, File},
-    io::{BufWriter, ErrorKind, Write},
+    io::ErrorKind,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -60,24 +60,6 @@ fn same_file(left: &Path, right: &Path) -> bool {
         }
     }
     false
-}
-
-pub(crate) fn write_outputs<F>(paths: &[&Path], inputs: &[PathBuf], write: F) -> Result<(), String>
-where
-    F: FnOnce(&mut [BufWriter<File>]) -> Result<(), String>,
-{
-    write_output_paths(paths, inputs, |staged| {
-        let mut streams = staged
-            .iter()
-            .map(|path| File::options().write(true).open(path).map(BufWriter::new))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
-        write(&mut streams)?;
-        for stream in &mut streams {
-            stream.flush().map_err(|e| e.to_string())?;
-        }
-        Ok(())
-    })
 }
 
 pub(crate) fn write_output_paths<F>(

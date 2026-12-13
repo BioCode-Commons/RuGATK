@@ -62,7 +62,7 @@ pub(crate) fn check_io_mode() -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn open_variant_stream(args: &[&OsStr]) -> Result<JavaStream, String> {
+pub(crate) fn variant_command() -> Result<Command, String> {
     check_io_mode()?;
     let worker = match env::var_os("RUGATK_VARIANT_INPUT_BIN") {
         Some(path) => PathBuf::from(path),
@@ -70,7 +70,11 @@ pub(crate) fn open_variant_stream(args: &[&OsStr]) -> Result<JavaStream, String>
             .map_err(|e| format!("Cannot locate the Rust variant reader: {e}"))?
             .with_file_name(format!("gatk-variant-input{}", env::consts::EXE_SUFFIX)),
     };
-    pipe_output(Command::new(worker).arg("records").args(args))
+    Ok(Command::new(worker))
+}
+
+pub(crate) fn open_variant_stream(args: &[&OsStr]) -> Result<JavaStream, String> {
+    pipe_output(variant_command()?.arg("records").args(args))
 }
 
 fn pipe_output(command: &mut Command) -> Result<JavaStream, String> {

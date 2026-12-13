@@ -2,106 +2,27 @@
 use crate::{htsjdk_io, simple_interval::SimpleInterval};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
-use std::fs;
 use std::io::BufRead;
 pub(crate) const SITE_COLUMNS: [&str; 8] = [
     "#CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER", "INFO",
 ];
 
-#[derive(Default)]
-pub(crate) struct Options {
-    pub(crate) input: Option<String>,
-    pub(crate) output: Option<String>,
-    pub(crate) site: Vec<String>,
-    pub(crate) genotype: Vec<String>,
-    intervals: Vec<String>,
-    pub(crate) raw: bool,
-    pub(crate) split: bool,
-    pub(crate) molten: bool,
-    pub(crate) strict: bool,
-}
-
-impl Options {
-    pub(crate) fn parse(args: &[String], table: bool) -> Result<Self, String> {
-        let mut opts = Self::default();
-        let mut args = args.iter().peekable();
-        while let Some(arg) = args.next() {
-            let (name, inline) = arg
-                .split_once('=')
-                .map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
-            match name {
-                "-V" | "--variant" | "-O" | "--output" => {
-                    let value = inline
-                        .or_else(|| args.next().map(String::as_str))
-                        .filter(|v| !v.is_empty() && !v.starts_with('-'))
-                        .ok_or_else(|| format!("{name} requires a file"))?;
-                    let slot = if matches!(name, "-V" | "--variant") {
-                        &mut opts.input
-                    } else {
-                        &mut opts.output
-                    };
-                    if slot.replace(value.to_string()).is_some() {
-                        return Err(format!("duplicate {name}"));
-                    }
-                }
-                "-L" | "--intervals" => {
-                    let interval = inline
-                        .or_else(|| args.next().map(String::as_str))
-                        .filter(|v| !v.is_empty() && !v.starts_with('-'))
-                        .ok_or_else(|| format!("{name} requires an interval"))?;
-                    opts.intervals.push(interval.into());
-                }
-                "-F" | "--fields" | "-GF" | "--genotype-fields" if table => {
-                    let field = inline
-                        .or_else(|| args.next().map(String::as_str))
-                        .filter(|v| !v.is_empty() && !v.starts_with('-'))
-                        .ok_or_else(|| format!("{name} requires a field"))?;
-                    if matches!(name, "-F" | "--fields") {
-                        opts.site.push(field.into());
-                    } else {
-                        opts.genotype.push(field.into());
-                    }
-                }
-                "--show-filtered"
-                | "-raw"
-                | "--split-multi-allelic"
-                | "-SMA"
-                | "--moltenize"
-                | "-moltenize"
-                | "--error-if-missing-data"
-                | "-EMD"
-                    if table =>
-                {
-                    let value = match inline {
-                        Some(v) => v
-                            .parse::<bool>()
-                            .map_err(|_| format!("{name} expects true or false"))?,
-                        None if args
-                            .peek()
-                            .is_some_and(|v| matches!(v.as_str(), "true" | "false")) =>
-                        {
-                            args.next().unwrap() == "true"
-                        }
-                        None => true,
-                    };
-                    match name {
-                        "--show-filtered" | "-raw" => opts.raw = value,
-                        "--split-multi-allelic" | "-SMA" => opts.split = value,
-                        "--error-if-missing-data" | "-EMD" => opts.strict = value,
-                        _ => opts.molten = value,
-                    }
-                }
-                _ => return Err(format!("unsupported argument {name}")),
-            }
-        }
-        if opts.input.is_none() {
-            return Err("missing -V/--variant".into());
-        }
-        if table && opts.output.is_none() {
-            return Err("VariantsToTable requires -O/--output".into());
-        }
-        Ok(opts)
+#[cfg(feature = "htsjdk-jni")]
+#[allow(non_snake_case)]
+pub(crate) trait VariantWalker {
+    fn onTraversalStart(
+        &mut self,
+        _env: &mut jni::JNIEnv,
+        _header: &jni::objects::JObject,
+    ) -> crate::reference_types::HtsResult<()> {
+        Ok(())
     }
+    fn apply(
+        &mut self,
+        env: &mut jni::JNIEnv,
+        variant: &jni::objects::JObject,
+        location: &SimpleInterval,
+    ) -> crate::reference_types::HtsResult<()>;
 }
 
 // CLI traversal resolves contig names and open ends against the input dictionary.
@@ -142,22 +63,9 @@ pub(crate) fn parse_traversal_interval(
 
 pub(crate) struct Header {
     pub(crate) lengths: BTreeMap<String, i32>,
-    intervals: Vec<SimpleInterval>,
     pub(crate) info: Vec<(String, bool)>,
     pub(crate) format: Vec<String>,
     pub(crate) samples: Vec<String>,
-}
-
-impl Header {
-    pub(crate) fn overlaps(&self, record: &Record<'_>) -> bool {
-        if self.intervals.is_empty() {
-            return true;
-        }
-        let end = record.end;
-        self.intervals.iter().any(|i| {
-            record.columns[0] == i.getContig() && i.getStart() <= end && record.pos <= i.getEnd()
-        })
-    }
 }
 
 fn read_header(reader: &mut dyn BufRead) -> Result<Header, String> {
@@ -176,7 +84,6 @@ fn read_header(reader: &mut dyn BufRead) -> Result<Header, String> {
     }
     let mut header = Header {
         lengths: BTreeMap::new(),
-        intervals: Vec::new(),
         info: Vec::new(),
         format: Vec::new(),
         samples: Vec::new(),
@@ -294,7 +201,6 @@ pub(crate) struct Record<'a> {
     pub(crate) end: i32,
     pub(crate) reference: String,
     pub(crate) alts: Vec<String>,
-    pub(crate) info: BTreeMap<&'a str, &'a str>,
 }
 
 pub(crate) fn symbolic(allele: &str) -> bool {
@@ -391,7 +297,6 @@ impl<'a> Record<'a> {
             end,
             reference,
             alts,
-            info,
         })
     }
 
@@ -444,47 +349,4 @@ impl<'a> Record<'a> {
             })
             .collect()
     }
-
-    pub(crate) fn genotype_counts(&self, header: &Header) -> Result<[usize; 4], String> {
-        let mut counts = [0; 4]; // het, hom-ref, hom-alt, no-call
-        for i in 0..header.samples.len() {
-            let gt = self.genotype(i)?;
-            if gt.is_empty() {
-                continue;
-            }
-            if gt.iter().all(Option::is_none) {
-                counts[3] += 1;
-            } else if gt.iter().all(Option::is_some) {
-                if gt.iter().any(|a| a != &gt[0]) {
-                    counts[0] += 1;
-                } else if gt[0] == Some(0) {
-                    counts[1] += 1;
-                } else {
-                    counts[2] += 1;
-                }
-            }
-        }
-        Ok(counts)
-    }
-}
-
-pub(crate) fn open_input(opts: &Options) -> Result<(htsjdk_io::JavaStream, Header), String> {
-    let input = opts.input.as_deref().unwrap();
-    let (reader, mut header) = open_vcf(input, !opts.intervals.is_empty())?;
-    if !opts.intervals.is_empty() {
-        header.intervals = opts
-            .intervals
-            .iter()
-            .map(|i| parse_traversal_interval(i, &header.lengths))
-            .collect::<Result<_, _>>()?;
-    }
-    if let Some(output) = opts.output.as_deref() {
-        if fs::canonicalize(output)
-            .ok()
-            .is_some_and(|p| Some(p) == fs::canonicalize(input).ok())
-        {
-            return Err("input and output refer to the same file".into());
-        }
-    }
-    Ok((reader, header))
 }

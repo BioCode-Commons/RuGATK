@@ -1,304 +1,1043 @@
-//! Port of org.broadinstitute.hellbender.tools.walkers.variantutils.VariantsToTable.
-use crate::io_utils::write_outputs;
-use crate::variant_walker::{open_input, symbolic, Header, Options, Record, SITE_COLUMNS};
-use std::collections::BTreeSet;
-use std::{
-    io::{self, BufRead, Write},
-    path::{Path, PathBuf},
-};
+//! Project selected GATK site and genotype fields from decoded HTSJDK records.
+use std::process::{ExitCode, ExitStatus};
 
-fn missing(key: &str, strict: bool) -> Result<String, String> {
-    if strict {
-        Err(format!("missing field {key}"))
-    } else {
-        Ok("NA".into())
-    }
+fn launch(args: &[String]) -> Result<ExitStatus, String> {
+    crate::htsjdk_io::variant_command()?
+        .arg("VariantsToTable")
+        .args(args)
+        .status()
+        .map_err(|e| format!("Cannot start the variant reader: {e}"))
 }
-
-fn split_value(value: &str, alt: Option<usize>, count: usize) -> String {
-    if let Some(i) = alt {
-        if count > 1 && value.split(',').count() == count {
-            return value.split(',').nth(i).unwrap().into();
-        }
-    }
-    value.into()
-}
-
-fn site_value(
-    rec: &Record<'_>,
-    h: &Header,
-    key: &str,
-    alt: Option<usize>,
-    strict: bool,
-) -> Result<String, String> {
-    let value = match key {
-        "CHROM" => rec.columns[0].into(),
-        "POS" => rec.pos.to_string(),
-        "ID" => rec.columns[2].into(),
-        "REF" => rec.reference.clone(),
-        "ALT" => match alt {
-            Some(i) => rec.alts[i].clone(),
-            None if rec.alts.is_empty() => ".".into(),
-            None => rec.alts.join(","),
-        },
-        "QUAL" => rec.columns[5].into(),
-        "FILTER" => match rec.columns[6] {
-            "." | "PASS" => "PASS".into(),
-            filters => filters.replace(';', ","),
-        },
-        "TYPE" => rec.variant_type().into(),
-        "MULTI-ALLELIC" => (rec.alts.len() > 1).to_string(),
-        "EVENTLENGTH" => {
-            let mut max = 0isize;
-            for a in &rec.alts {
-                let len = if symbolic(a) { 0 } else { a.len() };
-                let delta = len as isize - rec.reference.len() as isize;
-                if delta.abs() > max.abs() {
-                    max = delta;
-                }
-            }
-            max.to_string()
-        }
-        "TRANSITION" if rec.variant_type() == "SNP" && rec.alts.len() == 1 => {
-            if matches!(
-                (rec.reference.as_str(), rec.alts[0].as_str()),
-                ("A", "G") | ("G", "A") | ("C", "T") | ("T", "C")
-            ) {
-                "1".into()
-            } else {
-                "0".into()
-            }
-        }
-        "TRANSITION" => "-1".into(),
-        "SAMPLE_NAME" => h
-            .samples
-            .first()
-            .ok_or("no samples for SAMPLE_NAME")?
-            .clone(),
-        "NSAMPLES" => h.samples.len().to_string(),
-        "HET" | "HOM-REF" | "HOM-VAR" | "NO-CALL" | "VAR" | "NCALLED" => {
-            let n = rec.genotype_counts(h)?;
-            match key {
-                "HET" => n[0],
-                "HOM-REF" => n[1],
-                "HOM-VAR" => n[2],
-                "NO-CALL" => n[3],
-                "VAR" => n[0] + n[2],
-                _ => h.samples.len() - n[3],
-            }
-            .to_string()
-        }
-        _ if rec.info.contains_key(key) => split_value(rec.info[key], alt, rec.alts.len()),
-        _ if key.ends_with('*') => {
-            let prefix = &key[..key.len() - 1];
-            let vals: BTreeSet<_> = rec
-                .info
-                .iter()
-                .filter(|(k, _)| k.starts_with(prefix))
-                .map(|(_, v)| {
-                    if v.contains(',') {
-                        format!("[{}]", v.replace(',', ", "))
-                    } else {
-                        v.to_string()
-                    }
-                })
-                .collect();
-            if vals.is_empty() {
-                "NA".into()
-            } else {
-                vals.into_iter().collect::<Vec<_>>().join(",")
-            }
-        }
-        _ => return missing(key, strict),
-    };
-    Ok(value)
-}
-
-fn genotype_value(
-    rec: &Record<'_>,
-    sample: usize,
-    key: &str,
-    alt: Option<usize>,
-    strict: bool,
-) -> Result<String, String> {
-    let raw_value = rec.format_value(sample, key);
-    if key == "PL" && raw_value.is_none_or(|v| v == ".") {
-        if let Some(gl) = rec.format_value(sample, "GL") {
-            let values: Vec<_> = gl.split(',').collect();
-            if values.iter().all(|v| *v == ".") {
-                return missing(key, strict);
-            }
-            let likelihoods: Vec<f64> = values
-                .iter()
-                .map(|v| v.parse::<f64>())
-                .collect::<Result<_, _>>()
-                .map_err(|_| "invalid or partly missing GL")?;
-            if likelihoods.iter().any(|v| !v.is_finite()) {
-                return Err("non-finite genotype log likelihoods are unsupported".into());
-            }
-            let best = likelihoods
-                .iter()
-                .copied()
-                .fold(f64::NEG_INFINITY, f64::max);
-            let pls = likelihoods
-                .iter()
-                .map(|v| ((-10.0 * (v - best)).min(i32::MAX as f64).round() as i32).to_string())
-                .collect::<Vec<_>>()
-                .join(",");
-            return Ok(split_value(&pls, alt, rec.alts.len()));
-        }
-    }
-    let Some(raw) = raw_value else {
-        return missing(key, strict);
-    };
-    if key == "GT" {
-        let alleles = rec.genotype(sample)?;
-        let bases: Vec<_> = alleles
-            .into_iter()
-            .map(|i| match i {
-                None => ".",
-                Some(0) => rec.reference.as_str(),
-                Some(i) if symbolic(&rec.alts[i - 1]) => "",
-                Some(i) => rec.alts[i - 1].as_str(),
-            })
-            .collect();
-        return Ok(bases.join(if raw.contains('|') { "|" } else { "/" }));
-    }
-    if raw == "." || (key == "FT" && raw == "PASS") {
-        return missing(key, strict);
-    }
-    match key {
-        "DP" => {
-            let v = raw.parse::<i32>().map_err(|_| "invalid DP")?;
-            if v == -1 {
-                missing(key, strict)
-            } else {
-                Ok(v.to_string())
-            }
-        }
-        "GQ" => {
-            let v = raw.parse::<f64>().map_err(|_| "invalid GQ")?;
-            if v < 0.0 {
-                missing(key, strict)
-            } else {
-                Ok((v + 0.5).floor().to_string())
-            }
-        }
-        "AD" | "PL" => {
-            let v = raw
-                .split(',')
-                .map(|v| v.parse::<i32>().map(|i| i.to_string()))
-                .collect::<Result<Vec<_>, _>>();
-            match v {
-                Ok(v) => Ok(split_value(&v.join(","), alt, rec.alts.len())),
-                Err(_) => missing(key, strict),
-            }
-        }
-        // HTSJDK maps GL to normalized PL internally and never returns it as GL.
-        "GL" => missing(key, strict),
-        "FT" => {
-            let mut f: Vec<_> = raw.split(';').collect();
-            f.sort_unstable();
-            Ok(f.join(";"))
-        }
-        _ => Ok(raw.to_string()),
-    }
-}
-
-fn project<R: BufRead, W: Write>(
-    reader: R,
-    h: &Header,
-    mut opts: Options,
-    mut writer: W,
-) -> Result<(), String> {
-    if opts.site.is_empty() && opts.genotype.is_empty() {
-        opts.site.extend(
-            SITE_COLUMNS[..7]
-                .iter()
-                .map(|k| k.trim_start_matches('#').into()),
-        );
-        opts.site.extend(h.info.iter().map(|(s, _)| s.clone()));
-        if h.format.iter().any(|k| k == "GT") {
-            opts.genotype.push("GT".into());
-        }
-        opts.genotype
-            .extend(h.format.iter().filter(|k| k.as_str() != "GT").cloned());
-    }
-    if h.samples.is_empty() && opts.site.is_empty() {
-        return Err("no samples or site fields".into());
-    }
-    let mut samples = (0..h.samples.len()).collect::<Vec<_>>();
-    samples.sort_by_key(|i| &h.samples[*i]);
-    let mut columns = opts.site.clone();
-    for &i in &samples {
-        for k in &opts.genotype {
-            columns.push(format!("{}.{}", h.samples[i].replace(' ', "_"), k));
-        }
-    }
-    let write_err = |e: io::Error| e.to_string();
-    writeln!(
-        writer,
-        "{}",
-        if opts.molten {
-            "RecordID\tSample\tVariable\tValue".into()
-        } else {
-            columns.join("\t")
-        }
-    )
-    .map_err(write_err)?;
-    let mut record_id = 0u64;
-    for line in reader.lines() {
-        let line = line.map_err(write_err)?;
-        let r = Record::parse(&line, h)?;
-        if !h.overlaps(&r) || (!opts.raw && !matches!(r.columns[6], "PASS" | ".")) {
-            continue;
-        }
-        record_id += 1;
-        for i in 0..if opts.split { r.alts.len() } else { 1 } {
-            let alt = opts.split.then_some(i);
-            let mut fields = Vec::with_capacity(columns.len());
-            for k in &opts.site {
-                let v = site_value(&r, h, k, alt, opts.strict)?;
-                if opts.molten {
-                    writeln!(writer, "{record_id}\tsite\t{k}\t{v}").map_err(write_err)?;
-                } else {
-                    fields.push(v);
-                }
-            }
-            for &s in &samples {
-                for k in &opts.genotype {
-                    let v = genotype_value(&r, s, k, alt, opts.strict)?;
-                    if opts.molten {
-                        writeln!(
-                            writer,
-                            "{record_id}\t{}\t{k}\t{v}",
-                            h.samples[s].replace(' ', "_")
-                        )
-                        .map_err(write_err)?;
-                    } else {
-                        fields.push(v);
-                    }
-                }
-            }
-            if !opts.molten {
-                writeln!(writer, "{}", fields.join("\t")).map_err(write_err)?;
-            }
-        }
-    }
-    writer.flush().map_err(write_err)
-}
-
 pub fn run(args: &[String]) -> Result<(), String> {
-    let opts = Options::parse(args, true)?;
-    let (reader, header) = open_input(&opts)?;
-    let path = opts.output.clone().unwrap();
-    let input = opts.input.as_deref().unwrap();
-    let sources = [
-        PathBuf::from(input),
-        format!("{input}.idx").into(),
-        format!("{input}.tbi").into(),
-    ];
-    write_outputs(&[Path::new(&path)], &sources, |out| {
-        project(reader, &header, opts, &mut out[0])
-    })
+    let status = launch(args)?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("VariantsToTable exited with {status}"))
+    }
 }
+pub fn run_cli(args: &[String]) -> ExitCode {
+    match launch(args) {
+        Ok(status) => ExitCode::from(
+            status
+                .code()
+                .and_then(|c| u8::try_from(c).ok())
+                .unwrap_or(1),
+        ),
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(feature = "htsjdk-jni")]
+#[allow(non_snake_case)]
+mod native {
+    use crate::{
+        base_utils::{BaseSubstitutionType, SNPSubstitutionType},
+        feature_data_source,
+        interval_argument_collection::IntervalArgumentCollection,
+        reference_types::{pending, text, Failure, HtsResult},
+        simple_interval::SimpleInterval,
+        variant_walker::VariantWalker,
+    };
+    use jni::{
+        objects::{GlobalRef, JIntArray, JMethodID, JObject, JString, JValue},
+        signature::{Primitive, ReturnType},
+        JNIEnv,
+    };
+    use std::{collections::BTreeSet, process::ExitCode};
+    const LIST: &str = "()Ljava/util/List;";
+    const ALLELE: &str = "()Lhtsjdk/variant/variantcontext/Allele;";
+
+    #[derive(Clone, Copy)]
+    enum PrimaryField {
+        Genotype,
+        Depth,
+        Quality,
+        AlleleDepths,
+        Likelihoods,
+    }
+    struct Name {
+        name: String,
+        key: GlobalRef,
+        primary: Option<PrimaryField>,
+    }
+    impl Name {
+        fn new(env: &mut JNIEnv, name: String) -> HtsResult<Self> {
+            let key = env.new_string(&name)?;
+            let primary = match name.as_str() {
+                "GT" => Some(PrimaryField::Genotype),
+                "DP" => Some(PrimaryField::Depth),
+                "GQ" => Some(PrimaryField::Quality),
+                "AD" => Some(PrimaryField::AlleleDepths),
+                "PL" => Some(PrimaryField::Likelihoods),
+                _ => None,
+            };
+            Ok(Self {
+                name,
+                primary,
+                key: env.new_global_ref(key)?,
+            })
+        }
+    }
+    /// Fixed HTSJDK classes loaded by this worker's JVM. Hold the classes alive with the IDs.
+    struct GenotypeMethods {
+        _variant_class: GlobalRef,
+        _genotype_class: GlobalRef,
+        get_genotype: JMethodID,
+        has_attribute: JMethodID,
+        genotype_string: JMethodID,
+        dp: JMethodID,
+        gq: JMethodID,
+        ad: JMethodID,
+        pl: JMethodID,
+    }
+
+    impl GenotypeMethods {
+        fn new(env: &mut JNIEnv) -> HtsResult<Self> {
+            let variant = env.find_class("htsjdk/variant/variantcontext/VariantContext")?;
+            let genotype = env.find_class("htsjdk/variant/variantcontext/Genotype")?;
+            Ok(Self {
+                _variant_class: env.new_global_ref(&variant)?,
+                _genotype_class: env.new_global_ref(&genotype)?,
+                get_genotype: env.get_method_id(
+                    &variant,
+                    "getGenotype",
+                    "(Ljava/lang/String;)Lhtsjdk/variant/variantcontext/Genotype;",
+                )?,
+                has_attribute: env.get_method_id(
+                    &genotype,
+                    "hasAnyAttribute",
+                    "(Ljava/lang/String;)Z",
+                )?,
+                genotype_string: env.get_method_id(
+                    &genotype,
+                    "getGenotypeString",
+                    "(Z)Ljava/lang/String;",
+                )?,
+                dp: env.get_method_id(&genotype, "getDP", "()I")?,
+                gq: env.get_method_id(&genotype, "getGQ", "()I")?,
+                ad: env.get_method_id(&genotype, "getAD", "()[I")?,
+                pl: env.get_method_id(&genotype, "getPL", "()[I")?,
+            })
+        }
+
+        fn genotype<'a>(
+            &self,
+            env: &mut JNIEnv<'a>,
+            vc: &JObject,
+            sample: &Name,
+        ) -> HtsResult<JObject<'a>> {
+            // SAFETY: the traversal provides a VariantContext, Name.key is a Java String,
+            // and get_genotype was resolved with that parameter and a Genotype object result.
+            Ok(unsafe {
+                env.call_method_unchecked(
+                    vc,
+                    self.get_genotype,
+                    ReturnType::Object,
+                    &[JValue::Object(sample.key.as_obj()).as_jni()],
+                )
+            }?
+            .l()?)
+        }
+
+        /// Return false when HTSJDK reports that the field is absent.
+        fn primary(
+            &self,
+            env: &mut JNIEnv,
+            gt: &JObject,
+            field: PrimaryField,
+            name: &Name,
+            rows: &mut Rows,
+            integers: &mut Vec<i32>,
+        ) -> HtsResult<bool> {
+            // SAFETY: gt is a non-null Genotype returned by VariantContext.getGenotype.
+            // The field selects the ID resolved above with the corresponding JNI return and argument types.
+            unsafe {
+                if !env
+                    .call_method_unchecked(
+                        gt,
+                        self.has_attribute,
+                        ReturnType::Primitive(Primitive::Boolean),
+                        &[JValue::Object(name.key.as_obj()).as_jni()],
+                    )?
+                    .z()?
+                {
+                    return Ok(false);
+                }
+                match field {
+                    PrimaryField::Genotype => {
+                        let string = env
+                            .call_method_unchecked(
+                                gt,
+                                self.genotype_string,
+                                ReturnType::Object,
+                                &[JValue::Bool(1).as_jni()],
+                            )?
+                            .l()?;
+                        let string = env.auto_local(JString::from(string));
+                        // getGenotypeString(true) returns a String including its actual phase and symbolic-allele rules.
+                        add_scalar(env.get_string_unchecked(&string)?.into(), rows);
+                    }
+                    PrimaryField::Depth | PrimaryField::Quality => {
+                        let id = if matches!(field, PrimaryField::Depth) {
+                            self.dp
+                        } else {
+                            self.gq
+                        };
+                        let value = env
+                            .call_method_unchecked(
+                                gt,
+                                id,
+                                ReturnType::Primitive(Primitive::Int),
+                                &[],
+                            )?
+                            .i()?;
+                        add_scalar(value.to_string(), rows);
+                    }
+                    PrimaryField::AlleleDepths | PrimaryField::Likelihoods => {
+                        let id = if matches!(field, PrimaryField::AlleleDepths) {
+                            self.ad
+                        } else {
+                            self.pl
+                        };
+                        let array = env
+                            .call_method_unchecked(gt, id, ReturnType::Array, &[])?
+                            .l()?;
+                        let array = env.auto_local(JIntArray::from(array));
+                        integers.resize(env.get_array_length(&*array)? as usize, 0);
+                        env.get_int_array_region(&*array, 0, integers)?;
+                        if rows.len() != 1 && rows.len() == integers.len() {
+                            for (row, value) in rows.iter_mut().zip(integers) {
+                                row.push(value.to_string());
+                            }
+                        } else {
+                            use std::fmt::Write;
+                            let mut text = String::new();
+                            for value in integers {
+                                if !text.is_empty() {
+                                    text.push(',');
+                                }
+                                write!(text, "{value}").expect("writing to a String");
+                            }
+                            add_scalar(text, rows);
+                        }
+                    }
+                }
+            }
+            Ok(true)
+        }
+    }
+
+    #[derive(Default)]
+    struct VariantsToTable {
+        fieldsToTake: Vec<Name>,
+        asFieldsToTake: Vec<Name>,
+        genotypeFieldsToTake: Vec<Name>,
+        asGenotypeFieldsToTake: Vec<Name>,
+        samples: Vec<Name>,
+        genotype_methods: Option<GenotypeMethods>,
+        inputHeader: Option<GlobalRef>,
+        outputStream: Option<GlobalRef>,
+        out: String,
+        splitMultiAllelic: bool,
+        moltenizeOutput: bool,
+        showFiltered: bool,
+        errorIfMissingData: bool,
+        nRecords: i64,
+    }
+
+    fn object<'a>(
+        env: &mut JNIEnv<'a>,
+        obj: &JObject,
+        method: &str,
+        sig: &str,
+    ) -> HtsResult<JObject<'a>> {
+        Ok(env.call_method(obj, method, sig, &[])?.l()?)
+    }
+    fn is(env: &mut JNIEnv, obj: &JObject, method: &str) -> HtsResult<bool> {
+        Ok(env.call_method(obj, method, "()Z", &[])?.z()?)
+    }
+    fn integer(env: &mut JNIEnv, obj: &JObject, method: &str) -> HtsResult<i32> {
+        Ok(env.call_method(obj, method, "()I", &[])?.i()?)
+    }
+    fn utf8(env: &mut JNIEnv, s: JObject) -> HtsResult<String> {
+        let s: JString = s.into();
+        let result = env.get_string(&s)?.into();
+        Ok(result)
+    }
+    fn for_each(
+        env: &mut JNIEnv,
+        collection: &JObject,
+        mut f: impl FnMut(&mut JNIEnv, &JObject) -> HtsResult<()>,
+    ) -> HtsResult<()> {
+        let it = object(env, collection, "iterator", "()Ljava/util/Iterator;")?;
+        while is(env, &it, "hasNext")? {
+            env.with_local_frame(12, |env| {
+                let obj = object(env, &it, "next", "()Ljava/lang/Object;")?;
+                f(env, &obj)
+            })?;
+        }
+        Ok(())
+    }
+    fn strings(env: &mut JNIEnv, col: &JObject, method: &str) -> HtsResult<Vec<String>> {
+        let mut values = Vec::new();
+        for_each(env, col, |env, item| {
+            values.push(text(env, item, method)?);
+            Ok(())
+        })?;
+        Ok(values)
+    }
+    fn prettyPrintObject(env: &mut JNIEnv, obj: &JObject) -> HtsResult<String> {
+        if obj.is_null() {
+            return Ok(String::new());
+        }
+        if env.is_instance_of(obj, "java/util/List")? {
+            let mut parts = Vec::new();
+            for_each(env, obj, |env, el| {
+                parts.push(prettyPrintObject(env, el)?);
+                Ok(())
+            })?;
+            return Ok(parts.join(","));
+        }
+        let cls = env.get_object_class(obj)?;
+        if !is(env, cls.as_ref(), "isArray")? {
+            return text(env, obj, "toString");
+        }
+        let reflection = "java/lang/reflect/Array";
+        let n = env
+            .call_static_method(
+                reflection,
+                "getLength",
+                "(Ljava/lang/Object;)I",
+                &[obj.into()],
+            )?
+            .i()?;
+        let mut elements = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            elements.push(env.with_local_frame(8, |env| {
+                let sub = env
+                    .call_static_method(
+                        reflection,
+                        "get",
+                        "(Ljava/lang/Object;I)Ljava/lang/Object;",
+                        &[obj.into(), i.into()],
+                    )?
+                    .l()?;
+                prettyPrintObject(env, &sub)
+            })?);
+        }
+        Ok(elements.join(","))
+    }
+    type Rows = Vec<Vec<String>>;
+    fn add_scalar(val: String, rows: &mut Rows) {
+        if let Some((last, others)) = rows.split_last_mut() {
+            for row in others {
+                row.push(val.clone());
+            }
+            last.push(val);
+        }
+    }
+    fn add_strings(values: Vec<String>, rows: &mut Rows) {
+        if rows.len() != 1 && rows.len() == values.len() {
+            for (row, v) in rows.iter_mut().zip(values) {
+                row.push(v);
+            }
+        } else {
+            add_scalar(values.join(","), rows);
+        }
+    }
+    fn addFieldValue(env: &mut JNIEnv, val: &JObject, result: &mut Rows) -> HtsResult<()> {
+        if result.len() != 1
+            && !val.is_null()
+            && env.is_instance_of(val, "java/util/List")?
+            && integer(env, val, "size")? as usize == result.len()
+        {
+            let mut i = 0;
+            for_each(env, val, |env, elt| {
+                result[i].push(text(env, elt, "toString")?);
+                i += 1;
+                Ok(())
+            })
+        } else {
+            add_scalar(prettyPrintObject(env, val)?, result);
+            Ok(())
+        }
+    }
+    fn java_split(s: &str) -> Vec<String> {
+        if s.is_empty() {
+            return vec![String::new()];
+        }
+        let mut values = s.split(',').map(str::to_owned).collect::<Vec<_>>();
+        while values.last().is_some_and(|s| s.is_empty()) {
+            values.pop();
+        }
+        values
+    }
+    fn int_array(env: &mut JNIEnv, gt: &JObject, method: &str) -> HtsResult<Vec<i32>> {
+        let arr = JIntArray::from(object(env, gt, method, "()[I")?);
+        let mut vals = vec![0; env.get_array_length(&arr)? as usize];
+        env.get_int_array_region(&arr, 0, &mut vals)?;
+        Ok(vals)
+    }
+    impl VariantsToTable {
+        fn handleMissingData(
+            &self,
+            env: &mut JNIEnv,
+            field: &str,
+            vc: &JObject,
+            rows: &mut Rows,
+        ) -> HtsResult<()> {
+            if self.errorIfMissingData {
+                return Err(Failure(
+                    2,
+                    format!(
+                        "Missing field {field} in vc {} at {}",
+                        text(env, vc, "getSource")?,
+                        text(env, vc, "toString")?
+                    ),
+                ));
+            }
+            add_scalar("NA".into(), rows);
+            Ok(())
+        }
+        fn createPrintStream(&self, env: &mut JNIEnv) -> HtsResult<GlobalRef> {
+            let target = env.new_string(&self.out)?;
+            match env.new_object(
+                "java/io/PrintStream",
+                "(Ljava/lang/String;)V",
+                &[(&target).into()],
+            ) {
+                Ok(stream) => Ok(env.new_global_ref(stream)?),
+                Err(jni::errors::Error::JavaException) => {
+                    let err = env.exception_occurred()?;
+                    env.exception_clear()?;
+                    if env.is_instance_of(&err, "java/io/FileNotFoundException")? {
+                        return Err(Failure(2, self.out.clone()));
+                    }
+                    env.throw(err)?;
+                    Err(jni::errors::Error::JavaException.into())
+                }
+                Err(e) => Err(e.into()),
+            }
+        }
+        fn println(&self, env: &mut JNIEnv, line: &str) -> HtsResult<()> {
+            let line = env.new_string(line)?;
+            env.call_method(
+                self.outputStream.as_ref().expect("started table").as_obj(),
+                "println",
+                "(Ljava/lang/String;)V",
+                &[(&line).into()],
+            )?;
+            Ok(())
+        }
+        fn createGenotypeFields(&self) -> Vec<String> {
+            self.samples
+                .iter()
+                .flat_map(|sample| {
+                    self.genotypeFieldsToTake
+                        .iter()
+                        .chain(&self.asGenotypeFieldsToTake)
+                        .map(move |gf| format!("{}.{}", sample.name.replace(' ', "_"), gf.name))
+                })
+                .collect()
+        }
+        fn emitMoltenizedOutput(&self, env: &mut JNIEnv, record: &[String]) -> HtsResult<()> {
+            let mut i = 0;
+            for field in &self.fieldsToTake {
+                self.println(
+                    env,
+                    &format!("{}\tsite\t{}\t{}", self.nRecords, field.name, record[i]),
+                )?;
+                i += 1;
+            }
+            for sample in &self.samples {
+                for gf in &self.genotypeFieldsToTake {
+                    self.println(
+                        env,
+                        &format!(
+                            "{}\t{}\t{}\t{}",
+                            self.nRecords,
+                            sample.name.replace(' ', "_"),
+                            gf.name,
+                            record[i]
+                        ),
+                    )?;
+                    i += 1;
+                }
+            }
+            Ok(())
+        }
+        fn addAlleleSpecificFieldValue(
+            &self,
+            env: &mut JNIEnv,
+            mut vals: Vec<String>,
+            rows: &mut Rows,
+            field: &Name,
+            format: bool,
+        ) -> HtsResult<()> {
+            let (method, sig) = if format {
+                (
+                    "getFormatHeaderLine",
+                    "(Ljava/lang/String;)Lhtsjdk/variant/vcf/VCFFormatHeaderLine;",
+                )
+            } else {
+                (
+                    "getInfoHeaderLine",
+                    "(Ljava/lang/String;)Lhtsjdk/variant/vcf/VCFInfoHeaderLine;",
+                )
+            };
+            let line = env
+                .call_method(
+                    self.inputHeader.as_ref().unwrap().as_obj(),
+                    method,
+                    sig,
+                    &[field.key.as_obj().into()],
+                )?
+                .l()?;
+            let count = object(
+                env,
+                &line,
+                "getCountType",
+                "()Lhtsjdk/variant/vcf/VCFHeaderLineCount;",
+            )?;
+            if text(env, &count, "name")? == "R" {
+                if vals.is_empty() {
+                    return Err(Failure(3, "fromIndex(1) > toIndex(0)".into()));
+                }
+                vals.remove(0);
+            }
+            add_strings(vals, rows);
+            Ok(())
+        }
+        fn addGenotypeFieldsToRecords(
+            &self,
+            env: &mut JNIEnv,
+            vc: &JObject,
+            rows: &mut Rows,
+        ) -> HtsResult<()> {
+            let Some(methods) = &self.genotype_methods else {
+                return Ok(());
+            };
+            let mut integers = Vec::new();
+            for sample in &self.samples {
+                env.with_local_frame(24, |env| -> HtsResult<()> {
+                    let gt = methods.genotype(env, vc, sample)?;
+                    for (fields, allele_specific) in [
+                        (&self.genotypeFieldsToTake, false),
+                        (&self.asGenotypeFieldsToTake, true),
+                    ] {
+                        for gf in fields {
+                            if let (false, Some(field)) = (allele_specific, gf.primary) {
+                                if gt.is_null()
+                                    || !methods.primary(env, &gt, field, gf, rows, &mut integers)?
+                                {
+                                    self.handleMissingData(env, &gf.name, vc, rows)?;
+                                }
+                                continue;
+                            }
+                            env.with_local_frame(12, |env| -> HtsResult<()> {
+                                let args = [gf.key.as_obj().into()];
+                                if gt.is_null()
+                                    || !env
+                                        .call_method(
+                                            &gt,
+                                            "hasAnyAttribute",
+                                            "(Ljava/lang/String;)Z",
+                                            &args,
+                                        )?
+                                        .z()?
+                                {
+                                    return self.handleMissingData(env, &gf.name, vc, rows);
+                                }
+                                if allele_specific {
+                                    if self.splitMultiAllelic && gf.name == "AD" {
+                                        let vals = int_array(env, &gt, "getAD")?;
+                                        let alts = vals
+                                            .iter()
+                                            .skip(1)
+                                            .map(|ad| format!("{},{ad}", vals[0]))
+                                            .collect();
+                                        add_strings(alts, rows);
+                                    } else if self.splitMultiAllelic {
+                                        let val = env
+                                            .call_method(
+                                                &gt,
+                                                "getExtendedAttribute",
+                                                "(Ljava/lang/String;)Ljava/lang/Object;",
+                                                &args,
+                                            )?
+                                            .l()?;
+                                        let raw = text(env, &val, "toString")?;
+                                        self.addAlleleSpecificFieldValue(
+                                            env,
+                                            java_split(&raw),
+                                            rows,
+                                            gf,
+                                            true,
+                                        )?;
+                                    } else {
+                                        let val = env
+                                            .call_method(
+                                                &gt,
+                                                "getAnyAttribute",
+                                                "(Ljava/lang/String;)Ljava/lang/Object;",
+                                                &args,
+                                            )?
+                                            .l()?;
+                                        let mut s = text(env, &val, "toString")?;
+                                        if gf.name == "AD" {
+                                            s.retain(|c| {
+                                                !matches!(
+                                                    c,
+                                                    '[' | ']'
+                                                        | ' '
+                                                        | '\t'
+                                                        | '\n'
+                                                        | '\r'
+                                                        | '\x0c'
+                                                        | '\x0b'
+                                                )
+                                            });
+                                        }
+                                        add_scalar(s, rows);
+                                    }
+                                } else {
+                                    let val = env
+                                        .call_method(
+                                            &gt,
+                                            "getAnyAttribute",
+                                            "(Ljava/lang/String;)Ljava/lang/Object;",
+                                            &args,
+                                        )?
+                                        .l()?;
+                                    if val.is_null() {
+                                        self.handleMissingData(env, &gf.name, vc, rows)?;
+                                    } else {
+                                        addFieldValue(env, &val, rows)?;
+                                    }
+                                }
+                                Ok(())
+                            })?;
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        }
+        fn extractFields(
+            &self,
+            env: &mut JNIEnv,
+            vc: &JObject,
+            location: &SimpleInterval,
+        ) -> HtsResult<Rows> {
+            let nalt = integer(env, vc, "getNAlleles")? - 1;
+            let n = if self.splitMultiAllelic {
+                nalt as usize
+            } else {
+                1
+            };
+            let mut rows = (0..n).map(|_| Vec::new()).collect::<Rows>();
+            for field in &self.fieldsToTake {
+                env.with_local_frame(24, |env| -> HtsResult<()> {
+                    let v = match field.name.as_str() {
+                        "CHROM" => location.getContig().to_string(),
+                        "POS" => location.getStart().to_string(),
+                        "REF" => {
+                            let a = object(env, vc, "getReference", ALLELE)?;
+                            text(env, &a, "getDisplayString")?
+                        }
+                        "ALT" if nalt == 1 => {
+                            let allele = env
+                                .call_method(
+                                    vc,
+                                    "getAlternateAllele",
+                                    "(I)Lhtsjdk/variant/variantcontext/Allele;",
+                                    &[0.into()],
+                                )?
+                                .l()?;
+                            text(env, &allele, "toString")?
+                        }
+                        "ALT" => {
+                            let alt = object(env, vc, "getAlternateAlleles", LIST)?;
+                            let values = strings(env, &alt, "toString")?;
+                            if self.splitMultiAllelic {
+                                add_strings(values, &mut rows);
+                                return Ok(());
+                            }
+                            if values.is_empty() {
+                                ".".into()
+                            } else {
+                                values.join(",")
+                            }
+                        }
+                        "EVENTLENGTH" => {
+                            let a = object(env, vc, "getReference", ALLELE)?;
+                            let reference = integer(env, &a, "length")?;
+                            let alt = object(env, vc, "getAlternateAlleles", LIST)?;
+                            let mut longest = 0_i32;
+                            for_each(env, &alt, |env, item| {
+                                let delta = integer(env, item, "length")? - reference;
+                                if delta.abs() > longest.abs() {
+                                    longest = delta;
+                                }
+                                Ok(())
+                            })?;
+                            longest.to_string()
+                        }
+                        "QUAL" => {
+                            let q = env.call_method(vc, "getPhredScaledQual", "()D", &[])?.d()?;
+                            let s = env
+                                .call_static_method(
+                                    "java/lang/Double",
+                                    "toString",
+                                    "(D)Ljava/lang/String;",
+                                    &[q.into()],
+                                )?
+                                .l()?;
+                            utf8(env, s)?
+                        }
+                        "TRANSITION" => {
+                            if nalt == 1 && is(env, vc, "isSNP")? {
+                                let reference = object(env, vc, "getReference", ALLELE)?;
+                                let alt = env
+                                    .call_method(
+                                        vc,
+                                        "getAlternateAllele",
+                                        "(I)Lhtsjdk/variant/variantcontext/Allele;",
+                                        &[0.into()],
+                                    )?
+                                    .l()?;
+                                let r = text(env, &reference, "getBaseString")?;
+                                let a = text(env, &alt, "getBaseString")?;
+                                i32::from(
+                                    SNPSubstitutionType(r.as_bytes()[0], a.as_bytes()[0])
+                                        == BaseSubstitutionType::Transition,
+                                )
+                                .to_string()
+                            } else {
+                                "-1".into()
+                            }
+                        }
+                        "FILTER" => {
+                            if is(env, vc, "isNotFiltered")? {
+                                "PASS".into()
+                            } else {
+                                let vals = object(env, vc, "getFilters", "()Ljava/util/Set;")?;
+                                strings(env, &vals, "toString")?.join(",")
+                            }
+                        }
+                        "ID" => text(env, vc, "getID")?,
+                        "HET" => integer(env, vc, "getHetCount")?.to_string(),
+                        "HOM-REF" => integer(env, vc, "getHomRefCount")?.to_string(),
+                        "HOM-VAR" => integer(env, vc, "getHomVarCount")?.to_string(),
+                        "NO-CALL" => integer(env, vc, "getNoCallCount")?.to_string(),
+                        "TYPE" => {
+                            let kind = object(
+                                env,
+                                vc,
+                                "getType",
+                                "()Lhtsjdk/variant/variantcontext/VariantContext$Type;",
+                            )?;
+                            text(env, &kind, "toString")?
+                        }
+                        "VAR" => integer(env, vc, "getHetCount")?
+                            .wrapping_add(integer(env, vc, "getHomVarCount")?)
+                            .to_string(),
+                        "NSAMPLES" => integer(env, vc, "getNSamples")?.to_string(),
+                        "NCALLED" => integer(env, vc, "getNSamples")?
+                            .wrapping_sub(integer(env, vc, "getNoCallCount")?)
+                            .to_string(),
+                        "MULTI-ALLELIC" => (nalt > 1).to_string(),
+                        "SAMPLE_NAME" => {
+                            let gt = env
+                                .call_method(
+                                    vc,
+                                    "getGenotype",
+                                    "(I)Lhtsjdk/variant/variantcontext/Genotype;",
+                                    &[0.into()],
+                                )?
+                                .l()?;
+                            text(env, &gt, "getSampleName")?
+                        }
+                        _ => {
+                            if env
+                                .call_method(
+                                    vc,
+                                    "hasAttribute",
+                                    "(Ljava/lang/String;)Z",
+                                    &[field.key.as_obj().into()],
+                                )?
+                                .z()?
+                            {
+                                let attr = env
+                                    .call_method(
+                                        vc,
+                                        "getAttribute",
+                                        "(Ljava/lang/String;)Ljava/lang/Object;",
+                                        &[field.key.as_obj().into()],
+                                    )?
+                                    .l()?;
+                                return addFieldValue(env, &attr, &mut rows);
+                            }
+                            if let Some(prefix) = field.name.strip_suffix('*') {
+                                let attrs = object(env, vc, "getAttributes", "()Ljava/util/Map;")?;
+                                let entries = object(env, &attrs, "entrySet", "()Ljava/util/Set;")?;
+                                let mut found = BTreeSet::new();
+                                for_each(env, &entries, |env, entry| {
+                                    let key = object(env, entry, "getKey", "()Ljava/lang/Object;")?;
+                                    if utf8(env, key)?.starts_with(prefix) {
+                                        let value =
+                                            object(env, entry, "getValue", "()Ljava/lang/Object;")?;
+                                        found.insert(
+                                            text(env, &value, "toString")?
+                                                .encode_utf16()
+                                                .collect::<Vec<_>>(),
+                                        );
+                                    }
+                                    Ok(())
+                                })?;
+                                if found.is_empty() {
+                                    "NA".into()
+                                } else {
+                                    found
+                                        .into_iter()
+                                        .map(|s| String::from_utf16_lossy(&s))
+                                        .collect::<Vec<_>>()
+                                        .join(",")
+                                }
+                            } else {
+                                return self.handleMissingData(env, &field.name, vc, &mut rows);
+                            }
+                        }
+                    };
+                    add_scalar(v, &mut rows);
+                    Ok(())
+                })?;
+            }
+            for field in &self.asFieldsToTake {
+                env.with_local_frame(12, |env| -> HtsResult<()> {
+                    let key = field.key.as_obj();
+                    if !env
+                        .call_method(vc, "hasAttribute", "(Ljava/lang/String;)Z", &[key.into()])?
+                        .z()?
+                    {
+                        return self.handleMissingData(env, &field.name, vc, &mut rows);
+                    }
+                    let default = env.new_string(".")?;
+                    let val = env
+                        .call_method(
+                            vc,
+                            "getAttributeAsString",
+                            "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                            &[key.into(), (&default).into()],
+                        )?
+                        .l()?;
+                    let raw = utf8(env, val)?.replace(['[', ']'], "");
+                    if self.splitMultiAllelic {
+                        self.addAlleleSpecificFieldValue(
+                            env,
+                            java_split(&raw),
+                            &mut rows,
+                            field,
+                            false,
+                        )?;
+                    } else {
+                        add_scalar(raw, &mut rows);
+                    }
+                    Ok(())
+                })?;
+            }
+            self.addGenotypeFieldsToRecords(env, vc, &mut rows)?;
+            Ok(rows)
+        }
+    }
+    impl VariantWalker for VariantsToTable {
+        fn onTraversalStart(&mut self, env: &mut JNIEnv, header: &JObject) -> HtsResult<()> {
+            self.inputHeader = Some(env.new_global_ref(header)?);
+            self.outputStream = Some(self.createPrintStream(env)?);
+            if self.fieldsToTake.is_empty()
+                && self.asFieldsToTake.is_empty()
+                && self.genotypeFieldsToTake.is_empty()
+                && self.asGenotypeFieldsToTake.is_empty()
+            {
+                let info = object(
+                    env,
+                    header,
+                    "getInfoHeaderLines",
+                    "()Ljava/util/Collection;",
+                )?;
+                for k in ["CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER"] {
+                    self.fieldsToTake.push(Name::new(env, k.into())?);
+                }
+                for name in strings(env, &info, "getID")? {
+                    self.fieldsToTake.push(Name::new(env, name)?);
+                }
+                let format = object(
+                    env,
+                    header,
+                    "getFormatHeaderLines",
+                    "()Ljava/util/Collection;",
+                )?;
+                for name in strings(env, &format, "getID")? {
+                    let f = Name::new(env, name)?;
+                    if f.name == "GT" {
+                        self.genotypeFieldsToTake.insert(0, f);
+                    } else {
+                        self.genotypeFieldsToTake.push(f);
+                    }
+                }
+            }
+            if !self.genotypeFieldsToTake.is_empty() || !self.asGenotypeFieldsToTake.is_empty() {
+                self.genotype_methods = Some(GenotypeMethods::new(env)?);
+                let samples = object(env, header, "getGenotypeSamples", LIST)?;
+                let mut names = strings(env, &samples, "toString")?;
+                names.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+                for sample in names {
+                    self.samples.push(Name::new(env, sample)?);
+                }
+                if self.samples.is_empty() {
+                    self.genotypeFieldsToTake.clear();
+                    self.asGenotypeFieldsToTake.clear();
+                    if self.fieldsToTake.is_empty() && self.asFieldsToTake.is_empty() {
+                        return Err(Failure(
+                            2,
+                            "There are no samples and no fields - no output will be produced"
+                                .into(),
+                        ));
+                    }
+                }
+            }
+            let title = if self.moltenizeOutput {
+                "RecordID\tSample\tVariable\tValue".into()
+            } else {
+                let mut cols = self
+                    .fieldsToTake
+                    .iter()
+                    .chain(&self.asFieldsToTake)
+                    .map(|f| f.name.clone())
+                    .collect::<Vec<_>>();
+                cols.extend(self.createGenotypeFields());
+                cols.join("\t")
+            };
+            self.println(env, &title)
+        }
+        fn apply(&mut self, env: &mut JNIEnv, vc: &JObject, loc: &SimpleInterval) -> HtsResult<()> {
+            if self.showFiltered || is(env, vc, "isNotFiltered")? {
+                self.nRecords = self.nRecords.wrapping_add(1);
+                for row in self.extractFields(env, vc, loc)? {
+                    if self.moltenizeOutput {
+                        self.emitMoltenizedOutput(env, &row)?;
+                    } else {
+                        self.println(env, &row.join("\t"))?;
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+    fn execute(env: &mut JNIEnv, argv: &[String]) -> HtsResult<()> {
+        let mut opts = VariantsToTable::default();
+        let mut intervals = IntervalArgumentCollection::default();
+        let mut input = None;
+        let mut it = argv.iter().peekable();
+        while let Some(arg) = it.next() {
+            let (flag, inline) = arg
+                .split_once('=')
+                .map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
+            let toggle = match flag {
+                "--show-filtered" | "-raw" => Some(&mut opts.showFiltered),
+                "--split-multi-allelic" | "-SMA" => Some(&mut opts.splitMultiAllelic),
+                "--moltenize" | "-moltenize" => Some(&mut opts.moltenizeOutput),
+                "--error-if-missing-data" | "-EMD" => Some(&mut opts.errorIfMissingData),
+                _ => None,
+            };
+            if let Some(slot) = toggle {
+                let explicit = inline.or_else(|| {
+                    if it.peek().is_some_and(|s| {
+                        s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("false")
+                    }) {
+                        it.next().map(String::as_str)
+                    } else {
+                        None
+                    }
+                });
+                *slot = match explicit {
+                    None => true,
+                    Some(v) if v.eq_ignore_ascii_case("true") => true,
+                    Some(v) if v.eq_ignore_ascii_case("false") => false,
+                    _ => return Err(Failure(1, format!("Invalid {flag} boolean"))),
+                };
+                continue;
+            }
+            let v = inline
+                .or_else(|| it.next().map(String::as_str))
+                .ok_or_else(|| Failure(1, format!("{flag} requires a value")))?;
+            let invalid = || Failure(1, format!("Invalid {flag} value: {v}"));
+            match flag {
+                "-V" | "--variant" if input.is_none() => input = Some(v),
+                "-O" | "--output" if opts.out.is_empty() => opts.out = v.into(),
+                "-F" | "--fields" => opts.fieldsToTake.push(Name::new(env, v.into())?),
+                "-GF" | "--genotype-fields" => {
+                    opts.genotypeFieldsToTake.push(Name::new(env, v.into())?)
+                }
+                "-ASF" | "--asFieldsToTake" => opts.asFieldsToTake.push(Name::new(env, v.into())?),
+                "-ASGF" | "--asGenotypeFieldsToTake" => {
+                    opts.asGenotypeFieldsToTake.push(Name::new(env, v.into())?)
+                }
+                "-L" | "--intervals" => intervals.intervalStrings.push(v.to_owned()),
+                "-XL" | "--exclude-intervals" => {
+                    intervals.excludeIntervalStrings.push(v.to_owned())
+                }
+                "-ip" | "--interval-padding" if intervals.intervalPadding.is_none() => {
+                    intervals.intervalPadding = Some(v.parse().map_err(|_| invalid())?)
+                }
+                "-ixp" | "--interval-exclusion-padding"
+                    if intervals.intervalExclusionPadding.is_none() =>
+                {
+                    intervals.intervalExclusionPadding = Some(v.parse().map_err(|_| invalid())?)
+                }
+                "-isr" | "--interval-set-rule" if intervals.intervalSetRule.is_none() => {
+                    intervals.intervalSetRule = Some(v.parse().map_err(|_| invalid())?)
+                }
+                "-imr" | "--interval-merging-rule" if intervals.intervalMergingRule.is_none() => {
+                    intervals.intervalMergingRule = Some(v.parse().map_err(|_| invalid())?)
+                }
+                _ => {
+                    return Err(Failure(
+                        1,
+                        format!("Unsupported or duplicate argument {flag}"),
+                    ))
+                }
+            }
+        }
+        let input = input.ok_or_else(|| Failure(1, "missing -V/--variant".into()))?;
+        if opts.out.is_empty() {
+            return Err(Failure(1, "VariantsToTable requires -O/--output".into()));
+        }
+        let result = feature_data_source::iterator(env, input, &intervals, &mut opts)
+            .map_err(|e| pending(env, e));
+        if let Some(out) = opts.outputStream {
+            env.call_method(out.as_obj(), "close", "()V", &[])?;
+        }
+        result
+    }
+    pub fn run_worker(env: &mut JNIEnv, args: &[String]) -> ExitCode {
+        match execute(env, args).map_err(|e| pending(env, e)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(Failure(2, message)) => {
+                eprintln!("A USER ERROR has occurred: {message}");
+                ExitCode::from(2)
+            }
+            Err(Failure(code, message)) => {
+                eprintln!("{message}");
+                ExitCode::from(code)
+            }
+        }
+    }
+}
+#[cfg(feature = "htsjdk-jni")]
+pub use native::run_worker;

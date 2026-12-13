@@ -1,19 +1,8 @@
 //! CountVariants.apply and onTraversalSuccess from GATK 4.7.0.0.
-use std::{
-    env,
-    path::PathBuf,
-    process::{Command, ExitCode, ExitStatus},
-};
+use std::process::{ExitCode, ExitStatus};
 
 fn launch(args: &[String]) -> Result<ExitStatus, String> {
-    crate::htsjdk_io::check_io_mode()?;
-    let worker = match env::var_os("RUGATK_VARIANT_INPUT_BIN") {
-        Some(path) => PathBuf::from(path),
-        None => env::current_exe()
-            .map_err(|e| e.to_string())?
-            .with_file_name(format!("gatk-variant-input{}", env::consts::EXE_SUFFIX)),
-    };
-    Command::new(worker)
+    crate::htsjdk_io::variant_command()?
         .arg("CountVariants")
         .args(args)
         .status()
@@ -58,10 +47,18 @@ mod native {
     struct CountVariants {
         count: i64,
     }
-    impl CountVariants {
-        fn apply(&mut self, _variant: &SimpleInterval) {
+    impl crate::variant_walker::VariantWalker for CountVariants {
+        fn apply(
+            &mut self,
+            _env: &mut JNIEnv,
+            _variant: &jni::objects::JObject,
+            _location: &SimpleInterval,
+        ) -> HtsResult<()> {
             self.count = self.count.wrapping_add(1);
+            Ok(())
         }
+    }
+    impl CountVariants {
         #[allow(non_snake_case)]
         fn onTraversalSuccess(&self, env: &mut JNIEnv, output: Option<&str>) -> HtsResult<()> {
             optional_text_output::print(env, output, &self.count.to_string())?;
@@ -114,7 +111,7 @@ mod native {
         }
         let input = input.ok_or_else(|| Failure(1, "missing -V/--variant".into()))?;
         let mut counter = CountVariants::default();
-        feature_data_source::iterator(env, input, &intervals, |variant| counter.apply(variant))?;
+        feature_data_source::iterator(env, input, &intervals, &mut counter)?;
         counter.onTraversalSuccess(env, output)
     }
     pub fn run_worker(env: &mut JNIEnv, args: &[String]) -> ExitCode {

@@ -5,7 +5,7 @@ use crate::{
     index_utils::createSequenceDictionaryFromFeatureIndex,
     interval_argument_collection::IntervalArgumentCollection,
     reference_types::{exists, hts_path, nio, pending, text, Failure, HtsResult},
-    simple_interval::SimpleInterval,
+    variant_walker::VariantWalker,
 };
 use jni::{objects::JObject, JNIEnv};
 
@@ -44,7 +44,7 @@ pub(crate) fn iterator(
     env: &mut JNIEnv,
     input: &str,
     args: &IntervalArgumentCollection,
-    mut apply: impl FnMut(&SimpleInterval),
+    walker: &mut impl VariantWalker,
 ) -> HtsResult<()> {
     let hts = hts_path(env, input)?;
     let path = nio(env, &hts)?;
@@ -67,28 +67,38 @@ pub(crate) fn iterator(
         "(Ljava/nio/file/Path;Z)V",
         &[(&path).into(), false.into()],
     )?;
-    let result=(||{
-        let has_index=env.call_method(&reader,"isQueryable","()Z",&[])?.z()?;
-        if !has_index && env.call_static_method("htsjdk/samtools/util/IOUtil","hasBlockCompressedExtension","(Ljava/nio/file/Path;)Z",&[(&path).into()])?.z()? {
-            return Err(Failure(2,format!("An index is required but was not found for file drivingVariantFile:{pathname}. Support for unindexed block-compressed files has been temporarily disabled. Try running IndexFeatureFile on the input.")));
+    let result = (|| {
+        let has_index = env.call_method(&reader, "isQueryable", "()Z", &[])?.z()?;
+        let compressed = env.call_static_method(
+            "htsjdk/samtools/util/IOUtil", "hasBlockCompressedExtension", "(Ljava/nio/file/Path;)Z", &[(&path).into()]
+        )?.z()?;
+        if !has_index && compressed {
+            return Err(Failure(2, format!("An index is required but was not found for file drivingVariantFile:{pathname}. Support for unindexed block-compressed files has been temporarily disabled. Try running IndexFeatureFile on the input.")));
         }
+        let header = env.call_method(&reader, "getFileHeader", "()Lhtsjdk/variant/vcf/VCFHeader;", &[])?.l()?;
         if args.intervalsSpecified() {
-            let dict=getSequenceDictionary(env,&reader,&path,has_index)?;
-            if dict.is_null() { return Err(Failure(2,concat!(
-                "We require a sequence dictionary from a reference, a source of reads, or a source of variants to process intervals.  ",
-                "Since reference and reads files generally contain sequence dictionaries, this error most commonly occurs ",
-                "for VariantWalkers that do not require a reference or reads.  You can fix the problem by passing a reference file with a sequence dictionary ",
-                "via the -R argument or you can run the tool UpdateVCFSequenceDictionary on your vcf."
-            ).into()));}
-            let intervals=&args.getTraversalParameters(env,&dict)?.0;
-            if !intervals.is_empty(){
-                if !has_index {return Err(Failure(2,format!("Input {pathname} must support random access to enable traversal by intervals. If it's a file, please index it using the bundled tool IndexFeatureFile")));}
-                return queryNextInterval(env,&reader,&dict,intervals,&mut apply);
+            let dict = getSequenceDictionary(env, &reader, &path, has_index)?;
+            if dict.is_null() {
+                return Err(Failure(2, concat!(
+                    "We require a sequence dictionary from a reference, a source of reads, or a source of variants to process intervals.  ",
+                    "Since reference and reads files generally contain sequence dictionaries, this error most commonly occurs ",
+                    "for VariantWalkers that do not require a reference or reads.  You can fix the problem by passing a reference file with a sequence dictionary ",
+                    "via the -R argument or you can run the tool UpdateVCFSequenceDictionary on your vcf."
+                ).into()));
+            }
+            let intervals = &args.getTraversalParameters(env, &dict)?.0;
+            if !intervals.is_empty() {
+                if !has_index {
+                    return Err(Failure(2, format!("Input {pathname} must support random access to enable traversal by intervals. If it's a file, please index it using the bundled tool IndexFeatureFile")));
+                }
+                walker.onTraversalStart(env, &header)?;
+                return queryNextInterval(env, &reader, &dict, intervals, walker);
             }
         }
-        let it=env.call_method(&reader,"iterator","()Lhtsjdk/samtools/util/CloseableIterator;",&[])?.l()?;
-        consume(env,&it,None,&mut apply)
-    })().map_err(|e|pending(env,e));
+        walker.onTraversalStart(env, &header)?;
+        let it = env.call_method(&reader, "iterator", "()Lhtsjdk/samtools/util/CloseableIterator;", &[])?.l()?;
+        consume(env, &it, None, walker)
+    })().map_err(|e| pending(env, e));
     let closed = env
         .call_method(&reader, "close", "()V", &[])
         .map(|_| ())

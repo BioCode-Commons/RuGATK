@@ -125,7 +125,18 @@ pub(crate) fn getLogger<'j>(env: &mut JNIEnv<'j>, owner: &str) -> HtsResult<JObj
 }
 
 /// Preserve the formatting of java.lang.String.format used by ProgressMeter.
+#[allow(dead_code)] // Retained for walkers that consume formatted Rust text.
 pub(crate) fn format(env: &mut JNIEnv, pattern: &str, args: &[&JObject]) -> HtsResult<String> {
+    let rendered = formatJava(env, pattern, args)?;
+    crate::reference_types::text(env, &rendered, "toString")
+}
+
+#[allow(non_snake_case)]
+pub(crate) fn formatJava<'j>(
+    env: &mut JNIEnv<'j>,
+    pattern: &str,
+    args: &[&JObject],
+) -> HtsResult<jni::objects::JString<'j>> {
     let arr = env.new_object_array(args.len() as i32, "java/lang/Object", JObject::null())?;
     for (i, o) in args.iter().enumerate() {
         env.set_object_array_element(&arr, i as i32, *o)?;
@@ -139,7 +150,7 @@ pub(crate) fn format(env: &mut JNIEnv, pattern: &str, args: &[&JObject]) -> HtsR
             &[(&fmt).into(), (&arr).into()],
         )?
         .l()?;
-    crate::reference_types::text(env, &out, "toString")
+    Ok(out.into())
 }
 
 /// Propagate the requested Picard/HTSJDK level to the logging frameworks used by the release.

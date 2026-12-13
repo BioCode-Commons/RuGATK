@@ -63,6 +63,21 @@ impl<'j> GATKTool<'j> {
         }
         Ok(tool)
     }
+    pub(crate) fn initializeProgressMeter(
+        seconds: f64,
+        label: &str,
+    ) -> Result<crate::progress_meter::ProgressMeter> {
+        use crate::java_stack_trace::Site;
+        const CLASS: &str = "org.broadinstitute.hellbender.engine.GATKTool";
+        let mut meter = crate::progress_meter::ProgressMeter::with_disabled(seconds, false)
+            .map_err(|e| {
+                Site::new(CLASS, "initializeProgressMeter", "GATKTool.java", 763).native(e)
+            })?;
+        meter.setRecordLabel(label).map_err(|e| {
+            Site::new(CLASS, "initializeProgressMeter", "GATKTool.java", 764).native(e)
+        })?;
+        Ok(meter)
+    }
     fn initializeReference(
         env: &mut JNIEnv<'j>,
         raw: &str,

@@ -320,6 +320,17 @@ fn execute_in_jvm(args: Vec<String>, env: &mut JNIEnv) -> Result<()> {
         }
         Err(e) => return Err(e),
     };
+    use crate::java_stack_trace::{CallerScope, Site};
+    const PROGRAM: &str = "org.broadinstitute.hellbender.cmdline.CommandLineProgram";
+    let _args = CallerScope::enter(&[
+        Site::new(PROGRAM, "instanceMain", "CommandLineProgram.java", 222),
+        Site::new(
+            PROGRAM,
+            "instanceMainPostParseArgs",
+            "CommandLineProgram.java",
+            203,
+        ),
+    ]);
     let result = (|| -> Result<()> {
         let start = crate::command_line_program::now(env)?;
         let verbosity = options.verbosity.as_deref().unwrap_or("");
@@ -360,9 +371,24 @@ fn execute_in_jvm(args: Vec<String>, env: &mut JNIEnv) -> Result<()> {
         let execution = (|| -> Result<()> {
             toolInfo(env, OWNER, "Initializing engine")?;
             engine = Some(GATKTool::onStartup(env, &options)?);
-            let mut meter = crate::progress_meter::ProgressMeter::new(
-                options.seconds_between_updates.unwrap_or(10.0),
-            )?;
+            let mut meter = {
+                let _startup = CallerScope::enter(&[
+                    Site::new(PROGRAM, "runTool", "CommandLineProgram.java", 148),
+                    Site::new(
+                        "org.broadinstitute.hellbender.engine.GATKTool",
+                        "onStartup",
+                        "GATKTool.java",
+                        756,
+                    ),
+                ]);
+                GATKTool::initializeProgressMeter(
+                    options.seconds_between_updates.unwrap_or(
+                        crate::progress_meter::ProgressMeter::DEFAULT_SECONDS_BETWEEN_UPDATES,
+                    ),
+                    crate::progress_meter::ProgressMeter::DEFAULT_RECORD_LABEL,
+                )
+                .map_err(|e| crate::java_stack_trace::diagnostic(env, e, &CallerScope::frames()))?
+            };
             toolInfo(env, OWNER, "Done initializing engine")?;
             meter.start(env)?;
             let path = options.output.as_deref().expect("validated output");

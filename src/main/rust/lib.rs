@@ -359,7 +359,7 @@ mod soft_clipped_read_filter;
 
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/engine/ProgressMeter.rs"]
-mod progress_meter;
+pub mod progress_meter;
 
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/utils/LoggingUtils.rs"]
@@ -383,3 +383,7 @@ pub mod print_bgzf_block_information;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/utils/Utils.rs"]
 mod utils;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "bridge/java_stack_trace.rs"]
+mod java_stack_trace;

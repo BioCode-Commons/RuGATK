@@ -31,6 +31,12 @@ pub fn mainEntry() -> ExitCode {
     }
     #[cfg(feature = "htsjdk-jni")]
     if tool == "PrintReadsHeader" {
+        let class = "org.broadinstitute.hellbender.Main";
+        let _dispatch = crate::java_stack_trace::CallerScope::enter(&[
+            crate::java_stack_trace::Site::new(class, "main", "Main.java", 306),
+            crate::java_stack_trace::Site::new(class, "mainEntry", "Main.java", 209),
+            crate::java_stack_trace::Site::new(class, "runCommandLineProgram", "Main.java", 166),
+        ]);
         return crate::print_reads_header::run_os(args);
     }
     if !matches!(tool, "-h" | "--help")

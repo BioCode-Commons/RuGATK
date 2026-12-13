@@ -4,8 +4,16 @@ use jni::{
     objects::{JObject, JString},
     JNIEnv,
 };
-pub(crate) struct Failure(pub u8, pub String);
+#[derive(Debug)]
+pub struct Failure(pub u8, pub String);
 pub(crate) type HtsResult<T> = std::result::Result<T, Failure>;
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.1)
+    }
+}
+impl std::error::Error for Failure {}
 
 impl From<String> for Failure {
     fn from(message: String) -> Self {

@@ -39,11 +39,20 @@ pub fn genotypeCount(ploidy: u32, allele_count: u32) -> Result<i32, String> {
 }
 
 // GATK narrows each long binomial term to a Java int before summing.
-fn calculateIndex(mut ploidy: i32, descending: impl Iterator<Item = i32>) -> Result<i32, String> {
+fn calculateIndex(
+    mut ploidy: i32,
+    descending: impl Iterator<Item = (i32, i32)>,
+) -> Result<i32, String> {
     let mut index = 0_i32;
-    for allele in descending.take_while(|&allele| allele != 0) {
-        index = index.wrapping_add(first_index(ploidy, allele)? as i32);
-        ploidy -= 1;
+    for (allele, copies) in descending {
+        if allele == 0 {
+            ploidy -= copies;
+        } else {
+            for _ in 0..copies {
+                index = index.wrapping_add(first_index(ploidy, allele)? as i32);
+                ploidy -= 1;
+            }
+        }
     }
     Ok(index)
 }
@@ -58,29 +67,66 @@ pub fn allelesToIndex(alleles: &[u32]) -> Result<i32, String> {
         .map(java_int)
         .collect::<Result<Vec<_>, _>>()?;
     sorted.sort_unstable();
-    calculateIndex(ploidy, sorted.into_iter().rev())
+    calculateIndex(ploidy, sorted.into_iter().rev().map(|allele| (allele, 1)))
 }
 
+/// The original unsigned-pair Rust API for Java's `alleleCountsToIndex(int...)`.
 pub fn alleleCountsToIndex(counts: &[(u32, u32)]) -> Result<i32, String> {
-    let mut sorted = Vec::with_capacity(counts.len());
-    let mut total = 0_i64;
+    let mut flat = Vec::with_capacity(counts.len() * 2);
     for &(allele, copies) in counts {
-        let (allele, copies) = (java_int(allele)?, java_int(copies)?);
-        total += i64::from(copies);
-        sorted.push((allele, copies));
+        flat.extend([java_int(allele)?, java_int(copies)?]);
     }
-    let ploidy = total as i32;
-    if ploidy < 0 {
-        return Err(format!("java.lang.NegativeArraySizeException: {ploidy}"));
+    flat_counts::alleleCountsToIndex(&flat)
+}
+
+/// Java overload with descriptor `([I)I`.
+pub mod flat_counts {
+    pub fn alleleCountsToIndex(allele_count_array: &[i32]) -> Result<i32, String> {
+        let (pairs, remainder) = allele_count_array.as_chunks::<2>();
+        if !remainder.is_empty() {
+            return Err("java.lang.IllegalArgumentException: the allele counts array cannot have odd length".into());
+        }
+        // Java allocates its expanded array before checking individual copy counts.
+        let ploidy = pairs.iter().fold(0_i32, |p, pair| p.wrapping_add(pair[1]));
+        if ploidy < 0 {
+            return Err(format!("java.lang.NegativeArraySizeException: {ploidy}"));
+        }
+        let mut used = 0;
+        let mut sorted = Vec::with_capacity(pairs.len());
+        for &[allele, copies] in pairs {
+            if copies < 0 {
+                return Err(
+                    "java.lang.IllegalArgumentException: no allele count can be less than 0".into(),
+                );
+            }
+            if copies > ploidy - used {
+                return Err(format!("java.lang.ArrayIndexOutOfBoundsException: Index {ploidy} out of bounds for length {ploidy}"));
+            }
+            used += copies;
+            sorted.push((allele, copies));
+        }
+        sorted.sort_unstable_by_key(|&(allele, _)| allele);
+        super::calculateIndex(ploidy, sorted.into_iter().rev())
     }
-    if total != i64::from(ploidy) {
-        // The Java array's wrapped length is too short for the expanded copies.
-        return Err(format!("java.lang.ArrayIndexOutOfBoundsException: Index {ploidy} out of bounds for length {ploidy}"));
+}
+
+/// Java overload `alleleCountsToIndex(GenotypeAlleleCounts, int[])`.
+pub mod remapped {
+    use crate::genotype_allele_counts::GenotypeAlleleCounts;
+
+    pub fn alleleCountsToIndex(
+        new_gac: &GenotypeAlleleCounts,
+        new_to_old_allele_map: &[i32],
+    ) -> Result<i32, String> {
+        let ploidy = super::java_int(new_gac.ploidy())?;
+        let mut sorted = Vec::with_capacity(new_gac.distinct_allele_count());
+        for &(new_allele, count) in new_gac.allele_counts() {
+            let old = new_to_old_allele_map.get(new_allele as usize).ok_or_else(||
+                format!("java.lang.ArrayIndexOutOfBoundsException: Index {new_allele} out of bounds for length {}",new_to_old_allele_map.len()))?;
+            sorted.push((*old, super::java_int(count)?));
+        }
+        // Multiple new alleles may map to the same old allele.
+        sorted.sort_unstable_by_key(|&(allele, _)| allele);
+        super::calculateIndex(ploidy, sorted.into_iter().rev())
     }
-    sorted.sort_unstable_by_key(|&(allele, _)| allele);
-    let descending = sorted
-        .into_iter()
-        .rev()
-        .flat_map(|(allele, copies)| std::iter::repeat_n(allele, copies as usize));
-    calculateIndex(ploidy, descending)
 }

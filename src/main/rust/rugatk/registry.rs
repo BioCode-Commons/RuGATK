@@ -3,10 +3,12 @@
 //! build.rs fills [`TOOLS`] from the `crate::register_tool!` lines in port files and marks
 //! a command verified when `routing/<Tool>.toml` says `status = "verified"`.
 
-/// Entry point of a native command, returning the process exit status.
-///
-/// Provisional: S0a gives it the session that owns the boundary services.
-pub type ToolMain = fn() -> i32;
+/// Makes the port of a command: the overrides of `CommandLineProgram` for its class. The
+/// launcher (`rugatk::launch`) runs it through the ported `Main` and `CommandLineProgram`
+/// template methods with the run's [`crate::rugatk::boundary::session::Session`].
+pub type ToolMain = fn() -> Box<
+    dyn crate::org::broadinstitute::hellbender::cmdline::CommandLineProgram::CommandLineProgram,
+>;
 
 /// One registered native command.
 #[derive(Clone, Copy, Debug)]

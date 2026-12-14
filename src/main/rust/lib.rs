@@ -17,7 +17,8 @@ include!(concat!(env!("OUT_DIR"), "/rugatk_modules.rs"));
 /// Write `crate::register_tool!(entry_fn);` at the start of a line in the port of the
 /// command's class, for example `org/broadinstitute/hellbender/tools/DumpTabixIndex.rs`.
 /// build.rs finds that line and lists the module in [`rugatk::registry::TOOLS`] under the
-/// file stem, which is the command name.
+/// file stem, which is the command name. `entry_fn` is a [`rugatk::registry::ToolMain`]: it
+/// returns the port's `CommandLineProgram` implementation.
 #[macro_export]
 macro_rules! register_tool {
     ($main:path) => {

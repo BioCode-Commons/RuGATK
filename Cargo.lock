@@ -139,6 +139,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rugatk-boundary-jni"
+version = "0.1.0"
+dependencies = [
+ "jni",
+ "rugatk-core",
+]
+
+[[package]]
 name = "rugatk-core"
 version = "0.1.0"
 

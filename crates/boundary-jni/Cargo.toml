@@ -1,0 +1,17 @@
+[package]
+name = "rugatk-boundary-jni"
+description = "JNI implementation of the rugatk-core service traits; the library Boot loads"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "rugatk_boundary_jni"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# `invocation` matches legacy/, so workspace and per-package builds compile the same jni
+# (and the same .so); tests host a JVM through it.
+jni = { version = "=0.21.1", features = ["invocation"] }
+rugatk-core = { path = "../.." }

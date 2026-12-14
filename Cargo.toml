@@ -1,8 +1,8 @@
 [workspace]
 resolver = "2"
-members = ["legacy"]
+members = ["crates/boundary-jni", "legacy"]
 # A plain `cargo build` skips the frozen legacy crate; `--workspace` or `-p gatk-rs` builds it.
-default-members = ["."]
+default-members = [".", "crates/boundary-jni"]
 
 [workspace.package]
 version = "0.1.0"

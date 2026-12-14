@@ -14,11 +14,17 @@ GATK-owned logic runs in Rust. HTSJDK, Picard, Barclay, Commons Math, opencsv, l
 - A Rust panic is caught at the entry point and becomes a distinct internal-error exit. Nothing falls back to stock.
 - Rust issues GATK's changes to JVM-global state as explicit operations, in stock order.
 
+## JVM options
+
+- The user's Java options reach the JVM unchanged, as with stock.
+- Options that change the module graph are unsupported in native mode: `--limit-modules`, `--add-modules`, `--module-path` (`-p`), `--upgrade-module-path` and `--patch-module`, from any source the JVM reads (`--java-options`, `JDK_JAVA_OPTIONS`, argument files). Under `-jar`, stock silently skips manifest Add-Opens entries for missing modules. Passed as flags under `-cp`, the same entries print `WARNING: Unknown module: …` on standard error: 10 lines on the pinned JVM with `--limit-modules java.base,java.logging`. build.py checks the flags only against the default module graph.
+- Strict mode (`RUGATK_BACKEND=rust`) must reject these options with an explicit error before it starts the JVM, and `auto` runs such invocations stock. S0a implements both.
+
 ## Files
 
 | File | Built by | Default location |
 |---|---|---|
-| Boot jar | `python3 integrations/boundary/build.py --gatk-jar "$GATK_LOCAL_JAR" --out target/boundary` | `target/boundary/rugatk-boot.jar` |
+| Boot jar | `python3 integrations/boundary/build.py --gatk-jar "$GATK_LOCAL_JAR"` (`--out` defaults to `target/boundary`) | `target/boundary/rugatk-boot.jar` |
 | JVM flags (`@` argument file) | the same command | `target/boundary/add-opens.args` |
 | Native library | `cargo build --release --locked` | `target/release/librugatk_boundary_jni.so` |
 
@@ -66,7 +72,24 @@ A batch window is capped at 64 MiB or one sixteenth of the maximum heap, whichev
 - Touch: output bytes depend on whether HTSJDK objects are still lazy. `VCFEncoder` writes raw genotype text while genotypes are lazy. `BAMRecordCodec` writes the raw block unless `mBinaryDataStale` is set, which every setter does. Rust issues a touch wherever stock would force a decode.
 - Exceptions: a token holds the class, `getMessage()`, `toString()`, the cause chain and the Throwable. It is raised only where stock would throw: a source batch ends at the last good record, a column cell can hold a token, and a replay reports the index of the failing effect. Java prints stack traces.
 - Third-party output written during read-ahead is captured with its record number and replayed when Rust reaches that record.
+- Values that HTSJDK derives from a record (alignment end, unclipped start and the like) are computed in Java and shipped as columns. Rust does not recompute them, except in the accessor kernel below.
 - Which JDK behaviour runs in Rust and which in the JVM is listed in [PORTING.md](PORTING.md).
+
+## Accessor kernel
+
+Approved by the user on 2026-12-14. A small Rust kernel computes three kinds of keys from shipped columns instead of asking Java:
+
+- flag-bit tests on the SAM flag;
+- interval predicates, such as overlap and containment, on coordinates that HTSJDK computed and shipped, never on coordinates Rust derives;
+- allele equality.
+
+Safeguards:
+
+- The kernel stays under 300 lines, in `src/main/rust/rugatk/model/` with the record views.
+- Before any command relies on it, it is verified against the Java accessors on every record in the corpus.
+- If it is rejected or fails that check, Java supplies these keys as columns instead.
+
+Every other value derived from a record comes from Java.
 
 ## Consequences
 

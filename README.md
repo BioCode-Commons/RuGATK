@@ -19,10 +19,10 @@ Use a Rust toolchain and JDK 17. Set `GATK_LOCAL_JAR` to the absolute path of th
 
 ```sh
 cargo build --release --locked
-python3 integrations/boundary/build.py --gatk-jar "$GATK_LOCAL_JAR" --out target/boundary
+python3 integrations/boundary/build.py --gatk-jar "$GATK_LOCAL_JAR"   # writes target/boundary
 ```
 
-`./gatk` runs stock GATK when `RUGATK_BACKEND` is unset, `stock` or `upstream`.
+`python3 gatk` runs stock GATK when `RUGATK_BACKEND` is unset, `stock` or `upstream`. The launcher is run through `python3` because its first line names `python`, which the reference environment does not provide.
 
 ## Legacy hybrid (frozen, opt-in)
 
@@ -31,5 +31,5 @@ python3 integrations/boundary/build.py --gatk-jar "$GATK_LOCAL_JAR" --out target
 ```sh
 cargo build --release --locked -p gatk-rs
 legacy/scripts/build_htsjdk_bridge.sh "$GATK_LOCAL_JAR"
-RUGATK_BACKEND=rust ./gatk CountReads -I reads.bam
+RUGATK_BACKEND=rust python3 gatk CountReads -I reads.bam
 ```

@@ -277,7 +277,9 @@ fn provenance(
     let boot = artifact(s, paths[1].clone());
     let pinned = artifact(s, paths[2].clone());
     let mut j = String::from("{\n");
-    j.push_str("  \"schema\": \"rugatk-provenance/1\",\n  \"route\": \"native\",\n  \"tool\": ");
+    j.push_str(
+        "  \"schema\": \"rugatk-provenance/1\",\n  \"writer\": \"native\",\n  \"route\": \"native\",\n  \"tool\": ",
+    );
     json_opt(&mut j, o.tool.as_deref());
     j.push_str(",\n  \"tool_class\": ");
     json_opt(&mut j, o.tool_class);

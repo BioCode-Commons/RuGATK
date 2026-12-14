@@ -22,6 +22,8 @@ import os
 import hashlib
 import signal
 import re
+import json
+import shlex
 
 script = os.path.dirname(os.path.realpath(__file__))
 
@@ -350,7 +352,11 @@ def cacheJarOnGCS(jar, dryRun):
 
 
 def runGATK(sparkRunner, suppliedSparkSubmitCommand, dryrun, gatkArgs, sparkArgs, javaOptions, debugPort, debugSuspend, native=None):
-    if os.environ.get("RUGATK_BACKEND") == "bqsr":
+    if os.environ.get("RUGATK_BACKEND") == "rust":
+        if runNative(sparkRunner, dryrun, gatkArgs, sparkArgs, javaOptions, debugPort, debugSuspend):
+            return
+        # Picard and unknown commands, --list and --version run stock in every mode.
+    elif os.environ.get("RUGATK_BACKEND") == "bqsr":
         if sparkRunner not in (None, "LOCAL"):
             raise GATKLaunchException("The bqsr backend requires the local GATK runtime")
         if not gatkArgs or (not gatkArgs[0].startswith("-") and gatkArgs[0] not in ("BaseRecalibrator", "ApplyBQSR")):
@@ -377,7 +383,7 @@ def runGATK(sparkRunner, suppliedSparkSubmitCommand, dryrun, gatkArgs, sparkArgs
     root = os.path.abspath(os.environ.get("RUGATK_ANNOTATIONS_DIR", os.path.join(script, "target", "annotations")))
     local_command = gatkArgs[0] if sparkRunner in (None, "LOCAL") and gatkArgs else None
     # FilterMutectCalls needs the original class layout to preserve the written sensitivity.
-    use_release = local_command == "FilterMutectCalls" and backend not in ("stock", "upstream")
+    use_release = local_command == "FilterMutectCalls" and backend in ("legacy-rust", "annotations")
     if use_release:
         release = os.path.join(root, "gatk-package-4.7.0.0-local.jar")
         if GATK_LOCAL_JAR_ENV_VARIABLE not in os.environ and os.path.isfile(release):
@@ -395,8 +401,8 @@ def runGATK(sparkRunner, suppliedSparkSubmitCommand, dryrun, gatkArgs, sparkArgs
                        # The single release-format JAR preserves JDK launcher failures.
                        "SelectVariants": "gatk-rust-mutect-filters.jar"}.get(local_command)
     command_jar = os.path.join(root, command_runtime) if command_runtime else None
-    use_command_jar = command_jar is not None and backend in ("rust", "annotations")
-    use_installed_annotation_tool = local_annotation_tool and backend == "rust"
+    use_command_jar = command_jar is not None and backend in ("legacy-rust", "annotations")
+    use_installed_annotation_tool = local_annotation_tool and backend == "legacy-rust"
     if backend == "annotations" or use_installed_annotation_tool or use_command_jar:
         if sparkRunner not in (None, "LOCAL"):
             raise GATKLaunchException("The annotations backend requires the local GATK runtime")
@@ -436,7 +442,7 @@ def runGATK(sparkRunner, suppliedSparkSubmitCommand, dryrun, gatkArgs, sparkArgs
             return
     if sparkRunner is None or sparkRunner == "LOCAL":
         cmd = getLocalGatkRunCommand(javaOptions, debugPort, debugSuspend) + gatkArgs + sparkArgs
-        runCommand(cmd, dryrun)
+        runStock(cmd, dryrun, gatkArgs)
     elif sparkRunner == "SPARK":
         sparkSubmitCmd = getSparkSubmitCommand(suppliedSparkSubmitCommand)
 
@@ -475,6 +481,195 @@ def runGATK(sparkRunner, suppliedSparkSubmitCommand, dryrun, gatkArgs, sparkArgs
             raise GATKLaunchException("Tried to run gcloud but failed.\nMake sure gcloud is available in your path and you are properly authenticated")
     else:
         raise GATKLaunchException("Value: " + sparkRunner + " is not a valid value for --spark-runner.  Choose one of LOCAL, SPARK, GCS")
+
+# RUGATK_BACKEND=rust: the native route through the boundary (docs/CONTRACT.md, "Routes and
+# provenance"; docs/BOUNDARY.md). Strict: a GATK command runs natively or fails with exit
+# status 69; it never falls back to stock. Picard and unknown commands run stock.
+NATIVE_UNSUPPORTED = 69
+BOOT_CLASS = "org.biocodecommons.rugatk.boot.Boot"
+# Options that change the module graph, which the boot route's --add-opens flags assume.
+MODULE_OPTIONS = ("--limit-modules", "--add-modules", "--module-path", "-p", "--upgrade-module-path",
+                  "--patch-module")
+
+
+class NativeUnsupported(Exception):
+    pass
+
+
+def nativeArtifacts():
+    suffix = ".dylib" if sys.platform == "darwin" else ".so"
+    core = os.environ.get("RUGATK_CORE") or os.path.join(script, "target", "release", "librugatk_boundary_jni" + suffix)
+    boot = os.environ.get("RUGATK_BOOT_DIR") or os.path.join(script, "target", "boundary")
+    return (os.path.realpath(core), os.path.realpath(os.path.join(boot, "rugatk-boot.jar")),
+            os.path.realpath(os.path.join(boot, "add-opens.args")), os.path.realpath(os.path.join(boot, "gatk-tools.txt")))
+
+
+def commandKind(name):
+    """'gatk' or 'picard' for a command of the pinned jar (build.py lists them), else None."""
+    tools = nativeArtifacts()[3]
+    try:
+        with open(tools, encoding="ascii") as listing:
+            kinds = dict(line.split("\t")[1::-1] for line in listing.read().splitlines())
+    except (OSError, ValueError) as error:
+        raise NativeUnsupported("cannot read the command list " + tools + " (" + str(error) +
+                                "); build it with integrations/boundary/build.py")
+    return kinds.get(name)
+
+
+def argumentFileTokens(path):
+    with open(path, encoding="utf-8", errors="surrogateescape") as f:
+        lexer = shlex.shlex(f.read(), posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = "#"
+    return list(lexer)
+
+
+def optionTokens(text):
+    try:
+        return shlex.split(text)
+    except ValueError:
+        return text.split()
+
+
+def moduleOption(tokens, source, depth=0):
+    """The first module-graph option in tokens (expanding @argument files), or None."""
+    for token in tokens:
+        if token.startswith("@") and len(token) > 1:
+            if depth > 8:
+                return token + " (argument files nested too deeply, in " + source + ")"
+            try:
+                inner = argumentFileTokens(token[1:])
+            except (OSError, ValueError) as error:
+                return token + " (an argument file that cannot be checked: " + str(error) + ", in " + source + ")"
+            found = moduleOption(inner, "argument file " + token[1:], depth + 1)
+            if found is not None:
+                return found
+            continue
+        for option in MODULE_OPTIONS:
+            if token == option or (option.startswith("--") and token.startswith(option + "=")):
+                return option + " (in " + source + ")"
+        if token.startswith("-Djdk.module."):
+            return token.split("=")[0] + " (in " + source + ")"
+    return None
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def writeProvenance(record):
+    out = os.environ.get("RUGATK_PROVENANCE_OUT")
+    if out:
+        with open(out, "w", encoding="utf-8") as f:
+            json.dump(record, f, indent=2)
+            f.write("\n")
+
+
+def readProvenance():
+    try:
+        with open(os.environ["RUGATK_PROVENANCE_OUT"], encoding="utf-8") as f:
+            return json.load(f)
+    except (KeyError, OSError, ValueError):
+        return None
+
+
+def provenanceRecord(route, tool, core=None, boot=None, pinned=None, exitKind="started", status=None, message=None):
+    record = {"schema": "rugatk-provenance/1", "writer": "launcher", "route": route, "tool": tool}
+    for key, path in (("core", core), ("boot_jar", boot), ("pinned_jar", pinned)):
+        record[key + "_sha256"] = sha256(path) if path is not None and os.path.isfile(path) else None
+        record[key + "_path"] = path
+    record.update({"jni_calls": 0, "undeclared_accesses": [], "exit": {"kind": exitKind, "status": status},
+                   "message": message})
+    return record
+
+
+def runStock(cmd, dryrun, gatkArgs):
+    """Runs a stock command line; with RUGATK_PROVENANCE_OUT set, records the stock route."""
+    if dryrun or not os.environ.get("RUGATK_PROVENANCE_OUT"):
+        runCommand(cmd, dryrun)
+        return
+    jar = cmd[cmd.index("-jar") + 1] if "-jar" in cmd else None
+    record = provenanceRecord("stock", gatkArgs[0] if gatkArgs else None,
+                              pinned=os.path.realpath(jar) if jar else None)
+    status = 0
+    try:
+        runCommand(cmd, dryrun)
+    except CalledProcessError as error:
+        status = error.returncode
+        raise
+    finally:
+        record["exit"] = {"kind": "process", "status": status}
+        writeProvenance(record)
+
+
+def rejectNative(tool, message, core=None, boot=None, pinned=None):
+    """Strict mode: fail before the JVM starts, with an explicit error and a provenance record."""
+    if os.environ.get("RUGATK_PROVENANCE_OUT"):
+        writeProvenance(provenanceRecord("native", tool, core, boot, pinned, "rejected", NATIVE_UNSUPPORTED, message))
+    sys.stderr.write("RuGATK: not supported natively: " + message + "\n")
+    sys.exit(NATIVE_UNSUPPORTED)
+
+
+def runNative(sparkRunner, dryrun, gatkArgs, sparkArgs, javaOptions, debugPort, debugSuspend):
+    """Runs a GATK command on the native route and returns True, or returns False when the
+    command runs stock in every mode (Picard and unknown commands, --list, --version)."""
+    tool = gatkArgs[0] if gatkArgs else None
+    try:
+        kind = commandKind(tool) if tool is not None else None
+    except NativeUnsupported as error:
+        rejectNative(tool, str(error))
+    if kind != "gatk":
+        return False
+    if sparkRunner not in (None, "LOCAL"):
+        rejectNative(tool, "--spark-runner " + sparkRunner + " (RUGATK_BACKEND=rust never falls back to stock)")
+    if sparkArgs:
+        rejectNative(tool, "arguments after -- (RUGATK_BACKEND=rust never falls back to stock)")
+    userOptions = localJavaOptions(javaOptions, debugPort, debugSuspend)
+    found = moduleOption(userOptions, "--java-options")
+    for variable in ("JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS"):
+        if found is None and os.environ.get(variable):
+            found = moduleOption(optionTokens(os.environ[variable]), variable)
+    if found is not None:
+        rejectNative(tool, "the JVM option " + found + " changes the module graph " +
+                     "(RUGATK_BACKEND=rust never falls back to stock)")
+    core, boot, opens, _ = nativeArtifacts()
+    for artifact in (core, boot, opens):
+        if not os.path.isfile(artifact):
+            rejectNative(tool, "missing " + artifact + " (build it with cargo build --release and " +
+                         "integrations/boundary/build.py)", core, boot)
+    pinned = os.path.realpath(getLocalJar())
+    cmd = (["java"] + PACKAGED_LOCAL_JAR_OPTIONS + userOptions +
+           ["@" + opens, "-Drugatk.core=" + core, "-cp", pinned + os.pathsep + boot, BOOT_CLASS] + gatkArgs)
+    env = None
+    if os.environ.get("RUGATK_PROVENANCE_OUT") and not dryrun:
+        record = provenanceRecord("native", tool, core, boot, pinned)
+        writeProvenance(record)
+        env = os.environ.copy()
+        env["RUGATK_PROVENANCE_SHA256"] = "".join(
+            record[key + "_sha256"] + "  " + record[key + "_path"] + "\n"
+            for key in ("core", "boot_jar", "pinned_jar") if record[key + "_sha256"])
+    status = None
+    try:
+        runCommand(cmd, dryrun, env)
+        status = 0
+    except CalledProcessError as error:
+        status = error.returncode
+        raise
+    except OSError as error:
+        raise GATKLaunchException("Could not start java: " + str(error))
+    finally:
+        if env is not None:
+            written = readProvenance()
+            if written is None or written.get("writer") == "launcher":
+                # The JVM ended before the native code wrote its record.
+                record["exit"] = {"kind": "process", "status": status}
+                writeProvenance(record)
+    return True
+
 
 def runCommand(cmd, dryrun, environment=None):
     if dryrun:
@@ -596,10 +791,13 @@ def convertSparkSubmitToDataprocArgs(sparkConfArgs, sparkArgs):
 
 if __name__ == "__main__":
     # Unset, stock or upstream runs the official release command; other backends are explicit opt-ins.
+    # rust is the native route; legacy-rust, annotations and bqsr are the frozen legacy hybrids.
     backend = os.environ.get("RUGATK_BACKEND", "stock")
-    if backend not in ("stock", "rust", "upstream", "annotations", "bqsr"):
-        sys.exit("RUGATK_BACKEND must be stock, rust, upstream, annotations, or bqsr")
+    if backend == "auto":
+        sys.exit("RUGATK_BACKEND=auto is not enabled; use rust (strict) or stock")
+    if backend not in ("stock", "rust", "upstream", "legacy-rust", "annotations", "bqsr"):
+        sys.exit("RUGATK_BACKEND must be stock, rust, upstream, legacy-rust, annotations, or bqsr")
     native = None
-    if backend == "rust":
+    if backend == "legacy-rust":
         native = os.environ.get("RUGATK_BIN", os.path.join(script, "target", "release", "gatk-rs"))
     main(sys.argv[1:], native)

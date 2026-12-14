@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Build the RuGATK boot jar and its JVM flags against the pinned GATK 4.7.0.0 local jar.
 
-Writes two files to --out (default: target/boundary at the repository root):
+Writes three files to --out (default: target/boundary at the repository root):
   rugatk-boot.jar  every .java file under integrations/boundary/java, compiled with
                    `javac --release 17 -cp <pinned jar>`; only classes under
                    org/biocodecommons/rugatk/ and a minimal manifest, byte-reproducible
   add-opens.args   a java @argfile with the pinned manifest's Add-Opens as --add-opens flags
+  gatk-tools.txt   the commands of the pinned jar as stock Main finds them
+                   (`gatk|picard <TAB> name <TAB> class`), which the launcher reads to route
+                   GATK commands natively and Picard and unknown commands to stock
 
 Adding a Java source file needs no edit here. javac comes from JAVA_HOME, else from PATH.
 
@@ -30,6 +33,7 @@ PACKAGE = "org/biocodecommons/rugatk/"
 PINNED_SHA256 = "882e180707e0e6887885853fc486fa54098620fe9a80bdcdaaa655c7e3861365"
 BOOT_JAR = "rugatk-boot.jar"
 ARGS = "add-opens.args"
+TOOLS = "gatk-tools.txt"
 MANIFEST = b"Manifest-Version: 1.0\r\nCreated-By: RuGATK integrations/boundary/build.py\r\n\r\n"
 
 
@@ -91,10 +95,18 @@ def build(jar, out):
         if warnings:
             raise SystemExit("this JDK lacks modules or packages named by Add-Opens:\n" + "\n".join(warnings))
 
-        for name in (BOOT_JAR, ARGS):
+        listing = subprocess.run(
+            [jdk_tool("java"), "@" + str(stage / ARGS), "-cp", f"{jar}{os.pathsep}{stage / BOOT_JAR}",
+             "org.biocodecommons.rugatk.boot.ListTools"],
+            capture_output=True, text=True, check=True)
+        tools = listing.stdout
+        (stage / TOOLS).write_text(tools, encoding="ascii")
+
+        for name in (BOOT_JAR, ARGS, TOOLS):
             (stage / name).replace(out / name)
     print(f"{out / BOOT_JAR}: {len(entries)} classes")
     print(f"{out / ARGS}: {len(flags)} flags")
+    print(f"{out / TOOLS}: {len(tools.splitlines())} commands")
 
 
 def main():

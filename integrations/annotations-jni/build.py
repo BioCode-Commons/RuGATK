@@ -37,7 +37,8 @@ import excess_abi
 import dirichlet_abi
 import frdbqd_abi
 import table_abi
-from native_overlay import bridge, code, executable_manifest, forwarding, rewrite, u2
+import left_align_abi
+from native_overlay import bridge, code, executable_manifest, rewrite, u2
 from release_jar import RELEASE_SHA256, digest, write_entry
 
 PREFIX = "org/broadinstitute/hellbender/"
@@ -361,12 +362,12 @@ def install(release, output):
                                     + u2(pool.clazz("java/lang/String")) + b"\xb0")
                     return u2(0x100a) + u2(name) + u2(desc) + u2(1) + code(pool, instructions, 1, 1)
                 accessors.append(next_info_key)
-                forwarded, sig = forwarding(pool, apply, False, source_owner,
-                                            "leftAlignApply", 217, native_owner)
-                return forwarded[6:], [("leftAlignApply", sig)]
+                return left_align_abi.apply(pool, content, source_owner, native_owner)
             mapped["apply", apply] = bind_apply
             mapped["lambda$apply$0", "(Lhtsjdk/variant/variantcontext/Genotype;)Z"] = ("leftAlignHasAF", 218)
             data, added = rewrite(stock.read(path), owner, mapped, OWNER, extra_methods=accessors)
+            write_entry(overlay, left_align_abi.capability_name(owner) + ".class",
+                        left_align_abi.capability_class(owner, OWNER))
             write_entry(overlay, path, data)
             methods.extend(added)
             write_entry(overlay, OWNER + ".class", bridge(methods, OWNER, "rugatk.annotations.library"))

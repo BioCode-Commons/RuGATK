@@ -1,8 +1,30 @@
 //! Resolve GATK's inline SAM-style locations against the selected dictionary.
 #![allow(non_snake_case)]
 use crate::genome_loc::GenomeLoc;
+use crate::java_stack_trace::{CallerScope, Site};
 use crate::reference_types::{Failure, HtsResult};
 use jni::{objects::JObject, JNIEnv};
+const MALFORMED_GENOME_LOC: &str =
+    "org.broadinstitute.hellbender.exceptions.UserException$MalformedGenomeLoc";
+
+fn malformed_genome_loc(message: String, source: &[(&'static str, i32)]) -> Failure {
+    let error = Failure(2, message);
+    let callers = CallerScope::frames();
+    // Only the read engine currently tracks initializeIntervals through its native callers.
+    if !callers.iter().any(|site| {
+        site.class == "org.broadinstitute.hellbender.engine.GATKTool"
+            && site.method == "initializeIntervals"
+    }) {
+        return error;
+    }
+    let class = "org.broadinstitute.hellbender.utils.GenomeLocParser";
+    let sites: Vec<_> = source.iter()
+        .map(|&(method, line)| Site::new(class, method, "GenomeLocParser.java", line))
+        .chain(callers)
+        .collect();
+    error.with_java_trace(MALFORMED_GENOME_LOC, &sites)
+}
+
 pub(crate) fn parseGenomeLoc(
     env: &mut JNIEnv,
     raw: &str,
@@ -16,13 +38,15 @@ pub(crate) fn parseGenomeLoc(
     match found.as_slice() {
         // SAMSequenceRecord.UNKNOWN_SEQUENCE_LENGTH is zero. GATK skips the end check in this case.
         [one] if one.length == 0 || one.stop <= one.length => Ok(*one),
-        [one] => Err(Failure(2, format!(
-            "Badly formed genome unclippedLoc: Parameters to GenomeLocParser are incorrect:The genome loc coordinates {}-{} exceed the contig size ({})",
-            one.start, one.stop, one.length
-        ))),
-        [] => Err(Failure(2, format!(
-            "Badly formed genome unclippedLoc: Query interval \"{raw}\" is not valid for this input."
-        ))),
+        [one] => Err(malformed_genome_loc(
+            format!("Badly formed genome unclippedLoc: Parameters to GenomeLocParser are incorrect:The genome loc coordinates {}-{} exceed the contig size ({})",
+                one.start, one.stop, one.length),
+            &[("vglHelper", 280), ("validateGenomeLoc", 247), ("createGenomeLoc", 185), ("parseGenomeLoc", 325)],
+        )),
+        [] => Err(malformed_genome_loc(
+            format!("Badly formed genome unclippedLoc: Query interval \"{raw}\" is not valid for this input."),
+            &[("getUnambiguousInterval", 351), ("parseGenomeLoc", 310)],
+        )),
         _ => {
             let mut names = Vec::with_capacity(found.len());
             for loc in found {

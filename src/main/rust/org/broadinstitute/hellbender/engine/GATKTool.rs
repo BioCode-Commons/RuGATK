@@ -48,6 +48,14 @@ impl<'j> GATKTool<'j> {
             let ref_dict = reference.as_ref().map(|(_, d)| d);
             let best = master.as_ref().or(ref_dict).unwrap_or(&reads);
             if options.intervals.intervalsSpecified() {
+                use crate::java_stack_trace::{CallerScope, Site};
+                let class = "org.broadinstitute.hellbender.engine.GATKTool";
+                // getIntervals() returns the intervals from the same cached traversal parameters.
+                let _intervals = CallerScope::enter(&[
+                    Site::new(class, "onStartup", "GATKTool.java", 744),
+                    Site::new(class, "initializeIntervals", "GATKTool.java", 541),
+                    crate::interval_argument_collection::site("getIntervals", 111),
+                ]);
                 let (locs, unmapped) = options.intervals.getTraversalParameters(env, best)?;
                 let seq = crate::reference_types::get_sequences(env, best)?;
                 tool.bounds = Some((
@@ -1033,12 +1041,9 @@ pub(crate) mod cli {
             eprintln!("{}", usage(env, tool, &config, enabled.as_deref(), &fields)?);
         }
         result.map_err(|e| {
-            let crate::reference_types::DetailedFailure(status, message, _) = pending(env, e);
+            let crate::reference_types::DetailedFailure(status, message, trace) = pending(env, e);
             if status == 1 || status == 2 {
-                Failure(
-                    status,
-                    crate::command_line_program::printDecoratedUserException(&message),
-                )
+                Failure(status, crate::command_line_program::diagnosticMessage(env, status, message, trace))
             } else {
                 let message = if tool != ReadTool::Header {
                     message

@@ -1486,7 +1486,7 @@ pub(crate) fn report(
     std::process::ExitCode::from(code)
 }
 
-fn diagnosticMessage(env: &mut JNIEnv, code: u8, message: String, trace: Option<String>) -> String {
+pub(crate) fn diagnosticMessage(env: &mut JNIEnv, code: u8, message: String, trace: Option<String>) -> String {
     if matches!(code, 1 | 2) {
         if let Some(trace)=trace.filter(|_|crate::main_program::printStackTraceOnUserExceptions(env).unwrap_or(false)) {
             let stars="***********************************************************************";

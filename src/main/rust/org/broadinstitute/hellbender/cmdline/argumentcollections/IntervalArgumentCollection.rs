@@ -7,17 +7,17 @@ use crate::{
     interval_utils::loadIntervals,
 };
 use jni::{objects::JObject, JNIEnv};
+pub(crate) const fn site(method: &'static str, line: i32) -> crate::java_stack_trace::Site {
+    crate::java_stack_trace::Site::new(
+        "org.broadinstitute.hellbender.cmdline.argumentcollections.IntervalArgumentCollection",
+        method, "IntervalArgumentCollection.java", line,
+    )
+}
 fn frame(env: &mut JNIEnv, method: &'static str, line: i32, err: Failure) -> Failure {
     if err.0 != 3 {
         return err;
     }
-    crate::java_stack_trace::Site::new(
-        "org.broadinstitute.hellbender.cmdline.argumentcollections.IntervalArgumentCollection",
-        method,
-        "IntervalArgumentCollection.java",
-        line,
-    )
-    .propagates(env, err)
+    site(method, line).propagates(env, err)
 }
 
 pub(crate) trait IntervalString {
@@ -75,6 +75,7 @@ impl<S: IntervalString> IntervalArgumentCollection<S> {
                 "without specifying either intervals to include or exclude.").into())));
         }
         if self.traversalParameters.get().is_none() {
+            let _caller = crate::java_stack_trace::CallerScope::enter(&[site("getTraversalParameters", 180)]);
             let value = self
                 .parseIntervals(env, dict)
                 .map_err(|e| frame(env, "getTraversalParameters", 180, e))?;
@@ -95,6 +96,7 @@ impl<S: IntervalString> IntervalArgumentCollection<S> {
         let mut incl = if self.intervalStrings.is_empty() {
             createSetFromSequenceDictionary(env, dict)?
         } else {
+            let _caller = crate::java_stack_trace::CallerScope::enter(&[site("parseIntervals", 200)]);
             loadIntervals(
                 env,
                 &self.intervalStrings,
@@ -107,14 +109,17 @@ impl<S: IntervalString> IntervalArgumentCollection<S> {
                 Failure(1,format!("Argument -L, --interval-set-rule has a bad value: [{}],INTERSECTION. The specified intervals had an empty intersection", self.intervalStringsForMessage()))
             } else { frame(env,"parseIntervals",200,e) })?
         };
-        let excl = loadIntervals(
-            env,
-            &self.excludeIntervalStrings,
-            dict,
-            false,
-            merge,
-            self.intervalExclusionPadding.unwrap_or(0),
-        )?;
+        let excl = {
+            let _caller = crate::java_stack_trace::CallerScope::enter(&[site("parseIntervals", 206)]);
+            loadIntervals(
+                env,
+                &self.excludeIntervalStrings,
+                dict,
+                false,
+                merge,
+                self.intervalExclusionPadding.unwrap_or(0),
+            )?
+        };
         if excl.contains(&GenomeLoc::UNMAPPED) {
             return Err(Failure(2, "-XL unmapped is not currently supported".into()));
         }

@@ -52,6 +52,11 @@ mod selection {
         JNIEnv,
     };
     use std::io::{BufRead, BufReader};
+    use crate::java_stack_trace::{CallerScope, Site};
+
+    const fn site(method: &'static str, line: i32) -> Site {
+        Site::new("org.broadinstitute.hellbender.utils.IntervalUtils", method, "IntervalUtils.java", line)
+    }
 
     fn contig(env: &mut JNIEnv, dict: &JObject, name: &str) -> Result<Option<GenomeLoc>> {
         let name = env.new_string(name)?;
@@ -287,6 +292,10 @@ mod selection {
         if lower.ends_with(".list") || lower.ends_with(".intervals") {
             let file_name = text(env, &path, "toString")?;
             let input = std::fs::File::open(&file_name).map_err(|e| Failure(2, e.to_string()))?;
+            let _caller = CallerScope::enter(&[
+                site("parseIntervalArguments", 326),
+                site("gatkIntervalFileToList", 384),
+            ]);
             let mut regions = Vec::new();
             for raw in BufReader::new(input).lines() {
                 let raw = raw.map_err(|e| Failure(2, e.to_string()))?;
@@ -318,6 +327,7 @@ mod selection {
                         "Please rename your file with the appropriate extension. If {0} is NOT supposed to be a file, ",
                         "please move or rename the file at location {1}"), value, full)))
         } else {
+            let _caller = CallerScope::enter(&[site("parseIntervalArguments", 340)]);
             Ok(vec![parseGenomeLoc(env, value, dict)?])
         }
     }
@@ -589,6 +599,7 @@ mod selection {
         merge: bool,
         padding: i32,
     ) -> Result<Vec<GenomeLoc>> {
+        let _caller = CallerScope::enter(&[site("loadIntervals", 239)]);
         let mut all = vec![];
         for value in vals {
             let value = value.as_interval_string().ok_or_else(|| {

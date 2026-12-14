@@ -321,13 +321,10 @@ struct TraversalMembers {
     no_trim: JFieldID,
     writer: JFieldID,
     header: JFieldID,
-    lengths: JMethodID,
     same_contig: JMethodID,
     start: JMethodID,
     end: JMethodID,
     is_indel: JMethodID,
-    is_variant: JMethodID,
-    biallelic: JMethodID,
     add: JMethodID,
     declaring_class: WeakRef,
     get_genotypes: JMethodID,
@@ -362,7 +359,6 @@ impl TraversalMembers {
 
             header: env.get_field_id(&class, "vcfHeader", HEADER)?,
 
-            lengths: env.get_method_id(&vc, "getIndelLengths", "()Ljava/util/List;")?,
 
             same_contig: env.get_method_id(
                 &vc,
@@ -376,9 +372,7 @@ impl TraversalMembers {
 
             is_indel: env.get_method_id(&vc, "isIndel", "()Z")?,
 
-            is_variant: env.get_method_id(&vc, "isVariant", "()Z")?,
 
-            biallelic: env.get_method_id(&vc, "isBiallelic", "()Z")?,
 
             add: env.get_method_id(
                 "htsjdk/variant/variantcontext/writer/VariantContextWriter",
@@ -395,158 +389,201 @@ impl TraversalMembers {
         })
     }
 }
+/// Run the declared GATK implementation, including the live JVM stream in its apply frame.
 pub fn apply(env: &mut JNIEnv, tool: &JObject, vc: &JObject, reference: &JObject) -> Result<()> {
-    static FIRST: std::sync::OnceLock<TraversalMembers> = std::sync::OnceLock::new();
-
-    let actual = env.get_object_class(tool)?;
-
-    if let Some(m) = FIRST.get() {
-        if m.owner.is_same_object(env, &actual)? {
-            return apply_with_members(env, tool, vc, reference, m);
+    // The public launcher selects the overlay and library from one directory. An older
+    // overlay can still call the original JNI signature during a rolling installation.
+    // Its apply method forwards here, so do not re-enter that method in this case.
+    let bindings = env.find_class("org/rugatk/bindings/Annotations")?;
+    let split_signature = concat!(
+        "(Lorg/broadinstitute/hellbender/tools/walkers/variantutils/LeftAlignAndTrimVariants;",
+        "Lhtsjdk/variant/variantcontext/VariantContext;)Ljava/util/List;"
+    );
+    if let Err(lookup) = env.get_static_method_id(&bindings, "leftAlignVariants", split_signature) {
+        let missing = env.exception_occurred()?;
+        if missing.is_null() {
+            return Err(lookup);
         }
+        env.exception_clear()?;
+        if !env.is_instance_of(&missing, "java/lang/NoSuchMethodError")? {
+            env.throw(missing)?;
+            return Err(lookup);
+        }
+        return applyLegacyOverlay(env, tool, vc, reference);
     }
-    let m = TraversalMembers::resolve(env, tool)?;
-
-    match FIRST.set(m) {
-        Ok(()) => apply_with_members(
-            env,
-            tool,
-            vc,
-            reference,
-            FIRST.get().expect("initialized member cache"),
+    let class = env.find_class(OWNER)?;
+    let method = env.get_method_id(
+        &class,
+        "apply",
+        concat!(
+            "(Lhtsjdk/variant/variantcontext/VariantContext;",
+            "Lorg/broadinstitute/hellbender/engine/ReadsContext;",
+            "Lorg/broadinstitute/hellbender/engine/ReferenceContext;",
+            "Lorg/broadinstitute/hellbender/engine/FeatureContext;)V"
         ),
-        Err(m) => apply_with_members(env, tool, vc, reference, &m),
+    )?;
+    let null = JObject::null();
+    let args = [vc, &null, reference, &null].map(|v| JValue::from(v).as_jni());
+    let raw = env.get_native_interface();
+    // Like a direct Rust call to this implementation, bypass overrides on the tool subclass.
+    unsafe {
+        let call = (**raw)
+            .CallNonvirtualVoidMethodA
+            .ok_or(Error::NullPtr("CallNonvirtualVoidMethodA"))?;
+        call(
+            raw,
+            tool.as_raw(),
+            class.as_raw(),
+            method.into_raw(),
+            args.as_ptr(),
+        );
+    }
+    if env.exception_check()? {
+        Err(Error::JavaException)
+    } else {
+        Ok(())
     }
 }
 
-fn apply_with_members(
+// Preserve the previous installation's iterator behavior when only its library was upgraded.
+fn applyLegacyOverlay(
     env: &mut JNIEnv,
     tool: &JObject,
     vc: &JObject,
     reference: &JObject,
-    m: &TraversalMembers,
 ) -> Result<()> {
-    if !env
-        .get_field_unchecked(tool, m.split, ReturnType::Primitive(Primitive::Boolean))?
-        .z()?
-    {
-        return writeVariant(env, tool, vc, reference, m);
-    }
-    let declaring = JClass::from(
-        m.declaring_class
-            .upgrade_local(env)?
-            .ok_or(Error::NullPtr(OWNER))?,
-    );
-    let status = hasAlleleFraction(env, vc, &declaring, m);
-    let somatic = atAlleleFraction(env, "apply", "leftAlignApply", status)?;
-
-    let (argument, keep) = if somatic {
-        (
-            env.get_field_unchecked(tool, m.header, ReturnType::Object)?
-                .l()?,
-            false,
-        )
-    } else {
-        // The access method executes the original getstatic at its position in apply.
-        let method = unsafe {
-            env.call_static_method_unchecked(&declaring, m.best_match, ReturnType::Object, &[])
-        }?
-        .l()?;
-        let keep = env
-            .get_field_unchecked(tool, m.keep, ReturnType::Primitive(Primitive::Boolean))?
-            .z()?;
-
-        (method, keep)
-    };
-
-    // Preserve the virtual checks in the two split helpers and consume their singleton directly.
-    let variant = unsafe {
-        env.call_method_unchecked(
-            vc,
-            m.is_variant,
-            ReturnType::Primitive(Primitive::Boolean),
-            &[],
-        )
-    }?
-    .z()?;
-
-    if !variant {
-        return if somatic {
-            writeVariant(env, tool, vc, reference, m)
-        } else {
-            Ok(())
-        };
-    }
-    if unsafe {
-        env.call_method_unchecked(
-            vc,
-            m.biallelic,
-            ReturnType::Primitive(Primitive::Boolean),
-            &[],
-        )
-    }?
-    .z()?
-    {
-        return writeVariant(env, tool, vc, reference, m);
-    }
-    let list = if somatic {
-        crate::gatk_variant_context_utils::splitSomaticMultiallelic(env, vc, false, &argument)?
-    } else {
-        crate::gatk_variant_context_utils::splitMultiallelic(env, vc, false, &argument, keep)?
-    };
-
+    let variants = variantsForApply(env, tool, vc)?;
     let it = env
-        .call_method(list, "iterator", "()Ljava/util/Iterator;", &[])?
+        .call_method(variants, "iterator", "()Ljava/util/Iterator;", &[])?
         .l()?;
-
     while env.call_method(&it, "hasNext", "()Z", &[])?.z()? {
         env.with_local_frame(32, |env| -> Result<()> {
-            let split = env
+            let variant = env
                 .call_method(&it, "next", "()Ljava/lang/Object;", &[])?
                 .l()?;
-
-            writeVariant(env, tool, &split, reference, m)
+            let lengths = env
+                .call_method(&variant, "getIndelLengths", "()Ljava/util/List;", &[])?
+                .l()?;
+            let mut max = None;
+            if !lengths.is_null() {
+                let sizes = env
+                    .call_method(lengths, "iterator", "()Ljava/util/Iterator;", &[])?
+                    .l()?;
+                while env.call_method(&sizes, "hasNext", "()Z", &[])?.z()? {
+                    let value = env
+                        .call_method(&sizes, "next", "()Ljava/lang/Object;", &[])?
+                        .l()?;
+                    let size = env
+                        .call_method(&value, "intValue", "()I", &[])?
+                        .i()?
+                        .wrapping_abs();
+                    env.delete_local_ref(value)?;
+                    max = Some(max.map_or(size, |old: i32| old.max(size)));
+                }
+            }
+            writeVariant(env, tool, &variant, reference, max.unwrap_or(0))
         })?;
     }
     Ok(())
 }
 
-fn writeVariant(
+fn withTraversal<'j, T>(
+    env: &mut JNIEnv<'j>,
+    tool: &JObject,
+    run: impl FnOnce(&mut JNIEnv<'j>, &TraversalMembers) -> Result<T>,
+) -> Result<T> {
+    static FIRST: std::sync::OnceLock<TraversalMembers> = std::sync::OnceLock::new();
+    let actual = env.get_object_class(tool)?;
+    if let Some(m) = FIRST.get() {
+        if m.owner.is_same_object(env, &actual)? {
+            return run(env, m);
+        }
+    }
+    let m = TraversalMembers::resolve(env, tool)?;
+    match FIRST.set(m) {
+        Ok(()) => run(env, FIRST.get().expect("initialized member cache")),
+        Err(m) => run(env, &m),
+    }
+}
+
+pub fn variantsForApply<'j>(
+    env: &mut JNIEnv<'j>,
+    tool: &JObject,
+    vc: &JObject,
+) -> Result<JObject<'j>> {
+    withTraversal(env, tool, |env, m| {
+        if !env
+            .get_field_unchecked(tool, m.split, ReturnType::Primitive(Primitive::Boolean))?
+            .z()?
+        {
+            return env
+                .call_static_method(
+                    "java/util/Collections",
+                    "singletonList",
+                    "(Ljava/lang/Object;)Ljava/util/List;",
+                    &[vc.into()],
+                )?
+                .l();
+        }
+        let declaring = JClass::from(
+            m.declaring_class
+                .upgrade_local(env)?
+                .ok_or(Error::NullPtr(OWNER))?,
+        );
+        let status = hasAlleleFraction(env, vc, &declaring, m);
+        let somatic = atAlleleFraction(env, "apply", "leftAlignApply", status)?;
+
+        let (argument, keep) = if somatic {
+            (
+                env.get_field_unchecked(tool, m.header, ReturnType::Object)?
+                    .l()?,
+                false,
+            )
+        } else {
+            // The access method executes the original getstatic at its position in apply.
+            let method = unsafe {
+                env.call_static_method_unchecked(&declaring, m.best_match, ReturnType::Object, &[])
+            }?
+            .l()?;
+            let keep = env
+                .get_field_unchecked(tool, m.keep, ReturnType::Primitive(Primitive::Boolean))?
+                .z()?;
+
+            (method, keep)
+        };
+
+        if somatic {
+            crate::gatk_variant_context_utils::splitSomaticVariantContextToBiallelics(
+                env, vc, false, &argument,
+            )
+        } else {
+            crate::gatk_variant_context_utils::splitVariantContextToBiallelics(
+                env, vc, false, &argument, keep,
+            )
+        }
+    })
+}
+
+pub fn writeVariant(
     env: &mut JNIEnv,
     tool: &JObject,
     vc: &JObject,
     reference: &JObject,
+    max: i32,
+) -> Result<()> {
+    withTraversal(env, tool, |env, m| {
+        writeWithMembers(env, tool, vc, reference, max, m)
+    })
+}
+
+fn writeWithMembers(
+    env: &mut JNIEnv,
+    tool: &JObject,
+    vc: &JObject,
+    reference: &JObject,
+    max: i32,
     m: &TraversalMembers,
 ) -> Result<()> {
-    // SAFETY: the Java apply signature supplies a VariantContext; all IDs below are resolved from its declared types.
-    let lengths =
-        unsafe { env.call_method_unchecked(vc, m.lengths, ReturnType::Object, &[]) }?.l()?;
-
-    let mut max = 0;
-
-    if !lengths.is_null() {
-        let it = env
-            .call_method(lengths, "iterator", "()Ljava/util/Iterator;", &[])?
-            .l()?;
-
-        let mut observed = None;
-
-        while env.call_method(&it, "hasNext", "()Z", &[])?.z()? {
-            let n = env
-                .call_method(&it, "next", "()Ljava/lang/Object;", &[])?
-                .l()?;
-
-            let length = env
-                .call_method(&n, "intValue", "()I", &[])?
-                .i()?
-                .wrapping_abs();
-
-            env.delete_local_ref(n)?;
-
-            observed = Some(observed.map_or(length, |v: i32| v.max(length)));
-        }
-        max = observed.unwrap_or(0);
-    }
     let variant = if max
         > env
             .get_field_unchecked(tool, m.max_length, ReturnType::Primitive(Primitive::Int))?

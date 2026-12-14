@@ -166,7 +166,10 @@ pub(crate) fn restore(
                 let f = env.auto_local(f);
                 let class = text(env, &f, "getClassName")?;
                 // The raw reducer's typed accessors stand in for its upstream checkcast sites.
-                if (class == BRIDGE && text(env, &f, "getMethodName")? == bridge_method)
+                if (class == BRIDGE && {
+                    let method = text(env, &f, "getMethodName")?;
+                    method == bridge_method || (bridge_method == "leftAlignApply" && method == "leftAlignVariants")
+                })
                     || (bridge_method == "leftAlignApply" && class == owner_class
                         && text(env, &f, "getMethodName")? == "rugatkNextInfoKey")
                     || (bridge_method == "rawGtCombine"

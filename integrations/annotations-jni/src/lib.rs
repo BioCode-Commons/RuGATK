@@ -583,6 +583,35 @@ pub extern "system" fn Java_org_rugatk_bindings_Annotations_leftAlignApply(
     });
 }
 #[no_mangle]
+pub extern "system" fn Java_org_rugatk_bindings_Annotations_leftAlignStreamABI(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jni::sys::jboolean {
+    jni::sys::JNI_TRUE
+}
+#[no_mangle]
+pub extern "system" fn Java_org_rugatk_bindings_Annotations_leftAlignVariants<'j>(
+    env: JNIEnv<'j>,
+    _class: JClass,
+    tool: JObject,
+    vc: JObject,
+) -> jobject {
+    object_result(env, |env| left_align::variantsForApply(env, &tool, &vc))
+}
+#[no_mangle]
+pub extern "system" fn Java_org_rugatk_bindings_Annotations_leftAlignWrite(
+    env: JNIEnv,
+    _class: JClass,
+    tool: JObject,
+    vc: JObject,
+    reference: JObject,
+    max: jni::sys::jint,
+) {
+    boundary(env, (), |env| {
+        left_align::writeVariant(env, &tool, &vc, &reference, max)
+    });
+}
+#[no_mangle]
 pub extern "system" fn Java_org_rugatk_bindings_Annotations_leftAlignHasAF(
     env: JNIEnv,
     _class: JClass,

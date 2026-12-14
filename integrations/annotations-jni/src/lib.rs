@@ -8,9 +8,11 @@ use jni::{
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 mod data;
+mod mann_whitney;
 mod get_pileup_summaries;
 mod pileup_counts;
 mod contamination_filter;
+mod select_variants;
 mod fisher;
 mod inbreeding;
 mod dirichlet;

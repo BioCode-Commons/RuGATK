@@ -374,12 +374,30 @@ def runGATK(sparkRunner, suppliedSparkSubmitCommand, dryrun, gatkArgs, sparkArgs
         return
     backend = os.environ.get("RUGATK_BACKEND")
     root = os.path.abspath(os.environ.get("RUGATK_ANNOTATIONS_DIR", os.path.join(script, "target", "annotations")))
-    local_annotation_tool = (sparkRunner in (None, "LOCAL") and bool(gatkArgs)
-                             and gatkArgs[0] in ("GetPileupSummaries", "CalculateContamination", "FilterMutectCalls",
-                                                 "FilterIntervals", "LeftAlignAndTrimVariants", "HaplotypeCaller", "Mutect2", "GenotypeGVCFs", "VariantAnnotator"))
     local_command = gatkArgs[0] if sparkRunner in (None, "LOCAL") and gatkArgs else None
+    # FilterMutectCalls needs the original class layout to preserve the written sensitivity.
+    use_release = local_command == "FilterMutectCalls"
+    if local_command == "SelectVariants" and backend is None:
+        # Only an explicit command-line flag selects the native allele-count reorder.
+        # The original parser handles flags provided inside argument files.
+        use_release = not any(arg == "--keep-original-ac" or arg.startswith("--keep-original-ac=")
+                              for arg in gatkArgs)
+    if use_release:
+        release = os.path.join(root, "gatk-package-4.7.0.0-local.jar")
+        if GATK_LOCAL_JAR_ENV_VARIABLE not in os.environ and os.path.isfile(release):
+            sys.stderr.write("Using GATK jar " + release)
+            command = ["java"] + PACKAGED_LOCAL_JAR_OPTIONS + localJavaOptions(javaOptions, debugPort, debugSuspend)
+            command += ["-jar", release]
+        else:
+            command = getLocalGatkRunCommand(javaOptions, debugPort, debugSuspend)
+        runCommand(command + gatkArgs + sparkArgs, dryrun)
+        return
+    local_annotation_tool = (sparkRunner in (None, "LOCAL") and bool(gatkArgs)
+                             and gatkArgs[0] in ("GetPileupSummaries", "CalculateContamination",
+                                                 "FilterIntervals", "LeftAlignAndTrimVariants", "HaplotypeCaller", "Mutect2", "GenotypeGVCFs", "VariantAnnotator"))
     command_runtime = {"CollectF1R2Counts": "gatk-rust-read-orientation.jar",
-                       "FilterMutectCalls": "gatk-rust-mutect-filters.jar"}.get(local_command)
+                       # The single release-format JAR preserves JDK launcher failures.
+                       "SelectVariants": "gatk-rust-mutect-filters.jar"}.get(local_command)
     command_jar = os.path.join(root, command_runtime) if command_runtime else None
     use_command_jar = command_jar is not None and (
         backend in ("rust", "annotations") or (backend is None and os.path.isfile(command_jar)))

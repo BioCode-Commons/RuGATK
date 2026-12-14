@@ -136,22 +136,57 @@ pub(crate) fn square(value: f64) -> f64 {
     value * value
 }
 
-/// GATK 4.7.0.0 uses the release Commons Math distribution with a null RNG.
+#[cfg(feature = "htsjdk-jni")]
+pub(crate) struct BinomialMethods<'j> {
+    class: jni::objects::JClass<'j>,
+    constructor: jni::objects::JMethodID,
+    probability: jni::objects::JMethodID,
+}
+
+#[cfg(feature = "htsjdk-jni")]
+impl<'j> BinomialMethods<'j> {
+    /// The same class supplies both IDs and stays reachable for the entire calculation.
+    pub(crate) fn resolve(env: &mut jni::JNIEnv<'j>) -> jni::errors::Result<Self> {
+        use jni::objects::{JMethodID, WeakRef};
+        static FIRST: std::sync::OnceLock<(WeakRef, JMethodID, JMethodID)> = std::sync::OnceLock::new();
+
+        let class = env.find_class("org/apache/commons/math3/distribution/BinomialDistribution")?;
+        if let Some((owner, constructor, probability)) = FIRST.get() {
+            if owner.is_same_object(env, &class)? {
+                return Ok(Self { class, constructor: *constructor, probability: *probability });
+            }
+        }
+        let constructor = env.get_method_id(&class, "<init>", "(Lorg/apache/commons/math3/random/RandomGenerator;ID)V")?;
+        let probability = env.get_method_id(&class, "probability", "(I)D")?;
+        if FIRST.get().is_none() {
+            if let Some(owner) = env.new_weak_ref(&class)? {
+                let _ = FIRST.set((owner, constructor, probability));
+            }
+        }
+        Ok(Self { class, constructor, probability })
+    }
+}
+
+/// GATK 4.7.0.0 constructs each distribution with the release implementation and a null RNG.
 #[cfg(feature = "htsjdk-jni")]
 #[allow(non_snake_case)]
 pub(crate) fn binomialProbability(
     env: &mut jni::JNIEnv,
+    methods: &BinomialMethods,
     trials: i32,
     successes: i32,
     probability: f64,
 ) -> jni::errors::Result<f64> {
-    use jni::objects::JObject;
-    let distribution = env.new_object(
-        "org/apache/commons/math3/distribution/BinomialDistribution",
-        "(Lorg/apache/commons/math3/random/RandomGenerator;ID)V",
-        &[(&JObject::null()).into(), trials.into(), probability.into()],
-    )?;
-    env.call_method(distribution, "probability", "(I)D", &[successes.into()])?.d()
+    use jni::{signature::{Primitive, ReturnType}, sys::jvalue};
+    let args = [jvalue { l: std::ptr::null_mut() }, jvalue { i: trials }, jvalue { d: probability }];
+    // SAFETY: resolve obtains both IDs from this exact class with the signatures
+    // above. The constructor returns an instance of that class on success.
+    let distribution = unsafe { env.new_object_unchecked(&methods.class, methods.constructor, &args)? };
+    let result = unsafe {
+        env.call_method_unchecked(distribution, methods.probability, ReturnType::Primitive(Primitive::Double),
+                                  &[jvalue { i: successes }])?
+    };
+    result.d()
 }
 
 /// Convert the values used by median(int[]) in input order. Every Java int has

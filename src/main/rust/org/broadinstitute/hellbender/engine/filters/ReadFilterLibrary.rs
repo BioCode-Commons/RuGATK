@@ -119,7 +119,7 @@ pub(crate) fn test(
             .iter()
             .any(|e| e.1 > 0 && matches!(e.0.as_str(), "M" | "D" | "N" | "EQ" | "X")),
         "GoodCigarReadFilter" => crate::cigar_utils::isGood(read)?,
-        "NotOpticalDuplicateReadFilter" => read.getAttributeAsInteger("OD")?.is_none_or(|v| v == 0),
+        "NotOpticalDuplicateReadFilter" => crate::not_optical_duplicate_read_filter::test(read)?,
         "NonChimericOriginalAlignmentReadFilter" => {
             match (
                 read.getAttributeAsString("OA")?,

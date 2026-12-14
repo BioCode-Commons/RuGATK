@@ -1,6 +1,6 @@
 //! Per-allele likelihood calculation in ContaminationFilter.calculateErrorProbabilityForAlleles.
 #![allow(non_snake_case)]
-use crate::math_utils::{binomialProbability, square};
+use crate::math_utils::{binomialProbability, square, BinomialMethods};
 use jni::{errors::Result, objects::JDoubleArray, JNIEnv};
 
 /// The release allocates separate arrays and commits these four results in order.
@@ -24,14 +24,15 @@ pub fn calculateAlleleLikelihoods(
     arrays: &AlleleLikelihoodArrays,
     index: i32,
 ) -> Result<()> {
+    let methods = BinomialMethods::resolve(env)?;
     let heterozygous = 2.0 * allele_frequency * (1.0 - allele_frequency)
-        * binomialProbability(env, total_ad, alt_ad, contamination / 2.0)?;
+        * binomialProbability(env, &methods, total_ad, alt_ad, contamination / 2.0)?;
     let homozygous = square(allele_frequency)
-        * binomialProbability(env, total_ad, alt_ad, contamination)?;
+        * binomialProbability(env, &methods, total_ad, alt_ad, contamination)?;
     let single = heterozygous + homozygous;
     env.set_double_array_region(&arrays.single_contaminant, index, &[single])?;
 
-    let many = binomialProbability(env, total_ad, alt_ad, contamination * allele_frequency)?;
+    let many = binomialProbability(env, &methods, total_ad, alt_ad, contamination * allele_frequency)?;
     env.set_double_array_region(&arrays.many_contaminants, index, &[many])?;
     let max = env.call_static_method("java/lang/Math", "max", "(DD)D", &[single.into(), many.into()])?.d()?;
     let log_contaminant = env.call_static_method("java/lang/Math", "log", "(D)D", &[max.into()])?.d()?;

@@ -29,6 +29,7 @@ import base_quality_abi
 import strand_odds_abi
 import fisher_abi
 import depth_per_allele_abi
+import select_variants_abi
 import allele_fraction_abi
 import inbreeding_abi
 import mmq_abi
@@ -104,6 +105,12 @@ def install(release, output):
             manifest = executable_manifest(stock.read("META-INF/MANIFEST.MF"), runtime)
             write_entry(overlay, "META-INF/MANIFEST.MF", manifest)
             methods = []
+            owner = select_variants_abi.OWNER
+            path = owner + ".class"
+            data, added = rewrite(stock.read(path), owner,
+                                  {select_variants_abi.METHOD: select_variants_abi.reorder}, OWNER)
+            write_entry(overlay, path, data)
+            methods.extend(added)
             targets = {
                 simple: {
                     ("annotate", ANNOTATE): (annotate, line),
@@ -368,6 +375,13 @@ def install(release, output):
             data, added = rewrite(stock.read(path), owner, mapped, OWNER, extra_methods=accessors)
             write_entry(overlay, left_align_abi.capability_name(owner) + ".class",
                         left_align_abi.capability_class(owner, OWNER))
+            write_entry(overlay, path, data)
+            methods.extend(added)
+            owner = PREFIX + "utils/MannWhitneyU"
+            which = f"L{owner}$TestType;"
+            targets = {("calculateZ", f"(DIID{which})D"): ("mwZ", 327)}
+            path = owner + ".class"
+            data, added = rewrite(stock.read(path), owner, targets, OWNER)
             write_entry(overlay, path, data)
             methods.extend(added)
             write_entry(overlay, OWNER + ".class", bridge(methods, OWNER, "rugatk.annotations.library"))

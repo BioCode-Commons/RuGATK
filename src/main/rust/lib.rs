@@ -104,6 +104,10 @@ mod reference_walker;
 pub mod simple_interval;
 #[path = "org/broadinstitute/hellbender/utils/smithwaterman/SmithWatermanJavaAligner.rs"]
 pub mod smith_waterman;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/MannWhitneyU.rs"]
+pub mod mann_whitney_u;
 #[path = "org/broadinstitute/hellbender/engine/VariantWalker.rs"]
 mod variant_walker;
 #[path = "org/broadinstitute/hellbender/tools/walkers/variantutils/VariantsToTable.rs"]
@@ -830,3 +834,11 @@ pub mod multiallelic_filter;
 
 #[path = "org/broadinstitute/hellbender/tools/walkers/mutect/filtering/FragmentLengthFilter.rs"]
 pub mod fragment_length_filter;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/variantutils/SelectVariants.rs"]
+pub mod select_variants;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/filters/NotOpticalDuplicateReadFilter.rs"]
+mod not_optical_duplicate_read_filter;

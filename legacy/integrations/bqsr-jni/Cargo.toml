@@ -8,3 +8,6 @@ crate-type = ["cdylib"]
 [dependencies]
 gatk-rs = { path = "../..", default-features = false }
 jni = "=0.21.1"
+
+# Built alone by build.py with its own Cargo.lock, outside the repository workspace.
+[workspace]

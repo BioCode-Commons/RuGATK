@@ -1054,14 +1054,6 @@ fn initializeTmpDir(env: &mut JNIEnv, owner: &str, value: Option<&str>) -> HtsRe
     };
     let spec = crate::reference_types::hts_path(env, &name)?;
     let path = crate::reference_types::nio(env, &spec)?;
-    let abs = env
-        .call_method(&path, "toAbsolutePath", "()Ljava/nio/file/Path;", &[])?
-        .l()?;
-    let uri = env
-        .call_method(&abs, "toUri", "()Ljava/net/URI;", &[])?
-        .l()?;
-    let uri = text(env, &uri, "toString")?;
-    let absolute = uri.strip_prefix("file://").unwrap_or(&uri);
     let fs = env
         .call_method(&path, "getFileSystem", "()Ljava/nio/file/FileSystem;", &[])?
         .l()?;
@@ -1086,25 +1078,27 @@ fn initializeTmpDir(env: &mut JNIEnv, owner: &str, value: Option<&str>) -> HtsRe
         "(Ljava/nio/file/Path;[Ljava/nio/file/AccessMode;)V",
         &[(&path).into(), (&access).into()],
     ) {
-        if !env.exception_check()? {
-            return Err(err.into());
-        }
-        let cause = env.exception_occurred()?;
-        env.exception_clear()?;
-        let why = if env.is_instance_of(&cause, "java/nio/file/AccessDeniedException")?
-            || env.is_instance_of(&cause, "java/nio/file/NoSuchFileException")?
-        {
-            "should exist and have read/write access".to_owned()
-        } else if env.is_instance_of(&cause, "java/io/IOException")? {
-            text(env, &cause, "getMessage")?
-        } else {
-            env.throw(cause)?;
-            return Err(err.into());
+        let cause = match crate::reference_types::exception_if(env, "java/io/IOException")? {
+            Some(cause) => cause,
+            None => return Err(err.into()),
         };
-        return Err(Failure(2,format!("Failure working with the tmp directory {absolute}. Try changing the tmp dir with with --tmp-dir on the command line.  Exact error was {why}")));
+        let denied_or_missing = env.is_instance_of(&cause, "java/nio/file/AccessDeniedException")?
+            || env.is_instance_of(&cause, "java/nio/file/NoSuchFileException")?;
+        let reason = if denied_or_missing {
+            env.new_string("should exist and have read/write access")?.into()
+        } else {
+            env.call_method(&cause, "getMessage", "()Ljava/lang/String;", &[])?.l()?
+        };
+        let class = "org.broadinstitute.hellbender.cmdline.CommandLineProgram";
+        let site = |line| crate::java_stack_trace::Site::new(
+            class, "instanceMainPostParseArgs", "CommandLineProgram.java", line,
+        );
+        return Err(crate::user_exception::BadTempDir::new_path(
+            env, &path, &reason, &cause, site(170), site(if denied_or_missing { 180 } else { 183 }),
+        )?);
     }
     tryToWriteAnExecutableFileAndWarnOnFailure(env, owner, &path)?;
-    let absolute = env.new_string(absolute)?;
+    let absolute = crate::io_utils::getAbsolutePathWithoutFileProtocol(env, &path)?;
     env.call_static_method(
         "java/lang/System",
         "setProperty",
@@ -1914,10 +1908,21 @@ pub(crate) fn runExperimentalCommand<T: ExperimentalCommand>(env: &mut JNIEnv, a
         Err(failure)=>{eprintln!("{}",failure.1);std::process::ExitCode::from(failure.0)}
     }
 }
+pub(crate) fn commandLineCallerSites() -> [crate::java_stack_trace::Site; 4] {
+    use crate::java_stack_trace::Site;
+    const PROGRAM: &str = "org.broadinstitute.hellbender.cmdline.CommandLineProgram";
+    const MAIN: &str = "org.broadinstitute.hellbender.Main";
+    [
+        Site::new(PROGRAM, "instanceMain", "CommandLineProgram.java", 222),
+        Site::new(MAIN, "runCommandLineProgram", "Main.java", 166),
+        Site::new(MAIN, "mainEntry", "Main.java", 209),
+        Site::new(MAIN, "main", "Main.java", 306),
+    ]
+}
 pub(crate) fn runToolException(env: &mut JNIEnv, error: Failure, run_line: i32) -> Failure {
     use crate::java_stack_trace::{self as trace, Site};
     const PROGRAM: &str = "org.broadinstitute.hellbender.cmdline.CommandLineProgram";
-    const MAIN: &str = "org.broadinstitute.hellbender.Main";
+    let [instance_main, run_program, entry, main] = commandLineCallerSites();
     trace::diagnostic(
         env,
         error,
@@ -1929,10 +1934,7 @@ pub(crate) fn runToolException(env: &mut JNIEnv, error: Failure, run_line: i32) 
                 "CommandLineProgram.java",
                 203,
             ),
-            Site::new(PROGRAM, "instanceMain", "CommandLineProgram.java", 222),
-            Site::new(MAIN, "runCommandLineProgram", "Main.java", 166),
-            Site::new(MAIN, "mainEntry", "Main.java", 209),
-            Site::new(MAIN, "main", "Main.java", 306),
+            instance_main, run_program, entry, main,
         ],
     )
 }

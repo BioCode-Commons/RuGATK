@@ -79,6 +79,9 @@ pub mod frdbqd_utils;
 pub mod interval_utils;
 #[path = "org/broadinstitute/hellbender/utils/io/IOUtils.rs"]
 mod io_utils;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/io/Resource.rs"]
+mod resource;
 #[cfg(feature = "jdk-math")]
 #[path = "org/broadinstitute/hellbender/utils/genotyper/LikelihoodMatrix.rs"]
 pub mod likelihood_matrix;
@@ -374,6 +377,10 @@ mod pileup_codec;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/utils/codecs/AnnotatedIntervalCodec.rs"]
 mod annotated_codec;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/exceptions/UserException.rs"]
+mod user_exception;
 
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/cmdline/StandardArgumentDefinitions.rs"]

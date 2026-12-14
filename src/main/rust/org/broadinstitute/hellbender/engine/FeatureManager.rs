@@ -2,7 +2,11 @@
 //! fixed to GATK 4.7.0.0. All candidates are considered before one is selected.
 #![allow(non_snake_case)]
 use crate::reference_types::{text, Failure, HtsResult};
+use crate::java_stack_trace::{Site, GATK_EXCEPTION};
 use jni::{objects::JObject, JNIEnv};
+const fn site(method: &'static str, line: i32) -> Site {
+    Site::new("org.broadinstitute.hellbender.engine.FeatureManager", method, "FeatureManager.java", line)
+}
 const HTSJDK_CODECS: &[&str] = &[
     "htsjdk/variant/bcf2/BCF2Codec",
     "htsjdk/variant/vcf/VCF3Codec",
@@ -59,6 +63,23 @@ fn gatkCandidate(
     path: &JObject,
     uri: &str,
 ) -> HtsResult<Option<(&'static str, GatkCodec)>> {
+    // Discovery invokes the constructor before canDecode, even for VCF inputs.
+    // The JDK resolves java.io.tmpdir when the first File temporary file is made.
+    let config_file = match crate::annotated_codec::new(env) {
+        Ok(file) => file,
+        Err(error) => {
+            if crate::reference_types::exception_if(env, "java/lang/Throwable")?.is_none() {
+                return Err(error);
+            }
+            // FeatureManager catches InvocationTargetException and drops its cause.
+            let codec = "org.broadinstitute.hellbender.utils.codecs.AnnotatedIntervalCodec";
+            let message = format!("{GATK_EXCEPTION}: Unable to automatically instantiate codec {codec}");
+            return Err(Failure(3, message).at_runtime(&[
+                site("getCandidateCodecsForFile", 535),
+                site("getCodecForFile", 482),
+            ]));
+        }
+    };
     let lower = uri.to_ascii_lowercase();
     if lower.ends_with(".gtf") {
         if !crate::xsv_codec::validateInputFileCanBeRead(env, path)? {
@@ -125,15 +146,8 @@ fn gatkCandidate(
     if uri.ends_with(".counts.tsv") || uri.ends_with(".counts.tsv.gz") {
         return Ok(Some(("copynumber.SimpleCountCodec", GatkCodec::Count)));
     }
-    if [".seg", ".maf", ".maf.annotated"]
-        .iter()
-        .any(|s| uri.ends_with(s))
-        && crate::xsv_codec::validateInputFileCanBeRead(env, path)?
-    {
-        return Ok(Some((
-            "AnnotatedIntervalCodec",
-            GatkCodec::Annotated(crate::annotated_codec::config(env, path)?),
-        )));
+    if let Some(config) = crate::annotated_codec::canDecode(env, &config_file, path, uri)? {
+        return Ok(Some(("AnnotatedIntervalCodec", GatkCodec::Annotated(config))));
     }
     if uri.ends_with(".config") {
         if let Some(cfg) = crate::xsv_codec::canDecodeFileChecks(env, path, uri)? {
@@ -146,7 +160,7 @@ fn gatkCandidate(
     Ok(None)
 }
 pub(crate) fn getCodecForFile<'j>(env: &mut JNIEnv<'j>, path: &JObject) -> HtsResult<Codec<'j>> {
-    selectCodec(env, path, false)
+    selectCodec(env, path, false).map_err(|error| error.at_runtime(&[site("getCodecForFile", 454)]))
 }
 
 // FeatureManager.getCodecForFile(Path, Class), selecting VariantContext data only.

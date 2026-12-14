@@ -280,6 +280,79 @@ pub(crate) fn getGenomicsDBPath(path: &str) -> Option<&str> {
     }
 }
 
+/// IOUtils.createTempFile(String, String) uses the JDK's default temporary directory.
+#[cfg(feature = "htsjdk-jni")]
+#[allow(non_snake_case)]
+pub(crate) fn createTempFile<'j>(
+    env: &mut jni::JNIEnv<'j>,
+    name: &str,
+    extension: &str,
+) -> crate::reference_types::HtsResult<jni::objects::JObject<'j>> {
+    createTempFileInDirectory(env, name, extension, &jni::objects::JObject::null())
+}
+
+#[cfg(feature = "htsjdk-jni")]
+#[allow(non_snake_case)]
+fn createTempFileInDirectory<'j>(
+    env: &mut jni::JNIEnv<'j>,
+    name: &str,
+    extension: &str,
+    directory: &jni::objects::JObject,
+) -> crate::reference_types::HtsResult<jni::objects::JObject<'j>> {
+    let extension = if extension.starts_with('.') {
+        extension.to_owned()
+    } else {
+        format!(".{extension}")
+    };
+    let prefix = env.new_string(name)?;
+    let suffix = env.new_string(&extension)?;
+    let file = env.call_static_method(
+        "java/io/File",
+        "createTempFile",
+        "(Ljava/lang/String;Ljava/lang/String;Ljava/io/File;)Ljava/io/File;",
+        &[(&prefix).into(), (&suffix).into(), directory.into()],
+    )?.l()?;
+    env.call_method(&file, "deleteOnExit", "()V", &[])?;
+    let absolute = env.call_method(&file, "getAbsolutePath", "()Ljava/lang/String;", &[])?.l()?;
+    // IOUtils registers both appended index names and the BAM replacement suffix.
+    for ending in [".idx", ".tbi", ".bai", ".md5"] {
+        let ending = env.new_string(ending)?;
+        let path = env.call_method(
+            &absolute, "concat", "(Ljava/lang/String;)Ljava/lang/String;", &[(&ending).into()],
+        )?.l()?;
+        let index = env.new_object("java/io/File", "(Ljava/lang/String;)V", &[(&path).into()])?;
+        env.call_method(index, "deleteOnExit", "()V", &[])?;
+    }
+    let pattern = env.new_string(format!("{extension}$"))?;
+    let replacement = env.new_string(".bai")?;
+    let path = env.call_method(
+        absolute, "replaceAll", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+        &[(&pattern).into(), (&replacement).into()],
+    )?.l()?;
+    let index = env.new_object("java/io/File", "(Ljava/lang/String;)V", &[(&path).into()])?;
+    env.call_method(index, "deleteOnExit", "()V", &[])?;
+    Ok(file)
+}
+
+/// GATK 4.7.0.0 IOUtils.getAbsolutePathWithoutFileProtocol(Path).
+#[cfg(feature = "htsjdk-jni")]
+#[allow(non_snake_case)]
+pub(crate) fn getAbsolutePathWithoutFileProtocol<'j>(
+    env: &mut jni::JNIEnv<'j>,
+    path: &jni::objects::JObject,
+) -> crate::reference_types::HtsResult<jni::objects::JString<'j>> {
+    let absolute = env.call_method(path, "toAbsolutePath", "()Ljava/nio/file/Path;", &[])?.l()?;
+    let uri = env.call_method(absolute, "toUri", "()Ljava/net/URI;", &[])?.l()?;
+    let name = env.call_method(uri, "toString", "()Ljava/lang/String;", &[])?.l()?;
+    // Keep the original Java string, including any unpaired UTF-16 code units.
+    let prefix = env.new_string("^file://")?;
+    let empty = env.new_string("")?;
+    Ok(env.call_method(
+        name, "replaceFirst", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+        &[(&prefix).into(), (&empty).into()],
+    )?.l()?.into())
+}
+
 #[cfg(feature = "htsjdk-jni")]
 /// IOUtils.removeExtension(Path, List<String>) retains the first suffix match.
 #[allow(non_snake_case)]

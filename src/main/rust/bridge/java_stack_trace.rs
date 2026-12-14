@@ -150,7 +150,7 @@ impl Failure {
         if self.0==3 {sites.iter().fold(self,|e,site|site.native(e))} else {self}
     }
 }
-fn add_frames(env: &mut JNIEnv, throwable: &JObject, frames: &[Site]) -> HtsResult<()> {
+pub(crate) fn add_frames(env: &mut JNIEnv, throwable: &JObject, frames: &[Site]) -> HtsResult<()> {
     let old = JObjectArray::from(
         env.call_method(
             throwable,
@@ -329,7 +329,7 @@ pub(crate) fn diagnostic(env: &mut JNIEnv, error: Failure, frames: &[Site]) -> F
         let trace = trace.strip_suffix('\n').unwrap_or(&trace);
         if matches!(
             error.1.as_str(),
-            GATK_EXCEPTION | READ_ATTRIBUTE_TYPE_MISMATCH
+            GATK_EXCEPTION | READ_ATTRIBUTE_TYPE_MISMATCH | crate::user_exception::BadTempDir::CLASS
         ) {
             let suffix = trace
                 .strip_prefix("java.lang.RuntimeException")

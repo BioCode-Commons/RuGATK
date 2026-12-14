@@ -25,11 +25,11 @@ pub(crate) fn validateInputFileCanBeRead(env: &mut JNIEnv, path: &JObject) -> Ht
             )?
             .z()?)
 }
-pub(crate) fn canDecodeFileChecks(
-    env: &mut JNIEnv,
+pub(crate) fn getAndValidateConfigFileContentsOnPath<'j>(
+    env: &mut JNIEnv<'j>,
     path: &JObject,
     uri: &str,
-) -> HtsResult<Option<Config>> {
+) -> HtsResult<Option<JObject<'j>>> {
     if !validateInputFileCanBeRead(env, path)? {
         return Ok(None);
     }
@@ -84,6 +84,17 @@ pub(crate) fn canDecodeFileChecks(
             return Ok(None);
         }
     }
+    Ok(Some(properties))
+}
+
+pub(crate) fn canDecodeFileChecks(
+    env: &mut JNIEnv,
+    path: &JObject,
+    uri: &str,
+) -> HtsResult<Option<Config>> {
+    let Some(properties) = getAndValidateConfigFileContentsOnPath(env, path, uri)? else {
+        return Ok(None);
+    };
     let key = env.new_string("src_file")?;
     let value = JString::from(
         env.call_method(

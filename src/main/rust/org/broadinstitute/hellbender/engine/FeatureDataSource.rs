@@ -32,12 +32,35 @@ pub(crate) fn getSequenceDictionary<'a>(
     Ok(JObject::null())
 }
 
+fn drivingVariantCallers(line: i32) -> Vec<crate::java_stack_trace::Site> {
+    use crate::java_stack_trace::Site;
+    const SOURCE: &str = "org.broadinstitute.hellbender.engine.FeatureDataSource";
+    let mut sites = vec![
+        Site::new(SOURCE, "getCodecForFeatureInput", "FeatureDataSource.java", line),
+        Site::new(SOURCE, "getFeatureReader", "FeatureDataSource.java", 373),
+        Site::new(SOURCE, "<init>", "FeatureDataSource.java", 319),
+        Site::new(SOURCE, "<init>", "FeatureDataSource.java", 291),
+        Site::new("org.broadinstitute.hellbender.engine.VariantWalker", "initializeDrivingVariants", "VariantWalker.java", 58),
+        Site::new("org.broadinstitute.hellbender.engine.VariantWalkerBase", "initializeFeatures", "VariantWalkerBase.java", 76),
+        Site::new("org.broadinstitute.hellbender.engine.GATKTool", "onStartup", "GATKTool.java", 742),
+    ];
+    sites.extend(crate::gatk_tool::variantWalkerCallers(true));
+    sites
+}
+
 pub(crate) fn openVariantFeatureReader<'a>(
     env: &mut JNIEnv<'a>,
     path: &JObject,
     raw: &str,
+    driving: bool,
 ) -> HtsResult<JObject<'a>> {
-    let codec = crate::feature_manager::getVariantCodec(env, path)?;
+    let codec = crate::feature_manager::getVariantCodec(env, path).map_err(|error| {
+        if driving && error.0 == 3 {
+            error.at_runtime(&drivingVariantCallers(397))
+        } else {
+            error
+        }
+    })?;
     let location = env.new_string(raw)?;
     Ok(env.call_static_method("htsjdk/tribble/AbstractFeatureReader","getFeatureReader",
         "(Ljava/lang/String;Lhtsjdk/tribble/FeatureCodec;Z)Lhtsjdk/tribble/AbstractFeatureReader;",
@@ -196,24 +219,14 @@ pub(crate) fn getFeatureReader<'j>(
             let error = Failure(2, format!("Couldn't read file {}. Error was: It doesn't exist.", text(env, &uri, "toString")?));
             if typed && tag == Some("drivingVariantFile") {
                 use crate::java_stack_trace::Site;
-                const SOURCE: &str = "org.broadinstitute.hellbender.engine.FeatureDataSource";
-                let mut sites = vec![
-                    Site::new("org.broadinstitute.hellbender.utils.io.IOUtils","assertFileIsReadable","IOUtils.java",839),
-                    Site::new(SOURCE,"getCodecForFeatureInput","FeatureDataSource.java",396),
-                    Site::new(SOURCE,"getFeatureReader","FeatureDataSource.java",373),
-                    Site::new(SOURCE,"<init>","FeatureDataSource.java",319),
-                    Site::new(SOURCE,"<init>","FeatureDataSource.java",291),
-                    Site::new("org.broadinstitute.hellbender.engine.VariantWalker","initializeDrivingVariants","VariantWalker.java",58),
-                    Site::new("org.broadinstitute.hellbender.engine.VariantWalkerBase","initializeFeatures","VariantWalkerBase.java",76),
-                    Site::new("org.broadinstitute.hellbender.engine.GATKTool","onStartup","GATKTool.java",742),
-                ];
-                sites.extend(crate::gatk_tool::variantWalkerCallers(true));
+                let mut sites = vec![Site::new("org.broadinstitute.hellbender.utils.io.IOUtils","assertFileIsReadable","IOUtils.java",839)];
+                sites.extend(drivingVariantCallers(396));
                 return Err(error.with_java_trace("org.broadinstitute.hellbender.exceptions.UserException$CouldNotReadInputFile", &sites));
             }
             return Err(error);
         }
         let reader = if typed {
-            openVariantFeatureReader(env, &path, input)?
+            openVariantFeatureReader(env, &path, input, tag == Some("drivingVariantFile"))?
         } else {
             env.new_object(
                 "htsjdk/variant/vcf/VCFFileReader",

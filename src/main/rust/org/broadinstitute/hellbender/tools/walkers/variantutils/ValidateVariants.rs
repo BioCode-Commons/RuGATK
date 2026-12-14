@@ -936,7 +936,7 @@ mod native {
         match execute(env, args, &mut conditional) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
-                let crate::reference_types::DetailedFailure(code, message, _) = pending(env, err);
+                let crate::reference_types::DetailedFailure(code, message, trace) = pending(env, err);
                 let message = if code == 3 {
                     message
                         .strip_prefix("Java exception was thrown: ")
@@ -948,7 +948,7 @@ mod native {
                 crate::command_line_program::report(
                     env,
                     "ValidateVariants",
-                    Failure(code, message),
+                    crate::reference_types::DetailedFailure(code, message, trace),
                     conditional,
                 )
             }

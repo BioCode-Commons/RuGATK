@@ -173,7 +173,16 @@ mod native {
                 format!("Couldn't read file {}", uri(env, &path)?),
             ));
         }
-        let codec = feature_manager::getCodecForFile(env, &path)?;
+        let codec = feature_manager::getCodecForFile(env, &path).map_err(|error| {
+            if error.0 != 3 {
+                return error;
+            }
+            let site = crate::java_stack_trace::Site::new(
+                "org.broadinstitute.hellbender.tools.IndexFeatureFile", "doWork", "IndexFeatureFile.java", 73,
+            );
+            let error = site.propagates(env, error);
+            program::runToolException(env, error, 150)
+        })?;
         let index = match codec {
             feature_manager::Codec::Hts(codec) => {
                 crate::progress_reporting_delegating_codec::withCodec(
@@ -404,12 +413,8 @@ mod native {
             )?;
             match instanceMain(env, args).map_err(|e| program::commandLineException(env, e)) {
                 Ok(()) => Ok(ExitCode::SUCCESS),
-                Err(crate::reference_types::DetailedFailure(code, reason, _)) => {
-                    let msg = if matches!(code, 1 | 2) {
-                        program::printDecoratedUserException(&reason)
-                    } else {
-                        reason
-                    };
+                Err(crate::reference_types::DetailedFailure(code, reason, trace)) => {
+                    let msg = program::diagnosticMessage(env, code, reason, trace);
                     program::printErrorLine(env, &msg)?;
                     Ok(ExitCode::from(code))
                 }

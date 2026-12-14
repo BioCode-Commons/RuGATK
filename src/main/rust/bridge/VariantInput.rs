@@ -30,7 +30,7 @@ fn main() -> ExitCode {
                 Ok(gatk_rs::check_reference_compatibility::run_worker_os(env, args))
             })
         }
-        "GatherPileupSummaries" => {
+        "GatherPileupSummaries" | "GatherTranches" | "MergeMutectStats" => {
             let lock = [
                 reference_jvm::RELEASE_LOCK,
                 include_str!("header-release.sha256"),
@@ -42,10 +42,14 @@ fn main() -> ExitCode {
             ]
             .concat();
             reference_jvm::with_tool_dependencies(&lock, false, |env| {
-                Ok(gatk_rs::gather_pileup_summaries::run_worker_os(env, args))
+                Ok(match mode {
+                    "GatherTranches" => gatk_rs::gather_tranches::run_worker_os(env, args),
+                    "MergeMutectStats" => gatk_rs::merge_mutect_stats::run_worker_os(env, args),
+                    _ => gatk_rs::gather_pileup_summaries::run_worker_os(env, args),
+                })
             })
         }
-        "SplitIntervals" | "CalculateAverageCombinedAnnotations" | "ValidateVariants" | "UpdateVCFSequenceDictionary" | "RemoveNearbyIndels" | "AnnotateVcfWithExpectedAlleleFraction" | "NuMTFilterTool" => {
+        "SplitIntervals" | "CalculateAverageCombinedAnnotations" | "ValidateVariants" | "UpdateVCFSequenceDictionary" | "RemoveNearbyIndels" | "AnnotateVcfWithExpectedAlleleFraction" | "NuMTFilterTool" | "MTLowHeteroplasmyFilterTool" | "FilterVariantTranches" => {
             let mut lock = [
                 reference_jvm::RELEASE_LOCK,
                 include_str!("header-release.sha256"),
@@ -72,7 +76,7 @@ fn main() -> ExitCode {
                 lock.push_str(include_str!("genomicsdb-release.sha256"));
             }
             reference_jvm::with_tool_dependencies(&lock, false, |env| {
-                Ok(match mode {"SplitIntervals"=>gatk_rs::split_intervals::run_worker_os(env,args),"CalculateAverageCombinedAnnotations"=>gatk_rs::calculate_average_combined_annotations::run_worker_os(env,args),"NuMTFilterTool"=>gatk_rs::numt_filter_tool::run_worker_os(env,args),"AnnotateVcfWithExpectedAlleleFraction"=>gatk_rs::annotate_vcf_with_expected_allele_fraction::run_worker_os(env,args),"ValidateVariants"=>gatk_rs::validate_variants::run_worker_os(env,args),"RemoveNearbyIndels"=>gatk_rs::remove_nearby_indels::run_worker_os(env,args),_=>gatk_rs::update_vcf_sequence_dictionary::run_worker_os(env,args)})
+                Ok(match mode {"SplitIntervals"=>gatk_rs::split_intervals::run_worker_os(env,args),"CalculateAverageCombinedAnnotations"=>gatk_rs::calculate_average_combined_annotations::run_worker_os(env,args),"FilterVariantTranches"=>gatk_rs::filter_variant_tranches::run_worker_os(env,args),"MTLowHeteroplasmyFilterTool"=>gatk_rs::mt_low_heteroplasmy_filter_tool::run_worker_os(env,args),"NuMTFilterTool"=>gatk_rs::numt_filter_tool::run_worker_os(env,args),"AnnotateVcfWithExpectedAlleleFraction"=>gatk_rs::annotate_vcf_with_expected_allele_fraction::run_worker_os(env,args),"ValidateVariants"=>gatk_rs::validate_variants::run_worker_os(env,args),"RemoveNearbyIndels"=>gatk_rs::remove_nearby_indels::run_worker_os(env,args),_=>gatk_rs::update_vcf_sequence_dictionary::run_worker_os(env,args)})
             })
         }
         "CountVariants" | "CountFalsePositives" => {

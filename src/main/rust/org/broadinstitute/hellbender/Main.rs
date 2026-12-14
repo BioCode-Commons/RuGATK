@@ -52,6 +52,10 @@ pub fn mainEntry() -> ExitCode {
         return crate::check_reference_compatibility::run_os(args);
     }
     #[cfg(feature = "htsjdk-jni")]
+    if tool == "MergeMutectStats" { return crate::merge_mutect_stats::run_os(args); }
+    #[cfg(feature="htsjdk-jni")]
+    if tool == "GatherTranches" { return crate::gather_tranches::run_os(args); }
+    #[cfg(feature="htsjdk-jni")]
     if tool == "GatherPileupSummaries" {
         return crate::gather_pileup_summaries::run_os(args);
     }
@@ -89,6 +93,8 @@ pub fn mainEntry() -> ExitCode {
         };
     }
     match tool {
+        "FilterVariantTranches" => return crate::filter_variant_tranches::run_cli_os(args),
+        "MTLowHeteroplasmyFilterTool" => return crate::mt_low_heteroplasmy_filter_tool::run_cli_os(args),
         "NuMTFilterTool" => return crate::numt_filter_tool::run_cli_os(args),
         "AnnotateVcfWithExpectedAlleleFraction" => return crate::annotate_vcf_with_expected_allele_fraction::run_cli_os(args),
         "RemoveNearbyIndels" => return crate::remove_nearby_indels::run_cli_os(args),
@@ -134,7 +140,7 @@ pub fn mainEntry() -> ExitCode {
         }
         "VariantsToTable" => return variants_to_table::run_cli(args),
         "--list" | "--help" | "-h" if args.is_empty() => {
-            println!("AnnotateVcfWithExpectedAlleleFraction\nCalculateAverageCombinedAnnotations\n{}CompareIntervalLists\nCountBases\nCountBasesInReference\nCountFalsePositives\nCountReads\nCountVariants\nFastaAlternateReferenceMaker\nFastaReferenceMaker\nFlagStat{}\nGetSampleName\nIndexFeatureFile\nNuMTFilterTool{}\nRemoveNearbyIndels\nUpdateVCFSequenceDictionary\nValidateVariants\nVariantsToTable", if cfg!(feature="htsjdk-jni") {"CheckReferenceCompatibility\n"} else {""}, if cfg!(feature="htsjdk-jni") {"\nGatherPileupSummaries"} else {""}, if cfg!(feature="htsjdk-jni") {"\nPrintBGZFBlockInformation\nPrintReadsHeader\nShiftFasta\nSplitCRAM\nSplitIntervals"} else {""});
+            println!("AnnotateVcfWithExpectedAlleleFraction\nCalculateAverageCombinedAnnotations\n{}CompareIntervalLists\nCountBases\nCountBasesInReference\nCountFalsePositives\nCountReads\nCountVariants\nFastaAlternateReferenceMaker\nFastaReferenceMaker\nFilterVariantTranches\nFlagStat{}\nGetSampleName\nIndexFeatureFile\nMTLowHeteroplasmyFilterTool{}\nNuMTFilterTool{}\nRemoveNearbyIndels\nUpdateVCFSequenceDictionary\nValidateVariants\nVariantsToTable", if cfg!(feature="htsjdk-jni") {"CheckReferenceCompatibility\n"} else {""}, if cfg!(feature="htsjdk-jni") {"\nGatherPileupSummaries\nGatherTranches"} else {""}, if cfg!(feature="htsjdk-jni") {"\nMergeMutectStats"} else {""}, if cfg!(feature="htsjdk-jni") {"\nPrintBGZFBlockInformation\nPrintReadsHeader\nShiftFasta\nSplitCRAM\nSplitIntervals"} else {""});
             #[cfg(feature = "htsjdk-jni")]
             for name in picard::registered_names() {
                 println!("{name}");

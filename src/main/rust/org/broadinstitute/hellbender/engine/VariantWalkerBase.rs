@@ -21,6 +21,9 @@ impl VariantWalkerBase {
             postTransformer: walker.makePostVariantFilterTransformer(),
         }
     }
+    pub(crate) fn variant_filter_summary(&self) -> String {
+        self.filter.getSummaryLine()
+    }
     pub(crate) fn preserves_record(&self) -> bool {
         matches!(self.preTransformer, VariantTransformer::Identity)
             && matches!(self.postTransformer, VariantTransformer::Identity)
@@ -769,11 +772,16 @@ pub(crate) mod writer_arguments {
     pub(crate) struct Parsed {
         values: BTreeMap<&'static str, Vec<String>>,
         tags: BTreeMap<&'static str, Vec<Option<String>>>,
+        collection_display: BTreeMap<&'static str,Vec<String>>,
     }
     impl Parsed {
         pub(crate) fn one(&self, k: &str) -> Option<&str> {
             self.values.get(k)?.first().map(String::as_str)
         }
+        pub(crate) fn tag(&self,name:&str,index:usize)->Option<&str> {
+            self.tags.get(name)?.get(index)?.as_deref()
+        }
+        pub(crate) fn collection(&self,name:&str)->Option<&[String]> {self.values.get(name).map(Vec::as_slice)}
         pub(crate) fn all(&self, k: &str) -> &[String] {
             self.values.get(k).map(Vec::as_slice).unwrap_or_default()
         }
@@ -820,6 +828,7 @@ pub(crate) mod writer_arguments {
                     if explicit != self.values.contains_key(name) {
                         continue;
                     }
+                    if let Some(items)=self.collection_display.get(name) {tokens.extend(items.iter().cloned());continue;}
                     let default = match name {
                         "cloud-prefetch-buffer" => Some(config.get("cloudPrefetchBuffer")),
                         "cloud-index-prefetch-buffer" => {
@@ -842,16 +851,19 @@ pub(crate) mod writer_arguments {
                             .get(name)
                             .and_then(|v| v.get(i))
                             .and_then(Option::as_deref);
+                        let feature_path=if meta.field.kind=="FeatureInput" {
+                            Some(crate::feature_data_source::featureAbsolutePath(env,value)?)
+                        }else{None};
                         if let Some(tag) = tag {
                             let argument = crate::gatk_path::parse(env, name, value, Some(tag))?;
                             let key = env.new_string(name)?;
                             let option=env.call_static_method("org/broadinstitute/barclay/argparser/TaggedArgumentParser","getDisplayString","(Ljava/lang/String;Lorg/broadinstitute/barclay/argparser/TaggedArgument;)Ljava/lang/String;",&[(&key).into(),(&argument).into()])?.l()?;
                             tokens.extend([
                                 format!("--{}", text(env, &option, "toString")?),
-                                text(env, &argument, "toString")?,
+                                match &feature_path {Some(path)=>format!("{}:{path}",tag.split(',').next().unwrap_or(tag)),None=>text(env,&argument,"toString")?},
                             ]);
                         } else {
-                            tokens.extend([format!("--{name}"), value.to_owned()]);
+                            tokens.extend([format!("--{name}"), feature_path.unwrap_or_else(||value.to_owned())]);
                         }
                     }
                 }
@@ -870,6 +882,25 @@ pub(crate) mod writer_arguments {
         pub progress: crate::progress_meter::ProgressMeter,
         pub command: String,
         pub mode: Mode,
+    }
+    impl WriterTraversal<'_, '_> {
+        pub(crate) fn read_filter_summary(&self) -> String {
+            let mut names = Vec::new();
+            if self.reads.is_some() {
+                let disabled = self.parsed.all("disable-read-filter");
+                if !self.parsed.boolean("disable-tool-default-read-filters",false) && !disabled.iter().any(|n|n=="WellformedReadFilter") {
+                    names.push("WellformedReadFilter".to_owned());
+                }
+                for n in self.parsed.all("read-filter") {
+                    if !names.contains(n) { names.push(n.clone()); }
+                }
+                names.extend(self.parsed.all("inverted-read-filter").iter().map(|n|format!("NOT {n}")));
+            }
+            if names.is_empty() { names.push("AllowAllReadsReadFilter".to_owned()); }
+            let mut summary=names.iter().map(|n|format!("0 read(s) filtered by: {n} \n")).collect::<String>();
+            if names.len()>1 {summary.push_str("0 total reads filtered out of 0 reads processed");}
+            summary
+        }
     }
     pub(crate) fn run(
         env: &mut JNIEnv,
@@ -986,6 +1017,7 @@ pub(crate) mod writer_arguments {
             return Ok(());
         };
         parsed.tags = std::mem::take(&mut options.path_tags);
+        parsed.collection_display=std::mem::take(&mut options.collection_display);
         *conditional = true;
         let max = parsed.integer(env, "max-variants-per-shard")?.unwrap_or(0);
         if max < 0 {

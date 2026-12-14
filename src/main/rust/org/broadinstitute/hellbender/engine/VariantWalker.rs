@@ -10,6 +10,11 @@ pub(crate) const SITE_COLUMNS: [&str; 8] = [
 #[cfg(feature = "htsjdk-jni")]
 #[allow(non_snake_case)]
 pub(crate) trait VariantWalker {
+    fn traverse<F>(&mut self, env: &mut jni::JNIEnv, mut variants: F) -> crate::reference_types::HtsResult<()>
+    where Self: Sized, F: FnMut(&mut jni::JNIEnv, &mut Self, &crate::variant_walker_base::VariantWalkerBase) -> crate::reference_types::HtsResult<()> {
+        let pipeline = crate::variant_walker_base::VariantWalkerBase::new(self);
+        variants(env, self, &pipeline)
+    }
     fn makeVariantFilter(&self) -> crate::counting_variant_filter::CountingVariantFilter {
         crate::variant_walker_base::makeVariantFilter()
     }
@@ -34,6 +39,9 @@ pub(crate) trait VariantWalker {
     }
     fn secondaryDictionary(&self) -> Option<jni::objects::GlobalRef> {
         None
+    }
+    fn secondaryDictionaries(&self) -> Vec<jni::objects::GlobalRef> {
+        self.secondaryDictionary().into_iter().collect()
     }
     fn bestAvailableDictionary(&mut self,_env:&mut jni::JNIEnv,_for_intervals:bool)->crate::reference_types::HtsResult<Option<jni::objects::GlobalRef>> { Ok(None) }
     fn needsTraversalDictionary(&self) -> bool {
@@ -445,6 +453,7 @@ pub(crate) mod arguments {
         pub reference: Option<String>,
         pub intervals: IntervalArgumentCollection,
         pub disable_validation: bool,
+        pub collection_display:std::collections::BTreeMap<&'static str,Vec<String>>,
         pub path_tags: std::collections::BTreeMap<&'static str,Vec<Option<String>>>,
         output_set: bool,
         input_set: bool,
@@ -563,7 +572,12 @@ pub(crate) mod arguments {
             Option<&str>,
         ) -> HtsResult<bool>,
     ) -> HtsResult<Option<VariantArguments>> {
-        let (values, tags) = match parseArgs(env, fields, args)? {
+        let mut display=crate::command_line_program::ArgumentDisplay::default();
+        let parsed=if fields.iter().any(|f|f.name=="snp-tranche") {
+            let raw=crate::command_line_program::platformArguments(env,args)?;
+            crate::command_line_program::parseWithDisplay(env,fields,raw,Some(&mut display))?
+        } else {parseArgs(env,fields,args)?};
+        let (values, tags) = match parsed {
             ParsedArguments::Help => {
                 crate::command_line_program::print_usage(env, tool, "help")?;
                 println!("Tool returned:\n0");
@@ -628,6 +642,10 @@ pub(crate) mod arguments {
             }
         }
         *include_conditional = false;
+        display.0.retain(|name,items| {
+            matches!(*name,"snp-tranche"|"indel-tranche"|"resource") && items.iter().any(|v|v.ends_with(".list")||v.ends_with(".args"))
+        });
+        result.collection_display=display.0;
         result.path_tags = tags;
         result.output_set = output_set;
         result.input_set = input_set;

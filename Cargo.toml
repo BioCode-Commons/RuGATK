@@ -1,3 +1,27 @@
 [workspace]
 resolver = "2"
 members = ["legacy"]
+# A plain `cargo build` skips the frozen legacy crate; `--workspace` or `-p gatk-rs` builds it.
+default-members = ["."]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package]
+name = "rugatk-core"
+description = "Rust ports of GATK-owned logic; reaches third-party Java code only through rugatk::spi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "rugatk_core"
+path = "src/main/rust/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+# Never add jni (directly or through another crate): crates/boundary-jni owns all JNI code.
+[dependencies]

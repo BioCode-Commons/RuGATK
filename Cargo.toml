@@ -21,7 +21,7 @@ publish.workspace = true
 [lib]
 name = "rugatk_core"
 path = "src/main/rust/lib.rs"
-crate-type = ["cdylib", "rlib"]
+crate-type = ["rlib"]
 
 # Never add jni (directly or through another crate): crates/boundary-jni owns all JNI code.
 [dependencies]

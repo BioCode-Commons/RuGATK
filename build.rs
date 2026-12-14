@@ -327,11 +327,12 @@ fn top_level(text: &str, key: &str) -> Option<String> {
 }
 
 fn apply_routing(root: &Path, tools: &mut BTreeMap<String, Tool>) -> Result<(), String> {
+    // routing/ always exists (it holds README.md), so watching it never forces a rerun.
+    println!("cargo:rerun-if-changed={ROUTING}");
     let dir = root.join(ROUTING);
     if !dir.is_dir() {
         return Ok(());
     }
-    println!("cargo:rerun-if-changed={ROUTING}");
     let mut entries = fs::read_dir(&dir)
         .and_then(|entries| {
             entries

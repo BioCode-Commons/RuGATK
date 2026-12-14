@@ -1,6 +1,6 @@
 # Project status and contributor handoff (14 December 2026)
 
-This branch, `integration/next`, is the working trunk. `main` stays at the earlier hybrid snapshot (4bd13cc) until the maintainers promote the trunk. Start new work from `integration/next` on a feature branch named `port/<package>`, `infra/<topic>` or `verify/<topic>`.
+All current work is on the branch `handoff/2026-12-14`; see [HANDOFF.md](HANDOFF.md) for which parts are already reviewed. `main` stays at the earlier hybrid snapshot (4bd13cc) until the maintainers promote the trunk. Start new work from a trunk recreated from this branch (see HANDOFF.md §4), on a feature branch named `port/<package>`, `infra/<topic>` or `verify/<topic>`.
 
 ## Direction
 
@@ -13,7 +13,7 @@ The earlier per-method JNI ports and bytecode overlays are frozen under `legacy/
 - **Launcher.** With `RUGATK_BACKEND` unset, `stock` or `upstream`, the launcher produces exactly the command of the official release launcher. The earlier launcher silently routed several tools to experimental code.
 - **Repository layout.** The layout is in place: the `rugatk-core` crate (no JNI), the `crates/boundary-jni` skeleton, the boot jar build and generated `--add-opens` flags. The module tree and tool registry are generated, so a new port file needs no shared edits.
 - **Commands verified natively:** none yet. Legacy files with any Rust counterpart: 239 of 1,588 upstream production files. Most of those are partial, JNI-bound hybrids.
-- **Boundary core:** in progress on `port/s0a-boundary-core`. It is built and 16 unit tests pass; the gate run, interface freeze and review are still to do.
+- **Boundary core:** in progress (commit 1e59197). It is built and 16 unit tests pass; the gate run, interface freeze and review are still to do.
 - **Clean-room JDK crates** (java.lang values; java.util HashMap order and Random) are verified against the JVM and wait in `staging/` for integration.
 
 The detailed handoff for the next contributors is [HANDOFF.md](HANDOFF.md).

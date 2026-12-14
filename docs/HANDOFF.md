@@ -5,7 +5,7 @@ RuGATK is an incremental Rust rewrite of Broad GATK 4.7.0.0 (upstream commit 0cd
 **Read this first, then in order:**
 1. `plan/PLAN-v2-revisions.md`. This is authoritative: it holds the user's decisions, the boundary design, the package table and the lead decisions at the end.
 2. `plan/PLAN-v1.md`. Its §1 assessment, §2.1 contract and §4 package details still apply wherever v2 doesn't override them.
-3. In the code repo on `integration/next`: `docs/CONTRACT.md`, `docs/BOUNDARY.md`, `docs/PORTING.md`, `routing/README.md`.
+3. In the code repo on `handoff/2026-12-14`: `docs/CONTRACT.md`, `docs/BOUNDARY.md`, `docs/PORTING.md`, `routing/README.md`.
 4. `audit/summary.md` (R3) and `triage/summary.md` (R1).
 
 ## 1. Ground rules (user decisions, 2026-12-14)
@@ -25,7 +25,7 @@ RuGATK is an incremental Rust rewrite of Broad GATK 4.7.0.0 (upstream commit 0cd
 - **Commands that stay stock:** those whose output depends on identity hashes (FilterMutectCalls, the assembly graph), and the specific inputs listed in `audit/summary.md`.
 - **GitHub:**
   - Push feature branches only. No PRs, and never push `main`.
-  - The trunk is `integration/next`. Only the lead merges into it, after the gate and an Astra review, and then pushes.
+  - The trunk was `integration/next`, which is now folded into `handoff/2026-12-14` (see §4). Only the lead merges into the trunk, after the gate and an Astra review, and then pushes.
 - **Tests stay off GitHub.** Tests, the harness, the oracle, data, reports and reviews live in `~/rugatk-verify`, which has a pre-push hook that refuses. The `.gitignore` policy is unchanged.
 - **Compute:**
   - w0 only (168 cores; use `-j 64` at most).
@@ -45,7 +45,7 @@ RuGATK is an incremental Rust rewrite of Broad GATK 4.7.0.0 (upstream commit 0cd
 Astra review command:
 `codex exec -m gpt-6.3-astra -c model_reasoning_effort=xhigh -s read-only -C <worktree> -o ~/rugatk-verify/reviews/<pkg>-astra.md "<prompt>"`
 
-The prompt names the diff (`origin/integration/next..HEAD`), the plan sections and what to check. Ask for findings ranked blocker, major, minor or nit, each with file:line and a failure scenario. Fix the findings before merging. See `reviews/p0.2-repo-layout-astra.md` for an example.
+The prompt names the diff (trunk..HEAD, e.g. `d6138a0..HEAD` until a trunk is recreated), the plan sections and what to check. Ask for findings ranked blocker, major, minor or nit, each with file:line and a failure scenario. Fix the findings before merging. See `reviews/p0.2-repo-layout-astra.md` for an example.
 
 ## 3. Environment
 
@@ -76,14 +76,21 @@ The prompt names the diff (`origin/integration/next..HEAD`), the plan sections a
 
 ### Remote branches
 
+Only two branches exist on GitHub. Everything from this session is on one of them.
+
 | Branch | Head | State |
 |---|---|---|
-| `main` | 4bd13cc | Untouched handoff baseline |
-| `infra/launcher-stock-default` | e695c21 | Merged into the trunk. When `RUGATK_BACKEND` is unset, `stock` or `upstream`, the launcher's output is byte-identical to the release launcher's |
-| `infra/repo-layout` | d6138a0 | Merged. Workspace, `legacy/`, rugatk-core (no JNI), boundary-jni skeleton, boot jar build, add-opens generator, strict routing parser, docs. Astra review: 0 blockers, all 13 findings fixed |
-| `integration/next` | 122c1c9 | **Trunk.** Layout plus docs/STATUS.md. Branch new work from here |
-| `port/s0a-boundary-core` | 1e59197 | S0a work in progress, not yet merged (§4.3) |
-| `handoff/2026-12-14` | this branch | **Wrap-up branch:** trunk + S0a + J1/J2 sources under `staging/` + this handoff. Builds; S0a's 16 tests pass; the stock-default launcher check passes. Not reviewed as a whole: merge into the trunk package by package after each gate and review |
+| `main` | 4bd13cc | The previous maintainer's baseline. Untouched |
+| `handoff/2026-12-14` | this branch | **All of this session's work.** It contains the history of every branch the work used (since deleted): `infra/launcher-stock-default` (e695c21), `infra/repo-layout` (d6138a0), `integration/next` (122c1c9) and `port/s0a-boundary-core` (1e59197). It builds, S0a's 16 tests pass, and the stock-default launcher check passes. It has not been reviewed as a whole |
+
+What is reviewed and what isn't:
+- Up to d6138a0 (launcher fix plus repo layout), the work passed its gates and the Astra review.
+- Later commits have no review yet: S0a, the `staging/` crates and the docs.
+
+To continue:
+- Recreate a trunk from the reviewed point: `git branch integration/next d6138a0`, plus 122c1c9 for docs/STATUS.md.
+- Bring S0a, J1 and J2 in package by package, each after its gate and an Astra review.
+- Or adopt this branch as the trunk once it has been reviewed.
 
 The local tag `hybrid-final` (e695c21) marks the tree before the freeze. It was not pushed.
 
@@ -110,7 +117,7 @@ Not done:
 ### 4.3 Work in progress
 
 **S0a boundary core** (Opus xhigh). Wrapped up but NOT finished.
-- Code: branch `port/s0a-boundary-core`, pushed, head 1e59197. It sits on trunk d6138a0. Worktree `~/rugatk-work/wt/s0a-boundary-core`.
+- Code: commit 1e59197 on `handoff/2026-12-14` (formerly branch `port/s0a-boundary-core`), on top of d6138a0.
 - Verify worktree: `~/rugatk-work/vwt/s0a-boundary-core`, local head 0ac4b8b. **Read its STATUS.md first.** It holds the tests, 22 differential cases, gate.toml, oracle.toml (`none`), the updated launcher check, and the exact commands.
 
 Built:
@@ -202,7 +209,7 @@ To do when integrating:
 
 ## 5. Next steps, in order
 
-1. Finish S0a: interface freeze, gate, Astra review, merge into `integration/next`.
+1. Finish S0a: interface freeze, gate, Astra review, merge into the recreated trunk.
 2. In parallel, after the freeze:
 
    | Package | Tier | Scope |

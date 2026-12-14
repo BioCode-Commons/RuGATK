@@ -2,8 +2,10 @@
 # Extract the original third-party dependencies from the pinned local release.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
+# legacy/ is a workspace member; cargo writes gatk-rs to the workspace target directory.
+workspace=$(cd "$root/.." && pwd)
 jar_file=${1:?pass the official GATK 4.7.0.0 local jar}
-output=${2:-"$root/target/release/rugatk-htsjdk.jar"}
+output=${2:-"$workspace/target/release/rugatk-htsjdk.jar"}
 mkdir -p "$(dirname "$output")"
 stage=$(mktemp -d "$(dirname "$output")/.htsjdk-build.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT

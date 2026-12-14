@@ -4,7 +4,7 @@ Build the private hybrid backend with Rust, Python 3 and the official GATK 4.7.0
 
 ```sh
 export RUGATK_BQSR_DIR=/absolute/path/to/bqsr-backend
-python3 integrations/bqsr-jni/build.py --gatk-jar /path/to/gatk-package-4.7.0.0-local.jar --out "$RUGATK_BQSR_DIR"
+python3 legacy/integrations/bqsr-jni/build.py --gatk-jar /path/to/gatk-package-4.7.0.0-local.jar --out "$RUGATK_BQSR_DIR"
 RUGATK_BACKEND=bqsr python3 gatk BaseRecalibrator -I sample.bam -R reference.fa --known-sites known.vcf.gz -O sample.table
 RUGATK_BACKEND=bqsr python3 gatk ApplyBQSR -I sample.bam -R reference.fa --bqsr-recal-file sample.table -O recalibrated.bam
 ```

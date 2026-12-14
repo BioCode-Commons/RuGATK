@@ -5,7 +5,7 @@ The optional shim targets GATK 4.7.0.0 and Java 17. The build script requires th
 Build on the machine that will run the caller. Set `GATK_JAR` to the upstream local jar and `PLUGIN` to an absolute output directory. The following invocation targets Linux.
 
 ```sh
-python3 integrations/smithwaterman-jni/build.py --gatk-jar "$GATK_JAR" --out "$PLUGIN"
+python3 legacy/integrations/smithwaterman-jni/build.py --gatk-jar "$GATK_JAR" --out "$PLUGIN"
 java -Dgatk.rs.sw.library="$PLUGIN/libgatk_sw_jni.so" -Dgatk.rs.sw.counts=true \
   -cp "$PLUGIN/gatk-rust-sw.jar:$GATK_JAR" org.broadinstitute.hellbender.Main \
   HaplotypeCaller --smith-waterman JAVA -R "$REFERENCE" -I "$BAM" -L "$INTERVAL" -O calls.vcf

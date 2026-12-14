@@ -115,14 +115,6 @@ pub(crate) fn add_variant_stream(
     record: &JObject,
     thrown: &JObject,
 ) -> HtsResult<()> {
-    variant_stream(env, record, thrown, true)
-}
-fn variant_stream(
-    env: &mut JNIEnv,
-    record: &JObject,
-    thrown: &JObject,
-    maps: bool,
-) -> HtsResult<()> {
     let (capture, consumer) = capture_function(env, "java/util/function/Consumer")?;
     let singleton = env
         .call_static_method(
@@ -172,17 +164,14 @@ fn variant_stream(
             &[record.into()],
         )?
         .l()?;
-    let before = if maps {
-        env.call_method(
+    let before = env
+        .call_method(
             stream,
             "map",
             "(Ljava/util/function/Function;)Ljava/util/stream/Stream;",
             &[(&identity).into()],
         )?
-        .l()?
-    } else {
-        stream
-    };
+        .l()?;
     let filtered = env
         .call_method(
             before,
@@ -191,30 +180,20 @@ fn variant_stream(
             &[(&predicate).into()],
         )?
         .l()?;
-    let after = if maps {
-        env.call_method(
+    let after = env
+        .call_method(
             filtered,
             "map",
             "(Ljava/util/function/Function;)Ljava/util/stream/Stream;",
             &[(&identity).into()],
         )?
-        .l()?
-    } else {
-        filtered
-    };
+        .l()?;
     env.call_method(
         after,
         "forEach",
         "(Ljava/util/function/Consumer;)V",
         &[(&consumer).into()],
     )?;
-    append_stream_frames(env, thrown, &capture)
-}
-pub(crate) fn append_stream_frames(
-    env: &mut JNIEnv,
-    thrown: &JObject,
-    capture: &JObject,
-) -> HtsResult<()> {
     let frames = JObjectArray::from(
         env.call_method(
             capture,
@@ -231,10 +210,7 @@ pub(crate) fn append_stream_frames(
         if class.starts_with("java.util.stream.")
             || matches!(
                 class.as_str(),
-                "java.util.Iterator"
-                    | "java.util.Spliterators$ArraySpliterator"
-                    | "java.util.ArrayList$Itr"
-                    | "java.util.Spliterators$IteratorSpliterator"
+                "java.util.Iterator" | "java.util.Spliterators$IteratorSpliterator"
             )
         {
             selected.push(frame);
@@ -247,145 +223,4 @@ pub(crate) fn append_stream_frames(
     }
     env.exception_clear()?;
     Ok(())
-}
-
-pub(crate) fn genotype_flat_map_failure(
-    env: &mut JNIEnv,
-    vc: &JObject,
-    failure: Failure,
-) -> Failure {
-    const TOOL: &str =
-        "org.broadinstitute.hellbender.tools.walkers.mutect.filtering.MTLowHeteroplasmyFilterTool";
-    let failure = Site::new(
-        TOOL,
-        "lambda$isSiteLowHeteroplasmy$2",
-        "MTLowHeteroplasmyFilterTool.java",
-        109,
-    )
-    .propagates(env, failure);
-    let observed = (|| -> HtsResult<()> {
-        let thrown = env.exception_occurred()?;
-        if thrown.is_null() {
-            return Ok(());
-        }
-        env.exception_clear()?;
-        let (capture, function) = capture_function(env, "java/util/function/Function")?;
-        let g = env
-            .call_method(
-                vc,
-                "getGenotypes",
-                "()Lhtsjdk/variant/variantcontext/GenotypesContext;",
-                &[],
-            )?
-            .l()?;
-        let stream = env
-            .call_method(g, "stream", "()Ljava/util/stream/Stream;", &[])?
-            .l()?;
-        let flat = env
-            .call_method(
-                stream,
-                "flatMap",
-                "(Ljava/util/function/Function;)Ljava/util/stream/Stream;",
-                &[(&function).into()],
-            )?
-            .l()?;
-        let collector = env
-            .call_static_method(
-                "java/util/stream/Collectors",
-                "toList",
-                "()Ljava/util/stream/Collector;",
-                &[],
-            )?
-            .l()?;
-        // The capture returns its Throwable where flatMap expects a Stream.
-        let collected = env.call_method(
-            flat,
-            "collect",
-            "(Ljava/util/stream/Collector;)Ljava/lang/Object;",
-            &[(&collector).into()],
-        );
-        if let Err(err) = collected {
-            let probe = env.exception_occurred()?;
-            env.exception_clear()?;
-            if !env.is_instance_of(&probe, "java/lang/ClassCastException")? {
-                env.throw(probe)?;
-                return Err(err.into());
-            }
-        }
-        append_stream_frames(env, &thrown, &capture)?;
-        env.throw(thrown)?;
-        Ok(())
-    })();
-    if let Err(error) = observed {
-        return error;
-    }
-    Site::new(
-        TOOL,
-        "isSiteLowHeteroplasmy",
-        "MTLowHeteroplasmyFilterTool.java",
-        109,
-    )
-    .propagates(env, failure)
-}
-pub(crate) fn multi_pass_failure(
-    env: &mut JNIEnv,
-    record: &JObject,
-    failure: Failure,
-    keep: &mut Option<GlobalRef>,
-    pass: i32,
-) -> Failure {
-    const TWO: &str = "org.broadinstitute.hellbender.engine.TwoPassVariantWalker";
-    const MULTI: &str = "org.broadinstitute.hellbender.engine.MultiplePassVariantWalker";
-    let failure = Site::new(
-        TWO,
-        "nthPassApply",
-        "TwoPassVariantWalker.java",
-        if pass == 0 { 17 } else { 19 },
-    )
-    .propagates(env, failure);
-    let failure = Site::new(
-        MULTI,
-        "lambda$traverse$0",
-        "MultiplePassVariantWalker.java",
-        40,
-    )
-    .propagates(env, failure);
-    let failure = Site::new(
-        MULTI,
-        "lambda$traverseVariants$1",
-        "MultiplePassVariantWalker.java",
-        77,
-    )
-    .propagates(env, failure);
-    if env.exception_check().unwrap_or(false) {
-        let observed = (|| -> HtsResult<()> {
-            let thrown = env.exception_occurred()?;
-            env.exception_clear()?;
-            *keep = Some(env.new_global_ref(&thrown)?);
-            variant_stream(env, record, &thrown, false)?;
-            env.throw(thrown)?;
-            Ok(())
-        })();
-        if let Err(error) = observed {
-            return error;
-        }
-    }
-    let failure = Site::new(
-        MULTI,
-        "traverseVariants",
-        "MultiplePassVariantWalker.java",
-        75,
-    )
-    .propagates(env, failure);
-    let failure =
-        Site::new(MULTI, "traverse", "MultiplePassVariantWalker.java", 40).propagates(env, failure);
-    let mut callers = crate::gatk_tool::variantWalkerCallers(false);
-    callers[0].line = 1126;
-    let failure = callers
-        .iter()
-        .fold(failure, |err, site| site.propagates(env, err));
-    if let Err(error) = env.exception_clear() {
-        return error.into();
-    }
-    failure
 }

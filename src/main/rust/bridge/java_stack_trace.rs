@@ -66,10 +66,6 @@ impl Site {
         )?)
     }    // Java callback invocations already carry a native frame at the true position of the call.
     // Replace that frame while preserving the actual JDK provider and stream frames around it.
-    /// Attach the catch location to the newly constructed wrapper only; the lower cause retains its throw site.
-    pub(crate) fn attach(self,env:&mut JNIEnv,throwable:&JObject)->HtsResult<()> {
-        add_frames(env,throwable,&[self])
-    }
     pub(crate) fn callback_frame(self, env: &mut JNIEnv, throwable: &JObject) -> HtsResult<()> {
         let stack = JObjectArray::from(
             env.call_method(

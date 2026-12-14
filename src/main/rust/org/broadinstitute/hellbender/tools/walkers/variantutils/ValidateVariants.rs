@@ -238,8 +238,83 @@ mod native {
         }
     }
 
-    use crate::feature_data_source::IndexedFeatureSource as Known;
+    struct Known {
+        reader: GlobalRef,
+        path: String,
+        queryable: bool,
+        dict: Option<GlobalRef>,
+        cache: crate::feature_cache::FeatureCache,
+    }
     impl Known {
+        fn open(
+            env: &mut JNIEnv,
+            raw: &str,
+            tag: Option<&str>,
+            reference: Option<&str>,
+        ) -> HtsResult<Self> {
+            let feature_data_source::FeatureReaderInput {
+                reader,
+                path,
+                pathname: absolute_name,
+                hasIndex: has_index,
+                supportsRandomAccess: queryable,
+            } = feature_data_source::getFeatureReader(
+                env,
+                raw,
+                tag,
+                true,
+                Some(feature_data_source::GenomicsDBOptions { reference }),
+            )?;
+            let header = env
+                .call_method(&reader, "getHeader", "()Ljava/lang/Object;", &[])?
+                .l()?;
+            let dict = feature_data_source::getSequenceDictionary(env, &header, &path, has_index)?;
+            let dict = if dict.is_null() {
+                None
+            } else {
+                Some(env.new_global_ref(&dict)?)
+            };
+            Ok(Self {
+                reader: env.new_global_ref(&reader)?,
+                path: absolute_name,
+                queryable,
+                dict,
+                cache: Default::default(),
+            })
+        }
+        // FeatureDataSource.queryAndPrefetch and refillQueryCache.
+        fn queryAndPrefetch(&mut self, env: &mut JNIEnv, loc: &SimpleInterval) -> HtsResult<()> {
+            if !self.queryable {
+                return Err(Failure(2,format!("Input {} must support random access to enable queries by interval. If it's a file, please index it using the bundled tool IndexFeatureFile",self.path)));
+            }
+            if self.cache.cacheHit(loc) {
+                self.cache.trimToNewStartPosition(loc.getStart());
+                return Ok(());
+            }
+            let end = loc.getEnd().checked_add(1000).ok_or_else(|| {
+                Failure(3, "java.lang.ArithmeticException: integer overflow".into())
+            })?;
+            let interval = SimpleInterval::new(Some(loc.getContig()), loc.getStart(), end)
+                .map_err(|e| Failure(3, e.to_string()))?;
+            let contig = env.new_string(loc.getContig())?;
+            let it = env
+                .call_method(
+                    self.reader.as_obj(),
+                    "query",
+                    "(Ljava/lang/String;II)Lhtsjdk/tribble/CloseableTribbleIterator;",
+                    &[(&contig).into(), loc.getStart().into(), end.into()],
+                )?
+                .l()?;
+            let filled = self
+                .cache
+                .fill(env, &it, interval)
+                .map_err(|e| pending(env, e));
+            let closed = env
+                .call_method(&it, "close", "()V", &[])
+                .map(|_| ())
+                .map_err(|e| pending(env, e.into()));
+            filled.and(closed)
+        }
         fn getRSIDs<'a>(
             &mut self,
             env: &mut JNIEnv<'a>,

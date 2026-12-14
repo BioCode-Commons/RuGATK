@@ -8,7 +8,7 @@ import tempfile
 from release_jar import build_locked_archive, write_entry
 
 
-def write_usage(release, archive, tools=("CountFalsePositives", "CountVariants", "ValidateVariants", "VariantsToTable", "UpdateVCFSequenceDictionary", "RemoveNearbyIndels", "AnnotateVcfWithExpectedAlleleFraction", "NuMTFilterTool", "MTLowHeteroplasmyFilterTool", "FilterVariantTranches", "GatherTranches", "MergeMutectStats")):
+def write_usage(release, archive, tools=("CountFalsePositives", "CountVariants", "ValidateVariants", "VariantsToTable", "UpdateVCFSequenceDictionary", "RemoveNearbyIndels", "AnnotateVcfWithExpectedAlleleFraction", "NuMTFilterTool")):
     java_home = os.environ.get("JAVA_HOME")
     java = str(Path(java_home) / "bin/java") if java_home else "java"
     env = {k: v for k, v in os.environ.items()

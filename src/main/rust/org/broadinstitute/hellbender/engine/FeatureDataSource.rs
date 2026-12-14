@@ -7,8 +7,7 @@ use crate::{
     reference_types::{exists, hts_path, nio, pending, text, Failure, HtsResult},
     variant_walker::VariantWalker,
 };
-use jni::{objects::{JObject,GlobalRef}, JNIEnv};
-use crate::simple_interval::SimpleInterval;
+use jni::{objects::JObject, JNIEnv};
 
 pub(crate) fn getSequenceDictionary<'a>(
     env: &mut JNIEnv<'a>,
@@ -77,8 +76,7 @@ pub(crate) fn iterator_with_reference(
     )?;
     let result = (|| {
         let header=if typed {env.call_method(&reader,"getHeader","()Ljava/lang/Object;",&[])?}else{env.call_method(&reader,"getFileHeader","()Lhtsjdk/variant/vcf/VCFHeader;",&[])?}.l()?;
-        let secondary_sources=walker.secondaryDictionaries();
-        let secondary=secondary_sources.first();
+        let secondary=walker.secondaryDictionary();
         let master=walker.masterDictionary();
         let reads=walker.readDictionary();
         let read_dict=reads.as_ref().map(|(d,_)|d.as_obj());
@@ -112,10 +110,11 @@ pub(crate) fn iterator_with_reference(
             if !disable_dictionary_validation {
                 // GATKTool.validateSequenceDictionaries preserves source precedence and CRAM superset requirements.
                 let reference=(!reference_dict.is_null()).then_some(reference_dict);
+                let known=secondary.as_ref().map(|d|d.as_obj());
                 let driving=(!feature_dict.is_null()).then_some(&feature_dict);
-                let features=secondary_sources.iter().map(|s|s.as_obj()).chain(driving);
+                let features=[known,driving];
                 if let Some(master)=&master {
-                    for (label,other,superset) in [("reads",read_dict,cram),("reference",reference,cram)].into_iter().chain(features.clone().map(|f|("features",Some(f),false))) {
+                    for (label,other,superset) in [("reads",read_dict,cram),("reference",reference,cram),("features",known,false),("features",driving,false)] {
                         if let Some(other)=other {
                             crate::gatk_tool::validateDictionaryObjects(env,"master sequence dictionary",master.as_obj(),label,other,superset)?;
                         }
@@ -126,7 +125,7 @@ pub(crate) fn iterator_with_reference(
                 }
                 let validation_dictionary=walker.bestAvailableDictionary(env,false)?;
                 let best=validation_dictionary.as_ref().map_or(default_dict,|d|d.as_obj());
-                for feature in features {
+                for feature in features.into_iter().flatten(){
                     for (label,other) in [("reference",reference),("reads",read_dict),("best available",(!best.is_null()).then_some(best))]{
                         if let Some(other)=other {
                             if !env.is_same_object(other,feature)? {
@@ -141,16 +140,14 @@ pub(crate) fn iterator_with_reference(
                     return Err(Failure(2, format!("Input {pathname} must support random access to enable traversal by intervals. If it's a file, please index it using the bundled tool IndexFeatureFile")));
                 }
                 walker.onTraversalStart(env, &header)?;
-                return walker.traverse(env, |env, walker, pipeline| {
-                    queryNextInterval(env, &reader, dict, intervals, walker, pipeline)
-                });
+                let pipeline=crate::variant_walker_base::VariantWalkerBase::new(walker);
+                return queryNextInterval(env, &reader, dict, intervals, walker,&pipeline);
             }
         }
         walker.onTraversalStart(env, &header)?;
-        walker.traverse(env, |env, walker, pipeline| {
-            let it = env.call_method(&reader, "iterator", if typed {"()Lhtsjdk/tribble/CloseableTribbleIterator;"} else {"()Lhtsjdk/samtools/util/CloseableIterator;"}, &[])?.l()?;
-            consume(env, &it, None, walker, pipeline)
-        })
+        let it = env.call_method(&reader, "iterator", if typed {"()Lhtsjdk/tribble/CloseableTribbleIterator;"} else {"()Lhtsjdk/samtools/util/CloseableIterator;"}, &[])?.l()?;
+        let pipeline=crate::variant_walker_base::VariantWalkerBase::new(walker);
+        consume(env, &it, None, walker,&pipeline)
     })().map_err(|e| pending(env, e));
     let closed = env
         .call_method(&reader, "close", "()V", &[])
@@ -197,7 +194,7 @@ pub(crate) fn getFeatureReader<'j>(
                 .call_method(&absolute, "toUri", "()Ljava/net/URI;", &[])?
                 .l()?;
             let error = Failure(2, format!("Couldn't read file {}. Error was: It doesn't exist.", text(env, &uri, "toString")?));
-            if typed {
+            if typed && tag == Some("drivingVariantFile") {
                 use crate::java_stack_trace::Site;
                 const SOURCE: &str = "org.broadinstitute.hellbender.engine.FeatureDataSource";
                 let mut sites = vec![
@@ -206,13 +203,10 @@ pub(crate) fn getFeatureReader<'j>(
                     Site::new(SOURCE,"getFeatureReader","FeatureDataSource.java",373),
                     Site::new(SOURCE,"<init>","FeatureDataSource.java",319),
                     Site::new(SOURCE,"<init>","FeatureDataSource.java",291),
+                    Site::new("org.broadinstitute.hellbender.engine.VariantWalker","initializeDrivingVariants","VariantWalker.java",58),
+                    Site::new("org.broadinstitute.hellbender.engine.VariantWalkerBase","initializeFeatures","VariantWalkerBase.java",76),
+                    Site::new("org.broadinstitute.hellbender.engine.GATKTool","onStartup","GATKTool.java",742),
                 ];
-                if tag==Some("drivingVariantFile") {
-                    sites.extend([Site::new("org.broadinstitute.hellbender.engine.VariantWalker","initializeDrivingVariants","VariantWalker.java",58),Site::new("org.broadinstitute.hellbender.engine.VariantWalkerBase","initializeFeatures","VariantWalkerBase.java",76)]);
-                }else{
-                    sites.extend([Site::new("org.broadinstitute.hellbender.engine.FeatureManager","addToFeatureSources","FeatureManager.java",245),Site::new("org.broadinstitute.hellbender.engine.FeatureManager","initializeFeatureSources","FeatureManager.java",208),Site::new("org.broadinstitute.hellbender.engine.FeatureManager","<init>","FeatureManager.java",155),Site::new("org.broadinstitute.hellbender.engine.VariantWalkerBase","initializeFeatures","VariantWalkerBase.java",75)]);
-                }
-                sites.push(Site::new("org.broadinstitute.hellbender.engine.GATKTool","onStartup","GATKTool.java",742));
                 sites.extend(crate::gatk_tool::variantWalkerCallers(true));
                 return Err(error.with_java_trace("org.broadinstitute.hellbender.exceptions.UserException$CouldNotReadInputFile", &sites));
             }
@@ -499,115 +493,4 @@ pub(crate) fn readFeatureHeader<'j>(
         return Err(Failure(2,format!("An index is required but was not found for file {input}:{pathname}. Support for unindexed block-compressed files has been temporarily disabled. Try running IndexFeatureFile on the input.")));
     }
     Ok(header)
-}
-
-pub(crate) struct IndexedFeatureSource {
-    pub(crate) reader: GlobalRef,
-    path: String,
-    queryable: bool,
-    pub(crate) dict: Option<GlobalRef>,
-    pub(crate) cache: crate::feature_cache::FeatureCache,
-}
-impl IndexedFeatureSource {
-    pub(crate) fn open(
-        env: &mut JNIEnv,
-        raw: &str,
-        tag: Option<&str>,
-        reference: Option<&str>,
-    ) -> HtsResult<Self> {
-        let FeatureReaderInput {
-            reader,
-            path,
-            pathname: absolute_name,
-            hasIndex: has_index,
-            supportsRandomAccess: queryable,
-        } = getFeatureReader(env, raw, tag, true, Some(GenomicsDBOptions { reference }))?;
-        let header = env
-            .call_method(&reader, "getHeader", "()Ljava/lang/Object;", &[])?
-            .l()?;
-        let dict = getSequenceDictionary(env, &header, &path, has_index)?;
-        let dict = if dict.is_null() {
-            None
-        } else {
-            Some(env.new_global_ref(&dict)?)
-        };
-        Ok(Self {
-            reader: env.new_global_ref(&reader)?,
-            path: absolute_name,
-            queryable,
-            dict,
-            cache: Default::default(),
-        })
-    }
-    // FeatureDataSource.queryAndPrefetch and refillQueryCache.
-    pub(crate) fn queryAndPrefetch(
-        &mut self,
-        env: &mut JNIEnv,
-        loc: &SimpleInterval,
-    ) -> HtsResult<()> {
-        if !self.queryable {
-            return Err(Failure(2,format!("Input {} must support random access to enable queries by interval. If it's a file, please index it using the bundled tool IndexFeatureFile",self.path)));
-        }
-        if self.cache.cacheHit(loc) {
-            self.cache.trimToNewStartPosition(loc.getStart());
-            return Ok(());
-        }
-        let end = loc
-            .getEnd()
-            .checked_add(1000)
-            .ok_or_else(|| Failure(3, "java.lang.ArithmeticException: integer overflow".into()))?;
-        let interval = SimpleInterval::new(Some(loc.getContig()), loc.getStart(), end)
-            .map_err(|e| Failure(3, e.to_string()))?;
-        let contig = env.new_string(loc.getContig())?;
-        let it = env
-            .call_method(
-                self.reader.as_obj(),
-                "query",
-                "(Ljava/lang/String;II)Lhtsjdk/tribble/CloseableTribbleIterator;",
-                &[(&contig).into(), loc.getStart().into(), end.into()],
-            )?
-            .l()?;
-        let filled = self
-            .cache
-            .fill(env, &it, interval)
-            .map_err(|e| pending(env, e));
-        let closed = env
-            .call_method(&it, "close", "()V", &[])
-            .map(|_| ())
-            .map_err(|e| pending(env, e.into()));
-        filled.and(closed)
-    }
-}
-
-pub(crate) fn featureAbsolutePath(env: &mut JNIEnv, input: &str) -> HtsResult<String> {
-    if let Some(ws) = input
-        .strip_prefix("gendb://")
-        .or_else(|| input.strip_prefix("gendb."))
-    {
-        if ws.contains("://") {
-            return Ok(absoluteGenomicsDBURI(ws));
-        }
-        let ws = env.new_string(ws)?;
-        let file = env.new_object("java/io/File", "(Ljava/lang/String;)V", &[(&ws).into()])?;
-        return Ok(absoluteGenomicsDBURI(&text(env, &file, "getAbsolutePath")?));
-    }
-    let path = env.new_object(
-        "htsjdk/io/HtsPath",
-        "(Ljava/lang/String;)V",
-        &[(&env.new_string(input)?).into()],
-    )?;
-    let uri = env
-        .call_method(&path, "getURI", "()Ljava/net/URI;", &[])?
-        .l()?;
-    if text(env, &path, "getScheme")? == "file" {
-        return text(env, &uri, "getPath");
-    }
-    let nio = crate::reference_types::nio(env, &path)?;
-    let absolute = env
-        .call_method(nio, "toAbsolutePath", "()Ljava/nio/file/Path;", &[])?
-        .l()?;
-    let uri = env
-        .call_method(absolute, "toUri", "()Ljava/net/URI;", &[])?
-        .l()?;
-    text(env, &uri, "toString")
 }

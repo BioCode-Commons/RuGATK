@@ -411,7 +411,7 @@ def runGATK(sparkRunner, suppliedSparkSubmitCommand, dryrun, gatkArgs, sparkArgs
         installed = os.environ.get("RUGATK_BIN", os.path.join(script, "target", "release", "gatk-rs"))
         if os.path.isfile(installed):
             directory = os.path.dirname(installed)
-            if gatkArgs[0] in ("SplitIntervals", "CalculateAverageCombinedAnnotations", "NuMTFilterTool", "MTLowHeteroplasmyFilterTool", "FilterVariantTranches", "GatherTranches", "MergeMutectStats", "SplitCRAM"):
+            if gatkArgs[0] in ("SplitIntervals", "CalculateAverageCombinedAnnotations", "NuMTFilterTool", "SplitCRAM"):
                 native = installed
             elif os.path.isfile(os.path.join(directory, "rugatk-picard.jar")):
                 registry = os.path.join(directory, "picard-tools.list")

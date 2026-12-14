@@ -7,23 +7,8 @@ pub(crate) fn getDataByAllele<'j, T>(
     vc: &JObject,
     get_data: impl FnMut(&mut JNIEnv, &JObject) -> HtsResult<Option<Vec<T>>>,
 ) -> HtsResult<Vec<(JObject<'j>, Vec<T>)>> {
-    data_by_allele(env, vc, "getAlleles", get_data)
-}
-pub(crate) fn getAltDataByAllele<'j, T>(
-    env: &mut JNIEnv<'j>,
-    vc: &JObject,
-    get_data: impl FnMut(&mut JNIEnv, &JObject) -> HtsResult<Option<Vec<T>>>,
-) -> HtsResult<Vec<(JObject<'j>, Vec<T>)>> {
-    data_by_allele(env, vc, "getAlternateAlleles", get_data)
-}
-fn data_by_allele<'j, T>(
-    env: &mut JNIEnv<'j>,
-    vc: &JObject,
-    accessor: &str,
-    get_data: impl FnMut(&mut JNIEnv, &JObject) -> HtsResult<Option<Vec<T>>>,
-) -> HtsResult<Vec<(JObject<'j>, Vec<T>)>> {
     let alleles = env
-        .call_method(vc, accessor, "()Ljava/util/List;", &[])?
+        .call_method(vc, "getAlleles", "()Ljava/util/List;", &[])?
         .l()?;
     let size = env.call_method(&alleles, "size", "()I", &[])?.i()?;
     let mut by_allele = Vec::with_capacity(size as usize);

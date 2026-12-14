@@ -514,7 +514,7 @@ fn resolveTag(
     let tag = env
         .call_method(&pair, "getLeft", "()Ljava/lang/Object;", &[])?
         .l()?;
-    if !matches!(field.kind,"GATKPath"|"FeatureInput") {
+    if field.kind != "GATKPath" {
         return Err(Failure(
             1,
             format!(
@@ -541,9 +541,6 @@ enum ParseStep<'a> {
 
 pub(crate) enum ArgumentExceptionSite {
     Missing,
-    MissingCollection,
-    RequiredCollectionNull,
-    InvalidCollectionNumber,
     Repeated,
     InvalidEnum,
     InvalidNumber,
@@ -558,23 +555,16 @@ impl ArgumentExceptionSite {
         const PROGRAM: &str = "org.broadinstitute.hellbender.cmdline.CommandLineProgram";
         const MAIN: &str = "org.broadinstitute.hellbender.Main";
         let exception = match self {
-            Self::Missing | Self::MissingCollection => "org.broadinstitute.barclay.argparser.CommandLineException$MissingArgument",
-            Self::RequiredCollectionNull => "org.broadinstitute.barclay.argparser.CommandLineException",
+            Self::Missing => "org.broadinstitute.barclay.argparser.CommandLineException$MissingArgument",
             Self::OutOfRange => "org.broadinstitute.barclay.argparser.CommandLineException$OutOfRangeArgumentValue",
             _ => "org.broadinstitute.barclay.argparser.CommandLineException$BadArgumentValue",
         };
         let mut frames = Vec::new();
         let propagate = match self {
             Self::Positional => 514,
-            Self::RequiredCollectionNull => {
-                frames.extend([Site::new(NAMED,"setCollectionValues","NamedArgumentDefinition.java",316),Site::new(NAMED,"setArgumentValues","NamedArgumentDefinition.java",282)]);497
-            }
-            Self::InvalidCollectionNumber => {
-                frames.extend([Site::new("org.broadinstitute.barclay.argparser.ArgumentDefinition","constructFromString","ArgumentDefinition.java",281),Site::new(NAMED,"getValuePopulatedWithTags","NamedArgumentDefinition.java",527),Site::new(NAMED,"setCollectionValues","NamedArgumentDefinition.java",332),Site::new(NAMED,"setArgumentValues","NamedArgumentDefinition.java",282)]);497
-            }
-            Self::Missing | Self::MissingCollection => {
+            Self::Missing => {
                 frames.extend([
-                    Site::new(NAMED, "validateValues", "NamedArgumentDefinition.java", if matches!(self, Self::MissingCollection) {409} else {412}),
+                    Site::new(NAMED, "validateValues", "NamedArgumentDefinition.java", 412),
                     Site::new(
                         PARSER,
                         "validateArgumentValues",
@@ -719,12 +709,14 @@ fn field_values(
                         ..
                     })
             ) {
-                return Err(ArgumentExceptionSite::RequiredCollectionNull.error(Failure(
-                    1, format!("Non \"null\" value must be provided for '{}'",alias(field)))));
+                return Err(Failure(
+                    1,
+                    format!("Non \"null\" value must be provided for '{}'", alias(field)),
+                ));
             }
             if match field.cardinality {
                 Cardinality::ReadFilter(m) => m.primitive,
-                _ => !multi && matches!(field.kind, "Boolean" | "Integer" | "Double"),
+                _ => matches!(field.kind, "Boolean" | "Integer" | "Double"),
             } {
                 return Err(Failure(
                     1,
@@ -740,7 +732,7 @@ fn field_values(
         }
         let mut tag=None;
         let v = env.with_local_frame(12, |env| resolveTag(env, tags, field, value, &mut tag))?;
-        let expands = matches!(field.name, "input" | "read-index" | "validation-type-to-exclude" | "resource" | "snp-tranche" | "indel-tranche")
+        let expands = matches!(field.name, "input" | "read-index" | "validation-type-to-exclude")
             || matches!(
                 field.cardinality,
                 Cardinality::ReadFilter(ReadFilterField { expand: true, .. })
@@ -757,7 +749,7 @@ fn field_values(
                     "loadCollectionListFile",
                     "(Ljava/lang/String;Ljava/io/PrintStream;)Ljava/util/List;",
                     &[(&file).into(), (&err).into()],
-                ).map_err(|error| collectionListException(env,error.into()))?
+                )?
                 .l()?;
             applied.extend(strings(env, &list)?);
         } else {
@@ -772,34 +764,6 @@ fn field_values(
     Ok(Some(applied))
 }
 
-/// The running Barclay library constructs the original exception and its I/O cause.
-fn collectionListException(env: &mut JNIEnv, error: Failure) -> Failure {
-    use crate::java_stack_trace::{diagnostic, Site};
-    const PARSER: &str = "org.broadinstitute.barclay.argparser.CommandLineArgumentParser";
-    const NAMED: &str = "org.broadinstitute.barclay.argparser.NamedArgumentDefinition";
-    const PROGRAM: &str = "org.broadinstitute.hellbender.cmdline.CommandLineProgram";
-    const MAIN: &str = "org.broadinstitute.hellbender.Main";
-    let Ok(Some(thrown)) = crate::reference_types::exception_if(
-        env, "org/broadinstitute/barclay/argparser/CommandLineException"
-    ) else { return error; };
-    let message = text(env,&thrown,"getMessage");
-    if env.throw(jni::objects::JThrowable::from(thrown)).is_err() {return error;}
-    let Ok(message) = message else {return error;};
-    let rendered = diagnostic(env,error,&[
-        Site::new(PARSER,"expandFromExpansionFile","CommandLineArgumentParser.java",649),
-        Site::new(NAMED,"setCollectionValues","NamedArgumentDefinition.java",325),
-        Site::new(NAMED,"setArgumentValues","NamedArgumentDefinition.java",282),
-        Site::new(PARSER,"propagateParsedValues","CommandLineArgumentParser.java",497),
-        Site::new(PARSER,"parseArguments","CommandLineArgumentParser.java",170),
-        Site::new(PROGRAM,"parseArgs","CommandLineProgram.java",244),
-        Site::new(PROGRAM,"instanceMain","CommandLineProgram.java",218),
-        Site::new(MAIN,"runCommandLineProgram","Main.java",166),
-        Site::new(MAIN,"mainEntry","Main.java",209),
-        Site::new(MAIN,"main","Main.java",306),
-    ]);
-    crate::reference_types::DetailedFailure(1,message,Some(rendered.1))
-}
-
 fn parse_once<'a>(
     env: &mut JNIEnv,
     parser: &JObject,
@@ -807,7 +771,6 @@ fn parse_once<'a>(
     tags: &JObject,
     fields: &'a [Argument],
     raw: &[String],
-    display:Option<&mut ArgumentDisplay>,
 ) -> HtsResult<ParseStep<'a>> {
     let count = i32::try_from(raw.len())
         .map_err(|_| Failure(3, "Argument array exceeds JVM limit".into()))?;
@@ -858,7 +821,6 @@ fn parse_once<'a>(
             return Ok(ParseStep::Expand(additions));
         }
     }
-    if let Some(display)=display {display.capture(env,fields,&set,tags)?;}
     let mut values = Vec::new();
     let mut reference_tag = BTreeMap::new();
     for field in fields {
@@ -925,28 +887,12 @@ pub(crate) fn parseArgs<'a>(
 pub(crate) fn parseDecodedArgs<'a>(
     env: &mut JNIEnv,
     fields: &'a [Argument],
-    raw: Vec<String>,
-) -> HtsResult<ParsedArguments<'a>> {
-    parseWithDisplay(env, fields, raw, None)
-}
-pub(crate) fn parseWithDisplay<'a>(
-    env: &mut JNIEnv,
-    fields: &'a [Argument],
     mut raw: Vec<String>,
-    mut display: Option<&mut ArgumentDisplay>,
 ) -> HtsResult<ParsedArguments<'a>> {
     let (parser, options, tags) = getCommandLineParser(env, fields)?;
     loop {
         let next = env.with_local_frame(64, |env| {
-            parse_once(
-                env,
-                &parser,
-                &options,
-                &tags,
-                fields,
-                &raw,
-                display.as_deref_mut(),
-            )
+            parse_once(env, &parser, &options, &tags, fields, &raw)
         });
         match next {
             Ok(ParseStep::Ready(ready)) => return Ok(ready),
@@ -1782,58 +1728,6 @@ pub(crate) fn runConfiguredTool(
         printCompletion(env, owner, &start)
     };
     result.and(done)
-}
-
-#[derive(Default)]
-pub(crate) struct ArgumentDisplay(pub std::collections::BTreeMap<&'static str, Vec<String>>);
-impl ArgumentDisplay {
-    fn capture(
-        &mut self,
-        env: &mut JNIEnv,
-        fields: &[Argument],
-        set: &JObject,
-        tags: &JObject,
-    ) -> HtsResult<()> {
-        let names = fields.iter().map(|f| f.name).chain([
-            "help",
-            "version",
-            "showHidden",
-            "arguments_file",
-        ]);
-        for name in names {
-            env.with_local_frame(16,|env|->HtsResult<()> {
-                let key=env.new_string(name)?;
-                if !env.call_method(set,"has","(Ljava/lang/String;)Z",&[(&key).into()])?.z()? {return Ok(());}
-                let list=env.call_method(set,"valuesOf","(Ljava/lang/String;)Ljava/util/List;",&[(&key).into()])?.l()?;
-                let values=strings(env,&list)?;
-                let mut text_values=Vec::new();
-                let mut needed=matches!(name,"help"|"version"|"showHidden"|"arguments_file");
-                for raw in values {
-                    let key=env.new_string(&raw)?;
-                    let pair=env.call_method(tags,"getTaggedOptionForSurrogate","(Ljava/lang/String;)Lorg/apache/commons/lang3/tuple/Pair;",&[(&key).into()])?.l()?;
-                    if !pair.is_null() {
-                        let tag=env.call_method(&pair,"getLeft","()Ljava/lang/Object;",&[])?.l()?;
-                        let v=env.call_method(&pair,"getRight","()Ljava/lang/Object;",&[])?.l()?;
-                        let parsed=env.call_static_method("org/broadinstitute/barclay/argparser/TaggedArgumentParser$ParsedArgument","of","(Ljava/lang/String;Ljava/lang/String;)Lorg/broadinstitute/barclay/argparser/TaggedArgumentParser$ParsedArgument;",&[(&key).into(),(&tag).into()])?.l()?;
-                        let mut suffix=format!(":{}",text(env,&parsed,"getName")?);
-                        let attrs=env.call_method(&parsed,"keyValueMap","()Ljava/util/Map;",&[])?.l()?;
-                        let entries=env.call_method(&attrs,"entrySet","()Ljava/util/Set;",&[])?.l()?;
-                        let seq=env.call_static_method("java/util/List","copyOf","(Ljava/util/Collection;)Ljava/util/List;",&[(&entries).into()])?.l()?;
-                        for e in strings(env,&seq)?{suffix.push(',');suffix.push_str(&e);}
-                        text_values.push(format!("--{name}{suffix} {}{suffix}",text(env,&v,"toString")?));
-                        needed=true;
-                    } else {
-                        let expands=matches!(name,"input"|"read-index"|"resource"|"snp-tranche"|"indel-tranche") || fields.iter().find(|f|f.name==name).is_some_and(|f|matches!(f.cardinality,Cardinality::ReadFilter(ReadFilterField{expand:true,..})));
-                        if expands && (raw.ends_with(".list")||raw.ends_with(".args")) {needed=true;}
-                        text_values.push(format!("--{name} {raw}"));
-                    }
-                }
-                if needed {self.0.insert(name,text_values);}
-                Ok(())
-            })?;
-        }
-        Ok(())
-    }
 }
 
 /// Shared command-line lifecycle for experimental tools that inherit CommandLineProgram.

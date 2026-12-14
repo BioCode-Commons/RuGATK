@@ -7,13 +7,10 @@
 //! - [`svc`]: one file per service family, `src/svc/<family>.rs`, implementing the trait in
 //!   rugatk-core's `rugatk/spi/<family>.rs`. build.rs lists the files, so adding a family
 //!   needs no edit here.
-//! - [`replay`]: an implementation that replays recorded responses, for tests without a JVM.
+//! - [`replay`]: recording and replay of the traffic, for tests without a JVM (re-exported
+//!   from rugatk-core).
 //!
-//! Skeleton: there is no transport logic yet. See docs/BOUNDARY.md.
-
-// Until S0a uses them, mark the two dependencies as used.
-use jni as _;
-use rugatk_core as _;
+//! See docs/BOUNDARY.md.
 
 pub mod replay;
 pub mod transport;

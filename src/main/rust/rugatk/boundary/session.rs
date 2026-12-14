@@ -69,18 +69,25 @@ pub struct Session {
     started: Instant,
 }
 
-/// Parses `RUGATK_BATCH_SIZE`: a positive integer, or unset for the default.
+/// Reads `RUGATK_BATCH_SIZE` (see [`parse_batch_size`]); unset means the default.
 pub fn batch_size_from_env() -> Result<Option<usize>, String> {
     match std::env::var("RUGATK_BATCH_SIZE") {
         Err(std::env::VarError::NotPresent) => Ok(None),
         Err(e) => Err(format!("RUGATK_BATCH_SIZE: {e}")),
-        Ok(v) if v.is_empty() || v == "default" => Ok(None),
-        Ok(v) => match v.parse::<usize>() {
-            Ok(n) if n > 0 => Ok(Some(n)),
-            _ => Err(format!(
-                "RUGATK_BATCH_SIZE must be a positive integer, not {v:?}"
-            )),
-        },
+        Ok(v) => parse_batch_size(&v),
+    }
+}
+
+/// A value of `RUGATK_BATCH_SIZE`: a positive integer, or empty or `default` for the default.
+pub fn parse_batch_size(v: &str) -> Result<Option<usize>, String> {
+    if v.is_empty() || v == "default" {
+        return Ok(None);
+    }
+    match v.parse::<usize>() {
+        Ok(n) if n > 0 => Ok(Some(n)),
+        _ => Err(format!(
+            "RUGATK_BATCH_SIZE must be a positive integer, not {v:?}"
+        )),
     }
 }
 

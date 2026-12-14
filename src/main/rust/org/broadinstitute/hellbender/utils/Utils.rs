@@ -12,11 +12,11 @@
 //! (tool constructors, `ConfigFactory`) shares its static state.
 
 use crate::java::lang::JStr::JStr;
-use crate::rugatk::boundary::effects::{JValue, Text};
+use crate::rugatk::boundary::effects::Text;
 use crate::rugatk::boundary::session::Session;
-use crate::rugatk::boundary::throwable::JResult;
+use crate::rugatk::boundary::throwable::{JResult, Thrown};
 use crate::rugatk::boundary::wire::Handle;
-use crate::rugatk::spi::runtime::{Invocation, RuntimeService};
+use crate::rugatk::spi::runtime::{QValue, Query, RuntimeService, query};
 
 pub const CLASS_NAME: &str = "org.broadinstitute.hellbender.utils.Utils";
 
@@ -28,25 +28,29 @@ pub struct Statics {
     pub longDateTimeFormatter: Handle,
 }
 
-/// Runs the static initialiser once.
+/// Runs the static initialiser once: initialises the Java class (its static fields are
+/// shared with GATK code that still runs in Java) and keeps its long date-time formatter.
 pub fn clinit(s: &mut Session) -> JResult<()> {
     if s.statics::<Statics>().initialized {
         return Ok(());
     }
     s.statics::<Statics>().initialized = true;
     s.init_class(CLASS_NAME)?;
-    let formatter = s
-        .invoke(&[Invocation::call_static(
-            "java.time.format.DateTimeFormatter",
-            "ofLocalizedDateTime",
-            &["java.time.format.FormatStyle"],
-            vec![JValue::Enum {
-                class: "java.time.format.FormatStyle".into(),
-                name: "LONG".into(),
-            }],
+    let formatter = match s
+        .query(&[Query::with2(
+            query::STATIC_FIELD,
+            CLASS_NAME,
+            "longDateTimeFormatter",
         )])?
         .remove(0)?
-        .handle()?;
+    {
+        QValue::Obj(h) => h,
+        other => {
+            return Err(Thrown::bug(format!(
+                "Utils.longDateTimeFormatter is {other:?}"
+            )));
+        }
+    };
     s.statics::<Statics>().longDateTimeFormatter = formatter;
     Ok(())
 }

@@ -79,6 +79,9 @@ pub struct JavaThrowable {
     pub supers: Vec<JStr>,
     /// The retained `Throwable` (0 if the table did not retain it).
     pub handle: Handle,
+    /// The object stands in for an exception thrown by ported Rust code: its Java stack
+    /// frames are not the ones stock would print.
+    pub stand_in: bool,
     pub cause: Option<Box<JavaThrowable>>,
 }
 
@@ -206,6 +209,25 @@ impl Thrown {
         }
     }
 
+    /// Whether printing this exception's stack trace would show frames stock never prints:
+    /// some link of the chain was thrown by ported Rust code (it has no Java frames, or a
+    /// stand-in object's). Strict mode refuses to print such a trace.
+    pub fn has_rust_frames(&self) -> bool {
+        match self {
+            Thrown::Java(t) => {
+                let mut link = Some(&**t);
+                while let Some(l) = link {
+                    if l.stand_in {
+                        return true;
+                    }
+                    link = l.cause.as_deref();
+                }
+                false
+            }
+            Thrown::Rust(_) | Thrown::Internal(_) => true,
+        }
+    }
+
     /// The JVM handle of a Java throwable, if any.
     pub fn handle(&self) -> Option<Handle> {
         match self {
@@ -239,12 +261,14 @@ pub fn decode_token_table(table: &Msg<'_>) -> Result<Vec<JavaThrowable>, WireErr
     let handle = table.handles(4)?;
     let super_off = table.i32s(5)?;
     let supers = table.strs(6)?;
+    let stand_in = table.bools(7)?;
     let n = class.len();
     if message.len() != n
         || text.len() != n
         || cause.len() != n
         || handle.len() != n
         || super_off.len() != n + 1
+        || stand_in.len() != n
     {
         return Err(WireError("token table columns differ in length".into()));
     }
@@ -279,6 +303,7 @@ pub fn decode_token_table(table: &Msg<'_>) -> Result<Vec<JavaThrowable>, WireErr
                 .map(|k| supers.jstr(k).unwrap_or_default())
                 .collect(),
             handle: handle.get(i),
+            stand_in: stand_in.get(i),
             cause: cause_row,
         });
     }

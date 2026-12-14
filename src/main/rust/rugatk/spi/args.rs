@@ -14,6 +14,7 @@
 //! | 2 | INSTANTIATE | STR [class] | HANDLE [tool]; BOOL [picard program, @BetaFeature, @ExperimentalFeature, @CommandLineProgramProperties present] |
 //! | 3 | PARSE | handle = tool; STR argv | see [`ParsedArgs`]; tag = 1 when `parseArguments` returned true |
 //! | 4 | USAGE | handle = tool | STR [`tool.getUsage()`] |
+//! | 5 | SCAN | STR packages | STR simple name, STR class, BOOL Picard program: stock `Main`'s command scan (Barclay `ClassFinder`), in its map order |
 //!
 //! PARSE runs `tool.getCommandLineParser().parseArguments(System.err, argv)` and then
 //! `getCommandLine()`, exactly as `CommandLineProgram.parseArgs` does. Its response:
@@ -26,6 +27,10 @@
 //! | 20..21 | tag attributes | STR key, STR value |
 //! | 22..23 | plugin descriptors | STR class, I32 resolved-instance offsets (rows + 1) |
 //! | 24..25 | resolved plugins | STR class, HANDLE instance |
+//! | 26 | definitions | BOOL active: still registered after the parse (Barclay drops the arguments of plugins that are not enabled; their fields keep their values) |
+//!
+//! The definitions are every argument the parser registered before parsing: the tool's,
+//! its argument collections', its plugin descriptors' and every discovered plugin's.
 
 use crate::java::lang::JStr::JStr;
 use crate::rugatk::boundary::session::Session;
@@ -45,6 +50,7 @@ pub mod op {
     pub const INSTANTIATE: u32 = 2;
     pub const PARSE: u32 = 3;
     pub const USAGE: u32 = 4;
+    pub const SCAN: u32 = 5;
 }
 
 /// Value tags of the PARSE response (frozen).
@@ -61,6 +67,15 @@ pub mod value_tag {
     pub const STR: i8 = 9;
     pub const ENUM: i8 = 10;
     pub const OBJECT: i8 = 11;
+}
+
+/// One command found by the stock command scan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScannedProgram {
+    pub simple_name: JStr,
+    pub class: JStr,
+    /// A Picard `CommandLineProgram` (stock wraps it in `PicardCommandLineProgramExecutor`).
+    pub picard: bool,
 }
 
 /// The stock tool object Barclay parses into.
@@ -117,6 +132,9 @@ pub struct ArgDef {
     pub is_collection: bool,
     /// Whether the command line set it (Barclay `getHasBeenSet`).
     pub has_been_set: bool,
+    /// Still registered after the parse: false for the arguments of a plugin that is not
+    /// enabled, which Barclay drops when it parses.
+    pub active: bool,
     /// Index into [`ParsedArgs::descriptors`] of the plugin descriptor that controls it.
     pub descriptor: Option<usize>,
     /// The field holds null (for a collection: the collection itself is null).
@@ -230,6 +248,9 @@ pub trait ArgumentService {
     fn parse(&mut self, tool: Handle, argv: &[JStr]) -> JResult<ParsedArgs>;
     /// `tool.getUsage()`.
     fn usage(&mut self, tool: Handle) -> JResult<JStr>;
+    /// The command scan of stock `Main.extractCommandLineProgram` over `packages`; a name
+    /// collision or a missing `@CommandLineProgramProperties` throws as in stock.
+    fn scan(&mut self, packages: &[&str]) -> JResult<Vec<ScannedProgram>>;
 }
 
 fn str_column(values: &[JStr]) -> StrColumn {
@@ -268,8 +289,13 @@ pub fn decode_parse(msg: &Msg<'_>) -> Result<ParsedArgs, WireError> {
     let doff = msg.i32s(23)?;
     let rclass = msg.strs(24)?;
     let rhandle = msg.handles(25)?;
+    let active = msg.bools(26)?;
     let n = long.len();
-    if voff.len() != n + 1 || aoff.len() != tag.len() + 1 || doff.len() != dclass.len() + 1 {
+    if voff.len() != n + 1
+        || aoff.len() != tag.len() + 1
+        || doff.len() != dclass.len() + 1
+        || active.len() != n
+    {
         return Err(WireError("PARSE response offsets have the wrong length".into()));
     }
     let range = |off: &crate::rugatk::boundary::wire::Fixed<'_, i32>, i: usize, max: usize| {
@@ -323,6 +349,7 @@ pub fn decode_parse(msg: &Msg<'_>) -> Result<ParsedArgs, WireError> {
             generic_type: generic.jstr(i).unwrap_or_default(),
             is_collection: coll.get(i),
             has_been_set: set.get(i),
+            active: active.get(i),
             descriptor: usize::try_from(d).ok(),
             value_null: null.get(i),
             values: range(&voff, i, tag.len())?
@@ -382,5 +409,24 @@ impl ArgumentService for Session {
     fn usage(&mut self, tool: Handle) -> JResult<JStr> {
         let msg = self.call(1, op::USAGE, i64::from(tool.0), |_| {})?;
         Ok(msg.strs(0)?.jstr(0).unwrap_or_default())
+    }
+
+    fn scan(&mut self, packages: &[&str]) -> JResult<Vec<ScannedProgram>> {
+        let mut c = StrColumn::new();
+        for p in packages {
+            c.push_str(p);
+        }
+        let msg = self.call(1, op::SCAN, 0, |w| w.strs(&c))?;
+        let (names, classes, picard) = (msg.strs(0)?, msg.strs(1)?, msg.bools(2)?);
+        if classes.len() != names.len() || picard.len() != names.len() {
+            return Err(WireError("SCAN columns differ in length".into()).into());
+        }
+        Ok((0..names.len())
+            .map(|i| ScannedProgram {
+                simple_name: names.jstr(i).unwrap_or_default(),
+                class: classes.jstr(i).unwrap_or_default(),
+                picard: picard.get(i),
+            })
+            .collect())
     }
 }

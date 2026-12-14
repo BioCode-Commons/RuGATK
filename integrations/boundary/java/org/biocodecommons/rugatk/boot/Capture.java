@@ -106,11 +106,13 @@ public final class Capture {
         savedErr = System.err;
         captureOut = new PrintStream(new Sink(1), true, charset("sun.stdout.encoding"));
         captureErr = new PrintStream(new Sink(2), true, charset("sun.stderr.encoding"));
+        // HTSJDK's Log and log4j bind to System.err when they initialise: touch both while the
+        // real streams are still installed, so neither keeps a capture stream after end().
+        savedHtsjdk = htsjdk.samtools.util.Log.getGlobalPrintStream();
+        swapConsoleAppenders();
+        htsjdk.samtools.util.Log.setGlobalPrintStream(captureErr);
         System.setOut(captureOut);
         System.setErr(captureErr);
-        savedHtsjdk = htsjdk.samtools.util.Log.getGlobalPrintStream();
-        htsjdk.samtools.util.Log.setGlobalPrintStream(captureErr);
-        swapConsoleAppenders();
     }
 
     private static void swapConsoleAppenders() {

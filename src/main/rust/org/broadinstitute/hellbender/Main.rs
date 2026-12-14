@@ -226,6 +226,9 @@ fn setupConfigAndExtractProgram(s: &mut Session, args: &[JStr]) -> JResult<Optio
 
 /// `extractCommandLineProgram(...)` for a registered command.
 fn extractCommandLineProgram(s: &mut Session, args: &[JStr]) -> JResult<Option<Program>> {
+    // Get the set of classes that are our command line programs. The scan loads every
+    // command class, as stock does, before the arguments are looked at.
+    let simpleNameToClass = s.scan(&getPackageList())?;
     let first = args.first().map(JStr::to_string_lossy);
     match first.as_deref() {
         None | Some("-h") | Some("--help") => {
@@ -240,8 +243,24 @@ fn extractCommandLineProgram(s: &mut Session, args: &[JStr]) -> JResult<Option<P
         return Ok(None);
     }
     let name = first.unwrap_or_default();
+    let Some(scanned) = simpleNameToClass.iter().find(|p| p.simple_name == name.as_str()) else {
+        return Err(Thrown::unsupported(format!(
+            "{name} is not a command (gatk runs unknown commands stock)"
+        )));
+    };
+    if scanned.picard {
+        return Err(Thrown::unsupported(format!(
+            "{name} is a Picard program (gatk runs Picard programs stock)"
+        )));
+    }
     let tool = registry::find(&name)
         .ok_or_else(|| Thrown::unsupported(format!("{name} has no native implementation")))?;
+    if scanned.class != tool.class {
+        return Err(Thrown::bug(format!(
+            "{name} is {} in the pinned jar but registered as {}",
+            scanned.class, tool.class
+        )));
+    }
     let instance = match s.instantiate(tool.class) {
         Ok(i) => i,
         Err(e)
@@ -264,11 +283,6 @@ fn extractCommandLineProgram(s: &mut Session, args: &[JStr]) -> JResult<Option<P
         }
         Err(e) => return Err(e),
     };
-    if instance.picard {
-        return Err(Thrown::unsupported(format!(
-            "{name} is a Picard program (gatk runs Picard programs stock)"
-        )));
-    }
     Ok(Some(Program {
         clp: Clp::new(
             tool.class,
@@ -278,6 +292,11 @@ fn extractCommandLineProgram(s: &mut Session, args: &[JStr]) -> JResult<Option<P
         ),
         port: (tool.main)(),
     }))
+}
+
+/// `getPackageList()`.
+fn getPackageList() -> Vec<&'static str> {
+    vec!["org.broadinstitute.hellbender", "picard"]
 }
 
 /// `runCommandLineProgram(CommandLineProgram program, String[] rawArgs)`.

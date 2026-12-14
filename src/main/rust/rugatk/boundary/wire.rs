@@ -445,7 +445,8 @@ impl<'a> Msg<'a> {
         let bytes = &bytes[..total];
         let n = u32_at(bytes, 8) as usize;
         let tag = u32_at(bytes, 12);
-        let mut sections = Vec::with_capacity(n);
+        // The count is untrusted: never reserve more sections than the bytes can hold.
+        let mut sections = Vec::with_capacity(n.min((total - HEADER_LEN) / SECTION_HEADER_LEN));
         let mut at = HEADER_LEN;
         for i in 0..n {
             if at + SECTION_HEADER_LEN > total {

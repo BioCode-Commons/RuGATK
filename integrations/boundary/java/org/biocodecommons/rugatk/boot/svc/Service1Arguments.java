@@ -3,11 +3,15 @@ package org.biocodecommons.rugatk.boot.svc;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.broadinstitute.barclay.argparser.ArgumentDefinition;
 import org.broadinstitute.barclay.argparser.BetaFeature;
+import org.broadinstitute.barclay.argparser.ClassFinder;
 import org.broadinstitute.barclay.argparser.CommandLineArgumentParser;
 import org.broadinstitute.barclay.argparser.CommandLineParser;
 import org.broadinstitute.barclay.argparser.CommandLinePluginDescriptor;
@@ -15,7 +19,10 @@ import org.broadinstitute.barclay.argparser.CommandLineProgramProperties;
 import org.broadinstitute.barclay.argparser.ExperimentalFeature;
 import org.broadinstitute.barclay.argparser.NamedArgumentDefinition;
 import org.broadinstitute.barclay.argparser.TaggedArgument;
+import org.broadinstitute.hellbender.cmdline.CommandLineArgumentValidator;
 import org.broadinstitute.hellbender.cmdline.CommandLineProgram;
+import org.broadinstitute.hellbender.cmdline.PicardCommandLineProgramExecutor;
+import org.broadinstitute.hellbender.utils.ClassUtils;
 import org.broadinstitute.hellbender.utils.config.ConfigFactory;
 import org.biocodecommons.rugatk.boot.Effects;
 import org.biocodecommons.rugatk.boot.Handles;
@@ -46,9 +53,65 @@ public final class Service1Arguments implements Service {
                 out.strs(new String[] {usage}, 1);
                 return;
             }
+            case 5:
+                scan(req.strs(0), out);
+                return;
             default:
                 throw new Msg.Malformed("arguments op " + op);
         }
+    }
+
+    /**
+     * The command scan of stock {@code Main.extractCommandLineProgram}, statement for
+     * statement: it loads every command class of the packages, which fixes JVM-internal
+     * state (class loading order, and with it the order of reflected members) as stock does.
+     * Writes the simple-name map in its iteration order: STR simple name, STR class, BOOL
+     * Picard program.
+     */
+    private static void scan(final String[] packageList, final Out out) {
+        final ClassFinder classFinder = new ClassFinder();
+        for (final String pkg : packageList) {
+            classFinder.find(pkg, picard.cmdline.CommandLineProgram.class);
+            classFinder.find(pkg, CommandLineProgram.class);
+        }
+        String missingAnnotationClasses = "";
+        final Set<Class<?>> toCheck = classFinder.getClasses();
+        final Map<String, Class<?>> simpleNameToClass = new LinkedHashMap<>();
+        for (final Class<?> clazz : toCheck) {
+            if (clazz.equals(PicardCommandLineProgramExecutor.class) ||
+                    clazz.equals(CommandLineArgumentValidator.class)) {
+                continue;
+            }
+            if (ClassUtils.canMakeInstances(clazz)) {
+                final CommandLineProgramProperties property = clazz.getAnnotation(CommandLineProgramProperties.class);
+                if (null == property) {
+                    if (missingAnnotationClasses.isEmpty()) {
+                        missingAnnotationClasses += clazz.getSimpleName();
+                    } else {
+                        missingAnnotationClasses += ", " + clazz.getSimpleName();
+                    }
+                } else {
+                    if (simpleNameToClass.containsKey(clazz.getSimpleName())) {
+                        throw new RuntimeException("Simple class name collision: " + clazz.getName());
+                    }
+                    simpleNameToClass.put(clazz.getSimpleName(), clazz);
+                }
+            }
+        }
+        if (!missingAnnotationClasses.isEmpty()) {
+            throw new RuntimeException("The following classes are missing the required CommandLineProgramProperties annotation: " + missingAnnotationClasses);
+        }
+        final Out.Strs names = new Out.Strs();
+        final Out.Strs classes = new Out.Strs();
+        final Out.Bools picardPrograms = new Out.Bools();
+        for (final Map.Entry<String, Class<?>> e : simpleNameToClass.entrySet()) {
+            names.add(e.getKey());
+            classes.add(e.getValue().getName());
+            picardPrograms.add(picard.cmdline.CommandLineProgram.class.isAssignableFrom(e.getValue()));
+        }
+        out.strs(names);
+        out.strs(classes);
+        out.bools(picardPrograms);
     }
 
     @Override
@@ -84,6 +147,12 @@ public final class Service1Arguments implements Service {
     private static void parse(final CommandLineProgram tool, final String[] argv, final Out out) throws ReflectiveOperationException {
         // CommandLineProgram.parseArgs, without customCommandLineValidation (ported in Rust).
         final CommandLineParser parser = tool.getCommandLineParser();
+        // Barclay drops the arguments of plugins that are not enabled from its list when it
+        // parses; keep them all (their fields still exist) and report which stayed active.
+        final List<ArgumentDefinition> registered = new ArrayList<>();
+        if (parser instanceof CommandLineArgumentParser) {
+            registered.addAll(((CommandLineArgumentParser) parser).getNamedArgumentDefinitions());
+        }
         final boolean ok = parser.parseArguments(System.err, argv);
         final String commandLine = parser.getCommandLine();
         final Field commandLineField = CommandLineProgram.class.getDeclaredField("commandLine");
@@ -93,13 +162,16 @@ public final class Service1Arguments implements Service {
         out.strs(new String[] {commandLine}, 1);
 
         final List<ArgumentDefinition> defs = new ArrayList<>();
+        final Set<ArgumentDefinition> active = Collections.newSetFromMap(new IdentityHashMap<>());
         final Map<CommandLinePluginDescriptor<?>, Integer> descriptorIndex = new IdentityHashMap<>();
         final List<CommandLinePluginDescriptor<?>> descriptors = new ArrayList<>();
         if (parser instanceof CommandLineArgumentParser) {
             final CommandLineArgumentParser p = (CommandLineArgumentParser) parser;
-            defs.addAll(p.getNamedArgumentDefinitions());
+            defs.addAll(registered);
+            active.addAll(p.getNamedArgumentDefinitions());
             if (p.getPositionalArgumentDefinition() != null) {
                 defs.add(p.getPositionalArgumentDefinition());
+                active.add(p.getPositionalArgumentDefinition());
             }
             final Field f = CommandLineArgumentParser.class.getDeclaredField("pluginDescriptors");
             f.setAccessible(true);
@@ -132,6 +204,7 @@ public final class Service1Arguments implements Service {
         final Out.Ints attributeOffsets = new Out.Ints();
         final Out.Strs keys = new Out.Strs();
         final Out.Strs values = new Out.Strs();
+        final Out.Bools activeColumn = new Out.Bools();
         valueOffsets.add(0);
         attributeOffsets.add(0);
 
@@ -152,6 +225,7 @@ public final class Service1Arguments implements Service {
                 set.add(def.getOriginalCommandLineValues() != null && !def.getOriginalCommandLineValues().isEmpty());
                 controlling.add(-1);
             }
+            activeColumn.add(active.contains(def));
             fields.add(field.getName());
             declaring.add(field.getDeclaringClass().getName());
             containers.add(containerHandles.computeIfAbsent(container, Handles::put));
@@ -211,6 +285,7 @@ public final class Service1Arguments implements Service {
         out.i32s(resolvedOffsets);
         out.strs(resolvedClasses);
         out.handles(resolvedHandles);
+        out.bools(activeColumn);
     }
 
     private static void value(final Object v, final Out.Bytes tags, final Out.Longs payloads, final Out.Strs texts,

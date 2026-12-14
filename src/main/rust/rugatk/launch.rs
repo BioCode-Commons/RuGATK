@@ -23,11 +23,10 @@ use crate::rugatk::boundary::replay::RecordingChannel;
 use crate::rugatk::boundary::session::{Session, SessionStats, batch_size_from_env};
 use crate::rugatk::boundary::throwable::{InternalKind, Thrown};
 use crate::rugatk::registry;
-use crate::rugatk::spi::runtime::{Query, RuntimeService, Stream, query};
+use crate::rugatk::spi::runtime::{Query, RuntimeService, Stream, query, refuse_rust_frames};
 use std::fmt::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
-use std::sync::Mutex;
 use std::time::Instant;
 
 /// Exit status of a RuGATK internal error: a boundary bug or a Rust panic.
@@ -51,31 +50,62 @@ pub struct Outcome {
     pub batch_size: Option<usize>,
 }
 
-static PANIC: Mutex<Option<String>> = Mutex::new(None);
+thread_local! {
+    /// Whether this thread is inside [`run`]: its panics are reported by `run` alone.
+    static IN_RUN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The message of the last panic inside [`run`] on this thread.
+    static PANIC: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
 
+/// Installs (once) a panic hook that keeps the message of a panic inside [`run`] for the
+/// internal-error line instead of printing it; panics elsewhere (other threads, tests)
+/// go to the previous hook.
 fn install_panic_hook() {
-    std::panic::set_hook(Box::new(|info| {
-        let message = if let Some(s) = info.payload().downcast_ref::<&str>() {
-            (*s).to_owned()
-        } else if let Some(s) = info.payload().downcast_ref::<String>() {
-            s.clone()
-        } else {
-            "a panic without a message".to_owned()
-        };
-        let at = info
-            .location()
-            .map(|l| format!(" at {}:{}", l.file(), l.line()))
-            .unwrap_or_default();
-        if let Ok(mut p) = PANIC.lock() {
-            *p = Some(format!("{message}{at}"));
-        }
-    }));
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if !IN_RUN.with(std::cell::Cell::get) {
+                previous(info);
+                return;
+            }
+            let message = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                (*s).to_owned()
+            } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "a panic without a message".to_owned()
+            };
+            let at = info
+                .location()
+                .map(|l| format!(" at {}:{}", l.file(), l.line()))
+                .unwrap_or_default();
+            PANIC.with(|p| *p.borrow_mut() = Some(format!("{message}{at}")));
+        }));
+    });
+}
+
+/// Marks the current thread as inside [`run`] until dropped.
+struct InRun;
+
+impl InRun {
+    fn enter() -> InRun {
+        IN_RUN.with(|f| f.set(true));
+        InRun
+    }
+}
+
+impl Drop for InRun {
+    fn drop(&mut self) {
+        IN_RUN.with(|f| f.set(false));
+    }
 }
 
 /// Runs the command over `chan`; returns Boot's next step: 0 return, 1..=255 exit status,
 /// or [`RETHROW`] | handle.
 pub fn run(chan: Box<dyn Channel>) -> i64 {
     install_panic_hook();
+    let _in_run = InRun::enter();
     let started = Instant::now();
     let batch = batch_size_from_env();
     let chan: Box<dyn Channel> = match std::env::var_os("RUGATK_RECORD") {
@@ -109,7 +139,8 @@ pub fn run(chan: Box<dyn Channel>) -> i64 {
         Ok(Ok(MainExit::Escape(t))) => {
             outcome.exit_kind = "escape";
             outcome.exit_status = 1;
-            match s.materialize(&t) {
+            // The JVM prints the escaping throwable's stack trace.
+            match refuse_rust_frames(&t).and_then(|()| s.materialize(&t)) {
                 Ok(h) => RETHROW | i64::from(h.0 as u32),
                 Err(e) => internal(&mut s, &mut outcome, &e),
             }
@@ -118,9 +149,7 @@ pub fn run(chan: Box<dyn Channel>) -> i64 {
         Err(_) => {
             s.discard_effects();
             let message = PANIC
-                .lock()
-                .ok()
-                .and_then(|mut p| p.take())
+                .with(|p| p.borrow_mut().take())
                 .unwrap_or_else(|| "a panic".to_owned());
             internal(&mut s, &mut outcome, &Thrown::bug(format!("panic: {message}")))
         }
@@ -162,6 +191,8 @@ fn run_command(
     outcome.registered = true;
     outcome.verified = tool.verified;
     outcome.tool_class = Some(tool.class);
+    // The java launcher loads stock Main (without initialising it) before main runs.
+    s.load_main_class(Main::CLASS_NAME)?;
     Main::clinit(s)?;
     let exit = Main::mainEntry(s, &hello.argv)?;
     s.flush()?;

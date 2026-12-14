@@ -457,6 +457,11 @@ public final class Service0Runtime implements Service {
                 }
                 return;
             }
+            case 15:
+                // What the java launcher does with a main class before calling main: load it
+                // (not initialise it) and look up main(String[]), which links it.
+                Class.forName(c.s(), false, ClassLoader.getSystemClassLoader()).getMethod("main", String[].class);
+                return;
             default:
                 throw new Msg.Malformed("runtime effect " + code);
         }

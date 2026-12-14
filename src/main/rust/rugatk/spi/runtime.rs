@@ -90,6 +90,12 @@ pub mod effect {
     pub const SET_LOG_LEVELS: EffectKind = k(13);
     /// a call vector (see [`super::Invocation`]); results are discarded.
     pub const INVOKE: EffectKind = k(14);
+    /// class name → `Class.forName(name, false, systemLoader).getMethod("main", String[].class)`:
+    /// what the java launcher does with the main class before `main` runs. Loading and
+    /// linking stock `Main` loads the classes its verification needs, which fixes JVM-internal
+    /// state that stock output depends on (for example the order of reflected methods that
+    /// `ConfigFactory.logConfigFields` prints).
+    pub const LOAD_MAIN_CLASS: EffectKind = k(15);
 }
 
 /// Query kinds (frozen).
@@ -452,6 +458,17 @@ fn write_chain(w: &mut EffectWriter<'_>, thrown: &Thrown) {
     }
 }
 
+/// Strict mode: a stack trace that would show frames stock never prints is unsupported.
+pub fn refuse_rust_frames(thrown: &Thrown) -> JResult<()> {
+    if thrown.has_rust_frames() {
+        return Err(Thrown::unsupported(format!(
+            "printing the stack trace of {}, thrown by ported code (its Java frames would not be stock's)",
+            thrown.class_name()
+        )));
+    }
+    Ok(())
+}
+
 /// The same exception as a Java token on the materialised object, keeping its Rust-side
 /// class, superclasses, message and cause chain.
 pub fn java_backed(t: &Thrown, handle: Handle) -> Thrown {
@@ -464,6 +481,7 @@ pub fn java_backed(t: &Thrown, handle: Handle) -> Thrown {
                 to_string: t.to_java_string(),
                 supers: r.class.supers.iter().map(|s| JStr::from(*s)).collect(),
                 handle,
+                stand_in: true,
                 cause: r.cause.as_ref().map(|c| Box::new(link(c, Handle::NULL))),
             },
             Thrown::Internal(_) => JavaThrowable {
@@ -472,6 +490,7 @@ pub fn java_backed(t: &Thrown, handle: Handle) -> Thrown {
                 to_string: t.to_java_string(),
                 supers: Vec::new(),
                 handle,
+                stand_in: true,
                 cause: None,
             },
         }
@@ -539,6 +558,8 @@ pub trait RuntimeService {
     fn set_property(&mut self, key: &str, value: Option<&JStr>) -> JResult<()>;
     fn set_default_locale(&mut self, language: &str, country: &str, variant: &str) -> JResult<()>;
     fn init_class(&mut self, class: &str) -> JResult<()>;
+    /// [`effect::LOAD_MAIN_CLASS`].
+    fn load_main_class(&mut self, class: &str) -> JResult<()>;
     fn set_log_levels(&mut self, levels: &LogLevels) -> JResult<()>;
     /// Starts capturing third-party output (System.out/err, htsjdk Log, log4j console).
     fn capture_begin(&mut self) -> JResult<()>;
@@ -730,6 +751,7 @@ impl RuntimeService for Session {
     }
 
     fn log_thrown(&mut self, logger: &str, level: Level, text: impl Into<Text>, thrown: &Thrown) -> JResult<()> {
+        refuse_rust_frames(thrown)?;
         let id = self.logger_id(logger)?;
         let text = text.into();
         self.emit(effect::LOG, |w| {
@@ -739,6 +761,7 @@ impl RuntimeService for Session {
     }
 
     fn log_object_thrown(&mut self, logger: &str, level: Level, thrown: &Thrown) -> JResult<()> {
+        refuse_rust_frames(thrown)?;
         let id = self.logger_id(logger)?;
         self.emit(effect::LOG, |w| {
             w.int(id).int(level as i32).int(2);
@@ -763,6 +786,7 @@ impl RuntimeService for Session {
     }
 
     fn print_stack_trace(&mut self, stream: Stream, thrown: &Thrown) -> JResult<()> {
+        refuse_rust_frames(thrown)?;
         self.emit(effect::PRINT_STACK_TRACE, |w| {
             w.int(stream.id());
             write_chain(w, thrown);
@@ -795,6 +819,12 @@ impl RuntimeService for Session {
 
     fn init_class(&mut self, class: &str) -> JResult<()> {
         self.emit(effect::INIT_CLASS, |w| {
+            w.rust_str(class);
+        })
+    }
+
+    fn load_main_class(&mut self, class: &str) -> JResult<()> {
+        self.emit(effect::LOAD_MAIN_CLASS, |w| {
             w.rust_str(class);
         })
     }

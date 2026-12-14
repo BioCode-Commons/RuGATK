@@ -11,7 +11,10 @@ import java.text.DecimalFormat;
 import java.time.format.DateTimeFormatter;
 import java.time.temporal.TemporalAccessor;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.Objects;
+import java.util.Set;
 
 /** Typed operands, reflective calls, Java-rendered text and exception chains. */
 public final class Values {
@@ -294,6 +297,20 @@ public final class Values {
      * {@link RustThrowable}.
      */
     public static Throwable standIn(final String className, final String message, final String text, final Throwable cause) {
+        final Throwable t = makeStandIn(className, message, text, cause);
+        STAND_INS.add(t);
+        return t;
+    }
+
+    /** Objects made by {@link #standIn}: their Java stack frames are not stock's. */
+    private static final Set<Throwable> STAND_INS = Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
+
+    /** Whether the throwable was made for an exception thrown by ported Rust code. */
+    public static boolean isStandIn(final Throwable t) {
+        return t instanceof RustThrowable || STAND_INS.contains(t);
+    }
+
+    private static Throwable makeStandIn(final String className, final String message, final String text, final Throwable cause) {
         try {
             final Class<?> k = Class.forName(className, false, LOADER);
             if (Throwable.class.isAssignableFrom(k)) {

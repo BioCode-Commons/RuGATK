@@ -7,7 +7,8 @@ import java.util.Set;
 /**
  * An exception token table: one row per throwable, each root followed by its cause chain.
  * Columns: class, getMessage(), toString(), cause row (-1 for none), retained handle,
- * superclass offsets and superclass names (nearest first, ending with java.lang.Throwable).
+ * superclass offsets and superclass names (nearest first, ending with java.lang.Throwable),
+ * and whether the object is a stand-in for an exception thrown by ported Rust code.
  * Every throwable of a chain is retained, so Rust can raise or print any link.
  */
 public final class Tokens {
@@ -18,6 +19,7 @@ public final class Tokens {
     private final Out.Ints handles = new Out.Ints();
     private final Out.Ints superOffsets = new Out.Ints();
     private final Out.Strs supers = new Out.Strs();
+    private final Out.Bools standIns = new Out.Bools();
 
     public Tokens() {
         superOffsets.add(0);
@@ -34,6 +36,7 @@ public final class Tokens {
             messages.add(cur.getMessage());
             texts.add(cur.toString());
             handles.add(Handles.put(cur));
+            standIns.add(Values.isStandIn(cur));
             for (Class<?> c = cur.getClass().getSuperclass(); c != null; c = c.getSuperclass()) {
                 supers.add(c.getName());
                 if (c == Throwable.class) {
@@ -52,7 +55,7 @@ public final class Tokens {
         return causes.n;
     }
 
-    /** Writes the seven columns. */
+    /** Writes the eight columns. */
     public void write(final Out o) {
         o.strs(classes);
         o.strs(messages);
@@ -61,6 +64,7 @@ public final class Tokens {
         o.handles(handles);
         o.i32s(superOffsets);
         o.strs(supers);
+        o.bools(standIns);
     }
 
     /** The table as a nested message. */

@@ -377,7 +377,7 @@ def runGATK(sparkRunner, suppliedSparkSubmitCommand, dryrun, gatkArgs, sparkArgs
     root = os.path.abspath(os.environ.get("RUGATK_ANNOTATIONS_DIR", os.path.join(script, "target", "annotations")))
     local_command = gatkArgs[0] if sparkRunner in (None, "LOCAL") and gatkArgs else None
     # FilterMutectCalls needs the original class layout to preserve the written sensitivity.
-    use_release = local_command == "FilterMutectCalls" and backend != "stock"
+    use_release = local_command == "FilterMutectCalls" and backend not in ("stock", "upstream")
     if use_release:
         release = os.path.join(root, "gatk-package-4.7.0.0-local.jar")
         if GATK_LOCAL_JAR_ENV_VARIABLE not in os.environ and os.path.isfile(release):
@@ -595,7 +595,7 @@ def convertSparkSubmitToDataprocArgs(sparkConfArgs, sparkArgs):
 
 
 if __name__ == "__main__":
-    # Unset or stock runs the official release command; other backends are explicit opt-ins.
+    # Unset, stock or upstream runs the official release command; other backends are explicit opt-ins.
     backend = os.environ.get("RUGATK_BACKEND", "stock")
     if backend not in ("stock", "rust", "upstream", "annotations", "bqsr"):
         sys.exit("RUGATK_BACKEND must be stock, rust, upstream, annotations, or bqsr")

@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = ["crates/boundary-jni", "legacy"]
+# Clean-room JDK crates awaiting integration into rugatk-core (see docs/HANDOFF.md).
+exclude = ["staging"]
 # A plain `cargo build` skips the frozen legacy crate; `--workspace` or `-p gatk-rs` builds it.
 default-members = [".", "crates/boundary-jni"]
 

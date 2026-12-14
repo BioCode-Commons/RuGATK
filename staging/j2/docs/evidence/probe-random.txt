@@ -1,0 +1,6 @@
+nextInt(origin,bound) pow2: trials 3999 matches {javadoc-stream-rule=132, mask-or-modulo-rejection=3999} literal-rejection 3999/3999
+nextInt(origin,bound) other-positive: trials 3938 matches {javadoc-stream-rule=3938, mask-or-modulo-rejection=3938}
+nextInt(origin,bound) overflowing: trials 4000 matches {javadoc-stream-rule=4000, mask-or-modulo-rejection=4000} literal-rejection 4000/4000
+ints(n,origin,bound) pow2: trials 3996 matches {javadoc-stream-rule=120, mask-or-modulo-rejection=3996} literal-rejection 3996/3996
+ints(n,origin,bound) other-positive: trials 3929 matches {javadoc-stream-rule=3929, mask-or-modulo-rejection=3929}
+ints(n,origin,bound) overflowing: trials 4000 matches {javadoc-stream-rule=4000, mask-or-modulo-rejection=4000} literal-rejection 4000/4000

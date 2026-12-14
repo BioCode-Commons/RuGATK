@@ -1,0 +1,28 @@
+[package]
+name = "j2"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0"
+description = "Staging crate for RuGATK J2: clean-room JDK collection order, Random and shuffle"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+
+[profile.release]
+debug = 1
+
+[[test]]
+name = "hashmap_diff"
+path = "tests/hashmap_diff.rs"
+harness = false
+
+[[test]]
+name = "random_diff"
+path = "tests/random_diff.rs"
+harness = false
+
+# Standalone until integrated into rugatk-core.
+[workspace]

@@ -1,0 +1,18 @@
+# E12b load factors whose threshold saturates (stop once cap >= 2^22)
+ctor(0,1.0E10) 1:1 9:2 17:4 33:8 65:16 129:64 130:128 131:256 132:512 133:1024 134:2048 135:4096 136:8192 137:16384 138:32768 139:65536 140:131072 
+ctor(16,1.0E10) 1:16 129:64 130:128 131:256 132:512 133:1024 134:2048 135:4096 136:8192 137:16384 138:32768 139:65536 140:131072 
+ctor(0,3.0E9) 1:1 9:2 17:4 33:8 65:16 129:64 130:128 131:256 132:512 133:1024 134:2048 135:4096 136:8192 137:16384 138:32768 139:65536 140:131072 
+ctor(16,3.0E9) 1:16 129:64 130:128 131:256 132:512 133:1024 134:2048 135:4096 136:8192 137:16384 138:32768 139:65536 140:131072 
+ctor(0,1.4E8) 1:1 9:2 17:4 33:8 65:16 129:64 130:128 131:256 132:512 133:1024 134:2048 135:4096 136:8192 137:16384 138:32768 139:65536 140:131072 
+ctor(16,1.4E8) 1:16 129:64 130:128 131:256 132:512 133:1024 134:2048 135:4096 136:8192 137:16384 138:32768 139:65536 140:131072 
+# E14 clone of an empty map with a non-default load factor, then puts
+clone of empty HashMap(16,0.25) then puts: 1:16 13:32 25:64 
+clone of empty HashMap(16,2.0) then puts: 1:16 13:32 25:64 
+# E16 putAll into an allocated map when the source size exceeds the threshold several times over
+HashMap(2,0.1) with 3 keys (cap 16, thr 1).putAll(3 keys, 3 overlapping): cap 64 size 3
+HashMap(2,0.1) with 3 keys (cap 16, thr 1).putAll(4 keys, 3 overlapping): cap 64 size 4
+HashMap(2,0.1) with 3 keys (cap 16, thr 1).putAll(6 keys, 3 overlapping): cap 128 size 6
+HashMap(2,0.1) with 3 keys (cap 16, thr 1).putAll(8 keys, 3 overlapping): cap 128 size 8
+HashMap(2,0.1) with 3 keys (cap 16, thr 1).putAll(12 keys, 3 overlapping): cap 256 size 12
+# E15 Set.of / Map.of iteration order (immutable collections) in this JVM run
+Set.of(a..h) = [d, e, f, g, h, a, b, c]

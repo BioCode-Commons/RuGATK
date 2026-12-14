@@ -35,6 +35,7 @@ pub(crate) trait VariantWalker {
     fn secondaryDictionary(&self) -> Option<jni::objects::GlobalRef> {
         None
     }
+    fn bestAvailableDictionary(&mut self,_env:&mut jni::JNIEnv,_for_intervals:bool)->crate::reference_types::HtsResult<Option<jni::objects::GlobalRef>> { Ok(None) }
     fn needsTraversalDictionary(&self) -> bool {
         false
     }
@@ -444,6 +445,7 @@ pub(crate) mod arguments {
         pub reference: Option<String>,
         pub intervals: IntervalArgumentCollection,
         pub disable_validation: bool,
+        pub path_tags: std::collections::BTreeMap<&'static str,Vec<Option<String>>>,
         output_set: bool,
         input_set: bool,
     }
@@ -469,7 +471,7 @@ pub(crate) mod arguments {
                 let exception = env.exception_occurred()?;
                 env.exception_clear()?;
                 if env.is_instance_of(&exception, "java/lang/NumberFormatException")? {
-                    return Err(Failure(1, format!("Argument {name} has a bad value: {value}. Failure constructing 'Integer' from the string '{value}'.")));
+                    return Err(crate::command_line_program::ArgumentExceptionSite::InvalidNumber.error(Failure(1, format!("Argument {name} has a bad value: {value}. Failure constructing 'Integer' from the string '{value}'."))));
                 }
                 env.throw(exception)?;
                 Err(error.into())
@@ -626,6 +628,7 @@ pub(crate) mod arguments {
             }
         }
         *include_conditional = false;
+        result.path_tags = tags;
         result.output_set = output_set;
         result.input_set = input_set;
         Ok(Some(result))

@@ -279,3 +279,82 @@ pub(crate) fn getGenomicsDBPath(path: &str) -> Option<&str> {
         None
     }
 }
+
+#[cfg(feature = "htsjdk-jni")]
+/// IOUtils.removeExtension(Path, List<String>) retains the first suffix match.
+#[allow(non_snake_case)]
+pub(crate) fn removeExtension<'j>(
+    env: &mut jni::JNIEnv<'j>,
+    path: &jni::objects::JObject,
+    extensions: &jni::objects::JObject,
+) -> crate::reference_types::HtsResult<jni::objects::JObject<'j>> {
+    crate::utils::nonNull(path)?;
+    crate::utils::nonNull(extensions)?;
+    let pathString = env
+        .call_method(path, "toString", "()Ljava/lang/String;", &[])?
+        .l()?;
+    let count = env.call_method(extensions, "size", "()I", &[])?.i()?;
+    for i in 0..count {
+        let ext = env
+            .call_method(extensions, "get", "(I)Ljava/lang/Object;", &[i.into()])?
+            .l()?;
+        if env
+            .call_method(
+                &pathString,
+                "endsWith",
+                "(Ljava/lang/String;)Z",
+                &[(&ext).into()],
+            )?
+            .z()?
+        {
+            let length = env.call_method(&pathString, "length", "()I", &[])?.i()?;
+            let suffix = env.call_method(&ext, "length", "()I", &[])?.i()?;
+            let prefix = env
+                .call_method(
+                    &pathString,
+                    "substring",
+                    "(II)Ljava/lang/String;",
+                    &[0.into(), (length - suffix).into()],
+                )?
+                .l()?;
+            let empty =
+                env.new_object_array(0, "java/lang/String", jni::objects::JObject::null())?;
+            return Ok(env
+                .call_static_method(
+                    "java/nio/file/Paths",
+                    "get",
+                    "(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;",
+                    &[(&prefix).into(), (&empty).into()],
+                )?
+                .l()?);
+        }
+    }
+    Ok(env.new_local_ref(path)?)
+}
+
+/// The single-file use of IOUtils.canReadFile(File...).
+#[cfg(feature = "htsjdk-jni")]
+#[allow(non_snake_case)]
+pub(crate) fn canReadFile(
+    env: &mut jni::JNIEnv,
+    file: &jni::objects::JObject,
+) -> crate::reference_types::HtsResult<()> {
+    use crate::{java_stack_trace::Site, reference_types::{text, Failure}};
+    let site = |line| Site::new("org.broadinstitute.hellbender.utils.io.IOUtils", "canReadFile", "IOUtils.java", line);
+    if file.is_null() {
+        return Err(Failure(3, "java.lang.IllegalArgumentException: Unexpected null file reference.".into())
+            .at_runtime(&[Site::new("org.broadinstitute.hellbender.utils.Utils","nonNull","Utils.java",643), site(884)]));
+    }
+    for (method, message, line) in [
+        ("exists", "The input file does not exist.", 886),
+        ("isFile", "The input file is not a regular file", 888),
+        ("canRead", "The input file cannot be read.  Check the permissions.", 890),
+    ] {
+        if !env.call_method(file, method, "()Z", &[])?.z()? {
+            let name = text(env, file, "getAbsolutePath")?;
+            return Err(Failure(2, format!("Couldn't read file {name}. Error was: {message}"))
+                .with_java_trace("org.broadinstitute.hellbender.exceptions.UserException$CouldNotReadInputFile", &[site(line)]));
+        }
+    }
+    Ok(())
+}

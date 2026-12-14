@@ -191,7 +191,7 @@ pub(crate) fn createIndex<'j>(
     out: Option<&JObject>,
 ) -> HtsResult<JObject<'j>> {
     let name = text(env, path, "toString")?;
-    if matches!(codec, GatkCodec::Bci) {
+    if matches!(codec, GatkCodec::Bci(_)) {
         let input = positional_stream(env, path)?;
         return crate::bci_codec::makeIndexableSourceFromStream(&input);
     }
@@ -289,4 +289,32 @@ pub(crate) fn createIndex<'j>(
             &[lines.position.into()],
         )?
         .l()?)
+}
+
+// FeatureDataSource can request the header of a GATK-owned ASCII codec without
+// traversing its records. Return the runtime header type for Java's checked cast.
+pub(crate) fn readHeaderClass(
+    env: &mut JNIEnv,
+    path: &JObject,
+    raw: &str,
+    codec: GatkCodec,
+    compressed: bool,
+) -> HtsResult<Option<&'static str>> {
+    use GatkCodec::*;
+    let class=match &codec{
+        RefSeq|Baf|SiteDepth|SplitRead|PairedEnd|Pileup=>None,
+        Gtf(_)|Table|Xsv(_)=>Some("java.util.ArrayList"),
+        ReadDepth=>Some("org.broadinstitute.hellbender.tools.sv.SVFeaturesHeader"),
+        Count=>Some("org.broadinstitute.hellbender.tools.copynumber.formats.metadata.SimpleSampleLocatableMetadata"),
+        Annotated(_)=>Some("org.broadinstitute.hellbender.tools.copynumber.utils.annotatedinterval.AnnotatedIntervalHeader"),
+        Bci(className)=>{crate::block_compressed_interval_stream::readFeatureHeader(env,raw,className)?;return Ok(Some("org.broadinstitute.hellbender.tools.sv.SVFeaturesHeader"));}
+    };
+    let mut source = Lines::open(env, path, compressed)?;
+    let result = Decoder::open(env, &mut source, codec);
+    let close = env
+        .call_method(&source.source, "close", "()V", &[])
+        .map_err(Failure::from);
+    result?;
+    close?;
+    Ok(class)
 }

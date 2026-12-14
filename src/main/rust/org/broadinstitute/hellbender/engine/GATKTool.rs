@@ -58,29 +58,7 @@ impl<'j> GATKTool<'j> {
                 ));
             }
             if options.sequence_dictionary_validation_arguments.performSequenceDictionaryValidation() {
-                if let Some(master) = master.as_ref() {
-                    validateDictionaryObjects(
-                        env,
-                        "master sequence dictionary",
-                        master,
-                        "reads",
-                        &reads,
-                        cram,
-                    )?;
-                    if let Some(reference) = ref_dict {
-                        validateDictionaryObjects(
-                            env,
-                            "master sequence dictionary",
-                            master,
-                            "reference",
-                            reference,
-                            cram,
-                        )?;
-                    }
-                }
-                if let Some(reference) = ref_dict {
-                    Self::validateSequenceDictionaries(env, reference, &reads, cram)?;
-                }
+                Self::validateInputDictionaries(env,master.as_ref(),ref_dict,Some(&reads),cram)?;
             }
             Ok(())
         })()
@@ -94,20 +72,21 @@ impl<'j> GATKTool<'j> {
     pub(crate) fn onStartupWithOptionalReads(
         env: &mut JNIEnv<'j>,
         options: &Options,
-        required_reference: &impl crate::reference_input_argument_collection::ReferenceInputArgumentCollection,
+        reference_arguments: &impl crate::reference_input_argument_collection::ReferenceInputArgumentCollection,
     ) -> Result<Option<Self>> {
         if !options.inputs.is_empty() {
             return Self::onStartup(env, options).map(Some);
         }
         let master = Self::loadMasterSequenceDictionary(env, options)?;
-        let (_, reference) = Self::initializeReference(env, required_reference)?
-            .ok_or_else(|| Failure(3, "Missing required reference".into()))?;
+        let source = Self::initializeReference(env, reference_arguments)?;
+        let reference = source.as_ref().map(|(_,dict)|dict);
         if options.intervals.intervalsSpecified() {
-            options.intervals.getTraversalParameters(env, master.as_ref().unwrap_or(&reference))?;
+            let best = master.as_ref().or(reference).ok_or_else(|| Failure(2,"We require a sequence dictionary from a reference, a source of reads, or a source of variants to process intervals.  Since reference and reads files generally contain sequence dictionaries, this error most commonly occurs for VariantWalkers that do not require a reference or reads.  You can fix the problem by passing a reference file with a sequence dictionary via the -R argument or you can run the tool UpdateVCFSequenceDictionary on your vcf.".into()))?;
+            options.intervals.getTraversalParameters(env, best)?;
         }
         if options.sequence_dictionary_validation_arguments.performSequenceDictionaryValidation() {
-            if let Some(master) = master.as_ref() {
-                validateDictionaryObjects(env, "master sequence dictionary", master, "reference", &reference, false)?;
+            if let (Some(master),Some(reference)) = (master.as_ref(),reference) {
+                validateDictionaryObjects(env, "master sequence dictionary", master, "reference", reference, false)?;
             }
         }
         Ok(None)
@@ -132,9 +111,6 @@ impl<'j> GATKTool<'j> {
         arguments: &impl crate::reference_input_argument_collection::ReferenceInputArgumentCollection,
     ) -> crate::reference_types::HtsResult<Option<(JObject<'j>, JObject<'j>)>> {
         use crate::java_stack_trace::{CallerScope, Site};
-        use crate::reference_types::{dictionary, Failure};
-        use jni::objects::JValue;
-        const REFERENCE_FACTORY: &str = "htsjdk/samtools/reference/ReferenceSequenceFileFactory";
         let reference_path = |env: &mut JNIEnv<'j>| {
             arguments.getReferencePath(env).map_err(|error| {
                 let mut frames = vec![Site::new(
@@ -151,26 +127,13 @@ impl<'j> GATKTool<'j> {
             return Ok(None);
         }
         let path = reference_path(env)?.expect("optional reference is present");
-        if let Some(message) = cached_reference::checkFastaPath(env, &path)? {
-            return Err(Failure(2, message));
-        }
-        let reader = env
-            .call_static_method(
-                REFERENCE_FACTORY,
-                "getReferenceSequenceFile",
-                "(Ljava/nio/file/Path;ZZ)Lhtsjdk/samtools/reference/ReferenceSequenceFile;",
-                &[(&path).into(), JValue::Bool(1), JValue::Bool(1)],
-            )?
-            .l()?;
-        if !env.call_method(&reader, "isIndexed", "()Z", &[])?.z()? {
-            return Err(Failure(3, "Could not open an indexed reference".into()));
-        }
-        let dictionary = dictionary(env, &reader)?;
-        env.call_method(reader, "close", "()V", &[])?;
+        let reader = cached_reference::CachingIndexedFastaSequenceFile::new(env, &path)?;
+        let dictionary = reader.getSequenceDictionary(env)?;
+        reader.close(env)?;
         Ok(Some((path, dictionary)))
     }
 
-    fn loadMasterSequenceDictionary(
+    pub(crate) fn loadMasterSequenceDictionary(
         env: &mut JNIEnv<'j>,
         options: &Options,
     ) -> Result<Option<JObject<'j>>> {
@@ -180,7 +143,7 @@ impl<'j> GATKTool<'j> {
             .map(|p| reference_utils::loadFastaDictionary(env, p))
             .transpose()
     }
-    fn initializeReads(
+    pub(crate) fn initializeReads(
         env: &mut JNIEnv<'j>,
         options: &Options,
         reference: Option<&JObject>,
@@ -314,6 +277,26 @@ impl<'j> GATKTool<'j> {
             )?;
         }
         Ok(factory)
+    }
+    pub(crate) fn validateInputDictionaries(
+        env: &mut JNIEnv,
+        master: Option<&JObject>,
+        reference: Option<&JObject>,
+        reads: Option<&JObject>,
+        cram: bool,
+    ) -> Result<()> {
+        if let Some(master) = master {
+            if let Some(reads) = reads {
+                validateDictionaryObjects(env, "master sequence dictionary", master, "reads", reads, cram)?;
+            }
+            if let Some(reference) = reference {
+                validateDictionaryObjects(env, "master sequence dictionary", master, "reference", reference, cram)?;
+            }
+        }
+        if let (Some(reference), Some(reads)) = (reference, reads) {
+            Self::validateSequenceDictionaries(env, reference, reads, cram)?;
+        }
+        Ok(())
     }
     fn validateSequenceDictionaries(
         env: &mut JNIEnv,
@@ -738,7 +721,7 @@ pub(crate) mod cli {
             }
             opt.read_filters.validatePluginArgumentValues(env, fields)?;
             *enabled = Some(opt.read_filters.allowed());
-            if !read_tool.is_some_and(ReadTool::counts) && opt.output.is_none() {
+            if !read_tool.is_some_and(ReadTool::counts) && fields.iter().any(|a| a.name == "output" && matches!(a.cardinality, Cardinality::Required)) && opt.output.is_none() {
                 return Err(Failure(
                     1,
                     "Argument output was missing: Argument 'output' is required".into(),
@@ -838,7 +821,7 @@ pub(crate) mod cli {
         };
         let options = match options {
             Ok(o) => o,
-            Err(Failure(1, message)) => {
+            Err(crate::reference_types::DetailedFailure(1, message, _)) => {
                 eprintln!(
                     "{}",
                     usage(env, tool, &config, enabled.as_deref(), &fields)?
@@ -1044,11 +1027,11 @@ pub(crate) mod cli {
             }
             Ok(())
         })();
-        if let Err(Failure(1, _)) = &result {
+        if let Err(crate::reference_types::DetailedFailure(1, _, _)) = &result {
             eprintln!("{}", usage(env, tool, &config, enabled.as_deref(), &fields)?);
         }
         result.map_err(|e| {
-            let Failure(status, message) = pending(env, e);
+            let crate::reference_types::DetailedFailure(status, message, _) = pending(env, e);
             if status == 1 || status == 2 {
                 Failure(
                     status,
@@ -1073,7 +1056,7 @@ pub(crate) mod cli {
             match execute_in_jvm(tool, raw, env) {
                 Ok(()) => Ok(ExitCode::SUCCESS),
                 Err(e) => {
-                    let Failure(status, message) = pending(env, e);
+                    let crate::reference_types::DetailedFailure(status, message, _) = pending(env, e);
                     crate::command_line_program::printErrorLine(env, &message)?;
                     Ok(ExitCode::from(status))
                 }
@@ -1081,7 +1064,7 @@ pub(crate) mod cli {
         });
         match result {
             Ok(code) => code,
-            Err(Failure(status, message)) => {
+            Err(crate::reference_types::DetailedFailure(status, message, _)) => {
                 eprintln!("{message}");
                 ExitCode::from(status)
             }
@@ -1169,4 +1152,136 @@ pub(crate) mod cli {
         crate::command_line_program::useJdkDeflater,
         crate::command_line_program::useJdkInflater,
     ];
+}
+
+
+// Original GATK callers around a variant walker's startup or traversal error.
+pub(crate) fn variantWalkerCallers(startup: bool) -> Vec<crate::java_stack_trace::Site> {
+    use crate::java_stack_trace::Site;
+    const PROGRAM: &str = "org.broadinstitute.hellbender.cmdline.CommandLineProgram";
+    const MAIN: &str = "org.broadinstitute.hellbender.Main";
+    let mut sites = Vec::new();
+    if startup {
+        sites.push(Site::new("org.broadinstitute.hellbender.engine.VariantWalker", "onStartup", "VariantWalker.java", 45));
+    } else {
+        sites.push(Site::new("org.broadinstitute.hellbender.engine.GATKTool", "doWork", "GATKTool.java", 1124));
+    }
+    sites.extend([
+        Site::new(PROGRAM, "runTool", "CommandLineProgram.java", if startup {148} else {150}),
+        Site::new(PROGRAM, "instanceMainPostParseArgs", "CommandLineProgram.java", 203),
+        Site::new(PROGRAM, "instanceMain", "CommandLineProgram.java", 222),
+        Site::new(MAIN, "runCommandLineProgram", "Main.java", 166),
+        Site::new(MAIN, "mainEntry", "Main.java", 209),
+        Site::new(MAIN, "main", "Main.java", 306),
+    ]);
+    sites
+}
+
+pub(crate) fn missingOutputFilteringIntervals() -> crate::reference_types::Failure {
+    use crate::java_stack_trace::Site;
+    let mut sites = vec![Site::new("org.broadinstitute.hellbender.engine.GATKTool", "onStartup", "GATKTool.java", 753)];
+    sites.extend(variantWalkerCallers(true));
+    crate::reference_types::Failure(1, "Argument -L or -XL was missing: Intervals are required if --variant-output-filtering was specified or if the tool uses interval filtering.".into())
+        .with_java_trace("org.broadinstitute.barclay.argparser.CommandLineException$MissingArgument", &sites)
+}
+
+pub(crate) fn nullVCFWriterPath(site: crate::java_stack_trace::Site) -> crate::reference_types::Failure {
+    use crate::java_stack_trace::Site;
+    const UTILS: &str = "org.broadinstitute.hellbender.utils.Utils";
+    const GATK: &str = "org.broadinstitute.hellbender.engine.GATKTool";
+    let mut error = crate::utils::nonNull(&JObject::null()).unwrap_err();
+    for frame in [
+        Site::new(UTILS, "nonNull", "Utils.java", 643),
+        Site::new(UTILS, "nonNull", "Utils.java", 631),
+        Site::new(GATK, "createVCFWriter", "GATKTool.java", 914),
+        Site::new(GATK, "createVCFWriter", "GATKTool.java", 902),
+        site,
+    ].into_iter().chain(variantWalkerCallers(false)) {
+        error = frame.native(error);
+    }
+    error
+}
+
+pub(crate) fn createVCFWriter(
+    env: &mut JNIEnv,
+    owner: &str,
+    outPath: &JObject,
+    sequenceDictionary: &JObject,
+    settings: &WriterArguments,
+    intervals: &crate::interval_argument_collection::IntervalArgumentCollection,
+    mode: crate::interval_filtering_vcf_writer::Mode,
+) -> Result<Box<dyn crate::sharding_vcf_writer::VariantContextWriter>> {
+    crate::utils::nonNull(outPath)?;
+    let mut options = Vec::new();
+    if settings.lenientVCFProcessing {
+        options.push("ALLOW_MISSING_FIELDS_IN_HEADER");
+    }
+    if settings.createOutputVariantIndex {
+        if sequenceDictionary.is_null() {
+            crate::logging_utils::log(env, owner, "warn", "A variant index will not be created - a sequence dictionary is required to create an output index")?;
+        } else {
+            options.push("INDEX_ON_THE_FLY");
+        }
+    }
+    if settings.outputSitesOnlyVCFs {
+        options.push("DO_NOT_WRITE_GENOTYPES");
+    }
+    let unfilteredWriter: Box<dyn crate::sharding_vcf_writer::VariantContextWriter> =
+        if settings.maxVariantsPerShard > 0 {
+            let sharded = crate::sharding_vcf_writer::ShardingVCFWriter::new(
+                env,
+                outPath,
+                settings.maxVariantsPerShard,
+                sequenceDictionary,
+                settings.createOutputVariantMD5,
+                options,
+            )?;
+            Box::new(sharded)
+        } else {
+            let writer = crate::gatk_variant_context_utils::createVCFWriter(
+                env,
+                outPath,
+                sequenceDictionary,
+                settings.createOutputVariantMD5,
+                &options,
+            )?;
+            Box::new(env.new_global_ref(writer)?)
+        };
+    if mode == crate::interval_filtering_vcf_writer::Mode::Anywhere {
+        Ok(unfilteredWriter)
+    } else {
+        let locs = &intervals.getTraversalParameters(env, sequenceDictionary)?.0;
+        Ok(Box::new(
+            crate::interval_filtering_vcf_writer::IntervalFilteringVcfWriter::new(
+                env,
+                unfilteredWriter,
+                sequenceDictionary,
+                locs,
+                mode,
+            )?,
+        ))
+    }
+}
+
+pub(crate) fn getDefaultToolVCFHeaderLines<'j>(
+    env: &mut JNIEnv<'j>,
+    includeCommandLine: bool,
+    tool: &str,
+    command: &str,
+) -> Result<JObject<'j>> {
+    if !includeCommandLine {
+        return Ok(env.new_object("java/util/HashSet", "()V", &[])?);
+    }
+    let date = env
+        .call_static_method(
+            "java/time/ZonedDateTime",
+            "now",
+            "()Ljava/time/ZonedDateTime;",
+            &[],
+        )?
+        .l()?;
+    let date = crate::utils::getDateTimeForDisplay(env, &date)?;
+    crate::gatk_variant_context_utils::getDefaultVCFHeaderLines(
+        env, "GATK", tool, "4.7.0.0", &date, command,
+    )
 }

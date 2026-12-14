@@ -42,3 +42,75 @@ pub(crate) fn validateDictionaries(
     };
     Err(Failure(2, format!("Input files {name1} and {name2} have incompatible contigs: {reason}.\n  {name1} contigs = [{}]\n  {name2} contigs = [{}]", names(dict1), names(dict2))))
 }
+
+#[allow(non_camel_case_types, clippy::upper_case_acronyms)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(crate) enum SequenceDictionaryCompatibility {
+    IDENTICAL,
+    COMMON_SUBSET,
+    SUPERSET,
+    NO_COMMON_CONTIGS,
+    UNEQUAL_COMMON_CONTIGS,
+    NON_CANONICAL_HUMAN_ORDER,
+    OUT_OF_ORDER,
+    DIFFERENT_INDICES,
+}
+
+fn nonCanonicalHumanContigOrder(dictionary: &[(String, i32)]) -> bool {
+    let mut one = None;
+    let mut two = None;
+    let mut ten = None;
+    for (i, (name, length)) in dictionary.iter().enumerate() {
+        match (name.as_str(), *length) {
+            ("1" | "chr1", 247249719 | 249250621) => one = Some(i),
+            ("2" | "chr2", 242951149 | 243199373) => two = Some(i),
+            ("10" | "chr10", 135374737 | 135534747) => ten = Some(i),
+            _ => (),
+        }
+    }
+    matches!((one,two,ten),(Some(a),Some(b),Some(c)) if !(a<b && b<c))
+}
+
+pub(crate) fn compareDictionaries(
+    first: &[(String, i32)],
+    second: &[(String, i32)],
+    checkContigOrdering: bool,
+) -> SequenceDictionaryCompatibility {
+    use SequenceDictionaryCompatibility::*;
+    if checkContigOrdering
+        && (nonCanonicalHumanContigOrder(first) || nonCanonicalHumanContigOrder(second))
+    {
+        return NON_CANONICAL_HUMAN_ORDER;
+    }
+    let other: HashMap<_, _> = second
+        .iter()
+        .enumerate()
+        .map(|(i, (k, n))| (k, (i, *n)))
+        .collect();
+    let common: Vec<_> = first
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (k, n))| other.get(k).map(|&(j, m)| (i, j, *n, m)))
+        .collect();
+    if common.is_empty() {
+        return NO_COMMON_CONTIGS;
+    }
+    if common
+        .iter()
+        .any(|&(_, _, a, b)| a != b && a != 0 && b != 0)
+    {
+        return UNEQUAL_COMMON_CONTIGS;
+    }
+    let ordered = common.windows(2).all(|pair| pair[0].1 < pair[1].1);
+    if checkContigOrdering && !ordered {
+        OUT_OF_ORDER
+    } else if ordered && common.len() == first.len() && common.len() == second.len() {
+        IDENTICAL
+    } else if checkContigOrdering && common.iter().any(|(i, j, _, _)| i != j) {
+        DIFFERENT_INDICES
+    } else if common.len() == second.len() {
+        SUPERSET
+    } else {
+        COMMON_SUBSET
+    }
+}

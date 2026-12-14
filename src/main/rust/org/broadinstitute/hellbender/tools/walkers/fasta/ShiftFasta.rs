@@ -522,49 +522,18 @@ fn instanceMain(env: &mut JNIEnv, raw: Vec<String>, embedded: bool) -> HtsResult
         Err(e) => Err(e),
     };
     let opts = match opts {
-        Err(e @ Failure(1, _)) => {
+        Err(e @ crate::reference_types::DetailedFailure(1, _, _)) => {
             eprintln!("{}", usage(env, enabled.as_deref())?);
             return Err(e);
         }
         other => other?,
     };
-    let level = opts.engine.verbosity.as_deref().unwrap_or("");
-    let retries = opts.engine.retries.unwrap_or(config.gcsMaxRetries());
-    let start = program::now(env)?;
-    crate::logging_utils::setLoggingLevel(env, level)?;
-    program::instanceMainPostParseArgs(
-        env,
-        OWNER,
-        opts.engine.tmp_dir.as_deref(),
-        opts.engine.use_jdk_deflater.unwrap_or(false),
-        opts.engine.use_jdk_inflater.unwrap_or(false),
-    )?;
-    crate::bucket_utils::setGlobalNIODefaultOptions(env, retries, opts.engine.payer.as_deref())?;
-    if !opts.engine.quiet {
-        if let Err(e) = program::printStartupMessage(
-            env,
-            OWNER,
-            &start,
-            retries,
-            opts.engine.payer.as_deref(),
-            level,
-            &config,
-        ) {
-            if exception_if(env, "java/lang/Exception")?.is_none() {
-                return Err(e);
-            }
-        }
-    }
+    program::runConfiguredTool(env, OWNER, &config, &opts.engine, |env| {
     let edge = "!".repeat(60);
     let warning=format!("\n\n\x1b[1m\x1b[31m   {edge}\n\n   Warning: {TOOL} is a BETA tool and is not yet ready for use in production\n\n   {edge}\x1b[0m\n\n");
     crate::logging_utils::log(env, OWNER, "warn", &warning)?;
-    let result = execute(env, &opts).map_err(|e| program::commandLineException(env, e));
-    let done = if opts.engine.quiet {
-        Ok(())
-    } else {
-        program::printCompletion(env, OWNER, &start)
-    };
-    result.and(done)
+        execute(env, &opts)
+    })
 }
 
 pub fn run_os(args: &[std::ffi::OsString]) -> ExitCode {

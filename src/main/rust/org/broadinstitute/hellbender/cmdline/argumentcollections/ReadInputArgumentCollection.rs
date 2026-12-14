@@ -46,65 +46,17 @@ pub(crate) fn elements<'j>(env: &mut JNIEnv<'j>, list: &JObject) -> HtsResult<Ve
         })
         .collect()
 }
-fn method_type<'j>(
-    env: &mut JNIEnv<'j>,
-    loader: &JObject,
-    descriptor: &str,
-) -> HtsResult<JObject<'j>> {
-    let descriptor = env.new_string(descriptor)?;
-    Ok(env
-        .call_static_method(
-            "java/lang/invoke/MethodType",
-            "fromMethodDescriptorString",
-            "(Ljava/lang/String;Ljava/lang/ClassLoader;)Ljava/lang/invoke/MethodType;",
-            &[(&descriptor).into(), loader.into()],
-        )?
-        .l()?)
-}
 fn path_mapper<'j>(env: &mut JNIEnv<'j>) -> HtsResult<JObject<'j>> {
-    let path = env.find_class(crate::gatk_path::CLASS)?;
-    let loader = env
-        .call_method(&path, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
-        .l()?;
-    let trusted = env
-        .get_static_field(
-            "java/lang/invoke/MethodHandles$Lookup",
-            "IMPL_LOOKUP",
-            "Ljava/lang/invoke/MethodHandles$Lookup;",
-        )?
-        .l()?;
-    let lookup = env
-        .call_method(
-            &trusted,
-            "in",
-            "(Ljava/lang/Class;)Ljava/lang/invoke/MethodHandles$Lookup;",
-            &[(&path).into()],
-        )?
-        .l()?;
-    let to_path = env.new_string("toPath")?;
-    let signature = method_type(env, &loader, "()Ljava/nio/file/Path;")?;
-    let target=env.call_method(&lookup,"findVirtual","(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",&[(&path).into(),(&to_path).into(),(&signature).into()])?.l()?;
-    let name = env.new_string("apply")?;
-    let supplier = method_type(env, &loader, "()Ljava/util/function/Function;")?;
-    let erased = method_type(env, &loader, "(Ljava/lang/Object;)Ljava/lang/Object;")?;
-    let typed = method_type(
-        env,
-        &loader,
-        "(Lorg/broadinstitute/hellbender/engine/GATKPath;)Ljava/nio/file/Path;",
-    )?;
-    let site=env.call_static_method("java/lang/invoke/LambdaMetafactory","metafactory","(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",&[(&lookup).into(),(&name).into(),(&supplier).into(),(&erased).into(),(&target).into(),(&typed).into()])?.l()?;
-    let factory = env
-        .call_method(site, "getTarget", "()Ljava/lang/invoke/MethodHandle;", &[])?
-        .l()?;
-    let args = env.new_object_array(0, "java/lang/Object", JObject::null())?;
-    Ok(env
-        .call_method(
-            factory,
-            "invokeWithArguments",
-            "([Ljava/lang/Object;)Ljava/lang/Object;",
-            &[(&args).into()],
-        )?
-        .l()?)
+    crate::reference_types::MethodReference {
+        owner: crate::gatk_path::CLASS,
+        name: "toPath",
+        method: "()Ljava/nio/file/Path;",
+        sam: "apply",
+        factory: "()Ljava/util/function/Function;",
+        erased: "(Ljava/lang/Object;)Ljava/lang/Object;",
+        typed: "(Lorg/broadinstitute/hellbender/engine/GATKPath;)Ljava/nio/file/Path;",
+    }
+    .link(env, crate::gatk_path::CLASS, None)
 }
 fn paths<'j>(
     env: &mut JNIEnv<'j>,

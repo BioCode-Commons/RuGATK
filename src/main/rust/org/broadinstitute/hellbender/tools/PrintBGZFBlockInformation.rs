@@ -587,7 +587,7 @@ fn instanceMain(env: &mut JNIEnv, raw: Vec<String>, embedded: bool) -> HtsResult
         Err(e) => Err(e),
     };
     let options = match options {
-        Err(e @ Failure(1, _)) => {
+        Err(e @ crate::reference_types::DetailedFailure(1, _, _)) => {
             let help = usage(env, &config)?;
             system_line(env, "err", &help)?;
             return Err(e);

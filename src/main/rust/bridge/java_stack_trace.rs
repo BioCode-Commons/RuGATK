@@ -125,6 +125,11 @@ impl Site {
     }
 }
 
+impl Failure {
+    pub(crate) fn at_runtime(self, sites:&[Site])->Self{
+        if self.0==3 {sites.iter().fold(self,|e,site|site.native(e))} else {self}
+    }
+}
 fn add_frames(env: &mut JNIEnv, throwable: &JObject, frames: &[Site]) -> HtsResult<()> {
     let old = JObjectArray::from(
         env.call_method(

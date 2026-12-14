@@ -105,7 +105,7 @@ mod native {
     pub fn run_worker(env: &mut JNIEnv, args: &[String]) -> ExitCode {
         match execute(env, args).map_err(|e| pending(env, e)) {
             Ok(()) => ExitCode::SUCCESS,
-            Err(Failure(code, message)) => {
+            Err(crate::reference_types::DetailedFailure(code, message, _)) => {
                 if code < 3 {
                     eprintln!("A USER ERROR has occurred: {message}");
                 } else {

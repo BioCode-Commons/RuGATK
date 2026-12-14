@@ -14,3 +14,11 @@ htsjdk/tribble/gff/Gff3FeatureImpl$Gff3Graph.class
 htsjdk/tribble/gff/Gff3FeatureImpl.class
 htsjdk/tribble/gff/Gff3Writer.class
 htsjdk/tribble/gff/SequenceRegion.class
+htsjdk/variant/utils/SAMSequenceDictionaryExtractor$TYPE$1.class
+htsjdk/variant/utils/SAMSequenceDictionaryExtractor$TYPE$2.class
+htsjdk/variant/utils/SAMSequenceDictionaryExtractor$TYPE$3.class
+htsjdk/variant/utils/SAMSequenceDictionaryExtractor$TYPE$4.class
+htsjdk/variant/utils/SAMSequenceDictionaryExtractor$TYPE$5.class
+htsjdk/variant/utils/SAMSequenceDictionaryExtractor$TYPE$6.class
+htsjdk/variant/utils/SAMSequenceDictionaryExtractor$TYPE.class
+htsjdk/variant/utils/SAMSequenceDictionaryExtractor.class

@@ -146,6 +146,22 @@ impl ContextCovariate {
         strandedClippedBases: &[u8],
         negativeStrand: bool,
         recordIndelValues: bool,
+        addCovariate: impl FnMut(i32, i32, i32, i32) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.record_values_with_strand(
+            originalReadLength,
+            strandedClippedBases,
+            || Ok(negativeStrand),
+            recordIndelValues,
+            addCovariate,
+        )
+    }
+    pub fn record_values_with_strand<E>(
+        &self,
+        originalReadLength: i32,
+        strandedClippedBases: &[u8],
+        negative_strand: impl FnOnce() -> Result<bool, E>,
+        recordIndelValues: bool,
         mut addCovariate: impl FnMut(i32, i32, i32, i32) -> Result<(), E>,
     ) -> Result<(), E> {
         let mismatches = getReadContextAtEachPosition(
@@ -159,6 +175,7 @@ impl ContextCovariate {
                 addCovariate(0, 0, 0, i)?;
             }
         }
+        let negativeStrand = negative_strand()?;
         if recordIndelValues {
             let indels = getReadContextAtEachPosition(
                 strandedClippedBases,

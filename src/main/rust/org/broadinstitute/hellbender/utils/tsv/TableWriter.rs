@@ -23,11 +23,14 @@ impl<'j> TableWriter<'j> {
             "(Ljava/io/OutputStream;)V",
             &[(&stream).into()],
         )?;
+        Self::fromWriter(env, &output)
+    }
+    pub(crate) fn fromWriter(env: &mut JNIEnv<'j>, output: &JObject) -> HtsResult<Self> {
         let writer = env.new_object(
             "com/opencsv/CSVWriter",
             "(Ljava/io/Writer;CCC)V",
             &[
-                (&output).into(),
+                output.into(),
                 (b'\t' as u16).into(),
                 (b'"' as u16).into(),
                 (b'\\' as u16).into(),
@@ -54,7 +57,23 @@ impl<'j> TableWriter<'j> {
         )?;
         Ok(())
     }
-    fn writeHeaderIfApplies(&mut self, env: &mut JNIEnv, columns: &[&str]) -> HtsResult<()> {
+    pub(crate) fn writeComment(&self, env: &mut JNIEnv, comment: &str) -> HtsResult<()> {
+        self.writeNext(env, &[&format!("#{comment}")])
+    }
+    pub(crate) fn writeMetadata(&self, env: &mut JNIEnv, key: &str, value: &str) -> HtsResult<()> {
+        if self.header_written {
+            return Err(crate::reference_types::Failure(
+                3,
+                "java.lang.IllegalArgumentException: Metadata must precede the header.".into(),
+            ));
+        }
+        self.writeComment(env, &format!("<METADATA>{key}={value}"))
+    }
+    pub(crate) fn writeHeaderIfApplies(
+        &mut self,
+        env: &mut JNIEnv,
+        columns: &[&str],
+    ) -> HtsResult<()> {
         if !self.header_written {
             self.writeNext(env, columns)?;
             self.header_written = true;
@@ -71,6 +90,11 @@ impl<'j> TableWriter<'j> {
         let mut line = DataLine::new(columns);
         compose(env, &mut line)?;
         self.writeNext(env, &line.unpack()?)
+    }
+    pub(crate) fn flush(&mut self, env: &mut JNIEnv, columns: &[&str]) -> HtsResult<()> {
+        self.writeHeaderIfApplies(env, columns)?;
+        env.call_method(&self.writer, "flush", "()V", &[])?;
+        Ok(())
     }
     pub(crate) fn close(&mut self, env: &mut JNIEnv, columns: &[&str]) -> HtsResult<()> {
         self.writeHeaderIfApplies(env, columns)?;

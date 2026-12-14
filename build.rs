@@ -1,34 +1,64 @@
 #[path = "integrations/jvm-abi/class.rs"]
-mod class;
+pub mod class;
+#[path = "integrations/jvm-abi/index.rs"]
+mod index;
 #[path = "src/main/rust/org/broadinstitute/hellbender/utils/read/ReadConstants.rs"]
 mod read_constants;
 #[path = "integrations/jvm-abi/reference.rs"]
 mod reference;
-use std::{env, path::PathBuf, process::Command};
+use std::{env, path::PathBuf};
 
 fn main() {
-    const SOURCE: &str = "src/main/java/org/biocodecommons/rugatk/bridge/NativeIndexCodec.java";
-    println!("cargo:rerun-if-changed={SOURCE}");
-    println!("cargo:rerun-if-env-changed=JAVA_HOME");
     if env::var_os("CARGO_FEATURE_HTSJDK_JNI").is_none() {
         return;
     }
-    reference::write(&PathBuf::from(
-        env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"),
-    ))
-    .expect("compile reference argument JNI signatures");
-    let compiler = env::var_os("JAVA_HOME")
-        .map(|home| {
-            PathBuf::from(home)
-                .join("bin")
-                .join(format!("javac{}", env::consts::EXE_SUFFIX))
-        })
-        .unwrap_or_else(|| PathBuf::from("javac"));
-    let status = Command::new(compiler)
-        .args(["-proc:none", "--release", "17", "-d"])
-        .arg(env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"))
-        .arg(SOURCE)
-        .status()
-        .expect("A JDK 17 compiler is required to build the HTSJDK callback");
-    assert!(status.success(), "could not compile the HTSJDK callback");
+    let output = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
+    reference::write(&output).expect("emit reference argument JNI signatures");
+    index::write(&output).expect("emit index codec JNI signatures");
+    let mut consumer = class::Class::new(
+        "org/biocodecommons/rugatk/bridge/NativeOrderedGenotypeConsumer",
+        "java/lang/Object",
+        &["java/util/function/Consumer"],
+    );
+    consumer.constructor(0x0001, "()V", "()V", 0, None);
+    consumer.native(0x0001, "accept", "(Ljava/lang/Object;)V");
+    // A failing checkcast gets its actual module and class loader information from the VM.
+    let genotype = consumer
+        .class("htsjdk/variant/variantcontext/Genotype")
+        .to_be_bytes();
+    consumer.bytecode(
+        0x0009,
+        "cast",
+        "(Ljava/lang/Object;)V",
+        (1, 1),
+        vec![0x2a, 0xc0, genotype[0], genotype[1], 0x57, 0xb1],
+        &[],
+    );
+    // Query the VM's extended-null-message behavior on the exceptional path.
+    let object = consumer.class("java/lang/Object");
+    let get_class = consumer
+        .reference(object, "getClass", "()Ljava/lang/Class;")
+        .to_be_bytes();
+    consumer.bytecode(
+        0x0009,
+        "nullReference",
+        "()V",
+        (1, 0),
+        vec![0x01, 0xb6, get_class[0], get_class[1], 0x57, 0xb1],
+        &[],
+    );
+    consumer
+        .write(&output, "NativeOrderedGenotypeConsumer")
+        .expect("emit the JNI consumer declaration");
+    let mut comparator = class::Class::new(
+        "org/biocodecommons/rugatk/bridge/PileupSummaryFileComparator",
+        "java/lang/Object",
+        &["java/util/Comparator", "java/util/function/Predicate"],
+    );
+    comparator.constructor(0x0001, "()V", "()V", 0, None);
+    comparator.native(0x0001, "compare", "(Ljava/lang/Object;Ljava/lang/Object;)I");
+    comparator.native(0x0001, "test", "(Ljava/lang/Object;)Z");
+    comparator
+        .write(&output, "PileupSummaryFileComparator")
+        .expect("emit JNI comparator signature");
 }

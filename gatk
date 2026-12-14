@@ -350,6 +350,46 @@ def cacheJarOnGCS(jar, dryRun):
 
 
 def runGATK(sparkRunner, suppliedSparkSubmitCommand, dryrun, gatkArgs, sparkArgs, javaOptions, debugPort, debugSuspend, native=None):
+    if os.environ.get("RUGATK_BACKEND") == "bqsr":
+        if sparkRunner not in (None, "LOCAL"):
+            raise GATKLaunchException("The bqsr backend requires the local GATK runtime")
+        if not gatkArgs or (not gatkArgs[0].startswith("-") and gatkArgs[0] not in ("BaseRecalibrator", "ApplyBQSR")):
+            raise GATKLaunchException("The bqsr backend runs local BaseRecalibrator and ApplyBQSR")
+        root = os.environ.get("RUGATK_BQSR_DIR")
+        if not root:
+            raise GATKLaunchException("Set RUGATK_BQSR_DIR to the built BQSR integration")
+        root = os.path.abspath(root)
+        suffix = ".dylib" if sys.platform == "darwin" else ".so"
+        library = os.path.join(root, "librugatk_bqsr_jni" + suffix)
+        overlay = os.path.join(root, "gatk-rust-bqsr.jar")
+        release = os.path.join(root, "gatk-release.jar")
+        if not all(os.path.isfile(path) for path in (library, overlay, release)):
+            raise GATKLaunchException("Incomplete BQSR integration in " + root)
+        if os.path.islink(release):
+            raise GATKLaunchException("Reinstall the BQSR integration to replace its release symlink with a verified copy")
+        sys.stderr.write("Using installed GATK jar " + release)
+        command = ["java"] + PACKAGED_LOCAL_JAR_OPTIONS + localJavaOptions(javaOptions, debugPort, debugSuspend)
+        command += ["-Dgatk.rs.bqsr.library=" + library, "-jar", overlay]
+        runCommand(command + gatkArgs + sparkArgs, dryrun)
+        return
+    if os.environ.get("RUGATK_BACKEND") == "annotations":
+        if sparkRunner not in (None, "LOCAL"):
+            raise GATKLaunchException("The annotations backend requires the local GATK runtime")
+        root = os.path.abspath(os.environ.get("RUGATK_ANNOTATIONS_DIR",
+                                              os.path.join(script, "target", "annotations")))
+        libraries = {"linux": "libgatk_annotations_jni.so", "darwin": "libgatk_annotations_jni.dylib",
+                     "win32": "gatk_annotations_jni.dll"}
+        library = os.path.join(root, libraries[sys.platform])
+        paths = [os.path.join(root, filename) for filename in
+                 ("gatk-rust-annotations.jar", "gatk-package-4.7.0.0-local.jar")]
+        for artifact in [library] + paths:
+            if not os.path.isfile(artifact):
+                raise GATKLaunchException("Missing annotation runtime component: " + artifact)
+        options = PACKAGED_LOCAL_JAR_OPTIONS + localJavaOptions(javaOptions, debugPort, debugSuspend)
+        cmd = ["java"] + options + ["-Drugatk.annotations.library=" + library,
+                                    "-jar", paths[0]]
+        runCommand(cmd + gatkArgs + sparkArgs, dryrun)
+        return
     if native is not None:
         if sparkRunner in ("SPARK", "GCS"):
             raise GATKLaunchException("The native backend does not implement distributed Spark traversal")
@@ -531,8 +571,8 @@ if __name__ == "__main__":
     # RuGATK extension. Select the native implementation explicitly so callers
     # can compare the same arguments with the pinned Java release.
     backend = os.environ.get("RUGATK_BACKEND", "upstream")
-    if backend not in ("rust", "upstream"):
-        sys.exit("RUGATK_BACKEND must be rust or upstream")
+    if backend not in ("rust", "upstream", "annotations", "bqsr"):
+        sys.exit("RUGATK_BACKEND must be rust, upstream, annotations, or bqsr")
     native = None
     if backend == "rust":
         native = os.environ.get("RUGATK_BIN", os.path.join(script, "target", "release", "gatk-rs"))

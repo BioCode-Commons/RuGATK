@@ -1,187 +1,133 @@
-//! CountBasesInReference uses the ReferenceWalker default single-locus window.
+//! ReferenceWalker traversal uses a single cached reference and visits the supplied intervals in order.
 use crate::{
-    base_utils::convertIUPACtoN,
+    cached_reference::CachingIndexedFastaSequenceFile,
+    command_line_program as program,
+    gatk_tool::{cli::Options, GATKTool},
     genome_loc::GenomeLoc,
     genome_loc_sorted_set::createSetFromSequenceDictionary,
-    interval_argument_collection::IntervalArgumentCollection,
-    reference_file_source::with_reference,
-    reference_types::{dictionary, text, Failure, HtsResult},
+    progress_meter::ProgressMeter,
+    reference_input_argument_collection::ReferenceInputArgumentCollection,
+    reference_types::{dictionary, pending, text, Failure, HtsResult},
+    sequence_dictionary_validation_argument_collection::SequenceDictionaryValidationArgumentCollection,
 };
-use jni::{
-    objects::{JByteArray, JObject},
-    JNIEnv,
-};
+use jni::{objects::JObject, JNIEnv};
 
-/// CachingIndexedFastaSequenceFile.getSubsequenceAt(String,long,long), for successive single-locus requests.
-pub(crate) struct Cache {
-    contig: i32,
-    start: i64,
-    stop: i64,
-    bases: Vec<u8>,
+#[allow(non_snake_case)]
+pub(crate) trait ReferenceWalker {
+    fn apply(&mut self, bases: &[u8]) -> HtsResult<()>;
+    fn onTraversalSuccess(&self, env: &mut JNIEnv) -> HtsResult<()>;
 }
 
-impl Cache {
-    pub(crate) fn new() -> Self {
-        Self {
-            contig: -1,
-            start: 0,
-            stop: -1,
-            bases: Vec::new(),
-        }
-    }
-
-    // CachingIndexedFastaSequenceFile.getSubsequenceAt, returning the requested slice.
-    pub(crate) fn subsequence(
-        &mut self,
-        env: &mut JNIEnv,
-        reference: &JObject,
-        dict: &JObject,
-        name: &str,
-        start: i32,
-        stop: i32,
-    ) -> HtsResult<Vec<u8>> {
-        let contig = env.new_string(name)?;
-        if i64::from(stop) - i64::from(start) + 1 > 1_000_000 {
-            let sequence = env
-                .call_method(
-                    reference,
-                    "getSubsequenceAt",
-                    "(Ljava/lang/String;JJ)Lhtsjdk/samtools/reference/ReferenceSequence;",
-                    &[
-                        (&contig).into(),
-                        i64::from(start).into(),
-                        i64::from(stop).into(),
-                    ],
-                )?
-                .l()?;
-            let arr = JByteArray::from(env.call_method(sequence, "getBases", "()[B", &[])?.l()?);
-            let mut bases = env.convert_byte_array(arr)?;
-            bases.make_ascii_uppercase();
-            convertIUPACtoN(&mut bases, true, start < 1).map_err(|e| Failure(2, e))?;
-            return Ok(bases);
-        }
-        let record = env
-            .call_method(
-                dict,
-                "getSequence",
-                "(Ljava/lang/String;)Lhtsjdk/samtools/SAMSequenceRecord;",
-                &[(&contig).into()],
-            )?
-            .l()?;
-        if record.is_null() {
-            let names = crate::reference_types::get_sequences(env, dict)?
-                .into_iter()
-                .map(|r| r.0)
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Err(Failure(
-                2,
-                format!("Contig {name} not present in the sequence dictionary [{names}]\n"),
-            ));
-        }
-        let index = env
-            .call_method(&record, "getSequenceIndex", "()I", &[])?
-            .i()?;
-        let length = env
-            .call_method(&record, "getSequenceLength", "()I", &[])?
-            .i()?;
-        if stop > length {
-            return Err(Failure(3,format!("htsjdk.samtools.SAMException: Query asks for data past end of contig. Query contig {name} start:{start} stop:{stop} contigLength:{length}")));
-        }
-        if self.contig != index || i64::from(start) < self.start || i64::from(stop) > self.stop {
-            self.load(
-                env,
-                reference,
-                name,
-                i64::from(start),
-                GenomeLoc {
-                    index,
-                    length,
-                    start,
-                    stop,
-                },
-            )?;
-        }
-        let first = (i64::from(start) - self.start) as usize;
-        let last = (i64::from(stop) - self.start + 1) as usize;
-        Ok(self.bases[first..last].to_vec())
-    }
-    fn load(
-        &mut self,
-        env: &mut JNIEnv,
-        reference: &JObject,
-        name: &str,
-        locus: i64,
-        interval: GenomeLoc,
-    ) -> HtsResult<()> {
-        const CACHE_SIZE: i64 = 1_000_000;
-        const MISS_BACKUP: i64 = CACHE_SIZE / 1000;
-        self.start = (locus - MISS_BACKUP).max(0);
-        self.stop = (locus + CACHE_SIZE + MISS_BACKUP).min(i64::from(interval.length));
-        self.contig = interval.index;
-        self.bases = env.with_local_frame(8, |env| -> HtsResult<_> {
-            let name = env.new_string(name)?;
-            let sequence = env
-                .call_method(
-                    reference,
-                    "getSubsequenceAt",
-                    "(Ljava/lang/String;JJ)Lhtsjdk/samtools/reference/ReferenceSequence;",
-                    &[(&name).into(), self.start.into(), self.stop.into()],
-                )?
-                .l()?;
-            let bytes = JByteArray::from(env.call_method(sequence, "getBases", "()[B", &[])?.l()?);
-            Ok(env.convert_byte_array(bytes)?)
-        })?;
-        self.bases.make_ascii_uppercase();
-        convertIUPACtoN(&mut self.bases, true, self.start == 0).map_err(|e| Failure(2, e))?;
-        Ok(())
-    }
-}
-
-pub(crate) fn traverse(
+fn traverse(
     env: &mut JNIEnv,
-    raw: &str,
-    options: &IntervalArgumentCollection,
+    reader: &mut CachingIndexedFastaSequenceFile,
+    dict: &JObject,
+    intervals: &[GenomeLoc],
+    meter: &mut ProgressMeter,
     mut apply: impl FnMut(&[u8]) -> HtsResult<()>,
 ) -> HtsResult<()> {
-    with_reference(env, raw, |env, reader| {
-        let dict = dictionary(env, reader)?;
-        let all;
-        let intervals = if options.intervalsSpecified() {
-            &options.getTraversalParameters(env, &dict)?.0
-        } else {
-            all = createSetFromSequenceDictionary(env, &dict)?;
-            &all
-        };
-        let mut cache = Cache::new();
-        for &interval in intervals {
-            let name = env.with_local_frame(6, |env| -> HtsResult<_> {
-                let rec = env
-                    .call_method(
-                        &dict,
-                        "getSequence",
-                        "(I)Lhtsjdk/samtools/SAMSequenceRecord;",
-                        &[interval.index.into()],
-                    )?
-                    .l()?;
-                text(env, &rec, "getSequenceName")
+    for interval in intervals {
+        let name = env.with_local_frame(6, |env| -> HtsResult<_> {
+            let rec = env
+                .call_method(
+                    dict,
+                    "getSequence",
+                    "(I)Lhtsjdk/samtools/SAMSequenceRecord;",
+                    &[interval.index.into()],
+                )?
+                .l()?;
+            text(env, &rec, "getSequenceName")
+        })?;
+        let mut locus = i64::from(interval.start);
+        while locus <= i64::from(interval.stop) {
+            let bases = env.with_local_frame(32, |env| -> HtsResult<_> {
+                let contig = env.new_string(&name)?;
+                Ok(reader.sequentialBases(env, &contig, locus, i64::from(interval.stop))?)
             })?;
-            let mut locus = i64::from(interval.start);
-            while locus <= i64::from(interval.stop) {
-                if cache.contig != interval.index || locus < cache.start || locus > cache.stop {
-                    cache.load(env, reader, &name, locus, interval)?;
-                }
-                let stop = cache.stop.min(i64::from(interval.stop));
-                let start_index = (locus - cache.start) as usize;
-                let end_index = (stop - cache.start + 1) as usize;
-                let span = cache
-                    .bases
-                    .get(start_index..end_index)
-                    .ok_or_else(|| Failure(3, "Truncated HTSJDK reference cache".into()))?;
-                apply(span)?;
-                locus = stop + 1;
+            apply(&bases)?;
+            let end = locus + bases.len() as i64;
+            while locus < end {
+                let step = (ProgressMeter::DEFAULT_RECORDS_BETWEEN_TIME_CHECKS
+                    - meter.numRecordsProcessed()
+                        % ProgressMeter::DEFAULT_RECORDS_BETWEEN_TIME_CHECKS)
+                    .min(end - locus);
+                locus += step;
+                meter.update_by(env, |_| Ok(Some((name.clone(), (locus - 1) as i32))), step)?;
             }
         }
-        Ok(())
-    })
+    }
+    Ok(())
+}
+
+pub(crate) fn run(
+    env: &mut JNIEnv,
+    owner: &str,
+    options: &Options,
+    walker: &mut impl ReferenceWalker,
+) -> HtsResult<()> {
+    program::toolInfo(env, owner, "Initializing engine")?;
+    (|| -> HtsResult<()> {
+        let master = GATKTool::loadMasterSequenceDictionary(env, options)?;
+        let path = options
+            .referenceArguments
+            .getReferencePath(env)?
+            .ok_or_else(|| Failure(2, "A reference is required for this tool".into()))?;
+        crate::reference_file_source::with_cache(env, &path, |env, reader| {
+            let reference = reader.getSequenceDictionary(env)?;
+            let reads = if options.inputs.is_empty() {
+                None
+            } else {
+                Some(GATKTool::initializeReads(env, options, Some(&path))?)
+            };
+            let work = (|| -> HtsResult<()> {
+                let has_intervals = options.intervals.intervalsSpecified();
+                let best = if has_intervals {
+                    master.as_ref().unwrap_or(&reference)
+                } else {
+                    &reference
+                };
+                let all;
+                let intervals = if has_intervals {
+                    &options.intervals.getTraversalParameters(env, best)?.0
+                } else {
+                    all = createSetFromSequenceDictionary(env, &reference)?;
+                    &all
+                };
+                if options
+                    .sequence_dictionary_validation_arguments
+                    .performSequenceDictionaryValidation()
+                {
+                    let read_dict = reads
+                        .as_ref()
+                        .map(|(engine, _)| {
+                            let header = engine.getHeaderForReads(env)?;
+                            dictionary(env, &header)
+                        })
+                        .transpose()?;
+                    GATKTool::validateInputDictionaries(
+                        env,
+                        master.as_ref(),
+                        Some(&reference),
+                        read_dict.as_ref(),
+                        reads.as_ref().is_some_and(|(_, cram)| *cram),
+                    )?;
+                }
+                let mut meter = GATKTool::initializeProgressMeter(
+                    options.seconds_between_updates.unwrap_or(10.0),
+                    "bases",
+                )?;
+                program::toolInfo(env, owner, "Done initializing engine")?;
+                meter.start(env)?;
+                traverse(env, reader, best, intervals, &mut meter, |bases| {
+                    walker.apply(bases)
+                })?;
+                meter.stop(env)?;
+                walker.onTraversalSuccess(env)
+            })()
+            .map_err(|error| pending(env, error));
+            let closed = reads.map_or(Ok(()), |(source, _)| source.close(env));
+            work.and(closed)
+        })
+    })()
+    .map_err(|error| pending(env, error))
 }

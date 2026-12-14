@@ -33,3 +33,49 @@ pub(crate) fn validIndex(index: i32, length: i32) -> crate::sample_list::SampleR
     }
     Ok(index)
 }
+
+/// Utils.nonNull(Object) checks the incoming JNI reference before invoking its methods.
+#[cfg(feature = "htsjdk-jni")]
+#[allow(non_snake_case)]
+pub(crate) fn nonNull(object: &jni::objects::JObject) -> HtsResult<()> {
+    if object.is_null() {
+        Err(crate::reference_types::Failure(
+            3,
+            "java.lang.IllegalArgumentException: Null object is not allowed here.".into(),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(feature = "htsjdk-jni")]
+#[allow(non_snake_case)]
+pub(crate) fn getDateTimeForDisplay(
+    env: &mut JNIEnv,
+    time: &jni::objects::JObject,
+) -> HtsResult<String> {
+    let style = env
+        .get_static_field(
+            "java/time/format/FormatStyle",
+            "LONG",
+            "Ljava/time/format/FormatStyle;",
+        )?
+        .l()?;
+    let fmt = env
+        .call_static_method(
+            "java/time/format/DateTimeFormatter",
+            "ofLocalizedDateTime",
+            "(Ljava/time/format/FormatStyle;)Ljava/time/format/DateTimeFormatter;",
+            &[(&style).into()],
+        )?
+        .l()?;
+    let date = env
+        .call_method(
+            time,
+            "format",
+            "(Ljava/time/format/DateTimeFormatter;)Ljava/lang/String;",
+            &[(&fmt).into()],
+        )?
+        .l()?;
+    crate::reference_types::text(env, &date, "toString")
+}

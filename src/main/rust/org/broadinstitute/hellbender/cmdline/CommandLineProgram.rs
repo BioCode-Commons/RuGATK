@@ -401,6 +401,8 @@ fn getCommandLineParser<'j>(
         )?
         .l()?;
     for field in fields {
+        // Barclay registered its own SpecialArgumentsCollection on this parser.
+        if matches!(field.name, "help" | "version" | "showHidden" | "arguments_file") { continue; }
         env.with_local_frame(12, |env| -> HtsResult<()> {
             let aliases = env.new_object("java/util/ArrayList", "()V", &[])?;
             for name in [field.short, field.name]
@@ -537,6 +539,106 @@ enum ParseStep<'a> {
     Expand(Vec<String>),
 }
 
+pub(crate) enum ArgumentExceptionSite {
+    Missing,
+    Repeated,
+    InvalidEnum,
+    InvalidNumber,
+    OutOfRange,
+    Positional,
+}
+impl ArgumentExceptionSite {
+    pub(crate) fn error(self, failure: Failure) -> Failure {
+        use crate::java_stack_trace::Site;
+        const NAMED: &str = "org.broadinstitute.barclay.argparser.NamedArgumentDefinition";
+        const PARSER: &str = "org.broadinstitute.barclay.argparser.CommandLineArgumentParser";
+        const PROGRAM: &str = "org.broadinstitute.hellbender.cmdline.CommandLineProgram";
+        const MAIN: &str = "org.broadinstitute.hellbender.Main";
+        let exception = match self {
+            Self::Missing => "org.broadinstitute.barclay.argparser.CommandLineException$MissingArgument",
+            Self::OutOfRange => "org.broadinstitute.barclay.argparser.CommandLineException$OutOfRangeArgumentValue",
+            _ => "org.broadinstitute.barclay.argparser.CommandLineException$BadArgumentValue",
+        };
+        let mut frames = Vec::new();
+        let propagate = match self {
+            Self::Positional => 514,
+            Self::Missing => {
+                frames.extend([
+                    Site::new(NAMED, "validateValues", "NamedArgumentDefinition.java", 412),
+                    Site::new(
+                        PARSER,
+                        "validateArgumentValues",
+                        "CommandLineArgumentParser.java",
+                        579,
+                    ),
+                ]);
+                521
+            }
+            Self::Repeated | Self::InvalidEnum | Self::InvalidNumber | Self::OutOfRange => {
+                let invalid = matches!(self, Self::InvalidEnum | Self::InvalidNumber);
+                if matches!(self, Self::OutOfRange) {
+                    frames.push(Site::new(NAMED, "checkArgumentRange", "NamedArgumentDefinition.java", 639));
+                }
+                if invalid {
+                    frames.extend([
+                        Site::new(
+                            "org.broadinstitute.barclay.argparser.ArgumentDefinition",
+                            "constructFromString",
+                            "ArgumentDefinition.java",
+                            if matches!(self, Self::InvalidNumber) { 281 } else { 256 },
+                        ),
+                        Site::new(
+                            NAMED,
+                            "getValuePopulatedWithTags",
+                            "NamedArgumentDefinition.java",
+                            527,
+                        ),
+                    ]);
+                }
+                frames.extend([
+                    Site::new(
+                        NAMED,
+                        "setScalarValue",
+                        "NamedArgumentDefinition.java",
+                        match self {
+                            Self::OutOfRange => 370,
+                            Self::Repeated => 353,
+                            _ => 368,
+                        },
+                    ),
+                    Site::new(
+                        NAMED,
+                        "setArgumentValues",
+                        "NamedArgumentDefinition.java",
+                        284,
+                    ),
+                ]);
+                497
+            }
+        };
+        frames.extend([
+            Site::new(
+                PARSER,
+                "propagateParsedValues",
+                "CommandLineArgumentParser.java",
+                propagate,
+            ),
+            Site::new(
+                PARSER,
+                "parseArguments",
+                "CommandLineArgumentParser.java",
+                170,
+            ),
+            Site::new(PROGRAM, "parseArgs", "CommandLineProgram.java", 244),
+            Site::new(PROGRAM, "instanceMain", "CommandLineProgram.java", 218),
+            Site::new(MAIN, "runCommandLineProgram", "Main.java", 166),
+            Site::new(MAIN, "mainEntry", "Main.java", 209),
+            Site::new(MAIN, "main", "Main.java", 306),
+        ]);
+        failure.with_java_trace(exception, &frames)
+    }
+}
+
 fn field_values(
     env: &mut JNIEnv,
     set: &JObject,
@@ -570,13 +672,13 @@ fn field_values(
             })
     );
     if !multi && orig.len() > 1 {
-        return Err(Failure(
+        return Err(ArgumentExceptionSite::Repeated.error(Failure(
             1,
             format!(
                 "Illegal argument value: Argument '{}' cannot be specified more than once.",
                 alias(field)
             ),
-        ));
+        )));
     }
     let mut applied = Vec::new();
     if orig.is_empty() && field.kind == "Boolean" {
@@ -733,7 +835,7 @@ fn parse_once<'a>(
         .l()?;
     let positional = strings(env, &extra)?;
     if !positional.is_empty() {
-        return Err(Failure(1,format!("Illegal argument value: Positional arguments were provided ',{}}}' but no positional argument is defined for this tool.",positional.join("{"))));
+        return Err(ArgumentExceptionSite::Positional.error(Failure(1,format!("Illegal argument value: Positional arguments were provided ',{}}}' but no positional argument is defined for this tool.",positional.join("{")))));
     }
     Ok(ParseStep::Ready(ParsedArguments::Values(values, reference_tag)))
 }
@@ -1057,32 +1159,7 @@ pub(crate) fn now<'j>(env: &mut JNIEnv<'j>) -> HtsResult<JObject<'j>> {
         )?
         .l()?)
 }
-fn getDateTimeForDisplay(env: &mut JNIEnv, time: &JObject) -> HtsResult<String> {
-    let style = env
-        .get_static_field(
-            "java/time/format/FormatStyle",
-            "LONG",
-            "Ljava/time/format/FormatStyle;",
-        )?
-        .l()?;
-    let fmt = env
-        .call_static_method(
-            "java/time/format/DateTimeFormatter",
-            "ofLocalizedDateTime",
-            "(Ljava/time/format/FormatStyle;)Ljava/time/format/DateTimeFormatter;",
-            &[(&style).into()],
-        )?
-        .l()?;
-    let date = env
-        .call_method(
-            time,
-            "format",
-            "(Ljava/time/format/DateTimeFormatter;)Ljava/lang/String;",
-            &[(&fmt).into()],
-        )?
-        .l()?;
-    text(env, &date, "toString")
-}
+use crate::utils::getDateTimeForDisplay;
 fn releaseManifest<'j>(env: &mut JNIEnv<'j>) -> HtsResult<JObject<'j>> {
     // The only manifest on this locked classpath is the original release manifest.
     let name = env.new_string("META-INF/MANIFEST.MF")?;
@@ -1391,26 +1468,33 @@ pub(crate) fn report(
     failure: Failure,
     include_conditional: bool,
 ) -> std::process::ExitCode {
-    let Failure(code, message) = crate::reference_types::pending(env, failure);
+    let crate::reference_types::DetailedFailure(code, message, trace) = crate::reference_types::pending(env, failure);
     if code == 1 {
         let usage = if include_conditional { "help" } else { "usage" };
-        if let Err(Failure(_, err)) = print_usage(env, tool, usage) {
+        if let Err(crate::reference_types::DetailedFailure(_, err, _)) = print_usage(env, tool, usage) {
             eprintln!("{err}");
         }
         if include_conditional {
             eprintln!();
         }
     }
-    let message = if matches!(code, 1 | 2) {
-        printDecoratedUserException(&message)
-    } else {
-        message
-    };
+    let message = diagnosticMessage(env,code,message,trace);
     // Use the same PrintStream encoding as the original launcher.
     if printErrorLine(env, &message).is_err() {
         eprintln!("{message}");
     }
     std::process::ExitCode::from(code)
+}
+
+fn diagnosticMessage(env: &mut JNIEnv, code: u8, message: String, trace: Option<String>) -> String {
+    if matches!(code, 1 | 2) {
+        if let Some(trace)=trace.filter(|_|crate::main_program::printStackTraceOnUserExceptions(env).unwrap_or(false)) {
+            let stars="***********************************************************************";
+            format!("{stars}\n\nA USER ERROR has occurred: {message}\n\n{stars}\n{trace}")
+        } else {printDecoratedUserException(&message)}
+    } else {
+        message
+    }
 }
 
 pub(crate) fn printErrorLine(env: &mut JNIEnv, message: &str) -> HtsResult<()> {
@@ -1521,7 +1605,7 @@ pub(crate) fn verbosityValue(
                 &[(&cls).into()],
             )?
             .l()?;
-        return Err(Failure(1,format!("Argument {} has a bad value: {v}. '{v}' is not a valid value for {}. Allowed values are {}",field.name,field.kind,text(env,&opts,"toString")?)));
+        return Err(ArgumentExceptionSite::InvalidEnum.error(Failure(1,format!("Argument {} has a bad value: {v}. '{v}' is not a valid value for {}. Allowed values are {}",field.name,field.kind,text(env,&opts,"toString")?))));
     }
     Ok(val.map(str::to_owned))
 }
@@ -1532,66 +1616,116 @@ pub(crate) fn run_native_command(
 ) -> std::process::ExitCode {
     use std::process::ExitCode;
     let run = crate::read_runtime::with_command_jvm(|env, already_attached| {
-        let thread = env
-            .call_static_method(
-                "java/lang/Thread",
-                "currentThread",
-                "()Ljava/lang/Thread;",
-                &[],
-            )?
-            .l()?;
-        let previous = env
-            .call_method(
-                &thread,
-                "getContextClassLoader",
-                "()Ljava/lang/ClassLoader;",
-                &[],
-            )?
-            .l()?;
-        if previous.is_null() && !already_attached {
-            // JNI-attached native threads initially lack the application class loader installed by java.main.
-            let loader = env
-                .call_static_method(
-                    "java/lang/ClassLoader",
-                    "getSystemClassLoader",
-                    "()Ljava/lang/ClassLoader;",
-                    &[],
-                )?
-                .l()?;
-            env.call_method(
-                &thread,
-                "setContextClassLoader",
-                "(Ljava/lang/ClassLoader;)V",
-                &[(&loader).into()],
-            )?;
-        }
-        let result = platformArguments(env, args)
-            .and_then(|raw| instance_main(env, raw, already_attached))
-            .map_err(|error| commandLineException(env, error));
-        env.call_method(
-            &thread,
-            "setContextClassLoader",
-            "(Ljava/lang/ClassLoader;)V",
-            &[(&previous).into()],
-        )?;
-        match result {
-            Ok(()) => Ok(ExitCode::SUCCESS),
-            Err(Failure(code, message)) => {
-                let msg = if matches!(code, 1 | 2) {
-                    printDecoratedUserException(&message)
-                } else {
-                    message
-                };
-                printErrorLine(env, &msg)?;
-                Ok(ExitCode::from(code))
-            }
-        }
+        run_command_in_jvm(env, args, already_attached, instance_main)
     });
     match run {
         Ok(code) => code,
-        Err(Failure(code, msg)) => {
+        Err(crate::reference_types::DetailedFailure(code, msg, _)) => {
             eprintln!("{msg}");
             ExitCode::from(code)
         }
     }
+}
+
+pub(crate) fn run_command_in_jvm(
+    env: &mut JNIEnv,
+    args: &[std::ffi::OsString],
+    already_attached: bool,
+    instance_main: impl FnOnce(&mut JNIEnv, Vec<String>, bool) -> HtsResult<()>,
+) -> HtsResult<std::process::ExitCode> {
+    use std::process::ExitCode;
+    let thread = env
+        .call_static_method(
+            "java/lang/Thread",
+            "currentThread",
+            "()Ljava/lang/Thread;",
+            &[],
+        )?
+        .l()?;
+    let previous = env
+        .call_method(
+            &thread,
+            "getContextClassLoader",
+            "()Ljava/lang/ClassLoader;",
+            &[],
+        )?
+        .l()?;
+    if previous.is_null() && !already_attached {
+        // JNI-attached native threads initially lack the application class loader installed by java.main.
+        let loader = env
+            .call_static_method(
+                "java/lang/ClassLoader",
+                "getSystemClassLoader",
+                "()Ljava/lang/ClassLoader;",
+                &[],
+            )?
+            .l()?;
+        env.call_method(
+            &thread,
+            "setContextClassLoader",
+            "(Ljava/lang/ClassLoader;)V",
+            &[(&loader).into()],
+        )?;
+    }
+    let result = platformArguments(env, args)
+        .and_then(|raw| instance_main(env, raw, already_attached))
+        .map_err(|error| commandLineException(env, error));
+    env.call_method(
+        &thread,
+        "setContextClassLoader",
+        "(Ljava/lang/ClassLoader;)V",
+        &[(&previous).into()],
+    )?;
+    match result {
+        Ok(()) => Ok(ExitCode::SUCCESS),
+        Err(crate::reference_types::DetailedFailure(code, message, trace)) => {
+            let msg = diagnosticMessage(env,code,message,trace);
+            printErrorLine(env, &msg)?;
+            Ok(ExitCode::from(code))
+        }
+    }
+}
+
+/// Set backend and logging options once, around the tool's engine lifecycle.
+pub(crate) fn runConfiguredTool(
+    env: &mut JNIEnv,
+    owner: &str,
+    config: &crate::gatk_config::GATKConfig,
+    options: &crate::gatk_tool::cli::Options,
+    run: impl FnOnce(&mut JNIEnv) -> HtsResult<()>,
+) -> HtsResult<()> {
+    let level = options.verbosity.as_deref().unwrap_or("");
+    let retries = options.retries.unwrap_or(config.gcsMaxRetries());
+    let start = now(env)?;
+    crate::logging_utils::setLoggingLevel(env, level)?;
+    instanceMainPostParseArgs(
+        env,
+        owner,
+        options.tmp_dir.as_deref(),
+        options.use_jdk_deflater.unwrap_or(false),
+        options.use_jdk_inflater.unwrap_or(false),
+    )?;
+    crate::bucket_utils::setGlobalNIODefaultOptions(env, retries, options.payer.as_deref())?;
+    if !options.quiet {
+        if let Err(e) = printStartupMessage(
+            env,
+            owner,
+            &start,
+            retries,
+            options.payer.as_deref(),
+            level,
+            config,
+        ) {
+            if crate::reference_types::exception_if(env, "java/lang/Exception")?.is_none() {
+                return Err(e);
+            }
+        }
+    }
+    let result = run(env).map_err(|e| commandLineException(env, e));
+    let done = if options.quiet {
+        Ok(())
+    } else {
+        printCompletion(env, owner, &start)
+    };
+    result.and(done)
 }

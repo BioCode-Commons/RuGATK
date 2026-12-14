@@ -164,3 +164,17 @@ impl<'a, R: PileupRead + ?Sized> PileupElement<'a, R> {
         self.isImmediatelyBefore(b'S')
     }
 }
+
+/// GATKRead's base accessor used by PileupElement.getBase.
+pub trait PileupReadBases: PileupRead {
+    fn getBase(&self, offset: i32) -> Result<u8, CigarIndexError>;
+}
+impl<R: PileupReadBases + ?Sized> PileupElement<'_, R> {
+    pub fn getBase(&self) -> Result<u8, CigarIndexError> {
+        if self.isDeletion() {
+            Ok(b'D')
+        } else {
+            self.read.getBase(self.offset)
+        }
+    }
+}

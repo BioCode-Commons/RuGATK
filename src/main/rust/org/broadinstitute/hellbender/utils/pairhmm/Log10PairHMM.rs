@@ -5,14 +5,12 @@
 //! Enable `jdk-math` and attach the scoring thread to the same JDK runtime
 //! used by GATK to provide its elementary math functions.
 
-#[path = "../MathUtils.rs"]
-mod math_utils;
 #[path = "PairHMMModel.rs"]
 mod model;
 #[path = "../QualityUtils.rs"]
 mod quality_utils;
 
-pub use math_utils::Log10Math;
+pub use crate::math_utils::Log10Math;
 #[path = "JdkMath.rs"]
 pub mod jdk_math;
 use model::{qual_to_trans_probs_log10, Transitions};

@@ -30,6 +30,18 @@ pub fn mainEntry() -> ExitCode {
         return crate::print_bgzf_block_information::run_os(args);
     }
     #[cfg(feature = "htsjdk-jni")]
+    if tool == "CheckReferenceCompatibility" {
+        return crate::check_reference_compatibility::run_os(args);
+    }
+    #[cfg(feature = "htsjdk-jni")]
+    if tool == "GatherPileupSummaries" {
+        return crate::gather_pileup_summaries::run_os(args);
+    }
+    #[cfg(feature = "htsjdk-jni")]
+    if tool == "CountBasesInReference" {
+        return crate::count_bases_in_reference::run_os(args);
+    }
+    #[cfg(feature = "htsjdk-jni")]
     if tool == "ShiftFasta" {
         return crate::shift_fasta::run_os(args);
     }
@@ -57,6 +69,12 @@ pub fn mainEntry() -> ExitCode {
             ),
             _ => crate::print_reads_header::run_os(args),
         };
+    }
+    match tool {
+        "AnnotateVcfWithExpectedAlleleFraction" => return crate::annotate_vcf_with_expected_allele_fraction::run_cli_os(args),
+        "RemoveNearbyIndels" => return crate::remove_nearby_indels::run_cli_os(args),
+        "UpdateVCFSequenceDictionary" => return crate::update_vcf_sequence_dictionary::run_cli_os(args),
+        _ => {}
     }
     if !matches!(tool, "-h" | "--help")
         && argv
@@ -87,7 +105,7 @@ pub fn mainEntry() -> ExitCode {
         }
         "VariantsToTable" => return variants_to_table::run_cli(args),
         "--list" | "--help" | "-h" if args.is_empty() => {
-            println!("CompareIntervalLists\nCountBases\nCountBasesInReference\nCountFalsePositives\nCountReads\nCountVariants\nFastaAlternateReferenceMaker\nFastaReferenceMaker\nFlagStat\nGetSampleName\nIndexFeatureFile{}\nValidateVariants\nVariantsToTable", if cfg!(feature="htsjdk-jni") {"\nPrintBGZFBlockInformation\nPrintReadsHeader\nShiftFasta"} else {""});
+            println!("AnnotateVcfWithExpectedAlleleFraction\n{}CompareIntervalLists\nCountBases\nCountBasesInReference\nCountFalsePositives\nCountReads\nCountVariants\nFastaAlternateReferenceMaker\nFastaReferenceMaker\nFlagStat{}\nGetSampleName\nIndexFeatureFile{}\nRemoveNearbyIndels\nUpdateVCFSequenceDictionary\nValidateVariants\nVariantsToTable", if cfg!(feature="htsjdk-jni") {"CheckReferenceCompatibility\n"} else {""}, if cfg!(feature="htsjdk-jni") {"\nGatherPileupSummaries"} else {""}, if cfg!(feature="htsjdk-jni") {"\nPrintBGZFBlockInformation\nPrintReadsHeader\nShiftFasta"} else {""});
             Ok(())
         }
         _ if tool.starts_with('-') => {
@@ -209,4 +227,40 @@ pub unsafe fn finish_cli(status: ExitCode) -> ExitCode {
         }
     }
     status
+}
+
+#[cfg(feature = "htsjdk-jni")]
+#[allow(non_snake_case)]
+pub(crate) fn printStackTraceOnUserExceptions(
+    env: &mut jni::JNIEnv,
+) -> crate::reference_types::HtsResult<bool> {
+    let key = env.new_string("GATK_STACKTRACE_ON_USER_EXCEPTION")?;
+    let value = env
+        .call_static_method(
+            "java/lang/System",
+            "getenv",
+            "(Ljava/lang/String;)Ljava/lang/String;",
+            &[(&key).into()],
+        )?
+        .l()?;
+    let true_string = env.new_string("true")?;
+    if env
+        .call_method(
+            true_string,
+            "equals",
+            "(Ljava/lang/Object;)Z",
+            &[(&value).into()],
+        )?
+        .z()?
+    {
+        return Ok(true);
+    }
+    Ok(env
+        .call_static_method(
+            "java/lang/Boolean",
+            "getBoolean",
+            "(Ljava/lang/String;)Z",
+            &[(&key).into()],
+        )?
+        .z()?)
 }

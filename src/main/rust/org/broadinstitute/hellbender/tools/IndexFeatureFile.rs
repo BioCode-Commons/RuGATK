@@ -321,7 +321,7 @@ mod native {
             Err(error) => Err(error),
         };
         let options = match options {
-            Err(error @ Failure(1, _)) => {
+            Err(error @ crate::reference_types::DetailedFailure(1, _, _)) => {
                 let usage = program::getUsage(env, TOOL, SUMMARY, &config, FIELDS, None)?;
                 write(env, "err", "println", &usage)?;
                 return Err(error);
@@ -404,7 +404,7 @@ mod native {
             )?;
             match instanceMain(env, args).map_err(|e| program::commandLineException(env, e)) {
                 Ok(()) => Ok(ExitCode::SUCCESS),
-                Err(Failure(code, reason)) => {
+                Err(crate::reference_types::DetailedFailure(code, reason, _)) => {
                     let msg = if matches!(code, 1 | 2) {
                         program::printDecoratedUserException(&reason)
                     } else {
@@ -417,7 +417,7 @@ mod native {
         });
         match run {
             Ok(code) => code,
-            Err(Failure(code, message)) => {
+            Err(crate::reference_types::DetailedFailure(code, message, _)) => {
                 eprintln!("{message}");
                 ExitCode::from(code)
             }

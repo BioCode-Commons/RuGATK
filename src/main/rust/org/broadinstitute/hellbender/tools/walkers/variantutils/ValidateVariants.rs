@@ -26,15 +26,15 @@ pub fn run_cli_os(args: &[impl AsRef<std::ffi::OsStr>]) -> ExitCode {
 #[allow(non_snake_case)]
 mod native {
     use crate::{
+        cached_reference::CachingIndexedFastaSequenceFile,
         command_line_program::{Argument, Cardinality},
         feature_data_source,
         genome_loc::GenomeLoc,
         genome_loc_sorted_set::{coveredSize, createSetFromSequenceDictionary, subtractRegions},
         interval_argument_collection::IntervalArgumentCollection,
         interval_utils::sortAndMergeIntervals,
-        reference_file_source::with_reference,
+        reference_file_source::with_cached_reference,
         reference_types::{dictionary, hts_path, nio, pending, text, Failure, HtsResult},
-        reference_walker::Cache,
         simple_interval::SimpleInterval,
         variant_walker::{
             arguments::{self, arg, fields},
@@ -352,14 +352,12 @@ mod native {
         progressMeter: Option<crate::progress_meter::ProgressMeter>,
         input: &'a str,
         intervals: &'a IntervalArgumentCollection,
-        reference: Option<GlobalRef>,
-        reference_dict: GlobalRef,
+        reference: Option<&'a mut CachingIndexedFastaSequenceFile>,
         reads: Option<(GlobalRef, bool)>,
         master: Option<GlobalRef>,
         known: Option<Known>,
         dictionary: Option<GlobalRef>,
         validationTypes: Vec<&'static str>,
-        referenceReader: Cache,
         genomeLocSortedSet: Vec<GenomeLoc>,
         previousInterval: Option<SimpleInterval>,
         previousStart: i32,
@@ -706,16 +704,15 @@ mod native {
                 .call_method(vc, "getReference", format!("(){ALLELE}"), &[])?
                 .l()?;
             let length = env.call_method(&reported, "length", "()I", &[])?.i()?;
-            let observed = if let Some(reader) = &self.reference {
-                let bases = self.referenceReader.subsequence(
+            let observed = if let Some(reader) = &mut self.reference {
+                let name = env.new_string(loc.getContig())?;
+                let seq = reader.getSubsequenceAt(
                     env,
-                    reader.as_obj(),
-                    self.reference_dict.as_obj(),
-                    loc.getContig(),
-                    loc.getStart(),
-                    loc.getStart().wrapping_add(length).wrapping_sub(1),
+                    &name,
+                    i64::from(loc.getStart()),
+                    i64::from(loc.getStart().wrapping_add(length).wrapping_sub(1)),
                 )?;
-                let bytes = env.byte_array_from_slice(&bases)?;
+                let bytes = env.call_method(seq, "getBases", "()[B", &[])?.l()?;
                 env.call_static_method(
                     "htsjdk/variant/variantcontext/Allele",
                     "create",
@@ -833,11 +830,13 @@ mod native {
                 Ok(env.new_global_ref(m)?)
             })
             .transpose()?;
-        let traverse = |env: &mut JNIEnv, reference: &JObject| -> HtsResult<()> {
-            let dict = if reference.is_null() {
-                JObject::null()
+        let traverse = |env: &mut JNIEnv,
+                        reference: Option<&mut CachingIndexedFastaSequenceFile>|
+         -> HtsResult<()> {
+            let dict = if let Some(reader) = &reference {
+                reader.getSequenceDictionary(env)?
             } else {
-                dictionary(env, reference)?
+                JObject::null()
             };
             let walk = |env: &mut JNIEnv, reads: Option<(GlobalRef, bool)>| -> HtsResult<()> {
                 let known = settings
@@ -858,18 +857,12 @@ mod native {
                     progressMeter: None,
                     input: options.input()?,
                     intervals: &options.intervals,
-                    reference: if reference.is_null() {
-                        None
-                    } else {
-                        Some(env.new_global_ref(reference)?)
-                    },
-                    reference_dict: env.new_global_ref(&dict)?,
+                    reference,
                     reads,
                     master,
                     known,
                     dictionary: None,
                     validationTypes: Vec::new(),
-                    referenceReader: Cache::new(),
                     genomeLocSortedSet: Vec::new(),
                     previousInterval: None,
                     previousContig: String::new(),
@@ -933,9 +926,9 @@ mod native {
             result.and(source.close(env))
         };
         if let Some(raw) = options.reference.as_deref() {
-            with_reference(env, raw, traverse)
+            with_cached_reference(env, raw, |env, reader| traverse(env, Some(reader)))
         } else {
-            traverse(env, &JObject::null())
+            traverse(env, None)
         }
     }
     pub fn run_worker_os(env: &mut JNIEnv, args: &[impl AsRef<std::ffi::OsStr>]) -> ExitCode {
@@ -943,7 +936,7 @@ mod native {
         match execute(env, args, &mut conditional) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
-                let Failure(code, message) = pending(env, err);
+                let crate::reference_types::DetailedFailure(code, message, _) = pending(env, err);
                 let message = if code == 3 {
                     message
                         .strip_prefix("Java exception was thrown: ")

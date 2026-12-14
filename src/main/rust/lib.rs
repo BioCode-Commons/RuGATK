@@ -1,4 +1,16 @@
 //! Native implementations mapped to the matching GATK source package paths.
+#[path = "org/broadinstitute/hellbender/tools/walkers/bqsr/BaseRecalibrator.rs"]
+pub mod base_recalibrator;
+#[path = "org/broadinstitute/hellbender/transformers/BQSRReadTransformer.rs"]
+pub mod bqsr_read_transformer;
+#[path = "org/broadinstitute/hellbender/utils/recalibration/BaseRecalibrationEngine.rs"]
+pub mod base_recalibration_engine;
+#[path = "org/broadinstitute/hellbender/utils/recalibration/ReadRecalibrationInfo.rs"]
+pub mod read_recalibration_info;
+#[path = "org/broadinstitute/hellbender/utils/recalibration/RecalDatum.rs"]
+pub mod recal_datum;
+#[path = "org/broadinstitute/hellbender/utils/recalibration/RecalibrationTables.rs"]
+pub mod recalibration_tables;
 #[path = "org/broadinstitute/hellbender/tools/walkers/genotyper/AlleleSubsettingUtils.rs"]
 pub mod allele_subsetting_utils;
 #[path = "org/broadinstitute/hellbender/utils/BaseUtils.rs"]
@@ -11,6 +23,14 @@ pub mod event_type;
 pub mod cycle_covariate;
 #[path = "org/broadinstitute/hellbender/utils/recalibration/covariates/QualityScoreCovariate.rs"]
 pub mod quality_score_covariate;
+#[path = "org/broadinstitute/hellbender/utils/recalibration/RecalUtils.rs"]
+pub mod recal_utils;
+#[path = "org/broadinstitute/hellbender/utils/recalibration/covariates/StandardCovariateList.rs"]
+pub mod standard_covariate_list;
+#[path = "org/broadinstitute/hellbender/utils/recalibration/covariates/CovariateKeyCache.rs"]
+pub mod covariate_key_cache;
+#[path = "org/broadinstitute/hellbender/utils/recalibration/covariates/PerReadCovariateMatrix.rs"]
+pub mod per_read_covariate_matrix;
 #[path = "org/broadinstitute/hellbender/utils/recalibration/covariates/ReadGroupCovariate.rs"]
 pub mod read_group_covariate;
 #[cfg(feature = "htsjdk-jni")]
@@ -138,7 +158,7 @@ mod optional_text_output;
 
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/utils/fasta/CachingIndexedFastaSequenceFile.rs"]
-mod cached_reference;
+pub mod cached_reference;
 
 #[cfg(feature = "htsjdk-jni")]
 #[path = "bridge/reference_types.rs"]
@@ -205,7 +225,7 @@ pub fn run_read_cli(tool: &str, args: &[String]) -> std::process::ExitCode {
         };
         match result {
             Ok(()) => std::process::ExitCode::SUCCESS,
-            Err(reference_types::Failure(code, reason)) => {
+            Err(crate::reference_types::DetailedFailure(code, reason, _)) => {
                 if code == 1 || code == 2 {
                     eprintln!("A USER ERROR has occurred: {reason}")
                 } else {
@@ -548,3 +568,94 @@ mod gatk_genomicsdb_utils;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/genomicsdb/GenomicsDBOptions.rs"]
 mod genomicsdb_options;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/reference/ReferencePair.rs"]
+pub mod reference_pair;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/reference/ReferenceSequenceTable.rs"]
+pub mod reference_sequence_table;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/reference/CheckReferenceCompatibility.rs"]
+pub mod check_reference_compatibility;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/io/BlockCompressedIntervalStream.rs"]
+mod block_compressed_interval_stream;
+
+#[path = "org/broadinstitute/hellbender/utils/variant/GATKVCFConstants.rs"]
+pub mod gatk_vcf_constants;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "bridge/annotation_values.rs"]
+pub(crate) mod annotation_values;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "bridge/annotation_trace.rs"]
+pub(crate) mod annotation_trace;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/allelespecific/ReducibleAnnotationData.rs"]
+pub mod reducible_annotation_data;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/ChromosomeCounts.rs"]
+pub mod chromosome_counts;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/SampleList.rs"]
+pub mod annotation_sample_list;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/GenotypeSummaries.rs"]
+pub mod genotype_summaries;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/RawGtCount.rs"]
+pub mod raw_gt_count;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/contamination/GatherPileupSummaries.rs"]
+pub mod gather_pileup_summaries;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/contamination/PileupSummary.rs"]
+pub mod pileup_summary;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/tsv/TableReader.rs"]
+mod table_reader;
+
+#[path = "org/broadinstitute/hellbender/utils/pileup/ReadPileup.rs"]
+pub mod read_pileup;
+
+#[cfg(feature="htsjdk-jni")]
+#[path="org/broadinstitute/hellbender/utils/variant/writers/ShardingVCFWriter.rs"]
+mod sharding_vcf_writer;
+#[cfg(feature="htsjdk-jni")]
+#[path="org/broadinstitute/hellbender/utils/variant/writers/IntervalFilteringVcfWriter.rs"]
+mod interval_filtering_vcf_writer;
+#[path="org/broadinstitute/hellbender/tools/walkers/variantutils/UpdateVCFSequenceDictionary.rs"]
+pub mod update_vcf_sequence_dictionary;
+
+#[path="org/broadinstitute/hellbender/tools/walkers/validation/RemoveNearbyIndels.rs"]
+pub mod remove_nearby_indels;
+#[cfg(any(feature = "jdk-math", feature = "htsjdk-jni"))]
+#[path = "org/broadinstitute/hellbender/utils/MathUtils.rs"]
+pub(crate) mod math_utils;
+#[path = "org/broadinstitute/hellbender/tools/walkers/validation/AnnotateVcfWithExpectedAlleleFraction.rs"]
+pub mod annotate_vcf_with_expected_allele_fraction;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/validation/MixingFraction.rs"]
+pub mod mixing_fraction;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "bridge/record_table.rs"]
+mod record_table;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/contamination/ContaminationRecord.rs"]
+pub mod contamination_record;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/contamination/MinorAlleleFractionRecord.rs"]
+pub mod minor_allele_fraction_record;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/MappingQualityRankSumTest.rs"]
+pub mod mapping_quality_rank_sum_test;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/allelespecific/AlleleSpecificAnnotationData.rs"]
+pub mod allele_specific_annotation_data;

@@ -36,153 +36,184 @@ pub fn run_cli(args: &[String]) -> ExitCode {
 #[cfg(feature = "htsjdk-jni")]
 mod native {
     use crate::{
-        interval_argument_collection::IntervalArgumentCollection,
+        command_line_program::{self as program, Argument, Cardinality},
         optional_text_output,
-        reference_types::{pending, Failure, HtsResult},
+        reference_input_argument_collection::ReferenceInputArgumentCollection,
+        reference_types::{Failure, HtsResult},
         reference_walker,
     };
     use jni::JNIEnv;
     use std::fmt::Write;
     use std::process::ExitCode;
 
-    fn apply(counts: &mut [i64; 256], bases: &[u8]) -> HtsResult<()> {
-        for &base in bases {
-            if base > 127 {
-                return Err(Failure(
-                    3,
-                    "reference base exceeds signed array index".into(),
-                ));
-            }
-            let n = &mut counts[usize::from(base)];
-            *n = n.wrapping_add(1);
-        }
-        Ok(())
-    }
-
     #[allow(non_snake_case)]
-    fn onTraversalSuccess(
-        env: &mut JNIEnv,
-        counts: &[i64; 256],
-        output: Option<&str>,
-    ) -> HtsResult<()> {
-        let mut text = String::new();
-        for (i, &n) in counts.iter().enumerate() {
-            if n > 0 {
-                writeln!(text, "{} : {n}", char::from(i as u8)).expect("writing to String");
+    struct CountBasesInReference<'a> {
+        baseCounts: [i64; 256],
+        output: Option<&'a str>,
+    }
+    impl reference_walker::ReferenceWalker for CountBasesInReference<'_> {
+        fn apply(&mut self, bases: &[u8]) -> HtsResult<()> {
+            for &base in bases {
+                if base > 127 {
+                    return Err(Failure(
+                        3,
+                        "reference base exceeds signed array index".into(),
+                    ));
+                }
+                let n = &mut self.baseCounts[usize::from(base)];
+                *n = n.wrapping_add(1);
             }
+            Ok(())
         }
-        optional_text_output::print(env, output, &text)?;
-        print!("{text}");
+
+        #[allow(non_snake_case)]
+        fn onTraversalSuccess(&self, env: &mut JNIEnv) -> HtsResult<()> {
+            let mut text = String::new();
+            for (i, &n) in self.baseCounts.iter().enumerate() {
+                if n > 0 {
+                    writeln!(text, "{} : {n}", char::from(i as u8)).expect("writing to String");
+                }
+            }
+            optional_text_output::print(env, self.output, &text)?;
+            print!("{text}");
+            Ok(())
+        }
+    }
+    const TOOL: &str = "CountBasesInReference";
+    const OWNER: &str = "org.broadinstitute.hellbender.tools.walkers.fasta.CountBasesInReference";
+    const SUMMARY:&str="Count the number of times each individual base occurs in a reference file and print to standard output (and optionally to a file).";
+    const INPUT: Argument = Argument {
+        name: "input",
+        short: "I",
+        kind: "GATKPath",
+        cardinality: Cardinality::ManyOptional,
+        doc: "BAM/SAM/CRAM file containing reads",
+    };
+    const OUTPUT: Argument = Argument {
+        name: "output",
+        short: "O",
+        kind: "GATKPath",
+        cardinality: Cardinality::Optional,
+        doc: "Optional output file",
+    };
+    #[allow(non_snake_case)]
+    fn instanceMain(env: &mut JNIEnv, raw: Vec<String>, embedded: bool) -> HtsResult<()> {
+        let config = crate::config_factory::initializeConfigurationsFromCommandLineArgs(env, &raw)?;
+        if raw
+            .iter()
+            .any(|a| matches!(a.as_str(), "--version" | "-version"))
+        {
+            println!("The Genome Analysis Toolkit (GATK) v4.7.0.0\nHTSJDK Version: 5.0.0\nPicard Version: 3.5.0");
+            return Ok(());
+        }
+        if embedded && !crate::main_program::discoverProgramPackage(env)? {
+            return crate::main_program::unknownCommandInEmptyPackage(env, TOOL);
+        }
+        crate::logging_utils::initialize(env)?;
+        crate::read_walker::filter_options::header::checkPluginConstructors(
+            config.read_filter_packages(),
+        )?;
+        let discovered = config.discoveredReadFilters();
+        let fields = crate::gatk_tool::cli::ARGUMENTS
+            .iter()
+            .map(|f| match f.name {
+                "reference" => {
+                    crate::required_reference_input_argument_collection::referenceInputPathSpecifier
+                }
+                "input" => INPUT,
+                "output" => OUTPUT,
+                _ => *f,
+            })
+            .filter(|f| match f.cardinality {
+                Cardinality::ReadFilter(m) => m.owner.is_none_or(|name| discovered.contains(&name)),
+                _ => true,
+            })
+            .collect::<Vec<_>>();
+        let mut enabled = None;
+        let opts = match program::parseDecodedArgs(env, &fields, raw) {
+            Ok(program::ParsedArguments::Help) => {
+                eprint!(
+                    "{}",
+                    program::getUsage(env, TOOL, SUMMARY, &config, &fields, None)?
+                );
+                println!("Tool returned:\n0");
+                return Ok(());
+            }
+            Ok(program::ParsedArguments::Version) => {
+                eprintln!("Version:4.7.0.0");
+                println!("Tool returned:\n0");
+                return Ok(());
+            }
+            Ok(program::ParsedArguments::Values(values, tags)) => {
+                crate::gatk_tool::cli::Options::parse(
+                    env,
+                    &fields,
+                    &config,
+                    None,
+                    values,
+                    tags,
+                    &mut enabled,
+                )
+                .and_then(|o| {
+                    if o.referenceArguments.getReferenceSpecifier().is_none() {
+                        Err(program::ArgumentExceptionSite::Missing.error(Failure(
+                            1,
+                            "Argument reference was missing: Argument 'reference' is required"
+                                .into(),
+                        )))
+                    } else {
+                        Ok(o)
+                    }
+                })
+            }
+            Err(e) => Err(e),
+        };
+        let opts = match opts {
+            Err(e) if e.0 == 1 => {
+                eprintln!(
+                    "{}",
+                    program::getUsage(env, TOOL, SUMMARY, &config, &fields, enabled.as_deref())?
+                );
+                return Err(e);
+            }
+            other => other?,
+        };
+        let run = program::runConfiguredTool(env, OWNER, &config, &opts, |env| {
+            let mut tool = CountBasesInReference {
+                baseCounts: [0; 256],
+                output: opts.output.as_deref(),
+            };
+            let result = reference_walker::run(env, OWNER, &opts, &mut tool);
+            let shutdown = program::toolInfo(env, OWNER, "Shutting down engine");
+            result.and(shutdown)
+        });
+        if let Err(failure) = run {
+            if failure.0 == 1 {
+                eprintln!(
+                    "{}",
+                    program::getUsage(env, TOOL, SUMMARY, &config, &fields, enabled.as_deref())?
+                );
+            }
+            return Err(failure);
+        }
         println!("Tool returned:\n0");
         Ok(())
     }
-
-    fn execute(env: &mut JNIEnv, args: &[String]) -> HtsResult<()> {
-        let mut reference = None;
-        let mut output = None;
-        let mut options = IntervalArgumentCollection::default();
-        let mut args = args.iter();
-        while let Some(arg) = args.next() {
-            let (flag, inline) = arg
-                .split_once('=')
-                .map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
-            let raw = inline
-                .or_else(|| args.next().map(String::as_str))
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| Failure(1, format!("{flag} requires a value")))?;
-            let key = flag
-                .strip_prefix("--")
-                .or_else(|| flag.strip_prefix('-'))
-                .unwrap_or("");
-            let bad = || {
-                let (short, name, kind) = match key {
-                    "ip" | "interval-padding" => ("ip", "interval-padding", "Integer"),
-                    "ixp" | "interval-exclusion-padding" => {
-                        ("ixp", "interval-exclusion-padding", "Integer")
-                    }
-                    "imr" | "interval-merging-rule" => {
-                        ("imr", "interval-merging-rule", "IntervalMergingRule")
-                    }
-                    "isr" | "interval-set-rule" => ("isr", "interval-set-rule", "IntervalSetRule"),
-                    _ => ("", key, "String"),
-                };
-                let duplicate = match short {
-                    "ip" => options.intervalPadding.is_some(),
-                    "ixp" => options.intervalExclusionPadding.is_some(),
-                    "imr" => options.intervalMergingRule.is_some(),
-                    "isr" => options.intervalSetRule.is_some(),
-                    _ => false,
-                };
-                let reason = if duplicate {
-                    format!("Illegal argument value: Argument '{short}/{name}' cannot be specified more than once.")
-                } else if kind == "Integer" {
-                    format!("Argument {name} has a bad value: {raw}. Failure constructing 'Integer' from the string '{raw}'.")
-                } else {
-                    let allowed = if kind == "IntervalMergingRule" {
-                        "ALL, OVERLAPPING_ONLY"
-                    } else {
-                        "UNION, INTERSECTION"
-                    };
-                    format!("Argument {name} has a bad value: {raw}. '{raw}' is not a valid value for {kind}. Allowed values are Possible values: {{{allowed}}} ")
-                };
-                Failure(1, reason)
-            };
-            match key {
-                "R" | "reference" if reference.is_none() => reference = Some(raw),
-                "O" | "output" if output.is_none() => output = Some(raw),
-                "L" | "intervals" => options.intervalStrings.push(raw.to_owned()),
-                "XL" | "exclude-intervals" => options.excludeIntervalStrings.push(raw.to_owned()),
-                "ip" | "interval-padding" if options.intervalPadding.is_none() => {
-                    options.intervalPadding = Some(raw.parse().map_err(|_| bad())?)
-                }
-                "ixp" | "interval-exclusion-padding"
-                    if options.intervalExclusionPadding.is_none() =>
-                {
-                    options.intervalExclusionPadding = Some(raw.parse().map_err(|_| bad())?)
-                }
-                "isr" | "interval-set-rule" if options.intervalSetRule.is_none() => {
-                    options.intervalSetRule = Some(raw.parse().map_err(|_| bad())?)
-                }
-                "imr" | "interval-merging-rule" if options.intervalMergingRule.is_none() => {
-                    options.intervalMergingRule = Some(raw.parse().map_err(|_| bad())?)
-                }
-                "ip"
-                | "interval-padding"
-                | "ixp"
-                | "interval-exclusion-padding"
-                | "imr"
-                | "interval-merging-rule"
-                | "isr"
-                | "interval-set-rule" => return Err(bad()),
-                _ => {
-                    return Err(Failure(
-                        1,
-                        format!("unsupported or duplicate argument {flag}"),
-                    ))
-                }
+    pub fn run_worker(env: &mut JNIEnv, args: &[String]) -> ExitCode {
+        let raw = args.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+        match program::run_command_in_jvm(env, &raw, false, instanceMain) {
+            Ok(code) => code,
+            Err(failure) => {
+                eprintln!("{}", failure.1);
+                ExitCode::from(failure.0)
             }
         }
-        let reference =
-            reference.ok_or_else(|| Failure(1, "a reference (-R) is required".into()))?;
-        let mut counts = [0; 256];
-        reference_walker::traverse(env, reference, &options, |bases| apply(&mut counts, bases))?;
-        onTraversalSuccess(env, &counts, output)
     }
 
-    pub fn run_worker(env: &mut JNIEnv, args: &[String]) -> ExitCode {
-        match execute(env, args).map_err(|e| pending(env, e)) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(Failure(code @ (1 | 2), message)) => {
-                eprintln!("A USER ERROR has occurred: {message}");
-                ExitCode::from(code)
-            }
-            Err(Failure(code, message)) => {
-                eprintln!("{message}");
-                ExitCode::from(code)
-            }
-        }
+    pub fn run_os(args: &[std::ffi::OsString]) -> ExitCode {
+        program::run_native_command(args, instanceMain)
     }
 }
 
 #[cfg(feature = "htsjdk-jni")]
-pub use native::run_worker;
+pub use native::{run_os, run_worker};

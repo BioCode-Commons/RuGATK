@@ -16,7 +16,7 @@ const HTSJDK_CODECS: &[&str] = &[
 pub(crate) enum GatkCodec {
     Gtf(bool),
     RefSeq,
-    Bci,
+    Bci(&'static str),
     Baf,
     ReadDepth,
     SiteDepth,
@@ -116,7 +116,7 @@ fn gatkCandidate(
         (".baf.bci", "BafEvidenceBCICodec"),
     ] {
         if lower.ends_with(suffix) {
-            return Ok(Some((name, GatkCodec::Bci)));
+            return Ok(Some((name, GatkCodec::Bci(name.trim_end_matches("BCICodec")))));
         }
     }
     if lower.ends_with(".table") {
@@ -192,11 +192,11 @@ fn selectCodec<'j>(
             }
         }
         candidates = matching;
-        if let Some((name, codec)) = own.take() {
+        if let Some((_, codec)) = own.take() {
             let feature = match codec {
                 GatkCodec::Gtf(_) => "GencodeGtfFeature",
                 GatkCodec::RefSeq => "RefSeqFeature",
-                GatkCodec::Bci => name.trim_end_matches("BCICodec"),
+                GatkCodec::Bci(class) => class,
                 GatkCodec::Baf => "BafEvidence",
                 GatkCodec::ReadDepth => "DepthEvidence",
                 GatkCodec::SiteDepth => "SiteDepth",

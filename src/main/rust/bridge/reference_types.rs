@@ -5,7 +5,27 @@ use jni::{
     JNIEnv,
 };
 #[derive(Debug)]
-pub struct Failure(pub u8, pub String);
+pub struct DetailedFailure(pub u8, pub String, pub Option<String>);
+pub type Failure = DetailedFailure;
+#[allow(non_snake_case)]
+pub fn Failure(code: u8, message: String) -> Failure {
+    DetailedFailure(code, message, None)
+}
+impl DetailedFailure {
+    pub(crate) fn with_java_trace(
+        mut self,
+        class: &str,
+        sites: &[crate::java_stack_trace::Site],
+    ) -> Self {
+        let mut trace = Failure(self.0, format!("{class}: {}", self.1));
+        for site in sites {
+            trace = site.native(trace);
+        }
+        self.2 = Some(trace.1);
+        self
+    }
+}
+
 pub(crate) type HtsResult<T> = std::result::Result<T, Failure>;
 
 impl std::fmt::Display for Failure {
@@ -17,17 +37,17 @@ impl std::error::Error for Failure {}
 
 impl From<String> for Failure {
     fn from(message: String) -> Self {
-        Self(1, message)
+        Failure(1, message)
     }
 }
 impl From<&str> for Failure {
     fn from(message: &str) -> Self {
-        Self(1, message.to_owned())
+        Failure(1, message.to_owned())
     }
 }
 impl From<JniError> for Failure {
     fn from(e: JniError) -> Self {
-        Self(3, e.to_string())
+        Failure(3, e.to_string())
     }
 }
 pub(crate) fn pending(env: &mut JNIEnv, failure: Failure) -> Failure {
@@ -127,5 +147,101 @@ pub(crate) fn exception_if<'j>(env: &mut JNIEnv<'j>, kind: &str) -> HtsResult<Op
     } else {
         env.throw(exc)?;
         Ok(None)
+    }
+}
+
+fn method_type<'j>(
+    env: &mut JNIEnv<'j>,
+    loader: &JObject,
+    descriptor: &str,
+) -> HtsResult<JObject<'j>> {
+    let descriptor = env.new_string(descriptor)?;
+    Ok(env
+        .call_static_method(
+            "java/lang/invoke/MethodType",
+            "fromMethodDescriptorString",
+            "(Ljava/lang/String;Ljava/lang/ClassLoader;)Ljava/lang/invoke/MethodType;",
+            &[(&descriptor).into(), loader.into()],
+        )?
+        .l()?)
+}
+
+/// Links a Java method reference with the same erased and instantiated types as javac.
+pub(crate) struct MethodReference<'a> {
+    pub(crate) owner: &'a str,
+    pub(crate) name: &'a str,
+    pub(crate) method: &'a str,
+    pub(crate) sam: &'a str,
+    pub(crate) factory: &'a str,
+    pub(crate) erased: &'a str,
+    pub(crate) typed: &'a str,
+}
+impl MethodReference<'_> {
+    pub(crate) fn link<'j>(
+        &self,
+        env: &mut JNIEnv<'j>,
+        caller_class: &str,
+        receiver: Option<&JObject>,
+    ) -> HtsResult<JObject<'j>> {
+        let caller = env.find_class(caller_class)?;
+        let loader = env
+            .call_method(&caller, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
+            .l()?;
+        let trusted = env
+            .get_static_field(
+                "java/lang/invoke/MethodHandles$Lookup",
+                "IMPL_LOOKUP",
+                "Ljava/lang/invoke/MethodHandles$Lookup;",
+            )?
+            .l()?;
+        let lookup = env
+            .call_method(
+                trusted,
+                "in",
+                "(Ljava/lang/Class;)Ljava/lang/invoke/MethodHandles$Lookup;",
+                &[(&caller).into()],
+            )?
+            .l()?;
+        let owner = env.find_class(self.owner)?;
+        let name = env.new_string(self.name)?;
+        let method = method_type(env, &loader, self.method)?;
+        let target = env.call_method(
+            &lookup,
+            "findVirtual",
+            "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+            &[(&owner).into(), (&name).into(), (&method).into()],
+        )?.l()?;
+        let sam = env.new_string(self.sam)?;
+        let factory = method_type(env, &loader, self.factory)?;
+        let erased = method_type(env, &loader, self.erased)?;
+        let typed = method_type(env, &loader, self.typed)?;
+        let site = env.call_static_method(
+            "java/lang/invoke/LambdaMetafactory",
+            "metafactory",
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+            &[
+                (&lookup).into(), (&sam).into(), (&factory).into(),
+                (&erased).into(), (&target).into(), (&typed).into(),
+            ],
+        )?.l()?;
+        let handle = env
+            .call_method(site, "getTarget", "()Ljava/lang/invoke/MethodHandle;", &[])?
+            .l()?;
+        let arguments = env.new_object_array(
+            i32::from(receiver.is_some()),
+            "java/lang/Object",
+            JObject::null(),
+        )?;
+        if let Some(receiver) = receiver {
+            env.set_object_array_element(&arguments, 0, receiver)?;
+        }
+        Ok(env
+            .call_method(
+                handle,
+                "invokeWithArguments",
+                "([Ljava/lang/Object;)Ljava/lang/Object;",
+                &[(&arguments).into()],
+            )?
+            .l()?)
     }
 }

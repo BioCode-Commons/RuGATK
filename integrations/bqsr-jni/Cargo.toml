@@ -1,0 +1,10 @@
+[package]
+name = "rugatk-bqsr-jni"
+version = "0.1.0"
+edition = "2021"
+publish = false
+[lib]
+crate-type = ["cdylib"]
+[dependencies]
+gatk-rs = { path = "../..", default-features = false }
+jni = "=0.21.1"

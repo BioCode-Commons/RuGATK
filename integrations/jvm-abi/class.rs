@@ -12,6 +12,8 @@ enum Constant {
     Field(u16, u16),
     NameAndType(u16, u16),
     Method(u16, u16),
+    Handle(u8, u16),
+    Dynamic(u16, u16),
 }
 fn u2(out: &mut Vec<u8>, value: u16) {
     out.extend(value.to_be_bytes());
@@ -29,7 +31,8 @@ pub struct Class {
     fields: Vec<Vec<u8>>,
     methods: Vec<Vec<u8>>,
     source_file: Option<(u16, u16)>,
-    final_class: bool,
+    flags: u16,
+    attributes: Vec<Vec<u8>>,
 }
 impl Class {
     fn add(&mut self, value: Constant) -> u16 {
@@ -71,6 +74,15 @@ impl Class {
                 u2(&mut self.pool, *n);
                 u2(&mut self.pool, *s);
             }
+            Constant::Handle(kind, index) => {
+                self.pool.extend([15, *kind]);
+                u2(&mut self.pool, *index);
+            }
+            Constant::Dynamic(bootstrap, name) => {
+                self.pool.push(18);
+                u2(&mut self.pool, *bootstrap);
+                u2(&mut self.pool, *name);
+            }
             Constant::Method(c, n) => {
                 self.pool.push(10);
                 u2(&mut self.pool, *c);
@@ -81,10 +93,10 @@ impl Class {
         self.constants.insert(value, index);
         index
     }
-    fn utf(&mut self, s: &str) -> u16 {
+    pub fn utf(&mut self, s: &str) -> u16 {
         self.add(Constant::Utf8(s.into()))
     }
-    fn class(&mut self, s: &str) -> u16 {
+    pub fn class(&mut self, s: &str) -> u16 {
         let i = self.utf(s);
         self.add(Constant::Class(i))
     }
@@ -99,7 +111,8 @@ impl Class {
             fields: vec![],
             methods: vec![],
             source_file: None,
-            final_class: false,
+            flags: 0x0021,
+            attributes: Vec::new(),
         };
         c.this = c.class(name);
         c.parent = c.class(parent);
@@ -119,7 +132,7 @@ impl Class {
         u2(&mut out, self.utf(sig));
         out
     }
-    fn field(&mut self, flags: u16, name: &str, sig: &str, value: Option<u16>) {
+    pub fn field(&mut self, flags: u16, name: &str, sig: &str, value: Option<u16>) {
         let mut f = self.head(flags, name, sig);
         if let Some(value) = value {
             u2(&mut f, 1);
@@ -136,13 +149,13 @@ impl Class {
         self.field(0x001a, "serialVersionUID", "J", Some(v));
     }
     pub fn set_final(&mut self) {
-        self.final_class = true;
+        self.flags |= 0x0010;
     }
     pub fn constant_int(&mut self, name: &str, n: i32) {
         let value = self.add(Constant::Integer(n));
         self.field(0x0019, name, "I", Some(value));
     }
-    fn field_ref(&mut self, owner: u16, name: &str, sig: &str) -> u16 {
+    pub fn field_ref(&mut self, owner: u16, name: &str, sig: &str) -> u16 {
         let name = self.utf(name);
         let sig = self.utf(sig);
         let pair = self.add(Constant::NameAndType(name, sig));
@@ -159,7 +172,7 @@ impl Class {
         body.push(0xb3);
         u2(&mut body, dest);
         body.push(0xb1);
-        self.code(8, "<clinit>", "()V", 1, body, None);
+        self.code(8, "<clinit>", "()V", (1, 1), body, (None, &[]));
     }
     pub fn constant_string(&mut self, name: &str, s: &str) {
         let i = self.utf(s);
@@ -168,6 +181,28 @@ impl Class {
     }
     pub fn private_field(&mut self, name: &str, sig: &str) {
         self.field(0x0002, name, sig, None);
+    }
+    /// Initialize one private final reference from the constructor's sole argument.
+    pub fn reference_field_constructor(
+        &mut self,
+        name: &str,
+        descriptor: &str,
+        lines: &[(u16, u16)],
+    ) {
+        self.field(0x0012, name, descriptor, None);
+        let mut body = vec![0x2a, 0xb7];
+        u2(&mut body, self.reference(self.parent, "<init>", "()V"));
+        body.extend([0x2a, 0x2b, 0xb5]);
+        u2(&mut body, self.field_ref(self.this, name, descriptor));
+        body.push(0xb1);
+        self.code(
+            1,
+            "<init>",
+            &format!("({descriptor})V"),
+            (2, 2),
+            body,
+            (None, lines),
+        );
     }
     pub fn generic_field(&mut self, name: &str, sig: &str, generic: &str) {
         let mut field = self.head(2, name, sig);
@@ -178,11 +213,22 @@ impl Class {
         self.fields.push(field);
     }
     pub fn native(&mut self, flags: u16, name: &str, sig: &str) {
+        self.native_throws(flags, name, sig, &[]);
+    }
+    pub fn native_throws(&mut self, flags: u16, name: &str, sig: &str, exceptions: &[&str]) {
         let mut m = self.head(0x0100 | flags, name, sig);
-        u2(&mut m, 0);
+        u2(&mut m, u16::from(!exceptions.is_empty()));
+        if !exceptions.is_empty() {
+            u2(&mut m, self.utf("Exceptions"));
+            u4(&mut m, 2 + 2 * exceptions.len() as u32);
+            u2(&mut m, exceptions.len() as u16);
+            for exception in exceptions {
+                u2(&mut m, self.class(exception));
+            }
+        }
         self.methods.push(m);
     }
-    fn reference(&mut self, owner: u16, name: &str, sig: &str) -> u16 {
+    pub fn reference(&mut self, owner: u16, name: &str, sig: &str) -> u16 {
         let n = self.utf(name);
         let s = self.utf(sig);
         let pair = self.add(Constant::NameAndType(n, s));
@@ -206,7 +252,14 @@ impl Class {
             u2(&mut body, self.reference(owner, n, s));
         }
         body.push(0xb1);
-        self.code(flags, "<init>", sig, args + 1, body, None);
+        self.code(
+            flags,
+            "<init>",
+            sig,
+            ((args + 1).into(), (args + 1).into()),
+            body,
+            (None, &[]),
+        );
     }
     pub fn callback(
         &mut self,
@@ -224,27 +277,94 @@ impl Class {
         let owner = self.class(adapter);
         u2(&mut body, self.reference(owner, name, target));
         body.push(ret);
-        self.code(flags, name, sig, slots, body, generic);
+        self.code(
+            flags,
+            name,
+            sig,
+            (slots.into(), slots.into()),
+            body,
+            (generic, &[]),
+        );
     }
     fn code(
         &mut self,
         flags: u16,
         name: &str,
         sig: &str,
-        slots: u8,
+        limits: (u16, u16),
         body: Vec<u8>,
-        generic: Option<&str>,
+        metadata: (Option<&str>, &[(u16, u16)]),
     ) {
+        self.code_with_frames(flags, (name, sig), limits, body, metadata, &[]);
+    }
+    pub fn code_with_frames(
+        &mut self,
+        flags: u16,
+        method: (&str, &str),
+        limits: (u16, u16),
+        body: Vec<u8>,
+        metadata: (Option<&str>, &[(u16, u16)]),
+        frames: &[u16],
+    ) {
+        let (name, sig) = method;
+        let (generic, lines) = metadata;
+        let mut stack_map = Vec::new();
+        if !frames.is_empty() {
+            u2(&mut stack_map, frames.len() as u16);
+            let mut previous = -1i32;
+            for &pc in frames {
+                let delta = i32::from(pc) - previous - 1;
+                assert!(delta >= 0);
+                if delta < 64 {
+                    stack_map.push(delta as u8);
+                } else {
+                    stack_map.push(251);
+                    u2(&mut stack_map, delta as u16);
+                }
+                previous = i32::from(pc);
+            }
+        }
         let mut m = self.head(flags, name, sig);
         u2(&mut m, 1 + u16::from(generic.is_some()));
         u2(&mut m, self.utf("Code"));
-        u4(&mut m, 12 + body.len() as u32);
-        u2(&mut m, slots.into());
-        u2(&mut m, slots.into());
+        let line_bytes = if lines.is_empty() {
+            0
+        } else {
+            8 + 4 * lines.len() as u32
+        };
+        u4(
+            &mut m,
+            12 + body.len() as u32
+                + line_bytes
+                + if frames.is_empty() {
+                    0
+                } else {
+                    6 + stack_map.len() as u32
+                },
+        );
+        u2(&mut m, limits.0);
+        u2(&mut m, limits.1);
         u4(&mut m, body.len() as u32);
         m.extend(body);
         u2(&mut m, 0);
-        u2(&mut m, 0);
+        u2(
+            &mut m,
+            u16::from(!lines.is_empty()) + u16::from(!frames.is_empty()),
+        );
+        if !stack_map.is_empty() {
+            u2(&mut m, self.utf("StackMapTable"));
+            u4(&mut m, stack_map.len() as u32);
+            m.extend(stack_map);
+        }
+        if !lines.is_empty() {
+            u2(&mut m, self.utf("LineNumberTable"));
+            u4(&mut m, 2 + 4 * lines.len() as u32);
+            u2(&mut m, lines.len() as u16);
+            for &(pc, line) in lines {
+                u2(&mut m, pc);
+                u2(&mut m, line);
+            }
+        }
         if let Some(signature) = generic {
             u2(&mut m, self.utf("Signature"));
             u4(&mut m, 2);
@@ -252,11 +372,62 @@ impl Class {
         }
         self.methods.push(m);
     }
+    pub fn access_flags(&mut self, flags: u16) {
+        self.flags = flags;
+    }
+    pub fn string(&mut self, s: &str) -> u16 {
+        let name = self.utf(s);
+        self.add(Constant::String(name))
+    }
+    pub fn method_handle(&mut self, kind: u8, index: u16) -> u16 {
+        self.add(Constant::Handle(kind, index))
+    }
+    pub fn invokedynamic(&mut self, name: &str, signature: &str, bootstrap: u16) -> u16 {
+        let n = self.utf(name);
+        let s = self.utf(signature);
+        let pair = self.add(Constant::NameAndType(n, s));
+        self.add(Constant::Dynamic(bootstrap, pair))
+    }
+    pub fn attribute(&mut self, name: &str, words: &[u16]) {
+        let mut attr = Vec::new();
+        u2(&mut attr, self.utf(name));
+        u4(&mut attr, (words.len() * 2) as u32);
+        for &word in words {
+            u2(&mut attr, word);
+        }
+        self.attributes.push(attr);
+    }
+    /// A straight-line method can declare different operand-stack and local-slot maxima.
+    pub fn bytecode(
+        &mut self,
+        flags: u16,
+        name: &str,
+        sig: &str,
+        limits: (u16, u16),
+        body: Vec<u8>,
+        lines: &[(u16, u16)],
+    ) {
+        self.code(flags, name, sig, limits, body, (None, lines));
+    }
+    pub fn parameters(&mut self, names: &[&str]) {
+        let key = self.utf("MethodParameters");
+        let ids: Vec<_> = names.iter().map(|n| self.utf(n)).collect();
+        let m = self.methods.last_mut().unwrap();
+        let n = u16::from_be_bytes([m[6], m[7]]) + 1;
+        m[6..8].copy_from_slice(&n.to_be_bytes());
+        u2(m, key);
+        u4(m, 1 + 4 * names.len() as u32);
+        m.push(names.len() as u8);
+        for i in ids {
+            u2(m, i);
+            u2(m, 0);
+        }
+    }
     pub fn write(self, dir: &Path, name: &str) -> io::Result<()> {
         let mut f = vec![0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 61];
         u2(&mut f, self.next);
         f.extend(self.pool);
-        u2(&mut f, if self.final_class { 0x0031 } else { 0x0021 });
+        u2(&mut f, self.flags);
         u2(&mut f, self.this);
         u2(&mut f, self.parent);
         u2(&mut f, self.interfaces.len() as u16);
@@ -269,7 +440,13 @@ impl Class {
                 f.extend(v);
             }
         }
-        u2(&mut f, u16::from(self.source_file.is_some()));
+        u2(
+            &mut f,
+            self.attributes.len() as u16 + u16::from(self.source_file.is_some()),
+        );
+        for attr in self.attributes {
+            f.extend(attr);
+        }
         if let Some((key, value)) = self.source_file {
             u2(&mut f, key);
             u4(&mut f, 2);

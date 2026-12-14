@@ -1,6 +1,5 @@
 //! Indexed FASTA dictionary and ordered raw slices from the original HTSJDK reader.
-#[path = "../org/broadinstitute/hellbender/utils/fasta/CachingIndexedFastaSequenceFile.rs"]
-mod caching_indexed_fasta_sequence_file;
+use gatk_rs::cached_reference::{checkFastaPath, FastaError};
 #[path = "reference_jvm.rs"]
 mod reference_jvm;
 
@@ -135,9 +134,8 @@ fn read() -> Result<ExitCode, String> {
     if let Some((tool, options)) = args.split_first() {
         match tool.as_str() {
             "CountBasesInReference" => {
-                return with_jvm(|env| {
-                    Ok(gatk_rs::count_bases_in_reference::run_worker(env, options))
-                })
+                let options=std::env::args_os().skip(2).collect::<Vec<_>>();
+                return Ok(gatk_rs::count_bases_in_reference::run_os(&options));
             }
             "CompareIntervalLists" => {
                 return with_jvm(|env| {
@@ -153,12 +151,13 @@ fn read() -> Result<ExitCode, String> {
     with_jvm(|env| {
         let path = nio_path(env, path).map_err(|e| diagnostic(env, e))?;
         if operation == "checked-dictionary" && rest.is_empty() {
-            if let Some(reason) = caching_indexed_fasta_sequence_file::checkFastaPath(env, &path)
-                .map_err(|e| diagnostic(env, e))?
-            {
-                // The parent reads the user-error payload from stdout only on status 2.
-                writeln!(io::stdout().lock(), "{reason}").map_err(|e| e.to_string())?;
-                return Ok(ExitCode::from(2));
+            match checkFastaPath(env, &path) {
+                Ok(()) => {}
+                Err(FastaError::Gatk { message, .. }) => {
+                    writeln!(io::stdout().lock(), "{message}").map_err(|e| e.to_string())?;
+                    return Ok(ExitCode::from(2));
+                }
+                Err(FastaError::Java(error)) => return Err(diagnostic(env, error)),
             }
         }
         let reference = env

@@ -1,14 +1,24 @@
 //! GATK MathUtils.log10SumLog10 and approximateLog10SumLog10 for scalar PairHMM rows.
 
-use super::{jdk_math::JdkMath, Log10Mode};
+#[cfg(feature = "jdk-math")]
+use crate::pairhmm::{jdk_math::JdkMath, Log10Mode};
+#[cfg(feature = "jdk-math")]
 use std::sync::OnceLock;
 
+/// The double-array overload adds in encounter order, starting at positive zero.
+#[cfg(feature = "htsjdk-jni")]
+pub(crate) fn sum(values: &[f64]) -> f64 {
+    values.iter().fold(0.0, |sum, value| sum + value)
+}
+
 /// GATK's Jacobian lookup table and the JVM used to compute its entries.
+#[cfg(feature = "jdk-math")]
 pub struct Log10Math<'vm> {
     pub(crate) ops: JdkMath<'vm>,
     table: OnceLock<Vec<f64>>,
 }
 
+#[cfg(feature = "jdk-math")]
 impl<'vm> Log10Math<'vm> {
     pub const fn new(ops: JdkMath<'vm>) -> Self {
         Self {

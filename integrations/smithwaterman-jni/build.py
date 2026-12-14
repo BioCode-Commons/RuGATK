@@ -18,7 +18,7 @@ def main():
     project = Path(__file__).resolve().parent
     output = args.out.resolve()
     output.mkdir(parents=True, exist_ok=True)
-    jar = pinned_jar(args.gatk_jar)
+    pinned_jar(args.gatk_jar)
     cargo_output = Path(os.environ.get("CARGO_TARGET_DIR", output / "cargo-target")).resolve()
     subprocess.run(["cargo", "build", "--locked", "--release", "--manifest-path",
                     project / "Cargo.toml", "--target-dir", cargo_output], check=True)
@@ -29,8 +29,8 @@ def main():
     shutil.copy2(cargo_output / "release" / library, output / library)
     classes = output / "classes"
     classes.mkdir(exist_ok=True)
-    source = project / "src/main/java/org/broadinstitute/hellbender/utils/smithwaterman/SmithWatermanJavaAligner.java"
-    subprocess.run(["javac", "--release", "17", "-classpath", jar, "-d", classes, source], check=True)
+    emitter = cargo_output / "release" / ("emit-sw-abi.exe" if sys.platform == "win32" else "emit-sw-abi")
+    subprocess.run([emitter, classes], check=True)
     subprocess.run(["jar", "--create", "--file", output / "gatk-rust-sw.jar",
                     "-C", classes, "org/broadinstitute/hellbender/utils/smithwaterman"], check=True)
 

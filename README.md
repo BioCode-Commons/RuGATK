@@ -1,55 +1,35 @@
 # RuGATK
 
-RuGATK is an incremental Rust port of [GATK 4.7.0.0](https://github.com/broadinstitute/gatk/tree/0cde69eed30339f5978cbb1ac6e5cf3662f9e1f8). Rust sources follow the upstream package directories and class names. Run `gatk-rs --list` for the commands with a Rust implementation.
+RuGATK is an incremental Rust port of [GATK 4.7.0.0](https://github.com/broadinstitute/gatk/tree/0cde69eed30339f5978cbb1ac6e5cf3662f9e1f8). It ports GATK-owned logic one whole command at a time. A command runs natively only after its output is verified identical to stock GATK under the [equivalence contract](docs/CONTRACT.md). HTSJDK, Picard, Barclay, Commons Math and the JDK stay in the pinned Java release, and Rust reaches them through an [in-process boundary](docs/BOUNDARY.md). No command is native yet.
 
-## Source correspondence
+## Layout
 
-For a ported Java class, replace `src/main/java` with `src/main/rust` and `.java` with `.rs`. Keep the package path, file stem and capitalization. Preserve upstream method names, including acronyms such as `BaseUtils.basesToIUPAC`. For overloads, use the Java parameter types to identify each Rust implementation in its source comment. Constructors use `new` and Rust trait methods follow the trait signature. Existing Rust aliases can name the same implementation. CLI options and external file formats retain their upstream spelling. Some earlier ports still use Rust-style names.
+| Path | Content |
+|---|---|
+| `src/main/rust` | Crate `rugatk-core`: ports at their upstream paths, without JNI ([porting conventions](docs/PORTING.md)) |
+| `crates/boundary-jni` | The JNI side of the boundary; the native library the JVM loads |
+| `integrations/boundary` | `Boot.java`, the Java service shims and the boot-jar build |
+| `routing` | One file per verified command ([format](routing/README.md)) |
+| `gatk` | The launcher |
+| `legacy` | The earlier per-method JNI hybrid, frozen |
 
-The native `IndexFeatureFile` command supports local paths and the default codecs in the pinned release. It uses the original HTSJDK index creators and writers. The Rust GATK codecs implement the feature locations consumed when building an index.
+## Build
 
-## Build and run
-
-Use a Rust toolchain and JDK 17. Set `GATK_LOCAL_JAR` to the absolute path of the official local jar from the [GATK release](https://github.com/broadinstitute/gatk/releases/tag/4.7.0.0).
+Use a Rust toolchain and JDK 17. Set `GATK_LOCAL_JAR` to the absolute path of the official local jar from the [GATK 4.7.0.0 release](https://github.com/broadinstitute/gatk/releases/tag/4.7.0.0).
 
 ```sh
 cargo build --release --locked
-scripts/build_htsjdk_bridge.sh "$GATK_LOCAL_JAR"
-RUGATK_BACKEND=rust python3 gatk CountReads -I reads.bam
-target/release/gatk-rs --list
+python3 integrations/boundary/build.py --gatk-jar "$GATK_LOCAL_JAR" --out target/boundary
 ```
 
-With `RUGATK_BACKEND` unset or set to `stock`, the Python launcher runs the same Java command as the official GATK 4.7.0.0 launcher. Set `RUGATK_BACKEND=rust` or `RUGATK_BACKEND=annotations` to select the installed integration, which uses Rust methods in local `GetPileupSummaries`, `CalculateContamination`, `CollectF1R2Counts` and the `SelectVariants` allele-count reorder. The Rust commands implement selected options. They read inputs with the original HTSJDK 5.0.0 on Java 17. The Rust helpers `gatk-reference-input` and `gatk-reference-output` call the original HTSJDK FASTA reader and writer. `CountBasesInReference` applies its Rust interval traversal and base counts to the indexed reference. `CountVariants` uses `gatk-variant-input` to walk HTSJDK variant records and query indexed intervals. Install the helpers and generated dependency JARs beside `gatk-rs`. The four read commands access HTSJDK records directly through JNI. BAM and CRAM use the GKL and jlibdeflate libraries from the same release. Set `RUGATK_READ_HTSJDK_DIR` when installing the read dependencies separately.
+`./gatk` runs stock GATK when `RUGATK_BACKEND` is unset, `stock` or `upstream`.
 
-### Variant counting
+## Legacy hybrid (frozen, opt-in)
 
-`CountVariants` and `CountFalsePositives` use Rust traversal code with the HTSJDK variant reader from the GATK release. `CountFalsePositives` writes a table of passing records, splitting pure indels from the other records and reporting both rates per megabase of selected intervals.
+`legacy/` holds the earlier hybrid: Rust commands that call HTSJDK through JNI, and bytecode overlays that run Rust methods inside stock GATK. It is frozen and unverified. It runs only when selected with `RUGATK_BACKEND=rust`, `annotations` or `bqsr`; until the native boundary is wired into the launcher, `rust` runs the legacy `gatk-rs`. See [legacy/README.md](legacy/README.md).
 
 ```sh
-RUGATK_BACKEND=rust python3 gatk CountVariants -V variants.vcf.gz -L intervals.interval_list -O count.txt
-RUGATK_BACKEND=rust python3 gatk CountFalsePositives -V variants.vcf.gz -R reference.fasta -L intervals.interval_list -O rates.tsv
+cargo build --release --locked -p gatk-rs
+legacy/scripts/build_htsjdk_bridge.sh "$GATK_LOCAL_JAR"
+RUGATK_BACKEND=rust ./gatk CountReads -I reads.bam
 ```
-
-The Rust counting commands declare their supported arguments and use release copies of Barclay and jopt-simple to parse them. On Unix, they forward argument bytes to JDK 17 for decoding in the current locale. The bridge build extracts the parser dependencies and packages the two tools’ English help and usage text generated by the pinned release. `CountFalsePositives` also loads the release copy of OpenCSV. Install these JARs with the other generated dependencies beside `gatk-variant-input`.
-
-The Rust library implements the scalar PairHMM recurrence, Smith–Waterman alignment and genotype enumeration. PairHMM requires the `jdk-math` feature and uses `java.lang.Math` through JNI. Rust computes genotype ranks and applies the original operation order. For genotype calculations, set `JAVA_HOME` to JDK 17. The bridge build extracts Commons Math 3.5 classes and resources from the pinned GATK release beside the Rust worker. For a separate installation, set `RUGATK_COMMONS_MATH_DIR` to the destination directory and run `python3 scripts/extract_commons_math.py "$GATK_LOCAL_JAR" "$RUGATK_COMMONS_MATH_DIR"`. The Rust helper `gatk-genotype-math` verifies the JAR’s SHA-256 and calls its numerical primitives through JNI. Install the helper beside the calling executable or set `RUGATK_GENOTYPE_MATH_BIN` to its absolute path. The optional hybrid caller runs Rust Smith–Waterman inside upstream HaplotypeCaller. [Hybrid caller usage](integrations/smithwaterman-jni/README.md)
-
-`AnnotateVcfWithExpectedAlleleFraction` reads the sample mixing fractions table and computes `AF_EXP` in Rust. Use `RUGATK_BACKEND=rust` with the usual `-V`, `--mixing-fractions` and `-O` arguments.
-
-### Variant annotations
-
-The Python launcher runs `FilterMutectCalls` with the original release JAR to preserve the sensitivity written to the filtering statistics table. The Rust library contains independently callable filtering kernels.
-
-The local annotation backend runs the Rust implementations of `ChromosomeCounts`, `SampleList` and `GenotypeSummaries` inside the GATK 4.7.0.0 traversal. It uses the release versions of HTSJDK and Commons Math. It also runs the per-read mapping quality method of `MappingQualityRankSumTest` in `HaplotypeCaller`. The same runtime uses Rust to combine `RawGtCount` values in `CombineGVCFs`. The allele data interface preserves public GATK objects and the original HTSJDK alleles. Build the runtime once, then pass the usual GATK arguments.
-
-```sh
-python3 integrations/annotations-jni/build.py --gatk-jar "$GATK_LOCAL_JAR" --out target/annotations
-RUGATK_BACKEND=annotations python3 ./gatk VariantAnnotator -V input.vcf.gz -O annotated.vcf.gz \
-    -A ChromosomeCounts -A SampleList -A GenotypeSummaries
-```
-
-Set `RUGATK_ANNOTATIONS_DIR` when installing the runtime in another directory.
-
-### Base quality recalibration
-
-The local BQSR backend runs Rust covariate and quality calculations in `BaseRecalibrator` and `ApplyBQSR`. Traversal, BAQ, recalibration table updates and report generation still use the pinned GATK release. [Build and run the BQSR backend](integrations/bqsr-jni/README.md)

@@ -11,7 +11,10 @@
 //! Tool registry (`$OUT_DIR/rugatk_tools.rs`, included by rugatk/registry.rs):
 //! - A port file under org/broadinstitute/hellbender registers a native command with a line
 //!   that starts with `crate::register_tool!(<entry fn>);`. The command name is the file stem.
-//! - routing/<Tool>.toml must name a registered tool; its top-level `status` sets `verified`.
+//!   Comments and string and character literals are ignored when looking for it.
+//! - routing/<Tool>.toml must name a registered tool and pass the schema in routing/README.md,
+//!   read with a strict parser for the TOML subset that file allows. Only a complete
+//!   `status = "verified"` entry sets `verified`.
 //!
 //! Adding a ported file therefore needs no edit to a shared file. Any violation of these
 //! conventions fails the build with a message naming the file.
@@ -257,14 +260,15 @@ fn collect_tools(
         }
         let text = fs::read_to_string(&leaf.path).map_err(|e| format!("{}: {e}", leaf.rel))?;
         let mut markers = 0;
-        for line in text.lines() {
-            if !line.contains("register_tool!") || line.trim_start().starts_with("//") {
+        for (number, line) in code_only(&text).lines().enumerate() {
+            if !contains_word(line, "register_tool") {
                 continue;
             }
             if !line.starts_with(MARKER) {
                 return Err(format!(
-                    "{}: write `{MARKER}<entry fn>);` at the start of a line to register a tool",
-                    leaf.rel
+                    "{}:{}: write `{MARKER}<entry fn>);` at the start of a line to register a tool",
+                    leaf.rel,
+                    number + 1
                 ));
             }
             markers += 1;
@@ -310,20 +314,463 @@ fn collect_tools(
     Ok(())
 }
 
-/// Reads the top-level `key = "value"` string of a routing file (lines before the first table).
-fn top_level(text: &str, key: &str) -> Option<String> {
-    text.lines()
-        .take_while(|line| !line.trim_start().starts_with('['))
-        .filter_map(|line| line.split_once('='))
-        .find(|(k, _)| k.trim() == key)
-        .map(|(_, v)| {
-            v.split('#')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .trim_matches('"')
-                .to_owned()
-        })
+/// Returns `text` with comments and string, byte-string and character literals blanked
+/// (newlines kept), so that what remains is code at its original line and column.
+fn code_only(text: &str) -> String {
+    let c: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < c.len() {
+        let after_ident = i > 0 && (c[i - 1] == '_' || c[i - 1].is_alphanumeric());
+        let end = if c[i] == '/' && c.get(i + 1) == Some(&'/') {
+            Some(
+                c[i..]
+                    .iter()
+                    .position(|&ch| ch == '\n')
+                    .map_or(c.len(), |n| i + n),
+            )
+        } else if c[i] == '/' && c.get(i + 1) == Some(&'*') {
+            Some(block_comment_end(&c, i))
+        } else if c[i] == '"' {
+            Some(string_end(&c, i))
+        } else if c[i] == '\'' {
+            char_literal_end(&c, i)
+        } else if after_ident {
+            None
+        } else {
+            raw_string_end(&c, i)
+        };
+        match end {
+            Some(end) => {
+                out.extend(
+                    c[i..end]
+                        .iter()
+                        .map(|&ch| if ch == '\n' { '\n' } else { ' ' }),
+                );
+                i = end;
+            }
+            None => {
+                out.push(c[i]);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// End of a (nested) block comment starting at `start`.
+fn block_comment_end(c: &[char], start: usize) -> usize {
+    let (mut depth, mut i) = (0usize, start);
+    while i < c.len() {
+        if c[i] == '/' && c.get(i + 1) == Some(&'*') {
+            depth += 1;
+            i += 2;
+        } else if c[i] == '*' && c.get(i + 1) == Some(&'/') {
+            depth -= 1;
+            i += 2;
+            if depth == 0 {
+                return i;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    c.len()
+}
+
+/// End of a string literal whose opening quote is at `start`.
+fn string_end(c: &[char], start: usize) -> usize {
+    let mut i = start + 1;
+    while i < c.len() {
+        match c[i] {
+            '\\' => i += 2,
+            '"' => return i + 1,
+            _ => i += 1,
+        }
+    }
+    c.len()
+}
+
+/// End of a raw string (`r"…"`, `r#"…"#`, `br…`, `cr…`) starting at `start`, if one starts there.
+fn raw_string_end(c: &[char], start: usize) -> Option<usize> {
+    let mut i = start;
+    if matches!(c[i], 'b' | 'c') {
+        i += 1;
+    }
+    if c.get(i) != Some(&'r') {
+        return None;
+    }
+    i += 1;
+    let hashes = c[i..].iter().take_while(|&&ch| ch == '#').count();
+    i += hashes;
+    if c.get(i) != Some(&'"') {
+        return None; // A raw identifier such as r#type, or plain code.
+    }
+    i += 1;
+    while i < c.len() {
+        let closes = c.len() > i + hashes && c[i + 1..=i + hashes].iter().all(|&ch| ch == '#');
+        if c[i] == '"' && closes {
+            return Some(i + 1 + hashes);
+        }
+        i += 1;
+    }
+    Some(c.len())
+}
+
+/// End of a character literal starting at `start`, or None for a lifetime or label.
+fn char_literal_end(c: &[char], start: usize) -> Option<usize> {
+    let i = start + 1;
+    if c.get(i) == Some(&'\\') {
+        // Skip the escaped character, then find the closing quote.
+        let close = c
+            .get(i + 2..)?
+            .iter()
+            .position(|&ch| ch == '\'' || ch == '\n')?;
+        return (c[i + 2 + close] == '\'').then_some(i + 3 + close);
+    }
+    let one = c.get(i).is_some_and(|&ch| ch != '\n' && ch != '\'');
+    (one && c.get(i + 1) == Some(&'\'')).then_some(i + 2)
+}
+
+/// Whether `word` occurs in `line` as a whole identifier.
+fn contains_word(line: &str, word: &str) -> bool {
+    let ident = |ch: char| ch == '_' || ch.is_alphanumeric();
+    line.match_indices(word).any(|(at, _)| {
+        !line[..at].chars().next_back().is_some_and(ident)
+            && !line[at + word.len()..].chars().next().is_some_and(ident)
+    })
+}
+
+/// A value in a routing file: a string or an array of strings.
+enum Value {
+    Str(String),
+    List(Vec<String>),
+}
+
+/// The tables of a routing file ("" is the top level) and their keys.
+type Document = BTreeMap<String, BTreeMap<String, Value>>;
+
+const TABLES: &[&str] = &[
+    "envelope",
+    "envelope.values",
+    "envelope.formats",
+    "verification",
+];
+
+/// Parser for the TOML subset that routing/README.md allows; it rejects everything else.
+struct TomlSubset<'a> {
+    c: Vec<char>,
+    i: usize,
+    line: usize,
+    rel: &'a str,
+}
+
+impl TomlSubset<'_> {
+    fn err(&self, line: usize, message: &str) -> String {
+        format!("{}:{line}: {message}", self.rel)
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.c.get(self.i).copied()
+    }
+
+    fn bump(&mut self) {
+        if self.peek() == Some('\n') {
+            self.line += 1;
+        }
+        self.i += 1;
+    }
+
+    fn skip_spaces(&mut self) {
+        while matches!(self.peek(), Some(' ' | '\t')) {
+            self.bump();
+        }
+    }
+
+    fn skip_comment(&mut self) {
+        if self.peek() == Some('#') {
+            while !matches!(self.peek(), None | Some('\n' | '\r')) {
+                self.bump();
+            }
+        }
+    }
+
+    /// Consumes spaces and a comment up to and including the end of the line.
+    fn end_of_line(&mut self) -> Result<(), String> {
+        self.skip_spaces();
+        self.skip_comment();
+        if self.peek() == Some('\r') && self.c.get(self.i + 1) == Some(&'\n') {
+            self.bump();
+        }
+        match self.peek() {
+            None => Ok(()),
+            Some('\n') => {
+                self.bump();
+                Ok(())
+            }
+            _ => Err(self.err(self.line, "expected the end of the line")),
+        }
+    }
+
+    /// Spaces, comments and line ends, as allowed between array elements.
+    fn skip_blank(&mut self) -> Result<(), String> {
+        loop {
+            self.skip_spaces();
+            self.skip_comment();
+            match self.peek() {
+                Some('\n' | '\r') => self.end_of_line()?,
+                _ => return Ok(()),
+            }
+        }
+    }
+
+    fn key(&mut self) -> Result<String, String> {
+        let start = self.i;
+        while self
+            .peek()
+            .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+        {
+            self.bump();
+        }
+        if self.i == start {
+            return Err(self.err(self.line, "expected a bare key"));
+        }
+        Ok(self.c[start..self.i].iter().collect())
+    }
+
+    fn string(&mut self) -> Result<String, String> {
+        if self.peek() != Some('"') {
+            return Err(self.err(self.line, "expected a double-quoted string"));
+        }
+        self.bump();
+        let start = self.i;
+        loop {
+            match self.peek() {
+                Some('"') => break,
+                Some('\\') => return Err(self.err(self.line, "strings may not contain `\\`")),
+                Some(ch) if !ch.is_control() => self.bump(),
+                _ => return Err(self.err(self.line, "unterminated string")),
+            }
+        }
+        let value = self.c[start..self.i].iter().collect();
+        self.bump();
+        Ok(value)
+    }
+
+    fn value(&mut self) -> Result<Value, String> {
+        if self.peek() != Some('[') {
+            return self.string().map(Value::Str);
+        }
+        self.bump();
+        let mut items = Vec::new();
+        loop {
+            self.skip_blank()?;
+            if self.peek() == Some(']') {
+                self.bump();
+                return Ok(Value::List(items));
+            }
+            items.push(self.string()?);
+            self.skip_blank()?;
+            match self.peek() {
+                Some(',') => self.bump(),
+                Some(']') => {}
+                _ => return Err(self.err(self.line, "expected `,` or `]` in an array")),
+            }
+        }
+    }
+
+    fn parse(mut self) -> Result<Document, String> {
+        let mut doc = Document::new();
+        doc.insert(String::new(), BTreeMap::new());
+        let mut table = String::new();
+        loop {
+            self.skip_spaces();
+            let line = self.line;
+            match self.peek() {
+                None => return Ok(doc),
+                Some('#' | '\n' | '\r') => self.end_of_line()?,
+                Some('[') => {
+                    self.bump();
+                    self.skip_spaces();
+                    let mut name = self.key()?;
+                    while self.peek() == Some('.') {
+                        self.bump();
+                        name.push('.');
+                        name.push_str(&self.key()?);
+                    }
+                    self.skip_spaces();
+                    if self.peek() != Some(']') {
+                        return Err(self.err(line, "expected `]` after the table name"));
+                    }
+                    self.bump();
+                    self.end_of_line()?;
+                    if !TABLES.contains(&name.as_str()) {
+                        return Err(self.err(line, &format!("unknown table [{name}]")));
+                    }
+                    if doc.insert(name.clone(), BTreeMap::new()).is_some() {
+                        return Err(self.err(line, &format!("duplicate table [{name}]")));
+                    }
+                    table = name;
+                }
+                Some(_) => {
+                    let key = self.key()?;
+                    self.skip_spaces();
+                    if self.peek() != Some('=') {
+                        return Err(self.err(line, "expected `=` after a bare key"));
+                    }
+                    self.bump();
+                    self.skip_spaces();
+                    let value = self.value()?;
+                    self.end_of_line()?;
+                    let entries = doc.get_mut(&table).expect("the current table exists");
+                    if entries.insert(key.clone(), value).is_some() {
+                        return Err(self.err(line, &format!("duplicate key {key}")));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn is_hex(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_argument_name(value: &str) -> bool {
+    value.starts_with(|ch: char| ch.is_ascii_alphanumeric())
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+}
+
+fn is_extension(value: &str) -> bool {
+    value
+        .split('.')
+        .all(|part| !part.is_empty() && part.chars().all(|ch| ch.is_ascii_alphanumeric()))
+}
+
+fn is_relative_path(value: &str) -> bool {
+    !value.is_empty()
+        && !value.contains('\\')
+        && value
+            .split('/')
+            .all(|part| !matches!(part, "" | "." | ".."))
+}
+
+/// Checks a parsed routing file against the schema in routing/README.md. Returns whether
+/// the entry is verified, which needs `status = "verified"` and complete verification data.
+fn check_routing(doc: &Document, tool: &Tool, rel: &str) -> Result<bool, String> {
+    let fail = |message: String| Err(format!("{rel}: {message}"));
+    let label = |table: &str| {
+        if table.is_empty() {
+            "the top level".to_owned()
+        } else {
+            format!("[{table}]")
+        }
+    };
+    let fixed: [(&str, &[&str]); 3] = [
+        ("", &["tool", "status", "upstream"]),
+        ("envelope", &["arguments"]),
+        (
+            "verification",
+            &["commit", "report", "report_sha256", "review"],
+        ),
+    ];
+    for (table, keys) in fixed {
+        for key in doc
+            .get(table)
+            .into_iter()
+            .flat_map(|entries| entries.keys())
+        {
+            if !keys.contains(&key.as_str()) {
+                return fail(format!("unknown key {key} in {}", label(table)));
+            }
+        }
+    }
+    let string = |table: &str, key: &str| match doc.get(table).and_then(|t| t.get(key)) {
+        None => Ok(None),
+        Some(Value::Str(value)) => Ok(Some(value.as_str())),
+        Some(Value::List(_)) => Err(format!("{rel}: {key} in {} must be a string", label(table))),
+    };
+    let list = |table: &str, key: &str| match doc.get(table).and_then(|t| t.get(key)) {
+        Some(Value::List(items)) if !items.is_empty() => Ok(items),
+        _ => Err(format!(
+            "{rel}: {key} in {} must be a non-empty array of strings",
+            label(table)
+        )),
+    };
+    if string("", "tool")? != Some(tool.name.as_str()) {
+        return fail(format!("tool must be \"{}\", the file name", tool.name));
+    }
+    if string("", "upstream")? != Some(tool.class.as_str()) {
+        return fail(format!(
+            "upstream must be \"{}\", the registered port's class",
+            tool.class
+        ));
+    }
+    let verified = match string("", "status")? {
+        Some("verified") => true,
+        Some("candidate") => false,
+        _ => return fail("status must be \"candidate\" or \"verified\"".to_owned()),
+    };
+    let arguments = list("envelope", "arguments")?;
+    for (n, argument) in arguments.iter().enumerate() {
+        if !is_argument_name(argument) {
+            return fail(format!(
+                "[envelope] arguments: `{argument}` is not a Barclay long name without dashes"
+            ));
+        }
+        if arguments[..n].contains(argument) {
+            return fail(format!(
+                "[envelope] arguments: `{argument}` is listed twice"
+            ));
+        }
+    }
+    for table in ["envelope.values", "envelope.formats"] {
+        for key in doc
+            .get(table)
+            .into_iter()
+            .flat_map(|entries| entries.keys())
+        {
+            if !arguments.contains(key) {
+                return fail(format!(
+                    "[{table}] {key} is not listed in [envelope] arguments"
+                ));
+            }
+            for item in list(table, key)? {
+                let valid = if table == "envelope.formats" {
+                    is_extension(item)
+                } else {
+                    !item.is_empty()
+                };
+                if !valid {
+                    return fail(format!("[{table}] {key}: invalid entry \"{item}\""));
+                }
+            }
+        }
+    }
+    type Check = fn(&str) -> bool;
+    let checks: [(&str, Check); 4] = [
+        ("commit", |v| is_hex(v, 40)),
+        ("report", is_relative_path),
+        ("report_sha256", |v| is_hex(v, 64)),
+        ("review", is_relative_path),
+    ];
+    for (key, valid) in checks {
+        match string("verification", key)? {
+            Some(value) if !valid(value) => {
+                return fail(format!("[verification] {key} is invalid"));
+            }
+            None if verified => {
+                return fail(format!("a verified entry needs [verification] {key}"));
+            }
+            _ => {}
+        }
+    }
+    Ok(verified)
 }
 
 fn apply_routing(root: &Path, tools: &mut BTreeMap<String, Tool>) -> Result<(), String> {
@@ -350,22 +797,17 @@ fn apply_routing(root: &Path, tools: &mut BTreeMap<String, Tool>) -> Result<(), 
         };
         let rel = format!("{ROUTING}/{name}");
         let text = fs::read_to_string(&path).map_err(|e| format!("{rel}: {e}"))?;
-        if top_level(&text, "tool").as_deref() != Some(stem) {
-            return Err(format!("{rel}: needs the top-level line tool = \"{stem}\""));
+        let doc = TomlSubset {
+            c: text.chars().collect(),
+            i: 0,
+            line: 1,
+            rel: &rel,
         }
-        let verified = match top_level(&text, "status").as_deref() {
-            Some("verified") => true,
-            Some("candidate") => false,
-            _ => {
-                return Err(format!(
-                    "{rel}: status must be \"candidate\" or \"verified\""
-                ));
-            }
-        };
+        .parse()?;
         let tool = tools
             .get_mut(stem)
             .ok_or_else(|| format!("{rel}: no port file registers the tool {stem}"))?;
-        tool.verified = verified;
+        tool.verified = check_routing(&doc, tool, &rel)?;
     }
     Ok(())
 }

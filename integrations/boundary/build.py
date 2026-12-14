@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build the RuGATK boot jar and its JVM flags against the pinned GATK 4.7.0.0 local jar.
 
-Writes two files to --out (default location: target/boundary):
+Writes two files to --out (default: target/boundary at the repository root):
   rugatk-boot.jar  every .java file under integrations/boundary/java, compiled with
                    `javac --release 17 -cp <pinned jar>`; only classes under
                    org/biocodecommons/rugatk/ and a minimal manifest, byte-reproducible
@@ -9,7 +9,7 @@ Writes two files to --out (default location: target/boundary):
 
 Adding a Java source file needs no edit here. javac comes from JAVA_HOME, else from PATH.
 
-Usage: build.py --gatk-jar "$GATK_LOCAL_JAR" --out target/boundary
+Usage: build.py --gatk-jar "$GATK_LOCAL_JAR" [--out DIR]
 """
 
 import argparse
@@ -24,6 +24,7 @@ from pathlib import Path
 import add_opens
 
 HERE = Path(__file__).resolve().parent
+DEFAULT_OUT = HERE.parent.parent / "target" / "boundary"
 SOURCES = HERE / "java"
 PACKAGE = "org/biocodecommons/rugatk/"
 PINNED_SHA256 = "882e180707e0e6887885853fc486fa54098620fe9a80bdcdaaa655c7e3861365"
@@ -82,6 +83,8 @@ def build(jar, out):
         flags = add_opens.flags(jar)
         (stage / ARGS).write_text("".join(flag + "\n" for flag in flags), encoding="ascii")
         # `java -jar` skips entries the JDK lacks; the flags would print a WARNING instead.
+        # This checks the default module graph only. Options that restrict it at run time
+        # (--limit-modules and the like) are unsupported in native mode; see docs/BOUNDARY.md.
         check = subprocess.run([jdk_tool("java"), "@" + str(stage / ARGS), "-version"],
                                capture_output=True, text=True, check=True)
         warnings = [line for line in check.stderr.splitlines() if line.startswith("WARNING")]
@@ -97,7 +100,8 @@ def build(jar, out):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--gatk-jar", type=Path, required=True)
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--out", type=Path, default=DEFAULT_OUT,
+                        help=f"output directory (default: {DEFAULT_OUT})")
     args = parser.parse_args()
     build(args.gatk_jar.resolve(), args.out.resolve())
 

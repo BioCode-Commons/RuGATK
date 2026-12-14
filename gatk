@@ -206,7 +206,7 @@ def localJavaOptions(javaOptions, debugPort, debugSuspend):
     return options
 
 
-def getLocalGatkRunCommand(javaOptions, debugPort, debugSuspend):
+def getLocalGatkRunCommand(javaOptions, debugPort, debugSuspend, fallbackJar=None):
     localJarFromEnv = getJarFromEnv(GATK_LOCAL_JAR_ENV_VARIABLE)
 
     PACKAGED_LOCAL_JAR_OPTIONS.extend(localJavaOptions(javaOptions, debugPort, debugSuspend))
@@ -228,7 +228,11 @@ def getLocalGatkRunCommand(javaOptions, debugPort, debugSuspend):
 
         return [wrapperScript]
     
-    return formatLocalJarCommand(getLocalJar())  # will throw if local jar not found
+    jar = getLocalJar(throwIfNotFound=fallbackJar is None)
+    if jar is None:
+        sys.stderr.write("Using GATK jar " + fallbackJar)
+        jar = fallbackJar
+    return formatLocalJarCommand(jar)
 
 
 def formatLocalJarCommand(localJar):
@@ -376,7 +380,7 @@ def runGATK(sparkRunner, suppliedSparkSubmitCommand, dryrun, gatkArgs, sparkArgs
     root = os.path.abspath(os.environ.get("RUGATK_ANNOTATIONS_DIR", os.path.join(script, "target", "annotations")))
     local_command = gatkArgs[0] if sparkRunner in (None, "LOCAL") and gatkArgs else None
     # FilterMutectCalls needs the original class layout to preserve the written sensitivity.
-    use_release = local_command == "FilterMutectCalls"
+    use_release = local_command == "FilterMutectCalls" and backend != "stock"
     if local_command == "SelectVariants" and backend is None:
         # Only an explicit command-line flag selects the native allele-count reorder.
         # The original parser handles flags provided inside argument files.
@@ -384,7 +388,10 @@ def runGATK(sparkRunner, suppliedSparkSubmitCommand, dryrun, gatkArgs, sparkArgs
                               for arg in gatkArgs)
     if use_release:
         release = os.path.join(root, "gatk-package-4.7.0.0-local.jar")
-        if GATK_LOCAL_JAR_ENV_VARIABLE not in os.environ and os.path.isfile(release):
+        if backend == "upstream" and os.path.isfile(release):
+            # Older annotation-only installations keep their original release here.
+            command = getLocalGatkRunCommand(javaOptions, debugPort, debugSuspend, fallbackJar=release)
+        elif GATK_LOCAL_JAR_ENV_VARIABLE not in os.environ and os.path.isfile(release):
             sys.stderr.write("Using GATK jar " + release)
             command = ["java"] + PACKAGED_LOCAL_JAR_OPTIONS + localJavaOptions(javaOptions, debugPort, debugSuspend)
             command += ["-jar", release]
@@ -616,8 +623,8 @@ def convertSparkSubmitToDataprocArgs(sparkConfArgs, sparkArgs):
 if __name__ == "__main__":
     # An explicit upstream backend always selects the original command.
     backend = os.environ.get("RUGATK_BACKEND", "upstream")
-    if backend not in ("rust", "upstream", "annotations", "bqsr"):
-        sys.exit("RUGATK_BACKEND must be rust, upstream, annotations, or bqsr")
+    if backend not in ("rust", "stock", "upstream", "annotations", "bqsr"):
+        sys.exit("RUGATK_BACKEND must be rust, stock, upstream, annotations, or bqsr")
     native = None
     if backend == "rust":
         native = os.environ.get("RUGATK_BIN", os.path.join(script, "target", "release", "gatk-rs"))

@@ -1,6 +1,7 @@
 //! Shared GATK command-line parsing, runtime initialization and logging.
 #![allow(non_snake_case)]
 use crate::reference_types::HtsResult;
+use crate::standard_argument_definitions as arg;
 use jni::JNIEnv;
 
 pub(crate) fn instanceMainPostParseArgs(
@@ -105,8 +106,8 @@ fn render(
             let key = match field.name {
                 "cloud-prefetch-buffer" => Some("cloudPrefetchBuffer"),
                 "cloud-index-prefetch-buffer" => Some("cloudIndexPrefetchBuffer"),
-                "gcs-max-retries" => Some("gcsMaxRetries"),
-                "gcs-project-for-requester-pays" => Some("gcsProjectForRequesterPays"),
+                arg::NIO_MAX_REOPENS_LONG_NAME => Some("gcsMaxRetries"),
+                arg::NIO_PROJECT_FOR_REQUESTER_PAYS_LONG_NAME => Some("gcsProjectForRequesterPays"),
                 _ => None,
             };
             meta_text = format!("Default value: {}. ", key.map_or(value, |k| config.get(k)));
@@ -1115,7 +1116,7 @@ fn initializeTmpDir(env: &mut JNIEnv, owner: &str, value: Option<&str>) -> HtsRe
 
 #[allow(non_upper_case_globals)]
 pub(crate) const tmpDir: Argument = Argument {
-    name: "tmp-dir",
+    name: arg::TMP_DIR_NAME,
     short: "",
     kind: "GATKPath",
     cardinality: Cardinality::Optional,
@@ -1130,7 +1131,7 @@ pub(crate) fn printDecoratedUserException(message: &str) -> String {
 
 #[allow(non_upper_case_globals)]
 pub(crate) const QUIET: Argument = Argument {
-    name: "QUIET",
+    name: arg::QUIET_NAME,
     short: "",
     kind: "Boolean",
     cardinality: Cardinality::Bool,
@@ -1414,15 +1415,27 @@ pub(crate) fn printCompletion(env: &mut JNIEnv, owner: &str, start: &JObject) ->
 }
 
 #[allow(non_upper_case_globals)]
-pub(crate) const NIO_MAX_REOPENS:Argument=Argument{ name:"gcs-max-retries", short:"gcs-retries", kind:"Integer", doc:"If the GCS bucket channel errors out, how many times it will attempt to re-initiate the connection", cardinality:Cardinality::ReleaseDefault("20") };
+pub(crate) const NIO_MAX_REOPENS: Argument = Argument {
+    name: arg::NIO_MAX_REOPENS_LONG_NAME,
+    short: arg::NIO_MAX_REOPENS_SHORT_NAME,
+    kind: "Integer",
+    doc: "If the GCS bucket channel errors out, how many times it will attempt to re-initiate the connection",
+    cardinality: Cardinality::ReleaseDefault("20"),
+};
 
 #[allow(non_upper_case_globals)]
-pub(crate) const NIO_PROJECT_FOR_REQUESTER_PAYS:Argument=Argument{ name:"gcs-project-for-requester-pays", short:"", kind:"String", doc:"Project to bill when accessing \"requester pays\" buckets. If unset, these buckets cannot be accessed.  User must have storage.buckets.get permission on the bucket being accessed.", cardinality:Cardinality::ReleaseDefault("") };
+pub(crate) const NIO_PROJECT_FOR_REQUESTER_PAYS: Argument = Argument {
+    name: arg::NIO_PROJECT_FOR_REQUESTER_PAYS_LONG_NAME,
+    short: "",
+    kind: "String",
+    doc: "Project to bill when accessing \"requester pays\" buckets. If unset, these buckets cannot be accessed.  User must have storage.buckets.get permission on the bucket being accessed.",
+    cardinality: Cardinality::ReleaseDefault(""),
+};
 
 #[allow(non_upper_case_globals)]
 pub(crate) const VERBOSITY: Argument = Argument {
-    name: "verbosity",
-    short: "verbosity",
+    name: arg::VERBOSITY_NAME,
+    short: arg::VERBOSITY_NAME,
     kind: "LogLevel",
     doc: "Control verbosity of logging.",
     cardinality: Cardinality::Verbosity,
@@ -1430,7 +1443,7 @@ pub(crate) const VERBOSITY: Argument = Argument {
 
 #[allow(non_upper_case_globals)]
 pub(crate) const GATK_CONFIG_FILE: Argument = Argument {
-    name: "gatk-config-file",
+    name: arg::GATK_CONFIG_FILE_OPTION,
     short: "",
     kind: "String",
     doc: "A configuration file to use with the GATK.",
@@ -1546,8 +1559,8 @@ pub(crate) fn parseGATKPath<'j>(
 
 #[allow(non_upper_case_globals)]
 pub(crate) const useJdkDeflater: Argument = Argument {
-    name: "use-jdk-deflater",
-    short: "jdk-deflater",
+    name: arg::USE_JDK_DEFLATER_LONG_NAME,
+    short: arg::USE_JDK_DEFLATER_SHORT_NAME,
     kind: "Boolean",
     cardinality: Cardinality::Bool,
     doc: "Whether to use the JdkDeflater (as opposed to IntelDeflater)",
@@ -1555,8 +1568,8 @@ pub(crate) const useJdkDeflater: Argument = Argument {
 
 #[allow(non_upper_case_globals)]
 pub(crate) const useJdkInflater: Argument = Argument {
-    name: "use-jdk-inflater",
-    short: "jdk-inflater",
+    name: arg::USE_JDK_INFLATER_LONG_NAME,
+    short: arg::USE_JDK_INFLATER_SHORT_NAME,
     kind: "Boolean",
     cardinality: Cardinality::Bool,
     doc: "Whether to use the JdkInflater (as opposed to IntelInflater)",
@@ -1770,13 +1783,15 @@ impl CommonOptions {
             let val = values.into_iter().next();
             let flag = val.as_ref().is_some_and(|v| v.eq_ignore_ascii_case("true"));
             match field.name {
-                "QUIET" => options.quiet = flag,
-                "tmp-dir" => options.tmp_dir = val,
-                "use-jdk-inflater" => options.jdk_inflater = flag,
-                "use-jdk-deflater" => options.jdk_deflater = flag,
-                "verbosity" => options.verbosity = verbosityValue(env, field, val.as_deref())?,
-                "gcs-max-retries" => options.retries = integerValue(env, field, val.as_deref())?,
-                "gcs-project-for-requester-pays" => options.payer = val,
+                // Main applies this configuration before Barclay binds the command fields.
+                arg::GATK_CONFIG_FILE_OPTION => {}
+                arg::QUIET_NAME => options.quiet = flag,
+                arg::TMP_DIR_NAME => options.tmp_dir = val,
+                arg::USE_JDK_INFLATER_LONG_NAME => options.jdk_inflater = flag,
+                arg::USE_JDK_DEFLATER_LONG_NAME => options.jdk_deflater = flag,
+                arg::VERBOSITY_NAME => options.verbosity = verbosityValue(env, field, val.as_deref())?,
+                arg::NIO_MAX_REOPENS_LONG_NAME => options.retries = integerValue(env, field, val.as_deref())?,
+                arg::NIO_PROJECT_FOR_REQUESTER_PAYS_LONG_NAME => options.payer = val,
                 _ => tool.bind(env, field, val)?,
             }
         }

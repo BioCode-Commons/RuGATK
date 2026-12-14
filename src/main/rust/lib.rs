@@ -376,6 +376,10 @@ mod pileup_codec;
 mod annotated_codec;
 
 #[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/cmdline/StandardArgumentDefinitions.rs"]
+mod standard_argument_definitions;
+
+#[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/cmdline/CommandLineProgram.rs"]
 mod command_line_program;
 

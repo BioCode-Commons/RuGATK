@@ -3,7 +3,11 @@
 use crate::base_utils::{BaseSubstitutionType, SNPSubstitutionType};
 use jni::{
     errors::{Error, Result},
-    objects::{JByteArray, JObject, JString},
+    objects::{
+        GlobalRef, JByteArray, JClass, JMethodID, JObject, JStaticMethodID, JString, JValue,
+        WeakRef,
+    },
+    signature::{Primitive, ReturnType},
     JNIEnv,
 };
 
@@ -226,4 +230,1317 @@ pub(crate) fn getDefaultVCFHeaderLines<'j>(
         env.call_method(&lines, "add", "(Ljava/lang/Object;)Z", &[(&line).into()])?;
     }
     Ok(lines)
+}
+
+/// Build the padded allele sequences, normalize them and retain HTSJDK's allele/hash ordering.
+pub fn leftAlignAndTrim<'j>(
+    env: &mut JNIEnv<'j>,
+    vc: &JObject<'j>,
+    reference: &JObject,
+    maxLeadingBases: i32,
+    trim: bool,
+) -> Result<JObject<'j>> {
+    if !env.call_method(vc, "isIndel", "()Z", &[])?.z()? || maxLeadingBases <= 0 {
+        return env.new_local_ref(vc);
+    }
+    leftAlignAndTrimIndel(env, vc, reference, maxLeadingBases, trim)
+}
+
+struct IndelReadMethods {
+    interval_class: WeakRef,
+    interval_constructor: JMethodID,
+    start: JMethodID,
+    end: JMethodID,
+    contig: JMethodID,
+    alleles: JMethodID,
+    list_size: JMethodID,
+    list_get: JMethodID,
+    reference_bases: JMethodID,
+    allele_class: WeakRef,
+    allele_length: JMethodID,
+    allele_bases: JMethodID,
+}
+
+impl IndelReadMethods {
+    fn resolve(env: &mut JNIEnv, interval: &JClass) -> Result<Self> {
+        let vc = env.find_class("htsjdk/variant/variantcontext/VariantContext")?;
+        let allele = env.find_class("htsjdk/variant/variantcontext/Allele")?;
+        let list = env.find_class("java/util/List")?;
+        Ok(Self {
+            interval_class: env
+                .new_weak_ref(interval)?
+                .ok_or(Error::NullPtr("SimpleInterval class"))?,
+            interval_constructor: env.get_method_id(
+                interval,
+                "<init>",
+                "(Ljava/lang/String;II)V",
+            )?,
+            start: env.get_method_id(&vc, "getStart", "()I")?,
+            end: env.get_method_id(&vc, "getEnd", "()I")?,
+            contig: env.get_method_id(&vc, "getContig", "()Ljava/lang/String;")?,
+            alleles: env.get_method_id(&vc, "getAlleles", "()Ljava/util/List;")?,
+            list_size: env.get_method_id(&list, "size", "()I")?,
+            list_get: env.get_method_id(&list, "get", "(I)Ljava/lang/Object;")?,
+            reference_bases: env.get_method_id(
+                "org/broadinstitute/hellbender/engine/ReferenceContext",
+                "getBases",
+                "(Lorg/broadinstitute/hellbender/utils/SimpleInterval;)[B",
+            )?,
+            allele_class: env
+                .new_weak_ref(&allele)?
+                .ok_or(Error::NullPtr("Allele class"))?,
+            allele_length: env.get_method_id(&allele, "length", "()I")?,
+            allele_bases: env.get_method_id(&allele, "getBases", "()[B")?,
+        })
+    }
+}
+
+pub(crate) fn leftAlignAndTrimIndel<'j>(
+    env: &mut JNIEnv<'j>,
+    vc: &JObject<'j>,
+    reference: &JObject,
+    maxLeadingBases: i32,
+    trim: bool,
+) -> Result<JObject<'j>> {
+    static FIRST: std::sync::OnceLock<IndelReadMethods> = std::sync::OnceLock::new();
+    let interval = env.find_class("org/broadinstitute/hellbender/utils/SimpleInterval")?;
+    if let Some(methods) = FIRST.get() {
+        if methods.interval_class.is_same_object(env, &interval)? {
+            return normalizeIndel(
+                env,
+                vc,
+                reference,
+                maxLeadingBases,
+                trim,
+                &interval,
+                methods,
+            );
+        }
+    }
+    let methods = IndelReadMethods::resolve(env, &interval)?;
+    match FIRST.set(methods) {
+        Ok(()) => normalizeIndel(
+            env,
+            vc,
+            reference,
+            maxLeadingBases,
+            trim,
+            &interval,
+            FIRST.get().expect("initialized indel methods"),
+        ),
+        Err(methods) => normalizeIndel(
+            env,
+            vc,
+            reference,
+            maxLeadingBases,
+            trim,
+            &interval,
+            &methods,
+        ),
+    }
+}
+
+fn normalizeIndel<'j>(
+    env: &mut JNIEnv<'j>,
+    vc: &JObject<'j>,
+    reference: &JObject,
+    maxLeadingBases: i32,
+    trim: bool,
+    interval_class: &JClass,
+    m: &IndelReadMethods,
+) -> Result<JObject<'j>> {
+    let allele_class = JClass::from(
+        m.allele_class
+            .upgrade_local(env)?
+            .ok_or(Error::NullPtr("Allele class"))?,
+    );
+    let mut leading = maxLeadingBases.min(10);
+    loop {
+        // Match upstream's virtual property reads when the reference window expands.
+        // These IDs are declared by the original classes and the loader stays live during this call.
+        let start = unsafe {
+            env.call_method_unchecked(vc, m.start, ReturnType::Primitive(Primitive::Int), &[])
+        }?
+        .i()?;
+        let refStart = start.wrapping_sub(leading).max(1);
+        let contig =
+            unsafe { env.call_method_unchecked(vc, m.contig, ReturnType::Object, &[]) }?.l()?;
+        let end = unsafe {
+            env.call_method_unchecked(vc, m.end, ReturnType::Primitive(Primitive::Int), &[])
+        }?
+        .i()?;
+        let interval = unsafe {
+            env.new_object_unchecked(
+                interval_class,
+                m.interval_constructor,
+                &[
+                    JValue::from(&contig).as_jni(),
+                    JValue::from(refStart).as_jni(),
+                    JValue::from(end).as_jni(),
+                ],
+            )
+        }?;
+        if reference.is_null() {
+            return crate::annotation_trace::null_error(env, "Cannot invoke \"org.broadinstitute.hellbender.engine.ReferenceContext.getBases(org.broadinstitute.hellbender.utils.SimpleInterval)\" because \"ref\" is null");
+        }
+        let bases = JByteArray::from(
+            unsafe {
+                env.call_method_unchecked(
+                    reference,
+                    m.reference_bases,
+                    ReturnType::Object,
+                    &[JValue::from(&interval).as_jni()],
+                )
+            }?
+            .l()?,
+        );
+        let refSeq = env.convert_byte_array(&bases)?;
+        let observed_start = unsafe {
+            env.call_method_unchecked(vc, m.start, ReturnType::Primitive(Primitive::Int), &[])
+        }?
+        .i()?;
+        let offset = observed_start.wrapping_sub(refStart);
+        let alleles =
+            unsafe { env.call_method_unchecked(vc, m.alleles, ReturnType::Object, &[]) }?.l()?;
+        if alleles.is_null() {
+            return crate::annotation_trace::null_error(env, "Cannot invoke \"java.util.List.stream()\" because the return value of \"htsjdk.variant.variantcontext.VariantContext.getAlleles()\" is null");
+        }
+        let count = unsafe {
+            env.call_method_unchecked(
+                &alleles,
+                m.list_size,
+                ReturnType::Primitive(Primitive::Int),
+                &[],
+            )
+        }?
+        .i()?;
+        let mut sequences = Vec::with_capacity(count as usize);
+
+        let mut ranges = Vec::with_capacity(count as usize);
+
+        for n in 0..count {
+            let (sequence, range) = env.with_local_frame(8, |env| -> Result<_> {
+                let allele = unsafe { env.call_method_unchecked(&alleles,m.list_get,ReturnType::Object,
+                    &[JValue::from(n).as_jni()]) }?.l()?;
+                // Lists are erased. Use an ID on a non-null receiver only after checking the released interface.
+                let typed = !allele.is_null() && env.is_instance_of(&allele, &allele_class)?;
+                let length = if typed {
+                    unsafe { env.call_method_unchecked(&allele,m.allele_length,ReturnType::Primitive(Primitive::Int),&[]) }?.i()?
+                } else {
+                    env.call_method(&allele, "length", "()I", &[])?.i()?
+                };
+
+                let total = offset.wrapping_add(length);
+
+                if total < 0 {
+                    env.throw_new("java/lang/NegativeArraySizeException", total.to_string())?;
+
+                    return Err(Error::JavaException);
+                }
+                let mut sequence = vec![0; total as usize];
+
+                if offset > refSeq.len() as i32 {
+                    env.throw_new(
+                        "java/lang/ArrayIndexOutOfBoundsException",
+                        format!(
+                            "arraycopy: last source index {offset} out of bounds for byte[{}]",
+                            refSeq.len()
+                        ),
+                    )?;
+
+                    return Err(Error::JavaException);
+                }
+                sequence[..offset as usize].copy_from_slice(&refSeq[..offset as usize]);
+
+                let array = if typed {
+                    unsafe { env.call_method_unchecked(&allele,m.allele_bases,ReturnType::Object,&[]) }?.l()?
+                } else {
+                    env.call_method(&allele, "getBases", "()[B", &[])?.l()?
+                };
+                let a = JByteArray::from(array);
+                let available = env.get_array_length(&a)?;
+                if length > available {
+                    env.throw_new("java/lang/ArrayIndexOutOfBoundsException",format!(
+                        "arraycopy: last source index {length} out of bounds for byte[{available}]"))?;
+                    return Err(Error::JavaException);
+                }
+                let suffix = &mut sequence[offset as usize..];
+                // Java jbyte and Rust u8 have identical layout and all bit patterns are valid.
+                let suffix = unsafe { std::slice::from_raw_parts_mut(suffix.as_mut_ptr().cast::<i8>(),suffix.len()) };
+                env.get_byte_array_region(&a,0,suffix)?;
+                Ok((sequence, offset + 1..total))
+            })?;
+
+            sequences.push(sequence);
+
+            ranges.push(range);
+        }
+        if ranges.iter().any(|r| r.start > r.end) {
+            env.throw_new(
+                "java/lang/IllegalArgumentException",
+                "the range size cannot be negative",
+            )?;
+
+            return Err(Error::JavaException);
+        }
+        let (left, right) =
+            crate::alignment_utils::normalizeAlleles(&sequences, &mut ranges, offset, trim)
+                .map_err(|e| {
+                    let class = match e {
+                        crate::alignment_utils::AlignmentError::ArrayIndexOutOfBounds(_) => {
+                            "java/lang/ArrayIndexOutOfBoundsException"
+                        }
+                        _ => "java/lang/IllegalArgumentException",
+                    };
+
+                    let _ = env.throw_new(class, e.to_string());
+
+                    Error::JavaException
+                })?;
+
+        if left == 0 && right == 0 {
+            return env.new_local_ref(vc);
+        }
+        if left == offset && leading < maxLeadingBases {
+            leading = leading.wrapping_mul(2).min(maxLeadingBases);
+
+            env.delete_local_ref(interval)?;
+
+            env.delete_local_ref(bases)?;
+
+            continue;
+        }
+        let map = env.new_object("java/util/HashMap", "()V", &[])?;
+
+        for (n, sequence) in sequences.iter().enumerate() {
+            env.with_local_frame(8, |env| -> Result<()> {
+                let orig = env
+                    .call_method(
+                        &alleles,
+                        "get",
+                        "(I)Ljava/lang/Object;",
+                        &[(n as i32).into()],
+                    )?
+                    .l()?;
+
+                let normalized = env.byte_array_from_slice(
+                    &sequence[(offset - left) as usize..(sequence.len() as i32 - right) as usize],
+                )?;
+
+                let allele = env
+                    .call_static_method(
+                        "htsjdk/variant/variantcontext/Allele",
+                        "create",
+                        "([BZ)Lhtsjdk/variant/variantcontext/Allele;",
+                        &[(&normalized).into(), (n == 0).into()],
+                    )?
+                    .l()?;
+
+                env.call_method(
+                    &map,
+                    "put",
+                    "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                    &[(&orig).into(), (&allele).into()],
+                )?;
+
+                Ok(())
+            })?;
+        }
+        let samples = env.call_method(vc, "getNSamples", "()I", &[])?.i()?;
+
+        let newGenotypes = env
+            .call_static_method(
+                "htsjdk/variant/variantcontext/GenotypesContext",
+                "create",
+                "(I)Lhtsjdk/variant/variantcontext/GenotypesContext;",
+                &[samples.into()],
+            )?
+            .l()?;
+
+        let genotypes = env
+            .call_method(
+                vc,
+                "getGenotypes",
+                "()Lhtsjdk/variant/variantcontext/GenotypesContext;",
+                &[],
+            )?
+            .l()?;
+
+        let iterator = env
+            .call_method(&genotypes, "iterator", "()Ljava/util/Iterator;", &[])?
+            .l()?;
+
+        let no_call = env
+            .get_static_field(
+                "htsjdk/variant/variantcontext/Allele",
+                "NO_CALL",
+                "Lhtsjdk/variant/variantcontext/Allele;",
+            )?
+            .l()?;
+
+        while env.call_method(&iterator, "hasNext", "()Z", &[])?.z()? {
+            env.with_local_frame(24, |env| -> Result<()> {
+                let genotype = env
+                    .call_method(&iterator, "next", "()Ljava/lang/Object;", &[])?
+                    .l()?;
+
+                let original = env
+                    .call_method(&genotype, "getAlleles", "()Ljava/util/List;", &[])?
+                    .l()?;
+
+                let iter = env
+                    .call_method(&original, "iterator", "()Ljava/util/Iterator;", &[])?
+                    .l()?;
+
+                let newAlleles = env.new_object("java/util/ArrayList", "()V", &[])?;
+
+                while env.call_method(&iter, "hasNext", "()Z", &[])?.z()? {
+                    env.with_local_frame(4, |env| -> Result<()> {
+                        let a = env
+                            .call_method(&iter, "next", "()Ljava/lang/Object;", &[])?
+                            .l()?;
+
+                        let mapped = env
+                            .call_method(
+                                &map,
+                                "getOrDefault",
+                                "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                                &[(&a).into(), (&no_call).into()],
+                            )?
+                            .l()?;
+
+                        env.call_method(
+                            &newAlleles,
+                            "add",
+                            "(Ljava/lang/Object;)Z",
+                            &[(&mapped).into()],
+                        )?;
+
+                        Ok(())
+                    })?;
+                }
+                let b = env.new_object(
+                    "htsjdk/variant/variantcontext/GenotypeBuilder",
+                    "(Lhtsjdk/variant/variantcontext/Genotype;)V",
+                    &[(&genotype).into()],
+                )?;
+
+                env.call_method(
+                    &b,
+                    "alleles",
+                    "(Ljava/util/List;)Lhtsjdk/variant/variantcontext/GenotypeBuilder;",
+                    &[(&newAlleles).into()],
+                )?;
+
+                let g = env
+                    .call_method(
+                        &b,
+                        "make",
+                        "()Lhtsjdk/variant/variantcontext/Genotype;",
+                        &[],
+                    )?
+                    .l()?;
+
+                env.call_method(
+                    &newGenotypes,
+                    "add",
+                    "(Lhtsjdk/variant/variantcontext/Genotype;)Z",
+                    &[(&g).into()],
+                )?;
+
+                Ok(())
+            })?;
+        }
+        let builder = env.new_object(
+            "htsjdk/variant/variantcontext/VariantContextBuilder",
+            "(Lhtsjdk/variant/variantcontext/VariantContext;)V",
+            &[vc.into()],
+        )?;
+
+        for (name, value) in [
+            ("start", start.wrapping_sub(left)),
+            ("stop", end.wrapping_sub(right)),
+        ] {
+            env.call_method(
+                &builder,
+                name,
+                "(J)Lhtsjdk/variant/variantcontext/VariantContextBuilder;",
+                &[i64::from(value).into()],
+            )?;
+        }
+        let values = env
+            .call_method(&map, "values", "()Ljava/util/Collection;", &[])?
+            .l()?;
+
+        env.call_method(
+            &builder,
+            "alleles",
+            "(Ljava/util/Collection;)Lhtsjdk/variant/variantcontext/VariantContextBuilder;",
+            &[(&values).into()],
+        )?;
+
+        env.call_method(&builder,"genotypes","(Lhtsjdk/variant/variantcontext/GenotypesContext;)Lhtsjdk/variant/variantcontext/VariantContextBuilder;",&[(&newGenotypes).into()])?;
+
+        return env
+            .call_method(
+                builder,
+                "make",
+                "()Lhtsjdk/variant/variantcontext/VariantContext;",
+                &[],
+            )?
+            .l();
+    }
+}
+
+pub fn addChromosomeCountsToHeader(env: &mut JNIEnv, lines: &JObject) -> Result<()> {
+    for key in ["AC", "AN", "AF"] {
+        let key = env.new_string(key)?;
+
+        let line = env
+            .call_static_method(
+                "htsjdk/variant/vcf/VCFStandardHeaderLines",
+                "getInfoLine",
+                "(Ljava/lang/String;)Lhtsjdk/variant/vcf/VCFInfoHeaderLine;",
+                &[(&key).into()],
+            )?
+            .l()?;
+
+        env.call_method(lines, "add", "(Ljava/lang/Object;)Z", &[(&line).into()])?;
+    }
+    Ok(())
+}
+
+const ALLELE_SUBSETTING: &str =
+    "org/broadinstitute/hellbender/tools/walkers/genotyper/AlleleSubsettingUtils";
+
+const ASSIGNMENT: &str =
+    "org/broadinstitute/hellbender/tools/walkers/genotyper/GenotypeAssignmentMethod";
+
+const ASSIGNMENT_SIG: &str =
+    "Lorg/broadinstitute/hellbender/tools/walkers/genotyper/GenotypeAssignmentMethod;";
+
+fn hasHetNonRef(env: &mut JNIEnv, genotypes: &JObject) -> Result<bool> {
+    let it = env
+        .call_method(genotypes, "iterator", "()Ljava/util/Iterator;", &[])?
+        .l()?;
+
+    while env.call_method(&it, "hasNext", "()Z", &[])?.z()? {
+        let g = env
+            .call_method(&it, "next", "()Ljava/lang/Object;", &[])?
+            .l()?;
+
+        let het = env.call_method(&g, "isHetNonRef", "()Z", &[])?.z()?;
+
+        env.delete_local_ref(g)?;
+
+        if het {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn biallelic_alleles<'j>(env: &mut JNIEnv<'j>, vc: &JObject, alt: &JObject) -> Result<JObject<'j>> {
+    let reference = env
+        .call_method(
+            vc,
+            "getReference",
+            "()Lhtsjdk/variant/variantcontext/Allele;",
+            &[],
+        )?
+        .l()?;
+
+    let array = env.new_object_array(2, "htsjdk/variant/variantcontext/Allele", JObject::null())?;
+
+    env.set_object_array_element(&array, 0, &reference)?;
+
+    env.set_object_array_element(&array, 1, alt)?;
+
+    env.call_static_method(
+        "java/util/Arrays",
+        "asList",
+        "([Ljava/lang/Object;)Ljava/util/List;",
+        &[(&array).into()],
+    )?
+    .l()
+}
+
+pub fn splitVariantContextToBiallelics<'j>(
+    env: &mut JNIEnv<'j>,
+    vc: &JObject,
+    trimLeft: bool,
+    genotypeAssignmentMethod: &JObject,
+    keepOriginalChrCounts: bool,
+) -> Result<JObject<'j>> {
+    non_null(env, vc)?;
+
+    if !env.call_method(vc, "isVariant", "()Z", &[])?.z()? {
+        return env
+            .call_static_method(
+                "java/util/Collections",
+                "emptyList",
+                "()Ljava/util/List;",
+                &[],
+            )?
+            .l();
+    }
+    if env.call_method(vc, "isBiallelic", "()Z", &[])?.z()? {
+        return env
+            .call_static_method(
+                "java/util/Collections",
+                "singletonList",
+                "(Ljava/lang/Object;)Ljava/util/List;",
+                &[vc.into()],
+            )?
+            .l();
+    }
+    splitMultiallelic(
+        env,
+        vc,
+        trimLeft,
+        genotypeAssignmentMethod,
+        keepOriginalChrCounts,
+    )
+}
+
+// Java strings and the pinned HTSJDK builder retain their declared virtual behavior.
+struct SplitInfoAttributes {
+    owner: WeakRef,
+    key_set: JMethodID,
+    iterator: JMethodID,
+    has_next: JMethodID,
+    next_string: JStaticMethodID,
+    equals: JMethodID,
+    remove: JMethodID,
+    counts: [GlobalRef; 3],
+}
+
+impl SplitInfoAttributes {
+    fn resolve(env: &mut JNIEnv, owner: &JClass) -> Result<Self> {
+        let key = |env: &mut JNIEnv, text: &str| -> Result<GlobalRef> {
+            env.new_global_ref(env.new_string(text)?)
+        };
+        Ok(Self {
+            owner: env
+                .new_weak_ref(owner)?
+                .ok_or(Error::NullPtr("LeftAlignAndTrimVariants class"))?,
+            key_set: env.get_method_id("java/util/Map", "keySet", "()Ljava/util/Set;")?,
+            iterator: env.get_method_id("java/util/Set", "iterator", "()Ljava/util/Iterator;")?,
+            has_next: env.get_method_id("java/util/Iterator", "hasNext", "()Z")?,
+            next_string: env.get_static_method_id(
+                owner,
+                "rugatkNextInfoKey",
+                "(Ljava/util/Iterator;)Ljava/lang/String;",
+            )?,
+            equals: env.get_method_id("java/lang/String", "equals", "(Ljava/lang/Object;)Z")?,
+            remove: env.get_method_id(
+                "htsjdk/variant/variantcontext/VariantContextBuilder",
+                "rmAttribute",
+                "(Ljava/lang/String;)Lhtsjdk/variant/variantcontext/VariantContextBuilder;",
+            )?,
+            counts: [key(env, "AC")?, key(env, "AF")?, key(env, "AN")?],
+        })
+    }
+
+    fn removeInvalid(
+        &self,
+        env: &mut JNIEnv,
+        owner: &JClass,
+        vc: &JObject,
+        builder: &JObject,
+        drop_annotations: bool,
+    ) -> Result<()> {
+        let mut line = 1736;
+        let result = (|| -> Result<()> {
+            let attrs = env
+                .call_method(vc, "getAttributes", "()Ljava/util/Map;", &[])?
+                .l()?;
+            if attrs.is_null() {
+                return crate::annotation_trace::null_error(env, "Cannot invoke \"java.util.Map.keySet()\" because the return value of \"htsjdk.variant.variantcontext.VariantContext.getAttributes()\" is null");
+            }
+            // The map, set and iterator carry their original Java objects. The enhanced-for
+            // adapter performs the original checkcast before the native UTF-16 String.equals dispatch.
+            let set = unsafe {
+                env.call_method_unchecked(&attrs, self.key_set, ReturnType::Object, &[])
+            }?
+            .l()?;
+            if set.is_null() {
+                return crate::annotation_trace::null_error(env, "Cannot invoke \"java.util.Set.iterator()\" because the return value of \"java.util.Map.keySet()\" is null");
+            }
+            let it =
+                unsafe { env.call_method_unchecked(&set, self.iterator, ReturnType::Object, &[]) }?
+                    .l()?;
+            if it.is_null() {
+                return crate::annotation_trace::null_error(
+                    env,
+                    "Cannot invoke \"java.util.Iterator.hasNext()\" because \"<local10>\" is null",
+                );
+            }
+            while unsafe {
+                env.call_method_unchecked(
+                    &it,
+                    self.has_next,
+                    ReturnType::Primitive(Primitive::Boolean),
+                    &[],
+                )
+            }?
+            .z()?
+            {
+                let key = unsafe {
+                    env.call_static_method_unchecked(
+                        owner,
+                        self.next_string,
+                        ReturnType::Object,
+                        &[JValue::from(&it).as_jni()],
+                    )
+                }?
+                .l()?;
+                line = 1737;
+                if key.is_null() {
+                    return crate::annotation_trace::null_error(
+                        env,
+                        "Cannot invoke \"String.equals(Object)\" because \"key\" is null",
+                    );
+                }
+                let mut retain = false;
+                for count in &self.counts {
+                    if unsafe {
+                        env.call_method_unchecked(
+                            &key,
+                            self.equals,
+                            ReturnType::Primitive(Primitive::Boolean),
+                            &[JValue::from(count.as_obj()).as_jni()],
+                        )
+                    }?
+                    .z()?
+                    {
+                        retain = true;
+                        break;
+                    }
+                }
+                if !retain || drop_annotations {
+                    line = 1739;
+                    let discarded = unsafe {
+                        env.call_method_unchecked(
+                            builder,
+                            self.remove,
+                            ReturnType::Object,
+                            &[JValue::from(&key).as_jni()],
+                        )
+                    }?
+                    .l()?;
+                    env.delete_local_ref(discarded)?;
+                }
+                env.delete_local_ref(key)?;
+                line = 1736;
+            }
+            Ok(())
+        })();
+        if matches!(result, Err(Error::JavaException)) {
+            use crate::java_stack_trace::Site;
+            const WALKER: &str =
+                "org.broadinstitute.hellbender.tools.walkers.variantutils.LeftAlignAndTrimVariants";
+            const UTILS: &str =
+                "org.broadinstitute.hellbender.utils.variant.GATKVariantContextUtils";
+            crate::annotation_trace::restore(env, WALKER, "apply", "leftAlignApply", false, |_| {
+                vec![
+                    Site::new(
+                        UTILS,
+                        "splitVariantContextToBiallelics",
+                        "GATKVariantContextUtils.java",
+                        line,
+                    ),
+                    Site::new(WALKER, "apply", "LeftAlignAndTrimVariants.java", 221),
+                ]
+            });
+        }
+        result
+    }
+}
+
+fn withSplitAttributes<'j>(
+    env: &mut JNIEnv<'j>,
+    run: impl FnOnce(&mut JNIEnv<'j>, &JClass, &SplitInfoAttributes) -> Result<JObject<'j>>,
+) -> Result<JObject<'j>> {
+    static FIRST: std::sync::OnceLock<SplitInfoAttributes> = std::sync::OnceLock::new();
+    let owner = env.find_class(
+        "org/broadinstitute/hellbender/tools/walkers/variantutils/LeftAlignAndTrimVariants",
+    )?;
+    if let Some(m) = FIRST.get() {
+        if m.owner.is_same_object(env, &owner)? {
+            return run(env, &owner, m);
+        }
+    }
+    let members = SplitInfoAttributes::resolve(env, &owner)?;
+    match FIRST.set(members) {
+        Ok(()) => run(env, &owner, FIRST.get().expect("initialized INFO access")),
+        Err(m) => run(env, &owner, &m),
+    }
+}
+
+pub(crate) fn splitMultiallelic<'j>(
+    env: &mut JNIEnv<'j>,
+    vc: &JObject,
+    trimLeft: bool,
+    genotypeAssignmentMethod: &JObject,
+    keepOriginalChrCounts: bool,
+) -> Result<JObject<'j>> {
+    withSplitAttributes(env, |env, owner, members| {
+        splitMultiallelicWithMembers(
+            env,
+            vc,
+            trimLeft,
+            genotypeAssignmentMethod,
+            keepOriginalChrCounts,
+            owner,
+            members,
+        )
+    })
+}
+
+fn splitMultiallelicWithMembers<'j>(
+    env: &mut JNIEnv<'j>,
+    vc: &JObject,
+    trimLeft: bool,
+    genotypeAssignmentMethod: &JObject,
+    keepOriginalChrCounts: bool,
+    owner: &JClass,
+    members: &SplitInfoAttributes,
+) -> Result<JObject<'j>> {
+    let out = env.new_object("java/util/LinkedList", "()V", &[])?;
+
+    let gs = env
+        .call_method(
+            vc,
+            "getGenotypes",
+            "()Lhtsjdk/variant/variantcontext/GenotypesContext;",
+            &[],
+        )?
+        .l()?;
+
+    let nocall = env
+        .get_static_field(ASSIGNMENT, "SET_TO_NO_CALL_NO_ANNOTATIONS", ASSIGNMENT_SIG)?
+        .l()?;
+
+    let method = if hasHetNonRef(env, &gs)? {
+        &nocall
+    } else {
+        genotypeAssignmentMethod
+    };
+
+    let drop_annotations = env.is_same_object(method, &nocall)?;
+
+    let no_call = env
+        .get_static_field(ASSIGNMENT, "SET_TO_NO_CALL", ASSIGNMENT_SIG)?
+        .l()?;
+
+    let copy_info = !drop_annotations && !env.is_same_object(method, &no_call)?;
+
+    let alts = env
+        .call_method(vc, "getAlternateAlleles", "()Ljava/util/List;", &[])?
+        .l()?;
+
+    let it = env
+        .call_method(alts, "iterator", "()Ljava/util/Iterator;", &[])?
+        .l()?;
+
+    while env.call_method(&it, "hasNext", "()Z", &[])?.z()? {
+        env.with_local_frame(32,|env|->Result<()> {
+
+            let alt=env.call_method(&it,"next","()Ljava/lang/Object;",&[])?.l()?;
+
+            let builder=env.new_object("htsjdk/variant/variantcontext/VariantContextBuilder","(Lhtsjdk/variant/variantcontext/VariantContext;)V",&[vc.into()])?;
+
+            let pair=biallelic_alleles(env,vc,&alt)?;
+
+            env.call_method(&builder,"alleles","(Ljava/util/Collection;)Lhtsjdk/variant/variantcontext/VariantContextBuilder;",&[(&pair).into()])?;
+
+            members.removeInvalid(env, owner, vc, &builder, drop_annotations)?;
+
+            if copy_info {
+
+                crate::allele_subsetting_utils::addInfoFieldAnnotations(env,vc,&builder,keepOriginalChrCounts)?;
+
+}
+            // GATK calls this virtual accessor again for each alternate allele.
+            let genotypes=env.call_method(vc,"getGenotypes","()Lhtsjdk/variant/variantcontext/GenotypesContext;",&[])?.l()?;
+            let alleles=env.call_method(vc,"getAlleles","()Ljava/util/List;",&[])?.l()?;
+
+            let genotypes=env.call_static_method(ALLELE_SUBSETTING,"subsetAlleles","(Lhtsjdk/variant/variantcontext/GenotypesContext;ILjava/util/List;Ljava/util/List;Lorg/broadinstitute/hellbender/utils/genotyper/GenotypePriorCalculator;Lorg/broadinstitute/hellbender/tools/walkers/genotyper/GenotypeAssignmentMethod;)Lhtsjdk/variant/variantcontext/GenotypesContext;",&[(&genotypes).into(),2_i32.into(),(&alleles).into(),(&pair).into(),(&JObject::null()).into(),method.into()])?.l()?;
+
+            env.call_method(&builder,"genotypes","(Lhtsjdk/variant/variantcontext/GenotypesContext;)Lhtsjdk/variant/variantcontext/VariantContextBuilder;",&[(&genotypes).into()])?;
+
+            let v=env.call_method(&builder,"make","()Lhtsjdk/variant/variantcontext/VariantContext;",&[])?.l()?;
+
+            let trimmed=trimAlleles(env,&v,trimLeft,true)?;
+
+            env.call_method(&out,"add","(Ljava/lang/Object;)Z",&[(&trimmed).into()])?;
+
+            Ok(())
+})?;
+    }
+    Ok(out)
+}
+
+pub fn trimAlleles<'j>(
+    env: &mut JNIEnv<'j>,
+    vc: &JObject,
+    trimForward: bool,
+    trimReverse: bool,
+) -> Result<JObject<'j>> {
+    non_null(env, vc)?;
+
+    if env.call_method(vc, "getNAlleles", "()I", &[])?.i()? <= 1 {
+        return env.new_local_ref(vc);
+    }
+    let alleles = env
+        .call_method(vc, "getAlleles", "()Ljava/util/List;", &[])?
+        .l()?;
+
+    let n = env.call_method(&alleles, "size", "()I", &[])?.i()?;
+
+    let span = env
+        .get_static_field(
+            "htsjdk/variant/variantcontext/Allele",
+            "SPAN_DEL",
+            "Lhtsjdk/variant/variantcontext/Allele;",
+        )?
+        .l()?;
+
+    for i in 0..n {
+        let a = env
+            .call_method(&alleles, "get", "(I)Ljava/lang/Object;", &[i.into()])?
+            .l()?;
+
+        let stop = env.call_method(&a, "length", "()I", &[])?.i()? == 1
+            && !env
+                .call_method(&a, "equals", "(Ljava/lang/Object;)Z", &[(&span).into()])?
+                .z()?;
+
+        env.delete_local_ref(a)?;
+
+        if stop {
+            return env.new_local_ref(vc);
+        }
+    }
+    let mut seqs = Vec::new();
+
+    let mut ranges = Vec::new();
+
+    for i in 0..n {
+        env.with_local_frame(8, |env| -> Result<()> {
+            let a = env
+                .call_method(&alleles, "get", "(I)Ljava/lang/Object;", &[i.into()])?
+                .l()?;
+
+            if !env.call_method(&a, "isSymbolic", "()Z", &[])?.z()?
+                && !env
+                    .call_method(&a, "equals", "(Ljava/lang/Object;)Z", &[(&span).into()])?
+                    .z()?
+            {
+                let arr = JByteArray::from(env.call_method(&a, "getBases", "()[B", &[])?.l()?);
+
+                seqs.push(env.convert_byte_array(arr)?);
+
+                ranges.push(0..env.call_method(&a, "length", "()I", &[])?.i()?);
+            }
+            Ok(())
+        })?;
+    }
+    let (left, right) = crate::alignment_utils::normalizeAlleles(&seqs, &mut ranges, 0, true)
+        .map_err(|e| {
+            let _ = env.throw_new("java/lang/IllegalArgumentException", e.to_string());
+
+            Error::JavaException
+        })?;
+
+    let start_trim = -left;
+
+    let empty = ranges.iter().any(|r| r.is_empty());
+
+    let front = if trimForward {
+        start_trim - i32::from(empty && start_trim > 0)
+    } else {
+        0
+    };
+
+    let back = if trimReverse {
+        right - i32::from(empty && start_trim == 0)
+    } else {
+        0
+    };
+
+    if front == 0 && back == 0 {
+        return env.new_local_ref(vc);
+    }
+    let changed = env.new_object("java/util/LinkedList", "()V", &[])?;
+
+    let map = env.new_object("java/util/LinkedHashMap", "()V", &[])?;
+
+    for i in 0..n {
+        env.with_local_frame(12, |env| -> Result<()> {
+            let a = env
+                .call_method(&alleles, "get", "(I)Ljava/lang/Object;", &[i.into()])?
+                .l()?;
+
+            let dest = if env.call_method(&a, "isSymbolic", "()Z", &[])?.z()?
+                || env
+                    .call_method(&a, "equals", "(Ljava/lang/Object;)Z", &[(&span).into()])?
+                    .z()?
+            {
+                env.new_local_ref(&a)?
+            } else {
+                let bases = env.call_method(&a, "getBases", "()[B", &[])?.l()?;
+
+                let end = env.call_method(&a, "length", "()I", &[])?.i()? - back;
+
+                let bases = env
+                    .call_static_method(
+                        "java/util/Arrays",
+                        "copyOfRange",
+                        "([BII)[B",
+                        &[(&bases).into(), front.into(), end.into()],
+                    )?
+                    .l()?;
+
+                let is_ref = env.call_method(&a, "isReference", "()Z", &[])?.z()?;
+
+                env.call_static_method(
+                    "htsjdk/variant/variantcontext/Allele",
+                    "create",
+                    "([BZ)Lhtsjdk/variant/variantcontext/Allele;",
+                    &[(&bases).into(), is_ref.into()],
+                )?
+                .l()?
+            };
+
+            env.call_method(&changed, "add", "(Ljava/lang/Object;)Z", &[(&dest).into()])?;
+
+            env.call_method(
+                &map,
+                "put",
+                "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                &[(&a).into(), (&dest).into()],
+            )?;
+
+            Ok(())
+        })?;
+    }
+    let genotypes = env
+        .call_method(
+            vc,
+            "getGenotypes",
+            "()Lhtsjdk/variant/variantcontext/GenotypesContext;",
+            &[],
+        )?
+        .l()?;
+
+    let genotypes = updateGenotypesWithMappedAlleles(env, &genotypes, &map)?;
+
+    let start = env
+        .call_method(vc, "getStart", "()I", &[])?
+        .i()?
+        .wrapping_add(front);
+
+    let ref_allele = env
+        .call_method(&changed, "get", "(I)Ljava/lang/Object;", &[0_i32.into()])?
+        .l()?;
+
+    let length = env.call_method(ref_allele, "length", "()I", &[])?.i()?;
+
+    let b = env.new_object(
+        "htsjdk/variant/variantcontext/VariantContextBuilder",
+        "(Lhtsjdk/variant/variantcontext/VariantContext;)V",
+        &[vc.into()],
+    )?;
+
+    for (method, v) in [
+        ("start", start),
+        ("stop", start.wrapping_add(length).wrapping_sub(1)),
+    ] {
+        env.call_method(
+            &b,
+            method,
+            "(J)Lhtsjdk/variant/variantcontext/VariantContextBuilder;",
+            &[i64::from(v).into()],
+        )?;
+    }
+    env.call_method(
+        &b,
+        "alleles",
+        "(Ljava/util/Collection;)Lhtsjdk/variant/variantcontext/VariantContextBuilder;",
+        &[(&changed).into()],
+    )?;
+
+    env.call_method(&b,"genotypes","(Lhtsjdk/variant/variantcontext/GenotypesContext;)Lhtsjdk/variant/variantcontext/VariantContextBuilder;",&[(&genotypes).into()])?;
+
+    env.call_method(
+        b,
+        "make",
+        "()Lhtsjdk/variant/variantcontext/VariantContext;",
+        &[],
+    )?
+    .l()
+}
+
+fn updateGenotypesWithMappedAlleles<'j>(
+    env: &mut JNIEnv<'j>,
+    gs: &JObject,
+    map: &JObject,
+) -> Result<JObject<'j>> {
+    let n = env.call_method(gs, "size", "()I", &[])?.i()?;
+
+    let out = env
+        .call_static_method(
+            "htsjdk/variant/variantcontext/GenotypesContext",
+            "create",
+            "(I)Lhtsjdk/variant/variantcontext/GenotypesContext;",
+            &[n.into()],
+        )?
+        .l()?;
+
+    let it = env
+        .call_method(gs, "iterator", "()Ljava/util/Iterator;", &[])?
+        .l()?;
+
+    while env.call_method(&it, "hasNext", "()Z", &[])?.z()? {
+        env.with_local_frame(18, |env| -> Result<()> {
+            let g = env
+                .call_method(&it, "next", "()Ljava/lang/Object;", &[])?
+                .l()?;
+
+            let old = env
+                .call_method(&g, "getAlleles", "()Ljava/util/List;", &[])?
+                .l()?;
+
+            let ai = env
+                .call_method(old, "iterator", "()Ljava/util/Iterator;", &[])?
+                .l()?;
+
+            let changed = env.new_object("java/util/ArrayList", "()V", &[])?;
+
+            while env.call_method(&ai, "hasNext", "()Z", &[])?.z()? {
+                env.with_local_frame(4, |env| -> Result<()> {
+                    let a = env
+                        .call_method(&ai, "next", "()Ljava/lang/Object;", &[])?
+                        .l()?;
+
+                    let remapped = if env
+                        .call_method(map, "containsKey", "(Ljava/lang/Object;)Z", &[(&a).into()])?
+                        .z()?
+                    {
+                        env.call_method(
+                            map,
+                            "get",
+                            "(Ljava/lang/Object;)Ljava/lang/Object;",
+                            &[(&a).into()],
+                        )?
+                        .l()?
+                    } else {
+                        a
+                    };
+
+                    env.call_method(
+                        &changed,
+                        "add",
+                        "(Ljava/lang/Object;)Z",
+                        &[(&remapped).into()],
+                    )?;
+
+                    Ok(())
+                })?;
+            }
+            let b = env.new_object(
+                "htsjdk/variant/variantcontext/GenotypeBuilder",
+                "(Lhtsjdk/variant/variantcontext/Genotype;)V",
+                &[(&g).into()],
+            )?;
+
+            env.call_method(
+                &b,
+                "alleles",
+                "(Ljava/util/List;)Lhtsjdk/variant/variantcontext/GenotypeBuilder;",
+                &[(&changed).into()],
+            )?;
+
+            let dest = env
+                .call_method(b, "make", "()Lhtsjdk/variant/variantcontext/Genotype;", &[])?
+                .l()?;
+
+            env.call_method(
+                &out,
+                "add",
+                "(Lhtsjdk/variant/variantcontext/Genotype;)Z",
+                &[(&dest).into()],
+            )?;
+
+            Ok(())
+        })?;
+    }
+    Ok(out)
+}
+
+pub fn splitSomaticVariantContextToBiallelics<'j>(
+    env: &mut JNIEnv<'j>,
+    vc: &JObject,
+    trimLeft: bool,
+    header: &JObject,
+) -> Result<JObject<'j>> {
+    non_null(env, vc)?;
+
+    if !env.call_method(vc, "isVariant", "()Z", &[])?.z()?
+        || env.call_method(vc, "isBiallelic", "()Z", &[])?.z()?
+    {
+        return env
+            .call_static_method(
+                "java/util/Collections",
+                "singletonList",
+                "(Ljava/lang/Object;)Ljava/util/List;",
+                &[vc.into()],
+            )?
+            .l();
+    }
+    splitSomaticMultiallelic(env, vc, trimLeft, header)
+}
+
+// The enclosed release calls appear inside splitSomaticVariantContextToBiallelics in the Java source.
+// Suppressed exceptions and causes retain the same throwable objects as the pinned library.
+fn somaticResult<T>(env: &mut JNIEnv, result: Result<T>, line: i32) -> Result<T> {
+    if matches!(result, Err(Error::JavaException)) {
+        use crate::java_stack_trace::Site;
+
+        const TOOL: &str =
+            "org.broadinstitute.hellbender.tools.walkers.variantutils.LeftAlignAndTrimVariants";
+
+        const UTILS: &str = "org.broadinstitute.hellbender.utils.variant.GATKVariantContextUtils";
+
+        crate::annotation_trace::restore(env, TOOL, "apply", "leftAlignApply", false, |_| {
+            vec![
+                Site::new(
+                    UTILS,
+                    "splitSomaticVariantContextToBiallelics",
+                    "GATKVariantContextUtils.java",
+                    line,
+                ),
+                Site::new(TOOL, "apply", "LeftAlignAndTrimVariants.java", 219),
+            ]
+        });
+    }
+    result
+}
+
+pub(crate) fn splitSomaticMultiallelic<'j>(
+    env: &mut JNIEnv<'j>,
+    vc: &JObject,
+    trimLeft: bool,
+    header: &JObject,
+) -> Result<JObject<'j>> {
+    const UTILS: &str = "org/broadinstitute/hellbender/utils/variant/GATKVariantContextUtils";
+
+    let results = env.new_object("java/util/LinkedList", "()V", &[])?;
+
+    let special = env.new_object("java/util/ArrayList", "()V", &[])?;
+
+    let filter_key = env.new_string("AS_FilterStatus")?;
+
+    let sb = env.new_string("AS_SB_TABLE")?;
+
+    for value in [&filter_key, &sb] {
+        env.call_method(&special, "add", "(Ljava/lang/Object;)Z", &[value.into()])?;
+    }
+    let attrs = env.call_static_method(UTILS, "splitAttributesIntoPerAlleleLists",
+        "(Lhtsjdk/variant/variantcontext/VariantContext;Ljava/util/List;Lhtsjdk/variant/vcf/VCFHeader;)Ljava/util/List;",
+        &[vc.into(), (&special).into(), header.into()]);
+
+    let attrs = somaticResult(env, attrs, 1606)?.l()?;
+
+    for (method, line) in [("splitASSBTable", 1607), ("splitASFilters", 1608)] {
+        let result = env.call_static_method(
+            UTILS,
+            method,
+            "(Lhtsjdk/variant/variantcontext/VariantContext;Ljava/util/List;)V",
+            &[vc.into(), (&attrs).into()],
+        );
+
+        somaticResult(env, result, line)?;
+    }
+    let ai = env
+        .call_method(attrs, "listIterator", "()Ljava/util/ListIterator;", &[])?
+        .l()?;
+
+    let alts = env
+        .call_method(vc, "getAlternateAlleles", "()Ljava/util/List;", &[])?
+        .l()?;
+
+    let it = env
+        .call_method(alts, "iterator", "()Ljava/util/Iterator;", &[])?
+        .l()?;
+
+    while env.call_method(&it, "hasNext", "()Z", &[])?.z()? {
+        env.with_local_frame(40,|env|->Result<()> {
+
+            let alt=env.call_method(&it,"next","()Ljava/lang/Object;",&[])?.l()?;
+
+            let b=env.new_object("htsjdk/variant/variantcontext/VariantContextBuilder","(Lhtsjdk/variant/variantcontext/VariantContext;)V",&[vc.into()])?;
+
+            let pair=biallelic_alleles(env,vc,&alt)?;
+
+            env.call_method(&b,"alleles","(Ljava/util/Collection;)Lhtsjdk/variant/variantcontext/VariantContextBuilder;",&[(&pair).into()])?;
+
+            let attrs=env.call_method(&ai,"next","()Ljava/lang/Object;",&[])?.l()?;
+
+            env.call_method(&b,"attributes","(Ljava/util/Map;)Lhtsjdk/variant/variantcontext/VariantContextBuilder;",&[(&attrs).into()])?;
+
+            let filter=env.call_method(&attrs,"get","(Ljava/lang/Object;)Ljava/lang/Object;",&[(&filter_key).into()])?.l()?;
+
+            if !filter.is_null() && !env.call_method(&filter,"isEmpty","()Z",&[])?.z()? {
+
+                let mut apply=true;
+
+                for skip in [".","SITE","PASS"] {
+let skip=env.new_string(skip)?;
+if env.call_method(&filter,"equals","(Ljava/lang/Object;)Z",&[(&skip).into()])?.z()? {
+apply=false;
+break;
+}
+}
+                if apply {
+
+                    let decoded=env.call_static_method("org/broadinstitute/hellbender/tools/walkers/annotator/AnnotationUtils","decodeAnyASList","(Ljava/lang/String;)Ljava/util/List;",&[(&filter).into()])?.l()?;
+
+                    let di=env.call_method(decoded,"iterator","()Ljava/util/Iterator;",&[])?.l()?;
+
+                    while env.call_method(&di,"hasNext","()Z",&[])?.z()? {
+
+                        let f=env.call_method(&di,"next","()Ljava/lang/Object;",&[])?.l()?;
+
+                        env.call_method(&b,"filter","(Ljava/lang/String;)Lhtsjdk/variant/variantcontext/VariantContextBuilder;",&[(&f).into()])?;
+env.delete_local_ref(f)?;
+
+}
+}
+}
+            let index=env.call_method(vc,"getAlleleIndex","(Lhtsjdk/variant/variantcontext/Allele;)I",&[(&alt).into()])?.i()?;
+
+            let gs=env.call_method(vc,"getGenotypes","()Lhtsjdk/variant/variantcontext/GenotypesContext;",&[])?.l()?;
+
+            let indices=env.new_int_array(2)?;
+env.set_int_array_region(&indices,0,&[0,index])?;
+
+            let subset=env.call_static_method(ALLELE_SUBSETTING,"subsetSomaticAlleles","(Lhtsjdk/variant/vcf/VCFHeader;Lhtsjdk/variant/variantcontext/GenotypesContext;Ljava/util/List;[I)Lhtsjdk/variant/variantcontext/GenotypesContext;",&[header.into(),(&gs).into(),(&pair).into(),(&indices).into()]);
+
+            let subset=somaticResult(env,subset,1629)?.l()?;
+
+            env.call_method(&b,"genotypes","(Lhtsjdk/variant/variantcontext/GenotypesContext;)Lhtsjdk/variant/variantcontext/VariantContextBuilder;",&[(&subset).into()])?;
+
+            let split=env.call_method(&b,"make","()Lhtsjdk/variant/variantcontext/VariantContext;",&[])?.l()?;
+
+            let trimmed=trimAlleles(env,&split,trimLeft,true)?;
+
+            env.call_method(&results,"add","(Ljava/lang/Object;)Z",&[(&trimmed).into()])?;
+
+            Ok(())
+})?;
+    }
+    Ok(results)
 }

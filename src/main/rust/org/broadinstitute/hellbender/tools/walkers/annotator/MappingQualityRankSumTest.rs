@@ -102,7 +102,7 @@ fn restore_site(env: &mut JNIEnv, replacement: &[Site]) {
                 let native = e.get_object_array_element(&trace, i)?;
                 let caller = e.get_object_array_element(&trace, i + 1)?;
                 Ok(text(e, &native, "getClassName")?
-                    == "org.broadinstitute.hellbender.rust.Annotations"
+                    == "org.rugatk.bindings.Annotations"
                     && text(e, &native, "getMethodName")? == "mappingQualityRankSumElement"
                     && text(e, &caller, "getClassName")? == OWNER
                     && text(e, &caller, "getMethodName")? == "getElementForRead")

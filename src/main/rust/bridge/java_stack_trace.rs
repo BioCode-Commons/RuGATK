@@ -8,6 +8,7 @@ use jni::{
 
 #[derive(Clone, Copy)]
 pub(crate) struct Site {
+    module: Option<&'static str>,
     pub class: &'static str,
     pub method: &'static str,
     pub file: &'static str,
@@ -22,6 +23,7 @@ impl Site {
         line: i32,
     ) -> Self {
         Self {
+            module: None,
             class,
             method,
             file,
@@ -29,10 +31,29 @@ impl Site {
         }
     }
 
+    pub(crate) const fn java_base(
+        class: &'static str,
+        method: &'static str,
+        file: &'static str,
+        line: i32,
+    ) -> Self {
+        Self {
+            module: Some("java.base"),
+            ..Self::new(class, method, file, line)
+        }
+    }
+
     pub(crate) fn element<'j>(self, env: &mut JNIEnv<'j>) -> HtsResult<JObject<'j>> {
         let owner = env.new_string(self.class)?;
         let method = env.new_string(self.method)?;
         let file = env.new_string(self.file)?;
+        if let Some(module) = self.module {
+            let module = env.new_string(module)?;
+            let null = JObject::null();
+            return Ok(env.new_object("java/lang/StackTraceElement",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V",
+                &[(&null).into(), (&module).into(), (&null).into(), (&owner).into(), (&method).into(), (&file).into(), self.line.into()])?);
+        }
         Ok(env.new_object(
             "java/lang/StackTraceElement",
             "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V",
@@ -43,9 +64,7 @@ impl Site {
                 self.line.into(),
             ],
         )?)
-    }
-
-    // Java callback invocations already carry a native frame at the true position of the call.
+    }    // Java callback invocations already carry a native frame at the true position of the call.
     // Replace that frame while preserving the actual JDK provider and stream frames around it.
     pub(crate) fn callback_frame(self, env: &mut JNIEnv, throwable: &JObject) -> HtsResult<()> {
         let stack = JObjectArray::from(
@@ -107,7 +126,8 @@ impl Site {
         // A Rust-only constructor has no JVM. These source locations are supplied at its actual propagation points.
         write!(
             error.1,
-            "\n\tat {}.{}({}:{})",
+            "\n\tat {}{}{}.{}({}:{})",
+            self.module.unwrap_or(""), if self.module.is_some() { "/" } else { "" },
             self.class, self.method, self.file, self.line
         )
         .expect("format into String");

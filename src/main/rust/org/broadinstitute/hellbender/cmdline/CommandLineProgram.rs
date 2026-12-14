@@ -460,7 +460,7 @@ pub(crate) enum ParsedArguments<'arguments> {
     Version,
     Values(Vec<(&'arguments Argument, Vec<String>)>, BTreeMap<&'static str,Vec<Option<String>>>),
 }
-fn strings(env: &mut JNIEnv, list: &JObject) -> HtsResult<Vec<String>> {
+pub(crate) fn strings(env: &mut JNIEnv, list: &JObject) -> HtsResult<Vec<String>> {
     let size = env.call_method(list, "size", "()I", &[])?.i()?;
     (0..size)
         .map(|idx| {
@@ -473,7 +473,7 @@ fn strings(env: &mut JNIEnv, list: &JObject) -> HtsResult<Vec<String>> {
         })
         .collect()
 }
-fn flag_set(env: &mut JNIEnv, parser: &JObject, options: &JObject, name: &str) -> HtsResult<bool> {
+pub(crate) fn flag_set(env: &mut JNIEnv, parser: &JObject, options: &JObject, name: &str) -> HtsResult<bool> {
     let key = env.new_string(name)?;
     Ok(env
         .call_method(
@@ -1728,4 +1728,196 @@ pub(crate) fn runConfiguredTool(
         printCompletion(env, owner, &start)
     };
     result.and(done)
+}
+
+/// Shared command-line lifecycle for experimental tools that inherit CommandLineProgram.
+pub(crate) trait ExperimentalCommand: Default {
+    const TOOL: &'static str;
+    const OWNER: &'static str;
+    const SUMMARY: &'static str;
+    const FIELDS: &'static [Argument];
+    fn bind(&mut self, env: &mut JNIEnv, field: &Argument, value: Option<String>) -> HtsResult<()>;
+    fn validate(&self) -> HtsResult<()>;
+    fn execute(&mut self, env: &mut JNIEnv) -> HtsResult<Option<i32>>;
+}
+struct CommonOptions {
+    quiet: bool,
+    tmp_dir: Option<String>,
+    retries: i32,
+    payer: Option<String>,
+    verbosity: Option<String>,
+    jdk_deflater: bool,
+    jdk_inflater: bool,
+}
+impl CommonOptions {
+    fn parse<T: ExperimentalCommand>(
+        env: &mut JNIEnv,
+        config: &crate::gatk_config::GATKConfig,
+        values: Vec<(&Argument, Vec<String>)>,
+    ) -> HtsResult<(Self, T)> {
+        let mut options = Self {
+            quiet: false,
+            tmp_dir: None,
+            retries: config.gcsMaxRetries(),
+            payer: Some(config.gcsProjectForRequesterPays().to_owned()),
+            verbosity: Some("INFO".into()),
+            jdk_deflater: false,
+            jdk_inflater: false,
+        };
+        let mut tool = T::default();
+        for (field, values) in values {
+            validateGATKPaths(env, field, &values)?;
+            let val = values.into_iter().next();
+            let flag = val.as_ref().is_some_and(|v| v.eq_ignore_ascii_case("true"));
+            match field.name {
+                "QUIET" => options.quiet = flag,
+                "tmp-dir" => options.tmp_dir = val,
+                "use-jdk-inflater" => options.jdk_inflater = flag,
+                "use-jdk-deflater" => options.jdk_deflater = flag,
+                "verbosity" => options.verbosity = verbosityValue(env, field, val.as_deref())?,
+                "gcs-max-retries" => options.retries = integerValue(env, field, val.as_deref())?,
+                "gcs-project-for-requester-pays" => options.payer = val,
+                _ => tool.bind(env, field, val)?,
+            }
+        }
+        tool.validate()?;
+        Ok((options, tool))
+    }
+}
+
+fn system_line(env: &mut JNIEnv, field: &str, msg: &str) -> HtsResult<()> {
+    let stream = env
+        .get_static_field("java/lang/System", field, "Ljava/io/PrintStream;")?
+        .l()?;
+    let s = env.new_string(msg)?;
+    env.call_method(stream, "println", "(Ljava/lang/String;)V", &[(&s).into()])?;
+    Ok(())
+}
+fn usage<T: ExperimentalCommand>(
+    env: &mut JNIEnv,
+    config: &crate::gatk_config::GATKConfig,
+) -> HtsResult<String> {
+    let text = getUsage(env, T::TOOL, T::SUMMARY, config, T::FIELDS, None)?;
+    Ok(format!(
+        "\n\n**EXPERIMENTAL FEATURE - USE AT YOUR OWN RISK**\n\n{text}"
+    ))
+}
+fn instanceMain<T: ExperimentalCommand>(
+    env: &mut JNIEnv,
+    raw: Vec<String>,
+    embedded: bool,
+) -> HtsResult<()> {
+    let config = crate::config_factory::initializeConfigurationsFromCommandLineArgs(env, &raw)?;
+    let visible = !embedded || crate::main_program::discoverProgramPackage(env)?;
+    if raw
+        .iter()
+        .any(|v| matches!(v.as_str(), "-version" | "--version"))
+    {
+        return system_line(env,"out","The Genome Analysis Toolkit (GATK) v4.7.0.0\nHTSJDK Version: 5.0.0\nPicard Version: 3.5.0");
+    }
+    if !visible {
+        return crate::main_program::unknownCommandInEmptyPackage(env, T::TOOL);
+    }
+    crate::logging_utils::initialize(env)?;
+    let options = match crate::barclay_scalar::parse(env, T::FIELDS, raw) {
+        Ok(ParsedArguments::Help) => {
+            let help = usage::<T>(env, &config)?;
+            let err = env
+                .get_static_field("java/lang/System", "err", "Ljava/io/PrintStream;")?
+                .l()?;
+            let text = env.new_string(help)?;
+            env.call_method(err, "print", "(Ljava/lang/String;)V", &[(&text).into()])?;
+            return system_line(env, "out", "Tool returned:\n0");
+        }
+        Ok(ParsedArguments::Version) => {
+            system_line(env, "err", "Version:4.7.0.0")?;
+            return system_line(env, "out", "Tool returned:\n0");
+        }
+        Ok(ParsedArguments::Values(values, _)) => CommonOptions::parse::<T>(env, &config, values),
+        Err(e) => Err(e),
+    };
+    let (options, mut tool) = match options {
+        Err(e @ crate::reference_types::DetailedFailure(1, _, _)) => {
+            let help = usage::<T>(env, &config)?;
+            system_line(env, "err", &help)?;
+            return Err(e);
+        }
+        other => other?,
+    };
+    let start = now(env)?;
+    let level = options.verbosity.as_deref().unwrap_or("");
+    crate::logging_utils::setLoggingLevel(env, level)?;
+    instanceMainPostParseArgs(
+        env,
+        T::OWNER,
+        options.tmp_dir.as_deref(),
+        options.jdk_deflater,
+        options.jdk_inflater,
+    )?;
+    crate::bucket_utils::setGlobalNIODefaultOptions(
+        env,
+        options.retries,
+        options.payer.as_deref(),
+    )?;
+    if !options.quiet {
+        if let Err(e) = printStartupMessage(
+            env,
+            T::OWNER,
+            &start,
+            options.retries,
+            options.payer.as_deref(),
+            level,
+            &config,
+        ) {
+            if crate::reference_types::exception_if(env, "java/lang/Exception")?.is_none() {
+                return Err(e);
+            }
+        }
+    }
+    let edge = "!".repeat(60);
+    let name = T::TOOL;
+    let warning=format!("\n\n\x1b[1m\x1b[31m   {edge}\n\n   Warning: {name} is an EXPERIMENTAL tool and should not be used for production\n\n   {edge}\x1b[0m\n\n");
+    crate::logging_utils::log(env, T::OWNER, "warn", &warning)?;
+    let result = tool
+        .execute(env)
+        .map_err(|error| commandLineException(env, error));
+    let done = if options.quiet {
+        Ok(())
+    } else {
+        printCompletion(env, T::OWNER, &start)
+    };
+    let value = result?;
+    done?;
+    if let Some(result) = value {
+        system_line(env, "out", &format!("Tool returned:\n{result}"))?;
+    }
+    Ok(())
+}
+pub(crate) fn runExperimentalCommand<T: ExperimentalCommand>(env: &mut JNIEnv, args:&[std::ffi::OsString]) -> std::process::ExitCode {
+    match run_command_in_jvm(env,args,false,instanceMain::<T>){
+        Ok(code)=>code,
+        Err(failure)=>{eprintln!("{}",failure.1);std::process::ExitCode::from(failure.0)}
+    }
+}
+pub(crate) fn runToolException(env: &mut JNIEnv, error: Failure, run_line: i32) -> Failure {
+    use crate::java_stack_trace::{self as trace, Site};
+    const PROGRAM: &str = "org.broadinstitute.hellbender.cmdline.CommandLineProgram";
+    const MAIN: &str = "org.broadinstitute.hellbender.Main";
+    trace::diagnostic(
+        env,
+        error,
+        &[
+            Site::new(PROGRAM, "runTool", "CommandLineProgram.java", run_line),
+            Site::new(
+                PROGRAM,
+                "instanceMainPostParseArgs",
+                "CommandLineProgram.java",
+                203,
+            ),
+            Site::new(PROGRAM, "instanceMain", "CommandLineProgram.java", 222),
+            Site::new(MAIN, "runCommandLineProgram", "Main.java", 166),
+            Site::new(MAIN, "mainEntry", "Main.java", 209),
+            Site::new(MAIN, "main", "Main.java", 306),
+        ],
+    )
 }

@@ -113,7 +113,7 @@ pub(crate) fn restore(
 ) {
     use crate::java_stack_trace::visit_pending;
     use crate::reference_types::{text, HtsResult};
-    const BRIDGE: &str = "org.broadinstitute.hellbender.rust.Annotations";
+    const BRIDGE: &str = "org.rugatk.bindings.Annotations";
     const ELEMENT: &str = "java/lang/StackTraceElement";
     let Ok(original) = env.exception_occurred() else {
         return;
@@ -167,8 +167,10 @@ pub(crate) fn restore(
                 let class = text(env, &f, "getClassName")?;
                 // The raw reducer's typed accessors stand in for its upstream checkcast sites.
                 if (class == BRIDGE && text(env, &f, "getMethodName")? == bridge_method)
+                    || (bridge_method == "leftAlignApply" && class == owner_class
+                        && text(env, &f, "getMethodName")? == "rugatkNextInfoKey")
                     || (bridge_method == "rawGtCombine"
-                        && class == "org.broadinstitute.hellbender.rust.RawGtTypes")
+                        && class == "org.rugatk.bindings.RawGtTypes")
                 {
                     at = Some(i);
                     break;

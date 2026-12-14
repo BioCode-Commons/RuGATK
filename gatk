@@ -372,24 +372,52 @@ def runGATK(sparkRunner, suppliedSparkSubmitCommand, dryrun, gatkArgs, sparkArgs
         command += ["-Dgatk.rs.bqsr.library=" + library, "-jar", overlay]
         runCommand(command + gatkArgs + sparkArgs, dryrun)
         return
-    if os.environ.get("RUGATK_BACKEND") == "annotations":
+    backend = os.environ.get("RUGATK_BACKEND")
+    root = os.path.abspath(os.environ.get("RUGATK_ANNOTATIONS_DIR", os.path.join(script, "target", "annotations")))
+    local_annotation_tool = (sparkRunner in (None, "LOCAL") and bool(gatkArgs)
+                             and gatkArgs[0] in ("GetPileupSummaries", "CalculateContamination", "FilterMutectCalls",
+                                                 "FilterIntervals", "LeftAlignAndTrimVariants", "HaplotypeCaller", "Mutect2", "GenotypeGVCFs", "VariantAnnotator"))
+    local_command = gatkArgs[0] if sparkRunner in (None, "LOCAL") and gatkArgs else None
+    command_runtime = {"CollectF1R2Counts": "gatk-rust-read-orientation.jar",
+                       "FilterMutectCalls": "gatk-rust-mutect-filters.jar"}.get(local_command)
+    command_jar = os.path.join(root, command_runtime) if command_runtime else None
+    use_command_jar = command_jar is not None and (
+        backend in ("rust", "annotations") or (backend is None and os.path.isfile(command_jar)))
+    use_installed_annotation_tool = local_annotation_tool and (
+        backend == "rust" or (backend is None and ("RUGATK_ANNOTATIONS_DIR" in os.environ
+                                                    or os.path.isfile(os.path.join(root, "gatk-rust-annotations.jar"))))
+    )
+    if backend == "annotations" or use_installed_annotation_tool or use_command_jar:
         if sparkRunner not in (None, "LOCAL"):
             raise GATKLaunchException("The annotations backend requires the local GATK runtime")
-        root = os.path.abspath(os.environ.get("RUGATK_ANNOTATIONS_DIR",
-                                              os.path.join(script, "target", "annotations")))
         libraries = {"linux": "libgatk_annotations_jni.so", "darwin": "libgatk_annotations_jni.dylib",
                      "win32": "gatk_annotations_jni.dll"}
         library = os.path.join(root, libraries[sys.platform])
         paths = [os.path.join(root, filename) for filename in
                  ("gatk-rust-annotations.jar", "gatk-package-4.7.0.0-local.jar")]
+        if use_command_jar:
+            paths = [command_jar]
         for artifact in [library] + paths:
             if not os.path.isfile(artifact):
                 raise GATKLaunchException("Missing annotation runtime component: " + artifact)
         options = PACKAGED_LOCAL_JAR_OPTIONS + localJavaOptions(javaOptions, debugPort, debugSuspend)
+        if use_command_jar:
+            options += ["-agentpath:" + library]
         cmd = ["java"] + options + ["-Drugatk.annotations.library=" + library,
                                     "-jar", paths[0]]
         runCommand(cmd + gatkArgs + sparkArgs, dryrun)
         return
+    if backend is None and sparkRunner in (None, "LOCAL") and gatkArgs:
+        installed = os.environ.get("RUGATK_BIN", os.path.join(script, "target", "release", "gatk-rs"))
+        if os.path.isfile(installed):
+            directory = os.path.dirname(installed)
+            if gatkArgs[0] in ("SplitIntervals", "CalculateAverageCombinedAnnotations", "NuMTFilterTool", "SplitCRAM"):
+                native = installed
+            elif os.path.isfile(os.path.join(directory, "rugatk-picard.jar")):
+                registry = os.path.join(directory, "picard-tools.list")
+                with open(registry, encoding="ascii") as classes:
+                    if any(line.rstrip().rsplit("/", 1)[-1] == gatkArgs[0] for line in classes):
+                        native = installed
     if native is not None:
         if sparkRunner in ("SPARK", "GCS"):
             raise GATKLaunchException("The native backend does not implement distributed Spark traversal")
@@ -568,8 +596,7 @@ def convertSparkSubmitToDataprocArgs(sparkConfArgs, sparkArgs):
 
 
 if __name__ == "__main__":
-    # RuGATK extension. Select the native implementation explicitly so callers
-    # can compare the same arguments with the pinned Java release.
+    # An explicit upstream backend always selects the original command.
     backend = os.environ.get("RUGATK_BACKEND", "upstream")
     if backend not in ("rust", "upstream", "annotations", "bqsr"):
         sys.exit("RUGATK_BACKEND must be rust, upstream, annotations, or bqsr")

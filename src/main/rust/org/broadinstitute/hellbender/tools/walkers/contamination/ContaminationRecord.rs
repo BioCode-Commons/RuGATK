@@ -2,6 +2,7 @@
 #![allow(non_snake_case)]
 use crate::{
     data_line::DataLine,
+    java_stack_trace::Site,
     record_table::{file_to_path, finish, iterator_result, non_null, translate_io},
     reference_types::{Failure, HtsResult},
     table_reader::{DataRow, TableReader},
@@ -53,9 +54,13 @@ impl ContaminationRecord {
                         })
                     })
                 });
+                let body=body.map_err(|e|e.at_runtime(&[
+                    Site::new("org.broadinstitute.hellbender.utils.tsv.TableWriter","writeAllRecords","TableWriter.java",224),
+                    Site::new("org.broadinstitute.hellbender.tools.walkers.contamination.ContaminationRecord","writeToFile","ContaminationRecord.java",43),
+                ]));
                 finish(env, body, |env| writer.close(env, COLUMNS))
             })();
-            translate_io(env, result, outputTable, "writing to")
+            translate_io(env, result, outputTable, "writing to", Site::new("org.broadinstitute.hellbender.tools.walkers.contamination.ContaminationRecord", "writeToFile", "ContaminationRecord.java", 45))
         })
     }
 
@@ -71,7 +76,7 @@ impl ContaminationRecord {
                 let body = iterator_result(env, body);
                 finish(env, body, |env| reader.close(env))
             })();
-            translate_io(env, result, tableFile, "reading from")
+            translate_io(env, result, tableFile, "reading from", Site::new("org.broadinstitute.hellbender.tools.walkers.contamination.ContaminationRecord", "readFromFile", "ContaminationRecord.java", 53))
         })
     }
 }

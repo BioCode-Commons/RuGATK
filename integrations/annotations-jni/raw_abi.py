@@ -1,7 +1,7 @@
 """Emit the JVM's erased collection access and checkcast instructions for the Rust reducer."""
 from native_overlay import Pool, code, u2
 
-OWNER = "org/broadinstitute/hellbender/rust/RawGtTypes"
+OWNER = "org/rugatk/bindings/RawGtTypes"
 DATA = "org/broadinstitute/hellbender/tools/walkers/annotator/allelespecific/ReducibleAnnotationData"
 
 
@@ -24,7 +24,17 @@ def accessors():
     builder = "Ljava/lang/StringBuilder;"
     stringify = pool.method("java/lang/String", "valueOf", "(Ljava/lang/Object;)Ljava/lang/String;")
     append = pool.method("java/lang/StringBuilder", "append", "(Ljava/lang/String;)" + builder)
+    # Construct exactly the JDK Arrays.asList(Integer...) varargs object for a
+    # parsed triple. The Rust caller has already parsed and validated each count.
+    integer_type = "java/lang/Integer"
+    box = pool.method(integer_type, "valueOf", "(I)Ljava/lang/Integer;")
+    counts_list = b"\x06\xbd" + u2(pool.clazz(integer_type))
+    for index, argument in enumerate([0x1a, 0x1b, 0x1c]):
+        counts_list += bytes([0x59, 0x03 + index, argument, 0xb8]) + u2(box) + b"\x53"
+    as_list = pool.method("java/util/Arrays", "asList", "([Ljava/lang/Object;)" + list_type)
+    counts_list += b"\xb8" + u2(as_list) + b"\xb0"
     methods = [
+        ("countList", "(III)" + list_type, counts_list, 4),
         # Do the JDK conversion before appending. Keep both operations in a single JNI call.
         ("appendValue", "(" + builder + object_type + ")V",
          b"\x2a\x2b\xb8" + u2(stringify) + b"\xb6" + u2(append) + b"\x57\xb1", 2),

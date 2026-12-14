@@ -116,3 +116,99 @@ pub fn calculate_most_likely_alleles<'a, A: AsRef<str>>(
     )?;
     filter_to_max_number_of_alt_alleles_based_on_scores(num_alt_alleles_to_keep, alleles, &sums)
 }
+
+#[cfg(feature = "htsjdk-jni")]
+#[allow(non_snake_case)]
+pub fn addInfoFieldAnnotations(
+    env: &mut jni::JNIEnv,
+    vc: &jni::objects::JObject,
+    builder: &jni::objects::JObject,
+    keepOriginalChrCounts: bool,
+) -> jni::errors::Result<()> {
+    use jni::errors::Error;
+    let alleles = env
+        .call_method(builder, "getAlleles", "()Ljava/util/List;", &[])?
+        .l()?;
+    let size = env.call_method(&alleles, "size", "()I", &[])?.i()?;
+    if size < 2 {
+        env.throw_new(
+            "java/lang/IllegalArgumentException",
+            "the variant context builder must contain at least 2 alleles",
+        )?;
+        return Err(Error::JavaException);
+    }
+    let original = env
+        .call_method(vc, "getAlleles", "()Ljava/util/List;", &[])?
+        .l()?;
+    let keepOriginal = env.call_method(original, "size", "()I", &[])?.i()? == size;
+    let mut indices = Vec::with_capacity(size as usize);
+    for i in 0..size {
+        let a = env
+            .call_method(&alleles, "get", "(I)Ljava/lang/Object;", &[i.into()])?
+            .l()?;
+        indices.push(
+            env.call_method(
+                vc,
+                "getAlleleIndex",
+                "(Lhtsjdk/variant/variantcontext/Allele;)I",
+                &[(&a).into()],
+            )?
+            .i()?,
+        );
+        env.delete_local_ref(a)?;
+    }
+    if keepOriginalChrCounts {
+        for (key, dest) in [("AC", "AC_Orig"), ("AF", "AF_Orig"), ("AN", "AN_Orig")] {
+            let k = env.new_string(key)?;
+            if !env
+                .call_method(vc, "hasAttribute", "(Ljava/lang/String;)Z", &[(&k).into()])?
+                .z()?
+            {
+                continue;
+            }
+            let v = if keepOriginal || key == "AN" {
+                env.call_method(
+                    vc,
+                    "getAttribute",
+                    "(Ljava/lang/String;)Ljava/lang/Object;",
+                    &[(&k).into()],
+                )?
+                .l()?
+            } else {
+                let items = env.new_object("java/util/ArrayList", "()V", &[])?;
+                for index in indices.iter().copied().filter(|i| *i > 0) {
+                    let values = env
+                        .call_method(
+                            vc,
+                            "getAttributeAsList",
+                            "(Ljava/lang/String;)Ljava/util/List;",
+                            &[(&k).into()],
+                        )?
+                        .l()?;
+                    let item = env
+                        .call_method(
+                            &values,
+                            "get",
+                            "(I)Ljava/lang/Object;",
+                            &[(index - 1).into()],
+                        )?
+                        .l()?;
+                    env.call_method(&items, "add", "(Ljava/lang/Object;)Z", &[(&item).into()])?;
+                    env.delete_local_ref(item)?;
+                    env.delete_local_ref(values)?;
+                }
+                env.call_method(items, "get", "(I)Ljava/lang/Object;", &[0_i32.into()])?
+                    .l()?
+            };
+            let dest = env.new_string(dest)?;
+            env.call_method(builder,"attribute","(Ljava/lang/String;Ljava/lang/Object;)Lhtsjdk/variant/variantcontext/VariantContextBuilder;",&[(&dest).into(),(&v).into()])?;
+        }
+    }
+    env.call_static_method(
+        "htsjdk/variant/variantcontext/VariantContextUtils",
+        "calculateChromosomeCounts",
+        "(Lhtsjdk/variant/variantcontext/VariantContextBuilder;Z)V",
+        &[builder.into(), true.into()],
+    )?;
+    Ok(())
+}

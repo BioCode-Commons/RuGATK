@@ -4,11 +4,27 @@ use std::{env, process::ExitCode};
 use crate::{count_variants, variants_to_table};
 
 /// Version fields from the checksum-locked GATK 4.7.0.0 release manifest.
+const VERSION_LINES: [&str; 3] = [
+    "The Genome Analysis Toolkit (GATK) v4.7.0.0",
+    "HTSJDK Version: 5.0.0",
+    "Picard Version: 3.5.0",
+];
+
 #[allow(non_snake_case)]
 fn printVersionInfo() {
-    println!(
-        "The Genome Analysis Toolkit (GATK) v4.7.0.0\nHTSJDK Version: 5.0.0\nPicard Version: 3.5.0"
-    );
+    for line in VERSION_LINES {
+        println!("{line}");
+    }
+}
+
+#[cfg(feature = "htsjdk-jni")]
+pub(crate) fn print_version_to_system_out(env: &mut jni::JNIEnv) -> crate::reference_types::HtsResult<()> {
+    let out = env.get_static_field("java/lang/System", "out", "Ljava/io/PrintStream;")?.l()?;
+    for line in VERSION_LINES {
+        let text = env.new_string(line)?;
+        env.call_method(&out, "println", "(Ljava/lang/String;)V", &[(&text).into()])?;
+    }
+    Ok(())
 }
 
 #[allow(non_snake_case)]
@@ -29,6 +45,8 @@ pub fn mainEntry() -> ExitCode {
     if tool == "PrintBGZFBlockInformation" {
         return crate::print_bgzf_block_information::run_os(args);
     }
+    #[cfg(feature = "htsjdk-jni")]
+    if tool == "SplitCRAM" { return crate::split_cram::run_os(args); }
     #[cfg(feature = "htsjdk-jni")]
     if tool == "CheckReferenceCompatibility" {
         return crate::check_reference_compatibility::run_os(args);
@@ -71,6 +89,7 @@ pub fn mainEntry() -> ExitCode {
         };
     }
     match tool {
+        "NuMTFilterTool" => return crate::numt_filter_tool::run_cli_os(args),
         "AnnotateVcfWithExpectedAlleleFraction" => return crate::annotate_vcf_with_expected_allele_fraction::run_cli_os(args),
         "RemoveNearbyIndels" => return crate::remove_nearby_indels::run_cli_os(args),
         "UpdateVCFSequenceDictionary" => return crate::update_vcf_sequence_dictionary::run_cli_os(args),
@@ -81,15 +100,25 @@ pub fn mainEntry() -> ExitCode {
             .iter()
             .any(|arg| arg == "-version" || arg == "--version")
     {
+        #[cfg(feature = "htsjdk-jni")]
+        if let Some(class) = picard::registered_class(tool) {
+            return picard::run(class, args);
+        }
         printVersionInfo();
         return ExitCode::SUCCESS;
     }
     match tool {
         "IndexFeatureFile" => return crate::index_feature_file::run_cli_os(args),
         "ValidateVariants" => return crate::validate_variants::run_cli_os(args),
+        "SplitIntervals" => return crate::split_intervals::run_cli_os(args),
+        "CalculateAverageCombinedAnnotations" => return crate::calculate_average_combined_annotations::run_cli_os(args),
         "CountFalsePositives" => return crate::count_false_positives::run_cli_os(args),
         "CountVariants" => return count_variants::run_cli_os(args),
         _ => {}
+    }
+    #[cfg(feature = "htsjdk-jni")]
+    if let Some(class) = picard::registered_class(tool) {
+        return picard::run(class, args);
     }
     let args: Vec<_> = env::args().skip(2).collect();
     let args = &args[..];
@@ -105,7 +134,11 @@ pub fn mainEntry() -> ExitCode {
         }
         "VariantsToTable" => return variants_to_table::run_cli(args),
         "--list" | "--help" | "-h" if args.is_empty() => {
-            println!("AnnotateVcfWithExpectedAlleleFraction\n{}CompareIntervalLists\nCountBases\nCountBasesInReference\nCountFalsePositives\nCountReads\nCountVariants\nFastaAlternateReferenceMaker\nFastaReferenceMaker\nFlagStat{}\nGetSampleName\nIndexFeatureFile{}\nRemoveNearbyIndels\nUpdateVCFSequenceDictionary\nValidateVariants\nVariantsToTable", if cfg!(feature="htsjdk-jni") {"CheckReferenceCompatibility\n"} else {""}, if cfg!(feature="htsjdk-jni") {"\nGatherPileupSummaries"} else {""}, if cfg!(feature="htsjdk-jni") {"\nPrintBGZFBlockInformation\nPrintReadsHeader\nShiftFasta"} else {""});
+            println!("AnnotateVcfWithExpectedAlleleFraction\nCalculateAverageCombinedAnnotations\n{}CompareIntervalLists\nCountBases\nCountBasesInReference\nCountFalsePositives\nCountReads\nCountVariants\nFastaAlternateReferenceMaker\nFastaReferenceMaker\nFlagStat{}\nGetSampleName\nIndexFeatureFile\nNuMTFilterTool{}\nRemoveNearbyIndels\nUpdateVCFSequenceDictionary\nValidateVariants\nVariantsToTable", if cfg!(feature="htsjdk-jni") {"CheckReferenceCompatibility\n"} else {""}, if cfg!(feature="htsjdk-jni") {"\nGatherPileupSummaries"} else {""}, if cfg!(feature="htsjdk-jni") {"\nPrintBGZFBlockInformation\nPrintReadsHeader\nShiftFasta\nSplitCRAM\nSplitIntervals"} else {""});
+            #[cfg(feature = "htsjdk-jni")]
+            for name in picard::registered_names() {
+                println!("{name}");
+            }
             Ok(())
         }
         _ if tool.starts_with('-') => {
@@ -263,4 +296,165 @@ pub(crate) fn printStackTraceOnUserExceptions(
             &[(&key).into()],
         )?
         .z()?)
+}
+
+#[cfg(feature = "htsjdk-jni")]
+mod picard {
+    use crate::command_line_program::{platformArguments, printDecoratedUserException, printErrorLine};
+    use crate::java_stack_trace::Site;
+    use crate::picard_command_line_program_executor::PicardCommandLineProgramExecutor;
+    use crate::reference_types::{Failure, HtsResult};
+    use jni::objects::{JClass, JObject, JObjectArray};
+    use jni::JNIEnv;
+    use std::{ffi::OsString, process::ExitCode};
+
+    const CLASSES: &str = include_str!("../../../bridge/picard-tools.list");
+    const LOCK: &str = include_str!("../../../bridge/picard-release.sha256");
+
+    pub(super) fn registered_names() -> impl Iterator<Item = &'static str> {
+        CLASSES.lines().filter_map(|class| class.rsplit('/').next())
+    }
+
+    pub(super) fn registered_class(name: &str) -> Option<&'static str> {
+        CLASSES.lines().find(|class| class.rsplit('/').next() == Some(name))
+    }
+
+    fn extract_command_line_program<'a>(env: &mut JNIEnv<'a>, class: &str)
+        -> HtsResult<PicardCommandLineProgramExecutor<'a>> {
+        // Barclay uses the context loader during its package scan. In particular this
+        // preserves the lookup behavior when the launcher supplies a custom loader.
+        let finder = env.new_object("org/broadinstitute/barclay/argparser/ClassFinder", "()V", &[])?;
+        let base = env.find_class("picard/cmdline/CommandLineProgram")?;
+        for package in ["org.broadinstitute.hellbender", "picard"] {
+            let package = env.new_string(package)?;
+            env.call_method(&finder, "find", "(Ljava/lang/String;Ljava/lang/Class;)V",
+                &[(&package).into(), (&base).into()])?;
+        }
+        let classes = env.call_method(&finder, "getClasses", "()Ljava/util/Set;", &[])?.l()?;
+        let iter = env.call_method(classes, "iterator", "()Ljava/util/Iterator;", &[])?.l()?;
+        let wanted = class.replace('/', ".");
+        while env.call_method(&iter, "hasNext", "()Z", &[])?.z()? {
+            let found = env.with_local_frame_returning_local(12, |env| {
+                let found = env.call_method(&iter, "next", "()Ljava/lang/Object;", &[])?.l()?;
+                let name = jni::objects::JString::from(
+                    env.call_method(&found, "getName", "()Ljava/lang/String;", &[])?.l()?);
+                let name: String = env.get_string(&name)?.into();
+                Ok::<_, jni::errors::Error>(if name == wanted { found } else { JObject::null() })
+            })?;
+            if !found.is_null() {
+                let c = JClass::from(found);
+                return Ok(PicardCommandLineProgramExecutor::new(env.new_object(c, "()V", &[])?));
+            }
+        }
+        Err(Failure(2, format!("'{}' is not a valid command.\n", class.rsplit('/').next().unwrap_or(class))))
+    }
+
+    fn arguments<'a>(env: &mut JNIEnv<'a>, args: &[String]) -> HtsResult<JObjectArray<'a>> {
+        let values = env.new_object_array(i32::try_from(args.len()).map_err(|e| e.to_string())?,
+            "java/lang/String", JObject::null())?;
+        for (i, arg) in args.iter().enumerate() {
+            let value = env.auto_local(env.new_string(arg)?);
+            env.set_object_array_element(&values, i as i32, &value)?;
+        }
+        Ok(values)
+    }
+
+    fn instance_main(env: &mut JNIEnv, class: &str, args: &[OsString]) -> HtsResult<u8> {
+        crate::utils::forceJVMLocaleToUSEnglish(env)?;
+        let key = env.new_string("picard.useLegacyParser")?;
+        let value = env.new_string("false")?;
+        env.call_static_method("java/lang/System", "setProperty",
+            "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", &[(&key).into(), (&value).into()])?;
+        crate::logging_utils::initialize(env)?;
+        let args = platformArguments(env, args)?;
+        let _config = crate::config_factory::initializeConfigurationsFromCommandLineArgs(env, &args)?;
+        if args.iter().any(|value| matches!(value.as_str(), "-version" | "--version")) {
+            super::print_version_to_system_out(env)?;
+            return Ok(0);
+        }
+        let program = extract_command_line_program(env, class)?;
+        let args = arguments(env, &args)?;
+        let result = program.instanceMain(env, &args).map_err(|error| {
+            let main = "org.broadinstitute.hellbender.Main";
+            let mut failure = Failure::from(error);
+            for site in [
+                Site::new("org.broadinstitute.hellbender.cmdline.PicardCommandLineProgramExecutor",
+                    "instanceMain", "PicardCommandLineProgramExecutor.java", 37),
+                Site::new(main, "runCommandLineProgram", "Main.java", 166),
+                Site::new(main, "mainEntry", "Main.java", 209),
+                Site::new(main, "main", "Main.java", 306),
+            ] {
+                failure = site.propagates(env, failure);
+            }
+            failure
+        })?;
+        let (value, status) = match result {
+            Ok(value) => (value, 0),
+            Err(error) => (error.getToolReturnCode(), 4),
+        };
+        let output = env.get_static_field("java/lang/System", "out", "Ljava/io/PrintStream;")?.l()?;
+        let message = env.new_string(format!("Tool returned:\n{value}"))?;
+        env.call_method(output, "println", "(Ljava/lang/String;)V", &[(&message).into()])?;
+        Ok(status)
+    }
+
+    // Match Main.handleStorageException, including Java's rendering of nullable fields.
+    fn handle_storage_exception(env: &mut JNIEnv, exception: &JObject) -> HtsResult<()> {
+        let err = env.get_static_field("java/lang/System", "err", "Ljava/io/PrintStream;")?.l()?;
+        let code = env.call_method(exception, "getCode", "()I", &[])?.i()?;
+        printErrorLine(env, &format!("code:      {code}"))?;
+        for (label, method) in [
+            ("message:   ", "getMessage"),
+            ("reason:    ", "getReason"),
+            ("location:  ", "getLocation"),
+        ] {
+            let value = env.call_method(exception, method, "()Ljava/lang/String;", &[])?.l()?;
+            let prefix = env.new_string(label)?;
+            env.call_method(&err, "print", "(Ljava/lang/String;)V", &[(&prefix).into()])?;
+            env.call_method(&err, "println", "(Ljava/lang/String;)V", &[(&value).into()])?;
+        }
+        let retryable = env.call_method(exception, "isRetryable", "()Z", &[])?.z()?;
+        printErrorLine(env, &format!("retryable: {retryable}"))?;
+        env.call_method(exception, "printStackTrace", "()V", &[])?;
+        Ok(())
+    }
+
+    fn report_exception(env: &mut JNIEnv, failure: Failure) -> HtsResult<u8> {
+        if env.exception_check()? {
+            let exception = env.exception_occurred()?;
+            env.exception_clear()?;
+            if env.is_instance_of(&exception, "com/google/cloud/storage/StorageException")? {
+                handle_storage_exception(env, &exception)?;
+                return Ok(3);
+            }
+            let code = if env.is_instance_of(&exception, "java/lang/OutOfMemoryError")? {
+                137
+            } else if env.is_instance_of(&exception, "java/lang/Error")? {
+                1
+            } else {
+                3
+            };
+            env.call_method(exception, "printStackTrace", "()V", &[])?;
+            return Ok(code);
+        }
+        let message = if matches!(failure.0, 1 | 2) {
+            printDecoratedUserException(&failure.1)
+        } else { failure.1 };
+        printErrorLine(env, &message)?;
+        Ok(failure.0)
+    }
+
+    pub(super) fn run(class: &str, args: &[OsString]) -> ExitCode {
+        let result = crate::reference_jvm::with_tool_dependencies(LOCK, false, |env| {
+            instance_main(env, class, args).or_else(|error| report_exception(env, error))
+                .map_err(|error| crate::reference_types::pending(env, error).1)
+        });
+        match result {
+            Ok(code) => ExitCode::from(code),
+            Err(message) => {
+                eprintln!("{message}");
+                ExitCode::from(3)
+            }
+        }
+    }
 }

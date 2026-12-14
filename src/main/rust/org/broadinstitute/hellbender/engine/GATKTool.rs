@@ -82,7 +82,7 @@ impl<'j> GATKTool<'j> {
         let reference = source.as_ref().map(|(_,dict)|dict);
         if options.intervals.intervalsSpecified() {
             let best = master.as_ref().or(reference).ok_or_else(|| Failure(2,"We require a sequence dictionary from a reference, a source of reads, or a source of variants to process intervals.  Since reference and reads files generally contain sequence dictionaries, this error most commonly occurs for VariantWalkers that do not require a reference or reads.  You can fix the problem by passing a reference file with a sequence dictionary via the -R argument or you can run the tool UpdateVCFSequenceDictionary on your vcf.".into()))?;
-            options.intervals.getTraversalParameters(env, best)?;
+            options.intervals.getIntervals(env, best)?;
         }
         if options.sequence_dictionary_validation_arguments.performSequenceDictionaryValidation() {
             if let (Some(master),Some(reference)) = (master.as_ref(),reference) {
@@ -539,7 +539,7 @@ pub(crate) mod cli {
         pub(crate) disable_bam_index_caching: Option<bool>,
         pub(crate) sequence_dictionary_validation_arguments: crate::sequence_dictionary_validation_argument_collection::StandardValidationCollection,
         pub(crate) output: Option<String>,
-        pub(crate) intervals: crate::interval_argument_collection::IntervalArgumentCollection,
+        pub(crate) intervals: crate::optional_interval_argument_collection::OptionalIntervalArgumentCollection,
         pub(crate) master: Option<String>,
     }
     fn bad_enum(field: &Argument, v: &str, options: &str) -> Failure {
@@ -619,7 +619,9 @@ pub(crate) mod cli {
                     "tmp-dir" => opt.tmp_dir = val.map(str::to_owned),
                     "output" => opt.output = val.map(str::to_owned),
                     "sequence-dictionary" => opt.master = val.map(str::to_owned),
-                    "intervals" => opt.intervals.intervalStrings = values,
+                    "intervals" => {
+                        for value in values { opt.intervals.addToIntervalStrings(Some(value))?; }
+                    }
                     "exclude-intervals" => opt.intervals.excludeIntervalStrings = values,
                     "disable-bam-index-caching" => opt.disable_bam_index_caching = Some(boolean),
                     "disable-sequence-dictionary-validation" => {
@@ -1142,7 +1144,7 @@ pub(crate) mod cli {
         // cmdline/argumentcollections/SequenceDictionaryValidationArgumentCollection.disableSequenceDictionaryValidation
         crate::sequence_dictionary_validation_argument_collection::disableSequenceDictionaryValidation,
         // cmdline/argumentcollections/OptionalIntervalArgumentCollection.intervalStrings
-        Argument {name:"intervals",short:"L",kind:"String",cardinality:Cardinality::ManyOptional,doc:"One or more genomic intervals over which to operate"},
+        crate::optional_interval_argument_collection::intervalStrings,
         // cmdline/argumentcollections/ReadInputArgumentCollection.readIndices
         crate::read_input_argument_collection::readIndices,
         // cmdline/argumentcollections/ReadInputArgumentCollection.readValidationStringency

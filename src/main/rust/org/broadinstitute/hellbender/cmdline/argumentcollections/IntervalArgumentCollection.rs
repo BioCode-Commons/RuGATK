@@ -7,20 +7,62 @@ use crate::{
     interval_utils::loadIntervals,
 };
 use jni::{objects::JObject, JNIEnv};
+fn frame(env: &mut JNIEnv, method: &'static str, line: i32, err: Failure) -> Failure {
+    if err.0 != 3 {
+        return err;
+    }
+    crate::java_stack_trace::Site::new(
+        "org.broadinstitute.hellbender.cmdline.argumentcollections.IntervalArgumentCollection",
+        method,
+        "IntervalArgumentCollection.java",
+        line,
+    )
+    .propagates(env, err)
+}
+
+pub(crate) trait IntervalString {
+    fn as_interval_string(&self) -> Option<&str>;
+}
+
+impl IntervalString for String {
+    fn as_interval_string(&self) -> Option<&str> {
+        Some(self)
+    }
+}
+
+impl IntervalString for Option<String> {
+    fn as_interval_string(&self) -> Option<&str> {
+        self.as_deref()
+    }
+}
+
 #[derive(Default)]
-pub(crate) struct IntervalArgumentCollection {
+pub(crate) struct IntervalArgumentCollection<S = String> {
     pub(crate) use_walker_logger: bool,
-    traversalParameters: std::cell::OnceCell<(Vec<GenomeLoc>, bool)>,
-    pub intervalStrings: Vec<String>,
+    pub(crate) traversalParameters: std::cell::OnceCell<(Vec<GenomeLoc>, bool)>,
+    pub intervalStrings: Vec<S>,
     pub excludeIntervalStrings: Vec<String>,
     pub intervalSetRule: Option<crate::interval_set_rule::IntervalSetRule>,
     pub intervalMergingRule: Option<crate::interval_merging_rule::IntervalMergingRule>,
     pub intervalPadding: Option<i32>,
     pub intervalExclusionPadding: Option<i32>,
 }
-impl IntervalArgumentCollection {
+impl<S: IntervalString> IntervalArgumentCollection<S> {
+    fn intervalStringsForMessage(&self) -> String {
+        self.intervalStrings
+            .iter()
+            .map(|s| s.as_interval_string().unwrap_or("null"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
     pub fn intervalsSpecified(&self) -> bool {
         !self.intervalStrings.is_empty() || !self.excludeIntervalStrings.is_empty()
+    }
+    pub(crate) fn getIntervals(&self, env: &mut JNIEnv, dict: &JObject) -> HtsResult<&[GenomeLoc]> {
+        self.getTraversalParameters(env, dict)
+            .map(|p| p.0.as_slice())
+            .map_err(|error| frame(env, "getIntervals", 111, error))
     }
     pub fn getTraversalParameters(
         &self,
@@ -28,10 +70,14 @@ impl IntervalArgumentCollection {
         dict: &JObject,
     ) -> HtsResult<&(Vec<GenomeLoc>, bool)> {
         if !self.intervalsSpecified() {
-            return Err(Failure(3, "No intervals specified".into()));
+            return Err(frame(env,"getTraversalParameters",176,Failure(3,concat!(
+                "org.broadinstitute.hellbender.exceptions.GATKException: Cannot call getTraversalParameters() ",
+                "without specifying either intervals to include or exclude.").into())));
         }
         if self.traversalParameters.get().is_none() {
-            let value = self.parseIntervals(env, dict)?;
+            let value = self
+                .parseIntervals(env, dict)
+                .map_err(|e| frame(env, "getTraversalParameters", 180, e))?;
             let _ = self.traversalParameters.set(value);
         }
         Ok(self
@@ -58,8 +104,8 @@ impl IntervalArgumentCollection {
                 merge,
                 self.intervalPadding.unwrap_or(0),
             ).map_err(|e| if e.0==1 && e.1=="The specified intervals had an empty intersection" {
-                Failure(1,format!("Argument -L, --interval-set-rule has a bad value: [{}],INTERSECTION. The specified intervals had an empty intersection", self.intervalStrings.join(", ")))
-            } else { e })?
+                Failure(1,format!("Argument -L, --interval-set-rule has a bad value: [{}],INTERSECTION. The specified intervals had an empty intersection", self.intervalStringsForMessage()))
+            } else { frame(env,"parseIntervals",200,e) })?
         };
         let excl = loadIntervals(
             env,
@@ -78,7 +124,7 @@ impl IntervalArgumentCollection {
             if incl.is_empty() {
                 return Err(Failure(
                     1,
-                    format!("Argument -L,-XL has a bad value: [{}], [{}]. The intervals specified for exclusion with -XL removed all territory specified by -L.",self.intervalStrings.join(", "),self.excludeIntervalStrings.join(", ")),
+                    format!("Argument -L,-XL has a bad value: [{}], [{}]. The intervals specified for exclusion with -XL removed all territory specified by -L.",self.intervalStringsForMessage(),self.excludeIntervalStrings.join(", ")),
                 ));
             }
             let excluded =
@@ -156,7 +202,7 @@ pub(crate) const intervalExclusionPadding: Argument = Argument {
     doc: "Amount of padding (in bp) to add to each interval you are excluding.",
 };
 
-impl IntervalArgumentCollection {
+impl<S: IntervalString> IntervalArgumentCollection<S> {
     fn log_interval(&self, env: &mut JNIEnv, pattern: &str, args: &[&JObject]) -> HtsResult<()> {
         let message = crate::logging_utils::format(env, pattern, args)?;
         if !self.use_walker_logger {

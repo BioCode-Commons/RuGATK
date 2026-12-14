@@ -150,7 +150,7 @@ def members(r, pool, table, owner, native_owner, declarations, constructor_prefi
                 out += attr(kind,content)
     return bytes(out)
 
-def rewrite(data, owner, targets, native_owner, constructor_prefix=b"", active_fields=None):
+def rewrite(data, owner, targets, native_owner, constructor_prefix=b"", active_fields=None, extra_methods=()):
     r = Reader(data)
     version = r.take(8)
     p = Pool(r)
@@ -162,6 +162,9 @@ def rewrite(data, owner, targets, native_owner, constructor_prefix=b"", active_f
     fields = members(r, p, {}, owner, native_owner, declared)
     chosen = dict(targets)
     methods = members(r, p, chosen, owner, native_owner, declared, constructor_prefix, active_fields)
+    if extra_methods:
+        added = b"".join(make(p) for make in extra_methods)
+        methods = u2(int.from_bytes(methods[:2], "big") + len(extra_methods)) + methods[2:] + added
     if chosen:
         raise ValueError(f"Missing original methods in {owner}: {chosen}")
     return version + p.emit() + prefix + fields + methods + data[r.pos:], declared

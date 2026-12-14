@@ -3,6 +3,7 @@
 use crate::annotation_trace::{element, null_error};
 use crate::gatk_vcf_constants::RAW_GENOTYPE_COUNT_KEY;
 use crate::reducible_annotation_data as reducible;
+use crate::raw_gt_types::RawGtTypes;
 use jni::{
     errors::{Error, Result},
     objects::{JObject, JObjectArray, JThrowable},
@@ -10,7 +11,6 @@ use jni::{
 };
 
 const RAW_CLASS: &str = "org.broadinstitute.hellbender.tools.walkers.annotator.RawGtCount";
-const RAW_TYPES: &str = "org/broadinstitute/hellbender/rust/RawGtTypes";
 const BAD_INPUT: &str = "org/broadinstitute/hellbender/exceptions/UserException$BadInput";
 
 fn boxed<'j>(env: &mut JNIEnv<'j>, value: i32) -> Result<JObject<'j>> {
@@ -23,9 +23,60 @@ fn boxed<'j>(env: &mut JNIEnv<'j>, value: i32) -> Result<JObject<'j>> {
     .l()
 }
 
+/// Accept the common VCF spellings 0,1,0 and [0, 1, 0]. All other input
+/// uses the release JDK parser, including Unicode digits and malformed records.
+fn canonical_counts(units: &[u16]) -> Option<[i32; 3]> {
+    let units = match units {
+        [91, inner @ .., 93] => inner,
+        _ => units,
+    };
+    let mut fields = units.split(|&unit| unit == u16::from(b','));
+    let mut counts = [0i32; 3];
+    for (index, count) in counts.iter_mut().enumerate() {
+        let mut digits = fields.next()?;
+        if index != 0 {
+            while let [32, rest @ ..] = digits {
+                digits = rest;
+            }
+        }
+        if digits.is_empty() {
+            return None;
+        }
+        for &unit in digits {
+            let digit = unit.checked_sub(u16::from(b'0'))?;
+            if digit > 9 {
+                return None;
+            }
+            *count = count.checked_mul(10)?.checked_add(i32::from(digit))?;
+        }
+    }
+    fields.next().is_none().then_some(counts)
+}
+
+fn read_canonical_counts(env: &mut JNIEnv, raw: &JObject) -> Result<Option<[i32; 3]>> {
+    let mut units = [0u16; 36];
+    let jni = env.get_native_interface();
+    // The caller checked that this non-null String came from getRawData().
+    // Read a bounded UTF-16 region without allocating or pinning the JVM string.
+    unsafe {
+        let length = (**jni).GetStringLength.ok_or(Error::NullPtr("GetStringLength"))?(jni, raw.as_raw());
+        if !(5..=units.len() as i32).contains(&length) {
+            return Ok(None);
+        }
+        (**jni).GetStringRegion.ok_or(Error::NullPtr("GetStringRegion"))?(
+            jni, raw.as_raw(), 0, length, units.as_mut_ptr(),
+        );
+        if env.exception_check()? {
+            return Err(Error::JavaException);
+        }
+        Ok(canonical_counts(&units[..length as usize]))
+    }
+}
+
 fn parseRawDataString<'j>(
     env: &mut JNIEnv<'j>,
     raw: &JObject,
+    types: &RawGtTypes,
     location: &mut Location,
 ) -> Result<JObject<'j>> {
     location.line = 74;
@@ -34,6 +85,10 @@ fn parseRawDataString<'j>(
             env,
             "Cannot invoke \"String.trim()\" because \"rawDataString\" is null",
         );
+    }
+    if let Some(values) = read_canonical_counts(env, raw)? {
+        location.line = 81;
+        return types.count_list(env, values);
     }
     let trimmed = env
         .call_method(raw, "trim", "()Ljava/lang/String;", &[])?
@@ -122,12 +177,7 @@ fn parseRawDataString<'j>(
         }
     }
     location.line = 81;
-    let result = env.new_object_array(3, "java/lang/Integer", JObject::null())?;
-    for (i, value) in values.into_iter().enumerate() {
-        let number = boxed(env, value)?;
-        env.set_object_array_element(&result, i as i32, number)?;
-    }
-    crate::annotation_values::array_list(env, &result)
+    types.count_list(env, values)
 }
 
 const ALLELE: &str = "htsjdk/variant/variantcontext/Allele";
@@ -152,17 +202,12 @@ fn attribute<'j>(
     .l()
 }
 
-fn integer(env: &mut JNIEnv, list: &JObject, index: i32) -> Result<i32> {
+fn integer(env: &mut JNIEnv, types: &RawGtTypes, list: &JObject, index: i32) -> Result<i32> {
     if list.is_null() {
         return null_error(env, "Cannot invoke \"java.util.List.get(int)\" because the return value of \"org.broadinstitute.hellbender.tools.walkers.annotator.allelespecific.ReducibleAnnotationData.getAttribute(htsjdk.variant.variantcontext.Allele)\" is null");
     }
     // One JVM access both checks the erased generic element and unboxes the original Integer.
-    env.call_static_method(
-        RAW_TYPES,
-        "integer",
-        "(Ljava/lang/Object;I)I",
-        &[list.into(), index.into()],
-    )?.i()
+    types.integer(env, list, index)
 }
 
 fn combineAttributeMap<'j>(
@@ -171,33 +216,33 @@ fn combineAttributeMap<'j>(
     data: &JObject,
     allele: &JObject,
     base: bool,
+    types: &RawGtTypes,
     location: &mut Location,
 ) -> Result<JObject<'j>> {
     if previous.is_null() {
         // Keep the actual first List, including changes a later input may make to it.
         location.line = 93;
         let value = attribute(env, data, allele, base, location)?;
-        return env.call_static_method(
-            RAW_TYPES, "asList", "(Ljava/lang/Object;)Ljava/util/List;", &[(&value).into()],
-        )?.l();
+        return types.as_list(env, &value);
     }
     let result = env.new_object_array(3, "java/lang/Integer", JObject::null())?;
     for i in 0..3 {
         location.line = 89 + i;
-        let left = integer(env, previous, i)?;
+        let left = integer(env, types, previous, i)?;
         // Each read calls getAttribute again in the original; overrides can return a new list.
         let next = attribute(env, data, allele, base, location)?;
-        let value = left.wrapping_add(integer(env, &next, i)?);
+        let value = left.wrapping_add(integer(env, types, &next, i)?);
         let boxed = boxed(env, value)?;
         env.set_object_array_element(&result, i, boxed)?;
     }
     crate::annotation_values::array_list(env, &result)
 }
 
-fn makeRawAnnotationString<'j>(env: &mut JNIEnv<'j>, counts: &JObject) -> Result<JObject<'j>> {
+fn makeRawAnnotationString<'j>(env: &mut JNIEnv<'j>, counts: &JObject, types: Option<&RawGtTypes>) -> Result<JObject<'j>> {
     if counts.is_null() {
         return null_error(env, "Cannot invoke \"java.util.List.get(int)\" because the return value of \"java.util.Map.get(Object)\" is null");
     }
+    let types = types.ok_or(Error::NullPtr("RawGtTypes for populated counts"))?;
     let prefix = env.new_string(".,")?;
     let text = env.new_object(
         "java/lang/StringBuilder",
@@ -214,12 +259,7 @@ fn makeRawAnnotationString<'j>(env: &mut JNIEnv<'j>, counts: &JObject) -> Result
             )?;
         }
         let value = element(env, counts, i)?;
-        env.call_static_method(
-            RAW_TYPES,
-            "appendValue",
-            "(Ljava/lang/StringBuilder;Ljava/lang/Object;)V",
-            &[(&text).into(), (&value).into()],
-        )?;
+        types.append_value(env, &text, &value)?;
     }
     env.call_method(text, "toString", "()Ljava/lang/String;", &[])?
         .l()
@@ -249,12 +289,12 @@ fn reduce<'j>(
     }
     let data_class = env.find_class(reducible::CLASS)?;
     let mut combined = JObject::null();
-    while env.call_method(&iterator, "hasNext", "()Z", &[])?.z()? {
+    let has_next = |env: &mut JNIEnv| env.call_method(&iterator, "hasNext", "()Z", &[])?.z();
+    let types = if has_next(env)? { Some(RawGtTypes::resolve(env)?) } else { None };
+    if let Some(types) = &types {
+      loop {
         let updated = env.with_local_frame_returning_local(48, |env| -> Result<_> {
-            let item = env.call_static_method(
-                RAW_TYPES, "nextData", "(Ljava/util/Iterator;)Ljava/lang/Object;",
-                &[(&iterator).into()],
-            )?.l()?;
+            let item = types.next_data(env, &iterator)?;
             location.line=69;
             if item.is_null() {
                 return null_error(env, "Cannot invoke \"org.broadinstitute.hellbender.tools.walkers.annotator.allelespecific.ReducibleAnnotationData.getRawData()\" because \"myData\" is null");
@@ -265,7 +305,7 @@ fn reduce<'j>(
             } else {
                 env.call_method(&item,"getRawData","()Ljava/lang/String;",&[])?.l()?
             };
-            let values = parseRawDataString(env,&raw,location)?;
+            let values = parseRawDataString(env,&raw,types,location)?;
             location.line=69;
             if base {
                 reducible::putAttribute(env,&item,&allele,&values).inspect_err(|_|location.data_site=Some(reducible::site("putAttribute",65)))?;
@@ -273,16 +313,18 @@ fn reduce<'j>(
                 env.call_method(&item,"putAttribute","(Lhtsjdk/variant/variantcontext/Allele;Ljava/lang/Object;)V",&[(&allele).into(),(&values).into()])?;
             }
             location.line=88;
-            combineAttributeMap(env,&combined,&item,&allele,base,location)
+            combineAttributeMap(env,&combined,&item,&allele,base,types,location)
         })?;
         env.delete_local_ref(combined)?;
         combined = updated;
         location.line = 52;
+        if !has_next(env)? { break; }
+      }
     }
     location.line = 56;
     let map = env.new_object("java/util/HashMap", "()V", &[])?;
     location.line = 65;
-    let value = makeRawAnnotationString(env, &combined)?;
+    let value = makeRawAnnotationString(env, &combined, types.as_ref())?;
     location.line = 58;
     let key = env
         .call_method(annotation, "getPrimaryRawKey", "()Ljava/lang/String;", &[])?

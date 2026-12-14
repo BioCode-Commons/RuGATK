@@ -5,6 +5,14 @@ use crate::{
     pileup_element::{CigarIndexError, PileupElement, PileupReadBases},
 };
 
+/// Accumulate one non-deletion base using the pinned unsigned-byte GATK mapping.
+pub fn countBase(counts: &mut [i32; 4], base: u8) {
+    let index = simpleBaseToBaseIndex(base);
+    if index != -1 {
+        counts[index as usize] = counts[index as usize].wrapping_add(1);
+    }
+}
+
 pub struct ReadPileup<'a, R: PileupReadBases + ?Sized> {
     elements: &'a [PileupElement<'a, R>],
 }
@@ -16,10 +24,7 @@ impl<'a, R: PileupReadBases + ?Sized> ReadPileup<'a, R> {
         let mut counts = [0i32; 4];
         for pile in self.elements {
             if !pile.isDeletion() {
-                let index = simpleBaseToBaseIndex(pile.getBase()?);
-                if index != -1 {
-                    counts[index as usize] = counts[index as usize].wrapping_add(1);
-                }
+                countBase(&mut counts, pile.getBase()?);
             }
         }
         Ok(counts)

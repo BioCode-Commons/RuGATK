@@ -307,6 +307,11 @@ pub(crate) mod writer_arguments {
         arg.field.cardinality = Cardinality::Required;
         arg
     }
+    pub(crate) const fn required_collection(name: &'static str, short: &'static str, kind: &'static str) -> HeaderArgument {
+        let mut arg = field(name,short,kind,true,None,None);
+        arg.field.cardinality = Cardinality::ManyRequired;
+        arg
+    }
     const COMMON: &[HeaderArgument] = &[
         field("variant", "V", "GATKPath", false, None, None),
         field("variant-output-filtering", "", "Mode", false, None, None),
@@ -769,7 +774,7 @@ pub(crate) mod writer_arguments {
         pub(crate) fn one(&self, k: &str) -> Option<&str> {
             self.values.get(k)?.first().map(String::as_str)
         }
-        fn all(&self, k: &str) -> &[String] {
+        pub(crate) fn all(&self, k: &str) -> &[String] {
             self.values.get(k).map(Vec::as_slice).unwrap_or_default()
         }
         pub(crate) fn boolean(&self, k: &str, default: bool) -> bool {
@@ -875,13 +880,37 @@ pub(crate) mod writer_arguments {
         specific: &[HeaderArgument],
         run: impl FnOnce(&mut JNIEnv, WriterTraversal<'_, '_>) -> HtsResult<()>,
     ) -> HtsResult<()> {
+        run_scoped(env, args, conditional, true, tool_name, owner, specific, run)
+    }
+    pub(crate) fn run_non_driving(
+        env: &mut JNIEnv,
+        args: &[impl AsRef<std::ffi::OsStr>],
+        conditional: &mut bool,
+        tool_name: &str,
+        owner: &str,
+        specific: &[HeaderArgument],
+        run: impl FnOnce(&mut JNIEnv, WriterTraversal<'_, '_>) -> HtsResult<()>,
+    ) -> HtsResult<()> {
+        run_scoped(env, args, conditional, false, tool_name, owner, specific, run)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn run_scoped(
+        env: &mut JNIEnv,
+        args: &[impl AsRef<std::ffi::OsStr>],
+        conditional: &mut bool,
+        driving: bool,
+        tool_name: &str,
+        owner: &str,
+        specific: &[HeaderArgument],
+        run: impl FnOnce(&mut JNIEnv, WriterTraversal<'_, '_>) -> HtsResult<()>,
+    ) -> HtsResult<()> {
         use crate::read_walker::filter_options::header::GATKReadFilterPluginDescriptor;
         use crate::reference_types::{hts_path, nio};
         let raw = command_line_program::platformArguments(env, args)?;
         let config = crate::config_factory::initializeConfigurationsFromCommandLineArgs(env, &raw)?;
         crate::logging_utils::initialize(env)?;
         let discovered = config.discoveredReadFilters();
-        let schema: Vec<_> = specific.iter().chain(COMMON).copied().collect();
+        let schema: Vec<_> = specific.iter().chain(COMMON).filter(|m| driving || !matches!(m.field.name,"variant"|"variant-output-filtering")).copied().collect();
         let fields: Vec<Argument> = schema
             .iter()
             .filter(|m| m.plugin.is_none_or(|p| discovered.contains(&p)))
@@ -912,6 +941,12 @@ pub(crate) mod writer_arguments {
                 let mut canonical = vs.to_vec();
                 for v in &mut canonical {
                     match f.kind{
+                "IntervalListScatterMode"=>{crate::split_intervals::validate_mode(env,v)?;}
+                "Integer" if f.name=="interval-file-num-digits"=>{
+                    let n=arguments::integer(env,f.name,v)?;
+                    if n<1 {return Err(command_line_program::ArgumentExceptionSite::OutOfRange.error(Failure(1,format!("Argument {} has a bad value: {n}. minimum allowed value 1", f.name))));}
+                    *v=n.to_string();
+                }
                 "Boolean"=>*v=v.to_ascii_lowercase(),
                 "Integer"=>*v=arguments::integer(env,f.name,v)?.to_string(),
                 "Double"|"Float"=>{
@@ -967,6 +1002,10 @@ pub(crate) mod writer_arguments {
             );
         }
         for meta in specific {
+            if matches!(meta.field.cardinality,Cardinality::ManyRequired) && parsed.all(meta.field.name).is_empty() {
+                let name=meta.field.name;
+                return Err(command_line_program::ArgumentExceptionSite::Missing.error(Failure(1,format!("Argument {name} was missing: Argument '{name}' is required"))));
+            }
             if matches!(meta.field.cardinality, Cardinality::Required) && !parsed.values.contains_key(meta.field.name) {
                 let name = meta.field.name;
                 return Err(command_line_program::ArgumentExceptionSite::Missing.error(Failure(
@@ -974,9 +1013,9 @@ pub(crate) mod writer_arguments {
                 )));
             }
         }
-        options
-            .check_required(false)
-            .map_err(|e| command_line_program::ArgumentExceptionSite::Missing.error(e))?;
+        if driving {
+            options.check_required(false).map_err(|e| command_line_program::ArgumentExceptionSite::Missing.error(e))?;
+        }
         filters.validateValues(&fields)?;
         let mode = parsed
             .one("variant-output-filtering")
@@ -1044,8 +1083,8 @@ pub(crate) mod writer_arguments {
                         ..WriterArguments::default()
                     };
                     let mut progress = crate::progress_meter::ProgressMeter::new(seconds)?;
-                    progress.setRecordLabel("variants")?;
-                    let command = if settings.addOutputVCFCommandLine {
+                    progress.setRecordLabel(if driving {"variants"} else {"records"})?;
+                    let command = if driving && settings.addOutputVCFCommandLine {
                         parsed.command_line(env, &config, &filters.allowed(), tool_name, &schema)?
                     } else {
                         String::new()

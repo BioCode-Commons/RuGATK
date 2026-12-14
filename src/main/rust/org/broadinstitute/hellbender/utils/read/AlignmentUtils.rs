@@ -150,3 +150,77 @@ fn arraycopy(
         .copy_from_slice(&source[src as usize..source_end as usize]);
     Ok(())
 }
+
+/// Shifts half-open allele ranges in place, matching AlignmentUtils.normalizeAlleles.
+pub fn normalizeAlleles(
+    sequences: &[Vec<u8>],
+    bounds: &mut [std::ops::Range<i32>],
+    maxShift: i32,
+    trim: bool,
+) -> Result<(i32, i32), AlignmentError> {
+    if sequences.is_empty() {
+        return Err(AlignmentError::IllegalArgument(
+            "The collection is empty: collection must not be null or empty.".into(),
+        ));
+    }
+    if sequences.len() != bounds.len() {
+        return Err(AlignmentError::IllegalArgument(
+            "Must have one initial allele range per sequence".into(),
+        ));
+    }
+    if bounds.iter().any(|r| r.start < maxShift) {
+        return Err(AlignmentError::IllegalArgument(
+            "maxShift goes past the start of a sequence".into(),
+        ));
+    }
+    fn same_base(
+        sequences: &[Vec<u8>],
+        bounds: &[std::ops::Range<i32>],
+        position: impl Fn(&std::ops::Range<i32>) -> i32,
+    ) -> Result<bool, AlignmentError> {
+        let mut first = None;
+        for (sequence, bound) in sequences.iter().zip(bounds) {
+            let index = position(bound);
+            let base = sequence.get(index as usize).ok_or_else(|| {
+                AlignmentError::ArrayIndexOutOfBounds(format!(
+                    "Index {index} out of bounds for length {}",
+                    sequence.len()
+                ))
+            })?;
+            if first.is_some_and(|b| b != *base) {
+                return Ok(false);
+            }
+            first = Some(*base);
+        }
+        Ok(true)
+    }
+    let mut startShift = 0;
+    let mut endShift = 0;
+    let mut minSize = bounds.iter().map(|r| r.end - r.start).min().unwrap_or(0);
+    while trim && minSize > 0 && same_base(sequences, bounds, |b| b.end - 1)? {
+        for bound in &mut *bounds {
+            bound.end -= 1;
+        }
+        minSize -= 1;
+        endShift += 1;
+    }
+    while trim && minSize > 0 && same_base(sequences, bounds, |b| b.start)? {
+        for bound in &mut *bounds {
+            bound.start += 1;
+        }
+        minSize -= 1;
+        startShift -= 1;
+    }
+    while startShift < maxShift
+        && same_base(sequences, bounds, |b| b.start - 1)?
+        && same_base(sequences, bounds, |b| b.end - 1)?
+    {
+        for bound in &mut *bounds {
+            bound.start -= 1;
+            bound.end -= 1;
+        }
+        startShift += 1;
+        endShift += 1;
+    }
+    Ok((startShift, endShift))
+}

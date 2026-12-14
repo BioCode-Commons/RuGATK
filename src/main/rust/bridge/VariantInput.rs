@@ -12,6 +12,11 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     let result = match mode {
+        "SplitCRAM" => {
+            let lock = concat!(include_str!("reference-release.sha256"),include_str!("read-release.sha256"),
+                include_str!("header-release.sha256"),include_str!("cloud-release.sha256"),include_str!("cram-stream-release.sha256"));
+            reference_jvm::with_tool_dependencies(lock,false,|env|Ok(gatk_rs::split_cram::run_worker_os(env,args)))
+        }
         "CheckReferenceCompatibility" => {
             let lock = concat!(
                 include_str!("reference-release.sha256"),
@@ -40,7 +45,7 @@ fn main() -> ExitCode {
                 Ok(gatk_rs::gather_pileup_summaries::run_worker_os(env, args))
             })
         }
-        "ValidateVariants" | "UpdateVCFSequenceDictionary" | "RemoveNearbyIndels" | "AnnotateVcfWithExpectedAlleleFraction" => {
+        "SplitIntervals" | "CalculateAverageCombinedAnnotations" | "ValidateVariants" | "UpdateVCFSequenceDictionary" | "RemoveNearbyIndels" | "AnnotateVcfWithExpectedAlleleFraction" | "NuMTFilterTool" => {
             let mut lock = [
                 reference_jvm::RELEASE_LOCK,
                 include_str!("header-release.sha256"),
@@ -49,6 +54,9 @@ fn main() -> ExitCode {
                 include_str!("variant-usage.sha256"),
             ]
             .concat();
+            if mode == "SplitIntervals" {lock.push_str(include_str!("picard-scatter.sha256"));}
+            if mode == "CalculateAverageCombinedAnnotations" { lock.push_str(include_str!("additional-tool-usage.sha256")); }
+            if mode == "NuMTFilterTool" { lock.push_str(include_str!("commons-math3-3.5.sha256")); }
             if mode == "AnnotateVcfWithExpectedAlleleFraction" {
                 lock.push_str(include_str!("opencsv-release.sha256"));
                 lock.push_str(include_str!("opencsv-reader-release.sha256"));
@@ -64,7 +72,7 @@ fn main() -> ExitCode {
                 lock.push_str(include_str!("genomicsdb-release.sha256"));
             }
             reference_jvm::with_tool_dependencies(&lock, false, |env| {
-                Ok(match mode {"AnnotateVcfWithExpectedAlleleFraction"=>gatk_rs::annotate_vcf_with_expected_allele_fraction::run_worker_os(env,args),"ValidateVariants"=>gatk_rs::validate_variants::run_worker_os(env,args),"RemoveNearbyIndels"=>gatk_rs::remove_nearby_indels::run_worker_os(env,args),_=>gatk_rs::update_vcf_sequence_dictionary::run_worker_os(env,args)})
+                Ok(match mode {"SplitIntervals"=>gatk_rs::split_intervals::run_worker_os(env,args),"CalculateAverageCombinedAnnotations"=>gatk_rs::calculate_average_combined_annotations::run_worker_os(env,args),"NuMTFilterTool"=>gatk_rs::numt_filter_tool::run_worker_os(env,args),"AnnotateVcfWithExpectedAlleleFraction"=>gatk_rs::annotate_vcf_with_expected_allele_fraction::run_worker_os(env,args),"ValidateVariants"=>gatk_rs::validate_variants::run_worker_os(env,args),"RemoveNearbyIndels"=>gatk_rs::remove_nearby_indels::run_worker_os(env,args),_=>gatk_rs::update_vcf_sequence_dictionary::run_worker_os(env,args)})
             })
         }
         "CountVariants" | "CountFalsePositives" => {

@@ -2,23 +2,23 @@
 use crate::reference_types::{Failure, HtsResult};
 use jni::{objects::JString, JNIEnv};
 pub(crate) struct DataLine<'a> {
-    columns: &'a [&'a str],
+    columns: &'a crate::table_column_collection::TableColumnCollection<'a>,
     values: Vec<Option<String>>,
 }
 impl<'a> DataLine<'a> {
-    pub(crate) fn new(columns: &'a [&'a str]) -> Self {
+    pub(crate) fn new(columns: &'a crate::table_column_collection::TableColumnCollection<'a>) -> Self {
         Self {
             columns,
-            values: vec![None; columns.len()],
+            values: vec![None; columns.columnCount() as usize],
         }
     }
     pub(crate) fn set(&mut self, name: &str, value: String) -> HtsResult<()> {
-        let index = self
-            .columns
-            .iter()
-            .position(|column| *column == name)
-            .ok_or_else(|| Failure(3, format!("unknown column {name}")))?;
-        if index == 0 && value.starts_with('#') {
+        let index = self.columns.indexOf(name);
+        if index < 0 {
+            return Err(Failure(3, format!("java.lang.IllegalArgumentException: there is no such column: {name}")));
+        }
+        let index = index as usize;
+        if index == 0 && value.starts_with(crate::table_utils::COMMENT_PREFIX) {
             return Err(Failure(3, "java.lang.IllegalArgumentException: the value of the first column cannot start with the comment prefix: #".into()));
         }
         self.values[index] = Some(value);
@@ -42,6 +42,6 @@ impl<'a> DataLine<'a> {
     }
     pub(crate) fn unpack(&self) -> HtsResult<Vec<&str>> {
         self.values.iter().enumerate().map(|(i,value)| value.as_deref().ok_or_else(|| Failure(3,
-            format!("java.lang.IllegalStateException: some data line value remains undefined: e.g. column '{}' index {i}", self.columns[i])))).collect()
+            format!("java.lang.IllegalStateException: some data line value remains undefined: e.g. column '{}' index {i}", self.columns.names()[i])))).collect()
     }
 }

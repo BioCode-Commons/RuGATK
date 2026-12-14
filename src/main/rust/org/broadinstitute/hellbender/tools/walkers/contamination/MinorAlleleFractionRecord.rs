@@ -2,6 +2,7 @@
 #![allow(non_snake_case)]
 use crate::{
     data_line::DataLine,
+    java_stack_trace::Site,
     record_table::{file_to_path, finish, iterator_result, non_null, translate_io},
     reference_types::{Failure, HtsResult},
     simple_interval::SimpleInterval,
@@ -59,7 +60,12 @@ impl MinorAlleleFractionRecord {
                 let mut writer = TableWriter::new(env, &path)?;
                 let body = (|| {
                     let sample =
-                        sample.ok_or_else(|| non_null("Null object is not allowed here."))?;
+                        sample.ok_or_else(|| non_null("Null object is not allowed here.").at_runtime(&[
+                            Site::new("org.broadinstitute.hellbender.utils.Utils","nonNull","Utils.java",643),
+                            Site::new("org.broadinstitute.hellbender.utils.Utils","nonNull","Utils.java",631),
+                            Site::new("org.broadinstitute.hellbender.utils.tsv.TableWriter","writeMetadata","TableWriter.java",183),
+                            Site::new("org.broadinstitute.hellbender.tools.walkers.contamination.MinorAlleleFractionRecord", "writeToFile", "MinorAlleleFractionRecord.java", 48),
+                        ]))?;
                     writer.writeMetadata(env, SAMPLE_METADATA_TAG, sample)?;
                     records.iter().try_for_each(|record| {
                         env.with_local_frame(24, |env| {
@@ -71,7 +77,7 @@ impl MinorAlleleFractionRecord {
                 })();
                 finish(env, body, |env| writer.close(env, COLUMNS))
             })();
-            translate_io(env, result, outputTable, "writing to")
+            translate_io(env, result, outputTable, "writing to", Site::new("org.broadinstitute.hellbender.tools.walkers.contamination.MinorAlleleFractionRecord", "writeToFile", "MinorAlleleFractionRecord.java", 51))
         })
     }
 
@@ -99,7 +105,7 @@ impl MinorAlleleFractionRecord {
                 });
                 finish(env, body, |env| reader.close(env))
             })();
-            translate_io(env, result, tablePath, "reading from")
+            translate_io(env, result, tablePath, "reading from", Site::new("org.broadinstitute.hellbender.tools.walkers.contamination.MinorAlleleFractionRecord", "readFromPath", "MinorAlleleFractionRecord.java", 64))
         })
     }
 }

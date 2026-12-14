@@ -5,6 +5,18 @@ use crate::pairhmm::{jdk_math::JdkMath, Log10Mode};
 #[cfg(feature = "jdk-math")]
 use std::sync::OnceLock;
 
+/// MathUtils.sum(int[]) accumulates in a Java long before its caller narrows the result.
+pub fn sum_ints(values: &[i32]) -> i64 {
+    values.iter().map(|&value| i64::from(value)).sum()
+}
+
+/// LOG10_E is initialized by the pinned release from Math.log10(Math.E).
+#[allow(non_snake_case)]
+#[cfg(feature = "htsjdk-jni")]
+pub(crate) fn logToLog10(ln: f64, log10_e: f64) -> f64 {
+    ln * log10_e
+}
+
 /// The double-array overload adds in encounter order, starting at positive zero.
 #[cfg(feature = "htsjdk-jni")]
 pub(crate) fn sum(values: &[f64]) -> f64 {
@@ -84,5 +96,79 @@ impl<'vm> Log10Math<'vm> {
                 others.fold(max, |sum, (_, v)| sum + self.jacobian_correction(sum - v))
             }
         }
+    }
+}
+
+#[cfg(feature = "htsjdk-jni")]
+#[allow(non_snake_case)]
+pub(crate) fn binarySearchFindZero(
+    f: impl Fn(f64) -> f64,
+    mut bottom: f64,
+    mut top: f64,
+    precision: f64,
+) -> Option<f64> {
+    let signum = |v: f64| {
+        if v == 0.0 || v.is_nan() {
+            v
+        } else {
+            1.0f64.copysign(v)
+        }
+    };
+    while top - bottom > precision {
+        let mid = (bottom + top) / 2.0;
+        let lo = f(bottom);
+        let hi = f(top);
+        let middle = f(mid);
+        if signum(lo) == signum(hi) {
+            return None;
+        }
+        if signum(lo) == signum(middle) {
+            bottom = mid;
+        } else {
+            top = mid;
+        }
+    }
+    Some((bottom + top) / 2.0)
+}
+
+#[cfg(feature = "htsjdk-jni")]
+pub(crate) fn square(value: f64) -> f64 {
+    value * value
+}
+
+/// GATK 4.7.0.0 uses the release Commons Math distribution with a null RNG.
+#[cfg(feature = "htsjdk-jni")]
+#[allow(non_snake_case)]
+pub(crate) fn binomialProbability(
+    env: &mut jni::JNIEnv,
+    trials: i32,
+    successes: i32,
+    probability: f64,
+) -> jni::errors::Result<f64> {
+    use jni::objects::JObject;
+    let distribution = env.new_object(
+        "org/apache/commons/math3/distribution/BinomialDistribution",
+        "(Lorg/apache/commons/math3/random/RandomGenerator;ID)V",
+        &[(&JObject::null()).into(), trials.into(), probability.into()],
+    )?;
+    env.call_method(distribution, "probability", "(I)D", &[successes.into()])?.d()
+}
+
+/// Convert the values used by median(int[]) in input order. Every Java int has
+/// an exact f64 representation. The pinned Commons Median and FastMath.round
+/// still run at their original call sites.
+pub fn median_values(values: &[i32], doubles: &mut [f64]) {
+    for (double, value) in doubles.iter_mut().zip(values) {
+        *double = f64::from(*value);
+    }
+}
+
+#[cfg(feature = "htsjdk-jni")]
+#[allow(non_snake_case)]
+pub(crate) fn fastRound(d: f64) -> i32 {
+    if d > 0.0 {
+        (d + 0.5) as i32
+    } else {
+        (d - 0.5) as i32
     }
 }

@@ -83,6 +83,7 @@ pub(crate) fn collect_record_error(env: &mut JNIEnv, mut error: Failure) -> Fail
             if !frames.is_empty() || text(env, &frame, "getClassName")? == "java.util.Iterator" {
                 frames.push_str("\n\tat ");
                 frames.push_str(&text(env, &frame, "toString")?);
+                if text(env, &frame, "getClassName")? == "java.util.stream.ReferencePipeline" && text(env,&frame,"getMethodName")? == "collect" {break;}
             }
         }
         Ok(frames)
@@ -145,6 +146,27 @@ impl DataRow<'_> {
                 data_line_site("get", 452),
                 data_line_site("get", 581),
             ])
+        })
+    }
+    pub(crate) fn getInt_enum(&self, env: &mut JNIEnv, column: &str) -> HtsResult<i32> {
+        self.getInt(env, column).map_err(|e| {
+            if e.0 == 2 {
+                e.with_java_trace(
+                    "org.broadinstitute.hellbender.exceptions.UserException$BadInput",
+                    &[
+                        site("formatException", 237),
+                        data_line_site("getInt", 338),
+                        data_line_site("getInt", 500),
+                        data_line_site("getInt", 601),
+                    ],
+                )
+            } else {
+                e.at_runtime(&[
+                    data_line_site("columnIndex", 483),
+                    data_line_site("getInt", 500),
+                    data_line_site("getInt", 601),
+                ])
+            }
         })
     }
     pub(crate) fn getDouble_enum(&self, env: &mut JNIEnv, column: &str) -> HtsResult<f64> {

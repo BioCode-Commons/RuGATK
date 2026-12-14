@@ -8,14 +8,14 @@ import tempfile
 from release_jar import build_locked_archive, write_entry
 
 
-def write_usage(release, archive):
+def write_usage(release, archive, tools=("CountFalsePositives", "CountVariants", "ValidateVariants", "VariantsToTable", "UpdateVCFSequenceDictionary", "RemoveNearbyIndels", "AnnotateVcfWithExpectedAlleleFraction", "NuMTFilterTool")):
     java_home = os.environ.get("JAVA_HOME")
     java = str(Path(java_home) / "bin/java") if java_home else "java"
     env = {k: v for k, v in os.environ.items()
            if k not in {"JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS", "CLASSPATH"}}
     env.update(LC_ALL="C")
     with tempfile.TemporaryDirectory() as directory:
-        for tool in ("CountFalsePositives", "CountVariants", "ValidateVariants", "VariantsToTable", "UpdateVCFSequenceDictionary", "RemoveNearbyIndels", "AnnotateVcfWithExpectedAlleleFraction"):
+        for tool in tools:
             command = [java, "-Duser.language=en", "-Duser.country=US", "-jar", str(release), tool]
             help_text = subprocess.run(command + ["--help"], cwd=directory, env=env, capture_output=True, check=True)
             missing = subprocess.run(command, cwd=directory, env=env, capture_output=True)
@@ -31,7 +31,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("release", type=Path)
     parser.add_argument("destination", type=Path)
+    parser.add_argument("--additional-tools", action="store_true")
     args = parser.parse_args()
     release = args.release.resolve()
-    build_locked_archive(release, args.destination, "variant-usage.sha256",
+    if args.additional_tools:
+        build_locked_archive(release, args.destination, "additional-tool-usage.sha256",
+                             lambda original, archive: write_usage(release, archive, ("CalculateAverageCombinedAnnotations", "SplitIntervals")))
+    else:
+        build_locked_archive(release, args.destination, "variant-usage.sha256",
                          lambda original, archive: write_usage(release, archive))

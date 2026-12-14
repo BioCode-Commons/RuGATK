@@ -8,7 +8,7 @@ use jni::{
 };
 
 #[no_mangle]
-pub extern "system" fn Java_org_broadinstitute_hellbender_rust_Annotations_dataInitialize<'j>(
+pub extern "system" fn Java_org_rugatk_bindings_Annotations_dataInitialize<'j>(
     env: JNIEnv<'j>,
     _class: JClass,
     this: JObject<'j>,
@@ -22,7 +22,7 @@ pub extern "system" fn Java_org_broadinstitute_hellbender_rust_Annotations_dataI
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_broadinstitute_hellbender_rust_Annotations_dataRaw<'j>(
+pub extern "system" fn Java_org_rugatk_bindings_Annotations_dataRaw<'j>(
     env: JNIEnv<'j>,
     _class: JClass,
     this: JObject<'j>,
@@ -35,7 +35,7 @@ pub extern "system" fn Java_org_broadinstitute_hellbender_rust_Annotations_dataR
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_broadinstitute_hellbender_rust_Annotations_dataSetMap<'j>(
+pub extern "system" fn Java_org_rugatk_bindings_Annotations_dataSetMap<'j>(
     env: JNIEnv<'j>,
     _class: JClass,
     this: JObject<'j>,
@@ -49,7 +49,7 @@ pub extern "system" fn Java_org_broadinstitute_hellbender_rust_Annotations_dataS
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_broadinstitute_hellbender_rust_Annotations_dataMap<'j>(
+pub extern "system" fn Java_org_rugatk_bindings_Annotations_dataMap<'j>(
     env: JNIEnv<'j>,
     _class: JClass,
     this: JObject<'j>,
@@ -78,28 +78,28 @@ macro_rules! attribute_receiver {
     };
 }
 attribute_receiver!(
-    Java_org_broadinstitute_hellbender_rust_Annotations_dataAlleles,
+    Java_org_rugatk_bindings_Annotations_dataAlleles,
     "getAlleles",
     "dataAlleles",
     37,
     "keySet()"
 );
 attribute_receiver!(
-    Java_org_broadinstitute_hellbender_rust_Annotations_dataHas,
+    Java_org_rugatk_bindings_Annotations_dataHas,
     "hasAttribute",
     "dataHas",
     47,
     "containsKey(Object)"
 );
 attribute_receiver!(
-    Java_org_broadinstitute_hellbender_rust_Annotations_dataGet,
+    Java_org_rugatk_bindings_Annotations_dataGet,
     "getAttribute",
     "dataGet",
     56,
     "get(Object)"
 );
 attribute_receiver!(
-    Java_org_broadinstitute_hellbender_rust_Annotations_dataPut,
+    Java_org_rugatk_bindings_Annotations_dataPut,
     "putAttribute",
     "dataPut",
     65,
@@ -107,7 +107,7 @@ attribute_receiver!(
 );
 
 #[no_mangle]
-pub extern "system" fn Java_org_broadinstitute_hellbender_rust_Annotations_dataValidateReference(
+pub extern "system" fn Java_org_rugatk_bindings_Annotations_dataValidateReference(
     _env: JNIEnv,
     _class: JClass,
     reference: jboolean,
@@ -117,7 +117,7 @@ pub extern "system" fn Java_org_broadinstitute_hellbender_rust_Annotations_dataV
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_broadinstitute_hellbender_rust_Annotations_dataValidateFinished(
+pub extern "system" fn Java_org_rugatk_bindings_Annotations_dataValidateFinished(
     _env: JNIEnv,
     _class: JClass,
     state: i32,

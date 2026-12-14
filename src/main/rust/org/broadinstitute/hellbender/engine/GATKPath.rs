@@ -499,3 +499,12 @@ pub(crate) fn parse<'j>(
     env.call_static_method("org/broadinstitute/barclay/argparser/TaggedArgumentParser","populateArgumentTags","(Lorg/broadinstitute/barclay/argparser/TaggedArgument;Ljava/lang/String;Ljava/lang/String;)V",&[(&path).into(),(&field).into(),(&tag).into()])?;
     Ok(path)
 }
+
+pub(crate) fn getInputStream<'j>(env:&mut JNIEnv<'j>, raw:&str) -> HtsResult<JObject<'j>> {
+    let path = parse(env,"input",raw,None)?;
+    Ok(env.call_method(path,"getInputStream","()Ljava/io/InputStream;",&[])?.l()?)
+}
+pub(crate) fn getOutputStream<'j>(env:&mut JNIEnv<'j>, raw:&str) -> HtsResult<JObject<'j>> {
+    let path = parse(env,"output",raw,None)?;
+    Ok(env.call_method(path,"getOutputStream","()Ljava/io/OutputStream;",&[])?.l()?)
+}

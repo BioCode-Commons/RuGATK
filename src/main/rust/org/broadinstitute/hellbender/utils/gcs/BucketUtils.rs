@@ -23,7 +23,7 @@ fn isEligibleForPrefetching(env: &mut JNIEnv, path: &JObject) -> HtsResult<bool>
         "gs" | "http" | "https"
     ))
 }
-fn unreflect<'j>(
+pub(crate) fn unreflect<'j>(
     env: &mut JNIEnv<'j>,
     owner: &str,
     method: &str,

@@ -28,6 +28,11 @@ fn site(method: &'static str, line: i32) -> Site {
 fn table_reader_site() -> Site {
     Site::new("org.broadinstitute.hellbender.tools.walkers.contamination.PileupSummary$PileupSummaryTableReader","<init>","PileupSummary.java",189)
 }
+/// The variant constructor subtracts the alternate depth before the reference depth.
+pub fn otherAltsCount(total: i32, alternate: i32, reference: i32) -> i32 {
+    total.wrapping_sub(alternate).wrapping_sub(reference)
+}
+
 pub struct PileupSummary {
     contig: String,
     position: i32,
@@ -47,12 +52,12 @@ fn path<'j>(env: &mut JNIEnv<'j>, raw: &str) -> HtsResult<JObject<'j>> {
         .call_method(file, "toPath", "()Ljava/nio/file/Path;", &[])?
         .l()?)
 }
-fn checked<T>(env: &mut JNIEnv, result: HtsResult<T>, verb: &str, file: &str) -> HtsResult<T> {
+fn checked<T>(env: &mut JNIEnv, result: HtsResult<T>, verb: &str, file: &str, catch_site:Site) -> HtsResult<T> {
     if result.is_err() && exception_if(env, "java/io/IOException")?.is_some() {
         return Err(Failure(
             2,
             format!("Encountered an IO exception while {verb} {file}."),
-        ));
+        ).with_java_trace("org.broadinstitute.hellbender.exceptions.UserException", &[catch_site]));
     }
     result
 }
@@ -124,13 +129,13 @@ impl PileupSummary {
         };
         let alt = count(alt)?;
         let reference = count(reference)?;
-        let total = baseCounts.into_iter().fold(0i32, i32::wrapping_add);
+        let total = crate::math_utils::sum_ints(&baseCounts) as i32;
         Ok(Self::new(
             contig,
             position,
             reference,
             alt,
-            total.wrapping_sub(alt).wrapping_sub(reference),
+            otherAltsCount(total, alt, reference),
             af,
         ))
     }
@@ -183,12 +188,31 @@ impl PileupSummary {
         env: &mut JNIEnv,
         file: &str,
     ) -> Result<(Option<String>, Vec<Self>), Failure> {
+        env.with_local_frame(8,|env|{
+            let input=self::file(env,file)?;
+            Self::readFromFileObject(env,&input)
+        })
+    }
+    pub(crate) fn readFromFileObject(
+        env: &mut JNIEnv,
+        file: &JObject,
+    ) -> HtsResult<(Option<String>,Vec<Self>)> {
         env.with_local_frame(32, |env| {
             let result = (|| {
-                let path = path(env, file)?;
+                let path=crate::record_table::file_to_path(env,file)?;
+                if path.is_null() {
+                    return Err(crate::record_table::non_null("the input file cannot be null").at_runtime(&[
+                        Site::new("org.broadinstitute.hellbender.utils.Utils","nonNull","Utils.java",643),
+                        Site::new("org.broadinstitute.hellbender.utils.tsv.TableReader","<init>","TableReader.java",161),
+                        table_reader_site(),site("readFromFile",138),
+                    ]));
+                }
                 let mut reader = PileupSummaryTableReader::new(env, &path)
                     .map_err(|e| e.at_runtime(&[table_reader_site(), site("readFromFile", 138)]))?;
-                let rows = reader.toList(env);
+                let rows = reader.toList(env).map_err(|mut e|{
+                    if let Some(trace)=e.2.as_mut(){*trace=site("readFromFile",139).native(Failure(3,std::mem::take(trace))).1;}
+                    e.at_runtime(&[site("readFromFile",139)])
+                });
                 let close = reader.close(env);
                 Ok((reader.0.metadata.remove("SAMPLE"), {
                     let rows = rows?;
@@ -196,7 +220,7 @@ impl PileupSummary {
                     rows
                 }))
             })();
-            checked(env, result, "reading from", file)
+            crate::record_table::translate_io(env,result,file,"reading from",site("readFromFile",142))
         })
     }
     pub fn writeToFile(
@@ -214,7 +238,7 @@ impl PileupSummary {
             let close = writer.close(env);
             r.and(close)
         })();
-        checked(env, result, "writing to", output)
+        checked(env, result, "writing to", output, site("writeToFile",102))
     }
     pub fn writeFilesToFile(
         env: &mut JNIEnv,
@@ -259,12 +283,12 @@ impl PileupSummary {
                     let close=reader.close(env);
                     inner.and(close)
                 })();
-                checked(env,result,"reading from",file)
+                checked(env,result,"reading from",file,site("writeToFile",128))
             }));
             let close = writer.close(env);
             r.and(close)
         })();
-        checked(env, result, "writing to", output)
+        checked(env, result, "writing to", output, site("writeToFile",133))
     }
 }
 /// The table API used directly by GetPileupSummaries during traversal.
@@ -324,17 +348,35 @@ impl<'j> PileupSummaryTableReader<'j> {
         Ok(Self(TableReader::new(env, path)?))
     }
     fn createRecord(env: &mut JNIEnv, line: DataRow) -> HtsResult<PileupSummary> {
+        fn at(mut e: Failure, location: i32) -> Failure {
+            const OWNER:&str="org.broadinstitute.hellbender.tools.walkers.contamination.PileupSummary$PileupSummaryTableReader";
+            let frames = [
+                Site::new(OWNER, "createRecord", "PileupSummary.java", location),
+                Site::new(OWNER, "createRecord", "PileupSummary.java", 188),
+            ];
+            if let Some(trace) = e.2.as_mut() {
+                *trace = frames
+                    .iter()
+                    .fold(Failure(3, std::mem::take(trace)), |f, s| s.native(f))
+                    .1;
+            }
+            e.at_runtime(&frames)
+        }
         Ok(PileupSummary::new(
-            line.get("contig")?.to_owned(),
-            line.getInt(env, "position")?,
-            line.getInt(env, "ref_count")?,
-            line.getInt(env, "alt_count")?,
-            line.getInt(env, "other_alt_count")?,
-            line.getDouble(env, "allele_frequency")?,
+            line.get_enum("contig").map_err(|e| at(e, 193))?.to_owned(),
+            line.getInt_enum(env, "position").map_err(|e| at(e, 194))?,
+            line.getInt_enum(env, "ref_count").map_err(|e| at(e, 195))?,
+            line.getInt_enum(env, "alt_count").map_err(|e| at(e, 196))?,
+            line.getInt_enum(env, "other_alt_count")
+                .map_err(|e| at(e, 197))?,
+            line.getDouble_enum(env, "allele_frequency")
+                .map_err(|e| at(e, 198))?,
         ))
     }
     fn toList(&mut self, env: &mut JNIEnv) -> HtsResult<Vec<PileupSummary>> {
-        self.0.toList(env, Self::createRecord)
+        self.0
+            .toList(env, Self::createRecord)
+            .map_err(|e| crate::table_reader::collect_record_error(env, e))
     }
     fn close(&self, env: &mut JNIEnv) -> HtsResult<()> {
         self.0.close(env)

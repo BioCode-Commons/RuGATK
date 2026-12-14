@@ -581,9 +581,9 @@ mod selection {
             true,
         ))
     }
-    pub(crate) fn loadIntervals(
+    pub(crate) fn loadIntervals<S: crate::interval_argument_collection::IntervalString>(
         env: &mut JNIEnv,
-        vals: &[String],
+        vals: &[S],
         dict: &JObject,
         intersection: bool,
         merge: bool,
@@ -591,6 +591,33 @@ mod selection {
     ) -> Result<Vec<GenomeLoc>> {
         let mut all = vec![];
         for value in vals {
+            let value = value.as_interval_string().ok_or_else(|| {
+                let error = Failure(
+                    3,
+                    "java.lang.IllegalArgumentException: Null object is not allowed here.".into(),
+                );
+                let error = crate::java_stack_trace::Site::new(
+                    "org.broadinstitute.hellbender.utils.Utils",
+                    "nonNull",
+                    "Utils.java",
+                    643,
+                )
+                .native(error);
+                let error = crate::java_stack_trace::Site::new(
+                    "org.broadinstitute.hellbender.utils.Utils",
+                    "nonNull",
+                    "Utils.java",
+                    631,
+                )
+                .native(error);
+                crate::java_stack_trace::Site::new(
+                    "org.broadinstitute.hellbender.utils.IntervalUtils",
+                    "loadIntervals",
+                    "IntervalUtils.java",
+                    238,
+                )
+                .native(error)
+            })?;
             let mut locs =
                 env.with_local_frame(24, |env| parseIntervalArguments(env, dict, value))?;
             if padding > 0 {

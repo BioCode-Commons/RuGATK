@@ -6,6 +6,7 @@ use jni::{objects::JObject, JNIEnv};
 pub(crate) struct TableWriter<'j> {
     writer: JObject<'j>,
     header_written: bool,
+    columns: Option<crate::table_column_collection::TableColumnCollection<'static>>,
 }
 impl<'j> TableWriter<'j> {
     pub(crate) fn new(env: &mut JNIEnv<'j>, path: &JObject) -> HtsResult<Self> {
@@ -31,14 +32,15 @@ impl<'j> TableWriter<'j> {
             "(Ljava/io/Writer;CCC)V",
             &[
                 output.into(),
-                (b'\t' as u16).into(),
-                (b'"' as u16).into(),
-                (b'\\' as u16).into(),
+                (crate::table_utils::COLUMN_SEPARATOR as u16).into(),
+                (crate::table_utils::QUOTE_CHARACTER as u16).into(),
+                (crate::table_utils::ESCAPE_CHARACTER as u16).into(),
             ],
         )?;
         Ok(Self {
             writer,
             header_written: false,
+            columns: None,
         })
     }
     fn writeNext(&self, env: &mut JNIEnv, fields: &[&str]) -> HtsResult<()> {
@@ -72,10 +74,12 @@ impl<'j> TableWriter<'j> {
     pub(crate) fn writeHeaderIfApplies(
         &mut self,
         env: &mut JNIEnv,
-        columns: &[&str],
+        columns: &'static [&'static str],
     ) -> HtsResult<()> {
         if !self.header_written {
-            self.writeNext(env, columns)?;
+            let names = crate::table_column_collection::TableColumnCollection::new(columns)?;
+            self.writeNext(env, names.names())?;
+            self.columns = Some(names);
             self.header_written = true;
         }
         Ok(())
@@ -83,20 +87,24 @@ impl<'j> TableWriter<'j> {
     pub(crate) fn writeRecord(
         &mut self,
         env: &mut JNIEnv,
-        columns: &[&str],
+        columns: &'static [&'static str],
         compose: impl FnOnce(&mut JNIEnv, &mut DataLine) -> HtsResult<()>,
     ) -> HtsResult<()> {
         self.writeHeaderIfApplies(env, columns)?;
-        let mut line = DataLine::new(columns);
+        let mut line = DataLine::new(self.columns.as_ref().expect("header initializes the columns"));
         compose(env, &mut line)?;
-        self.writeNext(env, &line.unpack()?)
+        let fields=line.unpack().map_err(|e|e.at_runtime(&[
+            crate::java_stack_trace::Site::new("org.broadinstitute.hellbender.utils.tsv.DataLine","unpack","DataLine.java",150),
+            crate::java_stack_trace::Site::new("org.broadinstitute.hellbender.utils.tsv.TableWriter","writeRecord","TableWriter.java",203),
+        ]))?;
+        self.writeNext(env, &fields)
     }
-    pub(crate) fn flush(&mut self, env: &mut JNIEnv, columns: &[&str]) -> HtsResult<()> {
+    pub(crate) fn flush(&mut self, env: &mut JNIEnv, columns: &'static [&'static str]) -> HtsResult<()> {
         self.writeHeaderIfApplies(env, columns)?;
         env.call_method(&self.writer, "flush", "()V", &[])?;
         Ok(())
     }
-    pub(crate) fn close(&mut self, env: &mut JNIEnv, columns: &[&str]) -> HtsResult<()> {
+    pub(crate) fn close(&mut self, env: &mut JNIEnv, columns: &'static [&'static str]) -> HtsResult<()> {
         self.writeHeaderIfApplies(env, columns)?;
         env.call_method(&self.writer, "close", "()V", &[])?;
         Ok(())

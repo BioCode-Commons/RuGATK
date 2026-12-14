@@ -22,13 +22,14 @@ pub(crate) fn translate_io<T>(
     result: HtsResult<T>,
     file: &JObject,
     operation: &str,
+    catch_site: crate::java_stack_trace::Site,
 ) -> HtsResult<T> {
     if result.is_err() && exception_if(env, "java/io/IOException")?.is_some() {
         let name = text(env, file, "toString")?;
         Err(Failure(
             2,
             format!("Encountered an IO exception while {operation} {name}."),
-        ))
+        ).with_java_trace("org.broadinstitute.hellbender.exceptions.UserException", &[catch_site]))
     } else {
         result
     }

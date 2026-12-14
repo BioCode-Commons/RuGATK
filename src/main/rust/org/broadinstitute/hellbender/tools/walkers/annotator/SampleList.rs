@@ -332,7 +332,7 @@ fn restore_loop_site(env: &mut JNIEnv, line: i32) {
                 continue;
             }
             let bridge = e.get_object_array_element(&frames, n - 1)?;
-            if text(e, &bridge, "getClassName")? != "org.broadinstitute.hellbender.rust.Annotations"
+            if text(e, &bridge, "getClassName")? != "org.rugatk.bindings.Annotations"
                 || text(e, &bridge, "getMethodName")? != "sampleList"
                 || !e.call_method(bridge, "isNativeMethod", "()Z", &[])?.z()?
             {

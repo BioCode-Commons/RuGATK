@@ -77,3 +77,52 @@ pub(crate) fn alignmentAgreesWithHeader(header: &crate::read_walker::source::Hea
                 .call_method(sequence, "getSequenceLength", "()I", &[])?
                 .i()?)
 }
+
+/// The JVM entry point allocates the original TreeSet and obtains the header's
+/// iterator before entering Rust. Keep the JDK's UTF-16 ordering and the actual
+/// HTSJDK objects, including the identities of the first equal sample strings.
+pub fn getSamplesFromHeader<'j>(
+    env: &mut JNIEnv<'j>,
+    samples: jni::objects::JObject<'j>,
+    read_groups: jni::objects::JObject<'j>,
+) -> jni::errors::Result<jni::objects::JObject<'j>> {
+    get_samples_with_accessor(env, samples, read_groups, "org/rugatk/bindings/ReadGroupAccess")
+}
+
+pub fn get_samples_with_accessor<'j>(
+    env: &mut JNIEnv<'j>,
+    samples: jni::objects::JObject<'j>,
+    read_groups: jni::objects::JObject<'j>,
+    accessor: &str,
+) -> jni::errors::Result<jni::objects::JObject<'j>> {
+    while env.call_method(&read_groups, "hasNext", "()Z", &[])?.z()? {
+        env.with_local_frame(8, |env| -> jni::errors::Result<()> {
+            // The typed adapter performs the original checkcast and virtual getSample call.
+            let sample = env.call_static_method(
+                accessor, "nextSample",
+                "(Ljava/util/Iterator;)Ljava/lang/String;", &[(&read_groups).into()],
+            )?.l()?;
+            if !sample.is_null() {
+                env.call_method(&samples, "add", "(Ljava/lang/Object;)Z", &[(&sample).into()])?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(samples)
+}
+
+/// The two comparisons in getReadBaseQualityAtReferenceCoordinate are made
+/// separately so that a coordinate before the start never calls read.getEnd().
+pub fn coordinate_before(first: i32, second: i32) -> bool {
+    first < second
+}
+
+/// A hit carries its read-consuming index. For an operator that does not
+/// consume read bases the ABI selects first_read, using the original HTSJDK
+/// call only after this half-open reference interval matched.
+pub fn getReadIndexForReferenceCoordinate(
+    first_read: i32, first_reference: i32, last_reference: i32, reference: i32,
+) -> Option<i32> {
+    (first_reference <= reference && reference < last_reference)
+        .then(|| first_read.wrapping_add(reference.wrapping_sub(first_reference)))
+}

@@ -53,14 +53,33 @@ fn main() {
     consumer
         .write(&output, "NativeOrderedGenotypeConsumer")
         .expect("emit the JNI consumer declaration");
-    let mut objective = class::Class::new(
-        "org/biocodecommons/rugatk/bridge/PanelLogLikelihood",
-        "java/lang/Object",
-        &["org/apache/commons/math3/analysis/UnivariateFunction"],
-    );
-    objective.constructor(0x0001, "()V", "()V", 0, None);
-    objective.native(0x0001, "value", "(D)D");
-    objective.write(&output, "PanelLogLikelihood").expect("emit JNI objective signature");
+    for name in ["PanelLogLikelihood", "ContaminationLikelihood"] {
+        let mut objective = class::Class::new(
+            &format!("org/biocodecommons/rugatk/bridge/{name}"),
+            "java/lang/Object",
+            &["org/apache/commons/math3/analysis/UnivariateFunction"],
+        );
+        objective.constructor(0x0001, "()V", "()V", 0, None);
+        objective.native(0x0001, "value", "(D)D");
+        if name == "ContaminationLikelihood" {
+            // JNI cannot invoke a signature-polymorphic method directly.
+            // Forward three primitives to the handle assembled in Rust.
+            let owner = objective.class("java/lang/invoke/MethodHandle");
+            let invoke = objective.reference(owner, "invokeExact", "(IDI)D").to_be_bytes();
+            objective.bytecode(
+                0x0009,
+                "invoke",
+                "(Ljava/lang/invoke/MethodHandle;IDI)D",
+                (5, 5),
+                vec![
+                    0x2a, 0x1b, 0x28, 0x15, 4, // aload_0, iload_1, dload_2, iload 4
+                    0xb6, invoke[0], invoke[1], 0xaf, // invokevirtual, dreturn
+                ],
+                &[],
+            );
+        }
+        objective.write(&output, name).expect("emit JNI objective signature");
+    }
     let mut comparator = class::Class::new(
         "org/biocodecommons/rugatk/bridge/PileupSummaryFileComparator",
         "java/lang/Object",

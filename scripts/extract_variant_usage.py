@@ -34,9 +34,21 @@ if __name__ == "__main__":
     parser.add_argument("--additional-tools", action="store_true")
     parser.add_argument("--genomicsdb-import", action="store_true")
     parser.add_argument("--genotype-gvcfs", action="store_true")
+    parser.add_argument("--get-pileup-summaries", action="store_true")
+    parser.add_argument("--calculate-contamination", action="store_true")
+    parser.add_argument("--get-normal-artifact-data", action="store_true")
     args = parser.parse_args()
     release = args.release.resolve()
-    if args.genotype_gvcfs:
+    if args.get_pileup_summaries:
+        build_locked_archive(release, args.destination, "get-pileup-summaries-usage.sha256",
+                             lambda original, archive: write_usage(release, archive, ("GetPileupSummaries",)))
+    elif args.calculate_contamination:
+        build_locked_archive(release, args.destination, "calculate-contamination-usage.sha256",
+                             lambda original, archive: write_usage(release, archive, ("CalculateContamination",)))
+    elif args.get_normal_artifact_data:
+        build_locked_archive(release, args.destination, "get-normal-artifact-data-usage.sha256",
+                             lambda original, archive: write_usage(release, archive, ("GetNormalArtifactData",)))
+    elif args.genotype_gvcfs:
         build_locked_archive(release, args.destination, "genotype-gvcfs-usage.sha256",
                              lambda original, archive: write_usage(release, archive, ("GenotypeGVCFs",)))
     elif args.genomicsdb_import:

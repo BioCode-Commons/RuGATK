@@ -399,7 +399,7 @@ use crate::{
     interval_argument_collection::IntervalArgumentCollection,
     reference_data_source::{self, ReferenceDataSource},
     reference_input_argument_collection::ReferenceInputArgumentCollection,
-    reference_types::{dictionary, pending, text},
+    reference_types::{dictionary, pending},
     sequence_dictionary_validation_argument_collection::SequenceDictionaryValidationArgumentCollection,
     simple_interval::SimpleInterval,
     variant_locus_walker::VariantLocusWalker,
@@ -416,29 +416,7 @@ fn resolveIntervals(
         return Ok(None);
     }
     let slices = intervals.getIntervals(env, dict)?;
-    let mut locs = Vec::with_capacity(slices.len());
-    let mut prev = None;
-    let mut name = String::new();
-    for loc in slices {
-        if prev != Some(loc.index) {
-            name = env.with_local_frame(4, |env| -> HtsResult<_> {
-                let record = env
-                    .call_method(
-                        dict,
-                        "getSequence",
-                        "(I)Lhtsjdk/samtools/SAMSequenceRecord;",
-                        &[loc.index.into()],
-                    )?
-                    .l()?;
-                text(env, &record, "getSequenceName")
-            })?;
-            prev = Some(loc.index);
-        }
-        locs.push(
-            SimpleInterval::new(Some(&name), loc.start, loc.stop)
-                .map_err(|e| Failure(3, e.to_string()))?,
-        );
-    }
+    let locs = crate::interval_utils::convertGenomeLocsToSimpleIntervals(env, slices, dict)?;
     transformTraversalIntervals(env, locs, dict, merge).map(Some)
 }
 

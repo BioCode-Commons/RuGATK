@@ -409,7 +409,7 @@ def runGATK(sparkRunner, suppliedSparkSubmitCommand, dryrun, gatkArgs, sparkArgs
     use_command_jar = command_jar is not None and (
         backend in ("rust", "annotations") or (backend is None and os.path.isfile(command_jar)))
     use_installed_annotation_tool = local_annotation_tool and (
-        (backend == "rust" and local_command != "GenotypeGVCFs")
+        (backend == "rust" and local_command not in ("GenotypeGVCFs", "GetPileupSummaries", "CalculateContamination"))
         or (backend is None and ("RUGATK_ANNOTATIONS_DIR" in os.environ
                                      or os.path.isfile(os.path.join(root, "gatk-rust-annotations.jar"))))
     )

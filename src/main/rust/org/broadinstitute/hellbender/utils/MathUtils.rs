@@ -205,15 +205,99 @@ pub(crate) fn binomialProbability(
     // above. The constructor returns an instance of that class on success.
     let distribution =
         unsafe { env.new_object_unchecked(&methods.class, methods.constructor, &args)? };
+    let distribution = env.auto_local(distribution);
     let result = unsafe {
         env.call_method_unchecked(
-            distribution,
+            &*distribution,
             methods.probability,
             ReturnType::Primitive(Primitive::Double),
             &[jvalue { i: successes }],
         )?
     };
     result.d()
+}
+
+/// A single JNI transition for the original Commons Math constructor and
+/// probability(int). A new distribution is created for every evaluation.
+#[cfg(feature = "htsjdk-jni")]
+#[derive(Clone)]
+pub(crate) struct BinomialCall {
+    adapter: jni::objects::GlobalRef,
+    invoke: jni::objects::JStaticMethodID,
+    target: jni::objects::GlobalRef,
+}
+
+#[cfg(feature = "htsjdk-jni")]
+impl BinomialCall {
+    pub(crate) fn resolve(env: &mut jni::JNIEnv, adapter: &str) -> jni::errors::Result<Self> {
+        use jni::objects::JObject;
+        env.with_local_frame(32, |env| {
+            let class = env.find_class("org/apache/commons/math3/distribution/BinomialDistribution")?;
+            let loader = env.call_method(&class, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?.l()?;
+            let lookup = env.call_static_method("java/lang/invoke/MethodHandles", "publicLookup",
+                "()Ljava/lang/invoke/MethodHandles$Lookup;", &[])?.l()?;
+            let mut method_type = |s: &str| {
+                let desc = env.new_string(s)?;
+                env.call_static_method("java/lang/invoke/MethodType", "fromMethodDescriptorString",
+                 "(Ljava/lang/String;Ljava/lang/ClassLoader;)Ljava/lang/invoke/MethodType;",
+                 &[(&desc).into(), (&loader).into()])?.l()
+            };
+            let ctor_type = method_type("(Lorg/apache/commons/math3/random/RandomGenerator;ID)V")?;
+            let prob_type = method_type("(I)D")?;
+            let ctor = env.call_method(&lookup, "findConstructor",
+                "(Ljava/lang/Class;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                &[(&class).into(),(&ctor_type).into()])?.l()?;
+            // GATK passes a null random generator. The remaining inputs are n, p.
+            let bound = env.call_method(&ctor, "bindTo",
+                "(Ljava/lang/Object;)Ljava/lang/invoke/MethodHandle;", &[(&JObject::null()).into()])?.l()?;
+            let name = env.new_string("probability")?;
+            let probability = env.call_method(&lookup, "findVirtual",
+                "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                &[(&class).into(),(&name).into(),(&prob_type).into()])?.l()?;
+            let call = env.call_static_method("java/lang/invoke/MethodHandles", "collectArguments",
+                "(Ljava/lang/invoke/MethodHandle;ILjava/lang/invoke/MethodHandle;)Ljava/lang/invoke/MethodHandle;",
+                &[(&probability).into(),0.into(),(&bound).into()])?.l()?;
+            let owner = env.find_class(adapter)?;
+            Ok(Self {
+                invoke: env.get_static_method_id(&owner, "invoke", "(Ljava/lang/invoke/MethodHandle;IDI)D")?,
+                adapter: env.new_global_ref(owner)?,
+                target: env.new_global_ref(call)?,
+            })
+        })
+    }
+
+    #[allow(non_snake_case)]
+    pub(crate) fn binomialProbability(
+        &self,
+        env: &mut jni::JNIEnv,
+        trials: i32,
+        successes: i32,
+        probability: f64,
+    ) -> jni::errors::Result<f64> {
+        use jni::{
+            signature::{Primitive, ReturnType},
+            sys::jvalue,
+        };
+        let args = [
+            jvalue {
+                l: self.target.as_obj().as_raw(),
+            },
+            jvalue { i: trials },
+            jvalue { d: probability },
+            jvalue { i: successes },
+        ];
+        // SAFETY: resolve retains the exact defining class and method handle,
+        // and these arguments match (MethodHandle, int, double, int).
+        unsafe {
+            env.call_static_method_unchecked(
+                &self.adapter,
+                self.invoke,
+                ReturnType::Primitive(Primitive::Double),
+                &args,
+            )?
+            .d()
+        }
+    }
 }
 
 /// Convert the values used by median(int[]) in input order. Every Java int has
@@ -339,3 +423,86 @@ mod genotyping {
 pub use genotyping::{
     log10SumLog10, log10SumLog10Pair, log10SumLog10Triple, normalizeLog10, pow10,
 };
+
+#[cfg(feature = "htsjdk-jni")]
+#[allow(non_snake_case)]
+pub fn normalizeSumToOne(
+    env: &mut jni::JNIEnv,
+    array: &[f64],
+) -> crate::reference_types::HtsResult<Vec<f64>> {
+    use crate::reference_types::{Failure, HtsResult};
+    let total = sum(array);
+    if total < 0.0 || total.is_nan() {
+        let description = env.with_local_frame(4, |env| -> HtsResult<String> {
+            let text: jni::objects::JString = env
+                .call_static_method(
+                    "java/lang/Double",
+                    "toString",
+                    "(D)Ljava/lang/String;",
+                    &[total.into()],
+                )?
+                .l()?
+                .into();
+            let value = env.get_string(&text)?.into();
+            Ok(value)
+        })?;
+        return Err(Failure(3,format!("java.lang.IllegalArgumentException: Values in probability array sum to a negative number {description}")));
+    }
+    Ok(array.iter().map(|x| x / total).collect())
+}
+
+#[cfg(feature = "htsjdk-jni")]
+#[allow(non_snake_case)]
+pub fn sampleIndicesWithoutReplacement(
+    env: &mut jni::JNIEnv,
+    n: i32,
+    k: i32,
+) -> crate::reference_types::HtsResult<Vec<i32>> {
+    let random = crate::utils::getRandomDataGenerator(env)?;
+    let values = crate::instance_method::invoke!(
+        env,
+        random,
+        "nextPermutation",
+        "(II)[I",
+        &[n.into(), k.into()]
+    )?
+    .l()?;
+    let values = env.auto_local(jni::objects::JIntArray::from(values));
+    let mut result = vec![0; env.get_array_length(&*values)? as usize];
+    env.get_int_array_region(&*values, 0, &mut result)?;
+    Ok(result)
+}
+
+/// MathUtils.maxElementIndex(int[]). Ties retain the first index.
+#[allow(non_snake_case)]
+pub fn maxElementIndexInt(array: &[i32]) -> usize {
+    let mut maxIndex = 0;
+    let mut currentMax = i32::MIN;
+    for (i, &value) in array.iter().enumerate() {
+        if value > currentMax {
+            maxIndex = i;
+            currentMax = value;
+        }
+    }
+    maxIndex
+}
+
+#[cfg(feature = "htsjdk-jni")]
+#[allow(non_snake_case)]
+pub fn normalDistribution(
+    env: &mut jni::JNIEnv,
+    mean: f64,
+    sd: f64,
+    x: f64,
+) -> crate::reference_types::HtsResult<f64> {
+    use crate::reference_types::Failure;
+    if sd < 0.0 || sd.is_nan() {
+        return Err(Failure(3, "java.lang.IllegalArgumentException: sd: Standard deviation of normal must be >= 0".into()));
+    }
+    if !(mean.is_finite() && sd.is_finite() && x.is_finite()) {
+        return Err(Failure(3, "java.lang.IllegalArgumentException: mean, sd, or, x : Normal parameters must be well formatted (non-INF, non-NAN)".into()));
+    }
+    let arg = -(x - mean) * (x - mean) / (2.0 * sd * sd);
+    let exp = env.call_static_method("java/lang/Math", "exp", "(D)D", &[arg.into()])?.d()?;
+    Ok(exp / (sd * std::f64::consts::TAU.sqrt()))
+}

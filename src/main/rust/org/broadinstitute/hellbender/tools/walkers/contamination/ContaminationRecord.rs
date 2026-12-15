@@ -44,7 +44,12 @@ impl ContaminationRecord {
             let result = (|| {
                 let path = file_to_path(env, outputTable)?;
                 if path.is_null() {
-                    return Err(non_null("The path cannot be null."));
+                    return Err(non_null("The path cannot be null.").at_runtime(&[
+                        Site::new("org.broadinstitute.hellbender.utils.Utils","nonNull","Utils.java",643),
+                        Site::new("org.broadinstitute.hellbender.utils.tsv.TableWriter","<init>","TableWriter.java",142),
+                        Site::new("org.broadinstitute.hellbender.tools.walkers.contamination.ContaminationRecord$ContaminationTableWriter","<init>","ContaminationRecord.java",60),
+                        Site::new("org.broadinstitute.hellbender.tools.walkers.contamination.ContaminationRecord","writeToFile","ContaminationRecord.java",42),
+                    ]));
                 }
                 let mut writer = TableWriter::new(env, &path)?;
                 let body = records.iter().try_for_each(|record| {

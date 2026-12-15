@@ -117,6 +117,7 @@ pub(crate) struct TableReader<'j> {
     source: String,
     pub(crate) metadata: HashMap<String, String>,
     columns: Vec<String>,
+    commentPrefix: char,
 }
 pub(crate) struct DataRow<'a> {
     fields: Vec<String>,
@@ -235,6 +236,40 @@ impl DataRow<'_> {
 }
 impl<'j> TableReader<'j> {
     pub(crate) fn new(env: &mut JNIEnv<'j>, path: &JObject) -> HtsResult<Self> {
+        Self::withCommentPrefix(env, path, '#')
+    }
+
+    pub(crate) fn columns(&self) -> &[String] {
+        &self.columns
+    }
+
+    pub(crate) fn getSource(&self) -> &str {
+        &self.source
+    }
+
+    pub(crate) fn makeZippedInputStream(env: &mut JNIEnv<'j>, stream: &JObject) -> HtsResult<JObject<'j>> {
+        let bgzf = "htsjdk/samtools/util/BlockCompressedInputStream";
+        let is_bgzf = env
+            .call_static_method(
+                bgzf,
+                "isValidFile",
+                "(Ljava/io/InputStream;)Z",
+                &[stream.into()],
+            )?
+            .z()?;
+        let zipped = env.new_object(
+            if is_bgzf {
+                bgzf
+            } else {
+                "java/util/zip/GZIPInputStream"
+            },
+            "(Ljava/io/InputStream;)V",
+            &[stream.into()],
+        )?;
+        Ok(zipped)
+    }
+
+    pub(crate) fn withCommentPrefix(env: &mut JNIEnv<'j>, path: &JObject, commentPrefix: char) -> HtsResult<Self> {
         let source = text(env, path, "toString")?;
         let options = env.new_object_array(0, "java/nio/file/OpenOption", JObject::null())?;
         let stream = env
@@ -251,24 +286,7 @@ impl<'j> TableReader<'j> {
             &[(&stream).into()],
         )?;
         if source.ends_with(".gz") {
-            let bgzf = "htsjdk/samtools/util/BlockCompressedInputStream";
-            let is_bgzf = env
-                .call_static_method(
-                    bgzf,
-                    "isValidFile",
-                    "(Ljava/io/InputStream;)Z",
-                    &[(&stream).into()],
-                )?
-                .z()?;
-            stream = env.new_object(
-                if is_bgzf {
-                    bgzf
-                } else {
-                    "java/util/zip/GZIPInputStream"
-                },
-                "(Ljava/io/InputStream;)V",
-                &[(&stream).into()],
-            )?;
+            stream = Self::makeZippedInputStream(env, &stream)?;
         }
         let chars = env.new_object(
             "java/io/InputStreamReader",
@@ -296,6 +314,7 @@ impl<'j> TableReader<'j> {
             csvReader,
             metadata: HashMap::new(),
             columns: vec![],
+            commentPrefix,
         };
         table
             .findAndProcessHeaderLine(env)
@@ -340,10 +359,10 @@ impl<'j> TableReader<'j> {
                 Ok(Some(fields))
             })?;
             let Some(fields) = row else { return Ok(None) };
-            if !fields.first().is_some_and(|s| s.starts_with('#')) {
+            if !fields.first().is_some_and(|s| s.starts_with(self.commentPrefix)) {
                 return Ok(Some(fields));
             }
-            if let Some(value) = fields.join("\t").strip_prefix("#<METADATA>") {
+            if let Some(value) = fields.join("\t")[self.commentPrefix.len_utf8()..].strip_prefix("<METADATA>") {
                 let mut parts: Vec<_> = value.split('=').collect();
                 if !value.is_empty() {
                     while parts.last() == Some(&"") {
@@ -383,6 +402,13 @@ impl<'j> TableReader<'j> {
                     format!("Bad input: more than one column have the same name: {column}"),
                 ));
             }
+        }
+        if columns[0].starts_with(crate::table_utils::COMMENT_PREFIX) {
+            return Err(Failure(2, "Bad input: the first column name cannot start with the comment prefix".into())
+                .with_java_trace(crate::user_exception::BAD_INPUT, &[
+                    crate::java_stack_trace::Site::new("org.broadinstitute.hellbender.utils.tsv.TableColumnCollection", "checkNames", "TableColumnCollection.java", 342),
+                    site("findAndProcessHeaderLine", 211),
+                ]));
         }
         self.columns = columns;
         Ok(())

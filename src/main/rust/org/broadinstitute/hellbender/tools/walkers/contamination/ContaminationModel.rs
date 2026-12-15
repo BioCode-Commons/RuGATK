@@ -1,8 +1,7 @@
 //! GATK 4.7.0.0 contamination estimation from genotyped homozygous loci.
 #![allow(non_snake_case)]
 use crate::{
-    contamination_math::{self as api, BINDINGS},
-    contamination_segmenter, math_utils,
+    contamination_math as api, contamination_segmenter, math_utils,
     minor_allele_fraction_record::MinorAlleleFractionRecord,
     optimization_utils,
     pileup_summary::PileupSummary,
@@ -18,6 +17,7 @@ const PRECISION_FOR_STANDARD_ERROR: f64 = 0.000001;
 const INITIAL_GUESSES: [f64; 4] = [0.02, 0.05, 0.1, 0.2];
 
 pub(crate) struct ContaminationModel {
+    binomial: math_utils::BinomialCall,
     contamination: f64,
     errorRate: f64,
     minorAlleleFractions: Vec<f64>,
@@ -51,6 +51,7 @@ enum Parameter {
     Contamination,
 }
 struct Objective {
+    binomial: math_utils::BinomialCall,
     sites: Vec<SiteData>,
     groups: Vec<(usize, f64)>,
     errorRate: f64,
@@ -86,30 +87,37 @@ impl Objective {
             Parameter::MinorFraction { contamination } => contamination,
             Parameter::Contamination => variable,
         };
-        let per_site = self.groups.iter().flat_map(|&(size, maf)| {
-            std::iter::repeat_n(match self.parameter {
-                Parameter::MinorFraction { .. } => variable,
-                _ => maf,
-            }, size)
-        });
-        let likelihoods =
-            genotypeLikelihoods(env, &self.sites, contamination, self.errorRate, per_site)?;
-        let sums = likelihoods
-            .iter()
-            .map(|v| math_utils::sum(v))
-            .collect::<Vec<_>>();
-        let logs = api::transform(env, "logarithms", &sums)?;
-        if matches!(self.parameter, Parameter::MinorFraction { .. }) {
-            return Ok(api::stream_sum(logs));
-        }
-        let mut from = 0;
-        let mut model = 0.0;
-        for &(len, _) in &self.groups {
-            let to = from + len;
-            model += api::stream_sum(logs[from..to].iter().copied());
-            from = to;
-        }
-        Ok(model)
+        env.with_local_frame(8, |env| -> HtsResult<f64> {
+            let math = crate::natural_log_utils::LogMethods::new(env)?;
+            let mut from = 0;
+            let mut model = 0.0;
+            for &(len, maf) in &self.groups {
+                let to = from + len;
+                let minor = matches!(self.parameter, Parameter::MinorFraction { .. });
+                let maf = if minor { variable } else { maf };
+                // segmentLogLikelihood sums each segment with DoubleStream.sum.
+                // The enclosing IndexRange then adds those totals in order.
+                let segment = api::try_stream_sum(self.sites[from..to].iter().map(
+                    |site| -> HtsResult<f64> {
+                        let v = genotypeLikelihoods(
+                            env,
+                            &self.binomial,
+                            site,
+                            contamination,
+                            self.errorRate,
+                            maf,
+                        )?;
+                        Ok(math.apply(env, "log", math_utils::sum(&v))?)
+                    },
+                ))?;
+                if minor {
+                    return Ok(segment);
+                }
+                model += segment;
+                from = to;
+            }
+            Ok(model)
+        })
     }
 }
 struct SharedObjective(Rc<Objective>);
@@ -137,63 +145,44 @@ pub fn evaluate(env: &mut JNIEnv, x: f64) -> Result<f64, String> {
 
 fn genotypeLikelihoods(
     env: &mut JNIEnv,
-    sites: &[SiteData],
+    methods: &math_utils::BinomialCall,
+    site: &SiteData,
     c: f64,
     errorRate: f64,
-    mafs: impl Iterator<Item = f64>,
-) -> HtsResult<Vec<[f64; 4]>> {
-    let mut n = Vec::with_capacity(sites.len() * 4);
-    let mut k = Vec::with_capacity(sites.len() * 4);
-    let mut p = Vec::with_capacity(sites.len() * 4);
-    for (site, maf) in sites.iter().zip(mafs) {
-        let f = site.frequency;
-        let total = site.alt_count.wrapping_add(site.ref_count);
-        for af in [errorRate / 3.0, maf, 1.0 - maf, 1.0 - errorRate] {
-            n.push(total);
-            k.push(site.alt_count);
-            p.push((1.0 - c) * af + c * f);
-        }
+    maf: f64,
+) -> HtsResult<[f64; 4]> {
+    let f = site.frequency;
+    let r = 1.0 - f;
+    let total = site.alt_count.wrapping_add(site.ref_count);
+    let mut v = [0.; 4];
+    for (k, af) in [errorRate / 3.0, maf, 1.0 - maf, 1.0 - errorRate]
+        .into_iter()
+        .enumerate()
+    {
+        v[k] = methods.binomialProbability(env, total, site.alt_count, (1.0 - c) * af + c * f)?;
     }
-    let probabilities = env.with_local_frame(8, |env| -> HtsResult<Vec<f64>> {
-        let n = api::ints(env, &n)?;
-        let k = api::ints(env, &k)?;
-        let p = api::doubles(env, &p)?;
-        let result = env
-            .call_static_method(
-                BINDINGS,
-                "binomial",
-                "([I[I[D)[D",
-                &[(&n).into(), (&k).into(), (&p).into()],
-            )?
-            .l()?;
-        api::read_doubles(env, result)
-    })?;
-    Ok(sites
-        .iter()
-        .zip(probabilities.as_chunks::<4>().0)
-        .map(|(site, v)| {
-            let f = site.frequency;
-            let r = 1.0 - f;
-            [
-                (r * r) * v[0],
-                (f * r) * v[1],
-                (f * r) * v[2],
-                (f * f) * v[3],
-            ]
-        })
-        .collect())
+    Ok([
+        (r * r) * v[0],
+        (f * r) * v[1],
+        (f * r) * v[2],
+        (f * f) * v[3],
+    ])
 }
 
 impl ContaminationModel {
     pub(crate) fn new(env: &mut JNIEnv, sites: Rc<Vec<PileupSummary>>) -> HtsResult<Self> {
         let errorRate = Self::calculateErrorRate(&sites);
         let segments = contamination_segmenter::findSegments(env, &sites)?;
+        optimization_utils::install_contamination_objective(env)?;
+        let binomial =
+            math_utils::BinomialCall::resolve(env, optimization_utils::CONTAMINATION_LIKELIHOOD)?;
         let mut mafs = vec![0.5; segments.len()];
         let mut contamination = 0.0;
         for _ in 0..3 {
             for (maf, segment) in mafs.iter_mut().zip(&segments) {
                 *maf = Self::calculateMinorAlleleFraction(
                     env,
+                    &binomial,
                     contamination,
                     errorRate,
                     &sites,
@@ -210,6 +199,7 @@ impl ContaminationModel {
             contamination = Self::calculateContamination(
                 env,
                 Objective {
+                    binomial: binomial.clone(),
                     sites: data,
                     groups,
                     errorRate,
@@ -218,6 +208,7 @@ impl ContaminationModel {
             )?;
         }
         Ok(Self {
+            binomial,
             sites,
             segments,
             errorRate,
@@ -260,12 +251,14 @@ impl ContaminationModel {
     }
     fn calculateMinorAlleleFraction(
         env: &mut JNIEnv,
+        binomial: &math_utils::BinomialCall,
         c: f64,
         errorRate: f64,
         sites: &[PileupSummary],
         segment: &[usize],
     ) -> HtsResult<f64> {
         let obj = Objective {
+            binomial: binomial.clone(),
             sites: segment.iter().map(|&i| SiteData::from(&sites[i])).collect(),
             groups: vec![(segment.len(), 0.)],
             errorRate,
@@ -304,29 +297,29 @@ impl ContaminationModel {
         genotype: usize,
         minMaf: f64,
     ) -> HtsResult<Vec<&PileupSummary>> {
-        let mut homs = Vec::new();
-        for (segment, &maf) in self.segments.iter().zip(&self.minorAlleleFractions) {
-            if maf <= minMaf || maf.is_nan() {
-                continue;
-            }
-            let data = segment
-                .iter()
-                .map(|&i| SiteData::from(&self.sites[i]))
-                .collect::<Vec<_>>();
-            let likelihoods = genotypeLikelihoods(
-                env,
-                &data,
-                self.contamination,
-                self.errorRate,
-                std::iter::repeat(maf),
-            )?;
-            for (&i, likelihood) in segment.iter().zip(likelihoods) {
-                if likelihood[genotype] / math_utils::sum(&likelihood) > 0.5 {
-                    homs.push(&self.sites[i]);
+        env.with_local_frame(8, |env| -> HtsResult<_> {
+            let mut homs = Vec::new();
+            for (segment, &maf) in self.segments.iter().zip(&self.minorAlleleFractions) {
+                if maf <= minMaf || maf.is_nan() {
+                    continue;
+                }
+                for &i in segment {
+                    let site = &self.sites[i];
+                    let v = genotypeLikelihoods(
+                        env,
+                        &self.binomial,
+                        &SiteData::from(site),
+                        self.contamination,
+                        self.errorRate,
+                        maf,
+                    )?;
+                    if v[genotype] / math_utils::sum(&v) > 0.5 {
+                        homs.push(site);
+                    }
                 }
             }
-        }
-        Ok(homs)
+            Ok(homs)
+        })
     }
     fn homAlts(&self, env: &mut JNIEnv, minMaf: f64) -> HtsResult<Vec<&PileupSummary>> {
         self.getType(env, 3, minMaf)

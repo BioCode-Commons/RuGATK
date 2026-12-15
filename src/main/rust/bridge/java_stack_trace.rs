@@ -418,6 +418,7 @@ pub(crate) fn diagnostic(env: &mut JNIEnv, error: Failure, frames: &[Site]) -> F
             error.1.as_str(),
             GATK_EXCEPTION | MISSING_READ_FIELD | READ_ATTRIBUTE_TYPE_MISMATCH | SHOULD_NEVER_REACH_HERE | crate::user_exception::BadTempDir::CLASS
             | crate::user_exception::CLASS | crate::user_exception::BAD_INPUT
+            | crate::user_exception::COULD_NOT_CREATE_OUTPUT_FILE
         ) {
             let suffix = trace
                 .strip_prefix("java.lang.RuntimeException")

@@ -37,6 +37,25 @@ fn main() -> ExitCode {
                 })
             })
         }
+        "GetPileupSummaries" => {
+            let mut lock = reference_jvm::pinned_jvm::GET_PILEUP_SUMMARIES_COMMAND.to_owned();
+            include_genomicsdb(&mut lock, args);
+            reference_jvm::with_tool_dependencies(&lock, false, |env| {
+                Ok(gatk_rs::get_pileup_summaries_cli::run_worker_os(env, args))
+            })
+        }
+        "CalculateContamination" => {
+            let lock = reference_jvm::pinned_jvm::CALCULATE_CONTAMINATION_COMMAND;
+            reference_jvm::with_tool_dependencies(lock, false, |env| {
+                Ok(gatk_rs::calculate_contamination_cli::run_worker_os(env, args))
+            })
+        }
+        "GetNormalArtifactData" => {
+            let lock = reference_jvm::pinned_jvm::GET_NORMAL_ARTIFACT_DATA_COMMAND;
+            reference_jvm::with_tool_dependencies(lock, false, |env| {
+                Ok(gatk_rs::get_normal_artifact_data_cli::run_worker_os(env, args))
+            })
+        }
         "GenotypeGVCFs" => {
             let lock = reference_jvm::pinned_jvm::GENOTYPE_GVCFS_COMMAND;
             reference_jvm::with_tool_dependencies(lock, false, |env| {

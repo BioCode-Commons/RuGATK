@@ -178,3 +178,23 @@ impl<R: PileupReadBases + ?Sized> PileupElement<'_, R> {
         }
     }
 }
+/// Base qualities are signed Java bytes, including the deletion sentinel.
+pub trait PileupReadQualities: PileupRead {
+    fn getBaseQuality(&self, offset: i32) -> Result<i8, CigarIndexError>;
+}
+impl<R: PileupReadQualities + ?Sized> PileupElement<'_, R> {
+    pub const DELETION_QUAL: i8 = 16;
+    pub fn getQual(&self) -> Result<i8, CigarIndexError> {
+        if self.isDeletion() {
+            Ok(Self::DELETION_QUAL)
+        } else {
+            self.read.getBaseQuality(self.offset)
+        }
+    }
+}
+impl<R: PileupRead + ?Sized> Copy for PileupElement<'_, R> {}
+impl<R: PileupRead + ?Sized> Clone for PileupElement<'_, R> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}

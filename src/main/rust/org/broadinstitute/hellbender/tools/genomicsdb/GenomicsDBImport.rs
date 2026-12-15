@@ -956,26 +956,8 @@ pub(crate) fn initializeIntervals<S: crate::interval_argument_collection::Interv
         ]);
         args.getIntervals(env, dictionary)?
     };
-    let mut intervals = Vec::with_capacity(locs.len());
-    let mut last = None;
-    let mut contig = String::new();
-    for loc in locs {
-        if last != Some(loc.index) {
-            contig = env.with_local_frame(4, |env| -> HtsResult<String> {
-                let record = env
-                    .call_method(
-                        dictionary,
-                        "getSequence",
-                        "(I)Lhtsjdk/samtools/SAMSequenceRecord;",
-                        &[loc.index.into()],
-                    )?
-                    .l()?;
-                text(env, &record, "getSequenceName")
-            })?;
-            last = Some(loc.index);
-        }
-        intervals.push(interval(&contig, loc.start, loc.stop)?);
-    }
+    let intervals =
+        crate::interval_utils::convertGenomeLocsToSimpleIntervals(env, locs, dictionary)?;
     if !mergeInputIntervals && intervals.len() > INTERVAL_LIST_SIZE_WARNING_THRESHOLD {
         crate::logging_utils::log(env,LOGGER,"warn",&format!(concat!(
           "A large number of intervals were specified. Using more than {} intervals in a single import is not recommended and can cause performance to suffer. ",

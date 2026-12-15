@@ -44,6 +44,7 @@ enum ReaderSite {
 pub(crate) enum ReaderOrigin<'a> {
     Driving,
     Secondary,
+    LocusFeature,
     // FeatureInput caches the discovered codec class, never a codec instance.
     LocusDriving(&'a std::cell::OnceCell<GlobalRef>),
     LocusQuery(Option<&'a GlobalRef>),
@@ -84,10 +85,18 @@ fn featureSourceCallers(site: ReaderSite, origin: ReaderOrigin) -> Vec<crate::ja
             Site::new(MANAGER, "addToFeatureSources", "FeatureManager.java", 245),
             Site::new(MANAGER, "initializeFeatureSources", "FeatureManager.java", 208),
             Site::new(MANAGER, "<init>", "FeatureManager.java", 155),
-            Site::new("org.broadinstitute.hellbender.engine.VariantWalkerBase", "initializeFeatures", "VariantWalkerBase.java", 75),
+            if matches!(origin, ReaderOrigin::LocusFeature) {
+                Site::new("org.broadinstitute.hellbender.engine.GATKTool", "initializeFeatures", "GATKTool.java", 513)
+            } else {
+                Site::new("org.broadinstitute.hellbender.engine.VariantWalkerBase", "initializeFeatures", "VariantWalkerBase.java", 75)
+            },
         ]);
     }
     sites.push(Site::new("org.broadinstitute.hellbender.engine.GATKTool", "onStartup", "GATKTool.java", 742));
+    if matches!(origin, ReaderOrigin::LocusFeature) {
+        sites.extend(crate::java_stack_trace::CallerScope::frames());
+        return sites;
+    }
     let mut callers = crate::gatk_tool::variantWalkerCallers(true);
     if locus {
         callers[0] = Site::new(LOCUS, "onStartup", "VariantLocusWalker.java", 63);
@@ -513,6 +522,8 @@ pub(crate) fn readFeatureHeader<'j>(
     Ok(header)
 }
 
+pub(crate) const DEFAULT_QUERY_LOOKAHEAD_BASES: i32 = 1000;
+
 pub(crate) struct IndexedFeatureSource {
     pub(crate) reader: GlobalRef,
     path: String,
@@ -564,6 +575,8 @@ impl IndexedFeatureSource {
                 queryable,
                 lookahead: if matches!(origin, ReaderOrigin::LocusQuery(_)) {
                     0
+                } else if matches!(origin, ReaderOrigin::LocusFeature) {
+                    DEFAULT_QUERY_LOOKAHEAD_BASES
                 } else {
                     crate::variant_walker_base::VariantWalkerBase::DEFAULT_DRIVING_VARIANTS_LOOKAHEAD_BASES
                 },

@@ -121,17 +121,12 @@ mod filtering {
     fn getResolvedInstances(options: &crate::gatk_tool::cli::Options) -> Vec<Filter<'_>> {
         let d = &options.read_filters;
         let mut out = Vec::new();
-        if !d.disableToolDefaultReadFilters
-            && !d
-                .userDisabledReadFilterNames
-                .iter()
-                .any(|n| n == d.defaultReadFilter())
-        {
-            out.push(Filter {
-                name: d.defaultReadFilter(),
-                invert: false,
-                failed: 0,
-            });
+        if !d.disableToolDefaultReadFilters {
+            for name in d.defaults() {
+                if !d.userDisabledReadFilterNames.iter().any(|n| n == name) {
+                    out.push(Filter { name, invert: false, failed: 0 });
+                }
+            }
         }
         for (names, invert) in [
             (&d.userEnabledReadFilterNames, false),
@@ -178,8 +173,21 @@ mod filtering {
         header_obj: &JObject,
         owner: &str,
         meter: &mut crate::progress_meter::ProgressMeter,
-        mut apply: impl FnMut(&mut ReadData) -> HtsResult<()>,
+        apply: impl FnMut(&mut ReadData) -> HtsResult<()>,
     ) -> HtsResult<()> {
+        let message = traverseFiltered(env, engine, opt, header_obj, Some(meter), apply)?;
+        crate::logging_utils::log(env, owner, "info", &message)?;
+        Ok(())
+    }
+
+    pub(crate) fn traverseFiltered<'j>(
+        env: &mut JNIEnv<'j>,
+        engine: &crate::gatk_tool::GATKTool<'j>,
+        opt: &crate::gatk_tool::cli::Options,
+        header_obj: &JObject,
+        mut meter: Option<&mut crate::progress_meter::ProgressMeter>,
+        mut apply: impl FnMut(&mut ReadData) -> HtsResult<()>,
+    ) -> HtsResult<String> {
         let mut filters = getResolvedInstances(opt);
         let header = source::getHeader(env, header_obj)?;
         let mut total = 0;
@@ -199,13 +207,13 @@ mod filtering {
         // Resolve the leading predicate once, preserving inversion and filter statistics.
         let first_is_wellformed = !header_obj.is_null()
             && filters.first().is_some_and(|f| !f.invert && f.name == "WellformedReadFilter");
-        let _stream =
+        let _stream = meter.is_some().then(||
             crate::java_stack_trace::CallerScope::enter(&[crate::java_stack_trace::Site::new(
                 "org.broadinstitute.hellbender.engine.ReadWalker",
                 "traverse",
                 "ReadWalker.java",
                 98,
-            )]);
+            )]));
         engine
             .reads
             .records(env, engine.bounds.as_ref(), &mut |read| {
@@ -256,6 +264,7 @@ mod filtering {
                         return Ok(());
                     }
                 }
+                let Some(meter) = meter.as_deref_mut() else { return apply(read); };
                 let interval = getReadInterval(read)?;
                 apply(read).map_err(|error| super::apply_exception(read, error))?;
                 let (env, contig) = read.retainedContig();
@@ -288,9 +297,8 @@ mod filtering {
         if filters.len() == 1 {
             message.push('\n');
         }
-        crate::logging_utils::log(env, owner, "info", &message)?;
-        Ok(())
+        Ok(message)
     }
 }
 #[cfg(feature = "htsjdk-jni")]
-pub(crate) use filtering::traverse;
+pub(crate) use filtering::{traverse, traverseFiltered};

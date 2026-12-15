@@ -2,7 +2,7 @@
 #[cfg(feature = "htsjdk-jni")]
 #[allow(non_snake_case)]
 pub(crate) mod header {
-    use crate::command_line_program::{Argument, Cardinality, ReadFilterField};
+    use crate::command_line_program::{Argument, ArgumentExceptionSite, Cardinality, ReadFilterField};
     use crate::reference_types::{Failure, HtsResult as Result};
     use jni::{objects::JObject, JNIEnv};
     use std::collections::BTreeMap;
@@ -69,6 +69,7 @@ pub(crate) mod header {
 
     #[derive(Default)]
     pub(crate) struct GATKReadFilterPluginDescriptor {
+        pub(crate) tool_defaults: &'static [&'static str],
         pub(crate) tool_default: Option<&'static str>,
         pub userEnabledReadFilterNames: Vec<String>,
         pub userEnabledInvertedReadFilterNames: Vec<String>,
@@ -177,6 +178,14 @@ pub(crate) mod header {
             self.tool_default.unwrap_or("WellformedReadFilter")
         }
 
+        pub(crate) fn defaults(&self) -> impl Iterator<Item = &'static str> + '_ {
+            self.tool_defaults.iter().copied().chain(
+                self.tool_defaults.is_empty().then(|| self.defaultReadFilter())
+            )
+        }
+        fn isDefault(&self, name: &str) -> bool {
+            self.defaults().any(|n| n == name)
+        }
         fn getAllUserEnabledReadFilterNames(&self) -> Vec<String> {
             self.userEnabledReadFilterNames
                 .iter()
@@ -186,11 +195,11 @@ pub(crate) mod header {
         }
         pub(crate) fn allowed(&self) -> Vec<String> {
             let mut enabled = self.getAllUserEnabledReadFilterNames();
-            enabled.push(self.defaultReadFilter().into());
+            enabled.extend(self.defaults().map(str::to_owned));
             enabled
         }
         fn isDependentArgumentAllowed(&self, name: &str) -> bool {
-            name == self.defaultReadFilter()
+            self.isDefault(name)
                 || self
                     .userEnabledReadFilterNames
                     .iter()
@@ -282,13 +291,18 @@ pub(crate) mod header {
                 {
                     if self.arguments.contains_key(f.name) && !self.isDependentArgumentAllowed(name)
                     {
-                        return Err(error(format!("Argument \"{}/{}\" is only valid when the argument \"{}\" is specified",f.short,f.name,name)));
+                        let failure = error(format!("Argument \"{}/{}\" is only valid when the argument \"{}\" is specified",f.short,f.name,name));
+                        return Err(if self.tool_defaults.is_empty() {
+                            failure
+                        } else {
+                            ArgumentExceptionSite::PluginDependency.error(failure)
+                        });
                     }
                 }
             }
-            self.validateAndResolvePlugins(env)
+            self.validateAndResolvePlugins(env, fields)
         }
-        fn validateAndResolvePlugins(&self, env: &mut JNIEnv) -> Result<()> {
+        fn validateAndResolvePlugins(&self, env: &mut JNIEnv, fields: &[Argument]) -> Result<()> {
             if let Some(n) = getDuplicatedItems(env, &self.userEnabledReadFilterNames)? {
                 return Err(error(format!(
                     "Illegal argument value: The read filter(s) are enabled more than once: {n}"
@@ -317,43 +331,55 @@ pub(crate) mod header {
                     "The read filter(s):  are both enabled and inverted".into(),
                 ));
             }
-            let default = self.defaultReadFilter();
             for n in &self.userDisabledReadFilterNames {
                 if !self.discovered.contains(&n.as_str()) {
                     return Err(error(format!(
                         "Illegal argument value: Disabled filter ({n}) does not exist"
                     )));
                 }
-                if n != self.defaultReadFilter() {
+                if !self.isDefault(n) {
                     warn(
                         env,
                         format!("Disabled filter ({n}) is not enabled by this tool"),
                     )?;
                 }
             }
-            if self
-                .userEnabledReadFilterNames
-                .iter()
-                .any(|s| s == self.defaultReadFilter())
-            {
-                warn(
-                    env,
-                    format!(
-                        "Redundant enabled filter ({default}) is enabled for this tool by default"
-                    ),
-                )?;
+            if !self.userEnabledReadFilterNames.is_empty() || !self.userEnabledInvertedReadFilterNames.is_empty() {
+                let defaults = self.defaults().map(str::to_owned).collect::<Vec<_>>();
+                if let Some(redundant) = intersection(env, &defaults, &self.userEnabledReadFilterNames)? {
+                    // Only known tool-default class names can appear here.
+                    for default in redundant.split(", ") {
+                        warn(env, format!("Redundant enabled filter ({default}) is enabled for this tool by default"))?;
+                    }
+                }
+                if !self.disableToolDefaultReadFilters {
+                    if let Some(inverted) = intersection(env, &defaults, &self.userEnabledInvertedReadFilterNames)? {
+                        let failure = error(format!("The read filter(s): [{inverted}] exist as tool default filters and were inverted, disable tool default read filters in order to use this filter"));
+                        return Err(if self.tool_defaults.is_empty() {
+                            failure
+                        } else {
+                            ArgumentExceptionSite::InvertedDefault.error(failure)
+                        });
+                    }
+                }
             }
-            if !self.disableToolDefaultReadFilters
-                && self
-                    .userEnabledInvertedReadFilterNames
-                    .iter()
-                    .any(|s| s == self.defaultReadFilter())
-            {
-                return Err(error(format!("The read filter(s): [{default}] exist as tool default filters and were inverted, disable tool default read filters in order to use this filter")));
+            // Barclay asks about dependent fields even when their values are
+            // defaults. A disabled tool default therefore still causes a warning.
+            for disabled in &self.userDisabledReadFilterNames {
+                if self.isDefault(disabled) && fields.iter().any(|f| {
+                    matches!(f.cardinality, Cardinality::ReadFilter(meta) if meta.owner == Some(disabled.as_str()))
+                }) {
+                    warn(env, format!("Values were supplied for ({disabled}) that is also disabled"))?;
+                }
             }
             for n in &enabled {
-                if n != self.defaultReadFilter() && !self.discovered.contains(&n.as_str()) {
-                    return Err(error(format!("Unrecognized read filter name: {n}")));
+                if !self.isDefault(n) && !self.discovered.contains(&n.as_str()) {
+                    let failure = error(format!("Unrecognized read filter name: {n}"));
+                    return Err(if self.tool_defaults.is_empty() {
+                        failure
+                    } else {
+                        ArgumentExceptionSite::UnknownReadFilter.error(failure)
+                    });
                 }
             }
             Ok(())

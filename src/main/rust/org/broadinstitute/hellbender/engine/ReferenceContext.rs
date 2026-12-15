@@ -302,7 +302,21 @@ impl<'a, 'j> ReferenceContext<'a, 'j> {
                 .ok_or_else(|| missing("window"))?
                 .getStart();
         let mut base = [0];
-        env.get_byte_array_region(&bases, idx, &mut base)?;
+        if let Err(error) = env.get_byte_array_region(&bases, idx, &mut base) {
+            // Bytecode uses a single array load. JNI's range-check exception
+            // describes a region instead of the failed Java array index.
+            if crate::reference_types::exception_if(env, "java/lang/ArrayIndexOutOfBoundsException")?.is_some() {
+                let length = env.get_array_length(&*bases)?;
+                let message = format!("java.lang.ArrayIndexOutOfBoundsException: Index {idx} out of bounds for length {length}");
+                return Err(crate::java_stack_trace::Site::new(
+                    "org.broadinstitute.hellbender.engine.ReferenceContext",
+                    "getBase",
+                    "ReferenceContext.java",
+                    411,
+                ).native(Failure(3, message)));
+            }
+            return Err(error.into());
+        }
         Ok(base[0])
     }
     pub fn getKmerAround(

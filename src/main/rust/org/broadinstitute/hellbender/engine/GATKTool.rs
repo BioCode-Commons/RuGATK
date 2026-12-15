@@ -142,11 +142,25 @@ impl<'j> GATKTool<'j> {
     }
 
     pub(crate) fn onStartup(env: &mut JNIEnv<'j>, options: &Options) -> Result<Self> {
-        Self::onStartupWithReadsAndHeader(env, options, None)
+        Self::onStartupWithReadsAndHeader(env, options, None, None)
     }
 
-    fn onStartupWithReadsAndHeader(
+    pub(crate) fn onStartupWithReadsAndHeader(
         env: &mut JNIEnv<'j>, options: &Options, header: Option<&mut crate::feature_data_source::HeaderFeature>,
+        retained: Option<&mut Option<crate::reference_file_source::ReferenceFileSource>>,
+    ) -> Result<Self> {
+        Self::onStartupWithReadsAndFeatures(env, options, retained, header.is_some(), |env| {
+            Self::initializeHeaderFeature(env, options, header)
+        })
+    }
+
+    /// Register side inputs after the read source, before resolving intervals.
+    /// The caller retains the open feature readers through traversal and shutdown.
+    pub(crate) fn onStartupWithReadsAndFeatures(
+        env: &mut JNIEnv<'j>, options: &Options,
+        retained: Option<&mut Option<crate::reference_file_source::ReferenceFileSource>>,
+        has_features: bool,
+        initialize: impl FnOnce(&mut JNIEnv<'j>) -> Result<Option<JObject<'j>>>,
     ) -> Result<Self> {
         use crate::java_stack_trace::AtJavaSite;
         let master = Self::loadMasterSequenceDictionary(env, options).at_pending(
@@ -163,7 +177,7 @@ impl<'j> GATKTool<'j> {
                 "GATKTool.java",
                 738,
             )]);
-            Self::initializeReference(env, &options.referenceArguments)?
+            Self::initializeReference(env, &options.referenceArguments, retained)?
         };
         let (mut tool, cram) = {
             use crate::java_stack_trace::{CallerScope,Site};
@@ -171,10 +185,10 @@ impl<'j> GATKTool<'j> {
             Self::initializeReads(env,options,reference.as_ref().map(|(path,_)|path))?
         };
         let validated = (|| -> Result<()> {
-            if reference.is_none() && master.is_none() && header.is_none() && !options.intervals.intervalsSpecified() {
+            if reference.is_none() && master.is_none() && !has_features && !options.intervals.intervalsSpecified() {
                 return Ok(());
             }
-            let feature = Self::initializeHeaderFeature(env, options, header)?;
+            let feature = initialize(env)?;
             let reads_header = tool.getHeaderForReads(env)?;
             let reads = dictionary(env, &reads_header)?;
             let ref_dict = reference.as_ref().map(|(_, d)| d);
@@ -226,7 +240,7 @@ impl<'j> GATKTool<'j> {
         header: Option<&mut crate::feature_data_source::HeaderFeature>,
     ) -> Result<Option<Self>> {
         if !options.inputs.is_empty() {
-            return Self::onStartupWithReadsAndHeader(env, options, header).map(Some);
+            return Self::onStartupWithReadsAndHeader(env, options, header, None).map(Some);
         }
         use crate::java_stack_trace::AtJavaSite;
         let master = Self::loadMasterSequenceDictionary(env, options).at_pending(
@@ -235,7 +249,7 @@ impl<'j> GATKTool<'j> {
                 "org.broadinstitute.hellbender.engine.GATKTool", "onStartup", "GATKTool.java", 736,
             ),
         )?;
-        let source = Self::initializeReference(env, reference_arguments)?;
+        let source = Self::initializeReference(env, reference_arguments, None)?;
         let reference = source.as_ref().map(|(_,dict)|dict);
         let feature = Self::initializeHeaderFeature(env, options, header)?;
         if options.intervals.intervalsSpecified() {
@@ -275,6 +289,7 @@ impl<'j> GATKTool<'j> {
     fn initializeReference(
         env: &mut JNIEnv<'j>,
         arguments: &impl crate::reference_input_argument_collection::ReferenceInputArgumentCollection,
+        retained: Option<&mut Option<crate::reference_file_source::ReferenceFileSource>>,
     ) -> crate::reference_types::HtsResult<Option<(JObject<'j>, JObject<'j>)>> {
         use crate::java_stack_trace::{CallerScope, Site};
         let reference_path = |env: &mut JNIEnv<'j>| {
@@ -293,6 +308,11 @@ impl<'j> GATKTool<'j> {
             return Ok(None);
         }
         let path = reference_path(env)?.expect("optional reference is present");
+        if let Some(slot) = retained {
+            use crate::reference_data_source::ReferenceDataSource;
+            let source = slot.insert(crate::reference_file_source::ReferenceFileSource::for_traversal(env, &path)?);
+            return Ok(Some((path, source.getSequenceDictionary(env)?)));
+        }
         let reader = cached_reference::CachingIndexedFastaSequenceFile::new(env, &path)?;
         let dictionary = reader.getSequenceDictionary(env)?;
         reader.close(env)?;
@@ -999,6 +1019,19 @@ pub(crate) mod cli {
             path_tags: std::collections::BTreeMap<&'static str,Vec<Option<String>>>,
             enabled: &mut Option<Vec<String>>,
         ) -> Result<Self> {
+            Self::parseWithDefaults(env, fields, config, read_tool, values, path_tags, enabled, &[])
+        }
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn parseWithDefaults(
+            env: &mut JNIEnv,
+            fields: &[Argument],
+            config: &crate::gatk_config::GATKConfig,
+            read_tool: Option<ReadTool>,
+            values: Vec<(&Argument, Vec<String>)>,
+            path_tags: std::collections::BTreeMap<&'static str,Vec<Option<String>>>,
+            enabled: &mut Option<Vec<String>>,
+            defaults: &'static [&'static str],
+        ) -> Result<Self> {
             let mut opt = Self {
                 verbosity: Some("INFO".to_owned()),
                 cloud_data: Some(config.cloudPrefetchBuffer()),
@@ -1013,6 +1046,7 @@ pub(crate) mod cli {
                 sequence_dictionary_validation_arguments: Default::default(),output:None,intervals:Default::default(),master:None
             };
             opt.intervals.use_walker_logger = true;
+            opt.read_filters.tool_defaults = defaults;
             opt.read_filters.tool_default = Some(read_tool.map_or("WellformedReadFilter", ReadTool::default_filter));
             opt.read_filters.discovered = config.discoveredReadFilters();
             opt.writers.createOutputBamIndex = config.createOutputBamIndex();

@@ -230,6 +230,51 @@ pub(crate) fn alignmentAgreesWithHeader(header: &crate::read_walker::source::Hea
                 .i()?)
 }
 
+/// ReadUtils.getSamplesFromHeader for the direct HTSJDK runtime. Preserve
+/// java.lang.String ordering and exclude read groups without a sample.
+#[cfg(feature = "htsjdk-jni")]
+#[allow(non_snake_case)]
+pub(crate) fn sampleNamesFromHeader(
+    env: &mut jni::JNIEnv,
+    header: &jni::objects::JObject,
+) -> crate::reference_types::HtsResult<Vec<String>> {
+    let groups = env
+        .call_method(header, "getReadGroups", "()Ljava/util/List;", &[])?
+        .l()?;
+    let iterator = env
+        .call_method(groups, "iterator", "()Ljava/util/Iterator;", &[])?
+        .l()?;
+    let samples = env.new_object("java/util/TreeSet", "()V", &[])?;
+    while env.call_method(&iterator, "hasNext", "()Z", &[])?.z()? {
+        env.with_local_frame(8, |env| -> jni::errors::Result<()> {
+            let group = env
+                .call_method(&iterator, "next", "()Ljava/lang/Object;", &[])?
+                .l()?;
+            let sample = env
+                .call_method(group, "getSample", "()Ljava/lang/String;", &[])?
+                .l()?;
+            if !sample.is_null() {
+                env.call_method(
+                    &samples,
+                    "add",
+                    "(Ljava/lang/Object;)Z",
+                    &[(&sample).into()],
+                )?;
+            }
+            Ok(())
+        })?;
+    }
+    let names = env
+        .call_static_method(
+            "java/util/List",
+            "copyOf",
+            "(Ljava/util/Collection;)Ljava/util/List;",
+            &[(&samples).into()],
+        )?
+        .l()?;
+    crate::command_line_program::strings(env, &names)
+}
+
 /// The JVM entry point allocates the original TreeSet and obtains the header's
 /// iterator before entering Rust. Keep the JDK's UTF-16 ordering and the actual
 /// HTSJDK objects, including the identities of the first equal sample strings.
@@ -284,4 +329,101 @@ pub(crate) fn getSAMReadGroupRecord<'j>(
     header: &JObject,
 ) -> HtsResult<JObject<'j>> {
     read.getSAMReadGroupRecord(header)
+}
+
+pub const CANNOT_COMPUTE_ADAPTOR_BOUNDARY: i32 = i32::MIN;
+const DEFAULT_ADAPTOR_SIZE: i32 = 100;
+
+pub(crate) fn hasWellDefinedFragmentSize(
+    read: &mut crate::sam_record_read::ReadData,
+    fragmentLength: i32,
+) -> HtsResult<Option<i32>> {
+    if fragmentLength == 0 || read.flags() & 1 == 0 || !read.mapped()? || read.mateIsUnmapped()? {
+        return Ok(None);
+    }
+    let reverse = read.flags() & 16 != 0;
+    if reverse == (read.flags() & 32 != 0) {
+        return Ok(None);
+    }
+    let mateStart =
+        crate::instance_method::invoke!(read.env, &read.obj, "getMateAlignmentStart", "()I", &[])?
+            .i()?;
+    let well_defined = if reverse {
+        read.getEnd()? > mateStart
+    } else {
+        read.getStart()? <= mateStart.wrapping_add(fragmentLength)
+    };
+    Ok(well_defined.then_some(mateStart))
+}
+
+pub(crate) fn getAdaptorBoundary(
+    read: &mut crate::sam_record_read::ReadData,
+    fragmentLength: i32,
+) -> HtsResult<i32> {
+    let Some(mate) = hasWellDefinedFragmentSize(read, fragmentLength)? else {
+        return Ok(CANNOT_COMPUTE_ADAPTOR_BOUNDARY);
+    };
+    if read.flags() & 16 != 0 {
+        Ok(mate.wrapping_sub(1))
+    } else {
+        Ok(read.getStart()?.wrapping_add(fragmentLength.wrapping_abs()))
+    }
+}
+
+pub fn isBaseInsideAdaptor(
+    adaptorBoundary: i32,
+    fragmentLength: i32,
+    reverse: bool,
+    basePos: i64,
+) -> bool {
+    if adaptorBoundary == CANNOT_COMPUTE_ADAPTOR_BOUNDARY || fragmentLength > DEFAULT_ADAPTOR_SIZE {
+        return false;
+    }
+    if reverse {
+        basePos <= i64::from(adaptorBoundary)
+    } else {
+        basePos >= i64::from(adaptorBoundary)
+    }
+}
+
+/// Resolve the assigned contig even on an unmapped read with a placed mate.
+pub fn getAssignedReferenceIndex(env: &mut JNIEnv, read: &JObject, header: &JObject) -> HtsResult<i32> {
+    use crate::instance_method::invoke;
+    let name = invoke!(env,read,"getReferenceName","()Ljava/lang/String;",&[])?.l()?;
+    let name = env.auto_local(name);
+    Ok(invoke!(env,header,"getSequenceIndex","(Ljava/lang/String;)I",&[(&*name).into()])?.i()?)
+}
+
+pub fn readHasNoAssignedPosition(env: &mut JNIEnv, read: &JObject) -> HtsResult<bool> {
+    use crate::{instance_method::invoke, read_constants::{UNSET_CONTIG, UNSET_POSITION}};
+    let contig = invoke!(env,read,"getReferenceName","()Ljava/lang/String;",&[])?.l()?;
+    let contig = env.auto_local(jni::objects::JString::from(contig));
+    Ok(contig.is_null()
+        || env.get_string(&contig)?.to_bytes() == UNSET_CONTIG.as_bytes()
+        || invoke!(env,read,"getAlignmentStart","()I",&[])?.i()? == UNSET_POSITION)
+}
+
+/// Normalize only the flags exposed by GATKRead. A read with no assigned
+/// coordinates counts as unmapped even if its SAM unmapped bit is unset.
+pub(crate) fn getSAMFlagsForRead(read: &mut crate::sam_record_read::ReadData) -> HtsResult<i32> {
+    let flags = read.flags();
+    let mut result = flags & 0x0f00; // secondary, vendor QC, duplicate, supplementary
+    if flags & 0x1 != 0 {
+        result |= flags & 0xc3; // paired, properly paired, first, second
+        result |= if read.mateIsUnmapped()? { 0x8 } else { flags & 0x20 };
+    }
+    result |= if read.mapped()? { flags & 0x10 } else { 0x4 };
+    Ok(result)
+}
+
+pub(crate) fn getMateReferenceIndex(
+    read: &mut crate::sam_record_read::ReadData,
+    header: &JObject,
+) -> HtsResult<i32> {
+    use crate::instance_method::invoke;
+    if read.mateIsUnmapped()? {
+        return Ok(-1);
+    }
+    let name = read.mappedMateContig()?;
+    Ok(invoke!(read.env, header, "getSequenceIndex", "(Ljava/lang/String;)I", &[(&name).into()])?.i()?)
 }

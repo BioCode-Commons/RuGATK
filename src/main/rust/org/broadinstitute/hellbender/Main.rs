@@ -54,6 +54,18 @@ pub fn mainEntry() -> ExitCode {
         return crate::print_bgzf_block_information::run_os(args);
     }
     #[cfg(feature = "htsjdk-jni")]
+    if tool == "CalculateContamination" {
+        return crate::calculate_contamination_cli::run_os(args);
+    }
+    #[cfg(feature = "htsjdk-jni")]
+    if tool == "GetNormalArtifactData" {
+        return crate::get_normal_artifact_data_cli::run_os(args);
+    }
+    #[cfg(feature = "htsjdk-jni")]
+    if tool == "GetPileupSummaries" {
+        return crate::get_pileup_summaries_cli::run_os(args);
+    }
+    #[cfg(feature = "htsjdk-jni")]
     if tool == "GenotypeGVCFs" {
         return crate::genotype_gvcfs_cli::run_os(args);
     }
@@ -194,6 +206,8 @@ pub fn mainEntry() -> ExitCode {
                 "AnnotateVcfWithExpectedAlleleFraction",
                 "CalculateAverageCombinedAnnotations",
                 #[cfg(feature = "htsjdk-jni")]
+                "CalculateContamination",
+                #[cfg(feature = "htsjdk-jni")]
                 "CheckReferenceCompatibility",
                 "CompareIntervalLists",
                 "CountBases",
@@ -218,6 +232,10 @@ pub fn mainEntry() -> ExitCode {
                 "GenomicsDBImport",
                 #[cfg(feature = "htsjdk-jni")]
                 "GenotypeGVCFs",
+                #[cfg(feature = "htsjdk-jni")]
+                "GetNormalArtifactData",
+                #[cfg(feature = "htsjdk-jni")]
+                "GetPileupSummaries",
                 "GetSampleName",
                 "IndexFeatureFile",
                 "MTLowHeteroplasmyFilterTool",

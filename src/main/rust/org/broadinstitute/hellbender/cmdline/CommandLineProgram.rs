@@ -584,11 +584,16 @@ enum ParseStep<'a> {
 }
 
 pub(crate) enum ArgumentExceptionSite {
+    PluginDependency,
+    InvertedDefault,
+    UnknownReadFilter,
     Missing,
     MissingCollection,
     RequiredCollectionNull,
     InvalidCollectionNumber,
     Repeated,
+    PrimitiveNull,
+    Tagged(bool),
     InvalidEnum,
     InvalidNumber,
     OutOfRange,
@@ -603,12 +608,39 @@ impl ArgumentExceptionSite {
         const MAIN: &str = "org.broadinstitute.hellbender.Main";
         let exception = match self {
             Self::Missing | Self::MissingCollection => "org.broadinstitute.barclay.argparser.CommandLineException$MissingArgument",
-            Self::RequiredCollectionNull => "org.broadinstitute.barclay.argparser.CommandLineException",
+            Self::PluginDependency | Self::InvertedDefault | Self::UnknownReadFilter | Self::RequiredCollectionNull | Self::Tagged(_) => "org.broadinstitute.barclay.argparser.CommandLineException",
             Self::OutOfRange => "org.broadinstitute.barclay.argparser.CommandLineException$OutOfRangeArgumentValue",
             _ => "org.broadinstitute.barclay.argparser.CommandLineException$BadArgumentValue",
         };
         let mut frames = Vec::new();
         let propagate = match self {
+            Self::PluginDependency | Self::InvertedDefault | Self::UnknownReadFilter => {
+                let line = if !matches!(self, Self::PluginDependency) {
+                    const FILTER: &str = "org.broadinstitute.hellbender.cmdline.GATKPlugin.GATKReadFilterPluginDescriptor";
+                    let descriptor_line = if matches!(self, Self::UnknownReadFilter) {
+                        frames.extend([
+                            Site::new(FILTER, "lambda$validateAndResolvePlugins$10", "GATKReadFilterPluginDescriptor.java", 374),
+                            Site::new("java.base/java.util.ArrayList", "forEach", "ArrayList.java", 1511),
+                        ]);
+                        370
+                    } else {
+                        340
+                    };
+                    frames.extend([
+                        Site::new(FILTER, "validateAndResolvePlugins", "GATKReadFilterPluginDescriptor.java", descriptor_line),
+                        Site::new(PARSER, "lambda$validatePluginArgumentValues$16", "CommandLineArgumentParser.java", 622),
+                        Site::new("java.base/java.util.HashMap$EntrySet", "forEach", "HashMap.java", 1126),
+                    ]);
+                    622
+                } else {
+                    606
+                };
+                frames.extend([
+                    Site::new(PARSER, "validatePluginArgumentValues", "CommandLineArgumentParser.java", line),
+                    Site::new(PARSER, "validateArgumentValues", "CommandLineArgumentParser.java", 577),
+                ]);
+                521
+            }
             Self::Positional => 514,
             Self::RequiredCollectionNull => {
                 frames.extend([Site::new(NAMED,"setCollectionValues","NamedArgumentDefinition.java",316),Site::new(NAMED,"setArgumentValues","NamedArgumentDefinition.java",282)]);497
@@ -628,7 +660,18 @@ impl ArgumentExceptionSite {
                 ]);
                 521
             }
-            Self::Repeated | Self::InvalidEnum | Self::InvalidNumber | Self::OutOfRange => {
+            Self::Tagged(multi) => {
+                frames.push(Site::new(NAMED, "getValuePopulatedWithTags", "NamedArgumentDefinition.java", 539));
+                let (method, line, caller) = if multi {
+                    ("setCollectionValues", 332, 282)
+                } else {
+                    ("setScalarValue", 368, 284)
+                };
+                frames.push(Site::new(NAMED, method, "NamedArgumentDefinition.java", line));
+                frames.push(Site::new(NAMED, "setArgumentValues", "NamedArgumentDefinition.java", caller));
+                497
+            }
+            Self::PrimitiveNull | Self::Repeated | Self::InvalidEnum | Self::InvalidNumber | Self::OutOfRange => {
                 let invalid = matches!(self, Self::InvalidEnum | Self::InvalidNumber);
                 if matches!(self, Self::OutOfRange) {
                     frames.push(Site::new(NAMED, "checkArgumentRange", "NamedArgumentDefinition.java", 639));
@@ -657,6 +700,7 @@ impl ArgumentExceptionSite {
                         match self {
                             Self::OutOfRange => 370,
                             Self::Repeated => 353,
+                            Self::PrimitiveNull => 364,
                             _ => 368,
                         },
                     ),
@@ -699,6 +743,7 @@ fn field_values(
     tags: &JObject,
     field: &Argument,
     path_tags: &mut BTreeMap<&'static str,Vec<Option<String>>>,
+    detailed: bool,
 ) -> HtsResult<Option<Vec<String>>> {
     let key = env.new_string(field.name)?;
     if !env
@@ -770,22 +815,25 @@ fn field_values(
                 Cardinality::ReadFilter(m) => m.primitive,
                 _ => !multi && matches!(field.kind, "Boolean" | "Integer" | "Long" | "Double"),
             } {
-                return Err(Failure(
+                let failure = Failure(
                     1,
                     format!(
                         "Illegal argument value: Argument '{}' is not a nullable argument type.",
                         alias(field)
                     ),
-                ));
+                );
+                return Err(if detailed {ArgumentExceptionSite::PrimitiveNull.error(failure)} else {failure});
             }
             applied.clear();
             path_tags.remove(field.name);
             continue;
         }
         let mut tag=None;
-        let v = env.with_local_frame(12, |env| resolveTag(env, tags, field, value, &mut tag))?;
+        let v = env.with_local_frame(12, |env| resolveTag(env, tags, field, value, &mut tag))
+            .map_err(|e| if detailed && e.0 == 1 {ArgumentExceptionSite::Tagged(multi).error(e)} else {e})?;
         let expands = (field.name == "variant" && multi && field.kind == "String")
-            || matches!(field.name, "founder-id" | "flow-order-for-annotations" | "annotation" | "annotations-to-exclude" | "annotation-group" | "keep-specific-combined-raw-annotation" | "input" | "read-index" | "validation-type-to-exclude" | "resource" | "snp-tranche" | "indel-tranche")
+            || matches!(field.name, "contamination-table" | "tumor-segmentation" | "orientation-bias-artifact-priors")
+            || matches!(field.name, "normal-sample" | "founder-id" | "flow-order-for-annotations" | "annotation" | "annotations-to-exclude" | "annotation-group" | "keep-specific-combined-raw-annotation" | "input" | "read-index" | "validation-type-to-exclude" | "resource" | "snp-tranche" | "indel-tranche")
             || matches!(
                 field.cardinality,
                 Cardinality::ReadFilter(ReadFilterField { expand: true, .. })
@@ -845,6 +893,60 @@ fn collectionListException(env: &mut JNIEnv, error: Failure) -> Failure {
     crate::reference_types::DetailedFailure(1,message,Some(rendered.1))
 }
 
+type ArgumentBinder<'a> = dyn FnMut(&mut JNIEnv, &Argument, Vec<String>) -> HtsResult<()> + 'a;
+
+enum ArgumentTarget<'a> {
+    Values(Option<&'a mut ArgumentDisplay>, bool),
+    Bind(&'a mut ArgumentBinder<'a>),
+}
+
+// Barclay propagates each value before moving to the next OptionSpec. Use
+// jopt-simple's own map order, including the handling of short aliases.
+fn propagateParsedValues(
+    env: &mut JNIEnv,
+    fields: &[Argument],
+    set: &JObject,
+    tags: &JObject,
+    bind: &mut ArgumentBinder,
+) -> HtsResult<()> {
+    let map = env.call_method(set, "asMap", "()Ljava/util/Map;", &[])?.l()?;
+    let keys = env.call_method(map, "keySet", "()Ljava/util/Set;", &[])?.l()?;
+    let iter = env.call_method(keys, "iterator", "()Ljava/util/Iterator;", &[])?.l()?;
+    let mut path_tags = BTreeMap::new();
+    while env.call_method(&iter, "hasNext", "()Z", &[])?.z()? {
+        env.with_local_frame(24, |env| -> HtsResult<()> {
+            let spec = env.call_method(&iter, "next", "()Ljava/lang/Object;", &[])?.l()?;
+            if !env.call_method(set, "has", "(Ljoptsimple/OptionSpec;)Z", &[(&spec).into()])?.z()? {
+                return Ok(());
+            }
+            let names = env.call_method(spec, "options", "()Ljava/util/List;", &[])?.l()?;
+            let first = env.call_method(names, "get", "(I)Ljava/lang/Object;", &[0.into()])?.l()?;
+            let alias = text(env, &first, "toString")?;
+            if let Some(field) = fields.iter().find(|f| f.name == alias || f.short == alias) {
+                if let Some(values) = field_values(env, set, tags, field, &mut path_tags, true)? {
+                    bind(env, field, values)?;
+                }
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+fn optionException(env: &mut JNIEnv, error: Failure) -> Failure {
+    use crate::java_stack_trace::Site;
+    let error = commandLineException(env, error);
+    if error.0 != 1 {return error;}
+    const PROGRAM: &str = "org.broadinstitute.hellbender.cmdline.CommandLineProgram";
+    let [_, run, entry, main] = commandLineCallerSites();
+    error.with_java_trace("org.broadinstitute.barclay.argparser.CommandLineException", &[
+        Site::new("org.broadinstitute.barclay.argparser.CommandLineArgumentParser", "parseArguments", "CommandLineArgumentParser.java", 149),
+        Site::new(PROGRAM, "parseArgs", "CommandLineProgram.java", 244),
+        Site::new(PROGRAM, "instanceMain", "CommandLineProgram.java", 218),
+        run, entry, main,
+    ])
+}
+
 fn parse_once<'a>(
     env: &mut JNIEnv,
     parser: &JObject,
@@ -852,7 +954,7 @@ fn parse_once<'a>(
     tags: &JObject,
     fields: &'a [Argument],
     raw: &[String],
-    display:Option<&mut ArgumentDisplay>,
+    target: &mut ArgumentTarget,
 ) -> HtsResult<ParseStep<'a>> {
     let count = i32::try_from(raw.len())
         .map_err(|_| Failure(3, "Argument array exceeds JVM limit".into()))?;
@@ -876,7 +978,10 @@ fn parse_once<'a>(
             "parse",
             "([Ljava/lang/String;)Ljoptsimple/OptionSet;",
             &[(&tokens).into()],
-        )?
+        ).map_err(|e| match target {
+            ArgumentTarget::Bind(_) | ArgumentTarget::Values(_, true) => optionException(env, e.into()),
+            _ => e.into(),
+        })?
         .l()?;
     if flag_set(env, parser, &set, "help")? {
         return Ok(ParseStep::Ready(ParsedArguments::Help));
@@ -903,14 +1008,19 @@ fn parse_once<'a>(
             return Ok(ParseStep::Expand(additions));
         }
     }
-    if let Some(display)=display {display.capture(env,fields,&set,tags)?;}
     let mut values = Vec::new();
     let mut reference_tag = BTreeMap::new();
-    for field in fields {
-        if let Some(applied) =
-            env.with_local_frame(16, |env| field_values(env, &set, tags, field, &mut reference_tag))?
-        {
-            values.push((field, applied));
+    match target {
+        ArgumentTarget::Bind(bind) => propagateParsedValues(env, fields, &set, tags, *bind)?,
+        ArgumentTarget::Values(display, detailed) => {
+            if let Some(display) = display {display.capture(env,fields,&set,tags)?;}
+            for field in fields {
+                if let Some(applied) = env.with_local_frame(16, |env| {
+                    field_values(env, &set, tags, field, &mut reference_tag, *detailed)
+                })? {
+                    values.push((field, applied));
+                }
+            }
         }
     }
     let extra = env
@@ -977,8 +1087,24 @@ pub(crate) fn parseDecodedArgs<'a>(
 pub(crate) fn parseWithDisplay<'a>(
     env: &mut JNIEnv,
     fields: &'a [Argument],
+    raw: Vec<String>,
+    display: Option<&mut ArgumentDisplay>,
+) -> HtsResult<ParsedArguments<'a>> {
+    parseTarget(env, fields, raw, ArgumentTarget::Values(display, false))
+}
+pub(crate) fn parseWithDiagnostics<'a>(
+    env: &mut JNIEnv,
+    fields: &'a [Argument],
+    raw: Vec<String>,
+) -> HtsResult<ParsedArguments<'a>> {
+    parseTarget(env, fields, raw, ArgumentTarget::Values(None, true))
+}
+
+fn parseTarget<'a>(
+    env: &mut JNIEnv,
+    fields: &'a [Argument],
     mut raw: Vec<String>,
-    mut display: Option<&mut ArgumentDisplay>,
+    mut target: ArgumentTarget,
 ) -> HtsResult<ParsedArguments<'a>> {
     let (parser, options, tags) = getCommandLineParser(env, fields)?;
     loop {
@@ -990,7 +1116,7 @@ pub(crate) fn parseWithDisplay<'a>(
                 &tags,
                 fields,
                 &raw,
-                display.as_deref_mut(),
+                &mut target,
             )
         });
         match next {
@@ -1501,9 +1627,8 @@ pub(crate) const GATK_CONFIG_FILE: Argument = Argument {
     cardinality: Cardinality::Optional,
 };
 
-pub(crate) fn print_usage(env: &mut JNIEnv, tool: &str, kind: &str) -> HtsResult<()> {
+pub(crate) fn usage_bytes(env: &mut JNIEnv, tool: &str, kind: &str) -> HtsResult<Vec<u8>> {
     use jni::objects::JByteArray;
-    use std::io::Write;
     let name = env.new_string(format!("rugatk/usage/{tool}.{kind}"))?;
     let resource = env
         .call_static_method(
@@ -1520,7 +1645,12 @@ pub(crate) fn print_usage(env: &mut JNIEnv, tool: &str, kind: &str) -> HtsResult
         .call_method(&resource, "readAllBytes", "()[B", &[])?
         .l()?;
     env.call_method(resource, "close", "()V", &[])?;
-    let data = env.convert_byte_array(JByteArray::from(bytes))?;
+    Ok(env.convert_byte_array(JByteArray::from(bytes))?)
+}
+
+pub(crate) fn print_usage(env: &mut JNIEnv, tool: &str, kind: &str) -> HtsResult<()> {
+    use std::io::Write;
+    let data = usage_bytes(env, tool, kind)?;
     std::io::stderr()
         .lock()
         .write_all(&data)
@@ -1532,14 +1662,27 @@ pub(crate) fn report(
     failure: Failure,
     include_conditional: bool,
 ) -> std::process::ExitCode {
-    let crate::reference_types::DetailedFailure(code, message, trace) = crate::reference_types::pending(env, failure);
-    if code == 1 {
+    report_with_usage(env, failure, |env| {
         let usage = if include_conditional { "help" } else { "usage" };
         if let Err(crate::reference_types::DetailedFailure(_, err, _)) = print_usage(env, tool, usage) {
             eprintln!("{err}");
         }
         if include_conditional {
             eprintln!();
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn report_with_usage(
+    env: &mut JNIEnv,
+    failure: Failure,
+    usage: impl FnOnce(&mut JNIEnv) -> HtsResult<()>,
+) -> std::process::ExitCode {
+    let crate::reference_types::DetailedFailure(code, message, trace) = crate::reference_types::pending(env, failure);
+    if code == 1 {
+        if let Err(crate::reference_types::DetailedFailure(_, err, _)) = usage(env) {
+            eprintln!("{err}");
         }
     }
     let message = diagnosticMessage(env,code,message,trace);
@@ -1834,6 +1977,7 @@ impl ArgumentDisplay {
                         needed=true;
                     } else {
                         let expands=(name == "variant" && fields.iter().any(|f| f.name == name && f.kind == "String" && matches!(f.cardinality, Cardinality::ManyOptional)))
+                            || matches!(name, "contamination-table" | "tumor-segmentation" | "orientation-bias-artifact-priors")
                             || matches!(name,"founder-id"|"flow-order-for-annotations"|"annotation"|"annotations-to-exclude"|"annotation-group"|"keep-specific-combined-raw-annotation"|"input"|"read-index"|"resource"|"snp-tranche"|"indel-tranche") || fields.iter().find(|f|f.name==name).is_some_and(|f|matches!(f.cardinality,Cardinality::ReadFilter(ReadFilterField{expand:true,..})));
                         if expands && (raw.ends_with(".list")||raw.ends_with(".args")) {needed=true;}
                         text_values.push(format!("--{name} {raw}"));
@@ -2175,23 +2319,17 @@ pub(crate) fn commandLineCallerSites() -> [crate::java_stack_trace::Site; 4] {
     ]
 }
 pub(crate) fn runToolException(env: &mut JNIEnv, error: Failure, run_line: i32) -> Failure {
-    use crate::java_stack_trace::{self as trace, Site};
+    crate::java_stack_trace::diagnostic(env, error, &runToolSites(run_line))
+}
+pub(crate) fn runToolSites(run_line: i32) -> [crate::java_stack_trace::Site; 6] {
+    use crate::java_stack_trace::Site;
     const PROGRAM: &str = "org.broadinstitute.hellbender.cmdline.CommandLineProgram";
     let [instance_main, run_program, entry, main] = commandLineCallerSites();
-    trace::diagnostic(
-        env,
-        error,
-        &[
-            Site::new(PROGRAM, "runTool", "CommandLineProgram.java", run_line),
-            Site::new(
-                PROGRAM,
-                "instanceMainPostParseArgs",
-                "CommandLineProgram.java",
-                203,
-            ),
-            instance_main, run_program, entry, main,
-        ],
-    )
+    [
+        Site::new(PROGRAM, "runTool", "CommandLineProgram.java", run_line),
+        Site::new(PROGRAM, "instanceMainPostParseArgs", "CommandLineProgram.java", 203),
+        instance_main, run_program, entry, main,
+    ]
 }
 
 /// CommandLineProgram lifecycle for tools with a collection of input Files and one output.
@@ -2202,15 +2340,28 @@ pub(crate) mod file_collection {
     use jni::{objects::JObject, JNIEnv};
     use std::process::ExitCode;
 
-    pub(crate) struct FileCollectionProgram {
-        pub tool: &'static str,
-        pub owner: &'static str,
-        /// The first argument is the required input collection.
-        pub fields: &'static [Argument],
-        pub doWork: fn(&mut JNIEnv, &Options) -> HtsResult<&'static str>,
+    pub(crate) trait AdditionalOptions: Default {
+        const USE_CALLER_SCOPE: bool = false;
+
+        fn bind(&mut self, _env: &mut JNIEnv, _field: &Argument, _value: Option<&str>) -> HtsResult<()> {
+            Ok(())
+        }
     }
 
-    pub(crate) struct Options {
+    impl AdditionalOptions for () {}
+
+    pub(crate) struct FileCollectionProgram<T = ()> {
+        pub tool: &'static str,
+        pub owner: &'static str,
+        /// The first argument is a required file or file collection.
+        pub fields: &'static [Argument],
+        pub doWork: fn(&mut JNIEnv, &Options<T>) -> HtsResult<&'static str>,
+    }
+
+    pub(crate) struct Options<T = ()> {
+        pub additional: T,
+        missing_input: bool,
+        missing_output: bool,
         pub input: Vec<String>,
         pub output: Option<String>,
         quiet: bool,
@@ -2221,14 +2372,12 @@ pub(crate) mod file_collection {
         jdk_deflater: bool,
         jdk_inflater: bool,
     }
-    impl Options {
-        fn parse(
-            env: &mut JNIEnv,
-            config: &crate::gatk_config::GATKConfig,
-            input_name: &str,
-            values: Vec<(&Argument, Vec<String>)>,
-        ) -> HtsResult<Self> {
-            let mut options = Self {
+    impl<T: AdditionalOptions> Options<T> {
+        fn new(config: &crate::gatk_config::GATKConfig) -> Self {
+            Self {
+                missing_input: true,
+                missing_output: true,
+                additional: T::default(),
                 input: Vec::new(),
                 output: None,
                 quiet: false,
@@ -2238,38 +2387,57 @@ pub(crate) mod file_collection {
                 verbosity: Some("INFO".into()),
                 jdk_deflater: false,
                 jdk_inflater: false,
-            };
-
-            for (field, values) in values {
-                program::validateGATKPaths(env, field, &values)?;
-                if field.name == input_name {
-                    options.input = values;
-                    continue;
-                }
-                let val = values.into_iter().next();
-                let flag = val.as_ref().is_some_and(|v| v.eq_ignore_ascii_case("true"));
-                match field.name {
-                    "output" => options.output = val,
-                    "QUIET" => options.quiet = flag,
-                    "tmp-dir" => options.tmp_dir = val,
-                    "use-jdk-inflater" => options.jdk_inflater = flag,
-                    "use-jdk-deflater" => options.jdk_deflater = flag,
-                    "verbosity" => {
-                        options.verbosity = program::verbosityValue(env, field, val.as_deref())?
-                    }
-                    "gcs-max-retries" => {
-                        options.retries = program::integerValue(env, field, val.as_deref())?
-                    }
-                    "gcs-project-for-requester-pays" => options.payer = val,
-                    _ => {}
-                }
             }
+        }
+
+        fn bind(&mut self, env: &mut JNIEnv, input_name: &str, field: &Argument, values: Vec<String>) -> HtsResult<()> {
+            program::validateGATKPaths(env, field, &values)?;
+            if field.name == input_name {
+                self.missing_input = false;
+                self.input = values;
+                return Ok(());
+            }
+            let val = values.into_iter().next();
+            let flag = val.as_ref().is_some_and(|v| v.eq_ignore_ascii_case("true"));
+            match field.name {
+                "output" => {
+                    // Barclay checks presence here. Explicit null reaches the
+                    // original File consumer at its normal point in doWork.
+                    self.missing_output = false;
+                    self.output = val;
+                }
+                "QUIET" => self.quiet = flag,
+                "tmp-dir" => self.tmp_dir = val,
+                "use-jdk-inflater" => self.jdk_inflater = flag,
+                "use-jdk-deflater" => self.jdk_deflater = flag,
+                "verbosity" => {
+                    self.verbosity = program::verbosityValue(env, field, val.as_deref())?
+                }
+                "gcs-max-retries" => {
+                    self.retries = crate::variant_walker::arguments::integer(
+                        env, field.name, val.as_deref().unwrap_or("null"),
+                    )?;
+                }
+                "gcs-project-for-requester-pays" => self.payer = val,
+                _ => self.additional.bind(env, field, val.as_deref())?,
+            }
+            Ok(())
+        }
+
+        pub(crate) fn output_file<'j>(&self, env: &mut JNIEnv<'j>) -> HtsResult<JObject<'j>> {
+            match self.output.as_deref() {
+                Some(path) => file(env, path),
+                None => Ok(JObject::null()),
+            }
+        }
+
+        fn validate(self, input_name: &str, scalar: bool) -> HtsResult<Self> {
             for (name, missing) in [
-                (input_name, options.input.is_empty()),
-                ("output", options.output.is_none()),
+                (input_name, if scalar { self.missing_input } else { self.input.is_empty() }),
+                ("output", self.missing_output),
             ] {
                 if missing {
-                    let position = if name == input_name {
+                    let position = if name == input_name && !scalar {
                         program::ArgumentExceptionSite::MissingCollection
                     } else {
                         program::ArgumentExceptionSite::Missing
@@ -2280,7 +2448,7 @@ pub(crate) mod file_collection {
                     )));
                 }
             }
-            Ok(options)
+            Ok(self)
         }
     }
 
@@ -2289,7 +2457,7 @@ pub(crate) mod file_collection {
         Ok(env.new_object("java/io/File", "(Ljava/lang/String;)V", &[(&value).into()])?)
     }
 
-    impl FileCollectionProgram {
+    impl<T: AdditionalOptions> FileCollectionProgram<T> {
         fn instanceMain(
             &self,
             env: &mut JNIEnv,
@@ -2310,7 +2478,17 @@ pub(crate) mod file_collection {
                 return crate::main_program::unknownCommandInEmptyPackage(env, self.tool);
             }
             crate::logging_utils::initialize(env)?;
-            let options = match program::parseDecodedArgs(env, self.fields, raw) {
+            let input = self.fields[0].name;
+            let mut options = Options::<T>::new(&config);
+            let parsed = program::parseTarget(
+                env,
+                self.fields,
+                raw,
+                program::ArgumentTarget::Bind(&mut |env, field, values| {
+                    options.bind(env, input, field, values)
+                }),
+            );
+            let options = match parsed {
                 Ok(program::ParsedArguments::Help) => {
                     program::print_usage(env, self.tool, "help")?;
                     return program::system_line(env, "out", "Tool returned:\n0");
@@ -2320,9 +2498,9 @@ pub(crate) mod file_collection {
                     program::system_line(env, "err", &format!("Version:{version}"))?;
                     return program::system_line(env, "out", "Tool returned:\n0");
                 }
-                Ok(program::ParsedArguments::Values(values, _)) => {
-                    Options::parse(env, &config, self.fields[0].name, values)
-                }
+                Ok(program::ParsedArguments::Values(..)) => options.validate(
+                    input, matches!(self.fields[0].cardinality, program::Cardinality::Required),
+                ),
                 Err(e) => Err(e),
             };
             let options = match options {
@@ -2364,7 +2542,19 @@ pub(crate) mod file_collection {
             }
             program::toolInfo(env, owner, "Initializing engine")?;
             program::toolInfo(env, owner, "Done initializing engine")?;
-            let result = (self.doWork)(env, &options).map_err(|mut error| {
+            // Wrap exceptions with their callers before the JDK renders a nested
+            // cause, so it can count and elide the shared suffix correctly.
+            let scope = T::USE_CALLER_SCOPE.then(|| {
+                let mut sites = program::runToolSites(150);
+                sites.reverse();
+                crate::java_stack_trace::CallerScope::enter(&sites)
+            });
+            let result = (self.doWork)(env, &options);
+            drop(scope);
+            let result = result.map_err(|mut error| {
+                if T::USE_CALLER_SCOPE && error.0 == 2 {
+                    return error;
+                }
                 if let Some(trace) = error.2.as_mut() {
                     *trace =
                         program::runToolException(env, Failure(3, std::mem::take(trace)), 150).1;
@@ -2420,4 +2610,33 @@ pub(crate) mod file_collection {
             )
         }
     }
+}
+
+// After read-filter resolution Barclay keeps only the enabled conditional
+// sections. Preserve the locked release text and its ordering verbatim.
+pub(crate) fn print_enabled_usage(env: &mut JNIEnv, tool: &str, enabled: &[String]) -> HtsResult<()> {
+    const HEADING: &str = "Conditional Arguments for readFilter:\n\n";
+    let bytes = usage_bytes(env, tool, "help")?;
+    let help = std::str::from_utf8(&bytes).map_err(|e| Failure(3, e.to_string()))?;
+    let Some((base, sections)) = help.split_once(HEADING) else {
+        return print_usage(env, tool, "usage");
+    };
+    let mut output = base.to_owned();
+    let mut active = false;
+    for line in sections.split_inclusive('\n') {
+        if let Some(owner) = line
+            .strip_prefix("Valid only if \"")
+            .and_then(|s| s.strip_suffix("\" is specified:\n"))
+        {
+            active = enabled.iter().any(|name| name == owner);
+        }
+        if active {
+            if output.len() == base.len() {
+                output.push_str(HEADING);
+            }
+            output.push_str(line);
+        }
+    }
+    eprintln!("{output}");
+    Ok(())
 }

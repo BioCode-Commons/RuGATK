@@ -70,11 +70,11 @@ fn site(line: i32) -> Site {
 }
 
 fn doWork(env: &mut JNIEnv, options: &Options) -> HtsResult<&'static str> {
-    let output = file(env, options.output.as_deref().expect("required output"))?;
+    let output = options.output_file(env)?;
     let result = (|| {
         // Upstream opens the output before trying to open any of the inputs.
         let path = file_to_path(env, &output)?;
-        let mut writer = NormalArtifactWriter::new(env, &path)?;
+        let mut writer = NormalArtifactWriter::new(env, &path).map_err(|e| at(e, &[site(34)]))?;
         let body = options.input.iter().try_for_each(|name| {
             env.with_local_frame(16, |env| -> HtsResult<()> {
                 let input = file(env, name)?;

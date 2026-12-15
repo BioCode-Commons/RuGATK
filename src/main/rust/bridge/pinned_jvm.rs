@@ -13,6 +13,25 @@ pub(crate) const READ_COMMAND: &str = concat!(
     include_str!("cloud-release.sha256")
 );
 
+pub(crate) const GET_PILEUP_SUMMARIES_COMMAND: &str = concat!(
+    include_str!("picard-release.sha256"),
+    include_str!("feature-release.sha256"),
+    include_str!("opencsv-reader-release.sha256"),
+    include_str!("opencsv-release.sha256"),
+    include_str!("get-pileup-summaries-usage.sha256")
+);
+pub(crate) const CALCULATE_CONTAMINATION_COMMAND: &str = concat!(
+    include_str!("picard-release.sha256"),
+    include_str!("opencsv-reader-release.sha256"),
+    include_str!("opencsv-release.sha256"),
+    include_str!("calculate-contamination-usage.sha256")
+);
+pub(crate) const GET_NORMAL_ARTIFACT_DATA_COMMAND: &str = concat!(
+    include_str!("picard-release.sha256"),
+    include_str!("opencsv-reader-release.sha256"),
+    include_str!("opencsv-release.sha256"),
+    include_str!("get-normal-artifact-data-usage.sha256")
+);
 pub(crate) const GENOTYPE_GVCFS_COMMAND: &str = concat!(
     include_str!("picard-release.sha256"),
     include_str!("feature-release.sha256"),
@@ -41,6 +60,9 @@ pub(crate) fn verified_classpath(dir: &Path, manifest: &str) -> Result<String, S
         && manifest.contains("  rugatk-cloud-dependencies.jar\n");
     let use_hashlib = variant_cloud
         || manifest == READ_COMMAND
+        || manifest == GET_PILEUP_SUMMARIES_COMMAND
+        || manifest == CALCULATE_CONTAMINATION_COMMAND
+        || manifest == GET_NORMAL_ARTIFACT_DATA_COMMAND
         || manifest == GENOTYPE_GVCFS_COMMAND
         || manifest == GENOMICS_DB_IMPORT_COMMAND;
     if !use_hashlib || !verified_by_hashlib(&dir, manifest) {

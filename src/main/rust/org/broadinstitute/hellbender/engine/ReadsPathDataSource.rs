@@ -427,6 +427,14 @@ pub(crate) mod jni_source {
 impl<'j> jni_source::ReadsPathDataSource<'j> {
     #[allow(non_snake_case)]
     pub(crate) fn setTraversalBounds(&self, env: &mut JNIEnv, paths: &[String]) -> HtsResult<()> {
+        self.setTraversalBoundsFrom(env, paths, &[
+            crate::java_stack_trace::Site::new("org.broadinstitute.hellbender.engine.ReadWalker", "setReadTraversalBounds", "ReadWalker.java", 64),
+            crate::java_stack_trace::Site::new("org.broadinstitute.hellbender.engine.ReadWalker", "onStartup", "ReadWalker.java", 53),
+            crate::java_stack_trace::Site::new("org.broadinstitute.hellbender.cmdline.CommandLineProgram", "runTool", "CommandLineProgram.java", 148),
+        ])
+    }
+    #[allow(non_snake_case)]
+    pub(crate) fn setTraversalBoundsFrom(&self, env: &mut JNIEnv, paths: &[String], callers: &[crate::java_stack_trace::Site]) -> HtsResult<()> {
         let mut missing = Vec::new();
         for (reader, path) in self.readers.iter().zip(paths) {
             if !env.call_method(reader, "hasIndex", "()Z", &[])?.z()? {
@@ -442,15 +450,12 @@ impl<'j> jni_source::ReadsPathDataSource<'j> {
         if !missing.is_empty() {
             use crate::java_stack_trace::{CallerScope, Site};
             const SOURCE: &str = "org.broadinstitute.hellbender.engine.ReadsPathDataSource";
-            const WALKER: &str = "org.broadinstitute.hellbender.engine.ReadWalker";
             let mut frames = vec![
                 Site::new(SOURCE, "raiseExceptionForMissingIndex", "ReadsPathDataSource.java", 323),
                 Site::new(SOURCE, "setTraversalBounds", "ReadsPathDataSource.java", 302),
                 Site::new("org.broadinstitute.hellbender.engine.ReadsDataSource", "setTraversalBounds", "ReadsDataSource.java", 55),
-                Site::new(WALKER, "setReadTraversalBounds", "ReadWalker.java", 64),
-                Site::new(WALKER, "onStartup", "ReadWalker.java", 53),
-                Site::new("org.broadinstitute.hellbender.cmdline.CommandLineProgram", "runTool", "CommandLineProgram.java", 148),
             ];
+            frames.extend_from_slice(callers);
             frames.extend(CallerScope::frames());
             let message = format!(
                 "Traversal by intervals was requested but some input files are not indexed.\nPlease index all input files:\n\n{}\n",
@@ -506,69 +511,18 @@ impl<'j> jni_source::ReadsPathDataSource<'j> {
         let map = env.new_object("java/util/LinkedHashMap", "()V", &[])?;
         for reader in &self.readers {
             let it = if let Some(intervals) = intervals {
-                let header = env
-                    .call_method(
-                        reader,
-                        "getFileHeader",
-                        "()Lhtsjdk/samtools/SAMFileHeader;",
-                        &[],
-                    )?
-                    .l()?;
-                let dict = crate::reference_types::dictionary(env, &header)?;
-                let seqs = crate::reference_types::get_sequences(env, &dict)?;
-                let mut contained = Vec::new();
-                for (name, start, end) in intervals {
-                    let index = env.new_string(name)?;
-                    let id = env
-                        .call_method(
-                            &dict,
-                            "getSequenceIndex",
-                            "(Ljava/lang/String;)I",
-                            &[(&index).into()],
-                        )?
-                        .i()?;
-                    if self.header_merger.is_some() {
-                        if id < 0 || *end > seqs[id as usize].1 {
-                            continue;
-                        }
-                    } else if id < 0 {
-                        return Err(Failure(
-                            2,
-                            format!("Contig {name} not present in reads sequence dictionary"),
-                        ));
-                    }
-                    contained.push((id, *start, *end));
-                }
-                if contained.is_empty() {
+                let raw = intervals.iter().map(|(name, start, end)| (name.as_str(), *start, *end));
+                let Some(optimized) = crate::sam_reader_querying_iterator::prepareQueryIntervals(
+                    env, reader, raw, self.header_merger.is_some(),
+                )? else {
                     continue;
-                }
-                let arr = env.new_object_array(
-                    contained.len() as i32,
-                    "htsjdk/samtools/QueryInterval",
-                    JObject::null(),
-                )?;
-                for (i, (id, start, end)) in contained.into_iter().enumerate() {
-                    let q = env.new_object(
-                        "htsjdk/samtools/QueryInterval",
-                        "(III)V",
-                        &[id.into(), start.into(), end.into()],
-                    )?;
-                    env.set_object_array_element(&arr, i as i32, &q)?;
-                    env.delete_local_ref(q)?;
-                }
-                let optimized = env
-                    .call_static_method(
-                        "htsjdk/samtools/QueryInterval",
-                        "optimizeIntervals",
-                        "([Lhtsjdk/samtools/QueryInterval;)[Lhtsjdk/samtools/QueryInterval;",
-                        &[(&arr).into()],
-                    )?
-                    .l()?;
+                };
+                let optimized = env.auto_local(optimized);
                 env.call_method(
                     reader,
                     "queryOverlapping",
                     "([Lhtsjdk/samtools/QueryInterval;)Lhtsjdk/samtools/SAMRecordIterator;",
-                    &[(&optimized).into()],
+                    &[(&*optimized).into()],
                 ).map_err(|err| format_error(env, err.into(), FormatErrorSite::OpenIntervalIndex))?
                 .l()?
             } else {

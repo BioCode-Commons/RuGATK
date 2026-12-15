@@ -302,7 +302,6 @@ pub mod byte_array_iterator;
 #[path = "org/broadinstitute/hellbender/utils/reference/ReferenceBases.rs"]
 pub mod utils_reference_bases;
 
-
 #[path = "org/broadinstitute/hellbender/tools/walkers/validation/CountFalsePositives.rs"]
 pub mod count_false_positives;
 #[path = "org/broadinstitute/hellbender/tools/CalculateAverageCombinedAnnotations.rs"]
@@ -324,7 +323,6 @@ pub mod table_utils;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/utils/tsv/TableColumnCollection.rs"]
 pub mod table_column_collection;
-
 
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/utils/SequenceDictionaryUtils.rs"]
@@ -456,7 +454,6 @@ mod flow_tp_symmetric_filter;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/engine/filters/flow/HmerQualitySymetricReadFilter.rs"]
 mod hmer_quality_symmetric_filter;
-
 
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/engine/filters/AmbiguousBaseReadFilter.rs"]
@@ -592,11 +589,9 @@ pub mod print_bgzf_block_information;
 #[path = "org/broadinstitute/hellbender/utils/Utils.rs"]
 pub mod utils;
 
-
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/utils/read/ReadUtils.rs"]
 pub mod read_utils;
-
 
 #[path = "org/broadinstitute/hellbender/utils/read/CigarUtils.rs"]
 pub mod cigar_utils;
@@ -613,7 +608,6 @@ pub(crate) mod metrics_read_filter;
 #[path = "org/broadinstitute/hellbender/engine/filters/ReadFilterLibrary.rs"]
 pub(crate) mod read_filter_library;
 
-
 #[cfg(feature = "htsjdk-jni")]
 #[path = "bridge/java_stack_trace.rs"]
 mod java_stack_trace;
@@ -623,6 +617,38 @@ pub mod nucleotide;
 
 #[path = "org/broadinstitute/hellbender/tools/copynumber/formats/records/AllelicCount.rs"]
 pub mod allelic_count;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/arguments/CopyNumberArgumentValidationUtils.rs"]
+pub mod copy_number_argument_validation_utils;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/datacollection/AllelicCountCollector.rs"]
+pub mod allelic_count_collector;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/formats/collections/AbstractLocatableCollection.rs"]
+pub mod abstract_locatable_collection;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/formats/collections/AllelicCountCollection.rs"]
+pub mod allelic_count_collection;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/formats/collections/AbstractRecordCollection.rs"]
+mod abstract_record_collection;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/formats/metadata/MetadataUtils.rs"]
+mod copy_number_metadata_utils;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/formats/metadata/SampleLocatableMetadata.rs"]
+pub mod sample_locatable_metadata;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/formats/metadata/SimpleSampleLocatableMetadata.rs"]
+pub mod simple_sample_locatable_metadata;
 
 #[path = "org/broadinstitute/hellbender/utils/collections/IndexedSet.rs"]
 pub mod indexed_set;
@@ -931,11 +957,31 @@ pub mod create_somatic_panel_of_normals;
 #[path = "org/broadinstitute/hellbender/tools/walkers/readorientation/BetaDistributionShape.rs"]
 pub mod beta_distribution_shape;
 #[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/LocusWalker.rs"]
+pub mod locus_walker;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/mutect/Mutect2Engine.rs"]
+pub mod mutect2_engine;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/LocusWalkerCLI.rs"]
+mod locus_walker_cli;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/mutect/GetNormalArtifactDataCLI.rs"]
+pub mod get_normal_artifact_data_cli;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/contamination/CalculateContaminationCLI.rs"]
+pub mod calculate_contamination_cli;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/contamination/GetPileupSummariesCLI.rs"]
+pub mod get_pileup_summaries_cli;
+#[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/validation/basicshortmutpileup/BetaBinomialDistribution.rs"]
 pub mod beta_binomial_distribution;
+
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/mutect/filtering/Mutect2AlleleFilter.rs"]
 pub mod mutect2_allele_filter;
+
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/mutect/filtering/AlleleFilterUtils.rs"]
 pub mod allele_filter_utils;
@@ -1155,3 +1201,162 @@ pub mod standard_caller_argument_collection;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/GenotypeGVCFs/cli.rs"]
 pub mod genotype_gvcfs_cli;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/locusiterator/LIBSDownsamplingInfo.rs"]
+pub mod libs_downsampling_info;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/TraversalParameters.rs"]
+pub mod traversal_parameters;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/iterators/ReadCachingIterator.rs"]
+pub mod read_caching_iterator;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/iterators/SamReaderQueryingIterator.rs"]
+pub mod sam_reader_querying_iterator;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/iterators/ReadFilteringIterator.rs"]
+pub mod read_filtering_iterator;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/iterators/ReadTransformingIterator.rs"]
+pub mod read_transforming_iterator;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/downsampling/ReadsDownsamplingIterator.rs"]
+pub mod reads_downsampling_iterator;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/downsampling/DownsampleType.rs"]
+pub mod downsample_type;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/downsampling/DownsamplingMethod.rs"]
+pub mod downsampling_method;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/downsampling/Downsampler.rs"]
+pub mod downsampler;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/downsampling/ReadsDownsampler.rs"]
+pub mod reads_downsampler;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/downsampling/PassThroughDownsampler.rs"]
+pub mod pass_through_downsampler;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/downsampling/FractionalDownsampler.rs"]
+pub mod fractional_downsampler;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/downsampling/PositionalDownsampler.rs"]
+pub mod positional_downsampler;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/read/ReadCoordinateComparator.rs"]
+pub mod read_coordinate_comparator;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/downsampling/ReservoirDownsampler.rs"]
+pub mod reservoir_downsampler;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/downsampling/LevelingDownsampler.rs"]
+pub mod leveling_downsampler;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/locusiterator/AlignmentStateMachine.rs"]
+pub mod alignment_state_machine;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/locusiterator/PerSampleReadStateManager.rs"]
+pub mod per_sample_read_state_manager;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/locusiterator/SamplePartitioner.rs"]
+pub mod sample_partitioner;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/locusiterator/ReadStateManager.rs"]
+pub mod read_state_manager;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/locusiterator/AlignmentContextIteratorBuilder.rs"]
+pub mod alignment_context_iterator_builder;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/locusiterator/LocusIteratorByState.rs"]
+pub mod locus_iterator_by_state;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/mutect/GetNormalArtifactData.rs"]
+pub mod get_normal_artifact_data;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/iterators/IntervalOverlappingIterator.rs"]
+pub(crate) mod interval_overlapping_iterator;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/iterators/IntervalLocusIterator.rs"]
+pub mod interval_locus_iterator;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/iterators/ShardedIntervalIterator.rs"]
+pub mod sharded_interval_iterator;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/locusiterator/IntervalAlignmentContextIterator.rs"]
+pub(crate) mod interval_alignment_context_iterator;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/variant/writers/GVCFBlock.rs"]
+pub mod gvcf_block;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/variant/writers/HomRefBlock.rs"]
+pub mod hom_ref_block;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/variant/writers/GVCFBlockCombiner.rs"]
+pub mod gvcf_block_combiner;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/variant/writers/GVCFWriter.rs"]
+pub mod gvcf_writer;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/variant/writers/GVCFBlockCombiningIterator.rs"]
+pub mod gvcf_block_combining_iterator;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/iterators/PushToPullIterator.rs"]
+pub mod push_to_pull_iterator;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/iterators/PushPullTransformer.rs"]
+pub mod push_pull_transformer;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/variantutils/PosteriorProbabilitiesUtils.rs"]
+pub mod posterior_probabilities_utils;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/AssemblyRegion.rs"]
+pub mod assembly_region;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/AssemblyRegionIterator.rs"]
+pub mod assembly_region_iterator;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/AlignmentAndReferenceContext.rs"]
+pub mod alignment_and_reference_context;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/activityprofile/ActivityProfile.rs"]
+pub mod activity_profile;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/activityprofile/ActivityProfileState.rs"]
+pub mod activity_profile_state;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/activityprofile/BandPassActivityProfile.rs"]
+pub mod band_pass_activity_profile;

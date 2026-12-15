@@ -1,6 +1,7 @@
 //! GATK read accessors for SAMRecord. HTSJDK owns SAM/BAM/CRAM decoding and Java arrays.
 #![allow(non_snake_case)]
 use crate::gatk_exception::GATKException;
+use crate::instance_method::invoke;
 use crate::reference_types::{Failure, HtsResult};
 use jni::sys::jvalue;
 use jni::{
@@ -286,35 +287,53 @@ impl<'a, 'j> ReadData<'a, 'j> {
     pub(crate) fn getCigar(&mut self) -> HtsResult<JObject<'j>> {
         self.methods.cigar.call(self.env, &self.obj)
     }
+    // Reuse this traversal's String class. Preserve get_string's original
+    // error path for null or an unexpected type, including a missing read name.
+    pub(crate) fn readString<'s>(
+        &mut self,
+        value: &'s jni::objects::JString<'j>,
+    ) -> HtsResult<jni::strings::JavaStr<'j, 'j, 's>> {
+        let class: &jni::objects::JClass = self.methods.string_class.as_obj().into();
+        if value.is_null() || !self.env.is_instance_of(value, class)? {
+            return Ok(self.env.get_string(value)?);
+        }
+        // SAFETY: the local reference is non-null and was checked against java.lang.String.
+        Ok(unsafe { self.env.get_string_unchecked(value)? })
+    }
     pub(crate) fn getCigarElements(&mut self) -> HtsResult<Vec<(String, i32)>> {
+        self.getCigarElementsWith(|name, len| (name.to_owned(), len))
+    }
+    /// Project each decoded HTSJDK element directly into the caller's representation.
+    pub(crate) fn getCigarElementsWith<T>(
+        &mut self,
+        mut project: impl FnMut(&str, i32) -> T,
+    ) -> HtsResult<Vec<T>> {
         let cigar = self.getCigar()?;
-        let count = self
-            .env
-            .call_method(&cigar, "numCigarElements", "()I", &[])?
-            .i()?;
+        let count = invoke!(self.env, &cigar, "numCigarElements", "()I", &[])?.i()?;
         let mut elements = Vec::with_capacity(count as usize);
         for i in 0..count {
-            let entry = self
-                .env
-                .call_method(
-                    &cigar,
-                    "getCigarElement",
-                    "(I)Lhtsjdk/samtools/CigarElement;",
-                    &[i.into()],
-                )?
-                .l()?;
-            let op = self
-                .env
-                .call_method(
-                    &entry,
-                    "getOperator",
-                    "()Lhtsjdk/samtools/CigarOperator;",
-                    &[],
-                )?
-                .l()?;
-            let name = crate::reference_types::text(self.env, &op, "name")?;
-            let len = self.env.call_method(&entry, "getLength", "()I", &[])?.i()?;
-            elements.push((name, len));
+            let entry = invoke!(
+                self.env,
+                &cigar,
+                "getCigarElement",
+                "(I)Lhtsjdk/samtools/CigarElement;",
+                &[i.into()],
+            )?
+            .l()?;
+            let op = invoke!(
+                self.env,
+                &entry,
+                "getOperator",
+                "()Lhtsjdk/samtools/CigarOperator;",
+                &[],
+            )?
+            .l()?;
+            let name = invoke!(self.env, &op, "name", "()Ljava/lang/String;", &[])?.l()?;
+            let name = self.env.auto_local(jni::objects::JString::from(name));
+            let text = self.readString(&name)?;
+            let decoded: std::borrow::Cow<'_, str> = (&text).into();
+            let len = invoke!(self.env, &entry, "getLength", "()I", &[])?.i()?;
+            elements.push(project(&decoded, len));
             self.env.delete_local_ref(op)?;
             self.env.delete_local_ref(entry)?;
         }
@@ -944,8 +963,14 @@ impl<'a, 'j> ReadData<'a, 'j> {
         self.read_group_value()?;
         let value = self.read_group.as_ref().expect("retained RG");
         if value.is_null() { return Ok(JObject::null()); }
-        Ok(self.env.call_method(header, "getReadGroup",
-            "(Ljava/lang/String;)Lhtsjdk/samtools/SAMReadGroupRecord;", &[value.into()])?.l()?)
+        Ok(invoke!(
+            self.env,
+            header,
+            "getReadGroup",
+            "(Ljava/lang/String;)Lhtsjdk/samtools/SAMReadGroupRecord;",
+            &[value.into()],
+        )?
+        .l()?)
     }
     pub(crate) fn read_group_value(&mut self) -> HtsResult<&JObject<'j>> {
         if let Some(ref value) = self.read_group {

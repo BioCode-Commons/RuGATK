@@ -140,7 +140,7 @@ fn doWork(env: &mut JNIEnv, options: &Options) -> HtsResult<&'static str> {
             Ok(MutectStats::new(Some(name), sum))
         })?);
     }
-    let output = file(env, options.output.as_deref().expect("required output"))?;
+    let output = options.output_file(env)?;
     MutectStats::writeToFile(env, &aggregated, &output)
         .map_err(|e| crate::record_table::at(e, &[site("doWork", 55)]))?;
     Ok("SUCCESS")

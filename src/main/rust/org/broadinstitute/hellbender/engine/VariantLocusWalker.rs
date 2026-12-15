@@ -7,7 +7,9 @@ use crate::{
     feature_interval_iterator::{consume, IteratorMethods},
     feature_manager::FeatureManager,
     genomicsdb_options::GenomicsDBOptions,
+    interval_locus_iterator::IntervalLocusIterator,
     reference_types::{pending, Failure, HtsResult},
+    sharded_interval_iterator::ShardedIntervalIterator,
     simple_interval::SimpleInterval,
     variant_walker::{VariantWalker, DRIVING_VARIANT_FILE},
     variant_walker_base::VariantWalkerBase,
@@ -132,48 +134,51 @@ impl<'a> VariantLocusWalker<'a> {
         let mut walker = VariantApply(apply);
         let pipeline = VariantWalkerBase::new(&walker);
         let size = VariantWalkerBase::DEFAULT_DRIVING_VARIANTS_LOOKAHEAD_BASES;
-        for interval in intervals {
-            let span = |start, end| SimpleInterval::new(Some(interval.getContig()), start, end)
-                .map_err(|e| Failure(3, e.to_string()));
-            for start in (interval.getStart()..=interval.getEnd()).step_by(size as usize) {
-                let stop = start.saturating_add(size - 1).min(interval.getEnd());
-                let shard = span(start, stop)?;
-                env.with_local_frame(16, |env| self.driving.queryAndPrefetch(env, &shard))?;
-                if self.driving.cache.getCachedFeaturesUpToStopPosition(stop).next().is_none() {
+        let mut shards = ShardedIntervalIterator::new(intervals.iter(), size)?;
+        while shards.hasNext() {
+            let shard = shards.next()?;
+            let stop = shard.getEnd();
+            env.with_local_frame(16, |env| self.driving.queryAndPrefetch(env, &shard))?;
+            if self.driving.cache.getCachedFeaturesUpToStopPosition(stop).next().is_none() {
+                continue;
+            }
+            let mut loci = Self::getLocusStream(shard)?;
+            while loci.hasNext() {
+                let locus = loci.next()?;
+                let pos = locus.getStart();
+                self.driving.queryAndPrefetch(env, &locus)?;
+                let mut records = self.driving.cache.getCachedFeaturesUpToStopPosition(pos).peekable();
+                if records.peek().is_none() {
                     continue;
                 }
-                for pos in start..=stop {
-                    let locus = span(pos, pos)?;
-                    self.driving.queryAndPrefetch(env, &locus)?;
-                    let mut records = self.driving.cache.getCachedFeaturesUpToStopPosition(pos).peekable();
-                    if records.peek().is_none() {
-                        continue;
+                env.with_local_frame(24, |env| -> HtsResult<()> {
+                    let list = env.new_object("java/util/ArrayList", "()V", &[])?;
+                    let mut nonempty = false;
+                    for (_, record) in records {
+                        let record = env.new_local_ref(record)?;
+                        if let Some(vc) = pipeline.getTransformedVariantStream(env, record)? {
+                            let vc = env.auto_local(vc);
+                            env.call_method(&list, "add", "(Ljava/lang/Object;)Z", &[(&*vc).into()])?;
+                            nonempty = true;
+                        }
                     }
-                    env.with_local_frame(24, |env| -> HtsResult<()> {
-                        let list = env.new_object("java/util/ArrayList", "()V", &[])?;
-                        let mut nonempty = false;
-                        for (_, record) in records {
-                            let record = env.new_local_ref(record)?;
-                            if let Some(vc) = pipeline.getTransformedVariantStream(env, record)? {
-                                let vc = env.auto_local(vc);
-                                env.call_method(&list, "add", "(Ljava/lang/Object;)Z", &[(&*vc).into()])?;
-                                nonempty = true;
-                            }
-                        }
-                        if nonempty {
-                            let contig = env.new_string(locus.getContig())?;
-                            let loc = env.new_object(
-                                "htsjdk/samtools/util/Interval", "(Ljava/lang/String;II)V",
-                                &[(&contig).into(), pos.into(), pos.into()],
-                            )?;
-                            (walker.0)(env, &locus, &loc, &list)?;
-                        }
-                        Ok(())
-                    })?;
-                }
+                    if nonempty {
+                        let contig = env.new_string(locus.getContig())?;
+                        let loc = env.new_object(
+                            "htsjdk/samtools/util/Interval", "(Ljava/lang/String;II)V",
+                            &[(&contig).into(), pos.into(), pos.into()],
+                        )?;
+                        (walker.0)(env, &locus, &loc, &list)?;
+                    }
+                    Ok(())
+                })?;
             }
         }
         Ok(())
+    }
+
+    fn getLocusStream(requestedInterval: SimpleInterval) -> HtsResult<IntervalLocusIterator> {
+        IntervalLocusIterator::new(Some(vec![requestedInterval]))
     }
 
     fn closeDriving(self, env: &mut JNIEnv) -> HtsResult<()> {

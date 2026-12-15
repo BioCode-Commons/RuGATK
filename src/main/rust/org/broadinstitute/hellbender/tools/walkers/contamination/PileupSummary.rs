@@ -208,7 +208,7 @@ impl PileupSummary {
                     ]));
                 }
                 let mut reader = PileupSummaryTableReader::new(env, &path)
-                    .map_err(|e| e.at_runtime(&[table_reader_site(), site("readFromFile", 138)]))?;
+                    .map_err(|e| crate::record_table::at(e, &[table_reader_site(), site("readFromFile", 138)]))?;
                 let rows = reader.toList(env).map_err(|mut e|{
                     if let Some(trace)=e.2.as_mut(){*trace=site("readFromFile",139).native(Failure(3,std::mem::take(trace))).1;}
                     e.at_runtime(&[site("readFromFile",139)])

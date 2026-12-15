@@ -1,0 +1,421 @@
+//! GATK 4.7.0.0 GVCFBlockCombiner.
+#![allow(non_snake_case)]
+use crate::{
+    gatk_vcf_constants::MIN_DP_FORMAT_KEY,
+    gatk_vcf_header_lines::GATKVCFHeaderLines,
+    gvcf_block::{boxed, end, genotype, invalid, MAX_GENOTYPE_QUAL},
+    gvcf_writer::GVCF_BLOCK,
+    hom_ref_block::HomRefBlock,
+    instance_method::invoke,
+    reference_types::{text, Failure, HtsResult},
+};
+use jni::{
+    objects::{GlobalRef, JIntArray, JObject, JString},
+    JNIEnv,
+};
+use std::collections::VecDeque;
+
+const MAP: &str = "org/broadinstitute/hellbender/relocated/com/google/common/collect/TreeRangeMap";
+const RANGE: &str = "org/broadinstitute/hellbender/relocated/com/google/common/collect/Range";
+
+fn format_numbers(env: &mut JNIEnv, fmt: &str, values: &[i32]) -> HtsResult<String> {
+    let fmt = env.new_string(fmt)?;
+    let args = env.new_object_array(values.len() as i32, "java/lang/Object", JObject::null())?;
+    for (i, &n) in values.iter().enumerate() {
+        let value = boxed(env, n)?;
+        env.set_object_array_element(&args, i as i32, value)?;
+    }
+    let s = JString::from(
+        env.call_static_method(
+            "java/lang/String",
+            "format",
+            "(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;",
+            &[(&fmt).into(), (&args).into()],
+        )?
+        .l()?,
+    );
+    let text: String = env.get_string(&s)?.into();
+    Ok(text)
+}
+fn put(env: &mut JNIEnv, map: &JObject, start: i32, stop: i32) -> HtsResult<()> {
+    env.with_local_frame(12,|env|{
+        let a=boxed(env,start)?;
+        let b=boxed(env,stop)?;
+        let mut range=||env.call_static_method(RANGE,"closedOpen","(Ljava/lang/Comparable;Ljava/lang/Comparable;)Lorg/broadinstitute/hellbender/relocated/com/google/common/collect/Range;",&[(&a).into(),(&b).into()])?.l();
+        let k=range()?;
+        let v=range()?;
+        invoke!(env,map,"put","(Lorg/broadinstitute/hellbender/relocated/com/google/common/collect/Range;Ljava/lang/Object;)V",&[(&k).into(),(&v).into()])?;
+        Ok(())
+    })
+}
+fn endpoints(env: &mut JNIEnv, range: &JObject) -> HtsResult<(i32, i32)> {
+    let a = invoke!(env, range, "lowerEndpoint", "()Ljava/lang/Comparable;", &[])?.l()?;
+    let b = invoke!(env, range, "upperEndpoint", "()Ljava/lang/Comparable;", &[])?.l()?;
+    Ok((
+        invoke!(env, a, "intValue", "()I", &[])?.i()?,
+        invoke!(env, b, "intValue", "()I", &[])?.i()?,
+    ))
+}
+
+pub struct GVCFBlockCombiner {
+    gqPartitions: GlobalRef,
+    floorBlocks: bool,
+    toOutput: VecDeque<GlobalRef>,
+    nextAvailableStart: i32,
+    contigOfNextAvailableStart: Option<GlobalRef>,
+    sampleName: Option<GlobalRef>,
+    currentBlock: Option<HomRefBlock>,
+}
+impl GVCFBlockCombiner {
+    pub fn new(env: &mut JNIEnv, partitions: &JObject, floorBlocks: bool) -> HtsResult<Self> {
+        let map = Self::parsePartitions(env, partitions)?;
+        Ok(Self {
+            gqPartitions: env.new_global_ref(map)?,
+            floorBlocks,
+            toOutput: VecDeque::new(),
+            nextAvailableStart: -1,
+            contigOfNextAvailableStart: None,
+            sampleName: None,
+            currentBlock: None,
+        })
+    }
+    pub fn parsePartitions<'j>(
+        env: &mut JNIEnv<'j>,
+        partitions: &JObject,
+    ) -> HtsResult<JObject<'j>> {
+        if partitions.is_null() {
+            return Err(invalid(
+                "The collection is null: collection must not be null or empty.",
+            ));
+        }
+        if invoke!(env, partitions, "isEmpty", "()Z", &[])?.z()? {
+            return Err(invalid(
+                "The collection is empty: collection must not be null or empty.",
+            ));
+        }
+        let it = invoke!(env, partitions, "iterator", "()Ljava/util/Iterator;", &[])?.l()?;
+        while invoke!(env, &it, "hasNext", "()Z", &[])?.z()? {
+            let v = invoke!(env, &it, "next", "()Ljava/lang/Object;", &[])?.l()?;
+            if v.is_null() {
+                return Err(invalid("The list of GQ partitions contains a null integer"));
+            }
+            env.delete_local_ref(v)?;
+        }
+        let map=env.call_static_method(MAP,"create","()Lorg/broadinstitute/hellbender/relocated/com/google/common/collect/TreeRangeMap;",&[])?.l()?;
+        let mut last = 0;
+        let it = invoke!(env, partitions, "iterator", "()Ljava/util/Iterator;", &[])?.l()?;
+        while invoke!(env, &it, "hasNext", "()Z", &[])?.z()? {
+            let n = invoke!(env, &it, "next", "()Ljava/lang/Object;", &[])?.l()?;
+            let n = env.auto_local(n);
+            let v = invoke!(env, &*n, "intValue", "()I", &[])?.i()?;
+            if v < 0 {
+                return Err(invalid(
+                    "The list of GQ partitions contains a non-positive integer.",
+                ));
+            }
+            if v > MAX_GENOTYPE_QUAL + 1 {
+                return Err(invalid(format_numbers(env,"The value %d in the list of GQ partitions is greater than VCFConstants.MAX_GENOTYPE_QUAL + 1 = %d.",&[v,MAX_GENOTYPE_QUAL+1])?));
+            }
+            if v < last {
+                return Err(invalid(format_numbers(env,"The list of GQ partitions is out of order. Previous value is %d but the next is %d.",&[last,v])?));
+            }
+            if v == last {
+                return Err(invalid(format_numbers(
+                    env,
+                    "The value %d appears more than once in the list of GQ partitions.",
+                    &[v],
+                )?));
+            }
+            put(env, &map, last, v)?;
+            last = v;
+        }
+        if last <= MAX_GENOTYPE_QUAL {
+            put(env, &map, last, MAX_GENOTYPE_QUAL + 1)?;
+        }
+        Ok(map)
+    }
+    pub fn rangeToVCFHeaderLine<'j>(
+        env: &mut JNIEnv<'j>,
+        range: &JObject,
+    ) -> HtsResult<JObject<'j>> {
+        let (a, b) = endpoints(env, range)?;
+        let key = format_numbers(env, &format!("{GVCF_BLOCK}%d-%d"), &[a, b])?;
+        let key = env.new_string(key)?;
+        let value = env.new_string(format!("minGQ={a}(inclusive),maxGQ={b}(exclusive)"))?;
+        Ok(env.new_object(
+            "htsjdk/variant/vcf/VCFHeaderLine",
+            "(Ljava/lang/String;Ljava/lang/String;)V",
+            &[(&key).into(), (&value).into()],
+        )?)
+    }
+    pub fn addRangesToHeader(&self, env: &mut JNIEnv, header: &JObject) -> HtsResult<()> {
+        if header.is_null() {
+            return Err(invalid("header cannot be null"));
+        }
+        let add = |env: &mut JNIEnv, line: &JObject| -> HtsResult<()> {
+            invoke!(
+                env,
+                header,
+                "addMetaDataLine",
+                "(Lhtsjdk/variant/vcf/VCFHeaderLine;)V",
+                &[line.into()]
+            )?;
+            Ok(())
+        };
+        let key = env.new_string("END")?;
+        let line = env
+            .call_static_method(
+                "htsjdk/variant/vcf/VCFStandardHeaderLines",
+                "getInfoLine",
+                "(Ljava/lang/String;)Lhtsjdk/variant/vcf/VCFInfoHeaderLine;",
+                &[(&key).into()],
+            )?
+            .l()?;
+        add(env, &line)?;
+        let line = GATKVCFHeaderLines::default().getFormatLine(env, MIN_DP_FORMAT_KEY, false)?;
+        add(env, &line)?;
+        let ranges = invoke!(
+            env,
+            self.gqPartitions.as_obj(),
+            "asMapOfRanges",
+            "()Ljava/util/Map;",
+            &[]
+        )?
+        .l()?;
+        let keys = invoke!(env, ranges, "keySet", "()Ljava/util/Set;", &[])?.l()?;
+        let it = invoke!(env, keys, "iterator", "()Ljava/util/Iterator;", &[])?.l()?;
+        while invoke!(env, &it, "hasNext", "()Z", &[])?.z()? {
+            env.with_local_frame(24, |env| {
+                let range = invoke!(env, &it, "next", "()Ljava/lang/Object;", &[])?.l()?;
+                let line = Self::rangeToVCFHeaderLine(env, &range)?;
+                add(env, &line)
+            })?;
+        }
+        Ok(())
+    }
+    pub fn genotypeCanBeMergedInCurrentBlock(
+        &self,
+        env: &mut JNIEnv,
+        g: &JObject,
+    ) -> HtsResult<bool> {
+        let Some(block) = self.currentBlock.as_ref() else {
+            return Ok(false);
+        };
+        if !block.withinBounds(
+            invoke!(env, g, "getGQ", "()I", &[])?
+                .i()?
+                .min(MAX_GENOTYPE_QUAL),
+        ) || block.getPloidy() != invoke!(env, g, "getPloidy", "()I", &[])?.i()?
+        {
+            return Ok(false);
+        }
+        if let Some(pl) = block.getMinPLs() {
+            if invoke!(env, g, "hasPL", "()Z", &[])?.z()? {
+                let old = JIntArray::from(env.new_local_ref(pl)?);
+                let n = env.get_array_length(&old)?;
+                let new = JIntArray::from(invoke!(env, g, "getPL", "()[I", &[])?.l()?);
+                return Ok(n == env.get_array_length(&new)?);
+            }
+        }
+        Ok(true)
+    }
+    pub fn createNewBlock(
+        &self,
+        env: &mut JNIEnv,
+        vc: &JObject,
+        g: &JObject,
+    ) -> HtsResult<HomRefBlock> {
+        let gq = if invoke!(env, g, "hasGQ", "()Z", &[])?.z()? {
+            invoke!(env, g, "getGQ", "()I", &[])?
+                .i()?
+                .min(MAX_GENOTYPE_QUAL)
+        } else {
+            0
+        };
+        let n = boxed(env, gq)?;
+        let partition = invoke!(
+            env,
+            self.gqPartitions.as_obj(),
+            "get",
+            "(Ljava/lang/Comparable;)Ljava/lang/Object;",
+            &[(&n).into()]
+        )?
+        .l()?;
+        if partition.is_null() {
+            let gt = text(env, g, "toString")?;
+            let record = text(env, vc, "toString")?;
+            return Err(Failure(3,format!("org.broadinstitute.hellbender.exceptions.GATKException: GQ {gt} from {record} didn't fit into any partition")));
+        }
+        let (lo, hi) = endpoints(env, &partition)?;
+        let ploidy = invoke!(env, g, "getPloidy", "()I", &[])?.i()?;
+        HomRefBlock::new(env, vc, lo, hi, ploidy)
+    }
+    fn completed(&self, env: &mut JNIEnv) -> HtsResult<Option<GlobalRef>> {
+        let Some(block) = &self.currentBlock else {
+            return Ok(None);
+        };
+        let null = JObject::null();
+        let name = self.sampleName.as_ref().map_or(&null, GlobalRef::as_obj);
+        let vc = block.toVariantContext(env, name, self.floorBlocks)?;
+        Ok(Some(env.new_global_ref(vc)?))
+    }
+    pub fn addHomRefSite(
+        &mut self,
+        env: &mut JNIEnv,
+        vc: &JObject,
+        g: &JObject,
+    ) -> HtsResult<Option<GlobalRef>> {
+        if self.nextAvailableStart != -1 {
+            if invoke!(env, vc, "getStart", "()I", &[])?.i()? <= self.nextAvailableStart {
+                let contig = invoke!(env, vc, "getContig", "()Ljava/lang/String;", &[])?.l()?;
+                let null = JObject::null();
+                let last = self
+                    .contigOfNextAvailableStart
+                    .as_ref()
+                    .map_or(&null, GlobalRef::as_obj);
+                if invoke!(
+                    env,
+                    contig,
+                    "equals",
+                    "(Ljava/lang/Object;)Z",
+                    &[last.into()]
+                )?
+                .z()?
+                    && invoke!(env, vc, "getEnd", "()I", &[])?.i()? <= self.nextAvailableStart
+                {
+                    return Ok(None);
+                }
+            }
+            self.nextAvailableStart = -1;
+            self.contigOfNextAvailableStart = None;
+        }
+        if self.genotypeCanBeMergedInCurrentBlock(env, g)? {
+            let pos = invoke!(env, vc, "getStart", "()I", &[])?.i()?;
+            let stop = end(env, vc)?;
+            self.currentBlock
+                .as_mut()
+                .expect("mergeable block")
+                .add(env, pos, stop, g)?;
+            Ok(None)
+        } else {
+            let result = self.completed(env)?;
+            self.currentBlock = Some(self.createNewBlock(env, vc, g)?);
+            Ok(result)
+        }
+    }
+    fn emitCurrentBlock(&mut self, env: &mut JNIEnv) -> HtsResult<()> {
+        if let Some(vc) = self.completed(env)? {
+            self.toOutput.push_back(vc);
+            self.currentBlock = None;
+        }
+        Ok(())
+    }
+    pub fn submit(&mut self, env: &mut JNIEnv, vc: &JObject) -> HtsResult<()> {
+        env.with_local_frame(96, |env| {
+            crate::utils::nonNull(vc)?;
+            if !invoke!(env, vc, "hasGenotypes", "()Z", &[])?.z()? {
+                return Err(invalid(
+                    "GVCF assumes that the VariantContext has genotypes",
+                ));
+            }
+            let gs = invoke!(
+                env,
+                vc,
+                "getGenotypes",
+                "()Lhtsjdk/variant/variantcontext/GenotypesContext;",
+                &[]
+            )?
+            .l()?;
+            if invoke!(env, &gs, "size", "()I", &[])?.i()? != 1 {
+                let gs = invoke!(
+                    env,
+                    vc,
+                    "getGenotypes",
+                    "()Lhtsjdk/variant/variantcontext/GenotypesContext;",
+                    &[]
+                )?
+                .l()?;
+                let n = invoke!(env, &gs, "size", "()I", &[])?.i()?;
+                return Err(invalid(format!(
+                    "GVCF assumes that the VariantContext has exactly one genotype but saw {n}"
+                )));
+            }
+            if self.sampleName.is_none() {
+                let g = genotype(env, vc)?;
+                let name = invoke!(env, g, "getSampleName", "()Ljava/lang/String;", &[])?.l()?;
+                if !name.is_null() {
+                    self.sampleName = Some(env.new_global_ref(name)?);
+                }
+            }
+            if let Some(block) = &self.currentBlock {
+                if !block.isContiguous(env, vc)? {
+                    self.emitCurrentBlock(env)?;
+                }
+            }
+            let g = genotype(env, vc)?;
+            let hom_ref = invoke!(env, &g, "isHomRef", "()Z", &[])?.z()?
+                || (invoke!(env, &g, "isNoCall", "()Z", &[])?.z()?
+                    && invoke!(env, &g, "hasPL", "()Z", &[])?.z()?
+                    && {
+                        let pl = JIntArray::from(invoke!(env, &g, "getPL", "()[I", &[])?.l()?);
+                        let mut first = [0];
+                        env.get_int_array_region(pl, 0, &mut first)?;
+                        first[0] == 0
+                    });
+            if hom_ref {
+                let nonref = env
+                    .get_static_field(
+                        "htsjdk/variant/variantcontext/Allele",
+                        "NON_REF_ALLELE",
+                        "Lhtsjdk/variant/variantcontext/Allele;",
+                    )?
+                    .l()?;
+                if invoke!(
+                    env,
+                    vc,
+                    "hasAlternateAllele",
+                    "(Lhtsjdk/variant/variantcontext/Allele;)Z",
+                    &[(&nonref).into()]
+                )?
+                .z()?
+                    && invoke!(env, vc, "isBiallelic", "()Z", &[])?.z()?
+                {
+                    if let Some(done) = self.addHomRefSite(env, vc, &g)? {
+                        self.toOutput.push_back(done);
+                    }
+                    return Ok(());
+                }
+            }
+            self.emitCurrentBlock(env)?;
+            self.nextAvailableStart = invoke!(env, vc, "getEnd", "()I", &[])?.i()?;
+            let contig = invoke!(env, vc, "getContig", "()Ljava/lang/String;", &[])?.l()?;
+            self.contigOfNextAvailableStart = Some(env.new_global_ref(contig)?);
+            self.toOutput.push_back(env.new_global_ref(vc)?);
+            Ok(())
+        })
+    }
+    pub fn hasFinalizedItems(&self) -> bool {
+        !self.toOutput.is_empty()
+    }
+    pub fn consumeFinalizedItems(&mut self) -> VecDeque<GlobalRef> {
+        std::mem::take(&mut self.toOutput)
+    }
+    pub fn signalEndOfInput(&mut self, env: &mut JNIEnv) -> HtsResult<()> {
+        env.with_local_frame(64, |env| self.emitCurrentBlock(env))
+    }
+}
+
+impl crate::push_pull_transformer::PushPullTransformer for GVCFBlockCombiner {
+    fn submit(&mut self, env: &mut JNIEnv, item: &JObject) -> HtsResult<()> {
+        self.submit(env, item)
+    }
+    fn hasFinalizedItems(&self) -> bool {
+        self.hasFinalizedItems()
+    }
+    fn consumeFinalizedItems(&mut self) -> VecDeque<GlobalRef> {
+        self.consumeFinalizedItems()
+    }
+    fn signalEndOfInput(&mut self, env: &mut JNIEnv) -> HtsResult<()> {
+        self.signalEndOfInput(env)
+    }
+}

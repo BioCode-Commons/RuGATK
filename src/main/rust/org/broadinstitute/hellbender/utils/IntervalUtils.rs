@@ -33,9 +33,46 @@ pub fn trimIntervalToContig(
     }
 }
 
+/// The Java argument is a list. Iterate it separately for null checks, contig
+/// validation, and bounds so that a later null takes precedence over mixed contigs.
+pub fn getSpanningInterval<'a>(
+    locations: Option<impl Iterator<Item = Option<&'a dyn Locatable>> + Clone>,
+) -> Result<Option<SimpleInterval>, IntervalError> {
+    let locations = locations.ok_or_else(IntervalError::null)?;
+    if locations.clone().any(|loc| loc.is_none()) {
+        return Err(IntervalError::invalid("locations must not contain a null"));
+    }
+    let sites = locations.flatten();
+    let Some(first) = sites.clone().next() else {
+        return Ok(None);
+    };
+    let contig = first.getContig();
+    let mut distinct = Vec::new();
+    for loc in sites.clone().skip(1) {
+        let name = loc.getContig();
+        if name != contig && !distinct.contains(&name) {
+            distinct.push(name);
+        }
+    }
+    if !distinct.is_empty() {
+        let names = std::iter::once(contig)
+            .chain(distinct)
+            .map(|name| name.unwrap_or("null"))
+            .collect::<Vec<_>>();
+        return Err(IntervalError::invalid(format!(
+            "found different contigs from inputs:[{}]",
+            names.join(", ")
+        )));
+    }
+    let start = sites.clone().map(Locatable::getStart).min().unwrap();
+    let end = sites.map(Locatable::getEnd).max().unwrap();
+    SimpleInterval::new(contig, start, end).map(Some)
+}
+
 #[cfg(feature = "htsjdk-jni")]
 pub(crate) use selection::{
-    equateIntervals, getResolvedIntervals, loadIntervals, parseIntervalArguments,
+    convertGenomeLocsToSimpleIntervals, equateIntervals, getResolvedIntervals, loadIntervals,
+    parseIntervalArguments,
     sortAndMergeIntervals,
 };
 
@@ -56,6 +93,48 @@ mod selection {
 
     const fn site(method: &'static str, line: i32) -> Site {
         Site::new("org.broadinstitute.hellbender.utils.IntervalUtils", method, "IntervalUtils.java", line)
+    }
+
+    /// GenomeLoc stores dictionary indices here. Decode the name once per
+    /// contig run, keeping the order of the original traversal parameters.
+    pub(crate) fn convertGenomeLocsToSimpleIntervals(
+        env: &mut JNIEnv,
+        genomeLocIntervals: &[GenomeLoc],
+        dictionary: &JObject,
+    ) -> Result<Vec<super::SimpleInterval>> {
+        let mut converted = Vec::with_capacity(genomeLocIntervals.len());
+        let mut previous = None;
+        let mut contig = String::new();
+        for loc in genomeLocIntervals {
+            if *loc == GenomeLoc::UNMAPPED {
+                let mut frames = vec![site("convertGenomeLocsToSimpleIntervals", 200)];
+                frames.extend(CallerScope::frames());
+                return Err(Failure(
+                    2,
+                    "Unmapped intervals cannot be converted to SimpleIntervals".into(),
+                )
+                .with_java_trace("org.broadinstitute.hellbender.exceptions.UserException", &frames));
+            }
+            if previous != Some(loc.index) {
+                contig = env.with_local_frame(4, |env| -> Result<String> {
+                    let record = env
+                        .call_method(
+                            dictionary,
+                            "getSequence",
+                            "(I)Lhtsjdk/samtools/SAMSequenceRecord;",
+                            &[loc.index.into()],
+                        )?
+                        .l()?;
+                    text(env, &record, "getSequenceName")
+                })?;
+                previous = Some(loc.index);
+            }
+            converted.push(
+                super::SimpleInterval::new(Some(&contig), loc.start, loc.stop)
+                    .map_err(|e| Failure(3, e.to_string()))?,
+            );
+        }
+        Ok(converted)
     }
 
     fn contig(env: &mut JNIEnv, dict: &JObject, name: &str) -> Result<Option<GenomeLoc>> {
@@ -106,11 +185,36 @@ mod selection {
                 } else {
                     num(bounds).map(|n| (n, n))
                 };
-                match range.and_then(|(start, stop)| {
-                    SimpleInterval::validatePositions(Some(name), start, stop)?;
-                    Ok(GenomeLoc { start, stop, ..loc })
-                }) {
-                    Ok(interval) => found.push(interval),
+                match range {
+                    Ok((start, stop)) => {
+                        if let Err(e) = SimpleInterval::validatePositions(Some(name), start, stop) {
+                            if found.is_empty() {
+                                let callers = CallerScope::frames();
+                                if !callers.iter().any(|site| site.class == "org.broadinstitute.hellbender.engine.LocusWalker") {
+                                    return Err(malformed(e));
+                                }
+                                let parser = |line| Site::new("org.broadinstitute.hellbender.utils.GenomeLocParser", "parseGenomeLoc", "GenomeLocParser.java", line);
+                                let mut frames = vec![parser(329)];
+                                frames.extend(&callers);
+                                let mut cause = Failure(2, format!("Caused by: {e}"));
+                                let mut failure = malformed(e).with_java_trace(
+                                    "org.broadinstitute.hellbender.exceptions.UserException$MalformedGenomeLoc", &frames);
+                                for frame in [
+                                    Site::new("org.broadinstitute.hellbender.utils.Utils", "validateArg", "Utils.java", 804),
+                                    Site::new("org.broadinstitute.hellbender.utils.SimpleInterval", "validatePositions", "SimpleInterval.java", 60),
+                                    site("getResolvedIntervals",1192), parser(309)
+                                ] {
+                                    cause = frame.native(cause);
+                                }
+                                if let Some(trace) = &mut failure.2 {
+                                    trace.push_str(&format!("\n{}\n\t... {} more", cause.1, callers.len()));
+                                }
+                                return Err(failure);
+                            }
+                        } else {
+                            found.push(GenomeLoc { start, stop, ..loc });
+                        }
+                    }
                     Err(error) if found.is_empty() => return Err(malformed(error)),
                     Err(_) => {}
                 }
@@ -668,17 +772,25 @@ pub fn getSpanningIntervals(
     sequenceDictionary: &jni::objects::JObject,
 ) -> crate::reference_types::HtsResult<Vec<SimpleInterval>> {
     use crate::reference_types::Failure;
-    let mut groups = std::collections::HashMap::new();
-    for loc in locations {
-        let bounds = groups
-            .entry(loc.getContig())
-            .or_insert((loc.getStart(), loc.getEnd()));
-        bounds.0 = bounds.0.min(loc.getStart());
-        bounds.1 = bounds.1.max(loc.getEnd());
+    // Traversal intervals normally arrive in dictionary order. Span each run
+    // without copying it, then combine any disjoint runs of the same contig.
+    let mut groups = std::collections::HashMap::<&str, SimpleInterval>::new();
+    for run in locations.chunk_by(|a, b| a.getContig() == b.getContig()) {
+        let contig = run[0].getContig();
+        let sites = run.iter().map(|loc| Some(loc as &dyn Locatable));
+        let mut interval = getSpanningInterval(Some(sites))
+            .map_err(|e| Failure(3, e.to_string()))?
+            .expect("nonempty contig run");
+        if let Some(previous) = groups.get(contig) {
+            interval = previous
+                .spanWith(Some(&interval))
+                .map_err(|e| Failure(3, e.to_string()))?;
+        }
+        groups.insert(contig, interval);
     }
     let mut ordered = Vec::with_capacity(groups.len());
     let sort = groups.len() > 1;
-    for (contig, (start, end)) in groups {
+    for (contig, interval) in groups {
         // The release comparator is not called on a single group.
         let index = if sort {
             let name = env.new_string(contig)?;
@@ -698,10 +810,150 @@ pub fn getSpanningIntervals(
         } else {
             0
         };
-        let interval =
-            SimpleInterval::new(Some(contig), start, end).map_err(|e| Failure(3, e.to_string()))?;
         ordered.push((index, interval));
     }
     ordered.sort_by_key(|(i, loc)| (*i, loc.getStart(), loc.getEnd()));
     Ok(ordered.into_iter().map(|(_, loc)| loc).collect())
+}
+
+#[cfg(feature = "htsjdk-jni")]
+pub(crate) use loci::{compareLocatables, getAllIntervalsForReference};
+
+#[cfg(feature = "htsjdk-jni")]
+mod loci {
+    use super::SimpleInterval;
+    use crate::{
+        instance_method::invoke,
+        java_stack_trace::Site,
+        reference_types::{Failure, HtsResult},
+    };
+    use jni::{
+        objects::{JObject, JString},
+        JNIEnv,
+    };
+    use std::cmp::Ordering;
+
+    fn site(method: &'static str, line: i32) -> Site {
+        Site::new(
+            "org.broadinstitute.hellbender.utils.IntervalUtils",
+            method,
+            "IntervalUtils.java",
+            line,
+        )
+    }
+    fn compareContigs(
+        env: &mut JNIEnv,
+        first: &str,
+        second: &str,
+        dictionary: &JObject,
+    ) -> HtsResult<Ordering> {
+        env.with_local_frame(6, |env| {
+            let mut index = |name: &str| -> HtsResult<i32> {
+                let text = env.new_string(name)?;
+                let result = invoke!(
+                    env,
+                    dictionary,
+                    "getSequenceIndex",
+                    "(Ljava/lang/String;)I",
+                    &[(&text).into()]
+                )?;
+                Ok(result.i()?)
+            };
+            let left = index(first)?;
+            let right = index(second)?;
+            if left == -1 || right == -1 {
+                let message = concat!(
+                    "java.lang.IllegalArgumentException: Can't do comparison because ",
+                    "Locatables' contigs not found in sequence dictionary"
+                );
+                return Err(site("compareContigs", 162).native(Failure(3, message.into())));
+            }
+            Ok(left.cmp(&right))
+        })
+    }
+    pub(crate) fn compareLocatables(
+        env: &mut JNIEnv,
+        first: &SimpleInterval,
+        second: (&str, i32, i32),
+        dictionary: &JObject,
+    ) -> HtsResult<Ordering> {
+        let order = compareContigs(env, first.getContig(), second.0, dictionary)
+            .map_err(|e| site("compareLocatables", 98).native(e))?;
+        Ok(order
+            .then_with(|| first.getStart().cmp(&second.1))
+            .then_with(|| first.getEnd().cmp(&second.2)))
+    }
+    pub(crate) fn getAllIntervalsForReference(
+        env: &mut JNIEnv,
+        dictionary: &JObject,
+    ) -> HtsResult<Vec<SimpleInterval>> {
+        let n = invoke!(env, dictionary, "size", "()I", &[])?.i()?;
+        (0..n)
+            .map(|i| {
+                env.with_local_frame(6, |env| {
+                    let record = invoke!(
+                        env,
+                        dictionary,
+                        "getSequence",
+                        "(I)Lhtsjdk/samtools/SAMSequenceRecord;",
+                        &[i.into()]
+                    )?
+                    .l()?;
+                    let name = JString::from(
+                        invoke!(env, &record, "getSequenceName", "()Ljava/lang/String;", &[])?
+                            .l()?,
+                    );
+                    let name: String = env.get_string(&name)?.into();
+                    let length = invoke!(env, &record, "getSequenceLength", "()I", &[])?.i()?;
+                    SimpleInterval::new(Some(&name), 1, length)
+                        .map_err(|e| Failure(3, e.to_string()))
+                })
+            })
+            .collect()
+    }
+}
+
+#[cfg(feature = "htsjdk-jni")]
+pub(crate) fn intervalIsOnDictionaryContig(
+    env: &mut jni::JNIEnv,
+    dictionary: &jni::objects::JObject,
+    contig: &jni::objects::JString,
+    end: i32,
+) -> crate::reference_types::HtsResult<bool> {
+    use crate::instance_method::invoke;
+    let sequence = invoke!(env, dictionary, "getSequence", "(Ljava/lang/String;)Lhtsjdk/samtools/SAMSequenceRecord;", &[contig.into()])?.l()?;
+    let sequence = env.auto_local(sequence);
+    Ok(!sequence.is_null() && end <= invoke!(env, &*sequence, "getSequenceLength", "()I", &[])?.i()?)
+}
+
+#[cfg(feature = "htsjdk-jni")]
+pub(crate) fn convertSimpleIntervalToQueryInterval<'j>(
+    env: &mut jni::JNIEnv<'j>,
+    dictionary: &jni::objects::JObject,
+    contig: &jni::objects::JString,
+    start: i32,
+    end: i32,
+) -> crate::reference_types::HtsResult<jni::objects::JObject<'j>> {
+    use crate::{instance_method::invoke, reference_types::Failure};
+    let index = invoke!(env, dictionary, "getSequenceIndex", "(Ljava/lang/String;)I", &[contig.into()])?.i()?;
+    if index == -1 {
+        let name: String = env.get_string(contig)?.into();
+        return Err(Failure(2, format!("Contig {name} not present in reads sequence dictionary")));
+    }
+    Ok(env.new_object("htsjdk/samtools/QueryInterval", "(III)V", &[index.into(), start.into(), end.into()])?)
+}
+
+// The sharding iterator validates the size before computing an offset.
+// Coordinates use Java int arithmetic, including overflow at contig ends.
+#[cfg(feature = "htsjdk-jni")]
+pub(crate) fn shardIndex(oneBasedOffset: i32, shardSize: i32) -> i32 {
+    oneBasedOffset.wrapping_sub(1).wrapping_div(shardSize)
+}
+
+pub fn beginOfShard(shardIndex: i32, shardSize: i32) -> i32 {
+    shardIndex.wrapping_mul(shardSize).wrapping_add(1)
+}
+
+pub fn endOfShard(shardIndex: i32, shardSize: i32) -> i32 {
+    beginOfShard(shardIndex.wrapping_add(1), shardSize).wrapping_sub(1)
 }

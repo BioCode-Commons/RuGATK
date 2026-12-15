@@ -1,12 +1,15 @@
 //! Low-rank kernel segmentation and backward changepoint selection.
 #![allow(non_snake_case)]
 use crate::{
-    contamination_math::{self as api, BINDINGS},
+    contamination_math as api,
     logging_utils::log,
     persistence_optimizer::PersistenceOptimizer,
     reference_types::{Failure, HtsResult},
 };
-use jni::{objects::JObjectArray, JNIEnv};
+use jni::{
+    objects::{JDoubleArray, JObject},
+    JNIEnv,
+};
 
 const LOGGER: &str =
     "org.broadinstitute.hellbender.tools.copynumber.utils.segmentation.KernelSegmenter";
@@ -27,6 +30,38 @@ impl Matrix {
     }
 }
 
+fn matrix<'j>(env: &mut JNIEnv<'j>, values: &[f64], width: usize) -> HtsResult<JObject<'j>> {
+    let rows = env.new_object_array((values.len() / width) as i32, "[D", JObject::null())?;
+    for (i, row) in values.chunks_exact(width).enumerate() {
+        let data = env.auto_local(api::doubles(env, row)?);
+        env.set_object_array_element(&rows, i as i32, &data)?;
+    }
+    Ok(env.new_object(
+        "org/apache/commons/math3/linear/Array2DRowRealMatrix",
+        "([[DZ)V",
+        &[(&rows).into(), false.into()],
+    )?)
+}
+
+fn appendRows(env: &mut JNIEnv, matrix: &JObject, values: &mut Vec<f64>) -> HtsResult<()> {
+    let height = env
+        .call_method(matrix, "getRowDimension", "()I", &[])?
+        .i()?;
+    let width = env
+        .call_method(matrix, "getColumnDimension", "()I", &[])?
+        .i()? as usize;
+    for i in 0..height {
+        let row = env
+            .call_method(matrix, "getRow", "(I)[D", &[i.into()])?
+            .l()?;
+        let row = env.auto_local(JDoubleArray::from(row));
+        let offset = values.len();
+        values.resize(offset + width, 0.);
+        env.get_double_array_region(&row, 0, &mut values[offset..])?;
+    }
+    Ok(())
+}
+
 fn calculateReducedObservationMatrix(
     env: &mut JNIEnv,
     data: &[f64],
@@ -43,25 +78,26 @@ fn calculateReducedObservationMatrix(
         "debug",
         &format!("Subsampling {p} points from data to find kernel approximation..."),
     )?;
+    let seed = env.new_object("java/util/Random", "(J)V", &[RANDOM_SEED.into()])?;
+    let rng = env
+        .call_static_method(
+            "org/apache/commons/math3/random/RandomGeneratorFactory",
+            "createRandomGenerator",
+            "(Ljava/util/Random;)Lorg/apache/commons/math3/random/RandomGenerator;",
+            &[(&seed).into()],
+        )?
+        .l()?;
     let sample = if p == data.len() {
         data.to_vec()
     } else {
-        let indices = env
-            .call_static_method(
-                BINDINGS,
-                "randomIndices",
-                "(IIJ)[I",
-                &[
-                    (data.len() as i32).into(),
-                    (p as i32).into(),
-                    RANDOM_SEED.into(),
-                ],
-            )?
-            .l()?;
-        api::read_ints(env, indices)?
-            .into_iter()
-            .map(|i| data[i as usize])
-            .collect()
+        let mut sample = Vec::with_capacity(p);
+        for _ in 0..p {
+            let i = env
+                .call_method(&rng, "nextInt", "(I)I", &[(data.len() as i32).into()])?
+                .i()?;
+            sample.push(data[i as usize]);
+        }
+        sample
     };
     log(
         env,
@@ -83,22 +119,12 @@ fn calculateReducedObservationMatrix(
         "debug",
         &format!("Performing SVD of kernel matrix of subsampled data ({p} x {p})..."),
     )?;
-    let matrix = api::doubles(env, &symmetric)?;
-    let decomposition = JObjectArray::from(
-        env.call_static_method(
-            BINDINGS,
-            "decompose",
-            "([DI)[[D",
-            &[(&matrix).into(), (p as i32).into()],
-        )?
-        .l()?,
-    );
-    let s = env.get_object_array_element(&decomposition, 0)?;
-    let u = env.get_object_array_element(&decomposition, 1)?;
-    let invSqrtSingularValues = api::read_doubles(env, s)?
-        .into_iter()
-        .map(|v| 1.0 / (v.sqrt() + EPSILON))
-        .collect::<Vec<_>>();
+    let subKernelMatrix = matrix(env, &symmetric, p)?;
+    let svd = env.new_object(
+        "org/apache/commons/math3/linear/SingularValueDecomposition",
+        "(Lorg/apache/commons/math3/linear/RealMatrix;)V",
+        &[(&subKernelMatrix).into()],
+    )?;
     log(
         env,
         LOGGER,
@@ -108,29 +134,40 @@ fn calculateReducedObservationMatrix(
             data.len()
         ),
     )?;
-    let mut subKernelU = api::read_doubles(env, u)?;
+    let s = env
+        .call_method(&svd, "getSingularValues", "()[D", &[])?
+        .l()?;
+    let invSqrtSingularValues = api::read_doubles(env, s)?
+        .into_iter()
+        .map(|v| 1.0 / (v.sqrt() + EPSILON))
+        .collect::<Vec<_>>();
+    let u = env
+        .call_method(
+            &svd,
+            "getU",
+            "()Lorg/apache/commons/math3/linear/RealMatrix;",
+            &[],
+        )?
+        .l()?;
+    let mut subKernelU = Vec::with_capacity(p * p);
+    appendRows(env, &u, &mut subKernelU)?;
     for row in subKernelU.chunks_exact_mut(p) {
         for (v, scale) in row.iter_mut().zip(&invSqrtSingularValues) {
             *v *= scale;
         }
     }
-    let subKernelU = api::doubles(env, &subKernelU)?;
+    let subKernelU = matrix(env, &subKernelU, p)?;
     let mut values = Vec::with_capacity(data.len() * p);
     // Each output row has the same reduction order in Commons Math. Bound the Java
     // transport buffers independently of the number of loci on this contig.
     for rows in data.chunks(512) {
         env.with_local_frame(8, |env| -> HtsResult<()> {
             let block = kernel(env, rows, &sample)?;
-            let block = api::doubles(env, &block)?;
-            let product = env
-                .call_static_method(
-                    BINDINGS,
-                    "multiply",
-                    "([D[DI)[D",
-                    &[(&block).into(), (&subKernelU).into(), (p as i32).into()],
-                )?
-                .l()?;
-            values.extend(api::read_doubles(env, product)?);
+            let block = matrix(env, &block, p)?;
+            let product = env.call_method(
+                &block, "multiply", "(Lorg/apache/commons/math3/linear/RealMatrix;)Lorg/apache/commons/math3/linear/RealMatrix;",
+                &[(&subKernelU).into()])?.l()?;
+            appendRows(env, &product, &mut values)?;
             Ok(())
         })?;
     }

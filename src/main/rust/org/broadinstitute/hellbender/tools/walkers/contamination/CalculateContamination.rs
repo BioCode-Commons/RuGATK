@@ -1,11 +1,9 @@
 //! Read pileup summaries, infer genotypes and write contamination and optional segment tables.
 #![allow(non_snake_case)]
 use crate::{
-    contamination_math,
-    contamination_model::ContaminationModel,
+    contamination_math, contamination_model::ContaminationModel,
     contamination_record::ContaminationRecord,
-    minor_allele_fraction_record::MinorAlleleFractionRecord,
-    pileup_summary::PileupSummary,
+    minor_allele_fraction_record::MinorAlleleFractionRecord, pileup_summary::PileupSummary,
     reference_types::HtsResult,
 };
 use jni::{
@@ -51,56 +49,56 @@ fn filterSitesByCoverage(
         })
         .collect())
 }
-fn argument<'j>(env:&mut JNIEnv<'j>, tool:&JObject, name:&str)->HtsResult<JObject<'j>> {
+fn argument<'j>(env: &mut JNIEnv<'j>, tool: &JObject, name: &str) -> HtsResult<JObject<'j>> {
     // getfield in the original class resolves the declaring field even when a subclass shadows it.
-    const OWNER:&str="org/broadinstitute/hellbender/tools/walkers/contamination/CalculateContamination";
-    let field=env.get_field_id(OWNER,name,"Ljava/io/File;")?;
-    Ok(env.get_field_unchecked(tool,field,jni::signature::ReturnType::Object)?.l()?)
+    const OWNER: &str =
+        "org/broadinstitute/hellbender/tools/walkers/contamination/CalculateContamination";
+    let field = env.get_field_id(OWNER, name, "Ljava/io/File;")?;
+    Ok(env
+        .get_field_unchecked(tool, field, jni::signature::ReturnType::Object)?
+        .l()?)
+}
+
+pub(crate) fn calculate<'j>(
+    env: &mut JNIEnv<'j>,
+    mut argument: impl FnMut(&mut JNIEnv<'j>, &'static str) -> HtsResult<JObject<'j>>,
+    line: &mut i32,
+) -> HtsResult<()> {
+    let input = argument(env, "inputPileupSummariesTable")?;
+    let (sample, allSites) = PileupSummary::readFromFileObject(env, &input)?;
+    *line = 118;
+    let sites = Rc::new(filterSitesByCoverage(env, allSites)?);
+    let matched = argument(env, "matchedPileupSummariesTable")?;
+    let genotypingSites = if matched.is_null() {
+        sites.clone()
+    } else {
+        *line = 122;
+        let (_, normal) = PileupSummary::readFromFileObject(env, &matched)?;
+        Rc::new(filterSitesByCoverage(env, normal)?)
+    };
+    *line = 124;
+    let model = ContaminationModel::new(env, genotypingSites)?;
+    let outputSegments = argument(env, "outputTumorSegmentation")?;
+    if !outputSegments.is_null() {
+        *line = 127;
+        let records = if matched.is_null() {
+            model.segmentationRecords()?
+        } else {
+            ContaminationModel::new(env, sites.clone())?.segmentationRecords()?
+        };
+        *line = 128;
+        MinorAlleleFractionRecord::writeToFile(env, sample.as_deref(), &records, &outputSegments)?;
+    }
+    *line = 131;
+    let (c, error) = model.calculateContaminationFromHoms(env, &sites)?;
+    let output = argument(env, "outputTable")?;
+    *line = 132;
+    ContaminationRecord::writeToFile(env, &[ContaminationRecord::new(sample, c, error)], &output)
 }
 
 pub fn doWork<'j>(env: &mut JNIEnv<'j>, tool: &JObject) -> Result<JObject<'j>> {
     let mut line = 116;
-    let result = (|| -> HtsResult<()> {
-        let input = argument(env,tool,"inputPileupSummariesTable")?;
-        let (sample, allSites) = PileupSummary::readFromFileObject(env, &input)?;
-        line = 118;
-        let sites = Rc::new(filterSitesByCoverage(env, allSites)?);
-        let matched = argument(env,tool,"matchedPileupSummariesTable")?;
-        let genotypingSites = if matched.is_null() {
-            sites.clone()
-        } else {
-            line = 122;
-            let (_, normal) = PileupSummary::readFromFileObject(env, &matched)?;
-            Rc::new(filterSitesByCoverage(env, normal)?)
-        };
-        line = 124;
-        let model = ContaminationModel::new(env, genotypingSites)?;
-        let outputSegments = argument(env,tool,"outputTumorSegmentation")?;
-        if !outputSegments.is_null() {
-            line = 127;
-            let records = if matched.is_null() {
-                model.segmentationRecords()?
-            } else {
-                ContaminationModel::new(env, sites.clone())?.segmentationRecords()?
-            };
-            line = 128;
-            MinorAlleleFractionRecord::writeToFile(
-                env,
-                sample.as_deref(),
-                &records,
-                &outputSegments,
-            )?;
-        }
-        line = 131;
-        let (c, error) = model.calculateContaminationFromHoms(env, &sites)?;
-        let output = argument(env,tool,"outputTable")?;
-        line = 132;
-        ContaminationRecord::writeToFile(
-            env,
-            &[ContaminationRecord::new(sample, c, error)],
-            &output,
-        )
-    })();
+    let result = calculate(env, |env, name| argument(env, tool, name), &mut line);
     if let Err(failure) = result {
         if !env.exception_check()? {
             let trace = failure.2.as_deref().unwrap_or(&failure.1);

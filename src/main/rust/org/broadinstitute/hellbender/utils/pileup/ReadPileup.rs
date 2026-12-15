@@ -30,3 +30,32 @@ impl<'a, R: PileupReadBases + ?Sized> ReadPileup<'a, R> {
         Ok(counts)
     }
 }
+impl<'a, R: PileupReadBases + ?Sized> ReadPileup<'a, R> {
+    pub fn elements(&self) -> &'a [PileupElement<'a, R>] {
+        self.elements
+    }
+    pub fn makeFilteredPileup(
+        &self,
+        mut filter: impl FnMut(&PileupElement<R>) -> Result<bool, CigarIndexError>,
+    ) -> Result<Vec<PileupElement<'a, R>>, CigarIndexError> {
+        let mut result = Vec::new();
+        for pe in self.elements {
+            if filter(pe)? {
+                result.push(*pe);
+            }
+        }
+        Ok(result)
+    }
+    pub fn getNumberOfElements(
+        &self,
+        mut filter: impl FnMut(&PileupElement<R>) -> Result<bool, CigarIndexError>,
+    ) -> Result<i32, CigarIndexError> {
+        let mut total = 0i32;
+        for pe in self.elements {
+            if filter(pe)? {
+                total = total.wrapping_add(1);
+            }
+        }
+        Ok(total)
+    }
+}

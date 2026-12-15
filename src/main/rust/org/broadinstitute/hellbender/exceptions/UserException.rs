@@ -4,6 +4,8 @@ use crate::reference_types::{DetailedFailure, Failure, HtsResult};
 use jni::{objects::JObject, JNIEnv};
 
 pub(crate) const CLASS: &str = "org.broadinstitute.hellbender.exceptions.UserException";
+pub(crate) const COULD_NOT_CREATE_OUTPUT_FILE: &str =
+    "org.broadinstitute.hellbender.exceptions.UserException$CouldNotCreateOutputFile";
 pub(crate) const BAD_INPUT: &str =
     "org.broadinstitute.hellbender.exceptions.UserException$BadInput";
 

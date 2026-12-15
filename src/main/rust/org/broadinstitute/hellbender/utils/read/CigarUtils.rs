@@ -53,15 +53,14 @@ use jni::objects::JObject;
 #[cfg(feature = "htsjdk-jni")]
 pub(crate) fn isGood(read: &mut ReadData) -> HtsResult<bool> {
     let cigar = read.getCigar()?;
-    let errors = read
-        .env
-        .call_method(
-            &cigar,
-            "isValid",
-            "(Ljava/lang/String;J)Ljava/util/List;",
-            &[(&JObject::null()).into(), (-1_i64).into()],
-        )?
-        .l()?;
+    let errors = crate::instance_method::invoke!(
+        read.env,
+        &cigar,
+        "isValid",
+        "(Ljava/lang/String;J)Ljava/util/List;",
+        &[(&JObject::null()).into(), (-1_i64).into()],
+    )?
+    .l()?;
     if !errors.is_null() {
         return Ok(false);
     }

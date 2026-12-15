@@ -94,12 +94,10 @@ mod native {
         }
     }
     impl VariantWalker for NuMTFilterTool<'_> {
-        fn useFeatureCodec(&self) -> bool {
-            true
-        }
         fn genomicsDBOptions(&self) -> Option<crate::feature_data_source::GenomicsDBOptions<'_>> {
             Some(crate::feature_data_source::GenomicsDBOptions {
                 reference: self.reference,
+                ..Default::default()
             })
         }
         fn readDictionary(&self) -> Option<(GlobalRef, bool)> {

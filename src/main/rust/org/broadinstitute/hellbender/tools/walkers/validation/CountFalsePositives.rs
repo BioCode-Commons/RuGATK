@@ -52,6 +52,7 @@ mod native {
     ];
 
     struct CountFalsePositives<'a> {
+        reference: Option<&'a str>,
         driving_variant_file: &'a str,
         id: String,
         snp_false_positive_count: i64,
@@ -59,8 +60,17 @@ mod native {
     }
 
     impl VariantWalker for CountFalsePositives<'_> {
+        fn genomicsDBOptions(&self) -> Option<feature_data_source::GenomicsDBOptions<'_>> {
+            Some(feature_data_source::GenomicsDBOptions {
+                reference: self.reference,
+                ..Default::default()
+            })
+        }
+
         fn onTraversalStart(&mut self, env: &mut JNIEnv, _header: &JObject) -> HtsResult<()> {
-            let path = hts_path(env, self.driving_variant_file)?;
+            // getBaseName uses the URI itself and does not require a local file system.
+            let raw = env.new_string(self.driving_variant_file)?;
+            let path = env.new_object("htsjdk/io/HtsPath", "(Ljava/lang/String;)V", &[(&raw).into()])?;
             let base = env
                 .call_method(path, "getBaseName", "()Ljava/util/Optional;", &[])?
                 .l()?;
@@ -170,10 +180,17 @@ mod native {
         else {
             return Ok(());
         };
+        crate::command_line_program::warnOnToolStatus(
+            env,
+            "org.broadinstitute.hellbender.tools.walkers.validation.CountFalsePositives",
+            "CountFalsePositives",
+            crate::command_line_program::ToolStatus::Beta,
+        )?;
         let run = |env: &mut JNIEnv, dict: &JObject| {
             let input = options.input()?;
             let mut tool = CountFalsePositives {
-                driving_variant_file: input,
+                reference: options.reference.as_deref(),
+                driving_variant_file: input.getFeaturePath(),
                 id: String::new(),
                 snp_false_positive_count: 0,
                 indel_false_positive_count: 0,

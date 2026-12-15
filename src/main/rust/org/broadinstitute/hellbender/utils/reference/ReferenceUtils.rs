@@ -4,9 +4,7 @@ use crate::reference_types::{dictionary, hts_path, pending, text, Failure, HtsRe
 use jni::{objects::JObject, JNIEnv};
 pub(crate) fn loadFastaDictionary<'j>(env: &mut JNIEnv<'j>, raw: &str) -> HtsResult<JObject<'j>> {
     let path = hts_path(env, raw)?;
-    let input = env
-        .call_method(&path, "getInputStream", "()Ljava/io/InputStream;", &[])?
-        .l()?;
+    let input = dictionaryStream(env, &path)?;
     decodeDictionary(env, raw, input)
 }
 pub(crate) fn loadFastaDictionaryFile<'j>(
@@ -16,8 +14,18 @@ pub(crate) fn loadFastaDictionaryFile<'j>(
     use crate::java_stack_trace::{AtJavaSite, Site};
     const OWNER: &str = "org.broadinstitute.hellbender.utils.reference.ReferenceUtils";
     let path = crate::gatk_path::parse(env, "sequence-dictionary", raw, None)?;
+    let input = dictionaryStream(env, &path)
+        .at(
+            env,
+            Site::new(OWNER, "loadFastaDictionary", "ReferenceUtils.java", 78),
+        )?;
+    decodeDictionary(env, raw, input)
+}
+fn dictionaryStream<'j>(env: &mut JNIEnv<'j>, path: &JObject) -> HtsResult<JObject<'j>> {
+    use crate::java_stack_trace::{AtJavaSite, Site};
+    const OWNER: &str = "org.broadinstitute.hellbender.utils.reference.ReferenceUtils";
     let input = env
-        .call_method(&path, "getInputStream", "()Ljava/io/InputStream;", &[])
+        .call_method(path, "getInputStream", "()Ljava/io/InputStream;", &[])
         .map_err(|e| {
             Site::new(
                 "org.broadinstitute.hellbender.engine.GATKPath",
@@ -30,13 +38,9 @@ pub(crate) fn loadFastaDictionaryFile<'j>(
         .at(
             env,
             Site::new(OWNER, "loadFastaDictionary", "ReferenceUtils.java", 57),
-        )
-        .at(
-            env,
-            Site::new(OWNER, "loadFastaDictionary", "ReferenceUtils.java", 78),
         )?
         .l()?;
-    decodeDictionary(env, raw, input)
+    Ok(input)
 }
 fn decodeDictionary<'j>(
     env: &mut JNIEnv<'j>,

@@ -43,11 +43,16 @@ mod native {
         vcf_utils::getSortedSampleSet,
     };
     use jni::{
-        objects::{GlobalRef, JIntArray, JMethodID, JObject, JString, JValue},
+        objects::{
+            GlobalRef, JIntArray, JLongArray, JMethodID, JObject, JObjectArray, JString, JValue,
+        },
         signature::{Primitive, ReturnType},
         JNIEnv,
     };
     use std::{collections::BTreeSet, process::ExitCode};
+    const OWNER: &str = "org.broadinstitute.hellbender.tools.walkers.variantutils.VariantsToTable";
+    const SPLIT_MULTI_ALLELIC_LONG_NAME: &str = "split-multi-allelic";
+    const SPLIT_MULTI_ALLELIC_SHORT_NAME: &str = "SMA";
     const LIST: &str = "()Ljava/util/List;";
     const ALLELE: &str = "()Lhtsjdk/variant/variantcontext/Allele;";
 
@@ -85,8 +90,10 @@ mod native {
     // Compose the released HTSJDK presence check and getter with public JDK method handles.
     // Function.apply / ToLongFunction.applyAsLong provide ordinary JNI-callable entry points.
     struct GuardedFields {
-        adapters: Vec<GlobalRef>,
+        adapters: [Option<GlobalRef>; 5],
+        gt_row: Option<GenotypeRow>,
         apply: JMethodID,
+        batch: Option<SampleBatch>,
         as_long: JMethodID,
     }
     const MH: &str = "Ljava/lang/invoke/MethodHandle;";
@@ -142,8 +149,310 @@ mod native {
             )?
             .l()?)
     }
+    // A plain GT table uses the same sorted keys and HTSJDK getters as the
+    // scalar path. Keep one row of strings on the Java side until println.
+    struct GenotypeRow {
+        fill: GlobalRef,
+        values: GlobalRef,
+        delimiter: GlobalRef,
+    }
+
+    impl GenotypeRow {
+        fn new(
+            env: &mut JNIEnv,
+            samples: &[Name],
+            getter: &JObject,
+            missing: &JObject,
+            loader: &JObject,
+            lookup: &JObject,
+        ) -> HtsResult<Self> {
+            let handles = "java/lang/invoke/MethodHandles";
+            let size = samples.len() as i32;
+            let keys = env.new_object_array(size, "java/lang/String", JObject::null())?;
+            for (i, sample) in samples.iter().enumerate() {
+                env.set_object_array_element(&keys, i as i32, sample.key.as_obj())?;
+            }
+            let values = env.new_object_array(size, "java/lang/String", JObject::null())?;
+            let class = env.get_object_class(&keys)?;
+            let mut element = |method: &str, array: &JObject| -> HtsResult<_> {
+                let handle = env
+                    .call_static_method(
+                        handles,
+                        method,
+                        format!("(Ljava/lang/Class;){MH}"),
+                        &[(&class).into()],
+                    )?
+                    .l()?;
+                Ok(env
+                    .call_method(
+                        handle,
+                        "bindTo",
+                        format!("(Ljava/lang/Object;){MH}"),
+                        &[array.into()],
+                    )?
+                    .l()?)
+            };
+            let key = element("arrayElementGetter", &keys)?;
+            let store = element("arrayElementSetter", &values)?;
+            let vc = env.find_class("htsjdk/variant/variantcontext/VariantContext")?;
+            let find = virtual_handle(
+                env,
+                &vc,
+                lookup,
+                loader,
+                "getGenotype",
+                "(Ljava/lang/String;)Lhtsjdk/variant/variantcontext/Genotype;",
+            )?;
+            // getGenotype may return null. Do not call hasAnyAttribute in that case.
+            let objects = env.find_class("java/util/Objects")?;
+            let non_null = env.new_string("nonNull")?;
+            let signature = descriptor(env, "(Ljava/lang/Object;)Z", loader)?;
+            let present = env
+                .call_method(
+                    lookup,
+                    "findStatic",
+                    format!("(Ljava/lang/Class;Ljava/lang/String;{MT}){MH}"),
+                    &[(&objects).into(), (&non_null).into(), (&signature).into()],
+                )?
+                .l()?;
+            let predicate = descriptor(env, "(Lhtsjdk/variant/variantcontext/Genotype;)Z", loader)?;
+            let present = env
+                .call_method(
+                    present,
+                    "asType",
+                    format!("({MT}){MH}"),
+                    &[(&predicate).into()],
+                )?
+                .l()?;
+            let render = env
+                .call_static_method(
+                    handles,
+                    "guardWithTest",
+                    format!("({MH}{MH}{MH}){MH}"),
+                    &[(&present).into(), getter.into(), missing.into()],
+                )?
+                .l()?;
+            let read = env
+                .call_static_method(
+                    handles,
+                    "filterReturnValue",
+                    format!("({MH}{MH}){MH}"),
+                    &[(&find).into(), (&render).into()],
+                )?
+                .l()?;
+            // Compose values[i] = render(vc.getGenotype(keys[i])). The index
+            // feeds both arrays. countedLoop visits keys once in ascending order.
+            let mut collect = |target: &JObject, value: &JObject| -> HtsResult<_> {
+                Ok(env
+                    .call_static_method(
+                        handles,
+                        "collectArguments",
+                        format!("({MH}I{MH}){MH}"),
+                        &[target.into(), 1.into(), value.into()],
+                    )?
+                    .l()?)
+            };
+            let read_at = collect(&read, &key)?;
+            let write_at = collect(&store, &read_at)?;
+            let order = env.new_int_array(3)?;
+            env.set_int_array_region(&order, 0, &[0, 1, 0])?;
+            let ty = descriptor(
+                env,
+                "(ILhtsjdk/variant/variantcontext/VariantContext;)V",
+                loader,
+            )?;
+            let body = env
+                .call_static_method(
+                    handles,
+                    "permuteArguments",
+                    format!("({MH}{MT}[I){MH}"),
+                    &[(&write_at).into(), (&ty).into(), (&order).into()],
+                )?
+                .l()?;
+            let int = env
+                .get_static_field("java/lang/Integer", "TYPE", "Ljava/lang/Class;")?
+                .l()?;
+            let count = env
+                .call_static_method(
+                    "java/lang/Integer",
+                    "valueOf",
+                    "(I)Ljava/lang/Integer;",
+                    &[size.into()],
+                )?
+                .l()?;
+            let limit = env
+                .call_static_method(
+                    handles,
+                    "constant",
+                    format!("(Ljava/lang/Class;Ljava/lang/Object;){MH}"),
+                    &[(&int).into(), (&count).into()],
+                )?
+                .l()?;
+            let fill = env
+                .call_static_method(
+                    handles,
+                    "countedLoop",
+                    format!("({MH}{MH}{MH}){MH}"),
+                    &[(&limit).into(), (&JObject::null()).into(), (&body).into()],
+                )?
+                .l()?;
+            let consumer = env.find_class("java/util/function/Consumer")?;
+            let fill = env
+                .call_static_method(
+                    "java/lang/invoke/MethodHandleProxies",
+                    "asInterfaceInstance",
+                    format!("(Ljava/lang/Class;{MH})Ljava/lang/Object;"),
+                    &[(&consumer).into(), (&fill).into()],
+                )?
+                .l()?;
+            let delimiter = env.new_string("\t")?;
+            Ok(Self {
+                fill: env.new_global_ref(fill)?,
+                values: env.new_global_ref(values)?,
+                delimiter: env.new_global_ref(delimiter)?,
+            })
+        }
+
+        fn render<'a>(
+            &self,
+            env: &mut JNIEnv<'a>,
+            vc: &JObject,
+            mut prefix: String,
+            first: bool,
+        ) -> HtsResult<JObject<'a>> {
+            env.call_method(&self.fill, "accept", "(Ljava/lang/Object;)V", &[vc.into()])?;
+            let gt = env
+                .call_static_method(
+                    "java/lang/String",
+                    "join",
+                    "(Ljava/lang/CharSequence;[Ljava/lang/CharSequence;)Ljava/lang/String;",
+                    &[self.delimiter.as_obj().into(), self.values.as_obj().into()],
+                )?
+                .l()?;
+            if first {
+                return Ok(gt);
+            }
+            prefix.push('\t');
+            let prefix = env.new_string(prefix)?;
+            Ok(env
+                .call_method(
+                    prefix,
+                    "concat",
+                    "(Ljava/lang/String;)Ljava/lang/String;",
+                    &[(&gt).into()],
+                )?
+                .l()?)
+        }
+    }
+    struct SampleBatch {
+        accept: JMethodID,
+        consumer: GlobalRef,
+        objects: GlobalRef,
+        numbers: GlobalRef,
+        numeric: bool,
+    }
+    // A worker handles one genotype at a time. Overwrite every requested slot before
+    // reading it, so a missing value cannot reuse a previous sample's data.
+    fn collect_sample_fields(
+        env: &mut JNIEnv,
+        fields: &[PrimaryField],
+        getters: &[Option<GlobalRef>],
+    ) -> HtsResult<SampleBatch> {
+        let objects =
+            env.new_object_array(fields.len() as i32, "java/lang/Object", JObject::null())?;
+        let numbers = env.new_long_array(fields.len() as i32)?;
+        let handles = "java/lang/invoke/MethodHandles";
+        let mut chain: Option<GlobalRef> = None;
+        let mut numeric = false;
+        // foldArguments runs the combiner first. Prepend each getter in reverse order.
+        for (index, field) in fields.iter().enumerate().rev() {
+            let scalar = matches!(field, PrimaryField::Depth | PrimaryField::Quality);
+            numeric |= scalar;
+            let next = env.with_local_frame(16, |env| -> HtsResult<GlobalRef> {
+                let buffer: &JObject = if scalar { &numbers } else { &objects };
+                let class = env.get_object_class(buffer)?;
+                let setter = env
+                    .call_static_method(
+                        handles,
+                        "arrayElementSetter",
+                        format!("(Ljava/lang/Class;){MH}"),
+                        &[(&class).into()],
+                    )?
+                    .l()?;
+                let slot = env
+                    .call_static_method(
+                        "java/lang/Integer",
+                        "valueOf",
+                        "(I)Ljava/lang/Integer;",
+                        &[(index as i32).into()],
+                    )?
+                    .l()?;
+                let setter = bind_arg(env, &setter, &slot)?;
+                let setter = env
+                    .call_method(
+                        setter,
+                        "bindTo",
+                        format!("(Ljava/lang/Object;){MH}"),
+                        &[buffer.into()],
+                    )?
+                    .l()?;
+                let step = env
+                    .call_static_method(
+                        handles,
+                        "filterReturnValue",
+                        format!("({MH}{MH}){MH}"),
+                        &[
+                            getters[*field as usize]
+                                .as_ref()
+                                .expect("requested getter")
+                                .as_obj()
+                                .into(),
+                            (&setter).into(),
+                        ],
+                    )?
+                    .l()?;
+                let combined = if let Some(tail) = &chain {
+                    env.call_static_method(
+                        handles,
+                        "foldArguments",
+                        format!("({MH}{MH}){MH}"),
+                        &[tail.as_obj().into(), (&step).into()],
+                    )?
+                    .l()?
+                } else {
+                    step
+                };
+                Ok(env.new_global_ref(combined)?)
+            })?;
+            chain = Some(next);
+        }
+        let consumer = env.find_class("java/util/function/Consumer")?;
+        let proxy = env
+            .call_static_method(
+                "java/lang/invoke/MethodHandleProxies",
+                "asInterfaceInstance",
+                format!("(Ljava/lang/Class;{MH})Ljava/lang/Object;"),
+                &[
+                    (&consumer).into(),
+                    chain.as_ref().expect("nonempty projection").as_obj().into(),
+                ],
+            )?
+            .l()?;
+        Ok(SampleBatch {
+            accept: env.get_method_id(&consumer, "accept", "(Ljava/lang/Object;)V")?,
+            consumer: env.new_global_ref(proxy)?,
+            objects: env.new_global_ref(objects)?,
+            numbers: env.new_global_ref(numbers)?,
+            numeric,
+        })
+    }
     impl GuardedFields {
-        fn new(env: &mut JNIEnv) -> HtsResult<Self> {
+        fn new(
+            env: &mut JNIEnv,
+            fields: &[PrimaryField],
+            requested: &[Name],
+            samples: &[Name],
+        ) -> HtsResult<Self> {
             let class = env.find_class("htsjdk/variant/variantcontext/Genotype")?;
             let loader = env
                 .call_method(&class, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
@@ -164,15 +473,24 @@ mod native {
                 "hasAnyAttribute",
                 "(Ljava/lang/String;)Z",
             )?;
-            let mut adapters = Vec::new();
-            for (name, method, sig) in [
+            let mut adapters = [const { None }; 5];
+            let mut gt_row = None;
+            let only_gt = matches!(fields, [PrimaryField::Genotype]);
+            let mut getters = [const { None }; 5];
+            for (slot, (name, method, sig)) in [
                 ("GT", "getGenotypeString", "(Z)Ljava/lang/String;"),
                 ("DP", "getDP", "()I"),
                 ("GQ", "getGQ", "()I"),
                 ("AD", "getAD", "()[I"),
                 ("PL", "getPL", "()[I"),
-            ] {
-                let proxy = env.with_local_frame(48, |env| -> HtsResult<GlobalRef> {
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if !requested.iter().any(|n| n.name == name) {
+                    continue;
+                }
+                env.with_local_frame(96, |env| -> HtsResult<()> {
                     let key = env.new_string(name)?;
                     let predicate = bind_arg(env, &check, &key)?;
                     let mut read = virtual_handle(env, &class, &lookup, &loader, method, sig)?;
@@ -211,6 +529,8 @@ mod native {
                             &[i64::MIN.into()],
                         )?
                         .l()?
+                    } else if only_gt {
+                        env.new_string("NA")?.into()
                     } else {
                         JObject::null()
                     };
@@ -239,6 +559,32 @@ mod native {
                             &[(&predicate).into(), (&read).into(), (&fallback).into()],
                         )?
                         .l()?;
+                    if only_gt {
+                        gt_row = Some(GenotypeRow::new(
+                            env, samples, &guard, &fallback, &loader, &lookup,
+                        )?);
+                        return Ok(());
+                    }
+                    if !fields.is_empty() {
+                        let ty = descriptor(
+                            env,
+                            "(Lhtsjdk/variant/variantcontext/Genotype;)Ljava/lang/Object;",
+                            &loader,
+                        )?;
+                        let getter = if numeric {
+                            env.new_local_ref(&guard)?
+                        } else {
+                            env.call_method(
+                                &guard,
+                                "asType",
+                                format!("({MT}){MH}"),
+                                &[(&ty).into()],
+                            )?
+                            .l()?
+                        };
+                        getters[slot] = Some(env.new_global_ref(getter)?);
+                        return Ok(());
+                    }
                     let interface = env.find_class(if numeric {
                         "java/util/function/ToLongFunction"
                     } else {
@@ -252,11 +598,18 @@ mod native {
                             &[(&interface).into(), (&guard).into()],
                         )?
                         .l()?;
-                    Ok(env.new_global_ref(adapter)?)
+                    adapters[slot] = Some(env.new_global_ref(adapter)?);
+                    Ok(())
                 })?;
-                adapters.push(proxy);
             }
+            let batch = if fields.is_empty() || only_gt {
+                None
+            } else {
+                Some(collect_sample_fields(env, fields, &getters)?)
+            };
             Ok(Self {
+                batch,
+                gt_row,
                 adapters,
                 apply: env.get_method_id(
                     "java/util/function/Function",
@@ -280,7 +633,12 @@ mod native {
     }
 
     impl GenotypeMethods {
-        fn new(env: &mut JNIEnv) -> HtsResult<Self> {
+        fn new(
+            env: &mut JNIEnv,
+            fields: &[PrimaryField],
+            requested: &[Name],
+            samples: &[Name],
+        ) -> HtsResult<Self> {
             let variant = env.find_class("htsjdk/variant/variantcontext/VariantContext")?;
             let genotype = env.find_class("htsjdk/variant/variantcontext/Genotype")?;
             Ok(Self {
@@ -291,7 +649,7 @@ mod native {
                     "getGenotype",
                     "(Ljava/lang/String;)Lhtsjdk/variant/variantcontext/Genotype;",
                 )?,
-                guarded: GuardedFields::new(env)?,
+                guarded: GuardedFields::new(env, fields, requested, samples)?,
             })
         }
 
@@ -320,25 +678,38 @@ mod native {
             env: &mut JNIEnv,
             gt: &JObject,
             field: PrimaryField,
-            _name: &Name,
+            batch: (Option<&[i64]>, usize),
             rows: &mut Rows,
             integers: &mut Vec<i32>,
         ) -> HtsResult<bool> {
             // SAFETY: gt is a non-null Genotype returned by VariantContext.getGenotype.
             // The field selects the ID resolved above with the corresponding JNI return and argument types.
             unsafe {
-                let adapter = self.guarded.adapters[field as usize].as_obj();
+                let adapter = || {
+                    self.guarded.adapters[field as usize]
+                        .as_ref()
+                        .expect("scalar adapter")
+                        .as_obj()
+                };
                 let args = [JValue::Object(gt).as_jni()];
-                match field {
-                    PrimaryField::Genotype => {
-                        let string = env
+                let mut object = || -> HtsResult<_> {
+                    if let (Some(values), (Some(_), index)) = (&self.guarded.batch, batch) {
+                        let array: &JObjectArray = values.objects.as_obj().into();
+                        Ok(env.get_object_array_element(array, index as i32)?)
+                    } else {
+                        Ok(env
                             .call_method_unchecked(
-                                adapter,
+                                adapter(),
                                 self.guarded.apply,
                                 ReturnType::Object,
                                 &args,
                             )?
-                            .l()?;
+                            .l()?)
+                    }
+                };
+                match field {
+                    PrimaryField::Genotype => {
+                        let string = object()?;
                         if string.is_null() {
                             return Ok(false);
                         }
@@ -354,14 +725,17 @@ mod native {
                         }
                     }
                     PrimaryField::Depth | PrimaryField::Quality => {
-                        let value = env
-                            .call_method_unchecked(
-                                adapter,
+                        let value = if let (Some(numbers), index) = batch {
+                            numbers[index]
+                        } else {
+                            env.call_method_unchecked(
+                                adapter(),
                                 self.guarded.as_long,
                                 ReturnType::Primitive(Primitive::Long),
                                 &args,
                             )?
-                            .j()?;
+                            .j()?
+                        };
                         if value == i64::MIN {
                             return Ok(false);
                         }
@@ -371,14 +745,7 @@ mod native {
                         }
                     }
                     PrimaryField::AlleleDepths | PrimaryField::Likelihoods => {
-                        let array = env
-                            .call_method_unchecked(
-                                adapter,
-                                self.guarded.apply,
-                                ReturnType::Object,
-                                &args,
-                            )?
-                            .l()?;
+                        let array = object()?;
                         if array.is_null() {
                             return Ok(false);
                         }
@@ -417,7 +784,8 @@ mod native {
     }
 
     #[derive(Default)]
-    struct VariantsToTable {
+    struct VariantsToTable<'a> {
+        reference: Option<&'a str>,
         fieldsToTake: Vec<Name>,
         asFieldsToTake: Vec<Name>,
         genotypeFieldsToTake: Vec<Name>,
@@ -608,7 +976,7 @@ mod native {
         env.get_int_array_region(&arr, 0, &mut vals)?;
         Ok(vals)
     }
-    impl VariantsToTable {
+    impl VariantsToTable<'_> {
         fn handleMissingData(
             &self,
             env: &mut JNIEnv,
@@ -749,18 +1117,45 @@ mod native {
             let Some(methods) = &self.genotype_methods else {
                 return Ok(());
             };
+            if methods.guarded.gt_row.is_some() {
+                return Ok(());
+            }
             let mut integers = Vec::new();
+            let batch = methods.guarded.batch.as_ref().filter(|_| rows.len() == 1);
+            let mut numbers = vec![0i64; batch.map_or(0, |_| self.genotypeFieldsToTake.len())];
             for sample in &self.samples {
                 env.with_local_frame(24, |env| -> HtsResult<()> {
                     let gt = methods.genotype(env, vc, sample)?;
+                    if let Some(getter) = batch.filter(|_| !gt.is_null()) {
+                        // SAFETY: the bound Consumer accepts one non-null Genotype and returns void.
+                        unsafe {
+                            env.call_method_unchecked(
+                                &getter.consumer,
+                                getter.accept,
+                                ReturnType::Primitive(Primitive::Void),
+                                &[JValue::Object(&gt).as_jni()],
+                            )?
+                        };
+                        if getter.numeric {
+                            let scalars: &JLongArray = getter.numbers.as_obj().into();
+                            env.get_long_array_region(scalars, 0, &mut numbers)?;
+                        }
+                    }
                     for (fields, allele_specific) in [
                         (&self.genotypeFieldsToTake, false),
                         (&self.asGenotypeFieldsToTake, true),
                     ] {
-                        for gf in fields {
+                        for (index, gf) in fields.iter().enumerate() {
                             if let (false, Some(field)) = (allele_specific, gf.primary) {
                                 if gt.is_null()
-                                    || !methods.primary(env, &gt, field, gf, rows, &mut integers)?
+                                    || !methods.primary(
+                                        env,
+                                        &gt,
+                                        field,
+                                        (batch.map(|_| numbers.as_slice()), index),
+                                        rows,
+                                        &mut integers,
+                                    )?
                                 {
                                     self.handleMissingData(env, &gf.name, vc, rows)?;
                                 }
@@ -1070,7 +1465,14 @@ mod native {
             Ok(rows)
         }
     }
-    impl VariantWalker for VariantsToTable {
+    impl VariantWalker for VariantsToTable<'_> {
+        fn genomicsDBOptions(&self) -> Option<feature_data_source::GenomicsDBOptions<'_>> {
+            Some(feature_data_source::GenomicsDBOptions {
+                reference: self.reference,
+                ..Default::default()
+            })
+        }
+
         fn onTraversalStart(&mut self, env: &mut JNIEnv, header: &JObject) -> HtsResult<()> {
             self.inputHeader = Some(env.new_global_ref(header)?);
             self.outputStream = Some(self.createPrintStream(env)?);
@@ -1079,6 +1481,12 @@ mod native {
                 && self.genotypeFieldsToTake.is_empty()
                 && self.asGenotypeFieldsToTake.is_empty()
             {
+                crate::logging_utils::log(
+                    env,
+                    OWNER,
+                    "warn",
+                    "No fields were specified. All fields declared in the VCF header will be included in the output table.",
+                )?;
                 let info = object(
                     env,
                     header,
@@ -1107,7 +1515,6 @@ mod native {
                 }
             }
             if !self.genotypeFieldsToTake.is_empty() || !self.asGenotypeFieldsToTake.is_empty() {
-                self.genotype_methods = Some(GenotypeMethods::new(env)?);
                 let track = env.new_string(&self.drivingVariantName)?;
                 let headers = env
                     .call_static_method(
@@ -1122,9 +1529,44 @@ mod native {
                 for sample in strings(env, &samples, "toString")? {
                     self.samples.push(Name::new(env, sample)?);
                 }
+                let grouped = if !self.errorIfMissingData
+                    && !self.moltenizeOutput
+                    && self.asGenotypeFieldsToTake.is_empty()
+                    && !self.splitMultiAllelic
+                    && self.asFieldsToTake.is_empty()
+                    && (1..=64).contains(&self.genotypeFieldsToTake.len())
+                    && self.samples.len() >= 2
+                {
+                    self.genotypeFieldsToTake
+                        .iter()
+                        .map(|field| field.primary)
+                        .collect::<Option<Vec<_>>>()
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                if !self.samples.is_empty() {
+                    let grouped = match grouped.as_slice() {
+                        [PrimaryField::Genotype] => &grouped[..],
+                        [_] => &[],
+                        fields => fields,
+                    };
+                    self.genotype_methods = Some(GenotypeMethods::new(
+                        env,
+                        grouped,
+                        &self.genotypeFieldsToTake,
+                        &self.samples,
+                    )?);
+                }
                 if self.samples.is_empty() {
                     self.genotypeFieldsToTake.clear();
                     self.asGenotypeFieldsToTake.clear();
+                    crate::logging_utils::log(
+                        env,
+                        OWNER,
+                        "warn",
+                        "There are no samples - the genotype fields will be ignored",
+                    )?;
                     if self.fieldsToTake.is_empty() && self.asFieldsToTake.is_empty() {
                         return Err(Failure(
                             2,
@@ -1133,6 +1575,17 @@ mod native {
                         ));
                     }
                 }
+            }
+            if self.asGenotypeFieldsToTake.is_empty()
+                && self.asFieldsToTake.is_empty()
+                && !self.splitMultiAllelic
+            {
+                crate::logging_utils::log(
+                    env,
+                    OWNER,
+                    "warn",
+                    &format!("Allele-specific fields will only be split if splitting multi-allelic variants is specified (`--{SPLIT_MULTI_ALLELIC_LONG_NAME}` or `-{SPLIT_MULTI_ALLELIC_SHORT_NAME}`"),
+                )?;
             }
             let title = if self.moltenizeOutput {
                 "RecordID\tSample\tVariable\tValue".into()
@@ -1153,7 +1606,23 @@ mod native {
                 self.nRecords = self.nRecords.wrapping_add(1);
                 for row in self.extractFields(env, vc, loc)? {
                     match row {
-                        Row::Table { text, .. } => self.println(env, &text)?,
+                        Row::Table { text, first } => {
+                            if let Some(gt) = self
+                                .genotype_methods
+                                .as_ref()
+                                .and_then(|m| m.guarded.gt_row.as_ref())
+                            {
+                                let line = gt.render(env, vc, text, first)?;
+                                env.call_method(
+                                    self.outputStream.as_ref().expect("started table").as_obj(),
+                                    "println",
+                                    "(Ljava/lang/String;)V",
+                                    &[(&line).into()],
+                                )?;
+                            } else {
+                                self.println(env, &text)?;
+                            }
+                        }
                         Row::Molten(fields) => self.emitMoltenizedOutput(env, &fields)?,
                     }
                 }
@@ -1174,9 +1643,15 @@ mod native {
             arg("asFieldsToTake", "ASF", "String", ManyOptional),
             arg("asGenotypeFieldsToTake", "ASGF", "String", ManyOptional),
             arg("show-filtered", "raw", "Boolean", Bool),
-            arg("split-multi-allelic", "SMA", "Boolean", Bool),
+            arg(
+                SPLIT_MULTI_ALLELIC_LONG_NAME,
+                SPLIT_MULTI_ALLELIC_SHORT_NAME,
+                "Boolean",
+                Bool,
+            ),
             arg("moltenize", "moltenize", "Boolean", Bool),
             arg("error-if-missing-data", "EMD", "Boolean", Bool),
+            crate::gatk_tool::addOutputVCFCommandLine,
         ];
         let mut opts = VariantsToTable::default();
         let Some(arguments) = parse_tool(
@@ -1191,6 +1666,8 @@ mod native {
                     .first()
                     .is_some_and(|v| v.eq_ignore_ascii_case("true"));
                 let names = match field.name {
+                    // This inherited switch only affects VCF writers. Tables have no VCF header.
+                    "add-output-vcf-command-line" => return Ok(true),
                     "fields" => &mut opts.fieldsToTake,
                     "genotype-fields" => &mut opts.genotypeFieldsToTake,
                     "asFieldsToTake" => &mut opts.asFieldsToTake,
@@ -1199,7 +1676,7 @@ mod native {
                         opts.showFiltered = enabled;
                         return Ok(true);
                     }
-                    "split-multi-allelic" => {
+                    SPLIT_MULTI_ALLELIC_LONG_NAME => {
                         opts.splitMultiAllelic = enabled;
                         return Ok(true);
                     }
@@ -1222,9 +1699,10 @@ mod native {
         else {
             return Ok(());
         };
+        opts.reference = arguments.reference.as_deref();
         let input = arguments.input()?;
         opts.out = arguments.output.clone().unwrap_or_default();
-        opts.drivingVariantName = input.to_owned();
+        opts.drivingVariantName = crate::variant_walker::DRIVING_VARIANT_FILE.to_owned();
         let intervals = &arguments.intervals;
         let result = if let Some(reference) = arguments.reference.as_deref() {
             crate::reference_file_source::with_reference(env, reference, |env, reader| {

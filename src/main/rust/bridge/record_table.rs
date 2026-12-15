@@ -1,4 +1,5 @@
 //! File conversion and try-with-resources boundaries used by the contamination tables.
+use crate::java_stack_trace::Site;
 use crate::reference_types::{exception_if, nio, text, Failure, HtsResult};
 use jni::{
     objects::{JObject, JThrowable},
@@ -81,4 +82,14 @@ pub(crate) fn iterator_result<T>(env: &mut JNIEnv, result: HtsResult<T>) -> HtsR
         }
     }
     result
+}
+
+pub(crate) fn at(mut error: Failure, sites: &[Site]) -> Failure {
+    if let Some(trace) = error.2.as_mut() {
+        *trace = sites
+            .iter()
+            .fold(Failure(3, std::mem::take(trace)), |e, s| s.native(e))
+            .1;
+    }
+    error.at_runtime(sites)
 }

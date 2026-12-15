@@ -1,4 +1,5 @@
 //! RuGATK transport hosting the external Commons Math and JDK primitives used by genotyping.
+mod commons_binomial;
 #[path = "pinned_jvm.rs"]
 mod pinned_jvm;
 
@@ -67,14 +68,7 @@ impl Primitive {
     fn call(&self, env: &mut JNIEnv<'_>) -> JniResult<String> {
         match *self {
             Self::Binomial(n, k) => {
-                let result = env
-                    .call_static_method(
-                        COMMONS,
-                        "binomialCoefficient",
-                        "(II)J",
-                        &[n.into(), k.into()],
-                    )?
-                    .j()?;
+                let result = commons_binomial::coefficient(env, n, k)?;
                 Ok(result.to_string())
             }
             Self::UnaryDouble(class, method, value) => {
@@ -95,45 +89,7 @@ impl Primitive {
                 Ok((v.to_bits() as i64).to_string())
             }
             Self::ApproximateBinomial(n, k, ploidy, allele_count) => {
-                let value = env
-                    .call_static_method(
-                        COMMONS,
-                        "binomialCoefficientDouble",
-                        "(II)D",
-                        &[n.into(), k.into()],
-                    )?
-                    .d()?;
-                let boxed = env
-                    .call_static_method(
-                        "java/lang/Double",
-                        "valueOf",
-                        "(D)Ljava/lang/Double;",
-                        &[value.into()],
-                    )?
-                    .l()?;
-                let arguments = env.new_object_array(3, "java/lang/Object", JObject::null())?;
-                env.set_object_array_element(&arguments, 2, boxed)?;
-                for (index, number) in [ploidy, allele_count].into_iter().enumerate() {
-                    let number = env
-                        .call_static_method(
-                            "java/lang/Integer",
-                            "valueOf",
-                            "(I)Ljava/lang/Integer;",
-                            &[number.into()],
-                        )?
-                        .l()?;
-                    env.set_object_array_element(&arguments, index as i32, number)?;
-                }
-                let format = env.new_string("the number of genotypes is too large for ploidy %d and %d alleles: approx. %.0f")?;
-                let result = env
-                    .call_static_method(
-                        "java/lang/String",
-                        "format",
-                        "(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;",
-                        &[JValue::Object(&format), JValue::Object(&arguments)],
-                    )?
-                    .l()?;
-                java_string(env, result)
+                commons_binomial::diagnostic(env, n, k, ploidy, allele_count)
             }
             Self::FactorialLog(n) => {
                 let value = env

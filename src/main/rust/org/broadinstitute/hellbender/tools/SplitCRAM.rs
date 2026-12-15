@@ -1,6 +1,6 @@
 //! GATK 4.7.0.0 SplitCRAM. HTSJDK reads and writes each complete CRAM container.
 #![allow(non_snake_case)]
-use crate::command_line_program::{self as program, Argument, Cardinality, ExperimentalCommand};
+use crate::command_line_program::{self as program, Argument, Cardinality, ScalarCommand};
 use crate::java_stack_trace::{self as trace, AtJavaSite, Site};
 use crate::reference_types::{exception_if, Failure, HtsResult};
 use jni::{objects::JObject, JNIEnv};
@@ -66,7 +66,8 @@ impl Default for SplitCRAM {
         }
     }
 }
-impl ExperimentalCommand for SplitCRAM {
+impl ScalarCommand for SplitCRAM {
+    const EXPERIMENTAL: bool = true;
     const TOOL: &'static str = "SplitCRAM";
     const OWNER: &'static str = "org.broadinstitute.hellbender.tools.SplitCRAM";
     const SUMMARY: &'static str =
@@ -229,7 +230,7 @@ impl SplitCRAM {
                 &[(&buffered).into()],
             )
             .at(env, work(91))?;
-        let result = withClose(env, &iterator, (127, 91), |env| {
+        let result = trace::with_close(env, &iterator, (work(127), work(91)), |env| {
             let header = env
                 .call_method(
                     &iterator,
@@ -242,7 +243,7 @@ impl SplitCRAM {
             while hasNext(env, &iterator).at(env, work(97))? {
                 env.with_local_frame(24, |env| -> HtsResult<()> {
                     let out = self.nextOutputStream(env).at(env, work(100))?;
-                    withClose(env, &out, (125, 100), |env| {
+                    trace::with_close(env, &out, (work(125), work(100)), |env| {
                         env.call_static_method(
                             CRAM_IO, "writeCramHeader",
                             "(Lhtsjdk/samtools/cram/structure/CramHeader;Ljava/io/OutputStream;)J",
@@ -304,51 +305,6 @@ fn hasNext(env: &mut JNIEnv, iterator: &JObject) -> HtsResult<bool> {
     Ok(env.call_method(iterator, "hasNext", "()Z", &[])?.z()?)
 }
 
-fn withClose<'j, T>(
-    env: &mut JNIEnv<'j>,
-    stream: &JObject,
-    close_lines: (i32, i32),
-    body: impl FnOnce(&mut JNIEnv<'j>) -> HtsResult<T>,
-) -> HtsResult<T> {
-    let outcome = body(env);
-    let pending = if env.exception_check()? {
-        let exc = env.exception_occurred()?;
-        env.exception_clear()?;
-        Some(exc)
-    } else {
-        None
-    };
-    let close_line = if outcome.is_ok() {
-        close_lines.0
-    } else {
-        close_lines.1
-    };
-    let close = env
-        .call_method(stream, "close", "()V", &[])
-        .at(env, work(close_line));
-    if let Some(primary) = pending {
-        if env.exception_check()? {
-            let suppressed = env.exception_occurred()?;
-            env.exception_clear()?;
-            env.call_method(
-                &primary,
-                "addSuppressed",
-                "(Ljava/lang/Throwable;)V",
-                &[(&suppressed).into()],
-            )?;
-        }
-        env.throw(primary)?;
-    } else if outcome.is_err() && close.is_err() && env.exception_check()? {
-        env.exception_clear()?;
-    }
-    match outcome {
-        Ok(v) => {
-            close?;
-            Ok(v)
-        }
-        Err(err) => Err(err),
-    }
-}
 pub fn run_os(args: &[OsString]) -> std::process::ExitCode {
     use std::process::ExitCode;
     match crate::htsjdk_io::variant_command().and_then(|mut worker|worker.arg("SplitCRAM").args(args).status().map_err(|e|e.to_string())) {
@@ -357,5 +313,5 @@ pub fn run_os(args: &[OsString]) -> std::process::ExitCode {
     }
 }
 pub fn run_worker_os(env:&mut JNIEnv,args:&[OsString])->std::process::ExitCode {
-    program::runExperimentalCommand::<SplitCRAM>(env,args)
+    program::runScalarCommand::<SplitCRAM>(env,args)
 }

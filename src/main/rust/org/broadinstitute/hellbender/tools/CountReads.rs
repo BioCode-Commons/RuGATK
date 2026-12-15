@@ -19,7 +19,17 @@ pub(crate) fn onTraversalSuccess(
         "org.broadinstitute.hellbender.tools.CountReads",
         &format!("CountReads counted {count} total reads"),
     )?;
-    crate::optional_text_output::print(env, output, &count.to_string())
+    crate::optional_text_output::print_on_traversal_success(
+        env,
+        output,
+        &count.to_string(),
+        crate::java_stack_trace::Site::new(
+            "org.broadinstitute.hellbender.tools.CountReads",
+            "onTraversalSuccess",
+            "CountReads.java",
+            51,
+        ),
+    )
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {

@@ -1,11 +1,11 @@
-//! Local HTSJDK readers for ReadWalker and GetSampleName.
+//! Local HTSJDK readers for ReadWalker.
 use crate::reference_types::get_sequences;
 use crate::{
-    reference_types::{dictionary, hts_path, nio, pending, text, Failure, HtsResult},
-    sam_record_read::{Methods, ReadData},
+    reference_types::{dictionary, pending, Failure, HtsResult},
+    sam_record_read::{callBoolean, callObject, Methods, ReadData},
 };
 use jni::{
-    objects::{GlobalRef, JMethodID, JObject, JString},
+    objects::{GlobalRef, JMethodID, JObject},
     signature::{Primitive, ReturnType},
     JNIEnv,
 };
@@ -16,7 +16,6 @@ pub(crate) struct Header {
     // The header and java.lang.String are immutable throughout each read traversal.
     last_sequence: std::cell::RefCell<Option<(GlobalRef, i32)>>,
     pub seqs: Vec<(String, i32)>,
-    pub samples: Vec<Option<String>>,
 }
 impl Header {
     #[allow(non_snake_case)]
@@ -51,75 +50,12 @@ impl Header {
         Ok(id)
     }
 }
-pub(crate) type Dictionary = Vec<(String, i32)>;
-#[allow(non_snake_case)]
-fn makeSamReaderFactory<'j>(
-    env: &mut JNIEnv<'j>,
-    reference: Option<&str>,
-) -> HtsResult<JObject<'j>> {
-    let cls = "htsjdk/samtools/SamReaderFactory";
-    let factory = env
-        .call_static_method(
-            cls,
-            "makeDefault",
-            "()Lhtsjdk/samtools/SamReaderFactory;",
-            &[],
-        )?
-        .l()?;
-    let stringency = env
-        .get_static_field(
-            "htsjdk/samtools/ValidationStringency",
-            "SILENT",
-            "Lhtsjdk/samtools/ValidationStringency;",
-        )?
-        .l()?;
-    env.call_method(
-        &factory,
-        "validationStringency",
-        "(Lhtsjdk/samtools/ValidationStringency;)Lhtsjdk/samtools/SamReaderFactory;",
-        &[(&stringency).into()],
-    )?;
-    if let Some(name) = reference {
-        let p = hts_path(env, name)?;
-        let path = nio(env, &p)?;
-        env.call_method(
-            &factory,
-            "referenceSequence",
-            "(Ljava/nio/file/Path;)Lhtsjdk/samtools/SamReaderFactory;",
-            &[(&path).into()],
-        )?;
-    }
-    Ok(factory)
-}
 #[allow(non_snake_case)]
 pub(crate) fn getHeader(env: &mut JNIEnv, h: &JObject) -> HtsResult<Header> {
     let d = dictionary(env, h)?;
     let seqs = get_sequences(env, &d)?;
-    let groups = env
-        .call_method(h, "getReadGroups", "()Ljava/util/List;", &[])?
-        .l()?;
-    let n = env.call_method(&groups, "size", "()I", &[])?.i()?;
-    let mut samples = Vec::with_capacity(n as usize);
-    for i in 0..n {
-        samples.push(env.with_local_frame(6, |env| -> HtsResult<_> {
-            let g = env
-                .call_method(&groups, "get", "(I)Ljava/lang/Object;", &[i.into()])?
-                .l()?;
-            let v = env
-                .call_method(&g, "getSample", "()Ljava/lang/String;", &[])?
-                .l()?;
-            if v.is_null() {
-                Ok(None)
-            } else {
-                let s = JString::from(v);
-                let v: String = env.get_string(&s)?.into();
-                Ok(Some(v))
-            }
-        })?)
-    }
     Ok(Header {
         seqs,
-        samples,
         sam_header: env.new_global_ref(h)?,
         get_sequence_index: env.get_method_id(
             "htsjdk/samtools/SAMFileHeader",
@@ -134,36 +70,99 @@ fn close(env: &mut JNIEnv, obj: &JObject) -> HtsResult<()> {
         .map(|_| ())
         .map_err(|e| pending(env, e.into()))
 }
-fn reference_dictionary(env: &mut JNIEnv, name: &str) -> HtsResult<Dictionary> {
-    let h = hts_path(env, name)?;
-    let p = nio(env, &h)?;
-    let reader = env
-        .call_static_method(
-            "htsjdk/samtools/reference/ReferenceSequenceFileFactory",
-            "getReferenceSequenceFile",
-            "(Ljava/nio/file/Path;)Lhtsjdk/samtools/reference/ReferenceSequenceFile;",
-            &[(&p).into()],
-        )?
-        .l()?;
-    let result = (|| -> HtsResult<_> {
-        if !env.call_method(&reader, "isIndexed", "()Z", &[])?.z()? {
-            return Err(Failure(1, "reference FASTA must have an index".into()));
-        }
-        let d = dictionary(env, &reader)?;
-        if d.is_null() || env.call_method(&d, "isEmpty", "()Z", &[])?.z()? {
-            return Err(Failure(1, "reference FASTA must have a dictionary".into()));
-        }
-        get_sequences(env, &d)
-    })()
-    .map_err(|e| pending(env, e));
-    let closed = close(env, &reader);
-    let d = result?;
-    closed?;
-    Ok(d)
+#[derive(Clone, Copy)]
+enum FormatErrorSite {
+    UnboundedNext,
+    OpenIntervalIndex,
+    OpenMergedIterator,
 }
+
+fn format_error(env: &mut JNIEnv, error: Failure, site: FormatErrorSite) -> Failure {
+    use crate::java_stack_trace::{self, CallerScope, Site};
+    use crate::jexl_expression_read_tag_value_filter::{iterable_spliterator_frame, read_iterator_next_frames};
+    use jni::objects::JObjectArray;
+    let mut callers = CallerScope::frames();
+    let Some(walker) = callers.iter().position(|f| f.class ==
+        "org.broadinstitute.hellbender.engine.ReadWalker" && f.method == "traverse") else {
+        return error;
+    };
+    let Ok(Some(thrown)) = crate::reference_types::exception_if(env, "htsjdk/samtools/SAMFormatException") else {
+        return error;
+    };
+    let restored = (|| -> HtsResult<()> {
+        let old = JObjectArray::from(env.call_method(&thrown, "getStackTrace", "()[Ljava/lang/StackTraceElement;", &[])?.l()?);
+        let n = env.get_array_length(&old)?;
+        if n == 0 { return Ok(()); }
+        let limit: i32 = crate::annotation_trace::vm_option(env, "MaxJavaStackTraceDepth")?.parse()
+            .map_err(|_| "Invalid MaxJavaStackTraceDepth")?;
+        if limit > 0 && n >= limit { return Ok(()); }
+
+        const ADAPTER: &str = "org.broadinstitute.hellbender.utils.iterators.SAMRecordToReadIterator";
+        const QUERY: &str = "org.broadinstitute.hellbender.utils.iterators.SamReaderQueryingIterator";
+        const SOURCE: &str = "org.broadinstitute.hellbender.engine.ReadsPathDataSource";
+        let (inside, external) = match site {
+            FormatErrorSite::UnboundedNext => (
+                vec![Site::new(ADAPTER, "next", "SAMRecordToReadIterator.java", 27),
+                    Site::new(ADAPTER, "next", "SAMRecordToReadIterator.java", 13)],
+                read_iterator_next_frames(env)?),
+            FormatErrorSite::OpenIntervalIndex | FormatErrorSite::OpenMergedIterator => {
+                callers[walker].line = 97;
+                callers.splice(0..0, [
+                    Site::new("org.broadinstitute.hellbender.utils.Utils", "stream", "Utils.java", 1182),
+                    Site::new("org.broadinstitute.hellbender.engine.GATKTool", "getTransformedReadStream", "GATKTool.java", 393),
+                ]);
+                let mut inside = Vec::new();
+                if matches!(site, FormatErrorSite::OpenIntervalIndex) {
+                    inside.push(Site::new(QUERY, "loadNextIterator", "SamReaderQueryingIterator.java", 130));
+                    inside.push(Site::new(QUERY, "<init>", "SamReaderQueryingIterator.java", 69));
+                    inside.push(Site::new(SOURCE, "prepareIteratorsForTraversal", "ReadsPathDataSource.java", 413));
+                } else {
+                    inside.push(Site::new(SOURCE, "prepareIteratorsForTraversal", "ReadsPathDataSource.java", 429));
+                }
+                inside.push(Site::new(SOURCE, "iterator", "ReadsPathDataSource.java", 336));
+                (inside, vec![iterable_spliterator_frame(env)?])
+            }
+        };
+        let count = n + (inside.len() + external.len() + callers.len()) as i32;
+        let count = if limit > 0 { count.min(limit) } else { count };
+        let array = env.new_object_array(count, "java/lang/StackTraceElement", JObject::null())?;
+        env.call_static_method("java/lang/System", "arraycopy",
+            "(Ljava/lang/Object;ILjava/lang/Object;II)V",
+            &[(&old).into(), 0.into(), (&array).into(), 0.into(), n.into()])?;
+        let mut index = n;
+        for f in &inside {
+            if index == count { break; }
+            let element = f.element(env)?;
+            env.set_object_array_element(&array, index, element)?;
+            index += 1;
+        }
+        for f in &external {
+            if index == count { break; }
+            env.set_object_array_element(&array, index, f)?;
+            index += 1;
+        }
+        for f in &callers {
+            if index == count { break; }
+            let element = f.element(env)?;
+            env.set_object_array_element(&array, index, element)?;
+            index += 1;
+        }
+        env.call_method(&thrown, "setStackTrace", "([Ljava/lang/StackTraceElement;)V", &[(&array).into()])?;
+        Ok(())
+    })();
+    if restored.is_err() {
+        let _ = env.exception_clear();
+        let _ = env.throw(jni::objects::JThrowable::from(thrown));
+        return error;
+    }
+    if env.throw(jni::objects::JThrowable::from(thrown)).is_err() { return error; }
+    java_stack_trace::diagnostic(env, error, &[])
+}
+
 fn records(
     env: &mut JNIEnv,
     it: JObject,
+    unbounded: bool,
     visit: &mut dyn FnMut(&mut ReadData) -> HtsResult<()>,
 ) -> HtsResult<()> {
     let result = (|| -> HtsResult<()> {
@@ -172,13 +171,12 @@ fn records(
         let next = env.get_method_id("java/util/Iterator", "next", "()Ljava/lang/Object;")?;
         // SAFETY: SamReader.iterator returns a java.util.Iterator of SAMRecord. Both method IDs are resolved for the specified signatures.
         while unsafe {
-            env.call_method_unchecked(&it, has, ReturnType::Primitive(Primitive::Boolean), &[])
+            callBoolean(env, &it, has, &[])
         }?
-        .z()?
         {
             env.with_local_frame(40, |env| -> HtsResult<()> {
-                let obj = unsafe { env.call_method_unchecked(&it, next, ReturnType::Object, &[]) }?
-                    .l()?;
+                let obj = unsafe { callObject(env, &it, next, &[]) }
+                    .map_err(|err| if unbounded { format_error(env, err.into(), FormatErrorSite::UnboundedNext) } else { err.into() })?;
                 visit(&mut ReadData::new(env, &methods, obj)?)
             })?;
         }
@@ -188,7 +186,6 @@ fn records(
     let closed = close(env, &it);
     result.and(closed)
 }
-type Visitor<'a> = dyn FnMut(&mut ReadData, &Header) -> HtsResult<()> + 'a;
 #[allow(non_snake_case)]
 fn createHeaderMerger<'j>(env: &mut JNIEnv<'j>, headers: &[JObject<'j>]) -> HtsResult<JObject<'j>> {
     let list = env.new_object("java/util/ArrayList", "()V", &[])?;
@@ -260,110 +257,25 @@ fn prepareIteratorsForTraversal<'j>(
         "(Lhtsjdk/samtools/SamFileHeaderMerger;Ljava/util/Map;Z)V",
         &[merger.into(), (&map).into(), true.into()],
     )
+    // Capture the original stack before at_pending adds frames beyond JVM depth limits.
+    .map_err(|e| format_error(env, e.into(), FormatErrorSite::OpenMergedIterator))
     .at_pending(env, site(429))
 }
-pub(super) fn traverse(
-    env: &mut JNIEnv,
-    inputs: &[&str],
-    reference: Option<&str>,
-    visitor: Option<&mut Visitor>,
-) -> HtsResult<Header> {
-    let factory = makeSamReaderFactory(env, reference)?;
-    let mut readers = Vec::with_capacity(inputs.len());
-    let mut headers = Vec::with_capacity(inputs.len());
-    let mut cram = false;
-    let result = (|| -> HtsResult<_> {
-        let cram_type = env
-            .get_static_field(
-                "htsjdk/samtools/SamReader$Type",
-                "CRAM_TYPE",
-                "Lhtsjdk/samtools/SamReader$Type;",
-            )?
-            .l()?;
-        for &input in inputs {
-            let raw = hts_path(env, input)?;
-            let path = nio(env, &raw)?;
-            if !crate::reference_types::exists(env,&path)? {
-                let uri=env.call_method(&path,"toUri","()Ljava/net/URI;",&[])?.l()?;
-                let uri=text(env,&uri,"toString")?;
-                return Err(Failure(2,format!("Couldn't read file. Error was: {input} with exception: Cannot read non-existent file: {uri}")));
-            }
-            let reader = env
-                .call_method(
-                    &factory,
-                    "open",
-                    "(Ljava/nio/file/Path;)Lhtsjdk/samtools/SamReader;",
-                    &[(&path).into()],
-                )?
-                .l()?;
-            readers.push(reader);
-            let reader = readers.last().expect("reader opened");
-            let kind = env
-                .call_method(reader, "type", "()Lhtsjdk/samtools/SamReader$Type;", &[])?
-                .l()?;
-            if env.is_same_object(&kind, &cram_type)? {
-                cram = true;
-                if reference.is_none() {
-                    return Err(Failure(2,"A reference file is required when using CRAM files.  A reference is specified with the -R command line argument.".into()));
-                }
-            }
-            headers.push(
-                env.call_method(
-                    reader,
-                    "getFileHeader",
-                    "()Lhtsjdk/samtools/SAMFileHeader;",
-                    &[],
-                )?
-                .l()?,
-            );
-        }
-        let merger = if readers.len() > 1 {
-            Some(createHeaderMerger(env, &headers)?)
-        } else {
-            None
-        };
-        let merged;
-        let header = if let Some(m) = &merger {
-            merged = env
-                .call_method(
-                    m,
-                    "getMergedHeader",
-                    "()Lhtsjdk/samtools/SAMFileHeader;",
-                    &[],
-                )?
-                .l()?;
-            &merged
-        } else {
-            &headers[0]
-        };
-        let header = getHeader(env, header)?;
-        if let Some(path) = reference {
-            super::validate_dictionary(&reference_dictionary(env, path)?, &header, cram)?;
-        }
-        if let Some(visit) = visitor {
-            let it = prepareIteratorsForTraversal(env, &readers, merger.as_ref())?;
-            records(env, it, &mut |r| visit(r, &header))?
-        }
-        Ok(header)
-    })()
-    .map_err(|e| pending(env, e));
-    let mut closed = Ok(());
-    for reader in readers {
-        let next = close(env, &reader);
-        if closed.is_ok() {
-            closed = next
-        }
-    }
-    let header = result?;
-    closed?;
-    Ok(header)
-}
-
 #[cfg(feature = "htsjdk-jni")]
 pub(crate) mod jni_source {
     #![allow(non_snake_case)]
+    use crate::java_stack_trace::{self, CallerScope, Site};
     use crate::reference_types::{pending, Failure, HtsResult as Result};
     use jni::{objects::JObject, JNIEnv};
+
+    fn constructor(line: i32) -> Site {
+        Site::new(
+            "org.broadinstitute.hellbender.engine.ReadsPathDataSource",
+            "<init>",
+            "ReadsPathDataSource.java",
+            line,
+        )
+    }
 
     pub(crate) struct ReadsPathDataSource<'j> {
         pub(super) readers: Vec<JObject<'j>>,
@@ -378,8 +290,12 @@ pub(crate) mod jni_source {
             cloud_data: i32,
             cloud_index: i32,
         ) -> Result<Self> {
+            let _constructor = CallerScope::enter(&[constructor(181)]);
             if !indices.is_empty() && indices.len() != inputs.len() {
-                return Err(Failure(2, format!("Must have the same number of BAM/CRAM/SAM paths and indices. Saw {} BAM/CRAM/SAMs but {} indices",inputs.len(), indices.len())));
+                let mut frames = vec![constructor(207)];
+                frames.extend(CallerScope::frames());
+                return Err(Failure(2, format!("Must have the same number of BAM/CRAM/SAM paths and indices. Saw {} BAM/CRAM/SAMs but {} indices",inputs.len(), indices.len()))
+                    .with_java_trace("org.broadinstitute.hellbender.exceptions.UserException", &frames));
             }
             let mut source = Self {
                 readers: Vec::with_capacity(inputs.len()),
@@ -416,12 +332,15 @@ pub(crate) mod jni_source {
                             text
                         };
                         let name = crate::reference_types::text(env, path, "toString")?;
-                        return Err(Failure(
-                            2,
-                            format!(
-                                "Couldn't read file. Error was: {name} with exception: {reason}"
-                            ),
-                        ));
+                        let failure = crate::user_exception::file_error(
+                            env,
+                            "org/broadinstitute/hellbender/exceptions/UserException$CouldNotReadInputFile",
+                            format!("Couldn't read file. Error was: {name} with exception: {reason}"),
+                            &thrown,
+                            constructor(224),
+                            constructor(227),
+                        )?;
+                        return Err(failure);
                     }
                     let data_wrap=crate::bucket_utils::getPrefetchingWrapper(env,path,cloud_data)?;
                     let explicit=indices.get(i);
@@ -434,12 +353,7 @@ pub(crate) mod jni_source {
                         (env.call_method(factory,"open","(Ljava/nio/file/Path;Ljava/util/function/Function;Ljava/util/function/Function;)Lhtsjdk/samtools/SamReader;",&[path.into(),(&data_wrap).into(),(&index_wrap).into()]), 245)
                     };
                     let reader = opened_reader.map_err(|error| {
-                        use crate::java_stack_trace::{self, CallerScope, Site};
-                        const CLASS: &str = "org.broadinstitute.hellbender.engine.ReadsPathDataSource";
-                        let mut frames = vec![
-                            Site::new(CLASS, "<init>", "ReadsPathDataSource.java", open_line),
-                            Site::new(CLASS, "<init>", "ReadsPathDataSource.java", 181),
-                        ];
+                        let mut frames = vec![constructor(open_line)];
                         frames.extend(CallerScope::frames());
                         java_stack_trace::diagnostic(env, error.into(), &frames)
                     })?.l()?;
@@ -516,14 +430,32 @@ impl<'j> jni_source::ReadsPathDataSource<'j> {
             if !env.call_method(reader, "hasIndex", "()Z", &[])?.z()? {
                 let hp = crate::gatk_path::parse(env,"input",path,None)?;
                 let p = crate::reference_types::nio(env, &hp)?;
+                let absolute = env.call_method(p, "toAbsolutePath", "()Ljava/nio/file/Path;", &[])?.l()?;
                 missing.push(format!(
                     "samtools index {}",
-                    crate::reference_types::text(env, &p, "toString")?
+                    crate::reference_types::text(env, &absolute, "toString")?
                 ));
             }
         }
         if !missing.is_empty() {
-            return Err(Failure(2,format!("Traversal by intervals was requested but some input files are not indexed.\nPlease index all input files:\n\n{}\n",missing.join("\n"))));
+            use crate::java_stack_trace::{CallerScope, Site};
+            const SOURCE: &str = "org.broadinstitute.hellbender.engine.ReadsPathDataSource";
+            const WALKER: &str = "org.broadinstitute.hellbender.engine.ReadWalker";
+            let mut frames = vec![
+                Site::new(SOURCE, "raiseExceptionForMissingIndex", "ReadsPathDataSource.java", 323),
+                Site::new(SOURCE, "setTraversalBounds", "ReadsPathDataSource.java", 302),
+                Site::new("org.broadinstitute.hellbender.engine.ReadsDataSource", "setTraversalBounds", "ReadsDataSource.java", 55),
+                Site::new(WALKER, "setReadTraversalBounds", "ReadWalker.java", 64),
+                Site::new(WALKER, "onStartup", "ReadWalker.java", 53),
+                Site::new("org.broadinstitute.hellbender.cmdline.CommandLineProgram", "runTool", "CommandLineProgram.java", 148),
+            ];
+            frames.extend(CallerScope::frames());
+            let message = format!(
+                "Traversal by intervals was requested but some input files are not indexed.\nPlease index all input files:\n\n{}\n",
+                missing.join("\n")
+            );
+            return Err(Failure(2, message)
+                .with_java_trace("org.broadinstitute.hellbender.exceptions.UserException", &frames));
         }
         Ok(())
     }
@@ -560,7 +492,7 @@ impl<'j> jni_source::ReadsPathDataSource<'j> {
                     }
                     java_stack_trace::diagnostic(env,e,&frames)
                 })?;
-            records(env, it, visit)
+            records(env, it, true, visit)
         }
     }
     fn query(
@@ -635,7 +567,7 @@ impl<'j> jni_source::ReadsPathDataSource<'j> {
                     "queryOverlapping",
                     "([Lhtsjdk/samtools/QueryInterval;)Lhtsjdk/samtools/SAMRecordIterator;",
                     &[(&optimized).into()],
-                )?
+                ).map_err(|err| format_error(env, err.into(), FormatErrorSite::OpenIntervalIndex))?
                 .l()?
             } else {
                 env.call_method(
@@ -647,7 +579,7 @@ impl<'j> jni_source::ReadsPathDataSource<'j> {
                 .l()?
             };
             if self.header_merger.is_none() {
-                return records(env, it, visit);
+                return records(env, it, false, visit);
             }
             env.call_method(
                 &map,
@@ -665,6 +597,6 @@ impl<'j> jni_source::ReadsPathDataSource<'j> {
             "(Lhtsjdk/samtools/SamFileHeaderMerger;Ljava/util/Map;Z)V",
             &[merger.into(), (&map).into(), true.into()],
         )?;
-        records(env, it, visit)
+        records(env, it, false, visit)
     }
 }

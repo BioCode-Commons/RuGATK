@@ -22,8 +22,139 @@ pub(crate) struct GATKTool<'j> {
     pub(crate) reads: ReadsPathDataSource<'j>,
 }
 impl<'j> GATKTool<'j> {
+    pub(crate) fn createSAMWriter(
+        &self,
+        env: &mut JNIEnv<'j>,
+        opt: &Options,
+        tool_name: &str,
+        pre_sorted: bool,
+    ) -> Result<crate::sam_file_gatk_read_writer::SAMFileGATKReadWriter> {
+        let header = self.getHeaderForReads(env)?;
+        Self::createSAMWriterAt(
+            env,
+            &header,
+            opt,
+            opt.output.as_deref().expect("validated output"),
+            tool_name,
+            pre_sorted,
+        )
+    }
+
+    pub(crate) fn createSAMWriterAt(
+        env: &mut JNIEnv<'j>,
+        input_header: &JObject,
+        opt: &Options,
+        output_path: &str,
+        tool_name: &str,
+        pre_sorted: bool,
+    ) -> Result<crate::sam_file_gatk_read_writer::SAMFileGATKReadWriter> {
+        use crate::reference_input_argument_collection::ReferenceInputArgumentCollection;
+        let output = crate::gatk_path::parse(env,"output",output_path,None)?;
+        if opt.referenceArguments.getReferenceSpecifier().is_none() && env.call_method(&output, "isCram", "()Z", &[])?.z()? {
+            return Err(Failure(2,"A reference file is required when using CRAM files.  A reference is specified with the -R command line argument.".into()));
+        }
+        let path = crate::reference_types::nio(env, &output)?;
+        let reference = match opt.referenceArguments.getReferencePath(env)? {Some(path)=>path,None=>JObject::null()};
+        let header = Self::getHeaderForSAMWriter(env, input_header, opt, tool_name)?;
+        let version =
+            crate::read_utils::getCRAMVersion(env, opt.writers.outputCramVersion.as_deref())?;
+        use crate::java_stack_trace::{AtJavaSite, Site};
+        crate::read_utils::createCommonSAMWriter(
+            env,
+            &path,
+            &reference,
+            &header,
+            pre_sorted,
+            opt.writers.createOutputBamIndex,
+            opt.writers.createOutputBamMD5,
+            &version,
+        )
+        .at_pending(
+            env,
+            Site::new(
+                "org.broadinstitute.hellbender.engine.GATKTool",
+                "createSAMWriter",
+                "GATKTool.java",
+                867,
+            ),
+        )
+    }
+    fn getHeaderForSAMWriter(
+        env: &mut JNIEnv<'j>,
+        input_header: &JObject,
+        opt: &Options,
+        tool_name: &str,
+    ) -> Result<JObject<'j>> {
+        let header = env.new_local_ref(input_header)?;
+        if opt.writers.addOutputSAMProgramRecord {
+            let id = Self::createProgramGroupID(env, &header, tool_name)?;
+            let pg = env.new_object(
+                "htsjdk/samtools/SAMProgramRecord",
+                "(Ljava/lang/String;)V",
+                &[(&id).into()],
+            )?;
+            let version = crate::runtime_utils::getVersion(env)?;
+            for (method, value) in [
+                ("setProgramVersion", version.as_str()),
+                ("setCommandLine", opt.command_line.as_str()),
+                ("setProgramName", tool_name),
+            ] {
+                let value = env.new_string(value)?;
+                env.call_method(&pg, method, "(Ljava/lang/String;)V", &[(&value).into()])?;
+            }
+            env.call_method(
+                &header,
+                "addProgramRecord",
+                "(Lhtsjdk/samtools/SAMProgramRecord;)V",
+                &[(&pg).into()],
+            )?;
+        }
+        Ok(header)
+    }
+    fn createProgramGroupID(
+        env: &mut JNIEnv<'j>,
+        header: &JObject,
+        tool_name: &str,
+    ) -> Result<jni::objects::JString<'j>> {
+        let mut n = 0;
+        let id = loop {
+            let id = if n == 0 {
+                tool_name.to_owned()
+            } else {
+                format!("{tool_name}.{n}")
+            };
+            let id = env.new_string(id)?;
+            if env
+                .call_method(
+                    header,
+                    "getProgramRecord",
+                    "(Ljava/lang/String;)Lhtsjdk/samtools/SAMProgramRecord;",
+                    &[(&id).into()],
+                )?
+                .l()?
+                .is_null()
+            {
+                break id;
+            }
+            n += 1;
+        };
+        Ok(id)
+    }
+
     pub(crate) fn onStartup(env: &mut JNIEnv<'j>, options: &Options) -> Result<Self> {
-        let master = Self::loadMasterSequenceDictionary(env, options)?;
+        Self::onStartupWithReadsAndHeader(env, options, None)
+    }
+
+    fn onStartupWithReadsAndHeader(
+        env: &mut JNIEnv<'j>, options: &Options, header: Option<&mut crate::feature_data_source::HeaderFeature>,
+    ) -> Result<Self> {
+        use crate::java_stack_trace::AtJavaSite;
+        let master = Self::loadMasterSequenceDictionary(env, options).at_pending(
+            env,
+            crate::java_stack_trace::Site::new(
+                "org.broadinstitute.hellbender.engine.GATKTool", "onStartup", "GATKTool.java", 736,
+            ),
+        )?;
         let reference = {
             use crate::java_stack_trace::{CallerScope, Site};
             let _startup = CallerScope::enter(&[Site::new(
@@ -40,11 +171,12 @@ impl<'j> GATKTool<'j> {
             Self::initializeReads(env,options,reference.as_ref().map(|(path,_)|path))?
         };
         let validated = (|| -> Result<()> {
-            if reference.is_none() && master.is_none() && !options.intervals.intervalsSpecified() {
+            if reference.is_none() && master.is_none() && header.is_none() && !options.intervals.intervalsSpecified() {
                 return Ok(());
             }
-            let header = tool.getHeaderForReads(env)?;
-            let reads = dictionary(env, &header)?;
+            let feature = Self::initializeHeaderFeature(env, options, header)?;
+            let reads_header = tool.getHeaderForReads(env)?;
+            let reads = dictionary(env, &reads_header)?;
             let ref_dict = reference.as_ref().map(|(_, d)| d);
             let best = master.as_ref().or(ref_dict).unwrap_or(&reads);
             if options.intervals.intervalsSpecified() {
@@ -66,7 +198,7 @@ impl<'j> GATKTool<'j> {
                 ));
             }
             if options.sequence_dictionary_validation_arguments.performSequenceDictionaryValidation() {
-                Self::validateInputDictionaries(env,master.as_ref(),ref_dict,Some(&reads),cram)?;
+                Self::validateSequenceDictionaries(env, master.as_ref(), ref_dict, Some(&reads), cram, feature.as_ref())?;
             }
             Ok(())
         })()
@@ -82,22 +214,48 @@ impl<'j> GATKTool<'j> {
         options: &Options,
         reference_arguments: &impl crate::reference_input_argument_collection::ReferenceInputArgumentCollection,
     ) -> Result<Option<Self>> {
+        Self::onStartupWithOptionalReadsAndHeader(env, options, reference_arguments, None)
+    }
+
+    /// GenomicsDBImport's optional --header is a FeatureInput. Its dictionary
+    /// is also the tool's best dictionary, even in the presence of -R or -I.
+    pub(crate) fn onStartupWithOptionalReadsAndHeader(
+        env: &mut JNIEnv<'j>,
+        options: &Options,
+        reference_arguments: &impl crate::reference_input_argument_collection::ReferenceInputArgumentCollection,
+        header: Option<&mut crate::feature_data_source::HeaderFeature>,
+    ) -> Result<Option<Self>> {
         if !options.inputs.is_empty() {
-            return Self::onStartup(env, options).map(Some);
+            return Self::onStartupWithReadsAndHeader(env, options, header).map(Some);
         }
-        let master = Self::loadMasterSequenceDictionary(env, options)?;
+        use crate::java_stack_trace::AtJavaSite;
+        let master = Self::loadMasterSequenceDictionary(env, options).at_pending(
+            env,
+            crate::java_stack_trace::Site::new(
+                "org.broadinstitute.hellbender.engine.GATKTool", "onStartup", "GATKTool.java", 736,
+            ),
+        )?;
         let source = Self::initializeReference(env, reference_arguments)?;
         let reference = source.as_ref().map(|(_,dict)|dict);
+        let feature = Self::initializeHeaderFeature(env, options, header)?;
         if options.intervals.intervalsSpecified() {
             let best = master.as_ref().or(reference).ok_or_else(|| Failure(2,"We require a sequence dictionary from a reference, a source of reads, or a source of variants to process intervals.  Since reference and reads files generally contain sequence dictionaries, this error most commonly occurs for VariantWalkers that do not require a reference or reads.  You can fix the problem by passing a reference file with a sequence dictionary via the -R argument or you can run the tool UpdateVCFSequenceDictionary on your vcf.".into()))?;
             options.intervals.getIntervals(env, best)?;
         }
         if options.sequence_dictionary_validation_arguments.performSequenceDictionaryValidation() {
-            if let (Some(master),Some(reference)) = (master.as_ref(),reference) {
-                validateDictionaryObjects(env, "master sequence dictionary", master, "reference", reference, false)?;
-            }
+            Self::validateSequenceDictionaries(env, master.as_ref(), reference, None, false, feature.as_ref())?;
         }
         Ok(None)
+    }
+    fn initializeHeaderFeature(
+        env: &mut JNIEnv<'j>, options: &Options,
+        header: Option<&mut crate::feature_data_source::HeaderFeature>,
+    ) -> Result<Option<JObject<'j>>> {
+        let Some(header) = header else { return Ok(None) };
+        header.open(
+            env, options.cloud_data.unwrap_or(0), options.cloud_index.unwrap_or(0),
+            options.sequence_dictionary_validation_arguments.performSequenceDictionaryValidation(),
+        )
     }
     pub(crate) fn initializeProgressMeter(
         seconds: f64,
@@ -148,8 +306,29 @@ impl<'j> GATKTool<'j> {
         options
             .master
             .as_deref()
-            .map(|p| reference_utils::loadFastaDictionary(env, p))
+            .map(|p| Self::masterDictionaryFromPath(env, p))
             .transpose()
+    }
+    fn masterDictionaryFromPath(env: &mut JNIEnv<'j>, path: &str) -> Result<JObject<'j>> {
+        use crate::java_stack_trace::{AtJavaSite, Site};
+        reference_utils::loadFastaDictionary(env, path)
+            .at_pending(env, Site::new(
+                "org.broadinstitute.hellbender.engine.GATKTool",
+                "loadMasterSequenceDictionary", "GATKTool.java", 642,
+            ))
+    }
+    pub(crate) fn variantMasterDictionary(env: &mut JNIEnv<'j>, path: &str) -> Result<JObject<'j>> {
+        use crate::java_stack_trace::{diagnostic, Site};
+        Self::masterDictionaryFromPath(env, path).map_err(|error| {
+            if !env.exception_check().unwrap_or(false) {
+                return error;
+            }
+            let mut sites = vec![Site::new(
+                "org.broadinstitute.hellbender.engine.GATKTool", "onStartup", "GATKTool.java", 736,
+            )];
+            sites.extend(variantWalkerCallers(true));
+            diagnostic(env, error, &sites)
+        })
     }
     pub(crate) fn initializeReads(
         env: &mut JNIEnv<'j>,
@@ -171,10 +350,22 @@ impl<'j> GATKTool<'j> {
         let specs = elements(env, &specifiers)?;
         let cram = Self::hasCramInput(env, &specs)?;
         if cram && reference.is_none() {
-            return Err(Failure(
+            let mut error = Failure(
                 2,
                 "A reference file is required when using CRAM files.  A reference is specified with the -R command line argument.".into(),
-            ));
+            );
+            let callers = CallerScope::frames();
+            let tool = "org.broadinstitute.hellbender.engine.GATKTool";
+            if callers.first().is_some_and(|site| site.class == tool && site.method == "onStartup") {
+                let mut sites = vec![
+                    Site::new("org.broadinstitute.hellbender.exceptions.UserException", "<clinit>", "UserException.java", 109),
+                    Site::new(tool, "makeSamReaderFactory", "GATKTool.java", 482),
+                    Site::new(tool, "initializeReads", "GATKTool.java", 466),
+                ];
+                sites.extend(callers);
+                error = error.with_java_trace("org.broadinstitute.hellbender.exceptions.UserException$MissingReference", &sites);
+            }
+            return Err(error);
         }
         let factory = Self::makeSamReaderFactory(env, reads, cache_indices, reference)?;
         let diagnostic = |env: &mut JNIEnv, e| {
@@ -293,30 +484,53 @@ impl<'j> GATKTool<'j> {
         reads: Option<&JObject>,
         cram: bool,
     ) -> Result<()> {
+        Self::validateSequenceDictionaries(env, master, reference, reads, cram, None)
+    }
+
+    fn validateSequenceDictionaries(
+        env: &mut JNIEnv,
+        master: Option<&JObject>,
+        reference: Option<&JObject>,
+        reads: Option<&JObject>,
+        cram: bool,
+        header: Option<&JObject>,
+    ) -> Result<()> {
+        let mut compare = |first, left: &JObject, second, right: &JObject, superset, line| {
+            if header.is_none() {
+                return validateDictionaryObjects(env, first, left, second, right, superset);
+            }
+            validateHeaderDictionaryPair(
+                (first, &crate::reference_types::get_sequences(env, left)?),
+                (second, &crate::reference_types::get_sequences(env, right)?),
+                superset, line,
+            )
+        };
         if let Some(master) = master {
             if let Some(reads) = reads {
-                validateDictionaryObjects(env, "master sequence dictionary", master, "reads", reads, cram)?;
+                compare("master sequence dictionary", master, "reads", reads, cram, 792)?;
             }
             if let Some(reference) = reference {
-                validateDictionaryObjects(env, "master sequence dictionary", master, "reference", reference, cram)?;
+                compare("master sequence dictionary", master, "reference", reference, cram, 798)?;
+            }
+            if let Some(feature) = header {
+                compare("master sequence dictionary", master, "features", feature, false, 804)?;
             }
         }
         if let (Some(reference), Some(reads)) = (reference, reads) {
-            Self::validateSequenceDictionaries(env, reference, reads, cram)?;
+            compare("reference", reference, "reads", reads, cram, if cram { 812 } else { 816 })?;
+        }
+        if let Some(feature) = header {
+            if let Some(reference) = reference {
+                compare("reference", reference, "features", feature, false, 825)?;
+            }
+            if let Some(reads) = reads {
+                compare("reads", reads, "features", feature, false, 828)?;
+            }
+            // The explicit header supplies both dictionaries in this tool.
+            let records = crate::reference_types::get_sequences(env, feature)?;
+            validateHeaderDictionaryPair(("best available", &records), ("features", &records), false, 831)?;
         }
         Ok(())
-    }
-    fn validateSequenceDictionaries(
-        env: &mut JNIEnv,
-        reference: &JObject,
-        reads: &JObject,
-        cram: bool,
-    ) -> Result<()> {
-        if cram {
-            validateDictionaryObjects(env, "reference", reference, "reads", reads, true)
-        } else {
-            validateDictionaryObjects(env, "reference", reference, "reads", reads, false)
-        }
     }
     pub(crate) fn getHeaderForReads(&self, env: &mut JNIEnv<'j>) -> Result<JObject<'j>> {
         self.reads.getHeader(env)
@@ -464,6 +678,47 @@ pub(crate) const cloudPrefetchBuffer: Argument = Argument {
 #[allow(non_upper_case_globals)]
 pub(crate) const cloudIndexPrefetchBuffer:Argument=Argument{ name:"cloud-index-prefetch-buffer", short:"CIPB", kind:"Integer", doc:"Size of the cloud-only prefetch buffer (in MB; 0 to disable). Defaults to cloudPrefetchBuffer if unset.", cardinality:Cardinality::ReleaseDefault("-1") };
 
+#[allow(non_snake_case)]
+fn validateHeaderDictionaryPair(
+    (name, first): (&str, &[(String, i32)]),
+    (other, second): (&str, &[(String, i32)]),
+    superset: bool,
+    caller: i32,
+) -> Result<()> {
+    use crate::java_stack_trace::{CallerScope, Site};
+    use crate::sequence_dictionary_utils::{compareDictionaries, SequenceDictionaryCompatibility};
+    sequence_dictionary_utils::validateDictionaries(name, first, other, second, superset)
+        .map_err(|error| {
+            let line = match compareDictionaries(first, second, false) {
+                SequenceDictionaryCompatibility::NO_COMMON_CONTIGS => 170,
+                SequenceDictionaryCompatibility::UNEQUAL_COMMON_CONTIGS => 177,
+                SequenceDictionaryCompatibility::COMMON_SUBSET if superset => 166,
+                _ => return error,
+            };
+            let validate = |line| Site::new("org.broadinstitute.hellbender.utils.SequenceDictionaryUtils",
+                "validateDictionaries", "SequenceDictionaryUtils.java", line);
+            let tool = "org.broadinstitute.hellbender.engine.GATKTool";
+            let mut frames = vec![validate(line)];
+            match caller {
+                792 | 798 => {} // direct invocation of the six-argument overload
+                812 => frames.push(Site::new(
+                    "org.broadinstitute.hellbender.utils.SequenceDictionaryUtils",
+                    "validateCRAMDictionaryAgainstReference", "SequenceDictionaryUtils.java", 124,
+                )),
+                _ => frames.push(validate(98)),
+            }
+            frames.extend([
+                Site::new(tool, "validateSequenceDictionaries", "GATKTool.java", caller),
+                Site::new(tool, "onStartup", "GATKTool.java", 747),
+            ]);
+            frames.extend(CallerScope::frames());
+            error.with_java_trace(
+                "org.broadinstitute.hellbender.exceptions.UserException$IncompatibleSequenceDictionaries",
+                &frames,
+            )
+        })
+}
+
 // Adapt HTSJDK dictionary objects to the representation shared with variant validation.
 #[allow(non_snake_case)]
 pub(crate) fn validateDictionaryObjects(
@@ -483,6 +738,153 @@ pub(crate) fn validateDictionaryObjects(
     )
 }
 
+/// ReadWalker subclasses that write through the release SAMFileWriter.
+#[allow(non_snake_case)]
+pub(crate) trait SAMWriterReadWalker {
+    const OWNER: &'static str;
+    fn onTraversalStart<'j>(
+        env: &mut JNIEnv<'j>,
+        engine: &GATKTool<'j>,
+        opt: &Options,
+    ) -> Result<crate::sam_file_gatk_read_writer::SAMFileGATKReadWriter>;
+    fn apply(
+        read: &mut crate::sam_record_read::ReadData,
+        output: &crate::sam_file_gatk_read_writer::SAMFileGATKReadWriter,
+    ) -> Result<()>;
+    fn closeTool(
+        env: &mut JNIEnv,
+        output: &crate::sam_file_gatk_read_writer::SAMFileGATKReadWriter,
+    ) -> Result<()>;
+}
+#[allow(non_snake_case)]
+fn doWork<'j, T: SAMWriterReadWalker>(
+    env: &mut JNIEnv<'j>,
+    engine: &GATKTool<'j>,
+    opt: &Options,
+    meter: &mut crate::progress_meter::ProgressMeter,
+) -> Result<()> {
+    use crate::java_stack_trace::{AtJavaSite, CallerScope, Site};
+    use crate::reference_types::pending;
+    let output = T::onTraversalStart(env, engine, opt)
+        .at_pending(
+            env,
+            Site::new(
+                "org.broadinstitute.hellbender.engine.GATKTool",
+                "doWork",
+                "GATKTool.java",
+                1124,
+            ),
+        )
+        .map_err(|error| {
+            if env.exception_check().unwrap_or(false) {
+                crate::java_stack_trace::diagnostic(env, error, &CallerScope::frames())
+            } else {
+                error
+            }
+        })?;
+
+    let (result, primary) = crate::java_stack_trace::capture_diagnostic(|| {
+        (|| -> Result<()> {
+            meter.start(env)?;
+            let _work = CallerScope::enter(&[Site::new(
+                "org.broadinstitute.hellbender.engine.GATKTool", "doWork", "GATKTool.java", 1126,
+            )]);
+            crate::read_walker::traverse(env, engine, opt, &output.header, T::OWNER, meter, |read| {
+                T::apply(read, &output)
+            })?;
+            meter.stop(env)
+        })().map_err(|e| pending(env, e))
+    });
+    let (closed, secondary) = crate::java_stack_trace::capture_diagnostic(|| {
+        let line = if result.is_err() { 1123 } else { 1131 };
+        let _close = CallerScope::enter(&[Site::new(
+            "org.broadinstitute.hellbender.engine.GATKTool", "doWork", "GATKTool.java", line,
+        )]);
+        T::closeTool(env, &output).map_err(|error| {
+            if env.exception_check().unwrap_or(false) {
+                crate::java_stack_trace::diagnostic(env, error, &CallerScope::frames())
+            } else {
+                error
+            }
+        })
+    });
+    crate::java_stack_trace::finish_writer_resource(env, result, primary, closed, secondary)
+}
+// Release argument declaration order and annotation defaults, as visited by Barclay.
+pub(crate) const DECLARATIONS: &[(&str, &str)] = &[
+    ("output", "null"),
+    ("intervals", "null"),
+    ("exclude-intervals", "null"),
+    ("interval-set-rule", "UNION"),
+    ("interval-padding", "0"),
+    ("interval-exclusion-padding", "0"),
+    ("interval-merging-rule", "ALL"),
+    ("input", "null"),
+    ("read-validation-stringency", "SILENT"),
+    ("read-index", "null"),
+    ("reference", "null"),
+    ("sequence-dictionary", "null"),
+    ("seconds-between-progress-updates", "10.0"),
+    ("disable-sequence-dictionary-validation", "false"),
+    ("create-output-bam-index", "true"),
+    ("create-output-bam-md5", "false"),
+    ("output-cram-version", "3.1"),
+    ("create-output-variant-index", "true"),
+    ("create-output-variant-md5", "false"),
+    ("max-variants-per-shard", "0"),
+    ("lenient", "false"),
+    ("add-output-sam-program-record", "true"),
+    ("add-output-vcf-command-line", "true"),
+    ("cloud-prefetch-buffer", "40"),
+    ("cloud-index-prefetch-buffer", "-1"),
+    ("disable-bam-index-caching", "false"),
+    ("sites-only-vcf-output", "false"),
+    ("tmp-dir", "null"),
+    ("help", "false"),
+    ("version", "false"),
+    ("arguments_file", "null"),
+    ("showHidden", "false"),
+    ("verbosity", "INFO"),
+    ("QUIET", "false"),
+    ("use-jdk-deflater", "false"),
+    ("use-jdk-inflater", "false"),
+    ("gcs-max-retries", "20"),
+    ("gcs-project-for-requester-pays", ""),
+    ("gatk-config-file", "null"),
+    ("read-filter", "null"),
+    ("inverted-read-filter", "null"),
+    ("disable-read-filter", "null"),
+    ("disable-tool-default-read-filters", "false"),
+    ("ambig-filter-frac", "0.05"),
+    ("ambig-filter-bases", "null"),
+    ("read-filter-expression", "null"),
+    ("mate-too-distant-length", "1000"),
+    ("library", "null"),
+    ("keep-reverse-strand-only", "null"),
+    ("minimum-mapping-quality", "10"),
+    ("maximum-mapping-quality", "null"),
+    ("filter-too-short", "30"),
+    ("dont-require-soft-clips-both-ends", "false"),
+    ("max-clipped-bases", "1000"),
+    ("keep-intervals", "null"),
+    ("black-listed-lanes", "null"),
+    ("keep-read-group", "null"),
+    ("read-group-black-list", "null"),
+    ("max-soft-clipped-ratio", "null"),
+    ("max-soft-clipped-leading-trailing-ratio", "null"),
+    ("max-fragment-length", "1000000"),
+    ("min-fragment-length", "0"),
+    ("read-name", "null"),
+    ("sample", "null"),
+    ("read-filter-tag", "null"),
+    ("read-filter-tag-comp", "0.0"),
+    ("read-filter-tag-op", "EQUAL"),
+    ("max-read-length", "null"),
+    ("min-read-length", "1"),
+    ("platform-filter-name", "null"),
+    ("read-filter-max-hmer", "12"),
+];
+
 /// Shared read-tool startup and GATK argument declarations.
 pub(crate) mod cli {
     use crate::command_line_program::{Argument, Cardinality};
@@ -490,19 +892,30 @@ pub(crate) mod cli {
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub(crate) enum ReadTool {
         Header,
+        SampleName,
         CountReads,
         CountBases,
+        FlagStat,
+        Reads,
+        SplitReads,
     }
     impl ReadTool {
         pub(crate) fn name(self) -> &'static str {
             match self {
                 Self::Header => "PrintReadsHeader",
+                Self::SampleName => "GetSampleName",
                 Self::CountReads => "CountReads",
                 Self::CountBases => "CountBases",
+                Self::FlagStat => "FlagStat",
+                Self::Reads => "PrintReads",
+                Self::SplitReads => "SplitReads",
             }
         }
+        fn walks_reads(self) -> bool {
+            !matches!(self, Self::Header | Self::SampleName)
+        }
         fn counts(self) -> bool {
-            matches!(self, Self::CountReads | Self::CountBases)
+            matches!(self, Self::CountReads | Self::CountBases | Self::FlagStat)
         }
         fn default_filter(self) -> &'static str {
             "WellformedReadFilter"
@@ -512,8 +925,12 @@ pub(crate) mod cli {
                 Self::Header => {
                     "Prints the header from the input SAM/BAM/CRAM file to a textual output file"
                 }
+                Self::SampleName => crate::get_sample_name::SUMMARY,
                 Self::CountReads => crate::count_reads::SUMMARY,
                 Self::CountBases => crate::count_bases::SUMMARY,
+                Self::FlagStat => crate::flag_stat::SUMMARY,
+                Self::Reads => "Prints reads from the input SAM/BAM/CRAM file to the SAM/BAM/CRAM file.",
+                Self::SplitReads => crate::split_reads::SUMMARY,
             }
         }
     }
@@ -527,6 +944,8 @@ pub(crate) mod cli {
 
     #[allow(non_snake_case)]
     pub(crate) struct Options {
+        pub(crate) command_line: String,
+        pub(crate) split: crate::split_reads::SplitOptions,
         pub(crate) inputs: Vec<String>,
         pub(crate) readArguments: crate::required_read_input_argument_collection::RequiredReadInputArgumentCollection,
         pub(crate) referenceArguments: crate::optional_reference_input_argument_collection::OptionalReferenceInputArgumentCollection,
@@ -538,6 +957,7 @@ pub(crate) mod cli {
 
         pub(crate) tmp_dir: Option<String>,
         pub(crate) quiet: bool,
+        pub(crate) url_encode: bool,
         pub(crate) seconds_between_updates: Option<f64>,
         pub(crate) writers: crate::gatk_tool::WriterArguments,
         pub(crate) read_filters:
@@ -570,8 +990,9 @@ pub(crate) mod cli {
                 retries: Some(config.gcsMaxRetries()),
                 payer: Some(config.gcsProjectForRequesterPays().to_owned()),
                 readArguments: crate::required_read_input_argument_collection::RequiredReadInputArgumentCollection::new(env)?,
+                command_line: String::new(), split: Default::default(),
                 referenceArguments: Default::default(), inputs: Vec::new(),
-                tmp_dir: None, quiet: false, seconds_between_updates: None, writers: Default::default(), read_filters: Default::default(),
+                tmp_dir: None, quiet: false, url_encode: false, seconds_between_updates: None, writers: Default::default(), read_filters: Default::default(),
                 use_jdk_inflater: None,use_jdk_deflater: None,disable_bam_index_caching: None,
                 sequence_dictionary_validation_arguments: Default::default(),output:None,intervals:Default::default(),master:None
             };
@@ -624,6 +1045,7 @@ pub(crate) mod cli {
                         }
                     }
                     "QUIET" => opt.quiet = boolean,
+                    "use-url-encoding" => opt.url_encode = boolean,
                     "tmp-dir" => opt.tmp_dir = val.map(str::to_owned),
                     "output" => opt.output = val.map(str::to_owned),
                     "sequence-dictionary" => opt.master = val.map(str::to_owned),
@@ -632,8 +1054,12 @@ pub(crate) mod cli {
                     }
                     "exclude-intervals" => opt.intervals.excludeIntervalStrings = values,
                     "disable-bam-index-caching" => opt.disable_bam_index_caching = Some(boolean),
+                    "split-sample" => opt.split.sample = boolean,
+                    "split-read-group" => opt.split.read_group = boolean,
+                    "split-library-name" => opt.split.library = boolean,
                     "disable-sequence-dictionary-validation" => {
-                        opt.sequence_dictionary_validation_arguments.disableSequenceDictionaryValidation = boolean
+                        opt.sequence_dictionary_validation_arguments
+                            .disableSequenceDictionaryValidation = boolean
                     }
                     "use-jdk-deflater" => opt.use_jdk_deflater = Some(boolean),
                     "use-jdk-inflater" => opt.use_jdk_inflater = Some(boolean),
@@ -784,7 +1210,7 @@ pub(crate) mod cli {
             .iter()
             .any(|a| matches!(a.as_str(), "-version" | "--version"))
         {
-            println!("The Genome Analysis Toolkit (GATK) v4.7.0.0\nHTSJDK Version: 5.0.0\nPicard Version: 3.5.0");
+            crate::main_program::print_version_to_system_out(env)?;
             return Ok(());
         }
         crate::logging_utils::initialize(env)?;
@@ -800,17 +1226,31 @@ pub(crate) mod cli {
                 _ => true,
             })
             .collect::<Vec<_>>();
-        if tool != ReadTool::Header {
+        if tool == ReadTool::SplitReads {
+            fields.extend_from_slice(crate::split_reads::ARGUMENTS);
+        }
+        if tool == ReadTool::SampleName {
+            fields.push(crate::get_sample_name::URL_ENCODING);
+            if let Some(f) = fields.iter_mut().find(|f| f.name == "output") {
+                f.doc = crate::get_sample_name::OUTPUT_DOC;
+            }
+        } else if tool.walks_reads() {
             if let Some(f) = fields.iter_mut().find(|f| f.name == "output") {
                 if tool.counts() {
                     f.doc = "Optional output file";
                     f.cardinality = Cardinality::Optional;
+                } else if tool == ReadTool::SplitReads {
+                    f.doc = "The directory to output SAM/BAM/CRAM files.";
                 } else {
                     f.doc = "Write output to this file";
                 }
             }
         }
-        let parsed = crate::command_line_program::parseArgs(env,&fields,&args);
+        let writes_reads = matches!(tool, ReadTool::Reads | ReadTool::SplitReads);
+        let mut display = crate::command_line_program::ArgumentDisplay::default();
+        let parsed = crate::command_line_program::parseWithDisplay(
+            env, &fields, args, writes_reads.then_some(&mut display),
+        );
         use crate::command_line_program::ParsedArguments;
         let mut enabled = None;
         let options = match parsed {
@@ -820,12 +1260,41 @@ pub(crate) mod cli {
                 return Ok(());
             }
             Ok(ParsedArguments::Version) => {
-                eprintln!("Version:4.7.0.0");
+                eprintln!("Version:{}", crate::runtime_utils::getVersion(env)?);
                 println!("Tool returned:\n0");
                 return Ok(());
             }
             Ok(ParsedArguments::Values(v,tags)) => {
-                Options::parse(env, &fields, &config, Some(tool), v, tags, &mut enabled)
+                // The command line is needed only by getHeaderForSAMWriter's program record.
+                let omit_program = v.iter().any(|(arg, values)| {
+                    arg.name == "add-output-sam-program-record"
+                        && values.first().is_some_and(|value| value.eq_ignore_ascii_case("false"))
+                });
+                let cmd = if writes_reads && !omit_program {
+                    let split_declarations;
+                    let declarations = if tool == ReadTool::SplitReads {
+                        split_declarations =
+                            crate::split_reads::commandLineDeclarations(super::DECLARATIONS);
+                        &split_declarations[..]
+                    } else {
+                        super::DECLARATIONS
+                    };
+                    crate::command_line_program::getCommandLine(
+                        env,
+                        tool.name(),
+                        declarations,
+                        &fields,
+                        &config,
+                        &v,
+                        &display,
+                    )?
+                } else {
+                    String::new()
+                };
+                Options::parse(env, &fields, &config, Some(tool), v, tags, &mut enabled).map(|mut o| {
+                    o.command_line = cmd;
+                    o
+                })
             }
             Err(e) => Err(e),
         };
@@ -900,7 +1369,7 @@ pub(crate) mod cli {
                 }
             }
             let mut engine = None;
-            let mut count_result = None;
+            let mut tool_result = None;
             let execution = (|| -> Result<()> {
                 toolInfo(env, &owner, "Initializing engine")?;
                 let mut meter = {
@@ -911,7 +1380,7 @@ pub(crate) mod cli {
                         "CommandLineProgram.java",
                         148,
                     )]);
-                    let _walker = (tool != ReadTool::Header).then(|| {
+                    let _walker = (tool.walks_reads()).then(|| {
                         CallerScope::enter(&[Site::new(
                             "org.broadinstitute.hellbender.engine.ReadWalker",
                             "onStartup",
@@ -919,14 +1388,20 @@ pub(crate) mod cli {
                             51,
                         )])
                     });
-                    engine = Some(GATKTool::onStartup(env, &options)?);
+                    engine = Some(GATKTool::onStartup(env, &options).map_err(|error| {
+                        if env.exception_check().unwrap_or(false) {
+                            crate::java_stack_trace::diagnostic(env, error, &CallerScope::frames())
+                        } else {
+                            error
+                        }
+                    })?);
                     let _start = CallerScope::enter(&[Site::new(
                         "org.broadinstitute.hellbender.engine.GATKTool",
                         "onStartup",
                         "GATKTool.java",
                         756,
                     )]);
-                    let label = if tool != ReadTool::Header {
+                    let label = if tool.walks_reads() {
                         "reads"
                     } else {
                         crate::progress_meter::ProgressMeter::DEFAULT_RECORD_LABEL
@@ -941,7 +1416,7 @@ pub(crate) mod cli {
                         crate::java_stack_trace::diagnostic(env, e, &CallerScope::frames())
                     })?
                 };
-                if tool != ReadTool::Header {
+                if tool.walks_reads() {
                     let active = engine.as_ref().expect("initialized");
                     if active.bounds.is_some() {
                         active.reads.setTraversalBounds(env, &options.inputs)?;
@@ -958,6 +1433,26 @@ pub(crate) mod cli {
                 toolInfo(env, &owner, "Done initializing engine")?;
                 let active = engine.as_ref().expect("initialized");
                 match tool {
+                    ReadTool::FlagStat => {
+                        let mut stats = crate::flag_stat::FlagStat::default();
+                        let header = active.getHeaderForReads(env)?;
+                        meter.start(env)?;
+                        {
+                            let _work = crate::java_stack_trace::CallerScope::enter(&[
+                                crate::java_stack_trace::Site::new(
+                                    "org.broadinstitute.hellbender.engine.GATKTool",
+                                    "doWork", "GATKTool.java", 1126,
+                                ),
+                            ]);
+                            crate::read_walker::traverse(
+                                env, active, &options, &header, &owner, &mut meter,
+                                |read| stats.apply(read),
+                            )?;
+                        }
+                        meter.stop(env)?;
+                        tool_result = Some(stats.onTraversalSuccess(env, options.output.as_deref())?);
+                        return Ok(());
+                    }
                     ReadTool::CountReads | ReadTool::CountBases => {
                         let mut count = 0_i64;
                         let header = active.getHeaderForReads(env)?;
@@ -1004,8 +1499,24 @@ pub(crate) mod cli {
                                 count,
                             )?;
                         }
-                        count_result = Some(count);
+                        tool_result = Some(count.to_string());
                         return Ok(());
+                    }
+                    ReadTool::SampleName => {
+                        crate::get_sample_name::on_traversal_start(
+                            env,
+                            active,
+                            options.output.as_deref().expect("validated output"),
+                            options.url_encode,
+                        )?;
+                        meter.start(env)?;
+                        return meter.stop(env);
+                    }
+                    ReadTool::SplitReads => {
+                        return crate::split_reads::doWork(env, active, &options, &mut meter)
+                    }
+                    ReadTool::Reads => {
+                        return super::doWork::<crate::print_reads::PrintReads>(env, active, &options, &mut meter)
                     }
                     ReadTool::Header => {}
                 }
@@ -1032,8 +1543,8 @@ pub(crate) mod cli {
                 printCompletion(env, &owner, &start)
             };
             execution.and(shutdown).and(closed).and(done)?;
-            if let Some(count) = count_result {
-                println!("Tool returned:\n{count}");
+            if let Some(result) = tool_result {
+                crate::command_line_program::system_line(env, "out", &format!("Tool returned:\n{result}"))?;
             }
             Ok(())
         })();
@@ -1045,7 +1556,7 @@ pub(crate) mod cli {
             if status == 1 || status == 2 {
                 Failure(status, crate::command_line_program::diagnosticMessage(env, status, message, trace))
             } else {
-                let message = if tool != ReadTool::Header {
+                let message = if tool.walks_reads() {
                     message
                         .strip_prefix("Java exception was thrown: ")
                         .unwrap_or(&message)
@@ -1288,7 +1799,19 @@ pub(crate) fn getDefaultToolVCFHeaderLines<'j>(
         )?
         .l()?;
     let date = crate::utils::getDateTimeForDisplay(env, &date)?;
+    let version = crate::runtime_utils::getVersion(env)?;
     crate::gatk_variant_context_utils::getDefaultVCFHeaderLines(
-        env, "GATK", tool, "4.7.0.0", &date, command,
+        env, "GATK", tool, &version, &date, command,
     )
+}
+
+/// Share the resolved annotation instances with the caller.
+pub(crate) fn makeVariantAnnotations(
+    useVariantAnnotations: bool,
+    plugin: &crate::gatk_annotation_plugin_descriptor::GATKAnnotationPluginDescriptor,
+) -> Result<impl Iterator<Item = &'static str> + '_> {
+    if !useVariantAnnotations {
+        return Err(Failure(3, "org.broadinstitute.hellbender.exceptions.GATKException: Tool requested variant annotations but has not overridden 'useVariantAnnotations()' to return true".to_owned()));
+    }
+    Ok(plugin.getResolvedInstances())
 }

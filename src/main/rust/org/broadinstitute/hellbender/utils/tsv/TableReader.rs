@@ -299,7 +299,13 @@ impl<'j> TableReader<'j> {
         };
         table
             .findAndProcessHeaderLine(env)
-            .map_err(|e| e.at_runtime(&[site("<init>", 196), site("<init>", 160)]))?;
+            .map_err(|mut error| {
+                let frames = [site("<init>",196), site("<init>",160)];
+                if let Some(trace) = error.2.as_mut() {
+                    *trace=frames.iter().fold(Failure(3,std::mem::take(trace)),|e,s|s.native(e)).1;
+                }
+                error.at_runtime(&frames)
+            })?;
         Ok(table)
     }
     fn formatException(&self, env: &mut JNIEnv, msg: &str) -> HtsResult<Failure> {
@@ -359,7 +365,9 @@ impl<'j> TableReader<'j> {
             ])
         })?
         else {
-            return Err(self.formatException(env, "premature end of table: header line not found")?);
+            return Err(self.formatException(env, "premature end of table: header line not found")?
+                .with_java_trace("org.broadinstitute.hellbender.exceptions.UserException$BadInput",
+                    &[site("formatException",237),site("findAndProcessHeaderLine",209)]));
         };
         if columns.is_empty() {
             return Err(Failure(

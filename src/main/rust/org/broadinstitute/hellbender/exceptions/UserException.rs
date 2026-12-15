@@ -1,4 +1,38 @@
-//! GATK 4.7.0.0 UserException. Only the path-based BadTempDir constructor is ported.
+//! GATK 4.7.0.0 UserException constructors used by engine file and temporary-directory diagnostics.
+use crate::java_stack_trace::{self, CallerScope, Site};
+use crate::reference_types::{DetailedFailure, Failure, HtsResult};
+use jni::{objects::JObject, JNIEnv};
+
+/// Preserve the original JDK or HTSJDK exception as the cause of a GATK file
+/// exception. The Java printer retains provider frames and elides shared callers.
+pub(crate) fn file_error(
+    env: &mut JNIEnv,
+    class: &'static str,
+    message: String,
+    cause: &JObject,
+    cause_site: impl Into<Option<Site>>,
+    throw_site: Site,
+) -> HtsResult<Failure> {
+    if !crate::main_program::printStackTraceOnUserExceptions(env)? {
+        return Ok(Failure(2, message));
+    }
+    crate::gatk_path::install(env)?;
+    let detail = env.new_string(&message)?;
+    let wrapper = env.new_object(
+        class,
+        "(Ljava/lang/String;Ljava/lang/Throwable;)V",
+        &[(&detail).into(), cause.into()],
+    )?;
+    // A reader closed by with_close already carries its logical call site.
+    if let Some(site) = cause_site.into() {
+        java_stack_trace::add_frames(env, cause, &[site])?;
+    }
+    java_stack_trace::add_frames(env, &wrapper, &[throw_site])?;
+    env.throw(jni::objects::JThrowable::from(wrapper))?;
+    let trace = java_stack_trace::diagnostic(env, Failure(2, message.clone()), &CallerScope::frames());
+    Ok(DetailedFailure(2, message, Some(trace.1)))
+}
+
 #[allow(non_snake_case)]
 pub(crate) mod BadTempDir {
     use crate::java_stack_trace::{self, CallerScope, Site};

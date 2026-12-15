@@ -66,6 +66,10 @@ impl Site {
         )?)
     }    // Java callback invocations already carry a native frame at the true position of the call.
     // Replace that frame while preserving the actual JDK provider and stream frames around it.
+    /// Attach the catch location to the newly constructed wrapper only; the lower cause retains its throw site.
+    pub(crate) fn attach(self,env:&mut JNIEnv,throwable:&JObject)->HtsResult<()> {
+        add_frames(env,throwable,&[self])
+    }
     pub(crate) fn callback_frame(self, env: &mut JNIEnv, throwable: &JObject) -> HtsResult<()> {
         let stack = JObjectArray::from(
             env.call_method(
@@ -304,6 +308,98 @@ pub(crate) fn wrap_native_cause(
     Ok(Failure(3, logical_class.into()))
 }
 
+pub(crate) const SHOULD_NEVER_REACH_HERE: &str =
+    "org.broadinstitute.hellbender.exceptions.GATKException$ShouldNeverReachHereException";
+
+thread_local! { static RESOURCE_EXCEPTION: std::cell::RefCell<Option<Option<(jni::objects::GlobalRef, String)>>> = const { std::cell::RefCell::new(None) }; }
+
+/// Keep the actual throwable when a try-with-resources body and close can both fail.
+pub(crate) fn capture_diagnostic<T>(
+    body: impl FnOnce() -> T,
+) -> (T, Option<(jni::objects::GlobalRef, String)>) {
+    RESOURCE_EXCEPTION.with(|slot| {
+        let previous = slot.replace(Some(None));
+        let result = body();
+        (result, slot.replace(previous).flatten())
+    })
+}
+
+/// Frames created for Rust read-walker methods belong to the same application
+/// loader and module as GATK's JVM-visible UserException. On JDK 17 the
+/// Throwable API exposes that loader even though printStackTrace omits it.
+fn prepare_writer_throwable(env: &mut JNIEnv, thrown: &JObject) -> HtsResult<()> {
+    let bean = env.find_class("com/sun/management/HotSpotDiagnosticMXBean")?;
+    let control = env.call_static_method("java/lang/management/ManagementFactory", "getPlatformMXBean",
+        "(Ljava/lang/Class;)Ljava/lang/management/PlatformManagedObject;", &[(&bean).into()])?.l()?;
+    let mut option = |name: &str| -> HtsResult<String> {
+        let name = env.new_string(name)?;
+        let value = env.call_method(&control, "getVMOption",
+            "(Ljava/lang/String;)Lcom/sun/management/VMOption;", &[(&name).into()])?.l()?;
+        text(env, &value, "getValue")
+    };
+    let limit = if option("StackTraceInThrowable")? == "false" {
+        0
+    } else {
+        match option("MaxJavaStackTraceDepth")?.parse::<i32>() {
+            Ok(0) => i32::MAX,
+            Ok(depth) => depth,
+            Err(_) => return Err("Invalid MaxJavaStackTraceDepth".into()),
+        }
+    };
+    let class = env.find_class("org/broadinstitute/hellbender/exceptions/UserException")?;
+    let loader = env.call_method(&class, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?.l()?;
+    let loader_name = env.call_method(&loader, "getName", "()Ljava/lang/String;", &[])?.l()?;
+    let visited = env.new_object("java/util/IdentityHashMap", "()V", &[])?;
+    visit_graph(env, thrown, &visited, &mut |env, node| {
+        let frames = JObjectArray::from(env.call_method(node, "getStackTrace",
+            "()[Ljava/lang/StackTraceElement;", &[])?.l()?);
+        let count = env.get_array_length(&frames)?.min(limit);
+        let stack = env.new_object_array(count, "java/lang/StackTraceElement", JObject::null())?;
+        for i in 0..count {
+            let frame = env.get_object_array_element(&frames, i)?;
+            let frame = env.auto_local(frame);
+            if text(env, &frame, "getClassName")?.starts_with("org.broadinstitute.hellbender.")
+                && env.call_method(&frame, "getClassLoaderName", "()Ljava/lang/String;", &[])?.l()?.is_null()
+            {
+                // These are our own Site::element instances built from the four-argument
+                // constructor. The JDK computes its own display flags from the defining class.
+                env.set_field(&frame, "classLoaderName", "Ljava/lang/String;", (&loader_name).into())?;
+                env.set_field(&frame, "declaringClassObject", "Ljava/lang/Class;", (&class).into())?;
+                env.call_method(&frame, "computeFormat", "()V", &[])?;
+            }
+            env.set_object_array_element(&stack, i, &frame)?;
+        }
+        env.call_method(node, "setStackTrace", "([Ljava/lang/StackTraceElement;)V", &[(&stack).into()])?;
+        Ok(())
+    })
+}
+
+pub(crate) fn finish_writer_resource(
+    env: &mut JNIEnv,
+    result: HtsResult<()>,
+    primary: Option<(jni::objects::GlobalRef, String)>,
+    closed: HtsResult<()>,
+    secondary: Option<(jni::objects::GlobalRef, String)>,
+) -> HtsResult<()> {
+    if result.is_ok() && closed.is_ok() { return Ok(()); }
+    if let Some((thrown, _)) = &primary { prepare_writer_throwable(env, thrown.as_obj())?; }
+    if let Some((thrown, _)) = &secondary { prepare_writer_throwable(env, thrown.as_obj())?; }
+    if let (Some((thrown, _)), Some((other, _))) = (&primary, &secondary) {
+        env.call_method(thrown, "addSuppressed", "(Ljava/lang/Throwable;)V", &[other.as_obj().into()])?;
+    }
+    let source = if result.is_err() { primary } else { secondary };
+    let failure = result.and(closed);
+    let (Some((thrown, logical_class)), Err(error)) = (source, &failure) else { return failure; };
+    let original = env.new_local_ref(&thrown)?;
+    env.throw(jni::objects::JThrowable::from(original))?;
+    let rendered = diagnostic(env, Failure(error.0, logical_class), &[]);
+    if error.0 == 2 {
+        let reason = text(env, thrown.as_obj(), "getMessage")?;
+        return Err(crate::reference_types::DetailedFailure(2, reason, Some(rendered.1)));
+    }
+    Err(rendered)
+}
+
 pub(crate) fn diagnostic(env: &mut JNIEnv, error: Failure, frames: &[Site]) -> Failure {
     if !env.exception_check().unwrap_or(false) {
         return frames.iter().fold(error, |e, site| site.native(e));
@@ -312,6 +408,12 @@ pub(crate) fn diagnostic(env: &mut JNIEnv, error: Failure, frames: &[Site]) -> F
         extend_pending(env, frames)?;
         let throwable = env.exception_occurred()?;
         env.exception_clear()?;
+        RESOURCE_EXCEPTION.with(|slot| -> HtsResult<()> {
+            if let Some(target) = slot.borrow_mut().as_mut() {
+                *target = Some((env.new_global_ref(&throwable)?, error.1.clone()));
+            }
+            Ok(())
+        })?;
         let writer = env.new_object("java/io/StringWriter", "()V", &[])?;
         let printer = env.new_object(
             "java/io/PrintWriter",
@@ -329,7 +431,7 @@ pub(crate) fn diagnostic(env: &mut JNIEnv, error: Failure, frames: &[Site]) -> F
         let trace = trace.strip_suffix('\n').unwrap_or(&trace);
         if matches!(
             error.1.as_str(),
-            GATK_EXCEPTION | READ_ATTRIBUTE_TYPE_MISMATCH | crate::user_exception::BadTempDir::CLASS
+            GATK_EXCEPTION | READ_ATTRIBUTE_TYPE_MISMATCH | SHOULD_NEVER_REACH_HERE | crate::user_exception::BadTempDir::CLASS
         ) {
             let suffix = trace
                 .strip_prefix("java.lang.RuntimeException")
@@ -386,5 +488,52 @@ impl CallerScope {
 impl Drop for CallerScope {
     fn drop(&mut self) {
         CALLERS.with(|v| v.borrow_mut().truncate(self.0));
+    }
+}
+
+/// Java try-with-resources preserves a primary failure and suppresses a failed close.
+pub(crate) fn with_close<'j, T>(
+    env: &mut JNIEnv<'j>,
+    stream: &JObject,
+    close_lines: (Site, Site),
+    body: impl FnOnce(&mut JNIEnv<'j>) -> HtsResult<T>,
+) -> HtsResult<T> {
+    let outcome = body(env);
+    let pending = if env.exception_check()? {
+        let exc = env.exception_occurred()?;
+        env.exception_clear()?;
+        Some(exc)
+    } else {
+        None
+    };
+    let close_line = if outcome.is_ok() {
+        close_lines.0
+    } else {
+        close_lines.1
+    };
+    let close = env
+        .call_method(stream, "close", "()V", &[])
+        .at(env, close_line);
+    if let Some(primary) = pending {
+        if env.exception_check()? {
+            let suppressed = env.exception_occurred()?;
+            env.exception_clear()?;
+            env.call_method(
+                &primary,
+                "addSuppressed",
+                "(Ljava/lang/Throwable;)V",
+                &[(&suppressed).into()],
+            )?;
+        }
+        env.throw(primary)?;
+    } else if outcome.is_err() && close.is_err() && env.exception_check()? {
+        env.exception_clear()?;
+    }
+    match outcome {
+        Ok(v) => {
+            close?;
+            Ok(v)
+        }
+        Err(err) => Err(err),
     }
 }

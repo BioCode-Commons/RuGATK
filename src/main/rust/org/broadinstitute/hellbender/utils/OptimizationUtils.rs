@@ -11,6 +11,20 @@ pub(crate) fn max(
     absoluteTolerance: f64,
     maxEvaluations: i32,
 ) -> HtsResult<(f64, f64)> {
+    max_with_objective(env, "org/rugatk/bindings/ContaminationBindings$Objective", min, max, guess,
+                       relativeTolerance, absoluteTolerance, maxEvaluations)
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn max_with_objective(
+    env: &mut JNIEnv,
+    class: &str,
+    min: f64,
+    max: f64,
+    guess: f64,
+    relativeTolerance: f64,
+    absoluteTolerance: f64,
+    maxEvaluations: i32,
+) -> HtsResult<(f64, f64)> {
     env.with_local_frame(32, |env| {
         let optimizer = env.new_object(
             "org/apache/commons/math3/optim/univariate/BrentOptimizer", "(DD)V",
@@ -21,7 +35,7 @@ pub(crate) fn max(
             &[min.into(), max.into(), guess.into()],
         )?;
         let callback = env.new_object(
-            "org/rugatk/bindings/ContaminationBindings$Objective", "()V", &[],
+            class, "()V", &[],
         )?;
         let objective = env.new_object(
             "org/apache/commons/math3/optim/univariate/UnivariateObjectiveFunction",

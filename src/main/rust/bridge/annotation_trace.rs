@@ -19,7 +19,7 @@ pub(crate) fn null_error<T>(env: &mut JNIEnv, detail: &str) -> Result<T> {
     Err(Error::JavaException)
 }
 
-fn vm_option(env: &mut JNIEnv, key: &str) -> Result<String> {
+pub(crate) fn vm_option(env: &mut JNIEnv, key: &str) -> Result<String> {
     use jni::objects::JString;
     let ty = env.find_class("com/sun/management/HotSpotDiagnosticMXBean")?;
     let bean = env

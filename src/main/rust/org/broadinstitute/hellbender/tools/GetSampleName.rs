@@ -1,84 +1,181 @@
-//! Sample names from read group metadata, following tools/GetSampleName.java.
+//! GetSampleName reads the merged header during GATKTool.onTraversalStart.
+//! The tool requires reads but never traverses the individual records.
+use crate::{
+    command_line_program::{Argument, Cardinality},
+    gatk_tool::{cli, GATKTool},
+    java_stack_trace::{self, CallerScope, Site},
+    reference_types::{exception_if, Failure, HtsResult},
+};
+use jni::{objects::JObject, JNIEnv};
 
-use std::{collections::HashSet, fmt::Write, fs};
+pub(crate) const SUMMARY: &str = "Emit a single sample name from the bam header into an output file. The sample name is that in the read group (RG) sample (SM) field";
+pub(crate) const OUTPUT_DOC: &str = "Output file with only the sample name in it.";
+pub(crate) const URL_ENCODING: Argument = Argument {
+    name: "use-url-encoding",
+    short: "encode",
+    kind: "Boolean",
+    cardinality: Cardinality::Bool,
+    doc: "Apply URL encoding to convert spaces and other special characters in sample name.",
+};
 
-fn encode_name(name: &str) -> String {
-    let mut encoded = String::new();
-    for byte in name.bytes() {
-        match byte {
-            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'*' => {
-                encoded.push(char::from(byte))
-            }
-            b' ' => encoded.push('+'),
-            _ => write!(encoded, "%{byte:02X}").expect("writing to a String"),
-        }
+fn site(line: i32) -> Site {
+    Site::new(
+        "org.broadinstitute.hellbender.tools.GetSampleName",
+        "onTraversalStart",
+        "GetSampleName.java",
+        line,
+    )
+}
+
+fn user_error(message: String, line: i32, class: &str) -> Failure {
+    let mut sites = vec![site(line)];
+    sites.extend(CallerScope::frames());
+    Failure(2, message).with_java_trace(class, &sites)
+}
+
+fn bad_input(message: &str, line: i32) -> Failure {
+    user_error(
+        format!("Bad input: {message}"),
+        line,
+        "org.broadinstitute.hellbender.exceptions.UserException$BadInput",
+    )
+}
+
+fn samples<'j>(env: &mut JNIEnv<'j>, header: &JObject) -> HtsResult<JObject<'j>> {
+    let groups = if header.is_null() {
+        JObject::null()
+    } else {
+        env.call_method(header, "getReadGroups", "()Ljava/util/List;", &[])?
+            .l()?
+    };
+    if groups.is_null() {
+        return Err(bad_input(
+            "The given input bam has no header or no read groups.  Cannot determine a sample name.",
+            85,
+        ));
     }
-    encoded
+    let count = env.call_method(&groups, "size", "()I", &[])?.i()?;
+    if count == 0 {
+        return Err(bad_input("The given bam input has no sample names.", 91));
+    }
+    // Stream.distinct() preserves encounter order, including a possible null SM.
+    let names = env.new_object("java/util/LinkedHashSet", "()V", &[])?;
+    for index in 0..count {
+        env.with_local_frame(8, |env| -> HtsResult<()> {
+            let group = env
+                .call_method(&groups, "get", "(I)Ljava/lang/Object;", &[index.into()])?
+                .l()?;
+            let sample = env
+                .call_method(group, "getSample", "()Ljava/lang/String;", &[])?
+                .l()?;
+            env.call_method(&names, "add", "(Ljava/lang/Object;)Z", &[(&sample).into()])?;
+            Ok(())
+        })?;
+    }
+    Ok(names)
+}
+
+fn write_samples(
+    env: &mut JNIEnv,
+    names: &JObject,
+    writer: &JObject,
+    encode: bool,
+) -> HtsResult<()> {
+    let iter = env
+        .call_method(names, "iterator", "()Ljava/util/Iterator;", &[])?
+        .l()?;
+    let delimiter = env.new_string("\n")?;
+    let joined = env.new_object(
+        "java/util/StringJoiner",
+        "(Ljava/lang/CharSequence;)V",
+        &[(&delimiter).into()],
+    )?;
+    let charset = if encode {
+        env.new_string("UTF-8")?.into()
+    } else {
+        JObject::null()
+    };
+    while env.call_method(&iter, "hasNext", "()Z", &[])?.z()? {
+        env.with_local_frame(8, |env| -> HtsResult<()> {
+            let mut sample = env
+                .call_method(&iter, "next", "()Ljava/lang/Object;", &[])?
+                .l()?;
+            if encode {
+                sample = env
+                    .call_static_method(
+                        "java/net/URLEncoder",
+                        "encode",
+                        "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                        &[(&sample).into(), (&charset).into()],
+                    )?
+                    .l()?;
+            }
+            env.call_method(
+                &joined,
+                "add",
+                "(Ljava/lang/CharSequence;)Ljava/util/StringJoiner;",
+                &[(&sample).into()],
+            )?;
+            Ok(())
+        })?;
+    }
+    let text = env
+        .call_method(joined, "toString", "()Ljava/lang/String;", &[])?
+        .l()?;
+    env.call_method(writer, "write", "(Ljava/lang/String;)V", &[(&text).into()])?;
+    Ok(())
+}
+
+pub(crate) fn on_traversal_start<'j>(
+    env: &mut JNIEnv<'j>,
+    engine: &GATKTool<'j>,
+    output: &str,
+    encode: bool,
+) -> HtsResult<()> {
+    let _work = CallerScope::enter(&[Site::new(
+        "org.broadinstitute.hellbender.engine.GATKTool",
+        "doWork",
+        "GATKTool.java",
+        1124,
+    )]);
+    let header = engine.getHeaderForReads(env)?;
+    let names = samples(env, &header)?;
+    // The original opens the writer after deduplication and before encoding.
+    let result = (|| -> HtsResult<()> {
+        let stream = crate::gatk_path::getOutputStream(env, output).map_err(|e| {
+            let e = Site::new(
+                "org.broadinstitute.hellbender.engine.GATKPath",
+                "getOutputStream",
+                "GATKPath.java",
+                126,
+            )
+            .callback_error(env, e);
+            site(94).propagates(env, e)
+        })?;
+        let writer = env.new_object(
+            "java/io/OutputStreamWriter",
+            "(Ljava/io/OutputStream;)V",
+            &[(&stream).into()],
+        )?;
+        let body = write_samples(env, &names, &writer, encode);
+        crate::record_table::finish(env, body, |env| {
+            env.call_method(&writer, "close", "()V", &[])?;
+            Ok(())
+        })
+    })();
+    if result.is_err() && exception_if(env, "java/io/IOException")?.is_some() {
+        return Err(user_error(
+            format!("Could not write to output file {output}."),
+            100,
+            "org.broadinstitute.hellbender.exceptions.UserException",
+        ));
+    }
+    result.map_err(|error| java_stack_trace::diagnostic(env, error, &CallerScope::frames()))
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
-    execute(args).map_err(|e| e.1)
-}
-pub(crate) fn execute(args: &[String]) -> crate::reference_types::HtsResult<()> {
-    let mut encode = false;
-    let mut common = Vec::new();
-    let mut args = args.iter().peekable();
-    while let Some(arg) = args.next() {
-        if matches!(arg.as_str(), "--use-url-encoding" | "-encode") {
-            encode = match args.peek().map(|s| s.as_str()) {
-                Some("false") | Some("true") => args.next().is_some_and(|v| v == "true"),
-                _ => true,
-            };
-        } else {
-            common.push(arg.clone());
-        }
-    }
-    let (header, output) = crate::read_walker::header_and_output(&common)?;
-    let mut seen = HashSet::new();
-    let mut names = Vec::new();
-    for sample in &header.samples {
-        let name = sample.as_deref();
-        if seen.insert(name) {
-            let name = match name {
-                Some(name) => name,
-                None if encode => return Err("Cannot URL-encode a missing sample name".into()),
-                None => "null",
-            };
-            names.push(if encode {
-                encode_name(name)
-            } else {
-                name.to_owned()
-            });
-        }
-    }
-    if names.is_empty() {
-        return Err(crate::reference_types::Failure(
-            2,
-            "Bad input: The given bam input has no sample names.".into(),
-        ));
-    }
-    let value = names.join("\n");
-    if !output.starts_with("file:") && fs::write(output, &value).is_ok() {
-        return Ok(());
-    }
-    crate::read_runtime::with_jvm(|env| {
-        use crate::reference_types::{hts_path, nio, text, Failure};
-        let h = hts_path(env, output)?;
-        let path = nio(env, &h)?;
-        if output.starts_with("file:")
-            && crate::optional_text_output::print(env, Some(output), &value).is_ok()
-        {
-            return Ok(());
-        }
-        let uri = env
-            .call_method(&path, "toUri", "()Ljava/net/URI;", &[])?
-            .l()?;
-        Err(Failure(
-            3,
-            format!(
-                "java.lang.RuntimeException: Could not open output stream for {output} (as URI {})",
-                text(env, &uri, "toString")?
-            ),
-        ))
+    crate::read_runtime::with_header_jvm(|env| {
+        cli::execute_in_jvm(cli::ReadTool::SampleName, args.to_vec(), env)
     })
+    .map_err(|e| e.1)
 }

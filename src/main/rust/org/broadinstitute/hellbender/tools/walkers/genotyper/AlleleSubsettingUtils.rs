@@ -212,3 +212,321 @@ pub fn addInfoFieldAnnotations(
     )?;
     Ok(())
 }
+
+#[cfg(feature = "htsjdk-jni")]
+#[allow(non_snake_case)]
+mod annotation_lists {
+    use jni::{
+        errors::{Error, Result},
+        objects::JObject,
+        JNIEnv,
+    };
+
+    pub fn remapRLengthList<'j>(
+        env: &mut JNIEnv<'j>,
+        original: &JObject,
+        indices: &[i32],
+        filler: &JObject,
+    ) -> Result<JObject<'j>> {
+        remapList(env, original, indices, 0, filler)
+    }
+
+    pub fn remapALengthList<'j>(
+        env: &mut JNIEnv<'j>,
+        original: &JObject,
+        indices: &[i32],
+        filler: &JObject,
+    ) -> Result<JObject<'j>> {
+        remapList(env, original, indices, 1, filler)
+    }
+
+    fn remapList<'j>(
+        env: &mut JNIEnv<'j>,
+        original: &JObject,
+        indices: &[i32],
+        offset: i32,
+        filler: &JObject,
+    ) -> Result<JObject<'j>> {
+        if original.is_null() {
+            env.throw_new(
+                "java/lang/IllegalArgumentException",
+                "Null object is not allowed here.",
+            )?;
+            return Err(Error::JavaException);
+        }
+        let result = env.new_object("java/util/ArrayList", "()V", &[])?;
+        for (dest, &old) in indices.iter().skip(offset as usize).enumerate() {
+            // A fields omit the reference entry. An absent high index receives the
+            // filler; a negative index is still passed to the original List.get.
+            let size = env.call_method(original, "size", "()I", &[])?.i()?;
+            let mapped;
+            let item = if old >= size.wrapping_add(offset) {
+                filler
+            } else {
+                let item = env
+                    .call_method(
+                        original,
+                        "get",
+                        "(I)Ljava/lang/Object;",
+                        &[old.wrapping_sub(offset).into()],
+                    )?
+                    .l()?;
+                mapped = env.auto_local(item);
+                &*mapped
+            };
+            env.call_method(
+                &result,
+                "add",
+                "(ILjava/lang/Object;)V",
+                &[(dest as i32).into(), item.into()],
+            )?;
+        }
+        Ok(result)
+    }
+}
+#[cfg(feature = "htsjdk-jni")]
+pub use annotation_lists::{remapALengthList, remapRLengthList};
+
+/// Primitive equivalent of remapRLengthList with zero as the filler.
+/// A missing high index gets zero; a negative list index is an error.
+#[allow(non_snake_case)]
+pub fn generateAD(
+    originalAD: &[i32],
+    indexesOfRelevantAlleles: &[i32],
+) -> Result<Vec<i32>, String> {
+    indexesOfRelevantAlleles.iter().map(|&index|{
+        if index<0{
+            return Err(format!("java.lang.IndexOutOfBoundsException: Index {index} out of bounds for length {}",originalAD.len()));
+        }
+        Ok(originalAD.get(index as usize).copied().unwrap_or_default())
+    }).collect()
+}
+
+#[cfg(feature = "htsjdk-jni")]
+#[allow(non_snake_case)]
+mod gvcf {
+    use crate::{
+        genotype_index_calculator::in_process::indexOfFirstGenotypeWithAllele,
+        instance_method::invoke,
+    };
+    use jni::{
+        errors::Error,
+        objects::{JIntArray, JObject},
+        JNIEnv,
+    };
+
+    #[derive(Debug)]
+    pub enum MappingError {
+        Jni(Error),
+        UserException(String),
+        Java(String),
+    }
+    impl From<Error> for MappingError {
+        fn from(value: Error) -> Self {
+            Self::Jni(value)
+        }
+    }
+
+    fn nonempty(env: &mut JNIEnv, list: &JObject) -> jni::errors::Result<()> {
+        let why = if list.is_null() {
+            "null"
+        } else if invoke!(env, list, "isEmpty", "()Z", &[])?.z()? {
+            "empty"
+        } else {
+            return Ok(());
+        };
+        env.throw_new(
+            "java/lang/IllegalArgumentException",
+            format!("The collection is {why}: collection must not be null or empty."),
+        )?;
+        Err(Error::JavaException)
+    }
+
+    pub(crate) fn int_values(env: &mut JNIEnv, arr: &JIntArray) -> jni::errors::Result<Vec<i32>> {
+        let mut v = vec![0; env.get_array_length(arr)? as usize];
+        env.get_int_array_region(arr, 0, &mut v)?;
+        Ok(v)
+    }
+
+    fn indexOfBestDel(
+        env: &mut JNIEnv,
+        alleles: &JObject,
+        span: &JObject,
+        pls: &JIntArray,
+        ploidy: i32,
+    ) -> Result<i32, MappingError> {
+        let mut best = -1;
+        let mut score = i32::MAX;
+        for i in 0..invoke!(env, alleles, "size", "()I", &[])?.i()? {
+            let a = invoke!(env, alleles, "get", "(I)Ljava/lang/Object;", &[i.into()])?.l()?;
+            let a = env.auto_local(a);
+            if env.is_same_object(&*a, span)? {
+                let index = (indexOfFirstGenotypeWithAllele(env, ploidy, i + 1)
+                    .map_err(MappingError::Java)? as i32)
+                    .wrapping_sub(1);
+                let size = env.get_array_length(pls)?;
+                if index < 0 || index >= size {
+                    env.throw_new(
+                        "java/lang/ArrayIndexOutOfBoundsException",
+                        format!("Index {index} out of bounds for length {size}"),
+                    )?;
+                    return Err(Error::JavaException.into());
+                }
+                let mut value = [0];
+                env.get_int_array_region(pls, index, &mut value)?;
+                if value[0] < score {
+                    best = i;
+                    score = value[0];
+                }
+            }
+        }
+        Ok(best)
+    }
+
+    // These two identity-sensitive constants belong to the actual HTSJDK
+    // class, not to a package name shared by unrelated class loaders.
+    fn constants<'j>(env: &mut JNIEnv<'j>) -> jni::errors::Result<(JObject<'j>, JObject<'j>)> {
+        use jni::objects::WeakRef;
+        use std::sync::OnceLock;
+        static FIRST: OnceLock<(WeakRef, WeakRef, WeakRef)> = OnceLock::new();
+        let class = env.find_class("htsjdk/variant/variantcontext/Allele")?;
+        let class = env.auto_local(class);
+        if let Some((owner, nonref, span)) = FIRST.get() {
+            if owner.is_same_object(env, &*class)? {
+                if let (Some(n), Some(s)) = (nonref.upgrade_local(env)?, span.upgrade_local(env)?) {
+                    return Ok((n, s));
+                }
+            }
+        }
+        let descriptor = "Lhtsjdk/variant/variantcontext/Allele;";
+        let nonref = env
+            .get_static_field(&*class, "NON_REF_ALLELE", descriptor)?
+            .l()?;
+        let span = env.get_static_field(&*class, "SPAN_DEL", descriptor)?.l()?;
+        if FIRST.get().is_none() {
+            if let (Some(c), Some(n), Some(s)) = (
+                env.new_weak_ref(&*class)?,
+                env.new_weak_ref(&nonref)?,
+                env.new_weak_ref(&span)?,
+            ) {
+                let _ = FIRST.set((c, n, s));
+            }
+        }
+        Ok((nonref, span))
+    }
+
+    /// Keep List.indexOf equality distinct from the canonical SPAN_DEL identity
+    /// used for tie breaking. Genotype likelihoods belong to this sample only.
+    pub fn getIndexesOfRelevantAllelesForGVCF(
+        env: &mut JNIEnv,
+        remapped: &JObject,
+        targets: &JObject,
+        position: i32,
+        g: &JObject,
+        somatic: bool,
+    ) -> Result<Vec<i32>, MappingError> {
+        AlleleConstants::new(env)?.indices(env, remapped, targets, position, g, somatic)
+    }
+
+    // Hoist only immutable HTSJDK singletons across samples at a site.
+    // Allele lists, ordering, genotypes and likelihoods are read anew.
+    pub(crate) struct AlleleConstants<'j> {
+        nonref: jni::objects::AutoLocal<'j, JObject<'j>>,
+        span: jni::objects::AutoLocal<'j, JObject<'j>>,
+    }
+    impl<'j> AlleleConstants<'j> {
+        pub(crate) fn new(env: &mut JNIEnv<'j>) -> jni::errors::Result<Self> {
+            let (n, s) = constants(env)?;
+            Ok(Self {
+                nonref: env.auto_local(n),
+                span: env.auto_local(s),
+            })
+        }
+
+        pub(crate) fn indices(
+            &self,
+            env: &mut JNIEnv,
+            remapped: &JObject,
+            targets: &JObject,
+            position: i32,
+            g: &JObject,
+            somatic: bool,
+        ) -> Result<Vec<i32>, MappingError> {
+            if remapped.is_null() || targets.is_null() {
+                nonempty(env, remapped)?;
+                nonempty(env, targets)?;
+            }
+            let nonref = &*self.nonref;
+            let span = &*self.span;
+            // List.indexOf returns -1 exactly when List.contains is false.
+            // Find the fallback and check its presence with the same lookup.
+            let fallback = invoke!(
+                env,
+                remapped,
+                "indexOf",
+                "(Ljava/lang/Object;)I",
+                &[nonref.into()]
+            )?
+            .i()?;
+            // A successful indexOf already establishes non-emptiness. Keep
+            // the original validation order on exceptional inputs.
+            if fallback == -1 {
+                nonempty(env, remapped)?;
+                nonempty(env, targets)?;
+                let text = invoke!(env, nonref, "toString", "()Ljava/lang/String;", &[])?.l()?;
+                let name: String = env.get_string(&text.into())?.into();
+                return Err(MappingError::UserException(format!("The list of input alleles must contain {name} as an allele but that is not the case at position {position}; please use the Haplotype Caller with gVCF output to generate appropriate records")));
+            }
+            let size = invoke!(env, targets, "size", "()I", &[])?.i()?;
+            if size == 0 {
+                nonempty(env, targets)?;
+            }
+            let mut mapping = vec![0; size as usize];
+
+            for (i, slot) in mapping.iter_mut().enumerate().skip(1) {
+                let target = invoke!(
+                    env,
+                    targets,
+                    "get",
+                    "(I)Ljava/lang/Object;",
+                    &[(i as i32).into()]
+                )?
+                .l()?;
+                let target = env.auto_local(target);
+                let index = if env.is_same_object(&*target, span)?
+                    && !somatic
+                    && invoke!(env, g, "hasPL", "()Z", &[])?.z()?
+                    && env
+                        .call_static_method(
+                            "java/util/Collections",
+                            "frequency",
+                            "(Ljava/util/Collection;Ljava/lang/Object;)I",
+                            &[remapped.into(), span.into()],
+                        )?
+                        .i()?
+                        > 1
+                {
+                    let pls = JIntArray::from(invoke!(env, g, "getPL", "()[I", &[])?.l()?);
+                    let pls = env.auto_local(pls);
+                    let ploidy = invoke!(env, g, "getPloidy", "()I", &[])?.i()?;
+                    indexOfBestDel(env, remapped, span, &pls, ploidy)?
+                } else {
+                    invoke!(
+                        env,
+                        remapped,
+                        "indexOf",
+                        "(Ljava/lang/Object;)I",
+                        &[(&*target).into()]
+                    )?
+                    .i()?
+                };
+                *slot = if index == -1 { fallback } else { index };
+            }
+            Ok(mapping)
+        }
+    }
+}
+#[cfg(feature = "htsjdk-jni")]
+pub use gvcf::{getIndexesOfRelevantAllelesForGVCF, MappingError};
+#[cfg(feature = "htsjdk-jni")]
+pub(crate) use gvcf::{int_values, AlleleConstants};

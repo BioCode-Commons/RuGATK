@@ -66,6 +66,40 @@ pub(crate) fn subtractRegions(included: Vec<GenomeLoc>, excluded: &[GenomeLoc]) 
     output
 }
 
+/// Count stack operations as in GenomeLocSortedSet.subtractRegions. Take excluded
+/// locations from a slice and keep the right remainder below the left on the stack.
+pub(crate) fn subtractRegionsWithProgress(
+    mut included: Vec<GenomeLoc>,
+    mut excluded: &[GenomeLoc],
+    mut progress: impl FnMut(i32) -> HtsResult<()>,
+) -> HtsResult<Vec<GenomeLoc>> {
+    let mut output = Vec::new();
+    let mut i = 0i32;
+    included.reverse();
+    while let Some(&region) = included.last() {
+        let Some(&remove) = excluded.first() else {
+            output.extend(included.into_iter().rev());
+            break;
+        };
+        if region == GenomeLoc::UNMAPPED && remove == GenomeLoc::UNMAPPED {
+            included.pop();
+        } else if region.overlapsP(remove) {
+            included.pop();
+            included.extend(region.subtract(remove));
+        } else if region.isBefore(remove) {
+            output.push(region);
+            included.pop();
+        } else {
+            excluded = &excluded[1..];
+        }
+        if i % 10_000 == 0 {
+            progress(i.wrapping_add(1))?;
+        }
+        i = i.wrapping_add(1);
+    }
+    Ok(output)
+}
+
 pub(crate) fn coveredSize(regions: &[GenomeLoc]) -> i64 {
     regions
         .iter()

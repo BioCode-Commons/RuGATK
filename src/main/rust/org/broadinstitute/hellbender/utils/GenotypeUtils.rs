@@ -144,3 +144,10 @@ pub fn makeApproximateDiploidLog10LikelihoodsFromGQ(
     }
     Ok(())
 }
+
+pub fn shouldBeCalled(env: &mut JNIEnv, g: &JObject) -> Result<bool> {
+    use crate::instance_method::invoke;
+    Ok(!invoke!(env, g, "isNonInformative", "()Z", &[])?.z()?
+        || (invoke!(env, g, "hasGQ", "()Z", &[])?.z()?
+            && invoke!(env, g, "getGQ", "()I", &[])?.i()? > 0))
+}

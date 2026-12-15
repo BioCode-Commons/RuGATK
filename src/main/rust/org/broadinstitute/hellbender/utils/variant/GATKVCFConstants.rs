@@ -1,4 +1,4 @@
-//! Immutable String fields declared by GATKVCFConstants in GATK 4.7.0.0.
+//! Constants and spanning-deletion detection declared by GATKVCFConstants in GATK 4.7.0.0.
 pub const CONTIG_ID_KEY: &str = "ID";
 pub const CONTIG_LENGTH_KEY: &str = "length";
 pub const ASSEMBLY_NAME_KEY: &str = "assembly";
@@ -181,3 +181,66 @@ pub const SPANNING_DELETION_SYMBOLIC_ALLELE_NAME_DEPRECATED: &str = "*:DEL";
 pub const ALLELE_SPECIFIC_ANNOTATION_PREFIX: &str = "AS";
 pub const PSEUDO_DEPTH_KEY: &str = "DD";
 pub const PSEUDO_FRACTION_KEY: &str = "DF";
+
+/// Pinned HTSJDK alleles, owned by a single traversal. Both constants must
+/// come from the class loader of the variant reader.
+#[cfg(feature = "htsjdk-jni")]
+pub struct SpanningDeletionAlleles<'j> {
+    span_del: jni::objects::JObject<'j>,
+    deprecated: jni::objects::JObject<'j>,
+}
+
+#[cfg(feature = "htsjdk-jni")]
+impl<'j> SpanningDeletionAlleles<'j> {
+    pub fn new(
+        env: &mut jni::JNIEnv<'j>,
+        allele_class: &jni::objects::JClass,
+    ) -> jni::errors::Result<Self> {
+        let span_del = env
+            .get_static_field(
+                allele_class,
+                "SPAN_DEL",
+                "Lhtsjdk/variant/variantcontext/Allele;",
+            )?
+            .l()?;
+        let symbol = env.new_string(format!(
+            "<{SPANNING_DELETION_SYMBOLIC_ALLELE_NAME_DEPRECATED}>"
+        ))?;
+        let deprecated = env
+            .call_static_method(
+                allele_class,
+                "create",
+                "(Ljava/lang/String;Z)Lhtsjdk/variant/variantcontext/Allele;",
+                &[(&symbol).into(), false.into()],
+            )?
+            .l()?;
+        Ok(Self {
+            span_del,
+            deprecated,
+        })
+    }
+
+    #[allow(non_snake_case)]
+    pub fn isSpanningDeletion(
+        &self,
+        env: &mut jni::JNIEnv,
+        allele: &jni::objects::JObject,
+    ) -> jni::errors::Result<bool> {
+        Ok(env
+            .call_method(
+                allele,
+                "equals",
+                "(Ljava/lang/Object;)Z",
+                &[(&self.span_del).into()],
+            )?
+            .z()?
+            || env
+                .call_method(
+                    allele,
+                    "equals",
+                    "(Ljava/lang/Object;)Z",
+                    &[(&self.deprecated).into()],
+                )?
+                .z()?)
+    }
+}

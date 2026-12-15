@@ -281,10 +281,8 @@ mod native {
         fn genomicsDBOptions(&self) -> Option<feature_data_source::GenomicsDBOptions<'_>> {
             Some(feature_data_source::GenomicsDBOptions {
                 reference: self.referenceName,
+                ..Default::default()
             })
-        }
-        fn useFeatureCodec(&self) -> bool {
-            true
         }
         fn readDictionary(&self) -> Option<(GlobalRef, bool)> {
             self.reads.clone()
@@ -466,7 +464,7 @@ mod native {
                 mode,
                 validate: !options.disable_validation,
                 command,
-                drivingName: "drivingVariantFile".into(),
+                drivingName: crate::variant_walker::DRIVING_VARIANT_FILE.into(),
                 progress,
             };
             let result = feature_data_source::iterator_with_reference(

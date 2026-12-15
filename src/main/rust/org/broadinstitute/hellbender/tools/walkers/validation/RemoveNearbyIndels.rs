@@ -169,12 +169,10 @@ mod native {
         }
     }
     impl VariantWalker for RemoveNearbyIndels<'_> {
-        fn useFeatureCodec(&self) -> bool {
-            true
-        }
         fn genomicsDBOptions(&self) -> Option<crate::feature_data_source::GenomicsDBOptions<'_>> {
             Some(crate::feature_data_source::GenomicsDBOptions {
                 reference: self.reference,
+                ..Default::default()
             })
         }
         fn needsTraversalDictionary(&self) -> bool {

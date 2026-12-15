@@ -267,3 +267,14 @@ fn selectCodec<'j>(
     }
     Err(Failure(3,format!("org.broadinstitute.hellbender.exceptions.GATKException: Multiple codecs found able to decode file {uri}. This indicates a misconfiguration on the part of the codec authors. Matching codecs are: {} ",names.join(" "))))
 }
+
+/// The caller resolves FeatureInput to its indexed source at traversal startup.
+/// Keep the original cache order, including records spanning the query start.
+pub(crate) fn getFeatures<'a>(
+    env: &mut JNIEnv,
+    source: &'a mut crate::feature_data_source::IndexedFeatureSource,
+    interval: &crate::simple_interval::SimpleInterval,
+) -> HtsResult<impl Iterator<Item = (i32, &'a jni::objects::GlobalRef)>> {
+    source.queryAndPrefetch(env, interval)?;
+    Ok(source.cache.getCachedFeaturesUpToStopPosition(interval.getEnd()))
+}

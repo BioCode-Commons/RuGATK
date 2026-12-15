@@ -27,10 +27,11 @@ pub fn run_cli_os(args: &[impl AsRef<std::ffi::OsStr>]) -> ExitCode {
 mod native {
     use crate::{
         cached_reference::CachingIndexedFastaSequenceFile,
-        command_line_program::{Argument, Cardinality},
+        command_line_program::{self as program, Argument, Cardinality},
         feature_data_source,
+        feature_input::FeatureInput,
         genome_loc::GenomeLoc,
-        genome_loc_sorted_set::{coveredSize, createSetFromSequenceDictionary, subtractRegions},
+        genome_loc_sorted_set::{coveredSize, createSetFromSequenceDictionary, subtractRegionsWithProgress},
         interval_argument_collection::IntervalArgumentCollection,
         interval_utils::sortAndMergeIntervals,
         reference_file_source::with_cached_reference,
@@ -108,6 +109,8 @@ mod native {
     }
     static FIELDS: [Argument; 32] = declarations();
 
+    const OWNER: &str = "org.broadinstitute.hellbender.tools.walkers.variantutils.ValidateVariants";
+
     #[derive(Default)]
     struct Options {
         dbsnp: Option<String>,
@@ -144,7 +147,7 @@ mod native {
             let val = values.first();
             let enabled = val.is_some_and(|v| v.eq_ignore_ascii_case("true"));
             match field.name {
-                "QUIET" => {},
+                "QUIET" => self.quiet = enabled,
                 "dbsnp" => {
                     self.dbsnp = val.cloned();
                     self.dbsnp_tag = tag.map(str::to_owned);
@@ -178,15 +181,7 @@ mod native {
                         },
                     );
                 }
-                "verbosity" => {
-                    if let Some(v) = val {
-                        if !matches!(v.as_str(), "ERROR" | "WARNING" | "INFO" | "DEBUG") {
-                            return Err(Failure(1,format!("Argument verbosity has a bad value: {v}. '{v}' is not a valid value for LogLevel. Allowed values are Possible values: {{ERROR, WARNING, INFO, DEBUG}} ")));
-                        }
-                        self.quiet = v == "ERROR";
-                        self.verbosity = Some(v.clone());
-                    }
-                }
+                "verbosity" => self.verbosity = program::verbosityValue(env, field, val.map(String::as_str))?,
                 // GATKTool uses this flag only when constructing a VariantContextWriter.
                 "lenient" => {}
                 "sequence-dictionary" => self.master = val.cloned(),
@@ -238,91 +233,17 @@ mod native {
         }
     }
 
-    struct Known {
-        reader: GlobalRef,
-        path: String,
-        queryable: bool,
-        dict: Option<GlobalRef>,
-        cache: crate::feature_cache::FeatureCache,
-    }
+    use crate::feature_data_source::IndexedFeatureSource as Known;
     impl Known {
-        fn open(
-            env: &mut JNIEnv,
-            raw: &str,
-            tag: Option<&str>,
-            reference: Option<&str>,
-        ) -> HtsResult<Self> {
-            let feature_data_source::FeatureReaderInput {
-                reader,
-                path,
-                pathname: absolute_name,
-                hasIndex: has_index,
-                supportsRandomAccess: queryable,
-            } = feature_data_source::getFeatureReader(
-                env,
-                raw,
-                tag,
-                true,
-                Some(feature_data_source::GenomicsDBOptions { reference }),
-            )?;
-            let header = env
-                .call_method(&reader, "getHeader", "()Ljava/lang/Object;", &[])?
-                .l()?;
-            let dict = feature_data_source::getSequenceDictionary(env, &header, &path, has_index)?;
-            let dict = if dict.is_null() {
-                None
-            } else {
-                Some(env.new_global_ref(&dict)?)
-            };
-            Ok(Self {
-                reader: env.new_global_ref(&reader)?,
-                path: absolute_name,
-                queryable,
-                dict,
-                cache: Default::default(),
-            })
-        }
-        // FeatureDataSource.queryAndPrefetch and refillQueryCache.
-        fn queryAndPrefetch(&mut self, env: &mut JNIEnv, loc: &SimpleInterval) -> HtsResult<()> {
-            if !self.queryable {
-                return Err(Failure(2,format!("Input {} must support random access to enable queries by interval. If it's a file, please index it using the bundled tool IndexFeatureFile",self.path)));
-            }
-            if self.cache.cacheHit(loc) {
-                self.cache.trimToNewStartPosition(loc.getStart());
-                return Ok(());
-            }
-            let end = loc.getEnd().checked_add(1000).ok_or_else(|| {
-                Failure(3, "java.lang.ArithmeticException: integer overflow".into())
-            })?;
-            let interval = SimpleInterval::new(Some(loc.getContig()), loc.getStart(), end)
-                .map_err(|e| Failure(3, e.to_string()))?;
-            let contig = env.new_string(loc.getContig())?;
-            let it = env
-                .call_method(
-                    self.reader.as_obj(),
-                    "query",
-                    "(Ljava/lang/String;II)Lhtsjdk/tribble/CloseableTribbleIterator;",
-                    &[(&contig).into(), loc.getStart().into(), end.into()],
-                )?
-                .l()?;
-            let filled = self
-                .cache
-                .fill(env, &it, interval)
-                .map_err(|e| pending(env, e));
-            let closed = env
-                .call_method(&it, "close", "()V", &[])
-                .map(|_| ())
-                .map_err(|e| pending(env, e.into()));
-            filled.and(closed)
-        }
         fn getRSIDs<'a>(
             &mut self,
             env: &mut JNIEnv<'a>,
             loc: &SimpleInterval,
         ) -> HtsResult<JObject<'a>> {
-            self.queryAndPrefetch(env, loc)?;
+            let context = crate::feature_context::FeatureContext::new(Some(self), Some(loc));
+            let features = context.getValues(env)?;
             let idset = env.new_object("java/util/LinkedHashSet", "()V", &[])?;
-            for record in self.cache.getCachedFeaturesUpToStopPosition(loc.getEnd()) {
+            for record in features {
                 env.with_local_frame(8, |env| -> HtsResult<()> {
                     let ids = text(env, record.as_obj(), "getID")?;
                     let mut fields = ids.split(';').collect::<Vec<_>>();
@@ -346,6 +267,36 @@ mod native {
         }
     }
 
+    // The driving input is registered with FeatureManager and as the traversal source.
+    // Neither is queried via FeatureContext by this walker.
+    #[derive(Default)]
+    struct DrivingStatistics {
+        manager: crate::feature_cache::CacheStatistics,
+        traversal: crate::feature_cache::CacheStatistics,
+    }
+
+    #[derive(Default)]
+    struct QueryStatistics {
+        known: Option<crate::feature_cache::CacheStatistics>,
+        driving: Option<DrivingStatistics>,
+    }
+
+    impl QueryStatistics {
+        fn logOnClose(&self, env: &mut JNIEnv, settings: &Options, input: FeatureInput) -> HtsResult<()> {
+            if let (Some(stats), Some(path)) = (self.known, settings.dbsnp.as_deref()) {
+                let known = FeatureInput::from_argument(path, settings.dbsnp_tag.as_deref());
+                feature_data_source::logCacheOnClose(env, known, stats)?;
+            }
+            if let Some(driving) = &self.driving {
+                let source = FeatureInput::named(input.getFeaturePath(), crate::variant_walker::DRIVING_VARIANT_FILE);
+                for stats in [driving.manager, driving.traversal] {
+                    feature_data_source::logCacheOnClose(env, source, stats)?;
+                }
+            }
+            Ok(())
+        }
+    }
+
     struct ValidateVariants<'a> {
         reference_path: Option<&'a str>,
         options: &'a Options,
@@ -356,6 +307,7 @@ mod native {
         reads: Option<(GlobalRef, bool)>,
         master: Option<GlobalRef>,
         known: Option<Known>,
+        statistics: &'a mut QueryStatistics,
         dictionary: Option<GlobalRef>,
         validationTypes: Vec<&'static str>,
         genomeLocSortedSet: Vec<GenomeLoc>,
@@ -366,20 +318,61 @@ mod native {
         firstOverlap: Option<SimpleInterval>,
     }
     impl ValidateVariants<'_> {
-        fn warn(&self, message: &str) {
-            if !self.options.quiet {
-                eprintln!("WARN  ValidateVariants - {message}");
-            }
-        }
-        fn throwOrWarn(&self, message: String) -> HtsResult<()> {
+        fn throwOrWarn(&self, message: String, env: &mut JNIEnv) -> HtsResult<()> {
             if self.options.warn {
-                self.warn(&format!("***** {message} *****"));
-                Ok(())
+                crate::logging_utils::log(env, OWNER, "warn", &format!("***** {message} *****"))
             } else {
                 Err(Failure(2, message))
             }
         }
-        fn calculateValidationTypesToApply(&self) -> HtsResult<Vec<&'static str>> {
+        fn strictValidationFailure(env: &mut JNIEnv, vc: &JObject, mut failure: Failure) -> Failure {
+            use crate::annotation_trace::vm_option;
+            use crate::java_stack_trace::Site;
+            const CLASS: &str = "org.broadinstitute.hellbender.exceptions.UserException$FailsStrictValidation";
+            const WALKER: &str = "org.broadinstitute.hellbender.engine.VariantWalker";
+            let trace = (|| -> HtsResult<Option<String>> {
+                if !crate::main_program::printStackTraceOnUserExceptions(env)? {
+                    return Ok(None);
+                }
+                let mut trace = Failure(2, format!("{CLASS}: {}", failure.1));
+                if vm_option(env, "StackTraceInThrowable")? == "false" {
+                    return Ok(Some(trace.1));
+                }
+                let limit = vm_option(env, "MaxJavaStackTraceDepth")?.parse::<usize>().unwrap_or(0);
+                let mut remaining = if limit == 0 { usize::MAX } else { limit };
+                // The Java catch constructs a new wrapper without retaining the TribbleException.
+                for site in [
+                    Site::new(OWNER, "apply", "ValidateVariants.java", 294),
+                    Site::new(WALKER, "lambda$traverse$0", "VariantWalker.java", 104),
+                ] {
+                    if remaining == 0 { return Ok(Some(trace.1)); }
+                    trace = site.native(trace);
+                    remaining -= 1;
+                }
+                if remaining > 0 {
+                    let stream = crate::jexl_expression_read_tag_value_filter::variant_apply_frames(env, vc)?;
+                    for frame in stream.iter().take(remaining) {
+                        trace.1.push_str("\n\tat ");
+                        trace.1.push_str(&text(env, frame.as_obj(), "toString")?);
+                    }
+                    remaining = remaining.saturating_sub(stream.len());
+                    let mut callers = crate::gatk_tool::variantWalkerCallers(false);
+                    callers[0].line = 1126;
+                    callers.insert(0, Site::new(WALKER, "traverse", "VariantWalker.java", 102));
+                    for site in callers.into_iter().take(remaining) {
+                        trace = site.native(trace);
+                    }
+                }
+                Ok(Some(trace.1))
+            })();
+            // Diagnostic lookup failures must not replace the original validation error.
+            match trace {
+                Ok(value) => failure.2 = value,
+                Err(_) => { let _ = env.exception_clear(); }
+            }
+            failure
+        }
+        fn calculateValidationTypesToApply(&self, env: &mut JNIEnv) -> HtsResult<Vec<&'static str>> {
             let mut exclusions = self
                 .options
                 .excludeTypes
@@ -387,7 +380,7 @@ mod native {
                 .map(String::as_str)
                 .collect::<Vec<_>>();
             if self.options.gvcf == Some(true) && !exclusions.contains(&"ALLELES") {
-                self.warn("GVCF format is currently incompatible with allele validation. Not validating Alleles.");
+                crate::logging_utils::log(env, OWNER, "warn", "GVCF format is currently incompatible with allele validation. Not validating Alleles.")?;
                 exclusions.push("ALLELES");
             }
             if exclusions.is_empty() {
@@ -395,11 +388,11 @@ mod native {
             }
             let set = exclusions.iter().copied().collect::<HashSet<_>>();
             if set.len() != exclusions.len() {
-                self.warn("found repeat redundant validation types listed using the --validation-type-to-exclude argument");
+                crate::logging_utils::log(env, OWNER, "warn", "found repeat redundant validation types listed using the --validation-type-to-exclude argument")?;
             }
             if set.contains("ALL") {
                 if set.len() > 1 {
-                    self.warn("found ALL in the --validation-type-to-exclude list together with other concrete type exclusions that are redundant");
+                    crate::logging_utils::log(env, OWNER, "warn", "found ALL in the --validation-type-to-exclude list together with other concrete type exclusions that are redundant")?;
                 }
                 return Ok(Vec::new());
             }
@@ -478,7 +471,7 @@ mod native {
                 self.previousStart = -1;
             }
             if self.previousStart > -1 && loc.getStart() < self.previousStart {
-                self.throwOrWarn(format!("In a GVCF all records must ordered. Record: {} covers a position previously traversed.",text(env,vc,"toStringWithoutGenotypes")?))?;
+                self.throwOrWarn(format!("In a GVCF all records must ordered. Record: {} covers a position previously traversed.",text(env,vc,"toStringWithoutGenotypes")?), env)?;
             }
             Ok(())
         }
@@ -495,7 +488,7 @@ mod native {
                 self.throwOrWarn(format!(
                     "In a GVCF all records must contain a <NON_REF> allele. Offending record: {}",
                     text(env, vc, "toStringWithoutGenotypes")?
-                ))?;
+                ), env)?;
             }
             Ok(())
         }
@@ -534,10 +527,10 @@ mod native {
             let mut stop = loc.getEnd();
             if let Some(prev) = &self.previousInterval {
                 if prev.overlaps(Some(loc)) && (self.previousIntervalIsReference || is_reference) {
-                    self.warn(&format!(
+                    crate::logging_utils::log(env, OWNER, "warn", &format!(
                         "Current interval {loc} overlaps previous interval ending at {}",
                         prev.getEnd()
-                    ));
+                    ))?;
                     self.firstOverlap = Some(loc.clone());
                 }
                 if prev
@@ -602,6 +595,10 @@ mod native {
                 .as_ref()
                 .expect("checked on traversal start")
                 .as_obj();
+            let debug = self.options.verbosity.as_deref() == Some("DEBUG");
+            if debug {
+                crate::genome_loc_parser::logDictionary(env, dict)?;
+            }
             let included = if self.intervals.intervalsSpecified() {
                 self.intervals.getTraversalParameters(env, dict)?.0.clone()
             } else {
@@ -609,7 +606,13 @@ mod native {
             };
             let covered =
                 sortAndMergeIntervals(std::mem::take(&mut self.genomeLocSortedSet), false);
-            let uncovered = subtractRegions(included, &covered);
+            let uncovered = subtractRegionsWithProgress(included, &covered, |i| {
+                if debug {
+                    crate::logging_utils::log(env, "org.broadinstitute.hellbender.utils.GenomeLocSortedSet",
+                        "debug", &format!("removeRegions operation: i = {i}"))?;
+                }
+                Ok(())
+            })?;
             let size = coveredSize(&uncovered);
             if size > 0 {
                 let first = uncovered[0];
@@ -622,10 +625,10 @@ mod native {
                     )?
                     .l()?;
                 let name = text(env, &rec, "getSequenceName")?;
-                self.throwOrWarn(format!("A GVCF must cover the entire region. Found {size} loci with no VariantContext covering it. The first uncovered segment is:{}",first.toString(&name)))?;
+                self.throwOrWarn(format!("A GVCF must cover the entire region. Found {size} loci with no VariantContext covering it. The first uncovered segment is:{}",first.toString(&name)), env)?;
             }
             if let (Some(true), Some(loc)) = (self.options.fail_overlap, &self.firstOverlap) {
-                self.throwOrWarn(format!("This GVCF contained overlapping reference blocks.  The first overlapping interval is {loc}"))?;
+                self.throwOrWarn(format!("This GVCF contained overlapping reference blocks.  The first overlapping interval is {loc}"), env)?;
             }
             Ok(())
         }
@@ -634,10 +637,8 @@ mod native {
         fn genomicsDBOptions(&self) -> Option<feature_data_source::GenomicsDBOptions<'_>> {
             Some(feature_data_source::GenomicsDBOptions {
                 reference: self.reference_path,
+                ..Default::default()
             })
-        }
-        fn useFeatureCodec(&self) -> bool {
-            true
         }
         fn readDictionary(&self) -> Option<(GlobalRef, bool)> {
             self.reads.clone()
@@ -660,22 +661,29 @@ mod native {
             Ok(())
         }
         fn onTraversalStart(&mut self, env: &mut JNIEnv, _header: &JObject) -> HtsResult<()> {
+            self.statistics.driving = Some(DrivingStatistics::default());
             let mut meter = crate::progress_meter::ProgressMeter::new(
                 self.options.seconds_between_updates.unwrap_or(10.0),
             )?;
             meter.setRecordLabel("variants")?;
+            program::toolInfo(env, OWNER, "Done initializing engine")?;
             if self.options.gvcf == Some(true) && self.dictionary.is_none() {
                 return Err(Failure(2,"Validating a GVCF requires a sequence dictionary but no dictionary was able to be constructed from your input.".into()));
             }
-            self.validationTypes = self.calculateValidationTypesToApply()?;
+            if self.options.gvcf == Some(true) && self.options.verbosity.as_deref() == Some("DEBUG") {
+                if let Some(dict) = &self.dictionary {
+                    crate::genome_loc_parser::logDictionary(env, dict.as_obj())?;
+                }
+            }
+            self.validationTypes = self.calculateValidationTypesToApply(env)?;
             if self.known.is_none()
                 && self
                     .validationTypes
                     .iter()
                     .any(|t| matches!(*t, "ALL" | "IDS"))
             {
-                self.warn("IDS validation cannot be done because no DBSNP file was provided");
-                self.warn("Other possible validations will still be performed");
+                crate::logging_utils::log(env, OWNER, "warn", "IDS validation cannot be done because no DBSNP file was provided")?;
+                crate::logging_utils::log(env, OWNER, "warn", "Other possible validations will still be performed")?;
             }
             if self.reference.is_none()
                 && self
@@ -683,8 +691,8 @@ mod native {
                     .iter()
                     .any(|t| matches!(*t, "ALL" | "REF"))
             {
-                self.warn("REF validation cannot be done because no reference file was provided");
-                self.warn("Other possible validations will still be performed");
+                crate::logging_utils::log(env, OWNER, "warn", "REF validation cannot be done because no reference file was provided")?;
+                crate::logging_utils::log(env, OWNER, "warn", "Other possible validations will still be performed")?;
             }
             meter.start(env)?;
             self.progressMeter = Some(meter);
@@ -745,7 +753,7 @@ mod native {
                             "Input {} fails strict validation of type {t}: {}",
                             self.input,
                             text(env, &error, "getMessage")?
-                        ))?;
+                        ), env).map_err(|e| Self::strictValidationFailure(env, vc, e))?;
                     } else {
                         env.throw(error)?;
                         return Err(failure);
@@ -769,6 +777,7 @@ mod native {
         crate::logging_utils::initialize(env)?;
         let mut settings = Options {
             stringency: Some("SILENT".into()),
+            verbosity: Some("INFO".into()),
             ..Options::default()
         };
         let Some(options) = arguments::parse_fields(
@@ -793,17 +802,18 @@ mod native {
             return Err(Failure(1,format!("Argument 'do-not-validate-filtered-records' cannot be used in conjunction with argument(s) {mutex}")));
         }
         options.check_required(false)?;
-        crate::logging_utils::setLoggingLevel(
+        let start = program::now(env)?;
+        let verbosity = settings.verbosity.as_deref().unwrap_or("");
+        crate::logging_utils::setLoggingLevel(env, verbosity)?;
+        program::instanceMainPostParseArgs(
             env,
-            settings.verbosity.as_deref().unwrap_or("INFO"),
-        )?;
-        crate::command_line_program::instanceMainPostParseArgs(
-            env,
-            "ValidateVariants",
+            OWNER,
             settings.tmp_dir.as_deref(),
             settings.jdk_deflater,
             settings.jdk_inflater,
         )?;
+        let retries = settings.retries.unwrap_or_else(|| config.gcsMaxRetries());
+        let payer = settings.payer.as_deref().or(Some(config.gcsProjectForRequesterPays()));
         let remote_reads = settings.reads.iter().chain(&settings.indices).any(|p| {
             p.split_once(':').is_some_and(|(scheme, _)| {
                 matches!(
@@ -813,15 +823,42 @@ mod native {
             })
         });
         if remote_reads || settings.retries.is_some() || settings.payer.is_some() {
-            crate::bucket_utils::setGlobalNIODefaultOptions(
-                env,
-                settings.retries.unwrap_or_else(|| config.gcsMaxRetries()),
-                settings
-                    .payer
-                    .as_deref()
-                    .or(Some(config.gcsProjectForRequesterPays())),
-            )?;
+            crate::bucket_utils::setGlobalNIODefaultOptions(env, retries, payer)?;
         }
+        if !settings.quiet {
+            if let Err(e) = program::printStartupMessage(
+                env, OWNER, &start, retries, payer, verbosity, &config,
+            ) {
+                if crate::reference_types::exception_if(env, "java/lang/Exception")?.is_none() {
+                    return Err(e);
+                }
+            }
+        }
+        let mut statistics = QueryStatistics::default();
+        let execution = runTool(env, &settings, &options, &config, &mut statistics)
+            .map_err(|e| pending(env, e));
+        let shutdown = program::toolInfo(env, OWNER, "Shutting down engine");
+        let cache_log = if verbosity == "DEBUG" {
+            statistics.logOnClose(env, &settings, options.input()?)
+        } else {
+            Ok(())
+        };
+        let done = if settings.quiet {
+            Ok(())
+        } else {
+            program::printCompletion(env, OWNER, &start)
+        };
+        execution.and(shutdown).and(cache_log).and(done)
+    }
+
+    fn runTool(
+        env: &mut JNIEnv,
+        settings: &Options,
+        options: &arguments::VariantArguments,
+        config: &crate::gatk_config::GATKConfig,
+        statistics: &mut QueryStatistics,
+    ) -> HtsResult<()> {
+        program::toolInfo(env, OWNER, "Initializing engine")?;
         let master = settings
             .master
             .as_deref()
@@ -845,22 +882,22 @@ mod native {
                     .map(|v| {
                         Known::open(
                             env,
-                            v,
-                            settings.dbsnp_tag.as_deref(),
+                            FeatureInput::from_argument(v, settings.dbsnp_tag.as_deref()),
                             options.reference.as_deref(),
                         )
                     })
                     .transpose()?;
                 let mut tool = ValidateVariants {
                     reference_path: options.reference.as_deref(),
-                    options: &settings,
+                    options: settings,
                     progressMeter: None,
-                    input: options.input()?,
+                    input: options.input()?.getFeaturePath(),
                     intervals: &options.intervals,
                     reference,
                     reads,
                     master,
                     known,
+                    statistics,
                     dictionary: None,
                     validationTypes: Vec::new(),
                     genomeLocSortedSet: Vec::new(),
@@ -882,6 +919,7 @@ mod native {
                 .and_then(|_| tool.onTraversalSuccess(env))
                 .map_err(|e| pending(env, e));
                 if let Some(known) = tool.known {
+                    tool.statistics.known = Some(known.cache.statistics);
                     let closed = env
                         .call_method(known.reader.as_obj(), "close", "()V", &[])
                         .map(|_| ())

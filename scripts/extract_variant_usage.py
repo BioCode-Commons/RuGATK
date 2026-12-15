@@ -8,7 +8,7 @@ import tempfile
 from release_jar import build_locked_archive, write_entry
 
 
-def write_usage(release, archive, tools=("CountFalsePositives", "CountVariants", "ValidateVariants", "VariantsToTable", "UpdateVCFSequenceDictionary", "RemoveNearbyIndels", "AnnotateVcfWithExpectedAlleleFraction", "NuMTFilterTool")):
+def write_usage(release, archive, tools=("CountFalsePositives", "CountVariants", "ValidateVariants", "VariantsToTable", "UpdateVCFSequenceDictionary", "RemoveNearbyIndels", "AnnotateVcfWithExpectedAlleleFraction", "NuMTFilterTool", "MTLowHeteroplasmyFilterTool", "FilterVariantTranches", "GatherTranches", "MergeMutectStats", "GatherNormalArtifactData", "CreateSomaticPanelOfNormals")):
     java_home = os.environ.get("JAVA_HOME")
     java = str(Path(java_home) / "bin/java") if java_home else "java"
     env = {k: v for k, v in os.environ.items()
@@ -32,9 +32,13 @@ if __name__ == "__main__":
     parser.add_argument("release", type=Path)
     parser.add_argument("destination", type=Path)
     parser.add_argument("--additional-tools", action="store_true")
+    parser.add_argument("--genomicsdb-import", action="store_true")
     args = parser.parse_args()
     release = args.release.resolve()
-    if args.additional_tools:
+    if args.genomicsdb_import:
+        build_locked_archive(release, args.destination, "genomicsdb-usage.sha256",
+                             lambda original, archive: write_usage(release, archive, ("GenomicsDBImport",)))
+    elif args.additional_tools:
         build_locked_archive(release, args.destination, "additional-tool-usage.sha256",
                              lambda original, archive: write_usage(release, archive, ("CalculateAverageCombinedAnnotations", "SplitIntervals")))
     else:

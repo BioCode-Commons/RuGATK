@@ -10,10 +10,13 @@ const MALFORMED_GENOME_LOC: &str =
 fn malformed_genome_loc(message: String, source: &[(&'static str, i32)]) -> Failure {
     let error = Failure(2, message);
     let callers = CallerScope::frames();
-    // Only the read engine currently tracks initializeIntervals through its native callers.
+    // Only attach traces when a caller tracks the full initialization path.
     if !callers.iter().any(|site| {
-        site.class == "org.broadinstitute.hellbender.engine.GATKTool"
-            && site.method == "initializeIntervals"
+        site.method == "initializeIntervals" && matches!(
+            site.class,
+            "org.broadinstitute.hellbender.engine.GATKTool"
+                | "org.broadinstitute.hellbender.tools.genomicsdb.GenomicsDBImport"
+        )
     }) {
         return error;
     }
@@ -75,4 +78,21 @@ pub(crate) fn createPaddedGenomeLoc(region: GenomeLoc, padding: i32) -> Option<G
         stop,
         ..region
     })
+}
+
+/// GenomeLocParser logs the dictionary when constructing the parser at DEBUG.
+pub(crate) fn logDictionary(env: &mut JNIEnv, dict: &JObject) -> HtsResult<()> {
+    const OWNER: &str = "org.broadinstitute.hellbender.utils.GenomeLocParser";
+    crate::logging_utils::log(env, OWNER, "debug", "Prepared reference sequence contig dictionary")?;
+    let count = env.call_method(dict, "size", "()I", &[])?.i()?;
+    for index in 0..count {
+        env.with_local_frame(8, |env| -> HtsResult<()> {
+            let record = env.call_method(dict, "getSequence",
+                "(I)Lhtsjdk/samtools/SAMSequenceRecord;", &[index.into()])?.l()?;
+            let name = crate::reference_types::text(env, &record, "getSequenceName")?;
+            let length = env.call_method(&record, "getSequenceLength", "()I", &[])?.i()?;
+            crate::logging_utils::log(env, OWNER, "debug", &format!(" {name} ({length} bp)"))
+        })?;
+    }
+    Ok(())
 }

@@ -20,9 +20,17 @@ fn printVersionInfo() {
 #[cfg(feature = "htsjdk-jni")]
 pub(crate) fn print_version_to_system_out(env: &mut jni::JNIEnv) -> crate::reference_types::HtsResult<()> {
     let out = env.get_static_field("java/lang/System", "out", "Ljava/io/PrintStream;")?.l()?;
-    for line in VERSION_LINES {
-        let text = env.new_string(line)?;
-        env.call_method(&out, "println", "(Ljava/lang/String;)V", &[(&text).into()])?;
+    use crate::runtime_utils;
+    let name = runtime_utils::getToolkitName(env)?;
+    let version = runtime_utils::getVersion(env)?;
+    let first = env.new_string(format!("{name} v{version}"))?;
+    env.call_method(&out, "println", "(Ljava/lang/String;)V", &[(&first).into()])?;
+    if let Some(attrs) = runtime_utils::getManifest(env)? {
+        for (label, key) in [("HTSJDK", "htsjdk-Version"), ("Picard", "Picard-Version")] {
+            let value = runtime_utils::attribute(env, &attrs, key)?;
+            let line = env.new_string(format!("{label} Version: {value}"))?;
+            env.call_method(&out, "println", "(Ljava/lang/String;)V", &[(&line).into()])?;
+        }
     }
     Ok(())
 }
@@ -46,12 +54,26 @@ pub fn mainEntry() -> ExitCode {
         return crate::print_bgzf_block_information::run_os(args);
     }
     #[cfg(feature = "htsjdk-jni")]
+    if tool == "GenomicsDBImport" {
+        return crate::genomicsdb_import_cli::run_os(args);
+    }
+    #[cfg(feature = "htsjdk-jni")]
+    if tool == "DumpTabixIndex" { return crate::dump_tabix_index::run_os(args); }
+    #[cfg(feature = "htsjdk-jni")]
     if tool == "SplitCRAM" { return crate::split_cram::run_os(args); }
     #[cfg(feature = "htsjdk-jni")]
     if tool == "CheckReferenceCompatibility" {
         return crate::check_reference_compatibility::run_os(args);
     }
     #[cfg(feature = "htsjdk-jni")]
+    if tool == "GatherNormalArtifactData" {
+        return crate::gather_normal_artifact_data::run_os(args);
+    }
+    #[cfg(feature = "htsjdk-jni")]
+    if tool == "MergeMutectStats" { return crate::merge_mutect_stats::run_os(args); }
+    #[cfg(feature="htsjdk-jni")]
+    if tool == "GatherTranches" { return crate::gather_tranches::run_os(args); }
+    #[cfg(feature="htsjdk-jni")]
     if tool == "GatherPileupSummaries" {
         return crate::gather_pileup_summaries::run_os(args);
     }
@@ -66,9 +88,11 @@ pub fn mainEntry() -> ExitCode {
     #[cfg(feature = "htsjdk-jni")]
     if matches!(
         tool,
-        "PrintReadsHeader"
+        "PrintReadsHeader" | "PrintReads" | "SplitReads"
+            | "GetSampleName"
             | "CountReads"
             | "CountBases"
+            | "FlagStat"
     ) {
         let class = "org.broadinstitute.hellbender.Main";
         let _calls = crate::java_stack_trace::CallerScope::enter(&[
@@ -85,10 +109,25 @@ pub fn mainEntry() -> ExitCode {
                 crate::gatk_tool::cli::ReadTool::CountBases,
                 args,
             ),
+            "FlagStat" => crate::gatk_tool::cli::run_with_args(
+                crate::gatk_tool::cli::ReadTool::FlagStat,
+                args,
+            ),
+            "GetSampleName" => crate::gatk_tool::cli::run_with_args(
+                crate::gatk_tool::cli::ReadTool::SampleName,
+                args,
+            ),
+            "PrintReads" => crate::print_reads::run_os(args),
+            "SplitReads" => crate::gatk_tool::cli::run_with_args(
+                crate::gatk_tool::cli::ReadTool::SplitReads, args,
+            ),
             _ => crate::print_reads_header::run_os(args),
         };
     }
     match tool {
+        "FilterVariantTranches" => return crate::filter_variant_tranches::run_cli_os(args),
+        "MTLowHeteroplasmyFilterTool" => return crate::mt_low_heteroplasmy_filter_tool::run_cli_os(args),
+        "CreateSomaticPanelOfNormals" => return crate::create_somatic_panel_of_normals::run_cli_os(args),
         "NuMTFilterTool" => return crate::numt_filter_tool::run_cli_os(args),
         "AnnotateVcfWithExpectedAlleleFraction" => return crate::annotate_vcf_with_expected_allele_fraction::run_cli_os(args),
         "RemoveNearbyIndels" => return crate::remove_nearby_indels::run_cli_os(args),
@@ -134,7 +173,58 @@ pub fn mainEntry() -> ExitCode {
         }
         "VariantsToTable" => return variants_to_table::run_cli(args),
         "--list" | "--help" | "-h" if args.is_empty() => {
-            println!("AnnotateVcfWithExpectedAlleleFraction\nCalculateAverageCombinedAnnotations\n{}CompareIntervalLists\nCountBases\nCountBasesInReference\nCountFalsePositives\nCountReads\nCountVariants\nFastaAlternateReferenceMaker\nFastaReferenceMaker\nFlagStat{}\nGetSampleName\nIndexFeatureFile\nNuMTFilterTool{}\nRemoveNearbyIndels\nUpdateVCFSequenceDictionary\nValidateVariants\nVariantsToTable", if cfg!(feature="htsjdk-jni") {"CheckReferenceCompatibility\n"} else {""}, if cfg!(feature="htsjdk-jni") {"\nGatherPileupSummaries"} else {""}, if cfg!(feature="htsjdk-jni") {"\nPrintBGZFBlockInformation\nPrintReadsHeader\nShiftFasta\nSplitCRAM\nSplitIntervals"} else {""});
+            const TOOLS: &[&str] = &[
+                "AnnotateVcfWithExpectedAlleleFraction",
+                "CalculateAverageCombinedAnnotations",
+                #[cfg(feature = "htsjdk-jni")]
+                "CheckReferenceCompatibility",
+                "CompareIntervalLists",
+                "CountBases",
+                "CountBasesInReference",
+                "CountFalsePositives",
+                "CountReads",
+                "CountVariants",
+                "CreateSomaticPanelOfNormals",
+                #[cfg(feature = "htsjdk-jni")]
+                "DumpTabixIndex",
+                "FastaAlternateReferenceMaker",
+                "FastaReferenceMaker",
+                "FilterVariantTranches",
+                "FlagStat",
+                #[cfg(feature = "htsjdk-jni")]
+                "GatherNormalArtifactData",
+                #[cfg(feature = "htsjdk-jni")]
+                "GatherPileupSummaries",
+                #[cfg(feature = "htsjdk-jni")]
+                "GatherTranches",
+                #[cfg(feature = "htsjdk-jni")]
+                "GenomicsDBImport",
+                "GetSampleName",
+                "IndexFeatureFile",
+                "MTLowHeteroplasmyFilterTool",
+                #[cfg(feature = "htsjdk-jni")]
+                "MergeMutectStats",
+                "NuMTFilterTool",
+                #[cfg(feature = "htsjdk-jni")]
+                "PrintBGZFBlockInformation",
+                #[cfg(feature = "htsjdk-jni")]
+                "PrintReads",
+                #[cfg(feature = "htsjdk-jni")]
+                "PrintReadsHeader",
+                #[cfg(feature = "htsjdk-jni")]
+                "ShiftFasta",
+                #[cfg(feature = "htsjdk-jni")]
+                "SplitCRAM",
+                #[cfg(feature = "htsjdk-jni")]
+                "SplitIntervals",
+                #[cfg(feature = "htsjdk-jni")]
+                "SplitReads",
+                "RemoveNearbyIndels",
+                "UpdateVCFSequenceDictionary",
+                "ValidateVariants",
+                "VariantsToTable",
+            ];
+            println!("{}", TOOLS.join("\n"));
             #[cfg(feature = "htsjdk-jni")]
             for name in picard::registered_names() {
                 println!("{name}");

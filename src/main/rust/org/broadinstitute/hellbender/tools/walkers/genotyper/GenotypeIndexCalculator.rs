@@ -43,8 +43,16 @@ fn signed_genotype_count(ploidy: i32, allele_count: i32) -> Result<i32, String> 
 
 // GATK narrows each long binomial term to a Java int before summing.
 fn calculateIndex(
+    ploidy: i32,
+    descending: impl Iterator<Item = (i32, i32)>,
+) -> Result<i32, String> {
+    calculate_index_with(ploidy, descending, &mut first_index)
+}
+
+fn calculate_index_with(
     mut ploidy: i32,
     descending: impl Iterator<Item = (i32, i32)>,
+    first_index: &mut impl FnMut(i32, i32) -> Result<i64, String>,
 ) -> Result<i32, String> {
     let mut index = 0_i32;
     for (allele, copies) in descending {
@@ -121,6 +129,14 @@ pub mod remapped {
         new_gac: &GenotypeAlleleCounts,
         new_to_old_allele_map: &[i32],
     ) -> Result<i32, String> {
+        index_with(new_gac, new_to_old_allele_map, &mut super::first_index)
+    }
+
+    pub(super) fn index_with(
+        new_gac: &GenotypeAlleleCounts,
+        new_to_old_allele_map: &[i32],
+        first_index: &mut impl FnMut(i32, i32) -> Result<i64, String>,
+    ) -> Result<i32, String> {
         let ploidy = super::java_int(new_gac.ploidy())?;
         let mut sorted = Vec::with_capacity(new_gac.distinct_allele_count());
         for &(new_allele, count) in new_gac.allele_counts() {
@@ -130,7 +146,7 @@ pub mod remapped {
         }
         // Multiple new alleles may map to the same old allele.
         sorted.sort_unstable_by_key(|&(allele, _)| allele);
-        super::calculateIndex(ploidy, sorted.into_iter().rev())
+        super::calculate_index_with(ploidy, sorted.into_iter().rev(), first_index)
     }
 }
 
@@ -173,12 +189,21 @@ pub fn newToOldGenotypeMap(
     ploidy: i32,
     new_to_old_allele_map: Option<&[i32]>,
 ) -> Result<Vec<i32>, String> {
-    use crate::genotype_allele_counts::GenotypeAlleleCounts;
     let map = new_to_old_allele_map
         .ok_or("java.lang.IllegalArgumentException: Null object is not allowed here.")?;
     let allele_count =
         i32::try_from(map.len()).map_err(|_| "allele map exceeds the Java int range")?;
     let count = signed_genotype_count(ploidy, allele_count)?;
+    map_with(ploidy, map, count, &mut first_index)
+}
+
+fn map_with(
+    ploidy: i32,
+    map: &[i32],
+    count: i32,
+    first_index: &mut impl FnMut(i32, i32) -> Result<i64, String>,
+) -> Result<Vec<i32>, String> {
+    use crate::genotype_allele_counts::GenotypeAlleleCounts;
     if count < 0 {
         return Err(format!("java.lang.NegativeArraySizeException: {count}"));
     }
@@ -187,8 +212,51 @@ pub fn newToOldGenotypeMap(
     if ploidy < 0 {
         return Err("java.lang.IllegalArgumentException: the ploidy must be 0 or greater".into());
     }
-    for genotype in GenotypeAlleleCounts::iterable(ploidy as u32, allele_count as u32)? {
-        result[genotype.index() as usize] = remapped::alleleCountsToIndex(&genotype, map)?;
+    let mut genotype = GenotypeAlleleCounts::first(ploidy as u32);
+    for (index, value) in result.iter_mut().enumerate() {
+        if index != 0 {
+            genotype.increase();
+        }
+        *value = remapped::index_with(&genotype, map, first_index)?;
     }
     Ok(result)
+}
+
+/// JNI callers already own an HTSJDK JVM. Use its Commons Math classes and
+/// leave exceptions pending on the original thread instead of starting a worker.
+#[cfg(feature = "htsjdk-jni")]
+pub(crate) mod in_process {
+    use crate::commons_binomial;
+    use jni::JNIEnv;
+
+    pub(crate) fn indexOfFirstGenotypeWithAllele(
+        env: &mut JNIEnv,
+        ploidy: i32,
+        allele: i32,
+    ) -> Result<i64, String> {
+        if allele == 0 {
+            return Ok(0);
+        }
+        let (n, k) = super::binomial_args(ploidy, allele);
+        commons_binomial::coefficient(env, n, k).map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn newToOldGenotypeMap(
+        env: &mut JNIEnv,
+        ploidy: i32,
+        map: &[i32],
+    ) -> Result<Vec<i32>, String> {
+        let alleles =
+            i32::try_from(map.len()).map_err(|_| "allele map exceeds the Java int range")?;
+        let count = indexOfFirstGenotypeWithAllele(env, ploidy, alleles)?;
+        if count == -1 || count >= i64::from(i32::MAX) {
+            let (n, k) = super::binomial_args(ploidy, alleles);
+            let diagnostic = commons_binomial::diagnostic(env, n, k, ploidy, alleles)
+                .map_err(|e| e.to_string())?;
+            return Err(format!("java.lang.IllegalArgumentException: {diagnostic}"));
+        }
+        super::map_with(ploidy, map, count as i32, &mut |p, a| {
+            indexOfFirstGenotypeWithAllele(env, p, a)
+        })
+    }
 }

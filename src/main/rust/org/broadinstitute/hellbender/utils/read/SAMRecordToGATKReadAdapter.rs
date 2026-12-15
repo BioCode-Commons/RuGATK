@@ -4,11 +4,44 @@ use crate::reference_types::{Failure, HtsResult};
 use jni::sys::jvalue;
 use jni::{
     objects::{GlobalRef, JByteArray, JMethodID, JObject},
-    signature::{Primitive, ReturnType},
     JNIEnv,
 };
 const SAM: &str = "htsjdk/samtools/SAMRecord";
 const CIGAR: &str = "htsjdk/samtools/Cigar";
+// Use JNI's typed entry points for the fixed public signatures in the record loop.
+// Preserve virtual dispatch and check every call before consuming its result.
+///
+/// # Safety
+/// The receiver and arguments must match the resolved object-returning method.
+#[inline]
+pub(crate) unsafe fn callObject<'j>(
+    env: &mut JNIEnv<'j>, obj: &JObject, method: JMethodID, args: &[jvalue],
+) -> jni::errors::Result<JObject<'j>> {
+    let jni = env.get_native_interface();
+    let call = unsafe { (**jni).CallObjectMethodA }.ok_or(jni::errors::Error::NullPtr("CallObjectMethodA"))?;
+    let value = unsafe { call(jni, obj.as_raw(), method.into_raw(), args.as_ptr()) };
+    if env.exception_check()? {
+        return Err(jni::errors::Error::JavaException);
+    }
+    // SAFETY: JNI returns a new local reference or null.
+    Ok(unsafe { JObject::from_raw(value) })
+}
+
+/// # Safety
+/// The receiver and arguments must match the resolved boolean-returning method.
+#[inline]
+pub(crate) unsafe fn callBoolean(
+    env: &mut JNIEnv, obj: &JObject, method: JMethodID, args: &[jvalue],
+) -> jni::errors::Result<bool> {
+    let jni = env.get_native_interface();
+    let call = unsafe { (**jni).CallBooleanMethodA }.ok_or(jni::errors::Error::NullPtr("CallBooleanMethodA"))?;
+    let value = unsafe { call(jni, obj.as_raw(), method.into_raw(), args.as_ptr()) };
+    if env.exception_check()? {
+        return Err(jni::errors::Error::JavaException);
+    }
+    Ok(value != jni::sys::JNI_FALSE)
+}
+
 /// Typed zero-argument Java method handles. A SAMRecord and its defining class remain live throughout iteration.
 #[derive(Copy, Clone)]
 struct IntMethod(JMethodID);
@@ -18,10 +51,15 @@ impl IntMethod {
     }
     fn call(self, env: &mut JNIEnv, obj: &JObject) -> HtsResult<i32> {
         // SAFETY: load resolves exactly ()I, and callers supply instances of the declaring class.
-        Ok(unsafe {
-            env.call_method_unchecked(obj, self.0, ReturnType::Primitive(Primitive::Int), &[])
-        }?
-        .i()?)
+        let jni = env.get_native_interface();
+        let value = unsafe {
+            let call = (**jni).CallIntMethodA.ok_or(jni::errors::Error::NullPtr("CallIntMethodA"))?;
+            call(jni, obj.as_raw(), self.0.into_raw(), std::ptr::null())
+        };
+        if env.exception_check()? {
+            return Err(jni::errors::Error::JavaException.into());
+        }
+        Ok(value)
     }
 }
 #[derive(Copy, Clone)]
@@ -32,7 +70,7 @@ impl ObjMethod {
     }
     fn call<'j>(self, env: &mut JNIEnv<'j>, obj: &JObject) -> HtsResult<JObject<'j>> {
         // SAFETY: load resolves a zero-argument object method on SAMRecord; obj is yielded by SamReader.
-        Ok(unsafe { env.call_method_unchecked(obj, self.0, ReturnType::Object, &[]) }?.l()?)
+        Ok(unsafe { callObject(env, obj, self.0, &[]) }?)
     }
 }
 pub(crate) struct Methods {
@@ -52,14 +90,13 @@ pub(crate) struct Methods {
     int_value: IntMethod,
     equals: JMethodID,
     rg: JMethodID,
+    optical_tag: std::cell::OnceCell<(JMethodID, GlobalRef)>,
     contains: JMethodID,
-    no_ref: GlobalRef,
     n: GlobalRef,
     string_class: GlobalRef,
 }
 impl Methods {
     pub(crate) fn new(env: &mut JNIEnv) -> HtsResult<Self> {
-        let no_ref = env.new_string("*")?;
         let n = env
             .get_static_field(
                 "htsjdk/samtools/CigarOperator",
@@ -84,13 +121,13 @@ impl Methods {
             cigar_len: IntMethod::load(env, CIGAR, "getReadLength")?,
             int_value: IntMethod::load(env, "java/lang/Integer", "intValue")?,
             equals: env.get_method_id("java/lang/String", "equals", "(Ljava/lang/Object;)Z")?,
+            optical_tag: std::cell::OnceCell::new(),
             rg: env.get_method_id(SAM, "getAttribute", "(S)Ljava/lang/Object;")?,
             contains: env.get_method_id(
                 CIGAR,
                 "containsOperator",
                 "(Lhtsjdk/samtools/CigarOperator;)Z",
             )?,
-            no_ref: env.new_global_ref(no_ref)?,
             n: env.new_global_ref(n)?,
             string_class: env.new_global_ref(string_class)?,
         })
@@ -101,6 +138,7 @@ pub(crate) struct ReadData<'a, 'j> {
     methods: &'a Methods,
     pub(crate) obj: JObject<'j>,
     flags: i32,
+    read_group: Option<JObject<'j>>,
     mapped: Option<bool>,
     length: Option<usize>,
     start: Option<i32>,
@@ -212,6 +250,7 @@ impl<'a, 'j> ReadData<'a, 'j> {
             obj,
             flags,
             mapped: None,
+            read_group: None,
             length: None,
             start: None,
             end: None,
@@ -355,14 +394,11 @@ impl<'a, 'j> ReadData<'a, 'j> {
     ) -> HtsResult<bool> {
         // SAFETY: both names are HTSJDK Strings. equals is String.equals(Object):boolean.
         Ok(unsafe {
-            env.call_method_unchecked(
-                first,
-                equals,
-                ReturnType::Primitive(Primitive::Boolean),
+            callBoolean(
+                env, first, equals,
                 &[jvalue { l: second.as_raw() }],
             )
-        }?
-        .z()?)
+        }?)
     }
     fn hasReference(&mut self, mate: bool) -> HtsResult<bool> {
         let (slot, get) = if mate {
@@ -374,13 +410,31 @@ impl<'a, 'j> ReadData<'a, 'j> {
             *slot = Some(get.call(self.env, &self.obj)?)
         }
         let name = slot.as_ref().expect("name returned by record");
-        Ok(!name.is_null()
-            && !Self::namesEqual(
-                self.env,
-                self.methods.equals,
-                name,
-                self.methods.no_ref.as_obj(),
-            )?)
+        if name.is_null() {
+            return Ok(false);
+        }
+        // "*" is exactly one UTF-16 unit. Check the current name directly, even
+        // when consecutive records use different contigs or SAMRecord is reused.
+        let jni = self.env.get_native_interface();
+        let mut unit = 0u16;
+        // SAFETY: both getters return a live Java String. The one-unit region
+        // is in bounds only after the length check, and unit is writable.
+        unsafe {
+            let length = (**jni)
+                .GetStringLength
+                .ok_or(jni::errors::Error::NullPtr("GetStringLength"))?;
+            if length(jni, name.as_raw()) != 1 {
+                return Ok(true);
+            }
+            let region = (**jni)
+                .GetStringRegion
+                .ok_or(jni::errors::Error::NullPtr("GetStringRegion"))?;
+            region(jni, name.as_raw(), 0, 1, &mut unit);
+            if self.env.exception_check()? {
+                return Err(jni::errors::Error::JavaException.into());
+            }
+        }
+        Ok(unit != u16::from(b'*'))
     }
     pub(crate) fn mapped(&mut self) -> HtsResult<bool> {
         self.mappedWithHeader(None).map(|(mapped, _)| mapped)
@@ -434,10 +488,8 @@ impl<'a, 'j> ReadData<'a, 'j> {
         }
         let r = self.reference.as_ref().expect("mapped read contig");
         let m = self.mate_reference.as_ref().expect("mapped mate contig");
-        Ok(
-            self.env.is_same_object(r, m)?
-                || Self::namesEqual(self.env, self.methods.equals, r, m)?,
-        )
+        // mate_mapped already checked object identity above.
+        Self::namesEqual(self.env, self.methods.equals, r, m)
     }
     pub(crate) fn getReferenceIndexIn(
         &mut self,
@@ -485,6 +537,26 @@ impl<'a, 'j> ReadData<'a, 'j> {
     }
 
     fn attributeValue(&mut self, name: &str) -> HtsResult<JObject<'j>> {
+        // The optical-duplicate filter always passes the same immutable String.
+        // Cache its JNI binding for this traversal only. Attribute values still
+        // come from each record via the original virtual getAttribute(String).
+        if name == "OD" {
+            let binding = &self.methods.optical_tag;
+            if binding.get().is_none() {
+                let key = self.env.auto_local(self.env.new_string(name)?);
+                let key = self.env.new_global_ref(&key)?;
+                let id = self.env.get_method_id(
+                    SAM, "getAttribute", "(Ljava/lang/String;)Ljava/lang/Object;",
+                )?;
+                let _ = binding.set((id, key));
+            }
+            let (id, key) = binding.get().expect("initialized optical tag");
+            // SAFETY: SamReader yields SAMRecords, and the retained String
+            // and object result match the method descriptor resolved above.
+            return Ok(unsafe {
+                callObject(self.env, &self.obj, *id, &[jvalue { l: key.as_obj().as_raw() }])?
+            });
+        }
         let key = self.env.new_string(name)?;
         Ok(self
             .env
@@ -625,26 +697,43 @@ impl<'a, 'j> ReadData<'a, 'j> {
         self.arrayLength(self.methods.quals)
     }
     pub(crate) fn hasReadGroup(&mut self) -> HtsResult<bool> {
+        Ok(!self.read_group_value()?.is_null())
+    }
+    pub(crate) fn retain_read_group(&mut self) -> HtsResult<GlobalRef> {
+        Ok(self.env.new_global_ref(self.read_group.as_ref().expect("retained RG"))?)
+    }
+    pub(crate) fn same_read_group(&mut self, previous: &JObject) -> HtsResult<bool> {
+        self.read_group_value()?;
+        let current = self.read_group.as_ref().expect("retained RG");
+        Self::namesEqual(self.env, self.methods.equals, previous, current)
+    }
+    pub(crate) fn getSAMReadGroupRecord(&mut self, header: &JObject) -> HtsResult<JObject<'j>> {
+        self.read_group_value()?;
+        let value = self.read_group.as_ref().expect("retained RG");
+        if value.is_null() { return Ok(JObject::null()); }
+        Ok(self.env.call_method(header, "getReadGroup",
+            "(Ljava/lang/String;)Lhtsjdk/samtools/SAMReadGroupRecord;", &[value.into()])?.l()?)
+    }
+    pub(crate) fn read_group_value(&mut self) -> HtsResult<&JObject<'j>> {
+        if let Some(ref value) = self.read_group {
+            return Ok(value);
+        }
         // SAMTag.makeBinaryTag("RG") packs the first character in the low byte.
         const RG: i16 = i16::from_le_bytes(*b"RG");
         // SAFETY: rg is SAMRecord.getAttribute(short), resolved as returning Object.
         let g = unsafe {
-            self.env.call_method_unchecked(
-                &self.obj,
-                self.methods.rg,
-                ReturnType::Object,
+            callObject(
+                self.env, &self.obj, self.methods.rg,
                 &[jvalue { s: RG }],
             )
-        }?
-        .l()?;
-        if g.is_null() {
-            return Ok(false);
+        }?;
+        if !g.is_null() {
+            let class: &jni::objects::JClass = self.methods.string_class.as_obj().into();
+            if !self.env.is_instance_of(&g, class)? {
+                return Err(Failure(3, "non-string RG tag".into()));
+            }
         }
-        let class: &jni::objects::JClass = self.methods.string_class.as_obj().into();
-        if !self.env.is_instance_of(&g, class)? {
-            return Err(Failure(3, "non-string RG tag".into()));
-        }
-        Ok(true)
+        Ok(self.read_group.insert(g))
     }
     pub(crate) fn cigarReadLength(&mut self) -> HtsResult<i32> {
         if self.cigar.is_none() {
@@ -660,15 +749,12 @@ impl<'a, 'j> ReadData<'a, 'j> {
         let cigar = self.cigar.as_ref().expect("record CIGAR");
         // SAFETY: containsOperator is resolved on Cigar with a CigarOperator argument and boolean return.
         Ok(unsafe {
-            self.env.call_method_unchecked(
-                cigar,
-                self.methods.contains,
-                ReturnType::Primitive(Primitive::Boolean),
+            callBoolean(
+                self.env, cigar, self.methods.contains,
                 &[jvalue {
                     l: self.methods.n.as_obj().as_raw(),
                 }],
             )
-        }?
-        .z()?)
+        }?)
     }
 }

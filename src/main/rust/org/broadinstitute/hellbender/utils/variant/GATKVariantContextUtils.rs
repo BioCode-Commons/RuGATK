@@ -1544,3 +1544,526 @@ env.set_int_array_region(&indices,0,&[0,index])?;
     }
     Ok(results)
 }
+
+/// Compare an alternate allele against another site's alleles using the common longer reference.
+pub(crate) fn isAlleleInList(
+    env: &mut JNIEnv,
+    ref1: &JObject,
+    alt1: &JObject,
+    ref2: &JObject,
+    alts2: &JObject,
+) -> Result<bool> {
+    let equal = |env: &mut JNIEnv, a: &JObject, b: &JObject| -> Result<bool> {
+        env.call_method(a, "equals", "(Ljava/lang/Object;)Z", &[b.into()])?
+            .z()
+    };
+    let contains = |env: &mut JNIEnv, allele: &JObject| -> Result<bool> {
+        env.call_method(alts2, "contains", "(Ljava/lang/Object;)Z", &[allele.into()])?
+            .z()
+    };
+    if equal(env, ref1, ref2)? {
+        return contains(env, alt1);
+    }
+    let n1 = env.call_method(ref1, "length", "()I", &[])?.i()?;
+    let n2 = env.call_method(ref2, "length", "()I", &[])?.i()?;
+    if n1 == n2 {
+        let s1 = JString::from(
+            env.call_method(ref1, "toString", "()Ljava/lang/String;", &[])?
+                .l()?,
+        );
+        let s2 = JString::from(
+            env.call_method(ref2, "toString", "()Ljava/lang/String;", &[])?
+                .l()?,
+        );
+        let s1: String = env.get_string(&s1)?.into();
+        let s2: String = env.get_string(&s2)?.into();
+        env.throw_new("java/lang/IllegalStateException",format!("The provided reference alleles do not appear to represent the same position, {s1} vs. {s2}"))?;
+        return Err(Error::JavaException);
+    }
+    let longer = if n1 > n2 { ref1 } else { ref2 };
+    let reference = env.call_method(longer, "getBases", "()[B", &[])?.l()?;
+    let suffix = env
+        .call_static_method(
+            "java/util/Arrays",
+            "copyOfRange",
+            "([BII)[B",
+            &[(&reference).into(), n1.min(n2).into(), n1.max(n2).into()],
+        )?
+        .l()?;
+    let span = env
+        .get_static_field(
+            "htsjdk/variant/variantcontext/Allele",
+            "SPAN_DEL",
+            "Lhtsjdk/variant/variantcontext/Allele;",
+        )?
+        .l()?;
+    let extend = |env: &mut JNIEnv<'_>, allele: &JObject| -> Result<Option<GlobalRef>> {
+        if equal(env, allele, &span)? {
+            return Ok(Some(env.new_global_ref(allele)?));
+        }
+        if env.call_method(allele, "isReference", "()Z", &[])?.z()?
+            || env.call_method(allele, "isSymbolic", "()Z", &[])?.z()?
+        {
+            return Ok(None);
+        }
+        let ext = env
+            .call_static_method(
+                "htsjdk/variant/variantcontext/Allele",
+                "extend",
+                "(Lhtsjdk/variant/variantcontext/Allele;[B)Lhtsjdk/variant/variantcontext/Allele;",
+                &[allele.into(), (&suffix).into()],
+            )?
+            .l()?;
+        Ok(Some(env.new_global_ref(ext)?))
+    };
+    if n1 < n2 {
+        let a = extend(env, alt1)?;
+        let null = JObject::null();
+        return contains(env, a.as_ref().map_or(&null, GlobalRef::as_obj));
+    }
+    let n = env.call_method(alts2, "size", "()I", &[])?.i()?;
+    let mut found = false;
+    for i in 0..n {
+        found |= env.with_local_frame(5, |env| -> Result<bool> {
+            let a = env
+                .call_method(alts2, "get", "(I)Ljava/lang/Object;", &[i.into()])?
+                .l()?;
+            match extend(env, &a)? {
+                Some(v) => equal(env, v.as_obj(), alt1),
+                None => Ok(false),
+            }
+        })?;
+    }
+    Ok(found)
+}
+
+struct MnpReadMethods {
+    variant: WeakRef,
+    alleles: JMethodID,
+    reference: JMethodID,
+    length: std::sync::OnceLock<(WeakRef, JMethodID)>,
+}
+
+impl MnpReadMethods {
+    fn resolve(env: &mut JNIEnv) -> Result<Self> {
+        let variant = env.find_class("htsjdk/variant/variantcontext/VariantContext")?;
+        Ok(Self {
+            variant: env
+                .new_weak_ref(&variant)?
+                .ok_or(Error::NullPtr("VariantContext class"))?,
+            alleles: env.get_method_id(&variant, "getAlleles", "()Ljava/util/List;")?,
+            reference: env.get_method_id(
+                &variant,
+                "getReference",
+                "()Lhtsjdk/variant/variantcontext/Allele;",
+            )?,
+            length: std::sync::OnceLock::new(),
+        })
+    }
+
+    fn read<'j>(&self, env: &mut JNIEnv<'j>, vc: &JObject) -> Result<Option<(JObject<'j>, i32)>> {
+        let Some(class) = self.variant.upgrade_local(env)? else {
+            return Ok(None);
+        };
+        let class = env.auto_local(JClass::from(class));
+        if vc.is_null() || !env.is_instance_of(vc, &*class)? {
+            return Ok(None);
+        }
+        // SAFETY: the receiver is a VariantContext from the resolving loader,
+        // pinned by the local class above. Both getters are zero-argument
+        // virtual calls with object return types, in original order.
+        let alleles =
+            unsafe { env.call_method_unchecked(vc, self.alleles, ReturnType::Object, &[]) }?.l()?;
+        let reference =
+            unsafe { env.call_method_unchecked(vc, self.reference, ReturnType::Object, &[]) }?
+                .l()?;
+        if reference.is_null() {
+            return Err(Error::NullPtr("VariantContext.getReference"));
+        }
+        // Resolve length on the actual reference. A child class loader can
+        // resolve the same binary name to a different Allele definition.
+        let receiver = env.auto_local(env.get_object_class(&reference)?);
+        if self.length.get().is_none() {
+            let id = env.get_method_id(&*receiver, "length", "()I")?;
+            let owner = env
+                .new_weak_ref(&*receiver)?
+                .ok_or(Error::NullPtr("reference allele class"))?;
+            let _ = self.length.set((owner, id));
+        }
+        let (owner, id) = self.length.get().expect("reference length method installed");
+        let length = if owner.is_same_object(env, &*receiver)? {
+            // SAFETY: the non-null reference has exactly the live class on
+            // which length()I was resolved. No arguments, int return type.
+            unsafe {
+                env.call_method_unchecked(
+                    &reference,
+                    *id,
+                    ReturnType::Primitive(Primitive::Int),
+                    &[],
+                )
+            }?
+            .i()?
+        } else {
+            env.call_method(&reference, "length", "()I", &[])?.i()?
+        };
+        Ok(Some((alleles, length)))
+    }
+}
+
+/// GenomicsDBImport rejects unmixed MNPs, treating <NON_REF> as the only
+/// symbolic allele that does not make the site mixed.
+pub fn isUnmixedMnpIgnoringNonRef(env: &mut JNIEnv, vc: &JObject) -> Result<bool> {
+    static FIRST: std::sync::OnceLock<MnpReadMethods> = std::sync::OnceLock::new();
+    if FIRST.get().is_none() {
+        let _ = FIRST.set(MnpReadMethods::resolve(env)?);
+    }
+    let methods = FIRST.get().expect("MNP read methods installed");
+    let (alleles, length, alternate_loader) = if let Some((list, n)) = methods.read(env, vc)? {
+        (list, n, false)
+    } else {
+        // An independent loader may have a distinct VariantContext definition.
+        let alleles = env
+            .call_method(vc, "getAlleles", "()Ljava/util/List;", &[])?
+            .l()?;
+        let reference = env
+            .call_method(
+                vc,
+                "getReference",
+                "()Lhtsjdk/variant/variantcontext/Allele;",
+                &[],
+            )?
+            .l()?;
+        let length = env.call_method(reference, "length", "()I", &[])?.i()?;
+        (alleles, length, true)
+    };
+    if length < 2 {
+        return Ok(false);
+    }
+    let count = env.call_method(&alleles, "size", "()I", &[])?.i()?;
+    for i in 0..count {
+        let a = env
+            .call_method(&alleles, "get", "(I)Ljava/lang/Object;", &[i.into()])?
+            .l()?;
+        let a = env.auto_local(a);
+        if env.call_method(&a, "isSymbolic", "()Z", &[])?.z()? {
+            // Allele.equals uses the defining loader's Allele type. A
+            // different loader's NON_REF_ALLELE is not interchangeable.
+            let allele = if alternate_loader {
+                let owner = env.get_object_class(vc)?;
+                let loader = env
+                    .call_method(owner, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
+                    .l()?;
+                let name = env.new_string("htsjdk.variant.variantcontext.Allele")?;
+                JClass::from(
+                    env.call_static_method(
+                        "java/lang/Class",
+                        "forName",
+                        "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;",
+                        &[(&name).into(), true.into(), (&loader).into()],
+                    )?
+                    .l()?,
+                )
+            } else {
+                env.find_class("htsjdk/variant/variantcontext/Allele")?
+            };
+            let non_ref = env
+                .get_static_field(
+                    allele,
+                    "NON_REF_ALLELE",
+                    "Lhtsjdk/variant/variantcontext/Allele;",
+                )?
+                .l()?;
+            if !env
+                .call_method(
+                    non_ref,
+                    "equals",
+                    "(Ljava/lang/Object;)Z",
+                    &[a.as_ref().into()],
+                )?
+                .z()?
+            {
+                return Ok(false);
+            }
+        } else if env.call_method(&a, "length", "()I", &[])?.i()? != length {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The single-alternate condition is required even for a site containing '*'.
+pub fn isSpanningDeletionOnly(
+    env: &mut JNIEnv,
+    vc: &JObject,
+    deletions: &crate::gatk_vcf_constants::SpanningDeletionAlleles,
+) -> Result<bool> {
+    let alts = env
+        .call_method(vc, "getAlternateAlleles", "()Ljava/util/List;", &[])?
+        .l()?;
+    let alts = env.auto_local(alts);
+    if env.call_method(&alts, "size", "()I", &[])?.i()? != 1 {
+        return Ok(false);
+    }
+    let first = env
+        .call_method(
+            vc,
+            "getAlternateAllele",
+            "(I)Lhtsjdk/variant/variantcontext/Allele;",
+            &[0.into()],
+        )?
+        .l()?;
+    let first = env.auto_local(first);
+    deletions.isSpanningDeletion(env, &first)
+}
+
+/// The two assignment modes selected by the germline reference-confidence merger.
+pub(crate) mod germline {
+    use super::{JNIEnv, JObject, Result, WeakRef};
+    use crate::instance_method::invoke;
+    use std::{
+        collections::HashMap,
+        sync::{Mutex, OnceLock},
+    };
+
+    fn noCallAlleles<'j>(env: &mut JNIEnv<'j>, ploidy: i32) -> Result<JObject<'j>> {
+        // Reuse the immutable list wherever it is still observable; do not
+        // keep a class loader alive or share alleles across class loaders.
+        static LISTS: OnceLock<Mutex<HashMap<i32, (WeakRef, WeakRef)>>> = OnceLock::new();
+        let no_call = env
+            .get_static_field(
+                "htsjdk/variant/variantcontext/Allele",
+                "NO_CALL",
+                "Lhtsjdk/variant/variantcontext/Allele;",
+            )?
+            .l()?;
+        let lists = LISTS.get_or_init(Default::default);
+        let mut lists = lists.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((owner, list)) = lists.get(&ploidy) {
+            if owner.is_same_object(env, &no_call)? {
+                if let Some(list) = list.upgrade_local(env)? {
+                    return Ok(list);
+                }
+            }
+        }
+        let list = match ploidy {
+            0 => env.call_static_method(
+                "java/util/Collections",
+                "emptyList",
+                "()Ljava/util/List;",
+                &[],
+            )?,
+            1 => env.call_static_method(
+                "java/util/Collections",
+                "singletonList",
+                "(Ljava/lang/Object;)Ljava/util/List;",
+                &[(&no_call).into()],
+            )?,
+            _ => env.call_static_method(
+                "java/util/Collections",
+                "nCopies",
+                "(ILjava/lang/Object;)Ljava/util/List;",
+                &[ploidy.into(), (&no_call).into()],
+            )?,
+        }
+        .l()?;
+        if let (Some(owner), Some(value)) = (env.new_weak_ref(&no_call)?, env.new_weak_ref(&list)?)
+        {
+            lists.insert(ploidy, (owner, value));
+        }
+        Ok(list)
+    }
+
+    // Resolve the JDK copy constructor once per merge. Every genotype
+    // receives a new mutable LinkedList, even on a complete match.
+    pub(crate) struct AlleleList<'j> {
+        class: jni::objects::AutoLocal<'j, jni::objects::JClass<'j>>,
+        copy: jni::objects::JMethodID,
+    }
+    impl<'j> AlleleList<'j> {
+        pub(crate) fn new(env: &mut JNIEnv<'j>) -> Result<Self> {
+            let class = env.find_class("java/util/LinkedList")?;
+            let copy = env.get_method_id(&class, "<init>", "(Ljava/util/Collection;)V")?;
+            Ok(Self {
+                class: env.auto_local(class),
+                copy,
+            })
+        }
+    }
+
+    fn bestMatchToOriginalGT<'j>(
+        env: &mut JNIEnv<'j>,
+        targets: &JObject,
+        original: &JObject,
+        linked: &AlleleList,
+    ) -> Result<JObject<'j>> {
+        // A full match still requires a distinct LinkedList with the original
+        // allele objects in their original (possibly phased) order.
+        if invoke!(
+            env,
+            targets,
+            "containsAll",
+            "(Ljava/util/Collection;)Z",
+            &[original.into()]
+        )?
+        .z()?
+        {
+            // SAFETY: the anchored class owns this constructor ID and the
+            // input is the List from Genotype.getAlleles().
+            return unsafe {
+                env.new_object_unchecked(
+                    &*linked.class,
+                    linked.copy,
+                    &[jni::objects::JValue::Object(original).as_jni()],
+                )
+            };
+        }
+        let reference = invoke!(env, targets, "get", "(I)Ljava/lang/Object;", &[0.into()])?.l()?;
+        let best = env.new_object("java/util/LinkedList", "()V", &[])?;
+        let it = invoke!(env, original, "iterator", "()Ljava/util/Iterator;", &[])?.l()?;
+        while invoke!(env, &it, "hasNext", "()Z", &[])?.z()? {
+            let next = invoke!(env, &it, "next", "()Ljava/lang/Object;", &[])?.l()?;
+            let a = env.auto_local(next);
+            let use_original = invoke!(
+                env,
+                targets,
+                "contains",
+                "(Ljava/lang/Object;)Z",
+                &[(&*a).into()]
+            )?
+            .z()?
+                || invoke!(env, &*a, "isNoCall", "()Z", &[])?.z()?;
+            let value = if use_original { &*a } else { &reference };
+            invoke!(env, &best, "add", "(Ljava/lang/Object;)Z", &[value.into()])?;
+        }
+        Ok(best)
+    }
+
+    fn set_no_call(env: &mut JNIEnv, builder: &JObject, ploidy: i32) -> Result<()> {
+        let calls = noCallAlleles(env, ploidy)?;
+        invoke!(
+            env,
+            builder,
+            "alleles",
+            "(Ljava/util/List;)Lhtsjdk/variant/variantcontext/GenotypeBuilder;",
+            &[(&calls).into()]
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn makeGenotypeCall(
+        env: &mut JNIEnv,
+        ploidy: i32,
+        builder: &JObject,
+        best_match: bool,
+        targets: &JObject,
+        original: &JObject,
+        linked: &AlleleList,
+    ) -> Result<()> {
+        use jni::objects::JIntArray;
+        if !best_match {
+            return set_no_call(env, builder, ploidy);
+        }
+        // Both the original FastGenotype and a GenotypeBuilder copy report
+        // missing GQ and DP as -1. Zero therefore implies presence.
+        if invoke!(env, original, "getGQ", "()I", &[])?.i()? == 0 {
+            if invoke!(env, original, "isHomRef", "()Z", &[])?.z()?
+                || invoke!(env, original, "isNoCall", "()Z", &[])?.z()?
+            {
+                set_no_call(env, builder, ploidy)?;
+                if invoke!(env, original, "getDP", "()I", &[])?.i()? == 0 {
+                    for name in ["noPL", "noDP", "noAD", "noGQ", "noAttributes"] {
+                        env.call_method(
+                            builder,
+                            name,
+                            "()Lhtsjdk/variant/variantcontext/GenotypeBuilder;",
+                            &[],
+                        )?;
+                    }
+                    return Ok(());
+                }
+            }
+            if !invoke!(env, original, "hasPL", "()Z", &[])?.z()? {
+                return set_no_call(env, builder, ploidy);
+            }
+            let pls = JIntArray::from(invoke!(env, original, "getPL", "()[I", &[])?.l()?);
+            let mut first = [0];
+            env.get_int_array_region(&pls, 0, &mut first)?;
+            if first[0] == 0 {
+                return set_no_call(env, builder, ploidy);
+            }
+        }
+        let old = invoke!(env, original, "getAlleles", "()Ljava/util/List;", &[])?.l()?;
+        let calls = bestMatchToOriginalGT(env, targets, &old, linked)?;
+        invoke!(
+            env,
+            builder,
+            "alleles",
+            "(Ljava/util/List;)Lhtsjdk/variant/variantcontext/GenotypeBuilder;",
+            &[(&calls).into()]
+        )?;
+        Ok(())
+    }
+}
+
+/// The two-alternate special case tests the first two positions in input order.
+pub fn isProperlyPolymorphic(
+    env: &mut JNIEnv,
+    vc: &JObject,
+    deletions: &crate::gatk_vcf_constants::SpanningDeletionAlleles,
+) -> Result<bool> {
+    use crate::instance_method::invoke;
+    if vc.is_null() {
+        return Ok(false);
+    }
+    let alts = invoke!(env, vc, "getAlternateAlleles", "()Ljava/util/List;", &[])?.l()?;
+    let alts = env.auto_local(alts);
+    if invoke!(env, &alts, "isEmpty", "()Z", &[])?.z()? {
+        return Ok(false);
+    }
+    let bi = invoke!(env, vc, "isBiallelic", "()Z", &[])?.z()?;
+    let first = invoke!(
+        env,
+        vc,
+        "getAlternateAllele",
+        "(I)Lhtsjdk/variant/variantcontext/Allele;",
+        &[0.into()]
+    )?
+    .l()?;
+    let first = env.auto_local(first);
+    let span = deletions.isSpanningDeletion(env, &first)?;
+    if bi {
+        return Ok(!(span || invoke!(env, vc, "isSymbolic", "()Z", &[])?.z()?));
+    }
+    if !span {
+        return Ok(true);
+    }
+    let second = invoke!(
+        env,
+        vc,
+        "getAlternateAllele",
+        "(I)Lhtsjdk/variant/variantcontext/Allele;",
+        &[1.into()]
+    )?
+    .l()?;
+    let second = env.auto_local(second);
+    let nonref = env
+        .get_static_field(
+            "htsjdk/variant/variantcontext/Allele",
+            "NON_REF_ALLELE",
+            "Lhtsjdk/variant/variantcontext/Allele;",
+        )?
+        .l()?;
+    let nonref = env.auto_local(nonref);
+    Ok(!invoke!(
+        env,
+        &second,
+        "equals",
+        "(Ljava/lang/Object;)Z",
+        &[(&*nonref).into()]
+    )?
+    .z()?)
+}
+
+pub fn reverseTrimAlleles<'j>(env: &mut JNIEnv<'j>, inputVC: &JObject) -> Result<JObject<'j>> {
+    trimAlleles(env, inputVC, false, true)
+}

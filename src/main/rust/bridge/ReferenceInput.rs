@@ -138,9 +138,11 @@ fn read() -> Result<ExitCode, String> {
                 return Ok(gatk_rs::count_bases_in_reference::run_os(&options));
             }
             "CompareIntervalLists" => {
-                return with_jvm(|env| {
-                    Ok(gatk_rs::compare_interval_lists::run_worker(env, options))
-                })
+                return reference_jvm::with_tool_dependencies(
+                    reference_jvm::pinned_jvm::READ_COMMAND,
+                    false,
+                    |env| Ok(gatk_rs::compare_interval_lists::run_worker(env, options)),
+                )
             }
             _ => {}
         }

@@ -323,7 +323,8 @@ mod native {
                 return write(env, "out", "println", "Tool returned:\n0");
             }
             Ok(program::ParsedArguments::Version) => {
-                write(env, "err", "println", "Version:4.7.0.0")?;
+                let version = crate::runtime_utils::getVersion(env)?;
+                write(env, "err", "println", &format!("Version:{version}"))?;
                 return write(env, "out", "println", "Tool returned:\n0");
             }
             Ok(program::ParsedArguments::Values(values, _)) => Options::parse(env, &config, values),

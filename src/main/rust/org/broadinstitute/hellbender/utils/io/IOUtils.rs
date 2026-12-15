@@ -280,6 +280,22 @@ pub(crate) fn getGenomicsDBPath(path: &str) -> Option<&str> {
     }
 }
 
+/// Restore the GenomicsDB scheme around the workspace returned by getGenomicsDBPath.
+#[cfg(feature = "htsjdk-jni")]
+#[allow(non_snake_case)]
+pub(crate) fn getAbsolutePathWithGenomicsDBURIScheme(
+    env: &mut jni::JNIEnv,
+    workspace: &str,
+) -> crate::reference_types::HtsResult<String> {
+    if workspace.contains("://") {
+        return Ok(format!("gendb.{workspace}"));
+    }
+    let path = env.new_string(workspace)?;
+    let file = env.new_object("java/io/File", "(Ljava/lang/String;)V", &[(&path).into()])?;
+    let absolute = crate::reference_types::text(env, &file, "getAbsolutePath")?;
+    Ok(format!("gendb://{absolute}"))
+}
+
 /// IOUtils.createTempFile(String, String) uses the JDK's default temporary directory.
 #[cfg(feature = "htsjdk-jni")]
 #[allow(non_snake_case)]
@@ -428,6 +444,148 @@ pub(crate) fn canReadFile(
             return Err(Failure(2, format!("Couldn't read file {name}. Error was: {message}"))
                 .with_java_trace("org.broadinstitute.hellbender.exceptions.UserException$CouldNotReadInputFile", &[site(line)]));
         }
+    }
+    Ok(())
+}
+
+/// IOUtils.assertFileIsReadable(Path), retaining the provider's absolute URI in errors.
+#[cfg(feature = "htsjdk-jni")]
+#[allow(non_snake_case)]
+pub(crate) fn assertFileIsReadable(
+    env: &mut jni::JNIEnv,
+    path: &jni::objects::JObject,
+) -> crate::reference_types::HtsResult<()> {
+    use crate::java_stack_trace::{CallerScope, Site};
+    use crate::reference_types::{exception_if, text, Failure, HtsResult};
+    const FILES: &str = "java/nio/file/Files";
+    let site = |line| {
+        Site::new(
+            "org.broadinstitute.hellbender.utils.io.IOUtils",
+            "assertFileIsReadable",
+            "IOUtils.java",
+            line,
+        )
+    };
+    let message = |env: &mut jni::JNIEnv, reason: &str| -> HtsResult<String> {
+        let absolute = env
+            .call_method(path, "toAbsolutePath", "()Ljava/nio/file/Path;", &[])?
+            .l()?;
+        let uri = env
+            .call_method(absolute, "toUri", "()Ljava/net/URI;", &[])?
+            .l()?;
+        Ok(format!(
+            "Couldn't read file {}. Error was: {reason}",
+            text(env, &uri, "toString")?
+        ))
+    };
+    let options =
+        env.new_object_array(0, "java/nio/file/LinkOption", jni::objects::JObject::null())?;
+    for (method, reason, line) in [
+        ("exists", "It doesn't exist.", 839),
+        ("isRegularFile", "It isn't a regular file", 842),
+        (
+            "isReadable",
+            "It is not readable, check the file permissions",
+            845,
+        ),
+    ] {
+        let result = if method == "isReadable" {
+            env.call_static_method(FILES, method, "(Ljava/nio/file/Path;)Z", &[path.into()])
+        } else {
+            env.call_static_method(
+                FILES,
+                method,
+                "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+                &[path.into(), (&options).into()],
+            )
+        };
+        match result.and_then(|v| v.z()) {
+            Ok(true) => continue,
+            Ok(false) => {
+                let mut frames = vec![site(line)];
+                frames.extend(CallerScope::frames());
+                return Err(Failure(2, message(env, reason)?).with_java_trace(
+                    "org.broadinstitute.hellbender.exceptions.UserException$CouldNotReadInputFile",
+                    &frames,
+                ));
+            }
+            Err(error) => {
+                let Some(cause) = exception_if(env, "com/google/cloud/storage/StorageException")?
+                else {
+                    return Err(error.into());
+                };
+                let code = env.call_method(&cause, "getCode", "()I", &[])?.i()?;
+                let detail = text(env, &cause, "getMessage")?;
+                let description = message(env, &format!("{code}: {detail}"))?;
+                return Err(crate::user_exception::file_error(
+                    env,
+                    "org/broadinstitute/hellbender/exceptions/UserException$CouldNotReadInputFile",
+                    description,
+                    &cause,
+                    site(line - 1),
+                    site(858),
+                )?);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "htsjdk-jni")]
+#[allow(non_snake_case)]
+pub fn appendPathToDir(
+    env: &mut jni::JNIEnv,
+    dir: &str,
+    path: &str,
+) -> crate::reference_types::HtsResult<String> {
+    use crate::reference_types::text;
+    if path.starts_with('/') {
+        return Ok(path.to_owned());
+    }
+    let name = env.new_string(path)?;
+    if ["gs://", "hdfs://", "http://", "https://", "file:"]
+        .iter()
+        .any(|prefix| dir.starts_with(prefix))
+    {
+        let root = getPath(env, dir)?;
+        let child = env.call_method(
+            root,
+            "resolve",
+            "(Ljava/lang/String;)Ljava/nio/file/Path;",
+            &[(&name).into()],
+        )?.l()?;
+        let uri = env.call_method(child, "toUri", "()Ljava/net/URI;", &[])?.l()?;
+        text(env, &uri, "toString")
+    } else {
+        let parent = env.new_string(dir)?;
+        let file = env.new_object(
+            "java/io/File",
+            "(Ljava/lang/String;Ljava/lang/String;)V",
+            &[(&parent).into(), (&name).into()],
+        )?;
+        text(env, &file, "getPath")
+    }
+}
+
+/// IOUtils.assertPathsAreReadable(String...). Check in argument order.
+#[cfg(feature = "htsjdk-jni")]
+#[allow(non_snake_case)]
+pub(crate) fn assertPathsAreReadable(
+    env: &mut jni::JNIEnv,
+    paths: &[&str],
+) -> crate::reference_types::HtsResult<()> {
+    use crate::java_stack_trace::{CallerScope, Site};
+    let _scope = CallerScope::enter(&[Site::new(
+        "org.broadinstitute.hellbender.utils.io.IOUtils",
+        "assertPathsAreReadable",
+        "IOUtils.java",
+        870,
+    )]);
+    for raw in paths {
+        env.with_local_frame(12, |env| {
+            let path = getPath(env, raw)?;
+            assertFileIsReadable(env, &path)
+        })?;
     }
     Ok(())
 }

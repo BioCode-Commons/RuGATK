@@ -24,36 +24,22 @@ fn dependency_directory() -> HtsResult<PathBuf> {
     Ok(dir)
 }
 
-pub(crate) fn with_jvm<T>(use_env: impl FnOnce(&mut JNIEnv) -> HtsResult<T>) -> HtsResult<T> {
-    with_read_runtime(false, |env, _| use_env(env))
-}
 pub(crate) fn with_header_jvm<T>(
     use_env: impl FnOnce(&mut JNIEnv) -> HtsResult<T>,
 ) -> HtsResult<T> {
-    with_read_runtime(true, |env, _| use_env(env))
+    with_read_runtime(|env, _| use_env(env))
 }
 /// Report whether the embedding caller had already attached the current thread to HotSpot.
 pub(crate) fn with_command_jvm<T>(
     use_env: impl FnOnce(&mut JNIEnv, bool) -> HtsResult<T>,
 ) -> HtsResult<T> {
-    with_read_runtime(true, use_env)
+    with_read_runtime(use_env)
 }
 fn with_read_runtime<T>(
-    header: bool,
     use_env: impl FnOnce(&mut JNIEnv, bool) -> HtsResult<T>,
 ) -> HtsResult<T> {
     let dir = dependency_directory()?;
-    let lock = if header || dir.join("rugatk-cloud-dependencies.jar").is_file() {
-        concat!(
-            include_str!("reference-release.sha256"),
-            include_str!("read-release.sha256"),
-            include_str!("header-release.sha256"),
-            include_str!("cloud-release.sha256")
-        )
-    } else {
-        crate::reference_jvm::RELEASE_LOCK
-    };
-    let classpath = pinned_jvm::verified_classpath(&dir, lock)?;
+    let classpath = pinned_jvm::verified_classpath(&dir, pinned_jvm::READ_COMMAND)?;
     // Public library callers may run several tools in succession on the same HotSpot VM.
     let jvm = {
         let mut slot = VM.lock().map_err(|e| e.to_string())?;
@@ -69,14 +55,10 @@ fn with_read_runtime<T>(
         Err(jni::errors::Error::JniCall(jni::errors::JniError::ThreadDetached)) => false,
         Err(error) => return Err(error.into()),
     };
-    if header {
-        crate::reference_jvm::with_verified_classpath(&jvm, &classpath, |env| {
-            Ok(use_env(env, already_attached).map_err(|e| pending(env, e)))
-        })
-        .map_err(|e| Failure(1, e))?
-    } else {
-        with_env(&jvm, &classpath, |env| use_env(env, already_attached))
-    }
+    crate::reference_jvm::with_verified_classpath(&jvm, &classpath, |env| {
+        Ok(use_env(env, already_attached).map_err(|e| pending(env, e)))
+    })
+    .map_err(|e| Failure(1, e))?
 }
 
 /// Only the dedicated gatk-feature-index process uses this VM. Destroying it
@@ -107,17 +89,6 @@ pub(crate) fn with_feature_index_jvm<T>(
     shutdown?;
     Ok(value)
 }
-fn with_env<T>(
-    jvm: &jni::JavaVM,
-    classpath: &str,
-    use_env: impl FnOnce(&mut JNIEnv) -> HtsResult<T>,
-) -> HtsResult<T> {
-    crate::reference_jvm::in_verified_jvm(jvm, classpath, |env| {
-        Ok(use_env(env).map_err(|e| pending(env, e)))
-    })
-    .map_err(|e| Failure(1, e))?
-}
-
 /// Destroy the CLI-owned read VM after all JNI attachment guards and Rust values have dropped.
 ///
 /// # Safety

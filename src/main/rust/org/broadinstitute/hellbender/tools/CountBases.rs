@@ -14,7 +14,17 @@ pub(crate) fn onTraversalSuccess(
     output: Option<&str>,
     count: i64,
 ) -> crate::reference_types::HtsResult<()> {
-    crate::optional_text_output::print(env, output, &count.to_string())
+    crate::optional_text_output::print_on_traversal_success(
+        env,
+        output,
+        &count.to_string(),
+        crate::java_stack_trace::Site::new(
+            "org.broadinstitute.hellbender.tools.CountBases",
+            "onTraversalSuccess",
+            "CountBases.java",
+            50,
+        ),
+    )
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {

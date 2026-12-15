@@ -14,12 +14,16 @@ pub(crate) fn makeVariantFilter() -> CountingVariantFilter {
     CountingVariantFilter::new(ALLOW_ALL_VARIANTS)
 }
 impl VariantWalkerBase {
+    pub(crate) const DEFAULT_DRIVING_VARIANTS_LOOKAHEAD_BASES: i32 = 100_000;
     pub(crate) fn new(walker: &impl VariantWalker) -> Self {
         Self {
             filter: walker.makeVariantFilter(),
             preTransformer: walker.makePreVariantFilterTransformer(),
             postTransformer: walker.makePostVariantFilterTransformer(),
         }
+    }
+    pub(crate) fn variant_filter_summary(&self) -> String {
+        self.filter.getSummaryLine()
     }
     pub(crate) fn preserves_record(&self) -> bool {
         matches!(self.preTransformer, VariantTransformer::Identity)
@@ -769,11 +773,16 @@ pub(crate) mod writer_arguments {
     pub(crate) struct Parsed {
         values: BTreeMap<&'static str, Vec<String>>,
         tags: BTreeMap<&'static str, Vec<Option<String>>>,
+        collection_display: BTreeMap<&'static str,Vec<String>>,
     }
     impl Parsed {
         pub(crate) fn one(&self, k: &str) -> Option<&str> {
             self.values.get(k)?.first().map(String::as_str)
         }
+        pub(crate) fn tag(&self,name:&str,index:usize)->Option<&str> {
+            self.tags.get(name)?.get(index)?.as_deref()
+        }
+        pub(crate) fn collection(&self,name:&str)->Option<&[String]> {self.values.get(name).map(Vec::as_slice)}
         pub(crate) fn all(&self, k: &str) -> &[String] {
             self.values.get(k).map(Vec::as_slice).unwrap_or_default()
         }
@@ -820,6 +829,7 @@ pub(crate) mod writer_arguments {
                     if explicit != self.values.contains_key(name) {
                         continue;
                     }
+                    if let Some(items)=self.collection_display.get(name) {tokens.extend(items.iter().cloned());continue;}
                     let default = match name {
                         "cloud-prefetch-buffer" => Some(config.get("cloudPrefetchBuffer")),
                         "cloud-index-prefetch-buffer" => {
@@ -842,16 +852,19 @@ pub(crate) mod writer_arguments {
                             .get(name)
                             .and_then(|v| v.get(i))
                             .and_then(Option::as_deref);
+                        let feature_path=if meta.field.kind=="FeatureInput" {
+                            Some(crate::feature_input::FeatureInput::from_argument(value, tag).toString(env)?)
+                        }else{None};
                         if let Some(tag) = tag {
                             let argument = crate::gatk_path::parse(env, name, value, Some(tag))?;
                             let key = env.new_string(name)?;
                             let option=env.call_static_method("org/broadinstitute/barclay/argparser/TaggedArgumentParser","getDisplayString","(Ljava/lang/String;Lorg/broadinstitute/barclay/argparser/TaggedArgument;)Ljava/lang/String;",&[(&key).into(),(&argument).into()])?.l()?;
                             tokens.extend([
                                 format!("--{}", text(env, &option, "toString")?),
-                                text(env, &argument, "toString")?,
+                                match &feature_path {Some(path)=>path.clone(),None=>text(env,&argument,"toString")?},
                             ]);
                         } else {
-                            tokens.extend([format!("--{name}"), value.to_owned()]);
+                            tokens.extend([format!("--{name}"), feature_path.unwrap_or_else(||value.to_owned())]);
                         }
                     }
                 }
@@ -871,6 +884,43 @@ pub(crate) mod writer_arguments {
         pub command: String,
         pub mode: Mode,
     }
+    impl WriterTraversal<'_, '_> {
+        pub(crate) fn read_filter_summary(&self) -> String {
+            let mut names = Vec::new();
+            if self.reads.is_some() {
+                let disabled = self.parsed.all("disable-read-filter");
+                if !self.parsed.boolean("disable-tool-default-read-filters",false) && !disabled.iter().any(|n|n=="WellformedReadFilter") {
+                    names.push("WellformedReadFilter".to_owned());
+                }
+                for n in self.parsed.all("read-filter") {
+                    if !names.contains(n) { names.push(n.clone()); }
+                }
+                names.extend(self.parsed.all("inverted-read-filter").iter().map(|n|format!("NOT {n}")));
+            }
+            if names.is_empty() { names.push("AllowAllReadsReadFilter".to_owned()); }
+            let mut summary=names.iter().map(|n|format!("0 read(s) filtered by: {n} \n")).collect::<String>();
+            if names.len()>1 {summary.push_str("0 total reads filtered out of 0 reads processed");}
+            summary
+        }
+    }
+    enum TraversalKind {
+        VariantWriter,
+        OptionalText,
+        NonDriving,
+    }
+
+    pub(crate) fn run_with_optional_text_output(
+        env: &mut JNIEnv,
+        args: &[impl AsRef<std::ffi::OsStr>],
+        conditional: &mut bool,
+        tool_name: &str,
+        owner: &str,
+        run: impl FnOnce(&mut JNIEnv, WriterTraversal<'_, '_>) -> HtsResult<()>,
+    ) -> HtsResult<()> {
+        let output = field("output", "O", "GATKPath", false, None, None);
+        run_scoped(env, args, conditional, TraversalKind::OptionalText, tool_name, owner, &[output], run)
+    }
+
     pub(crate) fn run(
         env: &mut JNIEnv,
         args: &[impl AsRef<std::ffi::OsStr>],
@@ -880,7 +930,7 @@ pub(crate) mod writer_arguments {
         specific: &[HeaderArgument],
         run: impl FnOnce(&mut JNIEnv, WriterTraversal<'_, '_>) -> HtsResult<()>,
     ) -> HtsResult<()> {
-        run_scoped(env, args, conditional, true, tool_name, owner, specific, run)
+        run_scoped(env, args, conditional, TraversalKind::VariantWriter, tool_name, owner, specific, run)
     }
     pub(crate) fn run_non_driving(
         env: &mut JNIEnv,
@@ -891,14 +941,14 @@ pub(crate) mod writer_arguments {
         specific: &[HeaderArgument],
         run: impl FnOnce(&mut JNIEnv, WriterTraversal<'_, '_>) -> HtsResult<()>,
     ) -> HtsResult<()> {
-        run_scoped(env, args, conditional, false, tool_name, owner, specific, run)
+        run_scoped(env, args, conditional, TraversalKind::NonDriving, tool_name, owner, specific, run)
     }
     #[allow(clippy::too_many_arguments)]
     fn run_scoped(
         env: &mut JNIEnv,
         args: &[impl AsRef<std::ffi::OsStr>],
         conditional: &mut bool,
-        driving: bool,
+        kind: TraversalKind,
         tool_name: &str,
         owner: &str,
         specific: &[HeaderArgument],
@@ -910,6 +960,7 @@ pub(crate) mod writer_arguments {
         let config = crate::config_factory::initializeConfigurationsFromCommandLineArgs(env, &raw)?;
         crate::logging_utils::initialize(env)?;
         let discovered = config.discoveredReadFilters();
+        let driving = !matches!(kind, TraversalKind::NonDriving);
         let schema: Vec<_> = specific.iter().chain(COMMON).filter(|m| driving || !matches!(m.field.name,"variant"|"variant-output-filtering")).copied().collect();
         let fields: Vec<Argument> = schema
             .iter()
@@ -986,6 +1037,7 @@ pub(crate) mod writer_arguments {
             return Ok(());
         };
         parsed.tags = std::mem::take(&mut options.path_tags);
+        parsed.collection_display=std::mem::take(&mut options.collection_display);
         *conditional = true;
         let max = parsed.integer(env, "max-variants-per-shard")?.unwrap_or(0);
         if max < 0 {
@@ -993,7 +1045,7 @@ pub(crate) mod writer_arguments {
         }
         filters.validatePluginArgumentValues(env, &fields)?;
         *conditional = false;
-        if !parsed.values.contains_key("output") {
+        if !matches!(kind, TraversalKind::OptionalText) && !parsed.values.contains_key("output") {
             return Err(
                 command_line_program::ArgumentExceptionSite::Missing.error(Failure(
                     1,
@@ -1060,7 +1112,7 @@ pub(crate) mod writer_arguments {
             let master = parsed
                 .one("sequence-dictionary")
                 .map(|p| -> HtsResult<_> {
-                    let d = crate::reference_utils::loadFastaDictionary(env, p)?;
+                    let d = gatk_tool::GATKTool::variantMasterDictionary(env, p)?;
                     Ok(env.new_global_ref(d)?)
                 })
                 .transpose()?;
@@ -1084,7 +1136,7 @@ pub(crate) mod writer_arguments {
                     };
                     let mut progress = crate::progress_meter::ProgressMeter::new(seconds)?;
                     progress.setRecordLabel(if driving {"variants"} else {"records"})?;
-                    let command = if driving && settings.addOutputVCFCommandLine {
+                    let command = if matches!(kind, TraversalKind::VariantWriter) && settings.addOutputVCFCommandLine {
                         parsed.command_line(env, &config, &filters.allowed(), tool_name, &schema)?
                     } else {
                         String::new()

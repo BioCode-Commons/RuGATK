@@ -2,6 +2,8 @@
 pub mod class;
 #[path = "integrations/jvm-abi/index.rs"]
 mod index;
+#[path = "integrations/jvm-abi/genomicsdb.rs"]
+mod genomicsdb;
 #[path = "src/main/rust/org/broadinstitute/hellbender/utils/read/ReadConstants.rs"]
 mod read_constants;
 #[path = "integrations/jvm-abi/reference.rs"]
@@ -15,6 +17,7 @@ fn main() {
     let output = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
     reference::write(&output).expect("emit reference argument JNI signatures");
     index::write(&output).expect("emit index codec JNI signatures");
+    genomicsdb::write(&output).expect("emit GenomicsDB import JNI signatures");
     let mut consumer = class::Class::new(
         "org/biocodecommons/rugatk/bridge/NativeOrderedGenotypeConsumer",
         "java/lang/Object",
@@ -50,6 +53,14 @@ fn main() {
     consumer
         .write(&output, "NativeOrderedGenotypeConsumer")
         .expect("emit the JNI consumer declaration");
+    let mut objective = class::Class::new(
+        "org/biocodecommons/rugatk/bridge/PanelLogLikelihood",
+        "java/lang/Object",
+        &["org/apache/commons/math3/analysis/UnivariateFunction"],
+    );
+    objective.constructor(0x0001, "()V", "()V", 0, None);
+    objective.native(0x0001, "value", "(D)D");
+    objective.write(&output, "PanelLogLikelihood").expect("emit JNI objective signature");
     let mut comparator = class::Class::new(
         "org/biocodecommons/rugatk/bridge/PileupSummaryFileComparator",
         "java/lang/Object",

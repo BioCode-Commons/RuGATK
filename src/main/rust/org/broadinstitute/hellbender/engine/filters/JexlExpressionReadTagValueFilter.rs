@@ -502,54 +502,118 @@ mod evaluation {
             .l()?)
     }
 
+    // Collect the live JDK frames without throwing an exception or reading another input record.
+    fn stack_snapshot<'j>(env: &mut JNIEnv<'j>, h: &Handles<'j>) -> HtsResult<(Obj<'j>, Obj<'j>)> {
+        // ThreadMXBean snapshots the current thread without allocating a Throwable. Its
+        // explicit depth is independent of -XX:MaxJavaStackTraceDepth on the original error.
+        let thread = env.call_static_method("java/lang/Thread", "currentThread", "()Ljava/lang/Thread;", &[])?.l()?;
+        let id = env.call_method(thread, "getId", "()J", &[])?.j()?;
+        let id = env.call_static_method("java/lang/Long", "valueOf", "(J)Ljava/lang/Long;", &[id.into()])?.l()?;
+        let limit = env.call_static_method("java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;", &[i32::MAX.into()])?.l()?;
+        let bean = env.call_static_method("java/lang/management/ManagementFactory", "getThreadMXBean",
+            "()Ljava/lang/management/ThreadMXBean;", &[])?.l()?;
+        let info = h.find(env, "java/lang/management/ThreadMXBean", "findVirtual", "getThreadInfo",
+            "(JI)Ljava/lang/management/ThreadInfo;")?;
+        let info = bind(env, &info, &bean)?;
+        let info = insert(env, &info, 0, &id)?;
+        let info = insert(env, &info, 0, &limit)?;
+        let trace = h.find(env, "java/lang/management/ThreadInfo", "findVirtual", "getStackTrace",
+            "()[Ljava/lang/StackTraceElement;")?;
+        let capture = then(env, &info, &trace)?;
+        let snapshot = env.new_object("java/util/concurrent/atomic/AtomicReference", "()V", &[])?;
+        let set = h.find(env, "java/util/concurrent/atomic/AtomicReference", "findVirtual",
+            "set", "(Ljava/lang/Object;)V")?;
+        let set = bind(env, &set, &snapshot)?;
+        let set = h.adapt(env, &set, "([Ljava/lang/StackTraceElement;)V")?;
+        Ok((snapshot, then(env, &capture, &set)?))
+    }
+
+    fn frames_between(env: &mut JNIEnv, snapshot: &JObject, start: (&str, &str),
+        end: (&str, &str)) -> HtsResult<Vec<GlobalRef>> {
+        let trace = JObjectArray::from(env.call_method(snapshot, "get", "()Ljava/lang/Object;", &[])?.l()?);
+        let count = env.get_array_length(&trace)?;
+        let mut frames = Vec::new();
+        for i in 0..count {
+            let frame = env.get_object_array_element(&trace, i)?;
+            let frame = env.auto_local(frame);
+            let owner = text(env, &frame, "getClassName")?;
+            let method = text(env, &frame, "getMethodName")?;
+            let site = (owner.as_str(), method.as_str());
+            if !frames.is_empty() || site == start {
+                // ThreadInfo includes the runtime version. Throwable omits it for
+                // java.base on the pinned JVM. Preserve the actual class, method and line.
+                let module = env.call_method(&frame, "getModuleName", "()Ljava/lang/String;", &[])?.l()?;
+                if text(env, &frame, "getModuleName")? != "java.base" {
+                    return Err("Unexpected module in read traversal".into());
+                }
+                let file = env.call_method(&frame, "getFileName", "()Ljava/lang/String;", &[])?.l()?;
+                let line = env.call_method(&frame, "getLineNumber", "()I", &[])?.i()?;
+                let class = env.new_string(&owner)?;
+                let name = env.new_string(&method)?;
+                let null = JObject::null();
+                let element = env.new_object("java/lang/StackTraceElement",
+                    "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V",
+                    &[(&null).into(), (&module).into(), (&null).into(), (&class).into(),
+                      (&name).into(), (&file).into(), line.into()])?;
+                frames.push(env.new_global_ref(element)?);
+                if site == end { return Ok(frames); }
+            }
+        }
+        Err("Missing JDK caller in the read traversal snapshot".into())
+    }
+
+    pub(crate) fn iterable_spliterator_frame(env: &mut JNIEnv) -> HtsResult<GlobalRef> {
+        let h = Handles::new(env)?;
+        let (snapshot, save) = stack_snapshot(env, &h)?;
+        let iterator = env.call_static_method("java/util/Collections", "emptyIterator",
+            "()Ljava/util/Iterator;", &[])?.l()?;
+        let fixed = constant(env, "java/util/Iterator", &iterator)?;
+        let capture = then(env, &save, &fixed)?;
+        let iterable = interface(env, "java/lang/Iterable", &capture)?;
+        env.call_method(iterable, "spliterator", "()Ljava/util/Spliterator;", &[])?;
+        let site = ("java.lang.Iterable", "spliterator");
+        Ok(frames_between(env, &snapshot, site, site)?.remove(0))
+    }
+
+    // Capture the stream before applying the VM's depth limit to the full wrapper stack.
+    pub(crate) fn variant_apply_frames(env: &mut JNIEnv, record: &JObject) -> HtsResult<Vec<GlobalRef>> {
+        let h = Handles::new(env)?;
+        let (snapshot, save) = stack_snapshot(env, &h)?;
+        let capture = ignore(env, &save, 0, &["java/lang/Object"])?;
+        let consumer = interface(env, "java/util/function/Consumer", &capture)?;
+        crate::numt_diagnostics::visit_variant_stream(env, record, &consumer, true)?;
+        frames_between(env, &snapshot, ("java.util.stream.ForEachOps$ForEachOp$OfRef", "accept"),
+            ("java.util.stream.ReferencePipeline", "forEach"))
+    }
+
+    pub(crate) fn read_iterator_next_frames(env: &mut JNIEnv) -> HtsResult<Vec<GlobalRef>> {
+        let h = Handles::new(env)?;
+        let (snapshot, save) = stack_snapshot(env, &h)?;
+        let capture = ignore(env, &save, 0, &["java/lang/Object"])?;
+        let consumer = interface(env, "java/util/function/Consumer", &capture)?;
+        let list = env.call_static_method("java/util/Collections", "singletonList",
+            "(Ljava/lang/Object;)Ljava/util/List;", &[(&snapshot).into()])?.l()?;
+        let it = env.call_method(list, "iterator", "()Ljava/util/Iterator;", &[])?.l()?;
+        // PeekableIterator inherits Iterator.forEachRemaining, as SAMRecordToReadIterator does.
+        let it = env.new_object("htsjdk/samtools/util/PeekableIterator",
+            "(Ljava/util/Iterator;)V", &[(&it).into()])?;
+        let split = env.call_static_method("java/util/Spliterators", "spliteratorUnknownSize",
+            "(Ljava/util/Iterator;I)Ljava/util/Spliterator;", &[(&it).into(), 0.into()])?.l()?;
+        let stream = env.call_static_method("java/util/stream/StreamSupport", "stream",
+            "(Ljava/util/Spliterator;Z)Ljava/util/stream/Stream;", &[(&split).into(), false.into()])?.l()?;
+        let identity = env.call_static_method("java/util/function/Function", "identity",
+            "()Ljava/util/function/Function;", &[])?.l()?;
+        let mapped = env.call_method(stream, "map",
+            "(Ljava/util/function/Function;)Ljava/util/stream/Stream;", &[(&identity).into()])?.l()?;
+        // next() and Consumer.accept() are on the same line in the pinned JDK's default iterator.
+        env.call_method(mapped, "forEach", "(Ljava/util/function/Consumer;)V", &[(&consumer).into()])?;
+        frames_between(env, &snapshot, ("java.util.Iterator", "forEachRemaining"),
+            ("java.util.stream.ReferencePipeline", "forEach"))
+    }
+
     // When the native filter loop propagates an exception, pass that same throwable and
     // failing SAMRecord through the JDK stream operations of ReadWalker.getTransformedReadStream.
     // The JDK supplies its own source locations, module metadata and implementation-specific frames.
-    /// Capture the running JDK's Iterable.spliterator frame, including its module metadata,
-    /// using the method-handle frame capture shared with the record stream diagnostics.
-    pub(crate) fn iterable_spliterator_frame<'j>(env: &mut JNIEnv<'j>) -> HtsResult<GlobalRef> {
-        let handles = Handles::new(env)?;
-        let capture = env.new_object("java/lang/Throwable", "()V", &[])?;
-        let fill = handles.find(
-            env,
-            "java/lang/Throwable",
-            "findVirtual",
-            "fillInStackTrace",
-            "()Ljava/lang/Throwable;",
-        )?;
-        let fill = bind(env, &fill, &capture)?;
-        let iterator = env
-            .call_static_method(
-                "java/util/Collections",
-                "emptyIterator",
-                "()Ljava/util/Iterator;",
-                &[],
-            )?
-            .l()?;
-        let fixed = constant(env, "java/util/Iterator", &iterator)?;
-        let fixed = ignore(env, &fixed, 0, &["java/lang/Throwable"])?;
-        let record = then(env, &fill, &fixed)?;
-        let iterable = interface(env, "java/lang/Iterable", &record)?;
-        env.call_method(&iterable, "spliterator", "()Ljava/util/Spliterator;", &[])?;
-        let arr = JObjectArray::from(
-            env.call_method(
-                &capture,
-                "getStackTrace",
-                "()[Ljava/lang/StackTraceElement;",
-                &[],
-            )?
-            .l()?,
-        );
-        for i in 0..env.get_array_length(&arr)? {
-            let frame = env.get_object_array_element(&arr, i)?;
-            if text(env, &frame, "getClassName")? == "java.lang.Iterable"
-                && text(env, &frame, "getMethodName")? == "spliterator"
-            {
-                return Ok(env.new_global_ref(frame)?);
-            }
-        }
-        Err("missing active Iterable.spliterator frame".into())
-    }
     pub(crate) fn stream_frames<'j>(
         env: &mut JNIEnv<'j>,
         record: &JObject,
@@ -694,9 +758,100 @@ mod evaluation {
             env.throw(pending)?;
             return Err("JDK traversal raised a different exception".into());
         }
+        captured_frames(env, &capture, "java.util.stream.")
+    }
+
+    pub(crate) enum CollectionCallback {
+        ReadSplitKey,
+        UnknownWriter,
+        CloseWriter,
+    }
+
+    // Re-enter the actual JDK collection only while reconstructing a failed
+    // Rust callback. Its stack elements include this runtime's own line/module data.
+    pub(crate) fn collection_frames(
+        env: &mut JNIEnv,
+        path: CollectionCallback,
+    ) -> HtsResult<Vec<GlobalRef>> {
+        let handles = Handles::new(env)?;
+        let capture = env.new_object("java/lang/Throwable", "()V", &[])?;
+        let fill = handles.find(
+            env,
+            "java/lang/Throwable",
+            "findVirtual",
+            "fillInStackTrace",
+            "()Ljava/lang/Throwable;",
+        )?;
+        let bound = bind(env, &fill, &capture)?;
+        let callback = ignore(env, &bound, 0, &["java/lang/Object"])?;
+        match path {
+            CollectionCallback::ReadSplitKey => {
+                let list = env.new_object("java/util/ArrayList", "()V", &[])?;
+                env.call_method(&list, "add", "(Ljava/lang/Object;)Z", &[(&capture).into()])?;
+                let stream = env
+                    .call_method(&list, "stream", "()Ljava/util/stream/Stream;", &[])?
+                    .l()?;
+                let mapper = interface(env, "java/util/function/Function", &callback)?;
+                let mapped = env
+                    .call_method(
+                        stream,
+                        "map",
+                        "(Ljava/util/function/Function;)Ljava/util/stream/Stream;",
+                        &[(&mapper).into()],
+                    )?
+                    .l()?;
+                let first = constant(env, "java/lang/Object", &capture)?;
+                let first = ignore(env, &first, 0, &["java/lang/Object", "java/lang/Object"])?;
+                let reduce = interface(env, "java/util/function/BinaryOperator", &first)?;
+                env.call_method(
+                    mapped,
+                    "reduce",
+                    "(Ljava/lang/Object;Ljava/util/function/BinaryOperator;)Ljava/lang/Object;",
+                    &[(&capture).into(), (&reduce).into()],
+                )?;
+                captured_frames(env, &capture, "java.util.stream.")
+            }
+            CollectionCallback::UnknownWriter => {
+                let map = env.new_object("java/util/LinkedHashMap", "()V", &[])?;
+                let mapper = interface(env, "java/util/function/Function", &callback)?;
+                env.call_method(
+                    map,
+                    "computeIfAbsent",
+                    "(Ljava/lang/Object;Ljava/util/function/Function;)Ljava/lang/Object;",
+                    &[(&capture).into(), (&mapper).into()],
+                )?;
+                captured_frames(env, &capture, "java.util.HashMap")
+            }
+            CollectionCallback::CloseWriter => {
+                let map = env.new_object("java/util/LinkedHashMap", "()V", &[])?;
+                env.call_method(
+                    &map,
+                    "put",
+                    "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                    &[(&capture).into(), (&capture).into()],
+                )?;
+                let values = env
+                    .call_method(map, "values", "()Ljava/util/Collection;", &[])?
+                    .l()?;
+                let action = interface(env, "java/util/function/Consumer", &callback)?;
+                env.call_method(
+                    values,
+                    "forEach",
+                    "(Ljava/util/function/Consumer;)V",
+                    &[(&action).into()],
+                )?;
+                captured_frames(env, &capture, "java.util.LinkedHashMap")
+            }
+        }
+    }
+    fn captured_frames(
+        env: &mut JNIEnv,
+        capture: &JObject,
+        first_class: &str,
+    ) -> HtsResult<Vec<GlobalRef>> {
         let frames = JObjectArray::from(
             env.call_method(
-                &capture,
+                capture,
                 "getStackTrace",
                 "()[Ljava/lang/StackTraceElement;",
                 &[],
@@ -706,9 +861,7 @@ mod evaluation {
         let mut result = Vec::new();
         for i in 0..env.get_array_length(&frames)? {
             let frame = env.get_object_array_element(&frames, i)?;
-            if !result.is_empty()
-                || text(env, &frame, "getClassName")?.starts_with("java.util.stream.")
-            {
+            if !result.is_empty() || text(env, &frame, "getClassName")?.starts_with(first_class) {
                 result.push(env.new_global_ref(frame)?);
             }
         }
@@ -939,5 +1092,5 @@ mod evaluation {
 }
 #[cfg(feature = "htsjdk-jni")]
 pub(crate) use evaluation::{
-    iterable_spliterator_frame, propagate, stream_frames, JexlExpressionReadTagValueFilter,
+    collection_frames, CollectionCallback, iterable_spliterator_frame, read_iterator_next_frames, variant_apply_frames, propagate, stream_frames, JexlExpressionReadTagValueFilter,
 };

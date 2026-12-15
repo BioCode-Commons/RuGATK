@@ -126,6 +126,7 @@ mod selection {
         raw: &str,
         absolute: &str,
         codec: &JObject,
+        log_codec: bool,
     ) -> Result<Vec<GenomeLoc>> {
         let path = env.new_string(uri)?;
         let reader=env.call_static_method("htsjdk/tribble/AbstractFeatureReader","getFeatureReader","(Ljava/lang/String;Lhtsjdk/tribble/FeatureCodec;Z)Lhtsjdk/tribble/AbstractFeatureReader;",&[(&path).into(),codec.into(),JValue::Bool(0)])
@@ -213,10 +214,22 @@ mod selection {
             Ok(values)
         })()
         .map_err(|e| pending(env, e));
+        let stats = (|| -> Result<()> {
+            if log_codec {
+                let logger = crate::logging_utils::getLogger(env, "org.broadinstitute.hellbender.engine.FeatureDataSource")?;
+                if env.call_method(logger, "isDebugEnabled", "()Z", &[])?.z()? {
+                    // A full sequential iteration never queries the lookahead cache.
+                    let input = crate::feature_input::FeatureInput::named(raw, raw);
+                    crate::feature_data_source::logCacheOnClose(env, input, Default::default())?;
+                }
+            }
+            Ok(())
+        })().map_err(|e| pending(env, e));
         let close = env
             .call_method(reader, "close", "()V", &[])
             .map_err(|e| pending(env, e.into()));
         let value = result?;
+        stats?;
         close?;
         Ok(value)
     }
@@ -225,6 +238,7 @@ mod selection {
         env: &mut JNIEnv,
         dict: &JObject,
         value: &str,
+        log_codec: bool,
     ) -> Result<Vec<GenomeLoc>> {
         if value.contains(';') {
             return Err(Failure(
@@ -267,11 +281,18 @@ mod selection {
                     )?
                     .z()?
                 {
+                    if log_codec {
+                        let short = name.rsplit('/').next().unwrap_or(name);
+                        crate::command_line_program::toolInfo(
+                            env, "org.broadinstitute.hellbender.engine.FeatureManager",
+                            &format!("Using codec {short} to read file {uri}"),
+                        )?;
+                    }
                     let full = env
                         .call_method(&path, "toAbsolutePath", "()Ljava/nio/file/Path;", &[])?
                         .l()?;
                     let absolute = text(env, &full, "toString")?;
-                    return featureFileToIntervals(env, dict, &uri, value, &absolute, &codec);
+                    return featureFileToIntervals(env, dict, &uri, value, &absolute, &codec, log_codec);
                 }
             }
         }
@@ -630,7 +651,7 @@ mod selection {
                 .native(error)
             })?;
             let mut locs =
-                env.with_local_frame(24, |env| parseIntervalArguments(env, dict, value))?;
+                env.with_local_frame(24, |env| parseIntervalArguments(env, dict, value, false))?;
             if padding > 0 {
                 locs = getIntervalsWithFlanks(env, locs, padding)?;
             }
@@ -638,4 +659,49 @@ mod selection {
         }
         Ok(sortAndMergeIntervals(all, merge))
     }
+}
+
+#[cfg(feature = "htsjdk-jni")]
+pub fn getSpanningIntervals(
+    env: &mut jni::JNIEnv,
+    locations: &[SimpleInterval],
+    sequenceDictionary: &jni::objects::JObject,
+) -> crate::reference_types::HtsResult<Vec<SimpleInterval>> {
+    use crate::reference_types::Failure;
+    let mut groups = std::collections::HashMap::new();
+    for loc in locations {
+        let bounds = groups
+            .entry(loc.getContig())
+            .or_insert((loc.getStart(), loc.getEnd()));
+        bounds.0 = bounds.0.min(loc.getStart());
+        bounds.1 = bounds.1.max(loc.getEnd());
+    }
+    let mut ordered = Vec::with_capacity(groups.len());
+    let sort = groups.len() > 1;
+    for (contig, (start, end)) in groups {
+        // The release comparator is not called on a single group.
+        let index = if sort {
+            let name = env.new_string(contig)?;
+            let name = env.auto_local(name);
+            let index = env
+                .call_method(
+                    sequenceDictionary,
+                    "getSequenceIndex",
+                    "(Ljava/lang/String;)I",
+                    &[(&**name).into()],
+                )?
+                .i()?;
+            if index == -1 {
+                return Err(Failure(3,"java.lang.IllegalArgumentException: Can't do comparison because Locatables' contigs not found in sequence dictionary".into()));
+            }
+            index
+        } else {
+            0
+        };
+        let interval =
+            SimpleInterval::new(Some(contig), start, end).map_err(|e| Failure(3, e.to_string()))?;
+        ordered.push((index, interval));
+    }
+    ordered.sort_by_key(|(i, loc)| (*i, loc.getStart(), loc.getEnd()));
+    Ok(ordered.into_iter().map(|(_, loc)| loc).collect())
 }

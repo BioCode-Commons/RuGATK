@@ -477,7 +477,7 @@ fn instanceMain(env: &mut JNIEnv, raw: Vec<String>, embedded: bool) -> HtsResult
         .iter()
         .any(|v| matches!(v.as_str(), "-version" | "--version"))
     {
-        println!("The Genome Analysis Toolkit (GATK) v4.7.0.0\nHTSJDK Version: 5.0.0\nPicard Version: 3.5.0");
+        crate::main_program::print_version_to_system_out(env)?;
         return Ok(());
     }
     if embedded && !crate::main_program::discoverProgramPackage(env)? {
@@ -512,7 +512,7 @@ fn instanceMain(env: &mut JNIEnv, raw: Vec<String>, embedded: bool) -> HtsResult
             return Ok(());
         }
         Ok(program::ParsedArguments::Version) => {
-            eprintln!("Version:4.7.0.0");
+            eprintln!("Version:{}", crate::runtime_utils::getVersion(env)?);
             println!("Tool returned:\n0");
             return Ok(());
         }
@@ -529,9 +529,7 @@ fn instanceMain(env: &mut JNIEnv, raw: Vec<String>, embedded: bool) -> HtsResult
         other => other?,
     };
     program::runConfiguredTool(env, OWNER, &config, &opts.engine, |env| {
-    let edge = "!".repeat(60);
-    let warning=format!("\n\n\x1b[1m\x1b[31m   {edge}\n\n   Warning: {TOOL} is a BETA tool and is not yet ready for use in production\n\n   {edge}\x1b[0m\n\n");
-    crate::logging_utils::log(env, OWNER, "warn", &warning)?;
+        program::warnOnToolStatus(env, OWNER, TOOL, program::ToolStatus::Beta)?;
         execute(env, &opts)
     })
 }

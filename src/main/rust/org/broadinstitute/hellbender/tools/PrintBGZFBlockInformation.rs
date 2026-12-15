@@ -563,7 +563,7 @@ fn instanceMain(env: &mut JNIEnv, raw: Vec<String>, embedded: bool) -> HtsResult
         .iter()
         .any(|v| matches!(v.as_str(), "-version" | "--version"))
     {
-        return system_line(env,"out","The Genome Analysis Toolkit (GATK) v4.7.0.0\nHTSJDK Version: 5.0.0\nPicard Version: 3.5.0");
+        return crate::main_program::print_version_to_system_out(env);
     }
     if !visible {
         return crate::main_program::unknownCommandInEmptyPackage(env, TOOL);
@@ -580,7 +580,8 @@ fn instanceMain(env: &mut JNIEnv, raw: Vec<String>, embedded: bool) -> HtsResult
             return system_line(env, "out", "Tool returned:\n0");
         }
         Ok(program::ParsedArguments::Version) => {
-            system_line(env, "err", "Version:4.7.0.0")?;
+            let version = crate::runtime_utils::getVersion(env)?;
+            system_line(env, "err", &format!("Version:{version}"))?;
             return system_line(env, "out", "Tool returned:\n0");
         }
         Ok(program::ParsedArguments::Values(values, _)) => Options::parse(env, &config, values),
@@ -624,9 +625,7 @@ fn instanceMain(env: &mut JNIEnv, raw: Vec<String>, embedded: bool) -> HtsResult
             }
         }
     }
-    let edge = "!".repeat(60);
-    let warning=format!("\n\n\x1b[1m\x1b[31m   {edge}\n\n   Warning: {TOOL} is an EXPERIMENTAL tool and should not be used for production\n\n   {edge}\x1b[0m\n\n");
-    crate::logging_utils::log(env, OWNER, "warn", &warning)?;
+    program::warnOnToolStatus(env, OWNER, TOOL, program::ToolStatus::Experimental)?;
     let result = execute(env, options.input.as_deref(), options.output.as_deref())
         .map_err(|error| program::commandLineException(env, error));
     let done = if options.quiet {

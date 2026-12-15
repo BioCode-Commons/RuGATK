@@ -77,7 +77,16 @@ pub(crate) fn getPrefetchingWrapper<'j>(
     path: &JObject,
     buffer: i32,
 ) -> HtsResult<JObject<'j>> {
-    if buffer <= 0 || !isEligibleForPrefetching(env, path)? {
+    let eligible = buffer > 0 && isEligibleForPrefetching(env, path)?;
+    getPrefetchingWrapperForBuffer(env, if eligible { buffer } else { 0 })
+}
+
+/// The int-only overload used directly by GenomicsDBImport.
+pub(crate) fn getPrefetchingWrapperForBuffer<'j>(
+    env: &mut JNIEnv<'j>,
+    buffer: i32,
+) -> HtsResult<JObject<'j>> {
+    if buffer <= 0 {
         return Ok(env
             .call_static_method(
                 "java/util/function/Function",

@@ -189,6 +189,10 @@ pub mod cached_reference;
 mod reference_types;
 
 #[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/FeatureInput.rs"]
+mod feature_input;
+
+#[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/engine/FeatureDataSource.rs"]
 mod feature_data_source;
 
@@ -229,35 +233,24 @@ read_entry!(flag_stat, "FlagStat");
 #[cfg(not(feature = "htsjdk-jni"))]
 read_entry!(get_sample_name, "GetSampleName");
 
-/// Process exit codes for the four read commands, including GATK user and runtime errors.
+/// Process exit codes for the read commands, including GATK user and runtime errors.
 pub fn run_read_cli(tool: &str, args: &[String]) -> std::process::ExitCode {
     #[cfg(feature = "htsjdk-jni")]
     {
-        let result = match tool {
-            "CountReads" => {
-                return gatk_tool::cli::run_with_args(gatk_tool::cli::ReadTool::CountReads, args)
+        use gatk_tool::cli::ReadTool;
+        let kind = match tool {
+            "CountReads" => ReadTool::CountReads,
+            "CountBases" => ReadTool::CountBases,
+            "FlagStat" => ReadTool::FlagStat,
+            "PrintReads" => ReadTool::Reads,
+            "SplitReads" => ReadTool::SplitReads,
+            "GetSampleName" => ReadTool::SampleName,
+            _ => {
+                eprintln!("A USER ERROR has occurred: Unknown read tool {tool}");
+                return std::process::ExitCode::FAILURE;
             }
-            "CountBases" => {
-                return gatk_tool::cli::run_with_args(gatk_tool::cli::ReadTool::CountBases, args)
-            }
-            "FlagStat" => flag_stat::execute(args),
-            "GetSampleName" => get_sample_name::execute(args),
-            _ => Err(reference_types::Failure(
-                1,
-                format!("Unknown read tool {tool}"),
-            )),
         };
-        match result {
-            Ok(()) => std::process::ExitCode::SUCCESS,
-            Err(crate::reference_types::DetailedFailure(code, reason, _)) => {
-                if code == 1 || code == 2 {
-                    eprintln!("A USER ERROR has occurred: {reason}")
-                } else {
-                    eprintln!("{reason}")
-                }
-                std::process::ExitCode::from(code)
-            }
-        }
+        gatk_tool::cli::run_with_args(kind, args)
     }
     #[cfg(not(feature = "htsjdk-jni"))]
     {
@@ -277,7 +270,23 @@ pub fn run_read_cli(tool: &str, args: &[String]) -> std::process::ExitCode {
 pub mod compare_interval_lists;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/engine/ReferenceFileSource.rs"]
-mod reference_file_source;
+pub mod reference_file_source;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/ReferenceContext.rs"]
+pub mod reference_context;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/ReferenceDataSource.rs"]
+pub mod reference_data_source;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/ReferenceMemorySource.rs"]
+pub mod reference_memory_source;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/iterators/ByteArrayIterator.rs"]
+pub mod byte_array_iterator;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/reference/ReferenceBases.rs"]
+pub mod utils_reference_bases;
+
 
 #[path = "org/broadinstitute/hellbender/tools/walkers/validation/CountFalsePositives.rs"]
 pub mod count_false_positives;
@@ -309,6 +318,9 @@ mod sequence_dictionary_utils;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/engine/FeatureManager.rs"]
 mod feature_manager;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/FeatureContext.rs"]
+mod feature_context;
 #[path = "org/broadinstitute/hellbender/tools/IndexFeatureFile.rs"]
 pub mod index_feature_file;
 
@@ -383,6 +395,14 @@ mod annotated_codec;
 mod user_exception;
 
 #[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/help/HelpConstants.rs"]
+mod help_constants;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/runtime/RuntimeUtils.rs"]
+mod runtime_utils;
+
+#[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/cmdline/StandardArgumentDefinitions.rs"]
 mod standard_argument_definitions;
 
@@ -422,6 +442,30 @@ mod hmer_quality_symmetric_filter;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/engine/filters/AmbiguousBaseReadFilter.rs"]
 mod ambiguous_base_read_filter;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/PedigreeAnnotation.rs"]
+pub mod pedigree_annotation;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/flow/FlowAnnotatorBase.rs"]
+pub mod flow_annotator_base;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/cmdline/GATKPlugin/GATKAnnotationArgumentCollection.rs"]
+pub mod gatk_annotation_argument_collection;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/cmdline/GATKPlugin/DefaultGATKVariantAnnotationArgumentCollection.rs"]
+pub mod default_gatk_variant_annotation_argument_collection;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/cmdline/GATKPlugin/GATKAnnotationPluginDescriptor.rs"]
+pub mod gatk_annotation_plugin_descriptor;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/GenotypeGVCFsAnnotationArgumentCollection.rs"]
+pub mod genotype_gvcfs_annotation_argument_collection;
 
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/cmdline/GATKPlugin/DefaultGATKReadFilterArgumentCollection.rs"]
@@ -515,6 +559,9 @@ mod gatk_config;
 #[path = "org/broadinstitute/hellbender/engine/FeatureCache.rs"]
 pub(crate) mod feature_cache;
 #[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/DumpTabixIndex.rs"]
+pub mod dump_tabix_index;
+#[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/PrintBGZFBlockInformation.rs"]
 pub mod print_bgzf_block_information;
 #[path = "org/broadinstitute/hellbender/utils/Utils.rs"]
@@ -606,12 +653,32 @@ mod counting_read_filter;
 pub mod validate_variants;
 
 #[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/genomicsdb/GenomicsDBConstants.rs"]
+mod genomicsdb_constants;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/genomicsdb/GenomicsDBImport.rs"]
+pub mod genomicsdb_import;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/genomicsdb/GenomicsDBImport/cli.rs"]
+pub mod genomicsdb_import_cli;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/genomicsdb/GenomicsDBImport/config.rs"]
+pub mod genomicsdb_import_config;
+
+#[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/genomicsdb/GATKGenomicsDBUtils.rs"]
-mod gatk_genomicsdb_utils;
+pub mod gatk_genomicsdb_utils;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/genomicsdb/SampleNameMap.rs"]
+pub mod sample_name_map;
 
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/genomicsdb/GenomicsDBOptions.rs"]
-mod genomicsdb_options;
+pub mod genomicsdb_options;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/genomicsdb/GenomicsDBArgumentCollection.rs"]
+mod genomicsdb_argument_collection;
 
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/reference/ReferencePair.rs"]
@@ -785,11 +852,31 @@ pub mod genotype_counts;
 pub mod genotype_utils;
 
 #[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/GenotypeGVCFs.rs"]
+pub mod genotype_gvcfs;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/GenotypeGVCFsEngine.rs"]
+pub mod genotype_gvcfs_engine;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/genotyper/GenotypingEngine.rs"]
+pub mod genotyping_engine;
+
+#[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/annotator/HeterozygosityCalculator.rs"]
 pub mod heterozygosity_calculator;
 
 #[path = "org/broadinstitute/hellbender/tools/walkers/mutect/filtering/NuMTFilterTool.rs"]
 pub mod numt_filter_tool;
+#[path = "org/broadinstitute/hellbender/tools/walkers/mutect/CreateSomaticPanelOfNormals.rs"]
+pub mod create_somatic_panel_of_normals;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/readorientation/BetaDistributionShape.rs"]
+pub mod beta_distribution_shape;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/validation/basicshortmutpileup/BetaBinomialDistribution.rs"]
+pub mod beta_binomial_distribution;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/mutect/filtering/Mutect2AlleleFilter.rs"]
 pub mod mutect2_allele_filter;
@@ -853,3 +940,85 @@ pub mod select_variants;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/engine/filters/NotOpticalDuplicateReadFilter.rs"]
 mod not_optical_duplicate_read_filter;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/MultiplePassVariantWalker.rs"]
+pub mod multiple_pass_variant_walker;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/TwoPassVariantWalker.rs"]
+pub mod two_pass_variant_walker;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/variant/VariantContextGetters.rs"]
+pub mod variant_context_getters;
+
+#[path = "org/broadinstitute/hellbender/tools/walkers/mutect/filtering/MTLowHeteroplasmyFilterTool.rs"]
+pub mod mt_low_heteroplasmy_filter_tool;
+
+#[path = "org/broadinstitute/hellbender/tools/walkers/vqsr/FilterVariantTranches.rs"]
+pub mod filter_variant_tranches;
+
+#[cfg(feature="htsjdk-jni")]
+#[path="org/broadinstitute/hellbender/tools/walkers/vqsr/GatherTranches.rs"]
+pub mod gather_tranches;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/vqsr/VariantRecalibratorArgumentCollection.rs"]
+mod variant_recalibrator_argument_collection;
+
+#[cfg(feature="htsjdk-jni")]
+#[path="org/broadinstitute/hellbender/tools/walkers/vqsr/VQSLODTranche.rs"]
+mod vqslod_tranche;
+
+#[cfg(feature="htsjdk-jni")]
+#[path="org/broadinstitute/hellbender/tools/walkers/vqsr/TruthSensitivityTranche.rs"]
+mod truth_sensitivity_tranche;
+
+#[cfg(feature="htsjdk-jni")]
+#[path="org/broadinstitute/hellbender/tools/walkers/vqsr/Tranche.rs"]
+mod tranche;
+
+#[cfg(feature="htsjdk-jni")]
+#[path="org/broadinstitute/hellbender/utils/text/XReadLines.rs"]
+mod x_read_lines;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/mutect/MutectStats.rs"]
+pub mod mutect_stats;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/mutect/MergeMutectStats.rs"]
+pub mod merge_mutect_stats;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/mutect/NormalArtifactRecord.rs"]
+pub mod normal_artifact_record;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/mutect/GatherNormalArtifactData.rs"]
+pub mod gather_normal_artifact_data;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/PrintReads.rs"]
+pub mod print_reads;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/SplitReads.rs"]
+mod split_reads;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/read/SAMFileGATKReadWriter.rs"]
+mod sam_file_gatk_read_writer;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "bridge/instance_method.rs"]
+mod instance_method;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "bridge/commons_binomial.rs"]
+mod commons_binomial;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/VariantAnnotatorEngine.rs"]
+pub mod variant_annotator_engine;

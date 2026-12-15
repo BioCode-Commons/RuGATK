@@ -42,29 +42,56 @@ mod native {
         feature_data_source, optional_text_output, reference_types::HtsResult,
         simple_interval::SimpleInterval,
     };
-    use jni::JNIEnv;
+    use jni::{objects::{GlobalRef, JObject}, JNIEnv};
     use std::process::ExitCode;
-    #[derive(Default)]
-    struct CountVariants {
+    const OWNER: &str = "org.broadinstitute.hellbender.tools.walkers.CountVariants";
+
+    struct CountVariants<'a> {
+        reference: Option<&'a str>,
         count: i64,
+        missing_filtering_intervals: bool,
+        progress: crate::progress_meter::ProgressMeter,
+        reads: Option<(GlobalRef, bool)>,
+        master: Option<GlobalRef>,
     }
-    impl crate::variant_walker::VariantWalker for CountVariants {
+    impl crate::variant_walker::VariantWalker for CountVariants<'_> {
+        fn genomicsDBOptions(&self) -> Option<feature_data_source::GenomicsDBOptions<'_>> {
+            Some(feature_data_source::GenomicsDBOptions {
+                reference: self.reference,
+                ..Default::default()
+            })
+        }
+
+        fn readDictionary(&self) -> Option<(GlobalRef, bool)> {
+            self.reads.clone()
+        }
+        fn masterDictionary(&self) -> Option<GlobalRef> {
+            self.master.clone()
+        }
+        fn onTraversalStart(&mut self, env: &mut JNIEnv, _header: &JObject) -> HtsResult<()> {
+            if self.missing_filtering_intervals {
+                return Err(crate::gatk_tool::missingOutputFilteringIntervals());
+            }
+            crate::command_line_program::toolInfo(env, OWNER, "Done initializing engine")?;
+            self.progress.start(env)
+        }
         fn apply(
             &mut self,
-            _env: &mut JNIEnv,
-            _variant: &jni::objects::JObject,
-            _location: &SimpleInterval,
+            env: &mut JNIEnv,
+            _variant: &JObject,
+            location: &SimpleInterval,
         ) -> HtsResult<()> {
             self.count = self.count.wrapping_add(1);
-            Ok(())
+            self.progress.update(env, |_| {
+                Ok(Some((location.getContig().to_owned(), location.getStart())))
+            })
         }
     }
-    impl CountVariants {
+    impl CountVariants<'_> {
         #[allow(non_snake_case)]
-        fn onTraversalSuccess(&self, env: &mut JNIEnv, output: Option<&str>) -> HtsResult<()> {
+        fn onTraversalSuccess(&self, env: &mut JNIEnv, output: Option<&str>) -> HtsResult<i64> {
             optional_text_output::print(env, output, &self.count.to_string())?;
-            println!("Tool returned:\n{}", self.count);
-            Ok(())
+            Ok(self.count)
         }
     }
     fn execute(
@@ -72,33 +99,41 @@ mod native {
         args: &[impl AsRef<std::ffi::OsStr>],
         include_conditional: &mut bool,
     ) -> HtsResult<()> {
-        let Some(options) = crate::variant_walker::arguments::parse(
+        let mut result = None;
+        crate::variant_walker_base::writer_arguments::run_with_optional_text_output(
             env,
-            "CountVariants",
             args,
-            false,
             include_conditional,
-        )?
-        else {
-            return Ok(());
-        };
-        let mut counter = CountVariants::default();
-        if let Some(reference) = options.reference.as_deref() {
-            crate::reference_file_source::with_reference(env, reference, |env, reader| {
-                let dict = crate::reference_types::dictionary(env, reader)?;
+            "CountVariants",
+            OWNER,
+            |env, ctx| {
+                let options = ctx.options;
+                let mut counter = CountVariants {
+                    reference: options.reference.as_deref(),
+                    count: 0,
+                    missing_filtering_intervals: ctx.mode != crate::interval_filtering_vcf_writer::Mode::Anywhere
+                        && !options.intervals.intervalsSpecified(),
+                    progress: ctx.progress,
+                    reads: ctx.reads,
+                    master: ctx.master,
+                };
                 feature_data_source::iterator_with_reference(
                     env,
                     options.input()?,
                     &options.intervals,
                     &mut counter,
-                    &dict,
+                    ctx.reference_dictionary,
                     options.disable_validation,
-                )
-            })?;
-        } else {
-            feature_data_source::iterator(env, options.input()?, &options.intervals, &mut counter)?;
+                )?;
+                counter.progress.stop(env)?;
+                result = Some(counter.onTraversalSuccess(env, options.output.as_deref())?);
+                Ok(())
+            },
+        )?;
+        if let Some(count) = result {
+            println!("Tool returned:\n{count}");
         }
-        counter.onTraversalSuccess(env, options.output.as_deref())
+        Ok(())
     }
     pub fn run_worker(env: &mut JNIEnv, args: &[String]) -> ExitCode {
         run_worker_os(env, args)

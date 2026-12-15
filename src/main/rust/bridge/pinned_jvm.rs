@@ -6,15 +6,22 @@ use std::{
     process::{Command, Stdio},
 };
 
+pub(crate) const READ_COMMAND: &str = concat!(
+    include_str!("reference-release.sha256"),
+    include_str!("read-release.sha256"),
+    include_str!("header-release.sha256"),
+    include_str!("cloud-release.sha256")
+);
+
 pub(crate) fn verified_classpath(dir: &Path, manifest: &str) -> Result<String, String> {
     let dir = dir
         .canonicalize()
         .map_err(|e| format!("Java dependency directory: {e}"))?;
-    // The variant CLI uses the release's large cloud-provider archive for NIO
-    // and logging. Verify the same complete archive before starting the JVM.
+    // Both command paths verify the complete cloud archive on every launch.
+    // Match the read CLI lock exactly so other workers retain their own policy.
     let variant_cloud = manifest.contains("  rugatk-variant-usage.jar\n")
         && manifest.contains("  rugatk-cloud-dependencies.jar\n");
-    if !variant_cloud || !verified_by_hashlib(&dir, manifest) {
+    if !(variant_cloud || manifest == READ_COMMAND) || !verified_by_hashlib(&dir, manifest) {
         verify_with_checksum_command(&dir, manifest)?;
     }
     let paths = manifest.lines().map(|line| {

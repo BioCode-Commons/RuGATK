@@ -3,6 +3,8 @@ use crate::{htsjdk_io, simple_interval::SimpleInterval};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::io::BufRead;
+#[cfg(feature = "htsjdk-jni")]
+pub(crate) const DRIVING_VARIANT_FILE: &str = "drivingVariantFile";
 pub(crate) const SITE_COLUMNS: [&str; 8] = [
     "#CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER", "INFO",
 ];
@@ -10,6 +12,11 @@ pub(crate) const SITE_COLUMNS: [&str; 8] = [
 #[cfg(feature = "htsjdk-jni")]
 #[allow(non_snake_case)]
 pub(crate) trait VariantWalker {
+    fn traverse<F>(&mut self, env: &mut jni::JNIEnv, mut variants: F) -> crate::reference_types::HtsResult<()>
+    where Self: Sized, F: FnMut(&mut jni::JNIEnv, &mut Self, &crate::variant_walker_base::VariantWalkerBase) -> crate::reference_types::HtsResult<()> {
+        let pipeline = crate::variant_walker_base::VariantWalkerBase::new(self);
+        variants(env, self, &pipeline)
+    }
     fn makeVariantFilter(&self) -> crate::counting_variant_filter::CountingVariantFilter {
         crate::variant_walker_base::makeVariantFilter()
     }
@@ -23,9 +30,6 @@ pub(crate) trait VariantWalker {
     fn genomicsDBOptions(&self) -> Option<crate::feature_data_source::GenomicsDBOptions<'_>> {
         None
     }
-    fn useFeatureCodec(&self) -> bool {
-        false
-    }
     fn readDictionary(&self) -> Option<(jni::objects::GlobalRef, bool)> {
         None
     }
@@ -34,6 +38,9 @@ pub(crate) trait VariantWalker {
     }
     fn secondaryDictionary(&self) -> Option<jni::objects::GlobalRef> {
         None
+    }
+    fn secondaryDictionaries(&self) -> Vec<jni::objects::GlobalRef> {
+        self.secondaryDictionary().into_iter().collect()
     }
     fn bestAvailableDictionary(&mut self,_env:&mut jni::JNIEnv,_for_intervals:bool)->crate::reference_types::HtsResult<Option<jni::objects::GlobalRef>> { Ok(None) }
     fn needsTraversalDictionary(&self) -> bool {
@@ -445,9 +452,11 @@ pub(crate) mod arguments {
         pub reference: Option<String>,
         pub intervals: IntervalArgumentCollection,
         pub disable_validation: bool,
+        pub collection_display:std::collections::BTreeMap<&'static str,Vec<String>>,
         pub path_tags: std::collections::BTreeMap<&'static str,Vec<Option<String>>>,
         output_set: bool,
         input_set: bool,
+        input_tag: Option<String>,
     }
     fn required(name: &str) -> Failure {
         Failure(
@@ -509,7 +518,12 @@ pub(crate) mod arguments {
         } else {
             &OPTIONAL
         };
-        let fields = [common_fields.as_slice(), tool_fields].concat();
+        let fields = [
+            common_fields.as_slice(),
+            &[crate::command_line_program::tmpDir],
+            tool_fields,
+        ].concat();
+        let mut tmp_dir = None;
         let mut verbosity = Some("INFO".to_owned());
         let mut jdk_inflater = false;
         let mut jdk_deflater = false;
@@ -522,6 +536,7 @@ pub(crate) mod arguments {
                 let first = values.first().map(String::as_str);
                 match field.name {
                     "QUIET" => {},
+                    "tmp-dir" => tmp_dir = first.map(str::to_owned),
                     "verbosity" => verbosity = crate::command_line_program::verbosityValue(env, field, first)?,
                     "use-jdk-inflater" => jdk_inflater = first.is_some_and(|v| v.eq_ignore_ascii_case("true")),
                     "use-jdk-deflater" => jdk_deflater = first.is_some_and(|v| v.eq_ignore_ascii_case("true")),
@@ -544,7 +559,7 @@ pub(crate) mod arguments {
         crate::command_line_program::instanceMainPostParseArgs(
             env,
             &owner,
-            None,
+            tmp_dir.as_deref(),
             jdk_deflater,
             jdk_inflater,
         )?;
@@ -563,14 +578,19 @@ pub(crate) mod arguments {
             Option<&str>,
         ) -> HtsResult<bool>,
     ) -> HtsResult<Option<VariantArguments>> {
-        let (values, tags) = match parseArgs(env, fields, args)? {
+        let mut display=crate::command_line_program::ArgumentDisplay::default();
+        let parsed=if fields.iter().any(|f|f.name=="snp-tranche") {
+            let raw=crate::command_line_program::platformArguments(env,args)?;
+            crate::command_line_program::parseWithDisplay(env,fields,raw,Some(&mut display))?
+        } else {parseArgs(env,fields,args)?};
+        let (values, tags) = match parsed {
             ParsedArguments::Help => {
                 crate::command_line_program::print_usage(env, tool, "help")?;
                 println!("Tool returned:\n0");
                 return Ok(None);
             }
             ParsedArguments::Version => {
-                println!("The Genome Analysis Toolkit (GATK) v4.7.0.0\nHTSJDK Version: 5.0.0\nPicard Version: 3.5.0");
+                crate::main_program::print_version_to_system_out(env)?;
                 return Ok(None);
             }
             ParsedArguments::Values(v, tags) => (v, tags),
@@ -594,6 +614,7 @@ pub(crate) mod arguments {
                 "reference" => result.reference = values.into_iter().next(),
                 "variant" => {
                     input_set = true;
+                    result.input_tag = tags.get("variant").and_then(|v| v.first()).cloned().flatten();
                     result.input = values.into_iter().next();
                 }
                 _ => {
@@ -628,6 +649,10 @@ pub(crate) mod arguments {
             }
         }
         *include_conditional = false;
+        display.0.retain(|name,items| {
+            matches!(*name,"snp-tranche"|"indel-tranche"|"resource") && items.iter().any(|v|v.ends_with(".list")||v.ends_with(".args"))
+        });
+        result.collection_display=display.0;
         result.path_tags = tags;
         result.output_set = output_set;
         result.input_set = input_set;
@@ -646,8 +671,10 @@ pub(crate) mod arguments {
             }
             Ok(())
         }
-        pub fn input(&self) -> HtsResult<&str> {
-            self.input.as_deref().ok_or_else(|| {
+        pub(crate) fn input(&self) -> HtsResult<crate::feature_input::FeatureInput<'_>> {
+            self.input.as_deref().map(|raw| {
+                crate::feature_input::FeatureInput::from_argument(raw, self.input_tag.as_deref())
+            }).ok_or_else(|| {
                 Failure(
                     3,
                     "java.lang.IllegalArgumentException: object cannot be null.".into(),

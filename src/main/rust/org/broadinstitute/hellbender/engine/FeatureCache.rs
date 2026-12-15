@@ -17,6 +17,7 @@ struct CachedFeature {
 pub(crate) struct FeatureCache {
     cachedInterval: Option<SimpleInterval>,
     cache: VecDeque<CachedFeature>,
+    pub(crate) statistics: CacheStatistics,
 }
 impl FeatureCache {
     pub fn fill(
@@ -42,10 +43,17 @@ impl FeatureCache {
         self.cachedInterval = Some(interval);
         Ok(())
     }
-    pub fn cacheHit(&self, query: &SimpleInterval) -> bool {
-        self.cachedInterval
+    pub fn cacheHit(&mut self, query: &SimpleInterval) -> bool {
+        let hit = self.cachedInterval
             .as_ref()
-            .is_some_and(|interval| interval.contains(Some(query)))
+            .is_some_and(|interval| interval.contains(Some(query)));
+        let counter = if hit {
+            &mut self.statistics.numCacheHits
+        } else {
+            &mut self.statistics.numCacheMisses
+        };
+        *counter = counter.wrapping_add(1);
+        hit
     }
     pub fn trimToNewStartPosition(&mut self, start: i32) {
         let mut retained = Vec::new();
@@ -68,10 +76,40 @@ impl FeatureCache {
                 .expect("start lies in the cached interval"),
         );
     }
-    pub fn getCachedFeaturesUpToStopPosition(&self, stop: i32) -> impl Iterator<Item = &GlobalRef> {
+    pub fn getCachedFeaturesUpToStopPosition(&self, stop: i32) -> impl Iterator<Item = (i32, &GlobalRef)> {
         self.cache
             .iter()
             .take_while(move |record| record.start <= stop)
-            .map(|record| &record.record)
+            // Indexed variant records have immutable coordinates. Return the position
+            // captured by fill() to avoid a second JNI getStart for every match.
+            .map(|record| (record.start, &record.record))
+    }
+}
+
+/// Keep the query counters available after releasing cached features and the reader.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CacheStatistics {
+    numCacheHits: i32,
+    numCacheMisses: i32,
+}
+
+impl CacheStatistics {
+    pub(crate) fn printCacheStatistics(&self, env: &mut JNIEnv, source: &str) -> HtsResult<()> {
+        let total = self.numCacheHits.wrapping_add(self.numCacheMisses);
+        let rate = if total > 0 {
+            f64::from(self.numCacheHits) / f64::from(total) * 100.0
+        } else {
+            0.0
+        };
+        let name = if source.is_empty() { String::new() } else { format!("for data source {source}") };
+        let name = env.new_string(name)?;
+        let rate = env.new_object("java/lang/Double", "(D)V", &[rate.into()])?;
+        let hits = env.new_object("java/lang/Integer", "(I)V", &[self.numCacheHits.into()])?;
+        let total = env.new_object("java/lang/Integer", "(I)V", &[total.into()])?;
+        let message = crate::logging_utils::format(
+            env, "Cache hit rate %s was %.2f%% (%d out of %d total queries)",
+            &[&name, &rate, &hits, &total],
+        )?;
+        crate::logging_utils::log(env, "org.broadinstitute.hellbender.engine.FeatureCache", "debug", &message)
     }
 }

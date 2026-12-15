@@ -47,3 +47,38 @@ pub(crate) fn with_cache<'j, T>(
     closed?;
     Ok(value)
 }
+
+pub struct ReferenceFileSource {
+    reference: CachingIndexedFastaSequenceFile,
+}
+impl ReferenceFileSource {
+    pub fn new(env: &mut JNIEnv, path: &JObject, preserve_file_bases: bool) -> HtsResult<Self> {
+        crate::utils::nonNull(path)?;
+        Ok(Self {
+            reference: CachingIndexedFastaSequenceFile::withPreservedBases(
+                env,
+                path,
+                preserve_file_bases,
+            )?,
+        })
+    }
+}
+#[allow(non_snake_case)]
+impl crate::reference_data_source::ReferenceDataSource for ReferenceFileSource {
+    fn queryAndPrefetch<'j>(
+        &mut self,
+        env: &mut JNIEnv<'j>,
+        contig: &str,
+        start: i64,
+        stop: i64,
+    ) -> HtsResult<JObject<'j>> {
+        let name = env.auto_local(env.new_string(contig)?);
+        Ok(self.reference.getSubsequenceAt(env, &name, start, stop)?)
+    }
+    fn getSequenceDictionary<'j>(&self, env: &mut JNIEnv<'j>) -> HtsResult<JObject<'j>> {
+        Ok(self.reference.getSequenceDictionary(env)?)
+    }
+    fn close(&self, env: &mut JNIEnv) -> HtsResult<()> {
+        Ok(self.reference.close(env)?)
+    }
+}

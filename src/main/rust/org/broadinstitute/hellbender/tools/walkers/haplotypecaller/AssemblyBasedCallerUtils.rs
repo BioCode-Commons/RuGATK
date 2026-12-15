@@ -1,6 +1,4 @@
-//! Default HC assembly inputs before graph construction. This owned projection
-//! excludes the separate annotation pileup and preserves the original records
-//! shared by consecutive padded regions.
+//! HC assembly and independent genotyping and hard-clipped annotation reads.
 #![allow(non_snake_case)]
 use crate::{
     assembly_region::AssemblyRegion,
@@ -17,6 +15,250 @@ use crate::{
     sam_record_read::{Methods, ReadData},
 };
 use jni::{objects::GlobalRef, JNIEnv};
+
+pub const SUPPORTED_ALLELES_TAG: &str = "XA";
+pub const CALLABLE_REGION_TAG: &str = "CR";
+pub const ALIGNMENT_REGION_TAG: &str = "AR";
+
+use crate::{
+    allele_likelihoods::{bestAllelesBreakingTies, bestAllelesBreakingTiesWithPriorities},
+    likelihood_matrix::LikelihoodMatrix,
+};
+
+/// The matrix columns index the ordered reads or fragments of one sample.
+pub struct EvidenceLikelihoods<'a, E> {
+    pub matrix: LikelihoodMatrix<'a>,
+    pub evidence: &'a [E],
+}
+impl<E> EvidenceLikelihoods<'_, E> {
+    fn check(&self, n: usize) -> HtsResult<()> {
+        if self.matrix.numberOfAlleles() as usize != n
+            || self.matrix.evidenceCount() as usize != self.evidence.len()
+        {
+            return Err(Failure(
+                3,
+                "Inconsistent allele or evidence dimensions".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub fn haplotypeAlignmentTiebreakingPriority(h: &crate::haplotype::Haplotype) -> f64 {
+    let referenceTerm = i32::from(h.isReference());
+    let cigarTerm = h.getCigar().map_or(0, |c| 1 - c.len() as i32);
+    f64::from(referenceTerm) + f64::from(cigarTerm)
+}
+
+fn setReadTag(env: &mut JNIEnv, read: &GlobalRef, key: &JObject, value: &JObject) -> HtsResult<()> {
+    invoke!(
+        env,
+        read.as_obj(),
+        "setAttribute",
+        "(Ljava/lang/String;Ljava/lang/Object;)V",
+        &[key.into(), value.into()]
+    )?;
+    Ok(())
+}
+
+pub fn annotateReadLikelihoodsWithRegions(
+    env: &mut JNIEnv,
+    haplotypes: &[SharedHaplotype],
+    samples: &[EvidenceLikelihoods<'_, GlobalRef>],
+    isNaturalLog: bool,
+    callableRegion: &SimpleInterval,
+) -> HtsResult<()> {
+    let priorities: Vec<_> = haplotypes
+        .iter()
+        .map(|h| haplotypeAlignmentTiebreakingPriority(&h.borrow()))
+        .collect();
+    let mut bestHaplotypes = Vec::new();
+    for sample in samples {
+        sample.check(haplotypes.len())?;
+        let best =
+            bestAllelesBreakingTiesWithPriorities(env, sample.matrix, &priorities, isNaturalLog)?;
+        bestHaplotypes.extend(sample.evidence.iter().zip(best.map(|x| x.allele)));
+    }
+    env.with_local_frame(6, |env| -> HtsResult<()> {
+        let ar = env.new_string(ALIGNMENT_REGION_TAG)?;
+        // AssemblyBasedCallerUtils sets AR in two passes, then CR for all reads.
+        for _ in 0..2 {
+            for (read, index) in &bestHaplotypes {
+                let i = index.ok_or_else(|| Failure(3, "java.lang.NullPointerException".into()))?;
+                let hap = haplotypes[i].borrow();
+                let region = hap
+                    .getGenomeLocation()
+                    .ok_or_else(|| Failure(3, "java.lang.NullPointerException".into()))?;
+                let value = env.auto_local(env.new_string(region.toString())?);
+                setReadTag(env, read, &ar, &value)?;
+            }
+        }
+        let cr = env.new_string(CALLABLE_REGION_TAG)?;
+        for sample in samples {
+            for read in sample.evidence {
+                let value = env.auto_local(env.new_string(callableRegion.toString())?);
+                setReadTag(env, read, &cr, &value)?;
+            }
+        }
+        Ok(())
+    })
+}
+
+fn appendSupportedAllele(
+    env: &mut JNIEnv,
+    read: &GlobalRef,
+    tag: &JObject,
+    vc: &JObject,
+    allele: &JObject,
+) -> HtsResult<()> {
+    env.with_local_frame(12, |env| -> HtsResult<()> {
+        let previous = invoke!(
+            env,
+            read.as_obj(),
+            "getAttribute",
+            "(Ljava/lang/String;)Ljava/lang/Object;",
+            &[tag.into()]
+        )?
+        .l()?;
+        let prevAllelesString = if previous.is_null() {
+            None
+        } else {
+            let old = invoke!(
+                env,
+                read.as_obj(),
+                "getAttribute",
+                "(Ljava/lang/String;)Ljava/lang/Object;",
+                &[tag.into()]
+            )?
+            .l()?;
+            let value = if old.is_null() {
+                env.new_string("null")?.into()
+            } else if env.is_instance_of(&old, "[B")? {
+                let charset = env
+                    .get_static_field(
+                        "java/nio/charset/StandardCharsets",
+                        "UTF_8",
+                        "Ljava/nio/charset/Charset;",
+                    )?
+                    .l()?;
+                env.new_object(
+                    "java/lang/String",
+                    "([BLjava/nio/charset/Charset;)V",
+                    &[(&old).into(), (&charset).into()],
+                )?
+            } else {
+                invoke!(env, &old, "toString", "()Ljava/lang/String;", &[])?.l()?
+            };
+            Some(value)
+        };
+        let contig = invoke!(env, vc, "getContig", "()Ljava/lang/String;", &[])?.l()?;
+        let pos = invoke!(env, vc, "getStart", "()I", &[])?.i()?;
+        let idx = invoke!(
+            env,
+            vc,
+            "getAlleleIndex",
+            "(Lhtsjdk/variant/variantcontext/Allele;)I",
+            &[allele.into()]
+        )?
+        .i()?;
+        let suffix = env.new_string(format!(":{pos}={idx}"))?;
+        let current = invoke!(
+            env,
+            &contig,
+            "concat",
+            "(Ljava/lang/String;)Ljava/lang/String;",
+            &[(&suffix).into()]
+        )?
+        .l()?;
+        if let Some(prev) = prevAllelesString {
+            let sep = env.new_string(", ")?;
+            let prefix = invoke!(
+                env,
+                prev,
+                "concat",
+                "(Ljava/lang/String;)Ljava/lang/String;",
+                &[(&sep).into()]
+            )?
+            .l()?;
+            let combined = invoke!(
+                env,
+                prefix,
+                "concat",
+                "(Ljava/lang/String;)Ljava/lang/String;",
+                &[(&current).into()]
+            )?
+            .l()?;
+            setReadTag(env, read, tag, &combined)
+        } else {
+            setReadTag(env, read, tag, &current)
+        }
+    })
+}
+
+pub fn annotateReadLikelihoodsWithSupportedAlleles(
+    env: &mut JNIEnv,
+    vc: &JObject,
+    alleles: &JObject,
+    samples: &[EvidenceLikelihoods<'_, GlobalRef>],
+    isNaturalLog: bool,
+) -> HtsResult<()> {
+    annotateReadLikelihoodsWithSupportedAllelesForEvidence(
+        env,
+        vc,
+        alleles,
+        samples,
+        isNaturalLog,
+        std::slice::from_ref,
+    )
+}
+
+/// Both the read and fragment overloads use the subset in JDK HashMap
+/// iteration order. The output label uses the index in the unmodified VC.
+pub fn annotateReadLikelihoodsWithSupportedAllelesForEvidence<E>(
+    env: &mut JNIEnv,
+    vc: &JObject,
+    alleles: &JObject,
+    samples: &[EvidenceLikelihoods<'_, E>],
+    isNaturalLog: bool,
+    readCollectionFunc: impl Fn(&E) -> &[GlobalRef],
+) -> HtsResult<()> {
+    env.with_local_frame(16, |env| -> HtsResult<()> {
+        let selected = invoke!(env, vc, "getAlleles", "()Ljava/util/List;", &[])?.l()?;
+        let indices = crate::allele_likelihoods::singletonAlleleIndices(env, &selected, alleles)?;
+        let n = invoke!(env, alleles, "size", "()I", &[])?.i()?;
+        let mut bestAlleles = Vec::new();
+        for sample in samples {
+            sample.check(n as usize)?;
+            let original = sample.matrix.rows();
+            let rows: Vec<_> = indices.rows.iter().map(|&i| original[i]).collect();
+            let subset = LikelihoodMatrix::new(&rows, sample.matrix.evidenceCount())?;
+            let best = bestAllelesBreakingTies(env, subset, indices.reference, isNaturalLog)?;
+            for (evidence, ba) in sample.evidence.iter().zip(best) {
+                if ba.isInformative() {
+                    if let Some(row) = ba.allele {
+                        bestAlleles.push((evidence, indices.slots[row]));
+                    }
+                }
+            }
+        }
+        let tag = env.new_string(SUPPORTED_ALLELES_TAG)?;
+        for (evidence, slot) in bestAlleles {
+            let a = invoke!(
+                env,
+                &selected,
+                "get",
+                "(I)Ljava/lang/Object;",
+                &[slot.into()]
+            )?
+            .l()?;
+            let allele = env.auto_local(a);
+            for read in readCollectionFunc(evidence) {
+                appendSupportedAllele(env, read, &tag, vc, &allele)?;
+            }
+        }
+        Ok(())
+    })
+}
 
 pub const EXT_COLLAPSED_TAG: &str = "XC";
 
@@ -129,10 +371,70 @@ pub fn finalizeRegionWithTailClipping(
     args: &AssemblyReadArguments,
     softClipLowQualityEnds: bool,
 ) -> HtsResult<Vec<AssemblyRead>> {
+    if region.isFinalized() {
+        return finalizedReads(env, region);
+    }
+    Ok(prepareRegion(env, region, args, softClipLowQualityEnds, false)?.reads)
+}
+
+struct Prepared {
+    reads: Vec<AssemblyRead>,
+    records: Vec<GlobalRef>,
+    pileup: Vec<GlobalRef>,
+}
+struct Clip {
+    leading: i32,
+    original: Option<(i32, i32)>,
+}
+type Pending = (GlobalRef, Clip, AssemblyRead);
+
+// AssemblyBasedCallerUtils.revertSoftClippedBases records both original
+// alignment bounds even if the input CIGAR has no soft clips.
+fn saveOriginalPosition(
+    env: &mut JNIEnv,
+    record: &GlobalRef,
+    (start, end): (i32, i32),
+) -> HtsResult<()> {
+    use crate::reference_confidence_model::{
+        ORIGINAL_SOFTCLIP_END_TAG, ORIGINAL_SOFTCLIP_START_TAG,
+    };
+    env.with_local_frame(8, |env| -> HtsResult<()> {
+        for (name, pos) in [
+            (ORIGINAL_SOFTCLIP_START_TAG, start),
+            (ORIGINAL_SOFTCLIP_END_TAG, end),
+        ] {
+            let tag = env.new_string(name)?;
+            let value = env
+                .call_static_method(
+                    "java/lang/Integer",
+                    "valueOf",
+                    "(I)Ljava/lang/Integer;",
+                    &[pos.into()],
+                )?
+                .l()?;
+            env.call_method(
+                record.as_obj(),
+                "setAttribute",
+                "(Ljava/lang/String;Ljava/lang/Object;)V",
+                &[(&tag).into(), (&value).into()],
+            )?;
+        }
+        Ok(())
+    })
+}
+
+fn prepareRegion(
+    env: &mut JNIEnv,
+    region: &AssemblyRegion,
+    args: &AssemblyReadArguments,
+    softClipLowQualityEnds: bool,
+    materialize: bool,
+) -> HtsResult<Prepared> {
     let header = region.getHeader();
     let methods = env.with_local_frame(48, Methods::new)?;
     let minTailQuality = args.minBaseQualityScore.wrapping_sub(1);
-    let mut kept: Vec<(GlobalRef, AssemblyRead)> = Vec::with_capacity(region.size());
+    let mut kept: Vec<Pending> = Vec::with_capacity(region.size());
+    let mut pileup = Vec::new();
     for original in region.getReads() {
         let item = env.with_local_frame(48, |env| -> HtsResult<_> {
             let obj = env.new_local_ref(&original)?;
@@ -147,12 +449,19 @@ pub fn finalizeRegionWithTailClipping(
             } else {
                 0
             };
+            let leading = crate::clipping_op::leadingHardClip(&read);
+            let annotation = materialize.then(|| read.clone());
+            let mut clip = Clip {
+                leading,
+                original: None,
+            };
             if args.dontUseSoftClippedBases
                 || (!args.overrideSoftclipFragmentCheck
                     && hasWellDefinedFragmentSize(&mut data, read.fragmentLength)?.is_none())
             {
                 hardClipSoftClippedBases(&mut read)?;
             } else {
+                clip.original = Some((read.start, read.end));
                 revertSoftClippedBases(&mut read)?;
             }
             if softClipLowQualityEnds {
@@ -162,17 +471,81 @@ pub fn finalizeRegionWithTailClipping(
             }
             let mut item = AssemblyRead { read, mateStart };
             let opposite = paired && matches!(flags & 48, 16 | 32);
-            Ok(HardClipAndPossiblyAddToCollection(region, &mut item, opposite)?.then_some(item))
+            let keep = HardClipAndPossiblyAddToCollection(region, &mut item, opposite)?;
+            if let Some(mut read) = annotation {
+                hardClipSoftClippedBases(&mut read)?;
+                hardClipLowQualEnds(&mut read, minTailQuality)?;
+                let mut hard = AssemblyRead { read, mateStart };
+                if HardClipAndPossiblyAddToCollection(region, &mut hard, opposite)? {
+                    pileup.push((
+                        original.clone(),
+                        Clip {
+                            leading,
+                            original: None,
+                        },
+                        hard,
+                    ));
+                }
+            }
+            Ok(keep.then_some((clip, item)))
         })?;
-        if let Some(item) = item {
-            kept.push((original, item));
+        if let Some((leading, item)) = item {
+            kept.push((original, leading, item));
         }
     }
     let comparator = ReadCoordinateComparator::new(env, header)?;
+    sortRecords(env, &comparator, &mut kept)?;
+    sortRecords(env, &comparator, &mut pileup)?;
+    let (orig, mut reads): (Vec<_>, Vec<_>) =
+        kept.into_iter().map(|(r, n, item)| ((r, n), item)).unzip();
+    let (origPileup, mut hard): (Vec<_>, Vec<_>) = pileup
+        .into_iter()
+        .map(|(r, n, item)| ((r, n), item))
+        .unzip();
+    if args.correctOverlappingBaseQualities {
+        cleanOverlappingReadPairs(&mut reads)?;
+        cleanOverlappingReadPairs(&mut hard)?;
+    }
+    let mut copies =
+        |data: &[AssemblyRead], original: Vec<(GlobalRef, Clip)>| -> HtsResult<Vec<_>> {
+            data.iter()
+                .zip(original)
+                .map(|(r, (obj, n))| {
+                    let record = crate::clipping_op::copyClippedRecord(
+                        env,
+                        &methods,
+                        obj.as_obj(),
+                        &r.read,
+                        n.leading,
+                    )?;
+                    if let Some(bounds) = n.original {
+                        saveOriginalPosition(env, &record, bounds)?;
+                    }
+                    Ok(record)
+                })
+                .collect()
+        };
+    let records = if materialize {
+        copies(&reads, orig)?
+    } else {
+        vec![]
+    };
+    Ok(Prepared {
+        reads,
+        records,
+        pileup: copies(&hard, origPileup)?,
+    })
+}
+
+fn sortRecords(
+    env: &mut JNIEnv,
+    comparator: &ReadCoordinateComparator,
+    kept: &mut [Pending],
+) -> HtsResult<()> {
     let mut error = None;
     // All records overlap this contig. Clipping may move the coordinate but
     // leaves every tie-break field in the original HTSJDK object unchanged.
-    kept.sort_by(|(a, x), (b, y)| {
+    kept.sort_by(|(a, _, x), (b, _, y)| {
         x.getStart().cmp(&y.getStart()).then_with(|| {
             if error.is_some() {
                 return std::cmp::Ordering::Equal;
@@ -189,9 +562,990 @@ pub fn finalizeRegionWithTailClipping(
     if let Some(error) = error {
         return Err(error);
     }
-    let mut reads = kept.into_iter().map(|(_, item)| item).collect::<Vec<_>>();
-    if args.correctOverlappingBaseQualities {
-        cleanOverlappingReadPairs(&mut reads)?;
+    Ok(())
+}
+
+fn finalizedReads(env: &mut JNIEnv, region: &AssemblyRegion) -> HtsResult<Vec<AssemblyRead>> {
+    let methods = env.with_local_frame(48, Methods::new)?;
+    let mut reads = Vec::with_capacity(region.size());
+    for original in region.getReads() {
+        env.with_local_frame(48, |env| -> HtsResult<()> {
+            let obj = env.new_local_ref(&original)?;
+            let mut data = ReadData::new(env, &methods, obj)?;
+            if let Some(read) = LocusRead::fromRecord::<true>(&mut data, region.getHeader())? {
+                let mateStart =
+                    invoke!(data.env, &data.obj, "getMateAlignmentStart", "()I", &[])?.i()?;
+                reads.push(AssemblyRead { read, mateStart });
+            }
+            Ok(())
+        })?;
     }
     Ok(reads)
+}
+
+/// Maintain the second hard-clipped pileup used by HC annotations. A second
+/// invocation leaves all previously installed records untouched.
+pub fn finalizeRegionForAssembly(
+    env: &mut JNIEnv,
+    region: &mut AssemblyRegion,
+    args: &AssemblyReadArguments,
+    softClipLowQualityEnds: bool,
+) -> HtsResult<Option<Vec<AssemblyRead>>> {
+    if region.isFinalized() {
+        return Ok(None);
+    }
+    let prepared = prepareRegion(env, region, args, softClipLowQualityEnds, true)?;
+    region.clearReads();
+    for r in prepared.records {
+        region.add(env, r)?;
+    }
+    region.addHardClippedPileupReads(env, prepared.pileup)?;
+    region.setFinalized(true);
+    Ok(Some(prepared.reads))
+}
+
+use crate::{
+    assembly_result_set::AssemblyResultSet, haplotype::Haplotype,
+    read_threading_assembler::ReadThreadingAssembler, reference_data_source::ReferenceDataSource,
+    simple_interval::SimpleInterval, smith_waterman::Parameters,
+};
+pub const MINIMUM_READ_LENGTH_AFTER_TRIMMING: i32 = 10;
+
+/// Rows correspond to SampleList.asListOfSamples, including empty lists.
+/// Never use map iteration order as the PairHMM sample index.
+#[cfg(feature = "jdk-math")]
+pub(crate) fn splitReadsBySample(
+    env: &mut JNIEnv,
+    methods: &Methods,
+    samplesList: &impl crate::sample_list::SampleList,
+    header: &jni::objects::JObject,
+    reads: Vec<GlobalRef>,
+) -> HtsResult<Vec<Vec<GlobalRef>>> {
+    let mut groups = vec![Vec::new(); samplesList.numberOfSamples() as usize];
+    let missing = || {
+        Failure(3,"java.lang.NullPointerException: Cannot invoke \"java.util.List.add(Object)\" because the return value of \"java.util.Map.get(Object)\" is null".into())
+    };
+    let mut name = Vec::new();
+    for read in reads {
+        let index = env.with_local_frame(12, |env| -> HtsResult<usize> {
+            let obj = env.new_local_ref(&read)?;
+            let mut rec = ReadData::new(env, methods, obj)?;
+            let rg = rec.getSAMReadGroupRecord(header)?;
+            if rg.is_null() {
+                return Err(missing());
+            }
+            let sample = invoke!(rec.env, &rg, "getSample", "()Ljava/lang/String;", &[])?.l()?;
+            if sample.is_null() {
+                return Err(missing());
+            }
+            let key = jni::objects::JString::from(sample);
+            let value = rec.readString(&key)?;
+            let decoded: std::borrow::Cow<'_, str> = (&value).into();
+            name.clear();
+            name.extend(decoded.encode_utf16());
+            let index = samplesList
+                .indexOfSample(Some(&name))
+                .map_err(|_| missing())?;
+            usize::try_from(index).map_err(|_| missing())
+        })?;
+        groups.get_mut(index).ok_or_else(missing)?.push(read);
+    }
+    Ok(groups)
+}
+
+pub const REFERENCE_PADDING_FOR_ASSEMBLY: i32 = 500;
+pub fn getPaddedReferenceLoc(
+    env: &mut JNIEnv,
+    region: &AssemblyRegion,
+    referencePadding: i32,
+    reference: &dyn ReferenceDataSource,
+) -> HtsResult<SimpleInterval> {
+    region.paddedReferenceInterval(env, reference, referencePadding)
+}
+pub fn createReferenceHaplotype(
+    env: &mut JNIEnv,
+    region: &AssemblyRegion,
+    paddedReferenceLoc: &SimpleInterval,
+    reference: &mut dyn ReferenceDataSource,
+) -> HtsResult<Haplotype> {
+    let bases = region.getAssemblyRegionReference(env, reference)?;
+    crate::reference_confidence_model::createReferenceHaplotype(
+        env,
+        region,
+        &bases,
+        paddedReferenceLoc,
+    )
+}
+
+/// Standard HC, without read error correction, homopolymer collapse or linked graphs.
+/// This is invoked after the caller has handled empty and inactive regions.
+pub fn assembleReads(
+    env: &mut JNIEnv,
+    mut region: AssemblyRegion,
+    args: &AssemblyReadArguments,
+    softClipLowQualityEnds: bool,
+    reference: &mut dyn ReferenceDataSource,
+    assemblyEngine: &ReadThreadingAssembler,
+    haplotypeToReferenceSWParameters: Parameters,
+) -> HtsResult<AssemblyResultSet> {
+    let projection = finalizeRegionForAssembly(env, &mut region, args, softClipLowQualityEnds)?;
+    let full = region.getAssemblyRegionReferenceWithPadding(
+        env,
+        reference,
+        REFERENCE_PADDING_FOR_ASSEMBLY,
+    )?;
+    let loc = getPaddedReferenceLoc(env, &region, REFERENCE_PADDING_FOR_ASSEMBLY, reference)?;
+    let haplotype = createReferenceHaplotype(env, &region, &loc, reference)?;
+    let reads = match projection {
+        Some(reads) => reads,
+        None => finalizedReads(env, &region)?,
+    };
+    assemblyEngine.runLocalAssemblyForRegion(
+        env,
+        (std::rc::Rc::new(region), reads),
+        haplotype,
+        full.into(),
+        loc,
+        haplotypeToReferenceSWParameters,
+    )
+}
+
+use crate::{
+    called_haplotypes::CalledHaplotypeSet,
+    gatk_vcf_constants::{HAPLOTYPE_CALLER_PHASING_GT_KEY, HAPLOTYPE_CALLER_PHASING_ID_KEY},
+    haplotype_event::same,
+};
+use jni::objects::JObject;
+use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
+
+#[allow(non_camel_case_types)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhaseGroup {
+    PHASE_01,
+    PHASE_10,
+}
+impl PhaseGroup {
+    pub fn getDescription(self) -> &'static str {
+        match self {
+            Self::PHASE_01 => "0|1",
+            Self::PHASE_10 => "1|0",
+        }
+    }
+    pub fn getAltAlleleIndex(self) -> i32 {
+        i32::from(self == Self::PHASE_01)
+    }
+    fn opposite(self) -> Self {
+        match self {
+            Self::PHASE_01 => Self::PHASE_10,
+            Self::PHASE_10 => Self::PHASE_01,
+        }
+    }
+}
+
+fn listElement<'j>(env: &mut JNIEnv<'j>, list: &JObject, index: usize) -> HtsResult<JObject<'j>> {
+    Ok(invoke!(
+        env,
+        list,
+        "get",
+        "(I)Ljava/lang/Object;",
+        &[(index as i32).into()]
+    )?
+    .l()?)
+}
+
+fn isSiteSpecificAltAllele(env: &mut JNIEnv, a: &JObject) -> HtsResult<bool> {
+    if invoke!(env, a, "isReference", "()Z", &[])?.z()?
+        || invoke!(env, a, "isNonRefAllele", "()Z", &[])?.z()?
+    {
+        return Ok(false);
+    }
+    let star = env
+        .get_static_field(
+            "htsjdk/variant/variantcontext/Allele",
+            "SPAN_DEL",
+            "Lhtsjdk/variant/variantcontext/Allele;",
+        )?
+        .l()?;
+    let star = env.auto_local(star);
+    Ok(!same(env, &star, a)?)
+}
+
+fn isBiallelicWithOneSiteSpecificAlternateAllele(
+    env: &mut JNIEnv,
+    call: &JObject,
+) -> HtsResult<bool> {
+    let alts = invoke!(env, call, "getAlternateAlleles", "()Ljava/util/List;", &[])?.l()?;
+    let alts = env.auto_local(alts);
+    let n = invoke!(env, &*alts, "size", "()I", &[])?.i()?;
+    let mut count = 0;
+    for index in 0..n {
+        let a = listElement(env, &alts, index as usize)?;
+        let a = env.auto_local(a);
+        if isSiteSpecificAltAllele(env, &a)? {
+            count += 1;
+        }
+    }
+    Ok(count == 1)
+}
+
+fn getSiteSpecificAlternateAllele<'j>(
+    env: &mut JNIEnv<'j>,
+    call: &JObject,
+) -> HtsResult<JObject<'j>> {
+    let alts = invoke!(env, call, "getAlternateAlleles", "()Ljava/util/List;", &[])?.l()?;
+    let alts = env.auto_local(alts);
+    let n = invoke!(env, &*alts, "size", "()I", &[])?.i()?;
+    for index in 0..n {
+        let a = listElement(env, &alts, index as usize)?;
+        let a = env.auto_local(a);
+        if isSiteSpecificAltAllele(env, &a)? {
+            return Ok(a.forget());
+        }
+    }
+    Ok(JObject::null())
+}
+
+fn missingEventMap() -> Failure {
+    Failure(
+        3,
+        concat!(
+            "java.lang.NullPointerException: Cannot invoke ",
+            "\"org.broadinstitute.hellbender.utils.haplotype.EventMap.getEvents()\" ",
+            "because the return value of ",
+            "\"org.broadinstitute.hellbender.utils.haplotype.Haplotype.getEventMap()\" is null"
+        )
+        .into(),
+    )
+}
+
+/// Haplotype IDs index the called set in its JDK traversal order. The call
+/// keys retain HTSJDK object equality even if a list repeats a context.
+pub struct HaplotypeMapping {
+    pub support: Vec<BTreeSet<usize>>,
+    keys: Vec<usize>,
+}
+pub type PhaseSetMapping = Vec<Option<(usize, PhaseGroup)>>;
+
+pub fn constructHaplotypeMapping(
+    env: &mut JNIEnv,
+    originalCalls: &JObject,
+    calledHaplotypes: &CalledHaplotypeSet,
+) -> HtsResult<HaplotypeMapping> {
+    let n = invoke!(env, originalCalls, "size", "()I", &[])?.i()?;
+    let lookup = env.new_object("java/util/HashMap", "(I)V", &[n.into()])?;
+    let lookup = env.auto_local(lookup);
+    let mut support = Vec::with_capacity(n as usize);
+    let mut keys = Vec::with_capacity(n as usize);
+    let mut ordered = None;
+    for i in 0..n {
+        env.with_local_frame(16, |env| -> HtsResult<()> {
+            let vc = listElement(env, originalCalls, i as usize)?;
+            let mut withAlt = BTreeSet::new();
+            if isBiallelicWithOneSiteSpecificAlternateAllele(env, &vc)? {
+                let alt = getSiteSpecificAlternateAllele(env, &vc)?;
+                let start = invoke!(env, &vc, "getStart", "()I", &[])?.i()?;
+                let haps = match &ordered {
+                    Some(v) => v,
+                    None => ordered.insert(calledHaplotypes.ordered(env)?),
+                };
+                for (index, h) in haps.iter().enumerate() {
+                    let h = h.borrow();
+                    let map = h.getEventMap().ok_or_else(missingEventMap)?;
+                    for event in map.getEvents() {
+                        if event.getStart() == start && same(env, event.altAllele(), &alt)? {
+                            withAlt.insert(index);
+                            break;
+                        }
+                    }
+                }
+            }
+            let ix = crate::gvcf_block::boxed(env, i)?;
+            let existing = invoke!(
+                env,
+                &*lookup,
+                "putIfAbsent",
+                "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                &[(&vc).into(), (&ix).into()]
+            )?
+            .l()?;
+            keys.push(if existing.is_null() {
+                i as usize
+            } else {
+                invoke!(env, &existing, "intValue", "()I", &[])?.i()? as usize
+            });
+            support.push(withAlt);
+            Ok(())
+        })?;
+    }
+    Ok(HaplotypeMapping { support, keys })
+}
+
+pub fn constructPhaseSetMapping(mapping: &HaplotypeMapping) -> PhaseSetMapping {
+    let n = mapping.support.len();
+    let total = mapping
+        .support
+        .iter()
+        .flatten()
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .len();
+    let mut groups: PhaseSetMapping = vec![None; n];
+    let mut next = 0;
+    for (i, call) in mapping.support.iter().enumerate().take(n.saturating_sub(1)) {
+        if call.is_empty() {
+            continue;
+        }
+        let mut available = call.clone();
+        let left = mapping.keys[i];
+        for (j, comp) in mapping.support.iter().enumerate().skip(i + 1) {
+            if comp.is_empty() {
+                continue;
+            }
+            let right = mapping.keys[j];
+            let together = call == comp
+                || (call.len() == total && available.is_superset(comp))
+                || comp.len() == total;
+            if !together && (call.len() + comp.len() != total || !call.is_disjoint(comp)) {
+                continue;
+            }
+            if let Some((group, phase)) = groups[left] {
+                if groups[right].is_none() {
+                    groups[right] = Some((group, if together { phase } else { phase.opposite() }));
+                }
+            } else {
+                // A previously assigned comparison with an unassigned call
+                // means that the collection cannot be consistently phased.
+                if groups[right].is_some() {
+                    return vec![None; n];
+                }
+                groups[left] = Some((next, PhaseGroup::PHASE_01));
+                groups[right] = Some((
+                    next,
+                    if together {
+                        PhaseGroup::PHASE_01
+                    } else {
+                        PhaseGroup::PHASE_10
+                    },
+                ));
+                if together {
+                    available.retain(|h| comp.contains(h));
+                }
+                next += 1;
+            }
+        }
+    }
+    mapping.keys.iter().map(|&key| groups[key]).collect()
+}
+
+fn createUniqueID<'j>(env: &mut JNIEnv<'j>, vc: &JObject) -> HtsResult<JObject<'j>> {
+    let start = invoke!(env, vc, "getStart", "()I", &[])?.i()?;
+    let position = crate::gvcf_block::boxed(env, start)?;
+    let r = invoke!(
+        env,
+        vc,
+        "getReference",
+        "()Lhtsjdk/variant/variantcontext/Allele;",
+        &[]
+    )?
+    .l()?;
+    let reference = invoke!(env, &r, "getDisplayString", "()Ljava/lang/String;", &[])?.l()?;
+    let a = invoke!(
+        env,
+        vc,
+        "getAlternateAllele",
+        "(I)Lhtsjdk/variant/variantcontext/Allele;",
+        &[0.into()]
+    )?
+    .l()?;
+    let alt = invoke!(env, &a, "getDisplayString", "()Ljava/lang/String;", &[])?.l()?;
+    Ok(crate::logging_utils::formatJava(env, "%d_%s_%s", &[&position, &reference, &alt])?.into())
+}
+
+fn phaseVC<'j>(
+    env: &mut JNIEnv<'j>,
+    vc: &JObject,
+    id: &JObject,
+    group: PhaseGroup,
+    phaseSetID: i32,
+) -> HtsResult<JObject<'j>> {
+    let phased = env.new_object("java/util/ArrayList", "()V", &[])?;
+    let genotypes = invoke!(
+        env,
+        vc,
+        "getGenotypes",
+        "()Lhtsjdk/variant/variantcontext/GenotypesContext;",
+        &[]
+    )?
+    .l()?;
+    let iter = invoke!(env, &genotypes, "iterator", "()Ljava/util/Iterator;", &[])?.l()?;
+    while invoke!(env, &iter, "hasNext", "()Z", &[])?.z()? {
+        env.with_local_frame(32, |env| -> HtsResult<()> {
+            let g = invoke!(env, &iter, "next", "()Ljava/lang/Object;", &[])?.l()?;
+            let alleles = invoke!(env, &g, "getAlleles", "()Ljava/util/List;", &[])?.l()?;
+            let newAlleles = env.new_object(
+                "java/util/ArrayList",
+                "(Ljava/util/Collection;)V",
+                &[(&alleles).into()],
+            )?;
+            if invoke!(env, &g, "isHet", "()Z", &[])?.z()? {
+                let alt = listElement(env, &newAlleles, group.getAltAlleleIndex() as usize)?;
+                if !isSiteSpecificAltAllele(env, &alt)? {
+                    env.call_static_method(
+                        "java/util/Collections",
+                        "reverse",
+                        "(Ljava/util/List;)V",
+                        &[(&newAlleles).into()],
+                    )?;
+                }
+            }
+            let gb = env.new_object(
+                "htsjdk/variant/variantcontext/GenotypeBuilder",
+                "(Lhtsjdk/variant/variantcontext/Genotype;)V",
+                &[(&g).into()],
+            )?;
+            invoke!(
+                env,
+                &gb,
+                "alleles",
+                "(Ljava/util/List;)Lhtsjdk/variant/variantcontext/GenotypeBuilder;",
+                &[(&newAlleles).into()]
+            )?;
+            invoke!(
+                env,
+                &gb,
+                "phased",
+                "(Z)Lhtsjdk/variant/variantcontext/GenotypeBuilder;",
+                &[true.into()]
+            )?;
+            phaseAttribute(env, &gb, HAPLOTYPE_CALLER_PHASING_ID_KEY, id)?;
+            let gt = env.new_string(group.getDescription())?;
+            phaseAttribute(env, &gb, HAPLOTYPE_CALLER_PHASING_GT_KEY, &gt)?;
+            let ps = crate::gvcf_block::boxed(env, phaseSetID)?;
+            phaseAttribute(env, &gb, "PS", &ps)?;
+            let genotype = invoke!(
+                env,
+                &gb,
+                "make",
+                "()Lhtsjdk/variant/variantcontext/Genotype;",
+                &[]
+            )?
+            .l()?;
+            invoke!(
+                env,
+                &phased,
+                "add",
+                "(Ljava/lang/Object;)Z",
+                &[(&genotype).into()]
+            )?;
+            Ok(())
+        })?;
+    }
+    let builder = env.new_object(
+        "htsjdk/variant/variantcontext/VariantContextBuilder",
+        "(Lhtsjdk/variant/variantcontext/VariantContext;)V",
+        &[vc.into()],
+    )?;
+    invoke!(
+        env,
+        &builder,
+        "genotypes",
+        "(Ljava/util/Collection;)Lhtsjdk/variant/variantcontext/VariantContextBuilder;",
+        &[(&phased).into()]
+    )?;
+    Ok(invoke!(
+        env,
+        &builder,
+        "make",
+        "()Lhtsjdk/variant/variantcontext/VariantContext;",
+        &[]
+    )?
+    .l()?)
+}
+
+fn phaseAttribute(
+    env: &mut JNIEnv,
+    builder: &JObject,
+    name: &str,
+    value: &JObject,
+) -> HtsResult<()> {
+    let key = env.new_string(name)?;
+    invoke!(
+        env,
+        builder,
+        "attribute",
+        "(Ljava/lang/String;Ljava/lang/Object;)Lhtsjdk/variant/variantcontext/GenotypeBuilder;",
+        &[(&key).into(), value.into()]
+    )?;
+    Ok(())
+}
+
+pub fn constructPhaseGroups<'j>(
+    env: &mut JNIEnv<'j>,
+    originalCalls: &JObject,
+    phaseSetMapping: &PhaseSetMapping,
+    indexTo: usize,
+) -> HtsResult<JObject<'j>> {
+    let phased = env.new_object(
+        "java/util/ArrayList",
+        "(Ljava/util/Collection;)V",
+        &[originalCalls.into()],
+    )?;
+    for group in 0..indexTo {
+        let indexes = phaseSetMapping
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| {
+                p.filter(|(id, _)| *id == group)
+                    .map(|(_, phase)| (i, phase))
+            })
+            .collect::<Vec<_>>();
+        if indexes.len() < 2 {
+            return Err(Failure(3,"java.lang.IllegalStateException: Somehow we have a group of phased variants that has fewer than 2 members".into()));
+        }
+        env.with_local_frame(16, |env| -> HtsResult<()> {
+            let first = listElement(env, originalCalls, indexes[0].0)?;
+            let id = createUniqueID(env, &first)?;
+            let start = invoke!(env, &first, "getStart", "()I", &[])?.i()?;
+            for (index, phase) in indexes {
+                env.with_local_frame(16, |env| -> HtsResult<()> {
+                    let vc = listElement(env, originalCalls, index)?;
+                    let updated = phaseVC(env, &vc, &id, phase, start)?;
+                    invoke!(
+                        env,
+                        &phased,
+                        "set",
+                        "(ILjava/lang/Object;)Ljava/lang/Object;",
+                        &[(index as i32).into(), (&updated).into()]
+                    )?;
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(phased)
+}
+
+/// Physical phasing step for GenotypingCalls::finish.
+pub fn phaseCalls<'j>(
+    env: &mut JNIEnv<'j>,
+    calls: &JObject,
+    calledHaplotypes: &Rc<RefCell<CalledHaplotypeSet>>,
+) -> HtsResult<JObject<'j>> {
+    let haps = constructHaplotypeMapping(env, calls, &calledHaplotypes.borrow())?;
+    let phases = constructPhaseSetMapping(&haps);
+    let count = phases
+        .iter()
+        .flatten()
+        .map(|p| p.0)
+        .collect::<BTreeSet<_>>()
+        .len();
+    constructPhaseGroups(env, calls, &phases, count)
+}
+
+use crate::{
+    assembly_result::SharedHaplotype, haplotype_caller_genotyping_engine::AlleleMapper,
+    haplotype_event::Event,
+};
+
+pub fn getVariantsFromActiveHaplotypes<'j>(
+    env: &mut JNIEnv<'j>,
+    loc: i32,
+    haplotypes: &[SharedHaplotype],
+    includeSpanningEvents: bool,
+) -> HtsResult<JObject<'j>> {
+    let result = env.new_object("java/util/ArrayList", "()V", &[])?;
+    // Hash and compare actual Event objects but emit in haplotype encounter order.
+    let borrowed: Vec<_> = haplotypes.iter().map(|h| h.borrow()).collect();
+    let mut seen = std::collections::HashMap::<i32, Vec<&Event>>::new();
+    for (number, h) in borrowed.iter().enumerate() {
+        let events = h.getEventMap().ok_or_else(missingEventMap)?;
+        'event: for event in events.getOverlappingEvents(loc) {
+            if !includeSpanningEvents && event.getStart() != loc {
+                continue;
+            }
+            let bucket = seen.entry(event.hashCode(env)?).or_default();
+            for prior in bucket.iter() {
+                if std::ptr::eq(*prior, event) || event.equals(env, prior)? {
+                    continue 'event;
+                }
+            }
+            bucket.push(event);
+            let vc = event.convertToVariantContext(env, &format!("HC{number}"))?;
+            let vc = env.auto_local(vc);
+            invoke!(
+                env,
+                &result,
+                "add",
+                "(Ljava/lang/Object;)Z",
+                &[(&*vc).into()]
+            )?;
+        }
+    }
+    Ok(result)
+}
+
+fn mapperIndex(
+    env: &mut JNIEnv,
+    mapper: &AlleleMapper,
+    allele: &JObject,
+) -> HtsResult<Option<usize>> {
+    if !allele.is_null() {
+        for (i, (key, _)) in mapper.iter().enumerate() {
+            if same(env, allele, key.as_obj())? {
+                return Ok(Some(i));
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub fn createAlleleMapper(
+    env: &mut JNIEnv,
+    mergedVC: &JObject,
+    loc: i32,
+    haplotypes: &[SharedHaplotype],
+    emitSpanningDels: bool,
+) -> HtsResult<AlleleMapper> {
+    let reference = invoke!(
+        env,
+        mergedVC,
+        "getReference",
+        "()Lhtsjdk/variant/variantcontext/Allele;",
+        &[]
+    )?
+    .l()?;
+    let reference = env.auto_local(reference);
+    let mut result: AlleleMapper = vec![(env.new_global_ref(&*reference)?, Vec::new())];
+    let alts = invoke!(
+        env,
+        mergedVC,
+        "getAlternateAlleles",
+        "()Ljava/util/List;",
+        &[]
+    )?
+    .l()?;
+    let alts = env.auto_local(alts);
+    let n = invoke!(env, &*alts, "size", "()I", &[])?.i()?;
+    for i in 0..n {
+        let alt = listElement(env, &alts, i as usize)?;
+        let alt = env.auto_local(alt);
+        if !invoke!(env, &*alt, "isSymbolic", "()Z", &[])?.z()? {
+            result.push((env.new_global_ref(&*alt)?, Vec::new()));
+        }
+    }
+    let mergedLength = invoke!(env, &*reference, "length", "()I", &[])?.i()?;
+    // The standard Haplotype type never represents a partially determined haplotype.
+    for h in haplotypes {
+        let borrowed = h.borrow();
+        let overlaps = borrowed
+            .getEventMap()
+            .ok_or_else(missingEventMap)?
+            .getOverlappingEvents(loc);
+        if overlaps.is_empty() {
+            result[0].1.push(h.clone());
+            continue;
+        }
+        for event in overlaps {
+            if event.getStart() != loc {
+                let index = if emitSpanningDels {
+                    let star = env
+                        .get_static_field(
+                            "htsjdk/variant/variantcontext/Allele",
+                            "SPAN_DEL",
+                            "Lhtsjdk/variant/variantcontext/Allele;",
+                        )?
+                        .l()?;
+                    let star = env.auto_local(star);
+                    match mapperIndex(env, &result, &star)? {
+                        Some(index) => index,
+                        None => {
+                            result.push((env.new_global_ref(&*star)?, Vec::new()));
+                            result.len() - 1
+                        }
+                    }
+                } else {
+                    0
+                };
+                result[index].1.push(h.clone());
+                break;
+            }
+            let original = invoke!(env, event.refAllele(), "length", "()I", &[])?.i()?;
+            let index = match original.cmp(&mergedLength) {
+                std::cmp::Ordering::Greater => continue,
+                std::cmp::Ordering::Equal => mapperIndex(env, &result, event.altAllele())?,
+                std::cmp::Ordering::Less => env.with_local_frame(12, |env| -> HtsResult<_> {
+                    let alt = event.altAllele();
+                    let single = env
+                        .call_static_method(
+                            "java/util/Collections",
+                            "singletonList",
+                            "(Ljava/lang/Object;)Ljava/util/List;",
+                            &[alt.into()],
+                        )?
+                        .l()?;
+                    let map = crate::gatk_variant_context_utils::createAlleleMapping(
+                        env,
+                        &reference,
+                        event.refAllele(),
+                        &single,
+                    )?;
+                    let extended = invoke!(
+                        env,
+                        &map,
+                        "get",
+                        "(Ljava/lang/Object;)Ljava/lang/Object;",
+                        &[alt.into()]
+                    )?
+                    .l()?;
+                    mapperIndex(env, &result, &extended)
+                })?,
+            };
+            if let Some(i) = index {
+                result[i].1.push(h.clone());
+            }
+        }
+    }
+    Ok(result)
+}
+
+/// Merge the ungenotyped HC events returned by getVariantsFromActiveHaplotypes
+/// after replacement of spanning deletions. This is not a general VCF merge.
+pub fn makeMergedVariantContext<'j>(env: &mut JNIEnv<'j>, vcs: &JObject) -> HtsResult<JObject<'j>> {
+    if invoke!(env, vcs, "isEmpty", "()Z", &[])?.z()? {
+        return Ok(JObject::null());
+    }
+    // The priority list is the list of input sources. Each HC<n> occupies
+    // one contiguous run, so stable PRIORITIZE order is already given.
+    crate::gatk_variant_context_utils::simpleMerge(env, vcs)
+}
+
+#[cfg(feature = "jdk-math")]
+pub use read_realignment::{realignReadsToTheirBestHaplotype, ReadRealignments};
+
+#[cfg(feature = "jdk-math")]
+mod read_realignment {
+    use super::{
+        bestAllelesBreakingTiesWithPriorities, haplotypeAlignmentTiebreakingPriority, invoke,
+        Failure, GlobalRef, HtsResult, JNIEnv, LikelihoodMatrix,
+    };
+    use crate::{
+        alignment_utils::createReadAlignedToRef, allele_likelihoods::SampleEvidenceLikelihoods,
+        assembly_result_set::AssemblyResultSet, pairhmm_input_score_imputator::PairHMMReadAdapter,
+        smith_waterman::Parameters, smith_waterman_aligner::SmithWatermanAligner,
+    };
+
+    pub struct ReadRealignments(GlobalRef);
+
+    fn missing() -> Failure {
+        Failure(3, "java.lang.NullPointerException".into())
+    }
+
+    pub fn realignReadsToTheirBestHaplotype(
+        env: &mut JNIEnv,
+        assembly: &AssemblyResultSet,
+        reads: &[Vec<GlobalRef>],
+        likelihoods: &[SampleEvidenceLikelihoods],
+        aligner: &mut SmithWatermanAligner,
+        parameters: Parameters,
+    ) -> HtsResult<ReadRealignments> {
+        if reads.len() != likelihoods.len() {
+            return Err(Failure(3, "Mismatched sample and likelihood counts".into()));
+        }
+        let haplotypes = assembly.getHaplotypeList();
+        let reference = assembly
+            .getReferenceHaplotype()
+            .ok_or_else(missing)?
+            .borrow();
+        let referenceStart = assembly
+            .getPaddedReferenceLoc()
+            .ok_or_else(missing)?
+            .getStart();
+        let priorities = haplotypes
+            .iter()
+            .map(|h| haplotypeAlignmentTiebreakingPriority(&h.borrow()))
+            .collect::<Vec<_>>();
+        let mut bestAlleles = Vec::new();
+        for (sample, records) in likelihoods.iter().zip(reads) {
+            let rows = sample.rows().iter().map(Vec::as_slice).collect::<Vec<_>>();
+            let matrix = LikelihoodMatrix::new(&rows, sample.evidence().len() as i32)
+                .map_err(|e| Failure(3, e.into()))?;
+            let best = bestAllelesBreakingTiesWithPriorities(env, matrix, &priorities, false)?;
+            for (allele, &id) in best.zip(sample.evidence()) {
+                bestAlleles.push((records.get(id).ok_or_else(missing)?, allele));
+            }
+        }
+        env.with_local_frame(48, |env| {
+            // The GATK adapters delegate equality and hashCode to SAMRecord.
+            // Keep Java's last replacement for equal evidence, across all samples.
+            let map = env.new_object(
+                "java/util/HashMap",
+                "(I)V",
+                &[(bestAlleles.len() as i32).into()],
+            )?;
+            let adapter = PairHMMReadAdapter::new(env)?;
+            for (original, best) in bestAlleles {
+                let hap = haplotypes[best.allele.ok_or_else(missing)?].borrow();
+                let replacement = createReadAlignedToRef(
+                    env,
+                    &adapter,
+                    original,
+                    &hap,
+                    &reference,
+                    referenceStart,
+                    best.isInformative(),
+                    aligner,
+                    parameters,
+                )?;
+                let old = invoke!(
+                    env,
+                    &map,
+                    "put",
+                    "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                    &[original.as_obj().into(), replacement.as_obj().into()]
+                )?
+                .l()?;
+                env.delete_local_ref(old)?;
+            }
+            Ok(ReadRealignments(env.new_global_ref(map)?))
+        })
+    }
+
+    impl ReadRealignments {
+        /// PairHMM uses sample-local evidence IDs. Replace only active columns,
+        /// leaving both the assembly reads and disqualified reads untouched.
+        pub fn changeEvidence(
+            &self,
+            env: &mut JNIEnv,
+            reads: &[Vec<GlobalRef>],
+            likelihoods: &[SampleEvidenceLikelihoods],
+        ) -> HtsResult<Vec<Vec<GlobalRef>>> {
+            if reads.len() != likelihoods.len() {
+                return Err(Failure(3, "Mismatched sample and likelihood counts".into()));
+            }
+            let mut changed = reads.to_vec();
+            for (records, sample) in changed.iter_mut().zip(likelihoods) {
+                for &id in sample.evidence() {
+                    let original = records.get_mut(id).ok_or_else(missing)?;
+                    let replacement = invoke!(
+                        env,
+                        self.0.as_obj(),
+                        "get",
+                        "(Ljava/lang/Object;)Ljava/lang/Object;",
+                        &[original.as_obj().into()]
+                    )?
+                    .l()?;
+                    if !replacement.is_null() {
+                        let replacement = env.auto_local(replacement);
+                        *original = env.new_global_ref(&*replacement)?;
+                    }
+                }
+            }
+            Ok(changed)
+        }
+    }
+}
+
+/// Match the change in allele length and the common alternate prefix.
+/// The event and the merged call need not use the same reference padding.
+fn allelesAreConsistent(
+    env: &mut JNIEnv,
+    ref1: &JObject,
+    alt1: &JObject,
+    ref2: &JObject,
+    alt2: &JObject,
+) -> HtsResult<bool> {
+    if invoke!(env, alt1, "isSymbolic", "()Z", &[])?.z()?
+        || invoke!(env, alt2, "isSymbolic", "()Z", &[])?.z()?
+    {
+        return Ok(false);
+    }
+    let length = |env: &mut JNIEnv, allele: &JObject| -> HtsResult<i32> {
+        Ok(invoke!(env, allele, "length", "()I", &[])?.i()?)
+    };
+    let sizeDiff1 = length(env, alt1)?.wrapping_sub(length(env, ref1)?);
+    let sizeDiff2 = length(env, alt2)?.wrapping_sub(length(env, ref2)?);
+    if sizeDiff1 != sizeDiff2 {
+        return Ok(false);
+    }
+    let (short, long) = if length(env, alt1)? < length(env, alt2)? {
+        (alt1, alt2)
+    } else {
+        (alt2, alt1)
+    };
+    let bases = invoke!(env, long, "getBases", "()[B", &[])?.l()?;
+    let n = length(env, short)?;
+    let prefix = env
+        .call_static_method(
+            "java/util/Arrays",
+            "copyOf",
+            "([BI)[B",
+            &[(&bases).into(), n.into()],
+        )?
+        .l()?;
+    Ok(invoke!(env, short, "basesMatch", "([B)Z", &[(&prefix).into()])?.z()?)
+}
+
+/// Return the merged call's HTSJDK alleles, not the corresponding event alleles.
+pub fn allelesConsistentWithGivenAlleles<'j>(
+    env: &mut JNIEnv<'j>,
+    givenAlleles: &[Event],
+    mergedVC: &JObject,
+) -> HtsResult<JObject<'j>> {
+    if givenAlleles.is_empty() {
+        return Ok(env
+            .call_static_method(
+                "java/util/Collections",
+                "emptySet",
+                "()Ljava/util/Set;",
+                &[],
+            )?
+            .l()?);
+    }
+    env.with_local_frame_returning_local(12, |env| {
+        let alts = invoke!(
+            env,
+            mergedVC,
+            "getAlternateAlleles",
+            "()Ljava/util/List;",
+            &[]
+        )?
+        .l()?;
+        let result = env.new_object("java/util/HashSet", "()V", &[])?;
+        let n = invoke!(env, &alts, "size", "()I", &[])?.i()?;
+        for i in 0..n {
+            let alt = listElement(env, &alts, i as usize)?;
+            let alt = env.auto_local(alt);
+            for event in givenAlleles {
+                let matched = env.with_local_frame(8, |env| {
+                    let reference = invoke!(
+                        env,
+                        mergedVC,
+                        "getReference",
+                        "()Lhtsjdk/variant/variantcontext/Allele;",
+                        &[]
+                    )?
+                    .l()?;
+                    allelesAreConsistent(
+                        env,
+                        event.refAllele(),
+                        event.altAllele(),
+                        &reference,
+                        &alt,
+                    )
+                })?;
+                if matched {
+                    invoke!(
+                        env,
+                        &result,
+                        "add",
+                        "(Ljava/lang/Object;)Z",
+                        &[(&*alt).into()]
+                    )?;
+                    break;
+                }
+            }
+        }
+        Ok(result)
+    })
 }

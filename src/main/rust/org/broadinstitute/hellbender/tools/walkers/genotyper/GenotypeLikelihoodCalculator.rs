@@ -58,9 +58,23 @@ pub fn computeLog10GenotypeLikelihoods(
         None
     };
 
-    let genotypes = GenotypeAlleleCounts::iterable(ploidy, allele_count)?;
-    let mut result = Vec::with_capacity(genotypes.len());
-    for genotype in genotypes {
+    // The embedded HC already holds the pinned Commons Math classes. Use the
+    // current JVM for the genotype count and advance a single object, as in
+    // GenotypeAlleleCounts.iterator in 4.7.0.0.
+    #[cfg(feature = "htsjdk-jni")]
+    let count = crate::genotype_index_calculator::in_process::genotypeCount(
+        env,
+        crate::genotype_math::java_int(ploidy)?,
+        crate::genotype_math::java_int(allele_count)?,
+    )?;
+    #[cfg(not(feature = "htsjdk-jni"))]
+    let count = crate::genotype_index_calculator::genotypeCount(ploidy, allele_count)?;
+    let mut result = Vec::with_capacity(count as usize);
+    let mut genotype = GenotypeAlleleCounts::first(ploidy);
+    for index in 0..count {
+        if index > 0 {
+            genotype.increase();
+        }
         let log10_likelihood = match genotype.allele_counts() {
             [(allele, _)] => rows[*allele as usize].iter().fold(0.0, |sum, v| sum + v),
             [(a1, count1), (a2, _)] => {

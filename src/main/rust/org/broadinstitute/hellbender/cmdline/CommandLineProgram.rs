@@ -1092,6 +1092,14 @@ pub(crate) fn parseWithDisplay<'a>(
 ) -> HtsResult<ParsedArguments<'a>> {
     parseTarget(env, fields, raw, ArgumentTarget::Values(display, false))
 }
+pub(crate) fn parseWithDisplayAndDiagnostics<'a>(
+    env: &mut JNIEnv,
+    fields: &'a [Argument],
+    raw: Vec<String>,
+    display: &mut ArgumentDisplay,
+) -> HtsResult<ParsedArguments<'a>> {
+    parseTarget(env, fields, raw, ArgumentTarget::Values(Some(display), true))
+}
 pub(crate) fn parseWithDiagnostics<'a>(
     env: &mut JNIEnv,
     fields: &'a [Argument],

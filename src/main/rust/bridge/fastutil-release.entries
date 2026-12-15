@@ -1,0 +1,14 @@
+it/unimi/dsi/fastutil/Function.class
+it/unimi/dsi/fastutil/Hash.class
+it/unimi/dsi/fastutil/HashCommon.class
+it/unimi/dsi/fastutil/ints/IntCollection.class
+it/unimi/dsi/fastutil/ints/IntIterable.class
+it/unimi/dsi/fastutil/objects/AbstractObject2IntFunction.class
+it/unimi/dsi/fastutil/objects/AbstractObject2IntMap.class
+it/unimi/dsi/fastutil/objects/Object2IntFunction.class
+it/unimi/dsi/fastutil/objects/Object2IntMap$FastEntrySet.class
+it/unimi/dsi/fastutil/objects/Object2IntMap.class
+it/unimi/dsi/fastutil/objects/Object2IntOpenHashMap.class
+it/unimi/dsi/fastutil/objects/ObjectCollection.class
+it/unimi/dsi/fastutil/objects/ObjectIterable.class
+it/unimi/dsi/fastutil/objects/ObjectSet.class

@@ -537,3 +537,27 @@ mod active_region {
         }
     }
 }
+
+#[cfg(feature = "htsjdk-jni")]
+pub fn createReferenceHaplotype(
+    env: &mut jni::JNIEnv,
+    activeRegion: &crate::assembly_region::AssemblyRegion,
+    refBases: &[u8],
+    paddedReferenceLoc: &crate::simple_interval::SimpleInterval,
+) -> crate::reference_types::HtsResult<crate::haplotype::Haplotype> {
+    let start = activeRegion.getPaddedSpan().getStart() - paddedReferenceLoc.getStart();
+    if start < 0 {
+        return Err(crate::reference_types::Failure(3,format!("java.lang.IllegalStateException: Bad alignment start in createReferenceHaplotype {start}")));
+    }
+    let mut h = crate::haplotype::Haplotype::new(env, refBases, true)?;
+    h.setGenomeLocation(activeRegion.getPaddedSpan().clone());
+    h.setAlignmentStartHapwrtRef(start);
+    h.setCigar(&[crate::cigar_utils::operation(
+        b'M',
+        h.getBases().len() as i32,
+    )])?;
+    Ok(h)
+}
+
+pub const ORIGINAL_SOFTCLIP_START_TAG: &str = "os";
+pub const ORIGINAL_SOFTCLIP_END_TAG: &str = "oe";

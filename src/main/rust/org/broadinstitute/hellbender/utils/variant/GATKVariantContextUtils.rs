@@ -186,10 +186,15 @@ pub(crate) fn createVCFWriter<'j>(
             "()Lhtsjdk/variant/variantcontext/writer/VariantContextWriter;",
             &[],
         )
-        .at_pending(env, Site::new(
-            "org.broadinstitute.hellbender.utils.variant.GATKVariantContextUtils",
-            "createVCFWriter", "GATKVariantContextUtils.java", 128,
-        ))?
+        .at_pending(
+            env,
+            Site::new(
+                "org.broadinstitute.hellbender.utils.variant.GATKVariantContextUtils",
+                "createVCFWriter",
+                "GATKVariantContextUtils.java",
+                128,
+            ),
+        )?
         .l()?)
 }
 
@@ -745,7 +750,11 @@ pub(crate) fn hasHetNonRef(env: &mut JNIEnv, genotypes: &JObject) -> Result<bool
     Ok(false)
 }
 
-pub(crate) fn biallelic_alleles<'j>(env: &mut JNIEnv<'j>, vc: &JObject, alt: &JObject) -> Result<JObject<'j>> {
+pub(crate) fn biallelic_alleles<'j>(
+    env: &mut JNIEnv<'j>,
+    vc: &JObject,
+    alt: &JObject,
+) -> Result<JObject<'j>> {
     let reference = env
         .call_method(
             vc,
@@ -1695,7 +1704,10 @@ impl MnpReadMethods {
                 .ok_or(Error::NullPtr("reference allele class"))?;
             let _ = self.length.set((owner, id));
         }
-        let (owner, id) = self.length.get().expect("reference length method installed");
+        let (owner, id) = self
+            .length
+            .get()
+            .expect("reference length method installed");
         let length = if owner.is_same_object(env, &*receiver)? {
             // SAFETY: the non-null reference has exactly the live class on
             // which length()I was resolved. No arguments, int return type.
@@ -2326,7 +2338,13 @@ pub mod tandem {
         bases.len() + 1
     }
 
-    fn findNumberOfRepetitions(unit: &[u8], bases: &[u8]) -> i32 {
+    pub(crate) fn findNumberOfRepetitions(unit: &[u8], bases: &[u8], leading: bool) -> i32 {
+        if !leading {
+            return bases
+                .rchunks_exact(unit.len())
+                .take_while(|chunk| *chunk == unit)
+                .count() as i32;
+        }
         bases
             .chunks_exact(unit.len())
             .take_while(|chunk| *chunk == unit)
@@ -2349,9 +2367,9 @@ pub mod tandem {
         } else {
             longer[..size].to_vec()
         };
-        let existing = findNumberOfRepetitions(&unit, reference);
+        let existing = findNumberOfRepetitions(&unit, reference, true);
         let counts = [reference, alternate].map(|a| {
-            findNumberOfRepetitions(&unit, &[a, remaining].concat()).wrapping_sub(existing)
+            findNumberOfRepetitions(&unit, &[a, remaining].concat(), true).wrapping_sub(existing)
         });
         (counts, unit)
     }
@@ -2393,57 +2411,51 @@ pub mod tandem {
             .l()?;
             let alternates =
                 invoke!(env, vc, "getAlternateAlleles", "()Ljava/util/List;", &[])?.l()?;
-            let size = invoke!(env, &alternates, "size", "()I", &[])?.i()?;
-            let refLength = invoke!(env, &reference, "length", "()I", &[])?.i()?;
-            let mut found = false;
-            for i in 0..size {
-                let alt = invoke!(
-                    env,
-                    &alternates,
-                    "get",
-                    "(I)Ljava/lang/Object;",
-                    &[i.into()]
-                )?
-                .l()?;
-                let alt = env.auto_local(alt);
-                if invoke!(env, &*alt, "length", "()I", &[])?.i()? != refLength {
-                    found = true;
-                    break;
-                }
+            getNumTandemRepeatUnitsForAlleles(env, &reference, &alternates, remaining)
+        })
+    }
+
+    pub fn getNumTandemRepeatUnitsForAlleles(
+        env: &mut JNIEnv,
+        reference: &JObject,
+        alternates: &JObject,
+        remaining: &[u8],
+    ) -> HtsResult<Option<TandemRepeatUnits>> {
+        let size = invoke!(env, alternates, "size", "()I", &[])?.i()?;
+        let refLength = invoke!(env, reference, "length", "()I", &[])?.i()?;
+        let mut found = false;
+        for i in 0..size {
+            let alt = invoke!(env, alternates, "get", "(I)Ljava/lang/Object;", &[i.into()])?.l()?;
+            let alt = env.auto_local(alt);
+            if invoke!(env, &*alt, "length", "()I", &[])?.i()? != refLength {
+                found = true;
+                break;
             }
-            if !found {
+        }
+        if !found {
+            return Ok(None);
+        }
+        let reference = withoutPad(env, reference)?;
+        let mut lengths = Vec::with_capacity(size as usize + 1);
+        let mut repeatUnit = Vec::new();
+        for i in 0..size {
+            let alt = invoke!(env, alternates, "get", "(I)Ljava/lang/Object;", &[i.into()])?.l()?;
+            let alt = env.auto_local(alt);
+            let alternate = withoutPad(env, &alt)?;
+            let ([r, a], unit) = getNumTandemRepeatUnitsForBases(&reference, &alternate, remaining);
+            if r == 0 || a == 0 {
                 return Ok(None);
             }
-            let reference = withoutPad(env, &reference)?;
-            let mut lengths = Vec::with_capacity(size as usize + 1);
-            let mut repeatUnit = Vec::new();
-            for i in 0..size {
-                let alt = invoke!(
-                    env,
-                    &alternates,
-                    "get",
-                    "(I)Ljava/lang/Object;",
-                    &[i.into()]
-                )?
-                .l()?;
-                let alt = env.auto_local(alt);
-                let alternate = withoutPad(env, &alt)?;
-                let ([r, a], unit) =
-                    getNumTandemRepeatUnitsForBases(&reference, &alternate, remaining);
-                if r == 0 || a == 0 {
-                    return Ok(None);
-                }
-                if lengths.is_empty() {
-                    lengths.push(r);
-                }
-                lengths.push(a);
-                repeatUnit = unit;
+            if lengths.is_empty() {
+                lengths.push(r);
             }
-            Ok(Some(TandemRepeatUnits {
-                lengths,
-                repeatUnit,
-            }))
-        })
+            lengths.push(a);
+            repeatUnit = unit;
+        }
+        Ok(Some(TandemRepeatUnits {
+            lengths,
+            repeatUnit,
+        }))
     }
 }
 
@@ -2496,6 +2508,580 @@ pub fn genotypeHasConcreteAlt(env: &mut JNIEnv, alleles: &JObject) -> Result<boo
             return Ok(true);
         }
         env.delete_local_ref(a)?;
+    }
+    Ok(false)
+}
+
+/// Extend alternate alleles to the merged reference without changing encounter order.
+#[allow(non_snake_case)]
+pub fn createAlleleMapping<'j>(
+    env: &mut JNIEnv<'j>,
+    refAllele: &JObject,
+    inputRef: &JObject,
+    inputAlts: &JObject,
+) -> crate::reference_types::HtsResult<JObject<'j>> {
+    use crate::{
+        instance_method::invoke,
+        reference_types::{text, Failure, HtsResult},
+    };
+    let merged = invoke!(env, refAllele, "length", "()I", &[])?.i()?;
+    let original = invoke!(env, inputRef, "length", "()I", &[])?.i()?;
+    if merged < original {
+        let a = text(env, inputRef, "toString")?;
+        let r = text(env, refAllele, "toString")?;
+        return Err(Failure(
+            3,
+            format!(
+                "java.lang.IllegalStateException: BUG: inputRef={a} is longer than refAllele={r}"
+            ),
+        ));
+    }
+    let extra = if merged == original {
+        None
+    } else {
+        let bases = invoke!(env, refAllele, "getBases", "()[B", &[])?.l()?;
+        let bases = env.auto_local(bases);
+        let suffix = env
+            .call_static_method(
+                "java/util/Arrays",
+                "copyOfRange",
+                "([BII)[B",
+                &[(&*bases).into(), original.into(), merged.into()],
+            )?
+            .l()?;
+        Some(env.auto_local(suffix))
+    };
+    let map = env.new_object("java/util/LinkedHashMap", "()V", &[])?;
+    let iter = invoke!(env, inputAlts, "iterator", "()Ljava/util/Iterator;", &[])?.l()?;
+    let iter = env.auto_local(iter);
+    while invoke!(env, &*iter, "hasNext", "()Z", &[])?.z()? {
+        env.with_local_frame(12,|env|->HtsResult<()>{
+            let allele=invoke!(env,&*iter,"next","()Ljava/lang/Object;",&[])?.l()?;
+            let extended;
+            let mapped=if let Some(suffix)=&extra{
+                let class=env.find_class("htsjdk/variant/variantcontext/Allele")?;
+                let span=env.get_static_field(&class,"SPAN_DEL","Lhtsjdk/variant/variantcontext/Allele;")?.l()?;
+                if isNonSymbolicExtendableAllele(env,&allele,&span)?{
+                    extended=env.call_static_method(
+                        &class,
+                        "extend",
+                        "(Lhtsjdk/variant/variantcontext/Allele;[B)Lhtsjdk/variant/variantcontext/Allele;",
+                        &[(&allele).into(),(&**suffix).into()]
+                    )?.l()?;
+                    &extended
+                }else if crate::haplotype_event::same(env,&allele,&span)?{&allele}
+                else{return Ok(());}
+            }else{&allele};
+            invoke!(env,&map,"put","(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",&[(&allele).into(),mapped.into()])?;
+            Ok(())
+        })?;
+    }
+    Ok(map)
+}
+
+#[allow(non_snake_case)]
+fn isNonSymbolicExtendableAllele(
+    env: &mut JNIEnv,
+    allele: &JObject,
+    span: &JObject,
+) -> crate::reference_types::HtsResult<bool> {
+    use crate::instance_method::invoke;
+    Ok(!(invoke!(env, allele, "isReference", "()Z", &[])?.z()?
+        || invoke!(env, allele, "isSymbolic", "()Z", &[])?.z()?
+        || crate::haplotype_event::same(env, allele, span)?))
+}
+
+/// HC event specialization of simpleMerge. The input is in source priority
+/// order. Event.convertToVariantContext and replaceWithSpanDelVC produce
+/// no IDs, qualities, filters or genotypes, so there are no PLs to strip.
+pub(crate) fn simpleMerge<'j>(
+    env: &mut JNIEnv<'j>,
+    vcs: &JObject,
+) -> crate::reference_types::HtsResult<JObject<'j>> {
+    env.with_local_frame_returning_local(32, |env| mergeEventContexts(env, vcs))
+}
+
+fn mergeEventContexts<'j>(
+    env: &mut JNIEnv<'j>,
+    vcs: &JObject,
+) -> crate::reference_types::HtsResult<JObject<'j>> {
+    use crate::{
+        instance_method::invoke,
+        reference_types::{text, HtsResult},
+    };
+    let first = invoke!(env, vcs, "get", "(I)Ljava/lang/Object;", &[0.into()])?.l()?;
+    let source = invoke!(env, &first, "getSource", "()Ljava/lang/String;", &[])?.l()?;
+    let reference = germline::determineReferenceAllele(env, vcs, |_, _| Ok(true))?;
+    let alleles = env.new_object("java/util/LinkedHashSet", "()V", &[])?;
+    let attrs = env.new_object("java/util/LinkedHashMap", "()V", &[])?;
+    let inconsistent = env.new_object("java/util/LinkedHashSet", "()V", &[])?;
+    let missing = env.new_string(".")?;
+    let dp = env.new_string("DP")?;
+    let mut depth = 0i32;
+    let start = invoke!(env, &first, "getStart", "()I", &[])?.i()?;
+    let mut end = invoke!(env, &first, "getEnd", "()I", &[])?.i()?;
+    let longest = env.new_local_ref(&first)?;
+    let mut longest = env.auto_local(longest);
+    let size = invoke!(env, vcs, "size", "()I", &[])?.i()?;
+    for i in 0..size {
+        let vc = invoke!(env, vcs, "get", "(I)Ljava/lang/Object;", &[i.into()])?.l()?;
+        let vc = env.auto_local(vc);
+        if start != invoke!(env, &*vc, "getStart", "()I", &[])?.i()? {
+            let a = text(env, &first, "toString")?;
+            let b = text(env, &vc, "toString")?;
+            env.throw_new("java/lang/IllegalStateException",format!("BUG: attempting to merge VariantContexts with different start sites: first={a} second={b}"))?;
+            return Err(Error::JavaException.into());
+        }
+        let stop = invoke!(env, &*vc, "getEnd", "()I", &[])?.i()?;
+        if stop > end {
+            end = stop;
+            let copy = env.new_local_ref(&*vc)?;
+            longest = env.auto_local(copy);
+        }
+        env.with_local_frame(20, |env| -> HtsResult<()> {
+            let values = resolveIncompatibleAlleles(env, &reference, &vc)?;
+            invoke!(
+                env,
+                &alleles,
+                "addAll",
+                "(Ljava/util/Collection;)Z",
+                &[(&values).into()]
+            )?;
+            if invoke!(
+                env,
+                &*vc,
+                "hasAttribute",
+                "(Ljava/lang/String;)Z",
+                &[(&dp).into()]
+            )?
+            .z()?
+            {
+                depth = depth.wrapping_add(
+                    invoke!(
+                        env,
+                        &*vc,
+                        "getAttributeAsInt",
+                        "(Ljava/lang/String;I)I",
+                        &[(&dp).into(), 0.into()]
+                    )?
+                    .i()?,
+                );
+            }
+            mergeEventAttributes(env, &vc, &attrs, &inconsistent, &missing)?;
+            Ok(())
+        })?;
+    }
+    // No genotypes: the only effect of PL incompatibility is to
+    // clear stale count attributes. Compare alleles in iteration order.
+    if !invoke!(env, &attrs, "isEmpty", "()Z", &[])?.z()? {
+        let ordered = env.new_object(
+            "java/util/ArrayList",
+            "(Ljava/util/Collection;)V",
+            &[(&alleles).into()],
+        )?;
+        for i in 0..size {
+            let vc = invoke!(env, vcs, "get", "(I)Ljava/lang/Object;", &[i.into()])?.l()?;
+            let vc = env.auto_local(vc);
+            let a = invoke!(env, &*vc, "getAlleles", "()Ljava/util/List;", &[])?.l()?;
+            let a = env.auto_local(a);
+            if invoke!(env, &*a, "size", "()I", &[])?.i()? != 1
+                && !invoke!(
+                    env,
+                    &ordered,
+                    "equals",
+                    "(Ljava/lang/Object;)Z",
+                    &[(&*a).into()]
+                )?
+                .z()?
+            {
+                env.call_static_method("htsjdk/variant/variantcontext/VariantContextUtils","calculateChromosomeCounts","(Lhtsjdk/variant/variantcontext/VariantContext;Ljava/util/Map;Z)Ljava/util/Map;",&[(&*vc).into(),(&attrs).into(),true.into()])?;
+                break;
+            }
+        }
+    }
+    if depth > 0 {
+        let value = env.new_string(depth.to_string())?;
+        invoke!(
+            env,
+            &attrs,
+            "put",
+            "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+            &[(&dp).into(), (&value).into()]
+        )?;
+    }
+    let contig = invoke!(env, &*longest, "getContig", "()Ljava/lang/String;", &[])?.l()?;
+    let builder = env.new_object(
+        "htsjdk/variant/variantcontext/VariantContextBuilder",
+        "(Ljava/lang/String;Ljava/lang/String;JJLjava/util/Collection;)V",
+        &[
+            (&source).into(),
+            (&contig).into(),
+            i64::from(start).into(),
+            i64::from(end).into(),
+            (&alleles).into(),
+        ],
+    )?;
+    let genotypes = env
+        .call_static_method(
+            "htsjdk/variant/variantcontext/GenotypesContext",
+            "create",
+            "()Lhtsjdk/variant/variantcontext/GenotypesContext;",
+            &[],
+        )?
+        .l()?;
+    env.call_method(
+            &builder, "genotypes",
+            "(Lhtsjdk/variant/variantcontext/GenotypesContext;)Lhtsjdk/variant/variantcontext/VariantContextBuilder;",
+            &[(&genotypes).into()],
+        )?;
+    let sorted = env.new_object(
+        "java/util/TreeMap",
+        "(Ljava/util/Map;)V",
+        &[(&attrs).into()],
+    )?;
+    invoke!(
+        env,
+        &builder,
+        "attributes",
+        "(Ljava/util/Map;)Lhtsjdk/variant/variantcontext/VariantContextBuilder;",
+        &[(&sorted).into()]
+    )?;
+    Ok(invoke!(
+        env,
+        &builder,
+        "make",
+        "()Lhtsjdk/variant/variantcontext/VariantContext;",
+        &[]
+    )?
+    .l()?)
+}
+
+fn resolveIncompatibleAlleles<'j>(
+    env: &mut JNIEnv<'j>,
+    reference: &JObject,
+    vc: &JObject,
+) -> crate::reference_types::HtsResult<JObject<'j>> {
+    use crate::instance_method::invoke;
+    let original = invoke!(
+        env,
+        vc,
+        "getReference",
+        "()Lhtsjdk/variant/variantcontext/Allele;",
+        &[]
+    )?
+    .l()?;
+    if invoke!(
+        env,
+        reference,
+        "equals",
+        "(Ljava/lang/Object;)Z",
+        &[(&original).into()]
+    )?
+    .z()?
+    {
+        return Ok(invoke!(env, vc, "getAlleles", "()Ljava/util/List;", &[])?.l()?);
+    }
+    let alts = invoke!(env, vc, "getAlternateAlleles", "()Ljava/util/List;", &[])?.l()?;
+    let map = createAlleleMapping(env, reference, &original, &alts)?;
+    invoke!(
+        env,
+        &map,
+        "put",
+        "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+        &[(&original).into(), reference.into()]
+    )?;
+    Ok(invoke!(env, &map, "values", "()Ljava/util/Collection;", &[])?.l()?)
+}
+
+fn mergeEventAttributes(
+    env: &mut JNIEnv,
+    vc: &JObject,
+    attrs: &JObject,
+    inconsistent: &JObject,
+    missing: &JObject,
+) -> crate::reference_types::HtsResult<()> {
+    use crate::{instance_method::invoke, reference_types::HtsResult};
+    let map = invoke!(env, vc, "getAttributes", "()Ljava/util/Map;", &[])?.l()?;
+    if invoke!(env, &map, "isEmpty", "()Z", &[])?.z()? {
+        return Ok(());
+    }
+    let entries = invoke!(env, &map, "entrySet", "()Ljava/util/Set;", &[])?.l()?;
+    let it = invoke!(env, &entries, "iterator", "()Ljava/util/Iterator;", &[])?.l()?;
+    while invoke!(env, &it, "hasNext", "()Z", &[])?.z()? {
+        env.with_local_frame(6, |env| -> HtsResult<()> {
+            let pair = invoke!(env, &it, "next", "()Ljava/lang/Object;", &[])?.l()?;
+            let key = invoke!(env, &pair, "getKey", "()Ljava/lang/Object;", &[])?.l()?;
+            let value = invoke!(env, &pair, "getValue", "()Ljava/lang/Object;", &[])?.l()?;
+            if invoke!(
+                env,
+                inconsistent,
+                "contains",
+                "(Ljava/lang/Object;)Z",
+                &[(&key).into()]
+            )?
+            .z()?
+            {
+                return Ok(());
+            }
+            let old = invoke!(
+                env,
+                attrs,
+                "get",
+                "(Ljava/lang/Object;)Ljava/lang/Object;",
+                &[(&key).into()]
+            )?
+            .l()?;
+            if old.is_null()
+                || invoke!(
+                    env,
+                    &old,
+                    "equals",
+                    "(Ljava/lang/Object;)Z",
+                    &[missing.into()]
+                )?
+                .z()?
+            {
+                invoke!(
+                    env,
+                    attrs,
+                    "put",
+                    "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                    &[(&key).into(), (&value).into()]
+                )?;
+            } else if !invoke!(
+                env,
+                &old,
+                "equals",
+                "(Ljava/lang/Object;)Z",
+                &[(&value).into()]
+            )?
+            .z()?
+            {
+                invoke!(
+                    env,
+                    inconsistent,
+                    "add",
+                    "(Ljava/lang/Object;)Z",
+                    &[(&key).into()]
+                )?;
+                invoke!(
+                    env,
+                    attrs,
+                    "remove",
+                    "(Ljava/lang/Object;)Ljava/lang/Object;",
+                    &[(&key).into()]
+                )?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// The USE_POSTERIOR_PROBABILITIES branch of makeGenotypeCall.
+pub(crate) mod posterior {
+    use crate::{
+        allele_subsetting_utils::subset::asAlleleList,
+        genotype_prior_calculator::GenotypePriorCalculator,
+        instance_method::invoke,
+        math_utils::{log10SumLog10, log10SumLog10Pair, log10sumLog10, maxElementIndex},
+        reference_types::{Failure, HtsResult},
+    };
+    use jni::{
+        objects::{JDoubleArray, JObject},
+        JNIEnv,
+    };
+
+    fn getGQLog10FromPosteriors(env: &mut JNIEnv, best: usize, values: &[f64]) -> HtsResult<f64> {
+        let sum = match values.len() {
+            0 | 1 => return Ok(1.0), // CommonInfo.NO_LOG10_PERROR
+            2 => return Ok(values[usize::from(best == 0)]),
+            3 => log10SumLog10Pair(env, values[(best + 2) % 3], values[(best + 1) % 3])?,
+            _ if best == 0 => log10SumLog10(env, &values[1..])?,
+            n if best == n - 1 => log10SumLog10(env, &values[..best])?,
+            _ => {
+                let left = log10sumLog10(env, &values[..best])?;
+                let right = log10sumLog10(env, &values[best + 1..])?;
+                log10SumLog10Pair(env, left, right)?
+            }
+        };
+        Ok(env
+            .call_static_method(
+                "java/lang/Math",
+                "min",
+                "(DD)D",
+                &[0.0_f64.into(), sum.into()],
+            )?
+            .d()?)
+    }
+
+    fn formatGP(env: &mut JNIEnv, gp: f64) -> HtsResult<String> {
+        let mut formatted = crate::allele_specific_annotation_data::decimal(env, "%.2f", gp)?;
+        if formatted.ends_with('0') {
+            formatted.pop();
+            if formatted.ends_with('0') {
+                formatted.pop();
+                formatted.pop();
+            }
+        }
+        Ok(formatted)
+    }
+
+    fn attribute(env: &mut JNIEnv, gb: &JObject, key: &str, values: &[f64]) -> HtsResult<()> {
+        // Stream.toArray() produces Object[], not String[].
+        let array =
+            env.new_object_array(values.len() as i32, "java/lang/Object", JObject::null())?;
+        for (i, &v) in values.iter().enumerate() {
+            let gp = if v == 0.0 { 0.0 } else { v * -10.0 };
+            let formatted = formatGP(env, gp)?;
+            let item = env.auto_local(env.new_string(formatted)?);
+            env.set_object_array_element(&array, i as i32, &item)?;
+        }
+        let name = env.new_string(key)?;
+        invoke!(
+            env,
+            gb,
+            "attribute",
+            "(Ljava/lang/String;Ljava/lang/Object;)Lhtsjdk/variant/variantcontext/GenotypeBuilder;",
+            &[(&name).into(), (&array).into()]
+        )?;
+        Ok(())
+    }
+
+    fn ebeAddFailure(line: i32, message: String) -> Failure {
+        use crate::java_stack_trace::Site;
+        const SUBSET: &str =
+            "org.broadinstitute.hellbender.tools.walkers.genotyper.AlleleSubsettingUtils";
+        let mut error = Failure(3, message);
+        for frame in [
+            Site::new(
+                "org.broadinstitute.hellbender.utils.MathUtils",
+                "ebeAdd",
+                "MathUtils.java",
+                line,
+            ),
+            Site::new(
+                "org.broadinstitute.hellbender.utils.variant.GATKVariantContextUtils",
+                "makeGenotypeCall",
+                "GATKVariantContextUtils.java",
+                377,
+            ),
+            Site::new(SUBSET, "subsetAlleles", "AlleleSubsettingUtils.java", 133),
+            Site::new(SUBSET, "subsetAlleles", "AlleleSubsettingUtils.java", 48),
+        ] {
+            error = frame.native(error);
+        }
+        error
+    }
+
+    pub(crate) fn makeGenotypeCall(
+        env: &mut JNIEnv,
+        ploidy: i32,
+        gb: &JObject,
+        likelihoods: &JDoubleArray,
+        alleles: &JObject,
+        gpc: &GenotypePriorCalculator,
+    ) -> HtsResult<()> {
+        let priors = gpc.getLog10Priors(env, ploidy, alleles)?;
+        // MathUtils.ebeAdd checks dimensions before adding in genotype order.
+        if likelihoods.is_null() {
+            return Err(ebeAddFailure(111, "java.lang.NullPointerException: Cannot read the array length because \"b\" is null".into()));
+        }
+        let n = env.get_array_length(likelihoods)?;
+        if priors.len() != n as usize {
+            let exception = env.new_object(
+                "org/apache/commons/math3/exception/DimensionMismatchException",
+                "(II)V",
+                &[(priors.len() as i32).into(), n.into()],
+            )?;
+            return Err(ebeAddFailure(
+                112,
+                crate::reference_types::text(env, &exception, "toString")?,
+            ));
+        }
+        let mut posterior = vec![0.0; priors.len()];
+        env.get_double_array_region(likelihoods, 0, &mut posterior)?;
+        for (p, &prior) in posterior.iter_mut().zip(&priors) {
+            *p += prior;
+        }
+        // scaleLogSpaceArrayForNumericalStability mutates its argument.
+        let max = posterior[maxElementIndex(&posterior)?];
+        for p in &mut posterior {
+            *p -= max;
+        }
+        attribute(env, gb, "GP", &posterior)?;
+        attribute(
+            env,
+            gb,
+            crate::gatk_vcf_constants::GENOTYPE_PRIOR_KEY,
+            &priors,
+        )?;
+        let best = maxElementIndex(&posterior)?;
+        // getLog10Priors already validated that the allele list is nonempty.
+        let gq = getGQLog10FromPosteriors(env, best, &posterior)?;
+        invoke!(
+            env,
+            gb,
+            "log10PError",
+            "(D)Lhtsjdk/variant/variantcontext/GenotypeBuilder;",
+            &[gq.into()]
+        )?;
+        let counts =
+            crate::genotypes_cache::get(ploidy, best as i32).map_err(|e| Failure(3, e.into()))?;
+        let calls = asAlleleList(env, &counts, alleles, ploidy)?;
+        invoke!(
+            env,
+            gb,
+            "alleles",
+            "(Ljava/util/List;)Lhtsjdk/variant/variantcontext/GenotypeBuilder;",
+            &[(&calls).into()]
+        )?;
+        Ok(())
+    }
+}
+
+pub fn containsInlineIndel(env: &mut JNIEnv, vc: &JObject) -> HtsResult<bool> {
+    use crate::instance_method::invoke;
+    env.with_local_frame(12, |env| {
+        let reference = invoke!(
+            env,
+            vc,
+            "getReference",
+            "()Lhtsjdk/variant/variantcontext/Allele;",
+            &[]
+        )?
+        .l()?;
+        let alts = invoke!(env, vc, "getAlternateAlleles", "()Ljava/util/List;", &[])?.l()?;
+        containsInlineIndelForAlleles(env, &reference, &alts)
+    })
+}
+
+pub fn containsInlineIndelForAlleles(
+    env: &mut JNIEnv,
+    reference: &JObject,
+    altAlleles: &JObject,
+) -> HtsResult<bool> {
+    use crate::instance_method::invoke;
+    let refLength = invoke!(env, reference, "length", "()I", &[])?.i()?;
+    let iter = invoke!(env, altAlleles, "iterator", "()Ljava/util/Iterator;", &[])?.l()?;
+    let iter = env.auto_local(iter);
+    let span = env
+        .get_static_field(
+            "htsjdk/variant/variantcontext/Allele",
+            "SPAN_DEL",
+            "Lhtsjdk/variant/variantcontext/Allele;",
+        )?
+        .l()?;
+    let span = env.auto_local(span);
+    while invoke!(env, &*iter, "hasNext", "()Z", &[])?.z()? {
+        let alt = invoke!(env, &*iter, "next", "()Ljava/lang/Object;", &[])?.l()?;
+        let alt = env.auto_local(alt);
+        if !invoke!(env, &*alt, "isSymbolic", "()Z", &[])?.z()?
+            && !env.is_same_object(&alt, &span)?
+            && invoke!(env, &*alt, "length", "()I", &[])?.i()? != refLength
+        {
+            return Ok(true);
+        }
     }
     Ok(false)
 }

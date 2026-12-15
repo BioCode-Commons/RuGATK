@@ -66,6 +66,10 @@ pub fn mainEntry() -> ExitCode {
         return crate::get_pileup_summaries_cli::run_os(args);
     }
     #[cfg(feature = "htsjdk-jni")]
+    if tool == "ReblockGVCF" {
+        return crate::reblock_gvcf::cli::run_os(args);
+    }
+    #[cfg(feature = "htsjdk-jni")]
     if tool == "GenotypeGVCFs" {
         return crate::genotype_gvcfs_cli::run_os(args);
     }
@@ -232,6 +236,8 @@ pub fn mainEntry() -> ExitCode {
                 "GenomicsDBImport",
                 #[cfg(feature = "htsjdk-jni")]
                 "GenotypeGVCFs",
+                #[cfg(feature = "htsjdk-jni")]
+                "ReblockGVCF",
                 #[cfg(feature = "htsjdk-jni")]
                 "GetNormalArtifactData",
                 #[cfg(feature = "htsjdk-jni")]

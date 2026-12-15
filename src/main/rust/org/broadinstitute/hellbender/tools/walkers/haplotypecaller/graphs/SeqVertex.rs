@@ -29,6 +29,13 @@ impl SeqVertex {
             identity: objects.identity(env)?,
         })
     }
+    // JGraphT graph clones retain the original vertex identities.
+    pub(crate) fn sharedKey(&self) -> Self {
+        Self {
+            base: self.base.clone(),
+            identity: self.identity.clone(),
+        }
+    }
     pub fn getId(&self) -> i32 {
         self.hashCode()
     }
@@ -56,7 +63,7 @@ impl SeqVertex {
 }
 impl PartialEq for SeqVertex {
     fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
+        self.key().as_raw() == other.key().as_raw()
     }
 }
 impl Eq for SeqVertex {}

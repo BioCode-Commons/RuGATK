@@ -2,6 +2,7 @@
 #![allow(non_snake_case)]
 use crate::{kmer::invalid, reference_types::HtsResult};
 use std::{cmp::Ordering, fmt};
+#[derive(Clone)]
 pub struct BaseEdge {
     multiplicity: i32,
     isRef: bool,

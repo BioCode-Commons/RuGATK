@@ -163,6 +163,20 @@ impl GVCFBlockCombiner {
             env.delete_local_ref(v)?;
         }
         let map=env.call_static_method(MAP,"create","()Lorg/broadinstitute/hellbender/relocated/com/google/common/collect/TreeRangeMap;",&[])?.l()?;
+        let invalid_band = |line, message: String| {
+            let mut err = invalid(message);
+            err.2 = Some(
+                crate::java_stack_trace::Site::new(
+                    "org.broadinstitute.hellbender.utils.variant.writers.GVCFBlockCombiner",
+                    "parsePartitions",
+                    "GVCFBlockCombiner.java",
+                    line,
+                )
+                .native(Failure(err.0, err.1.clone()))
+                .1,
+            );
+            err
+        };
         let mut last = 0;
         let it = invoke!(env, partitions, "iterator", "()Ljava/util/Iterator;", &[])?.l()?;
         while invoke!(env, &it, "hasNext", "()Z", &[])?.z()? {
@@ -170,22 +184,26 @@ impl GVCFBlockCombiner {
             let n = env.auto_local(n);
             let v = invoke!(env, &*n, "intValue", "()I", &[])?.i()?;
             if v < 0 {
-                return Err(invalid(
-                    "The list of GQ partitions contains a non-positive integer.",
+                return Err(invalid_band(
+                    70,
+                    "The list of GQ partitions contains a non-positive integer.".into(),
                 ));
             }
             if v > MAX_GENOTYPE_QUAL + 1 {
-                return Err(invalid(format_numbers(env,"The value %d in the list of GQ partitions is greater than VCFConstants.MAX_GENOTYPE_QUAL + 1 = %d.",&[v,MAX_GENOTYPE_QUAL+1])?));
+                return Err(invalid_band(72,format_numbers(env,"The value %d in the list of GQ partitions is greater than VCFConstants.MAX_GENOTYPE_QUAL + 1 = %d.",&[v,MAX_GENOTYPE_QUAL+1])?));
             }
             if v < last {
-                return Err(invalid(format_numbers(env,"The list of GQ partitions is out of order. Previous value is %d but the next is %d.",&[last,v])?));
+                return Err(invalid_band(74,format_numbers(env,"The list of GQ partitions is out of order. Previous value is %d but the next is %d.",&[last,v])?));
             }
             if v == last {
-                return Err(invalid(format_numbers(
-                    env,
-                    "The value %d appears more than once in the list of GQ partitions.",
-                    &[v],
-                )?));
+                return Err(invalid_band(
+                    76,
+                    format_numbers(
+                        env,
+                        "The value %d appears more than once in the list of GQ partitions.",
+                        &[v],
+                    )?,
+                ));
             }
             put(env, &map, last, v)?;
             last = v;

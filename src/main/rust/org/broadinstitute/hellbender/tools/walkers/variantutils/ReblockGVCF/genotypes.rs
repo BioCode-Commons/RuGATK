@@ -364,6 +364,14 @@ impl ReblockGVCF<'_> {
         e: &mut JNIEnv<'j>,
         v: &JObject,
     ) -> HtsResult<JObject<'j>> {
+        if self.options.dropLowQuals
+            && (!self.isMonomorphicCallWithAlts(e, v)? || {
+                let g = genotype(e, v)?;
+                !invoke!(e, &g, "isCalled", "()Z", &[])?.z()?
+            })
+        {
+            return Ok(JObject::null());
+        }
         let m = map(e)?;
         let gb = self.changeCallToHomRefVersusNonRef(e, v, &m)?;
         let b = vcBuilder(e, v)?;
@@ -405,5 +413,39 @@ impl ReblockGVCF<'_> {
         )?;
         setAttrs(e, &b, &m)?;
         Ok(b)
+    }
+}
+
+impl ReblockGVCF<'_> {
+    pub(super) fn isMonomorphicCallWithAlts(&self, e: &mut JNIEnv, v: &JObject) -> HtsResult<bool> {
+        let g = genotype(e, v)?;
+        if !self.hasGenotypeValuesArray(e, &g)? {
+            return Ok(false);
+        }
+        let homRef = invoke!(e, &g, "isHomRef", "()Z", &[])?.z()?
+            || self.isNoCalledHomRef(e, &g)?
+            || (invoke!(e, &g, "hasPL", "()Z", &[])?.z()? && {
+                let pls = readPL(e, &g)?.unwrap_or_default();
+                pls.iter()
+                    .enumerate()
+                    .min_by_key(|(_, x)| **x)
+                    .is_some_and(|(i, _)| i == 0)
+            });
+        if !homRef {
+            return Ok(false);
+        }
+        let alt = invoke!(e, v, "getAlternateAlleles", "()Ljava/util/List;", &[])?.l()?;
+        Ok(crate::gatk_variant_context_utils::genotypeHasConcreteAlt(
+            e, &alt,
+        )?)
+    }
+    fn isNoCalledHomRef(&self, e: &mut JNIEnv, g: &JObject) -> HtsResult<bool> {
+        if !invoke!(e, g, "isNoCall", "()Z", &[])?.z()? || !self.hasGenotypeValuesArray(e, g)? {
+            return Ok(false);
+        }
+        let pls = self
+            .getGenotypePosteriorsOtherwiseLikelihoods(e, g)?
+            .unwrap_or_default();
+        Ok(element(&pls, 0)? == 0)
     }
 }

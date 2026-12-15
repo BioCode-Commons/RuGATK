@@ -45,9 +45,12 @@ pub(crate) enum ReaderOrigin<'a> {
     Driving,
     Secondary,
     LocusFeature,
+    MultiFeature,
     // FeatureInput caches the discovered codec class, never a codec instance.
     LocusDriving(&'a std::cell::OnceCell<GlobalRef>),
     LocusQuery(Option<&'a GlobalRef>),
+    MultiQuery(&'a std::cell::OnceCell<GlobalRef>),
+    MultiDriving(Option<&'a GlobalRef>, &'a str),
 }
 
 fn featureSourceCallers(site: ReaderSite, origin: ReaderOrigin) -> Vec<crate::java_stack_trace::Site> {
@@ -60,6 +63,11 @@ fn featureSourceCallers(site: ReaderSite, origin: ReaderOrigin) -> Vec<crate::ja
         ReaderSite::GenomicsDB(line) => vec![frame("getGenomicsDBFeatureReader", line), frame("getFeatureReader", 365)],
     };
     sites.extend([frame("<init>", 319), frame("<init>", 291)]);
+    if matches!(origin, ReaderOrigin::MultiQuery(_)) {
+        sites.push(Site::new("org.broadinstitute.hellbender.engine.FeatureManager","addToFeatureSources","FeatureManager.java",225));
+        sites.extend(crate::multi_variant_walker::drivingCallers(86));
+        return sites;
+    }
     let locus = matches!(origin, ReaderOrigin::LocusDriving(_) | ReaderOrigin::LocusQuery(_));
     const LOCUS: &str = "org.broadinstitute.hellbender.engine.VariantLocusWalker";
     if locus {
@@ -100,6 +108,8 @@ fn featureSourceCallers(site: ReaderSite, origin: ReaderOrigin) -> Vec<crate::ja
     let mut callers = crate::gatk_tool::variantWalkerCallers(true);
     if locus {
         callers[0] = Site::new(LOCUS, "onStartup", "VariantLocusWalker.java", 63);
+    } else if matches!(origin, ReaderOrigin::MultiFeature) {
+        callers[0] = crate::multi_variant_walker::STARTUP;
     }
     sites.extend(callers);
     sites
@@ -112,7 +122,7 @@ pub(crate) fn openVariantFeatureReader<'a>(
     absolute: &JObject,
     origin: ReaderOrigin,
 ) -> HtsResult<JObject<'a>> {
-    let codec = if let ReaderOrigin::LocusQuery(Some(cached)) = origin {
+    let codec = if let ReaderOrigin::LocusQuery(Some(cached)) | ReaderOrigin::MultiDriving(Some(cached), _) = origin {
         let class: &jni::objects::JClass = cached.as_obj().into();
         let codec = env.new_object(class, "()V", &[])?;
         let uri = env.call_method(absolute, "toUri", "()Ljava/net/URI;", &[])?.l()?;
@@ -125,18 +135,24 @@ pub(crate) fn openVariantFeatureReader<'a>(
         codec
     } else {
         let codec = crate::feature_manager::getVariantCodec(env, path).map_err(|error| {
-            if matches!(origin, ReaderOrigin::Driving | ReaderOrigin::LocusDriving(_)) && error.0 == 3 {
+            if matches!(origin, ReaderOrigin::Driving | ReaderOrigin::LocusDriving(_) | ReaderOrigin::MultiQuery(_)) && error.0 == 3 {
                 error.at_runtime(&featureSourceCallers(ReaderSite::Codec(397), origin))
             } else {
                 error
             }
         })?;
-        if let ReaderOrigin::LocusDriving(cache) = origin {
+        if let ReaderOrigin::LocusDriving(cache) | ReaderOrigin::MultiQuery(cache) = origin {
             let class = env.get_object_class(&codec)?;
             let _ = cache.set(env.new_global_ref(class)?);
         }
         codec
     };
+    if let ReaderOrigin::MultiDriving(_, name) = origin {
+        if env.is_instance_of(&codec, "htsjdk/tribble/NameAwareCodec")? {
+            let name = env.new_string(name)?;
+            env.call_method(&codec, "setName", "(Ljava/lang/String;)V", &[(&name).into()])?;
+        }
+    }
     let location = env.new_string(raw)?;
     Ok(env.call_static_method("htsjdk/tribble/AbstractFeatureReader","getFeatureReader",
         "(Ljava/lang/String;Lhtsjdk/tribble/FeatureCodec;Z)Lhtsjdk/tribble/AbstractFeatureReader;",
@@ -287,7 +303,7 @@ pub(crate) fn getFeatureReader<'j>(
         let absolute = env
             .call_method(&path, "toAbsolutePath", "()Ljava/nio/file/Path;", &[])?
             .l()?;
-        if !matches!(origin, ReaderOrigin::LocusQuery(Some(_))) && !exists(env, &path)? {
+        if !matches!(origin, ReaderOrigin::LocusQuery(Some(_)) | ReaderOrigin::MultiDriving(Some(_), _)) && !exists(env, &path)? {
             let uri = env
                 .call_method(&absolute, "toUri", "()Ljava/net/URI;", &[])?
                 .l()?;

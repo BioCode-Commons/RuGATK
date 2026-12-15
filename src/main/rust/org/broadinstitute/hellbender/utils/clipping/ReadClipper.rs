@@ -32,11 +32,16 @@ fn clipEnds(
     Ok(())
 }
 pub(crate) fn hardClipSoftClippedBases(read: &mut LocusRead) -> HtsResult<()> {
+    let (left, right) = softClipBounds(&read.cigar, read.bases.len() as i32);
+    clipEnds(read, left, right, applyHardClipBases)
+}
+
+fn softClipBounds(cigar: &[crate::cigar_utils::CigarElement], length: i32) -> (i32, i32) {
     let mut left = 0;
-    let mut right = read.bases.len() as i32;
+    let mut right = length;
     let mut pos = 0;
     let mut aligned = false;
-    for el in &read.cigar {
+    for el in cigar {
         match el.operator {
             b'S' if aligned => right = pos,
             b'S' => left = pos + el.length,
@@ -47,7 +52,7 @@ pub(crate) fn hardClipSoftClippedBases(read: &mut LocusRead) -> HtsResult<()> {
             pos += el.length;
         }
     }
-    clipEnds(read, left, right, applyHardClipBases)
+    (left, right)
 }
 pub(crate) fn hardClipLowQualEnds(read: &mut LocusRead, lowQual: i8) -> HtsResult<()> {
     clipLowQualEnds(read, lowQual, applyHardClipBases)
@@ -121,4 +126,42 @@ pub(crate) fn hardClipToRegion(read: &mut LocusRead, left: i32, right: i32) -> H
         clipByReferenceCoordinates(read, left - 1, true)?;
     }
     Ok(())
+}
+
+/// PairHMM uses a private clipped copy, retaining the original evidence
+/// record as the owner of the HMMQuals transient attribute.
+pub(crate) fn hardClipPairHMMRead<'j>(
+    adapter: &crate::pairhmm_input_score_imputator::PairHMMReadAdapter,
+    env: &mut jni::JNIEnv<'j>,
+    record: jni::objects::JObject<'j>,
+) -> HtsResult<jni::objects::JObject<'j>> {
+    use crate::clipping_op::applyPairHMMHardClip;
+    let mut read = adapter.read(env, record)?.0;
+    let length = read.getLength()? as i32;
+    if length == 0 {
+        return Ok(read.obj);
+    }
+    let mut cigar = read.getCigarElementsWith(|name, length| {
+        let operator = if name == "EQ" {
+            b'='
+        } else {
+            name.as_bytes()[0]
+        };
+        crate::cigar_utils::CigarElement {
+            length,
+            operator,
+            consumes_read_bases: matches!(operator, b'M' | b'I' | b'S' | b'=' | b'X'),
+            consumes_reference_bases: matches!(operator, b'M' | b'D' | b'N' | b'=' | b'X'),
+        }
+    })?;
+    let (left, right) = softClipBounds(&cigar, length);
+    // Right first, so the left coordinates still refer to the original bases.
+    if right < length {
+        let copy = applyPairHMMHardClip(adapter, &mut read, &mut cigar, right, length)?;
+        read = adapter.read(env, copy)?.0;
+    }
+    if left > 0 && right > 0 {
+        return applyPairHMMHardClip(adapter, &mut read, &mut cigar, 0, left.min(right));
+    }
+    Ok(read.obj)
 }

@@ -56,6 +56,12 @@ fn main() -> ExitCode {
                 Ok(gatk_rs::get_normal_artifact_data_cli::run_worker_os(env, args))
             })
         }
+        "ReblockGVCF" => {
+            let lock = reference_jvm::pinned_jvm::REBLOCK_GVCF_COMMAND;
+            reference_jvm::with_tool_dependencies(lock, false, |env| {
+                Ok(gatk_rs::reblock_gvcf::cli::run_worker_os(env, args))
+            })
+        }
         "GenotypeGVCFs" => {
             let lock = reference_jvm::pinned_jvm::GENOTYPE_GVCFS_COMMAND;
             reference_jvm::with_tool_dependencies(lock, false, |env| {

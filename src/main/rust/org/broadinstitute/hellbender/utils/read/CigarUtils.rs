@@ -166,3 +166,79 @@ mod clipping {
 }
 #[cfg(feature = "htsjdk-jni")]
 pub(crate) use clipping::{alignmentStartShift, clipCigar, revertSoftClips};
+
+#[cfg(feature = "htsjdk-jni")]
+pub(crate) fn operation(operator: u8, length: i32) -> CigarElement {
+    CigarElement {
+        operator,
+        length,
+        consumes_reference_bases: matches!(operator, b'M' | b'D' | b'N' | b'=' | b'X'),
+        consumes_read_bases: matches!(operator, b'M' | b'I' | b'S' | b'=' | b'X'),
+    }
+}
+
+#[cfg(feature = "htsjdk-jni")]
+fn isSWFailure(alignment: &crate::smith_waterman::Alignment) -> bool {
+    alignment.alignment_offset > 0
+        || alignment
+            .cigar
+            .iter()
+            .any(|e| e.operator == crate::smith_waterman::Operator::SoftClip)
+}
+
+/// Align an assembly path to the reference. Terminal deletion counts survive
+/// both removal of the N padding and left alignment of the remaining indels.
+#[cfg(feature = "htsjdk-jni")]
+pub fn calculateCigar(
+    refSeq: &[u8],
+    altSeq: &[u8],
+    parameters: crate::smith_waterman::Parameters,
+    strategy: crate::smith_waterman::OverhangStrategy,
+) -> crate::reference_types::HtsResult<Option<Vec<CigarElement>>> {
+    use crate::{
+        alignment_utils::{leftAlignIndels, trimCigarByBases},
+        kmer::invalid,
+        smith_waterman::{align, Operator},
+    };
+    if altSeq.is_empty() {
+        return Ok(Some(vec![operation(b'D', refSeq.len() as i32)]));
+    }
+    if refSeq == altSeq {
+        return Ok(Some(vec![operation(b'M', refSeq.len() as i32)]));
+    }
+    const SW_PAD: &[u8] = b"NNNNNNNNNN";
+    let pad = |s: &[u8]| [SW_PAD, s, SW_PAD].concat();
+    let sw = align(&pad(refSeq), &pad(altSeq), parameters, strategy).map_err(invalid)?;
+    if isSWFailure(&sw) {
+        return Ok(None);
+    }
+    let raw: Vec<_> = sw
+        .cigar
+        .iter()
+        .map(|el| {
+            operation(
+                match el.operator {
+                    Operator::Match => b'M',
+                    Operator::Insertion => b'I',
+                    Operator::Deletion => b'D',
+                    Operator::SoftClip => b'S',
+                },
+                el.length as i32,
+            )
+        })
+        .collect();
+    let start = SW_PAD.len() as i32;
+    let mut trimmed = trimCigarByBases(&raw, start, start + altSeq.len() as i32 - 1)?;
+    if trimmed.trailing > 0 {
+        trimmed.cigar.push(operation(b'D', trimmed.trailing));
+    }
+    let mut aligned = leftAlignIndels(&trimmed.cigar, refSeq, altSeq, trimmed.leading)?;
+    let leading = trimmed.leading + aligned.leading;
+    if leading > 0 {
+        aligned.cigar.insert(0, operation(b'D', leading))
+    }
+    if aligned.trailing > 0 {
+        aligned.cigar.push(operation(b'D', aligned.trailing))
+    }
+    Ok(Some(aligned.cigar))
+}

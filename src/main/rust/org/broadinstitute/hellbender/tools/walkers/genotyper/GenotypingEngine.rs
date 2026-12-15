@@ -197,6 +197,13 @@ use std::{cmp::Ordering, collections::BinaryHeap};
 pub trait GenotypingPolicy {
     fn forceKeepAllele(&self, allele: &JObject) -> bool;
     fn callSourceString(&self) -> &'static str;
+    fn annotateAllSitesWithPLs(&self) -> bool {
+        false
+    }
+    /// Policies that need HTSJDK allele comparisons can use the current JNI frame.
+    fn forceKeepAlleleWithEnv(&self, _env: &mut JNIEnv, allele: &JObject) -> HtsResult<bool> {
+        Ok(self.forceKeepAllele(allele))
+    }
 }
 
 pub struct OutputAlleleSubset<'j> {
@@ -407,7 +414,7 @@ impl<P: GenotypingPolicy> GenotypingEngine<P> {
             let isSpuriousSpanningDeletion = spanning.isSpanningDeletion(env, allele)?
                 && !self.isVcCoveredByDeletion(env, vc)?;
             let toOutput = (isPlausible
-                || self.policy.forceKeepAllele(allele)
+                || self.policy.forceKeepAlleleWithEnv(env, allele)?
                 || isNonRefWhichIsLoneAltAllele
                 || invoke!(
                     env,
@@ -463,6 +470,10 @@ pub struct GenotypingArguments {
 /// Separate likelihood calculation and diagnostics
 /// from the decision to emit a site. The caller owns their traversal state.
 pub trait GenotypingOperations<'j> {
+    fn genotypeAssignmentMethod(&self) -> crate::genotype_assignment_method::GenotypeAssignmentMethod {
+        use crate::genotype_assignment_method::GenotypeAssignmentMethod::*;
+        if self.usePLsToAssign() { USE_PLS_TO_ASSIGN } else { PREFER_PLS }
+    }
     fn usePLsToAssign(&self) -> bool {
         false
     }
@@ -606,7 +617,7 @@ fn hasPosteriors(env: &mut JNIEnv, gc: &JObject) -> HtsResult<bool> {
         .z()?)
     })
 }
-fn setGenotypes(env: &mut JNIEnv, builder: &JObject, gs: &JObject) -> HtsResult<()> {
+pub(crate) fn setGenotypes(env: &mut JNIEnv, builder: &JObject, gs: &JObject) -> HtsResult<()> {
     invoke!(env,builder,"genotypes","(Lhtsjdk/variant/variantcontext/GenotypesContext;)Lhtsjdk/variant/variantcontext/VariantContextBuilder;",&[gs.into()])?;
     Ok(())
 }
@@ -630,21 +641,38 @@ fn log10PError(env: &mut JNIEnv, builder: &JObject, value: f64) -> HtsResult<()>
     )?;
     Ok(())
 }
+use crate::{genotype_prior_calculator::GenotypePriorCalculator, haplotype_event::Event};
+
 fn subset<'j>(
     env: &mut JNIEnv<'j>,
     vc: &JObject,
     defaultPloidy: i32,
     keep: &JObject,
     method: crate::allele_subsetting_utils::subset::GenotypeAssignmentMethod,
+    gpc: Option<&GenotypePriorCalculator>,
 ) -> HtsResult<JObject<'j>> {
+    use crate::allele_subsetting_utils::subset::GenotypeAssignmentMethod;
     if invoke!(env, keep, "size", "()I", &[])?.i()? == 1 {
         crate::gatk_variant_context_utils::subsetToRefOnly(env, vc, defaultPloidy)
+    } else if matches!(method, GenotypeAssignmentMethod::UsePosteriorProbabilities) {
+        let original = genotypes(env, vc)?;
+        let original = env.auto_local(original);
+        let alleles = invoke!(env, vc, "getAlleles", "()Ljava/util/List;", &[])?.l()?;
+        let alleles = env.auto_local(alleles);
+        crate::allele_subsetting_utils::subsetAllelesWithPriors(
+            env,
+            &original,
+            defaultPloidy,
+            &alleles,
+            keep,
+            gpc,
+        )
     } else {
         crate::allele_subsetting_utils::subsetAllelesWithMethod(env, vc, defaultPloidy, keep, method)
     }
 }
 
-impl GenotypingEngine<crate::minimal_genotyping_engine::MinimalGenotypingEngine> {
+impl<P: GenotypingPolicy> GenotypingEngine<P> {
     pub fn cannotBeGenotyped<'j>(
         &self,
         env: &mut JNIEnv<'j>,
@@ -689,6 +717,22 @@ impl GenotypingEngine<crate::minimal_genotyping_engine::MinimalGenotypingEngine>
         spanning: &SpanningDeletionAlleles,
         ops: &mut impl GenotypingOperations<'j>,
     ) -> HtsResult<JObject<'j>> {
+        self.calculateGenotypesWithPriors(env, vc, args, spanning, ops, None, &[])
+    }
+
+    /// The full GATK overload. A reduced context is only used to estimate
+    /// allele frequencies. Given alleles always match the original context.
+    #[allow(clippy::too_many_arguments)]
+    pub fn calculateGenotypesWithPriors<'j>(
+        &mut self,
+        env: &mut JNIEnv<'j>,
+        vc: &JObject,
+        args: &GenotypingArguments,
+        spanning: &SpanningDeletionAlleles,
+        ops: &mut impl GenotypingOperations<'j>,
+        gpc: Option<&GenotypePriorCalculator>,
+        givenAlleles: &[Event],
+    ) -> HtsResult<JObject<'j>> {
         if self.cannotBeGenotyped(env, vc, ops)?
             || invoke!(env, vc, "getNSamples", "()I", &[])?.i()? == 0
         {
@@ -709,6 +753,7 @@ impl GenotypingEngine<crate::minimal_genotyping_engine::MinimalGenotypingEngine>
             let gs = subset(
                 env, vc, defaultPloidy, &keep,
                 crate::allele_subsetting_utils::subset::GenotypeAssignmentMethod::BestMatchToOriginal,
+                gpc,
             )?;
             let b = env.new_object(
                 VCB,
@@ -751,19 +796,14 @@ impl GenotypingEngine<crate::minimal_genotyping_engine::MinimalGenotypingEngine>
             ops.warn(env,&format!("Length of PL arrays for this VC(position:{start}, alleles:{n}, ploidy:{maxPloidy}) is likely to reach {maxPLLength}, so processing may take a long time."),true)?;
         }
         let AFresult = ops.calculate(env, reducedVC, defaultPloidy)?;
-        // AssemblyBasedCallerUtils.allelesConsistentWithGivenAlleles returns
-        // Collections.emptySet() for the empty event list supplied by GenotypeGVCFs.
-        let forcedAlleles = env
-            .call_static_method(
-                "java/util/Collections",
-                "emptySet",
-                "()Ljava/util/Set;",
-                &[],
-            )?
-            .l()?;
+        let forcedAlleles = crate::assembly_based_caller_utils::allelesConsistentWithGivenAlleles(
+            env,
+            givenAlleles,
+            vc,
+        )?;
         let output =
             self.calculateOutputAlleleSubset(env, &AFresult, vc, &forcedAlleles, spanning)?;
-        let variant = !output.siteIsMonomorphic || self.policy.annotateAllSitesWithPLs;
+        let variant = !output.siteIsMonomorphic || self.policy.annotateAllSitesWithPLs();
         let log10Confidence = if variant {
             AFresult.log10ProbOnlyRefAlleleExists()
         } else {
@@ -773,6 +813,7 @@ impl GenotypingEngine<crate::minimal_genotyping_engine::MinimalGenotypingEngine>
         if !self.passesEmitThreshold(phredScaledConfidence, output.siteIsMonomorphic)
             && !self.emitAllActiveSites()
             && noAllelesOrFirstAlleleIsNotNonRef(env, &output.alleles)?
+            && (givenAlleles.is_empty() || invoke!(env, &forcedAlleles, "isEmpty", "()Z", &[])?.z()?)
         {
             return Ok(JObject::null());
         }
@@ -844,12 +885,27 @@ impl GenotypingEngine<crate::minimal_genotyping_engine::MinimalGenotypingEngine>
             )?;
         }
         use crate::allele_subsetting_utils::subset::GenotypeAssignmentMethod;
-        let method = if ops.usePLsToAssign() {
-            GenotypeAssignmentMethod::UsePLsToAssign
-        } else {
-            GenotypeAssignmentMethod::PreferPLs
+        use crate::genotype_assignment_method::GenotypeAssignmentMethod as Method;
+        let method = match ops.genotypeAssignmentMethod() {
+            Method::USE_PLS_TO_ASSIGN => GenotypeAssignmentMethod::UsePLsToAssign,
+            Method::PREFER_PLS => GenotypeAssignmentMethod::PreferPLs,
+            Method::BEST_MATCH_TO_ORIGINAL => GenotypeAssignmentMethod::BestMatchToOriginal,
+            Method::SET_TO_NO_CALL_NO_ANNOTATIONS => GenotypeAssignmentMethod::SetToNoCallNoAnnotations,
+            Method::SET_TO_NO_CALL => GenotypeAssignmentMethod::SetToNoCall,
+            // Neither case changes the genotype after the common no-data rule.
+            Method::DO_NOT_ASSIGN_GENOTYPES | Method::USE_POSTERIORS_ANNOTATION => GenotypeAssignmentMethod::KeepAssignment,
+            Method::USE_POSTERIOR_PROBABILITIES => GenotypeAssignmentMethod::UsePosteriorProbabilities,
         };
-        let gs = subset(env, vc, defaultPloidy, &outputAlleles, method)?;
+        let gs = subset(env, vc, defaultPloidy, &outputAlleles, method, gpc).map_err(|mut error|{
+            if matches!(ops.genotypeAssignmentMethod(),Method::USE_POSTERIOR_PROBABILITIES){
+                let frames = if gpc.is_none() && givenAlleles.is_empty() { &[191, 247][..] } else { &[191][..] };
+                for &line in frames {
+                    error=crate::java_stack_trace::Site::new("org.broadinstitute.hellbender.tools.walkers.genotyper.GenotypingEngine",
+                        "calculateGenotypes","GenotypingEngine.java",line).native(error);
+                }
+            }
+            error
+        })?;
         if args.usePosteriorProbabilitiesToCalculateQual && hasPosteriors(env, &gs)? {
             let noVariant = phredNoVariantPosteriorProbability(env, &outputAlleles, &gs)? * -0.1;
             let qualUpdate = if variant {

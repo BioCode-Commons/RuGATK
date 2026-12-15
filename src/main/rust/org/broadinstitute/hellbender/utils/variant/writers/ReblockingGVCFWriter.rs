@@ -2,16 +2,18 @@
 #![allow(non_snake_case)]
 use crate::{
     cached_reference::CachingIndexedFastaSequenceFile,
-    gvcf_writer::{CombiningWriter, GVCFWriter},
+    gvcf_writer::CombiningWriter,
     instance_method::invoke,
     reblocking_gvcf_block_combiner::ReblockingGVCFBlockCombiner,
     reblocking_options::ReblockingOptions,
     reference_types::{text, Failure, HtsResult},
+    sharding_vcf_writer::VariantContextWriter,
     simple_interval::SimpleInterval,
 };
 use jni::{objects::JObject, JNIEnv};
 
-pub type ReblockingGVCFWriter<'r> = CombiningWriter<ReblockingGVCFBlockCombiner<'r>>;
+pub type ReblockingGVCFWriter<'r> =
+    CombiningWriter<ReblockingGVCFBlockCombiner<'r>, Box<dyn VariantContextWriter>>;
 impl<'r> ReblockingGVCFWriter<'r> {
     pub fn new(
         env: &mut JNIEnv,
@@ -21,9 +23,29 @@ impl<'r> ReblockingGVCFWriter<'r> {
         referenceReader: &'r mut CachingIndexedFastaSequenceFile,
         reblockingOptions: ReblockingOptions,
     ) -> HtsResult<Self> {
-        let base = GVCFWriter::new(env, underlyingWriter, gqPartitions, floorBlocks)?;
+        crate::utils::nonNull(underlyingWriter)?;
+        let writer = Box::new(env.new_global_ref(underlyingWriter)?);
+        Self::withWriter(
+            env,
+            writer,
+            gqPartitions,
+            floorBlocks,
+            referenceReader,
+            reblockingOptions,
+        )
+    }
+    pub(crate) fn withWriter(
+        env: &mut JNIEnv,
+        underlyingWriter: Box<dyn VariantContextWriter>,
+        gqPartitions: &JObject,
+        floorBlocks: bool,
+        referenceReader: &'r mut CachingIndexedFastaSequenceFile,
+        reblockingOptions: ReblockingOptions,
+    ) -> HtsResult<Self> {
+        let _base =
+            crate::gvcf_block_combiner::GVCFBlockCombiner::new(env, gqPartitions, floorBlocks)?;
         Ok(Self {
-            underlyingWriter: base.underlyingWriter,
+            underlyingWriter,
             gvcfBlockCombiner: ReblockingGVCFBlockCombiner::new(
                 env,
                 gqPartitions,

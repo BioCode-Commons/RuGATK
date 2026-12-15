@@ -89,6 +89,16 @@ pub(crate) fn for_each_genotype_iterator<'a>(
     iter: &JObject,
     mut visit: impl FnMut(&mut JNIEnv<'a>, &JObject<'a>) -> Result<bool>,
 ) -> Result<bool> {
+    for_each_local_genotype(env, iter, |env, genotype| visit(env, &genotype))
+}
+
+/// A caller can keep the original local reference for another operation
+/// in the same frame, without duplicating or globalizing the reference.
+pub(crate) fn for_each_local_genotype<'a>(
+    env: &mut JNIEnv<'a>,
+    iter: &JObject,
+    mut visit: impl FnMut(&mut JNIEnv<'a>, jni::objects::AutoLocal<'a, JObject<'a>>) -> Result<bool>,
+) -> Result<bool> {
     use jni::signature::{Primitive, ReturnType};
     let class = env.get_object_class(iter)?;
     let has_next = env.get_method_id(&class, "hasNext", "()Z")?;
@@ -112,7 +122,7 @@ pub(crate) fn for_each_genotype_iterator<'a>(
                 .l()?
         };
         let genotype = env.auto_local(value);
-        if !visit(env, &genotype)? {
+        if !visit(env, genotype)? {
             return Ok(false);
         }
     }

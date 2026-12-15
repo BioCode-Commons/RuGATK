@@ -524,3 +524,448 @@ mod activity_traversal {
         }
     }
 }
+
+/// Assembly stage of callRegion with no supplied alleles. The no-variation
+/// caller handles inactive and empty regions without preparing assembly reads.
+#[cfg(feature = "jdk-math")]
+pub fn assembleActiveRegion(
+    env: &mut jni::JNIEnv,
+    region: crate::assembly_region::AssemblyRegion,
+    args: &crate::assembly_based_caller_utils::AssemblyReadArguments,
+    softClipLowQualityEnds: bool,
+    reference: &mut dyn crate::reference_data_source::ReferenceDataSource,
+    assemblyEngine: &crate::read_threading_assembler::ReadThreadingAssembler,
+    haplotypeToReferenceSWParameters: crate::smith_waterman::Parameters,
+) -> crate::reference_types::HtsResult<Option<crate::assembly_result_set::AssemblyResultSet>> {
+    if !region.isActive() || region.size() == 0 {
+        return Ok(None);
+    }
+    crate::assembly_based_caller_utils::assembleReads(
+        env,
+        region,
+        args,
+        softClipLowQualityEnds,
+        reference,
+        assemblyEngine,
+        haplotypeToReferenceSWParameters,
+    )
+    .map(Some)
+}
+
+#[cfg(feature = "jdk-math")]
+pub use region_call::{callRegion, CallRegionStage, OrdinaryCallRegion, TrimmedAssembly};
+
+#[cfg(feature = "jdk-math")]
+mod region_call {
+    use super::{HtsResult, JNIEnv};
+    use crate::{
+        assembly_based_caller_utils::{assembleReads, AssemblyReadArguments},
+        assembly_region::AssemblyRegion,
+        assembly_region_trimmer::{self, AssemblyRegionTrimmer},
+        assembly_result_set::AssemblyResultSet,
+        read_threading_assembler::ReadThreadingAssembler,
+        reference_context::ReferenceContext,
+        reference_data_source::ReferenceDataSource,
+        reference_types::Failure,
+        smith_waterman::Parameters,
+    };
+    use std::rc::Rc;
+
+    /// Arguments of the ordinary sequence-graph branch only. Callers with
+    /// feature inputs (given alleles or priors), sample or ploidy overrides,
+    /// pileup detection, linked graphs, read error correction, flow collapse,
+    /// or assembly debug output must use their respective entry points.
+    /// The caller has already selected the default genotyping engine.
+    pub struct OrdinaryCallRegion<'a> {
+        pub justDetermineActiveRegions: bool,
+        pub disableOptimizations: bool,
+        pub maxMnpDistance: i32,
+        pub reads: &'a AssemblyReadArguments,
+        pub softClipLowQualityEnds: bool,
+        pub assemblyEngine: &'a ReadThreadingAssembler,
+        pub haplotypeToReferenceSWParameters: Parameters,
+        pub trimmer: &'a AssemblyRegionTrimmer<'a>,
+    }
+
+    pub struct TrimmedAssembly {
+        pub untrimmedAssemblyResult: AssemblyResultSet,
+        pub trimmingResult: assembly_region_trimmer::Result,
+        pub assemblyResult: AssemblyResultSet,
+    }
+
+    /// Continuations of callRegion. Neither the reference model nor genotyping
+    /// has run at this boundary. In particular, an early return after trimming
+    /// supplies an already finalized region to referenceModelForNoVariation.
+    #[must_use]
+    pub enum CallRegionStage {
+        ActivityOnly,
+        ReferenceModel {
+            region: Rc<AssemblyRegion>,
+            needsToBeFinalized: bool,
+        },
+        Trimmed(Box<TrimmedAssembly>),
+    }
+
+    /// HaplotypeCallerEngine.callRegion through AssemblyResultSet.trimTo.
+    /// No VariantContext list or completed calls are produced here.
+    pub fn callRegion(
+        env: &mut JNIEnv,
+        region: AssemblyRegion,
+        hcArgs: &OrdinaryCallRegion<'_>,
+        reference: &mut dyn ReferenceDataSource,
+    ) -> HtsResult<CallRegionStage> {
+        if hcArgs.justDetermineActiveRegions {
+            return Ok(CallRegionStage::ActivityOnly);
+        }
+        // No supplied alleles in this mode, so an empty active region also exits.
+        if !region.isActive() || region.size() == 0 {
+            return Ok(CallRegionStage::ReferenceModel {
+                region: Rc::new(region),
+                needsToBeFinalized: true,
+            });
+        }
+        let mut untrimmedAssemblyResult = assembleReads(
+            env,
+            region,
+            hcArgs.reads,
+            hcArgs.softClipLowQualityEnds,
+            reference,
+            hcArgs.assemblyEngine,
+            hcArgs.haplotypeToReferenceSWParameters,
+        )?;
+        // With pileup detection disabled and no given alleles, the event set
+        // already has the same comparator, order and membership as the trimmer input.
+        let allVariationEvents =
+            untrimmedAssemblyResult.getVariationEvents(env, hcArgs.maxMnpDistance)?;
+        let region = untrimmedAssemblyResult
+            .sharedRegionForGenotyping()
+            .ok_or_else(|| {
+                Failure(
+                    3,
+                    "java.lang.IllegalStateException: missing assembly region".into(),
+                )
+            })?;
+        let mut context =
+            ReferenceContext::new(Some(reference), Some(region.getPaddedSpan().clone()));
+        let trimmingResult =
+            hcArgs
+                .trimmer
+                .trim(env, region.clone(), &allVariationEvents, &mut context)?;
+        if !trimmingResult.isVariationPresent() && !hcArgs.disableOptimizations {
+            return Ok(CallRegionStage::ReferenceModel {
+                region,
+                needsToBeFinalized: false,
+            });
+        }
+        let variant = trimmingResult.getVariantRegion(env)?;
+        let assemblyResult = untrimmedAssemblyResult.trimTo(env, Rc::new(variant))?;
+        Ok(CallRegionStage::Trimmed(Box::new(TrimmedAssembly {
+            untrimmedAssemblyResult,
+            trimmingResult,
+            assemblyResult,
+        })))
+    }
+}
+
+#[cfg(feature = "jdk-math")]
+pub use genotyping_reads::{
+    callRegionToLikelihoods, initializeSamples, GenotypingReadArguments, LikelihoodInputs,
+    PreLikelihoodStage, DEFAULT_READ_QUALITY_FILTER_THRESHOLD,
+};
+
+#[cfg(feature = "jdk-math")]
+mod genotyping_reads {
+    use super::{callRegion, CallRegionStage, OrdinaryCallRegion, TrimmedAssembly};
+    use crate::{
+        alignment_utils::unclippedReadLength,
+        assembly_based_caller_utils::{splitReadsBySample, MINIMUM_READ_LENGTH_AFTER_TRIMMING},
+        assembly_region::AssemblyRegion,
+        indexed_sample_list::IndexedSampleList,
+        instance_method::invoke,
+        read_filter_library::mateOnSameContigOrNoMappedMate,
+        reference_data_source::ReferenceDataSource,
+        reference_types::{Failure, HtsResult},
+        sam_record_read::{Methods, ReadData},
+    };
+    use jni::{
+        objects::{GlobalRef, JObject},
+        JNIEnv,
+    };
+    use std::rc::Rc;
+
+    pub const DEFAULT_READ_QUALITY_FILTER_THRESHOLD: i32 = 20;
+    const READ_LENGTH_FILTER_THRESHOLD: i32 = 10;
+
+    /// Sample order for ordinary HC without sample-name selection.
+    pub fn initializeSamples(
+        env: &mut JNIEnv,
+        readsHeader: &JObject,
+    ) -> HtsResult<IndexedSampleList> {
+        let names = env.with_local_frame(12, |env| {
+            crate::read_utils::sampleNamesFromHeader(env, readsHeader)
+        })?;
+        let list = names
+            .iter()
+            .map(|name| Some(name.encode_utf16().collect()))
+            .collect::<Vec<_>>();
+        IndexedSampleList::fromCollection(Some(&list)).map_err(|e| Failure(3, format!("{e:?}")))
+    }
+
+    pub struct GenotypingReadArguments<'a> {
+        pub mappingQualityThreshold: i32,
+        pub keepRG: Option<&'a str>,
+        pub dontGenotype: bool,
+    }
+    impl Default for GenotypingReadArguments<'_> {
+        fn default() -> Self {
+            Self {
+                mappingQualityThreshold: DEFAULT_READ_QUALITY_FILTER_THRESHOLD,
+                keepRG: None,
+                dontGenotype: false,
+            }
+        }
+    }
+
+    pub struct LikelihoodInputs {
+        pub assembly: Box<TrimmedAssembly>,
+        pub samplesList: Rc<IndexedSampleList>,
+        pub reads: Vec<Vec<GlobalRef>>,
+        pub perSampleFilteredReadList: Vec<Vec<GlobalRef>>,
+    }
+
+    /// No likelihoods have been evaluated yet. A filtered-out region returns
+    /// its original finalized reads, not the trimmed working copy.
+    #[must_use]
+    pub enum PreLikelihoodStage {
+        ActivityOnly,
+        ReferenceModel {
+            region: Rc<AssemblyRegion>,
+            needsToBeFinalized: bool,
+        },
+        DontGenotype,
+        Ready(LikelihoodInputs),
+    }
+
+    fn removeReadStubs(
+        env: &mut JNIEnv,
+        methods: &Methods,
+        region: &mut AssemblyRegion,
+    ) -> HtsResult<()> {
+        env.with_local_frame(8, |env| -> HtsResult<()> {
+            let stubs = env.new_object("java/util/ArrayList", "()V", &[])?;
+            let mut any = false;
+            for r in region.getReads() {
+                let length = env.with_local_frame(12, |env| -> HtsResult<i32> {
+                    let obj = env.new_local_ref(&r)?;
+                    unclippedReadLength(&mut ReadData::new(env, methods, obj)?)
+                })?;
+                if length < MINIMUM_READ_LENGTH_AFTER_TRIMMING {
+                    invoke!(
+                        env,
+                        &stubs,
+                        "add",
+                        "(Ljava/lang/Object;)Z",
+                        &[r.as_obj().into()]
+                    )?;
+                    any = true;
+                }
+            }
+            if any {
+                region.removeAll(env, &stubs)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn filterNonPassingReads(
+        env: &mut JNIEnv,
+        methods: &Methods,
+        activeRegion: &mut AssemblyRegion,
+        args: &GenotypingReadArguments,
+        minimumLength: i32,
+    ) -> HtsResult<Vec<GlobalRef>> {
+        const MISSING_RG: &str = "java.lang.NullPointerException: Cannot invoke \"String.equals(Object)\" because the return value of \"org.broadinstitute.hellbender.utils.read.GATKRead.getReadGroup()\" is null";
+        env.with_local_frame(12, |env| -> HtsResult<_> {
+            let keep = args.keepRG.map(|s| env.new_string(s)).transpose()?;
+            let rejected = env.new_object("java/util/LinkedHashSet", "()V", &[])?;
+            let mut filtered = vec![];
+            for r in activeRegion.getReads() {
+                let reject = env.with_local_frame(20, |env| -> HtsResult<bool> {
+                    let obj = env.new_local_ref(&r)?;
+                    let mut rec = ReadData::new(env, methods, obj)?;
+                    // Do not decode the CIGAR a second time when stub removal has
+                    // already established the same (or stronger) lower bound.
+                    if (minimumLength < READ_LENGTH_FILTER_THRESHOLD
+                        && unclippedReadLength(&mut rec)? < READ_LENGTH_FILTER_THRESHOLD)
+                        || i32::from(rec.getMappingQuality()?) < args.mappingQualityThreshold
+                        || !mateOnSameContigOrNoMappedMate(&mut rec)?
+                    {
+                        return Ok(true);
+                    }
+                    if let Some(group) = &keep {
+                        if !rec.hasReadGroup()? {
+                            return Err(Failure(3, MISSING_RG.into()));
+                        }
+                        return Ok(!rec.same_read_group(group)?);
+                    }
+                    Ok(false)
+                })?;
+                if reject
+                    && invoke!(
+                        env,
+                        &rejected,
+                        "add",
+                        "(Ljava/lang/Object;)Z",
+                        &[r.as_obj().into()]
+                    )?
+                    .z()?
+                {
+                    filtered.push(r)
+                }
+            }
+            if !filtered.is_empty() {
+                activeRegion.removeAll(env, &rejected)?;
+            }
+            Ok(filtered)
+        })
+    }
+
+    /// Continue callRegion up to computeReadLikelihoods. Supplied alleles and
+    /// pileup events are empty in this branch, so none change the assembly.
+    pub fn callRegionToLikelihoods(
+        env: &mut JNIEnv,
+        region: AssemblyRegion,
+        hcArgs: &OrdinaryCallRegion<'_>,
+        reference: &mut dyn ReferenceDataSource,
+        samplesList: &Rc<IndexedSampleList>,
+        args: &GenotypingReadArguments,
+    ) -> HtsResult<PreLikelihoodStage> {
+        let mut assembly = match callRegion(env, region, hcArgs, reference)? {
+            CallRegionStage::ActivityOnly => return Ok(PreLikelihoodStage::ActivityOnly),
+            CallRegionStage::ReferenceModel {
+                region,
+                needsToBeFinalized,
+            } => {
+                return Ok(PreLikelihoodStage::ReferenceModel {
+                    region,
+                    needsToBeFinalized,
+                })
+            }
+            CallRegionStage::Trimmed(a) => a,
+        };
+        let original = assembly
+            .untrimmedAssemblyResult
+            .sharedRegionForGenotyping()
+            .ok_or_else(|| Failure(3, "missing assembly region".into()))?;
+        let readsHeader = original.getHeader();
+        let methods = env.with_local_frame(48, Methods::new)?;
+        let regionForGenotyping = assembly.assemblyResult.getRegionForGenotypingMut()?;
+        removeReadStubs(env, &methods, regionForGenotyping)?;
+        let filteredReads = filterNonPassingReads(
+            env,
+            &methods,
+            regionForGenotyping,
+            args,
+            MINIMUM_READ_LENGTH_AFTER_TRIMMING,
+        )?;
+        let perSampleFilteredReadList = splitReadsBySample(
+            env,
+            &methods,
+            samplesList.as_ref(),
+            readsHeader,
+            filteredReads,
+        )?;
+        if !assembly.assemblyResult.isVariationPresent() && !hcArgs.disableOptimizations {
+            return Ok(PreLikelihoodStage::ReferenceModel {
+                region: original,
+                needsToBeFinalized: false,
+            });
+        }
+        if args.dontGenotype {
+            return Ok(PreLikelihoodStage::DontGenotype);
+        }
+        let regionForGenotyping = assembly
+            .assemblyResult
+            .getRegionForGenotyping()
+            .expect("trimmed assembly region");
+        if regionForGenotyping.size() == 0 && !hcArgs.disableOptimizations {
+            return Ok(PreLikelihoodStage::ReferenceModel {
+                region: original,
+                needsToBeFinalized: false,
+            });
+        }
+        let reads = splitReadsBySample(
+            env,
+            &methods,
+            samplesList.as_ref(),
+            readsHeader,
+            regionForGenotyping.getReads(),
+        )?;
+        Ok(PreLikelihoodStage::Ready(LikelihoodInputs {
+            assembly,
+            samplesList: samplesList.clone(),
+            reads,
+            perSampleFilteredReadList,
+        }))
+    }
+}
+
+#[cfg(feature = "jdk-math")]
+impl LikelihoodInputs {
+    /// Ordinary, non-flow callRegion at the likelihood boundary. Sample-local
+    /// evidence indices refer to self.reads, even after disqualification.
+    /// This step neither subsets haplotypes nor calls genotypes.
+    pub fn computeReadLikelihoods(
+        &self,
+        env: &mut JNIEnv,
+        engine: &crate::pairhmm_likelihood_calculation_engine::OrdinaryPairHMM,
+    ) -> HtsResult<Vec<crate::allele_likelihoods::SampleEvidenceLikelihoods>> {
+        let assembly = &self.assembly.assemblyResult;
+        if assembly.isPartiallyDeterminedList() {
+            return Err(crate::reference_types::Failure(
+                3,
+                "Partially determined haplotypes require the PDHMM engine".into(),
+            ));
+        }
+        let haplotypes = assembly
+            .getHaplotypeList()
+            .iter()
+            .map(|h| h.borrow())
+            .collect::<Vec<_>>();
+        let alleles = haplotypes
+            .iter()
+            .map(|h| (h.getBases(), h.isReference()))
+            .collect::<Vec<_>>();
+        engine.computeReadLikelihoods(env, &self.reads, &alleles)
+    }
+}
+
+#[cfg(feature = "jdk-math")]
+impl LikelihoodInputs {
+    /// Ordinary callRegion after PairHMM. No stepwise rescoring, haplotype
+    /// filtering or PDHMM. Matrix indices continue to address the returned rows.
+    pub fn realignReadsToTheirBestHaplotype(
+        &self,
+        env: &mut JNIEnv,
+        likelihoods: &[crate::allele_likelihoods::SampleEvidenceLikelihoods],
+        aligner: &mut crate::smith_waterman_aligner::SmithWatermanAligner,
+        parameters: crate::smith_waterman::Parameters,
+    ) -> HtsResult<Vec<Vec<jni::objects::GlobalRef>>> {
+        let assembly = &self.assembly.assemblyResult;
+        if assembly.isPartiallyDeterminedList() {
+            return Err(crate::reference_types::Failure(
+                3,
+                "Ordinary read realignment does not support PDHMM".into(),
+            ));
+        }
+        let map = crate::assembly_based_caller_utils::realignReadsToTheirBestHaplotype(
+            env,
+            assembly,
+            &self.reads,
+            likelihoods,
+            aligner,
+            parameters,
+        )?;
+        map.changeEvidence(env, &self.reads, likelihoods)
+    }
+}

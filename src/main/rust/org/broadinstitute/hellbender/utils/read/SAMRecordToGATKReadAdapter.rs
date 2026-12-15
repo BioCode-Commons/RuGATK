@@ -433,7 +433,7 @@ impl<'a, 'j> ReadData<'a, 'j> {
         let (method, class) = cache.get().expect("SAMUtils.fastqToPhred");
         let class: &jni::objects::JClass = class.as_obj().into();
         // SAFETY: the retained class owns the method, whose sole argument
-        // is the non-null String returned by original_quality_string.
+        // is a String from the read adapter or null for an absent tag.
         Ok(unsafe {
             self.env.call_static_method_unchecked(
                 class, *method, jni::signature::ReturnType::Object,
@@ -1015,4 +1015,96 @@ impl<'a, 'j> ReadData<'a, 'j> {
             )
         }?)
     }
+}
+
+/// SAMRecordToGATKReadAdapter.hardClipAttributes. Clip only the original
+/// flow tag whitelist, and only values that tracked the original base count.
+pub(crate) fn hardClipAttributes(
+    env: &mut JNIEnv,
+    record: &JObject,
+    newStart: i32,
+    newLength: i32,
+    originalLength: i32,
+) -> HtsResult<()> {
+    let group = invoke!(
+        env,
+        record,
+        "getReadGroup",
+        "()Lhtsjdk/samtools/SAMReadGroupRecord;",
+        &[]
+    )?
+    .l()?;
+    if group.is_null()
+        || invoke!(env, &group, "getFlowOrder", "()Ljava/lang/String;", &[])?
+            .l()?
+            .is_null()
+    {
+        return Ok(());
+    }
+    for name in ["tp", "kr", "ti", "kh", "kf", "kd", "t0"] {
+        env.with_local_frame(12, |env| -> HtsResult<()> {
+            let tag = env.new_string(name)?;
+            let value = invoke!(
+                env,
+                record,
+                "getAttribute",
+                "(Ljava/lang/String;)Ljava/lang/Object;",
+                &[(&tag).into()]
+            )?
+            .l()?;
+            if value.is_null() {
+                return Ok(());
+            }
+            let end = newStart + newLength;
+            let clipped = if env.is_instance_of(&value, "java/lang/String")? {
+                if env.call_method(&value, "length", "()I", &[])?.i()? != originalLength {
+                    return Ok(());
+                }
+                env.call_method(
+                    &value,
+                    "substring",
+                    "(II)Ljava/lang/String;",
+                    &[newStart.into(), end.into()],
+                )?
+                .l()?
+            } else {
+                let cls = env.get_object_class(&value)?;
+                if !env.call_method(&cls, "isArray", "()Z", &[])?.z()?
+                    || env
+                        .call_static_method(
+                            "java/lang/reflect/Array",
+                            "getLength",
+                            "(Ljava/lang/Object;)I",
+                            &[(&value).into()],
+                        )?
+                        .i()?
+                        != originalLength
+                {
+                    return Ok(());
+                }
+                let kind = crate::reference_types::text(env, &cls, "getName")?;
+                if !matches!(kind.as_str(), "[B" | "[S" | "[I" | "[F") {
+                    return Err(Failure(
+                        3,
+                        format!("unknown array type on attribute value: {kind}"),
+                    ));
+                }
+                env.call_static_method(
+                    "java/util/Arrays",
+                    "copyOfRange",
+                    format!("({kind}II){kind}"),
+                    &[(&value).into(), newStart.into(), end.into()],
+                )?
+                .l()?
+            };
+            env.call_method(
+                record,
+                "setAttribute",
+                "(Ljava/lang/String;Ljava/lang/Object;)V",
+                &[(&tag).into(), (&clipped).into()],
+            )?;
+            Ok(())
+        })?;
+    }
+    Ok(())
 }

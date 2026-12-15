@@ -21,6 +21,7 @@ use jni::{
     JNIEnv,
 };
 
+#[derive(Clone)]
 pub struct LocusRead {
     pub(crate) name: String,
     pub(crate) contig: String,

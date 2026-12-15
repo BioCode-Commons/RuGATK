@@ -125,3 +125,5 @@ pub fn qualToProb(env: &mut jni::JNIEnv, qual: f64) -> jni::errors::Result<f64> 
 }
 
 pub const MAPPING_QUALITY_UNAVAILABLE: i32 = 255;
+
+pub const MIN_USABLE_Q_SCORE: i8 = 6;

@@ -22,3 +22,9 @@ pub fn getReadPosition(read: &Read, vc: &Variant) -> Option<f64> {
         .wrapping_add(if trailing.operator == b'H' { trailing.length } else { 0 });
     Some(f64::from(left.min(right)))
 }
+
+pub fn isUsableRead(read: &Read, vc: &Variant) -> bool {
+    crate::per_allele_annotation::isUsableRead(read)
+        && getSoftStart(read.start, read.cigar) <= vc.end.wrapping_add(1)
+        && crate::read_utils::getSoftEnd(read.end, read.cigar) >= vc.start
+}

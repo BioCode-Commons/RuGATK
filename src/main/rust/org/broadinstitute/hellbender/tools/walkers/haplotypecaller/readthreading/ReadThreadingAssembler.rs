@@ -1,12 +1,25 @@
-//! Standard sequence-graph assembly through read-threading graph cleanup.
-//! The continuation handles sequence-graph simplification and path finding.
+//! Standard read-threading and sequence graph assembly with haplotype path finding.
 #![allow(non_snake_case)]
 use crate::{
-    abstract_read_threading_graph::SequenceForKmers, adaptive_chain_pruner::AdaptiveChainPruner,
-    assembly_based_caller_utils::AssemblyRead, chain_pruner::ChainPruner, kmer::invalid,
+    abstract_read_threading_graph::SequenceForKmers,
+    adaptive_chain_pruner::AdaptiveChainPruner,
+    assembly_based_caller_utils::AssemblyRead,
+    assembly_result::{AssemblyResult, SharedHaplotype, SharedHaplotypes, Status},
+    assembly_result_set::AssemblyResultSet,
+    base_edge::BaseEdge,
+    chain_pruner::ChainPruner,
+    cigar_utils::{calculateCigar, CigarElement},
+    haplotype::Haplotype,
+    kmer::invalid,
     low_weight_chain_pruner::LowWeightChainPruner,
+    multi_sample_edge::MultiSampleEdge,
     read_threading_assembler_argument_collection::ReadThreadingAssemblerArgumentCollection,
-    read_threading_graph::ReadThreadingGraph, reference_types::HtsResult,
+    read_threading_graph::ReadThreadingGraph,
+    reference_types::HtsResult,
+    seq_graph::SeqGraph,
+    seq_vertex::SeqVertex,
+    simple_interval::SimpleInterval,
+    smith_waterman::{OverhangStrategy, Parameters},
 };
 use jni::JNIEnv;
 use std::{fmt, rc::Rc};
@@ -22,6 +35,7 @@ pub struct ReadThreadingAssembler {
     pruneFactor: i32,
     minDanglingBranchLength: i32,
     minMatchingBasesToDanglingEndRecovery: i32,
+    numBestHaplotypesPerGraph: i32,
     danglingEndSWParameters: crate::smith_waterman::Parameters,
     removePathsNotConnectedToRef: bool,
     chainPruner: Box<dyn ChainPruner>,
@@ -74,6 +88,7 @@ impl ReadThreadingAssembler {
             },
             minDanglingBranchLength: args.minDanglingBranchLength,
             minMatchingBasesToDanglingEndRecovery: args.minMatchingBasesToDanglingEndRecovery,
+            numBestHaplotypesPerGraph: args.maxNumHaplotypesInPopulation,
             danglingEndSWParameters: crate::smith_waterman::STANDARD_NGS,
             removePathsNotConnectedToRef: true,
             chainPruner,
@@ -125,6 +140,71 @@ impl ReadThreadingAssembler {
         refHaplotype: Rc<[u8]>,
         finish: impl FnMut(&mut JNIEnv, &mut ReadThreadingGraph) -> HtsResult<T>,
     ) -> HtsResult<Vec<GraphAttempt<T>>> {
+        self.runWithGraph(env, reads, refHaplotype, finish, |value, _| Ok(value))
+    }
+
+    /// Assemble cleaned sequence graphs, retaining the threading graph for
+    /// downstream callers. This is the ordinary generateSeqGraph branch.
+    pub fn assembleSequenceGraphs(
+        &self,
+        env: &mut JNIEnv,
+        reads: Vec<AssemblyRead>,
+        refHaplotype: Rc<[u8]>,
+    ) -> HtsResult<Vec<AssemblyResult>> {
+        self.runWithGraph(
+            env,
+            reads,
+            refHaplotype,
+            |env, rtgraph| {
+                let mut graph = rtgraph.toSequenceGraph(env)?;
+                graph.cleanNonRefPaths(env)?;
+                let status = Self::cleanupSeqGraph(env, &mut graph)?;
+                Ok((status, graph))
+            },
+            |(status, graph), rtgraph| AssemblyResult::new(status, Some(graph), Some(rtgraph)),
+        )?
+        .into_iter()
+        .map(|attempt| match attempt {
+            GraphAttempt::Failed => AssemblyResult::new(Status::FAILED, None, None),
+            GraphAttempt::Assembled(result) => Ok(result),
+        })
+        .collect()
+    }
+
+    fn cleanupSeqGraph(env: &mut JNIEnv, seqGraph: &mut SeqGraph) -> HtsResult<Status> {
+        seqGraph.zipLinearChains(env)?;
+        seqGraph.removeSingletonOrphanVertices(env)?;
+        seqGraph.removeVerticesNotConnectedToRefRegardlessOfEdgeDirection(env)?;
+        seqGraph.simplifyGraph(env)?;
+        if seqGraph.getReferenceSourceVertex().is_none()
+            || seqGraph.getReferenceSinkVertex().is_none()
+        {
+            return Ok(Status::JUST_ASSEMBLED_REFERENCE);
+        }
+        seqGraph.removePathsNotConnectedToRef(env)?;
+        seqGraph.simplifyGraph(env)?;
+        if seqGraph.vertexSet().len() == 1 {
+            // GATK retains a second, empty vertex so the reference-only
+            // graph still has distinct start and end points for path finding.
+            let dummy = SeqVertex::newIn(env, &seqGraph.objects, Rc::from([]))?;
+            let id = seqGraph.addVertex(env, dummy)?;
+            seqGraph.addEdge(
+                env,
+                0,
+                id,
+                MultiSampleEdge::fromBaseEdge(BaseEdge::new(true, 0)?),
+            )?;
+        }
+        Ok(Status::ASSEMBLED_SOME_VARIATION)
+    }
+    fn runWithGraph<T, R>(
+        &self,
+        env: &mut JNIEnv,
+        reads: Vec<AssemblyRead>,
+        refHaplotype: Rc<[u8]>,
+        mut finish: impl FnMut(&mut JNIEnv, &mut ReadThreadingGraph) -> HtsResult<T>,
+        retain: impl Fn(T, ReadThreadingGraph) -> HtsResult<R>,
+    ) -> HtsResult<Vec<GraphAttempt<R>>> {
         let corrected = reads
             .into_iter()
             .map(|read| {
@@ -135,14 +215,41 @@ impl ReadThreadingAssembler {
                 })
             })
             .collect::<HtsResult<Vec<_>>>()?;
-        self.assemble(env, &corrected, &refHaplotype, finish)
+        self.assemble(env, &corrected, &refHaplotype, |env, mut graph| {
+            let value = self.getAssemblyResult(env, &mut graph, &mut finish)?;
+            // Recheck for cycles after recovery and simplification, before
+            // keeping either graph. Discarding an attempt permits a retry.
+            if self.recoverAllDanglingBranches && graph.hasCycles(env)? {
+                return Ok(None);
+            }
+            retain(value, graph).map(Some)
+        })
+    }
+    /// The generateSeqGraph && justReturnRawGraph branch of assemble.
+    /// Returns graph results before cleanNonRefPaths or any simplification.
+    /// Rejected k-mers are absent; short references contribute FAILED results.
+    pub fn assembleRawSequenceGraphs(
+        &self,
+        env: &mut JNIEnv,
+        reads: Vec<AssemblyRead>,
+        refHaplotype: Rc<[u8]>,
+    ) -> HtsResult<Vec<AssemblyResult>> {
+        self.runLocalAssembly(env, reads, refHaplotype, |env, g| g.toSequenceGraph(env))?
+            .into_iter()
+            .map(|result| match result {
+                GraphAttempt::Failed => AssemblyResult::new(Status::FAILED, None, None),
+                GraphAttempt::Assembled(seq) => {
+                    AssemblyResult::new(Status::ASSEMBLED_SOME_VARIATION, Some(seq), None)
+                }
+            })
+            .collect()
     }
     fn assemble<T>(
         &self,
         env: &mut JNIEnv,
         reads: &[CorrectedRead],
         reference: &Rc<[u8]>,
-        mut finish: impl FnMut(&mut JNIEnv, &mut ReadThreadingGraph) -> HtsResult<T>,
+        mut finish: impl FnMut(&mut JNIEnv, ReadThreadingGraph) -> HtsResult<Option<T>>,
     ) -> HtsResult<Vec<GraphAttempt<T>>> {
         let mut results = vec![];
         for &k in &self.kmerSizes {
@@ -181,7 +288,7 @@ impl ReadThreadingAssembler {
         reference: &Rc<[u8]>,
         k: i32,
         (allowLowComplexityGraphs, allowNonUniqueKmersInRef): (bool, bool),
-        finish: &mut impl FnMut(&mut JNIEnv, &mut ReadThreadingGraph) -> HtsResult<T>,
+        finish: &mut impl FnMut(&mut JNIEnv, ReadThreadingGraph) -> HtsResult<Option<T>>,
     ) -> HtsResult<Option<GraphAttempt<T>>> {
         let n = reference.len() as i32;
         if n < k {
@@ -216,14 +323,7 @@ impl ReadThreadingAssembler {
         if graph.hasCycles(env)? || (!allowLowComplexityGraphs && graph.isLowQualityGraph()) {
             return Ok(None);
         }
-        if !self.pruneBeforeCycleCounting {
-            self.chainPruner.pruneLowWeightChains(env, &mut graph)?;
-        }
-        let result = self.getAssemblyResult(env, &mut graph, finish)?;
-        if self.recoverAllDanglingBranches && graph.hasCycles(env)? {
-            return Ok(None);
-        }
-        Ok(Some(GraphAttempt::Assembled(result)))
+        Ok(finish(env, graph)?.map(GraphAttempt::Assembled))
     }
     pub fn setRemovePathsNotConnectedToRef(&mut self, remove: bool) {
         self.removePathsNotConnectedToRef = remove;
@@ -237,6 +337,9 @@ impl ReadThreadingAssembler {
         graph: &mut ReadThreadingGraph,
         finish: &mut impl FnMut(&mut JNIEnv, &mut ReadThreadingGraph) -> HtsResult<T>,
     ) -> HtsResult<T> {
+        if !self.pruneBeforeCycleCounting {
+            self.chainPruner.pruneLowWeightChains(env, graph)?;
+        }
         if self.recoverDanglingBranches {
             graph.recoverDanglingTails(
                 env,
@@ -270,5 +373,226 @@ impl fmt::Display for ReadThreadingAssembler {
             "ReadThreadingAssembler{{kmerSizes={:?}}}",
             self.kmerSizes
         )
+    }
+}
+
+fn illegalState(message: impl fmt::Display) -> crate::reference_types::Failure {
+    crate::reference_types::Failure(3, format!("java.lang.IllegalStateException: {message}"))
+}
+fn referenceLength(cigar: &[CigarElement]) -> i32 {
+    cigar
+        .iter()
+        .filter(|e| e.consumes_reference_bases)
+        .map(|e| e.length)
+        .sum()
+}
+fn pathIsTooDivergentFromReference(cigar: &[CigarElement]) -> bool {
+    cigar.iter().any(|e| e.operator == b'N')
+}
+
+impl ReadThreadingAssembler {
+    pub fn sanityCheckReferenceGraph(graph: &SeqGraph, reference: &Haplotype) -> HtsResult<()> {
+        let source = graph.getReferenceSourceVertex().ok_or_else(|| {
+            illegalState("All reference graphs must have a reference source vertex.")
+        })?;
+        let sink = graph.getReferenceSinkVertex().ok_or_else(|| {
+            illegalState("All reference graphs must have a reference sink vertex.")
+        })?;
+        let bases = graph
+            .getReferenceBytes(source, sink, true, true)
+            .unwrap_or_default();
+        if bases != reference.getBases() {
+            return Err(illegalState(format!("Mismatch between the reference haplotype and the reference assembly graph path. for graph BaseGraph{{kmerSize={}}} graph = {} haplotype = {}",graph.getKmerSize(),String::from_utf8_lossy(&bases),String::from_utf8_lossy(reference.getBases()))));
+        }
+        Ok(())
+    }
+
+    /// Ordinary sequence graphs, in assembly order. The argument is the
+    /// non-reference subset that passed sanityCheckReferenceGraph. All results
+    /// must see the same accumulating insertion-ordered set, even on later graphs.
+    pub fn findBestPaths(
+        &self,
+        env: &mut JNIEnv,
+        graphAsms: &[Rc<AssemblyResult>],
+        refHaplotype: &SharedHaplotype,
+        activeRegionWindow: &SimpleInterval,
+        mut resultSet: Option<&mut AssemblyResultSet>,
+        haplotypeToReferenceSWParameters: Parameters,
+    ) -> HtsResult<Vec<SharedHaplotype>> {
+        use crate::graph_based_k_best_haplotype_finder::GraphBasedKBestHaplotypeFinder;
+        use std::cell::RefCell;
+        const MIN_HAPLOTYPE_REFERENCE_LENGTH: i32 = 30;
+        let shared: SharedHaplotypes = Rc::new(RefCell::new(vec![]));
+        let activeRegionStart = refHaplotype.borrow().getAlignmentStartHapwrtRef();
+        for assemblyResult in graphAsms {
+            let graph = assemblyResult
+                .getSeqGraph()
+                .ok_or_else(|| invalid("missing sequence graph"))?;
+            let source = graph.getReferenceSourceVertex();
+            let sink = graph.getReferenceSinkVertex();
+            let (Some(source), Some(sink)) = (source, sink) else {
+                let describe = |id: Option<usize>| {
+                    id.map_or_else(|| "null".into(), |i| graph.vertexSet()[i].to_string())
+                };
+                return Err(invalid(format!("Both source and sink cannot be null but got {} and sink {} for graph BaseGraph{{kmerSize={}}}",describe(source),describe(sink),graph.getKmerSize())));
+            };
+            let finder = GraphBasedKBestHaplotypeFinder::new(env, graph, source, sink)?;
+            let mut ordered = shared.borrow_mut();
+            for path in finder.findBestHaplotypes(env, self.numBestHaplotypesPerGraph)? {
+                let mut h = path.haplotype(env)?;
+                h.setKmerSize(path.getGraph().getKmerSize());
+                if ordered.iter().any(|old| old.borrow().equals(&h)) {
+                    continue;
+                }
+                if path.isReference() {
+                    refHaplotype.borrow_mut().setScore(path.score())
+                }
+                let reference = refHaplotype.borrow();
+                let align = |strategy| {
+                    calculateCigar(
+                        reference.getBases(),
+                        h.getBases(),
+                        haplotypeToReferenceSWParameters,
+                        strategy,
+                    )
+                };
+                let Some(cigar) = align(OverhangStrategy::SoftClip)? else {
+                    continue;
+                };
+                let length = referenceLength(&cigar);
+                if !cigar.is_empty()
+                    && (pathIsTooDivergentFromReference(&cigar)
+                        || length < MIN_HAPLOTYPE_REFERENCE_LENGTH)
+                {
+                    continue;
+                }
+                let expected = referenceLength(
+                    reference
+                        .getCigar()
+                        .ok_or_else(|| illegalState("missing reference cigar"))?,
+                );
+                if cigar.is_empty() || length != expected {
+                    let mut detail = String::new();
+                    if !cigar.is_empty() {
+                        if align(OverhangStrategy::Indel)?
+                            .is_some_and(|retry| referenceLength(&retry) == expected)
+                        {
+                            continue;
+                        }
+                        detail = format!(
+                            " ref = {} path {}",
+                            reference.toString(env)?,
+                            String::from_utf8_lossy(h.getBases())
+                        );
+                    }
+                    let text = if cigar.is_empty() {
+                        "*".into()
+                    } else {
+                        cigar
+                            .iter()
+                            .map(|e| format!("{}{}", e.length, e.operator as char))
+                            .collect::<String>()
+                    };
+                    return Err(illegalState(format!("Smith-Waterman alignment failure. Cigar = {text} with reference length {length} but expecting reference length of {expected}{detail}")));
+                }
+                h.setCigar(&cigar)?;
+                h.setAlignmentStartHapwrtRef(activeRegionStart);
+                h.setGenomeLocation(activeRegionWindow.clone());
+                let h = Rc::new(RefCell::new(h));
+                ordered.push(h.clone());
+                if let Some(set) = resultSet.as_deref_mut() {
+                    set.add(h)?;
+                }
+            }
+            let tmpRefHaplotype = Haplotype::new(env, refHaplotype.borrow().getBases(), false)?;
+            if !ordered.is_empty() {
+                if let Some(i) = ordered
+                    .iter()
+                    .position(|h| h.borrow().equals(&tmpRefHaplotype))
+                {
+                    ordered.remove(i);
+                }
+                if !ordered
+                    .iter()
+                    .any(|h| h.borrow().equals(&refHaplotype.borrow()))
+                {
+                    ordered.push(refHaplotype.clone());
+                }
+                if let Some(set) = resultSet.as_deref_mut() {
+                    set.replaceAllHaplotypes(&ordered)?;
+                }
+            }
+            assemblyResult.setDiscoveredHaplotypes(Some(shared.clone()));
+        }
+        let result = shared.borrow().clone();
+        Ok(result)
+    }
+}
+
+impl ReadThreadingAssembler {
+    /// Region-returning runLocalAssembly overload for ordinary sequence graphs.
+    /// The owned projection enters hard clipping while the finalized region and
+    /// annotation pileup remain available to downstream genotyping.
+    pub(crate) fn runLocalAssemblyForRegion(
+        &self,
+        env: &mut JNIEnv,
+        prepared: (
+            Rc<crate::assembly_region::AssemblyRegion>,
+            Vec<AssemblyRead>,
+        ),
+        mut refHaplotype: Haplotype,
+        fullReferenceWithPadding: Rc<[u8]>,
+        refLoc: SimpleInterval,
+        haplotypeToReferenceSWParameters: Parameters,
+    ) -> HtsResult<AssemblyResultSet> {
+        if fullReferenceWithPadding.len() != refLoc.size() as usize {
+            return Err(invalid(
+                "Reference bases and reference loc must be the same size.",
+            ));
+        }
+        if self.pruneFactor < 0 {
+            return Err(invalid("Pruning factor cannot be negative"));
+        }
+        let (region, reads) = prepared;
+        let mut result = AssemblyResultSet::new();
+        result.setRegionForGenotyping(region.clone());
+        result.setFullReferenceWithPadding(fullReferenceWithPadding);
+        result.setPaddedReferenceLoc(refLoc);
+        refHaplotype.setGenomeLocation(region.getPaddedSpan().clone());
+        let reference = Rc::new(std::cell::RefCell::new(refHaplotype));
+        result.add(reference.clone())?;
+        self.assembleKmerGraphsAndHaplotypeCall(
+            env,
+            reads,
+            &reference,
+            region.getPaddedSpan(),
+            &mut result,
+            haplotypeToReferenceSWParameters,
+        )?;
+        Ok(result)
+    }
+
+    fn assembleKmerGraphsAndHaplotypeCall(
+        &self,
+        env: &mut JNIEnv,
+        reads: Vec<AssemblyRead>,
+        reference: &SharedHaplotype,
+        window: &SimpleInterval,
+        result: &mut AssemblyResultSet,
+        parameters: Parameters,
+    ) -> HtsResult<()> {
+        let bases = Rc::from(reference.borrow().getBases());
+        let mut nonRef = Vec::new();
+        for graph in self.assembleSequenceGraphs(env, reads, bases)? {
+            if graph.getStatus() == Status::ASSEMBLED_SOME_VARIATION {
+                let seq = graph
+                    .getSeqGraph()
+                    .ok_or_else(|| invalid("missing sequence graph"))?;
+                Self::sanityCheckReferenceGraph(seq, &reference.borrow())?;
+                nonRef.push(Rc::new(graph));
+            }
+        }
+        self.findBestPaths(env, &nonRef, reference, window, Some(result), parameters)?;
+        Ok(())
     }
 }

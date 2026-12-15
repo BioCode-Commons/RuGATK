@@ -776,33 +776,51 @@ mod germline {
         Ok(())
     }
 
-    /// Local to one traversal. Never retain a genotype, attribute value
-    /// or class reference across contexts or threads.
-    struct DepthReader<'j> {
-        key: jni::objects::AutoLocal<'j, jni::objects::JString<'j>>,
-        fast: jni::objects::AutoLocal<'j, jni::objects::JClass<'j>>,
-        integer: jni::objects::AutoLocal<'j, jni::objects::JClass<'j>>,
-        string: jni::objects::AutoLocal<'j, jni::objects::JClass<'j>>,
+    // One pinned loader per traversal. Only class objects, method IDs and
+    // immutable constants survive the local frame of a merge.
+    fn bind<T>(slot: &OnceLock<T>, resolve: impl FnOnce() -> JniResult<T>) -> JniResult<&T> {
+        if let Some(value) = slot.get() {
+            return Ok(value);
+        }
+        let _ = slot.set(resolve()?);
+        Ok(slot.get().expect("binding initialized"))
+    }
+
+    #[derive(Default)]
+    struct DepthBindings {
+        dp: OnceLock<GlobalRef>,
+        reader: OnceLock<DepthReader>,
+    }
+    struct DepthReader {
+        key: GlobalRef,
+        fast: GlobalRef,
+        integer: GlobalRef,
+        string: GlobalRef,
         parse: jni::objects::JStaticMethodID,
         extended: jni::objects::JMethodID,
     }
-    impl<'j> DepthReader<'j> {
-        fn new(env: &mut JNIEnv<'j>) -> JniResult<Self> {
-            let key = env.new_string(crate::gatk_vcf_constants::MIN_DP_FORMAT_KEY)?;
-            let fast = env.find_class("htsjdk/variant/variantcontext/FastGenotype")?;
-            let integer = env.find_class("java/lang/Integer")?;
-            let string = env.find_class("java/lang/String")?;
-            let parse = env.get_static_method_id(&integer, "parseInt", "(Ljava/lang/String;)I")?;
-            let extended = env.get_method_id(
-                &fast, "getExtendedAttribute", "(Ljava/lang/String;)Ljava/lang/Object;",
-            )?;
-            Ok(Self {
-                key: env.auto_local(key),
-                fast: env.auto_local(fast),
-                integer: env.auto_local(integer),
-                string: env.auto_local(string),
-                parse,
-                extended,
+    impl DepthReader {
+        fn new(env: &mut JNIEnv) -> JniResult<Self> {
+            env.with_local_frame(8, |env| {
+                let key = env.new_string(crate::gatk_vcf_constants::MIN_DP_FORMAT_KEY)?;
+                let fast = env.find_class("htsjdk/variant/variantcontext/FastGenotype")?;
+                let integer = env.find_class("java/lang/Integer")?;
+                let string = env.find_class("java/lang/String")?;
+                let parse =
+                    env.get_static_method_id(&integer, "parseInt", "(Ljava/lang/String;)I")?;
+                let extended = env.get_method_id(
+                    &fast,
+                    "getExtendedAttribute",
+                    "(Ljava/lang/String;)Ljava/lang/Object;",
+                )?;
+                Ok(Self {
+                    key: env.new_global_ref(key)?,
+                    fast: env.new_global_ref(fast)?,
+                    integer: env.new_global_ref(integer)?,
+                    string: env.new_global_ref(string)?,
+                    parse,
+                    extended,
+                })
             })
         }
 
@@ -815,7 +833,7 @@ mod germline {
             // already tests presence. Check for an absent key only on
             // null, so that present-null is distinct from missing. Preserve
             // the original virtual call sequence for other implementations.
-            let attr = if !gt.is_null() && env.is_instance_of(gt, &*self.fast)? {
+            let attr = if !gt.is_null() && env.is_instance_of(gt, &self.fast)? {
                 // SAFETY: this reader anchors the exact FastGenotype class
                 // checked above. Its (String)Object method receives MIN_DP.
                 let value = unsafe {
@@ -869,7 +887,7 @@ mod germline {
             let attr = env.auto_local(attr);
             // String.toString() returns the same final String instance.
             let converted;
-            let text: &JObject = if !attr.is_null() && env.is_instance_of(&*attr, &*self.string)? {
+            let text: &JObject = if !attr.is_null() && env.is_instance_of(&*attr, &self.string)? {
                 &attr
             } else {
                 let value = invoke!(env, &*attr, "toString", "()Ljava/lang/String;", &[])?.l()?;
@@ -880,7 +898,7 @@ mod germline {
             // (String)int method. Both paths supply a String reference.
             unsafe {
                 env.call_static_method_unchecked(
-                    &*self.integer,
+                    &self.integer,
                     self.parse,
                     jni::signature::ReturnType::Primitive(jni::signature::Primitive::Int),
                     &[jni::objects::JValue::Object(text).as_jni()],
@@ -894,14 +912,27 @@ mod germline {
     }
 
     pub fn calculateVCDepth(env: &mut JNIEnv, vc: &JObject) -> JniResult<i32> {
-        let dp = env.new_string("DP")?;
-        let dp = env.auto_local(dp);
+        calculate_depth(env, vc, &DepthBindings::default(), None)
+    }
+
+    fn calculate_depth(
+        env: &mut JNIEnv,
+        vc: &JObject,
+        bindings: &DepthBindings,
+        samples: Option<&[JObject]>,
+    ) -> JniResult<i32> {
+        let dp = bind(&bindings.dp, || {
+            let key = env.new_string("DP")?;
+            let key = env.auto_local(key);
+            env.new_global_ref(&*key)
+        })?
+        .as_obj();
         if invoke!(
             env,
             vc,
             "hasAttribute",
             "(Ljava/lang/String;)Z",
-            &[(&*dp).into()]
+            &[dp.into()]
         )?
         .z()?
         {
@@ -910,9 +941,17 @@ mod germline {
                 vc,
                 "getAttributeAsInt",
                 "(Ljava/lang/String;I)I",
-                &[(&*dp).into(), 0.into()]
+                &[dp.into(), 0.into()]
             )?
             .i();
+        }
+        if let Some(samples) = samples {
+            // The full iterator already ran, in order, on this private decoded
+            // context. Read MIN_DP only here, after merging and the INFO/DP test.
+            let reader = bind(&bindings.reader, || DepthReader::new(env))?;
+            return samples.iter().try_fold(0i32, |depth, gt| {
+                Ok(depth.wrapping_add(reader.getBestDepthValue(env, gt)?))
+            });
         }
         let gs = invoke!(
             env,
@@ -925,7 +964,7 @@ mod germline {
         let gs = env.auto_local(gs);
         let it = invoke!(env, &*gs, "iterator", "()Ljava/util/Iterator;", &[])?.l()?;
         let it = env.auto_local(it);
-        let reader = DepthReader::new(env)?;
+        let reader = bind(&bindings.reader, || DepthReader::new(env))?;
         let mut depth = 0i32;
         crate::annotation_values::for_each_genotype_iterator(env, &it, |env, gt| {
             depth = depth.wrapping_add(reader.getBestDepthValue(env, gt)?);
@@ -1001,15 +1040,15 @@ mod germline {
             Ok(calculateVCDepth(env, vc)?)
         }
 
-        fn append_genotypes(
+        fn append_genotypes<'j>(
             &self,
-            env: &mut JNIEnv,
+            env: &mut JNIEnv<'j>,
             vc: &JObject,
             remapped: &JObject,
             targets: &JObject,
             result: &JObject,
             flags: (bool, bool, ReferenceBlock, Option<SomaticHeader<'_>>),
-        ) -> Result<(), MappingError> {
+        ) -> Result<Option<Vec<JObject<'j>>>, MappingError> {
             let (samplesAreUniquified, useRemappedAllelesForGenotyping, discard_ref, somatic_header) = flags;
             // getMaxPloidy populates the HTSJDK context's lazy cache.
             invoke!(env, vc, "getMaxPloidy", "(I)I", &[2.into()])?;
@@ -1047,16 +1086,29 @@ mod germline {
             // it in place, without revisiting any preceding genotypes.
             let mut pending = None;
             if reference_block {
-                let done = crate::annotation_values::for_each_genotype_iterator(env, &it, |env, g| {
-                    let sample = GenotypeView::new(env, g)?;
+                // Only private GenomicsDB REF blocks enter here. getMaxPloidy
+                // has decoded the HTSJDK context. Its iterator reads the same
+                // ArrayList on each pass and this path never modifies it.
+                // Bound retained locals within the per-record 32-slot frame.
+                const MAX_LOCALS: usize = 16;
+                let mut samples = Some(Vec::with_capacity(MAX_LOCALS));
+                let done = crate::annotation_values::for_each_local_genotype(env, &it, |env, g| {
+                    let sample = GenotypeView::new(env, &g)?;
                     if sample.fast() && sample.ploidy(env)? == 2 && discardable_reference(env, &sample)? {
+                        if let Some(saved) = &mut samples {
+                            if saved.len() < MAX_LOCALS {
+                                saved.push(g.forget());
+                            } else {
+                                samples = None;
+                            }
+                        }
                         return Ok(true);
                     }
-                    pending = Some(env.new_local_ref(g)?);
+                    pending = Some(g.forget());
                     Ok(false)
                 })?;
                 if done {
-                    return Ok(());
+                    return Ok(samples);
                 }
             }
             let constants = match constants {
@@ -1167,7 +1219,7 @@ mod germline {
                     Ok(())
                 })?;
             }
-            Ok(())
+            Ok(None)
         }
     }
 
@@ -1426,6 +1478,7 @@ mod germline {
         pub(crate) somaticInput: Option<(crate::genotype_gvcfs_engine::SomaticThresholds, i32)>,
         symbols: SpanningDeletionAlleles,
         somatic_fields: OnceLock<SomaticFields>,
+        interval_bindings: OnceLock<MergeBindings>,
         invalid: OnceLock<()>,
         missing_header: OnceLock<()>,
         as_warning: OnceLock<()>,
@@ -1534,6 +1587,69 @@ mod germline {
         removeStaleAttributesAfterMerge(env, &attrs, buckets)?;
         Ok(attrs)
     }
+    struct EmptyConstructor {
+        name: &'static str,
+        binding: OnceLock<(GlobalRef, jni::objects::JMethodID)>,
+    }
+    impl EmptyConstructor {
+        fn new(name: &'static str) -> Self {
+            Self {
+                name,
+                binding: OnceLock::new(),
+            }
+        }
+        fn create<'j>(&self, env: &mut JNIEnv<'j>) -> JniResult<JObject<'j>> {
+            let (class, init) = bind(&self.binding, || {
+                let cls = env.find_class(self.name)?;
+                let init = env.get_method_id(&cls, "<init>", "()V")?;
+                Ok((env.new_global_ref(cls)?, init))
+            })?;
+            // SAFETY: the live class owns this zero-argument constructor.
+            // The resulting builder is always fresh.
+            unsafe { env.new_object_unchecked(class, *init, &[]) }
+        }
+    }
+    struct MergeBindings {
+        depth: DepthBindings,
+        variant_builder: EmptyConstructor,
+        genotypes: OnceLock<(GlobalRef, jni::objects::JStaticMethodID)>,
+    }
+
+    impl MergeBindings {
+        fn new() -> Self {
+            Self {
+                depth: DepthBindings::default(),
+                variant_builder: EmptyConstructor::new(
+                    "htsjdk/variant/variantcontext/VariantContextBuilder",
+                ),
+                genotypes: OnceLock::new(),
+            }
+        }
+        fn new_genotypes<'j>(&self, env: &mut JNIEnv<'j>) -> JniResult<JObject<'j>> {
+            let (class, create) = bind(&self.genotypes, || {
+                let cls = env.find_class("htsjdk/variant/variantcontext/GenotypesContext")?;
+                let create = env.get_static_method_id(
+                    &cls,
+                    "create",
+                    "()Lhtsjdk/variant/variantcontext/GenotypesContext;",
+                )?;
+                Ok((env.new_global_ref(cls)?, create))
+            })?;
+            // SAFETY: this class anchors create()GenotypesContext. The call
+            // takes no parameters and returns a new context at every locus.
+            unsafe {
+                env.call_static_method_unchecked(
+                    class,
+                    *create,
+                    jni::signature::ReturnType::Object,
+                    &[],
+                )?
+                .l()
+            }
+        }
+
+    }
+
     impl ReferenceConfidenceVariantContextMerger {
         pub fn new(callGTAlleles: bool) -> Self {
             Self {
@@ -1541,6 +1657,7 @@ mod germline {
                 somaticInput: None,
                 symbols: Default::default(),
                 somatic_fields: OnceLock::new(),
+                interval_bindings: OnceLock::new(),
                 invalid: OnceLock::new(),
                 missing_header: OnceLock::new(),
                 as_warning: OnceLock::new(),
@@ -1754,6 +1871,15 @@ mod germline {
                 let count=invoke!(env,vcs,"size","()I",&[])?.i()?;
                 let mut pairs=Vec::with_capacity(count as usize);
                 let somatic = self.somaticInput.is_some();
+                // The native germline traversal has a single HTSJDK loader.
+                // Keep only method IDs, their owning classes and immutable
+                // depth keys. Caller-supplied Locatable objects and somatic
+                // inputs retain the per-call resolution path.
+                let bindings = if !somatic && matches!(loc, MergeLocus::Interval(..)) {
+                    Some(self.interval_bindings.get_or_init(MergeBindings::new))
+                } else {
+                    None
+                };
                 let mut sole_reference = false;
                 let mut sawPassSample = false;
                 let aggregatedFilters = if somatic {
@@ -1799,7 +1925,10 @@ mod germline {
                 let mut ids=JObject::null();
                 let mut depth=0i32;
                 let mut buckets=Vec::new();
-                let genotypes=env.call_static_method("htsjdk/variant/variantcontext/GenotypesContext","create","()Lhtsjdk/variant/variantcontext/GenotypesContext;",&[])?.l()?;
+                let genotypes = match bindings {
+                    Some(bindings) => bindings.new_genotypes(env)?,
+                    None => env.call_static_method("htsjdk/variant/variantcontext/GenotypesContext","create","()Lhtsjdk/variant/variantcontext/GenotypesContext;",&[])?.l()?,
+                };
                 for pair in &pairs{
                     let add_depth=env.with_local_frame(32,|env|{
                         // With only the reference left HTSJDK isVariant() is false
@@ -1819,10 +1948,13 @@ mod germline {
                         } else {
                             ReferenceBlock::Keep
                         };
-                        self.germline.append_genotypes(env,&pair.vc,&pair.newAlleles,&targets,&genotypes,
+                        let samples = self.germline.append_genotypes(env,&pair.vc,&pair.newAlleles,&targets,&genotypes,
                             (options.samplesAreUniquified,options.useRemappedAllelesForGenotyping,discard_ref,
                              somatic.then_some(SomaticHeader { header: options.header, fields: &self.somatic_fields })))?;
-                        Ok::<_, MappingError>(calculateVCDepth(env,&pair.vc)?)
+                        Ok::<_, MappingError>(match bindings {
+                            Some(bindings) => calculate_depth(env, &pair.vc, &bindings.depth, samples.as_deref())?,
+                            None => calculateVCDepth(env, &pair.vc)?,
+                        })
                     })?;
                     depth=depth.wrapping_add(add_depth);
                     if loc.getStart(env)?!=invoke!(env,&pair.vc,"getStart","()I",&[])?.i()?{continue}
@@ -1841,7 +1973,10 @@ mod germline {
                     let sep=env.new_string(",")?;
                     env.call_static_method("java/lang/String","join","(Ljava/lang/CharSequence;Ljava/lang/Iterable;)Ljava/lang/String;",&[(&sep).into(),(&ids).into()])?.l()?
                 };
-                let b=env.new_object("htsjdk/variant/variantcontext/VariantContextBuilder","()V",&[])?;
+                let b = match bindings {
+                    Some(bindings) => bindings.variant_builder.create(env)?,
+                    None => env.new_object("htsjdk/variant/variantcontext/VariantContextBuilder","()V",&[])?,
+                };
                 invoke!(env,&b,"source","(Ljava/lang/String;)Lhtsjdk/variant/variantcontext/VariantContextBuilder;",&[(&source).into()])?;
                 invoke!(env,&b,"id","(Ljava/lang/String;)Lhtsjdk/variant/variantcontext/VariantContextBuilder;",&[(&id).into()])?;
                 invoke!(env,&b,"alleles","(Ljava/util/Collection;)Lhtsjdk/variant/variantcontext/VariantContextBuilder;",&[(&targets).into()])?;

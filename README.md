@@ -8,7 +8,7 @@ For a ported Java class, replace `src/main/java` with `src/main/rust` and `.java
 
 The native `IndexFeatureFile` command supports local paths and the default codecs in the pinned release. It uses the original HTSJDK index creators and writers. The Rust GATK codecs implement the feature locations consumed when building an index.
 
-The Rust library includes assembly-region traversal, read preparation, standard and adaptive pruning, dangling-branch recovery, and the single-input ReblockGVCF writer. The complete HaplotypeCaller and ReblockGVCF commands remain under development. Build the bridge to extract the original JGraphT, Guava, Commons Math and HTSJDK classes.
+The Rust backend includes the `ReblockGVCF` command. The library implements parts of HaplotypeCaller, including assembly, read realignment, PairHMM likelihoods, DRAGstr scoring and per-event genotyping. The complete HaplotypeCaller command is still under development. Build the bridge to extract the pinned third-party classes and native libraries from GATK 4.7.0.0.
 
 ## Build and run
 

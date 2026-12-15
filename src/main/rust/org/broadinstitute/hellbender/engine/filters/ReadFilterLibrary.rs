@@ -15,6 +15,10 @@ fn text_value(env: &mut JNIEnv, value: &JObject) -> Result<String> {
     crate::reference_types::text(env, value, "toString")
 }
 
+pub(crate) fn mateOnSameContigOrNoMappedMate(read: &mut ReadData) -> Result<bool> {
+    Ok(read.flags() & 1 == 0 || !read.mate_mapped()? || read.mapped()? && read.sameContig()?)
+}
+
 pub(crate) fn test(
     name: &str,
     read: &mut ReadData,
@@ -103,7 +107,7 @@ pub(crate) fn testWithDescriptor(
         "CigarContainsNoNOperator" => !read.cigarContainsNOperator()?,
         "NonZeroFragmentLengthReadFilter" => read.getFragmentLength()? != 0,
         "MateOnSameContigOrNoMappedMateReadFilter" => {
-            flags & 1 == 0 || !read.mate_mapped()? || read.mapped()? && read.sameContig()?
+            mateOnSameContigOrNoMappedMate(read)?
         }
         "MateDifferentStrandReadFilter" => {
             flags & 1 != 0

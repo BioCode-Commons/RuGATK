@@ -1,5 +1,7 @@
-//! Ordinary ReblockGVCF traversal, with genotype-level quality filtering disabled.
+//! Reblocking of hom-ref and variant records in a single-sample GVCF.
 #![allow(non_snake_case)]
+#[path = "ReblockGVCF/cli.rs"]
+pub mod cli;
 use crate::{instance_method::invoke, reference_types::HtsResult};
 use jni::{objects::JObject, JNIEnv};
 
@@ -78,9 +80,14 @@ mod header;
 mod variants;
 use genotypes::*;
 
-/// Inputs to the ordinary reblocking path (drop-low-quals disabled).
+/// Inputs to reblocking and optional single-sample regenotyping.
 #[derive(Default)]
 pub struct Options {
+    pub dropLowQuals: bool,
+    pub genotypeArgs:
+        crate::genotype_calculation_argument_collection::GenotypeCalculationArgumentCollection<
+            'static,
+        >,
     pub floorBlocks: bool,
     pub rgqThreshold: f64,
     pub treeScoreThreshold: f64,
@@ -98,6 +105,7 @@ pub const DEFAULT_GQ_BANDS: &[i32] = &[20, 100];
 pub struct ReblockGVCF<'r> {
     vcfWriter: Writer<'r>,
     annotationEngine: Engine,
+    genotypingEngine: crate::haplotype_caller_genotyping_engine::HaplotypeCallerGenotypingEngine,
     options: Options,
     alleleBasedLengthAnnots: Vec<String>,
 }
@@ -276,6 +284,18 @@ fn round(e: &mut JNIEnv, x: f64) -> HtsResult<i32> {
     )
 }
 impl ReblockGVCF<'_> {
+    fn createGenotypingEngine(
+        e: &mut JNIEnv,
+        options: &Options,
+    ) -> HtsResult<crate::haplotype_caller_genotyping_engine::HaplotypeCallerGenotypingEngine> {
+        let mut args = options.genotypeArgs.clone();
+        if !options.dropLowQuals {
+            args.standardConfidenceForCalling = 0.0;
+        }
+        crate::haplotype_caller_genotyping_engine::HaplotypeCallerGenotypingEngine::forGVCF(
+            e, &args,
+        )
+    }
     pub fn apply(&mut self, e: &mut JNIEnv, variant: &JObject) -> HtsResult<()> {
         e.with_local_frame(160,|e|{
  let nonref=nr(e)?;
@@ -342,6 +362,14 @@ impl ReblockGVCF<'_> {
                 }
             }
             let g = genotype(e, v)?;
+            if self.options.dropLowQuals
+                && (!invoke!(e, &g, "hasGQ", "()Z", &[])?.z()?
+                    || f64::from(invoke!(e, &g, "getGQ", "()I", &[])?.i()?)
+                        < self.options.rgqThreshold
+                    || invoke!(e, &g, "getGQ", "()I", &[])?.i()? == 0)
+            {
+                return Ok(());
+            }
             if !invoke!(e, &g, "hasPL", "()Z", &[])?.z()? {
                 if invoke!(e, &g, "hasGQ", "()Z", &[])?.z()? {
                     let msg=format!("PL is missing for hom ref genotype at at least one position for sample {}: {}:{}.  Using GQ to determine quality.",text(e,&g,"getSampleName")?,text(e,v,"getContig")?,pos(e,v)?);
@@ -366,6 +394,31 @@ impl ReblockGVCF<'_> {
             // Upstream also submits the original after handling an absent PL.
             return self.vcfWriter.add(e, v);
         }
+        let updated;
+        let v = if self.options.dropLowQuals
+            && depth(e, v)? > 0
+            && !self.isMonomorphicCallWithAlts(e, v)?
+        {
+            let called = self
+                .genotypingEngine
+                .calculateGenotypes(e, v)
+                .map_err(|err| {
+                    let site = |method, line| {
+                        crate::java_stack_trace::Site::new(OWNER, method, "ReblockGVCF.java", line)
+                    };
+                    site("apply", 344).native(site("regenotypeVC", 416).native(err))
+                })?;
+            if called.is_null() {
+                return Ok(());
+            }
+            let builder = vcBuilder(e, &called)?;
+            let annotations = self.subsetAnnotationsIfNecessary(e, v, &called)?;
+            setAttrs(e, &builder, &annotations)?;
+            updated = make(e, &builder)?;
+            &updated
+        } else {
+            v
+        };
         if self.shouldBeReblocked(e, v)? {
             if let Some(last) = self.overlappingEnd(e, v)? {
                 if end(e, v)? <= last {

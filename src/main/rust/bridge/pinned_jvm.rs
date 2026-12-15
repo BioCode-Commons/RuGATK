@@ -32,6 +32,13 @@ pub(crate) const GET_NORMAL_ARTIFACT_DATA_COMMAND: &str = concat!(
     include_str!("opencsv-release.sha256"),
     include_str!("get-normal-artifact-data-usage.sha256")
 );
+pub(crate) const REBLOCK_GVCF_COMMAND: &str = concat!(
+    include_str!("picard-release.sha256"),
+    include_str!("feature-release.sha256"),
+    include_str!("genomicsdb-release.sha256"),
+    include_str!("reblock-gvcf-usage.sha256")
+);
+
 pub(crate) const GENOTYPE_GVCFS_COMMAND: &str = concat!(
     include_str!("picard-release.sha256"),
     include_str!("feature-release.sha256"),
@@ -63,6 +70,7 @@ pub(crate) fn verified_classpath(dir: &Path, manifest: &str) -> Result<String, S
         || manifest == GET_PILEUP_SUMMARIES_COMMAND
         || manifest == CALCULATE_CONTAMINATION_COMMAND
         || manifest == GET_NORMAL_ARTIFACT_DATA_COMMAND
+        || manifest == REBLOCK_GVCF_COMMAND
         || manifest == GENOTYPE_GVCFS_COMMAND
         || manifest == GENOMICS_DB_IMPORT_COMMAND;
     if !use_hashlib || !verified_by_hashlib(&dir, manifest) {

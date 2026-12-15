@@ -6,6 +6,7 @@ use jni::{
     JNIEnv,
 };
 use std::{fmt, rc::Rc};
+#[derive(Clone)]
 pub struct BaseVertex {
     sequence: Rc<[u8]>,
     additionalInfo: String,
@@ -107,6 +108,7 @@ impl GraphObjects {
         })
     }
 }
+#[derive(Clone)]
 pub(crate) struct Identity {
     object: GlobalRef,
     pub hash: i32,

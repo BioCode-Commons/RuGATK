@@ -6,12 +6,21 @@ use std::{
     collections::BinaryHeap,
     ops::{Deref, DerefMut},
 };
+#[derive(Clone)]
 pub struct MultiSampleEdge {
     edge: BaseEdge,
     currentSingleSampleMultiplicity: i32,
     singleSampleCapacity: usize,
-    singleSampleMultiplicities: BinaryHeap<Reverse<i32>>,
+    singleSampleMultiplicities: SampleSupport,
     referencePathIndexes: Vec<i32>,
+}
+// With one pruning sample, the priority queue always contains the
+// largest support seen so far. Keep that single value inline.
+#[derive(Clone)]
+enum SampleSupport {
+    Base,
+    Best(i32),
+    Ranked(BinaryHeap<Reverse<i32>>),
 }
 impl Deref for MultiSampleEdge {
     type Target = BaseEdge;
@@ -32,8 +41,11 @@ impl MultiSampleEdge {
                 "singleSampleCapacity must be > 0 but found: {singleSampleCapacity}"
             )));
         }
-        let mut singleSampleMultiplicities = BinaryHeap::new();
-        singleSampleMultiplicities.push(Reverse(multiplicity));
+        let singleSampleMultiplicities = if singleSampleCapacity == 1 {
+            SampleSupport::Best(multiplicity)
+        } else {
+            SampleSupport::Ranked(BinaryHeap::from([Reverse(multiplicity)]))
+        };
         Ok(Self {
             edge,
             currentSingleSampleMultiplicity: multiplicity,
@@ -42,7 +54,22 @@ impl MultiSampleEdge {
             referencePathIndexes: Vec::new(),
         })
     }
+    // Edges synthesized during simplification are plain BaseEdges. Their
+    // pruning multiplicity follows add(), unlike per-sample queue support.
+    pub(crate) fn fromBaseEdge(edge: BaseEdge) -> Self {
+        Self {
+            edge,
+            currentSingleSampleMultiplicity: 0,
+            singleSampleCapacity: 0,
+            singleSampleMultiplicities: SampleSupport::Base,
+            referencePathIndexes: Vec::new(),
+        }
+    }
     pub fn copy(&self) -> HtsResult<Self> {
+        if matches!(self.singleSampleMultiplicities, SampleSupport::Base) {
+            return Ok(Self::fromBaseEdge(self.edge.copy()?));
+        }
+
         // The copy starts a new queue with the total support.
         Self::new(
             self.isRef(),
@@ -51,10 +78,15 @@ impl MultiSampleEdge {
         )
     }
     pub fn flushSingleSampleMultiplicity(&mut self) {
-        self.singleSampleMultiplicities
-            .push(Reverse(self.currentSingleSampleMultiplicity));
-        if self.singleSampleMultiplicities.len() > self.singleSampleCapacity {
-            self.singleSampleMultiplicities.pop();
+        match &mut self.singleSampleMultiplicities {
+            SampleSupport::Base => return,
+            SampleSupport::Best(best) => *best = (*best).max(self.currentSingleSampleMultiplicity),
+            SampleSupport::Ranked(queue) => {
+                queue.push(Reverse(self.currentSingleSampleMultiplicity));
+                if queue.len() > self.singleSampleCapacity {
+                    queue.pop();
+                }
+            }
         }
         self.currentSingleSampleMultiplicity = 0;
     }
@@ -65,12 +97,16 @@ impl MultiSampleEdge {
         Ok(())
     }
     pub fn getPruningMultiplicity(&self) -> i32 {
-        self.singleSampleMultiplicities
-            .peek()
-            .expect("initial support")
-            .0
+        match &self.singleSampleMultiplicities {
+            SampleSupport::Base => self.edge.getPruningMultiplicity(),
+            SampleSupport::Best(best) => *best,
+            SampleSupport::Ranked(queue) => queue.peek().expect("initial support").0,
+        }
     }
     pub fn getDotLabel(&self) -> String {
+        if matches!(self.singleSampleMultiplicities, SampleSupport::Base) {
+            return self.edge.getDotLabel();
+        }
         format!(
             "{}/{}",
             self.edge.getDotLabel(),

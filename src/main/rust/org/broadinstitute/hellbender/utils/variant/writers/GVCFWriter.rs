@@ -22,8 +22,8 @@ impl<B: ReferenceBlock> HeaderCombiner for BlockCombiner<B> {
     }
 }
 
-pub struct CombiningWriter<C: HeaderCombiner> {
-    pub(crate) underlyingWriter: GlobalRef,
+pub struct CombiningWriter<C: HeaderCombiner, W = GlobalRef> {
+    pub(crate) underlyingWriter: W,
     pub(crate) gvcfBlockCombiner: C,
 }
 impl GVCFWriter {
@@ -40,7 +40,7 @@ impl GVCFWriter {
         })
     }
 }
-impl<C: HeaderCombiner> CombiningWriter<C> {
+impl<C: HeaderCombiner, W: VariantContextWriter> CombiningWriter<C, W> {
     pub fn writeHeader(&mut self, env: &mut JNIEnv, header: &JObject) -> HtsResult<()> {
         self.gvcfBlockCombiner.addRangesToHeader(env, header)?;
         self.underlyingWriter.writeHeader(env, header)
@@ -84,7 +84,7 @@ impl<C: HeaderCombiner> CombiningWriter<C> {
         Ok(())
     }
 }
-impl<C: HeaderCombiner> VariantContextWriter for CombiningWriter<C> {
+impl<C: HeaderCombiner, W: VariantContextWriter> VariantContextWriter for CombiningWriter<C, W> {
     fn writeHeader(&mut self, e: &mut JNIEnv, h: &JObject) -> HtsResult<()> {
         self.writeHeader(e, h)
     }

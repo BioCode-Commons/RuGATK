@@ -7,6 +7,9 @@ pub struct MinimalGenotypingEngine {
     pub annotateAllSitesWithPLs: bool,
 }
 impl GenotypingPolicy for MinimalGenotypingEngine {
+    fn annotateAllSitesWithPLs(&self) -> bool {
+        self.annotateAllSitesWithPLs
+    }
     fn forceKeepAllele(&self, _allele: &JObject) -> bool {
         self.annotateAllSitesWithPLs
     }

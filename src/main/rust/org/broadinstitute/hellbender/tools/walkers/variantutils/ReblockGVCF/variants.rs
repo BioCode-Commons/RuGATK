@@ -128,6 +128,9 @@ impl ReblockGVCF<'_> {
                     contains(e, &list, &no)?
                 }
             {
+                if self.options.dropLowQuals {
+                    return Ok(JObject::null());
+                }
                 self.addLow(e, v)?;
                 return Ok(JObject::null());
             }
@@ -310,5 +313,30 @@ impl ReblockGVCF<'_> {
             self.vcfWriter.add(e, &block)?;
         }
         Ok(())
+    }
+}
+
+impl ReblockGVCF<'_> {
+    pub(super) fn subsetAnnotationsIfNecessary<'j>(
+        &self,
+        e: &mut JNIEnv<'j>,
+        original: &JObject,
+        regenotyped: &JObject,
+    ) -> HtsResult<JObject<'j>> {
+        if invoke!(e, regenotyped, "getNAlleles", "()I", &[])?.i()?
+            == invoke!(e, original, "getNAlleles", "()I", &[])?.i()?
+        {
+            return Ok(invoke!(e, original, "getAttributes", "()Ljava/util/Map;", &[])?.l()?);
+        }
+        let old = alleles(e, original)?;
+        let new = alleles(e, regenotyped)?;
+        let mut indices = Vec::new();
+        each(e, &new, |e, a| {
+            indices.push(index(e, &old, a)?);
+            Ok(())
+        })?;
+        let m = map(e)?;
+        self.composeUpdatedAnnotations(e, &m, original, &indices, regenotyped)?;
+        Ok(m)
     }
 }

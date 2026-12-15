@@ -565,6 +565,9 @@ pub(crate) mod subset {
     const GC: &str = "htsjdk/variant/variantcontext/GenotypesContext";
 
     pub(crate) enum GenotypeAssignmentMethod {
+        SetToNoCall,
+        KeepAssignment,
+        UsePosteriorProbabilities,
         SetToNoCallNoAnnotations,
         BestMatchToOriginal,
         PreferPLs,
@@ -753,6 +756,7 @@ pub(crate) mod subset {
     const SUM_GL_THRESH_NOCALL: f64 = -0.1;
 
     struct Assignment<'a, 'j> {
+        gpc: Option<&'a crate::genotype_prior_calculator::GenotypePriorCalculator>,
         method: GenotypeAssignmentMethod,
         targets: &'a JObject<'a>,
         linked: AlleleList<'j>,
@@ -768,6 +772,9 @@ pub(crate) mod subset {
             original: &JObject,
             likelihoods: &Likelihoods,
         ) -> HtsResult<()> {
+            if matches!(self.method, GenotypeAssignmentMethod::SetToNoCall) {
+                return Ok(germline::set_no_call(env,gb,ploidy)?);
+            }
             if matches!(self.method, GenotypeAssignmentMethod::BestMatchToOriginal) {
                 let view = crate::genotype_gvcfs_engine::GenotypeView::new(env, original)?;
                 return Ok(germline::makeGenotypeCall(
@@ -786,7 +793,25 @@ pub(crate) mod subset {
                 return Ok(());
             }
             match self.method {
-                GenotypeAssignmentMethod::BestMatchToOriginal => unreachable!(),
+                GenotypeAssignmentMethod::BestMatchToOriginal | GenotypeAssignmentMethod::SetToNoCall => unreachable!(),
+                GenotypeAssignmentMethod::KeepAssignment => {}
+                GenotypeAssignmentMethod::UsePosteriorProbabilities => {
+                    if let Some(gpc) = self.gpc {
+                        return crate::gatk_variant_context_utils::posterior::makeGenotypeCall(
+                            env, ploidy, gb, &likelihoods.gl, self.targets, gpc,
+                        );
+                    }
+                    use crate::java_stack_trace::Site;
+                    let mut error = crate::reference_types::Failure(3,
+                        "org.broadinstitute.hellbender.exceptions.GATKException: cannot uses posteriors without an genotype prior calculator present".into());
+                    const OWNER:&str="org.broadinstitute.hellbender.tools.walkers.genotyper.AlleleSubsettingUtils";
+                    for frame in [
+                        Site::new("org.broadinstitute.hellbender.utils.variant.GATKVariantContextUtils","makeGenotypeCall","GATKVariantContextUtils.java",373),
+                        Site::new(OWNER,"subsetAlleles","AlleleSubsettingUtils.java",133),
+                        Site::new(OWNER,"subsetAlleles","AlleleSubsettingUtils.java",48),
+                    ]{error=frame.native(error);}
+                    return Err(error);
+                }
                 GenotypeAssignmentMethod::PreferPLs | GenotypeAssignmentMethod::UsePLsToAssign => {
                     let Some(index) = likelihoods.assignment_index else {
                         let old =
@@ -1019,6 +1044,7 @@ pub(crate) mod subset {
         )?
         .i()?;
         let assign = Assignment {
+            gpc: None,
             method: GenotypeAssignmentMethod::UsePLsToAssign,
             targets: &targets,
             linked,
@@ -1144,6 +1170,22 @@ pub(crate) mod subset {
         assignment: GenotypeAssignmentMethod,
         allele_annotations: &[String],
     ) -> HtsResult<JObject<'j>> {
+        subsetAllelesWithCalculator::<REBLOCK>(
+            env, original, default_ploidy, alleles, targets, assignment, allele_annotations, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn subsetAllelesWithCalculator<'j, const REBLOCK: bool>(
+        env: &mut JNIEnv<'j>,
+        original: &JObject,
+        default_ploidy: i32,
+        alleles: &JObject,
+        targets: &JObject,
+        assignment: GenotypeAssignmentMethod,
+        allele_annotations: &[String],
+        gpc: Option<&crate::genotype_prior_calculator::GenotypePriorCalculator>,
+    ) -> HtsResult<JObject<'j>> {
         let invalid = |msg: &str| Failure(3, format!("java.lang.IllegalArgumentException: {msg}"));
         if original.is_null() {
             return Err(invalid("original GenotypesContext must not be null"));
@@ -1206,6 +1248,7 @@ pub(crate) mod subset {
         )?
         .i()?;
         let assignment = Assignment {
+            gpc,
             method: assignment,
             targets,
             linked: AlleleList::new(env)?,
@@ -1778,4 +1821,30 @@ mod somatic {
         }
         Ok(newGTs)
     }
+}
+
+/// The six-argument subsetAlleles overload with USE_POSTERIOR_PROBABILITIES.
+/// A missing calculator is diagnosed at assignment time, after the no-data check.
+#[cfg(feature = "htsjdk-jni")]
+#[allow(non_snake_case)]
+pub fn subsetAllelesWithPriors<'j>(
+    env: &mut jni::JNIEnv<'j>,
+    originalGs: &jni::objects::JObject,
+    defaultPloidy: i32,
+    originalAlleles: &jni::objects::JObject,
+    allelesToKeep: &jni::objects::JObject,
+    gpc: Option<&crate::genotype_prior_calculator::GenotypePriorCalculator>,
+) -> crate::reference_types::HtsResult<jni::objects::JObject<'j>> {
+    env.with_local_frame_returning_local(32, |env| {
+        subset::subsetAllelesWithCalculator::<false>(
+            env,
+            originalGs,
+            defaultPloidy,
+            originalAlleles,
+            allelesToKeep,
+            subset::GenotypeAssignmentMethod::UsePosteriorProbabilities,
+            &[],
+            gpc,
+        )
+    })
 }

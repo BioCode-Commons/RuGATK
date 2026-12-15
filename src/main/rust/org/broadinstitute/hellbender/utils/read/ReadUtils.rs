@@ -489,3 +489,167 @@ pub fn getReadBaseQualityAtReferenceCoordinate(
 pub fn isF2R1(isReverseStrand: bool, isFirstOfPair: bool) -> bool {
     isReverseStrand == isFirstOfPair
 }
+
+pub const DEFAULT_INSERTION_DELETION_QUAL: u8 = 45;
+pub const BQSR_BASE_INSERTION_QUALITIES: &str = "BI";
+pub const BQSR_BASE_DELETION_QUALITIES: &str = "BD";
+
+fn existing_indel_qualities(
+    read: &mut crate::sam_record_read::ReadData<'_, '_>,
+    tag: &str,
+    method: &'static str,
+    line: i32,
+) -> HtsResult<Option<Vec<u8>>> {
+    let encoded = read.attribute_as_java_string(tag)?;
+    let decoded = read.fastq_to_phred(&encoded).at_pending(
+        read.env,
+        Site::new(
+            "org.broadinstitute.hellbender.utils.read.ReadUtils",
+            method,
+            "ReadUtils.java",
+            line,
+        ),
+    )?;
+    if decoded.is_null() {
+        Ok(None)
+    } else {
+        Ok(Some(read.env.convert_byte_array(decoded)?))
+    }
+}
+
+pub(crate) fn getExistingBaseInsertionQualities(
+    read: &mut crate::sam_record_read::ReadData<'_, '_>,
+) -> HtsResult<Option<Vec<u8>>> {
+    existing_indel_qualities(
+        read,
+        BQSR_BASE_INSERTION_QUALITIES,
+        "getExistingBaseInsertionQualities",
+        825,
+    )
+}
+
+pub(crate) fn getBaseInsertionQualities(
+    read: &mut crate::sam_record_read::ReadData<'_, '_>,
+) -> HtsResult<Vec<u8>> {
+    match getExistingBaseInsertionQualities(read)? {
+        Some(qualities) => Ok(qualities),
+        None => Ok(vec![
+            DEFAULT_INSERTION_DELETION_QUAL;
+            read.getBaseQualityCount()?
+        ]),
+    }
+}
+
+pub(crate) fn getExistingBaseDeletionQualities(
+    read: &mut crate::sam_record_read::ReadData<'_, '_>,
+) -> HtsResult<Option<Vec<u8>>> {
+    existing_indel_qualities(
+        read,
+        BQSR_BASE_DELETION_QUALITIES,
+        "getExistingBaseDeletionQualities",
+        832,
+    )
+}
+
+pub(crate) fn getBaseDeletionQualities(
+    read: &mut crate::sam_record_read::ReadData<'_, '_>,
+) -> HtsResult<Vec<u8>> {
+    match getExistingBaseDeletionQualities(read)? {
+        Some(qualities) => Ok(qualities),
+        None => Ok(vec![
+            DEFAULT_INSERTION_DELETION_QUAL;
+            read.getBaseQualityCount()?
+        ]),
+    }
+}
+
+/// Trailing soft clips count only if some non-clipping operator precedes them.
+pub fn getSoftEnd(end: i32, cigar: &[CigarElement]) -> i32 {
+    let mut soft = end;
+    for e in cigar.iter().rev() {
+        match e.operator {
+            b'S' => soft = soft.wrapping_add(e.length),
+            b'H' => (),
+            _ => return soft,
+        }
+    }
+    end
+}
+
+/// Copy the underlying record, preserving its header, placement and read group.
+pub(crate) fn emptyRead<'j>(
+    read: &mut crate::sam_record_read::ReadData<'_, 'j>,
+) -> HtsResult<JObject<'j>> {
+    use jni::objects::JValue;
+    let env = &mut *read.env;
+    let copy = env
+        .call_method(&read.obj, "clone", "()Ljava/lang/Object;", &[])?
+        .l()?;
+    env.call_method(&copy, "setReadUnmappedFlag", "(Z)V", &[JValue::Bool(1)])?;
+    env.call_method(&copy, "setMappingQuality", "(I)V", &[JValue::Int(0)])?;
+    let blank = env.new_string("")?;
+    env.call_method(
+        &copy,
+        "setCigarString",
+        "(Ljava/lang/String;)V",
+        &[JValue::Object(&blank)],
+    )?;
+    for setter in ["setReadBases", "setBaseQualities"] {
+        let empty = env.new_byte_array(0)?;
+        env.call_method(&copy, setter, "([B)V", &[JValue::Object(&empty)])?;
+    }
+    env.call_method(&copy, "clearAttributes", "()V", &[])?;
+    let group = env
+        .call_method(
+            &read.obj,
+            "getAttribute",
+            "(S)Ljava/lang/Object;",
+            &[JValue::Short(i16::from_le_bytes(*b"RG"))],
+        )?
+        .l()?;
+    if !group.is_null() {
+        if !env.is_instance_of(&group, "java/lang/String")? {
+            return Err(Failure(3, "non-string RG tag".into()));
+        }
+        let key = env.new_string("RG")?;
+        env.call_method(
+            &copy,
+            "setAttribute",
+            "(Ljava/lang/String;Ljava/lang/Object;)V",
+            &[JValue::Object(&key), JValue::Object(&group)],
+        )?;
+    }
+    Ok(copy)
+}
+
+fn set_indel_qualities(
+    read: &mut crate::sam_record_read::ReadData<'_, '_>,
+    tag: &str,
+    values: &[u8],
+) -> HtsResult<()> {
+    let array = read.env.byte_array_from_slice(values)?;
+    let encoded = read
+        .env
+        .call_static_method(
+            "htsjdk/samtools/SAMUtils",
+            "phredToFastq",
+            "([B)Ljava/lang/String;",
+            &[jni::objects::JValue::Object(&array)],
+        )?
+        .l()?;
+    read.setStringAttribute(tag, &encoded)
+}
+
+pub(crate) fn setInsertionBaseQualities(
+    read: &mut crate::sam_record_read::ReadData<'_, '_>,
+    values: &[u8],
+) -> HtsResult<()> {
+    set_indel_qualities(read, BQSR_BASE_INSERTION_QUALITIES, values)
+}
+
+pub(crate) fn setDeletionBaseQualities(
+    read: &mut crate::sam_record_read::ReadData<'_, '_>,
+    values: &[u8],
+) -> HtsResult<()> {
+    set_indel_qualities(read, BQSR_BASE_DELETION_QUALITIES, values)
+}

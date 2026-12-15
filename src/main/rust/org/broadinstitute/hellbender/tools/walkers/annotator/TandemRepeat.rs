@@ -84,3 +84,43 @@ pub fn annotate<'j>(
         }
     })
 }
+
+pub fn getNumTandemRepeatUnitsForEvent<'j>(
+    env: &mut JNIEnv<'j>,
+    reference: &mut ReferenceContext<'_, 'j>,
+    event: &crate::haplotype_event::Event,
+) -> HtsResult<Option<TandemRepeatUnits>> {
+    let bases = reference.getBases(env)?;
+    let bases = env.auto_local(bases);
+    let window=reference.getWindow().ok_or_else(||Failure(3,"java.lang.NullPointerException: Cannot invoke \"org.broadinstitute.hellbender.utils.SimpleInterval.getStart()\" because the return value of \"org.broadinstitute.hellbender.engine.ReferenceContext.getWindow()\" is null".into()))?;
+    let offset = event
+        .getStart()
+        .wrapping_add(1)
+        .wrapping_sub(window.getStart());
+    env.with_local_frame(10, |env| {
+        let length = env.get_array_length(&*bases)?;
+        let suffix = env
+            .call_static_method(
+                "java/util/Arrays",
+                "copyOfRange",
+                "([BII)[B",
+                &[(&*bases).into(), offset.into(), length.into()],
+            )?
+            .l()?;
+        let remaining = env.convert_byte_array(JByteArray::from(suffix))?;
+        let alt = env
+            .call_static_method(
+                "java/util/Collections",
+                "singletonList",
+                "(Ljava/lang/Object;)Ljava/util/List;",
+                &[event.altAllele().into()],
+            )?
+            .l()?;
+        crate::gatk_variant_context_utils::tandem::getNumTandemRepeatUnitsForAlleles(
+            env,
+            event.refAllele(),
+            &alt,
+            &remaining,
+        )
+    })
+}

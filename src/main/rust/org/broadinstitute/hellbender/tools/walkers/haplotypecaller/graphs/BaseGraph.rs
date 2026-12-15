@@ -32,6 +32,60 @@ impl VertexKey for SeqVertex {
     }
 }
 type Id = usize;
+// Most k-mer vertices have just one edge in each direction. Keep
+// that index inline; branch points retain insertion order in a vector.
+#[derive(Clone)]
+enum IncidentEdges {
+    Empty,
+    Single(Id),
+    Branch(Vec<Id>),
+}
+impl std::ops::Deref for IncidentEdges {
+    type Target = [Id];
+    fn deref(&self) -> &[Id] {
+        match self {
+            Self::Empty => &[],
+            Self::Single(id) => std::slice::from_ref(id),
+            Self::Branch(ids) => ids,
+        }
+    }
+}
+impl IncidentEdges {
+    fn push(&mut self, id: Id) {
+        match self {
+            Self::Empty => *self = Self::Single(id),
+            Self::Single(first) => *self = Self::Branch(vec![*first, id]),
+            Self::Branch(ids) => ids.push(id),
+        }
+    }
+    fn clear(&mut self) {
+        match self {
+            Self::Branch(ids) => ids.clear(),
+            _ => *self = Self::Empty,
+        }
+    }
+    fn remove_and_reindex(&mut self, removed: Id) {
+        let keep = |id: &mut Id| {
+            if *id == removed {
+                return false;
+            }
+            if *id > removed {
+                *id -= 1;
+            }
+            true
+        };
+        match self {
+            Self::Empty => (),
+            Self::Single(id) => {
+                if !keep(id) {
+                    *self = Self::Empty;
+                }
+            }
+            Self::Branch(ids) => ids.retain_mut(keep),
+        }
+    }
+}
+#[derive(Clone)]
 pub struct Edge {
     pub source: Id,
     pub target: Id,
@@ -45,8 +99,8 @@ pub struct BaseGraph<V> {
     pub(crate) objects: GraphObjects,
     pub(crate) vertices: Vec<V>,
     pub(crate) edges: Vec<Edge>,
-    incoming: Vec<Vec<Id>>,
-    outgoing: Vec<Vec<Id>>,
+    incoming: Vec<IncidentEdges>,
+    outgoing: Vec<IncidentEdges>,
 }
 impl<V: VertexKey> BaseGraph<V> {
     pub fn new(env: &mut JNIEnv, kmerSize: i32) -> HtsResult<Self> {
@@ -139,7 +193,7 @@ impl<V: VertexKey> BaseGraph<V> {
         self.vertices.len() == 1
             || self.incoming[v]
                 .iter()
-                .chain(&self.outgoing[v])
+                .chain(self.outgoing[v].iter())
                 .any(|&i| self.edges[i].weight.isRef())
     }
     pub(crate) fn addVertex(&mut self, env: &mut JNIEnv, vertex: V) -> HtsResult<Id> {
@@ -165,8 +219,8 @@ impl<V: VertexKey> BaseGraph<V> {
             ));
         }
         self.vertices.push(vertex);
-        self.incoming.push(vec![]);
-        self.outgoing.push(vec![]);
+        self.incoming.push(IncidentEdges::Empty);
+        self.outgoing.push(IncidentEdges::Empty);
         Ok(id)
     }
     pub(crate) fn addEdge(
@@ -178,6 +232,16 @@ impl<V: VertexKey> BaseGraph<V> {
     ) -> HtsResult<bool> {
         let e = self.objects.token(env)?;
         let e = env.auto_local(e);
+        self.addEdgeWithKey(env, source, target, weight, &e)
+    }
+    pub(crate) fn addEdgeWithKey(
+        &mut self,
+        env: &mut JNIEnv,
+        source: Id,
+        target: Id,
+        weight: MultiSampleEdge,
+        e: &JObject,
+    ) -> HtsResult<bool> {
         let args = [
             jvalue {
                 l: self.vertices[source].graphKey().as_raw(),
@@ -222,6 +286,17 @@ impl BaseGraph<Vertex> {
         env: &mut JNIEnv,
         remove: &[bool],
     ) -> HtsResult<Vec<Option<Id>>> {
+        self.removeEdgesAndOrphans(env, remove, false)
+    }
+}
+
+impl<V: VertexKey> BaseGraph<V> {
+    fn removeEdgesAndOrphans(
+        &mut self,
+        env: &mut JNIEnv,
+        remove: &[bool],
+        preserveRefSource: bool,
+    ) -> HtsResult<Vec<Option<Id>>> {
         let mut keep = vec![false; self.vertices.len()];
         for (e, &discard) in self.edges.iter().zip(remove) {
             if discard {
@@ -245,29 +320,50 @@ impl BaseGraph<Vertex> {
                 keep[e.target] = true;
             }
         }
+        // A sole vertex is a reference source even without an incident edge.
+        if preserveRefSource && keep.len() == 1 {
+            keep[0] = true;
+        }
+        self.retainSubgraph(env, &keep, remove)
+    }
+    fn retainSubgraph(
+        &mut self,
+        env: &mut JNIEnv,
+        keep: &[bool],
+        remove: &[bool],
+    ) -> HtsResult<Vec<Option<Id>>> {
+        for (v, &alive) in self.vertices.iter().zip(keep) {
+            if !alive {
+                self.removeVertex(env, v)?;
+            }
+        }
+        Ok(self.compact(keep, remove))
+    }
+    fn removeVertex(&self, env: &mut JNIEnv, v: &V) -> HtsResult<()> {
+        if !invoke!(
+            env,
+            self.graph.as_obj(),
+            "removeVertex",
+            "(Ljava/lang/Object;)Z",
+            &[v.graphKey().into()]
+        )?
+        .z()?
+        {
+            return Err(Failure(3, "Missing vertex in JGraphT".into()));
+        }
+        Ok(())
+    }
+    pub(crate) fn compact(&mut self, keep: &[bool], remove: &[bool]) -> Vec<Option<Id>> {
         let mut ids = Vec::with_capacity(keep.len());
         let mut n = 0;
-        for (v, &alive) in self.vertices.iter().zip(&keep) {
+        for &alive in keep {
+            ids.push(alive.then_some(n));
             if alive {
-                ids.push(Some(n));
                 n += 1;
-            } else {
-                if !invoke!(
-                    env,
-                    self.graph.as_obj(),
-                    "removeVertex",
-                    "(Ljava/lang/Object;)Z",
-                    &[v.graphKey().into()]
-                )?
-                .z()?
-                {
-                    return Err(Failure(3, "Missing vertex in JGraphT".into()));
-                }
-                ids.push(None);
             }
         }
         if n == keep.len() && !remove.iter().any(|&x| x) {
-            return Ok(ids);
+            return ids;
         }
         let mut retained = keep.iter();
         self.vertices.retain(|_| *retained.next().unwrap());
@@ -284,8 +380,215 @@ impl BaseGraph<Vertex> {
             self.incoming[e.target].push(i);
             self.outgoing[e.source].push(i);
         }
-        Ok(ids)
+        ids
     }
+}
+
+impl BaseGraph<SeqVertex> {
+    pub(crate) fn removeAllVertices(
+        &mut self,
+        env: &mut JNIEnv,
+        vertices: &[Id],
+    ) -> HtsResult<Vec<Option<Id>>> {
+        let mut live = vec![true; self.vertices.len()];
+        for &v in vertices {
+            if live[v] {
+                self.removeVertex(env, &self.vertices[v])?;
+                live[v] = false;
+            }
+        }
+        let remove: Vec<_> = self
+            .edges
+            .iter()
+            .map(|e| !live[e.source] || !live[e.target])
+            .collect();
+        Ok(self.compact(&live, &remove))
+    }
+    pub(crate) fn edgeKey(&self, env: &mut JNIEnv, edge: Id) -> HtsResult<GlobalRef> {
+        let e = &self.edges[edge];
+        let token = invoke!(
+            env,
+            self.graph.as_obj(),
+            "getEdge",
+            "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+            &[
+                self.vertices[e.source].graphKey().into(),
+                self.vertices[e.target].graphKey().into()
+            ]
+        )?
+        .l()?;
+        let token = env.auto_local(token);
+        if token.is_null() {
+            return Err(Failure(3, "Missing edge in JGraphT".into()));
+        }
+        Ok(env.new_global_ref(&*token)?)
+    }
+    pub(crate) fn incomingVerticesOf(&self, v: Id) -> Vec<Id> {
+        self.incomingEdgesOf(v)
+            .iter()
+            .map(|&edge| self.getEdgeSource(edge))
+            .collect()
+    }
+    pub(crate) fn outgoingVerticesOf(&self, v: Id) -> Vec<Id> {
+        self.outgoingEdgesOf(v)
+            .iter()
+            .map(|&edge| self.getEdgeTarget(edge))
+            .collect()
+    }
+    pub(crate) fn addOrUpdateEdge(
+        &mut self,
+        env: &mut JNIEnv,
+        source: Id,
+        target: Id,
+        weight: MultiSampleEdge,
+    ) -> HtsResult<()> {
+        if let Some(&edge) = self
+            .outgoingEdgesOf(source)
+            .iter()
+            .find(|&&e| self.getEdgeTarget(e) == target)
+        {
+            self.edges[edge].weight.add(&weight);
+        } else {
+            self.addEdge(env, source, target, weight)?;
+        }
+        Ok(())
+    }
+    // JGraphT removes all incident edges as each vertex is removed. Update
+    // the adjacency lists of surviving neighbors now; the edge array and
+    // retired vertex slots are compacted once per zip pass.
+    pub(crate) fn removeLinearChain(
+        &mut self,
+        env: &mut JNIEnv,
+        chain: &[Id],
+        live: &mut [bool],
+    ) -> HtsResult<()> {
+        for &v in chain {
+            self.removeVertex(env, &self.vertices[v])?;
+            live[v] = false;
+        }
+        for &v in chain {
+            for &id in self.incoming[v].iter() {
+                let u = self.edges[id].source;
+                if live[u] {
+                    let retained: Vec<_> = self.outgoing[u]
+                        .iter()
+                        .copied()
+                        .filter(|&e| live[self.edges[e].target])
+                        .collect();
+                    self.outgoing[u].clear();
+                    for edge in retained {
+                        self.outgoing[u].push(edge);
+                    }
+                }
+            }
+            for &id in self.outgoing[v].iter() {
+                let u = self.edges[id].target;
+                if live[u] {
+                    let retained: Vec<_> = self.incoming[u]
+                        .iter()
+                        .copied()
+                        .filter(|&e| live[self.edges[e].source])
+                        .collect();
+                    self.incoming[u].clear();
+                    for edge in retained {
+                        self.incoming[u].push(edge);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Follow only non-reference edges upstream of the reference source
+    /// and downstream of the reference sink. Keep indices stable until the
+    /// entire removal set is known, including when a flank has a cycle.
+    pub fn cleanNonRefPaths(&mut self, env: &mut JNIEnv) -> HtsResult<()> {
+        let (Some(source), Some(sink)) = (
+            self.getReferenceSourceVertex(),
+            self.getReferenceSinkVertex(),
+        ) else {
+            return Ok(());
+        };
+        if self.isSource(source) && self.isSink(sink) {
+            return self.removeSingletonOrphanVertices(env);
+        }
+        let mut remove = vec![false; self.edges.len()];
+        for (start, forward) in [(source, false), (sink, true)] {
+            let mut pending = vec![start];
+            while let Some(v) = pending.pop() {
+                let indices = if forward {
+                    self.outgoingEdgesOf(v)
+                } else {
+                    self.incomingEdgesOf(v)
+                };
+                for &id in indices {
+                    if !remove[id] && !self.edges[id].weight.isRef() {
+                        remove[id] = true;
+                        pending.push(if forward {
+                            self.getEdgeTarget(id)
+                        } else {
+                            self.getEdgeSource(id)
+                        });
+                    }
+                }
+            }
+        }
+        self.removeEdgesAndOrphans(env, &remove, true)?;
+        Ok(())
+    }
+    fn isSingletonOrphan(&self, v: Id) -> bool {
+        self.isSource(v) && self.isSink(v) && !self.isRefSource(v)
+    }
+    pub fn removeSingletonOrphanVertices(&mut self, env: &mut JNIEnv) -> HtsResult<()> {
+        if !(0..self.vertices.len()).any(|v| self.isSingletonOrphan(v)) {
+            return Ok(());
+        }
+        let keep: Vec<_> = (0..self.vertices.len())
+            .map(|v| !self.isSingletonOrphan(v))
+            .collect();
+        self.retainSubgraph(env, &keep, &vec![false; self.edges.len()])?;
+        Ok(())
+    }
+    pub fn removeVerticesNotConnectedToRefRegardlessOfEdgeDirection(
+        &mut self,
+        env: &mut JNIEnv,
+    ) -> HtsResult<()> {
+        let mut keep = vec![false; self.vertices.len()];
+        if let Some(start) = self.getReferenceSourceVertex() {
+            let mut pending = vec![start];
+            keep[start] = true;
+            while let Some(v) = pending.pop() {
+                for u in self
+                    .incomingEdgesOf(v)
+                    .iter()
+                    .map(|&i| self.getEdgeSource(i))
+                    .chain(
+                        self.outgoingEdgesOf(v)
+                            .iter()
+                            .map(|&i| self.getEdgeTarget(i)),
+                    )
+                {
+                    if !keep[u] {
+                        keep[u] = true;
+                        pending.push(u);
+                    }
+                }
+            }
+        }
+        if keep.iter().all(|&b| b) {
+            return Ok(());
+        }
+        // JGraphT removeVertex also removes its incident edges.
+        let remove: Vec<_> = self
+            .edges
+            .iter()
+            .map(|e| !keep[e.source] || !keep[e.target])
+            .collect();
+        self.retainSubgraph(env, &keep, &remove)?;
+        Ok(())
+    }
+}
+
+impl BaseGraph<Vertex> {
     pub fn toSequenceGraph(&self, env: &mut JNIEnv) -> HtsResult<BaseGraph<SeqVertex>> {
         let mut graph = BaseGraph::new(env, self.kmerSize)?;
         graph.vertices.reserve_exact(self.vertices.len());
@@ -366,15 +669,7 @@ impl<V: VertexKey> BaseGraph<V> {
             return Err(Failure(3, "Missing edge in JGraphT".into()));
         }
         for group in self.incoming.iter_mut().chain(&mut self.outgoing) {
-            group.retain_mut(|i| {
-                if *i == index {
-                    return false;
-                }
-                if *i > index {
-                    *i -= 1;
-                }
-                true
-            });
+            group.remove_and_reindex(index);
         }
         Ok(self.edges.remove(index))
     }
@@ -451,5 +746,174 @@ impl crate::read_threading_graph::ReadThreadingGraph {
             return Err(Failure(3,format!("java.lang.IllegalStateException: Should have eliminated all but the reference {kind}, but found [{values}]")));
         }
         Ok(())
+    }
+}
+
+// BaseGraph.graphEquals ignores identities, weights and additional labels.
+// Preserve edge direction and the asymmetric vertex membership predicate.
+pub(crate) struct GraphSnapshot {
+    sequences: Vec<Vec<u8>>,
+    endpoints: Vec<(usize, usize)>,
+}
+impl BaseGraph<SeqVertex> {
+    pub(crate) fn snapshot(&self) -> GraphSnapshot {
+        GraphSnapshot {
+            sequences: self
+                .vertices
+                .iter()
+                .map(|v| v.getSequence().to_vec())
+                .collect(),
+            endpoints: self.edges.iter().map(|e| (e.source, e.target)).collect(),
+        }
+    }
+    pub(crate) fn graphEquals(&self, other: &GraphSnapshot) -> bool {
+        if self.vertices.len() != other.sequences.len() || self.edges.len() != other.endpoints.len()
+        {
+            return false;
+        }
+        let same = |e: &Edge, &(a, b): &(usize, usize)| {
+            self.vertices[e.source].getSequence() == other.sequences[a]
+                && self.vertices[e.target].getSequence() == other.sequences[b]
+        };
+        other
+            .sequences
+            .iter()
+            .all(|s| self.vertices.iter().any(|v| v.getSequence() == s))
+            && other
+                .endpoints
+                .iter()
+                .all(|p| self.edges.iter().any(|e| same(e, p)))
+            && self
+                .edges
+                .iter()
+                .all(|e| other.endpoints.iter().any(|p| same(e, p)))
+    }
+    pub fn removePathsNotConnectedToRef(&mut self, env: &mut JNIEnv) -> HtsResult<()> {
+        let (Some(source), Some(sink)) = (
+            self.getReferenceSourceVertex(),
+            self.getReferenceSinkVertex(),
+        ) else {
+            return Err(Failure(
+                3,
+                "java.lang.IllegalStateException: Graph must have ref source and sink vertices"
+                    .into(),
+            ));
+        };
+        let forward = self.reachable(source, true);
+        let backward = self.reachable(sink, false);
+        let remove: Vec<_> = (0..self.vertices.len())
+            .filter(|&i| !forward[i] || !backward[i])
+            .collect();
+        if !remove.is_empty() {
+            self.removeAllVertices(env, &remove)?;
+        }
+        for (kind, nodes) in [
+            ("sink", self.getSinks().collect::<Vec<_>>()),
+            ("source", self.getSources().collect::<Vec<_>>()),
+        ] {
+            if nodes.len() > 1 {
+                let values = nodes
+                    .into_iter()
+                    .map(|v| self.vertices[v].to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(Failure(3,format!("java.lang.IllegalStateException: Should have eliminated all but the reference {kind}, but found [{values}]")));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl BaseGraph<SeqVertex> {
+    // AbstractBaseGraph.clone copies the containers but shares vertex and
+    // edge keys. Remove cycle edges before discarding unreachable vertices.
+    pub(crate) fn cloneForSearch(
+        &self,
+        env: &mut JNIEnv,
+        discard: &[bool],
+        remove: &[bool],
+    ) -> HtsResult<(Self, Vec<Option<usize>>)> {
+        let graph = invoke!(
+            env,
+            self.graph.as_obj(),
+            "clone",
+            "()Ljava/lang/Object;",
+            &[]
+        )?
+        .l()?;
+        let graph = env.auto_local(graph);
+        let mut result = Self {
+            kmerSize: self.kmerSize,
+            graph: env.new_global_ref(&*graph)?,
+            addVertexId: self.addVertexId,
+            addEdgeId: self.addEdgeId,
+            objects: GraphObjects::new(env)?,
+            vertices: self.vertices.iter().map(SeqVertex::sharedKey).collect(),
+            edges: self.edges.clone(),
+            incoming: self.incoming.clone(),
+            outgoing: self.outgoing.clone(),
+        };
+        for (e, &reject) in self.edges.iter().zip(discard) {
+            if reject {
+                let key = invoke!(
+                    env,
+                    result.graph.as_obj(),
+                    "removeEdge",
+                    "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                    &[
+                        self.vertices[e.source].graphKey().into(),
+                        self.vertices[e.target].graphKey().into()
+                    ]
+                )?
+                .l()?;
+                let key = env.auto_local(key);
+                if key.is_null() {
+                    return Err(Failure(3, "Missing edge in JGraphT".into()));
+                }
+            }
+        }
+        let keep: Vec<_> = remove.iter().map(|b| !*b).collect();
+        let removed: Vec<_> = self
+            .edges
+            .iter()
+            .zip(discard)
+            .map(|(e, &reject)| reject || remove[e.source] || remove[e.target])
+            .collect();
+        let ids = result.retainSubgraph(env, &keep, &removed)?;
+        Ok((result, ids))
+    }
+}
+
+impl BaseGraph<SeqVertex> {
+    /// Bases of the reference path in an unlinked sequence graph. A path
+    /// contributing no vertices corresponds to the original null byte array.
+    pub fn getReferenceBytes(
+        &self,
+        fromVertex: Id,
+        toVertex: Id,
+        includeStart: bool,
+        includeStop: bool,
+    ) -> Option<Vec<u8>> {
+        let mut bases = None;
+        let mut append = |v: Id| {
+            bases
+                .get_or_insert_with(Vec::new)
+                .extend_from_slice(self.vertices[v].getAdditionalSequence(self.isSource(v)))
+        };
+        if includeStart {
+            append(fromVertex)
+        }
+        let mut next = self.getNextReferenceVertex(fromVertex, false, None);
+        while let Some(v) = next {
+            if v == toVertex {
+                if includeStop {
+                    append(v)
+                }
+                break;
+            }
+            append(v);
+            next = self.getNextReferenceVertex(v, false, None);
+        }
+        bases
     }
 }

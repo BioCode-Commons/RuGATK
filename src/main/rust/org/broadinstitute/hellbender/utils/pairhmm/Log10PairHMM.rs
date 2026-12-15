@@ -5,6 +5,9 @@
 //! Enable `jdk-math` and attach the scoring thread to the same JDK runtime
 //! used by GATK to provide its elementary math functions.
 
+#[cfg(feature = "htsjdk-jni")]
+#[path = "LoglessPairHMM.rs"]
+pub mod logless;
 #[path = "PairHMMModel.rs"]
 mod model;
 use crate::quality_utils;

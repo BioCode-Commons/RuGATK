@@ -361,44 +361,122 @@ mod genotyping {
         )?
         .d()
     }
-    pub fn log10SumLog10(env: &mut JNIEnv, values: &[f64]) -> Result<f64> {
-        if values.is_empty() {
-            return Ok(f64::NEG_INFINITY);
-        }
-        let mut maxIndex = 0;
-        for i in 1..values.len() {
-            if values[i] > values[maxIndex] {
-                maxIndex = i;
-            }
-        }
-        let max = values[maxIndex];
-        if max == f64::NEG_INFINITY {
-            return Ok(max);
-        }
-        let mut sum = 1.0;
-        for (i, &x) in values.iter().enumerate() {
-            if i != maxIndex && x != f64::NEG_INFINITY {
-                sum += pow10(env, x - max)?;
-            }
-        }
-        if sum.is_nan() || sum == f64::INFINITY {
-            env.throw_new(
-                "java/lang/IllegalArgumentException",
-                "log10 p: Values must be non-infinite and non-NAN",
-            )?;
-            return Err(Error::JavaException);
-        }
-        Ok(max
-            + if sum != 1.0 {
-                unary(env, "log10", sum)?
-            } else {
-                0.0
+    use jni::objects::{AutoLocal, JClass, JStaticMethodID};
+    use jni::signature::{Primitive, ReturnType};
+    use jni::sys::jvalue;
+
+    /// Keep the JDK class and its method IDs in the current site's JNI frame.
+    /// No floating point result or reference is carried over to the next site.
+    #[derive(Default)]
+    pub(crate) struct Log10Methods<'j> {
+        binding: Option<(AutoLocal<'j, JClass<'j>>, JStaticMethodID)>,
+        pow: std::cell::Cell<Option<JStaticMethodID>>,
+    }
+
+    impl<'j> Log10Methods<'j> {
+        // The first operation in the allele-frequency loop is log10(n).
+        // Resolve pow only if execution actually reaches its first use.
+        pub(crate) fn bind(env: &mut JNIEnv<'j>) -> Result<Self> {
+            let class = env.find_class("java/lang/Math")?;
+            let class = env.auto_local(class);
+            let id = env.get_static_method_id(&*class, "log10", "(D)D")?;
+            Ok(Self {
+                binding: Some((class, id)),
+                pow: std::cell::Cell::new(None),
             })
+        }
+
+        pub(crate) fn log10(&self, env: &mut JNIEnv, x: f64) -> Result<f64> {
+            let Some((class, id)) = &self.binding else {
+                return unary(env, "log10", x);
+            };
+            // SAFETY: bind resolved Math.log10(D)D on this retained class.
+            unsafe {
+                env.call_static_method_unchecked(
+                    &**class,
+                    *id,
+                    ReturnType::Primitive(Primitive::Double),
+                    &[jvalue { d: x }],
+                )?.d()
+            }
+        }
+
+        pub(crate) fn pow10(&self, env: &mut JNIEnv, x: f64) -> Result<f64> {
+            let Some((class, _)) = &self.binding else {
+                return pow10(env, x);
+            };
+            let id = match self.pow.get() {
+                Some(id) => id,
+                None => {
+                    let id = env.get_static_method_id(&**class, "pow", "(DD)D")?;
+                    self.pow.set(Some(id));
+                    id
+                }
+            };
+            // SAFETY: the same class owns Math.pow(DD)D; both operands are doubles.
+            unsafe {
+                env.call_static_method_unchecked(
+                    &**class,
+                    id,
+                    ReturnType::Primitive(Primitive::Double),
+                    &[jvalue { d: 10.0 }, jvalue { d: x }],
+                )?.d()
+            }
+        }
+
+        pub(crate) fn log10SumLog10(&self, env: &mut JNIEnv, values: &[f64]) -> Result<f64> {
+            if values.is_empty() {
+                return Ok(f64::NEG_INFINITY);
+            }
+            let mut maxIndex = 0;
+            for i in 1..values.len() {
+                if values[i] > values[maxIndex] {
+                    maxIndex = i;
+                }
+            }
+            let max = values[maxIndex];
+            if max == f64::NEG_INFINITY {
+                return Ok(max);
+            }
+            let mut sum = 1.0;
+            for (i, &x) in values.iter().enumerate() {
+                if i != maxIndex && x != f64::NEG_INFINITY {
+                    sum += self.pow10(env, x - max)?;
+                }
+            }
+            if sum.is_nan() || sum == f64::INFINITY {
+                env.throw_new(
+                    "java/lang/IllegalArgumentException",
+                    "log10 p: Values must be non-infinite and non-NAN",
+                )?;
+                return Err(Error::JavaException);
+            }
+            Ok(max
+                + if sum != 1.0 {
+                    self.log10(env, sum)?
+                } else {
+                    0.0
+                })
+        }
+        pub(crate) fn log10SumLog10Pair(&self, env: &mut JNIEnv, a: f64, b: f64) -> Result<f64> {
+            let (hi, lo) = if a > b { (a, b) } else { (b, a) };
+            let inner = 1.0 + self.pow10(env, lo - hi)?;
+            Ok(hi + self.log10(env, inner)?)
+        }
+        pub(crate) fn normalizeLog10(&self, env: &mut JNIEnv, values: &mut [f64]) -> Result<()> {
+            let sum = self.log10SumLog10(env, values)?;
+            for x in values {
+                *x -= sum;
+            }
+            Ok(())
+        }
+    }
+
+    pub fn log10SumLog10(env: &mut JNIEnv, values: &[f64]) -> Result<f64> {
+        Log10Methods::default().log10SumLog10(env, values)
     }
     pub fn log10SumLog10Pair(env: &mut JNIEnv, a: f64, b: f64) -> Result<f64> {
-        let (hi, lo) = if a > b { (a, b) } else { (b, a) };
-        let inner = 1.0 + pow10(env, lo - hi)?;
-        Ok(hi + unary(env, "log10", inner)?)
+        Log10Methods::default().log10SumLog10Pair(env, a, b)
     }
     pub fn log10SumLog10Triple(env: &mut JNIEnv, a: f64, b: f64, c: f64) -> Result<f64> {
         let (hi, first, second) = if a >= b && a >= c {
@@ -412,13 +490,11 @@ mod genotyping {
         Ok(hi + unary(env, "log10", inner)?)
     }
     pub fn normalizeLog10(env: &mut JNIEnv, values: &mut [f64]) -> Result<()> {
-        let sum = log10SumLog10(env, values)?;
-        for x in values {
-            *x -= sum;
-        }
-        Ok(())
+        Log10Methods::default().normalizeLog10(env, values)
     }
 }
+#[cfg(feature = "htsjdk-jni")]
+pub(crate) use genotyping::Log10Methods;
 #[cfg(feature = "htsjdk-jni")]
 pub use genotyping::{
     log10SumLog10, log10SumLog10Pair, log10SumLog10Triple, normalizeLog10, pow10,
@@ -584,4 +660,40 @@ pub(crate) fn digamma(
 pub fn fastBernoulliEntropy(p: f64) -> f64 {
     let product = p * (1.0 - p);
     product * (11.0 + 33.0 * product) / (2.0 + 20.0 * product)
+}
+
+/// The lowercase-s overload used on either side of a posterior maximum.
+/// Sum the other terms starting at zero, then add one (unlike log10SumLog10).
+#[cfg(feature = "htsjdk-jni")]
+#[allow(non_snake_case)]
+pub(crate) fn log10sumLog10(
+    env: &mut jni::JNIEnv,
+    values: &[f64],
+) -> crate::reference_types::HtsResult<f64> {
+    use crate::{index_range::IndexRange, natural_log_utils::unary, reference_types::Failure};
+    if values.len() < 2 {
+        return Ok(values.first().copied().unwrap_or(f64::NEG_INFINITY));
+    }
+    let best = maxElementIndex(values)?;
+    let max = values[best];
+    if max == f64::NEG_INFINITY {
+        return Ok(max);
+    }
+    let range = IndexRange::new(0, values.len() as i32).map_err(|m| Failure(3, m))?;
+    let sum = 1.0
+        + range.try_sum(|i| {
+            if i as usize == best {
+                Ok(0.0)
+            } else {
+                pow10(env, values[i as usize] - max)
+            }
+        })?;
+    if sum.is_nan() || sum == f64::INFINITY {
+        return Err(Failure(
+            3,
+            "java.lang.IllegalArgumentException: log10p values must be non-infinite and non-NAN"
+                .into(),
+        ));
+    }
+    Ok(max + unary(env, "log10", sum)?)
 }

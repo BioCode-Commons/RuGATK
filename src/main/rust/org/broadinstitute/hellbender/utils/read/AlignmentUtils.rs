@@ -158,6 +158,14 @@ pub fn normalizeAlleles(
     maxShift: i32,
     trim: bool,
 ) -> Result<(i32, i32), AlignmentError> {
+    normalizeSlices(sequences, bounds, maxShift, trim)
+}
+fn normalizeSlices(
+    sequences: &[impl AsRef<[u8]>],
+    bounds: &mut [std::ops::Range<i32>],
+    maxShift: i32,
+    trim: bool,
+) -> Result<(i32, i32), AlignmentError> {
     if sequences.is_empty() {
         return Err(AlignmentError::IllegalArgument(
             "The collection is empty: collection must not be null or empty.".into(),
@@ -174,12 +182,13 @@ pub fn normalizeAlleles(
         ));
     }
     fn same_base(
-        sequences: &[Vec<u8>],
+        sequences: &[impl AsRef<[u8]>],
         bounds: &[std::ops::Range<i32>],
         position: impl Fn(&std::ops::Range<i32>) -> i32,
     ) -> Result<bool, AlignmentError> {
         let mut first = None;
         for (sequence, bound) in sequences.iter().zip(bounds) {
+            let sequence = sequence.as_ref();
             let index = position(bound);
             let base = sequence.get(index as usize).ok_or_else(|| {
                 AlignmentError::ArrayIndexOutOfBounds(format!(
@@ -254,4 +263,629 @@ pub fn countHighQualitySoftClips<R: crate::pileup_element::PileupReadQualities +
         }
     }
     Ok(count)
+}
+
+#[cfg(all(feature = "htsjdk-jni", feature = "jdk-math"))]
+pub(crate) fn unclippedReadLength(read: &mut crate::sam_record_read::ReadData) -> HtsResult<i32> {
+    use crate::instance_method::invoke;
+    let cigar = read.getCigar()?;
+    let count = invoke!(read.env, &cigar, "numCigarElements", "()I", &[])?.i()?;
+    let mut softClippedBases = 0i32;
+    for i in 0..count {
+        let e = invoke!(
+            read.env,
+            &cigar,
+            "getCigarElement",
+            "(I)Lhtsjdk/samtools/CigarElement;",
+            &[i.into()]
+        )?
+        .l()?;
+        let op = invoke!(
+            read.env,
+            &e,
+            "getOperator",
+            "()Lhtsjdk/samtools/CigarOperator;",
+            &[]
+        )?
+        .l()?;
+        if invoke!(read.env, &op, "isClipping", "()Z", &[])?.z()?
+            && invoke!(read.env, &op, "consumesReadBases", "()Z", &[])?.z()?
+        {
+            softClippedBases =
+                softClippedBases.wrapping_add(invoke!(read.env, &e, "getLength", "()I", &[])?.i()?);
+        }
+        read.env.delete_local_ref(op)?;
+        read.env.delete_local_ref(e)?;
+    }
+    Ok((read.getLength()? as i32).wrapping_sub(softClippedBases))
+}
+
+pub fn getNumHardClippedBases(cigar: &[CigarElement]) -> i32 {
+    cigar
+        .iter()
+        .filter(|e| e.operator == b'H')
+        .fold(0i32, |n, e| n.wrapping_add(e.length))
+}
+
+#[cfg(feature = "htsjdk-jni")]
+pub use crate::cigar_builder::CigarBuilderResult;
+#[cfg(feature = "htsjdk-jni")]
+use crate::reference_types::{Failure, HtsResult};
+
+/// Project an inclusive reference span onto a haplotype. An endpoint in
+/// a deletion has no matching base. Internal insertions remain in the slice.
+#[cfg(feature = "htsjdk-jni")]
+pub fn getBasesCoveringRefInterval<'a>(
+    refStart: i32,
+    refEnd: i32,
+    bases: &'a [u8],
+    basesStartOnRef: i32,
+    cigar: &[CigarElement],
+) -> HtsResult<Option<&'a [u8]>> {
+    use crate::haplotype_event::invalid;
+    if refStart < 0 || refEnd < refStart {
+        return Err(invalid(&format!(
+            "Bad start {refStart} and/or stop {refEnd}"
+        )));
+    }
+    if basesStartOnRef < 0 {
+        return Err(invalid(&format!(
+            "BasesStartOnRef must be >= 0 but got {basesStartOnRef}"
+        )));
+    }
+    let description = || {
+        cigar
+            .iter()
+            .map(|el| format!("{}{}", el.length, char::from(el.operator)))
+            .collect::<String>()
+    };
+    let length = cigar
+        .iter()
+        .filter(|el| el.consumes_read_bases)
+        .fold(0i32, |n, el| n.wrapping_add(el.length));
+    if bases.len() != length as usize {
+        return Err(invalid(&format!(
+            "Mismatch in length between reference bases {} and cigar length {}",
+            bases.len(),
+            description()
+        )));
+    }
+    let mut pos = basesStartOnRef;
+    let mut offset = 0i32;
+    let mut first = -1;
+    let mut last = -1;
+    for el in cigar {
+        let end = pos.wrapping_add(el.length);
+        match el.operator {
+            b'I' => offset = offset.wrapping_add(el.length),
+            b'M' | b'X' | b'=' => {
+                if (pos..end).contains(&refStart) {
+                    first = offset + (refStart - pos);
+                }
+                if (pos..end).contains(&refEnd) {
+                    last = offset + (refEnd - pos);
+                    break;
+                }
+                offset = offset.wrapping_add(el.length);
+                pos = end;
+            }
+            b'D' => {
+                if (pos..end).contains(&refStart) || (pos..end).contains(&refEnd) {
+                    return Ok(None);
+                }
+                pos = end;
+            }
+            op => {
+                return Err(Failure(
+                    3,
+                    format!(
+                        "java.lang.IllegalStateException: Unsupported operator {}{}",
+                        el.length,
+                        char::from(op)
+                    ),
+                ))
+            }
+        }
+    }
+    if first < 0 || last < 0 {
+        return Err(Failure(3,format!("java.lang.IllegalStateException: Never found start {first} or stop {last} given cigar {}",description())));
+    }
+    Ok(Some(&bases[first as usize..=last as usize]))
+}
+
+#[cfg(feature = "htsjdk-jni")]
+pub fn trimCigarByReference(
+    cigar: &[CigarElement],
+    start: i32,
+    end: i32,
+) -> HtsResult<CigarBuilderResult> {
+    trimCigar(cigar, start, end, true)
+}
+
+#[cfg(feature = "htsjdk-jni")]
+pub fn trimCigarByBases(
+    cigar: &[CigarElement],
+    start: i32,
+    end: i32,
+) -> HtsResult<CigarBuilderResult> {
+    trimCigar(cigar, start, end, false)
+}
+
+#[cfg(feature = "htsjdk-jni")]
+fn trimCigar(
+    cigar: &[CigarElement],
+    start: i32,
+    end: i32,
+    byReference: bool,
+) -> HtsResult<CigarBuilderResult> {
+    use crate::{cigar_builder::CigarBuilder, haplotype_event::invalid};
+    if start < 0 {
+        return Err(invalid("start position can't be negative"));
+    }
+    if end < start {
+        return Err(invalid(&format!("end {end} is before start {start}")));
+    }
+    let mut builder = CigarBuilder::default();
+    let mut elementEnd = 0i32;
+    let stop = end.wrapping_add(1);
+    for &el in cigar {
+        let elementStart = elementEnd;
+        let consumes = if byReference {
+            el.consumes_reference_bases
+        } else {
+            el.consumes_read_bases
+        };
+        if consumes {
+            elementEnd = elementStart.wrapping_add(el.length);
+        }
+        // Keep zero-width elements on both boundaries.
+        if elementEnd < start || (elementEnd == start && elementStart < start) {
+            continue;
+        }
+        if elementStart > end && elementEnd > stop {
+            break;
+        }
+        let length = if elementEnd == elementStart {
+            el.length
+        } else {
+            stop.min(elementEnd) - start.max(elementStart)
+        };
+        builder.add(CigarElement { length, ..el })?;
+    }
+    if elementEnd <= end {
+        return Err(invalid(&format!(
+            "cigar elements don't reach end position (inclusive) {end}"
+        )));
+    }
+    builder.makeAndRecordDeletionsRemovedResult()
+}
+
+#[cfg(feature = "htsjdk-jni")]
+pub use indels::leftAlignIndels;
+#[cfg(feature = "htsjdk-jni")]
+mod indels {
+    use super::{normalizeSlices, CigarElement};
+    use crate::{
+        cigar_builder::{CigarBuilder, CigarBuilderResult},
+        cigar_utils::operation,
+        kmer::invalid,
+        reference_types::HtsResult,
+    };
+    pub fn leftAlignIndels(
+        cigar: &[CigarElement],
+        reference: &[u8],
+        read: &[u8],
+        readStart: i32,
+    ) -> HtsResult<CigarBuilderResult> {
+        if readStart < 0 {
+            return Err(invalid(
+                "read start within reference base array must be non-negative",
+            ));
+        }
+        let Some(last) = cigar
+            .iter()
+            .rposition(|e| matches!(e.operator, b'I' | b'D'))
+        else {
+            return Ok(CigarBuilderResult {
+                cigar: cigar.to_vec(),
+                leading: 0,
+                trailing: 0,
+            });
+        };
+        let refEnd = |c: &[CigarElement]| {
+            readStart
+                + c.iter()
+                    .filter(|e| e.consumes_reference_bases)
+                    .map(|e| e.length)
+                    .sum::<i32>()
+        };
+        if refEnd(&cigar[..=last]) > reference.len() as i32 {
+            return Err(invalid("read goes past end of reference"));
+        }
+        let mut reversed = Vec::with_capacity(cigar.len());
+        let mut ranges = [refEnd(cigar), read.len() as i32].map(|p| p..p);
+        // Pending indels remain in the two half-open ranges until an alignment
+        // block absorbs the shift or we run out of bases to its left.
+        for (n, &el) in cigar.iter().enumerate().rev() {
+            let consumes = [el.consumes_reference_bases, el.consumes_read_bases];
+            let isIndel = matches!(el.operator, b'D' | b'I');
+            if isIndel || ranges.iter().all(|r| r.start == r.end) {
+                for (r, used) in ranges.iter_mut().zip(consumes) {
+                    if used {
+                        r.start -= el.length;
+                        if !isIndel {
+                            r.end = r.start;
+                        }
+                    }
+                }
+                if !isIndel {
+                    reversed.push(el)
+                }
+                continue;
+            }
+            let aligned = matches!(el.operator, b'M' | b'=' | b'X');
+            let limit = if aligned { el.length } else { 0 };
+            let (left, right) =
+                normalizeSlices(&[reference, read], &mut ranges, limit, true).map_err(invalid)?;
+            reversed.push(operation(b'M', right));
+            let extra = (-left).max(0);
+            let remaining = el.length - left.max(0);
+            if n == 0 || left < limit || !aligned {
+                for ((r, used), op) in ranges.iter_mut().zip(consumes).zip(*b"DI") {
+                    reversed.push(operation(op, r.end - r.start));
+                    r.start -= extra + if used { remaining } else { 0 };
+                    r.end = r.start;
+                }
+            }
+            reversed.push(operation(b'M', extra));
+            reversed.push(CigarElement {
+                length: remaining,
+                ..el
+            });
+        }
+        if ranges[1].start != 0 {
+            return Err(invalid(
+                "Given cigar does not account for all bases of the read",
+            ));
+        }
+        for (r, op) in ranges.iter().zip(*b"DI") {
+            reversed.push(operation(op, r.end - r.start))
+        }
+        let mut builder = CigarBuilder::default();
+        for el in reversed.into_iter().rev() {
+            builder.add(el)?;
+        }
+        builder.makeAndRecordDeletionsRemovedResult()
+    }
+}
+
+#[cfg(all(feature = "htsjdk-jni", feature = "jdk-math"))]
+pub use realignment::{applyCigarToCigar, createReadAlignedToRef, HAPLOTYPE_TAG};
+
+#[cfg(all(feature = "htsjdk-jni", feature = "jdk-math"))]
+mod realignment {
+    use super::{leftAlignIndels, trimCigarByBases, CigarElement};
+    use crate::{
+        cigar_builder::CigarBuilder,
+        cigar_utils::operation,
+        haplotype::Haplotype,
+        instance_method::invoke,
+        pairhmm_input_score_imputator::PairHMMReadAdapter,
+        read_clipper::hardClipPairHMMRead,
+        reference_types::{Failure, HtsResult},
+        smith_waterman::{OverhangStrategy, Parameters},
+        smith_waterman_aligner::SmithWatermanAligner,
+    };
+    use jni::{
+        objects::{GlobalRef, JObject, JString, JValue},
+        JNIEnv,
+    };
+    use std::fmt::Write;
+
+    pub const HAPLOTYPE_TAG: &str = "HC";
+
+    fn readStartOnReferenceHaplotype(
+        haplotypeVsRefCigar: &[CigarElement],
+        start: i32,
+    ) -> HtsResult<i32> {
+        if start == 0 {
+            return Ok(0);
+        }
+        let mut reference = 0;
+        let mut hap = 0;
+        for element in haplotypeVsRefCigar {
+            if element.consumes_reference_bases {
+                reference += element.length;
+            }
+            if element.consumes_read_bases {
+                hap += element.length;
+            }
+            if hap >= start {
+                return Ok(reference
+                    - if element.consumes_reference_bases {
+                        hap - start
+                    } else {
+                        0
+                    });
+            }
+        }
+        Err(Failure(
+            3,
+            "java.lang.IllegalArgumentException: Cigar doesn't reach the read start".into(),
+        ))
+    }
+
+    fn appendClippedElementsFromCigarToCigar(
+        aligned: &[CigarElement],
+        original: &[CigarElement],
+    ) -> HtsResult<Vec<CigarElement>> {
+        let mut first = 0;
+        let mut last = original
+            .len()
+            .checked_sub(1)
+            .ok_or_else(|| Failure(3, "java.lang.NullPointerException".into()))?;
+        while first != last && matches!(original[first].operator, b'S' | b'H') {
+            first += 1
+        }
+        while first != last && matches!(original[last].operator, b'S' | b'H') {
+            last -= 1
+        }
+        Ok([&original[..first], aligned, &original[last + 1..]].concat())
+    }
+
+    /// GATK's CigarPairTransform groups EQ and X with M, and S with I.
+    fn getTransformer(a: u8, b: u8) -> HtsResult<(Option<u8>, i32, i32)> {
+        let group = |op| match op {
+            b'=' | b'X' => b'M',
+            b'S' => b'I',
+            _ => op,
+        };
+        Ok(match (group(a), group(b)) {
+            (b'M', b'M') => (Some(b'M'), 1, 1),
+            (b'M', b'I') => (Some(b'I'), 1, 1),
+            (b'M' | b'D', b'D') => (Some(b'D'), 0, 1),
+            (b'D', b'M') => (Some(b'D'), 1, 1),
+            (b'D', b'I') => (None, 1, 1),
+            (b'I', b'M' | b'I' | b'D') => (Some(b'I'), 1, 0),
+            _ => {
+                return Err(Failure(
+                    3,
+                    format!(
+                        "java.lang.IllegalStateException: No transformer for operators {} and {}",
+                        char::from(a),
+                        char::from(b)
+                    ),
+                ))
+            }
+        })
+    }
+
+    pub fn applyCigarToCigar(
+        first: &[CigarElement],
+        second: &[CigarElement],
+    ) -> HtsResult<Vec<CigarElement>> {
+        let mut builder = CigarBuilder::default();
+        let (mut i, mut j, mut x, mut y) = (0, 0, 0, 0);
+        while i < first.len() && j < second.len() {
+            let (a, b) = (&first[i], &second[j]);
+            let (op, advance12, advance23) = getTransformer(a.operator, b.operator)?;
+            if let Some(op) = op {
+                builder.add(operation(op, 1))?;
+            }
+            x += advance12;
+            y += advance23;
+            if x == a.length {
+                i += 1;
+                x = 0
+            }
+            if y == b.length {
+                j += 1;
+                y = 0
+            }
+        }
+        builder.make()
+    }
+
+    fn readLength(cigar: &[CigarElement]) -> i32 {
+        cigar
+            .iter()
+            .filter(|x| x.consumes_read_bases)
+            .map(|x| x.length)
+            .sum()
+    }
+    fn cigarText(cigar: &[CigarElement]) -> String {
+        let mut text = String::new();
+        for e in cigar {
+            write!(text, "{}{}", e.length, char::from(e.operator)).unwrap();
+        }
+        text
+    }
+    fn swCigar(env: &mut JNIEnv, cigar: &JObject) -> HtsResult<Vec<CigarElement>> {
+        let mut builder = CigarBuilder::default();
+        let count = invoke!(env, cigar, "numCigarElements", "()I", &[])?.i()?;
+        for i in 0..count {
+            let e = invoke!(
+                env,
+                cigar,
+                "getCigarElement",
+                "(I)Lhtsjdk/samtools/CigarElement;",
+                &[i.into()]
+            )?
+            .l()?;
+            let length = invoke!(env, &e, "getLength", "()I", &[])?.i()?;
+            let op = invoke!(
+                env,
+                &e,
+                "getOperator",
+                "()Lhtsjdk/samtools/CigarOperator;",
+                &[]
+            )?
+            .l()?;
+            let token = env
+                .call_static_method(
+                    "htsjdk/samtools/CigarOperator",
+                    "enumToCharacter",
+                    "(Lhtsjdk/samtools/CigarOperator;)B",
+                    &[(&op).into()],
+                )?
+                .b()?;
+            builder.add(operation(token as u8, length))?;
+            env.delete_local_ref(op)?;
+            env.delete_local_ref(e)?;
+        }
+        builder.make()
+    }
+    fn setPosition(env: &mut JNIEnv, read: &JObject, start: i32) -> HtsResult<()> {
+        let contig = JString::from(
+            invoke!(env, read, "getReferenceName", "()Ljava/lang/String;", &[])?.l()?,
+        );
+        let star = env.new_string("*")?;
+        if contig.is_null()
+            || invoke!(
+                env,
+                &star,
+                "equals",
+                "(Ljava/lang/Object;)Z",
+                &[(&contig).into()]
+            )?
+            .z()?
+            || start < 1
+        {
+            let name = if contig.is_null() {
+                String::from("null")
+            } else {
+                env.get_string(&contig)?.into()
+            };
+            return Err(Failure(3,format!("java.lang.IllegalArgumentException: contig must be non-null and not equal to *, and start must be >= 1\nContig: {name}\nStart: {start}")));
+        }
+        invoke!(
+            env,
+            read,
+            "setReferenceName",
+            "(Ljava/lang/String;)V",
+            &[(&contig).into()]
+        )?;
+        invoke!(env, read, "setAlignmentStart", "(I)V", &[start.into()])?;
+        invoke!(env, read, "setReadUnmappedFlag", "(Z)V", &[JValue::Bool(0)])?;
+        Ok(())
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn createReadAlignedToRef(
+        env: &mut JNIEnv,
+        adapter: &PairHMMReadAdapter,
+        originalRead: &GlobalRef,
+        haplotype: &Haplotype,
+        refHaplotype: &Haplotype,
+        referenceStart: i32,
+        isInformative: bool,
+        aligner: &mut SmithWatermanAligner,
+        parameters: Parameters,
+    ) -> HtsResult<GlobalRef> {
+        if haplotype.getCigar().is_none() {
+            return Err(Failure(
+                3,
+                "java.lang.IllegalArgumentException: The input is null".into(),
+            ));
+        }
+        if referenceStart < 1 {
+            return Err(Failure(3,format!("java.lang.IllegalArgumentException: reference start much be >= 1 but got {referenceStart}")));
+        }
+        env.with_local_frame(128, |env| {
+            let orig = originalRead.as_obj();
+            let obj = env.new_local_ref(orig)?;
+            let clipped = hardClipPairHMMRead(adapter, env, obj)?;
+            let length = invoke!(env, orig, "getReadLength", "()I", &[])?.i()?;
+            let bases = adapter.read(env, clipped)?.0.getBasesNoCopy()?;
+            let soft = length - bases.len() as i32;
+            let alignment = aligner
+                .align(
+                    env,
+                    haplotype.getBases(),
+                    &bases,
+                    parameters,
+                    OverhangStrategy::SoftClip,
+                )
+                .map_err(|e| Failure(3, e.to_string()))?;
+            let offset = alignment.getAlignmentOffset();
+            if offset == -1 {
+                return Ok(originalRead.clone());
+            }
+            let sw = swCigar(env, alignment.getCigar())?;
+            let copy = invoke!(env, orig, "clone", "()Ljava/lang/Object;", &[])?.l()?;
+            if isInformative {
+                let key = env.new_string(HAPLOTYPE_TAG)?;
+                let hash = haplotype.hashCode(env)?;
+                let value = env
+                    .call_static_method(
+                        "java/lang/Integer",
+                        "valueOf",
+                        "(I)Ljava/lang/Integer;",
+                        &[hash.into()],
+                    )?
+                    .l()?;
+                invoke!(
+                    env,
+                    &copy,
+                    "setAttribute",
+                    "(Ljava/lang/String;Ljava/lang/Object;)V",
+                    &[(&key).into(), (&value).into()]
+                )?;
+            }
+            let padded = haplotype.getConsolidatedPaddedCigar(1000)?;
+            let start = readStartOnReferenceHaplotype(&padded, offset)?;
+            let absolute = referenceStart
+                .wrapping_add(haplotype.getAlignmentStartHapwrtRef())
+                .wrapping_add(start);
+            let hap = trimCigarByBases(&padded, offset, readLength(&padded) - 1)?;
+            let projected = applyCigarToCigar(&sw, hap.getCigar())?;
+            let left = leftAlignIndels(&projected, refHaplotype.getBases(), &bases, start)?;
+            setPosition(
+                env,
+                &copy,
+                absolute.wrapping_add(left.getLeadingDeletionBasesRemoved()),
+            )?;
+            let obj = env.new_local_ref(orig)?;
+            let original = adapter
+                .read(env, obj)?
+                .0
+                .getCigarElementsWith(|name, len| {
+                    operation(
+                        if name == "EQ" {
+                            b'='
+                        } else {
+                            name.as_bytes()[0]
+                        },
+                        len,
+                    )
+                })?;
+            let new = appendClippedElementsFromCigarToCigar(left.getCigar(), &original)?;
+            let text = env.new_string(cigarText(&new))?;
+            let cigar = env
+                .call_static_method(
+                    "htsjdk/samtools/TextCigarCodec",
+                    "decode",
+                    "(Ljava/lang/String;)Lhtsjdk/samtools/Cigar;",
+                    &[(&text).into()],
+                )?
+                .l()?;
+            invoke!(
+                env,
+                &copy,
+                "setCigar",
+                "(Lhtsjdk/samtools/Cigar;)V",
+                &[(&cigar).into()]
+            )?;
+            if readLength(left.getCigar()) + soft != length {
+                return Err(Failure(
+                    3,
+                    format!(
+                        "Cigar {} with read length {} != read length {length}",
+                        cigarText(left.getCigar()),
+                        readLength(left.getCigar())
+                    ),
+                ));
+            }
+            Ok(env.new_global_ref(copy)?)
+        })
+    }
 }

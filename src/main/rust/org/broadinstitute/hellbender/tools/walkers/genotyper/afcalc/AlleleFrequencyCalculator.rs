@@ -7,7 +7,7 @@ use crate::{
     genotype_index_calculator::in_process::{alleleCountsToIndex, genotypeCount},
     genotype_utils::{approximateDiploidLikelihoods, genotypeIsUsableForAFCalculation},
     instance_method::invoke,
-    math_utils::{log10SumLog10, log10SumLog10Pair, normalizeLog10, pow10},
+    math_utils::{normalizeLog10, pow10, Log10Methods},
     natural_log_utils::unary,
     reference_types::HtsResult,
 };
@@ -115,14 +115,15 @@ fn genotypeIndicesWithOnlyRefAndSpanDel(
 // particular, neither the input likelihoods nor the iterated frequencies
 // are invariant. Keep reading those from the current genotype/iteration.
 #[derive(Default)]
-struct SiteConstants {
+struct SiteConstants<'j> {
+    math: Log10Methods<'j>,
     diploid_count: Option<i32>,
     log10_e: Option<f64>,
     log10_copies: [Option<f64>; 2],
     diploid_combinations: [Option<f64>; 2],
 }
 
-impl SiteConstants {
+impl SiteConstants<'_> {
     fn count(&mut self, env: &mut JNIEnv, ploidy: i32, allele_count: i32) -> HtsResult<i32> {
         if ploidy != 2 {
             return Ok(genotypeCount(env, ploidy, allele_count)?);
@@ -138,7 +139,7 @@ impl SiteConstants {
         if let Some(value) = self.log10_e {
             return Ok(value);
         }
-        let value = unary(env, "log10", std::f64::consts::E)?;
+        let value = self.math.log10(env, std::f64::consts::E)?;
         self.log10_e = Some(value);
         Ok(value)
     }
@@ -163,13 +164,13 @@ impl SiteConstants {
     }
     fn log10_count(&mut self, env: &mut JNIEnv, count: u32) -> HtsResult<f64> {
         if !(1..=2).contains(&count) {
-            return Ok(unary(env, "log10", f64::from(count))?);
+            return Ok(self.math.log10(env, f64::from(count))?);
         }
         let slot = &mut self.log10_copies[count as usize - 1];
         if let Some(value) = *slot {
             return Ok(value);
         }
-        let value = unary(env, "log10", f64::from(count))?;
+        let value = self.math.log10(env, f64::from(count))?;
         *slot = Some(value);
         Ok(value)
     }
@@ -179,7 +180,7 @@ fn log10NormalizedGenotypePosteriors(
     env: &mut JNIEnv,
     g: &JObject,
     frequencies: &[f64],
-    site: &mut SiteConstants,
+    site: &mut SiteConstants<'_>,
 ) -> HtsResult<Vec<f64>> {
     let alleleCount = frequencies.len() as i32;
     let likelihoods = if invoke!(env, g, "hasLikelihoods", "()Z", &[])?.z()? {
@@ -243,7 +244,7 @@ fn log10NormalizedGenotypePosteriors(
         });
         posteriors.push(combination + like + weighted);
     }
-    normalizeLog10(env, &mut posteriors)?;
+    site.math.normalizeLog10(env, &mut posteriors)?;
     Ok(posteriors)
 }
 
@@ -251,7 +252,7 @@ fn effectiveAlleleCounts(
     env: &mut JNIEnv,
     genotypes: &JObject,
     frequencies: &[f64],
-    site: &mut SiteConstants,
+    site: &mut SiteConstants<'_>,
 ) -> HtsResult<Vec<f64>> {
     let mut result = vec![f64::NEG_INFINITY; frequencies.len()];
     crate::genotyping_engine::forEach(env, genotypes, |env, g| {
@@ -268,13 +269,13 @@ fn effectiveAlleleCounts(
             for &(a, count) in gac.allele_counts() {
                 let value = p + site.log10_count(env, count)?;
                 let current = &mut result[a as usize];
-                *current = log10SumLog10Pair(env, *current, value)?;
+                *current = site.math.log10SumLog10Pair(env, *current, value)?;
             }
         }
         Ok(())
     })?;
     for v in &mut result {
-        *v = pow10(env, *v)?;
+        *v = site.math.pow10(env, *v)?;
     }
     Ok(result)
 }
@@ -378,8 +379,11 @@ impl AlleleFrequencyCalculator {
             Ok(())
         })?;
         let mut alleleCounts = vec![0.; n];
-        let mut frequencies = vec![-unary(env, "log10", n as f64)?; n];
-        let mut site = SiteConstants::default();
+        let mut site = SiteConstants {
+            math: Log10Methods::bind(env)?,
+            ..SiteConstants::default()
+        };
+        let mut frequencies = vec![-site.math.log10(env, n as f64)?; n];
         let mut difference = f64::INFINITY;
         while difference > THRESHOLD_FOR_ALLELE_COUNT_CONVERGENCE {
             let newCounts = effectiveAlleleCounts(env, &genotypes, &frequencies, &mut site)?;
@@ -409,7 +413,7 @@ impl AlleleFrequencyCalculator {
     }
 
     fn finish<'j>(
-        site: &mut SiteConstants,
+        site: &mut SiteConstants<'_>,
         env: &mut JNIEnv<'j>,
         alleles: &JObject,
         genotypes: &JObject,
@@ -463,7 +467,7 @@ impl AlleleFrequencyCalculator {
                     };
                     entries.push(*p);
                 }
-                let sum = log10SumLog10(env, &entries)?;
+                let sum = site.math.log10SumLog10(env, &entries)?;
                 noVariant += minimumZero(env, sum)?;
             }
             if n == 2 && !spanning {
@@ -486,7 +490,7 @@ impl AlleleFrequencyCalculator {
                 gac.for_each_absent_allele_index(n as u32, |a| absent[a as usize].push(*p))?;
             }
             for (total, values) in zero.iter_mut().zip(&absent) {
-                let sum = log10SumLog10(env, values)?;
+                let sum = site.math.log10SumLog10(env, values)?;
                 *total += minimumZero(env, sum)?;
             }
             Ok(())

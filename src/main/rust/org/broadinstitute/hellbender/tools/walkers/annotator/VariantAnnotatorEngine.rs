@@ -1,4 +1,4 @@
-//! Annotation construction and VCF descriptions for GenotypeGVCFs.
+//! Annotation construction, dispatch and VCF descriptions.
 //! Its comparison feature inputs and requested expressions are empty.
 #![allow(non_snake_case)]
 use crate::java_stack_trace::{AtJavaSite, Site};
@@ -565,6 +565,92 @@ pub struct LikelihoodInputs {
     pub readHaplotypeAlleleLikelihoods: bool,
 }
 
+/// Immutable read evidence for the current variant. The row indices use VC
+/// allele order; strand access uses sample and evidence order in the matrices.
+pub struct ReadLikelihoods<'a> {
+    pub variant: &'a crate::per_allele_annotation::Variant<'a>,
+    pub likelihoods: &'a crate::per_allele_annotation::Likelihoods<'a>,
+    pub isReverse: &'a dyn Fn(usize, usize) -> bool,
+    pub rankSum: &'a crate::mann_whitney_u::MannWhitneyU,
+}
+
+impl ReadLikelihoods<'_> {
+    /// Standard read INFO annotations. Leave other annotations to the caller.
+    fn addInfo(
+        &self,
+        env: &mut JNIEnv,
+        name: &str,
+        vc: &JObject,
+        info: &JObject,
+    ) -> HtsResult<bool> {
+        use crate::annotation_values::put;
+        use crate::per_allele_annotation::PerAlleleAnnotation;
+        use crate::rank_sum_test::RankSumTest;
+        let rank = match name {
+            "BaseQualityRankSumTest" => Some(RankSumTest::BaseQuality),
+            "MappingQualityRankSumTest" => Some(RankSumTest::MappingQuality),
+            "ReadPosRankSumTest" => Some(RankSumTest::ReadPosition),
+            "ClippingRankSumTest" => Some(RankSumTest::Clipping),
+            "LikelihoodRankSumTest" => Some(RankSumTest::Likelihood),
+            _ => None,
+        };
+        if let Some(test) = rank {
+            let values = test.annotateWithLikelihoods(
+                env, vc, Some((self.variant, self.likelihoods)), self.rankSum,
+            )?;
+            putAll(env, info, &values)?;
+            return Ok(true);
+        }
+
+        let annotation: &dyn PerAlleleAnnotation = match name {
+            "BaseQuality" => &crate::base_quality::BaseQuality,
+            "MappingQuality" => &crate::mapping_quality::MappingQuality,
+            "ReadPosition" => &crate::read_position::ReadPosition,
+            "FragmentLength" => &crate::fragment_length::FragmentLength,
+            "Coverage" => {
+                let matrices: Vec<_> = self.likelihoods.samples.iter().map(|s| s.likelihoods).collect();
+                let values = crate::coverage::annotateWithLikelihoods(env, vc, Some(&matrices))?;
+                putAll(env, info, &values)?;
+                return Ok(true);
+            }
+            "AS_StrandBiasMutectAnnotation" => {
+                if let Some((key, counts)) = crate::as_strand_bias_mutect_annotation::annotate(
+                    env, self.variant, Some(self.likelihoods), self.isReverse,
+                )? {
+                    let value = env.new_string(counts)?;
+                    put(env, info, key, &value)?;
+                }
+                return Ok(true);
+            }
+            "BaseQualityHistogram" => {
+                if let Some((key, bins)) = crate::base_quality_histogram::annotate(
+                    env, self.variant, Some(self.likelihoods),
+                )? {
+                    // BaseQualityHistogram returns an ArrayList<Integer>, unlike
+                    // the primitive arrays emitted by PerAlleleAnnotation.
+                    let list = env.new_object("java/util/ArrayList", "(I)V", &[(bins.len() as i32).into()])?;
+                    for count in bins {
+                        let value = env.call_static_method(
+                            "java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;", &[count.into()],
+                        )?.l()?;
+                        let value = env.auto_local(value);
+                        invoke!(env, &list, "add", "(Ljava/lang/Object;)Z", &[(&*value).into()])?.z()?;
+                    }
+                    put(env, info, key, &list)?;
+                }
+                return Ok(true);
+            }
+            _ => return Ok(false),
+        };
+        if let Some((key, values)) = annotation.annotate(env, self.variant, Some(self.likelihoods))? {
+            let array = env.new_int_array(values.len() as i32)?;
+            env.set_int_array_region(&array, 0, &values)?;
+            put(env, info, key, &array)?;
+        }
+        Ok(true)
+    }
+}
+
 impl VariantAnnotatorEngine {
     pub fn annotateContext<'j>(
         &self,
@@ -582,7 +668,18 @@ impl VariantAnnotatorEngine {
         inputs: LikelihoodInputs,
         ops: &mut impl AnnotationCalls<'j>,
     ) -> HtsResult<JObject<'j>> {
-        self.annotateContextImpl(env, vc, inputs, None, ops)
+        self.annotateContextImpl(env, vc, inputs, None, None, ops)
+    }
+
+    pub fn annotateContextWithReadLikelihoods<'j>(
+        &self,
+        env: &mut JNIEnv<'j>,
+        vc: &JObject,
+        inputs: LikelihoodInputs,
+        reads: &ReadLikelihoods,
+        ops: &mut impl AnnotationCalls<'j>,
+    ) -> HtsResult<JObject<'j>> {
+        self.annotateContextImpl(env, vc, inputs, Some(reads), None, ops)
     }
 
     /// The traversal interval belongs to the current locus, not the
@@ -596,7 +693,7 @@ impl VariantAnnotatorEngine {
         ops: &mut impl AnnotationCalls<'j>,
     ) -> HtsResult<JObject<'j>> {
         self.annotateContextImpl(
-            env, vc, LikelihoodInputs::default(), Some((manager, interval)), ops,
+            env, vc, LikelihoodInputs::default(), None, Some((manager, interval)), ops,
         ).at_pending(env, annotationSite("annotateContext", 338))
     }
 
@@ -605,6 +702,7 @@ impl VariantAnnotatorEngine {
         env: &mut JNIEnv<'j>,
         vc: &JObject,
         inputs: LikelihoodInputs,
+        reads: Option<&ReadLikelihoods>,
         features: Option<(&mut FeatureManager, Option<&SimpleInterval>)>,
         ops: &mut impl AnnotationCalls<'j>,
     ) -> HtsResult<JObject<'j>> {
@@ -633,7 +731,7 @@ impl VariantAnnotatorEngine {
         )?
         .l()?;
         let newVC = env.auto_local(newVC);
-        let attributes = self.addInfoAnnotations(env, vc, &newVC, inputs, ops)
+        let attributes = self.addInfoAnnotations(env, vc, &newVC, inputs, reads, ops)
             .at_pending(env, annotationSite("annotateContext", 367))?;
         let attributes = env.auto_local(attributes);
         let updated = invoke!(
@@ -689,6 +787,7 @@ impl VariantAnnotatorEngine {
         vc: &JObject,
         newVC: &JObject,
         inputs: LikelihoodInputs,
+        reads: Option<&ReadLikelihoods>,
         ops: &mut impl AnnotationCalls<'j>,
     ) -> HtsResult<JObject<'j>> {
         let attrs = invoke!(env, newVC, "getAttributes", "()Ljava/util/Map;", &[])?.l()?;
@@ -707,6 +806,14 @@ impl VariantAnnotatorEngine {
                 } else {
                     InfoMode::Standard
                 };
+                if let (false, InfoMode::Standard, Some(evidence)) = (self.noReadLikelihoods, mode, reads) {
+                    let handled = env.with_local_frame(16, |env| {
+                        evidence.addInfo(env, annotation.name, newVC, &info)
+                    }).at_pending(env, annotationSite("addInfoAnnotations", 394))?;
+                    if handled {
+                        continue;
+                    }
+                }
                 let values = match (self.noReadLikelihoods, mode, annotation.name, &self.founderIds) {
                     (true, InfoMode::Standard, "UniqueAltReadCount", _) => {
                         crate::unique_alt_read_count::annotateWithoutLikelihoods(env, newVC)

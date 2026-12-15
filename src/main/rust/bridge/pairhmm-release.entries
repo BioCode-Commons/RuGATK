@@ -1,0 +1,12 @@
+com/intel/gkl/IntelGKLUtils.class
+com/intel/gkl/native/libgkl_pairhmm.dylib
+com/intel/gkl/native/libgkl_pairhmm.so
+com/intel/gkl/native/libgkl_pairhmm_omp.so
+com/intel/gkl/native/libgkl_utils.dylib
+com/intel/gkl/native/libgkl_utils.so
+com/intel/gkl/pairhmm/IntelPairHmm.class
+com/intel/gkl/pairhmm/IntelPairHmmOMP.class
+org/broadinstitute/gatk/nativebindings/pairhmm/HaplotypeDataHolder.class
+org/broadinstitute/gatk/nativebindings/pairhmm/PairHMMNativeArguments.class
+org/broadinstitute/gatk/nativebindings/pairhmm/PairHMMNativeBinding.class
+org/broadinstitute/gatk/nativebindings/pairhmm/ReadDataHolder.class

@@ -35,6 +35,10 @@ impl CalledHaplotypeSet {
     pub fn len(&self) -> usize {
         self.entries.len()
     }
+    pub fn contains(&self, haplotype: &crate::haplotype::Haplotype) -> bool {
+        self.entries.iter().any(|h| haplotype.equals(&h.borrow()))
+    }
+
     pub fn add(&mut self, env: &mut JNIEnv, haplotype: &SharedHaplotype) -> HtsResult<bool> {
         let h = haplotype.borrow();
         let hash = h.hashCode(env)?;

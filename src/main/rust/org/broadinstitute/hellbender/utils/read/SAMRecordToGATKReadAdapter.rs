@@ -230,29 +230,7 @@ impl<'a, 'j> ReadData<'a, 'j> {
         }
     }
     pub(crate) fn hasAttribute(&mut self, name: Option<&str>) -> HtsResult<bool> {
-        use crate::java_stack_trace::{AtJavaSite, Site};
-        let site = |line| {
-            Site::new(
-                "org.broadinstitute.hellbender.utils.read.SAMRecordToGATKReadAdapter",
-                "hasAttribute",
-                "SAMRecordToGATKReadAdapter.java",
-                line,
-            )
-        };
-        crate::read_utils::assertAttributeNameIsLegal(self.env, name)
-            .at_pending(self.env, site(606))?;
-        let key = self.env.new_string(name.unwrap_or_default())?;
-        Ok(!self
-            .env
-            .call_method(
-                &self.obj,
-                "getAttribute",
-                "(Ljava/lang/String;)Ljava/lang/Object;",
-                &[(&key).into()],
-            )
-            .at_pending(self.env, site(607))?
-            .l()?
-            .is_null())
+        self.attributes().hasAttribute(name)
     }
     pub(crate) fn new(
         env: &'a mut JNIEnv<'j>,
@@ -754,6 +732,10 @@ impl<'a, 'j> ReadData<'a, 'j> {
         self.copyArray(self.methods.quals)
     }
 
+    fn attributes(&mut self) -> Attributes<'_, 'j, 'j> {
+        Attributes { env: self.env, obj: &self.obj, methods: Some(self.methods) }
+    }
+
     fn checkedAttributeValue(
         &mut self,
         name: &str,
@@ -761,96 +743,15 @@ impl<'a, 'j> ReadData<'a, 'j> {
         validation_line: i32,
         lookup_line: i32,
     ) -> HtsResult<JObject<'j>> {
-        use crate::java_stack_trace::{AtJavaSite, Site};
-        let site = |line| Site::new(
-            "org.broadinstitute.hellbender.utils.read.SAMRecordToGATKReadAdapter",
-            method,
-            "SAMRecordToGATKReadAdapter.java",
-            line,
-        );
-        crate::read_utils::assertAttributeNameIsLegal(self.env, Some(name))
-            .at_pending(self.env, site(validation_line))?;
-        self.attributeValue(name).at_pending(self.env, site(lookup_line))
+        self.attributes().checkedAttributeValue(name, method, validation_line, lookup_line)
     }
 
     fn attributeValue(&mut self, name: &str) -> HtsResult<JObject<'j>> {
-        // Optical duplicate, original quality and edit distance use fixed tags.
-        // Cache its JNI binding for this traversal only. Attribute values still
-        // come from each record via the original virtual getAttribute(String).
-        if let Some(binding) = match name {
-            "NM" => Some(&self.methods.edit_distance_tag),
-            "OD" => Some(&self.methods.optical_tag),
-            "OQ" => Some(&self.methods.original_qualities_tag),
-            _ => None,
-        } {
-            if binding.get().is_none() {
-                let key = self.env.auto_local(self.env.new_string(name)?);
-                let key = self.env.new_global_ref(&key)?;
-                let id = self.env.get_method_id(
-                    SAM, "getAttribute", "(Ljava/lang/String;)Ljava/lang/Object;",
-                )?;
-                let _ = binding.set((id, key));
-            }
-            let (id, key) = binding.get().expect("initialized SAM tag");
-            // SAFETY: SamReader yields SAMRecords, and the retained String
-            // and object result match the method descriptor resolved above.
-            return Ok(unsafe {
-                callObject(self.env, &self.obj, *id, &[jvalue { l: key.as_obj().as_raw() }])?
-            });
-        }
-        let key = self.env.new_string(name)?;
-        Ok(self
-            .env
-            .call_method(
-                &self.obj,
-                "getAttribute",
-                "(Ljava/lang/String;)Ljava/lang/Object;",
-                &[(&key).into()],
-            )?
-            .l()?)
+        self.attributes().attributeValue(name)
     }
 
     pub(crate) fn getAttributeAsInteger(&mut self, name: &str) -> HtsResult<Option<i32>> {
-        use crate::java_stack_trace::{AtJavaSite, Site};
-        let site = |line| Site::new(
-            "org.broadinstitute.hellbender.utils.read.SAMRecordToGATKReadAdapter",
-            "getAttributeAsInteger", "SAMRecordToGATKReadAdapter.java", line,
-        );
-        let value = self.checkedAttributeValue(name, "getAttributeAsInteger", 612, 613)?;
-        if value.is_null() {
-            return Ok(None);
-        }
-        if self.env.is_instance_of(&value, "java/lang/Integer")? {
-            return Ok(Some(
-                self.env.call_method(value, "intValue", "()I", &[])?.i()?,
-            ));
-        }
-        let text = self
-            .env
-            .call_method(value, "toString", "()Ljava/lang/String;", &[]).at_pending(self.env, site(623))?
-            .l()?;
-        match self.env.call_static_method(
-            "java/lang/Integer",
-            "parseInt",
-            "(Ljava/lang/String;)I",
-            &[(&text).into()],
-        ).at_pending(self.env, site(623)) {
-            Ok(v) => Ok(Some(v.i()?)),
-            Err(e) if self.env.exception_check()? => {
-                let thrown = self.env.exception_occurred()?;
-                self.env.exception_clear()?;
-                if self
-                    .env
-                    .is_instance_of(&thrown, "java/lang/NumberFormatException")?
-                {
-                    return Err(GATKException::ReadAttributeTypeMismatch(name, "integer")
-                        .raise(self.env, &thrown, site(626))?);
-                }
-                self.env.throw(thrown)?;
-                Err(e)
-            }
-            Err(e) => Err(e),
-        }
+        self.attributes().getAttributeAsInteger(name)
     }
 
     pub(crate) fn getAttributeAsByteArray(&mut self, name: &str) -> HtsResult<Option<Vec<u8>>> {
@@ -1107,4 +1008,143 @@ pub(crate) fn hardClipAttributes(
         })?;
     }
     Ok(())
+}
+
+// Reading attributes from an already retained SAMRecord does not require
+// decoding flags or constructing the rest of a ReadData adapter.
+pub(crate) struct Attributes<'a, 'j, 'r> {
+    env: &'a mut JNIEnv<'j>,
+    obj: &'a JObject<'r>,
+    methods: Option<&'a Methods>,
+}
+
+impl<'a, 'j, 'r> Attributes<'a, 'j, 'r> {
+    #[cfg(feature = "jdk-math")]
+    pub(crate) fn new(env: &'a mut JNIEnv<'j>, obj: &'a JObject<'r>) -> Self {
+        Self { env, obj, methods: None }
+    }
+
+    pub(crate) fn hasAttribute(&mut self, name: Option<&str>) -> HtsResult<bool> {
+        use crate::java_stack_trace::{AtJavaSite, Site};
+        let site = |line| {
+            Site::new(
+                "org.broadinstitute.hellbender.utils.read.SAMRecordToGATKReadAdapter",
+                "hasAttribute",
+                "SAMRecordToGATKReadAdapter.java",
+                line,
+            )
+        };
+        crate::read_utils::assertAttributeNameIsLegal(self.env, name)
+            .at_pending(self.env, site(606))?;
+        let key = self.env.new_string(name.unwrap_or_default())?;
+        Ok(!self
+            .env
+            .call_method(
+                self.obj,
+                "getAttribute",
+                "(Ljava/lang/String;)Ljava/lang/Object;",
+                &[(&key).into()],
+            )
+            .at_pending(self.env, site(607))?
+            .l()?
+            .is_null())
+    }
+    fn checkedAttributeValue(
+        &mut self,
+        name: &str,
+        method: &'static str,
+        validation_line: i32,
+        lookup_line: i32,
+    ) -> HtsResult<JObject<'j>> {
+        use crate::java_stack_trace::{AtJavaSite, Site};
+        let site = |line| Site::new(
+            "org.broadinstitute.hellbender.utils.read.SAMRecordToGATKReadAdapter",
+            method,
+            "SAMRecordToGATKReadAdapter.java",
+            line,
+        );
+        crate::read_utils::assertAttributeNameIsLegal(self.env, Some(name))
+            .at_pending(self.env, site(validation_line))?;
+        self.attributeValue(name).at_pending(self.env, site(lookup_line))
+    }
+
+    fn attributeValue(&mut self, name: &str) -> HtsResult<JObject<'j>> {
+        // Optical duplicate, original quality and edit distance use fixed tags.
+        // Cache its JNI binding for this traversal only. Attribute values still
+        // come from each record via the original virtual getAttribute(String).
+        if let Some(binding) = self.methods.and_then(|methods| match name {
+            "NM" => Some(&methods.edit_distance_tag),
+            "OD" => Some(&methods.optical_tag),
+            "OQ" => Some(&methods.original_qualities_tag),
+            _ => None,
+        }) {
+            if binding.get().is_none() {
+                let key = self.env.auto_local(self.env.new_string(name)?);
+                let key = self.env.new_global_ref(&key)?;
+                let id = self.env.get_method_id(
+                    SAM, "getAttribute", "(Ljava/lang/String;)Ljava/lang/Object;",
+                )?;
+                let _ = binding.set((id, key));
+            }
+            let (id, key) = binding.get().expect("initialized SAM tag");
+            // SAFETY: SamReader yields SAMRecords, and the retained String
+            // and object result match the method descriptor resolved above.
+            return Ok(unsafe {
+                callObject(self.env, self.obj, *id, &[jvalue { l: key.as_obj().as_raw() }])?
+            });
+        }
+        let key = self.env.new_string(name)?;
+        Ok(self
+            .env
+            .call_method(
+                self.obj,
+                "getAttribute",
+                "(Ljava/lang/String;)Ljava/lang/Object;",
+                &[(&key).into()],
+            )?
+            .l()?)
+    }
+
+    pub(crate) fn getAttributeAsInteger(&mut self, name: &str) -> HtsResult<Option<i32>> {
+        use crate::java_stack_trace::{AtJavaSite, Site};
+        let site = |line| Site::new(
+            "org.broadinstitute.hellbender.utils.read.SAMRecordToGATKReadAdapter",
+            "getAttributeAsInteger", "SAMRecordToGATKReadAdapter.java", line,
+        );
+        let value = self.checkedAttributeValue(name, "getAttributeAsInteger", 612, 613)?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        if self.env.is_instance_of(&value, "java/lang/Integer")? {
+            return Ok(Some(
+                self.env.call_method(value, "intValue", "()I", &[])?.i()?,
+            ));
+        }
+        let text = self
+            .env
+            .call_method(value, "toString", "()Ljava/lang/String;", &[]).at_pending(self.env, site(623))?
+            .l()?;
+        match self.env.call_static_method(
+            "java/lang/Integer",
+            "parseInt",
+            "(Ljava/lang/String;)I",
+            &[(&text).into()],
+        ).at_pending(self.env, site(623)) {
+            Ok(v) => Ok(Some(v.i()?)),
+            Err(e) if self.env.exception_check()? => {
+                let thrown = self.env.exception_occurred()?;
+                self.env.exception_clear()?;
+                if self
+                    .env
+                    .is_instance_of(&thrown, "java/lang/NumberFormatException")?
+                {
+                    return Err(GATKException::ReadAttributeTypeMismatch(name, "integer")
+                        .raise(self.env, &thrown, site(626))?);
+                }
+                self.env.throw(thrown)?;
+                Err(e)
+            }
+            Err(e) => Err(e),
+        }
+    }
 }

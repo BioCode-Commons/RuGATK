@@ -10,6 +10,48 @@ pub fn sum_ints(values: &[i32]) -> i64 {
     values.iter().map(|&value| i64::from(value)).sum()
 }
 
+/// Log10 probability of a count vector under a Dirichlet-multinomial model.
+#[allow(non_snake_case)]
+#[cfg(feature = "htsjdk-jni")]
+pub fn dirichletMultinomial(
+    env: &mut jni::JNIEnv,
+    params: &[f64],
+    counts: &[i32],
+) -> crate::reference_types::HtsResult<f64> {
+    use crate::reference_types::{Failure, HtsResult};
+    if params.len() != counts.len() {
+        return Err(Failure(3, "java.lang.IllegalArgumentException: The number of dirichlet parameters must match the number of categories".into()));
+    }
+    let dirichletSum = sum(params);
+    let countSum = sum_ints(counts) as i32;
+    let log10_e = env
+        .call_static_method(
+            "java/lang/Math",
+            "log10",
+            "(D)D",
+            &[std::f64::consts::E.into()],
+        )?
+        .d()?;
+    let class = env.find_class("org/apache/commons/math3/special/Gamma")?;
+    let class = env.auto_local(class);
+    let mut gamma = |x: f64| -> HtsResult<f64> {
+        Ok(env
+            .call_static_method(&*class, "logGamma", "(D)D", &[x.into()])?
+            .d()?)
+    };
+    let base = gamma(f64::from(countSum.wrapping_add(1)))? + gamma(dirichletSum)?
+        - gamma(dirichletSum + f64::from(countSum))?;
+    let terms = crate::index_range::IndexRange::new(0, counts.len() as i32)?.try_sum(
+        |i| -> HtsResult<f64> {
+            let n = i as usize;
+            Ok(gamma(f64::from(counts[n]) + params[n])?
+                - gamma(params[n])?
+                - gamma(f64::from(counts[n].wrapping_add(1)))?)
+        },
+    )?;
+    Ok(logToLog10(base + terms, log10_e))
+}
+
 /// LOG10_E is initialized by the pinned release from Math.log10(Math.E).
 #[allow(non_snake_case)]
 #[cfg(feature = "htsjdk-jni")]

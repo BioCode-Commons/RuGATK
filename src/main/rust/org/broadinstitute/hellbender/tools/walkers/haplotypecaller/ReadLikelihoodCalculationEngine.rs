@@ -219,3 +219,10 @@ pub fn filterPoorlyModeledEvidence(
         })
     })
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Implementation {
+    PairHMM,
+    FlowBased,
+    FlowBasedHMM,
+}

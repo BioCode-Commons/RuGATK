@@ -155,6 +155,8 @@ pub struct HaplotypeCallerGenotypingEngine {
     engine: GenotypingEngine<ReferenceConfidencePolicy>,
     arguments: GenotypingArguments,
     operations: Operations,
+    #[cfg(feature = "jdk-math")]
+    practicalAlleleCountForPloidy: HashMap<(i32, i32), i32>,
 }
 struct Operations {
     calculator: AlleleFrequencyCalculator,
@@ -230,6 +232,8 @@ impl HaplotypeCallerGenotypingEngine {
             args.samplePloidy,
         )?;
         Ok(Self {
+            #[cfg(feature = "jdk-math")]
+            practicalAlleleCountForPloidy: HashMap::new(),
             engine: GenotypingEngine::new(
                 ReferenceConfidencePolicy {
                     referenceConfidenceMode,
@@ -1337,4 +1341,664 @@ pub fn annotateDragstrForEvent<'j>(
         period,
         repeats,
     )
+}
+
+use crate::{
+    allele_likelihoods::{GenotypingLikelihoods, SampleLikelihoods},
+    likelihood_matrix::LikelihoodMatrix,
+    per_allele_annotation::{Likelihoods, Read, Sample, Variant},
+    strand_bias_test::{SampleStrands, StrandBiasTest},
+    variant_annotator_engine::{
+        AnnotationCalls, InfoMode, LikelihoodInputs, ReadLikelihoods, VariantAnnotatorEngine,
+    },
+};
+
+/// The read indices address the same SAMRecord pools used by
+/// prepareReadAlleleLikelihoodsForAnnotation. Only the active prefix of
+/// each likelihood row corresponds to the current evidence.
+pub struct ReadAnnotationSample<'a> {
+    pub evidence: &'a [usize],
+    pub values: &'a [Vec<f64>],
+}
+
+pub struct ReadAnnotationInput<'a> {
+    pub alleles: &'a [GlobalRef],
+    pub naturalLog: bool,
+    pub samples: Vec<ReadAnnotationSample<'a>>,
+}
+
+impl<'a> From<&'a GenotypingLikelihoods<'_>> for ReadAnnotationInput<'a> {
+    fn from(l: &'a GenotypingLikelihoods) -> Self {
+        Self {
+            alleles: &l.alleles,
+            naturalLog: l.isNaturalLog,
+            samples: l
+                .samples
+                .iter()
+                .map(|s| ReadAnnotationSample {
+                    evidence: s.sampleEvidence(),
+                    values: s.valuesByAllele(),
+                })
+                .collect(),
+        }
+    }
+}
+
+struct ReadAnnotations<'a, 'j> {
+    strands: &'a [SampleStrands<'a, 'j>],
+}
+
+fn unsupportedAnnotation(name: &str) -> Failure {
+    Failure(
+        3,
+        format!("Unsupported HaplotypeCaller read annotation: {name}"),
+    )
+}
+
+impl<'a, 'j> ReadAnnotations<'a, 'j> {
+    fn sample(&self, env: &mut JNIEnv, gt: &JObject) -> HtsResult<&SampleStrands<'a, 'j>> {
+        let name = text(env, gt, "getSampleName")?;
+        self.strands
+            .iter()
+            .find(|s| s.likelihoods.sample == name)
+            .ok_or_else(|| Failure(3, format!("Missing sample likelihoods for {name}")))
+    }
+}
+
+impl<'j> AnnotationCalls<'j> for ReadAnnotations<'_, '_> {
+    fn addAnnot(&mut self, _: &mut JNIEnv<'j>, _: &'static str) -> HtsResult<bool> {
+        Ok(true)
+    }
+    fn annotateGenotype(
+        &mut self,
+        env: &mut JNIEnv<'j>,
+        name: &'static str,
+        vc: &JObject,
+        gt: &JObject,
+        builder: &JObject,
+        _: bool,
+    ) -> HtsResult<()> {
+        let sample = self.sample(env, gt)?;
+        match name {
+            "DepthPerAlleleBySample" => crate::depth_per_allele_by_sample::annotateSample(
+                env,
+                vc,
+                gt,
+                builder,
+                Some(&sample.likelihoods),
+            ),
+            "DepthPerSampleHC" => crate::depth_per_sample_hc::annotate(
+                env,
+                vc,
+                gt,
+                builder,
+                Some(&sample.likelihoods),
+            ),
+            "StrandBiasBySample" => {
+                crate::strand_bias_by_sample::annotate(env, vc, gt, builder, Some(sample))
+            }
+            _ => Err(unsupportedAnnotation(name)),
+        }
+    }
+    fn annotateInfo(
+        &mut self,
+        env: &mut JNIEnv<'j>,
+        name: &'static str,
+        vc: &JObject,
+        mode: InfoMode,
+    ) -> HtsResult<JObject<'j>> {
+        match (mode, name) {
+            (InfoMode::Standard, "FisherStrand") => {
+                StrandBiasTest::FisherStrand.annotateWithLikelihoods(env, vc, Some(self.strands))
+            }
+            (InfoMode::Standard, "StrandOddsRatio") => {
+                StrandBiasTest::StrandOddsRatio.annotateWithLikelihoods(env, vc, Some(self.strands))
+            }
+            (InfoMode::Standard, "QualByDepth") => {
+                crate::qual_by_depth::germline::annotateWithEvidence(env, vc, |env, gt| {
+                    Ok(Some(
+                        self.sample(env, gt)?.likelihoods.matrix.evidenceCount(),
+                    ))
+                })
+            }
+            (InfoMode::Standard, "ChromosomeCounts") => {
+                Ok(crate::chromosome_counts::annotate(env, vc)?)
+            }
+            _ => Err(unsupportedAnnotation(name)),
+        }
+    }
+}
+
+struct AnnotationRead {
+    start: i32,
+    end: i32,
+    length: i32,
+    fragment_length: i32,
+    mapping_quality: i32,
+    cigar: Vec<crate::cigar_utils::CigarElement>,
+    qualities: Vec<i8>,
+}
+
+impl AnnotationRead {
+    fn asRead(&self) -> Read<'_> {
+        Read {
+            start: self.start,
+            end: self.end,
+            length: self.length,
+            fragment_length: self.fragment_length,
+            mapping_quality: self.mapping_quality,
+            cigar: &self.cigar,
+            qualities: &self.qualities,
+        }
+    }
+    fn fromRecord(
+        env: &mut JNIEnv,
+        methods: &Methods,
+        record: &GlobalRef,
+    ) -> HtsResult<(Self, bool)> {
+        env.with_local_frame(16, |env| {
+            let obj = env.new_local_ref(record)?;
+            let mut read = ReadData::new(env, methods, obj)?;
+            let cigar = read.getCigarElementsWith(|op, len| {
+                crate::cigar_utils::operation(if op == "EQ" { b'=' } else { op.as_bytes()[0] }, len)
+            })?;
+            let qualities = read
+                .getBaseQualitiesNoCopy()?
+                .into_iter()
+                .map(|b| b as i8)
+                .collect();
+            Ok((
+                Self {
+                    start: read.getStart()?,
+                    end: read.getEnd()?,
+                    length: read.getLength()? as i32,
+                    fragment_length: read.getFragmentLength()?,
+                    mapping_quality: read.mappingQualityValue()?,
+                    cigar,
+                    qualities,
+                },
+                read.flags() & 0x10 != 0,
+            ))
+        })
+    }
+}
+
+/// Read-backed callback for makeAnnotatedCall, before reverse trimming.
+/// The sample list and SAMRecord pools follow likelihood sample order;
+/// genotype and VC allele order may differ from the matrix axes.
+pub fn annotateContext<'j, 'a>(
+    env: &mut JNIEnv<'j>,
+    call: &JObject,
+    engine: &VariantAnnotatorEngine,
+    likelihoods: impl Into<ReadAnnotationInput<'a>>,
+    samples: &dyn crate::sample_list::SampleList,
+    readsBySample: &[&[GlobalRef]],
+    rankSum: &crate::mann_whitney_u::MannWhitneyU,
+) -> HtsResult<JObject<'j>> {
+    if engine.noReadLikelihoods {
+        return Err(Failure(
+            3,
+            "Expected a read-backed annotation engine".into(),
+        ));
+    }
+    if let Some(name) = engine
+        .getJumboInfoAnnotations()
+        .chain(engine.getJumboGenotypeAnnotations())
+        .next()
+    {
+        return Err(unsupportedAnnotation(name));
+    }
+    for name in engine.getGenotypeAnnotations() {
+        if !matches!(
+            name,
+            "DepthPerAlleleBySample" | "DepthPerSampleHC" | "StrandBiasBySample"
+        ) {
+            return Err(unsupportedAnnotation(name));
+        }
+    }
+    let input = likelihoods.into();
+    if input.samples.len() != samples.numberOfSamples() as usize
+        || readsBySample.len() != input.samples.len()
+    {
+        return Err(Failure(
+            3,
+            "Sample count differs from read likelihoods".into(),
+        ));
+    }
+    let alleles = env.new_object(
+        "java/util/ArrayList",
+        "(I)V",
+        &[(input.alleles.len() as i32).into()],
+    )?;
+    let alleles = env.auto_local(alleles);
+    let mut reference = None;
+    for (i, a) in input.alleles.iter().enumerate() {
+        if invoke!(env, a.as_obj(), "isReference", "()Z", &[])?.z()? {
+            reference = Some(i);
+        }
+        invoke!(
+            env,
+            &alleles,
+            "add",
+            "(Ljava/lang/Object;)Z",
+            &[a.as_obj().into()]
+        )?;
+    }
+    let vcAlleles = invoke!(env, call, "getAlleles", "()Ljava/util/List;", &[])?.l()?;
+    let vcAlleles = env.auto_local(vcAlleles);
+    let mut allele_rows = Vec::new();
+    for i in 0..invoke!(env, &vcAlleles, "size", "()I", &[])?.i()? {
+        let a = invoke!(env, &vcAlleles, "get", "(I)Ljava/lang/Object;", &[i.into()])?.l()?;
+        let a = env.auto_local(a);
+        let row = invoke!(
+            env,
+            &alleles,
+            "indexOf",
+            "(Ljava/lang/Object;)I",
+            &[(&*a).into()]
+        )?
+        .i()?;
+        allele_rows.push(
+            usize::try_from(row)
+                .map_err(|_| Failure(3, "VC allele missing from read likelihoods".into()))?,
+        );
+    }
+    let variant = Variant {
+        start: invoke!(env, call, "getStart", "()I", &[])?.i()?,
+        end: invoke!(env, call, "getEnd", "()I", &[])?.i()?,
+        allele_rows: &allele_rows,
+    };
+    let methods = Methods::new(env)?;
+    let mut names = Vec::new();
+    let mut records = Vec::new();
+    let mut reverse = Vec::new();
+    let mut rows = Vec::new();
+    for (s, (sample, pool)) in input.samples.iter().zip(readsBySample).enumerate() {
+        let name = samples
+            .getSample(s as i32)
+            .map_err(|e| Failure(3, format!("{e:?}")))?;
+        names.push(String::from_utf16(name).map_err(|e| Failure(3, e.to_string()))?);
+        if sample.values.len() != input.alleles.len() {
+            return Err(Failure(
+                3,
+                "Allele count differs from read likelihoods".into(),
+            ));
+        }
+        let active = sample.evidence.len();
+        rows.push(
+            sample
+                .values
+                .iter()
+                .map(|r| {
+                    r.get(..active).ok_or_else(|| {
+                        Failure(3, "Read likelihood row shorter than active evidence".into())
+                    })
+                })
+                .collect::<HtsResult<Vec<_>>>()?,
+        );
+        let mut reads = Vec::with_capacity(active);
+        let mut strands = Vec::with_capacity(active);
+        for &id in sample.evidence {
+            let rec = pool.get(id).ok_or_else(|| {
+                Failure(
+                    3,
+                    format!("Missing SAM record for sample {s} evidence {id}"),
+                )
+            })?;
+            let (read, strand) = AnnotationRead::fromRecord(env, &methods, rec)?;
+            reads.push(read);
+            strands.push(strand);
+        }
+        records.push(reads);
+        reverse.push(strands);
+    }
+    let evidence: Vec<Vec<_>> = records
+        .iter()
+        .map(|rs| rs.iter().map(AnnotationRead::asRead).collect())
+        .collect();
+    let mut strands = Vec::new();
+    let mut perSample = Vec::new();
+    for (s, row) in rows.iter().enumerate() {
+        let matrix = LikelihoodMatrix::new(row, evidence[s].len() as i32)?;
+        strands.push(SampleStrands {
+            likelihoods: SampleLikelihoods {
+                sample: &names[s],
+                alleles: &alleles,
+                matrix,
+                natural_log: input.naturalLog,
+            },
+            reverse: &reverse[s],
+        });
+        perSample.push(Sample {
+            likelihoods: matrix,
+            evidence: &evidence[s],
+        });
+    }
+    let view = ReadLikelihoods {
+        variant: &variant,
+        likelihoods: &Likelihoods {
+            allele_count: input.alleles.len(),
+            reference,
+            natural_log: input.naturalLog,
+            samples: &perSample,
+        },
+        isReverse: &|s, i| reverse[s][i],
+        rankSum,
+    };
+    engine.annotateContextWithReadLikelihoods(
+        env,
+        call,
+        LikelihoodInputs::default(),
+        &view,
+        &mut ReadAnnotations { strands: &strands },
+    )
+}
+
+/// One active region. Read identifiers address their sample's SAMRecord
+/// pool, including reads filtered before genotyping.
+#[cfg(feature = "jdk-math")]
+pub struct GenotypingRegion<'a> {
+    pub haplotypes: &'a [SharedHaplotype],
+    pub samples: &'a dyn crate::sample_list::SampleList,
+    pub readLikelihoods: &'a mut [crate::allele_likelihoods::SampleEvidenceLikelihoods],
+    pub readsBySample: &'a [&'a [GlobalRef]],
+    pub naturalLog: bool,
+    pub perSampleFilteredReadList: &'a [SampleEvidenceBatch<'a>],
+    pub reference: &'a [u8],
+    pub refLoc: &'a SimpleInterval,
+    pub activeRegionWindow: &'a SimpleInterval,
+    pub givenAlleles: &'a [crate::haplotype_event::Event],
+    pub emitReferenceConfidence: bool,
+    pub maxMnpDistance: i32,
+    pub header: &'a JObject<'a>,
+    pub withBamOut: bool,
+    pub suspiciousLocations: &'a BTreeSet<i32>,
+}
+
+#[cfg(feature = "jdk-math")]
+pub struct GenotypingOptions<'a> {
+    pub debugAssembly: bool,
+    pub disableSpanningEventGenotyping: bool,
+    pub informativeReadOverlapMargin: i32,
+    pub useFilteredReadMapForAnnotations: bool,
+    pub doPhysicalPhasing: bool,
+    pub dragstrParams: Option<&'a DragstrParams>,
+    pub dragstrHetHomRatio: i32,
+}
+
+#[cfg(feature = "jdk-math")]
+impl HaplotypeCallerGenotypingEngine {
+    /// Standard independent-sample path. The annotation callback captures the
+    /// feature tracker and any pre-filtering likelihoods for this region.
+    pub fn assignGenotypeLikelihoods(
+        &mut self,
+        env: &mut JNIEnv,
+        configuration: &mut StandardCallerArgumentCollection,
+        genotypingModel: &crate::independent_sample_genotypes_model::IndependentSampleGenotypesModel<'_, '_>,
+        options: &GenotypingOptions,
+        region: GenotypingRegion,
+        mut annotateContext: impl for<'j> FnMut(
+            &mut JNIEnv<'j>,
+            &JObject,
+            &mut ReferenceContext<'_, 'j>,
+            &GenotypingLikelihoods<'_>,
+        ) -> HtsResult<JObject<'j>>,
+    ) -> HtsResult<CalledHaplotypes> {
+        use crate::{
+            allele_likelihoods::marginalizeForGenotyping,
+            allele_list::invalid,
+            assembly_based_caller_utils as assembly,
+            genotyping_data::{sampleError, GenotypingData},
+            haplotype_event_map::EventMap,
+            homogeneous_ploidy_model::HomogeneousPloidyModel,
+        };
+        let GenotypingRegion {
+            haplotypes,
+            samples,
+            readLikelihoods,
+            readsBySample,
+            naturalLog,
+            perSampleFilteredReadList,
+            reference,
+            refLoc,
+            activeRegionWindow,
+            givenAlleles,
+            emitReferenceConfidence,
+            maxMnpDistance,
+            header,
+            withBamOut,
+            suspiciousLocations,
+        } = region;
+        if haplotypes.is_empty() {
+            return Err(invalid("haplotypes input should be non-empty and non-null"));
+        }
+        if samples.numberOfSamples() <= 0 {
+            return Err(invalid(
+                "readLikelihoods input should be non-empty and non-null",
+            ));
+        }
+        if readLikelihoods.len() != samples.numberOfSamples() as usize
+            || readsBySample.len() != readLikelihoods.len()
+        {
+            return Err(invalid(
+                "Expected a likelihood matrix and read pool per sample",
+            ));
+        }
+        if reference.is_empty() {
+            return Err(invalid("ref bytes input should be non-empty and non-null"));
+        }
+        if refLoc.size() as usize != reference.len() {
+            return Err(invalid(" refLoc length must match ref bytes"));
+        }
+        if !refLoc.contains(Some(activeRegionWindow)) {
+            return Err(invalid("refLoc must contain activeRegionWindow"));
+        }
+        if maxMnpDistance < 0 {
+            return Err(invalid("maxMnpDistance may not be negative."));
+        }
+        EventMap::buildEventMapsForHaplotypes(
+            env,
+            haplotypes.iter().map(|h| h.borrow_mut()),
+            reference,
+            refLoc,
+            options.debugAssembly,
+            maxMnpDistance,
+        )?;
+        let eventStarts =
+            EventMap::getEventStartPositionsFrom(haplotypes.iter().map(|h| h.borrow()))?;
+        let mut calls = GenotypingCalls::new(env)?;
+        let ploidy = configuration.genotypeArgs.samplePloidy;
+        let model = HomogeneousPloidyModel::new(Some(samples), ploidy).map_err(sampleError)?;
+        let noCalls = noCallAlleles(env, ploidy)?;
+        let noCalls = env.auto_local(noCalls);
+        if withBamOut {
+            assembly::annotateGenotypingRegion(
+                env,
+                haplotypes,
+                readLikelihoods,
+                readsBySample,
+                naturalLog,
+                activeRegionWindow,
+            )?;
+        }
+        let dragstrs = constructDragstrReferenceSTRAnalyzerIfNecessary(
+            env,
+            haplotypes,
+            reference,
+            refLoc,
+            &eventStarts,
+            options.dragstrParams,
+            configuration.genotypeArgs.dontUseDragstrPriors,
+        )?;
+        let includeSpanning = !options.disableSpanningEventGenotyping;
+        let mut annotationReference: Option<GlobalRef> = None;
+        for &loc in eventStarts.range(activeRegionWindow.getStart()..=activeRegionWindow.getEnd()) {
+            env.with_local_frame(192, |env| -> HtsResult<()> {
+                let events = assembly::getVariantsFromActiveHaplotypes(
+                    env,
+                    loc,
+                    haplotypes,
+                    includeSpanning,
+                )?;
+                let offset = loc - refLoc.getStart();
+                let refAllele = env
+                    .call_static_method(
+                        "htsjdk/variant/variantcontext/Allele",
+                        "create",
+                        "(BZ)Lhtsjdk/variant/variantcontext/Allele;",
+                        &[(reference[offset as usize] as i8).into(), true.into()],
+                    )?
+                    .l()?;
+                let events = replaceSpanDels(env, &events, &refAllele, loc)?;
+                let merged = assembly::makeMergedVariantContext(env, &events)?;
+                if merged.is_null() {
+                    return Ok(());
+                }
+                let mut alleleCount = invoke!(env, &merged, "getNAlleles", "()I", &[])?.i()?;
+                let mut mapper =
+                    assembly::createAlleleMapper(env, &merged, loc, haplotypes, includeSpanning)?;
+                let mut vc = removeAltAllelesIfTooManyGenotypes(
+                    env,
+                    ploidy,
+                    &mut mapper,
+                    &merged,
+                    configuration.genotypeArgs.maxGenotypeCount,
+                    &mut self.practicalAlleleCountForPloidy,
+                )?;
+                let mut read = marginalizeForGenotyping(
+                    env,
+                    haplotypes,
+                    readLikelihoods,
+                    &mapper,
+                    naturalLog,
+                )?;
+                let dictionary = invoke!(
+                    env,
+                    header,
+                    "getSequenceDictionary",
+                    "()Lhtsjdk/samtools/SAMSequenceDictionary;",
+                    &[]
+                )?
+                .l()?;
+                retainEvidenceForGenotyping(
+                    env,
+                    &vc,
+                    &dictionary,
+                    options.informativeReadOverlapMargin,
+                    false,
+                    false,
+                    &mut read,
+                    readsBySample,
+                )?;
+                let contamination = configuration.isSampleContaminationPresent();
+                if contamination {
+                    let map = configuration.getSampleContamination(env)?;
+                    read.contaminationDownsampling(env, samples, &map, readsBySample)?;
+                }
+                if emitReferenceConfidence {
+                    vc = addNonRefSymbolicAllele(env, &vc, &mut read, &mut alleleCount)?;
+                }
+                let data = GenotypingData::new(&model, samples, &read)?;
+                let genotypes = calculateGLsForThisEvent(
+                    env,
+                    genotypingModel,
+                    &data,
+                    &vc,
+                    &noCalls,
+                    reference,
+                    offset,
+                    None,
+                )?;
+                let gpc = resolveGenotypePriorCalculator(
+                    env,
+                    dragstrs.as_ref(),
+                    offset + 1,
+                    &configuration.genotypeArgs,
+                    options.dragstrParams,
+                    options.dragstrHetHomRatio,
+                )?;
+                let call = self.calculateGenotypesForEventWithPriors(
+                    env,
+                    &vc,
+                    &genotypes,
+                    Some(&gpc),
+                    givenAlleles,
+                )?;
+                if call.is_null() {
+                    return Ok(());
+                }
+                let overlap = read
+                    .getVariantCallingSubsetApplied()
+                    .ok_or_else(|| invalid("Missing variant calling interval"))?
+                    .clone();
+                let prepared = prepareReadAlleleLikelihoodsForAnnotation(
+                    env,
+                    haplotypes,
+                    perSampleFilteredReadList,
+                    emitReferenceConfidence,
+                    &mapper,
+                    read,
+                    &call,
+                    &overlap,
+                    samples,
+                    readsBySample,
+                    options.useFilteredReadMapForAnnotations,
+                    contamination,
+                )?;
+                // Keep a single reference array across local frames, created on the first call.
+                let bases = match annotationReference.as_ref() {
+                    Some(bases) => bases,
+                    None => {
+                        let array = env.byte_array_from_slice(reference)?;
+                        annotationReference.insert(env.new_global_ref(array)?)
+                    }
+                };
+                let annotated = makeAnnotatedCall(
+                    env,
+                    bases.as_obj().into(),
+                    refLoc,
+                    header,
+                    &vc,
+                    alleleCount,
+                    &call,
+                    |env, call, context| annotateContext(env, call, context, &prepared),
+                )?;
+                if suspiciousLocations.contains(&loc) {
+                    let info = invoke!(
+                        env,
+                        &annotated,
+                        "getCommonInfo",
+                        "()Lhtsjdk/variant/variantcontext/CommonInfo;",
+                        &[]
+                    )?
+                    .l()?;
+                    let key = crate::annotation_values::string_key(
+                        env,
+                        crate::gatk_vcf_constants::POSSIBLE_FP_ADJACENT_TP_KEY,
+                    )?;
+                    let value = env
+                        .get_static_field("java/lang/Boolean", "TRUE", "Ljava/lang/Boolean;")?
+                        .l()?;
+                    invoke!(
+                        env,
+                        &info,
+                        "putAttribute",
+                        "(Ljava/lang/String;Ljava/lang/Object;)V",
+                        &[(&key).into(), (&value).into()]
+                    )?;
+                }
+                let annotated = annotateDragstrForEvent(
+                    env,
+                    annotated,
+                    dragstrs.as_ref(),
+                    options.dragstrParams,
+                    offset + 1,
+                )?;
+                calls.addCall(env, &call, &annotated, &mapper, withBamOut, |env, call| {
+                    assembly::annotateGenotypingSupport(env, call, &prepared, readsBySample)
+                })
+            })?;
+        }
+        calls.finish(env, options.doPhysicalPhasing, assembly::phaseCalls)
+    }
 }

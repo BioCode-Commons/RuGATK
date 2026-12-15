@@ -35,6 +35,8 @@ pub struct LocusRead {
     pub(crate) quals: Vec<u8>,
     mapq: i32,
     flags: i32,
+    #[cfg(feature = "jdk-math")]
+    pub(crate) confidence: Option<std::rc::Rc<crate::reference_confidence_model::ReferenceRead>>,
 }
 impl PileupRead for LocusRead {
     fn numCigarElements(&self) -> i32 {
@@ -133,6 +135,8 @@ impl LocusRead {
             fragmentLength,
             adaptor,
             flags: read.flags(),
+            #[cfg(feature = "jdk-math")]
+            confidence: None,
             mapq: read.mappingQualityValue()?,
             start: read.getStart()?,
             end: read.getEnd()?,
@@ -179,6 +183,16 @@ impl LocusIteratorByState {
         bounds: Option<&TraversalBounds>,
     ) -> HtsResult<Self> {
         let samples = samplesFromHeader(env, header)?;
+        Self::withSamples(env, header, info, bounds, samples)
+    }
+
+    pub(crate) fn withSamples(
+        env: &mut JNIEnv,
+        header: &JObject,
+        info: LIBSDownsamplingInfo,
+        bounds: Option<&TraversalBounds>,
+        samples: Vec<Option<String>>,
+    ) -> HtsResult<Self> {
         let intervals = bounds.map(IntervalOverlappingIterator::new);
         Ok(Self {
             header: env.new_global_ref(header)?,
@@ -242,17 +256,26 @@ impl LocusIteratorByState {
             }
             return Err(self.missingContig());
         };
+        self.pushLocusRead(read.env, record, apply)
+    }
+
+    pub(crate) fn pushLocusRead(
+        &mut self,
+        env: &mut JNIEnv,
+        record: LocusRead,
+        apply: &mut impl FnMut(&mut JNIEnv, &str, i32, &ReadPileup<LocusRead>) -> HtsResult<()>,
+    ) -> HtsResult<()> {
         if !self
             .readStates
             .readStartsAtCurrentPosition(&record.contig, record.start)
         {
-            self.readStates.collectPendingReads(read.env)?;
-            self.advance(read.env, Some((&record.contig, record.start)), apply)?;
+            self.readStates.collectPendingReads(env)?;
+            self.advance(env, Some((&record.contig, record.start)), apply)?;
             if self.exhausted() {
                 return Ok(());
             }
         }
-        self.readStates.submitRead(read.env, record)
+        self.readStates.submitRead(env, record)
     }
     #[cold]
     fn missingContig(&self) -> Failure {

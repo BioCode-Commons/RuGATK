@@ -6,7 +6,7 @@ use crate::{
     reference_types::{Failure, HtsResult},
 };
 use jni::{
-    objects::{GlobalRef, JObject, JObjectArray, JValue},
+    objects::{GlobalRef, JObject, JObjectArray},
     JNIEnv,
 };
 
@@ -22,8 +22,7 @@ impl VectorLoglessPairHMM {
     pub(super) fn load(
         env: &mut JNIEnv,
         omp: bool,
-        threads: i32,
-        double: bool,
+        args: &JObject,
     ) -> HtsResult<Option<Self>> {
         env.with_local_frame(16, |env| {
             let name = if omp {
@@ -43,23 +42,11 @@ impl VectorLoglessPairHMM {
             {
                 return Ok(None);
             }
-            let args = env.new_object(
-                "org/broadinstitute/gatk/nativebindings/pairhmm/PairHMMNativeArguments",
-                "()V",
-                &[],
-            )?;
-            env.set_field(&args, "maxNumberOfThreads", "I", threads.into())?;
-            env.set_field(
-                &args,
-                "useDoublePrecision",
-                "Z",
-                JValue::Bool(double.into()),
-            )?;
             env.call_method(
                 &instance,
                 "initialize",
                 "(Lorg/broadinstitute/gatk/nativebindings/pairhmm/PairHMMNativeArguments;)V",
-                &[(&args).into()],
+                &[args.into()],
             )?;
             Ok(Some(Self {
                 pairHmm: env.new_global_ref(&instance)?,
@@ -95,6 +82,7 @@ impl VectorLoglessPairHMM {
         processedReads: &[GlobalRef],
         adapter: &PairHMMReadAdapter,
         imputator: &impl PairHMMInputScoreImputator,
+        debug: Option<&super::ResultsWriter>,
     ) -> HtsResult<Vec<Vec<f64>>> {
         let count = env.get_array_length(haplotypes)? as usize;
         let n = processedReads.len();
@@ -151,6 +139,25 @@ impl VectorLoglessPairHMM {
             for (j, row) in matrix.iter_mut().enumerate() {
                 for (i, cell) in row.iter_mut().enumerate() {
                     *cell = values[i * count + j];
+                }
+            }
+            if let Some(writer) = debug {
+                for i in 0..n {
+                    env.with_local_frame(16, |env| -> HtsResult<()> {
+                        let holder = env.get_object_array_element(&reads, i as i32)?;
+                        let mut fields = Vec::with_capacity(5);
+                        for field in ["readBases", "readQuals", "insertionGOP", "deletionGOP", "overallGCP"] {
+                            fields.push(env.get_field(&holder, field, "[B")?.l()?);
+                        }
+                        for (j, row) in matrix.iter().enumerate() {
+                            env.with_local_frame(24, |env| {
+                                let h = env.get_object_array_element(haplotypes, j as i32)?;
+                                let hap = env.get_field(&h, "haplotypeBases", "[B")?.l()?;
+                                writer.writeToResultsFileIfApplicable(env, &hap, &fields, row[i])
+                            })?;
+                        }
+                        Ok(())
+                    })?;
                 }
             }
             Ok(matrix)

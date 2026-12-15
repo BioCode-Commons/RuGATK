@@ -374,7 +374,14 @@ pub fn finalizeRegionWithTailClipping(
     if region.isFinalized() {
         return finalizedReads(env, region);
     }
-    Ok(prepareRegion(env, region, args, softClipLowQualityEnds, false)?.reads)
+    Ok(prepareRegion(
+        env,
+        region,
+        args,
+        softClipLowQualityEnds,
+        RegionOutput::Reads,
+    )?
+    .reads)
 }
 
 struct Prepared {
@@ -423,17 +430,27 @@ fn saveOriginalPosition(
     })
 }
 
+// Materializing the primary SAM records does not require the independent
+// hard-clipped reads used by pileup detection.
+enum RegionOutput {
+    Reads,
+    #[cfg(feature = "jdk-math")]
+    Records,
+    RecordsWithPileup,
+}
+
 fn prepareRegion(
     env: &mut JNIEnv,
     region: &AssemblyRegion,
     args: &AssemblyReadArguments,
     softClipLowQualityEnds: bool,
-    materialize: bool,
+    output: RegionOutput,
 ) -> HtsResult<Prepared> {
     let header = region.getHeader();
     let methods = env.with_local_frame(48, Methods::new)?;
     let minTailQuality = args.minBaseQualityScore.wrapping_sub(1);
     let mut kept: Vec<Pending> = Vec::with_capacity(region.size());
+    let withPileup = matches!(output, RegionOutput::RecordsWithPileup);
     let mut pileup = Vec::new();
     for original in region.getReads() {
         let item = env.with_local_frame(48, |env| -> HtsResult<_> {
@@ -450,7 +467,7 @@ fn prepareRegion(
                 0
             };
             let leading = crate::clipping_op::leadingHardClip(&read);
-            let annotation = materialize.then(|| read.clone());
+            let annotation = withPileup.then(|| read.clone());
             let mut clip = Clip {
                 leading,
                 original: None,
@@ -495,17 +512,26 @@ fn prepareRegion(
     }
     let comparator = ReadCoordinateComparator::new(env, header)?;
     sortRecords(env, &comparator, &mut kept)?;
-    sortRecords(env, &comparator, &mut pileup)?;
+    if withPileup {
+        sortRecords(env, &comparator, &mut pileup)?;
+    }
     let (orig, mut reads): (Vec<_>, Vec<_>) =
         kept.into_iter().map(|(r, n, item)| ((r, n), item)).unzip();
-    let (origPileup, mut hard): (Vec<_>, Vec<_>) = pileup
-        .into_iter()
-        .map(|(r, n, item)| ((r, n), item))
-        .unzip();
     if args.correctOverlappingBaseQualities {
         cleanOverlappingReadPairs(&mut reads)?;
-        cleanOverlappingReadPairs(&mut hard)?;
     }
+    let hard = if withPileup {
+        let (origPileup, mut hard): (Vec<_>, Vec<_>) = pileup
+            .into_iter()
+            .map(|(r, n, item)| ((r, n), item))
+            .unzip();
+        if args.correctOverlappingBaseQualities {
+            cleanOverlappingReadPairs(&mut hard)?;
+        }
+        Some((hard, origPileup))
+    } else {
+        None
+    };
     let mut copies =
         |data: &[AssemblyRead], original: Vec<(GlobalRef, Clip)>| -> HtsResult<Vec<_>> {
             data.iter()
@@ -525,7 +551,7 @@ fn prepareRegion(
                 })
                 .collect()
         };
-    let records = if materialize {
+    let records = if !matches!(output, RegionOutput::Reads) {
         copies(&reads, orig)?
     } else {
         vec![]
@@ -533,7 +559,10 @@ fn prepareRegion(
     Ok(Prepared {
         reads,
         records,
-        pileup: copies(&hard, origPileup)?,
+        pileup: match hard {
+            Some((reads, original)) => copies(&reads, original)?,
+            None => Vec::new(),
+        },
     })
 }
 
@@ -594,7 +623,13 @@ pub fn finalizeRegionForAssembly(
     if region.isFinalized() {
         return Ok(None);
     }
-    let prepared = prepareRegion(env, region, args, softClipLowQualityEnds, true)?;
+    let prepared = prepareRegion(
+        env,
+        region,
+        args,
+        softClipLowQualityEnds,
+        RegionOutput::RecordsWithPileup,
+    )?;
     region.clearReads();
     for r in prepared.records {
         region.add(env, r)?;
@@ -1548,4 +1583,371 @@ pub fn allelesConsistentWithGivenAlleles<'j>(
         }
         Ok(result)
     })
+}
+
+/// Expose active columns without copying likelihood values or SAMRecords.
+/// A retained contiguous range borrows the pool. Sparse/reordered IDs need
+/// only a projection of shared JNI handles, preserving object identity.
+fn withGenotypingEvidence<'a>(
+    samples: impl ExactSizeIterator<Item = (&'a [Vec<f64>], &'a [usize])>,
+    readsBySample: &[&[GlobalRef]],
+    annotate: impl FnOnce(&[EvidenceLikelihoods<'_, GlobalRef>]) -> HtsResult<()>,
+) -> HtsResult<()> {
+    use std::borrow::Cow;
+    if samples.len() != readsBySample.len() {
+        return Err(Failure(3, "Mismatched sample and likelihood counts".into()));
+    }
+    let mut rows = Vec::with_capacity(samples.len());
+    let mut reads = Vec::with_capacity(samples.len());
+    for (s, ((values, ids), &pool)) in samples.zip(readsBySample).enumerate() {
+        let n = ids.len();
+        rows.push(
+            values
+                .iter()
+                .map(|row| {
+                    row.get(..n).ok_or_else(|| {
+                        Failure(3, "Read likelihood row shorter than active evidence".into())
+                    })
+                })
+                .collect::<HtsResult<Vec<_>>>()?,
+        );
+        let start = ids.first().copied().unwrap_or(0);
+        let records = if let Some(range) = pool
+            .get(start..)
+            .and_then(|rest| rest.get(..n))
+            .filter(|_| ids.iter().enumerate().all(|(i, &id)| id == start + i))
+        {
+            Cow::Borrowed(range)
+        } else {
+            Cow::Owned(
+                ids.iter()
+                    .map(|&id| {
+                        pool.get(id).cloned().ok_or_else(|| {
+                            Failure(
+                                3,
+                                format!("Missing SAM record for sample {s} evidence {id}"),
+                            )
+                        })
+                    })
+                    .collect::<HtsResult<Vec<_>>>()?,
+            )
+        };
+        reads.push(records);
+    }
+    let views = rows
+        .iter()
+        .zip(&reads)
+        .map(|(row, records)| {
+            Ok(EvidenceLikelihoods {
+                matrix: LikelihoodMatrix::new(row, records.len() as i32)?,
+                evidence: records.as_ref(),
+            })
+        })
+        .collect::<HtsResult<Vec<_>>>()?;
+    annotate(&views)
+}
+
+pub fn annotateGenotypingRegion(
+    env: &mut JNIEnv,
+    haplotypes: &[SharedHaplotype],
+    source: &[crate::allele_likelihoods::SampleEvidenceLikelihoods],
+    readsBySample: &[&[GlobalRef]],
+    naturalLog: bool,
+    active: &SimpleInterval,
+) -> HtsResult<()> {
+    withGenotypingEvidence(
+        source.iter().map(|s| (s.rows(), s.evidence())),
+        readsBySample,
+        |samples| annotateReadLikelihoodsWithRegions(env, haplotypes, samples, naturalLog, active),
+    )
+}
+
+pub fn annotateGenotypingSupport(
+    env: &mut JNIEnv,
+    call: &JObject,
+    prepared: &crate::allele_likelihoods::GenotypingLikelihoods,
+    readsBySample: &[&[GlobalRef]],
+) -> HtsResult<()> {
+    withGenotypingEvidence(
+        prepared
+            .samples
+            .iter()
+            .map(|s| (s.valuesByAllele(), s.sampleEvidence())),
+        readsBySample,
+        |samples| {
+            env.with_local_frame(4, |env| {
+                // The call may contain only a subset of the pre-trim matrix alleles.
+                let alleles = env.new_object(
+                    "java/util/ArrayList",
+                    "(I)V",
+                    &[(prepared.alleles.len() as i32).into()],
+                )?;
+                for a in &prepared.alleles {
+                    invoke!(
+                        env,
+                        &alleles,
+                        "add",
+                        "(Ljava/lang/Object;)Z",
+                        &[a.as_obj().into()]
+                    )?;
+                }
+                annotateReadLikelihoodsWithSupportedAlleles(
+                    env,
+                    call,
+                    &alleles,
+                    samples,
+                    prepared.isNaturalLog,
+                )
+            })
+        },
+    )
+}
+
+/// The no-variation overload of finalizeRegion can omit the annotation pileup.
+/// Already finalized regions retain their existing read collections.
+#[cfg(feature = "jdk-math")]
+pub(crate) fn finalizeRegionForReferenceModel(
+    env: &mut JNIEnv,
+    region: &mut AssemblyRegion,
+    args: &AssemblyReadArguments,
+    softClipLowQualityEnds: bool,
+    errorCorrectReads: bool,
+    usePileupDetection: bool,
+) -> HtsResult<()> {
+    if region.isFinalized() {
+        return Ok(());
+    }
+    // finalizeRegion uses tail threshold 6 for error-corrected reads;
+    // prepareRegion subtracts one from minBaseQualityScore.
+    let corrected;
+    let args = if errorCorrectReads {
+        corrected = AssemblyReadArguments {
+            minBaseQualityScore: 7,
+            ..*args
+        };
+        &corrected
+    } else {
+        args
+    };
+    if usePileupDetection {
+        finalizeRegionForAssembly(env, region, args, softClipLowQualityEnds)?;
+    } else {
+        let ready = prepareRegion(
+            env,
+            region,
+            args,
+            softClipLowQualityEnds,
+            RegionOutput::Records,
+        )?;
+        region.clearReads();
+        for read in ready.records {
+            region.add(env, read)?;
+        }
+        region.setFinalized(true);
+    }
+    Ok(())
+}
+
+/// The singleton allele is the very same reference haplotype used by the
+/// confidence model. Each sample has one log10 row, initially all +0.0.
+#[cfg(feature = "jdk-math")]
+pub struct DummyStratifiedReadMap<'a> {
+    pub isNaturalLog: bool,
+    pub allele: &'a crate::assembly_result::SharedHaplotype,
+    pub samplesList: &'a crate::indexed_sample_list::IndexedSampleList,
+    pub reads: Vec<Vec<GlobalRef>>,
+    pub likelihoods: Vec<crate::allele_likelihoods::SampleEvidenceLikelihoods>,
+}
+
+#[cfg(feature = "jdk-math")]
+pub(crate) fn createDummyStratifiedReadMap<'a>(
+    env: &mut JNIEnv,
+    methods: &Methods,
+    refHaplotype: &'a crate::assembly_result::SharedHaplotype,
+    samplesList: &'a crate::indexed_sample_list::IndexedSampleList,
+    readsHeader: &JObject,
+    region: &AssemblyRegion,
+) -> HtsResult<DummyStratifiedReadMap<'a>> {
+    let reads = splitReadsBySample(env, methods, samplesList, readsHeader, region.getReads())?;
+    let likelihoods = reads
+        .iter()
+        .map(|sample| {
+            crate::allele_likelihoods::SampleEvidenceLikelihoods::new(
+                vec![vec![0.0; sample.len()]],
+                sample.len(),
+                Some(0),
+            )
+        })
+        .collect::<HtsResult<_>>()?;
+    Ok(DummyStratifiedReadMap {
+        isNaturalLog: false,
+        allele: refHaplotype,
+        samplesList,
+        reads,
+        likelihoods,
+    })
+}
+
+/// Re-sort realigned reads, then visit every position in the active span.
+/// The visitor consumes each pileup while the locus iterator owns the reads.
+/// Empty positions need an explicit pileup even for regions with no reads.
+#[cfg(feature = "jdk-math")]
+pub fn getPileupsOverReference(
+    env: &mut JNIEnv,
+    readsHeader: &JObject,
+    activeRegionSpan: &SimpleInterval,
+    evidence: &[usize],
+    records: &[GlobalRef],
+    sample: &str,
+    mut visit: impl FnMut(
+        &mut JNIEnv,
+        &str,
+        i32,
+        &crate::read_pileup::ReadPileup<LocusRead>,
+    ) -> HtsResult<()>,
+) -> HtsResult<()> {
+    use crate::{
+        locus_iterator_by_state::LocusIteratorByState, read_pileup::ReadPileup,
+        read_utils::getAssignedReferenceIndex, reference_confidence_model::ReferenceRead,
+    };
+    let mut reads = Vec::with_capacity(evidence.len());
+    for &id in evidence {
+        let record = records
+            .get(id)
+            .ok_or_else(|| Failure(3, format!("Missing evidence read {id}")))?;
+        let index = getAssignedReferenceIndex(env, record.as_obj(), readsHeader)?;
+        // Both unassigned indices compare equal, irrespective of alignment start.
+        let start = if index == -1 {
+            0
+        } else {
+            invoke!(env, record.as_obj(), "getAlignmentStart", "()I", &[])?.i()?
+        };
+        reads.push(((index == -1, index, start), record));
+    }
+    let comparator = ReadCoordinateComparator::new(env, readsHeader)?;
+    let mut error = None;
+    reads.sort_by(|(ka, a), (kb, b)| {
+        ka.cmp(kb).then_with(|| {
+            if error.is_some() {
+                return std::cmp::Ordering::Equal;
+            }
+            match comparator.compareAfterCoordinates(env, a.as_obj(), b.as_obj()) {
+                Ok(n) => n.cmp(&0),
+                Err(e) => {
+                    error = Some(e);
+                    std::cmp::Ordering::Equal
+                }
+            }
+        })
+    });
+    if let Some(e) = error {
+        return Err(e);
+    }
+    let mut libs = LocusIteratorByState::withSamples(
+        env,
+        readsHeader,
+        LocusIteratorByState::NO_DOWNSAMPLING,
+        None,
+        vec![Some(sample.to_owned())],
+    )?;
+    let mut positions = (activeRegionSpan.getStart()..=activeRegionSpan.getEnd()).peekable();
+    let empty = ReadPileup::new(&[]);
+    let contig = activeRegionSpan.getContig();
+    let methods = env.with_local_frame(48, Methods::new)?;
+    {
+        let mut emit =
+            |env: &mut JNIEnv, name: &str, start: i32, pileup: &ReadPileup<LocusRead>| {
+                while let Some(pos) = positions.next_if(|&pos| pos < start) {
+                    visit(env, contig, pos, &empty)?;
+                }
+                if positions.next_if_eq(&start).is_some() {
+                    visit(env, name, start, pileup)?;
+                }
+                Ok(())
+            };
+        for (_, record) in reads {
+            let read = env.with_local_frame(48, |env| -> HtsResult<_> {
+                let obj = env.new_local_ref(record)?;
+                let mut data = ReadData::new(env, &methods, obj)?;
+                let mut read =
+                    LocusRead::fromRecord::<true>(&mut data, readsHeader)?.ok_or_else(|| {
+                        Failure(
+                            3,
+                            "java.lang.IllegalArgumentException: Read is unmapped".into(),
+                        )
+                    })?;
+                // The cache is scoped to this traversal. Dropping the iterator
+                // removes the IDL data even if the next block reuses this read.
+                read.confidence = Some(std::rc::Rc::new(ReferenceRead::new(record.clone())));
+                Ok(read)
+            })?;
+            libs.pushLocusRead(env, read, &mut emit)?;
+        }
+        libs.finish(env, &mut emit)?;
+    }
+    for pos in positions {
+        visit(env, contig, pos, &empty)?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "jdk-math")]
+use crate::{
+    likelihood_engine_argument_collection::LikelihoodEngineArgumentCollection,
+    pairhmm_likelihood_calculation_engine::{OrdinaryPairHMM, PairHMMArguments, ReadLikelihoodOptions},
+};
+
+#[cfg(feature = "jdk-math")]
+pub fn getGlobalMismatchingRateFromArgs(
+    env: &mut JNIEnv,
+    likelihoodArgs: &LikelihoodEngineArgumentCollection,
+) -> HtsResult<f64> {
+    let phred = likelihoodArgs.phredScaledGlobalReadMismappingRate;
+    if phred < 0 {
+        Ok(f64::NEG_INFINITY)
+    } else {
+        Ok(crate::quality_utils::qualToErrorProbLog10(env, f64::from(phred))?)
+    }
+}
+
+/// The ordinary PairHMM overload. Flow engines have separate alignment
+/// arguments and must never fall back to ordinary read scoring.
+#[cfg(feature = "jdk-math")]
+pub fn createLikelihoodCalculationEngine<'vm>(
+    env: &mut JNIEnv,
+    vm: &'vm jni::JavaVM,
+    likelihoodArgs: &LikelihoodEngineArgumentCollection,
+    handleSoftClips: bool,
+) -> HtsResult<OrdinaryPairHMM<'vm>> {
+    let log10globalReadMismappingRate = getGlobalMismatchingRateFromArgs(env, likelihoodArgs)?;
+    if likelihoodArgs.likelihoodEngineImplementation
+        != crate::read_likelihood_calculation_engine::Implementation::PairHMM
+    {
+        return Err(Failure(2, "Unsupported likelihood calculation engine.".into()));
+    }
+    let params = if likelihoodArgs.dontUseDragstrPairHMMScores {
+        None
+    } else {
+        crate::dragstr_param_utils::parse(env, likelihoodArgs.dragstrParams.as_deref())?
+    };
+    let native = likelihoodArgs.pairHMMNativeArgs;
+    let args = PairHMMArguments {
+        pairHMM: likelihoodArgs.pairHMM,
+        maxNumberOfThreads: native.pairHmmNativeThreads,
+        useDoublePrecision: native.useDoublePrecision,
+        gcpHMM: likelihoodArgs.gcpHMM,
+        pcrErrorModel: likelihoodArgs.pcrErrorModel,
+        baseQualityScoreThreshold: likelihoodArgs.BASE_QUALITY_SCORE_THRESHOLD,
+        disableCapReadQualitiesToMapQ: likelihoodArgs.disableCapReadQualitiesToMapQ,
+        options: ReadLikelihoodOptions {
+            log10globalReadMismappingRate,
+            symmetricallyNormalizeAllelesToReference: !likelihoodArgs.disableSymmetricallyNormalizeAllelesToReference,
+            dynamicDisqualification: likelihoodArgs.enableDynamicReadDisqualification,
+            expectedErrorRatePerBase: likelihoodArgs.expectedErrorRatePerBase,
+            readDisqualificationScale: likelihoodArgs.readDisqualificationThresholdConstant,
+        },
+    };
+    OrdinaryPairHMM::fromArguments(
+        env, vm, &args, handleSoftClips, params, likelihoodArgs.pairHmmResultsFile.as_deref(),
+    )
 }

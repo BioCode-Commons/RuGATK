@@ -482,6 +482,11 @@ impl GATKAnnotationPluginDescriptor {
         self.resolvedInstances = resolvedInstances;
         self.validateSharedArguments(env)
     }
+    #[cfg(feature = "jdk-math")]
+    pub(crate) fn resolvedInstancesMut(&mut self) -> &mut BTreeMap<&'static str, &'static str> {
+        &mut self.resolvedInstances
+    }
+
     pub fn getResolvedInstances(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.resolvedInstances.values().copied()
     }

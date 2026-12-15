@@ -6,7 +6,7 @@ use crate::{
     pairhmm::{jdk_math::JdkMath, Log10Math, Log10Mode},
     reference_types::{Failure, HtsResult},
 };
-use jni::{JNIEnv, JavaVM};
+use jni::{objects::{GlobalRef, JObject}, JNIEnv, JavaVM};
 use vector::VectorLoglessPairHMM;
 
 pub const BASE_QUALITY_SCORE_THRESHOLD: i8 = 18;
@@ -42,9 +42,22 @@ impl Implementation {
         maxNumberOfThreads: i32,
         useDoublePrecision: bool,
     ) -> HtsResult<PairHMM<'vm>> {
+        let args = crate::pairhmm_native_argument_collection::PairHMMNativeArgumentCollection {
+            pairHmmNativeThreads: maxNumberOfThreads,
+            useDoublePrecision,
+        }.getPairHMMArgs(env)?;
+        let args = env.auto_local(args);
+        self.makeNewHMMWithArgs(env, vm, &args)
+    }
+
+    pub(crate) fn makeNewHMMWithArgs<'vm>(
+        self,
+        env: &mut JNIEnv,
+        vm: &'vm JavaVM,
+        args: &JObject,
+    ) -> HtsResult<PairHMM<'vm>> {
         use Implementation::*;
-        let mut load =
-            |omp| VectorLoglessPairHMM::load(env, omp, maxNumberOfThreads, useDoublePrecision);
+        let mut load = |omp| VectorLoglessPairHMM::load(env, omp, args);
         match self {
             EXACT | ORIGINAL => Ok(PairHMM::Log10(
                 if self == EXACT {
@@ -74,7 +87,7 @@ impl Implementation {
                         return Ok(PairHMM::Vector(engine));
                     }
                 }
-                LOGLESS_CACHING.makeNewHMM(env, vm, maxNumberOfThreads, useDoublePrecision)
+                LOGLESS_CACHING.makeNewHMMWithArgs(env, vm, args)
             }
             LOGLESS_CACHING => Ok(PairHMM::Logless(
                 crate::pairhmm::logless::LoglessPairHMM::new(Log10Math::new(JdkMath::new(vm)?))?,
@@ -98,5 +111,68 @@ impl PairHMM<'_> {
             Self::Vector(engine) => engine.close(env),
             Self::Log10(..) | Self::Logless(_) => Ok(()),
         }
+    }
+}
+
+/// Optional per-read, per-haplotype output shared by scalar and GKL PairHMM.
+pub(crate) struct ResultsWriter(GlobalRef);
+
+impl ResultsWriter {
+    pub(crate) fn setAndInitializeDebugOutputStream(env: &mut JNIEnv, path: &str) -> HtsResult<Self> {
+        env.with_local_frame(16, |env| {
+            let stream = crate::gatk_path::getOutputStream(env, path)?;
+            let writer = env.new_object("java/io/OutputStreamWriter", "(Ljava/io/OutputStream;)V", &[(&stream).into()])?;
+            let header = env.new_string("# hap-bases read-bases read-qual read-ins-qual read-del-qual gcp expected-result")?;
+            let result = env.call_method(&writer, "write", "(Ljava/lang/String;)V", &[(&header).into()]);
+            Self::io(env, result.map(|_| ()), "setAndInitializeDebugOutputStream", 369)?;
+            Ok(Self(env.new_global_ref(writer)?))
+        })
+    }
+
+    /// fields are the exact read bases, base qualities, insertion GOP,
+    /// deletion GOP and gap continuation bytes used in scoring, in that order.
+    pub(crate) fn writeToResultsFileIfApplicable(
+        &self,
+        env: &mut JNIEnv,
+        allele: &JObject,
+        fields: &[JObject],
+        lk: f64,
+    ) -> HtsResult<()> {
+        let args = env.new_object_array(7, "java/lang/Object", JObject::null())?;
+        for (i, bases) in [allele, &fields[0]].into_iter().enumerate() {
+            let text = env.new_object("java/lang/String", "([B)V", &[bases.into()])?;
+            env.set_object_array_element(&args, i as i32, text)?;
+        }
+        for (i, q) in fields[1..].iter().enumerate() {
+            let text = env.call_static_method("htsjdk/samtools/SAMUtils", "phredToFastq", "([B)Ljava/lang/String;", &[q.into()])?.l()?;
+            env.set_object_array_element(&args, i as i32 + 2, text)?;
+        }
+        let boxed = env.call_static_method("java/lang/Double", "valueOf", "(D)Ljava/lang/Double;", &[lk.into()])?.l()?;
+        env.set_object_array_element(&args, 6, boxed)?;
+        let pattern = env.new_string("\n%s %s %s %s %s %s %e")?;
+        let text = env.call_static_method("java/lang/String", "format", "(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;", &[(&pattern).into(), (&args).into()])?.l()?;
+        let result = env.call_method(self.0.as_obj(), "write", "(Ljava/lang/String;)V", &[(&text).into()]);
+        Self::io(env, result.map(|_| ()), "writeToResultsFileIfApplicable", 382)
+    }
+
+    pub(crate) fn close(self, env: &mut JNIEnv) -> HtsResult<()> {
+        let result = env.call_method(self.0.as_obj(), "close", "()V", &[]);
+        Self::io(env, result.map(|_| ()), "close", 399)
+    }
+
+    fn io(env: &mut JNIEnv, result: jni::errors::Result<()>, method: &'static str, line: i32) -> HtsResult<()> {
+        if let Err(error) = result {
+            if let Some(cause) = crate::reference_types::exception_if(env, "java/io/IOException")? {
+                let msg = if method == "close" {
+                    "Error closing the pairHMM debug output stream"
+                } else {
+                    "Error writing to specified HMM results output stream"
+                };
+                let site = crate::java_stack_trace::Site::new("org.broadinstitute.hellbender.utils.pairhmm.PairHMM", method, "PairHMM.java", line);
+                return Err(crate::gatk_exception::GATKException::new(msg.into()).raise(env, &cause, site)?);
+            }
+            return Err(error.into());
+        }
+        Ok(())
     }
 }

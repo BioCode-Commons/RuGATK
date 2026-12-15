@@ -54,6 +54,8 @@ pub struct PairHMMLikelihoodCalculationEngine {
     modifySoftclippedBases: bool,
     #[cfg(feature = "jdk-math")]
     inputScoreImputator: InputScoreImputator,
+    #[cfg(feature = "jdk-math")]
+    debug: Option<crate::pairhmm_factory::ResultsWriter>,
 }
 fn invalid(message: impl std::fmt::Display) -> Failure {
     Failure(3, format!("java.lang.IllegalArgumentException: {message}"))
@@ -89,6 +91,8 @@ impl PairHMMLikelihoodCalculationEngine {
             adapter:PairHMMReadAdapter::new(env)?,
             modifySoftclippedBases:true,
             pcrIndelErrorModelCache,baseQualityScoreThreshold,disableCapReadQualitiesToMapQ,
+            #[cfg(feature="jdk-math")]
+            debug: None,
             #[cfg(feature="jdk-math")]
             inputScoreImputator: InputScoreImputator::Standard(crate::standard_pairhmm_input_score_imputator::StandardPairHMMInputScoreImputator::newInstance(constantGCP)),
         })
@@ -291,6 +295,15 @@ impl PairHMMLikelihoodCalculationEngine {
                 };
                 for (row, hap) in matrix.iter_mut().zip(haplotypes) {
                     row[i] = compute(hap, &bases, q)?;
+                    if let Some(writer) = &self.debug {
+                        env.with_local_frame(32, |env| {
+                            let allele = env.byte_array_from_slice(hap)?;
+                            let fields = [&bases[..], q.base, q.insertion, q.deletion, q.gap_continuation]
+                                .into_iter().map(|a| env.byte_array_from_slice(a).map(JObject::from))
+                                .collect::<jni::errors::Result<Vec<_>>>()?;
+                            writer.writeToResultsFileIfApplicable(env, &allele, &fields, row[i])
+                        })?;
+                    }
                 }
                 Ok(())
             })?;
@@ -430,6 +443,7 @@ mod ordinary {
         allele_likelihoods::SampleEvidenceLikelihoods,
         pairhmm_factory::{Implementation, PairHMM, BASE_QUALITY_SCORE_THRESHOLD},
     };
+    use crate::pairhmm_native_argument_collection::PairHMMNativeArgumentCollection;
     use jni::JavaVM;
 
     /// Standard PairHMM input scoring. DRAGstr, PD, stepwise and flow-based
@@ -446,10 +460,11 @@ mod ordinary {
     }
     impl Default for PairHMMArguments {
         fn default() -> Self {
+            let native = PairHMMNativeArgumentCollection::default();
             Self {
                 pairHMM: Implementation::FASTEST_AVAILABLE,
-                maxNumberOfThreads: 4,
-                useDoublePrecision: false,
+                maxNumberOfThreads: native.pairHmmNativeThreads,
+                useDoublePrecision: native.useDoublePrecision,
                 gcpHMM: 10,
                 pcrErrorModel: PCRErrorModel::CONSERVATIVE,
                 baseQualityScoreThreshold: BASE_QUALITY_SCORE_THRESHOLD,
@@ -481,6 +496,22 @@ mod ordinary {
             softClipLowQualityEnds: bool,
             params: Option<crate::dragstr_params::DragstrParams>,
         ) -> HtsResult<Self> {
+            Self::fromArguments(env, vm, args, !softClipLowQualityEnds, params, None)
+        }
+
+        pub(crate) fn fromArguments(
+            env: &mut JNIEnv,
+            vm: &'vm JavaVM,
+            args: &PairHMMArguments,
+            handleSoftClips: bool,
+            params: Option<crate::dragstr_params::DragstrParams>,
+            resultsFile: Option<&str>,
+        ) -> HtsResult<Self> {
+            let native = PairHMMNativeArgumentCollection {
+                pairHmmNativeThreads: args.maxNumberOfThreads,
+                useDoublePrecision: args.useDoublePrecision,
+            }.getPairHMMArgs(env)?;
+            let native = env.auto_local(native);
             let gap = args.gcpHMM as i8;
             if gap < 0 {
                 return Err(invalid("gap continuation penalty must be non-negative"));
@@ -488,12 +519,10 @@ mod ordinary {
             if args.options.log10globalReadMismappingRate > 0.0 {
                 return Err(invalid("log10globalReadMismappingRate must be negative"));
             }
-            let pairHMM = args.pairHMM.makeNewHMM(
-                env,
-                vm,
-                args.maxNumberOfThreads,
-                args.useDoublePrecision,
-            )?;
+            let pairHMM = args.pairHMM.makeNewHMMWithArgs(env, vm, &native)?;
+            let debug = resultsFile
+                .map(|path| crate::pairhmm_factory::ResultsWriter::setAndInitializeDebugOutputStream(env, path))
+                .transpose()?;
             let mut engine = PairHMMLikelihoodCalculationEngine::new(
                 env,
                 gap,
@@ -505,7 +534,8 @@ mod ordinary {
                 args.baseQualityScoreThreshold,
                 args.disableCapReadQualitiesToMapQ,
             )?
-            .withModifySoftclippedBases(!softClipLowQualityEnds);
+            .withModifySoftclippedBases(handleSoftClips);
+            engine.debug = debug;
             if let Some(params) = params {
                 engine.inputScoreImputator = InputScoreImputator::Dragstr(
                     crate::dragstr_pairhmm_input_score_imputator::DragstrPairHMMInputScoreImputator::of(params),
@@ -521,7 +551,11 @@ mod ordinary {
             self.pairHMM.implementation()
         }
         pub fn close(self, env: &mut JNIEnv) -> HtsResult<()> {
-            self.pairHMM.close(env)
+            self.pairHMM.close(env)?;
+            if let Some(writer) = self.engine.debug {
+                writer.close(env)?;
+            }
+            Ok(())
         }
         pub(crate) fn computeReadLikelihoods(
             &self,
@@ -583,6 +617,7 @@ mod ordinary {
                                                 &processed,
                                                 &self.engine.adapter,
                                                 policy,
+                                                self.engine.debug.as_ref(),
                                             ),
                                         InputScoreImputator::Dragstr(policy) => v
                                             .computeLog10Likelihoods(
@@ -591,6 +626,7 @@ mod ordinary {
                                                 &processed,
                                                 &self.engine.adapter,
                                                 policy,
+                                                self.engine.debug.as_ref(),
                                             ),
                                     }
                                 },

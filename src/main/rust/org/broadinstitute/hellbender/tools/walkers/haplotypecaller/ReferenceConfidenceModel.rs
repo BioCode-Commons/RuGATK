@@ -1,4 +1,4 @@
-//! HaplotypeCaller read-end comparisons for indel-informative reads.
+//! HaplotypeCaller reference confidence before and after realignment.
 #![allow(non_snake_case)]
 
 use crate::alignment_utils::GAP_CHARACTER;
@@ -378,6 +378,8 @@ pub fn calcNReadsWithNoPlausibleIndelsReads<'a, R: IndelPileupRead + ?Sized + 'a
     Ok(n_informative)
 }
 
+#[cfg(all(feature = "jdk-math", feature = "htsjdk-jni"))]
+pub use active_region::ConfidenceError;
 #[cfg(feature = "jdk-math")]
 pub use active_region::ReferenceConfidenceModel;
 
@@ -392,13 +394,13 @@ mod active_region {
         read_pileup::ReadPileup,
         ref_vs_any_result::RefVsAnyResult,
     };
+    const BASE_QUAL_THRESHOLD: i8 = 6;
     const HQ_BASE_QUALITY_SOFTCLIP_THRESHOLD: i8 = 28;
     fn bounds(e: CigarIndexError) -> AlignmentError {
         AlignmentError::ArrayIndexOutOfBounds(e.to_string())
     }
 
-    /// The pre-assembly path always uses the configured deletion quality, including
-    /// for flow-based callers. Post-realignment homopolymer logic is separate.
+    /// Per-thread state. Cached HTSJDK objects belong to this model and its JVM.
     pub struct ReferenceConfidenceModel<'vm> {
         refModelDeletionQuality: i8,
         flowBasedModel: bool,
@@ -406,6 +408,8 @@ mod active_region {
         log10OneThird: f64,
         qualToProbLog10: [f64; 256],
         log10Copies: Vec<f64>,
+        #[cfg(feature = "htsjdk-jni")]
+        indelPLCache: Option<(i32, jni::objects::GlobalRef)>,
     }
     impl<'vm> ReferenceConfidenceModel<'vm> {
         pub fn new(
@@ -423,6 +427,8 @@ mod active_region {
                 log10OneThird,
                 qualToProbLog10,
                 log10Copies: vec![f64::NEG_INFINITY],
+                #[cfg(feature = "htsjdk-jni")]
+                indelPLCache: None,
             })
         }
         pub fn isAltBeforeAssembly<R: PileupReadBases + ?Sized>(
@@ -437,6 +443,29 @@ mod active_region {
                 || element.isAfterInsertion()?
                 || element.isNextToSoftClip()?)
         }
+        pub fn isAltAfterAssembly<R: PileupReadBases + ?Sized>(
+            element: &PileupElement<R>,
+            refBase: u8,
+        ) -> Result<bool, CigarIndexError> {
+            Ok(element.getBase()? != refBase || element.isDeletion())
+        }
+
+        fn getDeletionQuality<R: PileupReadBases + PileupReadQualities + ?Sized>(
+            &self,
+            element: &PileupElement<R>,
+            refBase: u8,
+            notInIsActive: bool,
+        ) -> Result<i8, CigarIndexError> {
+            if self.flowBasedModel && notInIsActive {
+                let read = element.getRead();
+                let next = element.getOffset().wrapping_add(1);
+                if read.getBase(next)? == refBase {
+                    return read.getBaseQuality(next);
+                }
+            }
+            Ok(self.refModelDeletionQuality)
+        }
+
         pub fn calcGenotypeLikelihoodsOfRefVsAny<
             R: PileupReadBases + PileupReadQualities + ?Sized,
         >(
@@ -445,13 +474,60 @@ mod active_region {
             pileup: &ReadPileup<R>,
             refBase: u8,
             minBaseQual: i8,
-            mut hqSoftClips: Option<&mut RunningAverage>,
+            hqSoftClips: Option<&mut RunningAverage>,
             altReadWeight: f64,
         ) -> Result<RefVsAnyResult, AlignmentError> {
+            self.refVsAny::<false, R, AlignmentError>(
+                ploidy,
+                pileup,
+                refBase,
+                minBaseQual,
+                hqSoftClips,
+                altReadWeight,
+                |_| Ok(true),
+            )
+        }
+
+        /// Ordinary reference calls with useSoftClippedBases=true. Callers
+        /// excluding original soft clips require the os/oe tag checks instead.
+        pub fn calcGenotypeLikelihoodsAfterAssembly<
+            R: PileupReadBases + PileupReadQualities + ?Sized,
+        >(
+            &mut self,
+            ploidy: i32,
+            pileup: &ReadPileup<R>,
+            refBase: u8,
+        ) -> Result<RefVsAnyResult, AlignmentError> {
+            self.refVsAny::<true, R, AlignmentError>(
+                ploidy,
+                pileup,
+                refBase,
+                BASE_QUAL_THRESHOLD,
+                None,
+                1.0,
+                |_| Ok(true),
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn refVsAny<
+            const REALIGNED: bool,
+            R: PileupReadBases + PileupReadQualities + ?Sized,
+            E: From<AlignmentError>,
+        >(
+            &mut self,
+            ploidy: i32,
+            pileup: &ReadPileup<R>,
+            refBase: u8,
+            minBaseQual: i8,
+            mut hqSoftClips: Option<&mut RunningAverage>,
+            altReadWeight: f64,
+            mut keep: impl FnMut(&R) -> Result<bool, E>,
+        ) -> Result<RefVsAnyResult, E> {
             let mut result = RefVsAnyResult::new(ploidy.wrapping_add(1))
                 .map_err(|m| AlignmentError::IllegalArgument(m.into()))?;
             if ploidy < 0 {
-                return Err(AlignmentError::IllegalArgument("negative ploidy".into()));
+                return Err(AlignmentError::IllegalArgument("negative ploidy".into()).into());
             }
             while self.log10Copies.len() <= ploidy as usize {
                 self.log10Copies
@@ -460,15 +536,19 @@ mod active_region {
             let mut readCount = 0i32;
             for element in pileup.elements() {
                 let qual = if element.isDeletion() {
-                    self.refModelDeletionQuality
+                    self.getDeletionQuality(element, refBase, REALIGNED)
+                        .map_err(bounds)?
                 } else {
                     element.getQual().map_err(bounds)?
                 };
                 if qual <= minBaseQual && (self.flowBasedModel || !element.isDeletion()) {
                     continue;
                 }
+                if REALIGNED && !keep(element.getRead())? {
+                    continue;
+                }
                 readCount += 1;
-                self.applyPileupElementRefVsNonRefLikelihoodAndCount(
+                self.applyPileupElementRefVsNonRefLikelihoodAndCount::<REALIGNED, R>(
                     refBase,
                     &mut result,
                     element,
@@ -488,6 +568,7 @@ mod active_region {
             Ok(result)
         }
         fn applyPileupElementRefVsNonRefLikelihoodAndCount<
+            const REALIGNED: bool,
             R: PileupReadBases + PileupReadQualities + ?Sized,
         >(
             &self,
@@ -498,7 +579,12 @@ mod active_region {
             hqSoftClips: Option<&mut RunningAverage>,
             altReadWeight: f64,
         ) -> Result<(), AlignmentError> {
-            let isAlt = Self::isAltBeforeAssembly(element, refBase).map_err(bounds)?;
+            let isAlt = if REALIGNED {
+                Self::isAltAfterAssembly(element, refBase)
+            } else {
+                Self::isAltBeforeAssembly(element, refBase)
+            }
+            .map_err(bounds)?;
             let correct = self.qualToProbLog10[qual as u8 as usize];
             let error = qual_to_error_prob_log10(qual as u8) + self.log10OneThird;
             let (reference, nonRef, weight) = if isAlt {
@@ -536,6 +622,505 @@ mod active_region {
             Ok(())
         }
     }
+    #[cfg(feature = "htsjdk-jni")]
+    mod confidence {
+        use super::super::{
+            calcNReadsWithNoPlausibleIndelsReads, IndelPileupRead, PileupEvidenceError,
+            MAX_N_INDEL_INFORMATIVE_READS,
+        };
+        use super::*;
+        use crate::{
+            gatk_exception::GATKException,
+            gatk_variant_context_utils::calculateGQFromPLs,
+            java_stack_trace::Site,
+            reference_types::{Failure, HtsResult},
+            sam_record_read::Attributes,
+        };
+        use jni::{
+            objects::{JIntArray, JObject, JObjectArray},
+            JNIEnv,
+        };
+
+        const GL: &str = "htsjdk/variant/variantcontext/GenotypeLikelihoods";
+        const INITIAL_INDEL_LK_CACHE_PLOIDY_CAPACITY: i32 = 20;
+        const INDEL_ERROR_RATE: f64 = -4.5;
+        const IDX_HOM_REF: i32 = 0;
+
+        #[derive(Debug)]
+        pub enum ConfidenceError {
+            Evidence(PileupEvidenceError),
+            Alignment(AlignmentError),
+            Runtime(Failure),
+        }
+
+        impl From<Failure> for ConfidenceError {
+            fn from(error: Failure) -> Self {
+                Self::Runtime(error)
+            }
+        }
+        impl From<jni::errors::Error> for ConfidenceError {
+            fn from(error: jni::errors::Error) -> Self {
+                Self::Runtime(error.into())
+            }
+        }
+
+        fn likelihoods<'j>(env: &mut JNIEnv<'j>, values: &[f64]) -> HtsResult<JObject<'j>> {
+            let raw = env.auto_local(env.new_double_array(values.len() as i32)?);
+            env.set_double_array_region(&raw, 0, values)?;
+            Ok(env
+                .call_static_method(
+                    GL,
+                    "fromLog10Likelihoods",
+                    "([D)Lhtsjdk/variant/variantcontext/GenotypeLikelihoods;",
+                    &[(&*raw).into()],
+                )?
+                .l()?)
+        }
+
+        enum Position<'a> {
+            Locatable(&'a JObject<'a>),
+            Known(&'a jni::objects::JString<'a>, i32),
+        }
+
+        fn site(method: &'static str, line: i32) -> Site {
+            Site::new(
+                "org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ReferenceConfidenceModel",
+                method, "ReferenceConfidenceModel.java", line,
+            )
+        }
+
+        impl From<AlignmentError> for ConfidenceError {
+            fn from(error: AlignmentError) -> Self {
+                Self::Alignment(error)
+            }
+        }
+
+        impl ReferenceConfidenceModel<'_> {
+            pub fn getOriginalSoftStart(env: &mut JNIEnv, record: &JObject) -> HtsResult<i32> {
+                Self::originalPosition(
+                    env,
+                    record,
+                    super::super::ORIGINAL_SOFTCLIP_START_TAG,
+                    "getOriginalSoftStart",
+                    449,
+                    "Attempt to read soft clip start that was not saved",
+                )
+            }
+
+            pub fn getOriginalSoftEnd(env: &mut JNIEnv, record: &JObject) -> HtsResult<i32> {
+                Self::originalPosition(
+                    env,
+                    record,
+                    super::super::ORIGINAL_SOFTCLIP_END_TAG,
+                    "getOriginalSoftEnd",
+                    457,
+                    "Attempt to read soft clip end that was not saved",
+                )
+            }
+
+            fn originalPosition(
+                env: &mut JNIEnv,
+                record: &JObject,
+                tag: &str,
+                method: &'static str,
+                line: i32,
+                missing: &str,
+            ) -> HtsResult<i32> {
+                env.with_local_frame(12, |env| {
+                    let mut read = Attributes::new(env,record);
+                    if !read.hasAttribute(Some(tag)).map_err(|e| site(method,line).propagates(env,e))? {
+                        return Err(site(method,line+1).native(
+                            GATKException::new(missing.to_owned()).into_failure()));
+                    }
+                    let value = Attributes::new(env,record).getAttributeAsInteger(tag)
+                        .map_err(|e| site(method,line+3).propagates(env,e))?;
+                    value.ok_or_else(|| site(method,line+3).native(Failure(3,
+                        "java.lang.NullPointerException: Cannot invoke \"java.lang.Integer.intValue()\" because the return value of \"org.broadinstitute.hellbender.utils.read.GATKRead.getAttributeAsInteger(String)\" is null".into())))
+                })
+            }
+
+            /// Only the SNP evidence is restricted to the original alignment.
+            /// The indel calculation still uses the complete pileup.
+            pub fn calcGenotypeLikelihoodsWithoutSoftClips<
+                Bounds: super::super::OriginalSoftClipBounds + ?Sized,
+                R: PileupReadBases + PileupReadQualities + ?Sized,
+            >(
+                &mut self,
+                env: &mut JNIEnv,
+                ploidy: i32,
+                pileup: &ReadPileup<R>,
+                refBase: u8,
+                pileupStart: i32,
+                record: impl Fn(&R) -> &Bounds,
+            ) -> Result<RefVsAnyResult, ConfidenceError> {
+                self.refVsAny::<true, R, ConfidenceError>(
+                    ploidy,
+                    pileup,
+                    refBase,
+                    BASE_QUAL_THRESHOLD,
+                    None,
+                    1.0,
+                    |read| {
+                        let sam = record(read);
+                        let keep = (|| -> HtsResult<bool> {
+                            Ok(sam.getOriginalSoftStart(env)? <= pileupStart
+                                && sam.getOriginalSoftEnd(env)? >= pileupStart)
+                        })()
+                        .map_err(|e| {
+                            let method = "calcGenotypeLikelihoodsOfRefVsAny";
+                            let e = site(method, 424).propagates(env, e);
+                            site(method, 445).propagates(env, e)
+                        })?;
+                        Ok(keep)
+                    },
+                )
+            }
+        }
+
+        impl ReferenceConfidenceModel<'_> {
+            /// Keep the HTSJDK arrays attached to the model's JVM. Populate a
+            /// complete row before publishing it, including depth zero.
+            fn initializeIndelPLCache<'j>(
+                &mut self,
+                env: &mut JNIEnv<'j>,
+                ploidy: i32,
+            ) -> HtsResult<JObjectArray<'j>> {
+                let cache = &mut self.indelPLCache;
+                if cache.is_none() {
+                    let length = INITIAL_INDEL_LK_CACHE_PLOIDY_CAPACITY + 1;
+                    let table = env.new_object_array(
+                        length,
+                        "[Lhtsjdk/variant/variantcontext/GenotypeLikelihoods;",
+                        JObject::null(),
+                    )?;
+                    let table = env.auto_local(table);
+                    *cache = Some((length, env.new_global_ref(&table)?));
+                }
+                let (capacity, table) = cache.as_mut().unwrap();
+                if *capacity <= ploidy {
+                    let length = ploidy << 1;
+                    let grown = env
+                        .call_static_method(
+                            "java/util/Arrays",
+                            "copyOf",
+                            "([Ljava/lang/Object;I)[Ljava/lang/Object;",
+                            &[table.as_obj().into(), length.into()],
+                        )?
+                        .l()?;
+                    let grown = env.auto_local(grown);
+                    *table = env.new_global_ref(&grown)?;
+                    *capacity = length;
+                }
+                let table: &JObjectArray = table.as_obj().into();
+                let cached = env.get_object_array_element(table, ploidy)?;
+                if !cached.is_null() {
+                    return Ok(cached.into());
+                }
+                let qual = env
+                    .call_static_method(
+                        "java/lang/Math",
+                        "round",
+                        "(D)J",
+                        &[(INDEL_ERROR_RATE * -10.0).into()],
+                    )?
+                    .j()? as u8;
+                let no_indel = self.qualToProbLog10[usize::from(qual)];
+                let indel = qual_to_error_prob_log10(qual);
+                let denominator = -self.log10.ops.log10(f64::from(ploidy));
+                self.log10.ops.check()?;
+                let row =
+                    env.new_object_array(MAX_N_INDEL_INFORMATIVE_READS + 1, GL, JObject::null())?;
+                let row = env.auto_local(row);
+                let mut pls = vec![0.0; ploidy as usize + 1];
+                for depth in 0..=MAX_N_INDEL_INFORMATIVE_READS {
+                    if depth > 0 {
+                        pls[0] = f64::from(depth) * no_indel;
+                        for alt in 1..=ploidy {
+                            let r = no_indel + self.log10.ops.log10(f64::from(ploidy - alt));
+                            let a = indel + self.log10.ops.log10(f64::from(alt));
+                            pls[alt as usize] = f64::from(depth)
+                                * (self.log10.approximateLog10SumLog10(r, a) + denominator);
+                        }
+                        self.log10.ops.check()?;
+                    }
+                    let gl = likelihoods(env, &pls)?;
+                    let gl = env.auto_local(gl);
+                    env.set_object_array_element(&row, depth, &gl)?;
+                }
+                env.set_object_array_element(table, ploidy, &row)?;
+                Ok(row.forget())
+            }
+
+            fn indelPLCache<'j>(
+                &mut self,
+                env: &mut JNIEnv<'j>,
+                ploidy: i32,
+                n: i32,
+            ) -> HtsResult<JObject<'j>> {
+                let row = self.initializeIndelPLCache(env, ploidy)?;
+                let row = env.auto_local(row);
+                Ok(env.get_object_array_element(&row, n)?)
+            }
+
+            pub fn getIndelPLs<'j>(
+                &mut self,
+                env: &mut JNIEnv<'j>,
+                ploidy: i32,
+                nInformativeReads: i32,
+            ) -> HtsResult<JObject<'j>> {
+                self.indelPLCache(
+                    env,
+                    ploidy,
+                    if nInformativeReads > MAX_N_INDEL_INFORMATIVE_READS {
+                        MAX_N_INDEL_INFORMATIVE_READS
+                    } else {
+                        nInformativeReads
+                    },
+                )
+            }
+
+            fn getGQForHomRef(env: &mut JNIEnv, gl: &JObject) -> HtsResult<f64> {
+                let vector = env.call_method(gl, "getAsVector", "()[D", &[])?.l()?;
+                let vector = env.auto_local(vector);
+                Ok(env
+                    .call_static_method(
+                        GL,
+                        "getGQLog10FromLikelihoods",
+                        "(I[D)D",
+                        &[IDX_HOM_REF.into(), (&*vector).into()],
+                    )?
+                    .d()?)
+            }
+
+            pub fn getGLwithWorstGQ<'a, 'j>(
+                env: &mut JNIEnv,
+                gl1: &'a JObject<'j>,
+                gl2: &'a JObject<'j>,
+            ) -> HtsResult<&'a JObject<'j>> {
+                Ok(
+                    if Self::getGQForHomRef(env, gl1)? > Self::getGQForHomRef(env, gl2)? {
+                        gl1
+                    } else {
+                        gl2
+                    },
+                )
+            }
+
+            /// Build the ordinary HC record before any posterior-prior adjustment.
+            /// This overload uses original soft-clipped bases; os/oe filtering is
+            /// a separate mode. The returned local reference belongs to the caller.
+            #[allow(clippy::too_many_arguments)]
+            pub fn makeReferenceConfidenceVariantContext<
+                'j,
+                R: IndelPileupRead + PileupReadBases + PileupReadQualities + ?Sized,
+            >(
+                &mut self,
+                env: &mut JNIEnv<'j>,
+                ploidy: i32,
+                reference: &[u8],
+                sampleName: &jni::objects::JString,
+                globalRefOffset: i32,
+                pileup: &ReadPileup<R>,
+                curPos: &JObject,
+                offset: i32,
+                indelInformativeDepthIndelSize: i32,
+            ) -> Result<JObject<'j>, ConfidenceError> {
+                self.makeReferenceSite(
+                    env,
+                    ploidy,
+                    reference,
+                    sampleName,
+                    globalRefOffset,
+                    pileup,
+                    Position::Locatable(curPos),
+                    offset,
+                    indelInformativeDepthIndelSize,
+                    |model, _, base| {
+                        Ok(model.calcGenotypeLikelihoodsAfterAssembly(ploidy, pileup, base)?)
+                    },
+                )
+            }
+
+            /// Current pileup coordinates supplied by the traversal. The record
+            /// accessor is used only when originally soft-clipped bases are excluded.
+            #[allow(clippy::too_many_arguments)]
+            pub fn makeReferenceConfidenceVariantContextAt<
+                'j,
+                Bounds: super::super::OriginalSoftClipBounds + ?Sized,
+                R: IndelPileupRead + PileupReadBases + PileupReadQualities + ?Sized,
+            >(
+                &mut self,
+                env: &mut JNIEnv<'j>,
+                ploidy: i32,
+                reference: &[u8],
+                sampleName: &jni::objects::JString,
+                globalRefOffset: i32,
+                pileup: &ReadPileup<R>,
+                contig: &jni::objects::JString,
+                start: i32,
+                offset: i32,
+                indelInformativeDepthIndelSize: i32,
+                useSoftClippedBases: bool,
+                record: impl Fn(&R) -> &Bounds,
+            ) -> Result<JObject<'j>, ConfidenceError> {
+                self.makeReferenceSite(
+                    env,
+                    ploidy,
+                    reference,
+                    sampleName,
+                    globalRefOffset,
+                    pileup,
+                    Position::Known(contig, start),
+                    offset,
+                    indelInformativeDepthIndelSize,
+                    |model, env, base| {
+                        if useSoftClippedBases {
+                            Ok(model.calcGenotypeLikelihoodsAfterAssembly(ploidy, pileup, base)?)
+                        } else {
+                            model.calcGenotypeLikelihoodsWithoutSoftClips(
+                                env, ploidy, pileup, base, start, record,
+                            )
+                        }
+                    },
+                )
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            fn makeReferenceSite<
+                'j,
+                R: IndelPileupRead + PileupReadBases + PileupReadQualities + ?Sized,
+            >(
+                &mut self,
+                env: &mut JNIEnv<'j>,
+                ploidy: i32,
+                reference: &[u8],
+                sampleName: &jni::objects::JString,
+                globalRefOffset: i32,
+                pileup: &ReadPileup<R>,
+                position: Position<'_>,
+                offset: i32,
+                indelInformativeDepthIndelSize: i32,
+                calculate: impl FnOnce(
+                    &mut Self,
+                    &mut JNIEnv,
+                    u8,
+                ) -> Result<RefVsAnyResult, ConfidenceError>,
+            ) -> Result<JObject<'j>, ConfidenceError> {
+                const ALLELE: &str = "htsjdk/variant/variantcontext/Allele";
+                const GT: &str = "htsjdk/variant/variantcontext/Genotype";
+                let refOffset = offset.wrapping_add(globalRefOffset);
+                let refBase = *reference.get(refOffset as usize).ok_or_else(|| Failure(3,format!(
+                    "java.lang.ArrayIndexOutOfBoundsException: Index {refOffset} out of bounds for length {}", reference.len()
+                )))?;
+                let mut result = calculate(self, env, refBase).map_err(|error| match error {
+                    ConfidenceError::Runtime(e) => ConfidenceError::Runtime(
+                        site("makeReferenceConfidenceVariantContext", 280).propagates(env, e),
+                    ),
+                    other => other,
+                })?;
+                env.with_local_frame_returning_local(32, |env| {
+                    let allele = env.call_static_method(ALLELE, "create",
+                        "(BZ)Lhtsjdk/variant/variantcontext/Allele;", &[(refBase as i8).into(), true.into()])?.l()?;
+                    let non_ref = env.get_static_field(ALLELE, "NON_REF_ALLELE", "Lhtsjdk/variant/variantcontext/Allele;")?.l()?;
+                    let alleles = env.new_object_array(2, ALLELE, JObject::null())?;
+                    env.set_object_array_element(&alleles,0,&allele)?;
+                    env.set_object_array_element(&alleles,1,&non_ref)?;
+                    let list = env.call_static_method("java/util/Arrays","asList","([Ljava/lang/Object;)Ljava/util/List;", &[(&alleles).into()])?.l()?;
+                    let source = env.new_string("HC")?;
+                    let local;
+                    let (contig,start,stop): (&JObject,i32,i32) = match position {
+                        Position::Known(contig,start) => (contig.as_ref(),start,start),
+                        Position::Locatable(curPos) => {
+                            local = env.call_method(curPos,"getContig","()Ljava/lang/String;",&[])?.l()?;
+                            let start = env.call_method(curPos,"getStart","()I",&[])?.i()?;
+                            let stop = env.call_method(curPos,"getStart","()I",&[])?.i()?;
+                            (&local,start,stop)
+                        }
+                    };
+                    let vcb = env.new_object("htsjdk/variant/variantcontext/VariantContextBuilder",
+                        "(Ljava/lang/String;Ljava/lang/String;JJLjava/util/Collection;)V",
+                        &[(&source).into(),contig.into(),i64::from(start).into(),i64::from(stop).into(),(&list).into()])?;
+                    let homo = crate::gatk_variant_context_utils::homozygousAlleleList(env,&allele,ploidy)?;
+                    let gb = env.new_object("htsjdk/variant/variantcontext/GenotypeBuilder",
+                        "(Ljava/lang/String;Ljava/util/List;)V", &[sampleName.into(),(&homo).into()])?;
+                    let ad = env.new_int_array(2)?;
+                    env.set_int_array_region(&ad,0,&result.counts.getAD())?;
+                    env.call_method(&gb,"AD","([I)Lhtsjdk/variant/variantcontext/GenotypeBuilder;",&[(&ad).into()])?;
+                    env.call_method(&gb,"DP","(I)Lhtsjdk/variant/variantcontext/GenotypeBuilder;",&[result.counts.getDP().into()])?;
+                    self.doIndelRefConfCalc(env,ploidy,reference,pileup,refOffset,indelInformativeDepthIndelSize,&mut result)?;
+                    Self::addGenotypeData(env,&result,&gb)?;
+                    let genotypes=env.new_object_array(1,GT,JObject::null())?;
+                    let gt=env.call_method(&gb,"make","()Lhtsjdk/variant/variantcontext/Genotype;",&[])?.l()?;
+                    env.set_object_array_element(&genotypes,0,&gt)?;
+                    let b=env.call_method(&vcb,"genotypes","([Lhtsjdk/variant/variantcontext/Genotype;)Lhtsjdk/variant/variantcontext/VariantContextBuilder;",&[(&genotypes).into()])?.l()?;
+                    Ok(env.call_method(&b,"make","()Lhtsjdk/variant/variantcontext/VariantContext;",&[])?.l()?)
+                })
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            pub fn doIndelRefConfCalc<R: IndelPileupRead + PileupReadBases + ?Sized>(
+                &mut self,
+                env: &mut JNIEnv,
+                ploidy: i32,
+                reference: &[u8],
+                pileup: &ReadPileup<R>,
+                refOffset: i32,
+                indelInformativeDepthIndelSize: i32,
+                result: &mut RefVsAnyResult,
+            ) -> Result<(), ConfidenceError> {
+                env.with_local_frame(16, |env| {
+                    let snp = likelihoods(
+                        env,
+                        &result.getGenotypeLikelihoodsCappedByHomRefLikelihood(),
+                    )?;
+                    let depth = calcNReadsWithNoPlausibleIndelsReads(
+                        pileup.elements().iter().copied(),
+                        refOffset,
+                        reference,
+                        indelInformativeDepthIndelSize,
+                    )
+                    .map_err(ConfidenceError::Evidence)?;
+                    let indel = self.getIndelPLs(env, ploidy, depth)?;
+                    let worst = Self::getGLwithWorstGQ(env, &indel, &snp)?;
+                    let pls =
+                        JIntArray::from(env.call_method(worst, "getAsPLs", "()[I", &[])?.l()?);
+                    let mut values = vec![0; env.get_array_length(&pls)? as usize];
+                    env.get_int_array_region(&pls, 0, &mut values)?;
+                    result.finalPhredScaledGenotypeLikelihoods = values;
+                    Ok(())
+                })
+            }
+
+            pub fn addGenotypeData(
+                env: &mut JNIEnv,
+                result: &RefVsAnyResult,
+                gb: &JObject,
+            ) -> HtsResult<()> {
+                env.with_local_frame(8, |env| {
+                    let pls = &result.finalPhredScaledGenotypeLikelihoods;
+                    let array = env.new_int_array(pls.len() as i32)?;
+                    env.set_int_array_region(&array, 0, pls)?;
+                    env.call_method(
+                        gb,
+                        "PL",
+                        "([I)Lhtsjdk/variant/variantcontext/GenotypeBuilder;",
+                        &[(&array).into()],
+                    )?;
+                    let gq = calculateGQFromPLs(pls)?;
+                    env.call_method(
+                        gb,
+                        "GQ",
+                        "(I)Lhtsjdk/variant/variantcontext/GenotypeBuilder;",
+                        &[gq.into()],
+                    )?;
+                    Ok(())
+                })
+            }
+        }
+    }
+
+    #[cfg(feature = "htsjdk-jni")]
+    pub use confidence::ConfidenceError;
 }
 
 #[cfg(feature = "htsjdk-jni")]
@@ -561,3 +1146,364 @@ pub fn createReferenceHaplotype(
 
 pub const ORIGINAL_SOFTCLIP_START_TAG: &str = "os";
 pub const ORIGINAL_SOFTCLIP_END_TAG: &str = "oe";
+
+#[cfg(all(feature = "jdk-math", feature = "htsjdk-jni"))]
+pub use traversal::{OriginalSoftClipBounds, ReferenceConfidenceRegion, ReferenceHaplotypes};
+#[cfg(all(feature = "jdk-math", feature = "htsjdk-jni"))]
+pub(crate) use traversal::ReferenceRead;
+
+#[cfg(all(feature = "jdk-math", feature = "htsjdk-jni"))]
+mod traversal {
+    use super::{
+        ConfidenceError, IndelEvidenceError, IndelInformativeBases, IndelPileupRead,
+        ReferenceConfidenceModel,
+    };
+    use crate::{
+        alignment_utils::{self, AlignedBases},
+        assembly_based_caller_utils::getPileupsOverReference,
+        assembly_region::AssemblyRegion,
+        called_haplotypes::CalledHaplotypeSet,
+        gatk_variant_context_utils::{getOverlappingVariantContext, VariantContextSpan},
+        genotyping_data::sampleError,
+        haplotype::Haplotype,
+        instance_method::invoke,
+        locus_iterator_by_state::LocusRead,
+        ploidy_model::PloidyModel,
+        reference_types::{Failure, HtsResult},
+        sample_list::SampleList,
+        simple_interval::SimpleInterval,
+    };
+    use jni::{
+        objects::{GlobalRef, JObject, JString},
+        JNIEnv,
+    };
+    use std::cell::{Cell, RefCell};
+
+    /// The two getters remain separate. A start past the current position
+    /// suppresses access to the end tag, including any error from that lookup.
+    pub trait OriginalSoftClipBounds {
+        fn getOriginalSoftStart(&self, env: &mut JNIEnv) -> HtsResult<i32>;
+        fn getOriginalSoftEnd(&self, env: &mut JNIEnv) -> HtsResult<i32>;
+    }
+
+    impl OriginalSoftClipBounds for JObject<'_> {
+        fn getOriginalSoftStart(&self, env: &mut JNIEnv) -> HtsResult<i32> {
+            ReferenceConfidenceModel::getOriginalSoftStart(env, self)
+        }
+        fn getOriginalSoftEnd(&self, env: &mut JNIEnv) -> HtsResult<i32> {
+            ReferenceConfidenceModel::getOriginalSoftEnd(env, self)
+        }
+    }
+
+    pub(crate) struct ReferenceRead {
+        originalStart: Cell<Option<i32>>,
+        originalEnd: Cell<Option<i32>>,
+        record: GlobalRef,
+        cache: RefCell<Option<IndelInformativeBases>>,
+    }
+    impl ReferenceRead {
+        pub(crate) fn new(record: GlobalRef) -> Self {
+            Self {
+                record,
+                cache: RefCell::new(None),
+                originalStart: Cell::new(None),
+                originalEnd: Cell::new(None),
+            }
+        }
+    }
+
+    // The os and oe tags are immutable during this traversal. Read each
+    // lazily from HTSJDK, keeping only successful lookups for this region.
+    impl OriginalSoftClipBounds for ReferenceRead {
+        fn getOriginalSoftStart(&self, env: &mut JNIEnv) -> HtsResult<i32> {
+            if let Some(start) = self.originalStart.get() {
+                return Ok(start);
+            }
+            let start = self.record.as_obj().getOriginalSoftStart(env)?;
+            self.originalStart.set(Some(start));
+            Ok(start)
+        }
+        fn getOriginalSoftEnd(&self, env: &mut JNIEnv) -> HtsResult<i32> {
+            if let Some(end) = self.originalEnd.get() {
+                return Ok(end);
+            }
+            let end = self.record.as_obj().getOriginalSoftEnd(env)?;
+            self.originalEnd.set(Some(end));
+            Ok(end)
+        }
+    }
+
+    impl IndelPileupRead for LocusRead {
+        fn with_indel_cache(
+            &self,
+            f: impl FnOnce(&mut Option<IndelInformativeBases>) -> Result<bool, IndelEvidenceError>,
+        ) -> Result<bool, IndelEvidenceError> {
+            let state = self
+                .confidence
+                .as_ref()
+                .ok_or(IndelEvidenceError::ReadAccess)?;
+            f(&mut state.cache.borrow_mut())
+        }
+        fn read_length(&self) -> Result<i32, IndelEvidenceError> {
+            Ok(self.bases.len() as i32)
+        }
+        fn aligned_bases_and_qualities(&self) -> Result<AlignedBases<'_>, IndelEvidenceError> {
+            alignment_utils::getBasesAndBaseQualitiesAlignedOneToOne(
+                &self.bases,
+                &self.quals,
+                &self.cigar,
+            )
+            .map_err(|_| IndelEvidenceError::ReadAccess)
+        }
+    }
+
+    pub trait ReferenceHaplotypes {
+        fn containsReference(&self, reference: &Haplotype) -> bool;
+    }
+
+    impl ReferenceHaplotypes for CalledHaplotypeSet {
+        fn containsReference(&self, reference: &Haplotype) -> bool {
+            self.contains(reference)
+        }
+    }
+
+    impl ReferenceHaplotypes for [crate::assembly_result::SharedHaplotype] {
+        fn containsReference(&self, reference: &Haplotype) -> bool {
+            self.iter().any(|h| reference.equals(&h.borrow()))
+        }
+    }
+
+    use crate::posterior_probabilities_utils::{
+        calculatePosteriorProbs, PosteriorProbabilitiesOptions,
+    };
+    use std::collections::BTreeMap;
+
+    const OPTIONS: PosteriorProbabilitiesOptions = PosteriorProbabilitiesOptions {
+        snpPriorDirichlet: crate::homo_sapiens_constants::SNP_HETEROZYGOSITY,
+        indelPriorDirichlet: crate::homo_sapiens_constants::INDEL_HETEROZYGOSITY,
+        useInputSamplesAlleleCounts: false,
+        useMLEAC: true,
+        ignoreInputSamplesForMissingResources: true,
+        useFlatPriorsForIndels: false,
+    };
+
+    struct RegionPriors {
+        byStart: BTreeMap<i32, GlobalRef>,
+        empty: GlobalRef,
+    }
+
+    impl RegionPriors {
+        // Index the ordered list once per region. Equal starts and duplicates
+        // stay in their original order within each list.
+        fn new(env: &mut JNIEnv, priors: &JObject) -> HtsResult<Self> {
+            let empty = env.call_static_method(
+                "java/util/Collections",
+                "emptyList",
+                "()Ljava/util/List;",
+                &[],
+            )?.l()?;
+            let empty = env.new_global_ref(empty)?;
+            let mut byStart = BTreeMap::new();
+            let size = invoke!(env, priors, "size", "()I", &[])?.i()?;
+            for i in 0..size {
+                env.with_local_frame(8, |env| -> HtsResult<()> {
+                    let prior = invoke!(
+                        env, priors, "get", "(I)Ljava/lang/Object;", &[i.into()]
+                    )?.l()?;
+                    let pos = invoke!(env, &prior, "getStart", "()I", &[])?.i()?;
+                    let list = match byStart.entry(pos) {
+                        std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(e) => {
+                            let list = env.new_object("java/util/ArrayList", "()V", &[])?;
+                            e.insert(env.new_global_ref(list)?)
+                        }
+                    };
+                    invoke!(env, list.as_obj(), "add", "(Ljava/lang/Object;)Z", &[(&prior).into()])?;
+                    Ok(())
+                })?;
+            }
+            Ok(Self { byStart, empty })
+        }
+
+        fn getMatchingPriors(&self, position: i32) -> &JObject<'static> {
+            self.byStart.get(&position).unwrap_or(&self.empty).as_obj()
+        }
+    }
+
+    /// Only evidence indices and the sample list are needed from the likelihoods.
+    pub struct ReferenceConfidenceRegion<'a, H: ?Sized = CalledHaplotypeSet> {
+        pub refHaplotype: &'a Haplotype,
+        pub calledHaplotypes: &'a H,
+        pub paddedReferenceLoc: &'a SimpleInterval,
+        pub activeRegion: &'a AssemblyRegion,
+        pub samples: &'a dyn SampleList,
+        pub sampleEvidence: &'a [usize],
+        pub records: &'a [GlobalRef],
+        pub ploidyModel: &'a dyn PloidyModel,
+        pub variantCalls: &'a JObject<'a>,
+        pub indelInformativeDepthIndelSize: i32,
+        pub useSoftClippedBases: bool,
+    }
+
+    impl ReferenceConfidenceModel<'_> {
+        /// The overload without supporting variants. Offset zero is the first
+        /// base of the padded assembly region, not of the full reference window.
+        pub fn calculateRefConfidence<'j>(
+            &mut self,
+            env: &mut JNIEnv<'j>,
+            input: ReferenceConfidenceRegion,
+        ) -> HtsResult<JObject<'j>> {
+            self.calculateRefConfidenceWithPriors(env, input, false, None, 0)
+        }
+
+        pub fn calculateRefConfidenceWithPriors<'j, H: ReferenceHaplotypes + ?Sized>(
+            &mut self,
+            env: &mut JNIEnv<'j>,
+            input: ReferenceConfidenceRegion<'_, H>,
+            applyPriors: bool,
+            VCpriors: Option<&JObject>,
+            numRefSamplesForPrior: i32,
+        ) -> HtsResult<JObject<'j>> {
+            use crate::allele_list::invalid;
+            if !input.calledHaplotypes.containsReference(input.refHaplotype) {
+                return Err(invalid("calledHaplotypes must contain the refHaplotype"));
+            }
+            let count = input.samples.numberOfSamples();
+            if count != 1 {
+                return Err(invalid(format!(
+                    "readLikelihoods must contain exactly one sample but it contained {count}"
+                )));
+            }
+            let reference = input.refHaplotype.getBases();
+            let active = input.activeRegion;
+            let span = active.getSpan();
+            if reference.len() != active.getPaddedSpan().size() as usize {
+                return Err(invalid(format!(
+                    "refHaplotype {} and activeRegion location size {} are different",
+                    reference.len(),
+                    span.size()
+                )));
+            }
+            if input.indelInformativeDepthIndelSize < 0 {
+                return Err(invalid(format!(
+                    "indelInformativeDepthIndelSize must be >= 1 but got {}",
+                    input.indelInformativeDepthIndelSize
+                )));
+            }
+            let ploidy = input.ploidyModel.samplePloidy(0).map_err(sampleError)?;
+            let global = span.getStart() - active.getPaddedSpan().getStart();
+            let units = input.samples.getSample(0).map_err(sampleError)?;
+            env.with_local_frame_returning_local(24, |env| {
+                let chars = env.new_char_array(units.len() as i32)?;
+                env.set_char_array_region(&chars, 0, units)?;
+                let name = JString::from(env.new_object(
+                    "java/lang/String",
+                    "([C)V",
+                    &[(&chars).into()],
+                )?);
+                let sample: String = env.get_string(&name)?.into();
+                let contig = env.new_string(span.getContig())?;
+                let variants = VariantContextSpan::onContig(env, input.variantCalls, &contig)?;
+                let priors = if applyPriors {
+                    let list = VCpriors.ok_or_else(|| invalid("VCpriors must not be null"))?;
+                    Some(RegionPriors::new(env, list)?)
+                } else {
+                    None
+                };
+                let results =
+                    env.new_object("java/util/ArrayList", "(I)V", &[span.size().into()])?;
+                getPileupsOverReference(
+                    env,
+                    active.getHeader(),
+                    span,
+                    input.sampleEvidence,
+                    input.records,
+                    &sample,
+                    |env, _, start, pileup| {
+                        let overlapping = getOverlappingVariantContext(start, start, &variants);
+                        // Only the first base of an overlapping deletion reuses the call.
+                        let site;
+                        let value = if let Some(call) = overlapping.filter(|v| v.start == start) {
+                            call.variant.as_obj()
+                        } else {
+                            let v = self
+                                .makeReferenceConfidenceVariantContextAt(
+                                    env,
+                                    ploidy,
+                                    reference,
+                                    &name,
+                                    global,
+                                    pileup,
+                                    &contig,
+                                    start,
+                                    start - span.getStart(),
+                                    input.indelInformativeDepthIndelSize,
+                                    input.useSoftClippedBases,
+                                    |r| r.confidence.as_deref().expect("reference pileup"),
+                                )
+                                .map_err(|e| match e {
+                                    ConfidenceError::Runtime(f) => f,
+                                    ConfidenceError::Alignment(a) => Failure(3, a.to_string()),
+                                    ConfidenceError::Evidence(e) => Failure(3, format!("{e:?}")),
+                                })?;
+                            site = env.auto_local(v);
+                            site.as_ref()
+                        };
+                        let posterior;
+                        let value = if let Some(priors) = &priors {
+                            // Interior bases of a deletion emit a reference site
+                            // but match priors at the overlapping call's start.
+                            let pos = overlapping.map_or(start, |call| call.start);
+                            let updated = calculatePosteriorProbs(
+                                env,
+                                value,
+                                priors.getMatchingPriors(pos),
+                                numRefSamplesForPrior,
+                                &OPTIONS,
+                            )?;
+                            posterior = env.auto_local(updated);
+                            posterior.as_ref()
+                        } else {
+                            value
+                        };
+                        invoke!(
+                            env,
+                            &results,
+                            "add",
+                            "(Ljava/lang/Object;)Z",
+                            &[value.into()]
+                        )?;
+                        Ok(())
+                    },
+                )?;
+                Ok(results)
+            })
+        }
+    }
+}
+
+#[cfg(feature = "htsjdk-jni")]
+pub fn getVCFHeaderLines<'j>(
+    env: &mut jni::JNIEnv<'j>,
+) -> crate::reference_types::HtsResult<jni::objects::JObject<'j>> {
+    use crate::gatk_vcf_constants::{
+        NON_REF_SYMBOLIC_ALLELE_NAME, SYMBOLIC_ALLELE_DEFINITION_HEADER_TAG,
+    };
+    const NON_REF_ALLELE_DESCRIPTION: &str = concat!(
+        "Represents any possible alternative allele not already represented ",
+        "at this location by REF and ALT"
+    );
+    env.with_local_frame_returning_local(8, |env| {
+        let lines = env.new_object("java/util/LinkedHashSet", "()V", &[])?;
+        let key = env.new_string(SYMBOLIC_ALLELE_DEFINITION_HEADER_TAG)?;
+        let name = env.new_string(NON_REF_SYMBOLIC_ALLELE_NAME)?;
+        let description = env.new_string(NON_REF_ALLELE_DESCRIPTION)?;
+        let line = env.new_object(
+            "htsjdk/variant/vcf/VCFSimpleHeaderLine",
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+            &[(&key).into(), (&name).into(), (&description).into()],
+        )?;
+        env.call_method(&lines, "add", "(Ljava/lang/Object;)Z", &[(&line).into()])?;
+        Ok(lines)
+    })
+}

@@ -69,6 +69,12 @@ pub fn updateHeaderContigLines<'j>(
     dict: &JObject,
     referenceNameOnly: bool,
 ) -> Result<JObject<'j>> {
+    if oldLines.is_null() {
+        return crate::annotation_trace::null_error(
+            env,
+            r#"Cannot invoke "java.util.Set.size()" because "oldLines" is null"#,
+        );
+    }
     let n = env.call_method(oldLines, "size", "()I", &[])?.i()?;
     let lines = env.new_object("java/util/LinkedHashSet", "(I)V", &[n.into()])?;
     let it = env
@@ -104,6 +110,12 @@ pub fn updateHeaderContigLines<'j>(
         env.call_method(file, "toString", "()Ljava/lang/String;", &[])?
             .l()?
     };
+    if dict.is_null() {
+        return crate::annotation_trace::null_error(
+            env,
+            r#"Cannot invoke "htsjdk.samtools.SAMSequenceDictionary.getSequences()" because "refDict" is null"#,
+        );
+    }
     let contigs = env
         .call_method(dict, "getSequences", "()Ljava/util/List;", &[])?
         .l()?;

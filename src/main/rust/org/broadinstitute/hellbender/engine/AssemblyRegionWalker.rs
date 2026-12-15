@@ -82,6 +82,9 @@ fn createDownsampler(
 }
 
 pub trait AssemblyRegionEvaluator {
+    fn onTraversalStart(&mut self, _env: &mut JNIEnv, _header: &JObject) -> HtsResult<()> {
+        Ok(())
+    }
     fn isActive(
         &mut self,
         env: &mut JNIEnv,
@@ -109,6 +112,19 @@ impl ShardTraversal<'_> {
         reference: &JObject,
         evaluator: &mut impl AssemblyRegionEvaluator,
     ) -> HtsResult<()> {
+        self.withReads(env,reference,|env,engine,sam| {
+            self.traverseReads(env,engine,sam,evaluator)
+        })
+    }
+
+    /// Open the input once. Callers may configure their engines and writers from
+    /// this merged header before any read filters or downsamplers are created.
+    pub(crate) fn withReads<'j>(
+        &self,
+        env:&mut JNIEnv<'j>,
+        reference:&JObject,
+        visit:impl FnOnce(&mut JNIEnv<'j>,&GATKTool<'j>,&JObject)->HtsResult<()>,
+    )->HtsResult<()> {
         let options = ReadSourceArguments {
             inputs: self.inputs,
             indices: self.indices,
@@ -118,103 +134,111 @@ impl ShardTraversal<'_> {
             cloud_index: -1,
         };
         let (engine, _) = GATKTool::initializeVariantReads(env, &options, Some(reference))?;
-        let result = (|| {
-            let sam = engine.getHeaderForReads(env)?;
-            let header = getHeader(env, &sam)?;
-            let dict = dictionary(env, &sam)?;
-            let samples = samplesFromHeader(env, &sam)?;
-            let single = if samples.len() == 1 {
-                samples[0].as_deref()
-            } else {
-                None
-            };
-            let mut filters = makeStandardHCReadFilters();
-            if !self.samplesToKeep.is_empty() {
-                filters
-                    .arguments
-                    .insert("sample", self.samplesToKeep.to_vec());
-            }
-            let mut context = FilterContext::default();
-            let methods = Methods::new(env)?;
-            let shards = makeReadShards(
-                env,
-                &header,
-                &dict,
-                self.intervals,
-                self.assemblyRegionArgs.assemblyRegionPadding,
-            )?;
-            for shard in shards {
-                let sampler = createDownsampler(
-                    env,
-                    &sam,
-                    self.assemblyRegionArgs.maxReadsPerAlignmentStart,
-                    self.nonRandomDownsamplingMode,
-                )?;
-                engine.reads.setTraversalBoundsFrom(env, self.inputs, &[])?;
-                let Some(it) = engine
-                    .reads
-                    .query_iterator(env, Some(&shard.paddedIntervals))?
-                else {
-                    continue;
-                };
-                let it = env.auto_local(it);
-                let result = (|| {
-                    let raw = env.new_global_ref(&it)?;
-                    let reads = MultiIntervalLocalReadShard::iterator(
-                        env,
-                        raw,
-                        makeStandardHCReadTransformer(),
-                        |env, record| {
-                            env.with_local_frame(64, |env| {
-                                let obj = env.new_local_ref(record)?;
-                                let mut read = ReadData::new(env, &methods, obj)?;
-                                for name in filters.tool_defaults {
-                                    if !testWithDescriptor(
-                                        name,
-                                        &mut read,
-                                        &header,
-                                        &sam,
-                                        &filters,
-                                        &mut context,
-                                    )? {
-                                        return Ok(false);
-                                    }
-                                }
-                                if self.samplesToKeep.is_empty() {
-                                    Ok(true)
-                                } else {
-                                    testWithDescriptor(
-                                        "SampleReadFilter",
-                                        &mut read,
-                                        &header,
-                                        &sam,
-                                        &filters,
-                                        &mut context,
-                                    )
-                                }
-                            })
-                        },
-                        sampler,
-                    )?;
-                    self.processReadShard(
-                        env,
-                        &sam,
-                        &dict,
-                        shard.intervals,
-                        reads,
-                        single,
-                        evaluator,
-                    )
-                })();
-                let close = env
-                    .call_method(&it, "close", "()V", &[])
-                    .map(|_| ())
-                    .map_err(Failure::from);
-                result.and(close)?;
-            }
-            Ok(())
-        })();
+        let result=engine.getHeaderForReads(env).and_then(|sam|visit(env,&engine,&sam));
         result.and(engine.close(env))
+    }
+
+    pub(crate) fn traverseReads<'j>(
+        &self,
+        env:&mut JNIEnv<'j>,
+        engine:&GATKTool<'j>,
+        sam:&JObject,
+        evaluator:&mut impl AssemblyRegionEvaluator,
+    )->HtsResult<()> {
+        evaluator.onTraversalStart(env, sam)?;
+        let header = getHeader(env, sam)?;
+        let dict = dictionary(env, sam)?;
+        let samples = samplesFromHeader(env, sam)?;
+        let single = if samples.len() == 1 {
+            samples[0].as_deref()
+        } else {
+            None
+        };
+        let mut filters = makeStandardHCReadFilters();
+        if !self.samplesToKeep.is_empty() {
+            filters
+                .arguments
+                .insert("sample", self.samplesToKeep.to_vec());
+        }
+        let mut context = FilterContext::default();
+        let methods = Methods::new(env)?;
+        let shards = makeReadShards(
+            env,
+            &header,
+            &dict,
+            self.intervals,
+            self.assemblyRegionArgs.assemblyRegionPadding,
+        )?;
+        for shard in shards {
+            let sampler = createDownsampler(
+                env,
+                sam,
+                self.assemblyRegionArgs.maxReadsPerAlignmentStart,
+                self.nonRandomDownsamplingMode,
+            )?;
+            engine.reads.setTraversalBoundsFrom(env, self.inputs, &[])?;
+            let Some(it) = engine
+                .reads
+                .query_iterator(env, Some(&shard.paddedIntervals))?
+            else {
+                continue;
+            };
+            let it = env.auto_local(it);
+            let result = (|| {
+                let raw = env.new_global_ref(&it)?;
+                let reads = MultiIntervalLocalReadShard::iterator(
+                    env,
+                    raw,
+                    makeStandardHCReadTransformer(),
+                    |env, record| {
+                        env.with_local_frame(64, |env| {
+                            let obj = env.new_local_ref(record)?;
+                            let mut read = ReadData::new(env, &methods, obj)?;
+                            for name in filters.tool_defaults {
+                                if !testWithDescriptor(
+                                    name,
+                                    &mut read,
+                                    &header,
+                                    sam,
+                                    &filters,
+                                    &mut context,
+                                )? {
+                                    return Ok(false);
+                                }
+                            }
+                            if self.samplesToKeep.is_empty() {
+                                Ok(true)
+                            } else {
+                                testWithDescriptor(
+                                    "SampleReadFilter",
+                                    &mut read,
+                                    &header,
+                                    sam,
+                                    &filters,
+                                    &mut context,
+                                )
+                            }
+                        })
+                    },
+                    sampler,
+                )?;
+                self.processReadShard(
+                    env,
+                    sam,
+                    &dict,
+                    shard.intervals,
+                    reads,
+                    single,
+                    evaluator,
+                )
+            })();
+            let close = env
+                .call_method(&it, "close", "()V", &[])
+                .map(|_| ())
+                .map_err(Failure::from);
+            result.and(close)?;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]

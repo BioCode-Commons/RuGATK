@@ -268,6 +268,12 @@ impl EventMap {
         Ok(())
     }
     pub fn getEventStartPositions(haplotypes: &[Haplotype]) -> HtsResult<BTreeSet<i32>> {
+        Self::getEventStartPositionsFrom(haplotypes)
+    }
+
+    pub(crate) fn getEventStartPositionsFrom(
+        haplotypes: impl IntoIterator<Item = impl std::ops::Deref<Target = Haplotype>>,
+    ) -> HtsResult<BTreeSet<i32>> {
         let mut result = BTreeSet::new();
         for h in haplotypes {
             result.extend(

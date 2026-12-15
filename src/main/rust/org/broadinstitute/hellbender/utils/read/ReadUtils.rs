@@ -238,6 +238,17 @@ pub(crate) fn sampleNamesFromHeader(
     env: &mut jni::JNIEnv,
     header: &jni::objects::JObject,
 ) -> crate::reference_types::HtsResult<Vec<String>> {
+    let samples = sampleSetFromHeader(env, header)?;
+    let samples = env.auto_local(samples);
+    sampleNamesFromSet(env, &samples)
+}
+
+#[cfg(feature = "htsjdk-jni")]
+#[allow(non_snake_case)]
+pub(crate) fn sampleSetFromHeader<'j>(
+    env: &mut jni::JNIEnv<'j>,
+    header: &jni::objects::JObject,
+) -> crate::reference_types::HtsResult<jni::objects::JObject<'j>> {
     let groups = env
         .call_method(header, "getReadGroups", "()Ljava/util/List;", &[])?
         .l()?;
@@ -264,12 +275,21 @@ pub(crate) fn sampleNamesFromHeader(
             Ok(())
         })?;
     }
+    Ok(samples)
+}
+
+#[cfg(feature = "htsjdk-jni")]
+#[allow(non_snake_case)]
+pub(crate) fn sampleNamesFromSet(
+    env: &mut jni::JNIEnv,
+    samples: &jni::objects::JObject,
+) -> crate::reference_types::HtsResult<Vec<String>> {
     let names = env
         .call_static_method(
             "java/util/List",
             "copyOf",
             "(Ljava/util/Collection;)Ljava/util/List;",
-            &[(&samples).into()],
+            &[samples.into()],
         )?
         .l()?;
     crate::command_line_program::strings(env, &names)

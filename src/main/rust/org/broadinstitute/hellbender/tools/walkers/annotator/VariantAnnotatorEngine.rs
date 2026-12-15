@@ -857,10 +857,10 @@ impl VariantAnnotatorEngine {
                         crate::utils::nonNull(newVC)?;
                         crate::annotation_values::empty_map(env)?
                     }
-                    (true, InfoMode::Standard, "MappingQualityZero", _) => {
-                        crate::utils::nonNull(newVC)?;
-                        invoke!(env, newVC, "isVariant", "()Z", &[])?.z()?;
-                        crate::annotation_values::empty_map(env)?
+                    (_, InfoMode::Standard, "MappingQualityZero", _)
+                        if self.noReadLikelihoods || reads.is_some() => {
+                        let likelihoods = if self.noReadLikelihoods { None } else { reads.map(|r| r.likelihoods) };
+                        crate::mapping_quality_zero::annotateWithLikelihoods(env, newVC, likelihoods)?
                     }
                     (true, InfoMode::Standard, "AS_StrandBiasMutectAnnotation", _) => {
                         crate::utils::nonNull(newVC)?;
@@ -881,6 +881,16 @@ impl VariantAnnotatorEngine {
                     (true, InfoMode::Raw, "AS_FisherStrand" | "AS_StrandOddsRatio", _) => crate::as_strand_bias_test::annotateRawData(env)?,
                     (true, InfoMode::Standard, "FisherStrand", _) => crate::strand_bias_test::StrandBiasTest::FisherStrand.annotate(env, newVC)?,
                     (true, InfoMode::Standard, "StrandOddsRatio", _) => crate::strand_bias_test::StrandBiasTest::StrandOddsRatio.annotate(env, newVC)?,
+                    (false, _, "RMSMappingQuality", _) if reads.is_some() => {
+                        let likelihoods = reads.map(|r| r.likelihoods);
+                        if matches!(mode, InfoMode::Raw) {
+                            crate::rms_mapping_quality::annotateRawDataWithLikelihoods(env, newVC, likelihoods)
+                                .at_pending(env, annotationSite("addInfoAnnotations", 392))?
+                        } else {
+                            crate::rms_mapping_quality::annotateWithLikelihoods(env, newVC, likelihoods)
+                                .at_pending(env, annotationSite("addInfoAnnotations", 394))?
+                        }
+                    }
                     (true, InfoMode::Standard, "RMSMappingQuality", _) => crate::rms_mapping_quality::annotate(env, newVC)?,
                     (true, InfoMode::Raw, "RMSMappingQuality", _) => crate::rms_mapping_quality::annotateRawData(env, newVC)?,
                     (true, _, "AS_RMSMappingQuality", _) => crate::as_rms_mapping_quality::annotate(env, newVC)?,
@@ -898,7 +908,8 @@ impl VariantAnnotatorEngine {
                     (true, InfoMode::Standard, "ChromosomeCounts", _) => {
                         env.with_local_frame_returning_local(12, |env| crate::chromosome_counts::annotate(env, newVC))?
                     }
-                    (true, InfoMode::Standard, "ExcessHet" | "InbreedingCoeff", Some(ids)) => {
+                    (_, InfoMode::Standard, "ExcessHet" | "InbreedingCoeff", Some(ids))
+                        if self.noReadLikelihoods || reads.is_some() => {
                         env.with_local_frame_returning_local(24, |env| {
                             let founders = crate::pedigree_annotation::PedigreeAnnotation::selectFounderGenotypes(env, newVC, ids)?;
                             if annotation.name == "ExcessHet" {

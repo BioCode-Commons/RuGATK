@@ -100,6 +100,15 @@ pub mod pairhmm;
 #[cfg(all(feature = "jdk-math", feature = "htsjdk-jni"))]
 #[path = "org/broadinstitute/hellbender/utils/pairhmm/PairHMM.rs"]
 pub mod pairhmm_factory;
+#[cfg(all(feature = "jdk-math", feature = "htsjdk-jni"))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/haplotypecaller/LikelihoodEngineArgumentCollection.rs"]
+pub mod likelihood_engine_argument_collection;
+#[cfg(all(feature = "jdk-math", feature = "htsjdk-jni"))]
+#[path = "org/broadinstitute/hellbender/utils/pairhmm/PDPairHMM.rs"]
+pub mod pd_pairhmm;
+#[cfg(all(feature = "jdk-math", feature = "htsjdk-jni"))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/haplotypecaller/PDPairHMMNativeArgumentCollection.rs"]
+pub mod pd_pairhmm_native_argument_collection;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/utils/pairhmm/PairHMMInputScoreImputation.rs"]
 pub mod pairhmm_input_score_imputation;
@@ -112,6 +121,9 @@ pub mod read_likelihood_calculation_engine;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/haplotypecaller/PairHMMLikelihoodCalculationEngine.rs"]
 pub mod pairhmm_likelihood_calculation_engine;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/haplotypecaller/PairHMMNativeArgumentCollection.rs"]
+pub mod pairhmm_native_argument_collection;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/haplotypecaller/StandardPairHMMInputScoreImputator.rs"]
 pub mod standard_pairhmm_input_score_imputator;
@@ -1487,6 +1499,14 @@ pub mod haplotype_event_map;
 #[path = "org/broadinstitute/hellbender/tools/walkers/haplotypecaller/HaplotypeCallerEngine.rs"]
 pub mod haplotype_caller_engine;
 
+#[cfg(all(feature = "htsjdk-jni", feature = "jdk-math"))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/haplotypecaller/HaplotypeCallerArgumentCollection.rs"]
+pub mod haplotype_caller_argument_collection;
+
+#[cfg(all(feature = "htsjdk-jni", feature = "jdk-math"))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/haplotypecaller/HaplotypeCaller.rs"]
+pub mod haplotype_caller;
+
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/haplotypecaller/HaplotypeCallerGenotypingEngine.rs"]
 pub mod haplotype_caller_genotyping_engine;
@@ -1539,6 +1559,10 @@ mod fragment_utils;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/haplotypecaller/AssemblyBasedCallerUtils.rs"]
 pub mod assembly_based_caller_utils;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/haplotypecaller/AssemblyBasedCallerArgumentCollection.rs"]
+pub mod assembly_based_caller_argument_collection;
 
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/haplotypecaller/Kmer.rs"]

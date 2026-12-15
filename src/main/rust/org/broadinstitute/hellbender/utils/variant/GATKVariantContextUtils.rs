@@ -2878,6 +2878,145 @@ fn mergeEventAttributes(
     Ok(())
 }
 
+/// USE_PLS_TO_ASSIGN for non-null likelihoods, as used by population priors.
+/// The assignment can clear the PLs before the caller adds its PP attribute.
+pub(crate) mod use_pls {
+    use crate::{
+        allele_subsetting_utils::subset::asAlleleList,
+        genotypes_cache,
+        instance_method::invoke,
+        math_utils::maxElementIndex,
+        reference_types::{Failure, HtsResult},
+    };
+    use jni::{
+        objects::{JDoubleArray, JObject},
+        JNIEnv,
+    };
+
+    pub(crate) fn makeGenotypeCall(
+        env: &mut JNIEnv,
+        ploidy: i32,
+        gb: &JObject,
+        values: &[f64],
+        likelihoods: &JDoubleArray,
+        alleles: &JObject,
+        original: &JObject,
+    ) -> HtsResult<()> {
+        const ALLELE: &str = "htsjdk/variant/variantcontext/Allele";
+        const SUM_GL_THRESH_NOCALL: f64 = -0.1;
+        if (invoke!(env, original, "isHomRef", "()Z", &[])?.z()?
+            || invoke!(env, original, "isNoCall", "()Z", &[])?.z()?)
+            && invoke!(env, original, "hasGQ", "()Z", &[])?.z()?
+            && invoke!(env, original, "getGQ", "()I", &[])?.i()? == 0
+        {
+            super::germline::set_no_call(env, gb, ploidy)?;
+            if invoke!(env, original, "hasDP", "()Z", &[])?.z()?
+                && invoke!(env, original, "getDP", "()I", &[])?.i()? == 0
+            {
+                for name in ["noPL", "noDP", "noAD", "noGQ", "noAttributes"] {
+                    env.call_method(
+                        gb,
+                        name,
+                        "()Lhtsjdk/variant/variantcontext/GenotypeBuilder;",
+                        &[],
+                    )?;
+                }
+                return Ok(());
+            }
+        }
+        let best = maxElementIndex(values)? as i32;
+        let counts = genotypes_cache::get(ploidy, best).map_err(|m| Failure(3, m.into()))?;
+        let calls = asAlleleList(env, &counts, alleles, ploidy)?;
+        let gq = env
+            .call_static_method(
+                "htsjdk/variant/variantcontext/GenotypeLikelihoods",
+                "getGQLog10FromLikelihoods",
+                "(I[D)D",
+                &[best.into(), likelihoods.into()],
+            )?
+            .d()?;
+        let non_ref = env
+            .get_static_field(
+                ALLELE,
+                "NON_REF_ALLELE",
+                "Lhtsjdk/variant/variantcontext/Allele;",
+            )?
+            .l()?;
+        if invoke!(
+            env,
+            &calls,
+            "contains",
+            "(Ljava/lang/Object;)Z",
+            &[(&non_ref).into()]
+        )?
+        .z()?
+        {
+            let refs = env.new_object("java/util/ArrayList", "()V", &[])?;
+            let it = invoke!(env, alleles, "iterator", "()Ljava/util/Iterator;", &[])?.l()?;
+            while invoke!(env, &it, "hasNext", "()Z", &[])?.z()? {
+                let a = invoke!(env, &it, "next", "()Ljava/lang/Object;", &[])?.l()?;
+                let a = env.auto_local(a);
+                if invoke!(env, &*a, "isReference", "()Z", &[])?.z()? {
+                    invoke!(env, &refs, "add", "(Ljava/lang/Object;)Z", &[(&*a).into()])?;
+                }
+            }
+            let reference =
+                invoke!(env, &refs, "get", "(I)Ljava/lang/Object;", &[0.into()])?.l()?;
+            let hom = env
+                .call_static_method(
+                    "java/util/Collections",
+                    "nCopies",
+                    "(ILjava/lang/Object;)Ljava/util/List;",
+                    &[ploidy.into(), (&reference).into()],
+                )?
+                .l()?;
+            invoke!(
+                env,
+                gb,
+                "alleles",
+                "(Ljava/util/List;)Lhtsjdk/variant/variantcontext/GenotypeBuilder;",
+                &[(&hom).into()]
+            )?;
+            let zeros = env.new_int_array(values.len() as i32)?;
+            let builder = invoke!(
+                env,
+                gb,
+                "PL",
+                "([I)Lhtsjdk/variant/variantcontext/GenotypeBuilder;",
+                &[(&zeros).into()]
+            )?
+            .l()?;
+            invoke!(
+                env,
+                &builder,
+                "log10PError",
+                "(D)Lhtsjdk/variant/variantcontext/GenotypeBuilder;",
+                &[0.0_f64.into()]
+            )?;
+        } else if best == 0 && gq > SUM_GL_THRESH_NOCALL {
+            super::germline::set_no_call(env, gb, ploidy)?;
+        } else {
+            invoke!(
+                env,
+                gb,
+                "alleles",
+                "(Ljava/util/List;)Lhtsjdk/variant/variantcontext/GenotypeBuilder;",
+                &[(&calls).into()]
+            )?;
+        }
+        if invoke!(env, alleles, "size", "()I", &[])?.i()? > 1 {
+            invoke!(
+                env,
+                gb,
+                "log10PError",
+                "(D)Lhtsjdk/variant/variantcontext/GenotypeBuilder;",
+                &[gq.into()]
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// The USE_POSTERIOR_PROBABILITIES branch of makeGenotypeCall.
 pub(crate) mod posterior {
     use crate::{
@@ -3084,4 +3223,88 @@ pub fn containsInlineIndelForAlleles(
         }
     }
     Ok(false)
+}
+
+/// Keep the original JDK list view of repeated allele references.
+pub fn homozygousAlleleList<'j>(
+    env: &mut JNIEnv<'j>,
+    allele: &JObject,
+    ploidy: i32,
+) -> crate::reference_types::HtsResult<JObject<'j>> {
+    use crate::reference_types::Failure;
+    if allele.is_null() {
+        return Err(Failure(3, "java.lang.IllegalArgumentException: Null object is not allowed here.".into()));
+    }
+    if ploidy < 0 {
+        return Err(Failure(3, "java.lang.IllegalArgumentException: ploidy cannot be negative".into()));
+    }
+    Ok(env
+        .call_static_method(
+            "java/util/Collections",
+            "nCopies",
+            "(ILjava/lang/Object;)Ljava/util/List;",
+            &[ploidy.into(), allele.into()],
+        )?
+        .l()?)
+}
+
+/// Coordinates of calls on the active contig. Keep the original HTSJDK
+/// object so a call at its start is returned by identity.
+#[cfg(feature = "jdk-math")]
+pub struct VariantContextSpan {
+    pub(crate) variant: GlobalRef,
+    pub(crate) start: i32,
+    end: i32,
+}
+
+#[cfg(feature = "jdk-math")]
+impl VariantContextSpan {
+    pub fn onContig(
+        env: &mut JNIEnv,
+        calls: &JObject,
+        contig: &JString,
+    ) -> crate::reference_types::HtsResult<Vec<Self>> {
+        use crate::{instance_method::invoke, reference_types::HtsResult};
+        let mut spans = Vec::new();
+        let it = invoke!(env, calls, "iterator", "()Ljava/util/Iterator;", &[])?.l()?;
+        let it = env.auto_local(it);
+        while invoke!(env, &*it, "hasNext", "()Z", &[])?.z()? {
+            env.with_local_frame(8, |env| -> HtsResult<()> {
+                let call = invoke!(env, &*it, "next", "()Ljava/lang/Object;", &[])?.l()?;
+                let name = invoke!(env, &call, "getContig", "()Ljava/lang/String;", &[])?.l()?;
+                if invoke!(
+                    env,
+                    contig,
+                    "equals",
+                    "(Ljava/lang/Object;)Z",
+                    &[(&name).into()]
+                )?
+                .z()?
+                {
+                    spans.push(Self {
+                        start: invoke!(env, &call, "getStart", "()I", &[])?.i()?,
+                        end: invoke!(env, &call, "getEnd", "()I", &[])?.i()?,
+                        variant: env.new_global_ref(call)?,
+                    });
+                }
+                Ok(())
+            })?;
+        }
+        Ok(spans)
+    }
+}
+
+#[cfg(feature = "jdk-math")]
+pub fn getOverlappingVariantContext(
+    start: i32,
+    end: i32,
+    maybeOverlapping: &[VariantContextSpan],
+) -> Option<&VariantContextSpan> {
+    let mut overlaps: Option<&VariantContextSpan> = None;
+    for vc in maybeOverlapping {
+        if vc.start <= end && vc.end >= start && overlaps.is_none_or(|old| vc.start > old.start) {
+            overlaps = Some(vc);
+        }
+    }
+    overlaps
 }

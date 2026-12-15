@@ -6,6 +6,25 @@ use crate::{
     sam_file_gatk_read_writer::SAMFileGATKReadWriter,
 };
 use jni::{objects::JObject, JNIEnv};
+pub(crate) fn getOriginalBaseQualities<'j>(
+    read: &mut crate::sam_record_read::ReadData<'_, 'j>,
+) -> HtsResult<Option<jni::objects::JByteArray<'j>>> {
+    let original = read.original_quality_string()?;
+    if original.is_null() || read.empty_quality_string(&original)? {
+        return Ok(None);
+    }
+    let decoded = read.fastq_to_phred(&original).at_pending(
+        read.env,
+        Site::new(
+            "org.broadinstitute.hellbender.utils.read.ReadUtils",
+            "getOriginalBaseQualities",
+            "ReadUtils.java",
+            117,
+        ),
+    )?;
+    Ok(Some(decoded))
+}
+
 pub(crate) fn getCRAMVersion<'j>(
     env: &mut JNIEnv<'j>,
     raw: Option<&str>,
@@ -127,25 +146,37 @@ pub(crate) fn assertAttributeNameIsLegal(
     env: &mut JNIEnv,
     attribute_name: Option<&str>,
 ) -> HtsResult<()> {
-    let chars: Vec<_> = attribute_name.unwrap_or("").encode_utf16().collect();
-    if chars.len() == 2
-        && env
-            .call_static_method(
-                "java/lang/Character",
-                "isLetter",
-                "(C)Z",
-                &[jni::objects::JValue::Char(chars[0])],
-            )?
-            .z()?
-        && env
-            .call_static_method(
-                "java/lang/Character",
-                "isLetterOrDigit",
-                "(C)Z",
-                &[jni::objects::JValue::Char(chars[1])],
-            )?
-            .z()?
-    {
+    let name = attribute_name.unwrap_or_default();
+    // For the ASCII subset, these predicates give the same result as
+    // Character.isLetter and Character.isLetterOrDigit without JNI calls.
+    let valid = match name.as_bytes() {
+        [first, second] if first.is_ascii() && second.is_ascii() => {
+            first.is_ascii_alphabetic() && second.is_ascii_alphanumeric()
+        }
+        _ => {
+            let mut units = name.encode_utf16();
+            match (units.next(), units.next(), units.next()) {
+                (Some(first), Some(second), None) => {
+                    env.call_static_method(
+                        "java/lang/Character",
+                        "isLetter",
+                        "(C)Z",
+                        &[jni::objects::JValue::Char(first)],
+                    )?
+                    .z()?
+                        && env.call_static_method(
+                            "java/lang/Character",
+                            "isLetterOrDigit",
+                            "(C)Z",
+                            &[jni::objects::JValue::Char(second)],
+                        )?
+                        .z()?
+                }
+                _ => false,
+            }
+        }
+    };
+    if valid {
         return Ok(());
     }
     let message=format!("Read attribute {} invalid: attribute names must be non-null two-character Strings matching the pattern /[A-Za-z][A-Za-z0-9]/",attribute_name.unwrap_or("null"));

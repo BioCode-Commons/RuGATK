@@ -31,11 +31,15 @@ fn invalid(message: impl AsRef<str>) -> Failure {
 fn missing(name: &str) -> Failure {
     Failure(3, format!("java.lang.NullPointerException: {name} is null"))
 }
-fn gatk(message: &str) -> Failure {
-    Failure(
-        3,
-        format!("org.broadinstitute.hellbender.exceptions.GATKException: {message}"),
+fn window_error(message: &str, line: i32) -> Failure {
+    let error = crate::gatk_exception::GATKException::new(message.to_owned()).into_failure();
+    crate::java_stack_trace::Site::new(
+        "org.broadinstitute.hellbender.engine.ReferenceContext",
+        "setWindow",
+        "ReferenceContext.java",
+        line,
     )
+    .native(error)
 }
 fn trimToContigStart(start: i32) -> i32 {
     start.max(1)
@@ -218,10 +222,10 @@ impl<'a, 'j> ReferenceContext<'a, 'j> {
 
     pub fn setWindow(&mut self, env: &mut JNIEnv, leading: i32, trailing: i32) -> HtsResult<()> {
         if leading < 0 {
-            return Err(gatk("Reference window starts after the current interval"));
+            return Err(window_error("Reference window starts after the current interval", 304));
         }
         if trailing < 0 {
-            return Err(gatk("Reference window ends before the current interval"));
+            return Err(window_error("Reference window ends before the current interval", 307));
         }
         self.window = match self.interval.as_ref() {
             Some(loc) if leading != 0 || trailing != 0 => {

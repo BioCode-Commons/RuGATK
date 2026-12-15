@@ -15,10 +15,36 @@ use jni::{
 
 const BUILDER: &str = "htsjdk/variant/variantcontext/GenotypeBuilder";
 use crate::genotype_gvcfs::PHASED_HOM_VAR_STRING;
+use crate::java_stack_trace::AtJavaSite;
 
 pub fn parseInt(env: &mut JNIEnv, attribute: &JObject) -> Result<i32> {
+    parse_int_bound(env, attribute, None)
+}
+
+fn parse_int_bound(
+    env: &mut JNIEnv,
+    attribute: &JObject,
+    calls: Option<&ReferenceCalls>,
+) -> Result<i32> {
     if !attribute.is_null() {
-        if env.is_instance_of(attribute, "java/lang/String")? {
+        let is_string = match calls {
+            Some(c) => env.is_instance_of(attribute, &c.string)?,
+            None => env.is_instance_of(attribute, "java/lang/String")?,
+        };
+        if is_string {
+            if let Some(c) = calls {
+                // SAFETY: this exact Integer class keeps parseInt(String)int live,
+                // and the attribute above has passed the JDK String type check.
+                return unsafe {
+                    env.call_static_method_unchecked(
+                        &c.integer,
+                        c.parse,
+                        jni::signature::ReturnType::Primitive(jni::signature::Primitive::Int),
+                        &[jni::objects::JValue::Object(attribute).as_jni()],
+                    )?
+                    .i()
+                };
+            }
             return env
                 .call_static_method(
                     "java/lang/Integer",
@@ -28,8 +54,12 @@ pub fn parseInt(env: &mut JNIEnv, attribute: &JObject) -> Result<i32> {
                 )?
                 .i();
         }
-        if env.is_instance_of(attribute, "java/lang/Number")? {
-            return env.call_method(attribute, "intValue", "()I", &[])?.i();
+        let is_number = match calls {
+            Some(c) => env.is_instance_of(attribute, &c.number)?,
+            None => env.is_instance_of(attribute, "java/lang/Number")?,
+        };
+        if is_number {
+            return invoke!(env, attribute, "intValue", "()I", &[])?.i();
         }
     }
     env.throw_new(
@@ -58,11 +88,82 @@ pub(crate) fn make<'a>(env: &mut JNIEnv<'a>, builder: &JObject) -> Result<JObjec
     .l()
 }
 
+// While cleaning one VariantContext all genotypes use the same JDK calls.
+// Retain only their class handles, IDs and the original interned RGQ key.
+// Each allele list and each boxed value still comes from the JDK.
+struct ReferenceCalls<'j> {
+    collections: jni::objects::JClass<'j>,
+    copies: jni::objects::JStaticMethodID,
+    integer: jni::objects::JClass<'j>,
+    value_of: jni::objects::JStaticMethodID,
+    parse: jni::objects::JStaticMethodID,
+    string: jni::objects::JClass<'j>,
+    number: jni::objects::JClass<'j>,
+    rgq: JObject<'j>,
+}
+
+impl<'j> ReferenceCalls<'j> {
+    fn resolve(env: &mut JNIEnv<'j>) -> Result<Self> {
+        let collections = env.find_class("java/util/Collections")?;
+        let copies = env.get_static_method_id(
+            &collections,
+            "nCopies",
+            "(ILjava/lang/Object;)Ljava/util/List;",
+        )?;
+        let integer = env.find_class("java/lang/Integer")?;
+        let value_of = env.get_static_method_id(&integer, "valueOf", "(I)Ljava/lang/Integer;")?;
+        let rgq = string_key(env, REFERENCE_GENOTYPE_QUALITY)?;
+        let string = env.find_class("java/lang/String")?;
+        let number = env.find_class("java/lang/Number")?;
+        let parse = env.get_static_method_id(&integer, "parseInt", "(Ljava/lang/String;)I")?;
+        Ok(Self {
+            collections,
+            copies,
+            integer,
+            value_of,
+            parse,
+            string,
+            number,
+            rgq,
+        })
+    }
+    fn put_rgq(&self, env: &mut JNIEnv, attrs: &JObject, gq: i32) -> Result<()> {
+        // SAFETY: the anchored Integer.valueOf(I)Integer method receives one int.
+        let boxed = unsafe {
+            env.call_static_method_unchecked(
+                &self.integer,
+                self.value_of,
+                jni::signature::ReturnType::Object,
+                &[jni::objects::JValue::Int(gq).as_jni()],
+            )?
+            .l()?
+        };
+        invoke!(
+            env,
+            attrs,
+            "put",
+            "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+            &[(&self.rgq).into(), (&boxed).into()]
+        )?;
+        Ok(())
+    }
+}
+
 pub(crate) fn set_alleles(
     env: &mut JNIEnv,
     builder: &JObject,
     old: &JObject,
     reference: Option<&JObject>,
+) -> Result<()> {
+    set_alleles_bound(env, builder, old, reference, None)
+}
+
+fn set_alleles_bound(
+    env: &mut JNIEnv,
+    builder: &JObject,
+    old: &JObject,
+    reference: Option<&JObject>,
+    calls: Option<&ReferenceCalls>,
 ) -> Result<()> {
     let ploidy = invoke!(env, old, "getPloidy", "()I", &[])?.i()?;
     let allele = match reference {
@@ -82,14 +183,33 @@ pub(crate) fn set_alleles(
             )?
             .l()?,
     };
-    let copies = env
-        .call_static_method(
-            "java/util/Collections",
-            "nCopies",
-            "(ILjava/lang/Object;)Ljava/util/List;",
-            &[ploidy.into(), (&allele).into()],
-        )?
-        .l()?;
+    let args = [
+        jni::objects::JValue::Int(ploidy),
+        jni::objects::JValue::Object(&allele),
+    ];
+    let copies = match calls {
+        Some(methods) => {
+            // SAFETY: the live Collections class owns nCopies(int,Object)List.
+            // The two arguments above are the ploidy and the selected allele.
+            unsafe {
+                env.call_static_method_unchecked(
+                    &methods.collections,
+                    methods.copies,
+                    jni::signature::ReturnType::Object,
+                    &args.map(|v| v.as_jni()),
+                )?
+                .l()?
+            }
+        }
+        None => env
+            .call_static_method(
+                "java/util/Collections",
+                "nCopies",
+                "(ILjava/lang/Object;)Ljava/util/List;",
+                &args,
+            )?
+            .l()?,
+    };
     invoke!(
         env,
         builder,
@@ -140,14 +260,38 @@ pub fn cleanupGenotypeAnnotations<'a>(
     let min_dp = string_key(env, MIN_DP_FORMAT_KEY)?;
     let sb = string_key(env, STRAND_BIAS_BY_SAMPLE_KEY)?;
     let pgt = string_key(env, HAPLOTYPE_CALLER_PHASING_GT_KEY)?;
+    // The parent JNI frame keeps these classes live for all sample frames.
+    let map = env.find_class("java/util/HashMap")?;
+    let copy_attrs = env.get_method_id(&map, "<init>", "(Ljava/util/Map;)V")?;
+    let genotype_builder = env.find_class(BUILDER)?;
+    let copy_gt = env.get_method_id(
+        &genotype_builder,
+        "<init>",
+        "(Lhtsjdk/variant/variantcontext/Genotype;)V",
+    )?;
+    let calls = if createRefGTs {
+        Some(ReferenceCalls::resolve(env)?)
+    } else {
+        None
+    };
     transform(env, &oldGTs, list, |env, old| {
         let extended = invoke!(env, old, "getExtendedAttributes", "()Ljava/util/Map;", &[])?.l()?;
-        let attrs = env.new_object(
-            "java/util/HashMap",
-            "(Ljava/util/Map;)V",
-            &[(&extended).into()],
-        )?;
-        let builder = builder(env, old)?;
+        // SAFETY: both constructor IDs belong to their live class objects.
+        // getExtendedAttributes() returns Map, and old is a Genotype from oldGTs.
+        let attrs = unsafe {
+            env.new_object_unchecked(
+                &map,
+                copy_attrs,
+                &[jni::objects::JValue::Object(&extended).as_jni()],
+            )?
+        };
+        let builder = unsafe {
+            env.new_object_unchecked(
+                &genotype_builder,
+                copy_gt,
+                &[jni::objects::JValue::Object(old).as_jni()],
+            )?
+        };
         let mut depth = if invoke!(env, old, "hasDP", "()Z", &[])?.z()? {
             invoke!(env, old, "getDP", "()I", &[])?.i()?
         } else {
@@ -170,7 +314,7 @@ pub fn cleanupGenotypeAnnotations<'a>(
                 &[(&min_dp).into()],
             )?
             .l()?;
-            depth = parseInt(env, &value)?;
+            depth = parse_int_bound(env, &value, calls.as_ref())?;
             invoke!(
                 env,
                 &builder,
@@ -223,28 +367,44 @@ pub fn cleanupGenotypeAnnotations<'a>(
                 &[(&ad).into()],
             )?;
         }
-        if createRefGTs {
-            const UNSET: &str = "()Lhtsjdk/variant/variantcontext/GenotypeBuilder;";
+        if let Some(calls) = &calls {
             if depth > 0 && invoke!(env, old, "hasGQ", "()Z", &[])?.z()? {
                 let confident = invoke!(env, old, "getGQ", "()I", &[])?.i()? > 0;
-                set_alleles(env, &builder, old, confident.then_some(vc))?;
-                env.call_method(&builder, "noGQ", UNSET, &[])?;
+                set_alleles_bound(env, &builder, old, confident.then_some(vc), Some(calls))?;
+                invoke!(
+                    env,
+                    &builder,
+                    "noGQ",
+                    "()Lhtsjdk/variant/variantcontext/GenotypeBuilder;",
+                    &[]
+                )?;
                 let gq = invoke!(env, old, "getGQ", "()I", &[])?.i()?;
-                let boxed = env
-                    .call_static_method(
-                        "java/lang/Integer",
-                        "valueOf",
-                        "(I)Ljava/lang/Integer;",
-                        &[gq.into()],
-                    )?
-                    .l()?;
-                put(env, &attrs, REFERENCE_GENOTYPE_QUALITY, &boxed)?;
+                calls.put_rgq(env, &attrs, gq)?;
             } else {
-                set_alleles(env, &builder, old, None)?;
-                let cleared = env.call_method(&builder, "noGQ", UNSET, &[])?.l()?;
-                env.call_method(cleared, "noDP", UNSET, &[])?;
+                set_alleles_bound(env, &builder, old, None, Some(calls))?;
+                let cleared = invoke!(
+                    env,
+                    &builder,
+                    "noGQ",
+                    "()Lhtsjdk/variant/variantcontext/GenotypeBuilder;",
+                    &[]
+                )?
+                .l()?;
+                invoke!(
+                    env,
+                    cleared,
+                    "noDP",
+                    "()Lhtsjdk/variant/variantcontext/GenotypeBuilder;",
+                    &[]
+                )?;
             }
-            env.call_method(&builder, "noPL", UNSET, &[])?;
+            invoke!(
+                env,
+                &builder,
+                "noPL",
+                "()Lhtsjdk/variant/variantcontext/GenotypeBuilder;",
+                &[]
+            )?;
         }
         let cleared = invoke!(
             env,
@@ -271,6 +431,11 @@ pub fn cleanupGenotypeAnnotations<'a>(
 #[derive(Clone, Copy)]
 struct GenotypeMethods {
     fast_genotype: bool,
+    ploidy: jni::objects::JMethodID,
+    pl: jni::objects::JMethodID,
+    ad: jni::objects::JMethodID,
+    alleles: jni::objects::JMethodID,
+    non_informative: jni::objects::JMethodID,
     hom_ref: jni::objects::JMethodID,
     no_call: jni::objects::JMethodID,
     has_dp: jni::objects::JMethodID,
@@ -297,6 +462,11 @@ impl GenotypeMethods {
         let fast = env.auto_local(fast);
         let ids = Self {
             fast_genotype: env.is_same_object(&*class, &*fast)?,
+            ploidy: env.get_method_id(&*class, "getPloidy", "()I")?,
+            pl: env.get_method_id(&*class, "getPL", "()[I")?,
+            ad: env.get_method_id(&*class, "getAD", "()[I")?,
+            alleles: env.get_method_id(&*class, "getAlleles", "()Ljava/util/List;")?,
+            non_informative: env.get_method_id(&*class, "isNonInformative", "()Z")?,
             hom_ref: env.get_method_id(&*class, "isHomRef", "()Z")?,
             no_call: env.get_method_id(&*class, "isNoCall", "()Z")?,
             has_dp: env.get_method_id(&*class, "hasDP", "()Z")?,
@@ -313,9 +483,116 @@ impl GenotypeMethods {
     }
 }
 
+/// Binds one live genotype to its exact class. Only method IDs are shared;
+/// all getters still dispatch in order, including virtual calls on subclasses.
+pub(crate) struct GenotypeView<'g, 'j> {
+    genotype: &'g JObject<'j>,
+    methods: GenotypeMethods,
+}
+impl<'g, 'j> GenotypeView<'g, 'j> {
+    pub(crate) fn new(env: &mut JNIEnv, genotype: &'g JObject<'j>) -> Result<Self> {
+        Ok(Self {
+            genotype,
+            methods: GenotypeMethods::resolve(env, genotype)?,
+        })
+    }
+    pub(crate) fn object(&self) -> &'g JObject<'j> {
+        self.genotype
+    }
+    pub(crate) fn fast(&self) -> bool {
+        self.methods.fast_genotype
+    }
+    pub(crate) fn is_hom_ref(&self, env: &mut JNIEnv) -> Result<bool> {
+        use jni::signature::{Primitive, ReturnType};
+        // SAFETY: isHomRef()Z was resolved on this borrowed receiver.
+        unsafe {
+            env.call_method_unchecked(
+                self.genotype,
+                self.methods.hom_ref,
+                ReturnType::Primitive(Primitive::Boolean),
+                &[],
+            )?
+            .z()
+        }
+    }
+    pub(crate) fn ploidy(&self, env: &mut JNIEnv) -> Result<i32> {
+        use jni::signature::{Primitive, ReturnType};
+        // SAFETY: getPloidy()I was resolved on this borrowed receiver.
+        unsafe {
+            env.call_method_unchecked(
+                self.genotype,
+                self.methods.ploidy,
+                ReturnType::Primitive(Primitive::Int),
+                &[],
+            )?
+            .i()
+        }
+    }
+    pub(crate) fn quality(&self, env: &mut JNIEnv) -> Result<i32> {
+        use jni::signature::{Primitive, ReturnType};
+        // SAFETY: getGQ()I was resolved on this borrowed receiver.
+        unsafe {
+            env.call_method_unchecked(
+                self.genotype,
+                self.methods.gq,
+                ReturnType::Primitive(Primitive::Int),
+                &[],
+            )?
+            .i()
+        }
+    }
+    pub(crate) fn non_informative(&self, env: &mut JNIEnv) -> Result<bool> {
+        use jni::signature::{Primitive, ReturnType};
+        // SAFETY: isNonInformative()Z is bound to this genotype's live class.
+        unsafe {
+            env.call_method_unchecked(
+                self.genotype,
+                self.methods.non_informative,
+                ReturnType::Primitive(Primitive::Boolean),
+                &[],
+            )?
+            .z()
+        }
+    }
+    pub(crate) fn arrays<'a>(
+        &self,
+        env: &mut JNIEnv<'a>,
+    ) -> Result<(jni::objects::JIntArray<'a>, jni::objects::JIntArray<'a>)> {
+        use jni::signature::ReturnType;
+        // SAFETY: both bound methods return int[] and take no arguments.
+        unsafe {
+            let pl = env
+                .call_method_unchecked(self.genotype, self.methods.pl, ReturnType::Array, &[])?
+                .l()?;
+            let ad = env
+                .call_method_unchecked(self.genotype, self.methods.ad, ReturnType::Array, &[])?
+                .l()?;
+            Ok((pl.into(), ad.into()))
+        }
+    }
+    pub(crate) fn alleles<'a>(&self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
+        // SAFETY: bound getAlleles()Ljava/util/List; has no parameters.
+        unsafe {
+            env.call_method_unchecked(
+                self.genotype,
+                self.methods.alleles,
+                jni::signature::ReturnType::Object,
+                &[],
+            )?
+            .l()
+        }
+    }
+}
+
 pub fn excludeFromAnnotations(env: &mut JNIEnv, oldGT: &JObject) -> Result<bool> {
+    let view = GenotypeView::new(env, oldGT)?;
+    exclude_bound(env, &view)
+}
+
+pub(crate) fn exclude_bound(env: &mut JNIEnv, view: &GenotypeView) -> Result<bool> {
     use jni::signature::{Primitive, ReturnType};
-    let ids = GenotypeMethods::resolve(env, oldGT)?;
+    let ids = &view.methods;
+    let oldGT = view.genotype;
     // SAFETY: resolve used this live receiver's class, with the indicated
     // primitive signatures. The short-circuit order is observable to subtypes.
     let boolean = ReturnType::Primitive(Primitive::Boolean);
@@ -512,7 +789,7 @@ pub fn setupVCFWriter<'j>(
     env: &mut JNIEnv<'j>,
     params: &WriterParameters,
     registry: &mut crate::gatk_vcf_header_lines::GATKVCFHeaderLines,
-    vcfWriter: &JObject,
+    vcfWriter: &impl crate::genotype_gvcfs::GenotypeWriter,
     getVCFAnnotationDescriptions: impl FnOnce(
         &mut JNIEnv<'j>,
         bool,
@@ -637,13 +914,7 @@ pub fn setupVCFWriter<'j>(
         "(Ljava/util/Set;Ljava/util/Set;)V",
         &[(&headerLines).into(), (&samples).into()],
     )?;
-    env.call_method(
-        vcfWriter,
-        "writeHeader",
-        "(Lhtsjdk/variant/vcf/VCFHeader;)V",
-        &[(&*outputHeader).into()],
-    )?;
-    Ok(())
+    vcfWriter.writeHeader(env, outputHeader)
 }
 
 /// The presence of somatic thresholds selects regenotypeSomaticVC. Keep
@@ -666,6 +937,110 @@ use crate::{
     reference_context::ReferenceContext, reference_types::HtsResult,
     simple_interval::SimpleInterval,
 };
+
+/// Traversal state for GenotypeGVCFsEngine. Both headers and the
+/// requested reducible keys belong to this traversal. The merger retains
+/// its per-instance warnings across loci, including in forced intervals.
+pub struct GenotypeGVCFsEngine<'a, 'j> {
+    pub includeNonVariants: bool,
+    pub dragStrMaximumLength: Option<i32>,
+    pub dontUseDragstrPriors: bool,
+    pub inputVCFHeader: &'a JObject<'j>,
+    pub outputHeader: &'a JObject<'j>,
+    pub keepSB: bool,
+    pub requestedReducibleKeys: &'a JObject<'j>,
+    pub merger: &'a crate::reference_confidence_variant_context_merger::ReferenceConfidenceVariantContextMerger,
+}
+
+impl<'j> GenotypeGVCFsEngine<'_, 'j> {
+    pub fn callRegion(
+        &self,
+        env: &mut JNIEnv<'j>,
+        loc: &SimpleInterval,
+        variants: &JObject,
+        reference: &mut ReferenceContext<'_, 'j>,
+        calls: &mut impl GermlineCalls<'j>,
+        outputNonVariants: bool,
+    ) -> HtsResult<JObject<'j>> {
+        self.callRegionForTraversal(env, loc, variants, reference, calls, outputNonVariants, false)
+    }
+
+    // Only the GenomicsDB traversal owns both the decoder and the input
+    // record. Public callRegion may receive arbitrary Java implementations.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn callRegionForTraversal(
+        &self,
+        env: &mut JNIEnv<'j>,
+        loc: &SimpleInterval,
+        variants: &JObject,
+        reference: &mut ReferenceContext<'_, 'j>,
+        calls: &mut impl GermlineCalls<'j>,
+        outputNonVariants: bool,
+        privateGenomicsDB: bool,
+    ) -> HtsResult<JObject<'j>> {
+        use crate::{
+            allele_subsetting_utils::MappingError,
+            reference_confidence_variant_context_merger::MergeOptions, reference_types::Failure,
+        };
+        let subset = getVariantSubsetToProcess(env, loc, variants, self.includeNonVariants)?;
+        let variantsToProcess = subset.as_ref().unwrap_or(variants);
+        let radius = referenceWindow(self.dragStrMaximumLength, self.dontUseDragstrPriors);
+        reference.setWindow(env, radius, radius)?;
+        calls.setReferenceContext(env, reference)?;
+        let base = reference.getBase(env)?;
+        let options = MergeOptions {
+            header: self.inputVCFHeader,
+            requestedReducibleKeys: self.requestedReducibleKeys,
+            removeNonRefSymbolicAllele: true,
+            samplesAreUniquified: false,
+            useRemappedAllelesForGenotyping: false,
+        };
+        let mergedVC = self
+            .merger
+            .mergeInterval(
+                env, variantsToProcess, loc, base, options,
+                privateGenomicsDB && !outputNonVariants && !self.includeNonVariants,
+            )
+            .map_err(|err| match err {
+                MappingError::BadInput(failure) => failure,
+                MappingError::Jni(e) => Failure::from(e),
+                MappingError::UserException(message) => Failure(2, message),
+                MappingError::Java(message) => {
+                    if let Some(bad) = message.strip_prefix(
+                        "org.broadinstitute.hellbender.exceptions.UserException$BadInput: ",
+                    ) {
+                        Failure(2, bad.to_owned()).with_java_trace(
+                            "org.broadinstitute.hellbender.exceptions.UserException$BadInput",
+                            &[],
+                        )
+                    } else {
+                        Failure(3, message)
+                    }
+                }
+            })?;
+        if let Some((thresholds,maxAltAlleles)) = self.merger.somaticInput {
+            return regenotypeSomaticVC(
+                env, mergedVC, outputNonVariants, self.outputHeader, thresholds, maxAltAlleles,
+            ).map_err(|e| engineSite("callRegion",137).propagates(env,e));
+        }
+        regenotypeVC(
+            env,
+            mergedVC,
+            reference,
+            outputNonVariants,
+            self.outputHeader,
+            self.keepSB,
+            calls,
+        ).at_pending(env, engineSite("callRegion", 138))
+    }
+}
+
+fn referenceWindow(maximum: Option<i32>, skip: bool) -> i32 {
+    match maximum {
+        Some(radius) if !skip => radius,
+        _ => 10,
+    }
+}
 
 /// Operations on the current genotyping engine and variant merger.
 /// Implementations also carry the feature context, merger and genotyping engine.
@@ -711,10 +1086,7 @@ pub fn callRegion<'j>(
 ) -> HtsResult<JObject<'j>> {
     let subset = getVariantSubsetToProcess(env, loc, variants, settings.includeNonVariants)?;
     let variantsToProcess = subset.as_ref().unwrap_or(variants);
-    let radius = match settings.dragStrMaximumLength {
-        Some(maximum) if !settings.dontUseDragstrPriors => maximum,
-        _ => 10,
-    };
+    let radius = referenceWindow(settings.dragStrMaximumLength, settings.dontUseDragstrPriors);
     reference.setWindow(env, radius, radius)?;
     ops.setReferenceContext(env, reference)?;
     let base = reference.getBase(env)?;
@@ -736,30 +1108,28 @@ fn getVariantSubsetToProcess<'j>(
     if !includeNonVariants {
         return Ok(None);
     }
-    let iter = env
-        .call_method(
-            preProcessedVariants,
-            "iterator",
-            "()Ljava/util/Iterator;",
-            &[],
-        )?
-        .l()?;
-    let matchingStart = env.new_object("java/util/ArrayList", "()V", &[])?;
-    while env.call_method(&iter, "hasNext", "()Z", &[])?.z()? {
-        let vc = env
-            .call_method(&iter, "next", "()Ljava/lang/Object;", &[])?
-            .l()?;
+    let iter = invoke!(env, preProcessedVariants, "iterator", "()Ljava/util/Iterator;", &[])?.l()?;
+    // A spanning block usually has no matching start. Keep the same iterator
+    // and getter order, but create a list only once a record matches.
+    let mut matchingStart = JObject::null();
+    let mut matches = 0;
+    while invoke!(env, &iter, "hasNext", "()Z", &[])?.z()? {
+        let vc = invoke!(env, &iter, "next", "()Ljava/lang/Object;", &[])?.l()?;
         let vc = env.auto_local(vc);
-        if env.call_method(&vc, "getStart", "()I", &[])?.i()? == loc.getStart() {
-            env.call_method(
+        if invoke!(env, &vc, "getStart", "()I", &[])?.i()? == loc.getStart() {
+            if matchingStart.is_null() {
+                matchingStart = env.new_object("java/util/ArrayList", "()V", &[])?;
+            }
+            invoke!(env,
                 &matchingStart,
                 "add",
                 "(Ljava/lang/Object;)Z",
                 &[(&*vc).into()],
             )?;
+            matches += 1;
         }
     }
-    match env.call_method(&matchingStart, "size", "()I", &[])?.i()? {
+    match matches {
         0 => Ok(None),
         1 => Ok(Some(matchingStart)),
         _ => {
@@ -819,6 +1189,16 @@ fn annotationShouldBeSkippedForHomRefSites(registered_name: &str) -> bool {
 /// The genotyping engines, annotations, features and reference belong to
 /// the current traversal. Use the force-output engine only when requested.
 pub trait GermlineCalls<'j> {
+    // The three-argument calculateGenotypes overload takes no genotype
+    // prior. Stateful callers may also retain the current reference window.
+    fn setReferenceContext(
+        &mut self,
+        _env: &mut JNIEnv<'j>,
+        _reference: &ReferenceContext<'_, 'j>,
+    ) -> HtsResult<()> {
+        Ok(())
+    }
+
     fn calculateGenotypes(
         &mut self,
         env: &mut JNIEnv<'j>,
@@ -965,7 +1345,8 @@ pub fn regenotypeVC<'j>(
         let assigned = assignNoCallsAnnotationExcludedGenotypes(env, &gs)?;
         setGenotypes(env, &vcBuilder, &assigned)?;
         let masked = buildVariant(env, &vcBuilder)?;
-        let annotated = ops.annotateContext(env, &masked, reference, AnnotationSelection::All)?;
+        let annotated = ops.annotateContext(env, &masked, reference, AnnotationSelection::All)
+            .at_pending(env, engineSite("regenotypeVC", 189))?;
         let b = variantBuilder(env, &annotated)?;
         let clean = cleanupGenotypeAnnotations(env, &annotated, false, keepSB)?;
         let b = setGenotypes(env, &b, &clean)?;
@@ -976,6 +1357,623 @@ pub fn regenotypeVC<'j>(
         let b = setGenotypes(env, &b, &clean)?;
         let preannotated = buildVariant(env, &b)?;
         ops.annotateContext(env, &preannotated, reference, AnnotationSelection::HomRef)
+            .at_pending(env, engineSite("regenotypeVC", 194))
+    } else {
+        Ok(JObject::null())
+    }
+}
+
+use crate::{
+    allele_frequency_calculator::AlleleFrequencyCalculator,
+    genotype_assignment_method::GenotypeAssignmentMethod,
+    genotype_calculation_argument_collection::GenotypeCalculationArgumentCollection,
+    genotyping_engine::{
+        CallAttributes, GenotypingArguments, GenotypingEngine, GenotypingOperations,
+    },
+    minimal_genotyping_engine::MinimalGenotypingEngine,
+    output_mode::OutputMode,
+    standard_caller_argument_collection::StandardCallerArgumentCollection,
+};
+
+/// Each engine has its own upstream deletion queue and one-shot warnings.
+/// A forced call must never advance the state used by the normal engine.
+pub struct GenotypeCallers {
+    genotypingEngine: Caller,
+    forceOutputGenotypingEngine: Caller,
+}
+struct Caller {
+    engine: GenotypingEngine<MinimalGenotypingEngine>,
+    arguments: GenotypingArguments,
+    operations: Operations,
+}
+struct Operations {
+    alleleFrequencyCalculator: AlleleFrequencyCalculator,
+    hasWarned: bool,
+}
+impl<'j> GenotypingOperations<'j> for Operations {
+    fn warn(&mut self, env: &mut JNIEnv<'j>, message: &str, once: bool) -> HtsResult<()> {
+        if !once || !self.hasWarned {
+            crate::logging_utils::log(
+                env,
+                "org.broadinstitute.hellbender.tools.walkers.genotyper.MinimalGenotypingEngine",
+                "warn",
+                message,
+            )?;
+            self.hasWarned |= once;
+        }
+        Ok(())
+    }
+    fn calculate(
+        &mut self,
+        env: &mut JNIEnv<'j>,
+        vc: &JObject,
+        ploidy: i32,
+    ) -> HtsResult<crate::af_calculation_result::AFCalculationResult<'j>> {
+        self.alleleFrequencyCalculator.calculate(env, vc, ploidy)
+    }
+}
+impl Caller {
+    fn new(
+        env: &mut JNIEnv,
+        configuration: StandardCallerArgumentCollection<'_>,
+        doAlleleSpecificCalcs: bool,
+    ) -> HtsResult<Self> {
+        let args = configuration.genotypeArgs;
+        let policy = MinimalGenotypingEngine {
+            annotateAllSitesWithPLs: configuration.annotateAllSitesWithPLs,
+        };
+        let engine = GenotypingEngine::new(
+            policy,
+            configuration.outputMode,
+            args.standardConfidenceForCalling,
+        );
+        let Some(snp) = args.snpHeterozygosity else {
+            env.throw_new("java/lang/NullPointerException","Cannot invoke \"java.lang.Double.doubleValue()\" because \"genotypeArgs.snpHeterozygosity\" is null")?;
+            return Err(Error::JavaException.into());
+        };
+        let calculator = AlleleFrequencyCalculator::makeCalculator(
+            env,
+            snp,
+            args.heterozygosityStandardDeviation,
+            args.indelHeterozygosity,
+            args.samplePloidy,
+        )?;
+        Ok(Self {
+            engine,
+            arguments: GenotypingArguments {
+                samplePloidy: args.samplePloidy,
+                maxAlternateAlleles: args.maxAlternateAlleles,
+                usePosteriorProbabilitiesToCalculateQual: args
+                    .usePosteriorProbabilitiesToCalculateQual,
+                attributes: CallAttributes {
+                    doAlleleSpecificCalcs,
+                    annotateNumberOfAllelesDiscovered: args.ANNOTATE_NUMBER_OF_ALLELES_DISCOVERED,
+                },
+            },
+            operations: Operations {
+                alleleFrequencyCalculator: calculator,
+                hasWarned: false,
+            },
+        })
+    }
+}
+impl GenotypeCallers {
+    fn fromAnnotations(
+        env: &mut JNIEnv,
+        genotypeArgs: &GenotypeCalculationArgumentCollection,
+        annotations: &crate::variant_annotator_engine::VariantAnnotatorEngine,
+    ) -> HtsResult<Self> {
+        let alleleSpecific = annotations
+            .getInfoAnnotations()
+            .any(crate::annotation_utils::isAlleleSpecific);
+        Self::initialize(env, genotypeArgs, alleleSpecific)
+    }
+
+    pub fn initialize(
+        env: &mut JNIEnv,
+        genotypeArgs: &GenotypeCalculationArgumentCollection<'_>,
+        doAlleleSpecificCalcs: bool,
+    ) -> HtsResult<Self> {
+        Ok(Self {
+            genotypingEngine: Caller::new(
+                env,
+                Self::createMinimalArgs(genotypeArgs, false),
+                doAlleleSpecificCalcs,
+            )?,
+            forceOutputGenotypingEngine: Caller::new(
+                env,
+                Self::createMinimalArgs(genotypeArgs, true),
+                doAlleleSpecificCalcs,
+            )?,
+        })
+    }
+    pub fn createMinimalArgs<'a>(
+        genotypeArgs: &GenotypeCalculationArgumentCollection<'a>,
+        forceOutput: bool,
+    ) -> StandardCallerArgumentCollection<'a> {
+        let mut args = genotypeArgs.clone();
+        args.genotypeAssignmentMethod = GenotypeAssignmentMethod::PREFER_PLS;
+        let output = if forceOutput {
+            OutputMode::EMIT_ALL_ACTIVE_SITES
+        } else {
+            OutputMode::EMIT_VARIANTS_ONLY
+        };
+        StandardCallerArgumentCollection::withGenotypeArgs(args, output)
+    }
+    pub fn calculateGenotypes<'j>(
+        &mut self,
+        env: &mut JNIEnv<'j>,
+        vc: &JObject,
+        forceOutput: bool,
+        spanning: &crate::gatk_vcf_constants::SpanningDeletionAlleles,
+    ) -> HtsResult<JObject<'j>> {
+        let selected = if forceOutput {
+            &mut self.forceOutputGenotypingEngine
+        } else {
+            &mut self.genotypingEngine
+        };
+        selected.engine.calculateGenotypes(
+            env,
+            vc,
+            &selected.arguments,
+            spanning,
+            &mut selected.operations,
+        )
+    }
+}
+
+/// Germline traversal state. The caller retains the HTSJDK allele constants
+/// in the traversal's outer JNI frame and reuses them at every site.
+pub struct GermlineGenotyping<'a, 'j> {
+    pub genotyping: GenotypeCallers,
+    pub annotations: &'a crate::variant_annotator_engine::VariantAnnotatorEngine,
+    pub spanning: &'a crate::gatk_vcf_constants::SpanningDeletionAlleles<'j>,
+}
+
+impl<'a, 'j> GermlineGenotyping<'a, 'j> {
+    pub fn initialize(
+        env: &mut JNIEnv,
+        genotypeArgs: &GenotypeCalculationArgumentCollection,
+        annotations: &'a crate::variant_annotator_engine::VariantAnnotatorEngine,
+        spanning: &'a crate::gatk_vcf_constants::SpanningDeletionAlleles<'j>,
+    ) -> HtsResult<Self> {
+        Ok(Self {
+            genotyping: GenotypeCallers::fromAnnotations(env, genotypeArgs, annotations)?,
+            annotations,
+            spanning,
+        })
+    }
+}
+
+pub struct GermlineLocus<'a, 'j> {
+    callers: &'a mut GenotypeCallers,
+    annotations: &'a crate::variant_annotator_engine::VariantAnnotatorEngine,
+    spanning: &'a crate::gatk_vcf_constants::SpanningDeletionAlleles<'j>,
+    features: &'a mut crate::feature_manager::FeatureManager,
+    loc: &'a SimpleInterval,
+}
+impl<'j> crate::genotype_gvcfs::GermlineTraversal for GermlineGenotyping<'_, 'j> {
+    type Calls<'a>
+        = GermlineLocus<'a, 'j>
+    where
+        Self: 'a;
+    fn atLocus<'a>(
+        &'a mut self,
+        features: &'a mut crate::feature_manager::FeatureManager,
+        loc: &'a SimpleInterval,
+    ) -> Self::Calls<'a> {
+        GermlineLocus {
+            callers: &mut self.genotyping,
+            annotations: self.annotations,
+            spanning: self.spanning,
+            features,
+            loc,
+        }
+    }
+}
+
+fn unavailable(name: &str) -> crate::reference_types::Failure {
+    crate::reference_types::Failure(
+        3,
+        format!("Missing germline annotation implementation: {name}"),
+    )
+}
+
+// The native engine dispatches the built-in annotations before reaching the
+// extension interface. An unresolved extension must never drop a field.
+impl<'j> crate::variant_annotator_engine::AnnotationCalls<'j> for AnnotationSelection {
+    fn addAnnot(&mut self, _: &mut JNIEnv<'j>, name: &'static str) -> HtsResult<bool> {
+        Ok(AnnotationSelection::addAnnot(*self, name))
+    }
+    fn annotateGenotype(
+        &mut self,
+        _: &mut JNIEnv<'j>,
+        name: &'static str,
+        _: &JObject,
+        _: &JObject,
+        _: &JObject,
+        _: bool,
+    ) -> HtsResult<()> {
+        Err(unavailable(name))
+    }
+    fn annotateInfo(
+        &mut self,
+        _: &mut JNIEnv<'j>,
+        name: &'static str,
+        _: &JObject,
+        _: crate::variant_annotator_engine::InfoMode,
+    ) -> HtsResult<JObject<'j>> {
+        Err(unavailable(name))
+    }
+}
+/// Reference-backed INFO fields access the traversal window on demand.
+pub struct GermlineAnnotations<'a, 'b, 'j> {
+    pub selection: AnnotationSelection,
+    pub flow: &'a crate::flow_annotator_base::FlowAnnotations,
+    pub reference: &'a mut ReferenceContext<'b, 'j>,
+}
+impl<'j> crate::variant_annotator_engine::AnnotationCalls<'j> for GermlineAnnotations<'_, '_, 'j> {
+    fn addAnnot(&mut self, _: &mut JNIEnv<'j>, name: &'static str) -> HtsResult<bool> {
+        Ok(self.selection.addAnnot(name))
+    }
+    fn annotateGenotype(
+        &mut self,
+        env: &mut JNIEnv<'j>,
+        name: &'static str,
+        vc: &JObject,
+        gt: &JObject,
+        builder: &JObject,
+        jumbo: bool,
+    ) -> HtsResult<()> {
+        self.selection.annotateGenotype(env, name, vc, gt, builder, jumbo)
+    }
+    fn annotateInfo(
+        &mut self,
+        env: &mut JNIEnv<'j>,
+        name: &'static str,
+        vc: &JObject,
+        mode: crate::variant_annotator_engine::InfoMode,
+    ) -> HtsResult<JObject<'j>> {
+        use crate::variant_annotator_engine::InfoMode;
+        match (name, mode) {
+            ("ReferenceBases", InfoMode::Standard) => crate::reference_bases::annotateContext(env, self.reference, vc),
+            ("TandemRepeat", InfoMode::Standard) => crate::tandem_repeat::annotate(env, self.reference, vc),
+            (_, InfoMode::Standard) if self.flow.contains(name) => {
+                self.flow.annotate(env, name, self.reference, vc)
+            }
+            _ => self.selection.annotateInfo(env, name, vc, mode),
+        }
+    }
+}
+impl<'j> GermlineCalls<'j> for GermlineLocus<'_, '_> {
+    fn calculateGenotypes(
+        &mut self,
+        env: &mut JNIEnv<'j>,
+        vc: &JObject,
+        forceOutput: bool,
+    ) -> HtsResult<JObject<'j>> {
+        self.callers
+            .calculateGenotypes(env, vc, forceOutput, self.spanning)
+    }
+    fn finalizeAnnotations(
+        &mut self,
+        env: &mut JNIEnv<'j>,
+        vc: &JObject,
+        originalVC: &JObject,
+    ) -> HtsResult<JObject<'j>> {
+        self.annotations
+            .finalizeAnnotations(env, vc, originalVC, |_, name, _, _| Err(unavailable(name)))
+    }
+    fn annotateContext(
+        &mut self,
+        env: &mut JNIEnv<'j>,
+        vc: &JObject,
+        reference: &mut ReferenceContext<'_, 'j>,
+        selection: AnnotationSelection,
+    ) -> HtsResult<JObject<'j>> {
+        self.annotations.annotateContextWithFeatures(
+            env,
+            vc,
+            self.features,
+            Some(self.loc),
+            &mut GermlineAnnotations { selection, reference, flow: &self.annotations.flowAnnotations },
+        )
+    }
+}
+
+/// Engine state retained in the outer JNI frame for a germline traversal.
+pub(crate) struct InitializedEngine<'j> {
+    pub(crate) genotyping: GenotypeCallers,
+    pub(crate) requestedReducibleKeys: JObject<'j>,
+    pub(crate) outputHeader: JObject<'j>,
+    pub(crate) keepSB: bool,
+    pub(crate) dontUseDragstrPriors: bool,
+}
+
+pub(crate) fn initialize<'j>(
+    env: &mut JNIEnv<'j>,
+    args: &crate::genotype_gvcfs::GermlineArguments,
+    annotationEngine: &mut crate::variant_annotator_engine::VariantAnnotatorEngine,
+    inputVCFHeader: &JObject,
+    defaultToolVCFHeaderLines: &JObject,
+    writer: &impl crate::genotype_gvcfs::GenotypeWriter,
+) -> HtsResult<InitializedEngine<'j>> {
+    let keepSB = args.plugin.getResolvedInstances().any(|name| name == "StrandBiasBySample");
+    let sampleNameSet = env.call_method(inputVCFHeader, "getGenotypeSamples", "()Ljava/util/List;", &[])?.l()?;
+    let genotyping = GenotypeCallers::fromAnnotations(env, args.genotypeArgs, annotationEngine)?;
+    let requestedReducibleKeys = env.new_object("java/util/HashSet", "()V", &[])?;
+    for key in annotationEngine.requestedReducibleKeys() {
+        let name = env.auto_local(env.new_string(*key)?);
+        env.call_method(&requestedReducibleKeys, "add", "(Ljava/lang/Object;)Z", &[(&*name).into()])?;
+    }
+    let params = WriterParameters {
+        inputVCFHeader,
+        sampleNameSet: &sampleNameSet,
+        defaultToolVCFHeaderLines,
+        keepCombined: args.keepCombined,
+        dbsnp: args.dbSNP.is_some(),
+        annotateNumberOfAllelesDiscovered: args.genotypeArgs.ANNOTATE_NUMBER_OF_ALLELES_DISCOVERED,
+    };
+    let mut outputHeader = JObject::null();
+    setupVCFWriter(
+        env, &params, &mut Default::default(), writer,
+        |env, raw| annotationEngine.getVCFAnnotationDescriptions(env, raw),
+        &mut outputHeader,
+    )?;
+    Ok(InitializedEngine {
+        genotyping,
+        requestedReducibleKeys,
+        outputHeader,
+        keepSB,
+        dontUseDragstrPriors: args.genotypeArgs.dontUseDragstrPriors,
+    })
+}
+
+fn engineSite(method: &'static str, line: i32) -> crate::java_stack_trace::Site {
+    crate::java_stack_trace::Site::new(
+        "org.broadinstitute.hellbender.tools.walkers.GenotypeGVCFsEngine",
+        method, "GenotypeGVCFsEngine.java", line,
+    )
+}
+
+fn regenotypeSomaticVC<'j>(
+    env: &mut JNIEnv<'j>,
+    originalVC: JObject<'j>,
+    includeNonVariants: bool,
+    outputHeader: &JObject,
+    thresholds: SomaticThresholds,
+    maxAltAlleles: i32,
+) -> HtsResult<JObject<'j>> {
+    crate::utils::nonNull(&originalVC)?;
+    if invoke!(env, &originalVC, "isVariant", "()Z", &[])?.z()? && hasDepth(env, &originalVC)? {
+        callSomaticGenotypes(env, &originalVC, outputHeader, thresholds, maxAltAlleles)
+            .map_err(|e| engineSite("regenotypeSomaticVC",260).propagates(env,e))
+    } else if includeNonVariants {
+        Ok(originalVC)
+    } else {
+        Ok(JObject::null())
+    }
+}
+
+fn somaticValue(values: Option<&[f64]>, i: usize, variable: &str) -> HtsResult<f64> {
+    use crate::reference_types::Failure;
+    let a=values.ok_or_else(||Failure(3,format!("java.lang.NullPointerException: Cannot load from double array because \"{variable}\" is null")))?;
+    a.get(i).copied().ok_or_else(|| {
+        Failure(
+            3,
+            format!(
+                "java.lang.ArrayIndexOutOfBoundsException: Index {i} out of bounds for length {}",
+                a.len()
+            ),
+        )
+    })
+}
+
+fn callSomaticGenotypes<'j>(
+    env: &mut JNIEnv<'j>,
+    vc: &JObject,
+    outputHeader: &JObject,
+    thresholds: SomaticThresholds,
+    maxAltAlleles: i32,
+) -> HtsResult<JObject<'j>> {
+    use crate::{
+        allele_subsetting_utils::{
+            filterToMaxNumberOfAltAllelesBasedOnScores, subsetSomaticAlleles,
+        },
+        gatk_vcf_constants::{
+            SpanningDeletionAlleles, ALLELE_FRACTION_KEY, SOMATIC_QUALITY_KEY,
+            TUMOR_LOG_10_ODDS_KEY,
+        },
+        variant_context_getters::getAttributeAsDoubleArray,
+    };
+    let SomaticThresholds {
+        tlodThreshold,
+        sqThreshold,
+        afTolerance,
+    } = thresholds;
+    let newGenotypes = env.new_object("java/util/ArrayList", "()V", &[])?;
+    let genotypes = getGenotypes(env, vc)?;
+    let alleles = invoke!(env, vc, "getAlleles", "()Ljava/util/List;", &[])?.l()?;
+    let count = invoke!(env, &alleles, "size", "()I", &[])?.i()?;
+    let mut perAlleleLikelihoodSums = vec![0.0; count as usize];
+    let it = invoke!(env, &genotypes, "iterator", "()Ljava/util/Iterator;", &[])?.l()?;
+    let sq = env.new_string(SOMATIC_QUALITY_KEY)?;
+    while invoke!(env, &it, "hasNext", "()Z", &[])?.z()? {
+        env.with_local_frame(64, |env| -> HtsResult<()> {
+            let g = invoke!(env, &it, "next", "()Ljava/lang/Object;", &[])?.l()?;
+            let gb = builder(env, &g)?;
+            let hasSQ = invoke!(
+                env,
+                &g,
+                "hasExtendedAttribute",
+                "(Ljava/lang/String;)Z",
+                &[(&sq).into()]
+            )?
+            .z()?;
+            let (likelihoodKey, threshold) = if hasSQ {
+                (SOMATIC_QUALITY_KEY, sqThreshold)
+            } else {
+                (TUMOR_LOG_10_ODDS_KEY, tlodThreshold)
+            };
+            let likelihoodArray = getAttributeAsDoubleArray(env, &g, likelihoodKey, 0.0)?;
+            let variantAFArray = getAttributeAsDoubleArray(env, &g, ALLELE_FRACTION_KEY, 0.0)?;
+            let mut variantAFtotal = 0.0;
+            let calledAlleles = env.new_object("java/util/ArrayList", "()V", &[])?;
+            for (i, sum) in perAlleleLikelihoodSums.iter_mut().skip(1).enumerate() {
+                variantAFtotal += somaticValue(variantAFArray.as_deref(), i, "variantAFArray")?;
+                let lod = somaticValue(likelihoodArray.as_deref(), i, "likelihoodArray")?;
+                if lod > threshold {
+                    let alt = invoke!(
+                        env,
+                        vc,
+                        "getAlternateAllele",
+                        "(I)Lhtsjdk/variant/variantcontext/Allele;",
+                        &[(i as i32).into()]
+                    )?
+                    .l()?;
+                    invoke!(
+                        env,
+                        &calledAlleles,
+                        "add",
+                        "(Ljava/lang/Object;)Z",
+                        &[(&alt).into()]
+                    )?;
+                    *sum += lod;
+                    env.delete_local_ref(alt)?;
+                }
+            }
+            if variantAFtotal < 1.0 - afTolerance
+                && (!invoke!(env, &g, "hasAD", "()Z", &[])?.z()? || {
+                    let ad =
+                        jni::objects::JIntArray::from(invoke!(env, &g, "getAD", "()[I", &[])?.l()?);
+                    let mut first = [0];
+                    env.get_int_array_region(&ad, 0, &mut first)?;
+                    first[0] > 0
+                })
+            {
+                let reference = invoke!(
+                    env,
+                    vc,
+                    "getReference",
+                    "()Lhtsjdk/variant/variantcontext/Allele;",
+                    &[]
+                )?
+                .l()?;
+                invoke!(
+                    env,
+                    &calledAlleles,
+                    "add",
+                    "(ILjava/lang/Object;)V",
+                    &[0.into(), (&reference).into()]
+                )?;
+            }
+            invoke!(
+                env,
+                &gb,
+                "alleles",
+                "(Ljava/util/List;)Lhtsjdk/variant/variantcontext/GenotypeBuilder;",
+                &[(&calledAlleles).into()]
+            )?;
+            let gt = make(env, &gb)?;
+            invoke!(
+                env,
+                &newGenotypes,
+                "add",
+                "(Ljava/lang/Object;)Z",
+                &[(&gt).into()]
+            )?;
+            Ok(())
+        })?;
+    }
+    let builder = variantBuilder(env, vc)?;
+    setGenotypes(env, &builder, &newGenotypes)?;
+    let regenotypedVC = buildVariant(env, &builder)?;
+    let mut keep = env.new_object("java/util/ArrayList", "(I)V", &[(count - 1).into()])?;
+    let reference = invoke!(
+        env,
+        vc,
+        "getReference",
+        "()Lhtsjdk/variant/variantcontext/Allele;",
+        &[]
+    )?
+    .l()?;
+    invoke!(
+        env,
+        &keep,
+        "add",
+        "(Ljava/lang/Object;)Z",
+        &[(&reference).into()]
+    )?;
+    // Java Math.min propagates a NaN even if the other operand is finite.
+    let minThreshold = if tlodThreshold.is_nan() || sqThreshold.is_nan() {
+        f64::NAN
+    } else {
+        tlodThreshold.min(sqThreshold)
+    };
+    for (i, &sum) in perAlleleLikelihoodSums.iter().enumerate().skip(1) {
+        if sum > minThreshold {
+            let alt = invoke!(
+                env,
+                vc,
+                "getAlternateAllele",
+                "(I)Lhtsjdk/variant/variantcontext/Allele;",
+                &[((i - 1) as i32).into()]
+            )?
+            .l()?;
+            invoke!(env, &keep, "add", "(Ljava/lang/Object;)Z", &[(&alt).into()])?;
+            env.delete_local_ref(alt)?;
+        }
+    }
+    // The original passes the uncompressed score array alongside the reduced
+    // list. Keep the same indexes even after low-scoring alleles disappear.
+    if count - 1 > maxAltAlleles {
+        keep = filterToMaxNumberOfAltAllelesBasedOnScores(
+            env,
+            maxAltAlleles,
+            &keep,
+            &perAlleleLikelihoodSums,
+        )?;
+    }
+    let n = invoke!(env, &keep, "size", "()I", &[])?.i()?;
+    if n == 1 {
+        return Ok(JObject::null());
+    }
+    if n == count {
+        return Ok(regenotypedVC);
+    }
+    let orig = invoke!(env, &regenotypedVC, "getAlleles", "()Ljava/util/List;", &[])?.l()?;
+    let mut indices = Vec::with_capacity(n as usize);
+    for i in 0..n {
+        let a = invoke!(env, &keep, "get", "(I)Ljava/lang/Object;", &[i.into()])?.l()?;
+        indices.push(
+            invoke!(
+                env,
+                &orig,
+                "indexOf",
+                "(Ljava/lang/Object;)I",
+                &[(&a).into()]
+            )?
+            .i()?,
+        );
+        env.delete_local_ref(a)?;
+    }
+    let gs = getGenotypes(env, &regenotypedVC)?;
+    let reduced = subsetSomaticAlleles(env, outputHeader, &gs, &keep, &indices)
+        .map_err(|e| engineSite("callSomaticGenotypes",342).propagates(env,e))?;
+    invoke!(
+        env,
+        &builder,
+        "alleles",
+        "(Ljava/util/Collection;)Lhtsjdk/variant/variantcontext/VariantContextBuilder;",
+        &[(&keep).into()]
+    )?;
+    invoke!(env,&builder,"genotypes","(Lhtsjdk/variant/variantcontext/GenotypesContext;)Lhtsjdk/variant/variantcontext/VariantContextBuilder;",&[(&reduced).into()])?;
+    let subsetVC = buildVariant(env, &builder)?;
+    let trimmed = crate::gatk_variant_context_utils::trimAlleles(env, &subsetVC, true, true)?;
+    let class = env.find_class("htsjdk/variant/variantcontext/Allele")?;
+    let deletions = SpanningDeletionAlleles::new(env, &class)?;
+    if crate::gatk_variant_context_utils::isProperlyPolymorphic(env, &trimmed, &deletions)? {
+        Ok(trimmed)
     } else {
         Ok(JObject::null())
     }

@@ -1,7 +1,7 @@
 //! A sparse unphased genotype and its index in VCF genotype-likelihood order.
 //! Mirrors tools/walkers/genotyper/GenotypeAlleleCounts.java from GATK 4.7.0.0.
 
-use crate::genotype_index_calculator::genotype_count;
+use crate::{genotype_index_calculator::genotype_count, index_range::IndexRange};
 use std::{
     cmp::Ordering,
     fmt,
@@ -154,10 +154,25 @@ impl GenotypeAlleleCounts {
         Ok(output)
     }
 
-    pub fn for_each_allele_index_and_count(&self, mut action: impl FnMut(u32, u32)) {
-        for &(index, count) in self.allele_counts() {
-            action(index, count);
-        }
+    fn ranks(&self) -> IndexRange {
+        let distinct =
+            i32::try_from(self.distinct).expect("distinct allele count fits a Java index");
+        IndexRange::new(0, distinct).expect("nonnegative distinct allele count")
+    }
+
+    pub fn for_each_allele_index_and_count(&self, action: impl FnMut(u32, u32)) {
+        self.forEachAlleleIndexAndCount(action)
+    }
+
+    #[allow(non_snake_case)]
+    pub fn forEachAlleleIndexAndCount(&self, mut action: impl FnMut(u32, u32)) {
+        self.ranks()
+            .forEach(Some(&mut |i| {
+                let (allele, count) = self.pairs[i as usize];
+                action(allele, count);
+                Ok(())
+            }))
+            .expect("the supplied action is present and infallible");
     }
 
     pub fn for_each_absent_allele_index(
@@ -179,10 +194,18 @@ impl GenotypeAlleleCounts {
         Ok(())
     }
 
-    pub fn sum_over_allele_indices_and_counts(&self, mut f: impl FnMut(u32, u32) -> f64) -> f64 {
-        self.allele_counts()
-            .iter()
-            .fold(0.0, |sum, &(allele, count)| sum + f(allele, count))
+    pub fn sum_over_allele_indices_and_counts(&self, f: impl FnMut(u32, u32) -> f64) -> f64 {
+        self.sumOverAlleleIndicesAndCounts(f)
+    }
+
+    #[allow(non_snake_case)]
+    pub fn sumOverAlleleIndicesAndCounts(&self, mut func: impl FnMut(u32, u32) -> f64) -> f64 {
+        self.ranks()
+            .sum(Some(&mut |i| {
+                let (allele, count) = self.pairs[i as usize];
+                Ok(func(allele, count))
+            }))
+            .expect("the supplied function is present and infallible")
     }
 
     pub fn log10_combination_count(&self) -> Result<f64, String> {
@@ -192,13 +215,34 @@ impl GenotypeAlleleCounts {
     #[allow(non_snake_case)] // Same method name as the upstream Java class.
     pub fn log10CombinationCount(&self) -> Result<f64, String> {
         let ploidy_log = crate::genotype_math::factorial_log(self.ploidy)?;
-        let mut allele_sum = 0.0;
-        for &(_, copies) in self.allele_counts() {
-            allele_sum += crate::genotype_math::factorial_log(copies)?;
-        }
+        let allele_sum = self.ranks().sum(Some(&mut |i| {
+            crate::genotype_math::factorial_log(self.pairs[i as usize].1)
+        }))?;
         Ok((ploidy_log - allele_sum) * crate::genotype_math::log10_e()?)
     }
 
+    /// The embedded engine already has access to the pinned Commons Math.
+    /// Keep the factorial order of the worker-backed overload.
+    #[allow(non_snake_case)]
+    #[cfg(feature = "htsjdk-jni")]
+    pub(crate) fn log10CombinationCountInProcess(
+        &self,
+        env: &mut jni::JNIEnv,
+        log10_e: f64,
+    ) -> jni::errors::Result<f64> {
+        fn factorial(env: &mut jni::JNIEnv, n: u32) -> jni::errors::Result<f64> {
+            env.call_static_method(
+                "org/apache/commons/math3/util/CombinatoricsUtils",
+                "factorialLog",
+                "(I)D",
+                &[(n as i32).into()],
+            )?
+            .d()
+        }
+        let ploidy_log = factorial(env, self.ploidy)?;
+        let sum = self.ranks().try_sum(|i| factorial(env, self.pairs[i as usize].1))?;
+        Ok(crate::math_utils::logToLog10(ploidy_log - sum, log10_e))
+    }
     pub fn compare_to(&self, other: &Self) -> Ordering {
         (self.ploidy, self.index).cmp(&(other.ploidy, other.index))
     }

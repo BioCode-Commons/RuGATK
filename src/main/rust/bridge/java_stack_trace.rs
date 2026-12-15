@@ -276,20 +276,8 @@ pub(crate) fn visit_pending(
     Ok(())
 }
 
-// The native catch site has no corresponding Java GATKException class on the production class path.
-// Carry its original checked cause on a JDK wrapper and render the Rust-owned type at the boundary.
-pub(crate) const GATK_EXCEPTION: &str = "org.broadinstitute.hellbender.exceptions.GATKException";
-// Also used by the SplitCRAM member of the shared GATK exception adapter.
-#[allow(dead_code)]
-pub(crate) fn io_wrapper(env: &mut JNIEnv, cause: &JObject, site: Site) -> HtsResult<Failure> {
-    let message = env
-        .call_method(cause, "getMessage", "()Ljava/lang/String;", &[])?
-        .l()?;
-    wrap_native_cause(env, cause, &message, GATK_EXCEPTION, site)
-}
-
-pub(crate) const READ_ATTRIBUTE_TYPE_MISMATCH: &str =
-    "org.broadinstitute.hellbender.exceptions.GATKException$ReadAttributeTypeMismatch";
+pub(crate) use crate::gatk_exception::{io_wrapper, GATK_EXCEPTION};
+use crate::gatk_exception::{MISSING_READ_FIELD, READ_ATTRIBUTE_TYPE_MISMATCH, SHOULD_NEVER_REACH_HERE};
 
 pub(crate) fn wrap_native_cause(
     env: &mut JNIEnv,
@@ -307,9 +295,6 @@ pub(crate) fn wrap_native_cause(
     env.throw(jni::objects::JThrowable::from(wrapper))?;
     Ok(Failure(3, logical_class.into()))
 }
-
-pub(crate) const SHOULD_NEVER_REACH_HERE: &str =
-    "org.broadinstitute.hellbender.exceptions.GATKException$ShouldNeverReachHereException";
 
 thread_local! { static RESOURCE_EXCEPTION: std::cell::RefCell<Option<Option<(jni::objects::GlobalRef, String)>>> = const { std::cell::RefCell::new(None) }; }
 
@@ -431,7 +416,8 @@ pub(crate) fn diagnostic(env: &mut JNIEnv, error: Failure, frames: &[Site]) -> F
         let trace = trace.strip_suffix('\n').unwrap_or(&trace);
         if matches!(
             error.1.as_str(),
-            GATK_EXCEPTION | READ_ATTRIBUTE_TYPE_MISMATCH | SHOULD_NEVER_REACH_HERE | crate::user_exception::BadTempDir::CLASS
+            GATK_EXCEPTION | MISSING_READ_FIELD | READ_ATTRIBUTE_TYPE_MISMATCH | SHOULD_NEVER_REACH_HERE | crate::user_exception::BadTempDir::CLASS
+            | crate::user_exception::CLASS | crate::user_exception::BAD_INPUT
         ) {
             let suffix = trace
                 .strip_prefix("java.lang.RuntimeException")

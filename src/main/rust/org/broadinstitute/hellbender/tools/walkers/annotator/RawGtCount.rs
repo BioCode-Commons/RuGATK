@@ -1,5 +1,6 @@
 //! Raw genotype counts from per-sample gVCFs, preserving GATK's Java collection contracts.
 #![allow(non_snake_case)]
+use crate::allele_subsetting_utils::MappingError;
 use crate::annotation_trace::{element, null_error};
 use crate::gatk_vcf_constants::RAW_GENOTYPE_COUNT_KEY;
 use crate::reducible_annotation_data as reducible;
@@ -79,6 +80,33 @@ fn parseRawDataString<'j>(
     types: &RawGtTypes,
     location: &mut Location,
 ) -> Result<JObject<'j>> {
+    // Only the original annotation ABI has GATK classes on its class path.
+    match parse_counts(env, raw, location)? {
+        Counts::Valid(values) => types.count_list(env, values),
+        Counts::Invalid(msg, cause) => {
+            let err = match cause {
+                Some(cause) => env.new_object(
+                    BAD_INPUT,
+                    "(Ljava/lang/String;Ljava/lang/Throwable;)V",
+                    &[(&msg).into(), (&cause).into()],
+                )?,
+                None => env.new_object(BAD_INPUT, "(Ljava/lang/String;)V", &[(&msg).into()])?,
+            };
+            env.throw(JThrowable::from(err))?;
+            Err(Error::JavaException)
+        }
+    }
+}
+
+enum Counts<'j> {
+    Valid([i32; 3]),
+    Invalid(JObject<'j>, Option<JThrowable<'j>>),
+}
+
+// The public annotation ABI boxes the three values into the original Java
+// list and preserves its identity. The merger owns the joined raw strings
+// and can consume the same parsed values without constructing that list.
+fn parse_counts<'j>(env: &mut JNIEnv<'j>, raw: &JObject, location: &mut Location) -> Result<Counts<'j>> {
     location.line = 74;
     if raw.is_null() {
         return null_error(
@@ -88,7 +116,7 @@ fn parseRawDataString<'j>(
     }
     if let Some(values) = read_canonical_counts(env, raw)? {
         location.line = 81;
-        return types.count_list(env, values);
+        return Ok(Counts::Valid(values));
     }
     let trimmed = env
         .call_method(raw, "trim", "()Ljava/lang/String;", &[])?
@@ -132,9 +160,7 @@ fn parseRawDataString<'j>(
                 &[(&format).into(), (&args).into()],
             )?
             .l()?;
-        let err = env.new_object(BAD_INPUT, "(Ljava/lang/String;)V", &[(&msg).into()])?;
-        env.throw(JThrowable::from(err))?;
-        return Err(Error::JavaException);
+        return Ok(Counts::Invalid(msg, None));
     }
     let mut values = [0; 3];
     for (i, value) in values.iter_mut().enumerate() {
@@ -165,19 +191,81 @@ fn parseRawDataString<'j>(
                         &[raw.into()],
                     )?
                     .l()?;
-                let err = env.new_object(
-                    BAD_INPUT,
-                    "(Ljava/lang/String;Ljava/lang/Throwable;)V",
-                    &[(&msg).into(), (&cause).into()],
-                )?;
-                env.throw(JThrowable::from(err))?;
-                return Err(Error::JavaException);
+                return Ok(Counts::Invalid(msg, Some(cause)));
             }
             Err(err) => return Err(err),
         }
     }
     location.line = 81;
-    types.count_list(env, values)
+    Ok(Counts::Valid(values))
+}
+
+// Render before leaving the local frame that owns the JDK exception. No
+// GATK class lookup is available on the standalone merge path.
+fn bad_input(
+    env: &mut JNIEnv,
+    detail: &JObject,
+    cause: Option<JThrowable>,
+    location: &Location,
+) -> crate::reference_types::HtsResult<MappingError> {
+    use crate::java_stack_trace::{self, Site};
+    use crate::reference_types::DetailedFailure;
+    let text: &jni::objects::JString = detail.into();
+    let message = format!("Bad input: {}", String::from(env.get_string(text)?));
+    let formatted = env.new_string(&message)?;
+    let site = |line| Site::new(RAW_CLASS, "parseRawDataString", "RawGtCount.java", line);
+    let cause = cause.map(JObject::from).unwrap_or_default();
+    if !cause.is_null() {
+        java_stack_trace::add_frames(env, &cause, &[site(location.number_cause)])?;
+    }
+    let wrapper = java_stack_trace::wrap_native_cause(
+        env, &cause, &formatted, crate::user_exception::BAD_INPUT, site(location.line),
+    )?;
+    let rendered = java_stack_trace::diagnostic(env, wrapper, &[
+        site(69),
+        Site::new(RAW_CLASS, "combineRawData", "RawGtCount.java", 53),
+        Site::new("org.broadinstitute.hellbender.tools.walkers.annotator.VariantAnnotatorEngine",
+            "combineAnnotations", "VariantAnnotatorEngine.java", 256),
+        Site::new("org.broadinstitute.hellbender.tools.walkers.ReferenceConfidenceVariantContextMerger",
+            "mergeAttributes", "ReferenceConfidenceVariantContextMerger.java", 366),
+        Site::new("org.broadinstitute.hellbender.tools.walkers.ReferenceConfidenceVariantContextMerger",
+            "merge", "ReferenceConfidenceVariantContextMerger.java", 190),
+    ]);
+    Ok(MappingError::BadInput(DetailedFailure(2, message, Some(rendered.1))))
+}
+
+/// Each entry is the StringJoiner result for one non-spanning VC. The
+/// intermediate annotation map is private to merge and never escapes.
+pub(crate) fn combine_raw_strings<'j>(
+    env: &mut JNIEnv<'j>,
+    strings: &JObject,
+) -> std::result::Result<JObject<'j>, MappingError> {
+    use crate::instance_method::invoke;
+    let mut counts = [0i32; 3];
+    let size = invoke!(env, strings, "size", "()I", &[])?.i()?;
+    if size == 0 {
+        return null_error(env, "Cannot invoke \"java.util.List.get(int)\" because the return value of \"java.util.Map.get(Object)\" is null").map_err(Into::into);
+    }
+    let mut location = Location::default();
+    for i in 0..size {
+        let values = env.with_local_frame(24, |env| {
+            let raw = invoke!(env, strings, "get", "(I)Ljava/lang/Object;", &[i.into()])?.l()?;
+            // The fast UTF-16 parser requires a live java.lang.String.
+            if !env.is_instance_of(&raw, "java/lang/String")? {
+                return Err(MappingError::Jni(Error::WrongJValueType("String", "Object")));
+            }
+            match parse_counts(env, &raw, &mut location)? {
+                Counts::Valid(values) => Ok(values),
+                Counts::Invalid(msg, cause) => Err(bad_input(env, &msg, cause, &location)
+                    .unwrap_or_else(|err| MappingError::Java(err.1))),
+            }
+        })?;
+        for (sum, count) in counts.iter_mut().zip(values) {
+            *sum = sum.wrapping_add(count);
+        }
+    }
+    // Hom-ref genotypes cannot be recovered from variant-only counts.
+    Ok(env.new_string(format!(".,{},{}", counts[1], counts[2]))?.into())
 }
 
 const ALLELE: &str = "htsjdk/variant/variantcontext/Allele";

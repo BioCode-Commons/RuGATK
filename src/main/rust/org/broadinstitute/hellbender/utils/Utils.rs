@@ -79,3 +79,60 @@ pub(crate) fn getDateTimeForDisplay(
         .l()?;
     crate::reference_types::text(env, &date, "toString")
 }
+
+#[cfg(feature = "htsjdk-jni")]
+const GATK_RANDOM_SEED: i64 = 47_382_911;
+
+/// Utils owns the generator for the lifetime of the running JVM. Do not
+/// recreate it when constructing an engine, traversing another interval
+/// or changing between allele-specific and ordinary annotations.
+#[cfg(feature = "htsjdk-jni")]
+#[allow(non_snake_case)]
+pub fn getRandomGenerator(env: &mut JNIEnv) -> HtsResult<&'static jni::objects::JObject<'static>> {
+    use std::sync::OnceLock;
+    static RANDOM: OnceLock<jni::objects::GlobalRef> = OnceLock::new();
+    if RANDOM.get().is_none() {
+        let random = env.new_object("java/util/Random", "(J)V", &[GATK_RANDOM_SEED.into()])?;
+        let random = env.auto_local(random);
+        let _ = RANDOM.set(env.new_global_ref(&*random)?);
+    }
+    Ok(RANDOM.get().expect("random generator initialized").as_obj())
+}
+
+#[cfg(feature = "htsjdk-jni")]
+#[allow(non_snake_case)]
+pub fn getRandomDataGenerator(
+    env: &mut JNIEnv,
+) -> HtsResult<&'static jni::objects::JObject<'static>> {
+    use std::sync::OnceLock;
+    static RANDOM_DATA: OnceLock<jni::objects::GlobalRef> = OnceLock::new();
+    if RANDOM_DATA.get().is_none() {
+        let well = env.new_object(
+            "org/apache/commons/math3/random/Well19937c",
+            "(J)V",
+            &[GATK_RANDOM_SEED.into()],
+        )?;
+        let well = env.auto_local(well);
+        let data = env.new_object(
+            "org/apache/commons/math3/random/RandomDataGenerator",
+            "(Lorg/apache/commons/math3/random/RandomGenerator;)V",
+            &[(&*well).into()],
+        )?;
+        let data = env.auto_local(data);
+        let _ = RANDOM_DATA.set(env.new_global_ref(&*data)?);
+    }
+    Ok(RANDOM_DATA
+        .get()
+        .expect("random data generator initialized")
+        .as_obj())
+}
+
+#[cfg(feature = "htsjdk-jni")]
+#[allow(non_snake_case)]
+pub fn resetRandomGenerator(env: &mut JNIEnv) -> HtsResult<()> {
+    let random = getRandomGenerator(env)?;
+    env.call_method(random, "setSeed", "(J)V", &[GATK_RANDOM_SEED.into()])?;
+    let data = getRandomDataGenerator(env)?;
+    env.call_method(data, "reSeed", "(J)V", &[GATK_RANDOM_SEED.into()])?;
+    Ok(())
+}

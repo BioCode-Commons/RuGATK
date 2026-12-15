@@ -30,13 +30,7 @@ impl From<VariantFilterLibrary> for NamedVariantFilter {
 }
 impl NamedVariantFilter {
     pub fn from_java(env: &mut JNIEnv, predicate: &JObject) -> Result<Self> {
-        if predicate.is_null() {
-            env.throw_new(
-                "java/lang/IllegalArgumentException",
-                "Null object is not allowed here.",
-            )?;
-            return Err(jni::errors::Error::JavaException);
-        }
+        crate::variant_filter::require_argument(env, predicate)?;
         let class = env.get_object_class(predicate)?;
         let simple = JString::from(
             env.call_method(class, "getSimpleName", "()Ljava/lang/String;", &[])?

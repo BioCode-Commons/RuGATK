@@ -14,11 +14,13 @@ python3 "$root/scripts/extract_cloud_dependencies.py" "$jar_file" "$stage"
 python3 "$root/scripts/extract_variant_usage.py" "$jar_file" "$stage"
 python3 "$root/scripts/extract_variant_usage.py" "$jar_file" "$stage" --additional-tools
 python3 "$root/scripts/extract_variant_usage.py" "$jar_file" "$stage" --genomicsdb-import
+python3 "$root/scripts/extract_variant_usage.py" "$jar_file" "$stage" --genotype-gvcfs
 python3 "$root/scripts/extract_picard_scatter.py" "$jar_file" "$stage"
 mv "$stage/rugatk-picard-scatter.jar" "$(dirname "$output")/"
 mv "$stage/rugatk-additional-tool-usage.jar" "$(dirname "$output")/"
 python3 "$root/scripts/extract_opencsv.py" "$jar_file" "$stage"
 python3 "$root/scripts/extract_read_dependencies.py" "$jar_file" "$stage"
+python3 "$root/scripts/extract_smithwaterman_dependencies.py" "$jar_file" "$stage"
 python3 "$root/scripts/extract_genomicsdb_dependencies.py" "$jar_file" "$stage"
 python3 "$root/scripts/extract_cram_stream_dependencies.py" "$jar_file" "$stage"
 python3 "$root/scripts/extract_picard_dependencies.py" "$jar_file" "$stage"
@@ -31,7 +33,8 @@ mv "$stage/rugatk-header-dependencies.jar" "$stage/rugatk-variant-usage.jar" "$(
 mv "$stage/rugatk-cloud-dependencies.jar" "$(dirname "$output")/"
 mv "$stage/rugatk-opencsv.jar" "$stage/rugatk-opencsv-reader.jar" "$(dirname "$output")/"
 mv "$stage/rugatk-read-dependencies.jar" "$(dirname "$output")/"
-mv "$stage/rugatk-genomicsdb-usage.jar" "$stage/rugatk-genomicsdb.jar" "$(dirname "$output")/"
+mv "$stage/rugatk-smithwaterman-dependencies.jar" "$(dirname "$output")/"
+mv "$stage/rugatk-genotype-gvcfs-usage.jar" "$stage/rugatk-genomicsdb-usage.jar" "$stage/rugatk-genomicsdb.jar" "$(dirname "$output")/"
 cp "$root/src/main/rust/bridge/picard-tools.list" "$(dirname "$output")/"
 mv "$stage/rugatk-cram-stream.jar" "$(dirname "$output")/"
 mv "$stage/rugatk-picard.jar" "$(dirname "$output")/"

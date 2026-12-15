@@ -111,6 +111,7 @@ pub(crate) struct Argument {
 fn render(
     env: &mut JNIEnv,
     formatter: &JObject,
+    default_filter: &str,
     config: &crate::gatk_config::GATKConfig,
     field: &Argument,
     fields: &[Argument],
@@ -158,7 +159,7 @@ fn render(
             let discovered = config.discoveredReadFilters();
             let allowed: &[&str] = match field.name {
                 "read-filter" => &discovered,
-                "disable-read-filter" => &["WellformedReadFilter"],
+                "disable-read-filter" => &[default_filter],
                 _ if field.kind == "Boolean" => &["true", "false"],
                 _ => meta.allowed,
             };
@@ -257,6 +258,18 @@ pub(crate) fn getUsage(
     fields: &[Argument],
     enabled: Option<&[String]>,
 ) -> HtsResult<String> {
+    getUsageWithReadFilter(env, tool, summary, "WellformedReadFilter", config, fields, enabled)
+}
+
+pub(crate) fn getUsageWithReadFilter(
+    env: &mut JNIEnv,
+    tool: &str,
+    summary: &str,
+    default_filter: &str,
+    config: &crate::gatk_config::GATKConfig,
+    fields: &[Argument],
+    enabled: Option<&[String]>,
+) -> HtsResult<String> {
     let special = env.new_object(
         "org/broadinstitute/barclay/argparser/SpecialArgumentsCollection",
         "()V",
@@ -334,7 +347,7 @@ pub(crate) fn getUsage(
     let mut conditional: BTreeMap<String, (String, BTreeMap<String, String>)> = BTreeMap::new();
     let mut required = BTreeMap::new();
     for field in fields {
-        let txt = render(env, &formatter, config, field, fields)?;
+        let txt = render(env, &formatter, default_filter, config, field, fields)?;
         if let Cardinality::ReadFilter(meta) = field.cardinality {
             if let Some(owner) = meta.owner {
                 if enabled.is_none_or(|items| items.iter().any(|n| n == owner)) {
@@ -1955,6 +1968,8 @@ pub(crate) fn getCommandLine(
     Ok(result)
 }
 
+pub(crate) type ScalarPaths = BTreeMap<&'static str, jni::objects::GlobalRef>;
+
 /// Shared command-line lifecycle for scalar tools that inherit CommandLineProgram.
 pub(crate) trait ScalarCommand: Default {
     const EXPERIMENTAL: bool;
@@ -1963,6 +1978,17 @@ pub(crate) trait ScalarCommand: Default {
     const SUMMARY: &'static str;
     const FIELDS: &'static [Argument];
     fn bind(&mut self, env: &mut JNIEnv, field: &Argument, value: Option<String>) -> HtsResult<()>;
+    // Most scalar tools consume only the raw path. Tools displaying a
+    // GATKPath also need the original tag and attributes for toString().
+    fn bind_path(
+        &mut self,
+        env: &mut JNIEnv,
+        field: &Argument,
+        value: Option<String>,
+        _path: Option<jni::objects::GlobalRef>,
+    ) -> HtsResult<()> {
+        self.bind(env, field, value)
+    }
     fn validate(&self) -> HtsResult<()>;
     fn execute(&mut self, env: &mut JNIEnv) -> HtsResult<Option<i32>>;
 }
@@ -1980,6 +2006,7 @@ impl CommonOptions {
         env: &mut JNIEnv,
         config: &crate::gatk_config::GATKConfig,
         values: Vec<(&Argument, Vec<String>)>,
+        mut paths: ScalarPaths,
     ) -> HtsResult<(Self, T)> {
         let mut options = Self {
             quiet: false,
@@ -1992,7 +2019,9 @@ impl CommonOptions {
         };
         let mut tool = T::default();
         for (field, values) in values {
-            validateGATKPaths(env, field, &values)?;
+            if field.kind != "GATKPath" {
+                validateGATKPaths(env, field, &values)?;
+            }
             let val = values.into_iter().next();
             let flag = val.as_ref().is_some_and(|v| v.eq_ignore_ascii_case("true"));
             match field.name {
@@ -2005,6 +2034,9 @@ impl CommonOptions {
                 arg::VERBOSITY_NAME => options.verbosity = verbosityValue(env, field, val.as_deref())?,
                 arg::NIO_MAX_REOPENS_LONG_NAME => options.retries = integerValue(env, field, val.as_deref())?,
                 arg::NIO_PROJECT_FOR_REQUESTER_PAYS_LONG_NAME => options.payer = val,
+                _ if field.kind == "GATKPath" => {
+                    tool.bind_path(env, field, val, paths.remove(field.name))?
+                }
                 _ => tool.bind(env, field, val)?,
             }
         }
@@ -2050,7 +2082,8 @@ fn instanceMain<T: ScalarCommand>(
         return crate::main_program::unknownCommandInEmptyPackage(env, T::TOOL);
     }
     crate::logging_utils::initialize(env)?;
-    let options = match crate::barclay_scalar::parse(env, T::FIELDS, raw) {
+    let mut paths = ScalarPaths::new();
+    let options = match crate::barclay_scalar::parse(env, T::FIELDS, raw, &mut paths) {
         Ok(ParsedArguments::Help) => {
             let help = usage::<T>(env, &config)?;
             let err = env
@@ -2065,7 +2098,7 @@ fn instanceMain<T: ScalarCommand>(
             system_line(env, "err", &format!("Version:{version}"))?;
             return system_line(env, "out", "Tool returned:\n0");
         }
-        Ok(ParsedArguments::Values(values, _)) => CommonOptions::parse::<T>(env, &config, values),
+        Ok(ParsedArguments::Values(values, _)) => CommonOptions::parse::<T>(env, &config, values, paths),
         Err(e) => Err(e),
     };
     let (options, mut tool) = match options {

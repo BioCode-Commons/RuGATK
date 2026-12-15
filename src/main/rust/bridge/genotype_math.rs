@@ -157,3 +157,7 @@ pub(crate) fn unary_double(name: &str, value: f64) -> Result<f64, String> {
 pub(crate) fn binomial_log(n: i32, k: i32) -> Result<f64, String> {
     integer("binomialLog", [n, k]).map(|bits| f64::from_bits(bits as u64))
 }
+
+pub(crate) fn format_range(from: i32, to: i32) -> Result<String, String> {
+    evaluate("formatRange", [from, to])
+}

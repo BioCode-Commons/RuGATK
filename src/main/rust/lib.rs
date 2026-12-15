@@ -52,6 +52,8 @@ pub mod fasta_reference_maker;
 pub mod flag_stat;
 #[path = "org/broadinstitute/hellbender/tools/walkers/genotyper/GenotypeAlleleCounts.rs"]
 pub mod genotype_allele_counts;
+#[path = "org/broadinstitute/hellbender/utils/IndexRange.rs"]
+pub mod index_range;
 #[path = "org/broadinstitute/hellbender/tools/walkers/genotyper/GenotypeIndexCalculator.rs"]
 pub mod genotype_index_calculator;
 #[cfg(feature = "jdk-math")]
@@ -107,12 +109,18 @@ mod reference_walker;
 pub mod simple_interval;
 #[path = "org/broadinstitute/hellbender/utils/smithwaterman/SmithWatermanJavaAligner.rs"]
 pub mod smith_waterman;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/smithwaterman/SmithWatermanAligner.rs"]
+pub mod smith_waterman_aligner;
 
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/utils/MannWhitneyU.rs"]
 pub mod mann_whitney_u;
 #[path = "org/broadinstitute/hellbender/engine/VariantWalker.rs"]
 mod variant_walker;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/VariantLocusWalker.rs"]
+pub mod variant_locus_walker;
 #[path = "org/broadinstitute/hellbender/tools/walkers/variantutils/VariantsToTable.rs"]
 pub mod variants_to_table;
 #[cfg(feature = "htsjdk-jni")]
@@ -190,7 +198,7 @@ mod reference_types;
 
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/engine/FeatureInput.rs"]
-mod feature_input;
+pub mod feature_input;
 
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/engine/FeatureDataSource.rs"]
@@ -214,6 +222,9 @@ mod reference_jvm;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/utils/read/SAMRecordToGATKReadAdapter.rs"]
 mod sam_record_read;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/iterators/SAMRecordToReadIterator.rs"]
+mod sam_record_to_read_iterator;
 #[cfg(not(feature = "htsjdk-jni"))]
 macro_rules! read_entry {
     ($module:ident, $tool:literal) => {
@@ -243,7 +254,11 @@ pub fn run_read_cli(tool: &str, args: &[String]) -> std::process::ExitCode {
             "CountBases" => ReadTool::CountBases,
             "FlagStat" => ReadTool::FlagStat,
             "PrintReads" => ReadTool::Reads,
+            "AddOriginalAlignmentTags" => ReadTool::AddOriginalAlignmentTags,
             "SplitReads" => ReadTool::SplitReads,
+            "UnmarkDuplicates" => ReadTool::UnmarkDuplicates,
+            "RevertBaseQualityScores" => ReadTool::RevertBaseQualityScores,
+            "FixMisencodedBaseQualityReads" => ReadTool::FixMisencodedBaseQualityReads,
             "GetSampleName" => ReadTool::SampleName,
             _ => {
                 eprintln!("A USER ERROR has occurred: Unknown read tool {tool}");
@@ -317,7 +332,7 @@ mod sequence_dictionary_utils;
 
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/engine/FeatureManager.rs"]
-mod feature_manager;
+pub mod feature_manager;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/engine/FeatureContext.rs"]
 mod feature_context;
@@ -391,6 +406,10 @@ mod pileup_codec;
 mod annotated_codec;
 
 #[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/exceptions/GATKException.rs"]
+mod gatk_exception;
+
+#[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/exceptions/UserException.rs"]
 mod user_exception;
 
@@ -450,6 +469,9 @@ pub mod pedigree_annotation;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/annotator/flow/FlowAnnotatorBase.rs"]
 pub mod flow_annotator_base;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/read/FlowBasedKeyCodec.rs"]
+pub mod flow_based_key_codec;
 
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/cmdline/GATKPlugin/GATKAnnotationArgumentCollection.rs"]
@@ -562,10 +584,13 @@ pub(crate) mod feature_cache;
 #[path = "org/broadinstitute/hellbender/tools/DumpTabixIndex.rs"]
 pub mod dump_tabix_index;
 #[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/PrintFileDiagnostics.rs"]
+pub mod print_file_diagnostics;
+#[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/PrintBGZFBlockInformation.rs"]
 pub mod print_bgzf_block_information;
 #[path = "org/broadinstitute/hellbender/utils/Utils.rs"]
-mod utils;
+pub mod utils;
 
 
 #[cfg(feature = "htsjdk-jni")]
@@ -630,6 +655,12 @@ pub mod vcf_utils;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/engine/filters/VariantFilter.rs"]
 pub mod variant_filter;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/filters/VariantIDsVariantFilter.rs"]
+pub mod variant_ids_variant_filter;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/engine/filters/VariantTypesVariantFilter.rs"]
+pub mod variant_types_variant_filter;
 
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/engine/filters/VariantFilterLibrary.rs"]
@@ -717,9 +748,15 @@ pub mod genotype_summaries;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/annotator/RawGtCount.rs"]
 pub mod raw_gt_count;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/RMSMappingQuality.rs"]
+pub mod rms_mapping_quality;
 
 #[path = "org/broadinstitute/hellbender/tools/walkers/annotator/StrandOddsRatio.rs"]
 pub mod strand_odds_ratio;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/StrandBiasTest.rs"]
+pub mod strand_bias_test;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/utils/FisherExactTest.rs"]
 pub mod fisher_exact_test;
@@ -824,6 +861,9 @@ pub mod base_quality_rank_sum_test;
 
 #[path = "org/broadinstitute/hellbender/tools/walkers/annotator/ReferenceBases.rs"]
 pub mod reference_bases;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/TandemRepeat.rs"]
+pub mod tandem_repeat;
 
 #[path = "org/broadinstitute/hellbender/tools/walkers/annotator/MappingQualityZero.rs"]
 pub mod mapping_quality_zero;
@@ -842,9 +882,18 @@ pub mod as_inbreeding_coeff;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/annotator/AlleleFraction.rs"]
 pub mod allele_fraction;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/UniqueAltReadCount.rs"]
+pub mod unique_alt_read_count;
 
 #[path = "org/broadinstitute/hellbender/tools/walkers/annotator/DepthPerAlleleBySample.rs"]
 pub mod depth_per_allele_by_sample;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/DepthPerSampleHC.rs"]
+mod depth_per_sample_hc;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/StrandBiasBySample.rs"]
+mod strand_bias_by_sample;
 #[path = "org/broadinstitute/hellbender/utils/GenotypeCounts.rs"]
 pub mod genotype_counts;
 #[cfg(feature = "htsjdk-jni")]
@@ -862,6 +911,13 @@ pub mod genotype_gvcfs_engine;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/genotyper/GenotypingEngine.rs"]
 pub mod genotyping_engine;
+
+#[path = "org/broadinstitute/hellbender/tools/walkers/genotyper/OutputMode.rs"]
+pub mod output_mode;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/genotyper/MinimalGenotypingEngine.rs"]
+pub mod minimal_genotyping_engine;
 
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/annotator/HeterozygosityCalculator.rs"]
@@ -1002,6 +1058,21 @@ pub mod gather_normal_artifact_data;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/PrintReads.rs"]
 pub mod print_reads;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/AddOriginalAlignmentTags.rs"]
+pub mod add_original_alignment_tags;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/UnmarkDuplicates.rs"]
+pub mod unmark_duplicates;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/RevertBaseQualityScores.rs"]
+pub mod revert_base_quality_scores;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/FixMisencodedBaseQualityReads.rs"]
+mod fix_misencoded_base_quality_reads;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/transformers/MisencodedBaseQualityReadTransformer.rs"]
+mod misencoded_base_quality_read_transformer;
 
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/SplitReads.rs"]
@@ -1018,7 +1089,69 @@ mod instance_method;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "bridge/commons_binomial.rs"]
 mod commons_binomial;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/Histogram.rs"]
+mod histogram;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/allelespecific/AS_RankSumTest.rs"]
+pub mod as_rank_sum_test;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/RankSumTest.rs"]
+pub mod rank_sum_test;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/allelespecific/AS_RMSMappingQuality.rs"]
+pub mod as_rms_mapping_quality;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/allelespecific/AS_StrandBiasTest.rs"]
+pub mod as_strand_bias_test;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/allelespecific/StrandBiasUtils.rs"]
+mod strand_bias_utils;
 
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/annotator/VariantAnnotatorEngine.rs"]
 pub mod variant_annotator_engine;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/VariantOverlapAnnotator.rs"]
+pub mod variant_overlap_annotator;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/genotyper/afcalc/AFCalculationResult.rs"]
+pub mod af_calculation_result;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/genotyper/afcalc/AlleleFrequencyCalculator.rs"]
+pub mod allele_frequency_calculator;
+
+#[cfg(any(feature = "jdk-math", feature = "htsjdk-jni"))]
+#[path = "org/broadinstitute/hellbender/utils/QualityUtils.rs"]
+pub mod quality_utils;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/NaturalLogUtils.rs"]
+pub mod natural_log_utils;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/allelespecific/AS_QualByDepth.rs"]
+pub mod as_qual_by_depth;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/genotyper/GenotypeAssignmentMethod.rs"]
+pub mod genotype_assignment_method;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/utils/variant/HomoSapiensConstants.rs"]
+pub mod homo_sapiens_constants;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/genotyper/GenotypeCalculationArgumentCollection.rs"]
+pub mod genotype_calculation_argument_collection;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/genotyper/StandardCallerArgumentCollection.rs"]
+pub mod standard_caller_argument_collection;
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/GenotypeGVCFs/cli.rs"]
+pub mod genotype_gvcfs_cli;

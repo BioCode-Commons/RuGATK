@@ -1,13 +1,26 @@
 //! Annotation construction and VCF descriptions for GenotypeGVCFs.
 //! Its comparison feature inputs and requested expressions are empty.
 #![allow(non_snake_case)]
+use crate::java_stack_trace::{AtJavaSite, Site};
+fn annotationSite(method: &'static str, line: i32) -> Site {
+    Site::new("org.broadinstitute.hellbender.tools.walkers.annotator.VariantAnnotatorEngine",
+        method, "VariantAnnotatorEngine.java", line)
+}
 use crate::{
+    feature_manager::FeatureManager,
+    simple_interval::SimpleInterval,
+    variant_overlap_annotator::VariantOverlapAnnotator,
     gatk_annotation_plugin_descriptor::GATKAnnotationPluginDescriptor,
     gatk_vcf_header_lines::GATKVCFHeaderLines,
     reference_types::{Failure, HtsResult},
 };
 use jni::{objects::JObject, JNIEnv};
 use std::collections::BTreeSet;
+use crate::{
+    allele_specific_annotation_data::RawData, allele_subsetting_utils::MappingError,
+    gatk_vcf_constants as keys, instance_method::invoke,
+};
+use jni::objects::JString;
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -48,19 +61,14 @@ fn annotation(name: &'static str) -> HtsResult<Annotation> {
         "ClippingRankSumTest" => (Info, &["ClippingRankSum"], &[]),
         "CountNs" => (Info, &["NCount"], &[]),
         "Coverage" => (Info, &["DP"], &[]),
-        "CycleSkipStatus" => (Info, &["X_CSS"], &[]),
         "DepthPerAlleleBySample" => (Format, &["AD"], &[]),
         "DepthPerSampleHC" => (Format, &["DP"], &[]),
         "ExcessHet" => (Info, &["ExcessHet"], &[]),
         "FisherStrand" => (Info, &["FS"], &[]),
         "FragmentDepthPerAlleleBySample" => (JumboFormat, &["FAD"], &[]),
         "FragmentLength" => (Info, &["MFRL"], &[]),
-        "GcContent" => (Info, &["X_GCC"], &[]),
         "GenotypeSummaries" => (Info, &["NCC", "GQ_MEAN", "GQ_STDDEV"], &[]),
         "HaplotypeFilteringAnnotation" => (JumboInfo, &["ASSEMBLED_HAPS", "FILTERED_HAPS"], &[]),
-        "HmerIndelLength" => (Info, &["X_HIL"], &[]),
-        "HmerIndelNuc" => (Info, &["X_HIN"], &[]),
-        "HmerMotifs" => (Info, &["X_LM", "X_RM"], &[]),
         "InbreedingCoeff" => (Info, &["InbreedingCoeff"], &[]),
         "IndelClassify" => (Info, &["X_IC"], &[]),
         "IndelLength" => (Info, &["X_IL"], &[]),
@@ -87,8 +95,11 @@ fn annotation(name: &'static str) -> HtsResult<Annotation> {
             &[],
         ),
         "UniqueAltReadCount" => (Info, &["AS_UNIQ_ALT_READ_COUNT"], &[]),
-        "VariantType" => (Info, &["VARIANT_TYPE"], &[]),
-        _ => return Err(Failure(3, format!("Unexpected annotation type: {name}"))),
+        _ => {
+            let names = crate::flow_annotator_base::getKeyNames(name)
+                .ok_or_else(|| Failure(3, format!("Unexpected annotation type: {name}")))?;
+            (Info, names, &[])
+        }
     };
     Ok(Annotation {
         name,
@@ -98,12 +109,26 @@ fn annotation(name: &'static str) -> HtsResult<Annotation> {
     })
 }
 
+type VariantInput = (String, Option<String>);
+
+enum OverlapSource {
+    Disabled,
+    External,
+    Indexed(VariantOverlapAnnotator<VariantInput>),
+}
+
 pub struct VariantAnnotatorEngine {
     infoAnnotations: Vec<Annotation>,
     genotypeAnnotations: Vec<Annotation>,
     jumboInfoAnnotations: Vec<Annotation>,
     jumboGenotypeAnnotations: Vec<Annotation>,
-    dbSNP: bool,
+    variantOverlapAnnotator: OverlapSource,
+    pub(crate) flowAnnotations: crate::flow_annotator_base::FlowAnnotations,
+    pub(crate) noReadLikelihoods: bool,
+    // A supplied PED needs lazy resolution by the calling annotation instance.
+    founderIds: Option<Vec<String>>,
+    warnedNoTrios: std::sync::atomic::AtomicBool,
+    allowOlderRawKeyValues: bool,
     pub useRawAnnotations: bool,
     pub keepRawCombinedAnnotations: bool,
     rawAnnotationsToKeep: Vec<&'static str>,
@@ -124,7 +149,17 @@ impl VariantAnnotatorEngine {
             genotypeAnnotations: Vec::new(),
             jumboInfoAnnotations: Vec::new(),
             jumboGenotypeAnnotations: Vec::new(),
-            dbSNP,
+            flowAnnotations: crate::flow_annotator_base::FlowAnnotations::new(plugin.flow.flowOrder(), plugin.getResolvedInstances()),
+            noReadLikelihoods: false,
+            warnedNoTrios: std::sync::atomic::AtomicBool::new(false),
+            allowOlderRawKeyValues: plugin.annotationArguments.allowOlderRawKeyValues,
+            founderIds: plugin.pedigree.getPedigreeFile().is_none()
+                .then(|| plugin.pedigree.founderIds().to_vec()),
+            variantOverlapAnnotator: if dbSNP {
+                OverlapSource::External
+            } else {
+                OverlapSource::Disabled
+            },
             useRawAnnotations: useRaw,
             keepRawCombinedAnnotations: keepCombined,
             rawAnnotationsToKeep: Vec::new(),
@@ -157,6 +192,16 @@ impl VariantAnnotatorEngine {
         }
         Ok(engine)
     }
+    /// GenotypeGVCFs has an empty list of comparison inputs. Its only
+    /// optional overlap is the dbSNP track, which supplies both IDs and DB.
+    pub(crate) fn initializeOverlapAnnotator(&mut self, path: &str, tag: Option<&str>) {
+        let db = (path.to_owned(), tag.map(str::to_owned));
+        self.variantOverlapAnnotator = OverlapSource::Indexed(VariantOverlapAnnotator {
+            dbSNP: Some(db.clone()),
+            overlaps: vec![(db, "DB".to_owned())],
+        });
+    }
+
     pub fn getInfoAnnotations(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.infoAnnotations.iter().map(|a| a.name)
     }
@@ -174,6 +219,9 @@ impl VariantAnnotatorEngine {
     }
     pub fn isRequestedReducibleRawKey(&self, key: &str) -> bool {
         self.reducibleKeys.contains(&key)
+    }
+    pub(crate) fn requestedReducibleKeys(&self) -> &[&'static str] {
+        &self.reducibleKeys
     }
     pub fn rawAnnotationsToKeep(&self) -> &[&'static str] {
         &self.rawAnnotationsToKeep
@@ -205,7 +253,7 @@ impl VariantAnnotatorEngine {
             for a in self.genotypeAnnotations.iter().chain(&self.jumboInfoAnnotations).chain(&self.jumboGenotypeAnnotations){
                 for key in a.keys {addLine(env,&descriptions,&mut self.registry,a,key)?;}
             }
-            if self.dbSNP {
+            if !matches!(self.variantOverlapAnnotator, OverlapSource::Disabled) {
                 let line=standardInfo(env,"DB")?;
                 env.call_method(&descriptions,"add","(Ljava/lang/Object;)Z",&[(&line).into()])?;
             }
@@ -391,7 +439,18 @@ impl VariantAnnotatorEngine {
             }
             for annotation in self.infoAnnotations.iter().filter(|a| !a.raw.is_empty()) {
                 env.with_local_frame(16, |env| -> HtsResult<()> {
-                    let values = finalizeRawData(env, annotation.name, vc, originalVC)?;
+                    let values = match (self.noReadLikelihoods, annotation.name) {
+                        (true, "RawGtCount") => JObject::null(),
+                        (true, "AS_MappingQualityRankSumTest" | "AS_BaseQualityRankSumTest" | "AS_ReadPosRankSumTest") => {
+                            crate::as_rank_sum_test::finalizeRawData(env, vc, originalVC, annotation.raw[0], annotation.keys[0])?
+                        }
+                        (true, "AS_FisherStrand") => crate::as_strand_bias_test::finalizeRawData(env, vc, originalVC, crate::strand_bias_test::StrandBiasTest::FisherStrand)?,
+                        (true, "AS_StrandOddsRatio") => crate::as_strand_bias_test::finalizeRawData(env, vc, originalVC, crate::strand_bias_test::StrandBiasTest::StrandOddsRatio)?,
+                        (true, "AS_QualByDepth") => crate::as_qual_by_depth::finalizeRawData(env, vc, originalVC)?,
+                        (true, "RMSMappingQuality") => crate::rms_mapping_quality::finalizeRawData(env, vc, self.allowOlderRawKeyValues)?,
+                        (true, "AS_RMSMappingQuality") => crate::as_rms_mapping_quality::finalizeRawData(env, vc, originalVC)?,
+                        _ => finalizeRawData(env, annotation.name, vc, originalVC)?,
+                    };
                     putAll(env, &variants, &values)?;
                     if !self.keepRawCombinedAnnotations {
                         removeKeys(env, &variants, annotation.raw)?;
@@ -448,7 +507,6 @@ fn removeKeys(env: &mut JNIEnv, attributes: &JObject, keys: &[&str]) -> HtsResul
     Ok(())
 }
 
-use crate::instance_method::invoke;
 const OWNER: &str = "org.broadinstitute.hellbender.tools.walkers.annotator.VariantAnnotatorEngine";
 
 /// The calling tool owns the feature and reference contexts, likelihoods,
@@ -473,8 +531,16 @@ pub trait AnnotationCalls<'j> {
     ) -> HtsResult<JObject<'j>>;
     /// Only WarnableAnnotationFailure is recoverable. A successful call
     /// returns a fresh local reference, even when the variant is unchanged.
-    fn annotateRsID(&mut self, env: &mut JNIEnv<'j>, vc: &JObject) -> HtsResult<Overlap<'j>>;
-    fn annotateOverlaps(&mut self, env: &mut JNIEnv<'j>, vc: &JObject) -> HtsResult<Overlap<'j>>;
+    fn annotateRsID(&mut self, _env: &mut JNIEnv<'j>, _vc: &JObject) -> HtsResult<Overlap<'j>> {
+        Err(missingFeatureContext())
+    }
+    fn annotateOverlaps(&mut self, _env: &mut JNIEnv<'j>, _vc: &JObject) -> HtsResult<Overlap<'j>> {
+        Err(missingFeatureContext())
+    }
+}
+
+fn missingFeatureContext() -> Failure {
+    Failure(3, "dbSNP annotation requires a feature context".to_owned())
 }
 
 pub enum Overlap<'j> {
@@ -513,6 +579,32 @@ impl VariantAnnotatorEngine {
         inputs: LikelihoodInputs,
         ops: &mut impl AnnotationCalls<'j>,
     ) -> HtsResult<JObject<'j>> {
+        self.annotateContextImpl(env, vc, inputs, None, ops)
+    }
+
+    /// The traversal interval belongs to the current locus, not the
+    /// re-genotyped (and potentially trimmed) VariantContext.
+    pub fn annotateContextWithFeatures<'j>(
+        &self,
+        env: &mut JNIEnv<'j>,
+        vc: &JObject,
+        manager: &mut FeatureManager,
+        interval: Option<&SimpleInterval>,
+        ops: &mut impl AnnotationCalls<'j>,
+    ) -> HtsResult<JObject<'j>> {
+        self.annotateContextImpl(
+            env, vc, LikelihoodInputs::default(), Some((manager, interval)), ops,
+        ).at_pending(env, annotationSite("annotateContext", 338))
+    }
+
+    fn annotateContextImpl<'j>(
+        &self,
+        env: &mut JNIEnv<'j>,
+        vc: &JObject,
+        inputs: LikelihoodInputs,
+        features: Option<(&mut FeatureManager, Option<&SimpleInterval>)>,
+        ops: &mut impl AnnotationCalls<'j>,
+    ) -> HtsResult<JObject<'j>> {
         if vc.is_null() {
             return Err(Failure(
                 3,
@@ -538,7 +630,8 @@ impl VariantAnnotatorEngine {
         )?
         .l()?;
         let newVC = env.auto_local(newVC);
-        let attributes = self.addInfoAnnotations(env, vc, &newVC, inputs, ops)?;
+        let attributes = self.addInfoAnnotations(env, vc, &newVC, inputs, ops)
+            .at_pending(env, annotationSite("annotateContext", 367))?;
         let attributes = env.auto_local(attributes);
         let updated = invoke!(
             env,
@@ -557,14 +650,23 @@ impl VariantAnnotatorEngine {
             &[]
         )?
         .l()?;
-        if !self.dbSNP {
-            // GenotypeGVCFs has no other comparison inputs.
-            return Ok(annotated);
-        }
         let annotated = env.auto_local(annotated);
-        let result = match ops.annotateRsID(env, &annotated)? {
-            Overlap::Annotated(rs) => ops.annotateOverlaps(env, &env.auto_local(rs))?,
-            failed => failed,
+        let result = match &self.variantOverlapAnnotator {
+            OverlapSource::Disabled => return Ok(annotated.forget()),
+            OverlapSource::Indexed(overlap) => {
+                let (manager, interval) = features.ok_or_else(missingFeatureContext)?;
+                let mut lookup = |env: &mut JNIEnv<'j>, input: &VariantInput, start| {
+                    manager.getValuesAtStart(env, Some(&input.0), input.1.as_deref(), interval, start)
+                };
+                // Preserve the two independent queries and their cache updates.
+                let rs = overlap.annotateRsID(env, &annotated, &mut lookup)?;
+                let rs = env.auto_local(rs);
+                Overlap::Annotated(overlap.annotateOverlaps(env, &rs, lookup)?)
+            }
+            OverlapSource::External => match ops.annotateRsID(env, &annotated)? {
+                Overlap::Annotated(rs) => ops.annotateOverlaps(env, &env.auto_local(rs))?,
+                failed => failed,
+            },
         };
         match result {
             Overlap::Annotated(vc) => Ok(vc),
@@ -602,7 +704,102 @@ impl VariantAnnotatorEngine {
                 } else {
                     InfoMode::Standard
                 };
-                let values = ops.annotateInfo(env, annotation.name, newVC, mode)?;
+                let values = match (self.noReadLikelihoods, mode, annotation.name, &self.founderIds) {
+                    (true, InfoMode::Standard, "UniqueAltReadCount", _) => {
+                        crate::unique_alt_read_count::annotateWithoutLikelihoods(env, newVC)
+                            .at_pending(env, annotationSite("addInfoAnnotations", 394))?
+                    }
+                    (true, InfoMode::Standard, "OriginalAlignment", _) => {
+                        // OriginalAlignment validates both arguments before looking up TLOD.
+                        crate::utils::nonNull(newVC)?;
+                        crate::utils::nonNull(&JObject::null())?;
+                        unreachable!()
+                    }
+                    // PedigreeAnnotation.getTrios() returns an empty set without a PED,
+                    // including when the caller supplied founder IDs only.
+                    (true, InfoMode::Standard, "PossibleDeNovo" | "TransmittedSingleton", Some(_)) => {
+                        crate::utils::nonNull(newVC)?;
+                        if annotation.name == "TransmittedSingleton" {
+                            if !self.warnedNoTrios.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                                crate::logging_utils::log(env,
+                                    "org.broadinstitute.hellbender.tools.walkers.annotator.TransmittedSingleton",
+                                    "warn", "Submitted pedigree has no trios. TransmittedSingleton annotation will not be calculated.")?;
+                            }
+                            invoke!(env, newVC, "isBiallelic", "()Z", &[])?.z()?;
+                        }
+                        crate::annotation_values::empty_map(env)?
+                    }
+                    (true, InfoMode::Standard, "IndelClassify" | "IndelLength", _) => {
+                        crate::flow_annotator_base::annotateIndel(env, newVC, annotation.name == "IndelLength")?
+                    }
+                    (true, InfoMode::Standard, "GenotypeSummaries", _) => {
+                        env.with_local_frame_returning_local(24, |env| crate::genotype_summaries::annotate(env, newVC))?
+                    }
+                    (true, InfoMode::Standard, "SampleList", _) => {
+                        env.with_local_frame_returning_local(16, |env| crate::annotation_sample_list::annotate(env, newVC))?
+                    }
+                    // RawGtCount only implements combination. All three other hooks return null.
+                    (true, _, "RawGtCount", _) => JObject::null(),
+                    (true, InfoMode::Standard, "BaseQuality" | "MappingQuality" | "FragmentLength" |
+                        "ReadPosition" | "BaseQualityHistogram" | "CountNs", _) => {
+                        // PerAlleleAnnotation and both histogram/count implementations reject a
+                        // null variant before checking the absence of read likelihoods.
+                        crate::utils::nonNull(newVC)?;
+                        crate::annotation_values::empty_map(env)?
+                    }
+                    (true, InfoMode::Standard, "MappingQualityZero", _) => {
+                        crate::utils::nonNull(newVC)?;
+                        invoke!(env, newVC, "isVariant", "()Z", &[])?.z()?;
+                        crate::annotation_values::empty_map(env)?
+                    }
+                    (true, InfoMode::Standard, "AS_StrandBiasMutectAnnotation", _) => {
+                        crate::utils::nonNull(newVC)?;
+                        // GATK uses StrandBiasBySample's logger for every missing likelihood map.
+                        crate::logging_utils::log(env,
+                            "org.broadinstitute.hellbender.tools.walkers.annotator.StrandBiasBySample",
+                            "warn", "Annotation will not be calculated, alleleLikelihoodMap is null")?;
+                        JObject::null()
+                    }
+                    (true, InfoMode::Standard, "BaseQualityRankSumTest" | "MappingQualityRankSumTest" | "ReadPosRankSumTest" |
+                        "ClippingRankSumTest" | "LikelihoodRankSumTest" | "AS_MappingQualityRankSumTest" | "AS_BaseQualityRankSumTest" | "AS_ReadPosRankSumTest", _) => {
+                        crate::rank_sum_test::annotate(env, newVC)?
+                    }
+                    (true, InfoMode::Raw, "AS_MappingQualityRankSumTest" | "AS_BaseQualityRankSumTest" | "AS_ReadPosRankSumTest", _) => {
+                        crate::as_rank_sum_test::annotateRawData(env)?
+                    }
+                    (true, InfoMode::Standard, "AS_FisherStrand" | "AS_StrandOddsRatio", _) => crate::as_strand_bias_test::annotate(env, newVC)?,
+                    (true, InfoMode::Raw, "AS_FisherStrand" | "AS_StrandOddsRatio", _) => crate::as_strand_bias_test::annotateRawData(env)?,
+                    (true, InfoMode::Standard, "FisherStrand", _) => crate::strand_bias_test::StrandBiasTest::FisherStrand.annotate(env, newVC)?,
+                    (true, InfoMode::Standard, "StrandOddsRatio", _) => crate::strand_bias_test::StrandBiasTest::StrandOddsRatio.annotate(env, newVC)?,
+                    (true, InfoMode::Standard, "RMSMappingQuality", _) => crate::rms_mapping_quality::annotate(env, newVC)?,
+                    (true, InfoMode::Raw, "RMSMappingQuality", _) => crate::rms_mapping_quality::annotateRawData(env, newVC)?,
+                    (true, _, "AS_RMSMappingQuality", _) => crate::as_rms_mapping_quality::annotate(env, newVC)?,
+                    (true, InfoMode::Standard, "AS_QualByDepth", _) => {
+                        crate::as_qual_by_depth::annotate(env, newVC)?
+                    }
+                    (true, InfoMode::Raw, "AS_QualByDepth", _) => {
+                        crate::as_qual_by_depth::annotateRawData(env)?
+                    }
+                    (true, InfoMode::Standard, "QualByDepth", _) => {
+                        crate::qual_by_depth::germline::annotate(env, newVC)?
+                    }
+                    (true, InfoMode::Standard, "Coverage", _) => crate::coverage::annotateWithoutLikelihoods(env, newVC)?,
+                    (true, InfoMode::Standard, "AS_InbreedingCoeff", _) => crate::as_inbreeding_coeff::germline::annotate(env, newVC)?,
+                    (true, InfoMode::Standard, "ChromosomeCounts", _) => {
+                        env.with_local_frame_returning_local(12, |env| crate::chromosome_counts::annotate(env, newVC))?
+                    }
+                    (true, InfoMode::Standard, "ExcessHet" | "InbreedingCoeff", Some(ids)) => {
+                        env.with_local_frame_returning_local(24, |env| {
+                            let founders = crate::pedigree_annotation::PedigreeAnnotation::selectFounderGenotypes(env, newVC, ids)?;
+                            if annotation.name == "ExcessHet" {
+                                crate::excess_het::germline::annotate(env, newVC, &founders)
+                            } else {
+                                crate::inbreeding_coeff::germline::annotate(env, newVC, &founders)
+                            }
+                        })?
+                    }
+                    _ => ops.annotateInfo(env, annotation.name, newVC, mode)?,
+                };
                 putAll(env, &info, &env.auto_local(values))?;
             }
         }
@@ -690,6 +887,38 @@ impl VariantAnnotatorEngine {
                 .chain(self.jumboGenotypeAnnotations.iter().filter(|_| jumbo))
             {
                 if ops.addAnnot(env, annotation.name)? {
+                    if self.noReadLikelihoods {
+                        match annotation.name {
+                            "DepthPerAlleleBySample" => {
+                                crate::depth_per_allele_by_sample::annotateWithoutLikelihoods(
+                                    env, vc, &gt, &builder,
+                                )?;
+                                continue;
+                            }
+                            "AlleleFraction" => {
+                                crate::allele_fraction::annotateWithoutLikelihoods(
+                                    env, vc, &gt, &builder,
+                                )?;
+                                continue;
+                            }
+                            "DepthPerSampleHC" => {
+                                crate::depth_per_sample_hc::annotateWithoutLikelihoods(
+                                    env, vc, &gt, &builder,
+                                )?;
+                                continue;
+                            }
+                            "StrandBiasBySample" => {
+                                crate::strand_bias_by_sample::annotateWithoutLikelihoods(
+                                    env, vc, &gt, &builder,
+                                )?;
+                                continue;
+                            }
+                            // This annotation returns before inspecting any
+                            // of its other arguments when likelihoods are null.
+                            "AllelePseudoDepth" => continue,
+                            _ => {}
+                        }
+                    }
                     ops.annotateGenotype(
                         env,
                         annotation.name,
@@ -719,4 +948,71 @@ impl VariantAnnotatorEngine {
         }
         Ok(out.forget())
     }
+}
+
+// Requested reducible annotations in reference-confidence merges.
+pub(crate) struct Bucket<'j> {
+    pub(crate) key: String,
+    pub(crate) values: JObject<'j>,
+    pub(crate) raw: bool,
+    pub(crate) remapped: Vec<JObject<'j>>,
+}
+
+/// Reducible keys are in the active annotation engine's insertion order. A key
+/// consumed here must not subsequently enter the numeric-median branch.
+pub(crate) fn combineAnnotations(
+    env: &mut JNIEnv,
+    targets: &JObject,
+    requested: &JObject,
+    buckets: &[Bucket],
+    attributes: &JObject,
+) -> Result<(), MappingError> {
+    if !buckets.iter().any(|b| b.raw) {
+        return Ok(());
+    }
+    let it = invoke!(env, requested, "iterator", "()Ljava/util/Iterator;", &[])?.l()?;
+    let mut combined_as_qd = false;
+    while invoke!(env, &it, "hasNext", "()Z", &[])?.z()? {
+        let key = invoke!(env, &it, "next", "()Ljava/lang/Object;", &[])?.l()?;
+        let key = env.auto_local(JString::from(key));
+        let name: String = env.get_string(&key)?.into();
+        let Some(bucket) = buckets.iter().find(|b| b.raw && b.key == name) else {
+            continue;
+        };
+        // AS_QD consumes all its raw keys after combining the first one
+        // present in getRawKeyNames order. Always return the primary key.
+        let as_qd = matches!(name.as_str(),
+            keys::AS_RAW_QUAL_APPROX_KEY | keys::AS_QUAL_KEY | keys::AS_VARIANT_DEPTH_KEY);
+        if as_qd && combined_as_qd {
+            continue;
+        }
+        combined_as_qd |= as_qd;
+        env.with_local_frame(24,|env|->Result<(),MappingError>{
+            let result=if name==keys::RAW_MAPPING_QUALITY_WITH_DEPTH_KEY{
+                crate::rms_mapping_quality::combineRawData(env,&bucket.values)?
+            }else if name==keys::RAW_GENOTYPE_COUNT_KEY{
+                crate::raw_gt_count::combine_raw_strings(env,&bucket.values)?
+            }else{
+                let data=RawData::new(env,targets,&bucket.remapped,&bucket.values)?;
+                let value=match name.as_str(){
+                    _ if as_qd => crate::as_qual_by_depth::combineRawData(env,&data)?,
+                    keys::AS_RAW_RMS_MAPPING_QUALITY_KEY=>crate::as_rms_mapping_quality::combineRawData(env,&data)?,
+                    keys::AS_SB_TABLE_KEY=>crate::as_strand_bias_test::combineRawData(env,&data)?,
+                    keys::AS_RAW_BASE_QUAL_RANK_SUM_KEY|keys::AS_RAW_MAP_QUAL_RANK_SUM_KEY|keys::AS_RAW_READ_POS_RANK_SUM_KEY=>crate::as_rank_sum_test::combineRawData(env,&data)?,
+                    _=>return Err(MappingError::Java(format!("java.lang.UnsupportedOperationException: Unsupported reducible annotation {name}"))),
+                };
+                env.new_string(value)?.into()
+            };
+            let primary;
+            let key = if as_qd && name != keys::AS_RAW_QUAL_APPROX_KEY {
+                primary = env.new_string(keys::AS_RAW_QUAL_APPROX_KEY)?;
+                &primary
+            } else {
+                &*key
+            };
+            invoke!(env,attributes,"put","(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",&[key.into(),(&result).into()])?;
+            Ok(())
+        })?;
+    }
+    Ok(())
 }

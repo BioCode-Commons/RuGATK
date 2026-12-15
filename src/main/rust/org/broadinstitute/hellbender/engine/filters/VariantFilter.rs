@@ -30,3 +30,15 @@ where
         self(env, vc)
     }
 }
+
+/// GATK Utils.nonNull translated at the JNI boundary for filter constructors.
+pub(crate) fn require_argument(env: &mut JNIEnv, argument: &JObject) -> Result<()> {
+    if argument.is_null() {
+        env.throw_new(
+            "java/lang/IllegalArgumentException",
+            "Null object is not allowed here.",
+        )?;
+        return Err(jni::errors::Error::JavaException);
+    }
+    Ok(())
+}

@@ -897,6 +897,10 @@ pub(crate) mod cli {
         CountBases,
         FlagStat,
         Reads,
+        AddOriginalAlignmentTags,
+        UnmarkDuplicates,
+        RevertBaseQualityScores,
+        FixMisencodedBaseQualityReads,
         SplitReads,
     }
     impl ReadTool {
@@ -908,6 +912,10 @@ pub(crate) mod cli {
                 Self::CountBases => "CountBases",
                 Self::FlagStat => "FlagStat",
                 Self::Reads => "PrintReads",
+                Self::UnmarkDuplicates => "UnmarkDuplicates",
+                Self::AddOriginalAlignmentTags => "AddOriginalAlignmentTags",
+                Self::RevertBaseQualityScores => "RevertBaseQualityScores",
+                Self::FixMisencodedBaseQualityReads => "FixMisencodedBaseQualityReads",
                 Self::SplitReads => "SplitReads",
             }
         }
@@ -918,7 +926,11 @@ pub(crate) mod cli {
             matches!(self, Self::CountReads | Self::CountBases | Self::FlagStat)
         }
         fn default_filter(self) -> &'static str {
-            "WellformedReadFilter"
+            match self {
+                Self::UnmarkDuplicates => crate::unmark_duplicates::getDefaultReadFilters(),
+                Self::RevertBaseQualityScores => crate::revert_base_quality_scores::getDefaultReadFilters(),
+                _ => "WellformedReadFilter",
+            }
         }
         fn summary(self) -> &'static str {
             match self {
@@ -931,6 +943,10 @@ pub(crate) mod cli {
                 Self::FlagStat => crate::flag_stat::SUMMARY,
                 Self::Reads => "Prints reads from the input SAM/BAM/CRAM file to the SAM/BAM/CRAM file.",
                 Self::SplitReads => crate::split_reads::SUMMARY,
+                Self::UnmarkDuplicates => crate::unmark_duplicates::USAGE_DETAILS,
+                Self::AddOriginalAlignmentTags => crate::add_original_alignment_tags::SUMMARY,
+                Self::RevertBaseQualityScores => crate::revert_base_quality_scores::USAGE_DETAILS,
+                Self::FixMisencodedBaseQualityReads => crate::fix_misencoded_base_quality_reads::SUMMARY,
             }
         }
     }
@@ -1180,14 +1196,18 @@ pub(crate) mod cli {
         enabled: Option<&[String]>,
         fields: &[Argument],
     ) -> Result<String> {
-        crate::command_line_program::getUsage(
+        crate::command_line_program::getUsageWithReadFilter(
             env,
             tool.name(),
             tool.summary(),
+            tool.default_filter(),
             config,
             fields,
             enabled,
         )
+        .map(|text| if tool == ReadTool::AddOriginalAlignmentTags {
+            format!("\n\n**EXPERIMENTAL FEATURE - USE AT YOUR OWN RISK**\n\n{text}")
+        } else { text })
         .map_err(|e| pending(env, e))
     }
     pub(crate) fn execute_in_jvm(
@@ -1246,7 +1266,8 @@ pub(crate) mod cli {
                 }
             }
         }
-        let writes_reads = matches!(tool, ReadTool::Reads | ReadTool::SplitReads);
+        let writes_reads = matches!(tool, ReadTool::Reads | ReadTool::SplitReads | ReadTool::UnmarkDuplicates | ReadTool::AddOriginalAlignmentTags
+            | ReadTool::RevertBaseQualityScores | ReadTool::FixMisencodedBaseQualityReads);
         let mut display = crate::command_line_program::ArgumentDisplay::default();
         let parsed = crate::command_line_program::parseWithDisplay(
             env, &fields, args, writes_reads.then_some(&mut display),
@@ -1331,9 +1352,14 @@ pub(crate) mod cli {
             let start = crate::command_line_program::now(env)?;
             let verbosity = options.verbosity.as_deref().unwrap_or("");
             crate::logging_utils::setLoggingLevel(env, verbosity)?;
+            let owner = match tool {
+                ReadTool::UnmarkDuplicates => crate::unmark_duplicates::OWNER.to_owned(),
+                ReadTool::RevertBaseQualityScores => crate::revert_base_quality_scores::OWNER.to_owned(),
+                _ => format!("org.broadinstitute.hellbender.tools.{}", tool.name()),
+            };
             crate::command_line_program::instanceMainPostParseArgs(
                 env,
-                &format!("org.broadinstitute.hellbender.tools.{}", tool.name()),
+                &owner,
                 options.tmp_dir.as_deref(),
                 options.use_jdk_deflater.unwrap_or(false),
                 options.use_jdk_inflater.unwrap_or(false),
@@ -1345,7 +1371,6 @@ pub(crate) mod cli {
                 options.payer.as_deref(),
             )?;
             use crate::command_line_program::{printCompletion, printStartupMessage, toolInfo};
-            let owner = format!("org.broadinstitute.hellbender.tools.{}", tool.name());
             if !options.quiet {
                 if let Err(e) = printStartupMessage(
                     env,
@@ -1367,6 +1392,11 @@ pub(crate) mod cli {
                         return Err(e);
                     }
                 }
+            }
+            if tool == ReadTool::AddOriginalAlignmentTags {
+                crate::command_line_program::warnOnToolStatus(
+                    env, &owner, tool.name(), crate::command_line_program::ToolStatus::Experimental,
+                )?;
             }
             let mut engine = None;
             let mut tool_result = None;
@@ -1514,6 +1544,26 @@ pub(crate) mod cli {
                     }
                     ReadTool::SplitReads => {
                         return crate::split_reads::doWork(env, active, &options, &mut meter)
+                    }
+                    ReadTool::FixMisencodedBaseQualityReads => {
+                        return super::doWork::<crate::fix_misencoded_base_quality_reads::FixMisencodedBaseQualityReads>(
+                            env, active, &options, &mut meter,
+                        )
+                    }
+                    ReadTool::RevertBaseQualityScores => {
+                        return super::doWork::<crate::revert_base_quality_scores::RevertBaseQualityScores>(
+                            env, active, &options, &mut meter,
+                        )
+                    }
+                    ReadTool::AddOriginalAlignmentTags => {
+                        return super::doWork::<crate::add_original_alignment_tags::AddOriginalAlignmentTags>(
+                            env, active, &options, &mut meter,
+                        )
+                    }
+                    ReadTool::UnmarkDuplicates => {
+                        return super::doWork::<crate::unmark_duplicates::UnmarkDuplicates>(
+                            env, active, &options, &mut meter,
+                        )
                     }
                     ReadTool::Reads => {
                         return super::doWork::<crate::print_reads::PrintReads>(env, active, &options, &mut meter)
@@ -1676,14 +1726,19 @@ pub(crate) mod cli {
 // Original GATK callers around a variant walker's startup or traversal error.
 pub(crate) fn variantWalkerCallers(startup: bool) -> Vec<crate::java_stack_trace::Site> {
     use crate::java_stack_trace::Site;
+    let caller = if startup {
+        Site::new("org.broadinstitute.hellbender.engine.VariantWalker", "onStartup", "VariantWalker.java", 45)
+    } else {
+        Site::new("org.broadinstitute.hellbender.engine.GATKTool", "doWork", "GATKTool.java", 1124)
+    };
+    toolCallers(startup, caller)
+}
+
+fn toolCallers(startup: bool, caller: crate::java_stack_trace::Site) -> Vec<crate::java_stack_trace::Site> {
+    use crate::java_stack_trace::Site;
     const PROGRAM: &str = "org.broadinstitute.hellbender.cmdline.CommandLineProgram";
     const MAIN: &str = "org.broadinstitute.hellbender.Main";
-    let mut sites = Vec::new();
-    if startup {
-        sites.push(Site::new("org.broadinstitute.hellbender.engine.VariantWalker", "onStartup", "VariantWalker.java", 45));
-    } else {
-        sites.push(Site::new("org.broadinstitute.hellbender.engine.GATKTool", "doWork", "GATKTool.java", 1124));
-    }
+    let mut sites = vec![caller];
     sites.extend([
         Site::new(PROGRAM, "runTool", "CommandLineProgram.java", if startup {148} else {150}),
         Site::new(PROGRAM, "instanceMainPostParseArgs", "CommandLineProgram.java", 203),
@@ -1697,8 +1752,15 @@ pub(crate) fn variantWalkerCallers(startup: bool) -> Vec<crate::java_stack_trace
 
 pub(crate) fn missingOutputFilteringIntervals() -> crate::reference_types::Failure {
     use crate::java_stack_trace::Site;
+    missingOutputFilteringIntervalsFor(Site::new(
+        "org.broadinstitute.hellbender.engine.VariantWalker", "onStartup", "VariantWalker.java", 45,
+    ))
+}
+
+pub(crate) fn missingOutputFilteringIntervalsFor(caller: crate::java_stack_trace::Site) -> crate::reference_types::Failure {
+    use crate::java_stack_trace::Site;
     let mut sites = vec![Site::new("org.broadinstitute.hellbender.engine.GATKTool", "onStartup", "GATKTool.java", 753)];
-    sites.extend(variantWalkerCallers(true));
+    sites.extend(toolCallers(true, caller));
     crate::reference_types::Failure(1, "Argument -L or -XL was missing: Intervals are required if --variant-output-filtering was specified or if the tool uses interval filtering.".into())
         .with_java_trace("org.broadinstitute.barclay.argparser.CommandLineException$MissingArgument", &sites)
 }
@@ -1726,9 +1788,15 @@ pub(crate) fn createVCFWriter(
     outPath: &JObject,
     sequenceDictionary: &JObject,
     settings: &WriterArguments,
-    intervals: &crate::interval_argument_collection::IntervalArgumentCollection,
+    intervals: &crate::interval_argument_collection::IntervalArgumentCollection<
+        impl crate::interval_argument_collection::IntervalString,
+    >,
     mode: crate::interval_filtering_vcf_writer::Mode,
 ) -> Result<Box<dyn crate::sharding_vcf_writer::VariantContextWriter>> {
+    use crate::java_stack_trace::{AtJavaSite, Site};
+    let site = |line| Site::new(
+        "org.broadinstitute.hellbender.engine.GATKTool", "createVCFWriter", "GATKTool.java", line,
+    );
     crate::utils::nonNull(outPath)?;
     let mut options = Vec::new();
     if settings.lenientVCFProcessing {
@@ -1753,7 +1821,7 @@ pub(crate) fn createVCFWriter(
                 sequenceDictionary,
                 settings.createOutputVariantMD5,
                 options,
-            )?;
+            ).at_pending(env, site(942)).at_pending(env, site(902))?;
             Box::new(sharded)
         } else {
             let writer = crate::gatk_variant_context_utils::createVCFWriter(
@@ -1762,13 +1830,15 @@ pub(crate) fn createVCFWriter(
                 sequenceDictionary,
                 settings.createOutputVariantMD5,
                 &options,
-            )?;
+            ).at_pending(env, site(944)).at_pending(env, site(902))?;
             Box::new(env.new_global_ref(writer)?)
         };
     if mode == crate::interval_filtering_vcf_writer::Mode::Anywhere {
         Ok(unfilteredWriter)
     } else {
-        let locs = &intervals.getTraversalParameters(env, sequenceDictionary)?.0;
+        let locs = intervals.getIntervals(env, sequenceDictionary).map_err(|error| {
+            error.at_runtime(&[site(954), site(902)])
+        })?;
         Ok(Box::new(
             crate::interval_filtering_vcf_writer::IntervalFilteringVcfWriter::new(
                 env,

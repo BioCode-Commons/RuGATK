@@ -9,6 +9,15 @@ use jni::{
     JNIEnv,
 };
 
+use crate::java_stack_trace::{AtJavaSite, Site};
+
+fn site(method: &'static str, line: i32) -> Site {
+    Site::new(
+        "org.broadinstitute.hellbender.utils.variant.writers.ShardingVCFWriter",
+        method, "ShardingVCFWriter.java", line,
+    )
+}
+
 pub(crate) trait VariantContextWriter {
     fn writeHeader(&mut self, env: &mut JNIEnv, header: &JObject) -> HtsResult<()>;
     fn setHeader(&mut self, env: &mut JNIEnv, header: &JObject) -> HtsResult<()>;
@@ -94,7 +103,8 @@ impl ShardingVCFWriter {
             )?
             .l()?;
         let base = io_utils::removeExtension(env, basePath, &extensions)?;
-        let writer = Self::createNewWriter(env, &base, 0, dictionary, createMD5, &options)?;
+        let writer = Self::createNewWriter(env, &base, 0, dictionary, createMD5, &options)
+            .at_pending(env, site("<init>", 68))?;
         Ok(Self {
             writer,
             header: None,
@@ -129,7 +139,7 @@ impl ShardingVCFWriter {
             .l()?;
         let writer = gatk_variant_context_utils::createVCFWriter(
             env, &path, dictionary, createMD5, options,
-        )?;
+        ).at_pending(env, site("createNewWriter", 103))?;
         Ok(env.new_global_ref(writer)?)
     }
 
@@ -173,7 +183,7 @@ impl ShardingVCFWriter {
     }
 
     fn createNextShard(&mut self, env: &mut JNIEnv) -> HtsResult<()> {
-        self.writer.close(env)?;
+        self.writer.close(env).at_pending(env, site("createNextShard", 75))?;
         self.shardIndex = self.shardIndex.wrapping_add(1);
         self.shardSize = 0;
         self.writer = Self::createNewWriter(
@@ -183,8 +193,8 @@ impl ShardingVCFWriter {
             self.dictionary.as_obj(),
             self.createMD5,
             &self.options,
-        )?;
-        self.initializeShardHeader(env)
+        ).at_pending(env, site("createNextShard", 78))?;
+        self.initializeShardHeader(env).at_pending(env, site("createNextShard", 80))
     }
 
     fn initializeShardHeader(&mut self, env: &mut JNIEnv) -> HtsResult<()> {
@@ -226,14 +236,14 @@ impl VariantContextWriter for ShardingVCFWriter {
     }
     fn add(&mut self, env: &mut JNIEnv, variant: &JObject) -> HtsResult<()> {
         if self.shardSize.wrapping_add(1) > self.maxVariantsPerShard {
-            self.createNextShard(env)?;
+            self.createNextShard(env).at_pending(env, site("add", 167))?;
         }
-        self.writer.add(env, variant)?;
+        self.writer.add(env, variant).at_pending(env, site("add", 169))?;
         self.shardSize = self.shardSize.wrapping_add(1);
         Ok(())
     }
     fn close(&mut self, env: &mut JNIEnv) -> HtsResult<()> {
-        self.writer.close(env)
+        self.writer.close(env).at_pending(env, site("close", 151))
     }
     fn checkError(&self, env: &mut JNIEnv) -> HtsResult<bool> {
         self.writer.checkError(env)

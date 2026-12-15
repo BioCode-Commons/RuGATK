@@ -278,3 +278,104 @@ pub(crate) fn getFeatures<'a>(
     source.queryAndPrefetch(env, interval)?;
     Ok(source.cache.getCachedFeaturesUpToStopPosition(interval.getEnd()))
 }
+
+/// Indexed variant inputs owned by a VariantWalker. Descriptors are the
+/// raw path and Barclay tag supplied at registration, not the displayed
+/// path or an absolute path reconstructed from the header.
+pub struct FeatureManager {
+    tool: String,
+    featureSources: Vec<(
+        String,
+        Option<String>,
+        crate::feature_data_source::IndexedFeatureSource,
+    )>,
+}
+impl FeatureManager {
+    pub(crate) fn getSequenceDictionaries(&self) -> impl Iterator<Item = &JObject<'static>> + '_ {
+        self.featureSources
+            .iter()
+            .filter_map(|(_, _, src)| src.dict.as_ref().map(|d| d.as_obj()))
+    }
+
+    pub fn new(tool: &str) -> Self {
+        Self {
+            tool: tool.to_owned(),
+            featureSources: Vec::new(),
+        }
+    }
+
+    pub fn addToFeatureSources(
+        &mut self,
+        env: &mut JNIEnv,
+        path: &str,
+        tag: Option<&str>,
+        options: crate::genomicsdb_options::GenomicsDBOptions,
+    ) -> HtsResult<()> {
+        self.addFrom(env, path, tag, options, crate::feature_data_source::ReaderOrigin::Secondary)
+    }
+
+    pub(crate) fn addFrom(
+        &mut self,
+        env: &mut JNIEnv,
+        path: &str,
+        tag: Option<&str>,
+        options: crate::genomicsdb_options::GenomicsDBOptions,
+        origin: crate::feature_data_source::ReaderOrigin,
+    ) -> HtsResult<()> {
+        let descriptor = crate::feature_input::FeatureInput::from_argument(path, tag);
+        let reader = env.with_local_frame(64, |env| {
+            crate::feature_data_source::IndexedFeatureSource::openFrom(
+                env, descriptor, options, origin,
+            )
+        })?;
+        if let Some((_, _, stored)) = self
+            .featureSources
+            .iter_mut()
+            .find(|(p, t, _)| p == path && t.as_deref() == tag)
+        {
+            let old = std::mem::replace(stored, reader);
+            env.call_method(old.reader.as_obj(), "close", "()V", &[])?;
+        } else {
+            self.featureSources
+                .push((path.to_owned(), tag.map(str::to_owned), reader));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn lookupDataSource(
+        &mut self,
+        env: &mut JNIEnv,
+        path: &str,
+        tag: Option<&str>,
+    ) -> HtsResult<&mut crate::feature_data_source::IndexedFeatureSource> {
+        if let Some((_, _, s)) = self
+            .featureSources
+            .iter_mut()
+            .find(|(p, t, _)| p == path && t.as_deref() == tag)
+        {
+            return Ok(s);
+        }
+        let input = crate::feature_input::FeatureInput::from_argument(path, tag);
+        let name = input.getName(env)?;
+        Err(Failure(3,format!("org.broadinstitute.hellbender.exceptions.GATKException: FeatureInput {name} not found in feature manager's database for tool {}. In order to be detected, FeatureInputs must be declared in the tool class itself, a superclass of the tool class, or an @ArgumentCollection declared in the tool class or a superclass. They must also be annotated as an @Argument.",self.tool)))
+    }
+
+    pub fn close(&mut self, env: &mut JNIEnv) -> HtsResult<()> {
+        for (path, tag, source) in self.featureSources.drain(..) {
+            let input = crate::feature_input::FeatureInput::from_argument(&path, tag.as_deref());
+            crate::feature_data_source::logCacheOnClose(env, input, source.cache.statistics)?;
+            if let Err(e) = env.call_method(source.reader.as_obj(), "close", "()V", &[]) {
+                if env.exception_check()? {
+                    let ex = env.exception_occurred()?;
+                    env.exception_clear()?;
+                    if env.is_instance_of(&ex, "java/io/IOException")? {
+                        return Err(Failure(3,format!("org.broadinstitute.hellbender.exceptions.GATKException: Error closing Feature reader for input {}",input.toString(env)?)));
+                    }
+                    env.throw(ex)?;
+                }
+                return Err(e.into());
+            }
+        }
+        Ok(())
+    }
+}

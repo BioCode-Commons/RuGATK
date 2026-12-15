@@ -86,3 +86,135 @@ impl Depth {
         }
     }
 }
+
+/// GenotypeGVCFs does not supply read likelihoods. For AD absent or all
+/// zero the original getDepth therefore falls back directly to DP.
+#[cfg(feature = "htsjdk-jni")]
+pub mod germline {
+    use super::Depth;
+    use crate::{
+        gatk_vcf_constants::RAW_QUAL_APPROX_KEY,
+        instance_method::invoke,
+        reference_types::{text, Failure, HtsResult},
+    };
+    use jni::{
+        errors::Error,
+        objects::{JIntArray, JObject},
+        JNIEnv,
+    };
+
+    pub fn getDepth(env: &mut JNIEnv, genotypes: &JObject) -> HtsResult<i32> {
+        let mut depth = Depth {
+            total: 0,
+            ad_restricted: 0,
+        };
+        let mut values = Vec::new();
+        let it = invoke!(env, genotypes, "iterator", "()Ljava/util/Iterator;", &[])?.l()?;
+        let it = env.auto_local(it);
+        while invoke!(env, &*it, "hasNext", "()Z", &[])?.z()? {
+            let g = invoke!(env, &*it, "next", "()Ljava/lang/Object;", &[])?.l()?;
+            let g = env.auto_local(g);
+            if !invoke!(env, &*g, "isHet", "()Z", &[])?.z()?
+                && !invoke!(env, &*g, "isHomVar", "()Z", &[])?.z()?
+            {
+                continue;
+            }
+            if invoke!(env, &*g, "hasAD", "()Z", &[])?.z()? {
+                let ad = JIntArray::from(invoke!(env, &*g, "getAD", "()[I", &[])?.l()?);
+                let ad = env.auto_local(ad);
+                values.resize(env.get_array_length(&*ad)? as usize, 0);
+                env.get_int_array_region(&*ad, 0, &mut values)?;
+                let total = crate::math_utils::sum_ints(&values) as i32;
+                if total != 0 {
+                    depth = depth.with_ad(total, values[0]);
+                    continue;
+                }
+            }
+            if invoke!(env, &*g, "hasDP", "()Z", &[])?.z()? {
+                depth.total =
+                    Depth::with_fallback(depth.total, invoke!(env, &*g, "getDP", "()I", &[])?.i()?);
+            }
+        }
+        Ok(depth.getDepth())
+    }
+
+    pub fn fixTooHighQD(env: &mut JNIEnv, qd: f64) -> HtsResult<f64> {
+        if let Some(value) = super::fixTooHighQD(qd) {
+            return Ok(value);
+        }
+        let random = crate::utils::getRandomGenerator(env)?;
+        Ok(super::fix_with_gaussian(
+            invoke!(env, random, "nextGaussian", "()D", &[])?.d()?,
+        ))
+    }
+
+    fn readRawQual(env: &mut JNIEnv, vc: &JObject, key: &JObject) -> HtsResult<f64> {
+        match invoke!(
+            env,
+            vc,
+            "getAttributeAsInt",
+            "(Ljava/lang/String;I)I",
+            &[key.into(), 0.into()]
+        ) {
+            Ok(v) => Ok(f64::from(v.i()?)),
+            Err(Error::JavaException) => {
+                let e = env.exception_occurred()?;
+                env.exception_clear()?;
+                if !env.is_instance_of(&e, "java/lang/NumberFormatException")? {
+                    env.throw(e)?;
+                    return Err(Error::JavaException.into());
+                }
+                let contig = text(env, vc, "getContig")?;
+                let start = invoke!(env, vc, "getStart", "()I", &[])?.i()?;
+                let msg = text(env, &e, "getMessage")?;
+                Err(Failure(3,format!("org.broadinstitute.hellbender.exceptions.GATKException: Error at: {contig}:{start} when parsing {RAW_QUAL_APPROX_KEY}: {msg}")))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn annotate<'j>(env: &mut JNIEnv<'j>, vc: &JObject) -> HtsResult<JObject<'j>> {
+        crate::utils::nonNull(vc)?;
+        env.with_local_frame_returning_local(16, |env| {
+            let key = if invoke!(env, vc, "hasLog10PError", "()Z", &[])?.z()? {
+                None
+            } else {
+                let key = crate::annotation_values::string_key(env, RAW_QUAL_APPROX_KEY)?;
+                if !invoke!(
+                    env,
+                    vc,
+                    "hasAttribute",
+                    "(Ljava/lang/String;)Z",
+                    &[(&key).into()]
+                )?
+                .z()?
+                {
+                    return Ok(crate::annotation_values::empty_map(env)?);
+                }
+                Some(key)
+            };
+            let gs = invoke!(
+                env,
+                vc,
+                "getGenotypes",
+                "()Lhtsjdk/variant/variantcontext/GenotypesContext;",
+                &[]
+            )?
+            .l()?;
+            if gs.is_null() || invoke!(env, &gs, "isEmpty", "()Z", &[])?.z()? {
+                return Ok(crate::annotation_values::empty_map(env)?);
+            }
+            let depth = getDepth(env, &gs)?;
+            if depth == 0 {
+                return Ok(crate::annotation_values::empty_map(env)?);
+            }
+            let qual = if let Some(key) = key {
+                readRawQual(env, vc, &key)?
+            } else {
+                super::phred_qual(invoke!(env, vc, "getLog10PError", "()D", &[])?.d()?)
+            };
+            let qd = fixTooHighQD(env, super::annotate(qual, depth))?;
+            crate::annotation_utils::formatInfoResult(env, super::getKeyNames(), qd, "%.2f")
+        })
+    }
+}

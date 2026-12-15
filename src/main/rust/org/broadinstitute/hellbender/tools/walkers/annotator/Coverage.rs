@@ -78,3 +78,11 @@ pub fn result<'j>(env: &mut JNIEnv<'j>, key: &JObject, formatted: &JObject) -> R
         .l()
     }
 }
+
+pub(crate) fn annotateWithoutLikelihoods<'j>(
+    env: &mut JNIEnv<'j>,
+    vc: &JObject,
+) -> crate::reference_types::HtsResult<JObject<'j>> {
+    crate::utils::nonNull(vc)?;
+    Ok(crate::annotation_values::empty_map(env)?)
+}

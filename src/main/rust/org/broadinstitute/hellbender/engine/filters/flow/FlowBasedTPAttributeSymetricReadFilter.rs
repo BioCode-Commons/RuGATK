@@ -18,7 +18,11 @@ impl FlowBasedTPAttributeSymetricReadFilter {
 
 impl FilterImpl for FlowBasedTPAttributeSymetricReadFilter {
     fn getValuesOfInterest(&self, read: &mut ReadData) -> HtsResult<Option<Vec<u8>>> {
-        read.getAttributeAsByteArray("tp")
+        use crate::java_stack_trace::{AtJavaSite, Site};
+        read.getAttributeAsByteArray("tp").at_pending(read.env, Site::new(
+            "org.broadinstitute.hellbender.engine.filters.flow.FlowBasedTPAttributeSymetricReadFilter",
+            "getValuesOfInterest", "FlowBasedTPAttributeSymetricReadFilter.java", 29,
+        ))
     }
 
     fn testHmer(

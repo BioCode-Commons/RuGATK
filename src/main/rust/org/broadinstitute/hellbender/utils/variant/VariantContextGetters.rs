@@ -237,10 +237,18 @@ fn map_to_double_failure(
 /// Preserve the JDK list implementations used by the original overload:
 /// an input list is shared, object arrays are backed views and split strings
 /// are copied into mutable ArrayLists.
-pub fn attributeToList<'j>(env: &mut JNIEnv<'j>, attribute: &JObject) -> jni::errors::Result<JObject<'j>> {
+pub fn attributeToList<'j>(
+    env: &mut JNIEnv<'j>,
+    attribute: &JObject,
+) -> jni::errors::Result<JObject<'j>> {
     if attribute.is_null() {
         return env
-            .call_static_method("java/util/Collections", "emptyList", "()Ljava/util/List;", &[])?
+            .call_static_method(
+                "java/util/Collections",
+                "emptyList",
+                "()Ljava/util/List;",
+                &[],
+            )?
             .l();
     }
     if env.is_instance_of(attribute, "java/util/List")? {
@@ -321,4 +329,58 @@ pub fn attributeToList<'j>(env: &mut JNIEnv<'j>, attribute: &JObject) -> jni::er
         &[attribute.into()],
     )?
     .l()
+}
+
+pub fn getAttributeAsLong(
+    env: &mut JNIEnv,
+    vc: &JObject,
+    attribute: &JObject,
+    defaultValue: i64,
+) -> HtsResult<i64> {
+    use crate::instance_method::invoke;
+    crate::utils::nonNull(vc)?;
+    crate::utils::nonNull(attribute)?;
+    env.with_local_frame(6, |env| {
+        let x = invoke!(
+            env,
+            vc,
+            "getAttribute",
+            "(Ljava/lang/String;)Ljava/lang/Object;",
+            &[attribute.into()]
+        )?
+        .l()?;
+        let missing = crate::annotation_values::string_key(env, ".")?;
+        if x.is_null()
+            || invoke!(
+                env,
+                &x,
+                "equals",
+                "(Ljava/lang/Object;)Z",
+                &[(&missing).into()]
+            )?
+            .z()?
+        {
+            return Ok(defaultValue);
+        }
+        if env.is_instance_of(&x, "java/lang/Number")? {
+            return Ok(invoke!(env, &x, "longValue", "()J", &[])?.j()?);
+        }
+        let string = env.find_class("java/lang/String")?;
+        let x = env
+            .call_method(
+                &string,
+                "cast",
+                "(Ljava/lang/Object;)Ljava/lang/Object;",
+                &[(&x).into()],
+            )?
+            .l()?;
+        Ok(env
+            .call_static_method(
+                "java/lang/Long",
+                "parseLong",
+                "(Ljava/lang/String;)J",
+                &[(&x).into()],
+            )?
+            .j()?)
+    })
 }

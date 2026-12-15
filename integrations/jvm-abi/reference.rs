@@ -63,6 +63,9 @@ pub fn write(dir: &Path) -> io::Result<()> {
     let bridge_name = "org/biocodecommons/rugatk/bridge/GATKPathMethods";
     let mut bridge = Class::new(bridge_name, "java/lang/Object", &[]);
     let read_path = "Lorg/broadinstitute/hellbender/engine/GATKPath;";
+    // Each scalar option gets a distinct, unshared carrier instance. The
+    // declared type lets Barclay construct GATKPath and populate its tags.
+    bridge.private_field("argument", read_path);
     let copy = format!("({read_path})V");
     let copy_target = format!("({read_path}{read_path})V");
     c.constructor(1, "(Ljava/lang/String;)V", "(Ljava/lang/String;)V", 1, None);

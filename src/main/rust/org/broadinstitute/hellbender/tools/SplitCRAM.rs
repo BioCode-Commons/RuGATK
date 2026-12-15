@@ -8,6 +8,7 @@ use std::ffi::OsString;
 
 pub const DEFAULT_SHARD_RECORDS: i64 = 10_000_000;
 const NUMERATOR_FORMAT: &str = "%[0-9]*d";
+const PATH_CLASS: &str = "org.broadinstitute.hellbender.engine.GATKPath";
 const CRAM_IO: &str = "htsjdk/samtools/cram/build/CramIO";
 const FIELDS: &[Argument] = &[
     Argument {
@@ -201,8 +202,10 @@ impl SplitCRAM {
         let raw: String = env
             .get_string(&jni::objects::JString::from(filename))?
             .into();
-        let stream =
-            crate::gatk_path::getOutputStream(env, &raw).at(env, site("nextOutputStream", 139))?;
+        let stream = crate::gatk_path::getOutputStream(env, &raw)
+            .map_err(|e| Site::new(PATH_CLASS, "getOutputStream", "GATKPath.java", 126)
+                .callback_error(env, e))
+            .at(env, site("nextOutputStream", 139))?;
         env.new_object(
             "java/io/BufferedOutputStream",
             "(Ljava/io/OutputStream;)V",
@@ -215,7 +218,10 @@ impl SplitCRAM {
             env.throw_new("java/lang/NullPointerException", r#"Cannot invoke "org.broadinstitute.hellbender.engine.GATKPath.getInputStream()" because "this.cramInput" is null"#)?;
             return Err(work(91).propagates(env, jni::errors::Error::JavaException));
         };
-        let input = crate::gatk_path::getInputStream(env, raw).at(env, work(91))?;
+        let input = crate::gatk_path::getInputStream(env, raw)
+            .map_err(|e| Site::new(PATH_CLASS, "getInputStream", "GATKPath.java", 98)
+                .callback_error(env, e))
+            .at(env, work(91))?;
         let buffered = env
             .new_object(
                 "java/io/BufferedInputStream",

@@ -1,0 +1,78 @@
+//! Default 0.1-wide histogram used for raw allele-specific rank sums.
+#![allow(non_snake_case)]
+use crate::{allele_specific_annotation_data::decimal, allele_subsetting_utils::MappingError};
+use jni::JNIEnv;
+use std::collections::BTreeMap;
+#[derive(Default, Clone)]
+pub struct Histogram(BTreeMap<i32, i32>);
+fn invalid(message: &str) -> MappingError {
+    MappingError::Java(format!(
+        "org.broadinstitute.hellbender.exceptions.GATKException: {message}"
+    ))
+}
+impl Histogram {
+    pub(crate) fn add(&mut self, env: &mut JNIEnv, d: f64, count: i32) -> Result<(), MappingError> {
+        if count < 1 {
+            return Err(invalid("Cannot add non-positive counts to Histogram."));
+        }
+        let scaled = (d + 0.01 * 0.1) / 0.1;
+        let floor = env
+            .call_static_method("java/lang/Math", "floor", "(D)D", &[scaled.into()])?
+            .d()?;
+        let key = env
+            .call_static_method("java/lang/Math", "round", "(D)J", &[floor.into()])?
+            .j()?;
+        let Ok(key) = i32::try_from(key) else {
+            let s = env
+                .call_static_method(
+                    "java/lang/Double",
+                    "toString",
+                    "(D)Ljava/lang/String;",
+                    &[d.into()],
+                )?
+                .l()?;
+            let s: String = env.get_string(&s.into())?.into();
+            return Err(invalid(&format!(
+                "Histogram values are suspiciously extreme.  Failed to add {s} to the Histogram."
+            )));
+        };
+        let bin = self.0.entry(key).or_default();
+        *bin = bin.wrapping_add(count);
+        Ok(())
+    }
+    /// GATK computes the midpoint in bin units before applying the bin size.
+    pub fn median(&self) -> Option<f64> {
+        let n = self.0.values().copied().fold(0_i32, i32::wrapping_add);
+        let middle = n.wrapping_add(1) / 2;
+        let mut total = 0_i32;
+        let mut first = None;
+        for (&key, &count) in &self.0 {
+            total = total.wrapping_add(count);
+            let key = f64::from(key);
+            if total > middle {
+                return Some(first.map_or(key, |v: f64| (v + key) / 2.0) * 0.1);
+            }
+            if total == middle {
+                if n % 2 != 0 {
+                    return Some(key * 0.1);
+                }
+                first = Some(key);
+            }
+        }
+        None
+    }
+    pub(crate) fn isEmpty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub(crate) fn toString(&self, env: &mut JNIEnv) -> jni::errors::Result<String> {
+        if self.isEmpty() {
+            return Ok("NaN".to_string());
+        }
+        let mut bins = Vec::with_capacity(self.0.len());
+        for (key, count) in &self.0 {
+            let value = decimal(env, "%.1f", f64::from(*key) * 0.1)?;
+            bins.push(format!("{value},{count}"));
+        }
+        Ok(bins.join(","))
+    }
+}

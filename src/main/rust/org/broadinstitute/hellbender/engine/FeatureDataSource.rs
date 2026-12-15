@@ -40,7 +40,16 @@ enum ReaderSite {
     GenomicsDB(i32),
 }
 
-fn featureSourceCallers(site: ReaderSite, driving: bool) -> Vec<crate::java_stack_trace::Site> {
+#[derive(Clone, Copy)]
+pub(crate) enum ReaderOrigin<'a> {
+    Driving,
+    Secondary,
+    // FeatureInput caches the discovered codec class, never a codec instance.
+    LocusDriving(&'a std::cell::OnceCell<GlobalRef>),
+    LocusQuery(Option<&'a GlobalRef>),
+}
+
+fn featureSourceCallers(site: ReaderSite, origin: ReaderOrigin) -> Vec<crate::java_stack_trace::Site> {
     use crate::java_stack_trace::Site;
     const SOURCE: &str = "org.broadinstitute.hellbender.engine.FeatureDataSource";
     let frame = |method, line| Site::new(SOURCE, method, "FeatureDataSource.java", line);
@@ -50,7 +59,21 @@ fn featureSourceCallers(site: ReaderSite, driving: bool) -> Vec<crate::java_stac
         ReaderSite::GenomicsDB(line) => vec![frame("getGenomicsDBFeatureReader", line), frame("getFeatureReader", 365)],
     };
     sites.extend([frame("<init>", 319), frame("<init>", 291)]);
-    if driving {
+    let locus = matches!(origin, ReaderOrigin::LocusDriving(_) | ReaderOrigin::LocusQuery(_));
+    const LOCUS: &str = "org.broadinstitute.hellbender.engine.VariantLocusWalker";
+    if locus {
+        let line = if matches!(origin, ReaderOrigin::LocusQuery(_)) {
+            sites.push(Site::new("org.broadinstitute.hellbender.engine.FeatureManager", "addToFeatureSources", "FeatureManager.java", 245));
+            80
+        } else {
+            // The constructor call follows getGenomicsDBOptions on line 76.
+            76
+        };
+        sites.extend([
+            Site::new(LOCUS, "initializeDrivingVariants", "VariantLocusWalker.java", line),
+            Site::new("org.broadinstitute.hellbender.engine.VariantWalkerBase", "initializeFeatures", "VariantWalkerBase.java", 76),
+        ]);
+    } else if matches!(origin, ReaderOrigin::Driving) {
         sites.extend([
             Site::new("org.broadinstitute.hellbender.engine.VariantWalker", "initializeDrivingVariants", "VariantWalker.java", 58),
             Site::new("org.broadinstitute.hellbender.engine.VariantWalkerBase", "initializeFeatures", "VariantWalkerBase.java", 76),
@@ -65,7 +88,11 @@ fn featureSourceCallers(site: ReaderSite, driving: bool) -> Vec<crate::java_stac
         ]);
     }
     sites.push(Site::new("org.broadinstitute.hellbender.engine.GATKTool", "onStartup", "GATKTool.java", 742));
-    sites.extend(crate::gatk_tool::variantWalkerCallers(true));
+    let mut callers = crate::gatk_tool::variantWalkerCallers(true);
+    if locus {
+        callers[0] = Site::new(LOCUS, "onStartup", "VariantLocusWalker.java", 63);
+    }
+    sites.extend(callers);
     sites
 }
 
@@ -73,15 +100,34 @@ pub(crate) fn openVariantFeatureReader<'a>(
     env: &mut JNIEnv<'a>,
     path: &JObject,
     raw: &str,
-    driving: bool,
+    absolute: &JObject,
+    origin: ReaderOrigin,
 ) -> HtsResult<JObject<'a>> {
-    let codec = crate::feature_manager::getVariantCodec(env, path).map_err(|error| {
-        if driving && error.0 == 3 {
-            error.at_runtime(&featureSourceCallers(ReaderSite::Codec(397), driving))
-        } else {
-            error
+    let codec = if let ReaderOrigin::LocusQuery(Some(cached)) = origin {
+        let class: &jni::objects::JClass = cached.as_obj().into();
+        let codec = env.new_object(class, "()V", &[])?;
+        let uri = env.call_method(absolute, "toUri", "()Ljava/net/URI;", &[])?.l()?;
+        let location = env.call_method(uri, "toString", "()Ljava/lang/String;", &[])?.l()?;
+        if !env.call_method(&codec, "canDecode", "(Ljava/lang/String;)Z", &[(&location).into()])?.z()? {
+            let name = text(env, cached.as_obj(), "getSimpleName")?;
+            let path = text(env, path, "toString")?;
+            return Err(Failure(3, format!("org.broadinstitute.hellbender.exceptions.GATKException: {name} cannot decode {path}")));
         }
-    })?;
+        codec
+    } else {
+        let codec = crate::feature_manager::getVariantCodec(env, path).map_err(|error| {
+            if matches!(origin, ReaderOrigin::Driving | ReaderOrigin::LocusDriving(_)) && error.0 == 3 {
+                error.at_runtime(&featureSourceCallers(ReaderSite::Codec(397), origin))
+            } else {
+                error
+            }
+        })?;
+        if let ReaderOrigin::LocusDriving(cache) = origin {
+            let class = env.get_object_class(&codec)?;
+            let _ = cache.set(env.new_global_ref(class)?);
+        }
+        codec
+    };
     let location = env.new_string(raw)?;
     Ok(env.call_static_method("htsjdk/tribble/AbstractFeatureReader","getFeatureReader",
         "(Ljava/lang/String;Lhtsjdk/tribble/FeatureCodec;Z)Lhtsjdk/tribble/AbstractFeatureReader;",
@@ -113,7 +159,7 @@ pub(crate) fn iterator_with_reference(
     } = getFeatureReader(
         env,
         feature,
-        true,
+        ReaderOrigin::Driving,
         walker.genomicsDBOptions(),
     )?;
     let result = (|| {
@@ -212,14 +258,14 @@ pub(crate) struct FeatureReaderInput<'j> {
 pub(crate) fn getFeatureReader<'j>(
     env: &mut JNIEnv<'j>,
     feature: FeatureInput,
-    driving: bool,
+    origin: ReaderOrigin,
     genomics: Option<GenomicsDBOptions>,
 ) -> HtsResult<FeatureReaderInput<'j>> {
     let input = feature.getFeaturePath();
     let source = if let (Some(options), Some(ws)) =
         (genomics, crate::io_utils::getGenomicsDBPath(input))
     {
-        let (reader, path) = getGenomicsDBFeatureReader(env, ws, feature, options, driving)?;
+        let (reader, path) = getGenomicsDBFeatureReader(env, ws, feature, options, origin)?;
         FeatureReaderInput {
             reader,
             path,
@@ -232,17 +278,17 @@ pub(crate) fn getFeatureReader<'j>(
         let absolute = env
             .call_method(&path, "toAbsolutePath", "()Ljava/nio/file/Path;", &[])?
             .l()?;
-        if !exists(env, &path)? {
+        if !matches!(origin, ReaderOrigin::LocusQuery(Some(_))) && !exists(env, &path)? {
             let uri = env
                 .call_method(&absolute, "toUri", "()Ljava/net/URI;", &[])?
                 .l()?;
             let error = Failure(2, format!("Couldn't read file {}. Error was: It doesn't exist.", text(env, &uri, "toString")?));
             use crate::java_stack_trace::Site;
             let mut sites = vec![Site::new("org.broadinstitute.hellbender.utils.io.IOUtils", "assertFileIsReadable", "IOUtils.java", 839)];
-            sites.extend(featureSourceCallers(ReaderSite::Codec(396), driving));
+            sites.extend(featureSourceCallers(ReaderSite::Codec(396), origin));
             return Err(error.with_java_trace("org.broadinstitute.hellbender.exceptions.UserException$CouldNotReadInputFile", &sites));
         }
-        let reader = openVariantFeatureReader(env, &path, input, driving)?;
+        let reader = openVariantFeatureReader(env, &path, input, &absolute, origin)?;
         let hasIndex = env.call_method(&reader, "isQueryable", "()Z", &[])?.z()?;
         FeatureReaderInput {
             reader,
@@ -278,7 +324,7 @@ pub(crate) fn getGenomicsDBFeatureReader<'j>(
     ws: &str,
     feature: FeatureInput,
     db_options: GenomicsDBOptions,
-    driving: bool,
+    origin: ReaderOrigin,
 ) -> HtsResult<(JObject<'j>, JObject<'j>)> {
     let rf = db_options.reference.ok_or_else(|| {
         Failure(
@@ -286,7 +332,7 @@ pub(crate) fn getGenomicsDBFeatureReader<'j>(
             "You must provide a reference if you want to load from GenomicsDB".into(),
         ).with_java_trace(
             "org.broadinstitute.hellbender.exceptions.UserException$MissingReference",
-            &featureSourceCallers(ReaderSite::MissingReference, driving),
+            &featureSourceCallers(ReaderSite::MissingReference, origin),
         )
     })?;
     let reference = crate::io_utils::getPath(env, rf)?;
@@ -318,7 +364,7 @@ pub(crate) fn getGenomicsDBFeatureReader<'j>(
             format!("GenomicsDB workspace {name} does not exist"),
         ).with_java_trace(
             "org.broadinstitute.hellbender.exceptions.UserException",
-            &featureSourceCallers(ReaderSite::GenomicsDB(445), driving),
+            &featureSourceCallers(ReaderSite::GenomicsDB(445), origin),
         ));
     }
     use crate::{genomicsdb_constants as names, io_utils};
@@ -326,7 +372,7 @@ pub(crate) fn getGenomicsDBFeatureReader<'j>(
     let vidmap = io_utils::appendPathToDir(env, &workspace, names::DEFAULT_VIDMAP_FILE_NAME)?;
     let header = io_utils::appendPathToDir(env, &workspace, names::DEFAULT_VCFHEADER_FILE_NAME)?;
     {
-        let mut frames = featureSourceCallers(ReaderSite::GenomicsDB(452), driving);
+        let mut frames = featureSourceCallers(ReaderSite::GenomicsDB(452), origin);
         frames.reverse();
         let _scope = crate::java_stack_trace::CallerScope::enter(&frames);
         io_utils::assertPathsAreReadable(env, &[&callset, &vidmap, &header])?;
@@ -470,7 +516,8 @@ pub(crate) fn readFeatureHeader<'j>(
 pub(crate) struct IndexedFeatureSource {
     pub(crate) reader: GlobalRef,
     path: String,
-    queryable: bool,
+    pub(crate) queryable: bool,
+    lookahead: i32,
     pub(crate) dict: Option<GlobalRef>,
     pub(crate) cache: crate::feature_cache::FeatureCache,
 }
@@ -487,12 +534,20 @@ impl IndexedFeatureSource {
         feature: FeatureInput,
         options: GenomicsDBOptions,
     ) -> HtsResult<Self> {
+        Self::openFrom(env, feature, options, ReaderOrigin::Secondary)
+    }
+    pub(crate) fn openFrom(
+        env: &mut JNIEnv,
+        feature: FeatureInput,
+        options: GenomicsDBOptions,
+        origin: ReaderOrigin,
+    ) -> HtsResult<Self> {
         let FeatureReaderInput {
             reader,
             path,
             hasIndex: has_index,
             supportsRandomAccess: queryable,
-        } = getFeatureReader(env, feature, false, Some(options))?;
+        } = getFeatureReader(env, feature, origin, Some(options))?;
         let result = (|| -> HtsResult<Self> {
             let header = env
                 .call_method(&reader, "getHeader", "()Ljava/lang/Object;", &[])?
@@ -507,6 +562,11 @@ impl IndexedFeatureSource {
                 reader: env.new_global_ref(&reader)?,
                 path: feature.getFeaturePath().to_owned(),
                 queryable,
+                lookahead: if matches!(origin, ReaderOrigin::LocusQuery(_)) {
+                    0
+                } else {
+                    crate::variant_walker_base::VariantWalkerBase::DEFAULT_DRIVING_VARIANTS_LOOKAHEAD_BASES
+                },
                 dict,
                 cache: Default::default(),
             })
@@ -534,7 +594,7 @@ impl IndexedFeatureSource {
         // VariantWalkerBase.initializeFeatures uses its own lookahead for side inputs.
         let end = loc
             .getEnd()
-            .checked_add(crate::variant_walker_base::VariantWalkerBase::DEFAULT_DRIVING_VARIANTS_LOOKAHEAD_BASES)
+            .checked_add(self.lookahead)
             .ok_or_else(|| Failure(3, "java.lang.ArithmeticException: integer overflow".into()))?;
         let interval = SimpleInterval::new(Some(loc.getContig()), loc.getStart(), end)
             .map_err(|e| Failure(3, e.to_string()))?;

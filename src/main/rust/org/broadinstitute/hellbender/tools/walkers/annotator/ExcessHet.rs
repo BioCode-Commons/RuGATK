@@ -381,3 +381,52 @@ pub fn calculateEHFromGenotypes<'j>(
         env.call_static_method(CLASS,"calculateEH","(Lorg/broadinstitute/hellbender/utils/GenotypeCounts;I)Lorg/apache/commons/lang3/tuple/Pair;",&[counts.into(),n.into()])?.l()
     })
 }
+
+/// GenotypeGVCFs operates directly on HTSJDK founder genotypes.
+pub mod germline {
+    use super::{JNIEnv, JObject};
+    use crate::{
+        genotype_utils::germline::{computeDiploidGenotypeCounts, sampleCount},
+        instance_method::invoke,
+        reference_types::HtsResult,
+    };
+
+    pub fn calculateEH(
+        env: &mut JNIEnv,
+        vc: &JObject,
+        genotypes: &JObject,
+    ) -> HtsResult<(i32, f64)> {
+        let t = computeDiploidGenotypeCounts(env, vc, genotypes, super::ROUND_GENOTYPE_COUNTS)?;
+        let n = sampleCount(env, genotypes, false)?;
+        let p = super::exactTest(
+            env,
+            t.getHets() as i32,
+            t.getRefs() as i32,
+            t.getHoms() as i32,
+        )?;
+        let score = if super::use_phred_limit(p) {
+            -10.0 * crate::natural_log_utils::unary(env, "log10", super::MIN_NEEDED_VALUE)?
+        } else {
+            super::phred_score(crate::natural_log_utils::unary(env, "log10", p)?)
+        };
+        Ok((n, score))
+    }
+
+    pub(crate) fn annotate<'j>(
+        env: &mut JNIEnv<'j>,
+        vc: &JObject,
+        genotypes: &JObject,
+    ) -> HtsResult<JObject<'j>> {
+        if genotypes.is_null()
+            || invoke!(env, genotypes, "isEmpty", "()Z", &[])?.z()?
+            || !invoke!(env, vc, "isVariant", "()Z", &[])?.z()?
+        {
+            return Ok(crate::annotation_values::empty_map(env)?);
+        }
+        let (n, score) = calculateEH(env, vc, genotypes)?;
+        if !super::has_samples(n) {
+            return Ok(crate::annotation_values::empty_map(env)?);
+        }
+        crate::annotation_utils::formatDiploidResult(env, super::annotation_key(), score)
+    }
+}

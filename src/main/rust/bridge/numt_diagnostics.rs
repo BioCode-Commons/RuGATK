@@ -124,7 +124,7 @@ fn variant_stream(
     maps: bool,
 ) -> HtsResult<()> {
     let (capture, consumer) = capture_function(env, "java/util/function/Consumer")?;
-    visit_variant_stream(env, record, &consumer, maps)?;
+    visit_variant_stream(env, record, &consumer, maps, false)?;
     append_stream_frames(env, thrown, &capture)
 }
 
@@ -133,6 +133,7 @@ pub(crate) fn visit_variant_stream(
     record: &JObject,
     consumer: &JObject,
     maps: bool,
+    ordered: bool,
 ) -> HtsResult<()> {
     let singleton = env
         .call_static_method(
@@ -166,6 +167,13 @@ pub(crate) fn visit_variant_stream(
             &[(&split).into(), false.into()],
         )?
         .l()?;
+    // VariantLocusWalker iterates the shard and locus streams directly.
+    if ordered && !maps {
+        env.call_method(
+            stream, "forEachOrdered", "(Ljava/util/function/Consumer;)V", &[consumer.into()],
+        )?;
+        return Ok(());
+    }
     let identity = env
         .call_static_method(
             "java/util/function/Function",
@@ -214,7 +222,7 @@ pub(crate) fn visit_variant_stream(
     };
     env.call_method(
         after,
-        "forEach",
+        if ordered { "forEachOrdered" } else { "forEach" },
         "(Ljava/util/function/Consumer;)V",
         &[consumer.into()],
     )?;

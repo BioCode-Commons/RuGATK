@@ -26,12 +26,12 @@ pub(crate) fn isPalindrome(values: &[u8], ofs: usize, length: usize) -> HtsResul
 }
 
 pub(crate) fn test(read: &mut ReadData, filter: &impl FilterImpl) -> HtsResult<bool> {
-    let Some(values) = filter.getValuesOfInterest(read)? else {
-        return Ok(false);
-    };
     use crate::java_stack_trace::{AtJavaSite,Site};
     let site = |line| Site::new("org.broadinstitute.hellbender.engine.filters.flow.FlowBasedHmerBasedReadFilterHelper",
         "test","FlowBasedHmerBasedReadFilterHelper.java",line);
+    let Some(values) = filter.getValuesOfInterest(read).at_pending(read.env, site(41))? else {
+        return Ok(false);
+    };
     let startHardClipped = read.endIsHardClipped(true).at_pending(read.env,site(46))?;
     let endHardClipped = read.endIsHardClipped(false).at_pending(read.env,site(47))?;
     let bases = read.getBasesNoCopy()?;

@@ -58,7 +58,15 @@ impl PedigreeAnnotation {
         if self.pedigreeFile.is_some() && !self.hasAddedPedigreeFounders {
             self.initializeSampleDBAndSetFounders(env, load)?;
         }
-        if self.founderIds.is_empty() {
+        Self::selectFounderGenotypes(env, vc, &self.founderIds)
+    }
+
+    pub(crate) fn selectFounderGenotypes<'j>(
+        env: &mut JNIEnv<'j>,
+        vc: &JObject,
+        idsToUse: &[String],
+    ) -> HtsResult<JObject<'j>> {
+        if idsToUse.is_empty() {
             return Ok(env
                 .call_method(
                     vc,
@@ -70,7 +78,7 @@ impl PedigreeAnnotation {
         }
         env.with_local_frame_returning_local(8, |env| {
             let ids = env.new_object("java/util/ArrayList", "()V", &[])?;
-            for id in &self.founderIds {
+            for id in idsToUse {
                 let value = env.new_string(id)?;
                 env.call_method(&ids, "add", "(Ljava/lang/Object;)Z", &[(&value).into()])?;
                 env.delete_local_ref(value)?;

@@ -13,15 +13,37 @@ pub(crate) const READ_COMMAND: &str = concat!(
     include_str!("cloud-release.sha256")
 );
 
+pub(crate) const GENOTYPE_GVCFS_COMMAND: &str = concat!(
+    include_str!("picard-release.sha256"),
+    include_str!("feature-release.sha256"),
+    include_str!("genomicsdb-release.sha256"),
+    include_str!("genotype-gvcfs-usage.sha256")
+);
+
+pub(crate) const GENOMICS_DB_IMPORT_COMMAND: &str = concat!(
+    include_str!("reference-release.sha256"),
+    include_str!("read-release.sha256"),
+    include_str!("header-release.sha256"),
+    include_str!("feature-release.sha256"),
+    include_str!("cloud-release.sha256"),
+    include_str!("genomicsdb-release.sha256"),
+    include_str!("genomicsdb-usage.sha256")
+);
+
 pub(crate) fn verified_classpath(dir: &Path, manifest: &str) -> Result<String, String> {
     let dir = dir
         .canonicalize()
         .map_err(|e| format!("Java dependency directory: {e}"))?;
-    // Both command paths verify the complete cloud archive on every launch.
-    // Match the read CLI lock exactly so other workers retain their own policy.
+    // Hash every archive on every launch, including the original GenomicsDB
+    // libraries. A missing accelerator or a digest mismatch takes the same
+    // checksum-command path as the other read and variant workers.
     let variant_cloud = manifest.contains("  rugatk-variant-usage.jar\n")
         && manifest.contains("  rugatk-cloud-dependencies.jar\n");
-    if !(variant_cloud || manifest == READ_COMMAND) || !verified_by_hashlib(&dir, manifest) {
+    let use_hashlib = variant_cloud
+        || manifest == READ_COMMAND
+        || manifest == GENOTYPE_GVCFS_COMMAND
+        || manifest == GENOMICS_DB_IMPORT_COMMAND;
+    if !use_hashlib || !verified_by_hashlib(&dir, manifest) {
         verify_with_checksum_command(&dir, manifest)?;
     }
     let paths = manifest.lines().map(|line| {

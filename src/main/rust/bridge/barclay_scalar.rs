@@ -117,6 +117,10 @@ fn register(env: &mut JNIEnv, parser: &JObject, arg: &Argument) -> HtsResult<()>
         )?
         .l()?;
     let (holder, class_name) = match arg.kind {
+        "GATKPath" => {
+            crate::gatk_path::install(env)?;
+            ("org/biocodecommons/rugatk/bridge/GATKPathMethods", "argument")
+        }
         "Long" => ("org/apache/commons/lang3/mutable/MutableLong", "value"),
         "Integer" => ("org/apache/commons/lang3/mutable/MutableInt", "value"),
         "Boolean" => (
@@ -171,68 +175,6 @@ fn string_array<'j>(
     Ok(array)
 }
 
-// Native GATKPath consumes tags. Barclay's original parser table retains each raw path.
-// After validating native path tags, the carrier field receives the path string.
-fn bind_path_tags(
-    env: &mut JNIEnv,
-    tags: &JObject,
-    options: &JObject,
-    fields: &[Argument],
-) -> HtsResult<()> {
-    for field in fields.iter().filter(|f| f.kind == "GATKPath") {
-        let name = env.new_string(field.name)?;
-        let values = env
-            .call_method(
-                options,
-                "valuesOf",
-                "(Ljava/lang/String;)Ljava/util/List;",
-                &[(&name).into()],
-            )?
-            .l()?;
-        for key in program::strings(env, &values)? {
-            let key = env.new_string(key)?;
-            let pair = env
-                .call_method(
-                    tags,
-                    "getTaggedOptionForSurrogate",
-                    "(Ljava/lang/String;)Lorg/apache/commons/lang3/tuple/Pair;",
-                    &[(&key).into()],
-                )?
-                .l()?;
-            if pair.is_null() {
-                continue;
-            }
-            let tag = env
-                .call_method(&pair, "getLeft", "()Ljava/lang/Object;", &[])?
-                .l()?;
-            let raw = env
-                .call_method(&pair, "getRight", "()Ljava/lang/Object;", &[])?
-                .l()?;
-            env.call_static_method("org/broadinstitute/barclay/argparser/TaggedArgumentParser$ParsedArgument","of",
-                "(Ljava/lang/String;Ljava/lang/String;)Lorg/broadinstitute/barclay/argparser/TaggedArgumentParser$ParsedArgument;",
-                &[(&name).into(),(&tag).into()])?;
-            let pair = env
-                .call_static_method(
-                    "org/apache/commons/lang3/tuple/Pair",
-                    "of",
-                    "(Ljava/lang/Object;Ljava/lang/Object;)Lorg/apache/commons/lang3/tuple/Pair;",
-                    &[(&JObject::null()).into(), (&raw).into()],
-                )?
-                .l()?;
-            let map = env
-                .get_field(tags, "tagSurrogates", "Ljava/util/Map;")?
-                .l()?;
-            env.call_method(
-                map,
-                "put",
-                "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
-                &[(&key).into(), (&pair).into()],
-            )?;
-        }
-    }
-    Ok(())
-}
-
 enum Step<'a> {
     Expanded(Vec<String>),
     Finished(ParsedArguments<'a>),
@@ -244,6 +186,7 @@ fn step<'a>(
     tags: &JObject,
     fields: &'a [Argument],
     args: &[String],
+    paths: &mut program::ScalarPaths,
 ) -> HtsResult<Step<'a>> {
     let array = string_array(env, args)?;
     let jopt = env
@@ -313,7 +256,6 @@ fn step<'a>(
             return Ok(Step::Expanded(more));
         }
     }
-    bind_path_tags(env, tags, &options, fields)?;
     let stderr = env
         .get_static_field("java/lang/System", "err", "Ljava/io/PrintStream;")?
         .l()?;
@@ -332,6 +274,12 @@ fn step<'a>(
                 "(Ljava/lang/String;)Lorg/broadinstitute/barclay/argparser/NamedArgumentDefinition;",&[(&name).into()])?.l()?;
             if !env.call_method(&arg,"getHasBeenSet","()Z",&[])?.z()? { return Ok(None); }
             let value=env.call_method(arg,"getArgumentValue","()Ljava/lang/Object;",&[])?.l()?;
+            if field.kind == "GATKPath" && !value.is_null() {
+                // The argument is bound inside a local frame. Keep the actual
+                // parsed object alive only for this invocation.
+                paths.insert(field.name, env.new_global_ref(&value)?);
+                return Ok(Some(vec![text(env, &value, "getRawInputString")?]));
+            }
             Ok(Some(if value.is_null(){Vec::new()}else{vec![text(env,&value,"toString")?]}))
         })?;
         if let Some(values) = applied {
@@ -345,6 +293,7 @@ pub(crate) fn parse<'a>(
     env: &mut JNIEnv,
     fields: &'a [Argument],
     mut args: Vec<String>,
+    paths: &mut program::ScalarPaths,
 ) -> HtsResult<ParsedArguments<'a>> {
     let special = env.new_object(
         "org/broadinstitute/barclay/argparser/SpecialArgumentsCollection",
@@ -369,7 +318,7 @@ pub(crate) fn parse<'a>(
         .l()?;
     let mut depth = 0;
     loop {
-        match env.with_local_frame(48, |env| step(env, &parser, &tags, fields, &args)) {
+        match env.with_local_frame(48, |env| step(env, &parser, &tags, fields, &args, paths)) {
             Ok(Step::Finished(values)) => return Ok(values),
             Ok(Step::Expanded(mut more)) => {
                 more.extend(args);

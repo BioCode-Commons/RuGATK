@@ -33,9 +33,13 @@ if __name__ == "__main__":
     parser.add_argument("destination", type=Path)
     parser.add_argument("--additional-tools", action="store_true")
     parser.add_argument("--genomicsdb-import", action="store_true")
+    parser.add_argument("--genotype-gvcfs", action="store_true")
     args = parser.parse_args()
     release = args.release.resolve()
-    if args.genomicsdb_import:
+    if args.genotype_gvcfs:
+        build_locked_archive(release, args.destination, "genotype-gvcfs-usage.sha256",
+                             lambda original, archive: write_usage(release, archive, ("GenotypeGVCFs",)))
+    elif args.genomicsdb_import:
         build_locked_archive(release, args.destination, "genomicsdb-usage.sha256",
                              lambda original, archive: write_usage(release, archive, ("GenomicsDBImport",)))
     elif args.additional_tools:

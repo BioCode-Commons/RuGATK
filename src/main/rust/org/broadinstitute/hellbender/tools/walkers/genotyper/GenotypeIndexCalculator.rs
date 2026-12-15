@@ -2,6 +2,8 @@
 #![allow(non_snake_case)] // GATK symbols are kept for source-to-source comparison.
 use crate::genotype_math::{approximate_binomial_diagnostic, binomial, java_int};
 
+use crate::index_range::IndexRange;
+
 pub use alleleCountsToIndex as allele_counts_to_index;
 pub use allelesToIndex as alleles_to_index;
 pub use genotypeCount as genotype_count;
@@ -59,10 +61,12 @@ fn calculate_index_with(
         if allele == 0 {
             ploidy -= copies;
         } else {
-            for _ in 0..copies {
-                index = index.wrapping_add(first_index(ploidy, allele)? as i32);
+            let term = IndexRange::new(0, copies)?.sumInt(Some(&mut |_| {
+                let value = first_index(ploidy, allele)? as i32;
                 ploidy -= 1;
-            }
+                Ok(value)
+            }))?;
+            index = index.wrapping_add(term);
         }
     }
     Ok(index)
@@ -241,13 +245,11 @@ pub(crate) mod in_process {
         commons_binomial::coefficient(env, n, k).map_err(|e| e.to_string())
     }
 
-    pub(crate) fn newToOldGenotypeMap(
+    pub(crate) fn genotypeCount(
         env: &mut JNIEnv,
         ploidy: i32,
-        map: &[i32],
-    ) -> Result<Vec<i32>, String> {
-        let alleles =
-            i32::try_from(map.len()).map_err(|_| "allele map exceeds the Java int range")?;
+        alleles: i32,
+    ) -> Result<i32, String> {
         let count = indexOfFirstGenotypeWithAllele(env, ploidy, alleles)?;
         if count == -1 || count >= i64::from(i32::MAX) {
             let (n, k) = super::binomial_args(ploidy, alleles);
@@ -255,7 +257,29 @@ pub(crate) mod in_process {
                 .map_err(|e| e.to_string())?;
             return Err(format!("java.lang.IllegalArgumentException: {diagnostic}"));
         }
-        super::map_with(ploidy, map, count as i32, &mut |p, a| {
+        Ok(count as i32)
+    }
+
+    /// Counts are in ascending allele order and include zero-count entries.
+    pub(crate) fn alleleCountsToIndex(
+        env: &mut JNIEnv,
+        ploidy: i32,
+        counts: impl DoubleEndedIterator<Item = (i32, i32)>,
+    ) -> Result<i32, String> {
+        super::calculate_index_with(ploidy, counts.rev(), &mut |p, a| {
+            indexOfFirstGenotypeWithAllele(env, p, a)
+        })
+    }
+
+    pub(crate) fn newToOldGenotypeMap(
+        env: &mut JNIEnv,
+        ploidy: i32,
+        map: &[i32],
+    ) -> Result<Vec<i32>, String> {
+        let alleles =
+            i32::try_from(map.len()).map_err(|_| "allele map exceeds the Java int range")?;
+        let count = genotypeCount(env, ploidy, alleles)?;
+        super::map_with(ploidy, map, count, &mut |p, a| {
             indexOfFirstGenotypeWithAllele(env, p, a)
         })
     }

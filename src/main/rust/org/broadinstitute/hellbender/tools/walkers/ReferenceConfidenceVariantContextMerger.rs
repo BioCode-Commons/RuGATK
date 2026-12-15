@@ -1,4 +1,4 @@
-//! Germline genotype merging, depth and PL reindexing from the germline branch of GATK 4.7.0.0's reference-confidence merger.
+//! Genotype merging, depth and allele reindexing from GATK 4.7.0.0's reference-confidence merger.
 #![allow(non_snake_case)]
 use crate::genotype_index_calculator::newToOldGenotypeMap;
 
@@ -35,7 +35,10 @@ pub fn generateAnnotationValueVector<'j>(
 ) -> jni::errors::Result<jni::objects::JObject<'j>> {
     use crate::allele_subsetting_utils::{remapALengthList, remapRLengthList};
     use jni::objects::JObject;
-    let name = jni::objects::JString::from(env.call_method(count, "name", "()Ljava/lang/String;", &[])?.l()?);
+    let name = jni::objects::JString::from(
+        env.call_method(count, "name", "()Ljava/lang/String;", &[])?
+            .l()?,
+    );
     let kind: String = env.get_string(&name)?.into();
     match kind.as_str() {
         "A" => remapALengthList(env, original, indices, &JObject::null()),
@@ -45,15 +48,19 @@ pub fn generateAnnotationValueVector<'j>(
 }
 
 #[cfg(feature = "htsjdk-jni")]
-pub use germline::{calculateVCDepth, getBestDepthValue, GermlineMerger};
+pub use germline::{
+    calculateVCDepth, collectTargetAlleles, determineReferenceAlleleGivenReferenceBase,
+    getBestDepthValue, nonSymbolicAlleles, remapAlleles, replaceWithNoCallsAndDels, GermlineMerger,
+    MergeOptions, ReferenceConfidenceVariantContextMerger, VCWithNewAlleles,
+};
 #[cfg(feature = "htsjdk-jni")]
 mod germline {
     use crate::{
         allele_subsetting_utils::{generateAD, int_values, AlleleConstants, MappingError},
         gatk_variant_context_utils::germline::{makeGenotypeCall, AlleleList},
-        genotype_gvcfs_engine::{builder, excludeFromAnnotations, make, set_alleles},
+        genotype_gvcfs_engine::{builder, exclude_bound, make, set_alleles, GenotypeView},
         genotype_index_calculator::in_process::newToOldGenotypeMap,
-        genotype_utils::shouldBeCalled,
+        genotype_utils::should_call_bound,
         instance_method::invoke,
     };
     use jni::{
@@ -61,6 +68,482 @@ mod germline {
         objects::{JIntArray, JObject},
         JNIEnv,
     };
+
+    // Java callers can supply an arbitrary Locatable, including one with
+    // observable virtual accessors. A Rust traversal already owns an immutable
+    // interval and the unboxed base. Do not rebuild a Java interval for it.
+    #[derive(Clone, Copy)]
+    enum MergeLocus<'a, 'l, 'b> {
+        Locatable(&'a JObject<'l>, &'a JObject<'b>),
+        Interval(&'a crate::simple_interval::SimpleInterval, i8),
+    }
+    impl MergeLocus<'_, '_, '_> {
+        fn getStart(self, env: &mut JNIEnv) -> JniResult<i32> {
+            match self {
+                Self::Locatable(loc, _) => invoke!(env, loc, "getStart", "()I", &[])?.i(),
+                Self::Interval(loc, _) => Ok(loc.getStart()),
+            }
+        }
+        fn getContig<'j>(self, env: &mut JNIEnv<'j>) -> JniResult<JObject<'j>> {
+            match self {
+                Self::Locatable(loc, _) => {
+                    invoke!(env, loc, "getContig", "()Ljava/lang/String;", &[])?.l()
+                }
+                Self::Interval(loc, _) => Ok(env.new_string(loc.getContig())?.into()),
+            }
+        }
+        fn reference<'j>(self, env: &mut JNIEnv<'j>, vcs: &JObject) -> JniResult<JObject<'j>> {
+            let (loc, base) = match self {
+                Self::Locatable(loc, base) => {
+                    return determineReferenceAlleleGivenReferenceBase(env, vcs, loc, base)
+                }
+                Self::Interval(loc, base) => (loc, base),
+            };
+            let selected = crate::gatk_variant_context_utils::germline::determineReferenceAllele(
+                env,
+                vcs,
+                |env, vc| Ok(loc.getStart() == invoke!(env, vc, "getStart", "()I", &[])?.i()?),
+            )?;
+            if !selected.is_null() {
+                return Ok(selected);
+            }
+            createReferenceAllele(env, base)
+        }
+    }
+
+    /// A boxed reference base is only used if every event is spanning.
+    pub fn determineReferenceAlleleGivenReferenceBase<'j>(
+        env: &mut JNIEnv<'j>,
+        vcs: &JObject,
+        loc: &JObject,
+        refBase: &JObject,
+    ) -> JniResult<JObject<'j>> {
+        let selected = crate::gatk_variant_context_utils::germline::determineReferenceAllele(
+            env,
+            vcs,
+            |env, vc| crate::gatk_variant_context_utils::germline::contextMatchesLoc(env, vc, loc),
+        )?;
+        if !selected.is_null() || refBase.is_null() {
+            return Ok(selected);
+        }
+        let base = invoke!(env, refBase, "byteValue", "()B", &[])?.b()?;
+        createReferenceAllele(env, base)
+    }
+    fn createReferenceAllele<'j>(env: &mut JNIEnv<'j>, base: i8) -> JniResult<JObject<'j>> {
+        env.call_static_method(
+            ALLELE,
+            "create",
+            "(BZ)Lhtsjdk/variant/variantcontext/Allele;",
+            &[base.into(), true.into()],
+        )?
+        .l()
+    }
+
+    const ALLELE: &str = "htsjdk/variant/variantcontext/Allele";
+    fn add(env: &mut JNIEnv, list: &JObject, value: &JObject) -> JniResult<()> {
+        invoke!(env, list, "add", "(Ljava/lang/Object;)Z", &[value.into()])?;
+        Ok(())
+    }
+    // HTSJDK alternate sublists and the merged ArrayList have different
+    // receiver and iterator classes. Keep their method bindings separate.
+    // Calls still check the live receiver class, including its class loader.
+    use crate::instance_method::InstanceMethod;
+    struct AlleleTraversal {
+        iterator: InstanceMethod,
+        has_next: InstanceMethod,
+        next: InstanceMethod,
+    }
+    static ALTERNATES: AlleleTraversal = AlleleTraversal::new();
+    static MERGED: AlleleTraversal = AlleleTraversal::new();
+    impl AlleleTraversal {
+        const fn new() -> Self {
+            Self {
+                iterator: InstanceMethod::new("iterator", "()Ljava/util/Iterator;"),
+                has_next: InstanceMethod::new("hasNext", "()Z"),
+                next: InstanceMethod::new("next", "()Ljava/lang/Object;"),
+            }
+        }
+        fn for_each<'j>(
+            &self,
+            env: &mut JNIEnv<'j>,
+            list: &JObject,
+            mut visit: impl FnMut(&mut JNIEnv<'j>, &JObject<'j>) -> JniResult<()>,
+        ) -> JniResult<()> {
+            let it = self.iterator.call(env, list, &[])?.l()?;
+            let it = env.auto_local(it);
+            while self.has_next.call(env, &*it, &[])?.z()? {
+                let item = self.next.call(env, &*it, &[])?.l()?;
+                let item = env.auto_local(item);
+                visit(env, &item)?;
+            }
+            Ok(())
+        }
+    }
+    fn start_list<'j>(
+        env: &mut JNIEnv<'j>,
+        vc: &JObject,
+        first: &JObject,
+    ) -> JniResult<JObject<'j>> {
+        let count = invoke!(env, vc, "getNAlleles", "()I", &[])?.i()?;
+        let out = env.new_object("java/util/ArrayList", "(I)V", &[count.into()])?;
+        add(env, &out, first)?;
+        Ok(out)
+    }
+
+    /// Keep the original NON_REF object. Spanning deletions are represented
+    /// by the canonical HTSJDK SPAN_DEL only in the germline branch.
+    pub fn replaceWithNoCallsAndDels<'j>(
+        env: &mut JNIEnv<'j>,
+        vc: &JObject,
+        doSomaticMerge: bool,
+    ) -> JniResult<JObject<'j>> {
+        if vc.is_null() {
+            env.throw_new(
+                "java/lang/IllegalArgumentException",
+                "Null object is not allowed here.",
+            )?;
+            return Err(jni::errors::Error::JavaException);
+        }
+        let no_call = env
+            .get_static_field(ALLELE, "NO_CALL", "Lhtsjdk/variant/variantcontext/Allele;")?
+            .l()?;
+        let no_call = env.auto_local(no_call);
+        let result = start_list(env, vc, &no_call)?;
+        let alt = invoke!(env, vc, "getAlternateAlleles", "()Ljava/util/List;", &[])?.l()?;
+        let alt = env.auto_local(alt);
+        let constants = AlleleConstants::new(env)?;
+        ALTERNATES.for_each(env, &alt, |env, a| {
+            if invoke!(
+                env,
+                a,
+                "equals",
+                "(Ljava/lang/Object;)Z",
+                &[constants.non_ref().into()]
+            )?
+            .z()?
+            {
+                return add(env, &result, a);
+            }
+            if !doSomaticMerge {
+                let len = invoke!(env, a, "length", "()I", &[])?.i()?;
+                let reference = invoke!(
+                    env,
+                    vc,
+                    "getReference",
+                    "()Lhtsjdk/variant/variantcontext/Allele;",
+                    &[]
+                )?
+                .l()?;
+                let reference = env.auto_local(reference);
+                if len < invoke!(env, &*reference, "length", "()I", &[])?.i()? {
+                    return add(env, &result, constants.span_del());
+                }
+            }
+            add(env, &result, &no_call)
+        })?;
+        Ok(result)
+    }
+
+    /// Extend a called allele with the selected reference's suffix.
+    /// Keep both byte arrays in the original JVM.
+    fn extendAllele<'j>(
+        env: &mut JNIEnv<'j>,
+        a: &JObject,
+        extra: i32,
+        bases: &jni::objects::JByteArray,
+    ) -> JniResult<JObject<'j>> {
+        if extra <= 0 {
+            return env.new_local_ref(a);
+        }
+        let old = jni::objects::JByteArray::from(invoke!(env, a, "getBases", "()[B", &[])?.l()?);
+        let old = env.auto_local(old);
+        let len = env.get_array_length(&*old)?;
+        let new = env
+            .call_static_method(
+                "java/util/Arrays",
+                "copyOf",
+                "([BI)[B",
+                &[(&*old).into(), len.wrapping_add(extra).into()],
+            )?
+            .l()?;
+        let new = env.auto_local(new);
+        let start = env.get_array_length(bases)? - extra;
+        env.call_static_method(
+            "java/lang/System",
+            "arraycopy",
+            "(Ljava/lang/Object;ILjava/lang/Object;II)V",
+            &[
+                bases.into(),
+                start.into(),
+                (&*new).into(),
+                len.into(),
+                extra.into(),
+            ],
+        )?;
+        env.call_static_method(
+            ALLELE,
+            "create",
+            "([BZ)Lhtsjdk/variant/variantcontext/Allele;",
+            &[(&*new).into(), false.into()],
+        )?
+        .l()
+    }
+
+    pub fn remapAlleles<'j>(
+        env: &mut JNIEnv<'j>,
+        vc: &JObject,
+        refAllele: &JObject,
+    ) -> JniResult<JObject<'j>> {
+        use jni::objects::JByteArray;
+        let vc_ref = invoke!(
+            env,
+            vc,
+            "getReference",
+            "()Lhtsjdk/variant/variantcontext/Allele;",
+            &[]
+        )?
+        .l()?;
+        let vc_ref = env.auto_local(vc_ref);
+        let bases = JByteArray::from(invoke!(env, refAllele, "getBases", "()[B", &[])?.l()?);
+        let bases = env.auto_local(bases);
+        let len = env.get_array_length(&*bases)?;
+        let old = JByteArray::from(invoke!(env, &*vc_ref, "getBases", "()[B", &[])?.l()?);
+        let old = env.auto_local(old);
+        let extra = len - env.get_array_length(&*old)?;
+        if extra < 0 {
+            env.throw_new(
+                "java/lang/IllegalStateException",
+                "the wrong reference was selected",
+            )?;
+            return Err(jni::errors::Error::JavaException);
+        }
+        let out = start_list(env, vc, refAllele)?;
+        let alt = invoke!(env, vc, "getAlternateAlleles", "()Ljava/util/List;", &[])?.l()?;
+        let alt = env.auto_local(alt);
+        let constants = AlleleConstants::new(env)?;
+        ALTERNATES.for_each(env, &alt, |env, a| {
+            if invoke!(env, a, "isSymbolic", "()Z", &[])?.z()?
+                || env.is_same_object(a, constants.span_del())?
+                || !invoke!(env, a, "isCalled", "()Z", &[])?.z()?
+                || extra == 0
+            {
+                return add(env, &out, a);
+            }
+            let extended = extendAllele(env, a, extra, &bases)?;
+            let extended = env.auto_local(extended);
+            add(env, &out, &extended)
+        })?;
+        Ok(out)
+    }
+
+    pub fn nonSymbolicAlleles<'j>(
+        env: &mut JNIEnv<'j>,
+        alleles: &JObject,
+    ) -> JniResult<JObject<'j>> {
+        let out = env.new_object("java/util/ArrayList", "()V", &[])?;
+        MERGED.for_each(env, alleles, |env, a| {
+            if !invoke!(env, a, "isSymbolic", "()Z", &[])?.z()? {
+                add(env, &out, a)?;
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    /// One original variant and its remapped alleles in merge order.
+    pub struct VCWithNewAlleles<'j> {
+        pub vc: JObject<'j>,
+        pub newAlleles: JObject<'j>,
+        pub isSpanningEvent: bool,
+    }
+
+    // For one private, decoded GenomicsDB record the selected REF can be
+    // the very same object. In [REF, <NON_REF>] the extension length is
+    // then zero and the only alternate is symbolic. Remapping is an
+    // identity and all consumers of this private list are read-only.
+    fn reference_block_alleles<'j>(
+        env: &mut JNIEnv<'j>,
+        vc: &JObject,
+        reference: &JObject,
+    ) -> JniResult<Option<JObject<'j>>> {
+        if invoke!(env, vc, "getNAlleles", "()I", &[])?.i()? != 2 {
+            return Ok(None);
+        }
+        let original = invoke!(env, vc, "getAlleles", "()Ljava/util/List;", &[])?.l()?;
+        let first = invoke!(env, &original, "get", "(I)Ljava/lang/Object;", &[0.into()])?.l()?;
+        if !env.is_same_object(&first, reference)? {
+            return Ok(None);
+        }
+        let constants = AlleleConstants::new(env)?;
+        if invoke!(env, &original, "indexOf", "(Ljava/lang/Object;)I", &[constants.non_ref().into()])?.i()? != 1 {
+            return Ok(None);
+        }
+        Ok(Some(original))
+    }
+    fn insert(env: &mut JNIEnv, set: &JObject, a: &JObject) -> JniResult<()> {
+        invoke!(env, set, "add", "(Ljava/lang/Object;)Z", &[a.into()])?;
+        Ok(())
+    }
+    use jni::objects::{GlobalRef, JString};
+    use std::sync::OnceLock;
+    /// Owned by one merger. Release it before closing its VM. The canonical
+    /// SPAN_DEL is an identity token for the defining HTSJDK class loader.
+    #[derive(Default)]
+    struct SpanningDeletionAlleles(OnceLock<(usize, GlobalRef, GlobalRef)>);
+    impl SpanningDeletionAlleles {
+        fn deprecated<'j>(&self, env: &mut JNIEnv<'j>, span: &JObject) -> JniResult<JObject<'j>> {
+            let vm = env.get_java_vm()?.get_java_vm_pointer() as usize;
+            if let Some((owner, canonical, old)) = self.0.get() {
+                if *owner == vm && env.is_same_object(canonical.as_obj(), span)? {
+                    return env.new_local_ref(old.as_obj());
+                }
+            }
+            let symbol =
+                crate::gatk_vcf_constants::SPANNING_DELETION_SYMBOLIC_ALLELE_NAME_DEPRECATED;
+            let text = env.new_string(format!("<{symbol}>"))?;
+            let text = env.auto_local(text);
+            let value = env
+                .call_static_method(
+                    ALLELE,
+                    "create",
+                    "(Ljava/lang/String;Z)Lhtsjdk/variant/variantcontext/Allele;",
+                    &[(&*text).into(), false.into()],
+                )?
+                .l()?;
+            if self.0.get().is_none() {
+                let _ = self
+                    .0
+                    .set((vm, env.new_global_ref(span)?, env.new_global_ref(&value)?));
+            }
+            Ok(value)
+        }
+    }
+    impl VCWithNewAlleles<'_> {
+        fn filterAllelesForFinalSet(
+            &self,
+            env: &mut JNIEnv,
+            constants: &AlleleConstants,
+            set: &JObject,
+        ) -> JniResult<()> {
+            MERGED.for_each(env, &self.newAlleles, |env, a| {
+                if !invoke!(
+                    env,
+                    a,
+                    "equals",
+                    "(Ljava/lang/Object;)Z",
+                    &[constants.non_ref().into()]
+                )?
+                .z()?
+                    && !invoke!(env, a, "isReference", "()Z", &[])?.z()?
+                    && !(invoke!(env, a, "isSymbolic", "()Z", &[])?.z()?
+                        && invoke!(env, &self.vc, "isSymbolic", "()Z", &[])?.z()?)
+                    && invoke!(env, a, "isCalled", "()Z", &[])?.z()?
+                {
+                    insert(env, set, a)?;
+                }
+                Ok(())
+            })
+        }
+        fn isSpanningDeletion<'j>(
+            &self,
+            env: &mut JNIEnv<'j>,
+            constants: &AlleleConstants,
+            symbols: &SpanningDeletionAlleles,
+            deprecated: &mut Option<jni::objects::AutoLocal<'j, JObject<'j>>>,
+        ) -> JniResult<bool> {
+            if self.isSpanningEvent && invoke!(env, &self.vc, "isMixed", "()Z", &[])?.z()? {
+                return Ok(true);
+            }
+            let original = invoke!(env, &self.vc, "getAlleles", "()Ljava/util/List;", &[])?.l()?;
+            let original = env.auto_local(original);
+            if invoke!(
+                env,
+                &*original,
+                "contains",
+                "(Ljava/lang/Object;)Z",
+                &[constants.span_del().into()]
+            )?
+            .z()?
+            {
+                return Ok(true);
+            }
+            let old = match deprecated {
+                Some(v) => v,
+                None => {
+                    let value = symbols.deprecated(env, constants.span_del())?;
+                    deprecated.insert(env.auto_local(value))
+                }
+            };
+            invoke!(
+                env,
+                &*original,
+                "contains",
+                "(Ljava/lang/Object;)Z",
+                &[(&**old).into()]
+            )?
+            .z()
+        }
+        fn isNonSpanningEvent(&self, env: &mut JNIEnv) -> JniResult<bool> {
+            Ok(!self.isSpanningEvent && invoke!(env, &self.vc, "isMixed", "()Z", &[])?.z()?)
+        }
+    }
+    /// LinkedHashSet retains the first object for equal alleles and the order
+    /// of insertion. Spanning tests use the original VC, not its replacement list.
+    pub fn collectTargetAlleles<'j>(
+        env: &mut JNIEnv<'j>,
+        pairs: &[VCWithNewAlleles],
+        reference: &JObject,
+        removeNonRefSymbolicAllele: bool,
+    ) -> JniResult<JObject<'j>> {
+        collect_targets(
+            env,
+            pairs,
+            reference,
+            removeNonRefSymbolicAllele,
+            &SpanningDeletionAlleles::default(),
+        )
+    }
+    fn collect_targets<'j>(
+        env: &mut JNIEnv<'j>,
+        pairs: &[VCWithNewAlleles],
+        reference: &JObject,
+        removeNonRefSymbolicAllele: bool,
+        symbols: &SpanningDeletionAlleles,
+    ) -> JniResult<JObject<'j>> {
+        let set = env.new_object("java/util/LinkedHashSet", "(I)V", &[10.into()])?;
+        let set = env.auto_local(set);
+        insert(env, &set, reference)?;
+        let constants = AlleleConstants::new(env)?;
+        for pair in pairs {
+            pair.filterAllelesForFinalSet(env, &constants, &set)?
+        }
+        let mut deprecated = None;
+        let mut spanning = false;
+        for pair in pairs {
+            if pair.isSpanningDeletion(env, &constants, symbols, &mut deprecated)? {
+                spanning = true;
+                break;
+            }
+        }
+        let mut nonspanning = false;
+        for pair in pairs {
+            if pair.isNonSpanningEvent(env)? {
+                nonspanning = true;
+                break;
+            }
+        }
+        if spanning && (nonspanning || !removeNonRefSymbolicAllele) {
+            insert(env, &set, constants.span_del())?;
+        }
+        if !removeNonRefSymbolicAllele {
+            insert(env, &set, constants.non_ref())?;
+        }
+        env.new_object(
+            "java/util/ArrayList",
+            "(Ljava/util/Collection;)V",
+            &[(&*set).into()],
+        )
+    }
 
     /// The non-somatic branch used by GenotypeGVCFs and CombineGVCFs.
     pub struct GermlineMerger {
@@ -216,20 +699,18 @@ mod germline {
     fn subset(
         env: &mut JNIEnv,
         vc: &JObject,
-        sample: (&JObject, bool),
+        sample: &GenotypeView,
         gb: &JObject,
         lists: (&JObject, &JObject),
         ploidy: i32,
         constants: &AlleleConstants,
     ) -> Result<(), MappingError> {
-        let (g, fast) = sample;
+        let g = sample.object();
         // FastGenotype's hasPL/hasAD are null checks on these same array
         // getters. Keep their local references for this sample only; read
         // the element values at the original point in the merge.
-        let arrays = if fast {
-            let pl = JIntArray::from(invoke!(env, g, "getPL", "()[I", &[])?.l()?);
-            let ad = JIntArray::from(invoke!(env, g, "getAD", "()[I", &[])?.l()?);
-            Some((pl, ad))
+        let arrays = if sample.fast() {
+            Some(sample.arrays(env)?)
         } else {
             None
         };
@@ -289,7 +770,7 @@ mod germline {
                 )?;
             }
         }
-        if excludeFromAnnotations(env, g)? {
+        if exclude_bound(env, sample)? {
             set_alleles(env, gb, g, None)?;
         }
         Ok(())
@@ -303,6 +784,7 @@ mod germline {
         integer: jni::objects::AutoLocal<'j, jni::objects::JClass<'j>>,
         string: jni::objects::AutoLocal<'j, jni::objects::JClass<'j>>,
         parse: jni::objects::JStaticMethodID,
+        extended: jni::objects::JMethodID,
     }
     impl<'j> DepthReader<'j> {
         fn new(env: &mut JNIEnv<'j>) -> JniResult<Self> {
@@ -311,12 +793,16 @@ mod germline {
             let integer = env.find_class("java/lang/Integer")?;
             let string = env.find_class("java/lang/String")?;
             let parse = env.get_static_method_id(&integer, "parseInt", "(Ljava/lang/String;)I")?;
+            let extended = env.get_method_id(
+                &fast, "getExtendedAttribute", "(Ljava/lang/String;)Ljava/lang/Object;",
+            )?;
             Ok(Self {
                 key: env.auto_local(key),
                 fast: env.auto_local(fast),
                 integer: env.auto_local(integer),
                 string: env.auto_local(string),
                 parse,
+                extended,
             })
         }
 
@@ -329,15 +815,18 @@ mod germline {
             // already tests presence. Check for an absent key only on
             // null, so that present-null is distinct from missing. Preserve
             // the original virtual call sequence for other implementations.
-            let attr = if env.is_instance_of(gt, &*self.fast)? {
-                let value = invoke!(
-                    env,
-                    gt,
-                    "getExtendedAttribute",
-                    "(Ljava/lang/String;)Ljava/lang/Object;",
-                    &[min.into()]
-                )?
-                .l()?;
+            let attr = if !gt.is_null() && env.is_instance_of(gt, &*self.fast)? {
+                // SAFETY: this reader anchors the exact FastGenotype class
+                // checked above. Its (String)Object method receives MIN_DP.
+                let value = unsafe {
+                    env.call_method_unchecked(
+                        gt,
+                        self.extended,
+                        jni::signature::ReturnType::Object,
+                        &[jni::objects::JValue::Object(min).as_jni()],
+                    )?
+                    .l()?
+                };
                 if value.is_null()
                     && !invoke!(
                         env,
@@ -445,6 +934,26 @@ mod germline {
         Ok(depth)
     }
 
+    enum ReferenceBlock {
+        Keep,
+        CheckRemapped,
+        Confirmed,
+    }
+
+    // Only used for private, diploid FastGenotypes with a sole REF target.
+    // No temporary builder or [PL[0]] escapes. Preserve the original isHomRef
+    // type cache and later depth read, even when no genotype will be emitted.
+    fn discardable_reference(env: &mut JNIEnv, sample: &GenotypeView) -> JniResult<bool> {
+        let (pl, ad) = sample.arrays(env)?;
+        let pl = env.auto_local(pl);
+        let ad = env.auto_local(ad);
+        Ok(ad.is_null()
+            && !pl.is_null()
+            && env.get_array_length(&*pl)? == 3
+            && sample.quality(env)? > 0
+            && sample.is_hom_ref(env)?)
+    }
+
     impl GermlineMerger {
         pub fn mergeRefConfidenceGenotypes<'j>(
             &self,
@@ -469,7 +978,7 @@ mod germline {
                 remapped,
                 targets,
                 &result,
-                (samplesAreUniquified, useRemappedAllelesForGenotyping),
+                (samplesAreUniquified, useRemappedAllelesForGenotyping, ReferenceBlock::Keep, None),
             )?;
             Ok(result)
         }
@@ -488,7 +997,7 @@ mod germline {
             output: &JObject,
             flags: (bool, bool),
         ) -> Result<i32, MappingError> {
-            self.append_genotypes(env, vc, remapped, targets, output, flags)?;
+            self.append_genotypes(env, vc, remapped, targets, output, (flags.0, flags.1, ReferenceBlock::Keep, None))?;
             Ok(calculateVCDepth(env, vc)?)
         }
 
@@ -499,9 +1008,9 @@ mod germline {
             remapped: &JObject,
             targets: &JObject,
             result: &JObject,
-            flags: (bool, bool),
+            flags: (bool, bool, ReferenceBlock, Option<SomaticHeader<'_>>),
         ) -> Result<(), MappingError> {
-            let (samplesAreUniquified, useRemappedAllelesForGenotyping) = flags;
+            let (samplesAreUniquified, useRemappedAllelesForGenotyping, discard_ref, somatic_header) = flags;
             // getMaxPloidy populates the HTSJDK context's lazy cache.
             invoke!(env, vc, "getMaxPloidy", "(I)I", &[2.into()])?;
             let gs = invoke!(
@@ -513,27 +1022,74 @@ mod germline {
             )?
             .l()?;
             let it = invoke!(env, &gs, "iterator", "()Ljava/util/Iterator;", &[])?.l()?;
-            // Resolve constructors once for this live class and merge. Each
-            // sample still owns a fresh builder, genotype and output arrays.
-            let constants = AlleleConstants::new(env)?;
+            // reference_block_alleles already checked the full list in
+            // the common case. Retain the original lookup for remapped
+            // records and resolve constants before any ordinary subsetting.
+            let mut constants = None;
+            let reference_block = match discard_ref {
+                ReferenceBlock::Confirmed => true,
+                other => {
+                    let alleles = AlleleConstants::new(env)?;
+                    let confirmed = matches!(other, ReferenceBlock::CheckRemapped)
+                        && invoke!(env, remapped, "size", "()I", &[])?.i()? == 2
+                        && invoke!(
+                            env, remapped, "indexOf", "(Ljava/lang/Object;)I",
+                            &[alleles.non_ref().into()]
+                        )?.i()? == 1;
+                    constants = Some(alleles);
+                    confirmed
+                }
+            };
+            // The private single-REF path usually consumes the entire block.
+            // Bind iterator methods once and release the two array references
+            // per sample without opening a nested builder frame for each one.
+            // Stop at the first exceptional shape so the ordinary loop handles
+            // it in place, without revisiting any preceding genotypes.
+            let mut pending = None;
+            if reference_block {
+                let done = crate::annotation_values::for_each_genotype_iterator(env, &it, |env, g| {
+                    let sample = GenotypeView::new(env, g)?;
+                    if sample.fast() && sample.ploidy(env)? == 2 && discardable_reference(env, &sample)? {
+                        return Ok(true);
+                    }
+                    pending = Some(env.new_local_ref(g)?);
+                    Ok(false)
+                })?;
+                if done {
+                    return Ok(());
+                }
+            }
+            let constants = match constants {
+                Some(constants) => constants,
+                None => AlleleConstants::new(env)?,
+            };
             let linked = AlleleList::new(env)?;
-            let fast_class = env.find_class("htsjdk/variant/variantcontext/FastGenotype")?;
             let builder_class = env.find_class("htsjdk/variant/variantcontext/GenotypeBuilder")?;
             let copy = env.get_method_id(
                 &builder_class,
                 "<init>",
                 "(Lhtsjdk/variant/variantcontext/Genotype;)V",
             )?;
-            while invoke!(env, &it, "hasNext", "()Z", &[])?.z()? {
+            while pending.is_some() || invoke!(env, &it, "hasNext", "()Z", &[])?.z()? {
                 env.with_local_frame(128, |env| -> Result<(), MappingError> {
-                    let g = invoke!(env, &it, "next", "()Ljava/lang/Object;", &[])?.l()?;
-                    let fast = env.is_instance_of(&g, &fast_class)?;
+                    let first = pending.take();
+                    let g = match &first {
+                        Some(g) => env.new_local_ref(g)?,
+                        None => invoke!(env, &it, "next", "()Ljava/lang/Object;", &[])?.l()?,
+                    };
+                    let sample = GenotypeView::new(env, &g)?;
+                    let fast = sample.fast();
                     let name = if samplesAreUniquified || !fast {
                         Some(sample_name(env, vc, &g, samplesAreUniquified)?)
                     } else {
                         None
                     };
-                    let ploidy = invoke!(env, &g, "getPloidy", "()I", &[])?.i()?;
+                    let ploidy = sample.ploidy(env)?;
+                    if reference_block && first.is_none() && fast && ploidy == 2
+                        && discardable_reference(env, &sample)?
+                    {
+                        return Ok(());
+                    }
                     // SAFETY: copy is the Genotype copy constructor on the
                     // anchored builder class. The context contains Genotypes.
                     let gb = unsafe {
@@ -543,15 +1099,11 @@ mod germline {
                             &[jni::objects::JValue::Object(&g).as_jni()],
                         )?
                     };
-                    subset(
-                        env,
-                        vc,
-                        (&g, fast),
-                        &gb,
-                        (remapped, targets),
-                        ploidy,
-                        &constants,
-                    )?;
+                    if let Some(header) = somatic_header {
+                        mergeSomaticGenotype(env, header, vc, &g, &gb, (remapped, targets), &constants)?;
+                    } else {
+                        subset(env, vc, &sample, &gb, (remapped, targets), ploidy, &constants)?;
+                    }
                     // The constructor already copied an unmodified FastGenotype name.
                     if let Some(name) = name {
                         invoke!(
@@ -566,8 +1118,8 @@ mod germline {
                         // With unchanged alleles the temporary copy would provide
                         // exactly these same values. Neither assignment mode uses
                         // the transient PL-to-GL vector produced by FastGenotype.
-                        let best_match = self.callGTAlleles && shouldBeCalled(env, &g)?;
-                        makeGenotypeCall(env, ploidy, &gb, best_match, targets, &g, &linked)?;
+                        let best_match = self.callGTAlleles && should_call_bound(env, &sample)?;
+                        makeGenotypeCall(env, ploidy, &gb, best_match, targets, &sample, &linked)?;
                     } else {
                         let alleles = original_alleles(
                             env,
@@ -576,7 +1128,7 @@ mod germline {
                             remapped,
                             useRemappedAllelesForGenotyping,
                         )?;
-                        let best_match = self.callGTAlleles && shouldBeCalled(env, &g)?;
+                        let best_match = self.callGTAlleles && should_call_bound(env, &sample)?;
                         // Preserve argument evaluation, including any HTSJDK PL
                         // decoding failure, even though neither assignment uses GLs.
                         if invoke!(env, &g, "hasLikelihoods", "()Z", &[])?.z()? {
@@ -599,6 +1151,7 @@ mod germline {
                             &[(&alleles).into()]
                         )?;
                         let original = make(env, &original)?;
+                        let original = GenotypeView::new(env, &original)?;
                         makeGenotypeCall(
                             env, ploidy, &gb, best_match, targets, &original, &linked,
                         )?;
@@ -615,6 +1168,713 @@ mod germline {
                 })?;
             }
             Ok(())
+        }
+    }
+
+    // The merger belongs to one traversal. Bind only invariant Java constants
+    // here. Headers, genotype values and remapped lists are read afresh.
+    #[derive(Clone, Copy)]
+    struct SomaticHeader<'a> {
+        header: &'a JObject<'a>,
+        fields: &'a OnceLock<SomaticFields>,
+    }
+
+    struct SomaticFields {
+        retained: [GlobalRef; 4],
+        af: GlobalRef,
+        moved: [GlobalRef; 6],
+        count_a: GlobalRef,
+        string: GlobalRef,
+    }
+
+    impl SomaticFields {
+        fn new(env: &mut JNIEnv) -> JniResult<Self> {
+            let field = |id: &str| env.new_global_ref(env.new_string(id)?);
+            let retained = [
+                field(keys::ORIGINAL_CONTIG_MISMATCH_KEY)?,
+                field(keys::HAPLOTYPE_CALLER_PHASING_GT_KEY)?,
+                field(keys::HAPLOTYPE_CALLER_PHASING_ID_KEY)?,
+                field("PS")?,
+            ];
+            let af = field(keys::ALLELE_FRACTION_KEY)?;
+            let moved = [
+                field(keys::TUMOR_LOG_10_ODDS_KEY)?,
+                field(keys::SOMATIC_QUALITY_KEY)?,
+                field(keys::MEDIAN_MAPPING_QUALITY_KEY)?,
+                field(keys::MEDIAN_BASE_QUALITY_KEY)?,
+                field(keys::MEDIAN_READ_POSITON_KEY)?,
+                field(keys::MEDIAN_FRAGMENT_LENGTH_KEY)?,
+            ];
+            let count = env.get_static_field(
+                "htsjdk/variant/vcf/VCFHeaderLineCount", "A", "Lhtsjdk/variant/vcf/VCFHeaderLineCount;",
+            )?.l()?;
+            let string = env.find_class("java/lang/String")?;
+            Ok(Self {
+                retained, af, moved,
+                count_a: env.new_global_ref(count)?,
+                string: env.new_global_ref(string)?,
+            })
+        }
+    }
+
+    fn setPerSampleSomaticAttributes(
+        env: &mut JNIEnv,
+        header: &JObject,
+        vc: &JObject,
+        indices: &[i32],
+        g: &JObject,
+        gb: &JObject,
+        field: (&SomaticFields, &JObject),
+    ) -> Result<(), MappingError> {
+        let (fields, key) = field;
+        let format = invoke!(env, g, "hasExtendedAttribute", "(Ljava/lang/String;)Z", &[key.into()])?.z()?;
+        if !format && !invoke!(env, vc, "hasAttribute", "(Ljava/lang/String;)Z", &[key.into()])?.z()? {
+            return Ok(());
+        }
+        env.with_local_frame(24,|env|->Result<(),MappingError>{
+        let line=if format{
+           invoke!(env,header,"getFormatHeaderLine","(Ljava/lang/String;)Lhtsjdk/variant/vcf/VCFFormatHeaderLine;",&[key.into()])?.l()?
+        }else{
+           invoke!(env,header,"getInfoHeaderLine","(Ljava/lang/String;)Lhtsjdk/variant/vcf/VCFInfoHeaderLine;",&[key.into()])?.l()?
+        };
+        if line.is_null(){
+          let (kind,method)=if format{("VCFFormatHeaderLine","getFormatHeaderLine")}else{("VCFInfoHeaderLine","getInfoHeaderLine")};
+          return Err(MappingError::Java(format!("java.lang.NullPointerException: Cannot invoke \"htsjdk.variant.vcf.{kind}.getCountType()\" because the return value of \"htsjdk.variant.vcf.VCFHeader.{method}(String)\" is null")));
+        }
+        let count=invoke!(env,&line,"getCountType","()Lhtsjdk/variant/vcf/VCFHeaderLineCount;",&[])?.l()?;
+        let value=if format{
+           invoke!(env,g,"getAnyAttribute","(Ljava/lang/String;)Ljava/lang/Object;",&[key.into()])?.l()?
+        }else{
+           invoke!(env,vc,"getAttribute","(Ljava/lang/String;)Ljava/lang/Object;",&[key.into()])?.l()?
+        };
+        // For Number=A with only REF, remapALengthList allocates a fresh
+        // ArrayList and iterates zero times. Splitting a final String on ','
+        // cannot affect that result. Keep the original conversions for arrays
+        // and other objects, including their cast and validation failures.
+        let string: &jni::objects::JClass = fields.string.as_obj().into();
+        let selected = if indices.len() == 1 && env.is_same_object(&count, fields.count_a.as_obj())?
+            && !value.is_null() && env.is_instance_of(&value, string)? {
+            env.new_object("java/util/ArrayList", "()V", &[])?
+        } else {
+            let original = crate::variant_context_getters::attributeToList(env, &value)?;
+            super::generateAnnotationValueVector(env, &count, &original, indices)?
+        };
+        if !selected.is_null(){
+           invoke!(env,gb,"attribute","(Ljava/lang/String;Ljava/lang/Object;)Lhtsjdk/variant/variantcontext/GenotypeBuilder;",&[key.into(),(&selected).into()])?;
+        }
+        Ok(())
+      })
+    }
+
+    /// Somatic branch of mergeRefConfidenceGenotypes. The original GVCF may
+    /// store a per-sample value in FORMAT or, before combining, in INFO.
+    fn mergeSomaticGenotype(
+        env: &mut JNIEnv,
+        somatic: SomaticHeader<'_>,
+        vc: &JObject,
+        g: &JObject,
+        gb: &JObject,
+        lists: (&JObject, &JObject),
+        constants: &AlleleConstants,
+    ) -> Result<(), MappingError> {
+        use crate::{
+            allele_subsetting_utils::{generateAF, subsetAD},
+            variant_context_getters::getAttributeAsDoubleArray,
+        };
+        let (remapped, targets) = lists;
+        invoke!(
+            env,
+            gb,
+            "noAttributes",
+            "()Lhtsjdk/variant/variantcontext/GenotypeBuilder;",
+            &[]
+        )?;
+        let dp = if invoke!(env, g, "hasDP", "()Z", &[])?.z()? {
+            let n = invoke!(env, g, "getDP", "()I", &[])?.i()?;
+            invoke!(
+                env,
+                gb,
+                "DP",
+                "(I)Lhtsjdk/variant/variantcontext/GenotypeBuilder;",
+                &[n.into()]
+            )?;
+            Some(n)
+        } else {
+            None
+        };
+        if somatic.fields.get().is_none() {
+            let _ = somatic.fields.set(SomaticFields::new(env)?);
+        }
+        let fields = somatic.fields.get().expect("somatic fields initialized");
+        for id in &fields.retained {
+            let key = id.as_obj();
+            if invoke!(
+                env,
+                g,
+                "hasExtendedAttribute",
+                "(Ljava/lang/String;)Z",
+                &[key.into()]
+            )?
+            .z()?
+            {
+                let val = invoke!(
+                    env,
+                    g,
+                    "getExtendedAttribute",
+                    "(Ljava/lang/String;)Ljava/lang/Object;",
+                    &[key.into()]
+                )?
+                .l()?;
+                invoke!(env,gb,"attribute","(Ljava/lang/String;Ljava/lang/Object;)Lhtsjdk/variant/variantcontext/GenotypeBuilder;",&[key.into(),(&val).into()])?;
+            }
+        }
+        let pos = invoke!(env, vc, "getStart", "()I", &[])?.i()?;
+        let indices = constants.indices(env, remapped, targets, pos, g, false)?;
+        if invoke!(env, g, "hasAD", "()Z", &[])?.z()? {
+            subsetAD(env, g, gb, &indices).map_err(MappingError::BadInput)?;
+        } else if let Some(dp) = dp {
+            let arr = env.new_int_array(indices.len() as i32)?;
+            env.set_int_array_region(&arr, 0, &[dp])?;
+            invoke!(
+                env,
+                gb,
+                "AD",
+                "([I)Lhtsjdk/variant/variantcontext/GenotypeBuilder;",
+                &[(&arr).into()]
+            )?;
+        }
+        let key = fields.af.as_obj();
+        let af = if invoke!(
+            env,
+            g,
+            "hasExtendedAttribute",
+            "(Ljava/lang/String;)Z",
+            &[key.into()]
+        )?
+        .z()?
+        {
+            let raw = getAttributeAsDoubleArray(env, g, keys::ALLELE_FRACTION_KEY, 0.0)
+                .map_err(MappingError::BadInput)?;
+            let values =
+                generateAF(raw.as_deref().unwrap_or(&[0.0]), &indices).map_err(MappingError::Java)?;
+            let arr = env.new_double_array(values.len() as i32)?;
+            env.set_double_array_region(&arr, 0, &values)?;
+            Some(arr)
+        } else if (invoke!(env, g, "isHomRef", "()Z", &[])?.z()?
+            || invoke!(env, g, "isNoCall", "()Z", &[])?.z()?)
+            && {
+                let alts = invoke!(env, vc, "getAlternateAlleles", "()Ljava/util/List;", &[])?.l()?;
+                invoke!(env, alts, "size", "()I", &[])?.i()? == 1
+            }
+        {
+            Some(env.new_double_array(indices.len() as i32 - 1)?)
+        } else {
+            None
+        };
+        if let Some(value) = af {
+            invoke!(
+                env,
+                gb,
+                "attribute",
+                "(Ljava/lang/String;Ljava/lang/Object;)Lhtsjdk/variant/variantcontext/GenotypeBuilder;",
+                &[key.into(), (&value).into()]
+            )?;
+        }
+        for field in &fields.moved {
+            setPerSampleSomaticAttributes(env, somatic.header, vc, &indices, g, gb, (fields, field.as_obj()))?;
+        }
+        if invoke!(env, vc, "filtersWereApplied", "()Z", &[])?.z()? {
+            let samples = invoke!(env, vc, "getSampleNames", "()Ljava/util/Set;", &[])?.l()?;
+            if invoke!(env, samples, "size", "()I", &[])?.i()? == 1
+                && !invoke!(env, g, "isHomRef", "()Z", &[])?.z()?
+            {
+                let filters = invoke!(env, vc, "getFilters", "()Ljava/util/Set;", &[])?.l()?;
+                if !invoke!(env, &filters, "isEmpty", "()Z", &[])?.z()? {
+                    let list = env.new_object(
+                        "java/util/ArrayList",
+                        "(Ljava/util/Collection;)V",
+                        &[(&filters).into()],
+                    )?;
+                    invoke!(
+                        env,
+                        gb,
+                        "filters",
+                        "(Ljava/util/List;)Lhtsjdk/variant/variantcontext/GenotypeBuilder;",
+                        &[(&list).into()]
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    use crate::gatk_vcf_constants as keys;
+    use jni::errors::Error;
+    const OWNER: &str =
+        "org.broadinstitute.hellbender.tools.walkers.ReferenceConfidenceVariantContextMerger";
+    #[derive(Clone, Copy)]
+    pub struct MergeOptions<'a, 'j> {
+        pub header: &'a JObject<'j>,
+        pub requestedReducibleKeys: &'a JObject<'j>,
+        pub removeNonRefSymbolicAllele: bool,
+        pub samplesAreUniquified: bool,
+        pub useRemappedAllelesForGenotyping: bool,
+    }
+    /// One germline traversal, including the Java merger's per-instance one-shot warnings.
+    pub struct ReferenceConfidenceVariantContextMerger {
+        germline: GermlineMerger,
+        pub(crate) somaticInput: Option<(crate::genotype_gvcfs_engine::SomaticThresholds, i32)>,
+        symbols: SpanningDeletionAlleles,
+        somatic_fields: OnceLock<SomaticFields>,
+        invalid: OnceLock<()>,
+        missing_header: OnceLock<()>,
+        as_warning: OnceLock<()>,
+    }
+
+    use crate::variant_annotator_engine::{combineAnnotations, Bucket};
+    fn warn(env: &mut JNIEnv, once: &OnceLock<()>, message: &str) -> Result<(), MappingError> {
+        if once.set(()).is_ok() {
+            crate::logging_utils::log(env, OWNER, "warn", message)
+                .map_err(|e| MappingError::Java(e.1))?;
+        }
+        Ok(())
+    }
+    fn text(env: &mut JNIEnv, s: &JObject) -> JniResult<String> {
+        Ok(env.get_string(<&JString>::from(s))?.into())
+    }
+    fn put(env: &mut JNIEnv, map: &JObject, key: &str, value: &JObject) -> JniResult<()> {
+        let k = env.new_string(key)?;
+        let old = invoke!(
+            env,
+            map,
+            "put",
+            "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+            &[(&k).into(), value.into()]
+        )?
+        .l()?;
+        env.delete_local_ref(k)?;
+        env.delete_local_ref(old)
+    }
+    fn removeStaleAttributesAfterMerge(
+        env: &mut JNIEnv,
+        attributes: &JObject,
+        buckets: &[Bucket],
+    ) -> JniResult<()> {
+        for key in [
+            "AC",
+            "AF",
+            "AN",
+            keys::MLE_ALLELE_COUNT_KEY,
+            keys::MLE_ALLELE_FREQUENCY_KEY,
+            "END",
+            keys::EVENT_COUNT_IN_HAPLOTYPE_KEY,
+            keys::EVENT_COUNT_IN_REGION_KEY,
+        ] {
+            // Only input keys and the synthesized DP can be present. Keep the
+            // full removal pass for raw annotations that may emit other keys.
+            if !buckets.iter().any(|b| b.raw || b.key == key) {
+                continue;
+            }
+            let k = env.new_string(key)?;
+            let old = invoke!(
+                env,
+                attributes,
+                "remove",
+                "(Ljava/lang/Object;)Ljava/lang/Object;",
+                &[(&k).into()]
+            )?
+            .l()?;
+            env.delete_local_ref(k)?;
+            env.delete_local_ref(old)?;
+        }
+        Ok(())
+    }
+    fn mergeAttributes<'j>(
+        env: &mut JNIEnv<'j>,
+        depth: i32,
+        targets: &JObject,
+        requested: &JObject,
+        buckets: &[Bucket],
+    ) -> Result<JObject<'j>, MappingError> {
+        // This map never escapes before builder.attributes(). It contains
+        // only String keys, and no reduction iterates it. Populate the final
+        // sorted map in place, preserving the order of all reductions.
+        let attrs = env.new_object("java/util/TreeMap", "()V", &[])?;
+        combineAnnotations(env, targets, requested, buckets, &attrs)?;
+        for b in buckets.iter().filter(|b| !b.raw) {
+            let size = invoke!(env, &b.values, "size", "()I", &[])?.i()?;
+            if size > 0 {
+                env.with_local_frame(8, |env| -> JniResult<()> {
+                    // The buckets are private and consumed here. Sort the boxed
+                    // values in JDK natural order and take the upper median.
+                    if size > 1 {
+                        env.call_static_method(
+                            "java/util/Collections",
+                            "sort",
+                            "(Ljava/util/List;)V",
+                            &[(&b.values).into()],
+                        )?;
+                    }
+                    let value = invoke!(
+                        env,
+                        &b.values,
+                        "get",
+                        "(I)Ljava/lang/Object;",
+                        &[(size / 2).into()]
+                    )?
+                    .l()?;
+                    put(env, &attrs, &b.key, &value)
+                })?;
+            }
+        }
+        if depth > 0 {
+            let dp = env.new_string(depth.to_string())?;
+            put(env, &attrs, "DP", &dp)?;
+        }
+        removeStaleAttributesAfterMerge(env, &attrs, buckets)?;
+        Ok(attrs)
+    }
+    impl ReferenceConfidenceVariantContextMerger {
+        pub fn new(callGTAlleles: bool) -> Self {
+            Self {
+                germline: GermlineMerger { callGTAlleles },
+                somaticInput: None,
+                symbols: Default::default(),
+                somatic_fields: OnceLock::new(),
+                invalid: OnceLock::new(),
+                missing_header: OnceLock::new(),
+                as_warning: OnceLock::new(),
+            }
+        }
+        fn parseNumericInfoAttributeValue(
+            &self,
+            env: &mut JNIEnv,
+            header: &JObject,
+            key: &JObject,
+            string: &JObject,
+            bucket: &Bucket,
+        ) -> Result<bool, MappingError> {
+            let info = invoke!(
+                env,
+                header,
+                "getInfoHeaderLine",
+                "(Ljava/lang/String;)Lhtsjdk/variant/vcf/VCFInfoHeaderLine;",
+                &[key.into()]
+            )?
+            .l()?;
+            let float = if info.is_null() {
+                warn(env,&self.missing_header,&format!("At least one attribute was found ({}) for which there is no corresponding header line",bucket.key))?;
+                text(env, string)?.contains('.')
+            } else {
+                let kind = invoke!(
+                    env,
+                    &info,
+                    "getType",
+                    "()Lhtsjdk/variant/vcf/VCFHeaderLineType;",
+                    &[]
+                )?
+                .l()?;
+                let name = invoke!(env, kind, "name", "()Ljava/lang/String;", &[])?.l()?;
+                match text(env, &name)?.as_str() {
+                    "Float" => true,
+                    "Integer" => false,
+                    _ => return Ok(false),
+                }
+            };
+            let (class, sig) = if float {
+                ("java/lang/Double", "(Ljava/lang/String;)Ljava/lang/Double;")
+            } else {
+                (
+                    "java/lang/Integer",
+                    "(Ljava/lang/String;)Ljava/lang/Integer;",
+                )
+            };
+            match env.call_static_method(class, "valueOf", sig, &[string.into()]) {
+                Ok(v) => {
+                    add(env, &bucket.values, &v.l()?)?;
+                    Ok(true)
+                }
+                Err(Error::JavaException) => {
+                    let error = env.exception_occurred()?;
+                    env.exception_clear()?;
+                    if env.is_instance_of(&error, "java/lang/NumberFormatException")? {
+                        return Ok(false);
+                    }
+                    env.throw(error)?;
+                    Err(Error::JavaException.into())
+                }
+                Err(e) => Err(e.into()),
+            }
+        }
+        fn addReferenceConfidenceAttributes<'j>(
+            &self,
+            env: &mut JNIEnv<'j>,
+            pair: &VCWithNewAlleles,
+            header: &JObject,
+            reducible: &JObject,
+            buckets: &mut Vec<Bucket<'j>>,
+        ) -> Result<(), MappingError> {
+            let attrs = invoke!(env, &pair.vc, "getAttributes", "()Ljava/util/Map;", &[])?.l()?;
+            let attrs = env.auto_local(attrs);
+            let entries = invoke!(env, &*attrs, "entrySet", "()Ljava/util/Set;", &[])?.l()?;
+            let entries = env.auto_local(entries);
+            let iter = invoke!(env, &*entries, "iterator", "()Ljava/util/Iterator;", &[])?.l()?;
+            let iter = env.auto_local(iter);
+            while invoke!(env, &*iter, "hasNext", "()Z", &[])?.z()? {
+                let entry = invoke!(env, &*iter, "next", "()Ljava/lang/Object;", &[])?.l()?;
+                let entry = env.auto_local(entry);
+                let key = invoke!(env, &*entry, "getKey", "()Ljava/lang/Object;", &[])?.l()?;
+                let key = env.auto_local(key);
+                let name = text(env, &key)?;
+                if matches!(
+                    name.as_str(),
+                    keys::TUMOR_LOG_10_ODDS_KEY
+                        | "SQ"
+                        | keys::POPULATION_AF_KEY
+                        | keys::MEDIAN_MAPPING_QUALITY_KEY
+                        | keys::MEDIAN_BASE_QUALITY_KEY
+                        | keys::MEDIAN_READ_POSITON_KEY
+                        | keys::MEDIAN_FRAGMENT_LENGTH_KEY
+                ) {
+                    continue;
+                }
+                let bucket = if let Some(b) = buckets.iter_mut().find(|b| b.key == name) {
+                    b
+                } else {
+                    let raw = invoke!(
+                        env,
+                        reducible,
+                        "contains",
+                        "(Ljava/lang/Object;)Z",
+                        &[(&*key).into()]
+                    )?
+                    .z()?;
+                    buckets.push(Bucket {
+                        key: name,
+                        values: env.new_object("java/util/ArrayList", "()V", &[])?,
+                        raw,
+                        remapped: Vec::new(),
+                    });
+                    buckets.last_mut().unwrap()
+                };
+                if bucket.raw {
+                    crate::allele_specific_annotation_data::check_reference(env, &pair.newAlleles)?;
+                    if !matches!(
+                        bucket.key.as_str(),
+                        keys::RAW_MAPPING_QUALITY_WITH_DEPTH_KEY | keys::RAW_GENOTYPE_COUNT_KEY
+                    ) {
+                        bucket.remapped.push(env.new_local_ref(&pair.newAlleles)?);
+                    }
+                }
+                env.with_local_frame(24,|env|->Result<(),MappingError>{
+                    if bucket.raw{
+                        let values=invoke!(env,&pair.vc,"getAttributeAsList","(Ljava/lang/String;)Ljava/util/List;",&[(&*key).into()])?.l()?;
+                        let delimiter=env.new_string(",")?;
+                        let joiner=env.new_object("java/util/StringJoiner","(Ljava/lang/CharSequence;)V",&[(&delimiter).into()])?;
+                        static RAW:AlleleTraversal=AlleleTraversal::new();
+                        RAW.for_each(env,&values,|env,item|{
+                            let s=invoke!(env,item,"toString","()Ljava/lang/String;",&[])?.l()?;
+                            let same=invoke!(env,&joiner,"add","(Ljava/lang/CharSequence;)Ljava/util/StringJoiner;",&[(&s).into()])?.l()?;
+                            env.delete_local_ref(same)?;
+                            env.delete_local_ref(s)
+                        })?;
+                        let raw=invoke!(env,&joiner,"toString","()Ljava/lang/String;",&[])?.l()?;
+                        add(env,&bucket.values,&raw)?;
+                        return Ok(())
+                    }
+                    let value=invoke!(env,&*entry,"getValue","()Ljava/lang/Object;",&[])?.l()?;
+                    let s=invoke!(env,value,"toString","()Ljava/lang/String;",&[])?.l()?;
+                    let value=text(env,&s)?;
+                    let valid=if value.contains(','){
+                        let mut valid=true;
+                        for v in value.split(['[',',',']']).filter(|s|!s.is_empty()){
+                            valid=env.with_local_frame(8,|env|{
+                                let piece=env.new_string(v)?;
+                                self.parseNumericInfoAttributeValue(env,header,&key,&piece,bucket)
+                            })?;
+                            if !valid{break}
+                        }
+                        valid
+                    }else{self.parseNumericInfoAttributeValue(env,header,&key,&s,bucket)?};
+                    if !valid{
+                        if self.invalid.get().is_none(){
+                            let contig=invoke!(env,&pair.vc,"getContig","()Ljava/lang/String;",&[])?.l()?;
+                            let pos=invoke!(env,&pair.vc,"getStart","()I",&[])?.i()?;
+                            let attr=invoke!(env,&*entry,"toString","()Ljava/lang/String;",&[])?.l()?;
+                            let msg=format!("Detected invalid annotations: When trying to merge variant contexts at location {}:{} the annotation {} was not a numerical value and was ignored",text(env,&contig)?,pos,text(env,&attr)?);
+                            warn(env,&self.invalid,&msg)?;
+                        }
+                        if bucket.key.starts_with(keys::ALLELE_SPECIFIC_ANNOTATION_PREFIX){
+                            warn(env,&self.as_warning,&format!("Reducible annotation '{}' detected, add -G StandardAnnotation -G AS_StandardAnnotation to the command to annotate in the final VC with this annotation.",bucket.key))?;
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        }
+
+        /// Germline merge. The header and requested reducible key set come from
+        /// the active input and annotation configuration, not from VCF contents.
+        pub fn merge<'j>(
+            &self,
+            env: &mut JNIEnv<'j>,
+            vcs: &JObject,
+            loc: &JObject,
+            refBase: &JObject,
+            options: MergeOptions,
+        ) -> Result<JObject<'j>, MappingError> {
+            self.mergeAt(env, vcs, MergeLocus::Locatable(loc, refBase), options, false)
+        }
+        pub(crate) fn mergeInterval<'j>(
+            &self,
+            env: &mut JNIEnv<'j>,
+            vcs: &JObject,
+            loc: &crate::simple_interval::SimpleInterval,
+            base: i8,
+            options: MergeOptions,
+            variants_only: bool,
+        ) -> Result<JObject<'j>, MappingError> {
+            self.mergeAt(env, vcs, MergeLocus::Interval(loc, base), options, variants_only)
+        }
+        fn mergeAt<'j>(
+            &self,
+            env: &mut JNIEnv<'j>,
+            vcs: &JObject,
+            loc: MergeLocus,
+            options: MergeOptions,
+            variants_only: bool,
+        ) -> Result<JObject<'j>, MappingError> {
+            env.with_local_frame_returning_local(96,|env|{
+                crate::allele_subsetting_utils::nonempty(env,vcs)?;
+                let first=invoke!(env,vcs,"get","(I)Ljava/lang/Object;",&[0.into()])?.l()?;
+                let source=invoke!(env,first,"getSource","()Ljava/lang/String;",&[])?.l()?;
+                let reference=loc.reference(env,vcs)?;
+                if reference.is_null(){return Ok(reference)}
+                let count=invoke!(env,vcs,"size","()I",&[])?.i()?;
+                let mut pairs=Vec::with_capacity(count as usize);
+                let somatic = self.somaticInput.is_some();
+                let mut sole_reference = false;
+                let mut sawPassSample = false;
+                let aggregatedFilters = if somatic {
+                    env.new_object("java/util/HashSet", "()V", &[])?
+                } else { JObject::null() };
+                let it=invoke!(env,vcs,"iterator","()Ljava/util/Iterator;",&[])?.l()?;
+                while invoke!(env,&it,"hasNext","()Z",&[])?.z()?{
+                    let vc=invoke!(env,&it,"next","()Ljava/lang/Object;",&[])?.l()?;
+                    let isSpanningEvent=loc.getStart(env)?!=invoke!(env,&vc,"getStart","()I",&[])?.i()?;
+                    let newAlleles=env.with_local_frame_returning_local(24,|env|{
+                        if variants_only && !somatic && count == 1 && !isSpanningEvent
+                            && options.removeNonRefSymbolicAllele
+                        {
+                            if let Some(alleles) = reference_block_alleles(env, &vc, &reference)? {
+                                sole_reference = true;
+                                return Ok(alleles);
+                            }
+                        }
+                        if isSpanningEvent{replaceWithNoCallsAndDels(env,&vc,somatic)}else{remapAlleles(env,&vc,&reference)}
+                    })?;
+                    if somatic && invoke!(env,&vc,"filtersWereApplied","()Z",&[])?.z()? {
+                        if invoke!(env,&vc,"isFiltered","()Z",&[])?.z()? {
+                            let filters=invoke!(env,&vc,"getFilters","()Ljava/util/Set;",&[])?.l()?;
+                            invoke!(env,&aggregatedFilters,"addAll","(Ljava/util/Collection;)Z",&[(&filters).into()])?;
+                            env.delete_local_ref(filters)?;
+                        } else {
+                            sawPassSample=true;
+                        }
+                    }
+                    pairs.push(VCWithNewAlleles{vc,newAlleles,isSpanningEvent});
+                }
+                let targets = if sole_reference {
+                    // Neither allele can be a spanning deletion. Preserve
+                    // HTSJDK's lazy type computation in isNonSpanningEvent.
+                    pairs[0].isNonSpanningEvent(env)?;
+                    let list = env.new_object("java/util/ArrayList", "(I)V", &[1.into()])?;
+                    add(env, &list, &reference)?;
+                    list
+                } else {
+                    collect_targets(env,&pairs,&reference,options.removeNonRefSymbolicAllele,&self.symbols)?
+                };
+                // The set is private and only needed once the first ID is seen.
+                let mut ids=JObject::null();
+                let mut depth=0i32;
+                let mut buckets=Vec::new();
+                let genotypes=env.call_static_method("htsjdk/variant/variantcontext/GenotypesContext","create","()Lhtsjdk/variant/variantcontext/GenotypesContext;",&[])?.l()?;
+                for pair in &pairs{
+                    let add_depth=env.with_local_frame(32,|env|{
+                        // With only the reference left HTSJDK isVariant() is false
+                        // and isMonomorphicInSamples() short-circuits to true.
+                        // No output or downstream annotation can use these calls.
+                        let discard_ref = if !somatic && variants_only && pairs.len() == 1 && !pair.isSpanningEvent
+                            && self.germline.callGTAlleles && options.removeNonRefSymbolicAllele
+                            && !options.samplesAreUniquified && !options.useRemappedAllelesForGenotyping
+                        {
+                            if sole_reference {
+                                ReferenceBlock::Confirmed
+                            } else if invoke!(env,&targets,"size","()I",&[])?.i()? == 1 {
+                                ReferenceBlock::CheckRemapped
+                            } else {
+                                ReferenceBlock::Keep
+                            }
+                        } else {
+                            ReferenceBlock::Keep
+                        };
+                        self.germline.append_genotypes(env,&pair.vc,&pair.newAlleles,&targets,&genotypes,
+                            (options.samplesAreUniquified,options.useRemappedAllelesForGenotyping,discard_ref,
+                             somatic.then_some(SomaticHeader { header: options.header, fields: &self.somatic_fields })))?;
+                        Ok::<_, MappingError>(calculateVCDepth(env,&pair.vc)?)
+                    })?;
+                    depth=depth.wrapping_add(add_depth);
+                    if loc.getStart(env)?!=invoke!(env,&pair.vc,"getStart","()I",&[])?.i()?{continue}
+                    if invoke!(env,&pair.vc,"hasID","()Z",&[])?.z()?{
+                        let id=invoke!(env,&pair.vc,"getID","()Ljava/lang/String;",&[])?.l()?;
+                        if ids.is_null() {
+                            ids=env.new_object("java/util/LinkedHashSet","(I)V",&[1.into()])?;
+                        }
+                        insert(env,&ids,&id)?;
+                        env.delete_local_ref(id)?;
+                    }
+                    self.addReferenceConfidenceAttributes(env,pair,options.header,options.requestedReducibleKeys,&mut buckets)?;
+                }
+                let attributes=mergeAttributes(env,depth,&targets,options.requestedReducibleKeys,&buckets)?;
+                let id=if ids.is_null(){JObject::from(env.new_string(".")?)}else{
+                    let sep=env.new_string(",")?;
+                    env.call_static_method("java/lang/String","join","(Ljava/lang/CharSequence;Ljava/lang/Iterable;)Ljava/lang/String;",&[(&sep).into(),(&ids).into()])?.l()?
+                };
+                let b=env.new_object("htsjdk/variant/variantcontext/VariantContextBuilder","()V",&[])?;
+                invoke!(env,&b,"source","(Ljava/lang/String;)Lhtsjdk/variant/variantcontext/VariantContextBuilder;",&[(&source).into()])?;
+                invoke!(env,&b,"id","(Ljava/lang/String;)Lhtsjdk/variant/variantcontext/VariantContextBuilder;",&[(&id).into()])?;
+                invoke!(env,&b,"alleles","(Ljava/util/Collection;)Lhtsjdk/variant/variantcontext/VariantContextBuilder;",&[(&targets).into()])?;
+                let chr=loc.getContig(env)?;
+                invoke!(env,&b,"chr","(Ljava/lang/String;)Lhtsjdk/variant/variantcontext/VariantContextBuilder;",&[(&chr).into()])?;
+                let start=loc.getStart(env)?;
+                invoke!(env,&b,"start","(J)Lhtsjdk/variant/variantcontext/VariantContextBuilder;",&[i64::from(start).into()])?;
+                // computeEndFromAlleles only reads this list. For a
+                // non-symbolic singleton REF, filtering is the identity.
+                let filtered;
+                let non_symbolic = if sole_reference && !invoke!(env,&reference,"isSymbolic","()Z",&[])?.z()? {
+                    &targets
+                } else {
+                    filtered=nonSymbolicAlleles(env,&targets)?;
+                    &filtered
+                };
+                let start=loc.getStart(env)?;
+                let end=loc.getStart(env)?;
+                invoke!(env,&b,"computeEndFromAlleles","(Ljava/util/List;II)Lhtsjdk/variant/variantcontext/VariantContextBuilder;",&[non_symbolic.into(),start.into(),end.into()])?;
+                invoke!(env,&b,"genotypes","(Lhtsjdk/variant/variantcontext/GenotypesContext;)Lhtsjdk/variant/variantcontext/VariantContextBuilder;",&[(&genotypes).into()])?;
+                invoke!(env,&b,"unfiltered","()Lhtsjdk/variant/variantcontext/VariantContextBuilder;",&[])?;
+                invoke!(env,&b,"attributes","(Ljava/util/Map;)Lhtsjdk/variant/variantcontext/VariantContextBuilder;",&[(&attributes).into()])?;
+                // HTSJDK CommonInfo.NO_LOG10_PERROR
+                invoke!(env,&b,"log10PError","(D)Lhtsjdk/variant/variantcontext/VariantContextBuilder;",&[1.0f64.into()])?;
+                if somatic {
+                    if invoke!(env,&aggregatedFilters,"isEmpty","()Z",&[])?.z()? || sawPassSample {
+                        invoke!(env,&b,"passFilters","()Lhtsjdk/variant/variantcontext/VariantContextBuilder;",&[])?;
+                    } else {
+                        invoke!(env,&b,"filters","(Ljava/util/Set;)Lhtsjdk/variant/variantcontext/VariantContextBuilder;",&[(&aggregatedFilters).into()])?;
+                    }
+                }
+                Ok(invoke!(env,&b,"make","()Lhtsjdk/variant/variantcontext/VariantContext;",&[])?.l()?)
+            })
         }
     }
 }

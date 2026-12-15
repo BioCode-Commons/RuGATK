@@ -302,14 +302,9 @@ impl<'a> SplitReads<'a> {
         key: &str,
     ) -> HtsResult<SAMFileGATKReadWriter> {
         if key != ".unknown" {
-            let message = env.new_string(format!("Unrecognized attribute value found: {key}"))?;
-            return Err(java_stack_trace::wrap_native_cause(
-                env,
-                &JObject::null(),
-                &message,
-                java_stack_trace::SHOULD_NEVER_REACH_HERE,
-                split_site("createUnknownOutOnDemand", 148),
-            )?);
+            return Err(crate::gatk_exception::GATKException::ShouldNeverReachHereException(
+                Some(format!("Unrecognized attribute value found: {key}")),
+            ).raise(env, &JObject::null(), split_site("createUnknownOutOnDemand", 148))?);
         }
         self.prepareSAMFileWriter(env, key)
     }

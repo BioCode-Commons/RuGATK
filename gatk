@@ -409,8 +409,9 @@ def runGATK(sparkRunner, suppliedSparkSubmitCommand, dryrun, gatkArgs, sparkArgs
     use_command_jar = command_jar is not None and (
         backend in ("rust", "annotations") or (backend is None and os.path.isfile(command_jar)))
     use_installed_annotation_tool = local_annotation_tool and (
-        backend == "rust" or (backend is None and ("RUGATK_ANNOTATIONS_DIR" in os.environ
-                                                    or os.path.isfile(os.path.join(root, "gatk-rust-annotations.jar"))))
+        (backend == "rust" and local_command != "GenotypeGVCFs")
+        or (backend is None and ("RUGATK_ANNOTATIONS_DIR" in os.environ
+                                     or os.path.isfile(os.path.join(root, "gatk-rust-annotations.jar"))))
     )
     if backend == "annotations" or use_installed_annotation_tool or use_command_jar:
         if sparkRunner not in (None, "LOCAL"):
@@ -436,7 +437,7 @@ def runGATK(sparkRunner, suppliedSparkSubmitCommand, dryrun, gatkArgs, sparkArgs
         installed = os.environ.get("RUGATK_BIN", os.path.join(script, "target", "release", "gatk-rs"))
         if os.path.isfile(installed):
             directory = os.path.dirname(installed)
-            if gatkArgs[0] in ("SplitIntervals", "CalculateAverageCombinedAnnotations", "NuMTFilterTool", "CreateSomaticPanelOfNormals", "DumpTabixIndex", "SplitCRAM"):
+            if gatkArgs[0] in ("SplitIntervals", "CalculateAverageCombinedAnnotations", "NuMTFilterTool", "CreateSomaticPanelOfNormals", "DumpTabixIndex", "PrintFileDiagnostics", "SplitCRAM"):
                 native = installed
             elif os.path.isfile(os.path.join(directory, "rugatk-picard.jar")):
                 registry = os.path.join(directory, "picard-tools.list")

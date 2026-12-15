@@ -2,6 +2,7 @@
 #![allow(non_snake_case)]
 use crate::{
     genome_loc::GenomeLoc,
+    java_stack_trace::{AtJavaSite, Site},
     logging_utils,
     reference_types::{Failure, HtsResult},
     sharding_vcf_writer::VariantContextWriter,
@@ -180,6 +181,7 @@ impl VariantContextWriter for IntervalFilteringVcfWriter {
             logging_utils::log(env,OWNER,"info",&format!("Removed {n} variants from the output according to '{}' variant interval filtering rule.",self.mode.getName()))?;
         }
         self.underlyingWriter.close(env)
+            .at_pending(env, Site::new(OWNER, "close", "IntervalFilteringVcfWriter.java", 154))
     }
     fn checkError(&self, env: &mut JNIEnv) -> HtsResult<bool> {
         self.underlyingWriter.checkError(env)
@@ -187,6 +189,7 @@ impl VariantContextWriter for IntervalFilteringVcfWriter {
     fn add(&mut self, env: &mut JNIEnv, vc: &JObject) -> HtsResult<()> {
         if self.mode.test(env, self.detector.as_obj(), vc)? {
             self.underlyingWriter.add(env, vc)
+                .at_pending(env, Site::new(OWNER, "add", "IntervalFilteringVcfWriter.java", 169))
         } else {
             FILTERED_COUNT.fetch_add(1, Ordering::Relaxed);
             Ok(())

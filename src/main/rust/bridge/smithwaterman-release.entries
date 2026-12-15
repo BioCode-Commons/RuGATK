@@ -1,0 +1,11 @@
+com/intel/gkl/IntelGKLUtils.class
+com/intel/gkl/native/libgkl_smithwaterman.dylib
+com/intel/gkl/native/libgkl_smithwaterman.so
+com/intel/gkl/native/libgkl_utils.dylib
+com/intel/gkl/native/libgkl_utils.so
+com/intel/gkl/smithwaterman/IntelSmithWaterman$1.class
+com/intel/gkl/smithwaterman/IntelSmithWaterman.class
+org/broadinstitute/gatk/nativebindings/smithwaterman/SWAlignerNativeBinding.class
+org/broadinstitute/gatk/nativebindings/smithwaterman/SWNativeAlignerResult.class
+org/broadinstitute/gatk/nativebindings/smithwaterman/SWOverhangStrategy.class
+org/broadinstitute/gatk/nativebindings/smithwaterman/SWParameters.class

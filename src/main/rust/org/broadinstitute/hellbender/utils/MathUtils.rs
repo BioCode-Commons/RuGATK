@@ -148,22 +148,35 @@ impl<'j> BinomialMethods<'j> {
     /// The same class supplies both IDs and stays reachable for the entire calculation.
     pub(crate) fn resolve(env: &mut jni::JNIEnv<'j>) -> jni::errors::Result<Self> {
         use jni::objects::{JMethodID, WeakRef};
-        static FIRST: std::sync::OnceLock<(WeakRef, JMethodID, JMethodID)> = std::sync::OnceLock::new();
+        static FIRST: std::sync::OnceLock<(WeakRef, JMethodID, JMethodID)> =
+            std::sync::OnceLock::new();
 
         let class = env.find_class("org/apache/commons/math3/distribution/BinomialDistribution")?;
         if let Some((owner, constructor, probability)) = FIRST.get() {
             if owner.is_same_object(env, &class)? {
-                return Ok(Self { class, constructor: *constructor, probability: *probability });
+                return Ok(Self {
+                    class,
+                    constructor: *constructor,
+                    probability: *probability,
+                });
             }
         }
-        let constructor = env.get_method_id(&class, "<init>", "(Lorg/apache/commons/math3/random/RandomGenerator;ID)V")?;
+        let constructor = env.get_method_id(
+            &class,
+            "<init>",
+            "(Lorg/apache/commons/math3/random/RandomGenerator;ID)V",
+        )?;
         let probability = env.get_method_id(&class, "probability", "(I)D")?;
         if FIRST.get().is_none() {
             if let Some(owner) = env.new_weak_ref(&class)? {
                 let _ = FIRST.set((owner, constructor, probability));
             }
         }
-        Ok(Self { class, constructor, probability })
+        Ok(Self {
+            class,
+            constructor,
+            probability,
+        })
     }
 }
 
@@ -177,14 +190,28 @@ pub(crate) fn binomialProbability(
     successes: i32,
     probability: f64,
 ) -> jni::errors::Result<f64> {
-    use jni::{signature::{Primitive, ReturnType}, sys::jvalue};
-    let args = [jvalue { l: std::ptr::null_mut() }, jvalue { i: trials }, jvalue { d: probability }];
+    use jni::{
+        signature::{Primitive, ReturnType},
+        sys::jvalue,
+    };
+    let args = [
+        jvalue {
+            l: std::ptr::null_mut(),
+        },
+        jvalue { i: trials },
+        jvalue { d: probability },
+    ];
     // SAFETY: resolve obtains both IDs from this exact class with the signatures
     // above. The constructor returns an instance of that class on success.
-    let distribution = unsafe { env.new_object_unchecked(&methods.class, methods.constructor, &args)? };
+    let distribution =
+        unsafe { env.new_object_unchecked(&methods.class, methods.constructor, &args)? };
     let result = unsafe {
-        env.call_method_unchecked(distribution, methods.probability, ReturnType::Primitive(Primitive::Double),
-                                  &[jvalue { i: successes }])?
+        env.call_method_unchecked(
+            distribution,
+            methods.probability,
+            ReturnType::Primitive(Primitive::Double),
+            &[jvalue { i: successes }],
+        )?
     };
     result.d()
 }
@@ -207,3 +234,108 @@ pub(crate) fn fastRound(d: f64) -> i32 {
         (d - 0.5) as i32
     }
 }
+
+#[allow(non_snake_case)]
+pub fn isValidLog10Probability(result: f64) -> bool {
+    result <= 0.0
+}
+
+#[allow(non_snake_case)]
+#[cfg(feature = "htsjdk-jni")]
+pub fn log10OneMinusPow10(env: &mut jni::JNIEnv, a: f64) -> jni::errors::Result<f64> {
+    if a > 0.0 {
+        return Ok(f64::NAN);
+    }
+    if a == 0.0 {
+        return Ok(f64::NEG_INFINITY);
+    }
+    static LOG_10: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    if LOG_10.get().is_none() {
+        let _ = LOG_10.set(crate::natural_log_utils::unary(env, "log", 10.0)?);
+    }
+    let log10 = *LOG_10.get().expect("initialized log(10)");
+    let b = a * log10;
+    Ok(crate::natural_log_utils::log1mexp(env, b)? * (1.0 / log10))
+}
+
+/// The array and scalar overloads intentionally have different handling of
+/// negative infinity. Preserve the first maximum and the input sum order.
+#[cfg(feature = "htsjdk-jni")]
+#[allow(non_snake_case)]
+mod genotyping {
+    use crate::natural_log_utils::unary;
+    use jni::{
+        errors::{Error, Result},
+        JNIEnv,
+    };
+    pub fn pow10(env: &mut JNIEnv, x: f64) -> Result<f64> {
+        env.call_static_method(
+            "java/lang/Math",
+            "pow",
+            "(DD)D",
+            &[10.0_f64.into(), x.into()],
+        )?
+        .d()
+    }
+    pub fn log10SumLog10(env: &mut JNIEnv, values: &[f64]) -> Result<f64> {
+        if values.is_empty() {
+            return Ok(f64::NEG_INFINITY);
+        }
+        let mut maxIndex = 0;
+        for i in 1..values.len() {
+            if values[i] > values[maxIndex] {
+                maxIndex = i;
+            }
+        }
+        let max = values[maxIndex];
+        if max == f64::NEG_INFINITY {
+            return Ok(max);
+        }
+        let mut sum = 1.0;
+        for (i, &x) in values.iter().enumerate() {
+            if i != maxIndex && x != f64::NEG_INFINITY {
+                sum += pow10(env, x - max)?;
+            }
+        }
+        if sum.is_nan() || sum == f64::INFINITY {
+            env.throw_new(
+                "java/lang/IllegalArgumentException",
+                "log10 p: Values must be non-infinite and non-NAN",
+            )?;
+            return Err(Error::JavaException);
+        }
+        Ok(max
+            + if sum != 1.0 {
+                unary(env, "log10", sum)?
+            } else {
+                0.0
+            })
+    }
+    pub fn log10SumLog10Pair(env: &mut JNIEnv, a: f64, b: f64) -> Result<f64> {
+        let (hi, lo) = if a > b { (a, b) } else { (b, a) };
+        let inner = 1.0 + pow10(env, lo - hi)?;
+        Ok(hi + unary(env, "log10", inner)?)
+    }
+    pub fn log10SumLog10Triple(env: &mut JNIEnv, a: f64, b: f64, c: f64) -> Result<f64> {
+        let (hi, first, second) = if a >= b && a >= c {
+            (a, b, c)
+        } else if b >= c {
+            (b, a, c)
+        } else {
+            (c, a, b)
+        };
+        let inner = 1.0 + pow10(env, first - hi)? + pow10(env, second - hi)?;
+        Ok(hi + unary(env, "log10", inner)?)
+    }
+    pub fn normalizeLog10(env: &mut JNIEnv, values: &mut [f64]) -> Result<()> {
+        let sum = log10SumLog10(env, values)?;
+        for x in values {
+            *x -= sum;
+        }
+        Ok(())
+    }
+}
+#[cfg(feature = "htsjdk-jni")]
+pub use genotyping::{
+    log10SumLog10, log10SumLog10Pair, log10SumLog10Triple, normalizeLog10, pow10,
+};

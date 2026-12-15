@@ -39,7 +39,9 @@ pub(crate) fn test(
             },
             "ReadGroupBlackListReadFilter"|"LibraryReadFilter"|"SampleReadFilter"|"PlatformReadFilter"|"ReadGroupHasFlowOrderReadFilter"|"PlatformUnitReadFilter"=>{
                 let lookup=name!="PlatformUnitReadFilter" || read.getAttributeAsString("PU")?.is_none();
-                if lookup && read.getReadGroup()?.is_some(){return Err(npe("htsjdk.samtools.SAMFileHeader.getReadGroup(String)",if name=="ReadGroupHasFlowOrderReadFilter"{"this.samHeader"}else{"header"}));}
+                if lookup && read.hasReadGroup()? {
+                    return read_group_npe(read.env, name);
+                }
             },
             _=>{}
         }
@@ -121,18 +123,12 @@ pub(crate) fn test(
         "GoodCigarReadFilter" => crate::cigar_utils::isGood(read)?,
         "NotOpticalDuplicateReadFilter" => crate::not_optical_duplicate_read_filter::test(read)?,
         "NonChimericOriginalAlignmentReadFilter" => {
-            match (
-                read.getAttributeAsString("OA")?,
-                read.getAttributeAsString("XM")?,
-            ) {
-                (Some(oa), Some(mate)) => {
-                    // String.split(",") omits trailing empty matches. The empty input retains its one empty element.
-                    if !oa.is_empty() && oa.trim_end_matches(',').is_empty() {
-                        return Err(Failure(3,"java.lang.ArrayIndexOutOfBoundsException: Index 0 out of bounds for length 0".into()));
-                    }
-                    oa.split(',').next() == Some(mate.as_str())
-                }
-                _ => true,
+            use crate::add_original_alignment_tags::{getOAContig, OA_TAG_NAME, MATE_CONTIG_TAG_NAME};
+            if read.hasAttribute(Some(OA_TAG_NAME))? && read.hasAttribute(Some(MATE_CONTIG_TAG_NAME))? {
+                let contig = getOAContig(read)?;
+                read.getAttributeAsString(MATE_CONTIG_TAG_NAME)?.as_deref() == Some(contig.as_str())
+            } else {
+                true
             }
         }
         "ReadGroupReadFilter" => {
@@ -140,8 +136,19 @@ pub(crate) fn test(
             match expected {
                 None => false,
                 Some(group) => {
-                    let rg=read.getReadGroup()?.ok_or_else(||Failure(3,"java.lang.NullPointerException: Cannot invoke \"String.equals(Object)\" because \"rg\" is null".into()))?;
-                    rg == *group
+                    if !read.hasReadGroup()? {
+                        return read_group_npe(read.env, name);
+                    }
+                    // The argument is constant for the traversal. Only the record's
+                    // checked RG reference is local to the current JNI frame.
+                    let expected = match &context.keep_read_group {
+                        Some(id) => id,
+                        None => {
+                            let id = read.env.new_string(group)?;
+                            context.keep_read_group.insert(read.env.new_global_ref(id)?)
+                        }
+                    };
+                    read.same_read_group(expected.as_obj())?
                 }
             }
         }
@@ -291,24 +298,61 @@ pub(crate) fn test(
         }
     })
 }
+// A negated filter does not receive its delegate's header. Preserve the
+// actual Java dereference and its caller chain when the RG lookup is reached.
+#[cold]
+fn read_group_npe(env: &mut JNIEnv, name: &str) -> Result<bool> {
+    use crate::java_stack_trace::{self, Site};
+    const UTILS: &str = "org.broadinstitute.hellbender.utils.read.ReadUtils";
+    let util = |method, line| Site::new(UTILS, method, "ReadUtils.java", line);
+    macro_rules! filter {
+        ($class:literal, $method:literal, $line:literal) => {
+            Site::new(concat!("org.broadinstitute.hellbender.engine.filters.", $class),
+                $method, concat!($class, ".java"), $line)
+        };
+    }
+    let mut frames = Vec::new();
+    let message = match name {
+        "ReadGroupReadFilter" => {
+            frames.push(filter!("ReadGroupReadFilter", "test", 26));
+            r#"Cannot invoke "String.equals(Object)" because "rg" is null"#
+        }
+        "ReadGroupHasFlowOrderReadFilter" => {
+            frames.push(Site::new(
+                "org.broadinstitute.hellbender.engine.filters.flow.ReadGroupHasFlowOrderReadFilter",
+                "test", "ReadGroupHasFlowOrderReadFilter.java", 33));
+            r#"Cannot invoke "htsjdk.samtools.SAMFileHeader.getReadGroup(String)" because "this.samHeader" is null"#
+        }
+        _ => {
+            frames.push(util("getSAMReadGroupRecord", 231));
+            match name {
+                "SampleReadFilter" => frames.extend([util("getSampleName", 282),
+                    filter!("SampleReadFilter", "test", 36)]),
+                "LibraryReadFilter" => frames.extend([util("getLibrary", 269),
+                    filter!("LibraryReadFilter", "test", 33)]),
+                "PlatformReadFilter" => frames.extend([util("getPlatform", 243),
+                    filter!("PlatformReadFilter", "test", 37)]),
+                "PlatformUnitReadFilter" => frames.extend([util("getPlatformUnit", 256),
+                    filter!("PlatformUnitReadFilter", "getPlatformUnit", 52),
+                    filter!("PlatformUnitReadFilter", "test", 42)]),
+                "ReadGroupBlackListReadFilter" => frames.push(
+                    filter!("ReadGroupBlackListReadFilter", "test", 94)),
+                _ => unreachable!("read group filter"),
+            }
+            r#"Cannot invoke "htsjdk.samtools.SAMFileHeader.getReadGroup(String)" because "header" is null"#
+        }
+    };
+    env.throw_new("java/lang/NullPointerException", message)?;
+    java_stack_trace::visit_pending(env, |env, t| java_stack_trace::add_frames(env, t, &frames))?;
+    Err(jni::errors::Error::JavaException.into())
+}
+
 fn read_group_value(
     read: &mut ReadData,
     sam_header: &JObject,
     method: &str,
 ) -> Result<Option<String>> {
-    let Some(rg) = read.getReadGroup()? else {
-        return Ok(None);
-    };
-    let id = read.env.new_string(rg)?;
-    let group = read
-        .env
-        .call_method(
-            sam_header,
-            "getReadGroup",
-            "(Ljava/lang/String;)Lhtsjdk/samtools/SAMReadGroupRecord;",
-            &[(&id).into()],
-        )?
-        .l()?;
+    let group = crate::read_utils::getSAMReadGroupRecord(read, sam_header)?;
     if group.is_null() {
         return Ok(None);
     }
@@ -324,6 +368,7 @@ fn read_group_value(
 }
 #[derive(Default)]
 pub(crate) struct FilterContext {
+    keep_read_group: Option<jni::objects::GlobalRef>,
     jexl: Option<crate::jexl_expression_read_tag_value_filter::JexlExpressionReadTagValueFilter>,
     flow_order_warned: bool,
     intervals: Option<Vec<crate::genome_loc::GenomeLoc>>,

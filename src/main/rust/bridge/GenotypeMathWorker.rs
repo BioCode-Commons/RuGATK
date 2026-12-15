@@ -22,6 +22,7 @@ enum Primitive {
     ApproximateBinomial(i32, i32, i32, i32),
     UnaryDouble(&'static str, &'static str, f64),
     BinomialLog(i32, i32),
+    FormatRange(i32, i32),
     FactorialLog(i32),
     Log10E,
 }
@@ -55,6 +56,7 @@ impl Primitive {
                 }
             }
             Some("binomialLog") => Self::BinomialLog(integer()?, integer()?),
+            Some("formatRange") => Self::FormatRange(integer()?, integer()?),
             Some("factorialLog") => Self::FactorialLog(integer()?),
             Some("log10E") => Self::Log10E,
             _ => return Err("unknown genotype math operation".into()),
@@ -90,6 +92,30 @@ impl Primitive {
             }
             Self::ApproximateBinomial(n, k, ploidy, allele_count) => {
                 commons_binomial::diagnostic(env, n, k, ploidy, allele_count)
+            }
+            Self::FormatRange(from, to) => {
+                let args = env.new_object_array(2, "java/lang/Object", JObject::null())?;
+                for (idx, number) in [from, to].into_iter().enumerate() {
+                    let boxed = env
+                        .call_static_method(
+                            "java/lang/Integer",
+                            "valueOf",
+                            "(I)Ljava/lang/Integer;",
+                            &[number.into()],
+                        )?
+                        .l()?;
+                    env.set_object_array_element(&args, idx as i32, boxed)?;
+                }
+                let fmt = env.new_string("%d-%d")?;
+                let text = env
+                    .call_static_method(
+                        "java/lang/String",
+                        "format",
+                        "(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;",
+                        &[JValue::Object(&fmt), JValue::Object(&args)],
+                    )?
+                    .l()?;
+                java_string(env, text)
             }
             Self::FactorialLog(n) => {
                 let value = env

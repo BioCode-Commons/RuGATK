@@ -3,7 +3,7 @@
 use crate::{
     command_line_program::{Argument, Cardinality},
     gatk_tool::{cli, GATKTool},
-    java_stack_trace::{self, CallerScope, Site},
+    java_stack_trace::{self, AtJavaSite, CallerScope, Site},
     reference_types::{exception_if, Failure, HtsResult},
 };
 use jni::{objects::JObject, JNIEnv};
@@ -122,7 +122,8 @@ fn write_samples(
     let text = env
         .call_method(joined, "toString", "()Ljava/lang/String;", &[])?
         .l()?;
-    env.call_method(writer, "write", "(Ljava/lang/String;)V", &[(&text).into()])?;
+    env.call_method(writer, "write", "(Ljava/lang/String;)V", &[(&text).into()])
+        .at_pending(env, site(98))?;
     Ok(())
 }
 
@@ -158,17 +159,23 @@ pub(crate) fn on_traversal_start<'j>(
             &[(&stream).into()],
         )?;
         let body = write_samples(env, &names, &writer, encode);
+        let close_site = site(if body.is_err() { 94 } else { 99 });
         crate::record_table::finish(env, body, |env| {
-            env.call_method(&writer, "close", "()V", &[])?;
+            env.call_method(&writer, "close", "()V", &[]).at_pending(env, close_site)?;
             Ok(())
         })
     })();
-    if result.is_err() && exception_if(env, "java/io/IOException")?.is_some() {
-        return Err(user_error(
-            format!("Could not write to output file {output}."),
-            100,
-            "org.broadinstitute.hellbender.exceptions.UserException",
-        ));
+    if result.is_err() {
+        if let Some(cause) = exception_if(env, "java/io/IOException")? {
+            return Err(crate::user_exception::file_error(
+                env,
+                "org/broadinstitute/hellbender/exceptions/UserException",
+                format!("Could not write to output file {output}."),
+                &cause,
+                None,
+                site(100),
+            )?);
+        }
     }
     result.map_err(|error| java_stack_trace::diagnostic(env, error, &CallerScope::frames()))
 }

@@ -31,3 +31,31 @@ pub fn alternateSlot(alternate_index: i32, allele_count: i32) -> i32 {
         REFERENCE_SLOT
     }
 }
+
+#[cfg(feature = "htsjdk-jni")]
+pub(crate) fn annotateWithoutLikelihoods(
+    env: &mut jni::JNIEnv,
+    vc: &jni::objects::JObject,
+    gt: &jni::objects::JObject,
+    builder: &jni::objects::JObject,
+) -> crate::reference_types::HtsResult<()> {
+    use crate::reference_types::Failure;
+    if builder.is_null() {
+        return Err(Failure(
+            3,
+            "java.lang.IllegalArgumentException: gb is null".into(),
+        ));
+    }
+    if vc.is_null() {
+        return Err(Failure(
+            3,
+            "java.lang.IllegalArgumentException: vc is null".into(),
+        ));
+    }
+    // The Java guard evaluates isCalled before checking for missing
+    // likelihoods. Lazy genotypes may throw during that access.
+    if !gt.is_null() {
+        crate::instance_method::invoke!(env, gt, "isCalled", "()Z", &[])?;
+    }
+    Ok(())
+}

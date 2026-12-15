@@ -54,8 +54,16 @@ pub fn mainEntry() -> ExitCode {
         return crate::print_bgzf_block_information::run_os(args);
     }
     #[cfg(feature = "htsjdk-jni")]
+    if tool == "GenotypeGVCFs" {
+        return crate::genotype_gvcfs_cli::run_os(args);
+    }
+    #[cfg(feature = "htsjdk-jni")]
     if tool == "GenomicsDBImport" {
         return crate::genomicsdb_import_cli::run_os(args);
+    }
+    #[cfg(feature = "htsjdk-jni")]
+    if tool == "PrintFileDiagnostics" {
+        return crate::print_file_diagnostics::run_os(args);
     }
     #[cfg(feature = "htsjdk-jni")]
     if tool == "DumpTabixIndex" { return crate::dump_tabix_index::run_os(args); }
@@ -88,7 +96,8 @@ pub fn mainEntry() -> ExitCode {
     #[cfg(feature = "htsjdk-jni")]
     if matches!(
         tool,
-        "PrintReadsHeader" | "PrintReads" | "SplitReads"
+        "AddOriginalAlignmentTags" | "PrintReadsHeader" | "PrintReads" | "SplitReads" | "UnmarkDuplicates"
+            | "FixMisencodedBaseQualityReads" | "RevertBaseQualityScores"
             | "GetSampleName"
             | "CountReads"
             | "CountBases"
@@ -118,6 +127,12 @@ pub fn mainEntry() -> ExitCode {
                 args,
             ),
             "PrintReads" => crate::print_reads::run_os(args),
+            "AddOriginalAlignmentTags" => crate::add_original_alignment_tags::run_os(args),
+            "UnmarkDuplicates" => crate::unmark_duplicates::run_os(args),
+            "RevertBaseQualityScores" => crate::revert_base_quality_scores::run_os(args),
+            "FixMisencodedBaseQualityReads" => crate::gatk_tool::cli::run_with_args(
+                crate::gatk_tool::cli::ReadTool::FixMisencodedBaseQualityReads, args,
+            ),
             "SplitReads" => crate::gatk_tool::cli::run_with_args(
                 crate::gatk_tool::cli::ReadTool::SplitReads, args,
             ),
@@ -174,6 +189,8 @@ pub fn mainEntry() -> ExitCode {
         "VariantsToTable" => return variants_to_table::run_cli(args),
         "--list" | "--help" | "-h" if args.is_empty() => {
             const TOOLS: &[&str] = &[
+                #[cfg(feature = "htsjdk-jni")]
+                "AddOriginalAlignmentTags",
                 "AnnotateVcfWithExpectedAlleleFraction",
                 "CalculateAverageCombinedAnnotations",
                 #[cfg(feature = "htsjdk-jni")]
@@ -199,6 +216,8 @@ pub fn mainEntry() -> ExitCode {
                 "GatherTranches",
                 #[cfg(feature = "htsjdk-jni")]
                 "GenomicsDBImport",
+                #[cfg(feature = "htsjdk-jni")]
+                "GenotypeGVCFs",
                 "GetSampleName",
                 "IndexFeatureFile",
                 "MTLowHeteroplasmyFilterTool",
@@ -208,9 +227,15 @@ pub fn mainEntry() -> ExitCode {
                 #[cfg(feature = "htsjdk-jni")]
                 "PrintBGZFBlockInformation",
                 #[cfg(feature = "htsjdk-jni")]
+                "FixMisencodedBaseQualityReads",
+                #[cfg(feature = "htsjdk-jni")]
+                "PrintFileDiagnostics",
+                #[cfg(feature = "htsjdk-jni")]
                 "PrintReads",
                 #[cfg(feature = "htsjdk-jni")]
                 "PrintReadsHeader",
+                #[cfg(feature = "htsjdk-jni")]
+                "RevertBaseQualityScores",
                 #[cfg(feature = "htsjdk-jni")]
                 "ShiftFasta",
                 #[cfg(feature = "htsjdk-jni")]
@@ -219,6 +244,8 @@ pub fn mainEntry() -> ExitCode {
                 "SplitIntervals",
                 #[cfg(feature = "htsjdk-jni")]
                 "SplitReads",
+                #[cfg(feature = "htsjdk-jni")]
+                "UnmarkDuplicates",
                 "RemoveNearbyIndels",
                 "UpdateVCFSequenceDictionary",
                 "ValidateVariants",

@@ -3,6 +3,10 @@ use crate::java_stack_trace::{self, CallerScope, Site};
 use crate::reference_types::{DetailedFailure, Failure, HtsResult};
 use jni::{objects::JObject, JNIEnv};
 
+pub(crate) const CLASS: &str = "org.broadinstitute.hellbender.exceptions.UserException";
+pub(crate) const BAD_INPUT: &str =
+    "org.broadinstitute.hellbender.exceptions.UserException$BadInput";
+
 /// Preserve the original JDK or HTSJDK exception as the cause of a GATK file
 /// exception. The Java printer retains provider frames and elides shared callers.
 pub(crate) fn file_error(

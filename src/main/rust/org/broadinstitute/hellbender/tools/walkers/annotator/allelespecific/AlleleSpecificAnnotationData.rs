@@ -158,3 +158,162 @@ pub fn setAttributeMap(env: &mut JNIEnv, this: &JObject, map: &JObject) -> Resul
         }
     })
 }
+
+/// Native inputs of combineRawData. The merged list is distinct by HTSJDK
+/// equality, but multiple original alleles may remap to the same entry.
+pub(crate) struct RawRow {
+    pub(crate) value: String,
+    pub(crate) indices: Vec<Option<usize>>,
+}
+pub(crate) struct RawData {
+    pub(crate) rows: Vec<RawRow>,
+    pub(crate) reference: usize,
+    pub(crate) count: usize,
+}
+use crate::instance_method::invoke;
+impl RawData {
+    pub(crate) fn new(
+        env: &mut JNIEnv,
+        targets: &JObject,
+        lists: &[JObject],
+        raw: &JObject,
+    ) -> Result<Self> {
+        let count = invoke!(env, targets, "size", "()I", &[])?.i()? as usize;
+        let mut reference = 0;
+        for i in 0..count {
+            let a = invoke!(
+                env,
+                targets,
+                "get",
+                "(I)Ljava/lang/Object;",
+                &[(i as i32).into()]
+            )?
+            .l()?;
+            let a = env.auto_local(a);
+            if invoke!(env, &*a, "isReference", "()Z", &[])?.z()? {
+                reference = i;
+            }
+        }
+        let mut rows = Vec::with_capacity(lists.len());
+        for (i, list) in lists.iter().enumerate() {
+            let value = invoke!(
+                env,
+                raw,
+                "get",
+                "(I)Ljava/lang/Object;",
+                &[(i as i32).into()]
+            )?
+            .l()?;
+            let value = env.auto_local(jni::objects::JString::from(value));
+            let value = env.get_string(&value)?.into();
+            let mut indices = Vec::new();
+            for j in 0..invoke!(env, list, "size", "()I", &[])?.i()? {
+                let allele =
+                    invoke!(env, list, "get", "(I)Ljava/lang/Object;", &[j.into()])?.l()?;
+                let allele = env.auto_local(allele);
+                let pos = invoke!(
+                    env,
+                    targets,
+                    "indexOf",
+                    "(Ljava/lang/Object;)I",
+                    &[(&*allele).into()]
+                )?
+                .i()?;
+                indices.push(usize::try_from(pos).ok());
+            }
+            rows.push(RawRow { value, indices });
+        }
+        Ok(Self {
+            rows,
+            reference,
+            count,
+        })
+    }
+}
+pub(crate) fn check_reference(env: &mut JNIEnv, list: &JObject) -> Result<()> {
+    let mut n = 0;
+    for i in 0..invoke!(env, list, "size", "()I", &[])?.i()? {
+        let a = invoke!(env, list, "get", "(I)Ljava/lang/Object;", &[i.into()])?.l()?;
+        let a = env.auto_local(a);
+        n += i64::from(invoke!(env, &*a, "isReference", "()Z", &[])?.z()?);
+    }
+    match checkRefAlleles(n) {
+        0 => Ok(()),
+        why => {
+            let kind = if why == 1 { "multiple" } else { "no" };
+            env.throw_new(
+                "java/lang/IllegalArgumentException",
+                format!("ERROR: {kind} reference alleles found in annotation data\n"),
+            )?;
+            Err(Error::JavaException)
+        }
+    }
+}
+impl RawRow {
+    pub(crate) fn target(&self, env: &mut JNIEnv, i: usize) -> Result<Option<usize>> {
+        if let Some(pos) = self.indices.get(i) {
+            return Ok(*pos);
+        }
+        env.throw_new(
+            "java/lang/IndexOutOfBoundsException",
+            format!("Index {i} out of bounds for length {}", self.indices.len()),
+        )?;
+        Err(Error::JavaException)
+    }
+}
+/// Java String.split(regex) for the single-character delimiters used here.
+pub(crate) fn fields(s: &str, delimiter: char) -> Vec<&str> {
+    let mut fields: Vec<_> = s.split(delimiter).collect();
+    if !s.is_empty() {
+        while fields.last() == Some(&"") {
+            fields.pop();
+        }
+    }
+    fields
+}
+pub(crate) fn parse_double(env: &mut JNIEnv, s: &str) -> Result<f64> {
+    let text = env.new_string(s)?;
+    let text = env.auto_local(text);
+    env.call_static_method(
+        "java/lang/Double",
+        "parseDouble",
+        "(Ljava/lang/String;)D",
+        &[(&*text).into()],
+    )?
+    .d()
+}
+pub(crate) fn parse_int(env: &mut JNIEnv, s: &str) -> Result<i32> {
+    let text = env.new_string(s.trim_matches(|c| c <= ' '))?;
+    let text = env.auto_local(text);
+    env.call_static_method(
+        "java/lang/Integer",
+        "parseInt",
+        "(Ljava/lang/String;)I",
+        &[(&*text).into()],
+    )?
+    .i()
+}
+pub(crate) fn decimal(env: &mut JNIEnv, pattern: &str, value: f64) -> Result<String> {
+    env.with_local_frame(8, |env| {
+        let fmt = env.new_string(pattern)?;
+        let boxed = env
+            .call_static_method(
+                "java/lang/Double",
+                "valueOf",
+                "(D)Ljava/lang/Double;",
+                &[value.into()],
+            )?
+            .l()?;
+        let args = env.new_object_array(1, "java/lang/Object", boxed)?;
+        let s = env
+            .call_static_method(
+                "java/lang/String",
+                "format",
+                "(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;",
+                &[(&fmt).into(), (&args).into()],
+            )?
+            .l()?;
+        let s = env.get_string(&s.into())?.into();
+        Ok(s)
+    })
+}

@@ -52,6 +52,62 @@ fn apply_exception(read: &mut ReadData, error: Failure) -> Failure {
 
 /// Preserve the JDK stream frames of an exception thrown by a ported ReadWalker.apply.
 #[cfg(feature = "htsjdk-jni")]
+pub(crate) fn user_exception_at_apply(
+    read: &mut ReadData,
+    message: String,
+    origin: crate::java_stack_trace::Site,
+) -> HtsResult<Failure> {
+    user_exception_with_sites_at_apply(
+        read, message, "org.broadinstitute.hellbender.exceptions.UserException", &[origin],
+    )
+}
+
+#[cfg(feature = "htsjdk-jni")]
+pub(crate) fn user_exception_with_sites_at_apply(
+    read: &mut ReadData,
+    message: String,
+    class: &str,
+    sites: &[crate::java_stack_trace::Site],
+) -> HtsResult<Failure> {
+    use crate::java_stack_trace::{CallerScope, Site};
+    use std::fmt::Write;
+    if !crate::main_program::printStackTraceOnUserExceptions(read.env)? {
+        return Ok(Failure(2, message));
+    }
+    let mut error = Failure(2, format!("{class}: {message}"));
+    let limit = if crate::annotation_trace::vm_option(read.env, "StackTraceInThrowable")? == "false" {
+        return Ok(crate::reference_types::DetailedFailure(2, message, Some(error.1)));
+    } else {
+        crate::annotation_trace::vm_option(read.env, "MaxJavaStackTraceDepth")?.parse::<usize>().unwrap_or(0)
+    };
+    for site in sites {
+        error = site.native(error);
+    }
+    error = Site::new(
+        "org.broadinstitute.hellbender.engine.ReadWalker",
+        "lambda$traverse$0",
+        "ReadWalker.java",
+        100,
+    )
+    .native(error);
+    let signal = read
+        .env
+        .new_object("java/lang/RuntimeException", "()V", &[])?;
+    for frame in crate::jexl_expression_read_tag_value_filter::stream_frames(
+        read.env, &read.obj, &signal, true,
+    )? {
+        let display = crate::reference_types::text(read.env, frame.as_obj(), "toString")?;
+        write!(error.1, "\n\tat {display}").expect("format into String");
+    }
+    for caller in CallerScope::frames() {
+        error = caller.native(error);
+    }
+    if limit > 0 {
+        error.1 = error.1.lines().take(limit.saturating_add(1)).collect::<Vec<_>>().join("\n");
+    }
+    Ok(crate::reference_types::DetailedFailure(2, message, Some(error.1)))
+}
+
 #[cfg(feature = "htsjdk-jni")]
 mod filtering {
     #![allow(non_snake_case)]
@@ -178,6 +234,9 @@ mod filtering {
                     .map_err(|e| {
                         if matches!(
                             filter.name,
+                            "ReadGroupReadFilter" | "ReadGroupBlackListReadFilter" | "LibraryReadFilter" |
+                            "SampleReadFilter" | "PlatformReadFilter" | "PlatformUnitReadFilter" |
+                            "ReadGroupHasFlowOrderReadFilter" |
                             "JexlExpressionReadTagValueFilter" | "ReadTagValueFilter" |
                             "HmerQualitySymetricReadFilter" | "FlowBasedTPAttributeSymetricReadFilter"
                         ) {

@@ -577,13 +577,36 @@ mod evaluation {
 
     // Capture the stream before applying the VM's depth limit to the full wrapper stack.
     pub(crate) fn variant_apply_frames(env: &mut JNIEnv, record: &JObject) -> HtsResult<Vec<GlobalRef>> {
+        apply_frames(env, record, true, false)
+    }
+
+    pub(crate) fn ordered_apply_frames(
+        env: &mut JNIEnv,
+        record: &JObject,
+        by_variant: bool,
+    ) -> HtsResult<Vec<GlobalRef>> {
+        apply_frames(env, record, by_variant, true)
+    }
+
+    fn apply_frames(
+        env: &mut JNIEnv,
+        record: &JObject,
+        maps: bool,
+        ordered: bool,
+    ) -> HtsResult<Vec<GlobalRef>> {
         let h = Handles::new(env)?;
         let (snapshot, save) = stack_snapshot(env, &h)?;
         let capture = ignore(env, &save, 0, &["java/lang/Object"])?;
         let consumer = interface(env, "java/util/function/Consumer", &capture)?;
-        crate::numt_diagnostics::visit_variant_stream(env, record, &consumer, true)?;
-        frames_between(env, &snapshot, ("java.util.stream.ForEachOps$ForEachOp$OfRef", "accept"),
-            ("java.util.stream.ReferencePipeline", "forEach"))
+        crate::numt_diagnostics::visit_variant_stream(env, record, &consumer, maps, ordered)?;
+        if maps {
+            let terminal = if ordered { "forEachOrdered" } else { "forEach" };
+            frames_between(env, &snapshot, ("java.util.stream.ForEachOps$ForEachOp$OfRef", "accept"),
+                ("java.util.stream.ReferencePipeline", terminal))
+        } else {
+            frames_between(env, &snapshot, ("java.util.Iterator", "forEachRemaining"),
+                ("java.util.stream.ReferencePipeline$Head", "forEachOrdered"))
+        }
     }
 
     pub(crate) fn read_iterator_next_frames(env: &mut JNIEnv) -> HtsResult<Vec<GlobalRef>> {
@@ -761,7 +784,8 @@ mod evaluation {
         captured_frames(env, &capture, "java.util.stream.")
     }
 
-    pub(crate) enum CollectionCallback {
+    pub(crate) enum CollectionCallback<'a> {
+        MapToList(&'a JObject<'a>),
         ReadSplitKey,
         UnknownWriter,
         CloseWriter,
@@ -771,7 +795,7 @@ mod evaluation {
     // Rust callback. Its stack elements include this runtime's own line/module data.
     pub(crate) fn collection_frames(
         env: &mut JNIEnv,
-        path: CollectionCallback,
+        path: CollectionCallback<'_>,
     ) -> HtsResult<Vec<GlobalRef>> {
         let handles = Handles::new(env)?;
         let capture = env.new_object("java/lang/Throwable", "()V", &[])?;
@@ -785,6 +809,20 @@ mod evaluation {
         let bound = bind(env, &fill, &capture)?;
         let callback = ignore(env, &bound, 0, &["java/lang/Object"])?;
         match path {
+            CollectionCallback::MapToList(list) => {
+                // Only the first element reaches the mapper before its exception.
+                let first = env.call_method(list, "subList", "(II)Ljava/util/List;",
+                    &[0.into(), 1.into()])?.l()?;
+                let stream = env.call_method(first, "stream", "()Ljava/util/stream/Stream;", &[])?.l()?;
+                let mapper = interface(env, "java/util/function/Function", &callback)?;
+                let mapped = env.call_method(stream, "map",
+                    "(Ljava/util/function/Function;)Ljava/util/stream/Stream;", &[(&mapper).into()])?.l()?;
+                let collector = env.call_static_method("java/util/stream/Collectors", "toList",
+                    "()Ljava/util/stream/Collector;", &[])?.l()?;
+                env.call_method(mapped, "collect", "(Ljava/util/stream/Collector;)Ljava/lang/Object;",
+                    &[(&collector).into()])?;
+                captured_frames(env, &capture, "java.util.stream.")
+            }
             CollectionCallback::ReadSplitKey => {
                 let list = env.new_object("java/util/ArrayList", "()V", &[])?;
                 env.call_method(&list, "add", "(Ljava/lang/Object;)Z", &[(&capture).into()])?;
@@ -1092,5 +1130,5 @@ mod evaluation {
 }
 #[cfg(feature = "htsjdk-jni")]
 pub(crate) use evaluation::{
-    collection_frames, CollectionCallback, iterable_spliterator_frame, read_iterator_next_frames, variant_apply_frames, propagate, stream_frames, JexlExpressionReadTagValueFilter,
+    collection_frames, CollectionCallback, iterable_spliterator_frame, read_iterator_next_frames, ordered_apply_frames, variant_apply_frames, propagate, stream_frames, JexlExpressionReadTagValueFilter,
 };

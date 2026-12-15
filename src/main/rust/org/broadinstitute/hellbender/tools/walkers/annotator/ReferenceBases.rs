@@ -31,3 +31,54 @@ pub fn getNMiddleBases(bases_length: i32, n: i32) -> (i32, i32) {
         middleIndex.wrapping_add(numBasesOnEachSide).wrapping_add(1),
     )
 }
+
+#[cfg(feature = "htsjdk-jni")]
+pub fn annotateContext<'j>(
+    env: &mut jni::JNIEnv<'j>,
+    reference: &mut crate::reference_context::ReferenceContext<'_, 'j>,
+    vc: &jni::objects::JObject,
+) -> crate::reference_types::HtsResult<jni::objects::JObject<'j>> {
+    use crate::{
+        annotation_values::string_key, gatk_vcf_constants::REFERENCE_BASES_KEY,
+        instance_method::invoke, reference_types::Failure,
+    };
+    let start = invoke!(env, vc, "getStart", "()I", &[])?.i()?;
+    let window=reference.getWindow().ok_or_else(||Failure(3,"java.lang.NullPointerException: Cannot invoke \"org.broadinstitute.hellbender.utils.SimpleInterval.getStart()\" because the return value of \"org.broadinstitute.hellbender.engine.ReferenceContext.getWindow()\" is null".into()))?.getStart();
+    // Populate ReferenceContext's cached sequence in its owning local frame.
+    let bases = reference.getBases(env)?;
+    let bases = env.auto_local(bases);
+    env.with_local_frame_returning_local(12, |env| {
+        let all = env.new_object("java/lang/String", "([B)V", &[(&*bases).into()])?;
+        let length = invoke!(env, &all, "length", "()I", &[])?.i()?;
+        let (from, to) = annotate(start, window, length);
+        let mut local = invoke!(
+            env,
+            &all,
+            "substring",
+            "(II)Ljava/lang/String;",
+            &[from.into(), to.into()]
+        )?
+        .l()?;
+        let n = padding(to - from);
+        if n > 0 {
+            let ns = env.new_string("N".repeat(n as usize))?;
+            local = invoke!(
+                env,
+                &local,
+                "concat",
+                "(Ljava/lang/String;)Ljava/lang/String;",
+                &[(&ns).into()]
+            )?
+            .l()?;
+        }
+        let key = string_key(env, REFERENCE_BASES_KEY)?;
+        Ok(env
+            .call_static_method(
+                "java/util/Collections",
+                "singletonMap",
+                "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Map;",
+                &[(&key).into(), (&local).into()],
+            )?
+            .l()?)
+    })
+}

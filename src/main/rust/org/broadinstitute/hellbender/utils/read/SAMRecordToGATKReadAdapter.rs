@@ -1,5 +1,6 @@
 //! GATK read accessors for SAMRecord. HTSJDK owns SAM/BAM/CRAM decoding and Java arrays.
 #![allow(non_snake_case)]
+use crate::gatk_exception::GATKException;
 use crate::reference_types::{Failure, HtsResult};
 use jni::sys::jvalue;
 use jni::{
@@ -75,6 +76,8 @@ impl ObjMethod {
 }
 pub(crate) struct Methods {
     flags: IntMethod,
+    set_duplicate: std::cell::OnceCell<JMethodID>,
+    set_attribute: std::cell::OnceCell<JMethodID>,
     mapq: IntMethod,
     start: IntMethod,
     end: IntMethod,
@@ -90,7 +93,16 @@ pub(crate) struct Methods {
     int_value: IntMethod,
     equals: JMethodID,
     rg: JMethodID,
+    edit_distance_tag: std::cell::OnceCell<(JMethodID, GlobalRef)>,
+    oa_tag: std::cell::OnceCell<GlobalRef>,
+    xm_tag: std::cell::OnceCell<GlobalRef>,
+    object_to_string: std::cell::OnceCell<JMethodID>,
+    byte_array_class: std::cell::OnceCell<GlobalRef>,
     optical_tag: std::cell::OnceCell<(JMethodID, GlobalRef)>,
+    original_qualities_tag: std::cell::OnceCell<(JMethodID, GlobalRef)>,
+    set_base_qualities: std::cell::OnceCell<JMethodID>,
+    string_empty: std::cell::OnceCell<JMethodID>,
+    fastq_to_phred: std::cell::OnceCell<(jni::objects::JStaticMethodID, GlobalRef)>,
     contains: JMethodID,
     n: GlobalRef,
     string_class: GlobalRef,
@@ -106,6 +118,8 @@ impl Methods {
             .l()?;
         let string_class = env.find_class("java/lang/String")?;
         Ok(Self {
+            set_duplicate: std::cell::OnceCell::new(),
+            set_attribute: std::cell::OnceCell::new(),
             flags: IntMethod::load(env, SAM, "getFlags")?,
             mapq: IntMethod::load(env, SAM, "getMappingQuality")?,
             start: IntMethod::load(env, SAM, "getAlignmentStart")?,
@@ -121,7 +135,16 @@ impl Methods {
             cigar_len: IntMethod::load(env, CIGAR, "getReadLength")?,
             int_value: IntMethod::load(env, "java/lang/Integer", "intValue")?,
             equals: env.get_method_id("java/lang/String", "equals", "(Ljava/lang/Object;)Z")?,
+            edit_distance_tag: std::cell::OnceCell::new(),
+            oa_tag: std::cell::OnceCell::new(),
+            xm_tag: std::cell::OnceCell::new(),
+            object_to_string: std::cell::OnceCell::new(),
+            byte_array_class: std::cell::OnceCell::new(),
             optical_tag: std::cell::OnceCell::new(),
+            original_qualities_tag: std::cell::OnceCell::new(),
+            set_base_qualities: std::cell::OnceCell::new(),
+            string_empty: std::cell::OnceCell::new(),
+            fastq_to_phred: std::cell::OnceCell::new(),
             rg: env.get_method_id(SAM, "getAttribute", "(S)Ljava/lang/Object;")?,
             contains: env.get_method_id(
                 CIGAR,
@@ -150,7 +173,7 @@ pub(crate) struct ReadData<'a, 'j> {
 }
 impl<'a, 'j> ReadData<'a, 'j> {
     pub(crate) fn getAttributeAsFloat(&mut self, name: Option<&str>) -> HtsResult<Option<f32>> {
-        use crate::java_stack_trace::{self, AtJavaSite, Site};
+        use crate::java_stack_trace::{AtJavaSite, Site};
         let site = |line| {
             Site::new(
                 "org.broadinstitute.hellbender.utils.read.SAMRecordToGATKReadAdapter",
@@ -198,17 +221,9 @@ impl<'a, 'j> ReadData<'a, 'j> {
                     env.throw(cause)?;
                     return Err(err);
                 }
-                let message = env.new_string(format!(
-                    "Attribute {} not of (or convertible to) type integer",
-                    name.unwrap_or("null")
-                ))?;
-                Err(java_stack_trace::wrap_native_cause(
-                    env,
-                    &cause,
-                    &message,
-                    java_stack_trace::READ_ATTRIBUTE_TYPE_MISMATCH,
-                    site(647),
-                )?)
+                // The upstream float accessor reports "integer" for this exception.
+                Err(GATKException::ReadAttributeTypeMismatch(name.unwrap_or("null"), "integer")
+                    .raise(env, &cause, site(647))?)
             }
             Err(e) => Err(e),
         }
@@ -310,31 +325,29 @@ impl<'a, 'j> ReadData<'a, 'j> {
         if object.is_null() {
             return Ok(None);
         }
-        Ok(Some(
-            self.env
-                .get_string(&jni::objects::JString::from(object))?
-                .into(),
-        ))
+        let value = jni::objects::JString::from(object);
+        // SAFETY: non-null String from String(byte[], Charset) or virtual
+        // Object.toString()Ljava/lang/String;. Keep JNI's CESU-8 conversion.
+        let text = unsafe { self.env.get_string_unchecked(&value)? };
+        Ok(Some(text.into()))
     }
 
     pub(crate) fn attribute_as_java_string(&mut self, tag: &str) -> HtsResult<JObject<'j>> {
-        let key = self.env.new_string(tag)?;
-        let value = self
-            .env
-            .call_method(
-                &self.obj,
-                "getAttribute",
-                "(Ljava/lang/String;)Ljava/lang/Object;",
-                &[(&key).into()],
-            )?
-            .l()?;
+        let value = self.checkedAttributeValue(tag, "getAttributeAsString", 654, 655)?;
         if value.is_null() {
             return Ok(value);
         }
         self.attribute_value_as_java_string(value)
     }
     fn attribute_value_as_java_string(&mut self, value: JObject) -> HtsResult<JObject<'j>> {
-        if self.env.is_instance_of(&value, "[B")? {
+        let array = &self.methods.byte_array_class;
+        if array.get().is_none() {
+            let class = self.env.find_class("[B")?;
+            let class = self.env.auto_local(class);
+            let _ = array.set(self.env.new_global_ref(&class)?);
+        }
+        let class: &jni::objects::JClass = array.get().expect("byte[]").as_obj().into();
+        if self.env.is_instance_of(&value, class)? {
             let charset = self
                 .env
                 .get_static_field(
@@ -349,17 +362,129 @@ impl<'a, 'j> ReadData<'a, 'j> {
                 &[(&value).into(), (&charset).into()],
             )?);
         }
-        Ok(self
-            .env
-            .call_method(value, "toString", "()Ljava/lang/String;", &[])?
-            .l()?)
+        self.objectString(&value)
     }
 
-    pub(crate) fn getReadGroup(&mut self) -> HtsResult<Option<String>> {
-        if !self.hasReadGroup()? {
-            return Ok(None);
+    fn objectString(&mut self, value: &JObject) -> HtsResult<JObject<'j>> {
+        let binding = &self.methods.object_to_string;
+        if binding.get().is_none() {
+            let id = self.env.get_method_id("java/lang/Object", "toString", "()Ljava/lang/String;")?;
+            let _ = binding.set(id);
         }
-        self.getAttributeAsString("RG")
+        // SAFETY: the receiver is a non-null Object, so virtual dispatch
+        // invokes its own no-argument toString implementation.
+        Ok(unsafe { callObject(self.env, value, *binding.get().expect("Object.toString"), &[])? })
+    }
+
+    pub(crate) fn cigarText(&mut self) -> HtsResult<jni::objects::JString<'j>> {
+        let cigar = self.getCigar()?;
+        if cigar.is_null() {
+            return Ok(self.env.new_string("*")?);
+        }
+        Ok(self.objectString(&cigar)?.into())
+    }
+
+    // The read is exclusively owned until addRead. A single lookup of
+    // the constant OQ tag covers hasAttribute and getAttributeAsString.
+    pub(crate) fn original_quality_string(&mut self) -> HtsResult<JObject<'j>> {
+        let value = self.attributeValue("OQ")?;
+        let string_class: &jni::objects::JClass = self.methods.string_class.as_obj().into();
+        if value.is_null() || self.env.is_instance_of(&value, string_class)? {
+            return Ok(value);
+        }
+        self.attribute_value_as_java_string(value)
+    }
+
+    pub(crate) fn empty_quality_string(&mut self, value: &JObject) -> HtsResult<bool> {
+        let cache = &self.methods.string_empty;
+        if cache.get().is_none() {
+            let _ = cache.set(self.env.get_method_id("java/lang/String", "isEmpty", "()Z")?);
+        }
+        // SAFETY: original_quality_string returned a non-null Java String.
+        Ok(unsafe { callBoolean(self.env, value, *cache.get().expect("String.isEmpty"), &[]) }?)
+    }
+
+    pub(crate) fn fastq_to_phred(&mut self, value: &JObject) -> HtsResult<JByteArray<'j>> {
+        let cache = &self.methods.fastq_to_phred;
+        if cache.get().is_none() {
+            let class = self.env.find_class("htsjdk/samtools/SAMUtils")?;
+            let method = self.env.get_static_method_id(&class, "fastqToPhred", "(Ljava/lang/String;)[B")?;
+            let _ = cache.set((method, self.env.new_global_ref(&class)?));
+        }
+        let (method, class) = cache.get().expect("SAMUtils.fastqToPhred");
+        let class: &jni::objects::JClass = class.as_obj().into();
+        // SAFETY: the retained class owns the method, whose sole argument
+        // is the non-null String returned by original_quality_string.
+        Ok(unsafe {
+            self.env.call_static_method_unchecked(
+                class, *method, jni::signature::ReturnType::Object,
+                &[jvalue { l: value.as_raw() }],
+            )
+        }?.l()?.into())
+    }
+
+    pub(crate) fn setBaseQualities(&mut self, qualities: &JByteArray) -> HtsResult<()> {
+        if !qualities.is_null() {
+            let bytes = self.env.convert_byte_array(qualities)?;
+            if let Some(negative) = bytes.into_iter().map(|b| b as i8).find(|&b| b < 0) {
+                self.env.throw_new(
+                    "java/lang/IllegalArgumentException",
+                    format!("Base quality score {negative} is invalid"),
+                )?;
+                return Err(jni::errors::Error::JavaException.into());
+            }
+        }
+        self.set_validated_base_qualities(qualities)
+    }
+
+    /// Store an array whose signed Java byte values have already been checked.
+    pub(crate) fn set_validated_base_qualities(&mut self, qualities: &JByteArray) -> HtsResult<()> {
+        self.cigar = None;
+        use jni::signature::{Primitive, ReturnType};
+        let cache = &self.methods.set_base_qualities;
+        if cache.get().is_none() {
+            let _ = cache.set(self.env.get_method_id(SAM, "setBaseQualities", "([B)V")?);
+        }
+        // SAFETY: the reader yields SAMRecords and the retained setter
+        // accepts exactly one Java byte array and returns void.
+        unsafe {
+            self.env.call_method_unchecked(
+                &self.obj,
+                *cache.get().expect("SAMRecord.setBaseQualities"),
+                ReturnType::Primitive(Primitive::Void),
+                &[jvalue {
+                    l: qualities.as_raw(),
+                }],
+            )
+        }?;
+        Ok(())
+    }
+    pub(crate) fn setIsDuplicate(&mut self, duplicate: bool) -> HtsResult<()> {
+        use jni::signature::{Primitive, ReturnType};
+        let method = match self.methods.set_duplicate.get() {
+            Some(&method) => method,
+            None => {
+                let method = self.env.get_method_id(SAM, "setDuplicateReadFlag", "(Z)V")?;
+                let _ = self.methods.set_duplicate.set(method);
+                method
+            }
+        };
+        // SAFETY: The reader supplies SAMRecord instances. The public virtual
+        // setter above accepts one boolean and returns void.
+        unsafe {
+            self.env.call_method_unchecked(
+                &self.obj,
+                method,
+                ReturnType::Primitive(Primitive::Void),
+                &[jvalue { z: duplicate.into() }],
+            )?;
+        }
+        if duplicate {
+            self.flags |= 0x400;
+        } else {
+            self.flags &= !0x400;
+        }
+        Ok(())
     }
     pub(crate) fn flags(&self) -> i32 {
         self.flags
@@ -380,6 +505,80 @@ impl<'a, 'j> ReadData<'a, 'j> {
         self.end = Some(end);
         Ok(end)
     }
+    /// Keep the integer value for string formatting. Both HTSJDK and
+    /// ReadConstants define NO_MAPPING_QUALITY as zero.
+    pub(crate) fn mappingQualityValue(&mut self) -> HtsResult<i32> {
+        self.methods.mapq.call(self.env, &self.obj)
+    }
+
+    pub(crate) fn mateIsUnmapped(&mut self) -> HtsResult<bool> {
+        use crate::java_stack_trace::Site;
+        if self.flags & 1 == 0 {
+            self.env.throw_new("java/lang/IllegalStateException", "Cannot get mate information for an unpaired read")?;
+            let error = Site::new("org.broadinstitute.hellbender.utils.Utils", "validate", "Utils.java", 814)
+                .propagates(self.env, jni::errors::Error::JavaException);
+            return Err(Site::new(
+                "org.broadinstitute.hellbender.utils.read.SAMRecordToGATKReadAdapter",
+                "mateIsUnmapped", "SAMRecordToGATKReadAdapter.java", 457,
+            ).propagates(self.env, error));
+        }
+        Ok(!self.mate_mapped()?)
+    }
+
+    // Both names are retained by the mapping checks on this record. The
+    // HTSJDK SAMRecord and BAMRecord getters return immutable String fields.
+    // OA writes only tags before handing the record to the writer.
+    pub(crate) fn mappedContig(&mut self) -> HtsResult<JObject<'j>> {
+        if let Some(name) = &self.reference {
+            return Ok(self.env.new_local_ref(name)?);
+        }
+        self.getContig()
+    }
+    pub(crate) fn mappedMateContig(&mut self) -> HtsResult<JObject<'j>> {
+        if let Some(name) = &self.mate_reference {
+            return Ok(self.env.new_local_ref(name)?);
+        }
+        self.methods.mate_reference.call(self.env, &self.obj)
+    }
+
+    pub(crate) fn setStringAttribute(&mut self, tag: &str, value: &JObject) -> HtsResult<()> {
+        use jni::signature::{Primitive, ReturnType};
+        // Only the immutable tag names may be shared across records.
+        let key = match tag {
+            "OA" => Some(&self.methods.oa_tag),
+            "XM" => Some(&self.methods.xm_tag),
+            _ => None,
+        };
+        let local;
+        let key = if let Some(binding) = key {
+            if binding.get().is_none() {
+                let name = self.env.auto_local(self.env.new_string(tag)?);
+                let _ = binding.set(self.env.new_global_ref(&name)?);
+            }
+            binding.get().expect("SAM attribute key").as_obj()
+        } else {
+            local = JObject::from(self.env.new_string(tag)?);
+            &local
+        };
+        let cache = &self.methods.set_attribute;
+        if cache.get().is_none() {
+            let method = self.env.get_method_id(
+                SAM, "setAttribute", "(Ljava/lang/String;Ljava/lang/Object;)V",
+            )?;
+            let _ = cache.set(method);
+        }
+        // SAFETY: The virtual SAMRecord setter accepts the String key
+        // and Object value in this order and has a void result.
+        unsafe {
+            self.env.call_method_unchecked(
+                &self.obj, *cache.get().expect("SAMRecord.setAttribute"),
+                ReturnType::Primitive(Primitive::Void),
+                &[jvalue { l: key.as_raw() }, jvalue { l: value.as_raw() }],
+            )?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn getMappingQuality(&mut self) -> HtsResult<u8> {
         Ok(self.methods.mapq.call(self.env, &self.obj)? as u8)
     }
@@ -536,12 +735,35 @@ impl<'a, 'j> ReadData<'a, 'j> {
         self.copyArray(self.methods.quals)
     }
 
+    fn checkedAttributeValue(
+        &mut self,
+        name: &str,
+        method: &'static str,
+        validation_line: i32,
+        lookup_line: i32,
+    ) -> HtsResult<JObject<'j>> {
+        use crate::java_stack_trace::{AtJavaSite, Site};
+        let site = |line| Site::new(
+            "org.broadinstitute.hellbender.utils.read.SAMRecordToGATKReadAdapter",
+            method,
+            "SAMRecordToGATKReadAdapter.java",
+            line,
+        );
+        crate::read_utils::assertAttributeNameIsLegal(self.env, Some(name))
+            .at_pending(self.env, site(validation_line))?;
+        self.attributeValue(name).at_pending(self.env, site(lookup_line))
+    }
+
     fn attributeValue(&mut self, name: &str) -> HtsResult<JObject<'j>> {
-        // The optical-duplicate filter always passes the same immutable String.
+        // Optical duplicate, original quality and edit distance use fixed tags.
         // Cache its JNI binding for this traversal only. Attribute values still
         // come from each record via the original virtual getAttribute(String).
-        if name == "OD" {
-            let binding = &self.methods.optical_tag;
+        if let Some(binding) = match name {
+            "NM" => Some(&self.methods.edit_distance_tag),
+            "OD" => Some(&self.methods.optical_tag),
+            "OQ" => Some(&self.methods.original_qualities_tag),
+            _ => None,
+        } {
             if binding.get().is_none() {
                 let key = self.env.auto_local(self.env.new_string(name)?);
                 let key = self.env.new_global_ref(&key)?;
@@ -550,7 +772,7 @@ impl<'a, 'j> ReadData<'a, 'j> {
                 )?;
                 let _ = binding.set((id, key));
             }
-            let (id, key) = binding.get().expect("initialized optical tag");
+            let (id, key) = binding.get().expect("initialized SAM tag");
             // SAFETY: SamReader yields SAMRecords, and the retained String
             // and object result match the method descriptor resolved above.
             return Ok(unsafe {
@@ -570,7 +792,12 @@ impl<'a, 'j> ReadData<'a, 'j> {
     }
 
     pub(crate) fn getAttributeAsInteger(&mut self, name: &str) -> HtsResult<Option<i32>> {
-        let value = self.attributeValue(name)?;
+        use crate::java_stack_trace::{AtJavaSite, Site};
+        let site = |line| Site::new(
+            "org.broadinstitute.hellbender.utils.read.SAMRecordToGATKReadAdapter",
+            "getAttributeAsInteger", "SAMRecordToGATKReadAdapter.java", line,
+        );
+        let value = self.checkedAttributeValue(name, "getAttributeAsInteger", 612, 613)?;
         if value.is_null() {
             return Ok(None);
         }
@@ -581,14 +808,14 @@ impl<'a, 'j> ReadData<'a, 'j> {
         }
         let text = self
             .env
-            .call_method(value, "toString", "()Ljava/lang/String;", &[])?
+            .call_method(value, "toString", "()Ljava/lang/String;", &[]).at_pending(self.env, site(623))?
             .l()?;
         match self.env.call_static_method(
             "java/lang/Integer",
             "parseInt",
             "(Ljava/lang/String;)I",
             &[(&text).into()],
-        ) {
+        ).at_pending(self.env, site(623)) {
             Ok(v) => Ok(Some(v.i()?)),
             Err(e) if self.env.exception_check()? => {
                 let thrown = self.env.exception_occurred()?;
@@ -597,17 +824,18 @@ impl<'a, 'j> ReadData<'a, 'j> {
                     .env
                     .is_instance_of(&thrown, "java/lang/NumberFormatException")?
                 {
-                    return Err(Failure(3, format!("org.broadinstitute.hellbender.exceptions.GATKException$ReadAttributeTypeMismatch: Attribute {name} not of (or convertible to) type integer")));
+                    return Err(GATKException::ReadAttributeTypeMismatch(name, "integer")
+                        .raise(self.env, &thrown, site(626))?);
                 }
                 self.env.throw(thrown)?;
-                Err(e.into())
+                Err(e)
             }
-            Err(e) => Err(e.into()),
+            Err(e) => Err(e),
         }
     }
 
     pub(crate) fn getAttributeAsByteArray(&mut self, name: &str) -> HtsResult<Option<Vec<u8>>> {
-        let raw = self.attributeValue(name)?;
+        let raw = self.checkedAttributeValue(name, "getAttributeAsByteArray", 668, 669)?;
         if raw.is_null() {
             return Ok(None);
         }
@@ -631,7 +859,12 @@ impl<'a, 'j> ReadData<'a, 'j> {
                 )?
                 .l()?
         } else {
-            return Err(Failure(3, format!("org.broadinstitute.hellbender.exceptions.GATKException$ReadAttributeTypeMismatch: Attribute {name} not of (or convertible to) type byte array")));
+            let site = crate::java_stack_trace::Site::new(
+                "org.broadinstitute.hellbender.utils.read.SAMRecordToGATKReadAdapter",
+                "getAttributeAsByteArray", "SAMRecordToGATKReadAdapter.java", 684,
+            );
+            return Err(GATKException::ReadAttributeTypeMismatch(name, "byte array")
+                .raise(self.env, &JObject::null(), site)?);
         };
         Ok(Some(self.env.convert_byte_array(JByteArray::from(bytes))?))
     }

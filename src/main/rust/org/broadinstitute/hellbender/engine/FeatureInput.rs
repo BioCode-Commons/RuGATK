@@ -6,7 +6,7 @@ use crate::reference_types::{text, HtsResult};
 use jni::JNIEnv;
 
 #[derive(Clone, Copy)]
-pub(crate) struct FeatureInput<'a> {
+pub struct FeatureInput<'a> {
     raw: &'a str,
     tag: Option<&'a str>,
 }
@@ -14,7 +14,7 @@ pub(crate) struct FeatureInput<'a> {
 impl<'a> FeatureInput<'a> {
     /// Barclay has validated the tag and its attributes during argument parsing.
     /// Only the name is part of FeatureInput.toString(), never the attributes.
-    pub(crate) fn from_argument(raw: &'a str, tag: Option<&'a str>) -> Self {
+    pub fn from_argument(raw: &'a str, tag: Option<&'a str>) -> Self {
         Self {
             raw,
             tag: tag.map(|t| t.split_once(',').map_or(t, |(name, _)| name)),
@@ -38,6 +38,9 @@ impl<'a> FeatureInput<'a> {
         Ok(Self::named(self.raw, name))
     }
 
+    pub(crate) fn getTag(self) -> Option<&'a str> {
+        self.tag
+    }
     pub(crate) fn getFeaturePath(self) -> &'a str {
         self.raw
     }

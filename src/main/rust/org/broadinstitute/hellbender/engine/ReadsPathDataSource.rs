@@ -2,7 +2,8 @@
 use crate::reference_types::get_sequences;
 use crate::{
     reference_types::{dictionary, pending, Failure, HtsResult},
-    sam_record_read::{callBoolean, callObject, Methods, ReadData},
+    sam_record_read::{Methods, ReadData},
+    sam_record_to_read_iterator::SAMRecordToReadIterator,
 };
 use jni::{
     objects::{GlobalRef, JMethodID, JObject},
@@ -167,17 +168,18 @@ fn records(
 ) -> HtsResult<()> {
     let result = (|| -> HtsResult<()> {
         let methods = Methods::new(env)?;
-        let has = env.get_method_id("java/util/Iterator", "hasNext", "()Z")?;
-        let next = env.get_method_id("java/util/Iterator", "next", "()Ljava/lang/Object;")?;
-        // SAFETY: SamReader.iterator returns a java.util.Iterator of SAMRecord. Both method IDs are resolved for the specified signatures.
-        while unsafe {
-            callBoolean(env, &it, has, &[])
-        }?
-        {
+        let reads = SAMRecordToReadIterator::new(env, &it, &methods)?;
+        let reads = reads.iterator();
+        while reads.hasNext(env)? {
             env.with_local_frame(40, |env| -> HtsResult<()> {
-                let obj = unsafe { callObject(env, &it, next, &[]) }
-                    .map_err(|err| if unbounded { format_error(env, err.into(), FormatErrorSite::UnboundedNext) } else { err.into() })?;
-                visit(&mut ReadData::new(env, &methods, obj)?)
+                let mut read = reads.next(env, |env, error| {
+                    if unbounded {
+                        format_error(env, error, FormatErrorSite::UnboundedNext)
+                    } else {
+                        error
+                    }
+                })?;
+                visit(&mut read)
             })?;
         }
         Ok(())

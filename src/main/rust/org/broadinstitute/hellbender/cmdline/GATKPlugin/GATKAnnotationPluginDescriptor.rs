@@ -142,7 +142,7 @@ impl Default for AnnotationArguments {
     }
 }
 
-fn doubleValue(env: &mut JNIEnv, name: &str, raw: &str) -> HtsResult<f64> {
+pub(crate) fn doubleValue(env: &mut JNIEnv, name: &str, raw: &str) -> HtsResult<f64> {
     let value = env.new_string(raw)?;
     let number = match env.call_static_method(
         "java/lang/Double",

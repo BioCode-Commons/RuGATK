@@ -24,28 +24,28 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     let result = match mode {
-        "SplitCRAM" | "DumpTabixIndex" => {
+        "SplitCRAM" | "DumpTabixIndex" | "PrintFileDiagnostics" => {
             let lock = concat!(include_str!("reference-release.sha256"),include_str!("read-release.sha256"),
                 include_str!("header-release.sha256"),include_str!("cloud-release.sha256"),include_str!("cram-stream-release.sha256"));
             reference_jvm::with_tool_dependencies(lock, false, |env| {
-                Ok(if mode == "DumpTabixIndex" {
+                Ok(if mode == "PrintFileDiagnostics" {
+                    gatk_rs::print_file_diagnostics::run_worker_os(env, args)
+                } else if mode == "DumpTabixIndex" {
                     gatk_rs::dump_tabix_index::run_worker_os(env, args)
                 } else {
                     gatk_rs::split_cram::run_worker_os(env, args)
                 })
             })
         }
+        "GenotypeGVCFs" => {
+            let lock = reference_jvm::pinned_jvm::GENOTYPE_GVCFS_COMMAND;
+            reference_jvm::with_tool_dependencies(lock, false, |env| {
+                Ok(gatk_rs::genotype_gvcfs_cli::run_worker_os(env, args))
+            })
+        }
         "GenomicsDBImport" => {
             // Even an import with only -V and a relative output path needs the native library.
-            let lock = concat!(
-                include_str!("reference-release.sha256"),
-                include_str!("read-release.sha256"),
-                include_str!("header-release.sha256"),
-                include_str!("feature-release.sha256"),
-                include_str!("cloud-release.sha256"),
-                include_str!("genomicsdb-release.sha256"),
-                include_str!("genomicsdb-usage.sha256")
-            );
+            let lock = reference_jvm::pinned_jvm::GENOMICS_DB_IMPORT_COMMAND;
             reference_jvm::with_tool_dependencies(lock, false, |env| {
                 let code = gatk_rs::genomicsdb_import_cli::run_worker_status(env, args);
                 if code != 0 {

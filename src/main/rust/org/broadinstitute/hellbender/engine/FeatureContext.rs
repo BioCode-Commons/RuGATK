@@ -63,3 +63,46 @@ impl<'a> FeatureContext<'a> {
         features.filter_map(move |(position, record)| (position == start).then_some(record))
     }
 }
+
+/// Resolve the input for each request. An annotation queries its context
+/// interval (which can span several bases) and then filters on featureStart.
+/// The Java list retains the records when a subsequent query evicts them.
+impl feature_manager::FeatureManager {
+    pub fn getValuesAtStart<'j>(
+        &mut self,
+        env: &mut JNIEnv<'j>,
+        path: Option<&str>,
+        tag: Option<&str>,
+        interval: Option<&SimpleInterval>,
+        featureStart: i32,
+    ) -> HtsResult<jni::objects::JObject<'j>> {
+        env.with_local_frame_returning_local(32, |env| {
+            let Some(loc) = interval else {
+                return Ok(env
+                    .call_static_method(
+                        "java/util/Collections",
+                        "emptyList",
+                        "()Ljava/util/List;",
+                        &[],
+                    )?
+                    .l()?);
+            };
+            let source = path
+                .map(|p| self.lookupDataSource(env, p, tag))
+                .transpose()?;
+            let context = FeatureContext::new(source, Some(loc));
+            let records = context.getValuesAtStart(env, featureStart)?;
+            let list = env.new_object("java/util/ArrayList", "()V", &[])?;
+            for item in records {
+                crate::instance_method::invoke!(
+                    env,
+                    &list,
+                    "add",
+                    "(Ljava/lang/Object;)Z",
+                    &[item.as_obj().into()]
+                )?;
+            }
+            Ok(list)
+        })
+    }
+}

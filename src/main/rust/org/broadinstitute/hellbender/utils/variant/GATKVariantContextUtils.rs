@@ -113,6 +113,7 @@ pub(crate) fn createVCFWriter<'j>(
     createMD5: bool,
     options: &[&str],
 ) -> HtsResult<JObject<'j>> {
+    use crate::java_stack_trace::{AtJavaSite, Site};
     const BUILDER: &str = "htsjdk/variant/variantcontext/writer/VariantContextWriterBuilder";
     const OUTPUT_TYPE: &str =
         "htsjdk/variant/variantcontext/writer/VariantContextWriterBuilder$OutputType";
@@ -184,7 +185,11 @@ pub(crate) fn createVCFWriter<'j>(
             "build",
             "()Lhtsjdk/variant/variantcontext/writer/VariantContextWriter;",
             &[],
-        )?
+        )
+        .at_pending(env, Site::new(
+            "org.broadinstitute.hellbender.utils.variant.GATKVariantContextUtils",
+            "createVCFWriter", "GATKVariantContextUtils.java", 128,
+        ))?
         .l()?)
 }
 
@@ -719,7 +724,7 @@ const ASSIGNMENT: &str =
 const ASSIGNMENT_SIG: &str =
     "Lorg/broadinstitute/hellbender/tools/walkers/genotyper/GenotypeAssignmentMethod;";
 
-fn hasHetNonRef(env: &mut JNIEnv, genotypes: &JObject) -> Result<bool> {
+pub(crate) fn hasHetNonRef(env: &mut JNIEnv, genotypes: &JObject) -> Result<bool> {
     let it = env
         .call_method(genotypes, "iterator", "()Ljava/util/Iterator;", &[])?
         .l()?;
@@ -740,7 +745,7 @@ fn hasHetNonRef(env: &mut JNIEnv, genotypes: &JObject) -> Result<bool> {
     Ok(false)
 }
 
-fn biallelic_alleles<'j>(env: &mut JNIEnv<'j>, vc: &JObject, alt: &JObject) -> Result<JObject<'j>> {
+pub(crate) fn biallelic_alleles<'j>(env: &mut JNIEnv<'j>, vc: &JObject, alt: &JObject) -> Result<JObject<'j>> {
     let reference = env
         .call_method(
             vc,
@@ -1825,6 +1830,102 @@ pub(crate) mod germline {
         sync::{Mutex, OnceLock},
     };
 
+    pub(crate) fn contextMatchesLoc(env: &mut JNIEnv, vc: &JObject, loc: &JObject) -> Result<bool> {
+        Ok(loc.is_null()
+            || invoke!(env, loc, "getStart", "()I", &[])?.i()?
+                == invoke!(env, vc, "getStart", "()I", &[])?.i()?)
+    }
+
+    fn inconsistent_reference(
+        env: &mut JNIEnv,
+        vc: &JObject,
+        first: &JObject,
+        next: &JObject,
+    ) -> Result<()> {
+        let contig = invoke!(env, vc, "getContig", "()Ljava/lang/String;", &[])?.l()?;
+        let start = invoke!(env, vc, "getStart", "()I", &[])?.i()?;
+        let boxed = env
+            .call_static_method(
+                "java/lang/Integer",
+                "valueOf",
+                "(I)Ljava/lang/Integer;",
+                &[start.into()],
+            )?
+            .l()?;
+        let values = env.new_object_array(4, "java/lang/Object", JObject::null())?;
+        for (i, v) in [&contig, &boxed, first, next].into_iter().enumerate() {
+            env.set_object_array_element(&values, i as i32, v)?;
+        }
+        let fmt=env.new_string("The provided variant file(s) have inconsistent references for the same position(s) at %s:%d, %s vs. %s")?;
+        let msg = env
+            .call_static_method(
+                "java/lang/String",
+                "format",
+                "(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;",
+                &[(&fmt).into(), (&values).into()],
+            )?
+            .l()?;
+        let error = env.new_object(
+            "java/lang/IllegalStateException",
+            "(Ljava/lang/String;)V",
+            &[(&msg).into()],
+        )?;
+        env.throw(jni::objects::JThrowable::from(error))?;
+        Err(jni::errors::Error::JavaException)
+    }
+
+    /// Select the longest aligned reference. Equal-length matches retain the
+    /// first HTSJDK object; a different sequence at that length is an error.
+    pub(crate) fn determineReferenceAllele<'j>(
+        env: &mut JNIEnv<'j>,
+        vcs: &JObject,
+        matches: impl Fn(&mut JNIEnv, &JObject) -> Result<bool>,
+    ) -> Result<JObject<'j>> {
+        let it = invoke!(env, vcs, "iterator", "()Ljava/util/Iterator;", &[])?.l()?;
+        let it = env.auto_local(it);
+        let mut selected: Option<jni::objects::AutoLocal<'j, JObject<'j>>> = None;
+        while invoke!(env, &*it, "hasNext", "()Z", &[])?.z()? {
+            let vc = invoke!(env, &*it, "next", "()Ljava/lang/Object;", &[])?.l()?;
+            let vc = env.auto_local(vc);
+            if !matches(env, &vc)? {
+                continue;
+            }
+            let allele = invoke!(
+                env,
+                &*vc,
+                "getReference",
+                "()Lhtsjdk/variant/variantcontext/Allele;",
+                &[]
+            )?
+            .l()?;
+            let allele = env.auto_local(allele);
+            if let Some(first) = &selected {
+                let old = invoke!(env, &**first, "length", "()I", &[])?.i()?;
+                let new = invoke!(env, &*allele, "length", "()I", &[])?.i()?;
+                if old == new
+                    && !invoke!(
+                        env,
+                        &**first,
+                        "equals",
+                        "(Ljava/lang/Object;)Z",
+                        &[(&*allele).into()]
+                    )?
+                    .z()?
+                {
+                    inconsistent_reference(env, &vc, first, &allele)?;
+                }
+                if old >= new {
+                    continue;
+                }
+            }
+            selected = Some(allele);
+        }
+        Ok(match selected {
+            Some(v) => v.forget(),
+            None => JObject::null(),
+        })
+    }
+
     fn noCallAlleles<'j>(env: &mut JNIEnv<'j>, ploidy: i32) -> Result<JObject<'j>> {
         // Reuse the immutable list wherever it is still observable; do not
         // keep a class loader alive or share alleles across class loaders.
@@ -1890,7 +1991,7 @@ pub(crate) mod germline {
         }
     }
 
-    fn bestMatchToOriginalGT<'j>(
+    pub(crate) fn bestMatchToOriginalGT<'j>(
         env: &mut JNIEnv<'j>,
         targets: &JObject,
         original: &JObject,
@@ -1938,7 +2039,7 @@ pub(crate) mod germline {
         Ok(best)
     }
 
-    fn set_no_call(env: &mut JNIEnv, builder: &JObject, ploidy: i32) -> Result<()> {
+    pub(crate) fn set_no_call(env: &mut JNIEnv, builder: &JObject, ploidy: i32) -> Result<()> {
         let calls = noCallAlleles(env, ploidy)?;
         invoke!(
             env,
@@ -1950,13 +2051,39 @@ pub(crate) mod germline {
         Ok(())
     }
 
+    /// Common preamble for non-SET_TO_NO_CALL assignments when GQ is zero.
+    pub(crate) fn clearIfNoData(
+        env: &mut JNIEnv,
+        builder: &JObject,
+        original: &JObject,
+        ploidy: i32,
+    ) -> Result<bool> {
+        if invoke!(env, original, "isHomRef", "()Z", &[])?.z()?
+            || invoke!(env, original, "isNoCall", "()Z", &[])?.z()?
+        {
+            set_no_call(env, builder, ploidy)?;
+            if invoke!(env, original, "getDP", "()I", &[])?.i()? == 0 {
+                for name in ["noPL", "noDP", "noAD", "noGQ", "noAttributes"] {
+                    env.call_method(
+                        builder,
+                        name,
+                        "()Lhtsjdk/variant/variantcontext/GenotypeBuilder;",
+                        &[],
+                    )?;
+                }
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(crate) fn makeGenotypeCall(
         env: &mut JNIEnv,
         ploidy: i32,
         builder: &JObject,
         best_match: bool,
         targets: &JObject,
-        original: &JObject,
+        view: &crate::genotype_gvcfs_engine::GenotypeView,
         linked: &AlleleList,
     ) -> Result<()> {
         use jni::objects::JIntArray;
@@ -1965,22 +2092,10 @@ pub(crate) mod germline {
         }
         // Both the original FastGenotype and a GenotypeBuilder copy report
         // missing GQ and DP as -1. Zero therefore implies presence.
-        if invoke!(env, original, "getGQ", "()I", &[])?.i()? == 0 {
-            if invoke!(env, original, "isHomRef", "()Z", &[])?.z()?
-                || invoke!(env, original, "isNoCall", "()Z", &[])?.z()?
-            {
-                set_no_call(env, builder, ploidy)?;
-                if invoke!(env, original, "getDP", "()I", &[])?.i()? == 0 {
-                    for name in ["noPL", "noDP", "noAD", "noGQ", "noAttributes"] {
-                        env.call_method(
-                            builder,
-                            name,
-                            "()Lhtsjdk/variant/variantcontext/GenotypeBuilder;",
-                            &[],
-                        )?;
-                    }
-                    return Ok(());
-                }
+        let original = view.object();
+        if view.quality(env)? == 0 {
+            if clearIfNoData(env, builder, original, ploidy)? {
+                return Ok(());
             }
             if !invoke!(env, original, "hasPL", "()Z", &[])?.z()? {
                 return set_no_call(env, builder, ploidy);
@@ -1992,7 +2107,7 @@ pub(crate) mod germline {
                 return set_no_call(env, builder, ploidy);
             }
         }
-        let old = invoke!(env, original, "getAlleles", "()Ljava/util/List;", &[])?.l()?;
+        let old = view.alleles(env)?;
         let calls = bestMatchToOriginalGT(env, targets, &old, linked)?;
         invoke!(
             env,
@@ -2003,6 +2118,129 @@ pub(crate) mod germline {
         )?;
         Ok(())
     }
+}
+
+/// Project onto a single reference allele, retaining only sample, DP and GQ.
+pub fn subsetToRefOnly<'j>(
+    env: &mut JNIEnv<'j>,
+    vc: &JObject,
+    defaultPloidy: i32,
+) -> crate::reference_types::HtsResult<JObject<'j>> {
+    use crate::{
+        instance_method::invoke,
+        reference_types::{Failure, HtsResult},
+    };
+    if defaultPloidy < 1 {
+        return Err(Failure(3,format!("java.lang.IllegalArgumentException: defaultPloidy must be >= 1 but got {defaultPloidy}")));
+    }
+    if vc.is_null() {
+        return Err(Failure(3,"java.lang.NullPointerException: Cannot invoke \"htsjdk.variant.variantcontext.VariantContext.getGenotypes()\" because \"vc\" is null".into()));
+    }
+    env.with_local_frame_returning_local(16, |env| {
+        let old = invoke!(
+            env,
+            vc,
+            "getGenotypes",
+            "()Lhtsjdk/variant/variantcontext/GenotypesContext;",
+            &[]
+        )?
+        .l()?;
+        if invoke!(env, &old, "isEmpty", "()Z", &[])?.z()? {
+            return Ok(old);
+        }
+        let count = invoke!(env, &old, "size", "()I", &[])?.i()?;
+        let out = env
+            .call_static_method(
+                "htsjdk/variant/variantcontext/GenotypesContext",
+                "create",
+                "(I)Lhtsjdk/variant/variantcontext/GenotypesContext;",
+                &[count.into()],
+            )?
+            .l()?;
+        let reference = invoke!(
+            env,
+            vc,
+            "getReference",
+            "()Lhtsjdk/variant/variantcontext/Allele;",
+            &[]
+        )?
+        .l()?;
+        let pair = env.new_object_array(2, "htsjdk/variant/variantcontext/Allele", &reference)?;
+        let diploid = env
+            .call_static_method(
+                "java/util/Arrays",
+                "asList",
+                "([Ljava/lang/Object;)Ljava/util/List;",
+                &[(&pair).into()],
+            )?
+            .l()?;
+        let it = invoke!(env, &old, "iterator", "()Ljava/util/Iterator;", &[])?.l()?;
+        let builder = env.find_class("htsjdk/variant/variantcontext/GenotypeBuilder")?;
+        while invoke!(env, &it, "hasNext", "()Z", &[])?.z()? {
+            env.with_local_frame(12, |env| -> HtsResult<()> {
+                let g = invoke!(env, &it, "next", "()Ljava/lang/Object;", &[])?.l()?;
+                let p = invoke!(env, &g, "getPloidy", "()I", &[])?.i()?;
+                let p = if p == 0 { defaultPloidy } else { p };
+                let copies;
+                let alleles = if p == 2 {
+                    &diploid
+                } else {
+                    copies = env
+                        .call_static_method(
+                            "java/util/Collections",
+                            "nCopies",
+                            "(ILjava/lang/Object;)Ljava/util/List;",
+                            &[p.into(), (&reference).into()],
+                        )?
+                        .l()?;
+                    &copies
+                };
+                let sample = invoke!(env, &g, "getSampleName", "()Ljava/lang/String;", &[])?.l()?;
+                let gb = env.new_object(
+                    &builder,
+                    "(Ljava/lang/String;Ljava/util/List;)V",
+                    &[(&sample).into(), alleles.into()],
+                )?;
+                if invoke!(env, &g, "hasDP", "()Z", &[])?.z()? {
+                    let dp = invoke!(env, &g, "getDP", "()I", &[])?.i()?;
+                    invoke!(
+                        env,
+                        &gb,
+                        "DP",
+                        "(I)Lhtsjdk/variant/variantcontext/GenotypeBuilder;",
+                        &[dp.into()]
+                    )?;
+                }
+                if invoke!(env, &g, "hasGQ", "()Z", &[])?.z()? {
+                    let gq = invoke!(env, &g, "getGQ", "()I", &[])?.i()?;
+                    invoke!(
+                        env,
+                        &gb,
+                        "GQ",
+                        "(I)Lhtsjdk/variant/variantcontext/GenotypeBuilder;",
+                        &[gq.into()]
+                    )?;
+                }
+                let item = invoke!(
+                    env,
+                    &gb,
+                    "make",
+                    "()Lhtsjdk/variant/variantcontext/Genotype;",
+                    &[]
+                )?
+                .l()?;
+                invoke!(
+                    env,
+                    &out,
+                    "add",
+                    "(Lhtsjdk/variant/variantcontext/Genotype;)Z",
+                    &[(&item).into()]
+                )?;
+                Ok(())
+            })?;
+        }
+        Ok(out)
+    })
 }
 
 /// The two-alternate special case tests the first two positions in input order.
@@ -2066,4 +2304,145 @@ pub fn isProperlyPolymorphic(
 
 pub fn reverseTrimAlleles<'j>(env: &mut JNIEnv<'j>, inputVC: &JObject) -> Result<JObject<'j>> {
     trimAlleles(env, inputVC, false, true)
+}
+/// Tandem-repeat helpers for the VariantContext overload.
+pub mod tandem {
+    use crate::{instance_method::invoke, reference_types::HtsResult};
+    use jni::{
+        objects::{JByteArray, JObject},
+        JNIEnv,
+    };
+
+    pub fn findRepeatedSubstring(bases: &[u8]) -> usize {
+        for length in 1..=bases.len() {
+            let prefix = &bases[..length];
+            // Arrays.copyOfRange pads a short final piece with zero bytes.
+            if bases[length..].chunks(length).all(|piece| {
+                prefix.starts_with(piece) && prefix[piece.len()..].iter().all(|&b| b == 0)
+            }) {
+                return length;
+            }
+        }
+        bases.len() + 1
+    }
+
+    fn findNumberOfRepetitions(unit: &[u8], bases: &[u8]) -> i32 {
+        bases
+            .chunks_exact(unit.len())
+            .take_while(|chunk| *chunk == unit)
+            .count() as i32
+    }
+
+    pub fn getNumTandemRepeatUnitsForBases(
+        reference: &[u8],
+        alternate: &[u8],
+        remaining: &[u8],
+    ) -> ([i32; 2], Vec<u8>) {
+        let longer = if alternate.len() > reference.len() {
+            alternate
+        } else {
+            reference
+        };
+        let size = findRepeatedSubstring(longer);
+        let unit = if longer.is_empty() {
+            vec![0]
+        } else {
+            longer[..size].to_vec()
+        };
+        let existing = findNumberOfRepetitions(&unit, reference);
+        let counts = [reference, alternate].map(|a| {
+            findNumberOfRepetitions(&unit, &[a, remaining].concat()).wrapping_sub(existing)
+        });
+        (counts, unit)
+    }
+
+    fn withoutPad(env: &mut JNIEnv, a: &JObject) -> HtsResult<Vec<u8>> {
+        env.with_local_frame(4, |env| {
+            let bases = invoke!(env, a, "getBases", "()[B", &[])?.l()?;
+            let length = invoke!(env, a, "length", "()I", &[])?.i()?;
+            let bytes = env
+                .call_static_method(
+                    "java/util/Arrays",
+                    "copyOfRange",
+                    "([BII)[B",
+                    &[(&bases).into(), 1.into(), length.into()],
+                )?
+                .l()?;
+            Ok(env.convert_byte_array(JByteArray::from(bytes))?)
+        })
+    }
+
+    pub struct TandemRepeatUnits {
+        pub lengths: Vec<i32>,
+        pub repeatUnit: Vec<u8>,
+    }
+
+    pub fn getNumTandemRepeatUnits(
+        env: &mut JNIEnv,
+        vc: &JObject,
+        remaining: &[u8],
+    ) -> HtsResult<Option<TandemRepeatUnits>> {
+        env.with_local_frame(8, |env| {
+            let reference = invoke!(
+                env,
+                vc,
+                "getReference",
+                "()Lhtsjdk/variant/variantcontext/Allele;",
+                &[]
+            )?
+            .l()?;
+            let alternates =
+                invoke!(env, vc, "getAlternateAlleles", "()Ljava/util/List;", &[])?.l()?;
+            let size = invoke!(env, &alternates, "size", "()I", &[])?.i()?;
+            let refLength = invoke!(env, &reference, "length", "()I", &[])?.i()?;
+            let mut found = false;
+            for i in 0..size {
+                let alt = invoke!(
+                    env,
+                    &alternates,
+                    "get",
+                    "(I)Ljava/lang/Object;",
+                    &[i.into()]
+                )?
+                .l()?;
+                let alt = env.auto_local(alt);
+                if invoke!(env, &*alt, "length", "()I", &[])?.i()? != refLength {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return Ok(None);
+            }
+            let reference = withoutPad(env, &reference)?;
+            let mut lengths = Vec::with_capacity(size as usize + 1);
+            let mut repeatUnit = Vec::new();
+            for i in 0..size {
+                let alt = invoke!(
+                    env,
+                    &alternates,
+                    "get",
+                    "(I)Ljava/lang/Object;",
+                    &[i.into()]
+                )?
+                .l()?;
+                let alt = env.auto_local(alt);
+                let alternate = withoutPad(env, &alt)?;
+                let ([r, a], unit) =
+                    getNumTandemRepeatUnitsForBases(&reference, &alternate, remaining);
+                if r == 0 || a == 0 {
+                    return Ok(None);
+                }
+                if lengths.is_empty() {
+                    lengths.push(r);
+                }
+                lengths.push(a);
+                repeatUnit = unit;
+            }
+            Ok(Some(TandemRepeatUnits {
+                lengths,
+                repeatUnit,
+            }))
+        })
+    }
 }

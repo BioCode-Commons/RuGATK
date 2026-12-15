@@ -42,19 +42,7 @@ pub(crate) fn test(
     sam_header: &jni::objects::JObject,
     terms: &[(String, String)],
 ) -> crate::reference_types::HtsResult<bool> {
-    let Some(group) = read.getReadGroup()? else {
-        return Ok(true);
-    };
-    let id = read.env.new_string(group)?;
-    let row = read
-        .env
-        .call_method(
-            sam_header,
-            "getReadGroup",
-            "(Ljava/lang/String;)Lhtsjdk/samtools/SAMReadGroupRecord;",
-            &[(&id).into()],
-        )?
-        .l()?;
+    let row = crate::read_utils::getSAMReadGroupRecord(read, sam_header)?;
     if row.is_null() {
         return Ok(true);
     }

@@ -7,8 +7,7 @@
 
 #[path = "PairHMMModel.rs"]
 mod model;
-#[path = "../QualityUtils.rs"]
-mod quality_utils;
+use crate::quality_utils;
 
 pub use crate::math_utils::Log10Math;
 #[path = "JdkMath.rs"]

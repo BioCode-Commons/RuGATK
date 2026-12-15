@@ -34,14 +34,22 @@ pub(crate) struct FlowBasedTPAttributeValidReadFilter(pub(crate) i32);
 
 impl FlowBasedTPAttributeValidReadFilter {
     pub(crate) fn test(&self, read: &mut ReadData) -> HtsResult<bool> {
-        flow_hmer_helper::test(read, self)
+        use crate::java_stack_trace::{AtJavaSite, Site};
+        flow_hmer_helper::test(read, self).at_pending(read.env, Site::new(
+            "org.broadinstitute.hellbender.engine.filters.flow.FlowBasedTPAttributeValidReadFilter",
+            "test", "FlowBasedTPAttributeValidReadFilter.java", 28,
+        ))
     }
 }
 
 #[allow(non_snake_case)]
 impl FilterImpl for FlowBasedTPAttributeValidReadFilter {
     fn getValuesOfInterest(&self, read: &mut ReadData) -> HtsResult<Option<Vec<u8>>> {
-        read.getAttributeAsByteArray("tp")
+        use crate::java_stack_trace::{AtJavaSite, Site};
+        read.getAttributeAsByteArray("tp").at_pending(read.env, Site::new(
+            "org.broadinstitute.hellbender.engine.filters.flow.FlowBasedTPAttributeValidReadFilter",
+            "getValuesOfInterest", "FlowBasedTPAttributeValidReadFilter.java", 33,
+        ))
     }
 
     fn testHmer(

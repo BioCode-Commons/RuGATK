@@ -568,6 +568,7 @@ pub(crate) mod subset {
         SetToNoCallNoAnnotations,
         BestMatchToOriginal,
         PreferPLs,
+        UsePLsToAssign,
     }
 
     fn numLikelihoods(env: &mut JNIEnv, n: i32, p: i32) -> HtsResult<i32> {
@@ -576,7 +577,7 @@ pub(crate) mod subset {
             .i()?)
     }
 
-    fn subsettedPLIndices(env: &mut JNIEnv, p: i32, n: i32, keep: &[u32]) -> HtsResult<Vec<usize>> {
+    pub(crate) fn subsettedPLIndices(env: &mut JNIEnv, p: i32, n: i32, keep: &[u32]) -> HtsResult<Vec<usize>> {
         let mut result = vec![0; numLikelihoods(env, keep.len() as i32, p)? as usize];
         let limit = genotypeCount(env, p, n).map_err(|e| Failure(3, e))?;
         let mut old = GenotypeAlleleCounts::first(p as u32);
@@ -599,7 +600,7 @@ pub(crate) mod subset {
     struct Likelihoods<'j> {
         gl: JDoubleArray<'j>,
         gq: f64,
-        informative_best: Option<i32>,
+        assignment_index: Option<i32>,
     }
 
     fn likelihoods<'j>(
@@ -607,8 +608,9 @@ pub(crate) mod subset {
         g: &JObject,
         indices: &[usize],
         expected: i32,
+        use_pls: bool,
     ) -> HtsResult<Likelihoods<'j>> {
-        let mut informative_best = None;
+        let mut assignment_index = None;
         let mut gl = JDoubleArray::default();
         let mut gq = f64::NEG_INFINITY;
         if invoke!(env, g, "hasLikelihoods", "()Z", &[])?.z()? {
@@ -635,8 +637,8 @@ pub(crate) mod subset {
                 selected.iter_mut().for_each(|v| *v -= max);
                 // GATK MathUtils.sum is left-to-right. Keep the first maximum
                 // and use the scaled log10 values, before rounding to PL.
-                if selected.iter().sum::<f64>() < SUM_GL_THRESH_NOCALL {
-                    informative_best = Some(best as i32);
+                if use_pls || selected.iter().sum::<f64>() < SUM_GL_THRESH_NOCALL {
+                    assignment_index = Some(best as i32);
                 }
                 gl = env.new_double_array(selected.len() as i32)?;
                 env.set_double_array_region(&gl, 0, &selected)?;
@@ -658,7 +660,7 @@ pub(crate) mod subset {
         Ok(Likelihoods {
             gl,
             gq,
-            informative_best,
+            assignment_index,
         })
     }
 
@@ -785,8 +787,8 @@ pub(crate) mod subset {
             }
             match self.method {
                 GenotypeAssignmentMethod::BestMatchToOriginal => unreachable!(),
-                GenotypeAssignmentMethod::PreferPLs => {
-                    let Some(index) = likelihoods.informative_best else {
+                GenotypeAssignmentMethod::PreferPLs | GenotypeAssignmentMethod::UsePLsToAssign => {
+                    let Some(index) = likelihoods.assignment_index else {
                         let old =
                             invoke!(env, original, "getAlleles", "()Ljava/util/List;", &[])?.l()?;
                         let called =
@@ -902,7 +904,7 @@ pub(crate) mod subset {
         }
     }
 
-    fn asAlleleList<'j>(
+    pub(crate) fn asAlleleList<'j>(
         env: &mut JNIEnv<'j>,
         counts: &GenotypeAlleleCounts,
         targets: &JObject,
@@ -964,6 +966,157 @@ pub(crate) mod subset {
         Ok(ad)
     }
 
+    pub(crate) fn callFromLikelihoods(
+        env: &mut JNIEnv,
+        gb: &JObject,
+        v: &JObject,
+        g: &JObject,
+    ) -> HtsResult<()> {
+        let p = invoke!(env, g, "getPloidy", "()I", &[])?.i()?;
+        let likelihoods = invoke!(
+            env,
+            g,
+            "getLikelihoods",
+            "()Lhtsjdk/variant/variantcontext/GenotypeLikelihoods;",
+            &[]
+        )?
+        .l()?;
+        if likelihoods.is_null() {
+            return Err(Failure(3,"java.lang.NullPointerException: Cannot invoke \"htsjdk.variant.variantcontext.GenotypeLikelihoods.getAsVector()\" because the return value of \"htsjdk.variant.variantcontext.Genotype.getLikelihoods()\" is null".into()));
+        }
+        let gl = JDoubleArray::from(invoke!(env, likelihoods, "getAsVector", "()[D", &[])?.l()?);
+        let targets = invoke!(env, v, "getAlleles", "()Ljava/util/List;", &[])?.l()?;
+        let mut values = vec![0.; env.get_array_length(&gl)? as usize];
+        env.get_double_array_region(&gl, 0, &mut values)?;
+        let mut index = 0;
+        for i in 1..values.len() {
+            if values[i] > values[index] {
+                index = i
+            }
+        }
+        let gq = env
+            .call_static_method(
+                GL,
+                "getGQLog10FromLikelihoods",
+                "(I[D)D",
+                &[(index as i32).into(), (&gl).into()],
+            )?
+            .d()?;
+        let linked = AlleleList::new(env)?;
+        let non = env
+            .get_static_field(
+                "htsjdk/variant/variantcontext/Allele",
+                "NON_REF_ALLELE",
+                "Lhtsjdk/variant/variantcontext/Allele;",
+            )?
+            .l()?;
+        let non_ref = invoke!(
+            env,
+            &targets,
+            "indexOf",
+            "(Ljava/lang/Object;)I",
+            &[(&non).into()]
+        )?
+        .i()?;
+        let assign = Assignment {
+            method: GenotypeAssignmentMethod::UsePLsToAssign,
+            targets: &targets,
+            linked,
+            non_ref,
+        };
+        assign.makeGenotypeCall(
+            env,
+            gb,
+            p,
+            g,
+            &Likelihoods {
+                gl,
+                gq,
+                assignment_index: Some(index as i32),
+            },
+        )
+    }
+
+    fn subsetAttributes(
+        env: &mut JNIEnv,
+        attrs: &JObject,
+        annotations: &[String],
+        keep: &[u32],
+        non_ref: i32,
+    ) -> HtsResult<Vec<String>> {
+        let mut removed = Vec::new();
+        if annotations.is_empty() {
+            return Ok(removed);
+        }
+        let keys = invoke!(env, attrs, "keySet", "()Ljava/util/Set;", &[])?.l()?;
+        let it = invoke!(env, keys, "iterator", "()Ljava/util/Iterator;", &[])?.l()?;
+        while invoke!(env, &it, "hasNext", "()Z", &[])?.z()? {
+            let k = jni::objects::JString::from(
+                invoke!(env, &it, "next", "()Ljava/lang/Object;", &[])?.l()?,
+            );
+            let name: String = env.get_string(&k)?.into();
+            if !annotations.contains(&name) {
+                continue;
+            }
+            if matches!(name.as_str(), "F1R2" | "F2R1") {
+                let original = invoke!(
+                    env,
+                    attrs,
+                    "get",
+                    "(Ljava/lang/Object;)Ljava/lang/Object;",
+                    &[(&k).into()]
+                )?
+                .l()?;
+                let comma = env.new_string(",")?;
+                let fields = JObjectArray::from(
+                    invoke!(
+                        env,
+                        original,
+                        "split",
+                        "(Ljava/lang/String;)[Ljava/lang/String;",
+                        &[(&comma).into()]
+                    )?
+                    .l()?,
+                );
+                let n = env.get_array_length(&fields)?;
+                let old = env.new_int_array(n)?;
+                for i in 0..n {
+                    let f = env.get_object_array_element(&fields, i)?;
+                    let x = env
+                        .call_static_method(
+                            "java/lang/Integer",
+                            "parseInt",
+                            "(Ljava/lang/String;)I",
+                            &[(&f).into()],
+                        )?
+                        .i()?;
+                    env.set_int_array_region(&old, i, &[x])?;
+                }
+                let new = getNewAlleleBasedReadCountAnnotation(env, keep, non_ref, &old)?;
+                invoke!(
+                    env,
+                    attrs,
+                    "put",
+                    "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                    &[(&k).into(), (&new).into()]
+                )?;
+            } else {
+                removed.push(name)
+            }
+        }
+        for name in &removed {
+            let k = env.new_string(name)?;
+            invoke!(
+                env,
+                attrs,
+                "remove",
+                "(Ljava/lang/Object;)Ljava/lang/Object;",
+                &[(&k).into()]
+            )?;
+        }
+        Ok(removed)
+    }
+
     pub(crate) fn subsetAlleles<'j>(
         env: &mut JNIEnv<'j>,
         original: &JObject,
@@ -971,6 +1124,25 @@ pub(crate) mod subset {
         alleles: &JObject,
         targets: &JObject,
         assignment: GenotypeAssignmentMethod,
+    ) -> HtsResult<JObject<'j>> {
+        subsetAllelesWithAnnotations::<false>(
+            env,
+            original,
+            default_ploidy,
+            alleles,
+            targets,
+            assignment,
+            &[],
+        )
+    }
+    pub(crate) fn subsetAllelesWithAnnotations<'j, const REBLOCK: bool>(
+        env: &mut JNIEnv<'j>,
+        original: &JObject,
+        default_ploidy: i32,
+        alleles: &JObject,
+        targets: &JObject,
+        assignment: GenotypeAssignmentMethod,
+        allele_annotations: &[String],
     ) -> HtsResult<JObject<'j>> {
         let invalid = |msg: &str| Failure(3, format!("java.lang.IllegalArgumentException: {msg}"));
         if original.is_null() {
@@ -1056,7 +1228,10 @@ pub(crate) mod subset {
                     e.insert(subsettedPLIndices(env, p, n, &keep)?);
                 }
                 let expected = numLikelihoods(env, n, p)?;
-                let likelihoods = likelihoods(env, &g, &by_ploidy[&p], expected)?;
+                let likelihoods = likelihoods(
+                    env, &g, &by_ploidy[&p], expected,
+                    matches!(assignment.method, GenotypeAssignmentMethod::UsePLsToAssign),
+                )?;
                 let gb = env.new_object(
                     GB,
                     "(Lhtsjdk/variant/variantcontext/Genotype;)V",
@@ -1078,6 +1253,11 @@ pub(crate) mod subset {
                         &[key.into()]
                     )?;
                 }
+                let mut removed = if REBLOCK {
+                    subsetAttributes(env, &attrs, allele_annotations, &keep, non_ref)?
+                } else {
+                    Vec::new()
+                };
                 invoke!(
                     env,
                     &gb,
@@ -1155,6 +1335,34 @@ pub(crate) mod subset {
                         let old=JIntArray::from(invoke!(env,&g,"getAD","()[I",&[])?.l()?);
                         let ad=getNewAlleleBasedReadCountAnnotation(env,&keep,non_ref,&old)?;
                         invoke!(env,&gb,"AD","([I)Lhtsjdk/variant/variantcontext/GenotypeBuilder;",&[(&ad).into()])?;
+                        if REBLOCK && allele_annotations.iter().any(|k| k == "AF") {
+                            let key = env.new_string("AF")?;
+                            if invoke!(
+                                env,
+                                &g,
+                                "hasExtendedAttribute",
+                                "(Ljava/lang/String;)Z",
+                                &[(&key).into()]
+                            )?
+                            .z()?
+                            {
+                                removed.retain(|x| x != "AF");
+                                let mut values = vec![0; env.get_array_length(&ad)? as usize];
+                                env.get_int_array_region(&ad, 0, &mut values)?;
+                                let values = values.into_iter().map(f64::from).collect::<Vec<_>>();
+                                let af = crate::math_utils::normalizeSumToOne(env, &values)?;
+                                let arr = env.new_double_array(af.len() as i32 - 1)?;
+                                env.set_double_array_region(&arr, 0, &af[1..])?;
+                                invoke!(env,&gb,"attribute","(Ljava/lang/String;Ljava/lang/Object;)Lhtsjdk/variant/variantcontext/GenotypeBuilder;",&[(&key).into(),(&arr).into()])?;
+                            }
+                        }
+                    }
+                }
+                if REBLOCK && !removed.is_empty() {
+                    use std::sync::atomic::{AtomicBool, Ordering};
+                    static WARNED: AtomicBool = AtomicBool::new(false);
+                    if !WARNED.swap(true, Ordering::Relaxed) {
+                        crate::logging_utils::log(env,"org.broadinstitute.hellbender.tools.walkers.genotyper.AlleleSubsettingUtils","warn",&format!("The following attributes have been removed at sites where alleles were subset: {}",removed.join(",")))?;
                     }
                 }
                 let item = invoke!(
@@ -1190,8 +1398,21 @@ pub fn subsetAlleles<'j>(
     keep: &jni::objects::JObject,
     bestMatchToOriginal: bool,
 ) -> crate::reference_types::HtsResult<jni::objects::JObject<'j>> {
-    use crate::instance_method::invoke;
     use subset::GenotypeAssignmentMethod::*;
+    let method = if bestMatchToOriginal { BestMatchToOriginal } else { PreferPLs };
+    subsetAllelesWithMethod(env, vc, defaultPloidy, keep, method)
+}
+
+#[cfg(feature = "htsjdk-jni")]
+#[allow(non_snake_case)]
+pub(crate) fn subsetAllelesWithMethod<'j>(
+    env: &mut jni::JNIEnv<'j>,
+    vc: &jni::objects::JObject,
+    defaultPloidy: i32,
+    keep: &jni::objects::JObject,
+    method: subset::GenotypeAssignmentMethod,
+) -> crate::reference_types::HtsResult<jni::objects::JObject<'j>> {
+    use crate::instance_method::invoke;
     env.with_local_frame_returning_local(32, |env| {
         let genotypes = invoke!(
             env,
@@ -1202,11 +1423,6 @@ pub fn subsetAlleles<'j>(
         )?
         .l()?;
         let alleles = invoke!(env, vc, "getAlleles", "()Ljava/util/List;", &[])?.l()?;
-        let method = if bestMatchToOriginal {
-            BestMatchToOriginal
-        } else {
-            PreferPLs
-        };
         subset::subsetAlleles(env, &genotypes, defaultPloidy, &alleles, keep, method)
     })
 }

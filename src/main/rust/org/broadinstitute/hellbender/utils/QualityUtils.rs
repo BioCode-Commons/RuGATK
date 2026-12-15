@@ -76,3 +76,52 @@ pub fn phredScaleErrorRate(env: &mut jni::JNIEnv, errorRate: f64) -> jni::errors
     }
     Ok((-10.0 * log10.max(unary(env, "log10", f64::from_bits(1))?)).abs())
 }
+
+/// QualityUtils.qualToErrorProb(double) uses division, not multiplication
+/// by the rounded reciprocal of -10.
+#[cfg(feature = "htsjdk-jni")]
+#[allow(non_snake_case)]
+pub fn qualToErrorProb(env: &mut jni::JNIEnv, qual: f64) -> jni::errors::Result<f64> {
+    if qual.is_nan() || qual < 0.0 {
+        return qualToErrorProbLog10(env, qual);
+    }
+    crate::math_utils::pow10(env, qual / -10.0)
+}
+
+/// QualityUtils.errorProbToQual(double), with the pinned SAMUtils.MAX_PHRED_SCORE.
+#[cfg(feature = "htsjdk-jni")]
+#[allow(non_snake_case)]
+pub fn errorProbToQual(env: &mut jni::JNIEnv, errorRate: f64) -> jni::errors::Result<i8> {
+    const MAX_SAM_QUAL_SCORE: i32 = 93;
+    if !(0.0..=1.0).contains(&errorRate) {
+        let value = env
+            .call_static_method(
+                "java/lang/Double",
+                "toString",
+                "(D)Ljava/lang/String;",
+                &[errorRate.into()],
+            )?
+            .l()?;
+        let text: String = env.get_string(&value.into())?.into();
+        env.throw_new(
+            "java/lang/IllegalArgumentException",
+            format!("errorRate must be good probability but got {text}"),
+        )?;
+        return Err(jni::errors::Error::JavaException);
+    }
+    let scaled = -10.0 * crate::natural_log_utils::unary(env, "log10", errorRate)?;
+    // Upstream converts Math.round's long through double before narrowing
+    // to int. In particular a zero probability saturates at the upper bound.
+    let d = env
+        .call_static_method("java/lang/Math", "round", "(D)J", &[scaled.into()])?
+        .j()? as f64;
+    Ok((d as i32).clamp(1, MAX_SAM_QUAL_SCORE) as i8)
+}
+
+#[cfg(feature = "htsjdk-jni")]
+#[allow(non_snake_case)]
+pub fn qualToProb(env: &mut jni::JNIEnv, qual: f64) -> jni::errors::Result<f64> {
+    Ok(1.0 - qualToErrorProb(env, qual)?)
+}
+
+pub const MAPPING_QUALITY_UNAVAILABLE: i32 = 255;

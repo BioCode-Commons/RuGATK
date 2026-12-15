@@ -8,6 +8,8 @@ For a ported Java class, replace `src/main/java` with `src/main/rust` and `.java
 
 The native `IndexFeatureFile` command supports local paths and the default codecs in the pinned release. It uses the original HTSJDK index creators and writers. The Rust GATK codecs implement the feature locations consumed when building an index.
 
+The Rust library includes assembly-region traversal, read preparation, standard and adaptive pruning, dangling-branch recovery, and the single-input ReblockGVCF writer. The complete HaplotypeCaller and ReblockGVCF commands remain under development. Build the bridge to extract the original JGraphT, Guava, Commons Math and HTSJDK classes.
+
 ## Build and run
 
 Use a Rust toolchain and JDK 17. Set `GATK_LOCAL_JAR` to the absolute path of the official local jar from the [GATK release](https://github.com/broadinstitute/gatk/releases/tag/4.7.0.0).

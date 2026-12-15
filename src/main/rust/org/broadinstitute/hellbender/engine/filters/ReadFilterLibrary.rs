@@ -23,8 +23,19 @@ pub(crate) fn test(
     options: &Options,
     context: &mut FilterContext,
 ) -> Result<bool> {
-    let args = &options.read_filters.arguments;
-    let numbers = &options.read_filters.numbers;
+    testWithDescriptor(name, read, header, sam_header, &options.read_filters, context)
+}
+
+pub(crate) fn testWithDescriptor(
+    name: &str,
+    read: &mut ReadData,
+    header: &Header,
+    sam_header: &JObject,
+    filters: &crate::read_walker::filter_options::header::GATKReadFilterPluginDescriptor,
+    context: &mut FilterContext,
+) -> Result<bool> {
+    let args = &filters.arguments;
+    let numbers = &filters.numbers;
     let int = |k: &str, default: i32| numbers.get(k).map(|v| *v as i32).unwrap_or(default);
     let flags = read.flags();
     if sam_header.is_null() {

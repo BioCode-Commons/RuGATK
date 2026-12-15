@@ -198,3 +198,9 @@ impl<R: PileupRead + ?Sized> Clone for PileupElement<'_, R> {
         *self
     }
 }
+
+impl<R: PileupRead + ?Sized> PileupElement<'_, R> {
+    pub fn isNextToSoftClip(&self) -> Result<bool, CigarIndexError> {
+        Ok(self.isAfterSoftClip()? || self.isBeforeSoftClip()?)
+    }
+}

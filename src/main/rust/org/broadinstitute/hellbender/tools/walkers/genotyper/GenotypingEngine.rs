@@ -463,6 +463,9 @@ pub struct GenotypingArguments {
 /// Separate likelihood calculation and diagnostics
 /// from the decision to emit a site. The caller owns their traversal state.
 pub trait GenotypingOperations<'j> {
+    fn usePLsToAssign(&self) -> bool {
+        false
+    }
     fn warn(&mut self, env: &mut JNIEnv<'j>, message: &str, once: bool) -> HtsResult<()>;
     fn calculate(
         &mut self,
@@ -632,12 +635,12 @@ fn subset<'j>(
     vc: &JObject,
     defaultPloidy: i32,
     keep: &JObject,
-    reduction: bool,
+    method: crate::allele_subsetting_utils::subset::GenotypeAssignmentMethod,
 ) -> HtsResult<JObject<'j>> {
     if invoke!(env, keep, "size", "()I", &[])?.i()? == 1 {
         crate::gatk_variant_context_utils::subsetToRefOnly(env, vc, defaultPloidy)
     } else {
-        crate::allele_subsetting_utils::subsetAlleles(env, vc, defaultPloidy, keep, reduction)
+        crate::allele_subsetting_utils::subsetAllelesWithMethod(env, vc, defaultPloidy, keep, method)
     }
 }
 
@@ -703,7 +706,10 @@ impl GenotypingEngine<crate::minimal_genotyping_engine::MinimalGenotypingEngine>
                 maxAltAlleles,
                 false,
             )?;
-            let gs = subset(env, vc, defaultPloidy, &keep, true)?;
+            let gs = subset(
+                env, vc, defaultPloidy, &keep,
+                crate::allele_subsetting_utils::subset::GenotypeAssignmentMethod::BestMatchToOriginal,
+            )?;
             let b = env.new_object(
                 VCB,
                 "(Lhtsjdk/variant/variantcontext/VariantContext;)V",
@@ -837,7 +843,13 @@ impl GenotypingEngine<crate::minimal_genotyping_engine::MinimalGenotypingEngine>
                 &[(&filter).into()]
             )?;
         }
-        let gs = subset(env, vc, defaultPloidy, &outputAlleles, false)?;
+        use crate::allele_subsetting_utils::subset::GenotypeAssignmentMethod;
+        let method = if ops.usePLsToAssign() {
+            GenotypeAssignmentMethod::UsePLsToAssign
+        } else {
+            GenotypeAssignmentMethod::PreferPLs
+        };
+        let gs = subset(env, vc, defaultPloidy, &outputAlleles, method)?;
         if args.usePosteriorProbabilitiesToCalculateQual && hasPosteriors(env, &gs)? {
             let noVariant = phredNoVariantPosteriorProbability(env, &outputAlleles, &gs)? * -0.1;
             let qualUpdate = if variant {
@@ -868,4 +880,19 @@ impl GenotypingEngine<crate::minimal_genotyping_engine::MinimalGenotypingEngine>
         )?;
         makeVC(env, &builder)
     }
+}
+
+/// The active-region path uses the caller's configured frequency calculator.
+pub fn calculateSingleSampleRefVsAnyActiveStateProfileValue(
+    math: &mut crate::cluster_math::ClusterMath,
+    alleleFrequencyCalculator: &crate::allele_frequency_calculator::AlleleFrequencyCalculator,
+    log10GenotypeLikelihoods: Option<&[f64]>,
+) -> HtsResult<f64> {
+    let likelihoods = log10GenotypeLikelihoods.ok_or_else(|| {
+        crate::reference_types::Failure(
+            3,
+            "java.lang.IllegalArgumentException: the input likelihoods cannot be null".into(),
+        )
+    })?;
+    alleleFrequencyCalculator.calculateSingleSampleBiallelicNonRefPosterior(math, likelihoods, true)
 }

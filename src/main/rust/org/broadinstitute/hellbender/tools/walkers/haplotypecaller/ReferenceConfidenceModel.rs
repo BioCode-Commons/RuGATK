@@ -377,3 +377,163 @@ pub fn calcNReadsWithNoPlausibleIndelsReads<'a, R: IndelPileupRead + ?Sized + 'a
     }
     Ok(n_informative)
 }
+
+#[cfg(feature = "jdk-math")]
+pub use active_region::ReferenceConfidenceModel;
+
+#[cfg(feature = "jdk-math")]
+mod active_region {
+    use crate::{
+        alignment_utils::{countHighQualitySoftClips, AlignmentError},
+        math_utils::{Log10Math, RunningAverage},
+        pairhmm::jdk_math::JdkMath,
+        pileup_element::{CigarIndexError, PileupElement, PileupReadBases, PileupReadQualities},
+        quality_utils::{qual_to_error_prob_log10, qual_to_prob_log10},
+        read_pileup::ReadPileup,
+        ref_vs_any_result::RefVsAnyResult,
+    };
+    const HQ_BASE_QUALITY_SOFTCLIP_THRESHOLD: i8 = 28;
+    fn bounds(e: CigarIndexError) -> AlignmentError {
+        AlignmentError::ArrayIndexOutOfBounds(e.to_string())
+    }
+
+    /// The pre-assembly path always uses the configured deletion quality, including
+    /// for flow-based callers. Post-realignment homopolymer logic is separate.
+    pub struct ReferenceConfidenceModel<'vm> {
+        refModelDeletionQuality: i8,
+        flowBasedModel: bool,
+        log10: Log10Math<'vm>,
+        log10OneThird: f64,
+        qualToProbLog10: [f64; 256],
+        log10Copies: Vec<f64>,
+    }
+    impl<'vm> ReferenceConfidenceModel<'vm> {
+        pub fn new(
+            math: JdkMath<'vm>,
+            refModelDeletionQuality: i8,
+            flowBasedModel: bool,
+        ) -> Result<Self, &'static str> {
+            let qualToProbLog10 = std::array::from_fn(|q| qual_to_prob_log10(q as u8, &math));
+            let log10OneThird = -math.log10(3.0);
+            math.check()?;
+            Ok(Self {
+                refModelDeletionQuality,
+                flowBasedModel,
+                log10: Log10Math::new(math),
+                log10OneThird,
+                qualToProbLog10,
+                log10Copies: vec![f64::NEG_INFINITY],
+            })
+        }
+        pub fn isAltBeforeAssembly<R: PileupReadBases + ?Sized>(
+            element: &PileupElement<R>,
+            refBase: u8,
+        ) -> Result<bool, CigarIndexError> {
+            Ok(element.getBase()? != refBase
+                || element.isDeletion()
+                || element.isBeforeDeletionStart()?
+                || element.isAfterDeletionEnd()?
+                || element.isBeforeInsertion()?
+                || element.isAfterInsertion()?
+                || element.isNextToSoftClip()?)
+        }
+        pub fn calcGenotypeLikelihoodsOfRefVsAny<
+            R: PileupReadBases + PileupReadQualities + ?Sized,
+        >(
+            &mut self,
+            ploidy: i32,
+            pileup: &ReadPileup<R>,
+            refBase: u8,
+            minBaseQual: i8,
+            mut hqSoftClips: Option<&mut RunningAverage>,
+            altReadWeight: f64,
+        ) -> Result<RefVsAnyResult, AlignmentError> {
+            let mut result = RefVsAnyResult::new(ploidy.wrapping_add(1))
+                .map_err(|m| AlignmentError::IllegalArgument(m.into()))?;
+            if ploidy < 0 {
+                return Err(AlignmentError::IllegalArgument("negative ploidy".into()));
+            }
+            while self.log10Copies.len() <= ploidy as usize {
+                self.log10Copies
+                    .push(self.log10.ops.log10(self.log10Copies.len() as f64));
+            }
+            let mut readCount = 0i32;
+            for element in pileup.elements() {
+                let qual = if element.isDeletion() {
+                    self.refModelDeletionQuality
+                } else {
+                    element.getQual().map_err(bounds)?
+                };
+                if qual <= minBaseQual && (self.flowBasedModel || !element.isDeletion()) {
+                    continue;
+                }
+                readCount += 1;
+                self.applyPileupElementRefVsNonRefLikelihoodAndCount(
+                    refBase,
+                    &mut result,
+                    element,
+                    qual,
+                    hqSoftClips.as_deref_mut(),
+                    altReadWeight,
+                )?;
+            }
+            self.log10
+                .ops
+                .check()
+                .map_err(|m| AlignmentError::IllegalArgument(m.into()))?;
+            let denominator = f64::from(readCount) * self.log10Copies[ploidy as usize];
+            for value in &mut result.genotypeLikelihoods {
+                *value -= denominator
+            }
+            Ok(result)
+        }
+        fn applyPileupElementRefVsNonRefLikelihoodAndCount<
+            R: PileupReadBases + PileupReadQualities + ?Sized,
+        >(
+            &self,
+            refBase: u8,
+            result: &mut RefVsAnyResult,
+            element: &PileupElement<R>,
+            qual: i8,
+            hqSoftClips: Option<&mut RunningAverage>,
+            altReadWeight: f64,
+        ) -> Result<(), AlignmentError> {
+            let isAlt = Self::isAltBeforeAssembly(element, refBase).map_err(bounds)?;
+            let correct = self.qualToProbLog10[qual as u8 as usize];
+            let error = qual_to_error_prob_log10(qual as u8) + self.log10OneThird;
+            let (reference, nonRef, weight) = if isAlt {
+                result.counts.nonRefDepth += 1;
+                (error, correct, altReadWeight)
+            } else {
+                result.counts.refDepth += 1;
+                (correct, error, 1.0)
+            };
+            let gl = &mut result.genotypeLikelihoods;
+            let ploidy = gl.len() - 1;
+            let log10Ploidy = self.log10Copies[ploidy];
+            gl[0] += weight * (reference + log10Ploidy);
+            gl[ploidy] += weight * (nonRef + log10Ploidy);
+            for (i, x) in gl.iter_mut().enumerate().take(ploidy).skip(1) {
+                *x += weight
+                    * self.log10.approximateLog10SumLog10(
+                        reference + self.log10Copies[ploidy - i],
+                        nonRef + self.log10Copies[i],
+                    );
+            }
+            if isAlt {
+                if let Some(acc) = hqSoftClips {
+                    if element.isNextToSoftClip().map_err(bounds)? {
+                        acc.add(
+                            countHighQualitySoftClips(
+                                element.getRead(),
+                                HQ_BASE_QUALITY_SOFTCLIP_THRESHOLD,
+                            )?
+                            .into(),
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}

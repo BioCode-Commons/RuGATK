@@ -31,7 +31,7 @@ pub struct LocusRead {
     pub(crate) fragmentLength: i32,
     pub(crate) adaptor: i32,
     sample: Option<String>,
-    quals: Vec<u8>,
+    pub(crate) quals: Vec<u8>,
     mapq: i32,
     flags: i32,
 }
@@ -84,7 +84,7 @@ impl LocusRead {
     pub fn isFirstOfPair(&self) -> bool {
         self.flags & 65 == 65
     }
-    fn fromRecord<const KEEP_QUALITIES: bool>(
+    pub(crate) fn fromRecord<const KEEP_QUALITIES: bool>(
         read: &mut ReadData,
         header: &JObject,
     ) -> HtsResult<Option<Self>> {

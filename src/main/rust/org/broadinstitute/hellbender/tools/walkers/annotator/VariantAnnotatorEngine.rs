@@ -202,6 +202,9 @@ impl VariantAnnotatorEngine {
         });
     }
 
+    pub(crate) fn infoKeysForReblocking(&self) -> impl Iterator<Item = (&'static str, &'static [&'static str], &'static [&'static str])> + '_ {
+        self.infoAnnotations.iter().chain(&self.jumboInfoAnnotations).map(|a| (a.name, a.keys, a.raw))
+    }
     pub fn getInfoAnnotations(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.infoAnnotations.iter().map(|a| a.name)
     }

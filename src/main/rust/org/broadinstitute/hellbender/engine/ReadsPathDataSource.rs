@@ -508,6 +508,16 @@ impl<'j> jni_source::ReadsPathDataSource<'j> {
         intervals: Option<&[(String, i32, i32)]>,
         visit: &mut dyn FnMut(&mut ReadData) -> HtsResult<()>,
     ) -> HtsResult<()> {
+        if let Some(it) = self.query_iterator(env, intervals)? {
+            return records(env, it, false, visit);
+        }
+        Ok(())
+    }
+    pub(crate) fn query_iterator<'a>(
+        &self,
+        env: &mut JNIEnv<'a>,
+        intervals: Option<&[(String, i32, i32)]>,
+    ) -> HtsResult<Option<JObject<'a>>> {
         let map = env.new_object("java/util/LinkedHashMap", "()V", &[])?;
         for reader in &self.readers {
             let it = if let Some(intervals) = intervals {
@@ -535,7 +545,7 @@ impl<'j> jni_source::ReadsPathDataSource<'j> {
                 .l()?
             };
             if self.header_merger.is_none() {
-                return records(env, it, false, visit);
+                return Ok(Some(it));
             }
             env.call_method(
                 &map,
@@ -545,7 +555,7 @@ impl<'j> jni_source::ReadsPathDataSource<'j> {
             )?;
         }
         if env.call_method(&map, "isEmpty", "()Z", &[])?.z()? {
-            return Ok(());
+            return Ok(None);
         }
         let merger = self.header_merger.as_ref().expect("multiple readers");
         let it = env.new_object(
@@ -553,6 +563,6 @@ impl<'j> jni_source::ReadsPathDataSource<'j> {
             "(Lhtsjdk/samtools/SamFileHeaderMerger;Ljava/util/Map;Z)V",
             &[merger.into(), (&map).into(), true.into()],
         )?;
-        records(env, it, false, visit)
+        Ok(Some(it))
     }
 }

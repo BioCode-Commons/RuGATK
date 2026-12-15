@@ -86,3 +86,32 @@ pub(crate) fn annotateWithoutLikelihoods<'j>(
     crate::utils::nonNull(vc)?;
     Ok(crate::annotation_values::empty_map(env)?)
 }
+
+/// Site depth counts all evidence, including uninformative reads. The
+/// matrices are immutable views of the same samples for both count accesses.
+pub fn annotateWithLikelihoods<'j>(
+    env: &mut JNIEnv<'j>,
+    vc: &JObject,
+    matrices: Option<&[crate::likelihood_matrix::LikelihoodMatrix]>,
+) -> crate::reference_types::HtsResult<JObject<'j>> {
+    crate::utils::nonNull(vc)?;
+    let count = matrices.unwrap_or_default().iter().fold(0i32, |n, m| {
+        n.wrapping_add(m.evidenceCount())
+    });
+    if !annotate(count) {
+        return Ok(crate::annotation_values::empty_map(env)?);
+    }
+    env.with_local_frame_returning_local(12, |env| {
+        let key = crate::annotation_values::string_key(env, "DP")?;
+        let boxed = env.call_static_method(
+            "java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;", &[count.into()],
+        )?.l()?;
+        let args = env.new_object_array(1, "java/lang/Object", &boxed)?;
+        let format = env.new_string("%d")?;
+        let depth = env.call_static_method(
+            "java/lang/String", "format", "(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;",
+            &[(&format).into(), (&args).into()],
+        )?.l()?;
+        Ok(result(env, &key, &depth)?)
+    })
+}

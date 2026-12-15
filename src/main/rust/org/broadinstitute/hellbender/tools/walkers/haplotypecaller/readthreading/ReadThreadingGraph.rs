@@ -1,0 +1,128 @@
+//! GATK's non-junction read-threading graph.
+#![allow(non_snake_case)]
+use crate::{
+    abstract_read_threading_graph::SequenceForKmers,
+    base_graph::BaseGraph,
+    kmer::Kmer,
+    multi_de_bruijn_vertex::MultiDeBruijnVertex,
+    reference_types::{Failure, HtsResult},
+    seq_vertex::SeqVertex,
+};
+use jni::JNIEnv;
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+    ops::Deref,
+};
+pub struct ReadThreadingGraph {
+    pub(crate) graph: BaseGraph<MultiDeBruijnVertex>,
+    pub(crate) kmerSize: i32,
+    pub(crate) minBaseQualityToUseInAssembly: i8,
+    pub(crate) numPruningSamples: i32,
+    pub(crate) pending: Vec<(Option<String>, Vec<SequenceForKmers>)>,
+    pub(crate) kmerToVertexMap: HashMap<Kmer, usize>,
+    pub(crate) referencePath: Option<Vec<usize>>,
+    pub(crate) refSource: Option<Kmer>,
+    pub(crate) alreadyBuilt: bool,
+    pub(crate) startThreadingOnlyAtExistingVertex: bool,
+    nonUniqueKmers: HashSet<Kmer>,
+}
+impl Deref for ReadThreadingGraph {
+    type Target = BaseGraph<MultiDeBruijnVertex>;
+    fn deref(&self) -> &Self::Target {
+        &self.graph
+    }
+}
+impl ReadThreadingGraph {
+    pub fn new(env: &mut JNIEnv, kmerSize: i32) -> HtsResult<Self> {
+        Self::withOptions(env, kmerSize, 6, 1)
+    }
+    pub fn withOptions(
+        env: &mut JNIEnv,
+        kmerSize: i32,
+        minBaseQualityToUseInAssembly: i8,
+        numPruningSamples: i32,
+    ) -> HtsResult<Self> {
+        Ok(Self {
+            graph: BaseGraph::new(env, kmerSize)?,
+            kmerSize,
+            minBaseQualityToUseInAssembly,
+            numPruningSamples,
+            pending: vec![],
+            kmerToVertexMap: HashMap::new(),
+            referencePath: None,
+            refSource: None,
+            alreadyBuilt: false,
+            startThreadingOnlyAtExistingVertex: false,
+            nonUniqueKmers: HashSet::new(),
+        })
+    }
+    pub(crate) fn preprocessReads(&mut self) -> HtsResult<()> {
+        self.nonUniqueKmers =
+            Self::determineNonUniques(self.kmerSize, self.pending.iter().flat_map(|(_, s)| s))?;
+        Ok(())
+    }
+    pub fn isLowQualityGraph(&self) -> bool {
+        (self.nonUniqueKmers.len() as i32).wrapping_mul(4) > self.kmerToVertexMap.len() as i32
+    }
+    pub(crate) fn trackKmer(&mut self, kmer: Kmer, vertex: usize) {
+        if !self.nonUniqueKmers.contains(&kmer) {
+            self.kmerToVertexMap.entry(kmer).or_insert(vertex);
+        }
+    }
+    pub(crate) fn isThreadingStart(
+        &self,
+        kmer: &Kmer,
+        startThreadingOnlyAtExistingVertex: bool,
+    ) -> bool {
+        if startThreadingOnlyAtExistingVertex {
+            self.kmerToVertexMap.contains_key(kmer)
+        } else {
+            !self.nonUniqueKmers.contains(kmer)
+        }
+    }
+    fn determineNonUniques<'a>(
+        kmerSize: i32,
+        seqs: impl Iterator<Item = &'a SequenceForKmers>,
+    ) -> HtsResult<HashSet<Kmer>> {
+        let mut out = HashSet::new();
+        for seq in seqs {
+            out.extend(Self::determineNonUniqueKmers(seq, kmerSize)?);
+        }
+        Ok(out)
+    }
+    pub fn determineNonUniqueKmers(seq: &SequenceForKmers, kmerSize: i32) -> HtsResult<Vec<Kmer>> {
+        // The upstream loop begins at zero even if a low-quality prefix was skipped by addRead.
+        // Iteration order comes exclusively from the scan, never from the hash table.
+        let mut seen = HashSet::new();
+        let mut out = vec![];
+        for i in 0..=seq.stop.wrapping_sub(kmerSize) {
+            let k = Kmer::new(seq.sequence.clone(), i, kmerSize)?;
+            if !seen.insert(k.clone()) {
+                out.push(k);
+            }
+        }
+        Ok(out)
+    }
+    pub fn toSequenceGraph(&mut self, env: &mut JNIEnv) -> HtsResult<BaseGraph<SeqVertex>> {
+        self.buildGraphIfNecessary(env)?;
+        self.graph.toSequenceGraph(env)
+    }
+    pub(crate) fn getNextKmerVertexForChainExtension(
+        &self,
+        kmer: &Kmer,
+        isRef: bool,
+        prev: usize,
+    ) -> HtsResult<Option<usize>> {
+        let target = self.getKmerVertex(kmer, false);
+        if let (true, Some(i)) = (isRef, target) {
+            return Err(Failure(3,format!("java.lang.IllegalStateException: Found a unique vertex to merge into the reference graph {} -> {}",self.vertices[prev],self.vertices[i])));
+        }
+        Ok(target)
+    }
+}
+impl fmt::Display for ReadThreadingGraph {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "ReadThreadingAssembler{{kmerSize={}}}", self.kmerSize)
+    }
+}

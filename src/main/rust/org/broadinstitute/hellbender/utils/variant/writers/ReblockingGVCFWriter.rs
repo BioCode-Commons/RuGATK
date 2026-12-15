@@ -1,0 +1,55 @@
+//! Reblocking writer with delayed output of overlapping reference blocks.
+#![allow(non_snake_case)]
+use crate::{
+    cached_reference::CachingIndexedFastaSequenceFile,
+    gvcf_writer::{CombiningWriter, GVCFWriter},
+    instance_method::invoke,
+    reblocking_gvcf_block_combiner::ReblockingGVCFBlockCombiner,
+    reblocking_options::ReblockingOptions,
+    reference_types::{text, Failure, HtsResult},
+    simple_interval::SimpleInterval,
+};
+use jni::{objects::JObject, JNIEnv};
+
+pub type ReblockingGVCFWriter<'r> = CombiningWriter<ReblockingGVCFBlockCombiner<'r>>;
+impl<'r> ReblockingGVCFWriter<'r> {
+    pub fn new(
+        env: &mut JNIEnv,
+        underlyingWriter: &JObject,
+        gqPartitions: &JObject,
+        floorBlocks: bool,
+        referenceReader: &'r mut CachingIndexedFastaSequenceFile,
+        reblockingOptions: ReblockingOptions,
+    ) -> HtsResult<Self> {
+        let base = GVCFWriter::new(env, underlyingWriter, gqPartitions, floorBlocks)?;
+        Ok(Self {
+            underlyingWriter: base.underlyingWriter,
+            gvcfBlockCombiner: ReblockingGVCFBlockCombiner::new(
+                env,
+                gqPartitions,
+                floorBlocks,
+                referenceReader,
+                reblockingOptions,
+            )?,
+        })
+    }
+    pub fn getVcfOutputEnd(&self) -> HtsResult<Option<SimpleInterval>> {
+        let Some(contig) = self.gvcfBlockCombiner.getCurrentContig() else {
+            return Ok(None);
+        };
+        let pos = self.gvcfBlockCombiner.getVcfOutputEnd();
+        if pos == 0 {
+            return Ok(None);
+        }
+        SimpleInterval::new(Some(contig), pos, pos)
+            .map(Some)
+            .map_err(|e| Failure(3, e.to_string()))
+    }
+    pub fn siteOverlapsBuffer(&self, env: &mut JNIEnv, vc: &JObject) -> HtsResult<bool> {
+        let c = &self.gvcfBlockCombiner;
+        Ok(!c.isBufferEmpty()
+            && Some(text(env, vc, "getContig")?.as_str()) == c.getCurrentContig()
+            && invoke!(env, vc, "getStart", "()I", &[])?.i()? <= c.getBufferEnd()
+            && invoke!(env, vc, "getStart", "()I", &[])?.i()? >= c.getBufferStart())
+    }
+}

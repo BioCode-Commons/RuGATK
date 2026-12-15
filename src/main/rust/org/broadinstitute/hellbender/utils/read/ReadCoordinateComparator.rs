@@ -58,6 +58,15 @@ impl ReadCoordinateComparator {
         if coordinates != 0 {
             return Ok(coordinates);
         }
+        self.compareAfterCoordinates(env, first, second)
+    }
+
+    pub(crate) fn compareAfterCoordinates(
+        &self,
+        env: &mut JNIEnv,
+        first: &JObject,
+        second: &JObject,
+    ) -> HtsResult<i32> {
         env.with_local_frame(32, |env| {
             let reverse = |env: &mut JNIEnv, read: &JObject| -> HtsResult<bool> {
                 Ok(invoke!(env, read, "getReadNegativeStrandFlag", "()Z", &[])?.z()?)

@@ -1,7 +1,8 @@
 //! Write GATK hom-reference bands through the original HTSJDK writer.
 #![allow(non_snake_case)]
 use crate::{
-    gvcf_block_combiner::GVCFBlockCombiner, reference_types::HtsResult,
+    gvcf_block_combiner::{BlockCombiner, GVCFBlockCombiner, ReferenceBlock},
+    reference_types::HtsResult,
     sharding_vcf_writer::VariantContextWriter,
 };
 use jni::{
@@ -9,9 +10,21 @@ use jni::{
     JNIEnv,
 };
 pub const GVCF_BLOCK: &str = "GVCFBlock";
-pub struct GVCFWriter {
-    underlyingWriter: GlobalRef,
-    gvcfBlockCombiner: GVCFBlockCombiner,
+pub type GVCFWriter = BlockWriter<crate::hom_ref_block::HomRefBlock>;
+pub type BlockWriter<B> = CombiningWriter<BlockCombiner<B>>;
+
+pub trait HeaderCombiner: crate::push_pull_transformer::PushPullTransformer {
+    fn addRangesToHeader(&self, env: &mut JNIEnv, header: &JObject) -> HtsResult<()>;
+}
+impl<B: ReferenceBlock> HeaderCombiner for BlockCombiner<B> {
+    fn addRangesToHeader(&self, env: &mut JNIEnv, header: &JObject) -> HtsResult<()> {
+        self.addRangesToHeader(env, header)
+    }
+}
+
+pub struct CombiningWriter<C: HeaderCombiner> {
+    pub(crate) underlyingWriter: GlobalRef,
+    pub(crate) gvcfBlockCombiner: C,
 }
 impl GVCFWriter {
     pub fn new(
@@ -26,6 +39,8 @@ impl GVCFWriter {
             gvcfBlockCombiner: GVCFBlockCombiner::new(env, partitions, floorBlocks)?,
         })
     }
+}
+impl<C: HeaderCombiner> CombiningWriter<C> {
     pub fn writeHeader(&mut self, env: &mut JNIEnv, header: &JObject) -> HtsResult<()> {
         self.gvcfBlockCombiner.addRangesToHeader(env, header)?;
         self.underlyingWriter.writeHeader(env, header)
@@ -69,7 +84,7 @@ impl GVCFWriter {
         Ok(())
     }
 }
-impl VariantContextWriter for GVCFWriter {
+impl<C: HeaderCombiner> VariantContextWriter for CombiningWriter<C> {
     fn writeHeader(&mut self, e: &mut JNIEnv, h: &JObject) -> HtsResult<()> {
         self.writeHeader(e, h)
     }

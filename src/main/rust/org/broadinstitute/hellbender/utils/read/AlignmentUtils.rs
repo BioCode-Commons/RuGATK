@@ -224,3 +224,34 @@ pub fn normalizeAlleles(
     }
     Ok((startShift, endShift))
 }
+
+/// Count strictly higher-quality soft-clipped bases in read coordinates.
+pub fn countHighQualitySoftClips<R: crate::pileup_element::PileupReadQualities + ?Sized>(
+    read: &R,
+    qualThreshold: i8,
+) -> Result<i32, AlignmentError> {
+    if qualThreshold < 0 {
+        return Err(AlignmentError::IllegalArgument(
+            "Expected qualThreshold to be positive".into(),
+        ));
+    }
+    let bounds = |e: crate::pileup_element::CigarIndexError| {
+        AlignmentError::ArrayIndexOutOfBounds(e.to_string())
+    };
+    let mut count = 0;
+    let mut pos = 0i32;
+    for i in 0..read.numCigarElements() {
+        let elem = read.getCigarElement(i).map_err(bounds)?;
+        if elem.operator == b'S' {
+            for _ in 0..elem.length {
+                if read.getBaseQuality(pos).map_err(bounds)? > qualThreshold {
+                    count += 1;
+                }
+                pos = pos.wrapping_add(1);
+            }
+        } else if elem.consumes_read_bases {
+            pos = pos.wrapping_add(elem.length);
+        }
+    }
+    Ok(count)
+}

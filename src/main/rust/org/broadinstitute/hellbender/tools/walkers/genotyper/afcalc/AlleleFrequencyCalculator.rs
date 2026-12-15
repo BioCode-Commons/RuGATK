@@ -548,3 +548,38 @@ fn minimumZero(env: &mut JNIEnv, x: f64) -> HtsResult<f64> {
         )?
         .d()?)
 }
+
+pub use crate::cluster_math::ClusterMath;
+
+impl AlleleFrequencyCalculator {
+    /// Exact biallelic marginalization used by the single-sample active genotyper.
+    pub fn calculateSingleSampleBiallelicNonRefPosterior(
+        &self,
+        math: &mut ClusterMath,
+        log10GenotypeLikelihoods: &[f64],
+        returnZeroIfRefIsMax: bool,
+    ) -> HtsResult<f64> {
+        use crate::math_utils::{logToLog10, maxElementIndex};
+        if returnZeroIfRefIsMax && maxElementIndex(log10GenotypeLikelihoods)? == 0 {
+            return Ok(0.0);
+        }
+        let ploidy = log10GenotypeLikelihoods.len() as i32 - 1;
+        let log10_e = unary(math.env(), "log10", std::f64::consts::E)?;
+        let mut posteriors = Vec::with_capacity(log10GenotypeLikelihoods.len());
+        for (index, &likelihood) in log10GenotypeLikelihoods.iter().enumerate() {
+            let n = index as i32;
+            let weight = math.log_choose(ploidy, n)?
+                + math.log_gamma(f64::from(n) + self.snpPseudocount)?
+                + math.log_gamma(f64::from(ploidy - n) + self.refPseudocount)?;
+            posteriors.push(likelihood + logToLog10(weight, log10_e));
+        }
+        if returnZeroIfRefIsMax && maxElementIndex(&posteriors)? == 0 {
+            return Ok(0.0);
+        }
+        normalizeLog10(math.env(), &mut posteriors)?;
+        let reference = posteriors.first().ok_or_else(|| crate::reference_types::Failure(
+            3, "java.lang.ArrayIndexOutOfBoundsException: Index 0 out of bounds for length 0".into(),
+        ))?;
+        Ok(1.0 - pow10(math.env(), *reference)?)
+    }
+}

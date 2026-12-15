@@ -1381,16 +1381,20 @@ pub struct GenotypeCallers {
     genotypingEngine: Caller,
     forceOutputGenotypingEngine: Caller,
 }
-struct Caller {
+pub(crate) struct Caller {
     engine: GenotypingEngine<MinimalGenotypingEngine>,
     arguments: GenotypingArguments,
     operations: Operations,
 }
 struct Operations {
+    usePLsToAssign: bool,
     alleleFrequencyCalculator: AlleleFrequencyCalculator,
     hasWarned: bool,
 }
 impl<'j> GenotypingOperations<'j> for Operations {
+    fn usePLsToAssign(&self) -> bool {
+        self.usePLsToAssign
+    }
     fn warn(&mut self, env: &mut JNIEnv<'j>, message: &str, once: bool) -> HtsResult<()> {
         if !once || !self.hasWarned {
             crate::logging_utils::log(
@@ -1413,7 +1417,15 @@ impl<'j> GenotypingOperations<'j> for Operations {
     }
 }
 impl Caller {
-    fn new(
+    pub(crate) fn calculateGenotypes<'j>(
+        &mut self,
+        env: &mut JNIEnv<'j>,
+        vc: &JObject,
+        spanning: &crate::gatk_vcf_constants::SpanningDeletionAlleles,
+    ) -> HtsResult<JObject<'j>> {
+        self.engine.calculateGenotypes(env, vc, &self.arguments, spanning, &mut self.operations)
+    }
+    pub(crate) fn new(
         env: &mut JNIEnv,
         configuration: StandardCallerArgumentCollection<'_>,
         doAlleleSpecificCalcs: bool,
@@ -1451,6 +1463,7 @@ impl Caller {
                 },
             },
             operations: Operations {
+                usePLsToAssign: args.genotypeAssignmentMethod == GenotypeAssignmentMethod::USE_PLS_TO_ASSIGN,
                 alleleFrequencyCalculator: calculator,
                 hasWarned: false,
             },
@@ -1512,13 +1525,7 @@ impl GenotypeCallers {
         } else {
             &mut self.genotypingEngine
         };
-        selected.engine.calculateGenotypes(
-            env,
-            vc,
-            &selected.arguments,
-            spanning,
-            &mut selected.operations,
-        )
+        selected.calculateGenotypes(env, vc, spanning)
     }
 }
 
@@ -1976,5 +1983,12 @@ fn callSomaticGenotypes<'j>(
         Ok(trimmed)
     } else {
         Ok(JObject::null())
+    }
+}
+
+#[cfg(feature = "jdk-math")]
+impl Caller {
+    pub(crate) fn alleleFrequencyCalculator(&self) -> &AlleleFrequencyCalculator {
+        &self.operations.alleleFrequencyCalculator
     }
 }

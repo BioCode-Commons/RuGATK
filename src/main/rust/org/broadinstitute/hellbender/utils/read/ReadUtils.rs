@@ -427,3 +427,65 @@ pub(crate) fn getMateReferenceIndex(
     let name = read.mappedMateContig()?;
     Ok(invoke!(read.env, header, "getSequenceIndex", "(Ljava/lang/String;)I", &[(&name).into()])?.i()?)
 }
+
+use crate::cigar_utils::CigarElement;
+
+pub fn getSoftStart(start: i32, cigar: &[CigarElement]) -> i32 {
+    let mut soft = start;
+    for e in cigar {
+        match e.operator {
+            b'S' => soft = soft.wrapping_sub(e.length),
+            b'H' => (),
+            _ => break,
+        }
+    }
+    soft
+}
+
+/// Soft clips consume reference span in this coordinate system. For a deletion
+/// or skipped region the offset is the first read index of that element.
+pub fn getReadIndexForReferenceCoordinateInCigar(
+    alignmentStart: i32, cigar: &[CigarElement], refCoord: i32,
+) -> Option<(i32, &CigarElement)> {
+    let mut first = alignmentStart;
+    if refCoord < first {
+        return None;
+    }
+    let mut offset = 0i32;
+    for e in cigar {
+        if e.consumes_reference_bases || e.operator == b'S' {
+            let end = first.wrapping_add(e.length);
+            if let Some(index) = getReadIndexForReferenceCoordinate(offset, first, end, refCoord) {
+                return Some((if e.consumes_read_bases { index } else { offset }, e));
+            }
+            first = end;
+        }
+        if e.consumes_read_bases {
+            offset = offset.wrapping_add(e.length);
+        }
+    }
+    None
+}
+
+pub fn getReadBaseQualityAtReferenceCoordinate(
+    start: i32, end: i32, cigar: &[CigarElement], qualities: &[i8], refCoord: i32,
+) -> HtsResult<Option<i8>> {
+    if refCoord < start || end < refCoord {
+        return Ok(None);
+    }
+    let offset = getReadIndexForReferenceCoordinateInCigar(getSoftStart(start, cigar), cigar, refCoord);
+    match offset {
+        Some((index, op)) if op.consumes_read_bases => {
+            let quality = qualities.get(index as usize).ok_or_else(|| Failure(3, format!(
+                "java.lang.ArrayIndexOutOfBoundsException: Index {index} out of bounds for length {}",
+                qualities.len()
+            )))?;
+            Ok(Some(*quality))
+        }
+        _ => Ok(None),
+    }
+}
+
+pub fn isF2R1(isReverseStrand: bool, isFirstOfPair: bool) -> bool {
+    isReverseStrand == isFirstOfPair
+}

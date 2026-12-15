@@ -1,0 +1,78 @@
+//! Distinct occurrences of identical sequences are separate graph vertices.
+#![allow(non_snake_case)]
+use crate::{
+    base_vertex::{BaseVertex, GraphObjects, Identity},
+    reference_types::HtsResult,
+};
+use jni::{objects::JObject, JNIEnv};
+use std::{
+    fmt,
+    ops::{Deref, DerefMut},
+    rc::Rc,
+};
+pub struct SeqVertex {
+    base: BaseVertex,
+    identity: Identity,
+}
+impl SeqVertex {
+    pub fn new(env: &mut JNIEnv, sequence: Rc<[u8]>) -> HtsResult<Self> {
+        let objects = GraphObjects::new(env)?;
+        Self::newIn(env, &objects, sequence)
+    }
+    pub(crate) fn newIn(
+        env: &mut JNIEnv,
+        objects: &GraphObjects,
+        sequence: Rc<[u8]>,
+    ) -> HtsResult<Self> {
+        Ok(Self {
+            base: BaseVertex::new(sequence),
+            identity: objects.identity(env)?,
+        })
+    }
+    pub fn getId(&self) -> i32 {
+        self.hashCode()
+    }
+    pub fn hashCode(&self) -> i32 {
+        self.identity.hash
+    }
+    pub(crate) fn key(&self) -> &JObject<'static> {
+        self.identity.object()
+    }
+    pub fn withoutSuffix(&self, env: &mut JNIEnv, suffix: &[u8]) -> HtsResult<Option<Self>> {
+        self.withoutPrefixAndSuffix(env, &[], suffix)
+    }
+    pub fn withoutPrefixAndSuffix(
+        &self,
+        env: &mut JNIEnv,
+        prefix: &[u8],
+        suffix: &[u8],
+    ) -> HtsResult<Option<Self>> {
+        let end = self.getSequence().len().saturating_sub(suffix.len());
+        if end <= prefix.len() {
+            return Ok(None);
+        }
+        Self::new(env, Rc::from(&self.getSequence()[prefix.len()..end])).map(Some)
+    }
+}
+impl PartialEq for SeqVertex {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+impl Eq for SeqVertex {}
+impl Deref for SeqVertex {
+    type Target = BaseVertex;
+    fn deref(&self) -> &BaseVertex {
+        &self.base
+    }
+}
+impl DerefMut for SeqVertex {
+    fn deref_mut(&mut self) -> &mut BaseVertex {
+        &mut self.base
+    }
+}
+impl fmt::Display for SeqVertex {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "SeqVertex_id_{}_seq_{}", self.hashCode(), self.base)
+    }
+}

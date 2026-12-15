@@ -60,3 +60,28 @@ impl<'j> LogMethods<'j> {
         }
     }
 }
+
+pub fn qualToLogErrorProb(env: &mut JNIEnv, qual: i8) -> Result<f64> {
+    static FACTOR: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    if FACTOR.get().is_none() {
+        let _ = FACTOR.set(-unary(env, "log", 10.0)? / 10.0);
+    }
+    Ok(qual as u8 as f64 * *FACTOR.get().expect("initialized PHRED factor"))
+}
+pub fn qualToLogProb(env: &mut JNIEnv, qual: i8) -> Result<f64> {
+    static VALUES: [std::sync::OnceLock<f64>; 255] = [const { std::sync::OnceLock::new() }; 255];
+    let Some(entry) = VALUES.get(qual as u8 as usize) else {
+        env.throw_new(
+            "java/lang/ArrayIndexOutOfBoundsException",
+            "Index 255 out of bounds for length 255",
+        )?;
+        return Err(jni::errors::Error::JavaException);
+    };
+    if let Some(value) = entry.get() {
+        return Ok(*value);
+    }
+    let error = qualToLogErrorProb(env, qual)?;
+    let result = log1mexp(env, error)?;
+    let _ = entry.set(result);
+    Ok(result)
+}

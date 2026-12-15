@@ -15,7 +15,8 @@ use jni::{
 };
 use std::collections::VecDeque;
 
-const MAP: &str = "org/broadinstitute/hellbender/relocated/com/google/common/collect/TreeRangeMap";
+pub(crate) const MAP: &str =
+    "org/broadinstitute/hellbender/relocated/com/google/common/collect/TreeRangeMap";
 const RANGE: &str = "org/broadinstitute/hellbender/relocated/com/google/common/collect/Range";
 
 fn format_numbers(env: &mut JNIEnv, fmt: &str, values: &[i32]) -> HtsResult<String> {
@@ -37,7 +38,7 @@ fn format_numbers(env: &mut JNIEnv, fmt: &str, values: &[i32]) -> HtsResult<Stri
     let text: String = env.get_string(&s)?.into();
     Ok(text)
 }
-fn put(env: &mut JNIEnv, map: &JObject, start: i32, stop: i32) -> HtsResult<()> {
+pub(crate) fn put(env: &mut JNIEnv, map: &JObject, start: i32, stop: i32) -> HtsResult<()> {
     env.with_local_frame(12,|env|{
         let a=boxed(env,start)?;
         let b=boxed(env,stop)?;
@@ -48,7 +49,7 @@ fn put(env: &mut JNIEnv, map: &JObject, start: i32, stop: i32) -> HtsResult<()> 
         Ok(())
     })
 }
-fn endpoints(env: &mut JNIEnv, range: &JObject) -> HtsResult<(i32, i32)> {
+pub(crate) fn endpoints(env: &mut JNIEnv, range: &JObject) -> HtsResult<(i32, i32)> {
     let a = invoke!(env, range, "lowerEndpoint", "()Ljava/lang/Comparable;", &[])?.l()?;
     let b = invoke!(env, range, "upperEndpoint", "()Ljava/lang/Comparable;", &[])?.l()?;
     Ok((
@@ -57,19 +58,77 @@ fn endpoints(env: &mut JNIEnv, range: &JObject) -> HtsResult<(i32, i32)> {
     ))
 }
 
-pub struct GVCFBlockCombiner {
-    gqPartitions: GlobalRef,
+// The reference block type selects the three overridable operations. The queue,
+// contiguity checks and variant handling stay common to both writers.
+pub trait ReferenceBlock: std::ops::Deref<Target = crate::gvcf_block::GVCFBlock> + Sized {
+    type Settings;
+    fn can_merge(combiner: &BlockCombiner<Self>, env: &mut JNIEnv, g: &JObject) -> HtsResult<bool>;
+    fn new_block(
+        combiner: &BlockCombiner<Self>,
+        env: &mut JNIEnv,
+        vc: &JObject,
+        g: &JObject,
+    ) -> HtsResult<Self>;
+    fn extend(&mut self, env: &mut JNIEnv, pos: i32, stop: i32, g: &JObject) -> HtsResult<()>;
+    fn as_variant<'j>(
+        &self,
+        env: &mut JNIEnv<'j>,
+        sample: &JObject,
+        floor: bool,
+    ) -> HtsResult<JObject<'j>>;
+}
+impl ReferenceBlock for HomRefBlock {
+    type Settings = ();
+    fn can_merge(c: &BlockCombiner<Self>, env: &mut JNIEnv, g: &JObject) -> HtsResult<bool> {
+        c.genotypeCanBeMergedInCurrentBlock(env, g)
+    }
+    fn new_block(
+        c: &BlockCombiner<Self>,
+        env: &mut JNIEnv,
+        vc: &JObject,
+        g: &JObject,
+    ) -> HtsResult<Self> {
+        c.createNewBlock(env, vc, g)
+    }
+    fn extend(&mut self, env: &mut JNIEnv, pos: i32, stop: i32, g: &JObject) -> HtsResult<()> {
+        self.add(env, pos, stop, g)
+    }
+    fn as_variant<'j>(
+        &self,
+        env: &mut JNIEnv<'j>,
+        sample: &JObject,
+        floor: bool,
+    ) -> HtsResult<JObject<'j>> {
+        self.toVariantContext(env, sample, floor)
+    }
+}
+
+pub type GVCFBlockCombiner = BlockCombiner<HomRefBlock>;
+pub struct BlockCombiner<B: ReferenceBlock> {
+    pub(crate) settings: B::Settings,
+    pub(crate) gqPartitions: GlobalRef,
     floorBlocks: bool,
     toOutput: VecDeque<GlobalRef>,
     nextAvailableStart: i32,
     contigOfNextAvailableStart: Option<GlobalRef>,
     sampleName: Option<GlobalRef>,
-    currentBlock: Option<HomRefBlock>,
+    pub(crate) currentBlock: Option<B>,
 }
 impl GVCFBlockCombiner {
     pub fn new(env: &mut JNIEnv, partitions: &JObject, floorBlocks: bool) -> HtsResult<Self> {
         let map = Self::parsePartitions(env, partitions)?;
+        Self::withPartitions(env, &map, floorBlocks, ())
+    }
+}
+impl<B: ReferenceBlock> BlockCombiner<B> {
+    pub(crate) fn withPartitions(
+        env: &mut JNIEnv,
+        map: &JObject,
+        floorBlocks: bool,
+        settings: B::Settings,
+    ) -> HtsResult<Self> {
         Ok(Self {
+            settings,
             gqPartitions: env.new_global_ref(map)?,
             floorBlocks,
             toOutput: VecDeque::new(),
@@ -79,6 +138,8 @@ impl GVCFBlockCombiner {
             currentBlock: None,
         })
     }
+}
+impl GVCFBlockCombiner {
     pub fn parsePartitions<'j>(
         env: &mut JNIEnv<'j>,
         partitions: &JObject,
@@ -134,6 +195,8 @@ impl GVCFBlockCombiner {
         }
         Ok(map)
     }
+}
+impl<B: ReferenceBlock> BlockCombiner<B> {
     pub fn rangeToVCFHeaderLine<'j>(
         env: &mut JNIEnv<'j>,
         range: &JObject,
@@ -193,6 +256,8 @@ impl GVCFBlockCombiner {
         }
         Ok(())
     }
+}
+impl GVCFBlockCombiner {
     pub fn genotypeCanBeMergedInCurrentBlock(
         &self,
         env: &mut JNIEnv,
@@ -250,13 +315,15 @@ impl GVCFBlockCombiner {
         let ploidy = invoke!(env, g, "getPloidy", "()I", &[])?.i()?;
         HomRefBlock::new(env, vc, lo, hi, ploidy)
     }
+}
+impl<B: ReferenceBlock> BlockCombiner<B> {
     fn completed(&self, env: &mut JNIEnv) -> HtsResult<Option<GlobalRef>> {
         let Some(block) = &self.currentBlock else {
             return Ok(None);
         };
         let null = JObject::null();
         let name = self.sampleName.as_ref().map_or(&null, GlobalRef::as_obj);
-        let vc = block.toVariantContext(env, name, self.floorBlocks)?;
+        let vc = block.as_variant(env, name, self.floorBlocks)?;
         Ok(Some(env.new_global_ref(vc)?))
     }
     pub fn addHomRefSite(
@@ -289,17 +356,17 @@ impl GVCFBlockCombiner {
             self.nextAvailableStart = -1;
             self.contigOfNextAvailableStart = None;
         }
-        if self.genotypeCanBeMergedInCurrentBlock(env, g)? {
+        if B::can_merge(self, env, g)? {
             let pos = invoke!(env, vc, "getStart", "()I", &[])?.i()?;
             let stop = end(env, vc)?;
             self.currentBlock
                 .as_mut()
                 .expect("mergeable block")
-                .add(env, pos, stop, g)?;
+                .extend(env, pos, stop, g)?;
             Ok(None)
         } else {
             let result = self.completed(env)?;
-            self.currentBlock = Some(self.createNewBlock(env, vc, g)?);
+            self.currentBlock = Some(B::new_block(self, env, vc, g)?);
             Ok(result)
         }
     }
@@ -311,6 +378,15 @@ impl GVCFBlockCombiner {
         Ok(())
     }
     pub fn submit(&mut self, env: &mut JNIEnv, vc: &JObject) -> HtsResult<()> {
+        self.submitWith(env, vc, |base, env, vc, g| base.addHomRefSite(env, vc, g))
+    }
+    // Reblocking overrides addHomRefSite, including when reached via super.submit.
+    pub(crate) fn submitWith(
+        &mut self,
+        env: &mut JNIEnv,
+        vc: &JObject,
+        add: impl FnOnce(&mut Self, &mut JNIEnv, &JObject, &JObject) -> HtsResult<Option<GlobalRef>>,
+    ) -> HtsResult<()> {
         env.with_local_frame(96, |env| {
             crate::utils::nonNull(vc)?;
             if !invoke!(env, vc, "hasGenotypes", "()Z", &[])?.z()? {
@@ -380,7 +456,7 @@ impl GVCFBlockCombiner {
                 .z()?
                     && invoke!(env, vc, "isBiallelic", "()Z", &[])?.z()?
                 {
-                    if let Some(done) = self.addHomRefSite(env, vc, &g)? {
+                    if let Some(done) = add(self, env, vc, &g)? {
                         self.toOutput.push_back(done);
                     }
                     return Ok(());
@@ -405,7 +481,7 @@ impl GVCFBlockCombiner {
     }
 }
 
-impl crate::push_pull_transformer::PushPullTransformer for GVCFBlockCombiner {
+impl<B: ReferenceBlock> crate::push_pull_transformer::PushPullTransformer for BlockCombiner<B> {
     fn submit(&mut self, env: &mut JNIEnv, item: &JObject) -> HtsResult<()> {
         self.submit(env, item)
     }

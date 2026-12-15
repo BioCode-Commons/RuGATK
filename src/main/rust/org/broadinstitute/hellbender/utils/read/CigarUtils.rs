@@ -79,3 +79,90 @@ pub(crate) fn isGood(read: &mut ReadData) -> HtsResult<bool> {
     Ok(!unclipped.clone().next().is_some_and(|e| e.0 == "D")
         && !unclipped.next_back().is_some_and(|e| e.0 == "D"))
 }
+
+#[cfg(feature = "htsjdk-jni")]
+mod clipping {
+    use super::CigarElement;
+    use crate::{cigar_builder::CigarBuilder, reference_types::HtsResult};
+    pub fn revertSoftClips(cigar: &[CigarElement]) -> HtsResult<Vec<CigarElement>> {
+        let mut out = CigarBuilder::default();
+        for &el in cigar {
+            out.add(if el.operator == b'S' {
+                CigarElement {
+                    operator: b'M',
+                    consumes_reference_bases: true,
+                    ..el
+                }
+            } else {
+                el
+            })?;
+        }
+        out.make()
+    }
+    pub fn clipCigar(
+        cigar: &[CigarElement],
+        start: i32,
+        stop: i32,
+        clippingOperator: u8,
+    ) -> HtsResult<Vec<CigarElement>> {
+        if !matches!(clippingOperator, b'H' | b'S') {
+            return Err(crate::reference_types::Failure(
+                3,
+                "java.lang.IllegalArgumentException: Not a clipping operator".into(),
+            ));
+        }
+        let mut out = CigarBuilder::default();
+        let mut i = 0;
+        for &el in cigar {
+            if el.operator == b'H' {
+                out.add(el)?;
+                continue;
+            }
+            let end = i + if el.consumes_read_bases { el.length } else { 0 };
+            if end <= start || i >= stop {
+                if el.consumes_read_bases || (i != start && i != stop) {
+                    out.add(el)?;
+                }
+            } else if el.consumes_read_bases {
+                let keep = (if start == 0 { end - stop } else { start - i }).max(0);
+                let clipped = CigarElement {
+                    length: el.length - keep,
+                    operator: clippingOperator,
+                    consumes_read_bases: clippingOperator == b'S',
+                    consumes_reference_bases: false,
+                };
+                let kept = CigarElement { length: keep, ..el };
+                if start == 0 {
+                    out.add(clipped)?;
+                    out.add(kept)?;
+                } else {
+                    out.add(kept)?;
+                    out.add(clipped)?;
+                }
+            }
+            i = end;
+        }
+        out.make()
+    }
+    pub fn alignmentStartShift(cigar: &[CigarElement], numClipped: i32) -> i32 {
+        let mut offset = 0;
+        let mut shift = 0;
+        for el in cigar {
+            let end = offset + if el.consumes_read_bases { el.length } else { 0 };
+            if end <= numClipped {
+                if el.consumes_reference_bases {
+                    shift += el.length;
+                }
+            } else {
+                if el.consumes_reference_bases {
+                    shift += numClipped - offset;
+                }
+                break;
+            }
+            offset = end;
+        }
+        shift
+    }
+}
+#[cfg(feature = "htsjdk-jni")]
+pub(crate) use clipping::{alignmentStartShift, clipCigar, revertSoftClips};

@@ -200,3 +200,15 @@ impl<A, R> AssemblyRegion<A, R> {
         Ok(())
     }
 }
+
+impl<A, R> AssemblyRegion<A, R> {
+    pub fn getAssemblyRegionReference(
+        &self,
+        env: &mut JNIEnv,
+        reference: &mut dyn crate::reference_data_source::ReferenceDataSource,
+    ) -> HtsResult<Vec<u8>> {
+        let bases = crate::reference_data_source::prefetchBases(env, reference, &self.paddedSpan)?;
+        let bases = env.auto_local(bases);
+        Ok(env.convert_byte_array(&*bases)?)
+    }
+}

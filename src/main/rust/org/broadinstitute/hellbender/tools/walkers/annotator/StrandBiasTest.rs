@@ -1,6 +1,7 @@
-//! FORMAT/SB path for GenotypeGVCFs, where read likelihoods are absent.
+//! Strand bias from per-sample FORMAT/SB or informative reads.
 #![allow(non_snake_case)]
 use crate::{
+    allele_likelihoods::{bestAllelesBreakingTies, SampleLikelihoods},
     annotation_values::{empty_map, string_key},
     gatk_vcf_constants::{FISHER_STRAND_KEY, STRAND_BIAS_BY_SAMPLE_KEY, STRAND_ODDS_RATIO_KEY},
     instance_method::invoke,
@@ -159,35 +160,93 @@ impl StrandBiasTest {
     }
 
     pub fn annotate<'j>(self, env: &mut JNIEnv<'j>, vc: &JObject) -> HtsResult<JObject<'j>> {
+        self.annotateWithLikelihoods(env, vc, None)
+    }
+
+    pub fn annotateWithLikelihoods<'j>(
+        self,
+        env: &mut JNIEnv<'j>,
+        vc: &JObject,
+        likelihoods: Option<&[SampleStrands]>,
+    ) -> HtsResult<JObject<'j>> {
         env.with_local_frame_returning_local(16, |env| {
             crate::utils::nonNull(vc)?;
-            if invoke!(env, vc, "isVariant", "()Z", &[])?.z()?
-                && invoke!(env, vc, "hasGenotypes", "()Z", &[])?.z()?
-            {
-                let gs = invoke!(
-                    env,
-                    vc,
-                    "getGenotypes",
-                    "()Lhtsjdk/variant/variantcontext/GenotypesContext;",
-                    &[]
-                )?
-                .l()?;
-                let minCount = match self {
-                    Self::FisherStrand => 2,
-                    Self::StrandOddsRatio => 0,
-                };
-                // A single scan detects absence of SB independently of the per-sample threshold.
-                if let Some(table) = getTableFromSamples(env, &gs, minCount)? {
-                    let value = self.calculate(env, table)?;
-                    return crate::annotation_utils::formatInfoResult(
-                        env,
-                        self.key(),
-                        value,
-                        "%.3f",
-                    );
-                }
+            if !invoke!(env, vc, "isVariant", "()Z", &[])?.z()? {
+                return Ok(empty_map(env)?);
             }
-            Ok(empty_map(env)?)
+            let min_count = match self {
+                Self::FisherStrand => 2,
+                Self::StrandOddsRatio => 0,
+            };
+            let from_genotypes = if invoke!(env, vc, "hasGenotypes", "()Z", &[])?.z()? {
+                let gs = invoke!(
+                    env, vc, "getGenotypes", "()Lhtsjdk/variant/variantcontext/GenotypesContext;", &[]
+                )?.l()?;
+                getTableFromSamples(env, &gs, min_count)?
+            } else {
+                None
+            };
+            let table = match (from_genotypes, likelihoods) {
+                (Some(table), _) => table,
+                (None, Some(samples)) => getContingencyTable(env, vc, samples, min_count)?,
+                (None, None) => return Ok(empty_map(env)?),
+            };
+            let value = self.calculate(env, table)?;
+            crate::annotation_utils::formatInfoResult(env, self.key(), value, "%.3f")
         })
     }
+}
+
+/// Strand flags follow the evidence columns of one sample's matrix.
+pub struct SampleStrands<'a, 'j> {
+    pub likelihoods: SampleLikelihoods<'a, 'j>,
+    pub reverse: &'a [bool],
+}
+
+/// Flattened 2 x 2 table in REF forward, REF reverse, ALT forward, ALT reverse order.
+pub fn getContingencyTable(
+    env: &mut JNIEnv,
+    vc: &JObject,
+    samples: &[SampleStrands],
+    minCount: i32,
+) -> HtsResult<[i32; 4]> {
+    env.with_local_frame(16, |env| {
+        let reference = invoke!(env, vc, "getReference", "()Lhtsjdk/variant/variantcontext/Allele;", &[])?.l()?;
+        let alts = invoke!(env, vc, "getAlternateAlleles", "()Ljava/util/List;", &[])?.l()?;
+        let mut total = [0i32; 4];
+        for sample in samples {
+            let lh = &sample.likelihoods;
+            if sample.reverse.len() != lh.matrix.evidenceCount() as usize {
+                return Err(Failure(3, "strand count differs from likelihood matrix width".into()));
+            }
+            let mut ref_row = None;
+            let mut offsets = Vec::with_capacity(lh.matrix.numberOfAlleles() as usize);
+            for i in 0..lh.matrix.numberOfAlleles() {
+                let allele = invoke!(env, lh.alleles, "get", "(I)Ljava/lang/Object;", &[i.into()])?.l()?;
+                let allele = env.auto_local(allele);
+                if invoke!(env, &*allele, "isReference", "()Z", &[])?.z()? {
+                    ref_row = Some(i as usize);
+                }
+                let matches_ref = invoke!(env, &*allele, "equals",
+                    "(Lhtsjdk/variant/variantcontext/Allele;Z)Z", &[(&reference).into(), true.into()])?.z()?;
+                let matches_alt = invoke!(env, &alts, "contains", "(Ljava/lang/Object;)Z", &[(&*allele).into()])?.z()?;
+                offsets.push(if matches_ref { Some(0) } else if matches_alt { Some(2) } else { None });
+            }
+            let mut table = [0i32; 4];
+            let best = bestAllelesBreakingTies(env, lh.matrix, ref_row, lh.natural_log)?;
+            for (ba, &reverse) in best.zip(sample.reverse) {
+                if ba.isInformative() {
+                    if let Some(offset) = ba.allele.and_then(|i| offsets[i]) {
+                        table[offset + usize::from(reverse)] += 1;
+                    }
+                }
+            }
+            if passesMinimumThreshold(table, minCount) {
+                for (sum, count) in total.iter_mut().zip(table) {
+                    *sum = sum.wrapping_add(count);
+                }
+            }
+        }
+        Ok(total)
+    })
 }

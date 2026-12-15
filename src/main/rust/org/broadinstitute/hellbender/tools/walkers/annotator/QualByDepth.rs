@@ -104,6 +104,16 @@ pub mod germline {
     };
 
     pub fn getDepth(env: &mut JNIEnv, genotypes: &JObject) -> HtsResult<i32> {
+        getDepthWithEvidence(env, genotypes, |_, _| Ok(None))
+    }
+
+    /// Return Some(sampleEvidenceCount) when likelihoods are available, even
+    /// for a count of zero. None selects the original no-likelihoods DP path.
+    pub fn getDepthWithEvidence(
+        env: &mut JNIEnv,
+        genotypes: &JObject,
+        mut evidence: impl FnMut(&mut JNIEnv, &JObject) -> HtsResult<Option<i32>>,
+    ) -> HtsResult<i32> {
         let mut depth = Depth {
             total: 0,
             ad_restricted: 0,
@@ -130,7 +140,9 @@ pub mod germline {
                     continue;
                 }
             }
-            if invoke!(env, &*g, "hasDP", "()Z", &[])?.z()? {
+            if let Some(count) = evidence(env, &g)? {
+                depth.total = Depth::with_fallback(depth.total, count);
+            } else if invoke!(env, &*g, "hasDP", "()Z", &[])?.z()? {
                 depth.total =
                     Depth::with_fallback(depth.total, invoke!(env, &*g, "getDP", "()I", &[])?.i()?);
             }
@@ -174,6 +186,16 @@ pub mod germline {
     }
 
     pub fn annotate<'j>(env: &mut JNIEnv<'j>, vc: &JObject) -> HtsResult<JObject<'j>> {
+        annotateWithEvidence(env, vc, |_, _| Ok(None))
+    }
+
+    /// Call during makeAnnotatedCall, before advancing to the next assembly
+    /// region. High QD consumes the same RNG as positional downsampling.
+    pub fn annotateWithEvidence<'j>(
+        env: &mut JNIEnv<'j>,
+        vc: &JObject,
+        evidence: impl FnMut(&mut JNIEnv, &JObject) -> HtsResult<Option<i32>>,
+    ) -> HtsResult<JObject<'j>> {
         crate::utils::nonNull(vc)?;
         env.with_local_frame_returning_local(16, |env| {
             let key = if invoke!(env, vc, "hasLog10PError", "()Z", &[])?.z()? {
@@ -204,7 +226,7 @@ pub mod germline {
             if gs.is_null() || invoke!(env, &gs, "isEmpty", "()Z", &[])?.z()? {
                 return Ok(crate::annotation_values::empty_map(env)?);
             }
-            let depth = getDepth(env, &gs)?;
+            let depth = getDepthWithEvidence(env, &gs, evidence)?;
             if depth == 0 {
                 return Ok(crate::annotation_values::empty_map(env)?);
             }

@@ -451,6 +451,24 @@ pub fn normalizeSumToOne(
     Ok(array.iter().map(|x| x / total).collect())
 }
 
+/// The first maximum wins, including equal values and an initial NaN.
+#[cfg(feature = "htsjdk-jni")]
+#[allow(non_snake_case)]
+pub fn maxElementIndex(array: &[f64]) -> crate::reference_types::HtsResult<usize> {
+    if array.is_empty() {
+        return Err(crate::reference_types::Failure(
+            3, "java.lang.IllegalArgumentException: array may not be empty".into(),
+        ));
+    }
+    let mut maxI = 0;
+    for i in 1..array.len() {
+        if array[i] > array[maxI] {
+            maxI = i;
+        }
+    }
+    Ok(maxI)
+}
+
 #[cfg(feature = "htsjdk-jni")]
 #[allow(non_snake_case)]
 pub fn sampleIndicesWithoutReplacement(
@@ -505,4 +523,65 @@ pub fn normalDistribution(
     let arg = -(x - mean) * (x - mean) / (2.0 * sd * sd);
     let exp = env.call_static_method("java/lang/Math", "exp", "(D)D", &[arg.into()])?.d()?;
     Ok(exp / (sd * std::f64::consts::TAU.sqrt()))
+}
+
+#[derive(Clone, Default)]
+pub struct RunningAverage {
+    mean: f64,
+    s: f64,
+    obs_count: i64,
+}
+
+#[allow(non_snake_case)]
+impl RunningAverage {
+    pub fn add(&mut self, obs: f64) {
+        self.obs_count = self.obs_count.wrapping_add(1);
+        let old = self.mean;
+        self.mean += (obs - self.mean) / self.obs_count as f64;
+        self.s += (obs - old) * (obs - self.mean);
+    }
+    pub fn mean(&self) -> f64 {
+        self.mean
+    }
+    pub fn observationCount(&self) -> i64 {
+        self.obs_count
+    }
+    pub fn var(&self) -> f64 {
+        self.s / self.obs_count.wrapping_sub(1) as f64
+    }
+    pub fn stddev(&self) -> f64 {
+        self.var().sqrt()
+    }
+}
+
+/// Integer median uses the original Commons Math estimator and rounding.
+#[cfg(feature = "htsjdk-jni")]
+pub fn median(env: &mut jni::JNIEnv, values: &[i32]) -> jni::errors::Result<i32> {
+    env.with_local_frame(8, |env| {
+        let estimator = env.new_object(
+            "org/apache/commons/math3/stat/descriptive/rank/Median", "()V", &[],
+        )?;
+        let mut doubles = vec![0.0; values.len()];
+        median_values(values, &mut doubles);
+        let array = env.new_double_array(values.len() as i32)?;
+        env.set_double_array_region(&array, 0, &doubles)?;
+        let value = env.call_method(&estimator, "evaluate", "([D)D", &[(&array).into()])?.d()?;
+        Ok(env.call_static_method(
+            "org/apache/commons/math3/util/FastMath", "round", "(D)J", &[value.into()],
+        )?.j()? as i32)
+    })
+}
+
+#[cfg(feature = "htsjdk-jni")]
+pub(crate) fn digamma(
+    cache: &mut crate::digamma_cache::DigammaCache,
+    math: &mut crate::cluster_math::ClusterMath,
+    i: i32,
+) -> crate::reference_types::HtsResult<f64> {
+    cache.get(math, i)
+}
+#[allow(non_snake_case)]
+pub fn fastBernoulliEntropy(p: f64) -> f64 {
+    let product = p * (1.0 - p);
+    product * (11.0 + 33.0 * product) / (2.0 + 20.0 * product)
 }

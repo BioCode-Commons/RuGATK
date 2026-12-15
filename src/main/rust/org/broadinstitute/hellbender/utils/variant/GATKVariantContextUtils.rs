@@ -1926,7 +1926,7 @@ pub(crate) mod germline {
         })
     }
 
-    fn noCallAlleles<'j>(env: &mut JNIEnv<'j>, ploidy: i32) -> Result<JObject<'j>> {
+    pub(crate) fn noCallAlleles<'j>(env: &mut JNIEnv<'j>, ploidy: i32) -> Result<JObject<'j>> {
         // Reuse the immutable list wherever it is still observable; do not
         // keep a class loader alive or share alleles across class loaders.
         static LISTS: OnceLock<Mutex<HashMap<i32, (WeakRef, WeakRef)>>> = OnceLock::new();
@@ -2469,4 +2469,33 @@ pub fn calculateGQFromPLs(plValues: &[i32]) -> crate::reference_types::HtsResult
         }
     }
     Ok(second.wrapping_sub(first))
+}
+
+pub fn isConcreteAlt(env: &mut JNIEnv, a: &JObject) -> Result<bool> {
+    use crate::instance_method::invoke;
+    if invoke!(env, a, "isReference", "()Z", &[])?.z()?
+        || invoke!(env, a, "isSymbolic", "()Z", &[])?.z()?
+    {
+        return Ok(false);
+    }
+    let span = env
+        .get_static_field(
+            "htsjdk/variant/variantcontext/Allele",
+            "SPAN_DEL",
+            "Lhtsjdk/variant/variantcontext/Allele;",
+        )?
+        .l()?;
+    Ok(!invoke!(env, a, "equals", "(Ljava/lang/Object;)Z", &[(&span).into()])?.z()?)
+}
+pub fn genotypeHasConcreteAlt(env: &mut JNIEnv, alleles: &JObject) -> Result<bool> {
+    use crate::instance_method::invoke;
+    let it = invoke!(env, alleles, "iterator", "()Ljava/util/Iterator;", &[])?.l()?;
+    while invoke!(env, &it, "hasNext", "()Z", &[])?.z()? {
+        let a = invoke!(env, &it, "next", "()Ljava/lang/Object;", &[])?.l()?;
+        if isConcreteAlt(env, &a)? {
+            return Ok(true);
+        }
+        env.delete_local_ref(a)?;
+    }
+    Ok(false)
 }

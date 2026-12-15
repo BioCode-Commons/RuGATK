@@ -77,7 +77,7 @@ pub(crate) use selection::{
 };
 
 #[cfg(feature = "htsjdk-jni")]
-mod selection {
+pub(crate) mod selection {
     use crate::genome_loc::GenomeLoc;
 
     use crate::genome_loc_parser::{createPaddedGenomeLoc, parseGenomeLoc};
@@ -699,7 +699,7 @@ mod selection {
         Err(Failure(3, message.into()))
     }
 
-    fn getIntervalsWithFlanks(
+    pub(crate) fn getIntervalsWithFlanks(
         env: &mut JNIEnv,
         locs: Vec<GenomeLoc>,
         padding: i32,

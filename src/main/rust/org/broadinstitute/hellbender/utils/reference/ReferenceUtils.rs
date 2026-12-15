@@ -124,3 +124,13 @@ pub(crate) fn calculateMD5(
         Ok(format!("{raw:0>32}"))
     })
 }
+
+pub(crate) fn getRefBaseAtPosition<'j>(
+    env: &mut JNIEnv<'j>,
+    reference: &mut crate::cached_reference::CachingIndexedFastaSequenceFile,
+    contig: &JObject,
+    start: i32,
+) -> HtsResult<JObject<'j>> {
+    let seq = reference.getSubsequenceAt(env, contig, start.into(), start.into())?;
+    Ok(env.call_method(seq, "getBases", "()[B", &[])?.l()?)
+}

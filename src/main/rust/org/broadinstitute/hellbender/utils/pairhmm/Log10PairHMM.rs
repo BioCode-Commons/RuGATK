@@ -8,6 +8,9 @@
 #[cfg(feature = "htsjdk-jni")]
 #[path = "LoglessPairHMM.rs"]
 pub mod logless;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "FlowBasedPairHMM.rs"]
+pub mod flow_based_pair_hmm;
 #[path = "PairHMMModel.rs"]
 mod model;
 use crate::quality_utils;

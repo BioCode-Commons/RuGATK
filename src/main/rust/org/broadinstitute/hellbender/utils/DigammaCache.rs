@@ -19,7 +19,14 @@ impl DigammaCache {
         math.digamma(n as f64)
     }
     pub(crate) fn get(&mut self, math: &mut ClusterMath, i: i32) -> HtsResult<f64> {
+        self.getWith(i, |n| Self::compute(math, n))
+    }
+    pub(crate) fn getWith(
+        &mut self,
+        i: i32,
+        compute: impl FnMut(i32) -> HtsResult<f64>,
+    ) -> HtsResult<f64> {
         let limit = self.maxSize();
-        self.values.get(i, limit, |n| Self::compute(math, n))
+        self.values.get(i, limit, compute)
     }
 }

@@ -569,6 +569,34 @@ pub fn normalizeSumToOne(
     Ok(array.iter().map(|x| x / total).collect())
 }
 
+/// Start with function(min), even for an empty interval, as in the original.
+#[cfg(feature = "htsjdk-jni")]
+#[allow(non_snake_case)]
+pub fn sumArrayFunction(
+    min: i32,
+    max: i32,
+    mut function: impl FnMut(i32) -> crate::reference_types::HtsResult<Vec<f64>>,
+) -> crate::reference_types::HtsResult<Vec<f64>> {
+    use crate::reference_types::Failure;
+    if max < min {
+        return Err(Failure(
+            3,
+            "java.lang.IllegalArgumentException: max must be at least as great as min".into(),
+        ));
+    }
+    let mut result = function(min)?;
+    for n in min.wrapping_add(1)..max {
+        let values = function(n)?;
+        if values.len() != result.len() {
+            return Err(Failure(3, "java.lang.IllegalArgumentException: array function returns different sizes for different inputs!".into()));
+        }
+        for (total, value) in result.iter_mut().zip(values) {
+            *total += value;
+        }
+    }
+    Ok(result)
+}
+
 /// The first maximum wins, including equal values and an initial NaN.
 #[cfg(feature = "htsjdk-jni")]
 #[allow(non_snake_case)]

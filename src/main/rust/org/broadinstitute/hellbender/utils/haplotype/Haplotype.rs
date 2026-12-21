@@ -17,7 +17,7 @@ pub struct Haplotype {
     bases: Rc<Vec<u8>>,
     reference: bool,
     genomeLocation: Option<SimpleInterval>,
-    eventMap: Option<EventMap>,
+    eventMap: Option<Rc<EventMap>>,
     cigar: Option<Vec<CigarElement>>,
     alignmentStartHapwrtRef: i32,
     score: f64,
@@ -113,10 +113,14 @@ impl Haplotype {
         self.alignmentStartHapwrtRef = start;
     }
     pub fn getEventMap(&self) -> Option<&EventMap> {
-        self.eventMap.as_ref()
+        self.eventMap.as_deref()
     }
     pub fn setEventMap(&mut self, map: Option<EventMap>) {
-        self.eventMap = map;
+        self.eventMap = map.map(Rc::new);
+    }
+    // Uncollapsing retains the existing event map until the caller replaces it.
+    pub(crate) fn shareEventMap(&mut self, source: &Self) {
+        self.eventMap.clone_from(&source.eventMap);
     }
     pub fn getScore(&self) -> f64 {
         self.score

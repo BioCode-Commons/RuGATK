@@ -1,4 +1,4 @@
-//! Genotype overload of VariantContextGetters.getAttributeAsDoubleArray.
+//! VariantContext and Genotype overloads of VariantContextGetters.getAttributeAsDoubleArray.
 #![allow(non_snake_case)]
 use crate::java_stack_trace::{wrap_native_cause, AtJavaSite, Site, GATK_EXCEPTION};
 use crate::reference_types::HtsResult;
@@ -48,14 +48,16 @@ fn doubleConverter(env: &mut JNIEnv, key: &str, value: &JObject, missing: f64) -
                 env.throw(cause)?;
                 return Err(err.into());
             }
-            let s: String = key_value.into();
             env.throw(cause)?;
             let _ = site("lambda$attributeValueToDoubleArray$3", 294).propagates(env, err);
             let cause = env.exception_occurred()?;
             env.exception_clear()?;
-            let message = env.new_string(format!(
-                "INFO annotation '{key}' contains a non-double value '{s}'"
-            ))?;
+            // Preserve the original UTF-16, including malformed input, while
+            // formatting the GATKException with the same JDK as parseDouble.
+            let name = env.new_string(key)?;
+            let message = crate::logging_utils::formatJava(
+                env, "INFO annotation '%s' contains a non-double value '%s'", &[&name, &s],
+            )?;
             Err(wrap_native_cause(
                 env,
                 &cause,
@@ -97,7 +99,8 @@ fn attributeValueToDoubleArray(
                         &[value.into(), i.into()],
                     )?
                     .l()?;
-                let s = string_value(env, &a)?;
+                let s = string_value(env, &a)
+                    .at_pending(env, site("attributeValueToDoubleArray", 307))?;
                 doubleConverter(env, key, &s, missing)
                     .at(env, site("attributeValueToDoubleArray", 307))
             })?);
@@ -127,7 +130,8 @@ fn attributeValueToDoubleArray(
                 })?);
             }
         } else {
-            let s = string_value(env, value)?;
+            let s = string_value(env, value)
+                .at_pending(env, site("attributeValueToDoubleArray", 314))?;
             let trimmed = env
                 .call_method(s, "trim", "()Ljava/lang/String;", &[])?
                 .l()?;
@@ -383,4 +387,38 @@ pub fn getAttributeAsLong(
             )?
             .j()?)
     })
+}
+
+pub fn getVariantAttributeAsDoubleArray(
+    env: &mut JNIEnv,
+    vc: &JObject,
+    key: &str,
+) -> HtsResult<Option<Vec<f64>>> {
+    env.with_local_frame(24, |env| {
+        if vc.is_null() {
+            const UTILS: &str = "org.broadinstitute.hellbender.utils.Utils";
+            return Err(crate::numt_diagnostics::native_error(
+                env, "java.lang.IllegalArgumentException", "java/lang/IllegalArgumentException",
+                "Null object is not allowed here.",
+                &[
+                    Site::new(UTILS, "nonNull", "Utils.java", 643),
+                    Site::new(UTILS, "nonNull", "Utils.java", 631),
+                    site("getAttributeAsDoubleArray", 115),
+                ],
+            )?);
+        }
+        let k = env.new_string(key)?;
+        let value = env
+            .call_method(
+                vc,
+                "getAttribute",
+                "(Ljava/lang/String;)Ljava/lang/Object;",
+                &[(&k).into()],
+            )
+            .at_pending(env, site("getAttributeAsDoubleArray", 116))?
+            .l()?;
+        attributeValueToDoubleArray(env, &value, key, -1.0)
+            .at(env, site("getAttributeAsDoubleArray", 116))
+    })
+    .at(env, site("getAttributeAsDoubleArray", 128))
 }

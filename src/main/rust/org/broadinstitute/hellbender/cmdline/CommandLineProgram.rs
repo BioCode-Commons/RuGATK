@@ -584,6 +584,7 @@ enum ParseStep<'a> {
 }
 
 pub(crate) enum ArgumentExceptionSite {
+    MutuallyExclusive,
     PluginDependency,
     InvertedDefault,
     UnknownReadFilter,
@@ -608,7 +609,7 @@ impl ArgumentExceptionSite {
         const MAIN: &str = "org.broadinstitute.hellbender.Main";
         let exception = match self {
             Self::Missing | Self::MissingCollection => "org.broadinstitute.barclay.argparser.CommandLineException$MissingArgument",
-            Self::PluginDependency | Self::InvertedDefault | Self::UnknownReadFilter | Self::RequiredCollectionNull | Self::Tagged(_) => "org.broadinstitute.barclay.argparser.CommandLineException",
+            Self::MutuallyExclusive | Self::PluginDependency | Self::InvertedDefault | Self::UnknownReadFilter | Self::RequiredCollectionNull | Self::Tagged(_) => "org.broadinstitute.barclay.argparser.CommandLineException",
             Self::OutOfRange => "org.broadinstitute.barclay.argparser.CommandLineException$OutOfRangeArgumentValue",
             _ => "org.broadinstitute.barclay.argparser.CommandLineException$BadArgumentValue",
         };
@@ -648,9 +649,9 @@ impl ArgumentExceptionSite {
             Self::InvalidCollectionNumber => {
                 frames.extend([Site::new("org.broadinstitute.barclay.argparser.ArgumentDefinition","constructFromString","ArgumentDefinition.java",281),Site::new(NAMED,"getValuePopulatedWithTags","NamedArgumentDefinition.java",527),Site::new(NAMED,"setCollectionValues","NamedArgumentDefinition.java",332),Site::new(NAMED,"setArgumentValues","NamedArgumentDefinition.java",282)]);497
             }
-            Self::Missing | Self::MissingCollection => {
+            Self::MutuallyExclusive | Self::Missing | Self::MissingCollection => {
                 frames.extend([
-                    Site::new(NAMED, "validateValues", "NamedArgumentDefinition.java", if matches!(self, Self::MissingCollection) {409} else {412}),
+                    Site::new(NAMED, "validateValues", "NamedArgumentDefinition.java", if matches!(self, Self::MutuallyExclusive) {401} else if matches!(self, Self::MissingCollection) {409} else {412}),
                     Site::new(
                         PARSER,
                         "validateArgumentValues",
@@ -737,14 +738,28 @@ impl ArgumentExceptionSite {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParseMode {
+    Standard,
+    Diagnostics,
+    HaplotypeCaller,
+}
+
+impl ParseMode {
+    fn expands_integer_list(self, name: &str) -> bool {
+        self == Self::HaplotypeCaller && matches!(name, "gvcf-gq-bands" | "kmer-size")
+    }
+}
+
 fn field_values(
     env: &mut JNIEnv,
     set: &JObject,
     tags: &JObject,
     field: &Argument,
     path_tags: &mut BTreeMap<&'static str,Vec<Option<String>>>,
-    detailed: bool,
+    mode: ParseMode,
 ) -> HtsResult<Option<Vec<String>>> {
+    let detailed = mode != ParseMode::Standard;
     let key = env.new_string(field.name)?;
     if !env
         .call_method(set, "has", "(Ljava/lang/String;)Z", &[(&key).into()])?
@@ -813,6 +828,9 @@ fn field_values(
             }
             if match field.cardinality {
                 Cardinality::ReadFilter(m) => m.primitive,
+                // GenotypeCalculationArgumentCollection.snpHeterozygosity is boxed.
+                _ if mode == ParseMode::HaplotypeCaller && field.name == "heterozygosity"
+                    && field.kind == "Double" => false,
                 _ => !multi && matches!(field.kind, "Boolean" | "Integer" | "Long" | "Double"),
             } {
                 let failure = Failure(
@@ -831,9 +849,10 @@ fn field_values(
         let mut tag=None;
         let v = env.with_local_frame(12, |env| resolveTag(env, tags, field, value, &mut tag))
             .map_err(|e| if detailed && e.0 == 1 {ArgumentExceptionSite::Tagged(multi).error(e)} else {e})?;
-        let expands = (field.name == "variant" && multi && field.kind == "String")
+        let expands = (multi && field.kind == "Integer" && mode.expands_integer_list(field.name))
+            || (field.name == "variant" && multi && field.kind == "String")
             || matches!(field.name, "contamination-table" | "tumor-segmentation" | "orientation-bias-artifact-priors")
-            || matches!(field.name, "normal-sample" | "founder-id" | "flow-order-for-annotations" | "annotation" | "annotations-to-exclude" | "annotation-group" | "keep-specific-combined-raw-annotation" | "input" | "read-index" | "validation-type-to-exclude" | "resource" | "snp-tranche" | "indel-tranche")
+            || matches!(field.name, "normal-sample" | "founder-id" | "debug-read-name" | "flow-order-for-annotations" | "annotation" | "annotations-to-exclude" | "annotation-group" | "keep-specific-combined-raw-annotation" | "input" | "read-index" | "validation-type-to-exclude" | "resource" | "snp-tranche" | "indel-tranche")
             || matches!(
                 field.cardinality,
                 Cardinality::ReadFilter(ReadFilterField { expand: true, .. })
@@ -896,7 +915,7 @@ fn collectionListException(env: &mut JNIEnv, error: Failure) -> Failure {
 type ArgumentBinder<'a> = dyn FnMut(&mut JNIEnv, &Argument, Vec<String>) -> HtsResult<()> + 'a;
 
 enum ArgumentTarget<'a> {
-    Values(Option<&'a mut ArgumentDisplay>, bool),
+    Values(Option<&'a mut ArgumentDisplay>, ParseMode, Option<&'a mut ToolUsage>),
     Bind(&'a mut ArgumentBinder<'a>),
 }
 
@@ -909,10 +928,25 @@ fn propagateParsedValues(
     tags: &JObject,
     bind: &mut ArgumentBinder,
 ) -> HtsResult<()> {
+    let mut path_tags = BTreeMap::new();
+    visitParsedOptions(env, set, |env, alias| {
+        if let Some(field) = fields.iter().find(|f| f.name == alias || f.short == alias) {
+            if let Some(values) = field_values(env, set, tags, field, &mut path_tags, ParseMode::Diagnostics)? {
+                bind(env, field, values)?;
+            }
+        }
+        Ok(())
+    })
+}
+
+fn visitParsedOptions(
+    env: &mut JNIEnv,
+    set: &JObject,
+    mut visit: impl FnMut(&mut JNIEnv, &str) -> HtsResult<()>,
+) -> HtsResult<()> {
     let map = env.call_method(set, "asMap", "()Ljava/util/Map;", &[])?.l()?;
     let keys = env.call_method(map, "keySet", "()Ljava/util/Set;", &[])?.l()?;
     let iter = env.call_method(keys, "iterator", "()Ljava/util/Iterator;", &[])?.l()?;
-    let mut path_tags = BTreeMap::new();
     while env.call_method(&iter, "hasNext", "()Z", &[])?.z()? {
         env.with_local_frame(24, |env| -> HtsResult<()> {
             let spec = env.call_method(&iter, "next", "()Ljava/lang/Object;", &[])?.l()?;
@@ -922,12 +956,7 @@ fn propagateParsedValues(
             let names = env.call_method(spec, "options", "()Ljava/util/List;", &[])?.l()?;
             let first = env.call_method(names, "get", "(I)Ljava/lang/Object;", &[0.into()])?.l()?;
             let alias = text(env, &first, "toString")?;
-            if let Some(field) = fields.iter().find(|f| f.name == alias || f.short == alias) {
-                if let Some(values) = field_values(env, set, tags, field, &mut path_tags, true)? {
-                    bind(env, field, values)?;
-                }
-            }
-            Ok(())
+            visit(env, &alias)
         })?;
     }
     Ok(())
@@ -979,11 +1008,14 @@ fn parse_once<'a>(
             "([Ljava/lang/String;)Ljoptsimple/OptionSet;",
             &[(&tokens).into()],
         ).map_err(|e| match target {
-            ArgumentTarget::Bind(_) | ArgumentTarget::Values(_, true) => optionException(env, e.into()),
+            ArgumentTarget::Bind(_) | ArgumentTarget::Values(_, ParseMode::Diagnostics | ParseMode::HaplotypeCaller, _) => optionException(env, e.into()),
             _ => e.into(),
         })?
         .l()?;
     if flag_set(env, parser, &set, "help")? {
+        if let ArgumentTarget::Values(_, _, Some(usage)) = target {
+            usage.hidden = flag_set(env, parser, &set, "showHidden")?;
+        }
         return Ok(ParseStep::Ready(ParsedArguments::Help));
     }
     if flag_set(env, parser, &set, "version")? {
@@ -1012,11 +1044,29 @@ fn parse_once<'a>(
     let mut reference_tag = BTreeMap::new();
     match target {
         ArgumentTarget::Bind(bind) => propagateParsedValues(env, fields, &set, tags, *bind)?,
-        ArgumentTarget::Values(display, detailed) => {
-            if let Some(display) = display {display.capture(env,fields,&set,tags)?;}
+        ArgumentTarget::Values(display, mode, usage) => {
+            if let Some(display) = display {display.capture(env,fields,&set,tags,*mode)?;}
+            if let Some(usage) = usage {
+                // Explicit help reads the flag directly. For an argument error,
+                // SHOW_HIDDEN only takes effect once Barclay propagates it.
+                if flag_set(env, parser, &set, "showHidden")? {
+                    visitParsedOptions(env, &set, |_, alias| {
+                        if alias == "showHidden" {
+                            usage.hidden = true;
+                        } else if !usage.hidden {
+                            if let Some(field) = fields.iter().find(|f| f.name == alias || f.short == alias) {
+                                usage.before_hidden.push(field.name);
+                            }
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
             for field in fields {
                 if let Some(applied) = env.with_local_frame(16, |env| {
-                    field_values(env, &set, tags, field, &mut reference_tag, *detailed)
+                    field_values(env, &set, tags, field, &mut reference_tag, *mode)
+                }).inspect_err(|_| {
+                    if let Some(usage) = usage { usage.validating = Some(field.name); }
                 })? {
                     values.push((field, applied));
                 }
@@ -1090,7 +1140,7 @@ pub(crate) fn parseWithDisplay<'a>(
     raw: Vec<String>,
     display: Option<&mut ArgumentDisplay>,
 ) -> HtsResult<ParsedArguments<'a>> {
-    parseTarget(env, fields, raw, ArgumentTarget::Values(display, false))
+    parseTarget(env, fields, raw, ArgumentTarget::Values(display, ParseMode::Standard, None))
 }
 pub(crate) fn parseWithDisplayAndDiagnostics<'a>(
     env: &mut JNIEnv,
@@ -1098,14 +1148,78 @@ pub(crate) fn parseWithDisplayAndDiagnostics<'a>(
     raw: Vec<String>,
     display: &mut ArgumentDisplay,
 ) -> HtsResult<ParsedArguments<'a>> {
-    parseTarget(env, fields, raw, ArgumentTarget::Values(Some(display), true))
+    parseTarget(env, fields, raw, ArgumentTarget::Values(Some(display), ParseMode::Diagnostics, None))
+}
+pub(crate) fn parseHaplotypeCallerWithDisplayAndDiagnostics<'a>(
+    env: &mut JNIEnv,
+    fields: &'a [Argument],
+    raw: Vec<String>,
+    display: &mut ArgumentDisplay,
+) -> HtsResult<ParsedArguments<'a>> {
+    parseTarget(env, fields, raw, ArgumentTarget::Values(Some(display), ParseMode::HaplotypeCaller, None))
 }
 pub(crate) fn parseWithDiagnostics<'a>(
     env: &mut JNIEnv,
     fields: &'a [Argument],
     raw: Vec<String>,
 ) -> HtsResult<ParsedArguments<'a>> {
-    parseTarget(env, fields, raw, ArgumentTarget::Values(None, true))
+    parseTarget(env, fields, raw, ArgumentTarget::Values(None, ParseMode::Diagnostics, None))
+}
+
+/// Tools with both ordinary and hidden help in their release resources.
+#[derive(Default)]
+pub(crate) struct ToolUsage {
+    #[cfg(feature = "jdk-math")]
+    pub(crate) enabled: Option<Vec<String>>,
+    #[cfg(feature = "jdk-math")]
+    read_filter_config: Option<crate::gatk_config::GATKConfig>,
+    pub(crate) validating: Option<&'static str>,
+    hidden: bool,
+    before_hidden: Vec<&'static str>,
+}
+
+#[cfg(feature = "jdk-math")]
+impl ToolUsage {
+    pub(crate) fn parse<'a>(
+        &mut self,
+        env: &mut JNIEnv,
+        fields: &'a [Argument],
+        raw: Vec<String>,
+        display: Option<&mut ArgumentDisplay>,
+    ) -> HtsResult<ParsedArguments<'a>> {
+        parseTarget(env, fields, raw, ArgumentTarget::Values(display, ParseMode::Diagnostics, Some(self)))
+    }
+
+    pub(crate) fn configureReadFilters(&mut self, config: &crate::gatk_config::GATKConfig, discovered: &[&str]) {
+        self.read_filter_config = (discovered != crate::read_walker::filter_options::header::NAMES)
+            .then(|| config.clone());
+    }
+
+    pub(crate) fn print_help(&self, env: &mut JNIEnv, tool: &str) -> HtsResult<()> {
+        let kind = if self.hidden { "hidden" } else { "help" };
+        if let Some(config) = &self.read_filter_config {
+            return print_configured_read_filter_usage(env, tool, kind, config, None);
+        }
+        print_usage(env, tool, kind)
+    }
+
+    pub(crate) fn report(&self, env: &mut JNIEnv, tool: &str, failure: Failure) -> std::process::ExitCode {
+        report_with_usage(env, failure, |env| {
+            let early = self.validating.is_some_and(|name| self.before_hidden.contains(&name));
+            let kind = if self.hidden && !early { "hidden" } else { "help" };
+            if let Some(config) = &self.read_filter_config {
+                print_configured_read_filter_usage(env, tool, kind, config, self.enabled.as_deref())?;
+                eprintln!();
+                Ok(())
+            } else if let Some(names) = &self.enabled {
+                print_plugin_usage(env, tool, names, kind)
+            } else {
+                print_usage(env, tool, kind)?;
+                eprintln!();
+                Ok(())
+            }
+        })
+    }
 }
 
 fn parseTarget<'a>(
@@ -1954,6 +2068,7 @@ impl ArgumentDisplay {
         fields: &[Argument],
         set: &JObject,
         tags: &JObject,
+        mode: ParseMode,
     ) -> HtsResult<()> {
         let names = fields.iter().map(|f| f.name).chain([
             "help",
@@ -1984,9 +2099,10 @@ impl ArgumentDisplay {
                         text_values.push(format!("--{name}{suffix} {}{suffix}",text(env,&v,"toString")?));
                         needed=true;
                     } else {
-                        let expands=(name == "variant" && fields.iter().any(|f| f.name == name && f.kind == "String" && matches!(f.cardinality, Cardinality::ManyOptional)))
+                        let expands=mode.expands_integer_list(name)
+                            || (name == "variant" && fields.iter().any(|f| f.name == name && f.kind == "String" && matches!(f.cardinality, Cardinality::ManyOptional)))
                             || matches!(name, "contamination-table" | "tumor-segmentation" | "orientation-bias-artifact-priors")
-                            || matches!(name,"founder-id"|"flow-order-for-annotations"|"annotation"|"annotations-to-exclude"|"annotation-group"|"keep-specific-combined-raw-annotation"|"input"|"read-index"|"resource"|"snp-tranche"|"indel-tranche") || fields.iter().find(|f|f.name==name).is_some_and(|f|matches!(f.cardinality,Cardinality::ReadFilter(ReadFilterField{expand:true,..})));
+                            || matches!(name,"founder-id"|"debug-read-name"|"flow-order-for-annotations"|"annotation"|"annotations-to-exclude"|"annotation-group"|"keep-specific-combined-raw-annotation"|"input"|"read-index"|"resource"|"snp-tranche"|"indel-tranche") || fields.iter().find(|f|f.name==name).is_some_and(|f|matches!(f.cardinality,Cardinality::ReadFilter(ReadFilterField{expand:true,..})));
                         if expands && (raw.ends_with(".list")||raw.ends_with(".args")) {needed=true;}
                         text_values.push(format!("--{name} {raw}"));
                     }
@@ -2623,13 +2739,88 @@ pub(crate) mod file_collection {
 // After read-filter resolution Barclay keeps only the enabled conditional
 // sections. Preserve the locked release text and its ordering verbatim.
 pub(crate) fn print_enabled_usage(env: &mut JNIEnv, tool: &str, enabled: &[String]) -> HtsResult<()> {
-    const HEADING: &str = "Conditional Arguments for readFilter:\n\n";
-    let bytes = usage_bytes(env, tool, "help")?;
+    print_enabled_plugin_usage(env, tool, enabled)
+}
+
+pub(crate) fn print_enabled_plugin_usage(
+    env: &mut JNIEnv,
+    tool: &str,
+    enabled: &[String],
+) -> HtsResult<()> {
+    print_plugin_usage(env, tool, enabled, "help")
+}
+
+fn print_plugin_usage(env: &mut JNIEnv, tool: &str, enabled: &[String], kind: &str) -> HtsResult<()> {
+    const FILTERS: &str = "Conditional Arguments for readFilter:\n\n";
+    const ANNOTATIONS: &str = "Conditional Arguments for annotation:\n\n";
+    let bytes = usage_bytes(env, tool, kind)?;
     let help = std::str::from_utf8(&bytes).map_err(|e| Failure(3, e.to_string()))?;
-    let Some((base, sections)) = help.split_once(HEADING) else {
+    let Some((base, filters)) = help.split_once(FILTERS) else {
         return print_usage(env, tool, "usage");
     };
-    let mut output = base.to_owned();
+    // Barclay prints each heading once, only when a retained plugin has
+    // arguments. Process both sections independently in release order.
+    let mut output = String::new();
+    if let Some((text, annotations)) = base.split_once(ANNOTATIONS) {
+        output.push_str(text);
+        append_enabled_section(&mut output, ANNOTATIONS, annotations, enabled);
+    } else {
+        output.push_str(base);
+    }
+    append_enabled_section(&mut output, FILTERS, filters, enabled);
+    eprintln!("{output}");
+    Ok(())
+}
+
+/// The locked help contains the release's full read-filter inventory. For a
+/// restricted package scan, use Barclay to reflow the discovered names, retaining
+/// only argument groups owned by the discovered (and, after validation, enabled) filters.
+#[cfg(feature = "jdk-math")]
+fn print_configured_read_filter_usage(
+    env: &mut JNIEnv,
+    tool: &str,
+    kind: &str,
+    config: &crate::gatk_config::GATKConfig,
+    enabled: Option<&[String]>,
+) -> HtsResult<()> {
+    const HEADING: &str = "Conditional Arguments for readFilter:\n\n";
+    let bytes = usage_bytes(env, tool, kind)?;
+    let help = std::str::from_utf8(&bytes).map_err(|e| Failure(3, e.to_string()))?;
+    let (base, sections) = help.split_once(HEADING).unwrap_or((help, ""));
+    let field = crate::default_gatk_read_filter_argument_collection::userEnabledReadFilterNames;
+    let block = env.with_local_frame(24, |env| -> HtsResult<String> {
+        let (parser, _, _) = getCommandLineParser(env, &[])?;
+        let definitions = env.call_method(
+            &parser, "getNamedArgumentDefinitions", "()Ljava/util/List;", &[],
+        )?.l()?;
+        let formatter = env.call_method(
+            &definitions, "get", "(I)Ljava/lang/Object;", &[0.into()],
+        )?.l()?;
+        render(env, &formatter, "WellformedReadFilter", config, &field, &[])
+    })?;
+    let label = format!("--{},-{} ", field.name, field.short);
+    let mut output = String::with_capacity(base.len());
+    let mut lines = base.split_inclusive('\n').peekable();
+    while let Some(line) = lines.next() {
+        if line.starts_with(label.as_str()) {
+            output.push_str(block.trim_end_matches('\n'));
+            output.push('\n');
+            while lines.next_if(|next| next.starts_with(' ')).is_some() {}
+        } else {
+            output.push_str(line);
+        }
+    }
+    let owners = config.discoveredReadFilters().into_iter()
+        .filter(|owner| enabled.is_none_or(|names| names.iter().any(|s| s.as_str() == *owner)))
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    append_enabled_section(&mut output, HEADING, sections, &owners);
+    eprint!("{output}");
+    Ok(())
+}
+
+fn append_enabled_section(output: &mut String, heading: &str, sections: &str, enabled: &[String]) {
+    let start = output.len();
     let mut active = false;
     for line in sections.split_inclusive('\n') {
         if let Some(owner) = line
@@ -2639,12 +2830,10 @@ pub(crate) fn print_enabled_usage(env: &mut JNIEnv, tool: &str, enabled: &[Strin
             active = enabled.iter().any(|name| name == owner);
         }
         if active {
-            if output.len() == base.len() {
-                output.push_str(HEADING);
+            if output.len() == start {
+                output.push_str(heading);
             }
             output.push_str(line);
         }
     }
-    eprintln!("{output}");
-    Ok(())
 }

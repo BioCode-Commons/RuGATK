@@ -32,17 +32,43 @@ impl SAMFileGATKReadWriter {
         })
     }
     pub fn addRead(&self, read: &mut ReadData) -> HtsResult<()> {
+        // SAFETY: ReadData already wraps a SAMRecord.
+        unsafe { self.addRecord::<false>(read.env, &read.obj) }
+    }
+
+    /// # Safety
+    /// The caller must supply a non-null HTSJDK SAMRecord compatible with
+    /// the SAMRecord class used by this writer's cached method IDs.
+    pub(crate) unsafe fn addSAMRecord(&self, env: &mut JNIEnv, record: &JObject) -> HtsResult<()> {
+        // SAFETY: the caller guarantees the same record type as the adapter.
+        unsafe { self.addRecord::<true>(env, record) }
+    }
+
+    unsafe fn addRecord<const TRACE_CONVERSION: bool>(
+        &self, env: &mut JNIEnv, record: &JObject,
+    ) -> HtsResult<()> {
         // SAMRecordToGATKReadAdapter.convertToSAMRecord sets the output header first.
-        // SAFETY: the cached void methods above accept the live header and record respectively.
+        // SAFETY: the cached void methods accept the live header and checked record respectively.
         let result = unsafe {
-            read.env.call_method_unchecked(&read.obj, self.set_header, ReturnType::Primitive(Primitive::Void),
-                &[jvalue { l: self.header.as_obj().as_raw() }])?;
-            read.env.call_method_unchecked(self.writer.as_obj(), self.add, ReturnType::Primitive(Primitive::Void),
-                &[jvalue { l: read.obj.as_raw() }])
+            let converted = env.call_method_unchecked(record, self.set_header, ReturnType::Primitive(Primitive::Void),
+                &[jvalue { l: self.header.as_obj().as_raw() }]);
+            if TRACE_CONVERSION {
+                converted.at_pending(env, Site::new(
+                    "org.broadinstitute.hellbender.utils.read.SAMRecordToGATKReadAdapter",
+                    "convertToSAMRecord", "SAMRecordToGATKReadAdapter.java", 815,
+                )).at_pending(env, Site::new(
+                    "org.broadinstitute.hellbender.utils.read.SAMFileGATKReadWriter",
+                    "addRead", "SAMFileGATKReadWriter.java", 21,
+                ))?;
+            } else {
+                converted?;
+            }
+            env.call_method_unchecked(self.writer.as_obj(), self.add, ReturnType::Primitive(Primitive::Void),
+                &[jvalue { l: record.as_raw() }])
         };
         let Err(error) = result else { return Ok(()); };
-        Err(writer_failure(read.env, error)).at_pending(
-            read.env, Site::new("org.broadinstitute.hellbender.utils.read.SAMFileGATKReadWriter", "addRead", "SAMFileGATKReadWriter.java", 21)
+        Err(writer_failure(env, error)).at_pending(
+            env, Site::new("org.broadinstitute.hellbender.utils.read.SAMFileGATKReadWriter", "addRead", "SAMFileGATKReadWriter.java", 21)
         )
     }
     pub(crate) fn close_at(&self, env: &mut JNIEnv, caller: Site) -> HtsResult<()> {

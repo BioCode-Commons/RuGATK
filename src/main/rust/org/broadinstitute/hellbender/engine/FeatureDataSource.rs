@@ -1,4 +1,4 @@
-//! Traversal of a local VCF or BCF feature source with the release HTSJDK reader.
+//! Traversal of typed feature sources with the release HTSJDK reader.
 #![allow(non_snake_case)]
 use crate::{
     feature_input::FeatureInput,
@@ -43,6 +43,7 @@ enum ReaderSite {
 #[derive(Clone, Copy)]
 pub(crate) enum ReaderOrigin<'a> {
     Driving,
+    NamedFeature,
     Secondary,
     LocusFeature,
     MultiFeature,
@@ -93,7 +94,7 @@ fn featureSourceCallers(site: ReaderSite, origin: ReaderOrigin) -> Vec<crate::ja
             Site::new(MANAGER, "addToFeatureSources", "FeatureManager.java", 245),
             Site::new(MANAGER, "initializeFeatureSources", "FeatureManager.java", 208),
             Site::new(MANAGER, "<init>", "FeatureManager.java", 155),
-            if matches!(origin, ReaderOrigin::LocusFeature) {
+            if matches!(origin, ReaderOrigin::LocusFeature | ReaderOrigin::NamedFeature) {
                 Site::new("org.broadinstitute.hellbender.engine.GATKTool", "initializeFeatures", "GATKTool.java", 513)
             } else {
                 Site::new("org.broadinstitute.hellbender.engine.VariantWalkerBase", "initializeFeatures", "VariantWalkerBase.java", 75)
@@ -101,7 +102,7 @@ fn featureSourceCallers(site: ReaderSite, origin: ReaderOrigin) -> Vec<crate::ja
         ]);
     }
     sites.push(Site::new("org.broadinstitute.hellbender.engine.GATKTool", "onStartup", "GATKTool.java", 742));
-    if matches!(origin, ReaderOrigin::LocusFeature) {
+    if matches!(origin, ReaderOrigin::LocusFeature | ReaderOrigin::NamedFeature) {
         sites.extend(crate::java_stack_trace::CallerScope::frames());
         return sites;
     }
@@ -115,14 +116,15 @@ fn featureSourceCallers(site: ReaderSite, origin: ReaderOrigin) -> Vec<crate::ja
     sites
 }
 
-pub(crate) fn openVariantFeatureReader<'a>(
+fn openTypedFeatureReader<'a>(
     env: &mut JNIEnv<'a>,
     path: &JObject,
-    raw: &str,
+    feature: FeatureInput,
     absolute: &JObject,
     origin: ReaderOrigin,
+    cached: Option<&GlobalRef>,
 ) -> HtsResult<JObject<'a>> {
-    let codec = if let ReaderOrigin::LocusQuery(Some(cached)) | ReaderOrigin::MultiDriving(Some(cached), _) = origin {
+    let codec = if let Some(cached) = cached {
         let class: &jni::objects::JClass = cached.as_obj().into();
         let codec = env.new_object(class, "()V", &[])?;
         let uri = env.call_method(absolute, "toUri", "()Ljava/net/URI;", &[])?.l()?;
@@ -132,6 +134,10 @@ pub(crate) fn openVariantFeatureReader<'a>(
             let path = text(env, path, "toString")?;
             return Err(Failure(3, format!("org.broadinstitute.hellbender.exceptions.GATKException: {name} cannot decode {path}")));
         }
+        codec
+    } else if matches!(origin, ReaderOrigin::NamedFeature) {
+        let codec = crate::feature_manager::getNamedFeatureCodec(env, path)?;
+        feature.setFeatureCodecClass(env, &codec)?;
         codec
     } else {
         let codec = crate::feature_manager::getVariantCodec(env, path).map_err(|error| {
@@ -153,11 +159,46 @@ pub(crate) fn openVariantFeatureReader<'a>(
             env.call_method(&codec, "setName", "(Ljava/lang/String;)V", &[(&name).into()])?;
         }
     }
-    let location = env.new_string(raw)?;
+    let location = env.new_string(feature.getFeaturePath())?;
     Ok(env.call_static_method("htsjdk/tribble/AbstractFeatureReader","getFeatureReader",
         "(Ljava/lang/String;Lhtsjdk/tribble/FeatureCodec;Z)Lhtsjdk/tribble/AbstractFeatureReader;",
         &[(&location).into(),(&codec).into(),false.into()])?.l()?)
 }
+/// Whole-file traversal, without applying the driving tool's -L or requiring
+/// a query index on an uncompressed input. Close the iterator before the reader.
+pub(crate) fn forEachNamedFeature(
+    env: &mut JNIEnv,
+    input: FeatureInput,
+    mut accept: impl FnMut(&mut JNIEnv, &JObject) -> HtsResult<()>,
+) -> HtsResult<()> {
+    use crate::java_stack_trace::{with_close, Site};
+    const OWNER: &str = "org.broadinstitute.hellbender.engine.FeatureDataSource";
+    let close = Site::new(OWNER, "close", "FeatureDataSource.java", 660);
+    let close_iter = Site::new(OWNER, "closeOpenIterationIfNecessary", "FeatureDataSource.java", 672);
+    env.with_local_frame(96, |env| {
+        let source = getFeatureReader(env, input, ReaderOrigin::NamedFeature, None)?;
+        with_close(env, &source.reader, (close, close), |env| {
+            let iter = env.call_method(
+                &source.reader, "iterator", "()Lhtsjdk/tribble/CloseableTribbleIterator;", &[],
+            )?.l()?;
+            let result = with_close(env, &iter, (close_iter, close_iter), |env| {
+                while env.call_method(&iter, "hasNext", "()Z", &[])?.z()? {
+                    env.with_local_frame(16, |env| -> HtsResult<()> {
+                        let feature = env.call_method(&iter, "next", "()Ljava/lang/Object;", &[])?.l()?;
+                        accept(env, &feature)
+                    })?;
+                }
+                Ok(())
+            });
+            if !env.exception_check()? {
+                let logged = logCacheOnClose(env, input, Default::default());
+                return result.and(logged);
+            }
+            result
+        })
+    })
+}
+
 pub(crate) fn iterator(
     env: &mut JNIEnv,
     input: FeatureInput,
@@ -303,7 +344,12 @@ pub(crate) fn getFeatureReader<'j>(
         let absolute = env
             .call_method(&path, "toAbsolutePath", "()Ljava/nio/file/Path;", &[])?
             .l()?;
-        if !matches!(origin, ReaderOrigin::LocusQuery(Some(_)) | ReaderOrigin::MultiDriving(Some(_), _)) && !exists(env, &path)? {
+        let cached = match origin {
+            ReaderOrigin::LocusQuery(class) | ReaderOrigin::MultiDriving(class, _) => class,
+            ReaderOrigin::NamedFeature => feature.getFeatureCodecClass(),
+            _ => None,
+        };
+        if cached.is_none() && !exists(env, &path)? {
             let uri = env
                 .call_method(&absolute, "toUri", "()Ljava/net/URI;", &[])?
                 .l()?;
@@ -313,7 +359,7 @@ pub(crate) fn getFeatureReader<'j>(
             sites.extend(featureSourceCallers(ReaderSite::Codec(396), origin));
             return Err(error.with_java_trace("org.broadinstitute.hellbender.exceptions.UserException$CouldNotReadInputFile", &sites));
         }
-        let reader = openVariantFeatureReader(env, &path, input, &absolute, origin)?;
+        let reader = openTypedFeatureReader(env, &path, feature, &absolute, origin, cached)?;
         let hasIndex = env.call_method(&reader, "isQueryable", "()Z", &[])?.z()?;
         FeatureReaderInput {
             reader,
@@ -579,7 +625,17 @@ impl IndexedFeatureSource {
             let header = env
                 .call_method(&reader, "getHeader", "()Ljava/lang/Object;", &[])?
                 .l()?;
-            let dict = getSequenceDictionary(env, &header, &path, has_index)?;
+            // Only VCF and SVFeaturesHeader supply a dictionary to GATK.
+            // NamedFeature codecs (BED and interval_list) use the index only.
+            let dict = if matches!(origin, ReaderOrigin::NamedFeature) {
+                if has_index {
+                    createSequenceDictionaryFromFeatureIndex(env, &path)?
+                } else {
+                    JObject::null()
+                }
+            } else {
+                getSequenceDictionary(env, &header, &path, has_index)?
+            };
             let dict = if dict.is_null() {
                 None
             } else {
@@ -591,7 +647,7 @@ impl IndexedFeatureSource {
                 queryable,
                 lookahead: if matches!(origin, ReaderOrigin::LocusQuery(_)) {
                     0
-                } else if matches!(origin, ReaderOrigin::LocusFeature) {
+                } else if matches!(origin, ReaderOrigin::LocusFeature | ReaderOrigin::NamedFeature) {
                     DEFAULT_QUERY_LOOKAHEAD_BASES
                 } else {
                     crate::variant_walker_base::VariantWalkerBase::DEFAULT_DRIVING_VARIANTS_LOOKAHEAD_BASES

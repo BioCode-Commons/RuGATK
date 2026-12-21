@@ -216,6 +216,44 @@ pub fn hmer_iterator(bases: &[u8]) -> impl Iterator<Item = (u8, usize)> + '_ {
 
 /// Allow a length difference in at most one homopolymer with matching run bases.
 pub fn equalUpToHmerChange(first: &[u8], second: &[u8]) -> bool {
+    compareHmers(first, second, |_| Ok::<_, std::convert::Infallible>(true)).unwrap()
+}
+
+/// The original Pair<Byte,Integer> compares its boxed lengths by identity.
+/// For a matching length outside the JDK's mandatory cache, ask this JVM
+/// directly. A larger configured Integer cache also applies here.
+#[cfg(feature = "htsjdk-jni")]
+pub fn equalUpToHmerChangeWithJvm(
+    env: &mut jni::JNIEnv,
+    first: &[u8],
+    second: &[u8],
+) -> crate::reference_types::HtsResult<bool> {
+    compareHmers(first, second, |n| {
+        if n <= 127 {
+            return Ok(true);
+        }
+        env.with_local_frame(4, |env| {
+            let mut value = || {
+                env.call_static_method(
+                    "java/lang/Integer",
+                    "valueOf",
+                    "(I)Ljava/lang/Integer;",
+                    &[(n as i32).into()],
+                )?
+                .l()
+            };
+            let a = value()?;
+            let b = value()?;
+            Ok(env.is_same_object(a, b)?)
+        })
+    })
+}
+
+fn compareHmers<E>(
+    first: &[u8],
+    second: &[u8],
+    mut same_box: impl FnMut(usize) -> Result<bool, E>,
+) -> Result<bool, E> {
     let mut left = HmerIterator::new(first);
     let mut right = HmerIterator::new(second);
     let mut length_difference = false;
@@ -223,16 +261,16 @@ pub fn equalUpToHmerChange(first: &[u8], second: &[u8]) -> bool {
         let (base1, count1) = left.next().expect("position within first sequence");
         let (base2, count2) = right.next().expect("position within second sequence");
         if base1 != base2 {
-            return false;
+            return Ok(false);
         }
-        if count1 != count2 {
+        if count1 != count2 || !same_box(count1)? {
             if length_difference {
-                return false;
+                return Ok(false);
             }
             length_difference = true;
         }
     }
-    left.hasNext() == right.hasNext()
+    Ok(left.hasNext() == right.hasNext())
 }
 
 // Alternate Rust spellings refer to the same functions.

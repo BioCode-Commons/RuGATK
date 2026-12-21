@@ -155,6 +155,10 @@ impl<A, R> AssemblyRegion<A, R> {
     pub fn getReads(&self) -> Vec<GlobalRef> {
         self.reads.clone()
     }
+    /// Borrow the original SAM handles only while the region is immutable.
+    pub(crate) fn readsSlice(&self) -> &[GlobalRef] {
+        &self.reads
+    }
     pub fn getHardClippedPileupReads(&self) -> Vec<GlobalRef> {
         self.hardClippedPileupReads.clone()
     }

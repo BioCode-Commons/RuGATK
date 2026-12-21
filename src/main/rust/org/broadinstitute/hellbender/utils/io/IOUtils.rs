@@ -589,3 +589,86 @@ pub(crate) fn assertPathsAreReadable(
     }
     Ok(())
 }
+
+#[cfg(feature = "htsjdk-jni")]
+#[path = "DeleteRecursivelyOnExitPathHook.rs"]
+mod delete_recursively_on_exit_path_hook;
+#[cfg(feature = "htsjdk-jni")]
+#[path = "IOUtils/archive.rs"]
+mod archive;
+#[cfg(feature = "htsjdk-jni")]
+pub(crate) use archive::{createTempDir, extractTarGzWithInfo, urlEncode, writeTarGz};
+#[cfg(feature = "htsjdk-jni")]
+pub(crate) use delete_recursively_on_exit_path_hook::DeleteRecursivelyOnExitPathHook;
+
+#[cfg(feature = "htsjdk-jni")]
+#[allow(non_snake_case)]
+pub(crate) fn makeReaderMaybeGzipped<'j>(
+    env: &mut jni::JNIEnv<'j>,
+    path: &jni::objects::JObject,
+) -> crate::reference_types::HtsResult<jni::objects::JObject<'j>> {
+    use crate::java_stack_trace::Site;
+    use jni::objects::JObject;
+    fn ioSite(method: &'static str, line: i32) -> Site {
+        Site::new(
+            "org.broadinstitute.hellbender.utils.io.IOUtils",
+            method,
+            "IOUtils.java",
+            line,
+        )
+    }
+    let options = env.new_object_array(0, "java/nio/file/OpenOption", JObject::null())?;
+    let stream = env
+        .call_static_method(
+            "java/nio/file/Files",
+            "newInputStream",
+            "(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/InputStream;",
+            &[path.into(), (&options).into()],
+        )
+        .map_err(|e| ioSite("makeReaderMaybeGzipped", 384).propagates(env, e))?
+        .l()?;
+    let buffered = env.new_object(
+        "java/io/BufferedInputStream",
+        "(Ljava/io/InputStream;)V",
+        &[(&stream).into()],
+    )?;
+    let zipped = {
+        let name = env.call_method(path, "toString", "()Ljava/lang/String;", &[])?.l()?;
+        let suffix = env.new_string(".gz")?;
+        env.call_method(&name, "endsWith", "(Ljava/lang/String;)Z", &[(&suffix).into()])?.z()?
+    };
+    let stream = if zipped {
+        let block = env
+            .call_static_method(
+                "htsjdk/samtools/util/BlockCompressedInputStream",
+                "isValidFile",
+                "(Ljava/io/InputStream;)Z",
+                &[(&buffered).into()],
+            )
+            .map_err(|e| {
+                let e = ioSite("makeZippedInputStream", 408).propagates(env, e);
+                let e = ioSite("makeReaderMaybeGzipped", 395).propagates(env, e);
+                ioSite("makeReaderMaybeGzipped", 386).propagates(env, e)
+            })?
+            .z()?;
+        let class = if block {
+            "htsjdk/samtools/util/BlockCompressedInputStream"
+        } else {
+            "java/util/zip/GZIPInputStream"
+        };
+        env.new_object(class, "(Ljava/io/InputStream;)V", &[(&buffered).into()])
+            .map_err(|e| {
+                let e = ioSite("makeZippedInputStream", if block { 409 } else { 411 })
+                    .propagates(env, e);
+                let e = ioSite("makeReaderMaybeGzipped", 395).propagates(env, e);
+                ioSite("makeReaderMaybeGzipped", 386).propagates(env, e)
+            })?
+    } else {
+        buffered
+    };
+    Ok(env.new_object(
+        "java/io/InputStreamReader",
+        "(Ljava/io/InputStream;)V",
+        &[(&stream).into()],
+    )?)
+}

@@ -127,3 +127,17 @@ pub fn qualToProb(env: &mut jni::JNIEnv, qual: f64) -> jni::errors::Result<f64> 
 pub const MAPPING_QUALITY_UNAVAILABLE: i32 = 255;
 
 pub const MIN_USABLE_Q_SCORE: i8 = 6;
+
+/// The byte overload addresses a 255-entry table as an unsigned quality.
+#[cfg(feature = "htsjdk-jni")]
+#[allow(non_snake_case)]
+pub fn qualToErrorProbByte(env: &mut jni::JNIEnv, qual: i8) -> jni::errors::Result<f64> {
+    if qual as u8 == 255 {
+        env.throw_new(
+            "java/lang/ArrayIndexOutOfBoundsException",
+            "Index 255 out of bounds for length 255",
+        )?;
+        return Err(jni::errors::Error::JavaException);
+    }
+    qualToErrorProb(env, qual as u8 as f64)
+}

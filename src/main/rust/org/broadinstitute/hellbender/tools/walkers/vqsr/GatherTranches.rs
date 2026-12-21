@@ -4,7 +4,7 @@ use crate::{
     command_line_program::{self as program, Argument, Cardinality},
     java_stack_trace::Site,
     variant_recalibrator_argument_collection::Mode,
-    reference_types::{exception_if, text, Failure, HtsResult},
+    reference_types::{exception_if, Failure, HtsResult},
 };
 use jni::{objects::JObject, JNIEnv};
 use std::process::ExitCode;
@@ -353,14 +353,6 @@ fn readable(env: &mut JNIEnv, path: &JObject) -> HtsResult<()> {
         crate::java_stack_trace::diagnostic(env, e.into(), &frames)
     })
 }
-fn ioSite(method: &'static str, line: i32) -> Site {
-    Site::new(
-        "org.broadinstitute.hellbender.utils.io.IOUtils",
-        method,
-        "IOUtils.java",
-        line,
-    )
-}
 fn openError(env: &mut JNIEnv, raw: &str, error: Failure) -> Failure {
     let render = (|| -> HtsResult<Failure> {
         let mut error = error;
@@ -436,62 +428,6 @@ fn close<T>(env: &mut JNIEnv, resource: &JObject, body: HtsResult<T>) -> HtsResu
     closed?;
     Ok(result)
 }
-fn reader<'j>(env: &mut JNIEnv<'j>, path: &JObject) -> HtsResult<JObject<'j>> {
-    let options = env.new_object_array(0, "java/nio/file/OpenOption", JObject::null())?;
-    let stream = env
-        .call_static_method(
-            "java/nio/file/Files",
-            "newInputStream",
-            "(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/InputStream;",
-            &[path.into(), (&options).into()],
-        )
-        .map_err(|e| ioSite("makeReaderMaybeGzipped", 384).propagates(env, e))?
-        .l()?;
-    let buffered = env.new_object(
-        "java/io/BufferedInputStream",
-        "(Ljava/io/InputStream;)V",
-        &[(&stream).into()],
-    )?;
-    let stream = if text(env, path, "toString")?.ends_with(".gz") {
-        let block = env
-            .call_static_method(
-                "htsjdk/samtools/util/BlockCompressedInputStream",
-                "isValidFile",
-                "(Ljava/io/InputStream;)Z",
-                &[(&buffered).into()],
-            )
-            .map_err(|e| {
-                let e = ioSite("makeZippedInputStream", 408).propagates(env, e);
-                let e = ioSite("makeReaderMaybeGzipped", 395).propagates(env, e);
-                ioSite("makeReaderMaybeGzipped", 386).propagates(env, e)
-            })?
-            .z()?;
-        let class = if block {
-            "htsjdk/samtools/util/BlockCompressedInputStream"
-        } else {
-            "java/util/zip/GZIPInputStream"
-        };
-        env.new_object(class, "(Ljava/io/InputStream;)V", &[(&buffered).into()])
-            .map_err(|e| {
-                let e = ioSite("makeZippedInputStream", if block { 409 } else { 411 })
-                    .propagates(env, e);
-                let e = ioSite("makeReaderMaybeGzipped", 395).propagates(env, e);
-                ioSite("makeReaderMaybeGzipped", 386).propagates(env, e)
-            })?
-    } else {
-        buffered
-    };
-    let input = env.new_object(
-        "java/io/InputStreamReader",
-        "(Ljava/io/InputStream;)V",
-        &[(&stream).into()],
-    )?;
-    Ok(env.new_object(
-        "java/io/BufferedReader",
-        "(Ljava/io/Reader;)V",
-        &[(&input).into()],
-    )?)
-}
 fn print(env: &mut JNIEnv, stream: &JObject, text: &str) -> HtsResult<()> {
     let value = env.new_string(text)?;
     env.call_method(stream, "print", "(Ljava/lang/String;)V", &[(&value).into()])?;
@@ -528,7 +464,7 @@ fn doWork(env: &mut JNIEnv, options: &Options) -> HtsResult<i32> {
                 let rows = env.with_local_frame(32, |env| -> HtsResult<_> {
                     let gatk = crate::gatk_path::parse(env, "input", input, None)?;
                     let path = crate::gatk_path::toPath(env, &gatk)?;
-                    let rd = reader(env, &path).map_err(|e| openError(env, input, e))?;
+                    let rd = crate::x_read_lines::open(env, &path).map_err(|e| openError(env, input, e))?;
                     let result =
                         crate::vqslod_tranche::readTranches(env, &rd, input).map_err(|e| {
                             if e.0 == 3 {

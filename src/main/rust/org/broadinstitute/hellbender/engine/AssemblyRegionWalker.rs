@@ -113,7 +113,7 @@ impl ShardTraversal<'_> {
         evaluator: &mut impl AssemblyRegionEvaluator,
     ) -> HtsResult<()> {
         self.withReads(env,reference,|env,engine,sam| {
-            self.traverseReads(env,engine,sam,evaluator)
+            self.traverseReads(env,engine,sam,None,evaluator)
         })
     }
 
@@ -143,6 +143,7 @@ impl ShardTraversal<'_> {
         env:&mut JNIEnv<'j>,
         engine:&GATKTool<'j>,
         sam:&JObject,
+        configured:Option<&crate::read_walker::filter_options::header::GATKReadFilterPluginDescriptor>,
         evaluator:&mut impl AssemblyRegionEvaluator,
     )->HtsResult<()> {
         evaluator.onTraversalStart(env, sam)?;
@@ -154,12 +155,26 @@ impl ShardTraversal<'_> {
         } else {
             None
         };
-        let mut filters = makeStandardHCReadFilters();
-        if !self.samplesToKeep.is_empty() {
+        let mut standard;
+        let filters=if let Some(filters)=configured {
             filters
-                .arguments
-                .insert("sample", self.samplesToKeep.to_vec());
+        } else {
+            standard=makeStandardHCReadFilters();
+            if !self.samplesToKeep.is_empty(){
+                standard.arguments.insert("sample", self.samplesToKeep.to_vec());
+            }
+            &standard
+        };
+        let mut resolved=crate::read_walker::resolvedReadFilters(filters);
+        if configured.is_none() && !self.samplesToKeep.is_empty(){
+            resolved.push(crate::read_walker::Filter {
+                name: "SampleReadFilter",
+                invert: false,
+                failed: 0,
+            });
         }
+        // AssemblyRegionWalker.traverse shares one counting filter across all shards.
+        let mut total = 0_u64;
         let mut context = FilterContext::default();
         let methods = Methods::new(env)?;
         let shards = makeReadShards(
@@ -186,6 +201,8 @@ impl ShardTraversal<'_> {
             let it = env.auto_local(it);
             let result = (|| {
                 let raw = env.new_global_ref(&it)?;
+                let mut prefetching = true;
+                let missing = JObject::null();
                 let reads = MultiIntervalLocalReadShard::iterator(
                     env,
                     raw,
@@ -194,30 +211,24 @@ impl ShardTraversal<'_> {
                         env.with_local_frame(64, |env| {
                             let obj = env.new_local_ref(record)?;
                             let mut read = ReadData::new(env, &methods, obj)?;
-                            for name in filters.tool_defaults {
-                                if !testWithDescriptor(
-                                    name,
-                                    &mut read,
-                                    &header,
-                                    sam,
-                                    &filters,
-                                    &mut context,
-                                )? {
+                            total += 1;
+                            let count = resolved.len();
+                            for (index, filter) in resolved.iter_mut().enumerate() {
+                                // ReadFilterNegate inherits setHeader and does not forward it.
+                                let header_arg = if filter.invert { &missing } else { sam };
+                                let pass = testWithDescriptor(
+                                    filter.name, &mut read, &header, header_arg, filters, &mut context,
+                                )
+                                .map_err(|err| {
+                                    filterFailure(read.env, err, index, count, filter.invert, prefetching)
+                                })?;
+                                if pass == filter.invert {
+                                    filter.failed += 1;
                                     return Ok(false);
                                 }
                             }
-                            if self.samplesToKeep.is_empty() {
-                                Ok(true)
-                            } else {
-                                testWithDescriptor(
-                                    "SampleReadFilter",
-                                    &mut read,
-                                    &header,
-                                    sam,
-                                    &filters,
-                                    &mut context,
-                                )
-                            }
+                            prefetching = false;
+                            Ok(true)
                         })
                     },
                     sampler,
@@ -237,6 +248,14 @@ impl ShardTraversal<'_> {
                 .map(|_| ())
                 .map_err(Failure::from);
             result.and(close)?;
+        }
+        if configured.is_some() {
+            crate::logging_utils::log(
+                env,
+                crate::haplotype_caller::HC,
+                "info",
+                &crate::read_walker::getSummaryLine(&resolved, total),
+            )?;
         }
         Ok(())
     }
@@ -328,4 +347,43 @@ impl ShardTraversal<'_> {
         }
         Ok(())
     }
+}
+
+/// The shard iterator calls the typed CountingReadFilter predicate directly,
+/// without the Predicate<Object> bridge used by ReadWalker streams.
+#[cold]
+fn filterFailure(
+    env: &mut JNIEnv,
+    err: Failure,
+    index: usize,
+    count: usize,
+    invert: bool,
+    prefetching: bool,
+) -> Failure {
+    use crate::java_stack_trace::{diagnostic, Site};
+    if err.0 != 3 {
+        return err;
+    }
+    let mut frames = crate::counting_read_filter::typed_test_callers(index, count, invert);
+    let read = |method, line| Site::new(
+        "org.broadinstitute.hellbender.utils.iterators.ReadFilteringIterator",
+        method, "ReadFilteringIterator.java", line,
+    );
+    frames.push(read("loadNextRead", 54));
+    if prefetching {
+        frames.extend([
+            read("<init>", 32),
+            Site::new("org.broadinstitute.hellbender.engine.MultiIntervalLocalReadShard",
+                "iterator", "MultiIntervalLocalReadShard.java", 141),
+            Site::new("org.broadinstitute.hellbender.engine.AssemblyRegionIterator",
+                "<init>", "AssemblyRegionIterator.java", 88),
+            Site::new("org.broadinstitute.hellbender.engine.AssemblyRegionWalker",
+                "processReadShard", "AssemblyRegionWalker.java", 188),
+            Site::new("org.broadinstitute.hellbender.engine.AssemblyRegionWalker",
+                "traverse", "AssemblyRegionWalker.java", 173),
+        ]);
+    } else {
+        frames.push(read("next", 47));
+    }
+    diagnostic(env, err, &frames)
 }

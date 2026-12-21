@@ -632,6 +632,7 @@ mod active_region {
         use crate::{
             gatk_exception::GATKException,
             gatk_variant_context_utils::calculateGQFromPLs,
+            instance_method::invoke,
             java_stack_trace::Site,
             reference_types::{Failure, HtsResult},
             sam_record_read::Attributes,
@@ -880,7 +881,7 @@ mod active_region {
             }
 
             fn getGQForHomRef(env: &mut JNIEnv, gl: &JObject) -> HtsResult<f64> {
-                let vector = env.call_method(gl, "getAsVector", "()[D", &[])?.l()?;
+                let vector = invoke!(env, gl, "getAsVector", "()[D", &[])?.l()?;
                 let vector = env.auto_local(vector);
                 Ok(env
                     .call_static_method(
@@ -1031,9 +1032,9 @@ mod active_region {
                     let (contig,start,stop): (&JObject,i32,i32) = match position {
                         Position::Known(contig,start) => (contig.as_ref(),start,start),
                         Position::Locatable(curPos) => {
-                            local = env.call_method(curPos,"getContig","()Ljava/lang/String;",&[])?.l()?;
-                            let start = env.call_method(curPos,"getStart","()I",&[])?.i()?;
-                            let stop = env.call_method(curPos,"getStart","()I",&[])?.i()?;
+                            local = invoke!(env, curPos,"getContig","()Ljava/lang/String;",&[])?.l()?;
+                            let start = invoke!(env, curPos,"getStart","()I",&[])?.i()?;
+                            let stop = invoke!(env, curPos,"getStart","()I",&[])?.i()?;
                             (&local,start,stop)
                         }
                     };
@@ -1045,15 +1046,17 @@ mod active_region {
                         "(Ljava/lang/String;Ljava/util/List;)V", &[sampleName.into(),(&homo).into()])?;
                     let ad = env.new_int_array(2)?;
                     env.set_int_array_region(&ad,0,&result.counts.getAD())?;
-                    env.call_method(&gb,"AD","([I)Lhtsjdk/variant/variantcontext/GenotypeBuilder;",&[(&ad).into()])?;
-                    env.call_method(&gb,"DP","(I)Lhtsjdk/variant/variantcontext/GenotypeBuilder;",&[result.counts.getDP().into()])?;
-                    self.doIndelRefConfCalc(env,ploidy,reference,pileup,refOffset,indelInformativeDepthIndelSize,&mut result)?;
-                    Self::addGenotypeData(env,&result,&gb)?;
+                    invoke!(env, &gb,"AD","([I)Lhtsjdk/variant/variantcontext/GenotypeBuilder;",&[(&ad).into()])?;
+                    invoke!(env, &gb,"DP","(I)Lhtsjdk/variant/variantcontext/GenotypeBuilder;",&[result.counts.getDP().into()])?;
+                    let pls = self.doIndelRefConfCalcWithPLs(
+                        env, ploidy, reference, pileup, refOffset, indelInformativeDepthIndelSize, &mut result,
+                    )?;
+                    Self::addGenotypeDataWithPLs(env, &result, &gb, &pls)?;
                     let genotypes=env.new_object_array(1,GT,JObject::null())?;
-                    let gt=env.call_method(&gb,"make","()Lhtsjdk/variant/variantcontext/Genotype;",&[])?.l()?;
+                    let gt=invoke!(env, &gb,"make","()Lhtsjdk/variant/variantcontext/Genotype;",&[])?.l()?;
                     env.set_object_array_element(&genotypes,0,&gt)?;
-                    let b=env.call_method(&vcb,"genotypes","([Lhtsjdk/variant/variantcontext/Genotype;)Lhtsjdk/variant/variantcontext/VariantContextBuilder;",&[(&genotypes).into()])?.l()?;
-                    Ok(env.call_method(&b,"make","()Lhtsjdk/variant/variantcontext/VariantContext;",&[])?.l()?)
+                    let b=invoke!(env, &vcb,"genotypes","([Lhtsjdk/variant/variantcontext/Genotype;)Lhtsjdk/variant/variantcontext/VariantContextBuilder;",&[(&genotypes).into()])?.l()?;
+                    Ok(invoke!(env, &b,"make","()Lhtsjdk/variant/variantcontext/VariantContext;",&[])?.l()?)
                 })
             }
 
@@ -1069,26 +1072,45 @@ mod active_region {
                 result: &mut RefVsAnyResult,
             ) -> Result<(), ConfidenceError> {
                 env.with_local_frame(16, |env| {
-                    let snp = likelihoods(
-                        env,
-                        &result.getGenotypeLikelihoodsCappedByHomRefLikelihood(),
+                    self.doIndelRefConfCalcWithPLs(
+                        env, ploidy, reference, pileup, refOffset, indelInformativeDepthIndelSize, result,
                     )?;
-                    let depth = calcNReadsWithNoPlausibleIndelsReads(
-                        pileup.elements().iter().copied(),
-                        refOffset,
-                        reference,
-                        indelInformativeDepthIndelSize,
-                    )
-                    .map_err(ConfidenceError::Evidence)?;
-                    let indel = self.getIndelPLs(env, ploidy, depth)?;
-                    let worst = Self::getGLwithWorstGQ(env, &indel, &snp)?;
-                    let pls =
-                        JIntArray::from(env.call_method(worst, "getAsPLs", "()[I", &[])?.l()?);
-                    let mut values = vec![0; env.get_array_length(&pls)? as usize];
-                    env.get_int_array_region(&pls, 0, &mut values)?;
-                    result.finalPhredScaledGenotypeLikelihoods = values;
                     Ok(())
                 })
+            }
+
+            // Keep the HTSJDK int[] in the site's JNI frame. GenotypeBuilder.PL
+            // receives that same array, as in the Java reference caller.
+            #[allow(clippy::too_many_arguments)]
+            fn doIndelRefConfCalcWithPLs<'j, R: IndelPileupRead + PileupReadBases + ?Sized>(
+                &mut self,
+                env: &mut JNIEnv<'j>,
+                ploidy: i32,
+                reference: &[u8],
+                pileup: &ReadPileup<R>,
+                refOffset: i32,
+                indelInformativeDepthIndelSize: i32,
+                result: &mut RefVsAnyResult,
+            ) -> Result<JIntArray<'j>, ConfidenceError> {
+                let snp = likelihoods(
+                    env,
+                    &result.getGenotypeLikelihoodsCappedByHomRefLikelihood(),
+                )?;
+                let depth = calcNReadsWithNoPlausibleIndelsReads(
+                    pileup.elements().iter().copied(),
+                    refOffset,
+                    reference,
+                    indelInformativeDepthIndelSize,
+                )
+                .map_err(ConfidenceError::Evidence)?;
+                let indel = self.getIndelPLs(env, ploidy, depth)?;
+                let worst = Self::getGLwithWorstGQ(env, &indel, &snp)?;
+                let pls =
+                    JIntArray::from(invoke!(env, worst, "getAsPLs", "()[I", &[])?.l()?);
+                let values = &mut result.finalPhredScaledGenotypeLikelihoods;
+                values.resize(env.get_array_length(&pls)? as usize, 0);
+                env.get_int_array_region(&pls, 0, values)?;
+                Ok(pls)
             }
 
             pub fn addGenotypeData(
@@ -1100,21 +1122,32 @@ mod active_region {
                     let pls = &result.finalPhredScaledGenotypeLikelihoods;
                     let array = env.new_int_array(pls.len() as i32)?;
                     env.set_int_array_region(&array, 0, pls)?;
-                    env.call_method(
-                        gb,
-                        "PL",
-                        "([I)Lhtsjdk/variant/variantcontext/GenotypeBuilder;",
-                        &[(&array).into()],
-                    )?;
-                    let gq = calculateGQFromPLs(pls)?;
-                    env.call_method(
-                        gb,
-                        "GQ",
-                        "(I)Lhtsjdk/variant/variantcontext/GenotypeBuilder;",
-                        &[gq.into()],
-                    )?;
-                    Ok(())
+                    Self::addGenotypeDataWithPLs(env, result, gb, &array)
                 })
+            }
+
+            fn addGenotypeDataWithPLs(
+                env: &mut JNIEnv,
+                result: &RefVsAnyResult,
+                gb: &JObject,
+                array: &JIntArray,
+            ) -> HtsResult<()> {
+                invoke!(
+                    env,
+                    gb,
+                    "PL",
+                    "([I)Lhtsjdk/variant/variantcontext/GenotypeBuilder;",
+                    &[array.into()],
+                )?;
+                let gq = calculateGQFromPLs(&result.finalPhredScaledGenotypeLikelihoods)?;
+                invoke!(
+                    env,
+                    gb,
+                    "GQ",
+                    "(I)Lhtsjdk/variant/variantcontext/GenotypeBuilder;",
+                    &[gq.into()],
+                )?;
+                Ok(())
             }
         }
     }

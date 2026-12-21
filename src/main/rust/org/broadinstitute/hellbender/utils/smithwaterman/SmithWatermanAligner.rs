@@ -79,16 +79,10 @@ pub(super) fn nano_time(env: &mut JNIEnv) -> jni::errors::Result<i64> {
         .j()
 }
 pub(super) fn log_info(env: &mut JNIEnv, message: &JObject) -> jni::errors::Result<()> {
-    let name =
-        env.new_string("org.broadinstitute.hellbender.utils.smithwaterman.SmithWatermanAligner")?;
-    let logger = env
-        .call_static_method(
-            "org/apache/logging/log4j/LogManager",
-            "getLogger",
-            "(Ljava/lang/String;)Lorg/apache/logging/log4j/Logger;",
-            &[(&name).into()],
-        )?
-        .l()?;
+    let logger = crate::logging_utils::getLogger(
+        env,
+        "org.broadinstitute.hellbender.utils.smithwaterman.SmithWatermanAligner",
+    )?;
     env.call_method(logger, "info", "(Ljava/lang/String;)V", &[message.into()])?;
     Ok(())
 }
@@ -238,4 +232,61 @@ impl SmithWatermanAligner {
             Self::Intel(i) => i.close(env),
         }
     }
+}
+
+/// Preserve the raw CIGAR, including terminal deletions, for assembly.
+/// AlignmentUtils' read realignment builder removes terminal deletions, so
+/// it must not be used before the assembly-specific trimming steps.
+pub(crate) fn alignAssembly(
+    env: &mut JNIEnv,
+    aligner: Option<&mut SmithWatermanAligner>,
+    reference: &[u8],
+    alternate: &[u8],
+    parameters: Parameters,
+    strategy: OverhangStrategy,
+) -> crate::reference_types::HtsResult<smith_waterman::Alignment> {
+    use crate::{instance_method::invoke, reference_types::Failure};
+    use smith_waterman::{Alignment, CigarElement, Operator};
+
+    let Some(aligner) = aligner else {
+        // Standalone graph APIs without a JVM-backed aligner.
+        return smith_waterman::align(reference, alternate, parameters, strategy)
+            .map_err(crate::kmer::invalid);
+    };
+    env.with_local_frame(32, |env| {
+        let result = aligner
+            .align(env, reference, alternate, parameters, strategy)
+            .map_err(|error| Failure(3, error.to_string()))?;
+        let raw = result.getCigar();
+        let count = invoke!(env, raw, "numCigarElements", "()I", &[])?.i()?;
+        let mut cigar = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let e = invoke!(
+                env, raw, "getCigarElement", "(I)Lhtsjdk/samtools/CigarElement;", &[i.into()]
+            )?.l()?;
+            let length = invoke!(env, &e, "getLength", "()I", &[])?.i()?;
+            let op = invoke!(env, &e, "getOperator", "()Lhtsjdk/samtools/CigarOperator;", &[])?.l()?;
+            let token = env.call_static_method(
+                "htsjdk/samtools/CigarOperator", "enumToCharacter",
+                "(Lhtsjdk/samtools/CigarOperator;)B", &[(&op).into()],
+            )?.b()? as u8;
+            let operator = match token {
+                b'M' => Operator::Match,
+                b'I' => Operator::Insertion,
+                b'D' => Operator::Deletion,
+                b'S' => Operator::SoftClip,
+                _ => return Err(Failure(3, format!(
+                    "java.lang.IllegalStateException: Unexpected Smith-Waterman CIGAR operator {}",
+                    char::from(token)
+                ))),
+            };
+            cigar.push(CigarElement { length: length as usize, operator });
+            env.delete_local_ref(op)?;
+            env.delete_local_ref(e)?;
+        }
+        Ok(Alignment {
+            cigar,
+            alignment_offset: result.getAlignmentOffset(),
+        })
+    })
 }

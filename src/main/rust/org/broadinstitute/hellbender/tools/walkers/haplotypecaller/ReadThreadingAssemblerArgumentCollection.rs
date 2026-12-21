@@ -2,6 +2,7 @@
 #![allow(non_snake_case)]
 use crate::{natural_log_utils, reference_types::HtsResult};
 use jni::JNIEnv;
+#[derive(Clone)]
 pub struct ReadThreadingAssemblerArgumentCollection {
     pub kmerSizes: Vec<i32>,
     pub dontIncreaseKmerSizesForCycles: bool,
@@ -17,6 +18,10 @@ pub struct ReadThreadingAssemblerArgumentCollection {
     pub maxUnprunedVariants: i32,
     pub enableLegacyGraphCycleDetection: bool,
     pub recoverAllDanglingBranches: bool,
+    pub pileupErrorCorrectionLogOdds: f64,
+    pub errorCorrectReads: bool,
+    pub kmerLengthForReadErrorCorrection: i32,
+    pub minObservationsForKmerToBeSolid: i32,
 }
 impl ReadThreadingAssemblerArgumentCollection {
     pub fn new(env: &mut JNIEnv) -> HtsResult<Self> {
@@ -36,6 +41,10 @@ impl ReadThreadingAssemblerArgumentCollection {
             maxUnprunedVariants: 100,
             enableLegacyGraphCycleDetection: false,
             recoverAllDanglingBranches: false,
+            pileupErrorCorrectionLogOdds: f64::NEG_INFINITY,
+            errorCorrectReads: false,
+            kmerLengthForReadErrorCorrection: 25,
+            minObservationsForKmerToBeSolid: 20,
         })
     }
 }

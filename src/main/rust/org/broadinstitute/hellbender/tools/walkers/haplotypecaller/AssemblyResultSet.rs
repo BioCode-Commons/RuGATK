@@ -6,6 +6,7 @@ use crate::{
     haplotype::Haplotype,
     haplotype_event::{invalid, Event},
     haplotype_event_map::EventMap,
+    long_homopolymer_haplotype_collapsing_engine::LongHomopolymerHaplotypeCollapsingEngine,
     instance_method::invoke,
     read_threading_graph::ReadThreadingGraph,
     reference_types::{Failure, HtsResult},
@@ -40,6 +41,7 @@ pub struct AssemblyResultSet {
     originalAssemblyHaps: Vec<SharedHaplotype>,
     assemblyResultByHaplotype: HashMap<Key, Rc<AssemblyResult>>,
     regionForGenotyping: Option<Rc<AssemblyRegion>>,
+    haplotypeCollapsingEngine: Option<LongHomopolymerHaplotypeCollapsingEngine>,
     fullReferenceWithPadding: Option<Rc<[u8]>>,
     paddedReferenceLoc: Option<Rc<SimpleInterval>>,
     variationPresent: bool,
@@ -244,6 +246,17 @@ impl AssemblyResultSet {
     pub fn setRegionForGenotyping(&mut self, region: Rc<AssemblyRegion>) {
         self.regionForGenotyping = Some(region);
     }
+    pub fn getHaplotypeCollapsingEngine(&self) -> Option<&LongHomopolymerHaplotypeCollapsingEngine> {
+        self.haplotypeCollapsingEngine.as_ref()
+    }
+
+    pub fn setHaplotypeCollapsingEngine(
+        &mut self,
+        engine: Option<LongHomopolymerHaplotypeCollapsingEngine>,
+    ) {
+        self.haplotypeCollapsingEngine = engine;
+    }
+
     pub fn getFullReferenceWithPadding(&self) -> Option<&[u8]> {
         self.fullReferenceWithPadding.as_deref()
     }

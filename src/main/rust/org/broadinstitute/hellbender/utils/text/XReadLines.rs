@@ -1,4 +1,4 @@
-//! Path-backed, whitespace-trimming XReadLines iterator used by the VQSR tranche reader.
+//! Path-backed XReadLines iterator with Java whitespace trimming and look-ahead.
 #![allow(non_snake_case)]
 use crate::{
     java_stack_trace::{AtJavaSite, Site},
@@ -16,12 +16,32 @@ fn site(method: &'static str, line: i32) -> Site {
         line,
     )
 }
+pub(crate) fn open<'j>(env: &mut JNIEnv<'j>, path: &JObject) -> HtsResult<JObject<'j>> {
+    let input = crate::io_utils::makeReaderMaybeGzipped(env, path)?;
+    Ok(env.new_object(
+        "java/io/BufferedReader",
+        "(Ljava/io/Reader;)V",
+        &[(&input).into()],
+    )?)
+}
+
 pub(crate) struct XReadLines<'a> {
     reader: &'a JObject<'a>,
     nextLine: Option<String>,
 }
 impl<'a> XReadLines<'a> {
     pub(crate) fn new(env: &mut JNIEnv, reader: &'a JObject<'a>) -> HtsResult<Self> {
+        Self::fromPath(env, reader, true)
+    }
+
+    /// The one-argument constructor delegates through line 54. An explicit
+    /// trimWhitespace argument starts at the two-argument overload instead.
+    pub(crate) fn fromPath(
+        env: &mut JNIEnv,
+        reader: &'a JObject<'a>,
+        defaultTrim: bool,
+    ) -> HtsResult<Self> {
+        let sites = [site("<init>", 73), site("<init>", 62), site("<init>", 54)];
         let nextLine = Self::readNextLine(env, reader).map_err(|e| {
             Self::wrapReadException(
                 env,
@@ -29,7 +49,7 @@ impl<'a> XReadLines<'a> {
                 "<init>",
                 89,
                 91,
-                &[site("<init>", 73), site("<init>", 62), site("<init>", 54)],
+                &sites[..if defaultTrim { 3 } else { 2 }],
             )
         })?;
         Ok(Self { reader, nextLine })

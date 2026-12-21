@@ -54,7 +54,7 @@ pub(crate) fn log(env: &mut JNIEnv, owner: &str, level: &str, message: &str) -> 
 }
 
 #[allow(non_snake_case)]
-pub(crate) fn getLogger<'j>(env: &mut JNIEnv<'j>, owner: &str) -> HtsResult<JObject<'j>> {
+pub(crate) fn getLogger<'j>(env: &mut JNIEnv<'j>, owner: &str) -> jni::errors::Result<JObject<'j>> {
     let name = env.new_string(owner)?;
     let loader = env
         .call_static_method(

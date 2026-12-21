@@ -12,6 +12,7 @@ use crate::{
 };
 use jni::{objects::JDoubleArray, JNIEnv};
 
+pub const MIN_TAIL_QUALITY_WITH_ERROR_CORRECTION: i8 = 6;
 const AVERAGE_HQ_SOFTCLIPS_HQ_BASES_THRESHOLD: f64 = 6.0;
 
 pub enum SingleSampleEvidence<'a> {
@@ -121,6 +122,14 @@ pub fn initializeActiveRegionEvaluationGenotyperEngine(
     env: &mut JNIEnv,
     standardArgs: &StandardCallerArgumentCollection,
 ) -> HtsResult<ActiveRegionEvaluationGenotyper> {
+    activeRegionGenotyperForPloidy(env, standardArgs, standardArgs.genotypeArgs.samplePloidy)
+}
+
+fn activeRegionGenotyperForPloidy(
+    env: &mut JNIEnv,
+    standardArgs: &StandardCallerArgumentCollection,
+    samplePloidy: i32,
+) -> HtsResult<ActiveRegionEvaluationGenotyper> {
     let mut args = StandardCallerArgumentCollection::default();
     args.copyStandardCallerArgsFrom(env, standardArgs)?;
     args.outputMode = OutputMode::EMIT_VARIANTS_ONLY;
@@ -133,10 +142,7 @@ pub fn initializeActiveRegionEvaluationGenotyperEngine(
     }
     args.CONTAMINATION_FRACTION = 0.0;
     args.CONTAMINATION_FRACTION_FILE = None;
-    let ploidy = args
-        .genotypeArgs
-        .samplePloidy
-        .max(MINIMUM_PUTATIVE_PLOIDY_FOR_ACTIVE_REGION_DISCOVERY);
+    let ploidy = samplePloidy.max(MINIMUM_PUTATIVE_PLOIDY_FOR_ACTIVE_REGION_DISCOVERY);
     args.genotypeArgs.samplePloidy = ploidy;
     if !matches!(
         args.genotypeArgs.genotypeAssignmentMethod,
@@ -147,7 +153,32 @@ pub fn initializeActiveRegionEvaluationGenotyperEngine(
             "Unsupported genotype assignment for active region evaluation".into(),
         ));
     }
-    let caller = Caller::new(env, args, false)?;
+    let caller = Caller::new(env, args, false).map_err(|error| {
+        // The shared caller raises the JVM unboxing exception. Capture it here,
+        // before the enclosing CLI appends the native engine and tool frames.
+        if standardArgs.genotypeArgs.snpHeterozygosity.is_some() {
+            return error;
+        }
+        use crate::java_stack_trace::{diagnostic, Site};
+        const MINIMAL: &str =
+            "org.broadinstitute.hellbender.tools.walkers.genotyper.MinimalGenotypingEngine";
+        diagnostic(env, error, &[
+            Site::new(
+                "org.broadinstitute.hellbender.tools.walkers.genotyper.afcalc.AlleleFrequencyCalculator",
+                "makeCalculator", "AlleleFrequencyCalculator.java", 47,
+            ),
+            Site::new(
+                "org.broadinstitute.hellbender.tools.walkers.genotyper.GenotypingEngine",
+                "<init>", "GenotypingEngine.java", 76,
+            ),
+            Site::new(MINIMAL, "<init>", "MinimalGenotypingEngine.java", 46),
+            Site::new(MINIMAL, "<init>", "MinimalGenotypingEngine.java", 35),
+            Site::new(
+                "org.broadinstitute.hellbender.tools.walkers.haplotypecaller.HaplotypeCallerEngine",
+                "initializeActiveRegionEvaluationGenotyperEngine", "HaplotypeCallerEngine.java", 446,
+            ),
+        ])
+    })?;
     let alleles = env.with_local_frame(12, |env| -> HtsResult<_> {
         let class = env.find_class("htsjdk/variant/variantcontext/Allele")?;
         let pair = env.new_object_array(2, &class, JObject::null())?;
@@ -406,6 +437,50 @@ pub fn makeStandardHCReadTransformer() -> crate::iupac_read_transformer::IUPACRe
 }
 
 #[cfg(feature = "jdk-math")]
+pub(crate) struct ActiveGenotypers<'a> {
+    regions: &'a PloidyRegions,
+    defaultActiveRegionEvaluationGenotyperEngine: ActiveRegionEvaluationGenotyper,
+    ploidyToActiveEvaluationGenotyper:
+        std::collections::HashMap<i32, ActiveRegionEvaluationGenotyper>,
+}
+
+#[cfg(feature = "jdk-math")]
+impl<'a> ActiveGenotypers<'a> {
+    pub(crate) fn new(
+        env: &mut JNIEnv,
+        regions: &'a PloidyRegions,
+        defaultActiveRegionEvaluationGenotyperEngine: ActiveRegionEvaluationGenotyper,
+        standardArgs: &StandardCallerArgumentCollection,
+    ) -> HtsResult<Self> {
+        let mut ploidyToActiveEvaluationGenotyper = std::collections::HashMap::new();
+        for &ploidy in regions.allCustomPloidies() {
+            // Only discovery applies the minimum ploidy. Retain the original key.
+            let active = activeRegionGenotyperForPloidy(env, standardArgs, ploidy)?;
+            ploidyToActiveEvaluationGenotyper.insert(ploidy, active);
+        }
+        Ok(Self {
+            regions,
+            defaultActiveRegionEvaluationGenotyperEngine,
+            ploidyToActiveEvaluationGenotyper,
+        })
+    }
+
+    fn getLocalActiveGenotyper(
+        &mut self,
+        env: &mut JNIEnv,
+        locus: &SimpleInterval,
+    ) -> HtsResult<&mut ActiveRegionEvaluationGenotyper> {
+        let currentPloidy = self.regions.getPloidyToUseAtThisSite(env, locus)?;
+        if currentPloidy == -1 {
+            return Ok(&mut self.defaultActiveRegionEvaluationGenotyperEngine);
+        }
+        self.ploidyToActiveEvaluationGenotyper
+            .get_mut(&currentPloidy)
+            .ok_or_else(|| Failure(3, "Missing active region genotyper".into()))
+    }
+}
+
+#[cfg(feature = "jdk-math")]
 pub use activity_traversal::{ActivityConsumer, ActivityTraversal};
 #[cfg(feature = "jdk-math")]
 mod activity_traversal {
@@ -458,26 +533,34 @@ mod activity_traversal {
         ) -> HtsResult<()> {
             let genotyper = initializeActiveRegionEvaluationGenotyperEngine(env, standardArgs)?;
             self.traversal.withReads(env,reference,|env,engine,header|{
-                self.traverseWithGenotyper(env,reference,engine,header,genotyper,consumer)
+                let mut source=ReferenceFileSource::new(env,reference,false)?;
+                let empty = PloidyRegions::default();
+                let genotyper = ActiveGenotypers {
+                    regions: &empty,
+                    defaultActiveRegionEvaluationGenotyperEngine: genotyper,
+                    ploidyToActiveEvaluationGenotyper: Default::default(),
+                };
+                let result=self.traverseWithGenotyper(env,&mut source,engine,header,None,genotyper,consumer);
+                result.and(source.close(env))
             })
         }
 
+        #[allow(clippy::too_many_arguments)]
         pub(crate) fn traverseWithGenotyper<'j>(
             &self,
             env: &mut JNIEnv<'j>,
-            reference: &JObject,
+            referenceSource: &mut ReferenceFileSource,
             engine: &crate::gatk_tool::GATKTool<'j>,
             header: &JObject,
-            genotyper: ActiveRegionEvaluationGenotyper,
+            filters:Option<&crate::read_walker::filter_options::header::GATKReadFilterPluginDescriptor>,
+            genotyper: ActiveGenotypers<'_>,
             consumer: &mut impl ActivityConsumer,
         ) -> HtsResult<()> {
             let vm = env.get_java_vm()?;
-            let mut referenceSource = ReferenceFileSource::new(env, reference, false)?;
-            let result = (|| {
-                let ac = env.find_class("htsjdk/variant/variantcontext/Allele")?;
+            let ac = env.find_class("htsjdk/variant/variantcontext/Allele")?;
                 let mut evaluator = Evaluator {
                     consumer,
-                    reference: &mut referenceSource,
+                    reference: referenceSource,
                     genotyper,
                     model: ReferenceConfidenceModel::new(
                         JdkMath::new(&vm)?,
@@ -489,15 +572,13 @@ mod activity_traversal {
                     minBaseQualityScore: self.minBaseQualityScore,
                     activeRegionAltMultiplier: self.activeRegionAltMultiplier,
                 };
-                self.traversal.traverseReads(env,engine,header,&mut evaluator)
-            })();
-            result.and(referenceSource.close(env))
+            self.traversal.traverseReads(env,engine,header,filters,&mut evaluator)
         }
     }
     struct Evaluator<'a, 'vm, C> {
         consumer: &'a mut C,
         reference: &'a mut ReferenceFileSource,
-        genotyper: ActiveRegionEvaluationGenotyper,
+        genotyper: ActiveGenotypers<'a>,
         model: ReferenceConfidenceModel<'vm>,
         span: SpanningDeletionAlleles<'a>,
         minBaseQualityScore: i8,
@@ -514,6 +595,7 @@ mod activity_traversal {
             pileup: &ReadPileup<LocusRead>,
             single: Option<&str>,
         ) -> HtsResult<ActivityProfileState> {
+            let genotyper = self.genotyper.getLocalActiveGenotyper(env, &locus)?;
             let state = if self.consumer.forceCallingAllele(env, &locus)? {
                 ActivityProfileState::new(locus, 1.)?
             } else if pileup.elements().is_empty() {
@@ -522,7 +604,7 @@ mod activity_traversal {
                 let base = ReferenceContext::new(Some(self.reference), Some(locus.clone()))
                     .getBase(env)? as u8;
                 let mut math = ClusterMath::new(env)?;
-                self.genotyper.isActive(
+                genotyper.isActive(
                     &mut math,
                     &mut self.model,
                     ActivityEvidence {
@@ -580,7 +662,7 @@ pub use region_call::{callRegion, CallRegionStage, OrdinaryCallRegion, TrimmedAs
 mod region_call {
     use super::{HtsResult, JNIEnv};
     use crate::{
-        assembly_based_caller_utils::{assembleReads, AssemblyReadArguments},
+        assembly_based_caller_utils::{assembleReadsWithAligner, AssemblyReadArguments},
         assembly_region::AssemblyRegion,
         assembly_region_trimmer::{self, AssemblyRegionTrimmer},
         assembly_result_set::AssemblyResultSet,
@@ -593,8 +675,8 @@ mod region_call {
     use std::rc::Rc;
 
     /// Arguments of the ordinary sequence-graph branch only. Callers with
-    /// feature inputs (given alleles or priors), sample or ploidy overrides,
-    /// pileup detection, linked graphs, read error correction, flow collapse,
+    /// feature inputs (given alleles or priors), sample overrides,
+    /// pileup detection, linked graphs,
     /// or assembly debug output must use their respective entry points.
     /// The caller has already selected the default genotyping engine.
     pub struct OrdinaryCallRegion<'a> {
@@ -635,6 +717,16 @@ mod region_call {
         hcArgs: &OrdinaryCallRegion<'_>,
         reference: &mut dyn ReferenceDataSource,
     ) -> HtsResult<CallRegionStage> {
+        callRegionWithAligner(env, region, hcArgs, reference, None)
+    }
+
+    pub(super) fn callRegionWithAligner(
+        env: &mut JNIEnv,
+        region: AssemblyRegion,
+        hcArgs: &OrdinaryCallRegion<'_>,
+        reference: &mut dyn ReferenceDataSource,
+        aligner: Option<&mut crate::smith_waterman_aligner::SmithWatermanAligner>,
+    ) -> HtsResult<CallRegionStage> {
         if hcArgs.justDetermineActiveRegions {
             return Ok(CallRegionStage::ActivityOnly);
         }
@@ -645,7 +737,7 @@ mod region_call {
                 needsToBeFinalized: true,
             });
         }
-        let mut untrimmedAssemblyResult = assembleReads(
+        let mut untrimmedAssemblyResult = assembleReadsWithAligner(
             env,
             region,
             hcArgs.reads,
@@ -653,6 +745,7 @@ mod region_call {
             reference,
             hcArgs.assemblyEngine,
             hcArgs.haplotypeToReferenceSWParameters,
+            aligner,
         )?;
         // With pileup detection disabled and no given alleles, the event set
         // already has the same comparator, order and membership as the trimmer input.
@@ -696,7 +789,7 @@ pub use genotyping_reads::{
 
 #[cfg(feature = "jdk-math")]
 mod genotyping_reads {
-    use super::{callRegion, CallRegionStage, OrdinaryCallRegion, TrimmedAssembly};
+    use super::{region_call::callRegionWithAligner, CallRegionStage, OrdinaryCallRegion, TrimmedAssembly};
     use crate::{
         alignment_utils::unclippedReadLength,
         assembly_based_caller_utils::{splitReadsBySample, MINIMUM_READ_LENGTH_AFTER_TRIMMING},
@@ -865,7 +958,19 @@ mod genotyping_reads {
         samplesList: &Rc<IndexedSampleList>,
         args: &GenotypingReadArguments,
     ) -> HtsResult<PreLikelihoodStage> {
-        let mut assembly = match callRegion(env, region, hcArgs, reference)? {
+        callRegionToLikelihoodsWithAligner(env, region, hcArgs, reference, samplesList, args, None)
+    }
+
+    pub(super) fn callRegionToLikelihoodsWithAligner(
+        env: &mut JNIEnv,
+        region: AssemblyRegion,
+        hcArgs: &OrdinaryCallRegion<'_>,
+        reference: &mut dyn ReferenceDataSource,
+        samplesList: &Rc<IndexedSampleList>,
+        args: &GenotypingReadArguments,
+        aligner: Option<&mut crate::smith_waterman_aligner::SmithWatermanAligner>,
+    ) -> HtsResult<PreLikelihoodStage> {
+        let mut assembly = match callRegionWithAligner(env, region, hcArgs, reference, aligner)? {
             CallRegionStage::ActivityOnly => return Ok(PreLikelihoodStage::ActivityOnly),
             CallRegionStage::ReferenceModel {
                 region,
@@ -1385,13 +1490,27 @@ mod sample_selection {
         pub fn callRegionToLikelihoods(
             &self,
             env: &mut JNIEnv,
-            mut region: AssemblyRegion,
+            region: AssemblyRegion,
             hcArgs: &OrdinaryCallRegion,
             reference: &mut dyn ReferenceDataSource,
             args: &GenotypingReadArguments,
         ) -> HtsResult<PreLikelihoodStage> {
+            self.callRegionToLikelihoodsWithAligner(env, region, hcArgs, reference, args, None)
+        }
+
+        pub(super) fn callRegionToLikelihoodsWithAligner(
+            &self,
+            env: &mut JNIEnv,
+            mut region: AssemblyRegion,
+            hcArgs: &OrdinaryCallRegion,
+            reference: &mut dyn ReferenceDataSource,
+            args: &GenotypingReadArguments,
+            aligner: Option<&mut crate::smith_waterman_aligner::SmithWatermanAligner>,
+        ) -> HtsResult<PreLikelihoodStage> {
             self.selectRegionReads(env, &mut region, hcArgs.justDetermineActiveRegions)?;
-            super::callRegionToLikelihoods(env, region, hcArgs, reference, &self.samplesList, args)
+            super::genotyping_reads::callRegionToLikelihoodsWithAligner(
+                env, region, hcArgs, reference, &self.samplesList, args, aligner,
+            )
         }
     }
 
@@ -1449,6 +1568,55 @@ mod sample_selection {
 }
 
 #[cfg(feature = "jdk-math")]
+type LocalGenotypingEngine<'cfg> = (
+    StandardCallerArgumentCollection<'cfg>,
+    crate::haplotype_caller_genotyping_engine::HaplotypeCallerGenotypingEngine,
+);
+
+#[cfg(feature = "jdk-math")]
+pub(crate) struct LocalGenotypingEngines<'a, 'cfg> {
+    regions: &'a PloidyRegions,
+    ploidyToGenotyperMap: std::collections::HashMap<i32, LocalGenotypingEngine<'cfg>>,
+}
+
+#[cfg(feature = "jdk-math")]
+impl<'a, 'cfg> LocalGenotypingEngines<'a, 'cfg> {
+    pub(crate) fn new(
+        env: &mut JNIEnv,
+        regions: &'a PloidyRegions,
+        hcArgs: &crate::haplotype_caller_argument_collection::HaplotypeCallerArgumentCollection<'cfg>,
+    ) -> HtsResult<Self> {
+        use crate::haplotype_caller_genotyping_engine::HaplotypeCallerGenotypingEngine;
+        let mut ploidyToGenotyperMap = std::collections::HashMap::new();
+        for &ploidy in regions.allCustomPloidies() {
+            let args = hcArgs.copyWithNewPloidy(ploidy);
+            let engine = HaplotypeCallerGenotypingEngine::new(
+                env,
+                &args.standardArgs,
+                args.assemblyArgs.emitReferenceConfidence,
+            )?;
+            ploidyToGenotyperMap.insert(ploidy, (args.standardArgs, engine));
+        }
+        Ok(Self { regions, ploidyToGenotyperMap })
+    }
+
+    fn getLocalGenotypingEngine(
+        &mut self,
+        env: &mut JNIEnv,
+        region: &SimpleInterval,
+    ) -> HtsResult<Option<&mut LocalGenotypingEngine<'cfg>>> {
+        let currentPloidy = self.regions.getPloidyToUseAtThisSite(env, region)?;
+        if currentPloidy == -1 {
+            return Ok(None);
+        }
+        self.ploidyToGenotyperMap
+            .get_mut(&currentPloidy)
+            .map(Some)
+            .ok_or_else(|| Failure(3, "Missing regional genotyper".into()))
+    }
+}
+
+#[cfg(feature = "jdk-math")]
 pub use ordinary_calls::{OrdinaryGenotyping, ReferenceConfidenceOutput};
 
 #[cfg(feature = "jdk-math")]
@@ -1468,7 +1636,7 @@ mod ordinary_calls {
         homogeneous_ploidy_model::HomogeneousPloidyModel,
         independent_sample_genotypes_model::IndependentSampleGenotypesModel,
         mann_whitney_u::MannWhitneyU,
-        pairhmm_likelihood_calculation_engine::OrdinaryPairHMM,
+        read_likelihood_calculation_engine::ReadLikelihoodCalculationEngine,
         reference_confidence_model::{ReferenceConfidenceModel, ReferenceConfidenceRegion},
         reference_data_source::ReferenceDataSource,
         reference_types::{Failure, HtsResult},
@@ -1488,16 +1656,15 @@ mod ordinary_calls {
         pub numRefSamplesForPrior: i32,
     }
 
-    /// Ordinary assembly, PairHMM and independent-sample genotyping. The caller
-    /// chooses the sample set and local genotyper before entering each region.
-    /// Given alleles, stepwise or allele filtering, PDHMM, flow, pileup detection,
-    /// read correction and BAM output use other branches of the Java method.
+    /// Read threading with the selected likelihood engine and independent-sample genotyping.
+    /// Stepwise filtering scores all haplotypes with the flow aligner first.
     pub struct OrdinaryGenotyping<'a, 'vm, 'cfg> {
         pub standardArgs: &'a mut StandardCallerArgumentCollection<'cfg>,
         pub localGenotypingEngine: &'a mut HaplotypeCallerGenotypingEngine,
         pub genotypingModel: &'a IndependentSampleGenotypesModel<'a, 'vm>,
         pub options: GenotypingOptions<'a>,
-        pub likelihoodCalculationEngine: OrdinaryPairHMM<'vm>,
+        pub likelihoodCalculationEngine: ReadLikelihoodCalculationEngine<'vm>,
+        pub filterStepLikelihoodCalculationEngine: Option<ReadLikelihoodCalculationEngine<'vm>>,
         pub aligner: &'a mut SmithWatermanAligner,
         pub readToHaplotypeSWParameters: Parameters,
         pub annotationEngine: &'a mut VariantAnnotatorEngine,
@@ -1516,7 +1683,27 @@ mod ordinary_calls {
             .l()?)
     }
 
-    impl OrdinaryGenotyping<'_, '_, '_> {
+    fn possiblyUncollapseHaplotypesInReadLikelihoods(
+        env: &mut JNIEnv,
+        untrimmed: &crate::assembly_result_set::AssemblyResultSet,
+        alleles: &[crate::assembly_result::SharedHaplotype],
+        readLikelihoods: &mut [crate::allele_likelihoods::SampleEvidenceLikelihoods],
+        aligner: &mut SmithWatermanAligner,
+    ) -> HtsResult<Option<Vec<crate::assembly_result::SharedHaplotype>>> {
+        use crate::long_homopolymer_haplotype_collapsing_engine::LongHomopolymerHaplotypeCollapsingEngine;
+        let Some(engine) = untrimmed.getHaplotypeCollapsingEngine() else {
+            return Ok(None);
+        };
+        let haplotypes = engine.uncollapseHmersInHaplotypes(
+            env, alleles, false, None, Some(aligner),
+        )?;
+        let bySequence = LongHomopolymerHaplotypeCollapsingEngine::identicalBySequence(&haplotypes)?;
+        crate::allele_likelihoods::marginalizeHaplotypes(
+            env, readLikelihoods, &haplotypes, bySequence,
+        ).map(Some)
+    }
+
+    impl<'cfg> OrdinaryGenotyping<'_, '_, 'cfg> {
         pub fn shutdown(self, env: &mut JNIEnv, reference: &dyn ReferenceDataSource) -> HtsResult<()> {
             self.likelihoodCalculationEngine.close(env)?;
             self.aligner.close(env).map_err(|e| Failure(3, e.to_string()))?;
@@ -1536,19 +1723,49 @@ mod ordinary_calls {
             selection: &SampleSelection,
             VCpriors: Option<&JObject>,
         ) -> HtsResult<JObject<'j>> {
+            self.callRegionWithFiltering(env, region, hcArgs, genotyping, reference, selection, VCpriors, None, None, None, None)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn callRegionWithFiltering<'j>(
+            &mut self,
+            env: &mut JNIEnv<'j>,
+            region: AssemblyRegion,
+            hcArgs: &OrdinaryCallRegion,
+            genotyping: &GenotypingReadArguments,
+            reference: &mut dyn ReferenceDataSource,
+            selection: &SampleSelection,
+            VCpriors: Option<&JObject>,
+            alleleFilter: Option<&crate::allele_filtering::AlleleFiltering>,
+            haplotypeBAMWriter: Option<&mut crate::haplotype_bam_writer::HaplotypeBAMWriter>,
+            alleleLikelihoodWriter: Option<&crate::allele_likelihood_writer::AlleleLikelihoodWriter>,
+            localEngines: Option<&mut super::LocalGenotypingEngines<'_, 'cfg>>,
+        ) -> HtsResult<JObject<'j>> {
+            let defaultPloidy = self.standardArgs.genotypeArgs.samplePloidy;
+            let regions = localEngines.as_ref().map(|local| local.regions);
+            let selected = match localEngines {
+                Some(local) => local.getLocalGenotypingEngine(env, region.getSpan())?,
+                None => None,
+            };
+            let (standardArgs, localGenotypingEngine) = match selected {
+                Some((args, engine)) => (args, engine),
+                None => (&mut *self.standardArgs, &mut *self.localGenotypingEngine),
+            };
             let stage =
-                selection.callRegionToLikelihoods(env, region, hcArgs, reference, genotyping)?;
+                selection.callRegionToLikelihoodsWithAligner(
+                    env, region, hcArgs, reference, genotyping, Some(&mut *self.aligner),
+                )?;
             let samples = selection.samplesList.as_ref();
             let ploidy = HomogeneousPloidyModel::new(
                 Some(samples),
-                self.standardArgs.genotypeArgs.samplePloidy,
+                standardArgs.genotypeArgs.samplePloidy,
             )
             .map_err(sampleError)?;
             let noVariation = NoVariationArguments {
                 emitReferenceConfidence: self.referenceConfidence.is_some(),
                 reads: hcArgs.reads,
                 softClipLowQualityEnds: hcArgs.softClipLowQualityEnds,
-                errorCorrectReads: false,
+                errorCorrectReads: hcArgs.assemblyEngine.errorCorrectReads,
                 usePileupDetection: false,
                 genotyping,
                 samplesList: samples,
@@ -1569,6 +1786,19 @@ mod ordinary_calls {
                     empty = env.auto_local(list);
                     empty.as_ref()
                 };
+                // Each flank is a distinct AssemblyRegion and can fall outside
+                // the interval that determined the original call's ploidy.
+                let flankModel;
+                let model = match regions {
+                    Some(regions) if !regions.allCustomPloidies().is_empty() => {
+                        let p = regions.getPloidyToUseAtThisSite(env, region.getSpan())?;
+                        let p = if p == -1 { defaultPloidy } else { p };
+                        flankModel = HomogeneousPloidyModel::new(Some(samples), p)
+                            .map_err(sampleError)?;
+                        &flankModel
+                    }
+                    _ => &ploidy,
+                };
                 referenceModelForNoVariation(
                     env,
                     &mut region,
@@ -1576,7 +1806,7 @@ mod ordinary_calls {
                     priors,
                     &noVariation,
                     reference,
-                    |_| Ok(&ploidy),
+                    |_| Ok(model),
                     |env, input| {
                         input.calculateRefConfidence(
                             env,
@@ -1603,14 +1833,78 @@ mod ordinary_calls {
                 }
                 PreLikelihoodStage::Ready(data) => data,
             };
-            let mut readLikelihoods =
-                data.computeReadLikelihoods(env, &self.likelihoodCalculationEngine)?;
-            let mut reads = data.realignReadsToTheirBestHaplotype(
-                env,
-                &readLikelihoods,
-                self.aligner,
-                self.readToHaplotypeSWParameters,
+            let mut readLikelihoods = match self.filterStepLikelihoodCalculationEngine.as_mut() {
+                Some(filterStep) => filterStep.computeReadLikelihoods(env, &data, 916)?,
+                None => self.likelihoodCalculationEngine.computeReadLikelihoods(env, &data, 919)?,
+            };
+            let assembly = &data.assembly.assemblyResult;
+            let paddedReferenceLoc = assembly
+                .getPaddedReferenceLoc()
+                .ok_or_else(|| Failure(3, "missing padded reference interval".into()))?;
+            let paddedBases = assembly
+                .getFullReferenceWithPadding()
+                .ok_or_else(|| Failure(3, "missing padded reference".into()))?;
+            let alleles = assembly.getHaplotypeList();
+            let uncollapsed = possiblyUncollapseHaplotypesInReadLikelihoods(
+                env, &data.assembly.untrimmedAssemblyResult, alleles,
+                &mut readLikelihoods, self.aligner,
             )?;
+            let original = uncollapsed.as_deref().unwrap_or(alleles);
+            if let Some(writer) = alleleLikelihoodWriter {
+                writer.writeAlleleLikelihoods(env, original, samples, &data.reads, &readLikelihoods)
+                    .map_err(|error| error.at_runtime(&[
+                        crate::java_stack_trace::Site::new(
+                            "org.broadinstitute.hellbender.tools.walkers.haplotypecaller.HaplotypeCallerEngine",
+                            "lambda$callRegion$14", "HaplotypeCallerEngine.java", 922,
+                        ),
+                        crate::java_stack_trace::Site::new("java.util.Optional", "ifPresent", "Optional.java", 178),
+                        crate::java_stack_trace::Site::new(
+                            "org.broadinstitute.hellbender.tools.walkers.haplotypecaller.HaplotypeCallerEngine",
+                            "callRegion", "HaplotypeCallerEngine.java", 921,
+                        ),
+                    ]))?;
+            }
+            let retained;
+            // The ALM writer sees the full first-pass matrix. The selected
+            // haplotypes keep their event maps through any second pass.
+            let (haplotypes, mut readLikelihoods, suspiciousLocations) = if let Some(filter) = alleleFilter {
+                crate::haplotype_event_map::EventMap::buildEventMapsForHaplotypes(
+                    env, original.iter().map(|h| h.borrow_mut()), paddedBases, paddedReferenceLoc,
+                    self.options.debugAssembly, hcArgs.maxMnpDistance,
+                )?;
+                let selected = filter.filterAlleles(
+                    env, original, readLikelihoods, &data.reads, samples,
+                    standardArgs.genotypeArgs.samplePloidy, self.genotypingModel,
+                    paddedReferenceLoc.getStart(),
+                ).map_err(|error| error.at_runtime(&[crate::java_stack_trace::Site::new(
+                    "org.broadinstitute.hellbender.tools.walkers.haplotypecaller.HaplotypeCallerEngine",
+                    "callRegion", "HaplotypeCallerEngine.java", 938,
+                )]))?;
+                retained = selected.haplotypes;
+                (retained.as_slice(), selected.likelihoods, selected.suspiciousLocations)
+            } else {
+                (original, readLikelihoods, Default::default())
+            };
+            if self.filterStepLikelihoodCalculationEngine.is_some() {
+                // Rescore the original reads, including those disqualified by the
+                // flow aligner. Only the haplotypes are restricted to the subset.
+                readLikelihoods = self.likelihoodCalculationEngine
+                    .computeReadLikelihoodsForHaplotypes(env, &data, haplotypes)
+                    .map_err(|error| error.at_callers(&[crate::java_stack_trace::Site::new(
+                        "org.broadinstitute.hellbender.tools.walkers.haplotypecaller.HaplotypeCallerEngine",
+                        "callRegion", "HaplotypeCallerEngine.java", 954,
+                    )]))?;
+            }
+            let preFiltering = crate::haplotype_filtering_annotation::HaplotypeFilteringAnnotation {
+                haplotypesBeforeFiltering: original.len() as i32,
+                filteredHaplotypeCount: (original.len() - haplotypes.len()) as i32,
+            };
+            let map = crate::assembly_based_caller_utils::realignReadsToHaplotypes(
+                env, assembly, haplotypes, &data.reads, &readLikelihoods,
+                self.aligner, self.readToHaplotypeSWParameters,
+            )?;
+            let mut reads = std::mem::take(&mut data.reads);
+            map.changeEvidenceInPlace(env, &mut reads, &readLikelihoods)?;
             // Matrix indices must keep addressing the same records after realignment.
             // Append early-filtered records only for annotation, never as HMM evidence.
             if reads.len() != data.perSampleFilteredReadList.len() {
@@ -1631,40 +1925,34 @@ mod ordinary_calls {
                 });
             }
             let pools = filtered.iter().map(|batch| batch.reads).collect::<Vec<_>>();
-            let assembly = &data.assembly.assemblyResult;
             let activeRegion = assembly
                 .getRegionForGenotyping()
                 .ok_or_else(|| Failure(3, "missing genotyping region".into()))?;
-            let paddedReferenceLoc = assembly
-                .getPaddedReferenceLoc()
-                .ok_or_else(|| Failure(3, "missing padded reference interval".into()))?;
             let input = GenotypingRegion {
-                haplotypes: assembly.getHaplotypeList(),
+                haplotypes,
                 samples,
                 readLikelihoods: &mut readLikelihoods,
                 readsBySample: &pools,
                 naturalLog: false,
                 perSampleFilteredReadList: &filtered,
-                reference: assembly
-                    .getFullReferenceWithPadding()
-                    .ok_or_else(|| Failure(3, "missing padded reference".into()))?,
+                reference: paddedBases,
                 refLoc: paddedReferenceLoc,
                 activeRegionWindow: activeRegion.getSpan(),
                 givenAlleles: &[],
                 emitReferenceConfidence: self.referenceConfidence.is_some(),
                 maxMnpDistance: hcArgs.maxMnpDistance,
                 header: activeRegion.getHeader(),
-                withBamOut: false,
-                suspiciousLocations: &Default::default(),
+                withBamOut: haplotypeBAMWriter.is_some(),
+                suspiciousLocations: &suspiciousLocations,
             };
-            let called = self.localGenotypingEngine.assignGenotypeLikelihoods(
+            let called = localGenotypingEngine.assignGenotypeLikelihoods(
                 env,
-                self.standardArgs,
+                standardArgs,
                 self.genotypingModel,
                 &self.options,
                 input,
-                |env, vc, _, likelihoods| {
-                    hc::annotateContext(
+                |env, vc, context, likelihoods| {
+                    hc::annotateContextWithHaplotypes(
                         env,
                         vc,
                         self.annotationEngine,
@@ -1672,9 +1960,26 @@ mod ordinary_calls {
                         samples,
                         &pools,
                         self.rankSum,
+                        Some(preFiltering),
+                        context.getInterval(),
                     )
                 },
             )?;
+            if let Some(writer) = haplotypeBAMWriter {
+                let extra = if hcArgs.disableOptimizations {
+                    assembly.getReferenceHaplotype()
+                } else {
+                    None
+                };
+                let selected = called.getCalledHaplotypes().borrow().orderedForBamOut(env, extra)?;
+                writer.writeReadsAlignedToHaplotypes(
+                    env, haplotypes, paddedReferenceLoc, haplotypes, &selected,
+                    &readLikelihoods, &pools, Some(activeRegion.getSpan()),
+                ).map_err(|error| error.at_runtime(&[crate::java_stack_trace::Site::new(
+                    "org.broadinstitute.hellbender.tools.walkers.haplotypecaller.HaplotypeCallerEngine",
+                    "callRegion", "HaplotypeCallerEngine.java", 1002,
+                )]))?;
+            }
             let calls = called.getCalls();
             let Some(output) = self.referenceConfidence.as_mut() else {
                 return callRegionWithoutReferenceConfidence(env, calls);
@@ -1849,7 +2154,7 @@ mod output {
             "(Ljava/lang/String;Lhtsjdk/variant/vcf/VCFHeaderLineCount;",
             "Lhtsjdk/variant/vcf/VCFHeaderLineType;Ljava/lang/String;)V"
         );
-        const DETERMINE_COLLAPSE_THRESHOLD: i32 = -1;
+        use crate::assembly_based_caller_utils::DETERMINE_COLLAPSE_THRESHOLD;
         env.with_local_frame_returning_local(64, |env| {
             let lines = env.new_object("java/util/HashSet", "()V", &[])?;
             addAll(env, &lines, defaultToolHeaderLines)?;
@@ -2034,7 +2339,12 @@ impl crate::haplotype_caller_argument_collection::HaplotypeCallerArgumentCollect
             != crate::reference_confidence_mode::ReferenceConfidenceMode::NONE
     }
     /// Called only after selecting samples from the merged BAM header.
-    pub fn validateAndInitializeArgs(&mut self, sampleCount: i32) -> HtsResult<()> {
+    pub fn validateAndInitializeArgs(
+        &mut self,
+        env: &mut JNIEnv,
+        sampleCount: i32,
+        sampleSet: &JObject,
+    ) -> HtsResult<()> {
         use crate::java_stack_trace::Site;
         const ENGINE: &str = "org.broadinstitute.hellbender.tools.walkers.haplotypecaller.HaplotypeCallerEngine";
         let site = |line| Site::new(ENGINE, "validateAndInitializeArgs", "HaplotypeCallerEngine.java", line);
@@ -2056,8 +2366,16 @@ impl crate::haplotype_caller_argument_collection::HaplotypeCallerArgumentCollect
             self.doNotRunPhysicalPhasing = true;
         }
 
-        if self.standardArgs.CONTAMINATION_FRACTION_FILE.is_some() {
-            return Err(Failure(2, "Ordinary assembly does not yet load sample contamination files".into()));
+        if let Some(file) = &self.standardArgs.CONTAMINATION_FRACTION_FILE {
+            let fractions = crate::allele_biased_downsampling_utils::loadContaminationFile(
+                env,
+                file.as_obj(),
+                self.standardArgs.CONTAMINATION_FRACTION,
+                Some(sampleSet),
+                ENGINE,
+            ).map_err(|failure| failure.at_callers(&[site(400)]))?;
+            let fractions = env.auto_local(fractions);
+            self.standardArgs.setSampleContamination(env, &fractions)?;
         }
         let minimum = crate::quality_utils::MIN_USABLE_Q_SCORE;
         if self.assemblyArgs.likelihoodArgs.BASE_QUALITY_SCORE_THRESHOLD < minimum {
@@ -2080,5 +2398,151 @@ impl crate::haplotype_caller_argument_collection::HaplotypeCallerArgumentCollect
                 .with_java_trace("org.broadinstitute.hellbender.exceptions.UserException",&[site(410)]));
         }
         Ok(())
+    }
+}
+
+pub use ploidy_regions::PloidyRegions;
+
+mod ploidy_regions {
+    use super::{invoke, Failure, GlobalRef, HtsResult, JNIEnv, JObject, SimpleInterval};
+    use crate::{
+        feature_data_source::forEachNamedFeature,
+        feature_input::FeatureInput,
+        interval_utils::intervalIsOnDictionaryContig,
+        java_stack_trace::Site,
+        simple_count::SimpleCount,
+    };
+    use jni::objects::JString;
+
+    fn site(method: &'static str, line: i32) -> Site {
+        Site::new(
+            "org.broadinstitute.hellbender.tools.walkers.haplotypecaller.HaplotypeCallerEngine",
+            method, "HaplotypeCallerEngine.java", line,
+        )
+    }
+
+    #[derive(Default)]
+    pub struct PloidyRegions {
+        ploidyRegions: Vec<SimpleCount>,
+        ploidyRegionsOverlapDetector: Option<GlobalRef>,
+        allCustomPloidies: Vec<i32>,
+    }
+
+    fn interval<'j>(
+        env: &mut JNIEnv<'j>,
+        contig: &JString,
+        region: &SimpleInterval,
+    ) -> HtsResult<JObject<'j>> {
+        Ok(env.new_object(
+            "htsjdk/samtools/util/Interval", "(Ljava/lang/String;II)V",
+            &[contig.into(), region.getStart().into(), region.getEnd().into()],
+        )?)
+    }
+
+    impl PloidyRegions {
+        pub fn new(
+            env: &mut JNIEnv,
+            input: Option<FeatureInput>,
+            readsHeader: &JObject,
+        ) -> HtsResult<Self> {
+            let Some(input) = input else { return Ok(Self::default()) };
+            let mut regions = Vec::new();
+            forEachNamedFeature(env, input, |env, feature| {
+                let count = SimpleCount::fromNamedFeature(env, feature).map_err(|e| {
+                    e.at_runtime(&[
+                        site("lambda$new$0", 240),
+                        Site::java_base("java.lang.Iterable", "forEach", "Iterable.java", 75),
+                        site("<init>", 240),
+                    ])
+                })?;
+                regions.push(count);
+                Ok(())
+            })?;
+            if regions.is_empty() {
+                return Ok(Self::default());
+            }
+            // Parse and close the entire file before validating against the reads
+            // dictionary. A later bad name takes precedence over a bad contig.
+            env.with_local_frame(16, |env| {
+                let dictionary = invoke!(
+                    env, readsHeader, "getSequenceDictionary", "()Lhtsjdk/samtools/SAMSequenceDictionary;", &[]
+                )?.l()?;
+                for r in &regions {
+                    let name = env.auto_local(env.new_string(r.getContig())?);
+                    if !intervalIsOnDictionaryContig(env, &dictionary, &name, r.getEnd())? {
+                        return Err(Failure(2, format!(
+                            "Invalid region provided for --ploidy-regions at {}. Contig name or endpoint doesn't match read sequence dictionary.",
+                            r.getInterval()
+                        )).with_java_trace("org.broadinstitute.hellbender.exceptions.UserException", &[site("<init>", 246)]));
+                    }
+                }
+                let detector = env.new_object(
+                    "htsjdk/samtools/util/OverlapDetector", "(II)V", &[0.into(), 0.into()],
+                )?;
+                let unique = env.new_object("java/util/LinkedHashSet", "()V", &[])?;
+                let mut allCustomPloidies = Vec::new();
+                for r in &regions {
+                    env.with_local_frame(12, |env| -> HtsResult<()> {
+                        let name = env.new_string(r.getContig())?;
+                        let span = interval(env, &name, r.getInterval())?;
+                        let count = env.call_static_method(
+                            "java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;", &[r.getCount().into()],
+                        )?.l()?;
+                        // SimpleCount equality requires both interval and count.
+                        // An Interval alone would collapse equal spans of distinct ploidies.
+                        let entry = env.new_object(
+                            "java/util/AbstractMap$SimpleImmutableEntry",
+                            "(Ljava/lang/Object;Ljava/lang/Object;)V", &[(&span).into(), (&count).into()],
+                        )?;
+                        invoke!(
+                            env, &detector, "addLhs",
+                            "(Ljava/lang/Object;Lhtsjdk/samtools/util/Locatable;)V",
+                            &[(&entry).into(), (&span).into()]
+                        )?;
+                        if invoke!(env, &unique, "add", "(Ljava/lang/Object;)Z", &[(&count).into()])?.z()? {
+                            allCustomPloidies.push(r.getCount());
+                        }
+                        Ok(())
+                    })?;
+                }
+                Ok(Self {
+                    ploidyRegions: regions,
+                    ploidyRegionsOverlapDetector: Some(env.new_global_ref(&detector)?),
+                    allCustomPloidies,
+                })
+            })
+        }
+
+        pub fn ploidyRegions(&self) -> &[SimpleCount] { &self.ploidyRegions }
+
+        pub fn allCustomPloidies(&self) -> &[i32] { &self.allCustomPloidies }
+
+        /// Use a single reference site for isActive and the unpadded active
+        /// span for callRegion. The default ploidy never participates in max.
+        pub fn getPloidyToUseAtThisSite(
+            &self,
+            env: &mut JNIEnv,
+            region: &SimpleInterval,
+        ) -> HtsResult<i32> {
+            let Some(detector) = &self.ploidyRegionsOverlapDetector else { return Ok(-1) };
+            env.with_local_frame(16, |env| {
+                let name = env.new_string(region.getContig())?;
+                let span = interval(env, &name, region)?;
+                let overlaps = invoke!(
+                    env, detector.as_obj(), "getOverlaps",
+                    "(Lhtsjdk/samtools/util/Locatable;)Ljava/util/Set;", &[(&span).into()]
+                )?.l()?;
+                let it = invoke!(env, &overlaps, "iterator", "()Ljava/util/Iterator;", &[])?.l()?;
+                let mut max = -1;
+                while invoke!(env, &it, "hasNext", "()Z", &[])?.z()? {
+                    let entry = invoke!(env, &it, "next", "()Ljava/lang/Object;", &[])?.l()?;
+                    let entry = env.auto_local(entry);
+                    let value = invoke!(env, &*entry, "getValue", "()Ljava/lang/Object;", &[])?.l()?;
+                    let value = env.auto_local(value);
+                    max = max.max(invoke!(env, &*value, "intValue", "()I", &[])?.i()?);
+                }
+                Ok(max)
+            })
+        }
     }
 }

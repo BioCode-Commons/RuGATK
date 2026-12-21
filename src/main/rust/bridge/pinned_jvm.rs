@@ -39,6 +39,39 @@ pub(crate) const REBLOCK_GVCF_COMMAND: &str = concat!(
     include_str!("reblock-gvcf-usage.sha256")
 );
 
+pub(crate) const LEARN_READ_ORIENTATION_MODEL_COMMAND: &str = concat!(
+    include_str!("picard-release.sha256"),
+    include_str!("opencsv-reader-release.sha256"),
+    include_str!("opencsv-release.sha256"),
+    include_str!("learn-read-orientation-model-usage.sha256")
+);
+
+#[cfg(all(feature = "htsjdk-jni", feature = "jdk-math"))]
+pub(crate) const ADD_FLOW_SNV_QUALITY_COMMAND: &str = concat!(
+    include_str!("picard-release.sha256"),
+    include_str!("feature-release.sha256"),
+    include_str!("add-flow-snv-quality-usage.sha256")
+);
+
+#[cfg(all(feature = "htsjdk-jni", feature = "jdk-math"))]
+pub(crate) const FLOW_PAIR_HMM_ALIGN_COMMAND: &str = concat!(
+    include_str!("picard-release.sha256"),
+    include_str!("feature-release.sha256"),
+    include_str!("flow-pair-hmm-align-usage.sha256")
+);
+
+pub(crate) const HAPLOTYPE_CALLER_COMMAND: &str = concat!(
+    include_str!("picard-release.sha256"),
+    include_str!("feature-release.sha256"),
+    include_str!("commons-collections-list.sha256"),
+    include_str!("fastutil-release.sha256"),
+    include_str!("jgrapht.sha256"),
+    include_str!("smithwaterman-release.sha256"),
+    include_str!("pairhmm-release.sha256"),
+    include_str!("guava-release.sha256"),
+    include_str!("haplotype-caller-usage.sha256")
+);
+
 pub(crate) const GENOTYPE_GVCFS_COMMAND: &str = concat!(
     include_str!("picard-release.sha256"),
     include_str!("feature-release.sha256"),
@@ -65,12 +98,18 @@ pub(crate) fn verified_classpath(dir: &Path, manifest: &str) -> Result<String, S
     // checksum-command path as the other read and variant workers.
     let variant_cloud = manifest.contains("  rugatk-variant-usage.jar\n")
         && manifest.contains("  rugatk-cloud-dependencies.jar\n");
-    let use_hashlib = variant_cloud
+    #[cfg(all(feature = "htsjdk-jni", feature = "jdk-math"))]
+    let flow_command = manifest == FLOW_PAIR_HMM_ALIGN_COMMAND || manifest == ADD_FLOW_SNV_QUALITY_COMMAND;
+    #[cfg(not(all(feature = "htsjdk-jni", feature = "jdk-math")))]
+    let flow_command = false;
+    let use_hashlib = variant_cloud || flow_command
         || manifest == READ_COMMAND
         || manifest == GET_PILEUP_SUMMARIES_COMMAND
         || manifest == CALCULATE_CONTAMINATION_COMMAND
         || manifest == GET_NORMAL_ARTIFACT_DATA_COMMAND
         || manifest == REBLOCK_GVCF_COMMAND
+        || manifest == HAPLOTYPE_CALLER_COMMAND
+        || manifest == LEARN_READ_ORIENTATION_MODEL_COMMAND
         || manifest == GENOTYPE_GVCFS_COMMAND
         || manifest == GENOMICS_DB_IMPORT_COMMAND;
     if !use_hashlib || !verified_by_hashlib(&dir, manifest) {

@@ -70,6 +70,22 @@ pub fn mainEntry() -> ExitCode {
         return crate::reblock_gvcf::cli::run_os(args);
     }
     #[cfg(feature = "htsjdk-jni")]
+    if tool == "LearnReadOrientationModel" {
+        return crate::learn_read_orientation_model_cli::run_os(args);
+    }
+    #[cfg(all(feature = "htsjdk-jni",feature = "jdk-math"))]
+    if tool == "AddFlowSNVQuality" {
+        return crate::add_flow_snv_quality_cli::run_os(args);
+    }
+    #[cfg(all(feature = "htsjdk-jni", feature = "jdk-math"))]
+    if tool == "FlowPairHMMAlignReadsToHaplotypes" {
+        return crate::flow_pair_hmm_align_reads_to_haplotypes::cli::run_os(args);
+    }
+    #[cfg(all(feature = "htsjdk-jni", feature = "jdk-math"))]
+    if tool=="HaplotypeCaller" {
+        return crate::haplotype_caller_cli::run_os(args);
+    }
+    #[cfg(feature = "htsjdk-jni")]
     if tool == "GenotypeGVCFs" {
         return crate::genotype_gvcfs_cli::run_os(args);
     }
@@ -236,6 +252,14 @@ pub fn mainEntry() -> ExitCode {
                 "GenomicsDBImport",
                 #[cfg(feature = "htsjdk-jni")]
                 "GenotypeGVCFs",
+                #[cfg(all(feature = "htsjdk-jni",feature = "jdk-math"))]
+                "AddFlowSNVQuality",
+                #[cfg(all(feature = "htsjdk-jni", feature = "jdk-math"))]
+                "FlowPairHMMAlignReadsToHaplotypes",
+                #[cfg(all(feature = "htsjdk-jni", feature = "jdk-math"))]
+                "HaplotypeCaller",
+                #[cfg(feature = "htsjdk-jni")]
+                "LearnReadOrientationModel",
                 #[cfg(feature = "htsjdk-jni")]
                 "ReblockGVCF",
                 #[cfg(feature = "htsjdk-jni")]

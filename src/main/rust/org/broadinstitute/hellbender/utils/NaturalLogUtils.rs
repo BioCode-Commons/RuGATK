@@ -61,6 +61,78 @@ impl<'j> LogMethods<'j> {
     }
 }
 
+/// In the natural-log variant the first maximum anchors the ordered sum.
+pub fn logSumExp(env: &mut JNIEnv, logValues: &[f64]) -> crate::reference_types::HtsResult<f64> {
+    logSumExpWith(logValues, |name, x| unary(env, name, x))
+}
+fn logSumExpWith(
+    logValues: &[f64],
+    mut apply: impl FnMut(&str, f64) -> Result<f64>,
+) -> crate::reference_types::HtsResult<f64> {
+    use crate::reference_types::Failure;
+    if logValues.is_empty() {
+        return Err(Failure(
+            3,
+            "java.lang.IllegalArgumentException: array may not be empty".into(),
+        ));
+    }
+    let mut maxElementIndex = 0;
+    for i in 1..logValues.len() {
+        if logValues[i] > logValues[maxElementIndex] {
+            maxElementIndex = i;
+        }
+    }
+    let maxValue = logValues[maxElementIndex];
+    if maxValue == f64::NEG_INFINITY {
+        return Ok(maxValue);
+    }
+    let mut sum = 1.0;
+    for (i, &curVal) in logValues.iter().enumerate() {
+        if i != maxElementIndex && curVal != f64::NEG_INFINITY {
+            sum += apply("exp", curVal - maxValue)?;
+        }
+    }
+    if !sum.is_finite() {
+        return Err(Failure(
+            3,
+            "java.lang.IllegalArgumentException: logValues must be non-infinite and non-NAN".into(),
+        ));
+    }
+    Ok(maxValue + if sum != 1.0 { apply("log", sum)? } else { 0.0 })
+}
+
+/// In-place overload. The release subtracts every log sum before exponentiating.
+pub fn normalizeLog(
+    env: &mut JNIEnv,
+    array: &mut [f64],
+    takeLogOfOutput: bool,
+) -> crate::reference_types::HtsResult<()> {
+    normalizeLogWith(array, takeLogOfOutput, |name, x| unary(env, name, x))
+}
+pub(crate) fn normalizeLogWith(
+    array: &mut [f64],
+    takeLogOfOutput: bool,
+    mut apply: impl FnMut(&str, f64) -> Result<f64>,
+) -> crate::reference_types::HtsResult<()> {
+    let logSum = logSumExpWith(array, &mut apply)?;
+    for x in array.iter_mut() {
+        *x -= logSum;
+    }
+    if !takeLogOfOutput {
+        for x in array.iter_mut() {
+            *x = apply("exp", *x)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn normalizeFromLogToLinearSpace(
+    env: &mut JNIEnv,
+    array: &mut [f64],
+) -> crate::reference_types::HtsResult<()> {
+    normalizeLog(env, array, false)
+}
+
 pub fn qualToLogErrorProb(env: &mut JNIEnv, qual: i8) -> Result<f64> {
     static FACTOR: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
     if FACTOR.get().is_none() {

@@ -226,3 +226,140 @@ pub enum Implementation {
     FlowBased,
     FlowBasedHMM,
 }
+
+/// The flow engines use the original read length even when dynamic filtering
+/// consults a separate HMM_BASE_QUALITIES_TAG array.
+#[cfg(feature = "jdk-math")]
+pub(crate) fn filterFlowEvidence(
+    env: &mut JNIEnv,
+    results: &mut [SampleEvidenceLikelihoods],
+    perSampleReadList: &[Vec<jni::objects::GlobalRef>],
+    dynamic: bool,
+    scale: f64,
+    mut log10MinTrueLikelihood: impl FnMut(&mut JNIEnv, i32) -> HtsResult<f64>,
+) -> HtsResult<()> {
+    use crate::instance_method::invoke;
+    let key = if dynamic {
+        Some(env.auto_local(env.new_string(HMM_BASE_QUALITIES_TAG)?))
+    } else {
+        None
+    };
+    for (result, reads) in results.iter_mut().zip(perSampleReadList) {
+        result.filterPoorlyModeledEvidence(|i| {
+            env.with_local_frame(10, |env| {
+                let read = reads[i].as_obj();
+                let threshold = if let Some(key) = &key {
+                    let adjusted = invoke!(
+                        env,
+                        read,
+                        "getTransientAttribute",
+                        "(Ljava/lang/Object;)Ljava/lang/Object;",
+                        &[JValue::Object(key)]
+                    )?
+                    .l()?;
+                    let q = if adjusted.is_null() {
+                        invoke!(env, read, "getBaseQualities", "()[B", &[])?.l()?
+                    } else if env.is_instance_of(&adjusted, "[B")? {
+                        adjusted
+                    } else {
+                        return Err(crate::reference_types::Failure(
+                            3,
+                            "java.lang.ClassCastException: HMMQuals is not a byte array".into(),
+                        ));
+                    };
+                    let bq = if q.is_null() {
+                        Vec::new()
+                    } else {
+                        env.convert_byte_array(JByteArray::from(q))?
+                    };
+                    Some(calculateLog10DynamicReadQualThreshold(env, &bq, scale)?)
+                } else {
+                    None
+                };
+                let bases = invoke!(env, read, "getReadBases", "()[B", &[])?.l()?;
+                let len = if bases.is_null() {
+                    0
+                } else {
+                    env.get_array_length(&JByteArray::from(bases))?
+                };
+                let standard = log10MinTrueLikelihood(env, len)?;
+                Ok(threshold.filter(|&d| d < standard).unwrap_or(standard))
+            })
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "jdk-math")]
+pub enum ReadLikelihoodCalculationEngine<'vm> {
+    PairHMM(Box<crate::pairhmm_likelihood_calculation_engine::OrdinaryPairHMM<'vm>>),
+    FlowBased(
+        Box<crate::flow_based_alignment_likelihood_engine::FlowBasedAlignmentLikelihoodEngine>,
+    ),
+    FlowBasedHMM(Box<crate::flow_based_hmm_engine::FlowBasedHMMEngine<'vm>>),
+}
+#[cfg(feature = "jdk-math")]
+impl ReadLikelihoodCalculationEngine<'_> {
+    pub fn close(self, env: &mut JNIEnv) -> HtsResult<()> {
+        match self {
+            Self::PairHMM(engine) => return engine.close(env),
+            Self::FlowBased(engine) => engine.close(),
+            Self::FlowBasedHMM(engine) => engine.close(),
+        }
+        Ok(())
+    }
+    pub(crate) fn computeReadLikelihoods(
+        &mut self,
+        env: &mut JNIEnv,
+        data: &crate::haplotype_caller_engine::LikelihoodInputs,
+        call_site: i32,
+    ) -> HtsResult<Vec<SampleEvidenceLikelihoods>> {
+        use crate::java_stack_trace::Site;
+        if let Self::PairHMM(engine) = self {
+            return data.computeReadLikelihoods(env, engine);
+        }
+        let assembly = &data.assembly.assemblyResult;
+        if assembly.isPartiallyDeterminedList() {
+            return Err(crate::reference_types::Failure(
+                3,
+                "Partially determined haplotypes require the PDHMM engine".into(),
+            ));
+        }
+        self.computeReadLikelihoodsForHaplotypes(env, data, assembly.getHaplotypeList())
+            .map_err(|error| {
+                error.at_callers(&[
+                    Site::new(
+                        "org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ReadLikelihoodCalculationEngine",
+                        "computeReadLikelihoods", "ReadLikelihoodCalculationEngine.java", 60,
+                    ),
+                    Site::new(
+                        "org.broadinstitute.hellbender.tools.walkers.haplotypecaller.HaplotypeCallerEngine",
+                        "callRegion", "HaplotypeCallerEngine.java", call_site,
+                    ),
+                ])
+            })
+    }
+
+    pub(crate) fn computeReadLikelihoodsForHaplotypes(
+        &mut self,
+        env: &mut JNIEnv,
+        data: &crate::haplotype_caller_engine::LikelihoodInputs,
+        haplotypes: &[crate::assembly_result::SharedHaplotype],
+    ) -> HtsResult<Vec<SampleEvidenceLikelihoods>> {
+        let haps = haplotypes.iter().map(|h| h.borrow()).collect::<Vec<_>>();
+        if let Self::PairHMM(engine) = self {
+            let alleles = haps.iter().map(|h| (h.getBases(), h.isReference())).collect::<Vec<_>>();
+            return engine.computeReadLikelihoods(env, &data.reads, &alleles);
+        }
+        let refs = haps.iter().map(|h| &**h).collect::<Vec<_>>();
+        let hdr = data.assembly.assemblyResult
+            .getRegionForGenotyping()
+            .ok_or_else(|| crate::reference_types::Failure(3, "missing genotyping region".into()))?
+            .getHeader();
+        match self {
+            Self::PairHMM(_) => unreachable!(),
+            Self::FlowBased(engine) => engine.computeReadLikelihoods(env, &refs, hdr, &data.reads, true, true),
+            Self::FlowBasedHMM(engine) => engine.computeReadLikelihoods(env, &refs, hdr, &data.reads, true, true),
+        }
+    }
+}

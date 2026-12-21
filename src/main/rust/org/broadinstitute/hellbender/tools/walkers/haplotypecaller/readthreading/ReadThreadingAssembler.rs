@@ -8,11 +8,12 @@ use crate::{
     assembly_result_set::AssemblyResultSet,
     base_edge::BaseEdge,
     chain_pruner::ChainPruner,
-    cigar_utils::{calculateCigar, CigarElement},
+    cigar_utils::{calculateCigarWithAligner, CigarElement},
     haplotype::Haplotype,
     kmer::invalid,
     low_weight_chain_pruner::LowWeightChainPruner,
     multi_sample_edge::MultiSampleEdge,
+    read_error_corrector::ReadErrorCorrector,
     read_threading_assembler_argument_collection::ReadThreadingAssemblerArgumentCollection,
     read_threading_graph::ReadThreadingGraph,
     reference_types::HtsResult,
@@ -41,6 +42,13 @@ pub struct ReadThreadingAssembler {
     chainPruner: Box<dyn ChainPruner>,
     recoverDanglingBranches: bool,
     recoverAllDanglingBranches: bool,
+    pub(crate) flowAssemblyCollapseHKerSize: i32,
+    pub(crate) flowAssemblyCollapsePartialMode: bool,
+    pub(crate) collapseLogger: std::cell::OnceCell<jni::objects::GlobalRef>,
+    pub(crate) pileupErrorCorrectionLogOdds: f64,
+    pub(crate) errorCorrectReads: bool,
+    pub(crate) kmerLengthForReadErrorCorrection: i32,
+    pub(crate) minObservationsForKmerToBeSolid: i32,
 }
 /// A short reference produces a non-null FAILED result, which stops retries.
 /// A rejected graph (e.g. a cycle) instead returns None and may be retried.
@@ -95,6 +103,13 @@ impl ReadThreadingAssembler {
             minBaseQualityToUseInAssembly: 10,
             recoverDanglingBranches: true,
             recoverAllDanglingBranches: false,
+            flowAssemblyCollapseHKerSize: 0,
+            flowAssemblyCollapsePartialMode: false,
+            collapseLogger: std::cell::OnceCell::new(),
+            pileupErrorCorrectionLogOdds: args.pileupErrorCorrectionLogOdds,
+            errorCorrectReads: args.errorCorrectReads,
+            kmerLengthForReadErrorCorrection: args.kmerLengthForReadErrorCorrection,
+            minObservationsForKmerToBeSolid: args.minObservationsForKmerToBeSolid,
         })
     }
     pub fn getMinBaseQualityToUseInAssembly(&self) -> i8 {
@@ -140,7 +155,7 @@ impl ReadThreadingAssembler {
         refHaplotype: Rc<[u8]>,
         finish: impl FnMut(&mut JNIEnv, &mut ReadThreadingGraph) -> HtsResult<T>,
     ) -> HtsResult<Vec<GraphAttempt<T>>> {
-        self.runWithGraph(env, reads, refHaplotype, finish, |value, _| Ok(value))
+        self.runWithGraph(env, reads, refHaplotype, None, finish, |value, _| Ok(value))
     }
 
     /// Assemble cleaned sequence graphs, retaining the threading graph for
@@ -151,10 +166,21 @@ impl ReadThreadingAssembler {
         reads: Vec<AssemblyRead>,
         refHaplotype: Rc<[u8]>,
     ) -> HtsResult<Vec<AssemblyResult>> {
+        self.assembleSequenceGraphsWithAligner(env, reads, refHaplotype, None)
+    }
+
+    fn assembleSequenceGraphsWithAligner(
+        &self,
+        env: &mut JNIEnv,
+        reads: Vec<AssemblyRead>,
+        refHaplotype: Rc<[u8]>,
+        aligner: Option<&mut crate::smith_waterman_aligner::SmithWatermanAligner>,
+    ) -> HtsResult<Vec<AssemblyResult>> {
         self.runWithGraph(
             env,
             reads,
             refHaplotype,
+            aligner,
             |env, rtgraph| {
                 let mut graph = rtgraph.toSequenceGraph(env)?;
                 graph.cleanNonRefPaths(env)?;
@@ -202,6 +228,7 @@ impl ReadThreadingAssembler {
         env: &mut JNIEnv,
         reads: Vec<AssemblyRead>,
         refHaplotype: Rc<[u8]>,
+        mut aligner: Option<&mut crate::smith_waterman_aligner::SmithWatermanAligner>,
         mut finish: impl FnMut(&mut JNIEnv, &mut ReadThreadingGraph) -> HtsResult<T>,
         retain: impl Fn(T, ReadThreadingGraph) -> HtsResult<R>,
     ) -> HtsResult<Vec<GraphAttempt<R>>> {
@@ -216,7 +243,7 @@ impl ReadThreadingAssembler {
             })
             .collect::<HtsResult<Vec<_>>>()?;
         self.assemble(env, &corrected, &refHaplotype, |env, mut graph| {
-            let value = self.getAssemblyResult(env, &mut graph, &mut finish)?;
+            let value = self.getAssemblyResult(env, &mut graph, aligner.as_deref_mut(), &mut finish)?;
             // Recheck for cycles after recovery and simplification, before
             // keeping either graph. Discarding an attempt permits a retry.
             if self.recoverAllDanglingBranches && graph.hasCycles(env)? {
@@ -335,28 +362,33 @@ impl ReadThreadingAssembler {
         &self,
         env: &mut JNIEnv,
         graph: &mut ReadThreadingGraph,
+        mut aligner: Option<&mut crate::smith_waterman_aligner::SmithWatermanAligner>,
         finish: &mut impl FnMut(&mut JNIEnv, &mut ReadThreadingGraph) -> HtsResult<T>,
     ) -> HtsResult<T> {
         if !self.pruneBeforeCycleCounting {
             self.chainPruner.pruneLowWeightChains(env, graph)?;
         }
         if self.recoverDanglingBranches {
-            graph.recoverDanglingTails(
+            graph.recoverDanglingTailsWithAligner(
                 env,
                 self.pruneFactor,
                 self.minDanglingBranchLength,
                 self.recoverAllDanglingBranches,
                 self.minMatchingBasesToDanglingEndRecovery,
-                crate::smith_waterman::align,
+                |env, r, a, p, s| {
+                    crate::smith_waterman_aligner::alignAssembly(env, aligner.as_deref_mut(), r, a, p, s)
+                },
                 self.danglingEndSWParameters,
             )?;
-            graph.recoverDanglingHeads(
+            graph.recoverDanglingHeadsWithAligner(
                 env,
                 self.pruneFactor,
                 self.minDanglingBranchLength,
                 self.recoverAllDanglingBranches,
                 self.minMatchingBasesToDanglingEndRecovery,
-                crate::smith_waterman::align,
+                |env, r, a, p, s| {
+                    crate::smith_waterman_aligner::alignAssembly(env, aligner.as_deref_mut(), r, a, p, s)
+                },
                 self.danglingEndSWParameters,
             )?;
         }
@@ -416,8 +448,22 @@ impl ReadThreadingAssembler {
         graphAsms: &[Rc<AssemblyResult>],
         refHaplotype: &SharedHaplotype,
         activeRegionWindow: &SimpleInterval,
+        resultSet: Option<&mut AssemblyResultSet>,
+        haplotypeToReferenceSWParameters: Parameters,
+    ) -> HtsResult<Vec<SharedHaplotype>> {
+        self.findBestPathsWithAligner(env, graphAsms, refHaplotype, activeRegionWindow, resultSet, haplotypeToReferenceSWParameters, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn findBestPathsWithAligner(
+        &self,
+        env: &mut JNIEnv,
+        graphAsms: &[Rc<AssemblyResult>],
+        refHaplotype: &SharedHaplotype,
+        activeRegionWindow: &SimpleInterval,
         mut resultSet: Option<&mut AssemblyResultSet>,
         haplotypeToReferenceSWParameters: Parameters,
+        mut aligner: Option<&mut crate::smith_waterman_aligner::SmithWatermanAligner>,
     ) -> HtsResult<Vec<SharedHaplotype>> {
         use crate::graph_based_k_best_haplotype_finder::GraphBasedKBestHaplotypeFinder;
         use std::cell::RefCell;
@@ -448,13 +494,12 @@ impl ReadThreadingAssembler {
                     refHaplotype.borrow_mut().setScore(path.score())
                 }
                 let reference = refHaplotype.borrow();
-                let align = |strategy| {
-                    calculateCigar(
-                        reference.getBases(),
-                        h.getBases(),
-                        haplotypeToReferenceSWParameters,
-                        strategy,
-                    )
+                let mut align = |strategy| {
+                    calculateCigarWithAligner(reference.getBases(), h.getBases(), |r, a| {
+                        crate::smith_waterman_aligner::alignAssembly(
+                            env, aligner.as_deref_mut(), r, a, haplotypeToReferenceSWParameters, strategy,
+                        )
+                    })
                 };
                 let Some(cigar) = align(OverhangStrategy::SoftClip)? else {
                     continue;
@@ -533,17 +578,23 @@ impl ReadThreadingAssembler {
     /// Region-returning runLocalAssembly overload for ordinary sequence graphs.
     /// The owned projection enters hard clipping while the finalized region and
     /// annotation pileup remain available to downstream genotyping.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn runLocalAssemblyForRegion(
         &self,
         env: &mut JNIEnv,
         prepared: (
             Rc<crate::assembly_region::AssemblyRegion>,
-            Vec<AssemblyRead>,
+            Option<Vec<AssemblyRead>>,
         ),
+        corrector: Option<crate::nearby_kmer_error_corrector::NearbyKmerErrorCorrector>,
         mut refHaplotype: Haplotype,
         fullReferenceWithPadding: Rc<[u8]>,
         refLoc: SimpleInterval,
+        haplotypeCollapsing: Option<
+            crate::long_homopolymer_haplotype_collapsing_engine::LongHomopolymerHaplotypeCollapsingEngine,
+        >,
         haplotypeToReferenceSWParameters: Parameters,
+        aligner: Option<&mut crate::smith_waterman_aligner::SmithWatermanAligner>,
     ) -> HtsResult<AssemblyResultSet> {
         if fullReferenceWithPadding.len() != refLoc.size() as usize {
             return Err(invalid(
@@ -553,11 +604,28 @@ impl ReadThreadingAssembler {
         if self.pruneFactor < 0 {
             return Err(invalid("Pruning factor cannot be negative"));
         }
-        let (region, reads) = prepared;
+        let (region, projection) = prepared;
+        // As in runLocalAssembly, correct copies before hard clipping and retain
+        // the finalized reads in the region for genotyping.
+        let reads = if let Some(mut nearby) = corrector {
+            nearby.correctReadsForAssembly(env, &region, projection)?
+        } else if self.pileupErrorCorrectionLogOdds == f64::NEG_INFINITY {
+            match projection {
+                Some(reads) => reads,
+                None => crate::assembly_based_caller_utils::finalizedReads(env, &region)?,
+            }
+        } else {
+            crate::pileup_read_error_corrector::PileupReadErrorCorrector::new(
+                self.pileupErrorCorrectionLogOdds,
+                region.getHeader(),
+            )
+            .correctReadsForAssembly(env, &region, projection)?
+        };
         let mut result = AssemblyResultSet::new();
         result.setRegionForGenotyping(region.clone());
         result.setFullReferenceWithPadding(fullReferenceWithPadding);
         result.setPaddedReferenceLoc(refLoc);
+        result.setHaplotypeCollapsingEngine(haplotypeCollapsing);
         refHaplotype.setGenomeLocation(region.getPaddedSpan().clone());
         let reference = Rc::new(std::cell::RefCell::new(refHaplotype));
         result.add(reference.clone())?;
@@ -568,10 +636,12 @@ impl ReadThreadingAssembler {
             region.getPaddedSpan(),
             &mut result,
             haplotypeToReferenceSWParameters,
+            aligner,
         )?;
         Ok(result)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn assembleKmerGraphsAndHaplotypeCall(
         &self,
         env: &mut JNIEnv,
@@ -580,10 +650,13 @@ impl ReadThreadingAssembler {
         window: &SimpleInterval,
         result: &mut AssemblyResultSet,
         parameters: Parameters,
+        mut aligner: Option<&mut crate::smith_waterman_aligner::SmithWatermanAligner>,
     ) -> HtsResult<()> {
         let bases = Rc::from(reference.borrow().getBases());
         let mut nonRef = Vec::new();
-        for graph in self.assembleSequenceGraphs(env, reads, bases)? {
+        for graph in self.assembleSequenceGraphsWithAligner(
+            env, reads, bases, aligner.as_deref_mut(),
+        )? {
             if graph.getStatus() == Status::ASSEMBLED_SOME_VARIATION {
                 let seq = graph
                     .getSeqGraph()
@@ -592,7 +665,7 @@ impl ReadThreadingAssembler {
                 nonRef.push(Rc::new(graph));
             }
         }
-        self.findBestPaths(env, &nonRef, reference, window, Some(result), parameters)?;
+        self.findBestPathsWithAligner(env, &nonRef, reference, window, Some(result), parameters, aligner)?;
         Ok(())
     }
 }

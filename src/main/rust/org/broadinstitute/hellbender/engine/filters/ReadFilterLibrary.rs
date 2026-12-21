@@ -47,7 +47,8 @@ pub(crate) fn testWithDescriptor(
             Failure(3,format!("java.lang.NullPointerException: Cannot invoke \"{method}\" because \"{source}\" is null"))
         };
         match name{
-            "WellformedReadFilter"|"WellformedFlowBasedReadFilter"=>return Err(npe("org.broadinstitute.hellbender.engine.filters.ReadFilter.test(org.broadinstitute.hellbender.utils.read.GATKRead)","this.wellFormedFilter")),
+            "WellformedFlowBasedReadFilter" => return filter_npe(read.env, name),
+            "WellformedReadFilter"=>return Err(npe("org.broadinstitute.hellbender.engine.filters.ReadFilter.test(org.broadinstitute.hellbender.utils.read.GATKRead)","this.wellFormedFilter")),
             "AlignmentAgreesWithHeaderReadFilter"=>{
                 let method=if read.mapped()?{"htsjdk.samtools.SAMFileHeader.getSequenceIndex(String)"}else{"htsjdk.samtools.SAMFileHeader.getSequence(int)"};
                 return Err(npe(method,"header"));
@@ -55,7 +56,7 @@ pub(crate) fn testWithDescriptor(
             "ReadGroupBlackListReadFilter"|"LibraryReadFilter"|"SampleReadFilter"|"PlatformReadFilter"|"ReadGroupHasFlowOrderReadFilter"|"PlatformUnitReadFilter"=>{
                 let lookup=name!="PlatformUnitReadFilter" || read.getAttributeAsString("PU")?.is_none();
                 if lookup && read.hasReadGroup()? {
-                    return read_group_npe(read.env, name);
+                    return filter_npe(read.env, name);
                 }
             },
             _=>{}
@@ -140,8 +141,11 @@ pub(crate) fn testWithDescriptor(
         "NonChimericOriginalAlignmentReadFilter" => {
             use crate::add_original_alignment_tags::{getOAContig, OA_TAG_NAME, MATE_CONTIG_TAG_NAME};
             if read.hasAttribute(Some(OA_TAG_NAME))? && read.hasAttribute(Some(MATE_CONTIG_TAG_NAME))? {
-                let contig = getOAContig(read)?;
-                read.getAttributeAsString(MATE_CONTIG_TAG_NAME)?.as_deref() == Some(contig.as_str())
+                let contig = getOAContig(read.env, &read.obj)?;
+                let mate = read.attribute_as_java_string(MATE_CONTIG_TAG_NAME)?;
+                read.env
+                    .call_method(&contig, "equals", "(Ljava/lang/Object;)Z", &[(&mate).into()])?
+                    .z()?
             } else {
                 true
             }
@@ -152,7 +156,7 @@ pub(crate) fn testWithDescriptor(
                 None => false,
                 Some(group) => {
                     if !read.hasReadGroup()? {
-                        return read_group_npe(read.env, name);
+                        return filter_npe(read.env, name);
                     }
                     // The argument is constant for the traversal. Only the record's
                     // checked RG reference is local to the current JNI frame.
@@ -280,16 +284,17 @@ pub(crate) fn testWithDescriptor(
                 .unwrap_or_default(),
             &mut context.intervals,
         )?,
-        "ReadGroupHasFlowOrderReadFilter" => flowOrder(read, sam_header, context)?,
+        "ReadGroupHasFlowOrderReadFilter" => context.flow_order.test(read, sam_header)?,
         "FlowBasedTPAttributeValidReadFilter" => crate::flow_based_t_p_attribute_valid_read_filter::FlowBasedTPAttributeValidReadFilter(int("read-filter-max-hmer", 12)).test(read)?,
         "FlowBasedTPAttributeSymetricReadFilter" => crate::flow_tp_symmetric_filter::FlowBasedTPAttributeSymetricReadFilter.test(read)?,
         "HmerQualitySymetricReadFilter" => crate::hmer_quality_symmetric_filter::HmerQualitySymetricReadFilter.test(read)?,
         "WellformedFlowBasedReadFilter" => {
-            crate::wellformed_read_filter::test(read, header)?
-                && flowOrder(read, sam_header, context)?
-                && crate::hmer_quality_symmetric_filter::HmerQualitySymetricReadFilter.test(read)?
-                && crate::flow_based_t_p_attribute_valid_read_filter::FlowBasedTPAttributeValidReadFilter(12).test(read)?
-                && crate::flow_tp_symmetric_filter::FlowBasedTPAttributeSymetricReadFilter.test(read)?
+            crate::wellformed_flow_based_read_filter::WellformedFlowBasedReadFilter::createFilter(
+                header,
+                sam_header,
+                &mut context.flow_order,
+            )
+            .test(read)?
         }
         "JexlExpressionReadTagValueFilter" => {
             if context.jexl.is_none() {
@@ -314,9 +319,9 @@ pub(crate) fn testWithDescriptor(
     })
 }
 // A negated filter does not receive its delegate's header. Preserve the
-// actual Java dereference and its caller chain when the RG lookup is reached.
+// actual Java dereference and its caller chain when its missing state is first dereferenced.
 #[cold]
-fn read_group_npe(env: &mut JNIEnv, name: &str) -> Result<bool> {
+fn filter_npe(env: &mut JNIEnv, name: &str) -> Result<bool> {
     use crate::java_stack_trace::{self, Site};
     const UTILS: &str = "org.broadinstitute.hellbender.utils.read.ReadUtils";
     let util = |method, line| Site::new(UTILS, method, "ReadUtils.java", line);
@@ -331,6 +336,12 @@ fn read_group_npe(env: &mut JNIEnv, name: &str) -> Result<bool> {
         "ReadGroupReadFilter" => {
             frames.push(filter!("ReadGroupReadFilter", "test", 26));
             r#"Cannot invoke "String.equals(Object)" because "rg" is null"#
+        }
+        "WellformedFlowBasedReadFilter" => {
+            frames.push(Site::new(
+                "org.broadinstitute.hellbender.engine.filters.flow.WellformedFlowBasedReadFilter",
+                "test", "WellformedFlowBasedReadFilter.java", 77));
+            r#"Cannot invoke "org.broadinstitute.hellbender.engine.filters.ReadFilter.test(org.broadinstitute.hellbender.utils.read.GATKRead)" because "this.wellFormedFilter" is null"#
         }
         "ReadGroupHasFlowOrderReadFilter" => {
             frames.push(Site::new(
@@ -385,24 +396,7 @@ fn read_group_value(
 pub(crate) struct FilterContext {
     keep_read_group: Option<jni::objects::GlobalRef>,
     jexl: Option<crate::jexl_expression_read_tag_value_filter::JexlExpressionReadTagValueFilter>,
-    flow_order_warned: bool,
+    flow_order: crate::read_group_has_flow_order_read_filter::ReadGroupHasFlowOrderReadFilter,
     intervals: Option<Vec<crate::genome_loc::GenomeLoc>>,
     pub(crate) blacklist: Vec<(String, String)>,
-}
-fn flowOrder(
-    read: &mut ReadData,
-    sam_header: &JObject,
-    context: &mut FilterContext,
-) -> Result<bool> {
-    let result = read_group_value(read, sam_header, "getFlowOrder")?.is_some();
-    if !result && !context.flow_order_warned {
-        crate::logging_utils::log(
-            read.env,
-            "org.broadinstitute.hellbender.engine.filters.flow.ReadGroupHasFlowOrderReadFilter",
-            "warn",
-            "at least one of  readgroup is missing or missing a flow order.",
-        )?;
-        context.flow_order_warned = true;
-    }
-    Ok(result)
 }

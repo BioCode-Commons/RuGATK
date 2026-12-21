@@ -77,7 +77,7 @@ fn annotation(name: &'static str) -> HtsResult<Annotation> {
         "MappingQualityRankSumTest" => (Info, &["MQRankSum"], &[]),
         "MappingQualityZero" => (Info, &["MQ0"], &[]),
         "OrientationBiasReadCounts" => (JumboFormat, &["F1R2", "F2R1"], &[]),
-        "OriginalAlignment" => (Info, &["OCM"], &[]),
+        "OriginalAlignment" => (Info, crate::original_alignment::getKeyNames(), &[]),
         "PossibleDeNovo" => (Info, &["hiConfDeNovo", "loConfDeNovo"], &[]),
         "QualByDepth" => (Info, &["QD"], &[]),
         "RMSMappingQuality" => (Info, &["MQ", "RAW_MQandDP"], &["RAW_MQandDP"]),
@@ -128,6 +128,7 @@ pub struct VariantAnnotatorEngine {
     // A supplied PED needs lazy resolution by the calling annotation instance.
     founderIds: Option<Vec<String>>,
     warnedNoTrios: std::sync::atomic::AtomicBool,
+    pub(crate) originalAlignment: crate::original_alignment::OriginalAlignment,
     allowOlderRawKeyValues: bool,
     pub useRawAnnotations: bool,
     pub keepRawCombinedAnnotations: bool,
@@ -152,6 +153,7 @@ impl VariantAnnotatorEngine {
             flowAnnotations: crate::flow_annotator_base::FlowAnnotations::new(plugin.flow.flowOrder(), plugin.getResolvedInstances()),
             noReadLikelihoods: false,
             warnedNoTrios: std::sync::atomic::AtomicBool::new(false),
+            originalAlignment: Default::default(),
             allowOlderRawKeyValues: plugin.annotationArguments.allowOlderRawKeyValues,
             founderIds: plugin.pedigree.getPedigreeFile().is_none()
                 .then(|| plugin.pedigree.founderIds().to_vec()),
@@ -820,10 +822,8 @@ impl VariantAnnotatorEngine {
                             .at_pending(env, annotationSite("addInfoAnnotations", 394))?
                     }
                     (true, InfoMode::Standard, "OriginalAlignment", _) => {
-                        // OriginalAlignment validates both arguments before looking up TLOD.
-                        crate::utils::nonNull(newVC)?;
-                        crate::utils::nonNull(&JObject::null())?;
-                        unreachable!()
+                        self.originalAlignment.annotate(env, newVC, None, None)
+                            .at_pending(env, annotationSite("addInfoAnnotations", 394))?
                     }
                     // PedigreeAnnotation.getTrios() returns an empty set without a PED,
                     // including when the caller supplied founder IDs only.
@@ -842,7 +842,9 @@ impl VariantAnnotatorEngine {
                     (true, InfoMode::Standard, "IndelClassify" | "IndelLength", _) => {
                         crate::flow_annotator_base::annotateIndel(env, newVC, annotation.name == "IndelLength")?
                     }
-                    (true, InfoMode::Standard, "GenotypeSummaries", _) => {
+                    // GenotypeSummaries uses the updated genotypes, independent of read likelihoods.
+                    (_, InfoMode::Standard, "GenotypeSummaries", _)
+                        if self.noReadLikelihoods || reads.is_some() => {
                         env.with_local_frame_returning_local(24, |env| crate::genotype_summaries::annotate(env, newVC))?
                     }
                     (true, InfoMode::Standard, "SampleList", _) => {
@@ -850,9 +852,12 @@ impl VariantAnnotatorEngine {
                     }
                     // RawGtCount only implements combination. All three other hooks return null.
                     (true, _, "RawGtCount", _) => JObject::null(),
+                    (true, InfoMode::Standard, "CountNs", _) => {
+                        crate::count_ns::annotate(env, newVC, None)?
+                    }
                     (true, InfoMode::Standard, "BaseQuality" | "MappingQuality" | "FragmentLength" |
-                        "ReadPosition" | "BaseQualityHistogram" | "CountNs", _) => {
-                        // PerAlleleAnnotation and both histogram/count implementations reject a
+                        "ReadPosition" | "BaseQualityHistogram", _) => {
+                        // PerAlleleAnnotation and BaseQualityHistogram reject a
                         // null variant before checking the absence of read likelihoods.
                         crate::utils::nonNull(newVC)?;
                         crate::annotation_values::empty_map(env)?

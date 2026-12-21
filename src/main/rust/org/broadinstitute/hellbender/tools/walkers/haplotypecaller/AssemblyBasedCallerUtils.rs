@@ -379,6 +379,7 @@ pub fn finalizeRegionWithTailClipping(
         region,
         args,
         softClipLowQualityEnds,
+        false,
         RegionOutput::Reads,
     )?
     .reads)
@@ -393,7 +394,7 @@ struct Clip {
     leading: i32,
     original: Option<(i32, i32)>,
 }
-type Pending = (GlobalRef, Clip, AssemblyRead);
+type Pending<'a> = (&'a GlobalRef, Clip, AssemblyRead);
 
 // AssemblyBasedCallerUtils.revertSoftClippedBases records both original
 // alignment bounds even if the input CIGAR has no soft clips.
@@ -444,17 +445,22 @@ fn prepareRegion(
     region: &AssemblyRegion,
     args: &AssemblyReadArguments,
     softClipLowQualityEnds: bool,
+    errorCorrectReads: bool,
     output: RegionOutput,
 ) -> HtsResult<Prepared> {
     let header = region.getHeader();
     let methods = env.with_local_frame(48, Methods::new)?;
-    let minTailQuality = args.minBaseQualityScore.wrapping_sub(1);
-    let mut kept: Vec<Pending> = Vec::with_capacity(region.size());
+    let minTailQuality = if errorCorrectReads {
+        crate::haplotype_caller_engine::MIN_TAIL_QUALITY_WITH_ERROR_CORRECTION
+    } else {
+        args.minBaseQualityScore.wrapping_sub(1)
+    };
+    let mut kept: Vec<Pending<'_>> = Vec::with_capacity(region.size());
     let withPileup = matches!(output, RegionOutput::RecordsWithPileup);
     let mut pileup = Vec::new();
-    for original in region.getReads() {
+    for original in region.readsSlice() {
         let item = env.with_local_frame(48, |env| -> HtsResult<_> {
-            let obj = env.new_local_ref(&original)?;
+            let obj = env.new_local_ref(original.as_obj())?;
             let mut data = ReadData::new(env, &methods, obj)?;
             let Some(mut read) = LocusRead::fromRecord::<true>(&mut data, header)? else {
                 return Ok(None);
@@ -495,7 +501,7 @@ fn prepareRegion(
                 let mut hard = AssemblyRead { read, mateStart };
                 if HardClipAndPossiblyAddToCollection(region, &mut hard, opposite)? {
                     pileup.push((
-                        original.clone(),
+                        original,
                         Clip {
                             leading,
                             original: None,
@@ -533,7 +539,7 @@ fn prepareRegion(
         None
     };
     let mut copies =
-        |data: &[AssemblyRead], original: Vec<(GlobalRef, Clip)>| -> HtsResult<Vec<_>> {
+        |data: &[AssemblyRead], original: Vec<(&GlobalRef, Clip)>| -> HtsResult<Vec<_>> {
             data.iter()
                 .zip(original)
                 .map(|(r, (obj, n))| {
@@ -569,7 +575,7 @@ fn prepareRegion(
 fn sortRecords(
     env: &mut JNIEnv,
     comparator: &ReadCoordinateComparator,
-    kept: &mut [Pending],
+    kept: &mut [Pending<'_>],
 ) -> HtsResult<()> {
     let mut error = None;
     // All records overlap this contig. Clipping may move the coordinate but
@@ -594,12 +600,20 @@ fn sortRecords(
     Ok(())
 }
 
-fn finalizedReads(env: &mut JNIEnv, region: &AssemblyRegion) -> HtsResult<Vec<AssemblyRead>> {
+pub(crate) fn finalizedReads(env: &mut JNIEnv, region: &AssemblyRegion) -> HtsResult<Vec<AssemblyRead>> {
+    projectReads(env, region, region.readsSlice())
+}
+
+pub(crate) fn projectReads(
+    env: &mut JNIEnv,
+    region: &AssemblyRegion,
+    records: &[GlobalRef],
+) -> HtsResult<Vec<AssemblyRead>> {
     let methods = env.with_local_frame(48, Methods::new)?;
-    let mut reads = Vec::with_capacity(region.size());
-    for original in region.getReads() {
+    let mut reads = Vec::with_capacity(records.len());
+    for original in records {
         env.with_local_frame(48, |env| -> HtsResult<()> {
-            let obj = env.new_local_ref(&original)?;
+            let obj = env.new_local_ref(original.as_obj())?;
             let mut data = ReadData::new(env, &methods, obj)?;
             if let Some(read) = LocusRead::fromRecord::<true>(&mut data, region.getHeader())? {
                 let mateStart =
@@ -620,6 +634,16 @@ pub fn finalizeRegionForAssembly(
     args: &AssemblyReadArguments,
     softClipLowQualityEnds: bool,
 ) -> HtsResult<Option<Vec<AssemblyRead>>> {
+    finalizeRegionForCorrection(env, region, args, softClipLowQualityEnds, false)
+}
+
+fn finalizeRegionForCorrection(
+    env: &mut JNIEnv,
+    region: &mut AssemblyRegion,
+    args: &AssemblyReadArguments,
+    softClipLowQualityEnds: bool,
+    errorCorrectReads: bool,
+) -> HtsResult<Option<Vec<AssemblyRead>>> {
     if region.isFinalized() {
         return Ok(None);
     }
@@ -628,6 +652,7 @@ pub fn finalizeRegionForAssembly(
         region,
         args,
         softClipLowQualityEnds,
+        errorCorrectReads,
         RegionOutput::RecordsWithPileup,
     )?;
     region.clearReads();
@@ -689,6 +714,32 @@ pub(crate) fn splitReadsBySample(
 }
 
 pub const REFERENCE_PADDING_FOR_ASSEMBLY: i32 = 500;
+pub const DETERMINE_COLLAPSE_THRESHOLD: i32 = -1;
+
+fn determineFlowAssemblyColapseHmer(env: &mut JNIEnv, readsHeader: &JObject) -> HtsResult<i32> {
+    use crate::java_stack_trace::Site;
+    const OWNER: &str = "org.broadinstitute.hellbender.tools.walkers.haplotypecaller.AssemblyBasedCallerUtils";
+    env.with_local_frame(16, |env| -> HtsResult<_> {
+        let groups = invoke!(env, readsHeader, "getReadGroups", "()Ljava/util/List;", &[])?.l()?;
+        let iter = invoke!(env, &groups, "iterator", "()Ljava/util/Iterator;", &[])?.l()?;
+        let mut result = 0;
+        while invoke!(env, &iter, "hasNext", "()Z", &[])?.z()? {
+            let group = invoke!(env, &iter, "next", "()Ljava/lang/Object;", &[])?.l()?;
+            let group = env.auto_local(group);
+            let info = crate::flow_based_read_utils::ReadGroupInfo::new(env, &group)
+                .map_err(|e| e.at_runtime(&[
+                    Site::new(OWNER, "determineFlowAssemblyColapseHmer", "AssemblyBasedCallerUtils.java", 422),
+                    Site::new(OWNER, "assembleReads", "AssemblyBasedCallerUtils.java", 372),
+                    Site::new(
+                        "org.broadinstitute.hellbender.tools.walkers.haplotypecaller.HaplotypeCallerEngine",
+                        "callRegion", "HaplotypeCallerEngine.java", 782,
+                    ),
+                ]))?;
+            result = result.max(info.maxClass);
+        }
+        Ok(result)
+    })
+}
 pub fn getPaddedReferenceLoc(
     env: &mut JNIEnv,
     region: &AssemblyRegion,
@@ -712,9 +763,22 @@ pub fn createReferenceHaplotype(
     )
 }
 
-/// Standard HC, without read error correction, homopolymer collapse or linked graphs.
+/// Standard HC read threading, including optional correction and homopolymer collapse.
 /// This is invoked after the caller has handled empty and inactive regions.
 pub fn assembleReads(
+    env: &mut JNIEnv,
+    region: AssemblyRegion,
+    args: &AssemblyReadArguments,
+    softClipLowQualityEnds: bool,
+    reference: &mut dyn ReferenceDataSource,
+    assemblyEngine: &ReadThreadingAssembler,
+    haplotypeToReferenceSWParameters: Parameters,
+) -> HtsResult<AssemblyResultSet> {
+    assembleReadsWithAligner(env, region, args, softClipLowQualityEnds, reference, assemblyEngine, haplotypeToReferenceSWParameters, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn assembleReadsWithAligner(
     env: &mut JNIEnv,
     mut region: AssemblyRegion,
     args: &AssemblyReadArguments,
@@ -722,8 +786,16 @@ pub fn assembleReads(
     reference: &mut dyn ReferenceDataSource,
     assemblyEngine: &ReadThreadingAssembler,
     haplotypeToReferenceSWParameters: Parameters,
+    aligner: Option<&mut crate::smith_waterman_aligner::SmithWatermanAligner>,
 ) -> HtsResult<AssemblyResultSet> {
-    let projection = finalizeRegionForAssembly(env, &mut region, args, softClipLowQualityEnds)?;
+    // Tail clipping follows the flag even when log odds select the pileup corrector.
+    let projection = finalizeRegionForCorrection(
+        env,
+        &mut region,
+        args,
+        softClipLowQualityEnds,
+        assemblyEngine.errorCorrectReads,
+    )?;
     let full = region.getAssemblyRegionReferenceWithPadding(
         env,
         reference,
@@ -731,17 +803,81 @@ pub fn assembleReads(
     )?;
     let loc = getPaddedReferenceLoc(env, &region, REFERENCE_PADDING_FOR_ASSEMBLY, reference)?;
     let haplotype = createReferenceHaplotype(env, &region, &loc, reference)?;
-    let reads = match projection {
-        Some(reads) => reads,
-        None => finalizedReads(env, &region)?,
+    // The pinned caller constructs a fresh counter here, without addReadsToKmers.
+    let corrector = if assemblyEngine.pileupErrorCorrectionLogOdds == f64::NEG_INFINITY
+        && assemblyEngine.errorCorrectReads
+    {
+        use crate::java_stack_trace::Site;
+        let nearby = crate::nearby_kmer_error_corrector::NearbyKmerErrorCorrector::new(
+            env,
+            assemblyEngine.kmerLengthForReadErrorCorrection,
+            crate::haplotype_caller_engine::MIN_TAIL_QUALITY_WITH_ERROR_CORRECTION,
+            assemblyEngine.minObservationsForKmerToBeSolid,
+            false,
+            &full,
+        )
+        .map_err(|error| {
+            error.at_runtime(&[
+                Site::new(
+                    "org.broadinstitute.hellbender.tools.walkers.haplotypecaller.AssemblyBasedCallerUtils",
+                    "assembleReads",
+                    "AssemblyBasedCallerUtils.java",
+                    359,
+                ),
+                Site::new(
+                    "org.broadinstitute.hellbender.tools.walkers.haplotypecaller.HaplotypeCallerEngine",
+                    "callRegion",
+                    "HaplotypeCallerEngine.java",
+                    782,
+                ),
+            ])
+        })?;
+        Some(nearby)
+    } else {
+        None
     };
+    use crate::long_homopolymer_haplotype_collapsing_engine::LongHomopolymerHaplotypeCollapsingEngine;
+    let full: Rc<[u8]> = full.into();
+    let mut collapseHmerSize = assemblyEngine.flowAssemblyCollapseHKerSize;
+    if collapseHmerSize == DETERMINE_COLLAPSE_THRESHOLD {
+        collapseHmerSize = determineFlowAssemblyColapseHmer(env, region.getHeader())?;
+    }
+    let mut haplotypeCollapsing = None;
+    if collapseHmerSize > 0 {
+        // HaplotypeCallerEngine shares its logger across regions. Keep the JNI
+        // reference on this traversal so it cannot outlive the caller's JVM.
+        let cache = &assemblyEngine.collapseLogger;
+        let logger = if let Some(logger) = cache.get() {
+            logger
+        } else {
+            let logger = env.with_local_frame(8, |env| {
+                let local = crate::logging_utils::getLogger(
+                    env,
+                    "org.broadinstitute.hellbender.tools.walkers.haplotypecaller.HaplotypeCallerEngine",
+                )?;
+                env.new_global_ref(local)
+            })?;
+            cache.get_or_init(|| logger)
+        };
+        if LongHomopolymerHaplotypeCollapsingEngine::needsCollapsing(
+            env, haplotype.getBases(), collapseHmerSize, logger.as_obj(),
+        )? {
+            haplotypeCollapsing = Some(LongHomopolymerHaplotypeCollapsingEngine::new(
+                env, collapseHmerSize, assemblyEngine.flowAssemblyCollapsePartialMode,
+                full.clone(), &loc, logger.as_obj(), false, haplotypeToReferenceSWParameters,
+            )?);
+        }
+    }
     assemblyEngine.runLocalAssemblyForRegion(
         env,
-        (std::rc::Rc::new(region), reads),
+        (std::rc::Rc::new(region), projection),
+        corrector,
         haplotype,
-        full.into(),
+        full,
         loc,
+        haplotypeCollapsing,
         haplotypeToReferenceSWParameters,
+        aligner,
     )
 }
 
@@ -1357,6 +1493,8 @@ pub fn makeMergedVariantContext<'j>(env: &mut JNIEnv<'j>, vcs: &JObject) -> HtsR
 
 #[cfg(feature = "jdk-math")]
 pub use read_realignment::{realignReadsToTheirBestHaplotype, ReadRealignments};
+#[cfg(feature = "jdk-math")]
+pub(crate) use read_realignment::realignReadsToHaplotypes;
 
 #[cfg(feature = "jdk-math")]
 mod read_realignment {
@@ -1384,10 +1522,21 @@ mod read_realignment {
         aligner: &mut SmithWatermanAligner,
         parameters: Parameters,
     ) -> HtsResult<ReadRealignments> {
+        realignReadsToHaplotypes(env, assembly, assembly.getHaplotypeList(), reads, likelihoods, aligner, parameters)
+    }
+
+    pub(crate) fn realignReadsToHaplotypes(
+        env: &mut JNIEnv,
+        assembly: &AssemblyResultSet,
+        haplotypes: &[crate::assembly_result::SharedHaplotype],
+        reads: &[Vec<GlobalRef>],
+        likelihoods: &[SampleEvidenceLikelihoods],
+        aligner: &mut SmithWatermanAligner,
+        parameters: Parameters,
+    ) -> HtsResult<ReadRealignments> {
         if reads.len() != likelihoods.len() {
             return Err(Failure(3, "Mismatched sample and likelihood counts".into()));
         }
-        let haplotypes = assembly.getHaplotypeList();
         let reference = assembly
             .getReferenceHaplotype()
             .ok_or_else(missing)?
@@ -1455,11 +1604,21 @@ mod read_realignment {
             reads: &[Vec<GlobalRef>],
             likelihoods: &[SampleEvidenceLikelihoods],
         ) -> HtsResult<Vec<Vec<GlobalRef>>> {
+            let mut changed = reads.to_vec();
+            self.changeEvidenceInPlace(env, &mut changed, likelihoods)?;
+            Ok(changed)
+        }
+
+        pub(crate) fn changeEvidenceInPlace(
+            &self,
+            env: &mut JNIEnv,
+            reads: &mut [Vec<GlobalRef>],
+            likelihoods: &[SampleEvidenceLikelihoods],
+        ) -> HtsResult<()> {
             if reads.len() != likelihoods.len() {
                 return Err(Failure(3, "Mismatched sample and likelihood counts".into()));
             }
-            let mut changed = reads.to_vec();
-            for (records, sample) in changed.iter_mut().zip(likelihoods) {
+            for (records, sample) in reads.iter_mut().zip(likelihoods) {
                 for &id in sample.evidence() {
                     let original = records.get_mut(id).ok_or_else(missing)?;
                     let replacement = invoke!(
@@ -1476,7 +1635,7 @@ mod read_realignment {
                     }
                 }
             }
-            Ok(changed)
+            Ok(())
         }
     }
 }
@@ -1717,26 +1876,15 @@ pub(crate) fn finalizeRegionForReferenceModel(
     if region.isFinalized() {
         return Ok(());
     }
-    // finalizeRegion uses tail threshold 6 for error-corrected reads;
-    // prepareRegion subtracts one from minBaseQualityScore.
-    let corrected;
-    let args = if errorCorrectReads {
-        corrected = AssemblyReadArguments {
-            minBaseQualityScore: 7,
-            ..*args
-        };
-        &corrected
-    } else {
-        args
-    };
     if usePileupDetection {
-        finalizeRegionForAssembly(env, region, args, softClipLowQualityEnds)?;
+        finalizeRegionForCorrection(env, region, args, softClipLowQualityEnds, errorCorrectReads)?;
     } else {
         let ready = prepareRegion(
             env,
             region,
             args,
             softClipLowQualityEnds,
+            errorCorrectReads,
             RegionOutput::Records,
         )?;
         region.clearReads();
@@ -1854,7 +2002,7 @@ pub fn getPileupsOverReference(
     let empty = ReadPileup::new(&[]);
     let contig = activeRegionSpan.getContig();
     let methods = env.with_local_frame(48, Methods::new)?;
-    {
+    'pileups: {
         let mut emit =
             |env: &mut JNIEnv, name: &str, start: i32, pileup: &ReadPileup<LocusRead>| {
                 while let Some(pos) = positions.next_if(|&pos| pos < start) {
@@ -1865,7 +2013,19 @@ pub fn getPileupsOverReference(
                 }
                 Ok(())
             };
-        for (_, record) in reads {
+        let end = activeRegionSpan.getEnd();
+        let mut previousStart = None;
+        for ((unassigned, _, start), record) in reads {
+            // A later start cannot contribute before that coordinate. Peek at
+            // the sorted key first, so a complete lookahead needs no new read.
+            // Unassigned keys have no usable start; retain the record path.
+            if !unassigned
+                && start > end
+                && previousStart != Some(start)
+                && libs.advanceReference(env, Some(start), end, &mut emit)?
+            {
+                break 'pileups;
+            }
             let read = env.with_local_frame(48, |env| -> HtsResult<_> {
                 let obj = env.new_local_ref(record)?;
                 let mut data = ReadData::new(env, &methods, obj)?;
@@ -1881,9 +2041,12 @@ pub fn getPileupsOverReference(
                 read.confidence = Some(std::rc::Rc::new(ReferenceRead::new(record.clone())));
                 Ok(read)
             })?;
-            libs.pushLocusRead(env, read, &mut emit)?;
+            previousStart = Some(read.start);
+            if libs.pushLocusReadUntil(env, read, end, &mut emit)? {
+                break 'pileups;
+            }
         }
-        libs.finish(env, &mut emit)?;
+        libs.advanceReference(env, None, end, &mut emit)?;
     }
     for pos in positions {
         visit(env, contig, pos, &empty)?;
@@ -1896,6 +2059,53 @@ use crate::{
     likelihood_engine_argument_collection::LikelihoodEngineArgumentCollection,
     pairhmm_likelihood_calculation_engine::{OrdinaryPairHMM, PairHMMArguments, ReadLikelihoodOptions},
 };
+
+#[cfg(feature = "jdk-math")]
+pub(crate) fn createBamWriter(
+    env: &mut JNIEnv,
+    args: &crate::assembly_based_caller_argument_collection::AssemblyBasedCallerArgumentCollection,
+    createBamOutIndex: bool,
+    createBamOutMD5: bool,
+    header: &JObject,
+) -> HtsResult<Option<crate::haplotype_bam_writer::HaplotypeBAMWriter>> {
+    use crate::java_stack_trace::{CallerScope, Site};
+    let Some(name) = &args.bamOutputPath else { return Ok(None) };
+    let caller = Site::new(
+        "org.broadinstitute.hellbender.tools.walkers.haplotypecaller.AssemblyBasedCallerUtils",
+        "createBamWriter", "AssemblyBasedCallerUtils.java", 296,
+    );
+    let _scope = CallerScope::enter(&[caller]);
+    env.with_local_frame(24, |env| {
+        let value = crate::reference_types::text(env, name.as_obj(), "toString")?;
+        let path = crate::io_utils::getPath(env, &value)?;
+        crate::haplotype_bam_writer::HaplotypeBAMWriter::new(
+            env, args.bamWriterType, &path, createBamOutIndex, createBamOutMD5, header,
+        ).map(Some)
+    }).map_err(|error| error.at_runtime(&[caller]))
+}
+
+#[cfg(feature = "jdk-math")]
+pub(crate) fn createAlleleLikelihoodWriter(
+    env: &mut JNIEnv,
+    args: &crate::assembly_based_caller_argument_collection::AssemblyBasedCallerArgumentCollection,
+) -> HtsResult<Option<crate::allele_likelihood_writer::AlleleLikelihoodWriter>> {
+    use crate::java_stack_trace::{CallerScope, Site};
+    let Some(name) = &args.alleleLikelihoodMatrixPath else { return Ok(None) };
+    let caller = Site::new(
+        "org.broadinstitute.hellbender.tools.walkers.haplotypecaller.AssemblyBasedCallerUtils",
+        "createAlleleLikelihoodWriter", "AssemblyBasedCallerUtils.java", 302,
+    );
+    let _scope = CallerScope::enter(&[caller]);
+    env.with_local_frame(32, |env| {
+        let value = crate::reference_types::text(env, name.as_obj(), "toString")?;
+        let path = crate::io_utils::getPath(env, &value)?;
+        let interval = crate::simple_interval::SimpleInterval::parseJava(
+            env, args.alleleLikelihoodMatrixInterval.as_ref().map(GlobalRef::as_obj),
+        )?;
+        crate::allele_likelihood_writer::AlleleLikelihoodWriter::new(env, &path, Some(interval))
+            .map(Some)
+    }).map_err(|error| error.at_runtime(&[caller]))
+}
 
 #[cfg(feature = "jdk-math")]
 pub fn getGlobalMismatchingRateFromArgs(
@@ -1931,6 +2141,23 @@ pub fn createLikelihoodCalculationEngine<'vm>(
         crate::dragstr_param_utils::parse(env, likelihoodArgs.dragstrParams.as_deref())?
     };
     let native = likelihoodArgs.pairHMMNativeArgs;
+    // The PairHMM constructor checks hmmType after evaluating all arguments,
+    // before validating the gap penalty or selecting a native implementation.
+    if likelihoodArgs.pairHMMIsNull {
+        use crate::java_stack_trace::Site;
+        return Err(Failure(3, "java.lang.IllegalArgumentException: hmmType is null".into())
+            .at_runtime(&[
+                Site::new("org.broadinstitute.hellbender.utils.Utils", "nonNull", "Utils.java", 643),
+                Site::new(
+                    "org.broadinstitute.hellbender.tools.walkers.haplotypecaller.PairHMMLikelihoodCalculationEngine",
+                    "<init>", "PairHMMLikelihoodCalculationEngine.java", 133,
+                ),
+                Site::new(
+                    "org.broadinstitute.hellbender.tools.walkers.haplotypecaller.AssemblyBasedCallerUtils",
+                    "createLikelihoodCalculationEngine", "AssemblyBasedCallerUtils.java", 269,
+                ),
+            ]));
+    }
     let args = PairHMMArguments {
         pairHMM: likelihoodArgs.pairHMM,
         maxNumberOfThreads: native.pairHmmNativeThreads,
@@ -1950,4 +2177,47 @@ pub fn createLikelihoodCalculationEngine<'vm>(
     OrdinaryPairHMM::fromArguments(
         env, vm, &args, handleSoftClips, params, likelihoodArgs.pairHmmResultsFile.as_deref(),
     )
+}
+
+#[cfg(feature = "jdk-math")]
+pub fn createLikelihoodCalculationEngineWithFlow<'vm>(
+    env: &mut JNIEnv,
+    vm: &'vm jni::JavaVM,
+    args: &LikelihoodEngineArgumentCollection,
+    fbargs: &crate::flow_based_alignment_argument_collection::FlowBasedAlignmentArgumentCollection,
+    handleSoftClips: bool,
+    implementation: crate::read_likelihood_calculation_engine::Implementation,
+) -> HtsResult<crate::read_likelihood_calculation_engine::ReadLikelihoodCalculationEngine<'vm>> {
+    use crate::read_likelihood_calculation_engine::{
+        Implementation, ReadLikelihoodCalculationEngine as Engine,
+    };
+    let site = |n| crate::java_stack_trace::Site::new(
+        "org.broadinstitute.hellbender.tools.walkers.haplotypecaller.AssemblyBasedCallerUtils",
+        "createLikelihoodCalculationEngine", "AssemblyBasedCallerUtils.java", n,
+    );
+    match implementation {
+        Implementation::PairHMM => {
+            createLikelihoodCalculationEngine(env, vm, args, handleSoftClips)
+                .map(|v| Engine::PairHMM(Box::new(v)))
+        }
+        Implementation::FlowBased => {
+            let rate = getGlobalMismatchingRateFromArgs(env, args)?;
+            crate::flow_based_alignment_likelihood_engine::FlowBasedAlignmentLikelihoodEngine::new(
+                env,
+                fbargs,
+                rate,
+                args.expectedErrorRatePerBase,
+                args.enableDynamicReadDisqualification,
+                args.readDisqualificationThresholdConstant,
+            )
+            .map(|v| Engine::FlowBased(Box::new(v)))
+            .map_err(|e| e.at_callers(&[site(273)]))
+        }
+        Implementation::FlowBasedHMM => {
+            let rate = getGlobalMismatchingRateFromArgs(env, args)?;
+            crate::flow_based_hmm_engine::FlowBasedHMMEngine::new(env, vm, fbargs, args, rate)
+                .map(|v| Engine::FlowBasedHMM(Box::new(v)))
+                .map_err(|e| e.at_callers(&[site(276)]))
+        }
+    }
 }

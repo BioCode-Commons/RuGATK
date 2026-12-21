@@ -153,10 +153,20 @@ impl GVCFBlock {
                 "The collection is empty: cannot take the median of a collection with no values.",
             ));
         }
-        let mut values = vec![0.0; self.DPs.len()];
-        crate::math_utils::median_values(&self.DPs, &mut values);
-        let data = env.new_double_array(values.len() as i32)?;
-        env.set_double_array_region(&data, 0, &values)?;
+        // Only the conversion buffer is temporary. Preserve the Java double[]
+        // and Commons Math Median evaluation even for one-element blocks.
+        let len = self.DPs.len();
+        let mut inline = [0.0; 16];
+        let mut overflow;
+        let values = if len <= inline.len() {
+            &mut inline[..len]
+        } else {
+            overflow = vec![0.0; len];
+            overflow.as_mut_slice()
+        };
+        crate::math_utils::median_values(&self.DPs, values);
+        let data = env.new_double_array(len as i32)?;
+        env.set_double_array_region(&data, 0, values)?;
         let median = env.new_object(
             "org/apache/commons/math3/stat/descriptive/rank/Median",
             "()V",

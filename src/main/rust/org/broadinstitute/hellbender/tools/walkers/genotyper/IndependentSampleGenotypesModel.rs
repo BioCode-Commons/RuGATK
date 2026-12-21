@@ -14,7 +14,7 @@ use crate::{
 use jni::{objects::GlobalRef, JNIEnv};
 
 pub struct IndependentSampleGenotypesModel<'m, 'vm> {
-    math: &'m Log10Math<'vm>,
+    pub(crate) math: &'m Log10Math<'vm>,
 }
 impl<'m, 'vm> IndependentSampleGenotypesModel<'m, 'vm> {
     pub fn new(math: &'m Log10Math<'vm>) -> Self {

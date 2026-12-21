@@ -8,6 +8,15 @@ use jni::{
     objects::{GlobalRef, JByteArray, JMethodID, JObject},
     JNIEnv,
 };
+/// SAMRecordToGATKReadAdapter.getBase reads one byte from the HTSJDK array.
+pub(crate) fn getBase(env: &mut JNIEnv, record: &JObject, index: i32) -> HtsResult<u8> {
+    let array = invoke!(env, record, "getReadBases", "()[B", &[])?.l()?;
+    let bases = env.auto_local(JByteArray::from(array));
+    let mut base = [0i8; 1];
+    env.get_byte_array_region(&*bases, index, &mut base)?;
+    Ok(base[0] as u8)
+}
+
 const SAM: &str = "htsjdk/samtools/SAMRecord";
 const CIGAR: &str = "htsjdk/samtools/Cigar";
 // Use JNI's typed entry points for the fixed public signatures in the record loop.
@@ -420,18 +429,40 @@ impl<'a, 'j> ReadData<'a, 'j> {
         }?.l()?.into())
     }
 
+    fn validateBaseQualities(&mut self, bytes: &[u8]) -> HtsResult<()> {
+        use crate::java_stack_trace::{AtJavaSite, Site};
+        if let Some(negative) = bytes.iter().map(|&b| b as i8).find(|&b| b < 0) {
+            self.env.throw_new(
+                "java/lang/IllegalArgumentException",
+                format!("Base quality score {negative} is invalid"),
+            )?;
+            return Err(jni::errors::Error::JavaException).at_pending(
+                self.env,
+                Site::new(
+                    "org.broadinstitute.hellbender.utils.read.SAMRecordToGATKReadAdapter",
+                    "setBaseQualities",
+                    "SAMRecordToGATKReadAdapter.java",
+                    317,
+                ),
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn setBaseQualities(&mut self, qualities: &JByteArray) -> HtsResult<()> {
         if !qualities.is_null() {
             let bytes = self.env.convert_byte_array(qualities)?;
-            if let Some(negative) = bytes.into_iter().map(|b| b as i8).find(|&b| b < 0) {
-                self.env.throw_new(
-                    "java/lang/IllegalArgumentException",
-                    format!("Base quality score {negative} is invalid"),
-                )?;
-                return Err(jni::errors::Error::JavaException.into());
-            }
+            self.validateBaseQualities(&bytes)?;
         }
         self.set_validated_base_qualities(qualities)
+    }
+
+    /// Validate the original bytes before transferring them to the JVM.
+    #[cfg(feature = "jdk-math")]
+    pub(crate) fn setBaseQualitiesFromBytes(&mut self, bytes: &[u8]) -> HtsResult<()> {
+        self.validateBaseQualities(bytes)?;
+        let array = self.env.byte_array_from_slice(bytes)?;
+        self.set_validated_base_qualities(&array)
     }
 
     /// Store an array whose signed Java byte values have already been checked.
@@ -1019,7 +1050,6 @@ pub(crate) struct Attributes<'a, 'j, 'r> {
 }
 
 impl<'a, 'j, 'r> Attributes<'a, 'j, 'r> {
-    #[cfg(feature = "jdk-math")]
     pub(crate) fn new(env: &'a mut JNIEnv<'j>, obj: &'a JObject<'r>) -> Self {
         Self { env, obj, methods: None }
     }
@@ -1049,6 +1079,28 @@ impl<'a, 'j, 'r> Attributes<'a, 'j, 'r> {
             .l()?
             .is_null())
     }
+    /// Attribute-only read views must not fetch flags or copy the SAM record.
+    pub(crate) fn getAttributeAsString(&mut self, name: &str) -> HtsResult<JObject<'j>> {
+        let value = self.checkedAttributeValue(name, "getAttributeAsString", 654, 655)?;
+        if value.is_null() {
+            return Ok(value);
+        }
+        if self.env.is_instance_of(&value, "[B")? {
+            let bytes: &JByteArray = (&value).into();
+            if self.env.get_array_length(bytes)? == 0 {
+                return Ok(self.env.new_string("")?.into());
+            }
+            let charset = self.env.get_static_field(
+                "java/nio/charset/StandardCharsets", "UTF_8", "Ljava/nio/charset/Charset;",
+            )?.l()?;
+            return Ok(self.env.new_object(
+                "java/lang/String", "([BLjava/nio/charset/Charset;)V",
+                &[(&value).into(), (&charset).into()],
+            )?);
+        }
+        Ok(invoke!(self.env, &value, "toString", "()Ljava/lang/String;", &[])?.l()?)
+    }
+
     fn checkedAttributeValue(
         &mut self,
         name: &str,

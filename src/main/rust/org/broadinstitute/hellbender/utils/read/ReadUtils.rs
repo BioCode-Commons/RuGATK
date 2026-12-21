@@ -487,6 +487,25 @@ pub fn getReadIndexForReferenceCoordinateInCigar(
     None
 }
 
+pub const READ_INDEX_NOT_FOUND: i32 = -1;
+
+/// Deletions and skipped spans have a CIGAR offset but no read base.
+pub fn getReadBaseAtReferenceCoordinate(
+    start: i32,
+    end: i32,
+    cigar: &[CigarElement],
+    refCoord: i32,
+    getBase: impl FnOnce(i32) -> HtsResult<u8>,
+) -> HtsResult<Option<u8>> {
+    if refCoord < start || end < refCoord {
+        return Ok(None);
+    }
+    match getReadIndexForReferenceCoordinateInCigar(getSoftStart(start, cigar), cigar, refCoord) {
+        Some((i, op)) if i != READ_INDEX_NOT_FOUND && op.consumes_read_bases => getBase(i).map(Some),
+        _ => Ok(None),
+    }
+}
+
 pub fn getReadBaseQualityAtReferenceCoordinate(
     start: i32, end: i32, cigar: &[CigarElement], qualities: &[i8], refCoord: i32,
 ) -> HtsResult<Option<i8>> {
@@ -672,4 +691,27 @@ pub(crate) fn setDeletionBaseQualities(
     values: &[u8],
 ) -> HtsResult<()> {
     set_indel_qualities(read, BQSR_BASE_DELETION_QUALITIES, values)
+}
+
+/// Resolve RG against the supplied header, not the header attached to the SAMRecord.
+pub fn getPlatform<'j>(
+    env: &mut JNIEnv<'j>,
+    read: &JObject,
+    header: &JObject,
+) -> HtsResult<JObject<'j>> {
+    env.with_local_frame_returning_local(8, |env| {
+        let tag = i16::from_le_bytes(*b"RG");
+        let rg = env.call_method(read, "getAttribute", "(S)Ljava/lang/Object;", &[tag.into()])?.l()?;
+        if rg.is_null() {
+            return Ok(JObject::null());
+        }
+        let string = env.find_class("java/lang/String")?;
+        let id = env.call_method(&string, "cast", "(Ljava/lang/Object;)Ljava/lang/Object;", &[(&rg).into()])?.l()?;
+        let group = env.call_method(header, "getReadGroup",
+            "(Ljava/lang/String;)Lhtsjdk/samtools/SAMReadGroupRecord;", &[(&id).into()])?.l()?;
+        if group.is_null() {
+            return Ok(JObject::null());
+        }
+        Ok(env.call_method(&group, "getPlatform", "()Ljava/lang/String;", &[])?.l()?)
+    })
 }

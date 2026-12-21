@@ -26,10 +26,26 @@ impl std::ops::Deref for HomRefBlock {
         &self.block
     }
 }
-fn values(env: &JNIEnv, array: &JIntArray) -> HtsResult<Vec<i32>> {
-    let mut out = vec![0; env.get_array_length(array)? as usize];
-    env.get_int_array_region(array, 0, &mut out)?;
-    Ok(out)
+// Diploid reference blocks normally have three genotype likelihoods. This
+// buffer is per operation: the arrays exposed by getMinPLs and getMinPPs
+// remain the source of truth, including after calls into the genotype.
+#[derive(Default)]
+struct Values {
+    inline: [i32; 3],
+    overflow: Vec<i32>,
+}
+impl Values {
+    fn read(&mut self, env: &JNIEnv, array: &JIntArray, len: i32) -> HtsResult<&mut [i32]> {
+        let len = len as usize;
+        let out = if len <= self.inline.len() {
+            &mut self.inline[..len]
+        } else {
+            self.overflow.resize(len, 0);
+            self.overflow.as_mut_slice()
+        };
+        env.get_int_array_region(array, 0, out)?;
+        Ok(out)
+    }
 }
 fn update(
     env: &mut JNIEnv,
@@ -50,11 +66,13 @@ fn update(
         if n != m {
             return Err(Failure(3,format!("org.broadinstitute.hellbender.exceptions.GATKException: trying to merge different {which} array sizes: {n} != {m}")));
         }
-        let mut mins = values(env, &old)?;
-        for (a, b) in mins.iter_mut().zip(values(env, &array)?) {
+        let mut previous = Values::default();
+        let mut incoming = Values::default();
+        let mins = previous.read(env, &old, m)?;
+        for (a, &b) in mins.iter_mut().zip(incoming.read(env, &array, n)?.iter()) {
             *a = (*a).min(b);
         }
-        env.set_int_array_region(&old, 0, &mins)?;
+        env.set_int_array_region(&old, 0, mins)?;
     } else {
         *slot = Some(env.new_global_ref(array)?);
     }
@@ -112,7 +130,8 @@ impl HomRefBlock {
         }
         if let Some(array) = self.minPPs.as_ref().or(self.minPLs.as_ref()) {
             let array = JIntArray::from(env.new_local_ref(array)?);
-            self.minGQ = calculateGQFromPLs(&values(env, &array)?)?;
+            let len = env.get_array_length(&array)?;
+            self.minGQ = calculateGQFromPLs(Values::default().read(env, &array, len)?)?;
         } else if !initial || invoke!(env, g, "hasGQ", "()Z", &[])?.z()? {
             let gq = invoke!(env, g, "getGQ", "()I", &[])?.i()?;
             self.minGQ = if self.minGQ == -1 {

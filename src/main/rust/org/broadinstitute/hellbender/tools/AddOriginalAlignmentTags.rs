@@ -96,15 +96,22 @@ impl AlignmentText {
         // SAFETY: value is a live, non-null String. Reserve exactly its
         // length in UTF-16 code units before copying the entire region.
         unsafe {
-            let len = (**jni).GetStringLength.ok_or(Error::NullPtr("GetStringLength"))?(
-                jni, value.as_raw(),
-            );
+            let len =
+                (**jni)
+                    .GetStringLength
+                    .ok_or(Error::NullPtr("GetStringLength"))?(jni, value.as_raw());
             if len == 0 {
                 return Ok(());
             }
             self.0.resize(start + len as usize, 0);
-            (**jni).GetStringRegion.ok_or(Error::NullPtr("GetStringRegion"))?(
-                jni, value.as_raw(), 0, len, self.0[start..].as_mut_ptr(),
+            (**jni)
+                .GetStringRegion
+                .ok_or(Error::NullPtr("GetStringRegion"))?(
+                jni,
+                value.as_raw(),
+                0,
+                len,
+                self.0[start..].as_mut_ptr(),
             );
         }
         if env.exception_check()? {
@@ -165,21 +172,26 @@ fn addOATag(read: &mut ReadData) -> Result<()> {
         .at_pending(read.env, site("addOATag", 73))
 }
 
-pub(crate) fn getOAContig(read: &mut ReadData) -> Result<String> {
-    let Some(value) = read.getAttributeAsString(OA_TAG_NAME)? else {
-        read.env.throw_new("java/lang/NullPointerException",r#"Cannot invoke "String.split(String)" because the return value of "org.broadinstitute.hellbender.utils.read.GATKRead.getAttributeAsString(String)" is null"#)?;
-        return Err(site("getOAContig", 77).propagates(read.env, jni::errors::Error::JavaException));
-    };
-    // String.split with a zero limit drops trailing empty fields while the empty input returns [""].
-    if !value.is_empty() && value.chars().all(|v| v == OA_SEPARATOR) {
-        read.env.throw_new(
-            "java/lang/ArrayIndexOutOfBoundsException",
-            "Index 0 out of bounds for length 0",
-        )?;
-        return Err(site("getOAContig", 77).propagates(read.env, jni::errors::Error::JavaException));
+/// Keep the attribute as a JDK String through split and comparison, including
+/// any unpaired UTF-16 surrogates.
+pub(crate) fn getOAContig<'j>(env: &mut JNIEnv<'j>, record: &JObject) -> Result<JObject<'j>> {
+    let value =
+        crate::sam_record_read::Attributes::new(env, record).getAttributeAsString(OA_TAG_NAME)?;
+    let frame = site("getOAContig", 77);
+    if value.is_null() {
+        env.throw_new("java/lang/NullPointerException",r#"Cannot invoke "String.split(String)" because the return value of "org.broadinstitute.hellbender.utils.read.GATKRead.getAttributeAsString(String)" is null"#)?;
+        return Err(frame.propagates(env, jni::errors::Error::JavaException));
     }
-    Ok(value
-        .split_once(OA_SEPARATOR)
-        .map_or(value.as_str(), |(contig, _)| contig)
-        .to_owned())
+    let separator = env.new_string(",")?;
+    let parts = env
+        .call_method(
+            &value,
+            "split",
+            "(Ljava/lang/String;)[Ljava/lang/String;",
+            &[(&separator).into()],
+        )
+        .at_pending(env, frame)?
+        .l()?;
+    env.get_object_array_element(jni::objects::JObjectArray::from(parts), 0)
+        .at_pending(env, frame)
 }

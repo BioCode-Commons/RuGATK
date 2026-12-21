@@ -437,6 +437,34 @@ impl ReadThreadingGraph {
         ) -> Result<Alignment, &'static str>,
         parameters: Parameters,
     ) -> HtsResult<()> {
+        self.recoverDanglingTailsWithAligner(
+            env,
+            pruneFactor,
+            minDanglingBranchLength,
+            recoverAll,
+            minMatchingBases,
+            |_, r, a, p, s| aligner(r, a, p, s).map_err(invalid),
+            parameters,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn recoverDanglingTailsWithAligner(
+        &mut self,
+        env: &mut JNIEnv,
+        pruneFactor: i32,
+        minDanglingBranchLength: i32,
+        recoverAll: bool,
+        minMatchingBases: i32,
+        mut aligner: impl FnMut(
+            &mut JNIEnv,
+            &[u8],
+            &[u8],
+            Parameters,
+            OverhangStrategy,
+        ) -> HtsResult<Alignment>,
+        parameters: Parameters,
+    ) -> HtsResult<()> {
         self.validateRecovery("recoverDanglingTails", pruneFactor, minDanglingBranchLength)?;
         for v in 0..self.vertexSet().len() {
             if !self.isSink(v) || self.isRefSink(v) {
@@ -451,6 +479,7 @@ impl ReadThreadingGraph {
             }
             let blocked = self.getHeaviestEdge(self.incomingEdgesOf(alt[1]))?;
             let chain = self.generateCigarAgainstReferencePath(
+                env,
                 alt,
                 false,
                 Some(blocked),
@@ -480,6 +509,34 @@ impl ReadThreadingGraph {
         ) -> Result<Alignment, &'static str>,
         parameters: Parameters,
     ) -> HtsResult<()> {
+        self.recoverDanglingHeadsWithAligner(
+            env,
+            pruneFactor,
+            minDanglingBranchLength,
+            recoverAll,
+            minMatchingBases,
+            |_, r, a, p, s| aligner(r, a, p, s).map_err(invalid),
+            parameters,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn recoverDanglingHeadsWithAligner(
+        &mut self,
+        env: &mut JNIEnv,
+        pruneFactor: i32,
+        minDanglingBranchLength: i32,
+        recoverAll: bool,
+        minMatchingBases: i32,
+        mut aligner: impl FnMut(
+            &mut JNIEnv,
+            &[u8],
+            &[u8],
+            Parameters,
+            OverhangStrategy,
+        ) -> HtsResult<Alignment>,
+        parameters: Parameters,
+    ) -> HtsResult<()> {
         self.validateRecovery("recoverDanglingHeads", pruneFactor, minDanglingBranchLength)?;
         // New sources introduced by extension are not candidates in this pass.
         let heads: Vec<_> = self
@@ -501,7 +558,7 @@ impl ReadThreadingGraph {
                 continue;
             }
             let chain =
-                self.generateCigarAgainstReferencePath(alt, true, None, &mut aligner, parameters)?;
+                self.generateCigarAgainstReferencePath(env, alt, true, None, &mut aligner, parameters)?;
             if cigarIsOkayToMerge(&chain.cigar, true, false) {
                 self.mergeDanglingHead(env, chain, minMatchingBases)?;
             }
@@ -636,27 +693,29 @@ impl ReadThreadingGraph {
     }
     fn generateCigarAgainstReferencePath(
         &self,
+        env: &mut JNIEnv,
         alt: Vec<usize>,
         upwards: bool,
         blocked: Option<usize>,
         aligner: &mut impl FnMut(
+            &mut JNIEnv,
             &[u8],
             &[u8],
             Parameters,
             OverhangStrategy,
-        ) -> Result<Alignment, &'static str>,
+        ) -> HtsResult<Alignment>,
         parameters: Parameters,
     ) -> HtsResult<DanglingChainMergeHelper> {
         let reference = self.getReferencePath(alt[0], upwards, blocked);
         let refBases = self.getBasesForPath(&reference, upwards)?;
         let altBases = self.getBasesForPath(&alt, upwards)?;
         let mut cigar = aligner(
+            env,
             &refBases,
             &altBases,
             parameters,
             OverhangStrategy::LeadingIndel,
-        )
-        .map_err(invalid)?
+        )?
         .cigar;
         if cigar
             .last()

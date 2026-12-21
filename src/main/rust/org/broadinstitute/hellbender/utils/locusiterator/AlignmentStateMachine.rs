@@ -26,6 +26,9 @@ impl AlignmentStateMachine {
             offsetIntoCurrentCigarElement: -1,
         }
     }
+    pub(crate) fn sharedRead(&self) -> &std::rc::Rc<LocusRead> {
+        &self.read
+    }
     pub fn getRead(&self) -> &LocusRead {
         &self.read
     }

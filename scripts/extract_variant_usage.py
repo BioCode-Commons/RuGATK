@@ -25,6 +25,12 @@ def write_usage(release, archive, tools=("CountFalsePositives", "CountVariants",
                 raise ValueError(f"Unexpected usage output for {tool}")
             write_entry(archive, f"rugatk/usage/{tool}.help", help_text.stderr)
             write_entry(archive, f"rugatk/usage/{tool}.usage", usage)
+            if tool in ("AddFlowSNVQuality", "FlowPairHMMAlignReadsToHaplotypes"):
+                hidden = subprocess.run(command + ["--showHidden", "true", "--help"],
+                                        cwd=directory, env=env, capture_output=True, check=True)
+                if hidden.stdout != help_text.stdout:
+                    raise ValueError(f"Unexpected hidden help output for {tool}")
+                write_entry(archive, f"rugatk/usage/{tool}.hidden", hidden.stderr)
 
 
 if __name__ == "__main__":
@@ -34,6 +40,10 @@ if __name__ == "__main__":
     parser.add_argument("--additional-tools", action="store_true")
     parser.add_argument("--genomicsdb-import", action="store_true")
     parser.add_argument("--reblock-gvcf", action="store_true")
+    parser.add_argument("--learn-read-orientation-model", action="store_true")
+    parser.add_argument("--haplotype-caller", action="store_true")
+    parser.add_argument("--add-flow-snv-quality", action="store_true")
+    parser.add_argument("--flow-pair-hmm-align", action="store_true")
     parser.add_argument("--genotype-gvcfs", action="store_true")
     parser.add_argument("--get-pileup-summaries", action="store_true")
     parser.add_argument("--calculate-contamination", action="store_true")
@@ -52,6 +62,18 @@ if __name__ == "__main__":
     elif args.reblock_gvcf:
         build_locked_archive(release, args.destination, "reblock-gvcf-usage.sha256",
                              lambda original, archive: write_usage(release, archive, ("ReblockGVCF",)))
+    elif args.learn_read_orientation_model:
+        build_locked_archive(release, args.destination, "learn-read-orientation-model-usage.sha256",
+                             lambda original, archive: write_usage(release, archive, ("LearnReadOrientationModel",)))
+    elif args.add_flow_snv_quality:
+        build_locked_archive(release, args.destination, "add-flow-snv-quality-usage.sha256",
+                             lambda original, archive: write_usage(release, archive, ("AddFlowSNVQuality",)))
+    elif args.flow_pair_hmm_align:
+        build_locked_archive(release, args.destination, "flow-pair-hmm-align-usage.sha256",
+                             lambda original, archive: write_usage(release, archive, ("FlowPairHMMAlignReadsToHaplotypes",)))
+    elif args.haplotype_caller:
+        build_locked_archive(release, args.destination, "haplotype-caller-usage.sha256",
+                             lambda original, archive: write_usage(release, archive, ("HaplotypeCaller",)))
     elif args.genotype_gvcfs:
         build_locked_archive(release, args.destination, "genotype-gvcfs-usage.sha256",
                              lambda original, archive: write_usage(release, archive, ("GenotypeGVCFs",)))

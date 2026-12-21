@@ -6,4 +6,8 @@ pub enum ReferenceConfidenceMode {
     NONE,
     BP_RESOLUTION,
     GVCF,
+    /// Explicit Java null. This is not a named command-line value. It compares
+    /// unequal to both NONE (enable reference output) and GVCF (block output).
+    #[doc(hidden)]
+    Null,
 }

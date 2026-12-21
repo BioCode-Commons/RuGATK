@@ -47,6 +47,13 @@ impl ReadStateManager {
         self.partitioner.submitRead(env, read)
     }
     pub fn collectPendingReads(&mut self, env: &mut JNIEnv) -> HtsResult<()> {
+        self.collectPendingReadsWith(env, &mut |_| {})
+    }
+    pub(crate) fn collectPendingReadsWith(
+        &mut self,
+        env: &mut JNIEnv,
+        retain: &mut impl FnMut(&std::rc::Rc<LocusRead>),
+    ) -> HtsResult<()> {
         if self.pending.take().is_none() {
             return Ok(());
         }
@@ -59,6 +66,9 @@ impl ReadStateManager {
             let mut new_states = Vec::with_capacity(reads.len());
             for read in reads {
                 let mut state = AlignmentStateMachine::new(read);
+                // A read without a reference-consuming CIGAR still belongs to
+                // the original read list, even though it makes no pileup.
+                retain(state.sharedRead());
                 if state.stepForwardOnGenome()?.is_some() {
                     new_states.push(state);
                 }

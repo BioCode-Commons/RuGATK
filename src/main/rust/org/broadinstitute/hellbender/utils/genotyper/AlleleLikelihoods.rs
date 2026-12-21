@@ -579,42 +579,70 @@ fn marginalLikelihoodsDirect(
                 result.push(vec![f64::NEG_INFINITY; count]);
                 continue;
             };
-            let mut row = old.values[first].clone();
-            if !others.is_empty() && count != 0 {
-                if max.is_none() {
-                    let math = env.find_class("java/lang/Math")?;
-                    let id = env.get_static_method_id(&math, "max", "(DD)D")?;
-                    max = Some((math, id));
-                }
-                if let Some((math, id)) = &max {
-                    for (r, best) in row.iter_mut().enumerate() {
-                        for &a in others {
-                            // DoubleStream.max folds with Math.max. Preserve NaN and signed zero.
-                            let args = [
-                                jni::sys::jvalue { d: *best },
-                                jni::sys::jvalue {
-                                    d: old.values[a][r],
-                                },
-                            ];
-                            // SAFETY: Math remains live in this frame. The method was looked up on
-                            // that class with descriptor (DD)D, matching both arguments and result.
-                            *best = unsafe {
-                                env.call_static_method_unchecked(
-                                    math,
-                                    *id,
-                                    ReturnType::Primitive(Primitive::Double),
-                                    &args,
-                                )
-                            }?
-                            .d()?;
-                        }
+            if others.is_empty() || count == 0 {
+                result.push(old.values[first].clone());
+                continue;
+            }
+            if max.is_none() {
+                let math = env.find_class("java/lang/Math")?;
+                let id = env.get_static_method_id(&math, "max", "(DD)D")?;
+                max = Some((math, id));
+            }
+            let mut row = Vec::with_capacity(count);
+            if let Some((math, id)) = &max {
+                for (r, &initial) in old.values[first].iter().enumerate() {
+                    let mut best = initial;
+                    for &a in others {
+                        // DoubleStream.max folds with Math.max. Preserve NaN and signed zero.
+                        let args = [
+                            jni::sys::jvalue { d: best },
+                            jni::sys::jvalue { d: old.values[a][r] },
+                        ];
+                        // SAFETY: Math remains live in this frame. The method was looked up on
+                        // that class with descriptor (DD)D, matching both arguments and result.
+                        best = unsafe {
+                            env.call_static_method_unchecked(
+                                math,
+                                *id,
+                                ReturnType::Primitive(Primitive::Double),
+                                &args,
+                            )
+                        }?
+                        .d()?;
                     }
+                    row.push(best);
                 }
             }
             result.push(row);
         }
         Ok(result)
     })
+}
+
+/// HC changes the haplotypes in place before marginalizing identical sequences.
+/// Rows follow the old order and the filtered evidence remains attached.
+#[cfg(feature = "jdk-math")]
+pub(crate) fn marginalizeHaplotypes(
+    env: &mut JNIEnv,
+    source: &mut [SampleEvidenceLikelihoods],
+    haplotypes: &[SharedHaplotype],
+    bySequence: Vec<(usize, Vec<usize>)>,
+) -> HtsResult<Vec<SharedHaplotype>> {
+    let (alleles, groups): (Vec<_>, Vec<_>) = bySequence
+        .into_iter()
+        .map(|(key, members)| (haplotypes[key].clone(), members))
+        .unzip();
+    let reference = alleles.iter().position(|a| a.borrow().isReference());
+    // Members occur in ascending index order as in BitSet.stream().
+    let unchanged = groups.len() == haplotypes.len()
+        && groups.iter().enumerate().all(|(i, g)| g.as_slice() == [i]);
+    for sample in source {
+        if !unchanged {
+            sample.values = marginalLikelihoodsDirect(env, sample, haplotypes.len(), &groups)?;
+        }
+        sample.reference = reference;
+    }
+    Ok(alleles)
 }
 
 /// HC's haplotype-to-allele projection. Sample positions and the filtered
@@ -627,16 +655,29 @@ pub fn marginalize<'a>(
     isNaturalLog: bool,
 ) -> HtsResult<MarginalizedLikelihoods<'a>> {
     let groups = newToOldAlleleIndexMap(env, oldAlleles, mapper)?;
+    let alleles = mapper.iter().map(|(a, _)| a.clone()).collect();
+    marginalizeByIndex(env, oldAlleles.len(), source, alleles, &groups, isNaturalLog)
+}
+
+/// Each group has the same ascending, unique indices as Java's BitSet.stream().
+pub(crate) fn marginalizeByIndex<'a>(
+    env: &mut JNIEnv,
+    oldAlleleCount: usize,
+    source: &'a [SampleEvidenceLikelihoods],
+    alleles: Vec<GlobalRef>,
+    groups: &[Vec<usize>],
+    isNaturalLog: bool,
+) -> HtsResult<MarginalizedLikelihoods<'a>> {
     let mut samples = Vec::with_capacity(source.len());
     for s in source {
         samples.push(MarginalizedSample {
-            values: marginalLikelihoodsDirect(env, s, oldAlleles.len(), &groups)?,
+            values: marginalLikelihoodsDirect(env, s, oldAlleleCount, groups)?,
             evidence: s.evidence.clone(),
             filtered: &s.filtered,
         });
     }
     Ok(MarginalizedLikelihoods {
-        alleles: mapper.iter().map(|(a, _)| a.clone()).collect(),
+        alleles,
         samples,
         isNaturalLog,
     })
@@ -1415,4 +1456,46 @@ impl GenotypingLikelihoods<'_> {
         }
         Ok(())
     }
+}
+
+/// The subset carries the original indices and JDK hashes of the retained
+/// haplotypes. Rebuild the upstream singleton map's iteration order once.
+/// The caller relinquishes the old likelihoods, so each row can be moved.
+#[cfg(feature = "jdk-math")]
+pub(crate) fn removeAllelesToSubset(
+    env: &mut JNIEnv,
+    oldAlleles: &[SharedHaplotype],
+    source: Vec<SampleEvidenceLikelihoods>,
+    subset: &[(usize, i32)],
+) -> HtsResult<(Vec<SharedHaplotype>, Vec<SampleEvidenceLikelihoods>)> {
+    if subset.iter().any(|&(i, _)| i >= oldAlleles.len()) {
+        return Err(Failure(
+            3,
+            "java.lang.IllegalArgumentException: subsetOfAlleles must be a subset of the present alleles".into(),
+        ));
+    }
+    let order = crate::occurrence_matrix::rowOrder(env, subset)?;
+    let alleles = order
+        .iter()
+        .map(|&i| oldAlleles[i].clone())
+        .collect::<Vec<_>>();
+    let reference = alleles.iter().position(|h| h.borrow().isReference());
+    let mut result = Vec::with_capacity(source.len());
+    for mut sample in source {
+        if sample.values.len() != oldAlleles.len() {
+            return Err(Failure(
+                3,
+                "java.lang.IllegalArgumentException: allele count differs from likelihood matrix"
+                    .into(),
+            ));
+        }
+        let values = order.iter().map(|&i| std::mem::take(&mut sample.values[i])).collect();
+        result.push(SampleEvidenceLikelihoods::fromEvidence(
+            values,
+            sample.evidence,
+            sample.filtered,
+            reference,
+        )?);
+    }
+    Ok((alleles, result))
 }

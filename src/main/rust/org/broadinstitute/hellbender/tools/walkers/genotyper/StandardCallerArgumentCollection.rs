@@ -11,6 +11,7 @@ use jni::{
 
 pub const DEFAULT_CONTAMINATION_FRACTION: f64 = 0.0;
 
+#[derive(Clone)]
 pub struct StandardCallerArgumentCollection<'a> {
     pub genotypeArgs: GenotypeCalculationArgumentCollection<'a>,
     pub CONTAMINATION_FRACTION: f64,

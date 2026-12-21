@@ -85,6 +85,38 @@ impl CalledHaplotypeSet {
         self.entries.push(haplotype.clone());
         Ok(true)
     }
+    /// HaplotypeCallerEngine.callRegion copies the set before adding an
+    /// optional reference. The new HashSet can have a different capacity and
+    /// iteration order. Keep the original set unchanged for reference calls.
+    #[cfg(feature = "jdk-math")]
+    pub(crate) fn orderedForBamOut(
+        &self,
+        env: &mut JNIEnv,
+        reference: Option<&SharedHaplotype>,
+    ) -> HtsResult<Vec<SharedHaplotype>> {
+        use crate::occurrence_matrix::{indices, key};
+        env.with_local_frame(12, |env| {
+            let copy = env.new_object(
+                "java/util/HashSet",
+                "(Ljava/util/Collection;)V",
+                &[self.keys.as_obj().into()],
+            )?;
+            if let Some(h) = reference {
+                let hap = h.borrow();
+                let hash = hap.hashCode(env)?;
+                let i = self.byHash.get(&hash).into_iter().flatten().copied()
+                    .find(|&i| hap.equals(&self.entries[i].borrow()))
+                    .unwrap_or(self.len());
+                let token = key(env, i, hash)?;
+                invoke!(env, &copy, "add", "(Ljava/lang/Object;)Z", &[(&token).into()])?;
+            }
+            indices(env, &copy)?.into_iter().map(|i| {
+                self.entries.get(i).or(reference).cloned()
+                    .ok_or_else(|| crate::reference_types::Failure(3, "Missing BAM haplotype".into()))
+            }).collect()
+        })
+    }
+
     pub fn ordered(&self, env: &mut JNIEnv) -> HtsResult<Vec<SharedHaplotype>> {
         let tokens = invoke!(
             env,

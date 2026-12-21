@@ -3,12 +3,14 @@
 #![allow(non_snake_case)]
 
 use crate::reference_types::{text, HtsResult};
-use jni::JNIEnv;
+use jni::{objects::GlobalRef, JNIEnv};
+use std::sync::OnceLock;
 
 #[derive(Clone, Copy)]
 pub struct FeatureInput<'a> {
     raw: &'a str,
     tag: Option<&'a str>,
+    codec: Option<&'a OnceLock<GlobalRef>>,
 }
 
 impl<'a> FeatureInput<'a> {
@@ -18,11 +20,29 @@ impl<'a> FeatureInput<'a> {
         Self {
             raw,
             tag: tag.map(|t| t.split_once(',').map_or(t, |(name, _)| name)),
+            codec: None,
         }
     }
 
     pub(crate) fn named(raw: &'a str, name: &'a str) -> Self {
-        Self { raw, tag: Some(name) }
+        Self { raw, tag: Some(name), codec: None }
+    }
+
+    /// The parser owns the cache for the duration of one invocation. The
+    /// feature manager and any additional reader instantiate separate codecs.
+    pub(crate) fn withCodecCache(mut self, cache: &'a OnceLock<GlobalRef>) -> Self {
+        self.codec = Some(cache);
+        self
+    }
+    pub(crate) fn getFeatureCodecClass(self) -> Option<&'a GlobalRef> {
+        self.codec.and_then(OnceLock::get)
+    }
+    pub(crate) fn setFeatureCodecClass(self, env: &mut JNIEnv, codec: &jni::objects::JObject) -> HtsResult<()> {
+        if let Some(cache) = self.codec {
+            let class = env.get_object_class(codec)?;
+            let _ = cache.set(env.new_global_ref(class)?);
+        }
+        Ok(())
     }
 
     /// FeatureInput(GATKPath, String) replaces any user-supplied tag.

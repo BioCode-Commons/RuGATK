@@ -160,20 +160,26 @@ fn gatkCandidate(
     Ok(None)
 }
 pub(crate) fn getCodecForFile<'j>(env: &mut JNIEnv<'j>, path: &JObject) -> HtsResult<Codec<'j>> {
-    selectCodec(env, path, false).map_err(|error| error.at_runtime(&[site("getCodecForFile", 454)]))
+    selectCodec(env, path, None).map_err(|error| error.at_runtime(&[site("getCodecForFile", 454)]))
 }
 
 // FeatureManager.getCodecForFile(Path, Class), selecting VariantContext data only.
 pub(crate) fn getVariantCodec<'j>(env: &mut JNIEnv<'j>, path: &JObject) -> HtsResult<JObject<'j>> {
-    match selectCodec(env, path, true)? {
+    match selectCodec(env, path, Some("htsjdk/variant/variantcontext/VariantContext"))? {
         Codec::Hts(codec) => Ok(codec),
         Codec::Gatk(_) => unreachable!("no GATK-owned release codec returns VariantContext"),
+    }
+}
+pub(crate) fn getNamedFeatureCodec<'j>(env: &mut JNIEnv<'j>, path: &JObject) -> HtsResult<JObject<'j>> {
+    match selectCodec(env, path, Some("htsjdk/tribble/NamedFeature"))? {
+        Codec::Hts(codec) => Ok(codec),
+        Codec::Gatk(_) => unreachable!("no GATK-owned release codec returns NamedFeature"),
     }
 }
 fn selectCodec<'j>(
     env: &mut JNIEnv<'j>,
     path: &JObject,
-    variants_only: bool,
+    target: Option<&str>,
 ) -> HtsResult<Codec<'j>> {
     let absolute = env
         .call_method(path, "toAbsolutePath", "()Ljava/nio/file/Path;", &[])?
@@ -184,8 +190,8 @@ fn selectCodec<'j>(
     let uri = text(env, &uri, "toString")?;
     let mut candidates = getCandidateCodecsForFile(env, &uri)?;
     let mut own = gatkCandidate(env, path, &uri)?;
-    if variants_only && (!candidates.is_empty() || own.is_some()) {
-        let expected = env.find_class("htsjdk/variant/variantcontext/VariantContext")?;
+    if let Some(class) = target.filter(|_| !candidates.is_empty() || own.is_some()) {
+        let expected = env.find_class(class)?;
         let mut matching = Vec::new();
         let mut observed = Vec::new();
         for (name, codec) in candidates {
@@ -225,7 +231,8 @@ fn selectCodec<'j>(
             observed.push(feature.into());
         }
         if candidates.is_empty() {
-            return Err(Failure(2,format!("File {uri} is of the wrong type. It should contain Features of type VariantContext, but instead contains Features of type(s): [{}]",observed.join(", "))));
+            let name = text(env, &expected, "getSimpleName")?;
+            return Err(Failure(2,format!("File {uri} is of the wrong type. It should contain Features of type {name}, but instead contains Features of type(s): [{}]",observed.join(", "))));
         }
     }
     let selected = if candidates.is_empty() {
@@ -323,6 +330,18 @@ impl FeatureManager {
         origin: crate::feature_data_source::ReaderOrigin,
     ) -> HtsResult<()> {
         let descriptor = crate::feature_input::FeatureInput::from_argument(path, tag);
+        self.addInput(env, descriptor, tag, options, origin)
+    }
+
+    pub(crate) fn addInput(
+        &mut self,
+        env: &mut JNIEnv,
+        descriptor: crate::feature_input::FeatureInput,
+        tag: Option<&str>,
+        options: crate::genomicsdb_options::GenomicsDBOptions,
+        origin: crate::feature_data_source::ReaderOrigin,
+    ) -> HtsResult<()> {
+        let path = descriptor.getFeaturePath();
         let reader = env.with_local_frame(64, |env| {
             crate::feature_data_source::IndexedFeatureSource::openFrom(
                 env, descriptor, options, origin,

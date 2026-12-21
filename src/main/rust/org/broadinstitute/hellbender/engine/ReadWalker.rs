@@ -113,13 +113,12 @@ mod filtering {
     #![allow(non_snake_case)]
     use super::{source, HtsResult, ReadData};
     use jni::{objects::JObject, JNIEnv};
-    struct Filter<'a> {
-        name: &'a str,
-        invert: bool,
-        failed: u64,
+    pub(crate) struct Filter<'a> {
+        pub(crate) name: &'a str,
+        pub(crate) invert: bool,
+        pub(crate) failed: u64,
     }
-    fn getResolvedInstances(options: &crate::gatk_tool::cli::Options) -> Vec<Filter<'_>> {
-        let d = &options.read_filters;
+    pub(crate) fn getResolvedInstances(d:&crate::read_walker::filter_options::header::GATKReadFilterPluginDescriptor) -> Vec<Filter<'_>> {
         let mut out = Vec::new();
         if !d.disableToolDefaultReadFilters {
             for name in d.defaults() {
@@ -188,7 +187,7 @@ mod filtering {
         mut meter: Option<&mut crate::progress_meter::ProgressMeter>,
         mut apply: impl FnMut(&mut ReadData) -> HtsResult<()>,
     ) -> HtsResult<String> {
-        let mut filters = getResolvedInstances(opt);
+        let mut filters = getResolvedInstances(&opt.read_filters);
         let header = source::getHeader(env, header_obj)?;
         let mut total = 0;
         let mut context = crate::read_filter_library::FilterContext::default();
@@ -244,7 +243,7 @@ mod filtering {
                             filter.name,
                             "ReadGroupReadFilter" | "ReadGroupBlackListReadFilter" | "LibraryReadFilter" |
                             "SampleReadFilter" | "PlatformReadFilter" | "PlatformUnitReadFilter" |
-                            "ReadGroupHasFlowOrderReadFilter" |
+                            "ReadGroupHasFlowOrderReadFilter" | "WellformedFlowBasedReadFilter" |
                             "JexlExpressionReadTagValueFilter" | "ReadTagValueFilter" |
                             "HmerQualitySymetricReadFilter" | "FlowBasedTPAttributeSymetricReadFilter"
                         ) {
@@ -276,6 +275,10 @@ mod filtering {
                     None => Ok(None),
                 })
             })?;
+        Ok(getSummaryLine(&filters, total))
+    }
+
+    pub(crate) fn getSummaryLine(filters: &[Filter<'_>], total: u64) -> String {
         let mut summary = filters
             .iter()
             .map(|f| {
@@ -297,8 +300,10 @@ mod filtering {
         if filters.len() == 1 {
             message.push('\n');
         }
-        Ok(message)
+        message
     }
 }
 #[cfg(feature = "htsjdk-jni")]
 pub(crate) use filtering::{traverse, traverseFiltered};
+#[cfg(all(feature="htsjdk-jni",feature="jdk-math"))]
+pub(crate) use filtering::{getResolvedInstances as resolvedReadFilters, getSummaryLine, Filter};

@@ -32,6 +32,12 @@ use crate::{
 
 pub(crate) struct FlowBasedTPAttributeValidReadFilter(pub(crate) i32);
 
+impl Default for FlowBasedTPAttributeValidReadFilter {
+    fn default() -> Self {
+        Self(12)
+    }
+}
+
 impl FlowBasedTPAttributeValidReadFilter {
     pub(crate) fn test(&self, read: &mut ReadData) -> HtsResult<bool> {
         use crate::java_stack_trace::{AtJavaSite, Site};

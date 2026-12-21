@@ -156,11 +156,11 @@ impl<'j> GATKTool<'j> {
 
     /// Register side inputs after the read source, before resolving intervals.
     /// The caller retains the open feature readers through traversal and shutdown.
-    pub(crate) fn onStartupWithReadsAndFeatures(
+    pub(crate) fn onStartupWithReadsAndFeatures<F: IntoIterator<Item = JObject<'j>>>(
         env: &mut JNIEnv<'j>, options: &Options,
         retained: Option<&mut Option<crate::reference_file_source::ReferenceFileSource>>,
         has_features: bool,
-        initialize: impl FnOnce(&mut JNIEnv<'j>) -> Result<Option<JObject<'j>>>,
+        initialize: impl FnOnce(&mut JNIEnv<'j>) -> Result<F>,
     ) -> Result<Self> {
         use crate::java_stack_trace::AtJavaSite;
         let master = Self::loadMasterSequenceDictionary(env, options).at_pending(
@@ -212,7 +212,8 @@ impl<'j> GATKTool<'j> {
                 ));
             }
             if options.sequence_dictionary_validation_arguments.performSequenceDictionaryValidation() {
-                Self::validateSequenceDictionaries(env, master.as_ref(), ref_dict, Some(&reads), cram, feature.as_ref())?;
+                let dictionaries = feature.into_iter().collect::<Vec<_>>();
+                Self::validateSequenceDictionaries(env, master.as_ref(), ref_dict, Some(&reads), cram, &dictionaries)?;
             }
             Ok(())
         })()
@@ -257,7 +258,7 @@ impl<'j> GATKTool<'j> {
             options.intervals.getIntervals(env, best)?;
         }
         if options.sequence_dictionary_validation_arguments.performSequenceDictionaryValidation() {
-            Self::validateSequenceDictionaries(env, master.as_ref(), reference, None, false, feature.as_ref())?;
+            Self::validateSequenceDictionaries(env, master.as_ref(), reference, None, false, feature.as_slice())?;
         }
         Ok(None)
     }
@@ -504,7 +505,7 @@ impl<'j> GATKTool<'j> {
         reads: Option<&JObject>,
         cram: bool,
     ) -> Result<()> {
-        Self::validateSequenceDictionaries(env, master, reference, reads, cram, None)
+        Self::validateSequenceDictionaries(env, master, reference, reads, cram, &[])
     }
 
     fn validateSequenceDictionaries(
@@ -513,10 +514,10 @@ impl<'j> GATKTool<'j> {
         reference: Option<&JObject>,
         reads: Option<&JObject>,
         cram: bool,
-        header: Option<&JObject>,
+        headers: &[JObject],
     ) -> Result<()> {
         let mut compare = |first, left: &JObject, second, right: &JObject, superset, line| {
-            if header.is_none() {
+            if headers.is_empty() {
                 return validateDictionaryObjects(env, first, left, second, right, superset);
             }
             validateHeaderDictionaryPair(
@@ -532,23 +533,27 @@ impl<'j> GATKTool<'j> {
             if let Some(reference) = reference {
                 compare("master sequence dictionary", master, "reference", reference, cram, 798)?;
             }
-            if let Some(feature) = header {
+            for feature in headers {
                 compare("master sequence dictionary", master, "features", feature, false, 804)?;
             }
         }
         if let (Some(reference), Some(reads)) = (reference, reads) {
             compare("reference", reference, "reads", reads, cram, if cram { 812 } else { 816 })?;
         }
-        if let Some(feature) = header {
+        let best = master.or(reference).or(reads).or(match headers {
+            [single] => Some(single),
+            _ => None,
+        });
+        for feature in headers {
             if let Some(reference) = reference {
                 compare("reference", reference, "features", feature, false, 825)?;
             }
             if let Some(reads) = reads {
                 compare("reads", reads, "features", feature, false, 828)?;
             }
-            // The explicit header supplies both dictionaries in this tool.
-            let records = crate::reference_types::get_sequences(env, feature)?;
-            validateHeaderDictionaryPair(("best available", &records), ("features", &records), false, 831)?;
+            if let Some(best) = best {
+                compare("best available", best, "features", feature, false, 831)?;
+            }
         }
         Ok(())
     }

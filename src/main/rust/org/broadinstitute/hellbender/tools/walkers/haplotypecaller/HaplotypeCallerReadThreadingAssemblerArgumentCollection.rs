@@ -6,6 +6,7 @@ use crate::{
     reference_types::HtsResult,
 };
 use jni::JNIEnv;
+#[derive(Clone)]
 pub struct HaplotypeCallerReadThreadingAssemblerArgumentCollection {
     pub assemblerArgs: ReadThreadingAssemblerArgumentCollection,
     pub useAdaptivePruning: bool,

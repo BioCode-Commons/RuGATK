@@ -39,6 +39,8 @@ pub struct LikelihoodEngineArgumentCollection {
     pub gcpHMM: i32,
     pub expectedErrorRatePerBase: f64,
     pub pairHMM: PairHMM,
+    /// An explicit null is legal during parsing, but not at PairHMM construction.
+    pub pairHMMIsNull: bool,
     pub pdPairHMM: PDPairHMM,
     pub pcrErrorModel: PCRErrorModel,
     pub phredScaledGlobalReadMismappingRate: i32,
@@ -65,6 +67,7 @@ impl Default for LikelihoodEngineArgumentCollection {
             gcpHMM: 10,
             expectedErrorRatePerBase: DEFAULT_EXPECTED_ERROR_RATE_PER_BASE,
             pairHMM: PairHMM::FASTEST_AVAILABLE,
+            pairHMMIsNull: false,
             pdPairHMM: PDPairHMM::FASTEST_AVAILABLE,
             pcrErrorModel: PCRErrorModel::CONSERVATIVE,
             phredScaledGlobalReadMismappingRate: 45,

@@ -81,11 +81,12 @@ pub enum WriterType {
 }
 
 /// Only the gate consumed by the ordinary calling path.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct PileupDetectionOptions {
     pub usePileupDetection: bool,
 }
 
+#[derive(Clone)]
 pub struct AssemblyBasedCallerArgumentCollection<'a> {
     pub assemblerArgs: HaplotypeCallerReadThreadingAssemblerArgumentCollection,
     #[cfg(feature = "jdk-math")]
@@ -193,6 +194,8 @@ impl<'a> AssemblyBasedCallerArgumentCollection<'a> {
     pub fn createReadThreadingAssembler(&self) -> HtsResult<ReadThreadingAssembler> {
         let mut assemblyEngine = self.assemblerArgs.makeReadThreadingAssembler()?;
         assemblyEngine.setMinBaseQualityToUseInAssembly(self.minBaseQualityScore);
+        assemblyEngine.flowAssemblyCollapseHKerSize = self.flowAssemblyCollapseHKerSize;
+        assemblyEngine.flowAssemblyCollapsePartialMode = self.flowAssemblyCollapsePartialMode;
         Ok(assemblyEngine)
     }
 

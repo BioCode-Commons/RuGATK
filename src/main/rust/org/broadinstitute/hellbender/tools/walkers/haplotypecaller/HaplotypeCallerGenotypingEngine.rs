@@ -1384,8 +1384,17 @@ impl<'a> From<&'a GenotypingLikelihoods<'_>> for ReadAnnotationInput<'a> {
     }
 }
 
+use crate::haplotype_filtering_annotation::HaplotypeFilteringAnnotation;
+
 struct ReadAnnotations<'a, 'j> {
+    sampleEvidence: &'a [Sample<'a>],
     strands: &'a [SampleStrands<'a, 'j>],
+    input: &'a ReadAnnotationInput<'a>,
+    readsBySample: &'a [&'a [GlobalRef]],
+    reference: Option<usize>,
+    interval: Option<&'a SimpleInterval>,
+    originalAlignment: &'a crate::original_alignment::OriginalAlignment,
+    preFiltering: Option<HaplotypeFilteringAnnotation>,
 }
 
 fn unsupportedAnnotation(name: &str) -> Failure {
@@ -1448,6 +1457,26 @@ impl<'j> AnnotationCalls<'j> for ReadAnnotations<'_, '_> {
         mode: InfoMode,
     ) -> HtsResult<JObject<'j>> {
         match (mode, name) {
+            (InfoMode::Jumbo { useFragmentHaplotypes: false }, "HaplotypeFilteringAnnotation") => {
+                Ok(self.preFiltering.ok_or_else(|| unsupportedAnnotation(name))?.annotate(env)?)
+            }
+            (InfoMode::Standard, "CountNs") => {
+                let reads = crate::count_ns::Evidence {
+                    samples: self.sampleEvidence,
+                    // Validated when constructing the annotation read views.
+                    record: &|s, i| &self.readsBySample[s][self.input.samples[s].evidence[i]],
+                };
+                crate::count_ns::annotate(env, vc, Some(&reads))
+            }
+            (InfoMode::Standard, "OriginalAlignment") => {
+                let reads = crate::original_alignment::Evidence {
+                    input: self.input,
+                    strands: self.strands,
+                    readsBySample: self.readsBySample,
+                    reference: self.reference,
+                };
+                self.originalAlignment.annotate(env, vc, self.interval, Some(&reads))
+            }
             (InfoMode::Standard, "FisherStrand") => {
                 StrandBiasTest::FisherStrand.annotateWithLikelihoods(env, vc, Some(self.strands))
             }
@@ -1535,6 +1564,21 @@ pub fn annotateContext<'j, 'a>(
     readsBySample: &[&[GlobalRef]],
     rankSum: &crate::mann_whitney_u::MannWhitneyU,
 ) -> HtsResult<JObject<'j>> {
+    annotateContextWithHaplotypes(env, call, engine, likelihoods, samples, readsBySample, rankSum, None, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn annotateContextWithHaplotypes<'j, 'a>(
+    env: &mut JNIEnv<'j>,
+    call: &JObject,
+    engine: &VariantAnnotatorEngine,
+    likelihoods: impl Into<ReadAnnotationInput<'a>>,
+    samples: &dyn crate::sample_list::SampleList,
+    readsBySample: &[&[GlobalRef]],
+    rankSum: &crate::mann_whitney_u::MannWhitneyU,
+    preFiltering: Option<HaplotypeFilteringAnnotation>,
+    interval: Option<&SimpleInterval>,
+) -> HtsResult<JObject<'j>> {
     if engine.noReadLikelihoods {
         return Err(Failure(
             3,
@@ -1543,6 +1587,7 @@ pub fn annotateContext<'j, 'a>(
     }
     if let Some(name) = engine
         .getJumboInfoAnnotations()
+        .filter(|name| *name != "HaplotypeFilteringAnnotation" || preFiltering.is_none())
         .chain(engine.getJumboGenotypeAnnotations())
         .next()
     {
@@ -1688,9 +1733,21 @@ pub fn annotateContext<'j, 'a>(
     engine.annotateContextWithReadLikelihoods(
         env,
         call,
-        LikelihoodInputs::default(),
+        LikelihoodInputs {
+            readHaplotypeAlleleLikelihoods: preFiltering.is_some(),
+            ..Default::default()
+        },
         &view,
-        &mut ReadAnnotations { strands: &strands },
+        &mut ReadAnnotations {
+            sampleEvidence: &perSample,
+            strands: &strands,
+            input: &input,
+            readsBySample,
+            reference,
+            interval,
+            originalAlignment: &engine.originalAlignment,
+            preFiltering,
+        },
     )
 }
 
@@ -1716,7 +1773,29 @@ pub struct GenotypingRegion<'a> {
 }
 
 #[cfg(feature = "jdk-math")]
+fn warnDragenContamination(env: &mut JNIEnv) -> HtsResult<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        crate::logging_utils::log(
+            env,
+            "org.broadinstitute.hellbender.tools.walkers.haplotypecaller.HaplotypeCallerGenotypingEngine",
+            "warn",
+            concat!(
+                "\\n=============================================================================",
+                "Sample contamination specified with FRD/BQD enabled. Contamination calling with either BQD or FRD genotyping models enabled is currently unsupported and may produce unexpected results. Use at your own risk.",
+                "\n=============================================================================",
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "jdk-math")]
 pub struct GenotypingOptions<'a> {
+    pub applyBQD: bool,
+    pub applyFRD: bool,
+    pub maxEffectiveDepthAdjustment: i32,
     pub debugAssembly: bool,
     pub disableSpanningEventGenotyping: bool,
     pub informativeReadOverlapMargin: i32,
@@ -1728,7 +1807,7 @@ pub struct GenotypingOptions<'a> {
 
 #[cfg(feature = "jdk-math")]
 impl HaplotypeCallerGenotypingEngine {
-    /// Standard independent-sample path. The annotation callback captures the
+    /// Per-event genotyping. The annotation callback captures the
     /// feature tracker and any pre-filtering likelihoods for this region.
     pub fn assignGenotypeLikelihoods(
         &mut self,
@@ -1885,13 +1964,17 @@ impl HaplotypeCallerGenotypingEngine {
                     &vc,
                     &dictionary,
                     options.informativeReadOverlapMargin,
-                    false,
-                    false,
+                    options.applyBQD,
+                    options.applyFRD,
                     &mut read,
                     readsBySample,
                 )?;
                 let contamination = configuration.isSampleContaminationPresent();
+                let useDragenModel = options.applyBQD || options.applyFRD;
                 if contamination {
+                    if useDragenModel {
+                        warnDragenContamination(env)?;
+                    }
                     let map = configuration.getSampleContamination(env)?;
                     read.contaminationDownsampling(env, samples, &map, readsBySample)?;
                 }
@@ -1899,16 +1982,27 @@ impl HaplotypeCallerGenotypingEngine {
                     vc = addNonRefSymbolicAllele(env, &vc, &mut read, &mut alleleCount)?;
                 }
                 let data = GenotypingData::new(&model, samples, &read)?;
-                let genotypes = calculateGLsForThisEvent(
-                    env,
-                    genotypingModel,
-                    &data,
-                    &vc,
-                    &noCalls,
-                    reference,
-                    offset,
-                    None,
-                )?;
+                let genotypes = if useDragenModel {
+                    // The model observes this event's retained and HMM-filtered evidence.
+                    // Its sample-local column indices differ from SAMRecord pool indices.
+                    let dragen = crate::dragen_genotypes_model::DRAGENGenotypesModel::new(
+                        genotypingModel.math,
+                        options.applyBQD,
+                        options.applyFRD,
+                        options.informativeReadOverlapMargin,
+                        options.maxEffectiveDepthAdjustment,
+                        options.dragstrParams,
+                        &read,
+                        readsBySample,
+                    )?;
+                    calculateGLsForThisEvent(
+                        env, &dragen, &data, &vc, &noCalls, reference, offset, dragstrs.as_ref(),
+                    )?
+                } else {
+                    calculateGLsForThisEvent(
+                        env, genotypingModel, &data, &vc, &noCalls, reference, offset, None,
+                    )?
+                };
                 let gpc = resolveGenotypePriorCalculator(
                     env,
                     dragstrs.as_ref(),

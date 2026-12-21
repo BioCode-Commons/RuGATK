@@ -42,6 +42,30 @@ pub(crate) fn string_key<'a>(env: &mut JNIEnv<'a>, value: &str) -> Result<JObjec
         .l()
 }
 
+/// The release shades its Guava classes. Use the same immutable map and boxed count.
+#[allow(non_snake_case)]
+pub(crate) fn immutableLongMap<'j>(
+    env: &mut JNIEnv<'j>,
+    key: &str,
+    count: i64,
+) -> Result<JObject<'j>> {
+    env.with_local_frame_returning_local(8, |env| {
+        let key = string_key(env, key)?;
+        let value = env
+            .call_static_method("java/lang/Long", "valueOf", "(J)Ljava/lang/Long;", &[count.into()])?
+            .l()?;
+        env.call_static_method(
+            "org/broadinstitute/hellbender/relocated/com/google/common/collect/ImmutableMap",
+            "of",
+            concat!(
+                "(Ljava/lang/Object;Ljava/lang/Object;)",
+                "Lorg/broadinstitute/hellbender/relocated/com/google/common/collect/ImmutableMap;"
+            ),
+            &[(&key).into(), (&value).into()],
+        )?.l()
+    })
+}
+
 pub(crate) fn put(env: &mut JNIEnv, map: &JObject, name: &str, value: &JObject) -> Result<()> {
     let key = string_key(env, name)?;
     env.call_method(

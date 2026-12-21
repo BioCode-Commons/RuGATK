@@ -56,10 +56,38 @@ fn main() -> ExitCode {
                 Ok(gatk_rs::get_normal_artifact_data_cli::run_worker_os(env, args))
             })
         }
+        "LearnReadOrientationModel" => {
+            let lock = reference_jvm::pinned_jvm::LEARN_READ_ORIENTATION_MODEL_COMMAND;
+            reference_jvm::with_tool_dependencies(lock, false, |env| {
+                Ok(gatk_rs::learn_read_orientation_model_cli::run_worker_os(env, args))
+            })
+        }
         "ReblockGVCF" => {
             let lock = reference_jvm::pinned_jvm::REBLOCK_GVCF_COMMAND;
             reference_jvm::with_tool_dependencies(lock, false, |env| {
                 Ok(gatk_rs::reblock_gvcf::cli::run_worker_os(env, args))
+            })
+        }
+        #[cfg(all(feature = "htsjdk-jni", feature = "jdk-math"))]
+        "AddFlowSNVQuality" => {
+            let lock = reference_jvm::pinned_jvm::ADD_FLOW_SNV_QUALITY_COMMAND;
+            reference_jvm::with_tool_dependencies(lock, false, |env| {
+                Ok(gatk_rs::add_flow_snv_quality_cli::run_worker_os(env, args))
+            })
+        }
+        #[cfg(all(feature = "htsjdk-jni", feature = "jdk-math"))]
+        "FlowPairHMMAlignReadsToHaplotypes" => {
+            let lock = reference_jvm::pinned_jvm::FLOW_PAIR_HMM_ALIGN_COMMAND;
+            reference_jvm::with_tool_dependencies(lock, false, |env| {
+                Ok(gatk_rs::flow_pair_hmm_align_reads_to_haplotypes::cli::run_worker_os(env, args))
+            })
+        }
+        #[cfg(all(feature = "htsjdk-jni", feature = "jdk-math"))]
+        "HaplotypeCaller" => {
+            let mut lock = reference_jvm::pinned_jvm::HAPLOTYPE_CALLER_COMMAND.to_owned();
+            include_genomicsdb(&mut lock, args);
+            reference_jvm::with_tool_dependencies(&lock, false, |env| {
+                Ok(gatk_rs::haplotype_caller_cli::run_worker_os(env, args))
             })
         }
         "GenotypeGVCFs" => {

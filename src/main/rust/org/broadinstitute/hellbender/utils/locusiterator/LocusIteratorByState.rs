@@ -35,6 +35,9 @@ pub struct LocusRead {
     pub(crate) quals: Vec<u8>,
     mapq: i32,
     flags: i32,
+    // Position of this read in PileupReadErrorCorrector's unmodified copy
+    // list. Names and alignment coordinates are not unique identities.
+    pub(crate) correctionIndex: i32,
     #[cfg(feature = "jdk-math")]
     pub(crate) confidence: Option<std::rc::Rc<crate::reference_confidence_model::ReferenceRead>>,
 }
@@ -135,6 +138,7 @@ impl LocusRead {
             fragmentLength,
             adaptor,
             flags: read.flags(),
+            correctionIndex: -1,
             #[cfg(feature = "jdk-math")]
             confidence: None,
             mapq: read.mappingQualityValue()?,
@@ -265,20 +269,58 @@ impl LocusIteratorByState {
         record: LocusRead,
         apply: &mut impl FnMut(&mut JNIEnv, &str, i32, &ReadPileup<LocusRead>) -> HtsResult<()>,
     ) -> HtsResult<()> {
+        self.pushLocusReadUntil(env, record, i32::MAX, apply)
+            .map(|_| ())
+    }
+
+    pub(crate) fn pushLocusReadUntil(
+        &mut self,
+        env: &mut JNIEnv,
+        record: LocusRead,
+        end: i32,
+        apply: &mut impl FnMut(&mut JNIEnv, &str, i32, &ReadPileup<LocusRead>) -> HtsResult<()>,
+    ) -> HtsResult<bool> {
+        self.pushLocusReadUntilWith(env, record, end, apply, &mut |_| {})
+    }
+    pub(crate) fn pushLocusReadUntilWith(
+        &mut self,
+        env: &mut JNIEnv,
+        record: LocusRead,
+        end: i32,
+        apply: &mut impl FnMut(&mut JNIEnv, &str, i32, &ReadPileup<LocusRead>) -> HtsResult<()>,
+        retain: &mut impl FnMut(&std::rc::Rc<LocusRead>),
+    ) -> HtsResult<bool> {
         if !self
             .readStates
             .readStartsAtCurrentPosition(&record.contig, record.start)
         {
-            self.readStates.collectPendingReads(env)?;
-            self.advance(env, Some((&record.contig, record.start)), apply)?;
-            if self.exhausted() {
-                return Ok(());
+            self.readStates.collectPendingReadsWith(env, retain)?;
+            let next = (&*record.contig, record.start);
+            if self.advanceUntil(env, |c, p| next == (c, p), end, apply)? || self.exhausted() {
+                return Ok(true);
             }
         }
-        self.readStates.submitRead(env, record)
+        self.readStates.submitRead(env, record)?;
+        Ok(false)
     }
+
+    /// Only for the unbounded, single-sample LIBS in getPileupsOverReference.
+    /// A changed start lets us advance before unpacking the next read. At
+    /// equality the actual read must still be checked for contig membership.
+    #[cfg(feature = "jdk-math")]
+    pub(crate) fn advanceReference(
+        &mut self,
+        env: &mut JNIEnv,
+        nextStart: Option<i32>,
+        end: i32,
+        apply: &mut impl FnMut(&mut JNIEnv, &str, i32, &ReadPileup<LocusRead>) -> HtsResult<()>,
+    ) -> HtsResult<bool> {
+        self.readStates.collectPendingReads(env)?;
+        self.advanceUntil(env, |_, pos| nextStart == Some(pos), end, apply)
+    }
+
     #[cold]
-    fn missingContig(&self) -> Failure {
+    pub(crate) fn missingContig(&self) -> Failure {
         use crate::java_stack_trace::{CallerScope, Site};
         const STATES: &str = "org.broadinstitute.hellbender.utils.locusiterator.ReadStateManager";
         const LIBS: &str = "org.broadinstitute.hellbender.utils.locusiterator.LocusIteratorByState";
@@ -375,10 +417,18 @@ impl LocusIteratorByState {
         env: &mut JNIEnv,
         apply: &mut impl FnMut(&mut JNIEnv, &str, i32, &ReadPileup<LocusRead>) -> HtsResult<()>,
     ) -> HtsResult<()> {
+        self.finishWith(env, apply, &mut |_| {})
+    }
+    pub(crate) fn finishWith(
+        &mut self,
+        env: &mut JNIEnv,
+        apply: &mut impl FnMut(&mut JNIEnv, &str, i32, &ReadPileup<LocusRead>) -> HtsResult<()>,
+        retain: &mut impl FnMut(&std::rc::Rc<LocusRead>),
+    ) -> HtsResult<()> {
         if self.exhausted() {
             return Ok(());
         }
-        self.readStates.collectPendingReads(env)?;
+        self.readStates.collectPendingReadsWith(env, retain)?;
         self.advance(env, None, apply)?;
         if let Some(iter) = &mut self.emptyLoci {
             iter.finish(env, apply)?;
@@ -394,14 +444,26 @@ impl LocusIteratorByState {
         next: Option<(&str, i32)>,
         apply: &mut impl FnMut(&mut JNIEnv, &str, i32, &ReadPileup<LocusRead>) -> HtsResult<()>,
     ) -> HtsResult<()> {
+        self.advanceUntil(env, |c, p| next == Some((c, p)), i32::MAX, apply)
+            .map(|_| ())
+    }
+
+    /// Returns true if traversal ended rather than pausing for another read.
+    fn advanceUntil(
+        &mut self,
+        env: &mut JNIEnv,
+        atNext: impl Fn(&str, i32) -> bool,
+        end: i32,
+        apply: &mut impl FnMut(&mut JNIEnv, &str, i32, &ReadPileup<LocusRead>) -> HtsResult<()>,
+    ) -> HtsResult<bool> {
         let Some(first) = self.readStates.getFirst() else {
-            return Ok(());
+            return Ok(false);
         };
         let contig = first.getContig().to_owned();
         let mut captured = Vec::new();
         while let Some(first) = self.readStates.getFirst() {
             let pos = first.getGenomePosition();
-            if next == Some((contig.as_str(), pos)) {
+            if atNext(&contig, pos) {
                 break;
             }
             let mut elements = Vec::new();
@@ -422,17 +484,20 @@ impl LocusIteratorByState {
                     }
                 }
             }
+            // Java prefetches one more nonempty AlignmentContext even at
+            // the last requested position. Step every state before stopping.
+            let prefetched = pos > end && !elements.is_empty();
             if let Some(iter) = &mut self.intervals {
                 iter.advance(env, &mut captured, apply)?;
                 if iter.exhausted {
-                    return Ok(());
+                    return Ok(true);
                 }
             } else if let Some(iter) = &mut self.emptyLoci {
                 iter.advanceAlignmentContext(env, &mut captured, apply)?;
                 if iter.exhausted() {
-                    return Ok(());
+                    return Ok(true);
                 }
-            } else if !elements.is_empty() {
+            } else if !prefetched && !elements.is_empty() {
                 env.with_local_frame(32, |env| {
                     apply(env, &contig, pos, &ReadPileup::new(&elements))
                 })?;
@@ -440,7 +505,10 @@ impl LocusIteratorByState {
             for sample in &mut self.readStates.samples {
                 sample.updateReadStates();
             }
+            if prefetched {
+                return Ok(true);
+            }
         }
-        Ok(())
+        Ok(false)
     }
 }

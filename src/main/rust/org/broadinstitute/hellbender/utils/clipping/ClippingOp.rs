@@ -137,6 +137,17 @@ pub(crate) fn applyPairHMMHardClip<'j>(
     start: i32,
     end: i32,
 ) -> HtsResult<jni::objects::JObject<'j>> {
+    applyRecordHardClip(adapter, read, cigar, start, end, false)
+}
+
+pub(crate) fn applyRecordHardClip<'j>(
+    adapter: &crate::pairhmm_input_score_imputator::PairHMMReadAdapter,
+    read: &mut crate::sam_record_read::ReadData<'_, 'j>,
+    cigar: &mut Vec<crate::cigar_utils::CigarElement>,
+    start: i32,
+    end: i32,
+    clipAttributes: bool,
+) -> HtsResult<jni::objects::JObject<'j>> {
     use crate::read_utils;
     use std::fmt::Write;
     let length = read.getLength()? as i32 - (end - start);
@@ -164,6 +175,10 @@ pub(crate) fn applyPairHMMHardClip<'j>(
         .env
         .call_method(&read.obj, "clone", "()Ljava/lang/Object;", &[])?
         .l()?;
+    if clipAttributes {
+        let originalLength = read.env.get_array_length(&jni::objects::JByteArray::from(bases))?;
+        crate::sam_record_read::hardClipAttributes(read.env, &obj, offset, length, originalLength)?;
+    }
     let mut copy = adapter.read(read.env, obj)?.0;
     copy.setBaseQualities(&kept_quals)?;
     copy.env

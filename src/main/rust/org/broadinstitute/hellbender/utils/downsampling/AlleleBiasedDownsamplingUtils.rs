@@ -107,3 +107,220 @@ fn downsampleElements(
     }
     Ok(())
 }
+
+use crate::{
+    command_line_program::toolInfo,
+    java_stack_trace::{with_close, Site},
+    reference_types::{exception_if, text, Failure},
+    x_read_lines::{self, XReadLines},
+};
+use jni::objects::{JObject, JObjectArray, JString};
+
+fn site(line: i32) -> Site {
+    Site::new(
+        "org.broadinstitute.hellbender.utils.downsampling.AlleleBiasedDownsamplingUtils",
+        "loadContaminationFile",
+        "AlleleBiasedDownsamplingUtils.java",
+        line,
+    )
+}
+
+fn malformed(line: i32, msg: String) -> Failure {
+    Failure(2, format!("Unknown file is malformed: {msg}")).with_java_trace(
+        "org.broadinstitute.hellbender.exceptions.UserException$MalformedFile",
+        &[site(line)],
+    )
+}
+
+fn boxed<'j>(env: &mut JNIEnv<'j>, value: f64) -> HtsResult<JObject<'j>> {
+    let object = env
+        .call_static_method(
+            "java/lang/Double",
+            "valueOf",
+            "(D)Ljava/lang/Double;",
+            &[value.into()],
+        )?
+        .l()?;
+    Ok(object)
+}
+
+fn parseRow(
+    env: &mut JNIEnv,
+    line: &str,
+    tab: &JString,
+    sampleIDs: Option<&JObject>,
+    sampleContamination: &JObject,
+    nonSamplesInContaminationFile: &JObject,
+) -> HtsResult<()> {
+    let row = env.new_string(line)?;
+    let fields = JObjectArray::from(
+        invoke!(
+            env,
+            &row,
+            "split",
+            "(Ljava/lang/String;)[Ljava/lang/String;",
+            &[tab.into()]
+        )?
+        .l()?,
+    );
+    if env.get_array_length(&fields)? != 2 {
+        return Err(malformed(149, format!("Contamination file must have exactly two, tab-delimited columns. Offending line:\n{line}")));
+    }
+    let sampleName = env.get_object_array_element(&fields, 0)?;
+    let value = env.get_object_array_element(&fields, 1)?;
+    if invoke!(env, &sampleName, "isEmpty", "()Z", &[])?.z()?
+        || invoke!(env, &value, "isEmpty", "()Z", &[])?.z()?
+    {
+        return Err(malformed(152, format!("Contamination file can not have empty strings in either column. Offending line:\n{line}")));
+    }
+    let contamination = match env.call_static_method(
+        "java/lang/Double",
+        "parseDouble",
+        "(Ljava/lang/String;)D",
+        &[(&value).into()],
+    ) {
+        Ok(result) => result.d()?,
+        Err(error) => {
+            if exception_if(env, "java/lang/NumberFormatException")?.is_none() {
+                return Err(error.into());
+            }
+            return Err(malformed(159, format!("Contamination file contains unparsable double in the second field. Offending line: {line}")));
+        }
+    };
+    if invoke!(
+        env,
+        sampleContamination,
+        "containsKey",
+        "(Ljava/lang/Object;)Z",
+        &[(&sampleName).into()]
+    )?
+    .z()?
+    {
+        let name = text(env, &sampleName, "toString")?;
+        return Err(malformed(
+            163,
+            format!("Contamination file contains duplicate entries for input name {name}"),
+        ));
+    }
+    // Double.NaN passes both comparisons in the pinned Java implementation.
+    #[allow(clippy::manual_range_contains)]
+    if contamination < 0.0 || contamination > 1.0 {
+        return Err(malformed(166, format!("Contamination file contains unacceptable contamination value (must be 0<=x<=1): {line}")));
+    }
+    if let Some(samples) = sampleIDs {
+        if !invoke!(
+            env,
+            samples,
+            "contains",
+            "(Ljava/lang/Object;)Z",
+            &[(&sampleName).into()]
+        )?
+        .z()?
+        {
+            invoke!(
+                env,
+                nonSamplesInContaminationFile,
+                "add",
+                "(Ljava/lang/Object;)Z",
+                &[(&sampleName).into()]
+            )?;
+            return Ok(());
+        }
+    }
+    let number = boxed(env, contamination)?;
+    invoke!(
+        env,
+        sampleContamination,
+        "put",
+        "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+        &[(&sampleName).into(), (&number).into()]
+    )?;
+    Ok(())
+}
+
+fn reportSamples(
+    env: &mut JNIEnv,
+    logger: &str,
+    sampleIDs: Option<&JObject>,
+    sampleContamination: &JObject,
+    nonSamplesInContaminationFile: &JObject,
+) -> HtsResult<()> {
+    if !invoke!(env, sampleContamination, "isEmpty", "()Z", &[])?.z()? {
+        let keys = invoke!(env, sampleContamination, "keySet", "()Ljava/util/Set;", &[])?.l()?;
+        let found = text(env, &keys, "toString")?;
+        toolInfo(env, logger, &format!("The following samples were found in the Contamination file and will be processed at the contamination level therein: {found}"))?;
+        if let Some(samples) = sampleIDs {
+            let missing = env.call_static_method(
+                "org/broadinstitute/hellbender/relocated/com/google/common/collect/Sets",
+                "difference",
+                "(Ljava/util/Set;Ljava/util/Set;)Lorg/broadinstitute/hellbender/relocated/com/google/common/collect/Sets$SetView;",
+                &[samples.into(), (&keys).into()],
+            )?.l()?;
+            if !invoke!(env, &missing, "isEmpty", "()Z", &[])?.z()? {
+                let names = text(env, &missing, "toString")?;
+                toolInfo(env, logger, &format!("The following samples were NOT found in the Contamination file and will be processed at the default contamination level: {names}"))?;
+            }
+        }
+    }
+    if !invoke!(env, nonSamplesInContaminationFile, "isEmpty", "()Z", &[])?.z()? {
+        let names = text(env, nonSamplesInContaminationFile, "toString")?;
+        toolInfo(env, logger, &format!("The following entries were found in the Contamination file but were not SAMPLEIDs. They will be ignored: {names}"))?;
+    }
+    Ok(())
+}
+
+/// Read the headerless sample-to-fraction map. None disables sample filtering.
+pub fn loadContaminationFile<'j>(
+    env: &mut JNIEnv<'j>,
+    file: &JObject,
+    defaultContaminationFraction: f64,
+    sampleIDs: Option<&JObject>,
+    logger: &str,
+) -> HtsResult<JObject<'j>> {
+    env.with_local_frame_returning_local(48, |env| -> HtsResult<_> {
+        let default = boxed(env, defaultContaminationFraction)?;
+        let map = env.new_object(
+            "org/apache/commons/collections4/map/DefaultedMap",
+            "(Ljava/lang/Object;)V",
+            &[(&default).into()],
+        )?;
+        let keys = invoke!(env, &map, "keySet", "()Ljava/util/Set;", &[])?.l()?;
+        let ignored = env.new_object(
+            "java/util/LinkedHashSet",
+            "(Ljava/util/Collection;)V",
+            &[(&keys).into()],
+        )?;
+        crate::utils::nonNull(file)?;
+        let path = invoke!(env, file, "toPath", "()Ljava/nio/file/Path;", &[])?.l()?;
+        let result = (|| -> HtsResult<()> {
+            let input = x_read_lines::open(env, &path)?;
+            let mut reader = XReadLines::fromPath(env, &input, false)
+                .map_err(|e| site(141).propagates(env, e))?;
+            with_close(env, &input, (site(195), site(141)), |env| {
+                let tab = env.new_string("\t")?;
+                while let Some(line) = reader.next(env).map_err(|e| site(142).propagates(env, e))? {
+                    env.with_local_frame(20, |env| {
+                        parseRow(env, &line, &tab, sampleIDs, &map, &ignored)
+                    })?;
+                }
+                reportSamples(env, logger, sampleIDs, &map, &ignored)
+            })
+        })();
+        if let Err(error) = result {
+            if let Some(exception) = exception_if(env, "java/io/IOException")? {
+                let path = text(env, file, "getAbsolutePath")?;
+                let message = text(env, &exception, "getMessage")?;
+                return Err(Failure(
+                    2,
+                    format!("I/O Error while reading sample-contamination file {path}: {message}"),
+                )
+                .with_java_trace(
+                    "org.broadinstitute.hellbender.exceptions.UserException$CouldNotReadInputFile",
+                    &[site(196)],
+                ));
+            }
+            return Err(error);
+        }
+        Ok(map)
+    })
+}

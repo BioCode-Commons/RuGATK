@@ -150,6 +150,18 @@ impl Site {
 }
 
 impl Failure {
+    /// Preserve the separate diagnostic stack printed on request for user
+    /// errors. Uncaught exceptions carry the trace in the primary message.
+    pub(crate) fn at_callers(mut self, sites: &[Site]) -> Self {
+        if let Some(trace) = self.2.take() {
+            let full = sites.iter().fold(Failure(3, trace), |e, site| site.native(e));
+            self.2 = Some(full.1);
+            self
+        } else {
+            self.at_runtime(sites)
+        }
+    }
+
     pub(crate) fn at_runtime(self, sites:&[Site])->Self{
         if self.0==3 {sites.iter().fold(self,|e,site|site.native(e))} else {self}
     }

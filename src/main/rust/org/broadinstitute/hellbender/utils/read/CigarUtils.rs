@@ -195,10 +195,20 @@ pub fn calculateCigar(
     parameters: crate::smith_waterman::Parameters,
     strategy: crate::smith_waterman::OverhangStrategy,
 ) -> crate::reference_types::HtsResult<Option<Vec<CigarElement>>> {
+    calculateCigarWithAligner(refSeq, altSeq, |r, a| {
+        crate::smith_waterman::align(r, a, parameters, strategy).map_err(crate::kmer::invalid)
+    })
+}
+
+#[cfg(feature = "htsjdk-jni")]
+pub(crate) fn calculateCigarWithAligner(
+    refSeq: &[u8],
+    altSeq: &[u8],
+    align: impl FnOnce(&[u8], &[u8]) -> HtsResult<crate::smith_waterman::Alignment>,
+) -> HtsResult<Option<Vec<CigarElement>>> {
     use crate::{
         alignment_utils::{leftAlignIndels, trimCigarByBases},
-        kmer::invalid,
-        smith_waterman::{align, Operator},
+        smith_waterman::Operator,
     };
     if altSeq.is_empty() {
         return Ok(Some(vec![operation(b'D', refSeq.len() as i32)]));
@@ -208,7 +218,7 @@ pub fn calculateCigar(
     }
     const SW_PAD: &[u8] = b"NNNNNNNNNN";
     let pad = |s: &[u8]| [SW_PAD, s, SW_PAD].concat();
-    let sw = align(&pad(refSeq), &pad(altSeq), parameters, strategy).map_err(invalid)?;
+    let sw = align(&pad(refSeq), &pad(altSeq))?;
     if isSWFailure(&sw) {
         return Ok(None);
     }

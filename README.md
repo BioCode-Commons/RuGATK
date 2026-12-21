@@ -25,6 +25,17 @@ Set `RUGATK_BACKEND=stock` to use the official launcher’s JAR and wrapper look
 
 With the annotation runtime installed, the Python launcher uses Rust methods in local `GetPileupSummaries`, `CalculateContamination` and `CollectF1R2Counts`. Local `SelectVariants` uses the Rust allele-count reorder when `--keep-original-ac` appears on the command line. Calls without that option on the command line use the official release, including calls that supply it through an arguments file. Set `RUGATK_BACKEND=rust` or `RUGATK_BACKEND=annotations` to explicitly select the installed integration. Other commands default to upstream GATK. Select that path with the pinned release for jobs requiring upstream behavior across all inputs. The Rust commands implement selected options. They read inputs with the original HTSJDK 5.0.0 on Java 17. The Rust helpers `gatk-reference-input` and `gatk-reference-output` call the original HTSJDK FASTA reader and writer. `CountBasesInReference` applies its Rust interval traversal and base counts to the indexed reference. `CountVariants` uses `gatk-variant-input` to walk HTSJDK variant records and query indexed intervals. Install the helpers and generated dependency JARs beside `gatk-rs`. The four read commands access HTSJDK records directly through JNI. BAM and CRAM use the GKL and jlibdeflate libraries from the same release. Set `RUGATK_READ_HTSJDK_DIR` when installing the read dependencies separately.
 
+### Flow-based reads
+
+Enable `jdk-math` for both flow commands. Rebuild the bridge to install the pinned JARs and help text beside `gatk-rs` and `gatk-variant-input`.
+
+```sh
+cargo build --release --locked --features jdk-math
+scripts/build_htsjdk_bridge.sh "$GATK_LOCAL_JAR"
+RUGATK_BACKEND=rust python3 gatk FlowPairHMMAlignReadsToHaplotypes --help
+RUGATK_BACKEND=rust python3 gatk AddFlowSNVQuality --help
+```
+
 ### Locus and contamination tools
 
 Use `RUGATK_BACKEND=rust` with the Python launcher or run `gatk-rs` directly for `GetNormalArtifactData`, `GetPileupSummaries` and `CalculateContamination`. Rebuild the bridge archives to install their command help. The Rust implementations call the pinned HTSJDK and Commons Math libraries. The assembly region and allelic count APIs cover individual operations and do not provide complete command-line tools.

@@ -82,7 +82,7 @@ pub(crate) mod header {
     /// Barclay discovers these additional GATK classes when configured to scan PathSeq;
     /// the first lacks the nullary constructor required by createInstanceForPlugin.
     /// Their order comes from the pinned application JAR's class entries.
-    pub(crate) fn checkPluginConstructors(packages: &str) -> Result<()> {
+    fn missingConstructor(packages: &str) -> Option<&'static str> {
         const PACKAGE: &str = "org.broadinstitute.hellbender.tools.spark.pathseq";
         let selected = packages.split(',').map(str::trim).any(|p| {
             p == PACKAGE
@@ -90,10 +90,74 @@ pub(crate) mod header {
                     .strip_prefix(p)
                     .is_some_and(|rest| rest.starts_with('.'))
         });
-        if selected {
-            return Err(Failure(3,format!("org.broadinstitute.barclay.argparser.CommandLineException$CommandLineParserInternalException: Problem making an instance of plugin class {PACKAGE}.HostAlignmentReadFilter Do check that the class has a non-arg constructor")));
+        selected.then_some("org.broadinstitute.hellbender.tools.spark.pathseq.HostAlignmentReadFilter")
+    }
+
+    fn constructorMessage(plugin: &str) -> String {
+        format!("Problem making an instance of plugin class {plugin} Do check that the class has a non-arg constructor")
+    }
+
+    pub(crate) fn checkPluginConstructors(packages: &str) -> Result<()> {
+        if let Some(plugin) = missingConstructor(packages) {
+            return Err(Failure(3, format!(
+                "org.broadinstitute.barclay.argparser.CommandLineException$CommandLineParserInternalException: {}",
+                constructorMessage(plugin),
+            )));
         }
         Ok(())
+    }
+
+    /// A ReadWalker with a single plugin descriptor fails during parser construction,
+    /// before any arguments are processed or output files opened. The filter is a
+    /// GATK class with no nullary constructor. Keep Barclay and the JDK responsible
+    /// for rendering the exception chain and eliding common frames.
+    #[cfg(feature = "jdk-math")]
+    pub(crate) fn checkSingleReadFilterDescriptor(env: &mut JNIEnv, packages: &str) -> Result<()> {
+        use crate::java_stack_trace::{add_frames, diagnostic, Site};
+        const PARSER: &str = "org.broadinstitute.barclay.argparser.CommandLineArgumentParser";
+        const PROGRAM: &str = "org.broadinstitute.hellbender.cmdline.CommandLineProgram";
+        const FILTER: &str = "org.broadinstitute.hellbender.cmdline.GATKPlugin.GATKReadFilterPluginDescriptor";
+        let Some(plugin) = missingConstructor(packages) else { return Ok(()) };
+        env.with_local_frame(96, |env| -> Result<()> {
+            let parser = |method, line| Site::new(PARSER, method, "CommandLineArgumentParser.java", line);
+            let descriptor = |line| Site::new(FILTER, "createInstanceForPlugin", "GATKReadFilterPluginDescriptor.java", line);
+            let program = |method, line| Site::new(PROGRAM, method, "CommandLineProgram.java", line);
+            let call = [descriptor(160), descriptor(25), parser("findPluginsForDescriptor", 385)];
+            let signature = env.new_string(format!("{plugin}.<init>()"))?;
+            let missing = env.new_object("java/lang/NoSuchMethodException", "(Ljava/lang/String;)V", &[(&signature).into()])?;
+            add_frames(env, &missing, &[
+                Site::java_base("java.lang.Class", "getConstructor0", "Class.java", 3587),
+                Site::java_base("java.lang.Class", "newInstance", "Class.java", 628),
+            ])?;
+            add_frames(env, &missing, &call)?;
+
+            let name = env.new_string(plugin)?;
+            let cause = env.new_object("java/lang/InstantiationException", "(Ljava/lang/String;)V", &[(&name).into()])?;
+            env.call_method(&cause, "initCause", "(Ljava/lang/Throwable;)Ljava/lang/Throwable;", &[(&missing).into()])?;
+            Site::java_base("java.lang.Class", "newInstance", "Class.java", 641).attach(env, &cause)?;
+            add_frames(env, &cause, &call)?;
+
+            let description = constructorMessage(plugin);
+            let message = env.new_string(&description)?;
+            let exception = env.new_object(
+                "org/broadinstitute/barclay/argparser/CommandLineException$CommandLineParserInternalException",
+                "(Ljava/lang/String;Ljava/lang/Throwable;)V",
+                &[(&message).into(), (&cause).into()],
+            )?;
+            parser("findPluginsForDescriptor", 388).attach(env, &exception)?;
+            env.throw(jni::objects::JThrowable::from(exception))?;
+            let [_, run, entry, main] = crate::command_line_program::commandLineCallerSites();
+            Err(diagnostic(env, Failure(3, description), &[
+                parser("lambda$createCommandLinePluginArgumentDefinitions$1", 368),
+                Site::java_base("java.util.Collections$SingletonList", "forEach", "Collections.java", 4967),
+                parser("createCommandLinePluginArgumentDefinitions", 364),
+                parser("<init>", 126),
+                program("getCommandLineParser", 493),
+                program("parseArgs", 244),
+                program("instanceMain", 218),
+                run, entry, main,
+            ]))
+        })
     }
 
     fn list<'j>(env: &mut JNIEnv<'j>, values: &[String]) -> Result<JObject<'j>> {
@@ -186,6 +250,51 @@ pub(crate) mod header {
         fn isDefault(&self, name: &str) -> bool {
             self.defaults().any(|n| n == name)
         }
+        /// Explicit filters are looked up in allDiscoveredReadFilters, even if
+        /// the descriptor also owns a default instance with the same name.
+        /// Barclay allows a default through validation when a restricted package
+        /// scan omits it. Only makeReadFilter then attempts to use the null entry.
+        #[cfg(feature = "jdk-math")]
+        pub(crate) fn checkUserEnabledInstances(&self) -> Result<()> {
+            let missing = |name: &String| {
+                self.isDefault(name) && !self.discovered.contains(&name.as_str())
+            };
+            // getUserEnabledInstances negates immediately. A non-inverted null
+            // only fails later in CountingReadFilter.fromList when headers are set.
+            let inverted = self.userEnabledInvertedReadFilterNames.iter().any(missing);
+            if !inverted && !self.userEnabledReadFilterNames.iter().any(missing) {
+                return Ok(());
+            }
+            use crate::java_stack_trace::{CallerScope, Site};
+            const FILTER: &str = "org.broadinstitute.hellbender.cmdline.GATKPlugin.GATKReadFilterPluginDescriptor";
+            const COUNTING: &str = "org.broadinstitute.hellbender.engine.filters.CountingReadFilter";
+            let descriptor = |method, line| Site::new(FILTER, method, "GATKReadFilterPluginDescriptor.java", line);
+            let each = Site::java_base("java.util.ArrayList", "forEach", "ArrayList.java", 1511);
+            let failure = if inverted {
+                Failure(3, r#"java.lang.NullPointerException: Cannot invoke "org.broadinstitute.hellbender.engine.filters.ReadFilter.negate()" because the return value of "java.util.Map.get(Object)" is null"#.into())
+                    .at_runtime(&[
+                        descriptor("lambda$getUserEnabledInstances$6", 229),
+                        each,
+                        descriptor("getUserEnabledInstances", 228),
+                        descriptor("getResolvedInstances", 212),
+                        descriptor("getMergedReadFilter", 445),
+                    ])
+            } else {
+                Failure(3, r#"java.lang.NullPointerException: Cannot invoke "org.broadinstitute.hellbender.engine.filters.ReadFilter.setHeader(htsjdk.samtools.SAMFileHeader)" because "f" is null"#.into())
+                    .at_runtime(&[
+                        Site::new(COUNTING, "lambda$fromList$0", "CountingReadFilter.java", 56),
+                        each,
+                        Site::new(COUNTING, "fromList", "CountingReadFilter.java", 56),
+                        descriptor("getMergedReadFilter", 446),
+                    ])
+            };
+            Err(failure.at_runtime(&[
+                descriptor("getMergedCountingReadFilter", 421),
+                Site::new("org.broadinstitute.hellbender.engine.GATKTool", "makeReadFilter", "GATKTool.java", 290),
+                Site::new("org.broadinstitute.hellbender.engine.ReadWalker", "traverse", "ReadWalker.java", 96),
+            ]).at_callers(&CallerScope::frames()))
+        }
+
         fn getAllUserEnabledReadFilterNames(&self) -> Vec<String> {
             self.userEnabledReadFilterNames
                 .iter()

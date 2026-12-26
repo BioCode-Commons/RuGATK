@@ -105,14 +105,7 @@ impl<F: Feature> FeatureSink<F> for FeatureOutputStream<F> {
                 w.close().map_err(err)?;
                 let idx = index.finalizeIndex(w.getPosition()).map_err(err)?;
                 let write = || idx.writeBasedOnFeaturePath(&self.featurePath).map_err(err);
-                #[cfg(feature = "gkl-bgzf")]
-                {
-                    crate::gkl_bgzf::index(write)
-                }
-                #[cfg(not(feature = "gkl-bgzf"))]
-                {
-                    write()
-                }
+                crate::gkl_bgzf::with_compression(crate::gkl_bgzf::Level::Launcher, false, write)
             }
         }
     }

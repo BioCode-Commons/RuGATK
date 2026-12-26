@@ -46,6 +46,7 @@ const OPTIONS: &[Spec<'static>] = &[
     Spec::new("interval-merging-rule", "imr", false, false),
     Spec::new("interval-padding", "ip", false, false),
     Spec::new("interval-exclusion-padding", "ixp", false, false),
+    Spec::new("tmp-dir", "", false, false),
     Spec::new("QUIET", "", true, false),
     Spec::new("verbosity", "", false, false),
 ];
@@ -102,6 +103,7 @@ impl FeatureWalker {
         let parsed = CommandLineArgumentParser::new(&specs)
             .parseArguments(&raw)
             .map_err(|e| Failure(1, e.message))?;
+        crate::command_line_program_native::checkTempDir(parsed.get("tmp-dir"))?;
         let level = integer(&parsed, "compression-level", 4)?;
         if !(0..=9).contains(&level) {
             return Err(Failure(
@@ -117,35 +119,12 @@ impl FeatureWalker {
                 &parsed,
             )
         };
-        #[cfg(feature = "gkl-bgzf")]
-        {
-            crate::gkl_bgzf::run(body)
-        }
-        #[cfg(not(feature = "gkl-bgzf"))]
-        {
-            body()
-        }
+        crate::gkl_bgzf::with_compression(crate::gkl_bgzf::Level::Writer, false, body)
     }
 
-    fn initializeFeatures(
+    pub(crate) fn getBestAvailableSequenceDictionary(
         args: &ParsedArguments,
-        name: &str,
-        kind: DrivingType,
-        level: i32,
-    ) -> HtsResult<Self> {
-        let raw = args.get(name).ok_or_else(|| {
-            Failure(
-                1,
-                format!("Argument {name} was missing: Argument '{name}' is required"),
-            )
-        })?;
-        let file = HtsPath::new(raw).map_err(user)?;
-        let path = file.toPath().map_err(user)?;
-        let output = args
-            .get("output")
-            .map(HtsPath::new)
-            .transpose()
-            .map_err(user)?;
+    ) -> HtsResult<Option<SAMSequenceDictionary>> {
         let master = args
             .get("sequence-dictionary")
             .map(crate::reference_utils_native::loadFastaDictionary)
@@ -171,7 +150,29 @@ impl FeatureWalker {
                 )?;
             }
         }
-        let mut dictionary = master.or(reference);
+        Ok(master.or(reference))
+    }
+
+    fn initializeFeatures(
+        args: &ParsedArguments,
+        name: &str,
+        kind: DrivingType,
+        level: i32,
+    ) -> HtsResult<Self> {
+        let raw = args.get(name).ok_or_else(|| {
+            Failure(
+                1,
+                format!("Argument {name} was missing: Argument '{name}' is required"),
+            )
+        })?;
+        let file = HtsPath::new(raw).map_err(user)?;
+        let path = file.toPath().map_err(user)?;
+        let output = args
+            .get("output")
+            .map(HtsPath::new)
+            .transpose()
+            .map_err(user)?;
+        let mut dictionary = Self::getBestAvailableSequenceDictionary(args)?;
         let isCounts = raw.ends_with(".counts.tsv") || raw.ends_with(".counts.tsv.gz");
         let lower = raw.to_ascii_lowercase();
         let bci = lower.ends_with(".rd.bci");
@@ -242,17 +243,12 @@ impl FeatureWalker {
                     dictionary = Some(Self::indexDictionary(&idx)?);
                 }
             }
-            let dict = dictionary.as_ref().or_else(|| if bci { header.getDictionary() } else { None })
-                .ok_or_else(|| user("We require a sequence dictionary from a reference, a source of reads, or a source of variants to process intervals.  Since reference and reads files generally contain sequence dictionaries, this error most commonly occurs for VariantWalkers that do not require a reference or reads.  You can fix the problem by passing a reference file with a sequence dictionary via the -R argument or you can run the tool UpdateVCFSequenceDictionary on your vcf."))?;
-            if !bci && !compressed && !PathBuf::from(format!("{}.idx", path.display())).exists() {
-                return Err(user(format!("Input {raw} must support random access to enable traversal by intervals. If it's a file, please index it using the bundled tool IndexFeatureFile")));
-            }
-            let specs = args
-                .values("intervals")
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>();
-            Some(resolveIntervals(&specs, args, dict)?)
+            let dict = dictionary
+                .as_ref()
+                .or_else(|| if bci { header.getDictionary() } else { None });
+            let indexed =
+                bci || compressed || PathBuf::from(format!("{}.idx", path.display())).exists();
+            Some(Self::resolveFeatureIntervals(args, dict, indexed, raw)?)
         } else {
             None
         };
@@ -267,7 +263,26 @@ impl FeatureWalker {
         })
     }
 
-    fn indexDictionary(index: &impl Index) -> HtsResult<SAMSequenceDictionary> {
+    pub(crate) fn resolveFeatureIntervals(
+        args: &ParsedArguments,
+        dictionary: Option<&SAMSequenceDictionary>,
+        indexed: bool,
+        raw: &str,
+    ) -> HtsResult<Vec<SimpleInterval>> {
+        let dict = dictionary
+            .ok_or_else(|| user("We require a sequence dictionary from a reference, a source of reads, or a source of variants to process intervals.  Since reference and reads files generally contain sequence dictionaries, this error most commonly occurs for VariantWalkers that do not require a reference or reads.  You can fix the problem by passing a reference file with a sequence dictionary via the -R argument or you can run the tool UpdateVCFSequenceDictionary on your vcf."))?;
+        if !indexed {
+            return Err(user(format!("Input {raw} must support random access to enable traversal by intervals. If it's a file, please index it using the bundled tool IndexFeatureFile")));
+        }
+        let specs = args
+            .values("intervals")
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        resolveIntervals(&specs, args, dict)
+    }
+
+    pub(crate) fn indexDictionary(index: &impl Index) -> HtsResult<SAMSequenceDictionary> {
         let mut dict = SAMSequenceDictionary::new();
         for name in index.getSequenceNames() {
             dict.addSequence(SAMSequenceRecord::new(name, 0).map_err(user)?)

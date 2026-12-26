@@ -1,5 +1,6 @@
 //! Compare a BAM/CRAM or VCF dictionary against one or more reference FASTAs.
 #![allow(non_snake_case)]
+#[cfg(feature = "htsjdk-jni")]
 use crate::{
     command_line_program::{self as program, Argument, Cardinality},
     gatk_tool::{cli::Options as EngineOptions, GATKTool},
@@ -12,28 +13,37 @@ use crate::{
     sequence_dictionary_utils::{compareDictionaries, SequenceDictionaryCompatibility},
     table_writer::TableWriter,
 };
+#[cfg(feature = "htsjdk-jni")]
 use jni::{
     objects::{GlobalRef, JObject},
     JNIEnv,
 };
+#[cfg(feature = "htsjdk-jni")]
 use std::{collections::HashSet, process::ExitCode};
 
+#[cfg(feature = "htsjdk-jni")]
 const TOOL: &str = "CheckReferenceCompatibility";
+#[cfg(feature = "htsjdk-jni")]
 const OWNER: &str = "org.broadinstitute.hellbender.tools.reference.CheckReferenceCompatibility";
+#[cfg(feature = "htsjdk-jni")]
 const SUMMARY:&str="Check a BAM/VCF for compatibility against specified references and output a tab-delimited table detailing the compatibility status and relevant information about the status.";
+#[cfg(feature = "htsjdk-jni")]
 const COLUMNS: &[&str] = &["Reference", "Compatibility", "Summary"];
+#[cfg(feature = "htsjdk-jni")]
 const FIELDS:&[Argument]=&[
     Argument{name:"references-to-compare",short:"refcomp",kind:"GATKPath",cardinality:Cardinality::ManyRequired,doc:"Reference sequence file(s) to compare."},
     Argument{name:"variant",short:"V",kind:"GATKPath",cardinality:Cardinality::Optional,doc:"A VCF file containing variants"},
     Argument{name:"output",short:"O",kind:"GATKPath",cardinality:Cardinality::Optional,doc:"If specified, output reference sequence table in TSV format to this file. Otherwise print it to stdout."},
     Argument{name:"input",short:"I",kind:"GATKPath",cardinality:Cardinality::ManyOptional,doc:"BAM/SAM/CRAM file containing reads"},
 ];
+#[cfg(feature = "htsjdk-jni")]
 struct Options {
     references: Vec<GlobalRef>,
     vcfPath: Option<GlobalRef>,
     output: Option<GlobalRef>,
     engine: EngineOptions,
 }
+#[cfg(feature = "htsjdk-jni")]
 impl Options {
     fn parse(
         env: &mut JNIEnv,
@@ -87,6 +97,7 @@ impl Options {
         })
     }
 }
+#[cfg(feature = "htsjdk-jni")]
 struct CheckReferenceCompatibility {
     queryDictionary: GlobalRef,
     queryDictionaryPath: Reference,
@@ -98,6 +109,7 @@ struct CompatibilityRecord {
     compatibilityStatus: &'static str,
     summary: String,
 }
+#[cfg(feature = "htsjdk-jni")]
 fn putDictionary(
     env: &mut JNIEnv,
     dicts: &mut Dictionaries,
@@ -113,6 +125,7 @@ fn putDictionary(
     dicts.push((path, dict));
     Ok(())
 }
+#[cfg(feature = "htsjdk-jni")]
 fn checkedHeaderError(class: Option<&str>) -> Failure {
     use crate::java_stack_trace::Site;
     const VCF: &str = "htsjdk.variant.vcf.VCFHeader";
@@ -182,6 +195,7 @@ fn checkedHeaderError(class: Option<&str>) -> Failure {
     .into_iter()
     .fold(Failure(3, msg), |error, site| site.native(error))
 }
+#[cfg(feature = "htsjdk-jni")]
 impl CheckReferenceCompatibility {
     fn initializeSequenceDictionaryForInput<'j>(
         env: &mut JNIEnv<'j>,
@@ -432,6 +446,7 @@ impl CheckReferenceCompatibility {
         Ok(())
     }
 }
+#[cfg(feature = "htsjdk-jni")]
 fn execute<'j>(env: &mut JNIEnv<'j>, opts: &Options) -> HtsResult<()> {
     program::toolInfo(env, OWNER, "Initializing engine")?;
     let mut engine = None;
@@ -460,6 +475,7 @@ fn execute<'j>(env: &mut JNIEnv<'j>, opts: &Options) -> HtsResult<()> {
     let closed = engine.map_or(Ok(()), |e| e.close(env));
     result.and(shutdown).and(closed)
 }
+#[cfg(feature = "htsjdk-jni")]
 fn instanceMain(env: &mut JNIEnv, raw: Vec<String>, embedded: bool) -> HtsResult<()> {
     let config = crate::config_factory::initializeConfigurationsFromCommandLineArgs(env, &raw)?;
     if raw
@@ -559,6 +575,7 @@ fn instanceMain(env: &mut JNIEnv, raw: Vec<String>, embedded: bool) -> HtsResult
     result.and(done)
 }
 
+#[cfg(feature = "htsjdk-jni")]
 pub fn run_os(args: &[impl AsRef<std::ffi::OsStr>]) -> ExitCode {
     match crate::htsjdk_io::variant_command().and_then(|mut worker| {
         worker
@@ -580,6 +597,7 @@ pub fn run_os(args: &[impl AsRef<std::ffi::OsStr>]) -> ExitCode {
     }
 }
 
+#[cfg(feature = "htsjdk-jni")]
 pub fn run_worker_os(env: &mut JNIEnv, args: &[std::ffi::OsString]) -> ExitCode {
     program::run_command_in_jvm(env, args, false, instanceMain).unwrap_or_else(
         |crate::reference_types::DetailedFailure(code, msg, _)| {
@@ -587,4 +605,322 @@ pub fn run_worker_os(env: &mut JNIEnv, args: &[std::ffi::OsString]) -> ExitCode 
             ExitCode::from(code)
         },
     )
+}
+
+#[cfg(feature = "jvm-free")]
+pub use native::run_os;
+
+#[cfg(feature = "jvm-free")]
+mod native {
+    use super::CompatibilityRecord;
+    use crate::{
+        compare_references::column,
+        failure::{Failure, HtsResult},
+        gatk_tool_native::sequences,
+        queryname_sam::{exception, run_cli},
+        read_walker_native::open_reader,
+        reference_context_native::ReferenceContext,
+        reference_pair::{ReferencePair, Status},
+        reference_sequence_table::{
+            Dictionaries, MD5CalculationMode, Reference, ReferenceSequenceTable,
+        },
+        sequence_dictionary_utils::{compareDictionaries, SequenceDictionaryCompatibility},
+        variant_walker::native::{open, user},
+    };
+    use ruhtsjdk::htsjdk::{
+        io::{HtsPath, IOPath},
+        samtools::{SAMSequenceDictionary, SamReader},
+    };
+    use rupicard_barclay::argparser::command_line_argument_parser::{
+        ArgumentSpec as Spec, ParsedArguments,
+    };
+    use std::{
+        collections::HashSet,
+        ffi::OsStr,
+        fs::File,
+        io::{self, BufWriter, Write},
+        path::PathBuf,
+        process::ExitCode,
+    };
+
+    fn path(raw: &str) -> HtsResult<PathBuf> {
+        let spec = HtsPath::new(raw).map_err(user)?;
+        Ok(spec.toPath().map_err(user)?.to_owned())
+    }
+    fn reference(raw: &str) -> HtsResult<Reference> {
+        let path = path(raw)?;
+        let name = path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .ok_or("Missing reference filename")?
+            .to_owned();
+        Ok(Reference { path, name })
+    }
+
+    struct CheckReferenceCompatibility {
+        dictionaries: Dictionaries,
+        md5sPresent: bool,
+    }
+    impl CheckReferenceCompatibility {
+        fn dictionaryHasMD5s(dict: &SAMSequenceDictionary) -> bool {
+            dict.getSequences().iter().all(|s| s.getMd5().is_some())
+        }
+        fn initializeSequenceDictionaryForInput(args: &ParsedArguments<'_>) -> HtsResult<Self> {
+            let input = args.values("input");
+            let variant = args.get("variant");
+            let mut dictionaries = Dictionaries::new();
+            let has_input = !input.is_empty() || variant.is_some();
+            let reference_path = args.get("reference").map(path).transpose()?;
+            let supplied_reference = reference_path
+                .as_deref()
+                .map(ReferenceContext::new)
+                .transpose()?;
+            let validate_intervals = |reads: Option<&SAMSequenceDictionary>| -> HtsResult<()> {
+                if args.values("intervals").is_empty()
+                    && args.values("exclude-intervals").is_empty()
+                {
+                    return Ok(());
+                }
+                // GATKTool initializes intervals before this tool opens its independent
+                // VCF and -refcomp dictionaries. They cannot supply traversal bounds.
+                let dictionary=match supplied_reference.as_ref() {
+                    Some(ctx)=>ctx.getSequenceDictionary()?,
+                    None=>reads.ok_or_else(||user("We require a sequence dictionary from a reference, a source of reads, or a source of variants to process intervals.  Since reference and reads files generally contain sequence dictionaries, this error most commonly occurs for VariantWalkers that do not require a reference or reads.  You can fix the problem by passing a reference file with a sequence dictionary via the -R argument or you can run the tool UpdateVCFSequenceDictionary on your vcf."))?,
+                };
+                let specs: Vec<_> = args
+                    .values("intervals")
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                crate::required_interval_argument_collection::resolveIntervals(
+                    &specs, args, dictionary,
+                )?;
+                Ok(())
+            };
+            if input.is_empty() {
+                validate_intervals(None)?;
+            }
+            if let Some(raw) = input.first() {
+                let stringency = args.get("read-validation-stringency").unwrap_or("SILENT");
+                if !matches!(stringency, "STRICT" | "LENIENT" | "SILENT") {
+                    return Err(Failure(1,format!("Argument read-validation-stringency has a bad value: {stringency}. '{stringency}' is not a valid value for ValidationStringency. Allowed values are Possible values: {{STRICT, LENIENT, SILENT}} ")));
+                }
+                // NoValidationCollection permits an input dictionary to differ from the reference.
+                let mut reader = open_reader(
+                    raw,
+                    args.get("read-index"),
+                    reference_path.as_deref(),
+                    stringency,
+                    true,
+                )?;
+                let header = reader.getFileHeader().ok_or("Missing read header")?;
+                validate_intervals(Some(header.getSequenceDictionary()))?;
+                if variant.is_some() {
+                    return Err(user(
+                        "Bad input: Both BAM and VCF specified. Tool analyzes one input at a time.",
+                    ));
+                }
+                if input.len() > 1 {
+                    return Err(user("Bad input: Tool analyzes one reads input at a time."));
+                }
+                let dict = header.getSequenceDictionary().clone();
+                reader.close().map_err(|e| exception(e.className(), e))?;
+                dictionaries.push((reference(raw)?, dict));
+            } else if let Some(raw) = variant {
+                let spec = reference(raw)?;
+                let mut reader = match open(spec.path.to_str().ok_or("Invalid VCF path")?, false) {
+                    Ok(reader) => reader,
+                    Err(e) => {
+                        // Preserve FeatureManager's codec-selection error on non-variant
+                        // input, without another header read on the successful path.
+                        if spec.path.is_file() {
+                            let file = HtsPath::new(raw).map_err(user)?;
+                            crate::feature_manager_native::getCodecForFile(file.getURIString())?;
+                        }
+                        return Err(e);
+                    }
+                };
+                let dict = reader.getHeader().getSequenceDictionary().map_err(user)?;
+                reader.close().map_err(user)?;
+                let dict=dict.ok_or_else(||exception("java.lang.NullPointerException","Cannot invoke \"htsjdk.samtools.SAMSequenceDictionary.getSequences()\" because \"dictionary\" is null"))?;
+                dictionaries.push((spec, dict));
+            }
+            if let Some(ctx) = supplied_reference {
+                ctx.close()?;
+            }
+            let md5sPresent = dictionaries
+                .first()
+                .is_some_and(|(_, q)| Self::dictionaryHasMD5s(q));
+            for raw in args.values("references-to-compare") {
+                let spec = reference(raw)?;
+                let ctx = ReferenceContext::new(&spec.path)?;
+                let dict = ctx.getSequenceDictionary()?.clone();
+                ctx.close()?;
+                if let Some((_, entry)) = dictionaries.iter_mut().find(|(r, _)| r.path == spec.path)
+                {
+                    *entry = dict;
+                } else {
+                    dictionaries.push((spec, dict));
+                }
+            }
+            if !has_input {
+                return Err(user("Bad input: No input provided."));
+            }
+            Ok(Self {
+                dictionaries,
+                md5sPresent,
+            })
+        }
+        fn getMissingSequencesIfSubset(
+            query: &SAMSequenceDictionary,
+            dict: &SAMSequenceDictionary,
+        ) -> String {
+            // Compare actual names, not aliases recognized by getSequence().
+            let present: HashSet<_> = query
+                .getSequences()
+                .iter()
+                .filter_map(|s| s.getSequenceName())
+                .collect();
+            let missing: Vec<_> = dict
+                .getSequences()
+                .iter()
+                .filter_map(|s| s.getSequenceName())
+                .filter(|name| !present.contains(name))
+                .collect();
+            format!("[{}]", missing.join(", "))
+        }
+        fn evaluateCompatibilityWithMD5Table(
+            pair: &ReferencePair,
+            query: &SAMSequenceDictionary,
+            dict: &SAMSequenceDictionary,
+        ) -> HtsResult<CompatibilityRecord> {
+            let status = pair.getAnalysis();
+            let (label, summary) = if status.contains(&Status::EXACT_MATCH) {
+                (
+                    "COMPATIBLE",
+                    "The sequence dictionaries exactly match".to_owned(),
+                )
+            } else if status.len() == 1 && status.contains(&Status::SUBSET) {
+                let missing = Self::getMissingSequencesIfSubset(query, dict);
+                ("COMPATIBLE_SUBSET",format!("The sequence dictionary in {} is a subset of the {} reference sequence dictionary. Missing sequence(s): {missing}",pair.getRef1AsString(),pair.getRef2AsString()))
+            } else {
+                let list = status
+                    .iter()
+                    .map(|s| format!("{s:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                ("NOT_COMPATIBLE",format!("Status: [{list}]. Run CompareReferences tool for more information on reference differences."))
+            };
+            Ok(CompatibilityRecord {
+                reference: pair.getRef2AsString().to_owned(),
+                compatibilityStatus: label,
+                summary,
+            })
+        }
+        fn evaluateCompatibilityWithoutMD5(
+            query: &SAMSequenceDictionary,
+            querySequences: &[(String, i32)],
+            queryName: &str,
+            reference: &Reference,
+            dict: &SAMSequenceDictionary,
+        ) -> HtsResult<CompatibilityRecord> {
+            let status = compareDictionaries(&sequences(dict)?, querySequences, false);
+            let (label,summary)=match status {
+            SequenceDictionaryCompatibility::IDENTICAL=>("COMPATIBLE","All sequence names and lengths match in the sequence dictionaries. Since the MD5s are lacking, we can't confirm there aren't mismatching bases in the references.".into()),
+            SequenceDictionaryCompatibility::SUPERSET=>("COMPATIBLE_SUBSET",format!("All sequence names and lengths present in the sequence dictionaries match, but {} is a subset of {}. Missing sequence(s): {}. Since the MD5s are lacking, we can't confirm there aren't mismatching bases in the references.",queryName, reference.name, Self::getMissingSequencesIfSubset(query,dict))),
+            other=>("NOT_COMPATIBLE",format!("Status: {other:?}. Run CompareReferences tool for more information on reference differences.")),
+        };
+            Ok(CompatibilityRecord {
+                reference: reference.name.clone(),
+                compatibilityStatus: label,
+                summary,
+            })
+        }
+        fn traverse(self, args: &ParsedArguments<'_>) -> HtsResult<()> {
+            let warn = args.get("verbosity") != Some("ERROR");
+            let mut records = Vec::with_capacity(self.dictionaries.len() - 1);
+            let name = self.dictionaries[0].0.name.clone();
+            if self.md5sPresent {
+                let mut table =
+                    ReferenceSequenceTable::new(self.dictionaries, MD5CalculationMode::USE_DICT);
+                table.build(warn)?;
+                let dictionaries = table.referenceDictionaries();
+                let (key, query) = &dictionaries[0];
+                let pairs = table.compareAgainstKeyReference(key)?;
+                for (pair, (_, reference)) in pairs.iter().zip(&dictionaries[1..]) {
+                    records.push(Self::evaluateCompatibilityWithMD5Table(
+                        pair, query, reference,
+                    )?);
+                }
+            } else {
+                if warn {
+                    eprintln!("WARN  CheckReferenceCompatibility - Comparison lacking MD5. All comparisons based on sequence name and length, which could hide mismatching references.");
+                }
+                let query = &self.dictionaries[0].1;
+                let names = sequences(query)?;
+                for (r, dict) in &self.dictionaries[1..] {
+                    if !dict.equals(query) {
+                        records.push(Self::evaluateCompatibilityWithoutMD5(
+                            query, &names, &name, r, dict,
+                        )?);
+                    }
+                }
+            }
+            Self::writeOutput(&records, &name, args.get("output"))
+        }
+        fn writeOutput(
+            records: &[CompatibilityRecord],
+            name: &str,
+            output: Option<&str>,
+        ) -> HtsResult<()> {
+            fn write(
+                out: impl Write,
+                name: &str,
+                records: &[CompatibilityRecord],
+            ) -> io::Result<()> {
+                let mut w = BufWriter::new(out);
+                writeln!(w, "#Current Reference: {name}")?;
+                writeln!(w, "Reference\tCompatibility\tSummary")?;
+                for r in records {
+                    column(&mut w, &r.reference)?;
+                    write!(w, "\t{}\t", r.compatibilityStatus)?;
+                    column(&mut w, &r.summary)?;
+                    writeln!(w)?;
+                }
+                w.flush()
+            }
+            if let Some(raw) = output {
+                let target = path(raw)?;
+                File::create(&target).and_then(|f|write(f,name,records)).map_err(|e|{
+            let detail=if e.kind()==io::ErrorKind::NotFound {target.display().to_string()} else {format!("{}: {}",target.display(),e.to_string().split(" (os error ").next().unwrap_or(""))};
+            user(format!("Couldn't write file {raw} because Failed to write output table. with exception {detail}"))
+        })
+            } else {
+                write(io::stdout().lock(), name, records).map_err(user)
+            }
+        }
+    }
+    pub fn run_os(args: &[impl AsRef<OsStr>]) -> ExitCode {
+        let fields = [
+            Spec::new("references-to-compare", "refcomp", false, true).required(),
+            Spec::new("variant", "V", false, false),
+            Spec::new("input", "I", false, true).taggable(),
+            Spec::new("reference", "R", false, false).taggable(),
+            Spec::new("read-index", "", false, true),
+            Spec::new("intervals", "L", false, true).suppress_file_expansion(),
+            Spec::new("exclude-intervals", "XL", false, true).suppress_file_expansion(),
+            Spec::new("interval-padding", "ip", false, false),
+            Spec::new("interval-exclusion-padding", "ixp", false, false),
+            Spec::new("interval-set-rule", "isr", false, false),
+            Spec::new("interval-merging-rule", "imr", false, false),
+            Spec::new("read-validation-stringency", "VS", false, false),
+            Spec::new("output", "O", false, false),
+            Spec::new("tmp-dir", "", false, false),
+            Spec::new("QUIET", "", true, false),
+            Spec::new("verbosity", "", false, false),
+        ];
+        run_cli(args, &fields, |args| {
+            CheckReferenceCompatibility::initializeSequenceDictionaryForInput(args)?.traverse(args)
+        })
+    }
 }

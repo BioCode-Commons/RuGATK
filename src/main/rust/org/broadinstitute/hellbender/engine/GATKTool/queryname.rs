@@ -1,4 +1,4 @@
-//! Shared queryname SAM input and output for the GATK 4.7.0.0 QC walkers.
+//! Shared SAM input and output for the GATK 4.7.0.0 read walkers.
 #![allow(non_snake_case)]
 use crate::{
     failure::{Failure, HtsResult},
@@ -48,44 +48,76 @@ pub(crate) fn unsupported(message: &str) -> Failure {
 // Barclay serializes explicitly set fields in declaration order, then the defaults.
 // None denotes a field with no default string in the @PG CL attribute.
 fn getCommandLine(tool: &str, args: &ParsedArguments<'_>) -> String {
+    getCommandLineWith(
+        tool,
+        args,
+        &[
+            ("unmapped-sam", None),
+            ("output", None),
+            ("read-tags", None),
+            ("split-sample", (tool == "SplitReads").then_some("false")),
+            (
+                "split-read-group",
+                (tool == "SplitReads").then_some("false"),
+            ),
+            (
+                "split-library-name",
+                (tool == "SplitReads").then_some("false"),
+            ),
+            (
+                "ref-base-quality",
+                (tool == "ReadAnonymizer").then_some("60"),
+            ),
+            (
+                "use-simple-cigar",
+                (tool == "ReadAnonymizer").then_some("false"),
+            ),
+            ("intervals", None),
+            ("exclude-intervals", None),
+            ("interval-set-rule", Some("UNION")),
+            ("interval-padding", Some("0")),
+            ("interval-exclusion-padding", Some("0")),
+            ("interval-merging-rule", Some("ALL")),
+            ("input", None),
+            ("read-index", None),
+            ("read-validation-stringency", Some("SILENT")),
+            ("reference", None),
+            ("seconds-between-progress-updates", Some("10.0")),
+            ("disable-sequence-dictionary-validation", Some("false")),
+            ("create-output-bam-index", Some("true")),
+            ("create-output-bam-md5", Some("false")),
+            ("output-cram-version", Some("3.1")),
+            ("create-output-variant-index", Some("true")),
+            ("create-output-variant-md5", Some("false")),
+            ("max-variants-per-shard", Some("0")),
+            ("lenient", Some("false")),
+            ("add-output-sam-program-record", Some("true")),
+            ("add-output-vcf-command-line", Some("true")),
+            ("cloud-prefetch-buffer", Some("40")),
+            ("cloud-index-prefetch-buffer", Some("-1")),
+            ("disable-bam-index-caching", Some("false")),
+            ("sites-only-vcf-output", Some("false")),
+            ("tmp-dir", None),
+        ],
+    )
+}
+
+pub(crate) fn getCommandLineWith(
+    tool: &str,
+    args: &ParsedArguments<'_>,
+    declarations: &[(&str, Option<&str>)],
+) -> String {
     let mut command = tool.to_owned();
     let mut defaults = String::new();
-    let mapping = tool == "PrintDistantMates"
-        && args
-            .values("read-filter")
-            .iter()
-            .chain(args.values("inverted-read-filter"))
-            .any(|s| s == "MappingQualityReadFilter");
-    for (key, default) in [
-        ("unmapped-sam", None),
-        ("output", None),
-        ("read-tags", None),
-        ("intervals", None),
-        ("exclude-intervals", None),
-        ("interval-set-rule", Some("UNION")),
-        ("interval-padding", Some("0")),
-        ("interval-exclusion-padding", Some("0")),
-        ("interval-merging-rule", Some("ALL")),
-        ("input", None),
-        ("read-index", None),
-        ("read-validation-stringency", Some("SILENT")),
-        ("reference", None),
-        ("seconds-between-progress-updates", Some("10.0")),
-        ("disable-sequence-dictionary-validation", Some("false")),
-        ("create-output-bam-index", Some("true")),
-        ("create-output-bam-md5", Some("false")),
-        ("output-cram-version", Some("3.1")),
-        ("create-output-variant-index", Some("true")),
-        ("create-output-variant-md5", Some("false")),
-        ("max-variants-per-shard", Some("0")),
-        ("lenient", Some("false")),
-        ("add-output-sam-program-record", Some("true")),
-        ("add-output-vcf-command-line", Some("true")),
-        ("cloud-prefetch-buffer", Some("40")),
-        ("cloud-index-prefetch-buffer", Some("-1")),
-        ("disable-bam-index-caching", Some("false")),
-        ("sites-only-vcf-output", Some("false")),
-        ("tmp-dir", None),
+    let active = |name: &str| {
+        (name == "MateDistantReadFilter" && tool == "PrintDistantMates")
+            || args
+                .values("read-filter")
+                .iter()
+                .chain(args.values("inverted-read-filter"))
+                .any(|s| s == name)
+    };
+    for (key, default) in declarations.iter().copied().chain([
         ("verbosity", Some("INFO")),
         ("QUIET", Some("false")),
         ("help", Some("false")),
@@ -100,16 +132,84 @@ fn getCommandLine(tool: &str, args: &ParsedArguments<'_>) -> String {
         ("disable-read-filter", None),
         ("disable-tool-default-read-filters", Some("false")),
         (
-            "mate-too-distant-length",
-            (tool == "PrintDistantMates").then_some("1000"),
+            "ambig-filter-frac",
+            active("AmbiguousBaseReadFilter").then_some("0.05"),
         ),
-        ("minimum-mapping-quality", mapping.then_some("10")),
+        ("ambig-filter-bases", None),
+        (
+            "mate-too-distant-length",
+            active("MateDistantReadFilter").then_some("1000"),
+        ),
+        ("library", None),
+        ("keep-reverse-strand-only", None),
+        (
+            "minimum-mapping-quality",
+            if tool == "CollectInsertSizeMetricsSpark" {
+                Some("0")
+            } else {
+                active("MappingQualityReadFilter").then_some("10")
+            },
+        ),
         ("maximum-mapping-quality", None),
-    ] {
+        (
+            "filter-too-short",
+            active("OverclippedReadFilter").then_some("30"),
+        ),
+        (
+            "dont-require-soft-clips-both-ends",
+            active("OverclippedReadFilter").then_some("false"),
+        ),
+        (
+            "max-clipped-bases",
+            active("ExcessiveEndClippedReadFilter").then_some("1000"),
+        ),
+        ("keep-intervals", None),
+        ("black-listed-lanes", None),
+        ("keep-read-group", None),
+        ("read-group-black-list", None),
+        ("max-soft-clipped-ratio", None),
+        ("max-soft-clipped-leading-trailing-ratio", None),
+        (
+            "max-fragment-length",
+            active("FragmentLengthReadFilter").then_some("1000000"),
+        ),
+        (
+            "min-fragment-length",
+            active("FragmentLengthReadFilter").then_some("0"),
+        ),
+        ("read-name", None),
+        ("sample", None),
+        ("read-filter-tag", None),
+        (
+            "read-filter-tag-comp",
+            active("ReadTagValueFilter").then_some("0.0"),
+        ),
+        (
+            "read-filter-tag-op",
+            active("ReadTagValueFilter").then_some("EQUAL"),
+        ),
+        ("max-read-length", None),
+        (
+            "min-read-length",
+            active("ReadLengthReadFilter").then_some("1"),
+        ),
+        ("platform-filter-name", None),
+        (
+            "read-filter-max-hmer",
+            active("FlowBasedTPAttributeValidReadFilter").then_some("12"),
+        ),
+    ]) {
         let values = args.values(key);
         if values.is_empty() {
             if let Some(value) = default {
                 defaults.push_str(&format!(" --{key} {value}"));
+            }
+        } else if key == "metric-accumulation-level" {
+            for level in crate::metric_accumulation_level::MetricAccumulationLevel::VALUES {
+                let value = level.name();
+                if values.iter().any(|v| v == value) {
+                    command.push_str(&format!(" --{key} {value}"));
+                }
             }
         } else {
             for value in values {
@@ -118,12 +218,49 @@ fn getCommandLine(tool: &str, args: &ParsedArguments<'_>) -> String {
                     "mate-too-distant-length"
                         | "interval-padding"
                         | "interval-exclusion-padding"
+                        | "ref-base-quality"
+                        | "width"
                         | "minimum-mapping-quality"
                         | "maximum-mapping-quality"
+                        | "ambig-filter-bases"
+                        | "filter-too-short"
+                        | "max-clipped-bases"
+                        | "min-fragment-length"
+                        | "max-fragment-length"
+                        | "max-read-length"
+                        | "min-read-length"
+                        | "read-filter-max-hmer"
                 ) {
                     use rupicard_jdk::java::lang::{integer::parseInt, j_str::JStr};
                     if let Ok(number) = parseInt(&JStr::from(value.as_str())) {
                         command.push_str(&format!(" --{key} {number}"));
+                        continue;
+                    }
+                }
+                if matches!(
+                    key,
+                    "histogram-plot-deviations-tolerance"
+                        | "ambig-filter-frac"
+                        | "max-soft-clipped-ratio"
+                        | "max-soft-clipped-leading-trailing-ratio"
+                ) {
+                    use rupicard_jdk::java::lang::{double, j_str::JStr};
+                    if let Ok(number) = double::parseDouble(&JStr::from(value.as_str())) {
+                        command.push_str(&format!(" --{key} {}", double::toString(number)));
+                        continue;
+                    }
+                }
+                if matches!(
+                    key,
+                    "read-filter-tag-comp" | "min-category-reads-percentage"
+                ) {
+                    if let Ok(number) =
+                        ruhtsjdk::htsjdk::samtools::util::FormatUtil::new().parseFloat(value)
+                    {
+                        command.push_str(&format!(
+                            " --{key} {}",
+                            rupicard_jdk::java::lang::double::floatToString(number)
+                        ));
                         continue;
                     }
                 }
@@ -135,11 +272,11 @@ fn getCommandLine(tool: &str, args: &ParsedArguments<'_>) -> String {
     command
 }
 
-fn getHeaderForSAMWriter(
+pub(crate) fn getHeaderForSAMWriter(
     tool: &str,
-    mut header: SAMFileHeader,
+    header: &mut SAMFileHeader,
     args: &ParsedArguments<'_>,
-) -> HtsResult<SAMFileHeader> {
+) -> HtsResult<()> {
     if args.get("add-output-sam-program-record") != Some("false") {
         let name = format!("GATK {tool}");
         let mut id = name.clone();
@@ -156,7 +293,13 @@ fn getHeaderForSAMWriter(
             .addProgramRecord(pg)
             .map_err(|e| exception("java.lang.IllegalArgumentException", e))?;
     }
-    Ok(header)
+    Ok(())
+}
+
+// Match SAMFileWriterFactory.makeWriter, including a file named ".cram".
+fn writesCRAM(path: &Path) -> bool {
+    ruhtsjdk::htsjdk::samtools::SamReaderType::CRAM_TYPE
+        .hasValidFileExtension(path.file_name().and_then(|s| s.to_str()))
 }
 
 pub(crate) fn createSAMWriter(
@@ -166,26 +309,97 @@ pub(crate) fn createSAMWriter(
     args: &ParsedArguments<'_>,
 ) -> HtsResult<FactorySAMFileWriter<'static>> {
     let path = Path::new(args.get("output").expect("required output"));
+    createSAMWriterAt(tool, presorted, args, path, || {
+        let mut header = header;
+        getHeaderForSAMWriter(tool, &mut header, args)?;
+        Ok(header)
+    })
+}
+
+// Keep the original directory in the command line recorded by SplitReads.
+pub(crate) fn createSAMWriterAt(
+    tool: &str,
+    presorted: bool,
+    args: &ParsedArguments<'_>,
+    path: &Path,
+    prepare_header: impl FnOnce() -> HtsResult<SAMFileHeader>,
+) -> HtsResult<FactorySAMFileWriter<'static>> {
+    use ruhtsjdk::htsjdk::samtools::cram::{common::CramVersions, structure::block::Block};
     let reference = args.get("reference").map(Path::new);
-    if path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("cram"))
-    {
-        if reference.is_none() {
-            return Err(Failure(2, "A reference file is required when using CRAM files.  A reference is specified with the -R command line argument.".into()));
-        }
-        return Err(unsupported("CRAM output"));
+    let cram = writesCRAM(path)
+        || path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("cram"));
+    if cram && reference.is_none() {
+        return Err(Failure(2, "A reference file is required when using CRAM files.  A reference is specified with the -R command line argument.".into()));
     }
-    let header = getHeaderForSAMWriter(tool, header, args)?;
+    let header = prepare_header()?;
+    // GATKTool calls ReadUtils.getCRAMVersion even for SAM and BAM.
+    let version = args.get("output-cram-version").unwrap_or("3.1");
+    let version = match version.trim_matches(|c| c <= ' ') {
+        "3.0" => CramVersions::CRAM_v3,
+        "3.1" => CramVersions::CRAM_v3_1,
+        _ => return Err(Failure(2, format!("Bad input: Unsupported CRAM version '{version}'. Supported values are '3.0' and '3.1'."))),
+    };
+    if cram {
+        if !matches!(
+            tool,
+            "PrintReads" | "UnmarkDuplicates" | "AddOriginalAlignmentTags"
+        ) {
+            return Err(unsupported("CRAM output"));
+        }
+        // The generic BZIP2 compressor has a different Huffman tie order.
+        // Fail before opening any output, index or checksum.
+        if !cfg!(feature = "apache-bzip2") {
+            return Err(unsupported(
+                "CRAM output (requires the apache-bzip2 feature)",
+            ));
+        }
+    }
     let mut factory = SAMFileWriterFactory::new();
     // GATKConfig.samjdk_compression_level() and the packaged launcher
     // choose 2 before HTSJDK initializes its static defaults.
-    factory.setCompressionLevel(2);
+    factory.setCompressionLevel(crate::gkl_bgzf::SAMJDK_COMPRESSION_LEVEL);
     // ReadUtils skips index creation for queryname-sorted outputs.
-    if tool == "PrintDistantMates" {
-        factory.setUseAsyncIo(true);
+    let read_walker = matches!(
+        tool,
+        "PrintDistantMates"
+            | "PrintReads"
+            | "UnmarkDuplicates"
+            | "AddOriginalAlignmentTags"
+            | "ReadAnonymizer"
+            | "FixMisencodedBaseQualityReads"
+            | "RevertBaseQualityScores"
+            | "SplitReads"
+            | "LeftAlignIndels"
+    );
+    if read_walker {
+        // Avoid handing each owned record to a second allocator for a
+        // direct, coordinate-preserving BAM traversal. Keep asynchronous
+        // writes on pre-existing paths, streams and tool-specific sorters.
+        let direct_bam = presorted
+            && matches!(
+                tool,
+                "PrintReads"
+                    | "UnmarkDuplicates"
+                    | "AddOriginalAlignmentTags"
+                    | "FixMisencodedBaseQualityReads"
+                    | "RevertBaseQualityScores"
+                    | "SplitReads"
+                    | "LeftAlignIndels"
+            )
+            && header.getSortOrder() == ruhtsjdk::htsjdk::samtools::SortOrder::coordinate
+            && path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("bam"))
+            && path
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        // ReadAnonymizer buffers records for sorting in its writer.
+        // A second queue would transfer each record twice.
+        factory.setUseAsyncIo(!direct_bam && tool != "ReadAnonymizer");
     }
-    let index = tool == "PrintDistantMates"
+    let index = read_walker
         && header.getSortOrder() == ruhtsjdk::htsjdk::samtools::SortOrder::coordinate
         && args.get("create-output-bam-index") != Some("false");
     factory
@@ -193,6 +407,20 @@ pub(crate) fn createSAMWriter(
         .setCreateMd5File(args.get("create-output-bam-md5") == Some("true"));
     if let Some(tmp) = args.get("tmp-dir") {
         factory.setTempDirectory(Some(Path::new(tmp)));
+    }
+    if cram {
+        factory
+            .getCRAMEncodingStrategyMut()
+            .setCramVersion(version)
+            .map_err(|e| exception("java.lang.IllegalArgumentException", e))?;
+        // The launcher's default level applies to file headers independently
+        // of the compression strategy chosen for data slices.
+        return Block::with_file_header_compression_level(
+            crate::gkl_bgzf::SAMJDK_COMPRESSION_LEVEL,
+            || factory.makeWriter(header, presorted, path, reference),
+        )
+        .map_err(|e| exception("htsjdk.samtools.util.RuntimeIOException", e))?
+        .map_err(writer_error);
     }
     factory
         .makeWriter(header, presorted, path, reference)
@@ -214,7 +442,7 @@ pub(crate) fn prepareSAMInput(
     };
     if !output
         .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("sam"))
+        .is_some_and(|e| e.eq_ignore_ascii_case("sam") || e.eq_ignore_ascii_case("bam"))
         || !matches!(output.try_exists(), Ok(false))
         || !Path::new(input)
             .metadata()
@@ -270,24 +498,6 @@ pub(crate) fn openAligned(
         stringency,
         args.get("disable-bam-index-caching") != Some("true"),
     )?;
-    // Java File.lastModified() is 0 for an explicitly named missing index.
-    // A sequential scan still proceeds. The normal stale-file warning for
-    // existing indices is handled by RuHTSJDK itself.
-    if let Some(index) = args.get("read-index") {
-        if Path::new(input)
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("bam"))
-            && Path::new(index).try_exists().is_ok_and(|exists| !exists)
-        {
-            if let (Ok(index), Ok(bam)) = (std::path::absolute(index), std::path::absolute(input)) {
-                eprintln!(
-                    "WARNING: BAM index file {} is older than BAM {}",
-                    index.display(),
-                    bam.display()
-                );
-            }
-        }
-    }
     let header = aligned
         .getFileHeader()
         .ok_or("Missing read header")?
@@ -326,6 +536,15 @@ pub(crate) fn run_cli(
     options: &[Spec<'static>],
     execute: impl FnOnce(&ParsedArguments<'_>) -> HtsResult<()>,
 ) -> ExitCode {
+    run_cli_with_level(args, options, crate::gkl_bgzf::Level::Writer, execute)
+}
+
+pub(crate) fn run_cli_with_level(
+    args: &[impl AsRef<OsStr>],
+    options: &[Spec<'static>],
+    level: crate::gkl_bgzf::Level,
+    execute: impl FnOnce(&ParsedArguments<'_>) -> HtsResult<()>,
+) -> ExitCode {
     let run = || -> HtsResult<()> {
         let tokens = args
             .iter()
@@ -339,14 +558,27 @@ pub(crate) fn run_cli(
         let parsed = CommandLineArgumentParser::new(options)
             .parseArguments(&tokens)
             .map_err(|e| Failure(1, e.to_string()))?;
-        #[cfg(feature = "gkl-bgzf")]
-        if parsed.get("use-jdk-deflater") != Some("true") {
-            return crate::gkl_bgzf::run(|| execute(&parsed));
-        }
-        #[cfg(feature = "htsjdk-libdeflate")]
-        return crate::gkl_bgzf::run_htsjdk(|| execute(&parsed));
-        #[cfg(not(feature = "htsjdk-libdeflate"))]
-        execute(&parsed)
+        crate::command_line_program_native::checkTempDir(parsed.get("tmp-dir"))?;
+        crate::gkl_bgzf::with_compression(
+            level,
+            parsed.get("use-jdk-deflater") == Some("true"),
+            || {
+                #[cfg(feature = "apache-bzip2")]
+                if parsed
+                    .get("output")
+                    .is_some_and(|s| writesCRAM(Path::new(s)))
+                {
+                    use ruhtsjdk::htsjdk::samtools::cram::compression::BZIP2ExternalCompressor;
+                    use rupicard_commons_compress::BZip2CompressorOutputStream;
+                    // HTSJDK's CRAM writer stays on this thread until close.
+                    return BZIP2ExternalCompressor::with_encoder(
+                        BZip2CompressorOutputStream::compress,
+                        || execute(&parsed),
+                    );
+                }
+                execute(&parsed)
+            },
+        )
     };
     match run() {
         Ok(()) => ExitCode::SUCCESS,

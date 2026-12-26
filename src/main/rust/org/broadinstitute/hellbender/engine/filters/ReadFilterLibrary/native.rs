@@ -20,7 +20,7 @@ mod excessive_end;
 #[path = "../flow/ReadGroupHasFlowOrderReadFilter.rs"]
 mod flow;
 #[path = "../MetricsReadFilter.rs"]
-mod metrics;
+pub(crate) mod metrics;
 #[path = "../NotOpticalDuplicateReadFilter.rs"]
 mod optical;
 #[path = "../OverclippedReadFilter.rs"]

@@ -29,7 +29,7 @@ const OPTIONS: &[Spec<'static>] = &[
     Spec::new("VALIDATION_STRINGENCY", "", false, false),
     Spec::new("QUIET", "", true, false),
     Spec::new("verbosity", "verbosity", false, false),
-    Spec::new("tmp-dir", "", false, true),
+    Spec::new("tmp-dir", "", false, false),
     Spec::new("use-jdk-deflater", "jdk-deflater", true, false),
     Spec::new("use-jdk-inflater", "jdk-inflater", true, false),
 ];
@@ -155,6 +155,7 @@ fn parse(args: &[impl AsRef<OsStr>]) -> HtsResult<(Vec<&str>, ParsedArguments<'s
     let parsed = CommandLineArgumentParser::new(OPTIONS)
         .parseArguments(&options)
         .map_err(|e| Failure(1, e.to_string()))?;
+    crate::command_line_program_native::checkTempDir(parsed.get("tmp-dir"))?;
     if files.len() < 2 {
         return Err("Argument Positional Argument was missing: At least 2 positional arguments must be specified.".into());
     }

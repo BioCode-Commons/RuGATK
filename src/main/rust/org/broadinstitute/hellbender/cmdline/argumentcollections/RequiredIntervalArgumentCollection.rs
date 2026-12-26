@@ -65,6 +65,14 @@ pub(crate) fn resolveIntervals(
     args: &ParsedArguments,
     dictionary: &SAMSequenceDictionary,
 ) -> HtsResult<Vec<SimpleInterval>> {
+    collectionWithFiles(specs, args, dictionary)?.getTraversalParameters(dictionary)
+}
+
+pub(crate) fn collectionWithFiles<'a>(
+    specs: &[&'a str],
+    args: &'a ParsedArguments,
+    dictionary: &SAMSequenceDictionary,
+) -> HtsResult<IntervalArgumentCollection<'a>> {
     for (name, enumName, allowed) in [
         (
             "interval-set-rule",
@@ -115,7 +123,7 @@ pub(crate) fn resolveIntervals(
             collection.argument(name, value)?;
         }
     }
-    collection.getTraversalParameters(dictionary)
+    Ok(collection)
 }
 
 // FeatureDataSource disables unindexed block-compressed data even when a

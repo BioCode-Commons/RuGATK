@@ -1,0 +1,331 @@
+//! Local GATKSparkTool initialization shared by count and flag statistics pipelines.
+#![allow(non_snake_case)]
+use crate::{
+    failure::{Failure, HtsResult},
+    gatk_tool_native::sequences,
+    read_walker_native::{self, library, Filter},
+    reads_spark_source::ReadsSparkSource,
+    required_interval_argument_collection::resolveIntervals,
+    sequence_dictionary_utils::validateDictionaries,
+    simple_interval::SimpleInterval,
+    variant_walker::native::{report, user},
+};
+use ruhtsjdk::htsjdk::{
+    io::{HtsPath, IOPath},
+    samtools::{reference::ReferenceSequenceFileFactory as Fasta, SAMSequenceDictionary},
+};
+use rupicard_barclay::argparser::command_line_argument_parser::{
+    ArgumentSpec as Spec, CommandLineArgumentParser, ParsedArguments,
+};
+use std::{ffi::OsStr, fs::File, io::Write, path::Path, process::ExitCode, thread};
+
+pub(crate) fn localWorkers(args: &ParsedArguments) -> HtsResult<usize> {
+    match args.get("spark-master").unwrap_or("local[*]") {
+        "local" => Ok(1),
+        "local[*]" => Ok(thread::available_parallelism().map_or(1, usize::from)),
+        master => master
+            .strip_prefix("local[")
+            .and_then(|s| s.strip_suffix(']'))
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|&n| n > 0)
+            .map(|n| n as usize)
+            .ok_or_else(|| Failure(69, "Only local Spark execution is supported.".into())),
+    }
+}
+
+// GATKSparkTool declares a Long, then ReadsSparkSource narrows it to
+// a Java int before creating the underlying alignment reader.
+fn bamPartitionSplitSize(args: &ParsedArguments) -> HtsResult<i32> {
+    use rupicard_jdk::java::lang::{integer::parseInt, j_str::JStr};
+    let Some(raw) = args.get("bam-partition-size") else {
+        return Ok(0);
+    };
+    let bad = || {
+        Failure(1,format!(
+        "Argument bam-partition-size has a bad value: {raw}. Failure constructing 'Long' from the string '{raw}'."
+    ))
+    };
+    let mut normalized = String::new();
+    let value = if raw.is_ascii() {
+        raw
+    } else {
+        for unit in raw.encode_utf16() {
+            if unit <= 127 {
+                normalized.push(unit as u8 as char);
+            } else {
+                let digit = parseInt(&JStr::from_slice(&[unit])).map_err(|_| bad())?;
+                normalized.push((b'0' + digit as u8) as char);
+            }
+        }
+        normalized.as_str()
+    };
+    Ok(value.parse::<i64>().map_err(|_| bad())? as i32)
+}
+
+pub(crate) struct GATKSparkTool<'a> {
+    pub(crate) reads: Option<ReadsSparkSource>,
+    pub(crate) intervals: Option<Vec<SimpleInterval>>,
+    pub(crate) unmapped: bool,
+    pub(crate) filters: Vec<(Filter<'a>, bool)>,
+}
+
+impl<'a> GATKSparkTool<'a> {
+    // ReferenceFileSparkSource obtains the dictionary through HTSJDK's
+    // factory. A read-only statistics job needs no indexed base lookup.
+    fn initializeReference(raw: &str, path: &Path) -> HtsResult<SAMSequenceDictionary> {
+        if !path.exists() {
+            return Err(user(format!(
+                "The specified fasta file ({raw}) does not exist."
+            )));
+        }
+        let mut reference = Fasta::getReferenceSequenceFile(path).map_err(user)?;
+        let dict = reference.getSequenceDictionary().cloned();
+        reference.close().map_err(user)?;
+        dict.ok_or_else(||user(format!(
+            "Fasta dict file for reference {raw} does not exist. Please see https://gatk.broadinstitute.org/hc/articles/360035531652-FASTA-Reference-genome-format for help creating it."
+        )))
+    }
+
+    fn initializeIntervals(
+        args: &ParsedArguments,
+        dict: Option<&SAMSequenceDictionary>,
+    ) -> HtsResult<(Option<Vec<SimpleInterval>>, bool)> {
+        let all = args.values("intervals");
+        if all.is_empty() && !args.has("exclude-intervals") {
+            return Ok((None, false));
+        }
+        let dictionary = dict.ok_or_else(||user("We require at least one input source that has a sequence dictionary (reference or reads) when intervals are specified"))?;
+        let mapped = all
+            .iter()
+            .filter(|s| !s.eq_ignore_ascii_case("unmapped"))
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        let unmapped = mapped.len() != all.len();
+        let regions = if unmapped && mapped.is_empty() {
+            Vec::new()
+        } else {
+            resolveIntervals(&mapped, args, dictionary)?
+        };
+        Ok((Some(regions), unmapped))
+    }
+
+    fn initializeInputs(
+        args: &'a ParsedArguments,
+        defaults: &'static [&'static str],
+    ) -> HtsResult<Self> {
+        let splitSize = bamPartitionSplitSize(args)?;
+        let filters = read_walker_native::sam::spark_filters(args, defaults)?;
+        let workers = localWorkers(args)?;
+        let source = args
+            .get("reference")
+            .map(HtsPath::new)
+            .transpose()
+            .map_err(user)?;
+        let path = source
+            .as_ref()
+            .map(IOPath::toPath)
+            .transpose()
+            .map_err(user)?;
+        let reference = args
+            .get("reference")
+            .zip(path)
+            .map(|(raw, p)| Self::initializeReference(raw, p))
+            .transpose()?;
+        if args.values("input").len() > 1 {
+            return Err(user(
+                "Sorry, we only support a single reads input for for this spark tool.",
+            ));
+        }
+        let reads = args
+            .get("input")
+            .map(|input| ReadsSparkSource::new(input, args, path, workers, splitSize))
+            .transpose()?;
+        let referenceDictionary = reference.as_ref();
+        let readsDictionary = reads
+            .as_ref()
+            .map(|r| r.getHeader().getSequenceDictionary());
+        let (intervals, unmapped) =
+            Self::initializeIntervals(args, referenceDictionary.or(readsDictionary))?;
+        if let (Some(reference), Some(bam)) = (referenceDictionary, readsDictionary) {
+            if args.get("disable-sequence-dictionary-validation") != Some("true") {
+                validateDictionaries(
+                    "reference",
+                    &sequences(reference)?,
+                    "reads",
+                    &sequences(bam)?,
+                    reads.as_ref().is_some_and(|r| r.isCram),
+                )?;
+            }
+        }
+        Ok(Self {
+            reads,
+            intervals,
+            unmapped,
+            filters,
+        })
+    }
+}
+
+pub(crate) fn createFile(output: &str) -> HtsResult<File> {
+    let spec = HtsPath::new(output).map_err(user)?;
+    let path = spec.toPath().map_err(user)?;
+    File::create(path).map_err(|e| {
+        let text = e.to_string();
+        let message = text.split(" (os error ").next().unwrap_or(&text);
+        user(format!(
+            "Could not create file at path:{output} due to {} ({message})",
+            path.display()
+        ))
+    })
+}
+
+// Spark prints the tally before creating its optional output file. Even
+// an unsuccessful file open must leave that line on standard output.
+fn writeResult(result: &str, output: Option<&str>) -> HtsResult<()> {
+    println!("{result}");
+    if let Some(output) = output {
+        createFile(output)?
+            .write_all(result.as_bytes())
+            .map_err(user)?;
+    }
+    Ok(())
+}
+
+fn instanceMain(tool: &str, argv: &[impl AsRef<OsStr>]) -> HtsResult<()> {
+    let raw = argv
+        .iter()
+        .map(|arg| {
+            arg.as_ref()
+                .to_str()
+                .map(str::to_owned)
+                .ok_or("Invalid UTF-8 argument")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let variants = tool == "CountVariantsSpark";
+    let yieldMetrics = tool == "CollectQualityYieldMetricsSpark";
+    let insertMetrics = tool == "CollectInsertSizeMetricsSpark";
+    let multiple = tool == "CollectMultipleMetricsSpark";
+    let chartMetrics = matches!(
+        tool,
+        "MeanQualityByCycleSpark"
+            | "QualityScoreDistributionSpark"
+            | "CollectBaseDistributionByCycleSpark"
+    );
+    let mut specs = Vec::new();
+    if yieldMetrics {
+        specs.extend(crate::quality_yield_metrics_argument_collection::ARGUMENTS);
+    }
+    if insertMetrics {
+        specs.extend(crate::insert_size_metrics_argument_collection::ARGUMENTS);
+    }
+    if multiple {
+        specs.extend(crate::collect_multiple_metrics_spark::ARGUMENTS);
+    }
+    if chartMetrics {
+        let (aligned, pf) = crate::metrics_collector_spark_tool::filterNames(tool);
+        specs.extend([
+            Spec::new("chart", "C", false, false),
+            Spec::new(aligned, "A", true, false),
+            Spec::new(pf, "F", true, false),
+        ]);
+        if tool == "QualityScoreDistributionSpark" {
+            specs.push(Spec::new("includeNoCalls", "NC", true, false));
+        }
+    }
+    if variants {
+        specs.push(Spec::new("variant", "V", false, false).required());
+    }
+    for mut spec in read_walker_native::ARGS.iter().copied() {
+        if (yieldMetrics || insertMetrics || multiple) && spec.name == "output" {
+            continue;
+        }
+        if matches!(
+            spec.name,
+            "disable-bam-index-caching"
+                | "add-output-sam-program-record"
+                | "add-output-vcf-command-line"
+        ) {
+            continue;
+        }
+        if variants
+            && matches!(
+                spec.name,
+                "read-filter"
+                    | "inverted-read-filter"
+                    | "disable-read-filter"
+                    | "disable-tool-default-read-filters"
+                    | "minimum-mapping-quality"
+                    | "maximum-mapping-quality"
+            )
+        {
+            continue;
+        }
+        if (variants || chartMetrics || multiple) && spec.name == "input" {
+            spec.required = false;
+        }
+        specs.push(spec);
+    }
+    specs.extend([
+        Spec::new("spark-master", "", false, false),
+        Spec::new("bam-partition-size", "", false, false),
+        Spec::new("use-nio", "", true, false),
+    ]);
+    if !variants {
+        specs.extend(library::ARGUMENTS.iter().map(|(spec, _)| *spec));
+    }
+    let args = CommandLineArgumentParser::new(&specs)
+        .parseArguments(&raw)
+        .map_err(|e| Failure(1, e.message))?;
+    crate::command_line_program_native::checkTempDir(args.get("tmp-dir"))?;
+    if multiple {
+        let selection = crate::collect_multiple_metrics_spark::getCollectorsToRun(&args)?;
+        let ctx = GATKSparkTool::initializeInputs(&args, &["WellformedReadFilter"])?;
+        return crate::collect_multiple_metrics_spark::runTool(ctx, &args, selection);
+    }
+    if insertMetrics {
+        let input = crate::collect_insert_size_metrics_spark::getInputArguments(&args)?;
+        let defaults = crate::insert_size_metrics_collector::getDefaultReadFilters();
+        let ctx = GATKSparkTool::initializeInputs(&args, defaults)?;
+        return crate::collect_insert_size_metrics_spark::runTool(ctx, &args, input);
+    }
+    if chartMetrics && args.has("chart") {
+        return Err(Failure(
+            69,
+            "The local Spark metrics implementation does not support R charts.".into(),
+        ));
+    }
+    let defaults = match tool {
+        _ if chartMetrics => &["AllowAllReadsReadFilter"],
+        "CollectQualityYieldMetricsSpark" => {
+            crate::collect_quality_yield_metrics_spark::getDefaultReadFilters()
+        }
+        "CountReadsSpark" => crate::count_reads_spark::DEFAULT_READ_FILTERS,
+        "CountBasesSpark" | "FlagStatSpark" => &["WellformedReadFilter"],
+        _ => &[],
+    };
+    let ctx = GATKSparkTool::initializeInputs(&args, defaults)?;
+    let result = match tool {
+        "QualityScoreDistributionSpark" => {
+            return crate::quality_score_distribution_spark::runTool(ctx, &args)
+        }
+        "MeanQualityByCycleSpark" => {
+            return crate::mean_quality_by_cycle_spark::runTool(ctx, &args)
+        }
+        "CollectBaseDistributionByCycleSpark" => {
+            return crate::collect_base_distribution_by_cycle_spark::runTool(ctx, &args)
+        }
+        "CollectQualityYieldMetricsSpark" => {
+            return crate::collect_quality_yield_metrics_spark::runTool(ctx, &args)
+        }
+        "CountReadsSpark" => crate::count_reads_spark::runTool(ctx)?.to_string(),
+        "CountBasesSpark" => crate::count_bases_spark::runTool(ctx)?.to_string(),
+        "CountVariantsSpark" => crate::count_variants_spark::runTool(ctx, &args)?.to_string(),
+        "FlagStatSpark" => crate::flag_stat_spark::runTool(ctx)?,
+        _ => return Err(Failure(69, "Unsupported Spark tool.".into())),
+    };
+    writeResult(&result, args.get("output"))
+}
+
+pub(crate) fn run_os(tool: &str, args: &[impl AsRef<OsStr>]) -> ExitCode {
+    report(instanceMain(tool, args))
+}

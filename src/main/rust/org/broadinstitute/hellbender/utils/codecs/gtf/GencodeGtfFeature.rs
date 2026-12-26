@@ -15,16 +15,26 @@ pub(super) fn unexpected(value: &str) -> Failure {
         format!("java.lang.IllegalArgumentException: Unexpected value: {value}"),
     )
 }
-pub(super) struct GencodeGtfFeature {
+pub(crate) struct GencodeGtfFeature {
     pub pos: SimpleInterval,
     pub kind: String,
     pub source: String,
     pub attrs: BTreeMap<String, String>,
+    // Multiple tag fields are legal. A later tag must not hide "basic".
+    pub hasBasicTag: bool,
     pub line: String,
     pub order: usize,
 }
 impl GencodeGtfFeature {
     pub fn create(line: &str, line_number: usize) -> HtsResult<Self> {
+        Self::createForGroup(line, line_number, true)
+    }
+
+    // During aggregation only gene and transcript fields are consumed.
+    // Parse and validate every attribute even if the child is used solely
+    // for its position and type. Diagnostics request the full child record.
+    pub(super) fn createForGroup(line: &str, line_number: usize, keep_children: bool) -> HtsResult<Self> {
+        use std::borrow::Cow;
         use rupicard_jdk::java::lang::{integer,j_str::JStr};
         let parse = |s:&str| s.parse::<i32>().or_else(|_|integer::parseInt(&JStr::from(s)));
         let fields: Vec<_> = line.split('\t').collect();
@@ -57,6 +67,8 @@ impl GencodeGtfFeature {
         if !matches!(fields[7], "0" | "1" | "2" | ".") {
             return Err(unexpected(fields[7]));
         }
+        let retain = keep_children || matches!(kind.as_str(), "gene" | "transcript");
+        let mut hasBasicTag = false;
         let mut attrs = BTreeMap::new();
         for attribute in fields[8].split(';') {
             let trimmed = attribute.trim_matches(|c: char| c <= ' ');
@@ -68,7 +80,13 @@ impl GencodeGtfFeature {
                     "Extraneous optional field data - not in a key/value pair: {attribute}"
                 ))
             })?;
-            let mut value = value.trim_matches(|c: char| c <= ' ').replace('"', "");
+            let raw = value.trim_matches(|c: char| c <= ' ');
+            let bare = raw.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(raw);
+            let mut value = if bare.contains('"') {
+                Cow::Owned(raw.replace('"', ""))
+            } else {
+                Cow::Borrowed(bare)
+            };
             if value.contains(' ') {
                 return Err(Failure(
                     2,
@@ -76,28 +94,32 @@ impl GencodeGtfFeature {
                 ));
             }
             if key == EXON_NUMBER {
-                value = parse(&value)
-                    .map_err(|_| {
-                        malformed(format!(
-                            "Could not convert field value into integer: {value}"
-                        ))
-                    })?
-                    .to_string();
+                let number = parse(&value).map_err(|_| {
+                    malformed(format!("Could not convert field value into integer: {value}"))
+                })?;
+                if retain {
+                    value = Cow::Owned(number.to_string());
+                }
+            }
+            if !retain {
+                continue;
             }
             let key = match key {
                 GENE_BIOTYPE => GENE_TYPE,
                 TRANSCRIPT_BIOTYPE => TRANSCRIPT_TYPE,
                 v => v,
             };
-            attrs.insert(key.to_owned(), value);
+            hasBasicTag |= key == GencodeOptionalFields::TAG && value == "basic";
+            attrs.insert(key.to_owned(), value.into_owned());
         }
         Ok(Self {
             order: line_number,
             pos,
             kind,
-            source: fields[1].to_owned(),
+            source: if retain { fields[1].to_owned() } else { String::new() },
             attrs,
-            line: line.to_owned(),
+            hasBasicTag,
+            line: if retain { line.to_owned() } else { String::new() },
         })
     }
     fn key(name: &str) -> &str {

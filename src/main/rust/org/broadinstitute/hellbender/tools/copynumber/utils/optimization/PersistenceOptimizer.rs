@@ -1,6 +1,9 @@
 //! Local minima in decreasing order of topological persistence.
 #![allow(non_snake_case)]
+#[cfg(feature = "htsjdk-jni")]
 use crate::contamination_math::double_cmp;
+#[cfg(feature = "jvm-free")]
+use crate::kernel_segmenter::double_cmp;
 
 struct Component {
     leftIndex: usize,

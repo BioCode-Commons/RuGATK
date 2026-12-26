@@ -70,7 +70,7 @@ impl FlagStatus {
         }
     }
 
-    fn toString(&self) -> String {
+    pub(crate) fn toString(&self) -> String {
         // DecimalFormat("#0.00") uses half-even rounding. The original
         // evaluates the division as float, then multiplies as double.
         // Empty traversals produce 0/0, printed as NaN.

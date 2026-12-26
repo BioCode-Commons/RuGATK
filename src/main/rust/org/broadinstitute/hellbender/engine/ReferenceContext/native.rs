@@ -210,6 +210,103 @@ impl ReferenceContext {
             })
     }
 
+    /// ReferenceContext.getBases(SimpleInterval). Clip the requested interval
+    /// to the contig and use the same full-interval cache policy as the Java
+    /// reader. Borrow cached bases until the next query instead of copying.
+    #[cfg(feature = "jvm-free")]
+    pub(crate) fn getBases(
+        &mut self,
+        contig: &str,
+        start: i32,
+        end: i32,
+    ) -> HtsResult<std::borrow::Cow<'_, [u8]>> {
+        self.basesForWindow::<true>(contig, start, end)
+    }
+
+    /// ReferenceContext.getBases() uses its existing window directly. It
+    /// must not trim a window that extends beyond the reference contig.
+    #[cfg(feature = "jvm-free")]
+    pub(crate) fn getWindowBases(
+        &mut self,
+        contig: &str,
+        start: i32,
+        end: i32,
+    ) -> HtsResult<std::borrow::Cow<'_, [u8]>> {
+        self.basesForWindow::<false>(contig, start, end)
+    }
+
+    #[cfg(feature = "jvm-free")]
+    fn basesForWindow<const CLIP: bool>(
+        &mut self,
+        contig: &str,
+        start: i32,
+        end: i32,
+    ) -> HtsResult<std::borrow::Cow<'_, [u8]>> {
+        let validate = |start, end| {
+            SimpleInterval::validatePositions(Some(contig), start, end)
+                .map_err(|e| Failure(3, e.to_string()))
+        };
+        validate(start, end)?;
+        let first = i64::from(start);
+        let mut last = i64::from(end);
+        if first < self.cacheStart
+            || last > self.cacheStop
+            || self.cachedContig.as_deref() != Some(contig)
+        {
+            if !CLIP && last - first + 1 > DEFAULT_CACHE_SIZE {
+                let mut direct = self.read(contig, first, last)?;
+                Self::normalize(&mut direct, false)?;
+                return Ok(std::borrow::Cow::Owned(direct.getBases().to_vec()));
+            }
+            let dictionary = self.getSequenceDictionary()?;
+            let record = dictionary.getSequence(contig).ok_or_else(|| {
+                if CLIP {
+                    Failure(2, format!("Given reference file does not have data at the requested contig({contig})!"))
+                } else {
+                    let names = dictionary.getSequences().iter()
+                        .map(|s| s.getSequenceName().unwrap_or_default()).collect::<Vec<_>>();
+                    Failure(2, format!("Contig {contig} not present in the sequence dictionary [{}]\n", names.join(", ")))
+                }
+            })?;
+            let length = record.getSequenceLength();
+            if !CLIP && end > length {
+                return Err(crate::queryname_sam::exception("htsjdk.samtools.SAMException",
+                    format!("Query asks for data past end of contig. Query contig {contig} start:{start} stop:{end} contigLength:{length}")));
+            }
+            let index = record.getSequenceIndex();
+            let stop = end.min(length);
+            validate(start, stop)?;
+            last = i64::from(stop);
+            if last - first + 1 > DEFAULT_CACHE_SIZE {
+                let mut direct = self.read(contig, first, last)?;
+                Self::normalize(&mut direct, false)?;
+                return Ok(std::borrow::Cow::Owned(direct.getBases().to_vec()));
+            }
+            if first < self.cacheStart
+                || last > self.cacheStop
+                || self
+                    .cached
+                    .as_ref()
+                    .is_none_or(|seq| seq.getContigIndex() != index)
+            {
+                self.fillCache(contig, index, length, first)?;
+            }
+        }
+        let from = (first - self.cacheStart) as usize;
+        let to = (last - self.cacheStart + 1) as usize;
+        let bases = self
+            .cached
+            .as_ref()
+            .and_then(|seq| seq.getBases().get(from..to))
+            .ok_or_else(|| {
+                Failure(
+                    3,
+                    format!("Invalid reference cache for {contig}:{first}-{last}"),
+                )
+            })?;
+        Ok(std::borrow::Cow::Borrowed(bases))
+    }
+
     /// Group-by-locus traversal uses a one-base interval, even if several
     /// variants overlap the locus.
     pub fn getBase(&mut self, contig: &str, position: i32) -> HtsResult<u8> {

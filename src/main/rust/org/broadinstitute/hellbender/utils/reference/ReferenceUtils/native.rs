@@ -25,3 +25,36 @@ pub(crate) fn loadFastaDictionary(raw: &str) -> HtsResult<SAMSequenceDictionary>
         .filter(|d| !d.getSequences().is_empty())
         .ok_or_else(|| user(format!("Unknown file is malformed: Could not read sequence dictionary from given fasta file {raw}")))
 }
+
+/// Keep original IUPAC bytes and uppercase only, like ReferenceDataSource.of(path, true).
+/// Feed fixed-size ranges to the same MD5 digest without buffering whole chromosomes.
+pub(crate) fn calculateMD5(
+    reader: &mut dyn ruhtsjdk::htsjdk::samtools::reference::ReferenceSequenceFile,
+    name: &str,
+    length: i32,
+) -> HtsResult<String> {
+    use ruhtsjdk::htsjdk::samtools::util::{Md5CalculatingOutputStream, StringUtil};
+    let mut digest = Md5CalculatingOutputStream::new(std::io::sink(), None);
+    let error = |e: std::io::Error| Failure(3, format!("java.io.IOException: {e}"));
+    let mut next: i64 = 1;
+    let length = i64::from(length);
+    while next <= length {
+        let end = length.min(next + (1 << 20) - 1);
+        let mut chunk = reader
+            .getSubsequenceAt(name, next, end)
+            .map_err(|e| Failure(3, e.toString()))?
+            .ok_or_else(|| Failure(3, "java.lang.NullPointerException".into()))?;
+        let bytes = chunk.getBasesMut();
+        if bytes.len() as i64 != end - next + 1 {
+            return Err(Failure(
+                3,
+                format!("Truncated reference {name}:{next}-{end}"),
+            ));
+        }
+        StringUtil::toUpperCaseInPlace(bytes);
+        digest.write(bytes).map_err(error)?;
+        next = end + 1;
+    }
+    digest.close().map_err(error)?;
+    digest.md5().map(str::to_owned).map_err(error)
+}

@@ -1,4 +1,4 @@
-//! Local HDF5 subset used by org.broadinstitute.hdf5.HDF5File for count tables.
+//! Local HDF5 subset used by org.broadinstitute.hdf5.HDF5File for count tables and panels.
 //! Superblock v0, symbol-table groups, v1 object headers, and contiguous datasets.
 //! This module owns representation only. Dataset names and coordinate rules live in
 //! HDF5SimpleCountCollection and HDF5Utils.
@@ -95,15 +95,17 @@ impl Writer {
         }
     }
     fn group(&mut self, entries: BTreeMap<String, Object>) -> io::Result<Object> {
-        // All count-table groups fit in one leaf with at most 2*K=8 links.
-        check((1..=8).contains(&entries.len()))?;
+        // The v0 tree has 32 child slots, each with up to 2*K=8 links.
+        // Distribute chunked matrices among leaves with at least K links.
+        let count = entries.len();
+        check((1..=256).contains(&count))?;
+        let leaves = count.div_ceil(8);
         let v = &mut self.bytes;
         let address = alloc(v, 40);
         let tree = alloc(v, 24 + 33 * 8 + 32 * 8);
         let heap = alloc(v, 32);
         let names = 8 + entries.keys().map(|s| align(1 + s.len())).sum::<usize>();
         let data = alloc(v, names + 16);
-        let node = alloc(v, 8 + 8 * 40);
         v[address] = 1;
         put16(v, address + 2, 1);
         put32(v, address + 4, 1);
@@ -113,24 +115,29 @@ impl Writer {
         put64(v, address + 24, tree);
         put64(v, address + 32, heap);
         v[tree..tree + 4].copy_from_slice(b"TREE");
-        put16(v, tree + 6, 1);
+        put16(v, tree + 6, leaves as u16);
         v[tree + 8..tree + 24].fill(255);
-        put64(v, tree + 32, node);
         v[heap..heap + 4].copy_from_slice(b"HEAP");
         put64(v, heap + 8, names + 16);
         put64(v, heap + 16, names);
         put64(v, heap + 24, data);
         put64(v, data + names, 1);
         put64(v, data + names + 8, 16);
-        v[node..node + 4].copy_from_slice(b"SNOD");
-        v[node + 4] = 1;
-        put16(v, node + 6, entries.len() as u16);
         let mut offset = 8;
-        for (i, (name, item)) in entries.into_iter().enumerate() {
-            v[data + offset..data + offset + name.len()].copy_from_slice(name.as_bytes());
-            item.symbol(v, node + 8 + i * 40, offset);
-            put64(v, tree + 40, offset);
-            offset += align(name.len() + 1);
+        let mut items = entries.into_iter();
+        for leaf in 0..leaves {
+            let n = count / leaves + usize::from(leaf < count % leaves);
+            let node = alloc(v, 8 + 8 * 40);
+            put64(v, tree + 32 + leaf * 16, node);
+            v[node..node + 4].copy_from_slice(b"SNOD");
+            v[node + 4] = 1;
+            put16(v, node + 6, n as u16);
+            for (i, (name, item)) in items.by_ref().take(n).enumerate() {
+                v[data + offset..data + offset + name.len()].copy_from_slice(name.as_bytes());
+                item.symbol(v, node + 8 + i * 40, offset);
+                put64(v, tree + 40 + leaf * 16, offset);
+                offset += align(name.len() + 1);
+            }
         }
         Ok(Object {
             address,
@@ -148,9 +155,9 @@ impl Writer {
     ) -> io::Result<()> {
         let (group, name) = path
             .trim_start_matches('/')
-            .split_once('/')
+            .rsplit_once('/')
             .ok_or_else(invalid)?;
-        check(!name.contains('/') && !group.is_empty() && !name.is_empty())?;
+        check(group.split('/').all(|s| !s.is_empty()) && !name.is_empty())?;
         let v = &mut self.bytes;
         let address = alloc(v, 16);
         v[address] = 1;
@@ -233,6 +240,20 @@ impl Writer {
         values: impl Iterator<Item = f64>,
     ) -> io::Result<()> {
         let count = rows.checked_mul(cols).ok_or_else(invalid)?;
+        self.writeDoubles(path, &[rows, cols], count, values)
+    }
+
+    pub(crate) fn makeDoubleArray(&mut self, path: &str, values: &[f64]) -> io::Result<()> {
+        self.writeDoubles(path, &[values.len()], values.len(), values.iter().copied())
+    }
+
+    fn writeDoubles(
+        &mut self,
+        path: &str,
+        shape: &[usize],
+        count: usize,
+        values: impl Iterator<Item = f64>,
+    ) -> io::Result<()> {
         let n = count.checked_mul(8).ok_or_else(invalid)?;
         let raw = self.bytes.len();
         self.bytes.try_reserve(n).map_err(|_| invalid())?;
@@ -240,12 +261,32 @@ impl Writer {
             self.bytes.extend_from_slice(&v.to_le_bytes())
         }
         check(self.bytes.len() - raw == n)?;
-        self.dataset(path, &[rows, cols], &DOUBLE, raw, n)
+        self.dataset(path, shape, &DOUBLE, raw, n)
     }
 
     pub(crate) fn close(mut self, file: &Path) -> io::Result<()> {
         let mut groups = BTreeMap::new();
-        for (name, children) in std::mem::take(&mut self.groups) {
+        let mut pending = std::mem::take(&mut self.groups);
+        // Emit subgroups first, preserving sorted order for flat count-table files.
+        let mut nested = pending
+            .keys()
+            .filter(|k| k.contains('/'))
+            .cloned()
+            .collect::<Vec<_>>();
+        while let Some(path) = nested.pop() {
+            let (parent, name) = path.rsplit_once('/').ok_or_else(invalid)?;
+            let group = self.group(pending.remove(&path).ok_or_else(invalid)?)?;
+            if parent.contains('/') && !pending.contains_key(parent) {
+                nested.push(parent.to_owned());
+                nested.sort();
+            }
+            let old = pending
+                .entry(parent.to_owned())
+                .or_default()
+                .insert(name.to_owned(), group);
+            check(old.is_none())?;
+        }
+        for (name, children) in pending {
             groups.insert(name, self.group(children)?);
         }
         let root = self.group(groups)?;
@@ -296,7 +337,9 @@ impl HDF5File {
     pub(crate) fn open(file: &Path) -> io::Result<Self> {
         let data = fs::read(file)?;
         let b = Block(&data);
-        b.signature(MAGIC)?;
+        if !data.starts_with(MAGIC) {
+            return Err(Error::new(ErrorKind::InvalidInput, "Not an HDF5 file"));
+        }
         check(
             b.bytes::<8>(8)? == [0, 0, 0, 0, 0, 8, 8, 0]
                 && b.address(24)? == 0
@@ -321,30 +364,46 @@ impl HDF5File {
         }
         Err(invalid())
     }
-    fn lookup(&self, group: usize, name: &str) -> io::Result<usize> {
+    fn lookup(&self, group: usize, name: &str) -> io::Result<Option<usize>> {
         let file = Block(&self.0);
         let links = self.message(group, 17)?;
         let heap = file.slice(links.address(8)?, 32)?;
         heap.signature(b"HEAP\0")?;
         let names = file.slice(heap.address(24)?, heap.address(8)?)?;
-        let tree = file.slice(links.address(0)?, 40)?;
+        let tree = file.slice(links.address(0)?, 32)?;
         tree.signature(b"TREE\0\0")?;
-        check(tree.short(6)? == 1)?;
-        let node = tree.address(32)?;
-        let h = file.slice(node, 8)?;
-        h.signature(b"SNOD\x01")?;
-        let entries = file.slice(node + 8, 40 * h.short(6)?)?;
-        for p in (0..entries.0.len()).step_by(40) {
-            let offset = entries.address(p)?;
-            let tail = names.0.get(offset..).ok_or_else(invalid)?;
-            if tail
-                .strip_prefix(name.as_bytes())
-                .is_some_and(|x| x.starts_with(&[0]))
-            {
-                return entries.address(p + 8);
+        let children = tree.short(6)?;
+        let links = file.slice(links.address(0)? + 32, 16 * children)?;
+        for child in 0..children {
+            let node = links.address(16 * child)?;
+            let h = file.slice(node, 8)?;
+            h.signature(b"SNOD\x01")?;
+            let entries = file.slice(node + 8, 40 * h.short(6)?)?;
+            for p in (0..entries.0.len()).step_by(40) {
+                let offset = entries.address(p)?;
+                let tail = names.0.get(offset..).ok_or_else(invalid)?;
+                if tail
+                    .strip_prefix(name.as_bytes())
+                    .is_some_and(|x| x.starts_with(&[0]))
+                {
+                    return entries.address(p + 8).map(Some);
+                }
             }
         }
-        Err(invalid())
+        Ok(None)
+    }
+    fn findObject(&self, path: &str) -> io::Result<Option<usize>> {
+        let mut object = Block(&self.0).address(64)?;
+        for component in path.trim_start_matches('/').split('/') {
+            let Some(next) = self.lookup(object, component)? else {
+                return Ok(None);
+            };
+            object = next;
+        }
+        Ok(Some(object))
+    }
+    pub(crate) fn isPresent(&self, path: &str) -> io::Result<bool> {
+        Ok(self.findObject(path)?.is_some())
     }
     fn dataset(
         &self,
@@ -353,10 +412,7 @@ impl HDF5File {
         rank: usize,
     ) -> io::Result<(usize, usize, Block<'_>)> {
         let file = Block(&self.0);
-        let mut object = file.address(64)?;
-        for component in path.trim_start_matches('/').split('/') {
-            object = self.lookup(object, component)?;
-        }
+        let object = self.findObject(path)?.ok_or_else(invalid)?;
         let dims = self.message(object, 1)?;
         dims.signature(&[1, rank as u8])?;
         let rows = dims.address(8)?;
@@ -402,6 +458,25 @@ impl HDF5File {
             names.push(std::str::from_utf8(b).map_err(|_| invalid())?);
         }
         Ok(names)
+    }
+    pub(crate) fn readDouble(&self, path: &str) -> io::Result<f64> {
+        let (n, _, values) = self.dataset(path, &DOUBLE, 1)?;
+        check(n == 1)?;
+        Ok(f64::from_le_bytes(values.bytes(0)?))
+    }
+    pub(crate) fn readDoubleArray(&self, path: &str) -> io::Result<Vec<f64>> {
+        let (n, _, values) = self.dataset(path, &DOUBLE, 1)?;
+        (0..n)
+            .map(|i| Ok(f64::from_le_bytes(values.bytes(i * 8)?)))
+            .collect()
+    }
+    pub(crate) fn readDoubleRows(&self, path: &str) -> io::Result<Vec<Vec<f64>>> {
+        let (rows, cols, values) = self.dataset(path, &DOUBLE, 2)?;
+        check(rows != 0 && cols != 0)?;
+        let matrix = Matrix { cols, values };
+        (0..rows)
+            .map(|row| (0..cols).map(|col| matrix.get(row, col)).collect())
+            .collect()
     }
     pub(crate) fn readDoubleMatrix(&self, path: &str, rows: usize) -> io::Result<Matrix<'_>> {
         let (n, cols, values) = self.dataset(path, &DOUBLE, 2)?;

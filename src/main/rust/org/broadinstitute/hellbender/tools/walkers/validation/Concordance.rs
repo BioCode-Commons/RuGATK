@@ -164,7 +164,6 @@ fn execute(args: &[impl AsRef<OsStr>]) -> HtsResult<()> {
     let truth = truth.ok_or("Argument truth was missing")?;
     let eval = eval.ok_or("Argument evaluation was missing")?;
     output.commandLine(args, summary, filters, truth, eval, &intervals);
-    #[cfg(feature = "gkl-bgzf")]
     let use_jdk = output.enabled("use-jdk-deflater", false);
     // Both the VCF and its Tabix index use the launcher's compression
     // level. The index stream is only created when closing the writer.
@@ -177,21 +176,8 @@ fn execute(args: &[impl AsRef<OsStr>]) -> HtsResult<()> {
         tool.traverse(truth, eval, &intervals)?;
         tool.onTraversalSuccess(summary)
     };
-    #[cfg(feature = "gkl-bgzf")]
-    let result = if use_jdk {
-        #[cfg(feature = "htsjdk-libdeflate")]
-        {
-            crate::gkl_bgzf::index_htsjdk(write)
-        }
-        #[cfg(not(feature = "htsjdk-libdeflate"))]
-        {
-            write()
-        }
-    } else {
-        crate::gkl_bgzf::index(write)
-    }?;
-    #[cfg(not(feature = "gkl-bgzf"))]
-    let result = write()?;
+    let result =
+        crate::gkl_bgzf::with_compression(crate::gkl_bgzf::Level::Launcher, use_jdk, write)?;
     println!("Tool returned:\n{result}");
     Ok(())
 }

@@ -45,6 +45,8 @@ pub(crate) use library::Filter;
 pub(crate) use wellformed::mapped;
 #[path = "../../cmdline/GATKPlugin/GATKReadFilterPluginDescriptor.rs"]
 pub(crate) mod filter_options;
+#[path = "sam.rs"]
+pub(crate) mod sam;
 
 pub(crate) const ARGS: &[Spec<'static>] = &[
     Spec::new("input", "I", false, true).required(),
@@ -178,7 +180,7 @@ pub(crate) fn intervals(
         let spec = raw.trim_matches(|ch| ch <= ' ');
         if spec.eq_ignore_ascii_case("unmapped") {
             if exclude {
-                return Err(unsupported("excluding unmapped reads"));
+                return Err(input_error("-XL unmapped is not currently supported"));
             }
             unmapped = true;
             continue;
@@ -254,6 +256,42 @@ pub(crate) fn intervals(
     Ok((QueryInterval::optimizeIntervals(&mut regions), unmapped))
 }
 
+// IntervalUtils.loadIntervals pads each -L argument before intersecting.
+// The local string parser accepts one region or "unmapped" per argument.
+// Intersect before optimizeIntervals, which would otherwise join adjacent
+// arguments and conceal an empty intersection.
+fn intersect_intervals(
+    specs: &[String],
+    dict: &SAMSequenceDictionary,
+    padding: i32,
+) -> HtsResult<(Vec<QueryInterval>, bool)> {
+    let mut current: Option<QueryInterval> = None;
+    let mut unmapped = false;
+    for (i, spec) in specs.iter().enumerate() {
+        let (mut next, is_unmapped) = intervals(std::slice::from_ref(spec), dict, padding, false)?;
+        if i == 0 {
+            current = next.pop();
+            unmapped = is_unmapped;
+            continue;
+        }
+        if unmapped && is_unmapped {
+            continue;
+        }
+        if let (Some(a), Some(b)) = (current.as_mut(), next.pop()) {
+            if a.referenceIndex == b.referenceIndex && a.start <= b.end && b.start <= a.end {
+                a.start = a.start.max(b.start);
+                a.end = a.end.min(b.end);
+                continue;
+            }
+        }
+        return Err(Failure(1, format!(
+            "Argument -L, --interval-set-rule has a bad value: [{}],INTERSECTION. The specified intervals had an empty intersection",
+            specs.join(", ")
+        )));
+    }
+    Ok((current.into_iter().collect(), unmapped))
+}
+
 // Subtract the union of -XL intervals before querying. Applying a read-level
 // exclusion here would incorrectly drop reads that span either boundary.
 pub(crate) fn setReadTraversalBounds(
@@ -262,12 +300,53 @@ pub(crate) fn setReadTraversalBounds(
 ) -> HtsResult<(Vec<QueryInterval>, bool)> {
     let padding = number(args, "interval-padding", 0)?.max(0);
     let excluded_padding = number(args, "interval-exclusion-padding", 0)?.max(0);
-    if args.get("interval-set-rule").unwrap_or("UNION") != "UNION"
-        || args.get("interval-merging-rule").unwrap_or("ALL") != "ALL"
-    {
-        return Err(unsupported("non-default interval rules"));
+    // An occurrence of -L (or -XL) can describe a group of intervals.
+    // Preserve each group until padding and set operations have finished,
+    // and keep the separate traversal pass for unplaced reads.
+    let specs = args.values("intervals");
+    let has_file = specs
+        .iter()
+        .chain(args.values("exclude-intervals"))
+        .any(|raw| {
+            let lower = raw.to_ascii_lowercase();
+            let name = lower.strip_suffix(".gz").unwrap_or(&lower);
+            lower.ends_with(".list")
+                || lower.ends_with(".intervals")
+                || name.ends_with(".bed")
+                || name.ends_with(".interval_list")
+                || name.ends_with(".vcf")
+        });
+    if has_file {
+        let specs = specs.iter().map(String::as_str).collect::<Vec<_>>();
+        let (intervals, unmapped) =
+            crate::required_interval_argument_collection::collectionWithFiles(&specs, args, dict)?
+                .getReadTraversalParameters(dict)?;
+        let mut regions = intervals
+            .iter()
+            .map(|range| {
+                QueryInterval::new(
+                    dict.getSequenceIndex(range.getContig()),
+                    range.getStart(),
+                    range.getEnd(),
+                )
+                .map_err(input_error)
+            })
+            .collect::<HtsResult<Vec<_>>>()?;
+        return Ok((QueryInterval::optimizeIntervals(&mut regions), unmapped));
     }
-    let (mut regions, unmapped) = intervals(args.values("intervals"), dict, padding, false)?;
+    // Both merging rules feed SamReaderQueryingIterator.prepareQueryIntervals,
+    // which coalesces abutting regions for the final overlap query.
+    if !matches!(
+        args.get("interval-merging-rule"),
+        None | Some("ALL" | "OVERLAPPING_ONLY")
+    ) {
+        return Err(unsupported("invalid interval merging rule"));
+    }
+    let (mut regions, unmapped) = match args.get("interval-set-rule") {
+        None | Some("UNION") => intervals(args.values("intervals"), dict, padding, false)?,
+        Some("INTERSECTION") => intersect_intervals(args.values("intervals"), dict, padding)?,
+        _ => return Err(unsupported("invalid interval set rule")),
+    };
     if args.values("exclude-intervals").is_empty() {
         return Ok((regions, unmapped));
     }
@@ -326,7 +405,7 @@ fn traverse<T, E: Display>(
     dict: &SAMSequenceDictionary,
     filters: &mut [Predicate<'_>],
     count: &mut T,
-    apply: impl Fn(&mut T, &SAMRecord) -> HtsResult<()>,
+    apply: impl Fn(&mut T, SAMRecord) -> HtsResult<()>,
 ) -> HtsResult<u64> {
     let already_checked = filters
         .iter()
@@ -346,7 +425,7 @@ fn traverse<T, E: Display>(
         if !already_checked && wellformed::mapped(&read) {
             read.getAlignmentEnd().map_err(bad_record)?;
         }
-        apply(count, &read)?;
+        apply(count, read)?;
     }
     Ok(total)
 }
@@ -362,7 +441,15 @@ pub(crate) fn open_reader(
     cache_index: bool,
 ) -> HtsResult<ruhtsjdk::htsjdk::samtools::FactorySamReader<'static>> {
     let source = HtsPath::new(input).map_err(input_error)?;
-    open_source(&source, input, index, reference, stringency, cache_index)
+    open_source(
+        &source,
+        input,
+        index,
+        reference,
+        stringency,
+        cache_index,
+        true,
+    )
 }
 
 fn open_source(
@@ -372,6 +459,7 @@ fn open_source(
     reference: Option<&Path>,
     stringency: &str,
     cache_index: bool,
+    warn_index_resolution: bool,
 ) -> HtsResult<ruhtsjdk::htsjdk::samtools::FactorySamReader<'static>> {
     // GATKTool requires a reference at startup for CRAM, including when
     // no record would have reached the traversal or passed the filters.
@@ -409,12 +497,36 @@ fn open_source(
     if let Some(index) = index {
         let mut resource = SamInputResource::ofPath(path);
         let index = HtsPath::new(index).map_err(input_error)?;
-        resource.indexPath(index.toPath().map_err(input_error)?);
-        factory.openResource(resource)
+        let index = index.toPath().map_err(input_error)?;
+        resource.indexPath(index);
+        let reader = factory.openResource(resource).map_err(bad_record)?;
+        // Java File.lastModified() returns 0 for a missing explicit index.
+        // Existing stale indices are handled by RuHTSJDK. An unbounded
+        // iterator still works and only an actual query needs the file.
+        if source.isBam() && index.try_exists().is_ok_and(|exists| !exists) {
+            if let (Ok(index), Ok(bam)) = (std::path::absolute(index), std::path::absolute(path)) {
+                eprintln!(
+                    "WARNING: BAM index file {} is older than BAM {}",
+                    index.display(),
+                    bam.display()
+                );
+            }
+        }
+        Ok(reader)
+    } else if !warn_index_resolution {
+        // Preserve SamReaderFactory.openPath's sibling/target lookup order.
+        // SamFiles emits a Log.warn for a symlink fallback, which GATK
+        // suppresses at ERROR. Do not suppress index IO errors.
+        let mut resource = SamInputResource::ofPath(path);
+        if let Some(index) =
+            ruhtsjdk::htsjdk::samtools::SamFiles::findIndexWithWarning(path, |_| {})
+        {
+            resource.indexPath(index);
+        }
+        factory.openResource(resource).map_err(bad_record)
     } else {
-        factory.openPath(path)
+        factory.openPath(path).map_err(bad_record)
     }
-    .map_err(bad_record)
 }
 
 fn run<T: Default, R: Display>(
@@ -505,6 +617,7 @@ pub(crate) fn run_os(tool: &str, argv: &[OsString]) -> ExitCode {
         let parsed = CommandLineArgumentParser::new(&specs)
             .parseArguments(&args)
             .map_err(|e| Failure(1, e.to_string()))?;
+        crate::command_line_program_native::checkTempDir(parsed.get("tmp-dir"))?;
         match tool {
             "CountReads" => run(
                 &parsed,

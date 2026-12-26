@@ -2,17 +2,21 @@
 //! a gene, before the codec consumes its transcripts and exon records.
 #![allow(non_snake_case)]
 use super::{ensembl::EnsemblGtfCodec, gencode, AbstractGtfCodec, GtfSource};
-use crate::{failure::HtsResult, variant_walker::native::user};
+use crate::{
+    failure::HtsResult, feature_interval_iterator_native::featureIsNovel,
+    simple_interval::SimpleInterval, variant_walker::native::user,
+};
 use ruhtsjdk::htsjdk::{
     samtools::util::IOUtil,
     tribble::{
+        index::Index,
         readers::{AsciiLineReaderIterator, LineIterator, LineIteratorImpl, SynchronousLineReader},
         AsciiFeatureCodec, FeatureCodec, SimpleFeature,
     },
 };
 use std::{
     fs::File,
-    io::{self, BufRead, BufReader, Read},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
 };
 
 struct Source<'a>(&'a mut dyn LineIterator);
@@ -65,6 +69,71 @@ impl GtfIndexCodec {
             decoder: None,
         })
     }
+    pub(crate) fn traverseGenes(
+        self,
+        lines: &mut dyn LineIterator,
+        mut apply: impl FnMut(&super::GencodeGtfFeature, &[super::GencodeGtfFeature]) -> HtsResult<()>,
+    ) -> HtsResult<()> {
+        let mut source = Source(lines);
+        let mut decoder = AbstractGtfCodec::readHeaderFrom(&mut source, self.gencode)?;
+        while source.peek()?.is_some() {
+            if let Some((gene, transcripts)) = decoder.decodeGroup::<true>(&mut source)? {
+                apply(&gene, &transcripts)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn queryGenes(
+        self,
+        mut input: File,
+        index: &impl Index,
+        regions: &[SimpleInterval],
+        mut apply: impl FnMut(&super::GencodeGtfFeature, &[super::GencodeGtfFeature]) -> HtsResult<()>,
+    ) -> HtsResult<()> {
+        let mut decoder = {
+            let mut lines = LineIteratorImpl::new(SynchronousLineReader::new(&mut input));
+            AbstractGtfCodec::readHeaderFrom(&mut Source(&mut lines), self.gencode)?
+        };
+        // The Tribble positions refer to complete, multi-line gene groups.
+        // A region intersects the gene, not each transcript independently.
+        let mut previous = None;
+        for q in regions {
+            if !index.containsChromosome(q.getContig()) {
+                previous = Some(q);
+                continue;
+            }
+            let blocks = index
+                .getBlocks(q.getContig(), q.getStart() - 1, q.getEnd())
+                .map_err(user)?;
+            for block in blocks {
+                let start = u64::try_from(block.getStartPosition()).map_err(user)?;
+                let end = u64::try_from(block.getEndPosition()).map_err(user)?;
+                input.seek(SeekFrom::Start(start)).map_err(user)?;
+                let reader = (&mut input).take(end.saturating_sub(start));
+                let mut lines = LineIteratorImpl::new(SynchronousLineReader::new(reader));
+                let mut source = Source(&mut lines);
+                while source.peek()?.is_some() {
+                    let Some((gene, transcripts)) = decoder.decodeGroup::<true>(&mut source)?
+                    else {
+                        break;
+                    };
+                    let pos = &gene.pos;
+                    if pos.getContig() != q.getContig() || pos.getStart() > q.getEnd() {
+                        break;
+                    }
+                    if pos.getEnd() >= q.getStart()
+                        && featureIsNovel(previous, pos.getContig(), pos.getStart(), pos.getEnd())
+                    {
+                        apply(&gene, &transcripts)?;
+                    }
+                }
+            }
+            previous = Some(q);
+        }
+        Ok(())
+    }
+
     pub(crate) fn name(&self) -> &'static str {
         if self.gencode {
             "org.broadinstitute.hellbender.utils.codecs.gtf.GencodeGtfCodec"

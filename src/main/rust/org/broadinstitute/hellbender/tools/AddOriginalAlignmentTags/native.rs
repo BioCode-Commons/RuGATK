@@ -1,0 +1,136 @@
+//! AddOriginalAlignmentTags.java. Preserve the original alignment and mate contig.
+#![allow(non_snake_case)]
+use crate::{
+    failure::HtsResult,
+    queryname_sam::{exception, sam_error, unsupported, writer_error},
+    read_walker_native::{mapped, sam::SAMWriterReadWalker},
+};
+use ruhtsjdk::htsjdk::samtools::{FactorySAMFileWriter, SAMRecord, SAMTagValue};
+use rupicard_jdk::java::lang::double;
+use std::fmt::Write;
+
+const MATE_CONTIG_TAG_NAME: &str = "XM";
+const OA_TAG_NAME: &str = "OA";
+
+fn addOATag(read: &SAMRecord, value: &mut String) -> HtsResult<()> {
+    value.clear();
+    if mapped(read) {
+        let contig = read.getReferenceName();
+        if contig.contains(',') {
+            value.push_str(&contig.replace(',', "_"));
+        } else {
+            value.push_str(contig);
+        }
+        let start = read.getAlignmentStart();
+        let strand = if read.getReadNegativeStrandFlag() {
+            "-"
+        } else {
+            "+"
+        };
+        let cigar = read.getCigar().map_err(sam_error)?;
+        let quality = read.getMappingQuality();
+        // TextCigarCodec.encode, appended directly to the reusable OA field.
+        write!(value, ",{start},{strand},").expect("writing into String");
+        if cigar.isEmpty() {
+            value.push('*');
+        } else {
+            for element in cigar {
+                write!(value, "{element}").expect("writing into String");
+            }
+        }
+        write!(value, ",{quality},").expect("writing into String");
+        if let Some(nm) = read.pending_leading_byte_tag(i16::from_le_bytes(*b"NM")) {
+            write!(value, "{nm};").expect("writing into String");
+            return Ok(());
+        }
+        // Java String.format("%s", null) writes the literal "null".
+        let nm = match read
+            .getAttribute("NM")
+            .map_err(|e| exception(e.className(), e))?
+        {
+            None => "null".to_owned(),
+            Some(SAMTagValue::String(s)) => s.clone(),
+            Some(SAMTagValue::Float(f)) => double::floatToString(*f),
+            Some(SAMTagValue::Character(c)) => String::from_utf16_lossy(&[*c]),
+            Some(SAMTagValue::ByteArray(b)) => {
+                String::from_utf8(b.toVec()).map_err(|_| unsupported("non-UTF-8 NM tag"))?
+            }
+            Some(n) => n
+                .asInteger()
+                .ok_or_else(|| unsupported("non-byte array NM tag"))?
+                .to_string(),
+        };
+        value.push_str(&nm);
+        value.push(';');
+    } else {
+        value.push_str("*,0,*,*,0,0;");
+    }
+    Ok(())
+}
+
+fn addMateContigTag(read: &SAMRecord, mate: &mut String) -> HtsResult<()> {
+    if !read.getReadPairedFlag() {
+        return Err(exception(
+            "java.lang.IllegalStateException",
+            "Cannot get mate information for an unpaired read",
+        ));
+    }
+    mate.clear();
+    mate.push_str(
+        if read.getMateUnmappedFlag().map_err(sam_error)? || read.getMateAlignmentStart() == 0 {
+            "*"
+        } else {
+            read.getMateReferenceName()
+        },
+    );
+    Ok(())
+}
+
+#[derive(Default)]
+pub(crate) struct AddOriginalAlignmentTags {
+    oa: String,
+    mate: String,
+    encoded: Vec<u8>,
+}
+impl SAMWriterReadWalker for AddOriginalAlignmentTags {
+    const TOOL: &'static str = "AddOriginalAlignmentTags";
+    fn new(
+        _: &rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments<'_>,
+    ) -> HtsResult<Self> {
+        Ok(Self::default())
+    }
+
+    fn apply(
+        &mut self,
+        writer: &mut FactorySAMFileWriter<'static>,
+        mut read: SAMRecord,
+    ) -> HtsResult<()> {
+        addOATag(&read, &mut self.oa)?;
+        // The Java OA setter precedes the exception on unpaired reads.
+        // Only stage both edits together when mate access cannot fail.
+        if read.getReadPairedFlag() {
+            addMateContigTag(&read, &mut self.mate)?;
+            let edits = [
+                (i16::from_le_bytes(*b"OA"), self.oa.as_str()),
+                (i16::from_le_bytes(*b"XM"), self.mate.as_str()),
+            ];
+            if read.try_insert_unordered_bam_strings(&edits, &mut self.encoded) {
+                return writer.addAlignment(read).map_err(writer_error);
+            }
+        }
+        read.setAttribute(
+            OA_TAG_NAME,
+            SAMTagValue::String(std::mem::take(&mut self.oa)),
+        )
+        .map_err(|e| exception(e.className(), e))?;
+        if !read.getReadPairedFlag() {
+            addMateContigTag(&read, &mut self.mate)?;
+        }
+        read.setAttribute(
+            MATE_CONTIG_TAG_NAME,
+            SAMTagValue::String(std::mem::take(&mut self.mate)),
+        )
+        .map_err(|e| exception(e.className(), e))?;
+        writer.addAlignment(read).map_err(writer_error)
+    }
+}

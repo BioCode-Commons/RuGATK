@@ -460,17 +460,25 @@ fn trimCigar(
     builder.makeAndRecordDeletionsRemovedResult()
 }
 
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 pub use indels::leftAlignIndels;
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 mod indels {
     use super::{normalizeSlices, CigarElement};
     use crate::{
         cigar_builder::{CigarBuilder, CigarBuilderResult},
         cigar_utils::operation,
-        kmer::invalid,
-        reference_types::HtsResult,
+        failure::HtsResult,
     };
+    #[cfg(feature = "htsjdk-jni")]
+    use crate::kmer::invalid;
+
+    #[cfg(not(feature = "htsjdk-jni"))]
+    #[track_caller]
+    fn invalid(message: impl std::fmt::Display) -> crate::failure::Failure {
+        crate::queryname_sam::exception("java.lang.IllegalArgumentException", message)
+    }
+
     pub fn leftAlignIndels(
         cigar: &[CigarElement],
         reference: &[u8],

@@ -50,6 +50,7 @@ const FIELDS: &[Spec<'static>] = &[
     Spec::new("disable-tool-default-read-filters", "", true, false),
     Spec::new("minimum-mapping-quality", "", false, false),
     Spec::new("maximum-mapping-quality", "", false, false),
+    Spec::new("tmp-dir", "", false, false),
     Spec::new("QUIET", "", true, false),
     Spec::new("verbosity", "", false, false),
 ];
@@ -58,7 +59,9 @@ fn runtime(err: impl ToString) -> Failure {
     Failure(3, err.to_string())
 }
 
-fn getDefaultReadFilters<'a>(args: &'a ParsedArguments<'_>) -> HtsResult<Vec<Predicate<'a>>> {
+pub(crate) fn getDefaultReadFilters<'a>(
+    args: &'a ParsedArguments<'_>,
+) -> HtsResult<Vec<Predicate<'a>>> {
     library::validate(args, true)?;
     let minimum = integer(
         args,
@@ -364,6 +367,7 @@ fn instanceMain(args: &[impl AsRef<OsStr>]) -> HtsResult<()> {
     let parsed = CommandLineArgumentParser::new(&specs)
         .parseArguments(&raw)
         .map_err(|e| Failure(1, e.message))?;
+    crate::command_line_program_native::checkTempDir(parsed.get("tmp-dir"))?;
     run(&parsed)
 }
 

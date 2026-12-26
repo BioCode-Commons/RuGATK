@@ -75,6 +75,7 @@ impl<'a> ReadsPathDataSource<'a> {
                 ref_path,
                 args.get("read-validation-stringency").unwrap_or("SILENT"),
                 args.get("disable-bam-index-caching") != Some("true"),
+                args.get("verbosity") != Some("ERROR"),
             )?;
             headers.push(
                 reader
@@ -158,6 +159,21 @@ impl<'a> ReadsPathDataSource<'a> {
         filters: &mut [Predicate<'_>],
         count: &mut T,
         apply: impl Fn(&mut T, &SAMRecord) -> HtsResult<()> + Copy,
+    ) -> HtsResult<u64> {
+        self.traverse_owned(regions, unmapped, filters, count, |state, read| {
+            apply(state, &read)
+        })
+    }
+
+    /// Read writers hand the record to the destination, after merging and
+    /// filtering in exactly the same traversal as the read-only walkers.
+    pub(crate) fn traverse_owned<T>(
+        &mut self,
+        regions: &[QueryInterval],
+        unmapped: bool,
+        filters: &mut [Predicate<'_>],
+        count: &mut T,
+        apply: impl Fn(&mut T, SAMRecord) -> HtsResult<()> + Copy,
     ) -> HtsResult<u64> {
         let Self {
             readers,

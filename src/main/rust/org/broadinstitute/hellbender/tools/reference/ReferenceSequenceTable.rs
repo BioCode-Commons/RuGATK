@@ -1,14 +1,19 @@
 //! Compare references by MD5 and by sequence name in dictionary insertion order.
 #![allow(non_snake_case)]
+#[cfg(feature = "jvm-free")]
+use crate::failure::{Failure, HtsResult};
 use crate::reference_pair::{ReferencePair, Status};
+#[cfg(feature = "htsjdk-jni")]
 use crate::reference_types::{text, Failure, HtsResult};
 use crate::simple_interval::SimpleInterval;
+#[cfg(feature = "htsjdk-jni")]
 use jni::{
     objects::{GlobalRef, JObject},
     JNIEnv,
 };
 use std::{collections::HashMap, sync::Arc};
 
+#[cfg(feature = "htsjdk-jni")]
 const LOGGER: &str = "org.broadinstitute.hellbender.tools.reference.ReferenceSequenceTable";
 pub const MISSING_ENTRY_DISPLAY_STRING: &str = "---";
 pub const MD5_COLUMN_NAME: &str = "MD5";
@@ -16,9 +21,13 @@ pub const LENGTH_COLUMN_NAME: &str = "Length";
 
 #[derive(Clone)]
 pub struct Reference {
+    #[cfg(feature = "htsjdk-jni")]
     pub path: GlobalRef,
+    #[cfg(feature = "jvm-free")]
+    pub path: std::path::PathBuf,
     pub name: String,
 }
+#[cfg(feature = "htsjdk-jni")]
 impl Reference {
     pub fn new(env: &mut JNIEnv, path: &JObject) -> HtsResult<Self> {
         let name = ReferenceSequenceTable::getReferenceColumnName(env, path)?;
@@ -51,7 +60,10 @@ pub enum MD5CalculationMode {
     RECALCULATE_IF_MISSING,
     ALWAYS_RECALCULATE,
 }
+#[cfg(feature = "htsjdk-jni")]
 pub type Dictionaries = Vec<(Reference, GlobalRef)>;
+#[cfg(feature = "jvm-free")]
+pub type Dictionaries = Vec<(Reference, ruhtsjdk::htsjdk::samtools::SAMSequenceDictionary)>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TableEntry {
@@ -172,6 +184,7 @@ impl ReferenceSequenceTable {
             tableBuilt: false,
         }
     }
+    #[cfg(feature = "htsjdk-jni")]
     pub fn getReferenceColumnName(env: &mut JNIEnv, path: &JObject) -> HtsResult<String> {
         let path = crate::gatk_path::toPath(env, path)?;
         let file = env
@@ -221,6 +234,7 @@ impl ReferenceSequenceTable {
             .flatten()
             .map(|&i| &self.rows[i]))
     }
+    #[cfg(feature = "htsjdk-jni")]
     fn getMD5ForRecord(
         &self,
         env: &mut JNIEnv,
@@ -261,6 +275,7 @@ impl ReferenceSequenceTable {
     // TableRow hashes as Objects.hash(md5) and compares on MD5 alone. A singleton
     // JDK List has exactly the same Java equals/hashCode key semantics. Retain the
     // JDK HashSet iteration order when more than one row has a given name.
+    #[cfg(feature = "htsjdk-jni")]
     fn orderSequenceNameRows(&mut self, env: &mut JNIEnv) -> HtsResult<()> {
         for ids in self.byName.values_mut().filter(|v| v.len() > 1) {
             env.with_local_frame(16, |env| -> HtsResult<()> {
@@ -304,6 +319,7 @@ impl ReferenceSequenceTable {
         }
         Ok(())
     }
+    #[cfg(feature = "htsjdk-jni")]
     pub fn build(&mut self, env: &mut JNIEnv) -> HtsResult<()> {
         self.rows.clear();
         self.byMd5.clear();
@@ -361,6 +377,7 @@ impl ReferenceSequenceTable {
         }
         pairs
     }
+    #[cfg(feature = "htsjdk-jni")]
     pub fn generateReferencePairsAgainstDictionary(
         &self,
         env: &mut JNIEnv,
@@ -377,6 +394,7 @@ impl ReferenceSequenceTable {
     pub fn compareAllReferences(&self) -> HtsResult<Vec<ReferencePair>> {
         self.analyzeTable(self.generateReferencePairs())
     }
+    #[cfg(feature = "htsjdk-jni")]
     pub fn compareAgainstKeyReference(
         &self,
         env: &mut JNIEnv,
@@ -452,5 +470,150 @@ impl ReferenceSequenceTable {
             }
         }
         Ok(pairs)
+    }
+}
+
+#[cfg(feature = "jvm-free")]
+impl ReferenceSequenceTable {
+    pub(crate) fn referenceDictionaries(&self) -> &Dictionaries {
+        &self.dictionaries
+    }
+    pub fn generateReferencePairsAgainstDictionary(&self, key: &Reference) -> Vec<ReferencePair> {
+        self.dictionaries
+            .iter()
+            .filter(|(r, _)| r.path != key.path)
+            .map(|(r, _)| ReferencePair::new(self, key, r))
+            .collect()
+    }
+    pub fn compareAgainstKeyReference(&self, key: &Reference) -> HtsResult<Vec<ReferencePair>> {
+        self.analyzeTable(self.generateReferencePairsAgainstDictionary(key))
+    }
+
+    fn getMD5ForRecord(
+        &self,
+        name: &str,
+        length: i32,
+        original: Option<&str>,
+        reference: &Reference,
+        source: &mut Option<Box<dyn ruhtsjdk::htsjdk::samtools::reference::ReferenceSequenceFile>>,
+        warn: bool,
+    ) -> HtsResult<String> {
+        use ruhtsjdk::htsjdk::samtools::reference::ReferenceSequenceFileFactory;
+        SimpleInterval::new(Some(name), 1, length).map_err(|e| Failure(3, e.to_string()))?;
+        let present = original.filter(|value| !value.is_empty());
+        match self.mode {
+            MD5CalculationMode::USE_DICT => return present.map(str::to_owned).ok_or_else(||
+                Failure(2, format!("Bad input: Running in USE_DICT mode, but MD5 missing for sequence {name}. Run --md5-calculation-mode with a different mode to recalculate MD5."))),
+            MD5CalculationMode::RECALCULATE_IF_MISSING => {
+                if let Some(value) = present { return Ok(value.to_owned()); }
+                if warn { eprintln!("WARN  ReferenceSequenceTable - {name} in sequence dictionary for {} missing MD5. MD5 recalculated.", reference.name); }
+            }
+            MD5CalculationMode::ALWAYS_RECALCULATE => {}
+        }
+        if source.is_none() {
+            *source = Some(
+                ReferenceSequenceFileFactory::getReferenceSequenceFile(&reference.path)
+                    .map_err(|e| Failure(3, e.toString()))?,
+            );
+        }
+        let md5 = crate::reference_utils_native::calculateMD5(
+            source
+                .as_deref_mut()
+                .expect("indexed reference initialized"),
+            name,
+            length,
+        )?;
+        if warn && matches!(self.mode, MD5CalculationMode::ALWAYS_RECALCULATE) {
+            if let Some(stored) = original.filter(|v| *v != md5) {
+                eprintln!("WARN  ReferenceSequenceTable - MD5 Mismatch for sequence {name} in {} reference. Found '{stored}' in sequence dictionary, but calculated '{md5}'. Sequence dictionary may be invalid.", reference.name);
+            }
+        }
+        Ok(md5)
+    }
+
+    fn orderSequenceNameRows(&mut self) -> HtsResult<()> {
+        use rupicard_jdk::java::{
+            lang::object::{JavaEq, JavaHash},
+            util::hash_set::HashSet,
+        };
+        struct Key<'a>(usize, &'a TableRow);
+        impl JavaHash for Key<'_> {
+            fn java_hash(&self) -> i32 {
+                self.1.hashCode()
+            }
+        }
+        impl JavaEq for Key<'_> {
+            fn java_equals(&self, other: &Self) -> bool {
+                self.1.equals(other.1)
+            }
+        }
+        let tree = |_| {
+            Failure(
+                69,
+                "Unsupported Java HashSet collision tree in reference table.".into(),
+            )
+        };
+        for ids in self.byName.values_mut().filter(|v| v.len() > 1) {
+            let mut set = HashSet::new();
+            for &i in ids.iter() {
+                set.add(Key(i, &self.rows[i])).map_err(tree)?;
+            }
+            for (index, key) in ids.iter_mut().zip(set.iter().map_err(tree)?) {
+                *index = key.0;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn build(&mut self, warn: bool) -> HtsResult<()> {
+        self.tableBuilt = false;
+        self.rows.clear();
+        self.byMd5.clear();
+        self.names.clear();
+        self.byName.clear();
+        for (reference, dict) in &self.dictionaries {
+            let mut source = None;
+            for record in dict.getSequences() {
+                let name = record
+                    .getSequenceName()
+                    .ok_or("Missing sequence name")?
+                    .to_owned();
+                let length = record.getSequenceLength();
+                let md5 = self.getMD5ForRecord(
+                    &name,
+                    length,
+                    record.getMd5(),
+                    reference,
+                    &mut source,
+                    warn,
+                )?;
+                let nrows = self.rows.len();
+                let idx = *self.byMd5.entry(md5.clone()).or_insert(nrows);
+                if idx == nrows {
+                    self.rows.push(TableRow::new(
+                        &md5,
+                        length,
+                        &self.columnNames,
+                        &self.columnIndices,
+                    ));
+                }
+                self.rows[idx].add(TableEntry::new(&reference.name, &name), &self.columnIndices);
+                let ids = self.byName.entry(name.clone()).or_insert_with(|| {
+                    self.names.push(name);
+                    Vec::new()
+                });
+                if !ids.contains(&idx) {
+                    ids.push(idx);
+                }
+            }
+            if let Some(mut reader) = source {
+                reader
+                    .close()
+                    .map_err(|e| Failure(3, format!("java.io.IOException: {e}")))?;
+            }
+        }
+        self.orderSequenceNameRows()?;
+        self.tableBuilt = true;
+        Ok(())
     }
 }

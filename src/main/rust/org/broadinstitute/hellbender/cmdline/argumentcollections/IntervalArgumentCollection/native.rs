@@ -50,23 +50,32 @@ impl<'a> IntervalArgumentCollection<'a> {
                 .map_err(user)?
                 .ok_or_else(|| user("No sequence dictionary for intervals"))
         })
+        .map(|(ranges, _)| ranges)
     }
     #[cfg(feature = "jvm-free")]
     pub fn getTraversalParameters(
         &self,
         reference: &SAMSequenceDictionary,
     ) -> HtsResult<Vec<SimpleInterval>> {
-        let ranges = self.parseWithDictionary(|| Ok(reference))?;
+        self.getReadTraversalParameters(reference)
+            .map(|(ranges, _)| ranges)
+    }
+    #[cfg(feature = "jvm-free")]
+    pub(crate) fn getReadTraversalParameters(
+        &self,
+        reference: &SAMSequenceDictionary,
+    ) -> HtsResult<(Vec<SimpleInterval>, bool)> {
+        let bounds = self.parseWithDictionary(|| Ok(reference))?;
         if self.intervalsSpecified() {
-            Ok(ranges)
+            Ok(bounds)
         } else {
-            createSetFromSequenceDictionary(reference)
+            Ok((createSetFromSequenceDictionary(reference)?, false))
         }
     }
     fn parseWithDictionary<D: std::borrow::Borrow<SAMSequenceDictionary>>(
         &self,
         get: impl FnOnce() -> HtsResult<D>,
-    ) -> HtsResult<Vec<SimpleInterval>> {
+    ) -> HtsResult<(Vec<SimpleInterval>, bool)> {
         // IntervalUtils.loadIntervals only pads if the supplied integer is positive.
         let padding = |raw: Option<&str>| {
             raw.unwrap_or("0")
@@ -87,7 +96,7 @@ impl<'a> IntervalArgumentCollection<'a> {
             rule => return Err(Failure(1, format!("Invalid interval merging rule {rule}"))),
         };
         if !self.intervalsSpecified() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
         let source = get()?;
         let dictionary = source.borrow();
@@ -182,20 +191,20 @@ impl<'a> IntervalArgumentCollection<'a> {
             load(&self.intervalStrings, ip, intersection)?
         };
         if self.excludeIntervalStrings.is_empty() {
-            return Ok(incl);
+            return Ok((incl, unmapped));
         }
         let (excluded, excludeUnmapped) = load(&self.excludeIntervalStrings, ixp, false)?;
         if excludeUnmapped {
             return Err(user("-XL unmapped is not currently supported"));
         }
         if excluded.is_empty() {
-            return Ok(incl);
+            return Ok((incl, unmapped));
         }
         let remaining = subtractRegions(incl, &excluded, dictionary)?;
         if remaining.is_empty() && !unmapped {
             return Err(Failure(1,format!("Argument -L,-XL has a bad value: [{}], [{}]. The intervals specified for exclusion with -XL removed all territory specified by -L.",self.intervalStrings.join(", "), self.excludeIntervalStrings.join(", "))));
         }
-        Ok(remaining)
+        Ok((remaining, unmapped))
     }
 }
 

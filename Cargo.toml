@@ -15,6 +15,7 @@ name = "gatk-rs"
 path = "src/main/rust/bridge/NativeMain.rs"
 
 [features]
+apache-bzip2 = ["dep:rupicard-commons-compress", "ruhtsjdk/scoped-cram-bzip2"]
 gkl-bgzf = ["jvm-free", "ruhtsjdk/scoped-bgzf"]
 htsjdk-libdeflate = ["gkl-bgzf"]
 rust-query = ["jvm-free"]
@@ -29,13 +30,14 @@ genotype-jni = ["dep:jni"]
 jdk-math = ["dep:jni"]
 
 [dependencies]
+rupicard-commons-compress = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "4ea532174de688e84460a52ef605607ecac52cdd", optional = true }
 rugatk-genomicsdb = { path = "GenomicsDB", optional = true }
-commons-math = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "bccd1d9c8f1e144707a87af2ab66259d303361de", optional = true }
+commons-math = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "4ea532174de688e84460a52ef605607ecac52cdd", optional = true }
 jni = { version = "=0.21.1", optional = true, features = ["invocation"] }
-rupicard-barclay = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "bccd1d9c8f1e144707a87af2ab66259d303361de", optional = true }
-rupicard-core = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "bccd1d9c8f1e144707a87af2ab66259d303361de", optional = true }
-rupicard-jdk = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "bccd1d9c8f1e144707a87af2ab66259d303361de", optional = true }
-ruhtsjdk = { git = "https://github.com/BioCode-Commons/RuHTSJDK.git", rev = "d17c3722e1a3f35a59b7432b54e2d4d8e443699e", optional = true }
+rupicard-barclay = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "4ea532174de688e84460a52ef605607ecac52cdd", optional = true }
+rupicard-core = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "4ea532174de688e84460a52ef605607ecac52cdd", optional = true }
+rupicard-jdk = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "4ea532174de688e84460a52ef605607ecac52cdd", optional = true }
+ruhtsjdk = { git = "https://github.com/BioCode-Commons/RuHTSJDK.git", rev = "c5a454e4dfe63c9385d6f0ed38ef9bc0dd3ea53e", optional = true }
 
 [[bin]]
 name = "gatk-genotype-math"

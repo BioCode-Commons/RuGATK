@@ -37,7 +37,7 @@ const OPTIONS: &[Spec<'static>] = &[
     Spec::new("disable-bam-index-caching", "", true, false),
     Spec::new("verbosity", "verbosity", false, false),
     Spec::new("QUIET", "", true, false),
-    Spec::new("tmp-dir", "", false, true),
+    Spec::new("tmp-dir", "", false, false),
     Spec::new("use-jdk-deflater", "jdk-deflater", true, false),
     Spec::new("use-jdk-inflater", "jdk-inflater", true, false),
 ];
@@ -96,6 +96,7 @@ fn updateReadTags(
 struct TransferReadTags<'a> {
     readTags: &'a [String],
     transfer_group_to_sam: bool,
+    transfer_group_to_bam: bool,
     writer: FactorySAMFileWriter<'static>,
     currentUnmappedRead: Option<SAMRecord>,
     queryNameComparator: ReadQueryNameComparator,
@@ -123,11 +124,18 @@ impl<'a> TransferReadTags<'a> {
                     .extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case("sam"))
             });
+        let transfer_group_to_bam = matches!(readTags, [tag] if tag == "RG")
+            && args.get("output").is_some_and(|p| {
+                std::path::Path::new(p)
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("bam"))
+            });
         Ok(Self {
             writer,
             readTags,
             currentUnmappedRead,
             transfer_group_to_sam,
+            transfer_group_to_bam,
             queryNameComparator: ReadQueryNameComparator,
         })
     }
@@ -140,10 +148,12 @@ impl<'a> TransferReadTags<'a> {
         let Some(current) = self.currentUnmappedRead.as_mut() else {
             return Ok(());
         };
+        let mut scratch = Vec::new();
+        let single_group = self.transfer_group_to_sam || self.transfer_group_to_bam;
         'target: for record in alignedSamIterator {
             let mut target = record.map_err(reader_error)?;
             loop {
-                let diff = if self.transfer_group_to_sam {
+                let diff = if single_group {
                     target.compare_pending_bam_names(current)
                 } else {
                     None
@@ -158,9 +168,15 @@ impl<'a> TransferReadTags<'a> {
                     // For one absent RG the immutable source value can be
                     // copied directly to the owned BAM backing. Keep the
                     // ordinary getters for every exceptional or edited list.
-                    let appended = self.transfer_group_to_sam
+                    let appended = single_group
                         && current.pending_group_and_program().is_some_and(|(rg, _)| {
-                            rg.is_some_and(|group| target.try_append_missing_read_group(group))
+                            rg.is_some_and(|group| {
+                                if self.transfer_group_to_bam {
+                                    target.try_insert_bam_read_group(group, &mut scratch)
+                                } else {
+                                    target.try_append_missing_read_group(group)
+                                }
+                            })
                         });
                     let updated = if appended {
                         target

@@ -35,7 +35,7 @@ const OPTIONS: &[Spec<'static>] = &[
     Spec::new("disable-bam-index-caching", "DBIC", true, false),
     Spec::new("verbosity", "verbosity", false, false),
     Spec::new("QUIET", "", true, false),
-    Spec::new("tmp-dir", "", false, true),
+    Spec::new("tmp-dir", "", false, false),
     Spec::new("use-jdk-deflater", "jdk-deflater", true, false),
     Spec::new("use-jdk-inflater", "jdk-inflater", true, false),
     Spec::new("read-filter", "RF", false, true),

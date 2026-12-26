@@ -18,11 +18,15 @@ On Linux x86-64, build the standalone executable with Rust, a C toolchain and zl
 
 ```sh
 cargo build --release --locked --target-dir target/jvm-free --bin gatk-rs \
-  --no-default-features --features jvm-free,rugatk-genomicsdb/fast-deflate,rugatk-genomicsdb/fast-inflate
+  --no-default-features --features jvm-free,apache-bzip2,rugatk-genomicsdb/fast-deflate,rugatk-genomicsdb/fast-inflate
 RUGATK_BACKEND=jvm-free python3 gatk --list
 ```
 
 This backend runs local commands with selected options and has no Java fallback. Set `RUGATK_BIN` to select a different executable. The [GenomicsDB subset](GenomicsDB/README.md) covers new single-interval germline workspaces and joint genotyping. It uses Rust implementations of the storage and query operations.
+
+Commands ending in `Spark` run locally. Cluster execution and R charts are unavailable. `CreateReadCountPanelOfNormals` supports zero eigensamples or a single retained sample, with up to 253 HDF5 chunks. The `apache-bzip2` feature uses RuPicard's port of the Commons Compress 1.26.2 writer for CRAM output.
+
+For `CompareReferences` in `FULL_ALIGNMENT` mode, set `RUGATK_MUMMER_DIR` to the absolute directory containing `nucmer`, `delta-filter` and `show-snps` from the MUMmer 4.0.0rc1 distribution bundled with GATK 4.7.0.0.
 
 For the GATK BGZF encoders, append `,htsjdk-libdeflate` to the feature list and set `GKL_DIR` to a directory containing these three files. The build checks their SHA-256 digests.
 

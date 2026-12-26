@@ -33,7 +33,8 @@ pub mod ensembl;
 mod feature;
 #[path = "GencodeGtfCodec.rs"]
 mod gencode;
-use feature::{malformed, GencodeGtfFeature};
+use feature::malformed;
+pub(crate) use feature::GencodeGtfFeature;
 #[cfg(feature = "htsjdk-jni")]
 pub(crate) use gencode::canDecode as canDecodeGencode;
 pub(crate) enum AbstractGtfCodec {
@@ -88,6 +89,15 @@ impl AbstractGtfCodec {
         self.decodeFrom(&mut JavaLines(env, lines))
     }
     fn decodeFrom(&mut self, lines: &mut impl GtfSource) -> HtsResult<Option<SimpleInterval>> {
+        Ok(self.decodeGroup::<false>(lines)?.map(|(gene, _)| gene.pos))
+    }
+
+    // GtfToBed also needs the transcript records. Index construction keeps
+    // the original coordinate-only path, without retaining transcript data.
+    fn decodeGroup<const KEEP_TRANSCRIPTS: bool>(&mut self, lines: &mut impl GtfSource)
+        -> HtsResult<Option<(GencodeGtfFeature, Vec<GencodeGtfFeature>)>>
+    {
+        let mut transcripts = Vec::new();
         let mut gene = None;
         let mut diagnostic = None;
         let mut transcript = false;
@@ -111,7 +121,11 @@ impl AbstractGtfCodec {
                 lines.takeLine()?;
                 return Ok(None);
             }
-            let record = GencodeGtfFeature::create(line, order)?;
+            let record = if KEEP_TRANSCRIPTS && diagnostic.is_none() {
+                GencodeGtfFeature::createForGroup(line, order, false)?
+            } else {
+                GencodeGtfFeature::create(line, order)?
+            };
             match record.kind.as_str() {
                 "gene" if gene.is_some() => {
                     aggregateRecordsIntoGeneFeature(
@@ -133,6 +147,7 @@ impl AbstractGtfCodec {
                         &mut leaves,
                         &mut diagnostic,
                     )?;
+                    if KEEP_TRANSCRIPTS { transcripts.push(record); }
                     flush = true;
                 }
                 kind => {
@@ -148,6 +163,7 @@ impl AbstractGtfCodec {
                         }
                         "transcript" => {
                             remember(&mut diagnostic, &record);
+                            if KEEP_TRANSCRIPTS { transcripts.push(record); }
                             transcript = true
                         }
                         "exon" => exons.push(record),
@@ -189,7 +205,7 @@ impl AbstractGtfCodec {
                 "Decoded feature is not valid: {records}"
             )));
         }
-        Ok(Some(gene.pos))
+        Ok(Some((gene, transcripts)))
     }
 }
 fn remember(log: &mut Option<Vec<(usize, String)>>, record: &GencodeGtfFeature) {
@@ -206,13 +222,20 @@ fn aggregateRecordsIntoGeneFeature(
 ) -> HtsResult<()> {
     for exon in exons.drain(..) {
         remember(diagnostic, &exon);
-        let mut attached = std::collections::HashSet::new();
+        let mut attached = 0u8;
         let mut error = None;
         leaves.retain(|leaf|{
             if !exon.pos.contains(Some(&leaf.pos)){return true}
-            if matches!(leaf.kind.as_str(),"cds"|"start_codon"|"stop_codon") && !attached.insert(leaf.kind.as_str().to_owned()) {
+            let part = match leaf.kind.as_str() {
+                "cds" => 1,
+                "start_codon" => 2,
+                "stop_codon" => 4,
+                _ => 0,
+            };
+            if attached & part != 0 {
                 error=Some("java.lang.IllegalArgumentException: Attempting to set cds, but it already contains a value!".to_owned());
             }
+            attached |= part;
             if !transcript && matches!(leaf.kind.as_str(),"utr"|"selenocysteine") && error.is_none(){
                 let (method,ty)=if leaf.kind=="utr"{("addUtr","GencodeGtfUTRFeature")}else{("addSelenocysteine","GencodeGtfSelenocysteineFeature")};
                 error=Some(format!("java.lang.NullPointerException: Cannot invoke \"org.broadinstitute.hellbender.utils.codecs.gtf.GencodeGtfTranscriptFeature.{method}(org.broadinstitute.hellbender.utils.codecs.gtf.{ty})\" because \"transcript\" is null"));

@@ -1,4 +1,4 @@
-//! ModelSegments.java, single-sample modeling using a supplied Picard interval list.
+//! ModelSegments.java, per-sample modeling and joint kernel segmentation.
 #![allow(non_snake_case)]
 use crate::{
     allele_fraction_prior::AlleleFractionPrior,
@@ -12,7 +12,9 @@ use crate::{
     failure::{Failure, HtsResult},
     legacy_segment::LegacySegment,
     legacy_segment_collection::LegacySegmentCollection,
+    locatable_metadata::LocatableMetadata,
     multidimensional_modeller::MultidimensionalModeller,
+    multisample_multidimensional_kernel_segmenter::MultisampleMultidimensionalKernelSegmenter,
     naive_heterozygous_pileup_genotyping_utils::{
         genotypeHets, NaiveHeterozygousPileupGenotypingResult,
     },
@@ -21,6 +23,7 @@ use crate::{
     simple_locatable_metadata::SimpleLocatableMetadata,
     somatic_genotyping_argument_collection::*,
     somatic_modeling_argument_collection::*,
+    somatic_segmentation_argument_collection::*,
     variant_walker::native::{report, user},
 };
 use ruhtsjdk::htsjdk::samtools::util::{Interval, IntervalList};
@@ -45,6 +48,7 @@ use std::{
 pub const HET_ALLELIC_COUNTS_FILE_SUFFIX: &str = ".hets.tsv";
 pub const NORMAL_HET_ALLELIC_COUNTS_FILE_SUFFIX: &str = ".hets.normal.tsv";
 pub const SEGMENTS_FILE_SUFFIX: &str = ".seg";
+pub const PICARD_INTERVAL_LIST_FILE_SUFFIX: &str = ".interval_list";
 pub const BEGIN_FIT_FILE_TAG: &str = ".modelBegin";
 pub const FINAL_FIT_FILE_TAG: &str = ".modelFinal";
 pub const COPY_RATIO_MODEL_PARAMETER_FILE_SUFFIX: &str = ".cr.param";
@@ -74,6 +78,23 @@ const FIELDS: &[Spec<'static>] = &[
         false,
     ),
     Spec::new(GENOTYPING_BASE_ERROR_RATE_LONG_NAME, "", false, false),
+    Spec::new(
+        MAXIMUM_NUMBER_OF_SEGMENTS_PER_CHROMOSOME_LONG_NAME,
+        "",
+        false,
+        false,
+    ),
+    Spec::new(KERNEL_VARIANCE_COPY_RATIO_LONG_NAME, "", false, false),
+    Spec::new(KERNEL_VARIANCE_ALLELE_FRACTION_LONG_NAME, "", false, false),
+    Spec::new(KERNEL_SCALING_ALLELE_FRACTION_LONG_NAME, "", false, false),
+    Spec::new(KERNEL_APPROXIMATION_DIMENSION_LONG_NAME, "", false, false),
+    Spec::new(WINDOW_SIZE_LONG_NAME, "", false, true),
+    Spec::new(
+        NUMBER_OF_CHANGEPOINTS_PENALTY_FACTOR_LONG_NAME,
+        "",
+        false,
+        false,
+    ),
     Spec::new(
         MINOR_ALLELE_FRACTION_PRIOR_ALPHA_LONG_NAME,
         "",
@@ -123,6 +144,7 @@ const FIELDS: &[Spec<'static>] = &[
         false,
         false,
     ),
+    Spec::new("tmp-dir", "", false, false),
     Spec::new("QUIET", "", true, false),
     Spec::new("verbosity", "", false, false),
 ];
@@ -131,6 +153,7 @@ struct ModelSegments {
     outputDir: PathBuf,
     outputPrefix: String,
     genotypingArguments: SomaticGenotypingArgumentCollection,
+    segmentationArguments: SomaticSegmentationArgumentCollection,
     modelingArguments: SomaticModelingArgumentCollection,
 }
 
@@ -201,6 +224,60 @@ impl ModelSegments {
             g.genotypingBaseErrorRate,
             0.,
             1.,
+        )?;
+        let mut s = SomaticSegmentationArgumentCollection::default();
+        s.maxNumSegmentsPerChromosome = count(
+            args,
+            MAXIMUM_NUMBER_OF_SEGMENTS_PER_CHROMOSOME_LONG_NAME,
+            s.maxNumSegmentsPerChromosome,
+            1,
+        )?;
+        s.kernelVarianceCopyRatio = real(
+            args,
+            KERNEL_VARIANCE_COPY_RATIO_LONG_NAME,
+            s.kernelVarianceCopyRatio,
+            0.,
+            f64::INFINITY,
+        )?;
+        s.kernelVarianceAlleleFraction = real(
+            args,
+            KERNEL_VARIANCE_ALLELE_FRACTION_LONG_NAME,
+            s.kernelVarianceAlleleFraction,
+            0.,
+            f64::INFINITY,
+        )?;
+        s.kernelScalingAlleleFraction = real(
+            args,
+            KERNEL_SCALING_ALLELE_FRACTION_LONG_NAME,
+            s.kernelScalingAlleleFraction,
+            0.,
+            f64::INFINITY,
+        )?;
+        s.kernelApproximationDimension = count(
+            args,
+            KERNEL_APPROXIMATION_DIMENSION_LONG_NAME,
+            s.kernelApproximationDimension,
+            1,
+        )?;
+        if args.has(WINDOW_SIZE_LONG_NAME) {
+            s.windowSizes.clear();
+            for raw in args.values(WINDOW_SIZE_LONG_NAME) {
+                let size = rupicard_jdk::java::lang::integer::parseInt(&JStr::from(raw.as_str()))
+                    .map_err(|_| Failure(1, format!("Argument {WINDOW_SIZE_LONG_NAME} has a bad value: {raw}. Failure constructing 'Integer' from the string '{raw}'.")))?;
+                if size < 1 {
+                    return Err(Failure(1, format!("Argument {WINDOW_SIZE_LONG_NAME} has a bad value: {size}. minimum allowed value 1")));
+                }
+                if !s.windowSizes.contains(&size) {
+                    s.windowSizes.push(size);
+                }
+            }
+        }
+        s.numChangepointsPenaltyFactor = real(
+            args,
+            NUMBER_OF_CHANGEPOINTS_PENALTY_FACTOR_LONG_NAME,
+            s.numChangepointsPenaltyFactor,
+            0.,
+            f64::INFINITY,
         )?;
         let mut m = SomaticModelingArgumentCollection::default();
         m.minorAlleleFractionPriorAlpha = real(
@@ -326,13 +403,11 @@ impl ModelSegments {
             }
         }
         m.validateArguments()?;
-        if segments.is_none() {
-            return Err(Failure(69, "Kernel segmentation is unavailable in this build. Provide --segments for single-sample modeling.".into()));
-        }
         Ok(Self {
             outputDir,
             outputPrefix: prefix.to_owned(),
             genotypingArguments: g,
+            segmentationArguments: s,
             modelingArguments: m,
         })
     }
@@ -362,7 +437,37 @@ impl ModelSegments {
 
     fn doWork(&self, args: &ParsedArguments) -> HtsResult<()> {
         let data = ModelSegmentsData::new(args, &self.genotypingArguments)?;
-        let cr = data.denoisedCopyRatios;
+        let findSegmentation = || {
+            let s = &self.segmentationArguments;
+            MultisampleMultidimensionalKernelSegmenter::new(
+                &data.denoisedCopyRatiosPerSample,
+                data.genotypingResult.getHetAllelicCountsPerSample(),
+            )?
+            .findSegmentation(
+                s.maxNumSegmentsPerChromosome,
+                s.kernelVarianceCopyRatio,
+                s.kernelVarianceAlleleFraction,
+                s.kernelScalingAlleleFraction,
+                s.kernelApproximationDimension,
+                &s.windowSizes,
+                s.numChangepointsPenaltyFactor,
+                s.numChangepointsPenaltyFactor,
+            )
+        };
+        if data.denoisedCopyRatiosPerSample.len() > 1 {
+            let segments = findSegmentation()?;
+            let mut list = IntervalList::withDictionary(
+                segments.getMetadata().getSequenceDictionary().clone(),
+            );
+            for row in segments.getIntervals() {
+                list.add(Interval::new(row.getContig(), row.getStart(), row.getEnd()))
+                    .map_err(user)?;
+            }
+            return list
+                .write(self.file(PICARD_INTERVAL_LIST_FILE_SUFFIX))
+                .map_err(user);
+        }
+        let cr = &data.denoisedCopyRatiosPerSample[0];
         let metadata = cr.getMetadata();
         let het = &data.genotypingResult.getHetAllelicCountsPerSample()[0];
         if args.get("allelic-counts").is_some() {
@@ -371,17 +476,20 @@ impl ModelSegments {
             }
             het.write(&self.file(HET_ALLELIC_COUNTS_FILE_SUFFIX))?;
         }
-        if data.segments.size() == 0 {
-            return Err(illegalArgument(
-                "Segments file must contain at least one segment.",
-            ));
-        }
-        let segments =
-            SimpleIntervalCollection::new(metadata, data.segments.getRecords().to_vec())?;
+        let segments = if let Some(segments) = data.segments {
+            if segments.size() == 0 {
+                return Err(illegalArgument(
+                    "Segments file must contain at least one segment.",
+                ));
+            }
+            SimpleIntervalCollection::new(metadata, segments.getRecords().to_vec())?
+        } else {
+            findSegmentation()?
+        };
         let m = &self.modelingArguments;
         let mut modeller = MultidimensionalModeller::new(
             &segments,
-            &cr,
+            cr,
             het,
             AlleleFractionPrior::new(m.minorAlleleFractionPriorAlpha)?,
             m.numSamplesCopyRatio,
@@ -451,19 +559,13 @@ impl ModelSegments {
 }
 
 struct ModelSegmentsData {
-    denoisedCopyRatios: CopyRatioCollection,
+    denoisedCopyRatiosPerSample: Vec<CopyRatioCollection>,
     genotypingResult: NaiveHeterozygousPileupGenotypingResult,
-    segments: SimpleIntervalCollection,
+    segments: Option<SimpleIntervalCollection>,
 }
 
 impl ModelSegmentsData {
-    fn readOptionalFileOrNull<T>(
-        file: Option<&str>,
-        read: impl FnOnce(&Path) -> HtsResult<T>,
-    ) -> HtsResult<Option<T>> {
-        let Some(file) = file else {
-            return Ok(None);
-        };
+    fn readFile<T>(file: &str, read: impl FnOnce(&Path) -> HtsResult<T>) -> HtsResult<T> {
         let path = Path::new(file);
         if matches!(path.try_exists(), Ok(false)) {
             let full = std::env::current_dir().map_err(user)?.join(path);
@@ -472,56 +574,27 @@ impl ModelSegmentsData {
                 full.display()
             )));
         }
-        read(path).map(Some)
+        read(path)
     }
 
-    fn new(args: &ParsedArguments, g: &SomaticGenotypingArgumentCollection) -> HtsResult<Self> {
-        let cr = Self::readOptionalFileOrNull(
-            args.get("denoised-copy-ratios"),
-            CopyRatioCollection::fromFile,
-        )?;
-        let af = Self::readOptionalFileOrNull(
-            args.get("allelic-counts"),
-            AllelicCountCollection::fromFile,
-        )?;
-        let (cr, af) = match (cr, af) {
-            (Some(cr), Some(af)) => {
-                if cr.getMetadata() != af.getMetadata() {
-                    return Err(illegalArgument("Metadata do not match."));
-                }
-                (cr, af)
-            }
-            (Some(cr), None) => {
-                let empty = AllelicCountCollection::new(cr.getMetadata().clone(), vec![])?;
-                (cr, empty)
-            }
-            (None, Some(af)) => (
-                CopyRatioCollection::new(af.getMetadata().clone(), vec![])?,
-                af,
-            ),
-            (None, None) => return Err(illegalArgument("No case samples.")),
-        };
-        let normal = Self::readOptionalFileOrNull(
-            args.get("normal-allelic-counts"),
-            AllelicCountCollection::fromFile,
-        )?;
+    fn readSegments(file: &str) -> HtsResult<SimpleIntervalCollection> {
         // IntervalList uses HTSJDK's SAMException rather than GATK's UserException
         // when the file cannot be opened. This changes the pipeline's exit code.
-        let list = IntervalList::fromFile(args.get("segments").ok_or("Missing segments.")?)
-            .map_err(|e| {
-                let class = if e.get_ref().is_some_and(|source| {
-                    source.is::<ruhtsjdk::htsjdk::tribble::TribbleException>()
-                }) {
-                    "htsjdk.tribble.TribbleException"
-                } else if e.kind() == std::io::ErrorKind::InvalidData {
-                    "java.lang.IllegalStateException"
-                } else if e.kind() == std::io::ErrorKind::InvalidInput {
-                    "java.lang.IllegalArgumentException"
-                } else {
-                    "htsjdk.samtools.SAMException"
-                };
-                Failure(3, format!("{class}: {e}"))
-            })?;
+        let list = IntervalList::fromFile(file).map_err(|e| {
+            let class = if e
+                .get_ref()
+                .is_some_and(|source| source.is::<ruhtsjdk::htsjdk::tribble::TribbleException>())
+            {
+                "htsjdk.tribble.TribbleException"
+            } else if e.kind() == std::io::ErrorKind::InvalidData {
+                "java.lang.IllegalStateException"
+            } else if e.kind() == std::io::ErrorKind::InvalidInput {
+                "java.lang.IllegalArgumentException"
+            } else {
+                "htsjdk.samtools.SAMException"
+            };
+            Failure(3, format!("{class}: {e}"))
+        })?;
         let metadata =
             SimpleLocatableMetadata::new(list.getHeader().getSequenceDictionary().clone());
         let records = list
@@ -532,7 +605,55 @@ impl ModelSegmentsData {
                     .map_err(illegalArgument)
             })
             .collect::<HtsResult<Vec<_>>>()?;
-        let segments = SimpleIntervalCollection::new(&metadata, records)?;
+        SimpleIntervalCollection::new(&metadata, records)
+    }
+
+    fn new(args: &ParsedArguments, g: &SomaticGenotypingArgumentCollection) -> HtsResult<Self> {
+        let mut copies = args
+            .values("denoised-copy-ratios")
+            .iter()
+            .map(|p| Self::readFile(p, CopyRatioCollection::fromFile))
+            .collect::<HtsResult<Vec<_>>>()?;
+        let mut counts = args
+            .values("allelic-counts")
+            .iter()
+            .map(|p| Self::readFile(p, AllelicCountCollection::fromFile))
+            .collect::<HtsResult<Vec<_>>>()?;
+        if counts.is_empty() {
+            counts = copies
+                .iter()
+                .map(|s| AllelicCountCollection::new(s.getMetadata().clone(), Vec::new()))
+                .collect::<HtsResult<_>>()?;
+        } else if copies.is_empty() {
+            copies = counts
+                .iter()
+                .map(|s| CopyRatioCollection::new(s.getMetadata().clone(), Vec::new()))
+                .collect::<HtsResult<_>>()?;
+        } else if copies
+            .iter()
+            .zip(&counts)
+            .any(|(cr, af)| cr.getMetadata() != af.getMetadata())
+        {
+            return Err(illegalArgument("Metadata do not match."));
+        }
+        let normal = args
+            .get("normal-allelic-counts")
+            .map(|p| Self::readFile(p, AllelicCountCollection::fromFile))
+            .transpose()?;
+        let segments = args.get("segments").map(Self::readSegments).transpose()?;
+        let cr = copies
+            .first()
+            .ok_or_else(|| illegalArgument("No case samples."))?;
+        if copies[1..].iter().any(|other| {
+            !cr.getRecords()
+                .iter()
+                .map(|r| r.getInterval())
+                .eq(other.getRecords().iter().map(|r| r.getInterval()))
+        }) {
+            return Err(illegalArgument(
+                "Copy-ratio intervals must be identical across all case samples.",
+            ));
+        }
         let coverage = SimpleIntervalCollection::new(
             cr.getMetadata(),
             cr.getRecords()
@@ -541,7 +662,7 @@ impl ModelSegmentsData {
                 .collect(),
         )?;
         let genotypingResult = genotypeHets(
-            &[af],
+            &counts,
             normal.as_ref(),
             &coverage,
             g.minTotalAlleleCountCase,
@@ -550,7 +671,7 @@ impl ModelSegmentsData {
             g.genotypingBaseErrorRate,
         )?;
         Ok(Self {
-            denoisedCopyRatios: cr,
+            denoisedCopyRatiosPerSample: copies,
             genotypingResult,
             segments,
         })
@@ -581,6 +702,7 @@ fn instanceMain(args: &[impl AsRef<OsStr>]) -> HtsResult<()> {
     let parsed = CommandLineArgumentParser::new(FIELDS)
         .parseArguments(&raw)
         .map_err(|e| Failure(1, e.message))?;
+    crate::command_line_program_native::checkTempDir(parsed.get("tmp-dir"))?;
     crate::command_line_program_native::withVerbosity(parsed.get("verbosity"), || {
         ModelSegments::setModesAndValidateArguments(&parsed)?.doWork(&parsed)
     })

@@ -2,7 +2,7 @@
 #![allow(non_snake_case)]
 use crate::{
     cigar_utils::CigarElement,
-    reference_types::{Failure, HtsResult},
+    failure::{Failure, HtsResult},
 };
 
 #[derive(Default, PartialEq)]

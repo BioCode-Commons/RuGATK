@@ -167,7 +167,7 @@ mod clipping {
 #[cfg(feature = "htsjdk-jni")]
 pub(crate) use clipping::{alignmentStartShift, clipCigar, revertSoftClips};
 
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 pub(crate) fn operation(operator: u8, length: i32) -> CigarElement {
     CigarElement {
         operator,

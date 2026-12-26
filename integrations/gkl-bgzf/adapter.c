@@ -16,6 +16,7 @@ struct encoder {
     __typeof__(&deflateEnd) finish;
     __typeof__(&zlibVersion) version;
     struct isal_zstream stream;
+    struct isal_zstream *spares;
     uint8_t *buffer;
     struct libdeflate_compressor *(*allocate)(int);
     void (*release)(struct libdeflate_compressor *);
@@ -26,6 +27,7 @@ struct encoder {
 void rugatk_bgzf_free(struct encoder *ctx) {
     if (ctx->raw) ctx->release(ctx->raw);
     if (ctx->library) dlclose(ctx->library);
+    free(ctx->spares);
     free(ctx->buffer);
     free(ctx);
 }
@@ -64,8 +66,17 @@ int rugatk_htsjdk(struct encoder *ctx, int level, const uint8_t *src, uint32_t s
     size_t n = ctx->deflate_raw(ctx->raw, src, size, dest, capacity);
     return n > capacity ? -1 : (int)n;
 }
+// Keep the ABI and allocation of ISA-L's private structs in this translation unit.
+void *rugatk_isal_spare(void *owner, uint32_t index) {
+    struct encoder *ctx = owner;
+    if (index >= 4) return NULL;
+    if (!ctx->spares) ctx->spares = calloc(4, sizeof(*ctx->spares));
+    return ctx->spares ? &ctx->spares[index] : NULL;
+}
+extern void *rugatk_select_isal(void *, void *, uint32_t, const uint8_t *, uint32_t);
 int rugatk_isal(struct encoder *ctx, int level, const uint8_t *src, uint32_t size, uint8_t *dest, uint32_t capacity) {
-    struct isal_zstream *z = &ctx->stream;
+    uint32_t slots = level == 1 ? IGZIP_LVL1_HASH_SIZE : IGZIP_LVL2_HASH_SIZE;
+    struct isal_zstream *z = rugatk_select_isal(ctx, &ctx->stream, slots, src, size);
     ctx->init(z);
     z->level = level;
     z->level_buf = ctx->buffer;

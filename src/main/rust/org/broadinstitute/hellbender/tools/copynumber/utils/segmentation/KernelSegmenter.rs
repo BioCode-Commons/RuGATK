@@ -1,20 +1,34 @@
 //! Low-rank kernel segmentation and backward changepoint selection.
 #![allow(non_snake_case)]
+use crate::persistence_optimizer::PersistenceOptimizer;
+#[cfg(feature = "htsjdk-jni")]
 use crate::{
     contamination_math as api,
     logging_utils::log,
-    persistence_optimizer::PersistenceOptimizer,
     reference_types::{Failure, HtsResult},
 };
+#[cfg(feature = "htsjdk-jni")]
 use jni::{
     objects::{JDoubleArray, JObject},
     JNIEnv,
 };
 
+#[cfg(feature = "jvm-free")]
+use crate::failure::{Failure, HtsResult};
+#[cfg(feature = "jvm-free")]
+#[path = "KernelSegmenter/native.rs"]
+mod native;
+#[cfg(feature = "jvm-free")]
+use native as api;
+#[cfg(feature = "jvm-free")]
+pub(crate) use native::{double_cmp, findChangepoints};
+
+#[cfg(feature = "htsjdk-jni")]
 const LOGGER: &str =
     "org.broadinstitute.hellbender.tools.copynumber.utils.segmentation.KernelSegmenter";
 const RANDOM_SEED: i64 = 1216;
 const EPSILON: f64 = 1e-10;
+#[cfg(feature = "htsjdk-jni")]
 type Kernel = fn(&mut JNIEnv, &[f64], &[f64]) -> HtsResult<Vec<f64>>;
 
 struct Matrix {
@@ -30,6 +44,7 @@ impl Matrix {
     }
 }
 
+#[cfg(feature = "htsjdk-jni")]
 fn matrix<'j>(env: &mut JNIEnv<'j>, values: &[f64], width: usize) -> HtsResult<JObject<'j>> {
     let rows = env.new_object_array((values.len() / width) as i32, "[D", JObject::null())?;
     for (i, row) in values.chunks_exact(width).enumerate() {
@@ -43,6 +58,7 @@ fn matrix<'j>(env: &mut JNIEnv<'j>, values: &[f64], width: usize) -> HtsResult<J
     )?)
 }
 
+#[cfg(feature = "htsjdk-jni")]
 fn appendRows(env: &mut JNIEnv, matrix: &JObject, values: &mut Vec<f64>) -> HtsResult<()> {
     let height = env
         .call_method(matrix, "getRowDimension", "()I", &[])?
@@ -62,6 +78,7 @@ fn appendRows(env: &mut JNIEnv, matrix: &JObject, values: &mut Vec<f64>) -> HtsR
     Ok(())
 }
 
+#[cfg(feature = "htsjdk-jni")]
 fn calculateReducedObservationMatrix(
     env: &mut JNIEnv,
     data: &[f64],
@@ -258,7 +275,7 @@ fn calculateWindowCosts(z: &Matrix, diag: &[f64], windowSize: usize) -> Vec<f64>
     windowCosts
 }
 fn findChangepointCandidates(
-    env: &mut JNIEnv,
+    #[cfg(feature = "htsjdk-jni")] env: &mut JNIEnv,
     z: &Matrix,
     diagonal: &[f64],
     max: usize,
@@ -267,6 +284,7 @@ fn findChangepointCandidates(
     let mut candidates = Vec::new();
     let n = z.height();
     for &w in windows {
+        #[cfg(feature = "htsjdk-jni")]
         log(
             env,
             LOGGER,
@@ -274,10 +292,12 @@ fn findChangepointCandidates(
             &format!("Calculating local changepoints costs for window size {w}..."),
         )?;
         if 2 * w > n {
+            #[cfg(feature = "htsjdk-jni")]
             log(env,LOGGER,"warn",&format!("Number of points needed to calculate local changepoint costs (2 * window size = {}) exceeds number of data points ({n}).  Local changepoint costs will not be calculated for this window size.",2*w))?;
             continue;
         }
         let costs = calculateWindowCosts(z, diagonal, w);
+        #[cfg(feature = "htsjdk-jni")]
         log(
             env,
             LOGGER,
@@ -294,6 +314,7 @@ fn findChangepointCandidates(
                 .take(max),
         );
     }
+    #[cfg(feature = "htsjdk-jni")]
     if candidates.is_empty() {
         log(env,LOGGER,"warn","No changepoint candidates were found.  The specified window sizes may be inappropriate, or there may be insufficient data points.")?;
     }
@@ -306,7 +327,7 @@ struct Segment {
     cost: f64,
 }
 fn selectChangepoints(
-    env: &mut JNIEnv,
+    #[cfg(feature = "htsjdk-jni")] env: &mut JNIEnv,
     mut candidates: Vec<usize>,
     max: usize,
     linear: f64,
@@ -315,6 +336,7 @@ fn selectChangepoints(
     d: &[f64],
 ) -> HtsResult<Vec<usize>> {
     let n = z.height();
+    #[cfg(feature = "htsjdk-jni")]
     let logs = api::transform(
         env,
         "logarithms",
@@ -322,6 +344,9 @@ fn selectChangepoints(
             .map(|i| n as f64 / (i as f64 + EPSILON))
             .collect::<Vec<_>>(),
     )?;
+    #[cfg(feature = "jvm-free")]
+    let logs = (0..=max.min(candidates.len()))
+        .map(|i| commons_math::special::natural_log(n as f64 / (i as f64 + EPSILON)));
     let penalties = logs
         .into_iter()
         .enumerate()
@@ -383,6 +408,7 @@ fn selectChangepoints(
             optimal = i;
         }
     }
+    #[cfg(feature = "htsjdk-jni")]
     log(
         env,
         LOGGER,
@@ -393,6 +419,7 @@ fn selectChangepoints(
     Ok(changes)
 }
 
+#[cfg(feature = "htsjdk-jni")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn findChangepoints(
     env: &mut JNIEnv,

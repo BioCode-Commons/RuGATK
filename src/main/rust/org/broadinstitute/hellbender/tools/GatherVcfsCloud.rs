@@ -2,7 +2,7 @@
 #![allow(non_snake_case)]
 use crate::{
     failure::{Failure, HtsResult},
-    queryname_sam::{exception, run_cli},
+    queryname_sam::{exception, run_cli_with_level},
 };
 use ruhtsjdk::htsjdk::{
     io::{HtsPath, IOPath},
@@ -48,7 +48,7 @@ const ARGUMENTS: &[Spec<'static>] = &[
     Spec::new("disable-contig-ordering-check", "", true, false),
     Spec::new("verbosity", "verbosity", false, false),
     Spec::new("QUIET", "", true, false),
-    Spec::new("tmp-dir", "", false, true),
+    Spec::new("tmp-dir", "", false, false),
     Spec::new("use-jdk-deflater", "jdk-deflater", true, false),
     Spec::new("use-jdk-inflater", "jdk-inflater", true, false),
 ];
@@ -375,9 +375,12 @@ fn gatherWithBlockCopying(vcfs: &[PathBuf], output: &Path, warn: bool) -> HtsRes
                     start
                 });
                 if let Some(start) = firstNonHeaderByteIndex {
-                    let mut blockOut =
-                        BlockCompressedOutputStream::withCompressionLevel(&mut out, None, 2)
-                            .map_err(|e| io_error(e))?;
+                    let mut blockOut = BlockCompressedOutputStream::withCompressionLevel(
+                        &mut out,
+                        None,
+                        crate::gkl_bgzf::SAMJDK_COMPRESSION_LEVEL,
+                    )
+                    .map_err(|e| io_error(e))?;
                     blockOut.write(&block[start..]).map_err(|e| io_error(e))?;
                     blockOut.flush().map_err(|e| io_error(e))?;
                     found = true;
@@ -491,17 +494,6 @@ fn doWork(args: &ParsedArguments<'_>) -> HtsResult<()> {
 }
 
 pub fn run_cli_os(args: &[impl AsRef<OsStr>]) -> ExitCode {
-    run_cli(args, ARGUMENTS, |parsed| {
-        // GatherVcfsCloud uses the launcher's level 2 for every generated
-        // BGZF member, including the writer's tabix index. Intact members
-        // copied from input files never pass through the compressor.
-        #[cfg(feature = "gkl-bgzf")]
-        if parsed.get("use-jdk-deflater") != Some("true") {
-            return crate::gkl_bgzf::index(|| doWork(parsed));
-        }
-        #[cfg(feature = "htsjdk-libdeflate")]
-        return crate::gkl_bgzf::index_htsjdk(|| doWork(parsed));
-        #[cfg(not(feature = "htsjdk-libdeflate"))]
-        doWork(parsed)
-    })
+    // The launcher level applies to generated BGZF members and the index.
+    run_cli_with_level(args, ARGUMENTS, crate::gkl_bgzf::Level::Launcher, doWork)
 }

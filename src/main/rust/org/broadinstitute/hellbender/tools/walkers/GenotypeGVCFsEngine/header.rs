@@ -1,12 +1,14 @@
-//! GenotypeGVCFs header for StandardAnnotation, optionally AS_QualByDepth
-//! and RawGtCount, for the germline path without dbSNP.
+//! GenotypeGVCFs header for the native germline path without dbSNP.
 #![allow(non_snake_case)]
 
 use crate::{
     chromosome_counts_native,
     failure::{Failure, HtsResult},
     gatk_vcf_constants::{
-        AS_QUAL_BY_DEPTH_KEY, BASE_QUAL_RANK_SUM_KEY, EXCESS_HET_KEY, FISHER_STRAND_KEY,
+        AS_FISHER_STRAND_KEY, AS_INBREEDING_COEFFICIENT_KEY, AS_QUAL_BY_DEPTH_KEY,
+        AS_RAW_RMS_MAPPING_QUALITY_KEY, AS_RMS_MAPPING_QUALITY_KEY, AS_SB_TABLE_KEY,
+        AS_STRAND_ODDS_RATIO_KEY,
+        BASE_QUAL_RANK_SUM_KEY, EXCESS_HET_KEY, FISHER_STRAND_KEY,
         INBREEDING_COEFFICIENT_KEY, MAP_QUAL_RANK_SUM_KEY, NUMBER_OF_DISCOVERED_ALLELES_KEY,
         QUAL_BY_DEPTH_KEY, RAW_GENOTYPE_COUNT_KEY, RAW_MAPPING_QUALITY_WITH_DEPTH_KEY,
         READ_POS_RANK_SUM_KEY, STRAND_ODDS_RATIO_KEY,
@@ -39,8 +41,50 @@ pub(crate) fn getVCFAnnotationDescriptions(
 ) -> HtsResult<Vec<VCFMetadataLine>> {
     use InfoFieldAnnotation::*;
     let mut lines = Vec::with_capacity(annotations.len() + 4);
+    let mut strandTable = false;
     for &annotation in annotations {
         let line = match annotation {
+            ASInbreedingCoeff => VCFInfoHeaderLine::new(
+                AS_INBREEDING_COEFFICIENT_KEY, VCFHeaderLineCount::A, Type::Float,
+                "Allele-specific inbreeding coefficient as estimated from the genotype likelihoods per-sample when compared against the Hardy-Weinberg expectation",
+            ),
+            ASRMSMappingQuality => {
+                if keepCombined {
+                    lines.push(VCFInfoHeaderLine::new(
+                        AS_RAW_RMS_MAPPING_QUALITY_KEY, 1, Type::String,
+                        "Allele-specfic raw data for RMS Mapping Quality",
+                    ).map_err(error)?.into());
+                }
+                VCFInfoHeaderLine::new(
+                    AS_RMS_MAPPING_QUALITY_KEY, VCFHeaderLineCount::A, Type::Float,
+                    "Allele-specific RMS Mapping Quality",
+                )
+            }
+            ASBaseQualityRankSumTest | ASMappingQualityRankSumTest | ASReadPosRankSumTest => {
+                let test = annotation.asRankSum().unwrap();
+                let (description, raw) = test.descriptions();
+                if keepCombined {
+                    lines.push(VCFInfoHeaderLine::new(
+                        test.getPrimaryRawKey(), 1, Type::String, raw,
+                    ).map_err(error)?.into());
+                }
+                VCFInfoHeaderLine::new(test.getKeyNames()[0], VCFHeaderLineCount::A, Type::Float, description)
+            }
+            ASFisherStrand | ASStrandOddsRatio => {
+                if keepCombined && !strandTable {
+                    strandTable = true;
+                    lines.push(VCFInfoHeaderLine::new(
+                        AS_SB_TABLE_KEY, 1, Type::String,
+                        "Allele-specific forward/reverse read counts for strand bias tests. Includes the reference and alleles separated by |.",
+                    ).map_err(error)?.into());
+                }
+                let (key, description) = if annotation == ASFisherStrand {
+                    (AS_FISHER_STRAND_KEY, "allele specific phred-scaled p-value using Fisher's exact test to detect strand bias of each alt allele")
+                } else {
+                    (AS_STRAND_ODDS_RATIO_KEY, "Allele specific strand Odds Ratio of 2x|Alts| contingency table to detect allele specific strand bias")
+                };
+                VCFInfoHeaderLine::new(key, VCFHeaderLineCount::A, Type::Float, description)
+            }
             BaseQualityRankSumTest => VCFInfoHeaderLine::new(
                 BASE_QUAL_RANK_SUM_KEY, 1, Type::Float,
                 "Z-score from Wilcoxon rank sum test of Alt Vs. Ref base qualities",

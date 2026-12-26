@@ -19,3 +19,43 @@ impl SVIntervalTree {
             .take_while(move |&v| v.overlaps(interval))
     }
 }
+
+/// Index of overlapping, labeled intervals. The ordered construction stage
+/// replaces duplicate keys (SVIntervalTree.put). Prefix maxima let a query
+/// include long intervals starting well before the search window.
+pub(crate) struct LabeledSVIntervalTree<T> {
+    entries: Vec<(SVInterval, T)>,
+    maximum_end: Vec<(i32, i32)>,
+}
+impl<T> LabeledSVIntervalTree<T> {
+    pub(crate) fn new(values: std::collections::BTreeMap<SVInterval, T>) -> Self {
+        let entries: Vec<_> = values.into_iter().collect();
+        let mut maximum_end = Vec::with_capacity(entries.len());
+        let mut maximum = (i32::MIN, i32::MIN);
+        for (interval, _) in &entries {
+            maximum = maximum.max((interval.contig, interval.end));
+            maximum_end.push(maximum);
+        }
+        Self {
+            entries,
+            maximum_end,
+        }
+    }
+    pub(crate) fn overlappers(&self, q: SVInterval) -> impl Iterator<Item = &(SVInterval, T)> {
+        let first = self
+            .maximum_end
+            .partition_point(|&bound| bound <= (q.contig, q.start));
+        self.entries[first..]
+            .iter()
+            .take_while(move |(i, _)| (i.contig, i.start) < (q.contig, q.end))
+            .filter(move |(i, _)| i.overlaps(q))
+    }
+    pub(crate) fn min(&self, q: SVInterval) -> Option<&(SVInterval, T)> {
+        self.entries
+            .get(self.entries.partition_point(|(i, _)| *i < q))
+    }
+    pub(crate) fn max(&self, q: SVInterval) -> Option<&(SVInterval, T)> {
+        let next = self.entries.partition_point(|(i, _)| *i <= q);
+        self.entries.get(next.checked_sub(1)?)
+    }
+}

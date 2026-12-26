@@ -97,6 +97,16 @@ impl AbstractGtfCodec {
     fn decodeGroup<const KEEP_TRANSCRIPTS: bool>(&mut self, lines: &mut impl GtfSource)
         -> HtsResult<Option<(GencodeGtfFeature, Vec<GencodeGtfFeature>)>>
     {
+        self.decodeGroupWith::<KEEP_TRANSCRIPTS>(lines, |_, _| {})
+    }
+
+    // The annotation walker needs only CDS and UTR features assigned to
+    // exons. Earlier callers keep the same coordinate-only projection.
+    fn decodeGroupWith<const KEEP_TRANSCRIPTS: bool>(
+        &mut self,
+        lines: &mut impl GtfSource,
+        mut attached: impl FnMut(usize, &GencodeGtfFeature),
+    ) -> HtsResult<Option<(GencodeGtfFeature, Vec<GencodeGtfFeature>)>> {
         let mut transcripts = Vec::new();
         let mut gene = None;
         let mut diagnostic = None;
@@ -134,6 +144,7 @@ impl AbstractGtfCodec {
                         &mut exons,
                         &mut leaves,
                         &mut diagnostic,
+                        &mut |leaf| attached(transcripts.len(), leaf),
                     )?;
                     finished = true;
                     break;
@@ -146,6 +157,7 @@ impl AbstractGtfCodec {
                         &mut exons,
                         &mut leaves,
                         &mut diagnostic,
+                        &mut |leaf| attached(transcripts.len(), leaf),
                     )?;
                     if KEEP_TRANSCRIPTS { transcripts.push(record); }
                     flush = true;
@@ -185,6 +197,7 @@ impl AbstractGtfCodec {
                 &mut exons,
                 &mut leaves,
                 &mut diagnostic,
+                &mut |leaf| attached(transcripts.len(), leaf),
             )?;
             finished = true;
         }
@@ -219,6 +232,7 @@ fn aggregateRecordsIntoGeneFeature(
     exons: &mut Vec<GencodeGtfFeature>,
     leaves: &mut Vec<GencodeGtfFeature>,
     diagnostic: &mut Option<Vec<(usize, String)>>,
+    visit: &mut impl FnMut(&GencodeGtfFeature),
 ) -> HtsResult<()> {
     for exon in exons.drain(..) {
         remember(diagnostic, &exon);
@@ -240,6 +254,7 @@ fn aggregateRecordsIntoGeneFeature(
                 let (method,ty)=if leaf.kind=="utr"{("addUtr","GencodeGtfUTRFeature")}else{("addSelenocysteine","GencodeGtfSelenocysteineFeature")};
                 error=Some(format!("java.lang.NullPointerException: Cannot invoke \"org.broadinstitute.hellbender.utils.codecs.gtf.GencodeGtfTranscriptFeature.{method}(org.broadinstitute.hellbender.utils.codecs.gtf.{ty})\" because \"transcript\" is null"));
             }
+            visit(leaf);
             remember(diagnostic,leaf);
             false
         });

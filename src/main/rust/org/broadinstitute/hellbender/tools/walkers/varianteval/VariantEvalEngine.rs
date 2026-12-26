@@ -10,6 +10,7 @@ pub(super) struct VariantEvalEngine<'a> {
     stratManager: StratificationManager,
     processed: i64,
     keys: Vec<usize>,
+    unmatched: Vec<usize>,
     evals: Vec<Evaluation>,
     checkNovelty: bool,
 }
@@ -24,10 +25,12 @@ enum Match {
     Strict,
 }
 fn doEvalAndCompMatch(eval: &VC, comp: &VC, strict: bool) -> Match {
-    if eval.getType() == VariantType::NO_VARIATION || comp.getType() == VariantType::NO_VARIATION {
+    let evalType = eval.getType();
+    let compType = comp.getType();
+    if evalType == VariantType::NO_VARIATION || compType == VariantType::NO_VARIATION {
         return Match::Lenient;
     }
-    if comp.getType() != eval.getType() {
+    if compType != evalType {
         return Match::Absent;
     }
     if eval.getAlternateAlleles().first() == comp.getAlternateAlleles().first()
@@ -40,12 +43,16 @@ fn doEvalAndCompMatch(eval: &VC, comp: &VC, strict: bool) -> Match {
         Match::Lenient
     }
 }
-fn findMatchingComp<'a>(eval: Option<&VC>, comps: &[&'a VC], strict: bool) -> Option<&'a VC> {
+fn findMatchingComp<'a>(
+    eval: Option<&VC>,
+    mut comps: impl Iterator<Item = &'a VC>,
+    strict: bool,
+) -> Option<&'a VC> {
     let Some(eval) = eval else {
-        return comps.first().copied();
+        return comps.next();
     };
     let mut first = None;
-    for &comp in comps {
+    for comp in comps {
         match doEvalAndCompMatch(eval, comp, strict) {
             Match::Strict => return Some(comp),
             Match::Lenient if first.is_none() => first = Some(comp),
@@ -120,44 +127,38 @@ impl<'a> VariantEvalEngine<'a> {
             stratManager,
             processed,
             keys: Vec::new(),
+            unmatched: Vec::new(),
         })
     }
     pub fn apply(
         &mut self,
         records: &[Vec<VC>],
         refBases: &[u8],
-        mut intervals: Option<&mut (dyn interval_stratification::Source + 'static)>,
+        intervals: Option<&mut (dyn interval_stratification::Source + 'static)>,
     ) -> HtsResult<()> {
         let opt = &self.options;
         let byFilter = opt.strata.contains(&Stratifier::Filter);
         let bySample = opt.strata.contains(&Stratifier::Sample);
         let inputs = &opt.tracks;
-        let mut comps = Vec::with_capacity(inputs.len() - opt.nEval);
-        for (track, group) in inputs[opt.nEval..].iter().zip(&records[opt.nEval..]) {
-            comps.push((
-                Some(track.name),
-                group
-                    .iter()
-                    .filter(|vc| byFilter || !vc.isFiltered())
-                    .collect::<Vec<_>>(),
-            ));
-        }
-        let absent = [(None, Vec::new())];
-        let comps = if comps.is_empty() {
-            &absent[..]
-        } else {
-            comps.as_slice()
+        let mut vec = variant_eval_context::VariantEvalContext {
+            referenceContext: refBases,
+            variantMap: records,
+            featureContext: intervals,
+            sampleNames: &opt.samples,
         };
+        let samples = vec.getSampleNamesForEvaluation();
+        // With no comparison track, evaluate once with a missing comparison.
+        let compEnd = inputs.len().max(opt.nEval + 1);
         for t in 0..if opt.merge { 1 } else { opt.nEval } {
             let end = if opt.merge { opt.nEval } else { t + 1 };
             let evalName = inputs[t].name;
             // Family and Sample are mutually exclusive stratifiers. A
             // traversal group is either the full cohort or a named subset.
-            let individuals = opt.samples.iter().take(if bySample { opt.samples.len() } else { 0 })
+            let individuals = samples.iter().take(if bySample { samples.len() } else { 0 })
                 .map(|s| (Some(s.as_str()), std::slice::from_ref(s)));
             let families = opt.families.iter().filter(|(name, _)| name != family::ALL)
                 .map(|(name, members)| (Some(name.as_str()), members.as_slice()));
-            for (sample, subset) in std::iter::once((None, opt.samples.as_slice()))
+            for (sample, subset) in std::iter::once((None, samples))
                 .chain(individuals).chain(families) {
                 let evals = &mut self.evals;
                 evals.clear();
@@ -171,17 +172,16 @@ impl<'a> VariantEvalEngine<'a> {
                     let eval = evals.get(i).map(|entry| &entry.vc);
                     let singleton = evals.get(i).is_some_and(|entry| entry.singleton);
                     let known = self.checkNovelty && novelty::isKnown(eval, inputs, records);
-                    let overlapping = match (eval, intervals.as_mut()) {
-                        (Some(vc), Some(source)) => source.overlaps(vc)?,
-                        _ => false,
-                    };
-                    for (compName, compSet) in comps {
-                        let comp = findMatchingComp(eval, compSet, opt.strict);
+                    let overlapping = vec.queryFeaturesIncludingOverlapping(eval)?;
+                    for index in opt.nEval..compEnd {
+                        let group = vec.getVariantsForFeature(index);
+                        let eligible = group.iter().filter(|vc| byFilter || !vc.isFiltered());
+                        let comp = findMatchingComp(eval, eligible, opt.strict);
                         let locus = Locus {
-                            refBases,
+                            refBases: vec.getReferenceContext(),
                             overlapping,
                             eval,
-                            compName: *compName,
+                            compName: inputs.get(index).map(|t| t.name),
                             evalName,
                             sample: sample.unwrap_or(sample::ALL),
                             known,
@@ -189,18 +189,32 @@ impl<'a> VariantEvalEngine<'a> {
                         self.stratManager.getKeys(
                             &locus, &opt.jexlExpressions, &mut self.keys,
                         )?;
+                        if self.keys.is_empty() {
+                            continue;
+                        }
+                        // Whether a remaining comparison matches any evaluation is
+                        // independent of the stratification key. Preserve input order.
+                        let unmatched = &mut self.unmatched;
+                        unmatched.clear();
+                        if group.len() > usize::from(comp.is_some()) {
+                            for (otherIndex, other) in group.iter().enumerate() {
+                                if comp.is_some_and(|m| std::ptr::eq(m, other))
+                                    || (!byFilter && other.isFiltered())
+                                {
+                                    continue;
+                                }
+                                if !evals.iter().any(|e| {
+                                    doEvalAndCompMatch(&e.vc, other, opt.strict) != Match::Absent
+                                }) {
+                                    unmatched.push(otherIndex);
+                                }
+                            }
+                        }
                         for &key in &self.keys {
                             let context = &mut self.stratManager.contexts[key];
                             context.apply(opt, eval, comp, singleton)?;
-                            for &other in compSet {
-                                if !comp.is_some_and(|m| std::ptr::eq(m, other))
-                                    && !evals.iter().any(|e| {
-                                        doEvalAndCompMatch(&e.vc, other, opt.strict)
-                                            != Match::Absent
-                                    })
-                                {
-                                    context.apply(opt, None, Some(other), false)?;
-                                }
+                            for &otherIndex in unmatched.iter() {
+                                context.apply(opt, None, Some(&group[otherIndex]), false)?;
                             }
                         }
                     }

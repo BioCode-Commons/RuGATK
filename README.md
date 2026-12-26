@@ -24,6 +24,8 @@ RUGATK_BACKEND=jvm-free python3 gatk --list
 
 This backend runs local commands with selected options and has no Java fallback. Set `RUGATK_BIN` to select a different executable. The [GenomicsDB subset](GenomicsDB/README.md) covers new local germline workspaces with one or more interval partitions and joint genotyping. It uses Rust implementations of the storage and query operations.
 
+For local structural variant VCFs, use `SVAnnotate`, `SVStratify` and `SVConcordance`. `VCFComparator` compares actual and expected VCF or gVCF inputs. To write a plotting script with `VariantRecalibrator`, pass `--rscript-file` and `--dont-run-rscript true`. Run the script separately to generate plots.
+
 Commands ending in `Spark` run locally. Cluster execution and R charts are unavailable. `CreateReadCountPanelOfNormals` supports zero eigensamples or a single retained sample, with up to 253 HDF5 chunks. The `apache-bzip2` feature uses RuPicard's port of the Commons Compress 1.26.2 writer for CRAM output.
 
 The local Spark commands cover selected inputs and options. Duplicate marking and structural variant evidence extraction currently require one local input partition. Local Pileup supports indexed VCF metadata. For BwaMemIndexImageCreator, add the bwa-index feature and set RUGATK_BWA_LIB to the absolute path of libbwa.Linux.so from gatk-bwamem-jni 1.0.4 in the GATK 4.7.0.0 release.

@@ -34,3 +34,26 @@ fn combineDataByAllele<T>(
     }
     Ok(groups)
 }
+
+/// A missing INFO prerequisite returns an empty list (in contrast to a
+/// site filter's all-zero vector), so callers can distinguish "not evaluated".
+pub trait Mutect2AlleleFilter: crate::mutect2_filter::Mutect2Filter {
+    fn calculateErrorProbabilityForAlleles(&self, vc: &VariantContext) -> HtsResult<Vec<f64>>;
+}
+pub fn errorProbabilities(
+    filter: &impl Mutect2AlleleFilter,
+    vc: &VariantContext,
+) -> HtsResult<Vec<f64>> {
+    if !filter
+        .requiredInfoAnnotations()
+        .iter()
+        .all(|key| vc.hasAttribute(key))
+    {
+        return Ok(Vec::new());
+    }
+    let mut probabilities = filter.calculateErrorProbabilityForAlleles(vc)?;
+    for value in &mut probabilities {
+        *value = crate::mutect2_filtering_engine_native::roundFinitePrecisionErrors(*value)
+    }
+    Ok(probabilities)
+}

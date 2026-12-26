@@ -372,7 +372,6 @@ impl JointArguments {
         dictionary: &ruhtsjdk::htsjdk::samtools::SAMSequenceDictionary,
         span: bool,
     ) -> crate::failure::HtsResult<Vec<crate::simple_interval::SimpleInterval>> {
-        use crate::{failure::Failure, simple_interval::Locatable};
         let specs = self.values("intervals").iter().map(String::as_str).collect::<Vec<_>>();
         let resolved = crate::required_interval_argument_collection::resolveIntervals(
             &specs, &self.parsed, dictionary,
@@ -380,6 +379,14 @@ impl JointArguments {
         if !span {
             return Ok(resolved);
         }
+        Self::spanning_intervals(&resolved)
+    }
+
+    #[cfg(feature = "jvm-free")]
+    pub(crate) fn spanning_intervals(
+        resolved: &[crate::simple_interval::SimpleInterval],
+    ) -> crate::failure::HtsResult<Vec<crate::simple_interval::SimpleInterval>> {
+        use crate::{failure::Failure, simple_interval::Locatable};
         // Resolution returns dictionary order, so each contig has one run.
         let mut spanning = Vec::new();
         for run in resolved.chunk_by(|a, b| a.getContig() == b.getContig()) {
@@ -470,6 +477,10 @@ const GENOTYPE_OPTIONS: &[&str] = &[
     "intervals",
     "merge-input-intervals",
     "force-output-intervals",
+    #[cfg(feature = "jvm-free")]
+    "variant-output-filtering",
+    #[cfg(feature = "jvm-free")]
+    "only-output-calls-starting-in-intervals",
     "annotation",
     "annotation-group",
     "include-non-variant-sites",

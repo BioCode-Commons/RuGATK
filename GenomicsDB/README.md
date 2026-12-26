@@ -30,7 +30,11 @@ The RuGATK `rust-import` feature uses this crate for new local
 Linux workspaces. It supports interval partitions, sample batching and
 selected germline field layouts. The caller writes the merged header, VID
 map and callset map. Each nonempty batch contributes a fragment to its
-partition. Updating an existing workspace remains unsupported.
+partition. Supported allele-specific fields include histogram annotations.
+To export intervals from a local workspace, use `GenomicsDBImport` with
+`--genomicsdb-update-workspace-path` and `--output-interval-list-to-file`
+together. This operation is read-only. Updating an existing workspace
+remains unsupported.
 
 The RuGATK `jvm-free` feature includes both local import and
 joint genotyping. The `rust-query` feature enables the same backend.

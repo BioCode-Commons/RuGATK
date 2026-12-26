@@ -9,6 +9,15 @@ pub(crate) fn getAttributeAsDoubleArray(
     key: &str,
     missingValue: f64,
 ) -> crate::failure::HtsResult<Option<Vec<f64>>> {
+    genotype.withExtendedAttribute(key, |value| attributeValueToDoubleArray(value, key, missingValue))
+}
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+pub(crate) fn attributeValueToDoubleArray(
+    value: Option<&Value>,
+    key: &str,
+    missingValue: f64,
+) -> crate::failure::HtsResult<Option<Vec<f64>>> {
     use crate::queryname_sam::exception;
     use rupicard_jdk::java::lang::{double, j_str::JStr};
     let parse = |raw: &str| {
@@ -18,18 +27,16 @@ pub(crate) fn getAttributeAsDoubleArray(
             format!("INFO annotation '{key}' contains a non-double value '{raw}'")
         ))
     };
-    genotype.withExtendedAttribute(key, |value| {
-        let text = match value {
-            None | Some(Value::Null) => return Ok(None),
-            Some(Value::Doubles(v)) => return Ok(Some(v.clone())),
-            Some(Value::Integers(v)) => return Ok(Some(v.iter().copied().map(f64::from).collect())),
-            Some(v) => v.to_string(),
-        };
-        let text = text.trim_matches(|c| c <= ' ').replace(['[', ']'], "");
-        let fields = text.trim_end_matches(',');
-        if fields.is_empty() && !text.is_empty() { return Ok(Some(Vec::new())); }
-        fields.split(',').map(parse).collect::<crate::failure::HtsResult<Vec<_>>>().map(Some)
-    })
+    let text = match value {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Doubles(v)) => return Ok(Some(v.clone())),
+        Some(Value::Integers(v)) => return Ok(Some(v.iter().copied().map(f64::from).collect())),
+        Some(v) => v.to_string(),
+    };
+    let text = text.trim_matches(|c| c <= ' ').replace(['[', ']'], "");
+    let fields = text.trim_end_matches(',');
+    if fields.is_empty() && !text.is_empty() { return Ok(Some(Vec::new())); }
+    fields.split(',').map(parse).collect::<crate::failure::HtsResult<Vec<_>>>().map(Some)
 }
 
 pub fn attributeToList(attribute: Value) -> Vec<Value> {
@@ -54,4 +61,29 @@ pub fn attributeToList(attribute: Value) -> Vec<Value> {
         }
         scalar => vec![scalar],
     }
+}
+
+// Integer.parseInt(String.valueOf(...)) is stricter than the deprecated
+// HTSJDK integer getter: only an absent (null) field takes the default.
+#[cfg(feature = "gkl-bgzf")]
+pub(crate) fn getAttributeAsInt(
+    genotype: &ruhtsjdk::htsjdk::variant::variantcontext::Genotype,
+    key: &str,
+    defaultValue: i32,
+) -> crate::failure::HtsResult<i32> {
+    use crate::queryname_sam::exception;
+    use rupicard_jdk::java::lang::{integer, j_str::JStr};
+    genotype.withExtendedAttribute(key, |v| {
+        let text = match v {
+            None | Some(Value::Null) => return Ok(defaultValue),
+            Some(Value::Integer(n)) => return Ok(*n),
+            Some(value) => value.to_string(),
+        };
+        integer::parseInt(&JStr::from(text.as_str())).map_err(|_| {
+            exception(
+                "java.lang.NumberFormatException",
+                format!("attribute '{key}' does not have a valid integer value: '{text}'"),
+            )
+        })
+    })
 }

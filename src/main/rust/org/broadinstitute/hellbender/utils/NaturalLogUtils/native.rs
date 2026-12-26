@@ -24,7 +24,7 @@ pub fn logSumExp(logValues: &[f64]) -> crate::failure::HtsResult<f64> {
 
 #[allow(non_snake_case)]
 #[cfg(feature = "jvm-free")]
-fn logSumExpWith(logValues: &[f64], natural_log: fn(f64) -> f64) -> crate::failure::HtsResult<f64> {
+pub(crate) fn logSumExpWith(logValues: &[f64], natural_log: fn(f64) -> f64) -> crate::failure::HtsResult<f64> {
     use crate::copy_number_argument_validation_utils::illegalArgument;
     use rupicard_jdk::java::lang::math::exp_f64;
     if logValues.is_empty() {

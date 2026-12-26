@@ -84,6 +84,35 @@ impl GtfIndexCodec {
         Ok(())
     }
 
+    pub(crate) fn traverseTranscriptParts(
+        self,
+        lines: &mut dyn LineIterator,
+        mut apply: impl FnMut(&super::GencodeGtfFeature, &[(bool, i32, i32)]) -> HtsResult<()>,
+    ) -> HtsResult<()> {
+        let mut source = Source(lines);
+        let mut decoder = AbstractGtfCodec::readHeaderFrom(&mut source, self.gencode)?;
+        while source.peek()?.is_some() {
+            let mut groups: Vec<Vec<(bool, i32, i32)>> = Vec::new();
+            let group = decoder.decodeGroupWith::<true>(&mut source, |index, leaf| {
+                let coding = match leaf.kind.as_str() {
+                    "cds" => true,
+                    "utr" => false,
+                    _ => return,
+                };
+                if index > 0 {
+                    groups.resize_with(index, Vec::new);
+                    groups[index - 1].push((coding, leaf.pos.getStart(), leaf.pos.getEnd()));
+                }
+            })?;
+            if let Some((_, transcripts)) = group {
+                for (i, transcript) in transcripts.iter().enumerate() {
+                    apply(transcript, groups.get(i).map(Vec::as_slice).unwrap_or_default())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn queryGenes(
         self,
         mut input: File,

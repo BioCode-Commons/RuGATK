@@ -1,6 +1,7 @@
 //! Product of the stratification states. Unobserved combinations still have rows.
 use super::{
     context::EvaluationContext,
+    stratifier::Stratifier as _,
     strat::{Locus, Stratifier},
     *,
 };
@@ -24,7 +25,7 @@ impl StratificationManager {
         let mut dimensions = Vec::new();
         let mut n = 1;
         for &strat in options.strata.iter().rev() {
-            let mut names = strat.states(options, ranges);
+            let mut names = strat.getAllStates(options, ranges);
             if matches!(
                 strat,
                 Stratifier::CompFeatureInput | Stratifier::EvalFeatureInput

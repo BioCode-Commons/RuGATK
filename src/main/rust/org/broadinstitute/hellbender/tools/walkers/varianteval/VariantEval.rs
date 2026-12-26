@@ -37,6 +37,8 @@ mod arguments;
 mod comp_feature_input;
 #[path = "evaluators/CompOverlap.rs"]
 mod comp_overlap;
+#[path = "util/VariantEvalContext.rs"]
+mod variant_eval_context;
 #[path = "util/EvaluationContext.rs"]
 mod context;
 #[path = "stratifications/Contig.rs"]
@@ -77,6 +79,14 @@ mod jexl_expression;
 mod snp_eff_util;
 #[path = "util/SortableJexlVCMatchExp.rs"]
 mod sortable_jexl;
+#[path = "evaluators/StandardEval.rs"]
+mod standard_eval;
+#[path = "stratifications/RequiredStratification.rs"]
+mod required_stratification;
+#[path = "stratifications/StandardStratification.rs"]
+mod standard_stratification;
+#[path = "stratifications/manager/Stratifier.rs"]
+mod stratifier;
 #[path = "stratifications/manager/StratificationManager.rs"]
 mod manager;
 #[path = "evaluators/MendelianViolationEvaluator.rs"]

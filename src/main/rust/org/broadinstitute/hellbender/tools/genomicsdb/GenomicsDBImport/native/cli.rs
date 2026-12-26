@@ -1,4 +1,4 @@
-//! Direct GenomicsDBImport for a new, local, indexed gVCF workspace.
+//! Local GenomicsDBImport and read-only workspace interval export.
 //! Resolve capabilities before opening inputs. Once an import starts its
 //! failure is final, including failures after individual partitions finish.
 use crate::{
@@ -13,6 +13,9 @@ use {crate::simple_interval::SimpleInterval, std::collections::HashMap};
 
 #[path = "command_line.rs"]
 pub(crate) mod command_line;
+#[cfg(feature = "jvm-free")]
+#[path = "interval_list.rs"]
+mod interval_list;
 
 fn unsupported(reason: &str) -> Failure {
     Failure(
@@ -130,6 +133,10 @@ pub fn run(args: &JointArguments) -> HtsResult<()> {
     };
     args.require_supported(&[
         "genomicsdb-workspace-path",
+        #[cfg(feature = "jvm-free")]
+        "genomicsdb-update-workspace-path",
+        #[cfg(feature = "jvm-free")]
+        "output-interval-list-to-file",
         "genomicsdb-vcf-buffer-size",
         "genomicsdb-segment-size",
         "batch-size",
@@ -166,6 +173,11 @@ pub fn run(args: &JointArguments) -> HtsResult<()> {
     ])
     .map_err(|e| Failure(e.exit_code(), e.to_string()))?;
 
+    // Export and incremental import share --genomicsdb-update-workspace-path.
+    // Never route an update through the new-workspace importer.
+    if options.incremental && !options.get_intervals_from_existing_workspace {
+        return Err(unsupported("--genomicsdb-update-workspace-path"));
+    }
     #[cfg(feature = "jvm-free")]
     let temp = crate::command_line_program_native::checkedTempPath(args.get("tmp-dir"))?;
     if options.overwrite_existing_workspace {
@@ -208,6 +220,11 @@ pub fn run(args: &JointArguments) -> HtsResult<()> {
         },
         None => Source::Variants(args.values("variant")),
     };
+    #[cfg(feature = "jvm-free")]
+    if options.get_intervals_from_existing_workspace {
+        check_genomicsdb_tmp(temp.as_deref())?;
+        return interval_list::run(args, Path::new(workspace), inputs, options.bypass_feature_reader);
+    }
     let mappings = initialize_mappings(
         inputs,
         options.bypass_feature_reader,

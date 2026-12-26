@@ -17,16 +17,7 @@ pub(super) enum Module {
     VariantAFEvaluator,
     VariantSummary,
 }
-const STANDARD: [Module; 8] = [
-    Module::CompOverlap,
-    Module::CountVariants,
-    Module::IndelLengthHistogram,
-    Module::IndelSummary,
-    Module::MultiallelicSummary,
-    Module::TiTvVariantEvaluator,
-    Module::ValidationReport,
-    Module::VariantSummary,
-];
+use super::standard_eval::MEMBERS as STANDARD;
 impl Module {
     pub fn name(self) -> &'static str {
         match self {

@@ -30,9 +30,9 @@ pub(super) fn initializeStratificationObjects(
     args: &ParsedArguments,
 ) -> HtsResult<Vec<Stratifier>> {
     use Stratifier::*;
-    let mut strata = vec![CompFeatureInput, EvalFeatureInput];
+    let mut strata = required_stratification::MEMBERS.to_vec();
     if args.get("do-not-use-all-standard-stratifications") != Some("true") {
-        strata.extend([JexlExpression, Novelty]);
+        strata.extend(standard_stratification::MEMBERS);
     }
     for name in args.values("stratification-module") {
         strata.push(match name.as_str() {
@@ -104,7 +104,9 @@ impl Stratifier {
             Self::VariantType => "VariantType",
         }
     }
-    pub fn states(
+}
+impl super::stratifier::Stratifier<String> for Stratifier {
+    fn getAllStates(
         self,
         options: &VariantEvalArgumentCollection,
         ranges: &[SimpleInterval],
@@ -136,6 +138,8 @@ impl Stratifier {
             Self::VariantType => variant_type::states(),
         }
     }
+}
+impl Stratifier {
     pub fn getRelevantStates<'a>(
         self,
         loc: &Locus<'a>,

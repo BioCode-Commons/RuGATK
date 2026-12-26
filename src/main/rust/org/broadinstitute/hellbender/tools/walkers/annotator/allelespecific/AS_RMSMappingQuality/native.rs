@@ -1,0 +1,109 @@
+//! AS_RMSMappingQuality as a reducible joint-genotyping annotation.
+#![allow(non_snake_case)]
+
+use crate::{
+    annotation_utils_native::formatTwoDecimals,
+    failure::{Failure, HtsResult},
+    gatk_vcf_constants::AS_RAW_RMS_MAPPING_QUALITY_KEY,
+};
+use ruhtsjdk::htsjdk::variant::variantcontext::{Allele, VariantContext};
+use rupicard_jdk::java::lang::{double, j_str::JStr};
+
+fn error(e: impl ToString) -> Failure {
+    Failure(3, e.to_string())
+}
+
+fn parseRawDataString(raw: &str, n: usize) -> HtsResult<Vec<Option<f64>>> {
+    let mut values = vec![None; n];
+    for (i, part) in raw.trim_end_matches('|').split('|').enumerate() {
+        let slot = values.get_mut(i).ok_or_else(|| error(format!(
+            "java.lang.IndexOutOfBoundsException: Index {i} out of bounds for length {n}"
+        )))?;
+        if !part.is_empty() {
+            *slot = Some(double::parseDouble(&JStr::from(part)).map_err(error)?);
+        }
+    }
+    Ok(values)
+}
+
+fn makeRawAnnotationString(values: impl IntoIterator<Item = Option<f64>>) -> String {
+    let mut result = String::new();
+    for value in values {
+        if !result.is_empty() {
+            result.push('|');
+        }
+        if let Some(value) = value {
+            result.push_str(&formatTwoDecimals(value));
+        } else {
+            use crate::variant_annotator_engine_native::InfoFieldAnnotation::ASRMSMappingQuality;
+            result.push_str(ASRMSMappingQuality.getEmptyRawValue());
+        }
+    }
+    result
+}
+
+pub(crate) fn combineRawData<'a>(
+    targets: &[Allele],
+    rows: impl IntoIterator<Item = (&'a [Allele], &'a str)>,
+) -> HtsResult<String> {
+    let mut totals = vec![None; targets.len()];
+    for (alleles, raw) in rows {
+        let squares = parseRawDataString(raw, alleles.len())?;
+        for (a, sum) in targets.iter().zip(&mut totals) {
+            if let Some(value) = alleles.iter().rposition(|x| x == a).and_then(|i| squares[i]) {
+                *sum = Some(sum.map_or(value, |s| s + value));
+            }
+        }
+    }
+    Ok(makeRawAnnotationString(totals))
+}
+
+fn getADcounts(vc: &VariantContext, warn: &mut impl FnMut(&str)) -> HtsResult<Vec<i32>> {
+    let genotypes = vc.getGenotypes();
+    if genotypes.size() == 0 {
+        warn("VC does not have genotypes -- annotations were calculated in wrong order");
+        return Err(error("java.lang.NullPointerException"));
+    }
+    let mut depths = vec![0i32; vc.getAlleles().len()];
+    for gt in genotypes.iterator().map_err(error)? {
+        if let Some(ad) = gt.getAD() {
+            for (i, d) in depths.iter_mut().enumerate().skip(1) {
+                let value = ad.get(i).ok_or_else(|| error(format!(
+                    "java.lang.ArrayIndexOutOfBoundsException: Index {i} out of bounds for length {}", ad.len()
+                )))?;
+                *d = d.wrapping_add(*value);
+            }
+        }
+    }
+    Ok(depths)
+}
+
+pub(crate) fn finalizeRawData(
+    vc: &VariantContext,
+    originalVC: &VariantContext,
+    warn: &mut impl FnMut(&str),
+) -> HtsResult<Option<(String, String)>> {
+    if !vc.hasAttribute(AS_RAW_RMS_MAPPING_QUALITY_KEY) {
+        return Ok(None);
+    }
+    let Some(raw) = vc.getAttributeAsString(AS_RAW_RMS_MAPPING_QUALITY_KEY, "") else {
+        return Ok(None);
+    };
+    let original = originalVC.getAlleles();
+    let values = parseRawDataString(&raw, original.len())?;
+    let depths = getADcounts(vc, warn)?;
+    let lookup = |a: &Allele| original.iter().position(|x| x == a);
+    let mut reduced = String::new();
+    for (a, depth) in vc.getAlternateAlleles().iter().zip(&depths[1..]) {
+        if !reduced.is_empty() {
+            reduced.push(',');
+        }
+        match lookup(a).map(|i| values[i]) {
+            Some(Some(value)) => reduced.push_str(&formatTwoDecimals((value / f64::from(*depth)).sqrt())),
+            Some(None) => reduced.push('.'),
+            None => warn("ERROR: VC allele is not found in annotation alleles -- maybe there was trimming?"),
+        }
+    }
+    let projected = vc.getAlleles().iter().map(|a| lookup(a).and_then(|i| values[i]));
+    Ok(Some((reduced, makeRawAnnotationString(projected))))
+}

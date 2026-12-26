@@ -284,7 +284,7 @@ impl VCF2Binary {
 use super::info_fields::{float, integer};
 use crate::genomicsdb::{
     variant_array_schema::FieldType,
-    vid_mapper::{ImportField, ImportLayout},
+    vid_mapper::{AlleleValues, ImportField, ImportLayout},
 };
 
 #[derive(Default)]
@@ -315,51 +315,121 @@ pub(crate) struct ProjectedScratch {
     offsets: Vec<u64>,
 }
 
+// GenomicsDBMultiDVectorField::str_to_element treats empty values and
+// NaN as BCF sentinels. A literal '.' inside a matrix is parsed as zero.
+fn matrix_integer(bytes: &[u8]) -> [u8; 4] {
+    if bytes.is_empty() || bytes.eq_ignore_ascii_case(b"NaN") {
+        return i32::MIN.to_le_bytes();
+    }
+    // The original reads an integer prefix with strtoll(base = 0) and
+    // then narrows it to an int, including for zero-prefixed integers.
+    let digits = bytes.trim_ascii_start();
+    let negative = digits.first() == Some(&b'-');
+    let digits = match digits.first() {
+        Some(b'-' | b'+') => &digits[1..],
+        _ => digits,
+    };
+    let (radix, digits) = match digits {
+        [b'0', b'X' | b'x', rest @ ..] => (16, rest),
+        [b'0', ..] => (8, digits),
+        _ => (10, digits),
+    };
+    let mut value = 0_i64;
+    for &b in digits {
+        let Some(digit) = char::from(b).to_digit(radix) else {
+            break;
+        };
+        let d = i64::from(digit);
+        value = value
+            .saturating_mul(i64::from(radix))
+            .saturating_add(if negative { -d } else { d });
+    }
+    (value as i32).to_le_bytes()
+}
+
+fn matrix_float(bytes: &[u8]) -> io::Result<[u8; 4]> {
+    if bytes.is_empty() || bytes.eq_ignore_ascii_case(b"NaN") {
+        return Ok(0x7f80_0001u32.to_le_bytes());
+    }
+    if bytes == b"." {
+        return Ok(0_f32.to_le_bytes());
+    }
+    // strtof rounds directly to single precision, unlike the scalar
+    // VCF parser's conversion through a double.
+    std::str::from_utf8(bytes.trim_ascii())
+        .ok()
+        .and_then(|s| s.parse::<f32>().ok())
+        .filter(|n| n.is_finite())
+        .map(f32::to_le_bytes)
+        .ok_or_else(|| invalid("Invalid GenomicsDB matrix float"))
+}
+
 // GenomicsDBMultiDVector: data size in bytes, concatenated primitive
 // values, number of outer entries and a terminal-inclusive offset table.
 fn matrix(
-    out: &mut Vec<u8>,
+    output: &mut [Vec<u8>],
     bytes: &[u8],
     separators: [u8; 2],
+    values: AlleleValues,
     alleles: usize,
     offsets: &mut Vec<u64>,
 ) -> io::Result<()> {
     offsets.clear();
     offsets.push(0);
-    out.extend_from_slice(&0u64.to_le_bytes());
+    let width = if values == AlleleValues::Histogram {
+        2
+    } else {
+        1
+    };
+    let members = output
+        .get_mut(..width)
+        .ok_or_else(|| invalid("Missing matrix column"))?;
+    for out in members.iter_mut() {
+        out.extend_from_slice(&0u64.to_le_bytes());
+    }
     for row in bytes.split(|&v| v == separators[0]) {
-        for element in row.split(|&v| v == separators[1]) {
-            let n = if element.is_empty() || element == b"." {
-                i32::MIN
-            } else {
-                integer(element)?
+        let mut elements = row.split(|&v| v == separators[1]);
+        while let Some(element) = elements.next() {
+            let word = match values {
+                AlleleValues::Integer => matrix_integer(element),
+                AlleleValues::Float => matrix_float(element)?,
+                AlleleValues::Histogram => {
+                    // In a partial final tuple the absent weight is
+                    // padded with BCF missing to keep offsets identical.
+                    members[1]
+                        .extend_from_slice(&matrix_integer(elements.next().unwrap_or_default()));
+                    matrix_float(element)?
+                }
             };
-            out.extend_from_slice(&n.to_le_bytes());
+            members[0].extend_from_slice(&word);
         }
-        offsets.push((out.len() - 8) as u64);
+        offsets.push((members[0].len() - 8) as u64);
     }
     if offsets.len() != alleles + 1 {
         return Err(invalid("Incorrect Number=R INFO vector length"));
     }
-    let size = (out.len() - 8) as u64;
-    out[..8].copy_from_slice(&size.to_le_bytes());
-    out.extend_from_slice(&(alleles as u64).to_le_bytes());
-    for &offset in offsets.iter() {
-        out.extend_from_slice(&offset.to_le_bytes());
+    for out in members {
+        let size = (out.len() - 8) as u64;
+        out[..8].copy_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&(alleles as u64).to_le_bytes());
+        for &offset in offsets.iter() {
+            out.extend_from_slice(&offset.to_le_bytes());
+        }
     }
     Ok(())
 }
 
 fn parse_column(
     field: &ImportField,
-    out: &mut Vec<u8>,
+    output: &mut [Vec<u8>],
     value: &[u8],
     alts: usize,
     offsets: &mut Vec<u64>,
 ) -> io::Result<()> {
-    if let Some(separators) = field.separators {
-        return matrix(out, value, separators, alts + 1, offsets);
+    if let Some((separators, values)) = field.matrix {
+        return matrix(output, value, separators, values, alts + 1, offsets);
     }
+    let out = &mut output[0];
     for v in value.split(|&b| b == b',') {
         let word = match (field.kind, v) {
             (FieldType::Int32, b".") => i32::MIN.to_le_bytes(),
@@ -445,7 +515,7 @@ impl VCF2Binary {
                 }
                 parse_column(
                     &layout.info[i],
-                    &mut scratch.info[i],
+                    &mut scratch.info[i..],
                     value,
                     count,
                     &mut scratch.offsets,

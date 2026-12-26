@@ -227,6 +227,28 @@ pub(super) fn read_query_metadata(
     })
 }
 
+/// The GATK interval-list export uses VID order and integer column
+/// offsets even when a partition contains no variant records.
+pub fn read_vid_contigs(vid_map: &Path) -> io::Result<Vec<(String, i64, i64)>> {
+    let mapping = read_mapping(vid_map)?;
+    entries(&mapping, "contigs")?
+        .iter()
+        .map(|entry| {
+            Ok((
+                name(entry, "name")?.to_owned(),
+                integer(entry, "tiledb_column_offset")?,
+                integer(entry, "length")?,
+            ))
+        })
+        .collect()
+}
+
+/// VariantArrayInfo::get_array_column_bounds. The endpoints are inclusive.
+pub fn get_array_column_bounds(dir: &Path) -> io::Result<(i64, i64)> {
+    let map = read_mapping(&dir.join("genomicsdb_meta_dir/genomicsdb_column_bounds.json"))?;
+    Ok((integer(&map, "min_column")?, integer(&map, "max_column")?))
+}
+
 /// Fragment-free arrays still carry the full import interval. TileDB
 /// columns are zero-based offsets into the merged contig dictionary.
 pub(super) fn check_column_bounds(
@@ -235,9 +257,9 @@ pub(super) fn check_column_bounds(
     first: i64,
     last: i64,
 ) -> io::Result<()> {
-    let map = read_mapping(&dir.join("genomicsdb_meta_dir/genomicsdb_column_bounds.json"))?;
-    if offset.checked_add(first - 1) != Some(integer(&map, "min_column")?)
-        || offset.checked_add(last - 1) != Some(integer(&map, "max_column")?)
+    let (low, high) = get_array_column_bounds(dir)?;
+    if offset.checked_add(first - 1) != Some(low)
+        || offset.checked_add(last - 1) != Some(high)
     {
         return Err(invalid("GenomicsDB column bounds do not match partition"));
     }

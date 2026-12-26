@@ -14,6 +14,7 @@ use crate::{
     genotype_gvcfs_header_native::setupVCFWriter,
     genotype_gvcfs_regenotype_native::GenotypeGVCFsEngine,
     genotyping_engine_native::GenotypingArguments,
+    interval_filtering_vcf_writer_native::{detector, IntervalFilteringVcfWriter, Mode},
     joint_arguments::{Action, GenotypeOptions, JointArguments},
     math_utils_native::{reciprocalEstimate, Log10Math},
     reference_confidence_variant_context_merger_native::{
@@ -98,24 +99,32 @@ pub(crate) fn standardAnnotations() -> Vec<Info> {
 }
 
 fn makeVariantAnnotations(args: &JointArguments) -> HtsResult<Vec<Info>> {
+    use crate::as_standard_annotation::MEMBERS;
     use Info::*;
+    let mut group_requested = false;
     for group in args.values("annotation-group") {
-        if group != "StandardAnnotation" {
-            return Err(unsupported(group));
+        match group.as_str() {
+            "StandardAnnotation" => (),
+            "AS_StandardAnnotation" => group_requested = true,
+            _ => return Err(unsupported(group)),
         }
     }
     let mut selected = standardAnnotations();
+    for &(name, annotation) in MEMBERS.iter().rev() {
+        if group_requested || args.values("annotation").iter().any(|n| n == name) {
+            selected.insert(0, annotation);
+        }
+    }
     for name in args.values("annotation") {
+        if MEMBERS.iter().any(|(key, _)| *key == name) {
+            continue;
+        }
         match name.as_str() {
-            "AS_QualByDepth" if !selected.contains(&ASQualByDepth) => {
-                selected.insert(0, ASQualByDepth)
-            }
             "RawGtCount" if !selected.contains(&RawGtCount) => {
                 let i = selected.len() - 2;
                 selected.insert(i, RawGtCount);
             }
-            "AS_QualByDepth"
-            | "RawGtCount"
+            "RawGtCount"
             | "BaseQualityRankSumTest"
             | "ChromosomeCounts"
             | "Coverage"
@@ -252,6 +261,10 @@ impl<W: FnMut(&str)> Traversal<'_, W> {
 }
 
 pub fn run(args: &JointArguments) -> HtsResult<()> {
+    let mode = Mode::from_argument(args.get("variant-output-filtering").unwrap_or("ANYWHERE"))?;
+    if args.has("variant-output-filtering") && args.has("only-output-calls-starting-in-intervals") {
+        return Err(Failure(1, "Argument 'only-output-calls-starting-in-intervals' cannot be used in conjunction with argument(s) variant-output-filtering".into()));
+    }
     // The launcher installs the same BGZF writer for a workspace and
     // a local driving VCF. Keep the scope through TBI and MD5 close.
     let temp = crate::command_line_program_native::checkedTempPath(args.get("tmp-dir"))?;
@@ -259,11 +272,11 @@ pub fn run(args: &JointArguments) -> HtsResult<()> {
         crate::gkl_bgzf::Level::Launcher,
         args.get("use-jdk-deflater") == Some("true"),
         temp.as_deref(),
-        || execute(args, temp.as_deref()),
+        || execute(args, temp.as_deref(), mode),
     )
 }
 
-fn execute(args: &JointArguments, temp: Option<&Path>) -> HtsResult<()> {
+fn execute(args: &JointArguments, temp: Option<&Path>, mut mode: Mode) -> HtsResult<()> {
     let Action::Genotype(options) = &args.action else {
         return Err(unsupported("a non-genotype action"));
     };
@@ -285,7 +298,7 @@ fn execute(args: &JointArguments, temp: Option<&Path>) -> HtsResult<()> {
     }
     let enabled = |name: &str| args.get(name) == Some("true");
     let annotations = makeVariantAnnotations(args)?;
-    let alleleSpecific = annotations.contains(&Info::ASQualByDepth);
+    let alleleSpecific = annotations.iter().any(|a| a.isAlleleSpecific());
     let annotateDiscovered = enabled("annotate-with-num-discovered-alleles");
     let math = genotypingMath();
     let af = AlleleFrequencyCalculator::makeCalculator(
@@ -331,9 +344,27 @@ fn execute(args: &JointArguments, temp: Option<&Path>) -> HtsResult<()> {
     let mut intervals = if specified {
         let dict = dictionary.as_ref().filter(|_| driving.as_deref() == Some(best))
             .unwrap_or(reference.getSequenceDictionary()?);
-        args.traversal_intervals(dict, options.merge_input_intervals)?
+        args.traversal_intervals(dict, false)?
     } else {
         Vec::new()
+    };
+    if !specified && mode != Mode::Anywhere {
+        return Err(Failure(1, "Argument -L or -XL was missing: Intervals are required if --variant-output-filtering was specified or if the tool uses interval filtering.".into()));
+    }
+    // onTraversalStart applies the deprecated flag after GATKTool's
+    // missing-interval check, before creating the unfiltered writer.
+    if enabled("only-output-calls-starting-in-intervals") {
+        if args.verbosity != "ERROR" {
+            eprintln!("The --only-output-calls-starting-in-intervals option is deprecated. Please use '--variant-output-filtering STARTS_IN' for an equivalent filtering.");
+        }
+        mode = Mode::StartsIn;
+    }
+    // The output filter sees the resolved intervals even when a traversal
+    // spans the gaps between them. Resolve each input file only once.
+    let spans = if specified && options.merge_input_intervals {
+        Some(JointArguments::spanning_intervals(&intervals)?)
+    } else {
+        None
     };
     let forced = args.values("force-output-intervals");
     if options.include_non_variant_sites && !forced.is_empty() {
@@ -359,12 +390,7 @@ fn execute(args: &JointArguments, temp: Option<&Path>) -> HtsResult<()> {
     // Like onTraversalStart, build the interval index once and distinguish
     // no force argument from a supplied file containing zero records.
     let forceOutputIntervals = if force_present {
-        let sites = forced.iter().map(|interval| Location {
-            contig: interval.getContig(),
-            start: interval.getStart(),
-            end: interval.getEnd(),
-        }).collect::<Vec<_>>();
-        Some(OverlapDetector::create(&sites).map_err(error)?)
+        Some(detector(&forced)?)
     } else {
         None
     };
@@ -395,7 +421,19 @@ fn execute(args: &JointArguments, temp: Option<&Path>) -> HtsResult<()> {
         builder.setOption(Options::DO_NOT_WRITE_GENOTYPES);
     }
     builder.setCreateMD5(enabled("create-output-variant-md5"));
-    let mut writer = builder.build().map_err(writer_error)?;
+    let mut unfiltered = builder.build().map_err(writer_error)?;
+    let mut filtered;
+    let writer: &mut dyn VariantContextWriter = if mode == Mode::Anywhere {
+        &mut unfiltered
+    } else {
+        if !specified {
+            return Err(error("org.broadinstitute.hellbender.exceptions.GATKException: Cannot call getTraversalParameters() without specifying either intervals to include or exclude."));
+        }
+        filtered = IntervalFilteringVcfWriter::new(
+            &mut unfiltered, &intervals, mode, matches!(args.verbosity, "INFO" | "DEBUG"),
+        )?;
+        &mut filtered
+    };
     writer.writeHeader(&header).map_err(error)?;
     let warn = |message: &str| {
         if args.verbosity != "ERROR" {
@@ -427,14 +465,17 @@ fn execute(args: &JointArguments, temp: Option<&Path>) -> HtsResult<()> {
             options.standard_confidence_for_calling,
             false,
         ),
-        writer: &mut writer,
+        writer,
         includeNonVariants: options.include_non_variant_sites,
         forceOutputIntervals,
     };
     // FeatureDataSource.setIntervalsForTraversal treats an empty list as
     // unrestricted for by-variant iteration. By-locus traversal instead uses
     // GATKTool.getTraversalIntervals, keeping an explicit empty list empty.
-    let status = traversal.traverse(&walker, &intervals, !local && options.use_bcf_codec, &mut { warn });
+    let status = traversal.traverse(
+        &walker, spans.as_deref().unwrap_or(&intervals), !local && options.use_bcf_codec,
+        &mut { warn },
+    );
     let close = writer.close().map_err(writer_error);
     let close_reference = reference.close();
     status.and(close).and(close_reference).and(walker.close())

@@ -1,16 +1,20 @@
 //! Default 0.1-wide histogram used for raw allele-specific rank sums.
 #![allow(non_snake_case)]
+#[cfg(feature = "htsjdk-jni")]
 use crate::{allele_specific_annotation_data::decimal, allele_subsetting_utils::MappingError};
+#[cfg(feature = "htsjdk-jni")]
 use jni::JNIEnv;
 use std::collections::BTreeMap;
 #[derive(Default, Clone)]
 pub struct Histogram(BTreeMap<i32, i32>);
+#[cfg(feature = "htsjdk-jni")]
 fn invalid(message: &str) -> MappingError {
     MappingError::Java(format!(
         "org.broadinstitute.hellbender.exceptions.GATKException: {message}"
     ))
 }
 impl Histogram {
+    #[cfg(feature = "htsjdk-jni")]
     pub(crate) fn add(&mut self, env: &mut JNIEnv, d: f64, count: i32) -> Result<(), MappingError> {
         if count < 1 {
             return Err(invalid("Cannot add non-positive counts to Histogram."));
@@ -64,6 +68,7 @@ impl Histogram {
     pub(crate) fn isEmpty(&self) -> bool {
         self.0.is_empty()
     }
+    #[cfg(feature = "htsjdk-jni")]
     pub(crate) fn toString(&self, env: &mut JNIEnv) -> jni::errors::Result<String> {
         if self.isEmpty() {
             return Ok("NaN".to_string());
@@ -74,5 +79,38 @@ impl Histogram {
             bins.push(format!("{value},{count}"));
         }
         Ok(bins.join(","))
+    }
+}
+
+#[cfg(feature = "native-genotypes")]
+impl Histogram {
+    pub(crate) fn addValue(&mut self, d: f64, count: i32) -> crate::failure::HtsResult<()> {
+        let invalid = |message: &str| crate::failure::Failure(3, format!(
+            "org.broadinstitute.hellbender.exceptions.GATKException: {message}"
+        ));
+        if count < 1 {
+            return Err(invalid("Cannot add non-positive counts to Histogram."));
+        }
+        // The upstream Math.round is applied after floor, so the value
+        // is integral. Java narrows the long only if the bin key fits.
+        let bin = ((d + 0.01 * 0.1) / 0.1).floor() as i64;
+        let key = i32::try_from(bin).map_err(|_| invalid(&format!(
+            "Histogram values are suspiciously extreme.  Failed to add {} to the Histogram.",
+            rupicard_jdk::java::lang::double::toString(d)
+        )))?;
+        let n = self.0.entry(key).or_default();
+        *n = n.wrapping_add(count);
+        Ok(())
+    }
+
+    pub(crate) fn encode(&self, out: &mut String) {
+        for (i, (bin, count)) in self.0.iter().enumerate() {
+            if i != 0 {
+                out.push(',');
+            }
+            out.push_str(&crate::annotation_utils_native::formatDecimals::<1>(f64::from(*bin) * 0.1));
+            out.push(',');
+            out.push_str(&count.to_string());
+        }
     }
 }

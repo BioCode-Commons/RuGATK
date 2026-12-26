@@ -4,13 +4,15 @@
 
 use crate::{
     annotation_utils_native::{formatFourDecimals, formatThreeDecimals},
-    as_qual_by_depth_native as as_qd, chromosome_counts_native as counts,
+    as_qual_by_depth_native as as_qd, as_strand_bias_test_native as as_sb,
+    chromosome_counts_native as counts,
     excess_het_native::calculateEH,
     failure::HtsResult,
     gatk_vcf_constants::{
-        AS_QUAL_BY_DEPTH_KEY, AS_QUAL_KEY, AS_RAW_QUAL_APPROX_KEY, AS_VARIANT_DEPTH_KEY,
+        AS_INBREEDING_COEFFICIENT_KEY, AS_QUAL_BY_DEPTH_KEY, AS_QUAL_KEY,
+        AS_RAW_RMS_MAPPING_QUALITY_KEY, AS_RMS_MAPPING_QUALITY_KEY, AS_SB_TABLE_KEY,
         EXCESS_HET_KEY, FISHER_STRAND_KEY, INBREEDING_COEFFICIENT_KEY, QUAL_BY_DEPTH_KEY,
-        RAW_GENOTYPE_COUNT_KEY, RAW_MAPPING_QUALITY_WITH_DEPTH_KEY, RAW_QUAL_APPROX_KEY,
+        RAW_GENOTYPE_COUNT_KEY, RAW_QUAL_APPROX_KEY,
         STRAND_ODDS_RATIO_KEY, VARIANT_DEPTH_KEY,
     },
     genotype_gvcfs_regenotype_native::VariantAnnotatorEngine as Annotations,
@@ -30,6 +32,13 @@ use crate::utils::GaussianSource;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InfoFieldAnnotation {
+    ASInbreedingCoeff,
+    ASRMSMappingQuality,
+    ASBaseQualityRankSumTest,
+    ASMappingQualityRankSumTest,
+    ASReadPosRankSumTest,
+    ASFisherStrand,
+    ASStrandOddsRatio,
     BaseQualityRankSumTest,
     ChromosomeCounts,
     Coverage,
@@ -46,23 +55,16 @@ pub enum InfoFieldAnnotation {
 }
 
 impl InfoFieldAnnotation {
-    fn getRawKeyNames(self) -> &'static [&'static str] {
+    pub(crate) fn asRankSum(self) -> Option<crate::as_rank_sum_test_native::Test> {
+        use crate::as_rank_sum_test_native::Test;
         match self {
-            Self::RMSMappingQuality => &[RAW_MAPPING_QUALITY_WITH_DEPTH_KEY],
-            Self::ASQualByDepth => &[AS_RAW_QUAL_APPROX_KEY, AS_QUAL_KEY, AS_VARIANT_DEPTH_KEY],
-            Self::ChromosomeCounts
-            | Self::QualByDepth
-            | Self::ExcessHet
-            | Self::InbreedingCoeff
-            | Self::BaseQualityRankSumTest
-            | Self::MappingQualityRankSumTest
-            | Self::ReadPosRankSumTest
-            | Self::Coverage
-            | Self::FisherStrand
-            | Self::StrandOddsRatio => &[],
-            Self::RawGtCount => &[RAW_GENOTYPE_COUNT_KEY],
+            Self::ASBaseQualityRankSumTest => Some(Test::BaseQuality),
+            Self::ASMappingQualityRankSumTest => Some(Test::MappingQuality),
+            Self::ASReadPosRankSumTest => Some(Test::ReadPos),
+            _ => None,
         }
     }
+
 }
 
 use ruhtsjdk::htsjdk::variant::variantcontext::{Allele, VariantAttributes};
@@ -94,6 +96,15 @@ pub(crate) fn combineAnnotations(
             continue;
         };
         let value = match annotation {
+            InfoFieldAnnotation::ASRMSMappingQuality => crate::as_rms_mapping_quality_native::combineRawData(
+                allelesList, rows.iter().map(|(a, text)| (*a, text.as_ref())),
+            )?,
+            a if a.asRankSum().is_some() => crate::as_rank_sum_test_native::combineRawData(
+                allelesList, rows.iter().map(|(a, text)| (*a, text.as_ref())),
+            )?,
+            InfoFieldAnnotation::ASFisherStrand | InfoFieldAnnotation::ASStrandOddsRatio => {
+                as_sb::combineRawData(allelesList, rows.iter().map(|(a, text)| (*a, text.as_ref())))?
+            }
             InfoFieldAnnotation::RMSMappingQuality => {
                 mq::combineRawData(rows.iter().map(|(_, text)| text.as_ref()))?
             }
@@ -136,6 +147,44 @@ impl<W: FnMut(&str)> Annotations for VariantAnnotatorEngine<'_, W> {
         let mut builder = VariantContextBuilder::fromVariant(&vc);
         for &annotation in self.infoAnnotations {
             match annotation {
+                InfoFieldAnnotation::ASRMSMappingQuality => {
+                    if let Some((value, projected)) = crate::as_rms_mapping_quality_native::finalizeRawData(
+                        &vc, originalVC, &mut self.warn,
+                    )? {
+                        builder.attribute(AS_RMS_MAPPING_QUALITY_KEY, VariantAttribute::String(value));
+                        if self.keepRawCombinedAnnotations {
+                            builder.attribute(AS_RAW_RMS_MAPPING_QUALITY_KEY, VariantAttribute::String(projected));
+                        }
+                    }
+                }
+                InfoFieldAnnotation::ASBaseQualityRankSumTest
+                | InfoFieldAnnotation::ASMappingQualityRankSumTest
+                | InfoFieldAnnotation::ASReadPosRankSumTest => {
+                    let test = annotation.asRankSum().unwrap();
+                    if let Some((value, projected)) =
+                        crate::as_rank_sum_test_native::finalizeRawData(test, &vc, originalVC, &mut self.warn)?
+                    {
+                        builder.attribute(test.getKeyNames()[0], VariantAttribute::String(value));
+                        if self.keepRawCombinedAnnotations {
+                            builder.attribute(test.getPrimaryRawKey(), VariantAttribute::String(projected));
+                        }
+                    }
+                }
+                InfoFieldAnnotation::ASFisherStrand | InfoFieldAnnotation::ASStrandOddsRatio => {
+                    let test = if annotation == InfoFieldAnnotation::ASFisherStrand {
+                        as_sb::Test::FisherStrand
+                    } else {
+                        as_sb::Test::StrandOddsRatio
+                    };
+                    if let Some((value, projected)) =
+                        test.finalizeRawData(&vc, originalVC, &self.math, &mut self.warn)?
+                    {
+                        builder.attribute(test.getKeyNames()[0], VariantAttribute::String(value));
+                        if self.keepRawCombinedAnnotations {
+                            builder.attribute(AS_SB_TABLE_KEY, VariantAttribute::String(projected));
+                        }
+                    }
+                }
                 InfoFieldAnnotation::RMSMappingQuality => {
                     if let Some(mq) =
                         mq::finalizeRawData(&vc, self.allowOlderRawKeyValues, &mut self.warn)?
@@ -203,9 +252,19 @@ impl<W: FnMut(&str)> Annotations for VariantAnnotatorEngine<'_, W> {
         let genotypes = vc.getGenotypes();
         for (i, &annotation) in self.infoAnnotations.iter().enumerate() {
             let result = match annotation {
+                InfoFieldAnnotation::ASInbreedingCoeff => {
+                    crate::as_inbreeding_coeff_native::annotate(&vc, &self.math)?
+                        .map(|s| (AS_INBREEDING_COEFFICIENT_KEY, VariantAttribute::String(s)))
+                }
+                InfoFieldAnnotation::ASRMSMappingQuality => None,
                 // With no reads, coverage and rank sums leave existing INFO
                 // intact. DepthPerAlleleBySample similarly preserves AD.
                 InfoFieldAnnotation::BaseQualityRankSumTest
+                | InfoFieldAnnotation::ASBaseQualityRankSumTest
+                | InfoFieldAnnotation::ASMappingQualityRankSumTest
+                | InfoFieldAnnotation::ASReadPosRankSumTest
+                | InfoFieldAnnotation::ASFisherStrand
+                | InfoFieldAnnotation::ASStrandOddsRatio
                 | InfoFieldAnnotation::MappingQualityRankSumTest
                 | InfoFieldAnnotation::ReadPosRankSumTest
                 | InfoFieldAnnotation::Coverage => None,

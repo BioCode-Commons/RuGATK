@@ -40,6 +40,7 @@ const DECLARATIONS: &[(&str, Option<&str>)] = &[
     ("only-output-calls-starting-in-intervals", Some("false")),
     ("force-output-intervals", None),
     ("variant", None),
+    ("variant-output-filtering", None),
     ("intervals", None),
     ("exclude-intervals", None),
     ("interval-set-rule", Some("UNION")),
@@ -104,6 +105,12 @@ pub(super) fn get_default_tool_vcf_header_lines(
                 defaults.push(' ');
                 defaults.push_str(text);
             }
+            continue;
+        }
+        // Barclay joins explicit arguments with spaces. An explicitly
+        // cleared Mode contributes an empty entry, keeping its separator.
+        if name == "variant-output-filtering" && args.get(name).is_none() {
+            command.push(' ');
             continue;
         }
         for (i, value) in args.values(name).iter().enumerate() {

@@ -36,7 +36,7 @@ use std::{ffi::OsStr, fmt::Display, process::ExitCode};
 // VariantWalkerBase.initializeFeatures also applies this lookahead to
 // resource VCFs. Using the generic 1 kb window changes when errors surface.
 pub(crate) const DEFAULT_DRIVING_VARIANTS_LOOKAHEAD_BASES: i32 = 100_000;
-const OPTIONS: &[Spec<'static>] = &[
+pub(crate) const OPTIONS: &[Spec<'static>] = &[
     Spec::new("variant", "V", false, false).required().taggable(),
     Spec::new("reference", "R", false, false).taggable(),
     Spec::new("intervals", "L", false, true).suppress_file_expansion(),
@@ -204,7 +204,15 @@ impl VariantWalkerBase {
         args: &ParsedArguments<'_>,
         resources: &mut Vec<FeatureDataSource>,
     ) -> HtsResult<(Self, Option<ReferenceContext>)> {
-        Self::openWithDictionary(args, resources, None, |driving, reference| {
+        Self::newWithReaderError(args, resources, |_, e| user(e))
+    }
+
+    pub(crate) fn newWithReaderError(
+        args: &ParsedArguments<'_>,
+        resources: &mut Vec<FeatureDataSource>,
+        reader_error: fn(&std::path::Path, std::io::Error) -> Failure,
+    ) -> HtsResult<(Self, Option<ReferenceContext>)> {
+        Self::openWithDictionary(args, resources, None, reader_error, |driving, reference| {
             // Prefer the driving VCF unless its contigs are known solely
             // from an index. In that case prefer a full reference dictionary.
             Ok(driving.filter(|d| d.getSequences().iter().any(|seq|
@@ -220,13 +228,14 @@ impl VariantWalkerBase {
         best: impl Fn(Option<&SAMSequenceDictionary>, Option<&SAMSequenceDictionary>)
             -> HtsResult<Option<SAMSequenceDictionary>>,
     ) -> HtsResult<Self> {
-        Self::openWithDictionary(args, resources, master, best).map(|(walker, _)| walker)
+        Self::openWithDictionary(args, resources, master, |_, e| user(e), best).map(|(walker, _)| walker)
     }
 
     fn openWithDictionary(
         args: &ParsedArguments<'_>,
         resources: &mut Vec<FeatureDataSource>,
         master: Option<&SAMSequenceDictionary>,
+        reader_error: fn(&std::path::Path, std::io::Error) -> Failure,
         best: impl Fn(Option<&SAMSequenceDictionary>, Option<&SAMSequenceDictionary>)
             -> HtsResult<Option<SAMSequenceDictionary>>,
     ) -> HtsResult<(Self, Option<ReferenceContext>)> {
@@ -262,7 +271,7 @@ impl VariantWalkerBase {
         if !path.try_exists().map_err(user)? {
             return Err(user(format!("Couldn't read file {}. Error was: It doesn't exist.", input.getURI())));
         }
-        let mut reader = VCFFileReader::withRequirement(path, false).map_err(user)?;
+        let mut reader = VCFFileReader::withRequirement(path, false).map_err(|e| reader_error(path, e))?;
         let indexed = reader.isQueryable().map_err(user)?;
         checkIndex(name, args.tags("variant").first().and_then(Option::as_deref), indexed)?;
         let mut variantDictionary = reader.getHeader().getSequenceDictionary().map_err(user)?;

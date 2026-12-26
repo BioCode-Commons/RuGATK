@@ -55,6 +55,14 @@ pub(crate) struct MultiVariantDataSource {
 
 impl MultiVariantDataSource {
     pub(crate) fn new(args: &ParsedArguments<'_>, base: &mut VariantWalkerBase) -> HtsResult<Self> {
+        Self::newWithCrossValidation(args, base, true)
+    }
+
+    pub(crate) fn newWithCrossValidation(
+        args: &ParsedArguments<'_>,
+        base: &mut VariantWalkerBase,
+        crossValidation: bool,
+    ) -> HtsResult<Self> {
         let mut names = Vec::new();
         let mut additional = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -121,7 +129,7 @@ impl MultiVariantDataSource {
                     }
                 }
             }
-            if !enabled(args, "disable-sequence-dictionary-validation", false) {
+            if crossValidation && !enabled(args, "disable-sequence-dictionary-validation", false) {
                 this.validateAllSequenceDictionaries(&headers)?;
             }
             // The merged data source tracks the union of samples separately.
@@ -147,6 +155,19 @@ impl MultiVariantDataSource {
             this.mergedHeader = Some(header);
         }
         Ok(this)
+    }
+
+    pub(crate) fn drivingNames(&self) -> &[String] {
+        &self.names
+    }
+
+    /// Test the union of sample names, including the case where the same
+    /// sample is present in more than one input VCF.
+    pub(crate) fn isSingleSample(&self, base: &VariantWalkerBase) -> bool {
+        let mut samples = std::iter::once(base.getHeaderForVariants())
+            .chain(self.additional.iter().map(|r| r.getHeader()))
+            .flat_map(|header| header.getGenotypeSamples());
+        samples.next().is_some_and(|first| samples.all(|x| x == first))
     }
 
     pub(crate) fn getHeader<'a>(&'a self, base: &'a VariantWalkerBase) -> &'a VCFHeader {

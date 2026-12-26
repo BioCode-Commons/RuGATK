@@ -74,6 +74,81 @@ pub(crate) mod transmitted_singleton;
 #[path = "org/broadinstitute/hellbender/tools/walkers/annotator/VariantAnnotator.rs"]
 pub(crate) mod variant_annotator;
 #[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/cmdline/argumentcollections/MultiVariantInputArgumentCollection.rs"]
+pub(crate) mod multi_variant_input_argument_collection;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/engine/MultiVariantWalker/native.rs"]
+pub(crate) mod multi_variant_walker_native;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/sv/SVStratify.rs"]
+pub(crate) mod sv_stratify;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/sv/SVAnnotate.rs"]
+pub(crate) mod sv_annotate;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/sv/SVConcordance.rs"]
+pub(crate) mod sv_concordance;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/sv/SVAlleleCounter.rs"]
+pub(crate) mod sv_allele_counter;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/sv/stratify/OptionalSVStratificationEngineArgumentsCollection.rs"]
+pub(crate) mod optional_sv_stratification_arguments;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/sv/cluster/ClusteringParameters.rs"]
+pub(crate) mod sv_clustering_parameters;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/sv/cluster/SVClusterEngineArgumentsCollection.rs"]
+pub(crate) mod sv_cluster_arguments;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/sv/cluster/SVClusterLinkage.rs"]
+pub(crate) mod sv_cluster_linkage;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/sv/cluster/CanonicalSVLinkage.rs"]
+pub(crate) mod canonical_sv_linkage;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/sv/cluster/StratifiedClusteringTableParser.rs"]
+pub(crate) mod stratified_clustering_table_parser;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/sv/concordance/ClosestSVFinder.rs"]
+pub(crate) mod closest_sv_finder;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/sv/concordance/SVConcordanceAnnotator.rs"]
+pub(crate) mod sv_concordance_annotator;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/sv/concordance/SVConcordanceLinkage.rs"]
+pub(crate) mod sv_concordance_linkage;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/sv/concordance/StratifiedConcordanceEngine.rs"]
+pub(crate) mod stratified_concordance_engine;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/sv/SVAnnotateEngine.rs"]
+pub(crate) mod sv_annotate_engine;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/sv/SVSegment.rs"]
+pub(crate) mod sv_segment;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/utils/SVUtils.rs"]
+pub(crate) mod sv_annotation_utils;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/utils/GATKSVVCFConstants.rs"]
+pub(crate) mod gatksv_vcf_constants;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/sv/SVCallRecord.rs"]
+pub(crate) mod sv_call_record;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/sv/SVCallRecordUtils.rs"]
+pub(crate) mod sv_call_record_utils;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/sv/stratify/SVStratificationEngine.rs"]
+pub(crate) mod sv_stratification_engine;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/sv/stratify/SVStratificationEngineArgumentsCollection.rs"]
+pub(crate) mod sv_stratification_arguments;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/sv/stratify/RequiredSVStratificationEngineArgumentsCollection.rs"]
+pub(crate) mod required_sv_stratification_arguments;
+#[cfg(feature = "gkl-bgzf")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/CombineGVCFs.rs"]
 pub(crate) mod combine_gvcfs;
 #[cfg(feature = "gkl-bgzf")]
@@ -1499,6 +1574,9 @@ mod sharding_vcf_writer;
 #[cfg(feature="htsjdk-jni")]
 #[path="org/broadinstitute/hellbender/utils/variant/writers/IntervalFilteringVcfWriter.rs"]
 mod interval_filtering_vcf_writer;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/variant/writers/IntervalFilteringVcfWriter/native.rs"]
+pub(crate) mod interval_filtering_vcf_writer_native;
 #[path="org/broadinstitute/hellbender/tools/walkers/variantutils/UpdateVCFSequenceDictionary.rs"]
 pub mod update_vcf_sequence_dictionary;
 
@@ -1644,6 +1722,45 @@ pub mod qual_by_depth_native;
 #[cfg(feature = "native-genotypes")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/annotator/allelespecific/AS_QualByDepth/native.rs"]
 pub mod as_qual_by_depth_native;
+#[cfg(feature = "native-genotypes")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/HeterozygosityCalculator/native.rs"]
+mod heterozygosity_calculator_native;
+#[cfg(feature = "native-genotypes")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/allelespecific/AS_InbreedingCoeff/native.rs"]
+mod as_inbreeding_coeff_native;
+#[cfg(feature = "native-genotypes")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/allelespecific/AS_RMSMappingQuality/native.rs"]
+mod as_rms_mapping_quality_native;
+#[cfg(feature = "native-genotypes")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/allelespecific/AS_StandardAnnotation.rs"]
+mod as_standard_annotation;
+#[cfg(feature = "native-genotypes")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/allelespecific/AlleleSpecificAnnotation.rs"]
+mod allele_specific_annotation;
+#[cfg(feature = "native-genotypes")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/allelespecific/ReducibleAnnotation.rs"]
+mod reducible_annotation;
+#[cfg(feature = "native-genotypes")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/allelespecific/AS_BaseQualityRankSumTest.rs"]
+mod as_base_quality_rank_sum_test;
+#[cfg(feature = "native-genotypes")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/allelespecific/AS_MappingQualityRankSumTest.rs"]
+mod as_mapping_quality_rank_sum_test;
+#[cfg(feature = "native-genotypes")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/allelespecific/AS_ReadPosRankSumTest.rs"]
+mod as_read_pos_rank_sum_test;
+#[cfg(feature = "native-genotypes")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/allelespecific/AS_RankSumTest/native.rs"]
+mod as_rank_sum_test_native;
+#[cfg(feature = "native-genotypes")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/allelespecific/AS_FisherStrand.rs"]
+mod as_fisher_strand;
+#[cfg(feature = "native-genotypes")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/allelespecific/AS_StrandOddsRatio.rs"]
+mod as_strand_odds_ratio;
+#[cfg(feature = "native-genotypes")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/allelespecific/AS_StrandBiasTest/native.rs"]
+mod as_strand_bias_test_native;
 #[cfg(feature = "native-genotypes")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/annotator/RMSMappingQuality/native.rs"]
 pub mod rms_mapping_quality_native;
@@ -1851,7 +1968,6 @@ pub mod threshold_calculator;
 #[path = "org/broadinstitute/hellbender/tools/walkers/mutect/filtering/ClusteredEventsFilter.rs"]
 pub mod clustered_events_filter;
 
-#[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/mutect/filtering/MultiallelicFilter.rs"]
 pub mod multiallelic_filter;
 
@@ -1943,7 +2059,74 @@ pub mod split_intervals_native;
 
 #[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
 #[path = "org/broadinstitute/hellbender/tools/walkers/mutect/filtering/Mutect2AlleleFilter/native.rs"]
-mod mutect2_allele_filter_native;
+pub mod mutect2_allele_filter_native;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/mutect/clustering/AlleleFractionCluster.rs"]
+pub mod allele_fraction_cluster;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/mutect/clustering/BetaBinomialCluster.rs"]
+pub mod beta_binomial_cluster;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/mutect/clustering/BinomialCluster.rs"]
+pub mod binomial_cluster;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/mutect/clustering/Datum.rs"]
+pub mod somatic_datum;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/mutect/clustering/SomaticClusteringModel.rs"]
+pub mod somatic_clustering_model;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/mutect/SomaticLikelihoodsEngine.rs"]
+pub mod somatic_likelihoods_engine;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/mutect/filtering/TumorEvidenceFilter.rs"]
+pub mod tumor_evidence_filter;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/mutect/filtering/FilteredHaplotypeFilter.rs"]
+pub mod filtered_haplotype_filter;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/mutect/filtering/ThresholdCalculator/native.rs"]
+pub mod threshold_calculator_native;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/mutect/filtering/FilterStats.rs"]
+pub mod filter_stats;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/mutect/filtering/FilteringOutputStats/native.rs"]
+pub mod filtering_output_stats_native;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/mutect/filtering/ErrorProbabilities.rs"]
+pub mod error_probabilities;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/mutect/filtering/ErrorType.rs"]
+pub mod mutect_error_type;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/mutect/filtering/Mutect2Filter.rs"]
+pub mod mutect2_filter;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/mutect/filtering/Mutect2VariantFilter.rs"]
+pub mod mutect2_variant_filter;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/mutect/filtering/HardFilter.rs"]
+pub mod hard_filter;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/mutect/filtering/HardAlleleFilter.rs"]
+pub mod hard_allele_filter;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/mutect/filtering/Mutect2FilteringEngine/native.rs"]
+pub mod mutect2_filtering_engine_native;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/mutect/filtering/MappingQualityFilter.rs"]
+pub mod mapping_quality_filter;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/mutect/filtering/DuplicatedAltReadFilter.rs"]
+pub mod duplicated_alt_read_filter;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/mutect/filtering/PanelOfNormalsFilter.rs"]
+pub mod panel_of_normals_filter;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/mutect/filtering/StrictStrandBiasFilter.rs"]
+pub mod strict_strand_bias_filter;
+
 
 #[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
 #[path = "org/broadinstitute/hellbender/utils/variant/GATKVCFHeaderLines/native.rs"]
@@ -2034,7 +2217,7 @@ mod instance_method;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "bridge/commons_binomial.rs"]
 mod commons_binomial;
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "native-genotypes"))]
 #[path = "org/broadinstitute/hellbender/utils/Histogram.rs"]
 mod histogram;
 #[cfg(feature = "htsjdk-jni")]
@@ -3409,3 +3592,11 @@ mod tranche_manager;
 #[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
 #[path = "org/broadinstitute/hellbender/tools/walkers/vqsr/VariantRecalibrator.rs"]
 pub mod variant_recalibrator;
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/engine/MultiVariantWalkerGroupedByOverlap.rs"]
+pub mod multi_variant_walker_grouped_by_overlap;
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/variantutils/VCFComparator.rs"]
+pub mod vcf_comparator;

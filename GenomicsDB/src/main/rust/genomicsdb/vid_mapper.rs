@@ -22,7 +22,17 @@ pub(crate) enum Combine {
     AlleleSpecific {
         separators: [u8; 2],
         remap_non_ref: bool,
+        values: AlleleValues,
     },
+}
+
+/// The physical TileDB attributes for a multidimensional VID field are
+/// byte vectors. A tuple occupies adjacent logical slots, one per member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AlleleValues {
+    Integer,
+    Float,
+    Histogram,
 }
 
 #[derive(Debug)]
@@ -77,7 +87,7 @@ impl QueryFields {
             }
             let types = spec["type"]
                 .as_array()
-                .filter(|t| t.len() == 1)
+                .filter(|t| !t.is_empty())
                 .ok_or_else(|| unsupported(name))?;
             let ty = match types[0].as_str() {
                 Some("int" | "Integer") => Int32,
@@ -96,6 +106,22 @@ impl QueryFields {
             };
             let length = descriptor(0).ok_or_else(|| unsupported(name))?;
             let operation = spec["VCF_field_combine_operation"].as_str().unwrap_or("");
+            let histogram = operation == "histogram_sum";
+            if histogram {
+                if !is_info
+                    || is_format
+                    || types.len() != 2
+                    || ty != Float32
+                    || !matches!(types[1].as_str(), Some("Integer" | "int"))
+                    || dimensions.len() != 2
+                    || length != "R"
+                    || descriptor(1) != Some("var")
+                {
+                    return Err(unsupported(name));
+                }
+            } else if types.len() != 1 {
+                return Err(unsupported(name));
+            }
             let shape = if dimensions.len() == 1 {
                 let width = match length {
                     "A" | "R" | "G" | "PP" | "var" => None,
@@ -136,7 +162,14 @@ impl QueryFields {
             if !is_info && name != "ID" {
                 continue;
             }
-            if shapes.insert(name.to_owned(), shape).is_some() {
+            if histogram {
+                for member in 0..2 {
+                    let key = format!("{name}_tuple_element_{member}");
+                    if shapes.insert(key, shape).is_some() {
+                        return Err(invalid(format!("Duplicate histogram field {name}")));
+                    }
+                }
+            } else if shapes.insert(name.to_owned(), shape).is_some() {
                 return Err(invalid(format!("Duplicate INFO field {name}")));
             }
             if canonical.attributes().iter().any(|key| key == name) {
@@ -186,17 +219,24 @@ impl QueryFields {
             {
                 continue;
             }
-            if ty != Int32
-                || !name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
+            if !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
             {
                 return Err(unsupported(name));
             }
             let kind = match (operation, dimensions.len(), length) {
-                ("sum", 1, "1") => Combine::Sum,
-                ("element_wise_sum", 1, _) if shape.1.is_some() => Combine::ElementWise,
-                ("element_wise_sum", 2, "R") if descriptor(1) == Some("var") => {
+                ("sum", 1, "1") if ty == Int32 => Combine::Sum,
+                ("element_wise_sum", 1, _) if ty == Int32 && shape.1.is_some() => {
+                    Combine::ElementWise
+                }
+                ("element_wise_sum" | "histogram_sum", 2, "R") if descriptor(1) == Some("var") => {
+                    let values = match (histogram, ty) {
+                        (true, Float32) => AlleleValues::Histogram,
+                        (false, Float32) => AlleleValues::Float,
+                        (false, Int32) => AlleleValues::Integer,
+                        _ => return Err(unsupported(name)),
+                    };
                     let separator = |i: usize| {
                         spec["vcf_delimiter"][i]
                             .as_str()
@@ -210,6 +250,7 @@ impl QueryFields {
                     }
                     Combine::AlleleSpecific {
                         separators,
+                        values,
                         remap_non_ref: !spec["disable_remap_missing_with_non_ref"]
                             .as_bool()
                             .unwrap_or(false),
@@ -222,7 +263,12 @@ impl QueryFields {
                 slot: slots.len(),
                 kind,
             });
-            slots.push(name.to_string());
+            if histogram {
+                slots.push(format!("{name}_tuple_element_0"));
+                slots.push(format!("{name}_tuple_element_1"));
+            } else {
+                slots.push(name.to_string());
+            }
         }
         Ok(Self {
             shapes,
@@ -272,7 +318,7 @@ pub(crate) struct ImportField {
     pub kind: FieldType,
     pub length: Option<usize>,
     pub alt_count: bool,
-    pub separators: Option<[u8; 2]>,
+    pub matrix: Option<([u8; 2], AlleleValues)>,
     pub missing: Vec<u8>,
 }
 
@@ -338,6 +384,34 @@ impl ImportLayout {
                 }
                 continue;
             }
+            let matrix = projection.extra.iter().find_map(|f| match f.kind {
+                Combine::AlleleSpecific {
+                    separators, values, ..
+                } if &*f.name == name => Some((separators, values, f.slot)),
+                _ => None,
+            });
+            if let Some((separators, AlleleValues::Histogram, slot)) = matrix {
+                // Both tuples are stored as byte vectors. Only their first
+                // index is reachable through the logical VCF field name.
+                layout
+                    .indices
+                    .insert(name.as_bytes().to_vec(), layout.info.len());
+                for member in 0..2 {
+                    info.push(Field {
+                        name: &projection.slots[slot + member],
+                        data_type: FieldType::Char,
+                        length: None,
+                    });
+                    layout.info.push(ImportField {
+                        kind: FieldType::Char,
+                        length: None,
+                        alt_count: false,
+                        matrix: (member == 0).then_some((separators, AlleleValues::Histogram)),
+                        missing: Vec::new(),
+                    });
+                }
+                continue;
+            }
             let &(kind, length) = projection
                 .shapes
                 .get(name)
@@ -357,16 +431,10 @@ impl ImportLayout {
                 format.push(field);
             }
             if class("INFO") {
-                let separators = projection.extra.iter().find_map(|f| match f.kind {
-                    Combine::AlleleSpecific { separators, .. } if &*f.name == name => {
-                        Some(separators)
-                    }
-                    _ => None,
-                });
                 let missing = match kind {
                     FieldType::Int32 => i32::MAX.to_le_bytes(),
                     FieldType::Float32 => f32::MAX.to_le_bytes(),
-                    FieldType::Char if separators.is_some() => [0; 4],
+                    FieldType::Char if matrix.is_some() => [0; 4],
                     _ => return Err(unsupported(name)),
                 };
                 if length.is_some_and(|n| n > 1 << 16) {
@@ -380,7 +448,7 @@ impl ImportLayout {
                     kind,
                     length,
                     alt_count,
-                    separators,
+                    matrix: matrix.map(|(separators, values, _)| (separators, values)),
                     missing: missing.repeat(length.unwrap_or(0)),
                 });
                 info.push(field);

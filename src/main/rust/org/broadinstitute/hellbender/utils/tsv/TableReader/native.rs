@@ -129,11 +129,24 @@ impl TableReader {
         Ok(())
     }
 
+    pub(crate) fn checkColumns(&self, required: &[&str]) -> HtsResult<()> {
+        for &column in required {
+            if !self.columns.contains_key(column) {
+                return Err(formatException(&self.source, self.number, &format!("Missing column {column}")));
+            }
+        }
+        let count = self.columns.len();
+        // The upstream table parser reports the actual count in both places.
+        if count != required.len() {
+            return Err(formatException(&self.source, self.number, &format!("Expected {count} columns but found {count}")));
+        }
+        Ok(())
+    }
     pub(crate) fn getMetadata(&self, key: &str) -> Option<&str> {
         self.metadata.get(key).map(String::as_str)
     }
 
-    pub(crate) fn toList<T>(&mut self, create: impl Fn(DataLine<'_>) -> HtsResult<T>) -> HtsResult<Vec<T>> {
+    pub(crate) fn toList<T>(&mut self, mut create: impl FnMut(DataLine<'_>) -> HtsResult<T>) -> HtsResult<Vec<T>> {
         let mut records = Vec::new();
         let mut buf = String::new();
         while let Some(fields) = self.skipCommentLines(&mut buf)? {

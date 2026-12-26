@@ -65,7 +65,7 @@ pub fn mainEntry() -> ExitCode {
             "CountFalsePositives", "FastaReferenceMaker", "GetSampleName",
             "IndexFeatureFile", "FlagStat", "PrintReadsHeader", "EvaluateInfoFieldConcordance",
             "ReferenceBlockConcordance", "AnnotateIntervals", "PreprocessIntervals",
-            "VariantRecalibrator", "ApplyVQSR", "ExtractVariantAnnotations", "ValidateBasicSomaticShortMutations", "AnnotateVcfWithBamDepth", "FilterIntervals", "CalculateMixingFractions",
+            "VCFComparator", "VariantRecalibrator", "ApplyVQSR", "ExtractVariantAnnotations", "ValidateBasicSomaticShortMutations", "AnnotateVcfWithBamDepth", "FilterIntervals", "CalculateMixingFractions",
             "PrintBGZFBlockInformation", "CollectReadCounts", "CRAMIssue8768Detector", "CompareBaseQualities",
             "SplitCRAM",
             "DumpTabixIndex",
@@ -120,6 +120,12 @@ pub fn mainEntry() -> ExitCode {
             #[cfg(feature = "gkl-bgzf")]
             "VariantAnnotator",
             #[cfg(feature = "gkl-bgzf")]
+            "SVAnnotate",
+            #[cfg(feature = "gkl-bgzf")]
+            "SVConcordance",
+            #[cfg(feature = "gkl-bgzf")]
+            "SVStratify",
+            #[cfg(feature = "gkl-bgzf")]
             "CombineGVCFs",
             #[cfg(feature = "gkl-bgzf")]
             "GnarlyGenotyper",
@@ -167,6 +173,7 @@ pub fn mainEntry() -> ExitCode {
             "AnnotateIntervals" => return crate::annotate_intervals::run_os(args),
             "PreprocessIntervals" => return crate::preprocess_intervals::run_os(args),
             "ApplyVQSR" => return crate::apply_vqsr::run_os(args),
+            "VCFComparator" => return crate::vcf_comparator::run_os(args),
             "VariantRecalibrator" => return crate::variant_recalibrator::run_os(args),
             "ExtractVariantAnnotations" => return crate::extract_variant_annotations::run_os(args),
             "ValidateBasicSomaticShortMutations" => return crate::validate_basic_somatic_short_mutations::run_os(args),
@@ -206,6 +213,12 @@ pub fn mainEntry() -> ExitCode {
             "SelectVariants" => return crate::select_variants_native::run_os(args),
             #[cfg(feature = "gkl-bgzf")]
             "VariantAnnotator" => return crate::variant_annotator::run_os(args),
+            #[cfg(feature = "gkl-bgzf")]
+            "SVAnnotate" => return crate::sv_annotate::run_os(args),
+            #[cfg(feature = "gkl-bgzf")]
+            "SVConcordance" => return crate::sv_concordance::run_os(args),
+            #[cfg(feature = "gkl-bgzf")]
+            "SVStratify" => return crate::sv_stratify::run_os(args),
             #[cfg(feature = "gkl-bgzf")]
             "CombineGVCFs" => return crate::combine_gvcfs::run_os(args),
             #[cfg(feature = "gkl-bgzf")]

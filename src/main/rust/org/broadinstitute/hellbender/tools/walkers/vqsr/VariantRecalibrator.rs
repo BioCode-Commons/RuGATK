@@ -41,6 +41,8 @@ use rupicard_jdk::java::{
 use std::{ffi::OsStr, fs::File, io::Write, process::ExitCode};
 #[path = "VariantRecalibrator/model.rs"]
 mod model;
+#[path = "VariantRecalibrator/visualization.rs"]
+mod visualization;
 use model::{saveModelReport, InputModel};
 const TOOL: &str = "VariantRecalibrator";
 const TRUTH: &str = "truth-sensitivity-tranche";
@@ -139,6 +141,7 @@ fn settings(args: &ParsedArguments<'_>) -> HtsResult<Settings> {
 struct VariantRecalibrator<'a> {
     cfg: Settings,
     dataManager: VariantDataManager,
+    rscript: Option<&'a str>,
     random: Random,
     truth: Vec<f64>,
     scores: Vec<f64>,
@@ -221,6 +224,7 @@ impl VariantRecalibrator<'_> {
                     declarations.extend([
                         ("ignore-filter", None),
                         ("ignore-all-filters", Some("false")),
+                        ("rscript-file", None),
                         ("output-model", None),
                         ("input-model", None),
                         (SAMPLE, Some("1")),
@@ -373,7 +377,7 @@ impl VariantRecalibrator<'_> {
             random,
             self.inputModel.as_ref().map(|m| m.order.as_slice()),
         )?;
-        let positive = m.getTrainingData(cfg, random)?;
+        let mut positive = m.getTrainingData(cfg, random)?;
         let mut good = if let Some(input) = &self.inputModel {
             input.GMMFromTables(true)?
         } else {
@@ -385,7 +389,7 @@ impl VariantRecalibrator<'_> {
             }
             return Err(user("Positive training model failed to converge.  One or more annotations (usually MQ) may have insufficient variance.  Please consider lowering the maximum number of Gaussians allowed for use in the model (via --max-gaussians 4, for example)."));
         }
-        let negative = m.selectWorstVariants(cfg);
+        let mut negative = m.selectWorstVariants(cfg);
         let mut bad = if let Some(input) = &self.inputModel {
             input.GMMFromTables(false)?
         } else {
@@ -397,6 +401,7 @@ impl VariantRecalibrator<'_> {
                 random,
             )?
         };
+        let dropped = self.rscript.map(|_| visualization::beforeDrop(&mut m.data));
         m.dropAggregateData();
         // GATK checks failedToConverge before, not after, the contrastive pass.
         evaluateData(&mut m.data, &mut bad, true, random)?;
@@ -404,6 +409,17 @@ impl VariantRecalibrator<'_> {
             saveModelReport(path, m, &good, Some(&bad))?;
         }
         calculateWorstPerformingAnnotation(&mut m.data, &mut good, &mut bad)?;
+        let projection = dropped
+            .map(|dropped| {
+                visualization::Projection::prepare(
+                    &m.data,
+                    &dropped,
+                    &mut positive,
+                    &mut negative,
+                    random,
+                )
+            })
+            .transpose()?;
         let (header, rows) = if self.scatter {
             let mut rows = findVQSLODTranches(&mut m.data, &self.scores);
             ("# Variant quality score tranches file\n# Version number 6\nrequestedVQSLOD,numKnown,numNovel,knownTiTv,novelTiTv,minVQSLod,filterName,model,accessibleTruthSites,callsAtTruthSites,truthSensitivity\n",vqslodTranchesString(&mut rows,cfg.MODE))
@@ -418,7 +434,11 @@ impl VariantRecalibrator<'_> {
             .write_all(header.as_bytes())
             .and_then(|_| tranches.write_all(rows.as_bytes()))
             .map_err(internal)?;
-        m.writeOutRecalibrationTable(writer, source.getBestAvailableSequenceDictionary())
+        m.writeOutRecalibrationTable(writer, source.getBestAvailableSequenceDictionary())?;
+        if let Some((path, projection)) = self.rscript.zip(projection) {
+            projection.createVisualizationScript(path, m, &mut good, &mut bad, random)?;
+        }
+        Ok(())
     }
     fn onTraversalSuccess(
         &mut self,
@@ -438,16 +458,9 @@ impl VariantRecalibrator<'_> {
     }
 }
 fn execute(args: &ParsedArguments<'_>) -> HtsResult<()> {
-    for unsupported in ["rscript-file"] {
-        if args.has(unsupported) {
-            return Err(Failure(
-                69,
-                format!("{TOOL} does not yet support --{unsupported} in native mode"),
-            ));
-        }
-    }
     let mut tool = VariantRecalibrator {
         inputModel: None,
+        rscript: args.get("rscript-file"),
         outputModel: args.get("output-model"),
         cfg: settings(args)?,
         dataManager: VariantDataManager::new(args.values("use-annotation")),
@@ -466,6 +479,9 @@ fn execute(args: &ParsedArguments<'_>) -> HtsResult<()> {
     let mut source = VariantWalkerBase::new(args, &mut resources)?;
     let (aggregate, training) = resources.split_at_mut(args.values("aggregate").len());
     let mut inputs = MultiVariantDataSource::new(args, &mut source)?;
+    if tool.rscript.is_some() {
+        visualization::requireScriptOnly(enabled(args, "dont-run-rscript", false))?;
+    }
     let path = args.get("tranches-file").unwrap();
     let mut tranches = File::create(path)
         .map_err(|e| user(format!("Couldn't write file {path}. Error was: {e}")))?;

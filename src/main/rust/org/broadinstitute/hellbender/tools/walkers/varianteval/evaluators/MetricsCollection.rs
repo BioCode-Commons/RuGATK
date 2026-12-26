@@ -1,16 +1,20 @@
 //! This table is included only when all five contributing evaluations are present.
 use super::*;
 use crate::annotation_utils_native::formatTwoDecimals as dec;
-pub(super) const COLUMNS: &[(&str, &str)] = &[
-    ("concordantRate", "%.2f"),
-    ("nSNPs", "%d"),
-    ("nSNPloci", "%d"),
-    ("nIndels", "%d"),
-    ("nIndelLoci", "%d"),
-    ("indelRatio", "%s"),
-    ("indelRatioLociBased", "%.2f"),
-    ("tiTvRatio", "%.2f"),
-];
+pub(super) const ANALYSIS: super::analysis::Analysis = super::analysis::Analysis {
+    name: "",
+    description: "Metrics Collection",
+    fields: super::analysis::Fields::DataPoints(&[
+        super::data_point::DataPoint::new("concordantRate", "%.2f", "The concordance rate from CompOverlap"),
+        super::data_point::DataPoint::new("nSNPs", "%d", "Number of SNPs from IndelSummary"),
+        super::data_point::DataPoint::new("nSNPloci", "%d", "Number of SNP loci from CountVariants"),
+        super::data_point::DataPoint::new("nIndels", "%d", "Number of indels from IndelSummary"),
+        super::data_point::DataPoint::new("nIndelLoci", "%d", "Number of indel loci from MultiallelicSummary"),
+        super::data_point::DataPoint::new("indelRatio", "", "Insertion  to deletion ratio from IndelSummary"),
+        super::data_point::DataPoint::new("indelRatioLociBased", "%.2f", "Insertion to deletion ratio from CountVariants"),
+        super::data_point::DataPoint::new("tiTvRatio", "%.2f", "The transition to transversion ratio from TiTvVariantEvaluator"),
+    ]),
+};
 pub(super) fn setData(
     comp: &comp_overlap::CompOverlap,
     indels: &indel::IndelSummary,

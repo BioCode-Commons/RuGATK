@@ -55,7 +55,26 @@ fn findMatchingComp<'a>(eval: Option<&VC>, comps: &[&'a VC], strict: bool) -> Op
     first
 }
 fn getSubsetOfVariantContext(vc: &VC, subset: &[String], keep: bool) -> HtsResult<Evaluation> {
-    let sub = if vc.hasGenotypes() {
+    let sub = if vc.hasGenotypes() && vc.isBiallelic() && !keep && !subset.is_empty() {
+        // VariantEval supplies a set of names here: the header union, a
+        // single sample or the unique members of a pedigree family. Iterate
+        // in exactly that order without building two more sets of names.
+        use ruhtsjdk::htsjdk::variant::variantcontext::{GenotypesContext, VariantContextBuilder};
+        let mut calls = Vec::with_capacity(subset.len().min(vc.getNSamples() as usize));
+        let alt = &vc.getAlternateAlleles()[0];
+        let mut observed = false;
+        for name in subset {
+            if let Some(gt) = vc.getGenotype(name.as_str()).map_err(user)? {
+                observed = observed || gt.getAlleles().contains(alt);
+                calls.push(gt.clone());
+            }
+        }
+        // The reference is retained even when the subset has no calls.
+        let alleles = if observed { vc.getAlleles().to_vec() } else { vec![vc.getReference().clone()] };
+        let mut builder = VariantContextBuilder::fromVariant(vc);
+        builder.alleles(alleles).genotypes(GenotypesContext::fromGenotypes(calls));
+        builder.makeOwned().map_err(user)?
+    } else if vc.hasGenotypes() {
         vc.subContextFromSamplesWithAlleles(subset, !keep)
             .map_err(user)?
     } else {
@@ -132,10 +151,14 @@ impl<'a> VariantEvalEngine<'a> {
         for t in 0..if opt.merge { 1 } else { opt.nEval } {
             let end = if opt.merge { opt.nEval } else { t + 1 };
             let evalName = inputs[t].name;
-            for sample in
-                std::iter::once(None).chain(opt.samples.iter().filter(|_| bySample).map(Some))
-            {
-                let subset = sample.map_or(opt.samples.as_slice(), std::slice::from_ref);
+            // Family and Sample are mutually exclusive stratifiers. A
+            // traversal group is either the full cohort or a named subset.
+            let individuals = opt.samples.iter().take(if bySample { opt.samples.len() } else { 0 })
+                .map(|s| (Some(s.as_str()), std::slice::from_ref(s)));
+            let families = opt.families.iter().filter(|(name, _)| name != family::ALL)
+                .map(|(name, members)| (Some(name.as_str()), members.as_slice()));
+            for (sample, subset) in std::iter::once((None, opt.samples.as_slice()))
+                .chain(individuals).chain(families) {
                 let evals = &mut self.evals;
                 evals.clear();
                 for vc in records[t..end].iter().flatten() {
@@ -160,10 +183,12 @@ impl<'a> VariantEvalEngine<'a> {
                             eval,
                             compName: *compName,
                             evalName,
-                            sample: sample.map_or(sample::ALL, String::as_str),
+                            sample: sample.unwrap_or(sample::ALL),
                             known,
                         };
-                        self.stratManager.getKeys(&locus, &mut self.keys)?;
+                        self.stratManager.getKeys(
+                            &locus, &opt.jexlExpressions, &mut self.keys,
+                        )?;
                         for &key in &self.keys {
                             let context = &mut self.stratManager.contexts[key];
                             context.apply(opt, eval, comp, singleton)?;
@@ -186,6 +211,27 @@ impl<'a> VariantEvalEngine<'a> {
         Ok(())
     }
     pub fn finalizeReport(&self, path: &Path) -> HtsResult<()> {
+        use evaluator::Module;
+        // Explicit MetricsCollection requests can omit a contributor.
+        // Match the first dereference in Java's setData argument order,
+        // after traversal and before the report file is opened.
+        let modules = &self.options.modules;
+        if !self.stratManager.contexts.is_empty() && modules.contains(&Module::MetricsCollection) {
+            for (module, field, variable) in [
+                (Module::CompOverlap, "concordantRate", "compOverlap"),
+                (Module::IndelSummary, "n_SNPs", "indelSummary"),
+                (Module::CountVariants, "nSNPs", "countVariants"),
+                (Module::MultiallelicSummary, "nIndels", "multiallelicSummary"),
+                (Module::TiTvVariantEvaluator, "tiTvRatio", "tiTvVariantEvaluator"),
+            ] {
+                if !modules.contains(&module) {
+                    return Err(crate::queryname_sam::exception(
+                        "java.lang.NullPointerException",
+                        format!(r#"Cannot read field "{field}" because "{variable}" is null"#),
+                    ));
+                }
+            }
+        }
         writer::writeReport(path, &self.options, &self.stratManager, self.processed)
     }
 }

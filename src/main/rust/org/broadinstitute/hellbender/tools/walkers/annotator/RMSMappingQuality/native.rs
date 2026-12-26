@@ -101,6 +101,30 @@ fn makeFinalizedAnnotationString(numOfReads: i64, sumOfSquaredMQs: i64) -> Strin
     formatTwoDecimals(math::sqrt(sumOfSquaredMQs as f64 / numOfReads as f64))
 }
 
+/// GnarlyGenotyper removes both raw keys even when the combined depth
+/// precludes a final MQ. The deprecated MQ_DP path keeps fractional sums.
+pub fn finalizeRawMQ(vc: &VariantContext) -> HtsResult<ruhtsjdk::htsjdk::variant::variantcontext::VariantContextBuilder> {
+    use ruhtsjdk::htsjdk::variant::variantcontext::VariantContextBuilder;
+    let mut builder = VariantContextBuilder::fromVariant(vc);
+    let mq = if let Some(raw) = vc.getAttributeAsString(RAW_MAPPING_QUALITY_WITH_DEPTH_KEY, None) {
+        let [sq, n] = parseRawDataString(&raw)?;
+        (n > 0).then(|| makeFinalizedAnnotationString(n, sq))
+    } else if vc.hasAttribute(MAPPING_QUALITY_DEPTH_DEPRECATED) {
+        let n = vc.getAttributeAsInt(MAPPING_QUALITY_DEPTH_DEPRECATED, getNumOfReads(vc)? as i32).map_err(badInput)?;
+        let old = vc.getAttributeAsString(RAW_RMS_MAPPING_QUALITY_DEPRECATED, None);
+        let text = old.as_deref().map(JStr::from);
+        let sq = double::parseDouble(text.as_ref()).map_err(|e| Failure(3, e.to_string()))?;
+        Some(formatTwoDecimals(math::sqrt(sq / f64::from(n))))
+    } else {
+        return Ok(builder);
+    };
+    builder.rmAttribute(RAW_RMS_MAPPING_QUALITY_DEPRECATED).rmAttribute(RAW_MAPPING_QUALITY_WITH_DEPTH_KEY);
+    if let Some(value) = mq {
+        builder.attribute(VCFConstants::RMS_MAPPING_QUALITY_KEY, value);
+    }
+    Ok(builder)
+}
+
 fn parseRawDataString(rawDataString: &str) -> HtsResult<[i64; 2]> {
     // String.trim removes code units <= U+0020 before BRACKET_REGEX runs.
     let trimmed = rawDataString.trim_matches(|c: char| c <= ' ');

@@ -57,6 +57,9 @@ impl GATKReportTable {
             rows,
         })
     }
+    pub(crate) fn getColumnInfo(&self) -> &[String] {
+        &self.columns
+    }
     pub(crate) fn rows(&self) -> impl Iterator<Item = Row<'_>> {
         self.rows.iter().map(|values| Row {
             columns: &self.columns,

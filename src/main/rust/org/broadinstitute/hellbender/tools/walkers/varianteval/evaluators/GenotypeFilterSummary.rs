@@ -1,6 +1,12 @@
 use super::*;
-pub(super) const COLUMNS: &[(&str, &str)] =
-    &[("nCalledNotFiltered", "%d"), ("nNoCallOrFiltered", "%d")];
+pub(super) const ANALYSIS: super::analysis::Analysis = super::analysis::Analysis {
+    name: "",
+    description: "Counts called and filtered genotypes across samples",
+    fields: super::analysis::Fields::DataPoints(&[
+        super::data_point::DataPoint::new("nCalledNotFiltered", "%d", "Number of Called Genotypes"),
+        super::data_point::DataPoint::new("nNoCallOrFiltered", "%d", "Number of No-Call Genotypes"),
+    ]),
+};
 #[derive(Default)]
 pub(super) struct GenotypeFilterSummary {
     nCalledNotFiltered: i64,

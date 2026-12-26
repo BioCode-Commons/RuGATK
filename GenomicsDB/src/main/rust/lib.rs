@@ -4,11 +4,13 @@ pub mod genomicsdb {
     pub mod query_metadata;
     pub mod query_variants;
     pub mod variant_array_schema;
+    pub(crate) mod vid_mapper;
     pub mod variant_storage_manager;
 }
 pub mod query_operations {
     pub mod broad_combined_gvcf;
     pub mod variant_operations;
+    pub(crate) mod variant_field_handler;
 }
 pub mod loader {
     pub mod load_operators;

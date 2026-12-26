@@ -672,3 +672,33 @@ pub(crate) fn makeReaderMaybeGzipped<'j>(
         &[(&stream).into()],
     )?)
 }
+
+/// Match GATKPath.hasExtension(".gz") and the JDK's default GZIPOutputStream.
+/// Buffer formatted output before deflation so each field is not a separate
+/// write to the compressor. Finish the trailer before reporting success.
+#[cfg(feature = "gkl-bgzf")]
+#[allow(non_snake_case)]
+pub(crate) fn makePrintStreamMaybeGzipped(
+    path: &Path,
+    print: impl FnOnce(&mut std::io::BufWriter<&mut dyn std::io::Write>) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use rupicard_zlib::gzip::GzipWriter;
+    use std::io::{BufWriter, Write};
+    let mut file = File::create(path)?;
+    let compressed = path
+        .file_name()
+        .and_then(|s| s.as_encoded_bytes().last_chunk::<3>())
+        .is_some_and(|s| s.eq_ignore_ascii_case(b".gz"));
+    if compressed {
+        let mut gzip = GzipWriter::new(file, -1)?;
+        let mut buffer = BufWriter::with_capacity(65536, &mut gzip as &mut dyn Write);
+        print(&mut buffer)?;
+        buffer.flush()?;
+        drop(buffer);
+        gzip.finish()
+    } else {
+        let mut buffer = BufWriter::new(&mut file as &mut dyn Write);
+        print(&mut buffer)?;
+        buffer.flush()
+    }
+}

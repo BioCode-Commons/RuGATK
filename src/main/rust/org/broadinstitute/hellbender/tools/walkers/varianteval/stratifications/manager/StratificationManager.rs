@@ -68,10 +68,17 @@ impl StratificationManager {
             contexts,
         })
     }
-    pub fn getKeys(&self, locus: &Locus, keys: &mut Vec<usize>) -> HtsResult<()> {
+    pub fn getKeys(
+        &self, locus: &Locus, expressions: &jexl_expression::JexlExpression,
+        keys: &mut Vec<usize>,
+    ) -> HtsResult<()> {
         keys.clear();
         keys.push(0);
         for dim in &self.dimensions {
+            if dim.strat == Stratifier::JexlExpression {
+                expressions.getRelevantStates(locus.eval, dim.stride, keys)?;
+                continue;
+            }
             let mut states = dim.strat.getRelevantStates(locus, &dim.names)?;
             let Some(first) = states.next() else {
                 keys.clear();

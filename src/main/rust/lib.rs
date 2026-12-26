@@ -56,14 +56,44 @@ pub(crate) mod variant_eval;
 #[path = "org/broadinstitute/hellbender/tools/walkers/variantutils/CalculateGenotypePosteriors.rs"]
 pub(crate) mod calculate_genotype_posteriors;
 #[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/utils/samples/MendelianViolation.rs"]
+pub(crate) mod mendelian_violation;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/variantutils/SelectVariants/native.rs"]
+pub(crate) mod select_variants_native;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/PedigreeAnnotation/native.rs"]
+pub(crate) mod pedigree_annotation_native;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/PossibleDeNovo.rs"]
+pub(crate) mod possible_de_novo;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/TransmittedSingleton.rs"]
+pub(crate) mod transmitted_singleton;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/VariantAnnotator.rs"]
+pub(crate) mod variant_annotator;
+#[cfg(feature = "gkl-bgzf")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/CombineGVCFs.rs"]
 pub(crate) mod combine_gvcfs;
 #[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/gnarlyGenotyper/GnarlyGenotyper.rs"]
+pub(crate) mod gnarly_genotyper;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/gnarlyGenotyper/GnarlyGenotyperEngine.rs"]
+pub(crate) mod gnarly_genotyper_engine;
+#[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/engine/MultiVariantDataSource/native.rs"]
 pub(crate) mod multi_variant_data_source_native;
 #[cfg(feature = "gkl-bgzf")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/variantutils/PosteriorProbabilitiesUtils/native.rs"]
 pub(crate) mod posterior_probabilities_utils_native;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/utils/samples/SampleDB.rs"]
+pub(crate) mod sample_db;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/variantutils/FamilyLikelihoods.rs"]
+pub(crate) mod family_likelihoods;
 #[cfg(feature = "gkl-bgzf")]
 #[path = "org/broadinstitute/hellbender/engine/MultiVariantWalkerGroupedOnStart.rs"]
 pub(crate) mod multi_variant_walker_grouped_on_start;
@@ -3299,3 +3329,83 @@ mod site_depth_to_baf;
 #[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/rnaseq/GeneExpressionEvaluation.rs"]
 mod gene_expression_evaluation;
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/validation/basicshortmutpileup/AllelePileupCounter.rs"]
+pub mod allele_pileup_counter;
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/validation/basicshortmutpileup/PowerCalculationUtils.rs"]
+pub mod power_calculation_utils;
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/validation/basicshortmutpileup/BasicValidationResult.rs"]
+pub mod basic_validation_result;
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/validation/basicshortmutpileup/BasicSomaticShortMutationValidator.rs"]
+pub mod basic_somatic_short_mutation_validator;
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/validation/basicshortmutpileup/ValidateBasicSomaticShortMutations.rs"]
+pub mod validate_basic_somatic_short_mutations;
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/data/VariantType.rs"]
+mod vqsr_variant_type;
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/data/LabeledVariantAnnotationsDatum.rs"]
+mod labeled_variant_annotations_datum;
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/data/LabeledVariantAnnotationsData.rs"]
+mod labeled_variant_annotations_data;
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/LabeledVariantAnnotationsWalker.rs"]
+mod labeled_variant_annotations_walker;
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/ExtractVariantAnnotations.rs"]
+pub mod extract_variant_annotations;
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/vqsr/VariantDataManager.rs"]
+mod variant_data_manager;
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/vqsr/VariantRecalibrationUtils.rs"]
+mod variant_recalibration_utils;
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/vqsr/ApplyVQSR.rs"]
+pub mod apply_vqsr;
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/vqsr/VariantDatum.rs"]
+mod variant_datum;
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/vqsr/TrainingSet.rs"]
+mod training_set;
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/vqsr/MultivariateGaussian.rs"]
+mod multivariate_gaussian;
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/vqsr/GaussianMixtureModel.rs"]
+mod gaussian_mixture_model;
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/vqsr/VariantRecalibratorEngine.rs"]
+mod variant_recalibrator_engine;
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/vqsr/TrancheManager.rs"]
+mod tranche_manager;
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/vqsr/VariantRecalibrator.rs"]
+pub mod variant_recalibrator;

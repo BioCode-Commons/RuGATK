@@ -133,6 +133,15 @@ pub(crate) fn getCommandLineWith(
     args: &ParsedArguments<'_>,
     declarations: &[(&str, Option<&str>)],
 ) -> String {
+    getCommandLineWithSpecialArguments(tool, args, declarations, false)
+}
+
+pub(crate) fn getCommandLineWithSpecialArguments(
+    tool: &str,
+    args: &ParsedArguments<'_>,
+    declarations: &[(&str, Option<&str>)],
+    specialArgumentsFirst: bool,
+) -> String {
     let mut command = tool.to_owned();
     let mut defaults = String::new();
     let active = |name: &str| {
@@ -143,12 +152,17 @@ pub(crate) fn getCommandLineWith(
                 .chain(args.values("inverted-read-filter"))
                 .any(|s| s == name)
     };
-    for (key, default) in declarations.iter().copied().chain([
+    let mut leading = [
         ("verbosity", Some("INFO")),
         ("QUIET", Some("false")),
         ("help", Some("false")),
         ("version", Some("false")),
         ("showHidden", Some("false")),
+    ];
+    if specialArgumentsFirst {
+        leading.rotate_left(2);
+    }
+    for (key, default) in declarations.iter().copied().chain(leading).chain([
         ("use-jdk-deflater", Some("false")),
         ("use-jdk-inflater", Some("false")),
         ("gcs-max-retries", Some("20")),
@@ -612,6 +626,17 @@ pub(crate) fn run_cli_with_temp(
     level: crate::gkl_bgzf::Level,
     execute: impl FnOnce(&ParsedArguments<'_>, Option<&Path>) -> HtsResult<()>,
 ) -> ExitCode {
+    run_cli_with_setup(args, options, level, |_| Ok(()), |parsed, temp, ()| execute(parsed, temp))
+}
+
+/// Resolve argument plugins before command-line startup and temporary path validation.
+pub(crate) fn run_cli_with_setup<T>(
+    args: &[impl AsRef<OsStr>],
+    options: &[Spec<'static>],
+    level: crate::gkl_bgzf::Level,
+    setup: impl FnOnce(&ParsedArguments<'_>) -> HtsResult<T>,
+    execute: impl FnOnce(&ParsedArguments<'_>, Option<&Path>, T) -> HtsResult<()>,
+) -> ExitCode {
     let run = || -> HtsResult<()> {
         let tokens = args
             .iter()
@@ -625,6 +650,7 @@ pub(crate) fn run_cli_with_temp(
         let parsed = CommandLineArgumentParser::new(options)
             .parseArguments(&tokens)
             .map_err(|e| Failure(1, e.to_string()))?;
+        let state = setup(&parsed)?;
         let temp = crate::command_line_program_native::checkedTempPath(parsed.get("tmp-dir"))?;
         crate::gkl_bgzf::with_temp_path(
             level,
@@ -641,10 +667,10 @@ pub(crate) fn run_cli_with_temp(
                     // HTSJDK's CRAM writer stays on this thread until close.
                     return BZIP2ExternalCompressor::with_encoder(
                         BZip2CompressorOutputStream::compress,
-                        || execute(&parsed, temp.as_deref()),
+                        || execute(&parsed, temp.as_deref(), state),
                     );
                 }
-                execute(&parsed, temp.as_deref())
+                execute(&parsed, temp.as_deref(), state)
             },
         )
     };

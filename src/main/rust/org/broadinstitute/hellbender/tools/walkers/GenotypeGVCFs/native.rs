@@ -9,7 +9,6 @@ use crate::{
     failure::{Failure, HtsResult},
     gatk_tool_native,
     gatk_variant_context_utils_native::isSpanningDeletionOnly,
-    genomicsdb_import_native_cli::initialize_intervals,
     genomicsdb_options::{GenomicsDBArgumentCollection, GenomicsDBOptions},
     genotype_gvcfs_engine_native::getVariantSubsetToProcess,
     genotype_gvcfs_header_native::setupVCFWriter,
@@ -27,7 +26,7 @@ use crate::{
     variant_locus_walker_native::{Location, VariantLocusWalker},
 };
 use ruhtsjdk::htsjdk::{
-    samtools::SAMSequenceDictionary,
+    samtools::{util::OverlapDetector, SAMSequenceDictionary},
     variant::{
         variantcontext::{
             writer::{Options, VariantContextWriter, VariantContextWriterBuilder},
@@ -44,6 +43,20 @@ fn unsupported(what: &str) -> Failure {
 }
 fn error(e: impl ToString) -> Failure {
     Failure(3, e.to_string())
+}
+
+fn writer_error(err: std::io::Error) -> Failure {
+    use ruhtsjdk::htsjdk::samtools::util::RuntimeIOException;
+    let Some(outer) = err.get_ref().and_then(|e| e.downcast_ref::<RuntimeIOException>()) else {
+        return error(err);
+    };
+    // An MD5 sidecar may fail while closing the stream, before the
+    // index writer runs. HTSJDK propagates that RuntimeIOException.
+    let cause = outer.getCause()
+        .and_then(|e| e.downcast_ref::<std::io::Error>())
+        .and_then(|e| e.get_ref())
+        .and_then(|e| e.downcast_ref::<RuntimeIOException>());
+    error(cause.unwrap_or(outer).toString())
 }
 
 fn number(args: &JointArguments, name: &str, default: f64) -> HtsResult<f64> {
@@ -64,26 +77,6 @@ fn sequences(dict: &SAMSequenceDictionary) -> HtsResult<Vec<(String, i32)>> {
                 .ok_or_else(|| error("Missing sequence name"))?;
             Ok((name.to_owned(), record.getSequenceLength()))
         })
-        .collect()
-}
-
-fn transformTraversalIntervals(
-    specs: &[String],
-    dictionary: &[(String, i32)],
-    span: bool,
-) -> HtsResult<Vec<SimpleInterval>> {
-    if specs.is_empty() {
-        return Ok(vec![]);
-    }
-    if specs
-        .iter()
-        .any(|s| !s.contains(':') && Path::new(s).is_file())
-    {
-        return Err(unsupported("interval files"));
-    }
-    initialize_intervals(specs, dictionary, span)?
-        .into_iter()
-        .map(|(s, start, end)| SimpleInterval::new(Some(&s), start, end).map_err(error))
         .collect()
 }
 
@@ -158,7 +151,7 @@ fn getGenomicsDBOptions<'a>(
     )
 }
 
-fn log10(x: f64) -> f64 {
+pub(crate) fn log10(x: f64) -> f64 {
     math::log10_with_reciprocal(x, reciprocalEstimate)
 }
 
@@ -172,7 +165,7 @@ struct Traversal<'a, W: FnMut(&str)> {
     gvcfEngine: GenotypeGVCFsEngine,
     writer: &'a mut dyn VariantContextWriter,
     includeNonVariants: bool,
-    forceOutputIntervals: &'a [SimpleInterval],
+    forceOutputIntervals: Option<OverlapDetector<Location<'a>>>,
 }
 
 impl<W: FnMut(&str)> Traversal<'_, W> {
@@ -218,11 +211,7 @@ impl<W: FnMut(&str)> Traversal<'_, W> {
         warn: &mut impl FnMut(&str),
     ) -> HtsResult<()> {
         let force = self.includeNonVariants
-            || self.forceOutputIntervals.iter().any(|interval| {
-                interval.getContig() == loc.contig
-                    && interval.getStart() <= loc.end
-                    && interval.getEnd() >= loc.start
-            });
+            || self.forceOutputIntervals.as_ref().is_some_and(|sites| sites.overlapsAny(&loc));
         let variants = getVariantSubsetToProcess(loc.start, variants, self.includeNonVariants)?;
         let base = self
             .reference
@@ -237,7 +226,7 @@ impl<W: FnMut(&str)> Traversal<'_, W> {
         bcf: bool,
         warn: &mut impl FnMut(&str),
     ) -> HtsResult<()> {
-        if self.includeNonVariants || !self.forceOutputIntervals.is_empty() {
+        if self.includeNonVariants || self.forceOutputIntervals.is_some() {
             return walker.traverseByLocus(intervals, |loc, vars| self.apply(loc, vars, warn));
         }
         let mut cache = GenomicsDBBCFReferenceCache::default();
@@ -263,19 +252,18 @@ impl<W: FnMut(&str)> Traversal<'_, W> {
 }
 
 pub fn run(args: &JointArguments) -> HtsResult<()> {
-    if args.get("variant").is_some_and(|v| !v.starts_with("gendb://")) {
-        let temp = crate::command_line_program_native::checkedTempPath(args.get("tmp-dir"))?;
-        return crate::gkl_bgzf::with_temp_path(
-            crate::gkl_bgzf::Level::Launcher,
-            args.get("use-jdk-deflater") == Some("true"),
-            temp.as_deref(),
-            || execute(args),
-        );
-    }
-    execute(args)
+    // The launcher installs the same BGZF writer for a workspace and
+    // a local driving VCF. Keep the scope through TBI and MD5 close.
+    let temp = crate::command_line_program_native::checkedTempPath(args.get("tmp-dir"))?;
+    crate::gkl_bgzf::with_temp_path(
+        crate::gkl_bgzf::Level::Launcher,
+        args.get("use-jdk-deflater") == Some("true"),
+        temp.as_deref(),
+        || execute(args, temp.as_deref()),
+    )
 }
 
-fn execute(args: &JointArguments) -> HtsResult<()> {
+fn execute(args: &JointArguments, temp: Option<&Path>) -> HtsResult<()> {
     let Action::Genotype(options) = &args.action else {
         return Err(unsupported("a non-genotype action"));
     };
@@ -291,18 +279,15 @@ fn execute(args: &JointArguments) -> HtsResult<()> {
         return Err(unsupported("additional read inputs"));
     }
     let output = args.get("output").ok_or_else(|| error("Missing output"))?;
-    let compressed = local && cfg!(feature = "gkl-bgzf") && output.ends_with(".vcf.gz");
+    let compressed = cfg!(feature = "gkl-bgzf") && output.ends_with(".vcf.gz");
     if output.contains("://") || !(output.ends_with(".vcf") || compressed) {
-        return Err(unsupported("output other than local uncompressed VCF"));
+        return Err(unsupported("the requested variant output format or path"));
     }
     let enabled = |name: &str| args.get(name) == Some("true");
     let annotations = makeVariantAnnotations(args)?;
     let alleleSpecific = annotations.contains(&Info::ASQualByDepth);
     let annotateDiscovered = enabled("annotate-with-num-discovered-alleles");
-    let math = Log10Math {
-        exp: math::exp_f64, log10, factorialLog: commons_math::combinatorics::factorial_log,
-        pow10: rupicard_core::picard::fingerprint::haplotype_probabilities_using_log_likelihoods::probability_pow10,
-    };
+    let math = genotypingMath();
     let af = AlleleFrequencyCalculator::makeCalculator(
         number(args, "heterozygosity", 0.001)?,
         number(args, "heterozygosity-stdev", 0.01)?,
@@ -319,6 +304,9 @@ fn execute(args: &JointArguments) -> HtsResult<()> {
     })?;
     let (path, mut reference) = opened.ok_or_else(|| error("Missing reference"))?;
     let walker = if let Some(workspace) = workspace {
+        if temp.is_some() && Path::new(workspace).exists() {
+            crate::genomicsdb_import_native_cli::check_genomicsdb_tmp(temp)?;
+        }
         let db = getGenomicsDBOptions(
             path.to_str()
                 .ok_or_else(|| error("Invalid reference path"))?,
@@ -339,35 +327,13 @@ fn execute(args: &JointArguments) -> HtsResult<()> {
     let best = inputs
         .best_available(driving.as_deref(), &features)
         .ok_or_else(|| error("Missing sequence dictionary"))?;
-    let mut intervals = if local && (args.has("intervals") || args.has("exclude-intervals")) {
+    let specified = args.has("intervals") || args.has("exclude-intervals");
+    let mut intervals = if specified {
         let dict = dictionary.as_ref().filter(|_| driving.as_deref() == Some(best))
             .unwrap_or(reference.getSequenceDictionary()?);
-        let specs = args.values("intervals").iter().map(String::as_str).collect::<Vec<_>>();
-        let resolved = crate::required_interval_argument_collection::resolveIntervals(
-            &specs, &args.parsed, dict,
-        )?;
-        if options.merge_input_intervals {
-            // resolveIntervals returns non-overlapping regions in dictionary
-            // order, so contiguous runs cover every request for a contig.
-            let mut spanning = Vec::new();
-            for run in resolved.chunk_by(|a, b| a.getContig() == b.getContig()) {
-                let sites = run.iter().map(|r| Some(r as &dyn crate::simple_interval::Locatable));
-                if let Some(span) = crate::interval_utils::getSpanningInterval(Some(sites))
-                    .map_err(error)?
-                {
-                    spanning.push(span);
-                }
-            }
-            spanning
-        } else {
-            resolved
-        }
+        args.traversal_intervals(dict, options.merge_input_intervals)?
     } else {
-        transformTraversalIntervals(
-            args.values("intervals"),
-            best,
-            options.merge_input_intervals,
-        )?
+        Vec::new()
     };
     let forced = args.values("force-output-intervals");
     if options.include_non_variant_sites && !forced.is_empty() {
@@ -378,8 +344,31 @@ fn execute(args: &JointArguments) -> HtsResult<()> {
         );
         return Err(Failure(1, format!("Illegal argument value: {message}")));
     }
-    let forced = transformTraversalIntervals(forced, driving.as_deref().unwrap_or(best), false)?;
-    if intervals.is_empty() && (!local || options.include_non_variant_sites || !forced.is_empty()) {
+    let force_present = !forced.is_empty();
+    let forced = if force_present {
+        // Force-output uses the driving dictionary and UNION, ALL, 0
+        // regardless of any -L, -XL or padding on the traversal itself.
+        let specs = forced.iter().map(String::as_str).collect::<Vec<_>>();
+        crate::required_interval_argument_collection::resolveIntervals(
+            &specs, &Default::default(),
+            dictionary.as_ref().unwrap_or(reference.getSequenceDictionary()?),
+        )?
+    } else {
+        Vec::new()
+    };
+    // Like onTraversalStart, build the interval index once and distinguish
+    // no force argument from a supplied file containing zero records.
+    let forceOutputIntervals = if force_present {
+        let sites = forced.iter().map(|interval| Location {
+            contig: interval.getContig(),
+            start: interval.getStart(),
+            end: interval.getEnd(),
+        }).collect::<Vec<_>>();
+        Some(OverlapDetector::create(&sites).map_err(error)?)
+    } else {
+        None
+    };
+    if !specified && (options.include_non_variant_sites || force_present) {
         for (name, length) in best {
             intervals.push(SimpleInterval::new(Some(name), 1, *length).map_err(error)?);
         }
@@ -406,7 +395,7 @@ fn execute(args: &JointArguments) -> HtsResult<()> {
         builder.setOption(Options::DO_NOT_WRITE_GENOTYPES);
     }
     builder.setCreateMD5(enabled("create-output-variant-md5"));
-    let mut writer = builder.build().map_err(error)?;
+    let mut writer = builder.build().map_err(writer_error)?;
     writer.writeHeader(&header).map_err(error)?;
     let warn = |message: &str| {
         if args.verbosity != "ERROR" {
@@ -440,10 +429,20 @@ fn execute(args: &JointArguments) -> HtsResult<()> {
         ),
         writer: &mut writer,
         includeNonVariants: options.include_non_variant_sites,
-        forceOutputIntervals: &forced,
+        forceOutputIntervals,
     };
+    // FeatureDataSource.setIntervalsForTraversal treats an empty list as
+    // unrestricted for by-variant iteration. By-locus traversal instead uses
+    // GATKTool.getTraversalIntervals, keeping an explicit empty list empty.
     let status = traversal.traverse(&walker, &intervals, !local && options.use_bcf_codec, &mut { warn });
-    let close = writer.close().map_err(error);
+    let close = writer.close().map_err(writer_error);
     let close_reference = reference.close();
     status.and(close).and(close_reference).and(walker.close())
+}
+
+pub(crate) fn genotypingMath() -> Log10Math {
+    Log10Math {
+        exp: math::exp_f64, log10, factorialLog: commons_math::combinatorics::factorial_log,
+        pow10: rupicard_core::picard::fingerprint::haplotype_probabilities_using_log_likelihoods::probability_pow10,
+    }
 }

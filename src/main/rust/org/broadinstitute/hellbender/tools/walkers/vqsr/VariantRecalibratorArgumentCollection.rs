@@ -29,3 +29,23 @@ impl Mode {
         }
     }
 }
+
+/// Settings supplied to the VQSR data manager and model builder.
+pub(crate) struct VariantRecalibratorArgumentCollection {
+    pub MODE: Mode,
+    pub useASannotations: bool,
+    pub MAX_GAUSSIANS: i32,
+    pub MAX_GAUSSIANS_FOR_NEGATIVE_MODEL: i32,
+    pub MAX_ITERATIONS: i32,
+    pub NUM_KMEANS_ITERATIONS: i32,
+    pub STD_THRESHOLD: f64,
+    pub SHRINKAGE: f64,
+    pub DIRICHLET_PARAMETER: f64,
+    pub PRIOR_COUNTS: f64,
+    pub MAX_NUM_TRAINING_DATA: i32,
+    pub MIN_NUM_BAD_VARIANTS: i32,
+    pub BAD_LOD_CUTOFF: f64,
+    pub MQ_CAP: i32,
+    pub MQ_JITTER: f64,
+    pub debugStdevThresholding: bool,
+}

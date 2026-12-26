@@ -209,6 +209,30 @@ pub(super) struct Inputs<'a> {
 }
 
 impl Inputs<'_> {
+    /// The requested pool size is an upper bound. A reader can hold an
+    /// input and its index while another partition already owns all output
+    /// streams. Stay within the calling process's descriptor budget without
+    /// changing the soft limit or the order in which batches are published.
+    #[cfg(target_os = "linux")]
+    fn interval_workers(plan: &Plan, rows: usize, requested: usize) -> usize {
+        if requested <= 1 {
+            return requested;
+        }
+        let available = || {
+            let limits = std::fs::read_to_string("/proc/self/limits").ok()?;
+            let text = limits.lines().find_map(|s| s.strip_prefix("Max open files"))?;
+            let soft = text.split_whitespace().next()?.parse::<usize>().ok()?;
+            // Counting the directory itself leaves one spare descriptor.
+            let open = std::fs::read_dir("/proc/self/fd").ok()?.count();
+            Some(soft.saturating_sub(open))
+        };
+        let Some(available) = available() else {
+            return requested;
+        };
+        let per_partition = plan.open_fragment_files().saturating_add(rows.saturating_mul(2));
+        requested.min((available / per_partition).max(1))
+    }
+
     fn with_readers(
         &self,
         rank: i32,
@@ -278,13 +302,122 @@ impl Inputs<'_> {
         self.reader_threads > 1 && self.intervals.len() == 1
     }
 
+    /// GenomicsDBImporter.iterateOverSamplesInBatches. Each batch commits
+    /// all of its disjoint partitions before any reader in the next batch
+    /// is opened. The last batch may cover fewer rows than the others.
+    #[allow(non_snake_case)]
+    pub(super) fn iterateOverSamplesInBatches(
+        &self,
+        plan: &Plan,
+        dictionary: &[(String, i32)],
+        limit: i32,
+        size: i32,
+        mut on_batch: impl FnMut(i32, i32) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if size <= 0 || self.samples.is_empty() || self.samples.len() > i32::MAX as usize {
+            return Err(io::Error::other("Invalid GenomicsDB batch size"));
+        }
+        let size = size as usize;
+        let total = self.samples.len().div_ceil(size);
+        for batch in 0..total {
+            let begin = batch * size;
+            let end = (begin + size).min(self.samples.len());
+            self.iterateOverChromosomeIntervals(
+                plan,
+                dictionary,
+                limit,
+                begin as i64,
+                (end - 1) as i64,
+            )?;
+            on_batch((batch + 1) as i32, total as i32)?;
+        }
+        Ok(())
+    }
+
+    /// GenomicsDBImporter.executeImport submits one task per partition.
+    /// The interval pool replaces rather than multiplies the reader pool.
+    /// Each task opens its own indexed streams and publishes one array.
+    #[allow(non_snake_case)]
+    fn iterateOverChromosomeIntervals(
+        &self,
+        first: &Plan,
+        dictionary: &[(String, i32)],
+        limit: i32,
+        begin: i64,
+        last: i64,
+    ) -> io::Result<()> {
+        let count = self.intervals.len();
+        if count == 0 || count > i32::MAX as usize || limit < 1 {
+            return Err(io::Error::other("Invalid GenomicsDB partition count"));
+        }
+        if count == 1 {
+            return self.rank(first, 0, begin, last);
+        }
+        let run = |i: usize| {
+            if i == 0 {
+                return self.rank(first, 0, begin, last);
+            }
+            let plan = first.next_partition(dictionary, &self.intervals[i])?;
+            self.rank(&plan, i as i32, begin, last)
+        };
+        let width = count.min(limit as usize);
+        #[cfg(target_os = "linux")]
+        let width = Self::interval_workers(first, (last - begin + 1) as usize, width);
+        if width == 1 {
+            for i in 0..count {
+                run(i)?;
+            }
+            return Ok(());
+        }
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(width);
+            for worker in 0..width {
+                handles.push(
+                    std::thread::Builder::new()
+                        .name(format!("GenomicsDB-partition-{worker}"))
+                        .spawn_scoped(scope, || loop {
+                            let rank = next.fetch_add(1, Ordering::Relaxed);
+                            if rank >= count {
+                                return None;
+                            }
+                            if let Err(error) = run(rank) {
+                                return Some((rank, error));
+                            }
+                        })?,
+                );
+            }
+            // Futures in the original importer are joined in partition
+            // order. Prefer the first failing rank, independent of timing.
+            let mut failure = None;
+            for task in handles {
+                if let Some((rank, error)) = task
+                    .join()
+                    .map_err(|_| io::Error::other("GenomicsDB interval worker panicked"))?
+                {
+                    if failure
+                        .as_ref()
+                        .is_none_or(|(previous, _)| rank < *previous)
+                    {
+                        failure = Some((rank, error));
+                    }
+                }
+            }
+            match failure {
+                Some((_, error)) => Err(error),
+                None => Ok(()),
+            }
+        })
+    }
+
     pub(super) fn rank(&self, plan: &Plan, rank: i32, first: i64, last: i64) -> io::Result<()> {
         let entries = &self.samples[first as usize..(last as usize + 1).min(self.samples.len())];
         let count = entries.len();
         let capacity = self.partition_capacity / count;
         if !self.parallel() {
             return self.with_readers(rank, entries, capacity, |streams| {
-                self.load(plan, rank, Readers::Serial(streams))
+                self.load(plan, rank, first as usize, Readers::Serial(streams))
             });
         }
         use std::sync::mpsc::channel;
@@ -357,6 +490,7 @@ impl Inputs<'_> {
             let result = self.load(
                 plan,
                 rank,
+                first as usize,
                 Readers::Parallel {
                     workers,
                     count,
@@ -372,11 +506,21 @@ impl Inputs<'_> {
             result
         })
     }
-    fn load(&self, plan: &Plan, rank: i32, mut readers: Readers<'_>) -> io::Result<()> {
-        if rank != 0 || readers.len() != self.samples.len() {
-            return Err(io::Error::other("Invalid single-partition reader set"));
+    fn load(
+        &self,
+        plan: &Plan,
+        rank: i32,
+        first: usize,
+        mut readers: Readers<'_>,
+    ) -> io::Result<()> {
+        if rank < 0
+            || rank as usize >= self.intervals.len()
+            || first >= self.samples.len()
+            || readers.len() > self.samples.len() - first
+        {
+            return Err(io::Error::other("Invalid GenomicsDB partition reader set"));
         }
-        let result = plan.load(|row, block| {
+        let result = plan.load_batch(first, readers.len(), |row, block| {
             block.push_str(readers.next_block(row)?);
             Ok(())
         });

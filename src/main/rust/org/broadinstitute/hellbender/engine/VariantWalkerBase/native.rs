@@ -5,7 +5,7 @@ use crate::{
     failure::{Failure, HtsResult},
     feature_data_source_native::variant_track::FeatureDataSource,
     gatk_tool_native::sequences,
-    queryname_sam::{exception, getCommandLineWith, run_cli_with_level},
+    queryname_sam::{exception, getCommandLineWithSpecialArguments, run_cli_with_setup},
     reference_context_native::ReferenceContext,
     required_interval_argument_collection::{checkIndex, resolveIntervals},
     sequence_dictionary_utils::validateDictionaries,
@@ -106,7 +106,8 @@ fn getCommandLine(
                         command.push_str(&t.getDisplayString(""));
                     }
                 }
-                "resource" | "germline-resource" | "mask" | "supporting-callsets" => {
+                "aggregate" | "resource" | "germline-resource" | "mask" | "supporting-callsets"
+                | "concordance" | "discordance" | "recal-file" => {
                     if let Some(t) = &tag {
                         command.push_str(&t.name);
                         command.push(':');
@@ -114,15 +115,28 @@ fn getCommandLine(
                     let path = HtsPath::new(value).map_err(user)?;
                     command.push_str(path.getURIPath().unwrap_or(value));
                 }
-                "snp-tranche" | "indel-tranche" | "max-germline-probability"
-                | "global-prior-snp" | "global-prior-indel" | "de-novo-prior" => {
+                "snp-tranche" | "indel-tranche" | "max-germline-probability" | "truth-sensitivity-filter-level" | "lod-score-cutoff"
+                | "standard-deviation-threshold" | "shrinkage" | "dirichlet" | "prior-counts" | "bad-lod-score-cutoff"
+                | "mq-jitter" | "target-titv" | "truth-sensitivity-tranche" | "vqslod-tranche"
+                | "min-power" | "global-prior-snp" | "global-prior-indel" | "de-novo-prior"
+                | "mendelian-violation-qual-threshold" | "max-fraction-filtered-genotypes"
+                | "min-fraction-filtered-genotypes" | "max-nocall-fraction"
+                | "select-random-fraction" | "remove-fraction-genotypes" => {
                     let number = double::parseDouble(&JStr::from(value.as_str()))
                         .map_err(|e| Failure(1, e.to_string()))?;
                     command.push_str(&double::toString(number));
                 }
-                "min-indel-spacing" | "cluster-size" | "cluster-window-size" | "mask-extension"
+                "max-gaussians" | "max-negative-gaussians" | "max-iterations" | "k-means-iterations"
+                | "maximum-training-variants" | "minimum-bad-variants" | "mq-cap-for-logit-jitter-transform"
+                | "sample-every-Nth-variant" | "replicate" | "max-attempts"
+                | "min-indel-spacing" | "cluster-size" | "cluster-window-size" | "mask-extension"
                 | "min-sample-count" | "genomicsdb-max-alternate-alleles"
-                | "max-leading-bases" | "max-indel-length" | "num-reference-samples-if-no-call" | "break-bands-at-multiples-of" => {
+                | "max-indel-size" | "min-indel-size" | "max-filtered-genotypes"
+                | "min-filtered-genotypes" | "max-nocall-number"
+                | "min-base-quality-cutoff" | "max-validation-normal-count"
+                | "maximum-number-of-unlabeled-variants" | "reservoir-sampling-random-seed"
+                | "max-leading-bases" | "max-indel-length" | "num-reference-samples-if-no-call" | "break-bands-at-multiples-of"
+                | "max-alternate-alleles" | "max-genotype-count" => {
                     let number = rupicard_jdk::java::lang::integer::parseInt(&JStr::from(value.as_str()))
                         .map_err(|e| Failure(1, e.to_string()))?;
                     command.push_str(&number.to_string());
@@ -135,7 +149,7 @@ fn getCommandLine(
         ("intervals", None), ("exclude-intervals", None), ("interval-set-rule", Some("UNION")),
         ("interval-padding", Some("0")), ("interval-exclusion-padding", Some("0")),
         ("interval-merging-rule", Some("ALL")), ("read-validation-stringency", Some("SILENT")),
-        ("reference", None), ("sequence-dictionary", None), ("seconds-between-progress-updates", Some("10.0")),
+        ("input", None), ("read-index", None), ("reference", None), ("sequence-dictionary", None), ("seconds-between-progress-updates", Some("10.0")),
         ("disable-sequence-dictionary-validation", Some("false")),
         ("create-output-bam-index", Some("true")), ("create-output-bam-md5", Some("false")),
         ("output-cram-version", Some("3.1")), ("create-output-variant-index", Some("true")),
@@ -145,7 +159,8 @@ fn getCommandLine(
         ("cloud-index-prefetch-buffer", Some("-1")), ("disable-bam-index-caching", Some("false")),
         ("sites-only-vcf-output", Some("false")), ("tmp-dir", None),
     ]);
-    let mut command = getCommandLineWith(&command, args, &defaults);
+    // The SpecialArgumentsCollection precedes verbosity and QUIET in the default list.
+    let mut command = getCommandLineWithSpecialArguments(&command, args, &defaults, true);
     if tool == "CombineGVCFs" {
         command.push_str(" --disable-tool-default-annotations false --enable-all-annotations false --allow-old-rms-mapping-quality-annotation-data false");
     }
@@ -182,7 +197,14 @@ impl VariantWalkerBase {
         args: &ParsedArguments<'_>,
         resources: &mut Vec<FeatureDataSource>,
     ) -> HtsResult<Self> {
-        Self::newWithDictionary(args, resources, None, |driving, reference| {
+        Self::newWithReference(args, resources).map(|(walker, _)| walker)
+    }
+
+    pub(crate) fn newWithReference(
+        args: &ParsedArguments<'_>,
+        resources: &mut Vec<FeatureDataSource>,
+    ) -> HtsResult<(Self, Option<ReferenceContext>)> {
+        Self::openWithDictionary(args, resources, None, |driving, reference| {
             // Prefer the driving VCF unless its contigs are known solely
             // from an index. In that case prefer a full reference dictionary.
             Ok(driving.filter(|d| d.getSequences().iter().any(|seq|
@@ -198,15 +220,43 @@ impl VariantWalkerBase {
         best: impl Fn(Option<&SAMSequenceDictionary>, Option<&SAMSequenceDictionary>)
             -> HtsResult<Option<SAMSequenceDictionary>>,
     ) -> HtsResult<Self> {
+        Self::openWithDictionary(args, resources, master, best).map(|(walker, _)| walker)
+    }
+
+    fn openWithDictionary(
+        args: &ParsedArguments<'_>,
+        resources: &mut Vec<FeatureDataSource>,
+        master: Option<&SAMSequenceDictionary>,
+        best: impl Fn(Option<&SAMSequenceDictionary>, Option<&SAMSequenceDictionary>)
+            -> HtsResult<Option<SAMSequenceDictionary>>,
+    ) -> HtsResult<(Self, Option<ReferenceContext>)> {
         let reference = args.get("reference").map(HtsPath::new).transpose().map_err(user)?;
         let reference = reference.as_ref().map(IOPath::toPath).transpose().map_err(user)?
             .map(ReferenceContext::new).transpose()?;
-        for key in ["resource", "germline-resource", "dbsnp", "supporting-callsets"] {
+        for key in ["aggregate", "resource", "germline-resource", "dbsnp", "supporting-callsets", "recal-file"] {
             for (name, tag) in args.values(key).iter().zip(args.tags(key)) {
-                resources.push(FeatureDataSource::new(name, tag.as_deref())?);
+                let resource = FeatureDataSource::new(name, tag.as_deref()).map_err(|failure| {
+                    // A recalibration track may not have a VCF suffix. On a failed
+                    // open, distinguish an unrecognized resource from a bad VCF.
+                    if key == "recal-file" && failure.0 == 2 {
+                        use ruhtsjdk::htsjdk::variant::vcf::{VCFCodec, VCF3Codec};
+                        if let Ok(input) = HtsPath::new(name) {
+                            if let Ok(path) = input.toPath() {
+                                if path.is_file() && !VCFFileReader::isBCF(path)
+                                    && !VCFCodec::new().canDecode(input.getURIString())
+                                    && !VCF3Codec::new().canDecode(input.getURIString())
+                                {
+                                    return user(format!("Cannot read {} because no suitable codecs found", input.getURIString()));
+                                }
+                            }
+                        }
+                    }
+                    failure
+                })?;
+                resources.push(resource);
             }
         }
-        let name = args.get("variant").unwrap();
+        let name = args.values("variant").first().unwrap().as_str();
         let input = HtsPath::new(name).map_err(user)?;
         let path = input.toPath().map_err(user)?;
         if !path.try_exists().map_err(user)? {
@@ -221,7 +271,8 @@ impl VariantWalkerBase {
                 path, input.getURIString(),
             )?;
         }
-        let reference = reference.as_ref().map(ReferenceContext::getSequenceDictionary).transpose()?;
+        let context = reference;
+        let reference = context.as_ref().map(ReferenceContext::getSequenceDictionary).transpose()?;
         let validate = !enabled(args, "disable-sequence-dictionary-validation", false);
         let hasIntervals = args.has("intervals") || args.has("exclude-intervals");
         // Interval resolution calls the override before dictionary validation.
@@ -269,7 +320,7 @@ impl VariantWalkerBase {
                 }
             }
         }
-        Ok(Self { reader, dictionary, ranges })
+        Ok((Self { reader, dictionary, ranges }, context))
     }
 
     pub(crate) fn getBestAvailableSequenceDictionary(&self) -> Option<&SAMSequenceDictionary> {
@@ -288,16 +339,55 @@ impl VariantWalkerBase {
         &mut self,
         args: &ParsedArguments<'_>,
     ) -> HtsResult<Box<dyn VariantContextWriter>> {
-        Self::createVCFWriterWithDictionary(args, &mut self.dictionary)
+        self.createVCFWriterAt(args, args.get("output").unwrap())
+    }
+
+    pub(crate) fn createVCFWriterAt(
+        &mut self,
+        args: &ParsedArguments<'_>,
+        output: &str,
+    ) -> HtsResult<Box<dyn VariantContextWriter>> {
+        Self::createVCFWriterWithDictionary(args, &mut self.dictionary, output)
     }
 
     pub(crate) fn createVCFWriterWithDictionary(
         args: &ParsedArguments<'_>,
         dictionary: &mut Option<SAMSequenceDictionary>,
+        output: &str,
     ) -> HtsResult<Box<dyn VariantContextWriter>> {
-        let output = HtsPath::new(args.get("output").unwrap()).map_err(user)?;
+        Self::writerWithOptions(args, dictionary, output, false, false)
+    }
+
+    pub(crate) fn createVCFWriterWithClosePolicy(
+        &mut self,
+        args: &ParsedArguments<'_>,
+        output: &str,
+        discardUnflushedOnDrop: bool,
+    ) -> HtsResult<Box<dyn VariantContextWriter>> {
+        self.createWriter(args, output, discardUnflushedOnDrop, false)
+    }
+
+    pub(crate) fn createWriter(
+        &mut self,
+        args: &ParsedArguments<'_>,
+        output: &str,
+        discardUnflushedOnDrop: bool,
+        includeCause: bool,
+    ) -> HtsResult<Box<dyn VariantContextWriter>> {
+        Self::writerWithOptions(args, &mut self.dictionary, output, discardUnflushedOnDrop, includeCause)
+    }
+
+    fn writerWithOptions(
+        args: &ParsedArguments<'_>,
+        dictionary: &mut Option<SAMSequenceDictionary>,
+        output: &str,
+        discardUnflushedOnDrop: bool,
+        includeCause: bool,
+    ) -> HtsResult<Box<dyn VariantContextWriter>> {
+        let output = HtsPath::new(output).map_err(user)?;
         let path = output.toPath().map_err(user)?;
         let mut builder = VariantContextWriterBuilder::new();
+        builder.setDiscardUnflushedOnDrop(discardUnflushedOnDrop);
         builder.clearOptions().setOutputPath(path).map_err(internal)?;
         if VariantContextWriterBuilder::determineOutputTypeFromFile(path).map_err(internal)?
             == OutputType::UNSPECIFIED
@@ -311,7 +401,13 @@ impl VariantWalkerBase {
         if enabled(args, "lenient", false) { builder.setOption(Options::ALLOW_MISSING_FIELDS_IN_HEADER); }
         builder.setCreateMD5(enabled(args, "create-output-variant-md5", false));
         builder.build().map_err(|e| {
-            if e.get_ref().is_some_and(|cause| cause.is::<RuntimeIOException>()) {
+            if let Some(runtime) = e.get_ref().and_then(|x| x.downcast_ref::<RuntimeIOException>()) {
+                if includeCause && runtime.getCause().and_then(|x| x.downcast_ref::<std::io::Error>())
+                    .is_some_and(|x| x.kind() == std::io::ErrorKind::NotFound)
+                {
+                    return exception("htsjdk.samtools.util.RuntimeIOException",
+                        format!("{e}\nCaused by: java.nio.file.NoSuchFileException: {}", path.display()));
+                }
                 exception("htsjdk.samtools.util.RuntimeIOException", e)
             } else { internal(e) }
         })
@@ -351,15 +447,34 @@ pub(crate) fn run_cli(
     specific: &[Spec<'static>],
     execute: impl FnOnce(&ParsedArguments<'_>) -> HtsResult<()>,
 ) -> ExitCode {
+    run_cli_with_plugins(args, specific, |_| Ok(()), |parsed, ()| execute(parsed))
+}
+
+pub(crate) fn run_cli_with_plugins<T>(
+    args: &[impl AsRef<OsStr>],
+    specific: &[Spec<'static>],
+    setup: impl FnOnce(&ParsedArguments<'_>) -> HtsResult<T>,
+    execute: impl FnOnce(&ParsedArguments<'_>, T) -> HtsResult<()>,
+) -> ExitCode {
     let mut options = specific.to_vec();
     // Reference-dependent walkers may supply a required reference argument.
     options.extend(OPTIONS.iter().filter(|opt| !specific.iter().any(|s| s.name==opt.name)).copied());
-    run_cli_with_level(args, &options, crate::gkl_bgzf::Level::Launcher, |parsed| {
+    run_cli_with_setup(args, &options, crate::gkl_bgzf::Level::Launcher, setup, |parsed, _, state| {
         crate::command_line_program_native::withVerbosity(parsed.get("verbosity"), || {
             for warning in &parsed.warnings {
                 eprintln!("WARN  NamedArgumentDefinition - {warning}");
             }
-            execute(parsed)
+            execute(parsed, state)
         })
     })
+}
+
+
+impl VariantWalkerBase {
+    pub(crate) fn drivingReader(&mut self) -> &mut VCFFileReader {
+        &mut self.reader
+    }
+    pub(crate) fn installMergedDictionary(&mut self, dictionary: SAMSequenceDictionary) {
+        self.dictionary = Some(dictionary);
+    }
 }

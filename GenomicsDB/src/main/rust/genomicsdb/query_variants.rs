@@ -1,15 +1,16 @@
-//! Local, single-fragment VariantQueryProcessor. Coordinates on disk are
+//! Local, row-partitioned VariantQueryProcessor. Coordinates on disk are
 //! zero-based genome columns. All operator-facing positions are 1-based.
 use super::{
     query_metadata::{read_query_metadata, QueryMetadata},
-    variant_array_schema::germline_array_schema,
     variant_storage_manager::{VariantArray, VariantStorageManager},
 };
 use crate::query_operations::{
     broad_combined_gvcf::{bcf::BcfWriter, write_record},
-    variant_operations::{contains_deletion_or_mnv, merge, Site},
+    variant_operations::{contains_deletion_or_mnv, merge_with_fields, Site},
 };
 use std::{
+    cmp::Reverse,
+    collections::{binary_heap::PeekMut, BinaryHeap},
     fs::{self, File},
     io::{self, ErrorKind, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -24,14 +25,14 @@ pub struct Call {
     pub start: i64,
     pub end: i64,
     data: Vec<u8>,
-    offsets: [usize; 26],
+    offsets: Vec<usize>,
     deletion: bool,
     simple: bool,
 }
 
 impl Call {
     pub fn field(&self, id: usize) -> &[u8] {
-        if self.offsets[id + 1] == 0 {
+        if id + 1 >= self.offsets.len() {
             return &[];
         }
         &self.data[self.offsets[id]..self.offsets[id + 1]]
@@ -116,17 +117,17 @@ fn i64_at(bytes: &[u8]) -> i64 {
 // Walk back to the last forward cell of each row at the left edge.
 // A duplicate END marker is not a new record. Later starts in a row
 // supersede earlier intervals, even when the old END was greater.
-fn first_tile(array: &VariantArray, lo: i64, rows: usize) -> io::Result<usize> {
+fn first_tile(array: &VariantArray, lo: i64, end_column: usize) -> io::Result<usize> {
     let book = array.book_keeping();
     let next = book.bounding_coords.partition_point(|b| b[1] <= lo);
     if next <= 1 {
         return Ok(0);
     }
-    let mut coords = array.begin(25, false)?;
-    let mut ends = array.begin(0, false)?;
+    let mut coords = array.begin(array.get_array_schema().attributes().len(), false)?;
+    let mut ends = array.begin(end_column, false)?;
     let (mut xy, mut stop) = (Vec::new(), Vec::new());
-    let mut seen = vec![false; rows];
-    let mut remaining = rows;
+    let mut seen = vec![false; array.rows.len()];
+    let mut remaining = seen.len();
     for tile in (0..next).rev() {
         coords.read_tile(tile, &mut xy)?;
         ends.read_tile(tile, &mut stop)?;
@@ -135,8 +136,11 @@ fn first_tile(array: &VariantArray, lo: i64, rows: usize) -> io::Result<usize> {
             if col > lo || col > i64_at(end) {
                 continue;
             }
+            let row = (i64_at(pair) as usize)
+                .checked_sub(array.rows.start)
+                .ok_or_else(|| invalid("Unmapped GenomicsDB row"))?;
             let slot = seen
-                .get_mut(i64_at(pair) as usize)
+                .get_mut(row)
                 .ok_or_else(|| invalid("Unmapped GenomicsDB row"))?;
             if !*slot {
                 *slot = true;
@@ -162,6 +166,7 @@ impl Active {
         start: i64,
         end: i64,
         cols: &[Column],
+        slots: &[Option<usize>],
         i: usize,
         compact: bool,
     ) -> io::Result<()> {
@@ -180,12 +185,15 @@ impl Active {
         call.data.clear();
         // Site-only visitors need END, REF and ALT for spanning deletions.
         // Keep tile integrity checks on every column, but omit INFO and FORMAT.
-        let field_count = if LOCI_ONLY { 3 } else { 25 };
-        for (id, col) in cols[..field_count].iter().enumerate() {
-            call.data.extend_from_slice(col.get(i));
-            call.offsets[id + 1] = call.data.len();
+        let projected = if LOCI_ONLY { &slots[..3] } else { slots };
+        call.offsets.clear();
+        call.offsets.push(0);
+        for &id in projected {
+            if let Some(id) = id {
+                call.data.extend_from_slice(cols[id].get(i));
+            }
+            call.offsets.push(call.data.len());
         }
-        // Higher offsets stay zero for the lifetime of a site-only scan.
         call.deletion = contains_deletion_or_mnv(call);
         call.simple = !LOCI_ONLY && compact && call.reference_depth().is_some();
         Ok(())
@@ -222,21 +230,125 @@ impl Active {
     }
 }
 
+use rugatk_tiledb::fragment::read_state::ReadState;
+
+/// A cursor retains one decoded tile. Batches are merged on (column,row),
+/// never on fragment creation order or on the first tile's upper bound.
+struct FragmentCursor<'a> {
+    array: &'a VariantArray,
+    readers: Vec<(ReadState<'a>, Option<ReadState<'a>>)>,
+    cols: Vec<Column>,
+    until: i64,
+    next_tile: usize,
+    cell: usize,
+    count: usize,
+    previous: Option<(i64, i64)>,
+}
+
+impl<'a> FragmentCursor<'a> {
+    fn new(array: &'a VariantArray, lo: i64, hi: i64, end_column: usize) -> io::Result<Self> {
+        let schema = array.get_array_schema();
+        let coords = schema.attributes().len();
+        let book = array.book_keeping();
+        let first = first_tile(array, lo, end_column)?;
+        let mut cols = Vec::new();
+        let mut readers = Vec::new();
+        for id in 0..=coords {
+            let variable = schema.var_size(id);
+            let origin = if variable {
+                book.tile_var_sizes[id][..first]
+                    .iter()
+                    .try_fold(0usize, |n, &v| n.checked_add(v))
+                    .ok_or_else(|| invalid("Offset overflow"))?
+            } else {
+                0
+            };
+            cols.push(Column {
+                width: schema.cell_size(id)?,
+                variable,
+                origin,
+                fixed: Vec::new(),
+                values: Vec::new(),
+                offsets: Vec::new(),
+            });
+            readers.push((
+                array.begin(id, false)?,
+                if variable {
+                    Some(array.begin(id, true)?)
+                } else {
+                    None
+                },
+            ));
+        }
+        Ok(Self {
+            array,
+            readers,
+            cols,
+            until: hi,
+            next_tile: first,
+            cell: 0,
+            count: 0,
+            previous: None,
+        })
+    }
+
+    #[inline]
+    fn next(&mut self) -> io::Result<Option<(i64, i64, usize)>> {
+        if self.cell == self.count {
+            let tile = self.next_tile;
+            let book = self.array.book_keeping();
+            if tile == book.tile_num() || book.bounding_coords[tile][1] > self.until {
+                return Ok(None);
+            }
+            self.cell = 0;
+            self.count = book.cell_num(tile)?;
+            self.next_tile += 1;
+            if self.count == 0 {
+                return Err(invalid("Empty GenomicsDB tile"));
+            }
+            for ((fixed, payload), col) in self.readers.iter_mut().zip(&mut self.cols) {
+                fixed.read_tile(tile, &mut col.fixed)?;
+                if let Some(r) = payload {
+                    r.read_tile(tile, &mut col.values)?;
+                    col.index()?;
+                    col.origin = col
+                        .origin
+                        .checked_add(col.values.len())
+                        .ok_or_else(|| invalid("Offset overflow"))?;
+                }
+            }
+        }
+        let i = self.cell;
+        self.cell += 1;
+        let pair = self.cols[self.cols.len() - 1].get(i);
+        let row = i64_at(pair);
+        let col = i64_at(&pair[8..]);
+        if col > self.until {
+            return Ok(None);
+        }
+        if !self.array.rows.contains(&(row as usize))
+            || self.previous.is_some_and(|p| p > (col, row))
+        {
+            return Err(invalid("Unsorted GenomicsDB fragment"));
+        }
+        self.previous = Some((col, row));
+        Ok(Some((col, row, i)))
+    }
+}
+
 fn scan_and_operate<const LOCI_ONLY: bool>(
-    array: &VariantArray,
+    arrays: &[VariantArray],
     meta: &QueryMetadata,
     start: i64,
     end: i64,
     compact: bool,
     mut emit: impl FnMut(i64, i64, &[Option<Call>]) -> io::Result<()>,
 ) -> io::Result<()> {
-    let schema = array.get_array_schema();
-    if !schema.same_layout(&germline_array_schema(Path::new("/array"))?) {
-        return Err(io::Error::new(
-            ErrorKind::Unsupported,
-            "Expected GATK germline GenomicsDB layout",
-        ));
-    }
+    let Some(first) = arrays.first() else {
+        return Ok(());
+    };
+    let slots = meta.fields.bind(first.get_array_schema())?;
+    let end_column = slots[0].ok_or_else(|| invalid("Missing END column"))?;
     let offset = meta.contig_offset;
     let lo = offset
         .checked_add(start - 1)
@@ -244,91 +356,68 @@ fn scan_and_operate<const LOCI_ONLY: bool>(
     let hi = offset
         .checked_add(end - 1)
         .ok_or_else(|| invalid("Query position overflow"))?;
-    let book = array.book_keeping();
-    let first = first_tile(array, lo, meta.samples)?;
-    let mut cols = Vec::new();
-    let mut readers = Vec::new();
-    for id in 0..=25 {
-        let variable = schema.var_size(id);
-        let origin = if variable {
-            book.tile_var_sizes[id][..first]
-                .iter()
-                .try_fold(0usize, |n, &v| n.checked_add(v))
-                .ok_or_else(|| invalid("Offset overflow"))?
-        } else {
-            0
-        };
-        cols.push(Column {
-            width: schema.cell_size(id)?,
-            variable,
-            origin,
-            fixed: Vec::new(),
-            values: Vec::new(),
-            offsets: Vec::new(),
-        });
-        readers.push((
-            array.begin(id, false)?,
-            if variable {
-                Some(array.begin(id, true)?)
-            } else {
-                None
-            },
-        ));
-    }
     let mut active = Active {
         calls: (0..meta.samples).map(|_| None).collect(),
         pos: start,
         recycled: Vec::new(),
     };
-    let mut previous = None;
-    'tiles: for tile in first..book.tile_num() {
-        if book.bounding_coords[tile][1] > hi {
-            break;
+    let mut visit = |cols: &[Column], (col, row, i): (i64, i64, usize)| -> io::Result<()> {
+        let stop = i64_at(cols[end_column].get(i));
+        if stop < col {
+            return Ok(());
         }
-        for ((fixed, payload), col) in readers.iter_mut().zip(&mut cols) {
-            fixed.read_tile(tile, &mut col.fixed)?;
-            if let Some(r) = payload {
-                r.read_tile(tile, &mut col.values)?;
-                col.index()?;
-                col.origin = col
-                    .origin
-                    .checked_add(col.values.len())
-                    .ok_or_else(|| invalid("Offset overflow"))?;
+        if stop < lo {
+            let slot = active
+                .calls
+                .get_mut(row as usize)
+                .ok_or_else(|| invalid("Unmapped GenomicsDB row"))?;
+            if let Some(old) = slot.take() {
+                active.recycled.push(old);
+            }
+            return Ok(());
+        }
+        if col < offset || stop - offset >= i64::from(meta.contig_length) {
+            return Err(invalid("GenomicsDB call outside contig"));
+        }
+        let pos = col - offset + 1;
+        if pos > active.pos {
+            active.handle_gvcf_ranges(pos, &mut emit)?;
+        }
+        active.put::<LOCI_ONLY>(
+            row as usize,
+            pos,
+            stop - offset + 1,
+            cols,
+            &slots,
+            i,
+            compact,
+        )
+    };
+    if arrays.len() == 1 {
+        let mut cursor = FragmentCursor::new(first, lo, hi, end_column)?;
+        while let Some(key) = cursor.next()? {
+            visit(&cursor.cols, key)?;
+        }
+    } else {
+        let mut cursors = Vec::with_capacity(arrays.len());
+        let mut heads = Vec::with_capacity(arrays.len());
+        for array in arrays {
+            let mut cursor = FragmentCursor::new(array, lo, hi, end_column)?;
+            if let Some(cell) = cursor.next()? {
+                heads.push(Reverse((cell, cursors.len())));
+                cursors.push(cursor);
             }
         }
-        for i in 0..book.cell_num(tile)? {
-            let pair = cols[25].get(i);
-            let row = i64_at(pair);
-            let col = i64_at(&pair[8..]);
-            if col > hi {
-                break 'tiles;
+        let mut queue = BinaryHeap::from(heads);
+        while let Some(mut head) = queue.peek_mut() {
+            let Reverse((cell, index)) = *head;
+            let cursor = &mut cursors[index];
+            visit(&cursor.cols, cell)?;
+            if let Some(next) = cursor.next()? {
+                *head = Reverse((next, index));
+            } else {
+                PeekMut::pop(head);
             }
-            if previous.is_some_and(|p| p > (col, row)) {
-                return Err(invalid("Unsorted GenomicsDB fragment"));
-            }
-            previous = Some((col, row));
-            let stop = i64_at(cols[0].get(i));
-            if stop < col {
-                continue;
-            }
-            if stop < lo {
-                let slot = active
-                    .calls
-                    .get_mut(row as usize)
-                    .ok_or_else(|| invalid("Unmapped GenomicsDB row"))?;
-                if let Some(old) = slot.take() {
-                    active.recycled.push(old);
-                }
-                continue;
-            }
-            if col < offset || stop - offset >= i64::from(meta.contig_length) {
-                return Err(invalid("GenomicsDB call outside contig"));
-            }
-            let pos = col - offset + 1;
-            if pos > active.pos {
-                active.handle_gvcf_ranges(pos, &mut emit)?;
-            }
-            active.put::<LOCI_ONLY>(row as usize, pos, stop - offset + 1, &cols, i, compact)?;
         }
     }
     active.handle_gvcf_ranges(end + 1, &mut emit)
@@ -440,17 +529,12 @@ fn is_reference_span(calls: &[Option<Call>], pos: i64) -> bool {
 
 impl ExportConfiguration {
     pub fn metadata(&self, contig: &str) -> io::Result<QueryMetadata> {
-        let meta = read_query_metadata(&self.workspace, &self.array_name, contig)?;
         if self.array_name.split_once('$').map(|v| v.0) != Some(contig)
             || self.array_name.contains(['/', '\\', '\0'])
         {
             return Err(invalid("Expected a matching GenomicsDB contig partition"));
         }
-        super::query_metadata::check_row_range(
-            &self.workspace.join(&self.array_name),
-            meta.samples,
-        )?;
-        Ok(meta)
+        read_query_metadata(&self.workspace, &self.array_name, contig)
     }
     /// Unlike GenomicsDBBCFGenerator, the operator can hand a validated
     /// reference span directly to a visitor. The first reference following
@@ -486,6 +570,8 @@ impl ExportConfiguration {
             return Ok(());
         };
         let mut reference = Reference::open(&self.reference, contig, meta.contig_length)?;
+        let extra = &meta.fields.extra;
+        let compact = compact && extra.is_empty();
         let mut out = Vec::with_capacity(2048);
         let mut previous = false;
         scan_and_operate::<false>(&array, meta, start, end, compact, |pos, stop, calls| {
@@ -499,12 +585,13 @@ impl ExportConfiguration {
                     });
                 }
             }
-            let merged = merge(
+            let merged = merge_with_fields(
                 calls,
                 pos,
                 || reference.base(pos),
                 self.max_alt,
                 self.max_genotypes,
+                extra,
             )?;
             out.clear();
             if let Some(writer) = bcf.as_mut() {
@@ -558,7 +645,7 @@ impl ExportConfiguration {
         contig: &str,
         start: i64,
         end: i64,
-    ) -> io::Result<Option<(VariantArray, i64, i64)>> {
+    ) -> io::Result<Option<(Vec<VariantArray>, i64, i64)>> {
         if meta.contig != contig
             || meta.workspace != self.workspace
             || meta.array_name != self.array_name
@@ -590,7 +677,15 @@ impl ExportConfiguration {
             return Ok(None);
         }
         let storage = VariantStorageManager::new(&self.workspace, 256 << 20, 64 << 20)?;
-        let array = storage.open_array(&self.array_name)?;
-        Ok(Some((array, start, end)))
+        let array = storage.open_partition(&self.array_name, &meta.batch_ends, |schema| {
+            meta.fields.bind(schema)?;
+            super::query_metadata::check_column_bounds(
+                &self.workspace.join(&self.array_name),
+                meta.contig_offset,
+                left,
+                right,
+            )
+        })?;
+        Ok((!array.is_empty()).then_some((array, start, end)))
     }
 }

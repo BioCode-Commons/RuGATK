@@ -1,22 +1,26 @@
 use super::*;
 use crate::{annotation_utils_native::formatDecimals, base_utils::isTransition};
-pub(super) const COLUMNS: &[(&str, &str)] = &[
-    ("nProcessedLoci", "%d"),
-    ("nSNPs", "%d"),
-    ("nMultiSNPs", "%d"),
-    ("processedMultiSnpRatio", "%.5f"),
-    ("variantMultiSnpRatio", "%.3f"),
-    ("nIndels", "%d"),
-    ("nMultiIndels", "%d"),
-    ("processedMultiIndelRatio", "%.5f"),
-    ("variantMultiIndelRatio", "%.3f"),
-    ("nTi", "%d"),
-    ("nTv", "%d"),
-    ("TiTvRatio", "%.2f"),
-    ("knownSNPsPartial", "%d"),
-    ("knownSNPsComplete", "%d"),
-    ("SNPNoveltyRate", "%s"),
-];
+pub(super) const ANALYSIS: super::analysis::Analysis = super::analysis::Analysis {
+    name: "",
+    description: "Evaluation summary for multi-allelic variants",
+    fields: super::analysis::Fields::DataPoints(&[
+        super::data_point::DataPoint::new("nProcessedLoci", "%d", "Number of processed loci"),
+        super::data_point::DataPoint::new("nSNPs", "%d", "Number of SNPs"),
+        super::data_point::DataPoint::new("nMultiSNPs", "%d", "Number of multi-allelic SNPs"),
+        super::data_point::DataPoint::new("processedMultiSnpRatio", "%.5f", "% processed sites that are multi-allelic SNPs"),
+        super::data_point::DataPoint::new("variantMultiSnpRatio", "%.3f", "% SNP sites that are multi-allelic"),
+        super::data_point::DataPoint::new("nIndels", "%d", "Number of Indels"),
+        super::data_point::DataPoint::new("nMultiIndels", "%d", "Number of multi-allelic Indels"),
+        super::data_point::DataPoint::new("processedMultiIndelRatio", "%.5f", "% processed sites that are multi-allelic Indels"),
+        super::data_point::DataPoint::new("variantMultiIndelRatio", "%.3f", "% Indel sites that are multi-allelic"),
+        super::data_point::DataPoint::new("nTi", "%d", "Number of Transitions"),
+        super::data_point::DataPoint::new("nTv", "%d", "Number of Transversions"),
+        super::data_point::DataPoint::new("TiTvRatio", "%.2f", "Overall TiTv ratio"),
+        super::data_point::DataPoint::new("knownSNPsPartial", "%d", "Multi-allelic SNPs partially known"),
+        super::data_point::DataPoint::new("knownSNPsComplete", "%d", "Multi-allelic SNPs completely known"),
+        super::data_point::DataPoint::new("SNPNoveltyRate", "", "Multi-allelic SNP Novelty Rate"),
+    ]),
+};
 #[derive(Default)]
 pub(super) struct MultiallelicSummary {
     nSNPs: i64,

@@ -4,6 +4,7 @@ use super::{
     invalid, merge_id_field, text, Call, Info, Merged, AD, DP, DP_FORMAT, FORMAT, GQ, GT, MEDIANS,
     MIN_DP, MISSING, PGT, PID, PL, PS, RAW_MQ_AND_DP, SB, VECTOR_END,
 };
+use super::{CombinedValue, CORE_FIELDS};
 use std::collections::HashMap;
 use std::io::{self, ErrorKind};
 
@@ -107,13 +108,14 @@ fn header_id(rest: &str) -> io::Result<&str> {
         .ok_or_else(|| invalid("Expected a canonical GenomicsDB BCF header ID"))
 }
 
-/// The keys use the physical field indices of the germline layout. INFO/DP
+/// The keys use logical field indices of the germline projection. INFO/DP
 /// and FORMAT/DP share a BCF dictionary entry but have separate declarations.
 pub struct BcfWriter {
     header: Vec<u8>,
     rid: i32,
     samples: usize,
-    keys: [Option<i32>; 25],
+    keys: [Option<i32>; CORE_FIELDS],
+    additional_keys: HashMap<String, i32>,
     info: Info,
     integers: Vec<i32>,
 }
@@ -129,7 +131,8 @@ impl BcfWriter {
             return Err(invalid("Invalid GenomicsDB VCF header"));
         }
         let mut ids = HashMap::from([("PASS", 0i32)]);
-        let mut keys = [None; 25];
+        let mut keys = [None; CORE_FIELDS];
+        let mut additional_keys = HashMap::new();
         let mut rid = None;
         let mut contigs = 0usize;
         let mut samples = 0;
@@ -181,6 +184,8 @@ impl BcfWriter {
             };
             if let Some(field) = field {
                 keys[field] = Some(index);
+            } else if kind == "INFO" {
+                additional_keys.insert(id.to_owned(), index);
             }
         }
         if samples == 0 || samples > 0x00ff_ffff {
@@ -200,6 +205,7 @@ impl BcfWriter {
             rid,
             samples,
             keys,
+            additional_keys,
             info: Info::default(),
             integers: Vec::new(),
         })
@@ -255,7 +261,7 @@ impl BcfWriter {
         self.info.raw = None;
         self.info.have_dp = false;
         self.info.depth = 0;
-        let mut widths = [0usize; 25];
+        let mut widths = [0usize; CORE_FIELDS];
         for (call, sample) in calls.iter().zip(&merged.samples) {
             let Some(call) = call else { continue };
             self.info.add(call, pos, reference_block)?;
@@ -285,7 +291,29 @@ impl BcfWriter {
             enc_vchar(out, alt)?;
         }
         out.push(0); // empty FILTER, BCF_BT_NULL
-        let n_info = self.handle_info_fields(out, pos, end)?;
+        let mut n_info = self.handle_info_fields(out, pos, end)?;
+        for (name, value) in &merged.additional_info {
+            let key = self
+                .additional_keys
+                .get(name.as_ref())
+                .ok_or_else(|| invalid("Missing extended INFO header"))?;
+            enc_int1(out, *key);
+            match value {
+                CombinedValue::Text(data) => enc_vchar(out, data)?,
+                CombinedValue::Integers(numbers) => {
+                    self.integers.clear();
+                    for &n in numbers {
+                        self.integers
+                            .push(n.map(info_integer).transpose()?.unwrap_or(MISSING));
+                    }
+                    enc_vint(out, numbers.len(), &self.integers)?;
+                }
+            }
+            n_info += 1;
+            if n_info > u16::MAX as u32 {
+                return Err(invalid("Too many BCF INFO fields"));
+            }
+        }
         let individual = out.len();
         let n_fmt = self.handle_format_fields(out, calls, merged, &widths)?;
 
@@ -370,7 +398,7 @@ impl BcfWriter {
         out: &mut Vec<u8>,
         calls: &[Option<Call>],
         merged: &Merged,
-        widths: &[usize; 25],
+        widths: &[usize; CORE_FIELDS],
     ) -> io::Result<u32> {
         let mut count = 0;
         for (field, _) in FORMAT {

@@ -58,6 +58,14 @@ pub fn combineRawData<'a>(
         .join("|"))
 }
 
+/// Remove reference depth and the trailing NON_REF depth from a reblocked
+/// gVCF. Java's String.split discards trailing empty tokens.
+pub fn finalizeRawGVCFVarDPValues(raw: &str, expectedFinalAlleleCount: usize) -> Option<String> {
+    let values: Vec<_> = raw.trim_end_matches('|').split('|').collect();
+    (expectedFinalAlleleCount > 0 && values.len() == expectedFinalAlleleCount + 1)
+        .then(|| values[1..expectedFinalAlleleCount].join(","))
+}
+
 pub fn parseQualList(vc: &VariantContext) -> HtsResult<Vec<i32>> {
     if vc.hasAttribute(AS_QUAL_KEY) {
         let list = vc.getAttributeAsList(AS_QUAL_KEY);

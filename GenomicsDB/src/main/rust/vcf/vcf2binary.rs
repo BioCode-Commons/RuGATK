@@ -277,3 +277,224 @@ impl VCF2Binary {
         Ok((loc.column, loc.end))
     }
 }
+
+// Reblocked gVCFs include fixed counts and per-allele vectors. Keep the
+// original reference block and ordinary cell representations independent
+// of this projection. The sort queue stores each extended payload only once.
+use super::info_fields::{float, integer};
+use crate::genomicsdb::{
+    variant_array_schema::FieldType,
+    vid_mapper::{ImportField, ImportLayout},
+};
+
+#[derive(Default)]
+pub(crate) struct ProjectedCell {
+    data: Vec<u8>,
+    ends: Vec<u32>,
+}
+impl ProjectedCell {
+    pub(crate) fn fields(&self) -> impl ExactSizeIterator<Item = &[u8]> {
+        self.ends
+            .windows(2)
+            .map(|s| &self.data[s[0] as usize..s[1] as usize])
+    }
+    fn push(&mut self, value: &[u8]) -> io::Result<()> {
+        self.data.extend_from_slice(value);
+        self.ends
+            .push(u32::try_from(self.data.len()).map_err(|_| invalid("Oversized cell"))?);
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ProjectedScratch {
+    alt: Vec<u8>,
+    filters: Vec<u8>,
+    info: Vec<Vec<u8>>,
+    format: super::format_fields::FormatFields,
+    offsets: Vec<u64>,
+}
+
+// GenomicsDBMultiDVector: data size in bytes, concatenated primitive
+// values, number of outer entries and a terminal-inclusive offset table.
+fn matrix(
+    out: &mut Vec<u8>,
+    bytes: &[u8],
+    separators: [u8; 2],
+    alleles: usize,
+    offsets: &mut Vec<u64>,
+) -> io::Result<()> {
+    offsets.clear();
+    offsets.push(0);
+    out.extend_from_slice(&0u64.to_le_bytes());
+    for row in bytes.split(|&v| v == separators[0]) {
+        for element in row.split(|&v| v == separators[1]) {
+            let n = if element.is_empty() || element == b"." {
+                i32::MIN
+            } else {
+                integer(element)?
+            };
+            out.extend_from_slice(&n.to_le_bytes());
+        }
+        offsets.push((out.len() - 8) as u64);
+    }
+    if offsets.len() != alleles + 1 {
+        return Err(invalid("Incorrect Number=R INFO vector length"));
+    }
+    let size = (out.len() - 8) as u64;
+    out[..8].copy_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&(alleles as u64).to_le_bytes());
+    for &offset in offsets.iter() {
+        out.extend_from_slice(&offset.to_le_bytes());
+    }
+    Ok(())
+}
+
+fn parse_column(
+    field: &ImportField,
+    out: &mut Vec<u8>,
+    value: &[u8],
+    alts: usize,
+    offsets: &mut Vec<u64>,
+) -> io::Result<()> {
+    if let Some(separators) = field.separators {
+        return matrix(out, value, separators, alts + 1, offsets);
+    }
+    for v in value.split(|&b| b == b',') {
+        let word = match (field.kind, v) {
+            (FieldType::Int32, b".") => i32::MIN.to_le_bytes(),
+            (FieldType::Float32, b".") => 0x7f800001u32.to_le_bytes(),
+            (FieldType::Int32, _) => integer(v)?.to_le_bytes(),
+            (FieldType::Float32, _) => float(v)?,
+            _ => return Err(invalid("Unsupported INFO attribute")),
+        };
+        out.extend_from_slice(&word);
+    }
+    let length = out.len() / 4;
+    if field.length.is_some_and(|n| n != length) || (field.alt_count && length != alts) {
+        return Err(invalid("Incorrect INFO field length"));
+    }
+    Ok(())
+}
+
+impl VCF2Binary {
+    pub(crate) fn convert_projected_record(
+        &self,
+        row: i64,
+        contig: &[u8],
+        line: &[u8],
+        layout: &ImportLayout,
+        scratch: &mut ProjectedScratch,
+        cell: &mut ProjectedCell,
+    ) -> io::Result<(i64, i64)> {
+        let mut columns = line.split(|&b| b == b'\t');
+        let mut entry = [&[][..]; 10];
+        for field in &mut entry {
+            *field = columns
+                .next()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| invalid("Missing gVCF column"))?;
+        }
+        let [chrom, pos, id, reference, alts, qual, filter, info, format, sample] = entry;
+        if columns.next().is_some() || chrom != contig || row < 0 {
+            return Err(invalid("Unexpected gVCF callset or contig"));
+        }
+        let position = integer(pos)?;
+        let alternates = alts.split(|&b| b == b',');
+        let count = alternates.clone().count();
+        if alternates.clone().any(|a| a == b".") {
+            return Err(invalid("Missing gVCF ALT"));
+        }
+        let mut end = None;
+        scratch.filters.clear();
+        if filter != b"." {
+            for name in filter.split(|&b| b == b';') {
+                let index = layout
+                    .filters
+                    .get(name)
+                    .copied()
+                    .or_else(|| (name == b"PASS").then_some(-1))
+                    .ok_or_else(|| invalid("Undeclared VCF filter"))?;
+                scratch.filters.extend_from_slice(&index.to_le_bytes());
+            }
+        }
+        scratch.info.resize_with(layout.info.len(), Vec::new);
+        for dst in &mut scratch.info {
+            dst.clear();
+        }
+        if info != b"." {
+            for field in info.split(|&b| b == b';') {
+                let at = field
+                    .iter()
+                    .position(|&b| b == b'=')
+                    .ok_or_else(|| invalid("Unsupported VCF INFO flag"))?;
+                let (name, value) = (&field[..at], &field[at + 1..]);
+                if value == b"." {
+                    continue;
+                }
+                if name == b"END" {
+                    end = Some(integer(value)?);
+                    continue;
+                }
+                let i = *layout
+                    .indices
+                    .get(name)
+                    .ok_or_else(|| invalid("Undeclared INFO field"))?;
+                if !scratch.info[i].is_empty() {
+                    return Err(invalid("Duplicate INFO field"));
+                }
+                parse_column(
+                    &layout.info[i],
+                    &mut scratch.info[i],
+                    value,
+                    count,
+                    &mut scratch.offsets,
+                )?;
+            }
+        }
+        scratch
+            .format
+            .parse_projected::<true>(format, sample, count + 1, layout.allowed_format)?;
+        let loc = self
+            .convert_vcf_to_binary_for_callset(
+                row,
+                position,
+                end,
+                reference,
+                alternates,
+                id,
+                &mut scratch.alt,
+            )?
+            .ok_or_else(|| invalid("Unmapped gVCF row"))?;
+        if loc.end < loc.column {
+            return Err(invalid("END precedes POS"));
+        }
+        cell.data.clear();
+        cell.ends.clear();
+        cell.data.reserve(192);
+        cell.ends
+            .reserve(6 + layout.info.len() + layout.format.len());
+        cell.ends.push(0);
+        for value in [
+            loc.reference,
+            loc.alternate,
+            loc.id,
+            &float(qual)?,
+            &scratch.filters,
+        ] {
+            cell.push(value)?;
+        }
+        for (field, bytes) in layout.info.iter().zip(&scratch.info) {
+            cell.push(if bytes.is_empty() {
+                &field.missing
+            } else {
+                bytes
+            })?;
+        }
+        let values = scratch.format.fields();
+        for &i in &layout.format {
+            cell.push(values[i])?;
+        }
+        Ok((loc.column, loc.end))
+    }
+}

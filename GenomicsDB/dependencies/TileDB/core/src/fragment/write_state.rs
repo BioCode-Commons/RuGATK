@@ -198,6 +198,16 @@ impl<'a> WriteState<'a> {
         {
             return Err(invalid("Invalid sparse tile length"));
         }
+        // A short first tile is the entire fragment. Use the original zlib
+        // levels here: in small partitions the faster encoder can increase
+        // the size of the many short attribute streams. Decide before any
+        // field is written, so cached members never span an encoder change.
+        #[cfg(feature = "fast-deflate")]
+        if cells < self.schema.capacity() && self.book.tile_num() == 0 {
+            for field in self.fixed.iter_mut().chain(self.payloads.iter_mut().flatten()) {
+                field.fast_level = None;
+            }
+        }
         let mut rect = [i64::MAX, i64::MIN, i64::MAX, i64::MIN];
         let mut pair = [0i64; 4];
         let mut last = self.book.bounding_coords.last().map(|p| (p[3], p[2]));

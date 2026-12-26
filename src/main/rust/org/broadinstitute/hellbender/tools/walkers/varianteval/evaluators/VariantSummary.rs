@@ -7,23 +7,27 @@ use crate::{
     base_utils::isTransition,
 };
 use rupicard_jdk::java::{lang::math::round_f64, util::hash_map::HashMap as JavaMap};
-pub(super) const COLUMNS: &[(&str, &str)] = &[
-    ("nSamples", "%d"),
-    ("nProcessedLoci", "%d"),
-    ("nSNPs", "%d"),
-    ("TiTvRatio", "%.2f"),
-    ("SNPNoveltyRate", "%s"),
-    ("nSNPsPerSample", "%d"),
-    ("TiTvRatioPerSample", "%.2f"),
-    ("SNPDPPerSample", "%.1f"),
-    ("nIndels", "%d"),
-    ("IndelNoveltyRate", "%s"),
-    ("nIndelsPerSample", "%d"),
-    ("IndelDPPerSample", "%.1f"),
-    ("nSVs", "%d"),
-    ("SVNoveltyRate", "%s"),
-    ("nSVsPerSample", "%d"),
-];
+pub(super) const ANALYSIS: super::analysis::Analysis = super::analysis::Analysis {
+    name: "",
+    description: "1000 Genomes Phase I summary of variants table",
+    fields: super::analysis::Fields::DataPoints(&[
+        super::data_point::DataPoint::new("nSamples", "%d", "Number of samples"),
+        super::data_point::DataPoint::new("nProcessedLoci", "%d", "Number of processed loci"),
+        super::data_point::DataPoint::new("nSNPs", "%d", "Number of SNPs"),
+        super::data_point::DataPoint::new("TiTvRatio", "%.2f", "Overall TiTv ratio"),
+        super::data_point::DataPoint::new("SNPNoveltyRate", "%s", "SNP Novelty Rate"),
+        super::data_point::DataPoint::new("nSNPsPerSample", "%d", "Mean number of SNPs per individual"),
+        super::data_point::DataPoint::new("TiTvRatioPerSample", "%.2f", "Mean TiTv ratio per individual"),
+        super::data_point::DataPoint::new("SNPDPPerSample", "%.1f", "Mean depth of coverage per sample at SNPs"),
+        super::data_point::DataPoint::new("nIndels", "%d", "Number of Indels"),
+        super::data_point::DataPoint::new("IndelNoveltyRate", "%s", "Indel Novelty Rate"),
+        super::data_point::DataPoint::new("nIndelsPerSample", "%d", "Mean number of Indels per individual"),
+        super::data_point::DataPoint::new("IndelDPPerSample", "%.1f", "Mean depth of coverage per sample at Indels"),
+        super::data_point::DataPoint::new("nSVs", "%d", "Number of SVs"),
+        super::data_point::DataPoint::new("SVNoveltyRate", "%s", "SV Novelty Rate"),
+        super::data_point::DataPoint::new("nSVsPerSample", "%d", "Mean number of SVs per individual"),
+    ]),
+};
 const SNP: usize = 0;
 const INDEL: usize = 1;
 const CNV: usize = 2;

@@ -2,6 +2,7 @@
 //! The scanner supplies the active calls in row order and resolves REF=N.
 //! VariantOperations supplies remapped GT, AD and PL, including GT no-calls.
 pub mod bcf;
+use super::variant_field_handler::{AdditionalInfo, CombinedValue};
 use super::variant_operations::{spanning, Merged};
 use crate::genomicsdb::query_variants::Call;
 use std::io::{self, ErrorKind};
@@ -19,6 +20,7 @@ const PID: usize = 21;
 const PL: usize = 22;
 const PS: usize = 23;
 const SB: usize = 24;
+const CORE_FIELDS: usize = SB + 1;
 const MISSING: i32 = i32::MIN;
 const VECTOR_END: i32 = i32::MIN + 1;
 const MEDIANS: [(usize, &[u8]); 4] = [
@@ -204,7 +206,13 @@ impl Info {
         Ok(())
     }
 
-    fn handle_info_fields(&mut self, out: &mut Vec<u8>, pos: i64, end: i64) -> io::Result<()> {
+    fn handle_info_fields(
+        &mut self,
+        out: &mut Vec<u8>,
+        pos: i64,
+        end: i64,
+        extra: &AdditionalInfo,
+    ) -> io::Result<()> {
         let begin = out.len();
         let key = |out: &mut Vec<u8>, name: &[u8]| {
             if out.len() > begin {
@@ -253,6 +261,25 @@ impl Info {
                 }
                 key(out, name);
                 kputd(out, values[middle])?;
+            }
+        }
+        for (name, value) in extra {
+            key(out, name.as_bytes());
+            out.push(b'=');
+            match value {
+                CombinedValue::Text(data) => out.extend_from_slice(data),
+                CombinedValue::Integers(numbers) => {
+                    for (i, n) in numbers.iter().enumerate() {
+                        if i > 0 {
+                            out.push(b',');
+                        }
+                        if let Some(n) = n {
+                            integer(out, *n);
+                        } else {
+                            out.push(b'.');
+                        }
+                    }
+                }
             }
         }
         if self.have_dp && self.depth > 0 {
@@ -308,7 +335,7 @@ fn handle_format_fields(
     out: &mut Vec<u8>,
     calls: &[Option<Call>],
     merged: &Merged,
-    present: &[bool; 25],
+    present: &[bool; CORE_FIELDS],
 ) -> io::Result<()> {
     let mut fields = [0usize; FORMAT.len()];
     let mut count = 0;
@@ -371,7 +398,7 @@ pub fn write_record(
         && merged.alternates.len() == 1
         && merged.alternates[0] == b"<NON_REF>";
     let mut info = Info::default();
-    let mut present = [false; 25];
+    let mut present = [false; CORE_FIELDS];
     for (call, sample) in calls.iter().zip(&merged.samples) {
         let Some(call) = call else { continue };
         info.add(call, pos, reference_block)?;
@@ -413,7 +440,7 @@ pub fn write_record(
     }
     out.extend_from_slice(b"\t.\t.\t");
     if let Err(error) = info
-        .handle_info_fields(out, pos, end)
+        .handle_info_fields(out, pos, end, &merged.additional_info)
         .and_then(|()| handle_format_fields(out, calls, merged, &present))
     {
         out.truncate(start);

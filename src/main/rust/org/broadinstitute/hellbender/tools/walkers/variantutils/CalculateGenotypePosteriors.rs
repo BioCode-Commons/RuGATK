@@ -1,12 +1,14 @@
-//! CalculateGenotypePosteriors with local diploid population callsets.
+//! CalculateGenotypePosteriors with local diploid population and family priors.
 #![allow(non_snake_case)]
 use crate::{
     apply_bqsr_unique_arguments::integer,
     command_line_program_native::warnEnabled,
     failure::{Failure, HtsResult},
+    family_likelihoods::FamilyLikelihoods,
+    sample_db::SampleDB,
     feature_data_source_native::variant_track::FeatureDataSource,
     posterior_probabilities_utils_native::{
-        calculatePosteriorProbs, PosteriorProbabilitiesOptions,
+        calculatePosteriorProbsOwned, PosteriorProbabilitiesOptions,
     },
     variant_walker::native::user,
     variant_walker_base_native::{
@@ -17,7 +19,6 @@ use crate::{
 use ruhtsjdk::htsjdk::variant::{
     variantcontext::{
         writer::VariantContextWriter, VariantContext as VC, VariantContextBuilder,
-        VariantContextUtils,
     },
     vcf::{
         VCFFormatHeaderLine, VCFHeader, VCFHeaderLineCount as Count, VCFHeaderLineType as Type,
@@ -68,9 +69,19 @@ fn number(args: &ParsedArguments, key: &str, default: f64) -> HtsResult<f64> {
     };
     double::parseDouble(&JStr::from(raw)).map_err(|_|Failure(1,format!("Argument {key} has a bad value: {raw}. Failure constructing 'Double' from the string '{raw}'.")))
 }
-fn onTraversalStart(args: &ParsedArguments, header: &VCFHeader) -> HtsResult<VCFHeader> {
-    if !enabled(args, "skip-family-priors", false) && warnEnabled() {
-        eprintln!("WARN  CalculateGenotypePosteriors - No PED file passed or no *non-skipped* trios found in PED file. Skipping family priors.");
+fn onTraversalStart(
+    args: &ParsedArguments,
+    header: &VCFHeader,
+    family: &mut Option<FamilyLikelihoods>,
+    deNovoPrior: f64,
+) -> HtsResult<VCFHeader> {
+    let db = SampleDB::createSampleDBFromPedigree(args.get("pedigree"))?;
+    if !enabled(args, "skip-family-priors", false) {
+        if !db.getTrios()?.is_empty() {
+            *family = Some(FamilyLikelihoods::new(&db, deNovoPrior, header.getGenotypeSamples())?);
+        } else if warnEnabled() {
+            eprintln!("WARN  CalculateGenotypePosteriors - No PED file passed or no *non-skipped* trios found in PED file. Skipping family priors.");
+        }
     }
     if !header.hasGenotypingData() {
         return Err(user("Bad input: VCF has no genotypes"));
@@ -109,10 +120,20 @@ fn onTraversalStart(args: &ParsedArguments, header: &VCFHeader) -> HtsResult<VCF
             .map_err(internal)?
             .into(),
     );
+    if family.is_some() {
+        for (key, description) in [
+            ("JL", "Phred-scaled joint likelihood of the genotype combination (before applying family priors)"),
+            ("JP", "Phred-scaled joint posterior probability of the genotype combination (after applying family priors)"),
+        ] {
+            lines.push(VCFFormatHeaderLine::new(key, 1, Type::Integer, description)
+                .map_err(internal)?.into());
+        }
+    }
     getDefaultToolVCFHeaderLines(&mut lines, args, "CalculateGenotypePosteriors", DEFAULTS)?;
     VCFHeader::fromMetaDataAndSamples(lines, samples).map_err(internal)
 }
 struct CalculateGenotypePosteriors {
+    family: Option<FamilyLikelihoods>,
     supportVariants: Vec<FeatureDataSource>,
     options: PosteriorProbabilitiesOptions,
     numRefIfMissing: i32,
@@ -131,15 +152,21 @@ impl CalculateGenotypePosteriors {
             resources.extend(matches.filter(|other| other.getStart() == variant.getStart()));
         }
         // GATK updates chromosome counts even when no population prior is used.
-        let mut builder = VariantContextBuilder::fromVariant(&variant);
-        VariantContextUtils::calculateChromosomeCountsForBuilder(&mut builder, false)
-            .map_err(internal)?;
-        let vc_familyPriors = builder.make().map_err(internal)?;
+        let genotypes = if variant.isBiallelic() {
+            self.family.as_ref().map(|family| family.calculatePosteriorGLs(&variant)).transpose()?
+        } else {
+            None
+        };
+        let mut builder = VariantContextBuilder::fromOwnedVariant(variant);
+        if let Some(genotypes) = genotypes {
+            builder.genotypes(genotypes);
+        }
+        let vc_familyPriors = builder.makeOwnedWithChromosomeCounts(false).map_err(internal)?;
         let vc_bothPriors = if self.skipPopulationPriors {
             vc_familyPriors
         } else {
-            calculatePosteriorProbs(
-                &vc_familyPriors,
+            calculatePosteriorProbsOwned(
+                vc_familyPriors,
                 &resources,
                 if resources.is_empty() {
                     self.numRefIfMissing
@@ -153,12 +180,6 @@ impl CalculateGenotypePosteriors {
     }
 }
 fn execute(args: &ParsedArguments) -> HtsResult<()> {
-    if args.has("pedigree") {
-        return Err(Failure(
-            69,
-            "Pedigree priors are unavailable in this build.".into(),
-        ));
-    }
     let options = PosteriorProbabilitiesOptions {
         snpPriorDirichlet: number(args, "global-prior-snp", 0.001)?,
         indelPriorDirichlet: number(args, "global-prior-indel", 0.001)?,
@@ -171,7 +192,7 @@ fn execute(args: &ParsedArguments) -> HtsResult<()> {
         ),
         useFlatPriorsForIndels: enabled(args, "use-flat-priors-for-indels", false),
     };
-    number(args, "de-novo-prior", 1e-6)?;
+    let deNovoPrior = number(args, "de-novo-prior", 1e-6)?;
     let numRefIfMissing = args
         .get(NUM_REF)
         .map(|s| integer(NUM_REF, s))
@@ -180,12 +201,13 @@ fn execute(args: &ParsedArguments) -> HtsResult<()> {
     let mut state = CalculateGenotypePosteriors {
         options,
         numRefIfMissing,
+        family: None,
         supportVariants: Vec::new(),
         skipPopulationPriors: enabled(args, "skip-population-priors", false),
     };
     let mut walker = VariantWalkerBase::new(args, &mut state.supportVariants)?;
     let mut writer = walker.createVCFWriter(args)?;
-    let status = onTraversalStart(args, walker.getHeaderForVariants())
+    let status = onTraversalStart(args, walker.getHeaderForVariants(), &mut state.family, deNovoPrior)
         .and_then(|header| writer.writeHeader(&header).map_err(writerError))
         .and_then(|_| walker.traverse(|vc| state.apply(vc, &mut *writer)));
     let closed = writer.close().map_err(internal);

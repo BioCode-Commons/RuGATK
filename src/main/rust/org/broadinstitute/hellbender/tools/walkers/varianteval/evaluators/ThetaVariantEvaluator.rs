@@ -1,13 +1,17 @@
 //! Keep Java's float compound assignments in the harmonic and pairwise sums.
 use super::*;
 use crate::annotation_utils_native::formatDecimals;
-pub(super) const COLUMNS: &[(&str, &str)] = &[
-    ("avgHet", "%.8f"),
-    ("avgAvgDiffs", "%.8f"),
-    ("totalHet", "%.8f"),
-    ("totalAvgDiffs", "%.8f"),
-    ("thetaRegionNumSites", "%.8f"),
-];
+pub(super) const ANALYSIS: super::analysis::Analysis = super::analysis::Analysis {
+    name: "",
+    description: "Computes different estimates of theta based on variant sites and genotypes",
+    fields: super::analysis::Fields::DataPoints(&[
+        super::data_point::DataPoint::new("avgHet", "%.8f", "Average heterozygosity at variant sites; note that missing genotypes are ignored when computing this value"),
+        super::data_point::DataPoint::new("avgAvgDiffs", "%.8f", "Average pairwise differences at aligned sequences; averaged over both number of sequeneces and number of variant sites; note that missing genotypes are ignored when computing this value"),
+        super::data_point::DataPoint::new("totalHet", "%.8f", "Sum of heterozygosity over all variant sites; divide this by total target to get estimate of per base theta"),
+        super::data_point::DataPoint::new("totalAvgDiffs", "%.8f", "Sum of pairwise diffs over all variant sites; divide this by total target to get estimate of per base theta"),
+        super::data_point::DataPoint::new("thetaRegionNumSites", "%.8f", "Theta for entire region estimated based on number of segregating sites; divide ths by total target to get estimate of per base theta"),
+    ]),
+};
 #[derive(Default)]
 pub(super) struct ThetaVariantEvaluator {
     totalHet: f64,

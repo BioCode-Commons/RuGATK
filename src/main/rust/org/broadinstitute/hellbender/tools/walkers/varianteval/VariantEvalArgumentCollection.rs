@@ -1,3 +1,4 @@
+use crate::sample_db::{PedigreeValidationType, SampleDB, Trio};
 use super::evaluator::Module;
 use super::*;
 pub(super) const FIELDS: &[Spec<'static>] = &[
@@ -5,7 +6,12 @@ pub(super) const FIELDS: &[Spec<'static>] = &[
     Spec::new("eval", "eval", false, true).required().taggable(),
     Spec::new("comparison", "comp", false, true).taggable(),
     Spec::new("dbsnp", "D", false, false).taggable(),
+    Spec::new("selectExps", "select", false, true),
+    Spec::new("selectNames", "select-name", false, true),
     Spec::new("knownNames", "known-name", false, true),
+    Spec::new("pedigree", "ped", false, false),
+    Spec::new("pedigreeValidationType", "pedValidationType", false, false),
+    Spec::new("mendelian-violation-qual-threshold", "mvq", false, false),
     Spec::new("eval-module", "EV", false, true),
     Spec::new("do-not-use-all-standard-modules", "no-ev", true, false),
     Spec::new("stratification-module", "ST", false, true),
@@ -73,6 +79,10 @@ pub(super) struct VariantEvalArgumentCollection<'a> {
     pub nchrom: usize,
     pub filterNames: Vec<String>,
     pub samples: Vec<String>,
+    pub trios: Vec<Trio>,
+    pub families: family::Families,
+    pub mendelianViolationQualThreshold: f64,
+    pub jexlExpressions: jexl_expression::JexlExpression,
     pub strata: Vec<strat::Stratifier>,
     pub modules: Vec<Module>,
     pub merge: bool,
@@ -89,6 +99,17 @@ impl<'a> VariantEvalArgumentCollection<'a> {
         samples: Vec<String>,
         readers: &[VCFFileReader],
     ) -> HtsResult<Self> {
+        let strictness = PedigreeValidationType::parse(args.get("pedigreeValidationType"))?;
+        let key = "mendelian-violation-qual-threshold";
+        let mendelianViolationQualThreshold = if let Some(raw) = args.get(key) {
+            use rupicard_jdk::java::lang::{double::parseDouble, j_str::JStr};
+            parseDouble(&JStr::from(raw)).map_err(|_| Failure(1,format!(
+                "Argument {key} has a bad value: {raw}. Failure constructing 'Double' from the string '{raw}'."
+            )))?
+        } else { 50. };
+        let db = if args.has("pedigree") {
+            SampleDB::createSampleDBFromPedigreeAndDataSources(args.get("pedigree"), &samples, strictness)?
+        } else { SampleDB::default() };
         let nEval = tracks.iter().filter(|t| t.eval).count();
         let enabled = |key| args.get(key) == Some("true");
         let read_int = |key, default| -> HtsResult<i32> {
@@ -99,7 +120,24 @@ impl<'a> VariantEvalArgumentCollection<'a> {
         };
         let ploidy = read_int("sample-ploidy", 2)?;
         let n = read_int("num-samples", 0)?;
+        let jexlExpressions = jexl_expression::JexlExpression::new(
+            args.values("selectNames"), args.values("selectExps"),
+        )?;
         let strata = strat::initializeStratificationObjects(args)?;
+        let byFamily = strata.contains(&strat::Stratifier::Family);
+        let modules = evaluator::initializeEvaluationObjects(args)?;
+        let trios = if byFamily || modules.contains(&Module::MendelianViolationEvaluator) {
+            db.getTrios()?
+        } else { Vec::new() };
+        let families = if byFamily {
+            if strata.contains(&strat::Stratifier::Sample) {
+                return Err(Failure(1, "Argument ST has a bad value: Variants cannot be stratified by sample and family at the same time".into()));
+            }
+            if trios.is_empty() {
+                return Err(Failure(1, "Argument ST has a bad value: Cannot stratify by family without *.ped file".into()));
+            }
+            family::getFamilyNamesForEvaluation(&db)
+        } else { Vec::new() };
         let filterNames = if strata.contains(&strat::Stratifier::FilterType) {
             filter_type::states(&readers[..nEval])
         } else {
@@ -124,9 +162,13 @@ impl<'a> VariantEvalArgumentCollection<'a> {
             nEval,
             nchrom,
             filterNames,
+            jexlExpressions,
             samples,
+            trios,
+            families,
+            mendelianViolationQualThreshold,
             strata,
-            modules: evaluator::initializeEvaluationObjects(args)?,
+            modules,
             merge: enabled("merge-evals"),
             strict: enabled("require-strict-allele-match"),
             keepAC0: enabled("keep-ac0"),

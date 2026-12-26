@@ -27,14 +27,15 @@ Build with `cargo build --release --locked --workspace`. Neither
 GenomicsDB C++ nor TileDB C++ is required by this workspace.
 
 The RuGATK `rust-import` feature uses this crate for new local
-Linux workspaces with one nonempty interval, one batch and the supported
-25-attribute layout. The caller writes the merged header, vid map and
-callset map. Incremental import and multiple fragments remain unsupported.
+Linux workspaces. It supports interval partitions, sample batching and
+selected germline field layouts. The caller writes the merged header, VID
+map and callset map. Each nonempty batch contributes a fragment to its
+partition. Updating an existing workspace remains unsupported.
 
 The RuGATK `jvm-free` feature includes both local import and
 joint genotyping. The `rust-query` feature enables the same backend.
 See the [parent build instructions](../README.md#local-commands-without-a-jvm).
-The query path expects a contig partition, a complete GATK header,
+The query path expects contig partitions, a complete GATK header,
 the germline VID mapping, contiguous sample rows and a plain indexed
 FASTA. It does not implement arbitrary VID mappings, compressed FASTA,
 incremental workspaces or cloud storage. Multiple distinct IDs at a
@@ -45,7 +46,8 @@ locus and ambiguous signed-zero medians can return unsupported errors.
 By default, the writer uses the original zlib compression settings. Rewrites
 retain the settings recorded in the source schema. For new imports, the
 optional `fast-deflate` feature uses the same libdeflater release as RuHTSJDK
-for selected columns. The `fast-inflate` option reuses a decoder for each
+for selected columns. Fragments smaller than one full tile keep the
+original zlib levels on every stream. The `fast-inflate` option reuses a decoder for each
 column and checks both consumed and produced lengths for each tile.
 Build the import-only CLI with
 `--no-default-features --features rust-import,rugatk-genomicsdb/fast-deflate`.

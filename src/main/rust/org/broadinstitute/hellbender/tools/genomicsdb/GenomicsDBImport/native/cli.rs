@@ -6,9 +6,10 @@ use crate::{
     gatk_tool_native,
     genomicsdb_import_native::metadata::{initialize_mappings, ImportFiles, Source},
     joint_arguments::{Action, JointArguments},
-    simple_interval::SimpleInterval,
 };
-use std::{collections::HashMap, fmt::Display, io, path::Path};
+use std::{fmt::Display, io, path::Path};
+#[cfg(not(feature = "jvm-free"))]
+use {crate::simple_interval::SimpleInterval, std::collections::HashMap};
 
 #[path = "command_line.rs"]
 pub(crate) mod command_line;
@@ -24,14 +25,57 @@ fn input_error(reason: impl Display) -> Failure {
     Failure(2, reason.to_string())
 }
 
-/// GenomicsDBImport.initializeIntervals and transformTraversalIntervals.
-/// The default GATK interval set rule is UNION and its merging rule ALL.
-/// --merge-input-intervals additionally spans gaps within a single contig.
-pub(crate) fn initialize_intervals(
-    specs: &[String],
+/// GenomicsDBLibLoader extracts its library under java.io.tmpdir. The
+/// value set by CommandLineProgram can still contain percent escapes after
+/// the original path has passed read/write checks. Preserve the failure
+/// before publishing a workspace marker or opening an output VCF.
+#[cfg(feature = "jvm-free")]
+pub(crate) fn check_genomicsdb_tmp(path: Option<&Path>) -> HtsResult<()> {
+    let Some(path) = path else { return Ok(()) };
+    let reason = match path.metadata() {
+        Ok(meta) if meta.is_dir() => return Ok(()),
+        Ok(_) => "Not a directory",
+        Err(err) => match err.kind() {
+            io::ErrorKind::NotFound => "No such file or directory",
+            io::ErrorKind::NotADirectory => "Not a directory",
+            io::ErrorKind::PermissionDenied => "Permission denied",
+            _ => return Err(Failure(1, format!("java.io.IOException: {err}"))),
+        },
+    };
+    Err(Failure(1, format!("java.io.IOException: {reason}")))
+}
+
+#[cfg(feature = "jvm-free")]
+fn initialize_intervals(
+    args: &JointArguments,
     dictionary: &[(String, i32)],
     span: bool,
 ) -> HtsResult<Vec<(String, i32, i32)>> {
+    use ruhtsjdk::htsjdk::samtools::{SAMSequenceDictionary, SAMSequenceRecord};
+    if args.values("intervals").is_empty() && args.values("exclude-intervals").is_empty() {
+        return Err(input_error("No intervals specified"));
+    }
+    let mut dict = SAMSequenceDictionary::new();
+    for (name, length) in dictionary {
+        dict.addSequence(SAMSequenceRecord::new(name, *length).map_err(input_error)?)
+            .map_err(input_error)?;
+    }
+    let intervals = args.traversal_intervals(&dict, span)?;
+    Ok(intervals.into_iter().map(|interval| {
+        (interval.getContig().to_owned(), interval.getStart(), interval.getEnd())
+    }).collect())
+}
+
+/// The standalone importer omits the GATK interval file readers.
+/// The default GATK interval set rule is UNION and its merging rule ALL.
+/// --merge-input-intervals additionally spans gaps within a single contig.
+#[cfg(not(feature = "jvm-free"))]
+fn initialize_intervals(
+    args: &JointArguments,
+    dictionary: &[(String, i32)],
+    span: bool,
+) -> HtsResult<Vec<(String, i32, i32)>> {
+    let specs = args.values("intervals");
     if specs.is_empty() {
         return Err(input_error("No intervals specified"));
     }
@@ -99,6 +143,16 @@ pub fn run(args: &JointArguments) -> HtsResult<()> {
         "genomicsdb-shared-posixfs-optimizations",
         "variant",
         "intervals",
+        #[cfg(feature = "jvm-free")]
+        "exclude-intervals",
+        #[cfg(feature = "jvm-free")]
+        "interval-set-rule",
+        #[cfg(feature = "jvm-free")]
+        "interval-padding",
+        #[cfg(feature = "jvm-free")]
+        "interval-exclusion-padding",
+        #[cfg(feature = "jvm-free")]
+        "interval-merging-rule",
         "reader-threads",
         "max-num-intervals-to-import-in-parallel",
         "merge-input-intervals",
@@ -112,6 +166,8 @@ pub fn run(args: &JointArguments) -> HtsResult<()> {
     ])
     .map_err(|e| Failure(e.exit_code(), e.to_string()))?;
 
+    #[cfg(feature = "jvm-free")]
+    let temp = crate::command_line_program_native::checkedTempPath(args.get("tmp-dir"))?;
     if options.overwrite_existing_workspace {
         return Err(unsupported(
             "--overwrite-existing-genomicsdb-workspace true",
@@ -130,6 +186,7 @@ pub fn run(args: &JointArguments) -> HtsResult<()> {
         Some(workspace),
         args.get("sample-name-map"),
         args.get("header"),
+        #[cfg(not(feature = "jvm-free"))]
         args.get("tmp-dir"),
     ]
     .into_iter()
@@ -138,7 +195,10 @@ pub fn run(args: &JointArguments) -> HtsResult<()> {
     {
         return Err(unsupported("URI paths"));
     }
-    if let Some(path) = args.get("tmp-dir") {
+    #[cfg(not(feature = "jvm-free"))]
+    let temp = args.get("tmp-dir").map(std::path::PathBuf::from);
+    #[cfg(not(feature = "jvm-free"))]
+    if let Some(path) = &temp {
         std::fs::create_dir_all(path).map_err(input_error)?;
     }
     let inputs = match args.get("sample-name-map") {
@@ -155,16 +215,23 @@ pub fn run(args: &JointArguments) -> HtsResult<()> {
     )
     .map_err(input_error)?;
     let dictionary = mappings.dictionary.as_slice();
-    let intervals = initialize_intervals(
-        args.values("intervals"),
-        dictionary,
-        options.merge_input_intervals,
-    )?;
+    let intervals = initialize_intervals(args, dictionary, options.merge_input_intervals)?;
     let opened = gatk_tool_native::open_input_headers(args)?;
     // An override supplies both the merged header and the sole registered
     // feature dictionary. Ordinary -V arguments are handled by the importer.
     let features: Vec<_> = args.get("header").map(|_| dictionary).into_iter().collect();
     opened.validate_sequence_dictionaries(Some(dictionary), &features)?;
+    #[cfg(feature = "jvm-free")]
+    check_genomicsdb_tmp(temp.as_deref())?;
+    if intervals.is_empty() {
+        // onTraversalStart creates the TileDB marker before GenomicsDBImporter
+        // reads column partition 0. An empty feature file or only unmapped
+        // loci leaves no partitions. No VID, header or callset is written.
+        let path = std::path::absolute(workspace).map_err(input_error)?;
+        crate::genomicsdb_import_native::metadata::create_workspace(&path)
+            .map_err(input_error)?;
+        return Err(Failure(3, "java.lang.IndexOutOfBoundsException: Index: 0".into()));
+    }
     let config = ImportFiles {
         workspace: Path::new(workspace),
         intervals: &intervals,
@@ -177,9 +244,8 @@ pub fn run(args: &JointArguments) -> HtsResult<()> {
     };
     // The original importer uses reader-threads only when FeatureReaders
     // are built. Here each GenomicsDB partition opens its own input files.
-    let tmpdir = std::env::temp_dir();
-    let reader_tmpdir = (!options.bypass_feature_reader)
-        .then(|| args.get("tmp-dir").map_or(tmpdir.as_path(), Path::new));
+    let tmpdir = temp.unwrap_or_else(std::env::temp_dir);
+    let reader_tmpdir = (!options.bypass_feature_reader).then_some(tmpdir.as_path());
     mappings
         .import_with_mode(
             &config,

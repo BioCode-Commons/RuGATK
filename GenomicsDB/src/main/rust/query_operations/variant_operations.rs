@@ -1,6 +1,8 @@
 //! GenomicsDB 1.5.5 VariantOperations and the germline subset of
 //! BroadCombinedGVCFOperator::handle_deletions. Calls are in TileDB row order.
+use super::variant_field_handler::{AdditionalInfo, CombinedInfo};
 use crate::genomicsdb::query_variants::Call;
+use crate::genomicsdb::vid_mapper::InfoField;
 use std::io::{self, ErrorKind};
 
 const REF: usize = 1;
@@ -21,6 +23,7 @@ pub struct Sample {
 }
 
 pub struct Merged {
+    pub(crate) additional_info: AdditionalInfo,
     pub reference: Vec<u8>,
     pub alternates: Vec<Vec<u8>>,
     pub samples: Vec<Sample>,
@@ -207,7 +210,7 @@ fn handle_deletions(call: &Call) -> io::Result<usize> {
 // known after visiting every sample. Dropped deletion alleles have no
 // reverse mapping, even when their GT is represented by NON_REF.
 const LAST: usize = usize::MAX;
-const UNMAPPED: usize = usize::MAX - 1;
+pub(super) const UNMAPPED: usize = usize::MAX - 1;
 
 fn intern(merged: &mut Vec<Vec<u8>>, alt: &[u8], suffix: &[u8]) -> usize {
     if let Some(i) = merged.iter().position(|s| {
@@ -359,6 +362,17 @@ pub fn merge(
     max_alt: usize,
     max_genotypes: usize,
 ) -> io::Result<Merged> {
+    merge_with_fields(calls, pos, base, max_alt, max_genotypes, &[])
+}
+
+pub(crate) fn merge_with_fields(
+    calls: &[Option<Call>],
+    pos: i64,
+    base: impl FnOnce() -> io::Result<u8>,
+    max_alt: usize,
+    max_genotypes: usize,
+    extra: &[InfoField],
+) -> io::Result<Merged> {
     let mut reference = merge_reference_allele(calls, pos)?;
     let mut alternates = Vec::new();
     let mut has_non_ref = false;
@@ -386,6 +400,7 @@ pub fn merge(
     }
     let mut samples = Vec::with_capacity(calls.len());
     let mut reverse = vec![UNMAPPED; last + 1];
+    let mut combined = CombinedInfo::new(extra);
     let mut start = 0;
     for (call, end) in calls.iter().zip(ends) {
         let map = &forward[start..end];
@@ -403,6 +418,29 @@ pub fn merge(
             sample.gt.extend(call.ints(GT));
             remap_gt_field(&mut sample.gt, map, last, fallback.is_some())?;
         }
+        // The same LUT remaps AD, PL and multi-dimensional Number=R
+        // annotations. Fill a fallback only when an input lacks a given ALT.
+        let have_info = !extra.is_empty() && !spanning(call, pos);
+        if have_info || (!reference_block && (!ad.is_empty() || !pl.is_empty())) {
+            reverse.fill(UNMAPPED);
+            for (source, &target) in map.iter().enumerate() {
+                match target {
+                    UNMAPPED => {}
+                    LAST => reverse[last] = source,
+                    n => reverse[n] = source,
+                }
+            }
+            if have_info {
+                combined.add(call, &reverse, fallback)?;
+            }
+            if let Some(source) = fallback {
+                for index in &mut reverse {
+                    if *index == UNMAPPED {
+                        *index = source;
+                    }
+                }
+            }
+        }
         if reference_block {
             // GA4GHOperator skips Number=R/G remapping for pure reference blocks.
             if !ad.is_empty() {
@@ -412,14 +450,6 @@ pub fn merge(
                 sample.pl.extend(call.ints(PL));
             }
         } else if !ad.is_empty() || !pl.is_empty() {
-            reverse.fill(fallback.unwrap_or(UNMAPPED));
-            for (source, &target) in map.iter().enumerate() {
-                match target {
-                    UNMAPPED => {}
-                    LAST => reverse[last] = source,
-                    n => reverse[n] = source,
-                }
-            }
             if !ad.is_empty() {
                 sample
                     .ad
@@ -444,6 +474,7 @@ pub fn merge(
         samples.push(sample);
     }
     Ok(Merged {
+        additional_info: combined.finish(),
         reference,
         alternates,
         samples,

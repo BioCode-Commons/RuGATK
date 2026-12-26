@@ -3,6 +3,7 @@ use super::{evaluator::Module, *};
 #[derive(Default)]
 pub(super) struct EvaluationContext {
     count: count::CountVariants,
+    mendelian: mendelian::MendelianViolationEvaluator,
     titv: titv::TiTvVariantEvaluator,
     overlap: comp_overlap::CompOverlap,
     pub histogram: histogram::IndelLengthHistogram,
@@ -25,6 +26,11 @@ impl EvaluationContext {
     ) -> HtsResult<()> {
         for module in &options.modules {
             match module {
+                Module::MendelianViolationEvaluator => {
+                    if let Some(vc) = eval {
+                        self.mendelian.update1(vc, &options.trios, options.mendelianViolationQualThreshold)?;
+                    }
+                }
                 Module::CountVariants => {
                     if let Some(vc) = eval {
                         self.count.update1(vc, singleton, options.keepAC0)?;
@@ -79,6 +85,7 @@ impl EvaluationContext {
         samples: &[String],
     ) -> HtsResult<Vec<String>> {
         Ok(match module {
+            Module::MendelianViolationEvaluator => self.mendelian.finalizeEvaluation(),
             Module::CountVariants => self.count.finalizeEvaluation(processed),
             Module::TiTvVariantEvaluator => self.titv.finalizeEvaluation(),
             Module::CompOverlap => self.overlap.finalizeEvaluation(),

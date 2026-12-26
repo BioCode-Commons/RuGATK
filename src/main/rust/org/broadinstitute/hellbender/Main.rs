@@ -65,7 +65,7 @@ pub fn mainEntry() -> ExitCode {
             "CountFalsePositives", "FastaReferenceMaker", "GetSampleName",
             "IndexFeatureFile", "FlagStat", "PrintReadsHeader", "EvaluateInfoFieldConcordance",
             "ReferenceBlockConcordance", "AnnotateIntervals", "PreprocessIntervals",
-            "AnnotateVcfWithBamDepth", "FilterIntervals", "CalculateMixingFractions",
+            "VariantRecalibrator", "ApplyVQSR", "ExtractVariantAnnotations", "ValidateBasicSomaticShortMutations", "AnnotateVcfWithBamDepth", "FilterIntervals", "CalculateMixingFractions",
             "PrintBGZFBlockInformation", "CollectReadCounts", "CRAMIssue8768Detector", "CompareBaseQualities",
             "SplitCRAM",
             "DumpTabixIndex",
@@ -116,7 +116,13 @@ pub fn mainEntry() -> ExitCode {
             #[cfg(feature = "gkl-bgzf")]
             "CalculateGenotypePosteriors",
             #[cfg(feature = "gkl-bgzf")]
+            "SelectVariants",
+            #[cfg(feature = "gkl-bgzf")]
+            "VariantAnnotator",
+            #[cfg(feature = "gkl-bgzf")]
             "CombineGVCFs",
+            #[cfg(feature = "gkl-bgzf")]
+            "GnarlyGenotyper",
             "BaseRecalibrator",
             "GatherBQSRReports",
             "SplitReads",
@@ -160,6 +166,10 @@ pub fn mainEntry() -> ExitCode {
             "PrintReadsHeader" => return crate::print_reads_header_native::run_os(args),
             "AnnotateIntervals" => return crate::annotate_intervals::run_os(args),
             "PreprocessIntervals" => return crate::preprocess_intervals::run_os(args),
+            "ApplyVQSR" => return crate::apply_vqsr::run_os(args),
+            "VariantRecalibrator" => return crate::variant_recalibrator::run_os(args),
+            "ExtractVariantAnnotations" => return crate::extract_variant_annotations::run_os(args),
+            "ValidateBasicSomaticShortMutations" => return crate::validate_basic_somatic_short_mutations::run_os(args),
             "AnnotateVcfWithBamDepth" => return crate::annotate_vcf_with_bam_depth::run_cli_os(args),
             "FilterIntervals" => return crate::filter_intervals::run_os(args),
             "CalculateMixingFractions" => return crate::calculate_mixing_fractions::run_cli_os(args),
@@ -193,7 +203,13 @@ pub fn mainEntry() -> ExitCode {
             #[cfg(feature = "gkl-bgzf")]
             "CalculateGenotypePosteriors" => return crate::calculate_genotype_posteriors::run_os(args),
             #[cfg(feature = "gkl-bgzf")]
+            "SelectVariants" => return crate::select_variants_native::run_os(args),
+            #[cfg(feature = "gkl-bgzf")]
+            "VariantAnnotator" => return crate::variant_annotator::run_os(args),
+            #[cfg(feature = "gkl-bgzf")]
             "CombineGVCFs" => return crate::combine_gvcfs::run_os(args),
+            #[cfg(feature = "gkl-bgzf")]
+            "GnarlyGenotyper" => return crate::gnarly_genotyper::run_os(args),
             "BaseRecalibrator" => return crate::base_recalibrator::native::run_os(args),
             "GatherBQSRReports" => return crate::gather_bqsr_reports::run_os(args),
             "SplitReads" => return crate::split_reads_native::run_os(args),
@@ -320,7 +336,7 @@ pub fn mainEntry() -> ExitCode {
         let parsed = match crate::joint_arguments::parse_os(tool, args) {
             Ok(parsed) => parsed,
             Err(error) => {
-                if tool == "GenotypeGVCFs" && matches!(error, crate::joint_arguments::ArgumentError::User(_)) {
+                if matches!(error, crate::joint_arguments::ArgumentError::User(_)) {
                     user_error(&error.to_string());
                 } else {
                     eprintln!("{error}");
@@ -340,7 +356,9 @@ pub fn mainEntry() -> ExitCode {
         return match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                if tool=="GenotypeGVCFs" && matches!(error.0, 1 | 2) {
+                // A GenomicsDB bootstrap I/O failure has exit code 1 like
+                // a command-line error, but has no UserException banner.
+                if matches!(error.0, 1 | 2) && !error.1.starts_with("java.io.IOException: ") {
                     user_error(&error.1);
                 }else{
                     eprintln!("{error}");

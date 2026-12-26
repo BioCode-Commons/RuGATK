@@ -19,7 +19,7 @@ use rupicard_core::picard::fingerprint::haplotype_probabilities_using_log_likeli
 use rupicard_jdk::java::lang::{double::parseDouble, j_str::JStr, math::exp_f64};
 use std::collections::HashMap;
 
-const MATH: Log10Math = Log10Math {
+pub(crate) const MATH: Log10Math = Log10Math {
     exp: exp_f64,
     log10,
     pow10: probability_pow10,
@@ -40,6 +40,45 @@ pub(crate) fn calculatePosteriorProbs(
     numRefSamplesFromMissingResources: i32,
     opts: &PosteriorProbabilitiesOptions,
 ) -> HtsResult<VC> {
+    let (newContext, pg) = calculatePosteriorGenotypes(
+        vc1, resources, numRefSamplesFromMissingResources, opts,
+    )?;
+    let mut builder = VariantContextBuilder::fromVariant(vc1);
+    builder.genotypes(newContext);
+    if let Some(value) = pg {
+        builder.attribute("PG", value);
+        VariantContextUtils::calculateChromosomeCountsForBuilder(&mut builder, true)
+            .map_err(internal)?;
+    }
+    builder.make().map_err(internal)
+}
+
+/// Consume the family-updated site when no caller needs its original INFO map.
+pub(crate) fn calculatePosteriorProbsOwned(
+    vc1: VC,
+    resources: &[&VC],
+    numRefSamplesFromMissingResources: i32,
+    opts: &PosteriorProbabilitiesOptions,
+) -> HtsResult<VC> {
+    let (genotypes, pg) = calculatePosteriorGenotypes(
+        &vc1, resources, numRefSamplesFromMissingResources, opts,
+    )?;
+    let mut builder = VariantContextBuilder::fromOwnedVariant(vc1);
+    builder.genotypes(genotypes);
+    if let Some(value) = pg {
+        builder.attribute("PG", value);
+        builder.makeOwnedWithChromosomeCounts(true).map_err(internal)
+    } else {
+        builder.makeOwned().map_err(internal)
+    }
+}
+
+fn calculatePosteriorGenotypes(
+    vc1: &VC,
+    resources: &[&VC],
+    numRefSamplesFromMissingResources: i32,
+    opts: &PosteriorProbabilitiesOptions,
+) -> HtsResult<(GenotypesContext, Option<Value>)> {
     let useDiscoveredACForMissing = !opts.ignoreInputSamplesForMissingResources
         && (vc1.getNSamples() >= MIN_SAMPLES_TO_USE_INPUTS
             || numRefSamplesFromMissingResources != 0);
@@ -131,7 +170,7 @@ pub(crate) fn calculatePosteriorProbs(
             builder
                 .attribute("PP", asPLs(posteriors)?)
                 .map_err(internal)?;
-            if !builder.makeWithShallowCopy().hasPL() {
+            if !builder.make().hasPL() {
                 let alleles = crate::genotypes_cache::get(original.getPloidy(), best as i32)
                     .map_err(internal)?
                     .as_allele_list(vc1.getAlleles())
@@ -144,16 +183,15 @@ pub(crate) fn calculatePosteriorProbs(
         }
         newContext.add(builder.make()).map_err(internal)?;
     }
-    let mut builder = VariantContextBuilder::fromVariant(vc1);
-    builder.genotypes(newContext);
-    if !(vc1.getAlternateAlleles().len() == 1 && nonRefInd >= 0) {
-        builder.attribute("PG", asPLs(priors)?);
-        VariantContextUtils::calculateChromosomeCountsForBuilder(&mut builder, true)
-            .map_err(internal)?;
-    }
-    builder.make().map_err(internal)
+    let pg = if vc1.getAlternateAlleles().len() == 1 && nonRefInd >= 0 {
+        None
+    } else {
+        Some(asPLs(priors)?)
+    };
+    Ok((newContext, pg))
 }
-fn asPLs(likelihoods: Vec<f64>) -> HtsResult<Value> {
+
+pub(crate) fn asPLs(likelihoods: Vec<f64>) -> HtsResult<Value> {
     let pls = GenotypeLikelihoods::fromLog10Likelihoods(likelihoods)
         .getAsPLs()
         .map_err(internal)?

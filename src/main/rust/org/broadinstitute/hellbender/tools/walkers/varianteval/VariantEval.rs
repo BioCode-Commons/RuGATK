@@ -23,6 +23,14 @@ use std::{ffi::OsString, path::Path, process::ExitCode};
 mod allele_count;
 #[path = "stratifications/AlleleFrequency.rs"]
 mod allele_frequency;
+#[path = "util/Analysis.rs"]
+mod analysis;
+#[path = "util/AnalysisModuleScanner.rs"]
+mod analysis_module_scanner;
+#[path = "util/DataPoint.rs"]
+mod data_point;
+#[path = "util/Molten.rs"]
+mod molten;
 #[path = "VariantEvalArgumentCollection.rs"]
 mod arguments;
 #[path = "stratifications/CompFeatureInput.rs"]
@@ -37,16 +45,22 @@ mod contig;
 mod count;
 #[path = "stratifications/CpG.rs"]
 mod cpg;
+#[path = "stratifications/Degeneracy.rs"]
+mod degeneracy;
 #[path = "VariantEvalEngine.rs"]
 mod engine;
 #[path = "stratifications/EvalFeatureInput.rs"]
 mod eval_feature_input;
 #[path = "evaluators/VariantEvaluator.rs"]
 mod evaluator;
+#[path = "stratifications/Family.rs"]
+mod family;
 #[path = "stratifications/Filter.rs"]
 mod filter;
 #[path = "stratifications/FilterType.rs"]
 mod filter_type;
+#[path = "stratifications/FunctionalClass.rs"]
+mod functional_class;
 #[path = "evaluators/GenotypeFilterSummary.rs"]
 mod genotype_filter;
 #[path = "evaluators/IndelLengthHistogram.rs"]
@@ -57,8 +71,16 @@ mod indel;
 mod indel_size;
 #[path = "stratifications/IntervalStratification.rs"]
 mod interval_stratification;
+#[path = "stratifications/JexlExpression.rs"]
+mod jexl_expression;
+#[path = "util/SnpEffUtil.rs"]
+mod snp_eff_util;
+#[path = "util/SortableJexlVCMatchExp.rs"]
+mod sortable_jexl;
 #[path = "stratifications/manager/StratificationManager.rs"]
 mod manager;
+#[path = "evaluators/MendelianViolationEvaluator.rs"]
+mod mendelian;
 #[path = "evaluators/MetricsCollection.rs"]
 mod metrics;
 #[path = "evaluators/PrintMissingComp.rs"]
@@ -71,6 +93,8 @@ mod novelty;
 mod one_bp;
 #[path = "stratifications/Sample.rs"]
 mod sample;
+#[path = "stratifications/SnpEffPositionModifier.rs"]
+mod snp_eff_position_modifier;
 #[path = "stratifications/VariantStratifier.rs"]
 mod strat;
 #[path = "evaluators/VariantSummary.rs"]
@@ -158,6 +182,8 @@ fn run(args: &ParsedArguments, _tmp: Option<&Path>) -> HtsResult<()> {
     samples.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
     samples.dedup();
     let ranges = resolveIntervals(&specs, args, dict)?;
+    ruhtsjdk::htsjdk::samtools::util::IOUtil::assertFileIsWritable(args.get("output").ok_or("Missing output")?)
+        .map_err(|e| crate::queryname_sam::exception(e.className(),e))?;
     let options = VariantEvalArgumentCollection::new(args, inputs, samples, &readers)?;
     let needCpG = options.strata.contains(&strat::Stratifier::CpG);
     let needTandem = options.strata.contains(&strat::Stratifier::TandemRepeat);

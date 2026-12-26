@@ -1,16 +1,20 @@
 use super::{evaluator::rate, *};
 use crate::{annotation_utils_native::formatTwoDecimals as dec, base_utils::isTransition};
-pub(super) const COLUMNS: &[(&str, &str)] = &[
-    ("nTi", "%d"),
-    ("nTv", "%d"),
-    ("tiTvRatio", "%.2f"),
-    ("nTiInComp", "%d"),
-    ("nTvInComp", "%d"),
-    ("TiTvRatioStandard", "%.2f"),
-    ("nTiDerived", "%d"),
-    ("nTvDerived", "%d"),
-    ("tiTvDerivedRatio", "%.2f"),
-];
+pub(super) const ANALYSIS: super::analysis::Analysis = super::analysis::Analysis {
+    name: "",
+    description: "Ti/Tv Variant Evaluator",
+    fields: super::analysis::Fields::DataPoints(&[
+        super::data_point::DataPoint::new("nTi", "%d", "number of transition loci"),
+        super::data_point::DataPoint::new("nTv", "%d", "number of transversion loci"),
+        super::data_point::DataPoint::new("tiTvRatio", "%.2f", "the transition to transversion ratio"),
+        super::data_point::DataPoint::new("nTiInComp", "%d", "number of comp transition sites"),
+        super::data_point::DataPoint::new("nTvInComp", "%d", "number of comp transversion sites"),
+        super::data_point::DataPoint::new("TiTvRatioStandard", "%.2f", "the transition to transversion ratio for comp sites"),
+        super::data_point::DataPoint::new("nTiDerived", "%d", "number of derived transition loci"),
+        super::data_point::DataPoint::new("nTvDerived", "%d", "number of derived transversion loci"),
+        super::data_point::DataPoint::new("tiTvDerivedRatio", "%.2f", "the derived transition to transversion ratio"),
+    ]),
+};
 #[derive(Default)]
 pub(super) struct TiTvVariantEvaluator {
     nTi: i64,

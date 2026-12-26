@@ -5,7 +5,18 @@ pub(super) struct IndelLengthHistogram {
     counts: [i64; 21],
     nIndels: i64,
 }
-pub(super) const COLUMNS: &[(&str, &str)] = &[("Length", "%d"), ("Freq", "%.2f")];
+pub(super) const ANALYSIS: super::analysis::Analysis = super::analysis::Analysis {
+    name: "",
+    description: "Indel length histogram",
+    fields: super::analysis::Fields::Molten(super::molten::Molten {
+        field: "results",
+        variableName: "Length",
+        variableFormat: "%d",
+        valueName: "Freq",
+        valueFormat: "%.2f",
+        description: "",
+    }),
+};
 impl IndelLengthHistogram {
     pub fn update1(&mut self, vc: &VC, keep: bool) -> HtsResult<()> {
         if vc.isIndel()

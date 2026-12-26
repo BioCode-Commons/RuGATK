@@ -29,6 +29,7 @@ const DECLARATIONS: &[(&str, Option<&str>)] = &[
     ("avoid-nio", Some("false")),
     ("genomicsdb-use-gcs-hdfs-connector", Some("false")),
     ("intervals", None),
+    ("exclude-intervals", None),
     ("interval-set-rule", Some("UNION")),
     ("interval-padding", Some("0")),
     ("interval-exclusion-padding", Some("0")),
@@ -95,6 +96,10 @@ fn get_command_line(args: &JointArguments, options: &ImportOptions) -> String {
                 }
                 command.push(' ');
                 match name {
+                    "interval-padding" => command.push_str(&args.interval_padding.to_string()),
+                    "interval-exclusion-padding" => {
+                        command.push_str(&args.interval_exclusion_padding.to_string())
+                    }
                     "genomicsdb-vcf-buffer-size" => {
                         command.push_str(&options.vcf_buffer_size.to_string())
                     }

@@ -1,19 +1,23 @@
-//! Local, single-fragment VCF2TileDBLoader for the germline layout.
+//! Local VCF2TileDBLoader. Each nonempty batch produces a single fragment.
 //! Input callback supplies complete, newline terminated VCF records per
 //! callset. An empty block means EOF. No source array is needed.
 use super::load_operators::LoaderArrayWriter;
 use crate::genomicsdb::{
-    array_metadata::{define_array, finish_array},
+    array_metadata::{define_array, finish_batch, next_fragment},
     variant_array_schema::germline_array_schema,
-    variant_storage_manager::{FragmentWriter, VariantArrayCellWriter},
+    variant_storage_manager::{FragmentWriter, ProjectedCellWriter, VariantArrayCellWriter},
+    vid_mapper::ImportLayout,
 };
-use crate::vcf::vcf2binary::{EncodedCell, RecordScratch, VCF2Binary};
+use crate::vcf::vcf2binary::{
+    EncodedCell, ProjectedCell, ProjectedScratch, RecordScratch, VCF2Binary,
+};
 use rugatk_tiledb::array::array_schema::ArraySchema;
 use std::{
     cmp::Reverse,
     collections::{binary_heap::PeekMut, BinaryHeap},
     io,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 fn invalid(msg: &'static str) -> io::Error {
@@ -23,6 +27,7 @@ fn invalid(msg: &'static str) -> io::Error {
 pub struct ImportPlan {
     path: PathBuf,
     schema: ArraySchema,
+    projection: Option<Arc<ImportLayout>>,
     contig: String,
     converter: VCF2Binary,
     begin: i64,
@@ -31,15 +36,23 @@ pub struct ImportPlan {
 }
 
 #[derive(Default)]
-struct Input {
+struct Input<T> {
     block: String,
     cursor: usize,
-    cell: EncodedCell,
+    cell: T,
     last: Option<i64>,
     end: i64,
 }
 
 impl ImportPlan {
+    /// TileDB WriteState keeps one stream for every attribute, a payload
+    /// stream for each variable-length attribute, and one for coordinates.
+    /// It closes these streams before writing the index and fragment marker.
+    pub fn open_fragment_files(&self) -> usize {
+        let n = self.schema.attributes().len();
+        n + (0..n).filter(|&id| self.schema.var_size(id)).count() + 1
+    }
+
     /// Use the merged sequence dictionary and the original one-based range.
     /// The caller has checked the header's field layout before this point.
     pub fn new(
@@ -47,6 +60,28 @@ impl ImportPlan {
         dictionary: &[(String, i32)],
         interval: &(String, i32, i32),
         rows: usize,
+    ) -> io::Result<Self> {
+        Self::for_partition(workspace, dictionary, interval, rows, None)
+    }
+
+    pub fn next_partition(
+        &self,
+        dictionary: &[(String, i32)],
+        interval: &(String, i32, i32),
+    ) -> io::Result<Self> {
+        let workspace = self
+            .path
+            .parent()
+            .ok_or_else(|| invalid("Missing GenomicsDB workspace"))?;
+        Self::for_partition(workspace, dictionary, interval, self.rows, Some(self))
+    }
+
+    fn for_partition(
+        workspace: &Path,
+        dictionary: &[(String, i32)],
+        interval: &(String, i32, i32),
+        rows: usize,
+        first: Option<&Self>,
     ) -> io::Result<Self> {
         let (contig, start, stop) = interval;
         if !workspace.is_absolute()
@@ -86,10 +121,18 @@ impl ImportPlan {
             .checked_add(i64::from(*stop) - 1)
             .ok_or_else(|| invalid("Column overflow"))?;
         let path = workspace.join(format!("{contig}${start}${stop}"));
-        let schema = germline_array_schema(&path)?;
+        let (schema, projection) =
+            match first.and_then(|p| p.projection.as_ref().map(|layout| (&p.schema, layout))) {
+                Some((first_schema, layout)) => (
+                    layout.schema_for(&path, first_schema)?,
+                    Some(Arc::clone(layout)),
+                ),
+                None => (germline_array_schema(&path)?, None),
+            };
         Ok(Self {
             path,
             schema,
+            projection,
             contig: contig.clone(),
             converter: VCF2Binary::new(offset, true)?,
             begin,
@@ -98,22 +141,115 @@ impl ImportPlan {
         })
     }
 
-    pub fn load(
+    pub fn with_vid_map(mut self, vid_map: &str) -> io::Result<Self> {
+        let (layout, schema) = ImportLayout::from_vid_map(&self.path, vid_map)?;
+        self.schema = schema;
+        self.projection = Some(Arc::new(layout));
+        Ok(self)
+    }
+
+    pub fn load(&self, read: impl FnMut(usize, &mut String) -> io::Result<()>) -> io::Result<()> {
+        self.load_batch(0, self.rows, read)
+    }
+
+    /// Stream indexes are local to a batch. Stored cell coordinates and
+    /// row metadata use the callset's global sample indexes.
+    pub fn load_batch(
         &self,
+        base: usize,
+        rows: usize,
         mut read: impl FnMut(usize, &mut String) -> io::Result<()>,
     ) -> io::Result<()> {
-        let directory = define_array(&self.path, &self.schema.serialize())?;
+        if rows == 0 || base >= self.rows || rows > self.rows - base {
+            return Err(invalid("Invalid GenomicsDB batch row bounds"));
+        }
+        let directory = if base == 0 {
+            define_array(&self.path, &self.schema.serialize())?
+        } else {
+            next_fragment(&self.path, &self.schema.serialize())?
+        };
+        // TileDB does not publish a fragment when all indexed streams
+        // are empty. Probe in callset order and move the first nonempty
+        // block into the merge without reopening or rereading its stream.
+        let mut first = 0;
+        let mut block = String::new();
+        while first < rows {
+            read(first, &mut block)?;
+            if !block.is_empty() {
+                break;
+            }
+            first += 1;
+        }
+        if first == rows {
+            return finish_batch(&self.path, self.begin, self.end, base, rows);
+        }
         let mut fragment = FragmentWriter::create(&directory, &self.schema)?;
         #[cfg(feature = "fast-deflate")]
-        fragment.enable_fast_deflate(self.rows)?;
-        let mut batch = VariantArrayCellWriter::new(&self.schema, |fixed, vars| {
-            fragment.write_tile(fixed, vars)
-        })?;
-        let mut writer = LoaderArrayWriter::with_rows(self.rows);
-        let mut scratch = RecordScratch::default();
-        let mut input: Vec<Input> = (0..self.rows).map(|_| Input::default()).collect();
-        let mut heads = Vec::with_capacity(self.rows);
-        let mut next = |row: usize, src: &mut Input| -> io::Result<Option<i64>> {
+        fragment.enable_fast_deflate(rows)?;
+        if let Some(layout) = &self.projection {
+            let mut batch = ProjectedCellWriter::new(&self.schema)?;
+            let mut scratch = ProjectedScratch::default();
+            self.load_records::<ProjectedCell>(
+                rows,
+                (first, block),
+                read,
+                |row, line, cell| {
+                    self.converter.convert_projected_record(
+                        row,
+                        self.contig.as_bytes(),
+                        line,
+                        layout,
+                        &mut scratch,
+                        cell,
+                    )
+                },
+                |row, col, end, cell| {
+                    batch.write_cell_sorted(base as i64 + row, col, end, cell, &mut fragment)
+                },
+            )?;
+            batch.flush(&mut fragment)?;
+        } else {
+            let mut batch = VariantArrayCellWriter::new(&self.schema, |fixed, vars| {
+                fragment.write_tile(fixed, vars)
+            })?;
+            let mut scratch = RecordScratch::default();
+            self.load_records::<EncodedCell>(
+                rows,
+                (first, block),
+                read,
+                |row, line, cell| {
+                    self.converter.convert_record_to_binary(
+                        row,
+                        self.contig.as_bytes(),
+                        line,
+                        &[("LowQual", 1)],
+                        &mut scratch,
+                        cell,
+                    )
+                },
+                |row, col, end, cell| batch.write_cell_sorted(base as i64 + row, col, end, cell),
+            )?;
+            batch.finish()?;
+        }
+        fragment.finalize()?;
+        finish_batch(&self.path, self.begin, self.end, base, rows)
+    }
+
+    // Choose the conversion path once per import. Monomorphizing the
+    // merge loop avoids per-record dispatch on the resolved VID layout.
+    fn load_records<T: Default>(
+        &self,
+        rows: usize,
+        (first, block): (usize, String),
+        mut read: impl FnMut(usize, &mut String) -> io::Result<()>,
+        mut convert: impl FnMut(i64, &[u8], &mut T) -> io::Result<(i64, i64)>,
+        mut sink: impl FnMut(i64, i64, i64, &T) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut writer = LoaderArrayWriter::with_rows(rows);
+        let mut input: Vec<Input<T>> = (0..rows).map(|_| Input::default()).collect();
+        input[first].block = block;
+        let mut heads = Vec::with_capacity(rows);
+        let mut next = |row: usize, src: &mut Input<T>| -> io::Result<Option<i64>> {
             if src.cursor == src.block.len() {
                 src.block.clear();
                 read(row, &mut src.block)?;
@@ -127,14 +263,7 @@ impl ImportPlan {
                 .iter()
                 .position(|&c| c == b'\n')
                 .ok_or_else(|| invalid("Incomplete VCF block"))?;
-            let (col, end) = self.converter.convert_record_to_binary(
-                row as i64,
-                self.contig.as_bytes(),
-                &bytes[..n],
-                &[("LowQual", 1)],
-                &mut scratch,
-                &mut src.cell,
-            )?;
+            let (col, end) = convert(row as i64, &bytes[..n], &mut src.cell)?;
             if col > self.end || src.last.is_some_and(|p| p >= col) {
                 return Err(invalid("Invalid position or unsorted VCF stream"));
             }
@@ -143,18 +272,15 @@ impl ImportPlan {
             src.cursor += n + 1;
             Ok(Some(col))
         };
-        for (row, src) in input.iter_mut().enumerate() {
+        for (row, src) in input.iter_mut().enumerate().skip(first) {
             if let Some(col) = next(row, src)? {
                 heads.push(Reverse((col, row)));
             }
         }
         let mut queue = BinaryHeap::from(heads);
-        let mut sink =
-            |row, col, end, data: &EncodedCell| batch.write_cell_sorted(row, col, end, data);
         // LoaderOperatorBase::handle_intervals_spanning_partition_begin.
         // Only the latest record of each row at the boundary can survive.
-        let mut prefix: Vec<Option<(i64, usize, i64, EncodedCell)>> =
-            (0..self.rows).map(|_| None).collect();
+        let mut prefix: Vec<Option<(i64, usize, i64, T)>> = (0..rows).map(|_| None).collect();
         let mut first = true;
         while let Some(mut head) = queue.peek_mut() {
             let Reverse((col, row)) = *head;
@@ -206,9 +332,6 @@ impl ImportPlan {
                 PeekMut::pop(head);
             }
         }
-        writer.finish(&mut sink)?;
-        batch.finish()?;
-        fragment.finalize()?;
-        finish_array(&self.path, self.begin, self.end, self.rows)
+        writer.finish(&mut sink)
     }
 }

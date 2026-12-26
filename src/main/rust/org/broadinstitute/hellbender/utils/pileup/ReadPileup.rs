@@ -177,3 +177,127 @@ impl<'a, R: SampleRead + ?Sized> ReadPileup<'a, R> {
         })
     }
 }
+
+/// A single location from ReadPileup(Locatable, Iterable<GATKRead>).
+/// It is deliberately not the LIBS traversal: it does not clip adaptors,
+/// downsample, or drop reads with a deletion at the requested position.
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+pub(crate) mod variant {
+    use crate::{
+        cigar_utils::CigarElement, failure::HtsResult, pileup_element::PileupElement,
+        queryname_sam::exception, variant_walker::native::user,
+        variant_walker_base_native::internal,
+    };
+    use ruhtsjdk::htsjdk::samtools::SAMRecord;
+
+    #[derive(Clone, Copy)]
+    pub(crate) struct Element<'a> {
+        pub bases: &'a [u8],
+        pub qualities: &'a [u8],
+        pub offset: usize,
+        pub mapq: i32,
+        pub isDeletion: bool,
+        pub beforeInsertion: bool,
+        pub beforeDeletion: bool,
+        pub indelLength: usize,
+    }
+
+    impl<'a> Element<'a> {
+        pub fn getQual(&self) -> HtsResult<i8> {
+            if self.isDeletion {
+                return Ok(16);
+            }
+            self.qualities
+                .get(self.offset)
+                .map(|q| *q as i8)
+                .ok_or_else(|| {
+                    exception(
+                        "java.lang.ArrayIndexOutOfBoundsException",
+                        format!(
+                            "Index {} out of bounds for length {}",
+                            self.offset,
+                            self.qualities.len()
+                        ),
+                    )
+                })
+        }
+
+        pub fn new(
+            read: &'a SAMRecord,
+            position: i32,
+            cigar: &mut Vec<CigarElement>,
+        ) -> HtsResult<Option<Self>> {
+            let mut genome = read.getAlignmentStart();
+            if genome > position
+                || read.getReadFailsVendorQualityCheckFlag()
+                || read.getDuplicateReadFlag()
+            {
+                return Ok(None);
+            }
+            let raw = read.getCigar().map_err(internal)?;
+            cigar.clear();
+            for op in raw {
+                let operator = op.getOperator();
+                cigar.push(CigarElement {
+                    length: op.getLength(),
+                    operator: operator.enumToCharacter(),
+                    consumes_read_bases: operator.consumesReadBases(),
+                    consumes_reference_bases: operator.consumesReferenceBases(),
+                });
+            }
+            // AlignmentStateMachine tracks the preceding read offset on D/N.
+            let mut offset = -1i32;
+            for (idx, op) in cigar.iter().enumerate() {
+                let next = genome.wrapping_add(if op.consumes_reference_bases {
+                    op.length
+                } else {
+                    0
+                });
+                if op.operator == b'D' && offset < 0 {
+                    return Err(user(format!("Read {} {}:{}-{} is malformed: read starts with deletion. Cigar: {raw}. Although the SAM spec technically permits such reads, this is often indicative of malformed files.",
+                        read.getReadName().unwrap_or("*"),read.getReferenceName(),read.getAlignmentStart(),read.getAlignmentEnd().map_err(internal)?)));
+                }
+                if position < next {
+                    let within = position - genome;
+                    if op.consumes_read_bases {
+                        offset = offset.wrapping_add(within + 1);
+                    }
+                    let bases = read.getReadBases().unwrap_or_default();
+                    if offset == -1 || offset as usize == bases.len() {
+                        return Err(exception(
+                            "java.lang.IllegalStateException",
+                            "Cannot make a pileup element from an edge alignment state",
+                        ));
+                    }
+                    let p = PileupElement::new(cigar.as_slice(), offset, op, idx as i32, within);
+                    let beforeInsertion = p.isBeforeInsertion().map_err(internal)?;
+                    let beforeDeletion = p.isBeforeDeletionStart().map_err(internal)?;
+                    let indelLength = if beforeDeletion {
+                        p.getNextOnGenomeCigarElement()
+                            .map_err(internal)?
+                            .map_or(0, |e| e.length)
+                    } else if beforeInsertion {
+                        cigar[idx + 1].length
+                    } else {
+                        0
+                    };
+                    return Ok(Some(Self {
+                        bases,
+                        qualities: read.getBaseQualities().unwrap_or_default(),
+                        offset: offset as usize,
+                        mapq: read.getMappingQuality(),
+                        isDeletion: p.isDeletion(),
+                        beforeInsertion,
+                        beforeDeletion,
+                        indelLength: indelLength as usize,
+                    }));
+                }
+                if op.consumes_read_bases {
+                    offset = offset.wrapping_add(op.length);
+                }
+                genome = next;
+            }
+            Ok(None)
+        }
+    }
+}

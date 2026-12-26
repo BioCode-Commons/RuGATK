@@ -1,26 +1,30 @@
 use super::*;
 use crate::annotation_utils_native::formatTwoDecimals as dec;
-pub(super) const COLUMNS: &[(&str, &str)] = &[
-    ("nComp", "%d"),
-    ("TP", "%d"),
-    ("FP", "%d"),
-    ("FN", "%d"),
-    ("TN", "%d"),
-    ("sensitivity", "%.2f"),
-    ("specificity", "%.2f"),
-    ("PPV", "%.2f"),
-    ("FDR", "%.2f"),
-    ("CompMonoEvalNoCall", "%d"),
-    ("CompMonoEvalFiltered", "%d"),
-    ("CompMonoEvalMono", "%d"),
-    ("CompMonoEvalPoly", "%d"),
-    ("CompPolyEvalNoCall", "%d"),
-    ("CompPolyEvalFiltered", "%d"),
-    ("CompPolyEvalMono", "%d"),
-    ("CompPolyEvalPoly", "%d"),
-    ("CompFiltered", "%d"),
-    ("nDifferentAlleleSites", "%d"),
-];
+pub(super) const ANALYSIS: super::analysis::Analysis = super::analysis::Analysis {
+    name: "",
+    description: "Assess site accuracy and sensitivity of callset against follow-up validation assay",
+    fields: super::analysis::Fields::DataPoints(&[
+        super::data_point::DataPoint::new("nComp", "%d", "nComp"),
+        super::data_point::DataPoint::new("TP", "%d", "TP"),
+        super::data_point::DataPoint::new("FP", "%d", "FP"),
+        super::data_point::DataPoint::new("FN", "%d", "FN"),
+        super::data_point::DataPoint::new("TN", "%d", "TN"),
+        super::data_point::DataPoint::new("sensitivity", "%.2f", "Sensitivity"),
+        super::data_point::DataPoint::new("specificity", "%.2f", "Specificity"),
+        super::data_point::DataPoint::new("PPV", "%.2f", "PPV"),
+        super::data_point::DataPoint::new("FDR", "%.2f", "FDR"),
+        super::data_point::DataPoint::new("CompMonoEvalNoCall", "%d", "CompMonoEvalNoCall"),
+        super::data_point::DataPoint::new("CompMonoEvalFiltered", "%d", "CompMonoEvalFiltered"),
+        super::data_point::DataPoint::new("CompMonoEvalMono", "%d", "CompMonoEvalMono"),
+        super::data_point::DataPoint::new("CompMonoEvalPoly", "%d", "CompMonoEvalPoly"),
+        super::data_point::DataPoint::new("CompPolyEvalNoCall", "%d", "CompPolyEvalNoCall"),
+        super::data_point::DataPoint::new("CompPolyEvalFiltered", "%d", "CompPolyEvalFiltered"),
+        super::data_point::DataPoint::new("CompPolyEvalMono", "%d", "CompPolyEvalMono"),
+        super::data_point::DataPoint::new("CompPolyEvalPoly", "%d", "CompPolyEvalPoly"),
+        super::data_point::DataPoint::new("CompFiltered", "%d", "CompFiltered"),
+        super::data_point::DataPoint::new("nDifferentAlleleSites", "%d", "Eval and comp have different alleles"),
+    ]),
+};
 #[derive(Default)]
 pub(super) struct ValidationReport {
     counts: [[i64; 4]; 4],

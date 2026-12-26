@@ -1,6 +1,6 @@
 //! Rust counterpart of the local array access in variant_storage_manager.cc.
-//! Only finalized, single-fragment arrays are supported here. A reader must
-//! never silently ignore a second fragment from an incremental import.
+//! Single-batch arrays and disjoint row batches of a new import are
+//! supported. Incremental updates to overlapping rows are rejected.
 use rugatk_tiledb::array::array_schema::ArraySchema;
 use rugatk_tiledb::fragment::book_keeping::BookKeeping;
 use rugatk_tiledb::fragment::read_state::{load_book_keeping, ReadState};
@@ -8,6 +8,7 @@ use rugatk_tiledb::fragment::write_state::WriteState;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 fn invalid(msg: &'static str) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, msg)
@@ -38,10 +39,11 @@ pub struct VariantStorageManager {
 }
 
 pub struct VariantArray {
-    schema: ArraySchema,
+    schema: Arc<ArraySchema>,
     book: BookKeeping,
     fragment: PathBuf,
     tile_limit: usize,
+    pub(super) rows: std::ops::Range<usize>,
 }
 
 impl VariantStorageManager {
@@ -62,6 +64,19 @@ impl VariantStorageManager {
     }
 
     pub fn open_array(&self, array_name: &str) -> io::Result<VariantArray> {
+        self.open_partition(array_name, &[], |_| Ok(()))?
+            .pop()
+            .ok_or_else(|| invalid("No finalized array fragment"))
+    }
+
+    /// An import with no cells publishes its schema and metadata only.
+    /// Callers allowing this case must verify the metadata and layout.
+    pub(super) fn open_partition(
+        &self,
+        array_name: &str,
+        batch_ends: &[usize],
+        check_empty: impl FnOnce(&ArraySchema) -> io::Result<()>,
+    ) -> io::Result<Vec<VariantArray>> {
         if array_name.is_empty()
             || matches!(array_name, "." | "..")
             || array_name.contains(['/', '\\', '\0'])
@@ -73,7 +88,7 @@ impl VariantStorageManager {
             &path.join("__array_schema.tdb"),
             self.metadata_limit,
         )?)?;
-        let mut fragment = None;
+        let mut fragments = Vec::new();
         for entry in fs::read_dir(&path)? {
             let entry = entry?;
             let ty = entry.file_type()?;
@@ -87,22 +102,68 @@ impl VariantStorageManager {
             if !dir.join("__tiledb_fragment.tdb").is_file() {
                 return Err(invalid("Unfinished or unknown array fragment"));
             }
-            if fragment.replace(dir).is_some() {
+            if fragments.len() >= batch_ends.len().max(1) {
                 return Err(io::Error::new(
                     ErrorKind::Unsupported,
-                    "Multiple GenomicsDB fragments",
+                    "Too many fragments for GenomicsDB row ranges",
                 ));
             }
+            fragments.push(dir);
         }
-        let fragment = fragment.ok_or_else(|| invalid("No finalized array fragment"))?;
-        let bytes = read_metadata(&fragment.join("__book_keeping.tdb.gz"), self.metadata_limit)?;
-        let book = load_book_keeping(&schema, &bytes, self.metadata_limit)?;
-        Ok(VariantArray {
-            schema,
-            book,
-            fragment,
-            tile_limit: self.tile_limit,
-        })
+        if fragments.is_empty() {
+            if !path
+                .join(".__consolidation_lock")
+                .symlink_metadata()?
+                .is_file()
+            {
+                return Err(invalid("Unfinished GenomicsDB array"));
+            }
+            check_empty(&schema)?;
+            return Ok(Vec::new());
+        }
+        let schema = Arc::new(schema);
+        let mut arrays = Vec::with_capacity(fragments.len());
+        let mut used = vec![false; batch_ends.len()];
+        for fragment in fragments {
+            let bytes =
+                read_metadata(&fragment.join("__book_keeping.tdb.gz"), self.metadata_limit)?;
+            let book = load_book_keeping(&schema, &bytes, self.metadata_limit)?;
+            let rows = if batch_ends.len() <= 1 {
+                0..batch_ends.first().copied().unwrap_or(usize::MAX)
+            } else {
+                // Empty batches produce no fragment. Match by the actual
+                // sparse row envelope, never by a UUID or creation time.
+                let lo = book
+                    .mbrs
+                    .iter()
+                    .map(|r| r[0])
+                    .min()
+                    .ok_or_else(|| invalid("Missing GenomicsDB row bounds"))?;
+                let hi = book.mbrs.iter().map(|r| r[1]).max().unwrap();
+                let batch = batch_ends.partition_point(|&n| n as i64 <= lo);
+                if lo < 0
+                    || batch >= batch_ends.len()
+                    || hi >= batch_ends[batch] as i64
+                    || used[batch]
+                {
+                    return Err(invalid(
+                        "Overlapping or invalid GenomicsDB fragment row ranges",
+                    ));
+                }
+                used[batch] = true;
+                let first = if batch == 0 { 0 } else { batch_ends[batch - 1] };
+                first..batch_ends[batch]
+            };
+            arrays.push(VariantArray {
+                schema: Arc::clone(&schema),
+                book,
+                fragment,
+                tile_limit: self.tile_limit,
+                rows,
+            });
+        }
+        arrays.sort_unstable_by_key(|array| array.rows.start);
+        Ok(arrays)
     }
 }
 
@@ -297,6 +358,89 @@ where
         }
         if self.cells > 0 {
             self.flush()?;
+        }
+        Ok(())
+    }
+}
+
+/// Attribute-major batch writer for a resolved VidMapper projection.
+/// The original germline writer retains its specialized block fast path.
+pub(crate) struct ProjectedCellWriter {
+    fixed: Vec<Vec<u8>>,
+    payloads: Vec<Vec<u8>>,
+    widths: Vec<usize>,
+    offsets: Vec<u64>,
+    count: usize,
+    capacity: usize,
+}
+
+impl ProjectedCellWriter {
+    pub fn new(schema: &ArraySchema) -> io::Result<Self> {
+        let n = schema.attributes().len();
+        let mut widths = Vec::with_capacity(n);
+        let mut fixed = Vec::with_capacity(n + 1);
+        let capacity = schema.capacity();
+        for i in 0..n {
+            let size = schema.cell_size(i)?;
+            widths.push(if schema.var_size(i) { 0 } else { size });
+            fixed.push(Vec::with_capacity(
+                size.checked_mul(capacity)
+                    .ok_or_else(|| invalid("Tile length overflow"))?,
+            ));
+        }
+        fixed.push(Vec::with_capacity(16 * capacity));
+        Ok(Self {
+            fixed,
+            widths,
+            payloads: vec![Vec::new(); n],
+            offsets: vec![0; n],
+            count: 0,
+            capacity,
+        })
+    }
+    pub fn write_cell_sorted(
+        &mut self,
+        row: i64,
+        col: i64,
+        end: i64,
+        cell: &crate::vcf::vcf2binary::ProjectedCell,
+        writer: &mut FragmentWriter<'_>,
+    ) -> io::Result<()> {
+        let fields = cell.fields();
+        let n = self.widths.len();
+        if fields.len() + 1 != n {
+            return Err(invalid("Incorrect projected cell width"));
+        }
+        self.fixed[0].extend_from_slice(&end.to_le_bytes());
+        for (i, value) in (1..n).zip(fields) {
+            if self.widths[i] == 0 {
+                self.fixed[i].extend_from_slice(&self.offsets[i].to_le_bytes());
+                self.offsets[i] = self.offsets[i]
+                    .checked_add(value.len() as u64)
+                    .ok_or_else(|| invalid("Variable attribute offset overflow"))?;
+                self.payloads[i].extend_from_slice(value);
+            } else if self.widths[i] == value.len() {
+                self.fixed[i].extend_from_slice(value);
+            } else {
+                return Err(invalid("Incorrect fixed field size"));
+            }
+        }
+        self.fixed[n].extend_from_slice(&row.to_le_bytes());
+        self.fixed[n].extend_from_slice(&col.to_le_bytes());
+        self.count += 1;
+        if self.count == self.capacity {
+            self.flush(writer)?;
+        }
+        Ok(())
+    }
+
+    pub fn flush(&mut self, writer: &mut FragmentWriter<'_>) -> io::Result<()> {
+        if self.count > 0 {
+            writer.write_tile(&mut self.fixed, &self.payloads)?;
+            for bytes in self.fixed.iter_mut().chain(&mut self.payloads) {
+                bytes.clear();
+            }
+            self.count = 0;
         }
         Ok(())
     }

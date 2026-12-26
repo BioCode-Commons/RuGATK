@@ -7,6 +7,7 @@ pub(super) enum Module {
     GenotypeFilterSummary,
     IndelLengthHistogram,
     IndelSummary,
+    MendelianViolationEvaluator,
     MetricsCollection,
     MultiallelicSummary,
     PrintMissingComp,
@@ -38,47 +39,29 @@ impl Module {
             Self::TiTvVariantEvaluator => "TiTvVariantEvaluator",
             Self::IndelLengthHistogram => "IndelLengthHistogram",
             Self::IndelSummary => "IndelSummary",
+            Self::MendelianViolationEvaluator => "MendelianViolationEvaluator",
             Self::MetricsCollection => "MetricsCollection",
             Self::MultiallelicSummary => "MultiallelicSummary",
             Self::ValidationReport => "ValidationReport",
             Self::VariantSummary => "VariantSummary",
         }
     }
-    pub fn description(self) -> &'static str {
+    pub(super) fn analysis(self) -> analysis::Analysis {
         match self {
-            Self::CompOverlap => "The overlap between eval and comp sites",
-            Self::GenotypeFilterSummary => "Counts called and filtered genotypes across samples",
-            Self::PrintMissingComp => "count the number of comp SNP sites that are not in eval",
-            Self::ThetaVariantEvaluator | Self::VariantAFEvaluator => {
-                "Computes different estimates of theta based on variant sites and genotypes"
-            }
-            Self::CountVariants => "Counts different classes of variants in the sample",
-            Self::TiTvVariantEvaluator => "Ti/Tv Variant Evaluator",
-            Self::IndelLengthHistogram => "Indel length histogram",
-            Self::IndelSummary => "Evaluation summary for indels",
-            Self::MetricsCollection => "Metrics Collection",
-            Self::MultiallelicSummary => "Evaluation summary for multi-allelic variants",
-            Self::ValidationReport => {
-                "Assess site accuracy and sensitivity of callset against follow-up validation assay"
-            }
-            Self::VariantSummary => "1000 Genomes Phase I summary of variants table",
-        }
-    }
-    pub fn fields(self) -> &'static [(&'static str, &'static str)] {
-        match self {
-            Self::CompOverlap => comp_overlap::COLUMNS,
-            Self::GenotypeFilterSummary => genotype_filter::COLUMNS,
-            Self::PrintMissingComp => missing_comp::COLUMNS,
-            Self::ThetaVariantEvaluator => theta::COLUMNS,
-            Self::VariantAFEvaluator => variant_af::COLUMNS,
-            Self::CountVariants => count::COLUMNS,
-            Self::TiTvVariantEvaluator => titv::COLUMNS,
-            Self::IndelLengthHistogram => histogram::COLUMNS,
-            Self::IndelSummary => indel::COLUMNS,
-            Self::MetricsCollection => metrics::COLUMNS,
-            Self::MultiallelicSummary => multi::COLUMNS,
-            Self::ValidationReport => validation::COLUMNS,
-            Self::VariantSummary => summary::COLUMNS,
+            Self::CompOverlap => comp_overlap::ANALYSIS,
+            Self::GenotypeFilterSummary => genotype_filter::ANALYSIS,
+            Self::PrintMissingComp => missing_comp::ANALYSIS,
+            Self::ThetaVariantEvaluator => theta::ANALYSIS,
+            Self::VariantAFEvaluator => variant_af::ANALYSIS,
+            Self::CountVariants => count::ANALYSIS,
+            Self::TiTvVariantEvaluator => titv::ANALYSIS,
+            Self::IndelLengthHistogram => histogram::ANALYSIS,
+            Self::IndelSummary => indel::ANALYSIS,
+            Self::MendelianViolationEvaluator => mendelian::ANALYSIS,
+            Self::MetricsCollection => metrics::ANALYSIS,
+            Self::MultiallelicSummary => multi::ANALYSIS,
+            Self::ValidationReport => validation::ANALYSIS,
+            Self::VariantSummary => summary::ANALYSIS,
         }
     }
 }
@@ -95,12 +78,7 @@ pub(super) fn initializeEvaluationObjects(args: &ParsedArguments) -> HtsResult<V
             "PrintMissingComp" => Module::PrintMissingComp,
             "ThetaVariantEvaluator" => Module::ThetaVariantEvaluator,
             "VariantAFEvaluator" => Module::VariantAFEvaluator,
-            "MendelianViolationEvaluator" => {
-                return Err(Failure(
-                    69,
-                    format!("VariantEval module {name} is not available in this build."),
-                ))
-            }
+            "MendelianViolationEvaluator" => Module::MendelianViolationEvaluator,
             _ => return Err(arguments::missing(name)),
         });
     }
@@ -118,15 +96,11 @@ pub(super) fn initializeEvaluationObjects(args: &ParsedArguments) -> HtsResult<V
     .all(|m| modules.contains(m))
     {
         modules.push(Module::MetricsCollection);
-    } else if modules.contains(&Module::MetricsCollection) {
-        return Err(Failure(
-            69,
-            "MetricsCollection requires all five contributing modules.".into(),
-        ));
     }
     {
         for (kind, incompatible) in [
             ("AlleleCount", allele_count::getIncompatibleEvaluators()),
+            ("Family", family::getIncompatibleEvaluators()),
             ("Sample", sample::getIncompatibleEvaluators()),
         ] {
             if incompatible.iter().any(|module| modules.contains(module))

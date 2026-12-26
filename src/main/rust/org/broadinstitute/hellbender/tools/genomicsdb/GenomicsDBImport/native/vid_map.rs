@@ -117,7 +117,7 @@ impl Field {
 
 pub(super) fn generate_vid_map_from_merged_header(
     lines: &[VCFMetadataLine],
-) -> io::Result<(Vec<(String, i32)>, String)> {
+) -> io::Result<(Vec<(String, i32)>, String, bool)> {
     let mut dictionary = Vec::new();
     let mut fields = vec![Field {
         name: "ID".into(),
@@ -173,7 +173,7 @@ pub(super) fn generate_vid_map_from_merged_header(
             classes: vec![CLASSES[class]],
         });
     }
-    {
+    let standard_layout = {
         // Match the resolved VidMapper types, dimensions, classes and order.
         // ID precedes LowQual, making the latter's global index one.
         const GERM_LINE: &[(&str, &str, &str, &[&str])] = &[
@@ -199,8 +199,8 @@ pub(super) fn generate_vid_map_from_merged_header(
             ("RAW_MQandDP", "Integer", "2", &["INFO"]),
             ("ReadPosRankSum", "Float", "1", &["INFO"]),
         ];
-        if fields.len() != GERM_LINE.len()
-            || !fields.iter().zip(GERM_LINE).all(|(f, &spec)| {
+        fields.len() == GERM_LINE.len()
+            && fields.iter().zip(GERM_LINE).all(|(f, &spec)| {
                 f.original.is_none()
                     && (
                         f.name.as_str(),
@@ -209,13 +209,7 @@ pub(super) fn generate_vid_map_from_merged_header(
                         f.classes.as_slice(),
                     ) == spec
             })
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "Unsupported germline gVCF header for Rust storage",
-            ));
-        }
-    }
+    };
     if dictionary.is_empty() {
         return Err(invalid("The merged vcf header has no sequence dictionary. Please provide a header that contains a sequence dictionary."));
     }
@@ -236,5 +230,5 @@ pub(super) fn generate_vid_map_from_merged_header(
         offset += i64::from(*length);
     }
     json.push_str("]\n}");
-    Ok((dictionary, json))
+    Ok((dictionary, json, standard_layout))
 }

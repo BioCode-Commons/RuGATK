@@ -1,13 +1,17 @@
 use super::{evaluator::rate, *};
 use crate::annotation_utils_native::formatTwoDecimals as dec;
-pub(super) const COLUMNS: &[(&str, &str)] = &[
-    ("nEvalVariants", "%d"),
-    ("novelSites", "%d"),
-    ("nVariantsAtComp", "%d"),
-    ("compRate", "%.2f"),
-    ("nConcordant", "%d"),
-    ("concordantRate", "%.2f"),
-];
+pub(super) const ANALYSIS: super::analysis::Analysis = super::analysis::Analysis {
+    name: "",
+    description: "The overlap between eval and comp sites",
+    fields: super::analysis::Fields::DataPoints(&[
+        super::data_point::DataPoint::new("nEvalVariants", "%d", "number of eval variant sites"),
+        super::data_point::DataPoint::new("novelSites", "%d", "number of eval sites outside of comp sites"),
+        super::data_point::DataPoint::new("nVariantsAtComp", "%d", "number of eval sites at comp sites"),
+        super::data_point::DataPoint::new("compRate", "%.2f", "percentage of eval sites at comp sites"),
+        super::data_point::DataPoint::new("nConcordant", "%d", "number of concordant sites"),
+        super::data_point::DataPoint::new("concordantRate", "%.2f", "the concordance rate"),
+    ]),
+};
 #[derive(Default)]
 pub(super) struct CompOverlap {
     nEvalVariants: i64,

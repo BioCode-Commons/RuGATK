@@ -92,7 +92,38 @@ fn integer(args: &ParsedArguments<'_>, name: &str, default: i32) -> HtsResult<i3
     }
 }
 
-fn expressionError(error: ExpressionError) -> Failure {
+/// Keep site predicates and their numeric conversion identical for
+/// VariantFiltration and VariantEval. Compile once before traversal.
+pub(crate) fn initializeSiteExpressions(
+    names: &[String],
+    expressions: &[String],
+) -> HtsResult<Vec<JexlVCMatchExp>> {
+    VariantContextUtils::initializeMatchExpsWithNumericInfo(
+        names, expressions,
+        // Upper-case identifiers can name INFO annotations or filters.
+        // Never treat a built-in JEXL variable as a missing annotation.
+        |key| key.as_bytes()[0].is_ascii_uppercase()
+            && !matches!(key, "CHROM" | "TYPE" | "ALLELES" | "FILTER"),
+        parseNumericInfo,
+    ).map_err(|error| {
+        if let ExpressionError::UnsupportedExpression { name, .. } = &error {
+            let source = names.iter().zip(expressions)
+                .rev().find(|(id, _)| *id == name).map(|(_, text)| text.as_str());
+            if let Some(text) = source {
+                // A comparison with no right operand is invalid JEXL.
+                // Distinguish this error from unimplemented syntax.
+                if text.trim_end().ends_with(['<', '>', '=']) {
+                    return exception("java.lang.IllegalArgumentException", format!(
+                        "Argument {name}has a bad value. Invalid expression used ({text}). Please see the JEXL docs for correct syntax."
+                    ));
+                }
+            }
+        }
+        expressionError(error)
+    })
+}
+
+pub(crate) fn expressionError(error: ExpressionError) -> Failure {
     match error {
         ExpressionError::LengthMismatch { .. } | ExpressionError::InvalidArgument(_) =>
             exception("java.lang.IllegalArgumentException", error),
@@ -146,29 +177,9 @@ impl VariantFiltration {
                 }
             }
         }
-        let filterExps = VariantContextUtils::initializeMatchExpsWithNumericInfo(
+        let filterExps = initializeSiteExpressions(
             args.values("filter-name"), args.values("filter-expression"),
-            // Upper-case identifiers can name INFO annotations or filters.
-            // Never treat a built-in JEXL variable as a missing annotation.
-            |key| key.as_bytes()[0].is_ascii_uppercase()
-                && !matches!(key, "CHROM" | "TYPE" | "ALLELES" | "FILTER"),
-            parseNumericInfo,
-        ).map_err(|error| {
-            if let ExpressionError::UnsupportedExpression { name, .. } = &error {
-                let source = args.values("filter-name").iter().zip(args.values("filter-expression"))
-                    .rev().find(|(id, _)| *id == name).map(|(_, text)| text.as_str());
-                if let Some(text) = source {
-                    // A comparison with no right operand is invalid JEXL.
-                    // Distinguish this error from unimplemented syntax.
-                    if text.trim_end().ends_with(['<', '>', '=']) {
-                        return exception("java.lang.IllegalArgumentException", format!(
-                            "Argument {name}has a bad value. Invalid expression used ({text}). Please see the JEXL docs for correct syntax."
-                        ));
-                    }
-                }
-            }
-            expressionError(error)
-        })?;
+        )?;
         let genotypeFilterExps = VariantContextUtils::initializeMatchExpsFromLists(
             args.values("genotype-filter-name"), args.values("genotype-filter-expression"),
         ).map_err(expressionError)?;

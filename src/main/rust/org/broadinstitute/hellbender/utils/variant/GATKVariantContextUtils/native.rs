@@ -78,10 +78,10 @@ pub(crate) fn makeGenotypeCall(
     allelesToUse: &[Allele],
     originalGT: &Genotype,
 ) -> HtsResult<bool> {
-    use GenotypeAssignmentMethod::{BEST_MATCH_TO_ORIGINAL, PREFER_PLS, SET_TO_NO_CALL_NO_ANNOTATIONS, USE_PLS_TO_ASSIGN};
+    use GenotypeAssignmentMethod::{BEST_MATCH_TO_ORIGINAL, DO_NOT_ASSIGN_GENOTYPES, PREFER_PLS, SET_TO_NO_CALL_NO_ANNOTATIONS, USE_PLS_TO_ASSIGN};
     if !matches!(
         assignmentMethod,
-        BEST_MATCH_TO_ORIGINAL | PREFER_PLS | SET_TO_NO_CALL_NO_ANNOTATIONS | USE_PLS_TO_ASSIGN
+        BEST_MATCH_TO_ORIGINAL | DO_NOT_ASSIGN_GENOTYPES | PREFER_PLS | SET_TO_NO_CALL_NO_ANNOTATIONS | USE_PLS_TO_ASSIGN
     ) {
         return Err(Failure(3, format!(
             "java.lang.UnsupportedOperationException: unsupported native genotype assignment method {assignmentMethod:?}"
@@ -101,6 +101,18 @@ pub(crate) fn makeGenotypeCall(
         return Ok(false);
     }
 
+    if assignmentMethod == DO_NOT_ASSIGN_GENOTYPES {
+        // SelectVariants retains the original alleles after likelihood
+        // projection, except a zero-quality hom-ref or missing genotype.
+        if originalGT.getGQ() == 0 && (originalGT.isHomRef() || originalGT.isNoCall()) {
+            gb.alleles(vec![Allele::NO_CALL; ploidy as usize]);
+        } else {
+            // subsetAlleles starts from an empty builder to avoid copying the
+            // PL and AD vectors that it will project itself.
+            gb.alleles(originalGT.getAlleles().to_vec());
+        }
+        return Ok(true);
+    }
     if assignmentMethod == SET_TO_NO_CALL_NO_ANNOTATIONS {
         // Except for the no-data case above GATK retains DP.
         gb.alleles(vec![Allele::NO_CALL; ploidy as usize])
@@ -264,7 +276,7 @@ pub(crate) fn determineReferenceAlleleFromIter<'a>(
     Ok(selected)
 }
 
-fn isSpanningDeletion(alt: &Allele) -> bool {
+pub(crate) fn isSpanningDeletion(alt: &Allele) -> bool {
     // GATKVCFConstants.isSpanningDeletion accepts both spellings. ALT
     // alleles are non-reference, so the old symbolic form compares by bytes.
     alt == &Allele::SPAN_DEL || alt.getDisplayBases() == b"<*:DEL>"
@@ -767,4 +779,133 @@ pub(crate) fn applyGenotypeFilters(
         }
     }
     Ok((GenotypesContext::fromGenotypes(genotypes), haveFilteredNoCallAlleles))
+}
+
+/// Pairwise allele operations for variant-driven pileups, including the
+/// three-valued comparison when a read ends inside a multi-base allele.
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+pub(crate) mod pileup {
+    use super::{Allele, HtsResult};
+    use crate::{queryname_sam::exception, read_pileup::variant::Element};
+    #[derive(Copy, Clone, PartialEq, Eq)]
+    pub(crate) enum Type {
+        NoVariation,
+        Symbolic,
+        Snp,
+        Mnp,
+        Indel,
+    }
+
+    pub(crate) fn typeOfVariant(reference: &Allele, allele: &Allele) -> HtsResult<Type> {
+        if reference.isSymbolic() {
+            return Err(exception(
+                "java.lang.IllegalStateException",
+                "Unexpected error: encountered a record with a symbolic reference allele",
+            ));
+        }
+        if allele.isSymbolic() {
+            return Ok(Type::Symbolic);
+        }
+        if allele == &Allele::SPAN_DEL {
+            return Ok(Type::NoVariation);
+        }
+        if reference == &Allele::SPAN_DEL {
+            return Err(exception(
+                "java.lang.IllegalStateException",
+                "Unexpected error: encountered a record with a spanning deletion reference allele",
+            ));
+        }
+        if reference.length() != allele.length() {
+            return Ok(Type::Indel);
+        }
+        if reference.basesMatchAllele(allele) {
+            return Ok(Type::NoVariation);
+        }
+        let differences = reference
+            .getBases()
+            .iter()
+            .zip(allele.getBases())
+            .filter(|(a, b)| a != b)
+            .take(2)
+            .count();
+        Ok(if allele.length() == 1 || differences == 1 {
+            Type::Snp
+        } else {
+            Type::Mnp
+        })
+    }
+
+    pub(crate) fn isComplexIndel(reference: &Allele, alt: &Allele) -> bool {
+        let (r, a) = (reference.getBases(), alt.getBases());
+        !reference.isSymbolic()
+            && !alt.isSymbolic()
+            && r.len() != a.len()
+            && r.len().min(a.len()) > 1
+            && !r.starts_with(a)
+            && !a.starts_with(r)
+    }
+
+    pub(crate) fn doesReadContainAllele(pe: &Element<'_>, allele: &Allele) -> Option<bool> {
+        pe.bases
+            .get(pe.offset..pe.offset + allele.getBases().len())
+            .map(|s| allele.basesMatch(s))
+    }
+
+    fn isIndelInThePileupElement(
+        pe: &Element<'_>,
+        reference: &Allele,
+        alt: &Allele,
+    ) -> HtsResult<bool> {
+        if pe.beforeInsertion {
+            // getNextIndelCigarElement prefers D when I and D coincide.
+            if pe.beforeDeletion {
+                return Ok(false);
+            }
+            let first = pe.offset + 1;
+            let Some(bases) = pe.bases.get(first..first + pe.indelLength) else {
+                return Err(exception(
+                    "java.lang.IllegalArgumentException",
+                    "Unexpected base in insertion allele",
+                ));
+            };
+            return Ok(Allele::extend(reference, bases)
+                .map_err(|e| exception("java.lang.IllegalArgumentException", e))?
+                .basesMatchAllele(alt));
+        }
+        Ok(pe.beforeDeletion && reference.length() - alt.length() == pe.indelLength as i32)
+    }
+
+    pub(crate) fn chooseAlleleForRead<'a>(
+        pe: &Element<'_>,
+        reference: &'a Allele,
+        alts: &'a [Allele],
+        minBQ: i32,
+    ) -> HtsResult<Option<&'a Allele>> {
+        let mut chosen = None;
+        if doesReadContainAllele(pe, reference) == Some(true)
+            && !pe.beforeDeletion
+            && !pe.beforeInsertion
+        {
+            chosen = Some(reference);
+        } else {
+            // Do not break after a match: the last compatible alternate wins.
+            for alt in alts {
+                if match typeOfVariant(reference, alt)? {
+                    Type::Indel => isIndelInThePileupElement(pe, reference, alt)?,
+                    Type::Mnp | Type::Snp => doesReadContainAllele(pe, alt) == Some(true),
+                    _ => false,
+                } {
+                    chosen = Some(alt);
+                }
+            }
+        }
+        Ok(chosen.filter(|a| {
+            let end = (pe.offset + a.getBases().len()).min(pe.qualities.len());
+            pe.qualities
+                .get(pe.offset..end)
+                .and_then(|q| q.iter().min())
+                .map_or(-1, |q| i32::from(*q))
+                >= minBQ
+        }))
+    }
 }

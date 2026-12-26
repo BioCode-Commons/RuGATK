@@ -8,14 +8,14 @@ const FLOAT_NULL: [u8; 4] = f32::MAX.to_le_bytes();
 fn invalid(msg: &'static str) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, msg)
 }
-fn integer(value: &[u8]) -> io::Result<i32> {
+pub(super) fn integer(value: &[u8]) -> io::Result<i32> {
     std::str::from_utf8(value)
         .ok()
         .and_then(|s| s.parse::<i32>().ok())
         .ok_or_else(|| invalid("Invalid VCF integer"))
 }
 
-fn float(value: &[u8]) -> io::Result<[u8; 4]> {
+pub(super) fn float(value: &[u8]) -> io::Result<[u8; 4]> {
     if value == b"." {
         return Ok(FLOAT_NULL);
     }

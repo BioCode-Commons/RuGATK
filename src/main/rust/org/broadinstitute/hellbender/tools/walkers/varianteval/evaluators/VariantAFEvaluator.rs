@@ -1,12 +1,16 @@
 use super::*;
 use crate::annotation_utils_native::formatDecimals;
-pub(super) const COLUMNS: &[(&str, &str)] = &[
-    ("avgVarAF", "%.8f"),
-    ("totalCalledSites", "%d"),
-    ("totalHetSites", "%d"),
-    ("totalHomVarSites", "%d"),
-    ("totalHomRefSites", "%d"),
-];
+pub(super) const ANALYSIS: super::analysis::Analysis = super::analysis::Analysis {
+    name: "",
+    description: "Computes different estimates of theta based on variant sites and genotypes",
+    fields: super::analysis::Fields::DataPoints(&[
+        super::data_point::DataPoint::new("avgVarAF", "%.8f", "Average variant allele fraction over all variant sites"),
+        super::data_point::DataPoint::new("totalCalledSites", "%d", "Number of called sites over all variant sites;"),
+        super::data_point::DataPoint::new("totalHetSites", "%d", "Number of called heterozygous sites;"),
+        super::data_point::DataPoint::new("totalHomVarSites", "%d", "Number of called homozygous variant sites;"),
+        super::data_point::DataPoint::new("totalHomRefSites", "%d", "Number of called homozygous reference sites;"),
+    ]),
+};
 #[derive(Default)]
 pub(super) struct VariantAFEvaluator {
     sumVariantAFs: f64,

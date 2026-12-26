@@ -116,6 +116,10 @@ pub(super) fn get_default_tool_vcf_header_lines(
             }
             command.push(' ');
             match name {
+                "interval-padding" => command.push_str(&args.interval_padding.to_string()),
+                "interval-exclusion-padding" => {
+                    command.push_str(&args.interval_exclusion_padding.to_string())
+                }
                 "max-alternate-alleles" => {
                     command.push_str(&options.max_alternate_alleles.to_string())
                 }

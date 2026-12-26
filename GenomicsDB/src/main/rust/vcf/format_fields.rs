@@ -24,10 +24,21 @@ impl FormatFields {
     /// Accept the two VCF columns without their tab or line terminator.
     /// On failure all ten slices are empty, including any previous record.
     pub fn parse(&mut self, format: &[u8], sample: &[u8], allele_count: usize) -> io::Result<()> {
+        self.parse_projected::<false>(format, sample, allele_count, u16::MAX)
+    }
+
+    #[inline]
+    pub(super) fn parse_projected<const CHECK_HEADER: bool>(
+        &mut self,
+        format: &[u8],
+        sample: &[u8],
+        allele_count: usize,
+        allowed: u16,
+    ) -> io::Result<()> {
         for field in &mut self.values {
             field.clear();
         }
-        if let Err(error) = self.convert(format, sample, allele_count) {
+        if let Err(error) = self.convert::<CHECK_HEADER>(format, sample, allele_count, allowed) {
             for field in &mut self.values {
                 field.clear();
             }
@@ -42,7 +53,13 @@ impl FormatFields {
         self.values.each_ref().map(Vec::as_slice)
     }
 
-    fn convert(&mut self, format: &[u8], sample: &[u8], allele_count: usize) -> io::Result<()> {
+    fn convert<const CHECK_HEADER: bool>(
+        &mut self,
+        format: &[u8],
+        sample: &[u8],
+        allele_count: usize,
+        allowed: u16,
+    ) -> io::Result<()> {
         if allele_count == 0 {
             return Err(invalid("Expected at least one allele"));
         }
@@ -63,6 +80,9 @@ impl FormatFields {
                     b"SB" => 9,
                     _ => return Err(invalid("Unsupported FORMAT field")),
                 };
+                if CHECK_HEADER && allowed & (1 << index) == 0 {
+                    return Err(invalid("Undeclared FORMAT field"));
+                }
                 if columns[index].is_some() {
                     return Err(invalid("Duplicate FORMAT field"));
                 }

@@ -60,3 +60,21 @@ impl BetaBinomialDistribution {
         exp_f64(self.logProbability(x))
     }
 }
+
+impl BetaBinomialDistribution {
+    /// GATK intentionally adds probabilities in ascending order, without
+    /// normalizing the sum or clamping values a few ULP beyond one.
+    pub(crate) fn cumulativeProbability(&self, n: i32, k: i32) -> HtsResult<f64> {
+        if k < 0 {
+            return Err(exception(
+                "java.lang.IllegalArgumentException",
+                "Number of successes must be greater than or equal to zero.",
+            ));
+        }
+        let mut result = 0.;
+        for i in 0..=k {
+            result += self.probability(&Observation::new(n, i)?);
+        }
+        Ok(result)
+    }
+}

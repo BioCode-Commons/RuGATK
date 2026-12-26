@@ -1,5 +1,7 @@
 use super::*;
 use crate::simple_interval::SimpleInterval;
+use ruhtsjdk::htsjdk::variant::variantcontext::VariantAttribute;
+use std::borrow::Cow;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 // Java orders stratifiers by name, including required ones.
 pub(super) enum Stratifier {
@@ -8,15 +10,19 @@ pub(super) enum Stratifier {
     CompFeatureInput,
     Contig,
     CpG,
+    Degeneracy,
     EvalFeatureInput,
+    Family,
     Filter,
     FilterType,
+    FunctionalClass,
     IndelSize,
     IntervalStratification,
     JexlExpression,
     Novelty,
     OneBPIndel,
     Sample,
+    SnpEffPositionModifier,
     TandemRepeat,
     VariantType,
 }
@@ -30,6 +36,9 @@ pub(super) fn initializeStratificationObjects(
     }
     for name in args.values("stratification-module") {
         strata.push(match name.as_str() {
+            "Degeneracy" => Degeneracy,
+            "FunctionalClass" => FunctionalClass,
+            "SnpEffPositionModifier" => SnpEffPositionModifier,
             "AlleleCount" => AlleleCount,
             "AlleleFrequency" => AlleleFrequency,
             "IndelSize" => IndelSize,
@@ -37,6 +46,7 @@ pub(super) fn initializeStratificationObjects(
             "CompFeatureInput" => CompFeatureInput,
             "Contig" => Contig,
             "EvalFeatureInput" => EvalFeatureInput,
+            "Family" => Family,
             "Filter" => Filter,
             "JexlExpression" => JexlExpression,
             "Novelty" => Novelty,
@@ -46,12 +56,6 @@ pub(super) fn initializeStratificationObjects(
             "FilterType" => FilterType,
             "IntervalStratification" => IntervalStratification,
             "TandemRepeat" => TandemRepeat,
-            "Degeneracy" | "Family" | "FunctionalClass" | "SnpEffPositionModifier" => {
-                return Err(Failure(
-                    69,
-                    format!("VariantEval stratifier {name} is unavailable in this build."),
-                ))
-            }
             _ => return Err(arguments::missing(name)),
         });
     }
@@ -78,6 +82,9 @@ impl Stratifier {
     }
     pub fn name(self) -> &'static str {
         match self {
+            Self::Degeneracy => "Degeneracy",
+            Self::FunctionalClass => "FunctionalClass",
+            Self::SnpEffPositionModifier => "SnpEffPositionModifier",
             Self::AlleleCount => "AlleleCount",
             Self::AlleleFrequency => "AlleleFrequency",
             Self::IndelSize => "IndelSize",
@@ -92,6 +99,7 @@ impl Stratifier {
             Self::Filter => "Filter",
             Self::JexlExpression => "JexlExpression",
             Self::Novelty => "Novelty",
+            Self::Family => "Family",
             Self::Sample => "Sample",
             Self::VariantType => "VariantType",
         }
@@ -103,6 +111,11 @@ impl Stratifier {
     ) -> Vec<String> {
         match self {
             Self::AlleleCount => (0..=options.nchrom).map(|n| n.to_string()).collect(),
+            Self::Degeneracy => degeneracy::ALL.map(str::to_owned).to_vec(),
+            Self::FunctionalClass => functional_class::ALL.map(str::to_owned).to_vec(),
+            Self::SnpEffPositionModifier => {
+                snp_eff_position_modifier::ALL.map(str::to_owned).to_vec()
+            }
             Self::AlleleFrequency => allele_frequency::states(),
             Self::IndelSize => indel_size::states(),
             Self::OneBPIndel => one_bp::ALL.map(str::to_owned).to_vec(),
@@ -116,8 +129,9 @@ impl Stratifier {
             Self::EvalFeatureInput => eval_feature_input::states(options),
             Self::Contig => contig::states(ranges),
             Self::Filter => filter::ALL.map(str::to_owned).to_vec(),
-            Self::JexlExpression => vec!["none".into()],
+            Self::JexlExpression => options.jexlExpressions.states(),
             Self::Novelty => novelty::ALL.map(str::to_owned).to_vec(),
+            Self::Family => family::states(&options.families),
             Self::Sample => sample::states(&options.samples),
             Self::VariantType => variant_type::states(),
         }
@@ -144,6 +158,11 @@ impl Stratifier {
         names: &'a [String],
     ) -> HtsResult<[Option<&'a str>; 3]> {
         let [first, second] = match self {
+            Self::Degeneracy => degeneracy::getRelevantStates(loc.eval)?,
+            Self::FunctionalClass => functional_class::getRelevantStates(loc.eval),
+            Self::SnpEffPositionModifier => {
+                return snp_eff_position_modifier::getRelevantStates(loc.eval)
+            }
             Self::FilterType => [None, None],
             Self::CpG => cpg::getRelevantStates(loc.refBases),
             Self::TandemRepeat => return tandem::getRelevantStates(loc.eval, loc.refBases),
@@ -168,11 +187,21 @@ impl Stratifier {
             Self::EvalFeatureInput => eval_feature_input::getRelevantStates(loc.evalName),
             Self::Contig => contig::getRelevantStates(loc.eval),
             Self::Filter => filter::getRelevantStates(loc.eval),
-            Self::JexlExpression => [Some("none"), None],
+            Self::JexlExpression => unreachable!("JEXL selects variable offsets in getKeys"),
             Self::Novelty => novelty::getRelevantStates(loc.known),
+            Self::Family => family::getRelevantStates(loc.sample),
             Self::Sample => sample::getRelevantStates(loc.sample),
             Self::VariantType => variant_type::getRelevantStates(loc.eval),
         };
         Ok([first, second, None])
+    }
+}
+
+// getAttributeAsString(key, null) with borrowed text on the common VCF path.
+pub(super) fn annotation<'a>(eval: &'a VC, key: &str) -> Option<Cow<'a, str>> {
+    match eval.getAttribute(key)? {
+        VariantAttribute::Null => None,
+        VariantAttribute::String(s) => Some(Cow::Borrowed(s)),
+        value => Some(Cow::Owned(value.to_string())),
     }
 }

@@ -1,4 +1,4 @@
-//! Local, single-partition GenomicsDB 1.5.5 array metadata. TileDB 86e7245
+//! Local, per-partition GenomicsDB 1.5.5 array metadata. TileDB 86e7245
 //! creates fresh directories and empty marker files with owner-only access.
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
@@ -115,6 +115,26 @@ pub fn define_array(path: &Path, schema: &[u8]) -> io::Result<PathBuf> {
     Ok(fragment)
 }
 
+/// Open an array already defined by the first batch of this load. No
+/// incremental import is allowed after a callset map has been published.
+pub(crate) fn next_fragment(path: &Path, schema: &[u8]) -> io::Result<PathBuf> {
+    let workspace = path
+        .parent()
+        .ok_or_else(|| invalid("Missing array parent"))?;
+    if !path.symlink_metadata()?.is_dir()
+        || !workspace.join(WORKSPACE).symlink_metadata()?.is_file()
+        || workspace.join("callset.json").try_exists()?
+        || !path.join(SCHEMA).symlink_metadata()?.is_file()
+        || !path.join(META_DIR).symlink_metadata()?.is_dir()
+        || fs::read(path.join(SCHEMA))? != schema
+    {
+        return Err(invalid(
+            "Expected a matching, unpublished GenomicsDB partition",
+        ));
+    }
+    Ok(path.join(new_fragment_name()?))
+}
+
 /// Write bounds for a single batch of actual callsets numbered from zero.
 /// Columns are inclusive, zero-based TileDB coordinates across all contigs.
 /// RapidJSON PrettyWriter uses four spaces and no terminating newline.
@@ -124,12 +144,26 @@ pub fn finish_array(
     max_column: i64,
     row_count: usize,
 ) -> io::Result<()> {
+    finish_batch(path, min_column, max_column, 0, row_count)
+}
+
+/// Each successfully loaded batch publishes a cumulative upper row
+/// bound. GenomicsDB's lower bound remains zero for a new workspace.
+pub(crate) fn finish_batch(
+    path: &Path,
+    min_column: i64,
+    max_column: i64,
+    first_row: usize,
+    row_count: usize,
+) -> io::Result<()> {
     if min_column < 0 || min_column > max_column || max_column == i64::MAX || row_count == 0 {
         return Err(invalid("Invalid GenomicsDB row or column bounds"));
     }
-    let max_row = i64::try_from(row_count)
-        .map_err(|_| invalid("GenomicsDB row count exceeds array domain"))?
-        - 1;
+    let end = first_row
+        .checked_add(row_count)
+        .ok_or_else(|| invalid("GenomicsDB row count overflow"))?;
+    let max_row =
+        i64::try_from(end).map_err(|_| invalid("GenomicsDB row count exceeds array domain"))? - 1;
     if !path.symlink_metadata()?.is_dir()
         || !path.join(SCHEMA).symlink_metadata()?.is_file()
         || !path.join(LOCK).symlink_metadata()?.is_file()
@@ -142,8 +176,14 @@ pub fn finish_array(
         format!("{{\n    \"lb_row_idx\": 0,\n    \"max_valid_row_idx_in_array\": {max_row}\n}}");
     let columns =
         format!("{{\n    \"min_column\": {min_column},\n    \"max_column\": {max_column}\n}}");
-    // Claim this new array's metadata directory exclusively before publishing
-    // either file, so a repeated finish cannot append a second row range.
+    if first_row > 0 {
+        if !dir.symlink_metadata()?.is_dir()
+            || fs::read(dir.join("genomicsdb_column_bounds.json"))? != columns.as_bytes()
+        {
+            return Err(invalid("GenomicsDB column bounds changed between batches"));
+        }
+        return write_new(&row_file, rows.as_bytes());
+    }
     create_dir(&dir)?;
     write_new(&row_file, rows.as_bytes())?;
     write_new(

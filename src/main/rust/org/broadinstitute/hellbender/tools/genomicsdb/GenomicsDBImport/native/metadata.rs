@@ -28,6 +28,7 @@ pub struct HeaderMappings {
     indices: HashMap<String, String>,
     header: String,
     vid_map: String,
+    standard_layout: bool,
 }
 
 pub struct ImportFiles<'a> {
@@ -191,7 +192,8 @@ pub(crate) fn initialize_mappings(
         VCFUtils::smartMergeHeaders(&mut headers, true).map_err(invalid)?
     };
     lines.extend(defaults);
-    let (dictionary, vid_map) = vid_map::generate_vid_map_from_merged_header(&lines)?;
+    let (dictionary, vid_map, standard_layout) =
+        vid_map::generate_vid_map_from_merged_header(&lines)?;
     if bypass_feature_reader && !indices.is_empty() {
         return Err(invalid("Indices were specified for some VCFs in the sample name map file, but --bypass-feature-reader was also specified. Specifying explicit indices is not supported when running with --bypass-feature-reader"));
     }
@@ -216,6 +218,7 @@ pub(crate) fn initialize_mappings(
         indices,
         header,
         vid_map,
+        standard_layout,
     })
 }
 
@@ -267,6 +270,18 @@ fn write_new(path: &Path, contents: &str) -> io::Result<()> {
     let mut f = OpenOptions::new().write(true).create_new(true).open(path)?;
     f.write_all(contents.as_bytes())?;
     f.flush()
+}
+
+pub(crate) fn create_workspace(path: &Path) -> io::Result<()> {
+    rugatk_genomicsdb::genomicsdb::array_metadata::create_workspace(path).map_err(|e| {
+        if e.kind() == io::ErrorKind::AlreadyExists {
+            // Storage distinguishes a workspace, a plain directory
+            // and an existing file before returning this error.
+            e
+        } else {
+            invalid(format!("Error creating GenomicsDB workspace: {}", path.display()))
+        }
+    })
 }
 
 impl HeaderMappings {
@@ -325,8 +340,7 @@ impl HeaderMappings {
             ));
         }
         let ws = std::path::absolute(input.workspace)?;
-        let workspace = ws
-            .to_str()
+        ws.to_str()
             .ok_or_else(|| invalid("Non-UTF8 workspace path"))?;
         let vid_path = ws.join("vidmap.json");
         let batch_size = if input.batch_size == 0 {
@@ -353,14 +367,11 @@ impl HeaderMappings {
             let reader = streams
                 .as_ref()
                 .ok_or_else(|| invalid("Rust storage requires FeatureReader input"))?;
-            if input.intervals.len() != 1
-                || batch_size != n
-                || input.consolidate
-                || input.shared_posix
-                || !input.workspace.is_absolute()
-                || input.max_intervals_in_parallel != 1
-            {
-                return Err(io::Error::new(io::ErrorKind::Unsupported,"Rust storage supports a new absolute local workspace with one interval and one batch"));
+            if input.consolidate || input.shared_posix || !input.workspace.is_absolute() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "Rust storage requires a new absolute local workspace without consolidation",
+                ));
             }
             let plan = super::Plan::new(
                 input.workspace,
@@ -368,25 +379,23 @@ impl HeaderMappings {
                 &input.intervals[0],
                 self.samples.len(),
             )?;
-            rugatk_genomicsdb::genomicsdb::array_metadata::create_workspace(&ws).map_err(|e| {
-                if e.kind() == io::ErrorKind::AlreadyExists {
-                    let suffix = if ws.is_dir() {
-                        ""
-                    } else {
-                        " and is not a directory"
-                    };
-                    invalid(format!(
-                        "Error creating GenomicsDB workspace: {workspace} already exists{suffix}"
-                    ))
-                } else {
-                    e
-                }
-            })?;
+            // Resolve the extended layout and reject unsupported fields
+            // before creating any workspace entries.
+            let plan = if self.standard_layout {
+                plan
+            } else {
+                plan.with_vid_map(&self.vid_map)?
+            };
+            create_workspace(&ws)?;
             write_new(&vid_path, &self.vid_map)?;
             write_new(&ws.join("vcfheader.vcf"), &self.header)?;
-            reader.rank(&plan, 0, 0, i64::from(n - 1))?;
-            let mut callback = on_batch;
-            callback(1, 1)?;
+            reader.iterateOverSamplesInBatches(
+                &plan,
+                &self.dictionary,
+                input.max_intervals_in_parallel,
+                batch_size,
+                on_batch,
+            )?;
         }
         write_new(&ws.join("callset.json"), &json)
     }

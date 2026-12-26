@@ -450,7 +450,11 @@ fn execute(args: &ParsedArguments) -> HtsResult<()> {
     lines.extend(getVCFAnnotationDescriptions(&annotations, false)?);
     let header = VCFHeader::fromMetaDataAndSamples(lines, samples).map_err(internal)?;
     let mut writer =
-        VariantWalkerBase::createVCFWriterWithDictionary(args, &mut Some(dict.clone()))?;
+        VariantWalkerBase::createVCFWriterWithDictionary(
+            args,
+            &mut Some(dict.clone()),
+            args.get("output").unwrap(),
+        )?;
     let status = writer
         .writeHeader(&header)
         .map_err(writerError)

@@ -9,6 +9,8 @@ use std::path::Path;
 
 #[derive(Debug)]
 pub struct QueryMetadata {
+    pub(crate) fields: super::vid_mapper::QueryFields,
+    pub(crate) batch_ends: Vec<usize>,
     pub(crate) array_name: String,
     pub(crate) contig: String,
     pub(crate) workspace: std::path::PathBuf,
@@ -213,6 +215,8 @@ pub(super) fn read_query_metadata(
     }
     header.push('\n');
     Ok(QueryMetadata {
+        fields: super::vid_mapper::QueryFields::parse(fields)?,
+        batch_ends: check_row_range(&workspace.join(array_name), rows.len())?,
         array_name: array_name.to_owned(),
         contig: contig.to_owned(),
         workspace: workspace.to_owned(),
@@ -223,10 +227,27 @@ pub(super) fn read_query_metadata(
     })
 }
 
-/// This reader handles only one complete all-rows partition. Sparse tile
-/// bounds alone cannot distinguish an empty sample from an absent one.
-pub(super) fn check_row_range(dir: &Path, samples: usize) -> io::Result<()> {
-    let mut valid = false;
+/// Fragment-free arrays still carry the full import interval. TileDB
+/// columns are zero-based offsets into the merged contig dictionary.
+pub(super) fn check_column_bounds(
+    dir: &Path,
+    offset: i64,
+    first: i64,
+    last: i64,
+) -> io::Result<()> {
+    let map = read_mapping(&dir.join("genomicsdb_meta_dir/genomicsdb_column_bounds.json"))?;
+    if offset.checked_add(first - 1) != Some(integer(&map, "min_column")?)
+        || offset.checked_add(last - 1) != Some(integer(&map, "max_column")?)
+    {
+        return Err(invalid("GenomicsDB column bounds do not match partition"));
+    }
+    Ok(())
+}
+
+/// Every batch of a fresh import writes one cumulative row bound,
+/// including batches without any cells. UUID order is immaterial.
+fn check_row_range(dir: &Path, samples: usize) -> io::Result<Vec<usize>> {
+    let mut ends = Vec::new();
     for file in fs::read_dir(dir.join("genomicsdb_meta_dir"))? {
         let file = file?;
         let name = file.file_name();
@@ -238,18 +259,17 @@ pub(super) fn check_row_range(dir: &Path, samples: usize) -> io::Result<()> {
         if map.get("lb_row_idx").is_none() && map.get("max_valid_row_idx_in_array").is_none() {
             continue;
         }
-        if valid
-            || integer(&map, "lb_row_idx")? != 0
-            || integer(&map, "max_valid_row_idx_in_array")? != samples as i64 - 1
-        {
+        let last = integer(&map, "max_valid_row_idx_in_array")?;
+        if integer(&map, "lb_row_idx")? != 0 || last >= samples as i64 || ends.len() >= samples {
             return Err(invalid(
                 "GenomicsDB partition does not match callset row range",
             ));
         }
-        valid = true;
+        ends.push(last as usize + 1);
     }
-    if !valid {
+    ends.sort_unstable();
+    if ends.last().copied() != Some(samples) || ends.windows(2).any(|pair| pair[0] == pair[1]) {
         return Err(invalid("Missing GenomicsDB row range"));
     }
-    Ok(())
+    Ok(ends)
 }

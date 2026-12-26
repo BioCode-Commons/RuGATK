@@ -21,11 +21,23 @@ fn read_error(e: std::io::Error) -> Failure {
 
 /// Borrowed location for the duration of a single apply call. For a
 /// by-variant traversal the interval is the original, unclipped record.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Location<'a> {
     pub contig: &'a str,
     pub start: i32,
     pub end: i32,
+}
+
+impl ruhtsjdk::htsjdk::samtools::util::Locatable for Location<'_> {
+    fn getContig(&self) -> Option<&str> {
+        Some(self.contig)
+    }
+    fn getStart(&self) -> i32 {
+        self.start
+    }
+    fn getEnd(&self) -> i32 {
+        self.end
+    }
 }
 
 pub struct VariantLocusWalker {
@@ -145,41 +157,42 @@ impl VariantLocusWalker {
                 });
             }
         };
-        let mut previous: Option<&SimpleInterval> = None;
-        for interval in intervals {
-            for (config, contig, lo, hi) in db.partitions_for(interval) {
-                reference_blocks::visit(config, contig, lo, hi, bcf, |record, header| {
-                    let (start, end, variant) = match record {
-                        Record::Variant(vc) => (vc.getStart(), vc.getEnd(), Some(*vc)),
-                        Record::Reference(span) => (span.start, span.end, None),
-                    };
-                    let chrom = variant.as_ref().map_or(contig, |vc| vc.getContig());
-                    if previous.is_some_and(|last| {
-                        last.getContig() == chrom
-                            && last.getStart() <= end
-                            && last.getEnd() >= start
-                    }) {
-                        return Ok(());
-                    }
-                    SimpleInterval::validatePositions(Some(chrom), start, end)
-                        .map_err(|e| Failure(3, e.to_string()))?;
-                    // A gendb stream is bound to the requested contig.
-                    if chrom != contig {
-                        let actual = chrom.to_owned();
-                        return apply(
-                            Location {
-                                contig: &actual,
-                                start,
-                                end,
-                            },
-                            variant,
-                            header,
-                        );
-                    }
-                    apply(Location { contig, start, end }, variant, header)
-                })?;
-            }
-            previous = Some(interval);
+        // GenomicsDBFeatureReader.iterator traverses the array folders in
+        // ChrArrayFolderComparator order. Only explicit interval queries
+        // use the reference dictionary's order.
+        let whole = intervals.is_empty().then(|| db.whole_partitions())
+            .into_iter().flatten().map(|(config, range)| {
+                let span = range.ok_or_else(|| Failure(69, "Expected contig partitions".into()))?;
+                Ok::<_, Failure>((config, span.getContig(), span.getStart(), span.getEnd(), None))
+            });
+        let queries = intervals.iter().enumerate().flat_map(|(index, interval)| {
+            let previous = index.checked_sub(1).map(|i| &intervals[i]);
+            db.partitions_for(interval).map(move |(config, contig, lo, hi)| {
+                Ok((config, contig, lo, hi, previous))
+            })
+        });
+        for query in whole.chain(queries) {
+            let (config, contig, lo, hi, previous) = query?;
+            reference_blocks::visit(config, contig, lo, hi, bcf, |record, header| {
+                let (start, end, variant) = match record {
+                    Record::Variant(vc) => (vc.getStart(), vc.getEnd(), Some(*vc)),
+                    Record::Reference(span) => (span.start, span.end, None),
+                };
+                let chrom = variant.as_ref().map_or(contig, |vc| vc.getContig());
+                if previous.is_some_and(|last| {
+                    last.getContig() == chrom && last.getStart() <= end && last.getEnd() >= start
+                }) {
+                    return Ok(());
+                }
+                SimpleInterval::validatePositions(Some(chrom), start, end)
+                    .map_err(|e| Failure(3, e.to_string()))?;
+                // A gendb stream is bound to the requested contig.
+                if chrom != contig {
+                    let actual = chrom.to_owned();
+                    return apply(Location { contig: &actual, start, end }, variant, header);
+                }
+                apply(Location { contig, start, end }, variant, header)
+            })?;
         }
         Ok(())
     }

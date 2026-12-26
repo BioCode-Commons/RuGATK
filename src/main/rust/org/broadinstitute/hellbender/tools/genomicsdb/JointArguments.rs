@@ -299,6 +299,8 @@ pub struct JointArguments {
     pub parsed: ParsedArguments<'static>,
     pub action: Action,
     pub add_output_vcf_command_line: bool,
+    pub interval_padding: i32,
+    pub interval_exclusion_padding: i32,
     pub quiet: bool,
     pub verbosity: &'static str,
 }
@@ -359,7 +361,36 @@ impl JointArguments {
     /// A more limited executor must check its own subset before opening files.
     /// Even an explicit false can affect the generated command line or a mutex.
     pub fn require_supported(&self, names: &[&str]) -> Result<(), ArgumentError> {
-        check_supported(self.tool, &self.parsed, names)
+        check_supported(self.tool, &self.parsed, names, &[])
+    }
+
+    /// GenomicsDBImport and GenotypeGVCFs both transform the resolved
+    /// intervals, after set operations, padding and exclusions.
+    #[cfg(feature = "jvm-free")]
+    pub(crate) fn traversal_intervals(
+        &self,
+        dictionary: &ruhtsjdk::htsjdk::samtools::SAMSequenceDictionary,
+        span: bool,
+    ) -> crate::failure::HtsResult<Vec<crate::simple_interval::SimpleInterval>> {
+        use crate::{failure::Failure, simple_interval::Locatable};
+        let specs = self.values("intervals").iter().map(String::as_str).collect::<Vec<_>>();
+        let resolved = crate::required_interval_argument_collection::resolveIntervals(
+            &specs, &self.parsed, dictionary,
+        )?;
+        if !span {
+            return Ok(resolved);
+        }
+        // Resolution returns dictionary order, so each contig has one run.
+        let mut spanning = Vec::new();
+        for run in resolved.chunk_by(|a, b| a.getContig() == b.getContig()) {
+            let sites = run.iter().map(|r| Some(r as &dyn Locatable));
+            if let Some(interval) = crate::interval_utils::getSpanningInterval(Some(sites))
+                .map_err(|err| Failure(3, err.to_string()))?
+            {
+                spanning.push(interval);
+            }
+        }
+        Ok(spanning)
     }
 }
 
@@ -367,12 +398,13 @@ fn check_supported(
     tool: &str,
     args: &ParsedArguments<'_>,
     names: &[&str],
+    extra: &[&str],
 ) -> Result<(), ArgumentError> {
     let options: Vec<_> = args
         .names()
         .filter(|n| {
             !matches!(*n, "arguments_file" | "help" | "version" | "showHidden")
-                && !names.contains(n)
+                && !names.contains(n) && !extra.contains(n)
         })
         .map(|name| format!("--{name}"))
         .collect();
@@ -417,6 +449,8 @@ const IMPORT_OPTIONS: &[&str] = &[
 ];
 const GENOTYPE_OPTIONS: &[&str] = &[
     "tmp-dir",
+    "use-jdk-deflater",
+    "use-jdk-inflater",
     "create-output-variant-index",
     "create-output-variant-md5",
     "lenient",
@@ -451,16 +485,12 @@ const GENOTYPE_OPTIONS: &[&str] = &[
     "verbosity",
 ];
 
-// Only the local VCF input path resolves interval-list files and excludes
-// against the driving VCF dictionary. Keep the workspace contract separate.
-const LOCAL_GENOTYPE_OPTIONS: &[&str] = &[
+const INTERVAL_OPTIONS: &[&str] = &[
     "exclude-intervals",
     "interval-set-rule",
     "interval-padding",
     "interval-exclusion-padding",
     "interval-merging-rule",
-    "use-jdk-deflater",
-    "use-jdk-inflater",
 ];
 
 fn integer(p: &ParsedArguments<'_>, name: &str, default: i32) -> Result<i32, ArgumentError> {
@@ -710,15 +740,30 @@ pub fn parse(tool: &str, args: &[String]) -> Result<JointArguments, ArgumentErro
         other => return Err(ArgumentError::UnknownTool(other.into())),
     };
     let parsed = CommandLineArgumentParser::new(fields).parseArguments(args)?;
+    let mut interval_padding = 0;
+    let mut interval_exclusion_padding = 0;
     let action = if parsed.get("help") == Some("true") {
         Action::Help
     } else if parsed.get("version") == Some("true") {
         Action::Version
     } else {
-        if tool == "GenotypeGVCFs" && parsed.get("variant").is_some_and(|v| !v.starts_with("gendb://")) {
-            check_supported(tool, &parsed, &[allowed, LOCAL_GENOTYPE_OPTIONS].concat())?;
+        if cfg!(feature = "jvm-free") {
+            check_supported(tool, &parsed, allowed, INTERVAL_OPTIONS)?;
+            interval_padding = integer(&parsed, "interval-padding", 0)?;
+            interval_exclusion_padding = integer(&parsed, "interval-exclusion-padding", 0)?;
+            for (name, kind, values) in [
+                ("interval-set-rule", "IntervalSetRule", ["UNION", "INTERSECTION"]),
+                ("interval-merging-rule", "IntervalMergingRule", ["ALL", "OVERLAPPING_ONLY"]),
+            ] {
+                if let Some(raw) = parsed.get(name).filter(|raw| !values.contains(raw)) {
+                    return Err(ArgumentError::bad(name, raw, format!(
+                        "'{raw}' is not a valid value for {kind}. Allowed values are Possible values: {{{}}} ",
+                        values.join(", ")
+                    )));
+                }
+            }
         } else {
-            check_supported(tool, &parsed, allowed)?;
+            check_supported(tool, &parsed, allowed, &[])?;
         }
         if tool == "GenomicsDBImport" {
             Action::Import(parse_import(&parsed)?)
@@ -740,6 +785,8 @@ pub fn parse(tool: &str, args: &[String]) -> Result<JointArguments, ArgumentErro
     Ok(JointArguments {
         tool,
         action,
+        interval_padding,
+        interval_exclusion_padding,
         verbosity,
         add_output_vcf_command_line: parsed.get("add-output-vcf-command-line") != Some("false"),
         quiet: parsed.get("QUIET") == Some("true"),

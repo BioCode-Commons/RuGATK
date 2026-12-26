@@ -22,7 +22,7 @@ cargo build --release --locked --target-dir target/jvm-free --bin gatk-rs \
 RUGATK_BACKEND=jvm-free python3 gatk --list
 ```
 
-This backend runs local commands with selected options and has no Java fallback. Set `RUGATK_BIN` to select a different executable. The [GenomicsDB subset](GenomicsDB/README.md) covers new single-interval germline workspaces and joint genotyping. It uses Rust implementations of the storage and query operations.
+This backend runs local commands with selected options and has no Java fallback. Set `RUGATK_BIN` to select a different executable. The [GenomicsDB subset](GenomicsDB/README.md) covers new local germline workspaces with one or more interval partitions and joint genotyping. It uses Rust implementations of the storage and query operations.
 
 Commands ending in `Spark` run locally. Cluster execution and R charts are unavailable. `CreateReadCountPanelOfNormals` supports zero eigensamples or a single retained sample, with up to 253 HDF5 chunks. The `apache-bzip2` feature uses RuPicard's port of the Commons Compress 1.26.2 writer for CRAM output.
 

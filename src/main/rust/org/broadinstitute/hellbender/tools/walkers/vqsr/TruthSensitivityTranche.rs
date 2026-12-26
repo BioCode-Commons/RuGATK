@@ -49,3 +49,7 @@ impl TruthSensitivityTranche {
         "# Variant quality score tranches file\n# Version number 5\ntargetTruthSensitivity,numKnown,numNovel,knownTiTv,novelTiTv,minVQSLod,filterName,model,accessibleTruthSites,callsAtTruthSites,truthSensitivity\n"
     }
 }
+
+#[cfg(feature = "jvm-free")]
+#[path = "TruthSensitivityTranche/native.rs"]
+pub(crate) mod native;

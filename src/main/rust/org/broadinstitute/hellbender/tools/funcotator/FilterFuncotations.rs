@@ -15,7 +15,7 @@ mod freq;
 #[path = "FuncotationMap.rs"]
 mod funcotation_map;
 #[path = "FuncotatorUtils.rs"]
-mod funcotator_utils;
+pub(crate) mod funcotator_utils;
 #[path = "filtrationRules/AlleleFrequencyGnomadUtils.rs"]
 mod gnomad;
 #[path = "filtrationRules/ArHetvarFilter.rs"]

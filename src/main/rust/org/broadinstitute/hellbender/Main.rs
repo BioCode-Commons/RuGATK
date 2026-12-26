@@ -133,6 +133,10 @@ pub fn mainEntry() -> ExitCode {
             #[cfg(feature = "gkl-bgzf")]
             "FilterFuncotations",
             #[cfg(feature = "gkl-bgzf")]
+            "FuncotateSegments",
+            #[cfg(feature = "gkl-bgzf")]
+            "Funcotator",
+            #[cfg(feature = "gkl-bgzf")]
             "SVStratify",
             #[cfg(feature = "gkl-bgzf")]
             "CombineGVCFs",
@@ -234,6 +238,10 @@ pub fn mainEntry() -> ExitCode {
             "JointGermlineCNVSegmentation" => return crate::joint_germline_cnv_segmentation::run_os(args),
             #[cfg(feature = "gkl-bgzf")]
             "FilterFuncotations" => return crate::filter_funcotations::run_os(args),
+            #[cfg(feature = "gkl-bgzf")]
+            "FuncotateSegments" => return crate::funcotate_segments::run_os(args),
+            #[cfg(feature = "gkl-bgzf")]
+            "Funcotator" => return crate::funcotate_segments::variant::run_os(args),
             #[cfg(feature = "gkl-bgzf")]
             "SVStratify" => return crate::sv_stratify::run_os(args),
             #[cfg(feature = "gkl-bgzf")]

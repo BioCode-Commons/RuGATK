@@ -4,13 +4,14 @@ use crate::{
     alignment_utils::leftAlignIndels,
     cigar_utils::operation,
     failure::{Failure, HtsResult},
-    queryname_sam::{exception, sam_error, writer_error},
+    gatk_read_writer::GATKReadWriter,
+    queryname_sam::{exception, sam_error},
     read_walker_native::{mapped, sam::SAMWriterReadWalker},
     reference_context_native::ReferenceContext,
 };
 use ruhtsjdk::htsjdk::{
     io::{HtsPath, IOPath},
-    samtools::{Cigar, CigarElement, CigarOperator, FactorySAMFileWriter, SAMRecord},
+    samtools::{Cigar, CigarElement, CigarOperator, SAMRecord},
 };
 use rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments;
 
@@ -39,13 +40,12 @@ impl SAMWriterReadWalker for LeftAlignIndels {
 
     fn apply(
         &mut self,
-        writer: &mut FactorySAMFileWriter<'static>,
+        writer: &mut impl GATKReadWriter,
         mut read: SAMRecord,
     ) -> HtsResult<()> {
         if !mapped(&read) || read.getCigarLength().map_err(sam_error)? <= 1 {
-            return writer.addAlignment(read).map_err(|error| {
+            return writer.addRead(read).inspect_err(|_| {
                 self.write_failed = true;
-                writer_error(error)
             });
         }
         let cigar = read.getCigar().map_err(sam_error)?;
@@ -79,9 +79,8 @@ impl SAMWriterReadWalker for LeftAlignIndels {
             read.setAlignmentStart(start);
             read.setReadUnmappedFlag(false);
         }
-        writer.addAlignment(read).map_err(|error| {
+        writer.addRead(read).inspect_err(|_| {
             self.write_failed = true;
-            writer_error(error)
         })
     }
 }

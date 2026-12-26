@@ -59,6 +59,14 @@ fn processAlignments(args: &ParsedArguments) -> HtsResult<()> {
     }
     let spec = HtsPath::new(args.get("reference").ok_or("Missing reference")?).map_err(user)?;
     let path = spec.toPath().map_err(user)?;
+    if !spec.isFasta() {
+        // Spark validates the reference and CRAM compatibility first. Even
+        // a valid two-bit reference is subsequently rejected by this
+        // walker's FASTA-only addReferenceFilesForSpark step.
+        crate::gatk_spark_tool::GATKSparkTool::initializeReference(&spec)?;
+        let input = HtsPath::new(&args.values("input")[0]).map_err(user)?;
+        crate::reads_spark_source::ReadsSparkSource::checkCramReference(&input, Some(path))?;
+    }
     let mut reference = ReferenceContext::new(path)?;
     let mut source = ReadsPathDataSource::new(args, Some(path))?;
     if args.get("read-validation-stringency") == Some("STRICT") {

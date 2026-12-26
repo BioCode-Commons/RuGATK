@@ -151,6 +151,29 @@ impl<'a, R: PileupRead + ?Sized> PileupElement<'a, R> {
     fn isImmediatelyBefore(&self, op: u8) -> Result<bool, CigarIndexError> {
         Ok(self.atEndOfCurrentCigar() && self.getAdjacentOperator(Direction::Next)? == Some(op))
     }
+    /// Match the Java getNextIndelCigarElement precedence. An insertion
+    /// between this base and the next deletion does not hide that deletion.
+    pub fn getLengthOfImmediatelyFollowingIndel(&self) -> Result<i32, CigarIndexError> {
+        if !self.atEndOfCurrentCigar() {
+            return Ok(0);
+        }
+        if !self.isDeletion() {
+            if let Some(next) = self.getNextOnGenomeCigarElement()? {
+                if next.operator == b'D' {
+                    return Ok(next.length);
+                }
+            }
+        }
+        let index = self.current_cigar_offset.wrapping_add(1);
+        if index >= 0 && index < self.read.numCigarElements() {
+            let adjacent = self.read.getCigarElement(index)?;
+            if adjacent.operator == b'I' {
+                return Ok(adjacent.length);
+            }
+        }
+        Ok(0)
+    }
+
     pub fn isAfterInsertion(&self) -> Result<bool, CigarIndexError> {
         self.isImmediatelyAfter(b'I')
     }

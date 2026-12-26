@@ -5,6 +5,10 @@ use crate::{
     gatk_tool_native::sequences,
     read_walker_native::{self, library, Filter},
     reads_spark_source::ReadsSparkSource,
+    reference_multi_spark_source::ReferenceMultiSparkSource,
+    reference_spark_source::ReferenceSparkSource,
+    reference_two_bit_spark_source::ReferenceTwoBitSparkSource,
+    reference_window_functions::{IdentityFunction, IDENTITY_FUNCTION},
     required_interval_argument_collection::resolveIntervals,
     sequence_dictionary_utils::validateDictionaries,
     simple_interval::SimpleInterval,
@@ -12,7 +16,7 @@ use crate::{
 };
 use ruhtsjdk::htsjdk::{
     io::{HtsPath, IOPath},
-    samtools::{reference::ReferenceSequenceFileFactory as Fasta, SAMSequenceDictionary},
+    samtools::SAMSequenceDictionary,
 };
 use rupicard_barclay::argparser::command_line_argument_parser::{
     ArgumentSpec as Spec, CommandLineArgumentParser, ParsedArguments,
@@ -78,20 +82,22 @@ pub(crate) struct GATKSparkTool<'a> {
 }
 
 impl<'a> GATKSparkTool<'a> {
-    // ReferenceFileSparkSource obtains the dictionary through HTSJDK's
-    // factory. A read-only statistics job needs no indexed base lookup.
-    pub(crate) fn initializeReference(raw: &str, path: &Path) -> HtsResult<SAMSequenceDictionary> {
-        if !path.exists() {
-            return Err(user(format!(
-                "The specified fasta file ({raw}) does not exist."
-            )));
+    fn getReferenceWindowFunction() -> IdentityFunction {
+        IDENTITY_FUNCTION
+    }
+
+    // Dictionary-only jobs do not require an indexed base lookup.
+    pub(crate) fn initializeReference(spec: &HtsPath) -> HtsResult<(&Path, SAMSequenceDictionary)> {
+        if ReferenceTwoBitSparkSource::isTwoBit(spec) {
+            let path = spec.toPath().map_err(user)?;
+            return Ok((path, ReferenceTwoBitSparkSource::dictionaryOnly(spec)?));
         }
-        let mut reference = Fasta::getReferenceSequenceFile(path).map_err(user)?;
-        let dict = reference.getSequenceDictionary().cloned();
-        reference.close().map_err(user)?;
-        dict.ok_or_else(||user(format!(
+        let source = ReferenceMultiSparkSource::new(spec, Self::getReferenceWindowFunction())?;
+        let raw = spec.getRawInputString();
+        let dict = source.getReferenceSequenceDictionary(None)?.ok_or_else(||user(format!(
             "Fasta dict file for reference {raw} does not exist. Please see https://gatk.broadinstitute.org/hc/articles/360035531652-FASTA-Reference-genome-format for help creating it."
-        )))
+        )))?;
+        Ok((source.getReferencePath(), dict))
     }
 
     pub(crate) fn initializeIntervals(
@@ -129,16 +135,13 @@ impl<'a> GATKSparkTool<'a> {
             .map(HtsPath::new)
             .transpose()
             .map_err(user)?;
-        let path = source
-            .as_ref()
-            .map(IOPath::toPath)
-            .transpose()
-            .map_err(user)?;
-        let reference = args
-            .get("reference")
-            .zip(path)
-            .map(|(raw, p)| Self::initializeReference(raw, p))
-            .transpose()?;
+        let (path, reference) = match source.as_ref() {
+            Some(spec) => {
+                let (path, dict) = Self::initializeReference(spec)?;
+                (Some(path), Some(dict))
+            }
+            None => (None, None),
+        };
         if args.values("input").len() > 1 {
             return Err(user(
                 "Sorry, we only support a single reads input for for this spark tool.",

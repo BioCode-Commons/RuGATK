@@ -5,13 +5,14 @@
 use crate::{
     failure::{Failure, HtsResult},
     interval_argument_collection_native::IntervalArgumentCollection,
+    path_line_iterator::PathLineIterator,
     simple_interval::SimpleInterval,
     variant_walker::native::user,
 };
 use ruhtsjdk::htsjdk::{
     io::{HtsPath, IOPath},
     samtools::{
-        util::{BufferedLineReader, IOUtil, Interval, Locatable},
+        util::{IOUtil, Interval, Locatable},
         SAMSequenceDictionary,
     },
     tribble::{
@@ -343,22 +344,22 @@ fn expandIntervals<'a>(
                 sequence.getSequenceName().is_none_or(|name| !name.contains(':')));
             featureFileToIntervals(spec, VCFIntervalCodec::default(), dictionary, &mut intervals, joinAdjacent)?;
         } else {
-            let file = IOUtil::openFileForReading(path)
-                .map_err(|_| user(format!("Error reading {}", source.getURIString())))?;
-            let mut reader = BufferedLineReader::new(file);
-            while let Some(line) = reader.readLine().map_err(|error| {
-                let text = error.to_string();
-                let reason = text.split(" (os error ").next().unwrap_or(&text);
-                user(format!(
-                    "File {} is malformed: Interval file could not be parsed as a GATK interval file caused by java.io.IOException: {reason}",
-                    source.getURIString()
-                ))
-            })? {
+            let mut reader = PathLineIterator::new(&source)?;
+            for item in reader.iterator() {
+                let line = item.map_err(|error| {
+                    let reason = error.1.strip_prefix("java.io.UncheckedIOException: ")
+                        .unwrap_or(&error.1);
+                    user(format!(
+                        "File {} is malformed: Interval file could not be parsed as a GATK interval file caused by {reason}",
+                        source.getURIString()
+                    ))
+                })?;
                 let trimmed = line.trim_matches(|c: char| c <= ' ');
                 if !trimmed.is_empty() {
                     intervals.push(if trimmed.len() == line.len() { line } else { trimmed.to_owned() });
                 }
             }
+            reader.close();
         }
         if text && intervals.len() == before {
             return Err(user(format!(

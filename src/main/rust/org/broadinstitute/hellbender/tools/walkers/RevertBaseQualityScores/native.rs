@@ -1,11 +1,12 @@
 //! RevertBaseQualityScores.java. Preserve the OQ attribute when restoring qualities.
 use crate::{
     failure::{Failure, HtsResult},
-    queryname_sam::{sam_error, writer_error},
+    gatk_read_writer::GATKReadWriter,
+    queryname_sam::sam_error,
     read_utils_native::getOriginalBaseQualities,
     read_walker_native::sam::SAMWriterReadWalker,
 };
-use ruhtsjdk::htsjdk::samtools::{FactorySAMFileWriter, SAMRecord};
+use ruhtsjdk::htsjdk::samtools::SAMRecord;
 use rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments;
 
 pub(crate) struct RevertBaseQualityScores;
@@ -20,7 +21,7 @@ impl SAMWriterReadWalker for RevertBaseQualityScores {
 
     fn apply(
         &mut self,
-        writer: &mut FactorySAMFileWriter<'static>,
+        writer: &mut impl GATKReadWriter,
         mut read: SAMRecord,
     ) -> HtsResult<()> {
         let Some(qualities) = getOriginalBaseQualities(&read)? else {
@@ -30,6 +31,6 @@ impl SAMWriterReadWalker for RevertBaseQualityScores {
             )));
         };
         read.setBaseQualitiesArray(qualities);
-        writer.addAlignment(read).map_err(writer_error)
+        writer.addRead(read)
     }
 }

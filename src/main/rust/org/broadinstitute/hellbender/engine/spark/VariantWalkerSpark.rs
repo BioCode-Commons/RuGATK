@@ -11,7 +11,7 @@ use crate::{
 };
 use ruhtsjdk::htsjdk::{
     io::{HtsPath, IOPath},
-    samtools::SAMSequenceDictionary,
+    samtools::{reference::ReferenceSequenceFileFactory, SAMSequenceDictionary},
     tribble::index::{Index, IndexFactory},
     variant::{
         variantcontext::VariantContext,
@@ -72,12 +72,14 @@ pub(crate) fn runPipeline(args: &ParsedArguments) -> HtsResult<()> {
 impl VariantWalkerSpark {
     fn initializeVariants(args: &ParsedArguments, variantShardSize: i32) -> HtsResult<Self> {
         let drivingVariantFile = args.get("variant").ok_or("Missing variant input")?;
-        let reference = args
+        let spec = args
             .get("reference")
-            .map(|raw| {
-                let spec = HtsPath::new(raw).map_err(user)?;
-                GATKSparkTool::initializeReference(raw, spec.toPath().map_err(user)?)
-            })
+            .map(HtsPath::new)
+            .transpose()
+            .map_err(user)?;
+        let reference = spec
+            .as_ref()
+            .map(|spec| GATKSparkTool::initializeReference(spec).map(|(_, dictionary)| dictionary))
             .transpose()?;
         let (mut reader, header) = VariantsSparkSource::getHeader(drivingVariantFile)?;
         let dictionary = Self::getBestAvailableSequenceDictionary(&header, reference)?;
@@ -87,6 +89,15 @@ impl VariantWalkerSpark {
                 69,
                 "Unmapped Spark variant intervals are unavailable.".into(),
             ));
+        }
+        // VariantWalkerSpark.runTool broadcasts the local FASTA and
+        // companion files. Even if initialization read a two-bit dictionary,
+        // addReferenceFilesForSpark still asks HTSJDK for a FASTA suffix.
+        if let Some(spec) = spec {
+            ReferenceSequenceFileFactory::getDefaultDictionaryForReferenceSequence(
+                spec.toPath().map_err(user)?
+            )
+            .map_err(|error| Failure(3, error.toString()))?;
         }
         if variantShardSize < 1 {
             return Err(Failure(

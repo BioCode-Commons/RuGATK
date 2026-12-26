@@ -1,8 +1,8 @@
 //! PrintReads.java. Forward only reads that passed the ReadWalker filters.
 use crate::{
-    failure::HtsResult, queryname_sam::writer_error, read_walker_native::sam::SAMWriterReadWalker,
+    failure::HtsResult, gatk_read_writer::GATKReadWriter, read_walker_native::sam::SAMWriterReadWalker,
 };
-use ruhtsjdk::htsjdk::samtools::{FactorySAMFileWriter, SAMRecord};
+use ruhtsjdk::htsjdk::samtools::SAMRecord;
 
 pub(crate) struct PrintReads;
 impl SAMWriterReadWalker for PrintReads {
@@ -15,9 +15,9 @@ impl SAMWriterReadWalker for PrintReads {
 
     fn apply(
         &mut self,
-        writer: &mut FactorySAMFileWriter<'static>,
+        writer: &mut impl GATKReadWriter,
         read: SAMRecord,
     ) -> HtsResult<()> {
-        writer.addAlignment(read).map_err(writer_error)
+        writer.addRead(read)
     }
 }

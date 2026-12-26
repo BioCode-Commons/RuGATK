@@ -8,7 +8,7 @@ use crate::{
     mark_duplicates_scoring_strategy::MarkDuplicatesScoringStrategy,
     mark_duplicates_spark::{NO_OPTICAL_MARKER, OPTICAL_DUPLICATE_MARKER},
     mark_duplicates_spark_record::{
-        EmptyFragment, Fragment, MarkDuplicatesSparkRecord, Pair, PairedEnds,
+        EmptyFragment, Fragment, MarkDuplicatesSparkRecord, Pair, PairedEnds, Passthrough,
     },
     read_walker_native::mapped,
     reads_key::{KeyForFragment, KeyForPair, ReadEnd},
@@ -148,7 +148,7 @@ struct Groups<'a> {
     // Only the presence of an empty fragment is needed by splitByType.
     fragments: HashMap<KeyForFragment, Option<Vec<PairedEnds<'a>>>>,
     pairs: HashMap<KeyForPair, Vec<Pair<'a>>>,
-    passthrough: Vec<&'a str>,
+    passthrough: Vec<Passthrough<'a>>,
 }
 impl<'a> Groups<'a> {
     fn splitByType(&mut self, record: MarkDuplicatesSparkRecord<'a>) {
@@ -167,7 +167,7 @@ impl<'a> Groups<'a> {
                 }
             }
             R::Pair(pair) => self.pairs.entry(pair.key).or_default().push(pair),
-            R::Passthrough(name) => self.passthrough.push(name),
+            R::Passthrough(record) => self.passthrough.push(record),
         }
     }
 }
@@ -204,8 +204,12 @@ fn best<'a, 'name: 'a>(
     Ok(winner.ok_or("Empty duplicate group")?.0)
 }
 
-fn put(result: &mut HashMap<String, i32>, name: &str, count: i32) -> HtsResult<()> {
-    if result.insert(name.to_owned(), count).is_some() {
+// KnownIndexPartitioner sends a winning read name back to the input
+// partition. Duplicate-name detection happens within that partition.
+type Partition = HashMap<String, i32>;
+
+fn put(result: &mut [Partition], partitionIndex: usize, name: &str, count: i32) -> HtsResult<()> {
+    if result[partitionIndex].insert(name.to_owned(), count).is_some() {
         return Err(Failure(3,format!("org.broadinstitute.hellbender.exceptions.GATKException: Detected multiple mark duplicate records objects corresponding to read with name '{name}', this could be the result of the file sort order being incorrect or that a previous tool has let readnames span multiple partitions")));
     }
     Ok(())
@@ -217,7 +221,7 @@ fn countOpticalDuplicates(
     orientation: Option<i8>,
     finder: &OpticalDuplicateFinder,
     mark: bool,
-    result: &mut HashMap<String, i32>,
+    result: &mut [Partition],
 ) -> HtsResult<i32> {
     let selected = || {
         pairs
@@ -235,7 +239,7 @@ fn countOpticalDuplicates(
         if duplicate {
             count += 1;
             if mark {
-                put(result, p.ends.name, OPTICAL_DUPLICATE_MARKER)?;
+                put(result, p.ends.getPartitionIndex(), p.ends.name, OPTICAL_DUPLICATE_MARKER)?;
             }
         }
     }
@@ -246,10 +250,10 @@ fn handlePairs(
     pairs: &mut [Pair],
     finder: &mut OpticalDuplicateFinder,
     mark: bool,
-    result: &mut HashMap<String, i32>,
+    result: &mut [Partition],
 ) -> HtsResult<()> {
     if pairs.len() == 1 {
-        return put(result, pairs[0].ends.name, 0);
+        return put(result, pairs[0].ends.getPartitionIndex(), pairs[0].ends.name, 0);
     }
     let winner = best(pairs.iter_mut().map(|p| &mut p.ends), finder)?;
     let has = |orientation| {
@@ -263,25 +267,31 @@ fn handlePairs(
     } else {
         countOpticalDuplicates(pairs, winner, None, finder, mark, result)?
     };
-    put(result, pairs[winner].ends.name, count)
+    put(result, pairs[winner].ends.getPartitionIndex(), pairs[winner].ends.name, count)
+}
+
+fn handlePassthroughs(records: Vec<Passthrough>, result: &mut [Partition]) -> HtsResult<()> {
+    for record in records {
+        put(result, record.getPartitionIndex(), record.getName(), NO_OPTICAL_MARKER)?;
+    }
+    Ok(())
 }
 
 fn markDuplicateRecords(
     groups: Groups,
+    numPartitions: usize,
     finder: &mut OpticalDuplicateFinder,
     markOptical: bool,
-) -> HtsResult<HashMap<String, i32>> {
-    let mut result = HashMap::new();
+) -> HtsResult<Vec<Partition>> {
+    let mut result = vec![Partition::new(); numPartitions];
     for mut fragments in groups.fragments.into_values().flatten() {
         let winner = best(fragments.iter_mut(), finder)?;
-        put(&mut result, fragments[winner].name, NO_OPTICAL_MARKER)?;
+        put(&mut result, fragments[winner].getPartitionIndex(), fragments[winner].name, NO_OPTICAL_MARKER)?;
     }
     for mut pairs in groups.pairs.into_values() {
         handlePairs(&mut pairs, finder, markOptical, &mut result)?;
     }
-    for name in groups.passthrough {
-        put(&mut result, name, NO_OPTICAL_MARKER)?;
-    }
+    handlePassthroughs(groups.passthrough, &mut result)?;
     Ok(result)
 }
 
@@ -290,51 +300,61 @@ pub(crate) fn transformToDuplicateNames(
     strategy: MarkDuplicatesScoringStrategy,
     finder: &mut OpticalDuplicateFinder,
     reads: &[SAMRecord],
+    partitions: &[usize],
     markOptical: bool,
-) -> HtsResult<HashMap<String, i32>> {
+) -> HtsResult<Vec<Partition>> {
     use MarkDuplicatesSparkRecord as R;
     let groupIndex = getHeaderReadGroupIndexMap(header)?;
     let libraries = constructLibraryIndex(header)?;
     let mut groups = Groups::default();
-    let mut mappedReads = reads.iter().filter(|read| mapped(read)).peekable();
+    let mut input = reads;
     let mut paired = Vec::with_capacity(2);
-    while let Some(first) = mappedReads.peek() {
-        let name = first.getReadName().ok_or("Null read name")?;
-        let mut primary = 0usize;
-        paired.clear();
-        while mappedReads
-            .peek()
-            .is_some_and(|read| read.getReadName() == Some(name))
-        {
-            let read = mappedReads.next().ok_or("Missing grouped read")?;
-            if read.getFlags() & (0x100 | 0x800) != 0 {
-                continue;
+    for (index, &size) in partitions.iter().enumerate() {
+        let partitionIndex = i32::try_from(index).map_err(|_| "Invalid Spark partition index")? as u32;
+        let (chunk, rest) = input.split_at_checked(size).ok_or("Invalid partition size")?;
+        input = rest;
+        let mut mappedReads = chunk.iter().filter(|read| mapped(read)).peekable();
+        while let Some(first) = mappedReads.peek() {
+            let name = first.getReadName().ok_or("Null read name")?;
+            let mut primary = 0usize;
+            paired.clear();
+            while mappedReads
+                .peek()
+                .is_some_and(|read| read.getReadName() == Some(name))
+            {
+                let read = mappedReads.next().ok_or("Missing grouped read")?;
+                if read.getFlags() & (0x100 | 0x800) != 0 {
+                    continue;
+                }
+                primary += 1;
+                let end = ReadEnd::fromMapped(read, header, &libraries)?;
+                if readHasMappedMate(read) {
+                    groups.splitByType(R::EmptyFragment(EmptyFragment::new(end)));
+                    paired.push((read, end));
+                } else {
+                    groups.splitByType(R::Fragment(Fragment::new(name, partitionIndex, read, end, strategy)?));
+                }
             }
-            primary += 1;
-            let end = ReadEnd::fromMapped(read, header, &libraries)?;
-            if readHasMappedMate(read) {
-                groups.splitByType(R::EmptyFragment(EmptyFragment::new(end)));
-                paired.push((read, end));
-            } else {
-                groups.splitByType(R::Fragment(Fragment::new(name, read, end, strategy)?));
+            if primary > 2 {
+                return Err(user(format!("MarkDuplicatesSpark only supports singleton fragments and pairs. We found the following group with >2 primary reads: ( {primary} number of reads).")));
             }
-        }
-        if primary > 2 {
-            return Err(user(format!("MarkDuplicatesSpark only supports singleton fragments and pairs. We found the following group with >2 primary reads: ( {primary} number of reads).")));
-        }
-        if primary == 0 || paired.len() == 1 {
-            groups.splitByType(R::Passthrough(name));
-        } else if paired.len() == 2 {
-            let rg = paired[0]
-                .0
-                .getStringAttribute(SAMTag::RG)
-                .map_err(user)?
-                .ok_or("Missing read group")?;
-            let index = *groupIndex.get(rg).ok_or("Missing read group index")?;
-            groups.splitByType(R::Pair(Pair::new(
-                name, paired[0], paired[1], strategy, index,
-            )?));
+            if primary == 0 || paired.len() == 1 {
+                groups.splitByType(R::getPassthrough(name, index));
+            } else if paired.len() == 2 {
+                let rg = paired[0]
+                    .0
+                    .getStringAttribute(SAMTag::RG)
+                    .map_err(user)?
+                    .ok_or("Missing read group")?;
+                let index = *groupIndex.get(rg).ok_or("Missing read group index")?;
+                groups.splitByType(R::Pair(Pair::new(
+                    name, partitionIndex, paired[0], paired[1], strategy, index,
+                )?));
+            }
         }
     }
-    markDuplicateRecords(groups, finder, markOptical)
+    if !input.is_empty() {
+        return Err("Incomplete partition sizes".into());
+    }
+    markDuplicateRecords(groups, partitions.len(), finder, markOptical)
 }

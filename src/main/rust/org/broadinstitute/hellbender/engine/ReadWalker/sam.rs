@@ -6,11 +6,13 @@ use super::{
 };
 use crate::{
     failure::{Failure, HtsResult},
-    queryname_sam::{createSAMWriter, exception, run_cli, writer_error},
+    gatk_read_writer::GATKReadWriter,
+    queryname_sam::{createSAMWriter, exception, run_cli},
+    sam_file_gatk_read_writer_native::SAMFileGATKReadWriter,
 };
 use ruhtsjdk::htsjdk::{
     io::{HtsPath, IOPath},
-    samtools::{FactorySAMFileWriter, SAMFileHeader, SAMRecord},
+    samtools::{SAMFileHeader, SAMRecord},
 };
 use rupicard_barclay::argparser::command_line_argument_parser::{
     ArgumentSpec as Spec, ParsedArguments,
@@ -166,21 +168,21 @@ pub(crate) trait SAMWriterReadWalker: Sized {
     fn onTraversalStart(
         header: &SAMFileHeader,
         args: &ParsedArguments<'_>,
-    ) -> HtsResult<FactorySAMFileWriter<'static>> {
+    ) -> HtsResult<SAMFileGATKReadWriter<'static>> {
         let header = header.tryClone().map_err(|e| exception(e.className(), e))?;
-        createSAMWriter(Self::TOOL, Self::PRESORTED, header, args)
+        createSAMWriter(Self::TOOL, Self::PRESORTED, header, args).map(SAMFileGATKReadWriter::new)
     }
     fn apply(
         &mut self,
-        writer: &mut FactorySAMFileWriter<'static>,
+        writer: &mut impl GATKReadWriter,
         read: SAMRecord,
     ) -> HtsResult<()>;
     fn writerFailed(&self) -> bool {
         false
     }
 
-    fn closeTool(writer: &mut FactorySAMFileWriter<'static>) -> HtsResult<()> {
-        writer.close().map_err(writer_error)
+    fn closeTool(writer: &mut impl GATKReadWriter) -> HtsResult<()> {
+        writer.close()
     }
 
     fn execute(args: &ParsedArguments<'_>) -> HtsResult<()> {

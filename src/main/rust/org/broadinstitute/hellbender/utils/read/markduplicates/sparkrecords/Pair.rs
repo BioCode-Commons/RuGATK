@@ -17,6 +17,7 @@ pub(crate) struct Pair<'a> {
 impl<'a> Pair<'a> {
     pub(crate) fn new(
         name: &'a str,
+        partitionIndex: u32,
         a: (&SAMRecord, ReadEnd),
         b: (&SAMRecord, ReadEnd),
         strategy: MarkDuplicatesScoringStrategy,
@@ -31,7 +32,7 @@ impl<'a> Pair<'a> {
         } else {
             (b, a)
         };
-        let mut ends = PairedEnds::new(name, score, first.1.reverse);
+        let mut ends = PairedEnds::new(name, partitionIndex, score, first.1.reverse);
         ends.location.readGroupIndex = rg;
         Ok(Self {
             ends,
@@ -41,7 +42,7 @@ impl<'a> Pair<'a> {
         })
     }
     pub(crate) fn getOrientationForOpticalDuplicates(&self) -> i8 {
-        let (r1, r2) = (self.ends.read1Reverse, self.read2Reverse);
+        let (r1, r2) = (self.ends.isRead1ReverseStrand(), self.read2Reverse);
         if self.wasFlipped {
             ReadEnds::getOrientationByte(r2, r1)
         } else {

@@ -10,15 +10,34 @@ mod fragment;
 mod location;
 #[path = "Pair.rs"]
 mod pair;
+#[path = "Passthrough.rs"]
+mod passthrough;
+pub use crate::reads_key::KeyForFragment;
 pub(crate) use empty_fragment::EmptyFragment;
 pub(crate) use ends::PairedEnds;
 pub(crate) use fragment::Fragment;
 pub(crate) use location::TransientFieldPhysicalLocation;
 pub(crate) use pair::Pair;
+pub use passthrough::Passthrough;
+
+#[allow(non_camel_case_types)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Type {
+    FRAGMENT,
+    PAIR,
+    PASSTHROUGH,
+    EMPTY_FRAGMENT,
+}
 
 pub(crate) enum MarkDuplicatesSparkRecord<'a> {
     EmptyFragment(EmptyFragment),
     Fragment(Fragment<'a>),
     Pair(Pair<'a>),
-    Passthrough(&'a str),
+    Passthrough(Passthrough<'a>),
+}
+
+impl<'a> MarkDuplicatesSparkRecord<'a> {
+    pub(crate) fn getPassthrough(name: &'a str, partitionIndex: usize) -> Self {
+        Self::Passthrough(Passthrough::new(name, partitionIndex))
+    }
 }

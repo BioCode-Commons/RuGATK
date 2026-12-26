@@ -27,6 +27,24 @@ pub(crate) struct ReadsSparkSource {
 }
 
 impl ReadsSparkSource {
+    pub(crate) fn checkCramReference<'p>(
+        input: &HtsPath,
+        reference: Option<&'p Path>,
+    ) -> HtsResult<Option<&'p Path>> {
+        let twoBit = reference.is_some_and(|path| {
+            path.as_os_str().as_encoded_bytes().ends_with(
+                crate::two_bit_reference::TWO_BIT_EXTENSION.as_bytes(),
+            )
+        });
+        if input.isCram() && twoBit {
+            return Err(user("A 2bit file cannot be used as a CRAM file reference"));
+        }
+        // A two-bit source belongs to the Spark traversal only. Supplying it
+        // to HTSJDK's CRAM reference factory would make even a BAM require
+        // a FASTA index.
+        Ok(if twoBit { None } else { reference })
+    }
+
     pub(crate) fn new(
         input: &str,
         args: &ParsedArguments,
@@ -53,6 +71,7 @@ impl ReadsSparkSource {
         index: Option<&str>,
     ) -> HtsResult<Self> {
         let spec = HtsPath::new(input).map_err(user)?;
+        let reference = Self::checkCramReference(&spec, reference)?;
         let path = spec.toPath().map_err(user)?;
         if !path.exists() {
             return Err(user(format!(

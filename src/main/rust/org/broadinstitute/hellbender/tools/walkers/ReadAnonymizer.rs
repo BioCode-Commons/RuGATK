@@ -3,13 +3,14 @@
 #![allow(non_snake_case)]
 use crate::{
     failure::{Failure, HtsResult},
-    queryname_sam::{exception, sam_error, writer_error},
+    gatk_read_writer::GATKReadWriter,
+    queryname_sam::{exception, sam_error},
     read_walker_native::{mapped, sam::SAMWriterReadWalker},
     reference_context_native::ReferenceContext,
 };
 use ruhtsjdk::htsjdk::{
     io::{HtsPath, IOPath},
-    samtools::{Cigar, CigarElement, CigarOperator, FactorySAMFileWriter, SAMRecord, SAMTagValue},
+    samtools::{Cigar, CigarElement, CigarOperator, SAMRecord, SAMTagValue},
 };
 use rupicard_barclay::argparser::command_line_argument_parser::{
     ArgumentSpec as Spec, ParsedArguments,
@@ -221,10 +222,10 @@ impl SAMWriterReadWalker for ReadAnonymizer {
 
     fn apply(
         &mut self,
-        writer: &mut FactorySAMFileWriter<'static>,
+        writer: &mut impl GATKReadWriter,
         read: SAMRecord,
     ) -> HtsResult<()> {
         let sanitizedRead = self.anonymizeRead(read)?;
-        writer.addAlignment(sanitizedRead).map_err(writer_error)
+        writer.addRead(sanitizedRead)
     }
 }

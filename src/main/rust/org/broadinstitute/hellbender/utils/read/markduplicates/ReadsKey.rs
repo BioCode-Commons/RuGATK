@@ -9,7 +9,26 @@ use ruhtsjdk::htsjdk::samtools::{SAMFileHeader, SAMRecord};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub(crate) struct KeyForFragment(i64);
+pub struct KeyForFragment(i64);
+
+impl KeyForFragment {
+    /// Java Objects.hash(keyValue) is Arrays.hashCode on one boxed Long.
+    pub fn hashCode(&self) -> i32 {
+        let longHash = (self.0 ^ (self.0 >> 32)) as i32;
+        31i32.wrapping_add(longHash)
+    }
+}
+
+impl std::fmt::Display for KeyForFragment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+pub(crate) fn hashKeyForPassthroughRead(name: &str) -> KeyForFragment {
+    use rupicard_jdk::java::lang::j_str::JStr;
+    KeyForFragment(i64::from(JStr::from(name).hashCode()))
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub(crate) struct KeyForPair(KeyForFragment, i64);

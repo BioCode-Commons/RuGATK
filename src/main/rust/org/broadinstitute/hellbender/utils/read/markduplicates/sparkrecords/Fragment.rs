@@ -14,6 +14,7 @@ pub(crate) struct Fragment<'a> {
 impl<'a> Fragment<'a> {
     pub(crate) fn new(
         name: &'a str,
+        partitionIndex: u32,
         read: &SAMRecord,
         end: ReadEnd,
         strategy: MarkDuplicatesScoringStrategy,
@@ -24,7 +25,7 @@ impl<'a> Fragment<'a> {
             i32::from(end.index as i16),
             end.library,
         );
-        let ends = PairedEnds::new(name, strategy.score(read)?, end.reverse);
+        let ends = PairedEnds::new(name, partitionIndex, strategy.score(read)?, end.reverse);
         Ok(Self { key, ends })
     }
 }

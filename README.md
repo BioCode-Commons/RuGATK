@@ -26,6 +26,8 @@ This backend runs local commands with selected options and has no Java fallback.
 
 For local structural variant VCFs, use `SVAnnotate`, `SVStratify`, `SVCluster`, `GroupedSVCluster` and `SVConcordance`. `JointGermlineCNVSegmentation` supports local inputs with pedigree annotations. `FilterFuncotations` filters VCFs already annotated by Funcotator. `CollectF1R2Counts` produces count archives for `LearnReadOrientationModel`.
 
+Enable `htsjdk-libdeflate` as described below to use `Funcotator` and `FuncotateSegments`. The local hg38 implementation supports GENCODE v27. `Funcotator` writes VCF and accepts selected simpleXSV and indexed VCF data sources. Reannotation of existing FUNCOTATION fields is unavailable. `FuncotateSegments` writes annotated segments and a gene list in SEG mode. The Rust library also contains Mutect2 components. The full Mutect2 command is still in development.
+
 `VCFComparator` compares actual and expected VCF or gVCF inputs. To write a plotting script with `VariantRecalibrator`, pass `--rscript-file` and `--dont-run-rscript true`. Run the script separately to generate plots.
 
 Commands ending in `Spark` run locally. Cluster execution and R charts are unavailable. `CreateReadCountPanelOfNormals` supports zero eigensamples or a single retained sample, with up to 253 HDF5 chunks. The `apache-bzip2` feature uses RuPicard's port of the Commons Compress 1.26.2 writer for CRAM output.

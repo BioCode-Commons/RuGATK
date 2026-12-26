@@ -89,7 +89,22 @@ fn getCommandLine(
             defaults.push((name, default));
             continue;
         }
-        for (value, tag) in args.values(name).iter().zip(args.tags(name)) {
+        let pairs = args.values(name).iter().zip(args.tags(name));
+        // BaseFuncotatorArgumentCollection declares these two options as
+        // HashSet<String>. List options, including annotation overrides,
+        // retain their command-line order and may contain duplicates.
+        let mut ordered = Vec::new();
+        let mut supplied = Some(pairs);
+        if matches!(tool, "FuncotateSegments" | "Funcotator")
+            && matches!(name, "exclude-field" | "transcript-list")
+        {
+            let mut set = rupicard_jdk::java::util::hash_map::StringValueMap::default();
+            for (value, tag) in supplied.take().unwrap() {
+                set.put(Some(JStr::from(value.as_str())), (value, tag));
+            }
+            ordered.extend(set.values().copied());
+        }
+        for (value, tag) in supplied.into_iter().flatten().chain(ordered) {
             // Barclay keeps the separator for a cleared scalar FeatureInput.
             if name == "dbsnp" && value == "null" && tag.is_none() {
                 command.push(' ');

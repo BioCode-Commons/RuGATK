@@ -1,4 +1,4 @@
-//! Numeric resource attributes used by CreateSomaticPanelOfNormals.
+//! Resource attributes, pileup likelihoods and active-region base qualities.
 #![allow(non_snake_case)]
 use crate::{failure::HtsResult, queryname_sam::exception};
 use ruhtsjdk::htsjdk::variant::variantcontext::{VariantAttribute as Value, VariantContext};
@@ -83,4 +83,363 @@ impl PileupMath {
         };
         Ok(betaEntropy+readSum*f64::from(repeatFactor))
     }
+}
+
+use crate::{
+    base_utils::{baseIndexToSimpleBase, simpleBaseToBaseIndex},
+    pileup_element::{
+        CigarIndexError, PileupElement, PileupRead, PileupReadBases, PileupReadQualities,
+    },
+    read_pileup::ReadPileup,
+};
+
+pub const INDEL_START_QUAL: i32 = 30;
+pub const INDEL_CONTINUATION_QUAL: i32 = 10;
+pub const MINIMUM_BASE_QUALITY: i8 = 6;
+
+/// The extra GATKRead fields used only for substitutions. Implementations
+/// should expose mate state from the read, without looking up its mate.
+pub trait ActivityRead: PileupReadBases + PileupReadQualities {
+    fn isProperlyPaired(&self) -> bool;
+    fn mateIsUnmapped(&self) -> bool;
+    fn getMateStart(&self) -> i32;
+    fn getLength(&self) -> i32;
+}
+
+fn getCurrentOrFollowingIndelLength<R: PileupRead + ?Sized>(
+    pe: &PileupElement<R>,
+) -> Result<i32, CigarIndexError> {
+    if pe.isDeletion() {
+        Ok(pe.getCurrentCigarElement().length)
+    } else {
+        pe.getLengthOfImmediatelyFollowingIndel()
+    }
+}
+
+fn indelQual(length: i32) -> i8 {
+    INDEL_START_QUAL
+        .wrapping_add(length.wrapping_sub(1).wrapping_mul(INDEL_CONTINUATION_QUAL))
+        .min(i8::MAX as i32) as i8
+}
+
+fn isNextToUsefulSoftClip<R: PileupReadQualities + ?Sized>(
+    pe: &PileupElement<R>,
+    qual: i8,
+) -> Result<bool, CigarIndexError> {
+    let offset = pe.getOffset();
+    Ok(qual > MINIMUM_BASE_QUALITY
+        && ((pe.isBeforeSoftClip()?
+            && pe.getRead().getBaseQuality(offset.wrapping_add(1))? > MINIMUM_BASE_QUALITY)
+            || (pe.isAfterSoftClip()?
+                && pe.getRead().getBaseQuality(offset.wrapping_sub(1))? > MINIMUM_BASE_QUALITY)))
+}
+
+/// Six ordered quality vectors in A,C,G,T,other,indel order. Both sample
+/// buffers of one engine use the same correction from M2ArgumentCollection.
+pub struct PileupQualBuffer {
+    multipleSubstitutionBaseQualCorrection: f64,
+    buffers: [Vec<i8>; 6],
+    sums: [i64; 6],
+}
+impl PileupQualBuffer {
+    const OTHER_SUBSTITUTION: usize = 4;
+    const INDEL: usize = 5;
+
+    pub fn new(multipleSubstitutionQualCorrection: f64) -> Self {
+        Self {
+            multipleSubstitutionBaseQualCorrection: multipleSubstitutionQualCorrection,
+            buffers: Default::default(),
+            sums: [0; 6],
+        }
+    }
+
+    pub fn accumulateQuals<R: ActivityRead + ?Sized>(
+        &mut self,
+        pileup: &ReadPileup<R>,
+        position: i32,
+        refBase: u8,
+        pcrErrorQual: i32,
+    ) -> Result<(), CigarIndexError> {
+        self.clear();
+        for pe in pileup.elements() {
+            let indelLength = getCurrentOrFollowingIndelLength(pe)?;
+            if indelLength > 0 {
+                self.accumulateIndel(indelQual(indelLength));
+                continue;
+            }
+            let qual = pe.getQual()?;
+            if isNextToUsefulSoftClip(pe, qual)? {
+                self.accumulateIndel(indelQual(1));
+            } else {
+                // Preserve getBase even on a low-quality read.
+                let base = pe.getBase()?;
+                if base != refBase && qual > MINIMUM_BASE_QUALITY {
+                    let read = pe.getRead();
+                    let mateStart = if !read.isProperlyPaired() || read.mateIsUnmapped() {
+                        i32::MAX
+                    } else {
+                        read.getMateStart()
+                    };
+                    let overlapsMate = mateStart <= position
+                        && position < mateStart.wrapping_add(read.getLength());
+                    let corrected = if overlapsMate {
+                        i32::from(qual).min(pcrErrorQual / 2) as i8
+                    } else {
+                        qual
+                    };
+                    self.accumulateSubstitution(base, corrected);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn likeliestIndexAndQuals(&self) -> (usize, &[i8]) {
+        let (mut bestIndex, mut bestSum) = (0, 0);
+        for (index, &sum) in self.sums.iter().enumerate() {
+            if sum > bestSum {
+                bestSum = sum;
+                bestIndex = index;
+            }
+        }
+        (bestIndex, &self.buffers[bestIndex])
+    }
+    pub fn likeliestIndexIsIndel(index: usize) -> bool {
+        index == Self::INDEL
+    }
+    pub fn likeliestIndexIsSubstitution(index: usize) -> bool {
+        index < Self::OTHER_SUBSTITUTION
+    }
+    pub fn getSubstitutionBase(index: usize) -> u8 {
+        baseIndexToSimpleBase(index as i32)
+    }
+    fn accumulateSubstitution(&mut self, base: u8, qual: i8) {
+        let index = simpleBaseToBaseIndex(base);
+        if index == -1 {
+            self.push(Self::OTHER_SUBSTITUTION, qual);
+        } else {
+            // JVM narrowing conversion goes through int before byte. A direct
+            // f64 -> i8 cast would saturate above 127 instead of wrapping.
+            let adjusted = f64::from(qual) + self.multipleSubstitutionBaseQualCorrection;
+            self.push(index as usize, (adjusted as i32).min(254) as i8);
+        }
+    }
+    fn accumulateIndel(&mut self, qual: i8) {
+        self.push(Self::INDEL, qual);
+    }
+    fn push(&mut self, index: usize, qual: i8) {
+        self.buffers[index].push(qual);
+        self.sums[index] += i64::from(qual);
+    }
+    fn clear(&mut self) {
+        self.buffers.iter_mut().for_each(Vec::clear);
+        self.sums.fill(0);
+    }
+    pub fn qualSum(&self, index: usize) -> i64 {
+        self.sums[index]
+    }
+}
+
+use crate::{
+    activity_profile_state::ActivityProfileState, m2_argument_collection::M2ArgumentCollection,
+    simple_interval::SimpleInterval,
+};
+pub const MAX_ALT_FRACTION_IN_NORMAL: f64 = 0.3;
+pub const MAX_NORMAL_QUAL_SUM: i64 = 100;
+
+/// Supply a single locus from the traversal. Calls on the feature and
+/// reference readers stay lazy, particularly on force-called and empty loci.
+/// The two optional side effects are no-ops when their options are disabled.
+pub trait ActivityContext<R: ActivityRead + ?Sized> {
+    fn forceCall(&mut self) -> HtsResult<bool>;
+    fn getBase(&mut self) -> HtsResult<u8>;
+    fn addMismatchPercentageToReads(&mut self, pileup: &ReadPileup<R>) -> HtsResult<()>;
+    fn isNormalSample(&self, read: &R) -> HtsResult<bool>;
+    fn processF1R2(&mut self, tumorPileup: &ReadPileup<R>) -> HtsResult<()>;
+    fn germlineResource(&mut self) -> HtsResult<&[VariantContext]>;
+    fn inPanelOfNormals(&mut self) -> HtsResult<bool>;
+}
+
+/// Active-region evaluation before local assembly. The owning engine provides
+/// the same per-sample pileups, resources, and statistics as Mutect2Engine.
+pub struct ActivityEvaluator<'a> {
+    mtac: &'a M2ArgumentCollection,
+    tumorPileupQualBuffer: PileupQualBuffer,
+    normalPileupQualBuffer: PileupQualBuffer,
+    callableSites: i64,
+    math: PileupMath,
+}
+
+impl<'a> ActivityEvaluator<'a> {
+    pub fn new(mtac: &'a M2ArgumentCollection) -> Self {
+        let correction = f64::from(mtac.activeRegionMultipleSubstitutionBaseQualCorrection);
+        Self {
+            mtac,
+            tumorPileupQualBuffer: PileupQualBuffer::new(correction),
+            normalPileupQualBuffer: PileupQualBuffer::new(correction),
+            callableSites: 0,
+            math: Default::default(),
+        }
+    }
+    pub fn callableSites(&self) -> i64 {
+        self.callableSites
+    }
+
+    pub fn isActive<R: ActivityRead + ?Sized>(
+        &mut self,
+        interval: SimpleInterval,
+        pileup: Option<&ReadPileup<R>>,
+        ctx: &mut impl ActivityContext<R>,
+    ) -> HtsResult<ActivityProfileState> {
+        if ctx.forceCall()? {
+            return ActivityProfileState::new(interval, 1.);
+        }
+        let refBase = ctx.getBase()?;
+        let Some(pileup) = pileup.filter(|p| !p.elements().is_empty()) else {
+            return ActivityProfileState::new(interval, 0.);
+        };
+        ctx.addMismatchPercentageToReads(pileup)?;
+        let position = interval.getStart();
+        let depth = pileup.elements().len() as i32;
+        if depth >= self.mtac.callableDepth {
+            self.callableSites = self.callableSites.wrapping_add(1);
+        }
+        let hasNormal = !self.mtac.normalSamples.is_empty();
+        let mut tumorElements = Vec::new();
+        let tumor = if hasNormal {
+            for pe in pileup.elements() {
+                if !ctx.isNormalSample(pe.getRead())? {
+                    tumorElements.push(*pe);
+                }
+            }
+            ReadPileup::new(&tumorElements)
+        } else {
+            // With no normal sample declared every read belongs to the tumor.
+            // Still visit sample tags in order to preserve malformed RG errors.
+            for pe in pileup.elements() {
+                ctx.isNormalSample(pe.getRead())?;
+            }
+            ReadPileup::new(pileup.elements())
+        };
+        ctx.processF1R2(&tumor)?;
+        let bounds = |e: CigarIndexError| {
+            exception("java.lang.ArrayIndexOutOfBoundsException", e.to_string())
+        };
+        self.tumorPileupQualBuffer
+            .accumulateQuals(&tumor, position, refBase, self.mtac.pcrSnvQual)
+            .map_err(bounds)?;
+        let (bestTumor, quals) = self.tumorPileupQualBuffer.likeliestIndexAndQuals();
+        let nRef = (tumor.elements().len() - quals.len()) as i32;
+        let tumorLogOdds = self.math.logLikelihoodRatio(nRef, quals, 1, None)?;
+        if tumorLogOdds < self.mtac.getInitialLogOdds() {
+            return ActivityProfileState::new(interval, 0.);
+        }
+        if self.mtac.permutectTrainingDataset.is_some() {
+            return ActivityProfileState::new(interval, 1.);
+        }
+
+        if !self.mtac.genotypeGermlineSites {
+            if hasNormal {
+                let mut normalElements = Vec::new();
+                for pe in pileup.elements() {
+                    if ctx.isNormalSample(pe.getRead())? {
+                        normalElements.push(*pe);
+                    }
+                }
+                let normal = ReadPileup::new(&normalElements);
+                self.normalPileupQualBuffer
+                    .accumulateQuals(&normal, position, refBase, self.mtac.pcrSnvQual)
+                    .map_err(bounds)?;
+                let (bestNormal, normalQuals) =
+                    self.normalPileupQualBuffer.likeliestIndexAndQuals();
+                if bestNormal == bestTumor
+                    && normalQuals.len() as f64
+                        > normalElements.len() as f64 * MAX_ALT_FRACTION_IN_NORMAL
+                    && self.normalPileupQualBuffer.qualSum(bestNormal) > MAX_NORMAL_QUAL_SUM
+                {
+                    return ActivityProfileState::new(interval, 0.);
+                }
+            } else {
+                for vc in ctx.germlineResource()? {
+                    let af = getAttributeAsDoubleList(vc, "AF", 0.)?;
+                    let reference = vc.getReference();
+                    for (i, freq) in af.into_iter().enumerate() {
+                        if freq < self.mtac.maxPopulationAlleleFrequency {
+                            continue;
+                        }
+                        let alt = vc
+                            .getAlternateAllele(i as i32)
+                            .map_err(|e| exception("java.lang.IndexOutOfBoundsException", e))?;
+                        // The pinned release compares the first REF base, even
+                        // though its comment refers to the alternate allele.
+                        let indel = alt.length() != reference.length();
+                        if (PileupQualBuffer::likeliestIndexIsIndel(bestTumor) && indel)
+                            || (PileupQualBuffer::likeliestIndexIsSubstitution(bestTumor)
+                                && !indel
+                                && PileupQualBuffer::getSubstitutionBase(bestTumor)
+                                    == *reference.getBases().first().ok_or_else(|| {
+                                        exception(
+                                            "java.lang.ArrayIndexOutOfBoundsException",
+                                            "Index 0 out of bounds for length 0",
+                                        )
+                                    })?)
+                        {
+                            return ActivityProfileState::new(interval, 0.);
+                        }
+                    }
+                }
+            }
+        }
+        if !self.mtac.genotypePonSites && ctx.inPanelOfNormals()? {
+            return ActivityProfileState::new(interval, 0.);
+        }
+        if depth < self.mtac.callableDepth {
+            self.callableSites = self.callableSites.wrapping_add(1);
+        }
+        ActivityProfileState::new(interval, 1.)
+    }
+}
+
+use crate::palindrome_artifact_clip_read_transformer::PalindromeArtifactClipReadTransformer;
+use crate::reference_context_native::ReferenceContext;
+
+pub const MIN_PALINDROME_SIZE: i32 = 5;
+const READ_QUALITY_FILTER_THRESHOLD: i32 = 20;
+const MIN_READ_LENGTH: i32 = 30;
+const STANDARD_MUTECT2_READ_FILTERS: &[&str] = &[
+    "MappingQualityReadFilter",
+    "MappingQualityAvailableReadFilter",
+    "MappingQualityNotZeroReadFilter",
+    "MappedReadFilter",
+    "NotSecondaryAlignmentReadFilter",
+    "NotDuplicateReadFilter",
+    "PassesVendorQualityCheckReadFilter",
+    "NonChimericOriginalAlignmentReadFilter",
+    "NonZeroReferenceLengthAlignmentReadFilter",
+    "ReadLengthReadFilter",
+    "GoodCigarReadFilter",
+    "WellformedReadFilter",
+];
+
+pub fn makeStandardMutect2ReadFilters() -> &'static [&'static str] {
+    STANDARD_MUTECT2_READ_FILTERS
+}
+pub(crate) fn readFilterDefaults() -> (i32, i32) {
+    (READ_QUALITY_FILTER_THRESHOLD, MIN_READ_LENGTH)
+}
+pub fn makeStandardMutect2PostFilterReadTransformer(
+    referencePath: impl AsRef<std::path::Path>,
+    clipITRArtifacts: bool,
+) -> HtsResult<Option<PalindromeArtifactClipReadTransformer>> {
+    if !clipITRArtifacts {
+        return Ok(None);
+    }
+    PalindromeArtifactClipReadTransformer::new(
+        ReferenceContext::new(referencePath)?,
+        MIN_PALINDROME_SIZE,
+    )
+    .map(Some)
+}
+pub fn getStandardMutect2AnnotationGroups() -> &'static [&'static str] {
+    &["StandardMutectAnnotation"]
 }

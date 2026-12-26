@@ -2,10 +2,11 @@
 #![allow(non_snake_case)]
 use crate::{
     failure::HtsResult,
-    queryname_sam::{exception, sam_error, unsupported, writer_error},
+    gatk_read_writer::GATKReadWriter,
+    queryname_sam::{exception, sam_error, unsupported},
     read_walker_native::{mapped, sam::SAMWriterReadWalker},
 };
-use ruhtsjdk::htsjdk::samtools::{FactorySAMFileWriter, SAMRecord, SAMTagValue};
+use ruhtsjdk::htsjdk::samtools::{SAMRecord, SAMTagValue};
 use rupicard_jdk::java::lang::double;
 
 const MATE_CONTIG_TAG_NAME: &str = "XM";
@@ -128,7 +129,7 @@ impl SAMWriterReadWalker for AddOriginalAlignmentTags {
 
     fn apply(
         &mut self,
-        writer: &mut FactorySAMFileWriter<'static>,
+        writer: &mut impl GATKReadWriter,
         mut read: SAMRecord,
     ) -> HtsResult<()> {
         addOATag(&read, &mut self.oa)?;
@@ -141,7 +142,7 @@ impl SAMWriterReadWalker for AddOriginalAlignmentTags {
                 (i16::from_le_bytes(*b"XM"), self.mate.as_str()),
             ];
             if read.try_insert_unordered_bam_strings(&edits, &mut self.encoded) {
-                return writer.addAlignment(read).map_err(writer_error);
+                return writer.addRead(read);
             }
         }
         read.setAttribute(
@@ -157,6 +158,6 @@ impl SAMWriterReadWalker for AddOriginalAlignmentTags {
             SAMTagValue::String(std::mem::take(&mut self.mate)),
         )
         .map_err(|e| exception(e.className(), e))?;
-        writer.addAlignment(read).map_err(writer_error)
+        writer.addRead(read)
     }
 }

@@ -1,6 +1,8 @@
 //! Shared settings for constructing and pruning the standard read-threading graph.
 #![allow(non_snake_case)]
+#[cfg(feature = "htsjdk-jni")]
 use crate::{natural_log_utils, reference_types::HtsResult};
+#[cfg(feature = "htsjdk-jni")]
 use jni::JNIEnv;
 #[derive(Clone)]
 pub struct ReadThreadingAssemblerArgumentCollection {
@@ -24,9 +26,13 @@ pub struct ReadThreadingAssemblerArgumentCollection {
     pub minObservationsForKmerToBeSolid: i32,
 }
 impl ReadThreadingAssemblerArgumentCollection {
+    #[cfg(feature = "htsjdk-jni")]
     pub fn new(env: &mut JNIEnv) -> HtsResult<Self> {
         let log10 = natural_log_utils::unary(env, "log", 10.0)?;
-        Ok(Self {
+        Ok(Self::withLog10(log10))
+    }
+    fn withLog10(log10: f64) -> Self {
+        Self {
             kmerSizes: vec![10, 25],
             dontIncreaseKmerSizesForCycles: false,
             allowNonUniqueKmersInRef: false,
@@ -45,6 +51,12 @@ impl ReadThreadingAssemblerArgumentCollection {
             errorCorrectReads: false,
             kmerLengthForReadErrorCorrection: 25,
             minObservationsForKmerToBeSolid: 20,
-        })
+        }
+    }
+}
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+impl Default for ReadThreadingAssemblerArgumentCollection {
+    fn default() -> Self {
+        Self::withLog10(std::f64::consts::LN_10)
     }
 }

@@ -1,8 +1,8 @@
 //! UnmarkDuplicates.java. Only clear the duplicate bit after filtering.
 use crate::{
-    failure::HtsResult, queryname_sam::writer_error, read_walker_native::sam::SAMWriterReadWalker,
+    failure::HtsResult, gatk_read_writer::GATKReadWriter, read_walker_native::sam::SAMWriterReadWalker,
 };
-use ruhtsjdk::htsjdk::samtools::{FactorySAMFileWriter, SAMRecord};
+use ruhtsjdk::htsjdk::samtools::SAMRecord;
 
 pub(crate) struct UnmarkDuplicates;
 impl SAMWriterReadWalker for UnmarkDuplicates {
@@ -17,10 +17,10 @@ impl SAMWriterReadWalker for UnmarkDuplicates {
 
     fn apply(
         &mut self,
-        writer: &mut FactorySAMFileWriter<'static>,
+        writer: &mut impl GATKReadWriter,
         mut read: SAMRecord,
     ) -> HtsResult<()> {
         read.setDuplicateReadFlag(false);
-        writer.addAlignment(read).map_err(writer_error)
+        writer.addRead(read)
     }
 }

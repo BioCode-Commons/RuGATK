@@ -1,10 +1,11 @@
 //! FixMisencodedBaseQualityReads.java. Transform each accepted read in order.
 use crate::{
     failure::HtsResult,
+    gatk_read_writer::GATKReadWriter,
     misencoded_base_quality_read_transformer_native::MisencodedBaseQualityReadTransformer,
-    queryname_sam::writer_error, read_walker_native::sam::SAMWriterReadWalker,
+    read_walker_native::sam::SAMWriterReadWalker,
 };
-use ruhtsjdk::htsjdk::samtools::{FactorySAMFileWriter, SAMRecord};
+use ruhtsjdk::htsjdk::samtools::SAMRecord;
 use rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments;
 
 pub(crate) struct FixMisencodedBaseQualityReads {
@@ -22,11 +23,9 @@ impl SAMWriterReadWalker for FixMisencodedBaseQualityReads {
 
     fn apply(
         &mut self,
-        writer: &mut FactorySAMFileWriter<'static>,
+        writer: &mut impl GATKReadWriter,
         read: SAMRecord,
     ) -> HtsResult<()> {
-        writer
-            .addAlignment(self.transform.apply(read)?)
-            .map_err(writer_error)
+        writer.addRead(self.transform.apply(read)?)
     }
 }

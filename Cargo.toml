@@ -31,15 +31,15 @@ genotype-jni = ["dep:jni"]
 jdk-math = ["dep:jni"]
 
 [dependencies]
-rupicard-commons-compress = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "56aa29cc2af2710e507caa61c71f84ebd7e744e8", optional = true }
+rupicard-commons-compress = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "b1b03743cb6469fc34567eaae210d68bf94a04e5", optional = true }
 rugatk-genomicsdb = { path = "GenomicsDB", optional = true }
-commons-math = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "56aa29cc2af2710e507caa61c71f84ebd7e744e8", optional = true }
+commons-math = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "b1b03743cb6469fc34567eaae210d68bf94a04e5", optional = true }
 jni = { version = "=0.21.1", optional = true, features = ["invocation"] }
-rupicard-barclay = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "56aa29cc2af2710e507caa61c71f84ebd7e744e8", optional = true }
-rupicard-core = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "56aa29cc2af2710e507caa61c71f84ebd7e744e8", optional = true }
-rupicard-jdk = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "56aa29cc2af2710e507caa61c71f84ebd7e744e8", optional = true }
-rupicard-zlib = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "56aa29cc2af2710e507caa61c71f84ebd7e744e8", optional = true }
-ruhtsjdk = { git = "https://github.com/BioCode-Commons/RuHTSJDK.git", rev = "1c0eca24afe3cbe85da36e27e70f393baff1469f", optional = true }
+rupicard-barclay = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "b1b03743cb6469fc34567eaae210d68bf94a04e5", optional = true }
+rupicard-core = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "b1b03743cb6469fc34567eaae210d68bf94a04e5", optional = true }
+rupicard-jdk = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "b1b03743cb6469fc34567eaae210d68bf94a04e5", optional = true }
+rupicard-zlib = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "b1b03743cb6469fc34567eaae210d68bf94a04e5", optional = true }
+ruhtsjdk = { git = "https://github.com/BioCode-Commons/RuHTSJDK.git", rev = "4e121330c73aa623f92683d0c904e4b451e77fde", optional = true }
 
 [[bin]]
 name = "gatk-genotype-math"

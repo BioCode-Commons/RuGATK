@@ -79,6 +79,7 @@ pub(crate) fn customCommandLineValidation(args: &ParsedArguments) -> HtsResult<O
 
 fn mark(
     reads: &mut [SAMRecord],
+    partitions: &[usize],
     header: &SAMFileHeader,
     options: &mut Options,
     command: &ParsedArguments,
@@ -86,48 +87,54 @@ fn mark(
     let mut metrics = std::collections::HashMap::new();
     let args = &options.md;
     let markOptical = args.taggingPolicy != DuplicateTaggingPolicy::DontTag;
-    let mut winners = transformToDuplicateNames(
+    let winners = transformToDuplicateNames(
         header,
         args.duplicatesScoringStrategy,
         &mut options.finder,
         reads,
+        partitions,
         markOptical,
     )?;
     let markUnmappedMates = !args.dontMarkUnmappedMates;
-    for read in reads {
-        let mut optical = 0;
-        read.setDuplicateReadFlag(false);
-        read.setAttribute("DT", None).map_err(user)?;
-        let name = read.getReadName().ok_or("Missing read name")?;
-        match winners.get_mut(name) {
-            Some(v) if *v == OPTICAL_DUPLICATE_MARKER => {
-                read.setDuplicateReadFlag(true);
-                read.setAttribute("DT", SAMTagValue::String("SQ".into()))
-                    .map_err(user)?;
-            }
-            Some(count) => {
-                if markUnmappedMates || mapped(read) {
-                    optical = (*count).max(0);
-                    *count = NO_OPTICAL_MARKER;
-                }
-            }
-            None => {
-                if mapped(read) || (readHasMappedMate(read) && markUnmappedMates) {
+    let mut remaining = reads;
+    for (mut names, &size) in winners.into_iter().zip(partitions) {
+        let (chunk, rest) = remaining.split_at_mut(size);
+        remaining = rest;
+        for read in chunk {
+            let mut optical = 0;
+            read.setDuplicateReadFlag(false);
+            read.setAttribute("DT", None).map_err(user)?;
+            let name = read.getReadName().ok_or("Missing read name")?;
+            match names.get_mut(name) {
+                Some(v) if *v == OPTICAL_DUPLICATE_MARKER => {
                     read.setDuplicateReadFlag(true);
-                    if args.taggingPolicy == DuplicateTaggingPolicy::All {
-                        read.setAttribute("DT", SAMTagValue::String("LB".into()))
-                            .map_err(user)?;
+                    read.setAttribute("DT", SAMTagValue::String("SQ".into()))
+                        .map_err(user)?;
+                }
+                Some(count) => {
+                    if markUnmappedMates || mapped(read) {
+                        optical = (*count).max(0);
+                        *count = NO_OPTICAL_MARKER;
+                    }
+                }
+                None => {
+                    if mapped(read) || (readHasMappedMate(read) && markUnmappedMates) {
+                        read.setDuplicateReadFlag(true);
+                        if args.taggingPolicy == DuplicateTaggingPolicy::All {
+                            read.setAttribute("DT", SAMTagValue::String("LB".into()))
+                                .map_err(user)?;
+                        }
                     }
                 }
             }
-        }
-        if command.has("metrics-file") {
-            crate::mark_duplicates_spark_utils::generateMetrics(
-                header,
-                read,
-                optical,
-                &mut metrics,
-            )?;
+            if command.has("metrics-file") {
+                crate::mark_duplicates_spark_utils::generateMetrics(
+                    header,
+                    read,
+                    optical,
+                    &mut metrics,
+                )?;
+            }
         }
     }
     if let Some(path) = command.get("metrics-file") {
@@ -232,7 +239,7 @@ pub(crate) fn runTool(
     {
         options.md.taggingPolicy = DuplicateTaggingPolicy::OpticalOnly;
     }
-    mark(&mut reads, &header, &mut options, args)?;
+    mark(&mut reads, &partitions, &header, &mut options, args)?;
     let filtering = options.md.removeAllDuplicates || options.md.removeSequencingDuplicates;
     if filtering {
         let mut sizes = partitions

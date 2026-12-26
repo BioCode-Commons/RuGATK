@@ -1,10 +1,12 @@
 //! One locus in an activity profile. Keep the original likelihood score separate
 //! from the probability that is accumulated and smoothed by the profile.
 #![allow(non_snake_case)]
-use crate::{
-    reference_types::{Failure, HtsResult},
-    simple_interval::SimpleInterval,
-};
+#[cfg(not(feature = "htsjdk-jni"))]
+use crate::failure::{Failure, HtsResult};
+#[cfg(feature = "htsjdk-jni")]
+use crate::reference_types::{Failure, HtsResult};
+use crate::simple_interval::SimpleInterval;
+#[cfg(feature = "htsjdk-jni")]
 use jni::{objects::JString, JNIEnv};
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -16,6 +18,7 @@ pub enum Type {
 pub(crate) fn invalid(msg: impl std::fmt::Display) -> Failure {
     Failure(3, format!("java.lang.IllegalArgumentException: {msg}"))
 }
+#[cfg(feature = "htsjdk-jni")]
 fn decimal(env: &mut JNIEnv, x: f64) -> HtsResult<String> {
     let s = env
         .call_static_method(
@@ -55,7 +58,7 @@ impl ActivityProfileState {
     }
     /// HaplotypeCaller supplies the average clip count as a boxed Double.
     pub fn withResult(
-        env: &mut JNIEnv,
+        #[cfg(feature = "htsjdk-jni")] env: &mut JNIEnv,
         loc: SimpleInterval,
         activeProb: f64,
         resultState: Type,
@@ -63,9 +66,12 @@ impl ActivityProfileState {
     ) -> HtsResult<Self> {
         let mut state = Self::new(loc, activeProb)?;
         if let Some(x) = resultValue.filter(|&x| x < 0.0) {
+            #[cfg(feature = "htsjdk-jni")]
+            let number = decimal(env, x)?;
+            #[cfg(not(feature = "htsjdk-jni"))]
+            let number = rupicard_jdk::java::lang::double::toString(x);
             return Err(invalid(format!(
-                "Result value isn't null and its < 0, which is illegal: {}",
-                decimal(env, x)?
+                "Result value isn't null and its < 0, which is illegal: {number}"
             )));
         }
         state.resultState = resultState;
@@ -96,15 +102,20 @@ impl ActivityProfileState {
     pub fn setOriginalActiveProb(&mut self, p: f64) {
         self.originalActiveProb = p
     }
-    pub fn toString(&self, env: &mut JNIEnv) -> HtsResult<String> {
+    pub fn toString(&self, #[cfg(feature = "htsjdk-jni")] env: &mut JNIEnv) -> HtsResult<String> {
+        #[cfg(feature = "htsjdk-jni")]
+        let mut format_value = |x| decimal(env, x);
+        #[cfg(not(feature = "htsjdk-jni"))]
+        let format_value =
+            |x| -> HtsResult<String> { Ok(rupicard_jdk::java::lang::double::toString(x)) };
         let state = match self.resultState {
             Type::None => "NONE",
             Type::HighQualitySoftClips => "HIGH_QUALITY_SOFT_CLIPS",
         };
         let value = match self.resultValue {
-            Some(p) => decimal(env, p)?,
+            Some(p) => format_value(p)?,
             None => "null".to_owned(),
         };
-        Ok(format!("ActivityProfileState{{loc={}, activeProb={}, resultState={state}, resultValue={value}}}",self.loc,decimal(env,self.activeProb)?))
+        Ok(format!("ActivityProfileState{{loc={}, activeProb={}, resultState={state}, resultValue={value}}}",self.loc,format_value(self.activeProb)?))
     }
 }

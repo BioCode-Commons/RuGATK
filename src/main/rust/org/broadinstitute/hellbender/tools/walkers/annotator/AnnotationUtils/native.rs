@@ -61,3 +61,33 @@ pub(crate) fn formatDecimals<const PRECISION: usize>(value: f64) -> String {
     }
     String::from_utf8(out).expect("decimal digits")
 }
+
+/// AnnotationUtils uses Commons Lang splitByWholeSeparatorPreserveAllTokens.
+/// Both separators are single ASCII code units. Adjacent and trailing
+/// separators retain their empty entries, but an empty input has none.
+#[cfg(feature = "jvm-free")]
+fn decodeAnyASListWithDelim(raw: &str, delimiter: char) -> Vec<String> {
+    let clean = raw.replace(['[', ']'], "");
+    if clean.is_empty() { return Vec::new(); }
+    clean.split(delimiter).map(str::to_owned).collect()
+}
+
+#[cfg(feature = "jvm-free")]
+pub(crate) fn decodeAnyASListWithRawDelim(raw: &str) -> Vec<String> {
+    decodeAnyASListWithDelim(raw, '|')
+}
+
+#[cfg(feature = "jvm-free")]
+pub(crate) fn decodeAnyASList(raw: &str) -> Vec<String> {
+    decodeAnyASListWithDelim(raw, ',')
+}
+
+#[cfg(feature = "jvm-free")]
+pub(crate) fn encodeStringList(values: &[String]) -> String {
+    values.join(",")
+}
+
+#[cfg(feature = "jvm-free")]
+pub(crate) fn encodeAnyASListWithRawDelim(values: &[String]) -> String {
+    values.join("|").replace(['[', ']'], "")
+}

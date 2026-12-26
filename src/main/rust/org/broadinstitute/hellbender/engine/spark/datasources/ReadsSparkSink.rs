@@ -1,0 +1,531 @@
+//! Local SAM/BAM output for Spark read tools with one input partition.
+#![allow(non_snake_case)]
+use crate::{
+    failure::{Failure, HtsResult},
+    gatk_spark_tool::{bamPartitionSplitSize, GATKSparkTool},
+    headerless_sam_record_coordinate_comparator::HeaderlessSAMRecordCoordinateComparator,
+    reads_write_format::ReadsWriteFormat,
+    spark_utils::sortUsingElementsAsKeys,
+    variant_walker::native::user,
+};
+use ruhtsjdk::htsjdk::{
+    io::{HtsPath, IOPath},
+    samtools::{
+        seekablestream::SeekableMemoryStream,
+        util::{
+            BinaryCodec, BlockCompressedOutputStream, BlockCompressedStreamConstants, FormatUtil,
+        },
+        BAMFileWriter, BAMIndexMerger, BAMRecordCodec, BAMStreamWriter, SAMFileHeader, SAMRecord,
+        SAMRecordComparator, SAMRecordQueryNameComparator, SAMSortOrderChecker, SAMTextHeaderCodec,
+        SBIIndex, SBIIndexMerger, SBIIndexWriter, SortOrder,
+    },
+};
+use rupicard_barclay::argparser::command_line_argument_parser::{
+    ArgumentSpec as Spec, ParsedArguments,
+};
+use rupicard_jdk::java::lang::{integer::parseInt, j_str::JStr};
+use std::{
+    fmt::Display,
+    fs::{self, File},
+    io::{BufWriter, Write},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+pub(crate) const ARGUMENTS: [Spec<'static>; 7] = [
+    Spec::new("sharded-output", "", true, false),
+    Spec::new("output-shard-tmp-dir", "", false, false),
+    Spec::new("num-reducers", "", false, false),
+    Spec::new("create-output-bam-index", "OBI", true, false),
+    Spec::new("create-output-bam-splitting-index", "", true, false),
+    Spec::new("splitting-index-granularity", "", false, false),
+    Spec::new("output-cram-version", "", false, false),
+];
+
+fn internal(e: impl Display) -> Failure {
+    Failure(3, e.to_string())
+}
+fn suffix(path: &Path, ext: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(ext);
+    PathBuf::from(name)
+}
+
+fn splittingIndexGranularity(args: &ParsedArguments) -> HtsResult<i64> {
+    let Some(raw) = args.get("splitting-index-granularity") else {
+        return Ok(SBIIndexWriter::<File>::DEFAULT_GRANULARITY);
+    };
+    let n = FormatUtil::new().parseLong(raw).map_err(|_|Failure(1,format!(
+        "Argument splitting-index-granularity has a bad value: {raw}. Failure constructing 'Long' from the string '{raw}'.")))?;
+    if n < 1 {
+        return Err(Failure(1,format!("Argument splitting-index-granularity has a bad value: {n}. minimum allowed value 1.0")));
+    }
+    Ok(n)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct WriteArguments {
+    granularity: i64,
+    reducers: i32,
+    pub(crate) precedingRdds: u32,
+}
+impl WriteArguments {
+    pub(crate) fn getRecommendedNumReducers(&self, length: u64) -> usize {
+        if self.reducers == 0 {
+            1 + (length / (10 * 1024 * 1024)) as usize
+        } else {
+            self.reducers.max(1) as usize
+        }
+    }
+}
+
+pub(crate) fn validateArguments(args: &ParsedArguments) -> HtsResult<WriteArguments> {
+    if args.has("sharded-output") && args.has("output-shard-tmp-dir") {
+        return Err(Failure(1,"Argument 'sharded-output' cannot be used in conjunction with argument(s) output-shard-tmp-dir".into()));
+    }
+    let reducers = if let Some(raw) = args.get("num-reducers") {
+        parseInt(&JStr::from_slice(&raw.encode_utf16().collect::<Vec<_>>())).map_err(|_|Failure(1,format!(
+            "Argument num-reducers has a bad value: {raw}. Failure constructing 'Integer' from the string '{raw}'.")))?
+    } else {
+        0
+    };
+    Ok(WriteArguments {
+        reducers,
+        granularity: splittingIndexGranularity(args)?,
+        precedingRdds: 0,
+    })
+}
+
+struct Partitions<'a> {
+    input: Option<GATKSparkTool<'a>>,
+    sorted: std::vec::IntoIter<SAMRecord>,
+    sizes: std::vec::IntoIter<usize>,
+}
+
+enum Input<'a> {
+    Original(GATKSparkTool<'a>),
+    Prepared(Vec<SAMRecord>, Vec<usize>),
+}
+impl Partitions<'_> {
+    fn nextPartition(
+        &mut self,
+        header: &Arc<SAMFileHeader>,
+        mut write: impl FnMut(SAMRecord) -> HtsResult<()>,
+    ) -> HtsResult<()> {
+        let mut publish = |mut read: SAMRecord| {
+            read.setHeaderStrict(header.clone()).map_err(internal)?;
+            write(read)
+        };
+        let size = self.sizes.next().ok_or("Missing read partition")?;
+        if let Some(ctx) = self.input.take() {
+            return ctx.reads.ok_or("Missing reads")?.forEachOwnedRead(
+                ctx.filters,
+                ctx.intervals.as_deref(),
+                ctx.unmapped,
+                publish,
+            );
+        }
+        for read in self.sorted.by_ref().take(size) {
+            publish(read)?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct ReadsSparkSink;
+impl ReadsSparkSink {
+    pub(crate) fn sortSamRecordsToMatchHeader(
+        records: &mut [SAMRecord],
+        header: &SAMFileHeader,
+        reducers: usize,
+        rddId: u32,
+    ) -> HtsResult<Vec<usize>> {
+        match header.getSortOrder() {
+            SortOrder::coordinate => {
+                let comparator = HeaderlessSAMRecordCoordinateComparator { header };
+                sortUsingElementsAsKeys(records, reducers, rddId, |a, b| {
+                    Ok(comparator.compare(a, b))
+                })
+            }
+            SortOrder::queryname => {
+                let comparator = SAMRecordQueryNameComparator::new();
+                sortUsingElementsAsKeys(records, reducers, rddId, |a, b| {
+                    comparator
+                        .compare(a, b)
+                        .map(|i| i.cmp(&0))
+                        .map_err(internal)
+                })
+            }
+            SortOrder::duplicate => Err(user(
+                "The sort order \"duplicate\" is not supported in Spark.",
+            )),
+            _ => Ok(vec![records.len()]),
+        }
+    }
+
+    fn records<'a>(
+        ctx: GATKSparkTool<'a>,
+        header: &SAMFileHeader,
+        sort: bool,
+        reducers: usize,
+        hasSbi: bool,
+        precedingRdds: u32,
+    ) -> HtsResult<Partitions<'a>> {
+        if !sort {
+            return Ok(Partitions {
+                input: Some(ctx),
+                sorted: Vec::new().into_iter(),
+                sizes: vec![0].into_iter(),
+            });
+        }
+        let reads = ctx.reads.ok_or("Missing reads")?;
+        // The RangePartitioner seed uses the key RDD id, allocated by the
+        // original GATK 4.7.0.0 standalone Spark/Disq BAM pipeline. An SBI
+        // skips the two BGZF discovery RDDs. Grouped inputs add four RDDs
+        // in SparkUtils.putReadsWithTheSameNameInTheSamePartition.
+        // A partition-scoped read transformation adds its own mapPartitions
+        // RDD before the sort, changing the sampling seed.
+        let rddId = 15 - 2 * u32::from(hasSbi)
+            + 4 * u32::from(reads.readNameGrouped)
+            + u32::from(reads.transform.is_some())
+            + precedingRdds;
+        let mut records = Vec::new();
+        reads.forEachOwnedRead(
+            ctx.filters,
+            ctx.intervals.as_deref(),
+            ctx.unmapped,
+            |read| {
+                records.push(read);
+                Ok(())
+            },
+        )?;
+        let sizes = Self::sortSamRecordsToMatchHeader(&mut records, header, reducers, rddId)?;
+        Ok(Partitions {
+            input: None,
+            sorted: records.into_iter(),
+            sizes: sizes.into_iter(),
+        })
+    }
+
+    fn writeSharded(
+        mut reads: Partitions,
+        header: Arc<SAMFileHeader>,
+        path: &Path,
+    ) -> HtsResult<()> {
+        for i in 0..reads.sizes.len() {
+            let part = path.join(format!("part-r-{i:05}.bam"));
+            let mut stream = BlockCompressedOutputStream::new(
+                File::create_new(&part).map_err(user)?,
+                Some(&part),
+            )
+            .map_err(internal)?;
+            BAMFileWriter::writeBinaryHeader(
+                &mut BinaryCodec::fromOutputStream(&mut stream),
+                &header,
+            )
+            .map_err(internal)?;
+            let mut codec = BAMRecordCodec::new(header.clone());
+            let order = header.getSortOrder();
+            let mut checker = SAMSortOrderChecker::<SAMRecord>::new(order);
+            let result=reads.nextPartition(&header, |mut read| {
+                codec.encodeTo(&mut read, &mut stream).map_err(internal)?;
+                if !checker.isSorted(read).map_err(internal)? {
+                    let current=checker.getPreviousRecord().ok_or("Missing out-of-order read")?;
+                    let key=checker.getSortKey(current).map_err(internal)?.unwrap_or_else(||"null".into());
+                    return Err(Failure(3,format!("java.lang.IllegalArgumentException: Alignments added out of order in SAMFileWriterImpl.addAlignment for null. Sort order is {order}. Offending records are at [{key}] and [{key}]")));
+                }
+                Ok(())
+            });
+            if let Err(err) = result {
+                drop(stream);
+                let _ = fs::remove_file(&part);
+                return Err(err);
+            }
+            stream.close().map_err(internal)?;
+        }
+        File::create_new(path.join("_SUCCESS")).map_err(user)?;
+        Ok(())
+    }
+
+    fn writeSam(mut reads: Partitions, header: Arc<SAMFileHeader>, part: &Path) -> HtsResult<()> {
+        let mut output =
+            BufWriter::with_capacity(128 * 1024, File::create_new(part).map_err(user)?);
+        SAMTextHeaderCodec::new()
+            .encodeWithVersion(&mut output, &header, true)
+            .map_err(internal)?;
+        for _ in 0..reads.sizes.len() {
+            reads.nextPartition(&header, |read| {
+                writeln!(output, "{}", read.getSAMString().map_err(internal)?).map_err(internal)
+            })?;
+        }
+        output.flush().map_err(internal)
+    }
+
+    fn writeBam(
+        mut reads: Partitions,
+        header: Arc<SAMFileHeader>,
+        part: &Path,
+        bai: bool,
+        sbi: bool,
+        granularity: i64,
+    ) -> HtsResult<()> {
+        let mut file = File::create_new(part).map_err(user)?;
+        BAMFileWriter::writeHeader(&mut file, &header).map_err(internal)?;
+        let mut length = file.metadata().map_err(internal)?.len() as i64;
+        // Disq merges BAI fragments even when there is only one partition.
+        // BAMStreamWriter leaves empty linear bins at -1. The merger fills
+        // those holes from the preceding virtual offset, starting at zero.
+        let mut baiOut = if bai {
+            Some(BufWriter::new(
+                File::create_new(suffix(part, ".bai")).map_err(user)?,
+            ))
+        } else {
+            None
+        };
+        let mut sbiOut = if sbi {
+            Some(BufWriter::new(
+                File::create_new(suffix(part, ".sbi")).map_err(user)?,
+            ))
+        } else {
+            None
+        };
+        let mut baiMerger = baiOut
+            .as_mut()
+            .map(|out| BAMIndexMerger::new(out, length))
+            .transpose()
+            .map_err(internal)?;
+        let mut sbiMerger = sbiOut
+            .as_mut()
+            .map(|out| SBIIndexMerger::new(out, length))
+            .transpose()
+            .map_err(internal)?;
+        for _ in 0..reads.sizes.len() {
+            let mut baiFragment = Vec::new();
+            let mut sbiFragment = Vec::new();
+            let mut writer = BAMStreamWriter::new(
+                &mut file,
+                bai.then(|| Box::new(&mut baiFragment) as Box<dyn Write + '_>),
+                sbi.then(|| Box::new(&mut sbiFragment) as Box<dyn Write + '_>),
+                granularity,
+                header.clone(),
+            )
+            .map_err(internal)?;
+            reads.nextPartition(&header, |read| {
+                writer.writeOwnedAlignment(read).map_err(internal)
+            })?;
+            writer.finish(false).map_err(internal)?;
+            let next = file.metadata().map_err(internal)?.len() as i64;
+            if let Some(merger) = baiMerger.as_mut() {
+                let index = BAMIndexMerger::openIndex(
+                    SeekableMemoryStream::new(baiFragment, None),
+                    header.getSequenceDictionary(),
+                )
+                .map_err(internal)?;
+                merger
+                    .processIndex(&index, next - length)
+                    .map_err(internal)?;
+            }
+            if let Some(merger) = sbiMerger.as_mut() {
+                let index = SBIIndex::loadFrom(sbiFragment.as_slice()).map_err(internal)?;
+                merger
+                    .processIndex(&index, next - length)
+                    .map_err(internal)?;
+            }
+            length = next;
+        }
+        file.write_all(&BlockCompressedStreamConstants::EMPTY_GZIP_BLOCK)
+            .map_err(internal)?;
+        length += BlockCompressedStreamConstants::EMPTY_GZIP_BLOCK.len() as i64;
+        if let Some(mut merger) = baiMerger.take() {
+            merger.finish(length).map_err(internal)?;
+        }
+        if let Some(mut merger) = sbiMerger.take() {
+            merger.finish(length).map_err(internal)?;
+        }
+        drop((baiMerger, sbiMerger));
+        for mut out in [baiOut, sbiOut].into_iter().flatten() {
+            out.flush().map_err(internal)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn writeReads(
+        ctx: GATKSparkTool,
+        args: &ParsedArguments,
+        header: Arc<SAMFileHeader>,
+        sort: bool,
+        settings: WriteArguments,
+    ) -> HtsResult<()> {
+        Self::write(
+            Input::Original(ctx),
+            args,
+            header,
+            sort,
+            settings,
+            args.get("output").ok_or("Missing output")?,
+        )
+    }
+
+    pub(crate) fn writePreparedReads(
+        records: Vec<SAMRecord>,
+        sizes: Vec<usize>,
+        args: &ParsedArguments,
+        header: Arc<SAMFileHeader>,
+        settings: WriteArguments,
+        output: &str,
+    ) -> HtsResult<()> {
+        if sizes.is_empty() || sizes.iter().sum::<usize>() != records.len() {
+            return Err(Failure(3, "Invalid local Spark partition size.".into()));
+        }
+        Self::write(
+            Input::Prepared(records, sizes),
+            args,
+            header,
+            false,
+            settings,
+            output,
+        )
+    }
+
+    fn write(
+        source: Input,
+        args: &ParsedArguments,
+        header: Arc<SAMFileHeader>,
+        sort: bool,
+        settings: WriteArguments,
+        output: &str,
+    ) -> HtsResult<()> {
+        let destination = HtsPath::new(output).map_err(user)?;
+        let path = destination.toPath().map_err(user)?;
+        if destination.isCram() {
+            if args.get("output-cram-version") == Some("3.0") {
+                return Err(user("CRAM 3.0 output is not supported by GATK Spark tools.\nThe Spark CRAM writer can only produce CRAM 3.1, but '3.0' was requested via --output-cram-version.\nTo write CRAM 3.0, use the equivalent non-Spark tool (e.g. PrintReads instead of PrintReadsSpark); otherwise omit --output-cram-version (or set it to 3.1) to write CRAM 3.1."));
+            }
+            if !args.has("reference") {
+                return Err(user("A reference is required for CRAM input"));
+            }
+            return Err(Failure(69, "CRAM 3.1 Spark output is unavailable.".into()));
+        }
+        let input = HtsPath::new(args.get("input").ok_or("Missing reads")?).map_err(user)?;
+        let inputPath = input.toPath().map_err(user)?;
+        let length = inputPath.metadata().map_err(user)?.len();
+        let reducers = settings.getRecommendedNumReducers(length);
+        if sort && reducers > 1 && !input.isBam() {
+            return Err(Failure(
+                69,
+                "Range partitioning requires a local BAM input.".into(),
+            ));
+        }
+        let split = bamPartitionSplitSize(args)?;
+        let limit = if args.get("use-nio") == Some("true") {
+            if split > 0 {
+                split as u64
+            } else {
+                128 << 20
+            }
+        } else if split > 0 {
+            (split as u64).min(32 << 20)
+        } else {
+            32 << 20
+        };
+        if length > limit {
+            return Err(Failure(
+                69,
+                "Local Spark read output requires one input partition.".into(),
+            ));
+        }
+        let format = if args.get("sharded-output") == Some("true") {
+            ReadsWriteFormat::SHARDED
+        } else {
+            ReadsWriteFormat::SINGLE
+        };
+        let sam = format == ReadsWriteFormat::SINGLE && destination.isSam();
+        if !sam && !cfg!(feature = "gkl-bgzf") {
+            return Err(Failure(
+                69,
+                "Spark BAM output requires the GKL BGZF encoder.".into(),
+            ));
+        }
+        // With one reducer the transformed RDD is evaluated by the write
+        // stage itself. With range sampling evaluation precedes staging.
+        let duringWrite = sort
+            && reducers == 1
+            && matches!(&source,Input::Original(ctx) if ctx.reads.as_ref().is_some_and(|reads| reads.transform.is_some()));
+        let prepare = || -> HtsResult<_> {
+            Ok(match source {
+                Input::Prepared(records, sizes) => Partitions {
+                    input: None,
+                    sizes: sizes.into_iter(),
+                    sorted: records.into_iter(),
+                },
+                Input::Original(ctx) => Self::records(
+                    ctx,
+                    &header,
+                    sort,
+                    reducers,
+                    sort && reducers > 1 && suffix(inputPath, ".sbi").is_file(),
+                    settings.precedingRdds,
+                )?,
+            })
+        };
+        let (ready, deferred) = if duringWrite {
+            (None, Some(prepare))
+        } else {
+            (Some(prepare()?), None)
+        };
+        let materialize = || match ready {
+            Some(reads) => Ok(reads),
+            None => deferred.expect("deferred Spark transform")(),
+        };
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(user)?;
+        }
+        if format == ReadsWriteFormat::SHARDED {
+            fs::create_dir(path).map_err(user)?;
+            let reads = materialize()?;
+            return crate::gkl_bgzf::with_compression(
+                crate::gkl_bgzf::Level::Launcher,
+                false,
+                || Self::writeSharded(reads, header, path),
+            );
+        }
+        let parts = if let Some(custom) = args.get("output-shard-tmp-dir") {
+            HtsPath::new(custom)
+                .map_err(user)?
+                .toPath()
+                .map_err(user)?
+                .to_owned()
+        } else {
+            suffix(path, ".parts")
+        };
+        if let Some(parent) = parts.parent() {
+            fs::create_dir_all(parent).map_err(user)?;
+        }
+        fs::create_dir(&parts).map_err(user)?;
+        let reads = materialize()?;
+        let part = parts.join("part-00000");
+        let bai = !sam
+            && args.get("create-output-bam-index") != Some("false")
+            && header.getSortOrder() == SortOrder::coordinate;
+        let sbi = !sam && args.get("create-output-bam-splitting-index") != Some("false");
+        let result = if sam {
+            Self::writeSam(reads, header, &part)
+        } else {
+            crate::gkl_bgzf::with_compression(crate::gkl_bgzf::Level::Launcher, false, || {
+                Self::writeBam(reads, header, &part, bai, sbi, settings.granularity)
+            })
+        };
+        for (write, ext) in [(true, ""), (bai, ".bai"), (sbi, ".sbi")] {
+            if write {
+                let fragment = suffix(&part, ext);
+                if result.is_err() {
+                    let _ = fs::remove_file(fragment);
+                } else {
+                    fs::rename(fragment, suffix(path, ext)).map_err(user)?;
+                }
+            }
+        }
+        fs::remove_dir(parts).map_err(user)?;
+        result
+    }
+}

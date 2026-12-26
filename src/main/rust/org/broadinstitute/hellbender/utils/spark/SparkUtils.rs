@@ -1,5 +1,7 @@
 //! Local BAM shard helpers from GATK 4.7.0.0 SparkUtils.java.
 #![allow(non_snake_case)]
+#[path = "SparkUtils/sort.rs"]
+mod sort;
 use crate::{
     failure::{Failure, HtsResult},
     queryname_sam::writer_error,
@@ -7,6 +9,7 @@ use crate::{
 use ruhtsjdk::htsjdk::samtools::{
     util::BlockCompressedStreamConstants, BAMFileWriter, SAMFileHeader,
 };
+pub(crate) use sort::{sortUsingElementsAsKeys, sortUsingPartitionedElementsAsKeys};
 use std::{
     fs::File,
     io::{self, Read, Write},

@@ -7,7 +7,7 @@ use crate::{
     qual_by_depth::{self, Depth},
 };
 use ruhtsjdk::htsjdk::variant::variantcontext::{GenotypesContext, VariantContext};
-use rupicard_jdk::java::util::random::Random;
+use crate::utils::GaussianSource;
 
 pub fn getDepth(genotypes: &GenotypesContext) -> HtsResult<i32> {
     let mut depth = Depth {
@@ -36,12 +36,12 @@ pub fn getDepth(genotypes: &GenotypesContext) -> HtsResult<i32> {
 }
 
 /// The caller shares one generator across QD, AS_QD and all intervals.
-pub fn fixTooHighQD(qd: f64, random: &mut Random) -> f64 {
+pub fn fixTooHighQD(qd: f64, random: &mut dyn GaussianSource) -> f64 {
     qual_by_depth::fixTooHighQD(qd)
         .unwrap_or_else(|| qual_by_depth::fix_with_gaussian(random.nextGaussian()))
 }
 
-pub fn annotate(vc: &VariantContext, random: &mut Random) -> HtsResult<Option<String>> {
+pub fn annotate(vc: &VariantContext, random: &mut dyn GaussianSource) -> HtsResult<Option<String>> {
     if !(vc.hasLog10PError() || vc.hasAttribute(RAW_QUAL_APPROX_KEY)) || vc.getGenotypes().isEmpty()
     {
         return Ok(None);

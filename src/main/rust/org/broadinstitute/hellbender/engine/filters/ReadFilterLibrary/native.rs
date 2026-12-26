@@ -1,4 +1,5 @@
 //! ReadFilterLibrary predicates used by the native ReadWalker.
+use crate::gatk_read_filter_argument_collection::GATKReadFilterArgumentCollection;
 use super::{
     bad_record, fragment_length_filter::FragmentLengthReadFilter, getLength, number,
     read_length_filter::ReadLengthReadFilter, unsupported, wellformed, Failure, HtsResult,
@@ -37,101 +38,102 @@ mod read_tag;
 mod soft_clipped;
 
 // Filter-specific options must only become required when their plugin is active.
+use crate::read_filter_argument_definitions as rf;
 pub(crate) const ARGUMENTS: &[(Spec<'static>, &str)] = &[
     (
-        Spec::new("min-read-length", "", false, false),
+        Spec::new(rf::MIN_READ_LENGTH_ARG_NAME, "", false, false),
         "ReadLengthReadFilter",
     ),
     (
-        Spec::new("max-read-length", "", false, false),
+        Spec::new(rf::MAX_READ_LENGTH_ARG_NAME, "", false, false),
         "ReadLengthReadFilter",
     ),
     (
-        Spec::new("min-fragment-length", "", false, false),
+        Spec::new(rf::MIN_FRAGMENT_LENGTH_NAME, "", false, false),
         "FragmentLengthReadFilter",
     ),
     (
-        Spec::new("max-fragment-length", "", false, false),
+        Spec::new(rf::MAX_FRAGMENT_LENGTH_NAME, "", false, false),
         "FragmentLengthReadFilter",
     ),
     (
-        Spec::new("keep-reverse-strand-only", "", true, false),
+        Spec::new(rf::KEEP_REVERSE_STRAND_ONLY_NAME, "", true, false),
         "ReadStrandFilter",
     ),
     (
-        Spec::new("read-name", "", false, true),
+        Spec::new(rf::READ_NAME_LONG_NAME, "", false, true),
         "ReadNameReadFilter",
     ),
     (
-        Spec::new("keep-read-group", "", false, false),
+        Spec::new(rf::KEEP_READ_GROUP_LONG_NAME, "", false, false),
         "ReadGroupReadFilter",
     ),
     (
-        Spec::new("sample", "sample", false, true),
+        Spec::new(rf::SAMPLE_NAME, rf::SAMPLE_NAME, false, true),
         "SampleReadFilter",
     ),
     (
-        Spec::new("library", "library", false, true),
+        Spec::new(rf::LIBRARY_NAME, rf::LIBRARY_NAME, false, true),
         "LibraryReadFilter",
     ),
     (
-        Spec::new("mate-too-distant-length", "", false, false),
+        Spec::new(rf::MATE_TOO_DISTANT_LENGTH, "", false, false),
         "MateDistantReadFilter",
     ),
     (
-        Spec::new("max-clipped-bases", "", false, false),
+        Spec::new(rf::MAXIMUM_END_CLIPPED_BASES, "", false, false),
         "ExcessiveEndClippedReadFilter",
     ),
     (
-        Spec::new("filter-too-short", "", false, false),
+        Spec::new(rf::FILTER_TOO_SHORT_NAME, "", false, false),
         "OverclippedReadFilter",
     ),
     (
-        Spec::new("dont-require-soft-clips-both-ends", "", true, false),
+        Spec::new(rf::DONT_REQUIRE_SOFT_CLIPS_BOTH_ENDS_NAME, "", true, false),
         "OverclippedReadFilter",
     ),
     (
-        Spec::new("ambig-filter-frac", "", false, false),
+        Spec::new(rf::AMBIGUOUS_FILTER_FRACTION_NAME, "", false, false),
         "AmbiguousBaseReadFilter",
     ),
     (
-        Spec::new("ambig-filter-bases", "", false, false),
+        Spec::new(rf::AMBIGUOUS_FILTER_BASES_NAME, "", false, false),
         "AmbiguousBaseReadFilter",
     ),
     (
-        Spec::new("max-soft-clipped-ratio", "", false, false),
+        Spec::new(rf::SOFT_CLIPPED_RATIO_THRESHOLD, "", false, false),
         "SoftClippedReadFilter",
     ),
     (
-        Spec::new("max-soft-clipped-leading-trailing-ratio", "", false, false),
+        Spec::new(rf::SOFT_CLIPPED_LEADING_TRAILING_RATIO_THRESHOLD, "", false, false),
         "SoftClippedReadFilter",
     ),
     (
-        Spec::new("read-filter-tag", "", false, false),
+        Spec::new(rf::READ_FILTER_TAG, "", false, false),
         "ReadTagValueFilter",
     ),
     (
-        Spec::new("read-filter-tag-comp", "", false, false),
+        Spec::new(rf::READ_FILTER_TAG_COMP, "", false, false),
         "ReadTagValueFilter",
     ),
     (
-        Spec::new("read-filter-tag-op", "", false, false),
+        Spec::new(rf::READ_FILTER_TAG_OP, "", false, false),
         "ReadTagValueFilter",
     ),
     (
-        Spec::new("platform-filter-name", "", false, true),
+        Spec::new(rf::PL_FILTER_NAME_LONG_NAME, "", false, true),
         "PlatformReadFilter",
     ),
     (
-        Spec::new("black-listed-lanes", "", false, true),
+        Spec::new(rf::BLACK_LISTED_LANES_LONG_NAME, "", false, true),
         "PlatformUnitReadFilter",
     ),
     (
-        Spec::new("read-group-black-list", "", false, true),
+        Spec::new(rf::READ_GROUP_BLACK_LIST_LONG_NAME, "", false, true),
         "ReadGroupBlackListReadFilter",
     ),
     (
-        Spec::new("keep-intervals", "", false, true).suppress_file_expansion(),
+        Spec::new(rf::KEEP_INTERVAL_NAME, "", false, true).suppress_file_expansion(),
         "IntervalOverlapReadFilter",
     ),
     (
@@ -141,10 +143,13 @@ pub(crate) const ARGUMENTS: &[(Spec<'static>, &str)] = &[
 ];
 
 pub(crate) fn validate(args: &ParsedArguments<'_>, mapping_quality_default: bool) -> HtsResult<()> {
+    validate_defaults(args, mapping_quality_default, false)
+}
+
+pub(crate) fn validate_defaults(args: &ParsedArguments<'_>, mapping_quality_default: bool,
+                               read_length_default: bool) -> HtsResult<()> {
     let selected = |owner: &str| {
-        args.values("read-filter")
-            .iter()
-            .chain(args.values("inverted-read-filter"))
+        (read_length_default && owner == "ReadLengthReadFilter") || args.getAllUserEnabledReadFilterNames()
             .any(|name| name == owner)
     };
     let check = |key: &str, short: &str, owner: &str| {
@@ -188,7 +193,7 @@ fn decimal(args: &ParsedArguments<'_>, name: &str) -> HtsResult<Option<f64>> {
     )))).transpose()
 }
 
-fn read_group(read: &SAMRecord) -> HtsResult<Option<&str>> {
+pub(crate) fn read_group(read: &SAMRecord) -> HtsResult<Option<&str>> {
     match read.pending_group_and_program() {
         Some((group, _)) => Ok(group),
         None => read.getStringAttribute(SAMTag::RG).map_err(bad_record),
@@ -494,6 +499,11 @@ impl<'a> Filter<'a> {
     ) -> HtsResult<bool> {
         let flags = read.getFlags();
         Ok(match self {
+            Self::Wellformed if inverted => {
+                // ReadFilterNegate.setHeader does not initialize its delegate.
+                // The failure only occurs if a read reaches this predicate.
+                return Err(bad_record(r#"java.lang.NullPointerException: Cannot invoke "org.broadinstitute.hellbender.engine.filters.ReadFilter.test(org.broadinstitute.hellbender.utils.read.GATKRead)" because "this.wellFormedFilter" is null"#));
+            }
             Self::Wellformed => return wellformed::test(read, dictionary),
             Self::AllowAll => true,
             Self::Mapped => wellformed::mapped(read),

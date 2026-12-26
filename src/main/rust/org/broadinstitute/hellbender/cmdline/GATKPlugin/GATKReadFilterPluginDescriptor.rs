@@ -543,6 +543,7 @@ pub(crate) mod header {
 #[cfg(feature="jvm-free")]
 #[allow(non_snake_case)]
 pub(crate) mod native {
+    use crate::gatk_read_filter_argument_collection::GATKReadFilterArgumentCollection;
     use super::NAMES;
     use crate::failure::{Failure,HtsResult};
     use rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments;
@@ -562,9 +563,9 @@ pub(crate) mod native {
     }
 
     pub(crate) fn validateAndResolvePlugins(args:&ParsedArguments<'_>,defaults:&[&str])->HtsResult<()> {
-        let enabled=args.values("read-filter");
-        let disabled=args.values("disable-read-filter");
-        let inverted=args.values("inverted-read-filter");
+        let enabled=args.getUserEnabledReadFilterNames();
+        let disabled=args.getUserDisabledReadFilterNames();
+        let inverted=args.getUserEnabledInvertedReadFilterNames();
         for (names,action) in [(enabled,"enabled"),(disabled,"disabled")] {
             let duplicates=names.iter().enumerate().filter_map(|(i,n)|names[..i].contains(n).then_some(n.clone())).collect::<Vec<_>>();
             if !duplicates.is_empty() {
@@ -572,7 +573,7 @@ pub(crate) mod native {
                 return Err(Failure(1,format!("Illegal argument value: The read filter(s) are {action} more than once: {dup}")));
             }
         }
-        let all=enabled.iter().chain(inverted).cloned().collect::<Vec<_>>();
+        let all=args.getAllUserEnabledReadFilterNames().cloned().collect::<Vec<_>>();
         let both=hashOrder(&all)?.into_iter().filter(|n|disabled.contains(n)).collect::<Vec<_>>();
         if !both.is_empty() {
             return Err(Failure(1,format!("The read filter(s): {} are both enabled and disabled",both.join(", "))));
@@ -593,7 +594,7 @@ pub(crate) mod native {
         for n in order.iter().filter(|n|enabled.contains(n)) {
             warning(format_args!("Redundant enabled filter ({n}) is enabled for this tool by default"));
         }
-        if args.get("disable-tool-default-read-filters")!=Some("true") {
+        if !args.getDisableToolDefaultReadFilters() {
             let bad=order.into_iter().filter(|n|inverted.contains(n)).collect::<Vec<_>>();
             if !bad.is_empty() {
                 return Err(Failure(1,format!("The read filter(s): [{}] exist as tool default filters and were inverted, disable tool default read filters in order to use this filter",bad.join(", "))));

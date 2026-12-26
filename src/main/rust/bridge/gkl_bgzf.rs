@@ -31,6 +31,39 @@ pub(crate) fn with_compression<T>(mode: Level, use_jdk: bool, body: impl FnOnce(
     body()
 }
 
+/// GKL's native loader needs a directory at the java.io.tmpdir property.
+/// The Intel factory then constructs java.util.zip.Deflater, distinct from
+/// HTSJDK's explicit libdeflate option. Preserve the writer's BGZF boundary.
+pub(crate) fn with_temp_path<T>(
+    mode: Level,
+    use_jdk: bool,
+    temp: Option<&std::path::Path>,
+    body: impl FnOnce() -> T,
+) -> T {
+    #[cfg(feature = "gkl-bgzf")]
+    if !use_jdk && temp.is_some_and(|path| !path.is_dir()) {
+        use ruhtsjdk::htsjdk::samtools::util::BlockCompressedOutputStream;
+        fn encode(level: i32, src: &[u8], dst: &mut [u8]) -> std::io::Result<usize> {
+            let bytes = rupicard_zlib::gzip::deflate_raw(src, level)?;
+            if bytes.len() > dst.len() {
+                return Ok(0);
+            }
+            dst[..bytes.len()].copy_from_slice(&bytes);
+            Ok(bytes.len())
+        }
+        return match mode {
+            Level::Writer => BlockCompressedOutputStream::withScopedBgzfEncoder(encode, body),
+            Level::Launcher => BlockCompressedOutputStream::withScopedBgzfEncoder(
+                |_, src, dst| encode(SAMJDK_COMPRESSION_LEVEL, src, dst),
+                body,
+            ),
+        };
+    }
+    #[cfg(not(feature = "gkl-bgzf"))]
+    let _ = temp;
+    with_compression(mode, use_jdk, body)
+}
+
 #[cfg(feature = "gkl-bgzf")]
 mod isal_stream {
     use std::ffi::c_void;
@@ -41,7 +74,8 @@ mod isal_stream {
 
     // GKL 0.9.1's igzip_icf_body_h1_gr_bt.asm uses bits from the stream
     // address for a match slot at the first byte. Avoid collisions with the
-    // three initial windows without encoding the member more than once.
+    // initial windows and with the same positions after the 32 KiB
+    // distance mask wraps. Each BGZF member is still encoded once.
     //
     // SAFETY: called only from rugatk_isal, with its exclusive encoder,
     // its primary stream and a readable input buffer of `size` bytes.
@@ -56,8 +90,10 @@ mod isal_stream {
         if size <= 16 || size > 65536 || !std::is_x86_feature_detected!("sse4.2") {
             return primary;
         }
-        // SAFETY: the input has at least six bytes, and SSE4.2 is available.
-        unsafe { choose(owner, primary, slots, &*src.cast::<[u8; 6]>(), size) }
+        // SAFETY: the caller supplies a readable block for this call.
+        let block = unsafe { std::slice::from_raw_parts(src, size as usize) };
+        // SAFETY: SSE4.2 is available and owner has exclusive access.
+        unsafe { choose(owner, primary, slots, block) }
     }
 
     #[target_feature(enable = "sse4.2")]
@@ -65,18 +101,26 @@ mod isal_stream {
         owner: *mut c_void,
         primary: *mut c_void,
         slots: u32,
-        prefix: &[u8; 6],
-        size: u32,
+        block: &[u8],
     ) -> *mut c_void {
         use std::arch::x86_64::_mm_crc32_u32;
+        let size = block.len() as u32;
         let mask = if slots - 1 > 2 * size {
             u32::MAX >> size.leading_zeros()
         } else {
             slots - 1
         };
-        let [a, b, c, d, e, f] = *prefix;
-        let keys = [[a, b, c, d], [b, c, d, e], [c, d, e, f]]
-            .map(|bytes| _mm_crc32_u32(0, u32::from_le_bytes(bytes)) & mask);
+        // ISA-L resets the hash history to position zero. The first
+        // write can change a match at offsets 0..=2, or 32768..=32770
+        // when a stale distance is masked to the previous 32 KiB.
+        const HISTORY: usize = 1 << 15;
+        let mut keys = [u32::MAX; 6];
+        for (chunk, group) in block.chunks(HISTORY).zip(keys.chunks_exact_mut(3)) {
+            for (window, key) in chunk.windows(4).zip(group) {
+                let bytes = [window[0], window[1], window[2], window[3]];
+                *key = _mm_crc32_u32(0, u32::from_le_bytes(bytes)) & mask;
+            }
+        }
         let mut stream = primary;
         for index in 0..=4 {
             let key = _mm_crc32_u32(0, (stream.addr() >> 16) as u32) & mask;

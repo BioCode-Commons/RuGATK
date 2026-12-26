@@ -33,7 +33,7 @@ fn standardInfo(key: &str) -> HtsResult<VCFMetadataLine> {
 /// VariantAnnotatorEngine.getVCFAnnotationDescriptions(false), in the
 /// resolved plugin order. GATK-specific definitions mirror the 4.7.0.0
 /// GATKVCFHeaderLines registry, whose current Rust accessor requires JNI.
-fn getVCFAnnotationDescriptions(
+pub(crate) fn getVCFAnnotationDescriptions(
     annotations: &[InfoFieldAnnotation],
     keepCombined: bool,
 ) -> HtsResult<Vec<VCFMetadataLine>> {

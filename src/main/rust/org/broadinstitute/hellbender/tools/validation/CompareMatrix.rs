@@ -164,6 +164,10 @@ impl CompareMatrix {
 
 // Java Formatter %.4f rounds decimal digits half up, including exponential forms.
 fn fixed(number: f64) -> String {
+    fixedDigits(number, 4)
+}
+
+pub(crate) fn fixedDigits(number: f64, places: usize) -> String {
     let text = double::toString(number);
     if !number.is_finite() {
         return text;
@@ -178,7 +182,7 @@ fn fixed(number: f64) -> String {
     if decimal < 1 {
         digits.splice(..0, std::iter::repeat_n(b'0', (1 - decimal) as usize));
     }
-    let precision = decimal.max(1) as usize + 4;
+    let precision = decimal.max(1) as usize + places;
     let round = digits.get(precision).is_some_and(|b| *b >= b'5');
     digits.resize(precision, b'0');
     if round {
@@ -193,7 +197,7 @@ fn fixed(number: f64) -> String {
             digits[i - 1] += 1;
         }
     }
-    digits.insert(digits.len() - 4, b'.');
+    digits.insert(digits.len() - places, b'.');
     if number.is_sign_negative() {
         digits.insert(0, b'-');
     }

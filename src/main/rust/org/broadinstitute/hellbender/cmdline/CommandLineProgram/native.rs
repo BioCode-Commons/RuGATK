@@ -45,9 +45,15 @@ pub(crate) fn warnEnabled() -> bool {
 /// path before startup. Use the filesystem access check, without creating
 /// missing directories or probing a path by writing a file into it.
 pub(crate) fn checkTempDir(value: Option<&str>) -> HtsResult<()> {
+    checkedTempPath(value).map(|_| ())
+}
+
+/// Preserve CommandLineProgram's distinction between the path checked by the
+/// filesystem and the value subsequently stored in java.io.tmpdir.
+pub(crate) fn checkedTempPath(value: Option<&str>) -> HtsResult<Option<std::path::PathBuf>> {
     use ruhtsjdk::htsjdk::io::{HtsPath, IOPath};
     let Some(raw) = value else {
-        return Ok(());
+        return Ok(None);
     };
     let source = HtsPath::new(raw).map_err(|e| Failure(2, e.to_string()))?;
     let path = source.toPath().map_err(|e| Failure(2, e.to_string()))?;
@@ -57,12 +63,23 @@ pub(crate) fn checkTempDir(value: Option<&str>) -> HtsResult<()> {
                 "should exist and have read/write access".to_owned(),
             _ => err.to_string(),
         };
+        // Java File.getAbsolutePath includes the current directory
+        // even when the path does not exist and cannot be canonicalized.
+        let absolute = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir().map_err(|e| Failure(2, e.to_string()))?.join(path)
+        };
         return Err(Failure(2, format!(
             "Failure working with the tmp directory {}. Try changing the tmp dir with with --tmp-dir on the command line.  Exact error was {reason}",
-            path.display()
+            absolute.display()
         )));
     }
-    Ok(())
+    // IOUtils.getAbsolutePathWithoutFileProtocol strips only the prefix of
+    // Path.toAbsolutePath().toUri(). Percent escapes stay in the property.
+    let local = HtsPath::new(&path.to_string_lossy()).map_err(|e| Failure(2, e.to_string()))?;
+    let uri = local.getURI();
+    Ok(Some(std::path::PathBuf::from(uri.strip_prefix("file://").unwrap_or(uri))))
 }
 
 #[cfg(unix)]

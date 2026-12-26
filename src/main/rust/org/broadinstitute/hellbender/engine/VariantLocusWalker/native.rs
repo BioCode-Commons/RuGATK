@@ -1,4 +1,4 @@
-//! GenotypeGVCFs driving records from a local GenomicsDB workspace.
+//! GenotypeGVCFs driving records from a local GenomicsDB workspace or gVCF.
 //! Intervals have already been sorted, resolved and merged by the caller.
 #![allow(non_snake_case)]
 
@@ -11,6 +11,9 @@ use crate::{
 use ruhtsjdk::htsjdk::variant::variantcontext::VariantContext;
 use ruhtsjdk::htsjdk::variant::vcf::{VCFHeader, VCFIteratorBuilder};
 use std::path::Path;
+
+#[path = "local.rs"]
+mod local;
 
 fn read_error(e: std::io::Error) -> Failure {
     Failure(3, e.to_string())
@@ -26,7 +29,12 @@ pub struct Location<'a> {
 }
 
 pub struct VariantLocusWalker {
-    driving: GenomicsDBFeatureReader,
+    driving: DrivingVariants,
+}
+
+enum DrivingVariants {
+    GenomicsDB(GenomicsDBFeatureReader),
+    Local(local::LocalVCF),
 }
 
 impl VariantLocusWalker {
@@ -36,13 +44,27 @@ impl VariantLocusWalker {
     ) -> HtsResult<Self> {
         let driving =
             crate::feature_data_source_native::getGenomicsDBFeatureReader(workspace, options)?;
-        Ok(Self { driving })
+        Ok(Self { driving: DrivingVariants::GenomicsDB(driving) })
+    }
+
+    pub(crate) fn initializeLocalDrivingVariants(name: &str, limited: bool) -> HtsResult<Self> {
+        Ok(Self { driving: DrivingVariants::Local(local::LocalVCF::open(name, limited)?) })
+    }
+
+    pub(crate) fn close(self) -> HtsResult<()> {
+        match self.driving {
+            DrivingVariants::GenomicsDB(_) => Ok(()),
+            DrivingVariants::Local(reader) => reader.close(),
+        }
     }
 
     /// Use the reader's first partition for the tool header. Each data
     /// stream still decodes its records against that stream's own header.
     pub fn getHeaderForVariants(&self) -> HtsResult<VCFHeader> {
-        let stream = self.driving.headerStream().map_err(read_error)?;
+        let stream = match &self.driving {
+            DrivingVariants::GenomicsDB(db) => db.headerStream().map_err(read_error)?,
+            DrivingVariants::Local(reader) => return Ok(reader.header.clone()),
+        };
         let reader = VCFIteratorBuilder::new().open(stream).map_err(read_error)?;
         Ok(reader.getHeader().clone())
     }
@@ -72,9 +94,13 @@ impl VariantLocusWalker {
         intervals: &[SimpleInterval],
         mut apply: impl FnMut(VariantContext, &VCFHeader) -> HtsResult<()>,
     ) -> HtsResult<()> {
+        let db = match &self.driving {
+            DrivingVariants::GenomicsDB(db) => db,
+            DrivingVariants::Local(reader) => return reader.traverseByVariantOwned(intervals, apply),
+        };
         let mut previous: Option<&SimpleInterval> = None;
         for interval in intervals {
-            for stream in self.driving.query(interval) {
+            for stream in db.query(interval) {
                 let mut rows = stream.map_err(read_error)?;
                 while let Some(item) = rows.next() {
                     let vc = item.map_err(read_error)?;
@@ -109,9 +135,19 @@ impl VariantLocusWalker {
         mut apply: impl FnMut(Location<'_>, Option<VariantContext>, &VCFHeader) -> HtsResult<()>,
     ) -> HtsResult<()> {
         use crate::genomicsdb_query_stream::reference_blocks::{self, Record};
+        let db = match &self.driving {
+            DrivingVariants::GenomicsDB(db) => db,
+            DrivingVariants::Local(reader) => {
+                return reader.traverseByVariantOwned(intervals, |vc, header| {
+                    let contig = vc.getContig().to_owned();
+                    let loc = Location { contig: &contig, start: vc.getStart(), end: vc.getEnd() };
+                    apply(loc, Some(vc), header)
+                });
+            }
+        };
         let mut previous: Option<&SimpleInterval> = None;
         for interval in intervals {
-            for (config, contig, lo, hi) in self.driving.partitions_for(interval) {
+            for (config, contig, lo, hi) in db.partitions_for(interval) {
                 reference_blocks::visit(config, contig, lo, hi, bcf, |record, header| {
                     let (start, end, variant) = match record {
                         Record::Variant(vc) => (vc.getStart(), vc.getEnd(), Some(*vc)),
@@ -239,17 +275,24 @@ impl VariantLocusWalker {
             Ok(())
         };
         let last = visits[visits.len() - 1].1;
-        for stream in self.driving.query(window) {
-            for item in stream.map_err(read_error)? {
-                let record = item.map_err(read_error)?;
-                if record.getContig() != contig
-                    || record.getEnd() < window.getStart()
-                    || record.getStart() > last
-                {
-                    continue;
-                }
+        let mut visit = |record: VariantContext| -> HtsResult<()> {
+            if record.getContig() == contig
+                && record.getEnd() >= window.getStart()
+                && record.getStart() <= last
+            {
                 emit_before(record.getStart(), active)?;
                 active.push(record);
+            }
+            Ok(())
+        };
+        match &self.driving {
+            DrivingVariants::Local(reader) => reader.visit(Some(window), visit)?,
+            DrivingVariants::GenomicsDB(db) => {
+                for stream in db.query(window) {
+                    for item in stream.map_err(read_error)? {
+                        visit(item.map_err(read_error)?)?;
+                    }
+                }
             }
         }
         emit_before(last + 1, active)

@@ -14,6 +14,43 @@ use std::collections::HashMap;
 
 const SUM_GL_THRESH_NOCALL: f64 = -0.1;
 
+/// Equivalent to testing the values of createAlleleMapping, without allocating
+/// the map. A longer reference contributes a suffix, even for nonminimal sites.
+#[cfg(feature = "jvm-free")]
+pub(crate) fn isAlleleInList(
+    ref1: &Allele, alt1: &Allele, ref2: &Allele, altList: &[Allele],
+) -> HtsResult<bool> {
+    if ref1 == ref2 {
+        return Ok(altList.contains(alt1));
+    }
+    let extend = |a: &Allele, bases: &[u8]| -> HtsResult<Option<Allele>> {
+        if a == &Allele::SPAN_DEL {
+            Ok(Some(a.clone()))
+        } else if a.isSymbolic() || a.isReference() {
+            Ok(None)
+        } else {
+            Allele::extend(a, bases).map(Some).map_err(|e| Failure(3, e.to_string()))
+        }
+    };
+    match ref1.length().cmp(&ref2.length()) {
+        std::cmp::Ordering::Equal => Err(Failure(3, format!(
+            "java.lang.IllegalStateException: The provided reference alleles do not appear to represent the same position, {ref1} vs. {ref2}"
+        ))),
+        std::cmp::Ordering::Greater => {
+            let suffix = &ref1.getBases()[ref2.length() as usize..];
+            let mut present = false;
+            for a in altList {
+                present |= extend(a, suffix)?.as_ref() == Some(alt1);
+            }
+            Ok(present)
+        }
+        std::cmp::Ordering::Less => {
+            let suffix = &ref2.getBases()[ref1.length() as usize..];
+            Ok(extend(alt1, suffix)?.is_some_and(|a| altList.contains(&a)))
+        }
+    }
+}
+
 fn isInformative(gls: &[f64]) -> bool {
     // MathUtils.sum(double[]) starts at positive zero and adds in order.
     gls.iter().fold(0.0, |sum, value| sum + value) < SUM_GL_THRESH_NOCALL
@@ -41,10 +78,10 @@ pub(crate) fn makeGenotypeCall(
     allelesToUse: &[Allele],
     originalGT: &Genotype,
 ) -> HtsResult<bool> {
-    use GenotypeAssignmentMethod::{BEST_MATCH_TO_ORIGINAL, PREFER_PLS, USE_PLS_TO_ASSIGN};
+    use GenotypeAssignmentMethod::{BEST_MATCH_TO_ORIGINAL, PREFER_PLS, SET_TO_NO_CALL_NO_ANNOTATIONS, USE_PLS_TO_ASSIGN};
     if !matches!(
         assignmentMethod,
-        BEST_MATCH_TO_ORIGINAL | PREFER_PLS | USE_PLS_TO_ASSIGN
+        BEST_MATCH_TO_ORIGINAL | PREFER_PLS | SET_TO_NO_CALL_NO_ANNOTATIONS | USE_PLS_TO_ASSIGN
     ) {
         return Err(Failure(3, format!(
             "java.lang.UnsupportedOperationException: unsupported native genotype assignment method {assignmentMethod:?}"
@@ -64,6 +101,12 @@ pub(crate) fn makeGenotypeCall(
         return Ok(false);
     }
 
+    if assignmentMethod == SET_TO_NO_CALL_NO_ANNOTATIONS {
+        // Except for the no-data case above GATK retains DP.
+        gb.alleles(vec![Allele::NO_CALL; ploidy as usize])
+            .noGQ().noAD().noPL().noAttributes();
+        return Ok(false);
+    }
     if assignmentMethod == BEST_MATCH_TO_ORIGINAL {
         if originalGT.hasGQ() && originalGT.getGQ() == 0 {
             let first = match originalGT.getPL() {
@@ -193,6 +236,14 @@ pub fn determineReferenceAllele(
     vcs: &[VariantContext],
     start: Option<i32>,
 ) -> HtsResult<Option<&Allele>> {
+    determineReferenceAlleleFromIter(vcs, start)
+}
+
+/// Callers merging borrowed resource records need not clone the genotypes.
+pub(crate) fn determineReferenceAlleleFromIter<'a>(
+    vcs: impl IntoIterator<Item = &'a VariantContext>,
+    start: Option<i32>,
+) -> HtsResult<Option<&'a Allele>> {
     let mut selected: Option<&Allele> = None;
     for vc in vcs {
         if start.is_some_and(|pos| pos != vc.getStart()) {
@@ -281,8 +332,224 @@ pub fn subsetToRefOnly(
     Ok(Some(newGTs))
 }
 
+#[cfg(all(feature="jvm-free",not(feature="htsjdk-jni")))]
+use ruhtsjdk::htsjdk::variant::{
+    variantcontext::{VariantAttribute,VariantAttributes},vcf::{VCFHeader,VCFHeaderLineCount},
+};
+#[cfg(all(feature="jvm-free",not(feature="htsjdk-jni")))]
+use crate::gatk_vcf_constants::{AS_FILTER_STATUS_KEY,AS_SB_TABLE_KEY,SITE_LEVEL_FILTERS};
+
+#[cfg(all(feature="jvm-free",not(feature="htsjdk-jni")))]
+fn splitAttributesIntoPerAlleleLists(
+    vc:&VariantContext,skip:&[&str],outputHeader:&VCFHeader
+)->HtsResult<Vec<VariantAttributes>> {
+    use crate::gatk_vcf_constants::REPEATS_PER_ALLELE_KEY;
+    let mut results=vec![VariantAttributes::new();vc.getAlternateAlleles().len()];
+    for (key,value) in vc.getAttributes() {
+        if skip.contains(&key.as_str()){continue}
+        let line=outputHeader.getInfoHeaderLine(key).ok_or_else(||Failure(3,
+            "java.lang.NullPointerException: Cannot invoke \"htsjdk.variant.vcf.VCFInfoHeaderLine.getCountType()\" because \"header\" is null".into()))?;
+        let count=if key==REPEATS_PER_ALLELE_KEY {VCFHeaderLineCount::R} else {line.getCountType()};
+        match count {
+            VCFHeaderLineCount::A|VCFHeaderLineCount::R=>{
+                let attr=vc.getAttributeAsList(key);
+                let r=count==VCFHeaderLineCount::R;
+                if attr.len()!=results.len()+usize::from(r) {
+                    return Err(Failure(3,format!("java.lang.IllegalArgumentException: Incorrect attribute size for {key}")));
+                }
+                for (i,map) in results.iter_mut().enumerate() {
+                    let selected=if r {VariantAttribute::List(vec![attr[0].clone(),attr[i+1].clone()])}
+                                 else {attr[i].clone()};
+                    map.insert(key.clone(),selected);
+                }
+            },
+            _=>for map in &mut results {map.insert(key.clone(),value.clone());},
+        }
+    }
+    Ok(results)
+}
+
+#[cfg(all(feature="jvm-free",not(feature="htsjdk-jni")))]
+fn storeASValue(
+    maps:&mut [VariantAttributes],i:usize,key:&str,value:String
+)->HtsResult<()> {
+    let size=maps.len();
+    let map=maps.get_mut(i).ok_or_else(||Failure(3,format!(
+        "java.lang.IndexOutOfBoundsException: Index {i} out of bounds for length {size}"
+    )))?;
+    map.insert(key.to_owned(),VariantAttribute::String(value));
+    Ok(())
+}
+
+#[cfg(all(feature="jvm-free",not(feature="htsjdk-jni")))]
+fn splitASSBTable(vc:&VariantContext,maps:&mut [VariantAttributes])->HtsResult<()> {
+    use crate::strand_bias_utils_native::{encode,getSBsForAlleles};
+    let pairs=getSBsForAlleles(vc)?;
+    // IndexRange(1, 0) is an error in GATK when no strand table is present.
+    crate::index_range::IndexRange::new(1,pairs.len() as i32).map_err(|s|Failure(3,s))?;
+    let reference=encode(&pairs[0]);
+    for (i,alt) in pairs.iter().skip(1).enumerate() {
+        storeASValue(maps,i,AS_SB_TABLE_KEY,format!("{reference}|{}",encode(alt)))?;
+    }
+    Ok(())
+}
+
+#[cfg(all(feature="jvm-free",not(feature="htsjdk-jni")))]
+fn splitASFilters(vc:&VariantContext,maps:&mut [VariantAttributes])->HtsResult<()> {
+    let raw=vc.getAttributeAsStringList(AS_FILTER_STATUS_KEY,SITE_LEVEL_FILTERS)
+        .into_iter().map(|v|v.unwrap_or_else(||"null".into())).collect::<Vec<_>>().join(",");
+    for (i,value) in crate::annotation_utils_native::decodeAnyASListWithRawDelim(&raw).into_iter().enumerate() {
+        storeASValue(maps,i,AS_FILTER_STATUS_KEY,value)?;
+    }
+    Ok(())
+}
+
+#[cfg(all(feature="jvm-free",not(feature="htsjdk-jni")))]
+pub fn splitSomaticVariantContextToBiallelics(
+    vc:VariantContext,trimLeft:bool,outputHeader:&VCFHeader
+)->HtsResult<Vec<VariantContext>> {
+    use crate::{allele_subsetting_utils::native::subsetSomaticAlleles,variant_walker_base_native::internal};
+    if !vc.isVariant() || vc.isBiallelic() {return Ok(vec![vc])}
+    let mut attributes=splitAttributesIntoPerAlleleLists(&vc,&[AS_FILTER_STATUS_KEY,AS_SB_TABLE_KEY],outputHeader)?;
+    splitASSBTable(&vc,&mut attributes)?;
+    splitASFilters(&vc,&mut attributes)?;
+    let mut biallelics=Vec::with_capacity(attributes.len());
+    for (i,(alt,attrs)) in vc.getAlternateAlleles().iter().zip(attributes).enumerate() {
+        let mut builder=VariantContextBuilder::fromVariant(&vc);
+        let keep=[vc.getReference().clone(),alt.clone()];
+        builder.alleles(keep.to_vec()).attributes(&attrs);
+        if let Some(VariantAttribute::String(filters))=attrs.get(AS_FILTER_STATUS_KEY) {
+            if !matches!(filters.as_str(),""|"."|"PASS"|SITE_LEVEL_FILTERS) {
+                for filter in crate::annotation_utils_native::decodeAnyASList(filters) {
+                    builder.filter(filter.as_str()).map_err(internal)?;
+                }
+            }
+        }
+        let indices=[0,i as i32+1];
+        builder.genotypes(subsetSomaticAlleles(outputHeader,vc.getGenotypes(),&keep,&indices)?);
+        biallelics.push(trimAlleles(builder.makeOwned().map_err(internal)?,trimLeft,true)?);
+    }
+    Ok(biallelics)
+}
+
+#[cfg(all(feature="jvm-free",not(feature="htsjdk-jni")))]
+pub fn splitVariantContextToBiallelics(
+    vc: VariantContext,
+    trimLeft: bool,
+    genotypeAssignmentMethod: GenotypeAssignmentMethod,
+    keepOriginalChrCounts: bool,
+) -> HtsResult<Vec<VariantContext>> {
+    use crate::allele_subsetting_utils::native::{addInfoFieldAnnotations, subsetAlleles};
+    use crate::variant_walker_base_native::internal;
+    use GenotypeAssignmentMethod::{SET_TO_NO_CALL, SET_TO_NO_CALL_NO_ANNOTATIONS};
+    if !vc.isVariant() {
+        return Ok(Vec::new());
+    }
+    if vc.isBiallelic() {
+        return Ok(vec![vc]);
+    }
+    let original = vc.getGenotypes();
+    let assignment = if original.iterator().map_err(error)?.any(|gt| gt.isHetNonRef()) {
+        SET_TO_NO_CALL_NO_ANNOTATIONS
+    } else {
+        genotypeAssignmentMethod
+    };
+    let mut biallelics = Vec::with_capacity(vc.getAlternateAlleles().len());
+    for (index, alt) in vc.getAlternateAlleles().iter().enumerate() {
+        let mut builder = VariantContextBuilder::fromVariant(&vc);
+        let alleles = [vc.getReference().clone(), alt.clone()];
+        builder.alleles(alleles.to_vec());
+        for key in vc.getAttributes().keys() {
+            if assignment == SET_TO_NO_CALL_NO_ANNOTATIONS
+                || !matches!(key.as_str(), "AC" | "AF" | "AN")
+            {
+                builder.rmAttribute(key);
+            }
+        }
+        if !matches!(assignment, SET_TO_NO_CALL_NO_ANNOTATIONS | SET_TO_NO_CALL) {
+            addInfoFieldAnnotations(&vc, &mut builder, index, keepOriginalChrCounts)?;
+        }
+        builder.genotypes(subsetAlleles(original, 2, vc.getAlleles(), &alleles, assignment)?);
+        biallelics.push(trimAlleles(builder.makeOwned().map_err(internal)?, trimLeft, true)?);
+    }
+    Ok(biallelics)
+}
+
 pub fn reverseTrimAlleles(inputVC: VariantContext) -> HtsResult<VariantContext> {
     trimAlleles(inputVC, false, true)
+}
+
+fn alignmentError(e:AlignmentError) -> Failure {
+    let class = match &e {
+        AlignmentError::IllegalArgument(_) => "java.lang.IllegalArgumentException",
+        AlignmentError::ArrayIndexOutOfBounds(_) => "java.lang.ArrayIndexOutOfBoundsException",
+        AlignmentError::NegativeArraySize(_) => "java.lang.NegativeArraySizeException",
+        AlignmentError::OutOfMemory => "java.lang.OutOfMemoryError",
+    };
+    Failure(3, format!("{class}: {e}"))
+}
+
+#[cfg(all(feature="jvm-free",not(feature="htsjdk-jni")))]
+pub fn leftAlignAndTrim(vc:VariantContext,reference:&mut crate::reference_context_native::ReferenceContext,
+                        maxLeadingBases:i32,trim:bool) -> HtsResult<VariantContext> {
+    use rupicard_jdk::java::{lang::object::{JavaEq,JavaHash},util::hash_map::HashMap as JavaMap};
+    use crate::variant_walker_base_native::internal;
+    if !vc.isIndel() || maxLeadingBases<=0 {return Ok(vc);}
+    struct Key<'a>(&'a Allele);
+    impl JavaHash for Key<'_> {fn java_hash(&self)->i32{self.0.hashCode()}}
+    impl JavaEq for Key<'_> {fn java_equals(&self,other:&Self)->bool{self.0==other.0}}
+
+    let alleles=vc.getAlleles();
+    let mut leading=maxLeadingBases.min(10);
+    loop {
+        let refStart=vc.getStart().wrapping_sub(leading).max(1);
+        let offset=vc.getStart().wrapping_sub(refStart);
+        let bases=reference.getBases(vc.getContig(),refStart,vc.getEnd())?;
+        let prefix=bases.get(..offset as usize).ok_or_else(||internal("Reference does not cover the variant start"))?;
+        let mut sequences=Vec::with_capacity(alleles.len());
+        let mut ranges=Vec::with_capacity(alleles.len());
+        for a in alleles {
+            let mut sequence=Vec::with_capacity(prefix.len()+a.getBases().len());
+            sequence.extend_from_slice(prefix);
+            sequence.extend_from_slice(a.getBases());
+            sequences.push(sequence);
+            ranges.push((offset+1)..(offset+a.length()));
+        }
+        let (left,right)=normalizeSlices(&sequences,&mut ranges,offset,trim).map_err(alignmentError)?;
+        if (left,right)==(0,0){return Ok(vc);}
+        if left==offset && leading<maxLeadingBases {
+            leading=leading.saturating_mul(2).min(maxLeadingBases);
+            continue;
+        }
+        // Collectors.toMap uses the original alleles as keys. HTSJDK
+        // moves the reference first but retains the HashMap order of ALTs.
+        let mut mapping=JavaMap::new();
+        let mut replacements=Vec::with_capacity(alleles.len());
+        for (i,a) in alleles.iter().enumerate() {
+            let begin=(offset-left) as usize;
+            let end=(offset-right+a.length()) as usize;
+            let slice=sequences[i].get(begin..end).ok_or_else(||internal("Allele normalization outside the reference window"))?;
+            replacements.push(Allele::create(slice,i==0)
+                .map_err(|e|Failure(3,format!("{}: {}",e.className(),e.getMessage())))?);
+            mapping.put(Key(a),i).map_err(|_|Failure(69,"Treeified allele maps are not supported.".into()))?;
+        }
+        let mut genotypes=GenotypesContext::withCapacity(vc.getNSamples()).map_err(error)?;
+        for genotype in vc.getGenotypes().iterator().map_err(error)? {
+            let calls=genotype.getAlleles().iter().map(|call| {
+                alleles.iter().position(|a|a==call).map_or(Allele::NO_CALL,|i|replacements[i].clone())
+            }).collect::<Vec<_>>();
+            let gt=GenotypeBuilder::fromGenotype(genotype).alleles(calls).make();
+            genotypes.add(gt).map_err(error)?;
+        }
+        let updated=mapping.values().map_err(|_|internal("Missing allele iteration order"))?
+            .map(|&i|replacements[i].clone()).collect::<Vec<_>>();
+        let mut builder=VariantContextBuilder::fromVariant(&vc);
+        builder.start(i64::from(vc.getStart().wrapping_sub(left)))
+            .stop(i64::from(vc.getEnd().wrapping_sub(right))).alleles(updated).genotypes(genotypes);
+        return builder.makeOwned().map_err(|e|Failure(3,match e.getMessage(){
+            Some(message)=>format!("{}: {message}",e.className()),None=>e.className().to_owned()
+        }));
+    }
 }
 
 pub fn trimAlleles(
@@ -309,15 +576,7 @@ pub fn trimAlleles(
             ranges.push(0..a.length());
         }
     }
-    let (left, endTrim) = normalizeSlices(&sequences, &mut ranges, 0, true).map_err(|e| {
-        let class = match &e {
-            AlignmentError::IllegalArgument(_) => "java.lang.IllegalArgumentException",
-            AlignmentError::ArrayIndexOutOfBounds(_) => "java.lang.ArrayIndexOutOfBoundsException",
-            AlignmentError::NegativeArraySize(_) => "java.lang.NegativeArraySizeException",
-            AlignmentError::OutOfMemory => "java.lang.OutOfMemoryError",
-        };
-        Failure(3, format!("{class}: {e}"))
-    })?;
+    let (left, endTrim) = normalizeSlices(&sequences, &mut ranges, 0, true).map_err(alignmentError)?;
     let startTrim = -left;
     let emptyAllele = ranges.iter().any(|r| r.is_empty());
     let front = if trimForward {
@@ -389,4 +648,123 @@ fn updateGenotypesWithMappedAlleles(
         updated.add(g).map_err(error)?;
     }
     Ok(updated)
+}
+
+pub(crate) fn isTandemRepeat(
+    vc: &VariantContext,
+    refBasesStartingAtVCWithPad: &[u8],
+) -> HtsResult<bool> {
+    if !vc.isIndel() {
+        return Ok(false);
+    }
+    let bases = refBasesStartingAtVCWithPad
+        .get(1..)
+        .ok_or("Missing indel anchor base")?;
+    for alt in vc.getAlternateAlleles() {
+        if !isRepeatAllele(vc.getReference(), alt, bases)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn isRepeatAllele(reference: &Allele, alt: &Allele, bases: &[u8]) -> HtsResult<bool> {
+    if !Allele::oneIsPrefixOfOther(reference, alt).map_err(|e| Failure(2, e.to_string()))? {
+        return Ok(false);
+    }
+    if reference.length() > alt.length() {
+        Ok(basesAreRepeated(
+            reference.getBases(),
+            alt.getBases(),
+            bases,
+            2,
+        ))
+    } else {
+        Ok(basesAreRepeated(
+            alt.getBases(),
+            reference.getBases(),
+            bases,
+            1,
+        ))
+    }
+}
+
+fn basesAreRepeated(
+    long: &[u8],
+    short: &[u8],
+    reference: &[u8],
+    minNumberOfMatches: usize,
+) -> bool {
+    let Some(unit) = long.get(short.len()..) else {
+        return false;
+    };
+    (0..minNumberOfMatches)
+        .all(|i| reference.get(i * unit.len()..(i + 1) * unit.len()) == Some(unit))
+}
+
+/// The no-call option can cause AC, AN and AF to be recomputed.
+#[cfg(feature = "jvm-free")]
+pub(crate) fn addChromosomeCountsToHeader(
+    lines: &mut Vec<ruhtsjdk::htsjdk::variant::vcf::VCFMetadataLine>,
+) -> HtsResult<()> {
+    use ruhtsjdk::htsjdk::variant::vcf::VCFStandardHeaderLines;
+    for id in ["AC", "AN", "AF"] {
+        lines.push(VCFStandardHeaderLines::getInfoLine(id)
+            .map_err(crate::variant_walker_base_native::internal)?.clone().into());
+    }
+    Ok(())
+}
+
+#[cfg(feature = "jvm-free")]
+pub(crate) fn setFilteredGenotypeToNocall(
+    builder: &mut VariantContextBuilder,
+    vc: &VariantContext,
+    setFilteredGenotypesToNocall: bool,
+    filters: impl FnMut(&VariantContext, &Genotype) -> HtsResult<Vec<String>>,
+) -> HtsResult<()> {
+    use crate::variant_walker_base_native::internal;
+    use ruhtsjdk::htsjdk::variant::variantcontext::VariantContextUtils;
+    let (genotypes, haveFilteredNoCallAlleles) =
+        applyGenotypeFilters(vc, setFilteredGenotypesToNocall, filters)?;
+    builder.genotypes(genotypes);
+    if haveFilteredNoCallAlleles {
+        let input = vc.getGenotypes().getGenotypes().map_err(internal)?;
+        let founders: std::collections::HashSet<String> = input.iter().filter_map(|g| g.getSampleName().map(str::to_owned)).collect();
+        VariantContextUtils::calculateChromosomeCountsForBuilderWithFounders(
+            builder, true, &founders,
+        ).map_err(internal)?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "jvm-free")]
+pub(crate) fn applyGenotypeFilters(
+    vc: &VariantContext,
+    setFilteredGenotypesToNocall: bool,
+    mut filters: impl FnMut(&VariantContext, &Genotype) -> HtsResult<Vec<String>>,
+) -> HtsResult<(GenotypesContext, bool)> {
+    use crate::variant_walker_base_native::internal;
+    let input = vc.getGenotypes().getGenotypes().map_err(internal)?;
+    let mut genotypes = Vec::with_capacity(input.len());
+    let mut haveFilteredNoCallAlleles = false;
+    for g in input {
+        if g.isCalled() {
+            let names = filters(vc, g)?;
+            if names.is_empty() && !g.isFiltered() {
+                // The reader already materialized this immutable genotype
+                // with the same alleles and no FT. No builder edit remains.
+                genotypes.push(g.clone());
+                continue;
+            }
+            let mut gb = GenotypeBuilder::fromGenotype(g);
+            if setFilteredGenotypesToNocall && !names.is_empty() {
+                haveFilteredNoCallAlleles = true;
+                gb.alleles(vec![Allele::NO_CALL; g.getPloidy() as usize]);
+            }
+            genotypes.push(gb.filters(names).make().into());
+        } else {
+            genotypes.push(g.clone());
+        }
+    }
+    Ok((GenotypesContext::fromGenotypes(genotypes), haveFilteredNoCallAlleles))
 }

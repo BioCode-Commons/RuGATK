@@ -12,6 +12,12 @@ pub struct CigarElement {
     pub consumes_reference_bases: bool,
 }
 
+pub fn countRefBasesAndClips(
+    elems: &[CigarElement], start: i32, end: i32,
+) -> Result<i32, AlignmentError> {
+    countRefBasesAndMaybeAlsoClips(elems, start, end, true, true)
+}
+
 pub fn countRefBasesAndSoftClips(
     elems: &[CigarElement],
     start: i32,
@@ -80,10 +86,10 @@ pub(crate) fn isGood(read: &mut ReadData) -> HtsResult<bool> {
         && !unclipped.next_back().is_some_and(|e| e.0 == "D"))
 }
 
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 mod clipping {
     use super::CigarElement;
-    use crate::{cigar_builder::CigarBuilder, reference_types::HtsResult};
+    use crate::{cigar_builder::CigarBuilder, failure::HtsResult};
     pub fn revertSoftClips(cigar: &[CigarElement]) -> HtsResult<Vec<CigarElement>> {
         let mut out = CigarBuilder::default();
         for &el in cigar {
@@ -106,7 +112,7 @@ mod clipping {
         clippingOperator: u8,
     ) -> HtsResult<Vec<CigarElement>> {
         if !matches!(clippingOperator, b'H' | b'S') {
-            return Err(crate::reference_types::Failure(
+            return Err(crate::failure::Failure(
                 3,
                 "java.lang.IllegalArgumentException: Not a clipping operator".into(),
             ));
@@ -164,7 +170,7 @@ mod clipping {
         shift
     }
 }
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 pub(crate) use clipping::{alignmentStartShift, clipCigar, revertSoftClips};
 
 #[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]

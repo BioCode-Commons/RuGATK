@@ -141,7 +141,7 @@ impl<'vm> Log10Math<'vm> {
     }
 }
 
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 #[allow(non_snake_case)]
 pub(crate) fn binarySearchFindZero(
     f: impl Fn(f64) -> f64,

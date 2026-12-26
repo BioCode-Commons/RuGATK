@@ -1,6 +1,6 @@
 //! Beta distribution parameters from GATK 4.7.0.0.
 #![allow(non_snake_case)]
-use crate::reference_types::{Failure, HtsResult};
+use crate::failure::{Failure, HtsResult};
 
 pub struct BetaDistributionShape {
     alpha: f64,

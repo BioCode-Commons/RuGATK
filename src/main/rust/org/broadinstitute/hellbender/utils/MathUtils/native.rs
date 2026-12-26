@@ -3,6 +3,27 @@
 #![allow(non_snake_case)]
 use crate::failure::{Failure, HtsResult};
 
+/// Keep the two sums and the log-to-log10 conversion in MathUtils order.
+#[cfg(feature = "gkl-bgzf")]
+pub(crate) fn dirichletMultinomial(params: &[f64], counts: &[i32]) -> HtsResult<f64> {
+    use commons_math::special::log_gamma;
+    if params.len() != counts.len() {
+        return Err(Failure(3,"java.lang.IllegalArgumentException: The number of dirichlet parameters must match the number of categories".into()));
+    }
+    let dirichletSum = params.iter().fold(0.0, |sum, x| sum + x);
+    let countSum = counts.iter().fold(0i32, |sum, &x| sum.wrapping_add(x));
+    let base = log_gamma(f64::from(countSum.wrapping_add(1))) + log_gamma(dirichletSum)
+        - log_gamma(dirichletSum + f64::from(countSum));
+    let mut terms = 0.0;
+    for (&n, &param) in counts.iter().zip(params) {
+        terms += log_gamma(f64::from(n) + param)
+            - log_gamma(param)
+            - log_gamma(f64::from(n.wrapping_add(1)));
+    }
+    // MathUtils.LOG10_E = Math.log10(Math.E).
+    Ok((base + terms) * std::f64::consts::LOG10_E)
+}
+
 /// The reciprocal of the rounded ln(10) differs from a rounded log10(e).
 pub fn log10OneMinusPow10(a: f64, exp: fn(f64) -> f64) -> f64 {
     use std::f64::consts::LN_10;
@@ -87,4 +108,17 @@ impl Log10Math {
         }
         Ok(())
     }
+}
+
+#[cfg(feature = "jvm-free")]
+#[allow(non_snake_case)]
+pub(crate) fn sampleIndicesWithoutReplacement(
+    random: &mut commons_math::random::Well19937c,
+    n: i32,
+    k: i32,
+) -> crate::failure::HtsResult<Vec<i32>> {
+    use commons_math::random::RandomGenerator;
+    random
+        .next_permutation(n, k)
+        .map_err(|e| crate::failure::Failure(3, e.to_string()))
 }

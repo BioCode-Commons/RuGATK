@@ -13,6 +13,153 @@ pub mod base_recalibration_engine;
 pub mod read_recalibration_info;
 #[path = "org/broadinstitute/hellbender/utils/recalibration/RecalDatum.rs"]
 pub mod recal_datum;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/QualityUtils/BQSR.rs"]
+pub(crate) mod quality_utils_bqsr;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/baq/BAQ.rs"]
+pub(crate) mod baq;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/bqsr/ApplyBQSR.rs"]
+pub(crate) mod apply_bqsr;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/bqsr/AnalyzeCovariates.rs"]
+pub(crate) mod analyze_covariates;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/dragstr/ComposeSTRTableFile.rs"]
+pub(crate) mod compose_str_table_file;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/dragstr/BufferedReferenceBases.rs"]
+pub(crate) mod buffered_reference_bases;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/dragstr/DragstrLocus.rs"]
+pub(crate) mod dragstr_locus;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/dragstr/DragstrLocusUtils.rs"]
+pub(crate) mod dragstr_locus_utils;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/dragstr/STRDecimationTable.rs"]
+pub(crate) mod str_decimation_table;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/utils/dragstr/STRTableFileBuilder.rs"]
+pub(crate) mod str_table_file_builder;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/utils/dragstr/STRTableFile.rs"]
+pub(crate) mod str_table_file;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/dragstr/CalibrateDragstrModel.rs"]
+pub(crate) mod calibrate_dragstr_model;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/varianteval/VariantEval.rs"]
+pub(crate) mod variant_eval;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/variantutils/CalculateGenotypePosteriors.rs"]
+pub(crate) mod calculate_genotype_posteriors;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/CombineGVCFs.rs"]
+pub(crate) mod combine_gvcfs;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/engine/MultiVariantDataSource/native.rs"]
+pub(crate) mod multi_variant_data_source_native;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/variantutils/PosteriorProbabilitiesUtils/native.rs"]
+pub(crate) mod posterior_probabilities_utils_native;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/engine/MultiVariantWalkerGroupedOnStart.rs"]
+pub(crate) mod multi_variant_walker_grouped_on_start;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/dragstr/InterleavingListSpliterator.rs"]
+pub(crate) mod interleaving_list_spliterator;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/dragstr/DragstrHyperParameters.rs"]
+pub(crate) mod dragstr_hyper_parameters;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/utils/dragstr/DoubleSequence.rs"]
+pub(crate) mod double_sequence;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/utils/dragstr/DragstrParamsBuilder.rs"]
+pub(crate) mod dragstr_params_builder;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/dragstr/DragstrParametersEstimator.rs"]
+pub(crate) mod dragstr_parameters_estimator;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/dragstr/DragstrLocusCase.rs"]
+pub(crate) mod dragstr_locus_case;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/dragstr/DragstrLocusCases.rs"]
+pub(crate) mod dragstr_locus_cases;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/dragstr/StratifiedDragstrLocusCases.rs"]
+pub(crate) mod stratified_dragstr_locus_cases;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/utils/dragstr/DragstrParamUtils/native.rs"]
+pub(crate) mod dragstr_param_utils_native;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/transformers/DRAGENMappingQualityReadTransformer/native.rs"]
+pub(crate) mod dragen_mapping_quality_native;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/utils/ZipUtils.rs"]
+pub(crate) mod zip_utils;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/bqsr/GatherBQSRReports.rs"]
+pub(crate) mod gather_bqsr_reports;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/ApplyBQSRSpark.rs"]
+pub(crate) mod apply_bqsr_spark;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/BaseRecalibratorSpark.rs"]
+pub(crate) mod base_recalibrator_spark;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/pipelines/BQSRPipelineSpark.rs"]
+pub(crate) mod bqsr_pipeline_spark;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/transforms/BaseRecalibratorSparkFn.rs"]
+pub(crate) mod base_recalibrator_spark_fn;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/spark/JoinReadsWithVariants.rs"]
+pub(crate) mod join_reads_with_variants;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/engine/FeatureContext/native.rs"]
+pub(crate) mod feature_context_native;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/transforms/ApplyBQSRSparkFn.rs"]
+pub(crate) mod apply_bqsr_spark_fn;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/ApplyBQSRArgumentCollection.rs"]
+pub(crate) mod apply_bqsr_arguments;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/ApplyBQSRUniqueArgumentCollection.rs"]
+pub(crate) mod apply_bqsr_unique_arguments;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/report/GATKReport.rs"]
+pub(crate) mod gatk_report;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/report/GATKReportTable.rs"]
+pub(crate) mod gatk_report_table;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/report/GATKReportColumn.rs"]
+pub(crate) mod gatk_report_column;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/report/GATKReportColumnFormat.rs"]
+pub(crate) mod gatk_report_column_format;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/report/GATKReportVersion.rs"]
+pub(crate) mod gatk_report_version;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/text/TextFormattingUtils.rs"]
+pub(crate) mod text_formatting_utils;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/recalibration/RecalibrationReport.rs"]
+pub(crate) mod recalibration_report;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/recalibration/RecalibrationArgumentCollection.rs"]
+pub(crate) mod recalibration_arguments;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/recalibration/QuantizationInfo.rs"]
+pub(crate) mod quantization_info;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/recalibration/QualQuantizer.rs"]
+pub(crate) mod qual_quantizer;
 #[path = "org/broadinstitute/hellbender/utils/recalibration/RecalibrationTables.rs"]
 pub mod recalibration_tables;
 #[path = "org/broadinstitute/hellbender/tools/walkers/genotyper/AlleleSubsettingUtils.rs"]
@@ -263,7 +410,7 @@ pub mod variants_to_table;
 #[path = "org/broadinstitute/hellbender/engine/filters/WellformedReadFilter.rs"]
 mod wellformed_read_filter;
 
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "jvm-free", feature = "htsjdk-jni"))]
 #[path = "org/broadinstitute/hellbender/utils/GenomeLoc.rs"]
 mod genome_loc;
 
@@ -274,7 +421,7 @@ pub mod mru_caching_sam_sequence_dictionary;
 #[path = "org/broadinstitute/hellbender/utils/GenomeLocParser.rs"]
 mod genome_loc_parser;
 
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "jvm-free", feature = "htsjdk-jni"))]
 #[path = "org/broadinstitute/hellbender/utils/GenomeLocSortedSet.rs"]
 mod genome_loc_sorted_set;
 
@@ -579,6 +726,9 @@ mod standard_argument_definitions;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/cmdline/CommandLineProgram.rs"]
 mod command_line_program;
+#[cfg(any(feature = "jvm-free", feature = "htsjdk-jni"))]
+#[path = "org/broadinstitute/hellbender/cmdline/CommandLineProgram/status.rs"]
+mod tool_status;
 #[cfg(all(feature = "htsjdk-jni", feature = "jdk-math"))]
 #[path = "org/broadinstitute/hellbender/cmdline/ModeArgumentUtils.rs"]
 mod mode_argument_utils;
@@ -670,7 +820,15 @@ pub mod gatk_annotation_plugin_descriptor;
 #[path = "org/broadinstitute/hellbender/tools/walkers/GenotypeGVCFsAnnotationArgumentCollection.rs"]
 pub mod genotype_gvcfs_annotation_argument_collection;
 
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/cmdline/ReadFilterArgumentDefinitions.rs"]
+mod read_filter_argument_definitions;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/cmdline/GATKPlugin/GATKReadFilterArgumentCollection.rs"]
+mod gatk_read_filter_argument_collection;
+
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 #[path = "org/broadinstitute/hellbender/cmdline/GATKPlugin/DefaultGATKReadFilterArgumentCollection.rs"]
 mod default_gatk_read_filter_argument_collection;
 
@@ -1126,6 +1284,9 @@ pub mod gatk_variant_context_utils_native;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/utils/variant/VcfUtils.rs"]
 pub mod vcf_utils;
+#[cfg(all(feature="jvm-free",not(feature="htsjdk-jni")))]
+#[path="org/broadinstitute/hellbender/utils/variant/VcfUtils/native.rs"]
+pub mod vcf_utils_native;
 
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/engine/filters/VariantFilter.rs"]
@@ -1216,6 +1377,12 @@ pub mod reference_pair;
 #[cfg(any(feature = "jvm-free", feature = "htsjdk-jni"))]
 #[path = "org/broadinstitute/hellbender/tools/reference/ReferenceSequenceTable.rs"]
 pub mod reference_sequence_table;
+#[cfg(all(feature = "bwa-index", target_os = "linux", target_arch = "x86_64"))]
+#[path = "bridge/BwaMemIndex.rs"]
+mod bwa_mem_index;
+#[cfg(all(feature = "bwa-index", target_os = "linux", target_arch = "x86_64"))]
+#[path = "org/broadinstitute/hellbender/tools/BwaMemIndexImageCreator.rs"]
+pub mod bwa_mem_index_image_creator;
 #[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/tools/reference/CompareReferences.rs"]
 pub mod compare_references;
@@ -1307,7 +1474,7 @@ pub mod update_vcf_sequence_dictionary;
 
 #[path="org/broadinstitute/hellbender/tools/walkers/validation/RemoveNearbyIndels.rs"]
 pub mod remove_nearby_indels;
-#[cfg(any(feature = "jdk-math", feature = "htsjdk-jni"))]
+#[cfg(any(feature = "jdk-math", feature = "htsjdk-jni", feature = "jvm-free"))]
 #[path = "org/broadinstitute/hellbender/utils/MathUtils.rs"]
 pub mod math_utils;
 #[path = "org/broadinstitute/hellbender/tools/walkers/validation/AnnotateVcfWithExpectedAlleleFraction.rs"]
@@ -1435,6 +1602,9 @@ pub mod qual_by_depth;
 #[cfg(feature = "native-genotypes")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/annotator/AnnotationUtils/native.rs"]
 pub mod annotation_utils_native;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/allelespecific/StrandBiasUtils/native.rs"]
+pub mod strand_bias_utils_native;
 #[cfg(feature = "native-genotypes")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/annotator/ChromosomeCounts/native.rs"]
 pub mod chromosome_counts_native;
@@ -1528,19 +1698,19 @@ pub mod heterozygosity_calculator;
 pub mod numt_filter_tool;
 #[path = "org/broadinstitute/hellbender/tools/walkers/mutect/CreateSomaticPanelOfNormals.rs"]
 pub mod create_somatic_panel_of_normals;
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 #[path = "org/broadinstitute/hellbender/tools/walkers/readorientation/BetaDistributionShape.rs"]
 pub mod beta_distribution_shape;
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni",feature = "jvm-free"))]
 #[path = "org/broadinstitute/hellbender/tools/walkers/readorientation/ArtifactState.rs"]
 pub mod artifact_state;
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni",feature = "jvm-free"))]
 #[path = "org/broadinstitute/hellbender/tools/walkers/readorientation/F1R2FilterConstants.rs"]
 pub mod f1r2_filter_constants;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/readorientation/F1R2FilterUtils.rs"]
 pub mod f1r2_filter_utils;
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni",feature = "jvm-free"))]
 #[path = "org/broadinstitute/hellbender/tools/walkers/readorientation/ArtifactPrior.rs"]
 pub mod artifact_prior;
 #[cfg(feature = "htsjdk-jni")]
@@ -1549,10 +1719,10 @@ pub mod artifact_prior_collection;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/readorientation/LearnReadOrientationModelEngine.rs"]
 pub mod learn_read_orientation_model_engine;
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni",feature = "jvm-free"))]
 #[path = "org/broadinstitute/hellbender/tools/walkers/readorientation/ReadOrientation.rs"]
 pub mod read_orientation;
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni",feature = "jvm-free"))]
 #[path = "org/broadinstitute/hellbender/tools/walkers/readorientation/AltSiteRecord.rs"]
 pub mod alt_site_record;
 #[cfg(feature = "htsjdk-jni")]
@@ -1561,10 +1731,16 @@ pub mod learn_read_orientation_model;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/readorientation/LearnReadOrientationModelCLI.rs"]
 pub mod learn_read_orientation_model_cli;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/readorientation/LearnReadOrientationModel/native.rs"]
+pub mod learn_read_orientation_model_native;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/readorientation/LearnReadOrientationModelEngine/native.rs"]
+pub mod learn_read_orientation_model_engine_native;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/engine/LocusWalker.rs"]
 pub mod locus_walker;
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 #[path = "org/broadinstitute/hellbender/tools/walkers/mutect/Mutect2Engine.rs"]
 pub mod mutect2_engine;
 #[cfg(feature = "htsjdk-jni")]
@@ -1596,6 +1772,9 @@ pub mod mutect2_allele_filter;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/mutect/filtering/AlleleFilterUtils.rs"]
 pub mod allele_filter_utils;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/mutect/filtering/AlleleFilterUtils/native.rs"]
+pub mod allele_filter_utils_native;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/annotator/AnnotationUtils.rs"]
 pub mod annotation_utils;
@@ -1608,6 +1787,9 @@ mod numt_diagnostics;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/variantutils/LeftAlignAndTrimVariants.rs"]
 pub mod left_align_and_trim_variants;
+#[cfg(all(feature="jvm-free",not(feature="htsjdk-jni")))]
+#[path="org/broadinstitute/hellbender/tools/walkers/variantutils/LeftAlignAndTrimVariants/native.rs"]
+pub mod left_align_and_trim_variants_native;
 
 #[cfg(feature = "htsjdk-jni")]
 #[path = "bridge/barclay_scalar.rs"]
@@ -1675,23 +1857,96 @@ pub mod mt_low_heteroplasmy_filter_tool;
 #[path = "org/broadinstitute/hellbender/tools/walkers/vqsr/FilterVariantTranches.rs"]
 pub mod filter_variant_tranches;
 
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/vqsr/FilterVariantTranches/native.rs"]
+pub mod filter_variant_tranches_native;
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/engine/VariantWalkerBase/native.rs"]
+mod variant_walker_base_native;
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/validation/RemoveNearbyIndels/native.rs"]
+pub mod remove_nearby_indels_native;
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/variantutils/UpdateVCFSequenceDictionary/native.rs"]
+pub mod update_vcf_sequence_dictionary_native;
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/validation/AnnotateVcfWithExpectedAlleleFraction/native.rs"]
+pub mod annotate_expected_allele_fraction_native;
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/mutect/filtering/MTLowHeteroplasmyFilterTool/native.rs"]
+pub mod mt_low_heteroplasmy_filter_native;
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/mutect/filtering/NuMTFilterTool/native.rs"]
+pub mod numt_filter_tool_native;
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/validation/basicshortmutpileup/BetaBinomialDistribution/native.rs"]
+pub mod beta_binomial_distribution_native;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/mutect/CreateSomaticPanelOfNormals/native.rs"]
+pub mod create_somatic_panel_of_normals_native;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/mutect/Mutect2Engine/native.rs"]
+pub mod mutect2_engine_native;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/CalculateAverageCombinedAnnotations/native.rs"]
+pub mod calculate_average_combined_annotations_native;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/variantutils/ValidateVariants/native.rs"]
+pub mod validate_variants_native;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/variantutils/VariantsToTable/native.rs"]
+pub mod variants_to_table_native;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/CompareIntervalLists/native.rs"]
+pub mod compare_interval_lists_native;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/SplitIntervals/native.rs"]
+pub mod split_intervals_native;
+
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/mutect/filtering/Mutect2AlleleFilter/native.rs"]
+mod mutect2_allele_filter_native;
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/utils/variant/GATKVCFHeaderLines/native.rs"]
+mod gatk_vcf_header_lines_native;
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/utils/IndexUtils/native.rs"]
+mod index_utils_native;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/filters/VariantFiltration.rs"]
+pub mod variant_filtration;
 #[cfg(feature="htsjdk-jni")]
 #[path="org/broadinstitute/hellbender/tools/walkers/vqsr/GatherTranches.rs"]
 pub mod gather_tranches;
 
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/vqsr/GatherTranches/native.rs"]
+pub mod gather_tranches_native;
+
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 #[path = "org/broadinstitute/hellbender/tools/walkers/vqsr/VariantRecalibratorArgumentCollection.rs"]
 mod variant_recalibrator_argument_collection;
 
-#[cfg(feature="htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 #[path="org/broadinstitute/hellbender/tools/walkers/vqsr/VQSLODTranche.rs"]
 mod vqslod_tranche;
 
-#[cfg(feature="htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 #[path="org/broadinstitute/hellbender/tools/walkers/vqsr/TruthSensitivityTranche.rs"]
 mod truth_sensitivity_tranche;
 
-#[cfg(feature="htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 #[path="org/broadinstitute/hellbender/tools/walkers/vqsr/Tranche.rs"]
 mod tranche;
 
@@ -2373,7 +2628,7 @@ pub mod dragen_genotypes_model;
 #[path = "org/broadinstitute/hellbender/tools/walkers/genotyper/GenotypeLikelihoodCalculatorDRAGEN.rs"]
 pub mod genotype_likelihood_calculator_dragen;
 
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "gkl-bgzf"))]
 #[path = "org/broadinstitute/hellbender/utils/dragstr/DragstrParams.rs"]
 pub mod dragstr_params;
 #[cfg(feature = "htsjdk-jni")]
@@ -2456,6 +2711,18 @@ pub(crate) mod read_anonymizer;
 #[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/tools/LeftAlignIndels.rs"]
 pub(crate) mod left_align_indels;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/ClipReads.rs"]
+pub(crate) mod clip_reads;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/clipping/ClippingRepresentation.rs"]
+pub(crate) mod clipping_representation;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/clipping/ClippingOp/native.rs"]
+pub(crate) mod clipping_op_native;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/clipping/ReadClipper/native.rs"]
+pub(crate) mod read_clipper_native;
 #[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/tools/PrintReads/native.rs"]
 pub(crate) mod print_reads_native;
@@ -2568,6 +2835,93 @@ pub(crate) mod allelic_count_collector_native;
 #[path = "org/broadinstitute/hellbender/engine/LocusWalker/native.rs"]
 pub(crate) mod locus_walker_native;
 #[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/engine/LocusWalker/contexts.rs"]
+pub(crate) mod locus_walker_contexts;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/locusiterator/IntervalAlignmentContextIterator/native.rs"]
+mod interval_alignment_context_iterator_native;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/coverage/CallableLoci.rs"]
+mod callable_loci;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/coverage/DoCOutputType.rs"]
+mod doc_output_type;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/coverage/CoverageUtils.rs"]
+mod coverage_utils;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/coverage/DepthOfCoverageStats.rs"]
+mod depth_of_coverage_stats;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/coverage/DepthOfCoveragePartitionedDataStore.rs"]
+mod depth_of_coverage_partitioned_data_store;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/coverage/CoverageOutputWriter.rs"]
+mod coverage_output_writer;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/coverage/DepthOfCoverage.rs"]
+mod depth_of_coverage;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/MethylationTypeCaller.rs"]
+mod methylation_type_caller;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/rnaseq/ASEReadCounter.rs"]
+mod ase_read_counter;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/engine/MultiplePassReadWalker.rs"]
+mod multiple_pass_read_walker;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/transformers/MappingQualityReadTransformer.rs"]
+mod mapping_quality_read_transformer;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/transformers/NDNCigarReadTransformer.rs"]
+mod ndn_cigar_read_transformer;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/SATagBuilder.rs"]
+mod sa_tag_builder;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/rnaseq/OverhangFixingManager.rs"]
+mod overhang_fixing_manager;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/rnaseq/SplitNCigarReads.rs"]
+mod split_n_cigar_reads;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/engine/LocusWalkerByInterval.rs"]
+mod locus_walker_by_interval;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/downsampling/ReservoirDownsampler/native.rs"]
+mod reservoir_downsampler_native;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/downsampling/LevelingDownsampler/native.rs"]
+mod leveling_downsampler_native;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/locusiterator/ReadStateManager/native.rs"]
+mod read_state_manager_native;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/locusiterator/PerSampleReadStateManager/native.rs"]
+mod per_sample_read_state_manager_native;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/locusiterator/SamplePartitioner/native.rs"]
+mod sample_partitioner_native;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/qc/Pileup.rs"]
+pub mod pileup;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/codecs/sampileup/SAMPileupElement.rs"]
+mod sam_pileup_element;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/codecs/sampileup/SAMPileupFeature.rs"]
+mod sam_pileup_feature;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/fragments/FragmentCollection/native.rs"]
+mod fragment_collection_native;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/pileup/ReadPileup/native.rs"]
+mod read_pileup_native;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/qc/CheckPileup.rs"]
+mod check_pileup;
+#[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/utils/read/ReadUtils/native.rs"]
 pub(crate) mod read_utils_native;
 
@@ -2610,6 +2964,9 @@ pub(crate) mod locus_walker_spark;
 #[path = "org/broadinstitute/hellbender/tools/copynumber/CreateReadCountPanelOfNormals.rs"]
 pub mod create_read_count_panel_of_normals;
 
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/engine/spark/SparkCommandLineArgumentCollection.rs"]
+pub(crate) mod spark_command_line_argument_collection;
 #[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/engine/spark/GATKSparkTool.rs"]
 pub(crate) mod gatk_spark_tool;
@@ -2711,3 +3068,234 @@ pub(crate) mod collect_insert_size_metrics_spark;
 #[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/tools/spark/pipelines/metrics/CollectMultipleMetricsSpark.rs"]
 pub(crate) mod collect_multiple_metrics_spark;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/engine/spark/LocusWalkerContext.rs"]
+pub(crate) mod locus_walker_context;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/engine/ShardBoundary.rs"]
+pub(crate) mod shard_boundary;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/engine/spark/SparkSharder.rs"]
+pub(crate) mod spark_sharder;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/engine/spark/VariantWalkerSpark.rs"]
+pub(crate) mod variant_walker_spark;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/engine/spark/VariantWalkerContext.rs"]
+pub(crate) mod variant_walker_context;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/engine/spark/datasources/VariantsSparkSink.rs"]
+pub(crate) mod variants_spark_sink;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/pipelines/PrintVariantsSpark.rs"]
+pub(crate) mod print_variants_spark;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/engine/spark/datasources/ReadsSparkSink.rs"]
+pub(crate) mod reads_spark_sink;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/pipelines/PrintReadsSpark.rs"]
+pub(crate) mod print_reads_spark;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/pipelines/SortSamSpark.rs"]
+pub(crate) mod sort_sam_spark;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/RevertSamSpark.rs"]
+pub(crate) mod revert_sam_spark;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/transforms/markduplicates/MarkDuplicatesSparkUtils.rs"]
+pub(crate) mod mark_duplicates_spark_utils;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/transforms/markduplicates/MarkDuplicatesSpark.rs"]
+pub(crate) mod mark_duplicates_spark;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/utils/ExtractOriginalAlignmentRecordsByNameSpark.rs"]
+pub(crate) mod extract_original_alignment_records_by_name_spark;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/evidence/ReadMetadata.rs"]
+pub(crate) mod sv_read_metadata;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/evidence/LibraryStatistics.rs"]
+pub(crate) mod sv_library_statistics;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/evidence/SVReadFilter.rs"]
+pub(crate) mod sv_read_filter;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/StructuralVariationDiscoveryArgumentCollection.rs"]
+pub(crate) mod structural_variation_discovery_arguments;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/utils/IntHistogram.rs"]
+pub(crate) mod spark_int_histogram;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/SVInterval.rs"]
+pub(crate) mod sv_interval;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/SVIntervalTree.rs"]
+pub(crate) mod sv_interval_tree;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/utils/TextMDCodec.rs"]
+pub(crate) mod text_md_codec;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/utils/FlatMapGluer.rs"]
+pub(crate) mod flat_map_gluer;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/evidence/ExtractSVEvidenceSpark.rs"]
+pub(crate) mod extract_sv_evidence_spark;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/evidence/FindBreakpointEvidenceSpark.rs"]
+pub(crate) mod find_breakpoint_evidence_spark;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/evidence/IntervalCoverageFinder.rs"]
+pub(crate) mod sv_interval_coverage_finder;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/evidence/ReadClassifier.rs"]
+pub(crate) mod sv_read_classifier;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/evidence/BreakpointEvidence.rs"]
+pub(crate) mod sv_breakpoint_evidence;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/evidence/TemplateFragmentOrdinal.rs"]
+pub(crate) mod template_fragment_ordinal;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/evidence/KSWindowFinder.rs"]
+pub(crate) mod ks_window_finder;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/cmdline/argumentcollections/MarkDuplicatesSparkArgumentCollection.rs"]
+pub(crate) mod mark_duplicates_spark_arguments;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/cmdline/argumentcollections/OpticalDuplicatesArgumentCollection.rs"]
+pub(crate) mod optical_duplicates_arguments;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/read/markduplicates/MarkDuplicatesScoringStrategy.rs"]
+pub(crate) mod mark_duplicates_scoring_strategy;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/read/markduplicates/GATKDuplicationMetrics.rs"]
+pub(crate) mod gatk_duplication_metrics;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/read/markduplicates/LibraryIdGenerator.rs"]
+pub(crate) mod library_id_generator;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/read/markduplicates/sparkrecords/MarkDuplicatesSparkRecord.rs"]
+pub(crate) mod mark_duplicates_spark_record;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/read/markduplicates/ReadsKey.rs"]
+pub(crate) mod reads_key;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/read/ReadCoordinateComparator/native.rs"]
+pub(crate) mod read_coordinate_comparator_native;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/read/ReadsWriteFormat.rs"]
+pub(crate) mod reads_write_format;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/read/HeaderlessSAMRecordCoordinateComparator.rs"]
+pub(crate) mod headerless_sam_record_coordinate_comparator;
+
+#[cfg(feature="jvm-free")]
+#[path="org/broadinstitute/hellbender/tools/SplitCRAM/native.rs"]
+pub mod split_cram_native;
+
+#[cfg(feature="jvm-free")]
+#[path="org/broadinstitute/hellbender/tools/DumpTabixIndex/native.rs"]
+pub mod dump_tabix_index_native;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/contamination/PileupSummary/native.rs"]
+pub(crate) mod pileup_summary_native;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/contamination/GetPileupSummaries/native.rs"]
+pub mod get_pileup_summaries_native;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/contamination/GatherPileupSummaries/native.rs"]
+pub mod gather_pileup_summaries_native;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/contamination/CalculateContamination/native.rs"]
+pub mod calculate_contamination_native;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/contamination/ContaminationModel/native.rs"]
+pub(crate) mod contamination_model_native;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/contamination/ContaminationSegmenter/native.rs"]
+pub(crate) mod contamination_segmenter_native;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/contamination/ContaminationRecord/native.rs"]
+pub(crate) mod contamination_record_native;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/contamination/MinorAlleleFractionRecord/native.rs"]
+pub(crate) mod minor_allele_fraction_record_native;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/mutect/NormalArtifactRecord/native.rs"]
+pub(crate) mod normal_artifact_record_native;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/mutect/GetNormalArtifactData/native.rs"]
+pub mod get_normal_artifact_data_native;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/mutect/GatherNormalArtifactData/native.rs"]
+pub mod gather_normal_artifact_data_native;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/mutect/MutectStats/native.rs"]
+pub(crate) mod mutect_stats_native;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/mutect/MergeMutectStats/native.rs"]
+pub mod merge_mutect_stats_native;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/fasta/ShiftFasta/native.rs"]
+pub mod shift_fasta_native;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/tsv/TableReader/native.rs"]
+pub(crate) mod table_reader_native;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/engine/MultiFeatureWalker.rs"]
+mod multi_feature_walker;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/sv/DepthEvidenceSortMerger.rs"]
+mod depth_evidence_sort_merger;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/sv/PrintSVEvidence.rs"]
+mod print_sv_evidence;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/sv/AbstractEvidenceSortMerger.rs"]
+mod abstract_evidence_sort_merger;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/sv/SplitReadEvidence.rs"]
+mod split_read_evidence;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/codecs/SplitReadEvidenceBCICodec.rs"]
+mod split_read_evidence_bci_codec;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/sv/SplitReadEvidenceSortMerger.rs"]
+mod split_read_evidence_sort_merger;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/sv/SiteDepth.rs"]
+mod site_depth;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/codecs/SiteDepthBCICodec.rs"]
+mod site_depth_bci_codec;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/sv/SiteDepthSortMerger.rs"]
+mod site_depth_sort_merger;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/sv/DiscordantPairEvidence.rs"]
+mod discordant_pair_evidence;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/codecs/DiscordantPairEvidenceBCICodec.rs"]
+mod discordant_pair_evidence_bci_codec;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/sv/BafEvidence.rs"]
+mod baf_evidence;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/codecs/BafEvidenceBCICodec.rs"]
+mod baf_evidence_bci_codec;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/sv/BafEvidenceSortMerger.rs"]
+mod baf_evidence_sort_merger;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/sv/CollectSVEvidence.rs"]
+mod collect_sv_evidence;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/sv/SiteDepthtoBAF.rs"]
+mod site_depth_to_baf;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/rnaseq/GeneExpressionEvaluation.rs"]
+mod gene_expression_evaluation;

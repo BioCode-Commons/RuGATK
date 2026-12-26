@@ -87,14 +87,9 @@ fn transformTraversalIntervals(
         .collect()
 }
 
-fn makeVariantAnnotations(args: &JointArguments) -> HtsResult<Vec<Info>> {
+pub(crate) fn standardAnnotations() -> Vec<Info> {
     use Info::*;
-    for group in args.values("annotation-group") {
-        if group != "StandardAnnotation" {
-            return Err(unsupported(group));
-        }
-    }
-    let mut selected = vec![
+    vec![
         BaseQualityRankSumTest,
         ChromosomeCounts,
         Coverage,
@@ -106,7 +101,17 @@ fn makeVariantAnnotations(args: &JointArguments) -> HtsResult<Vec<Info>> {
         RMSMappingQuality,
         ReadPosRankSumTest,
         StrandOddsRatio,
-    ];
+    ]
+}
+
+fn makeVariantAnnotations(args: &JointArguments) -> HtsResult<Vec<Info>> {
+    use Info::*;
+    for group in args.values("annotation-group") {
+        if group != "StandardAnnotation" {
+            return Err(unsupported(group));
+        }
+    }
+    let mut selected = standardAnnotations();
     for name in args.values("annotation") {
         match name.as_str() {
             "AS_QualByDepth" if !selected.contains(&ASQualByDepth) => {
@@ -258,19 +263,36 @@ impl<W: FnMut(&str)> Traversal<'_, W> {
 }
 
 pub fn run(args: &JointArguments) -> HtsResult<()> {
+    if args.get("variant").is_some_and(|v| !v.starts_with("gendb://")) {
+        let temp = crate::command_line_program_native::checkedTempPath(args.get("tmp-dir"))?;
+        return crate::gkl_bgzf::with_temp_path(
+            crate::gkl_bgzf::Level::Launcher,
+            args.get("use-jdk-deflater") == Some("true"),
+            temp.as_deref(),
+            || execute(args),
+        );
+    }
+    execute(args)
+}
+
+fn execute(args: &JointArguments) -> HtsResult<()> {
     let Action::Genotype(options) = &args.action else {
         return Err(unsupported("a non-genotype action"));
     };
-    let workspace = args
-        .get("variant")
-        .and_then(|v| v.strip_prefix("gendb://"))
-        .filter(|v| !v.is_empty() && !v.contains("://"))
-        .ok_or_else(|| unsupported("inputs other than local GenomicsDB workspaces"))?;
+    let inputName = args.get("variant").ok_or_else(|| error("Missing variant input"))?;
+    let workspace = inputName.strip_prefix("gendb://");
+    if workspace.is_some_and(|v| v.is_empty() || v.contains("://"))
+        || (workspace.is_none() && inputName.contains("://") && !inputName.starts_with("file://"))
+    {
+        return Err(unsupported("remote inputs"));
+    }
+    let local = workspace.is_none();
     if args.has("input") {
         return Err(unsupported("additional read inputs"));
     }
     let output = args.get("output").ok_or_else(|| error("Missing output"))?;
-    if output.contains("://") || !output.ends_with(".vcf") {
+    let compressed = local && cfg!(feature = "gkl-bgzf") && output.ends_with(".vcf.gz");
+    if output.contains("://") || !(output.ends_with(".vcf") || compressed) {
         return Err(unsupported("output other than local uncompressed VCF"));
     }
     let enabled = |name: &str| args.get(name) == Some("true");
@@ -296,12 +318,19 @@ pub fn run(args: &JointArguments) -> HtsResult<()> {
         Ok(dict)
     })?;
     let (path, mut reference) = opened.ok_or_else(|| error("Missing reference"))?;
-    let db = getGenomicsDBOptions(
-        path.to_str()
-            .ok_or_else(|| error("Invalid reference path"))?,
-        options,
-    )?;
-    let walker = VariantLocusWalker::initializeDrivingVariants(Path::new(workspace), db)?;
+    let walker = if let Some(workspace) = workspace {
+        let db = getGenomicsDBOptions(
+            path.to_str()
+                .ok_or_else(|| error("Invalid reference path"))?,
+            options,
+        )?;
+        VariantLocusWalker::initializeDrivingVariants(Path::new(workspace), db)?
+    } else {
+        VariantLocusWalker::initializeLocalDrivingVariants(
+            inputName,
+            args.has("intervals") || args.has("exclude-intervals"),
+        )?
+    };
     let input = walker.getHeaderForVariants()?;
     let dictionary = input.getSequenceDictionary().map_err(error)?;
     let driving = dictionary.as_ref().map(sequences).transpose()?;
@@ -310,21 +339,47 @@ pub fn run(args: &JointArguments) -> HtsResult<()> {
     let best = inputs
         .best_available(driving.as_deref(), &features)
         .ok_or_else(|| error("Missing sequence dictionary"))?;
-    let mut intervals = transformTraversalIntervals(
-        args.values("intervals"),
-        best,
-        options.merge_input_intervals,
-    )?;
+    let mut intervals = if local && (args.has("intervals") || args.has("exclude-intervals")) {
+        let dict = dictionary.as_ref().filter(|_| driving.as_deref() == Some(best))
+            .unwrap_or(reference.getSequenceDictionary()?);
+        let specs = args.values("intervals").iter().map(String::as_str).collect::<Vec<_>>();
+        let resolved = crate::required_interval_argument_collection::resolveIntervals(
+            &specs, &args.parsed, dict,
+        )?;
+        if options.merge_input_intervals {
+            // resolveIntervals returns non-overlapping regions in dictionary
+            // order, so contiguous runs cover every request for a contig.
+            let mut spanning = Vec::new();
+            for run in resolved.chunk_by(|a, b| a.getContig() == b.getContig()) {
+                let sites = run.iter().map(|r| Some(r as &dyn crate::simple_interval::Locatable));
+                if let Some(span) = crate::interval_utils::getSpanningInterval(Some(sites))
+                    .map_err(error)?
+                {
+                    spanning.push(span);
+                }
+            }
+            spanning
+        } else {
+            resolved
+        }
+    } else {
+        transformTraversalIntervals(
+            args.values("intervals"),
+            best,
+            options.merge_input_intervals,
+        )?
+    };
     let forced = args.values("force-output-intervals");
     if options.include_non_variant_sites && !forced.is_empty() {
-        return Err(Failure(1, concat!(
+        let message = concat!(
             "Force output (--force-output-intervals) is incompatible with including non-variants ",
             "(--include-non-variant-sites and --all-sites).  Use the latter to force genotyping at all sites ",
             "and the former to force genotyping only at given sites.In both cases, variant sites are genotyped as usual."
-        ).into()));
+        );
+        return Err(Failure(1, format!("Illegal argument value: {message}")));
     }
     let forced = transformTraversalIntervals(forced, driving.as_deref().unwrap_or(best), false)?;
-    if intervals.is_empty() {
+    if intervals.is_empty() && (!local || options.include_non_variant_sites || !forced.is_empty()) {
         for (name, length) in best {
             intervals.push(SimpleInterval::new(Some(name), 1, *length).map_err(error)?);
         }
@@ -358,7 +413,7 @@ pub fn run(args: &JointArguments) -> HtsResult<()> {
             eprintln!("{message}");
         }
     };
-    let mut rng = crate::utils::newRandomGenerator();
+    let mut rng = crate::utils::getRandomGenerator();
     let mut traversal = Traversal {
         reference: &mut reference,
         outputHeader: &header,
@@ -387,8 +442,8 @@ pub fn run(args: &JointArguments) -> HtsResult<()> {
         includeNonVariants: options.include_non_variant_sites,
         forceOutputIntervals: &forced,
     };
-    let status = traversal.traverse(&walker, &intervals, options.use_bcf_codec, &mut { warn });
+    let status = traversal.traverse(&walker, &intervals, !local && options.use_bcf_codec, &mut { warn });
     let close = writer.close().map_err(error);
     let close_reference = reference.close();
-    status.and(close).and(close_reference)
+    status.and(close).and(close_reference).and(walker.close())
 }

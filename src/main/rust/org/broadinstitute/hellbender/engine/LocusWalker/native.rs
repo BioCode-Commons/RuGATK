@@ -1,6 +1,7 @@
 //! Single-sample LocusWalker projection for consumers of aligned bases.
 //! A pileup reduction is valid only for order-independent consumers that
-//! discard deletion and skipped-reference elements and use no downsampling.
+//! use no downsampling and ignore skipped-reference elements. An opt-in
+//! consumer can also mark loci covered only by deletions.
 #![allow(non_snake_case)]
 use crate::{
     failure::{Failure, HtsResult},
@@ -9,14 +10,23 @@ use crate::{
     reference_context_native::ReferenceContext,
     simple_interval::SimpleInterval,
 };
-use ruhtsjdk::htsjdk::samtools::{QueryInterval, SAMRecord};
+use ruhtsjdk::htsjdk::samtools::{CigarOperator, QueryInterval, SAMRecord};
 use std::collections::{BTreeMap, HashMap};
 
 pub(crate) const MAX_DEPTH_PER_SAMPLE_NAME: &str = "max-depth-per-sample";
 
 pub(crate) trait LocusWalker {
     type Pileup: Default;
+    const INCLUDE_DELETIONS: bool = false;
+    const CHECK_UNMAPPED: bool = false;
+    const USE_QUALITIES: bool = true;
+    const COVERED_REFERENCE_ONLY: bool = false;
     fn emitEmptyLoci(&self) -> bool;
+    fn prepareRead(&mut self, _read: &SAMRecord) -> HtsResult<()> { Ok(()) }
+    fn addDeletion(&self, _pileup: &mut Self::Pileup) {}
+    fn addAlignedBase(&self, pileup: &mut Self::Pileup, _offset: usize, base: u8, quality: i8) {
+        self.addBase(pileup, base, quality);
+    }
     fn addBase(&self, pileup: &mut Self::Pileup, base: u8, quality: i8);
     fn apply(
         &mut self,
@@ -32,7 +42,7 @@ pub(crate) trait LocusWalker {
 // allocating space proportional to long N and D operations.
 struct AlignmentContextIterator<'a, T: LocusWalker> {
     walker: &'a mut T,
-    reference: &'a mut ReferenceContext,
+    reference: Option<&'a mut ReferenceContext>,
     intervals: &'a [SimpleInterval],
     ranks: HashMap<&'a str, usize>,
     current: usize,
@@ -66,9 +76,27 @@ impl<T: LocusWalker> AlignmentContextIterator<'_, T> {
                 i64::from(self.position)
             };
             while from <= i64::from(stop) {
-                let reference = self
-                    .reference
-                    .sequentialBases(contig, from, i64::from(stop))?;
+                // A covered-locus walker never opens a reference window
+                // in a gap. In particular, an unrestricted traversal must
+                // not scan whole contigs with no accepted reads.
+                if T::COVERED_REFERENCE_ONLY {
+                    let Some((&first, _)) = self.pending.first_key_value() else { break; };
+                    if first > stop { break; }
+                    from = from.max(i64::from(first));
+                }
+                let Some(reference) = self.reference.as_mut() else {
+                    // No reference is needed for a consumer of covered loci
+                    // that obtains its reference allele from a variant track.
+                    while self.pending.first_key_value().is_some_and(|(&pos, _)| pos <= stop) {
+                        let (pos, pileup) = self.pending.pop_first().unwrap();
+                        self.walker.apply(contig, pos, b'N', &pileup)?;
+                    }
+                    break;
+                };
+                let until = if T::COVERED_REFERENCE_ONLY {
+                    self.pending.last_key_value().map_or(stop, |(&last, _)| stop.min(last))
+                } else { stop };
+                let reference = reference.sequentialBases(contig, from, i64::from(until))?;
                 for &base in reference {
                     let pos = from as i32;
                     if let Some(pileup) = self.pending.remove(&pos) {
@@ -94,6 +122,14 @@ impl<T: LocusWalker> AlignmentContextIterator<'_, T> {
 
     fn collectRead(&mut self, read: &SAMRecord) -> HtsResult<()> {
         if !mapped(read) {
+            if T::CHECK_UNMAPPED {
+                // With MappedReadFilter disabled LIBS finishes all pending
+                // states before readStartsAtCurrentPosition dereferences
+                // getContig() on the first placed, unmapped read.
+                self.flushBefore(usize::MAX, 1)?;
+                return Err(crate::queryname_sam::exception("java.lang.NullPointerException",
+                    r#"Cannot invoke "String.equals(Object)" because the return value of "org.broadinstitute.hellbender.utils.read.GATKRead.getContig()" is null"#));
+            }
             return Ok(());
         }
         let contig = read.getReferenceName();
@@ -138,8 +174,29 @@ impl<T: LocusWalker> AlignmentContextIterator<'_, T> {
         }
         self.flushBefore(rank, start)?;
         let boundary = getAdaptorBoundary(read)?;
+        self.walker.prepareRead(read)?;
         let mut index = self.current;
-        let quals = read.getBaseQualities().unwrap_or_default();
+        if T::INCLUDE_DELETIONS {
+            // ReadPileup.getBaseCounts ignores deletions but LIBS still
+            // emits an AlignmentContext for an otherwise uncovered D.
+            let mut first = start;
+            for op in read.getCigar().map_err(|e| Failure(3, e.to_string()))? {
+                if !op.getOperator().consumesReferenceBases() { continue; }
+                let next = first.wrapping_add(op.getLength());
+                if op.getOperator() == CigarOperator::D {
+                    for region in &self.intervals[self.current..] {
+                        if region.getContig() != contig || region.getStart() >= next { break; }
+                        for pos in first.max(region.getStart())..=region.getEnd().min(next.wrapping_sub(1)) {
+                            if !isBaseInsideAdaptor(read, boundary, pos) {
+                                self.walker.addDeletion(self.pending.entry(pos).or_default());
+                            }
+                        }
+                    }
+                }
+                first = next;
+            }
+        }
+        let quals = T::USE_QUALITIES.then(|| read.getBaseQualities().unwrap_or_default());
         let bases = read.getReadBases().unwrap_or_default();
         // HTSJDK alignment blocks include M, = and X and advance the read
         // and reference offsets independently across clips, indels and skips.
@@ -162,10 +219,13 @@ impl<T: LocusWalker> AlignmentContextIterator<'_, T> {
                         Failure(3,format!(
                         "java.lang.ArrayIndexOutOfBoundsException: Index {offset} out of bounds for length {length}"))
                     };
-                    let qual = *quals.get(offset).ok_or_else(|| bounds(quals.len()))? as i8;
+                    let qual = match quals.as_ref() {
+                        Some(quals) => *quals.get(offset).ok_or_else(|| bounds(quals.len()))? as i8,
+                        None => 0,
+                    };
                     let base = *bases.get(offset).ok_or_else(|| bounds(bases.len()))?;
                     self.walker
-                        .addBase(self.pending.entry(pos).or_default(), base, qual);
+                        .addAlignedBase(self.pending.entry(pos).or_default(), offset, base, qual);
                 }
                 if region.getEnd() > last {
                     break;
@@ -197,6 +257,43 @@ pub(crate) fn traverseShards<T: LocusWalker>(
     walker: &mut T,
     source: &mut ReadsPathDataSource,
     reference: &mut ReferenceContext,
+    intervals: &[SimpleInterval],
+    regions: &[QueryInterval],
+    unmapped: bool,
+    filters: &mut [Predicate<'_>],
+    shuffle: bool,
+    max_locatable_length: Option<i32>,
+) -> HtsResult<bool> {
+    traverseProjected(walker, source, Some(reference), intervals, regions, unmapped,
+        filters, shuffle, max_locatable_length)
+}
+
+pub(crate) fn traverseCoveredLoci<T: LocusWalker>(
+    walker: &mut T,
+    source: &mut ReadsPathDataSource,
+    intervals: &[SimpleInterval],
+    regions: &[QueryInterval],
+    unmapped: bool,
+    filters: &mut [Predicate<'_>],
+) -> HtsResult<()> {
+    if walker.emitEmptyLoci() {
+        return Err(Failure(69, "A covered-locus traversal cannot emit empty loci.".into()));
+    }
+    if intervals.is_empty() {
+        // IntervalOverlappingIterator requires at least one mapped interval,
+        // even for a valid traversal containing only the unmapped marker.
+        return Err(crate::queryname_sam::exception("java.lang.IllegalArgumentException",
+            "The collection is empty: collection must not be null or empty."));
+    }
+    traverseProjected(walker, source, None, intervals, regions, unmapped, filters, false, None)
+        .map(|_| ())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn traverseProjected<T: LocusWalker>(
+    walker: &mut T,
+    source: &mut ReadsPathDataSource,
+    reference: Option<&mut ReferenceContext>,
     intervals: &[SimpleInterval],
     regions: &[QueryInterval],
     unmapped: bool,

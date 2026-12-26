@@ -172,7 +172,7 @@ fn parse(args: &[impl AsRef<OsStr>]) -> HtsResult<(Vec<&str>, ParsedArguments<'s
 // 2, 5, 26 respectively; k>=4 always satisfies it. For q<=93 the nearest
 // boundary is still >1e-13 away in probability space, far from binary64 ties.
 // This computes the same integer bins without substituting a different pow().
-fn constructStaticQuantizedMapping(
+pub(crate) fn constructStaticQuantizedMapping(
     mut levels: Vec<i32>,
     roundDown: bool,
 ) -> HtsResult<[u8; dimension]> {

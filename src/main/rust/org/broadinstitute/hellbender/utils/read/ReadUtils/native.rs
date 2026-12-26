@@ -39,6 +39,43 @@ pub(crate) fn getOriginalBaseQualities(read: &SAMRecord) -> HtsResult<Option<Vec
 }
 
 pub const CANNOT_COMPUTE_ADAPTOR_BOUNDARY: i32 = i32::MIN;
+
+/// Soft clips consume reference span in this coordinate system. For a
+/// deletion or skipped reference region the offset denotes the next base.
+pub(crate) fn getReadIndexForReferenceCoordinate(
+    soft_start: i32,
+    cigar: &ruhtsjdk::htsjdk::samtools::Cigar,
+    target: i32,
+) -> Option<(i32, ruhtsjdk::htsjdk::samtools::CigarOperator)> {
+    use ruhtsjdk::htsjdk::samtools::CigarOperator;
+    if target < soft_start {
+        return None;
+    }
+    let mut start = soft_start;
+    let mut offset = 0i32;
+    for e in cigar.getCigarElements() {
+        let op = e.getOperator();
+        let length = e.getLength();
+        if op.consumesReferenceBases() || op == CigarOperator::S {
+            let stop = start.wrapping_add(length);
+            if start <= target && target < stop {
+                return Some((
+                    if op.consumesReadBases() {
+                        offset.wrapping_add(target.wrapping_sub(start))
+                    } else {
+                        offset
+                    },
+                    op,
+                ));
+            }
+            start = stop;
+        }
+        if op.consumesReadBases() {
+            offset = offset.wrapping_add(length);
+        }
+    }
+    None
+}
 const DEFAULT_ADAPTOR_SIZE: i32 = 100;
 
 fn hasWellDefinedFragmentSize(read: &SAMRecord) -> HtsResult<bool> {
@@ -91,4 +128,33 @@ pub(crate) fn isBaseInsideAdaptor(read: &SAMRecord, boundary: i32, position: i32
     } else {
         position >= boundary
     }
+}
+
+pub(crate) fn getSoftStart(read: &SAMRecord) -> HtsResult<i32> {
+    use crate::queryname_sam::sam_error;
+    use ruhtsjdk::htsjdk::samtools::CigarOperator as Op;
+    let mut start = read.getAlignmentStart();
+    for e in read.getCigar().map_err(sam_error)?.getCigarElements() {
+        match e.getOperator() {
+            Op::S => start = start.wrapping_sub(e.getLength()),
+            Op::H => {}
+            _ => break,
+        }
+    }
+    Ok(start)
+}
+
+pub(crate) fn getSoftEnd(read: &SAMRecord) -> HtsResult<i32> {
+    use crate::queryname_sam::sam_error;
+    use ruhtsjdk::htsjdk::samtools::CigarOperator as Op;
+    let end = read.getAlignmentEnd().map_err(sam_error)?;
+    let mut stop = end;
+    for e in read.getCigar().map_err(sam_error)?.getCigarElements().iter().rev() {
+        match e.getOperator() {
+            Op::S => stop = stop.wrapping_add(e.getLength()),
+            Op::H => {}
+            _ => return Ok(stop),
+        }
+    }
+    Ok(end)
 }

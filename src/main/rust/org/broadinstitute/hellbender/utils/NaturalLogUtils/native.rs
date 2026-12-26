@@ -19,8 +19,13 @@ pub fn log1mexp(a: f64, exp: fn(f64) -> f64) -> f64 {
 #[allow(non_snake_case)]
 #[cfg(feature = "jvm-free")]
 pub fn logSumExp(logValues: &[f64]) -> crate::failure::HtsResult<f64> {
+    logSumExpWith(logValues, commons_math::special::natural_log)
+}
+
+#[allow(non_snake_case)]
+#[cfg(feature = "jvm-free")]
+fn logSumExpWith(logValues: &[f64], natural_log: fn(f64) -> f64) -> crate::failure::HtsResult<f64> {
     use crate::copy_number_argument_validation_utils::illegalArgument;
-    use commons_math::special::natural_log;
     use rupicard_jdk::java::lang::math::exp_f64;
     if logValues.is_empty() {
         return Err(illegalArgument("array may not be empty"));
@@ -47,6 +52,16 @@ pub fn logSumExp(logValues: &[f64]) -> crate::failure::HtsResult<f64> {
         ));
     }
     Ok(maxValue + if sum == 1.0 { 0.0 } else { natural_log(sum) })
+}
+
+#[allow(non_snake_case)]
+#[cfg(feature = "jvm-free")]
+pub fn normalizeFromLogToLinearSpace(logValues: &mut [f64], log: fn(f64)->f64) -> crate::failure::HtsResult<()> {
+    let logSum = logSumExpWith(logValues, log)?;
+    for value in logValues {
+        *value = rupicard_jdk::java::lang::math::exp_f64(*value - logSum);
+    }
+    Ok(())
 }
 
 /// Two-log form. Its exponential uses FastMath instead of java.lang.Math.

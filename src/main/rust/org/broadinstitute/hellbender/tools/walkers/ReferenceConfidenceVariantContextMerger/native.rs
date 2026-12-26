@@ -20,6 +20,18 @@ fn error(e: impl ToString) -> Failure {
     Failure(3, e.to_string())
 }
 
+#[cfg(all(feature="jvm-free",not(feature="htsjdk-jni")))]
+pub(crate) fn generateAnnotationValueVector(
+    count:VCFHeaderLineCount, values:Vec<VariantAttribute>, indices:&[i32],
+)->HtsResult<Vec<VariantAttribute>> {
+    use crate::allele_subsetting_utils::native::{remapALengthList,remapRLengthList};
+    match count {
+        VCFHeaderLineCount::A=>remapALengthList(values,indices,VariantAttribute::Null),
+        VCFHeaderLineCount::R=>remapRLengthList(values,indices,VariantAttribute::Null),
+        _=>Ok(values),
+    }
+}
+
 // Integer.parseInt also accepts decimal digits outside ASCII. Preserve its
 // complete parser and exception text for every input Rust doesn't accept.
 #[inline]
@@ -484,6 +496,7 @@ pub struct ReferenceConfidenceVariantContextMerger<'a> {
     header: &'a VCFHeader,
     annotations: &'a [InfoFieldAnnotation],
     warnings: attributes::Warnings,
+    callGTAlleles: bool,
 }
 
 fn determineReferenceAlleleGivenReferenceBase(
@@ -503,10 +516,19 @@ fn determineReferenceAlleleGivenReferenceBase(
 
 impl<'a> ReferenceConfidenceVariantContextMerger<'a> {
     pub fn new(header: &'a VCFHeader, annotations: &'a [InfoFieldAnnotation]) -> Self {
+        Self::withGenotypeCalls(header, annotations, true)
+    }
+
+    pub(crate) fn withGenotypeCalls(
+        header: &'a VCFHeader,
+        annotations: &'a [InfoFieldAnnotation],
+        callGTAlleles: bool,
+    ) -> Self {
         Self {
             header,
             annotations,
             warnings: attributes::Warnings::default(),
+            callGTAlleles,
         }
     }
 
@@ -558,7 +580,7 @@ impl<'a> ReferenceConfidenceVariantContextMerger<'a> {
                 &targets,
                 samplesAreUniquified,
                 useRemappedAllelesForGenotyping,
-                true,
+                self.callGTAlleles,
             )?;
             genotypes.extend(calls.into_iter().map(Arc::new));
             depth = depth.wrapping_add(calculateVCDepth(vc)?);

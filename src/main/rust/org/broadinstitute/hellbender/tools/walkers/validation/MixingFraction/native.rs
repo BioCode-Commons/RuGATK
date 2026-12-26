@@ -1,26 +1,28 @@
-//! GATK 4.7.0.0 MixingFraction table output for the native variant walker.
+//! GATK 4.7.0.0 MixingFraction table I/O for native variant walkers.
 #![allow(non_snake_case)]
 use crate::{failure::HtsResult, variant_walker::native::user};
 use rupicard_jdk::java::lang::double;
 use std::{
+    borrow::Cow,
     fs::File,
     io::{BufWriter, Write},
+    path::Path,
 };
 
 pub(crate) struct MixingFraction<'a> {
-    sample: &'a str,
+    sample: Cow<'a, str>,
     mixingFraction: f64,
 }
 
 impl<'a> MixingFraction<'a> {
     pub fn new(sample: &'a str, mixingFraction: f64) -> Self {
         Self {
-            sample,
+            sample: Cow::Borrowed(sample),
             mixingFraction,
         }
     }
     pub fn getSample(&self) -> &str {
-        self.sample
+        self.sample.as_ref()
     }
     pub fn getMixingFraction(&self) -> f64 {
         self.mixingFraction
@@ -45,5 +47,20 @@ impl<'a> MixingFraction<'a> {
             writeln!(writer, "\t{}", double::toString(row.getMixingFraction())).map_err(error)?;
         }
         writer.flush().map_err(error)
+    }
+}
+
+impl MixingFraction<'static> {
+    pub fn readMixingFractions(path: &Path) -> HtsResult<Vec<Self>> {
+        use crate::table_reader_native::TableReader;
+        if !path.try_exists().map_err(user)? {
+            return Err(user(format!(
+                "Couldn't read file {}. Error was: The input file does not exist.", path.display()
+            )));
+        }
+        TableReader::new(path)?.toList(|line| Ok(Self {
+            sample: Cow::Owned(line.get("SAMPLE")?.to_owned()),
+            mixingFraction: line.getDouble("MIXING_FRACTION")?,
+        }))
     }
 }

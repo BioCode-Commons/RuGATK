@@ -11,16 +11,17 @@ use crate::{
 use ruhtsjdk::htsjdk::{
     io::{HtsPath, IOPath},
     samtools::{
-        util::{IOUtil, Locatable},
+        util::{IOUtil, Interval, Locatable},
         SAMSequenceDictionary,
     },
     tribble::{
-        bed::BEDCodec, AbstractFeatureReader, AsciiFeatureCodec, IntervalList::IntervalListCodec,
+        bed::BEDCodec, index::tabix::TabixFormat, readers::LineIterator, AbstractFeatureReader,
+        AsciiFeatureCodec, FeatureCodec, IntervalList::IntervalListCodec, TribbleException,
     },
-    variant::vcf::VCFCodec,
+    variant::vcf::{VCFCodec, VCFHeader, VCFHeaderLineType},
 };
 use rupicard_barclay::argparser::command_line_argument_parser::{ArgumentSpec, ParsedArguments};
-use std::io::{BufRead, BufReader};
+use std::{io::{self, BufRead, BufReader}, sync::Arc};
 
 #[derive(Default)]
 pub struct RequiredIntervalArgumentCollection<'a> {
@@ -100,6 +101,14 @@ pub(crate) fn collectionWithFiles<'a>(
     for value in excluded {
         collection.argument("exclude-intervals", value)?;
     }
+    // A single default input is a union of touching or overlapping
+    // intervals. A literal dictionary sequence named "chr:start-end"
+    // would take priority over parsing that range; keep the full path
+    // whenever such a name could be present.
+    let joinAdjacent = specs.len() == 1 && excluded.is_empty()
+        && args.get("interval-padding").is_none()
+        && args.get("interval-set-rule").unwrap_or("UNION") == "UNION"
+        && args.get("interval-merging-rule").unwrap_or("ALL") == "ALL";
     for spec in specs
         .iter()
         .copied()
@@ -108,7 +117,7 @@ pub(crate) fn collectionWithFiles<'a>(
         if collection.expandedFiles.contains_key(spec) {
             continue;
         }
-        let rows = expandIntervals(std::iter::once(spec), dictionary)?;
+        let rows = expandIntervals(std::iter::once(spec), dictionary, joinAdjacent)?;
         if rows.len() != 1 || rows[0] != spec {
             collection.expandedFiles.insert(spec, rows);
         }
@@ -149,26 +158,128 @@ pub(crate) fn checkIndex(path: &str, tag: Option<&str>, hasIndex: bool) -> HtsRe
     Ok(())
 }
 
+/// A coordinate-only view of an immutable VCF header. No VariantContext
+/// escapes this reader, so no pending genotype parser can observe its fields.
+/// The full codec still owns header parsing, line numbers and diagnostics.
+#[derive(Default)]
+struct VCFIntervalCodec {
+    decoder: VCFCodec,
+    samples: usize,
+}
+
+impl FeatureCodec for VCFIntervalCodec {
+    type Record = Interval;
+    type Header = Arc<VCFHeader>;
+    type Source<R: io::Read> = <VCFCodec as FeatureCodec>::Source<R>;
+    type IndexableSource<R: io::Read> = <VCFCodec as FeatureCodec>::IndexableSource<R>;
+    fn getFeatureType(&self) -> &'static str {
+        "htsjdk.samtools.util.Interval"
+    }
+    fn canDecode(&self, path: &str) -> bool {
+        self.decoder.canDecode(path)
+    }
+    fn getTabixFormat(&self) -> Result<TabixFormat, TribbleException> {
+        FeatureCodec::getTabixFormat(&self.decoder)
+    }
+}
+
+impl VCFIntervalCodec {
+    fn referenceBlock(&self, line: &str) -> Option<Interval> {
+        if self.samples == 0 || line.starts_with('#') || !line.is_ascii() {
+            return None;
+        }
+        let (contig, rest) = line.split_once('\t')?;
+        let (position, rest) = rest.split_once('\t')?;
+        let reference = rest.strip_prefix(".\t")?;
+        if contig.is_empty() || !matches!(reference.as_bytes().first(), Some(b'A'|b'C'|b'G'|b'T'|b'N')) {
+            return None;
+        }
+        let filter = reference[1..].strip_prefix("\t<NON_REF>\t.\t")?;
+        let rest = filter.strip_prefix(".\t").or_else(|| filter.strip_prefix("PASS\t"))?;
+        let (info, rest) = rest.split_once('\t')?;
+        let start = position.parse::<i32>().ok()?;
+        let end = if info == "." { start } else { info.strip_prefix("END=")?.parse::<i32>().ok()? };
+        if start <= 0 || end < start { return None; }
+        // With an already sorted header HTSJDK retains FORMAT and all
+        // sample columns as lazy unparsed text. This consumer never asks
+        // for a genotype. Route unusual widths through the original codec.
+        let mut columns = rest.split('\t');
+        if columns.next()?.is_empty() { return None; }
+        for _ in 0..self.samples {
+            if columns.next()?.is_empty() { return None; }
+        }
+        if columns.next().is_some() { return None; }
+        Some(Interval::new(contig, start, end))
+    }
+}
+
+impl AsciiFeatureCodec for VCFIntervalCodec {
+    fn readActualHeader(&mut self, lines: &mut dyn LineIterator) -> io::Result<Option<Self::Header>> {
+        let header = AsciiFeatureCodec::readActualHeader(&mut self.decoder, lines)?;
+        self.samples = header.as_deref().filter(|h| {
+            h.samplesWereAlreadySorted() && h.getInfoHeaderLine("END").is_some_and(|f|
+                f.getType() == VCFHeaderLineType::Integer && f.isFixedCount() && f.getCount().ok() == Some(1))
+        }).map_or(0, |h| h.getGenotypeSamples().len());
+        Ok(header)
+    }
+
+    fn decodeLine(&mut self, line: &str) -> io::Result<Option<Interval>> {
+        if let Some(interval) = self.referenceBlock(line) {
+            self.decoder.advanceValidatedReference();
+            return Ok(Some(interval));
+        }
+        Ok(self.decoder.decodeLine(line)?.map(|v| Interval::new(v.getContig(), v.getStart(), v.getEnd())))
+    }
+}
+
 fn featureFileToIntervals<C: AsciiFeatureCodec>(
     spec: &str,
     codec: C,
     dictionary: &SAMSequenceDictionary,
     intervals: &mut Vec<String>,
+    joinAdjacent: bool,
 ) -> HtsResult<()> {
     let mut reader =
         AbstractFeatureReader::getFeatureReaderWithRequirement(spec, codec, false).map_err(user)?;
     checkIndex(spec, Some(spec), reader.hasIndex().map_err(user)?)?;
+    let mut pending: Option<(&str, i32, i32)> = None;
     for record in reader.iterator().map_err(user)? {
         let v = record.map_err(user)?;
         let name = v
             .getContig()
             .ok_or_else(|| user("Missing interval contig"))?;
-        if dictionary.getSequence(name).is_none() {
+        let Some(sequence) = dictionary.getSequence(name) else {
             return Err(user(format!(
                 "Badly formed genome unclippedLoc: Contig {name} given as location, but this contig isn't present in the Fasta sequence dictionary"
             )));
+        };
+        let (start, end) = (v.getStart(), v.getEnd());
+        // Preserve codec and contig validation on every row. Combine valid
+        // runs before allocating coordinate text, which would otherwise be
+        // parsed back into the same positions and immediately merged.
+        // Alias, whitespace and invalid coordinates retain the original
+        // conversion and deferred diagnostic order.
+        let canonical = sequence.getSequenceName().filter(|&contig|
+            joinAdjacent && contig == name && !name.is_empty()
+            && !name.starts_with(|c: char| c <= ' ')
+            && start >= 1 && end >= start
+            && (sequence.getSequenceLength() == 0 || end <= sequence.getSequenceLength()));
+        if let Some((previous, first, last)) = pending.as_mut() {
+            if canonical == Some(*previous) && start <= last.saturating_add(1)
+                && *first <= end.saturating_add(1) {
+                *first = start.min(*first);
+                *last = end.max(*last);
+                continue;
+            }
+            intervals.push(format!("{previous}:{first}-{last}"));
         }
-        intervals.push(format!("{name}:{}-{}", v.getStart(), v.getEnd()));
+        pending = canonical.map(|contig| (contig, start, end));
+        if pending.is_none() {
+            intervals.push(format!("{name}:{start}-{end}"));
+        }
+    }
+    if let Some((name, start, end)) = pending {
+        intervals.push(format!("{name}:{start}-{end}"));
     }
     reader.close().map_err(user)
 }
@@ -176,6 +287,7 @@ fn featureFileToIntervals<C: AsciiFeatureCodec>(
 fn expandIntervals<'a>(
     specs: impl Iterator<Item = &'a str>,
     dictionary: &SAMSequenceDictionary,
+    joinAdjacent: bool,
 ) -> HtsResult<Vec<String>> {
     let mut intervals = Vec::new();
     for spec in specs {
@@ -208,11 +320,13 @@ fn expandIntervals<'a>(
         }
         let before = intervals.len();
         if bed {
-            featureFileToIntervals(spec, BEDCodec::new(), dictionary, &mut intervals)?;
+            featureFileToIntervals(spec, BEDCodec::new(), dictionary, &mut intervals, false)?;
         } else if sam {
-            featureFileToIntervals(spec, IntervalListCodec::new(), dictionary, &mut intervals)?;
+            featureFileToIntervals(spec, IntervalListCodec::new(), dictionary, &mut intervals, false)?;
         } else if vcf {
-            featureFileToIntervals(spec, VCFCodec::new(), dictionary, &mut intervals)?;
+            let joinAdjacent = joinAdjacent && dictionary.getSequences().iter().all(|sequence|
+                sequence.getSequenceName().is_none_or(|name| !name.contains(':')));
+            featureFileToIntervals(spec, VCFIntervalCodec::default(), dictionary, &mut intervals, joinAdjacent)?;
         } else {
             for line in BufReader::new(IOUtil::openFileForReading(path).map_err(user)?).lines() {
                 let line = line.map_err(user)?;

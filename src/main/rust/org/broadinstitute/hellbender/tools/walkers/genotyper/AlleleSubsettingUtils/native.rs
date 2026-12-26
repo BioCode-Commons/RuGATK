@@ -90,6 +90,66 @@ fn subsetSACAlleles(
     Ok(sac)
 }
 
+/// Biallelic split overload with a single retained alternate.
+#[cfg(all(feature="jvm-free",not(feature="htsjdk-jni")))]
+pub(crate) fn addInfoFieldAnnotations(
+    vc: &ruhtsjdk::htsjdk::variant::variantcontext::VariantContext,
+    builder: &mut ruhtsjdk::htsjdk::variant::variantcontext::VariantContextBuilder,
+    alt: usize,
+    keepOriginalChrCounts: bool,
+) -> HtsResult<()> {
+    use crate::gatk_vcf_constants::{ORIGINAL_AC_KEY, ORIGINAL_AF_KEY, ORIGINAL_AN_KEY};
+    use ruhtsjdk::htsjdk::variant::variantcontext::VariantContextUtils;
+    if keepOriginalChrCounts {
+        for (key, destination) in [("AC", ORIGINAL_AC_KEY), ("AF", ORIGINAL_AF_KEY)] {
+            if vc.hasAttribute(key) {
+                let values = vc.getAttributeAsList(key);
+                let selected = values.get(alt).ok_or_else(|| error(format!(
+                    "java.lang.IndexOutOfBoundsException: Index {alt} out of bounds for length {}",
+                    values.len()
+                )))?;
+                builder.attribute(destination, selected.clone());
+            }
+        }
+        if let Some(value) = vc.getAttribute("AN") {
+            builder.attribute(ORIGINAL_AN_KEY, value.clone());
+        }
+    }
+    // This precedes the genotype projection in the GATK caller.
+    VariantContextUtils::calculateChromosomeCountsForBuilder(builder, true).map_err(error)
+}
+
+#[cfg(all(feature="jvm-free",not(feature="htsjdk-jni")))]
+pub(crate) fn subsetSomaticAlleles(
+    outputHeader:&ruhtsjdk::htsjdk::variant::vcf::VCFHeader,
+    originalGs:&GenotypesContext, allelesToKeep:&[Allele], relevantIndices:&[i32],
+)->HtsResult<GenotypesContext>{
+    use crate::{
+        allele_subsetting_utils::generateAD,
+        reference_confidence_variant_context_merger_native::generateAnnotationValueVector,
+        variant_context_getters_native::attributeToList,
+    };
+    let mut genotypes=GenotypesContext::withCapacity(originalGs.size()).map_err(error)?;
+    for g in originalGs.iterator().map_err(error)? {
+        let mut gb=GenotypeBuilder::fromGenotype(g);
+        let alleles=g.getAlleles().iter().map(|a|{
+            if allelesToKeep.contains(a){a.clone()}else{Allele::NO_CALL}
+        }).collect::<Vec<_>>();
+        gb.noAttributes().alleles(alleles);
+        let depths=g.getAD().ok_or_else(||error("java.lang.NullPointerException: Cannot read the array length because \"array\" is null"))?;
+        gb.AD(generateAD(depths,relevantIndices).map_err(error)?);
+        for (key,value) in g.getExtendedAttributes() {
+            let line=outputHeader.getFormatHeaderLine(&key).ok_or_else(||error(
+                "java.lang.NullPointerException: Cannot invoke \"htsjdk.variant.vcf.VCFFormatHeaderLine.getCountType()\" because \"headerLine\" is null"
+            ))?;
+            let remapped=generateAnnotationValueVector(line.getCountType(),attributeToList(value),relevantIndices)?;
+            gb.attribute(key,VariantAttribute::List(remapped)).map_err(error)?;
+        }
+        genotypes.add(gb.make()).map_err(error)?;
+    }
+    Ok(genotypes)
+}
+
 pub fn subsetAlleles(
     originalGs: &GenotypesContext,
     defaultPloidy: i32,

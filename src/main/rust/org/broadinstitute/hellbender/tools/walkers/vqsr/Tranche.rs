@@ -1,7 +1,8 @@
 //! Shared tranche fields and rendering used by GatherTranches.
 #![allow(non_snake_case)]
-use crate::reference_types::{Failure, HtsResult};
+use crate::failure::{Failure, HtsResult};
 use crate::variant_recalibrator_argument_collection::Mode;
+#[cfg(feature = "htsjdk-jni")]
 use jni::{
     objects::{JObject, JString},
     JNIEnv,
@@ -39,6 +40,7 @@ pub(crate) fn doubleCompare(x: f64, y: f64) -> Ordering {
     let canonical = |v: f64| if v.is_nan() { f64::NAN } else { v };
     canonical(x).total_cmp(&canonical(y))
 }
+#[cfg(feature = "htsjdk-jni")]
 #[derive(Clone, Copy)]
 enum Argument<'a> {
     Double(f64),
@@ -46,6 +48,7 @@ enum Argument<'a> {
     Integer(i32),
     Text(&'a str),
 }
+#[cfg(feature = "htsjdk-jni")]
 fn formatJava(env: &mut JNIEnv, fmt: &str, values: &[Argument]) -> HtsResult<String> {
     let args = env.new_object_array(values.len() as i32, "java/lang/Object", JObject::null())?;
     for (i, v) in values.iter().enumerate() {
@@ -92,6 +95,7 @@ fn formatJava(env: &mut JNIEnv, fmt: &str, values: &[Argument]) -> HtsResult<Str
     let s: String = env.get_string(&s)?.into();
     Ok(s)
 }
+#[cfg(feature = "htsjdk-jni")]
 pub(crate) fn tranchesString(
     env: &mut JNIEnv,
     rows: &mut [crate::truth_sensitivity_tranche::TruthSensitivityTranche],
@@ -109,6 +113,7 @@ pub(crate) fn tranchesString(
     Ok(text)
 }
 
+#[cfg(feature = "htsjdk-jni")]
 impl Tranche {
     fn getTrancheString(
         &self,
@@ -145,6 +150,9 @@ fn bad(msg: String) -> Failure {
     Failure(2, format!("Unknown file is malformed: {msg}"))
 }
 pub(crate) type Bindings<'a> = std::collections::HashMap<&'a str, &'a str>;
+#[cfg(feature = "jvm-free")]
+#[path = "Tranche/native.rs"]
+pub(crate) mod native;
 fn field<'a>(m: &Bindings<'a>, key: &str, default: Option<&'a str>) -> HtsResult<&'a str> {
     m.get(key).copied().or(default).ok_or_else(|| {
         bad(format!(
@@ -152,6 +160,7 @@ fn field<'a>(m: &Bindings<'a>, key: &str, default: Option<&'a str>) -> HtsResult
         ))
     })
 }
+#[cfg(feature = "htsjdk-jni")]
 fn numeric<T>(
     env: &mut JNIEnv,
     key: &str,
@@ -174,6 +183,7 @@ fn numeric<T>(
         }
     }
 }
+#[cfg(feature = "htsjdk-jni")]
 fn fieldError(
     bindings: &Bindings,
     e: Failure,
@@ -196,6 +206,7 @@ fn fieldError(
         )],
     )
 }
+#[cfg(feature = "htsjdk-jni")]
 pub(crate) fn getRequiredDouble(
     env: &mut JNIEnv,
     bindings: &Bindings,
@@ -215,6 +226,7 @@ pub(crate) fn getRequiredDouble(
     });
     result.map_err(|e| fieldError(bindings, e, k, "getRequiredDouble", 165, 168, read))
 }
+#[cfg(feature = "htsjdk-jni")]
 pub(crate) fn getOptionalDouble(
     env: &mut JNIEnv,
     bindings: &Bindings,
@@ -235,6 +247,7 @@ pub(crate) fn getOptionalDouble(
     });
     result.map_err(|e| fieldError(bindings, e, k, "getOptionalDouble", 176, 176, read))
 }
+#[cfg(feature = "htsjdk-jni")]
 pub(crate) fn getRequiredLong(
     env: &mut JNIEnv,
     bindings: &Bindings,
@@ -254,6 +267,7 @@ pub(crate) fn getRequiredLong(
     });
     result.map_err(|e| fieldError(bindings, e, k, "getRequiredLong", 205, 208, read))
 }
+#[cfg(feature = "htsjdk-jni")]
 pub(crate) fn getOptionalLong(
     env: &mut JNIEnv,
     bindings: &Bindings,
@@ -274,6 +288,7 @@ pub(crate) fn getOptionalLong(
     });
     result.map_err(|e| fieldError(bindings, e, k, "getOptionalLong", 216, 216, read))
 }
+#[cfg(feature = "htsjdk-jni")]
 pub(crate) fn getOptionalInteger(
     env: &mut JNIEnv,
     bindings: &Bindings,

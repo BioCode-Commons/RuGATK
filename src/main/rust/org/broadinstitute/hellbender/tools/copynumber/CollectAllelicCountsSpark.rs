@@ -123,6 +123,7 @@ fn instanceMain(args: &[impl AsRef<OsStr>]) -> HtsResult<()> {
         .copied()
         .filter(|s| s.name != "disable-bam-index-caching")
         .collect::<Vec<_>>();
+    specs.extend_from_slice(crate::spark_command_line_argument_collection::ARGUMENTS);
     specs.extend_from_slice(locus_walker_spark::FIELDS);
     specs.extend(library::ARGUMENTS.iter().map(|(spec, _)| *spec));
     let parsed = CommandLineArgumentParser::new(&specs)

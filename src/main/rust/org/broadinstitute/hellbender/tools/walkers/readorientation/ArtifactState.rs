@@ -2,7 +2,7 @@
 #![allow(non_snake_case, non_camel_case_types)]
 use crate::{
     nucleotide::Nucleotide,
-    reference_types::{Failure, HtsResult},
+    failure::{Failure, HtsResult},
 };
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ArtifactState {

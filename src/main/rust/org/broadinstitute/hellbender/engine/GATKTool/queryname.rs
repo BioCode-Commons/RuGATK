@@ -47,13 +47,38 @@ pub(crate) fn unsupported(message: &str) -> Failure {
 
 // Barclay serializes explicitly set fields in declaration order, then the defaults.
 // None denotes a field with no default string in the @PG CL attribute.
-fn getCommandLine(tool: &str, args: &ParsedArguments<'_>) -> String {
+pub(crate) fn getCommandLine(tool: &str, args: &ParsedArguments<'_>) -> String {
     getCommandLineWith(
         tool,
         args,
         &[
             ("unmapped-sam", None),
             ("output", None),
+            ("bqsr-recal-file", None),
+            ("preserve-qscores-less-than", (tool == "ApplyBQSR").then_some("6")),
+            ("use-original-qualities", (tool == "ApplyBQSR").then_some("false")),
+            ("quantize-quals", (tool == "ApplyBQSR").then_some("0")),
+            ("static-quantized-quals", None),
+            ("round-down-quantized", (tool == "ApplyBQSR").then_some("false")),
+            ("emit-original-quals", (tool == "ApplyBQSR").then_some("false")),
+            ("global-qscore-prior", (tool == "ApplyBQSR").then_some("-1.0")),
+            ("allow-missing-read-group", (tool == "ApplyBQSR").then_some("false")),
+            ("refactor-cigar-string", (tool == "SplitNCigarReads").then_some("false")),
+            ("skip-mapping-quality-transform", (tool == "SplitNCigarReads").then_some("false")),
+            ("max-reads-in-memory", (tool == "SplitNCigarReads").then_some("150000")),
+            ("max-mismatches-in-overhang", (tool == "SplitNCigarReads").then_some("1")),
+            ("max-bases-in-overhang", (tool == "SplitNCigarReads").then_some("40")),
+            ("do-not-fix-overhangs", (tool == "SplitNCigarReads").then_some("false")),
+            ("process-secondary-alignments", (tool == "SplitNCigarReads").then_some("false")),
+            ("output-statistics", None),
+            ("q-trimming-threshold", (tool == "ClipReads").then_some("-1")),
+            ("cycles-to-trim", None),
+            ("clip-sequences-file", None),
+            ("clip-sequence", None),
+            ("clip-representation", (tool == "ClipReads").then_some("WRITE_NS")),
+            ("read", None),
+            ("clip-adapter", (tool == "ClipReads").then_some("false")),
+            ("min-read-length-to-output", (tool == "ClipReads").then_some("0")),
             ("read-tags", None),
             ("split-sample", (tool == "SplitReads").then_some("false")),
             (
@@ -72,6 +97,7 @@ fn getCommandLine(tool: &str, args: &ParsedArguments<'_>) -> String {
                 "use-simple-cigar",
                 (tool == "ReadAnonymizer").then_some("false"),
             ),
+            ("max-depth-per-sample", (tool == "MethylationTypeCaller").then_some("0")),
             ("intervals", None),
             ("exclude-intervals", None),
             ("interval-set-rule", Some("UNION")),
@@ -215,10 +241,27 @@ pub(crate) fn getCommandLineWith(
             for value in values {
                 if matches!(
                     key,
-                    "mate-too-distant-length"
+                    "q-trimming-threshold"
+                        | "min-read-length-to-output"
+                        | "mate-too-distant-length"
+                        | "max-depth-per-sample"
                         | "interval-padding"
                         | "interval-exclusion-padding"
+                        | "max-period"
+                        | "max-repeats"
+                        | "reference-sequence-buffer-size"
+                        | "minimum-depth"
+                        | "sampling-min-mq"
+                        | "pileup-padding"
+                        | "min-loci-count"
+                        | "api-mono-threshold"
+                        | "threads"
+                        | "down-sample-size"
+                        | "shard-size"
                         | "ref-base-quality"
+                        | "preserve-qscores-less-than"
+                        | "quantize-quals"
+                        | "static-quantized-quals"
                         | "width"
                         | "minimum-mapping-quality"
                         | "maximum-mapping-quality"
@@ -240,6 +283,8 @@ pub(crate) fn getCommandLineWith(
                 if matches!(
                     key,
                     "histogram-plot-deviations-tolerance"
+                        | "het-to-hom-ratio"
+                        | "global-qscore-prior"
                         | "ambig-filter-frac"
                         | "max-soft-clipped-ratio"
                         | "max-soft-clipped-leading-trailing-ratio"
@@ -368,8 +413,11 @@ pub(crate) fn createSAMWriterAt(
             | "UnmarkDuplicates"
             | "AddOriginalAlignmentTags"
             | "ReadAnonymizer"
+            | "SplitNCigarReads"
             | "FixMisencodedBaseQualityReads"
+            | "ClipReads"
             | "RevertBaseQualityScores"
+            | "ApplyBQSR"
             | "SplitReads"
             | "LeftAlignIndels"
     );
@@ -384,7 +432,9 @@ pub(crate) fn createSAMWriterAt(
                     | "UnmarkDuplicates"
                     | "AddOriginalAlignmentTags"
                     | "FixMisencodedBaseQualityReads"
+                    | "ClipReads"
                     | "RevertBaseQualityScores"
+                    | "ApplyBQSR"
                     | "SplitReads"
                     | "LeftAlignIndels"
             )
@@ -397,7 +447,15 @@ pub(crate) fn createSAMWriterAt(
                 .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
         // ReadAnonymizer buffers records for sorting in its writer.
         // A second queue would transfer each record twice.
-        factory.setUseAsyncIo(!direct_bam && tool != "ReadAnonymizer");
+        factory.setUseAsyncIo(!direct_bam && tool != "ReadAnonymizer" && tool != "SplitNCigarReads" && (tool != "ClipReads" || presorted));
+        if tool == "ClipReads"
+            && (direct_bam || !presorted)
+            && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("bam"))
+            && path.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            let width = std::thread::available_parallelism().map_or(1, usize::from);
+            factory.setOrderedBamWorkers(width.saturating_sub(1).min(6));
+        }
     }
     let index = read_walker
         && header.getSortOrder() == ruhtsjdk::htsjdk::samtools::SortOrder::coordinate
@@ -430,7 +488,7 @@ pub(crate) fn createSAMWriterAt(
 // For disposable local BAM readers, overlap independent BGZF members only.
 // A single core, small or non-regular inputs, existing output paths and
 // alternate output formats retain the regular reader. The reader itself
-// requires SILENT, an unfiltered scan, and a synchronous local file.
+// requires SILENT, a full scan or long interval, and a synchronous local file.
 pub(crate) fn prepareSAMInput(
     reader: &mut FactorySamReader<'_>,
     args: &ParsedArguments<'_>,
@@ -545,6 +603,15 @@ pub(crate) fn run_cli_with_level(
     level: crate::gkl_bgzf::Level,
     execute: impl FnOnce(&ParsedArguments<'_>) -> HtsResult<()>,
 ) -> ExitCode {
+    run_cli_with_temp(args, options, level, |args, _| execute(args))
+}
+
+pub(crate) fn run_cli_with_temp(
+    args: &[impl AsRef<OsStr>],
+    options: &[Spec<'static>],
+    level: crate::gkl_bgzf::Level,
+    execute: impl FnOnce(&ParsedArguments<'_>, Option<&Path>) -> HtsResult<()>,
+) -> ExitCode {
     let run = || -> HtsResult<()> {
         let tokens = args
             .iter()
@@ -558,10 +625,11 @@ pub(crate) fn run_cli_with_level(
         let parsed = CommandLineArgumentParser::new(options)
             .parseArguments(&tokens)
             .map_err(|e| Failure(1, e.to_string()))?;
-        crate::command_line_program_native::checkTempDir(parsed.get("tmp-dir"))?;
-        crate::gkl_bgzf::with_compression(
+        let temp = crate::command_line_program_native::checkedTempPath(parsed.get("tmp-dir"))?;
+        crate::gkl_bgzf::with_temp_path(
             level,
             parsed.get("use-jdk-deflater") == Some("true"),
+            temp.as_deref(),
             || {
                 #[cfg(feature = "apache-bzip2")]
                 if parsed
@@ -573,10 +641,10 @@ pub(crate) fn run_cli_with_level(
                     // HTSJDK's CRAM writer stays on this thread until close.
                     return BZIP2ExternalCompressor::with_encoder(
                         BZip2CompressorOutputStream::compress,
-                        || execute(&parsed),
+                        || execute(&parsed, temp.as_deref()),
                     );
                 }
-                execute(&parsed)
+                execute(&parsed, temp.as_deref())
             },
         )
     };

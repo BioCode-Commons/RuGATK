@@ -110,6 +110,12 @@ impl<'a> ReadsPathDataSource<'a> {
         }
     }
 
+    pub(crate) fn prepare_sam_input(&mut self, args: &ParsedArguments<'_>) {
+        if let ([reader], [input]) = (self.readers.as_mut_slice(), args.values("input")) {
+            crate::queryname_sam::prepareSAMInput(reader, args, input, 1);
+        }
+    }
+
     pub(crate) fn getHeader(&self) -> &SAMFileHeader {
         self.merger
             .as_ref()
@@ -144,7 +150,10 @@ impl<'a> ReadsPathDataSource<'a> {
             if merger.is_some() && regions.is_empty() {
                 // ReadsPathDataSource.getIntervalsOverlappingReader calls
                 // queryIntervals.stream() on null in the unmapped-only case.
-                return Err(bad_record("java.lang.NullPointerException: Cannot invoke \"java.util.List.stream()\" because \"queryIntervals\" is null"));
+                return Err(crate::queryname_sam::exception(
+                    "java.lang.NullPointerException",
+                    r#"Cannot invoke "java.util.List.stream()" because "queryIntervals" is null"#,
+                ));
             }
         }
         Ok(())
@@ -175,6 +184,18 @@ impl<'a> ReadsPathDataSource<'a> {
         count: &mut T,
         apply: impl Fn(&mut T, SAMRecord) -> HtsResult<()> + Copy,
     ) -> HtsResult<u64> {
+        self.traverse_with_transform(regions, unmapped, filters, count, |_| Ok(()), apply)
+    }
+
+    pub(crate) fn traverse_with_transform<T>(
+        &mut self,
+        regions: &[QueryInterval],
+        unmapped: bool,
+        filters: &mut [Predicate<'_>],
+        count: &mut T,
+        pre: impl Fn(&mut SAMRecord) -> HtsResult<()> + Copy,
+        apply: impl Fn(&mut T, SAMRecord) -> HtsResult<()> + Copy,
+    ) -> HtsResult<u64> {
         let Self {
             readers,
             indices,
@@ -186,9 +207,8 @@ impl<'a> ReadsPathDataSource<'a> {
             .as_ref()
             .map_or(headers[0].as_ref(), |m| m.getMergedHeader())
             .getSequenceDictionary();
-        for predicate in filters.iter_mut() {
-            predicate.filter.set_header(predicate.inverted)?;
-        }
+        let already_checked = filters.iter().any(|f| matches!(f.filter, super::Filter::Wellformed) && !f.inverted);
+        let mut filter = super::read_filter::ReadFilter::fromList(filters, dict)?;
         let mut total = 0;
         for unmapped_pass in [false, true] {
             if (unmapped_pass && !unmapped) || (!unmapped_pass && unmapped && regions.is_empty()) {
@@ -196,7 +216,11 @@ impl<'a> ReadsPathDataSource<'a> {
             }
             let mut streams = Vec::with_capacity(readers.len());
             for (i, (reader, source_header)) in readers.iter_mut().zip(headers.iter()).enumerate() {
-                let query_error = |e| {
+                let query_error = |e: ruhtsjdk::htsjdk::samtools::SamReaderError| {
+                    // BAMFileReader.getIndexType checks the suffix before file I/O.
+                    if e.className() == "htsjdk.samtools.SAMFormatException" {
+                        return crate::queryname_sam::reader_error(e);
+                    }
                     if let Some(index) = indices.get(i) {
                         if !index.contains("://") && !Path::new(index).exists() {
                             return bad_record(format!(
@@ -233,9 +257,9 @@ impl<'a> ReadsPathDataSource<'a> {
                 // IDs and maps both read and mate coordinates to the merged header.
                 let merged =
                     MergingSamRecordIterator::new(merger, streams, true).map_err(bad_record)?;
-                total += traverse(merged, dict, filters, count, apply)?;
+                total += traverse(merged, &mut filter, already_checked, count, pre, apply)?;
             } else if let Some((_, records)) = streams.pop() {
-                total += traverse(records, dict, filters, count, apply)?;
+                total += traverse(records, &mut filter, already_checked, count, pre, apply)?;
             }
         }
         for reader in readers {

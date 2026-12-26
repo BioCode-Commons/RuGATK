@@ -6,7 +6,9 @@ pub const REFERENCE_CONTEXT_SIZE: usize = MIDDLE_INDEX * 2 + 1;
 pub const NUM_STATES: usize = ArtifactState::getStates().len();
 pub const NUM_KMERS: usize = 4usize.pow(REFERENCE_CONTEXT_SIZE as u32);
 
+#[cfg(feature="htsjdk-jni")]
 use crate::{artifact_prior::reverseComplement, reference_types::HtsResult};
+#[cfg(feature="htsjdk-jni")]
 use jni::{
     objects::{JObject, JString},
     JNIEnv,
@@ -16,6 +18,7 @@ pub const FIELD_SEPARATOR: &str = "_";
 pub const BIN_NAME: &str = "depth";
 
 #[allow(non_snake_case)]
+#[cfg(feature="htsjdk-jni")]
 pub fn allKmers(env: &mut JNIEnv) -> HtsResult<Vec<String>> {
     static ALL_KMERS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     if let Some(keys) = ALL_KMERS.get() {
@@ -53,6 +56,7 @@ pub fn allKmers(env: &mut JNIEnv) -> HtsResult<Vec<String>> {
         .collect::<HtsResult<Vec<_>>>()?;
     Ok(ALL_KMERS.get_or_init(|| computed).clone())
 }
+#[cfg(feature="htsjdk-jni")]
 pub(crate) fn precedes(env: &mut JNIEnv, left: &str, right: &str) -> HtsResult<bool> {
     env.with_local_frame(4, |env| {
         let key = env.new_string(left)?;
@@ -69,6 +73,7 @@ pub(crate) fn precedes(env: &mut JNIEnv, left: &str, right: &str) -> HtsResult<b
     })
 }
 #[allow(non_snake_case)]
+#[cfg(feature="htsjdk-jni")]
 pub fn canonicalKmers(env: &mut JNIEnv) -> HtsResult<&'static [String]> {
     static CANONICAL_KMERS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     if let Some(keys) = CANONICAL_KMERS.get() {
@@ -85,11 +90,13 @@ pub fn canonicalKmers(env: &mut JNIEnv) -> HtsResult<&'static [String]> {
     Ok(CANONICAL_KMERS.get_or_init(|| contexts))
 }
 #[allow(non_snake_case)]
+#[cfg(feature="htsjdk-jni")]
 pub(crate) fn isCanonical(env: &mut JNIEnv, k: &str) -> HtsResult<bool> {
     // The release uses the same list of canonical contexts for every sample.
     Ok(canonicalKmers(env)?.iter().any(|candidate| candidate == k))
 }
 #[allow(non_snake_case)]
+#[cfg(feature="htsjdk-jni")]
 pub(crate) fn getEmptyBins<'j>(
     env: &mut JNIEnv<'j>,
     maxDepth: i32,

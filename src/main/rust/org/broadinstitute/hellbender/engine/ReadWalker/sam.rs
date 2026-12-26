@@ -1,4 +1,5 @@
 //! Shared ReadWalker lifecycle for tools that create a presorted SAM/BAM writer.
+use crate::gatk_read_filter_argument_collection::GATKReadFilterArgumentCollection;
 use super::{
     filter_options::native::validateAndResolvePlugins, library, setReadTraversalBounds, Filter,
     Predicate, ReadsPathDataSource, ARGS,
@@ -17,9 +18,26 @@ use rupicard_barclay::argparser::command_line_argument_parser::{
 use rupicard_jdk::java::lang::{integer::parseInt, j_str::JStr};
 use std::{ffi::OsString, process::ExitCode};
 
-fn makeReadFilter<'a>(
+pub(crate) fn makeReadFilter<'a>(
     args: &'a ParsedArguments<'_>,
     defaults: &'static [&'static str],
+) -> HtsResult<Vec<Predicate<'a>>> {
+    withMappingQualityDefault(args, defaults, 0)
+}
+
+pub(crate) fn withMappingQualityDefault<'a>(
+    args: &'a ParsedArguments<'_>,
+    defaults: &'static [&'static str],
+    default_min: i32,
+) -> HtsResult<Vec<Predicate<'a>>> {
+    withReadLengthDefault(args, defaults, default_min, None)
+}
+
+pub(crate) fn withReadLengthDefault<'a>(
+    args: &'a ParsedArguments<'_>,
+    defaults: &'static [&'static str],
+    default_min: i32,
+    default_length: Option<i32>,
 ) -> HtsResult<Vec<Predicate<'a>>> {
     for (key, class, choices) in [
         (
@@ -73,26 +91,34 @@ fn makeReadFilter<'a>(
     let mapping_default = defaults.contains(&"MappingQualityReadFilter");
     let min = number(
         "minimum-mapping-quality",
-        if mapping_default { 0 } else { 10 },
+        if mapping_default { default_min } else { 10 },
     )?;
     let max = number("maximum-mapping-quality", i32::MAX)?;
-    library::validate(args, mapping_default)?;
+    library::validate_defaults(args, mapping_default, default_length.is_some())?;
     validateAndResolvePlugins(args, defaults)?;
     let mut filters = Vec::new();
-    if args.get("disable-tool-default-read-filters") != Some("true") {
+    if !args.getDisableToolDefaultReadFilters() {
         for &name in defaults {
-            if args.values("disable-read-filter").iter().any(|n| n == name) {
+            if args.getUserDisabledReadFilterNames().iter().any(|n| n == name) {
                 continue;
             }
-            filters.push(Predicate::new(
-                name,
-                Filter::parse(name, args, min, max)?,
-                false,
-            ));
+            let filter = match (name, default_length) {
+                ("ReadLengthReadFilter", Some(minimum)) => {
+                    Filter::ReadLength(super::read_length_filter::ReadLengthReadFilter {
+                        minimum: number("min-read-length", minimum)?,
+                        maximum: number("max-read-length", i32::MAX)?,
+                    })
+                }
+                _ => Filter::parse(name, args, min, max)?,
+            };
+            filters.push(Predicate::new(name, filter, false));
         }
     }
-    for (key, inverted) in [("read-filter", false), ("inverted-read-filter", true)] {
-        for name in args.values(key) {
+    for (names, inverted) in [
+        (args.getUserEnabledReadFilterNames(), false),
+        (args.getUserEnabledInvertedReadFilterNames(), true),
+    ] {
+        for name in names {
             if !inverted && filters.iter().any(|p| p.name == name) {
                 continue;
             }
@@ -195,7 +221,38 @@ pub(crate) fn traverse_sam<T>(
     apply: impl Fn(&mut T, SAMRecord) -> HtsResult<()> + Copy,
     close: impl FnOnce(&mut T) -> HtsResult<()>,
 ) -> HtsResult<()> {
+    traverse_with_transform(args, defaults, start, |_| Ok(()), apply, close)
+}
+
+pub(crate) fn traverse_with_transform<T>(
+    args: &ParsedArguments<'_>,
+    defaults: &'static [&'static str],
+    start: impl FnOnce(&SAMFileHeader) -> HtsResult<T>,
+    pre: impl Fn(&mut SAMRecord) -> HtsResult<()> + Copy,
+    apply: impl Fn(&mut T, SAMRecord) -> HtsResult<()> + Copy,
+    close: impl FnOnce(&mut T) -> HtsResult<()>,
+) -> HtsResult<()> {
+    traverse_with_mapping_quality(args, defaults, start, pre, apply, close, None)
+}
+
+/// For walkers which change their default MappingQualityReadFilter at traversal start.
+pub(crate) fn traverse_with_mapping_quality<T>(
+    args: &ParsedArguments<'_>,
+    defaults: &'static [&'static str],
+    start: impl FnOnce(&SAMFileHeader) -> HtsResult<T>,
+    pre: impl Fn(&mut SAMRecord) -> HtsResult<()> + Copy,
+    apply: impl Fn(&mut T, SAMRecord) -> HtsResult<()> + Copy,
+    close: impl FnOnce(&mut T) -> HtsResult<()>,
+    minimum: Option<i32>,
+) -> HtsResult<()> {
     let mut filters = makeReadFilter(args, defaults)?;
+    if let Some(value) = minimum {
+        for predicate in &mut filters {
+            if let Filter::MappingQuality(min, _) = &mut predicate.filter {
+                *min = value;
+            }
+        }
+    }
     let reference = args
         .get("reference")
         .map(HtsPath::new)
@@ -234,8 +291,11 @@ pub(crate) fn traverse_sam<T>(
         }
     }
     source.setTraversalBounds(&regions, unmapped)?;
+    if !unmapped && regions.len() <= 1 {
+        source.prepare_sam_input(args);
+    }
     let mut state = start(source.getHeader())?;
-    let result = source.traverse_owned(&regions, unmapped, &mut filters, &mut state, apply);
+    let result = source.traverse_with_transform(&regions, unmapped, &mut filters, &mut state, pre, apply);
     let closed = close(&mut state);
     let total = result?;
     closed?;

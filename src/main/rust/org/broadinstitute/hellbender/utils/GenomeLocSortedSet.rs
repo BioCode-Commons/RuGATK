@@ -1,8 +1,10 @@
 //! Interval subtraction and whole-dictionary territory.
 #![allow(non_snake_case)]
 use crate::genome_loc::GenomeLoc;
-use crate::reference_types::HtsResult;
+use crate::failure::HtsResult;
+#[cfg(feature = "htsjdk-jni")]
 use jni::{objects::JObject, JNIEnv};
+#[cfg(feature = "htsjdk-jni")]
 pub(crate) fn createSetFromSequenceDictionary(
     env: &mut JNIEnv,
     dict: &JObject,

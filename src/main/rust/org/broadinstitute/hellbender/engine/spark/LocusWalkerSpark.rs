@@ -15,7 +15,8 @@ use rupicard_barclay::argparser::command_line_argument_parser::{
 use std::{path::Path, thread};
 
 pub(crate) const FIELDS: &[Spec<'static>] = &[
-    Spec::new("spark-master", "", false, false),
+    Spec::new("program-name", "", false, false),
+    Spec::new("use-jdk-inflater", "jdk-inflater", true, false),
     Spec::new("read-shard-size", "read-shard-size", false, false),
     Spec::new("shuffle", "shuffle", true, false),
 ];

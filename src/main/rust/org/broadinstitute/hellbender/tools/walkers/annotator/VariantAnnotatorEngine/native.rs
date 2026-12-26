@@ -26,7 +26,7 @@ use ruhtsjdk::htsjdk::variant::{
     variantcontext::{VariantAttribute, VariantContext, VariantContextBuilder},
     vcf::VCFConstants,
 };
-use rupicard_jdk::java::util::random::Random;
+use crate::utils::GaussianSource;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InfoFieldAnnotation {
@@ -121,7 +121,7 @@ pub struct VariantAnnotatorEngine<'a, W: FnMut(&str)> {
     pub keepRawCombinedAnnotations: bool,
     pub rawAnnotationsToKeep: &'a [String],
     pub allowOlderRawKeyValues: bool,
-    pub random: &'a mut Random,
+    pub random: &'a mut dyn GaussianSource,
     pub math: Log10Math,
     pub warnedInbreedingCoeff: bool,
     pub warn: W,

@@ -1,11 +1,15 @@
 //! Read and gather scattered VQSLOD tranches in the GATK 4.7.0.0 iteration order.
 #![allow(non_snake_case)]
 use crate::{
-    reference_types::{Failure, HtsResult},
+    failure::{Failure, HtsResult},
     tranche::{doubleCompare, Tranche},
     truth_sensitivity_tranche::TruthSensitivityTranche,
 };
+#[cfg(feature = "htsjdk-jni")]
 use jni::{objects::JObject, JNIEnv};
+#[cfg(feature = "jvm-free")]
+#[path = "VQSLODTranche/native.rs"]
+pub(crate) mod native;
 use std::{cmp::Ordering, collections::BTreeMap};
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Lod(pub(crate) f64);
@@ -55,17 +59,12 @@ pub(crate) fn mergeAndConvertTrancheGroup(rows: &[Tranche]) -> HtsResult<Tranche
     }
     Ok(merged)
 }
+#[cfg(feature = "htsjdk-jni")]
 pub(crate) fn mergeAndConvertTranches(
     env: &mut JNIEnv,
     groups: &BTreeMap<Lod, Vec<Tranche>>,
     levels: &mut [f64],
 ) -> HtsResult<Vec<TruthSensitivityTranche>> {
-    let merged = groups
-        .values()
-        .rev()
-        .map(|g| mergeAndConvertTrancheGroup(g))
-        .collect::<HtsResult<Vec<_>>>()?;
-    levels.sort_by(|a, b| doubleCompare(*a, *b));
     let no_element = |line| {
         Failure(3, "java.util.NoSuchElementException".into()).at_runtime(&[
             crate::java_stack_trace::Site::java_base(
@@ -77,6 +76,23 @@ pub(crate) fn mergeAndConvertTranches(
             mergeSite(line),
         ])
     };
+    mergeAndConvertTranchesWith(groups, levels, no_element, |ts, row, line| {
+        TruthSensitivityTranche::new(env, ts, row)
+            .map_err(|e| e.at_runtime(&[mergeSite(line)]))
+    })
+}
+fn mergeAndConvertTranchesWith(
+    groups: &BTreeMap<Lod, Vec<Tranche>>,
+    levels: &mut [f64],
+    no_element: impl Fn(i32) -> Failure,
+    mut make: impl FnMut(f64, &Tranche, i32) -> HtsResult<TruthSensitivityTranche>,
+) -> HtsResult<Vec<TruthSensitivityTranche>> {
+    let merged = groups
+        .values()
+        .rev()
+        .map(|g| mergeAndConvertTrancheGroup(g))
+        .collect::<HtsResult<Vec<_>>>()?;
+    levels.sort_by(|a, b| doubleCompare(*a, *b));
     let mut levels = levels.iter();
     let mut target = *levels.next().ok_or_else(|| no_element(148))?;
     let mut rows = merged.iter().peekable();
@@ -89,10 +105,7 @@ pub(crate) fn mergeAndConvertTranches(
         let prev_delta = delta;
         delta = (target - current.getTruthSensitivity() * 100.0).abs();
         if delta > prev_delta {
-            result.push(
-                TruthSensitivityTranche::new(env, target, prev)
-                    .map_err(|e| e.at_runtime(&[mergeSite(162)]))?,
-            );
+            result.push(make(target, prev, 162)?);
             let Some(new_target) = levels.next() else {
                 break;
             };
@@ -100,14 +113,12 @@ pub(crate) fn mergeAndConvertTranches(
             delta = (target - current.getTruthSensitivity() * 100.0).abs();
         }
         if rows.peek().is_none() {
-            result.push(
-                TruthSensitivityTranche::new(env, target, current)
-                    .map_err(|e| e.at_runtime(&[mergeSite(172)]))?,
-            );
+            result.push(make(target, current, 172)?);
         }
     }
     Ok(result)
 }
+#[cfg(feature = "htsjdk-jni")]
 fn mergeSite(line: i32) -> crate::java_stack_trace::Site {
     crate::java_stack_trace::Site::new(
         "org.broadinstitute.hellbender.tools.walkers.vqsr.VQSLODTranche",
@@ -116,6 +127,7 @@ fn mergeSite(line: i32) -> crate::java_stack_trace::Site {
         line,
     )
 }
+#[cfg(feature = "htsjdk-jni")]
 fn readSite(line: i32) -> crate::java_stack_trace::Site {
     crate::java_stack_trace::Site::new(
         "org.broadinstitute.hellbender.tools.walkers.vqsr.VQSLODTranche",
@@ -124,9 +136,11 @@ fn readSite(line: i32) -> crate::java_stack_trace::Site {
         line,
     )
 }
+#[cfg(feature = "htsjdk-jni")]
 fn inputFailure(error: Failure, kind: &str, line: i32) -> Failure {
     inputFailureWithFrames(error, kind, line, &[])
 }
+#[cfg(feature = "htsjdk-jni")]
 pub(crate) fn inputFailureWithFrames(
     error: Failure,
     kind: &str,
@@ -160,6 +174,7 @@ pub(crate) fn inputFailureWithFrames(
     error.with_java_trace(kind, &sites)
 }
 // The file's model is parsed by Mode.valueOf, independently of Barclay's --mode.
+#[cfg(feature = "htsjdk-jni")]
 fn validateModel(model: Option<&str>) -> HtsResult<()> {
     use crate::java_stack_trace::Site;
     use crate::variant_recalibrator_argument_collection::Mode;
@@ -182,6 +197,7 @@ fn validateModel(model: Option<&str>) -> HtsResult<()> {
         readSite(123),
     ]))
 }
+#[cfg(feature = "htsjdk-jni")]
 fn parseTranche(env: &mut JNIEnv, bindings: &crate::tranche::Bindings) -> HtsResult<Tranche> {
     use crate::tranche::{
         getOptionalDouble, getOptionalInteger, getOptionalLong, getRequiredDouble, getRequiredLong,
@@ -199,6 +215,7 @@ fn parseTranche(env: &mut JNIEnv, bindings: &crate::tranche::Bindings) -> HtsRes
     row.validate(bindings.get("filterName").copied())?;
     Ok(row)
 }
+#[cfg(feature = "htsjdk-jni")]
 pub(crate) fn readTranches(
     env: &mut JNIEnv,
     reader: &JObject,

@@ -1,5 +1,8 @@
 //! BaseRecalibrator read filters, traversal and final report order.
 #![allow(non_snake_case)]
+#[cfg(feature = "jvm-free")]
+#[path = "BaseRecalibrator/native.rs"]
+pub(crate) mod native;
 pub const fn requiresReference() -> bool {
     true
 }

@@ -41,6 +41,7 @@ const DECLARATIONS: &[(&str, Option<&str>)] = &[
     ("force-output-intervals", None),
     ("variant", None),
     ("intervals", None),
+    ("exclude-intervals", None),
     ("interval-set-rule", Some("UNION")),
     ("interval-padding", Some("0")),
     ("interval-exclusion-padding", Some("0")),

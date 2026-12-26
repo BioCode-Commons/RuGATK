@@ -4,24 +4,8 @@ use crate::reference_types::HtsResult;
 use crate::standard_argument_definitions as arg;
 use jni::JNIEnv;
 
-pub(crate) enum ToolStatus {
-    Beta,
-    Experimental,
-}
-
-fn getToolStatusWarning(name: &str, status: ToolStatus, useTerminalColor: bool) -> String {
-    let (red, reset) = if useTerminalColor {
-        ("\x1b[1m\x1b[31m", "\x1b[0m")
-    } else {
-        ("", "")
-    };
-    let edge = "!".repeat(60);
-    let description = match status {
-        ToolStatus::Beta => "a BETA tool and is not yet ready for use in production",
-        ToolStatus::Experimental => "an EXPERIMENTAL tool and should not be used for production",
-    };
-    format!("\n\n{red}   {edge}\n\n   Warning: {name} is {description}\n\n   {edge}{reset}\n\n")
-}
+pub(crate) use crate::tool_status::ToolStatus;
+use crate::tool_status::getToolStatusWarning;
 
 pub(crate) fn warnOnToolStatus(
     env: &mut JNIEnv,

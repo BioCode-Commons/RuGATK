@@ -5,6 +5,193 @@ use crate::{
     standard_covariate_list::{StandardCovariateList, StandardRead},
 };
 use std::hash::Hash;
+
+#[cfg(feature = "jvm-free")]
+#[allow(non_snake_case)]
+pub(crate) fn generateCsv(
+    out: &mut impl std::io::Write,
+    reports: &[(&str, crate::recalibration_report::CovariateReport)],
+) -> crate::failure::HtsResult<()> {
+    use crate::variant_walker::native::user;
+    // CsvPrinter in 4.7.0.0 always uses the first report's read-group
+    // covariate to decode integer keys, even for subsequent reports.
+    let groups = &reports.first().ok_or("no reports")?.1.groups;
+    writeln!(out,"ReadGroup,CovariateValue,CovariateName,EventType,Observations,Errors,EmpiricalQuality,AverageReportedQuality,Accuracy,Recalibration")
+        .map_err(user)?;
+    for (mode, report) in reports {
+        writeCsv(out, report, mode, groups)?;
+    }
+    out.flush().map_err(user)
+}
+
+#[cfg(feature = "jvm-free")]
+#[allow(non_snake_case)]
+fn writeCsv(
+    out: &mut impl std::io::Write,
+    report: &crate::recalibration_report::CovariateReport,
+    mode: &str,
+    groups: &[String],
+) -> crate::failure::HtsResult<()> {
+    use crate::{recal_datum::RecalDatum, variant_walker::native::user};
+    use std::collections::BTreeMap;
+    // NestedIntegerArray.getAllLeaves visits read group, covariate index,
+    // encoded key and event order. QualityScore uses covariates.size() (4).
+    // ReportTable iteration visits all qualities of a group in numeric order:
+    // preserve that order of additions when collapsing the quality axis.
+    let mut deltaTable = BTreeMap::<(usize, usize, i32, usize), RecalDatum>::new();
+    let ids = report
+        .groups
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.encode_utf16().collect::<Vec<_>>(), i))
+        .collect::<BTreeMap<_, _>>();
+    for (key, datum) in report.qualityScores.iter().chain(&report.additional) {
+        let group = *ids
+            .get(&key.readGroup)
+            .ok_or("Missing read group in RecalTable0")?;
+        let (index, value) = match key.covariateName.as_str() {
+            "" => (4, i32::from(key.quality)),
+            "Context" => (
+                2,
+                crate::context_covariate::keyFromContext(key.covariateValue.as_bytes()),
+            ),
+            "Cycle" => (
+                3,
+                crate::cycle_covariate::keyFromCycle(
+                    key.covariateValue.parse().map_err(user)?,
+                    report.arguments.MAXIMUM_CYCLE_VALUE,
+                )
+                .map_err(user)?,
+            ),
+            _ => return Err(user("Unsupported recalibration covariate.")),
+        };
+        let event = match key.event {
+            'M' => 0,
+            'I' => 1,
+            'D' => 2,
+            _ => return Err(user("Invalid event type.")),
+        };
+        deltaTable
+            .entry((group, index, value, event))
+            .and_modify(|v| v.combine(datum))
+            .or_insert(*datum);
+    }
+    for ((group, index, key, event), mut datum) in deltaTable {
+        let readGroup = groups.get(group).ok_or_else(|| {
+            crate::queryname_sam::exception(
+                "java.lang.IllegalStateException",
+                format!("missing key {group}"),
+            )
+        })?;
+        let (name, value) = match index {
+            2 => (
+                "Context",
+                crate::context_covariate::contextFromKey(key).map_err(user)?,
+            ),
+            3 => (
+                "Cycle",
+                crate::cycle_covariate::cycleFromKey(key).to_string(),
+            ),
+            _ => ("QualityScore", key.to_string()),
+        };
+        let kind = ["Base Substitution", "Base Insertion", "Base Deletion"][event];
+        writeln!(
+            out,
+            "{readGroup},{value},{name},{kind},{},{mode}",
+            datum.stringForCSV()
+        )
+        .map_err(user)?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "jvm-free")]
+#[allow(non_snake_case)]
+pub(crate) fn combineTables(
+    target: &mut crate::recalibration_tables::ReportTable,
+    other: crate::recalibration_tables::ReportTable,
+) {
+    for (key, datum) in other {
+        target
+            .entry(key)
+            .and_modify(|current| current.combine(&datum))
+            .or_insert(datum);
+    }
+}
+
+#[cfg(feature = "jvm-free")]
+#[allow(non_snake_case)]
+pub(crate) fn generateReportTables(
+    tables: [crate::recalibration_tables::ReportTable; 3],
+) -> [crate::gatk_report_table::GATKReportTable; 3] {
+    use crate::{
+        annotation_utils_native::{formatFourDecimals, formatTwoDecimals},
+        gatk_report_table::GATKReportTable,
+    };
+    let mut output = [
+        GATKReportTable::new(
+            "RecalTable0",
+            "",
+            &[
+                ("ReadGroup", "%s"),
+                ("EventType", "%s"),
+                ("EmpiricalQuality", "%.4f"),
+                ("EstimatedQReported", "%.4f"),
+                ("Observations", "%d"),
+                ("Errors", "%.2f"),
+            ],
+        ),
+        GATKReportTable::new(
+            "RecalTable1",
+            "",
+            &[
+                ("ReadGroup", "%s"),
+                ("QualityScore", "%d"),
+                ("EventType", "%s"),
+                ("EmpiricalQuality", "%.4f"),
+                ("Observations", "%d"),
+                ("Errors", "%.2f"),
+            ],
+        ),
+        GATKReportTable::new(
+            "RecalTable2",
+            "",
+            &[
+                ("ReadGroup", "%s"),
+                ("QualityScore", "%d"),
+                ("CovariateValue", "%s"),
+                ("CovariateName", "%s"),
+                ("EventType", "%s"),
+                ("EmpiricalQuality", "%.4f"),
+                ("Observations", "%d"),
+                ("Errors", "%.2f"),
+            ],
+        ),
+    ];
+    for (index, table) in tables.into_iter().enumerate() {
+        for (key, mut datum) in table {
+            let mut row = Vec::with_capacity(if index == 2 { 8 } else { 6 });
+            row.push(String::from_utf16_lossy(&key.readGroup));
+            if index != 0 {
+                row.push(key.quality.to_string());
+            }
+            if index == 2 {
+                row.extend([key.covariateValue, key.covariateName]);
+            }
+            row.push(key.event.to_string());
+            row.push(formatFourDecimals(
+                datum.getEmpiricalQuality(datum.reportedQuality),
+            ));
+            if index == 0 {
+                row.push(formatFourDecimals(datum.reportedQuality));
+            }
+            row.push(datum.numObservations.to_string());
+            row.push(formatTwoDecimals(datum.getNumMismatches()));
+            output[index].addRow(row);
+        }
+    }
+    output
+}
 #[allow(non_snake_case)]
 pub fn computeCovariates<T: Eq + Hash + Clone, R: StandardRead<T>, S: MatrixStorage>(
     read: &mut R,

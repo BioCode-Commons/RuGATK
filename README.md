@@ -26,6 +26,8 @@ This backend runs local commands with selected options and has no Java fallback.
 
 Commands ending in `Spark` run locally. Cluster execution and R charts are unavailable. `CreateReadCountPanelOfNormals` supports zero eigensamples or a single retained sample, with up to 253 HDF5 chunks. The `apache-bzip2` feature uses RuPicard's port of the Commons Compress 1.26.2 writer for CRAM output.
 
+The local Spark commands cover selected inputs and options. Duplicate marking and structural variant evidence extraction currently require one local input partition. Local Pileup supports indexed VCF metadata. For BwaMemIndexImageCreator, add the bwa-index feature and set RUGATK_BWA_LIB to the absolute path of libbwa.Linux.so from gatk-bwamem-jni 1.0.4 in the GATK 4.7.0.0 release.
+
 For `CompareReferences` in `FULL_ALIGNMENT` mode, set `RUGATK_MUMMER_DIR` to the absolute directory containing `nucmer`, `delta-filter` and `show-snps` from the MUMmer 4.0.0rc1 distribution bundled with GATK 4.7.0.0.
 
 For the GATK BGZF encoders, append `,htsjdk-libdeflate` to the feature list and set `GKL_DIR` to a directory containing these three files. The build checks their SHA-256 digests.

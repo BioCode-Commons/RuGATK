@@ -67,25 +67,72 @@ pub fn mainEntry() -> ExitCode {
             "ReferenceBlockConcordance", "AnnotateIntervals", "PreprocessIntervals",
             "AnnotateVcfWithBamDepth", "FilterIntervals", "CalculateMixingFractions",
             "PrintBGZFBlockInformation", "CollectReadCounts", "CRAMIssue8768Detector", "CompareBaseQualities",
+            "SplitCRAM",
+            "DumpTabixIndex",
+            "GetPileupSummaries",
+            "GatherPileupSummaries",
+            "CalculateContamination",
+            "GetNormalArtifactData",
+            "GatherNormalArtifactData",
+            "MergeMutectStats",
+            "ShiftFasta",
+            "GatherTranches",
+            "FilterVariantTranches",
+            "RemoveNearbyIndels",
+            "UpdateVCFSequenceDictionary",
+            "AnnotateVcfWithExpectedAlleleFraction",
+            "MTLowHeteroplasmyFilterTool",
+            "NuMTFilterTool",
+            "CreateSomaticPanelOfNormals",
+            "CalculateAverageCombinedAnnotations",
+            "ValidateVariants",
+            "LeftAlignAndTrimVariants",
+            "VariantsToTable",
+            "CompareIntervalLists",
+            "SplitIntervals",
+            "LearnReadOrientationModel",
+            "VariantFiltration",
             "PrintFileDiagnostics",
             "GatherVcfsCloud", "TransferReadTags", "PostProcessReadsForRSEM", "PrintDistantMates",
             "CallCopyRatioSegments", "ConvertCountsToDepthFile", "CondenseDepthEvidence",
-            "PrintReadCounts", "ModelSegments",
+            "PrintReadCounts", "PrintSVEvidence", "GeneExpressionEvaluation", "SiteDepthtoBAF", "CollectSVEvidence", "ModelSegments",
             "CombineSegmentBreakpoints",
             "TagGermlineEvents",
             "ConvertHeaderlessHadoopBamShardToBam",
             "CreateHadoopBamSplittingIndex",
             "DenoiseReadCounts",
             "CreateReadCountPanelOfNormals",
-            "PrintReads", "UnmarkDuplicates", "AddOriginalAlignmentTags",
+            "SplitNCigarReads", "ASEReadCounter", "MethylationTypeCaller", "DepthOfCoverage", "CallableLoci", "Pileup", "CheckPileup", "ClipReads", "PrintReads", "UnmarkDuplicates", "AddOriginalAlignmentTags",
             "FixMisencodedBaseQualityReads",
             "RevertBaseQualityScores",
+            "ApplyBQSR",
+            "AnalyzeCovariates",
+            #[cfg(feature = "gkl-bgzf")]
+            "ComposeSTRTableFile",
+            #[cfg(feature = "gkl-bgzf")]
+            "CalibrateDragstrModel",
+            #[cfg(feature = "gkl-bgzf")]
+            "VariantEval",
+            #[cfg(feature = "gkl-bgzf")]
+            "CalculateGenotypePosteriors",
+            #[cfg(feature = "gkl-bgzf")]
+            "CombineGVCFs",
+            "BaseRecalibrator",
+            "GatherBQSRReports",
             "SplitReads",
             "LeftAlignIndels",
+            #[cfg(all(feature = "bwa-index", target_os = "linux", target_arch = "x86_64"))]
+            "BwaMemIndexImageCreator",
             "GtfToBed", "CompareReferences", "CheckReferenceCompatibility",
             "ReadAnonymizer",
             "CollectAllelicCounts",
-            "CollectAllelicCountsSpark",
+            "CollectAllelicCountsSpark", "PrintVariantsSpark", "PrintReadsSpark", "SortSamSpark", "RevertSamSpark",
+            "MarkDuplicatesSpark",
+            "ExtractOriginalAlignmentRecordsByNameSpark",
+            "ExtractSVEvidenceSpark",
+            "ApplyBQSRSpark",
+            "BaseRecalibratorSpark",
+            "BQSRPipelineSpark",
             "CountReadsSpark", "CountBasesSpark", "CountVariantsSpark", "FlagStatSpark",
             "CollectQualityYieldMetricsSpark", "CollectInsertSizeMetricsSpark", "CollectMultipleMetricsSpark",
             "MeanQualityByCycleSpark", "QualityScoreDistributionSpark", "CollectBaseDistributionByCycleSpark",
@@ -122,26 +169,62 @@ pub fn mainEntry() -> ExitCode {
             "CreateHadoopBamSplittingIndex" => return crate::create_hadoop_bam_splitting_index::run_cli_os(args),
             "DenoiseReadCounts" => return crate::denoise_read_counts::run_os(args),
             "CreateReadCountPanelOfNormals" => return crate::create_read_count_panel_of_normals::run_os(args),
+            "SplitNCigarReads" => return crate::split_n_cigar_reads::run_os(args),
+            "ASEReadCounter" => return crate::ase_read_counter::run_os(args),
+            "MethylationTypeCaller" => return crate::methylation_type_caller::run_os(args),
+            "DepthOfCoverage" => return crate::depth_of_coverage::run_os(args),
+            "CallableLoci" => return crate::callable_loci::run_os(args),
+            "CheckPileup" => return crate::check_pileup::run_os(args),
+            "Pileup" => return crate::pileup::run_os(args),
+            "ClipReads" => return crate::clip_reads::run_os(args),
             "PrintReads" => return crate::print_reads_native::PrintReads::run_os(args),
             "UnmarkDuplicates" => return crate::unmark_duplicates_native::UnmarkDuplicates::run_os(args),
             "AddOriginalAlignmentTags" => return crate::add_original_alignment_tags_native::AddOriginalAlignmentTags::run_os(args),
             "FixMisencodedBaseQualityReads" => return crate::fix_misencoded_base_quality_reads_native::FixMisencodedBaseQualityReads::run_os(args),
             "RevertBaseQualityScores" => return crate::revert_base_quality_scores_native::RevertBaseQualityScores::run_os(args),
+            "ApplyBQSR" => return crate::apply_bqsr::ApplyBQSR::run_os(args),
+            "AnalyzeCovariates" => return crate::analyze_covariates::run_os(args),
+            #[cfg(feature = "gkl-bgzf")]
+            "ComposeSTRTableFile" => return crate::compose_str_table_file::run_os(args),
+            #[cfg(feature = "gkl-bgzf")]
+            "CalibrateDragstrModel" => return crate::calibrate_dragstr_model::run_os(args),
+            #[cfg(feature = "gkl-bgzf")]
+            "VariantEval" => return crate::variant_eval::run_os(args),
+            #[cfg(feature = "gkl-bgzf")]
+            "CalculateGenotypePosteriors" => return crate::calculate_genotype_posteriors::run_os(args),
+            #[cfg(feature = "gkl-bgzf")]
+            "CombineGVCFs" => return crate::combine_gvcfs::run_os(args),
+            "BaseRecalibrator" => return crate::base_recalibrator::native::run_os(args),
+            "GatherBQSRReports" => return crate::gather_bqsr_reports::run_os(args),
             "SplitReads" => return crate::split_reads_native::run_os(args),
             "CheckReferenceCompatibility" => return crate::check_reference_compatibility::run_os(args),
+            #[cfg(all(feature = "bwa-index", target_os = "linux", target_arch = "x86_64"))]
+            "BwaMemIndexImageCreator" => return crate::bwa_mem_index_image_creator::run_os(args),
             "CompareReferences" => return crate::compare_references::run_os(args),
             "LeftAlignIndels" => return crate::left_align_indels::LeftAlignIndels::run_os(args),
             "GtfToBed" => return crate::gtf_to_bed::run_os(args),
             "ReadAnonymizer" => return crate::read_anonymizer::ReadAnonymizer::run_os(args),
             "CollectAllelicCounts" => return crate::collect_allelic_counts::run_os(args),
             "CollectAllelicCountsSpark" => return crate::collect_allelic_counts_spark::run_os(args),
-            "CountReadsSpark" | "CountBasesSpark" | "CountVariantsSpark" | "FlagStatSpark"
+            "CountReadsSpark" | "CountBasesSpark" | "CountVariantsSpark" | "FlagStatSpark" | "PrintVariantsSpark"
+            | "PrintReadsSpark" | "SortSamSpark" | "RevertSamSpark"
+            | "MarkDuplicatesSpark"
+            | "ExtractOriginalAlignmentRecordsByNameSpark"
+
+            | "ExtractSVEvidenceSpark"
+            | "ApplyBQSRSpark"
+            | "BaseRecalibratorSpark"
+            | "BQSRPipelineSpark"
             | "CollectQualityYieldMetricsSpark" | "CollectInsertSizeMetricsSpark" | "CollectMultipleMetricsSpark"
             | "MeanQualityByCycleSpark"
             | "QualityScoreDistributionSpark" | "CollectBaseDistributionByCycleSpark" =>
                 return crate::gatk_spark_tool::run_os(tool,args),
             "ConvertCountsToDepthFile" => return crate::convert_counts_to_depth_file::run_os(args),
             "PrintReadCounts" => return crate::print_read_counts::run_os(args),
+            "CollectSVEvidence" => return crate::collect_sv_evidence::run_os(args),
+            "SiteDepthtoBAF" => return crate::site_depth_to_baf::run_os(args),
+            "GeneExpressionEvaluation" => return crate::gene_expression_evaluation::run_os(args),
+            "PrintSVEvidence" => return crate::print_sv_evidence::run_os(args),
             "CondenseDepthEvidence" => return crate::condense_depth_evidence::run_os(args),
             "CallCopyRatioSegments" => return crate::call_copy_ratio_segments::run_os(args),
             "ModelSegments" => return crate::model_segments::run_os(args),
@@ -150,6 +233,31 @@ pub fn mainEntry() -> ExitCode {
             "MergeAnnotatedRegions" => return crate::merge_annotated_regions::run_os(args),
             "MergeAnnotatedRegionsByAnnotation" => return crate::merge_annotated_regions_by_annotation::run_os(args),
             "CRAMIssue8768Detector" => return crate::cram_issue8768_detector::run_cli_os(args),
+            "SplitCRAM" => return crate::split_cram_native::run_os(args),
+            "DumpTabixIndex" => return crate::dump_tabix_index_native::run_os(args),
+            "GetPileupSummaries" => return crate::get_pileup_summaries_native::run_os(args),
+            "GatherPileupSummaries" => return crate::gather_pileup_summaries_native::run_os(args),
+            "CalculateContamination" => return crate::calculate_contamination_native::run_os(args),
+            "GetNormalArtifactData" => return crate::get_normal_artifact_data_native::run_os(args),
+            "GatherNormalArtifactData" => return crate::gather_normal_artifact_data_native::run_os(args),
+            "MergeMutectStats" => return crate::merge_mutect_stats_native::run_os(args),
+            "ShiftFasta" => return crate::shift_fasta_native::run_os(args),
+            "GatherTranches" => return crate::gather_tranches_native::run_os(args),
+            "FilterVariantTranches" => return crate::filter_variant_tranches_native::run_os(args),
+            "RemoveNearbyIndels" => return crate::remove_nearby_indels_native::run_os(args),
+            "UpdateVCFSequenceDictionary" => return crate::update_vcf_sequence_dictionary_native::run_os(args),
+            "AnnotateVcfWithExpectedAlleleFraction" => return crate::annotate_expected_allele_fraction_native::run_os(args),
+            "MTLowHeteroplasmyFilterTool" => return crate::mt_low_heteroplasmy_filter_native::run_os(args),
+            "NuMTFilterTool" => return crate::numt_filter_tool_native::run_os(args),
+            "CreateSomaticPanelOfNormals" => return crate::create_somatic_panel_of_normals_native::run_os(args),
+            "CalculateAverageCombinedAnnotations" => return crate::calculate_average_combined_annotations_native::run_os(args),
+            "ValidateVariants" => return crate::validate_variants_native::run_os(args),
+            "LeftAlignAndTrimVariants" => return crate::left_align_and_trim_variants_native::run_os(args),
+            "VariantsToTable" => return crate::variants_to_table_native::run_os(args),
+            "CompareIntervalLists" => return crate::compare_interval_lists_native::run_os(args),
+            "SplitIntervals" => return crate::split_intervals_native::run_os(args),
+            "LearnReadOrientationModel" => return crate::learn_read_orientation_model_native::run_os(args),
+            "VariantFiltration" => return crate::variant_filtration::run_os(args),
             "PrintFileDiagnostics" => return crate::print_file_diagnostics_native::run_os(args),
             "CompareBaseQualities" => return crate::compare_base_qualities::run_cli_os(args),
             "PrintDistantMates" => return crate::print_distant_mates::run_cli_os(args),
@@ -206,10 +314,17 @@ pub fn mainEntry() -> ExitCode {
     }
     #[cfg(all(feature = "native-import-cli", not(feature = "htsjdk-jni")))]
     if tool == "GenomicsDBImport" || (cfg!(feature = "jvm-free") && tool == "GenotypeGVCFs") {
+        let user_error = |message: &str| {
+            eprintln!("***********************************************************************\n\nA USER ERROR has occurred: {message}\n\n***********************************************************************\nSet the system property GATK_STACKTRACE_ON_USER_EXCEPTION (--java-options '-DGATK_STACKTRACE_ON_USER_EXCEPTION=true') to print the stack trace.");
+        };
         let parsed = match crate::joint_arguments::parse_os(tool, args) {
             Ok(parsed) => parsed,
             Err(error) => {
-                eprintln!("{error}");
+                if tool == "GenotypeGVCFs" && matches!(error, crate::joint_arguments::ArgumentError::User(_)) {
+                    user_error(&error.to_string());
+                } else {
+                    eprintln!("{error}");
+                }
                 return ExitCode::from(error.exit_code());
             }
         };
@@ -225,9 +340,8 @@ pub fn mainEntry() -> ExitCode {
         return match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                if tool=="GenotypeGVCFs" && error.0==2 {
-                    let message=&error.1;
-                    eprintln!("***********************************************************************\n\nA USER ERROR has occurred: {message}\n\n***********************************************************************\nSet the system property GATK_STACKTRACE_ON_USER_EXCEPTION (--java-options '-DGATK_STACKTRACE_ON_USER_EXCEPTION=true') to print the stack trace.");
+                if tool=="GenotypeGVCFs" && matches!(error.0, 1 | 2) {
+                    user_error(&error.1);
                 }else{
                     eprintln!("{error}");
                 }

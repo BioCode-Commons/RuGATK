@@ -83,12 +83,50 @@ pub(crate) fn getDateTimeForDisplay(
 #[cfg(feature = "native-genotypes")]
 const GATK_RANDOM_SEED: i64 = 47_382_911;
 
-/// Construct once per native invocation. All intervals and annotations
-/// must share the same state, including the cached second Gaussian.
+/// Explicitly seeded stream for callers that own their random state.
 #[cfg(feature = "native-genotypes")]
 #[allow(non_snake_case)]
 pub fn newRandomGenerator() -> rupicard_jdk::java::util::random::Random {
     rupicard_jdk::java::util::random::Random::new(GATK_RANDOM_SEED)
+}
+
+/// Both ordinary QD and AS_QD draw from the same java.util.Random. Preserve
+/// the cached second Gaussian across commands in a long-lived process.
+#[cfg(feature = "native-genotypes")]
+pub trait GaussianSource {
+    #[allow(non_snake_case)]
+    fn nextGaussian(&mut self) -> f64;
+}
+
+#[cfg(feature = "native-genotypes")]
+impl GaussianSource for rupicard_jdk::java::util::random::Random {
+    fn nextGaussian(&mut self) -> f64 {
+        rupicard_jdk::java::util::random::Random::nextGaussian(self)
+    }
+}
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+pub(crate) struct SharedRandom;
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[allow(non_snake_case)]
+pub(crate) fn getRandomGenerator() -> SharedRandom {
+    SharedRandom
+}
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+impl GaussianSource for SharedRandom {
+    fn nextGaussian(&mut self) -> f64 {
+        use std::sync::{Mutex, OnceLock};
+        // Random.nextGaussian is synchronized in Java. Acquire only for
+        // that call, never while decoding, calculating or writing a site.
+        static RANDOM: OnceLock<Mutex<rupicard_jdk::java::util::random::Random>> = OnceLock::new();
+        RANDOM
+            .get_or_init(|| Mutex::new(newRandomGenerator()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .nextGaussian()
+    }
 }
 
 /// Utils owns the generator for the lifetime of the running JVM. Do not
@@ -143,4 +181,11 @@ pub fn resetRandomGenerator(env: &mut JNIEnv) -> HtsResult<()> {
     let data = getRandomDataGenerator(env)?;
     env.call_method(data, "reSeed", "(J)V", &[GATK_RANDOM_SEED.into()])?;
     Ok(())
+}
+
+/// A second generator, independent of the JDK stream used for reservoir sampling.
+#[cfg(feature = "jvm-free")]
+#[allow(non_snake_case)]
+pub(crate) fn newRandomDataGenerator() -> commons_math::random::Well19937c {
+    commons_math::random::Well19937c::from_i64(GATK_RANDOM_SEED)
 }

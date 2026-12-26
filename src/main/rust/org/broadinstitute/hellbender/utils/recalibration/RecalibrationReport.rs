@@ -1,0 +1,305 @@
+//! Decode the substitution data used by ApplyBQSR. Empirical qualities are
+//! recomputed with the conditional prior, never copied out of report rows.
+#![allow(non_snake_case)]
+use crate::{
+    failure::{Failure, HtsResult},
+    gatk_report::GATKReport,
+    gatk_report_table::Row,
+    quantization_info::QuantizationInfo,
+    recal_datum::RecalDatum,
+    recalibration_arguments::RecalibrationArgumentCollection,
+    variant_walker::native::user,
+};
+use crate::{
+    gatk_report_table::GATKReportTable,
+    recalibration_tables::{ReportKey, ReportTable},
+};
+use rupicard_jdk::java::lang::{double::parseDouble, integer::parseInt, j_str::JStr};
+use std::collections::HashMap;
+
+// A two-base context has a key below 256. Common read cycles and short
+// contexts fit a directly indexed row. Longer contexts remain sparse.
+#[derive(Default)]
+pub(crate) struct CovariateDatums {
+    row: Vec<Option<RecalDatum>>,
+    large: HashMap<i32, RecalDatum>,
+}
+impl CovariateDatums {
+    fn insert(&mut self, key: i32, datum: RecalDatum) {
+        if (0..4096).contains(&key) {
+            let i = key as usize;
+            if self.row.len() <= i {
+                self.row.resize(i + 1, None);
+            }
+            self.row[i] = Some(datum);
+        } else {
+            self.large.insert(key, datum);
+        }
+    }
+    #[inline]
+    pub(crate) fn get(&mut self, key: i32) -> Option<&mut RecalDatum> {
+        if (0..4096).contains(&key) {
+            self.row.get_mut(key as usize)?.as_mut()
+        } else if key < 0 {
+            None
+        } else {
+            self.large.get_mut(&key)
+        }
+    }
+}
+#[derive(Default)]
+pub(crate) struct QualityDatums {
+    pub(crate) score: Option<RecalDatum>,
+    pub(crate) context: CovariateDatums,
+    pub(crate) cycle: CovariateDatums,
+}
+pub(crate) struct GroupDatums {
+    pub(crate) datum: Option<RecalDatum>,
+    pub(crate) quality: Vec<QualityDatums>,
+}
+pub(crate) struct RecalibrationReport {
+    pub(crate) arguments: RecalibrationArgumentCollection,
+    pub(crate) quantization: QuantizationInfo,
+    pub(crate) groups: HashMap<String, GroupDatums>,
+}
+fn number(s: &str) -> HtsResult<f64> {
+    parseDouble(&JStr::from(s)).map_err(|_| user(format!("Malformed recalibration value: {s}")))
+}
+fn getRecalDatum(row: &Row, reported: f64) -> HtsResult<RecalDatum> {
+    let raw = row.get("Observations")?;
+    let observations = raw
+        .parse::<i64>()
+        .map_err(|_| user("Invalid recalibration observation count."))?;
+    let errors = number(row.get("Errors")?)?;
+    let mut datum = RecalDatum::new(observations, errors, 1)
+        .map_err(|_| user("Invalid recalibration datum."))?;
+    datum.reportedQuality = reported;
+    Ok(datum)
+}
+
+/// AnalyzeCovariates aggregates all event types, including insertion and
+/// deletion datums that ApplyBQSR's substitution-only table does not retain.
+pub(crate) struct CovariateReport {
+    pub(crate) arguments: RecalibrationArgumentCollection,
+    pub(crate) groups: Vec<String>,
+    pub(crate) qualityScores: ReportTable,
+    pub(crate) additional: ReportTable,
+}
+
+impl RecalibrationReport {
+    pub(crate) fn forCovariates(path: &str) -> HtsResult<CovariateReport> {
+        let input = crate::extract_original_alignment_records_by_name_spark::readNameFile(path)?;
+        let report = GATKReport::loadReport(&input)?;
+        let groups = report.getReadGroups()?;
+        let arguments = RecalibrationArgumentCollection::initializeComparisonArguments(
+            report.getTable("Arguments")?,
+        )?;
+        let _ = QuantizationInfo::initializeQuantizationTable(report.getTable("Quantized")?)?;
+        let _ = Self::parseReportTable(report.getTable("RecalTable0")?, 0, &arguments)?;
+        let qualityScores = Self::parseReportTable(report.getTable("RecalTable1")?, 1, &arguments)?;
+        let additional = Self::parseReportTable(report.getTable("RecalTable2")?, 2, &arguments)?;
+        Ok(CovariateReport {
+            arguments,
+            groups,
+            qualityScores,
+            additional,
+        })
+    }
+
+    pub(crate) fn gatherReportsIntoOneFile(
+        inputs: &[String],
+        output: &std::path::Path,
+    ) -> HtsResult<()> {
+        use std::io::{BufWriter, Write};
+        // Java opens the stream before loading the first table. Preserve the
+        // empty output file when gathering fails on an unreadable report.
+        let file = std::fs::File::create(output).map_err(|e| {
+            user(format!(
+                "Could not create output file {}: {e}",
+                output.display()
+            ))
+        })?;
+        let mut stream = BufWriter::new(file);
+        let report = Self::gatherReports(inputs)?;
+        report
+            .print(&mut stream)
+            .and_then(|_| stream.flush())
+            .map_err(|e| user(e.to_string()))
+    }
+
+    fn gatherReports(inputs: &[String]) -> HtsResult<GATKReport> {
+        // Key by the actual group string so that missing groups never shift
+        // another file's integer covariate indices. Each report is read once.
+        let mut arguments = None;
+        let mut tables: [ReportTable; 3] = Default::default();
+        for raw in inputs {
+            let bytes = crate::extract_original_alignment_records_by_name_spark::readNameFile(raw)?;
+            let mut report = GATKReport::loadReport(&bytes)?;
+            let rac = RecalibrationArgumentCollection::initializeArgumentCollectionTable(
+                report.getTable("Arguments")?,
+            )?;
+            let _ = QuantizationInfo::initializeQuantizationTable(report.getTable("Quantized")?)?;
+            if arguments.is_none() {
+                arguments = Some(report.removeTable("Arguments")?);
+            }
+            for (i, table) in tables.iter_mut().enumerate() {
+                let other =
+                    Self::parseReportTable(report.getTable(&format!("RecalTable{i}"))?, i, &rac)?;
+                crate::recal_utils::combineTables(table, other);
+            }
+        }
+        if tables.iter().all(ReportTable::is_empty) {
+            return Err(crate::queryname_sam::exception(
+                "org.broadinstitute.hellbender.exceptions.GATKException",
+                "there is no usable data in any input file",
+            ));
+        }
+        let arguments = arguments.ok_or("Cannot gather an empty list of inputs")?;
+        let levels = RecalibrationArgumentCollection::quantizingLevels(&arguments)?;
+        let quantization = QuantizationInfo::new(&mut tables[1], levels);
+        Ok(GATKReport::fromTables(
+            [arguments, quantization.generateReportTable()]
+                .into_iter()
+                .chain(crate::recal_utils::generateReportTables(tables)),
+        ))
+    }
+
+    fn parseReportTable(
+        table: &GATKReportTable,
+        index: usize,
+        rac: &RecalibrationArgumentCollection,
+    ) -> HtsResult<ReportTable> {
+        let mut result = ReportTable::new();
+        for row in table.rows() {
+            let event = match row.get("EventType")? {
+                "M" => 'M',
+                "I" => 'I',
+                "D" => 'D',
+                other => return Err(user(format!("Unknown recalibration event type {other}"))),
+            };
+            let quality = if index == 0 {
+                0
+            } else {
+                row.get("QualityScore")?
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|&n| n <= 93)
+                    .ok_or("Quality outside SAM range")?
+            };
+            let reported = if index == 0 {
+                number(row.get("EstimatedQReported")?)?
+            } else {
+                f64::from(quality)
+            };
+            let mut key = ReportKey {
+                readGroup: row.get("ReadGroup")?.encode_utf16().collect(),
+                quality,
+                event,
+                covariateValue: String::new(),
+                covariateName: String::new(),
+            };
+            if index == 2 {
+                let raw = row.get("CovariateValue")?;
+                let name = row.get("CovariateName")?;
+                key.covariateName = name.into();
+                key.covariateValue = match name {
+                    "Cycle" => {
+                        let cycle =
+                            parseInt(&JStr::from(raw)).map_err(|_| user("Invalid cycle."))?;
+                        crate::cycle_covariate::keyFromCycle(cycle, rac.MAXIMUM_CYCLE_VALUE)
+                            .map_err(user)?;
+                        cycle.to_string()
+                    }
+                    "Context"
+                        if raw
+                            .as_bytes()
+                            .iter()
+                            .all(|b| matches!(b, b'A' | b'C' | b'T' | b'G')) =>
+                    {
+                        raw.to_owned()
+                    }
+                    other => return Err(Failure(69, format!("Unsupported covariate: {other}"))),
+                };
+            }
+            result.insert(key, getRecalDatum(&row, reported)?);
+        }
+        Ok(result)
+    }
+    pub(crate) fn new(bytes: &[u8]) -> HtsResult<Self> {
+        Self::fromReport(GATKReport::loadReport(bytes)?)
+    }
+
+    pub(crate) fn fromReport(report: GATKReport) -> HtsResult<Self> {
+        let arguments = RecalibrationArgumentCollection::initializeArgumentCollectionTable(
+            report.getTable("Arguments")?,
+        )?;
+        let quantization =
+            QuantizationInfo::initializeQuantizationTable(report.getTable("Quantized")?)?;
+        let mut groups = report
+            .getReadGroups()?
+            .into_iter()
+            .map(|name| {
+                (
+                    name,
+                    GroupDatums {
+                        datum: None,
+                        quality: (0..94).map(|_| QualityDatums::default()).collect(),
+                    },
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        for table in ["RecalTable0", "RecalTable1", "RecalTable2"] {
+            for row in report.getTable(table)?.rows() {
+                match row.get("EventType")? {
+                    "M" => (),
+                    "I" | "D" => continue,
+                    other => return Err(user(format!("Unknown recalibration event type {other}"))),
+                }
+                let group = groups
+                    .get_mut(row.get("ReadGroup")?)
+                    .ok_or("Read group absent from RecalTable0")?;
+                if table == "RecalTable0" {
+                    let reported = number(row.get("EstimatedQReported")?)?;
+                    group.datum = Some(getRecalDatum(&row, reported)?);
+                    continue;
+                }
+                let q = row
+                    .get("QualityScore")?
+                    .parse::<usize>()
+                    .map_err(|_| user("Invalid quality score."))?;
+                let quality = group
+                    .quality
+                    .get_mut(q)
+                    .ok_or("Quality outside SAM range")?;
+                let datum = getRecalDatum(&row, q as f64)?;
+                if table == "RecalTable1" {
+                    quality.score = Some(datum);
+                    continue;
+                }
+                let raw = row.get("CovariateValue")?;
+                match row.get("CovariateName")? {
+                    "Cycle" => {
+                        let cycle =
+                            parseInt(&JStr::from(raw)).map_err(|_| user("Invalid cycle."))?;
+                        let index = crate::cycle_covariate::keyFromCycle(
+                            cycle,
+                            arguments.MAXIMUM_CYCLE_VALUE,
+                        )
+                        .map_err(user)?;
+                        quality.cycle.insert(index, datum);
+                    }
+                    "Context" => {
+                        let key = crate::context_covariate::keyFromContext(raw.as_bytes());
+                        quality.context.insert(key, datum);
+                    }
+                    other => return Err(Failure(69, format!("Unsupported covariate: {other}"))),
+                }
+            }
+        }
+        Ok(Self {
+            arguments,
+            quantization,
+            groups,
+        })
+    }
+}

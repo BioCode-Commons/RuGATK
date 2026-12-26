@@ -92,6 +92,11 @@ impl Writer {
         }
         self.out.flush()
     }
+    #[cfg(feature = "jvm-free")]
+    pub(crate) fn getSampleIndex(&self, sample: &str) -> HtsResult<i32> {
+        self.header.getSampleIndex(sample).map(|idx| idx as i32)
+            .ok_or_else(|| user(format!("Can't find index for sampleName {sample}.  Supply a complete list of sample names.")))
+    }
     pub fn getContigIndex(&self, contig: &str) -> HtsResult<i32> {
         self.header.getDictionary().map(|d| d.getSequenceIndex(contig)).filter(|i| *i >= 0)
             .ok_or_else(|| user(format!("can't find contig name {contig}.  Please check your dictionaries for completeness and consistency.")))
@@ -205,7 +210,14 @@ impl Reader {
 
     #[cfg(feature = "jvm-free")]
     pub fn query(&mut self, chr: &str, start: i32, end: i32,
-        mut apply: impl FnMut(crate::depth_evidence::DepthEvidence) -> HtsResult<()>) -> HtsResult<()> {
+        apply: impl FnMut(crate::depth_evidence::DepthEvidence) -> HtsResult<()>) -> HtsResult<()> {
+        self.queryTyped(chr, start, end, crate::depth_evidence_bci_codec::decode, apply)
+    }
+    #[cfg(feature = "jvm-free")]
+    pub(crate) fn queryTyped<F: ruhtsjdk::htsjdk::tribble::Feature>(
+        &mut self, chr: &str, start: i32, end: i32,
+        decode: fn(&mut Self) -> HtsResult<F>, mut apply: impl FnMut(F) -> HtsResult<()>,
+    ) -> HtsResult<()> {
         if self.index.is_none() {
             self.loadIndex().map_err(|_| user(format!("unable to read index from {}", self.path)))?;
         }
@@ -221,8 +233,8 @@ impl Reader {
             let pos = entry.position;
             self.stream.seek(pos).map_err(|_| user(format!("unable to position stream for {}", self.path)))?;
             while self.hasNext() && !isNewBlock(pos, self.stream.getPosition()) {
-                let feature = crate::depth_evidence_bci_codec::decode(self)?;
-                if feature.getContig() != chr || feature.getStart() > end { return Ok(()); }
+                let feature = decode(self)?;
+                if feature.getContig() != Some(chr) || feature.getStart() > end { return Ok(()); }
                 if feature.getEnd() >= start { apply(feature)?; }
             }
         }

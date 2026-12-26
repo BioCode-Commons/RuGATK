@@ -323,6 +323,8 @@ mod subset_native;
 #[allow(non_snake_case)]
 pub mod native {
     pub use super::subset_native::subsetAlleles;
+    #[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+    pub(crate) use super::subset_native::{addInfoFieldAnnotations,subsetSomaticAlleles};
 
     pub fn remapRLengthList<T: Clone>(original: Vec<T>, indices: &[i32], filler: T) -> HtsResult<Vec<T>> {
         remapList(original, indices, 0, filler)

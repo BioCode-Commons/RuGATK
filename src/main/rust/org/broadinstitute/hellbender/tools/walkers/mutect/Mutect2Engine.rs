@@ -20,20 +20,24 @@ pub(crate) fn makeStandardMutect2ReadFilters() -> &'static [&'static str] {
 pub(crate) const READ_QUALITY_FILTER_THRESHOLD: i32 = 20;
 pub(crate) const MIN_READ_LENGTH: i32 = 30;
 
+#[cfg(feature = "htsjdk-jni")]
 use crate::{
     cluster_math::ClusterMath, digamma_cache::DigammaCache, math_utils, natural_log_utils,
     quality_utils, reference_types::HtsResult,
 };
+#[cfg(feature = "htsjdk-jni")]
 use jni::{
     objects::{AutoLocal, JClass, JStaticMethodID},
     signature::{Primitive, ReturnType},
     sys::jvalue,
     JNIEnv,
 };
+#[cfg(feature = "htsjdk-jni")]
 struct UnaryMath<'j> {
     class: AutoLocal<'j, JClass<'j>>,
     method: JStaticMethodID,
 }
+#[cfg(feature = "htsjdk-jni")]
 impl<'j> UnaryMath<'j> {
     fn resolve(env: &mut JNIEnv<'j>, owner: &str, name: &str) -> HtsResult<Self> {
         let c = env.find_class(owner)?;
@@ -55,6 +59,7 @@ impl<'j> UnaryMath<'j> {
     }
 }
 /// Flat Beta(1,1) prior and the repeated, constant error probability overload.
+#[cfg(feature = "htsjdk-jni")]
 pub struct ConstantErrorModel<'a, 'j> {
     math: ClusterMath<'a, 'j>,
     cache: &'a mut DigammaCache,
@@ -67,6 +72,7 @@ pub struct ConstantErrorModel<'a, 'j> {
     logEpsilon: f64,
     logOneMinusEpsilon: f64,
 }
+#[cfg(feature = "htsjdk-jni")]
 impl<'a, 'j> ConstantErrorModel<'a, 'j> {
     pub fn new(
         env: &'a mut JNIEnv<'j>,
@@ -104,6 +110,7 @@ impl<'a, 'j> ConstantErrorModel<'a, 'j> {
         Ok(result)
     }
 }
+#[cfg(feature = "htsjdk-jni")]
 pub fn logLikelihoodRatio(
     env: &mut JNIEnv,
     refCount: i32,
@@ -116,12 +123,14 @@ pub fn logLikelihoodRatio(
 
 /// A pileup callback runs in its own JNI frame. Keep a strong reference to
 /// each defining class for this pass only; never reuse IDs across JVMs.
+#[cfg(feature = "htsjdk-jni")]
 struct PileupUnary {
     owner: &'static str,
     name: &'static str,
     binding: Option<(jni::objects::GlobalRef, JStaticMethodID)>,
 }
 
+#[cfg(feature = "htsjdk-jni")]
 impl PileupUnary {
     fn new(owner: &'static str, name: &'static str) -> Self {
         Self {
@@ -152,6 +161,7 @@ impl PileupUnary {
     }
 }
 
+#[cfg(feature = "htsjdk-jni")]
 pub(crate) struct PileupMath {
     gamma: PileupUnary,
     exp: PileupUnary,
@@ -160,6 +170,7 @@ pub(crate) struct PileupMath {
     errorProbabilities: [Option<f64>; 255],
 }
 
+#[cfg(feature = "htsjdk-jni")]
 impl PileupMath {
     pub(crate) fn new() -> Self {
         Self {
@@ -208,6 +219,7 @@ impl PileupMath {
 
 /// Mutect2Engine.logLikelihoodRatio(int, List<Byte>), i.e. one contribution
 /// per alternate read and a flat Beta(1,1) prior. Quality order matters.
+#[cfg(feature = "htsjdk-jni")]
 pub fn logLikelihoodRatioWithQualities(
     env: &mut JNIEnv,
     refCount: i32,
@@ -222,6 +234,7 @@ pub fn logLikelihoodRatioWithQualities(
     )
 }
 
+#[cfg(feature = "htsjdk-jni")]
 pub(crate) fn logLikelihoodRatioCached(
     env: &mut JNIEnv,
     cache: &mut DigammaCache,

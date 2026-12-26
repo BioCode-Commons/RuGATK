@@ -7,10 +7,30 @@ use crate::{
 };
 use ruhtsjdk::htsjdk::samtools::{FactorySAMFileWriter, SAMRecord, SAMTagValue};
 use rupicard_jdk::java::lang::double;
-use std::fmt::Write;
 
 const MATE_CONTIG_TAG_NAME: &str = "XM";
 const OA_TAG_NAME: &str = "OA";
+
+// Decimal rendering for the integer fields in OA. Write directly into the
+// reused string, including negative NM values and the full signed i32 range.
+fn appendInteger(value: &mut String, number: i32) {
+    if number < 0 {
+        value.push('-');
+    }
+    let mut n = number.unsigned_abs();
+    if n < 10 {
+        value.push(char::from(b'0' + n as u8));
+        return;
+    }
+    let mut digits = [0u8; 10];
+    let mut first = digits.len();
+    while n != 0 {
+        first -= 1;
+        digits[first] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    value.push_str(std::str::from_utf8(&digits[first..]).expect("decimal digits"));
+}
 
 fn addOATag(read: &SAMRecord, value: &mut String) -> HtsResult<()> {
     value.clear();
@@ -23,24 +43,30 @@ fn addOATag(read: &SAMRecord, value: &mut String) -> HtsResult<()> {
         }
         let start = read.getAlignmentStart();
         let strand = if read.getReadNegativeStrandFlag() {
-            "-"
+            ",-,"
         } else {
-            "+"
+            ",+,"
         };
         let cigar = read.getCigar().map_err(sam_error)?;
         let quality = read.getMappingQuality();
         // TextCigarCodec.encode, appended directly to the reusable OA field.
-        write!(value, ",{start},{strand},").expect("writing into String");
+        value.push(',');
+        appendInteger(value, start);
+        value.push_str(strand);
         if cigar.isEmpty() {
             value.push('*');
         } else {
             for element in cigar {
-                write!(value, "{element}").expect("writing into String");
+                appendInteger(value, element.getLength());
+                value.push(char::from(element.getOperator().enumToCharacter()));
             }
         }
-        write!(value, ",{quality},").expect("writing into String");
+        value.push(',');
+        appendInteger(value, quality);
+        value.push(',');
         if let Some(nm) = read.pending_leading_byte_tag(i16::from_le_bytes(*b"NM")) {
-            write!(value, "{nm};").expect("writing into String");
+            appendInteger(value, nm);
+            value.push(';');
             return Ok(());
         }
         // Java String.format("%s", null) writes the literal "null".

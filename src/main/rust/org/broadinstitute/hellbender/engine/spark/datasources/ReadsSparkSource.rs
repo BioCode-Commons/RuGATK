@@ -4,13 +4,15 @@
 #![allow(non_snake_case)]
 use crate::{
     failure::{Failure, HtsResult},
-    read_walker_native::{open_reader, Filter},
+    read_walker_native::{open_reader, read_filter::ReadFilter, Filter},
     simple_interval::SimpleInterval,
     variant_walker::native::user,
 };
 use ruhtsjdk::htsjdk::{
     io::{HtsPath, IOPath},
-    samtools::{FactorySamReader, QueryInterval, SAMFileHeader, SAMRecord, SamReader},
+    samtools::{
+        FactorySamReader, GroupOrder, QueryInterval, SAMFileHeader, SAMRecord, SamReader, SortOrder,
+    },
 };
 use rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments;
 use std::{path::Path, sync::Arc};
@@ -19,7 +21,9 @@ pub(crate) struct ReadsSparkSource {
     reader: FactorySamReader<'static>,
     header: Arc<SAMFileHeader>,
     pub(crate) isCram: bool,
+    pub(crate) readNameGrouped: bool,
     tasks: usize,
+    pub(crate) transform: Option<Box<dyn FnMut(&mut SAMRecord) -> HtsResult<()> + Send>>,
 }
 
 impl ReadsSparkSource {
@@ -29,6 +33,24 @@ impl ReadsSparkSource {
         reference: Option<&Path>,
         workers: usize,
         splitSize: i32,
+    ) -> HtsResult<Self> {
+        Self::withIndex(
+            input,
+            args,
+            reference,
+            workers,
+            splitSize,
+            args.get("read-index"),
+        )
+    }
+
+    pub(crate) fn withIndex(
+        input: &str,
+        args: &ParsedArguments,
+        reference: Option<&Path>,
+        workers: usize,
+        splitSize: i32,
+        index: Option<&str>,
     ) -> HtsResult<Self> {
         let spec = HtsPath::new(input).map_err(user)?;
         let path = spec.toPath().map_err(user)?;
@@ -49,7 +71,7 @@ impl ReadsSparkSource {
         };
         let reader = open_reader(
             input,
-            args.get("read-index"),
+            index,
             reference,
             args.get("read-validation-stringency").unwrap_or("SILENT"),
             true,
@@ -57,6 +79,8 @@ impl ReadsSparkSource {
         let header = reader
             .getSharedFileHeader()
             .ok_or_else(|| user("Missing alignment header."))?;
+        let readNameGrouped = header.getSortOrder() == SortOrder::queryname
+            || header.getGroupOrder() == GroupOrder::query;
         // GATKSparkTool.createHeaderMerger is used even for one alignment
         // file. The merged RG order determines both row and histogram
         // column order in multi-sample metrics.
@@ -65,12 +89,39 @@ impl ReadsSparkSource {
             reader,
             header,
             isCram: spec.isCram(),
+            readNameGrouped,
             tasks,
+            transform: None,
         })
     }
 
     pub(crate) fn getHeader(&self) -> &SAMFileHeader {
         &self.header
+    }
+
+    pub(crate) fn getInputHeader(&self) -> HtsResult<&SAMFileHeader> {
+        self.reader
+            .getFileHeader()
+            .ok_or_else(|| user("Missing alignment header."))
+    }
+
+    pub(crate) fn sharedHeader(&self) -> Arc<SAMFileHeader> {
+        self.header.clone()
+    }
+
+    pub(crate) fn hasIndex(&self) -> bool {
+        self.reader.hasIndex()
+    }
+
+    // Disq splits BAM at the first complete record in a BGZF block
+    // beginning in each file split. Only consumers preserving partition
+    // boundaries need the source virtual offsets on each record.
+    pub(crate) fn includeFileSource(&mut self) -> HtsResult<()> {
+        use ruhtsjdk::htsjdk::samtools::{SamReaderFactory, SamReaderFactoryOption};
+        SamReaderFactory::makeDefault()
+            .enable([SamReaderFactoryOption::INCLUDE_SOURCE_IN_RECORDS])
+            .reapplyOptions(&mut self.reader)
+            .map_err(user)
     }
 
     pub(crate) fn getParallelReads(
@@ -89,17 +140,25 @@ impl ReadsSparkSource {
     }
 
     pub(crate) fn forEachRead(
-        mut self,
-        mut filters: Vec<(Filter<'_>, bool)>,
+        self,
+        filters: Vec<(Filter<'_>, bool)>,
         intervals: Option<&[SimpleInterval]>,
         unmapped: bool,
         mut accept: impl FnMut(&SAMRecord) -> HtsResult<()>,
     ) -> HtsResult<()> {
+        self.forEachOwnedRead(filters, intervals, unmapped, |read| accept(&read))
+    }
+
+    pub(crate) fn forEachOwnedRead(
+        mut self,
+        mut filters: Vec<(Filter<'_>, bool)>,
+        intervals: Option<&[SimpleInterval]>,
+        unmapped: bool,
+        mut accept: impl FnMut(SAMRecord) -> HtsResult<()>,
+    ) -> HtsResult<()> {
         filters.retain(|(f, inverted)| *inverted || !matches!(f, Filter::AllowAll));
-        for (filter, inverted) in &mut filters {
-            filter.set_header(*inverted)?;
-        }
         let dict = self.header.getSequenceDictionary();
+        let mut filter = ReadFilter::fromList(&mut filters, dict)?;
         let mut queries = intervals
             .unwrap_or_default()
             .iter()
@@ -131,14 +190,15 @@ impl ReadsSparkSource {
                 self.reader.query(&regions, false)
             }
             .map_err(user)?;
-            'records: for result in stream {
-                let read = result.map_err(|e| Failure(3, e.to_string()))?;
-                for (filter, inverted) in &mut filters {
-                    if filter.test(&read, dict, *inverted)? == *inverted {
-                        continue 'records;
-                    }
+            for result in stream {
+                let mut read = result.map_err(|e| Failure(3, e.to_string()))?;
+                if !filter.test(&read)? {
+                    continue;
                 }
-                accept(&read)?;
+                if let Some(map) = &mut self.transform {
+                    map(&mut read)?;
+                }
+                accept(read)?;
             }
         }
         self.reader.close().map_err(user)

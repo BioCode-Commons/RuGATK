@@ -20,7 +20,7 @@ fn runtime(reason: impl Display) -> Failure {
     Failure(3, reason.to_string())
 }
 
-fn urlEncode(sample: &str) -> String {
+pub(crate) fn urlEncode(sample: &str) -> String {
     // RuHTSJDK applies Java's UTF-8 form escaping with one exception for
     // GFF3. Restore the form encoding of space, after escaping literal '+'.
     Gff3Writer::encodeString(sample).replace(' ', "+")

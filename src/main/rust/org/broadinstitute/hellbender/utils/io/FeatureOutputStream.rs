@@ -37,6 +37,7 @@ pub struct FeatureOutputStream<F> {
     output: Stream,
     featurePath: PathBuf,
     line: String,
+    indexUsesJdkDeflater: bool,
 }
 fn failure(message: &str) -> Failure {
     Failure(
@@ -68,7 +69,12 @@ impl<F: Feature> FeatureOutputStream<F> {
             output,
             featurePath: path.into(),
             line: String::new(),
+            indexUsesJdkDeflater: false,
         })
+    }
+    // The index is a separate BGZF stream at the launcher's default level.
+    pub(crate) fn setIndexDeflater(&mut self, useJdk: bool) {
+        self.indexUsesJdkDeflater = useJdk;
     }
     fn emit(&mut self) -> io::Result<()> {
         self.line.push('\n');
@@ -105,7 +111,9 @@ impl<F: Feature> FeatureSink<F> for FeatureOutputStream<F> {
                 w.close().map_err(err)?;
                 let idx = index.finalizeIndex(w.getPosition()).map_err(err)?;
                 let write = || idx.writeBasedOnFeaturePath(&self.featurePath).map_err(err);
-                crate::gkl_bgzf::with_compression(crate::gkl_bgzf::Level::Launcher, false, write)
+                crate::gkl_bgzf::with_compression(
+                    crate::gkl_bgzf::Level::Launcher, self.indexUsesJdkDeflater, write,
+                )
             }
         }
     }

@@ -11,10 +11,8 @@ use crate::{
 use ruhtsjdk::htsjdk::variant::variantcontext::{
     Allele, GenotypesContext, VariantAttribute as Value, VariantAttributes, VariantContext,
 };
-use rupicard_jdk::java::{
-    lang::{integer, j_str::JStr},
-    util::random::Random,
-};
+use crate::utils::GaussianSource;
+use rupicard_jdk::java::lang::{integer, j_str::JStr};
 
 fn parseInt(s: &str) -> HtsResult<i32> {
     s.parse::<i32>()
@@ -145,7 +143,7 @@ pub fn getAlleleDepths(genotypes: &GenotypesContext) -> HtsResult<Option<Vec<i32
 pub fn finalizeRawData(
     vc: &VariantContext,
     originalAttributes: &VariantAttributes,
-    random: &mut Random,
+    random: &mut dyn GaussianSource,
 ) -> HtsResult<Option<VariantAttributes>> {
     if !(vc.hasAttribute(AS_QUAL_KEY) || vc.hasAttribute(AS_RAW_QUAL_APPROX_KEY))
         || vc.getGenotypes().isEmpty()

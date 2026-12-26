@@ -1,15 +1,16 @@
 //! Truth-sensitivity output rows selected by GatherTranches.
 #![allow(non_snake_case)]
-use crate::{
-    reference_types::{Failure, HtsResult},
-    tranche::Tranche,
-};
+use crate::{failure::HtsResult, tranche::Tranche};
+#[cfg(feature = "htsjdk-jni")]
+use crate::failure::Failure;
+#[cfg(feature = "htsjdk-jni")]
 use jni::{objects::JString, JNIEnv};
 pub(crate) struct TruthSensitivityTranche {
     pub(crate) targetTruthSensitivity: f64,
     pub(crate) data: Tranche,
 }
 impl TruthSensitivityTranche {
+    #[cfg(feature = "htsjdk-jni")]
     pub(crate) fn new(env: &mut JNIEnv, ts: f64, tranche: &Tranche) -> HtsResult<Self> {
         if !ts.is_nan() && !(0.0..=100.0).contains(&ts) {
             let s = JString::from(
@@ -30,6 +31,16 @@ impl TruthSensitivityTranche {
             targetTruthSensitivity: ts,
             data: tranche.clone(),
         })
+    }
+    #[cfg(feature = "jvm-free")]
+    pub(crate) fn fromTranche(ts: f64, tranche: &Tranche) -> HtsResult<Self> {
+        if ts < 0.0 || ts > 100.0 {
+            return Err(crate::queryname_sam::exception(
+                "org.broadinstitute.hellbender.exceptions.GATKException",
+                format!("Target FDR is unreasonable {}", rupicard_jdk::java::lang::double::toString(ts)),
+            ));
+        }
+        Ok(Self { targetTruthSensitivity: ts, data: tranche.clone() })
     }
     pub(crate) fn getTrancheIndex(&self) -> f64 {
         self.targetTruthSensitivity

@@ -1,4 +1,4 @@
-//! VariantsSparkSource local VCF projection for count reductions.
+//! VariantsSparkSource local VCF sources and count projections.
 #![allow(non_snake_case)]
 use crate::{
     failure::{Failure, HtsResult},
@@ -7,11 +7,26 @@ use crate::{
 };
 use ruhtsjdk::htsjdk::io::{HtsPath, IOPath};
 use ruhtsjdk::htsjdk::samtools::util::Locatable;
+use ruhtsjdk::htsjdk::variant::vcf::{VCFFileReader, VCFHeader, VCFReader};
 use std::collections::HashMap;
 
 pub(crate) struct VariantsSparkSource;
 
 impl VariantsSparkSource {
+    pub(crate) fn getHeader(vcf: &str) -> HtsResult<(VCFFileReader, VCFHeader)> {
+        let spec = HtsPath::new(vcf).map_err(user)?;
+        let path = spec.toPath().map_err(user)?;
+        let reader = VCFFileReader::withRequirement(path,false).map_err(|e| {
+            if !path.exists() {
+                user(format!("Failed to read VCF header from {vcf}\n Caused by:{vcf} (No such file or directory)"))
+            } else if spec.isBam() || e.to_string().contains("No VCF header") {
+                Failure(3,format!("htsjdk.tribble.TribbleException$InvalidHeader: Your input file has a malformed header: No VCF header found in {vcf}"))
+            } else { user(format!("Failed to read VCF header from {vcf}\n Caused by:{e}")) }
+        })?;
+        let header = reader.getHeader().clone();
+        Ok((reader, header))
+    }
+
     pub(crate) fn getParallelVariantContexts(
         vcf: &str,
         intervals: Option<&[SimpleInterval]>,

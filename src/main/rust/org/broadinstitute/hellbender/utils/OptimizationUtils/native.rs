@@ -21,7 +21,7 @@ pub fn max(
     max: f64,
     guess: f64,
 ) -> HtsResult<UnivariatePointValuePair> {
-    maximize(
+    max_with_tolerances(
         function,
         min,
         max,
@@ -30,12 +30,25 @@ pub fn max(
         DEFAULT_ABSOLUTE_TOLERANCE,
         DEFAULT_MAX_EVAL,
     )
+}
+
+pub(crate) fn max_with_tolerances(
+    function: impl FnMut(f64) -> HtsResult<f64>,
+    min: f64,
+    max: f64,
+    guess: f64,
+    relative_tolerance: f64,
+    absolute_tolerance: f64,
+    max_eval: usize,
+) -> HtsResult<UnivariatePointValuePair> {
+    maximize(function, min, max, guess, relative_tolerance, absolute_tolerance, max_eval)
     .map_err(|e| {
         let (class, message) = match e {
             BrentError::Objective(error) => return error,
             BrentError::TooManyEvaluations => (
                 "TooManyEvaluationsException",
-                "illegal state: maximal count (1,000) exceeded: evaluations".into(),
+                format!("illegal state: maximal count ({}) exceeded: evaluations",
+                    if max_eval == 1000 { "1,000".to_owned() } else { max_eval.to_string() }),
             ),
             BrentError::Interval => (
                 "NumberIsTooLargeException",

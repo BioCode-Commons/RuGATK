@@ -36,7 +36,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const OPTIONS: &[Spec<'static>] = &[
+pub(crate) const OPTIONS: &[Spec<'static>] = &[
     Spec::new("sequence-dictionary", "", false, false),
     Spec::new("disable-sequence-dictionary-validation", "", true, false),
     Spec::new("reference", "R", false, false).taggable(),
@@ -291,7 +291,7 @@ impl FeatureWalker {
         Ok(dict)
     }
 
-    fn openText(
+    pub(crate) fn openText(
         path: &Path,
         compressed: bool,
         dictionary: &mut Option<SAMSequenceDictionary>,

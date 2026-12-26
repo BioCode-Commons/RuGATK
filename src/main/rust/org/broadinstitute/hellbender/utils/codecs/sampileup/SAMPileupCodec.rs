@@ -27,3 +27,7 @@ pub(crate) fn decodeLoc(line: &str) -> HtsResult<Option<Feature>> {
     let pos=parseInt(value).map_err(|_|Failure(3,format!("htsjdk.tribble.exception.CodecLineParsingException: The SAM pileup line had unexpected position: {value}")))?;
     Ok(Some(Feature::point(&line[..end], pos)))
 }
+
+#[cfg(feature = "jvm-free")]
+#[path = "SAMPileupCodec/native.rs"]
+pub(crate) mod native;

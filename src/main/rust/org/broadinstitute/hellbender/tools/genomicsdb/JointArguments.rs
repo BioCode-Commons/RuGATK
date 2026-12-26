@@ -451,6 +451,18 @@ const GENOTYPE_OPTIONS: &[&str] = &[
     "verbosity",
 ];
 
+// Only the local VCF input path resolves interval-list files and excludes
+// against the driving VCF dictionary. Keep the workspace contract separate.
+const LOCAL_GENOTYPE_OPTIONS: &[&str] = &[
+    "exclude-intervals",
+    "interval-set-rule",
+    "interval-padding",
+    "interval-exclusion-padding",
+    "interval-merging-rule",
+    "use-jdk-deflater",
+    "use-jdk-inflater",
+];
+
 fn integer(p: &ParsedArguments<'_>, name: &str, default: i32) -> Result<i32, ArgumentError> {
     let Some(raw) = p.get(name) else {
         return Ok(default);
@@ -703,7 +715,11 @@ pub fn parse(tool: &str, args: &[String]) -> Result<JointArguments, ArgumentErro
     } else if parsed.get("version") == Some("true") {
         Action::Version
     } else {
-        check_supported(tool, &parsed, allowed)?;
+        if tool == "GenotypeGVCFs" && parsed.get("variant").is_some_and(|v| !v.starts_with("gendb://")) {
+            check_supported(tool, &parsed, &[allowed, LOCAL_GENOTYPE_OPTIONS].concat())?;
+        } else {
+            check_supported(tool, &parsed, allowed)?;
+        }
         if tool == "GenomicsDBImport" {
             Action::Import(parse_import(&parsed)?)
         } else {

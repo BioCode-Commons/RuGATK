@@ -17,6 +17,8 @@ use rupicard_barclay::argparser::command_line_argument_parser::{
 };
 use std::{ffi::OsString, fmt::Display, path::Path, process::ExitCode};
 
+#[path = "../filters/ReadFilter.rs"]
+pub(crate) mod read_filter;
 #[path = "../filters/ReadFilterLibrary/native.rs"]
 pub(crate) mod library;
 #[path = "../ReadsPathDataSource/native.rs"]
@@ -48,6 +50,7 @@ pub(crate) mod filter_options;
 #[path = "sam.rs"]
 pub(crate) mod sam;
 
+use crate::read_filter_argument_definitions as rf;
 pub(crate) const ARGS: &[Spec<'static>] = &[
     Spec::new("input", "I", false, true).required(),
     Spec::new("output", "O", false, false),
@@ -62,12 +65,12 @@ pub(crate) const ARGS: &[Spec<'static>] = &[
     Spec::new("interval-merging-rule", "imr", false, false),
     Spec::new("disable-bam-index-caching", "DBIC", true, false),
     Spec::new("disable-sequence-dictionary-validation", "", true, false),
-    Spec::new("read-filter", "RF", false, true),
-    Spec::new("inverted-read-filter", "XRF", false, true),
-    Spec::new("disable-read-filter", "DF", false, true),
-    Spec::new("disable-tool-default-read-filters", "", true, false),
-    Spec::new("minimum-mapping-quality", "", false, false),
-    Spec::new("maximum-mapping-quality", "", false, false),
+    Spec::new(rf::READ_FILTER_LONG_NAME, rf::READ_FILTER_SHORT_NAME, false, true),
+    Spec::new(rf::INVERTED_READ_FILTER_LONG_NAME, rf::INVERTED_READ_FILTER_SHORT_NAME, false, true),
+    Spec::new(rf::DISABLE_READ_FILTER_LONG_NAME, rf::DISABLE_READ_FILTER_SHORT_NAME, false, true),
+    Spec::new(rf::DISABLE_TOOL_DEFAULT_READ_FILTERS, "", true, false),
+    Spec::new(rf::MINIMUM_MAPPING_QUALITY_NAME, "", false, false),
+    Spec::new(rf::MAXIMUM_MAPPING_QUALITY_NAME, "", false, false),
     Spec::new("QUIET", "", true, false),
     Spec::new("verbosity", "verbosity", false, false),
     Spec::new("tmp-dir", "", false, false),
@@ -118,48 +121,6 @@ impl<'a> Predicate<'a> {
             rejected: 0,
         }
     }
-}
-
-fn makeReadFilter<'a>(args: &'a ParsedArguments<'_>) -> HtsResult<Vec<Predicate<'a>>> {
-    library::validate(args, false)?;
-    let mut filters = Vec::new();
-    let min = number(args, "minimum-mapping-quality", 10)?;
-    let max = number(args, "maximum-mapping-quality", i32::MAX)?;
-    let disabled = args.values("disable-read-filter");
-    if disabled.len() > 1 || disabled.iter().any(|s| s != "WellformedReadFilter") {
-        return Err(unsupported("disabling a non-default or duplicate filter"));
-    }
-    if disabled.is_empty() && args.get("disable-tool-default-read-filters") != Some("true") {
-        filters.push(Predicate {
-            name: "WellformedReadFilter",
-            filter: Filter::Wellformed,
-            inverted: false,
-            rejected: 0,
-        });
-    }
-    for (key, inverted) in [("read-filter", false), ("inverted-read-filter", true)] {
-        for name in args.values(key) {
-            let filter = Filter::parse(name, args, min, max)?;
-            if disabled.contains(name) || filters.iter().any(|p| p.name == name) {
-                return Err(unsupported("conflicting or duplicate read filters"));
-            }
-            filters.push(Predicate {
-                name,
-                filter,
-                inverted,
-                rejected: 0,
-            });
-        }
-    }
-    if filters.is_empty() {
-        filters.push(Predicate {
-            name: "AllowAllReadsReadFilter",
-            filter: Filter::AllowAll,
-            inverted: false,
-            rejected: 0,
-        });
-    }
-    Ok(filters)
 }
 
 pub(crate) fn intervals(
@@ -402,23 +363,19 @@ pub(crate) fn setReadTraversalBounds(
 
 fn traverse<T, E: Display>(
     reads: impl Iterator<Item = Result<SAMRecord, E>>,
-    dict: &SAMSequenceDictionary,
-    filters: &mut [Predicate<'_>],
+    filter: &mut read_filter::ReadFilter<'_, Predicate<'_>>,
+    already_checked: bool,
     count: &mut T,
+    pre: impl Fn(&mut SAMRecord) -> HtsResult<()>,
     apply: impl Fn(&mut T, SAMRecord) -> HtsResult<()>,
 ) -> HtsResult<u64> {
-    let already_checked = filters
-        .iter()
-        .any(|f| matches!(f.filter, Filter::Wellformed) && !f.inverted);
     let mut total = 0;
-    'reads: for record in reads {
-        let read = record.map_err(bad_record)?;
+    for record in reads {
+        let mut read = record.map_err(bad_record)?;
+        pre(&mut read)?;
         total += 1;
-        for predicate in &mut *filters {
-            if predicate.filter.test(&read, dict, predicate.inverted)? == predicate.inverted {
-                predicate.rejected += 1;
-                continue 'reads;
-            }
+        if !filter.test(&read)? {
+            continue;
         }
         // ReadWalker.getReadInterval checks the alignment even if every
         // filter is disabled. These tools do not consume a reference context.
@@ -542,7 +499,7 @@ fn run<T: Default, R: Display>(
         "WARNING" | "ERROR" => false,
         level => return Err(input_error(format!("Invalid verbosity {level}"))),
     };
-    let mut filters = makeReadFilter(args)?;
+    let mut filters = sam::makeReadFilter(args, &["WellformedReadFilter"])?;
     let ref_source = args
         .get("reference")
         .map(HtsPath::new)

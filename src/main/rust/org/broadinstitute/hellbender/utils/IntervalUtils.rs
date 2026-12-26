@@ -69,9 +69,50 @@ pub fn getSpanningInterval<'a>(
     SimpleInterval::new(contig, start, end).map(Some)
 }
 
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
+pub(crate) use equivalence::equateIntervals;
+
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
+mod equivalence {
+    use crate::{failure::{Failure, HtsResult as Result}, genome_loc::GenomeLoc};
+
+    pub(crate) fn equateIntervals(
+        master: Vec<GenomeLoc>,
+        test: Vec<GenomeLoc>,
+        mut render: impl FnMut(GenomeLoc) -> Result<String>,
+    ) -> Result<Option<String>> {
+        // The Java iterator consumes a test head even if it covers more bases than the master.
+        let mut master = std::collections::VecDeque::from(master);
+        let mut test = test.into_iter();
+        while let Some(master_head) = master.pop_front() {
+            let test_head = test
+                .next()
+                .ok_or_else(|| Failure(3, "java.util.NoSuchElementException".into()))?;
+            if !test_head.overlapsP(master_head) {
+                return Ok(Some(format!(
+                    "Incompatible locs detected masterHead={}, testHead={}",
+                    render(master_head)?,
+                    render(test_head)?
+                )));
+            }
+            for part in master_head.subtract(test_head) {
+                master.push_front(part);
+            }
+        }
+        test.next()
+            .map(|head| {
+                Ok(format!(
+                    "Remaining elements found in test: first={}",
+                    render(head)?
+                ))
+            })
+            .transpose()
+    }
+}
+
 #[cfg(feature = "htsjdk-jni")]
 pub(crate) use selection::{
-    convertGenomeLocsToSimpleIntervals, equateIntervals, getResolvedIntervals, loadIntervals,
+    convertGenomeLocsToSimpleIntervals, getResolvedIntervals, loadIntervals,
     parseIntervalArguments,
     sortAndMergeIntervals,
 };
@@ -515,38 +556,6 @@ pub(crate) mod selection {
             out.push(loc);
         }
         out
-    }
-    pub(crate) fn equateIntervals(
-        master: Vec<GenomeLoc>,
-        test: Vec<GenomeLoc>,
-        mut render: impl FnMut(GenomeLoc) -> Result<String>,
-    ) -> Result<Option<String>> {
-        // The Java iterator consumes a test head even if it covers more bases than the master.
-        let mut master = std::collections::VecDeque::from(master);
-        let mut test = test.into_iter();
-        while let Some(master_head) = master.pop_front() {
-            let test_head = test
-                .next()
-                .ok_or_else(|| Failure(3, "java.util.NoSuchElementException".into()))?;
-            if !test_head.overlapsP(master_head) {
-                return Ok(Some(format!(
-                    "Incompatible locs detected masterHead={}, testHead={}",
-                    render(master_head)?,
-                    render(test_head)?
-                )));
-            }
-            for part in master_head.subtract(test_head) {
-                master.push_front(part);
-            }
-        }
-        test.next()
-            .map(|head| {
-                Ok(format!(
-                    "Remaining elements found in test: first={}",
-                    render(head)?
-                ))
-            })
-            .transpose()
     }
 
     // When padding clips a location completely, GATK passes a null GenomeLoc to

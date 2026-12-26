@@ -1,12 +1,14 @@
 #![allow(non_snake_case)]
-use crate::{
-    artifact_state::ArtifactState, f1r2_filter_constants::NUM_STATES, reference_types::HtsResult,
-    table_reader::DataRow,
-};
+use crate::{artifact_state::ArtifactState, f1r2_filter_constants::NUM_STATES};
+#[cfg(feature="htsjdk-jni")]
+use crate::{reference_types::HtsResult, table_reader::DataRow};
+#[cfg(feature="htsjdk-jni")]
 use jni::{objects::JString, JNIEnv};
 
+#[cfg(feature="htsjdk-jni")]
 pub(crate) const READER: &str =
     "org.broadinstitute.hellbender.tools.walkers.readorientation.ArtifactPrior$ArtifactPriorTableReader";
+#[cfg(feature="htsjdk-jni")]
 fn record_site(line: i32) -> crate::java_stack_trace::Site {
     crate::java_stack_trace::Site::new(READER, "createRecord", "ArtifactPrior.java", line)
 }
@@ -30,6 +32,7 @@ impl StatePrior for ArtifactPrior {
     }
 }
 
+#[cfg(feature="htsjdk-jni")]
 pub(crate) fn reverseComplement(env: &mut JNIEnv, bases: &str) -> HtsResult<String> {
     let arg = env.new_string(bases)?;
     let s: JString = env
@@ -44,6 +47,7 @@ pub(crate) fn reverseComplement(env: &mut JNIEnv, bases: &str) -> HtsResult<Stri
     let result = env.get_string(&s)?.into();
     Ok(result)
 }
+#[cfg(feature="htsjdk-jni")]
 impl ArtifactPrior {
     pub fn getReverseComplement(&self, env: &mut JNIEnv) -> HtsResult<Self> {
         let mut pi = [0.; NUM_STATES];
@@ -125,14 +129,17 @@ impl ArtifactPrior {
     pub fn getNumAltExamples(&self) -> i32 {
         self.numAltExamples
     }
+    #[cfg(feature="htsjdk-jni")]
     pub fn getRCContext(&self, env: &mut JNIEnv) -> HtsResult<String> {
         reverseComplement(env, &self.referenceContext)
     }
 }
 
+#[cfg(feature="htsjdk-jni")]
 #[derive(Clone, Copy)]
 struct ArtifactPriorTableColumn(usize);
 
+#[cfg(feature="htsjdk-jni")]
 impl ArtifactPriorTableColumn {
     const CONTEXT: Self = Self(0);
     const REV_COMP: Self = Self(1);
@@ -173,6 +180,7 @@ pub(crate) const COLUMNS: &[&str; NUM_STATES + 4] = &[
     "num_examples",
     "num_alt_examples",
 ];
+#[cfg(feature="htsjdk-jni")]
 impl ArtifactPrior {
     pub(crate) fn composeLine(
         &self,

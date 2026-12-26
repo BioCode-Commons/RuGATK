@@ -223,6 +223,28 @@ impl ReferenceContext {
         self.basesForWindow::<true>(contig, start, end)
     }
 
+    /// Consume one complete dictionary contig before dropping the HTSJDK
+    /// ReferenceSequence. Large windows bypass the cache as in getBases,
+    /// without copying every base into an intermediate owned byte array.
+    #[cfg(feature = "jvm-free")]
+    pub(crate) fn withContigBases<T>(
+        &mut self,
+        contig: &str,
+        length: i32,
+        consume: impl FnOnce(&[u8]) -> HtsResult<T>,
+    ) -> HtsResult<T> {
+        if i64::from(length) > DEFAULT_CACHE_SIZE
+            && self.getSequenceDictionary()?.getSequence(contig)
+                .is_some_and(|seq| seq.getSequenceLength() == length)
+        {
+            let mut sequence = self.read(contig, 1, i64::from(length))?;
+            Self::normalize(&mut sequence, false)?;
+            consume(sequence.getBases())
+        } else {
+            consume(&self.getBases(contig, 1, length)?)
+        }
+    }
+
     /// ReferenceContext.getBases() uses its existing window directly. It
     /// must not trim a window that extends beyond the reference contig.
     #[cfg(feature = "jvm-free")]

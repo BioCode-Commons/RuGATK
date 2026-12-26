@@ -37,6 +37,11 @@ pub(crate) fn print_version_to_system_out(env: &mut jni::JNIEnv) -> crate::refer
 
 #[allow(non_snake_case)]
 pub fn mainEntry() -> ExitCode {
+    #[cfg(not(feature = "jvm-free"))]
+    if env::var_os("RUGATK_BACKEND").is_some_and(|backend| backend == "jvm-free") {
+        eprintln!("RUGATK_BACKEND=jvm-free requires a JVM-free RuGATK executable");
+        return ExitCode::from(69);
+    }
     let argv: Vec<_> = env::args_os().skip(1).collect();
     let (tool, args) = match argv.split_first() {
         Some(parts) => parts,
@@ -49,6 +54,63 @@ pub fn mainEntry() -> ExitCode {
         eprintln!("Unknown native tool");
         return ExitCode::FAILURE;
     };
+    // A JVM-free executable can only dispatch tools that have a native entry.
+    // Use the same ordered registry for --list and for the dispatch guard.
+    #[cfg(feature = "jvm-free")]
+    {
+        const TOOLS: &[&str] = &[
+            "CountBases", "CountReads", "GenomicsDBImport", "GenotypeGVCFs",
+            "CountVariants", "Concordance", "CountBasesInReference",
+            "CountFalsePositives", "FastaReferenceMaker", "GetSampleName",
+            "IndexFeatureFile", "FlagStat", "PrintReadsHeader", "EvaluateInfoFieldConcordance",
+            "ReferenceBlockConcordance", "AnnotateIntervals", "PreprocessIntervals",
+            "AnnotateVcfWithBamDepth", "FilterIntervals", "CalculateMixingFractions",
+            "PrintBGZFBlockInformation", "CollectReadCounts", "CompareBaseQualities",
+            "GatherVcfsCloud", "TransferReadTags", "PostProcessReadsForRSEM", "PrintDistantMates",
+            "CallCopyRatioSegments", "ConvertCountsToDepthFile", "CondenseDepthEvidence",
+            "PrintReadCounts", "ModelSegments",
+        ];
+        if args.is_empty() && matches!(tool, "--list" | "--help" | "-h") {
+            println!("{}", TOOLS.join("\n"));
+            return ExitCode::SUCCESS;
+        }
+        if args.is_empty() && matches!(tool, "--version" | "-version") {
+            printVersionInfo();
+            return ExitCode::SUCCESS;
+        }
+        if !TOOLS.contains(&tool) {
+            eprintln!("{tool} is not available in the JVM-free build");
+            return ExitCode::from(69);
+        }
+        if matches!(args, [arg] if arg == "--version" || arg == "-version") {
+            printVersionInfo();
+            return ExitCode::SUCCESS;
+        }
+        match tool {
+            "CountReads" | "CountBases" | "FlagStat" => return crate::read_walker_native::run_os(tool, args),
+            "GetSampleName" => return crate::get_sample_name_native::run_os(args),
+            "PrintReadsHeader" => return crate::print_reads_header_native::run_os(args),
+            "AnnotateIntervals" => return crate::annotate_intervals::run_os(args),
+            "PreprocessIntervals" => return crate::preprocess_intervals::run_os(args),
+            "AnnotateVcfWithBamDepth" => return crate::annotate_vcf_with_bam_depth::run_cli_os(args),
+            "FilterIntervals" => return crate::filter_intervals::run_os(args),
+            "CalculateMixingFractions" => return crate::calculate_mixing_fractions::run_cli_os(args),
+            "PrintBGZFBlockInformation" => return crate::print_bgzf_block_information::run_native_os(args),
+            "CollectReadCounts" => return crate::collect_read_counts::run_os(args),
+            "ConvertCountsToDepthFile" => return crate::convert_counts_to_depth_file::run_os(args),
+            "PrintReadCounts" => return crate::print_read_counts::run_os(args),
+            "CondenseDepthEvidence" => return crate::condense_depth_evidence::run_os(args),
+            "CallCopyRatioSegments" => return crate::call_copy_ratio_segments::run_os(args),
+            "ModelSegments" => return crate::model_segments::run_os(args),
+            "CompareBaseQualities" => return crate::compare_base_qualities::run_cli_os(args),
+            "PrintDistantMates" => return crate::print_distant_mates::run_cli_os(args),
+            "GatherVcfsCloud" => return crate::gather_vcfs_cloud::run_cli_os(args),
+            "TransferReadTags" => return crate::transfer_read_tags::run_cli_os(args),
+            "PostProcessReadsForRSEM" => return crate::post_process_reads_for_rsem::run_cli_os(args),
+            "FastaReferenceMaker" => return crate::fasta_reference_maker::run_os(args),
+            _ => {}
+        }
+    }
     #[cfg(feature = "htsjdk-jni")]
     if tool == "PrintBGZFBlockInformation" {
         return crate::print_bgzf_block_information::run_os(args);
@@ -93,6 +155,37 @@ pub fn mainEntry() -> ExitCode {
     if tool == "GenomicsDBImport" {
         return crate::genomicsdb_import_cli::run_os(args);
     }
+    #[cfg(all(feature = "native-import-cli", not(feature = "htsjdk-jni")))]
+    if tool == "GenomicsDBImport" || (cfg!(feature = "jvm-free") && tool == "GenotypeGVCFs") {
+        let parsed = match crate::joint_arguments::parse_os(tool, args) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                eprintln!("{error}");
+                return ExitCode::from(error.exit_code());
+            }
+        };
+        if matches!(parsed.action, crate::joint_arguments::Action::Version) {
+            printVersionInfo();
+            return ExitCode::SUCCESS;
+        }
+        let result = match tool {
+            #[cfg(feature = "jvm-free")]
+            "GenotypeGVCFs" => crate::genotype_gvcfs_native::run(&parsed),
+            _ => crate::genomicsdb_import_native_cli::run(&parsed),
+        };
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                if tool=="GenotypeGVCFs" && error.0==2 {
+                    let message=&error.1;
+                    eprintln!("***********************************************************************\n\nA USER ERROR has occurred: {message}\n\n***********************************************************************\nSet the system property GATK_STACKTRACE_ON_USER_EXCEPTION (--java-options '-DGATK_STACKTRACE_ON_USER_EXCEPTION=true') to print the stack trace.");
+                }else{
+                    eprintln!("{error}");
+                }
+                ExitCode::from(error.0)
+            }
+        };
+    }
     #[cfg(feature = "htsjdk-jni")]
     if tool == "PrintFileDiagnostics" {
         return crate::print_file_diagnostics::run_os(args);
@@ -117,7 +210,7 @@ pub fn mainEntry() -> ExitCode {
     if tool == "GatherPileupSummaries" {
         return crate::gather_pileup_summaries::run_os(args);
     }
-    #[cfg(feature = "htsjdk-jni")]
+    #[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
     if tool == "CountBasesInReference" {
         return crate::count_bases_in_reference::run_os(args);
     }
@@ -199,6 +292,12 @@ pub fn mainEntry() -> ExitCode {
         "SplitIntervals" => return crate::split_intervals::run_cli_os(args),
         "CalculateAverageCombinedAnnotations" => return crate::calculate_average_combined_annotations::run_cli_os(args),
         "CountFalsePositives" => return crate::count_false_positives::run_cli_os(args),
+        #[cfg(all(feature = "native-genotypes", not(feature = "htsjdk-jni")))]
+        "Concordance" => return crate::concordance::run_cli_os(args),
+        #[cfg(all(feature = "native-genotypes", not(feature = "htsjdk-jni")))]
+        "ReferenceBlockConcordance" => return crate::reference_block_concordance::run_cli_os(args),
+        #[cfg(all(feature = "native-genotypes", not(feature = "htsjdk-jni")))]
+        "EvaluateInfoFieldConcordance" => return crate::evaluate_info_field_concordance::run_cli_os(args),
         "CountVariants" => return count_variants::run_cli_os(args),
         _ => {}
     }
@@ -248,7 +347,7 @@ pub fn mainEntry() -> ExitCode {
                 "GatherPileupSummaries",
                 #[cfg(feature = "htsjdk-jni")]
                 "GatherTranches",
-                #[cfg(feature = "htsjdk-jni")]
+                #[cfg(any(feature = "htsjdk-jni", feature = "native-import-cli"))]
                 "GenomicsDBImport",
                 #[cfg(feature = "htsjdk-jni")]
                 "GenotypeGVCFs",

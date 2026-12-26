@@ -1,0 +1,545 @@
+//! ReadWalker traversal for read counters, FlagStat and CollectReadCounts.
+//! Use one reader for the complete optimized interval list.
+#![allow(non_snake_case)]
+use crate::{
+    failure::{Failure, HtsResult},
+    simple_interval::SimpleInterval,
+};
+use ruhtsjdk::htsjdk::{
+    io::{HtsPath, IOPath},
+    samtools::{
+        QueryInterval, SAMRecord, SAMSequenceDictionary, SamInputResource, SamReaderFactory,
+        SamReaderFactoryOption, ValidationStringency,
+    },
+};
+use rupicard_barclay::argparser::command_line_argument_parser::{
+    ArgumentSpec as Spec, CommandLineArgumentParser, ParsedArguments,
+};
+use std::{ffi::OsString, fmt::Display, path::Path, process::ExitCode};
+
+#[path = "../filters/ReadFilterLibrary/native.rs"]
+pub(crate) mod library;
+#[path = "../ReadsPathDataSource/native.rs"]
+mod reads_path_data_source;
+pub(crate) use reads_path_data_source::ReadsPathDataSource;
+#[path = "../../utils/read/SAMRecordToGATKReadAdapter/native.rs"]
+mod adapter;
+#[path = "../filters/flow/FlowBasedHmerBasedReadFilterHelper.rs"]
+pub(crate) mod flow_hmer_helper;
+#[path = "../filters/FragmentLengthReadFilter.rs"]
+mod fragment_length_filter;
+#[path = "../filters/flow/HmerQualitySymetricReadFilter.rs"]
+pub(crate) mod hmer_quality;
+#[path = "../filters/ReadLengthReadFilter.rs"]
+mod read_length_filter;
+#[path = "../filters/flow/FlowBasedTPAttributeSymetricReadFilter.rs"]
+pub(crate) mod tp_symmetric;
+#[path = "../filters/flow/FlowBasedTPAttributeValidReadFilter.rs"]
+pub(crate) mod tp_valid;
+#[path = "../filters/WellformedReadFilter/native.rs"]
+mod wellformed;
+#[path = "../filters/flow/WellformedFlowBasedReadFilter.rs"]
+pub(crate) mod wellformed_flow;
+pub(crate) use adapter::getLength;
+pub(crate) use library::Filter;
+pub(crate) use wellformed::mapped;
+#[path = "../../cmdline/GATKPlugin/GATKReadFilterPluginDescriptor.rs"]
+pub(crate) mod filter_options;
+
+pub(crate) const ARGS: &[Spec<'static>] = &[
+    Spec::new("input", "I", false, true).required(),
+    Spec::new("output", "O", false, false),
+    Spec::new("read-index", "read-index", false, true),
+    Spec::new("reference", "R", false, false),
+    Spec::new("read-validation-stringency", "VS", false, false),
+    Spec::new("intervals", "L", false, true).suppress_file_expansion(),
+    Spec::new("exclude-intervals", "XL", false, true).suppress_file_expansion(),
+    Spec::new("interval-padding", "ip", false, false),
+    Spec::new("interval-exclusion-padding", "ixp", false, false),
+    Spec::new("interval-set-rule", "isr", false, false),
+    Spec::new("interval-merging-rule", "imr", false, false),
+    Spec::new("disable-bam-index-caching", "DBIC", true, false),
+    Spec::new("disable-sequence-dictionary-validation", "", true, false),
+    Spec::new("read-filter", "RF", false, true),
+    Spec::new("inverted-read-filter", "XRF", false, true),
+    Spec::new("disable-read-filter", "DF", false, true),
+    Spec::new("disable-tool-default-read-filters", "", true, false),
+    Spec::new("minimum-mapping-quality", "", false, false),
+    Spec::new("maximum-mapping-quality", "", false, false),
+    Spec::new("QUIET", "", true, false),
+    Spec::new("verbosity", "verbosity", false, false),
+    Spec::new("tmp-dir", "", false, false),
+    Spec::new("add-output-sam-program-record", "", true, false),
+    Spec::new("add-output-vcf-command-line", "", true, false),
+];
+
+fn input_error(reason: impl Display) -> Failure {
+    Failure(2, reason.to_string())
+}
+fn bad_record(reason: impl Display) -> Failure {
+    Failure(3, reason.to_string())
+}
+fn unsupported(reason: &str) -> Failure {
+    Failure(69, format!("Native ReadWalker cannot yet honor {reason}"))
+}
+
+// OptionalTextOutputArgumentCollection.print deliberately omits the newline.
+pub(crate) fn print(output: Option<&str>, count: impl Display) -> HtsResult<()> {
+    if let Some(path) = output {
+        let spec = HtsPath::new(path).map_err(input_error)?;
+        std::fs::write(spec.toPath().map_err(input_error)?, count.to_string())
+            .map_err(|_| input_error(path))?;
+    }
+    Ok(())
+}
+
+fn number(args: &ParsedArguments<'_>, key: &str, default: i32) -> HtsResult<i32> {
+    args.get(key).map_or(Ok(default), |s| {
+        s.parse::<i32>()
+            .map_err(|_| input_error(format!("Invalid value for {key}: {s}")))
+    })
+}
+
+pub(crate) struct Predicate<'a> {
+    name: &'a str,
+    filter: Filter<'a>,
+    inverted: bool,
+    rejected: u64,
+}
+
+impl<'a> Predicate<'a> {
+    pub(crate) fn new(name: &'a str, filter: Filter<'a>, inverted: bool) -> Self {
+        Self {
+            name,
+            filter,
+            inverted,
+            rejected: 0,
+        }
+    }
+}
+
+fn makeReadFilter<'a>(args: &'a ParsedArguments<'_>) -> HtsResult<Vec<Predicate<'a>>> {
+    library::validate(args, false)?;
+    let mut filters = Vec::new();
+    let min = number(args, "minimum-mapping-quality", 10)?;
+    let max = number(args, "maximum-mapping-quality", i32::MAX)?;
+    let disabled = args.values("disable-read-filter");
+    if disabled.len() > 1 || disabled.iter().any(|s| s != "WellformedReadFilter") {
+        return Err(unsupported("disabling a non-default or duplicate filter"));
+    }
+    if disabled.is_empty() && args.get("disable-tool-default-read-filters") != Some("true") {
+        filters.push(Predicate {
+            name: "WellformedReadFilter",
+            filter: Filter::Wellformed,
+            inverted: false,
+            rejected: 0,
+        });
+    }
+    for (key, inverted) in [("read-filter", false), ("inverted-read-filter", true)] {
+        for name in args.values(key) {
+            let filter = Filter::parse(name, args, min, max)?;
+            if disabled.contains(name) || filters.iter().any(|p| p.name == name) {
+                return Err(unsupported("conflicting or duplicate read filters"));
+            }
+            filters.push(Predicate {
+                name,
+                filter,
+                inverted,
+                rejected: 0,
+            });
+        }
+    }
+    if filters.is_empty() {
+        filters.push(Predicate {
+            name: "AllowAllReadsReadFilter",
+            filter: Filter::AllowAll,
+            inverted: false,
+            rejected: 0,
+        });
+    }
+    Ok(filters)
+}
+
+pub(crate) fn intervals(
+    specs: &[String],
+    dict: &SAMSequenceDictionary,
+    padding: i32,
+    exclude: bool,
+) -> HtsResult<(Vec<QueryInterval>, bool)> {
+    let mut regions = Vec::new();
+    let mut unmapped = false;
+    for raw in specs {
+        if raw.contains(';') {
+            return Err(Failure(1, format!("Argument -L {raw} has a bad value: The legacy -L \"interval1;interval2\" syntax is no longer supported. Please use one -L argument for each interval or an interval file instead.")));
+        }
+        if Path::new(raw).exists() {
+            return Err(unsupported("interval files"));
+        }
+        let spec = raw.trim_matches(|ch| ch <= ' ');
+        if spec.eq_ignore_ascii_case("unmapped") {
+            if exclude {
+                return Err(unsupported("excluding unmapped reads"));
+            }
+            unmapped = true;
+            continue;
+        }
+        // GenomeLocParser and IntervalUtils.getResolvedIntervals consider
+        // both the complete contig name and a suffix after the final colon.
+        let malformed = |message: &str| {
+            input_error(format!(
+            "Badly formed genome unclippedLoc: Failed to parse Genome Location string: {spec}: {message}"
+        ))
+        };
+        if spec.is_empty() {
+            return Err(malformed("intervalQueryString should not be empty"));
+        }
+        let mut found = dict
+            .getSequence(spec)
+            .map(|seq| (seq, 1, seq.getSequenceLength()));
+        if let Some((_, _, length)) = found {
+            SimpleInterval::validatePositions(Some(spec), 1, length)
+                .map_err(|e| malformed(&e.message))?;
+        }
+        if let Some((name, suffix)) = spec.rsplit_once(':') {
+            if let Some(seq) = dict.getSequence(name) {
+                let num = |s: &str| SimpleInterval::parsePositionThrowOnFailure(Some(s));
+                let positions = if let Some(start) = suffix.strip_suffix('+') {
+                    num(start).map(|start| (start, seq.getSequenceLength()))
+                } else if let Some((start, end)) = suffix.rsplit_once('-') {
+                    num(start).and_then(|start| num(end).map(|end| (start, end)))
+                } else {
+                    num(suffix).map(|start| (start, start))
+                };
+                match positions {
+                    Ok((start, end)) if SimpleInterval::isValid(Some(name), start, end) => {
+                        if found.is_some() {
+                            return Err(input_error(format!(
+                                "Badly formed genome unclippedLoc: The query interval \"{spec}\" is ambiguous and can be interpreted as a query against more than one contig: \"{spec} or {name}\". The ambiguity can be resolved by providing the interval in a BED file (using zero-based, half-open coordinates)."
+                            )));
+                        }
+                        found = Some((seq, start, end));
+                    }
+                    Ok((start, end)) if found.is_none() => {
+                        SimpleInterval::validatePositions(Some(name), start, end).map_err(|e| malformed(&e.message))?;
+                    }
+                    Err(e) if found.is_none() => return Err(malformed(&e.message)),
+                    Err(_) => eprintln!("The query interval string \"{spec}\" is interpreted as a query against the contig named \"{spec}\", but may have been intended as an (accidentally malformed) query against the contig named \"{name}\""),
+                    _ => {}
+                }
+            }
+        }
+        let (seq, start, end) = found.ok_or_else(|| input_error(format!(
+            "Badly formed genome unclippedLoc: Query interval \"{spec}\" is not valid for this input."
+        )))?;
+        let len = seq.getSequenceLength();
+        let end = if end == i32::MAX { len } else { end };
+        if len > 0 && end > len {
+            return Err(input_error(format!(
+                "Badly formed genome unclippedLoc: Parameters to GenomeLocParser are incorrect:The genome loc coordinates {start}-{end} exceed the contig size ({len})"
+            )));
+        }
+        regions.push(
+            QueryInterval::new(
+                seq.getSequenceIndex(),
+                start.saturating_sub(padding).max(1),
+                if len == 0 {
+                    end
+                } else {
+                    end.saturating_add(padding).min(len)
+                },
+            )
+            .map_err(input_error)?,
+        );
+    }
+    Ok((QueryInterval::optimizeIntervals(&mut regions), unmapped))
+}
+
+// Subtract the union of -XL intervals before querying. Applying a read-level
+// exclusion here would incorrectly drop reads that span either boundary.
+pub(crate) fn setReadTraversalBounds(
+    args: &ParsedArguments<'_>,
+    dict: &SAMSequenceDictionary,
+) -> HtsResult<(Vec<QueryInterval>, bool)> {
+    let padding = number(args, "interval-padding", 0)?.max(0);
+    let excluded_padding = number(args, "interval-exclusion-padding", 0)?.max(0);
+    if args.get("interval-set-rule").unwrap_or("UNION") != "UNION"
+        || args.get("interval-merging-rule").unwrap_or("ALL") != "ALL"
+    {
+        return Err(unsupported("non-default interval rules"));
+    }
+    let (mut regions, unmapped) = intervals(args.values("intervals"), dict, padding, false)?;
+    if args.values("exclude-intervals").is_empty() {
+        return Ok((regions, unmapped));
+    }
+    let (exclusions, _) = intervals(
+        args.values("exclude-intervals"),
+        dict,
+        excluded_padding,
+        true,
+    )?;
+    if args.values("intervals").is_empty() {
+        for seq in dict.getSequences() {
+            regions.push(
+                QueryInterval::new(seq.getSequenceIndex(), 1, seq.getSequenceLength())
+                    .map_err(input_error)?,
+            );
+        }
+    }
+    let mut result = Vec::new();
+    for region in regions {
+        let mut first = i64::from(region.start);
+        let index = region.referenceIndex;
+        let begin = exclusions.partition_point(|x| {
+            x.referenceIndex < index || (x.referenceIndex == index && x.end < region.start)
+        });
+        for x in &exclusions[begin..] {
+            if x.referenceIndex != index || x.start > region.end {
+                break;
+            }
+            if i64::from(x.start) > first {
+                result.push(QueryInterval {
+                    start: first as i32,
+                    end: x.start - 1,
+                    ..region
+                });
+            }
+            first = i64::from(x.end) + 1;
+        }
+        if first <= i64::from(region.end) {
+            result.push(QueryInterval {
+                start: first as i32,
+                ..region
+            });
+        }
+    }
+    if result.is_empty() && !unmapped {
+        return Err(Failure(1, format!(
+            "Argument -L,-XL has a bad value: [{}], [{}]. The intervals specified for exclusion with -XL removed all territory specified by -L.",
+            args.values("intervals").join(", "), args.values("exclude-intervals").join(", ")
+        )));
+    }
+    Ok((result, unmapped))
+}
+
+fn traverse<T, E: Display>(
+    reads: impl Iterator<Item = Result<SAMRecord, E>>,
+    dict: &SAMSequenceDictionary,
+    filters: &mut [Predicate<'_>],
+    count: &mut T,
+    apply: impl Fn(&mut T, &SAMRecord) -> HtsResult<()>,
+) -> HtsResult<u64> {
+    let already_checked = filters
+        .iter()
+        .any(|f| matches!(f.filter, Filter::Wellformed) && !f.inverted);
+    let mut total = 0;
+    'reads: for record in reads {
+        let read = record.map_err(bad_record)?;
+        total += 1;
+        for predicate in &mut *filters {
+            if predicate.filter.test(&read, dict, predicate.inverted)? == predicate.inverted {
+                predicate.rejected += 1;
+                continue 'reads;
+            }
+        }
+        // ReadWalker.getReadInterval checks the alignment even if every
+        // filter is disabled. These tools do not consume a reference context.
+        if !already_checked && wellformed::mapped(&read) {
+            read.getAlignmentEnd().map_err(bad_record)?;
+        }
+        apply(count, &read)?;
+    }
+    Ok(total)
+}
+
+/// Open one local alignment source; each call creates an independent
+/// iterator owner. Dictionary validation and traversal bounds belong to
+/// the tool because they may involve more than one input.
+pub(crate) fn open_reader(
+    input: &str,
+    index: Option<&str>,
+    reference: Option<&Path>,
+    stringency: &str,
+    cache_index: bool,
+) -> HtsResult<ruhtsjdk::htsjdk::samtools::FactorySamReader<'static>> {
+    let source = HtsPath::new(input).map_err(input_error)?;
+    open_source(&source, input, index, reference, stringency, cache_index)
+}
+
+fn open_source(
+    source: &HtsPath,
+    input: &str,
+    index: Option<&str>,
+    reference: Option<&Path>,
+    stringency: &str,
+    cache_index: bool,
+) -> HtsResult<ruhtsjdk::htsjdk::samtools::FactorySamReader<'static>> {
+    // GATKTool requires a reference at startup for CRAM, including when
+    // no record would have reached the traversal or passed the filters.
+    let has_cram = source.isCram();
+    if has_cram && reference.is_none() {
+        return Err(input_error("A reference file is required when using CRAM files.  A reference is specified with the -R command line argument."));
+    }
+    let path = source.toPath().map_err(input_error)?;
+    if !path.exists() {
+        return Err(input_error(format!(
+            "Couldn't read file. Error was: {input} with exception: Cannot read non-existent file: {}",
+            source.getURIString()
+        )));
+    }
+    if !source.isBam() && !source.isSam() && !has_cram {
+        return Err(unsupported("inputs other than BAM, SAM and CRAM"));
+    }
+    let mut factory = SamReaderFactory::makeDefault();
+    if let Some(reference) = reference {
+        factory.referenceSequence(reference).map_err(input_error)?;
+    }
+    factory.setValidationStringency(match stringency {
+        "SILENT" => ValidationStringency::SILENT,
+        "LENIENT" => ValidationStringency::LENIENT,
+        "STRICT" => ValidationStringency::STRICT,
+        other => {
+            return Err(input_error(format!(
+                "Unknown read validation stringency {other}"
+            )))
+        }
+    });
+    if cache_index {
+        factory.enable([SamReaderFactoryOption::CACHE_FILE_BASED_INDEXES]);
+    }
+    if let Some(index) = index {
+        let mut resource = SamInputResource::ofPath(path);
+        let index = HtsPath::new(index).map_err(input_error)?;
+        resource.indexPath(index.toPath().map_err(input_error)?);
+        factory.openResource(resource)
+    } else {
+        factory.openPath(path)
+    }
+    .map_err(bad_record)
+}
+
+fn run<T: Default, R: Display>(
+    args: &ParsedArguments<'_>,
+    apply: impl Fn(&mut T, &SAMRecord) -> HtsResult<()> + Copy,
+    onTraversalSuccess: impl Fn(T, Option<&str>, bool) -> HtsResult<R>,
+) -> HtsResult<()> {
+    if args.get("help") == Some("true") || args.get("version") == Some("true") {
+        return Err(unsupported("special arguments in a traversal"));
+    }
+    let info = match args.get("verbosity").unwrap_or("INFO") {
+        "INFO" | "DEBUG" => true,
+        "WARNING" | "ERROR" => false,
+        level => return Err(input_error(format!("Invalid verbosity {level}"))),
+    };
+    let mut filters = makeReadFilter(args)?;
+    let ref_source = args
+        .get("reference")
+        .map(HtsPath::new)
+        .transpose()
+        .map_err(input_error)?;
+    let ref_path = ref_source
+        .as_ref()
+        .map(IOPath::toPath)
+        .transpose()
+        .map_err(input_error)?;
+    let reference = ref_path
+        .map(crate::gatk_tool_native::initialize_reference)
+        .transpose()?;
+    let mut source = ReadsPathDataSource::new(args, ref_path)?;
+    let dict = source.getHeader().getSequenceDictionary();
+    if let Some(reference) = &reference {
+        if args.get("disable-sequence-dictionary-validation") != Some("true") {
+            let reads = dict
+                .getSequences()
+                .iter()
+                .map(|s| {
+                    (
+                        s.getSequenceName().unwrap_or_default().to_owned(),
+                        s.getSequenceLength(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            crate::sequence_dictionary_utils::validateDictionaries(
+                "reference",
+                reference,
+                "reads",
+                &reads,
+                source.has_cram,
+            )?;
+        }
+    }
+    let (regions, unmapped) = setReadTraversalBounds(args, dict)?;
+    source.setTraversalBounds(&regions, unmapped)?;
+    let mut count = T::default();
+    let total = source.traverse(&regions, unmapped, &mut filters, &mut count, apply)?;
+    if info {
+        for filter in &filters {
+            eprintln!(
+                "{} read(s) filtered by: {}{} ",
+                filter.rejected,
+                if filter.inverted { "NOT " } else { "" },
+                filter.name
+            );
+        }
+        if filters.len() > 1 {
+            let rejected = filters.iter().map(|p| p.rejected).sum::<u64>();
+            eprintln!("{rejected} total reads filtered out of {total} reads processed");
+        }
+    }
+    let result = onTraversalSuccess(count, args.get("output"), info)?;
+    println!("Tool returned:\n{result}");
+    Ok(())
+}
+
+pub(crate) fn run_os(tool: &str, argv: &[OsString]) -> ExitCode {
+    let execute = || -> HtsResult<()> {
+        let args = argv
+            .iter()
+            .map(|s| {
+                s.to_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| input_error("Non-UTF-8 read argument"))
+            })
+            .collect::<HtsResult<Vec<_>>>()?;
+        let mut specs = ARGS.to_vec();
+        specs.extend(library::ARGUMENTS.iter().map(|(spec, _)| *spec));
+        let parsed = CommandLineArgumentParser::new(&specs)
+            .parseArguments(&args)
+            .map_err(|e| Failure(1, e.to_string()))?;
+        match tool {
+            "CountReads" => run(
+                &parsed,
+                crate::count_reads_native::apply,
+                crate::count_reads_native::onTraversalSuccess,
+            ),
+            "CountBases" => run(
+                &parsed,
+                crate::count_bases_native::apply,
+                crate::count_bases_native::onTraversalSuccess,
+            ),
+            "FlagStat" => run(
+                &parsed,
+                crate::flag_stat_native::apply,
+                crate::flag_stat_native::onTraversalSuccess,
+            ),
+            _ => Err(unsupported(tool)),
+        }
+    };
+    match execute() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            if matches!(error.0, 1 | 2) {
+                eprintln!("***********************************************************************\n\nA USER ERROR has occurred: {error}\n\n***********************************************************************\nSet the system property GATK_STACKTRACE_ON_USER_EXCEPTION (--java-options '-DGATK_STACKTRACE_ON_USER_EXCEPTION=true') to print the stack trace.");
+            } else {
+                eprintln!("{error}");
+            }
+            ExitCode::from(error.0)
+        }
+    }
+}
+
+pub(crate) fn wellformedReadFilter(
+    read: &SAMRecord,
+    dictionary: &SAMSequenceDictionary,
+) -> HtsResult<bool> {
+    wellformed::test(read, dictionary)
+}

@@ -1,16 +1,21 @@
 //! ReadGroupHasFlowOrderReadFilter tests presence, not the contents of FO.
+#[cfg(feature = "htsjdk-jni")]
 use crate::{read_utils, reference_types::HtsResult, sam_record_read::ReadData};
+#[cfg(feature = "htsjdk-jni")]
 use jni::objects::JObject;
 
+#[cfg(feature = "htsjdk-jni")]
 const OWNER: &str =
     "org.broadinstitute.hellbender.engine.filters.flow.ReadGroupHasFlowOrderReadFilter";
 
 /// Both the standalone and composite predicates share this warning state.
+#[cfg(feature = "htsjdk-jni")]
 #[derive(Default)]
 pub(crate) struct ReadGroupHasFlowOrderReadFilter {
     warned: bool,
 }
 
+#[cfg(feature = "htsjdk-jni")]
 impl ReadGroupHasFlowOrderReadFilter {
     pub(crate) fn test(&mut self, read: &mut ReadData, header: &JObject) -> HtsResult<bool> {
         // The adapter resolves the read's RG against the traversal header.
@@ -33,4 +38,17 @@ impl ReadGroupHasFlowOrderReadFilter {
         }
         Ok(result)
     }
+}
+
+#[cfg(feature = "jvm-free")]
+pub(crate) fn test_native(
+    group: Option<&ruhtsjdk::htsjdk::samtools::SAMReadGroupRecord>,
+    warn: bool,
+    once: &std::sync::Once,
+) -> bool {
+    let result = group.and_then(|rg| rg.getFlowOrder()).is_some();
+    if !result && warn {
+        once.call_once(|| eprintln!("at least one of  readgroup is missing or missing a flow order."));
+    }
+    result
 }

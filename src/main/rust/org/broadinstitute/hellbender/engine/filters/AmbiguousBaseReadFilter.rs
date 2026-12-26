@@ -1,5 +1,18 @@
 //! AmbiguousBaseReadFilter argument declarations for the GATK read filter descriptor.
 
+#[cfg(feature = "jvm-free")]
+pub(crate) fn test(bases: &[u8], fraction: f64, maximum: Option<i32>) -> bool {
+    let limit = maximum.unwrap_or_else(|| (f64::from(bases.len() as i32) * fraction) as i32);
+    let mut count = 0;
+    for &base in bases {
+        if !crate::base_utils::isRegularBase(base) {
+            count += 1;
+            if count > limit { return false; }
+        }
+    }
+    true
+}
+
 #[cfg(feature = "htsjdk-jni")]
 #[allow(non_upper_case_globals)]
 pub(crate) const maxAmbiguousBaseFraction: crate::command_line_program::Argument =

@@ -1,0 +1,332 @@
+//! VariantAnnotatorEngine for a resolved list of joint-genotyping INFO
+//! annotations. The caller supplies the command's shared random stream.
+#![allow(non_snake_case)]
+
+use crate::{
+    annotation_utils_native::{formatFourDecimals, formatThreeDecimals},
+    as_qual_by_depth_native as as_qd, chromosome_counts_native as counts,
+    excess_het_native::calculateEH,
+    failure::HtsResult,
+    gatk_vcf_constants::{
+        AS_QUAL_BY_DEPTH_KEY, AS_QUAL_KEY, AS_RAW_QUAL_APPROX_KEY, AS_VARIANT_DEPTH_KEY,
+        EXCESS_HET_KEY, FISHER_STRAND_KEY, INBREEDING_COEFFICIENT_KEY, QUAL_BY_DEPTH_KEY,
+        RAW_GENOTYPE_COUNT_KEY, RAW_MAPPING_QUALITY_WITH_DEPTH_KEY, RAW_QUAL_APPROX_KEY,
+        STRAND_ODDS_RATIO_KEY, VARIANT_DEPTH_KEY,
+    },
+    genotype_gvcfs_regenotype_native::VariantAnnotatorEngine as Annotations,
+    genotype_utils_native::{
+        computeBothDiploidGenotypeCounts, computeDiploidGenotypeCounts, sampleCount,
+    },
+    inbreeding_coeff::calculateIC,
+    math_utils_native::Log10Math,
+    qual_by_depth_native as qd, rms_mapping_quality_native as mq,
+    strand_bias_test_native::getTableFromSamples,
+};
+use ruhtsjdk::htsjdk::variant::{
+    variantcontext::{VariantAttribute, VariantContext, VariantContextBuilder},
+    vcf::VCFConstants,
+};
+use rupicard_jdk::java::util::random::Random;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InfoFieldAnnotation {
+    BaseQualityRankSumTest,
+    ChromosomeCounts,
+    Coverage,
+    ExcessHet,
+    FisherStrand,
+    InbreedingCoeff,
+    MappingQualityRankSumTest,
+    ReadPosRankSumTest,
+    StrandOddsRatio,
+    RMSMappingQuality,
+    ASQualByDepth,
+    QualByDepth,
+    RawGtCount,
+}
+
+impl InfoFieldAnnotation {
+    fn getRawKeyNames(self) -> &'static [&'static str] {
+        match self {
+            Self::RMSMappingQuality => &[RAW_MAPPING_QUALITY_WITH_DEPTH_KEY],
+            Self::ASQualByDepth => &[AS_RAW_QUAL_APPROX_KEY, AS_QUAL_KEY, AS_VARIANT_DEPTH_KEY],
+            Self::ChromosomeCounts
+            | Self::QualByDepth
+            | Self::ExcessHet
+            | Self::InbreedingCoeff
+            | Self::BaseQualityRankSumTest
+            | Self::MappingQualityRankSumTest
+            | Self::ReadPosRankSumTest
+            | Self::Coverage
+            | Self::FisherStrand
+            | Self::StrandOddsRatio => &[],
+            Self::RawGtCount => &[RAW_GENOTYPE_COUNT_KEY],
+        }
+    }
+}
+
+use ruhtsjdk::htsjdk::variant::variantcontext::{Allele, VariantAttributes};
+use std::{borrow::Cow, collections::HashMap};
+
+/// Remapped alleles and the unboxed string for each original INFO value.
+pub(crate) type RawAnnotationMap<'a> = HashMap<&'a str, Vec<(&'a [Allele], Cow<'a, str>)>>;
+
+pub(crate) fn isRequestedReducibleRawKey(annotations: &[InfoFieldAnnotation], key: &str) -> bool {
+    annotations
+        .iter()
+        .any(|a| a.getRawKeyNames().contains(&key))
+}
+
+pub(crate) fn combineAnnotations(
+    infoAnnotations: &[InfoFieldAnnotation],
+    allelesList: &[Allele],
+    mut raw: RawAnnotationMap<'_>,
+) -> HtsResult<VariantAttributes> {
+    let mut combined = VariantAttributes::new();
+    for &annotation in infoAnnotations {
+        if raw.is_empty() {
+            break;
+        }
+        let keys = annotation.getRawKeyNames();
+        // Always try the primary key first. Once one is combined, all its
+        // secondary keys disappear, even if they occurred earlier in the VCF.
+        let Some(rows) = keys.iter().find_map(|&k| raw.remove(k)) else {
+            continue;
+        };
+        let value = match annotation {
+            InfoFieldAnnotation::RMSMappingQuality => {
+                mq::combineRawData(rows.iter().map(|(_, text)| text.as_ref()))?
+            }
+            InfoFieldAnnotation::RawGtCount => crate::raw_gt_count_native::combineRawData(
+                rows.iter().map(|(_, text)| text.as_ref()),
+            )?,
+            InfoFieldAnnotation::ASQualByDepth => as_qd::combineRawData(
+                allelesList,
+                rows.iter().map(|(alleles, text)| (*alleles, text.as_ref())),
+            )?,
+            _ => unreachable!("annotation without raw keys"),
+        };
+        combined.insert(keys[0].to_owned(), VariantAttribute::String(value));
+        for &key in keys {
+            raw.remove(key);
+        }
+    }
+    Ok(combined)
+}
+
+/// The list must be in the order chosen by the annotation plugin descriptor.
+/// Each annotation sees the same input, not earlier annotations' new values.
+pub struct VariantAnnotatorEngine<'a, W: FnMut(&str)> {
+    pub infoAnnotations: &'a [InfoFieldAnnotation],
+    pub keepRawCombinedAnnotations: bool,
+    pub rawAnnotationsToKeep: &'a [String],
+    pub allowOlderRawKeyValues: bool,
+    pub random: &'a mut Random,
+    pub math: Log10Math,
+    pub warnedInbreedingCoeff: bool,
+    pub warn: W,
+}
+
+impl<W: FnMut(&str)> Annotations for VariantAnnotatorEngine<'_, W> {
+    fn finalizeAnnotations(
+        &mut self,
+        vc: VariantContext,
+        originalVC: &VariantContext,
+    ) -> HtsResult<VariantContext> {
+        let mut builder = VariantContextBuilder::fromVariant(&vc);
+        for &annotation in self.infoAnnotations {
+            match annotation {
+                InfoFieldAnnotation::RMSMappingQuality => {
+                    if let Some(mq) =
+                        mq::finalizeRawData(&vc, self.allowOlderRawKeyValues, &mut self.warn)?
+                    {
+                        builder.attribute(
+                            VCFConstants::RMS_MAPPING_QUALITY_KEY,
+                            VariantAttribute::String(mq),
+                        );
+                    }
+                }
+                InfoFieldAnnotation::ASQualByDepth => {
+                    if let Some(values) =
+                        as_qd::finalizeRawData(&vc, originalVC.getAttributes(), self.random)?
+                    {
+                        for (key, value) in values {
+                            builder.attribute(key, value);
+                        }
+                    }
+                }
+                // RawGtCount.finalizeRawData returns null. Its key is
+                // still subject to the same raw attribute cleanup.
+                _ => (),
+            }
+            if !self.keepRawCombinedAnnotations {
+                for &key in annotation.getRawKeyNames() {
+                    if vc.hasAttribute(key) {
+                        builder.rmAttribute(key);
+                    }
+                }
+            }
+        }
+        if !self.keepRawCombinedAnnotations {
+            for key in [
+                AS_QUAL_KEY,
+                RAW_QUAL_APPROX_KEY,
+                VARIANT_DEPTH_KEY,
+                RAW_GENOTYPE_COUNT_KEY,
+            ] {
+                if vc.hasAttribute(key) {
+                    builder.rmAttribute(key);
+                }
+            }
+        }
+        // Restore the original values even if finalizeRawData overwrote them.
+        for key in self.rawAnnotationsToKeep {
+            if let Some(value) = vc.getAttribute(key) {
+                builder.attribute(key, value.clone());
+            }
+        }
+        builder
+            .makeOwned()
+            .map_err(|e| crate::failure::Failure(3, e.to_string()))
+    }
+
+    fn annotateContext(&mut self, vc: VariantContext, homRef: bool) -> HtsResult<VariantContext> {
+        // GenotypeGVCFs supplies no read likelihoods. RMSMappingQuality
+        // returns an empty map in this case, and RawGtCount returns null.
+        // On hom-ref records the predicate selects only rank sums and MQ.
+        if homRef {
+            return Ok(vc);
+        }
+        let mut builder = None;
+        let mut fractional = None;
+        let mut strand_tables = None;
+        let genotypes = vc.getGenotypes();
+        for (i, &annotation) in self.infoAnnotations.iter().enumerate() {
+            let result = match annotation {
+                // With no reads, coverage and rank sums leave existing INFO
+                // intact. DepthPerAlleleBySample similarly preserves AD.
+                InfoFieldAnnotation::BaseQualityRankSumTest
+                | InfoFieldAnnotation::MappingQualityRankSumTest
+                | InfoFieldAnnotation::ReadPosRankSumTest
+                | InfoFieldAnnotation::Coverage => None,
+                InfoFieldAnnotation::FisherStrand | InfoFieldAnnotation::StrandOddsRatio => {
+                    if !vc.isVariant() {
+                        continue;
+                    }
+                    let tables = match strand_tables {
+                        Some(cached) => cached,
+                        None => {
+                            let tables = getTableFromSamples(genotypes)?;
+                            strand_tables = Some(tables);
+                            tables
+                        }
+                    };
+                    let Some(tables) = tables else {
+                        continue;
+                    };
+                    let (key, value) = if annotation == InfoFieldAnnotation::FisherStrand {
+                        (
+                            FISHER_STRAND_KEY,
+                            crate::fisher_strand::native::phredForTable(tables.fisher, &self.math)?,
+                        )
+                    } else {
+                        (
+                            STRAND_ODDS_RATIO_KEY,
+                            crate::strand_odds_ratio::native::calculateSOR(tables.odds, f64::ln),
+                        )
+                    };
+                    Some((key, VariantAttribute::String(formatThreeDecimals(value))))
+                }
+                InfoFieldAnnotation::ExcessHet => {
+                    if genotypes.size() == 0 || !vc.isVariant() {
+                        continue;
+                    }
+                    // Both annotations use the full set of founders here.
+                    // Avoid evaluating the fractional GQ path early when
+                    // it could raise an exception before a later annotation.
+                    let both = genotypes.size() >= 10
+                        && self.infoAnnotations[i + 1..]
+                            .contains(&InfoFieldAnnotation::InbreedingCoeff)
+                        && genotypes
+                            .iterator()
+                            .is_ok_and(|mut g| g.all(|x| x.hasPL() || x.getGQ() >= -1));
+                    let counts = if both {
+                        let (rounded, raw) =
+                            computeBothDiploidGenotypeCounts(&vc, genotypes, &self.math)?;
+                        fractional = Some(raw);
+                        rounded
+                    } else {
+                        computeDiploidGenotypeCounts(&vc, genotypes, true, &self.math)?
+                    };
+                    let (n, score) =
+                        calculateEH(counts, sampleCount(genotypes, false)?, &self.math)?;
+                    (n >= 1).then(|| {
+                        (
+                            EXCESS_HET_KEY,
+                            VariantAttribute::String(formatFourDecimals(score)),
+                        )
+                    })
+                }
+                InfoFieldAnnotation::InbreedingCoeff => {
+                    if genotypes.size() < 10 || !vc.isVariant() {
+                        if !self.warnedInbreedingCoeff {
+                            (self.warn)(&format!(
+                                "InbreedingCoeff will not be calculated at position {}:{} and possibly subsequent; at least 10 samples must have called genotypes",
+                                vc.getContig(), vc.getStart()
+                            ));
+                            self.warnedInbreedingCoeff = true;
+                        }
+                        continue;
+                    }
+                    let t = match fractional.take() {
+                        Some(counts) => counts,
+                        None => computeDiploidGenotypeCounts(&vc, genotypes, false, &self.math)?,
+                    };
+                    let n = sampleCount(genotypes, true)?;
+                    let f = calculateIC(t.getRefs(), t.getHets(), t.getHoms(), n);
+                    if n < 10 {
+                        if !self.warnedInbreedingCoeff {
+                            (self.warn)("InbreedingCoeff will not be calculated for at least one position; at least 10 samples must have called genotypes");
+                            self.warnedInbreedingCoeff = true;
+                        }
+                        continue;
+                    }
+                    Some((
+                        INBREEDING_COEFFICIENT_KEY,
+                        VariantAttribute::String(formatFourDecimals(f)),
+                    ))
+                }
+                InfoFieldAnnotation::ChromosomeCounts => {
+                    let mut fields = counts::annotate(&vc)?;
+                    for &key in counts::getKeyNames() {
+                        if let Some(value) = fields.remove(key) {
+                            builder
+                                .get_or_insert_with(|| VariantContextBuilder::fromVariant(&vc))
+                                .attribute(key, value);
+                        }
+                    }
+                    continue;
+                }
+                InfoFieldAnnotation::RMSMappingQuality | InfoFieldAnnotation::RawGtCount => None,
+                InfoFieldAnnotation::QualByDepth => qd::annotate(&vc, self.random)?
+                    .map(|value| (QUAL_BY_DEPTH_KEY, VariantAttribute::String(value))),
+                InfoFieldAnnotation::ASQualByDepth => {
+                    as_qd::finalizeRawData(&vc, vc.getAttributes(), self.random)?
+                        .and_then(|mut map| map.remove(AS_QUAL_BY_DEPTH_KEY))
+                        .map(|value| (AS_QUAL_BY_DEPTH_KEY, value))
+                }
+            };
+            if let Some((key, value)) = result {
+                builder
+                    .get_or_insert_with(|| VariantContextBuilder::fromVariant(&vc))
+                    .attribute(key, value);
+            }
+        }
+        match builder {
+            None => Ok(vc),
+            Some(b) => b
+                .makeOwned()
+                .map_err(|e| crate::failure::Failure(3, e.to_string())),
+        }
+    }
+}

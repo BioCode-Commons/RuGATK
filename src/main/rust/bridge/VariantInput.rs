@@ -1,8 +1,14 @@
-//! Host the original HTSJDK variant reader in a JVM isolated from other library callers.
+//! The native build omits the Java host and its release manifests.
+#[cfg(feature = "htsjdk-jni")]
 mod reference_jvm;
+#[cfg(feature = "htsjdk-jni")]
+mod variant_records;
+#[cfg(not(feature = "htsjdk-jni"))]
+#[path = "variant_records/native.rs"]
 mod variant_records;
 use std::{env, process::ExitCode};
 
+#[cfg(feature = "htsjdk-jni")]
 fn include_genomicsdb(lock: &mut String, args: &[std::ffi::OsString]) {
     // Argument files may also name a GenomicsDB workspace indirectly.
     if args.iter().any(|raw| {
@@ -15,6 +21,30 @@ fn include_genomicsdb(lock: &mut String, args: &[std::ffi::OsString]) {
     }
 }
 
+#[cfg(not(feature = "htsjdk-jni"))]
+fn main() -> ExitCode {
+    let mut args = env::args_os().skip(1);
+    let Some(mode) = args.next() else { return ExitCode::FAILURE };
+    if mode == "records" {
+        return match variant_records::run(args.collect()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(message) => {
+                eprintln!("{message}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    #[cfg(feature = "jvm-free")]
+    if mode == "GenomicsDBImport" || mode == "GenotypeGVCFs" {
+        let status = gatk_rs::main_program::mainEntry();
+        // Match NativeMain after command-owned resources have been released.
+        return unsafe { gatk_rs::main_program::finish_cli(status) };
+    }
+    eprintln!("{} is not available in the JVM-free variant worker", mode.to_string_lossy());
+    ExitCode::from(69)
+}
+
+#[cfg(feature = "htsjdk-jni")]
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let Some((mode, args)) = args.split_first() else {

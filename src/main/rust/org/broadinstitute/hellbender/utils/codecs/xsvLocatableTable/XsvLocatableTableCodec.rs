@@ -306,9 +306,9 @@ impl XsvLocatableTableCodec {
             return Ok(None);
         }
         self.seen = true;
-        let mut int = |i| {
+        let int = |i| {
             let value: &String = &values[i];
-            parseInt(env,value).map_err(|_|Failure(2,format!("Unknown file is malformed: Could not convert value (For input string: \"{value}\") from input file into a number for Data Source: {}",self.config.name)))
+            parseInt(value).map_err(|_|Failure(2,format!("Unknown file is malformed: Could not convert value (For input string: \"{value}\") from input file into a number for Data Source: {}",self.config.name)))
         };
         let [c, s, e] = self.columns;
         let start = int(s)?;

@@ -144,16 +144,16 @@ impl Decoder {
                     let line = lines.take(env)?.unwrap();
                     env.with_local_frame(12, |env| match codec {
                         GatkCodec::RefSeq => {
-                            Ok(refseq_codec::decodeLoc(env, &line, name)?.map(Into::into))
+                            Ok(refseq_codec::decodeLoc(&line, name)?.map(Into::into))
                         }
-                        GatkCodec::SplitRead => crate::sr_codec::decode(env, &line),
-                        GatkCodec::PairedEnd => crate::pe_codec::decode(env, &line),
-                        GatkCodec::SiteDepth => crate::sd_codec::decode(env, &line),
-                        GatkCodec::ReadDepth => crate::rd_codec::decode(env, &line),
-                        GatkCodec::Baf => crate::baf_codec::decode(env, &line),
+                        GatkCodec::SplitRead => crate::sr_codec::decode(&line),
+                        GatkCodec::PairedEnd => crate::pe_codec::decode(&line),
+                        GatkCodec::SiteDepth => crate::sd_codec::decode(&line),
+                        GatkCodec::ReadDepth => crate::rd_codec::decode(&line),
+                        GatkCodec::Baf => crate::baf_codec::decode(&line),
                         GatkCodec::Table => crate::table_codec::decode(&line),
-                        GatkCodec::Count => crate::count_codec::decode(env, &line),
-                        GatkCodec::Pileup => crate::pileup_codec::decodeLoc(env, &line),
+                        GatkCodec::Count => crate::count_codec::decode(&line),
+                        GatkCodec::Pileup => crate::pileup_codec::decodeLoc(&line),
                         _ => unreachable!("stateful codecs have their own decoder"),
                     })?
                 }

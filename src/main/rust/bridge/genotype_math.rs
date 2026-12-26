@@ -1,4 +1,5 @@
 //! Reuse one external-library JVM in a Rust helper process per calling thread.
+#[cfg(not(feature = "jvm-free"))]
 use std::{
     cell::RefCell,
     env,
@@ -8,12 +9,14 @@ use std::{
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
 };
 
+#[cfg(not(feature = "jvm-free"))]
 struct Session {
     child: Child,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
 }
 
+#[cfg(not(feature = "jvm-free"))]
 impl Session {
     fn start() -> Result<Self, String> {
         let worker = match env::var_os("RUGATK_GENOTYPE_MATH_BIN") {
@@ -79,6 +82,7 @@ impl Session {
     }
 }
 
+#[cfg(not(feature = "jvm-free"))]
 impl Drop for Session {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -86,10 +90,17 @@ impl Drop for Session {
     }
 }
 
+#[cfg(not(feature = "jvm-free"))]
 thread_local! {
     static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
 }
 
+#[cfg(feature = "jvm-free")]
+fn evaluate(command: &str, _: impl IntoIterator<Item = i32>) -> Result<String, String> {
+    Err(format!("Genotype math operation {command} is not available in the JVM-free build"))
+}
+
+#[cfg(not(feature = "jvm-free"))]
 fn evaluate(command: &str, args: impl IntoIterator<Item = i32>) -> Result<String, String> {
     let mut request = command.to_owned();
     for value in args {
@@ -128,6 +139,10 @@ fn integer(command: &str, args: impl IntoIterator<Item = i32>) -> Result<i64, St
 }
 
 pub(crate) fn binomial(n: i32, k: i32) -> Result<i64, String> {
+    #[cfg(feature = "jvm-free")]
+    return commons_math::combinatorics::binomial_coefficient(n, k)
+        .map_err(|e| format!("binomialCoefficient({n}, {k}): {e:?}"));
+    #[cfg(not(feature = "jvm-free"))]
     integer("binomial", [n, k])
 }
 

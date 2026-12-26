@@ -5,6 +5,7 @@ use crate::{
     gatk_vcf_header_lines::GATKVCFHeaderLines, reference_types::HtsResult,
 };
 use jni::{objects::JObject, JNIEnv};
+use rupicard_jdk::java::lang::math;
 
 pub fn getAppropriateVCFInfoHeaders<'j>(
     env: &mut JNIEnv<'j>,
@@ -86,14 +87,7 @@ fn calculateMLEAlleleFrequencies<'j>(
         let count = invoke!(env, ac, "intValue", "()I", &[])?.i()?;
         // The original Math.min propagates NaN, including when AN and AC are both zero.
         let raw = f64::from(count) / (AN as f64);
-        let freq = env
-            .call_static_method(
-                "java/lang/Math",
-                "min",
-                "(DD)D",
-                &[1.0f64.into(), raw.into()],
-            )?
-            .d()?;
+        let freq = math::min_f64(1.0, raw);
         let value = env
             .call_static_method(
                 "java/lang/Double",
@@ -115,10 +109,8 @@ fn calculateMLEAlleleFrequencies<'j>(
     Ok(frequencies)
 }
 
-fn alleleQual(env: &mut JNIEnv, p: f64) -> HtsResult<i32> {
-    Ok(env
-        .call_static_method("java/lang/Math", "round", "(D)J", &[(p * -10.0).into()])?
-        .j()? as i32)
+fn alleleQual(p: f64) -> i32 {
+    math::round_f64(p * -10.0) as i32
 }
 
 impl CallAttributes {
@@ -152,19 +144,18 @@ impl CallAttributes {
                 forEach(env, allAllelesToUse, |env, a| {
                     if invoke!(env, a, "isNonReference", "()Z", &[])?.z()? {
                         let p = AFresult.getLog10PosteriorOfAlleleAbsent(env, a)?;
-                        perAlleleQuals.push(alleleQual(env, p)?);
+                        perAlleleQuals.push(alleleQual(p));
                     }
                     Ok(())
                 })?;
             } else {
-                perAlleleQuals.push(alleleQual(env, AFresult.log10ProbOnlyRefAlleleExists())?);
+                perAlleleQuals.push(alleleQual(AFresult.log10ProbOnlyRefAlleleExists()));
             }
             let values = env.new_object("java/util/ArrayList", "()V", &[])?;
             for q in perAlleleQuals {
-                // The second Math.round takes a float after unboxing Integer.
-                let rounded = env
-                    .call_static_method("java/lang/Math", "round", "(F)I", &[(q as f32).into()])?
-                    .i()?;
+                // Java promotes this integer to float for Math.round(float).
+                // It is already integral after the conversion, even beyond 2^24.
+                let rounded = (q as f32) as i32;
                 let boxed = integer(env, rounded)?;
                 let boxed = env.auto_local(boxed);
                 invoke!(
@@ -556,14 +547,7 @@ fn extractPNoAltFromPosteriors(
     }
     fn capped(env: &mut JNIEnv, a: &[f64]) -> HtsResult<f64> {
         let phred = phredSum(env, a)?;
-        Ok(env
-            .call_static_method(
-                "java/lang/Math",
-                "max",
-                "(DD)D",
-                &[0.0_f64.into(), phred.into()],
-            )?
-            .d()?)
+        Ok(math::max_f64(0.0, phred))
     }
 
     let span = env

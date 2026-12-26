@@ -1,5 +1,11 @@
 //! MateDistantReadFilter argument declarations for the GATK read filter descriptor.
 
+#[cfg(feature = "jvm-free")]
+pub(crate) fn test(read: &ruhtsjdk::htsjdk::samtools::SAMRecord, distance: i32) -> bool {
+    read.getAlignmentStart().wrapping_sub(read.getMateAlignmentStart()).wrapping_abs() >= distance
+        || read.getReferenceName() != read.getMateReferenceName()
+}
+
 #[cfg(feature = "htsjdk-jni")]
 #[allow(non_upper_case_globals)]
 pub(crate) const mateTooDistantLength: crate::command_line_program::Argument =

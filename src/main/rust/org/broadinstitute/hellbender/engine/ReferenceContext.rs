@@ -18,6 +18,7 @@ pub struct ReferenceContext<'a, 'j> {
     interval: Option<SimpleInterval>,
     window: Option<SimpleInterval>,
     cachedSequence: Option<AutoLocal<'j, JByteArray<'j>>>,
+    traversalLength: Option<&'a std::cell::RefCell<Option<(String, i32)>>>,
 }
 fn interval_error(e: IntervalError) -> Failure {
     Failure(3, e.to_string())
@@ -58,7 +59,17 @@ impl<'a, 'j> ReferenceContext<'a, 'j> {
             window: interval.clone(),
             interval,
             cachedSequence: None,
+            traversalLength: None,
         }
+    }
+
+    /// Only the file-backed CLI traversal owns a fixed, read-only dictionary.
+    /// The slot belongs to that traversal and stores no Java references.
+    pub(crate) fn useTraversalLength(
+        &mut self,
+        slot: &'a std::cell::RefCell<Option<(String, i32)>>,
+    ) {
+        self.traversalLength = Some(slot);
     }
 
     pub fn windowed(
@@ -278,6 +289,13 @@ impl<'a, 'j> ReferenceContext<'a, 'j> {
         Ok(end.min(self.getContigLength(env, contig)?))
     }
     fn getContigLength(&self, env: &mut JNIEnv, contig: &str) -> HtsResult<i32> {
+        if let Some(slot) = self.traversalLength {
+            if let Some((name, length)) = slot.borrow().as_ref() {
+                if name == contig {
+                    return Ok(*length);
+                }
+            }
+        }
         let sequence = self.sequence(env, contig)?;
         if sequence.is_null() {
             return Err(Failure(
@@ -288,9 +306,13 @@ impl<'a, 'j> ReferenceContext<'a, 'j> {
             ));
         }
         let sequence = env.auto_local(sequence);
-        Ok(env
+        let length = env
             .call_method(&sequence, "getSequenceLength", "()I", &[])?
-            .i()?)
+            .i()?;
+        if let Some(slot) = self.traversalLength {
+            slot.replace(Some((contig.to_owned(), length)));
+        }
+        Ok(length)
     }
     pub fn getBase(&mut self, env: &mut JNIEnv<'j>) -> HtsResult<i8> {
         let bases = self.getBases(env)?;

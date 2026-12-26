@@ -15,13 +15,27 @@ name = "gatk-rs"
 path = "src/main/rust/bridge/NativeMain.rs"
 
 [features]
+gkl-bgzf = ["jvm-free", "ruhtsjdk/scoped-bgzf"]
+htsjdk-libdeflate = ["gkl-bgzf"]
+rust-query = ["jvm-free"]
+rust-import = ["native-import-cli","dep:rugatk-genomicsdb"]
 default = ["genotype-jni", "htsjdk-jni"]
-htsjdk-jni = ["dep:jni"]
+jvm-free = ["native-import-cli", "native-genotypes"]
+htsjdk-jni = ["dep:jni", "native-genotypes"]
+native-genomicsdb = ["dep:ruhtsjdk", "dep:rugatk-genomicsdb"]
+native-import-cli = ["native-genomicsdb", "dep:rupicard-barclay", "dep:rupicard-jdk"]
+native-genotypes = ["dep:commons-math", "dep:rupicard-core", "dep:rupicard-jdk", "dep:ruhtsjdk"]
 genotype-jni = ["dep:jni"]
 jdk-math = ["dep:jni"]
 
 [dependencies]
+rugatk-genomicsdb = { path = "GenomicsDB", optional = true }
+commons-math = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "bccd1d9c8f1e144707a87af2ab66259d303361de", optional = true }
 jni = { version = "=0.21.1", optional = true, features = ["invocation"] }
+rupicard-barclay = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "bccd1d9c8f1e144707a87af2ab66259d303361de", optional = true }
+rupicard-core = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "bccd1d9c8f1e144707a87af2ab66259d303361de", optional = true }
+rupicard-jdk = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "bccd1d9c8f1e144707a87af2ab66259d303361de", optional = true }
+ruhtsjdk = { git = "https://github.com/BioCode-Commons/RuHTSJDK.git", rev = "d17c3722e1a3f35a59b7432b54e2d4d8e443699e", optional = true }
 
 [[bin]]
 name = "gatk-genotype-math"
@@ -41,7 +55,7 @@ required-features = ["htsjdk-jni"]
 [[bin]]
 name = "gatk-variant-input"
 path = "src/main/rust/bridge/VariantInput.rs"
-required-features = ["htsjdk-jni"]
+required-features = ["native-genotypes"]
 
 [[bin]]
 name = "gatk-read-input"

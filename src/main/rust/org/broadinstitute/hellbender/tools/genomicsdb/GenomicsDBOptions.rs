@@ -1,7 +1,7 @@
 //! Immutable GenomicsDB export settings for the feature reader.
 #![allow(non_snake_case)]
 pub use crate::genomicsdb_argument_collection::GenomicsDBArgumentCollection;
-use crate::reference_types::{Failure, HtsResult};
+use crate::failure::{Failure, HtsResult};
 
 // GenotypeCalculationArgumentCollection defaults in GATK 4.7.0.0.
 pub const DEFAULT_MAX_ALTERNATE_ALLELES: i32 = 6;

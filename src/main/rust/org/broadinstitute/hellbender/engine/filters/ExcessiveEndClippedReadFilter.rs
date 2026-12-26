@@ -1,5 +1,14 @@
 //! ExcessiveEndClippedReadFilter argument declarations for the GATK read filter descriptor.
 
+#[cfg(feature = "jvm-free")]
+pub(crate) fn test(cigar: &ruhtsjdk::htsjdk::samtools::Cigar, maximum: i32) -> bool {
+    let elements = cigar.getCigarElements();
+    let left = elements.iter().take_while(|e| e.getOperator().isClipping())
+        .fold(0i32, |n, e| n.wrapping_add(e.getLength()));
+    left <= maximum && elements.iter().rev().take_while(|e| e.getOperator().isClipping())
+        .fold(0i32, |n, e| n.wrapping_add(e.getLength())) <= maximum
+}
+
 #[cfg(feature = "htsjdk-jni")]
 #[allow(non_upper_case_globals)]
 pub(crate) const maxClippedBases: crate::command_line_program::Argument =

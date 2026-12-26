@@ -1,8 +1,5 @@
 //! GENCODE field names and enumerated values from GATK 4.7.0.0.
 #![allow(non_snake_case, non_camel_case_types)]
-use crate::reference_types::{text, Failure, HtsResult};
-use jni::JNIEnv;
-use std::{collections::HashMap, sync::OnceLock};
 
 pub const GENE_ID: &str = "gene_id";
 pub const TRANSCRIPT_ID: &str = "transcript_id";
@@ -35,6 +32,14 @@ pub mod GencodeOptionalFields {
     pub const HGNC_ID: &str = "hgnc_id";
     pub const MGI_ID: &str = "mgi_id";
 }
+
+#[cfg(feature = "htsjdk-jni")]
+pub use lookup_tables::*;
+#[cfg(feature = "htsjdk-jni")]
+mod lookup_tables {
+use crate::reference_types::{text, Failure, HtsResult};
+use jni::JNIEnv;
+use std::{collections::HashMap, sync::OnceLock};
 
 // Java builds each enum's lookup table once using the default locale at class
 // initialization; later queries use the default locale at the time of the call.
@@ -312,3 +317,4 @@ field_enum! { RemapTargetStatus {
     NONOVERLAP => "nonOverlap",
 } }
 lookup!(RemapTargetStatus);
+}

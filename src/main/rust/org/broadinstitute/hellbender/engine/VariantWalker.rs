@@ -1,4 +1,7 @@
 //! Shared local VCF input and argument handling for native variant walkers.
+#[cfg(all(feature = "native-genotypes", not(feature = "htsjdk-jni")))]
+#[path = "VariantWalker/native.rs"]
+pub(crate) mod native;
 use crate::{htsjdk_io, simple_interval::SimpleInterval};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
@@ -98,7 +101,9 @@ pub(crate) fn parse_traversal_interval(
         let pos = coordinate(bounds)?;
         (pos, pos)
     };
-    if start < 1 || start > end || end > *length {
+    // GenomeLocParser.validateGenomeLoc omits the upper bound check for
+    // unknown lengths in a dictionary inferred from a feature index.
+    if start < 1 || start > end || (*length != 0 && end > *length) {
         return Err(format!("interval outside contig or reversed: {spec}"));
     }
     Ok(SimpleInterval::new(Some(contig), start, end)?)

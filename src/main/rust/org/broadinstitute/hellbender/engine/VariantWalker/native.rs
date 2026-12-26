@@ -1,0 +1,288 @@
+//! Local JVM-free VariantWalker traversal through the pinned RuHTSJDK reader.
+#![allow(non_snake_case)]
+use crate::{
+    failure::{Failure, HtsResult},
+    simple_interval::SimpleInterval,
+};
+use ruhtsjdk::htsjdk::{
+    samtools::util::Locatable,
+    variant::vcf::{VCFHeader, VCFStreamCursor, VCFStreamReader, VCFStreamRecord},
+};
+use std::{collections::BTreeMap, ffi::OsStr, path::Path, process::ExitCode};
+
+pub(crate) fn user(error: impl ToString) -> Failure {
+    Failure(2, error.to_string())
+}
+
+pub(crate) fn report(result: HtsResult<()>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            if matches!(err.0, 1 | 2) {
+                let rule =
+                    "***********************************************************************";
+                eprintln!("{rule}\n\nA USER ERROR has occurred: {}\n\n{rule}", err.1);
+                eprintln!("Set the system property GATK_STACKTRACE_ON_USER_EXCEPTION (--java-options '-DGATK_STACKTRACE_ON_USER_EXCEPTION=true') to print the stack trace.");
+            } else {
+                eprintln!("{}", err.1);
+            }
+            ExitCode::from(err.0)
+        }
+    }
+}
+
+/// Arguments shared by these local walkers. Unsupported engine options
+/// are rejected before opening inputs, never sent to a Java executable.
+pub(crate) fn arguments<'a, T: AsRef<OsStr>>(
+    args: &'a [T],
+    mut set: impl FnMut(&str, &'a str) -> HtsResult<()>,
+) -> HtsResult<Vec<&'a str>> {
+    // Barclay checks tagged option syntax before binding any values. An
+    // equals sign in an option name is not a value separator. Keep ordinary
+    // argv borrowed, including paths that happen to contain '='.
+    #[cfg(feature = "native-import-cli")]
+    if args.iter().any(|arg| {
+        let bytes = arg.as_ref().as_encoded_bytes();
+        bytes.first() == Some(&b'-') && bytes.contains(&b'=')
+    }) {
+        use rupicard_barclay::argparser::tagged_argument_parser::TaggedArgumentParser;
+        let raw = args
+            .iter()
+            .map(|arg| {
+                arg.as_ref()
+                    .to_str()
+                    .map(str::to_owned)
+                    .ok_or("Invalid UTF-8 argument")
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        TaggedArgumentParser::default()
+            .preprocessTaggedOptions(&raw)
+            .map_err(|error| Failure(1, error.message))?;
+    }
+    let mut intervals = Vec::new();
+    let mut tokens = args
+        .iter()
+        .map(|s| s.as_ref().to_str().ok_or("Invalid UTF-8 argument"));
+    while let Some(token) = tokens.next() {
+        let token = token?;
+        let (name, value) = match token.split_once('=') {
+            Some(pair) => pair,
+            None => (
+                token,
+                tokens
+                    .next()
+                    .ok_or_else(|| format!("Missing value for {token}"))??,
+            ),
+        };
+        match name.trim_start_matches('-') {
+            "L" | "intervals" => intervals.push(value),
+            "QUIET" if matches!(value, "true" | "false") => {}
+            "verbosity" if matches!(value, "ERROR" | "WARNING" | "INFO" | "DEBUG") => {}
+            _ if name.starts_with('-') => set(name.trim_start_matches('-'), value)?,
+            _ => return Err(format!("Unexpected argument {name}").into()),
+        }
+    }
+    Ok(intervals)
+}
+
+pub(crate) fn set_once<'a>(
+    slot: &mut Option<&'a str>,
+    name: &str,
+    value: &'a str,
+) -> HtsResult<()> {
+    if slot.replace(value).is_some() {
+        return Err(format!("Argument {name} was specified more than once").into());
+    }
+    Ok(())
+}
+
+pub(crate) fn open(path: &str, indexed: bool) -> HtsResult<VCFStreamReader> {
+    let path = Path::new(path);
+    if !path.exists() {
+        let absolute = std::path::absolute(path).map_err(user)?;
+        return Err(user(format!(
+            "Couldn't read file file://{}. Error was: It doesn't exist.",
+            absolute.display()
+        )));
+    }
+    VCFStreamReader::openWithRequirement(path, None, indexed).map_err(user)
+}
+
+pub(crate) fn invalid_interval(spec: &str, lengths: &BTreeMap<String, i32>) -> Failure {
+    const PREFIX: &str = "Badly formed genome unclippedLoc: ";
+    if let Some((contig, bounds)) = spec.rsplit_once(':') {
+        if let Some(length) = lengths.get(contig) {
+            let parse = |raw: &str| {
+                let digits = raw.replace(',', "");
+                digits.parse::<i32>().map_err(|_| user(format!(
+                    "{PREFIX}Failed to parse Genome Location string: {spec}: For input string: \"{digits}\""
+                )))
+            };
+            let coords = if let Some((a, b)) = bounds.split_once('-') {
+                parse(a).and_then(|start| parse(b).map(|end| (start, end)))
+            } else if let Some(a) = bounds.strip_suffix('+') {
+                parse(a).map(|start| (start, *length))
+            } else {
+                parse(bounds).map(|position| (position, position))
+            };
+            let (start, end) = match coords {
+                Err(error) => return error,
+                Ok(pair) => pair,
+            };
+            if start < 1 || start > end {
+                return user(format!("{PREFIX}Failed to parse Genome Location string: {spec}: Invalid interval. Contig:{contig} start:{start} end:{end}"));
+            }
+            if end > *length {
+                return user(format!("{PREFIX}Parameters to GenomeLocParser are incorrect:The genome loc coordinates {start}-{end} exceed the contig size ({length})"));
+            }
+        }
+    }
+    user(format!(
+        "{PREFIX}Query interval \"{spec}\" is not valid for this input."
+    ))
+}
+
+/// Default UNION and ALL interval merging. Query the index, preserving
+/// dictionary order and suppressing records spanning two requested intervals.
+pub(crate) fn intervals(header: &VCFHeader, specs: &[&str]) -> HtsResult<Vec<SimpleInterval>> {
+    let mut collection =
+        crate::interval_argument_collection_native::IntervalArgumentCollection::default();
+    collection.intervalStrings.extend_from_slice(specs);
+    collection.parseIntervals(header)
+}
+
+pub(crate) type Cursor<'a> = VCFStreamCursor<'a>;
+
+pub(crate) fn cursor<'a>(
+    reader: &'a mut VCFStreamReader,
+    range: Option<&SimpleInterval>,
+) -> HtsResult<Cursor<'a>> {
+    match range {
+        Some(i) => reader.query(i.getContig(), i.getStart(), i.getEnd()),
+        None => reader.iterator(),
+    }
+    .map_err(user)
+}
+
+pub(crate) fn overlaps_previous(previous: Option<&SimpleInterval>, vc: &VCFStreamRecord) -> bool {
+    previous.is_some_and(|last| {
+        Some(last.getContig()) == vc.getContig()
+            && last.getStart() <= vc.getEnd()
+            && last.getEnd() >= vc.getStart()
+    })
+}
+
+/// Borrow only the current record. GenomicsDB provides the site projection
+/// before INFO and sample formatting, so consumers can request just alleles.
+pub(crate) enum VariantSite<'a> {
+    Local(&'a VCFStreamRecord),
+    #[cfg(feature = "jvm-free")]
+    Combined(rugatk_genomicsdb::query_operations::variant_operations::Site<'a>),
+}
+
+pub(crate) fn traverse(
+    input: &str,
+    specs: &crate::interval_argument_collection_native::IntervalArgumentCollection<'_>,
+    reference: Option<&str>,
+    mut apply: impl FnMut(VariantSite<'_>) -> std::io::Result<()>,
+) -> HtsResult<Vec<SimpleInterval>> {
+    #[cfg(feature = "jvm-free")]
+    if let Some(workspace) = input.strip_prefix("gendb://") {
+        return traverseGenomicsDB(Path::new(workspace), specs, reference, apply);
+    }
+    let reference = reference
+        .map(crate::reference_context_native::ReferenceContext::new)
+        .transpose()?;
+    let mut reader = open(input, specs.intervalsSpecified())?;
+    #[cfg(feature = "native-import-cli")]
+    if let Some(reference) = &reference {
+        validateReference(reference, reader.getHeader())?;
+    }
+    let ranges = specs.parseIntervals(reader.getHeader())?;
+    let mut previous = None;
+    for i in 0..ranges.len().max(1) {
+        for row in cursor(&mut reader, ranges.get(i))? {
+            let variant = row.map_err(user)?;
+            if !overlaps_previous(previous, &variant) {
+                apply(VariantSite::Local(&variant)).map_err(user)?;
+            }
+        }
+        previous = ranges.get(i);
+    }
+    reader.close().map_err(user)?;
+    if let Some(reference) = reference {
+        reference.close()?;
+    }
+    Ok(ranges)
+}
+
+#[cfg(feature = "native-import-cli")]
+fn validateReference(
+    reference: &crate::reference_context_native::ReferenceContext,
+    header: &VCFHeader,
+) -> HtsResult<()> {
+    use crate::{gatk_tool_native::sequences, sequence_dictionary_utils::validateDictionaries};
+    if let Some(dict) = header.getSequenceDictionary().map_err(user)? {
+        validateDictionaries(
+            "reference",
+            &sequences(reference.getSequenceDictionary()?)?,
+            "features",
+            &sequences(&dict)?,
+            false,
+        )?;
+    }
+    Ok(())
+}
+
+/// One visit per combined gVCF range, including reference blocks.
+#[cfg(feature = "jvm-free")]
+fn traverseGenomicsDB(
+    workspace: &Path,
+    specs: &crate::interval_argument_collection_native::IntervalArgumentCollection<'_>,
+    reference: Option<&str>,
+    mut apply: impl FnMut(VariantSite<'_>) -> std::io::Result<()>,
+) -> HtsResult<Vec<SimpleInterval>> {
+    use crate::{
+        feature_data_source_native::getGenomicsDBFeatureReader,
+        genomicsdb_options::GenomicsDBOptions, reference_context_native::ReferenceContext,
+    };
+    use ruhtsjdk::htsjdk::variant::vcf::VCFIteratorBuilder;
+    let path = reference
+        .ok_or_else(|| user("You must provide a reference if you want to load from GenomicsDB"))?;
+    let reference = ReferenceContext::new(path)?;
+    let options = GenomicsDBOptions::withArguments(Some(path), Default::default())?;
+    let reader = getGenomicsDBFeatureReader(workspace, options)?;
+    let stream = reader.headerStream().map_err(user)?;
+    let rows = VCFIteratorBuilder::new().open(stream).map_err(user)?;
+    validateReference(&reference, rows.getHeader())?;
+    let ranges = specs.parseIntervals(rows.getHeader())?;
+    let mut visit =
+        |config: &rugatk_genomicsdb::genomicsdb::query_variants::ExportConfiguration,
+         contig: &str,
+         start: i32,
+         end: i32|
+         -> HtsResult<()> {
+            let meta = config.metadata(contig).map_err(user)?;
+            config
+                .visit_sites(&meta, contig, start.into(), end.into(), |site| {
+                    apply(VariantSite::Combined(site))
+                })
+                .map_err(|e| Failure(3, e.to_string()))
+        };
+    if ranges.is_empty() {
+        for (config, range) in reader.whole_partitions() {
+            let range = range.ok_or_else(|| Failure(69, "Expected a contig partition".into()))?;
+            visit(config, range.getContig(), range.getStart(), range.getEnd())?;
+        }
+    } else {
+        // Each GenomicsDB query clips both ends to its requested range.
+        // The ranges have already been sorted and made disjoint.
+        for range in &ranges {
+            for (config, contig, start, end) in reader.partitions_for(range) {
+                visit(config, contig, start, end)?;
+            }
+        }
+    }
+    reference.close()?;
+    Ok(ranges)
+}

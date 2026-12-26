@@ -12,6 +12,28 @@ The Rust backend includes the `ReblockGVCF` command. The library implements part
 
 ## Build and run
 
+### Local commands without a JVM
+
+On Linux x86-64, build the standalone executable with Rust, a C toolchain and zlib development files. The Python launcher uses a separate target directory so the two builds can coexist.
+
+```sh
+cargo build --release --locked --target-dir target/jvm-free --bin gatk-rs \
+  --no-default-features --features jvm-free,rugatk-genomicsdb/fast-deflate,rugatk-genomicsdb/fast-inflate
+RUGATK_BACKEND=jvm-free python3 gatk --list
+```
+
+This backend runs local commands with selected options and has no Java fallback. Set `RUGATK_BIN` to select a different executable. The [GenomicsDB subset](GenomicsDB/README.md) covers new single-interval germline workspaces and joint genotyping. It uses Rust implementations of the storage and query operations.
+
+For the GATK BGZF encoders, append `,htsjdk-libdeflate` to the feature list and set `GKL_DIR` to a directory containing these three files. The build checks their SHA-256 digests.
+
+* `igzip_lib.h` from `src/main/native/compression/isa-l-master/include/` in GKL 0.9.1
+* `libgkl_compression.so` from `com/intel/gkl/native/` in the GATK 4.7.0.0 local JAR
+* `libjlibdeflate.so` from `native/linux-x86_64/` in the same JAR
+
+Keep the two shared libraries beside the executable or in the original build directory specified by `GKL_DIR`. Compressed output can differ with other encoders.
+
+### Java compatibility backend
+
 Use a Rust toolchain and JDK 17. Set `GATK_LOCAL_JAR` to the absolute path of the official local jar from the [GATK release](https://github.com/broadinstitute/gatk/releases/tag/4.7.0.0).
 
 ```sh

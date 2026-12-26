@@ -1,14 +1,10 @@
 //! RefSeqCodec.decodeLoc(LineIterator). Indexing does not call RefSeqCodec.decode(String).
 #![allow(non_snake_case)]
 use crate::{
-    reference_types::{Failure, HtsResult},
+    failure::{Failure, HtsResult},
     simple_interval::SimpleInterval,
 };
-pub(crate) fn decodeLoc(
-    env: &mut jni::JNIEnv,
-    line: &str,
-    path: &str,
-) -> HtsResult<Option<SimpleInterval>> {
+pub(crate) fn decodeLoc(line: &str, path: &str) -> HtsResult<Option<SimpleInterval>> {
     if line.starts_with('#') {
         return Ok(None);
     }
@@ -21,8 +17,8 @@ pub(crate) fn decodeLoc(
     if fields.len() < 16 {
         return Err(Failure(2,format!("Error while trying to create index for {path}. Error was: htsjdk.tribble.TribbleException: RefSeq (decodeLoc) : Unable to parse line -> {line}, we expected at least 16 columns, we saw {}",fields.len())));
     }
-    let mut parse = |value: &str| {
-        crate::feature_codec::parseInt(env, value).map_err(|_| {
+    let parse = |value: &str| {
+        crate::feature_codec::parseInt(value).map_err(|_| {
             Failure(
                 2,
                 format!("Unknown file is malformed: Could not parse location from line: {line}"),

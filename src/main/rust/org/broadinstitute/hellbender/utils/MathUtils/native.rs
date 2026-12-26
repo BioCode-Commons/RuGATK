@@ -1,0 +1,90 @@
+//! MathUtils reductions used by native genotyping. The caller supplies the
+//! scalar implementation so one calculation uses the same arithmetic throughout.
+#![allow(non_snake_case)]
+use crate::failure::{Failure, HtsResult};
+
+/// The reciprocal of the rounded ln(10) differs from a rounded log10(e).
+pub fn log10OneMinusPow10(a: f64, exp: fn(f64) -> f64) -> f64 {
+    use std::f64::consts::LN_10;
+    if a > 0.0 {
+        return f64::NAN;
+    }
+    if a == 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    crate::natural_log_utils_native::log1mexp(a * LN_10, exp) * (1.0 / LN_10)
+}
+
+#[derive(Clone, Copy)]
+pub struct Log10Math {
+    pub exp: fn(f64) -> f64,
+    pub log10: fn(f64) -> f64,
+    pub pow10: fn(f64) -> f64,
+    pub factorialLog: fn(u32) -> f64,
+}
+
+/// SSE is part of the x86-64 ABI. Use the same estimate as the Java 17
+/// x86 log10 range reduction, which can differ from a rounded division.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub fn reciprocalEstimate(mantissa: f32) -> f32 {
+    use std::arch::x86_64::{_mm_cvtss_f32, _mm_rcp_ss, _mm_set_ss};
+    // SAFETY: x86-64 guarantees SSE. These instructions access registers only.
+    unsafe { _mm_cvtss_f32(_mm_rcp_ss(_mm_set_ss(mantissa))) }
+}
+
+// 10^-16 is strictly below half an ulp at 1 (2^-53), even allowing one
+// ulp of error in pow. The running sum starts at 1 and can only grow.
+// Each discarded addend would round away individually, in original order.
+const INVISIBLE_LOG10_TERM: f64 = -16.0;
+
+impl Log10Math {
+    pub fn log10SumLog10(&self, values: &[f64]) -> HtsResult<f64> {
+        if values.is_empty() {
+            return Ok(f64::NEG_INFINITY);
+        }
+        let mut first = 0;
+        for i in 1..values.len() {
+            if values[i] > values[first] {
+                first = i;
+            }
+        }
+        let max = values[first];
+        if max == f64::NEG_INFINITY {
+            return Ok(max);
+        }
+        let mut sum = 1.0;
+        for (i, &value) in values.iter().enumerate() {
+            if i != first && value != f64::NEG_INFINITY {
+                let delta = value - max;
+                if delta <= INVISIBLE_LOG10_TERM {
+                    continue;
+                }
+                sum += (self.pow10)(delta);
+            }
+        }
+        if !sum.is_finite() {
+            return Err(Failure(3, "java.lang.IllegalArgumentException: log10 p: Values must be non-infinite and non-NAN".into()));
+        }
+        Ok(max + if sum == 1.0 { 0.0 } else { (self.log10)(sum) })
+    }
+
+    // Preserve the two-argument overload even for two negative infinities.
+    pub fn log10SumLog10Pair(&self, a: f64, b: f64) -> f64 {
+        let (hi, lo) = if a > b { (a, b) } else { (b, a) };
+        let delta = lo - hi;
+        if delta <= INVISIBLE_LOG10_TERM {
+            // Adding log10(1) also preserves Java's handling of negative zero.
+            return hi + 0.0;
+        }
+        hi + (self.log10)(1.0 + (self.pow10)(delta))
+    }
+
+    pub fn normalizeLog10(&self, values: &mut [f64]) -> HtsResult<()> {
+        let sum = self.log10SumLog10(values)?;
+        for value in values {
+            *value -= sum;
+        }
+        Ok(())
+    }
+}

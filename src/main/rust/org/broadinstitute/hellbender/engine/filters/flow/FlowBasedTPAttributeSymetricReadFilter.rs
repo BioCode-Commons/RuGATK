@@ -1,4 +1,5 @@
 #![allow(non_snake_case)]
+#[cfg(feature = "htsjdk-jni")]
 use crate::{
     flow_hmer_helper::{self, FilterImpl},
     reference_types::HtsResult,
@@ -7,6 +8,7 @@ use crate::{
 
 pub(crate) struct FlowBasedTPAttributeSymetricReadFilter;
 
+#[cfg(feature = "htsjdk-jni")]
 impl FlowBasedTPAttributeSymetricReadFilter {
     pub(crate) fn test(&self, read: &mut ReadData) -> HtsResult<bool> {
         use crate::java_stack_trace::{AtJavaSite, Site};
@@ -16,6 +18,7 @@ impl FlowBasedTPAttributeSymetricReadFilter {
     }
 }
 
+#[cfg(feature = "htsjdk-jni")]
 impl FilterImpl for FlowBasedTPAttributeSymetricReadFilter {
     fn getValuesOfInterest(&self, read: &mut ReadData) -> HtsResult<Option<Vec<u8>>> {
         use crate::java_stack_trace::{AtJavaSite, Site};
@@ -32,5 +35,14 @@ impl FilterImpl for FlowBasedTPAttributeSymetricReadFilter {
         hmerLength: usize,
     ) -> HtsResult<bool> {
         flow_hmer_helper::isPalindrome(values, hmerStartingOffset, hmerLength)
+    }
+}
+
+#[cfg(feature = "jvm-free")]
+impl FlowBasedTPAttributeSymetricReadFilter {
+    pub(crate) fn test_native(&self, read: &ruhtsjdk::htsjdk::samtools::SAMRecord) -> crate::failure::HtsResult<bool> {
+        use crate::read_walker_native::flow_hmer_helper as helper;
+        let Some(values) = helper::getValuesOfInterest(read)? else { return Ok(false) };
+        helper::test_native(read, &values, helper::isPalindrome)
     }
 }

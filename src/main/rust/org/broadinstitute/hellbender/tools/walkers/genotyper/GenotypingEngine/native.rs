@@ -1,0 +1,344 @@
+//! GenotypeGVCFs calls MinimalGenotypingEngine without given alleles.
+//! Preserve the original site coordinates even if the AF input was subset.
+#![allow(non_snake_case)]
+
+#[path = "attributes.rs"]
+mod attributes;
+
+use crate::{
+    af_calculation_result_native::AFCalculationResult,
+    allele_frequency_calculator_native::AlleleFrequencyCalculator,
+    allele_subsetting_utils::native::{calculateMostLikelyAlleles, subsetAlleles},
+    failure::{Failure, HtsResult},
+    gatk_variant_context_utils_native::subsetToRefOnly,
+    gatk_vcf_constants::LOW_QUAL_FILTER_NAME,
+    genotype_assignment_method::GenotypeAssignmentMethod,
+    output_mode::OutputMode,
+    simple_interval::SimpleInterval,
+};
+use ruhtsjdk::htsjdk::variant::variantcontext::{
+    Allele, GenotypeLikelihoods, GenotypesContext, VariantContext, VariantContextBuilder,
+};
+use std::{cmp::Ordering, collections::BinaryHeap};
+
+const TOO_LONG_PL: i32 = 100_000;
+
+/// GenotypeGVCFsEngine.createMinimalArgs selects PREFER_PLS for both
+/// genotypers, regardless of the argument collection's initial default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GenotypingArguments {
+    pub maxAlternateAlleles: i32,
+    pub doAlleleSpecificCalcs: bool,
+    pub annotateDiscovered: bool,
+}
+
+fn error(e: impl ToString) -> Failure {
+    Failure(3, e.to_string())
+}
+
+struct Deletion(SimpleInterval);
+
+impl PartialEq for Deletion {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.getEnd() == other.0.getEnd()
+    }
+}
+impl Eq for Deletion {}
+impl Ord for Deletion {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other.0.getEnd().cmp(&self.0.getEnd())
+    }
+}
+impl PartialOrd for Deletion {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+pub struct OutputAlleleSubset<'a> {
+    pub alleles: Vec<&'a Allele>,
+    pub mleCounts: Vec<i32>,
+    pub siteIsMonomorphic: bool,
+}
+
+/// The initial QUAL and LowQual decisions, before optional posterior updates.
+pub struct SiteDecision<'a> {
+    pub outputAlternativeAlleles: OutputAlleleSubset<'a>,
+    pub log10Confidence: f64,
+    pub phredScaledConfidence: f64,
+    pub passesCallThreshold: bool,
+    pub emit: bool,
+}
+
+pub struct GenotypingEngine {
+    outputMode: OutputMode,
+    standardConfidenceForCalling: f64,
+    annotateAllSitesWithPLs: bool,
+    upstreamDeletionsLoc: BinaryHeap<Deletion>,
+    warnedLongPL: bool,
+}
+
+impl GenotypingEngine {
+    pub fn new(
+        outputMode: OutputMode,
+        standardConfidenceForCalling: f64,
+        annotateAllSitesWithPLs: bool,
+    ) -> Self {
+        Self {
+            outputMode,
+            standardConfidenceForCalling,
+            annotateAllSitesWithPLs,
+            upstreamDeletionsLoc: BinaryHeap::new(),
+            warnedLongPL: false,
+        }
+    }
+
+    pub fn cannotBeGenotyped(
+        &self,
+        vc: &VariantContext,
+        warn: &mut impl FnMut(&str),
+    ) -> HtsResult<bool> {
+        const MAX: i32 = GenotypeLikelihoods::MAX_DIPLOID_ALT_ALLELES_THAT_CAN_BE_GENOTYPED;
+        if vc.getNAlleles() > MAX {
+            warn(&format!("Attempting to genotype more than {MAX} alleles. Site will be skipped at location {}:{}",
+                vc.getContig(), vc.getStart()));
+            return Ok(true);
+        }
+        // Combine allMatch and anyMatch while retaining the early failure on
+        // a called, non-reference sample with no PL.
+        let mut any = false;
+        for g in vc.getGenotypes().iterator().map_err(error)? {
+            if g.hasLikelihoods() {
+                any = true;
+            } else if !(g.isNoCall() || g.isHomRef()) {
+                any = false;
+                break;
+            }
+        }
+        if !any {
+            warn(&format!("Some genotypes contained insufficient data to recalculate site and allele qualities. Site will be skipped at location {}:{}",
+                vc.getContig(), vc.getStart()));
+        }
+        Ok(!any)
+    }
+
+    fn project(
+        vc: &VariantContext,
+        defaultPloidy: i32,
+        alleles: &[Allele],
+        method: GenotypeAssignmentMethod,
+    ) -> HtsResult<GenotypesContext> {
+        if alleles.len() == 1 {
+            // The empty-context case is excluded by cannotBeGenotyped.
+            return subsetToRefOnly(vc, defaultPloidy)?.ok_or_else(|| {
+                error("java.lang.IllegalStateException: no genotypes at a callable site")
+            });
+        }
+        subsetAlleles(
+            vc.getGenotypes(),
+            defaultPloidy,
+            vc.getAlleles(),
+            alleles,
+            method,
+        )
+    }
+
+    /// The MinimalGenotypingEngine path used by GenotypeGVCFs, with no
+    /// externally supplied alleles. The same engine must see sites in order.
+    pub fn calculateGenotypes(
+        &mut self,
+        vc: &VariantContext,
+        calculator: &AlleleFrequencyCalculator,
+        args: &GenotypingArguments,
+        warn: &mut impl FnMut(&str),
+    ) -> HtsResult<Option<VariantContext>> {
+        if self.cannotBeGenotyped(vc, warn)? || vc.getNSamples() == 0 {
+            return Ok(None);
+        }
+        let defaultPloidy = calculator.getPloidy();
+        let reduced;
+        let input = if args.maxAlternateAlleles < vc.getNAlleles() - 1 {
+            let keep =
+                calculateMostLikelyAlleles(vc, defaultPloidy, args.maxAlternateAlleles, false)?;
+            let genotypes = Self::project(
+                vc,
+                defaultPloidy,
+                &keep,
+                GenotypeAssignmentMethod::BEST_MATCH_TO_ORIGINAL,
+            )?;
+            let mut builder = VariantContextBuilder::fromVariant(vc);
+            builder.alleles(keep.into_owned()).genotypes(genotypes);
+            reduced = builder.makeOwned().map_err(error)?;
+            &reduced
+        } else {
+            vc
+        };
+        let maxPloidy = input.getMaxPloidy(defaultPloidy).map_err(error)?;
+        let maxPLLength =
+            GenotypeLikelihoods::numLikelihoods(input.getNAlleles(), maxPloidy).map_err(error)?;
+        if maxPLLength >= TOO_LONG_PL && !self.warnedLongPL {
+            self.warnedLongPL = true;
+            warn(&format!("Length of PL arrays for this VC(position:{}, alleles:{}, ploidy:{maxPloidy}) is likely to reach {maxPLLength}, so processing may take a long time.",
+                input.getStart(), input.getNAlleles()));
+        }
+        let af = calculator.calculate(input)?;
+        let decision = self.decideSite(&af, vc.getContig(), vc.getStart())?;
+        if !decision.emit {
+            return Ok(None);
+        }
+        let subset = decision.outputAlternativeAlleles;
+        let mut alleles = Vec::with_capacity(1 + subset.alleles.len());
+        alleles.push(vc.getReference().clone());
+        alleles.extend(subset.alleles.into_iter().cloned());
+        let mut builder = VariantContextBuilder::new();
+        builder
+            .source("UG_call")
+            .loc(
+                vc.getContig(),
+                i64::from(vc.getStart()),
+                i64::from(vc.getEnd()),
+            )
+            .log10PError(decision.log10Confidence);
+        if !decision.passesCallThreshold {
+            builder.filter(LOW_QUAL_FILTER_NAME).map_err(error)?;
+        }
+        // Project from the original VC, including when AF estimation trimmed
+        // its input. PREFER_PLS and subsetToRefOnly both remove GP, so
+        // GenotypingEngine.hasPosteriors is false even with --gp-qual.
+        let genotypes = Self::project(
+            vc,
+            defaultPloidy,
+            &alleles,
+            GenotypeAssignmentMethod::PREFER_PLS,
+        )?;
+        attributes::composeCallAttributes(
+            &mut builder,
+            vc,
+            subset.mleCounts,
+            &af,
+            &alleles,
+            &genotypes,
+            args.doAlleleSpecificCalcs,
+            args.annotateDiscovered,
+        )?;
+        builder.alleles(alleles).genotypes(genotypes);
+        builder.makeOwned().map(Some).map_err(error)
+    }
+
+    pub fn emitAllActiveSites(&self) -> bool {
+        self.outputMode == OutputMode::EMIT_ALL_ACTIVE_SITES
+    }
+
+    pub fn passesCallThreshold(&self, conf: f64) -> bool {
+        conf >= self.standardConfidenceForCalling
+    }
+
+    pub fn passesEmitThreshold(&self, conf: f64, bestGuessIsRef: bool) -> bool {
+        (self.outputMode == OutputMode::EMIT_ALL_CONFIDENT_SITES || !bestGuessIsRef)
+            && self.passesCallThreshold(conf)
+    }
+
+    pub fn clearUpstreamDeletionsLoc(&mut self) {
+        self.upstreamDeletionsLoc.clear();
+    }
+
+    pub fn isVcCoveredByDeletion(&self, contig: &str, start: i32) -> bool {
+        self.upstreamDeletionsLoc.iter().any(|Deletion(loc)| {
+            loc.getContig() == contig && loc.getStart() < start && start <= loc.getEnd()
+        })
+    }
+
+    fn recordDeletions(
+        &mut self,
+        contig: &str,
+        start: i32,
+        reference: &Allele,
+        emitted: &[&Allele],
+    ) -> HtsResult<()> {
+        while let Some(Deletion(top)) = self.upstreamDeletionsLoc.peek() {
+            if top.getContig() == contig && top.getEnd() >= start {
+                break;
+            }
+            self.upstreamDeletionsLoc.pop();
+        }
+        for alt in emitted {
+            let deletionSize = reference.length().wrapping_sub(alt.length());
+            if deletionSize > 0 {
+                let interval =
+                    SimpleInterval::new(Some(contig), start, start.wrapping_add(deletionSize))
+                        .map_err(|e| Failure(3, e.to_string()))?;
+                self.upstreamDeletionsLoc.push(Deletion(interval));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn calculateOutputAlleleSubset<'a>(
+        &self,
+        result: &AFCalculationResult<'a>,
+        contig: &str,
+        start: i32,
+    ) -> HtsResult<OutputAlleleSubset<'a>> {
+        let alts = &result.getAllelesUsedInGenotyping()[1..];
+        let mut subset = OutputAlleleSubset {
+            alleles: Vec::new(),
+            mleCounts: Vec::new(),
+            siteIsMonomorphic: true,
+        };
+        for (i, allele) in alts.iter().enumerate() {
+            let plausible = result.passesThresholdAt(i, self.standardConfidenceForCalling)?;
+            let spanning = *allele == Allele::SPAN_DEL || allele.getDisplayBases() == b"<*:DEL>";
+            if spanning && !self.isVcCoveredByDeletion(contig, start) {
+                continue;
+            }
+            subset.siteIsMonomorphic &= !plausible;
+            let loneNonRef = alts.len() == 1 && *allele == Allele::NON_REF_ALLELE;
+            if plausible || self.annotateAllSitesWithPLs || loneNonRef {
+                subset.alleles.push(allele);
+                subset.mleCounts.push(result.getAlleleCountsOfMLE()[i]);
+            }
+        }
+        Ok(subset)
+    }
+
+    /// Apply the emission gates in calculateGenotypes. An emitted deletion
+    /// affects subsequent sites even if a later writer filter drops this call.
+    pub fn decideSite<'a>(
+        &mut self,
+        result: &AFCalculationResult<'a>,
+        contig: &str,
+        start: i32,
+    ) -> HtsResult<SiteDecision<'a>> {
+        let subset = self.calculateOutputAlleleSubset(result, contig, start)?;
+        let log10Confidence = if !subset.siteIsMonomorphic || self.annotateAllSitesWithPLs {
+            result.log10ProbOnlyRefAlleleExists()
+        } else {
+            result.log10ProbVariantPresent()
+        } + 0.0;
+        let phredScaledConfidence = -10.0 * log10Confidence + 0.0;
+        let alleles = &subset.alleles;
+        let nonRefFirst = alleles
+            .first()
+            .is_some_and(|a| **a == Allele::NON_REF_ALLELE);
+        let onlySpan = alleles.len() == 1 && *alleles[0] == Allele::SPAN_DEL;
+        let emit = self.emitAllActiveSites()
+            || (!onlySpan
+                && (self.passesEmitThreshold(phredScaledConfidence, subset.siteIsMonomorphic)
+                    || nonRefFirst));
+        if emit {
+            self.recordDeletions(
+                contig,
+                start,
+                &result.getAllelesUsedInGenotyping()[0],
+                alleles,
+            )?;
+        }
+        Ok(SiteDecision {
+            outputAlternativeAlleles: subset,
+            log10Confidence,
+            phredScaledConfidence,
+            passesCallThreshold: self.passesCallThreshold(phredScaledConfidence),
+            emit,
+        })
+    }
+}

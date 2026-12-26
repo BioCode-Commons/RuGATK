@@ -1,6 +1,6 @@
 //! SequenceDictionaryUtils.validateDictionaries with default contig ordering checks disabled.
 #![allow(non_snake_case)]
-use crate::reference_types::{Failure, HtsResult};
+use crate::failure::{Failure, HtsResult};
 use std::collections::HashMap;
 
 pub(crate) fn validateDictionaries(

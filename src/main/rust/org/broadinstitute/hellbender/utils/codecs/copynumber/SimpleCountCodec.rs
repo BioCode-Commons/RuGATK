@@ -1,17 +1,26 @@
 //! SimpleCountCodec.readActualHeader and decode. The original HTSJDK parser
 //! validates the SAM header before MetadataUtils.readSampleName is applied.
 #![allow(non_snake_case)]
+#[cfg(feature = "htsjdk-jni")]
+use crate::index_lines::Lines;
 use crate::{
+    failure::{Failure, HtsResult},
     feature_codec::{illegal, parseInt, Feature},
-    index_lines::Lines,
-    reference_types::{Failure, HtsResult},
     simple_interval::SimpleInterval,
 };
+#[cfg(feature = "htsjdk-jni")]
 use jni::{
     objects::{JObject, JString},
     JNIEnv,
 };
 const COLUMNS: &str = "CONTIG\tSTART\tEND\tCOUNT";
+
+#[cfg(feature = "jvm-free")]
+pub(crate) fn encode(count: &crate::simple_count::SimpleCount, line: &mut String) {
+    use std::fmt::Write;
+    let _ = write!(line, "{}\t{}\t{}\t{}", count.getContig(), count.getStart(), count.getEnd(), count.getCount());
+}
+#[cfg(feature = "htsjdk-jni")]
 pub(crate) fn samHeader<'j>(env: &mut JNIEnv<'j>, lines: &[String]) -> HtsResult<JObject<'j>> {
     let s = env.new_string(lines.join("\n"))?;
     let reader = env
@@ -32,11 +41,11 @@ pub(crate) fn samHeader<'j>(env: &mut JNIEnv<'j>, lines: &[String]) -> HtsResult
         )?
         .l()?)
 }
-pub(crate) fn readActualHeader(env: &mut JNIEnv, lines: &mut Lines) -> HtsResult<()> {
+fn readHeaderLines(mut next: impl FnMut() -> HtsResult<Option<String>>) -> HtsResult<Vec<String>> {
     let mut header = Vec::new();
-    while let Some(row) = lines.peek() {
+    while let Some(row) = next()? {
         if row.starts_with('@') {
-            header.push(lines.take(env)?.unwrap());
+            header.push(row);
             continue;
         }
         if header.is_empty() {
@@ -52,9 +61,43 @@ pub(crate) fn readActualHeader(env: &mut JNIEnv, lines: &mut Lines) -> HtsResult
                 "Unknown file is malformed: File does not have a column header.".into(),
             ));
         }
-        lines.take(env)?;
         break;
     }
+    Ok(header)
+}
+
+#[cfg(feature = "jvm-free")]
+pub(crate) fn readActualHeaderNative(
+    source: &mut dyn ruhtsjdk::htsjdk::tribble::readers::LineIterator,
+) -> HtsResult<()> {
+    readSampleHeader(source).map(|_| ())
+}
+
+#[cfg(feature = "jvm-free")]
+pub(crate) fn readSampleHeader(
+    source: &mut dyn ruhtsjdk::htsjdk::tribble::readers::LineIterator,
+) -> HtsResult<(ruhtsjdk::htsjdk::samtools::SAMFileHeader, crate::simple_sample_metadata::SimpleSampleMetadata)> {
+    use crate::variant_walker::native::user;
+    use ruhtsjdk::htsjdk::samtools::{util::BufferedLineReader, SAMTextHeaderCodec};
+    let lines = readHeaderLines(|| {
+        if !source.hasNext().map_err(user)? {
+            return Ok(None);
+        }
+        source.nextLine().map(Some).map_err(user)
+    })?;
+    let sam = lines.join("\n");
+    let header = SAMTextHeaderCodec::new()
+        .decode(&mut BufferedLineReader::fromString(&sam), None)
+        .map_err(|e| Failure(3, format!("{}: {}", e.className(), e.getMessage())))?;
+    // IndexFactory only needs the position following the header. Still check
+    // the single-sample metadata before passing any record to the index.
+    let sample = crate::simple_sample_metadata::SimpleSampleMetadata::fromHeader(&header)?;
+    Ok((header, sample))
+}
+
+#[cfg(feature = "htsjdk-jni")]
+pub(crate) fn readActualHeader(env: &mut JNIEnv, lines: &mut Lines) -> HtsResult<()> {
+    let header = readHeaderLines(|| lines.take(env))?;
     let h = samHeader(env, &header)?;
     let groups = env
         .call_method(&h, "getReadGroups", "()Ljava/util/List;", &[])?
@@ -97,16 +140,33 @@ pub(crate) fn readActualHeader(env: &mut JNIEnv, lines: &mut Lines) -> HtsResult
     }
     Ok(())
 }
-pub(crate) fn decode(env: &mut JNIEnv, line: &str) -> HtsResult<Option<Feature>> {
+pub(crate) fn decode(line: &str) -> HtsResult<Option<Feature>> {
+    let Some((span, count)) = decode_fields(line)? else { return Ok(None); };
+    // Indexing does not construct a SimpleCount, so perform its validation here.
+    if count < 0 {
+        return Err(illegal(format!("Can't construct SimpleCount with negative count at {span}.")));
+    }
+    Ok(Some(span.into()))
+}
+
+#[cfg(feature = "jvm-free")]
+pub(crate) fn decodeCount(line: &str) -> HtsResult<Option<crate::simple_count::SimpleCount>> {
+    decode_fields(line)?.map(|(span, count)| crate::simple_count::SimpleCount::new(Some(span), count)).transpose()
+}
+fn decode_fields(line: &str) -> HtsResult<Option<(SimpleInterval, i32)>> {
     if line.starts_with('@') || line.starts_with(COLUMNS) {
         return Ok(None);
     }
-    let values: Vec<_> = line.trim_end_matches('\t').split('\t').collect();
-    let col = |i: usize| {
-        values.get(i).copied().ok_or_else(||Failure(3,format!("java.lang.ArrayIndexOutOfBoundsException: Index {i} out of bounds for length {}",values.len())))
+    // String.split discards trailing empty fields. Preserve the left-to-right
+    // access order, including on short rows with an earlier malformed integer.
+    let mut values = line.trim_end_matches('\t').split('\t');
+    let mut col = |i: usize| {
+        values.next().ok_or_else(|| Failure(3, format!(
+            "java.lang.ArrayIndexOutOfBoundsException: Index {i} out of bounds for length {i}"
+        )))
     };
-    let mut int = |s: &str| {
-        parseInt(env, s).map_err(|_| {
+    let int = |s: &str| {
+        parseInt(s).map_err(|_| {
             Failure(
                 2,
                 format!("Unknown file is malformed: Line = {line} is not formatted correctly."),
@@ -115,13 +175,6 @@ pub(crate) fn decode(env: &mut JNIEnv, line: &str) -> HtsResult<Option<Feature>>
     };
     let span = SimpleInterval::new(Some(col(0)?), int(col(1)?)?, int(col(2)?)?)
         .map_err(|e| Failure(3, e.to_string()))?;
-    if int(col(3)?)? < 0 {
-        return Err(illegal(format!(
-            "Can't construct SimpleCount with negative count at {}:{}-{}.",
-            span.getContig(),
-            span.getStart(),
-            span.getEnd()
-        )));
-    }
-    Ok(Some(span.into()))
+    let count = int(col(3)?)?;
+    Ok(Some((span, count)))
 }

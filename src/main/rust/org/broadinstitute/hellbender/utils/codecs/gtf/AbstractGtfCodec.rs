@@ -2,12 +2,31 @@
 //! delegates to this multi-line gene decoder. Physical positions refer to the
 //! first line in each group, even when a record spans hundreds of source lines.
 #![allow(non_snake_case)]
+#[cfg(feature = "htsjdk-jni")]
 use crate::index_lines::Lines;
 use crate::{
-    reference_types::{Failure, HtsResult},
+    failure::{Failure, HtsResult},
     simple_interval::SimpleInterval,
 };
+#[cfg(feature = "htsjdk-jni")]
 use jni::JNIEnv;
+#[cfg(feature = "jvm-free")]
+#[path = "AbstractGtfCodec/native.rs"]
+pub(crate) mod native;
+
+trait GtfSource {
+    fn peek(&mut self) -> HtsResult<Option<&str>>;
+    fn takeLine(&mut self) -> HtsResult<String>;
+}
+#[cfg(feature = "htsjdk-jni")]
+struct JavaLines<'a, 'j, 'e>(&'a mut JNIEnv<'e>, &'a mut Lines<'j>);
+#[cfg(feature = "htsjdk-jni")]
+impl GtfSource for JavaLines<'_, '_, '_> {
+    fn peek(&mut self) -> HtsResult<Option<&str>> { Ok(self.1.peek()) }
+    fn takeLine(&mut self) -> HtsResult<String> {
+        self.1.take(self.0)?.ok_or_else(||malformed("Unexpected end of GTF input"))
+    }
+}
 #[path = "EnsemblGtfCodec.rs"]
 pub mod ensembl;
 #[path = "GencodeGtfFeature.rs"]
@@ -15,6 +34,7 @@ mod feature;
 #[path = "GencodeGtfCodec.rs"]
 mod gencode;
 use feature::{malformed, GencodeGtfFeature};
+#[cfg(feature = "htsjdk-jni")]
 pub(crate) use gencode::canDecode as canDecodeGencode;
 pub(crate) enum AbstractGtfCodec {
     Gencode {
@@ -24,15 +44,19 @@ pub(crate) enum AbstractGtfCodec {
     Ensembl(ensembl::EnsemblGtfCodec),
 }
 impl AbstractGtfCodec {
+    #[cfg(feature = "htsjdk-jni")]
     pub fn readHeader(env: &mut JNIEnv, lines: &mut Lines, is_gencode: bool) -> HtsResult<Self> {
+        Self::readHeaderFrom(&mut JavaLines(env, lines), is_gencode)
+    }
+    fn readHeaderFrom(lines: &mut impl GtfSource, is_gencode: bool) -> HtsResult<Self> {
         if !is_gencode {
             let mut codec = ensembl::EnsemblGtfCodec::default();
-            codec.readActualHeader(env, lines)?;
+            codec.readActualHeader(lines)?;
             return Ok(Self::Ensembl(codec));
         }
         let mut header = Vec::new();
-        while lines.peek().is_some_and(|s| s.starts_with("##")) {
-            header.push(lines.take(env)?.unwrap());
+        while lines.peek()?.is_some_and(|s| s.starts_with("##")) {
+            header.push(lines.takeLine()?);
         }
         let version = gencode::validateHeader(&header);
         if let Some(v) = version {
@@ -44,10 +68,10 @@ impl AbstractGtfCodec {
             }
         } else {
             while lines
-                .peek()
+                .peek()?
                 .is_some_and(|s| s.starts_with("##") || s.starts_with("#!"))
             {
-                header.push(lines.take(env)?.unwrap());
+                header.push(lines.takeLine()?);
             }
         }
         Ok(Self::Gencode {
@@ -55,11 +79,15 @@ impl AbstractGtfCodec {
             line_number: header.len() + 1,
         })
     }
+    #[cfg(feature = "htsjdk-jni")]
     pub fn decode(
         &mut self,
         env: &mut JNIEnv,
         lines: &mut Lines,
     ) -> HtsResult<Option<SimpleInterval>> {
+        self.decodeFrom(&mut JavaLines(env, lines))
+    }
+    fn decodeFrom(&mut self, lines: &mut impl GtfSource) -> HtsResult<Option<SimpleInterval>> {
         let mut gene = None;
         let mut diagnostic = None;
         let mut transcript = false;
@@ -67,7 +95,7 @@ impl AbstractGtfCodec {
         let mut leaves = Vec::new();
         let mut flush = false;
         let mut finished = false;
-        while let Some(line) = lines.peek() {
+        while let Some(line) = lines.peek()? {
             let (is_comment, order, version) = match self {
                 Self::Ensembl(codec) => (
                     codec.isLineCommented(line),
@@ -80,10 +108,10 @@ impl AbstractGtfCodec {
                 } => (line.starts_with("##"), *line_number, *version),
             };
             if is_comment {
-                lines.take(env)?;
+                lines.takeLine()?;
                 return Ok(None);
             }
-            let record = GencodeGtfFeature::create(env, line, order)?;
+            let record = GencodeGtfFeature::create(line, order)?;
             match record.kind.as_str() {
                 "gene" if gene.is_some() => {
                     aggregateRecordsIntoGeneFeature(
@@ -132,7 +160,7 @@ impl AbstractGtfCodec {
                 Self::Ensembl(codec) => codec.incrementLineNumber(),
                 Self::Gencode { line_number, .. } => *line_number += 1,
             }
-            lines.take(env)?;
+            lines.takeLine()?;
         }
         if gene.is_some() && (flush || !exons.is_empty() || !leaves.is_empty()) {
             aggregateRecordsIntoGeneFeature(

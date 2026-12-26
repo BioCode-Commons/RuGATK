@@ -1,27 +1,35 @@
 //! TableCodec.readActualHeader and default (HEADER) TableCodec.decode.
 #![allow(non_snake_case)]
 use crate::{
+    failure::{Failure, HtsResult},
     feature_codec::{illegal, Feature},
-    index_lines::Lines,
-    reference_types::{Failure, HtsResult},
     simple_interval::SimpleInterval,
 };
-use jni::JNIEnv;
-pub(crate) fn readActualHeader(env: &mut JNIEnv, lines: &mut Lines) -> HtsResult<()> {
+#[cfg(feature = "htsjdk-jni")]
+pub(crate) fn readActualHeader(
+    env: &mut jni::JNIEnv,
+    lines: &mut crate::index_lines::Lines,
+) -> HtsResult<()> {
     while let Some(row) = lines.peek() {
-        if row.starts_with("HEADER") {
-            lines.take(env)?;
+        let header = isHeader(row)?;
+        lines.take(env)?;
+        if header {
             return Ok(());
         }
-        if !row.starts_with('#') {
-            return Err(Failure(
-                2,
-                "Unknown file is malformed: TableCodec file does not have a header".to_owned(),
-            ));
-        }
-        lines.take(env)?;
     }
     Ok(())
+}
+pub(crate) fn isHeader(row: &str) -> HtsResult<bool> {
+    if row.starts_with("HEADER") {
+        return Ok(true);
+    }
+    if row.starts_with('#') {
+        return Ok(false);
+    }
+    Err(Failure(
+        2,
+        "Unknown file is malformed: TableCodec file does not have a header".to_owned(),
+    ))
 }
 pub(crate) fn decode(line: &str) -> HtsResult<Option<Feature>> {
     if line.starts_with("HEADER") || line.starts_with('#') || line.starts_with("track") {

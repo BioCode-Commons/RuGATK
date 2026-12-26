@@ -1,4 +1,5 @@
 //! GATK MetricsReadFilter (4.7.0.0).
+#[cfg(feature = "htsjdk-jni")]
 use crate::{reference_types::HtsResult, sam_record_read::ReadData};
 use std::fmt;
 
@@ -21,12 +22,21 @@ impl MetricsReadFilter {
         }
     }
 
+    #[cfg(feature = "htsjdk-jni")]
     pub(crate) fn test(&self, read: &mut ReadData) -> HtsResult<bool> {
         let flags = read.flags();
         Ok((!self.pf_read_only || flags & 0x200 == 0)
             && (!self.aligned_reads_only || read.mapped()?)
             && flags & 0x100 == 0
             && flags & 0x800 == 0)
+    }
+
+    #[cfg(feature = "jvm-free")]
+    pub(crate) fn test_native(&self, read: &ruhtsjdk::htsjdk::samtools::SAMRecord) -> bool {
+        (!self.pf_read_only || !read.getReadFailsVendorQualityCheckFlag())
+            && (!self.aligned_reads_only || crate::read_walker_native::mapped(read))
+            && !read.isSecondaryAlignment()
+            && !read.getSupplementaryAlignmentFlag()
     }
 }
 

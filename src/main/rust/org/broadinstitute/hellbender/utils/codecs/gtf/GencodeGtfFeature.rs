@@ -1,7 +1,7 @@
 //! GencodeGtfFeature.create(String[], String) and the fields read during
 //! gene validation and exon/transcript aggregation.
 use crate::{
-    reference_types::{Failure, HtsResult},
+    failure::{Failure, HtsResult},
     simple_interval::SimpleInterval,
 };
 use crate::gencode_gtf_field_constants::*;
@@ -24,7 +24,9 @@ pub(super) struct GencodeGtfFeature {
     pub order: usize,
 }
 impl GencodeGtfFeature {
-    pub fn create(env: &mut jni::JNIEnv, line: &str, line_number: usize) -> HtsResult<Self> {
+    pub fn create(line: &str, line_number: usize) -> HtsResult<Self> {
+        use rupicard_jdk::java::lang::{integer,j_str::JStr};
+        let parse = |s:&str| s.parse::<i32>().or_else(|_|integer::parseInt(&JStr::from(s)));
         let fields: Vec<_> = line.split('\t').collect();
         if fields.len() != 9 {
             return Err(malformed(format!("Found an invalid number of columns in the given GTF file on line {line_number} - Given: {} Expected: 9 : {line}",fields.len())));
@@ -43,8 +45,8 @@ impl GencodeGtfFeature {
         ) {
             return Err(unexpected(fields[2]));
         }
-        let mut integer = |s: &str| {
-            crate::feature_codec::parseInt(env, s)
+        let integer = |s: &str| {
+            parse(s)
                 .map_err(|_| malformed("Cannot read integer value for start/end position!"))
         };
         let pos = SimpleInterval::new(Some(fields[0]), integer(fields[3])?, integer(fields[4])?)
@@ -74,7 +76,7 @@ impl GencodeGtfFeature {
                 ));
             }
             if key == EXON_NUMBER {
-                value = crate::feature_codec::parseInt(env, &value)
+                value = parse(&value)
                     .map_err(|_| {
                         malformed(format!(
                             "Could not convert field value into integer: {value}"

@@ -5,6 +5,13 @@ pub fn run_cli(args: &[String]) -> ExitCode {
     run_cli_os(args)
 }
 
+#[cfg(all(feature = "native-genotypes", not(feature = "htsjdk-jni")))]
+#[path = "CountFalsePositives/native.rs"]
+mod jvm_free;
+#[cfg(all(feature = "native-genotypes", not(feature = "htsjdk-jni")))]
+pub use jvm_free::run_cli_os;
+
+#[cfg(any(feature = "htsjdk-jni", not(feature = "native-genotypes")))]
 pub fn run_cli_os(args: &[impl AsRef<std::ffi::OsStr>]) -> ExitCode {
     match crate::htsjdk_io::variant_command().and_then(|mut cmd| {
         cmd.arg("CountFalsePositives")
@@ -20,7 +27,7 @@ pub fn run_cli_os(args: &[impl AsRef<std::ffi::OsStr>]) -> ExitCode {
     }
 }
 
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(feature = "native-genotypes")]
 #[path = "FalsePositiveRecord.rs"]
 mod false_positive_record;
 

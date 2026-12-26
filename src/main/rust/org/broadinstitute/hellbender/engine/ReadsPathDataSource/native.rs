@@ -1,0 +1,230 @@
+//! ReadsPathDataSource.java — local SAM, BAM and CRAM input for native ReadWalker tools.
+#![allow(non_snake_case)]
+use super::{bad_record, input_error, open_source, traverse, Predicate};
+use crate::failure::HtsResult;
+use ruhtsjdk::htsjdk::{
+    io::{HtsPath, IOPath},
+    samtools::{
+        FactorySamReader, MergingSamRecordIterator, QueryInterval, SAMFileHeader, SAMRecord,
+        SAMSequenceDictionary, SamFileHeaderMerger, SamReader,
+    },
+};
+use rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments;
+use std::{path::Path, sync::Arc};
+
+// ReadsPathDataSource.getIntervalsOverlappingReader and
+// SamReaderQueryingIterator.prepareQueryIntervals. A given sequence index
+// may represent entirely different contigs in two inputs.
+fn getIntervalsOverlappingReader(
+    merged: &SAMSequenceDictionary,
+    local: &SAMSequenceDictionary,
+    regions: &[QueryInterval],
+) -> HtsResult<Vec<QueryInterval>> {
+    let mut selected = Vec::with_capacity(regions.len());
+    for region in regions {
+        let name = merged
+            .getSequenceByIndex(region.referenceIndex)
+            .and_then(|seq| seq.getSequenceName())
+            .ok_or_else(|| input_error("Missing sequence name"))?;
+        if let Some(seq) = local.getSequence(name) {
+            if region.end <= seq.getSequenceLength() {
+                selected.push(
+                    QueryInterval::new(seq.getSequenceIndex(), region.start, region.end)
+                        .map_err(input_error)?,
+                );
+            }
+        }
+    }
+    Ok(QueryInterval::optimizeIntervals(&mut selected))
+}
+
+pub(crate) struct ReadsPathDataSource<'a> {
+    sources: Vec<HtsPath>,
+    indices: &'a [String],
+    readers: Vec<FactorySamReader<'static>>,
+    headers: Vec<Arc<SAMFileHeader>>,
+    merger: Option<SamFileHeaderMerger>,
+    pub(crate) has_cram: bool,
+}
+
+impl<'a> ReadsPathDataSource<'a> {
+    pub(crate) fn new(args: &'a ParsedArguments<'_>, ref_path: Option<&Path>) -> HtsResult<Self> {
+        let inputs = args.values("input");
+        let indices = args.values("read-index");
+        let sources = inputs
+            .iter()
+            .map(|input| HtsPath::new(input).map_err(input_error))
+            .collect::<HtsResult<Vec<_>>>()?;
+        let has_cram = sources.iter().any(IOPath::isCram);
+        if has_cram && ref_path.is_none() {
+            return Err(input_error("A reference file is required when using CRAM files.  A reference is specified with the -R command line argument."));
+        }
+        if !indices.is_empty() && indices.len() != sources.len() {
+            return Err(input_error(format!(
+            "Must have the same number of BAM/CRAM/SAM paths and indices. Saw {} BAM/CRAM/SAMs but {} indices",
+            sources.len(), indices.len()
+        )));
+        }
+        let mut readers = Vec::with_capacity(sources.len());
+        let mut headers = Vec::with_capacity(sources.len());
+        for (i, source) in sources.iter().enumerate() {
+            let reader = open_source(
+                source,
+                &inputs[i],
+                indices.get(i).map(String::as_str),
+                ref_path,
+                args.get("read-validation-stringency").unwrap_or("SILENT"),
+                args.get("disable-bam-index-caching") != Some("true"),
+            )?;
+            headers.push(
+                reader
+                    .getSharedFileHeader()
+                    .ok_or_else(|| input_error("No BAM header"))?,
+            );
+            readers.push(reader);
+        }
+        if headers.is_empty() {
+            return Err(input_error("No read headers"));
+        }
+        let merger = if headers.len() == 1 {
+            None
+        } else {
+            Some(crate::gatk_tool_native::createHeaderMerger(
+                headers.clone(),
+            )?)
+        };
+        Ok(Self {
+            sources,
+            indices,
+            readers,
+            headers,
+            merger,
+            has_cram,
+        })
+    }
+
+    pub(crate) fn prepare_packed_bam_queries(&mut self) {
+        for reader in &mut self.readers {
+            reader.prepare_packed_bam_queries();
+        }
+    }
+
+    pub(crate) fn getHeader(&self) -> &SAMFileHeader {
+        self.merger
+            .as_ref()
+            .map_or(self.headers[0].as_ref(), |m| m.getMergedHeader())
+    }
+
+    pub(crate) fn setTraversalBounds(
+        &self,
+        regions: &[QueryInterval],
+        unmapped: bool,
+    ) -> HtsResult<()> {
+        let Self {
+            readers,
+            sources,
+            merger,
+            ..
+        } = self;
+        if !regions.is_empty() || unmapped {
+            let mut missing = String::new();
+            for (reader, source) in readers.iter().zip(sources) {
+                if !reader.hasIndex() {
+                    let path = source.toPath().map_err(input_error)?;
+                    let absolute = std::path::absolute(path).map_err(input_error)?;
+                    missing.push_str(&format!("\nsamtools index {}", absolute.display()));
+                }
+            }
+            if !missing.is_empty() {
+                return Err(input_error(format!(
+                "Traversal by intervals was requested but some input files are not indexed.\nPlease index all input files:\n{missing}\n"
+            )));
+            }
+            if merger.is_some() && regions.is_empty() {
+                // ReadsPathDataSource.getIntervalsOverlappingReader calls
+                // queryIntervals.stream() on null in the unmapped-only case.
+                return Err(bad_record("java.lang.NullPointerException: Cannot invoke \"java.util.List.stream()\" because \"queryIntervals\" is null"));
+            }
+        }
+        Ok(())
+    }
+
+    // Consume the readers in a single pass. The merged header remains available
+    // for output metadata, including dictionary and sample validation.
+    pub(crate) fn traverse<T>(
+        &mut self,
+        regions: &[QueryInterval],
+        unmapped: bool,
+        filters: &mut [Predicate<'_>],
+        count: &mut T,
+        apply: impl Fn(&mut T, &SAMRecord) -> HtsResult<()> + Copy,
+    ) -> HtsResult<u64> {
+        let Self {
+            readers,
+            indices,
+            merger,
+            headers,
+            ..
+        } = self;
+        let dict = merger
+            .as_ref()
+            .map_or(headers[0].as_ref(), |m| m.getMergedHeader())
+            .getSequenceDictionary();
+        for predicate in filters.iter_mut() {
+            predicate.filter.set_header(predicate.inverted)?;
+        }
+        let mut total = 0;
+        for unmapped_pass in [false, true] {
+            if (unmapped_pass && !unmapped) || (!unmapped_pass && unmapped && regions.is_empty()) {
+                continue;
+            }
+            let mut streams = Vec::with_capacity(readers.len());
+            for (i, (reader, source_header)) in readers.iter_mut().zip(headers.iter()).enumerate() {
+                let query_error = |e| {
+                    if let Some(index) = indices.get(i) {
+                        if !index.contains("://") && !Path::new(index).exists() {
+                            return bad_record(format!(
+                                "htsjdk.samtools.util.RuntimeIOException: {index}"
+                            ));
+                        }
+                    }
+                    bad_record(e)
+                };
+                let records = if unmapped_pass {
+                    reader.queryUnmapped().map_err(query_error)?
+                } else if regions.is_empty() {
+                    reader.iterator().map_err(bad_record)?
+                } else if merger.is_none() {
+                    reader.query(regions, false).map_err(query_error)?
+                } else {
+                    let local = getIntervalsOverlappingReader(
+                        dict,
+                        source_header.getSequenceDictionary(),
+                        regions,
+                    )?;
+                    if local.is_empty() {
+                        continue;
+                    }
+                    reader.query(&local, false).map_err(query_error)?
+                };
+                streams.push((source_header.clone(), records));
+            }
+            if streams.is_empty() {
+                continue;
+            }
+            if let Some(merger) = merger.as_ref() {
+                // Merge before filtering. HTSJDK translates colliding RG and PG
+                // IDs and maps both read and mate coordinates to the merged header.
+                let merged =
+                    MergingSamRecordIterator::new(merger, streams, true).map_err(bad_record)?;
+                total += traverse(merged, dict, filters, count, apply)?;
+            } else if let Some((_, records)) = streams.pop() {
+                total += traverse(records, dict, filters, count, apply)?;
+            }
+        }
+        for reader in readers {
+            reader.close().map_err(bad_record)?;
+        }
+        Ok(total)
+    }
+}

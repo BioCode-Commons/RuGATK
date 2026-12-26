@@ -1,0 +1,10 @@
+pub const ANNOTATED_INTERVALS_FILE_LONG_NAME: &str = "annotated-intervals";
+pub const COUNT_PANEL_OF_NORMALS_FILE_LONG_NAME: &str = "count-panel-of-normals";
+pub const NUMBER_OF_EIGENSAMPLES_LONG_NAME: &str = "number-of-eigensamples";
+pub const STANDARDIZED_COPY_RATIOS_FILE_LONG_NAME: &str = "standardized-copy-ratios";
+pub const DENOISED_COPY_RATIOS_FILE_LONG_NAME: &str = "denoised-copy-ratios";
+pub const ALLELIC_COUNTS_FILE_LONG_NAME: &str = "allelic-counts";
+pub const NORMAL_ALLELIC_COUNTS_FILE_LONG_NAME: &str = "normal-allelic-counts";
+pub const SEGMENTS_FILE_LONG_NAME: &str = "segments";
+pub const OUTPUT_PREFIX_LONG_NAME: &str = "output-prefix";
+pub const MODEL_LONG_NAME: &str = "model";

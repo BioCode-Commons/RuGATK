@@ -1,19 +1,34 @@
+#[cfg(feature = "htsjdk-jni")]
 #[path = "integrations/jvm-abi/class.rs"]
 pub mod class;
+#[cfg(feature = "htsjdk-jni")]
 #[path = "integrations/jvm-abi/index.rs"]
 mod index;
+#[cfg(feature = "htsjdk-jni")]
 #[path = "integrations/jvm-abi/genomicsdb.rs"]
 mod genomicsdb;
+#[cfg(feature = "htsjdk-jni")]
 #[path = "src/main/rust/org/broadinstitute/hellbender/utils/read/ReadConstants.rs"]
 mod read_constants;
+#[cfg(feature = "htsjdk-jni")]
 #[path = "integrations/jvm-abi/reference.rs"]
 mod reference;
+#[cfg(feature = "htsjdk-jni")]
 use std::{env, path::PathBuf};
 
+#[cfg(feature = "gkl-bgzf")]
+#[path = "integrations/gkl-bgzf/build.rs"]
+mod gkl_bgzf;
+
 fn main() {
-    if env::var_os("CARGO_FEATURE_HTSJDK_JNI").is_none() {
-        return;
-    }
+    #[cfg(feature = "gkl-bgzf")]
+    gkl_bgzf::build();
+    #[cfg(feature = "htsjdk-jni")]
+    emit_jni_classes();
+}
+
+#[cfg(feature = "htsjdk-jni")]
+fn emit_jni_classes() {
     let output = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
     reference::write(&output).expect("emit reference argument JNI signatures");
     index::write(&output).expect("emit index codec JNI signatures");

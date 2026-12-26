@@ -1,12 +1,5 @@
 //! Resolve the read filters implemented by the Rust ReadWalker.
-#[cfg(feature = "htsjdk-jni")]
-#[allow(non_snake_case)]
-pub(crate) mod header {
-    use crate::command_line_program::{Argument, ArgumentExceptionSite, Cardinality, ReadFilterField};
-    use crate::reference_types::{Failure, HtsResult as Result};
-    use jni::{objects::JObject, JNIEnv};
-    use std::collections::BTreeMap;
-
+mod discovered {
     /// Filter classes available to createInstanceForPlugin in the default release package scan.
     pub(crate) const NAMES: &[&str] = &[
         "AlignmentAgreesWithHeaderReadFilter",
@@ -66,7 +59,17 @@ pub(crate) mod header {
         "WellformedFlowBasedReadFilter",
         "WellformedReadFilter",
     ];
+}
+pub(crate) use discovered::NAMES;
+#[cfg(feature = "htsjdk-jni")]
+#[allow(non_snake_case)]
+pub(crate) mod header {
+    use crate::command_line_program::{Argument, ArgumentExceptionSite, Cardinality, ReadFilterField};
+    use crate::reference_types::{Failure, HtsResult as Result};
+    use jni::{objects::JObject, JNIEnv};
+    use std::collections::BTreeMap;
 
+    pub(crate) use super::NAMES;
     #[derive(Default)]
     pub(crate) struct GATKReadFilterPluginDescriptor {
         pub(crate) tool_defaults: &'static [&'static str],
@@ -533,5 +536,69 @@ pub(crate) mod header {
             }
             Ok(())
         }
+    }
+}
+
+
+#[cfg(feature="jvm-free")]
+#[allow(non_snake_case)]
+pub(crate) mod native {
+    use super::NAMES;
+    use crate::failure::{Failure,HtsResult};
+    use rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments;
+    use rupicard_jdk::java::util::hash_set::HashSet;
+
+    pub(crate) fn warning(message:impl std::fmt::Display) {
+        let date=rupicard_jdk::java::util::date::now_string();
+        let time=date.split_ascii_whitespace().nth(3).unwrap_or_default();
+        let ms=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().subsec_millis();
+        eprintln!("{time}.{ms:03} WARN  GATKReadFilterPluginDescriptor - {message}");
+    }
+    fn hashOrder(names:&[String])->HtsResult<Vec<String>> {
+        let unsupported=||Failure(69,"Unsupported Java hash set tree for read filter names".into());
+        let set=HashSet::fromCollection(names.iter().cloned()).map_err(|_|unsupported())?;
+        let result=set.iter().map_err(|_|unsupported())?.cloned().collect();
+        Ok(result)
+    }
+
+    pub(crate) fn validateAndResolvePlugins(args:&ParsedArguments<'_>,defaults:&[&str])->HtsResult<()> {
+        let enabled=args.values("read-filter");
+        let disabled=args.values("disable-read-filter");
+        let inverted=args.values("inverted-read-filter");
+        for (names,action) in [(enabled,"enabled"),(disabled,"disabled")] {
+            let duplicates=names.iter().enumerate().filter_map(|(i,n)|names[..i].contains(n).then_some(n.clone())).collect::<Vec<_>>();
+            if !duplicates.is_empty() {
+                let dup=hashOrder(&duplicates)?.join(", ");
+                return Err(Failure(1,format!("Illegal argument value: The read filter(s) are {action} more than once: {dup}")));
+            }
+        }
+        let all=enabled.iter().chain(inverted).cloned().collect::<Vec<_>>();
+        let both=hashOrder(&all)?.into_iter().filter(|n|disabled.contains(n)).collect::<Vec<_>>();
+        if !both.is_empty() {
+            return Err(Failure(1,format!("The read filter(s): {} are both enabled and disabled",both.join(", "))));
+        }
+        if enabled.iter().any(|n|inverted.contains(n)) {
+            // 4.7.0.0 formats the preceding, empty intersection in this error.
+            return Err(Failure(1,"The read filter(s):  are both enabled and inverted".into()));
+        }
+        for n in disabled {
+            if !NAMES.contains(&n.as_str()) {
+                return Err(Failure(1,format!("Illegal argument value: Disabled filter ({n}) does not exist")));
+            }
+            if !defaults.contains(&n.as_str()) {
+                warning(format_args!("Disabled filter ({n}) is not enabled by this tool"));
+            }
+        }
+        let order=hashOrder(&defaults.iter().map(|n|n.to_string()).collect::<Vec<_>>())?;
+        for n in order.iter().filter(|n|enabled.contains(n)) {
+            warning(format_args!("Redundant enabled filter ({n}) is enabled for this tool by default"));
+        }
+        if args.get("disable-tool-default-read-filters")!=Some("true") {
+            let bad=order.into_iter().filter(|n|inverted.contains(n)).collect::<Vec<_>>();
+            if !bad.is_empty() {
+                return Err(Failure(1,format!("The read filter(s): [{}] exist as tool default filters and were inverted, disable tool default read filters in order to use this filter",bad.join(", "))));
+            }
+        }
+        Ok(())
     }
 }

@@ -80,8 +80,16 @@ pub(crate) fn getDateTimeForDisplay(
     crate::reference_types::text(env, &date, "toString")
 }
 
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(feature = "native-genotypes")]
 const GATK_RANDOM_SEED: i64 = 47_382_911;
+
+/// Construct once per native invocation. All intervals and annotations
+/// must share the same state, including the cached second Gaussian.
+#[cfg(feature = "native-genotypes")]
+#[allow(non_snake_case)]
+pub fn newRandomGenerator() -> rupicard_jdk::java::util::random::Random {
+    rupicard_jdk::java::util::random::Random::new(GATK_RANDOM_SEED)
+}
 
 /// Utils owns the generator for the lifetime of the running JVM. Do not
 /// recreate it when constructing an engine, traversing another interval

@@ -1,7 +1,14 @@
 //! CountVariants.apply and onTraversalSuccess from GATK 4.7.0.0.
-use std::process::{ExitCode, ExitStatus};
+use std::process::ExitCode;
 
-fn launch(args: &[impl AsRef<std::ffi::OsStr>]) -> Result<ExitStatus, String> {
+#[cfg(all(feature = "native-genotypes", not(feature = "htsjdk-jni")))]
+#[path = "CountVariants/native.rs"]
+mod jvm_free;
+#[cfg(all(feature = "native-genotypes", not(feature = "htsjdk-jni")))]
+pub use jvm_free::{run, run_cli_os};
+
+#[cfg(any(feature = "htsjdk-jni", not(feature = "native-genotypes")))]
+fn launch(args: &[impl AsRef<std::ffi::OsStr>]) -> Result<std::process::ExitStatus, String> {
     crate::htsjdk_io::variant_command()?
         .arg("CountVariants")
         .args(args)
@@ -9,6 +16,7 @@ fn launch(args: &[impl AsRef<std::ffi::OsStr>]) -> Result<ExitStatus, String> {
         .map_err(|e| format!("Cannot start the variant reader: {e}"))
 }
 
+#[cfg(any(feature = "htsjdk-jni", not(feature = "native-genotypes")))]
 pub fn run(args: &[String]) -> Result<(), String> {
     let status = launch(args)?;
     if status.success() {
@@ -21,6 +29,7 @@ pub fn run_cli(args: &[String]) -> ExitCode {
     run_cli_os(args)
 }
 
+#[cfg(any(feature = "htsjdk-jni", not(feature = "native-genotypes")))]
 pub fn run_cli_os(args: &[impl AsRef<std::ffi::OsStr>]) -> ExitCode {
     match launch(args) {
         Ok(status) => ExitCode::from(

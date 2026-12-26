@@ -127,17 +127,20 @@ impl<'j> ReferenceCalls<'j> {
             rgq,
         })
     }
-    fn put_rgq(&self, env: &mut JNIEnv, attrs: &JObject, gq: i32) -> Result<()> {
+    fn box_gq<'a>(&self, env: &mut JNIEnv<'a>, gq: i32) -> Result<JObject<'a>> {
         // SAFETY: the anchored Integer.valueOf(I)Integer method receives one int.
-        let boxed = unsafe {
+        unsafe {
             env.call_static_method_unchecked(
                 &self.integer,
                 self.value_of,
                 jni::signature::ReturnType::Object,
                 &[jni::objects::JValue::Int(gq).as_jni()],
             )?
-            .l()?
-        };
+            .l()
+        }
+    }
+    fn put_rgq(&self, env: &mut JNIEnv, attrs: &JObject, gq: i32) -> Result<()> {
+        let boxed = self.box_gq(env, gq)?;
         invoke!(
             env,
             attrs,
@@ -247,6 +250,16 @@ pub fn cleanupGenotypeAnnotations<'a>(
     createRefGTs: bool,
     keepSB: bool,
 ) -> Result<JObject<'a>> {
+    cleanup_genotypes(env, vc, createRefGTs, keepSB, false)
+}
+
+fn cleanup_genotypes<'a>(
+    env: &mut JNIEnv<'a>,
+    vc: &JObject,
+    createRefGTs: bool,
+    keepSB: bool,
+    single_reference: bool,
+) -> Result<JObject<'a>> {
     let oldGTs = invoke!(
         env,
         vc,
@@ -274,8 +287,59 @@ pub fn cleanupGenotypeAnnotations<'a>(
     } else {
         None
     };
+    // nCopies is immutable. Its contents are shared only by diploid calls
+    // to the same REF object, within this single VariantContext.
+    let ref_pair = if let Some(c) = calls.as_ref().filter(|_| single_reference && size > 0) {
+        let reference = invoke!(
+            env, vc, "getReference", "()Lhtsjdk/variant/variantcontext/Allele;", &[]
+        )?.l()?;
+        // SAFETY: resolve() binds nCopies(int,Object) to Collections.
+        unsafe {
+            env.call_static_method_unchecked(
+                &c.collections,
+                c.copies,
+                jni::signature::ReturnType::Object,
+                &[jni::objects::JValue::Int(2).as_jni(),
+                  jni::objects::JValue::Object(&reference).as_jni()],
+            )?.l()?
+        }
+    } else {
+        JObject::null()
+    };
     transform(env, &oldGTs, list, |env, old| {
         let extended = invoke!(env, old, "getExtendedAttributes", "()Ljava/util/Map;", &[])?.l()?;
+        let sample = GenotypeView::new(env, old)?;
+        // A sole MIN_DP replaces DP. There is no SB or PGT to edit and
+        // no alternate allele requiring an AD array. Add RGQ directly
+        // to this sample's builder instead of copying an intermediate map.
+        let mut parsed_depth = None;
+        if let Some(c) = calls.as_ref().filter(|_| !ref_pair.is_null() && sample.fast()) {
+            if sample.ploidy(env)? == 2 && invoke!(env, &extended, "size", "()I", &[])?.i()? == 1 {
+                let minimum = invoke!(env, old, "getExtendedAttribute",
+                    "(Ljava/lang/String;)Ljava/lang/Object;", &[(&min_dp).into()])?.l()?;
+                if !minimum.is_null() {
+                    let depth = parse_int_bound(env, &minimum, Some(c))?;
+                    let quality = if depth > 0 { sample.quality(env)? } else { -1 };
+                    if quality > 0 {
+                        // SAFETY: copy_gt is the anchored Genotype copy constructor.
+                        let b = unsafe {
+                            env.new_object_unchecked(&genotype_builder, copy_gt,
+                                &[jni::objects::JValue::Object(old).as_jni()])?
+                        };
+                        let boxed = c.box_gq(env, quality)?;
+                        invoke!(env, &b, "DP", "(I)Lhtsjdk/variant/variantcontext/GenotypeBuilder;", &[depth.into()])?;
+                        invoke!(env, &b, "alleles", "(Ljava/util/List;)Lhtsjdk/variant/variantcontext/GenotypeBuilder;", &[(&ref_pair).into()])?;
+                        invoke!(env, &b, "noGQ", "()Lhtsjdk/variant/variantcontext/GenotypeBuilder;", &[])?;
+                        invoke!(env, &b, "noPL", "()Lhtsjdk/variant/variantcontext/GenotypeBuilder;", &[])?;
+                        invoke!(env, &b, "noAttributes", "()Lhtsjdk/variant/variantcontext/GenotypeBuilder;", &[])?;
+                        invoke!(env, &b, "attribute", "(Ljava/lang/String;Ljava/lang/Object;)Lhtsjdk/variant/variantcontext/GenotypeBuilder;",
+                            &[(&c.rgq).into(), (&boxed).into()])?;
+                        return make(env, &b).map(Some);
+                    }
+                    parsed_depth = Some(depth);
+                }
+            }
+        }
         // SAFETY: both constructor IDs belong to their live class objects.
         // getExtendedAttributes() returns Map, and old is a Genotype from oldGTs.
         let attrs = unsafe {
@@ -292,12 +356,22 @@ pub fn cleanupGenotypeAnnotations<'a>(
                 &[jni::objects::JValue::Object(old).as_jni()],
             )?
         };
-        let mut depth = if invoke!(env, old, "hasDP", "()Z", &[])?.z()? {
+        // HTSJDK's final FastGenotype stores immutable DP and GQ. Its inherited
+        // presence tests read the same fields and compare them with -1. Other
+        // classes can override the tests and the repeated getters separately.
+        let mut depth = if let Some(depth) = parsed_depth {
+            depth
+        } else if sample.fast() {
+            match sample.depth(env)? {
+                -1 => 0,
+                dp => dp,
+            }
+        } else if invoke!(env, old, "hasDP", "()Z", &[])?.z()? {
             invoke!(env, old, "getDP", "()I", &[])?.i()?
         } else {
             0
         };
-        if invoke!(
+        if parsed_depth.is_some() || invoke!(
             env,
             old,
             "hasExtendedAttribute",
@@ -306,15 +380,16 @@ pub fn cleanupGenotypeAnnotations<'a>(
         )?
         .z()?
         {
-            let value = invoke!(
-                env,
-                old,
-                "getAnyAttribute",
-                "(Ljava/lang/String;)Ljava/lang/Object;",
-                &[(&min_dp).into()],
-            )?
-            .l()?;
-            depth = parse_int_bound(env, &value, calls.as_ref())?;
+            if parsed_depth.is_none() {
+                let value = invoke!(
+                    env,
+                    old,
+                    "getAnyAttribute",
+                    "(Ljava/lang/String;)Ljava/lang/Object;",
+                    &[(&min_dp).into()],
+                )?.l()?;
+                depth = parse_int_bound(env, &value, calls.as_ref())?;
+            }
             invoke!(
                 env,
                 &builder,
@@ -368,8 +443,18 @@ pub fn cleanupGenotypeAnnotations<'a>(
             )?;
         }
         if let Some(calls) = &calls {
-            if depth > 0 && invoke!(env, old, "hasGQ", "()Z", &[])?.z()? {
-                let confident = invoke!(env, old, "getGQ", "()I", &[])?.i()? > 0;
+            let quality = if depth <= 0 {
+                None
+            } else if sample.fast() {
+                let value = sample.quality(env)?;
+                (value != -1).then_some(value)
+            } else if invoke!(env, old, "hasGQ", "()Z", &[])?.z()? {
+                Some(invoke!(env, old, "getGQ", "()I", &[])?.i()?)
+            } else {
+                None
+            };
+            if let Some(value) = quality {
+                let confident = value > 0;
                 set_alleles_bound(env, &builder, old, confident.then_some(vc), Some(calls))?;
                 invoke!(
                     env,
@@ -378,7 +463,11 @@ pub fn cleanupGenotypeAnnotations<'a>(
                     "()Lhtsjdk/variant/variantcontext/GenotypeBuilder;",
                     &[]
                 )?;
-                let gq = invoke!(env, old, "getGQ", "()I", &[])?.i()?;
+                let gq = if sample.fast() {
+                    value
+                } else {
+                    invoke!(env, old, "getGQ", "()I", &[])?.i()?
+                };
                 calls.put_rgq(env, &attrs, gq)?;
             } else {
                 set_alleles_bound(env, &builder, old, None, Some(calls))?;
@@ -528,6 +617,19 @@ impl<'g, 'j> GenotypeView<'g, 'j> {
             .i()
         }
     }
+    fn depth(&self, env: &mut JNIEnv) -> Result<i32> {
+        use jni::signature::{Primitive, ReturnType};
+        // SAFETY: getDP()I was resolved on this borrowed receiver.
+        unsafe {
+            env.call_method_unchecked(
+                self.genotype,
+                self.methods.dp,
+                ReturnType::Primitive(Primitive::Int),
+                &[],
+            )?
+            .i()
+        }
+    }
     pub(crate) fn quality(&self, env: &mut JNIEnv) -> Result<i32> {
         use jni::signature::{Primitive, ReturnType};
         // SAFETY: getGQ()I was resolved on this borrowed receiver.
@@ -554,20 +656,28 @@ impl<'g, 'j> GenotypeView<'g, 'j> {
             .z()
         }
     }
+    pub(crate) fn pl<'a>(
+        &self,
+        env: &mut JNIEnv<'a>,
+    ) -> Result<jni::objects::JIntArray<'a>> {
+        // SAFETY: getPL()[I was resolved on this live genotype's class.
+        unsafe {
+            env.call_method_unchecked(self.genotype, self.methods.pl, jni::signature::ReturnType::Array, &[])?
+                .l().map(Into::into)
+        }
+    }
     pub(crate) fn arrays<'a>(
         &self,
         env: &mut JNIEnv<'a>,
     ) -> Result<(jni::objects::JIntArray<'a>, jni::objects::JIntArray<'a>)> {
         use jni::signature::ReturnType;
-        // SAFETY: both bound methods return int[] and take no arguments.
+        let pl = self.pl(env)?;
+        // SAFETY: getAD()[I was resolved on this live genotype's class.
         unsafe {
-            let pl = env
-                .call_method_unchecked(self.genotype, self.methods.pl, ReturnType::Array, &[])?
-                .l()?;
             let ad = env
                 .call_method_unchecked(self.genotype, self.methods.ad, ReturnType::Array, &[])?
                 .l()?;
-            Ok((pl.into(), ad.into()))
+            Ok((pl, ad.into()))
         }
     }
     pub(crate) fn alleles<'a>(&self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
@@ -962,7 +1072,10 @@ impl<'j> GenotypeGVCFsEngine<'_, 'j> {
         calls: &mut impl GermlineCalls<'j>,
         outputNonVariants: bool,
     ) -> HtsResult<JObject<'j>> {
-        self.callRegionForTraversal(env, loc, variants, reference, calls, outputNonVariants, false)
+        self.callRegionForTraversal(
+            env, loc, variants, reference, calls, outputNonVariants,
+            crate::reference_confidence_variant_context_merger::MergeInput::External,
+        )
     }
 
     // Only the GenomicsDB traversal owns both the decoder and the input
@@ -976,13 +1089,21 @@ impl<'j> GenotypeGVCFsEngine<'_, 'j> {
         reference: &mut ReferenceContext<'_, 'j>,
         calls: &mut impl GermlineCalls<'j>,
         outputNonVariants: bool,
-        privateGenomicsDB: bool,
+        input: crate::reference_confidence_variant_context_merger::MergeInput,
     ) -> HtsResult<JObject<'j>> {
         use crate::{
             allele_subsetting_utils::MappingError,
-            reference_confidence_variant_context_merger::MergeOptions, reference_types::Failure,
+            reference_confidence_variant_context_merger::{MergeInput, MergeOptions},
+            reference_types::Failure,
         };
-        let subset = getVariantSubsetToProcess(env, loc, variants, self.includeNonVariants)?;
+        // A private singleton from the DB either starts here (one match)
+        // or spans the locus (no matches, hence the original list). Both
+        // outcomes feed exactly that record to the read-only merger.
+        let singleton = self.includeNonVariants && input == MergeInput::DatabaseAllSites
+            && invoke!(env, variants, "size", "()I", &[])?.i()? == 1;
+        let subset = getVariantSubsetToProcess(
+            env, loc, variants, self.includeNonVariants && !singleton,
+        )?;
         let variantsToProcess = subset.as_ref().unwrap_or(variants);
         let radius = referenceWindow(self.dragStrMaximumLength, self.dontUseDragstrPriors);
         reference.setWindow(env, radius, radius)?;
@@ -999,7 +1120,7 @@ impl<'j> GenotypeGVCFsEngine<'_, 'j> {
             .merger
             .mergeInterval(
                 env, variantsToProcess, loc, base, options,
-                privateGenomicsDB && !outputNonVariants && !self.includeNonVariants,
+                input,
             )
             .map_err(|err| match err {
                 MappingError::BadInput(failure) => failure,
@@ -1018,6 +1139,9 @@ impl<'j> GenotypeGVCFsEngine<'_, 'j> {
                     }
                 }
             })?;
+        let Some(mergedVC) = mergedVC else {
+            return Ok(JObject::null());
+        };
         if let Some((thresholds,maxAltAlleles)) = self.merger.somaticInput {
             return regenotypeSomaticVC(
                 env, mergedVC, outputNonVariants, self.outputHeader, thresholds, maxAltAlleles,
@@ -1309,8 +1433,8 @@ pub fn regenotypeVC<'j>(
 ) -> HtsResult<JObject<'j>> {
     use crate::gatk_variant_context_utils::{isProperlyPolymorphic, reverseTrimAlleles};
     crate::annotation_values::require_variant(env, &originalVC)?;
-    let result = if invoke!(env, &originalVC, "isVariant", "()Z", &[])?.z()?
-        && hasDepth(env, &originalVC)?
+    let variant = invoke!(env, &originalVC, "isVariant", "()Z", &[])?.z()?;
+    let result = if variant && hasDepth(env, &originalVC)?
     {
         let regenotypedVC = ops.calculateGenotypes(env, &originalVC, includeNonVariants)?;
         if regenotypedVC.is_null() {
@@ -1353,7 +1477,12 @@ pub fn regenotypeVC<'j>(
         Ok(buildVariant(env, &b)?)
     } else if includeNonVariants {
         let b = variantBuilder(env, &result)?;
-        let clean = cleanupGenotypeAnnotations(env, &result, true, false)?;
+        let concrete_reference = !variant && {
+            let class = env.get_object_class(&result)?;
+            let expected = env.find_class("htsjdk/variant/variantcontext/VariantContext")?;
+            env.is_same_object(class, expected)?
+        };
+        let clean = cleanup_genotypes(env, &result, true, false, concrete_reference)?;
         let b = setGenotypes(env, &b, &clean)?;
         let preannotated = buildVariant(env, &b)?;
         ops.annotateContext(env, &preannotated, reference, AnnotationSelection::HomRef)
@@ -1388,6 +1517,7 @@ pub(crate) struct Caller {
 }
 struct Operations {
     usePLsToAssign: bool,
+    privateMerged: bool,
     alleleFrequencyCalculator: AlleleFrequencyCalculator,
     hasWarned: bool,
 }
@@ -1413,7 +1543,7 @@ impl<'j> GenotypingOperations<'j> for Operations {
         vc: &JObject,
         ploidy: i32,
     ) -> HtsResult<crate::af_calculation_result::AFCalculationResult<'j>> {
-        self.alleleFrequencyCalculator.calculate(env, vc, ploidy)
+        self.alleleFrequencyCalculator.calculateImpl(env, vc, ploidy, self.privateMerged)
     }
 }
 impl Caller {
@@ -1463,6 +1593,7 @@ impl Caller {
                 },
             },
             operations: Operations {
+                privateMerged: false,
                 usePLsToAssign: args.genotypeAssignmentMethod == GenotypeAssignmentMethod::USE_PLS_TO_ASSIGN,
                 alleleFrequencyCalculator: calculator,
                 hasWarned: false,
@@ -1678,6 +1809,11 @@ impl<'j> GermlineCalls<'j> for GermlineLocus<'_, '_> {
         reference: &mut ReferenceContext<'_, 'j>,
         selection: AnnotationSelection,
     ) -> HtsResult<JObject<'j>> {
+        if matches!(selection, AnnotationSelection::HomRef)
+            && self.annotations.canReuseCleanHomRef()
+        {
+            return Ok(env.new_local_ref(vc)?);
+        }
         self.annotations.annotateContextWithFeatures(
             env,
             vc,
@@ -1707,7 +1843,11 @@ pub(crate) fn initialize<'j>(
 ) -> HtsResult<InitializedEngine<'j>> {
     let keepSB = args.plugin.getResolvedInstances().any(|name| name == "StrandBiasBySample");
     let sampleNameSet = env.call_method(inputVCFHeader, "getGenotypeSamples", "()Ljava/util/List;", &[])?.l()?;
-    let genotyping = GenotypeCallers::fromAnnotations(env, args.genotypeArgs, annotationEngine)?;
+    let mut genotyping = GenotypeCallers::fromAnnotations(env, args.genotypeArgs, annotationEngine)?;
+    // The traversal owns the merged genotypes throughout inference. Never
+    // enable this for caller-supplied VCs or a mutable likelihood array.
+    genotyping.genotypingEngine.operations.privateMerged = true;
+    genotyping.forceOutputGenotypingEngine.operations.privateMerged = true;
     let requestedReducibleKeys = env.new_object("java/util/HashSet", "()V", &[])?;
     for key in annotationEngine.requestedReducibleKeys() {
         let name = env.auto_local(env.new_string(*key)?);

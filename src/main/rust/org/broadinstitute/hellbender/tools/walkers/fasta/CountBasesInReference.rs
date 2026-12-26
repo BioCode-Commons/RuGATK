@@ -1,6 +1,14 @@
 //! CountBasesInReference.apply and onTraversalSuccess.
+#[cfg(not(feature = "jvm-free"))]
 use std::process::ExitCode;
 
+#[cfg(feature = "jvm-free")]
+#[path = "CountBasesInReference/native.rs"]
+mod jvm_free;
+#[cfg(feature = "jvm-free")]
+pub use jvm_free::{run, run_cli, run_os};
+
+#[cfg(not(feature = "jvm-free"))]
 fn launch(args: &[String]) -> Result<std::process::ExitStatus, String> {
     crate::htsjdk_io::reference_reader_command()?
         .arg("CountBasesInReference")
@@ -9,6 +17,7 @@ fn launch(args: &[String]) -> Result<std::process::ExitStatus, String> {
         .map_err(|e| format!("Cannot start the reference worker: {e}"))
 }
 
+#[cfg(not(feature = "jvm-free"))]
 pub fn run(args: &[String]) -> Result<(), String> {
     let status = launch(args)?;
     if status.success() {
@@ -18,6 +27,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
 }
 
+#[cfg(not(feature = "jvm-free"))]
 pub fn run_cli(args: &[String]) -> ExitCode {
     match launch(args) {
         Ok(status) => ExitCode::from(
@@ -33,8 +43,44 @@ pub fn run_cli(args: &[String]) -> ExitCode {
     }
 }
 
+#[cfg(any(feature = "jvm-free", feature = "htsjdk-jni"))]
+#[allow(non_snake_case)]
+struct CountBasesInReference<'a> {
+    baseCounts: [i64; 256],
+    output: Option<&'a str>,
+}
+
+#[cfg(any(feature = "jvm-free", feature = "htsjdk-jni"))]
+impl CountBasesInReference<'_> {
+    fn apply(&mut self, bases: &[u8]) -> crate::failure::HtsResult<()> {
+        for &base in bases {
+            if base > 127 {
+                return Err(crate::failure::Failure(
+                    3,
+                    "reference base exceeds signed array index".into(),
+                ));
+            }
+            let n = &mut self.baseCounts[usize::from(base)];
+            *n = n.wrapping_add(1);
+        }
+        Ok(())
+    }
+
+    fn counts_text(&self) -> String {
+        use std::fmt::Write;
+        let mut text = String::new();
+        for (i, &n) in self.baseCounts.iter().enumerate() {
+            if n > 0 {
+                writeln!(text, "{} : {n}", char::from(i as u8)).expect("writing to String");
+            }
+        }
+        text
+    }
+}
+
 #[cfg(feature = "htsjdk-jni")]
 mod native {
+    use super::CountBasesInReference;
     use crate::{
         command_line_program::{self as program, Argument, Cardinality},
         optional_text_output,
@@ -43,37 +89,16 @@ mod native {
         reference_walker,
     };
     use jni::JNIEnv;
-    use std::fmt::Write;
     use std::process::ExitCode;
 
-    #[allow(non_snake_case)]
-    struct CountBasesInReference<'a> {
-        baseCounts: [i64; 256],
-        output: Option<&'a str>,
-    }
     impl reference_walker::ReferenceWalker for CountBasesInReference<'_> {
         fn apply(&mut self, bases: &[u8]) -> HtsResult<()> {
-            for &base in bases {
-                if base > 127 {
-                    return Err(Failure(
-                        3,
-                        "reference base exceeds signed array index".into(),
-                    ));
-                }
-                let n = &mut self.baseCounts[usize::from(base)];
-                *n = n.wrapping_add(1);
-            }
-            Ok(())
+            CountBasesInReference::apply(self, bases)
         }
 
         #[allow(non_snake_case)]
         fn onTraversalSuccess(&self, env: &mut JNIEnv) -> HtsResult<()> {
-            let mut text = String::new();
-            for (i, &n) in self.baseCounts.iter().enumerate() {
-                if n > 0 {
-                    writeln!(text, "{} : {n}", char::from(i as u8)).expect("writing to String");
-                }
-            }
+            let text = self.counts_text();
             optional_text_output::print(env, self.output, &text)?;
             print!("{text}");
             Ok(())

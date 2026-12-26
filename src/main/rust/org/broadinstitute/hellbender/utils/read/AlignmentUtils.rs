@@ -160,7 +160,7 @@ pub fn normalizeAlleles(
 ) -> Result<(i32, i32), AlignmentError> {
     normalizeSlices(sequences, bounds, maxShift, trim)
 }
-fn normalizeSlices(
+pub(crate) fn normalizeSlices(
     sequences: &[impl AsRef<[u8]>],
     bounds: &mut [std::ops::Range<i32>],
     maxShift: i32,

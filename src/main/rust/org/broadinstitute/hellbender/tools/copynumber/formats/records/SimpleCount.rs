@@ -1,15 +1,20 @@
 //! A nonnegative count associated with a genomic interval.
 #![allow(non_snake_case)]
+use crate::simple_interval::{Locatable, SimpleInterval};
+#[cfg(feature = "jvm-free")]
+use crate::{copy_number_argument_validation_utils::illegalArgument, failure::HtsResult};
+#[cfg(feature = "htsjdk-jni")]
 use crate::{
     feature_codec::illegal,
     instance_method::invoke,
     java_stack_trace::Site,
     reference_types::{exception_if, text, Failure, HtsResult},
-    simple_interval::{Locatable, SimpleInterval},
 };
+#[cfg(feature = "htsjdk-jni")]
 use jni::{objects::JObject, JNIEnv};
 use std::{any::Any, fmt};
 
+#[cfg(feature = "htsjdk-jni")]
 fn constructor(line: i32) -> Site {
     Site::new(
         "org.broadinstitute.hellbender.tools.copynumber.formats.records.SimpleCount",
@@ -24,6 +29,16 @@ pub struct SimpleCount {
 }
 
 impl SimpleCount {
+    #[cfg(feature = "jvm-free")]
+    pub fn new(interval: Option<SimpleInterval>, count: i32) -> HtsResult<Self> {
+        let interval = interval.ok_or_else(|| illegalArgument("Null object is not allowed here."))?;
+        if count < 0 {
+            return Err(illegalArgument(format!("Can't construct SimpleCount with negative count at {interval}.")));
+        }
+        Ok(Self { interval, count })
+    }
+
+    #[cfg(feature = "htsjdk-jni")]
     pub fn new(interval: Option<SimpleInterval>, count: i32) -> HtsResult<Self> {
         let interval = interval.ok_or_else(|| {
             illegal("Null object is not allowed here.").at_runtime(&[constructor(23)])
@@ -31,6 +46,7 @@ impl SimpleCount {
         Self::checked(interval, count, 24)
     }
 
+    #[cfg(feature = "htsjdk-jni")]
     fn checked(interval: SimpleInterval, count: i32, line: i32) -> HtsResult<Self> {
         if count < 0 {
             return Err(illegal(format!(
@@ -44,6 +60,7 @@ impl SimpleCount {
         Ok(Self { interval, count })
     }
 
+    #[cfg(feature = "htsjdk-jni")]
     pub fn fromNamedFeature(env: &mut JNIEnv, feature: &JObject) -> HtsResult<Self> {
         let name = invoke!(env, feature, "getName", "()Ljava/lang/String;", &[])?.l()?;
         // Integer.parseInt also handles null names and non-ASCII decimal digits.

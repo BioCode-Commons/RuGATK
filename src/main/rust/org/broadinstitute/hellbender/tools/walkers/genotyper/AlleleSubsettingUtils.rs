@@ -53,6 +53,16 @@ fn add_likelihood(
         }
     }
     let difference = (gls[best] - gls[0]).abs();
+    add_best_likelihood(sums, sample_ploidy, default_ploidy, best, difference)
+}
+
+fn add_best_likelihood(
+    sums: &mut [f64],
+    sample_ploidy: i32,
+    default_ploidy: i32,
+    best: usize,
+    difference: f64,
+) -> Result<(), &'static str> {
     let ploidy = if sample_ploidy > 0 {
         sample_ploidy
     } else {
@@ -305,6 +315,189 @@ pub fn generateAD(
     }).collect()
 }
 
+#[cfg(feature = "native-genotypes")]
+#[path = "AlleleSubsettingUtils/native.rs"]
+mod subset_native;
+
+#[cfg(feature = "native-genotypes")]
+#[allow(non_snake_case)]
+pub mod native {
+    pub use super::subset_native::subsetAlleles;
+
+    pub fn remapRLengthList<T: Clone>(original: Vec<T>, indices: &[i32], filler: T) -> HtsResult<Vec<T>> {
+        remapList(original, indices, 0, filler)
+    }
+
+    pub fn remapALengthList<T: Clone>(original: Vec<T>, indices: &[i32], filler: T) -> HtsResult<Vec<T>> {
+        remapList(original, indices, 1, filler)
+    }
+
+    fn remapList<T: Clone>(original: Vec<T>, indices: &[i32], offset: usize, filler: T) -> HtsResult<Vec<T>> {
+        if original.len() + offset == indices.len()
+            && indices.iter().enumerate().skip(offset).all(|(i, &j)| i as i32 == j)
+        {
+            return Ok(original);
+        }
+        let mut values = Vec::with_capacity(indices.len().saturating_sub(offset));
+        for &i in indices.iter().skip(offset) {
+            let old = i.wrapping_sub(offset as i32);
+            if old < 0 {
+                return Err(Failure(3, format!(
+                    "java.lang.IndexOutOfBoundsException: Index {old} out of bounds for length {}", original.len()
+                )));
+            }
+            values.push(original.get(old as usize).unwrap_or(&filler).clone());
+        }
+        Ok(values)
+    }
+    use crate::{
+        failure::{Failure, HtsResult},
+        genotype_index_calculator::native::indexOfFirstGenotypeWithAllele,
+    };
+    use ruhtsjdk::htsjdk::variant::variantcontext::{Allele, Genotype, VariantContext};
+
+    /// Keep the original allele order. The no-subsetting branch must not
+    /// force decoding of a lazy GenotypesContext.
+    pub fn calculateMostLikelyAlleles(
+        vc: &VariantContext,
+        defaultPloidy: i32,
+        numAltAllelesToKeep: i32,
+        ensureReturnContainsAlt: bool,
+    ) -> HtsResult<std::borrow::Cow<'_, [Allele]>> {
+        if defaultPloidy <= 0 {
+            return Err(Failure(3, format!(
+                "java.lang.IllegalArgumentException: default ploidy must be > 0 but defaultPloidy={defaultPloidy}"
+            )));
+        }
+        if numAltAllelesToKeep <= 0 {
+            return Err(Failure(3, format!(
+                "java.lang.IllegalArgumentException: numAltAllelesToKeep must be > 0, but numAltAllelesToKeep={numAltAllelesToKeep}"
+            )));
+        }
+        let excluded = if vc.hasAllele(&Allele::NON_REF_ALLELE) { 2 } else { 1 };
+        if numAltAllelesToKeep >= vc.getNAlleles() - excluded {
+            return Ok(std::borrow::Cow::Borrowed(vc.getAlleles()));
+        }
+        let sums = calculateLikelihoodSums(vc, defaultPloidy, ensureReturnContainsAlt)?;
+        filterToMaxNumberOfAltAllelesBasedOnScores(numAltAllelesToKeep, vc.getAlleles(), &sums)
+            .map(std::borrow::Cow::Owned)
+    }
+
+    fn filterToMaxNumberOfAltAllelesBasedOnScores(
+        numAltAllelesToKeep: i32,
+        alleles: &[Allele],
+        likelihoodSums: &[f64],
+    ) -> HtsResult<Vec<Allele>> {
+        let non_ref = alleles.iter().position(|a| a == &Allele::NON_REF_ALLELE);
+        let keep = super::rank_alternates(
+            alleles.len(), non_ref, numAltAllelesToKeep as usize, likelihoodSums,
+        ).map_err(|message| Failure(3, message.to_owned()))?;
+        Ok(alleles.iter().enumerate().filter_map(|(i, a)| {
+            (i == 0 || Some(i) == non_ref || keep.binary_search(&i).is_ok()).then(|| a.clone())
+        }).collect())
+    }
+
+    /// HTSJDK resolves each name through the context's own lookup table.
+    /// Accumulation order affects rounding and the ranking of tied scores.
+    pub fn calculateLikelihoodSums(
+        vc: &VariantContext,
+        defaultPloidy: i32,
+        countAllelesWithoutHomRef: bool,
+    ) -> HtsResult<Vec<f64>> {
+        let mut sums = vec![0.0; vc.getAlleles().len()];
+        let ordered = vc.getGenotypes().iterateInSampleNameOrder().map_err(|e| {
+            Failure(3, match e.getMessage() {
+                Some(message) => format!("{}: {message}", e.className()),
+                None => e.className().to_owned(),
+            })
+        })?;
+        for genotype in ordered {
+            let Some(values) = genotype.getPL() else { continue };
+            // MathUtils.maxElementIndex rejects an empty array. For a
+            // singleton and start=1 it returns 1, then the GL access fails.
+            if values.is_empty() {
+                return Err(Failure(3, "java.lang.IllegalArgumentException: array may not be empty".into()));
+            }
+            if countAllelesWithoutHomRef && values.len() == 1 {
+                return Err(Failure(3,
+                    "java.lang.ArrayIndexOutOfBoundsException: Index 1 out of bounds for length 1".into(),
+                ));
+            }
+            // GL = PL / -10.0 is strictly decreasing over the i32 domain.
+            // Compare PLs directly, keeping the first tie. Convert only the
+            // two terms, in Java's order, to avoid changing rounding.
+            let mut best = usize::from(countAllelesWithoutHomRef);
+            for i in best + 1..values.len() {
+                if values[i] < values[best] {
+                    best = i;
+                }
+            }
+            // The all-reference genotype contributes to no alternate.
+            if best == 0 && (genotype.getPloidy() > 0 || defaultPloidy > 0) {
+                continue;
+            }
+            let difference = (f64::from(values[best]) / -10.0 - f64::from(values[0]) / -10.0).abs();
+            super::add_best_likelihood(
+                &mut sums, genotype.getPloidy(), defaultPloidy, best, difference,
+            ).map_err(|message| Failure(3, message.to_owned()))?;
+        }
+        Ok(sums)
+    }
+
+    fn indexOfBestDel(alleles: &[Allele], pls: &[i32], ploidy: i32) -> HtsResult<Option<i32>> {
+        let mut best = None;
+        let mut minimum = i32::MAX;
+        for (i, allele) in alleles.iter().enumerate() {
+            if allele != &Allele::SPAN_DEL {
+                continue;
+            }
+            let next = indexOfFirstGenotypeWithAllele(ploidy, i as i32 + 1)
+                .map_err(|message| Failure(3, message))?;
+            let index = (next as i32).wrapping_sub(1);
+            let pl = *pls.get(index as usize).ok_or_else(|| Failure(3, format!(
+                "java.lang.ArrayIndexOutOfBoundsException: Index {index} out of bounds for length {}", pls.len()
+            )))?;
+            if pl < minimum {
+                minimum = pl;
+                best = Some(i as i32);
+            }
+        }
+        Ok(best)
+    }
+
+    /// Return the mapping and whether a subsequent sample could choose a
+    /// different deletion. This also covers an AD-only first sample.
+    pub fn getIndexesOfRelevantAllelesForGVCF(
+        remapped: &[Allele],
+        targets: &[Allele],
+        position: i32,
+        genotype: &Genotype,
+        somatic: bool,
+    ) -> HtsResult<(Vec<i32>, bool)> {
+        if remapped.is_empty() || targets.is_empty() {
+            return Err(Failure(3, "java.lang.IllegalArgumentException: The collection is empty: collection must not be null or empty.".into()));
+        }
+        let fallback = remapped.iter().position(|a| a == &Allele::NON_REF_ALLELE)
+            .ok_or_else(|| Failure(2, format!("The list of input alleles must contain <NON_REF> as an allele but that is not the case at position {position}; please use the Haplotype Caller with gVCF output to generate appropriate records")))? as i32;
+        let mut indices = Vec::with_capacity(targets.len());
+        indices.push(0);
+        let mut sample_specific = false;
+        for target in &targets[1..] {
+            if !somatic && target == &Allele::SPAN_DEL
+                && remapped.iter().filter(|a| **a == Allele::SPAN_DEL).nth(1).is_some()
+            {
+                sample_specific = true;
+                if let Some(pls) = genotype.getPL() {
+                    indices.push(indexOfBestDel(remapped, pls, genotype.getPloidy())?.unwrap_or(fallback));
+                    continue;
+                }
+            }
+            indices.push(remapped.iter().position(|a| a == target).map_or(fallback, |i| i as i32));
+        }
+        Ok((indices, sample_specific))
+    }
+}
+
 #[cfg(feature = "htsjdk-jni")]
 #[allow(non_snake_case)]
 mod gvcf {
@@ -463,6 +656,21 @@ mod gvcf {
             g: &JObject,
             somatic: bool,
         ) -> Result<Vec<i32>, MappingError> {
+            self.indicesForSample(env, remapped, targets, position, g, somatic)
+                .map(|(indices, _)| indices)
+        }
+
+        /// Only the SPAN_DEL branch can consult the genotype's PLs.
+        /// Report its presence during the existing walk over target alleles.
+        pub(crate) fn indicesForSample(
+            &self,
+            env: &mut JNIEnv,
+            remapped: &JObject,
+            targets: &JObject,
+            position: i32,
+            g: &JObject,
+            somatic: bool,
+        ) -> Result<(Vec<i32>, bool), MappingError> {
             if remapped.is_null() || targets.is_null() {
                 nonempty(env, remapped)?;
                 nonempty(env, targets)?;
@@ -493,6 +701,7 @@ mod gvcf {
                 nonempty(env, targets)?;
             }
             let mut mapping = vec![0; size as usize];
+            let mut sample_dependent = false;
 
             for (i, slot) in mapping.iter_mut().enumerate().skip(1) {
                 let target = invoke!(
@@ -504,8 +713,9 @@ mod gvcf {
                 )?
                 .l()?;
                 let target = env.auto_local(target);
-                let index = if env.is_same_object(&*target, span)?
-                    && !somatic
+                let spanning = env.is_same_object(&*target, span)? && !somatic;
+                sample_dependent |= spanning;
+                let index = if spanning
                     && invoke!(env, g, "hasPL", "()Z", &[])?.z()?
                     && env
                         .call_static_method(
@@ -533,7 +743,7 @@ mod gvcf {
                 };
                 *slot = if index == -1 { fallback } else { index };
             }
-            Ok(mapping)
+            Ok((mapping, sample_dependent))
         }
     }
 }

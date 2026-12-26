@@ -1,10 +1,18 @@
 //! IndexFeatureFile from GATK 4.7.0.0. The release HTSJDK IndexFactory creates and writes the index.
 #![allow(non_snake_case)]
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
+#[cfg(not(feature = "jvm-free"))]
+use std::process::Command;
+#[cfg(feature = "jvm-free")]
+#[path = "IndexFeatureFile/native.rs"]
+mod jvm_free;
+#[cfg(feature = "jvm-free")]
+pub use jvm_free::run_cli_os;
 pub fn run_cli(args: &[String]) -> ExitCode {
     run_cli_os(args)
 }
 
+#[cfg(not(feature = "jvm-free"))]
 pub fn run_cli_os(args: &[impl AsRef<std::ffi::OsStr>]) -> ExitCode {
     let run = (|| -> Result<_, String> {
         crate::htsjdk_io::check_io_mode()?;

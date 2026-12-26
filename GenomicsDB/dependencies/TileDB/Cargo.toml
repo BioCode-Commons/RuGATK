@@ -1,0 +1,17 @@
+[package]
+name = "rugatk-tiledb"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+
+[lib]
+path = "core/src/lib.rs"
+
+[features]
+fast-deflate = ["dep:libdeflater"]
+fast-inflate = ["dep:libdeflate-sys"]
+
+[dependencies]
+libdeflater = { version = "=1.27.1", optional = true }
+libdeflate-sys = { version = "=1.27.1", optional = true }

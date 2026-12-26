@@ -1,0 +1,20 @@
+[package]
+name = "rugatk-genomicsdb"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "src/main/rust/lib.rs"
+
+[features]
+fast-deflate = ["rugatk-tiledb/fast-deflate"]
+fast-inflate = ["rugatk-tiledb/fast-inflate"]
+
+[dependencies]
+serde_json = "=1.0.157"
+rugatk-tiledb = { path = "dependencies/TileDB" }
+
+[workspace]
+members = ["dependencies/TileDB"]
+resolver = "2"

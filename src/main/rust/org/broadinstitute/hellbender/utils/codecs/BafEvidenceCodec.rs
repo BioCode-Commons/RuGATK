@@ -1,17 +1,11 @@
 //! BafEvidenceCodec.decode(String). IndexFactory only consumes the location.
+use crate::failure::{Failure, HtsResult};
 use crate::feature_codec::{columns, illegal, parseUnsignedInt, Feature};
-use crate::reference_types::HtsResult;
-use jni::JNIEnv;
-pub(crate) fn decode(env: &mut JNIEnv, line: &str) -> HtsResult<Option<Feature>> {
+use rupicard_jdk::java::lang::{double, j_str::JStr};
+pub(crate) fn decode(line: &str) -> HtsResult<Option<Feature>> {
     let t = columns(line, 4)?;
-    let pos = parseUnsignedInt(env, t[1])?.wrapping_add(1);
-    let value = env.new_string(t[2])?;
-    env.call_static_method(
-        "java/lang/Double",
-        "parseDouble",
-        "(Ljava/lang/String;)D",
-        &[(&value).into()],
-    )?;
+    let pos = parseUnsignedInt(t[1])?.wrapping_add(1);
+    double::parseDouble(&JStr::from(t[2])).map_err(|e| Failure(3, e.to_string()))?;
     if pos <= 0 {
         return Err(illegal("starting position must be positive"));
     }

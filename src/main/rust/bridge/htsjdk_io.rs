@@ -54,6 +54,9 @@ impl Drop for JavaStream {
 }
 
 pub(crate) fn check_io_mode() -> Result<(), String> {
+    if cfg!(feature = "jvm-free") {
+        return Err("HTSJDK Java helpers are disabled in the JVM-free build".into());
+    }
     if let Some(mode) = env::var_os("RUGATK_IO") {
         if mode != "htsjdk" {
             return Err("RUGATK_IO must be htsjdk for the production backend".into());
@@ -121,6 +124,9 @@ pub(crate) fn with_reference_writer<T>(
     args: &[&OsStr],
     send: impl FnOnce(&mut dyn Write) -> Result<T, String>,
 ) -> Result<T, String> {
+    if cfg!(feature = "jvm-free") {
+        check_io_mode()?;
+    }
     let worker = match env::var_os("RUGATK_REFERENCE_OUTPUT_BIN") {
         Some(path) => PathBuf::from(path),
         None => env::current_exe()

@@ -1,4 +1,9 @@
 //! ReferenceWalker traversal with HTSJDK FASTA input, output, index and dictionary.
+#[cfg(feature = "jvm-free")]
+#[path = "FastaReferenceMaker/native.rs"]
+mod jvm_free;
+#[cfg(feature = "jvm-free")]
+pub use jvm_free::{run, run_cli, run_os};
 use crate::{
     htsjdk_io, io_utils::write_output_paths, simple_interval::SimpleInterval,
     variant_walker::parse_traversal_interval,
@@ -409,6 +414,7 @@ where
     }
 }
 
+#[cfg(not(feature = "jvm-free"))]
 fn generate_reference(args: &[String]) -> Result<(), FastaError> {
     let opts = Args::parse(args, false)?;
     generate(&opts, |_, _| {
@@ -419,10 +425,12 @@ fn generate_reference(args: &[String]) -> Result<(), FastaError> {
     })
 }
 
+#[cfg(not(feature = "jvm-free"))]
 pub fn run(args: &[String]) -> Result<(), String> {
     generate_reference(args).map_err(FastaError::into_message)
 }
 
+#[cfg(not(feature = "jvm-free"))]
 pub fn run_cli(args: &[String]) -> std::process::ExitCode {
     FastaError::exit_status(generate_reference(args))
 }

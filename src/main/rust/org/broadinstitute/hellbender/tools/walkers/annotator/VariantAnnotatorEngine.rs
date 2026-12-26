@@ -118,6 +118,7 @@ enum OverlapSource {
 }
 
 pub struct VariantAnnotatorEngine {
+    homRefAnnotationsEmptyWithoutReads: bool,
     infoAnnotations: Vec<Annotation>,
     genotypeAnnotations: Vec<Annotation>,
     jumboInfoAnnotations: Vec<Annotation>,
@@ -152,6 +153,7 @@ impl VariantAnnotatorEngine {
             jumboGenotypeAnnotations: Vec::new(),
             flowAnnotations: crate::flow_annotator_base::FlowAnnotations::new(plugin.flow.flowOrder(), plugin.getResolvedInstances()),
             noReadLikelihoods: false,
+            homRefAnnotationsEmptyWithoutReads: false,
             warnedNoTrios: std::sync::atomic::AtomicBool::new(false),
             originalAlignment: Default::default(),
             allowOlderRawKeyValues: plugin.annotationArguments.allowOlderRawKeyValues,
@@ -192,6 +194,8 @@ impl VariantAnnotatorEngine {
                 }
             }
         }
+        // The plugin lists are fixed for the entire traversal.
+        engine.homRefAnnotationsEmptyWithoutReads = engine.homRefAnnotationsAreEmpty();
         Ok(engine)
     }
     /// GenotypeGVCFs has an empty list of comparison inputs. Its only
@@ -682,6 +686,31 @@ impl VariantAnnotatorEngine {
         ops: &mut impl AnnotationCalls<'j>,
     ) -> HtsResult<JObject<'j>> {
         self.annotateContextImpl(env, vc, inputs, Some(reads), None, ops)
+    }
+
+    /// GenotypeGVCFs has just materialized all genotypes and cleaned FORMAT.
+    /// Its HomRef selection admits only rank-sum and mapping-quality INFO
+    /// annotations, which return empty maps without read likelihoods. Keep
+    /// all overlap lookups, jumbo annotation warnings and custom selections.
+    pub(crate) fn canReuseCleanHomRef(&self) -> bool {
+        self.noReadLikelihoods
+            && !self.useRawAnnotations
+            && matches!(self.variantOverlapAnnotator, OverlapSource::Disabled)
+            && self.homRefAnnotationsEmptyWithoutReads
+    }
+
+    fn homRefAnnotationsAreEmpty(&self) -> bool {
+        use crate::genotype_gvcfs_engine::AnnotationSelection::HomRef;
+        self.jumboGenotypeAnnotations.is_empty()
+            && self.jumboInfoAnnotations.is_empty()
+            && !self.genotypeAnnotations.iter().any(|a| HomRef.addAnnot(a.name))
+            && self.infoAnnotations.iter().all(|a| {
+                !HomRef.addAnnot(a.name) || matches!(a.name,
+                    "BaseQualityRankSumTest" | "ClippingRankSumTest" | "LikelihoodRankSumTest"
+                    | "MappingQualityRankSumTest" | "ReadPosRankSumTest" | "AS_BaseQualityRankSumTest"
+                    | "AS_MappingQualityRankSumTest" | "AS_ReadPosRankSumTest"
+                    | "RMSMappingQuality" | "AS_RMSMappingQuality")
+            })
     }
 
     /// The traversal interval belongs to the current locus, not the

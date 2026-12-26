@@ -22,12 +22,15 @@ pub(crate) fn validateHeader(header: &[String]) -> Option<i32> {
     })
 }
 
+#[cfg(feature = "htsjdk-jni")]
 use crate::reference_types::{text, HtsResult};
+#[cfg(feature = "htsjdk-jni")]
 use jni::{
     objects::{JObject, JString},
     JNIEnv,
 };
 /// GencodeGtfCodec.passesFileNameCheck and AbstractGtfCodec.canDecode.
+#[cfg(feature = "htsjdk-jni")]
 pub(crate) fn canDecode(env: &mut JNIEnv, path: &JObject) -> HtsResult<bool> {
     let base = env
         .call_method(path, "getFileName", "()Ljava/nio/file/Path;", &[])?
@@ -42,6 +45,7 @@ pub(crate) fn canDecode(env: &mut JNIEnv, path: &JObject) -> HtsResult<bool> {
     Ok(validateHeader(&readHeaderPrefix(env, path, |s| s.starts_with("##"))?).is_some())
 }
 
+#[cfg(feature = "htsjdk-jni")]
 pub(super) fn readHeaderPrefix(
     env: &mut JNIEnv,
     path: &JObject,

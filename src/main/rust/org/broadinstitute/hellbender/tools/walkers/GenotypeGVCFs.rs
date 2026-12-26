@@ -86,6 +86,11 @@ impl<W: GenotypeWriter> GenotypeGVCFs<'_, '_, W> {
 pub trait GenotypeWriter {
     fn writeHeader(&self, env: &mut JNIEnv, header: &JObject) -> HtsResult<()>;
     fn add(&self, env: &mut JNIEnv, variant: &JObject) -> HtsResult<()>;
+    /// By default applyFailure receives the original Java list. The CLI
+    /// can also report a singleton failure directly from its driving VC.
+    fn acceptsDirectVariant(&self) -> bool {
+        false
+    }
     fn applyFailure(&self, _: &mut JNIEnv, _: &JObject, error: Failure) -> Failure {
         error
     }
@@ -127,6 +132,9 @@ struct ToolWriter {
 }
 
 impl GenotypeWriter for ToolWriter {
+    fn acceptsDirectVariant(&self) -> bool {
+        self.byVariant
+    }
     fn writeHeader(&self, env: &mut JNIEnv, header: &JObject) -> HtsResult<()> {
         self.inner.borrow_mut().writeHeader(env, header)
     }
@@ -164,9 +172,13 @@ impl ToolWriter {
         let prepared = (|| -> HtsResult<_> {
             let thrown = env.exception_occurred()?;
             env.exception_clear()?;
-            let first = env.call_method(
-                variants, "get", "(I)Ljava/lang/Object;", &[0.into()],
-            )?.l()?;
+            let first = if self.byVariant && env.is_instance_of(
+                variants, "htsjdk/variant/variantcontext/VariantContext",
+            )? {
+                env.new_local_ref(variants)?
+            } else {
+                env.call_method(variants, "get", "(I)Ljava/lang/Object;", &[0.into()])?.l()?
+            };
             let frames = crate::jexl_expression_read_tag_value_filter::ordered_apply_frames(
                 env, &first, self.byVariant,
             ).unwrap_or_default();
@@ -469,14 +481,32 @@ impl<W: GenotypeWriter> GenotypeGVCFs<'_, '_, W> {
             requestedReducibleKeys: keys.as_obj(),
             ..*engine
         };
-        let privateDB = byVariant
-            && crate::io_utils::getGenomicsDBPath(walker.getDrivingVariantsFeatureInput().0).is_some();
+        // Forced intervals change output at individual loci, not ownership
+        // of the driving DB records. callRegion chooses the mode per locus.
+        let privateDB =
+            crate::io_utils::getGenomicsDBPath(walker.getDrivingVariantsFeatureInput().0).is_some();
+        let direct = byVariant && privateDB && !engine.includeNonVariants
+            && engine.merger.somaticInput.is_none() && self.vcfWriter.acceptsDirectVariant();
+        let lastContigLength = RefCell::new(None);
         let apply = |env: &mut JNIEnv, interval: &SimpleInterval, loc: &JObject, variants: &JObject| {
             let mut context = ReferenceContext::new(Some(&mut *reference), Some(interval.clone()));
+            if direct {
+                context.useTraversalLength(&lastContigLength);
+            }
             let mut current = calls.atLocus(features, interval);
             self.apply(env, loc, |env, force| {
+                use crate::reference_confidence_variant_context_merger::MergeInput;
+                let input = if direct {
+                    MergeInput::DatabaseRecord
+                } else if !privateDB {
+                    MergeInput::External
+                } else if force || engine.includeNonVariants {
+                    MergeInput::DatabaseAllSites
+                } else {
+                    MergeInput::DatabaseVariants
+                };
                 bound.callRegionForTraversal(
-                    env, interval, variants, &mut context, &mut current, force, privateDB,
+                    env, interval, variants, &mut context, &mut current, force, input,
                 ).map_err(|e| {
                     if env.exception_check().unwrap_or(false) {
                         Site::new(TOOL, "apply", "GenotypeGVCFs.java", 334).propagates(env,e)
@@ -484,14 +514,21 @@ impl<W: GenotypeWriter> GenotypeGVCFs<'_, '_, W> {
                 })
             }).map_err(|error| self.vcfWriter.applyFailure(env, variants, error))?;
             if let Some(progress) = meter.as_deref_mut() {
-                progress.update_locatable(env, loc)?;
+                if loc.is_null() {
+                    // Only format the one-base interval on a polling boundary.
+                    progress.update(env, |_| {
+                        Ok(Some((interval.getContig().to_owned(), interval.getStart())))
+                    })?;
+                } else {
+                    progress.update_locatable(env, loc)?;
+                }
             }
             Ok(())
         };
         if byVariant {
-            walker.traverseByVariant(env, intervals, apply)
+            walker.traverseRecords(env, intervals, direct, apply)
         } else {
-            walker.traverseByLocus(env, intervals, apply)
+            walker.traverseLoci(env, intervals, self.forceOutputIntervals.is_some(), apply)
         }
     }
 }

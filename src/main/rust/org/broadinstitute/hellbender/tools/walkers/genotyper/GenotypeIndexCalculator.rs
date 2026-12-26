@@ -226,6 +226,34 @@ fn map_with(
     Ok(result)
 }
 
+/// PL reindexing on the native GenomicsDB path. This reuses the exact
+/// integer coefficients from the same RuPicard revision as the JDK port.
+#[cfg(feature = "native-genotypes")]
+pub mod native {
+    pub fn indexOfFirstGenotypeWithAllele(ploidy: i32, allele: i32) -> Result<i64, String> {
+        if allele == 0 {
+            return Ok(0);
+        }
+        let (n, k) = super::binomial_args(ploidy, allele);
+        commons_math::combinatorics::binomial_coefficient(n, k)
+            .map_err(|e| format!("binomialCoefficient({n}, {k}): {e:?}"))
+    }
+
+    pub fn genotypeCount(ploidy: i32, alleles: i32) -> Result<i32, String> {
+        let count = indexOfFirstGenotypeWithAllele(ploidy, alleles)?;
+        if count >= i64::from(i32::MAX) {
+            return Err(format!("java.lang.IllegalArgumentException: the number of genotypes is too large for ploidy {ploidy} and {alleles} alleles: approx. {count}"));
+        }
+        Ok(count as i32)
+    }
+
+    pub fn newToOldGenotypeMap(ploidy: i32, map: &[i32]) -> Result<Vec<i32>, String> {
+        let alleles = i32::try_from(map.len()).map_err(|_| "allele map exceeds the Java int range")?;
+        let count = genotypeCount(ploidy, alleles)?;
+        super::map_with(ploidy, map, count, &mut indexOfFirstGenotypeWithAllele)
+    }
+}
+
 /// JNI callers already own an HTSJDK JVM. Use its Commons Math classes and
 /// leave exceptions pending on the original thread instead of starting a worker.
 #[cfg(feature = "htsjdk-jni")]
@@ -242,6 +270,10 @@ pub(crate) mod in_process {
             return Ok(0);
         }
         let (n, k) = super::binomial_args(ploidy, allele);
+        // Keep the original Java exception type and diagnostics on failure.
+        if let Ok(exact) = commons_math::combinatorics::binomial_coefficient(n, k) {
+            return Ok(exact);
+        }
         commons_binomial::coefficient(env, n, k).map_err(|e| e.to_string())
     }
 

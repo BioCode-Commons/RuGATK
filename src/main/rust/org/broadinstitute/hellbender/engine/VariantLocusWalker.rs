@@ -21,19 +21,24 @@ pub struct VariantLocusWalker<'a> {
     driving: IndexedFeatureSource,
 }
 
-/// The variant argument is itself the Locatable for singleton calls.
-/// A grouped call uses the single-base interval as its Locatable.
-struct VariantApply<F>(F);
+/// In by-variant traversal the record itself is also the Locatable.
+struct VariantApply<F> {
+    callback: F,
+    direct: bool,
+}
 impl<F> VariantWalker for VariantApply<F>
 where
     F: FnMut(&mut JNIEnv, &SimpleInterval, &JObject, &JObject) -> HtsResult<()>,
 {
     fn apply(&mut self, env: &mut JNIEnv, variant: &JObject, loc: &SimpleInterval) -> HtsResult<()> {
+        if self.direct {
+            return (self.callback)(env, loc, variant, variant);
+        }
         let list = env.call_static_method(
             "java/util/Collections", "singletonList", "(Ljava/lang/Object;)Ljava/util/List;",
             &[variant.into()],
         )?.l()?;
-        (self.0)(env, loc, variant, &list)
+        (self.callback)(env, loc, variant, &list)
     }
 }
 
@@ -96,8 +101,18 @@ impl<'a> VariantLocusWalker<'a> {
         intervals: &[SimpleInterval],
         apply: impl FnMut(&mut JNIEnv, &SimpleInterval, &JObject, &JObject) -> HtsResult<()>,
     ) -> HtsResult<()> {
+        self.traverseRecords(env, intervals, false, apply)
+    }
+
+    pub(crate) fn traverseRecords(
+        &mut self,
+        env: &mut JNIEnv,
+        intervals: &[SimpleInterval],
+        direct: bool,
+        apply: impl FnMut(&mut JNIEnv, &SimpleInterval, &JObject, &JObject) -> HtsResult<()>,
+    ) -> HtsResult<()> {
         self.validateTraversalIntervals(intervals)?;
-        let mut walker = VariantApply(apply);
+        let mut walker = VariantApply { callback: apply, direct };
         let reader = self.driving.reader.as_obj();
         let methods = IteratorMethods::new(env)?;
         walker.traverse(env, |env, walker, pipeline| {
@@ -130,11 +145,28 @@ impl<'a> VariantLocusWalker<'a> {
         intervals: &[SimpleInterval],
         apply: impl FnMut(&mut JNIEnv, &SimpleInterval, &JObject, &JObject) -> HtsResult<()>,
     ) -> HtsResult<()> {
+        self.traverseLoci(env, intervals, true, apply)
+    }
+
+    /// When no Java overlap detector consumes the locus, the Rust interval
+    /// already contains both coordinates. Only the private callback may opt
+    /// into receiving a null Locatable in that case.
+    pub(crate) fn traverseLoci(
+        &mut self,
+        env: &mut JNIEnv,
+        intervals: &[SimpleInterval],
+        need_locatable: bool,
+        apply: impl FnMut(&mut JNIEnv, &SimpleInterval, &JObject, &JObject) -> HtsResult<()>,
+    ) -> HtsResult<()> {
+        use crate::instance_method::invoke;
         self.validateTraversalIntervals(intervals)?;
-        let mut walker = VariantApply(apply);
+        let mut walker = VariantApply { callback: apply, direct: false };
         let pipeline = VariantWalkerBase::new(&walker);
         let size = VariantWalkerBase::DEFAULT_DRIVING_VARIANTS_LOOKAHEAD_BASES;
         let mut shards = ShardedIntervalIterator::new(intervals.iter(), size)?;
+        let lists = env.find_class("java/util/ArrayList")?;
+        let lists = env.auto_local(lists);
+        let new_list = env.get_method_id(&*lists, "<init>", "()V")?;
         while shards.hasNext() {
             let shard = shards.next()?;
             let stop = shard.getEnd();
@@ -152,23 +184,29 @@ impl<'a> VariantLocusWalker<'a> {
                     continue;
                 }
                 env.with_local_frame(24, |env| -> HtsResult<()> {
-                    let list = env.new_object("java/util/ArrayList", "()V", &[])?;
+                    // SAFETY: this ArrayList class owns the no-arg constructor
+                    // and is kept live outside the per-locus frame.
+                    let list = unsafe { env.new_object_unchecked(&*lists, new_list, &[])? };
                     let mut nonempty = false;
                     for (_, record) in records {
                         let record = env.new_local_ref(record)?;
                         if let Some(vc) = pipeline.getTransformedVariantStream(env, record)? {
                             let vc = env.auto_local(vc);
-                            env.call_method(&list, "add", "(Ljava/lang/Object;)Z", &[(&*vc).into()])?;
+                            invoke!(env, &list, "add", "(Ljava/lang/Object;)Z", &[(&*vc).into()])?;
                             nonempty = true;
                         }
                     }
                     if nonempty {
-                        let contig = env.new_string(locus.getContig())?;
-                        let loc = env.new_object(
-                            "htsjdk/samtools/util/Interval", "(Ljava/lang/String;II)V",
-                            &[(&contig).into(), pos.into(), pos.into()],
-                        )?;
-                        (walker.0)(env, &locus, &loc, &list)?;
+                        let loc = if need_locatable {
+                            let contig = env.new_string(locus.getContig())?;
+                            env.new_object(
+                                "htsjdk/samtools/util/Interval", "(Ljava/lang/String;II)V",
+                                &[(&contig).into(), pos.into(), pos.into()],
+                            )?
+                        } else {
+                            JObject::null()
+                        };
+                        (walker.callback)(env, &locus, &loc, &list)?;
                     }
                     Ok(())
                 })?;

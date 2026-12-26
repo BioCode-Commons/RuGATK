@@ -2,10 +2,10 @@
 //! feature types allow coordinates that the GATK SimpleInterval constructor rejects.
 #![allow(non_snake_case)]
 use crate::{
-    reference_types::{Failure, HtsResult},
+    failure::{Failure, HtsResult},
     simple_interval::SimpleInterval,
 };
-use jni::JNIEnv;
+use rupicard_jdk::java::lang::{integer, j_str::JStr};
 pub(crate) struct Feature {
     contig: String,
     start: i32,
@@ -47,35 +47,67 @@ pub(crate) fn columns(line: &str, n: usize) -> HtsResult<Vec<&str>> {
     }
     Ok(t)
 }
-pub(crate) fn parseUnsignedInt(env: &mut JNIEnv, value: &str) -> HtsResult<i32> {
+
+#[cfg(feature = "jvm-free")]
+impl ruhtsjdk::htsjdk::samtools::util::Locatable for Feature {
+    fn getContig(&self) -> Option<&str> {
+        Some(&self.contig)
+    }
+    fn getStart(&self) -> i32 {
+        self.start
+    }
+    fn getEnd(&self) -> i32 {
+        self.end
+    }
+}
+#[cfg(feature = "jvm-free")]
+impl ruhtsjdk::htsjdk::tribble::Feature for Feature {}
+
+pub(crate) fn parseInt(value: &str) -> HtsResult<i32> {
+    value
+        .parse()
+        .or_else(|_| integer::parseInt(&JStr::from(value)).map_err(|e| Failure(3, e.to_string())))
+}
+
+pub(crate) fn parseUnsignedInt(value: &str) -> HtsResult<i32> {
     if let Ok(n) = value.parse::<u32>() {
         return Ok(n as i32);
     }
-    let s = env.new_string(value)?;
-    Ok(env
-        .call_static_method(
-            "java/lang/Integer",
-            "parseUnsignedInt",
-            "(Ljava/lang/String;)I",
-            &[(&s).into()],
-        )?
-        .i()?)
+    parseUnsignedSlow(value)
 }
-pub(crate) fn parseInt(env: &mut JNIEnv, value: &str) -> HtsResult<i32> {
-    if let Ok(n) = value.parse::<i32>() {
-        return Ok(n);
+
+// Integer.parseUnsignedInt accepts BMP decimal digits and checks the value
+// against unsigned int only after parsing the entire signed long.
+#[cold]
+fn parseUnsignedSlow(value: &str) -> HtsResult<i32> {
+    let error = |message: String| Failure(3, format!("java.lang.NumberFormatException: {message}"));
+    let invalid = || error(format!("For input string: \"{value}\""));
+    if value.starts_with('-') {
+        return Err(error(format!(
+            "Illegal leading minus sign on unsigned string {value}."
+        )));
     }
-    let s = env.new_string(value)?;
-    match env.call_static_method(
-        "java/lang/Integer",
-        "parseInt",
-        "(Ljava/lang/String;)I",
-        &[(&s).into()],
-    ) {
-        Ok(n) => Ok(n.i()?),
-        Err(e) => Err(crate::reference_types::pending(
-            env,
-            Failure(3, e.to_string()),
-        )),
+    let digits = value.strip_prefix('+').unwrap_or(value);
+    if digits.is_empty() {
+        return Err(invalid());
     }
+    let mut n = 0i64;
+    for ch in digits.chars() {
+        let digit = if ch.is_ascii_digit() {
+            i64::from(ch as u8 - b'0')
+        } else {
+            i64::from(
+                integer::parseInt(&JStr::from(ch.to_string().as_str())).map_err(|_| invalid())?,
+            )
+        };
+        n = n
+            .checked_mul(10)
+            .and_then(|v| v.checked_add(digit))
+            .ok_or_else(invalid)?;
+    }
+    u32::try_from(n).map(|v| v as i32).map_err(|_| {
+        error(format!(
+            "String value {value} exceeds range of unsigned int."
+        ))
+    })
 }

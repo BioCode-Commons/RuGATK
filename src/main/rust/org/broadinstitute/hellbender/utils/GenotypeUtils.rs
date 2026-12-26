@@ -1,5 +1,5 @@
 //! Count diploid likelihood contributions in their original encounter order.
-//! HTSJDK virtual calls, including user-provided iterators, stay at their GATK caller sites.
+//! Diploid PL indices follow the VCF allele order supplied by VariantContext.
 #![allow(non_snake_case)]
 use crate::genotype_counts::GenotypeCounts;
 use jni::{
@@ -178,9 +178,7 @@ pub(crate) fn approximateDiploidLikelihoods<'j>(
     static SCALE: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
     if SCALE.get().is_none() {
         let v = 30_f64 / -10.0 / crate::natural_log_utils::unary(env, "log10", 0.5)?;
-        let factor = env
-            .call_static_method("java/lang/Math", "round", "(D)J", &[v.into()])?
-            .j()? as i32;
+        let factor = rupicard_jdk::java::lang::math::round_f64(v) as i32;
         let _ = SCALE.set(factor);
     }
     let pls = env.new_int_array(nPL)?;
@@ -209,7 +207,9 @@ pub mod germline {
         math_utils::{fastRound, normalizeLog10, pow10, sum},
         reference_types::{Failure, HtsResult},
     };
-    use jni::objects::{JIntArray, JString};
+    use jni::objects::JString;
+    use ruhtsjdk::htsjdk::variant::variantcontext::GenotypeLikelihoods;
+    use rupicard_core::picard::util::math_util::index_of_max;
 
     fn isDiploidWithLikelihoods(env: &mut JNIEnv, g: &JObject) -> HtsResult<bool> {
         Ok(invoke!(env, g, "hasLikelihoods", "()Z", &[])?.z()?
@@ -269,56 +269,41 @@ pub mod germline {
         for x in &mut values {
             *x = pow10(env, *x)?;
         }
-        let alts = invoke!(env, vc, "getAlternateAlleles", "()Ljava/util/List;", &[])?.l()?;
-        if invoke!(env, &alts, "size", "()I", &[])?.i()? <= 1 {
+        let allele_count = invoke!(env, vc, "getNAlleles", "()I", &[])?.i()?;
+        selectBiallelicLikelihoods(&values, allele_count)
+    }
+
+    /// A VariantContext has one reference at index zero and distinct alternates
+    /// in VCF order. Indices alone suffice for the diploid projection.
+    fn selectBiallelicLikelihoods(
+        values: &[f64],
+        allele_count: i32,
+    ) -> HtsResult<Option<[f64; 3]>> {
+        if allele_count <= 2 {
             return Ok(Some([
-                likelihood(&values, 0)?,
-                likelihood(&values, 1)?,
-                likelihood(&values, 2)?,
+                likelihood(values, 0)?,
+                likelihood(values, 1)?,
+                likelihood(values, 2)?,
             ]));
         }
-        // HTSJDK returns a fresh vector. Reuse it for Picard's original maximum search.
-        env.set_double_array_region(&vector, 0, &values)?;
-        let max = env
-            .call_static_method(
-                "picard/util/MathUtil",
-                "indexOfMax",
-                "([D)I",
-                &[(&vector).into()],
-            )?
-            .i()?;
-        let pair=env.call_static_method("htsjdk/variant/variantcontext/GenotypeLikelihoods","getAllelePair","(I)Lhtsjdk/variant/variantcontext/GenotypeLikelihoods$GenotypeLikelihoodsAllelePair;",&[max.into()])?.l()?;
-        if env.get_field(&pair, "alleleIndex1", "I")?.i()? != 0
-            && env.get_field(&pair, "alleleIndex2", "I")?.i()? != 0
-        {
+        let max = index_of_max(values).map_err(|e| Failure(3, e.to_string()))?;
+        let pair = GenotypeLikelihoods::getAllelePair(max)
+            .map_err(|e| Failure(3, format!("{}: {e}", e.className())))?;
+        if pair.alleleIndex1 != 0 && pair.alleleIndex2 != 0 {
             return Ok(None);
         }
-        let mut best = likelihood(&values, 1)?;
+        // Keep the first alternate on ties, including unordered NaN comparisons.
+        let mut best = likelihood(values, 1)?;
         let mut hom = 2;
-        let it = invoke!(env, &alts, "iterator", "()Ljava/util/Iterator;", &[])?.l()?;
-        while invoke!(env, &it, "hasNext", "()Z", &[])?.z()? {
-            let a = invoke!(env, &it, "next", "()Ljava/lang/Object;", &[])?.l()?;
-            let a = env.auto_local(a);
-            let idx = JIntArray::from(
-                invoke!(
-                    env,
-                    vc,
-                    "getGLIndicesOfAlternateAllele",
-                    "(Lhtsjdk/variant/variantcontext/Allele;)[I",
-                    &[(&*a).into()]
-                )?
-                .l()?,
-            );
-            let idx = env.auto_local(idx);
-            let mut indices = [0; 2];
-            env.get_int_array_region(&*idx, 1, &mut indices)?;
-            let p = likelihood(&values, indices[0])?;
+        for alt in 2..allele_count {
+            let [_, het_index, hom_index] = GenotypeLikelihoods::getPLIndicesOfAlleles(0, alt);
+            let p = likelihood(values, het_index)?;
             if p > best {
                 best = p;
-                hom = indices[1];
+                hom = hom_index;
             }
         }
-        let selected = [values[0], best, likelihood(&values, hom)?];
+        let selected = [values[0], best, likelihood(values, hom)?];
         let total = sum(&selected);
         if total.is_nan() || total < 0.0 {
             return Err(Failure(3,format!("java.lang.IllegalArgumentException: Values in probability array sum to a negative number {total}")));

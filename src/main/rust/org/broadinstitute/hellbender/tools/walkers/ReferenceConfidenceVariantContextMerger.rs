@@ -2,6 +2,25 @@
 #![allow(non_snake_case)]
 use crate::genotype_index_calculator::newToOldGenotypeMap;
 
+#[cfg(feature = "native-genotypes")]
+pub mod native_annotations {
+    use crate::{
+        allele_subsetting_utils::native::{remapALengthList, remapRLengthList},
+        failure::HtsResult,
+    };
+    use ruhtsjdk::htsjdk::variant::{variantcontext::VariantAttribute as Value, vcf::VCFHeaderLineCount};
+
+    pub fn generateAnnotationValueVector(
+        count: VCFHeaderLineCount, original: Vec<Value>, indices: &[i32],
+    ) -> HtsResult<Vec<Value>> {
+        match count {
+            VCFHeaderLineCount::A => remapALengthList(original, indices, Value::Null),
+            VCFHeaderLineCount::R => remapRLengthList(original, indices, Value::Null),
+            _ => Ok(original),
+        }
+    }
+}
+
 /// generatePL(Genotype, int[]), receiving the original HTSJDK Genotype.getPL() result.
 pub fn generatePL(
     old_pls: Option<&[i32]>,
@@ -54,7 +73,18 @@ pub use germline::{
     MergeOptions, ReferenceConfidenceVariantContextMerger, VCWithNewAlleles,
 };
 #[cfg(feature = "htsjdk-jni")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MergeInput {
+    External,
+    DatabaseAllSites,
+    DatabaseVariants,
+    /// Private by-variant traversal supplies the VC itself, at its own start.
+    DatabaseRecord,
+}
+
+#[cfg(feature = "htsjdk-jni")]
 mod germline {
+    use super::MergeInput;
     use crate::{
         allele_subsetting_utils::{generateAD, int_values, AlleleConstants, MappingError},
         gatk_variant_context_utils::germline::{makeGenotypeCall, AlleleList},
@@ -696,12 +726,19 @@ mod germline {
         Ok(out)
     }
 
+    // This cache never crosses a source record or a target allele list.
+    // A spanning deletion may pick a different index for every sample.
+    struct AlleleMapping {
+        can_share: bool,
+        shared: Option<Vec<i32>>,
+    }
+
     fn subset(
         env: &mut JNIEnv,
         vc: &JObject,
         sample: &GenotypeView,
         gb: &JObject,
-        lists: (&JObject, &JObject),
+        lists: (&JObject, &JObject, &mut AlleleMapping),
         ploidy: i32,
         constants: &AlleleConstants,
     ) -> Result<(), MappingError> {
@@ -721,14 +758,27 @@ mod germline {
                 || invoke!(env, g, "hasAD", "()Z", &[])?.z()?
         };
         if subset {
-            let position = invoke!(env, vc, "getStart", "()I", &[])?.i()?;
-            let indices = constants.indices(env, lists.0, lists.1, position, g, false)?;
+            let (remapped, targets, cache) = lists;
+            let individual;
+            let indices = if let Some(indices) = &cache.shared {
+                indices.as_slice()
+            } else {
+                let position = invoke!(env, vc, "getStart", "()I", &[])?.i()?;
+                let (indices, depends_on_sample) =
+                    constants.indicesForSample(env, remapped, targets, position, g, false)?;
+                if cache.can_share && !depends_on_sample {
+                    cache.shared.insert(indices).as_slice()
+                } else {
+                    individual = indices;
+                    individual.as_slice()
+                }
+            };
             let has_pl = match &arrays {
                 Some((pl, _)) => !pl.is_null(),
                 None => invoke!(env, g, "hasPL", "()Z", &[])?.z()?,
             };
             if has_pl {
-                let map = genotype_map(env, ploidy, &indices)?;
+                let map = genotype_map(env, ploidy, indices)?;
                 let fetched;
                 let old = if let Some((pl, _)) = &arrays {
                     pl
@@ -758,7 +808,7 @@ mod germline {
                     &fetched
                 };
                 let values =
-                    generateAD(&int_values(env, old)?, &indices).map_err(MappingError::Java)?;
+                    generateAD(&int_values(env, old)?, indices).map_err(MappingError::Java)?;
                 let out = env.new_int_array(values.len() as i32)?;
                 env.set_int_array_region(&out, 0, &values)?;
                 invoke!(
@@ -975,14 +1025,22 @@ mod germline {
 
     enum ReferenceBlock {
         Keep,
+        KeepPrivate,
+        RetainForCleanup,
         CheckRemapped,
         Confirmed,
     }
 
-    // Only used for private, diploid FastGenotypes with a sole REF target.
-    // No temporary builder or [PL[0]] escapes. Preserve the original isHomRef
-    // type cache and later depth read, even when no genotype will be emitted.
-    fn discardable_reference(env: &mut JNIEnv, sample: &GenotypeView) -> JniResult<bool> {
+    // GenotypesContext and ArrayList have different add() bindings.
+    fn add_genotype(env: &mut JNIEnv, result: &JObject, g: &JObject) -> JniResult<()> {
+        invoke!(env, result, "add", "(Ljava/lang/Object;)Z", &[g.into()])?;
+        Ok(())
+    }
+
+    // Private, diploid FastGenotypes with a sole REF target. The normal merge
+    // would keep the same called alleles and only shorten PL to [PL[0]].
+    // That field is removed before any hom-ref annotation or output.
+    fn reusable_reference(env: &mut JNIEnv, sample: &GenotypeView) -> JniResult<bool> {
         let (pl, ad) = sample.arrays(env)?;
         let pl = env.auto_local(pl);
         let ad = env.auto_local(ad);
@@ -991,6 +1049,24 @@ mod germline {
             && env.get_array_length(&*pl)? == 3
             && sample.quality(env)? > 0
             && sample.is_hom_ref(env)?)
+    }
+
+    // Only a private [REF, <NON_REF>] record with a single retained REF
+    // and no requested site output can discard its genotype completely.
+    // Subsetting a diploid to REF reads PL[0] if PL is present. AD[0]
+    // is zero-padded, and GT/GQ assignment cannot affect any output.
+    // Leave an empty PL to the normal loop to report the original error.
+    fn skip_reference_genotype(
+        env: &mut JNIEnv,
+        sample: &GenotypeView,
+        mode: &ReferenceBlock,
+    ) -> JniResult<bool> {
+        if matches!(mode, ReferenceBlock::Confirmed) {
+            let pl = sample.pl(env)?;
+            let pl = env.auto_local(pl);
+            return Ok(pl.is_null() || env.get_array_length(&*pl)? > 0);
+        }
+        reusable_reference(env, sample)
     }
 
     impl GermlineMerger {
@@ -1050,6 +1126,10 @@ mod germline {
             flags: (bool, bool, ReferenceBlock, Option<SomaticHeader<'_>>),
         ) -> Result<Option<Vec<JObject<'j>>>, MappingError> {
             let (samplesAreUniquified, useRemappedAllelesForGenotyping, discard_ref, somatic_header) = flags;
+            let mut mapping = AlleleMapping {
+                can_share: !matches!(discard_ref, ReferenceBlock::Keep),
+                shared: None,
+            };
             // getMaxPloidy populates the HTSJDK context's lazy cache.
             invoke!(env, vc, "getMaxPloidy", "(I)I", &[2.into()])?;
             let gs = invoke!(
@@ -1065,8 +1145,9 @@ mod germline {
             // the common case. Retain the original lookup for remapped
             // records and resolve constants before any ordinary subsetting.
             let mut constants = None;
-            let reference_block = match discard_ref {
-                ReferenceBlock::Confirmed => true,
+            let retain_reference = matches!(discard_ref, ReferenceBlock::RetainForCleanup);
+            let reference_block = match &discard_ref {
+                ReferenceBlock::Confirmed | ReferenceBlock::RetainForCleanup => true,
                 other => {
                     let alleles = AlleleConstants::new(env)?;
                     let confirmed = matches!(other, ReferenceBlock::CheckRemapped)
@@ -1094,7 +1175,12 @@ mod germline {
                 let mut samples = Some(Vec::with_capacity(MAX_LOCALS));
                 let done = crate::annotation_values::for_each_local_genotype(env, &it, |env, g| {
                     let sample = GenotypeView::new(env, &g)?;
-                    if sample.fast() && sample.ploidy(env)? == 2 && discardable_reference(env, &sample)? {
+                    if sample.fast() && sample.ploidy(env)? == 2
+                        && skip_reference_genotype(env, &sample, &discard_ref)?
+                    {
+                        if retain_reference {
+                            add_genotype(env, result, &g)?;
+                        }
                         if let Some(saved) = &mut samples {
                             if saved.len() < MAX_LOCALS {
                                 saved.push(g.forget());
@@ -1138,8 +1224,11 @@ mod germline {
                     };
                     let ploidy = sample.ploidy(env)?;
                     if reference_block && first.is_none() && fast && ploidy == 2
-                        && discardable_reference(env, &sample)?
+                        && skip_reference_genotype(env, &sample, &discard_ref)?
                     {
+                        if retain_reference {
+                            add_genotype(env, result, &g)?;
+                        }
                         return Ok(());
                     }
                     // SAFETY: copy is the Genotype copy constructor on the
@@ -1154,7 +1243,7 @@ mod germline {
                     if let Some(header) = somatic_header {
                         mergeSomaticGenotype(env, header, vc, &g, &gb, (remapped, targets), &constants)?;
                     } else {
-                        subset(env, vc, &sample, &gb, (remapped, targets), ploidy, &constants)?;
+                        subset(env, vc, &sample, &gb, (remapped, targets, &mut mapping), ploidy, &constants)?;
                     }
                     // The constructor already copied an unmodified FastGenotype name.
                     if let Some(name) = name {
@@ -1209,13 +1298,7 @@ mod germline {
                         )?;
                     }
                     let merged = make(env, &gb)?;
-                    invoke!(
-                        env,
-                        result,
-                        "add",
-                        "(Ljava/lang/Object;)Z",
-                        &[(&merged).into()]
-                    )?;
+                    add_genotype(env, result, &merged)?;
                     Ok(())
                 })?;
             }
@@ -1611,6 +1694,7 @@ mod germline {
     }
     struct MergeBindings {
         depth: DepthBindings,
+        discarded: OnceLock<DiscardedBlockMethods>,
         variant_builder: EmptyConstructor,
         genotypes: OnceLock<(GlobalRef, jni::objects::JStaticMethodID)>,
     }
@@ -1619,6 +1703,7 @@ mod germline {
         fn new() -> Self {
             Self {
                 depth: DepthBindings::default(),
+                discarded: OnceLock::new(),
                 variant_builder: EmptyConstructor::new(
                     "htsjdk/variant/variantcontext/VariantContextBuilder",
                 ),
@@ -1648,6 +1733,152 @@ mod germline {
             }
         }
 
+    }
+
+    // Private DB records are decoded by HTSJDK. Keep the two declaring
+    // classes live, and validate each receiver before using the cached IDs.
+    struct DiscardedBlockMethods {
+        context: GlobalRef,
+        fast: GlobalRef,
+        end: GlobalRef,
+        integer_end: OnceLock<bool>,
+        get: jni::objects::JMethodID,
+        ploidy: jni::objects::JMethodID,
+        pl: jni::objects::JMethodID,
+    }
+    impl DiscardedBlockMethods {
+        fn new(env: &mut JNIEnv) -> JniResult<Self> {
+            let context = env.find_class("htsjdk/variant/variantcontext/GenotypesContext")?;
+            let fast = env.find_class("htsjdk/variant/variantcontext/FastGenotype")?;
+            let end = env.new_string("END")?;
+            Ok(Self {
+                end: env.new_global_ref(end)?,
+                integer_end: OnceLock::new(),
+                get: env.get_method_id(&context, "get", "(I)Lhtsjdk/variant/variantcontext/Genotype;")?,
+                ploidy: env.get_method_id(&fast, "getPloidy", "()I")?,
+                pl: env.get_method_id(&fast, "getPL", "()[I")?,
+                context: env.new_global_ref(context)?,
+                fast: env.new_global_ref(fast)?,
+            })
+        }
+
+        // The input header and requested annotation set are fixed for the
+        // traversal. A normal scalar END is removed after merge. Missing
+        // headers, raw annotations and malformed values need the full path
+        // for diagnostics, including the original ordering of warnings.
+        fn removable_end(
+            &self, env: &mut JNIEnv, attrs: &JObject, options: &MergeOptions, reader: &DepthReader,
+        ) -> JniResult<bool> {
+            let key = self.end.as_obj();
+            let value = invoke!(env, attrs, "get", "(Ljava/lang/Object;)Ljava/lang/Object;", &[key.into()])?.l()?;
+            if value.is_null() {
+                return Ok(false);
+            }
+            let integer = bind(&self.integer_end, || {
+                if invoke!(env, options.requestedReducibleKeys, "contains", "(Ljava/lang/Object;)Z", &[key.into()])?.z()? {
+                    return Ok(false);
+                }
+                let line = invoke!(env, options.header, "getInfoHeaderLine",
+                    "(Ljava/lang/String;)Lhtsjdk/variant/vcf/VCFInfoHeaderLine;", &[key.into()])?.l()?;
+                if line.is_null() {
+                    return Ok(false);
+                }
+                let ty = invoke!(env, &line, "getType", "()Lhtsjdk/variant/vcf/VCFHeaderLineType;", &[])?.l()?;
+                let name = invoke!(env, &ty, "name", "()Ljava/lang/String;", &[])?.l()?;
+                Ok(text(env, &name)? == "Integer")
+            })?;
+            if !integer {
+                return Ok(false);
+            }
+            if env.is_instance_of(&value, &reader.integer)? {
+                return Ok(true);
+            }
+            if !env.is_instance_of(&value, &reader.string)? {
+                return Ok(false);
+            }
+            // SAFETY: Integer.parseInt(String)I is the same parser used by
+            // Integer.valueOf(String) and the receiver above is a String.
+            let parsed = unsafe {
+                env.call_static_method_unchecked(&reader.integer, reader.parse,
+                    jni::signature::ReturnType::Primitive(jni::signature::Primitive::Int),
+                    &[jni::objects::JValue::Object(&value).as_jni()])
+            };
+            match parsed {
+                Ok(_) => Ok(true),
+                Err(Error::JavaException) => {
+                    let thrown = env.exception_occurred()?;
+                    env.exception_clear()?;
+                    if env.is_instance_of(&thrown, "java/lang/NumberFormatException")? {
+                        return Ok(false);
+                    }
+                    env.throw(thrown)?;
+                    Err(Error::JavaException)
+                }
+                Err(e) => Err(e),
+            }
+        }
+    }
+
+    impl MergeBindings {
+        // With no ID and only optional END, dropping <NON_REF> leaves no downstream
+        // record or annotation to build. Still decode in full, validate
+        // PL before MIN_DP, and preserve all normal error paths.
+        fn discard_reference(&self, env: &mut JNIEnv, vc: &JObject, options: &MergeOptions) -> JniResult<bool> {
+            use jni::signature::{Primitive, ReturnType};
+            let attrs = invoke!(env, vc, "getAttributes", "()Ljava/util/Map;", &[])?.l()?;
+            let size = invoke!(env, &attrs, "size", "()I", &[])?.i()?;
+            if size > 1 || invoke!(env, vc, "hasID", "()Z", &[])?.z()? {
+                return Ok(false);
+            }
+            let ids = bind(&self.discarded, || DiscardedBlockMethods::new(env))?;
+            let reader = bind(&self.depth.reader, || DepthReader::new(env))?;
+            if size == 1 && !ids.removable_end(env, &attrs, options, reader)? {
+                return Ok(false);
+            }
+            invoke!(env, vc, "getMaxPloidy", "(I)I", &[2.into()])?;
+            let gs = invoke!(env, vc, "getGenotypes", "()Lhtsjdk/variant/variantcontext/GenotypesContext;", &[])?.l()?;
+            let n = invoke!(env, &gs, "size", "()I", &[])?.i()?;
+            // The enclosing 96-slot frame also has to fit the general
+            // fallback. Bound the local references retained for depth.
+            const LIMIT: usize = 32;
+            if n as usize > LIMIT {
+                return Ok(false);
+            }
+            if !env.is_instance_of(&gs, &ids.context)? {
+                return Ok(false);
+            }
+            let mut samples = std::array::from_fn::<_, LIMIT, _>(|_| JObject::null());
+            let samples = &mut samples[..n as usize];
+            for (i, sample) in samples.iter_mut().enumerate() {
+                // SAFETY: the checked context implements get(int)Genotype.
+                *sample = unsafe {
+                    env.call_method_unchecked(&gs, ids.get, ReturnType::Object,
+                        &[jni::objects::JValue::Int(i as i32).as_jni()])?.l()?
+                };
+                if sample.is_null() || !env.is_instance_of(&*sample, &ids.fast)? {
+                    return Ok(false);
+                }
+                // SAFETY: these no-argument getters belong to the checked
+                // final FastGenotype and return int and int[] respectively.
+                let pl = unsafe {
+                    let int = ReturnType::Primitive(Primitive::Int);
+                    if env.call_method_unchecked(&*sample, ids.ploidy, int, &[])?.i()? != 2 {
+                        return Ok(false);
+                    }
+                    env.call_method_unchecked(&*sample, ids.pl, ReturnType::Array, &[])?.l()?
+                };
+                let pl = env.auto_local(JIntArray::from(pl));
+                if !pl.is_null() && env.get_array_length(&*pl)? == 0 {
+                    return Ok(false);
+                }
+            }
+            // The INFO check ruled out an overriding site DP. Read all
+            // sample depths in order. Only the discarded sum is unneeded.
+            for sample in samples {
+                reader.getBestDepthValue(env, sample)?;
+            }
+            Ok(true)
+        }
     }
 
     impl ReferenceConfidenceVariantContextMerger {
@@ -1841,7 +2072,8 @@ mod germline {
             refBase: &JObject,
             options: MergeOptions,
         ) -> Result<JObject<'j>, MappingError> {
-            self.mergeAt(env, vcs, MergeLocus::Locatable(loc, refBase), options, false)
+            self.mergeAt(env, vcs, MergeLocus::Locatable(loc, refBase), options, MergeInput::External)
+                .map(|record| record.unwrap_or_default())
         }
         pub(crate) fn mergeInterval<'j>(
             &self,
@@ -1850,9 +2082,9 @@ mod germline {
             loc: &crate::simple_interval::SimpleInterval,
             base: i8,
             options: MergeOptions,
-            variants_only: bool,
-        ) -> Result<JObject<'j>, MappingError> {
-            self.mergeAt(env, vcs, MergeLocus::Interval(loc, base), options, variants_only)
+            input: MergeInput,
+        ) -> Result<Option<JObject<'j>>, MappingError> {
+            self.mergeAt(env, vcs, MergeLocus::Interval(loc, base), options, input)
         }
         fn mergeAt<'j>(
             &self,
@@ -1860,15 +2092,58 @@ mod germline {
             vcs: &JObject,
             loc: MergeLocus,
             options: MergeOptions,
-            variants_only: bool,
-        ) -> Result<JObject<'j>, MappingError> {
-            env.with_local_frame_returning_local(96,|env|{
-                crate::allele_subsetting_utils::nonempty(env,vcs)?;
-                let first=invoke!(env,vcs,"get","(I)Ljava/lang/Object;",&[0.into()])?.l()?;
-                let source=invoke!(env,first,"getSource","()Ljava/lang/String;",&[])?.l()?;
-                let reference=loc.reference(env,vcs)?;
+            input: MergeInput,
+        ) -> Result<Option<JObject<'j>>, MappingError> {
+            let private_db = input != MergeInput::External && self.somaticInput.is_none();
+            let direct = input == MergeInput::DatabaseRecord;
+            let variants_only = direct || input == MergeInput::DatabaseVariants;
+            let mut omitted = false;
+            let record = env.with_local_frame_returning_local(96,|env| -> Result<_, MappingError> {
+                let first = if direct {
+                    env.new_local_ref(vcs)?
+                } else {
+                    crate::allele_subsetting_utils::nonempty(env,vcs)?;
+                    invoke!(env,vcs,"get","(I)Ljava/lang/Object;",&[0.into()])?.l()?
+                };
+                let source=invoke!(env,&first,"getSource","()Ljava/lang/String;",&[])?.l()?;
+                // For a private singleton the reference-selection traversal
+                // and the merge traversal read the very same object and start.
+                // Keep the full comparison of reference alleles for overlaps.
+                let private_count = if direct {
+                    Some(1)
+                } else if private_db {
+                    Some(invoke!(env,vcs,"size","()I",&[])?.i()?)
+                } else { None };
+                let singleton = private_count == Some(1);
+                let spanning = singleton && !direct &&
+                    loc.getStart(env)? != invoke!(env,&first,"getStart","()I",&[])?.i()?;
+                let reference = if singleton && !spanning {
+                    let allele = invoke!(env,&first,"getReference",
+                        "()Lhtsjdk/variant/variantcontext/Allele;",&[])?.l()?;
+                    if !allele.is_null() {
+                        allele
+                    } else if direct {
+                        let list = env.call_static_method(
+                            "java/util/Collections", "singletonList", "(Ljava/lang/Object;)Ljava/util/List;",
+                            &[vcs.into()],
+                        )?.l()?;
+                        loc.reference(env, &list)?
+                    } else {
+                        loc.reference(env, vcs)?
+                    }
+                } else if spanning {
+                    match loc {
+                        MergeLocus::Interval(_, base) => createReferenceAllele(env, base)?,
+                        MergeLocus::Locatable(..) => loc.reference(env,vcs)?,
+                    }
+                } else {
+                    loc.reference(env,vcs)?
+                };
                 if reference.is_null(){return Ok(reference)}
-                let count=invoke!(env,vcs,"size","()I",&[])?.i()?;
+                let count = match private_count {
+                    Some(n) => n,
+                    None => invoke!(env,vcs,"size","()I",&[])?.i()?,
+                };
                 let mut pairs=Vec::with_capacity(count as usize);
                 let somatic = self.somaticInput.is_some();
                 // The native germline traversal has a single HTSJDK loader.
@@ -1885,12 +2160,21 @@ mod germline {
                 let aggregatedFilters = if somatic {
                     env.new_object("java/util/HashSet", "()V", &[])?
                 } else { JObject::null() };
-                let it=invoke!(env,vcs,"iterator","()Ljava/util/Iterator;",&[])?.l()?;
-                while invoke!(env,&it,"hasNext","()Z",&[])?.z()?{
-                    let vc=invoke!(env,&it,"next","()Ljava/lang/Object;",&[])?.l()?;
-                    let isSpanningEvent=loc.getStart(env)?!=invoke!(env,&vc,"getStart","()I",&[])?.i()?;
+                let it = if singleton { JObject::null() } else {
+                    invoke!(env,vcs,"iterator","()Ljava/util/Iterator;",&[])?.l()?
+                };
+                let mut one = singleton.then_some(first);
+                loop {
+                    let (vc,isSpanningEvent) = if let Some(vc) = one.take() {
+                        (vc, spanning)
+                    } else {
+                        if singleton || !invoke!(env,&it,"hasNext","()Z",&[])?.z()? { break; }
+                        let vc=invoke!(env,&it,"next","()Ljava/lang/Object;",&[])?.l()?;
+                        let spans=loc.getStart(env)?!=invoke!(env,&vc,"getStart","()I",&[])?.i()?;
+                        (vc, spans)
+                    };
                     let newAlleles=env.with_local_frame_returning_local(24,|env|{
-                        if variants_only && !somatic && count == 1 && !isSpanningEvent
+                        if private_db && count == 1 && !isSpanningEvent
                             && options.removeNonRefSymbolicAllele
                         {
                             if let Some(alleles) = reference_block_alleles(env, &vc, &reference)? {
@@ -1915,6 +2199,18 @@ mod germline {
                     // Neither allele can be a spanning deletion. Preserve
                     // HTSJDK's lazy type computation in isNonSpanningEvent.
                     pairs[0].isNonSpanningEvent(env)?;
+                    if direct && self.germline.callGTAlleles
+                        && !options.samplesAreUniquified && !options.useRemappedAllelesForGenotyping
+                        && !invoke!(env, &reference, "isSymbolic", "()Z", &[])?.z()?
+                        && invoke!(env, &reference, "length", "()I", &[])?.i()? == 1
+                    {
+                        if let Some(bindings) = bindings {
+                            if bindings.discard_reference(env, &pairs[0].vc, &options)? {
+                                omitted = true;
+                                return Ok(JObject::null());
+                            }
+                        }
+                    }
                     let list = env.new_object("java/util/ArrayList", "(I)V", &[1.into()])?;
                     add(env, &list, &reference)?;
                     list
@@ -1943,8 +2239,17 @@ mod germline {
                             } else if invoke!(env,&targets,"size","()I",&[])?.i()? == 1 {
                                 ReferenceBlock::CheckRemapped
                             } else {
-                                ReferenceBlock::Keep
+                                ReferenceBlock::KeepPrivate
                             }
+                        } else if private_db && sole_reference && self.germline.callGTAlleles
+                            && !options.samplesAreUniquified && !options.useRemappedAllelesForGenotyping
+                        {
+                            // A single [REF, <NON_REF>] record, same REF object,
+                            // no other targets. regenotypeVC cannot enter the
+                            // polymorphic path. Cleanup always removes PL.
+                            ReferenceBlock::RetainForCleanup
+                        } else if private_db {
+                            ReferenceBlock::KeepPrivate
                         } else {
                             ReferenceBlock::Keep
                         };
@@ -1957,7 +2262,9 @@ mod germline {
                         })
                     })?;
                     depth=depth.wrapping_add(add_depth);
-                    if loc.getStart(env)?!=invoke!(env,&pair.vc,"getStart","()I",&[])?.i()?{continue}
+                    if private_db {
+                        if pair.isSpanningEvent { continue; }
+                    } else if loc.getStart(env)?!=invoke!(env,&pair.vc,"getStart","()I",&[])?.i()?{continue}
                     if invoke!(env,&pair.vc,"hasID","()Z",&[])?.z()?{
                         let id=invoke!(env,&pair.vc,"getID","()Ljava/lang/String;",&[])?.l()?;
                         if ids.is_null() {
@@ -1967,6 +2274,21 @@ mod germline {
                         env.delete_local_ref(id)?;
                     }
                     self.addReferenceConfidenceAttributes(env,pair,options.header,options.requestedReducibleKeys,&mut buckets)?;
+                }
+                // A single concrete base, no alternate, no remaining genotype,
+                // and no INFO reduction other than dropping END. At this point
+                // genotype validation, depth parsing and INFO diagnostics have
+                // all run. No DP or ID can make the site polymorphic. Elide
+                // the temporary TreeMap and VariantContext which regenotypeVC
+                // would immediately discard in variants-only traversal.
+                if private_db && variants_only && sole_reference && ids.is_null()
+                    && buckets.iter().all(|b| !b.raw && b.key == "END")
+                    && invoke!(env, &genotypes, "size", "()I", &[])?.i()? == 0
+                    && !invoke!(env, &reference, "isSymbolic", "()Z", &[])?.z()?
+                    && invoke!(env, &reference, "length", "()I", &[])?.i()? == 1
+                {
+                    omitted = true;
+                    return Ok(JObject::null());
                 }
                 let attributes=mergeAttributes(env,depth,&targets,options.requestedReducibleKeys,&buckets)?;
                 let id=if ids.is_null(){JObject::from(env.new_string(".")?)}else{
@@ -2009,7 +2331,8 @@ mod germline {
                     }
                 }
                 Ok(invoke!(env,&b,"make","()Lhtsjdk/variant/variantcontext/VariantContext;",&[])?.l()?)
-            })
+            })?;
+            Ok((!omitted).then_some(record))
         }
     }
 }

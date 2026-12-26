@@ -1,4 +1,8 @@
 //! Native implementations mapped to the matching GATK source package paths.
+#[cfg(all(feature="rust-import",any(feature="genotype-jni",feature="htsjdk-jni",feature="jdk-math")))]
+compile_error!("Build rust-import in isolation using --no-default-features");
+#[cfg(all(feature = "jvm-free", any(feature = "genotype-jni", feature = "htsjdk-jni", feature = "jdk-math")))]
+compile_error!("Use --no-default-features --features jvm-free without JNI features");
 #[path = "org/broadinstitute/hellbender/tools/walkers/bqsr/BaseRecalibrator.rs"]
 pub mod base_recalibrator;
 #[path = "org/broadinstitute/hellbender/transformers/BQSRReadTransformer.rs"]
@@ -41,8 +45,95 @@ pub mod count_bases_in_reference;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/CountReads.rs"]
 pub mod count_reads;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/CountReads/native.rs"]
+pub mod count_reads_native;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/FlagStat/native.rs"]
+pub mod flag_stat_native;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/GetSampleName/native.rs"]
+pub mod get_sample_name_native;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/engine/GATKTool/read_headers.rs"]
+pub mod read_headers_native;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/PrintReadsHeader/native.rs"]
+pub mod print_reads_header_native;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/CountBases/native.rs"]
+pub mod count_bases_native;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/engine/ReadWalker/native.rs"]
+pub mod read_walker_native;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/validation/CompareBaseQualities.rs"]
+pub mod compare_base_qualities;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/qc/TransferReadTags.rs"]
+pub mod transfer_read_tags;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/read/ReadQueryNameComparator.rs"]
+pub mod read_query_name_comparator;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/engine/GATKTool/queryname.rs"]
+pub mod queryname_sam;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/qc/PostProcessReadsForRSEM.rs"]
+pub mod post_process_reads_for_rsem;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/qc/ReadPair.rs"]
+pub mod read_pair;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/validation/CompareMatrix.rs"]
+pub mod compare_matrix;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/engine/ReadsContext.rs"]
+pub mod reads_context;
 #[path = "org/broadinstitute/hellbender/tools/walkers/CountVariants.rs"]
 pub mod count_variants;
+#[cfg(all(feature = "native-genotypes",not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/cmdline/argumentcollections/IntervalArgumentCollection/native.rs"]
+mod interval_argument_collection_native;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/cmdline/argumentcollections/RequiredIntervalArgumentCollection.rs"]
+pub mod required_interval_argument_collection;
+#[cfg(all(feature = "native-genotypes",not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/utils/GenomeLocSortedSet/native.rs"]
+mod genome_loc_sorted_set_native;
+#[cfg(all(feature = "native-genotypes", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/engine/AbstractConcordanceWalker.rs"]
+mod abstract_concordance_walker;
+#[cfg(all(feature = "native-genotypes", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/validation/ConcordanceState.rs"]
+pub mod concordance_state;
+#[cfg(all(feature = "native-genotypes", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/validation/ConcordanceSummaryRecord.rs"]
+pub mod concordance_summary_record;
+#[cfg(all(feature = "native-genotypes", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/validation/FilterAnalysisRecord.rs"]
+pub mod filter_analysis_record;
+#[cfg(all(feature = "native-genotypes", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/validation/Concordance.rs"]
+pub mod concordance;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/validation/CalculateMixingFractions.rs"]
+pub mod calculate_mixing_fractions;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/validation/MixingFraction/native.rs"]
+pub mod mixing_fraction_native;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/validation/AnnotateVcfWithBamDepth.rs"]
+pub mod annotate_vcf_with_bam_depth;
+#[cfg(all(feature = "native-genotypes", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/validation/ReferenceBlockConcordance.rs"]
+pub mod reference_block_concordance;
+#[cfg(all(feature = "native-genotypes", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/validation/EvaluateInfoFieldConcordance.rs"]
+pub mod evaluate_info_field_concordance;
+#[cfg(all(feature = "native-genotypes", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/validation/InfoConcordanceRecord.rs"]
+pub mod info_concordance_record;
 #[path = "org/broadinstitute/hellbender/tools/walkers/fasta/FastaAlternateReferenceMaker.rs"]
 pub mod fasta_alternate_reference_maker;
 #[path = "org/broadinstitute/hellbender/tools/walkers/fasta/FastaReferenceMaker.rs"]
@@ -135,9 +226,15 @@ pub mod non_symmetrical_pairhmm_input_score_imputator;
 mod read_walker;
 #[path = "org/broadinstitute/hellbender/tools/walkers/ReferenceConfidenceVariantContextMerger.rs"]
 pub mod reference_confidence_variant_context_merger;
+#[cfg(feature = "native-genotypes")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/ReferenceConfidenceVariantContextMerger/native.rs"]
+pub mod reference_confidence_variant_context_merger_native;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/engine/ReferenceWalker.rs"]
 mod reference_walker;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/engine/ReferenceWalker/native.rs"]
+mod reference_walker_native;
 #[path = "org/broadinstitute/hellbender/utils/SimpleInterval.rs"]
 pub mod simple_interval;
 #[path = "org/broadinstitute/hellbender/utils/smithwaterman/SmithWatermanJavaAligner.rs"]
@@ -154,6 +251,12 @@ mod variant_walker;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/engine/VariantLocusWalker.rs"]
 pub mod variant_locus_walker;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/engine/VariantLocusWalker/native.rs"]
+pub mod variant_locus_walker_native;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/engine/FeatureDataSource/native.rs"]
+mod feature_data_source_native;
 #[path = "org/broadinstitute/hellbender/tools/walkers/variantutils/VariantsToTable.rs"]
 pub mod variants_to_table;
 #[cfg(feature = "htsjdk-jni")]
@@ -225,6 +328,10 @@ mod optional_text_output;
 #[path = "org/broadinstitute/hellbender/utils/fasta/CachingIndexedFastaSequenceFile.rs"]
 pub mod cached_reference;
 
+#[cfg(any(feature = "native-genotypes", feature = "native-genomicsdb"))]
+#[path = "bridge/failure.rs"]
+pub mod failure;
+
 #[cfg(feature = "htsjdk-jni")]
 #[path = "bridge/reference_types.rs"]
 mod reference_types;
@@ -240,6 +347,9 @@ mod feature_data_source;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/engine/FeatureIntervalIterator.rs"]
 mod feature_interval_iterator;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/engine/FeatureIntervalIterator/native.rs"]
+mod feature_interval_iterator_native;
 
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/utils/IndexUtils.rs"]
@@ -322,6 +432,9 @@ pub mod reference_file_source;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/engine/ReferenceContext.rs"]
 pub mod reference_context;
+#[cfg(feature = "native-genotypes")]
+#[path = "org/broadinstitute/hellbender/engine/ReferenceContext/native.rs"]
+pub mod reference_context_native;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/engine/ReferenceDataSource.rs"]
 pub mod reference_data_source;
@@ -357,13 +470,16 @@ pub mod table_utils;
 #[path = "org/broadinstitute/hellbender/utils/tsv/TableColumnCollection.rs"]
 pub mod table_column_collection;
 
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "native-genomicsdb"))]
 #[path = "org/broadinstitute/hellbender/utils/SequenceDictionaryUtils.rs"]
 mod sequence_dictionary_utils;
 
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/engine/FeatureManager.rs"]
 pub mod feature_manager;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/engine/FeatureManager/native.rs"]
+mod feature_manager_native;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/engine/FeatureContext.rs"]
 mod feature_context;
@@ -374,10 +490,10 @@ pub mod index_feature_file;
 #[path = "org/broadinstitute/hellbender/utils/codecs/ProgressReportingDelegatingCodec.rs"]
 mod progress_reporting_delegating_codec;
 
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 #[path = "org/broadinstitute/hellbender/utils/codecs/gtf/GencodeGTFFieldConstants.rs"]
 pub mod gencode_gtf_field_constants;
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 #[path = "org/broadinstitute/hellbender/utils/codecs/gtf/AbstractGtfCodec.rs"]
 mod gtf_codec;
 #[cfg(feature = "htsjdk-jni")]
@@ -385,7 +501,7 @@ pub use gtf_codec::ensembl as ensembl_gtf_codec;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "bridge/feature_index_lines.rs"]
 mod index_lines;
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 #[path = "org/broadinstitute/hellbender/utils/codecs/refseq/RefSeqCodec.rs"]
 mod refseq_codec;
 #[cfg(feature = "htsjdk-jni")]
@@ -396,43 +512,43 @@ mod xsv_codec;
 #[path = "org/broadinstitute/hellbender/utils/codecs/AbstractBCICodec.rs"]
 mod bci_codec;
 
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 #[path = "bridge/feature_codec.rs"]
 mod feature_codec;
 
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 #[path = "org/broadinstitute/hellbender/utils/codecs/BafEvidenceCodec.rs"]
 mod baf_codec;
 
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 #[path = "org/broadinstitute/hellbender/utils/codecs/DepthEvidenceCodec.rs"]
 mod rd_codec;
 
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 #[path = "org/broadinstitute/hellbender/utils/codecs/SplitReadEvidenceCodec.rs"]
 mod sr_codec;
 
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 #[path = "org/broadinstitute/hellbender/utils/codecs/SiteDepthCodec.rs"]
 mod sd_codec;
 
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 #[path = "org/broadinstitute/hellbender/utils/codecs/DiscordantPairEvidenceCodec.rs"]
 mod pe_codec;
 
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 #[path = "org/broadinstitute/hellbender/utils/codecs/copynumber/SimpleCountCodec.rs"]
 mod count_codec;
 
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 #[path = "org/broadinstitute/hellbender/tools/copynumber/formats/records/SimpleCount.rs"]
 pub mod simple_count;
 
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 #[path = "org/broadinstitute/hellbender/utils/codecs/table/TableCodec.rs"]
 mod table_codec;
 
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 #[path = "org/broadinstitute/hellbender/utils/codecs/sampileup/SAMPileupCodec.rs"]
 mod pileup_codec;
 
@@ -659,7 +775,7 @@ pub mod dump_tabix_index;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/PrintFileDiagnostics.rs"]
 pub mod print_file_diagnostics;
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 #[path = "org/broadinstitute/hellbender/tools/PrintBGZFBlockInformation.rs"]
 pub mod print_bgzf_block_information;
 #[path = "org/broadinstitute/hellbender/utils/Utils.rs"]
@@ -699,7 +815,253 @@ pub mod nucleotide;
 #[path = "org/broadinstitute/hellbender/tools/copynumber/formats/records/AllelicCount.rs"]
 pub mod allelic_count;
 
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/AnnotateIntervals.rs"]
+pub mod annotate_intervals;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/PreprocessIntervals.rs"]
+pub mod preprocess_intervals;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/FilterIntervals.rs"]
+pub mod filter_intervals;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/CollectReadCounts.rs"]
+pub mod collect_read_counts;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/CallCopyRatioSegments.rs"]
+pub mod call_copy_ratio_segments;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/caller/SimpleCopyRatioCaller.rs"]
+pub mod simple_copy_ratio_caller;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/arguments/CopyNumberStandardArgument.rs"]
+pub mod copy_number_standard_argument;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/formats/metadata/SampleMetadata.rs"]
+pub mod copy_number_sample_metadata;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/formats/metadata/SimpleSampleMetadata.rs"]
+pub mod simple_sample_metadata;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/formats/metadata/SimpleSampleLocatableMetadata/native.rs"]
+pub mod simple_sample_locatable_metadata;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/formats/collections/AbstractSampleLocatableCollection.rs"]
+pub mod abstract_sample_locatable_collection;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/formats/records/CopyRatio.rs"]
+pub mod copy_ratio;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/formats/records/CopyRatioSegment.rs"]
+pub mod copy_ratio_segment;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/formats/records/CalledCopyRatioSegment.rs"]
+pub mod called_copy_ratio_segment;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/formats/records/LegacySegment.rs"]
+pub mod legacy_segment;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/formats/records/CalledLegacySegment.rs"]
+pub mod called_legacy_segment;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/formats/collections/CopyRatioCollection.rs"]
+pub mod copy_ratio_collection;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/formats/collections/CopyRatioSegmentCollection.rs"]
+pub mod copy_ratio_segment_collection;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/formats/records/ModeledSegment.rs"]
+pub mod modeled_segment;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/formats/collections/ModeledSegmentCollection.rs"]
+pub mod modeled_segment_collection;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/mcmc/Decile.rs"]
+pub mod decile;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/mcmc/DecileCollection.rs"]
+pub mod decile_collection;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/mcmc/ParameterEnum.rs"]
+pub mod parameter_enum;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/mcmc/DataCollection.rs"]
+pub mod data_collection;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/mcmc/Parameter.rs"]
+pub mod parameter;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/mcmc/ParameterizedState.rs"]
+pub mod parameterized_state;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/models/CopyRatioState.rs"]
+pub mod copy_ratio_state;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/models/CopyRatioSegmentedData.rs"]
+pub mod copy_ratio_segmented_data;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/models/CopyRatioSamplers.rs"]
+pub mod copy_ratio_samplers;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/models/CopyRatioModeller.rs"]
+pub mod copy_ratio_modeller;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/models/MultidimensionalModeller.rs"]
+pub mod multidimensional_modeller;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/ModelSegments.rs"]
+pub mod model_segments;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/cmdline/CommandLineProgram/native.rs"]
+mod command_line_program_native;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/models/AlleleFractionGlobalParameters.rs"]
+pub mod allele_fraction_global_parameters;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/models/AlleleFractionState.rs"]
+pub mod allele_fraction_state;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/formats/collections/AllelicCountCollection/native.rs"]
+pub mod allelic_count_collection;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/models/AlleleFractionSegmentedData.rs"]
+pub mod allele_fraction_segmented_data;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/models/AlleleFractionPrior.rs"]
+pub mod allele_fraction_prior;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/arguments/SomaticGenotypingArgumentCollection.rs"]
+pub mod somatic_genotyping_argument_collection;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/arguments/SomaticModelingArgumentCollection.rs"]
+pub mod somatic_modeling_argument_collection;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/arguments/SomaticSegmentationArgumentCollection.rs"]
+pub mod somatic_segmentation_argument_collection;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/utils/genotyping/NaiveHeterozygousPileupGenotypingUtils.rs"]
+pub mod naive_heterozygous_pileup_genotyping_utils;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/models/FunctionCache.rs"]
+pub mod function_cache;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/models/AlleleFractionLikelihoods.rs"]
+pub mod allele_fraction_likelihoods;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/models/AlleleFractionInitializer.rs"]
+pub mod allele_fraction_initializer;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/models/AlleleFractionSamplers.rs"]
+pub mod allele_fraction_samplers;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/models/AlleleFractionModeller.rs"]
+pub mod allele_fraction_modeller;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/mcmc/ParameterizedModel.rs"]
+pub mod parameterized_model;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/mcmc/GibbsSampler.rs"]
+pub mod gibbs_sampler;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/mcmc/AbstractSliceSampler.rs"]
+pub mod abstract_slice_sampler;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/mcmc/SliceSampler.rs"]
+pub mod slice_sampler;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/mcmc/MinibatchSliceSampler.rs"]
+pub mod minibatch_slice_sampler;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/mcmc/ParameterSampler.rs"]
+pub mod parameter_sampler;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/OptimizationUtils/native.rs"]
+pub mod optimization_utils_native;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/models/CopyRatioParameter.rs"]
+pub mod copy_ratio_parameter;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/models/AlleleFractionParameter.rs"]
+pub mod allele_fraction_parameter;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/formats/collections/AbstractSampleRecordCollection.rs"]
+pub mod abstract_sample_record_collection;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/formats/collections/ParameterDecileCollection.rs"]
+pub mod parameter_decile_collection;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/formats/records/CoveragePerContig.rs"]
+pub mod coverage_per_contig;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/formats/collections/CoveragePerContigCollection.rs"]
+pub mod coverage_per_contig_collection;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/DetermineGermlineContigPloidy.rs"]
+pub mod determine_germline_contig_ploidy;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/arguments/GermlineContigPloidyModelArgumentCollection.rs"]
+pub mod germline_contig_ploidy_model_argument_collection;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/arguments/HybridADVIArgumentCollection.rs"]
+pub mod hybrid_advi_argument_collection;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/arguments/GermlineContigPloidyHybridADVIArgumentCollection.rs"]
+pub mod germline_contig_ploidy_hybrid_advi_argument_collection;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/arguments/GermlineCNVHybridADVIArgumentCollection.rs"]
+pub mod germline_cnv_hybrid_advi_argument_collection;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/formats/collections/CalledCopyRatioSegmentCollection.rs"]
+pub mod called_copy_ratio_segment_collection;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/formats/collections/LegacySegmentCollection.rs"]
+pub mod legacy_segment_collection;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/formats/collections/CalledLegacySegmentCollection.rs"]
+pub mod called_legacy_segment_collection;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/formats/collections/SimpleCountCollection.rs"]
+pub mod simple_count_collection;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hdf5/HDF5File.rs"]
+mod hdf5_file;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/utils/HDF5Utils.rs"]
+pub mod hdf5_utils;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/formats/collections/HDF5SimpleCountCollection.rs"]
+mod hdf5_simple_count_collection;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/formats/collections/SimpleIntervalCollection.rs"]
+pub mod simple_interval_collection;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/formats/CopyNumberFormatsUtils.rs"]
+pub mod copy_number_formats_utils;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/formats/metadata/Metadata.rs"]
+pub mod copy_number_metadata;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/formats/metadata/LocatableMetadata.rs"]
+pub mod locatable_metadata;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/formats/metadata/SimpleLocatableMetadata.rs"]
+pub mod simple_locatable_metadata;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/formats/records/annotation/AnnotationKey.rs"]
+pub mod annotation_key;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/formats/records/annotation/AnnotationMap.rs"]
+pub mod annotation_map;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/formats/records/annotation/CopyNumberAnnotations.rs"]
+pub mod copy_number_annotations;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/formats/records/AnnotatedInterval.rs"]
+pub mod annotated_interval;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/formats/collections/AnnotatedIntervalCollection.rs"]
+pub mod annotated_interval_collection;
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 #[path = "org/broadinstitute/hellbender/tools/copynumber/arguments/CopyNumberArgumentValidationUtils.rs"]
 pub mod copy_number_argument_validation_utils;
 
@@ -722,6 +1084,9 @@ mod abstract_record_collection;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/copynumber/formats/metadata/MetadataUtils.rs"]
 mod copy_number_metadata_utils;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/copynumber/formats/metadata/MetadataUtils/native.rs"]
+mod copy_number_metadata_utils_native;
 
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/copynumber/formats/metadata/SampleLocatableMetadata.rs"]
@@ -755,6 +1120,9 @@ pub mod read_constants;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/utils/variant/GATKVariantContextUtils.rs"]
 pub mod gatk_variant_context_utils;
+#[cfg(feature = "native-genotypes")]
+#[path = "org/broadinstitute/hellbender/utils/variant/GATKVariantContextUtils/native.rs"]
+pub mod gatk_variant_context_utils_native;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/utils/variant/VcfUtils.rs"]
 pub mod vcf_utils;
@@ -796,9 +1164,27 @@ mod counting_read_filter;
 #[path = "org/broadinstitute/hellbender/tools/walkers/variantutils/ValidateVariants.rs"]
 pub mod validate_variants;
 
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "native-genomicsdb"))]
 #[path = "org/broadinstitute/hellbender/tools/genomicsdb/GenomicsDBConstants.rs"]
 mod genomicsdb_constants;
+#[cfg(feature = "native-import-cli")]
+#[path = "org/broadinstitute/hellbender/tools/genomicsdb/JointArguments.rs"]
+pub mod joint_arguments;
+#[cfg(feature = "native-import-cli")]
+#[path = "org/broadinstitute/hellbender/engine/GATKTool/native.rs"]
+pub mod gatk_tool_native;
+#[cfg(feature = "native-import-cli")]
+#[path = "org/broadinstitute/hellbender/tools/genomicsdb/GenomicsDBImport/native/cli.rs"]
+pub mod genomicsdb_import_native_cli;
+#[cfg(feature = "native-genomicsdb")]
+#[path = "org/broadinstitute/hellbender/tools/genomicsdb/GenomicsDBImport/native.rs"]
+pub mod genomicsdb_import_native;
+#[cfg(feature = "jvm-free")]
+#[path = "../../../GenomicsDB/src/main/rust/org/genomicsdb/reader/GenomicsDBQueryStream.rs"]
+pub mod genomicsdb_query_stream;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/genomicsdb/GATKGenomicsDBUtils/native.rs"]
+pub mod genomicsdb_export;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/genomicsdb/GenomicsDBImport.rs"]
 pub mod genomicsdb_import;
@@ -817,10 +1203,10 @@ pub mod gatk_genomicsdb_utils;
 #[path = "org/broadinstitute/hellbender/tools/genomicsdb/SampleNameMap.rs"]
 pub mod sample_name_map;
 
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "native-genomicsdb"))]
 #[path = "org/broadinstitute/hellbender/tools/genomicsdb/GenomicsDBOptions.rs"]
 pub mod genomicsdb_options;
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "native-genomicsdb"))]
 #[path = "org/broadinstitute/hellbender/tools/genomicsdb/GenomicsDBArgumentCollection.rs"]
 mod genomicsdb_argument_collection;
 
@@ -834,9 +1220,9 @@ pub mod reference_sequence_table;
 #[path = "org/broadinstitute/hellbender/tools/reference/CheckReferenceCompatibility.rs"]
 pub mod check_reference_compatibility;
 
-#[cfg(feature = "htsjdk-jni")]
-#[path = "org/broadinstitute/hellbender/utils/io/BlockCompressedIntervalStream.rs"]
-mod block_compressed_interval_stream;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "bridge/gkl_bgzf.rs"]
+mod gkl_bgzf;
 
 #[path = "org/broadinstitute/hellbender/utils/variant/GATKVCFConstants.rs"]
 pub mod gatk_vcf_constants;
@@ -865,6 +1251,9 @@ pub mod haplotype_filtering_annotation;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/annotator/RawGtCount.rs"]
 pub mod raw_gt_count;
+#[cfg(feature = "native-genotypes")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/RawGtCount/native.rs"]
+pub mod raw_gt_count_native;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/annotator/RMSMappingQuality.rs"]
 pub mod rms_mapping_quality;
@@ -874,6 +1263,12 @@ pub mod strand_odds_ratio;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/annotator/StrandBiasTest.rs"]
 pub mod strand_bias_test;
+#[cfg(feature = "native-genotypes")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/StrandBiasTest/native.rs"]
+pub mod strand_bias_test_native;
+#[cfg(feature = "native-genotypes")]
+#[path = "org/broadinstitute/hellbender/utils/FisherExactTest/native.rs"]
+pub mod fisher_exact_test_native;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/utils/FisherExactTest.rs"]
 pub mod fisher_exact_test;
@@ -960,6 +1355,12 @@ pub(crate) mod kernel_segmenter;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/annotator/ExcessHet.rs"]
 pub mod excess_het;
+#[cfg(feature = "native-genotypes")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/ExcessHet/native.rs"]
+pub mod excess_het_native;
+#[cfg(feature = "native-genotypes")]
+#[path = "org/broadinstitute/hellbender/utils/GenotypeUtils/native.rs"]
+pub mod genotype_utils_native;
 
 #[cfg(feature = "htsjdk-jni")]
 #[path = "bridge/raw_gt_types.rs"]
@@ -1022,6 +1423,21 @@ pub mod read_pos_rank_sum_test;
 
 #[path = "org/broadinstitute/hellbender/tools/walkers/annotator/QualByDepth.rs"]
 pub mod qual_by_depth;
+#[cfg(feature = "native-genotypes")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/AnnotationUtils/native.rs"]
+pub mod annotation_utils_native;
+#[cfg(feature = "native-genotypes")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/ChromosomeCounts/native.rs"]
+pub mod chromosome_counts_native;
+#[cfg(feature = "native-genotypes")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/QualByDepth/native.rs"]
+pub mod qual_by_depth_native;
+#[cfg(feature = "native-genotypes")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/allelespecific/AS_QualByDepth/native.rs"]
+pub mod as_qual_by_depth_native;
+#[cfg(feature = "native-genotypes")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/RMSMappingQuality/native.rs"]
+pub mod rms_mapping_quality_native;
 
 #[path = "org/broadinstitute/hellbender/tools/walkers/annotator/InbreedingCoeff.rs"]
 pub mod inbreeding_coeff;
@@ -1067,6 +1483,22 @@ pub mod genotype_gvcfs;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/GenotypeGVCFsEngine.rs"]
 pub mod genotype_gvcfs_engine;
+#[cfg(feature = "native-genotypes")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/GenotypeGVCFsEngine/native.rs"]
+pub mod genotype_gvcfs_engine_native;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/GenotypeGVCFsEngine/header.rs"]
+pub mod genotype_gvcfs_header_native;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/GenotypeGVCFs/native.rs"]
+pub mod genotype_gvcfs_native;
+#[cfg(feature = "native-genotypes")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/GenotypeGVCFsEngine/regenotype.rs"]
+pub mod genotype_gvcfs_regenotype_native;
+
+#[cfg(feature = "native-genotypes")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/genotyper/GenotypingEngine/native.rs"]
+pub mod genotyping_engine_native;
 
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/genotyper/GenotypingEngine.rs"]
@@ -1224,6 +1656,9 @@ pub mod two_pass_variant_walker;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/utils/variant/VariantContextGetters.rs"]
 pub mod variant_context_getters;
+#[cfg(feature = "native-genotypes")]
+#[path = "org/broadinstitute/hellbender/utils/variant/VariantContextGetters/native.rs"]
+pub mod variant_context_getters_native;
 
 #[path = "org/broadinstitute/hellbender/tools/walkers/mutect/filtering/MTLowHeteroplasmyFilterTool.rs"]
 pub mod mt_low_heteroplasmy_filter_tool;
@@ -1333,6 +1768,9 @@ mod strand_bias_utils;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/annotator/VariantAnnotatorEngine.rs"]
 pub mod variant_annotator_engine;
+#[cfg(feature = "native-genotypes")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/VariantAnnotatorEngine/native.rs"]
+pub mod variant_annotator_engine_native;
 
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/annotator/VariantOverlapAnnotator.rs"]
@@ -1346,6 +1784,20 @@ pub mod af_calculation_result;
 #[path = "org/broadinstitute/hellbender/tools/walkers/genotyper/afcalc/AlleleFrequencyCalculator.rs"]
 pub mod allele_frequency_calculator;
 
+#[cfg(feature = "native-genotypes")]
+#[path = "org/broadinstitute/hellbender/utils/MathUtils/native.rs"]
+pub mod math_utils_native;
+
+#[cfg(feature = "native-genotypes")]
+#[path = "org/broadinstitute/hellbender/utils/NaturalLogUtils/native.rs"]
+pub mod natural_log_utils_native;
+#[cfg(feature = "native-genotypes")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/genotyper/afcalc/AFCalculationResult/native.rs"]
+pub mod af_calculation_result_native;
+#[cfg(feature = "native-genotypes")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/genotyper/afcalc/AlleleFrequencyCalculator/native.rs"]
+pub mod allele_frequency_calculator_native;
+
 #[cfg(any(feature = "jdk-math", feature = "htsjdk-jni"))]
 #[path = "org/broadinstitute/hellbender/utils/QualityUtils.rs"]
 pub mod quality_utils;
@@ -1358,7 +1810,7 @@ pub mod natural_log_utils;
 #[path = "org/broadinstitute/hellbender/tools/walkers/annotator/allelespecific/AS_QualByDepth.rs"]
 pub mod as_qual_by_depth;
 
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(feature = "native-genotypes")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/genotyper/GenotypeAssignmentMethod.rs"]
 pub mod genotype_assignment_method;
 
@@ -1935,3 +2387,54 @@ pub mod dragstr_read_str_analyzer;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/haplotypecaller/DragstrPairHMMInputScoreImputator.rs"]
 pub mod dragstr_pairhmm_input_score_imputator;
+
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
+#[path = "org/broadinstitute/hellbender/tools/sv/SVFeaturesHeader.rs"]
+pub mod sv_features_header;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/sv/SVFeature.rs"]
+pub mod sv_feature;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/sv/DepthEvidence.rs"]
+pub mod depth_evidence;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/codecs/FeatureSink.rs"]
+pub mod feature_sink;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/codecs/FeatureOutputCodecFinder.rs"]
+pub mod feature_output_codec_finder;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/io/FeatureOutputStream.rs"]
+pub mod feature_output_stream;
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
+#[path = "org/broadinstitute/hellbender/utils/io/BlockCompressedIntervalStream.rs"]
+pub mod block_compressed_interval_stream;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/codecs/DepthEvidenceBCICodec.rs"]
+pub mod depth_evidence_bci_codec;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/codecs/FeatureOutputCodec.rs"]
+pub mod feature_output_codec;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/engine/FeatureWalker.rs"]
+pub mod feature_walker;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/reference/ReferenceUtils/native.rs"]
+mod reference_utils_native;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/sv/PrintReadCounts.rs"]
+pub mod print_read_counts;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/sv/ConvertCountsToDepthFile.rs"]
+pub mod convert_counts_to_depth_file;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/sv/CondenseDepthEvidence.rs"]
+pub mod condense_depth_evidence;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/PrintDistantMates.rs"]
+pub mod print_distant_mates;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/GatherVcfsCloud.rs"]
+pub mod gather_vcfs_cloud;

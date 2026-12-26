@@ -111,9 +111,8 @@ fn genotypeIndicesWithOnlyRefAndSpanDel(
         .collect()
 }
 
-// Only reuse deterministic scalar results within one VariantContext. In
-// particular, neither the input likelihoods nor the iterated frequencies
-// are invariant. Keep reading those from the current genotype/iteration.
+// Scalar constants are local to one VariantContext. The allele frequencies
+// change on every iteration, even when genotype likelihoods are fixed.
 #[derive(Default)]
 struct SiteConstants<'j> {
     math: Log10Methods<'j>,
@@ -181,6 +180,7 @@ fn log10NormalizedGenotypePosteriors(
     g: &JObject,
     frequencies: &[f64],
     site: &mut SiteConstants<'_>,
+    prepared: &mut Option<Vec<[f64; 3]>>,
 ) -> HtsResult<Vec<f64>> {
     let alleleCount = frequencies.len() as i32;
     let likelihoods = if invoke!(env, g, "hasLikelihoods", "()Z", &[])?.z()? {
@@ -232,6 +232,10 @@ fn log10NormalizedGenotypePosteriors(
         );
     }
     let mut posteriors = Vec::with_capacity(n);
+    let mut terms = [0.0; 3];
+    if ploidy != 2 || n != 3 {
+        *prepared = None;
+    }
     let mut gac = GenotypeAlleleCounts::first(ploidy as u32);
     let log10_e = site.log10_e(env)?;
     for (i, like) in log10Likelihoods.into_iter().enumerate() {
@@ -242,10 +246,41 @@ fn log10NormalizedGenotypePosteriors(
         let weighted = gac.sum_over_allele_indices_and_counts(|index, count| {
             f64::from(count) * frequencies[index as usize]
         });
-        posteriors.push(combination + like + weighted);
+        let fixed = combination + like;
+        if prepared.is_some() {
+            terms[i] = fixed;
+        }
+        posteriors.push(fixed + weighted);
     }
     site.math.normalizeLog10(env, &mut posteriors)?;
+    if let Some(rows) = prepared {
+        rows.push(terms);
+    }
     Ok(posteriors)
+}
+
+// For a private diploid biallelic site, the likelihood plus multinomial
+// coefficient is sample-specific and fixed. The three frequency weights
+// are shared by all samples for just one iteration. Preserve the original
+// genotype order, IndexRange's initial +0.0, and every normalization.
+fn diploidPosteriors(
+    env: &mut JNIEnv,
+    rows: &[[f64; 3]],
+    frequencies: &[f64],
+    math: &Log10Methods,
+    mut consume: impl FnMut(&mut JNIEnv, [f64; 3]) -> HtsResult<()>,
+) -> HtsResult<()> {
+    let weights = [
+        0.0 + 2.0 * frequencies[0],
+        (0.0 + frequencies[0]) + frequencies[1],
+        0.0 + 2.0 * frequencies[1],
+    ];
+    for row in rows {
+        let mut p = [row[0] + weights[0], row[1] + weights[1], row[2] + weights[2]];
+        math.normalizeLog10(env, &mut p)?;
+        consume(env, p)?;
+    }
+    Ok(())
 }
 
 fn effectiveAlleleCounts(
@@ -253,13 +288,39 @@ fn effectiveAlleleCounts(
     genotypes: &JObject,
     frequencies: &[f64],
     site: &mut SiteConstants<'_>,
+    prepared: &mut Option<Vec<[f64; 3]>>,
 ) -> HtsResult<Vec<f64>> {
     let mut result = vec![f64::NEG_INFINITY; frequencies.len()];
+    if let Some(rows) = prepared.as_ref().filter(|rows| !rows.is_empty()) {
+        let one = site.log10_count(env, 1)?;
+        let two = site.log10_count(env, 2)?;
+        let math = &site.math;
+        diploidPosteriors(env, rows, frequencies, math, |env, p| {
+            result[0] = math.log10SumLog10Pair(env, result[0], p[0] + two)?;
+            result[0] = math.log10SumLog10Pair(env, result[0], p[1] + one)?;
+            result[1] = math.log10SumLog10Pair(env, result[1], p[1] + one)?;
+            result[1] = math.log10SumLog10Pair(env, result[1], p[2] + two)?;
+            Ok(())
+        })?;
+        for value in &mut result {
+            *value = math.pow10(env, *value)?;
+        }
+        return Ok(result);
+    }
+    let fast = if prepared.is_some() {
+        let class = env.find_class("htsjdk/variant/variantcontext/FastGenotype")?;
+        Some(env.auto_local(class))
+    } else { None };
     crate::genotyping_engine::forEach(env, genotypes, |env, g| {
+        if let Some(class) = &fast {
+            if g.is_null() || !env.is_instance_of(g, &**class)? {
+                *prepared = None;
+            }
+        }
         if !genotypeIsUsableForAFCalculation(env, g)? {
             return Ok(());
         }
-        let posteriors = log10NormalizedGenotypePosteriors(env, g, frequencies, site)?;
+        let posteriors = log10NormalizedGenotypePosteriors(env, g, frequencies, site, prepared)?;
         let ploidy = invoke!(env, g, "getPloidy", "()I", &[])?.i()?;
         let mut gac = GenotypeAlleleCounts::first(ploidy as u32);
         for (i, p) in posteriors.into_iter().enumerate() {
@@ -327,6 +388,16 @@ impl AlleleFrequencyCalculator {
         vc: &JObject,
         defaultPloidy: i32,
     ) -> HtsResult<AFCalculationResult<'j>> {
+        self.calculateImpl(env, vc, defaultPloidy, false)
+    }
+
+    pub(crate) fn calculateImpl<'j>(
+        &self,
+        env: &mut JNIEnv<'j>,
+        vc: &JObject,
+        defaultPloidy: i32,
+        privateMerged: bool,
+    ) -> HtsResult<AFCalculationResult<'j>> {
         if vc.is_null() {
             return invalid(env, true, "VariantContext cannot be null");
         }
@@ -384,9 +455,10 @@ impl AlleleFrequencyCalculator {
             ..SiteConstants::default()
         };
         let mut frequencies = vec![-site.math.log10(env, n as f64)?; n];
+        let mut prepared = (privateMerged && n == 2).then(Vec::new);
         let mut difference = f64::INFINITY;
         while difference > THRESHOLD_FOR_ALLELE_COUNT_CONVERGENCE {
-            let newCounts = effectiveAlleleCounts(env, &genotypes, &frequencies, &mut site)?;
+            let newCounts = effectiveAlleleCounts(env, &genotypes, &frequencies, &mut site, &mut prepared)?;
             let delta = combine(env, "ebeSubtract", &alleleCounts, &newCounts)?;
             difference = 0.0;
             for v in delta {
@@ -409,6 +481,7 @@ impl AlleleFrequencyCalculator {
             defaultPloidy,
             &frequencies,
             &alleleCounts,
+            prepared.as_deref(),
         )
     }
 
@@ -420,6 +493,7 @@ impl AlleleFrequencyCalculator {
         defaultPloidy: i32,
         frequencies: &[f64],
         alleleCounts: &[f64],
+        prepared: Option<&[[f64; 3]]>,
     ) -> HtsResult<AFCalculationResult<'j>> {
         let n = alleleCounts.len();
         let mut zero = vec![0.0; n];
@@ -439,62 +513,69 @@ impl AlleleFrequencyCalculator {
             &[(&span).into()]
         )?
         .z()?;
-        let mut indices = HashMap::new();
-        let mut absent = vec![Vec::new(); n];
-        crate::genotyping_engine::forEach(env, genotypes, |env, g| {
-            if !genotypeIsUsableForAFCalculation(env, g)? {
-                return Ok(());
-            }
-            let p = invoke!(env, g, "getPloidy", "()I", &[])?.i()?;
-            let ploidy = if p == 0 { defaultPloidy } else { p };
-            let posteriors = log10NormalizedGenotypePosteriors(env, g, frequencies, site)?;
-            if !spanning {
-                noVariant += posteriors[HOM_REF_GENOTYPE_INDEX];
-            } else {
-                if let std::collections::hash_map::Entry::Vacant(entry) = indices.entry(ploidy) {
-                    entry.insert(genotypeIndicesWithOnlyRefAndSpanDel(
-                        env, ploidy, alleles, &span,
-                    )?);
+        if let Some(rows) = prepared.filter(|_| !spanning) {
+            diploidPosteriors(env, rows, frequencies, &site.math, |_, p| {
+                noVariant += p[HOM_REF_GENOTYPE_INDEX];
+                Ok(())
+            })?;
+        } else {
+            let mut indices = HashMap::new();
+            let mut absent = vec![Vec::new(); n];
+            crate::genotyping_engine::forEach(env, genotypes, |env, g| {
+                if !genotypeIsUsableForAFCalculation(env, g)? {
+                    return Ok(());
                 }
-                let mut entries = Vec::with_capacity(indices[&ploidy].len());
-                for &idx in &indices[&ploidy] {
-                    let Some(p) = posteriors.get(idx) else {
+                let p = invoke!(env, g, "getPloidy", "()I", &[])?.i()?;
+                let ploidy = if p == 0 { defaultPloidy } else { p };
+                let posteriors = log10NormalizedGenotypePosteriors(env, g, frequencies, site, &mut None)?;
+                if !spanning {
+                    noVariant += posteriors[HOM_REF_GENOTYPE_INDEX];
+                } else {
+                    if let std::collections::hash_map::Entry::Vacant(entry) = indices.entry(ploidy) {
+                        entry.insert(genotypeIndicesWithOnlyRefAndSpanDel(
+                            env, ploidy, alleles, &span,
+                        )?);
+                    }
+                    let mut entries = Vec::with_capacity(indices[&ploidy].len());
+                    for &idx in &indices[&ploidy] {
+                        let Some(p) = posteriors.get(idx) else {
+                            env.throw_new(
+                                "java/lang/ArrayIndexOutOfBoundsException",
+                                format!("Index {idx} out of bounds for length {}", posteriors.len()),
+                            )?;
+                            return Err(Error::JavaException.into());
+                        };
+                        entries.push(*p);
+                    }
+                    let sum = site.math.log10SumLog10(env, &entries)?;
+                    noVariant += minimumZero(env, sum)?;
+                }
+                if n == 2 && !spanning {
+                    return Ok(());
+                }
+                absent.iter_mut().for_each(Vec::clear);
+                let mut gac = GenotypeAlleleCounts::first(ploidy as u32);
+                let count = site.count(env, ploidy, n as i32)? as usize;
+                for i in 0..count {
+                    if i != 0 {
+                        gac.increase();
+                    }
+                    let Some(p) = posteriors.get(i) else {
                         env.throw_new(
                             "java/lang/ArrayIndexOutOfBoundsException",
-                            format!("Index {idx} out of bounds for length {}", posteriors.len()),
+                            format!("Index {i} out of bounds for length {}", posteriors.len()),
                         )?;
                         return Err(Error::JavaException.into());
                     };
-                    entries.push(*p);
+                    gac.for_each_absent_allele_index(n as u32, |a| absent[a as usize].push(*p))?;
                 }
-                let sum = site.math.log10SumLog10(env, &entries)?;
-                noVariant += minimumZero(env, sum)?;
-            }
-            if n == 2 && !spanning {
-                return Ok(());
-            }
-            absent.iter_mut().for_each(Vec::clear);
-            let mut gac = GenotypeAlleleCounts::first(ploidy as u32);
-            let count = site.count(env, ploidy, n as i32)? as usize;
-            for i in 0..count {
-                if i != 0 {
-                    gac.increase();
+                for (total, values) in zero.iter_mut().zip(&absent) {
+                    let sum = site.math.log10SumLog10(env, values)?;
+                    *total += minimumZero(env, sum)?;
                 }
-                let Some(p) = posteriors.get(i) else {
-                    env.throw_new(
-                        "java/lang/ArrayIndexOutOfBoundsException",
-                        format!("Index {i} out of bounds for length {}", posteriors.len()),
-                    )?;
-                    return Err(Error::JavaException.into());
-                };
-                gac.for_each_absent_allele_index(n as u32, |a| absent[a as usize].push(*p))?;
-            }
-            for (total, values) in zero.iter_mut().zip(&absent) {
-                let sum = site.math.log10SumLog10(env, values)?;
-                *total += minimumZero(env, sum)?;
-            }
-            Ok(())
-        })?;
+                Ok(())
+            })?;
+        }
         if n == 2 && !spanning {
             zero[1] = noVariant;
         }

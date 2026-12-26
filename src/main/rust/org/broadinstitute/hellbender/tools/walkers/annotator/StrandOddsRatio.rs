@@ -10,6 +10,17 @@ pub fn strand_ratio(first: f64, second: f64) -> f64 {
     first.min(second) / first.max(second)
 }
 
+#[cfg(feature = "native-genotypes")]
+pub mod native {
+    #[allow(non_snake_case)]
+    pub fn calculateSOR(table: [i32; 4], log: fn(f64) -> f64) -> f64 {
+        let [a, b, c, d] = table.map(|x| f64::from(x) + 1.0);
+        log(super::symmetric_ratio(a, b, d, c))
+            + log(super::strand_ratio(a, b))
+            - log(super::strand_ratio(c, d))
+    }
+}
+
 #[cfg(feature = "htsjdk-jni")]
 #[allow(non_snake_case)]
 pub fn calculateSOR(env: &mut jni::JNIEnv, table: [i32; 4]) -> jni::errors::Result<f64> {

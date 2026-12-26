@@ -1,9 +1,14 @@
 //! PrintBGZFBlockInformation from the pinned GATK release.
 #![allow(non_snake_case)]
-use crate::reference_types::{exception_if, exists, text, Failure, HtsResult};
-use jni::{
-    objects::{JByteArray, JObject},
-    JNIEnv,
+use crate::failure::{Failure, HtsResult};
+use ruhtsjdk::htsjdk::{
+    io::{HtsPath, IOPath},
+    samtools::util::{BlockCompressedStreamConstants as BGZF, IOUtil},
+};
+use std::{
+    fs::File,
+    io::{self, BufReader, BufWriter, Read, Write},
+    path::PathBuf,
 };
 
 struct BGZFBlockMetadata {
@@ -12,454 +17,237 @@ struct BGZFBlockMetadata {
     uncompressedSize: i32,
 }
 
-// These three constants are inlined in the release's PrintBGZFBlockInformation bytecode.
-const MAX_COMPRESSED_BLOCK_SIZE: i32 = 65_536;
-const BLOCK_HEADER_LENGTH: i32 = 18;
-const BLOCK_LENGTH_OFFSET: i32 = 16;
-
-fn readBytes(
-    env: &mut JNIEnv,
-    stream: &JObject,
-    buffer: &JByteArray,
-    offset: i32,
-    length: i32,
-) -> HtsResult<i32> {
-    let mut bytesRead = 0;
-    while bytesRead < length {
-        let count = env
-            .call_method(
-                stream,
-                "read",
-                "([BII)I",
-                &[
-                    buffer.into(),
-                    (offset + bytesRead).into(),
-                    (length - bytesRead).into(),
-                ],
-            )?
-            .i()?;
-        if count < 0 && bytesRead == 0 {
-            return Ok(count);
-        }
-        if count <= 0 {
-            break;
-        }
-        bytesRead += count;
-    }
-    Ok(bytesRead)
-}
-fn unpackInt16(env: &mut JNIEnv, buffer: &JByteArray, offset: i32) -> HtsResult<i32> {
-    let mut bytes = [0i8; 2];
-    env.get_byte_array_region(buffer, offset, &mut bytes)?;
-    Ok(i32::from(u16::from_le_bytes(bytes.map(|b| b as u8))))
-}
-fn unpackInt32(env: &mut JNIEnv, buffer: &JByteArray, offset: i32) -> HtsResult<i32> {
-    let mut bytes = [0i8; 4];
-    env.get_byte_array_region(buffer, offset, &mut bytes)?;
-    Ok(i32::from_le_bytes(bytes.map(|b| b as u8)))
-}
-fn malformed(message: String) -> Failure {
+fn malformed(message: impl std::fmt::Display) -> Failure {
     Failure(2, format!("Couldn't read file. Error was: Error while parsing BGZF file. with exception: {message}"))
 }
-fn processNextBlock(
-    env: &mut JNIEnv,
-    stream: &JObject,
-    streamSource: &str,
-    streamOffset: &mut i64,
-) -> HtsResult<Option<BGZFBlockMetadata>> {
-    let buffer = env.new_byte_array(MAX_COMPRESSED_BLOCK_SIZE)?;
-    let blockOffset = *streamOffset;
-    let headerByteCount = readBytes(env, stream, &buffer, 0, BLOCK_HEADER_LENGTH)?;
-    if headerByteCount <= 0 {
-        return Ok(None);
+
+fn readBytes(stream: &mut impl Read, mut buffer: &mut [u8]) -> HtsResult<usize> {
+    let len = buffer.len();
+    while !buffer.is_empty() {
+        match stream.read(buffer) {
+            Ok(0) => break,
+            Ok(n) => buffer = &mut buffer[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(malformed(e)),
+        }
     }
-    if headerByteCount != BLOCK_HEADER_LENGTH {
-        return Err(malformed(format!(
-            "Incorrect header size for file: {streamSource}"
-        )));
-    }
-    *streamOffset = streamOffset.wrapping_add(i64::from(headerByteCount));
-    let blockLength = unpackInt16(env, &buffer, BLOCK_LENGTH_OFFSET)? + 1;
-    if !(BLOCK_HEADER_LENGTH..=MAX_COMPRESSED_BLOCK_SIZE).contains(&blockLength) {
-        return Err(malformed(format!(
-            "Unexpected compressed block length: {blockLength} for {streamSource}"
-        )));
-    }
-    let remaining = blockLength - BLOCK_HEADER_LENGTH;
-    let dataByteCount = readBytes(env, stream, &buffer, BLOCK_HEADER_LENGTH, remaining)?;
-    if dataByteCount != remaining {
-        return Err(malformed(format!("Premature end of file: {streamSource}")));
-    }
-    *streamOffset = streamOffset.wrapping_add(i64::from(dataByteCount));
-    let uncompressedSize = unpackInt32(env, &buffer, blockLength - 4)?;
-    if uncompressedSize < 0 {
-        return Err(malformed(format!(
-            "{streamSource} has invalid uncompressed length: {uncompressedSize}"
-        )));
-    }
-    Ok(Some(BGZFBlockMetadata {
-        blockOffset,
-        compressedSize: blockLength,
-        uncompressedSize,
-    }))
+    Ok(len - buffer.len())
 }
 
-fn println(env: &mut JNIEnv, output: &JObject, value: &str) -> HtsResult<()> {
-    let s = env.new_string(value)?;
-    env.call_method(output, "println", "(Ljava/lang/String;)V", &[(&s).into()])?;
-    Ok(())
-}
-fn printf(env: &mut JNIEnv, output: &JObject, format: &str, values: &[JObject]) -> HtsResult<()> {
-    let args = env.new_object_array(values.len() as i32, "java/lang/Object", JObject::null())?;
-    for (i, value) in values.iter().enumerate() {
-        env.set_object_array_element(&args, i as i32, value)?;
-    }
-    let format = env.new_string(format)?;
-    env.call_method(
-        output,
-        "printf",
-        "(Ljava/lang/String;[Ljava/lang/Object;)Ljava/io/PrintStream;",
-        &[(&format).into(), (&args).into()],
-    )?;
-    Ok(())
-}
-fn integer<'j>(env: &mut JNIEnv<'j>, n: i32) -> HtsResult<JObject<'j>> {
-    Ok(env
-        .call_static_method(
-            "java/lang/Integer",
-            "valueOf",
-            "(I)Ljava/lang/Integer;",
-            &[n.into()],
-        )?
-        .l()?)
-}
-fn close(env: &mut JNIEnv, object: &JObject) -> HtsResult<()> {
-    env.call_method(object, "close", "()V", &[])?;
-    Ok(())
+fn unpackInt16(buffer: &[u8], offset: usize) -> usize {
+    usize::from(u16::from_le_bytes([buffer[offset], buffer[offset + 1]]))
 }
 
-fn uri(env: &mut JNIEnv, path: &JObject) -> HtsResult<String> {
-    let absolute = env
-        .call_method(path, "toAbsolutePath", "()Ljava/nio/file/Path;", &[])?
-        .l()?;
-    let uri = env
-        .call_method(absolute, "toUri", "()Ljava/net/URI;", &[])?
-        .l()?;
-    text(env, &uri, "toString")
+fn unpackInt32(buffer: &[u8], offset: usize) -> i32 {
+    i32::from_le_bytes([
+        buffer[offset],
+        buffer[offset + 1],
+        buffer[offset + 2],
+        buffer[offset + 3],
+    ])
 }
 
-struct PrintBGZFBlockInformation<'j> {
-    bgzfPath: JObject<'j>,
-    bgzfPathString: String,
-    outStream: JObject<'j>,
-    ownsOutput: bool,
+struct PrintBGZFBlockInformation<'a> {
+    bgzfPath: PathBuf,
+    bgzfPathString: &'a str,
     streamOffset: i64,
+    outStream: BufWriter<Box<dyn Write>>,
 }
-impl<'j> PrintBGZFBlockInformation<'j> {
-    fn onStartup(
-        env: &mut JNIEnv<'j>,
-        input: Option<&str>,
-        output: Option<&str>,
-    ) -> HtsResult<Self> {
+
+impl<'a> PrintBGZFBlockInformation<'a> {
+    fn onStartup(input: Option<&'a str>, output: Option<&str>) -> HtsResult<Self> {
         let input = input.ok_or_else(|| {
             Failure(
                 3,
                 "java.lang.IllegalArgumentException: Null object is not allowed here.".into(),
             )
         })?;
-        let bgzfPath = crate::io_utils::getPath(env, input)?;
-        if !exists(env, &bgzfPath)? {
+        let feature = HtsPath::new(input).map_err(|e| Failure(2, e.to_string()))?;
+        let path = feature.toPath().map_err(|e| Failure(2, e.to_string()))?;
+        if !path.exists() {
             return Err(Failure(2, format!("File {input} does not exist")));
         }
-        let valid = env.call_static_method(
-            "htsjdk/samtools/util/IOUtil",
-            "isBlockCompressed",
-            "(Ljava/nio/file/Path;)Z",
-            &[(&bgzfPath).into()],
-        );
-        let message=match valid {
-            Ok(value) => (!value.z()?).then_some("File is not a valid BGZF file. Could be a regular GZIP file, or some other non-BGZF format."),
-            Err(error) => {
-                if exception_if(env,"java/io/IOException")?.is_none() { return Err(error.into()); }
-                Some("Unable to determine whether file is a valid BGZF file")
-            }
+        let message=match IOUtil::isBlockCompressed(path) {
+            Ok(true)=>None,
+            Ok(false)=>Some("File is not a valid BGZF file. Could be a regular GZIP file, or some other non-BGZF format."),
+            Err(_)=>Some("Unable to determine whether file is a valid BGZF file"),
         };
         if let Some(message) = message {
+            let uri = feature.getURIString();
+            let slash = if path.is_dir() && !uri.ends_with('/') {
+                "/"
+            } else {
+                ""
+            };
             return Err(Failure(
                 2,
-                format!(
-                    "Couldn't read file {}. Error was: {message}",
-                    uri(env, &bgzfPath)?
-                ),
+                format!("Couldn't read file {uri}{slash}. Error was: {message}"),
             ));
         }
-        let outStream = if let Some(name) = output {
-            let arg = env.new_string(name)?;
-            match env.new_object(
-                "java/io/PrintStream",
-                "(Ljava/lang/String;)V",
-                &[(&arg).into()],
-            ) {
-                Ok(out) => out,
-                Err(error) => {
-                    let Some(exception) = exception_if(env, "java/io/FileNotFoundException")?
-                    else {
-                        return Err(error.into());
-                    };
-                    let message = text(env, &exception, "getMessage")?;
-                    return Err(Failure(2,format!("Couldn't write file {name} because Unable to open output file with exception {message}")));
-                }
-            }
+        let out: Box<dyn Write> = if let Some(name) = output {
+            Box::new(File::create(name).map_err(|e|{
+                let error=e.to_string();
+                let reason=error.split(" (os error ").next().unwrap_or(&error);
+                Failure(2,format!("Couldn't write file {name} because Unable to open output file with exception {name} ({reason})"))
+            })?)
         } else {
-            env.get_static_field("java/lang/System", "out", "Ljava/io/PrintStream;")?
-                .l()?
+            Box::new(io::stdout())
         };
         Ok(Self {
-            bgzfPath,
-            bgzfPathString: input.to_owned(),
-            outStream,
-            ownsOutput: output.is_some(),
+            bgzfPath: path.to_owned(),
+            bgzfPathString: input,
             streamOffset: 0,
+            outStream: BufWriter::with_capacity(65536, out),
         })
     }
-    fn readBlocks(
+
+    fn processNextBlock(
         &mut self,
-        env: &mut JNIEnv,
-        stream: &JObject,
-        indices: &JObject,
-    ) -> HtsResult<(i32, Option<BGZFBlockMetadata>)> {
-        let name = env
-            .call_method(&self.bgzfPath, "getFileName", "()Ljava/nio/file/Path;", &[])?
-            .l()?;
-        printf(
-            env,
-            &self.outStream,
-            "BGZF block information for file: %s\n\n",
-            &[name],
-        )?;
+        stream: &mut impl Read,
+        buffer: &mut [u8],
+    ) -> HtsResult<Option<BGZFBlockMetadata>> {
+        let streamSource = self.bgzfPathString;
+        let blockAddress = self.streamOffset;
+        let headerByteCount = readBytes(stream, &mut buffer[..BGZF::BLOCK_HEADER_LENGTH])?;
+        if headerByteCount == 0 {
+            return Ok(None);
+        }
+        if headerByteCount != BGZF::BLOCK_HEADER_LENGTH {
+            return Err(malformed(format!(
+                "Incorrect header size for file: {streamSource}"
+            )));
+        }
+        self.streamOffset = self.streamOffset.wrapping_add(headerByteCount as i64);
+        let blockLength = unpackInt16(buffer, BGZF::BLOCK_LENGTH_OFFSET) + 1;
+        if !(BGZF::BLOCK_HEADER_LENGTH..=buffer.len()).contains(&blockLength) {
+            return Err(malformed(format!(
+                "Unexpected compressed block length: {blockLength} for {streamSource}"
+            )));
+        }
+        let remaining = blockLength - BGZF::BLOCK_HEADER_LENGTH;
+        let dataByteCount = readBytes(stream, &mut buffer[BGZF::BLOCK_HEADER_LENGTH..blockLength])?;
+        if dataByteCount != remaining {
+            return Err(malformed(format!("Premature end of file: {streamSource}")));
+        }
+        self.streamOffset = self.streamOffset.wrapping_add(dataByteCount as i64);
+        let uncompressedLength = unpackInt32(buffer, blockLength - 4);
+        if uncompressedLength < 0 {
+            return Err(malformed(format!(
+                "{streamSource} has invalid uncompressed length: {uncompressedLength}"
+            )));
+        }
+        Ok(Some(BGZFBlockMetadata {
+            blockOffset: blockAddress,
+            compressedSize: blockLength as i32,
+            uncompressedSize: uncompressedLength,
+        }))
+    }
+
+    fn doWork(&mut self) -> HtsResult<()> {
+        let file = File::open(&self.bgzfPath).map_err(malformed)?;
+        let mut stream = BufReader::with_capacity(128 * 1024, file);
+        // Only bytes fully read in this iteration are inspected.
+        let mut buffer = vec![0; BGZF::MAX_COMPRESSED_BLOCK_SIZE];
         let mut blockNumber = 0i32;
-        let mut previous: Option<BGZFBlockMetadata> = None;
-        loop {
-            let block =
-                env.with_local_frame(32, |env| -> HtsResult<Option<BGZFBlockMetadata>> {
-                    let Some(block) = processNextBlock(
-                        env,
-                        stream,
-                        &self.bgzfPathString,
-                        &mut self.streamOffset,
-                    )?
-                    else {
-                        return Ok(None);
-                    };
-                    blockNumber = blockNumber.wrapping_add(1);
-                    if previous.as_ref().is_some_and(|b| b.uncompressedSize == 0) {
-                        let index = blockNumber.wrapping_sub(1);
-                        let n = integer(env, index)?;
-                        env.call_method(indices, "add", "(Ljava/lang/Object;)Z", &[(&n).into()])?;
-                        println(
-                            env,
-                            &self.outStream,
-                            "*******************************************************",
-                        )?;
-                        println(
-                            env,
-                            &self.outStream,
-                            "ERROR: Premature BGZF 0-byte terminator block was found",
-                        )?;
-                        println(env, &self.outStream, &format!("at block number: {index}"))?;
-                        println(
-                            env,
-                            &self.outStream,
-                            "*******************************************************",
-                        )?;
-                        println(env, &self.outStream, "")?;
-                    }
-                    let n = integer(env, blockNumber)?;
-                    let offset = env
-                        .call_static_method(
-                            "java/lang/Long",
-                            "valueOf",
-                            "(J)Ljava/lang/Long;",
-                            &[block.blockOffset.into()],
-                        )?
-                        .l()?;
-                    printf(
-                        env,
-                        &self.outStream,
-                        "Block #%d at file offset %d\n",
-                        &[n, offset],
-                    )?;
-                    let compressed = integer(env, block.compressedSize)?;
-                    printf(
-                        env,
-                        &self.outStream,
-                        "\t- compressed size: %d\n",
-                        &[compressed],
-                    )?;
-                    let uncompressed = integer(env, block.uncompressedSize)?;
-                    printf(
-                        env,
-                        &self.outStream,
-                        "\t- uncompressed size: %d\n",
-                        &[uncompressed],
-                    )?;
-                    println(env, &self.outStream, "")?;
-                    Ok(Some(block))
-                })?;
-            match block {
-                Some(block) => previous = Some(block),
-                None => break,
+        let mut previousWasTerminator = false;
+        let mut nonFinalTerminatorBlockIndices = Vec::new();
+        // PrintStream retains output errors internally. This tool never calls checkError().
+        let name = self
+            .bgzfPath
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
+        let _ = writeln!(self.outStream, "BGZF block information for file: {name}\n");
+        while let Some(info) = self.processNextBlock(&mut stream, &mut buffer)? {
+            if previousWasTerminator {
+                nonFinalTerminatorBlockIndices.push(blockNumber.to_string());
+                let _=writeln!(self.outStream,"*******************************************************\nERROR: Premature BGZF 0-byte terminator block was found\nat block number: {blockNumber}\n*******************************************************\n");
             }
+            blockNumber = blockNumber.wrapping_add(1);
+            let _=writeln!(self.outStream,"Block #{blockNumber} at file offset {}\n\t- compressed size: {}\n\t- uncompressed size: {}\n",info.blockOffset,info.compressedSize,info.uncompressedSize);
+            previousWasTerminator = info.uncompressedSize == 0;
         }
-        Ok((blockNumber, previous))
-    }
-    fn doWork(&mut self, env: &mut JNIEnv) -> HtsResult<()> {
-        let indices = env.new_object("java/util/ArrayList", "()V", &[])?;
-        let options = env.new_object_array(0, "java/nio/file/OpenOption", JObject::null())?;
-        let stream = env
-            .call_static_method(
-                "java/nio/file/Files",
-                "newInputStream",
-                "(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/InputStream;",
-                &[(&self.bgzfPath).into(), (&options).into()],
-            )?
-            .l()?;
-        let result = self.readBlocks(env, &stream, &indices);
-        let primary = if env.exception_check()? {
-            let e = env.exception_occurred()?;
-            env.exception_clear()?;
-            Some(e)
+        if previousWasTerminator {
+            let _=writeln!(self.outStream,"***************************************************************************\nFinal BGZF 0-byte terminator block FOUND as expected at block number {blockNumber}\n***************************************************************************\n");
         } else {
-            None
-        };
-        let closed = close(env, &stream);
-        if let Some(e) = primary {
-            if env.exception_check()? {
-                let suppressed = env.exception_occurred()?;
-                env.exception_clear()?;
-                env.call_method(
-                    &e,
-                    "addSuppressed",
-                    "(Ljava/lang/Throwable;)V",
-                    &[(&suppressed).into()],
-                )?;
-            }
-            env.throw(e)?;
-        } else if result.is_err() && env.exception_check()? {
-            // A Rust parse error remains the primary exception of the try-with-resources block.
-            env.exception_clear()?;
+            let _=writeln!(self.outStream,"******************************************************\nERROR: Final BGZF 0-byte terminator block was MISSING!\n******************************************************\n");
         }
-        let (number, last) = result?;
-        closed?;
-        if last.is_none_or(|b| b.uncompressedSize != 0) {
-            println(
-                env,
-                &self.outStream,
-                "******************************************************",
-            )?;
-            println(
-                env,
-                &self.outStream,
-                "ERROR: Final BGZF 0-byte terminator block was MISSING!",
-            )?;
-            println(
-                env,
-                &self.outStream,
-                "******************************************************",
-            )?;
-        } else {
-            println(
-                env,
-                &self.outStream,
-                "***************************************************************************",
-            )?;
-            println(
-                env,
-                &self.outStream,
-                &format!(
-                    "Final BGZF 0-byte terminator block FOUND as expected at block number {number}"
-                ),
-            )?;
-            println(
-                env,
-                &self.outStream,
-                "***************************************************************************",
-            )?;
-        }
-        println(env, &self.outStream, "")?;
-        if !env.call_method(&indices, "isEmpty", "()Z", &[])?.z()? {
-            println(
-                env,
-                &self.outStream,
-                "***********************************************************",
-            )?;
-            println(
-                env,
-                &self.outStream,
-                "ERROR: Premature BGZF 0-byte terminator block(s) were found",
-            )?;
-            let comma = env.new_string(",")?;
-            let joined = env
-                .call_static_method(
-                    "org/apache/commons/lang3/StringUtils",
-                    "join",
-                    "(Ljava/lang/Iterable;Ljava/lang/String;)Ljava/lang/String;",
-                    &[(&indices).into(), (&comma).into()],
-                )?
-                .l()?;
-            let numbers = text(env, &joined, "toString")?;
-            println(
-                env,
-                &self.outStream,
-                &format!("at block number(s): {numbers}"),
-            )?;
-            println(
-                env,
-                &self.outStream,
-                "***********************************************************",
-            )?;
-            println(env, &self.outStream, "")?;
+        if !nonFinalTerminatorBlockIndices.is_empty() {
+            let _=writeln!(self.outStream,"***********************************************************\nERROR: Premature BGZF 0-byte terminator block(s) were found\nat block number(s): {}\n***********************************************************\n",nonFinalTerminatorBlockIndices.join(","));
         }
         Ok(())
     }
-    fn onShutdown(&mut self, env: &mut JNIEnv) -> HtsResult<()> {
-        if self.ownsOutput {
-            close(env, &self.outStream)?;
-        }
-        Ok(())
+
+    fn onShutdown(&mut self) {
+        let _ = self.outStream.flush();
     }
 }
 
-pub(crate) fn execute(
-    env: &mut JNIEnv,
-    input: Option<&str>,
-    output: Option<&str>,
-) -> HtsResult<()> {
-    let mut tool = None;
-    let result = (|| -> HtsResult<()> {
-        program::toolInfo(env, OWNER, "Initializing engine")?;
-        let active = tool.insert(PrintBGZFBlockInformation::onStartup(env, input, output)?);
-        program::toolInfo(env, OWNER, "Done initializing engine")?;
-        let result = active.doWork(env);
-        if result.is_err() {
-            if let Some(exc) = exception_if(env, "java/io/IOException")? {
-                return Err(malformed(text(env, &exc, "getMessage")?));
+#[cfg(feature = "jvm-free")]
+pub fn run_native_os(args: &[impl AsRef<std::ffi::OsStr>]) -> std::process::ExitCode {
+    use crate::variant_walker::native::{arguments, report};
+    report((|| {
+        let (mut input, mut output) = (None, None);
+        let intervals = arguments(args, |name, value| {
+            let (slot, option) = match name {
+                "bgzf-file" => (&mut input, "bgzf-file"),
+                "O" | "output" => (&mut output, "O/output"),
+                _ => {
+                    let prefix = if name.len() == 1 { "-" } else { "" };
+                    return Err(format!("{prefix}{name} is not a recognized option").into());
+                }
+            };
+            if slot.replace(value).is_some() {
+                return Err(format!("Illegal argument value: Argument '{option}' cannot be specified more than once.").into());
             }
+            Ok(())
+        })?;
+        if !intervals.is_empty() {
+            return Err("-L is not a recognized option".into());
         }
-        result
-    })()
-    .map_err(|error| program::commandLineException(env, error));
-    let shutdown = program::toolInfo(env, OWNER, "Shutting down engine")
-        .and_then(|()| tool.map_or(Ok(()), |mut tool| tool.onShutdown(env)));
-    result.and(shutdown)
+        let input =
+            input.ok_or("Argument bgzf-file was missing: Argument 'bgzf-file' is required")?;
+        let mut tool = PrintBGZFBlockInformation::onStartup(
+            (input != "null").then_some(input),
+            output.filter(|v| *v != "null"),
+        )?;
+        let result = tool.doWork();
+        tool.onShutdown();
+        result?;
+        let _ = writeln!(io::stdout(), "Tool returned:\n0");
+        Ok(())
+    })())
 }
 
-const TOOL: &str = "PrintBGZFBlockInformation";
-const OWNER: &str = "org.broadinstitute.hellbender.tools.PrintBGZFBlockInformation";
-const SUMMARY: &str = "Print information about the compressed blocks in a BGZF format file";
-use crate::command_line_program::{self as program, Argument, Cardinality};
+#[cfg(feature = "htsjdk-jni")]
+pub use launcher::run_os;
+#[cfg(feature = "htsjdk-jni")]
+mod launcher {
+    use super::*;
+    use crate::reference_types::exception_if;
+    use jni::JNIEnv;
 
-const FIELDS: &[Argument] = &[
+    fn execute(env: &mut JNIEnv, input: Option<&str>, output: Option<&str>) -> HtsResult<()> {
+        let mut tool = None;
+        let result = (|| -> HtsResult<()> {
+            program::toolInfo(env, OWNER, "Initializing engine")?;
+            let active = tool.insert(PrintBGZFBlockInformation::onStartup(input, output)?);
+            program::toolInfo(env, OWNER, "Done initializing engine")?;
+            active.doWork()
+        })()
+        .map_err(|error| program::commandLineException(env, error));
+        let shutdown = program::toolInfo(env, OWNER, "Shutting down engine");
+        if let Some(mut it) = tool {
+            it.onShutdown();
+        }
+        result.and(shutdown)
+    }
+    const TOOL: &str = "PrintBGZFBlockInformation";
+    const OWNER: &str = "org.broadinstitute.hellbender.tools.PrintBGZFBlockInformation";
+    const SUMMARY: &str = "Print information about the compressed blocks in a BGZF format file";
+    use crate::command_line_program::{self as program, Argument, Cardinality};
+
+    const FIELDS: &[Argument] = &[
     Argument {
         name: "bgzf-file",
         short: "",
@@ -484,158 +272,166 @@ const FIELDS: &[Argument] = &[
     program::useJdkDeflater,
     program::useJdkInflater,
 ];
-struct Options {
-    input: Option<String>,
-    output: Option<String>,
-    quiet: bool,
-    tmp_dir: Option<String>,
-    retries: i32,
-    payer: Option<String>,
-    verbosity: Option<String>,
-    jdk_deflater: bool,
-    jdk_inflater: bool,
-}
-impl Options {
-    fn parse(
-        env: &mut JNIEnv,
-        config: &crate::gatk_config::GATKConfig,
-        values: Vec<(&Argument, Vec<String>)>,
-    ) -> HtsResult<Self> {
-        let mut options = Self {
-            input: None,
-            output: None,
-            quiet: false,
-            tmp_dir: None,
-            retries: config.gcsMaxRetries(),
-            payer: Some(config.gcsProjectForRequesterPays().to_owned()),
-            verbosity: Some("INFO".into()),
-            jdk_deflater: false,
-            jdk_inflater: false,
-        };
-        let mut input = None;
-        for (field, values) in values {
-            program::validateGATKPaths(env, field, &values)?;
-            let val = values.into_iter().next();
-            let flag = val.as_ref().is_some_and(|v| v.eq_ignore_ascii_case("true"));
-            match field.name {
-                "bgzf-file" => input = Some(val),
-                "output" => options.output = val,
-                "QUIET" => options.quiet = flag,
-                "tmp-dir" => options.tmp_dir = val,
-                "use-jdk-inflater" => options.jdk_inflater = flag,
-                "use-jdk-deflater" => options.jdk_deflater = flag,
-                "verbosity" => {
-                    options.verbosity = program::verbosityValue(env, field, val.as_deref())?
+    struct Options {
+        input: Option<String>,
+        output: Option<String>,
+        quiet: bool,
+        tmp_dir: Option<String>,
+        retries: i32,
+        payer: Option<String>,
+        verbosity: Option<String>,
+        jdk_deflater: bool,
+        jdk_inflater: bool,
+    }
+    impl Options {
+        fn parse(
+            env: &mut JNIEnv,
+            config: &crate::gatk_config::GATKConfig,
+            values: Vec<(&Argument, Vec<String>)>,
+        ) -> HtsResult<Self> {
+            let mut options = Self {
+                input: None,
+                output: None,
+                quiet: false,
+                tmp_dir: None,
+                retries: config.gcsMaxRetries(),
+                payer: Some(config.gcsProjectForRequesterPays().to_owned()),
+                verbosity: Some("INFO".into()),
+                jdk_deflater: false,
+                jdk_inflater: false,
+            };
+            let mut input = None;
+            for (field, values) in values {
+                program::validateGATKPaths(env, field, &values)?;
+                let val = values.into_iter().next();
+                let flag = val.as_ref().is_some_and(|v| v.eq_ignore_ascii_case("true"));
+                match field.name {
+                    "bgzf-file" => input = Some(val),
+                    "output" => options.output = val,
+                    "QUIET" => options.quiet = flag,
+                    "tmp-dir" => options.tmp_dir = val,
+                    "use-jdk-inflater" => options.jdk_inflater = flag,
+                    "use-jdk-deflater" => options.jdk_deflater = flag,
+                    "verbosity" => {
+                        options.verbosity = program::verbosityValue(env, field, val.as_deref())?
+                    }
+                    "gcs-max-retries" => {
+                        options.retries = program::integerValue(env, field, val.as_deref())?
+                    }
+                    "gcs-project-for-requester-pays" => options.payer = val,
+                    _ => {}
                 }
-                "gcs-max-retries" => {
-                    options.retries = program::integerValue(env, field, val.as_deref())?
-                }
-                "gcs-project-for-requester-pays" => options.payer = val,
-                _ => {}
             }
+            options.input = input.ok_or_else(|| {
+                Failure(
+                    1,
+                    "Argument bgzf-file was missing: Argument 'bgzf-file' is required".into(),
+                )
+            })?;
+            Ok(options)
         }
-        options.input = input.ok_or_else(|| {
-            Failure(
-                1,
-                "Argument bgzf-file was missing: Argument 'bgzf-file' is required".into(),
-            )
-        })?;
-        Ok(options)
     }
-}
 
-fn system_line(env: &mut JNIEnv, field: &str, msg: &str) -> HtsResult<()> {
-    let stream = env
-        .get_static_field("java/lang/System", field, "Ljava/io/PrintStream;")?
-        .l()?;
-    println(env, &stream, msg)
-}
-fn usage(env: &mut JNIEnv, config: &crate::gatk_config::GATKConfig) -> HtsResult<String> {
-    let text = program::getUsage(env, TOOL, SUMMARY, config, FIELDS, None)?;
-    Ok(format!(
-        "\n\n**EXPERIMENTAL FEATURE - USE AT YOUR OWN RISK**\n\n{text}"
-    ))
-}
-fn instanceMain(env: &mut JNIEnv, raw: Vec<String>, embedded: bool) -> HtsResult<()> {
-    let config = crate::config_factory::initializeConfigurationsFromCommandLineArgs(env, &raw)?;
-    let visible = !embedded || crate::main_program::discoverProgramPackage(env)?;
-    if raw
-        .iter()
-        .any(|v| matches!(v.as_str(), "-version" | "--version"))
-    {
-        return crate::main_program::print_version_to_system_out(env);
+    fn system_line(env: &mut JNIEnv, field: &str, msg: &str) -> HtsResult<()> {
+        let stream = env
+            .get_static_field("java/lang/System", field, "Ljava/io/PrintStream;")?
+            .l()?;
+        let text = env.new_string(msg)?;
+        env.call_method(
+            &stream,
+            "println",
+            "(Ljava/lang/String;)V",
+            &[(&text).into()],
+        )?;
+        Ok(())
     }
-    if !visible {
-        return crate::main_program::unknownCommandInEmptyPackage(env, TOOL);
+    fn usage(env: &mut JNIEnv, config: &crate::gatk_config::GATKConfig) -> HtsResult<String> {
+        let text = program::getUsage(env, TOOL, SUMMARY, config, FIELDS, None)?;
+        Ok(format!(
+            "\n\n**EXPERIMENTAL FEATURE - USE AT YOUR OWN RISK**\n\n{text}"
+        ))
     }
-    crate::logging_utils::initialize(env)?;
-    let options = match program::parseDecodedArgs(env, FIELDS, raw) {
-        Ok(program::ParsedArguments::Help) => {
-            let help = usage(env, &config)?;
-            let err = env
-                .get_static_field("java/lang/System", "err", "Ljava/io/PrintStream;")?
-                .l()?;
-            let text = env.new_string(help)?;
-            env.call_method(err, "print", "(Ljava/lang/String;)V", &[(&text).into()])?;
-            return system_line(env, "out", "Tool returned:\n0");
+    fn instanceMain(env: &mut JNIEnv, raw: Vec<String>, embedded: bool) -> HtsResult<()> {
+        let config = crate::config_factory::initializeConfigurationsFromCommandLineArgs(env, &raw)?;
+        let visible = !embedded || crate::main_program::discoverProgramPackage(env)?;
+        if raw
+            .iter()
+            .any(|v| matches!(v.as_str(), "-version" | "--version"))
+        {
+            return crate::main_program::print_version_to_system_out(env);
         }
-        Ok(program::ParsedArguments::Version) => {
-            let version = crate::runtime_utils::getVersion(env)?;
-            system_line(env, "err", &format!("Version:{version}"))?;
-            return system_line(env, "out", "Tool returned:\n0");
+        if !visible {
+            return crate::main_program::unknownCommandInEmptyPackage(env, TOOL);
         }
-        Ok(program::ParsedArguments::Values(values, _)) => Options::parse(env, &config, values),
-        Err(e) => Err(e),
-    };
-    let options = match options {
-        Err(e @ crate::reference_types::DetailedFailure(1, _, _)) => {
-            let help = usage(env, &config)?;
-            system_line(env, "err", &help)?;
-            return Err(e);
-        }
-        other => other?,
-    };
-    let start = program::now(env)?;
-    let level = options.verbosity.as_deref().unwrap_or("");
-    crate::logging_utils::setLoggingLevel(env, level)?;
-    program::instanceMainPostParseArgs(
-        env,
-        OWNER,
-        options.tmp_dir.as_deref(),
-        options.jdk_deflater,
-        options.jdk_inflater,
-    )?;
-    crate::bucket_utils::setGlobalNIODefaultOptions(
-        env,
-        options.retries,
-        options.payer.as_deref(),
-    )?;
-    if !options.quiet {
-        if let Err(e) = program::printStartupMessage(
-            env,
-            OWNER,
-            &start,
-            options.retries,
-            options.payer.as_deref(),
-            level,
-            &config,
-        ) {
-            if exception_if(env, "java/lang/Exception")?.is_none() {
+        crate::logging_utils::initialize(env)?;
+        let options = match program::parseDecodedArgs(env, FIELDS, raw) {
+            Ok(program::ParsedArguments::Help) => {
+                let help = usage(env, &config)?;
+                let err = env
+                    .get_static_field("java/lang/System", "err", "Ljava/io/PrintStream;")?
+                    .l()?;
+                let text = env.new_string(help)?;
+                env.call_method(err, "print", "(Ljava/lang/String;)V", &[(&text).into()])?;
+                return system_line(env, "out", "Tool returned:\n0");
+            }
+            Ok(program::ParsedArguments::Version) => {
+                let version = crate::runtime_utils::getVersion(env)?;
+                system_line(env, "err", &format!("Version:{version}"))?;
+                return system_line(env, "out", "Tool returned:\n0");
+            }
+            Ok(program::ParsedArguments::Values(values, _)) => Options::parse(env, &config, values),
+            Err(e) => Err(e),
+        };
+        let options = match options {
+            Err(e @ crate::reference_types::DetailedFailure(1, _, _)) => {
+                let help = usage(env, &config)?;
+                system_line(env, "err", &help)?;
                 return Err(e);
             }
+            other => other?,
+        };
+        let start = program::now(env)?;
+        let level = options.verbosity.as_deref().unwrap_or("");
+        crate::logging_utils::setLoggingLevel(env, level)?;
+        program::instanceMainPostParseArgs(
+            env,
+            OWNER,
+            options.tmp_dir.as_deref(),
+            options.jdk_deflater,
+            options.jdk_inflater,
+        )?;
+        crate::bucket_utils::setGlobalNIODefaultOptions(
+            env,
+            options.retries,
+            options.payer.as_deref(),
+        )?;
+        if !options.quiet {
+            if let Err(e) = program::printStartupMessage(
+                env,
+                OWNER,
+                &start,
+                options.retries,
+                options.payer.as_deref(),
+                level,
+                &config,
+            ) {
+                if exception_if(env, "java/lang/Exception")?.is_none() {
+                    return Err(e);
+                }
+            }
         }
+        program::warnOnToolStatus(env, OWNER, TOOL, program::ToolStatus::Experimental)?;
+        let result = execute(env, options.input.as_deref(), options.output.as_deref())
+            .map_err(|error| program::commandLineException(env, error));
+        let done = if options.quiet {
+            Ok(())
+        } else {
+            program::printCompletion(env, OWNER, &start)
+        };
+        result.and(done)?;
+        system_line(env, "out", "Tool returned:\n0")
     }
-    program::warnOnToolStatus(env, OWNER, TOOL, program::ToolStatus::Experimental)?;
-    let result = execute(env, options.input.as_deref(), options.output.as_deref())
-        .map_err(|error| program::commandLineException(env, error));
-    let done = if options.quiet {
-        Ok(())
-    } else {
-        program::printCompletion(env, OWNER, &start)
-    };
-    result.and(done)?;
-    system_line(env, "out", "Tool returned:\n0")
-}
-pub fn run_os(args: &[std::ffi::OsString]) -> std::process::ExitCode {
-    program::run_native_command(args, instanceMain)
+    pub fn run_os(args: &[std::ffi::OsString]) -> std::process::ExitCode {
+        program::run_native_command(args, instanceMain)
+    }
 }

@@ -1,8 +1,10 @@
 //! ENSEMBL header parsing, codec selection and feature validation from GATK 4.7.0.0.
 #![allow(non_snake_case)]
-use super::{feature::GencodeGtfFeature, gencode};
-use crate::index_lines::Lines;
-use crate::reference_types::{text, HtsResult};
+use super::{feature::GencodeGtfFeature, GtfSource};
+use crate::failure::HtsResult;
+#[cfg(feature = "htsjdk-jni")]
+use {super::gencode,crate::reference_types::text};
+#[cfg(feature = "htsjdk-jni")]
 use jni::{objects::JObject, JNIEnv};
 
 pub static GTF_FILE_TYPE_STRING: std::sync::LazyLock<std::sync::RwLock<String>> =
@@ -92,11 +94,10 @@ impl EnsemblGtfCodec {
 
     pub(super) fn readActualHeader(
         &mut self,
-        env: &mut JNIEnv,
-        reader: &mut Lines,
+        reader: &mut impl GtfSource,
     ) -> HtsResult<()> {
-        while reader.peek().is_some_and(|line| self.isLineCommented(line)) {
-            self.header.push(reader.take(env)?.unwrap());
+        while reader.peek()?.is_some_and(|line| self.isLineCommented(line)) {
+            self.header.push(reader.takeLine()?);
         }
         self.validateHeader(&self.header, true)?;
         self.currentLineNum = (self.header.len() as i32).wrapping_add(1);
@@ -115,6 +116,7 @@ impl EnsemblGtfCodec {
     }
 }
 
+#[cfg(feature = "htsjdk-jni")]
 fn passesFileNameCheck(env: &mut JNIEnv, path: &JObject) -> HtsResult<bool> {
     let name = env
         .call_method(path, "getFileName", "()Ljava/nio/file/Path;", &[])?
@@ -125,6 +127,7 @@ fn passesFileNameCheck(env: &mut JNIEnv, path: &JObject) -> HtsResult<bool> {
     Ok(text(env, &name, "toLowerCase")?.ends_with(".gtf"))
 }
 
+#[cfg(feature = "htsjdk-jni")]
 pub(crate) fn canDecode(env: &mut JNIEnv, path: &JObject) -> HtsResult<bool> {
     if gencode::canDecode(env, path)? || !passesFileNameCheck(env, path)? {
         return Ok(false);

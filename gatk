@@ -354,6 +354,17 @@ def cacheJarOnGCS(jar, dryRun):
 
 
 def runGATK(sparkRunner, suppliedSparkSubmitCommand, dryrun, gatkArgs, sparkArgs, javaOptions, debugPort, debugSuspend, native=None):
+    if os.environ.get("RUGATK_BACKEND") == "jvm-free":
+        if sparkRunner not in (None, "LOCAL") or suppliedSparkSubmitCommand or sparkArgs:
+            raise GATKLaunchException("Spark is unavailable with the jvm-free backend")
+        if javaOptions is not None or debugPort is not None or debugSuspend:
+            raise GATKLaunchException("JVM options are unavailable with the jvm-free backend")
+        executable = os.environ.get("RUGATK_BIN", os.path.join(script, "target", "jvm-free", "release", "gatk-rs"))
+        try:
+            runCommand([executable] + gatkArgs, dryrun)
+        except OSError as error:
+            raise GATKLaunchException("Could not start the JVM-free RuGATK executable: " + str(error))
+        return
     if os.environ.get("RUGATK_BACKEND") == "bqsr":
         if sparkRunner not in (None, "LOCAL"):
             raise GATKLaunchException("The bqsr backend requires the local GATK runtime")
@@ -624,8 +635,8 @@ def convertSparkSubmitToDataprocArgs(sparkConfArgs, sparkArgs):
 if __name__ == "__main__":
     # An explicit upstream backend always selects the original command.
     backend = os.environ.get("RUGATK_BACKEND", "upstream")
-    if backend not in ("rust", "stock", "upstream", "annotations", "bqsr"):
-        sys.exit("RUGATK_BACKEND must be rust, stock, upstream, annotations, or bqsr")
+    if backend not in ("rust", "jvm-free", "stock", "upstream", "annotations", "bqsr"):
+        sys.exit("RUGATK_BACKEND must be rust, jvm-free, stock, upstream, annotations, or bqsr")
     native = None
     if backend == "rust":
         native = os.environ.get("RUGATK_BIN", os.path.join(script, "target", "release", "gatk-rs"))

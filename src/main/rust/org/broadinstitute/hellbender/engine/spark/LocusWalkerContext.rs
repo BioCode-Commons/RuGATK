@@ -13,6 +13,11 @@ use crate::{
 use ruhtsjdk::htsjdk::samtools::{util::IOUtil, CigarOperator as Op, SAMFileHeader, SAMRecord};
 use ruhtsjdk::htsjdk::{
     io::{HtsPath, IOPath},
+    samtools::util::Locatable,
+    tribble::{
+        bed::{BEDCodec, FullBEDFeature},
+        AbstractFeatureReader, FeatureReader,
+    },
     variant::{
         variantcontext::VariantContext,
         vcf::{VCFFileReader, VCFReader},
@@ -85,6 +90,11 @@ impl LocusWalkerContext<'_> {
     }
 }
 
+enum Reader {
+    Variants(VCFFileReader),
+    Bed(Box<dyn FeatureReader<Record = FullBEDFeature, Header = ()>>),
+}
+
 enum Feature {
     Variant(VariantContext),
     Text(String),
@@ -107,26 +117,45 @@ impl Record {
             _ => unreachable!(),
         }
     }
+
+    fn bed(feature: FullBEDFeature) -> Self {
+        // FullBEDFeature inherits Object.toString. The identity belongs to
+        // the decoded object, not the genomic coordinates. Reuse its label
+        // throughout one query cache and never expose memory addresses.
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed) & 0x7fff_ffff;
+        Self {
+            start: feature.getStart(),
+            end: feature.getEnd(),
+            value: Feature::Text(format!("htsjdk.tribble.bed.FullBEDFeature@{id:x}")),
+        }
+    }
 }
 
 // FeatureDataSource queries 1,000 additional bases per cache miss.
 pub(crate) struct FeatureInput {
     path: String,
-    reader: Option<VCFFileReader>,
+    reader: Option<Reader>,
     contig: String,
     end: i32,
     records: std::collections::VecDeque<Record>,
 }
 
 impl FeatureInput {
+    pub(crate) fn new(raw: &str) -> HtsResult<Self> {
+        Self::open(raw, true)
+    }
+
     pub(crate) fn local(raw: &str) -> HtsResult<Self> {
+        Self::open(raw, false)
+    }
+
+    fn open(raw: &str, broadcast: bool) -> HtsResult<Self> {
         let spec = HtsPath::new(raw).map_err(user)?;
         let path = spec.toPath().map_err(user)?;
-        if !path.exists() {
-            return Err(user(format!(
-                "Couldn't read file {}. Error was: It doesn't exist.",
-                spec.getURI()
-            )));
+        if !broadcast && !path.exists() {
+            return Err(user(format!("Couldn't read file {}. Error was: It doesn't exist.", spec.getURI())));
         }
         let compressed = IOUtil::hasBlockCompressedExtensionPath(path);
         let reader = if raw.ends_with(".vcf")
@@ -138,12 +167,31 @@ impl FeatureInput {
                 }) {
             let mut input = VCFFileReader::withRequirement(path, false).map_err(user)?;
             let hasIndex = input.isQueryable().map_err(user)?;
-            if compressed && !hasIndex {
+            if compressed && (!hasIndex || broadcast) {
                 input.close().map_err(user)?;
-                return Err(user(format!("An index is required but was not found for file {raw}. Support for unindexed block-compressed files has been temporarily disabled. Try running IndexFeatureFile on the input.")));
+                if !hasIndex {
+                    return Err(user(format!("An index is required but was not found for file {raw}. Support for unindexed block-compressed files has been temporarily disabled. Try running IndexFeatureFile on the input.")));
+                }
+                // The upstream Tabix reader is serialized with a live
+                // inflater. Do not report success where the original
+                // local Spark job fails during feature broadcast.
+                return Err(Failure(
+                    3,
+                    "com.esotericsoftware.kryo.KryoException: Unable to serialize the Tabix reader during feature broadcast".into(),
+                ));
             }
             if hasIndex {
-                Some(input)
+                Some(Reader::Variants(input))
+            } else {
+                input.close().map_err(user)?;
+                None
+            }
+        } else if broadcast && raw.ends_with(".bed") && path.is_file() {
+            let mut input =
+                AbstractFeatureReader::getFeatureReaderWithRequirement(raw, BEDCodec::new(), false)
+                    .map_err(user)?;
+            if input.hasIndex().map_err(user)? {
+                Some(Reader::Bed(input))
             } else {
                 input.close().map_err(user)?;
                 None
@@ -151,7 +199,11 @@ impl FeatureInput {
         } else {
             return Err(Failure(
                 69,
-                "Pileup metadata requires a local indexed VCF.".into(),
+                if broadcast {
+                    "PileupSpark metadata requires a local BED or VCF input."
+                } else {
+                    "Pileup metadata requires a local indexed VCF."
+                }.into(),
             ));
         };
         Ok(Self {
@@ -171,16 +223,28 @@ impl FeatureInput {
             self.contig = locus.contig.to_owned();
             self.end = locus.start.saturating_add(1000);
             self.records.clear();
-            for row in reader
-                .query(locus.contig, locus.start, self.end)
-                .map_err(user)?
-            {
-                let row = row.map_err(user)?;
-                self.records.push_back(Record {
-                    start: row.getStart(),
-                    end: row.getEnd(),
-                    value: Feature::Variant(row),
-                });
+            match reader {
+                Reader::Variants(reader) => {
+                    for row in reader
+                        .query(locus.contig, locus.start, self.end)
+                        .map_err(user)?
+                    {
+                        let row = row.map_err(user)?;
+                        self.records.push_back(Record {
+                            start: row.getStart(),
+                            end: row.getEnd(),
+                            value: Feature::Variant(row),
+                        });
+                    }
+                }
+                Reader::Bed(reader) => {
+                    for row in reader
+                        .query(locus.contig, locus.start, self.end)
+                        .map_err(user)?
+                    {
+                        self.records.push_back(Record::bed(row.map_err(user)?));
+                    }
+                }
             }
         }
         while self
@@ -208,7 +272,8 @@ impl FeatureInput {
 
     pub(crate) fn close(mut self) -> HtsResult<()> {
         match &mut self.reader {
-            Some(reader) => reader.close().map_err(user),
+            Some(Reader::Variants(reader)) => reader.close().map_err(user),
+            Some(Reader::Bed(reader)) => reader.close().map_err(user),
             None => Ok(()),
         }
     }

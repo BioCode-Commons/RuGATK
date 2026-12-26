@@ -4,6 +4,7 @@ use crate::{
     allelic_count_collection::AllelicCountCollection,
     copy_number_argument_validation_utils::illegalArgument,
     copy_ratio_collection::CopyRatioCollection, failure::HtsResult, kernel_segmenter,
+    param_utils,
     simple_interval::SimpleInterval, simple_interval_collection::SimpleIntervalCollection,
     simple_locatable_metadata::SimpleLocatableMetadata,
 };
@@ -166,27 +167,20 @@ impl MultisampleMultidimensionalKernelSegmenter {
         numChangepointsPenaltyLinearFactor: f64,
         numChangepointsPenaltyLogLinearFactor: f64,
     ) -> HtsResult<SimpleIntervalCollection> {
-        if maxNumSegmentsPerChromosome <= 0 {
-            return Err(illegalArgument(
-                "Maximum number of segments must be positive.",
-            ));
-        }
-        if !(kernelVarianceCopyRatio >= 0.) {
-            return Err(illegalArgument("Variance of copy-ratio Gaussian kernel must be non-negative (if zero, a linear kernel will be used)."));
-        }
-        if !(kernelVarianceAlleleFraction >= 0.) {
-            return Err(illegalArgument("Variance of allele-fraction Gaussian kernel must be non-negative (if zero, a linear kernel will be used)."));
-        }
-        if !(kernelScalingAlleleFraction >= 0.) {
-            return Err(illegalArgument(
-                "Scaling of allele-fraction Gaussian kernel must be non-negative.",
-            ));
-        }
-        if kernelApproximationDimension <= 0 {
-            return Err(illegalArgument(
-                "Dimension of kernel approximation must be positive.",
-            ));
-        }
+        param_utils::isPositive(maxNumSegmentsPerChromosome, "Maximum number of segments must be positive.")?;
+        param_utils::isPositiveOrZero(
+            kernelVarianceCopyRatio,
+            "Variance of copy-ratio Gaussian kernel must be non-negative (if zero, a linear kernel will be used).",
+        )?;
+        param_utils::isPositiveOrZero(
+            kernelVarianceAlleleFraction,
+            "Variance of allele-fraction Gaussian kernel must be non-negative (if zero, a linear kernel will be used).",
+        )?;
+        param_utils::isPositiveOrZero(
+            kernelScalingAlleleFraction,
+            "Scaling of allele-fraction Gaussian kernel must be non-negative.",
+        )?;
+        param_utils::isPositive(kernelApproximationDimension, "Dimension of kernel approximation must be positive.")?;
         if windowSizes.iter().any(|&v| v <= 0) {
             return Err(illegalArgument("Window sizes must all be positive."));
         }
@@ -197,12 +191,14 @@ impl MultisampleMultidimensionalKernelSegmenter {
         {
             return Err(illegalArgument("Window sizes must all be unique."));
         }
-        if !(numChangepointsPenaltyLinearFactor >= 0.) {
-            return Err(illegalArgument("Linear factor for the penalty on the number of changepoints per chromosome must be non-negative."));
-        }
-        if !(numChangepointsPenaltyLogLinearFactor >= 0.) {
-            return Err(illegalArgument("Log-linear factor for the penalty on the number of changepoints per chromosome must be non-negative."));
-        }
+        param_utils::isPositiveOrZero(
+            numChangepointsPenaltyLinearFactor,
+            "Linear factor for the penalty on the number of changepoints per chromosome must be non-negative.",
+        )?;
+        param_utils::isPositiveOrZero(
+            numChangepointsPenaltyLogLinearFactor,
+            "Log-linear factor for the penalty on the number of changepoints per chromosome must be non-negative.",
+        )?;
 
         let kernel = self.constructKernel(
             kernelVarianceCopyRatio,

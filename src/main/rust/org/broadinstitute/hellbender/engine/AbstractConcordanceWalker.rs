@@ -84,6 +84,22 @@ pub(crate) trait AbstractConcordanceWalker {
     ) -> HtsResult<bool>;
     fn apply(&mut self, event: TruthVersusEval<'_>) -> HtsResult<()>;
 
+    /// The merge discards this evaluation record once the event is consumed.
+    /// Walkers that queue calls may take it directly. All other walkers keep
+    /// the same borrowed interface, including the dual-record filter cases.
+    fn applyWithOwnedEval(
+        &mut self,
+        truth: Option<&VCFStreamRecord>,
+        eval: VCFStreamRecord,
+        state: ConcordanceState,
+    ) -> HtsResult<()> {
+        self.apply(TruthVersusEval {
+            truth,
+            eval: Some(&eval),
+            state,
+        })
+    }
+
     fn traverse(&mut self, truth: &str, eval: &str, specs: &[&str]) -> HtsResult<()> {
         if !Path::new(truth).exists() {
             return Err(Failure(3, format!(
@@ -143,11 +159,17 @@ pub(crate) trait AbstractConcordanceWalker {
             };
             let take_truth = !matches!(state, FALSE_POSITIVE | FILTERED_TRUE_NEGATIVE);
             let take_eval = state != FALSE_NEGATIVE;
-            self.apply(TruthVersusEval {
-                truth: t.as_ref().filter(|_| take_truth),
-                eval: e.as_ref().filter(|_| take_eval),
-                state,
-            })?;
+            let selected = t.as_ref().filter(|_| take_truth);
+            if take_eval {
+                self.applyWithOwnedEval(selected, e.take().expect("evaluation event"), state)?;
+            } else {
+                // A same-locus mismatch must leave e untouched.
+                self.apply(TruthVersusEval {
+                    truth: selected,
+                    eval: None,
+                    state,
+                })?;
+            }
             if take_truth {
                 t = advance(&mut truth, previous, |vc| self.prepareVariant(vc, true))?;
             }

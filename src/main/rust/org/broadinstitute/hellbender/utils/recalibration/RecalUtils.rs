@@ -126,14 +126,19 @@ pub(crate) fn generateReportTables(
 ) -> [crate::gatk_report_table::GATKReportTable; 3] {
     use crate::{
         annotation_utils_native::{formatFourDecimals, formatTwoDecimals},
+        covariate::Covariate,
         gatk_report_table::GATKReportTable,
+        quality_score_covariate::QualityScoreCovariate,
+        read_group_covariate::ReadGroupCovariate,
     };
+    let groupName = <ReadGroupCovariate<String> as Covariate>::parseNameForReport();
+    let qualityName = <QualityScoreCovariate as Covariate>::parseNameForReport();
     let mut output = [
         GATKReportTable::new(
             "RecalTable0",
             "",
             &[
-                ("ReadGroup", "%s"),
+                (groupName, "%s"),
                 ("EventType", "%s"),
                 ("EmpiricalQuality", "%.4f"),
                 ("EstimatedQReported", "%.4f"),
@@ -145,8 +150,8 @@ pub(crate) fn generateReportTables(
             "RecalTable1",
             "",
             &[
-                ("ReadGroup", "%s"),
-                ("QualityScore", "%d"),
+                (groupName, "%s"),
+                (qualityName, "%d"),
                 ("EventType", "%s"),
                 ("EmpiricalQuality", "%.4f"),
                 ("Observations", "%d"),
@@ -157,8 +162,8 @@ pub(crate) fn generateReportTables(
             "RecalTable2",
             "",
             &[
-                ("ReadGroup", "%s"),
-                ("QualityScore", "%d"),
+                (groupName, "%s"),
+                (qualityName, "%d"),
                 ("CovariateValue", "%s"),
                 ("CovariateName", "%s"),
                 ("EventType", "%s"),
@@ -173,7 +178,7 @@ pub(crate) fn generateReportTables(
             let mut row = Vec::with_capacity(if index == 2 { 8 } else { 6 });
             row.push(String::from_utf16_lossy(&key.readGroup));
             if index != 0 {
-                row.push(key.quality.to_string());
+                row.push(Covariate::<String>::formatKey(&QualityScoreCovariate, key.quality.into()));
             }
             if index == 2 {
                 row.extend([key.covariateValue, key.covariateName]);

@@ -157,7 +157,18 @@ impl<'a> IntervalArgumentCollection<'a> {
                     }
                     Ok(())
                 };
-                if let Some(rows) = self.expandedFiles.get(arg) {
+                // Some variant walkers supply interval strings directly.
+                // Keep each file together for -isr, padding and exclusion.
+                let rows = self.expandedFiles.get(arg);
+                #[cfg(feature = "jvm-free")]
+                let expanded = if rows.is_none() {
+                    crate::required_interval_argument_collection::expandFile(arg, dictionary)?
+                } else {
+                    None
+                };
+                #[cfg(feature = "jvm-free")]
+                let rows = rows.or(expanded.as_ref());
+                if let Some(rows) = rows {
                     for spec in rows {
                         add(spec)?;
                     }

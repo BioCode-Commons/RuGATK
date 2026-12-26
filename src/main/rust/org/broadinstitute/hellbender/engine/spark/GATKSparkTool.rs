@@ -215,15 +215,18 @@ fn instanceMain(tool: &str, argv: &[impl AsRef<OsStr>]) -> HtsResult<()> {
     let yieldMetrics = tool == "CollectQualityYieldMetricsSpark";
     let insertMetrics = tool == "CollectInsertSizeMetricsSpark";
     let multiple = tool == "CollectMultipleMetricsSpark";
+    let pileup = tool == "PileupSpark";
+    let compare = tool == "CompareDuplicatesSpark";
     let revert = tool == "RevertSamSpark";
     let mark = tool == "MarkDuplicatesSpark";
     let extract = tool == "ExtractOriginalAlignmentRecordsByNameSpark";
+    let metadata = tool == "CalcMetadataSpark";
     let svEvidence = tool == "ExtractSVEvidenceSpark";
     let bqsr = tool == "ApplyBQSRSpark";
     let pipeline = tool == "BQSRPipelineSpark";
     let recalibrate = pipeline || tool == "BaseRecalibratorSpark";
     let writesReads =
-        pipeline || bqsr || extract || mark || revert || matches!(tool, "PrintReadsSpark" | "SortSamSpark");
+        pipeline || bqsr || extract || mark || compare || revert || matches!(tool, "PrintReadsSpark" | "SortSamSpark");
     let chartMetrics = matches!(
         tool,
         "MeanQualityByCycleSpark"
@@ -251,12 +254,22 @@ fn instanceMain(tool: &str, argv: &[impl AsRef<OsStr>]) -> HtsResult<()> {
     if multiple {
         specs.extend(crate::collect_multiple_metrics_spark::ARGUMENTS);
     }
+    if metadata {
+        specs.push(Spec::new("write-as-binary", "", true, false));
+        specs.extend(crate::reads_spark_sink::ARGUMENTS);
+    }
     if svEvidence {
         specs.extend(crate::structural_variation_discovery_arguments::ARGUMENTS);
         specs.extend(crate::reads_spark_sink::ARGUMENTS);
     }
     if writesReads {
         specs.extend(crate::reads_spark_sink::ARGUMENTS);
+    }
+    if pileup {
+        specs.extend(crate::pileup_spark::ARGUMENTS);
+    }
+    if compare {
+        specs.extend(crate::compare_duplicates_spark::ARGUMENTS);
     }
     if revert {
         specs.extend(crate::revert_sam_spark::ARGUMENTS);
@@ -293,7 +306,7 @@ fn instanceMain(tool: &str, argv: &[impl AsRef<OsStr>]) -> HtsResult<()> {
         if recalibrate && spec.name == "reference" {
             spec.required = true;
         }
-        if (svEvidence || printVariants || writesReads && !revert || recalibrate)
+        if (svEvidence || metadata || pileup || printVariants || writesReads && !revert && !compare || recalibrate)
             && spec.name == "output"
         {
             spec.required = true;
@@ -355,6 +368,11 @@ fn instanceMain(tool: &str, argv: &[impl AsRef<OsStr>]) -> HtsResult<()> {
     if printVariants {
         return crate::variant_walker_spark::runPipeline(&args);
     }
+    if metadata {
+        crate::reads_spark_sink::validateArguments(&args)?;
+        let ctx = GATKSparkTool::initializeInputs(&args, &["WellformedReadFilter"])?;
+        return crate::calc_metadata_spark::runTool(ctx, &args);
+    }
     if svEvidence {
         crate::reads_spark_sink::validateArguments(&args)?;
         let params = crate::structural_variation_discovery_arguments::FindBreakpointEvidenceSparkArgumentCollection::new(&args)?;
@@ -382,6 +400,13 @@ fn instanceMain(tool: &str, argv: &[impl AsRef<OsStr>]) -> HtsResult<()> {
                 crate::mark_duplicates_spark::getDefaultReadFilters(),
             )?;
             return crate::mark_duplicates_spark::runTool(ctx, &args, settings, options);
+        }
+        if compare {
+            let ctx = GATKSparkTool::initializeInputs(
+                &args,
+                crate::compare_duplicates_spark::getDefaultReadFilters(),
+            )?;
+            return crate::compare_duplicates_spark::runTool(ctx, &args, settings);
         }
         if revert {
             crate::revert_sam_spark::customCommandLineValidation(&args)?;
@@ -419,6 +444,7 @@ fn instanceMain(tool: &str, argv: &[impl AsRef<OsStr>]) -> HtsResult<()> {
         ));
     }
     let defaults = match tool {
+        "PileupSpark" => crate::pileup_spark::getDefaultReadFilters(),
         _ if chartMetrics => &["AllowAllReadsReadFilter"],
         "CollectQualityYieldMetricsSpark" => {
             crate::collect_quality_yield_metrics_spark::getDefaultReadFilters()
@@ -429,6 +455,7 @@ fn instanceMain(tool: &str, argv: &[impl AsRef<OsStr>]) -> HtsResult<()> {
     };
     let ctx = GATKSparkTool::initializeInputs(&args, defaults)?;
     let result = match tool {
+        "PileupSpark" => return crate::pileup_spark::processAlignments(ctx, &args),
         "QualityScoreDistributionSpark" => {
             return crate::quality_score_distribution_spark::runTool(ctx, &args)
         }

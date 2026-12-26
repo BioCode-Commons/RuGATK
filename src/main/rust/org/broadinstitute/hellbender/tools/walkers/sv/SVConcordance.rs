@@ -4,6 +4,7 @@
 use crate::{
     abstract_concordance_walker::{AbstractConcordanceWalker, TruthVersusEval},
     apply_bqsr_unique_arguments::integer,
+    concordance_state::ConcordanceState,
     failure::HtsResult,
     gatk_tool_native::sequences,
     multi_variant_walker_native::featureReaderError,
@@ -28,20 +29,20 @@ use ruhtsjdk::htsjdk::{
     samtools::{util::SortingCollection, SAMSequenceDictionary as Dict},
     variant::{
         variantcontext::{
-            writer::VariantContextWriter, Genotype, GenotypeBuilder, VariantContext as VC,
-            VariantContextBuilder as Builder, VariantContextComparator,
+            writer::VariantContextWriter, Genotype, GenotypeBuilder, GenotypesContext,
+            VariantContext as VC, VariantContextBuilder as Builder, VariantContextComparator,
         },
         vcf::{
-            VCFFormatHeaderLine, VCFHeader, VCFHeaderLineCount as Count, VCFHeaderLineType as Type,
-            VCFInfoHeaderLine, VCFRecordCodec, VCFStandardHeaderLines, VCFStreamReader,
-            VCFStreamRecord,
+            VCFFileReader, VCFFormatHeaderLine, VCFHeader, VCFHeaderLineCount as Count,
+            VCFHeaderLineType as Type, VCFInfoHeaderLine, VCFRecordCodec, VCFStandardHeaderLines,
+            VCFStreamReader, VCFStreamRecord,
         },
     },
 };
 use rupicard_barclay::argparser::command_line_argument_parser::{
     ArgumentSpec as Spec, ParsedArguments,
 };
-use std::{collections::HashSet, ffi::OsStr, path::Path, process::ExitCode};
+use std::{borrow::Cow, collections::HashSet, ffi::OsStr, path::Path, process::ExitCode};
 
 const RECORDS: &str = "max-records-in-ram";
 const CLUSTER: &str = "clustering-config";
@@ -191,13 +192,26 @@ fn stripTruthGenotype(g: &Genotype) -> HtsResult<Genotype> {
     }
     Ok(b.into_genotype())
 }
-fn minimizeTruthFootprint(vc: &VC) -> HtsResult<VC> {
-    let genotypes = vc
-        .getGenotypes()
-        .iterator()
-        .map_err(internal)?
-        .map(|g| stripTruthGenotype(g))
-        .collect::<HtsResult<Vec<_>>>()?;
+// Keep the union of fields inspected by createWithIntervals, ActiveCall
+// and annotateAlleles. The reader always retains END for locus validation.
+fn truthInfo(key: &str) -> bool {
+    matches!(
+        key,
+        "SVTYPE"
+            | "CPX_INTERVALS"
+            | "SVLEN"
+            | "CPX_TYPE"
+            | "ALGORITHMS"
+            | "EVIDENCE"
+            | "STRANDS"
+            | "CHR2"
+            | "END2"
+            | "AF"
+            | "AC"
+            | "AN"
+    )
+}
+fn minimizeTruthFootprint(vc: &VC, projected: bool) -> HtsResult<VC> {
     // Linkage receives coordinates and evidence from the original site.
     // Of the INFO annotations, only these three survive into the result.
     let mut b = Builder::withLocation(
@@ -207,7 +221,20 @@ fn minimizeTruthFootprint(vc: &VC) -> HtsResult<VC> {
         i64::from(vc.getEnd()),
         vc.getAlleles().to_vec(),
     );
-    b.id(vc.getID()).genotypeList(genotypes);
+    b.id(vc.getID());
+    if projected {
+        // A text truth reader already projected each call while parsing.
+        // Copy the array of immutable handles, dropping the lazy input text.
+        b.genotypes(GenotypesContext::copy(vc.getGenotypes()).map_err(internal)?);
+    } else {
+        let genotypes = vc
+            .getGenotypes()
+            .iterator()
+            .map_err(internal)?
+            .map(|g| stripTruthGenotype(g))
+            .collect::<HtsResult<Vec<_>>>()?;
+        b.genotypeList(genotypes);
+    }
     for key in ["AC", "AF", "AN", "END"] {
         if let Some(value) = vc.getAttribute(key) {
             b.attribute(key, value.clone());
@@ -319,36 +346,65 @@ impl AbstractConcordanceWalker for SVConcordance<'_, '_> {
         Ok(())
     }
     fn apply(&mut self, event: TruthVersusEval<'_>) -> HtsResult<()> {
-        let dict = self.master.as_ref().ok_or("Missing dictionary")?;
-        let engine = self.engine.as_mut().ok_or("Missing engine")?;
         for (entry, truth) in [(event.truth, true), (event.eval, false)] {
-            let Some(record) = entry else { continue };
-            let VCFStreamRecord::Parsed(vc) = record else {
-                return Err(argument("Reference blocks are not structural variants"));
-            };
-            let mut intervals = Vec::new();
-            let site: SVCallRecord = createWithIntervals(vc, dict, Some(&mut intervals))?;
-            let length = dict
-                .getSequence(site.contigA)
-                .ok_or("Unknown contig")?
-                .getSequenceLength();
-            let owned = if truth {
-                minimizeTruthFootprint(vc)?
-            } else {
-                (**vc).clone()
-            };
-            engine.add(
-                &site,
-                ActiveCall::new(&site, vc, owned, intervals)?,
-                truth,
-                length,
-                &mut self.pending,
-            )?;
+            if let Some(record) = entry {
+                self.addBorrowedRecord(record, truth)?;
+            }
         }
+        self.sortPending()
+    }
+    fn applyWithOwnedEval(
+        &mut self,
+        truth: Option<&VCFStreamRecord>,
+        eval: VCFStreamRecord,
+        _: ConcordanceState,
+    ) -> HtsResult<()> {
+        if let Some(record) = truth {
+            self.addBorrowedRecord(record, true)?;
+        }
+        let VCFStreamRecord::Parsed(vc) = eval else {
+            return Err(argument("Reference blocks are not structural variants"));
+        };
+        self.addRecord(Cow::Owned(*vc), false)?;
         self.sortPending()
     }
 }
 impl SVConcordance<'_, '_> {
+    fn addBorrowedRecord(&mut self, record: &VCFStreamRecord, truth: bool) -> HtsResult<()> {
+        let VCFStreamRecord::Parsed(vc) = record else {
+            return Err(argument("Reference blocks are not structural variants"));
+        };
+        self.addRecord(Cow::Borrowed(vc.as_ref()), truth)
+    }
+    fn addRecord(&mut self, vc: Cow<'_, VC>, truth: bool) -> HtsResult<()> {
+        let dict = self.master.as_ref().ok_or("Missing dictionary")?;
+        let engine = self.engine.as_mut().ok_or("Missing engine")?;
+        let mut intervals = Vec::new();
+        let projection = createWithIntervals(&vc, dict, Some(&mut intervals))?;
+        let length = dict
+            .getSequence(projection.contigA)
+            .ok_or("Unknown contig")?
+            .getSequenceLength();
+        if truth {
+            let compact = minimizeTruthFootprint(
+                &vc,
+                !VCFFileReader::isBCF(self.args.get("truth").ok_or("Missing input")?),
+            )?;
+            let active = ActiveCall::new(&projection, &vc, compact, intervals)?;
+            return engine.add(&projection, active, true, length, &mut self.pending);
+        }
+        // Only the two short contig names are borrowed from the evaluation
+        // context. Detach them so the pending call can own the full INFO map.
+        let contig = projection.contigA.to_owned();
+        let site = SVCallRecord {
+            contigA: &contig,
+            contigB: Cow::Owned(projection.contigB.into_owned()),
+            ..projection
+        };
+        let prepare = ActiveCall::prepare(&site, &vc, intervals);
+        let active = prepare(vc.into_owned());
+        engine.add(&site, active, false, length, &mut self.pending)
+    }
     fn sortPending(&mut self) -> HtsResult<()> {
         let buffer = self.sortingBuffer.as_mut().ok_or("Missing sort buffer")?;
         for v in self.pending.drain(..) {
@@ -404,8 +460,14 @@ impl SVConcordance<'_, '_> {
                 }
                 return open(file, limited);
             }
-            VCFStreamReader::openWithRequirement(path, None, limited)
-                .map_err(|e| featureReaderError(path, e))
+            // stripTruthGenotype keeps CN and ECN from the extended
+            // fields. Avoid constructing and then discarding the rest.
+            if key == "truth" {
+                VCFStreamReader::openProjectedVCF(path, None, limited, truthInfo, &["CN", "ECN"])
+            } else {
+                VCFStreamReader::openWithRequirement(path, None, limited)
+            }
+            .map_err(|e| featureReaderError(path, e))
         };
         let mut truth = load("truth")?;
         let mut eval = load("evaluation")?;

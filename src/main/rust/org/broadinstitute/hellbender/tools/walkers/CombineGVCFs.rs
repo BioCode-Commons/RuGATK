@@ -8,8 +8,9 @@ use crate::{
     gatk_tool_native::sequences,
     gatk_variant_context_utils_native::makeGenotypeCall,
     genotype_assignment_method::GenotypeAssignmentMethod,
-    genotype_gvcfs_header_native::getVCFAnnotationDescriptions,
-    genotype_gvcfs_native::standardAnnotations,
+    genotype_gvcfs_header_native::getVCFAnnotationDescriptionsWithGenotypes,
+    genotype_gvcfs_native::makeVariantAnnotations,
+    joint_arguments::dbsnp_argument_collection::{DbsnpArgumentCollection, ARGUMENT, DBSNP_LONG_NAME},
     reference_confidence_variant_context_merger_native::ReferenceConfidenceVariantContextMerger,
     reference_context_native::ReferenceContext,
     required_interval_argument_collection::resolveIntervals,
@@ -28,7 +29,7 @@ use ruhtsjdk::htsjdk::{
             writer::VariantContextWriter, Allele, GenotypeBuilder, GenotypeLikelihoods,
             GenotypesContext, VariantContext as VC, VariantContextBuilder,
         },
-        vcf::{VCFFileReader, VCFHeader, VCFReader, VCFUtils},
+        vcf::{VCFFileReader, VCFHeader, VCFReader, VCFStandardHeaderLines, VCFUtils},
     },
 };
 use rupicard_barclay::argparser::command_line_argument_parser::{
@@ -50,8 +51,13 @@ const FIELDS: &[Spec<'static>] = &[
     Spec::new("input-is-somatic", "", true, false),
     Spec::new("drop-somatic-filtering-annotations", "", true, false),
     Spec::new("call-genotypes", "", true, false),
+    ARGUMENT,
     Spec::new("ignore-variants-starting-outside-interval", "", true, false),
     Spec::new("variant", "V", false, true).required().taggable(),
+    Spec::new("annotation", "A", false, true),
+    Spec::new("annotations-to-exclude", "AX", false, true),
+    Spec::new("annotation-group", "G", false, true),
+    Spec::new("disable-tool-default-annotations", "", true, false),
     Spec::new("reference", "R", false, false)
         .required()
         .taggable(),
@@ -63,6 +69,7 @@ const DECLARATIONS: &[(&str, Option<&str>)] = &[
     ("input-is-somatic", Some("false")),
     ("drop-somatic-filtering-annotations", Some("false")),
     ("call-genotypes", Some("false")),
+    (DBSNP_LONG_NAME, None),
     ("ignore-variants-starting-outside-interval", Some("false")),
     ("combine-variants-distance", Some("0")),
     ("max-distance", Some("2147483647")),
@@ -77,10 +84,33 @@ struct CombineGVCFs<'a> {
     merger: ReferenceConfidenceVariantContextMerger<'a>,
     multipleAtWhichToBreakBands: i32,
     makeGenotypeCalls: bool,
+    noCalls: Arc<[Allele]>,
     active: Vec<VC>,
     prevPos: Option<(String, i32)>,
     refAfterPrevPos: u8,
     seen: bool,
+}
+
+/// The active-state tests only need membership. A single incoming sample
+/// needs no hash table. Larger groups share one set across all their VCs.
+#[derive(Default)]
+struct IncomingSamples<'a> {
+    first: Option<Option<&'a str>>,
+    rest: HashSet<Option<&'a str>>,
+}
+
+impl<'a> IncomingSamples<'a> {
+    fn insert(&mut self, sample: Option<&'a str>) {
+        match self.first {
+            None => self.first = Some(sample),
+            Some(first) if first != sample => { self.rest.insert(sample); }
+            _ => {}
+        }
+    }
+
+    fn contains(&self, sample: Option<&str>) -> bool {
+        self.first == Some(sample) || self.rest.contains(&sample)
+    }
 }
 
 fn isUnmixedMnpIgnoringNonRef(vc: &VC) -> bool {
@@ -103,26 +133,28 @@ impl CombineGVCFs<'_> {
         self.seen = true;
         let contig = first.getContig();
         let start = first.getStart();
-        let mut samples = HashSet::new();
+        let mut samples = IncomingSamples::default();
         for vc in group.iter() {
             if isUnmixedMnpIgnoringNonRef(vc) {
                 return Err(user(format!("Bad input: Combining gVCFs containing MNPs is not supported. {} contained a MNP at {}:{:3}",vc.getSource().unwrap_or("null"),vc.getContig(),vc.getStart())));
             }
-            samples.extend(vc.getSampleNames().map_err(internal)?);
+            for genotype in vc.getGenotypes().iterator().map_err(internal)? {
+                samples.insert(genotype.getSampleName());
+            }
         }
         if let Some(head) = self.active.first() {
-            let chr = head.getContig().to_owned();
+            let chr = head.getContig();
             let last = self
                 .prevPos
                 .as_ref()
-                .filter(|(c, _)| c == &chr)
+                .filter(|(c, _)| c == chr)
                 .map_or(head.getStart(), |(_, p)| *p);
-            let end = if chr == contig {
-                start - 1
+            if chr == contig {
+                self.createIntermediateVariants(contig, last, start - 1)?;
             } else {
-                self.active.iter().map(VC::getEnd).max().unwrap_or(last)
-            };
-            self.createIntermediateVariants(&chr, last, end)?;
+                let end = self.active.iter().map(VC::getEnd).max().unwrap_or(last);
+                self.createIntermediateVariants(&chr.to_owned(), last, end)?;
+            }
         }
         if start > 1 && !self.okayToSkipThisSite(start, &samples)? {
             let base = self.reference.getBase(contig, start)?;
@@ -132,7 +164,7 @@ impl CombineGVCFs<'_> {
         Ok(())
     }
 
-    fn okayToSkipThisSite(&self, start: i32, samples: &HashSet<Option<&str>>) -> HtsResult<bool> {
+    fn okayToSkipThisSite(&self, start: i32, samples: &IncomingSamples<'_>) -> HtsResult<bool> {
         if !self
             .prevPos
             .as_ref()
@@ -145,7 +177,7 @@ impl CombineGVCFs<'_> {
                 .getGenotypes()
                 .iterator()
                 .map_err(internal)?
-                .any(|g| samples.contains(&g.getSampleName()))
+                .any(|g| samples.contains(g.getSampleName()))
             {
                 return Ok(false);
             }
@@ -214,7 +246,7 @@ impl CombineGVCFs<'_> {
         pos: i32,
         base: u8,
         next: u8,
-        incoming: Option<&HashSet<Option<&str>>>,
+        incoming: Option<&IncomingSamples<'_>>,
     ) -> HtsResult<()> {
         // Java walks the active list backwards. Allele projection and tie
         // resolution in merge depend on this order even for identical starts.
@@ -261,7 +293,11 @@ impl CombineGVCFs<'_> {
                 self.referenceBlockMerge(stopped, pos)?
             };
             self.vcfWriter.add(merged).map_err(writerError)?;
-            self.prevPos = Some((chr.to_owned(), pos));
+            if let Some((_, previous)) = self.prevPos.as_mut().filter(|(c, _)| c == chr) {
+                *previous = pos;
+            } else {
+                self.prevPos = Some((chr.to_owned(), pos));
+            }
             self.refAfterPrevPos = next;
         }
         stopped.reverse();
@@ -275,7 +311,7 @@ impl CombineGVCFs<'_> {
                             .getGenotypes()
                             .iterator()
                             .map_err(internal)?
-                            .all(|g| samples.contains(&g.getSampleName())),
+                            .all(|g| samples.contains(g.getSampleName())),
                         None => false,
                     })
             {
@@ -291,7 +327,7 @@ impl CombineGVCFs<'_> {
         Ok(())
     }
 
-    fn referenceBlockMerge(&self, vcs: &[VC], end: i32) -> HtsResult<VC> {
+    fn referenceBlockMerge(&mut self, vcs: &[VC], end: i32) -> HtsResult<VC> {
         let first = &vcs[0];
         let (start, reference) = match &self.prevPos {
             Some((contig, p)) if contig == first.getContig() && first.getStart() <= *p => (
@@ -332,7 +368,13 @@ impl CombineGVCFs<'_> {
                         g,
                     )?;
                 } else {
-                    builder.alleles(vec![Allele::NO_CALL; g.getPloidy() as usize]);
+                    // The no-call allele list is immutable. Never share a
+                    // genotype's mutable attributes across output records.
+                    let ploidy = g.getPloidy() as usize;
+                    if self.noCalls.len() != ploidy {
+                        self.noCalls = vec![Allele::NO_CALL; ploidy].into();
+                    }
+                    builder.shared_alleles(Arc::clone(&self.noCalls));
                 }
                 genotypes.push(Arc::new(builder.into_genotype()));
             }
@@ -371,6 +413,13 @@ impl CombineGVCFs<'_> {
 }
 
 fn execute(args: &ParsedArguments) -> HtsResult<()> {
+    let (annotations, alleleDepths) = makeVariantAnnotations(
+        args.values("annotation-group"),
+        args.values("annotation"),
+        args.values("annotations-to-exclude"),
+        enabled(args, "disable-tool-default-annotations", false),
+        |name| user(format!("Unsupported annotation or annotation group for CombineGVCFs: {name}")),
+    )?;
     let mut multiple = args
         .get(BREAK_BANDS)
         .map(|s| integer(BREAK_BANDS, s))
@@ -389,6 +438,14 @@ fn execute(args: &ParsedArguments) -> HtsResult<()> {
         ReferenceContext::new(Path::new(args.get("reference").ok_or("Missing reference")?))?;
     let dict = reference.getSequenceDictionary()?.clone();
     let dictionary = sequences(&dict)?;
+    let dbsnp = DbsnpArgumentCollection::new(args)?;
+    if !enabled(args, "disable-sequence-dictionary-validation", false) {
+        if let Some(features) = dbsnp.getSequenceDictionary()? {
+            crate::sequence_dictionary_utils::validateDictionaries(
+                "reference", &dictionary, "features", &features, false,
+            )?;
+        }
+    }
     let specs = args
         .values("intervals")
         .iter()
@@ -445,9 +502,13 @@ fn execute(args: &ParsedArguments) -> HtsResult<()> {
         VCFUtils::smartMergeHeaders(&mut headers, true).map_err(internal)?
     };
     let inputHeader = VCFHeader::fromMetaData(lines.clone());
-    let annotations = standardAnnotations();
     getDefaultToolVCFHeaderLines(&mut lines, args, "CombineGVCFs", DECLARATIONS)?;
-    lines.extend(getVCFAnnotationDescriptions(&annotations, false)?);
+    lines.extend(getVCFAnnotationDescriptionsWithGenotypes(&annotations, false, alleleDepths)?);
+    // CombineGVCFs declares DB in the header, but its merger only combines
+    // raw annotations. It never calls annotateContext on the merged blocks.
+    if dbsnp.dbsnp.is_some() {
+        lines.push(VCFStandardHeaderLines::getInfoLine("DB").map_err(internal)?.clone().into());
+    }
     let header = VCFHeader::fromMetaDataAndSamples(lines, samples).map_err(internal)?;
     let mut writer =
         VariantWalkerBase::createVCFWriterWithDictionary(
@@ -471,6 +532,7 @@ fn execute(args: &ParsedArguments) -> HtsResult<()> {
                 ),
                 multipleAtWhichToBreakBands: multiple,
                 makeGenotypeCalls: call,
+                noCalls: Arc::from([]),
                 active: Vec::new(),
                 prevPos: None,
                 refAfterPrevPos: 0,
@@ -490,6 +552,9 @@ fn execute(args: &ParsedArguments) -> HtsResult<()> {
     closed?;
     for mut reader in readers {
         reader.close().map_err(user)?;
+    }
+    if let Some(mut source) = dbsnp.dbsnp {
+        source.reader.close().map_err(user)?;
     }
     reference.close()
 }

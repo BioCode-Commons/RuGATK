@@ -189,6 +189,24 @@ pub(crate) fn open_input_headers_with(
         .transpose()
         .map_err(input_error)?;
     let reference = ref_path.map(open_reference).transpose()?;
+    #[cfg(feature = "jvm-free")]
+    if args.tool == "GenotypeGVCFs" && args.read_paths().len() != 0 {
+        // VariantLocusWalker constructs lazy ReadsContexts. GenotypeGVCFs
+        // never iterates them, but startup still opens each alignment and
+        // its optional index, merges the headers and validates dictionaries.
+        if args.parsed.get("read-validation-stringency") == Some("null") {
+            return Err(Failure(3, "java.lang.IllegalArgumentException: null validationStringency not allowed".into()));
+        }
+        let reads = crate::read_walker_native::ReadsPathDataSource::new(&args.parsed, ref_path)?;
+        return Ok(InputHeaders {
+            master,
+            reference,
+            reads: Some(sequences(reads.getHeader().getSequenceDictionary())?),
+            has_cram: reads.has_cram,
+            validate: args.perform_sequence_dictionary_validation(),
+            genotype: true,
+        });
+    }
     let paths = args
         .read_paths()
         .map(source)

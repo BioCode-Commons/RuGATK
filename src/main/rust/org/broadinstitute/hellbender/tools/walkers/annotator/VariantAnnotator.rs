@@ -35,7 +35,7 @@ mod genotype_summaries;
 use info_field_annotation::InfoFieldAnnotation;
 #[path = "VariantOverlapAnnotator/native.rs"]
 mod variant_overlap_annotator;
-use variant_overlap_annotator::VariantOverlapAnnotator;
+pub(crate) use variant_overlap_annotator::VariantOverlapAnnotator;
 
 #[path = "flow/FlowAnnotatorBase/native.rs"]
 mod flow_annotator_base;
@@ -49,7 +49,7 @@ mod indel_length;
 #[path = "GenotypeAnnotation.rs"]
 mod genotype_annotation;
 #[path = "AllelePseudoDepth.rs"]
-mod allele_pseudo_depth;
+pub mod allele_pseudo_depth;
 #[path = "AlleleFraction/native.rs"]
 mod allele_fraction;
 use genotype_annotation::{GenotypeAnnotation, annotateGenotypes};

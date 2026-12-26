@@ -26,3 +26,24 @@ pub(crate) fn writeToFile<'a>(
     }
     out.flush().map_err(io)
 }
+
+pub(crate) struct MinorAlleleFractionRecord {
+    pub interval:ruhtsjdk::htsjdk::samtools::util::Interval,
+    pub minorAlleleFraction:f64,
+}
+pub(crate) fn readFromFile(path:&Path)->HtsResult<(Option<String>,Vec<MinorAlleleFractionRecord>)>{
+    let mut reader=crate::table_reader_native::TableReader::new(path)?;
+    let records=reader.toList(|line|{
+        let contig=line.get("contig")?;
+        let start=line.getInt("start")?;
+        let end=line.getInt("end")?;
+        let minorAlleleFraction=line.getDouble("minor_allele_fraction")?;
+        crate::simple_interval::SimpleInterval::new(Some(contig),start,end)
+            .map_err(|e|exception("java.lang.IllegalArgumentException",e))?;
+        Ok(MinorAlleleFractionRecord{
+            interval:ruhtsjdk::htsjdk::samtools::util::Interval::new(contig,start,end),
+            minorAlleleFraction
+        })
+    })?;
+    Ok((reader.getMetadata("SAMPLE").map(str::to_owned),records))
+}

@@ -93,21 +93,34 @@ fn writeMember(out:&mut impl Write, name:&str, kind:u8, data:&[u8], time:u64)->i
     out.write_all(&[0u8;BLOCK][..(BLOCK-data.len()%BLOCK)%BLOCK])
 }
 
-pub(super) fn writeTarGz(path:&Path, tables:&[(String,String)])->HtsResult<()> {
+fn writeTables(mut out:impl Write,tables:&[(String,String)])->io::Result<()> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?.as_secs();
+    for (member,table) in tables {
+        let name = format!("./{member}");
+        if name.len() >= 100 {
+            let mut extended = name.as_bytes().to_vec();
+            extended.push(0);
+            writeMember(&mut out,"././@LongLink",b'L',&extended,now)?;
+        }
+        writeMember(&mut out,&name,b'0',table.as_bytes(),now)?;
+    }
+    out.write_all(&[0u8;2*BLOCK])?;
+    Ok(())
+}
+
+pub(crate) fn writeTarGz(path:&Path, tables:&[(String,String)])->HtsResult<()> {
     let write = || ->io::Result<()> {
         let mut out = CustomGzipOutputStream::new(File::create(path)?,6)?;
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?.as_secs();
-        for (member,table) in tables {
-            let name = format!("./{member}");
-            if name.len() >= 100 {
-                let mut extended = name.as_bytes().to_vec();
-                extended.push(0);
-                writeMember(&mut out,"././@LongLink",b'L',&extended,now)?;
-            }
-            writeMember(&mut out,&name,b'0',table.as_bytes(),now)?;
-        }
-        out.write_all(&[0u8;2*BLOCK])?;
+        writeTables(&mut out,tables)?;
         out.close()
     };
     write().map_err(|_|Failure(2,"Could not create output .tar.gz file.".into()))
+}
+
+/// Commons Compress uses the default java.util.zip level, independently
+/// of the global BGZF level. Finish explicitly so write errors propagate.
+pub(crate) fn writeCountsTarGz(path:&Path,tables:&[(String,String)])->io::Result<()> {
+    let mut out=rupicard_zlib::gzip::GzipWriter::new(File::create(path)?,6)?;
+    writeTables(&mut out,tables)?;
+    out.finish()
 }

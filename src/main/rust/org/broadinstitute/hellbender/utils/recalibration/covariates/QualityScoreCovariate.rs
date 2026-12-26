@@ -46,3 +46,53 @@ pub enum QualityValue<S> {
     Long(i64),
     Byte(i8),
 }
+
+impl<T> crate::covariate::Covariate<T> for QualityScoreCovariate {
+    const CLASS_NAME: &'static str = stringify!(QualityScoreCovariate);
+    type Value = i64;
+    type Key = i32;
+    type Formatted<'a> = String where Self: 'a;
+
+    fn recordValues<R: crate::standard_covariate_list::StandardRead<T>>(
+        &self,
+        read: &mut R,
+        recordIndelValues: bool,
+        add: impl FnMut(i32, i32, i32, i32) -> Result<(), R::Error>,
+    ) -> Result<(), R::Error> {
+        fn quality<E: From<crate::per_read_covariate_matrix::MatrixError>>(data: &[u8], index: i32) -> Result<i8, E> {
+            data.get(index as usize).map(|&v| v as i8).ok_or_else(|| {
+                crate::per_read_covariate_matrix::MatrixError::IndexOutOfBounds {
+                    index,
+                    length: data.len(),
+                }
+                .into()
+            })
+        }
+        let input = read.quality_inputs(recordIndelValues)?;
+        let indels = input.indels.as_ref().map(|q| {
+            move |i| {
+                Ok((
+                    quality::<R::Error>(&q.insertion, i)?,
+                    quality::<R::Error>(&q.deletion, i)?,
+                ))
+            }
+        });
+        Self::recordValues(
+            input.count,
+            |i| quality::<R::Error>(&input.bases, i),
+            indels,
+            add,
+        )
+    }
+
+    fn formatKey(&self, key: i32) -> Self::Formatted<'_> {
+        Self::formatKey(key, |n| n.to_string())
+    }
+    fn keyFromValue(&self, value: &Self::Value) -> Self::Key {
+        // Byte and string inputs have been parsed at the report boundary.
+        *value as i32
+    }
+    fn maximumKeyValue(&self) -> i32 {
+        Self::maximumKeyValue()
+    }
+}

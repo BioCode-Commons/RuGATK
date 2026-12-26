@@ -10,7 +10,7 @@ pub(crate) use pedigree_validation_type::PedigreeValidationType;
 use sample_db_builder::SampleDBBuilder;
 #[path = "PedReader.rs"] mod ped_reader;
 use affection::Affection;
-use sex::Sex;
+pub(crate) use sex::Sex;
 pub(crate) use sample::Sample;
 pub(crate) use trio::Trio;
 use crate::{failure::HtsResult, queryname_sam::exception, variant_walker::native::user};
@@ -51,7 +51,7 @@ impl SampleDB {
         }
         Ok(())
     }
-    fn getSample(&self, id: &str) -> Option<&Sample> { self.samples.get(id) }
+    pub(crate) fn getSample(&self, id: &str) -> Option<&Sample> { self.samples.get(id) }
     pub(crate) fn getParents(&self, child: &Sample) -> Option<(&Sample, &Sample)> {
         let mother = self.getSample(child.maternalID.as_deref()?)?;
         let father = self.getSample(child.paternalID.as_deref()?)?;

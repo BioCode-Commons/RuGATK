@@ -197,3 +197,36 @@ impl ContextCovariate {
         Ok(())
     }
 }
+
+impl<T> crate::covariate::Covariate<T> for ContextCovariate {
+    const CLASS_NAME: &'static str = stringify!(ContextCovariate);
+    type Value = [u8];
+    type Key = i32;
+    type Formatted<'a> = Result<Option<String>, &'static str> where Self: 'a;
+
+    fn recordValues<R: crate::standard_covariate_list::StandardRead<T>>(
+        &self,
+        read: &mut R,
+        recordIndelValues: bool,
+        add: impl FnMut(i32, i32, i32, i32) -> Result<(), R::Error>,
+    ) -> Result<(), R::Error> {
+        let input = read.context_inputs()?;
+        self.record_values_with_strand(
+            input.original_length,
+            input.stranded_clipped_bases.as_ref(),
+            || read.context_reverse(),
+            recordIndelValues,
+            add,
+        )
+    }
+
+    fn formatKey(&self, key: i32) -> Self::Formatted<'_> {
+        (key != -1).then(|| contextFromKey(key)).transpose()
+    }
+    fn keyFromValue(&self, value: &Self::Value) -> Self::Key {
+        keyFromContext(value)
+    }
+    fn maximumKeyValue(&self) -> i32 {
+        maximumKeyValue(self.mismatchesContextSize, self.indelsContextSize)
+    }
+}

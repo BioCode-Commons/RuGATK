@@ -25,7 +25,7 @@ use rupicard_core::picard::{
         genotype_concordance_summary_metrics::GenotypeConcordanceSummaryMetrics as Metrics,
     },
 };
-use std::collections::HashSet;
+use std::{cell::OnceCell, collections::HashSet, sync::Arc};
 struct SVGenotypeConcordanceScheme;
 impl SchemeDefinition for SVGenotypeConcordanceScheme {
     fn initiateScheme(&self, s: &mut Scheme) -> NativeResult<()> {
@@ -189,13 +189,28 @@ fn annotateAlleles(
 pub(crate) struct SVConcordanceAnnotator {
     samples: HashSet<String>,
     scheme: Scheme,
+    // A fixed concordance scheme has one ordered string per pair. Populate
+    // only requested pairs so that an unsupported pair fails at the call site.
+    labels: [[OnceCell<String>; Eval::ALL.len()]; Truth::ALL.len()],
 }
 impl SVConcordanceAnnotator {
     pub(crate) fn new(samples: HashSet<String>) -> HtsResult<Self> {
         Ok(Self {
             samples,
+            labels: Default::default(),
             scheme: Scheme::new(SVGenotypeConcordanceScheme).map_err(internal)?,
         })
+    }
+    fn getContingencyStateString(&self, ts: Truth, cs: Eval) -> HtsResult<String> {
+        let label = &self.labels[ts.ordinal() as usize][cs.ordinal() as usize];
+        if let Some(text) = label.get() {
+            return Ok(text.clone());
+        }
+        let text = self
+            .scheme
+            .getContingencyStateString(ts, cs)
+            .map_err(internal)?;
+        Ok(label.get_or_init(|| text).clone())
     }
     pub(crate) fn annotate(
         &self,
@@ -209,13 +224,26 @@ impl SVConcordanceAnnotator {
         let mut counts = Counts::new();
         let mut matched = 0;
         let mut valid = 0;
-        let mut genotypes = Vec::with_capacity(v.getNSamples() as usize);
-        for g in v.getGenotypes().iterator().map_err(internal)? {
+        let calls = v.getGenotypes().toArray().map_err(internal)?;
+        let mut annotations = Vec::with_capacity(calls.len());
+        for (index, g) in calls.iter().enumerate() {
             let name = g.getSampleName().ok_or("Missing sample")?;
-            let mut b = GenotypeBuilder::fromGenotype(g);
+            let mut annotation = None;
             if self.samples.contains(name) {
                 let other = match t {
-                    Some(t) => t.getGenotype(name).map_err(internal)?.map(|x| x.as_ref()),
+                    Some(t) => {
+                        // Header sample names are unique. Matching sample order
+                        // needs no reconstructed lookup table on each truth VC.
+                        let at = t
+                            .getGenotypes()
+                            .getGenotypes()
+                            .map_err(internal)?
+                            .get(index);
+                        match at {
+                            Some(m) if m.getSampleName() == Some(name) => Some(m.as_ref()),
+                            _ => t.getGenotype(name).map_err(internal)?.map(|x| x.as_ref()),
+                        }
+                    }
                     None => None,
                 };
                 if isCnv {
@@ -224,11 +252,7 @@ impl SVConcordanceAnnotator {
                         valid += 1;
                         matched += yes
                     }
-                    b.attribute(
-                        "TRUTH_CN_EQUAL",
-                        m.map(Value::Integer).unwrap_or(Value::Null),
-                    )
-                    .map_err(internal)?;
+                    annotation = Some(m.map(Value::Integer).unwrap_or(Value::Null));
                 } else {
                     if v.getAlternateAlleles().len() > 1 {
                         return Err(argument(format!(
@@ -238,17 +262,11 @@ impl SVConcordanceAnnotator {
                     }
                     let (ts, cs) = (getTruthState(other), getEvalState(g));
                     counts.increment(States::new(ts, cs));
-                    let text = self
-                        .scheme
-                        .getContingencyStateString(ts, cs)
-                        .map_err(internal)?;
-                    b.attribute("CONC_ST", text).map_err(internal)?;
+                    let text = self.getContingencyStateString(ts, cs)?;
+                    annotation = Some(Value::String(text));
                 }
             }
-            if g.getPloidy() == 0 {
-                b.alleles(vec![Allele::NO_CALL]);
-            }
-            genotypes.push(b.into_genotype());
+            annotations.push(annotation);
         }
         let evalCounts = (!isCnv && v.hasGenotypes() && !hasAlleleFrequencyAnnotations(v))
             .then(|| SVAlleleCounter::new(v.getAlternateAlleles(), v))
@@ -258,6 +276,23 @@ impl SVConcordanceAnnotator {
             .map(|t| SVAlleleCounter::new(v.getAlternateAlleles(), t))
             .transpose()?;
         let mut b = getVariantBuilder(eval)?;
+        // The evidence and both allele counters have now been read. Drop
+        // the builder's old genotype context before constructing the new
+        // genotypes, so that owned FORMAT maps can move without a deep copy.
+        b.noGenotypes();
+        let key = if isCnv { "TRUTH_CN_EQUAL" } else { "CONC_ST" };
+        let mut genotypes = Vec::with_capacity(calls.len());
+        for (g, value) in calls.into_iter().zip(annotations) {
+            let empty = g.getPloidy() == 0;
+            let mut genotype = GenotypeBuilder::fromOwnedGenotype(Arc::unwrap_or_clone(g));
+            if let Some(value) = value {
+                genotype.attribute(key, value).map_err(internal)?;
+            }
+            if empty {
+                genotype.alleles(vec![Allele::NO_CALL]);
+            }
+            genotypes.push(Arc::new(genotype.into_genotype()));
+        }
         b.genotypeList(genotypes).attribute(
             "STRAT",
             Value::List(strata.into_iter().map(Value::String).collect()),

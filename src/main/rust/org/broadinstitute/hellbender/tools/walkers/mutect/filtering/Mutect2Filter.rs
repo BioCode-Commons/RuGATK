@@ -13,8 +13,9 @@ pub trait Mutect2Filter {
         Ok(())
     }
     fn clearAccumulatedData(&self) {}
-    fn learnParametersAndClearAccumulatedData(&self) {
+    fn learnParametersAndClearAccumulatedData(&self) -> HtsResult<()> {
         self.clearAccumulatedData();
+        Ok(())
     }
     fn isVariantFilter(&self) -> bool;
     fn errorType(&self) -> ErrorType;

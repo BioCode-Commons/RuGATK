@@ -95,18 +95,37 @@ pub fn convertIUPACtoN(
     error_on_bad_reference_base: bool,
     ignore_first_byte: bool,
 ) -> Result<&mut [u8], String> {
-    for base in bases.iter_mut().skip(usize::from(ignore_first_byte)) {
-        match base.to_ascii_uppercase() {
-            b'A' | b'C' | b'G' | b'T' => {}
-            b'N' | b'R' | b'Y' | b'M' | b'K' | b'W' | b'S' | b'B' | b'D' | b'H' | b'V' => {
-                *base = b'N'
+    #[inline]
+    fn convert(bases: &mut [u8], error_on_bad_reference_base: bool) -> Result<(), String> {
+        for base in bases {
+            match base.to_ascii_uppercase() {
+                b'A' | b'C' | b'G' | b'T' => {}
+                b'N' | b'R' | b'Y' | b'M' | b'K' | b'W' | b'S' | b'B' | b'D' | b'H' | b'V' => {
+                    *base = b'N'
+                }
+                _ if error_on_bad_reference_base => {
+                    return Err(format!("Bad input: We encountered a non-standard non-IUPAC base in the provided input sequence: '{}'", *base as i8));
+                }
+                _ => {}
             }
-            _ if error_on_bad_reference_base => {
-                return Err(format!("Bad input: We encountered a non-standard non-IUPAC base in the provided input sequence: '{}'", *base as i8));
-            }
-            _ => {}
+        }
+        Ok(())
+    }
+    let start = usize::from(ignore_first_byte).min(bases.len());
+    let (blocks, tail) = bases[start..].as_chunks_mut::<64>();
+    for block in blocks {
+        // All five uppercase symbols are already normalized. This fixed-size
+        // reduction can be vectorized. The fallback writes in index order,
+        // stopping at exactly the same invalid byte as the scalar pass.
+        let mut simple = true;
+        for &c in block.iter() {
+            simple &= (c == b'A') | (c == b'C') | (c == b'G') | (c == b'T') | (c == b'N');
+        }
+        if !simple {
+            convert(block, error_on_bad_reference_base)?;
         }
     }
+    convert(tail, error_on_bad_reference_base)?;
     Ok(bases)
 }
 

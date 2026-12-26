@@ -131,9 +131,10 @@ impl Mutect2Filter for FilteredHaplotypeFilter<'_> {
         }
         Ok(())
     }
-    fn learnParametersAndClearAccumulatedData(&self) {
+    fn learnParametersAndClearAccumulatedData(&self) -> HtsResult<()> {
         self.phasedProbabilities
             .replace(self.accumulatingPhasedProbabilities.take());
+        Ok(())
     }
     fn clearAccumulatedData(&self) {
         self.accumulatingPhasedProbabilities.borrow_mut().clear();

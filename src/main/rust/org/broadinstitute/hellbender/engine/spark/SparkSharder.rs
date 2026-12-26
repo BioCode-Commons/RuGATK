@@ -109,12 +109,9 @@ impl PartitionReadExtents {
         if !mapped(read) {
             return Ok(());
         }
-        let offset = read
-            .getFileSource()
-            .and_then(|source| source.getFilePointer())
-            .ok_or_else(|| Failure(69, "Missing BAM source offset for Spark partition".into()))?
-            .getFirstOffset();
-        let index = (((offset as u64) >> 16) / self.split).min((self.count - 1) as u64) as usize;
+        let index = crate::reads_spark_source::ReadsSparkSource::bamPartitionIndex(
+            read, self.split, self.count,
+        )?;
         if self
             .splitPoints
             .last()
@@ -155,24 +152,43 @@ impl PartitionReadExtents {
 }
 
 pub(crate) struct Groups {
-    keys: AppendOnlyMap,
+    keys: Vec<Option<AppendOnlyMap>>,
     contig: String,
     end: i32,
 }
 
 impl Groups {
     pub(crate) fn new() -> Self {
+        Self::withPartitions(1)
+    }
+
+    pub(crate) fn withPartitions(count: usize) -> Self {
         Self {
-            keys: AppendOnlyMap::new(),
+            keys: (0..count).map(|_| None).collect(),
             contig: String::new(),
             end: 0,
         }
     }
 
+    // Spark's HashPartitioner uses nonNegativeMod on the original
+    // ShardBoundary hash. Each nonempty reduce partition then owns
+    // an independent AppendOnlyMap with its own bucket traversal.
+    fn insert(&mut self, key: ShardBoundary) {
+        let i = if self.keys.len() == 1 {
+            0
+        } else {
+            i64::from(key.hashCode()).rem_euclid(self.keys.len() as i64) as usize
+        };
+        self.keys[i]
+            .get_or_insert_with(AppendOnlyMap::new)
+            .insert(key);
+    }
+
     pub(crate) fn intervals(self) -> impl Iterator<Item = SimpleInterval> {
         self.keys
-            .slots
             .into_iter()
+            .flatten()
+            .flat_map(|m| m.slots)
             .flatten()
             .map(|key| key.getInterval().clone())
     }
@@ -289,7 +305,7 @@ impl SparkSharder {
         // unrelated keys. Their relative order determines probe collisions.
         if newKeys == 1 {
             if let Some(key) = overlaps.pop() {
-                groups.keys.insert(key);
+                groups.insert(key);
             }
         } else if newKeys > 1 {
             let unsupported = || Failure(69, "Unsupported JDK overlap set".into());
@@ -299,7 +315,7 @@ impl SparkSharder {
             }
             for key in keys.iter().map_err(|_| unsupported())? {
                 if key.getEnd() > previous {
-                    groups.keys.insert(key.clone());
+                    groups.insert(key.clone());
                 }
             }
         }
@@ -329,23 +345,42 @@ impl SparkSharder {
         Ok(())
     }
 
-    pub(crate) fn shard(
+    pub(crate) fn shard<W: Write>(
         groups: Groups,
         mut ranges: Ranges,
         mut source: impl Read + Seek,
-        mut output: impl Write,
+        outputs: usize,
+        mut open: impl FnMut(usize) -> io::Result<W>,
     ) -> io::Result<()> {
-        for key in groups.keys.slots.into_iter().flatten() {
-            if let Some((start, len)) = ranges.chunks.remove(key.getInterval()) {
-                source.seek(SeekFrom::Start(start))?;
-                if io::copy(&mut source.by_ref().take(len), &mut output)? != len {
-                    return Err(io::Error::other("Incomplete input for shuffled pileup"));
+        // A shuffle RDD has no cached preferred host here. Spark coalesces
+        // contiguous partitions using floor(i * parents / outputs), retaining
+        // empty output files and the map iteration order within each parent.
+        let parents = groups.keys.len();
+        let mut maps = groups.keys.into_iter();
+        let mut begin = 0;
+        for n in 0..outputs {
+            let end = (n + 1) * parents / outputs;
+            let mut output = open(n)?;
+            for key in maps
+                .by_ref()
+                .take(end - begin)
+                .flatten()
+                .flat_map(|m| m.slots)
+                .flatten()
+            {
+                if let Some((start, len)) = ranges.chunks.remove(key.getInterval()) {
+                    source.seek(SeekFrom::Start(start))?;
+                    if io::copy(&mut source.by_ref().take(len), &mut output)? != len {
+                        return Err(io::Error::other("Incomplete input for shuffled pileup"));
+                    }
                 }
             }
+            output.flush()?;
+            begin = end;
         }
         if !ranges.chunks.is_empty() {
             return Err(io::Error::other("Unassigned pileup shards"));
         }
-        output.flush()
+        Ok(())
     }
 }

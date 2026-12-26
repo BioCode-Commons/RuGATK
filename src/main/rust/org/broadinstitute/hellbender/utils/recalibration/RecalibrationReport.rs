@@ -2,9 +2,13 @@
 //! recomputed with the conditional prior, never copied out of report rows.
 #![allow(non_snake_case)]
 use crate::{
+    covariate::Covariate,
+    cycle_covariate::CycleCovariate,
     failure::{Failure, HtsResult},
     gatk_report::GATKReport,
+    gatk_report_data_type::{GATKReportDataType, Value},
     gatk_report_table::Row,
+    quality_score_covariate::QualityScoreCovariate,
     quantization_info::QuantizationInfo,
     recal_datum::RecalDatum,
     recalibration_arguments::RecalibrationArgumentCollection,
@@ -14,7 +18,7 @@ use crate::{
     gatk_report_table::GATKReportTable,
     recalibration_tables::{ReportKey, ReportTable},
 };
-use rupicard_jdk::java::lang::{double::parseDouble, integer::parseInt, j_str::JStr};
+use rupicard_jdk::java::lang::{integer::parseInt, j_str::JStr};
 use std::collections::HashMap;
 
 // A two-base context has a key below 256. Common read cycles and short
@@ -62,15 +66,33 @@ pub(crate) struct RecalibrationReport {
     pub(crate) quantization: QuantizationInfo,
     pub(crate) groups: HashMap<String, GroupDatums>,
 }
-fn number(s: &str) -> HtsResult<f64> {
-    parseDouble(&JStr::from(s)).map_err(|_| user(format!("Malformed recalibration value: {s}")))
+fn invalidNumber(value: Value<'_>, expected: &str) -> Failure {
+    let class = GATKReportDataType::fromObject(value);
+    Failure(
+        3,
+        format!(
+            "org.broadinstitute.hellbender.exceptions.GATKException: Object {value} is expected to be {expected}: class java.lang.{class:?}"
+        ),
+    )
+}
+fn asDouble(value: Value<'_>) -> HtsResult<f64> {
+    match value {
+        Value::Decimal(n) => Ok(n),
+        Value::Integer(n) => Ok(n as f64),
+        _ => Err(invalidNumber(value, "either a double, long or integer but it's not either")),
+    }
+}
+fn asLong(value: Value<'_>) -> HtsResult<i64> {
+    match value {
+        Value::Integer(n) => Ok(n),
+        // Rust's saturating float-to-integer cast agrees with Double.longValue().
+        Value::Decimal(n) => Ok(n as i64),
+        _ => Err(invalidNumber(value, "a long but it's not")),
+    }
 }
 fn getRecalDatum(row: &Row, reported: f64) -> HtsResult<RecalDatum> {
-    let raw = row.get("Observations")?;
-    let observations = raw
-        .parse::<i64>()
-        .map_err(|_| user("Invalid recalibration observation count."))?;
-    let errors = number(row.get("Errors")?)?;
+    let observations = asLong(row.getObject("Observations")?)?;
+    let errors = asDouble(row.getObject("Errors")?)?;
     let mut datum = RecalDatum::new(observations, errors, 1)
         .map_err(|_| user("Invalid recalibration datum."))?;
     datum.reportedQuality = reported;
@@ -170,6 +192,10 @@ impl RecalibrationReport {
         rac: &RecalibrationArgumentCollection,
     ) -> HtsResult<ReportTable> {
         let mut result = ReportTable::new();
+        let cycles = CycleCovariate {
+            maximum_cycle_value: rac.MAXIMUM_CYCLE_VALUE,
+        };
+        let maxQuality = Covariate::<String>::maximumKeyValue(&QualityScoreCovariate);
         for row in table.rows() {
             let event = match row.get("EventType")? {
                 "M" => 'M',
@@ -183,11 +209,11 @@ impl RecalibrationReport {
                 row.get("QualityScore")?
                     .parse::<u8>()
                     .ok()
-                    .filter(|&n| n <= 93)
+                    .filter(|&n| i32::from(n) <= maxQuality)
                     .ok_or("Quality outside SAM range")?
             };
             let reported = if index == 0 {
-                number(row.get("EstimatedQReported")?)?
+                asDouble(row.getObject("EstimatedQReported")?)?
             } else {
                 f64::from(quality)
             };
@@ -206,8 +232,7 @@ impl RecalibrationReport {
                     "Cycle" => {
                         let cycle =
                             parseInt(&JStr::from(raw)).map_err(|_| user("Invalid cycle."))?;
-                        crate::cycle_covariate::keyFromCycle(cycle, rac.MAXIMUM_CYCLE_VALUE)
-                            .map_err(user)?;
+                        Covariate::<String>::keyFromValue(&cycles, &cycle).map_err(user)?;
                         cycle.to_string()
                     }
                     "Context"
@@ -235,6 +260,10 @@ impl RecalibrationReport {
         )?;
         let quantization =
             QuantizationInfo::initializeQuantizationTable(report.getTable("Quantized")?)?;
+        let cycles = CycleCovariate {
+            maximum_cycle_value: arguments.MAXIMUM_CYCLE_VALUE,
+        };
+        let maxQuality = Covariate::<String>::maximumKeyValue(&QualityScoreCovariate);
         let mut groups = report
             .getReadGroups()?
             .into_iter()
@@ -243,7 +272,7 @@ impl RecalibrationReport {
                     name,
                     GroupDatums {
                         datum: None,
-                        quality: (0..94).map(|_| QualityDatums::default()).collect(),
+                        quality: (0..=maxQuality).map(|_| QualityDatums::default()).collect(),
                     },
                 )
             })
@@ -259,7 +288,7 @@ impl RecalibrationReport {
                     .get_mut(row.get("ReadGroup")?)
                     .ok_or("Read group absent from RecalTable0")?;
                 if table == "RecalTable0" {
-                    let reported = number(row.get("EstimatedQReported")?)?;
+                    let reported = asDouble(row.getObject("EstimatedQReported")?)?;
                     group.datum = Some(getRecalDatum(&row, reported)?);
                     continue;
                 }
@@ -281,11 +310,8 @@ impl RecalibrationReport {
                     "Cycle" => {
                         let cycle =
                             parseInt(&JStr::from(raw)).map_err(|_| user("Invalid cycle."))?;
-                        let index = crate::cycle_covariate::keyFromCycle(
-                            cycle,
-                            arguments.MAXIMUM_CYCLE_VALUE,
-                        )
-                        .map_err(user)?;
+                        let index = Covariate::<String>::keyFromValue(&cycles, &cycle)
+                            .map_err(user)?;
                         quality.cycle.insert(index, datum);
                     }
                     "Context" => {

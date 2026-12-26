@@ -30,17 +30,25 @@ impl JexlExpression {
             .collect()
     }
 
-    /// The manager already includes the unconditional "none" state at
-    /// offset zero. Append matching offsets directly to its reusable keys.
+    /// Expression ordinals and the HashMap iteration order can differ.
     pub(super) fn getRelevantStates(
         &self,
         eval: Option<&VC>,
-        stride: usize,
+        offsets: &[usize],
         keys: &mut Vec<usize>,
     ) -> HtsResult<()> {
-        let Some(vc) = eval else { return Ok(()) };
+        let first = offsets[0];
+        if eval.is_none() || self.expressions.is_empty() {
+            if first != 0 {
+                for k in keys {
+                    *k += first;
+                }
+            }
+            return Ok(());
+        }
+        let vc = eval.unwrap();
         let n = keys.len();
-        let mut offset = 0;
+        let mut positions = offsets[1..].iter();
         for expression in &self.expressions {
             let matches = VariantContextUtils::matchRecord(
                 vc,
@@ -54,11 +62,18 @@ impl JexlExpression {
             if expression.0.name() == NONE {
                 continue;
             }
-            offset += stride;
+            let offset = *positions
+                .next()
+                .ok_or("Missing JEXL stratification state")?;
             if matches {
                 for i in 0..n {
                     keys.push(keys[i] + offset);
                 }
+            }
+        }
+        if first != 0 {
+            for key in &mut keys[..n] {
+                *key += first;
             }
         }
         Ok(())

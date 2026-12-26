@@ -94,3 +94,29 @@ pub fn keyFromCycle(cycle: i32, maxCycle: i32) -> Result<i32, CycleLimit> {
     }
     Ok((magnitude << 1).wrapping_add(i32::from(cycle < 0)))
 }
+
+impl<T> crate::covariate::Covariate<T> for CycleCovariate {
+    const CLASS_NAME: &'static str = stringify!(CycleCovariate);
+    type Value = i32;
+    type Key = Result<i32, CycleLimit>;
+    type Formatted<'a> = String where Self: 'a;
+
+    fn recordValues<R: crate::standard_covariate_list::StandardRead<T>>(
+        &self,
+        read: &mut R,
+        recordIndelValues: bool,
+        add: impl FnMut(i32, i32, i32, i32) -> Result<(), R::Error>,
+    ) -> Result<(), R::Error> {
+        self.recordValues(&read.cycle_inputs()?, recordIndelValues, add)
+    }
+
+    fn formatKey(&self, key: i32) -> Self::Formatted<'_> {
+        Self::formatKey(key, |n| n.to_string())
+    }
+    fn keyFromValue(&self, value: &Self::Value) -> Self::Key {
+        self.keyFromValue(*value)
+    }
+    fn maximumKeyValue(&self) -> i32 {
+        self.maximumKeyValue()
+    }
+}

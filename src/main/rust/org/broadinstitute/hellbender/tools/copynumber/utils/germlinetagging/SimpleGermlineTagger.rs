@@ -30,11 +30,9 @@ pub fn tagTumorSegmentsWithGermlineActivity(
             "padding must be greater than or equal to zero.",
         ));
     }
-    if !(0.0..=1.0).contains(&reciprocalThreshold) {
-        return Err(illegalArgument(
-            "Reciprocal threshold must be between 0.0 and 1.0",
-        ));
-    }
+    crate::param_utils::inRange(
+        reciprocalThreshold, 0.0, 1.0, "Reciprocal threshold must be between 0.0 and 1.0",
+    )?;
     sortLocatablesBySequenceDictionary(&mut tumor, dictionary)?;
     sortLocatablesBySequenceDictionary(&mut normal, dictionary)?;
     if outputAnnotationName.as_units().is_empty() {

@@ -91,6 +91,7 @@ pub fn mainEntry() -> ExitCode {
             "CompareIntervalLists",
             "SplitIntervals",
             "LearnReadOrientationModel",
+            "CollectF1R2Counts",
             "VariantFiltration",
             "PrintFileDiagnostics",
             "GatherVcfsCloud", "TransferReadTags", "PostProcessReadsForRSEM", "PrintDistantMates",
@@ -124,6 +125,14 @@ pub fn mainEntry() -> ExitCode {
             #[cfg(feature = "gkl-bgzf")]
             "SVConcordance",
             #[cfg(feature = "gkl-bgzf")]
+            "GroupedSVCluster",
+            #[cfg(feature = "gkl-bgzf")]
+            "SVCluster",
+            #[cfg(feature = "gkl-bgzf")]
+            "JointGermlineCNVSegmentation",
+            #[cfg(feature = "gkl-bgzf")]
+            "FilterFuncotations",
+            #[cfg(feature = "gkl-bgzf")]
             "SVStratify",
             #[cfg(feature = "gkl-bgzf")]
             "CombineGVCFs",
@@ -139,9 +148,9 @@ pub fn mainEntry() -> ExitCode {
             "ReadAnonymizer",
             "CollectAllelicCounts",
             "CollectAllelicCountsSpark", "PrintVariantsSpark", "PrintReadsSpark", "SortSamSpark", "RevertSamSpark",
-            "MarkDuplicatesSpark",
+            "MarkDuplicatesSpark", "CompareDuplicatesSpark", "PileupSpark",
             "ExtractOriginalAlignmentRecordsByNameSpark",
-            "ExtractSVEvidenceSpark",
+            "CalcMetadataSpark", "ExtractSVEvidenceSpark",
             "ApplyBQSRSpark",
             "BaseRecalibratorSpark",
             "BQSRPipelineSpark",
@@ -218,6 +227,14 @@ pub fn mainEntry() -> ExitCode {
             #[cfg(feature = "gkl-bgzf")]
             "SVConcordance" => return crate::sv_concordance::run_os(args),
             #[cfg(feature = "gkl-bgzf")]
+            "GroupedSVCluster" => return crate::grouped_sv_cluster::run_os(args),
+            #[cfg(feature = "gkl-bgzf")]
+            "SVCluster" => return crate::sv_cluster::run_os(args),
+            #[cfg(feature = "gkl-bgzf")]
+            "JointGermlineCNVSegmentation" => return crate::joint_germline_cnv_segmentation::run_os(args),
+            #[cfg(feature = "gkl-bgzf")]
+            "FilterFuncotations" => return crate::filter_funcotations::run_os(args),
+            #[cfg(feature = "gkl-bgzf")]
             "SVStratify" => return crate::sv_stratify::run_os(args),
             #[cfg(feature = "gkl-bgzf")]
             "CombineGVCFs" => return crate::combine_gvcfs::run_os(args),
@@ -237,10 +254,10 @@ pub fn mainEntry() -> ExitCode {
             "CollectAllelicCountsSpark" => return crate::collect_allelic_counts_spark::run_os(args),
             "CountReadsSpark" | "CountBasesSpark" | "CountVariantsSpark" | "FlagStatSpark" | "PrintVariantsSpark"
             | "PrintReadsSpark" | "SortSamSpark" | "RevertSamSpark"
-            | "MarkDuplicatesSpark"
+            | "MarkDuplicatesSpark" | "CompareDuplicatesSpark" | "PileupSpark"
             | "ExtractOriginalAlignmentRecordsByNameSpark"
 
-            | "ExtractSVEvidenceSpark"
+            | "CalcMetadataSpark" | "ExtractSVEvidenceSpark"
             | "ApplyBQSRSpark"
             | "BaseRecalibratorSpark"
             | "BQSRPipelineSpark"
@@ -286,6 +303,7 @@ pub fn mainEntry() -> ExitCode {
             "CompareIntervalLists" => return crate::compare_interval_lists_native::run_os(args),
             "SplitIntervals" => return crate::split_intervals_native::run_os(args),
             "LearnReadOrientationModel" => return crate::learn_read_orientation_model_native::run_os(args),
+            "CollectF1R2Counts" => return crate::collect_f1r2_counts::run_os(args),
             "VariantFiltration" => return crate::variant_filtration::run_os(args),
             "PrintFileDiagnostics" => return crate::print_file_diagnostics_native::run_os(args),
             "CompareBaseQualities" => return crate::compare_base_qualities::run_cli_os(args),

@@ -11,7 +11,7 @@ use crate::{
 use ruhtsjdk::htsjdk::{
     io::{HtsPath, IOPath},
     samtools::{
-        util::{IOUtil, Interval, Locatable},
+        util::{BufferedLineReader, IOUtil, Interval, Locatable},
         SAMSequenceDictionary,
     },
     tribble::{
@@ -21,7 +21,7 @@ use ruhtsjdk::htsjdk::{
     variant::vcf::{VCFCodec, VCFHeader, VCFHeaderLineType},
 };
 use rupicard_barclay::argparser::command_line_argument_parser::{ArgumentSpec, ParsedArguments};
-use std::{io::{self, BufRead, BufReader}, sync::Arc};
+use std::{io, sync::Arc};
 
 #[derive(Default)]
 pub struct RequiredIntervalArgumentCollection<'a> {
@@ -284,6 +284,21 @@ fn featureFileToIntervals<C: AsciiFeatureCodec>(
     reader.close().map_err(user)
 }
 
+pub(crate) fn expandFile(
+    spec: &str,
+    dictionary: &SAMSequenceDictionary,
+) -> HtsResult<Option<Vec<String>>> {
+    // Avoid allocating a String or consulting the filesystem for a
+    // coordinate. Reuse the ordinary loader for both -L and -XL files.
+    let file = [".list", ".intervals", ".bed", ".interval_list", ".vcf",
+                ".bed.gz", ".interval_list.gz", ".vcf.gz"].iter().any(|suffix| {
+        spec.as_bytes()[spec.len().saturating_sub(suffix.len())..]
+            .eq_ignore_ascii_case(suffix.as_bytes())
+    });
+    file.then(|| expandIntervals(std::iter::once(spec), dictionary, false))
+        .transpose()
+}
+
 fn expandIntervals<'a>(
     specs: impl Iterator<Item = &'a str>,
     dictionary: &SAMSequenceDictionary,
@@ -328,17 +343,27 @@ fn expandIntervals<'a>(
                 sequence.getSequenceName().is_none_or(|name| !name.contains(':')));
             featureFileToIntervals(spec, VCFIntervalCodec::default(), dictionary, &mut intervals, joinAdjacent)?;
         } else {
-            for line in BufReader::new(IOUtil::openFileForReading(path).map_err(user)?).lines() {
-                let line = line.map_err(user)?;
-                let line = line.trim_matches(|c: char| c <= ' ');
-                if !line.is_empty() {
-                    intervals.push(line.to_string());
+            let file = IOUtil::openFileForReading(path)
+                .map_err(|_| user(format!("Error reading {}", source.getURIString())))?;
+            let mut reader = BufferedLineReader::new(file);
+            while let Some(line) = reader.readLine().map_err(|error| {
+                let text = error.to_string();
+                let reason = text.split(" (os error ").next().unwrap_or(&text);
+                user(format!(
+                    "File {} is malformed: Interval file could not be parsed as a GATK interval file caused by java.io.IOException: {reason}",
+                    source.getURIString()
+                ))
+            })? {
+                let trimmed = line.trim_matches(|c: char| c <= ' ');
+                if !trimmed.is_empty() {
+                    intervals.push(if trimmed.len() == line.len() { line } else { trimmed.to_owned() });
                 }
             }
         }
         if text && intervals.len() == before {
             return Err(user(format!(
-                "The interval file {spec} contains no intervals."
+                "File {} is malformed: It contains no intervals.",
+                source.getURIString()
             )));
         }
     }

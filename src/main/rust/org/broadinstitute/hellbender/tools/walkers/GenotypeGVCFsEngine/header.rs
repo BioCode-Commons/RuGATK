@@ -1,4 +1,4 @@
-//! GenotypeGVCFs header for the native germline path without dbSNP.
+//! GenotypeGVCFs header for the native germline path.
 #![allow(non_snake_case)]
 
 use crate::{
@@ -38,6 +38,14 @@ fn standardInfo(key: &str) -> HtsResult<VCFMetadataLine> {
 pub(crate) fn getVCFAnnotationDescriptions(
     annotations: &[InfoFieldAnnotation],
     keepCombined: bool,
+) -> HtsResult<Vec<VCFMetadataLine>> {
+    getVCFAnnotationDescriptionsWithGenotypes(annotations, keepCombined, true)
+}
+
+pub(crate) fn getVCFAnnotationDescriptionsWithGenotypes(
+    annotations: &[InfoFieldAnnotation],
+    keepCombined: bool,
+    alleleDepths: bool,
 ) -> HtsResult<Vec<VCFMetadataLine>> {
     use InfoFieldAnnotation::*;
     let mut lines = Vec::with_capacity(annotations.len() + 4);
@@ -151,6 +159,9 @@ pub(crate) fn getVCFAnnotationDescriptions(
     }
     // DepthPerAlleleBySample is the sole standard genotype annotation.
     // FORMAT descriptions follow the INFO descriptions, even without reads.
+    if !alleleDepths {
+        return Ok(lines);
+    }
     lines.push(
         VCFStandardHeaderLines::getFormatLine(VCFConstants::GENOTYPE_ALLELE_DEPTHS)
             .map_err(error)?
@@ -164,10 +175,24 @@ pub fn setupVCFWriter(
     input: &VCFHeader,
     annotations: &[InfoFieldAnnotation],
     keepCombined: bool,
+    alleleDepths: bool,
     annotateDiscovered: bool,
     defaultToolVCFHeaderLines: Vec<VCFMetadataLine>,
 ) -> HtsResult<VCFHeader> {
-    let descriptions = getVCFAnnotationDescriptions(annotations, keepCombined)?;
+    setupVCFWriterWithDbsnp(input, annotations, keepCombined, alleleDepths, annotateDiscovered,
+        defaultToolVCFHeaderLines, false)
+}
+
+pub(crate) fn setupVCFWriterWithDbsnp(
+    input: &VCFHeader,
+    annotations: &[InfoFieldAnnotation],
+    keepCombined: bool,
+    alleleDepths: bool,
+    annotateDiscovered: bool,
+    defaultToolVCFHeaderLines: Vec<VCFMetadataLine>,
+    dbsnp: bool,
+) -> HtsResult<VCFHeader> {
+    let descriptions = getVCFAnnotationDescriptionsWithGenotypes(annotations, keepCombined, alleleDepths)?;
     // GenotypingEngine.getAppropriateVCFInfoHeaders only tests NDA. The
     // allele-specific flag controls call attributes. The shared writer adds
     // AS_QUAL and AS_RAW_QUAL_APPROX only when keepCombined is enabled.
@@ -185,6 +210,6 @@ pub fn setupVCFWriter(
         descriptions,
         genotypingHeaders,
         keepCombined,
-        false,
+        dbsnp,
     )
 }

@@ -5,7 +5,7 @@ use crate::{
     failure::{Failure, HtsResult},
     feature_data_source_native::variant_track::FeatureDataSource,
     gatk_tool_native::sequences,
-    queryname_sam::{exception, getCommandLineWithSpecialArguments, run_cli_with_setup},
+    queryname_sam::{exception, getCommandLineWithPlugins, run_cli_with_setup},
     reference_context_native::ReferenceContext,
     required_interval_argument_collection::{checkIndex, resolveIntervals},
     sequence_dictionary_utils::validateDictionaries,
@@ -90,6 +90,11 @@ fn getCommandLine(
             continue;
         }
         for (value, tag) in args.values(name).iter().zip(args.tags(name)) {
+            // Barclay keeps the separator for a cleared scalar FeatureInput.
+            if name == "dbsnp" && value == "null" && tag.is_none() {
+                command.push(' ');
+                continue;
+            }
             let tag = tag.as_ref().map(|s| ParsedArgument::of(name, s)).transpose()
                 .map_err(|e| Failure(1, e.to_string()))?;
             command.push_str(" --");
@@ -106,7 +111,7 @@ fn getCommandLine(
                         command.push_str(&t.getDisplayString(""));
                     }
                 }
-                "aggregate" | "resource" | "germline-resource" | "mask" | "supporting-callsets"
+                "aggregate" | "resource" | "germline-resource" | "mask" | "supporting-callsets" | "dbsnp"
                 | "concordance" | "discordance" | "recal-file" => {
                     if let Some(t) = &tag {
                         command.push_str(&t.name);
@@ -121,7 +126,9 @@ fn getCommandLine(
                 | "min-power" | "global-prior-snp" | "global-prior-indel" | "de-novo-prior"
                 | "mendelian-violation-qual-threshold" | "max-fraction-filtered-genotypes"
                 | "min-fraction-filtered-genotypes" | "max-nocall-fraction"
-                | "select-random-fraction" | "remove-fraction-genotypes" => {
+                | "select-random-fraction" | "remove-fraction-genotypes"
+                | "min-sample-set-fraction-overlap" | "defragmentation-padding-fraction"
+                | "clustering-interval-overlap" | "clustering-size-similarity" => {
                     let number = double::parseDouble(&JStr::from(value.as_str()))
                         .map_err(|e| Failure(1, e.to_string()))?;
                     command.push_str(&double::toString(number));
@@ -134,6 +141,7 @@ fn getCommandLine(
                 | "max-indel-size" | "min-indel-size" | "max-filtered-genotypes"
                 | "min-filtered-genotypes" | "max-nocall-number"
                 | "min-base-quality-cutoff" | "max-validation-normal-count"
+                | "autosomal-ref-copy-number" | "clustering-breakend-window" | "minimum-qs-score"
                 | "maximum-number-of-unlabeled-variants" | "reservoir-sampling-random-seed"
                 | "max-leading-bases" | "max-indel-length" | "num-reference-samples-if-no-call" | "break-bands-at-multiples-of"
                 | "max-alternate-alleles" | "max-genotype-count" => {
@@ -160,10 +168,19 @@ fn getCommandLine(
         ("sites-only-vcf-output", Some("false")), ("tmp-dir", None),
     ]);
     // The SpecialArgumentsCollection precedes verbosity and QUIET in the default list.
-    let mut command = getCommandLineWithSpecialArguments(&command, args, &defaults, true);
-    if tool == "CombineGVCFs" {
-        command.push_str(" --disable-tool-default-annotations false --enable-all-annotations false --allow-old-rms-mapping-quality-annotation-data false");
-    }
+    let plugins: &[(&str, Option<&str>)] = if tool == "CombineGVCFs" {
+        &[
+            ("annotation", None),
+            ("annotations-to-exclude", None),
+            ("annotation-group", None),
+            ("disable-tool-default-annotations", Some("false")),
+            ("enable-all-annotations", Some("false")),
+            ("allow-old-rms-mapping-quality-annotation-data", Some("false")),
+        ]
+    } else {
+        &[]
+    };
+    let command = getCommandLineWithPlugins(&command, args, &defaults, true, plugins);
     Ok(command)
 }
 

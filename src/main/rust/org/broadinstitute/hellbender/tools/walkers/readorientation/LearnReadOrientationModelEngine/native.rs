@@ -76,7 +76,7 @@ impl LearnReadOrientationModelEngine {
     }
 
     fn computeResponsibilities(&self, refAllele:Nucleotide, altAllele:Nucleotide,
-                               key:usize, logPrior:&Counts) -> HtsResult<Counts> {
+                               key:usize, logPrior:&Counts, givenNotHomRef:bool) -> HtsResult<Counts> {
         let (af, f1) = &self.likelihoods[key];
         let mut row = [f64::NEG_INFINITY; NUM_STATES];
         if altAllele != refAllele {
@@ -89,8 +89,34 @@ impl LearnReadOrientationModelEngine {
             let i = s.ordinal();
             row[i] = logPrior[i] + term + f1[2];
         }
+        if givenNotHomRef {
+            row[ArtifactState::HOM_REF.ordinal()]=f64::NEG_INFINITY;
+        }
         normalizeFromLogToLinearSpace(&mut row,self.log)?;
         Ok(row)
+    }
+
+    /// Inference on a called variant conditions on a non-reference genotype.
+    /// The EM loop above and below still includes HOM_REF during training.
+    pub(crate) fn computeResponsibilitiesForVariant(&mut self, refAllele:Nucleotide,
+             altAllele:Nucleotide, altDepth:i32, altF1R2Depth:i32, depth:i32,
+             artifactPrior:&Counts)->HtsResult<Counts> {
+        ArtifactState::getRefToRefArtifacts(refAllele)?;
+        let mut logPrior=[f64::NEG_INFINITY;NUM_STATES];
+        for state in ArtifactState::getStates() {
+            if state.isArtifact() && (state.getAltAlleleOfArtifact()!=altAllele || refAllele==altAllele) {
+                continue;
+            }
+            let index=state.ordinal();
+            let value=artifactPrior[index];
+            if !(0.0..=1.0).contains(&value) {
+                return Err(exception("java.lang.IllegalArgumentException",
+                    format!("statePrior must be a probability but got {value:.6}")));
+            }
+            logPrior[index]=(self.log)(value);
+        }
+        let id=self.prepare(depth,altDepth,altF1R2Depth)?;
+        self.computeResponsibilities(refAllele,altAllele,id,&logPrior,true)
     }
 
     // Keep each histogram reduction independent, as in MathUtils.sumArrayFunction.
@@ -98,7 +124,7 @@ impl LearnReadOrientationModelEngine {
     fn takeEstep(&self, refAllele:Nucleotide, matrix:&Matrix, logPrior:&Counts) -> HtsResult<Counts> {
         let mut effective = [0.;NUM_STATES];
         for &(id, alt, count) in matrix {
-            let row = self.computeResponsibilities(refAllele,alt,id,logPrior)?;
+            let row = self.computeResponsibilities(refAllele,alt,id,logPrior,false)?;
             for (total,value) in effective.iter_mut().zip(row) {
                 *total += count * value;
             }
@@ -128,9 +154,9 @@ impl LearnReadOrientationModelEngine {
         }
         let maxDepth = self.maxDepth as usize;
         let mut refs = Matrix::new();
-        for (i,&count) in reference.iter().take(maxDepth).enumerate() {
+        for (depth,&count) in reference.iter().enumerate().skip(1).take(maxDepth) {
             if count != 0. {
-                refs.push((self.prepare(i as i32+1,0,0)?,refAllele,count));
+                refs.push((self.prepare(depth as i32,0,0)?,refAllele,count));
             }
         }
         let mut design = Matrix::with_capacity(records.len());
@@ -142,9 +168,9 @@ impl LearnReadOrientationModelEngine {
         for h in singletons {
             let mut bins = Matrix::new();
             let f1 = i32::from(h.orientation == ReadOrientation::F1R2);
-            for (i,&count) in h.bins.iter().take(maxDepth).enumerate() {
+            for (depth,&count) in h.bins.iter().enumerate().skip(1).take(maxDepth) {
                 if count != 0. {
-                    bins.push((self.prepare(i as i32+1,1,f1)?,h.alt,count));
+                    bins.push((self.prepare(depth as i32,1,f1)?,h.alt,count));
                 }
             }
             histograms.push(bins);

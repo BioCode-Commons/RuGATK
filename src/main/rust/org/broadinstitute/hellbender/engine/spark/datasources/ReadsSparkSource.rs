@@ -113,6 +113,47 @@ impl ReadsSparkSource {
         self.reader.hasIndex()
     }
 
+    pub(crate) fn fixPartitionsIfQueryGrouped(
+        &self,
+    ) -> Option<crate::spark_utils::QueryGroupedPartitions> {
+        self.readNameGrouped.then(Default::default)
+    }
+
+    /// Local Disq input splits. Hadoop folds tails of at most ten percent
+    /// into the previous split, while NIO emits the final partial split.
+    pub(crate) fn bamPartitionLayout(length: u64, split: i32, nio: bool) -> (u64, usize) {
+        let size = match (nio, split) {
+            (true, n) if n > 0 => n as u64,
+            (true, _) => 128 << 20,
+            (false, n) if n > 0 => (n as u64).min(32 << 20),
+            (false, _) => 32 << 20,
+        };
+        let adjusted = if nio {
+            length
+        } else {
+            length.saturating_sub(size / 10)
+        };
+        (size, adjusted.div_ceil(size).max(1) as usize)
+    }
+
+    /// Keep the physical split number even for splits with no BGZF block
+    /// start. BAM virtual offsets store the block address in their high bits.
+    pub(crate) fn bamPartitionIndex(
+        read: &SAMRecord,
+        split: u64,
+        count: usize,
+    ) -> HtsResult<usize> {
+        if count == 1 {
+            return Ok(0);
+        }
+        let offset = read
+            .getFileSource()
+            .and_then(|source| source.getFilePointer())
+            .ok_or_else(|| Failure(69, "Missing BAM source offset for Spark partition".into()))?
+            .getFirstOffset() as u64;
+        Ok(((offset >> 16) / split).min((count - 1) as u64) as usize)
+    }
+
     // Disq splits BAM at the first complete record in a BGZF block
     // beginning in each file split. Only consumers preserving partition
     // boundaries need the source virtual offsets on each record.

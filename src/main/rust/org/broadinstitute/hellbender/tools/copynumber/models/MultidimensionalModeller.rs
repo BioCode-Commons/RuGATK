@@ -6,6 +6,7 @@ use crate::{
     allele_fraction_prior::AlleleFractionPrior,
     allelic_count_collection::AllelicCountCollection,
     copy_number_argument_validation_utils::illegalArgument,
+    param_utils,
     copy_ratio::CopyRatio,
     copy_ratio_collection::CopyRatioCollection,
     copy_ratio_modeller::CopyRatioModeller,
@@ -64,11 +65,9 @@ impl<'a> MultidimensionalModeller<'a> {
                 numBurnInAlleleFraction,
             ),
         ] {
-            if burn < 0 {
-                return Err(illegalArgument(format!(
-                    "Number of burn-in {kind} samples must be non-negative."
-                )));
-            }
+            param_utils::isPositiveOrZero(
+                burn, format_args!("Number of burn-in {kind} samples must be non-negative."),
+            )?;
             if burn >= n {
                 return Err(illegalArgument(format!("Number of {kind} samples must be greater than number of burn-in {kind} samples.")));
             }
@@ -89,9 +88,7 @@ impl<'a> MultidimensionalModeller<'a> {
         {
             eprintln!("WARN  CopyNumberArgumentValidationUtils - Sequence dictionaries do not match across all inputs.");
         }
-        if segments.size() == 0 {
-            return Err(illegalArgument("Number of segments must be positive."));
-        }
+        param_utils::isPositive(segments.size(), "Number of segments must be positive.")?;
         let mut model = Self {
             denoisedCopyRatios,
             copyRatioMidpointOverlapDetector: denoisedCopyRatios.getMidpointOverlapDetector()?,
@@ -165,20 +162,19 @@ impl<'a> MultidimensionalModeller<'a> {
         smoothingCredibleIntervalThresholdCopyRatio: f64,
         smoothingCredibleIntervalThresholdAlleleFraction: f64,
     ) -> HtsResult<()> {
-        if maxNumSmoothingIterations < 0 {
-            return Err(illegalArgument(
-                "The maximum number of smoothing iterations must be non-negative.",
-            ));
-        }
+        param_utils::isPositiveOrZero(
+            maxNumSmoothingIterations,
+            "The maximum number of smoothing iterations must be non-negative.",
+        )?;
         // 4.7 checks the copy-ratio threshold here despite the wording.
-        if !(smoothingCredibleIntervalThresholdCopyRatio >= 0.0) {
-            return Err(illegalArgument(
-                "The number of smoothing iterations per fit must be non-negative.",
-            ));
-        }
-        if !(smoothingCredibleIntervalThresholdAlleleFraction >= 0.0) {
-            return Err(illegalArgument("The allele-fraction credible-interval threshold for segmentation smoothing must be non-negative."));
-        }
+        param_utils::isPositiveOrZero(
+            smoothingCredibleIntervalThresholdCopyRatio,
+            "The number of smoothing iterations per fit must be non-negative.",
+        )?;
+        param_utils::isPositiveOrZero(
+            smoothingCredibleIntervalThresholdAlleleFraction,
+            "The allele-fraction credible-interval threshold for segmentation smoothing must be non-negative.",
+        )?;
         for i in 1..=maxNumSmoothingIterations {
             let previous = self.modeledSegments.len();
             let refit = numSmoothingIterationsPerFit > 0 && i % numSmoothingIterationsPerFit == 0;

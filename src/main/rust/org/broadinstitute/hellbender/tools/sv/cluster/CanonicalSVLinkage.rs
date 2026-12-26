@@ -72,11 +72,19 @@ pub(crate) fn areClusterable(
     b: &Call,
     args: &Args,
 ) -> HtsResult<Option<CanonicalLinkageResult>> {
+    areClusterableWithMode(a, b, args, false)
+}
+pub(crate) fn areClusterableWithMode(
+    a: &Call,
+    b: &Call,
+    args: &Args,
+    clusterDelWithDup: bool,
+) -> HtsResult<Option<CanonicalLinkageResult>> {
     let isSimple = |t| matches!(t, Type::CNV | Type::DEL | Type::DUP);
     if !(a.svType == b.svType && a.subtype == b.subtype
         || isSimple(a.svType)
             && isSimple(b.svType)
-            && (a.svType == Type::CNV || b.svType == Type::CNV))
+            && (clusterDelWithDup || a.svType == Type::CNV || b.svType == Type::CNV))
     {
         return Ok(None);
     }

@@ -39,6 +39,7 @@ const DECLARATIONS: &[(&str, Option<&str>)] = &[
     ("genomicsdb-use-gcs-hdfs-connector", Some("false")),
     ("only-output-calls-starting-in-intervals", Some("false")),
     ("force-output-intervals", None),
+    ("dbsnp", None),
     ("variant", None),
     ("variant-output-filtering", None),
     ("intervals", None),
@@ -49,6 +50,7 @@ const DECLARATIONS: &[(&str, Option<&str>)] = &[
     ("interval-merging-rule", Some("ALL")),
     ("input", None),
     ("read-validation-stringency", Some("SILENT")),
+    ("read-index", None),
     ("reference", None),
     ("sequence-dictionary", None),
     ("seconds-between-progress-updates", Some("10.0")),
@@ -78,7 +80,9 @@ const DECLARATIONS: &[(&str, Option<&str>)] = &[
     ("gcs-max-retries", Some("20")),
     ("gcs-project-for-requester-pays", Some("")),
     ("disable-tool-default-read-filters", Some("false")),
+    ("keep-specific-combined-raw-annotation", None),
     ("annotation", None),
+    ("annotations-to-exclude", None),
     ("annotation-group", None),
     ("disable-tool-default-annotations", Some("false")),
     ("enable-all-annotations", Some("false")),
@@ -108,13 +112,54 @@ pub(super) fn get_default_tool_vcf_header_lines(
             continue;
         }
         // Barclay joins explicit arguments with spaces. An explicitly
-        // cleared Mode contributes an empty entry, keeping its separator.
-        if name == "variant-output-filtering" && args.get(name).is_none() {
+        // cleared scalar contributes an empty entry, keeping its separator.
+        if matches!(name, "variant-output-filtering" | "dbsnp" | "read-validation-stringency")
+            && args.get(name).is_none()
+            && args.tags(name).first().is_none_or(Option::is_none)
+        {
             command.push(' ');
+            continue;
+        }
+        // Barclay expands path lists for reading while retaining the
+        // original filenames in the command displayed in the VCF header.
+        if matches!(name, "input" | "read-index") && args.values(name).is_empty() {
+            command.push(' ');
+            continue;
+        }
+        if matches!(name, "input" | "read-index")
+            && args.occurrences().any(|(key, raw)| {
+                key == name && raw.is_some_and(|v| v.ends_with(".list") || v.ends_with(".args"))
+            })
+        {
+            for (_, raw) in args.occurrences().filter(|(key, _)| *key == name) {
+                command.push_str(" --");
+                command.push_str(name);
+                command.push(' ');
+                command.push_str(raw.unwrap_or_default());
+            }
             continue;
         }
         for (i, value) in args.values(name).iter().enumerate() {
             let tag = args.tags(name).get(i).and_then(|s| s.as_deref());
+            if name == "dbsnp" {
+                use rupicard_barclay::argparser::tagged_argument_parser::ParsedArgument;
+                use ruhtsjdk::htsjdk::io::{HtsPath, IOPath};
+                let tag = tag.map(|s| ParsedArgument::of(name, s)).transpose()
+                    .map_err(|e| crate::failure::Failure(1, e.to_string()))?;
+                command.push_str(" --");
+                if let Some(tag) = tag {
+                    command.push_str(&tag.getDisplayString(name));
+                    command.push(' ');
+                    command.push_str(&tag.name);
+                    command.push(':');
+                } else {
+                    command.push_str(name);
+                    command.push(' ');
+                }
+                let path = HtsPath::new(value).map_err(super::error)?;
+                command.push_str(path.getURIPath().unwrap_or(value));
+                continue;
+            }
             command.push_str(" --");
             command.push_str(name);
             if let Some(t) = tag {

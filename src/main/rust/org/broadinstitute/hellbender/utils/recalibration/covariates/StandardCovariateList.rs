@@ -2,6 +2,7 @@
 #![allow(non_snake_case)]
 use crate::{
     context_covariate::ContextCovariate,
+    covariate::Covariate,
     cycle_covariate::{CycleCovariate, CycleLimit, ReadCycle},
     per_read_covariate_matrix::{MatrixError, MatrixStorage, PerReadCovariateMatrix},
     quality_score_covariate::QualityScoreCovariate,
@@ -39,15 +40,6 @@ pub struct StandardCovariateList<T> {
     pub context: ContextCovariate,
     pub cycle: CycleCovariate,
 }
-fn quality<E: From<MatrixError>>(data: &[u8], index: i32) -> Result<i8, E> {
-    data.get(index as usize).map(|&v| v as i8).ok_or_else(|| {
-        MatrixError::IndexOutOfBounds {
-            index,
-            length: data.len(),
-        }
-        .into()
-    })
-}
 impl<T: Eq + Hash + Clone> StandardCovariateList<T> {
     pub const SIZE: i32 = 4;
     pub fn populatePerReadCovariateMatrix<
@@ -66,53 +58,16 @@ impl<T: Eq + Hash + Clone> StandardCovariateList<T> {
     {
         for i in 0..Self::SIZE {
             table.setCovariateIndex(i);
-            let mut add = |m, ins, del, offset| {
+            let add = |m, ins, del, offset| {
                 table
                     .addCovariate(m, ins, del, offset, storage)
                     .map_err(R::Error::from)
             };
             match i {
-                0 => {
-                    let id = read.group_identifier()?;
-                    self.read_group.recordValues(
-                        &id,
-                        || read.length(),
-                        recordIndelValues,
-                        &mut add,
-                    )?;
-                }
-                1 => {
-                    let input = read.quality_inputs(recordIndelValues)?;
-                    let indels = input.indels.as_ref().map(|q| {
-                        move |i| {
-                            Ok((
-                                quality::<R::Error>(&q.insertion, i)?,
-                                quality::<R::Error>(&q.deletion, i)?,
-                            ))
-                        }
-                    });
-                    QualityScoreCovariate::recordValues(
-                        input.count,
-                        |i| quality::<R::Error>(&input.bases, i),
-                        indels,
-                        &mut add,
-                    )?;
-                }
-                2 => {
-                    let input = read.context_inputs()?;
-                    self.context.record_values_with_strand(
-                        input.original_length,
-                        input.stranded_clipped_bases.as_ref(),
-                        || read.context_reverse(),
-                        recordIndelValues,
-                        &mut add,
-                    )?;
-                }
-                _ => {
-                    let input = read.cycle_inputs()?;
-                    self.cycle
-                        .recordValues(&input, recordIndelValues, &mut add)?;
-                }
+                0 => Covariate::<T>::recordValues(&self.read_group, read, recordIndelValues, add)?,
+                1 => Covariate::<T>::recordValues(&QualityScoreCovariate, read, recordIndelValues, add)?,
+                2 => Covariate::<T>::recordValues(&self.context, read, recordIndelValues, add)?,
+                _ => Covariate::<T>::recordValues(&self.cycle, read, recordIndelValues, add)?,
             }
         }
         Ok(())

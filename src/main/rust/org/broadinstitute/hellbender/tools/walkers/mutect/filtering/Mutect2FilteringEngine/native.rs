@@ -109,3 +109,43 @@ pub fn posteriorProbabilityOfError(
     normalizeFromLogToLinearSpace(&mut posterior, crate::somatic_clustering_model::ln)?;
     Ok(posterior[1])
 }
+
+impl Mutect2FilteringEngine {
+    pub fn weightedAverageOfTumorAFs(&self, vc: &VariantContext) -> HtsResult<Vec<f64>> {
+        let mut totalWeight = 0.;
+        let mut afs = vec![0.; vc.getAlternateAlleles().len()];
+        for g in vc.getGenotypes().iterator().map_err(internal)? {
+            if !self.isTumor(g) {
+                continue;
+            }
+            let ad = g.getAD().ok_or_else(|| {
+                exception(
+                    "java.lang.IllegalArgumentException",
+                    "the input array cannot be null",
+                )
+            })?;
+            let weight = ad.iter().copied().map(i64::from).sum::<i64>() as f64;
+            totalWeight += weight;
+            let sample = crate::variant_context_getters_native::getAttributeAsDoubleArray(
+                g,
+                keys::ALLELE_FRACTION_KEY,
+                0.,
+            )?
+            .unwrap_or_else(|| vec![0.]);
+            if sample.len() != afs.len() {
+                return Err(exception(
+                    "java.lang.IllegalArgumentException",
+                    "Arrays must have same length",
+                ));
+            }
+            for (a, v) in afs.iter_mut().zip(sample) {
+                *a += v * weight;
+            }
+        }
+        let scale = 1. / totalWeight;
+        for x in &mut afs {
+            *x *= scale;
+        }
+        Ok(afs)
+    }
+}

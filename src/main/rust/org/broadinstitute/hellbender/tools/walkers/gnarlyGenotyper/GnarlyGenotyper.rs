@@ -11,6 +11,7 @@ use crate::{
     genomicsdb_options::{GenomicsDBArgumentCollection, GenomicsDBOptions},
     genotype_gvcfs_header_native::getVCFAnnotationDescriptions,
     gnarly_genotyper_engine::GnarlyGenotyperEngine,
+    joint_arguments::dbsnp_argument_collection::{DbsnpArgumentCollection, ARGUMENT, DBSNP_LONG_NAME},
     reference_context_native::ReferenceContext,
     required_interval_argument_collection::resolveIntervals,
     simple_interval::{Locatable, SimpleInterval},
@@ -24,7 +25,7 @@ use ruhtsjdk::htsjdk::variant::{
     variantcontext::{writer::VariantContextWriter, VariantContext, VariantContextBuilder},
     vcf::{
         VCFFilterHeaderLine, VCFHeader, VCFHeaderLineCount, VCFHeaderLineType as Type,
-        VCFInfoHeaderLine,
+        VCFInfoHeaderLine, VCFReader, VCFStandardHeaderLines,
     },
 };
 use rupicard_barclay::argparser::command_line_argument_parser::{
@@ -48,6 +49,7 @@ const FIELDS: &[Spec<'static>] = &[
     Spec::new("max-alternate-alleles", "", false, false),
     Spec::new("max-genotype-count", "", false, false),
     Spec::new("genomicsdb-use-bcf-codec", "", true, false),
+    ARGUMENT,
 ];
 const DECLARATIONS: &[(&str, Option<&str>)] = &[
     ("output", None),
@@ -77,9 +79,14 @@ const DECLARATIONS: &[(&str, Option<&str>)] = &[
     ("genomicsdb-use-bcf-codec", Some("false")),
     ("genomicsdb-shared-posixfs-optimizations", Some("false")),
     ("genomicsdb-use-gcs-hdfs-connector", Some("false")),
+    (DBSNP_LONG_NAME, None),
 ];
 
-fn setupVCFWriter(input: &VCFHeader, args: &ParsedArguments) -> HtsResult<(VCFHeader, VCFHeader)> {
+fn setupVCFWriter(
+    input: &VCFHeader,
+    args: &ParsedArguments,
+    dbsnp: &DbsnpArgumentCollection,
+) -> HtsResult<(VCFHeader, VCFHeader)> {
     let mut lines = input.getMetaDataInInputOrder();
     getDefaultToolVCFHeaderLines(&mut lines, args, "GnarlyGenotyper", DECLARATIONS)?;
     lines.retain(|line| !line.getKey().starts_with("GVCFBlock"));
@@ -137,6 +144,11 @@ fn setupVCFWriter(input: &VCFHeader, args: &ParsedArguments) -> HtsResult<(VCFHe
    ] {
      lines.push(VCFInfoHeaderLine::new(key,VCFHeaderLineCount::A,t,description).map_err(internal)?.into());
    }
+    }
+    // GnarlyGenotyper declares membership on both outputs. Its per-site
+    // engine does not annotate the records against this feature source.
+    if dbsnp.dbsnp.is_some() {
+        lines.push(VCFStandardHeaderLines::getInfoLine("DB").map_err(internal)?.clone().into());
     }
     let mut samples = input.getGenotypeSamples().to_vec();
     samples.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
@@ -224,6 +236,7 @@ fn execute(args: &ParsedArguments) -> HtsResult<()> {
         .unwrap_or(1024);
     let reference = ReferenceContext::new(Path::new(referenceName))?;
     let dict = reference.getSequenceDictionary()?.clone();
+    let dbsnp = DbsnpArgumentCollection::new(args)?;
     let specs = args
         .values("intervals")
         .iter()
@@ -248,6 +261,11 @@ fn execute(args: &ParsedArguments) -> HtsResult<()> {
     };
     let input = walker.getHeaderForVariants()?;
     if !enabled(args, "disable-sequence-dictionary-validation", false) {
+        if let Some(features) = dbsnp.getSequenceDictionary()? {
+            crate::sequence_dictionary_utils::validateDictionaries(
+                "reference", &sequences(&dict)?, "features", &features, false,
+            )?;
+        }
         if let Some(d) = input.getSequenceDictionary().map_err(internal)? {
             crate::sequence_dictionary_utils::validateDictionaries(
                 "reference",
@@ -268,7 +286,7 @@ fn execute(args: &ParsedArguments) -> HtsResult<()> {
     let merged = enabled(args, "merge-input-intervals", false)
         .then(|| transformTraversalIntervals(&intervals))
         .transpose()?;
-    let (header, dbHeader) = setupVCFWriter(&input, args)?;
+    let (header, dbHeader) = setupVCFWriter(&input, args, &dbsnp)?;
     let mut writer = VariantWalkerBase::createVCFWriterWithDictionary(
         args,
         &mut Some(dict.clone()),
@@ -314,6 +332,9 @@ fn execute(args: &ParsedArguments) -> HtsResult<()> {
     closed?;
     closedDB?;
     closedInput?;
+    if let Some(mut source) = dbsnp.dbsnp {
+        source.reader.close().map_err(internal)?;
+    }
     closedReference
 }
 

@@ -87,6 +87,10 @@ mod required_stratification;
 mod standard_stratification;
 #[path = "stratifications/manager/Stratifier.rs"]
 mod stratifier;
+#[path = "stratifications/manager/StratNode.rs"]
+mod strat_node;
+#[path = "stratifications/manager/StratNodeIterator.rs"]
+mod strat_node_iterator;
 #[path = "stratifications/manager/StratificationManager.rs"]
 mod manager;
 #[path = "evaluators/MendelianViolationEvaluator.rs"]

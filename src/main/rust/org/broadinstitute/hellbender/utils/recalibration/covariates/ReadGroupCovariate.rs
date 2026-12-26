@@ -97,3 +97,30 @@ impl<T: Eq + Hash + Clone> ReadGroupCovariate<T> {
         Ok(())
     }
 }
+
+impl<T: Eq + Hash + Clone> crate::covariate::Covariate<T> for ReadGroupCovariate<T> {
+    const CLASS_NAME: &'static str = stringify!(ReadGroupCovariate);
+    type Value = T;
+    type Key = i32;
+    type Formatted<'a> = Result<&'a T, MissingKey> where Self: 'a;
+
+    fn recordValues<R: crate::standard_covariate_list::StandardRead<T>>(
+        &self,
+        read: &mut R,
+        recordIndelValues: bool,
+        add: impl FnMut(i32, i32, i32, i32) -> Result<(), R::Error>,
+    ) -> Result<(), R::Error> {
+        let id = read.group_identifier()?;
+        self.recordValues(&id, || read.length(), recordIndelValues, add)
+    }
+
+    fn formatKey(&self, key: i32) -> Self::Formatted<'_> {
+        self.formatKey(key)
+    }
+    fn keyFromValue(&self, value: &Self::Value) -> Self::Key {
+        self.keyFromValue(value)
+    }
+    fn maximumKeyValue(&self) -> i32 {
+        self.maximumKeyValue()
+    }
+}

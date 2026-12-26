@@ -1,22 +1,32 @@
 //! Column alignment and maximum width for formatted BQSR fields.
 #![allow(non_snake_case)]
 use crate::gatk_report_column_format::GATKReportColumnFormat;
+use crate::gatk_report_data_type::GATKReportDataType;
 use rupicard_jdk::java::lang::{double::parseDouble, j_str::JStr};
 
 pub(crate) struct GATKReportColumn<'a> {
     pub(crate) name: &'a str,
-    pub(crate) format: &'a str,
+    format: &'a str,
+    dataType: GATKReportDataType,
     pub(crate) columnFormat: GATKReportColumnFormat,
 }
 impl<'a> GATKReportColumn<'a> {
-    pub(crate) fn new(name: &'a str, format: &'a str) -> Self {
+    pub(crate) fn new(name: &'a str, format: &'a str, dataType: GATKReportDataType) -> Self {
         Self {
             name,
             format,
+            dataType,
             columnFormat: GATKReportColumnFormat {
                 width: name.encode_utf16().count(),
                 right: true,
             },
+        }
+    }
+    pub(crate) fn getFormat(&self) -> &str {
+        if self.dataType == GATKReportDataType::Unknown {
+            "%s"
+        } else {
+            self.format
         }
     }
     fn isRightAlign(value: &str) -> bool {

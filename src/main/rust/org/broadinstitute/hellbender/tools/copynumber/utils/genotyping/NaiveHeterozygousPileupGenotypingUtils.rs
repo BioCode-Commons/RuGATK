@@ -7,6 +7,7 @@ use crate::{
     failure::HtsResult,
     gatk_tool_native::sequences,
     locatable_metadata::LocatableMetadata,
+    param_utils,
     sequence_dictionary_utils::{compareDictionaries, SequenceDictionaryCompatibility},
     simple_interval::SimpleInterval,
     simple_interval_collection::SimpleIntervalCollection,
@@ -109,26 +110,19 @@ pub fn genotypeHets(
             "The collection is empty: collection must not be null or empty.",
         ));
     }
-    if minTotalAlleleCountCase < 0 {
-        return Err(illegalArgument(
-            "Minimum total allele count for the case sample must be positive or zero.",
-        ));
-    }
-    if minTotalAlleleCountNormal < 0 {
-        return Err(illegalArgument(
-            "Minimum total allele count for the normal sample must be positive or zero.",
-        ));
-    }
-    if !genotypingHomozygousLogRatioThreshold.is_finite() {
-        return Err(illegalArgument(
-            "Genotyping homozygous log-ratio threshold must be finite.",
-        ));
-    }
-    if !(0.0..=1.0).contains(&genotypingBaseErrorRate) {
-        return Err(illegalArgument(
-            "Genotyping base-error rate must be in [0, 1].",
-        ));
-    }
+    param_utils::isPositiveOrZero(
+        minTotalAlleleCountCase,
+        "Minimum total allele count for the case sample must be positive or zero.",
+    )?;
+    param_utils::isPositiveOrZero(
+        minTotalAlleleCountNormal,
+        "Minimum total allele count for the normal sample must be positive or zero.",
+    )?;
+    param_utils::isFinite(
+        genotypingHomozygousLogRatioThreshold,
+        "Genotyping homozygous log-ratio threshold must be finite.",
+    )?;
+    param_utils::inRange(genotypingBaseErrorRate, 0.0, 1.0, "Genotyping base-error rate must be in [0, 1].")?;
     validateSites(
         allelicCountsPerSample,
         normalAllelicCounts,

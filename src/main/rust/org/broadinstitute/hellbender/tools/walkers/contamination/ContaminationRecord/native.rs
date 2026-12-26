@@ -27,3 +27,9 @@ pub(crate) fn writeToFile(
     writeln!(out, "\t{}\t{}", double::toString(contamination), double::toString(error)).map_err(io)?;
     out.flush().map_err(io)
 }
+
+pub(crate) fn readFromFile(path:&Path)->HtsResult<Vec<(String,f64,f64)>>{
+    crate::table_reader_native::TableReader::new(path)?.toList(|line|Ok((
+        line.get("sample")?.to_owned(),line.getDouble("contamination")?,line.getDouble("error")?
+    )))
+}

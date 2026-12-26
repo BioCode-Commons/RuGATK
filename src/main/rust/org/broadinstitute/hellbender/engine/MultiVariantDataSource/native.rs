@@ -284,12 +284,12 @@ impl MultiVariantDataSource {
 // heap between consecutive starts, so changing a prior start can change the
 // first observed alternate allele at a later locus.
 type Records<'a> = Box<dyn Iterator<Item = io::Result<VariantContext>> + 'a>;
-type Record = Rc<io::Result<VariantContext>>;
-struct Source<'a>(std::iter::Peekable<Records<'a>>);
+type Record = (usize, Rc<io::Result<VariantContext>>);
+struct Source<'a>(std::iter::Peekable<Records<'a>>, usize);
 impl Iterator for Source<'_> {
     type Item = Record;
     fn next(&mut self) -> Option<Record> {
-        self.0.next().map(Rc::new)
+        self.0.next().map(|record| (self.1, Rc::new(record)))
     }
 }
 impl CloseableIterator for Source<'_> {
@@ -301,75 +301,48 @@ impl CloseableIterator for Source<'_> {
     }
 }
 
-// Each query cursor borrows the reader. For a disjoint interval list,
-// release a bounded window before advancing the reader to the next query.
-// Keep a single heap across windows. Filter overlapping leading records
-// already seen at a previous window/interval, as FeatureDataSource does.
-fn windowed<'a>(reader: &'a mut VCFFileReader, ranges: &'a [SimpleInterval]) -> Records<'a> {
-    let mut next = 0;
-    let mut lower = None;
-    let mut records = Vec::new().into_iter();
-    Box::new(std::iter::from_fn(move || loop {
-        if let Some(vc) = records.next() {
-            return Some(vc);
-        }
-        let range = ranges.get(next)?;
-        let start = lower.unwrap_or_else(|| range.getStart());
-        let end = start.saturating_add(2047).min(range.getEnd());
-        let prev = next.checked_sub(1).and_then(|i| ranges.get(i));
-        let mut cursor = match reader.query(range.getContig(), start, end) {
-            Ok(cursor) => cursor,
-            Err(e) => {
-                next = ranges.len();
-                return Some(Err(e));
-            }
-        };
-        records = cursor
-            .by_ref()
-            .filter(|r| {
-                r.as_ref().map_or(true, |vc| {
-                    if lower.is_some() {
-                        return vc.getStart() >= start;
-                    }
-                    !prev.is_some_and(|p| {
-                        p.getContig() == vc.getContig()
-                            && vc.getStart() <= p.getEnd()
-                            && vc.getEnd() >= p.getStart()
-                    })
-                })
-            })
-            .collect::<Vec<_>>()
-            .into_iter();
-        cursor.close();
-        if end == range.getEnd() {
-            next += 1;
-            lower = None;
-        } else {
-            lower = Some(end + 1);
-        }
-    }))
-}
-
 pub(crate) fn getMergedIteratorFromDataSources(
     readers: &mut [VCFFileReader],
     dictionary: &SAMSequenceDictionary,
     intervals: Option<&[SimpleInterval]>,
     startsOnly: bool,
-    mut apply: impl FnMut(&mut Vec<VariantContext>) -> HtsResult<()>,
+    apply: impl FnMut(&mut Vec<VariantContext>) -> HtsResult<()>,
+) -> HtsResult<()> {
+    getMergedIteratorWithSource(
+        readers,
+        dictionary,
+        intervals,
+        startsOnly,
+        |_, vc| vc,
+        apply,
+    )
+}
+
+// Keep the source index alongside the record while merging. It does not
+// participate in the ordering or require rebuilding the VariantContext.
+pub(crate) fn getMergedIteratorWithSource<T>(
+    readers: &mut [VCFFileReader],
+    dictionary: &SAMSequenceDictionary,
+    intervals: Option<&[SimpleInterval]>,
+    startsOnly: bool,
+    project: impl Fn(usize, VariantContext) -> T,
+    mut apply: impl FnMut(&mut Vec<T>) -> HtsResult<()>,
 ) -> HtsResult<()> {
     let mut sources = Vec::with_capacity(readers.len());
-    for reader in readers {
+    for (source, reader) in readers.iter_mut().enumerate() {
         let records: Records<'_> = match intervals {
             None => reader.iterator().map_err(user)?,
             Some([range]) => reader
                 .query(range.getContig(), range.getStart(), range.getEnd())
                 .map_err(user)?,
-            Some(ranges) => windowed(reader, ranges),
+            Some(ranges) => Box::new(crate::feature_interval_iterator_native::queryVariants(
+                reader, ranges,
+            )),
         };
-        sources.push(Source(records.peekable()));
+        sources.push(Source(records.peekable(), source));
     }
     let key = |vc: &VariantContext| (dictionary.getSequenceIndex(vc.getContig()), vc.getStart());
-    let compare = |a: &Record, b: &Record| match (a.as_ref(), b.as_ref()) {
+    let compare = |a: &Record, b: &Record| match (a.1.as_ref(), b.1.as_ref()) {
         (Ok(x), Ok(y)) => key(x).cmp(&key(y)) as i32,
         _ => 0,
     };
@@ -385,11 +358,14 @@ pub(crate) fn getMergedIteratorFromDataSources(
     // MergingIterator only retains the most recently returned record.
     // At each new position the preceding group is uniquely owned.
     let mut emit = |group: &mut Vec<Record>| -> HtsResult<()> {
-        for value in group.drain(..) {
-            records.push(match Rc::try_unwrap(value) {
-                Ok(result) => result.map_err(user)?,
-                Err(value) => value.as_ref().as_ref().map_err(user)?.clone(),
-            });
+        for (index, value) in group.drain(..) {
+            records.push(project(
+                index,
+                match Rc::try_unwrap(value) {
+                    Ok(result) => result.map_err(user)?,
+                    Err(value) => value.as_ref().as_ref().map_err(user)?.clone(),
+                },
+            ));
         }
         apply(&mut records)?;
         records.clear();
@@ -397,7 +373,7 @@ pub(crate) fn getMergedIteratorFromDataSources(
     };
     for record in merged {
         let record = record.map_err(user)?;
-        let vc = record.as_ref().as_ref().map_err(user)?;
+        let vc = record.1.as_ref().as_ref().map_err(user)?;
         let at = key(vc);
         if at.0 < 0 {
             return Err(user(format!(

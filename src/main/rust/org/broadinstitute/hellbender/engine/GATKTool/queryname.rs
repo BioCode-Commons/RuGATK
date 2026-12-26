@@ -142,6 +142,18 @@ pub(crate) fn getCommandLineWithSpecialArguments(
     declarations: &[(&str, Option<&str>)],
     specialArgumentsFirst: bool,
 ) -> String {
+    getCommandLineWithPlugins(tool, args, declarations, specialArgumentsFirst, &[])
+}
+
+/// Annotation descriptor fields follow the command and read-filter fields.
+/// Barclay still serializes all explicit values before any defaults.
+pub(crate) fn getCommandLineWithPlugins(
+    tool: &str,
+    args: &ParsedArguments<'_>,
+    declarations: &[(&str, Option<&str>)],
+    specialArgumentsFirst: bool,
+    plugins: &[(&str, Option<&str>)],
+) -> String {
     let mut command = tool.to_owned();
     let mut defaults = String::new();
     let active = |name: &str| {
@@ -238,7 +250,7 @@ pub(crate) fn getCommandLineWithSpecialArguments(
             "read-filter-max-hmer",
             active("FlowBasedTPAttributeValidReadFilter").then_some("12"),
         ),
-    ]) {
+    ]).chain(plugins.iter().copied()) {
         let values = args.values(key);
         if values.is_empty() {
             if let Some(value) = default {

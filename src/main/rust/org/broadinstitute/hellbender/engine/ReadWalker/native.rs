@@ -411,7 +411,7 @@ pub(crate) fn open_reader(
 
 fn open_source(
     source: &HtsPath,
-    input: &str,
+    _input: &str,
     index: Option<&str>,
     reference: Option<&Path>,
     stringency: &str,
@@ -427,8 +427,8 @@ fn open_source(
     let path = source.toPath().map_err(input_error)?;
     if !path.exists() {
         return Err(input_error(format!(
-            "Couldn't read file. Error was: {input} with exception: Cannot read non-existent file: {}",
-            source.getURIString()
+            "Couldn't read file. Error was: {} with exception: Cannot read non-existent file: {}",
+            path.display(), source.getURIString()
         )));
     }
     if !source.isBam() && !source.isSam() && !has_cram {
@@ -456,7 +456,22 @@ fn open_source(
         let index = HtsPath::new(index).map_err(input_error)?;
         let index = index.toPath().map_err(input_error)?;
         resource.indexPath(index);
-        let reader = factory.openResource(resource).map_err(bad_record)?;
+        let reader = factory.openResource(resource).map_err(|err| {
+            // HTSJDK opens the explicit CRAM index during reader creation.
+            // Leave BAM's lazy index behavior and other I/O errors untouched.
+            use ruhtsjdk::htsjdk::samtools::{SamReaderError, SamReaderFactoryError};
+            if has_cram
+                && matches!(&err, SamReaderFactoryError::Reader(SamReaderError::Io(io))
+                    if io.kind() == std::io::ErrorKind::NotFound)
+                && matches!(index.try_exists(), Ok(false))
+            {
+                return bad_record(format!(
+                    "htsjdk.samtools.util.RuntimeIOException: java.io.FileNotFoundException: {} (No such file or directory)",
+                    index.display()
+                ));
+            }
+            bad_record(err)
+        })?;
         // Java File.lastModified() returns 0 for a missing explicit index.
         // Existing stale indices are handled by RuHTSJDK. An unbounded
         // iterator still works and only an actual query needs the file.

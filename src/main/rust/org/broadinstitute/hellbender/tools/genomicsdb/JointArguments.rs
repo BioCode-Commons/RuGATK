@@ -13,6 +13,11 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::sync::OnceLock;
 
+#[path = "../../cmdline/argumentcollections/DbsnpArgumentCollection.rs"]
+pub(crate) mod dbsnp_argument_collection;
+#[path = "../../cmdline/argumentcollections/OptionalReadInputArgumentCollection.rs"]
+mod optional_read_input_argument_collection;
+
 type Spec = ArgumentSpec<'static>;
 const fn flag(name: &'static str, short: &'static str) -> Spec {
     Spec::new(name, short, true, false)
@@ -35,7 +40,7 @@ const COMMON: &[Spec] = &[
     value("interval-padding", "ip"),
     value("interval-exclusion-padding", "ixp"),
     value("interval-merging-rule", "imr"),
-    list("input", "I").taggable(),
+    optional_read_input_argument_collection::INPUT,
     value("read-validation-stringency", "VS"),
     list("read-index", "read-index").taggable(),
     value("reference", "R").taggable(),
@@ -165,7 +170,7 @@ const GENOTYPE: &[Spec] = &[
     flag("genomicsdb-use-bcf-codec", ""),
     flag("only-output-calls-starting-in-intervals", ""),
     list("force-output-intervals", "").suppress_file_expansion(),
-    value("dbsnp", "D").taggable(),
+    dbsnp_argument_collection::ARGUMENT,
     value("variant", "V"),
     value("variant-output-filtering", ""),
     list(
@@ -344,13 +349,8 @@ impl JointArguments {
     /// OptionalReadInputArgumentCollection.getReadPathSpecifiers. The read
     /// inputs are independent of -V and retain declaration order and tags.
     pub fn read_paths(&self) -> impl ExactSizeIterator<Item = SourcePath<'_>> + '_ {
-        self.values("input")
-            .iter()
-            .zip(self.tags("input"))
-            .map(|(raw, tag)| SourcePath {
-                raw,
-                tag: tag.as_deref(),
-            })
+        optional_read_input_argument_collection::OptionalReadInputArgumentCollection::new(&self.parsed)
+            .getReadPathSpecifiers()
     }
     /// SequenceDictionaryValidationArgumentCollection.StandardValidationCollection.
     /// Disabling compatibility checks does not skip loading a specified dictionary
@@ -455,6 +455,14 @@ const IMPORT_OPTIONS: &[&str] = &[
     "verbosity",
 ];
 const GENOTYPE_OPTIONS: &[&str] = &[
+    #[cfg(feature = "jvm-free")]
+    "read-index",
+    #[cfg(feature = "jvm-free")]
+    "read-validation-stringency",
+    #[cfg(feature = "jvm-free")]
+    "disable-bam-index-caching",
+    #[cfg(feature = "gkl-bgzf")]
+    dbsnp_argument_collection::DBSNP_LONG_NAME,
     "tmp-dir",
     "use-jdk-deflater",
     "use-jdk-inflater",
@@ -483,6 +491,12 @@ const GENOTYPE_OPTIONS: &[&str] = &[
     "only-output-calls-starting-in-intervals",
     "annotation",
     "annotation-group",
+    #[cfg(feature = "jvm-free")]
+    "keep-specific-combined-raw-annotation",
+    #[cfg(feature = "jvm-free")]
+    "annotations-to-exclude",
+    #[cfg(feature = "jvm-free")]
+    "disable-tool-default-annotations",
     "include-non-variant-sites",
     "keep-combined-raw-annotations",
     "max-alternate-alleles",
@@ -686,6 +700,15 @@ fn parse_import(p: &ParsedArguments<'_>) -> Result<ImportOptions, ArgumentError>
 }
 
 fn parse_genotype(p: &ParsedArguments<'_>) -> Result<GenotypeOptions, ArgumentError> {
+    if let Some(raw) = p.get("read-validation-stringency") {
+        if !matches!(raw, "STRICT" | "LENIENT" | "SILENT" | "null") {
+            return Err(ArgumentError::bad(
+                "read-validation-stringency",
+                raw,
+                format!("'{raw}' is not a valid value for ValidationStringency. Allowed values are Possible values: {{STRICT, LENIENT, SILENT}} "),
+            ));
+        }
+    }
     let name = "standard-min-confidence-threshold-for-calling";
     let standard_confidence_for_calling = match p.get(name) {
         None => 30.0,

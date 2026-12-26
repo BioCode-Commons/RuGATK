@@ -1,7 +1,7 @@
 //! LearnReadOrientationModel on the count archives emitted by CollectF1R2Counts.
 #![allow(non_snake_case)]
 #[path="archive.rs"]
-mod archive;
+pub(crate) mod archive;
 
 use crate::{
     alt_site_record::AltSiteRecord, artifact_prior::{ArtifactPrior,COLUMNS},
@@ -76,13 +76,16 @@ fn readMetricsFile(samples:&mut BTreeMap<String,Sample>,data:&[u8],reference:boo
         } else {
             require(histograms.contains_key(label),&format!("Missing histogram header for: {label}"))?;
         }
-        let bins=histograms.entry(label.to_owned()).or_default();
-        // The collector prefills every depth. Retain the highest observed bin
-        // even if the modelling --max-depth is smaller than the collector's.
+        // Index positive bins by their actual depth. A nonpositive collector
+        // cap produces a single bin outside the EM range. It still contributes
+        // to getSumOfValues() and must not hide missing columns in the other
+        // histogram when the archive presents the reference histogram first.
+        let bins=histograms.entry(label.to_owned()).or_insert_with(||vec![0.0]);
         for (i,b) in h.values().enumerate() {
             let n=b.getValue();
-            require(*b.getId()==i as i32+1 && n.is_finite() && n>=0.,"Invalid F1R2 histogram bin")?;
-            if i>=bins.len() {bins.push(n)} else {bins[i]+=n}
+            let depth=(*b.getId()).max(0) as usize;
+            require(depth<=bins.len() && (depth==i+1 || (depth==0 && i==0)) && n.is_finite() && n>=0.,"Invalid F1R2 histogram bin")?;
+            if depth==bins.len() {bins.push(n)} else {bins[depth]+=n}
         }
     }
     Ok(())

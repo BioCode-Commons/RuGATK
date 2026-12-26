@@ -17,7 +17,7 @@ use rupicard_barclay::argparser::tagged_argument_parser::ParsedArgument;
 mod event;
 use event::Event;
 
-pub(super) struct VariantOverlapAnnotator {
+pub(crate) struct VariantOverlapAnnotator {
     tracks: Vec<(String, FeatureDataSource)>,
     target: Vec<Event>,
     source: Vec<Event>,
@@ -37,7 +37,7 @@ impl VariantOverlapAnnotator {
         Ok(inputs)
     }
 
-    pub(super) fn new(args: &ParsedArguments, inputs: Vec<FeatureDataSource>) -> HtsResult<Self> {
+    pub(crate) fn new(args: &ParsedArguments, inputs: Vec<FeatureDataSource>) -> HtsResult<Self> {
         let mut names = Vec::new();
         for (raw, tag) in args.values(COMP).iter().zip(args.tags(COMP)) {
             let name = if let Some(t) = tag {
@@ -74,7 +74,7 @@ impl VariantOverlapAnnotator {
         Ok(())
     }
 
-    pub(super) fn annotateOverlaps(&mut self, vc: VC) -> HtsResult<VC> {
+    pub(crate) fn annotateOverlaps(&mut self, vc: VC) -> HtsResult<VC> {
         if self.tracks.is_empty() { return Ok(vc); }
         Self::splitVariantContextToEvents(&vc, &mut self.target)?;
         // Reuse the DB lookup for annotateRsID and the DB overlap flag.
@@ -134,7 +134,7 @@ impl VariantOverlapAnnotator {
         Ok(())
     }
 
-    pub(super) fn close(&mut self) -> HtsResult<()> {
+    pub(crate) fn close(&mut self) -> HtsResult<()> {
         for (_, track) in &mut self.tracks { track.reader.close().map_err(user)?; }
         Ok(())
     }

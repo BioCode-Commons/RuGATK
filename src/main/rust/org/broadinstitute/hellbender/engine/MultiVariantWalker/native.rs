@@ -142,6 +142,39 @@ impl MultiVariantWalker {
     pub(crate) fn getBestAvailableSequenceDictionary(&self) -> &SAMSequenceDictionary {
         &self.dictionary
     }
+    pub(crate) fn getTraversalIntervals(&self) -> &[SimpleInterval] {
+        self.ranges.as_deref().unwrap_or_default()
+    }
+    // The merged metadata header itself carries no samples for multiple
+    // sources. GATK maintains a separate sorted set from all source headers.
+    pub(crate) fn getSamplesForVariants(&self) -> Vec<String> {
+        let mut samples: Vec<_> = self
+            .readers
+            .iter()
+            .flat_map(|reader| reader.getFileHeader().getGenotypeSamples().iter().cloned())
+            .collect();
+        samples.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+        samples.dedup();
+        samples
+    }
+    pub(crate) fn traverseWithSource(
+        &mut self,
+        mut apply: impl FnMut(usize, VC) -> HtsResult<()>,
+    ) -> HtsResult<()> {
+        crate::multi_variant_data_source_native::getMergedIteratorWithSource(
+            &mut self.readers,
+            &self.dictionary,
+            self.ranges.as_deref(),
+            false,
+            |index, vc| (index, vc),
+            |records| {
+                for (index, record) in records.drain(..) {
+                    apply(index, record)?;
+                }
+                Ok(())
+            },
+        )
+    }
     pub(crate) fn traverse(&mut self, mut apply: impl FnMut(VC) -> HtsResult<()>) -> HtsResult<()> {
         getMergedIteratorFromDataSources(
             &mut self.readers,

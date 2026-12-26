@@ -5,12 +5,14 @@ use crate::{
     base_utils::{basesAreEqual, isRegularBase, simpleReverseComplement},
     cigar_builder::CigarBuilder,
     clipping_op_native::{converted, elements},
-    context_covariate::{contextFromKey, ContextCovariate, ContextSize},
+    context_covariate::{ContextCovariate, ContextSize},
+    covariate::Covariate,
     covariate_key_cache::CovariateKeyCache,
-    cycle_covariate::{cycleFromKey, CycleCovariate, CycleLimit, ReadCycle},
+    cycle_covariate::{CycleCovariate, CycleLimit, ReadCycle},
     event_type::EventType,
     failure::{Failure, HtsResult},
     gatk_report::GATKReport,
+    nested_integer_array::NestedIntegerArray,
     per_read_covariate_matrix::{MatrixError, MatrixStorage},
     quantization_info::QuantizationInfo,
     queryname_sam::{exception, sam_error},
@@ -29,7 +31,7 @@ use crate::{
     variant_walker::native::user,
 };
 use ruhtsjdk::htsjdk::samtools::{CigarOperator, SAMFileHeader, SAMRecord, SAMUtils};
-use std::{borrow::Cow, cell::Cell, collections::BTreeMap, rc::Rc};
+use std::{borrow::Cow, cell::Cell, rc::Rc};
 use EventType::{BASE_DELETION, BASE_INSERTION, BASE_SUBSTITUTION};
 
 impl From<MatrixError> for Failure {
@@ -176,40 +178,9 @@ impl StandardRead<String> for Read<'_> {
     }
 }
 
-// Frequently used context and cycle keys are small. For long contexts
-// reserve only entries that occur, never all 4^context_size combinations.
-#[derive(Default)]
-struct Counts {
-    small: Vec<Option<RecalDatum>>,
-    large: BTreeMap<i32, Option<RecalDatum>>,
-}
-impl Counts {
-    fn slot(&mut self, key: i32) -> &mut Option<RecalDatum> {
-        if key < 4096 {
-            let i = key as usize;
-            if i >= self.small.len() {
-                self.small.resize(i + 1, None);
-            }
-            &mut self.small[i]
-        } else {
-            self.large.entry(key).or_default()
-        }
-    }
-    fn entries(self) -> impl Iterator<Item = (i32, RecalDatum)> {
-        self.small
-            .into_iter()
-            .enumerate()
-            .map(|(i, v)| (i as i32, v))
-            .chain(self.large)
-            .filter_map(|(k, v)| v.map(|d| (k, d)))
-    }
-}
-#[derive(Default)]
-struct Quality {
-    score: Option<RecalDatum>,
-    optional: [Counts; 2],
-}
-pub(crate) struct Tables(Vec<Quality>);
+// StandardCovariateList: 94 quality scores, three EventType values, and
+// the two additional covariates (context and cycle).
+pub(crate) struct Tables(NestedIntegerArray<RecalDatum, 94, 3, 2>);
 impl Tables {
     // RecalibrationTables.inPlaceCombine visits matching leaves before
     // collapsing qualities to read groups. Keep the conversion through
@@ -222,12 +193,12 @@ impl Tables {
                 *slot = Some(source);
             }
         }
-        for (target, row) in self.0.iter_mut().zip(other.0) {
+        for (target, row) in self.0.rowsMut().zip(other.0.rows()) {
             if let Some(score) = row.score {
                 merge(&mut target.score, score);
             }
             for (dest, counts) in target.optional.iter_mut().zip(row.optional) {
-                for (key, datum) in counts.entries() {
+                for (key, datum) in counts.getAllLeaves() {
                     merge(dest.slot(key), datum);
                 }
             }
@@ -243,6 +214,7 @@ impl TableAccess for Tables {
     fn getTable(&self, index: i32) -> HtsResult<usize> {
         Ok(index as usize)
     }
+    #[inline]
     fn update(&mut self, table: usize, keys: &[i32], qual: i8, error: f64) -> HtsResult<()> {
         let group = keys[0];
         let q = keys[1];
@@ -250,11 +222,10 @@ impl TableAccess for Tables {
             return Err(user("Invalid read group or reported quality."));
         }
         let event = keys[keys.len() - 1] as usize;
-        let row = &mut self.0[(group as usize * 94 + q as usize) * 3 + event];
         let target = if table == 1 {
-            &mut row.score
+            self.0.get3Keys(group as usize, q as usize, event)
         } else {
-            row.optional[table - 2].slot(keys[2])
+            self.0.get4Keys(table - 2, group as usize, q as usize, keys[2], event)
         };
         increment_or_create(target, qual, error).map_err(Failure::from)
     }
@@ -321,11 +292,7 @@ impl<'a> BaseRecalibrationEngine<'a> {
             baq: args.enableBAQ.then(|| crate::baq::BAQ::new(args.BAQGOP)),
             covariates,
             keyCache: CovariateKeyCache::default(),
-            tables: Tables(
-                (0..groups.len() * 94 * 3)
-                    .map(|_| Quality::default())
-                    .collect(),
-            ),
+            tables: Tables(NestedIntegerArray::new(groups.len())),
             skip: Vec::new(),
             errors: Default::default(),
             defaultQualities: Vec::new(),
@@ -575,11 +542,7 @@ impl<'a> BaseRecalibrationEngine<'a> {
         updates.updateRecalTablesForRead(length, &info, &matrix, &mut Storage)
     }
     pub(crate) fn takeTables(&mut self) -> Tables {
-        let empty = Tables(
-            (0..self.tables.0.len())
-                .map(|_| Quality::default())
-                .collect(),
-        );
+        let empty = Tables(NestedIntegerArray::new(self.tables.0.getDimensions()[0]));
         std::mem::replace(&mut self.tables, empty)
     }
     pub(crate) fn setTables(&mut self, tables: Tables) {
@@ -587,14 +550,15 @@ impl<'a> BaseRecalibrationEngine<'a> {
     }
     pub(crate) fn finalizeData(self) -> HtsResult<GATKReport> {
         let mut tables: [ReportTable; 3] = Default::default();
-        for (i, row) in self.tables.0.into_iter().enumerate() {
+        let context = &self.covariates.context;
+        let cycle = &self.covariates.cycle;
+        let contextName = <ContextCovariate as Covariate>::parseNameForReport();
+        let cycleName = <CycleCovariate as Covariate>::parseNameForReport();
+        for (i, row) in self.tables.0.rows().enumerate() {
             let Some(score) = row.score else { continue };
             let event = ['M', 'I', 'D'][i % 3];
             let q = (i / 3 % 94) as u8;
-            let group = self
-                .covariates
-                .read_group
-                .formatKey((i / (94 * 3)) as i32)
+            let group = Covariate::formatKey(&self.covariates.read_group, (i / (94 * 3)) as i32)
                 .map_err(user)?;
             let key = |quality: u8, covariateValue: String, covariateName: &str| ReportKey {
                 readGroup: group.encode_utf16().collect(),
@@ -611,11 +575,15 @@ impl<'a> BaseRecalibrationEngine<'a> {
                 .or_insert(score);
             tables[1].insert(key(q, String::new(), ""), score);
             let [contexts, cycles] = row.optional;
-            for (v, d) in contexts.entries() {
-                tables[2].insert(key(q, contextFromKey(v).map_err(user)?, "Context"), d);
+            for (v, d) in contexts.getAllLeaves() {
+                let value = Covariate::<String>::formatKey(context, v)
+                    .map_err(user)?
+                    .ok_or_else(|| user("Missing context in recalibration table."))?;
+                tables[2].insert(key(q, value, contextName), d);
             }
-            for (v, d) in cycles.entries() {
-                tables[2].insert(key(q, cycleFromKey(v).to_string(), "Cycle"), d);
+            for (v, d) in cycles.getAllLeaves() {
+                let value = Covariate::<String>::formatKey(cycle, v);
+                tables[2].insert(key(q, value, cycleName), d);
             }
         }
         if self.baq.is_some() {

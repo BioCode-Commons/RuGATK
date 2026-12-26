@@ -909,3 +909,70 @@ pub(crate) mod pileup {
         }))
     }
 }
+
+/// Index the first allele list in the second after extending shorter REF
+/// representations. createAlleleMapping omits the REF entry and any symbolic
+/// ALT that cannot be extended. Java therefore uses a null key in both cases.
+#[cfg(feature = "jvm-free")]
+pub fn alleleIndices(alleles1: &[Allele], alleles2: &[Allele]) -> HtsResult<Vec<Option<usize>>> {
+    use crate::{copy_number_argument_validation_utils::illegalArgument, queryname_sam::exception};
+    use std::borrow::Cow;
+
+    let (Some(ref1), Some(ref2)) = (alleles1.first(), alleles2.first()) else {
+        return Err(illegalArgument(
+            "alleles lists must at least contain a reference allele.",
+        ));
+    };
+    if !ref1.isReference() || !ref2.isReference() {
+        return Err(illegalArgument(
+            "First allele in each list must be reference.",
+        ));
+    }
+    let commonRef=match ref1.length().cmp(&ref2.length()){
+   std::cmp::Ordering::Less=>ref2,
+   std::cmp::Ordering::Equal if ref1!=ref2=>return Err(exception(
+      "java.lang.IllegalStateException",
+      format!("The provided reference alleles do not appear to represent the same position, {ref1} vs. {ref2}"),
+   )),
+   _=>ref1,
+ };
+    fn createAlleleMapping<'a>(
+        common: &Allele,
+        input: &'a [Allele],
+    ) -> HtsResult<Vec<Option<Cow<'a, Allele>>>> {
+        let mut result = Vec::with_capacity(input.len());
+        result.push(None);
+        let suffix = &common.getBases()[input[0].length() as usize..];
+        for a in &input[1..] {
+            result.push(if suffix.is_empty() || a == &Allele::SPAN_DEL {
+                Some(Cow::Borrowed(a))
+            } else if a.isSymbolic() || a.isReference() {
+                None
+            } else {
+                Some(Cow::Owned(
+                    Allele::extend(a, suffix).map_err(|e| Failure(3, e.to_string()))?,
+                ))
+            });
+        }
+        Ok(result)
+    }
+    let left = createAlleleMapping(commonRef, alleles1)?;
+    let right = createAlleleMapping(commonRef, alleles2)?;
+    let mut commonToIndex2 = HashMap::with_capacity(right.len());
+    for (n, a) in right.iter().enumerate() {
+        if let Some(previous) = commonToIndex2.insert(a.as_deref(), n) {
+            let name = a
+                .as_deref()
+                .map(ToString::to_string)
+                .unwrap_or_else(|| "null".to_string());
+            return Err(exception(
+                "java.lang.IllegalStateException",
+                format!("Duplicate key {name} (attempted merging values {previous} and {n})"),
+            ));
+        }
+    }
+    Ok(left
+        .iter()
+        .map(|a| commonToIndex2.get(&a.as_deref()).copied())
+        .collect())
+}

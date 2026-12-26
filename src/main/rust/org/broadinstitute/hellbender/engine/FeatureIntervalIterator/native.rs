@@ -4,6 +4,7 @@
 use crate::{failure::HtsResult, simple_interval::SimpleInterval, variant_walker::native::user};
 use ruhtsjdk::htsjdk::{
     samtools::util::IOUtil,
+    variant::{variantcontext::VariantContext, vcf::{VCFFileReader, VCFReader}},
     tribble::{
         index::{Index, IndexFactory},
         readers::TabixReader,
@@ -22,6 +23,65 @@ pub fn featureIsNovel(
     end: i32,
 ) -> bool {
     previous.is_none_or(|q| q.getContig() != contig || q.getEnd() < start || end < q.getStart())
+}
+
+/// One borrowed query cursor per interval, retained between calls to next.
+/// The compiler-generated state machine keeps that borrow scoped to the
+/// current interval. This is a synchronous iterator, with no worker threads
+/// or external executor. Each suspension delivers exactly one record.
+pub(crate) fn queryVariants<'a>(
+    reader: &'a mut VCFFileReader,
+    intervals: &'a [SimpleInterval],
+) -> impl Iterator<Item = std::io::Result<VariantContext>> + 'a {
+    use std::{
+        cell::Cell,
+        future::{poll_fn, Future},
+        rc::Rc,
+        task::{Context, Poll, Waker},
+    };
+    let pending = Rc::new(Cell::new(None));
+    let output = Rc::clone(&pending);
+    let mut producer = Box::pin(async move {
+        let mut previous = None;
+        for interval in intervals {
+            let mut cursor = reader.query(
+                interval.getContig(), interval.getStart(), interval.getEnd(),
+            )?;
+            for result in cursor.by_ref() {
+                let record = result?;
+                if !featureIsNovel(previous, record.getContig(), record.getStart(), record.getEnd()) {
+                    continue;
+                }
+                let mut next = Some(record);
+                poll_fn(|context| {
+                    if let Some(record) = next.take() {
+                        output.set(Some(record));
+                        context.waker().wake_by_ref();
+                        Poll::Pending
+                    } else {
+                        Poll::Ready(())
+                    }
+                }).await;
+            }
+            cursor.close();
+            previous = Some(interval);
+        }
+        Ok::<(), std::io::Error>(())
+    });
+    let mut done = false;
+    std::iter::from_fn(move || {
+        if done {
+            return None;
+        }
+        let mut context = Context::from_waker(Waker::noop());
+        match producer.as_mut().poll(&mut context) {
+            Poll::Pending => pending.take().map(Ok),
+            Poll::Ready(status) => {
+                done = true;
+                status.err().map(Err)
+            }
+        }
+    })
 }
 
 pub fn queryText<T>(

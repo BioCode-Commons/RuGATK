@@ -431,9 +431,9 @@ fn open_source(
             path.display(), source.getURIString()
         )));
     }
-    if !source.isBam() && !source.isSam() && !has_cram {
-        return Err(unsupported("inputs other than BAM, SAM and CRAM"));
-    }
+    // ReadsPathDataSource delegates format detection to SamReaderFactory.
+    // In particular, gzip SAM and extensionless inputs are identified by
+    // their contents. Keep GATKTool's CRAM reference check above.
     let mut factory = SamReaderFactory::makeDefault();
     if let Some(config) = crate::config_factory_native::getGATKConfig() {
         factory.setUseAsyncIo(config.get("samjdk.use_async_io_read_samtools") == "true");

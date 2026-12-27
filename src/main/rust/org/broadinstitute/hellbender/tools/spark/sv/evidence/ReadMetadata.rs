@@ -366,7 +366,7 @@ impl<W: Write> KryoOutput<W> {
             used: 0,
         }
     }
-    fn flush(&mut self) -> std::io::Result<()> {
+    pub(crate) fn flush(&mut self) -> std::io::Result<()> {
         self.stream.write_all(&self.bytes[..self.used])?;
         self.used = 0;
         Ok(())
@@ -380,8 +380,16 @@ impl<W: Write> KryoOutput<W> {
         self.used += data.len();
         Ok(())
     }
-    fn writeInt(&mut self, value: i32) -> std::io::Result<()> {
+    pub(crate) fn writeInt(&mut self, value: i32) -> std::io::Result<()> {
         self.fixed(&value.to_be_bytes())
+    }
+    pub(crate) fn writeBytes(&mut self, data: &[u8]) -> std::io::Result<()> {
+        if data.len() >= self.bytes.len() {
+            self.flush()?;
+            self.stream.write_all(data)
+        } else {
+            self.fixed(data)
+        }
     }
     fn writeLong(&mut self, value: i64) -> std::io::Result<()> {
         self.fixed(&value.to_be_bytes())
@@ -408,7 +416,7 @@ impl<W: Write> KryoOutput<W> {
         }
         self.fixed(&prefix[..n])
     }
-    fn writeString(&mut self, text: Option<&str>) -> std::io::Result<()> {
+    pub(crate) fn writeString(&mut self, text: Option<&str>) -> std::io::Result<()> {
         let Some(s) = text else {
             return self.fixed(&[0x80]);
         };

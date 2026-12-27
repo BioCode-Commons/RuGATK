@@ -16,6 +16,19 @@ use rupicard_jdk::java::lang::math::{min_f64, round_f64};
 
 const THRESHOLD_FOR_ALLELE_COUNT_CONVERGENCE: f64 = 0.1;
 
+// Math.min(0, x) preserves negative zero and propagates NaN.
+#[inline]
+pub(crate) fn minimumZero(x: f64) -> f64 {
+    min_f64(0.0, x)
+}
+
+// The reference count at index zero is discarded by Arrays.copyOfRange.
+// Round only the retained counts, narrowing the Java long to int afterwards.
+#[inline]
+pub(crate) fn integerAltAlleleCounts(alleleCounts: &[f64]) -> Vec<i32> {
+    alleleCounts[1..].iter().map(|&x| round_f64(x) as i32).collect()
+}
+
 fn error(e: impl ToString) -> Failure {
     Failure(3, e.to_string())
 }
@@ -391,7 +404,7 @@ impl AlleleFrequencyCalculator {
             let mut probability = |subset: &[usize]| -> HtsResult<f64> {
                 values.clear();
                 values.extend(subset.iter().map(|&i| posteriors[i]));
-                Ok(min_f64(0.0, self.math.log10SumLog10(&values)?))
+                Ok(minimumZero(self.math.log10SumLog10(&values)?))
             };
             if span.is_some() {
                 noVariant += probability(&sets.nonVariant)?;
@@ -409,7 +422,7 @@ impl AlleleFrequencyCalculator {
         Ok(AFCalculationResult {
             exp: self.math.exp,
             allelesUsedInGenotyping: alleles,
-            alleleCountsOfMLE: counts[1..].iter().map(|&x| round_f64(x) as i32).collect(),
+            alleleCountsOfMLE: integerAltAlleleCounts(&counts),
             log10PosteriorOfNoVariant: noVariant,
             log10pRefByAllele: zero[1..].to_vec(),
         })
@@ -483,8 +496,8 @@ impl AlleleFrequencyCalculator {
             if span {
                 // All three states contain only reference and spanning deletion.
                 // Only 00 lacks the deletion itself.
-                noVariant += min_f64(0.0, math.log10SumLog10(&p)?);
-                absent += min_f64(0.0, p[0] + 0.0);
+                noVariant += minimumZero(math.log10SumLog10(&p)?);
+                absent += minimumZero(p[0] + 0.0);
             } else {
                 noVariant += p[0];
             }
@@ -495,7 +508,7 @@ impl AlleleFrequencyCalculator {
         Ok(AFCalculationResult {
             exp: self.math.exp,
             allelesUsedInGenotyping: alleles,
-            alleleCountsOfMLE: vec![round_f64(counts[1]) as i32],
+            alleleCountsOfMLE: integerAltAlleleCounts(&counts),
             log10PosteriorOfNoVariant: noVariant,
             log10pRefByAllele: vec![if span { absent } else { noVariant }],
         })

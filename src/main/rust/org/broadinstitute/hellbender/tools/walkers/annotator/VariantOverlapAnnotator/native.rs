@@ -5,7 +5,7 @@ use crate::{
     gatk_variant_context_utils_native::splitVariantContextToBiallelics,
     genotype_assignment_method::GenotypeAssignmentMethod,
     queryname_sam::exception,
-    variant_walker_base_native::DEFAULT_DRIVING_VARIANTS_LOOKAHEAD_BASES,
+    variant_walker_base_native::{featureTagName, DEFAULT_DRIVING_VARIANTS_LOOKAHEAD_BASES},
 };
 use ruhtsjdk::htsjdk::{
     io::{HtsPath, IOPath},
@@ -30,7 +30,7 @@ impl VariantOverlapAnnotator {
     pub(super) fn tracks(args: &ParsedArguments) -> HtsResult<Vec<FeatureDataSource>> {
         let mut inputs = Vec::new();
         for (raw, tag) in args.values(COMP).iter().zip(args.tags(COMP)) {
-            inputs.push(FeatureDataSource::new(raw, tag.as_deref())?);
+            inputs.push(FeatureDataSource::new(raw, tag.as_deref().map(featureTagName))?);
         }
         Ok(inputs)
     }

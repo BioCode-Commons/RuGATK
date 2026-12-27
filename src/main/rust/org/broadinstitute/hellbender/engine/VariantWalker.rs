@@ -6,7 +6,7 @@ use crate::{htsjdk_io, simple_interval::SimpleInterval};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::io::BufRead;
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 pub(crate) const DRIVING_VARIANT_FILE: &str = "drivingVariantFile";
 pub(crate) const SITE_COLUMNS: [&str; 8] = [
     "#CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER", "INFO",

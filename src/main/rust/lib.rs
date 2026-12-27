@@ -228,10 +228,10 @@ pub mod gatksv_vcf_header_lines;
 #[cfg(feature = "gkl-bgzf")]
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/utils/SVVCFWriter.rs"]
 pub mod sv_vcf_writer;
-#[cfg(feature = "gkl-bgzf")]
+#[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/discovery/SvType.rs"]
 pub mod sv_type;
-#[cfg(feature = "gkl-bgzf")]
+#[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/discovery/SimpleSVType.rs"]
 pub mod simple_sv_type;
 #[cfg(feature = "gkl-bgzf")]
@@ -758,7 +758,7 @@ pub mod failure;
 #[path = "bridge/reference_types.rs"]
 mod reference_types;
 
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "native-import-cli"))]
 #[path = "org/broadinstitute/hellbender/engine/FeatureInput.rs"]
 pub mod feature_input;
 
@@ -4125,31 +4125,31 @@ pub mod sv_alignment_interval;
 #[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/discovery/alignment/ContigAlignmentsModifier.rs"]
 pub mod sv_contig_alignments_modifier;
-#[cfg(feature = "gkl-bgzf")]
+#[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/discovery/alignment/AlignedContigGenerator.rs"]
 pub mod sv_aligned_contig_generator;
-#[cfg(feature = "gkl-bgzf")]
+#[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/discovery/alignment/AssemblyContigAlignmentsRDDProcessor.rs"]
 pub mod sv_assembly_contig_alignments_rdd_processor;
-#[cfg(feature = "gkl-bgzf")]
+#[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/discovery/alignment/StrandSwitch.rs"]
 pub mod sv_strand_switch;
-#[cfg(feature = "gkl-bgzf")]
+#[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/discovery/alignment/AssemblyContigWithFineTunedAlignments.rs"]
 pub mod sv_fine_tuned_alignments;
-#[cfg(feature = "gkl-bgzf")]
+#[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/discovery/inference/TypeInferredFromSimpleChimera.rs"]
 pub mod sv_inferred_type;
-#[cfg(feature = "gkl-bgzf")]
+#[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/discovery/inference/SimpleChimera.rs"]
 pub mod sv_simple_chimera;
-#[cfg(feature = "gkl-bgzf")]
+#[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/discovery/alignment/AlignedContig.rs"]
 pub mod sv_aligned_contig;
-#[cfg(feature = "gkl-bgzf")]
+#[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/discovery/inference/ContigChimericAlignmentIterativeInterpreter.rs"]
 pub mod sv_contig_chimeric_alignment_interpreter;
-#[cfg(feature = "gkl-bgzf")]
+#[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/discovery/inference/SimpleNovelAdjacencyAndChimericAlignmentEvidence.rs"]
 pub mod sv_chimeric_alignment_evidence;
 #[cfg(feature = "jvm-free")]
@@ -4677,3 +4677,197 @@ pub mod germline_cnv_segment_variant_composer;
 #[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/tools/copynumber/PostprocessGermlineCNVCalls.rs"]
 pub mod postprocess_germline_cnv_calls;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/logging/BunnyLog.rs"]
+pub mod bunny_log;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/runtime/CapturedStreamOutputSnapshot.rs"]
+pub mod captured_stream_output_snapshot;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/runtime/ProcessControllerAckResult.rs"]
+pub mod process_controller_ack_result;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/runtime/StreamingToolConstants.rs"]
+pub mod streaming_tool_constants;
+
+#[cfg(feature = "native-import-cli")]
+#[path = "org/broadinstitute/hellbender/cmdline/argumentcollections/OptionalFeatureInputArgumentCollection.rs"]
+pub mod optional_feature_input_argument_collection;
+
+#[cfg(feature = "native-import-cli")]
+#[path = "org/broadinstitute/hellbender/cmdline/argumentcollections/OptionalVariantInputArgumentCollection.rs"]
+pub mod optional_variant_input_argument_collection;
+
+#[cfg(feature = "native-import-cli")]
+#[path = "org/broadinstitute/hellbender/cmdline/argumentcollections/RequiredFeatureInputArgumentCollection.rs"]
+pub mod required_feature_input_argument_collection;
+
+#[cfg(feature = "native-import-cli")]
+#[path = "org/broadinstitute/hellbender/cmdline/argumentcollections/RequiredVariantInputArgumentCollection.rs"]
+pub mod required_variant_input_argument_collection;
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/transformers/DUSTReadTransformer.rs"]
+pub mod dust_read_transformer;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/htsgetreader/HtsgetClass.rs"]
+pub mod htsget_class;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/htsgetreader/HtsgetFormat.rs"]
+pub mod htsget_format;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/htsgetreader/HtsgetRequestBuilder.rs"]
+pub mod htsget_request_builder;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/htsgetreader/HtsgetRequestField.rs"]
+pub mod htsget_request_field;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/UniqueIDWrapper.rs"]
+pub mod unique_id_wrapper;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/UnsignedTypeUtil.rs"]
+pub mod unsigned_type_util;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/tsv/SimpleXSVWriter.rs"]
+pub mod simple_xsv_writer;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/engine/ReadContextData.rs"]
+pub mod read_context_data;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/AutoCloseableReference.rs"]
+pub mod auto_closeable_reference;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/utils/LargeLongHopscotchSet.rs"]
+pub mod large_long_hopscotch_set;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/utils/LongHopscotchSet.rs"]
+pub mod long_hopscotch_set;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/utils/LongIterator.rs"]
+pub mod long_iterator;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/iterators/AllLocusIterator.rs"]
+pub mod all_locus_iterator;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/read/PrimaryAlignmentKey.rs"]
+pub mod primary_alignment_key;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/runtime/AsynchronousStreamWriter.rs"]
+pub mod asynchronous_stream_writer;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/collections/SetSizeUtils.rs"]
+pub mod set_size_utils;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/cmdline/programgroups/ExampleProgramGroup.rs"]
+pub mod example_program_group;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/mcmc/AdaptiveMetropolisSampler.rs"]
+pub mod adaptive_metropolis_sampler;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/mcmc/ParameterTableColumn.rs"]
+pub mod parameter_table_column;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/discovery/alignment/AlignedAssembly.rs"]
+pub mod sv_aligned_assembly;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/engine/WalkerBase.rs"]
+pub mod walker_base;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/engine/IntervalWalker.rs"]
+pub mod interval_walker;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/collections/HopscotchCollection.rs"]
+pub mod hopscotch_collection;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/collections/HopscotchSet.rs"]
+pub mod hopscotch_set;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/PairWalker.rs"]
+pub mod pair_walker;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/utils/HopscotchUniqueMultiMapSpark.rs"]
+pub mod hopscotch_unique_multi_map_spark;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/evidence/QNameAndInterval.rs"]
+pub mod qname_and_interval;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/evidence/QNameFinder.rs"]
+pub mod qname_finder;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/evidence/ReadsForQNamesFinder.rs"]
+pub mod reads_for_qnames_finder;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/utils/HopscotchCollectionSpark.rs"]
+pub mod hopscotch_collection_spark;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/utils/HopscotchMapSpark.rs"]
+pub mod hopscotch_map_spark;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/utils/HopscotchMultiMapSpark.rs"]
+pub mod hopscotch_multi_map_spark;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/utils/HopscotchSetSpark.rs"]
+pub mod hopscotch_set_spark;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/evidence/KmerCounter.rs"]
+pub mod sv_kmer_counter;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/evidence/QNameKmerizer.rs"]
+pub mod qname_kmerizer;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/collections/HopscotchMap.rs"]
+pub mod hopscotch_map;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/collections/HopscotchMultiMap.rs"]
+pub mod hopscotch_multi_map;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/collections/HopscotchUniqueMultiMap.rs"]
+pub mod hopscotch_unique_multi_map;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/evidence/QNameIntervalFinder.rs"]
+pub mod qname_interval_finder;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/evidence/QNamesForKmersFinder.rs"]
+pub mod qnames_for_kmers_finder;
+
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/evidence/KmerCleaner.rs"]
+pub mod kmer_cleaner;

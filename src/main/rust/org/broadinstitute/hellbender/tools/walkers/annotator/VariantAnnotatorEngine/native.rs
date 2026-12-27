@@ -9,11 +9,11 @@ use crate::{
     excess_het_native::calculateEH,
     failure::HtsResult,
     gatk_vcf_constants::{
-        AS_INBREEDING_COEFFICIENT_KEY, AS_QUAL_BY_DEPTH_KEY, AS_QUAL_KEY,
-        AS_RAW_RMS_MAPPING_QUALITY_KEY, AS_RMS_MAPPING_QUALITY_KEY, AS_SB_TABLE_KEY,
+        AS_FISHER_STRAND_KEY, AS_INBREEDING_COEFFICIENT_KEY, AS_QUAL_BY_DEPTH_KEY, AS_QUAL_KEY,
+        AS_RAW_RMS_MAPPING_QUALITY_KEY, AS_RMS_MAPPING_QUALITY_KEY, AS_SB_TABLE_KEY, AS_STRAND_ODDS_RATIO_KEY,
         EXCESS_HET_KEY, FISHER_STRAND_KEY, INBREEDING_COEFFICIENT_KEY, QUAL_BY_DEPTH_KEY,
         RAW_GENOTYPE_COUNT_KEY, RAW_QUAL_APPROX_KEY,
-        STRAND_ODDS_RATIO_KEY, VARIANT_DEPTH_KEY,
+        STRAND_BIAS_BY_SAMPLE_KEY, STRAND_ODDS_RATIO_KEY, VARIANT_DEPTH_KEY,
     },
     genotype_gvcfs_regenotype_native::VariantAnnotatorEngine as Annotations,
     genotype_utils_native::{
@@ -252,6 +252,24 @@ impl<W: FnMut(&str)> VariantAnnotatorEngine<'_, W> {
     pub(crate) fn annotateContextWithFounders(
         &mut self, vc: VariantContext, homRef: bool, founderIds: &[String],
     ) -> HtsResult<VariantContext> {
+        self.annotateWithEvidence::<false>(vc, homRef, founderIds, |_| Ok(None))
+    }
+
+    /// VariantAnnotator without a backing reads file builds a non-null
+    /// likelihood matrix with zero columns for each sample. GenotypeGVCFs
+    /// instead passes null. Specialize the choice outside the site loop.
+    #[cfg(feature = "gkl-bgzf")]
+    pub(crate) fn annotateWithEmptyLikelihoods(
+        &mut self, vc: VariantContext, founderIds: &[String],
+        asMQ: &mut crate::as_rms_mapping_quality_native::EmptyLikelihoods,
+    ) -> HtsResult<VariantContext> {
+        self.annotateWithEvidence::<true>(vc, false, founderIds, |site| asMQ.annotate(site).map(Some))
+    }
+
+    fn annotateWithEvidence<const EMPTY_LIKELIHOODS: bool>(
+        &mut self, vc: VariantContext, homRef: bool, founderIds: &[String],
+        mut asMQ: impl FnMut(&VariantContext) -> HtsResult<Option<String>>,
+    ) -> HtsResult<VariantContext> {
         // GenotypeGVCFs supplies no read likelihoods. RMSMappingQuality
         // returns an empty map in this case, and RawGtCount returns null.
         // On hom-ref records the predicate selects only rank sums and MQ.
@@ -261,6 +279,7 @@ impl<W: FnMut(&str)> VariantAnnotatorEngine<'_, W> {
         let mut builder = None;
         let mut fractional = None;
         let mut strand_tables = None;
+        let mut hasSampleSB = None;
         let genotypes = vc.getGenotypes();
         // Only ExcessHet and InbreedingCoeff call getFounderGenotypes.
         // Reuse one selected context for both. All allele frequencies, strand
@@ -278,7 +297,8 @@ impl<W: FnMut(&str)> VariantAnnotatorEngine<'_, W> {
                     crate::as_inbreeding_coeff_native::annotate(&vc, &self.math)?
                         .map(|s| (AS_INBREEDING_COEFFICIENT_KEY, VariantAttribute::String(s)))
                 }
-                InfoFieldAnnotation::ASRMSMappingQuality => None,
+                InfoFieldAnnotation::ASRMSMappingQuality => asMQ(&vc)?
+                    .map(|value| (AS_RMS_MAPPING_QUALITY_KEY, VariantAttribute::String(value))),
                 #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
                 InfoFieldAnnotation::IndelClassify | InfoFieldAnnotation::IndelLength => {
                     use crate::gatk_vcf_constants::{FLOW_INDEL_CLASSIFY, FLOW_INDEL_LENGTH};
@@ -288,16 +308,41 @@ impl<W: FnMut(&str)> VariantAnnotatorEngine<'_, W> {
                     Some((key, indelClassify(&vc, length)))
                 }
                 // With no reads, coverage and rank sums leave existing INFO
-                // intact. DepthPerAlleleBySample similarly preserves AD.
+                // intact. Genotype annotations have already run.
                 InfoFieldAnnotation::BaseQualityRankSumTest
                 | InfoFieldAnnotation::ASBaseQualityRankSumTest
                 | InfoFieldAnnotation::ASMappingQualityRankSumTest
                 | InfoFieldAnnotation::ASReadPosRankSumTest
-                | InfoFieldAnnotation::ASFisherStrand
-                | InfoFieldAnnotation::ASStrandOddsRatio
                 | InfoFieldAnnotation::MappingQualityRankSumTest
                 | InfoFieldAnnotation::ReadPosRankSumTest
                 | InfoFieldAnnotation::Coverage => None,
+                InfoFieldAnnotation::ASFisherStrand | InfoFieldAnnotation::ASStrandOddsRatio => {
+                    if !EMPTY_LIKELIHOODS || !vc.isVariant() {
+                        continue;
+                    }
+                    // AS_StrandBiasTest returns an empty map on the genotype
+                    // branch, even when ordinary FS and SOR consume FORMAT/SB.
+                    let present = match hasSampleSB {
+                        Some(found) => found,
+                        None => {
+                            let found = genotypes.iterator()
+                                .map_err(|e| crate::failure::Failure(3, e.to_string()))?
+                                .any(|gt| gt.hasExtendedAttribute(STRAND_BIAS_BY_SAMPLE_KEY));
+                            hasSampleSB = Some(found);
+                            found
+                        }
+                    };
+                    if present {
+                        continue;
+                    }
+                    // The fallback uses one aggregate table over all ALTs.
+                    let (key, value) = if annotation == InfoFieldAnnotation::ASFisherStrand {
+                        (AS_FISHER_STRAND_KEY, crate::fisher_strand::native::phredForTable([0; 4], &self.math)?)
+                    } else {
+                        (AS_STRAND_ODDS_RATIO_KEY, crate::strand_odds_ratio::native::calculateSOR([0; 4], f64::ln))
+                    };
+                    Some((key, VariantAttribute::String(formatThreeDecimals(value))))
+                }
                 InfoFieldAnnotation::FisherStrand | InfoFieldAnnotation::StrandOddsRatio => {
                     if !vc.isVariant() {
                         continue;
@@ -310,8 +355,12 @@ impl<W: FnMut(&str)> VariantAnnotatorEngine<'_, W> {
                             tables
                         }
                     };
-                    let Some(tables) = tables else {
-                        continue;
+                    let tables = match tables {
+                        Some(tables) => tables,
+                        // Without FORMAT/SB, StrandBiasTest falls back to
+                        // the likelihoods only if they are present.
+                        None if EMPTY_LIKELIHOODS => Default::default(),
+                        None => continue,
                     };
                     let (key, value) = if annotation == InfoFieldAnnotation::FisherStrand {
                         (
@@ -399,8 +448,14 @@ impl<W: FnMut(&str)> VariantAnnotatorEngine<'_, W> {
                     continue;
                 }
                 InfoFieldAnnotation::RMSMappingQuality | InfoFieldAnnotation::RawGtCount => None,
-                InfoFieldAnnotation::QualByDepth => qd::annotate(&vc, self.random)?
-                    .map(|value| (QUAL_BY_DEPTH_KEY, VariantAttribute::String(value))),
+                InfoFieldAnnotation::QualByDepth => {
+                    let qd = if EMPTY_LIKELIHOODS {
+                        qd::annotateWithEvidence(&vc, self.random, |_| Ok(Some(0)))?
+                    } else {
+                        qd::annotate(&vc, self.random)?
+                    };
+                    qd.map(|value| (QUAL_BY_DEPTH_KEY, VariantAttribute::String(value)))
+                }
                 InfoFieldAnnotation::ASQualByDepth => {
                     as_qd::finalizeRawData(&vc, vc.getAttributes(), self.random)?
                         .and_then(|mut map| map.remove(AS_QUAL_BY_DEPTH_KEY))

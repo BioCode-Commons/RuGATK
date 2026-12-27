@@ -147,6 +147,7 @@ impl AlignedContig {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub struct AlignedContig {
     contigName: String,
     contigSequence: Vec<u8>,
@@ -177,6 +178,63 @@ impl AlignedContig {
     pub fn getContigSequence(&self) -> &[u8] { &self.contigSequence }
     pub fn isUnmapped(&self) -> bool { self.alignmentIntervals.is_empty() }
     pub fn getAlignments(&self) -> &[AlignmentInterval] { &self.alignmentIntervals }
+
+    pub fn equals(&self, other: Option<&Self>) -> bool {
+        other == Some(self)
+    }
+
+    pub fn hashCode(&self) -> i32 {
+        self.hashCodeWithOperatorHashes(&[0, 1, 2, 3, 4, 5, 6, 7, 8])
+    }
+
+    pub fn hashCodeWithOperatorHashes(&self, hashes: &[i32; 9]) -> i32 {
+        use rupicard_jdk::java::lang::j_str::JStr;
+        let name = JStr::from(self.contigName.as_str()).hashCode();
+        let bases = self.contigSequence.iter().fold(1i32, |h, &b| {
+            h.wrapping_mul(31).wrapping_add(i32::from(b as i8))
+        });
+        let intervals = self.alignmentIntervals.iter().fold(1i32, |h, interval| {
+            h.wrapping_mul(31).wrapping_add(interval.hashCodeWithOperatorHashes(hashes))
+        });
+        name.wrapping_mul(31).wrapping_add(bases).wrapping_mul(31).wrapping_add(intervals)
+    }
+
+    pub(crate) fn serialize<W: std::io::Write>(
+        &self, output: &mut crate::sv_read_metadata::KryoOutput<W>,
+    ) -> std::io::Result<()> {
+        use crate::sv_aligned_assembly::javaLength;
+        output.writeString(Some(&self.contigName))?;
+        output.writeInt(javaLength(self.contigSequence.len())?)?;
+        output.writeBytes(&self.contigSequence)?;
+        output.writeInt(javaLength(self.alignmentIntervals.len())?)?;
+        for interval in &self.alignmentIntervals {
+            interval.serialize(output)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn deserialize(input: &mut impl std::io::Read) -> HtsResult<Self> {
+        use crate::sv_aligned_assembly::{readCount, readInt, requiredString, underflow};
+        use std::io::Read;
+        let contigName = requiredString(input)?;
+        let nBases = readInt(input)?;
+        if nBases < 0 {
+            return Err(Failure(3, format!("java.lang.NegativeArraySizeException: {nBases}")));
+        }
+        let mut contigSequence = Vec::with_capacity((nBases as usize).min(8192));
+        input.take(nBases as u64).read_to_end(&mut contigSequence)
+            .map_err(|err| Failure(3, err.to_string()))?;
+        if contigSequence.len() != nBases as usize {
+            return Err(underflow());
+        }
+        let nAlignments = readCount(input)?;
+        let mut alignmentIntervals = Vec::with_capacity(nAlignments.min(128));
+        for _ in 0..nAlignments {
+            alignmentIntervals.push(AlignmentInterval::deserialize(input)?);
+        }
+        // The Kryo constructor preserves wire order, unlike the public constructor.
+        Ok(Self { contigName, contigSequence, alignmentIntervals })
+    }
 
     pub fn hasGoodMQ(&self) -> bool {
         if self.alignmentIntervals.len() < 2 {

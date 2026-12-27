@@ -17,25 +17,53 @@ fn printVersionInfo() {
     }
 }
 
-/// Pinned per-tool usage text. These tools have identical public and hidden help.
+/// Pinned per-tool usage text, with hidden arguments added on request.
 #[cfg(feature = "jvm-free")]
 #[derive(Clone, Copy)]
-pub(crate) struct ToolUsage(&'static str);
+pub(crate) enum ToolUsage {
+    GermlineCNV(&'static str),
+    #[cfg(feature = "gkl-bgzf")]
+    VariantAnnotator,
+    #[cfg(not(feature = "htsjdk-jni"))]
+    VCFComparator,
+}
 
 #[cfg(feature = "jvm-free")]
 impl ToolUsage {
-    pub(crate) const DETERMINE_GERMLINE_CONTIG_PLOIDY: Self = Self(include_str!(concat!(
+    pub(crate) const DETERMINE_GERMLINE_CONTIG_PLOIDY: Self = Self::GermlineCNV(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/src/main/resources/org/broadinstitute/hellbender/tools/copynumber/DetermineGermlineContigPloidy.usage.txt"
     )));
-    pub(crate) const GERMLINE_CNV_CALLER: Self = Self(include_str!(concat!(
+    pub(crate) const GERMLINE_CNV_CALLER: Self = Self::GermlineCNV(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/src/main/resources/org/broadinstitute/hellbender/tools/copynumber/GermlineCNVCaller.usage.txt"
     )));
-    pub(crate) const POSTPROCESS_GERMLINE_CNV_CALLS: Self = Self(include_str!(concat!(
+    pub(crate) const POSTPROCESS_GERMLINE_CNV_CALLS: Self = Self::GermlineCNV(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/src/main/resources/org/broadinstitute/hellbender/tools/copynumber/PostprocessGermlineCNVCalls.usage.txt"
     )));
+
+    pub(crate) fn text(self) -> &'static str {
+        match self {
+            Self::GermlineCNV(text) => text,
+            #[cfg(feature = "gkl-bgzf")]
+            Self::VariantAnnotator => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/main/resources/org/broadinstitute/hellbender/tools/walkers/annotator/VariantAnnotator.usage.txt"
+            )),
+            #[cfg(not(feature = "htsjdk-jni"))]
+            Self::VCFComparator => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/main/resources/org/broadinstitute/hellbender/tools/walkers/variantutils/VCFComparator.usage.txt"
+            )),
+        }
+    }
+
+    pub(crate) fn print_parse_error_usage(self) {
+        if !matches!(self, Self::GermlineCNV(_)) {
+            eprintln!("{}", self.text());
+        }
+    }
 
     /// Barclay returns before required checks and CommandLineProgram startup.
     /// Only a version request discovered during parsing (e.g. an arguments
@@ -51,16 +79,28 @@ impl ToolUsage {
             // Both the bundled help and gCNV execution use release defaults.
             // Main loads the raw command line before Barclay expands argument
             // files. Leave expanded values and explicit nulls to the formatter.
-            if let Some(key) = crate::config_factory_native::firstNonDefaultSetting() {
-                return Err(crate::failure::Failure(
-                    69,
-                    format!("The JVM-free gCNV tools do not support a non-default value for {key}."),
-                ));
+            if matches!(self, Self::GermlineCNV(_)) {
+                if let Some(key) = crate::config_factory_native::firstNonDefaultSetting() {
+                    return Err(crate::failure::Failure(
+                        69,
+                        format!("The JVM-free gCNV tools do not support a non-default value for {key}."),
+                    ));
+                }
             }
             if !help {
                 return Ok(false);
             }
-            eprint!("{}", self.0);
+            #[cfg(not(feature = "htsjdk-jni"))]
+            if matches!(self, Self::VCFComparator) && parsed.get("showHidden") == Some("true") {
+                // VCFComparator has one @Hidden argument, between output and pedigree.
+                const HIDDEN: &str = "--output-warnings <GATKPath>  Output warnings to a file, useful for testing  Default value: null. \n\n";
+                if let Some((before, after)) = self.text().split_once("--pedigree,") {
+                    eprint!("{before}{HIDDEN}--pedigree,{after}");
+                    println!("Tool returned:\n0");
+                    return Ok(true);
+                }
+            }
+            eprint!("{}", self.text());
         }
         println!("Tool returned:\n0");
         Ok(true)

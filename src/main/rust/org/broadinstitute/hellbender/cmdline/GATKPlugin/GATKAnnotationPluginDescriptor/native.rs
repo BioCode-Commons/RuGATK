@@ -4,7 +4,7 @@
 #![allow(non_snake_case)]
 use crate::{
     failure::{Failure, HtsResult},
-    gatk_annotation_registry::ANNOTATIONS,
+    gatk_annotation_registry::{annotation::{Annotation, StandardAnnotation}, ANNOTATIONS},
 };
 use rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments;
 use rupicard_jdk::java::util::hash_set::HashSet;
@@ -13,9 +13,13 @@ use rupicard_jdk::java::util::hash_set::HashSet;
 /// groups and the tool's StandardAnnotation group before applying exclusions.
 /// A disabled owner is diagnosed separately by validateAndResolvePlugins.
 fn isDependentArgumentAllowed(args: &ParsedArguments<'_>, name: &str) -> bool {
+    isEnabledBeforeExclusions(args, name, &[StandardAnnotation::NAME])
+}
+
+fn isEnabledBeforeExclusions(args: &ParsedArguments<'_>, name: &str, defaults: &[&str]) -> bool {
     args.values("annotation").iter().any(|n| n == name)
         || ANNOTATIONS.iter().any(|(known, groups)| {
-            *known == name && (groups.contains(&"StandardAnnotation")
+            *known == name && (defaults.iter().any(|g| groups.contains(g))
                 || args.values("annotation-group").iter().any(|g| groups.contains(&g.as_str())))
         })
 }
@@ -117,11 +121,71 @@ fn validateDuplicates(names: &[String], action: &str) -> HtsResult<()> {
     Ok(())
 }
 
+// Barclay resolves descriptors before CommandLineProgram applies --verbosity.
+// These parse-time warnings are visible even with --QUIET --verbosity ERROR.
+pub(crate) fn warning(source: &str, message: std::fmt::Arguments<'_>) {
+    use std::{io::Write, time::{SystemTime, UNIX_EPOCH}};
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let seconds = now.as_secs() as i64;
+    let offset = rupicard_jdk::java::util::date::local_offset_seconds(seconds);
+    let local = (seconds + i64::from(offset)).rem_euclid(86_400);
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "{:02}:{:02}:{:02}.{:03} WARN  {source} - {message}",
+        local / 3600, local / 60 % 60, local % 60, now.subsec_millis(),
+    );
+}
+
 pub(crate) fn validateAndResolvePlugins(
     enabled: &[String],
     disabled: &[String],
     groups: &[String],
 ) -> HtsResult<()> {
+    validateWithDefaults(enabled, disabled, groups, &[StandardAnnotation::NAME])
+}
+
+/// VariantAnnotator has neither individual defaults nor default groups.
+/// Barclay checks dependent argument owners before resolving exclusions.
+#[cfg(feature = "gkl-bgzf")]
+pub(crate) fn variantArgumentAllowed(args: &ParsedArguments<'_>, name: &str) -> bool {
+    isEnabledBeforeExclusions(args, name, &[])
+}
+
+#[cfg(feature = "gkl-bgzf")]
+pub(crate) fn warnArgument(message: &str) {
+    warning("NamedArgumentDefinition", format_args!("{message}"));
+}
+
+/// The discovery registry is in the same simple-name order as the upstream
+/// TreeSet. Only the resolved annotations require a native implementation.
+#[cfg(feature = "gkl-bgzf")]
+pub(crate) fn variantAnnotationNames(args: &ParsedArguments<'_>) -> HtsResult<Vec<&'static str>> {
+    let enabled = args.values("annotation");
+    let disabled = args.values("annotations-to-exclude");
+    let groups = args.values("annotation-group");
+    validateWithDefaults(enabled, disabled, groups, &[])?;
+    let all = args.get("enable-all-annotations") == Some("true");
+    let mut resolved = Vec::new();
+    if all || !enabled.is_empty() || !groups.is_empty() {
+        for &(name, memberships) in ANNOTATIONS {
+            if (all || enabled.iter().any(|n| n == name)
+                || groups.iter().any(|g| memberships.contains(&g.as_str())))
+                && !disabled.iter().any(|n| n == name)
+            {
+                resolved.push(name);
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+fn validateWithDefaults(
+    enabled: &[String],
+    disabled: &[String],
+    groups: &[String],
+    defaultGroups: &[&str],
+) -> HtsResult<()> {
+    const LOGGER: &str = "GATKAnnotationPluginDescriptor";
     validateDuplicates(enabled, "enabled")?;
     validateDuplicates(disabled, "disabled")?;
     if !disabled.is_empty() {
@@ -138,7 +202,19 @@ pub(crate) fn validateAndResolvePlugins(
             if !ANNOTATIONS.iter().any(|(known, _)| *known == name) {
                 return Err(Failure(1, format!("Illegal argument value: Disabled annotation ({name}) does not exist")));
             }
+            // These tools declare no individual defaults. Membership
+            // in a default group does not suppress the descriptor's warning.
+            warning(LOGGER, format_args!("Disabled annotation ({name}) is not enabled by this tool"));
         }
+    }
+    // Java intersects a set of tool defaults with user groups, so a repeated
+    // request for the sole default group produces just one warning.
+    for &group in defaultGroups {
+        if groups.iter().any(|g| g == group) {
+            warning(LOGGER, format_args!("Redundant enabled annotation group ({group}) is enabled for this tool by default"));
+        }
+    }
+    if !disabled.is_empty() {
         // isDependentArgumentAllowed records argument owners even for
         // options supplied by default. The joint callers declare the
         // StandardAnnotation group, not individual default annotations.
@@ -147,7 +223,7 @@ pub(crate) fn validateAndResolvePlugins(
             let owner = matches!(name.as_str(), "RMSMappingQuality" | "AllelePseudoDepth"
                 | "AssemblyComplexity" | "PossibleDeNovo");
             if owner && ANNOTATIONS.iter().any(|(known, interfaces)| {
-                *known == name && (interfaces.contains(&"StandardAnnotation")
+                *known == name && (defaultGroups.iter().any(|g| interfaces.contains(g))
                     || groups.iter().any(|group| interfaces.contains(&group.as_str())))
             }) {
                 return Err(Failure(

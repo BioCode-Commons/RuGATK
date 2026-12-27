@@ -6,7 +6,7 @@ use crate::{
     required_interval_argument_collection::checkIndex,
     simple_interval::SimpleInterval,
     variant_walker::native::user,
-    variant_walker_base_native::{enabled, internal, VariantWalkerBase},
+    variant_walker_base_native::{enabled, featureTagName, internal, VariantWalkerBase},
 };
 use ruhtsjdk::htsjdk::{
     io::{HtsPath, IOPath},
@@ -75,11 +75,16 @@ impl MultiVariantDataSource {
             let input = HtsPath::new(raw).map_err(user)?;
             let path = input.toPath().map_err(user)?;
             let absolute = input.getURIPath().unwrap_or(raw);
-            let name = tag
-                .as_deref()
-                .map(|v| v.split(',').next().unwrap_or(v))
-                .unwrap_or(absolute);
-            if !seen.insert((absolute.to_owned(), tag.clone())) {
+            let logicalName = tag.as_deref().map(featureTagName);
+            let name = logicalName.unwrap_or(absolute);
+            // FeatureInput.equals also compares the raw argument, and
+            // GATKPath compares the tag attributes as a map. Barclay has
+            // validated distinct attribute keys, so order only this view.
+            let mut attributes = tag.as_deref().and_then(|t| t.split_once(','))
+                .map(|(_, rest)| rest.split(',').collect::<Vec<_>>())
+                .unwrap_or_default();
+            attributes.sort_unstable();
+            if !seen.insert((raw.as_str(), logicalName, attributes)) {
                 let repr = if tag.is_some() {
                     format!("{name}:{absolute}")
                 } else {
@@ -99,7 +104,7 @@ impl MultiVariantDataSource {
                 }
                 let mut reader = VCFFileReader::withRequirement(path, false).map_err(user)?;
                 let indexed = reader.isQueryable().map_err(user)?;
-                checkIndex(raw, tag.as_deref(), indexed)?;
+                checkIndex(raw, logicalName, indexed)?;
                 if !base.getIntervals().is_empty() && !indexed {
                     return Err(user(format!("Input {raw} must support random access to enable queries by interval. If it's a file, please index it using the bundled tool IndexFeatureFile")));
                 }

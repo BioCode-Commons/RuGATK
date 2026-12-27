@@ -13,6 +13,54 @@ fn error(e: impl ToString) -> Failure {
     Failure(3, e.to_string())
 }
 
+/// Separate one-shot warnings for the two loggers in AS_RMSMappingQuality.
+#[cfg(feature = "gkl-bgzf")]
+#[derive(Default)]
+pub(crate) struct EmptyLikelihoods {
+    alleleWarning: bool,
+    genotypeWarning: bool,
+}
+
+#[cfg(feature = "gkl-bgzf")]
+impl EmptyLikelihoods {
+    fn warn(issued: &mut bool, text: &str) {
+        if !*issued {
+            *issued = true;
+            if crate::command_line_program_native::warnEnabled() {
+                crate::gatk_annotation_plugin_native::warning("AS_RMSMappingQuality", format_args!("{text}"));
+            }
+        }
+    }
+
+    /// No informative evidence means the per-allele square-sum map has no
+    /// ALT entries. getADcounts still precedes the missing-allele warning.
+    /// Validate the same AD indices without accumulating unused depths.
+    pub(crate) fn annotate(&mut self, vc: &VariantContext) -> HtsResult<String> {
+        let genotypes = vc.getGenotypes();
+        let alleles = vc.getAlleles().len();
+        if genotypes.isEmpty() {
+            Self::warn(&mut self.genotypeWarning, "VC does not have genotypes -- annotations were calculated in wrong order");
+        } else if alleles > 1 {
+            for gt in genotypes.iterator().map_err(error)? {
+                if let Some(ad) = gt.getAD() {
+                    if ad.len() < alleles {
+                        return Err(error(format!(
+                            "java.lang.ArrayIndexOutOfBoundsException: Index {} out of bounds for length {}",
+                            ad.len().max(1), ad.len(),
+                        )));
+                    }
+                }
+            }
+        }
+        if alleles > 1 {
+            Self::warn(&mut self.alleleWarning, "ERROR: VC allele is not found in annotation alleles -- maybe there was trimming?");
+        }
+        // The Java formatter appends neither a value nor a delimiter for
+        // missing ALT entries. HTSJDK writes the key with an empty value.
+        Ok(String::new())
+    }
+}
+
 fn parseRawDataString(raw: &str, n: usize) -> HtsResult<Vec<Option<f64>>> {
     let mut values = vec![None; n];
     for (i, part) in raw.trim_end_matches('|').split('|').enumerate() {

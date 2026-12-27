@@ -492,7 +492,7 @@ fn execute(args: &ParsedArguments<'_>) -> HtsResult<()> {
     };
     let replicate = int(args, "replicate", 200)?;
     let mut resources = Vec::new();
-    let mut source = VariantWalkerBase::new(args, &mut resources)?;
+    let mut source = VariantWalkerBase::newMulti(args, &mut resources)?;
     let (aggregate, training) = resources.split_at_mut(args.values("aggregate").len());
     let mut inputs = MultiVariantDataSource::new(args, &mut source)?;
     if tool.rscript.is_some() {

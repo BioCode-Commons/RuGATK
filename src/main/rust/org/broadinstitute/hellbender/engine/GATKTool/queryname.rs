@@ -772,9 +772,29 @@ pub(crate) fn run_cli_with_usage<T>(
             specs.retain(|arg| crate::read_walker_native::filter_options::native::isAvailable(&names, arg.name));
             specs
         });
-        let parsed = CommandLineArgumentParser::new(available.as_deref().unwrap_or(options))
+        let specs = available.as_deref().unwrap_or(options);
+        let parsed = CommandLineArgumentParser::new(specs)
             .parseArguments(&tokens)
-            .map_err(|e| Failure(1, e.to_string()))?;
+            .map_err(|e| {
+                if let Some(usage) = usage {
+                    usage.print_parse_error_usage();
+                }
+                let message = e.to_string();
+                if usage.is_some_and(|tool| !matches!(tool, crate::main_program::ToolUsage::GermlineCNV(_))) {
+                    // jopt-simple displays the short and long option together
+                    // for a missing operand, regardless of the alias supplied.
+                    if let Some(alias) = message.strip_prefix("Option ")
+                        .and_then(|text| text.strip_suffix(" requires an argument"))
+                    {
+                        if let Some(spec) = specs.iter().find(|s| !s.short.is_empty()
+                            && (s.short == alias || s.name == alias))
+                        {
+                            return Failure(1, format!("Option {}/{} requires an argument", spec.short, spec.name));
+                        }
+                    }
+                }
+                Failure(1, message)
+            })?;
         if let Some(usage) = usage {
             if usage.handle_special_arguments(&parsed)? {
                 return Ok(());

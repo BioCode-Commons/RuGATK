@@ -55,6 +55,64 @@ fn parseZeroOrPositiveInt(value: &str, defaultValue: i32, errorMessage: &str) ->
 }
 
 impl AlignmentInterval {
+    pub fn hashCode(&self) -> i32 {
+        self.hashCodeWithOperatorHashes(&[0, 1, 2, 3, 4, 5, 6, 7, 8])
+    }
+
+    pub fn hashCodeWithOperatorHashes(&self, hashes: &[i32; 9]) -> i32 {
+        let fields = [
+            self.startInAssembledContig, self.endInAssembledContig,
+            self.cigarAlong5to3DirectionOfContig.hashCodeWithOperatorHashes(hashes),
+            i32::from(self.forwardStrand), self.mapQual, self.mismatches,
+            self.alnScore, self.alnModType as i32,
+        ];
+        fields.into_iter().fold(self.referenceSpan.hashCode(), |h, v| {
+            h.wrapping_mul(31).wrapping_add(v)
+        })
+    }
+
+    pub(crate) fn serialize<W: std::io::Write>(
+        &self, output: &mut crate::sv_read_metadata::KryoOutput<W>,
+    ) -> std::io::Result<()> {
+        output.writeString(Some(self.referenceSpan.getContig()))?;
+        output.writeInt(self.referenceSpan.getStart())?;
+        output.writeInt(self.referenceSpan.getEnd())?;
+        output.writeInt(self.startInAssembledContig)?;
+        output.writeInt(self.endInAssembledContig)?;
+        output.writeString(Some(&self.cigarAlong5to3DirectionOfContig.toString()))?;
+        output.writeBytes(&[u8::from(self.forwardStrand)])?;
+        output.writeInt(self.mapQual)?;
+        output.writeInt(self.mismatches)?;
+        output.writeInt(self.alnScore)?;
+        output.writeInt(self.alnModType as i32)
+    }
+
+    pub(crate) fn deserialize(input: &mut impl std::io::Read) -> HtsResult<Self> {
+        use crate::sv_aligned_assembly::{fixed, readInt, requiredString};
+        let contig = requiredString(input)?;
+        let referenceSpan = SimpleInterval::new(Some(&contig), readInt(input)?, readInt(input)?)
+            .map_err(|e| Failure(3, e.to_string()))?;
+        let startInAssembledContig = readInt(input)?;
+        let endInAssembledContig = readInt(input)?;
+        let cigarAlong5to3DirectionOfContig =
+            Cigar::fromCigarString(&requiredString(input)?).map_err(invalid)?;
+        let forwardStrand = fixed::<1>(input)?[0] == 1;
+        let mapQual = readInt(input)?;
+        let mismatches = readInt(input)?;
+        let alnScore = readInt(input)?;
+        let alnModType = match readInt(input)? {
+            0 => AlnModType::NONE,
+            1 => AlnModType::UNDERGONE_OVERLAP_REMOVAL,
+            2 => AlnModType::EXTRACTED_FROM_LARGER_ALIGNMENT,
+            3 => AlnModType::FROM_SPLIT_GAPPED_ALIGNMENT,
+            i => return Err(Failure(3, format!(
+                "java.lang.ArrayIndexOutOfBoundsException: Index {i} out of bounds for length 4"
+            ))),
+        };
+        Ok(Self { referenceSpan, startInAssembledContig, endInAssembledContig,
+            cigarAlong5to3DirectionOfContig, forwardStrand, mapQual, mismatches, alnScore, alnModType })
+    }
+
     pub fn fromSATag(samSAtagString: &str) -> HtsResult<Self> {
         let text = samSAtagString.strip_suffix(';').unwrap_or(samSAtagString);
         if text.contains(';') {

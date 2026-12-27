@@ -497,7 +497,7 @@ fn execute(args: &ParsedArguments<'_>) -> HtsResult<()> {
         excludeFiltered: enabled(args, "exclude-filtered", false),
     };
     let mut resources = Vec::new();
-    let mut source = VariantWalkerBase::new(args, &mut resources)?;
+    let mut source = VariantWalkerBase::newMulti(args, &mut resources)?;
     let recal = resources
         .first_mut()
         .ok_or_else(|| internal("Missing recalibration resource"))?;

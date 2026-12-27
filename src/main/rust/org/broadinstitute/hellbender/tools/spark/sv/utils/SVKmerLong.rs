@@ -126,3 +126,23 @@ impl SVKmer for SVKmerLong {
         out
     }
 }
+
+impl crate::hopscotch_collection_spark::SparkElement for SVKmerLong {
+    const CLASS: &'static str =
+        "org.broadinstitute.hellbender.tools.spark.sv.utils.SVKmerLong";
+
+    fn hashCode(&self) -> i32 {
+        SVKmer::hashCode(*self)
+    }
+
+    fn serialize(&self, out: &mut impl std::io::Write) -> crate::failure::HtsResult<()> {
+        out.write_all(&SVKmerLong::serialize(*self))
+            .map_err(crate::hopscotch_collection_spark::ioFailure)
+    }
+
+    fn deserialize(input: &mut impl std::io::Read) -> crate::failure::HtsResult<Self> {
+        let mut bytes = [0; 16];
+        input.read_exact(&mut bytes).map_err(crate::hopscotch_collection_spark::ioFailure)?;
+        Ok(Self::deserialize(bytes))
+    }
+}

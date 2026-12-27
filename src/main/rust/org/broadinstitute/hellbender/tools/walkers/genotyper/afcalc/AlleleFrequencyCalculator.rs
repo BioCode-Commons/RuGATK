@@ -2,6 +2,7 @@
 #![allow(non_snake_case)]
 use crate::{
     af_calculation_result::AFCalculationResult,
+    allele_frequency_calculator_native::{integerAltAlleleCounts, minimumZero},
     dirichlet::Dirichlet,
     genotype_allele_counts::GenotypeAlleleCounts,
     genotype_index_calculator::in_process::{alleleCountsToIndex, genotypeCount},
@@ -46,20 +47,26 @@ fn values(env: &mut JNIEnv, array: JObject) -> HtsResult<Vec<f64>> {
     Ok(result)
 }
 
-fn combine(env: &mut JNIEnv, method: &str, lhs: &[f64], rhs: &[f64]) -> HtsResult<Vec<f64>> {
-    let a = env.auto_local(env.new_double_array(lhs.len() as i32)?);
-    let b = env.auto_local(env.new_double_array(rhs.len() as i32)?);
-    env.set_double_array_region(&*a, 0, lhs)?;
-    env.set_double_array_region(&*b, 0, rhs)?;
-    let array = env
-        .call_static_method(
-            "org/apache/commons/math3/util/MathArrays",
-            method,
-            "([D[D)[D",
-            &[(&*a).into(), (&*b).into()],
-        )?
-        .l()?;
-    values(env, array)
+// MathArrays checks both lengths before reading either input. Keep the
+// Commons Math exception object, including its localized message and dimensions.
+#[cold]
+fn dimensionMismatch<T>(
+    env: &mut JNIEnv,
+    method: &'static str,
+    line: i32,
+    first: usize,
+    second: usize,
+) -> HtsResult<T> {
+    let exception = env.new_object(
+        "org/apache/commons/math3/exception/DimensionMismatchException",
+        "(II)V",
+        &[(first as i32).into(), (second as i32).into()],
+    )?;
+    crate::java_stack_trace::Site::new(
+        "org.apache.commons.math3.util.MathArrays", method, "MathArrays.java", line,
+    ).attach(env, &exception)?;
+    env.throw(jni::objects::JThrowable::from(exception))?;
+    Err(Error::JavaException.into())
 }
 
 fn string(env: &mut JNIEnv, x: &JObject) -> HtsResult<String> {
@@ -459,19 +466,34 @@ impl AlleleFrequencyCalculator {
         let mut difference = f64::INFINITY;
         while difference > THRESHOLD_FOR_ALLELE_COUNT_CONVERGENCE {
             let newCounts = effectiveAlleleCounts(env, &genotypes, &frequencies, &mut site, &mut prepared)?;
-            let delta = combine(env, "ebeSubtract", &alleleCounts, &newCounts)?;
+            // effectiveAlleleCounts returns one count per frequency. The old
+            // frequencies are no longer read, so reuse their buffer for both
+            // MathArrays results without modifying the prior or either count.
+            if alleleCounts.len() != newCounts.len() {
+                return dimensionMismatch(env, "ebeSubtract", 147, alleleCounts.len(), newCounts.len());
+            }
+            for ((delta, &old), &new) in frequencies.iter_mut().zip(&alleleCounts).zip(&newCounts) {
+                *delta = old - new;
+            }
             difference = 0.0;
-            for v in delta {
+            for &delta in &frequencies {
                 // DoubleStream.max propagates NaN.
-                if v.is_nan() {
-                    difference = v;
+                let magnitude = delta.abs();
+                if magnitude.is_nan() {
+                    difference = magnitude;
                     break;
                 }
-                difference = difference.max(v.abs());
+                difference = difference.max(magnitude);
             }
             alleleCounts = newCounts;
-            let posterior = combine(env, "ebeAdd", &prior, &alleleCounts)?;
-            frequencies = Dirichlet::new(env, &posterior)?.log10MeanWeights(env)?;
+            // The prior comes from getAlleles(), independently of getNAlleles().
+            if prior.len() != alleleCounts.len() {
+                return dimensionMismatch(env, "ebeAdd", 125, prior.len(), alleleCounts.len());
+            }
+            for ((posterior, &a), &b) in frequencies.iter_mut().zip(&prior).zip(&alleleCounts) {
+                *posterior = a + b;
+            }
+            frequencies = Dirichlet::new(env, &frequencies)?.log10MeanWeights(env)?;
         }
         Self::finish(
             &mut site,
@@ -548,7 +570,7 @@ impl AlleleFrequencyCalculator {
                         entries.push(*p);
                     }
                     let sum = site.math.log10SumLog10(env, &entries)?;
-                    noVariant += minimumZero(env, sum)?;
+                    noVariant += minimumZero(sum);
                 }
                 if n == 2 && !spanning {
                     return Ok(());
@@ -571,7 +593,7 @@ impl AlleleFrequencyCalculator {
                 }
                 for (total, values) in zero.iter_mut().zip(&absent) {
                     let sum = site.math.log10SumLog10(env, values)?;
-                    *total += minimumZero(env, sum)?;
+                    *total += minimumZero(sum);
                 }
                 Ok(())
             })?;
@@ -579,13 +601,7 @@ impl AlleleFrequencyCalculator {
         if n == 2 && !spanning {
             zero[1] = noVariant;
         }
-        let mut counts = Vec::with_capacity(n);
-        for &x in alleleCounts {
-            counts.push(
-                env.call_static_method("java/lang/Math", "round", "(D)J", &[x.into()])?
-                    .j()? as i32,
-            );
-        }
+        let counts = integerAltAlleleCounts(alleleCounts);
         let probabilities = env.new_object("java/util/HashMap", "()V", &[])?;
         for (a, &value) in zero.iter().enumerate().skip(1) {
             let allele = invoke!(
@@ -616,22 +632,12 @@ impl AlleleFrequencyCalculator {
         }
         Ok(AFCalculationResult::new(
             env,
-            Some(&counts[1..]),
+            Some(counts.as_slice()),
             alleles,
             noVariant,
             &probabilities,
         )?)
     }
-}
-fn minimumZero(env: &mut JNIEnv, x: f64) -> HtsResult<f64> {
-    Ok(env
-        .call_static_method(
-            "java/lang/Math",
-            "min",
-            "(DD)D",
-            &[0.0_f64.into(), x.into()],
-        )?
-        .d()?)
 }
 
 pub use crate::cluster_math::ClusterMath;

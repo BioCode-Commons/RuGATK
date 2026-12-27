@@ -52,6 +52,11 @@ impl AllelePseudoDepth {
     pub(super) fn new(args: &ParsedArguments, enabled: bool) -> HtsResult<Option<Self>> {
         let number = |name: &str| -> HtsResult<f64> {
             let Some(raw) = args.get(name) else { return Ok(1.); };
+            if raw == "null" {
+                return Err(Failure(1, format!(
+                    "Illegal argument value: Argument '{name}' is not a nullable argument type."
+                )));
+            }
             double::parseDouble(&JStr::from(raw)).map_err(|_| Failure(1, format!(
                 "Argument {name} has a bad value: {raw}. Failure constructing 'Double' from the string '{raw}'."
             )))

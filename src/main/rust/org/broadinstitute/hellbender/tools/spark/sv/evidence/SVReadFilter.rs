@@ -9,7 +9,7 @@ use ruhtsjdk::htsjdk::samtools::SAMRecord;
 
 pub(crate) struct SVReadFilter(pub(crate) FindBreakpointEvidenceSparkArgumentCollection);
 impl SVReadFilter {
-    fn notJunk(read: &SAMRecord) -> bool {
+    pub(crate) fn notJunk(read: &SAMRecord) -> bool {
         !read.getDuplicateReadFlag() && !read.getReadFailsVendorQualityCheckFlag()
     }
     pub(crate) fn isPrimaryLine(read: &SAMRecord) -> bool {

@@ -6,11 +6,12 @@ use crate::{
     failure::{Failure, HtsResult},
     gatk_variant_context_utils_native::{isAlleleInList, reverseTrimAlleles},
     genotype_assignment_method::GenotypeAssignmentMethod::BEST_MATCH_TO_ORIGINAL,
+    main_program::ToolUsage,
     multi_variant_data_source_native::MultiVariantDataSource,
     multi_variant_walker_grouped_by_overlap::{MultiVariantWalkerGroupedByOverlap, NamedVariant},
     queryname_sam::exception,
     variant_walker::native::user,
-    variant_walker_base_native::{enabled, internal, run_cli, VariantWalkerBase},
+    variant_walker_base_native::{enabled, internal, VariantWalkerBase},
 };
 use ruhtsjdk::htsjdk::{
     io::{HtsPath, IOPath},
@@ -38,10 +39,12 @@ mod genotypes;
 mod reblock;
 
 const OPTIONS: &[Spec<'static>] = &[
-    Spec::new("variant", "V", false, true).required().taggable(),
-    Spec::new("reference", "R", false, false)
-        .required()
-        .taggable(),
+    // Required arguments are checked after value conversion and plugin resolution.
+    Spec::new("variant", "V", false, true).taggable(),
+    Spec::new("reference", "R", false, false).taggable(),
+    Spec::new("annotation", "A", false, true),
+    Spec::new("annotations-to-exclude", "AX", false, true),
+    Spec::new("annotation-group", "G", false, true),
     Spec::new("ignore-variants-starting-outside-interval", "", true, false),
     Spec::new("ignore-reference-blocks", "ignore-ref-blocks", true, false),
     Spec::new("combine-variants-distance", "", false, false),
@@ -120,7 +123,29 @@ fn argsInt(args: &ParsedArguments<'_>, key: &str, default: i32) -> HtsResult<i32
 fn argsDouble(args: &ParsedArguments<'_>, key: &str, default: f64) -> HtsResult<f64> {
     args.get(key).map_or(Ok(default),|v|double::parseDouble(&JStr::from(v)).map_err(|_|Failure(1,format!("Argument {key} has a bad value: {v}. Failure constructing 'Double' from the string '{v}'."))))
 }
-fn execute(args: &ParsedArguments<'_>) -> HtsResult<()> {
+// Barclay only lists active conditional arguments after resolving defaults.
+// Of the two default annotation groups only RMSMappingQuality has options.
+fn printResolvedUsage() {
+    const ANNOTATIONS: &str = "Conditional Arguments for annotation:\n\n";
+    const RMS: &str = "Valid only if \"RMSMappingQuality\" is specified:";
+    let usage = ToolUsage::VCFComparator.text();
+    if let Some((common, rest)) = usage.split_once(ANNOTATIONS) {
+        if let Some((_, tail)) = rest.split_once(RMS) {
+            if let Some((rms, _)) = tail.split_once("Conditional Arguments for readFilter:") {
+                eprintln!("{common}{ANNOTATIONS}{RMS}{rms}");
+                return;
+            }
+        }
+    }
+    ToolUsage::VCFComparator.print_parse_error_usage();
+}
+
+fn validateArguments(args: &ParsedArguments<'_>) -> HtsResult<()> {
+    for key in ["variant", "reference"] {
+        if args.values(key).is_empty() {
+            return Err(Failure(1, format!("Argument {key} was missing: Argument '{key}' is required")));
+        }
+    }
     if args.has("positions-only") {
         for key in [
             "ignore-quals",
@@ -140,10 +165,14 @@ fn execute(args: &ParsedArguments<'_>) -> HtsResult<()> {
     if args.has("allow-new-stars") && args.has("allow-extra-alleles") {
         return Err(Failure(1,"Argument 'allow-new-stars' cannot be used in conjunction with argument(s) allow-extra-alleles".into()));
     }
+    Ok(())
+}
+
+fn parseValues<'a>(args: &'a ParsedArguments<'_>) -> HtsResult<(VCFComparator<'a>, i32)> {
     argsInt(args, "combine-variants-distance", 10000)?;
     argsInt(args, "max-distance", i32::MAX)?;
     let padding = argsInt(args, "ref-padding", 1)?;
-    let mut tool = VCFComparator {
+    let tool = VCFComparator {
         isSingleSample: true,
         alleleNumberIsDifferent: false,
         inbreedingCoeffIsDifferent: false,
@@ -178,7 +207,23 @@ fn execute(args: &ParsedArguments<'_>) -> HtsResult<()> {
         ranksumTolerance: argsDouble(args, "ranksum-change-allowed", 0.0)?,
         likelihoodTolerance: argsInt(args, "likelihood-change-allowed", 0)?,
     };
-    let mut base = VariantWalkerBase::new(args, &mut Vec::new())?;
+    Ok((tool, padding))
+}
+
+fn execute(args: &ParsedArguments<'_>) -> HtsResult<()> {
+    let (mut tool, padding) = parseValues(args).inspect_err(|_| ToolUsage::VCFComparator.print_parse_error_usage())?;
+    validateArguments(args).inspect_err(|_| printResolvedUsage())?;
+    // Let --help and --version short-circuit as in Barclay. The comparator
+    // currently implements allele subsetting with the default groups only.
+    if ["annotation", "annotations-to-exclude", "annotation-group"].iter()
+        .any(|key| !args.values(key).is_empty())
+    {
+        return Err(Failure(69, "VCFComparator currently supports only the default annotation groups.".into()));
+    }
+    if warnEnabled() {
+        crate::tool_status::warnOnToolStatus("VCFComparator", crate::tool_status::ToolStatus::Experimental);
+    }
+    let mut base = VariantWalkerBase::newMulti(args, &mut Vec::new())?;
     let mut inputs = MultiVariantDataSource::newWithCrossValidation(args, &mut base, false)?;
     tool.onTraversalStart(&inputs, &base, args)?;
     let grouped = MultiVariantWalkerGroupedByOverlap::beforeTraverse(args, &base, padding);
@@ -191,7 +236,20 @@ fn execute(args: &ParsedArguments<'_>) -> HtsResult<()> {
     result
 }
 pub fn run_os(args: &[impl AsRef<OsStr>]) -> ExitCode {
-    run_cli(args, OPTIONS, execute)
+    let mut options = OPTIONS.to_vec();
+    options.extend(crate::variant_walker_base_native::OPTIONS.iter()
+        .filter(|opt| !OPTIONS.iter().any(|s| s.name == opt.name)).copied());
+    crate::queryname_sam::run_cli_with_usage(
+        args, &options, crate::gkl_bgzf::Level::Launcher,
+        Some(ToolUsage::VCFComparator),
+        |_| Ok(()),
+        |parsed, _, ()| crate::command_line_program_native::withVerbosity(parsed.get("verbosity"), || {
+            for warning in &parsed.warnings {
+                eprintln!("WARN  NamedArgumentDefinition - {warning}");
+            }
+            execute(parsed)
+        }),
+    )
 }
 
 fn genotypes(vc: &VariantContext) -> HtsResult<&[Arc<Genotype>]> {
@@ -461,7 +519,7 @@ impl VCFComparator<'_> {
 
     fn trimAlleles<'a>(
         &self,
-        vc: &'a VariantContext,
+        vc: &'a NamedVariant,
         overlaps: bool,
     ) -> HtsResult<std::borrow::Cow<'a, VariantContext>> {
         use std::borrow::Cow;
@@ -534,10 +592,14 @@ impl VCFComparator<'_> {
         b.alleles(keep).genotypes(gs);
         if !homref {
             if let Some(attrs) = attr {
+                // Removing END while subsetting a symbolic block can trigger
+                // HTSJDK's stop validation. Its diagnostic renders the codec's
+                // logical source, carried separately by MultiVariantDataSource.
+                b.source(vc.source.as_ref());
                 b.attributes(&attrs);
             }
         }
-        let output = b.makeOwned().map_err(internal)?;
+        let output = b.makeOwned().map_err(|e| exception(e.className(), &e))?;
         if homref {
             Ok(Cow::Owned(output))
         } else {

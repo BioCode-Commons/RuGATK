@@ -71,3 +71,35 @@ impl Hash for KmerAndInterval {
         self.kmer.hash(state);
     }
 }
+
+impl crate::hopscotch_collection::HopscotchEntry for KmerAndInterval {
+    type Key = SVKmerLong;
+
+    fn toKey(&self) -> &Self::Key {
+        &self.kmer
+    }
+
+    fn keyHash(key: &Self::Key) -> i32 {
+        key.hashCode()
+    }
+}
+
+impl crate::hopscotch_collection_spark::SparkElement for KmerAndInterval {
+    const CLASS: &'static str =
+        "org.broadinstitute.hellbender.tools.spark.sv.evidence.KmerAndInterval";
+
+    fn hashCode(&self) -> i32 {
+        self.hashCode()
+    }
+
+    fn serialize(&self, out: &mut impl std::io::Write) -> crate::failure::HtsResult<()> {
+        out.write_all(&self.serialize())
+            .map_err(crate::hopscotch_collection_spark::ioFailure)
+    }
+
+    fn deserialize(input: &mut impl std::io::Read) -> crate::failure::HtsResult<Self> {
+        let mut bytes = [0; 20];
+        input.read_exact(&mut bytes).map_err(crate::hopscotch_collection_spark::ioFailure)?;
+        Ok(Self::deserialize(bytes))
+    }
+}

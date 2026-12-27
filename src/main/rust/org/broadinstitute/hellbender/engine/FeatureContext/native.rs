@@ -141,6 +141,27 @@ impl FeatureContext {
         Ok(Self::new(readers, FEATURE_CACHE_LOOKAHEAD))
     }
 
+    /// IntervalWalker initializes only variant sources with zero lookahead.
+    /// Keep complete records in source order for FeatureContext.getValues.
+    pub(crate) fn variantsForInterval(
+        &mut self,
+        interval: &crate::simple_interval::SimpleInterval,
+    ) -> HtsResult<Vec<ruhtsjdk::htsjdk::variant::variantcontext::VariantContext>> {
+        let mut values = Vec::new();
+        for src in &mut self.sources {
+            let Reader::Vcf(reader) = &mut src.reader else {
+                return Err(Failure(69, "IntervalWalker requires indexed variant sources".into()));
+            };
+            let query = reader
+                .query(interval.getContig(), interval.getStart(), interval.getEnd())
+                .map_err(user)?;
+            for record in query {
+                values.push(record.map_err(user)?);
+            }
+        }
+        Ok(values)
+    }
+
     pub(crate) fn getValues(&mut self, read: &SAMRecord) -> HtsResult<&[(i32, i32)]> {
         let contig = read.getReferenceName();
         let left = read.getAlignmentStart();

@@ -10,7 +10,7 @@ use crate::{
     required_interval_argument_collection::{checkIndex, resolveIntervals},
     sequence_dictionary_utils::validateDictionaries,
     simple_interval::SimpleInterval,
-    variant_walker::native::user,
+    variant_walker::{native::user, DRIVING_VARIANT_FILE},
 };
 use ruhtsjdk::htsjdk::{
     io::{HtsPath, IOPath},
@@ -73,6 +73,12 @@ pub(crate) fn writerError(error: std::io::Error) -> Failure {
 
 pub(crate) fn enabled(args: &ParsedArguments<'_>, name: &str, default: bool) -> bool {
     args.get(name).map_or(default, |v| v == "true")
+}
+
+// Barclay has validated the tag and attributes. FeatureInput.toString()
+// shows only getTag(), while getCommandLine() needs the entire argument.
+pub(crate) fn featureTagName(raw: &str) -> &str {
+    raw.split_once(',').map_or(raw, |(name, _)| name)
 }
 
 // Barclay renders explicitly supplied values before all defaults. The
@@ -256,13 +262,27 @@ impl VariantWalkerBase {
         resources: &mut Vec<FeatureDataSource>,
         reader_error: fn(&std::path::Path, std::io::Error) -> Failure,
     ) -> HtsResult<(Self, Option<ReferenceContext>)> {
-        Self::openWithDictionary(args, resources, None, reader_error, |driving, reference| {
-            // Prefer the driving VCF unless its contigs are known solely
-            // from an index. In that case prefer a full reference dictionary.
-            Ok(driving.filter(|d| d.getSequences().iter().any(|seq|
-                seq.getSequenceLength() != SAMSequenceRecord::UNKNOWN_SEQUENCE_LENGTH))
-                .or(reference).or(driving).cloned())
-        })
+        Self::openWithDictionary(args, resources, Some(DRIVING_VARIANT_FILE), None, reader_error, Self::defaultDictionary)
+    }
+
+    // MultiVariantWalker constructs FeatureInput(path), even for a single -V.
+    pub(crate) fn newMulti(
+        args: &ParsedArguments<'_>,
+        resources: &mut Vec<FeatureDataSource>,
+    ) -> HtsResult<Self> {
+        Self::openWithDictionary(args, resources, None, None, |_, e| user(e), Self::defaultDictionary)
+            .map(|(walker, _)| walker)
+    }
+
+    fn defaultDictionary(
+        driving: Option<&SAMSequenceDictionary>,
+        reference: Option<&SAMSequenceDictionary>,
+    ) -> HtsResult<Option<SAMSequenceDictionary>> {
+        // Prefer the driving VCF unless its contigs are known solely
+        // from an index. In that case prefer a full reference dictionary.
+        Ok(driving.filter(|d| d.getSequences().iter().any(|seq|
+            seq.getSequenceLength() != SAMSequenceRecord::UNKNOWN_SEQUENCE_LENGTH))
+            .or(reference).or(driving).cloned())
     }
 
     pub(crate) fn newWithDictionary(
@@ -272,12 +292,14 @@ impl VariantWalkerBase {
         best: impl Fn(Option<&SAMSequenceDictionary>, Option<&SAMSequenceDictionary>)
             -> HtsResult<Option<SAMSequenceDictionary>>,
     ) -> HtsResult<Self> {
-        Self::openWithDictionary(args, resources, master, |_, e| user(e), best).map(|(walker, _)| walker)
+        Self::openWithDictionary(args, resources, Some(DRIVING_VARIANT_FILE), master, |_, e| user(e), best)
+            .map(|(walker, _)| walker)
     }
 
     fn openWithDictionary(
         args: &ParsedArguments<'_>,
         resources: &mut Vec<FeatureDataSource>,
+        drivingName: Option<&str>,
         master: Option<&SAMSequenceDictionary>,
         reader_error: fn(&std::path::Path, std::io::Error) -> Failure,
         best: impl Fn(Option<&SAMSequenceDictionary>, Option<&SAMSequenceDictionary>)
@@ -288,7 +310,7 @@ impl VariantWalkerBase {
             .map(ReferenceContext::new).transpose()?;
         for key in ["aggregate", "resource", "germline-resource", "dbsnp", "supporting-callsets", "recal-file"] {
             for (name, tag) in args.values(key).iter().zip(args.tags(key)) {
-                let resource = FeatureDataSource::new(name, tag.as_deref()).map_err(|failure| {
+                let resource = FeatureDataSource::new(name, tag.as_deref().map(featureTagName)).map_err(|failure| {
                     // A recalibration track may not have a VCF suffix. On a failed
                     // open, distinguish an unrecognized resource from a bad VCF.
                     if key == "recal-file" && failure.0 == 2 {
@@ -311,13 +333,24 @@ impl VariantWalkerBase {
         }
         let name = args.values("variant").first().unwrap().as_str();
         let input = HtsPath::new(name).map_err(user)?;
+        // VariantWalker.initializeDrivingVariants constructs FeatureInput(path, name).
+        // Only the copy is renamed. The original tag and attributes still belong
+        // to the argument rendered in the VCF command line.
+        let tag = args.tags("variant").first().and_then(Option::as_deref).map(featureTagName);
+        if let (Some(old), Some(new)) = (tag, drivingName) {
+            if crate::command_line_program_native::warnEnabled() {
+                crate::gatk_annotation_plugin_native::warning("FeatureInput", format_args!(
+                    "FeatureInput: user-provided tag name {old} will be replaced with {new}"
+                ));
+            }
+        }
         let path = input.toPath().map_err(user)?;
         if !path.try_exists().map_err(user)? {
             return Err(user(format!("Couldn't read file {}. Error was: It doesn't exist.", input.getURI())));
         }
         let mut reader = VCFFileReader::withRequirement(path, false).map_err(|e| reader_error(path, e))?;
         let indexed = reader.isQueryable().map_err(user)?;
-        checkIndex(name, args.tags("variant").first().and_then(Option::as_deref), indexed)?;
+        checkIndex(name, drivingName.or(tag), indexed)?;
         let mut variantDictionary = reader.getHeader().getSequenceDictionary().map_err(user)?;
         if indexed && variantDictionary.as_ref().is_none_or(|d| d.getSequences().is_empty()) {
             variantDictionary = crate::index_utils_native::createSequenceDictionaryFromFeatureIndex(

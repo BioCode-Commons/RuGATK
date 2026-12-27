@@ -6,6 +6,7 @@ use crate::{
     read_walker_native::mapped,
     simple_interval::SimpleInterval,
     sv_interval::SVInterval,
+    sv_contig_alignments_modifier::AlnModType,
     sv_strand::Strand,
     tail::Tail,
 };
@@ -29,6 +30,7 @@ pub struct AlignmentInterval {
     pub mapQual: i32,
     pub mismatches: i32,
     pub alnScore: i32,
+    pub alnModType: AlnModType,
 }
 
 fn invalid(message: impl fmt::Display) -> Failure {
@@ -88,6 +90,20 @@ impl AlignmentInterval {
                 read.getReadName().unwrap_or("null")
             )));
         }
+        Self::fromMappedSAMRecord(read)
+    }
+
+    pub fn fromSAMRecord(read: &SAMRecord) -> HtsResult<Self> {
+        if read.getReadUnmappedFlag() {
+            return Err(invalid(format!(
+                "sam record being used to construct AlignmentInterval is unmapped: {}",
+                read.toString().map_err(invalid)?
+            )));
+        }
+        Self::fromMappedSAMRecord(read)
+    }
+
+    fn fromMappedSAMRecord(read: &SAMRecord) -> HtsResult<Self> {
         let span = SimpleInterval::new(
             Some(read.getReferenceName()),
             read.getAlignmentStart(),
@@ -114,7 +130,27 @@ impl AlignmentInterval {
         Ok(Self {
             referenceSpan, startInAssembledContig, endInAssembledContig,
             cigarAlong5to3DirectionOfContig: cigar, forwardStrand, mapQual, mismatches, alnScore,
+            alnModType: AlnModType::NONE,
         })
+    }
+
+    pub(crate) fn checkValidArgument(
+        cigar: &Cigar, referenceSpan: &SimpleInterval, readStart: i32, readEnd: i32,
+    ) -> HtsResult<()> {
+        // A split block is bounded by alignment operators. Any terminal
+        // insertion outside those bounds has already become a soft clip.
+        let softClippedBases = cigar.getCigarElements().iter()
+            .filter(|ce| ce.getOperator() == CigarOperator::S)
+            .fold(0i32, |sum, ce| sum.wrapping_add(ce.getLength()));
+        let readLength = cigar.getReadLength().wrapping_sub(softClippedBases);
+        if cigar.getReferenceLength() != referenceSpan.size()
+            || readLength != readEnd.wrapping_sub(readStart).wrapping_add(1)
+        {
+            return Err(invalid(format!(
+                "Encountering invalid arguments for constructing alignment,\tcigar: {cigar} ref.span: {referenceSpan} read span: {readStart}-{readEnd}"
+            )));
+        }
+        Ok(())
     }
 
     pub fn cigarAlongReference(&self) -> Cigar {
@@ -149,12 +185,11 @@ impl AlignmentInterval {
         builder
     }
 
-    // SAM and SA constructors always produce unmodified alignments (AlnModType.NONE).
     pub fn toPackedString(&self) -> String {
         let dir = if self.forwardStrand { "+" } else { "-" };
-        format!("{}_{}_{}_{dir}_{}_{}_{}_{}_O", self.startInAssembledContig,
+        format!("{}_{}_{}_{dir}_{}_{}_{}_{}_{}", self.startInAssembledContig,
             self.endInAssembledContig, self.referenceSpan, self.cigarAlong5to3DirectionOfContig,
-            self.mapQual, self.mismatches, self.alnScore)
+            self.mapQual, self.mismatches, self.alnScore, self.alnModType)
     }
 
     pub fn containsGapOfEqualOrLargerSize(&self, gapSize: i32) -> bool {

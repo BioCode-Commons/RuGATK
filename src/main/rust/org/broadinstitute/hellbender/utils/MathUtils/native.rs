@@ -101,6 +101,20 @@ impl Log10Math {
         hi + (self.log10)(1.0 + (self.pow10)(delta))
     }
 
+    /// This overload chooses the first maximum and adds the other terms
+    /// in the original argument order, including for tied values.
+    #[cfg(feature = "jvm-free")]
+    pub fn log10SumLog10Triple(&self, a: f64, b: f64, c: f64) -> f64 {
+        let (max, x, y) = if a >= b && a >= c {
+            (a, b, c)
+        } else if b >= c {
+            (b, a, c)
+        } else {
+            (c, a, b)
+        };
+        max + (self.log10)(1.0 + (self.pow10)(x - max) + (self.pow10)(y - max))
+    }
+
     pub fn normalizeLog10(&self, values: &mut [f64]) -> HtsResult<()> {
         let sum = self.log10SumLog10(values)?;
         for value in values {
@@ -121,4 +135,30 @@ pub(crate) fn sampleIndicesWithoutReplacement(
     random
         .next_permutation(n, k)
         .map_err(|e| crate::failure::Failure(3, e.to_string()))
+}
+
+/// The two-value overload of MathUtils.approximateLog10SumLog10.
+/// Its Jacobian correction uses fastRound(difference / step) with the
+/// precomputed reciprocal of the step. No interpolation is performed.
+#[cfg(feature = "jvm-free")]
+#[inline]
+pub fn approximateLog10SumLog10(a: f64, b: f64) -> f64 {
+    const TABLE_STEP: f64 = 0.0001;
+    const INV_STEP: f64 = 1.0 / TABLE_STEP;
+    static CACHE: std::sync::LazyLock<Vec<f64>> = std::sync::LazyLock::new(|| {
+        use rupicard_core::picard::fingerprint::haplotype_probabilities_using_log_likelihoods::probability_pow10;
+        (0..=80000).map(|k| {
+            crate::qual_quantizer::log10(1.0 + probability_pow10(f64::from(-k) * TABLE_STEP))
+        }).collect()
+    });
+    let (small, large) = if a > b { (b, a) } else { (a, b) };
+    if small == f64::NEG_INFINITY {
+        return large;
+    }
+    let diff = large - small;
+    large + if diff < 8.0 {
+        CACHE[(diff * INV_STEP + 0.5) as usize]
+    } else {
+        0.0
+    }
 }

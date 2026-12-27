@@ -4,6 +4,11 @@
 
 #[path = "attributes.rs"]
 mod attributes;
+#[cfg(feature = "jvm-free")]
+#[path = "posterior.rs"]
+mod posterior;
+#[cfg(feature = "jvm-free")]
+pub use posterior::{phredNoVariantPosteriorProbability, posteriorQualUpdate};
 
 use crate::{
     af_calculation_result_native::AFCalculationResult,

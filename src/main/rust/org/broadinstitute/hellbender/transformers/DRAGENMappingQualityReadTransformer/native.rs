@@ -18,3 +18,17 @@ pub(crate) fn apply(read: &SAMRecord) -> HtsResult<i32> {
     }
     Ok(quality)
 }
+
+pub fn mapMappingQualityToPhredLikelihoodScore(val: i32) -> HtsResult<f64> {
+    const X: [i32; 6] = [0, 30, 60, 100, 200, 256];
+    const Y: [i32; 6] = [0, 30, 40, 45, 50, 50];
+    for i in 1..X.len() {
+        if val <= X[i] {
+            let xfactor = 1.0 * val.wrapping_sub(X[i - 1]) as f64 / (X[i] - X[i - 1]) as f64;
+            return Ok(Y[i - 1] as f64 + xfactor * (Y[i] - Y[i - 1]) as f64);
+        }
+    }
+    Err(crate::failure::Failure(3,format!(
+        "org.broadinstitute.hellbender.exceptions.GATKException: Something went wrong trying to map an an invalid XQ tag '{val}' val must fall between 0 and 250"
+    )))
+}

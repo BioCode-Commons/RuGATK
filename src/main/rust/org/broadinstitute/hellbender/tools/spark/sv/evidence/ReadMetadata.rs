@@ -120,7 +120,7 @@ impl PartitionStatistics {
     }
 }
 
-pub(crate) struct ReadMetadata {
+pub struct ReadMetadata {
     pub(crate) header: Arc<SAMFileHeader>,
     pub(crate) crossContigsToIgnore: HashSet<i32>,
     pub(crate) avgReadLen: i32,
@@ -150,18 +150,19 @@ impl ReadMetadata {
             filter,
             maxTrackedFragmentLength,
             HashSet::new(),
-            |_, _| Ok(()),
+            |_, _, _| Ok(()),
         )
     }
     pub(crate) fn withReads(
+        layout: (u64, usize),
         ctx: GATKSparkTool,
         filter: &SVReadFilter,
         maxTrackedFragmentLength: usize,
         crossContigsToIgnore: HashSet<i32>,
-        retain: impl FnMut(SAMRecord, Option<i32>) -> HtsResult<()>,
+        retain: impl FnMut(usize, SAMRecord, Option<i32>) -> HtsResult<()>,
     ) -> HtsResult<Self> {
         Self::collect(
-            (u64::MAX, 1),
+            layout,
             ctx,
             filter,
             maxTrackedFragmentLength,
@@ -176,7 +177,7 @@ impl ReadMetadata {
         filter: &SVReadFilter,
         maxTrackedFragmentLength: usize,
         crossContigsToIgnore: HashSet<i32>,
-        mut retain: impl FnMut(SAMRecord, Option<i32>) -> HtsResult<()>,
+        mut retain: impl FnMut(usize, SAMRecord, Option<i32>) -> HtsResult<()>,
     ) -> HtsResult<Self> {
         let mut reads = ctx.reads.ok_or("Missing reads")?;
         if count > 1 {
@@ -212,7 +213,7 @@ impl ReadMetadata {
                 filter,
                 maxTrackedFragmentLength,
             )?;
-            retain(read, aligned)
+            retain(id, read, aligned)
         })?;
         let nReads = partitions.iter().map(|p| p.nReads).sum::<i64>();
         let maxReadsInPartition = partitions.iter().map(|p| p.nReads).max().unwrap_or(0);

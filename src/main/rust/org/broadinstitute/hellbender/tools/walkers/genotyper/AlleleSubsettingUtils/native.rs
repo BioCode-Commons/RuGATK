@@ -1,6 +1,5 @@
-//! The GenotypeGVCFs overload of AlleleSubsettingUtils.subsetAlleles.
-//! Its alleleBasedLengthAnnots list is empty. Neither of its two assignment
-//! modes consults a GenotypePriorCalculator.
+//! AlleleSubsettingUtils.subsetAlleles with an empty alleleBasedLengthAnnots
+//! list. Only posterior assignment consults the genotype prior calculator.
 #![allow(non_snake_case)]
 
 use crate::{
@@ -157,6 +156,40 @@ pub fn subsetAlleles(
     allelesToKeep: &[Allele],
     assignmentMethod: GenotypeAssignmentMethod,
 ) -> HtsResult<GenotypesContext> {
+    projectAlleles(originalGs, defaultPloidy, originalAlleles, allelesToKeep, |gb, gl, best, gq, g| {
+        makeGenotypeCall(gb, assignmentMethod, gl, best, gq, allelesToKeep, g)
+    })
+}
+
+#[cfg(feature = "jvm-free")]
+pub fn subsetAllelesWithPriors(
+    originalGs: &GenotypesContext,
+    defaultPloidy: i32,
+    originalAlleles: &[Allele],
+    allelesToKeep: &[Allele],
+    gpc: Option<&crate::genotype_prior_calculator::GenotypePriorCalculator>,
+    assignmentMethod: GenotypeAssignmentMethod,
+) -> HtsResult<GenotypesContext> {
+    if assignmentMethod != GenotypeAssignmentMethod::USE_POSTERIOR_PROBABILITIES {
+        return subsetAlleles(originalGs, defaultPloidy, originalAlleles, allelesToKeep, assignmentMethod);
+    }
+    projectAlleles(originalGs, defaultPloidy, originalAlleles, allelesToKeep, |gb, gl, _, _, g| {
+        crate::gatk_variant_context_utils_native::posterior::makeGenotypeCall(
+            gb, gl, allelesToKeep, g, gpc,
+        )
+    })
+}
+
+fn projectAlleles(
+    originalGs: &GenotypesContext,
+    defaultPloidy: i32,
+    originalAlleles: &[Allele],
+    allelesToKeep: &[Allele],
+    mut assign: impl FnMut(
+        &mut GenotypeBuilder, Option<&[f64]>, usize, f64,
+        &ruhtsjdk::htsjdk::variant::variantcontext::Genotype,
+    ) -> HtsResult<bool>,
+) -> HtsResult<GenotypesContext> {
     let Some(reference) = allelesToKeep.first() else {
         return Err(error(
             "java.lang.IllegalArgumentException: must keep at least one allele",
@@ -263,7 +296,7 @@ pub fn subsetAlleles(
             gb.log10PError(gq);
         }
         let gl = (!scaled.is_empty()).then_some(scaled.as_slice());
-        let keepAD = makeGenotypeCall(&mut gb, assignmentMethod, gl, best, gq, allelesToKeep, g)?;
+        let keepAD = assign(&mut gb, gl, best, gq, g)?;
         if let Some(old) = sac {
             let counts = subsetSACAlleles(old, originalAlleles, allelesToKeep)?;
             gb.attribute(

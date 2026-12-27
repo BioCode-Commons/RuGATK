@@ -1,8 +1,8 @@
 //! Borrow the active columns in target allele order, without copying likelihood values.
 #![allow(non_snake_case)]
 use crate::{
-    allele_list::invalid, allele_list_permutation::AlleleListPermutation,
-    genotyping_data::SampleMatrix, likelihood_matrix::LikelihoodMatrix, reference_types::HtsResult,
+    allele_list::invalid, allele_list_permutation::AlleleListPermutation, failure::HtsResult,
+    genotyping_data::SampleMatrix, likelihood_matrix::LikelihoodMatrix,
 };
 
 pub struct AlleleLikelihoodMatrixMapper<'a> {
@@ -21,7 +21,10 @@ impl<'a> AlleleLikelihoodMatrixMapper<'a> {
         'r: 'm,
     {
         rows.clear();
+        #[cfg(feature = "htsjdk-jni")]
         let width = original.evidence.len();
+        #[cfg(feature = "jvm-free")]
+        let width = original.evidenceCount;
         let active = |row: &'r Vec<f64>| {
             row.get(..width)
                 .ok_or_else(|| invalid("likelihood matrix row length differs from evidence count"))

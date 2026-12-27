@@ -365,7 +365,7 @@ fn instanceMain(tool: &str, argv: &[impl AsRef<OsStr>]) -> HtsResult<()> {
             crate::reads_spark_sink::validateArguments(&args)?;
             let params = crate::structural_variation_discovery_arguments::FindBreakpointEvidenceSparkArgumentCollection::new(&args)?;
             let ctx = initialize(&["WellformedReadFilter"])?;
-            return crate::extract_sv_evidence_spark::runTool(ctx, &args, params);
+            return crate::extract_sv_evidence_spark::runTool(context, ctx, &args, params);
         }
         if writesReads {
             let sort = tool == "SortSamSpark";

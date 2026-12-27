@@ -80,12 +80,27 @@ impl<'a> KSWindowFinder<'a> {
         library: usize,
         evidence: &mut Vec<BreakpointEvidence>,
     ) -> HtsResult<()> {
-        let start = read.getAlignmentStart();
+        self.testTemplate(
+            read.getAlignmentStart(),
+            read.getInferredInsertSize(),
+            contig,
+            library,
+            evidence,
+        )
+    }
+    pub(crate) fn testTemplate(
+        &mut self,
+        start: i32,
+        insertSize: i32,
+        contig: i32,
+        library: usize,
+        evidence: &mut Vec<BreakpointEvidence>,
+    ) -> HtsResult<()> {
         if self.curContig != Some(contig) || start >= self.curEnd {
             self.checkHistograms(evidence)?;
             self.advanceBlock(contig, start);
         }
         self.histograms[library][self.fillIdx]
-            .addObservation(read.getInferredInsertSize().wrapping_abs())
+            .addObservation(insertSize.wrapping_abs())
     }
 }

@@ -1,12 +1,17 @@
 //! Index mapping between two ordered collections.
 #![allow(non_snake_case)]
-use crate::reference_types::HtsResult;
+use crate::failure::HtsResult;
+#[cfg(feature = "htsjdk-jni")]
 use jni::JNIEnv;
 
 pub trait Permutation<E> {
     fn isPartial(&self) -> bool;
     fn isNonPermuted(&self) -> bool;
-    fn toIndex(&self, env: &mut JNIEnv, fromIndex: i32) -> HtsResult<i32>;
+    fn toIndex(
+        &self,
+        #[cfg(feature = "htsjdk-jni")] env: &mut JNIEnv,
+        fromIndex: i32,
+    ) -> HtsResult<i32>;
     fn fromIndex(&self, toIndex: i32) -> HtsResult<i32>;
     fn isKept(&self, fromIndex: i32) -> HtsResult<bool>;
     fn fromSize(&self) -> i32 {

@@ -12,16 +12,136 @@ use crate::{
     sv_interval::SVInterval,
     sv_interval_coverage_finder::{CandidateCoverageInterval, IntervalCoverageFinder},
     sv_interval_tree::SVIntervalTree,
+    sv_read_classifier::ReadClassifier,
     sv_read_filter::SVReadFilter,
     sv_read_metadata::ReadMetadata,
     variant_walker::native::user,
 };
-use ruhtsjdk::htsjdk::samtools::{SAMRecord, SAMSequenceDictionary, SortOrder};
+use ruhtsjdk::htsjdk::samtools::{SAMFileHeader, SAMRecord, SAMSequenceDictionary, SAMTag, SortOrder};
 use rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments;
 use std::{
     collections::HashSet,
-    io::{BufWriter, Write},
+    fs::File,
+    io::{self, BufReader, BufWriter, Cursor, Read, Seek, Write},
+    path::PathBuf,
 };
+
+// A summary holds the BAM virtual pointer and the fixed fields used by
+// the depth and pair tests. The library index is resolved after metadata
+// sorting. A zero group requests full classification of the original read.
+const SUMMARY_BYTES: usize = 32;
+const PAGE_BYTES: usize = 4 * 1024 * 1024;
+
+pub(crate) struct ReadSummaries {
+    pub(crate) counts: Vec<usize>,
+    page: Vec<u8>,
+    file: Option<File>,
+    temp: PathBuf,
+}
+
+impl ReadSummaries {
+    fn new(n: usize, args: &ParsedArguments) -> Self {
+        Self {
+            counts: vec![0; n],
+            page: Vec::new(),
+            file: None,
+            temp: args.get("tmp-dir").map(PathBuf::from).unwrap_or_else(std::env::temp_dir),
+        }
+    }
+
+    // Summaries contain genomic coordinates. Keep the scratch file
+    // private, unlinked before the first write and closed on every exit.
+    #[cfg(unix)]
+    fn scratch(&self) -> io::Result<File> {
+        use std::{os::unix::fs::OpenOptionsExt, sync::atomic::{AtomicU64, Ordering}};
+        static ID: AtomicU64 = AtomicU64::new(0);
+        let path = self.temp.join(format!(
+            ".rugatk-sv-{}-{}", std::process::id(), ID.fetch_add(1, Ordering::Relaxed),
+        ));
+        let file = File::options().read(true).write(true).create_new(true)
+            .mode(0o600).open(&path)?;
+        std::fs::remove_file(path)?;
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    fn scratch(&self) -> io::Result<File> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.file.is_none() {
+            self.file = Some(self.scratch()?);
+        }
+        if let Some(file) = &mut self.file {
+            file.write_all(&self.page)?;
+        }
+        self.page.clear();
+        Ok(())
+    }
+
+    fn add(
+        &mut self, partition: usize, read: &SAMRecord, contig: i32, end: i32, aligned: i32,
+        header: &SAMFileHeader, filter: &SVReadFilter,
+    ) -> HtsResult<bool> {
+        let Some(pointer) = read.getFileSource().and_then(|src| src.getFilePointer()) else {
+            return Ok(false);
+        };
+        if self.page.len() == PAGE_BYTES && self.flush().is_err() {
+            return Ok(false);
+        }
+        let mut group = 0;
+        if ReadClassifier::canDefer(read, filter)? {
+            let index = match read.getStringAttribute(SAMTag::RG).map_err(user)? {
+                None => Some(1),
+                Some(id) => header.getReadGroups().iter()
+                    .position(|item| item.getReadGroupId() == Some(id))
+                    .and_then(|i| i32::try_from(i + 2).ok()),
+            };
+            if let Some(index) = index {
+                // Positive groups are template-length observations. Negative
+                // groups still need the same discordant-pair test.
+                group = if filter.isTemplateLenTestable(read, aligned)? { index } else { -index };
+            }
+        }
+        self.page.extend_from_slice(&pointer.getFirstOffset().to_le_bytes());
+        for value in [contig, read.getAlignmentStart(), end, aligned, read.getInferredInsertSize(), group] {
+            self.page.extend_from_slice(&value.to_le_bytes());
+        }
+        self.counts[partition] += 1;
+        Ok(true)
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        if self.file.is_some() {
+            self.flush()?;
+            if let Some(file) = &mut self.file {
+                file.rewind()?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn intoReader(self) -> (Vec<usize>, Box<dyn Read>) {
+        let reader: Box<dyn Read> = match self.file {
+            Some(file) => Box::new(BufReader::with_capacity(PAGE_BYTES, file)),
+            None => Box::new(Cursor::new(self.page)),
+        };
+        (self.counts, reader)
+    }
+
+    pub(crate) fn read(reader: &mut dyn Read) -> io::Result<(i64, [i32; 6])> {
+        let mut raw = [0u8; SUMMARY_BYTES];
+        reader.read_exact(&mut raw)?;
+        let mut offset = [0u8; 8];
+        offset.copy_from_slice(&raw[..8]);
+        let fields = std::array::from_fn(|i| {
+            let mut value = [0u8; 4];
+            value.copy_from_slice(&raw[8+4*i..12+4*i]);
+            i32::from_le_bytes(value)
+        });
+        Ok((i64::from_le_bytes(offset), fields))
+    }
+}
 
 fn readCrossContigsToIgnoreFile(
     raw: &str,
@@ -45,12 +165,34 @@ fn readCrossContigsToIgnoreFile(
 pub(crate) struct EvidenceInput {
     pub(crate) metadata: ReadMetadata,
     pub(crate) coverage: IntervalCoverageFinder,
-    pub(crate) reads: Vec<(SAMRecord, i32, i32)>,
+    pub(crate) reads: Vec<Vec<(SAMRecord, i32, i32)>>,
+    // For streaming classification keep the exact post-filter lengths of
+    // all input partitions, including empty ones, instead of the reads.
+    pub(crate) replay: Option<Vec<usize>>,
+    pub(crate) summaries: Option<ReadSummaries>,
 }
+
+pub(crate) fn evidenceLength(
+    read: &SAMRecord,
+    aligned: Option<i32>,
+    filter: &SVReadFilter,
+) -> HtsResult<Option<i32>> {
+    if read.getFlags() & 0x100 != 0 {
+        return Ok(None);
+    }
+    let aligned = match aligned {
+        Some(n) => n,
+        None => crate::cigar_utils::countAlignedBases(read.getCigar().map_err(user)?),
+    };
+    Ok(filter.isEvidence(read, aligned).then_some(aligned))
+}
+
 pub(crate) fn buildMetadata(
-    ctx: GATKSparkTool,
+    mut ctx: GATKSparkTool,
     args: &ParsedArguments,
     filter: &SVReadFilter,
+    layout: (u64, usize),
+    cacheLimit: Option<usize>,
 ) -> HtsResult<EvidenceInput> {
     let header = ctx.reads.as_ref().ok_or("Missing reads")?.sharedHeader();
     if header.getSortOrder() != SortOrder::coordinate {
@@ -83,14 +225,44 @@ pub(crate) fn buildMetadata(
     }
     let mut coverage = IntervalCoverageFinder::default();
     let mut reads = Vec::new();
+    // Keep partitions with no selected reads. Spark still writes a part
+    // file for each of them, even if a requested interval misses the split.
+    reads.try_reserve_exact(layout.1)
+        .map_err(|_| Failure(3, "Too many BAM input partitions".into()))?;
+    if cacheLimit != Some(0) {
+        reads.resize_with(layout.1, Vec::new);
+    }
+    let mut counts = vec![0usize; layout.1];
+    let mut retained = 0usize;
+    let mut streaming = cacheLimit == Some(0);
+    let mut summaries = None;
+    if streaming && args.get("read-validation-stringency").unwrap_or("SILENT") == "SILENT" {
+        let source = ctx.reads.as_mut().ok_or("Missing reads")?;
+        if source.transform.is_none() && !source.isCram {
+            if layout.1 == 1 {
+                source.includeFileSource()?;
+            }
+            summaries = Some(ReadSummaries::new(layout.1, args));
+        }
+    }
+    let mut previous = 0;
     // Fold the two Spark scans into the same BAM traversal. Retain only
     // candidates needed after library statistics and depth are known.
     let metadata = ReadMetadata::withReads(
+        layout,
         ctx,
         filter,
         max as usize,
         ignore.clone(),
-        |read, aligned| {
+        |partition, mut read, aligned| {
+            // BAM records are supplied in virtual-file-offset order. An
+            // ordered replay can use these boundaries without allocating
+            // another SAMFileSource for every record on its second pass.
+            if partition < previous {
+                return Err(Failure(3, "Input BAM partitions are out of order".into()));
+            }
+            previous = partition;
+            counts[partition] += 1;
             let contig = header.getSequenceIndex(read.getReferenceName());
             if !SVReadFilter::isMappedToPrimaryContig(&read, contig, &ignore) {
                 return Ok(());
@@ -104,13 +276,23 @@ pub(crate) fn buildMetadata(
                 SVInterval::new(contig, read.getAlignmentStart(), end.wrapping_add(1))?,
                 length,
             )?;
-            if read.getFlags() & 0x100 == 0 {
-                let aligned = match aligned {
-                    Some(n) => n,
-                    None => crate::cigar_utils::countAlignedBases(read.getCigar().map_err(user)?),
-                };
-                if filter.isEvidence(&read, aligned) {
-                    reads.push((read, contig, aligned))
+            if !streaming || summaries.is_some() {
+                if let Some(aligned) = evidenceLength(&read, aligned, filter)? {
+                    if let Some(index) = &mut summaries {
+                        if !index.add(partition, &read, contig, end, aligned, &header, filter)? {
+                            // A missing source offset or unavailable scratch
+                            // space selects the bounded sequential replay.
+                            summaries = None;
+                        }
+                    } else if cacheLimit == Some(retained) {
+                        reads.clear();
+                        streaming = true;
+                    } else {
+                        // No classifier inspects the BAM byte range.
+                        read.setFileSource(None);
+                        reads[partition].push((read, contig, aligned));
+                        retained += 1;
+                    }
                 }
             }
             Ok(())
@@ -119,10 +301,15 @@ pub(crate) fn buildMetadata(
     if let Some(path) = args.get("read-metadata") {
         metadata.writeMetadata(path)?;
     }
+    if summaries.as_mut().is_some_and(|index| index.finish().is_err()) {
+        summaries = None;
+    }
     Ok(EvidenceInput {
         metadata,
         coverage,
         reads,
+        replay: (streaming && summaries.is_none()).then_some(counts),
+        summaries,
     })
 }
 
@@ -444,6 +631,7 @@ pub fn readExternalEvidence(
 /// Results before optional assembly, for a single local input partition.
 pub struct EvidenceScanResults {
     pub header: std::sync::Arc<ruhtsjdk::htsjdk::samtools::SAMFileHeader>,
+    pub maxMedianFragmentSize: i32,
     pub intervals: Vec<SVInterval>,
     pub evidenceTargetLinks: Vec<EvidenceTargetLink>,
 }
@@ -456,6 +644,18 @@ pub fn scanEvidence(
     minCoherentEvidenceWeightPerCoverage: f64,
     tracks: &EvidenceTracks<'_>,
 ) -> HtsResult<EvidenceScanResults> {
+    scanEvidenceWithMetadata(input, minEvidenceWeightPerCoverage,
+        minCoherentEvidenceWeightPerCoverage, tracks).map(|(results, _)| results)
+}
+
+/// Retain the metadata already computed by the scan for the downstream
+/// annotation stage. The input records are still released before writing.
+pub fn scanEvidenceWithMetadata(
+    input: &str,
+    minEvidenceWeightPerCoverage: f64,
+    minCoherentEvidenceWeightPerCoverage: f64,
+    tracks: &EvidenceTracks<'_>,
+) -> HtsResult<(EvidenceScanResults, ReadMetadata)> {
     use crate::{
         extract_sv_evidence_spark::validatePartition,
         sv_read_classifier::ReadClassifier,
@@ -502,7 +702,8 @@ pub fn scanEvidence(
     let ctx = GATKSparkTool::initializeInputs(&context, &args, &["WellformedReadFilter"])?;
     validatePartition(&ctx, &args)?;
     let filter = SVReadFilter(Default::default());
-    let EvidenceInput { metadata, coverage, reads } = buildMetadata(ctx, &args, &filter)?;
+    let EvidenceInput { metadata, coverage, reads, .. } =
+        buildMetadata(ctx, &args, &filter, (u64::MAX, 1), None)?;
     let bounds = metadata.getAllPartitionBounds();
     let external = readExternalEvidence(
         tracks.externalEvidenceFile, metadata.header.getSequenceDictionary(), &bounds,
@@ -511,7 +712,7 @@ pub fn scanEvidence(
     let high = findGenomewideHighCoverageIntervalsToIgnore(&metadata, coverage, &filter, &args)?;
     let mut classifier = ReadClassifier::new(&metadata, &filter, &high);
     let mut partition = Vec::new();
-    for item in reads.iter().map(Some).chain(std::iter::once(None)) {
+    for item in reads[0].iter().map(Some).chain(std::iter::once(None)) {
         for observation in classifier.apply(item)? {
             partition.push(ClassifiedEvidence::from(observation));
         }
@@ -521,15 +722,16 @@ pub fn scanEvidence(
     partition.extend(external.into_iter().flatten().map(|evidence| ClassifiedEvidence {
         evidence, template: None, splitRead: false,
     }));
+    let maxMedianFragmentSize = metadata.getMaxMedianFragmentSize();
     let (mut intervals,evidenceTargetLinks) = getIntervalsAndEvidenceTargetLinks(
         vec![partition], &bounds,
-        metadata.header.getSequenceDictionary().size(), metadata.getMaxMedianFragmentSize(),
+        metadata.header.getSequenceDictionary().size(), maxMedianFragmentSize,
         metadata.coverage, minEvidenceWeightPerCoverage, minCoherentEvidenceWeightPerCoverage,
     )?;
     // All evidence has been reduced to coordinates or owned template
     // names. Release the classified reads before writing the target links.
     drop(reads);
-    let header = metadata.header;
+    let header = std::sync::Arc::clone(&metadata.header);
     // Java emits target links before inspecting the exclusion file. Keep
     // them even if a subsequent interval-file parse fails.
     if let Some(path) = tracks.targetLinkFile {
@@ -539,14 +741,14 @@ pub fn scanEvidence(
         )?;
     }
     if intervals.is_empty() {
-        return Ok(EvidenceScanResults {
-            header, intervals, evidenceTargetLinks,
-        });
+        return Ok((EvidenceScanResults {
+            header, maxMedianFragmentSize, intervals, evidenceTargetLinks,
+        }, metadata));
     }
     intervals = removeIntervalsNearGaps(
         intervals, tracks.exclusionIntervalPadding, header.getSequenceDictionary(),
         tracks.exclusionIntervalsFile,
     )?;
     intervals.retain(|&interval| !SVReadFilter::containedInRegionToIgnore(interval, &high));
-    Ok(EvidenceScanResults { header, intervals, evidenceTargetLinks })
+    Ok((EvidenceScanResults { header, maxMedianFragmentSize, intervals, evidenceTargetLinks }, metadata))
 }

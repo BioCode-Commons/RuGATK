@@ -1,6 +1,6 @@
 //! Repeat context of reference offsets covered by HC events.
 #![allow(non_snake_case)]
-use crate::reference_types::{Failure, HtsResult};
+use crate::failure::{Failure, HtsResult};
 
 pub struct DragstrReferenceAnalyzer<'a> {
     bases: &'a [u8],
@@ -92,13 +92,14 @@ impl<'a> DragstrReferenceAnalyzer<'a> {
         }
     }
     fn lookup(&self, position: i32, array: &[i32]) -> HtsResult<i32> {
-        if position < self.start || position > self.end {
+        let offset = position.wrapping_sub(self.start);
+        if offset < 0 || position > self.end {
             return Err(Failure(
                 3,
                 format!("java.lang.IllegalArgumentException: postion {position} is outside bounds"),
             ));
         }
-        let i = (position - self.start) as usize;
+        let i = offset as usize;
         array.get(i).copied().ok_or_else(|| Failure(3,format!("java.lang.ArrayIndexOutOfBoundsException: Index {i} out of bounds for length {}",array.len())))
     }
     pub fn period(&self, position: i32) -> HtsResult<i32> {

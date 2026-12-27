@@ -22,6 +22,33 @@ pub(crate) const ARGUMENTS: [Spec<'static>; 11] = [
     Spec::new("cross-contigs-to-ignore", "", false, false),
 ];
 
+pub(crate) const STRUCTURAL_VARIANT_SIZE_LOWER_BOUND: i32 = 50;
+
+/// Filter thresholds used by AnnotatedVariantProducer.filterMergedVariantList.
+pub struct DiscoverVariantsFromContigAlignmentsArgumentCollection {
+    pub minMQ: i32,
+    pub minAlignLength: i32,
+}
+
+impl DiscoverVariantsFromContigAlignmentsArgumentCollection {
+    pub const GAPPED_ALIGNMENT_BREAK_DEFAULT_SENSITIVITY: i32 = STRUCTURAL_VARIANT_SIZE_LOWER_BOUND;
+    pub const CHIMERIC_ALIGNMENTS_HIGHMQ_THRESHOLD: i32 = 60;
+    pub const ASSEMBLY_ALIGNMENT_MQ_FILTER_DEFAULT: i32 = 30;
+    pub const DEFAULT_MIN_ALIGNMENT_LENGTH: i32 = 50;
+    pub const DEFAULT_ASSEMBLED_IMPRECISE_EVIDENCE_OVERLAP_UNCERTAINTY: i32 = 100;
+    pub const DEFAULT_IMPRECISE_VARIANT_EVIDENCE_THRESHOLD: i32 = 7;
+    pub const DEFAULT_MAX_CALLABLE_IMPRECISE_DELETION_SIZE: i32 = 15_000;
+}
+
+impl Default for DiscoverVariantsFromContigAlignmentsArgumentCollection {
+    fn default() -> Self {
+        Self {
+            minMQ: Self::ASSEMBLY_ALIGNMENT_MQ_FILTER_DEFAULT,
+            minAlignLength: Self::DEFAULT_MIN_ALIGNMENT_LENGTH,
+        }
+    }
+}
+
 pub(crate) struct FindBreakpointEvidenceSparkArgumentCollection {
     pub(crate) minEvidenceMapQ: i32,
     pub(crate) minEvidenceMatchLength: i32,

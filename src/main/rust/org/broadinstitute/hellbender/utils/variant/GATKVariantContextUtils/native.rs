@@ -66,6 +66,22 @@ fn error(e: GenotypesContextError) -> Failure {
     )
 }
 
+#[cfg(feature = "jvm-free")]
+#[path = "posterior.rs"]
+pub mod posterior;
+
+fn noData(gb: &mut GenotypeBuilder, originalGT: &Genotype) -> bool {
+    if originalGT.getGQ() == 0
+        && originalGT.getDP() == 0
+        && (originalGT.isHomRef() || originalGT.isNoCall())
+    {
+        gb.alleles(vec![Allele::NO_CALL; originalGT.getPloidy() as usize]);
+        gb.noPL().noDP().noAD().noGQ().noAttributes();
+        return true;
+    }
+    false
+}
+
 /// Assign calls after subsetAlleles has projected PL and GQ. `best` is the
 /// first maximum of the scaled GLs. Return false only when noAD() was called.
 /// SAC handling is independent of the result and still runs in the caller.
@@ -92,14 +108,7 @@ pub(crate) fn makeGenotypeCall(
     let ploidy = originalGT.getPloidy();
     // For the supported assignment modes every later branch replaces GT.
     // Only the early return requires materializing this initial no-call.
-    if originalGT.getGQ() == 0
-        && originalGT.getDP() == 0
-        && (originalGT.isHomRef() || originalGT.isNoCall())
-    {
-        gb.alleles(vec![Allele::NO_CALL; ploidy as usize]);
-        gb.noPL().noDP().noAD().noGQ().noAttributes();
-        return Ok(false);
-    }
+    if noData(gb, originalGT) { return Ok(false); }
 
     if assignmentMethod == DO_NOT_ASSIGN_GENOTYPES {
         // SelectVariants retains the original alleles after likelihood
@@ -274,6 +283,19 @@ pub(crate) fn determineReferenceAlleleFromIter<'a>(
         }
     }
     Ok(selected)
+}
+
+pub fn containsInlineIndel(vc: &VariantContext) -> bool {
+    containsInlineIndelForAlleles(vc.getReference(), vc.getAlternateAlleles())
+}
+
+pub fn containsInlineIndelForAlleles(reference: &Allele, alternates: &[Allele]) -> bool {
+    let refLength = reference.length();
+    // HTSJDK's allele factory canonicalizes '*' to SPAN_DEL. The Rust
+    // representation is a value, so use the corresponding named constant.
+    alternates.iter().any(|alt| {
+        !alt.isSymbolic() && alt != &Allele::SPAN_DEL && alt.length() != refLength
+    })
 }
 
 pub(crate) fn isSpanningDeletion(alt: &Allele) -> bool {
@@ -908,6 +930,136 @@ pub(crate) mod pileup {
                 >= minBQ
         }))
     }
+}
+
+/// The single-alternate form of createAlleleMapping. A mapped '*' never
+/// receives the padding suffix, and absent symbolic keys have no entry.
+#[cfg(feature = "jvm-free")]
+pub(crate) fn createAlleleMapping<'a>(
+    reference: &Allele,
+    inputRef: &Allele,
+    alt: &'a Allele,
+) -> HtsResult<Option<std::borrow::Cow<'a, Allele>>> {
+    use std::borrow::Cow;
+    if reference.length() < inputRef.length() {
+        return Err(Failure(3,format!("java.lang.IllegalStateException: BUG: inputRef={inputRef} is longer than refAllele={reference}")));
+    }
+    if reference.length() == inputRef.length() || alt == &Allele::SPAN_DEL {
+        return Ok(Some(Cow::Borrowed(alt)));
+    }
+    if alt.isSymbolic() || alt.isReference() {
+        return Ok(None);
+    }
+    let suffix = &reference.getBases()[inputRef.length() as usize..];
+    Allele::extend(alt, suffix)
+        .map(|a| Some(Cow::Owned(a)))
+        .map_err(|e| Failure(3, format!("{}: {e}", e.className())))
+}
+
+/// The assembly caller creates the records itself and each HC source
+/// occupies a contiguous run. The records have no genotypes, IDs, quality
+/// or filters. This is not the general VCF merge entry point.
+#[cfg(feature = "jvm-free")]
+pub(crate) fn simpleMerge(vcs: &[VariantContext]) -> HtsResult<Option<VariantContext>> {
+    use ruhtsjdk::htsjdk::variant::variantcontext::{
+        VariantAttribute, VariantAttributes, VariantContextError,
+    };
+    use std::collections::HashSet;
+    let Some(first) = vcs.first() else {
+        return Ok(None);
+    };
+    let Some(reference) = determineReferenceAllele(vcs, None)? else {
+        return Ok(None);
+    };
+    let mut longest = first;
+    let mut alleles = Vec::with_capacity(vcs.len() + 1);
+    let mut attributes = VariantAttributes::new();
+    let mut inconsistent = HashSet::new();
+    let mut depth = 0i32;
+    let failure = |e: VariantContextError| {
+        Failure(
+            3,
+            match e.getMessage() {
+                Some(msg) => format!("{}: {msg}", e.className()),
+                None => e.className().into(),
+            },
+        )
+    };
+    for vc in vcs {
+        if vc.getStart() != first.getStart() {
+            let first = first.toString().map_err(failure)?;
+            let second = vc.toString().map_err(failure)?;
+            return Err(Failure(3,format!("java.lang.IllegalStateException: BUG: attempting to merge VariantContexts with different start sites: first={first} second={second}")));
+        }
+        if vc.getEnd() > longest.getEnd() {
+            longest = vc;
+        }
+        // resolveIncompatibleAlleles returns the original list for equal
+        // references, but inserts a remapped reference after all alternates.
+        if vc.getReference() == reference {
+            for allele in vc.getAlleles() {
+                if !alleles.contains(allele) {
+                    alleles.push(allele.clone());
+                }
+            }
+        } else {
+            for alt in vc.getAlternateAlleles() {
+                if let Some(mapped) = createAlleleMapping(reference, vc.getReference(), alt)? {
+                    if !alleles.contains(mapped.as_ref()) {
+                        alleles.push(mapped.into_owned());
+                    }
+                }
+            }
+            if !alleles.contains(reference) {
+                alleles.push(reference.clone());
+            }
+        }
+        if vc.hasAttribute("DP") {
+            let dp = vc
+                .getAttributeAsInt("DP", 0)
+                .map_err(|e| Failure(3, format!("{}: {e}", e.className())))?;
+            depth = depth.wrapping_add(dp);
+        }
+        for (key, value) in vc.getAttributes() {
+            if inconsistent.contains(key.as_str()) {
+                continue;
+            }
+            if let Some(old) = attributes.get(key) {
+                if !matches!(old,VariantAttribute::String(s) if s==".") {
+                    if old != value {
+                        inconsistent.insert(key.as_str());
+                        attributes.remove(key);
+                    }
+                    continue;
+                }
+            }
+            attributes.insert(key.clone(), value.clone());
+        }
+    }
+    if !attributes.is_empty()
+        && vcs
+            .iter()
+            .any(|v| v.getAlleles().len() != 1 && v.getAlleles() != alleles.as_slice())
+    {
+        // calculateChromosomeCounts(...,true) for an ungenotyped event.
+        for key in ["AN", "AC", "AF"] {
+            attributes.remove(key);
+        }
+    }
+    if depth > 0 {
+        attributes.insert("DP".to_owned(), VariantAttribute::String(depth.to_string()));
+    }
+    let mut builder = VariantContextBuilder::withLocation(
+        first.getSource().unwrap_or_default(),
+        longest.getContig(),
+        i64::from(longest.getStart()),
+        i64::from(longest.getEnd()),
+        alleles,
+    );
+    if !attributes.is_empty() {
+        builder.attributes(&attributes);
+    }
+    builder.makeOwned().map(Some).map_err(failure)
 }
 
 /// Index the first allele list in the second after extending shorter REF

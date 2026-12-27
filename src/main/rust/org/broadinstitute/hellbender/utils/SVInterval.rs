@@ -27,6 +27,7 @@ impl SVInterval {
     pub fn getContig(self) -> i32 { self.contig }
     pub fn getStart(self) -> i32 { self.start }
     pub fn getEnd(self) -> i32 { self.end }
+    pub fn midpoint(self) -> i32 { self.start.wrapping_add(self.end) / 2 }
     pub fn getStartLocation(self) -> crate::sv_location::SVLocation {
         crate::sv_location::SVLocation::new(self.contig, self.start)
     }

@@ -39,6 +39,62 @@ fn isHighQualityRegion(read: &SAMRecord, idx: i32) -> HtsResult<bool> {
 }
 
 impl<'a> ReadClassifier<'a> {
+    /// Only plain inward-facing pairs are eligible for deferred decoding.
+    /// Reject any CIGAR that could trigger checkForSplitRead, even when
+    /// the clip would fail its subsequent quality test.
+    pub(crate) fn canDefer(read: &SAMRecord, filter: &SVReadFilter) -> HtsResult<bool> {
+        if !SVReadFilter::isPrimaryLine(read)
+            || !read.getReadPairedFlag()
+            || read.getFlags() & 8 != 0
+            || read.getMateAlignmentStart() == 0
+            || read.getMateReferenceName() == "*"
+            || read.getMateReferenceName() != read.getReferenceName()
+            || read.getReadNegativeStrandFlag() == (read.getFlags() & 32 != 0)
+            || Self::isOutie(read, filter.0.allowedShortFragmentOverhang)
+        {
+            return Ok(false);
+        }
+        Ok(!read.getCigar().map_err(user)?.getCigarElements().iter().any(|e| {
+            match e.getOperator() {
+                CigarOperator::S => e.getLength() >= MIN_SOFT_CLIP_LEN,
+                CigarOperator::I | CigarOperator::D => e.getLength() >= MIN_INDEL_LEN,
+                _ => false,
+            }
+        }))
+    }
+    fn isOutie(read: &SAMRecord, overhang: i32) -> bool {
+        let start = read.getAlignmentStart();
+        let mate = read.getMateAlignmentStart();
+        if read.getReadNegativeStrandFlag() {
+            start.wrapping_add(overhang) < mate
+        } else {
+            start.wrapping_sub(overhang) > mate
+        }
+    }
+    /// None requests the original BAM record for a possible outlier.
+    /// All other pairs still contribute to the original per-window KS test.
+    pub(crate) fn applyPair(
+        &mut self,
+        interval: SVInterval,
+        insertSize: i32,
+        library: usize,
+        testable: bool,
+    ) -> HtsResult<Option<Vec<BreakpointEvidence<'static>>>> {
+        let mut evidence = Vec::new();
+        if !SVReadFilter::containedInRegionToIgnore(interval, self.regionsToIgnore) {
+            if self.metadata.libraries[library].1.getZishScore(insertSize.wrapping_abs())?
+                > MAX_NON_OUTLIER_ZISH_SCORE
+            {
+                return Ok(None);
+            }
+            if testable {
+                self.smallIndelFinder.testTemplate(
+                    interval.start, insertSize, interval.contig, library, &mut evidence,
+                )?;
+            }
+        }
+        Ok(Some(evidence))
+    }
     pub(crate) fn new(
         metadata: &'a ReadMetadata,
         filter: &'a SVReadFilter,
@@ -155,7 +211,6 @@ impl<'a> ReadClassifier<'a> {
         let stats = &self.metadata.libraries[library].1;
         let overhang = self.filter.0.allowedShortFragmentOverhang;
         let reverse = read.getReadNegativeStrandFlag();
-        let start = read.getAlignmentStart();
         let mateStart = read.getMateAlignmentStart();
         let kind =
             if read.getFlags() & 8 != 0 || read.getMateReferenceName() == "*" || mateStart == 0 {
@@ -169,9 +224,7 @@ impl<'a> ReadClassifier<'a> {
                     ReadKind::InterContigPair
                 } else if reverse == (read.getFlags() & 32 != 0) {
                     ReadKind::SameStrandPair
-                } else if (reverse && start.wrapping_add(overhang) < mateStart)
-                    || (!reverse && start.wrapping_sub(overhang) > mateStart)
-                {
+                } else if Self::isOutie(read, overhang) {
                     ReadKind::OutiesPair
                 } else if stats.getZishScore(read.getInferredInsertSize().wrapping_abs())?
                     > MAX_NON_OUTLIER_ZISH_SCORE

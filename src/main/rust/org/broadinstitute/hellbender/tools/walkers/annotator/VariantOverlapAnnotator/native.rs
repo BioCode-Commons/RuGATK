@@ -13,9 +13,7 @@ use ruhtsjdk::htsjdk::{
 };
 use rupicard_barclay::argparser::tagged_argument_parser::ParsedArgument;
 
-#[path = "../../../../utils/haplotype/Event/native.rs"]
-mod event;
-use event::Event;
+use crate::haplotype_event_native::EventKey as Event;
 
 pub(crate) struct VariantOverlapAnnotator {
     tracks: Vec<(String, FeatureDataSource)>,

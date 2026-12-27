@@ -274,3 +274,291 @@ impl<'group, 'read> MarginalizedEvidence<'group, 'read> {
         self.retainEvidence(|fragment| interval.overlaps(Some(fragment.interval())));
     }
 }
+
+/// One sample of read evidence projected from haplotypes onto site alleles.
+/// The active read list is independent. Java shares the filtered list with
+/// the parent, so retaining evidence here must affect the next site too.
+pub struct MarginalizedReads<'a> {
+    parentValues: &'a [Vec<f64>],
+    parentEvidence: &'a [usize],
+    values: Vec<Vec<f64>>,
+    evidence: Vec<usize>,
+    filtered: &'a mut Vec<usize>,
+    pub isNaturalLog: bool,
+}
+
+impl SampleEvidenceLikelihoods {
+    /// Resume a sample whose active and filtered indices refer to the same
+    /// underlying read collection, without reassigning read identities.
+    pub fn fromEvidence(
+        values: Vec<Vec<f64>>,
+        evidence: Vec<usize>,
+        filtered: Vec<usize>,
+        reference: Option<usize>,
+    ) -> HtsResult<Self> {
+        if values.iter().any(|row| row.len() != evidence.len())
+            || reference.is_some_and(|r| r >= values.len())
+        {
+            return Err(crate::failure::Failure(
+                3,
+                "Invalid sample likelihood dimensions or reference allele index".into(),
+            ));
+        }
+        Ok(Self {
+            values,
+            evidence,
+            filtered,
+            reference,
+        })
+    }
+    pub fn marginalize(
+        &mut self,
+        map: &AlleleIndexMap,
+        isNaturalLog: bool,
+    ) -> HtsResult<MarginalizedReads<'_>> {
+        Ok(MarginalizedReads {
+            parentValues: &self.values,
+            parentEvidence: &self.evidence,
+            values: marginalLikelihoodsDirect(&self.values, self.evidence.len(), map)?,
+            evidence: self.evidence.clone(),
+            filtered: &mut self.filtered,
+            isNaturalLog,
+        })
+    }
+}
+
+impl MarginalizedReads<'_> {
+    pub fn evidence(&self) -> &[usize] {
+        &self.evidence
+    }
+    pub fn filteredEvidence(&self) -> &[usize] {
+        self.filtered
+    }
+    pub fn rows(&self) -> &[Vec<f64>] {
+        &self.values
+    }
+    pub fn sampleMatrix(&self) -> crate::genotyping_data::SampleMatrix<'_> {
+        crate::genotyping_data::SampleMatrix {
+            values: &self.values,
+            evidenceCount: self.evidence.len(),
+        }
+    }
+
+    pub fn retainEvidence(
+        &mut self,
+        mut predicate: impl FnMut(usize) -> HtsResult<bool>,
+    ) -> HtsResult<()> {
+        // Each predicate pass completes before changing its list. In contrast
+        // with filterPoorlyModeledEvidence, removed reads are not appended to
+        // the filtered list. Only the active prefix of each row is observable.
+        let mut remove = Vec::new();
+        for (i, &id) in self.evidence.iter().enumerate() {
+            if !predicate(id)? {
+                remove.push(i);
+            }
+        }
+        if !remove.is_empty() {
+            sample::compact(&mut self.evidence, &remove);
+            for row in &mut self.values {
+                sample::compact(row, &remove);
+            }
+            remove.clear();
+        }
+        for (i, &id) in self.filtered.iter().enumerate() {
+            if !predicate(id)? {
+                remove.push(i);
+            }
+        }
+        if !remove.is_empty() {
+            sample::compact(self.filtered, &remove);
+        }
+        Ok(())
+    }
+}
+
+use ruhtsjdk::htsjdk::variant::variantcontext::Allele;
+
+/// The single-candidate addMissingAlleles path used by HaplotypeCaller.
+/// Alleles and likelihood rows are in the same order for every sample.
+pub fn addNonReferenceAllele(
+    samples: &mut [MarginalizedReads<'_>],
+    alleles: &mut Vec<Allele>,
+    nonRefAllele: &Allele,
+) -> HtsResult<()> {
+    if nonRefAllele != &Allele::NON_REF_ALLELE {
+        return Err(exception(
+            "java.lang.IllegalArgumentException",
+            "the non-ref allele is not valid",
+        ));
+    }
+    if alleles.contains(nonRefAllele) {
+        return Ok(());
+    }
+    if samples
+        .iter()
+        .any(|sample| sample.values.len() != alleles.len())
+    {
+        return Err(crate::failure::Failure(
+            3,
+            "Inconsistent allele or evidence dimensions".into(),
+        ));
+    }
+    let index = alleles.len();
+    alleles.push(nonRefAllele.clone());
+    for sample in samples.iter_mut() {
+        sample
+            .values
+            .push(vec![f64::NEG_INFINITY; sample.evidence.len()]);
+    }
+    updateNonRefValues(samples, index, alleles, None);
+    Ok(())
+}
+
+/// None considers the full allele list. A restricted list selects candidates
+/// for the median only, never for the best-allele search.
+pub fn updateNonRefAlleleLikelihoods(
+    samples: &mut [MarginalizedReads<'_>],
+    alleles: &[Allele],
+    allelesToConsider: Option<&[Allele]>,
+) -> HtsResult<()> {
+    let Some(index) = alleles.iter().position(|a| a == &Allele::NON_REF_ALLELE) else {
+        return Ok(());
+    };
+    if samples
+        .iter()
+        .any(|sample| sample.values.len() != alleles.len())
+    {
+        return Err(crate::failure::Failure(
+            3,
+            "Inconsistent allele or evidence dimensions".into(),
+        ));
+    }
+    updateNonRefValues(samples, index, alleles, allelesToConsider);
+    Ok(())
+}
+
+fn updateNonRefValues(
+    samples: &mut [MarginalizedReads<'_>],
+    nonRefAlleleIndex: usize,
+    alleles: &[Allele],
+    allelesToConsider: Option<&[Allele]>,
+) {
+    let nonSymbolicAlleleCount = alleles.len() - 1;
+    let mut qualified = Vec::with_capacity(nonSymbolicAlleleCount);
+    let median = commons_math::inference::Percentile::new(50.0).expect("valid percentile");
+    let candidates = (0..alleles.len())
+        .filter(|&i| {
+            i != nonRefAlleleIndex
+                && allelesToConsider.is_none_or(|subset| subset.contains(&alleles[i]))
+        })
+        .collect::<Vec<_>>();
+    for sample in samples {
+        let rows = &mut sample.values;
+        for r in 0..sample.evidence.len() {
+            // searchBestAllele(s,r,true) starts at row zero with strict
+            // comparisons. An initial NaN survives, as do signed-zero ties.
+            let mut best = rows[0][r];
+            for row in &rows[1..] {
+                if row[r] > best {
+                    best = row[r];
+                }
+            }
+            qualified.clear();
+            for &i in &candidates {
+                let value = rows[i][r];
+                if value < best {
+                    qualified.push(value);
+                }
+            }
+            qualified.sort_unstable_by(f64::total_cmp);
+            // Commons Math LEGACY interpolates lower + d * (upper - lower),
+            // even for d=0. This matters for non-finite likelihoods.
+            let value = median.evaluate_sorted(&qualified);
+            rows[nonRefAlleleIndex][r] = if !value.is_nan() {
+                value
+            } else if nonSymbolicAlleleCount <= 1 {
+                f64::NAN
+            } else {
+                best
+            };
+        }
+    }
+}
+
+impl AlleleIndexMap {
+    pub(crate) fn numberOfAlleles(&self) -> usize {
+        self.rows.len()
+    }
+}
+
+impl MarginalizedReads<'_> {
+    /// Recalculate an annotation projection from the original haplotypes.
+    /// The filtered list remains shared with the same parent sample.
+    pub(crate) fn remarginalize(&mut self, map: &AlleleIndexMap) -> HtsResult<()> {
+        self.values = marginalLikelihoodsDirect(self.parentValues, self.parentEvidence.len(), map)?;
+        self.evidence.clear();
+        self.evidence.extend_from_slice(self.parentEvidence);
+        Ok(())
+    }
+
+    /// HC supplies evidence in sample order, with each ID referring to the
+    /// full read slice for this sample. Only a nonempty addition causes Java
+    /// to resolve the active reads' hash codes and equality.
+    pub fn addEvidence(
+        &mut self,
+        reads: &[SAMRecord],
+        newSampleEvidence: &[usize],
+        initialLikelihood: f64,
+    ) -> HtsResult<()> {
+        if newSampleEvidence.is_empty() {
+            return Ok(());
+        }
+        let oldEvidenceCount = self.evidence.len();
+        if let Err(error) = self.appendEvidence(reads, newSampleEvidence) {
+            self.evidence.truncate(oldEvidenceCount);
+            return Err(error);
+        }
+        for row in &mut self.values {
+            row.resize(self.evidence.len(), initialLikelihood);
+        }
+        Ok(())
+    }
+
+    fn appendEvidence(
+        &mut self,
+        reads: &[SAMRecord],
+        newSampleEvidence: &[usize],
+    ) -> HtsResult<()> {
+        let oldEvidenceCount = self.evidence.len();
+        let capacity = oldEvidenceCount + newSampleEvidence.len();
+        // This index never determines iteration order. Equal records keep
+        // their old columns, including any duplicates already present.
+        let mut head = HashMap::<i32, usize>::with_capacity(capacity);
+        let mut previous = Vec::with_capacity(capacity);
+        let readAt = |id: usize| {
+            reads.get(id).ok_or_else(|| {
+                crate::failure::Failure(3, "Missing read for sample likelihood".into())
+            })
+        };
+        for (column, &id) in self.evidence.iter().enumerate() {
+            previous.push(head.insert(readAt(id)?.hashCode().map_err(sam_error)?, column));
+        }
+        'insert: for &id in newSampleEvidence {
+            let read = readAt(id)?;
+            let hash = read.hashCode().map_err(sam_error)?;
+            let mut slot = head.get(&hash).copied();
+            while let Some(column) = slot {
+                if read
+                    .equals(readAt(self.evidence[column])?)
+                    .map_err(sam_error)?
+                {
+                    continue 'insert;
+                }
+                slot = previous[column];
+            }
+            previous.push(head.insert(hash, self.evidence.len()));
+            self.evidence.push(id);
+        }
+        Ok(())
+    }
+}

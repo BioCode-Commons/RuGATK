@@ -106,6 +106,10 @@ fn getCommandLine(
         }
         for (value, tag) in supplied.into_iter().flatten().chain(ordered) {
             // Barclay keeps the separator for a cleared scalar FeatureInput.
+            if tool == "ScoreVariantAnnotations" && name == "snp-key" && value == "null" {
+                command.push(' ');
+                continue;
+            }
             if name == "dbsnp" && value == "null" && tag.is_none() {
                 command.push(' ');
                 continue;
@@ -135,7 +139,8 @@ fn getCommandLine(
                     let path = HtsPath::new(value).map_err(user)?;
                     command.push_str(path.getURIPath().unwrap_or(value));
                 }
-                "snp-tranche" | "indel-tranche" | "max-germline-probability" | "truth-sensitivity-filter-level" | "lod-score-cutoff"
+                "snp-calibration-sensitivity-threshold" | "indel-calibration-sensitivity-threshold"
+                | "snp-tranche" | "indel-tranche" | "max-germline-probability" | "truth-sensitivity-filter-level" | "lod-score-cutoff"
                 | "standard-deviation-threshold" | "shrinkage" | "dirichlet" | "prior-counts" | "bad-lod-score-cutoff"
                 | "mq-jitter" | "target-titv" | "truth-sensitivity-tranche" | "vqslod-tranche"
                 | "min-power" | "global-prior-snp" | "global-prior-indel" | "de-novo-prior"

@@ -108,18 +108,19 @@ impl SampleEvidenceLikelihoods {
         }
         self.filtered
             .extend(remove.iter().map(|&i| self.evidence[i]));
-        fn compact<T: Copy>(values: &mut Vec<T>, remove: &[usize]) {
-            let mut write = remove[0];
-            for (i, &r) in remove.iter().enumerate() {
-                let end = remove.get(i + 1).copied().unwrap_or(values.len());
-                values.copy_within(r + 1..end, write);
-                write += end - r - 1;
-            }
-            values.truncate(write);
-        }
         compact(&mut self.evidence, remove);
         for row in &mut self.values {
             compact(row, remove);
         }
     }
+}
+
+pub(super) fn compact<T: Copy>(values: &mut Vec<T>, remove: &[usize]) {
+    let mut write = remove[0];
+    for (i, &r) in remove.iter().enumerate() {
+        let end = remove.get(i + 1).copied().unwrap_or(values.len());
+        values.copy_within(r + 1..end, write);
+        write += end - r - 1;
+    }
+    values.truncate(write);
 }

@@ -1,13 +1,14 @@
 //! A ploidy model and its ordered per-read allele likelihoods.
 #![allow(non_snake_case)]
+#[cfg(feature = "htsjdk-jni")]
+use crate::allele_likelihoods::{GenotypingLikelihoods, MarginalizedLikelihoods};
+use crate::allele_list::AlleleRef;
 use crate::{
-    allele_likelihoods::{GenotypingLikelihoods, MarginalizedLikelihoods},
     allele_list::{invalid, AlleleList},
+    failure::{Failure, HtsResult},
     ploidy_model::PloidyModel,
-    reference_types::{Failure, HtsResult},
     sample_list::{illegal, SampleList, SampleListError, SampleResult, NULL_OBJECT},
 };
-use jni::objects::GlobalRef;
 
 pub(crate) fn sampleError(e: SampleListError) -> Failure {
     match e {
@@ -22,20 +23,26 @@ pub(crate) fn sampleError(e: SampleListError) -> Failure {
 }
 
 /// The rows may have unused capacity after retainEvidence. Only the first
-/// evidence.len() columns are visible to a genotype likelihood calculator.
+/// active columns are visible to a genotype likelihood calculator.
+#[derive(Clone, Copy)]
 pub struct SampleMatrix<'a> {
     pub values: &'a [Vec<f64>],
+    #[cfg(feature = "htsjdk-jni")]
     pub evidence: &'a [usize],
+    #[cfg(feature = "jvm-free")]
+    pub evidenceCount: usize,
 }
 pub trait ReadLikelihoods: AlleleList {
     fn sampleCount(&self) -> usize;
     fn sampleMatrix(&self, index: usize) -> SampleMatrix<'_>;
 }
+#[cfg(feature = "htsjdk-jni")]
 impl AlleleList for GenotypingLikelihoods<'_> {
-    fn asListOfAlleles(&self) -> &[GlobalRef] {
+    fn asListOfAlleles(&self) -> &[AlleleRef] {
         &self.alleles
     }
 }
+#[cfg(feature = "htsjdk-jni")]
 impl ReadLikelihoods for GenotypingLikelihoods<'_> {
     fn sampleCount(&self) -> usize {
         self.samples.len()
@@ -48,11 +55,13 @@ impl ReadLikelihoods for GenotypingLikelihoods<'_> {
         }
     }
 }
+#[cfg(feature = "htsjdk-jni")]
 impl AlleleList for MarginalizedLikelihoods<'_> {
-    fn asListOfAlleles(&self) -> &[GlobalRef] {
+    fn asListOfAlleles(&self) -> &[AlleleRef] {
         &self.alleles
     }
 }
+#[cfg(feature = "htsjdk-jni")]
 impl ReadLikelihoods for MarginalizedLikelihoods<'_> {
     fn sampleCount(&self) -> usize {
         self.samples.len()
@@ -63,6 +72,29 @@ impl ReadLikelihoods for MarginalizedLikelihoods<'_> {
             values: &s.values,
             evidence: &s.evidence,
         }
+    }
+}
+
+/// Immutable view of the active evidence widths in the same sample order
+/// as the read-likelihood collection. The per-read values are not copied.
+#[cfg(feature = "jvm-free")]
+pub struct BorrowedReadLikelihoods<'a> {
+    pub alleles: &'a [AlleleRef],
+    pub matrices: &'a [SampleMatrix<'a>],
+}
+#[cfg(feature = "jvm-free")]
+impl AlleleList for BorrowedReadLikelihoods<'_> {
+    fn asListOfAlleles(&self) -> &[AlleleRef] {
+        self.alleles
+    }
+}
+#[cfg(feature = "jvm-free")]
+impl ReadLikelihoods for BorrowedReadLikelihoods<'_> {
+    fn sampleCount(&self) -> usize {
+        self.matrices.len()
+    }
+    fn sampleMatrix(&self, index: usize) -> SampleMatrix<'_> {
+        self.matrices[index]
     }
 }
 pub struct GenotypingData<'a> {
@@ -117,10 +149,10 @@ impl SampleList for GenotypingData<'_> {
     }
 }
 impl AlleleList for GenotypingData<'_> {
-    fn asListOfAlleles(&self) -> &[GlobalRef] {
+    fn asListOfAlleles(&self) -> &[AlleleRef] {
         self.likelihoods.asListOfAlleles()
     }
-    fn getAllele(&self, i: i32) -> HtsResult<&GlobalRef> {
+    fn getAllele(&self, i: i32) -> HtsResult<&AlleleRef> {
         if i < 0 {
             return Err(invalid("index"));
         }

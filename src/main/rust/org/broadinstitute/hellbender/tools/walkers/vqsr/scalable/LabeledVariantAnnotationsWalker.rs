@@ -59,6 +59,15 @@ impl<'a> LabeledVariantAnnotationsWalker<'a> {
         resources: Vec<FeatureDataSource>,
         input: &VCFHeader,
     ) -> HtsResult<Self> {
+        Self::onTraversalStart(args, resources, input, |msg| warn(msg))
+    }
+
+    pub(crate) fn onTraversalStart(
+        args: &'a ParsedArguments<'_>,
+        resources: Vec<FeatureDataSource>,
+        input: &VCFHeader,
+        warn: impl Fn(&str),
+    ) -> HtsResult<Self> {
         let mut modes = Vec::new();
         for s in args.values("mode") {
             let t = match s.as_str() {

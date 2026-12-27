@@ -6,6 +6,94 @@ use crate::{
 };
 use ruhtsjdk::htsjdk::samtools::SAMSequenceDictionary;
 
+/// Preserve dictionary encounter order and the exact, untrimmed exclusion
+/// names read by Files.lines. A file name extension does not select a codec.
+pub fn getCanonicalChromosomes<'d>(
+    nonCanonicalContigNamesFile: Option<&str>,
+    dictionary: &'d SAMSequenceDictionary,
+) -> HtsResult<rupicard_jdk::java::util::linked_hash_set::LinkedHashSet<&'d str>> {
+    use crate::failure::{DetailedFailure, Failure};
+    use ruhtsjdk::htsjdk::io::{HtsPath, IOPath};
+    use rupicard_jdk::java::util::linked_hash_set::LinkedHashSet;
+    use std::io::{BufRead, BufReader, ErrorKind};
+
+    fn unchecked(cause: String) -> Failure {
+        DetailedFailure(3, format!("java.io.UncheckedIOException: {cause}"), Some(cause))
+    }
+    let mut excluded = LinkedHashSet::withCapacity(16).expect("valid capacity");
+    if let Some(file) = nonCanonicalContigNamesFile {
+        let source = HtsPath::new(file).map_err(|e| Failure(3, e.to_string()))?;
+        let path = source.toPath().map_err(|e| Failure(3, e.to_string()))?;
+        let input = std::fs::File::open(path).map_err(|error| {
+            let class = match error.kind() {
+                ErrorKind::NotFound => "NoSuchFileException",
+                ErrorKind::PermissionDenied => "AccessDeniedException",
+                _ => "FileSystemException",
+            };
+            DetailedFailure(2,
+                format!("org.broadinstitute.hellbender.exceptions.UserException: Can't read nonCanonicalContigNamesFile file {file}"),
+                Some(format!("java.nio.file.{class}: {}", path.display())))
+        })?;
+        let mut input = BufReader::new(input);
+        let mut raw = Vec::new();
+        loop {
+            raw.clear();
+            let length = input.read_until(b'\n', &mut raw).map_err(|error| {
+                let message = error.to_string();
+                let reason = message.split(" (os error ").next().unwrap_or(&message);
+                unchecked(format!("java.io.IOException: {reason}"))
+            })?;
+            if length == 0 {
+                break;
+            }
+            let line = std::str::from_utf8(&raw).map_err(|error| {
+                let count = error.error_len().unwrap_or(length - error.valid_up_to());
+                unchecked(format!("java.nio.charset.MalformedInputException: Input length = {count}"))
+            })?;
+            for name in line.strip_suffix('\n').unwrap_or(line).split('\r') {
+                if !name.is_empty() {
+                    excluded.add(name.to_owned());
+                }
+            }
+        }
+    }
+    let mut allContigs = LinkedHashSet::withCapacity(16).expect("valid capacity");
+    for seq in dictionary.getSequences() {
+        let name = seq.getSequenceName()
+            .ok_or_else(|| Failure(3, "Sequence dictionary entry has no name".into()))?;
+        if !excluded.contains(name) {
+            allContigs.add(name);
+        }
+    }
+    Ok(allContigs)
+}
+
+pub(crate) fn getAttributeAsStringList(
+    vc: &ruhtsjdk::htsjdk::variant::variantcontext::VariantContext,
+    attributeKey: &str,
+) -> Vec<String> {
+    getAttributeAsStringStream(vc, attributeKey).collect()
+}
+
+fn getAttributeAsStringStream(
+    vc: &ruhtsjdk::htsjdk::variant::variantcontext::VariantContext,
+    attributeKey: &str,
+) -> impl Iterator<Item = String> {
+    // HTSJDK supplies either a list or comma-separated strings. Like Java
+    // String.split(",", 0), discard trailing empty fields only if split.
+    vc.getAttributeAsStringList(attributeKey, "").into_iter().flat_map(|value| {
+        let value = value.unwrap_or_default();
+        if !value.contains(',') {
+            return vec![value];
+        }
+        let mut parts = value.split(',').map(str::to_owned).collect::<Vec<_>>();
+        while parts.last().is_some_and(String::is_empty) {
+            parts.pop();
+        }
+        parts
+    })
+}
+
 pub(crate) fn getSampleId(
     header: &ruhtsjdk::htsjdk::samtools::SAMFileHeader,
 ) -> HtsResult<Option<&str>> {

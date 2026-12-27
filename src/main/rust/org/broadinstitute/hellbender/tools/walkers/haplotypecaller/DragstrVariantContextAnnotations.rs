@@ -1,12 +1,16 @@
 //! INFO header lines and per-call STR annotations.
 #![allow(non_snake_case)]
 
-use crate::{dragstr_params::DragstrParams, instance_method::invoke, reference_types::HtsResult};
+#[cfg(feature = "htsjdk-jni")]
+use crate::instance_method::invoke;
+use crate::{dragstr_params::DragstrParams, failure::HtsResult};
+#[cfg(feature = "htsjdk-jni")]
 use jni::{objects::JObject, JNIEnv};
 
 pub const DRAGSTRINFO_KEY: &str = "DRAGstrInfo";
 pub const DRAGSTRPARAMS_KEY: &str = "DRAGstrParams";
 
+#[cfg(feature = "htsjdk-jni")]
 pub fn vcfHeaderLines<'j>(env: &mut JNIEnv<'j>) -> HtsResult<JObject<'j>> {
     env.with_local_frame_returning_local(16, |env| {
         let class = env.find_class("htsjdk/variant/vcf/VCFInfoHeaderLine")?;
@@ -52,6 +56,7 @@ pub fn vcfHeaderLines<'j>(env: &mut JNIEnv<'j>) -> HtsResult<JObject<'j>> {
     })
 }
 
+#[cfg(feature = "htsjdk-jni")]
 pub fn annotateVariantContextWithDragstrParametersUsed<'j>(
     env: &mut JNIEnv<'j>,
     vc: &JObject,
@@ -111,6 +116,7 @@ pub fn annotateVariantContextWithDragstrParametersUsed<'j>(
     })
 }
 
+#[cfg(feature = "htsjdk-jni")]
 fn attribute(env: &mut JNIEnv, builder: &JObject, key: &str, value: &JObject) -> HtsResult<()> {
     let key = env.new_string(key)?;
     invoke!(
@@ -121,4 +127,98 @@ fn attribute(env: &mut JNIEnv, builder: &JObject, key: &str, value: &JObject) ->
         &[(&key).into(), value.into()]
     )?;
     Ok(())
+}
+
+#[cfg(feature = "jvm-free")]
+use crate::{annotation_utils_native::formatDecimals, failure::Failure};
+#[cfg(feature = "jvm-free")]
+use ruhtsjdk::htsjdk::variant::{
+    variantcontext::{
+        VariantAttribute, VariantBoxedArray, VariantContext, VariantContextBuilder,
+        VariantContextWithBoxedArrays,
+    },
+    vcf::{VCFHeaderLineType, VCFInfoHeaderLine, VCFMetadataLine},
+};
+
+#[cfg(feature = "jvm-free")]
+fn error(e: impl std::fmt::Display) -> Failure {
+    Failure(3, e.to_string())
+}
+
+#[cfg(feature = "jvm-free")]
+pub fn vcfHeaderLines() -> HtsResult<Vec<VCFMetadataLine>> {
+    Ok(vec![
+        VCFInfoHeaderLine::new(
+            DRAGSTRINFO_KEY,
+            2,
+            VCFHeaderLineType::Integer,
+            "Indicates the period and repeat count",
+        )
+        .map_err(error)?
+        .into(),
+        VCFInfoHeaderLine::new(
+            DRAGSTRPARAMS_KEY,
+            3,
+            VCFHeaderLineType::Float,
+            "Parameters used (GOP, GCP, API)",
+        )
+        .map_err(error)?
+        .into(),
+    ])
+}
+
+#[cfg(feature = "jvm-free")]
+fn parameters(params: &DragstrParams, period: i32, repeats: i32) -> HtsResult<[String; 3]> {
+    let values = [
+        params.gop(period, repeats)?,
+        params.gcp(period, repeats)?,
+        params.api(period, repeats)?,
+    ];
+    Ok(values.map(formatDecimals::<1>))
+}
+
+/// Preserve the upstream int[] and String[] INFO types for callers that
+/// inspect boxed array identity, even though the second header type is Float.
+#[cfg(feature = "jvm-free")]
+pub fn annotateVariantContextWithDragstrParametersUsed(
+    vc: &VariantContext,
+    dragstrParams: &DragstrParams,
+    period: i32,
+    repeats: i32,
+) -> HtsResult<VariantContextWithBoxedArrays> {
+    let values = parameters(dragstrParams, period, repeats)?;
+    let mut builder = VariantContextBuilder::fromVariant(vc);
+    builder.attribute(
+        DRAGSTRINFO_KEY,
+        VariantAttribute::Integers(vec![period, repeats]),
+    );
+    let context = builder.makeOwned().map_err(error)?;
+    context
+        .withBoxedArrays([(
+            DRAGSTRPARAMS_KEY,
+            VariantBoxedArray::strings(values.map(Some)),
+        )])
+        .map_err(error)
+}
+
+/// For immediate VCF serialization only. The ordinary encoder consumes an
+/// immutable snapshot of strings, not a Java boxed array view.
+#[cfg(feature = "jvm-free")]
+pub fn annotateForVCF(
+    vc: &VariantContext,
+    dragstrParams: &DragstrParams,
+    period: i32,
+    repeats: i32,
+) -> HtsResult<VariantContext> {
+    let values = parameters(dragstrParams, period, repeats)?;
+    let mut builder = VariantContextBuilder::fromVariant(vc);
+    builder.attribute(
+        DRAGSTRINFO_KEY,
+        VariantAttribute::Integers(vec![period, repeats]),
+    );
+    builder.attribute(
+        DRAGSTRPARAMS_KEY,
+        VariantAttribute::List(values.into_iter().map(VariantAttribute::String).collect()),
+    );
+    builder.makeOwned().map_err(error)
 }

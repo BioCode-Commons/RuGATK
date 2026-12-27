@@ -323,6 +323,8 @@ mod subset_native;
 #[allow(non_snake_case)]
 pub mod native {
     pub use super::subset_native::subsetAlleles;
+    #[cfg(feature = "jvm-free")]
+    pub use super::subset_native::subsetAllelesWithPriors;
     #[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
     pub(crate) use super::subset_native::{addInfoFieldAnnotations,subsetSomaticAlleles};
 

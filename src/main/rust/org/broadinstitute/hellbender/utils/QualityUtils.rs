@@ -35,6 +35,22 @@ pub fn qualToErrorProbLog10(env: &mut jni::JNIEnv, qual: f64) -> jni::errors::Re
     Err(jni::errors::Error::JavaException)
 }
 
+#[cfg(feature = "jvm-free")]
+#[allow(non_snake_case)]
+pub fn phredSum(phreds: &[f64]) -> crate::failure::HtsResult<f64> {
+    let math = crate::genotype_gvcfs_native::genotypingMath();
+    match phreds {
+        [] => Ok(f64::MAX),
+        [one] => Ok(*one),
+        [a, b] => Ok(-10.0 * math.log10SumLog10Pair(*a * -0.1, *b * -0.1)),
+        [a, b, c] => Ok(-10.0 * math.log10SumLog10Triple(*a * -0.1, *b * -0.1, *c * -0.1)),
+        _ => {
+            let values: Vec<_> = phreds.iter().map(|&v| v * -0.1).collect();
+            Ok(-10.0 * math.log10SumLog10(&values)?)
+        }
+    }
+}
+
 /// QualityUtils.phredSum(double[]). The scalar overloads deliberately
 /// retain MathUtils' scalar behavior for infinities and tied maxima.
 #[cfg(feature = "htsjdk-jni")]

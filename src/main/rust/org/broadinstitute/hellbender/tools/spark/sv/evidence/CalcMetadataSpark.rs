@@ -9,7 +9,10 @@ use crate::{
 use ruhtsjdk::htsjdk::io::{HtsPath, IOPath};
 use rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments;
 
-fn partitionLayout(ctx: &GATKSparkTool, args: &ParsedArguments) -> HtsResult<(u64, usize)> {
+pub(crate) fn partitionLayout(
+    ctx: &GATKSparkTool,
+    args: &ParsedArguments,
+) -> HtsResult<((u64, usize), Option<u64>)> {
     let input = HtsPath::new(args.get("input").ok_or("Missing reads")?).map_err(user)?;
     if ctx.intervals.is_some() && !ctx.reads.as_ref().ok_or("Missing reads")?.hasIndex() {
         let uri = input.getURI().replacen("file:///", "file:/", 1);
@@ -27,23 +30,19 @@ fn partitionLayout(ctx: &GATKSparkTool, args: &ParsedArguments) -> HtsResult<(u6
         split,
         args.get("use-nio") == Some("true"),
     );
-    if count > 1
-        && !input
-            .toPath()
-            .map_err(user)?
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("bam"))
-    {
+    let bam = input.toPath().map_err(user)?.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("bam"));
+    if count > 1 && !bam {
         return Err(Failure(
             69,
             "Multiple SV metadata partitions require a BAM file.".into(),
         ));
     }
-    Ok((maximum, count))
+    Ok(((maximum, count), bam.then_some(length)))
 }
 
 pub(crate) fn runTool(ctx: GATKSparkTool, args: &ParsedArguments) -> HtsResult<()> {
-    let layout = partitionLayout(&ctx, args)?;
+    let (layout, _) = partitionLayout(&ctx, args)?;
     let metadata = ReadMetadata::new(ctx, &SVReadFilter(Default::default()), 10_000, layout)?;
     if args.get("write-as-binary") == Some("true") {
         return metadata.writeBinary(args.get("output").ok_or("Missing output")?);

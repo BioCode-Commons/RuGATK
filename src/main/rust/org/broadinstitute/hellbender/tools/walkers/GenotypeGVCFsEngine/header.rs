@@ -32,6 +32,27 @@ fn standardInfo(key: &str) -> HtsResult<VCFMetadataLine> {
         .into())
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct GenotypeAnnotations {
+    pub(crate) alleleDepths: bool,
+    pub(crate) sampleDepth: bool,
+    pub(crate) keepSB: bool,
+    pub(crate) asStrandBias: bool,
+    pub(crate) tandemRepeat: bool,
+    pub(crate) baseQuality: bool,
+    pub(crate) fragmentDepth: bool,
+    pub(crate) fragmentLength: bool,
+    pub(crate) mappingQuality: bool,
+    pub(crate) orientationBias: bool,
+    pub(crate) readPosition: bool,
+    pub(crate) assemblyComplexity: bool,
+    pub(crate) haplotypeFiltering: bool,
+    #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+    pub(crate) flow: crate::variant_annotator::flow_annotator_base::window::Selection,
+    #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+    pub(crate) extra: crate::variant_annotator::no_likelihoods::Selection,
+}
+
 /// VariantAnnotatorEngine.getVCFAnnotationDescriptions(false), in the
 /// resolved plugin order. GATK-specific definitions mirror the 4.7.0.0
 /// GATKVCFHeaderLines registry, whose current Rust accessor requires JNI.
@@ -39,19 +60,27 @@ pub(crate) fn getVCFAnnotationDescriptions(
     annotations: &[InfoFieldAnnotation],
     keepCombined: bool,
 ) -> HtsResult<Vec<VCFMetadataLine>> {
-    getVCFAnnotationDescriptionsWithGenotypes(annotations, keepCombined, true)
+    getVCFAnnotationDescriptionsWithGenotypes(annotations, keepCombined,
+        GenotypeAnnotations { alleleDepths: true, ..Default::default() })
 }
 
 pub(crate) fn getVCFAnnotationDescriptionsWithGenotypes(
     annotations: &[InfoFieldAnnotation],
     keepCombined: bool,
-    alleleDepths: bool,
+    genotypes: GenotypeAnnotations,
 ) -> HtsResult<Vec<VCFMetadataLine>> {
     use InfoFieldAnnotation::*;
     let mut lines = Vec::with_capacity(annotations.len() + 4);
     let mut strandTable = false;
     for &annotation in annotations {
         let line = match annotation {
+            #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+            IndelClassify | IndelLength => {
+                use crate::gatk_vcf_constants::{FLOW_INDEL_CLASSIFY, FLOW_INDEL_LENGTH};
+                let key = if matches!(annotation, IndelLength) { FLOW_INDEL_LENGTH } else { FLOW_INDEL_CLASSIFY };
+                lines.push(crate::gatk_vcf_header_lines_native::getInfoLine(key)?.into());
+                continue;
+            }
             ASInbreedingCoeff => VCFInfoHeaderLine::new(
                 AS_INBREEDING_COEFFICIENT_KEY, VCFHeaderLineCount::A, Type::Float,
                 "Allele-specific inbreeding coefficient as estimated from the genotype likelihoods per-sample when compared against the Hardy-Weinberg expectation",
@@ -157,17 +186,62 @@ pub(crate) fn getVCFAnnotationDescriptionsWithGenotypes(
         };
         lines.push(line.map_err(error)?.into());
     }
-    // DepthPerAlleleBySample is the sole standard genotype annotation.
-    // FORMAT descriptions follow the INFO descriptions, even without reads.
-    if !alleleDepths {
-        return Ok(lines);
+    #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+    for key in genotypes.flow.getKeyNames() {
+        lines.push(crate::gatk_vcf_header_lines_native::getInfoLine(key)?.into());
     }
-    lines.push(
-        VCFStandardHeaderLines::getFormatLine(VCFConstants::GENOTYPE_ALLELE_DEPTHS)
-            .map_err(error)?
-            .clone()
-            .into(),
-    );
+    #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+    genotypes.extra.getDescriptions(&mut lines)?;
+    // The joint tools never supply read or fragment likelihoods. The
+    // corresponding annotations still declare their INFO/FORMAT fields,
+    // so existing values can survive merging and allele subsetting.
+    #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+    {
+        use crate::gatk_vcf_constants::*;
+        use crate::gatk_vcf_header_lines_native::{getFormatLine, getInfoLine};
+        for (enabled, key) in [
+            (genotypes.asStrandBias && !strandTable, AS_SB_TABLE_KEY),
+            (genotypes.baseQuality, MEDIAN_BASE_QUALITY_KEY),
+            (genotypes.fragmentLength, MEDIAN_FRAGMENT_LENGTH_KEY),
+            (genotypes.mappingQuality, MEDIAN_MAPPING_QUALITY_KEY),
+            (genotypes.readPosition, MEDIAN_READ_POSITON_KEY),
+            (genotypes.tandemRepeat, STR_PRESENT_KEY),
+            (genotypes.tandemRepeat, REPEAT_UNIT_KEY),
+            (genotypes.tandemRepeat, REPEATS_PER_ALLELE_KEY),
+        ] {
+            if enabled { lines.push(getInfoLine(key)?.into()); }
+        }
+        if genotypes.keepSB {
+            lines.push(getFormatLine(STRAND_BIAS_BY_SAMPLE_KEY)?.into());
+        }
+        // VariantAnnotatorEngine.addInfoAnnotations/annotateGenotypes skip
+        // jumbo likelihood computations for both of these VCF-only tools.
+        use crate::gatk_annotation_registry::annotation::{JumboInfoAnnotation, JumboGenotypeAnnotation};
+        use crate::variant_annotator::VariantAnnotation;
+        for (enabled, annotation) in [
+            (genotypes.assemblyComplexity, JumboInfoAnnotation::AssemblyComplexity),
+            (genotypes.haplotypeFiltering, JumboInfoAnnotation::HaplotypeFilteringAnnotation),
+        ] {
+            if enabled { lines.extend(annotation.getDescriptions()?); }
+        }
+        for (enabled, annotation) in [
+            (genotypes.fragmentDepth, JumboGenotypeAnnotation::FragmentDepthPerAlleleBySample),
+            (genotypes.orientationBias, JumboGenotypeAnnotation::OrientationBiasReadCounts),
+        ] {
+            if enabled { lines.extend(annotation.getDescriptions()?); }
+        }
+    }
+    // FORMAT descriptions follow INFO in simple-class-name order. Both
+    // are registered even for tools which pass null read likelihoods.
+    for (enabled, key) in [
+        (genotypes.alleleDepths, VCFConstants::GENOTYPE_ALLELE_DEPTHS),
+        (genotypes.sampleDepth, VCFConstants::DEPTH_KEY),
+    ] {
+        if enabled {
+            lines.push(VCFStandardHeaderLines::getFormatLine(key)
+                .map_err(error)?.clone().into());
+        }
+    }
     Ok(lines)
 }
 
@@ -179,7 +253,8 @@ pub fn setupVCFWriter(
     annotateDiscovered: bool,
     defaultToolVCFHeaderLines: Vec<VCFMetadataLine>,
 ) -> HtsResult<VCFHeader> {
-    setupVCFWriterWithDbsnp(input, annotations, keepCombined, alleleDepths, annotateDiscovered,
+    let genotypes = GenotypeAnnotations { alleleDepths, ..Default::default() };
+    setupVCFWriterWithDbsnp(input, annotations, keepCombined, genotypes, annotateDiscovered,
         defaultToolVCFHeaderLines, false)
 }
 
@@ -187,12 +262,12 @@ pub(crate) fn setupVCFWriterWithDbsnp(
     input: &VCFHeader,
     annotations: &[InfoFieldAnnotation],
     keepCombined: bool,
-    alleleDepths: bool,
+    genotypes: GenotypeAnnotations,
     annotateDiscovered: bool,
     defaultToolVCFHeaderLines: Vec<VCFMetadataLine>,
     dbsnp: bool,
 ) -> HtsResult<VCFHeader> {
-    let descriptions = getVCFAnnotationDescriptionsWithGenotypes(annotations, keepCombined, alleleDepths)?;
+    let descriptions = getVCFAnnotationDescriptionsWithGenotypes(annotations, keepCombined, genotypes)?;
     // GenotypingEngine.getAppropriateVCFInfoHeaders only tests NDA. The
     // allele-specific flag controls call attributes. The shared writer adds
     // AS_QUAL and AS_RAW_QUAL_APPROX only when keepCombined is enabled.

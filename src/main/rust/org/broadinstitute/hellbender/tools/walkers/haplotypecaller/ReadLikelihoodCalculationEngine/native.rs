@@ -53,11 +53,11 @@ pub fn daynamicLog10MinLiklihoodModel(
 
 pub(crate) fn filterPoorlyModeledEvidence(
     result: &mut SampleEvidenceLikelihoods,
-    reads: &[SAMRecord],
+    reads: &[impl std::borrow::Borrow<SAMRecord>],
     options: &ReadLikelihoodOptions,
 ) -> HtsResult<()> {
     result.filterPoorlyModeledEvidenceForReads(Some(reads), |i| {
-        let read = &reads[i];
+        let read = reads[i].borrow();
         let adjusted = read
             .getTransientAttribute(HMM_BASE_QUALITIES_TAG)
             .map(|value| {

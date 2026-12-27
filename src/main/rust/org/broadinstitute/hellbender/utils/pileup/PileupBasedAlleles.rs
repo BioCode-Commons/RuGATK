@@ -26,7 +26,7 @@ use rupicard_jdk::java::{
 const MISMATCH_BASES_PERCENTAGE_TAG: &str = "MZ";
 pub const MISMATCH_BASES_PERCENTAGE_ADJUSMTENT: f64 = 1000.0;
 
-fn attribute(read: &SAMRecord, key: &str) -> HtsResult<Option<i32>> {
+pub(crate) fn attribute(read: &SAMRecord, key: &str) -> HtsResult<Option<i32>> {
     let mismatch = || {
         exception(
             "org.broadinstitute.hellbender.exceptions.GATKException$ReadAttributeTypeMismatch",

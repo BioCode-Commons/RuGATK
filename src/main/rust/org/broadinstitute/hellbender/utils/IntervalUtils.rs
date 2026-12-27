@@ -966,3 +966,7 @@ pub fn beginOfShard(shardIndex: i32, shardSize: i32) -> i32 {
 pub fn endOfShard(shardIndex: i32, shardSize: i32) -> i32 {
     beginOfShard(shardIndex.wrapping_add(1), shardSize).wrapping_sub(1)
 }
+
+#[cfg(feature = "jvm-free")]
+#[path = "IntervalUtils/assembly.rs"]
+pub mod assembly;

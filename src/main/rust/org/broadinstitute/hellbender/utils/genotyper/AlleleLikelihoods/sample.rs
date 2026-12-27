@@ -89,11 +89,11 @@ impl SampleEvidenceLikelihoods {
         &mut self,
         log10MinTrueLikelihood: impl FnMut(usize) -> crate::failure::HtsResult<f64>,
     ) -> crate::failure::HtsResult<()> {
-        self.filterPoorlyModeledEvidenceForReads(None, log10MinTrueLikelihood)
+        self.filterPoorlyModeledEvidenceForReads(None::<&[ruhtsjdk::htsjdk::samtools::SAMRecord]>, log10MinTrueLikelihood)
     }
     pub(crate) fn filterPoorlyModeledEvidenceForReads(
         &mut self,
-        reads: Option<&[ruhtsjdk::htsjdk::samtools::SAMRecord]>,
+        reads: Option<&[impl std::borrow::Borrow<ruhtsjdk::htsjdk::samtools::SAMRecord>]>,
         mut log10MinTrueLikelihood: impl FnMut(usize) -> crate::failure::HtsResult<f64>,
     ) -> crate::failure::HtsResult<()> {
         if self.values.is_empty() {
@@ -112,7 +112,7 @@ impl SampleEvidenceLikelihoods {
             for &idx in &remove {
                 if Debug::isEnabled() {
                     let read = self.evidence[idx];
-                    let name = reads[read].getReadName().unwrap_or("null");
+                    let name = reads[read].borrow().getReadName().unwrap_or("null");
                     let max = double::toString(self.maximumLikelihoodOverAllAlleles(idx));
                     let threshold = double::toString(log10MinTrueLikelihood(read)?);
                     Debug::println(&format!("disqualified read: {idx} {name} with max likelihood {max} and threshold {threshold}"));

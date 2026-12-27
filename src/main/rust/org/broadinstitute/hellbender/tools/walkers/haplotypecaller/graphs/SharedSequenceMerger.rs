@@ -1,7 +1,7 @@
 //! Combine identical predecessors and a common successor.
 #![allow(non_snake_case)]
-use crate::{reference_types::HtsResult, seq_graph::SeqGraph, seq_vertex::SeqVertex};
-use jni::JNIEnv;
+use crate::{failure::HtsResult, seq_graph::SeqGraph, seq_vertex::SeqVertex};
+use crate::base_vertex::GraphContext;
 fn canMerge(g: &SeqGraph, v: usize, prevs: &[usize]) -> bool {
     let Some(&first) = prevs.first() else {
         return false;
@@ -12,7 +12,7 @@ fn canMerge(g: &SeqGraph, v: usize, prevs: &[usize]) -> bool {
             && !g.isSource(prev)
     })
 }
-pub(crate) fn merge(env: &mut JNIEnv, g: &mut SeqGraph, v: usize) -> HtsResult<bool> {
+pub(crate) fn merge(env: &mut GraphContext, g: &mut SeqGraph, v: usize) -> HtsResult<bool> {
     let mut prevs = g.incomingVerticesOf(v);
     if !canMerge(g, v, &prevs) {
         return Ok(false);

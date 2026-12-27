@@ -1,5 +1,11 @@
-//! Germline GenotypeGVCFsEngine methods for native HTSJDK records.
+//! GenotypeGVCFsEngine methods for native HTSJDK records.
 #![allow(non_snake_case)]
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "somatic.rs"]
+mod somatic;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+pub(crate) use somatic::SomaticThresholds;
 
 use crate::{
     allele_frequency_calculator_native::AlleleFrequencyCalculator,

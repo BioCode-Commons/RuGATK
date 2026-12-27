@@ -4,13 +4,17 @@ use std::{
     cell::{Cell, RefCell},
     rc::Rc,
 };
-pub type SharedHaplotype = Rc<RefCell<crate::haplotype::Haplotype>>;
+#[cfg(feature = "htsjdk-jni")]
+use crate::haplotype::Haplotype;
+#[cfg(not(feature = "htsjdk-jni"))]
+use crate::haplotype_native::Haplotype;
+pub type SharedHaplotype = Rc<RefCell<Haplotype>>;
 pub type SharedHaplotypes = Rc<RefCell<Vec<SharedHaplotype>>>;
 use crate::{
     base_graph::BaseGraph,
     kmer::invalid,
     read_threading_graph::ReadThreadingGraph,
-    reference_types::{Failure, HtsResult},
+    failure::{Failure, HtsResult},
     seq_vertex::SeqVertex,
 };
 

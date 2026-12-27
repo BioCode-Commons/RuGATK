@@ -1,6 +1,6 @@
 //! Kmer window and cached Java hash.
 #![allow(non_snake_case)]
-use crate::reference_types::{Failure, HtsResult};
+use crate::failure::{Failure, HtsResult};
 use std::{
     fmt,
     hash::{Hash, Hasher},
@@ -136,6 +136,7 @@ impl fmt::Display for Kmer {
 }
 
 impl Kmer {
+    #[cfg(feature = "htsjdk-jni")]
     pub fn fromString(env: &mut jni::JNIEnv, value: &jni::objects::JObject) -> HtsResult<Self> {
         crate::utils::nonNull(value)?;
         let bytes = env.call_method(value, "getBytes", "()[B", &[])?.l()?;
@@ -149,6 +150,7 @@ impl Kmer {
 
     // Keep the JVM default charset and avoid materializing bases() in-place:
     // the backing array and start offset are observable in getDifferingPositions.
+    #[cfg(feature = "htsjdk-jni")]
     pub fn toString<'j>(&self, env: &mut jni::JNIEnv<'j>) -> HtsResult<jni::objects::JString<'j>> {
         env.with_local_frame_returning_local(12, |env| {
             let bytes = env.byte_array_from_slice(self.window())?;

@@ -60,7 +60,7 @@ impl<'a, R: PileupReadBases + ?Sized> ReadPileup<'a, R> {
     }
 }
 
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 pub trait SampleRead: PileupReadBases {
     /// Resolved against the same reads header that supplied the locus.
     fn getSampleName(&self) -> Option<&str>;
@@ -77,7 +77,7 @@ impl SampleRead for crate::locus_iterator_by_state::LocusRead {
     }
 }
 
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 pub struct SamplePileup<'a, R: SampleRead + ?Sized> {
     pub name: &'a str,
     pub elements: std::borrow::Cow<'a, [PileupElement<'a, R>]>,
@@ -299,5 +299,76 @@ pub(crate) mod variant {
             }
             Ok(None)
         }
+    }
+}
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+impl<'a, R: SampleRead + ?Sized> ReadPileup<'a, R> {
+    /// Collectors.toSet followed by HashMap.put. Rust's lookup table is used
+    /// solely to group borrowed pileup elements. Both iterations over names
+    /// use the JDK String bucket order, including a null read-group sample.
+    pub fn splitBySample(
+        &self,
+        unknownSampleName: Option<&'a str>,
+    ) -> crate::failure::HtsResult<Vec<SamplePileup<'a, R>>> {
+        use crate::failure::Failure;
+        use rupicard_jdk::java::{lang::j_str::JStr, util::hash_map::StringValueMap};
+        use std::{borrow::Cow, collections::HashMap};
+
+        let resolve = |sample: Option<&'a str>, pe: &PileupElement<R>| {
+            sample.or(unknownSampleName).ok_or_else(|| {
+                Failure(2, format!(
+                    "SAM/BAM/CRAM file (unknown) is malformed: Read {} is missing the read group (RG) tag, which is required by the GATK.  Please use http://gatkforums.broadinstitute.org/discussion/59/companion-utilities-replacereadgroups to fix this problem",
+                    pe.getRead().getName(),
+                ))
+            })
+        };
+        let Some(first) = self.elements.first() else {
+            return Ok(Vec::new());
+        };
+        let first_name = first.getRead().getSampleName();
+        let mut groups: Vec<(Option<&str>, Vec<_>)> = Vec::new();
+        let mut indices = HashMap::new();
+        for (n, pe) in self.elements.iter().enumerate().skip(1) {
+            let name = pe.getRead().getSampleName();
+            if groups.is_empty() {
+                if name == first_name {
+                    continue;
+                }
+                // Defer copying the initial run until a second sample appears.
+                groups.push((first_name, self.elements[..n].to_vec()));
+                indices.insert(first_name, 0);
+            }
+            let index = *indices.entry(name).or_insert_with(|| {
+                groups.push((name, Vec::new()));
+                groups.len() - 1
+            });
+            groups[index].1.push(*pe);
+        }
+        if groups.is_empty() {
+            return Ok(vec![SamplePileup {
+                name: resolve(first_name, first)?,
+                elements: Cow::Borrowed(self.elements),
+            }]);
+        }
+
+        let mut samples = StringValueMap::default();
+        for (i, &(sample, _)) in groups.iter().enumerate() {
+            samples.put(sample.map(JStr::from), i);
+        }
+        let mut pileups = StringValueMap::default();
+        for &i in samples.values() {
+            let name = resolve(groups[i].0, &groups[i].1[0])?;
+            // A replacement for null can collide with a real sample name.
+            // The last put wins, without concatenating the two read lists.
+            pileups.put(Some(JStr::from(name)), (name, i));
+        }
+        Ok(pileups
+            .values()
+            .map(|&(name, i)| SamplePileup {
+                name,
+                elements: Cow::Owned(std::mem::take(&mut groups[i].1)),
+            })
+            .collect())
     }
 }

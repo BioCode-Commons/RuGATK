@@ -1,6 +1,9 @@
 //! Sequence data shared by the assembly graph vertex types.
 #![allow(non_snake_case)]
-use crate::{kmer::byteHash, reference_types::HtsResult};
+#[cfg(feature = "htsjdk-jni")]
+use crate::failure::HtsResult;
+use crate::kmer::byteHash;
+#[cfg(feature = "htsjdk-jni")]
 use jni::{
     objects::{GlobalRef, JClass, JMethodID, JObject},
     JNIEnv,
@@ -65,13 +68,17 @@ impl fmt::Display for BaseVertex {
         f.write_str(&self.getSequenceString())
     }
 }
+#[cfg(feature = "htsjdk-jni")]
+pub use jni::JNIEnv as GraphContext;
 /// Local bindings for the identity objects used as JGraphT keys. The strong
 /// class reference keeps both method IDs valid throughout graph construction.
+#[cfg(feature = "htsjdk-jni")]
 pub(crate) struct GraphObjects {
     class: GlobalRef,
     constructor: JMethodID,
     hashCode: JMethodID,
 }
+#[cfg(feature = "htsjdk-jni")]
 impl GraphObjects {
     pub fn new(env: &mut JNIEnv) -> HtsResult<Self> {
         let class = env.find_class("java/lang/Object")?;
@@ -108,13 +115,23 @@ impl GraphObjects {
         })
     }
 }
+#[cfg(feature = "htsjdk-jni")]
 #[derive(Clone)]
 pub(crate) struct Identity {
     object: GlobalRef,
     pub hash: i32,
 }
+#[cfg(feature = "htsjdk-jni")]
 impl Identity {
     pub fn object(&self) -> &JObject<'static> {
         self.object.as_obj()
     }
 }
+
+#[cfg(not(feature = "htsjdk-jni"))]
+#[path = "BaseVertex/identity.rs"]
+mod identity;
+#[cfg(not(feature = "htsjdk-jni"))]
+pub use identity::GraphContext;
+#[cfg(not(feature = "htsjdk-jni"))]
+pub(crate) use identity::{GraphObjects, Identity};

@@ -42,6 +42,27 @@ pub struct FinalizedAssemblyRegion<'a, R = SAMRecord> {
     pub indelInformativeDepthIndelSize: i32,
 }
 
+pub(super) fn failsReadFilter(
+    rec:&SAMRecord,
+    readLength:i32,
+    header:&SAMFileHeader,
+    mappingQualityThreshold:i32,
+    keepRG:Option<&str>,
+) -> HtsResult<bool> {
+    if readLength < READ_LENGTH_FILTER_THRESHOLD
+        || rec.getMappingQuality() < mappingQualityThreshold
+        || !Filter::MateOnSameContigOrNoMappedMate.test(rec, header.getSequenceDictionary(), false)? {
+        return Ok(true);
+    }
+    if let Some(id) = keepRG {
+        return Ok(read_group(rec)?.ok_or_else(||exception(
+            "java.lang.NullPointerException",
+            "Cannot invoke \"String.equals(Object)\" because the return value of \"org.broadinstitute.hellbender.utils.read.GATKRead.getReadGroup()\" is null"
+        ))? != id);
+    }
+    Ok(false)
+}
+
 /// In referenceModelForNoVariation the returned set of rejected reads is
 /// unused. Record decisions first so a failing predicate leaves the region
 /// intact. The surviving reads retain the same order as removeAll.
@@ -49,21 +70,15 @@ pub fn filterNonPassingReads<R: Borrow<SAMRecord>>(
     region: &mut FinalizedAssemblyRegion<'_, R>,
 ) -> HtsResult<()> {
     let mut rejected = Vec::new();
-    let dictionary = region.header.getSequenceDictionary();
     for (i, rec) in region.reads.iter().enumerate() {
         let rec = rec.borrow();
-        if unclippedReadLength(rec)? < READ_LENGTH_FILTER_THRESHOLD
-            || rec.getMappingQuality() < region.mappingQualityThreshold
-            || !Filter::MateOnSameContigOrNoMappedMate.test(rec, dictionary, false)?
-            || if let Some(id) = region.keepRG {
-                read_group(rec)?.ok_or_else(||exception(
-                    "java.lang.NullPointerException",
-                    "Cannot invoke \"String.equals(Object)\" because the return value of \"org.broadinstitute.hellbender.utils.read.GATKRead.getReadGroup()\" is null"
-                ))? != id
-            } else {
-                false
-            }
-        {
+        if failsReadFilter(
+            rec,
+            unclippedReadLength(rec)?,
+            region.header,
+            region.mappingQualityThreshold,
+            region.keepRG,
+        )? {
             rejected.push(i);
         }
     }

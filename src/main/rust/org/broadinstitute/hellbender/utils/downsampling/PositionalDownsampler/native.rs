@@ -1,44 +1,14 @@
-//! PositionalDownsampler's default (random replacement) path. The random
-//! generator is owned by the invocation, so a change of shard never reseeds it.
+//! The Spark iterator borrows its generator for a shard. Assembly callers
+//! lend the same generator to sampling and annotation in encounter order.
 #![allow(non_snake_case)]
-use crate::{
-    failure::{Failure, HtsResult},
-    read_walker_native::mapped,
-    reservoir_downsampler_native::ReservoirDownsampler,
-};
+use crate::failure::HtsResult;
 use ruhtsjdk::htsjdk::samtools::{SAMFileHeader, SAMRecord};
 use rupicard_jdk::java::util::random::Random;
-use std::collections::VecDeque;
+pub(crate) use shared::commonToString;
+
 pub struct PositionalDownsampler<'a> {
-    header: &'a SAMFileHeader,
     random: &'a mut Random,
-    reservoir: ReservoirDownsampler<&'a SAMRecord>,
-    previousRead: Option<&'a SAMRecord>,
-    finalizedReads: VecDeque<&'a SAMRecord>,
-}
-fn readHasNoAssignedPosition(r: &SAMRecord) -> bool {
-    r.getReferenceName() == "*" || r.getAlignmentStart() == 0
-}
-fn sam_error(e: impl std::fmt::Display) -> Failure {
-    Failure(3, e.to_string())
-}
-pub(crate) fn commonToString(read: &SAMRecord) -> HtsResult<String> {
-    let name = read.getReadName().unwrap_or("null");
-    if !mapped(read)
-        || read
-            .getCigar()
-            .map_err(sam_error)?
-            .getCigarElements()
-            .is_empty()
-    {
-        return Ok(format!("{name} UNMAPPED"));
-    }
-    Ok(format!(
-        "{name} {}:{}-{}",
-        read.getReferenceName(),
-        read.getAlignmentStart(),
-        read.getAlignmentEnd().map_err(sam_error)?
-    ))
+    inner: shared::PositionalDownsampler<'a, &'a SAMRecord>,
 }
 impl<'a> PositionalDownsampler<'a> {
     pub fn new(
@@ -46,76 +16,194 @@ impl<'a> PositionalDownsampler<'a> {
         header: &'a SAMFileHeader,
         random: &'a mut Random,
     ) -> HtsResult<Self> {
-        if targetCoverage <= 0 {
-            return Err(Failure(
-                3,
-                "java.lang.IllegalArgumentException: targetCoverage must be > 0".into(),
-            ));
-        }
         Ok(Self {
-            header,
             random,
-            reservoir: ReservoirDownsampler::new(targetCoverage),
-            previousRead: None,
-            finalizedReads: VecDeque::new(),
+            inner: shared::PositionalDownsampler::new(targetCoverage, header, false)?,
         })
     }
     pub fn submit(&mut self, newRead: &'a SAMRecord) -> HtsResult<()> {
-        self.handlePositionalChange(newRead)?;
-        if readHasNoAssignedPosition(newRead) {
-            self.finalizedReads.push_back(newRead)
-        } else {
-            self.reservoir.submit(newRead, self.random)?;
-        }
-        self.previousRead = Some(newRead);
-        Ok(())
-    }
-    fn handlePositionalChange(&mut self, newRead: &SAMRecord) -> HtsResult<()> {
-        if let Some(previousRead) = self.previousRead {
-            // ReadCoordinateComparator returns the *difference* across contigs;
-            // GATK tests cmpDiff == 1, not every positive result.
-            let first = self
-                .header
-                .getSequenceIndex(previousRead.getReferenceName());
-            let second = self.header.getSequenceIndex(newRead.getReferenceName());
-            let cmpDiff = if first == -1 {
-                i32::from(second != -1)
-            } else if second == -1 {
-                -1
-            } else if first != second {
-                first.wrapping_sub(second)
-            } else {
-                previousRead
-                    .getAlignmentStart()
-                    .cmp(&newRead.getAlignmentStart()) as i32
-            };
-            if cmpDiff == 1 {
-                return Err(Failure(3,format!("java.lang.IllegalStateException: Reads must be coordinate sorted (earlier {} later {})",commonToString(previousRead)?,commonToString(newRead)?)));
-            }
-            if cmpDiff != 0 {
-                self.finalizeReservoir(true)?;
-            }
-        }
-        Ok(())
-    }
-    fn finalizeReservoir(&mut self, expected: bool) -> HtsResult<()> {
-        let reads = self.reservoir.consumeFinalizedItems();
-        if expected && reads.len() == 0 {
-            return Err(Failure(3,"org.broadinstitute.hellbender.exceptions.GATKException$ShouldNeverReachHereException: Expected downsampled items to be present when none are".into()));
-        }
-        self.finalizedReads.extend(reads);
-        self.previousRead = None;
-        Ok(())
+        self.inner.submit(newRead, self.random).map(|_| ())
     }
     pub fn signalEndOfInput(&mut self) -> HtsResult<()> {
-        self.finalizeReservoir(false)
+        self.inner.signalEndOfInput()
     }
     pub fn consumeFinalizedItems(
         &mut self,
     ) -> std::collections::vec_deque::Drain<'_, &'a SAMRecord> {
-        self.finalizedReads.drain(..)
+        self.inner.finalizedReads.drain(..)
     }
     pub(crate) fn nextFinalized(&mut self) -> Option<&'a SAMRecord> {
-        self.finalizedReads.pop_front()
+        self.inner.finalizedReads.pop_front()
+    }
+}
+pub mod shared {
+    //! Per-alignment-start downsampling on native SAM records.
+    #![allow(non_snake_case)]
+    use crate::{
+        failure::{Failure, HtsResult},
+        queryname_sam::exception,
+        reservoir_downsampler_native::ReservoirDownsampler,
+    };
+    use ruhtsjdk::htsjdk::samtools::{SAMFileHeader, SAMRecord};
+    use rupicard_jdk::java::{lang::j_str::JStr, util::random::Random};
+    use std::borrow::Borrow;
+
+    fn readHasNoAssignedPosition(read: &SAMRecord) -> bool {
+        read.getReferenceName() == "*" || read.getAlignmentStart() == 0
+    }
+
+    pub(crate) fn commonToString(read: &SAMRecord) -> HtsResult<String> {
+        let name = read.getReadName().unwrap_or("null");
+        if read.getReadUnmappedFlag()
+            || readHasNoAssignedPosition(read)
+            || read
+                .getCigar()
+                .map_err(|e| exception(e.className(), e))?
+                .isEmpty()
+        {
+            return Ok(format!("{name} UNMAPPED"));
+        }
+        let end = read
+            .getAlignmentEnd()
+            .map_err(|e| exception(e.className(), e))?;
+        Ok(format!(
+            "{name} {}:{}-{end}",
+            read.getReferenceName(),
+            read.getAlignmentStart()
+        ))
+    }
+
+    /// Use borrowed records or shared handles. The previous read is retained
+    /// even if it lost the draw and is no longer in the reservoir.
+    pub struct PositionalDownsampler<'h, R> {
+        reservoir: ReservoirDownsampler<R>,
+        header: &'h SAMFileHeader,
+        nonRandomDownsamplingMode: bool,
+        previousRead: Option<R>,
+        pub(super) finalizedReads: std::collections::VecDeque<R>,
+        numDiscardedItems: i32,
+    }
+
+    impl<'h, R: Borrow<SAMRecord> + Clone> PositionalDownsampler<'h, R> {
+        pub fn new(
+            targetCoverage: i32,
+            header: &'h SAMFileHeader,
+            nonRandomDownsamplingMode: bool,
+        ) -> HtsResult<Self> {
+            if targetCoverage <= 0 {
+                return Err(exception(
+                    "java.lang.IllegalArgumentException",
+                    "targetCoverage must be > 0",
+                ));
+            }
+            Ok(Self {
+                reservoir: ReservoirDownsampler::new(targetCoverage),
+                header,
+                nonRandomDownsamplingMode,
+                previousRead: None,
+                finalizedReads: std::collections::VecDeque::new(),
+                numDiscardedItems: 0,
+            })
+        }
+
+        /// The caller owns the invocation's JDK stream. A replacement attempt
+        /// returns (total eligible reads at this position, selected slot).
+        pub fn submit(&mut self, newRead: R, random: &mut Random) -> HtsResult<Option<(i32, i32)>> {
+            self.handlePositionalChange(newRead.borrow())?;
+            let result = if readHasNoAssignedPosition(newRead.borrow()) {
+                self.finalizedReads.push_back(newRead.clone());
+                None
+            } else {
+                let deterministic = self.nonRandomDownsamplingMode;
+                let result=self.reservoir.submitWithReplacement(newRead.clone(),|item,total|{
+                if deterministic{
+                    let name=item.borrow().getReadName().ok_or_else(||exception("java.lang.NullPointerException",
+                        "Cannot invoke \"String.hashCode()\" because the return value of \"org.broadinstitute.hellbender.utils.read.GATKRead.getName()\" is null"))?;
+                    Ok(JStr::from(name).hashCode().wrapping_abs()%total)
+                }else{
+                    random.nextIntBounded(total).map_err(|e|Failure(3,e.to_string()))
+                }
+            })?;
+                if result.is_some() {
+                    self.numDiscardedItems = self.numDiscardedItems.wrapping_add(1);
+                }
+                result
+            };
+            self.previousRead = Some(newRead);
+            Ok(result)
+        }
+        fn handlePositionalChange(&mut self, newRead: &SAMRecord) -> HtsResult<()> {
+            if let Some(prev) = &self.previousRead {
+                let previous = prev.borrow();
+                let diff = crate::read_coordinate_comparator_native::compareCoordinates(
+                    previous,
+                    newRead,
+                    self.header,
+                );
+                // Cross-contig comparison returns the actual index difference.
+                if diff == 1 {
+                    return Err(exception(
+                        "java.lang.IllegalStateException",
+                        format!(
+                            "Reads must be coordinate sorted (earlier {} later {})",
+                            commonToString(previous)?,
+                            commonToString(newRead)?
+                        ),
+                    ));
+                }
+                if diff != 0 {
+                    self.finalizeReservoir(true)?;
+                }
+            }
+            Ok(())
+        }
+        fn finalizeReservoir(&mut self, expectFinalizedItems: bool) -> HtsResult<()> {
+            if expectFinalizedItems && self.reservoir.size() == 0 {
+                return Err(exception("org.broadinstitute.hellbender.exceptions.GATKException$ShouldNeverReachHereException",
+                "Expected downsampled items to be present when none are"));
+            }
+            self.finalizedReads
+                .extend(self.reservoir.consumeFinalizedItems());
+            self.previousRead = None;
+            Ok(())
+        }
+        pub fn hasFinalizedItems(&self) -> bool {
+            !self.finalizedReads.is_empty()
+        }
+        pub fn consumeFinalizedItems(&mut self) -> Vec<R> {
+            std::mem::take(&mut self.finalizedReads).into()
+        }
+        pub fn hasPendingItems(&self) -> bool {
+            self.reservoir.size() != 0
+        }
+        pub fn peekFinalized(&self) -> Option<&R> {
+            self.finalizedReads.front()
+        }
+        pub fn peekPending(&self) -> Option<&R> {
+            self.reservoir.peekPending()
+        }
+        pub fn size(&self) -> i32 {
+            (self.finalizedReads.len() as i32).wrapping_add(self.reservoir.size() as i32)
+        }
+        pub fn signalEndOfInput(&mut self) -> HtsResult<()> {
+            self.finalizeReservoir(false)
+        }
+        pub fn clearItems(&mut self) {
+            drop(self.reservoir.consumeFinalizedItems());
+            self.finalizedReads.clear();
+            self.previousRead = None;
+        }
+        pub fn requiresCoordinateSortOrder(&self) -> bool {
+            true
+        }
+        pub fn signalNoMoreReadsBefore(&mut self, read: &SAMRecord) -> HtsResult<()> {
+            self.handlePositionalChange(read)
+        }
+        pub fn getNumberOfDiscardedItems(&self) -> i32 {
+            self.numDiscardedItems
+        }
+        pub fn resetStats(&mut self) {
+            self.numDiscardedItems = 0;
+        }
     }
 }

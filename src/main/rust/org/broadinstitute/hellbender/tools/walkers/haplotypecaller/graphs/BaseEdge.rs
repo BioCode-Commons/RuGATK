@@ -1,6 +1,6 @@
 //! Multiplicity and reference membership of an assembly edge.
 #![allow(non_snake_case)]
-use crate::{kmer::invalid, reference_types::HtsResult};
+use crate::{kmer::invalid, failure::HtsResult};
 use std::{cmp::Ordering, fmt};
 #[derive(Clone)]
 pub struct BaseEdge {

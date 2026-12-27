@@ -4,11 +4,11 @@ use crate::{
     base_edge::BaseEdge,
     graph_utils::{commonMaximumPrefixLength, commonMaximumSuffixLength, minKmerLength},
     multi_sample_edge::MultiSampleEdge,
-    reference_types::HtsResult,
+    failure::HtsResult,
     seq_graph::SeqGraph,
     seq_vertex::SeqVertex,
 };
-use jni::JNIEnv;
+use crate::base_vertex::GraphContext;
 pub(crate) struct SharedVertexSequenceSplitter {
     toSplits: Vec<usize>,
     prefix: Vec<u8>,
@@ -39,7 +39,7 @@ impl SharedVertexSequenceSplitter {
     }
     pub(crate) fn splitAndUpdate(
         self,
-        env: &mut JNIEnv,
+        env: &mut GraphContext,
         g: &mut SeqGraph,
         top: usize,
         bottom: Option<usize>,
@@ -57,7 +57,7 @@ impl SharedVertexSequenceSplitter {
             )?)),
         }
     }
-    fn split(&self, env: &mut JNIEnv, outer: &SeqGraph) -> HtsResult<SeqGraph> {
+    fn split(&self, env: &mut GraphContext, outer: &SeqGraph) -> HtsResult<SeqGraph> {
         let mut graph = SeqGraph::new(env, outer.getKmerSize())?;
         for seq in [&self.prefix, &self.suffix] {
             let vertex = SeqVertex::newIn(env, &graph.objects, seq.as_slice().into())?;
@@ -82,7 +82,7 @@ impl SharedVertexSequenceSplitter {
     }
     fn updateGraph(
         &self,
-        env: &mut JNIEnv,
+        env: &mut GraphContext,
         outer: &mut SeqGraph,
         mut split: SeqGraph,
         top: usize,
@@ -93,6 +93,7 @@ impl SharedVertexSequenceSplitter {
         let bottom = bottom.map(|v| ids[v].expect("bottom survives split"));
         // Move the original JVM keys into the outer graph, including the
         // original split-edge tokens. Edge copies would reset sample support.
+        #[cfg(feature = "htsjdk-jni")]
         let keys = (0..split.edges.len())
             .map(|e| split.edgeKey(env, e))
             .collect::<HtsResult<Vec<_>>>()?;
@@ -147,6 +148,9 @@ impl SharedVertexSequenceSplitter {
             // rejects a second insertion of the same edge object.
             if let Some(e) = edges[id].take() {
                 if let (Some(u), Some(v)) = (mapped[e.source], mapped[e.target]) {
+                    #[cfg(not(feature = "htsjdk-jni"))]
+                    outer.addEdge(env, u, v, e.weight)?;
+                    #[cfg(feature = "htsjdk-jni")]
                     outer.addEdgeWithKey(env, u, v, e.weight, keys[id].as_obj())?;
                 }
             }

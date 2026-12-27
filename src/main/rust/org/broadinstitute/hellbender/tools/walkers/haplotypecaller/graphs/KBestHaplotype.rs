@@ -1,9 +1,7 @@
 //! Sequence graph path and cumulative log10 edge probability.
 #![allow(non_snake_case)]
-use crate::{
-    natural_log_utils::unary, path::Path, reference_types::HtsResult, seq_graph::SeqGraph,
-};
-use jni::JNIEnv;
+use crate::base_vertex::GraphContext;
+use crate::{failure::HtsResult, path::Path, seq_graph::SeqGraph};
 use std::ops::Deref;
 pub struct KBestHaplotype<'g> {
     path: Path<'g, SeqGraph>,
@@ -26,7 +24,7 @@ impl<'g> KBestHaplotype<'g> {
     }
     pub(crate) fn extend(
         &self,
-        env: &mut JNIEnv,
+        env: &mut GraphContext,
         edge: usize,
         totalOutgoingMultiplicity: i32,
     ) -> HtsResult<Self> {
@@ -49,12 +47,22 @@ impl<'g> KBestHaplotype<'g> {
         Ok(next)
     }
     pub fn computeLogPenaltyScore(
-        env: &mut JNIEnv,
+        env: &mut GraphContext,
         edgeMultiplicity: i32,
         totalOutgoingMultiplicity: i32,
     ) -> HtsResult<f64> {
-        Ok(unary(env, "log10", edgeMultiplicity as f64)?
-            - unary(env, "log10", totalOutgoingMultiplicity as f64)?)
+        #[cfg(feature = "htsjdk-jni")]
+        {
+            use crate::natural_log_utils::unary;
+            Ok(unary(env, "log10", f64::from(edgeMultiplicity))?
+                - unary(env, "log10", f64::from(totalOutgoingMultiplicity))?)
+        }
+        #[cfg(not(feature = "htsjdk-jni"))]
+        {
+            use crate::qual_quantizer::log10;
+            let _ = env;
+            Ok(log10(f64::from(edgeMultiplicity)) - log10(f64::from(totalOutgoingMultiplicity)))
+        }
     }
     pub fn score(&self) -> f64 {
         self.score
@@ -65,7 +73,15 @@ impl<'g> KBestHaplotype<'g> {
 }
 
 impl KBestHaplotype<'_> {
-    pub fn haplotype(&self, env: &mut JNIEnv) -> HtsResult<crate::haplotype::Haplotype> {
+    #[cfg(not(feature = "htsjdk-jni"))]
+    pub fn haplotype(&self) -> HtsResult<crate::haplotype_native::Haplotype> {
+        let mut haplotype =
+            crate::haplotype_native::Haplotype::new(&self.getBases()?, self.isReference())?;
+        haplotype.setScore(self.score());
+        Ok(haplotype)
+    }
+    #[cfg(feature = "htsjdk-jni")]
+    pub fn haplotype(&self, env: &mut GraphContext) -> HtsResult<crate::haplotype::Haplotype> {
         let mut haplotype =
             crate::haplotype::Haplotype::new(env, &self.getBases()?, self.isReference())?;
         haplotype.setScore(self.score());

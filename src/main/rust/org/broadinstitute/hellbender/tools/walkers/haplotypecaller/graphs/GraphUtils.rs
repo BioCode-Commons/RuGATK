@@ -1,6 +1,6 @@
 //! Common sequences at the ends of graph vertices.
 #![allow(non_snake_case)]
-use crate::{kmer::bounds, reference_types::HtsResult, seq_vertex::SeqVertex};
+use crate::{kmer::bounds, failure::HtsResult, seq_vertex::SeqVertex};
 pub fn getKmers(vertices: &[SeqVertex]) -> Vec<&[u8]> {
     vertices.iter().map(|v| v.getSequence()).collect()
 }
@@ -20,7 +20,7 @@ pub fn commonMaximumSuffixLength(k: &[&[u8]], minLength: i32) -> HtsResult<i32> 
     for i in 0..minLength {
         let mut iter = k.iter();
         let first = iter.next().ok_or_else(|| {
-            crate::reference_types::Failure(
+            crate::failure::Failure(
                 3,
                 "java.lang.IndexOutOfBoundsException: Index 0 out of bounds for length 0".into(),
             )

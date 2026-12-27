@@ -1,10 +1,10 @@
 //! Each bottom is considered only once per transform, including failed splits.
 #![allow(non_snake_case)]
 use crate::{
-    common_suffix_splitter, reference_types::HtsResult, seq_graph::SeqGraph,
+    common_suffix_splitter, failure::HtsResult, seq_graph::SeqGraph,
     vertex_based_transformer::VertexBasedTransformer,
 };
-use jni::JNIEnv;
+use crate::base_vertex::GraphContext;
 #[derive(Default)]
 pub struct SplitCommonSuffices {
     alreadySplit: Vec<bool>,
@@ -12,7 +12,7 @@ pub struct SplitCommonSuffices {
 impl VertexBasedTransformer for SplitCommonSuffices {
     fn tryToTransform(
         &mut self,
-        env: &mut JNIEnv,
+        env: &mut GraphContext,
         g: &mut SeqGraph,
         bottom: usize,
     ) -> HtsResult<bool> {

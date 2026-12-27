@@ -1,32 +1,45 @@
-//! Directed assembly graph. JGraphT decides which edges
-//! are accepted. Adjacency lists retain that insertion order for Rust traversals.
+//! Directed assembly graph with insertion-ordered adjacency lists.
+//! The JNI build delegates edge admission and cycle detection to JGraphT.
 #![allow(non_snake_case)]
 use crate::{
     base_edge::BaseEdge,
-    base_vertex::GraphObjects,
-    instance_method::invoke,
-    kmer::invalid,
+    base_vertex::{GraphContext, GraphObjects},
+    failure::{Failure, HtsResult},
     multi_de_bruijn_vertex::MultiDeBruijnVertex as Vertex,
     multi_sample_edge::MultiSampleEdge,
-    reference_types::{Failure, HtsResult},
     seq_vertex::SeqVertex,
 };
+#[cfg(feature = "htsjdk-jni")]
+use crate::{instance_method::invoke, kmer::invalid};
+#[cfg(feature = "htsjdk-jni")]
 use jni::{
     objects::{GlobalRef, JMethodID, JObject},
     signature::{Primitive, ReturnType},
     sys::jvalue,
-    JNIEnv,
 };
 
 pub trait VertexKey {
+    #[cfg(not(feature = "htsjdk-jni"))]
+    fn graphKey(&self) -> u64;
+    #[cfg(feature = "htsjdk-jni")]
     fn graphKey(&self) -> &JObject<'static>;
 }
 impl VertexKey for Vertex {
+    #[cfg(not(feature = "htsjdk-jni"))]
+    fn graphKey(&self) -> u64 {
+        self.key()
+    }
+    #[cfg(feature = "htsjdk-jni")]
     fn graphKey(&self) -> &JObject<'static> {
         self.key()
     }
 }
 impl VertexKey for SeqVertex {
+    #[cfg(not(feature = "htsjdk-jni"))]
+    fn graphKey(&self) -> u64 {
+        self.key()
+    }
+    #[cfg(feature = "htsjdk-jni")]
     fn graphKey(&self) -> &JObject<'static> {
         self.key()
     }
@@ -93,8 +106,13 @@ pub struct Edge {
 }
 pub struct BaseGraph<V> {
     kmerSize: i32,
+    #[cfg(not(feature = "htsjdk-jni"))]
+    keys: std::collections::HashSet<u64>,
+    #[cfg(feature = "htsjdk-jni")]
     graph: GlobalRef,
+    #[cfg(feature = "htsjdk-jni")]
     addVertexId: JMethodID,
+    #[cfg(feature = "htsjdk-jni")]
     addEdgeId: JMethodID,
     pub(crate) objects: GraphObjects,
     pub(crate) vertices: Vec<V>,
@@ -103,7 +121,8 @@ pub struct BaseGraph<V> {
     outgoing: Vec<IncidentEdges>,
 }
 impl<V: VertexKey> BaseGraph<V> {
-    pub fn new(env: &mut JNIEnv, kmerSize: i32) -> HtsResult<Self> {
+    #[cfg(feature = "htsjdk-jni")]
+    pub fn new(env: &mut GraphContext, kmerSize: i32) -> HtsResult<Self> {
         if kmerSize <= 0 {
             return Err(invalid(format!("kmerSize must be > 0 but got {kmerSize}")));
         }
@@ -136,7 +155,8 @@ impl<V: VertexKey> BaseGraph<V> {
             outgoing: vec![],
         })
     }
-    pub fn hasCycles(&self, env: &mut JNIEnv) -> HtsResult<bool> {
+    #[cfg(feature = "htsjdk-jni")]
+    pub fn hasCycles(&self, env: &mut GraphContext) -> HtsResult<bool> {
         let d = env.new_object(
             "org/jgrapht/alg/CycleDetector",
             "(Lorg/jgrapht/Graph;)V",
@@ -196,7 +216,8 @@ impl<V: VertexKey> BaseGraph<V> {
                 .chain(self.outgoing[v].iter())
                 .any(|&i| self.edges[i].weight.isRef())
     }
-    pub(crate) fn addVertex(&mut self, env: &mut JNIEnv, vertex: V) -> HtsResult<Id> {
+    #[cfg(feature = "htsjdk-jni")]
+    pub(crate) fn addVertex(&mut self, env: &mut GraphContext, vertex: V) -> HtsResult<Id> {
         let id = self.vertices.len();
         // SAFETY: the global graph keeps its class live. addVertexId is resolved
         // on that class for a single Object argument and a boolean return.
@@ -223,9 +244,10 @@ impl<V: VertexKey> BaseGraph<V> {
         self.outgoing.push(IncidentEdges::Empty);
         Ok(id)
     }
+    #[cfg(feature = "htsjdk-jni")]
     pub(crate) fn addEdge(
         &mut self,
-        env: &mut JNIEnv,
+        env: &mut GraphContext,
         source: Id,
         target: Id,
         weight: MultiSampleEdge,
@@ -234,9 +256,10 @@ impl<V: VertexKey> BaseGraph<V> {
         let e = env.auto_local(e);
         self.addEdgeWithKey(env, source, target, weight, &e)
     }
+    #[cfg(feature = "htsjdk-jni")]
     pub(crate) fn addEdgeWithKey(
         &mut self,
-        env: &mut JNIEnv,
+        env: &mut GraphContext,
         source: Id,
         target: Id,
         weight: MultiSampleEdge,
@@ -283,7 +306,7 @@ impl BaseGraph<Vertex> {
     // The returned table remaps the caller's k-mer index and reference path.
     pub(crate) fn removeChainsAndOrphans(
         &mut self,
-        env: &mut JNIEnv,
+        env: &mut GraphContext,
         remove: &[bool],
     ) -> HtsResult<Vec<Option<Id>>> {
         self.removeEdgesAndOrphans(env, remove, false)
@@ -293,27 +316,30 @@ impl BaseGraph<Vertex> {
 impl<V: VertexKey> BaseGraph<V> {
     fn removeEdgesAndOrphans(
         &mut self,
-        env: &mut JNIEnv,
+        env: &mut GraphContext,
         remove: &[bool],
         preserveRefSource: bool,
     ) -> HtsResult<Vec<Option<Id>>> {
         let mut keep = vec![false; self.vertices.len()];
         for (e, &discard) in self.edges.iter().zip(remove) {
             if discard {
-                let old = invoke!(
-                    env,
-                    self.graph.as_obj(),
-                    "removeEdge",
-                    "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
-                    &[
-                        self.vertices[e.source].graphKey().into(),
-                        self.vertices[e.target].graphKey().into()
-                    ]
-                )?
-                .l()?;
-                let old = env.auto_local(old);
-                if old.is_null() {
-                    return Err(Failure(3, "Missing edge in JGraphT".into()));
+                #[cfg(feature = "htsjdk-jni")]
+                {
+                    let old = invoke!(
+                        env,
+                        self.graph.as_obj(),
+                        "removeEdge",
+                        "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                        &[
+                            self.vertices[e.source].graphKey().into(),
+                            self.vertices[e.target].graphKey().into()
+                        ]
+                    )?
+                    .l()?;
+                    let old = env.auto_local(old);
+                    if old.is_null() {
+                        return Err(Failure(3, "Missing edge in JGraphT".into()));
+                    }
                 }
             } else {
                 keep[e.source] = true;
@@ -328,10 +354,13 @@ impl<V: VertexKey> BaseGraph<V> {
     }
     fn retainSubgraph(
         &mut self,
-        env: &mut JNIEnv,
+        env: &mut GraphContext,
         keep: &[bool],
         remove: &[bool],
     ) -> HtsResult<Vec<Option<Id>>> {
+        #[cfg(not(feature = "htsjdk-jni"))]
+        let _ = env;
+        #[cfg(feature = "htsjdk-jni")]
         for (v, &alive) in self.vertices.iter().zip(keep) {
             if !alive {
                 self.removeVertex(env, v)?;
@@ -339,7 +368,8 @@ impl<V: VertexKey> BaseGraph<V> {
         }
         Ok(self.compact(keep, remove))
     }
-    fn removeVertex(&self, env: &mut JNIEnv, v: &V) -> HtsResult<()> {
+    #[cfg(feature = "htsjdk-jni")]
+    fn removeVertex(&self, env: &mut GraphContext, v: &V) -> HtsResult<()> {
         if !invoke!(
             env,
             self.graph.as_obj(),
@@ -365,6 +395,12 @@ impl<V: VertexKey> BaseGraph<V> {
         if n == keep.len() && !remove.iter().any(|&x| x) {
             return ids;
         }
+        #[cfg(not(feature = "htsjdk-jni"))]
+        for (v, &keep) in self.vertices.iter().zip(keep) {
+            if !keep {
+                self.keys.remove(&v.graphKey());
+            }
+        }
         let mut retained = keep.iter();
         self.vertices.retain(|_| *retained.next().unwrap());
         let mut discarded = remove.iter();
@@ -387,12 +423,15 @@ impl<V: VertexKey> BaseGraph<V> {
 impl BaseGraph<SeqVertex> {
     pub(crate) fn removeAllVertices(
         &mut self,
-        env: &mut JNIEnv,
+        env: &mut GraphContext,
         vertices: &[Id],
     ) -> HtsResult<Vec<Option<Id>>> {
+        #[cfg(not(feature = "htsjdk-jni"))]
+        let _ = env;
         let mut live = vec![true; self.vertices.len()];
         for &v in vertices {
             if live[v] {
+                #[cfg(feature = "htsjdk-jni")]
                 self.removeVertex(env, &self.vertices[v])?;
                 live[v] = false;
             }
@@ -404,7 +443,8 @@ impl BaseGraph<SeqVertex> {
             .collect();
         Ok(self.compact(&live, &remove))
     }
-    pub(crate) fn edgeKey(&self, env: &mut JNIEnv, edge: Id) -> HtsResult<GlobalRef> {
+    #[cfg(feature = "htsjdk-jni")]
+    pub(crate) fn edgeKey(&self, env: &mut GraphContext, edge: Id) -> HtsResult<GlobalRef> {
         let e = &self.edges[edge];
         let token = invoke!(
             env,
@@ -437,7 +477,7 @@ impl BaseGraph<SeqVertex> {
     }
     pub(crate) fn addOrUpdateEdge(
         &mut self,
-        env: &mut JNIEnv,
+        env: &mut GraphContext,
         source: Id,
         target: Id,
         weight: MultiSampleEdge,
@@ -458,12 +498,13 @@ impl BaseGraph<SeqVertex> {
     // retired vertex slots are compacted once per zip pass.
     pub(crate) fn removeLinearChain(
         &mut self,
-        env: &mut JNIEnv,
+        _env: &mut GraphContext,
         chain: &[Id],
         live: &mut [bool],
     ) -> HtsResult<()> {
         for &v in chain {
-            self.removeVertex(env, &self.vertices[v])?;
+            #[cfg(feature = "htsjdk-jni")]
+            self.removeVertex(_env, &self.vertices[v])?;
             live[v] = false;
         }
         for &v in chain {
@@ -501,7 +542,7 @@ impl BaseGraph<SeqVertex> {
     /// Follow only non-reference edges upstream of the reference source
     /// and downstream of the reference sink. Keep indices stable until the
     /// entire removal set is known, including when a flank has a cycle.
-    pub fn cleanNonRefPaths(&mut self, env: &mut JNIEnv) -> HtsResult<()> {
+    pub fn cleanNonRefPaths(&mut self, env: &mut GraphContext) -> HtsResult<()> {
         let (Some(source), Some(sink)) = (
             self.getReferenceSourceVertex(),
             self.getReferenceSinkVertex(),
@@ -538,7 +579,7 @@ impl BaseGraph<SeqVertex> {
     fn isSingletonOrphan(&self, v: Id) -> bool {
         self.isSource(v) && self.isSink(v) && !self.isRefSource(v)
     }
-    pub fn removeSingletonOrphanVertices(&mut self, env: &mut JNIEnv) -> HtsResult<()> {
+    pub fn removeSingletonOrphanVertices(&mut self, env: &mut GraphContext) -> HtsResult<()> {
         if !(0..self.vertices.len()).any(|v| self.isSingletonOrphan(v)) {
             return Ok(());
         }
@@ -550,7 +591,7 @@ impl BaseGraph<SeqVertex> {
     }
     pub fn removeVerticesNotConnectedToRefRegardlessOfEdgeDirection(
         &mut self,
-        env: &mut JNIEnv,
+        env: &mut GraphContext,
     ) -> HtsResult<()> {
         let mut keep = vec![false; self.vertices.len()];
         if let Some(start) = self.getReferenceSourceVertex() {
@@ -589,7 +630,7 @@ impl BaseGraph<SeqVertex> {
 }
 
 impl BaseGraph<Vertex> {
-    pub fn toSequenceGraph(&self, env: &mut JNIEnv) -> HtsResult<BaseGraph<SeqVertex>> {
+    pub fn toSequenceGraph(&self, env: &mut GraphContext) -> HtsResult<BaseGraph<SeqVertex>> {
         let mut graph = BaseGraph::new(env, self.kmerSize)?;
         graph.vertices.reserve_exact(self.vertices.len());
         graph.incoming.reserve_exact(self.vertices.len());
@@ -651,7 +692,8 @@ impl<V: VertexKey> BaseGraph<V> {
 
     /// Head extension replaces an edge but leaves the old source in the graph.
     /// Preserve vertex identities and the insertion order of the remaining edges.
-    pub(crate) fn removeEdge(&mut self, env: &mut JNIEnv, index: Id) -> HtsResult<Edge> {
+    #[cfg(feature = "htsjdk-jni")]
+    pub(crate) fn removeEdge(&mut self, env: &mut GraphContext, index: Id) -> HtsResult<Edge> {
         let e = &self.edges[index];
         let old = invoke!(
             env,
@@ -709,7 +751,7 @@ impl<V: VertexKey> BaseGraph<V> {
     }
 }
 impl crate::read_threading_graph::ReadThreadingGraph {
-    pub fn removePathsNotConnectedToRef(&mut self, env: &mut JNIEnv) -> HtsResult<()> {
+    pub fn removePathsNotConnectedToRef(&mut self, env: &mut GraphContext) -> HtsResult<()> {
         let (Some(source), Some(sink)) = (
             self.getReferenceSourceVertex(),
             self.getReferenceSinkVertex(),
@@ -788,7 +830,7 @@ impl BaseGraph<SeqVertex> {
                 .iter()
                 .all(|e| other.endpoints.iter().any(|p| same(e, p)))
     }
-    pub fn removePathsNotConnectedToRef(&mut self, env: &mut JNIEnv) -> HtsResult<()> {
+    pub fn removePathsNotConnectedToRef(&mut self, env: &mut GraphContext) -> HtsResult<()> {
         let (Some(source), Some(sink)) = (
             self.getReferenceSourceVertex(),
             self.getReferenceSinkVertex(),
@@ -827,9 +869,10 @@ impl BaseGraph<SeqVertex> {
 impl BaseGraph<SeqVertex> {
     // AbstractBaseGraph.clone copies the containers but shares vertex and
     // edge keys. Remove cycle edges before discarding unreachable vertices.
+    #[cfg(feature = "htsjdk-jni")]
     pub(crate) fn cloneForSearch(
         &self,
-        env: &mut JNIEnv,
+        env: &mut GraphContext,
         discard: &[bool],
         remove: &[bool],
     ) -> HtsResult<(Self, Vec<Option<usize>>)> {
@@ -917,3 +960,7 @@ impl BaseGraph<SeqVertex> {
         bases
     }
 }
+
+#[cfg(not(feature = "htsjdk-jni"))]
+#[path = "BaseGraph/native.rs"]
+mod native;

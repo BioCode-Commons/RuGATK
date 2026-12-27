@@ -1,6 +1,6 @@
 //! Per-sample support used in graph pruning.
 #![allow(non_snake_case)]
-use crate::{base_edge::BaseEdge, kmer::invalid, reference_types::HtsResult};
+use crate::{base_edge::BaseEdge, kmer::invalid, failure::HtsResult};
 use std::{
     cmp::Reverse,
     collections::BinaryHeap,

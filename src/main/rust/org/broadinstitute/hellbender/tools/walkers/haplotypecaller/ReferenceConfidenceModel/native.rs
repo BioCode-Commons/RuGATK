@@ -472,3 +472,42 @@ impl RefVsAnyModel {
 mod region;
 #[cfg(not(feature = "htsjdk-jni"))]
 pub use region::ReferenceConfidenceRegion;
+
+pub fn getVCFHeaderLines() -> HtsResult<Vec<ruhtsjdk::htsjdk::variant::vcf::VCFMetadataLine>> {
+    use crate::gatk_vcf_constants::{
+        NON_REF_SYMBOLIC_ALLELE_NAME, SYMBOLIC_ALLELE_DEFINITION_HEADER_TAG,
+    };
+    use ruhtsjdk::htsjdk::variant::vcf::VCFSimpleHeaderLine;
+    let line = VCFSimpleHeaderLine::new(
+        SYMBOLIC_ALLELE_DEFINITION_HEADER_TAG,
+        NON_REF_SYMBOLIC_ALLELE_NAME,
+        "Represents any possible alternative allele not already represented at this location by REF and ALT",
+    ).map_err(|e| Failure(3, e.to_string()))?;
+    Ok(vec![line.into()])
+}
+
+impl ReferenceConfidenceModel {
+    /// The alignment offset is measured from the start of the full reference
+    /// window, while the CIGAR spans only the region's own padded interval.
+    #[cfg(not(feature = "htsjdk-jni"))]
+    pub fn createReferenceHaplotype(
+        activeRegionPaddedSpan: &crate::simple_interval::SimpleInterval,
+        refBases: &[u8],
+        paddedReferenceLoc: &crate::simple_interval::SimpleInterval,
+    ) -> HtsResult<crate::haplotype_native::Haplotype> {
+        let alignmentStart = activeRegionPaddedSpan
+            .getStart()
+            .wrapping_sub(paddedReferenceLoc.getStart());
+        if alignmentStart < 0 {
+            return Err(crate::queryname_sam::exception(
+                "java.lang.IllegalStateException",
+                format!("Bad alignment start in createReferenceHaplotype {alignmentStart}"),
+            ));
+        }
+        let mut refHaplotype = crate::haplotype_native::Haplotype::new(refBases, true)?;
+        refHaplotype.setGenomeLocation(activeRegionPaddedSpan.clone());
+        refHaplotype.setAlignmentStartHapwrtRef(alignmentStart);
+        refHaplotype.setCigar(&[crate::cigar_utils::operation(b'M', refHaplotype.getBases().len() as i32)])?;
+        Ok(refHaplotype)
+    }
+}

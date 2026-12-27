@@ -1,0 +1,10 @@
+pub const COPY_NUMBER_POSTERIOR_FILE_NAME: &str = "log_q_c_tc.tsv";
+pub const COPY_NUMBER_SEGMENTS_FILE_NAME: &str = "copy_number_segments.tsv";
+pub const BASELINE_COPY_NUMBER_FILE_NAME: &str = "baseline_copy_number_t.tsv";
+pub const SAMPLE_NAME_TXT_FILE: &str = "sample_name.txt";
+pub const COPY_NUMBER_TABLE_COLUMN_PREFIX: &str = "COPY_NUMBER_";
+pub const BASELINE_COPY_NUMBER_TABLE_COLUMN: &str = "BASELINE_COPY_NUMBER";
+pub const SAMPLE_PREFIX: &str = "SAMPLE_";
+pub const INTERVAL_LIST_FILE_NAME: &str = "interval_list.tsv";
+pub const DENOISED_COPY_RATIO_MEAN_FILE_NAME: &str = "mu_denoised_copy_ratio_t.tsv";
+pub const DEFAULT_GCNV_OUTPUT_COLUMN_PREFIX: &str = "VALUE_";

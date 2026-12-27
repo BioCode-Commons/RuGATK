@@ -192,3 +192,144 @@ pub trait HybridADVIArgumentCollection {
             .collect()
     }
 }
+
+// Shared CLI options for the two gCNV callers.
+use crate::copy_number_argument_validation_utils::integer;
+use crate::failure::Failure;
+use rupicard_barclay::argparser::command_line_argument_parser::{
+    ArgumentSpec as Spec, CommandLineArgumentParser, ParsedArguments,
+};
+use rupicard_jdk::java::lang::j_str::JStr;
+
+const HYBRID_NAMES: [&str; 22] = [
+    "learning-rate",
+    "adamax-beta-1",
+    "adamax-beta-2",
+    "log-emission-samples-per-round",
+    "log-emission-sampling-median-rel-error",
+    "log-emission-sampling-rounds",
+    "max-advi-iter-first-epoch",
+    "max-advi-iter-subsequent-epochs",
+    "min-training-epochs",
+    "max-training-epochs",
+    "initial-temperature",
+    "num-thermal-advi-iters",
+    "convergence-snr-averaging-window",
+    "convergence-snr-trigger-threshold",
+    "convergence-snr-countdown-window",
+    "max-calling-iters",
+    "caller-update-convergence-threshold",
+    "caller-internal-admixing-rate",
+    "caller-external-admixing-rate",
+    "disable-sampler",
+    "disable-caller",
+    "disable-annealing",
+];
+
+pub(crate) fn boundInteger(
+    args: &ParsedArguments,
+    name: &str,
+    default: i32,
+    minimum: i32,
+) -> HtsResult<i32> {
+    let value = integer(args, name, default)?;
+    if value < minimum {
+        return Err(Failure(
+            1,
+            format!("Argument {name} has a bad value: {value}. minimum allowed value {minimum}"),
+        ));
+    }
+    Ok(value)
+}
+
+pub(crate) fn argumentDouble(args: &ParsedArguments, name: &str, default: f64) -> HtsResult<f64> {
+    let Some(raw) = args.get(name) else {
+        return Ok(default);
+    };
+    let value=double::parseDouble(&JStr::from(raw)).map_err(|_|Failure(1,format!("Argument {name} has a bad value: {raw}. Failure constructing 'Double' from the string '{raw}'.")))?;
+    let bounded = matches!(
+        name,
+        "adamax-beta-1" | "adamax-beta-2" | "mapping-error-rate" | "p-alt" | "p-active"
+    );
+    if value < 0.0 || (bounded && value > 1.0) {
+        let reason = if bounded {
+            "allowed range [0.0, 1.0]."
+        } else {
+            "minimum allowed value 0.0"
+        };
+        return Err(Failure(
+            1,
+            format!(
+                "Argument {name} has a bad value: {}. {reason}",
+                double::toString(value)
+            ),
+        ));
+    }
+    Ok(value)
+}
+
+pub(crate) fn instanceMain<T: HybridADVIArgumentCollection>(
+    raw: &[impl AsRef<std::ffi::OsStr>],
+    extra: &[Spec<'static>],
+    usage: crate::main_program::ToolUsage,
+    mut hybrid: T,
+    run: impl FnOnce(&ParsedArguments, T) -> HtsResult<()>,
+) -> HtsResult<()> {
+    let mut specs = vec![
+        Spec::new("input", "I", false, true).required(),
+        Spec::new("output", "O", false, false).required(),
+        Spec::new("output-prefix", "", false, false).required(),
+        Spec::new("model", "", false, false),
+        Spec::new("sample-psi-scale", "", false, false),
+        Spec::new("mapping-error-rate", "", false, false),
+        Spec::new("intervals", "L", false, true).suppress_file_expansion(),
+        Spec::new("exclude-intervals", "XL", false, true).suppress_file_expansion(),
+        Spec::new("interval-set-rule", "isr", false, false),
+        Spec::new("interval-merging-rule", "imr", false, false),
+        Spec::new("interval-padding", "ip", false, false),
+        Spec::new("interval-exclusion-padding", "ixp", false, false),
+        Spec::new(crate::config_factory_native::GATK_CONFIG_FILE_OPTION, "", false, false),
+        Spec::new("tmp-dir", "", false, false),
+        Spec::new("QUIET", "", true, false),
+        Spec::new("verbosity", "", false, false),
+    ];
+    specs.extend_from_slice(extra);
+    for arg in HybridADVIArgument::values() {
+        specs.push(Spec::new(
+            HYBRID_NAMES[arg as usize],
+            "",
+            matches!(hybrid.getDefaultValue(arg), Value::Boolean(_)),
+            false,
+        ));
+    }
+    let words = raw
+        .iter()
+        .map(|v| {
+            v.as_ref()
+                .to_str()
+                .map(str::to_owned)
+                .ok_or("Invalid UTF-8 argument")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let _config = crate::config_factory_native::initializeConfigurationsFromCommandLineArgs(&words)?;
+    let parsed = CommandLineArgumentParser::new(&specs)
+        .parseArguments(&words)
+        .map_err(|e| Failure(1, e.message))?;
+    if usage.handle_special_arguments(&parsed)? {
+        return Ok(());
+    }
+    for arg in HybridADVIArgument::values() {
+        let name = HYBRID_NAMES[arg as usize];
+        let Some(s) = parsed.get(name) else {
+            continue;
+        };
+        let value = match hybrid.getDefaultValue(arg) {
+            Value::Integer(i) => Value::Integer(boundInteger(&parsed, name, i, 0)?),
+            Value::Double(d) => Value::Double(argumentDouble(&parsed, name, d)?),
+            Value::Boolean(_) => Value::Boolean(s.eq_ignore_ascii_case("true")),
+        };
+        hybrid.set(arg, value)?;
+    }
+    crate::command_line_program_native::checkTempDir(parsed.get("tmp-dir"))?;
+    run(&parsed, hybrid)
+}

@@ -45,6 +45,10 @@ pub enum InfoFieldAnnotation {
     ExcessHet,
     FisherStrand,
     InbreedingCoeff,
+    #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+    IndelClassify,
+    #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+    IndelLength,
     MappingQualityRankSumTest,
     ReadPosRankSumTest,
     StrandOddsRatio,
@@ -240,6 +244,14 @@ impl<W: FnMut(&str)> Annotations for VariantAnnotatorEngine<'_, W> {
     }
 
     fn annotateContext(&mut self, vc: VariantContext, homRef: bool) -> HtsResult<VariantContext> {
+        self.annotateContextWithFounders(vc, homRef, &[])
+    }
+}
+
+impl<W: FnMut(&str)> VariantAnnotatorEngine<'_, W> {
+    pub(crate) fn annotateContextWithFounders(
+        &mut self, vc: VariantContext, homRef: bool, founderIds: &[String],
+    ) -> HtsResult<VariantContext> {
         // GenotypeGVCFs supplies no read likelihoods. RMSMappingQuality
         // returns an empty map in this case, and RawGtCount returns null.
         // On hom-ref records the predicate selects only rank sums and MQ.
@@ -250,6 +262,16 @@ impl<W: FnMut(&str)> Annotations for VariantAnnotatorEngine<'_, W> {
         let mut fractional = None;
         let mut strand_tables = None;
         let genotypes = vc.getGenotypes();
+        // Only ExcessHet and InbreedingCoeff call getFounderGenotypes.
+        // Reuse one selected context for both. All allele frequencies, strand
+        // tables and allele-specific statistics still use the entire record.
+        let selected = if founderIds.is_empty() {
+            None
+        } else {
+            Some(vc.getGenotypesForSamples(founderIds)
+                .map_err(|e| crate::failure::Failure(3, e.to_string()))?)
+        };
+        let founders = selected.as_ref().unwrap_or(genotypes);
         for (i, &annotation) in self.infoAnnotations.iter().enumerate() {
             let result = match annotation {
                 InfoFieldAnnotation::ASInbreedingCoeff => {
@@ -257,6 +279,14 @@ impl<W: FnMut(&str)> Annotations for VariantAnnotatorEngine<'_, W> {
                         .map(|s| (AS_INBREEDING_COEFFICIENT_KEY, VariantAttribute::String(s)))
                 }
                 InfoFieldAnnotation::ASRMSMappingQuality => None,
+                #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+                InfoFieldAnnotation::IndelClassify | InfoFieldAnnotation::IndelLength => {
+                    use crate::gatk_vcf_constants::{FLOW_INDEL_CLASSIFY, FLOW_INDEL_LENGTH};
+                    use crate::variant_annotator::flow_annotator_base::indelClassify;
+                    let length = matches!(annotation, InfoFieldAnnotation::IndelLength);
+                    let key = if length { FLOW_INDEL_LENGTH } else { FLOW_INDEL_CLASSIFY };
+                    Some((key, indelClassify(&vc, length)))
+                }
                 // With no reads, coverage and rank sums leave existing INFO
                 // intact. DepthPerAlleleBySample similarly preserves AD.
                 InfoFieldAnnotation::BaseQualityRankSumTest
@@ -297,10 +327,11 @@ impl<W: FnMut(&str)> Annotations for VariantAnnotatorEngine<'_, W> {
                     Some((key, VariantAttribute::String(formatThreeDecimals(value))))
                 }
                 InfoFieldAnnotation::ExcessHet => {
+                    let genotypes = founders;
                     if genotypes.size() == 0 || !vc.isVariant() {
                         continue;
                     }
-                    // Both annotations use the full set of founders here.
+                    // Both annotations use the same set of founders here.
                     // Avoid evaluating the fractional GQ path early when
                     // it could raise an exception before a later annotation.
                     let both = genotypes.size() >= 10
@@ -327,6 +358,7 @@ impl<W: FnMut(&str)> Annotations for VariantAnnotatorEngine<'_, W> {
                     })
                 }
                 InfoFieldAnnotation::InbreedingCoeff => {
+                    let genotypes = founders;
                     if genotypes.size() < 10 || !vc.isVariant() {
                         if !self.warnedInbreedingCoeff {
                             (self.warn)(&format!(

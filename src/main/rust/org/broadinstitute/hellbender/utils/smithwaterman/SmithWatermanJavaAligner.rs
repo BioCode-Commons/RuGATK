@@ -4,6 +4,9 @@
 
 #[path = "SmithWatermanAlignment.rs"]
 mod alignment;
+#[cfg(target_arch = "x86_64")]
+#[path = "SmithWatermanJavaAligner/avx2.rs"]
+mod avx2;
 #[path = "SmithWatermanAlignmentConstants.rs"]
 mod constants;
 pub use alignment::{Alignment, CigarElement, Operator};
@@ -65,26 +68,7 @@ pub fn align(
     p: Parameters,
     strategy: OverhangStrategy,
 ) -> Result<Alignment, &'static str> {
-    validate(reference, alternate, p)?;
-    if matches!(
-        strategy,
-        OverhangStrategy::SoftClip | OverhangStrategy::Ignore
-    ) {
-        if let Some(offset) = reference
-            .windows(alternate.len())
-            .rposition(|candidate| candidate == alternate)
-        {
-            return Ok(Alignment {
-                cigar: vec![CigarElement {
-                    length: alternate.len(),
-                    operator: Operator::Match,
-                }],
-                alignment_offset: offset as i32,
-            });
-        }
-    }
-    let matrix = calculate_matrix(reference, alternate, p, strategy, true)?;
-    Ok(calculate_cigar(&matrix, strategy))
+    Workspace::default().align(reference, alternate, p, strategy)
 }
 
 /// Returns the endpoint score in GATK's dynamic programming matrix.
@@ -97,50 +81,9 @@ pub fn score(
     strategy: OverhangStrategy,
 ) -> Result<i32, &'static str> {
     validate(reference, alternate, p)?;
-    let matrix = calculate_matrix(reference, alternate, p, strategy, false)?;
-    let (i, j) = matrix.endpoint(strategy);
-    Ok(matrix.scores[i * matrix.width + j])
-}
-
-struct Matrix {
-    height: usize,
-    width: usize,
-    scores: Vec<i32>,
-    backtrack: Vec<i32>,
-}
-
-impl Matrix {
-    fn endpoint(&self, strategy: OverhangStrategy) -> (usize, usize) {
-        let bottom = self.height - 1;
-        let right = self.width - 1;
-        if strategy == OverhangStrategy::Indel {
-            return (bottom, right);
-        }
-
-        // Keep the last right-edge maximum; only replace it on a bottom-edge
-        // tie when the candidate is strictly closer to the main diagonal.
-        let mut i = 1;
-        let mut j = right;
-        let mut best = self.scores[self.width + right];
-        for r in 2..=bottom {
-            let score = self.scores[r * self.width + right];
-            if score >= best {
-                i = r;
-                best = score;
-            }
-        }
-        if strategy != OverhangStrategy::LeadingIndel {
-            for c in 1..=right {
-                let score = self.scores[bottom * self.width + c];
-                if score > best || (score == best && bottom.abs_diff(c) < i.abs_diff(j)) {
-                    i = bottom;
-                    j = c;
-                    best = score;
-                }
-            }
-        }
-        (i, j)
-    }
+    Workspace::default()
+        .calculate_matrix::<false>(reference, alternate, p, strategy)
+        .map(|(_, _, score)| score)
 }
 
 #[derive(Clone, Copy)]
@@ -168,89 +111,182 @@ impl Gap {
     }
 }
 
-fn zero_matrix(size: usize) -> Result<Vec<i32>, &'static str> {
-    let mut result = Vec::new();
-    result
-        .try_reserve_exact(size)
-        .map_err(|_| "alignment matrix is too large")?;
-    result.resize(size, 0);
-    Ok(result)
+/// Retain one score row and the moves needed for traceback. A new read
+/// resets both the penalty boundary and the right-edge maximum.
+#[derive(Default)]
+pub(crate) struct Workspace {
+    #[cfg(target_arch = "x86_64")]
+    stripes: avx2::Scratch,
+    scores: Vec<i32>,
+    vertical: Vec<Gap>,
+    backtrack: Vec<i32>,
 }
 
-fn calculate_matrix(
-    reference: &[u8],
-    alternate: &[u8],
-    p: Parameters,
-    strategy: OverhangStrategy,
-    traceback: bool,
-) -> Result<Matrix, &'static str> {
-    let height = reference.len() + 1;
-    let width = alternate.len() + 1;
-    let size = width
-        .checked_mul(height)
-        .ok_or("alignment matrix dimension overflow")?;
-    let mut scores = zero_matrix(size)?;
-    let mut backtrack = if traceback {
-        zero_matrix(size)?
-    } else {
-        Vec::new()
-    };
-
-    if matches!(
-        strategy,
-        OverhangStrategy::Indel | OverhangStrategy::LeadingIndel
-    ) {
-        scores[1] = p.gap_open_penalty;
-        for j in 2..width {
-            scores[j] = scores[j - 1].wrapping_add(p.gap_extend_penalty);
-        }
-        scores[width] = p.gap_open_penalty;
-        for i in 2..height {
-            scores[i * width] = scores[(i - 1) * width].wrapping_add(p.gap_extend_penalty);
-        }
-    }
-    let mut vertical = vec![Gap::INITIAL; width];
-    for (r, &ref_base) in reference.iter().enumerate() {
-        let i = r + 1;
-        let mut horizontal = Gap::INITIAL;
-        for (c, &alt_base) in alternate.iter().enumerate() {
-            let j = c + 1;
-            let k = i * width + j;
-            let substitution = if ref_base == alt_base {
-                p.match_value
-            } else {
-                p.mismatch_penalty
-            };
-            let diagonal = scores[k - width - 1].wrapping_add(substitution);
-            vertical[j].advance(scores[k - width], p);
-            horizontal.advance(scores[k - 1], p);
-            // Ties prefer a diagonal move, then a horizontal move, then vertical.
-            let (winner, step) = if diagonal >= vertical[j].score && diagonal >= horizontal.score {
-                (diagonal, 0)
-            } else if horizontal.score >= vertical[j].score {
-                (horizontal.score, -horizontal.len)
-            } else {
-                (vertical[j].score, vertical[j].len)
-            };
-            scores[k] = winner.max(-100_000_000);
-            if traceback {
-                backtrack[k] = step;
+impl Workspace {
+    pub(crate) fn align(
+        &mut self,
+        reference: &[u8],
+        alternate: &[u8],
+        p: Parameters,
+        strategy: OverhangStrategy,
+    ) -> Result<Alignment, &'static str> {
+        validate(reference, alternate, p)?;
+        if matches!(
+            strategy,
+            OverhangStrategy::SoftClip | OverhangStrategy::Ignore
+        ) {
+            // Exact matches are rightmost first. Checking both ends keeps
+            // the common non-matching window out of a full slice comparison.
+            let last = alternate.len() - 1;
+            if let Some(offset) = reference
+                .windows(alternate.len())
+                .rposition(|w| w[0] == alternate[0] && w[last] == alternate[last] && w == alternate)
+            {
+                return Ok(Alignment {
+                    cigar: vec![CigarElement {
+                        length: alternate.len(),
+                        operator: Operator::Match,
+                    }],
+                    alignment_offset: offset as i32,
+                });
             }
         }
+        #[cfg(target_arch = "x86_64")]
+        if strategy == OverhangStrategy::SoftClip
+            && reference.len() >= 16
+            && alternate.len() >= 16
+            && std::is_x86_feature_detected!("avx2")
+        {
+            // SAFETY: the guarded function requires AVX2. Its array access
+            // and integer conversions use safe intrinsics and checked slices.
+            return unsafe { self.stripes.align(reference, alternate, p) };
+        }
+        let (i, j, _) = self.calculate_matrix::<true>(reference, alternate, p, strategy)?;
+        Ok(calculate_cigar(
+            |i, j| self.backtrack[(i - 1) * alternate.len() + j - 1],
+            alternate.len(),
+            i,
+            j,
+            strategy,
+        ))
     }
-    Ok(Matrix {
-        height,
-        width,
-        scores,
-        backtrack,
-    })
+
+    fn calculate_matrix<const TRACE: bool>(
+        &mut self,
+        reference: &[u8],
+        alternate: &[u8],
+        p: Parameters,
+        strategy: OverhangStrategy,
+    ) -> Result<(usize, usize, i32), &'static str> {
+        let height = reference.len();
+        let width = alternate.len();
+        self.backtrack.clear();
+        if TRACE {
+            let size = height
+                .checked_mul(width)
+                .ok_or("alignment matrix dimension overflow")?;
+            self.backtrack
+                .try_reserve(size)
+                .map_err(|_| "alignment matrix is too large")?;
+        }
+        self.scores.clear();
+        self.scores
+            .try_reserve(width)
+            .map_err(|_| "alignment matrix is too large")?;
+        self.vertical.clear();
+        self.vertical
+            .try_reserve(width)
+            .map_err(|_| "alignment matrix is too large")?;
+        self.vertical.resize(width, Gap::INITIAL);
+        let penalize = matches!(
+            strategy,
+            OverhangStrategy::Indel | OverhangStrategy::LeadingIndel
+        );
+        if penalize {
+            let mut cost = p.gap_open_penalty;
+            for _ in 0..width {
+                self.scores.push(cost);
+                cost = cost.wrapping_add(p.gap_extend_penalty);
+            }
+        } else {
+            self.scores.resize(width, 0);
+        }
+        let mut first_column = 0i32;
+        let mut best = i32::MIN;
+        let mut i = 0;
+        let mut j = width;
+        for (r, &ref_base) in reference.iter().enumerate() {
+            let mut previous = first_column;
+            if penalize {
+                first_column = if r == 0 {
+                    p.gap_open_penalty
+                } else {
+                    first_column.wrapping_add(p.gap_extend_penalty)
+                };
+            }
+            let mut left = first_column;
+            let mut horizontal = Gap::INITIAL;
+            for ((cell, vertical), &alt_base) in self
+                .scores
+                .iter_mut()
+                .zip(&mut self.vertical)
+                .zip(alternate)
+            {
+                let substitution = if ref_base == alt_base {
+                    p.match_value
+                } else {
+                    p.mismatch_penalty
+                };
+                let diagonal = previous.wrapping_add(substitution);
+                previous = *cell;
+                vertical.advance(previous, p);
+                horizontal.advance(left, p);
+                // Preserve diagonal, horizontal, vertical tie priority.
+                let (winner, step) = if diagonal >= vertical.score && diagonal >= horizontal.score {
+                    (diagonal, 0)
+                } else if horizontal.score >= vertical.score {
+                    (horizontal.score, -horizontal.len)
+                } else {
+                    (vertical.score, vertical.len)
+                };
+                left = winner.max(-100_000_000);
+                *cell = left;
+                if TRACE {
+                    self.backtrack.push(step);
+                }
+            }
+            if left >= best {
+                i = r + 1;
+                best = left;
+            }
+        }
+        if strategy == OverhangStrategy::Indel {
+            return Ok((height, width, self.scores[width - 1]));
+        }
+        if strategy != OverhangStrategy::LeadingIndel {
+            for (k, &score) in self.scores.iter().enumerate() {
+                let c = k + 1;
+                if score > best || (score == best && height.abs_diff(c) < i.abs_diff(j)) {
+                    best = score;
+                    i = height;
+                    j = c;
+                }
+            }
+        }
+        Ok((i, j, best))
+    }
 }
 
-fn calculate_cigar(matrix: &Matrix, strategy: OverhangStrategy) -> Alignment {
+fn calculate_cigar(
+    step_at: impl Fn(usize, usize) -> i32,
+    width: usize,
+    mut i: usize,
+    mut j: usize,
+    strategy: OverhangStrategy,
+) -> Alignment {
     use Operator::{Deletion, Insertion, Match, SoftClip};
-    let (mut i, mut j) = matrix.endpoint(strategy);
     let mut cigar = Vec::new();
-    let mut length = matrix.width - 1 - j;
+    let mut length = width - j;
     if length > 0 && strategy == OverhangStrategy::SoftClip {
         cigar.push(CigarElement {
             length,
@@ -260,7 +296,7 @@ fn calculate_cigar(matrix: &Matrix, strategy: OverhangStrategy) -> Alignment {
     }
     let mut operator = Match;
     while i > 0 && j > 0 {
-        let step = matrix.backtrack[i * matrix.width + j];
+        let step = step_at(i, j);
         let (new_operator, distance) = if step > 0 {
             i -= step as usize;
             (Deletion, step as usize)

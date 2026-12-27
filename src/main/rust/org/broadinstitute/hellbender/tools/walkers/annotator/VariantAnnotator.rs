@@ -24,6 +24,10 @@ use std::{ffi::OsStr, process::ExitCode};
 
 #[path = "VariantAnnotation.rs"]
 mod variant_annotation;
+pub(crate) use variant_annotation::VariantAnnotation;
+#[cfg(not(feature = "htsjdk-jni"))]
+#[path = "VariantAnnotatorEngine/NoLikelihoods.rs"]
+pub(crate) mod no_likelihoods;
 #[path = "InfoFieldAnnotation.rs"]
 mod info_field_annotation;
 #[path = "SampleList/native.rs"]
@@ -38,7 +42,7 @@ mod variant_overlap_annotator;
 pub(crate) use variant_overlap_annotator::VariantOverlapAnnotator;
 
 #[path = "flow/FlowAnnotatorBase/native.rs"]
-mod flow_annotator_base;
+pub(crate) mod flow_annotator_base;
 #[path = "flow/GcContent/native.rs"]
 mod gc_content;
 #[path = "flow/IndelClassify.rs"]

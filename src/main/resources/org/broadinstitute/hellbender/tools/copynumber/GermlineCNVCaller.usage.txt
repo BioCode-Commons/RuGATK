@@ -1,0 +1,222 @@
+USAGE: GermlineCNVCaller [arguments]
+
+Calls copy-number variants in germline samples given their counts and the output of DetermineGermlineContigPloidy
+Version:4.7.0.0
+
+
+Required Arguments:
+
+--contig-ploidy-calls <File>  Input contig-ploidy calls directory (output of DetermineGermlineContigPloidy).  Required. 
+
+--input,-I <String>           Input paths for read-count files containing integer read counts in genomic intervals for
+                              all samples.  All intervals specified via -L/-XL must be contained; if none are specified,
+                              then intervals must be identical and in the same order for all samples.  If read-count
+                              files are given by Google Cloud Storage paths, have the extension .counts.tsv or
+                              .counts.tsv.gz, and have been indexed by IndexFeatureFile, only the specified intervals
+                              will be queried and streamed; this can reduce disk usage by avoiding the complete
+                              localization of all read-count files.  This argument must be specified at least once.
+                              Required. 
+
+--output,-O <File>            Output directory.  This will be created if it does not exist.  Required. 
+
+--output-prefix <String>      Prefix for output filenames.  Required. 
+
+--run-mode <RunMode>          Tool run-mode.  Required. Possible values: {COHORT, CASE} 
+
+
+Optional Arguments:
+
+--active-class-padding-hybrid-mode <Integer>
+                              If copy-number-posterior-expectation-mode is set to HYBRID, CNV-active intervals
+                              determined at any time will be padded by this value (in the units of bp) in order to
+                              obtain the set of intervals on which copy number posterior expectation is performed
+                              exactly.  Default value: 50000. 
+
+--adamax-beta-1 <Double>      Adamax optimizer first moment estimation forgetting factor.  Default value: 0.9. 
+
+--adamax-beta-2 <Double>      Adamax optimizer second moment estimation forgetting factor.  Default value: 0.99. 
+
+--annotated-intervals <File>  Input annotated-intervals file containing annotations for GC content in genomic intervals
+                              (output of AnnotateIntervals).  All intervals specified via -L must be contained.  This
+                              input should not be provided if an input denoising-model directory is given (the latter
+                              already contains the annotated-interval file).  Default value: null. 
+
+--arguments_file <File>       read one or more arguments files and add them to the command line  This argument may be
+                              specified 0 or more times. Default value: null. 
+
+--caller-external-admixing-rate <Double>
+                              Admixing ratio of new and old called posteriors (between 0 and 1; larger values implies
+                              using more of the new posterior and less of the old posterior) after convergence.  Default
+                              value: 1.0. 
+
+--caller-internal-admixing-rate <Double>
+                              Admixing ratio of new and old called posteriors (between 0 and 1; larger values implies
+                              using more of the new posterior and less of the old posterior) for internal convergence
+                              loops.  Default value: 0.75. 
+
+--caller-update-convergence-threshold <Double>
+                              Maximum tolerated calling update size for convergence.  Default value: 0.001. 
+
+--class-coherence-length <Double>
+                              Coherence length of CNV-active and CNV-silent domains (in the units of bp).  Default
+                              value: 10000.0. 
+
+--cnv-coherence-length <Double>
+                              Coherence length of CNV events (in the units of bp).  Default value: 10000.0. 
+
+--convergence-snr-averaging-window <Integer>
+                              Averaging window for calculating training signal-to-noise ratio (SNR) for convergence
+                              checking.  Default value: 500. 
+
+--convergence-snr-countdown-window <Integer>
+                              The number of ADVI iterations during which the SNR is required to stay below the set
+                              threshold for convergence.  Default value: 10. 
+
+--convergence-snr-trigger-threshold <Double>
+                              The SNR threshold to be reached before triggering the convergence countdown.  Default
+                              value: 0.1. 
+
+--copy-number-posterior-expectation-mode <CopyNumberPosteriorExpectationMode>
+                              The strategy for calculating copy number posterior expectations in the coverage denoising
+                              model.  Default value: HYBRID. Possible values: {MAP, EXACT, HYBRID} 
+
+--depth-correction-tau <Double>
+                              Precision of read depth pinning to its global value.  Default value: 10000.0. 
+
+--disable-annealing <Boolean> (advanced) Disable annealing.  Default value: false. Possible values: {true, false} 
+
+--disable-caller <Boolean>    (advanced) Disable caller.  Default value: false. Possible values: {true, false} 
+
+--disable-sampler <Boolean>   (advanced) Disable sampler.  Default value: false. Possible values: {true, false} 
+
+--enable-bias-factors <Boolean>
+                              Enable discovery of bias factors.  Default value: true. Possible values: {true, false} 
+
+--exclude-intervals,-XL <String>
+                              One or more genomic intervals to exclude from processing  This argument may be specified 0
+                              or more times. Default value: null. 
+
+--gatk-config-file <String>   A configuration file to use with the GATK.  Default value: null. 
+
+--gc-curve-standard-deviation <Double>
+                              Prior standard deviation of the GC curve from flat.  Default value: 1.0. 
+
+--gcs-max-retries,-gcs-retries <Integer>
+                              If the GCS bucket channel errors out, how many times it will attempt to re-initiate the
+                              connection  Default value: 20. 
+
+--gcs-project-for-requester-pays <String>
+                              Project to bill when accessing "requester pays" buckets. If unset, these buckets cannot be
+                              accessed.  User must have storage.buckets.get permission on the bucket being accessed. 
+                              Default value: . 
+
+--help,-h <Boolean>           display the help message  Default value: false. Possible values: {true, false} 
+
+--init-ard-rel-unexplained-variance <Double>
+                              Initial value of ARD prior precisions relative to the scale of interval-specific
+                              unexplained variance.  Default value: 0.1. 
+
+--initial-temperature <Double>Initial temperature (for DA-ADVI).  Default value: 1.5. 
+
+--interval-exclusion-padding,-ixp <Integer>
+                              Amount of padding (in bp) to add to each interval you are excluding.  Default value: 0. 
+
+--interval-merging-rule,-imr <IntervalMergingRule>
+                              Interval merging rule for abutting intervals  Default value: ALL. Possible values: {ALL,
+                              OVERLAPPING_ONLY} 
+
+--interval-padding,-ip <Integer>
+                              Amount of padding (in bp) to add to each interval you are including.  Default value: 0. 
+
+--interval-psi-scale <Double> Typical scale of interval-specific unexplained variance.  Default value: 0.01. 
+
+--interval-set-rule,-isr <IntervalSetRule>
+                              Set merging approach to use for combining interval inputs  Default value: UNION. Possible
+                              values: {UNION, INTERSECTION} 
+
+--intervals,-L <String>       One or more genomic intervals over which to operate  This argument may be specified 0 or
+                              more times. Default value: null. 
+
+--learning-rate <Double>      Adamax optimizer learning rate.  Default value: 0.01. 
+
+--log-emission-samples-per-round <Integer>
+                              Log emission samples drawn per round of sampling.  Default value: 50. 
+
+--log-emission-sampling-median-rel-error <Double>
+                              Maximum tolerated median relative error in log emission sampling.  Default value: 0.005. 
+
+--log-emission-sampling-rounds <Integer>
+                              Log emission maximum sampling rounds.  Default value: 10. 
+
+--log-mean-bias-standard-deviation <Double>
+                              Standard deviation of log mean bias.  Default value: 0.1. 
+
+--mapping-error-rate <Double> Typical mapping error rate.  Default value: 0.01. 
+
+--max-advi-iter-first-epoch <Integer>
+                              Maximum ADVI iterations in the first epoch.  Default value: 5000. 
+
+--max-advi-iter-subsequent-epochs <Integer>
+                              Maximum ADVI iterations in subsequent epochs.  Default value: 200. 
+
+--max-bias-factors <Integer>  Maximum number of bias factors.  Default value: 6. 
+
+--max-calling-iters <Integer> Maximum number of internal self-consistency iterations within each calling step.  Default
+                              value: 10. 
+
+--max-copy-number <Integer>   Highest allowed copy-number state.  Default value: 5. 
+
+--max-training-epochs <Integer>
+                              Maximum number of training epochs.  Default value: 50. 
+
+--min-training-epochs <Integer>
+                              Minimum number of training epochs.  Default value: 10. 
+
+--model <File>                Input denoising-model directory. In COHORT mode, this argument is optional; if provided,a
+                              new model will be built using this input model to initialize. In CASE mode, this argument
+                              is required and the denoising model parameters are set to this input model.  Default
+                              value: null. 
+
+--num-gc-bins <Integer>       Number of bins used to represent the GC-bias curves.  Default value: 20. 
+
+--num-samples-copy-ratio-approx <Integer>
+                              Number of samples to draw from the final model approximation to estimate denoised copy
+                              number ratios. Note that this argument will not affect inference of the model.  Default
+                              value: 200. 
+
+--num-thermal-advi-iters <Integer>
+                              Number of thermal ADVI iterations (for DA-ADVI).  Default value: 2500. 
+
+--p-active <Double>           Prior probability of treating an interval as CNV-active (in a CNV-active domains, all
+                              copy-number states are equally likely to be called).  Default value: 0.1. 
+
+--p-alt <Double>              Total prior probability of alternative copy-number states (the reference copy-number is
+                              set to the contig integer ploidy)  Default value: 5.0E-4. 
+
+--QUIET <Boolean>             Whether to suppress job-summary info on System.err.  Default value: false. Possible
+                              values: {true, false} 
+
+--sample-psi-scale <Double>   Typical scale of sample-specific correction to the unexplained variance.  Default value:
+                              0.01. 
+
+--tmp-dir <GATKPath>          Temp directory to use.  Default value: null. 
+
+--use-jdk-deflater,-jdk-deflater <Boolean>
+                              Whether to use the JdkDeflater (as opposed to IntelDeflater)  Default value: false.
+                              Possible values: {true, false} 
+
+--use-jdk-inflater,-jdk-inflater <Boolean>
+                              Whether to use the JdkInflater (as opposed to IntelInflater)  Default value: false.
+                              Possible values: {true, false} 
+
+--verbosity <LogLevel>        Control verbosity of logging.  Default value: INFO. Possible values: {ERROR, WARNING,
+                              INFO, DEBUG} 
+
+--version <Boolean>           display the version number for this tool  Default value: false. Possible values: {true,
+                              false} 
+
+
+Advanced Arguments:
+
+--showHidden <Boolean>        display hidden arguments  Default value: false. Possible values: {true, false} 
+

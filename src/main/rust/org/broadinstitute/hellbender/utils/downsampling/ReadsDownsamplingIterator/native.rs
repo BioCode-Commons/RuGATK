@@ -43,3 +43,32 @@ impl<'a> Iterator for ReadsDownsamplingIterator<'a> {
         }
     }
 }
+
+pub mod shared {
+    //! Pull adapter for the assembly walker's positional read sampler.
+    #![allow(non_snake_case)]
+    use crate::{
+        failure::HtsResult, positional_downsampler_native::shared::PositionalDownsampler,
+        push_pull_transformer_native::PushPullTransformer,
+        push_to_pull_iterator_native::PushToPullIterator,
+    };
+    use ruhtsjdk::htsjdk::samtools::SAMRecord;
+    use rupicard_jdk::java::util::random::Random;
+    use std::borrow::Borrow;
+    impl<R: Borrow<SAMRecord> + Clone> PushPullTransformer<R> for PositionalDownsampler<'_, R> {
+        fn submit(&mut self, item: R, random: &mut Random) -> HtsResult<()> {
+            self.submit(item, random).map(|_| ())
+        }
+        fn hasFinalizedItems(&self) -> bool {
+            self.hasFinalizedItems()
+        }
+        fn signalEndOfInput(&mut self) -> HtsResult<()> {
+            self.signalEndOfInput()
+        }
+        fn consumeFinalizedItems(&mut self) -> Vec<R> {
+            self.consumeFinalizedItems()
+        }
+    }
+    pub type ReadsDownsamplingIterator<'h, R, I> =
+        PushToPullIterator<R, I, PositionalDownsampler<'h, R>>;
+}

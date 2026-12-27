@@ -284,3 +284,53 @@ pub mod trim {
         }
     }
 }
+
+/// Region spans use one-based closed coordinates. Keep the caller's
+/// padded span separate from the additional FASTA window for assembly.
+pub(crate) fn referenceWindow(
+    referenceReader: &crate::reference_context_native::ReferenceContext,
+    padding: i32,
+    genomeLoc: &SimpleInterval,
+) -> HtsResult<SimpleInterval> {
+    let contig = genomeLoc.getContig();
+    let dictionary = referenceReader.getSequenceDictionary()?;
+    let sequence = dictionary.getSequence(contig).ok_or_else(|| {
+        let names = dictionary
+            .getSequences()
+            .iter()
+            .map(|s| s.getSequenceName().unwrap_or_default())
+            .collect::<Vec<_>>();
+        Failure(2, format!(
+            "Contig: {contig} not found in reference dictionary.\nPlease check that you are using a compatible reference for your data.\nReference Contigs: [{}]",
+            names.join(", ")
+        ))
+    })?;
+    let left = genomeLoc.getStart().wrapping_sub(padding).max(1);
+    let right = genomeLoc.getEnd().wrapping_add(padding).min(sequence.getSequenceLength());
+    SimpleInterval::new(Some(contig), left, right).map_err(|e| Failure(3, e.to_string()))
+}
+
+pub fn getReference<'r>(
+    referenceReader: &'r mut crate::reference_context_native::ReferenceContext,
+    padding: i32,
+    genomeLoc: &SimpleInterval,
+) -> HtsResult<std::borrow::Cow<'r, [u8]>> {
+    if padding < 0 {
+        return Err(crate::queryname_sam::exception(
+            "java.lang.IllegalArgumentException",
+            format!("padding must be a positive integer but got {padding}"),
+        ));
+    }
+    let window = referenceWindow(referenceReader, padding, genomeLoc)?;
+    referenceReader.getWindowBases(window.getContig(), window.getStart(), window.getEnd())
+}
+
+impl<A, R> AssemblyRegion<A, R> {
+    pub fn getAssemblyRegionReference<'r>(
+        &self,
+        referenceReader: &'r mut crate::reference_context_native::ReferenceContext,
+        padding: i32,
+    ) -> HtsResult<std::borrow::Cow<'r, [u8]>> {
+        getReference(referenceReader, padding, self.getPaddedSpan())
+    }
+}

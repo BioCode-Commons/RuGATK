@@ -20,6 +20,10 @@ pub struct AbstractSampleRecordCollection<T> {
 }
 
 impl<T> AbstractSampleRecordCollection<T> {
+    pub(crate) fn intoRecords(self) -> Vec<T> {
+        self.records
+    }
+
     pub fn new(metadata: SimpleSampleMetadata, records: Vec<T>) -> Self {
         Self { metadata, records }
     }

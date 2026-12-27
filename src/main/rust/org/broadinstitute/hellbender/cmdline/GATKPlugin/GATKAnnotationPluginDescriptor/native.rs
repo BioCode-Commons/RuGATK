@@ -6,7 +6,92 @@ use crate::{
     failure::{Failure, HtsResult},
     gatk_annotation_registry::ANNOTATIONS,
 };
+use rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments;
 use rupicard_jdk::java::util::hash_set::HashSet;
+
+/// As in isDependentArgumentAllowed, evaluate explicit names, requested
+/// groups and the tool's StandardAnnotation group before applying exclusions.
+/// A disabled owner is diagnosed separately by validateAndResolvePlugins.
+fn isDependentArgumentAllowed(args: &ParsedArguments<'_>, name: &str) -> bool {
+    args.values("annotation").iter().any(|n| n == name)
+        || ANNOTATIONS.iter().any(|(known, groups)| {
+            *known == name && (groups.contains(&"StandardAnnotation")
+                || args.values("annotation-group").iter().any(|g| groups.contains(&g.as_str())))
+        })
+}
+
+const MODE: &str = "assembly-complexity-reference-mode";
+const PRIOR: &str = "dirichlet-prior-pseudo-count";
+const KEEP: &str = "dirichlet-keep-prior-in-count";
+const DECAY: &str = "pseudo-count-weight-decay-rate";
+const PARENT_GQ: &str = "denovo-parent-gq-threshold";
+const DEPTH: &str = "denovo-depth-threshold";
+
+/// The two joint callers have no haplotype or read likelihoods. Their
+/// dependent options still participate in argument validation and the
+/// command line recorded by the writer, in Barclay declaration order.
+pub(crate) fn jointArgumentDefaults(
+    args: &ParsedArguments<'_>,
+) -> [(&'static str, Option<&'static str>); 7] {
+    let assembly = isDependentArgumentAllowed(args, "AssemblyComplexity");
+    let pseudo = isDependentArgumentAllowed(args, "AllelePseudoDepth");
+    let deNovo = isDependentArgumentAllowed(args, "PossibleDeNovo");
+    [
+        (MODE, assembly.then_some("false")),
+        ("allow-old-rms-mapping-quality-annotation-data", Some("false")),
+        (PRIOR, pseudo.then_some("1.0")),
+        (KEEP, pseudo.then_some("false")),
+        (DECAY, pseudo.then_some("1.0")),
+        (PARENT_GQ, deNovo.then_some("20")),
+        (DEPTH, deNovo.then_some("0")),
+    ]
+}
+
+pub(crate) fn validateJointArguments(args: &ParsedArguments<'_>) -> HtsResult<()> {
+    use rupicard_jdk::java::lang::{double, j_str::JStr};
+    // Barclay constructs and range-checks values before checking owners.
+    for key in [PRIOR, DECAY] {
+        let Some(raw) = args.get(key) else { continue };
+        if raw == "null" {
+            return Err(Failure(1, format!(
+                "Illegal argument value: Argument '{key}' is not a nullable argument type."
+            )));
+        }
+        let value = double::parseDouble(&JStr::from(raw)).map_err(|_| Failure(1, format!(
+            "Argument {key} has a bad value: {raw}. Failure constructing 'Double' from the string '{raw}'."
+        )))?;
+        if key == DECAY && value < 0.0 {
+            return Err(Failure(1, format!(
+                "Argument {key} has a bad value: {}. minimum allowed value 0.0",
+                double::toString(value)
+            )));
+        }
+    }
+    for key in [PARENT_GQ, DEPTH] {
+        let Some(raw) = args.get(key) else { continue };
+        if raw == "null" {
+            return Err(Failure(1, format!(
+                "Illegal argument value: Argument '{key}' is not a nullable argument type."
+            )));
+        }
+        rupicard_jdk::java::lang::integer::parseInt(&JStr::from(raw)).map_err(|_| Failure(1, format!(
+            "Argument {key} has a bad value: {raw}. Failure constructing 'Integer' from the string '{raw}'."
+        )))?;
+    }
+    for key in [MODE, PRIOR, KEEP, DECAY, PARENT_GQ, DEPTH] {
+        let owner = match key {
+            MODE => "AssemblyComplexity",
+            PARENT_GQ | DEPTH => "PossibleDeNovo",
+            _ => "AllelePseudoDepth",
+        };
+        if args.has(key) && !isDependentArgumentAllowed(args, owner) {
+            return Err(Failure(1, format!(
+                "Argument \"/{key}\" is only valid when the argument \"{owner}\" is specified"
+            )));
+        }
+    }
+    Ok(())
+}
 
 fn hashOrder(names: Vec<String>) -> HtsResult<String> {
     let unsupported = || Failure(69, "Unsupported Java hash set tree for annotation names".into());
@@ -54,11 +139,17 @@ pub(crate) fn validateAndResolvePlugins(
                 return Err(Failure(1, format!("Illegal argument value: Disabled annotation ({name}) does not exist")));
             }
         }
-        // Barclay asks about argument owners even when the option uses its
-        // default. RMSMappingQuality owns --allow-old-rms-mapping-quality-
-        // annotation-data and belongs to the tool's StandardAnnotation group.
+        // isDependentArgumentAllowed records argument owners even for
+        // options supplied by default. The joint callers declare the
+        // StandardAnnotation group, not individual default annotations.
+        // As in the descriptor, exclusions are checked in command-line order.
         for name in disabled {
-            if name == "RMSMappingQuality" {
+            let owner = matches!(name.as_str(), "RMSMappingQuality" | "AllelePseudoDepth"
+                | "AssemblyComplexity" | "PossibleDeNovo");
+            if owner && ANNOTATIONS.iter().any(|(known, interfaces)| {
+                *known == name && (interfaces.contains(&"StandardAnnotation")
+                    || groups.iter().any(|group| interfaces.contains(&group.as_str())))
+            }) {
                 return Err(Failure(
                     1,
                     format!("Values were supplied for ({name}) that is also disabled"),

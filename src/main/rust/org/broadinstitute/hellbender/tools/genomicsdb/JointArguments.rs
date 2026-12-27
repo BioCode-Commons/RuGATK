@@ -455,6 +455,8 @@ const IMPORT_OPTIONS: &[&str] = &[
     "verbosity",
 ];
 const GENOTYPE_OPTIONS: &[&str] = &[
+    #[cfg(feature = "gkl-bgzf")]
+    "max-variants-per-shard",
     #[cfg(feature = "jvm-free")]
     "read-index",
     #[cfg(feature = "jvm-free")]
@@ -471,6 +473,25 @@ const GENOTYPE_OPTIONS: &[&str] = &[
     "lenient",
     "sites-only-vcf-output",
     "annotate-with-num-discovered-alleles",
+    // GenotypeGVCFsEngine creates a fresh minimal configuration set to
+    // PREFER_PLS for both normal and force-output calls. The original
+    // validated choice is still used in the displayed command line.
+    #[cfg(all(feature = "native-genotypes", feature = "jvm-free", not(feature = "htsjdk-jni")))]
+    "genotype-assignment-method",
+    // GenotypeGVCFs.getGenomicsDBOptions forces called GTs independently
+    // of the user's setting, which remains visible in the source header.
+    #[cfg(all(feature = "native-genotypes", feature = "jvm-free", not(feature = "htsjdk-jni")))]
+    "call-genotypes",
+    // No external population panel or DRAGstr model is bound in this
+    // path. GATK 4.7 always uses the new AF calculator.
+    #[cfg(all(feature = "native-genotypes", feature = "jvm-free", not(feature = "htsjdk-jni")))]
+    "num-reference-samples-if-no-call",
+    #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+    "population-callset",
+    #[cfg(all(feature = "native-genotypes", feature = "jvm-free", not(feature = "htsjdk-jni")))]
+    "dont-use-dragstr-priors",
+    #[cfg(all(feature = "native-genotypes", feature = "jvm-free", not(feature = "htsjdk-jni")))]
+    "use-new-qual-calculator",
     "use-posteriors-to-calculate-qual",
     "allow-old-rms-mapping-quality-annotation-data",
     "heterozygosity",
@@ -495,9 +516,35 @@ const GENOTYPE_OPTIONS: &[&str] = &[
     "keep-specific-combined-raw-annotation",
     #[cfg(feature = "jvm-free")]
     "annotations-to-exclude",
+    #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+    "flow-order-for-annotations",
+    #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+    "assembly-complexity-reference-mode",
+    #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+    "dirichlet-prior-pseudo-count",
+    #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+    "dirichlet-keep-prior-in-count",
+    #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+    "pseudo-count-weight-decay-rate",
+    #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+    "enable-all-annotations",
+    #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+    "founder-id",
+    #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+    "denovo-parent-gq-threshold",
+    #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+    "denovo-depth-threshold",
     #[cfg(feature = "jvm-free")]
     "disable-tool-default-annotations",
     "include-non-variant-sites",
+    #[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+    "input-is-somatic",
+    #[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+    "tumor-lod-to-emit",
+    #[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+    "somatic-quality-threshold",
+    #[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+    "allele-fraction-error",
     "keep-combined-raw-annotations",
     "max-alternate-alleles",
     "max-genotype-count",
@@ -700,6 +747,21 @@ fn parse_import(p: &ParsedArguments<'_>) -> Result<ImportOptions, ArgumentError>
 }
 
 fn parse_genotype(p: &ParsedArguments<'_>) -> Result<GenotypeOptions, ArgumentError> {
+    #[cfg(all(feature = "native-genotypes", feature = "jvm-free", not(feature = "htsjdk-jni")))]
+    {
+        use crate::genotype_assignment_method::GenotypeAssignmentMethod;
+        integer(p, "num-reference-samples-if-no-call", 0)?;
+        let name = "genotype-assignment-method";
+        if let Some(raw) = p.get(name).filter(|s| *s != "null") {
+            if GenotypeAssignmentMethod::valueOf(raw).is_none() {
+                let values = GenotypeAssignmentMethod::VALUES.map(|(_, value)| value);
+                return Err(ArgumentError::bad(name, raw, format!(
+                    "'{raw}' is not a valid value for GenotypeAssignmentMethod. Allowed values are Possible values: {{{}}} ",
+                    values.join(", "),
+                )));
+            }
+        }
+    }
     if let Some(raw) = p.get("read-validation-stringency") {
         if !matches!(raw, "STRICT" | "LENIENT" | "SILENT" | "null") {
             return Err(ArgumentError::bad(

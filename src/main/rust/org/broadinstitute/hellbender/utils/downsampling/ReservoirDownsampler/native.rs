@@ -11,21 +11,49 @@ pub(crate) struct ReservoirDownsampler<R> {
 
 impl<R> ReservoirDownsampler<R> {
     pub(crate) fn new(targetSampleSize: i32) -> Self {
-        Self { targetSampleSize, totalReadsSeen: 0, items: Vec::new() }
+        Self {
+            targetSampleSize,
+            totalReadsSeen: 0,
+            items: Vec::new(),
+        }
     }
 
     pub(crate) fn submit(&mut self, read: R, random: &mut Random) -> HtsResult<()> {
+        self.submitWithReplacement(read, |_, bound| {
+            random
+                .nextIntBounded(bound)
+                .map_err(|e| Failure(3, e.to_string()))
+        })
+        .map(|_| ())
+    }
+
+    /// Selection is deliberately lazy: draws (and name hashing in the
+    /// deterministic mode) occur only after the reservoir has filled.
+    pub(crate) fn submitWithReplacement(
+        &mut self,
+        read: R,
+        pick: impl FnOnce(&R, i32) -> HtsResult<i32>,
+    ) -> HtsResult<Option<(i32, i32)>> {
         self.totalReadsSeen = self.totalReadsSeen.wrapping_add(1);
         if self.totalReadsSeen <= self.targetSampleSize {
             self.items.push(read);
-        } else {
-            let slot = random.nextIntBounded(self.totalReadsSeen)
-                .map_err(|e| Failure(3, e.to_string()))?;
-            if slot < self.targetSampleSize {
-                self.items[slot as usize] = read;
-            }
+            return Ok(None);
         }
-        Ok(())
+        let slot = pick(&read, self.totalReadsSeen)?;
+        if slot < self.targetSampleSize {
+            // abs(Integer.MIN_VALUE) remains negative in Java.
+            if slot < 0 {
+                return Err(Failure(3,format!("java.lang.IndexOutOfBoundsException: Index {slot} out of bounds for length {}",self.items.len())));
+            }
+            self.items[slot as usize] = read;
+        }
+        Ok(Some((self.totalReadsSeen, slot)))
+    }
+    pub(crate) fn peekPending(&self) -> Option<&R> {
+        self.items.first()
+    }
+    pub(crate) fn size(&self) -> usize {
+        self.items.len()
     }
 
     pub(crate) fn consumeFinalizedItems(&mut self) -> std::vec::Drain<'_, R> {

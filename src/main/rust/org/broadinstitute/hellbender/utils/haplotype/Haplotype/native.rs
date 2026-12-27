@@ -32,6 +32,23 @@ pub struct Haplotype {
     kmerSize: i32,
 }
 
+impl Haplotype {
+    pub fn getConsolidatedPaddedCigar(&self, padSize: i32) -> HtsResult<Vec<CigarElement>> {
+        if padSize < 0 {
+            return Err(invalid(format!("padSize must be >= 0 but got {padSize}")));
+        }
+        let mut builder = CigarBuilder::default();
+        for &element in self
+            .getCigar()
+            .ok_or_else(|| Failure(3, "java.lang.NullPointerException".into()))?
+        {
+            builder.add(element)?;
+        }
+        builder.add(crate::cigar_utils::operation(b'M', padSize))?;
+        builder.make()
+    }
+}
+
 impl PartialEq for Haplotype {
     fn eq(&self, other: &Self) -> bool {
         self.asLikelihoodHaplotype() == other.asLikelihoodHaplotype()
@@ -58,6 +75,12 @@ impl Haplotype {
             isCollapsed: false,
             uniquenessValue: 0,
             kmerSize: 0,
+        })
+    }
+    /// java.util.Arrays.hashCode(byte[]). Uniqueness affects equality, not the hash.
+    pub fn hashCode(&self) -> i32 {
+        self.getBases().iter().fold(1i32, |h, &b| {
+            h.wrapping_mul(31).wrapping_add(i32::from(b as i8))
         })
     }
     pub fn getBases(&self) -> &[u8] {

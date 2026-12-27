@@ -1,5 +1,5 @@
-//! Merge reference-ordered sources by contig/start, preserving input order
-//! within each source and retaining just one position plus one lookahead.
+//! Merge reference-ordered sources by contig/start. Most callers group
+//! identical starts. CombineGVCFs also exposes the maximum gap and span.
 #![allow(non_snake_case)]
 use crate::{failure::HtsResult, simple_interval::SimpleInterval, variant_walker::native::user};
 use ruhtsjdk::htsjdk::{
@@ -9,6 +9,39 @@ use ruhtsjdk::htsjdk::{
         vcf::{VCFFileReader, VCFReader},
     },
 };
+
+#[derive(Clone, Copy)]
+pub(crate) struct Grouping {
+    distanceToCombineVariants: i32,
+    maxCombinedDistance: i32,
+    pub referenceWindowPadding: i32,
+}
+
+impl Grouping {
+    pub(crate) fn new(
+        args: &rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments<'_>,
+    ) -> HtsResult<Self> {
+        let integer = |key, default| args.get(key).map_or(Ok(default), |raw| {
+            crate::apply_bqsr_unique_arguments::integer(key, raw)
+        });
+        Ok(Self {
+            distanceToCombineVariants: integer("combine-variants-distance", 0)?,
+            maxCombinedDistance: integer("max-distance", i32::MAX)?,
+            referenceWindowPadding: integer("ref-padding", 1)?,
+        })
+    }
+
+    // Keep the signed subtraction order of MultiVariantWalkerGroupedOnStart.apply.
+    pub(crate) fn startsNewGroup(&self, first: i32, last: i32, current: i32) -> bool {
+        last < current.wrapping_sub(self.distanceToCombineVariants)
+            || first < current.wrapping_sub(self.maxCombinedDistance)
+    }
+
+    pub(crate) fn spansMultipleStarts(&self) -> bool {
+        self.distanceToCombineVariants > 0 && self.maxCombinedDistance > 0
+    }
+}
+
 pub(crate) fn traverse(
     readers: &mut [VCFFileReader],
     dictionary: &SAMSequenceDictionary,

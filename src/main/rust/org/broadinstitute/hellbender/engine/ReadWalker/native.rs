@@ -435,6 +435,9 @@ fn open_source(
         return Err(unsupported("inputs other than BAM, SAM and CRAM"));
     }
     let mut factory = SamReaderFactory::makeDefault();
+    if let Some(config) = crate::config_factory_native::getGATKConfig() {
+        factory.setUseAsyncIo(config.get("samjdk.use_async_io_read_samtools") == "true");
+    }
     if let Some(reference) = reference {
         factory.referenceSequence(reference).map_err(input_error)?;
     }

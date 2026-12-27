@@ -1,9 +1,8 @@
-//! Translation between one-based inclusive and half-open SV intervals.
+//! Structural variant interval, record and hash utilities.
 #![allow(non_snake_case)]
-use crate::{
-    failure::HtsResult, simple_interval::SimpleInterval, sv_call_record_utils::argument,
-    sv_interval::SVInterval,
-};
+use crate::failure::HtsResult;
+#[cfg(feature = "gkl-bgzf")]
+use crate::{simple_interval::SimpleInterval, sv_call_record_utils::argument, sv_interval::SVInterval};
 use ruhtsjdk::htsjdk::samtools::SAMSequenceDictionary;
 
 /// Preserve dictionary encounter order and the exact, untrimmed exclusion
@@ -125,6 +124,7 @@ pub(crate) fn getSampleId(
     )))
 }
 
+#[cfg(feature = "gkl-bgzf")]
 pub(crate) fn getContigIDFromName(
     name: &str,
     dictionary: &SAMSequenceDictionary,
@@ -137,6 +137,7 @@ pub(crate) fn getContigIDFromName(
     }
     Ok(id)
 }
+#[cfg(feature = "gkl-bgzf")]
 pub(crate) fn locatableToSVInterval(
     interval: &SimpleInterval,
     dictionary: &SAMSequenceDictionary,
@@ -146,4 +147,14 @@ pub(crate) fn locatableToSVInterval(
         interval.getStart(),
         interval.getEnd().wrapping_add(1),
     )
+}
+
+pub(crate) const FNV64_DEFAULT_SEED: i64 = 14_695_981_039_346_656_037_u64 as i64;
+
+/// SVUtils.fnvLong64 visits the most significant byte first.
+#[inline]
+pub(crate) fn fnvLong64(start: i64, toHash: i64) -> i64 {
+    toHash.to_be_bytes().into_iter().fold(start, |hash, byte| {
+        (hash ^ i64::from(byte)).wrapping_mul(1_099_511_628_211)
+    })
 }

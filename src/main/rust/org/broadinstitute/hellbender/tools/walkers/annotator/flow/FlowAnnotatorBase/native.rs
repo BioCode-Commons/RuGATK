@@ -5,13 +5,17 @@ use ruhtsjdk::htsjdk::variant::variantcontext::{Allele, VariantAttribute as Valu
 
 const GC_CONTENT_SIZE: i32 = 10;
 
+#[cfg(not(feature = "htsjdk-jni"))]
+#[path = "Window.rs"]
+pub(crate) mod window;
+
 fn isSpecial(allele: &Allele) -> bool {
     allele == &Allele::SPAN_DEL || allele == &Allele::NON_REF_ALLELE
 }
 
 // LocalContext.asAttributes retains only the requested output. Each
 // invocation visits the VCF alternates in order, including symbolic ones.
-pub(super) fn indelClassify(vc: &VC, length: bool) -> Value {
+pub(crate) fn indelClassify(vc: &VC, length: bool) -> Value {
     let reference = vc.getReference().length();
     let values = vc.getAlternateAlleles().iter().map(|allele| {
         let n = allele.length();
@@ -38,6 +42,10 @@ pub(super) fn gcContent(vc: &VC, reference: Option<&mut ReferenceContext>) -> Ht
     let end = start.saturating_add(GC_CONTENT_SIZE - 1);
     let seq = context.getBases(vc.getContig(), start, end)?;
     if seq.len() != GC_CONTENT_SIZE as usize { return Ok(None); }
+    Ok(Some(gcContentOf(&seq)))
+}
+
+fn gcContentOf(seq: &[u8]) -> Value {
     let gcCount = seq.iter().filter(|&&b| b == b'G' || b == b'C').count();
-    Ok(Some(Value::Float(gcCount as f32 / seq.len() as f32)))
+    Value::Float(gcCount as f32 / seq.len() as f32)
 }

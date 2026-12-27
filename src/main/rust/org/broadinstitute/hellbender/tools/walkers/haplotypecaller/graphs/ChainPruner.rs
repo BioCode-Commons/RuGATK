@@ -1,17 +1,17 @@
 //! Maximal linear chains in GATK source and outgoing-edge order.
 #![allow(non_snake_case)]
-use crate::{path::Path, read_threading_graph::ReadThreadingGraph, reference_types::HtsResult};
-use jni::JNIEnv;
+use crate::{path::Path, read_threading_graph::ReadThreadingGraph, failure::HtsResult};
+use crate::base_vertex::GraphContext;
 use std::collections::VecDeque;
 pub trait ChainPruner {
     fn chainsToRemove<'a, 'g>(
         &self,
-        env: &mut JNIEnv,
+        env: &mut GraphContext,
         chains: &'a [Path<'g>],
     ) -> HtsResult<Vec<&'a Path<'g>>>;
     fn pruneLowWeightChains(
         &self,
-        env: &mut JNIEnv,
+        env: &mut GraphContext,
         graph: &mut ReadThreadingGraph,
     ) -> HtsResult<()> {
         let mut remove = vec![false; graph.edgeSet().len()];

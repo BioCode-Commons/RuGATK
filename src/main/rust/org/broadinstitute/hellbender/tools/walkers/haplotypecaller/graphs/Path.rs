@@ -2,7 +2,7 @@
 #![allow(non_snake_case)]
 use crate::{
     read_threading_graph::ReadThreadingGraph,
-    reference_types::{Failure, HtsResult},
+    failure::{Failure, HtsResult},
 };
 pub trait PathGraph {
     type Vertex: crate::base_graph::VertexKey
@@ -19,7 +19,7 @@ impl PathGraph for ReadThreadingGraph {
         self.vertexSet()[v].getAdditionalSequence(source)
     }
 }
-impl PathGraph for crate::seq_graph::SeqGraph {
+impl PathGraph for crate::base_graph::BaseGraph<crate::seq_vertex::SeqVertex> {
     type Vertex = crate::seq_vertex::SeqVertex;
     fn baseGraph(&self) -> &Self {
         self

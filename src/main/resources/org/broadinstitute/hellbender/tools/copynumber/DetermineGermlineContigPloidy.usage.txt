@@ -1,0 +1,171 @@
+USAGE: DetermineGermlineContigPloidy [arguments]
+
+Determines the baseline contig ploidy for germline samples given counts data
+Version:4.7.0.0
+
+
+Required Arguments:
+
+--input,-I <String>           Input paths for read-count files containing integer read counts in genomic intervals for
+                              all samples.  All intervals specified via -L/-XL must be contained; if none are specified,
+                              then intervals must be identical and in the same order for all samples.  If read-count
+                              files are given by Google Cloud Storage paths, have the extension .counts.tsv or
+                              .counts.tsv.gz, and have been indexed by IndexFeatureFile, only the specified intervals
+                              will be queried and streamed; this can reduce disk usage by avoiding the complete
+                              localization of all read-count files.  This argument must be specified at least once.
+                              Required. 
+
+--output,-O <File>            Output directory.  This will be created if it does not exist.  Required. 
+
+--output-prefix <String>      Prefix for output filenames.  Required. 
+
+
+Optional Arguments:
+
+--adamax-beta-1 <Double>      Adamax optimizer first moment estimation forgetting factor.  Default value: 0.9. 
+
+--adamax-beta-2 <Double>      Adamax optimizer second moment estimation forgetting factor.  Default value: 0.999. 
+
+--arguments_file <File>       read one or more arguments files and add them to the command line  This argument may be
+                              specified 0 or more times. Default value: null. 
+
+--caller-external-admixing-rate <Double>
+                              Admixing ratio of new and old called posteriors (between 0 and 1; larger values implies
+                              using more of the new posterior and less of the old posterior) after convergence.  Default
+                              value: 0.75. 
+
+--caller-internal-admixing-rate <Double>
+                              Admixing ratio of new and old called posteriors (between 0 and 1; larger values implies
+                              using more of the new posterior and less of the old posterior) for internal convergence
+                              loops.  Default value: 0.75. 
+
+--caller-update-convergence-threshold <Double>
+                              Maximum tolerated calling update size for convergence.  Default value: 0.001. 
+
+--contig-ploidy-priors <File> Input file specifying contig-ploidy priors.  If only a single sample is specified, this
+                              input should not be provided.  If multiple samples are specified, this input is required. 
+                              Default value: null. 
+
+--convergence-snr-averaging-window <Integer>
+                              Averaging window for calculating training signal-to-noise ratio (SNR) for convergence
+                              checking.  Default value: 5000. 
+
+--convergence-snr-countdown-window <Integer>
+                              The number of ADVI iterations during which the SNR is required to stay below the set
+                              threshold for convergence.  Default value: 10. 
+
+--convergence-snr-trigger-threshold <Double>
+                              The SNR threshold to be reached before triggering the convergence countdown.  Default
+                              value: 0.1. 
+
+--disable-annealing <Boolean> (advanced) Disable annealing.  Default value: false. Possible values: {true, false} 
+
+--disable-caller <Boolean>    (advanced) Disable caller.  Default value: false. Possible values: {true, false} 
+
+--disable-sampler <Boolean>   (advanced) Disable sampler.  Default value: false. Possible values: {true, false} 
+
+--exclude-intervals,-XL <String>
+                              One or more genomic intervals to exclude from processing  This argument may be specified 0
+                              or more times. Default value: null. 
+
+--gatk-config-file <String>   A configuration file to use with the GATK.  Default value: null. 
+
+--gcs-max-retries,-gcs-retries <Integer>
+                              If the GCS bucket channel errors out, how many times it will attempt to re-initiate the
+                              connection  Default value: 20. 
+
+--gcs-project-for-requester-pays <String>
+                              Project to bill when accessing "requester pays" buckets. If unset, these buckets cannot be
+                              accessed.  User must have storage.buckets.get permission on the bucket being accessed. 
+                              Default value: . 
+
+--global-psi-scale <Double>   Prior scale of contig coverage unexplained variance.  If a single sample is provided, this
+                              input will be ignored.  Default value: 0.001. 
+
+--help,-h <Boolean>           display the help message  Default value: false. Possible values: {true, false} 
+
+--initial-temperature <Double>Initial temperature (for DA-ADVI).  Default value: 2.0. 
+
+--interval-exclusion-padding,-ixp <Integer>
+                              Amount of padding (in bp) to add to each interval you are excluding.  Default value: 0. 
+
+--interval-merging-rule,-imr <IntervalMergingRule>
+                              Interval merging rule for abutting intervals  Default value: ALL. Possible values: {ALL,
+                              OVERLAPPING_ONLY} 
+
+--interval-padding,-ip <Integer>
+                              Amount of padding (in bp) to add to each interval you are including.  Default value: 0. 
+
+--interval-set-rule,-isr <IntervalSetRule>
+                              Set merging approach to use for combining interval inputs  Default value: UNION. Possible
+                              values: {UNION, INTERSECTION} 
+
+--intervals,-L <String>       One or more genomic intervals over which to operate  This argument may be specified 0 or
+                              more times. Default value: null. 
+
+--learning-rate <Double>      Adamax optimizer learning rate.  Default value: 0.05. 
+
+--log-emission-samples-per-round <Integer>
+                              Log emission samples drawn per round of sampling.  Default value: 2000. 
+
+--log-emission-sampling-median-rel-error <Double>
+                              Maximum tolerated median relative error in log emission sampling.  Default value: 5.0E-4. 
+
+--log-emission-sampling-rounds <Integer>
+                              Log emission maximum sampling rounds.  Default value: 100. 
+
+--mapping-error-rate <Double> Typical mapping error rate.  Default value: 0.3. 
+
+--max-advi-iter-first-epoch <Integer>
+                              Maximum ADVI iterations in the first epoch.  Default value: 1000. 
+
+--max-advi-iter-subsequent-epochs <Integer>
+                              Maximum ADVI iterations in subsequent epochs.  Default value: 1000. 
+
+--max-calling-iters <Integer> Maximum number of internal self-consistency iterations within each calling step.  Default
+                              value: 1. 
+
+--max-training-epochs <Integer>
+                              Maximum number of training epochs.  Default value: 100. 
+
+--mean-bias-standard-deviation <Double>
+                              Prior standard deviation of the contig-level mean coverage bias.  If a single sample is
+                              provided, this input will be ignored.  Default value: 1.0. 
+
+--min-training-epochs <Integer>
+                              Minimum number of training epochs.  Default value: 20. 
+
+--model <File>                Input ploidy-model directory.  If only a single sample is specified, this input is
+                              required.  If multiple samples are specified, this input should not be provided.  Default
+                              value: null. 
+
+--num-thermal-advi-iters <Integer>
+                              Number of thermal ADVI iterations (for DA-ADVI).  Default value: 5000. 
+
+--QUIET <Boolean>             Whether to suppress job-summary info on System.err.  Default value: false. Possible
+                              values: {true, false} 
+
+--sample-psi-scale <Double>   Prior scale of the sample-specific correction to the coverage unexplained variance. 
+                              Default value: 1.0E-4. 
+
+--tmp-dir <GATKPath>          Temp directory to use.  Default value: null. 
+
+--use-jdk-deflater,-jdk-deflater <Boolean>
+                              Whether to use the JdkDeflater (as opposed to IntelDeflater)  Default value: false.
+                              Possible values: {true, false} 
+
+--use-jdk-inflater,-jdk-inflater <Boolean>
+                              Whether to use the JdkInflater (as opposed to IntelInflater)  Default value: false.
+                              Possible values: {true, false} 
+
+--verbosity <LogLevel>        Control verbosity of logging.  Default value: INFO. Possible values: {ERROR, WARNING,
+                              INFO, DEBUG} 
+
+--version <Boolean>           display the version number for this tool  Default value: false. Possible values: {true,
+                              false} 
+
+
+Advanced Arguments:
+
+--showHidden <Boolean>        display hidden arguments  Default value: false. Possible values: {true, false} 
+

@@ -190,6 +190,7 @@ pub(crate) fn getCommandLineWithPlugins(
 ) -> String {
     let mut command = tool.to_owned();
     let mut defaults = String::new();
+    let config = crate::config_factory_native::getGATKConfig();
     let active = |name: &str| {
         (name == "MateDistantReadFilter" && tool == "PrintDistantMates")
             || args
@@ -217,6 +218,7 @@ pub(crate) fn getCommandLineWithPlugins(
         ("use-jdk-inflater", Some("false")),
         ("gcs-max-retries", Some("20")),
         ("gcs-project-for-requester-pays", Some("")),
+        (crate::config_factory_native::GATK_CONFIG_FILE_OPTION, None),
         ("read-filter", None),
         ("inverted-read-filter", None),
         ("disable-read-filter", None),
@@ -291,9 +293,14 @@ pub(crate) fn getCommandLineWithPlugins(
     ]).chain(plugins.iter().copied()) {
         let values = args.values(key);
         if values.is_empty() {
-            if let Some(value) = default {
+            let configured = config.as_ref().and_then(|cfg| crate::config_factory_native::argumentDefault(cfg, key));
+            if let Some(value) = configured.or(default) {
                 defaults.push_str(&format!(" --{key} {value}"));
             }
+        } else if key == crate::config_factory_native::GATK_CONFIG_FILE_OPTION && values == ["null"] {
+            // A cleared optional field renders as an empty argument string
+            // in Barclay. Its separating space remains in the joined CL.
+            command.push(' ');
         } else if key == "metric-accumulation-level" {
             for level in crate::metric_accumulation_level::MetricAccumulationLevel::VALUES {
                 let value = level.name();
@@ -343,9 +350,12 @@ pub(crate) fn getCommandLineWithPlugins(
                         | "max-clipped-bases"
                         | "min-fragment-length"
                         | "max-fragment-length"
+                        | "max-variants-per-shard"
                         | "max-read-length"
                         | "min-read-length"
                         | "read-filter-max-hmer"
+                        | "denovo-parent-gq-threshold"
+                        | "denovo-depth-threshold"
                 ) {
                     use rupicard_jdk::java::lang::{integer::parseInt, j_str::JStr};
                     if let Ok(number) = parseInt(&JStr::from(value.as_str())) {
@@ -356,6 +366,8 @@ pub(crate) fn getCommandLineWithPlugins(
                 if matches!(
                     key,
                     "histogram-plot-deviations-tolerance"
+                        | "dirichlet-prior-pseudo-count"
+                        | "pseudo-count-weight-decay-rate"
                         | "het-to-hom-ratio"
                         | "global-qscore-prior"
                         | "minimal-error-rate"
@@ -459,7 +471,10 @@ pub(crate) fn createSAMWriterAt(
     }
     let header = prepare_header()?;
     // GATKTool calls ReadUtils.getCRAMVersion even for SAM and BAM.
-    let version = args.get("output-cram-version").unwrap_or("3.1");
+    let config = crate::config_factory_native::getGATKConfig();
+    let version = args.get("output-cram-version")
+        .or_else(|| config.as_ref().map(|c| c.outputCramVersion()))
+        .unwrap_or("3.1");
     let version = match version.trim_matches(|c| c <= ' ') {
         "3.0" => CramVersions::CRAM_v3,
         "3.1" => CramVersions::CRAM_v3_1,
@@ -483,7 +498,9 @@ pub(crate) fn createSAMWriterAt(
     let mut factory = SAMFileWriterFactory::new();
     // GATKConfig.samjdk_compression_level() and the packaged launcher
     // choose 2 before HTSJDK initializes its static defaults.
-    factory.setCompressionLevel(crate::gkl_bgzf::SAMJDK_COMPRESSION_LEVEL);
+    let compression = config.as_ref().map_or(crate::gkl_bgzf::SAMJDK_COMPRESSION_LEVEL,
+        |c| c.integer("samjdk.compression_level"));
+    factory.setCompressionLevel(compression);
     // ReadUtils skips index creation for queryname-sorted outputs.
     let read_walker = matches!(
         tool,
@@ -528,7 +545,8 @@ pub(crate) fn createSAMWriterAt(
                 .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
         // ReadAnonymizer buffers records for sorting in its writer.
         // A second queue would transfer each record twice.
-        factory.setUseAsyncIo(!direct_bam && tool != "ReadAnonymizer" && tool != "SplitNCigarReads" && (tool != "ClipReads" || presorted));
+        let asynchronous = config.as_ref().is_none_or(|c| c.get("samjdk.use_async_io_write_samtools") == "true");
+        factory.setUseAsyncIo(asynchronous && !direct_bam && tool != "ReadAnonymizer" && tool != "SplitNCigarReads" && (tool != "ClipReads" || presorted));
         // The ordered writer commits compressed blocks and index offsets
         // together. Only use its direct path for a new coordinate BAM.
         let ordered_direct = direct_bam
@@ -544,7 +562,8 @@ pub(crate) fn createSAMWriterAt(
     }
     let index = read_walker
         && header.getSortOrder() == ruhtsjdk::htsjdk::samtools::SortOrder::coordinate
-        && args.get("create-output-bam-index") != Some("false");
+        && args.get("create-output-bam-index").map_or_else(
+            || config.as_ref().is_none_or(|c| c.createOutputBamIndex()), |v| v != "false");
     factory
         .setCreateIndex(index)
         .setCreateMd5File(args.get("create-output-bam-md5") == Some("true"));
@@ -559,11 +578,27 @@ pub(crate) fn createSAMWriterAt(
         // The launcher's default level applies to file headers independently
         // of the compression strategy chosen for data slices.
         return Block::with_file_header_compression_level(
-            crate::gkl_bgzf::SAMJDK_COMPRESSION_LEVEL,
+            compression,
             || factory.makeWriter(header, presorted, path, reference),
         )
         .map_err(|e| exception("htsjdk.samtools.util.RuntimeIOException", e))?
         .map_err(writer_error);
+    }
+    // HTSJDK's static default bypasses the setter's 0..=9 clamp. A BAM
+    // opens the output before the compressor rejects an invalid level.
+    if !(0..=9).contains(&compression)
+        && !ruhtsjdk::htsjdk::samtools::SamReaderType::SAM_TYPE
+            .hasValidFileExtension(path.file_name().and_then(|s| s.to_str()))
+    {
+        if compression == -1 && args.get("use-jdk-deflater") == Some("true") {
+            std::fs::File::create(path).map_err(|e| exception("htsjdk.samtools.util.RuntimeIOException", e))?;
+            return Err(exception("java.lang.IllegalArgumentException",
+                "Compression level must be between 0 and 12, got -1"));
+        }
+        return factory.makeBAMWriterWithCompressionLevel(header, presorted, path, compression)
+            .map_err(|e| if e.to_string().contains("invalid compression level") {
+                Failure(3, "java.lang.IllegalArgumentException".into())
+            } else { writer_error(e) });
     }
     factory
         .makeWriter(header, presorted, path, reference)
@@ -708,6 +743,17 @@ pub(crate) fn run_cli_with_setup<T>(
     setup: impl FnOnce(&ParsedArguments<'_>) -> HtsResult<T>,
     execute: impl FnOnce(&ParsedArguments<'_>, Option<&Path>, T) -> HtsResult<()>,
 ) -> ExitCode {
+    run_cli_with_usage(args, options, level, None, setup, execute)
+}
+
+pub(crate) fn run_cli_with_usage<T>(
+    args: &[impl AsRef<OsStr>],
+    options: &[Spec<'static>],
+    level: crate::gkl_bgzf::Level,
+    usage: Option<crate::main_program::ToolUsage>,
+    setup: impl FnOnce(&ParsedArguments<'_>) -> HtsResult<T>,
+    execute: impl FnOnce(&ParsedArguments<'_>, Option<&Path>, T) -> HtsResult<()>,
+) -> ExitCode {
     let run = || -> HtsResult<()> {
         let tokens = args
             .iter()
@@ -718,9 +764,22 @@ pub(crate) fn run_cli_with_setup<T>(
                     .ok_or("Invalid UTF-8 argument")
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let parsed = CommandLineArgumentParser::new(options)
+        let _config = options.iter().any(|opt| opt.name == crate::config_factory_native::GATK_CONFIG_FILE_OPTION)
+            .then(|| crate::config_factory_native::initializeConfigurationsFromCommandLineArgs(&tokens))
+            .transpose()?;
+        let available = crate::config_factory_native::restrictedReadFilters().map(|names| {
+            let mut specs = options.to_vec();
+            specs.retain(|arg| crate::read_walker_native::filter_options::native::isAvailable(&names, arg.name));
+            specs
+        });
+        let parsed = CommandLineArgumentParser::new(available.as_deref().unwrap_or(options))
             .parseArguments(&tokens)
             .map_err(|e| Failure(1, e.to_string()))?;
+        if let Some(usage) = usage {
+            if usage.handle_special_arguments(&parsed)? {
+                return Ok(());
+            }
+        }
         let state = setup(&parsed)?;
         let temp = crate::command_line_program_native::checkedTempPath(parsed.get("tmp-dir"))?;
         crate::gkl_bgzf::with_temp_path(

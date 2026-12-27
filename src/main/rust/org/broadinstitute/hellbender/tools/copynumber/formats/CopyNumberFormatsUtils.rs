@@ -94,6 +94,27 @@ pub(crate) fn readRecords<T>(
     required: &[&str],
     decode: impl Fn(&[&str], &[usize]) -> HtsResult<T>,
 ) -> HtsResult<(SAMFileHeader, Option<SimpleSampleMetadata>, Vec<T>)> {
+    readNumberedRecords(path, sampleRequired, required, |row, indices, _| {
+        decode(row, indices)
+    })
+}
+
+// DataLine.append(double) writes integer values without a decimal suffix.
+pub(crate) fn dataLineDouble(value: f64) -> String {
+    let integer = value as i64;
+    if integer as f64 == value {
+        integer.to_string()
+    } else {
+        rupicard_jdk::java::lang::double::toString(value)
+    }
+}
+
+pub(crate) fn readNumberedRecords<T>(
+    path: &Path,
+    sampleRequired: bool,
+    required: &[&str],
+    decode: impl Fn(&[&str], &[usize], i32) -> HtsResult<T>,
+) -> HtsResult<(SAMFileHeader, Option<SimpleSampleMetadata>, Vec<T>)> {
     let mut reader = BufferedLineReader::new(IOUtil::openFileForReading(path).map_err(user)?);
     let header = SAMTextHeaderCodec::new()
         .decode(&mut reader, path.to_str())
@@ -153,7 +174,7 @@ pub(crate) fn readRecords<T>(
                 row.len()
             )));
         }
-        records.push(decode(&row, &indices)?);
+        records.push(decode(&row, &indices, reader.getLineNumber())?);
     }
     Ok((header, sample, records))
 }

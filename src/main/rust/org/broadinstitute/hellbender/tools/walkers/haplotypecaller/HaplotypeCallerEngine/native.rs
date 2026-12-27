@@ -1,4 +1,4 @@
-//! Single-sample HaplotypeCaller activity detection. The caller has already
+//! HaplotypeCaller activity detection. The caller has already
 //! resolved forced alleles and selected the active genotyper for the locus.
 #![allow(non_snake_case)]
 use crate::{
@@ -86,6 +86,15 @@ pub fn isActiveSingleSample(
         .map_err(failure)?
         .expect("PL-derived genotype likelihoods");
     let probability = calculateSingleSampleRefVsAnyActiveStateProfileValue(calculator, Some(gts))?;
+    activityState(locus, probability, averageHQSoftClips, gts)
+}
+
+fn activityState(
+    locus: SimpleInterval,
+    probability: f64,
+    averageHQSoftClips: f64,
+    gts: &[f64],
+) -> HtsResult<ActivityProfileState> {
     let result = if averageHQSoftClips > AVERAGE_HQ_SOFTCLIPS_HQ_BASES_THRESHOLD {
         Type::HighQualitySoftClips
     } else {
@@ -97,6 +106,10 @@ pub fn isActiveSingleSample(
     output.setOriginalActiveProb(gts[max] - gts[0]);
     Ok(output)
 }
+
+#[path = "assemble.rs"]
+mod assemble;
+pub use assemble::{AssembledRegion, AssemblyOptions, GenotypingInput};
 
 #[path = "no_variation.rs"]
 mod no_variation;
@@ -118,16 +131,41 @@ pub fn givenAllelesForRegion<'a>(
     features: impl IntoIterator<Item = &'a ruhtsjdk::htsjdk::variant::variantcontext::VariantContext>,
     forceCallFiltered: bool,
 ) -> HtsResult<Vec<crate::haplotype_event_native::Event>> {
-    use crate::{
-        gatk_variant_context_utils_native::splitVariantContextToEvents,
-        genotype_assignment_method::GenotypeAssignmentMethod::BEST_MATCH_TO_ORIGINAL,
-    };
-    let mut givenAlleles = Vec::new();
-    for vc in features {
-        if forceCallFiltered || !vc.isFiltered() {
-            let events = splitVariantContextToEvents(vc, false, BEST_MATCH_TO_ORIGINAL, false)?;
-            givenAlleles.extend(events.into_iter().filter(|event| event.getStart() >= region.getStart()));
-        }
-    }
-    Ok(givenAlleles)
+    prepare::eventsForRegion(Some(region.getStart()), features, forceCallFiltered)
 }
+
+#[cfg(not(feature = "htsjdk-jni"))]
+#[path = "bamout.rs"]
+mod bamout;
+#[cfg(not(feature = "htsjdk-jni"))]
+pub use bamout::{calledHaplotypeSet, writeBamOutput};
+
+#[path = "prepare.rs"]
+mod prepare;
+pub use prepare::{initializeSamples, removeReadsFromAllSamplesExcept, RegionDecision, RegionPreparation, SampleSelection};
+
+#[path = "ploidy.rs"]
+mod ploidy;
+pub use ploidy::PloidyRegions;
+
+#[path = "input.rs"]
+mod input;
+pub use input::{makeStandardHCReadFilters, makeStandardHCReadTransformer, HCReadFilters, DEFAULT_READ_QUALITY_FILTER_THRESHOLD};
+
+#[path = "header.rs"]
+mod header;
+pub use header::{
+    getStandardHaplotypeCallerAnnotationGroups, makeVCFHeader, standardAnnotationDescriptions, HeaderArguments,
+};
+
+#[path = "initialize.rs"]
+mod initialize;
+pub use initialize::{ActiveGenotypers, ActiveRegionArguments, InitializationArguments};
+
+#[path = "activity.rs"]
+mod activity;
+pub use activity::{ActiveRegionEvaluationGenotyper, SampleLikelihoods};
+
+#[path = "evaluator.rs"]
+mod evaluator;
+pub use evaluator::{ActivityAlleles, HaplotypeCallerActivityEvaluator};

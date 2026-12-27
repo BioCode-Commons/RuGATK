@@ -205,6 +205,15 @@ pub(crate) trait SAMWriterReadWalker: Sized {
     }
 
     fn run_os(args: &[OsString]) -> ExitCode {
+        if matches!(
+            Self::TOOL,
+            "PrintReads" | "UnmarkDuplicates" | "AddOriginalAlignmentTags"
+                | "FixMisencodedBaseQualityReads" | "RevertBaseQualityScores"
+        ) {
+            let mut extra = Self::EXTRA_ARGS.to_vec();
+            extra.push(Spec::new(crate::config_factory_native::GATK_CONFIG_FILE_OPTION, "", false, false));
+            return run_sam(args, Self::REQUIRES_REFERENCE, &extra, Self::execute);
+        }
         run_sam(
             args,
             Self::REQUIRES_REFERENCE,
@@ -297,7 +306,8 @@ pub(crate) fn traverse_with_mapping_quality<T>(
         source.prepare_sam_input(args);
     }
     let mut state = start(source.getHeader())?;
-    let result = source.traverse_with_transform(&regions, unmapped, &mut filters, &mut state, pre, apply);
+    let result = super::filter_options::native::checkResolvedInstances(args).and_then(|()|
+        source.traverse_with_transform(&regions, unmapped, &mut filters, &mut state, pre, apply));
     let closed = close(&mut state);
     let total = result?;
     closed?;

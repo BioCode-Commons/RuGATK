@@ -14,6 +14,20 @@ pub(crate) struct PedigreeAnnotation {
 }
 
 impl PedigreeAnnotation {
+    /// getFounderGenotypes passes new HashSet<>(founderIds) to HTSJDK.
+    /// Resolve that iteration order once per immutable command-line list.
+    /// Summation over PLs must not depend on the Rust hash seed or on the
+    /// order of arguments in a VCF header.
+    pub(crate) fn orderedFounderIds(names: &[String]) -> HtsResult<Vec<String>> {
+        use rupicard_jdk::java::util::hash_set::HashSet;
+        if names.is_empty() { return Ok(Vec::new()); }
+        let unsupported = || crate::failure::Failure(69,
+            "Unsupported Java hash set tree for founder IDs".into());
+        let set = HashSet::fromCollection(names.iter().cloned()).map_err(|_| unsupported())?;
+        let ordered = set.iter().map_err(|_| unsupported())?.cloned().collect();
+        Ok(ordered)
+    }
+
     pub fn new(pedigreeFile: Option<&str>) -> Self {
         Self { pedigreeFile: pedigreeFile.map(str::to_owned), trios: None }
     }

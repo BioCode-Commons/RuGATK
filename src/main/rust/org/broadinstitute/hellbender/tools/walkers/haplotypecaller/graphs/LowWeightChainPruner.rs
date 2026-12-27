@@ -1,6 +1,6 @@
 //! Remove a chain only when every edge is non-reference and below threshold.
 #![allow(non_snake_case)]
-use crate::{chain_pruner::ChainPruner, kmer::invalid, path::Path, reference_types::HtsResult};
+use crate::{chain_pruner::ChainPruner, kmer::invalid, path::Path, failure::HtsResult};
 pub struct LowWeightChainPruner {
     pruneFactor: i32,
 }
@@ -23,7 +23,7 @@ impl LowWeightChainPruner {
 impl ChainPruner for LowWeightChainPruner {
     fn chainsToRemove<'a, 'g>(
         &self,
-        _env: &mut jni::JNIEnv,
+        _env: &mut crate::base_vertex::GraphContext,
         chains: &'a [Path<'g>],
     ) -> HtsResult<Vec<&'a Path<'g>>> {
         Ok(chains.iter().filter(|p| self.needsPruning(p)).collect())

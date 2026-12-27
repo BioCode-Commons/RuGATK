@@ -21,6 +21,7 @@ use crate::{
 };
 use ruhtsjdk::htsjdk::samtools::{CigarOperator, SAMRecord, SAMUtils};
 use rupicard_jdk::java::lang::math::exp_f64;
+use std::borrow::Borrow;
 use std::sync::Arc;
 
 const MIN_ADJUSTED_QSCORE: i32 = 10;
@@ -157,11 +158,12 @@ impl ReadScoreModel {
     }
     pub(crate) fn modifyReadQualities<S>(
         &self,
-        reads: &[SAMRecord],
+        reads: &[impl Borrow<SAMRecord>],
         span: impl Fn(&SAMRecord) -> HtsResult<S>,
     ) -> HtsResult<Vec<QualityModifiedRead<S>>> {
         let mut result = Vec::with_capacity(reads.len());
         for read in reads {
+            let read = read.borrow();
             let mut clipped;
             let current = if !self.modifySoftclippedBases
                 && read.getReadLength() != 0
@@ -206,7 +208,7 @@ impl ReadScoreModel {
     pub(crate) fn normalizeAndFilter(
         &self,
         result: &mut [SampleEvidenceLikelihoods],
-        perSampleReadList: &[&[SAMRecord]],
+        perSampleReadList: &[&[impl Borrow<SAMRecord>]],
     ) -> HtsResult<()> {
         let cap = self.options.log10globalReadMismappingRate;
         if result.is_empty() && !(cap < 0.0) {
@@ -286,12 +288,12 @@ impl PairHMMLikelihoodCalculationEngine {
     fn initializePairHMM(
         model: &mut PairHMM,
         alleles: &[&[u8]],
-        perSampleReadList: &[&[SAMRecord]],
+        perSampleReadList: &[&[impl Borrow<SAMRecord>]],
     ) -> HtsResult<()> {
         let readMaxLength = perSampleReadList
             .iter()
             .flat_map(|s| s.iter())
-            .map(SAMRecord::getReadLength)
+            .map(|record| record.borrow().getReadLength())
             .max()
             .unwrap_or(0);
         let haplotypeMaxLength = i32::try_from(alleles.iter().map(|a| a.len()).max().unwrap_or(0))
@@ -322,6 +324,16 @@ impl PairHMMLikelihoodCalculationEngine {
         perSampleReadList: &[&[SAMRecord]],
         filterPoorly: bool,
     ) -> HtsResult<Vec<SampleEvidenceLikelihoods>> {
+        self.computeReadLikelihoodsForRecords(alleles, reference, perSampleReadList, filterPoorly)
+    }
+
+    fn computeReadLikelihoodsForRecords(
+        &mut self,
+        alleles: &[&[u8]],
+        reference: Option<usize>,
+        perSampleReadList: &[&[impl Borrow<SAMRecord>]],
+        filterPoorly: bool,
+    ) -> HtsResult<Vec<SampleEvidenceLikelihoods>> {
         match &mut self.pairHMM {
             Implementation::Log10(model) => {
                 self.scoring
@@ -346,7 +358,7 @@ impl PairHMMLikelihoodCalculationEngine {
                         uniquenessValue: i as i32,
                     })
                     .collect();
-                self.computeReadLikelihoodsWithHaplotypes(
+                self.computeReadLikelihoodsWithRecords(
                     &haplotypes,
                     reference,
                     perSampleReadList,
@@ -366,6 +378,16 @@ impl PairHMMLikelihoodCalculationEngine {
         perSampleReadList: &[&[SAMRecord]],
         filterPoorly: bool,
     ) -> HtsResult<Vec<SampleEvidenceLikelihoods>> {
+        self.computeReadLikelihoodsWithRecords(alleles, reference, perSampleReadList, filterPoorly)
+    }
+
+    pub(crate) fn computeReadLikelihoodsWithRecords(
+        &mut self,
+        alleles: &[Haplotype<'_>],
+        reference: Option<usize>,
+        perSampleReadList: &[&[impl Borrow<SAMRecord>]],
+        filterPoorly: bool,
+    ) -> HtsResult<Vec<SampleEvidenceLikelihoods>> {
         match &mut self.pairHMM {
             Implementation::Vector(model) => {
                 let initialized = model.initialize(alleles);
@@ -376,7 +398,7 @@ impl PairHMMLikelihoodCalculationEngine {
             }
             Implementation::Logless(_) | Implementation::Log10(_) => {
                 let bases: Vec<_> = alleles.iter().map(|a| a.bases).collect();
-                self.computeReadLikelihoods(&bases, reference, perSampleReadList, filterPoorly)
+                self.computeReadLikelihoodsForRecords(&bases, reference, perSampleReadList, filterPoorly)
             }
         }
     }
@@ -385,7 +407,7 @@ impl PairHMMLikelihoodCalculationEngine {
 impl ReadScoreModel {
     fn computeReadLikelihoodsForSample(
         &self,
-        reads: &[SAMRecord],
+        reads: &[impl Borrow<SAMRecord>],
         compute: &mut impl FnMut(&[Read<'_>]) -> HtsResult<Vec<Vec<f64>>>,
     ) -> HtsResult<Vec<Vec<f64>>> {
         let prepared = self.modifyReadQualities(reads, |_| Ok(()))?;
@@ -398,7 +420,7 @@ impl ReadScoreModel {
             for (counter, (source, read)) in reads.iter().zip(&prepared).enumerate() {
                 // PairHMM's ReadUtils.emptyRead copy preserves the source
                 // name but clears the position, mapping quality and CIGAR.
-                let name = source.getReadName().unwrap_or("null");
+                let name = source.borrow().getReadName().unwrap_or("null");
                 let cigar = SAMRecord::NO_ALIGNMENT_CIGAR;
                 let pos = UNSET_POSITION;
                 Debug::println(&format!("read {counter}: {name} cigar: {cigar} mapQ: {NO_MAPPING_QUALITY} loc: [{pos}-{pos}] unclippedloc: [{pos}-{pos}]"));
@@ -446,7 +468,7 @@ impl ReadScoreModel {
     fn computeSamples(
         &self,
         reference: Option<usize>,
-        perSampleReadList: &[&[SAMRecord]],
+        perSampleReadList: &[&[impl Borrow<SAMRecord>]],
         mut compute: impl FnMut(&[Read<'_>]) -> HtsResult<Vec<Vec<f64>>>,
     ) -> HtsResult<Vec<SampleEvidenceLikelihoods>> {
         let mut result = Vec::with_capacity(perSampleReadList.len());

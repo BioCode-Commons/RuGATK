@@ -18,6 +18,14 @@ use std::collections::HashMap;
 mod sample;
 pub use sample::SampleEvidenceLikelihoods;
 
+#[cfg(not(feature = "htsjdk-jni"))]
+#[path = "realign.rs"]
+mod realign;
+#[cfg(not(feature = "htsjdk-jni"))]
+pub use realign::{changeEvidence, switchToNaturalLog};
+#[cfg(not(feature = "htsjdk-jni"))]
+pub(crate) use realign::changeEvidenceRecords;
+
 pub struct GroupedEvidence<'a> {
     pub fragments: Vec<Fragment<'a>>,
     pub likelihoods: Vec<Vec<f64>>,
@@ -42,7 +50,7 @@ impl JavaHash for ReadKey {
     }
 }
 
-fn identify(reads: &[SAMRecord]) -> HtsResult<(Vec<ReadKey>, Vec<usize>)> {
+fn identify<R: std::borrow::Borrow<SAMRecord>>(reads: &[R]) -> HtsResult<(Vec<ReadKey>, Vec<usize>)> {
     let mut latest = Vec::with_capacity(reads.len());
     // These buckets are used for lookups only. Group iteration below uses
     // Java HashMap.computeIfAbsent in original evidence order.
@@ -50,11 +58,12 @@ fn identify(reads: &[SAMRecord]) -> HtsResult<(Vec<ReadKey>, Vec<usize>)> {
     let mut prev = Vec::with_capacity(reads.len());
     let mut keys = Vec::with_capacity(reads.len());
     for (i, read) in reads.iter().enumerate() {
+        let read = read.borrow();
         let hash = read.hashCode().map_err(sam_error)?;
         let mut next = head.get(&hash).copied();
         let mut first = i;
         while let Some(j) = next {
-            if read.equals(&reads[j]).map_err(sam_error)? {
+            if read.equals(reads[j].borrow()).map_err(sam_error)? {
                 first = j;
                 break;
             }

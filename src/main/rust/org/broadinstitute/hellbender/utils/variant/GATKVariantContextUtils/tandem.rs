@@ -48,3 +48,44 @@ pub fn getNumTandemRepeatUnitsForBases(
     });
     (counts, unit)
 }
+
+#[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+pub(crate) fn getNumTandemRepeatUnits(
+    vc: &ruhtsjdk::htsjdk::variant::variantcontext::VariantContext,
+    remaining: &[u8],
+) -> crate::failure::HtsResult<Option<(Vec<i32>, Vec<u8>)>> {
+    let reference = vc.getReference();
+    let alts = vc.getAlternateAlleles();
+    if alts.iter().all(|a| a.length() == reference.length()) {
+        return Ok(None);
+    }
+    let withoutPad = |bases: &[u8]| {
+        if bases.is_empty() {
+            Err(crate::failure::Failure(
+                3,
+                "java.lang.IllegalArgumentException: 1 > 0".into(),
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    let reference = reference.getBases();
+    withoutPad(reference)?;
+    let mut lengths = Vec::with_capacity(alts.len() + 1);
+    let mut unit = Vec::new();
+    for alt in alts {
+        let alternate = alt.getBases();
+        withoutPad(alternate)?;
+        let ([r, a], current) =
+            getNumTandemRepeatUnitsForBases(&reference[1..], &alternate[1..], remaining);
+        if r == 0 || a == 0 {
+            return Ok(None);
+        }
+        if lengths.is_empty() {
+            lengths.push(r);
+        }
+        lengths.push(a);
+        unit = current;
+    }
+    Ok(Some((lengths, unit)))
+}

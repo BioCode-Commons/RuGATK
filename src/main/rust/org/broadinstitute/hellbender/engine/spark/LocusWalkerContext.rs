@@ -31,6 +31,8 @@ use std::{
 
 pub(crate) struct ReadDetails {
     pub(crate) group: Option<usize>,
+    #[cfg(not(feature = "htsjdk-jni"))]
+    pub(crate) activity: Option<Box<crate::locus_read_native::LocusRead<'static, ()>>>,
     pub(crate) name: String,
     pub(crate) start: i32,
     pub(crate) canOverlapMate: bool,
@@ -294,6 +296,8 @@ pub(crate) struct ContextIterator<'a> {
     skips: BTreeMap<i32, Vec<(i32, PileupElement)>>,
     verbose: bool,
     checkMates: bool,
+    #[cfg(not(feature = "htsjdk-jni"))]
+    activityReads: bool,
     downsampling: bool,
     maxLength: Option<i32>,
 }
@@ -337,6 +341,8 @@ impl<'a> ContextIterator<'a> {
             reference,
             verbose,
             checkMates: false,
+            #[cfg(not(feature = "htsjdk-jni"))]
+            activityReads: false,
             downsampling: false,
             maxLength,
             pending: BTreeMap::new(),
@@ -347,6 +353,11 @@ impl<'a> ContextIterator<'a> {
             includeNs: false,
             skips: BTreeMap::new(),
         })
+    }
+
+    #[cfg(not(feature = "htsjdk-jni"))]
+    pub(crate) fn enableActivityReads(&mut self) {
+        self.activityReads = true;
     }
 
     pub(crate) fn setNeedsMateInformation(&mut self, enabled: bool) {
@@ -444,16 +455,18 @@ impl<'a> ContextIterator<'a> {
     }
 
     pub(crate) fn sampleIndex(&self, read: &SAMRecord) -> HtsResult<usize> {
-        Ok(if self.samples.len() <= 1 {
-            0
-        } else {
-            let rg = read.getReadGroup().map_err(|e| Failure(3, e.to_string()))?;
-            let name = rg.and_then(|rg| rg.getSample()).unwrap_or("");
-            *self
-                .samples
-                .get(name)
-                .ok_or_else(|| Failure(3, "Missing sample in reads header".into()))?
-        })
+        Ok(self.sampleInfo(read)?.1)
+    }
+
+    fn sampleInfo<'r>(&self, read: &'r SAMRecord) -> HtsResult<(Option<&'r str>, usize)> {
+        if self.samples.len() <= 1 {
+            return Ok((None, 0));
+        }
+        let rg = read.getReadGroup().map_err(|e| Failure(3, e.to_string()))?;
+        let name = rg.and_then(|rg| rg.getSample());
+        let index = self.samples.get(name.unwrap_or(""))
+            .ok_or_else(|| Failure(3, "Missing sample in reads header".into()))?;
+        Ok((name, *index))
     }
 
     pub(crate) fn addRead(
@@ -504,6 +517,8 @@ impl<'a> ContextIterator<'a> {
         } else {
             self.flushBefore(i64::from(start), emit)?;
         }
+        #[cfg(not(feature = "htsjdk-jni"))]
+        let mut activity = None;
         let (group, sample) = if let Some(groups) = &self.readGroups {
             let rg = read.getReadGroup().map_err(|e| Failure(3, e.to_string()))?;
             match rg.and_then(|r| r.getReadGroupId()).and_then(|id| groups.get(id)) {
@@ -511,6 +526,17 @@ impl<'a> ContextIterator<'a> {
                 None => (None, self.sampleIndex(read)?),
             }
         } else {
+            #[cfg(not(feature = "htsjdk-jni"))]
+            if self.activityReads {
+                let (sample, index) = self.sampleInfo(read)?;
+                activity = Some(Box::new(crate::locus_read_native::LocusRead::fromView(
+                    read, sample.map(|s| std::borrow::Cow::Owned(s.to_owned())),
+                )?));
+                (None, index)
+            } else {
+                (None, self.sampleIndex(read)?)
+            }
+            #[cfg(feature = "htsjdk-jni")]
             (None, self.sampleIndex(read)?)
         };
         let bases = read
@@ -531,9 +557,14 @@ impl<'a> ContextIterator<'a> {
                 <= read
                     .getAlignmentEnd()
                     .map_err(|e| Failure(3, e.to_string()))?;
-        let details = (self.verbose || self.downsampling || self.readGroups.is_some()).then(|| {
+        let retain = self.verbose || self.downsampling || self.readGroups.is_some();
+        #[cfg(not(feature = "htsjdk-jni"))]
+        let retain = retain || activity.is_some();
+        let details = retain.then(|| {
             Rc::new(ReadDetails {
                 group,
+                #[cfg(not(feature = "htsjdk-jni"))]
+                activity,
                 start,
                 canOverlapMate,
                 lastIncluded,

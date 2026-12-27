@@ -55,7 +55,9 @@ pub(crate) fn validateAndPrepareOutputDirectories(dirs: &[&std::path::Path]) -> 
     for dir in dirs {
         let output = std::env::current_dir().map_err(user)?.join(dir);
         if !output.exists() {
-            std::fs::create_dir_all(&output).map_err(|_| user(format!(
+            // IOUtils.createDirectory uses Files.createDirectory and requires
+            // the immediate parent to exist.
+            std::fs::create_dir(&output).map_err(|_| user(format!(
                 "Couldn't write file {} because : The output directory does not exist and could not be created.",
                 output.display()
             )))?;
@@ -99,6 +101,24 @@ pub(crate) fn getCanonicalPath(file: &std::path::Path) -> HtsResult<String> {
     result.into_os_string().into_string().map_err(|_| user("Invalid UTF-8 path"))
 }
 
+/// GATK appends the prefix as text after the output directory's separator.
+/// Joining it as a path would discard the directory for a leading slash.
+#[cfg(feature = "jvm-free")]
+pub(crate) fn getCanonicalOutputPath(
+    directory: &std::path::Path,
+    prefix: &str,
+    suffix: &str,
+) -> HtsResult<String> {
+    let mut path = directory.as_os_str().to_os_string();
+    if path.is_empty() {
+        path.push(".");
+    }
+    path.push(std::path::MAIN_SEPARATOR_STR);
+    path.push(prefix);
+    path.push(suffix);
+    getCanonicalPath(std::path::Path::new(&path))
+}
+
 #[cfg(feature = "jvm-free")]
 pub(crate) fn integer(
     args: &rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments,
@@ -132,6 +152,8 @@ pub(crate) fn validateIntervalArgumentCollection(
 
 #[cfg(feature = "jvm-free")]
 pub(crate) fn validateOutputFiles(files: &[&std::path::Path]) -> HtsResult<()> {
+    use ruhtsjdk::htsjdk::samtools::util::IOUtil;
+
     for path in files {
         let absolute = if path.is_absolute() {
             path.to_path_buf()
@@ -139,7 +161,14 @@ pub(crate) fn validateOutputFiles(files: &[&std::path::Path]) -> HtsResult<()> {
             std::env::current_dir().map_err(crate::variant_walker::native::user)?.join(path)
         };
         let target = if absolute.exists() { Some(absolute.as_path()) } else { absolute.parent() };
-        if !target.and_then(|p| p.metadata().ok()).is_some_and(|m| !m.permissions().readonly()) {
+        // Java File.canWrite checks the selected target itself, including when
+        // it is a directory. No higher ancestor can stand in for a missing parent.
+        let writable = target.is_some_and(|path| match path.metadata() {
+            Ok(meta) if meta.is_dir() => IOUtil::assertDirectoryIsWritable(path).is_ok(),
+            Ok(_) => IOUtil::assertFileIsWritable(path).is_ok(),
+            Err(_) => false,
+        });
+        if !writable {
             return Err(Failure(2, format!(
                 "Couldn't write file {} because : The output file is not writeable.", absolute.display()
             )));
@@ -193,4 +222,55 @@ pub(crate) fn validateIntervals<T: Locatable>(
         }
     }
     Ok(())
+}
+
+#[cfg(feature="jvm-free")]
+pub(crate) fn resolveIntervals(
+    path:&std::path::Path,
+    args:Option<&rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments>,
+    intervals:Option<Vec<crate::simple_interval::SimpleInterval>>,
+)->HtsResult<(crate::simple_count_collection::SimpleCountCollection,Vec<crate::simple_interval::SimpleInterval>)>{
+    use crate::{locatable_metadata::LocatableMetadata,simple_count_collection::SimpleCountCollection};
+    let request=args.filter(|a|a.has("intervals")||a.has("exclude-intervals"));
+    if let Some(a)=request {
+        validateIntervalArgumentCollection(a.get("interval-set-rule").unwrap_or("UNION"),
+            integer(a,"interval-exclusion-padding",0)?,integer(a,"interval-padding",0)?,
+            a.get("interval-merging-rule").unwrap_or("ALL"))?;
+    }
+    let first=SimpleCountCollection::read(path)?;
+    let selected=if let Some(a)=request {
+        let specs:Vec<_>=a.values("intervals").iter().map(String::as_str).collect();
+        crate::required_interval_argument_collection::resolveIntervals(&specs,a,first.getMetadata().getSequenceDictionary())?
+    } else {
+        intervals.unwrap_or_else(||first.getIntervals().cloned().collect())
+    };
+    Ok((first,selected))
+}
+
+#[cfg(feature="jvm-free")]
+pub(crate) fn withGermlineScript(
+    tmp:Option<&str>,
+    name:&str,
+    source:&[u8],
+    run:impl FnOnce(&std::path::Path)->HtsResult<()>
+)->HtsResult<()> {
+    use crate::{train_variant_annotations_model::TemporaryFiles,variant_walker::native::user};
+    use ruhtsjdk::htsjdk::io::{HtsPath, IOPath};
+    use std::fs;
+    // CommandLineProgram checks the GATKPath before startup. Resolve the
+    // same local path for both filesystem names and file: URIs.
+    let spec = tmp.map(HtsPath::new).transpose().map_err(user)?;
+    let root = spec.as_ref().map(|p| p.toPath()).transpose().map_err(user)?;
+    let scratch = TemporaryFiles::createTempDirectory(root, |id| {
+        format!("gatk-cnv-{}-{id}", std::process::id())
+    })?;
+    let directory=scratch.directory();
+    let file=directory.join(name);
+    let result=fs::write(&file,source).map_err(user).and_then(|()|run(directory));
+    // All transient inputs and the selected Python resource live under this
+    // private directory. Results are written directly to the requested output.
+    if let Ok(items)=fs::read_dir(directory){
+        for item in items.flatten(){let _=fs::remove_file(item.path());}
+    }
+    result
 }

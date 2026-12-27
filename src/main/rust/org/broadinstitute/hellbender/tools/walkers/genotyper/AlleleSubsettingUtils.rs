@@ -387,7 +387,7 @@ pub mod native {
             .map(std::borrow::Cow::Owned)
     }
 
-    fn filterToMaxNumberOfAltAllelesBasedOnScores(
+    pub(crate) fn filterToMaxNumberOfAltAllelesBasedOnScores(
         numAltAllelesToKeep: i32,
         alleles: &[Allele],
         likelihoodSums: &[f64],

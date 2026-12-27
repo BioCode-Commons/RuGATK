@@ -1,11 +1,11 @@
 //! Validate ordered endpoints and prepare an acyclic graph for path finding.
 #![allow(non_snake_case)]
+use crate::base_vertex::GraphContext;
 use crate::{
+    failure::{Failure, HtsResult},
     kmer::invalid,
-    reference_types::{Failure, HtsResult},
     seq_graph::SeqGraph,
 };
-use jni::JNIEnv;
 pub struct KBestHaplotypeFinder<'g> {
     original: &'g SeqGraph,
     filtered: Option<Box<SeqGraph>>,
@@ -15,7 +15,7 @@ pub struct KBestHaplotypeFinder<'g> {
 }
 impl<'g> KBestHaplotypeFinder<'g> {
     pub(crate) fn new(
-        env: &mut JNIEnv,
+        env: &mut GraphContext,
         graph: &'g SeqGraph,
         sources: Vec<usize>,
         sinks: Vec<usize>,
@@ -45,7 +45,7 @@ impl<'g> KBestHaplotypeFinder<'g> {
     }
     fn removeCyclesAndVerticesThatDontLeadToSinks(
         &mut self,
-        env: &mut JNIEnv,
+        env: &mut GraphContext,
         sinks: &[usize],
     ) -> HtsResult<()> {
         let g = self.original;

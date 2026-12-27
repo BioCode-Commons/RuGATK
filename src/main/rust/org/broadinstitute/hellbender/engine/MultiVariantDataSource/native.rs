@@ -328,6 +328,22 @@ pub(crate) fn getMergedIteratorWithSource<T>(
     project: impl Fn(usize, VariantContext) -> T,
     mut apply: impl FnMut(&mut Vec<T>) -> HtsResult<()>,
 ) -> HtsResult<()> {
+    getMergedIteratorWithNext::<T, false>(readers, dictionary, intervals, startsOnly,
+        |_, last, current| last != current, project, |records, _, _| apply(records))
+}
+
+// MultiVariantWalkerGroupedOnStart dispatches a group when it sees the
+// first record at the next start. The outer walker reports that record on
+// failure. The final group is dispatched outside the traversal catch block.
+pub(crate) fn getMergedIteratorWithNext<T, const KEEP_SOURCES: bool>(
+    readers: &mut [VCFFileReader],
+    dictionary: &SAMSequenceDictionary,
+    intervals: Option<&[SimpleInterval]>,
+    startsOnly: bool,
+    startsNewGroup: impl Fn(i32, i32, i32) -> bool,
+    project: impl Fn(usize, VariantContext) -> T,
+    mut apply: impl FnMut(&mut Vec<T>, &[usize], Option<(usize, &VariantContext)>) -> HtsResult<()>,
+) -> HtsResult<()> {
     let mut sources = Vec::with_capacity(readers.len());
     for (source, reader) in readers.iter_mut().enumerate() {
         let records: Records<'_> = match intervals {
@@ -353,12 +369,15 @@ pub(crate) fn getMergedIteratorWithSource<T>(
     )
     .map_err(user)?;
     let mut group = Vec::<Record>::new();
-    let mut previous = None;
+    let mut previous: Option<(i32, i32)> = None;
+    let mut first = 0;
     let mut records = Vec::new();
+    let mut drivers = Vec::new();
     // MergingIterator only retains the most recently returned record.
     // At each new position the preceding group is uniquely owned.
-    let mut emit = |group: &mut Vec<Record>| -> HtsResult<()> {
+    let mut emit = |group: &mut Vec<Record>, next: Option<(usize, &VariantContext)>| -> HtsResult<()> {
         for (index, value) in group.drain(..) {
+            if KEEP_SOURCES { drivers.push(index); }
             records.push(project(
                 index,
                 match Rc::try_unwrap(value) {
@@ -367,8 +386,9 @@ pub(crate) fn getMergedIteratorWithSource<T>(
                 },
             ));
         }
-        apply(&mut records)?;
+        apply(&mut records, &drivers, next)?;
         records.clear();
+        drivers.clear();
         Ok(())
     };
     for record in merged {
@@ -392,14 +412,15 @@ pub(crate) fn getMergedIteratorWithSource<T>(
         {
             continue;
         }
-        if previous.is_some_and(|p| p != at) {
-            emit(&mut group)?;
+        if previous.is_some_and(|p| p.0 != at.0 || startsNewGroup(first, p.1, at.1)) {
+            emit(&mut group, Some((record.0, vc)))?;
         }
+        if group.is_empty() { first = at.1; }
         previous = Some(at);
         group.push(record);
     }
     if !group.is_empty() {
-        emit(&mut group)?;
+        emit(&mut group, None)?;
     }
     Ok(())
 }

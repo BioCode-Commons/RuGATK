@@ -4,11 +4,11 @@ use crate::{
     base_edge::BaseEdge,
     graph_utils::{commonMaximumSuffixLength, minKmerLength},
     multi_sample_edge::MultiSampleEdge,
-    reference_types::HtsResult,
+    failure::HtsResult,
     seq_graph::SeqGraph,
     seq_vertex::SeqVertex,
 };
-use jni::JNIEnv;
+use crate::base_vertex::GraphContext;
 use std::rc::Rc;
 
 fn safeToSplit(g: &SeqGraph, bottom: usize, mids: &[usize]) -> bool {
@@ -40,7 +40,7 @@ fn commonSuffix(g: &SeqGraph, bottom: usize, mids: &[usize]) -> HtsResult<Option
     Ok(Some(first[first.len() - len as usize..].into()))
 }
 pub(crate) fn split(
-    env: &mut JNIEnv,
+    env: &mut GraphContext,
     g: &mut SeqGraph,
     bottom: usize,
 ) -> HtsResult<Option<Vec<Option<usize>>>> {

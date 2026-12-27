@@ -1,11 +1,13 @@
 //! A kmer vertex exposes the full sequence at a source and the suffix elsewhere.
 #![allow(non_snake_case)]
+use crate::base_vertex::GraphContext;
 use crate::{
     base_vertex::{BaseVertex, GraphObjects, Identity},
+    failure::HtsResult,
     kmer::bounds,
-    reference_types::HtsResult,
 };
-use jni::{objects::JObject, JNIEnv};
+#[cfg(feature = "htsjdk-jni")]
+use jni::objects::JObject;
 use std::{
     fmt,
     ops::{Deref, DerefMut},
@@ -17,12 +19,16 @@ pub struct MultiDeBruijnVertex {
     mergeIdenticalNodes: bool,
 }
 impl MultiDeBruijnVertex {
-    pub fn new(env: &mut JNIEnv, sequence: Rc<[u8]>, mergeIdenticalNodes: bool) -> HtsResult<Self> {
+    pub fn new(
+        env: &mut GraphContext,
+        sequence: Rc<[u8]>,
+        mergeIdenticalNodes: bool,
+    ) -> HtsResult<Self> {
         let objects = GraphObjects::new(env)?;
         Self::newIn(env, &objects, sequence, mergeIdenticalNodes)
     }
     pub(crate) fn newIn(
-        env: &mut JNIEnv,
+        env: &mut GraphContext,
         objects: &GraphObjects,
         sequence: Rc<[u8]>,
         mergeIdenticalNodes: bool,
@@ -40,6 +46,11 @@ impl MultiDeBruijnVertex {
             self.identity.hash
         }
     }
+    #[cfg(not(feature = "htsjdk-jni"))]
+    pub(crate) fn key(&self) -> u64 {
+        self.identity.key
+    }
+    #[cfg(feature = "htsjdk-jni")]
     pub(crate) fn key(&self) -> &JObject<'static> {
         self.identity.object()
     }

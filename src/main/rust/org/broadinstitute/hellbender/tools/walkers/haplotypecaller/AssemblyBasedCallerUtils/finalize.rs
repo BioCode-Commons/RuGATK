@@ -1,4 +1,4 @@
-//! Single-sample, mapped HC region reads and pileup-detection reads.
+//! Mapped HC region reads and pileup-detection reads.
 //! All clipping is performed on a separate read before replacing the region.
 use crate::{
     failure::HtsResult,
@@ -84,6 +84,75 @@ pub fn finalizeRegion(
     sample: &str,
     args: &FinalizationOptions,
 ) -> HtsResult<()> {
+    finalizeRegionWith(region, args, readsHeader, |reads| {
+        super::cleanOverlappingReadPairs(reads, sample, readsHeader, true)
+    })
+}
+
+/// Keep the one-sample entry point. With multiple samples a fragment name
+/// is only unique within its sample, and sorting occurs before partitioning.
+pub(super) fn finalizeRegionForSamples(
+    region: &mut AssemblyRegionReads<'_>,
+    readsHeader: &SAMFileHeader,
+    samples: &impl crate::sample_list::SampleList,
+    args: &FinalizationOptions,
+) -> HtsResult<()> {
+    if region.finalized {
+        return Ok(());
+    }
+    if samples.numberOfSamples() == 1 {
+        if let Ok(name) = samples.getSample(0) {
+            if let Ok(name) = String::from_utf16(name) {
+                return finalizeRegion(region, readsHeader, &name, args);
+            }
+        }
+    }
+    finalizeRegionWith(region, args, readsHeader, |reads| {
+        cleanOverlappingReadPairs(reads, samples, readsHeader)
+    })
+}
+
+fn cleanOverlappingReadPairs(
+    reads: &mut [SAMRecord],
+    samples: &impl crate::sample_list::SampleList,
+    header: &SAMFileHeader,
+) -> HtsResult<()> {
+    let mut groups = vec![Vec::new(); samples.numberOfSamples() as usize];
+    let mut name = Vec::new();
+    let missing = || {
+        exception("java.lang.NullPointerException","Cannot invoke \"java.util.List.add(Object)\" because the return value of \"java.util.Map.get(Object)\" is null")
+    };
+    for (i, r) in reads.iter().enumerate() {
+        let rg = crate::read_walker_native::library::read_group(r)?;
+        let sample = header
+            .getReadGroup(rg)
+            .and_then(|g| g.getSample())
+            .ok_or_else(missing)?;
+        name.clear();
+        name.extend(sample.encode_utf16());
+        let idx = samples.indexOfSample(Some(&name)).map_err(|_| missing())?;
+        groups.get_mut(idx as usize).ok_or_else(missing)?.push(i);
+    }
+    for group in groups {
+        let input = group.into_iter().map(|i| (i, &reads[i]));
+        for (i, j) in crate::fragment_collection_native::createFromIndexedReads(input)? {
+            let (first, second) = reads.split_at_mut(j);
+            super::fragment_utils::adjustQualsOfOverlappingPairedFragments(
+                &mut first[i],
+                &mut second[0],
+                true,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn finalizeRegionWith(
+    region: &mut AssemblyRegionReads<'_>,
+    args: &FinalizationOptions,
+    readsHeader: &SAMFileHeader,
+    mut clean: impl FnMut(&mut [SAMRecord]) -> HtsResult<()>,
+) -> HtsResult<()> {
     if region.finalized {
         return Ok(());
     }
@@ -128,8 +197,8 @@ pub fn finalizeRegion(
     reads.sort_by(|a, b| comparator.compare(a, b));
     hard.sort_by(|a, b| comparator.compare(a, b));
     if args.correctOverlappingBaseQualities {
-        super::cleanOverlappingReadPairs(&mut reads, sample, readsHeader, true)?;
-        super::cleanOverlappingReadPairs(&mut hard, sample, readsHeader, true)?;
+        clean(&mut reads)?;
+        clean(&mut hard)?;
     }
     // AssemblyRegion.clearReads also drops the previous pileup track.
     region.reads.clear();

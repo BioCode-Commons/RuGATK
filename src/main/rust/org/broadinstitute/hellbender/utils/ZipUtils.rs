@@ -5,23 +5,30 @@ use rupicard_zlib::gzip::GzipWriter;
 use rupicard_zlib::gzip_input::GzipReader;
 use std::io::{Read, Seek, SeekFrom};
 
-/// Extract the fixed set of table components needed by STRTableFile.open.
-/// Destinations always come from the caller's flat allowlist. In particular
-/// an archive member cannot select a destination path or replace another file.
-pub(crate) fn unzip(source: &Path, dir: &Path, files: &[&str]) -> io::Result<()> {
-    fn u16at(data: &[u8], at: usize) -> u16 {
-        u16::from_le_bytes(data[at..at + 2].try_into().unwrap())
-    }
-    fn u32at(data: &[u8], at: usize) -> u32 {
-        u32::from_le_bytes(data[at..at + 4].try_into().unwrap())
-    }
-    let bad = || {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Invalid or unsupported ZIP entry",
-        )
-    };
-    let mut input = File::open(source)?;
+fn u16at(data: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes(data[at..at + 2].try_into().unwrap())
+}
+fn u32at(data: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(data[at..at + 4].try_into().unwrap())
+}
+fn bad() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "Invalid or unsupported ZIP entry",
+    )
+}
+
+/// A ZIP32 central directory entry. Its internal name is never treated as
+/// a filesystem path by the random-access reader.
+struct ZipEntry {
+    header: [u8; 46],
+    central: u64,
+}
+
+fn visitEntries(
+    input: &mut File,
+    mut visit: impl FnMut(&mut File, Vec<u8>, ZipEntry) -> io::Result<()>,
+) -> io::Result<()> {
     let length = input.metadata()?.len();
     let mut tail = vec![0; length.min(65535 + 22) as usize];
     input.seek(SeekFrom::End(-(tail.len() as i64)))?;
@@ -53,12 +60,21 @@ pub(crate) fn unzip(source: &Path, dir: &Path, files: &[&str]) -> io::Result<()>
         let next = input.seek(SeekFrom::Current(
             i64::from(u16at(&header, 30)) + i64::from(u16at(&header, 32)),
         ))?;
-        let Some(&file) = files.iter().find(|f| f.as_bytes() == name) else {
-            continue;
-        };
-        if Path::new(file).file_name() != Some(std::ffi::OsStr::new(file)) {
-            return Err(bad());
-        }
+
+        visit(input, name, ZipEntry { header, central })?;
+        input.seek(SeekFrom::Start(next))?;
+    }
+    Ok(())
+}
+
+impl ZipEntry {
+    fn copyTo<W: Write>(
+        &self,
+        input: &mut File,
+        name: &[u8],
+        dest: impl FnOnce() -> io::Result<W>,
+    ) -> io::Result<()> {
+        let Self { header, central } = *self;
         let packed = u64::from(u32at(&header, 20));
         let raw = u64::from(u32at(&header, 24));
         let method = u16at(&header, 10);
@@ -81,8 +97,8 @@ pub(crate) fn unzip(source: &Path, dir: &Path, files: &[&str]) -> io::Result<()>
         if check != name || at + packed > central {
             return Err(bad());
         }
-        let dest = File::create_new(dir.join(file))?;
-        let mut writer = BufWriter::new(dest);
+
+        let mut writer = dest()?;
         // The original DEFLATE payload is unchanged. Present the central
         // directory's CRC and size as the trailer to the pinned stream reader.
         let prefix = [31u8, 139, 8, 0, 0, 0, 0, 0, 0, 255];
@@ -91,16 +107,57 @@ pub(crate) fn unzip(source: &Path, dir: &Path, files: &[&str]) -> io::Result<()>
         trailer[4..].copy_from_slice(&header[24..28]);
         let stream = prefix
             .as_slice()
-            .chain((&mut input).take(packed))
+            .chain((&mut *input).take(packed))
             .chain(trailer.as_slice());
         let mut decoder = GzipReader::new(stream, 65536)?.take(raw + 1);
         if io::copy(&mut decoder, &mut writer)? != raw {
             return Err(bad());
         }
-        writer.flush()?;
-        input.seek(SeekFrom::Start(next))?;
+
+        writer.flush()
     }
-    Ok(())
+}
+
+/// Extract the fixed set of table components needed by STRTableFile.open.
+/// Destinations always come from the caller's flat allowlist. In particular
+/// an archive member cannot select a destination path or replace another file.
+pub(crate) fn unzip(source: &Path, dir: &Path, files: &[&str]) -> io::Result<()> {
+    visitEntries(&mut File::open(source)?, |input, name, entry| {
+        let Some(&file) = files.iter().find(|f| f.as_bytes() == name) else {
+            return Ok(());
+        };
+        if Path::new(file).file_name() != Some(std::ffi::OsStr::new(file)) {
+            return Err(bad());
+        }
+        entry.copyTo(input, &name, || {
+            File::create_new(dir.join(file)).map(BufWriter::new)
+        })
+    })
+}
+
+/// RampedHaplotypeCaller reads by member name, with the first occurrence
+/// winning as in ZipFile.entries(). Only opened members are decompressed.
+pub(crate) struct ZipFile {
+    input: File,
+    entries: std::collections::HashMap<Vec<u8>, ZipEntry>,
+}
+impl ZipFile {
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
+        let mut input = File::open(path)?;
+        let mut entries = std::collections::HashMap::new();
+        visitEntries(&mut input, |_, name, entry| {
+            entries.entry(name).or_insert(entry);
+            Ok(())
+        })?;
+        Ok(Self { input, entries })
+    }
+    pub(crate) fn copyTo(&mut self, name: &str, out: impl Write) -> io::Result<()> {
+        let entry = self
+            .entries
+            .get(name.as_bytes())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no such: {name}")))?;
+        entry.copyTo(&mut self.input, name.as_bytes(), || Ok(out))
+    }
 }
 use std::{
     fs::{self, File},
@@ -203,10 +260,7 @@ fn size32(n: u64) -> io::Result<u32> {
     Ok(n as u32)
 }
 pub(crate) fn zip(source: &Path, destination: File) -> io::Result<()> {
-    let mut out = BufWriter::new(destination);
-    let mut central = Vec::new();
-    let mut count = 0u16;
-    let mut offset = 0u64;
+    let mut zip = ZipOutputStream::new(destination);
     for item in fs::read_dir(source)? {
         let entry = item?;
         if !entry.file_type()?.is_file() {
@@ -216,9 +270,38 @@ pub(crate) fn zip(source: &Path, destination: File) -> io::Result<()> {
             .file_name()
             .into_string()
             .map_err(|_| io::ErrorKind::InvalidData)?;
-        let length = u16::try_from(name.len()).map_err(|_| io::ErrorKind::InvalidData)?;
-        let mut input = File::open(entry.path())?;
+        let input = File::open(entry.path())?;
         size32(input.metadata()?.len())?;
+        zip.addEntry(&name, input)?;
+    }
+    zip.close()
+}
+
+/// Sequential ZIP32 output, also used for RampedHaplotypeCaller. The caller
+/// controls entry order. Data and descriptors are emitted before the next entry.
+pub(crate) struct ZipOutputStream {
+    out: BufWriter<File>,
+    central: Vec<u8>,
+    count: u16,
+    offset: u64,
+}
+impl ZipOutputStream {
+    pub(crate) fn new(destination: File) -> Self {
+        Self {
+            out: BufWriter::new(destination),
+            central: Vec::new(),
+            count: 0,
+            offset: 0,
+        }
+    }
+    pub(crate) fn addEntry(&mut self, name: &str, mut input: impl Read) -> io::Result<()> {
+        let Self {
+            out,
+            central,
+            count,
+            offset,
+        } = self;
+        let length = u16::try_from(name.len()).map_err(|_| io::ErrorKind::InvalidData)?;
         let time = dosTime().to_le_bytes();
         let common = [20, 0, 8, 8, 8, 0];
         out.write_all(b"PK\x03\x04")?;
@@ -230,7 +313,7 @@ pub(crate) fn zip(source: &Path, destination: File) -> io::Result<()> {
         out.write_all(name.as_bytes())?;
         let mut encoder = GzipWriter::new(
             DeflateEntry {
-                writer: &mut out,
+                writer: out,
                 skip: 10,
                 trailer: [0; 8],
                 used: 0,
@@ -256,19 +339,28 @@ pub(crate) fn zip(source: &Path, destination: File) -> io::Result<()> {
         central.extend_from_slice(&sizes);
         central.extend_from_slice(&length.to_le_bytes());
         central.extend_from_slice(&[0; 12]);
-        central.extend_from_slice(&size32(offset)?.to_le_bytes());
+        central.extend_from_slice(&size32(*offset)?.to_le_bytes());
         central.extend_from_slice(name.as_bytes());
-        offset += 30 + u64::from(length) + u64::from(packed) + 16;
-        count = count.checked_add(1).ok_or(io::ErrorKind::Unsupported)?;
+        *offset += 30 + u64::from(length) + u64::from(packed) + 16;
+        *count = count.checked_add(1).ok_or(io::ErrorKind::Unsupported)?;
+        Ok(())
     }
-    let start = size32(offset)?;
-    out.write_all(&central)?;
-    out.write_all(b"PK\x05\x06")?;
-    out.write_all(&[0; 4])?;
-    out.write_all(&count.to_le_bytes())?;
-    out.write_all(&count.to_le_bytes())?;
-    out.write_all(&size32(central.len() as u64)?.to_le_bytes())?;
-    out.write_all(&start.to_le_bytes())?;
-    out.write_all(&[0; 2])?;
-    out.flush()
+    pub(crate) fn close(self) -> io::Result<()> {
+        let Self {
+            mut out,
+            central,
+            count,
+            offset,
+        } = self;
+        let start = size32(offset)?;
+        out.write_all(&central)?;
+        out.write_all(b"PK\x05\x06")?;
+        out.write_all(&[0; 4])?;
+        out.write_all(&count.to_le_bytes())?;
+        out.write_all(&count.to_le_bytes())?;
+        out.write_all(&size32(central.len() as u64)?.to_le_bytes())?;
+        out.write_all(&start.to_le_bytes())?;
+        out.write_all(&[0; 2])?;
+        out.flush()
+    }
 }

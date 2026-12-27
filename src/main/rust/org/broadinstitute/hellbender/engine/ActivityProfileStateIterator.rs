@@ -86,6 +86,9 @@ impl<'a, E: AssemblyRegionEvaluator<F>, F> ActivityProfileStateIterator<'a, E, F
     ) -> HtsResult<Self> {
         let mut libs = ContextIterator::new(readHeader, Some(intervals), None, false, None)?;
         libs.setPileupCache(true);
+        if evaluator.needsActivityReads() {
+            libs.enableActivityReads();
+        }
         let mut result = Self {
             reference,
             features,

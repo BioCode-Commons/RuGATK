@@ -115,3 +115,25 @@ impl Locatable for SimpleCount {
     fn getEnd(&self) -> i32 { self.getEnd() }
     fn contains(&self, other: &SimpleInterval) -> bool { self.interval.contains(Some(other)) }
 }
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+impl SimpleCount {
+    pub fn fromNamedFeature(
+        feature: &impl ruhtsjdk::htsjdk::tribble::NamedFeature,
+    ) -> HtsResult<Self> {
+        use rupicard_jdk::java::lang::{integer, j_str::JStr};
+        let name = feature.getName().map(JStr::from);
+        let count = integer::parseInt(name.as_ref()).map_err(|_| {
+            illegalArgument(format!(
+                "Error parsing name into integer for feature at {}:{}-{}.",
+                feature.getContig().unwrap_or("null"), feature.getStart(), feature.getEnd()
+            ))
+        })?;
+        let interval = SimpleInterval::new(
+            feature.getContig(),
+            feature.getStart(),
+            feature.getEnd(),
+        ).map_err(|e| illegalArgument(e.message))?;
+        Self::new(Some(interval), count)
+    }
+}

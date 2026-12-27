@@ -10,10 +10,20 @@ pub(super) trait GenotypeAnnotation: VariantAnnotation {
 
 pub(super) fn annotateGenotypes(vc: VC, annotations: &mut [Box<dyn GenotypeAnnotation>]) -> HtsResult<VC> {
     if annotations.is_empty() { return Ok(vc); }
+    annotateGenotypesWith(vc, |vc, gt, gb| {
+        for annot in &mut *annotations { annot.annotate(vc, gt, gb)?; }
+        Ok(())
+    })
+}
+
+pub(super) fn annotateGenotypesWith(
+    vc: VC,
+    mut annotate: impl FnMut(&VC, &Genotype, &mut GenotypeBuilder) -> HtsResult<()>,
+) -> HtsResult<VC> {
     let mut genotypes = Vec::with_capacity(vc.getNSamples() as usize);
     for gt in vc.getGenotypes().iterator().map_err(internal)? {
         let mut gb = GenotypeBuilder::fromGenotype(gt);
-        for annot in &mut *annotations { annot.annotate(&vc, gt, &mut gb)?; }
+        annotate(&vc, gt, &mut gb)?;
         genotypes.push(Arc::new(gb.make()));
     }
     let mut builder = Builder::fromOwnedVariant(vc);

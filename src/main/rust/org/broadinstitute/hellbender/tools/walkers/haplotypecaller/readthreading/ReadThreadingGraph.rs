@@ -1,14 +1,14 @@
 //! GATK's non-junction read-threading graph.
 #![allow(non_snake_case)]
+use crate::base_vertex::GraphContext;
 use crate::{
     abstract_read_threading_graph::SequenceForKmers,
     base_graph::BaseGraph,
+    failure::{Failure, HtsResult},
     kmer::Kmer,
     multi_de_bruijn_vertex::MultiDeBruijnVertex,
-    reference_types::{Failure, HtsResult},
     seq_vertex::SeqVertex,
 };
-use jni::JNIEnv;
 use std::{
     collections::{HashMap, HashSet},
     fmt,
@@ -34,11 +34,11 @@ impl Deref for ReadThreadingGraph {
     }
 }
 impl ReadThreadingGraph {
-    pub fn new(env: &mut JNIEnv, kmerSize: i32) -> HtsResult<Self> {
+    pub fn new(env: &mut GraphContext, kmerSize: i32) -> HtsResult<Self> {
         Self::withOptions(env, kmerSize, 6, 1)
     }
     pub fn withOptions(
-        env: &mut JNIEnv,
+        env: &mut GraphContext,
         kmerSize: i32,
         minBaseQualityToUseInAssembly: i8,
         numPruningSamples: i32,
@@ -104,7 +104,7 @@ impl ReadThreadingGraph {
         }
         Ok(out)
     }
-    pub fn toSequenceGraph(&mut self, env: &mut JNIEnv) -> HtsResult<BaseGraph<SeqVertex>> {
+    pub fn toSequenceGraph(&mut self, env: &mut GraphContext) -> HtsResult<BaseGraph<SeqVertex>> {
         self.buildGraphIfNecessary(env)?;
         self.graph.toSequenceGraph(env)
     }

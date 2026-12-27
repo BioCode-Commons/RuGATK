@@ -29,7 +29,7 @@ use ruhtsjdk::htsjdk::{
             writer::VariantContextWriter, Allele, GenotypeBuilder, GenotypeLikelihoods,
             GenotypesContext, VariantContext as VC, VariantContextBuilder,
         },
-        vcf::{VCFFileReader, VCFHeader, VCFReader, VCFStandardHeaderLines, VCFUtils},
+        vcf::{VCFConstants, VCFFileReader, VCFHeader, VCFReader, VCFStandardHeaderLines, VCFUtils},
     },
 };
 use rupicard_barclay::argparser::command_line_argument_parser::{
@@ -53,11 +53,27 @@ const FIELDS: &[Spec<'static>] = &[
     Spec::new("call-genotypes", "", true, false),
     ARGUMENT,
     Spec::new("ignore-variants-starting-outside-interval", "", true, false),
+    Spec::new("combine-variants-distance", "", false, false),
+    Spec::new("max-variants-per-shard", "", false, false),
+    Spec::new("max-distance", "", false, false),
+    Spec::new("ref-padding", "", false, false),
     Spec::new("variant", "V", false, true).required().taggable(),
     Spec::new("annotation", "A", false, true),
     Spec::new("annotations-to-exclude", "AX", false, true),
     Spec::new("annotation-group", "G", false, true),
+    #[cfg(not(feature = "htsjdk-jni"))]
+    Spec::new("flow-order-for-annotations", "", false, true),
+    Spec::new("assembly-complexity-reference-mode", "", true, false),
+    // CombineGVCFs combines raw MQ. Only finalization consults this flag.
+    Spec::new("allow-old-rms-mapping-quality-annotation-data", "", true, false),
+    Spec::new("dirichlet-prior-pseudo-count", "", false, false),
+    Spec::new("dirichlet-keep-prior-in-count", "", true, false),
+    Spec::new("pseudo-count-weight-decay-rate", "", false, false),
     Spec::new("disable-tool-default-annotations", "", true, false),
+    Spec::new("enable-all-annotations", "", true, false),
+    Spec::new("founder-id", "founder-id", false, true),
+    Spec::new("denovo-parent-gq-threshold", "", false, false),
+    Spec::new("denovo-depth-threshold", "", false, false),
     Spec::new("reference", "R", false, false)
         .required()
         .taggable(),
@@ -84,8 +100,13 @@ struct CombineGVCFs<'a> {
     merger: ReferenceConfidenceVariantContextMerger<'a>,
     multipleAtWhichToBreakBands: i32,
     makeGenotypeCalls: bool,
+    referenceWindowPadding: i32,
     noCalls: Arc<[Allele]>,
     active: Vec<VC>,
+    // For distance-based grouping several open blocks can belong to one
+    // sample. Java removes its name as soon as any of those blocks closes.
+    // It only repopulates the set after evaluating okayToSkipThisSite.
+    samples: Option<HashSet<Option<String>>>,
     prevPos: Option<(String, i32)>,
     refAfterPrevPos: u8,
     seen: bool,
@@ -126,17 +147,80 @@ fn isUnmixedMnpIgnoringNonRef(vc: &VC) -> bool {
 }
 
 impl CombineGVCFs<'_> {
-    fn apply(&mut self, group: &mut Vec<VC>) -> HtsResult<()> {
+    fn apply(
+        &mut self,
+        group: &mut Vec<VC>,
+        drivers: &[usize],
+        names: &[String],
+        next: Option<(usize, &VC)>,
+    ) -> HtsResult<()> {
         let Some(first) = group.first() else {
             return Ok(());
         };
         self.seen = true;
         let contig = first.getContig();
         let start = first.getStart();
+        let groupedFailure = |class: &str, reason: String| {
+            let Some((source, current)) = next else {
+                return if class == "org.broadinstitute.hellbender.exceptions.UserException$BadInput" {
+                    user(reason)
+                } else {
+                    crate::failure::Failure(3, format!("{class}: {reason}"))
+                };
+            };
+            let record = crate::multi_variant_data_source_native::describe(current, &names[source]);
+            crate::failure::Failure(3, format!(
+                "org.broadinstitute.hellbender.exceptions.GATKException: Exception thrown at {}:{} {}\nCaused by: {}: {}",
+                current.getContig(), current.getStart(), record, class, reason,
+            ))
+        };
+        // MultiVariantWalker evaluates a completed group while visiting the
+        // first record of the next group. Errors raised during merging are
+        // therefore attributed to that next record. After traversal there is
+        // no enclosing apply() to wrap the original UserException.
+        let mergeFailure = |failure: crate::failure::Failure| {
+            if failure.0 == 2 && next.is_some() {
+                groupedFailure("org.broadinstitute.hellbender.exceptions.UserException", failure.1)
+            } else if let Some(message) = failure.1.strip_prefix("htsjdk.samtools.util.RuntimeIOException: ") {
+                groupedFailure("htsjdk.samtools.util.RuntimeIOException", message.to_owned())
+            } else {
+                failure
+            }
+        };
+        let padding = self.referenceWindowPadding;
+        if padding < 0 {
+            return Err(groupedFailure(
+                "org.broadinstitute.hellbender.exceptions.GATKException",
+                "Reference window starts after the current interval".into(),
+            ));
+        }
+        // makeSpanningReferenceContext expands both ends, then
+        // mergeWithNewVCs copies bases starting at window offset one.
+        let firstBase = if padding == 1 {
+            Some(start)
+        } else {
+            let left = start.wrapping_sub(padding).max(1);
+            let end = group.iter().map(VC::getEnd).max().unwrap_or(start);
+            let length = self.dictionary.getSequence(contig)
+                .ok_or("Missing sequence in reference")?.getSequenceLength();
+            let right = end.wrapping_add(padding).min(length);
+            if right < left {
+                return Err(groupedFailure("java.lang.IllegalArgumentException", format!(
+                    "Invalid interval. Contig:{contig} start:{left} end:{right}",
+                )));
+            }
+            (left < right).then(|| left + 1)
+        };
         let mut samples = IncomingSamples::default();
-        for vc in group.iter() {
+        for (vc, &driver) in group.iter().zip(drivers) {
             if isUnmixedMnpIgnoringNonRef(vc) {
-                return Err(user(format!("Bad input: Combining gVCFs containing MNPs is not supported. {} contained a MNP at {}:{:3}",vc.getSource().unwrap_or("null"),vc.getContig(),vc.getStart())));
+                let reason = format!(
+                    "Bad input: Combining gVCFs containing MNPs is not supported. {} contained a MNP at {}:{:3}",
+                    names[driver], vc.getContig(), vc.getStart(),
+                );
+                return Err(groupedFailure(
+                    "org.broadinstitute.hellbender.exceptions.UserException$BadInput", reason,
+                ));
             }
             for genotype in vc.getGenotypes().iterator().map_err(internal)? {
                 samples.insert(genotype.getSampleName());
@@ -150,17 +234,33 @@ impl CombineGVCFs<'_> {
                 .filter(|(c, _)| c == chr)
                 .map_or(head.getStart(), |(_, p)| *p);
             if chr == contig {
-                self.createIntermediateVariants(contig, last, start - 1)?;
+                if start <= last {
+                    return Err(groupedFailure("java.lang.IllegalArgumentException", format!(
+                        "Invalid interval. Contig:{contig} start:{last} end:{}", start - 1,
+                    )));
+                }
+                self.createIntermediateVariants(contig, last, start - 1).map_err(mergeFailure)?;
             } else {
                 let end = self.active.iter().map(VC::getEnd).max().unwrap_or(last);
-                self.createIntermediateVariants(&chr.to_owned(), last, end)?;
+                self.createIntermediateVariants(&chr.to_owned(), last, end).map_err(mergeFailure)?;
             }
         }
         if start > 1 && !self.okayToSkipThisSite(start, &samples)? {
-            let base = self.reference.getBase(contig, start)?;
-            self.endPreviousStates(contig, start - 1, base, base, Some(&samples))?;
+            let offset = firstBase.ok_or_else(|| groupedFailure(
+                "java.lang.ArrayIndexOutOfBoundsException",
+                "Index 0 out of bounds for length 0".into(),
+            ))?;
+            let base = self.reference.getBase(contig, offset)?;
+            self.endPreviousStates(contig, start - 1, base, base, Some(&samples)).map_err(mergeFailure)?;
         }
         self.active.append(group);
+        if let Some(names) = &mut self.samples {
+            for vc in &self.active {
+                for g in vc.getGenotypes().iterator().map_err(internal)? {
+                    names.insert(g.getSampleName().map(str::to_owned));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -171,6 +271,9 @@ impl CombineGVCFs<'_> {
             .is_some_and(|(_, pos)| *pos == start - 1)
         {
             return Ok(false);
+        }
+        if let Some(names) = &self.samples {
+            return Ok(!names.iter().any(|name| samples.contains(name.as_deref())));
         }
         for vc in &self.active {
             if vc
@@ -315,6 +418,11 @@ impl CombineGVCFs<'_> {
                         None => false,
                     })
             {
+                if let Some(names) = &mut self.samples {
+                    for g in vc.getGenotypes().iterator().map_err(internal)? {
+                        names.remove(&g.getSampleName().map(str::to_owned));
+                    }
+                }
                 continue;
             }
             if keep != i {
@@ -413,12 +521,26 @@ impl CombineGVCFs<'_> {
 }
 
 fn execute(args: &ParsedArguments) -> HtsResult<()> {
-    let (annotations, alleleDepths) = makeVariantAnnotations(
+    let shardSize = crate::sharding_vcf_writer_native::maxVariantsPerShard(
+        args.get("max-variants-per-shard"),
+    )?;
+    crate::gatk_annotation_plugin_native::validateJointArguments(args)?;
+    let grouping = crate::multi_variant_walker_grouped_on_start::Grouping::new(args)?;
+    let (annotations, genotypes) = makeVariantAnnotations(
         args.values("annotation-group"),
         args.values("annotation"),
         args.values("annotations-to-exclude"),
         enabled(args, "disable-tool-default-annotations", false),
+        enabled(args, "enable-all-annotations", false),
         |name| user(format!("Unsupported annotation or annotation group for CombineGVCFs: {name}")),
+    )?;
+    #[cfg(not(feature = "htsjdk-jni"))]
+    crate::genotype_gvcfs_native::validateFounders(
+        args.values("founder-id"), &annotations, genotypes,
+    )?;
+    #[cfg(not(feature = "htsjdk-jni"))]
+    crate::genotype_gvcfs_native::establishFlowOrder(
+        args.values("flow-order-for-annotations"), &annotations, genotypes,
     )?;
     let mut multiple = args
         .get(BREAK_BANDS)
@@ -428,11 +550,14 @@ fn execute(args: &ParsedArguments) -> HtsResult<()> {
     if enabled(args, "convert-to-base-pair-resolution", false) {
         multiple = 1;
     }
-    if enabled(args, "input-is-somatic", false) {
+    let somatic = enabled(args, "input-is-somatic", false);
+    #[cfg(feature = "htsjdk-jni")]
+    if somatic {
         return Err(user(
             "Combining somatic gVCFs is unsupported in this native path",
         ));
     }
+    let dropSomatic = enabled(args, "drop-somatic-filtering-annotations", false);
     let call = enabled(args, "call-genotypes", false);
     let mut reference =
         ReferenceContext::new(Path::new(args.get("reference").ok_or("Missing reference")?))?;
@@ -456,6 +581,7 @@ fn execute(args: &ParsedArguments) -> HtsResult<()> {
     let mut headers = Vec::new();
     let mut samples = Vec::new();
     let mut paths = HashSet::new();
+    let mut names = Vec::new();
     for name in args.values("variant") {
         let input = HtsPath::new(name).map_err(user)?;
         let path = input.toPath().map_err(user)?;
@@ -488,6 +614,7 @@ fn execute(args: &ParsedArguments) -> HtsResult<()> {
                 )?;
             }
         }
+        names.push(absolute.to_string_lossy().into_owned());
         samples.extend_from_slice(header.getGenotypeSamples());
         headers.push(header.clone());
         readers.push(reader);
@@ -503,18 +630,40 @@ fn execute(args: &ParsedArguments) -> HtsResult<()> {
     };
     let inputHeader = VCFHeader::fromMetaData(lines.clone());
     getDefaultToolVCFHeaderLines(&mut lines, args, "CombineGVCFs", DECLARATIONS)?;
-    lines.extend(getVCFAnnotationDescriptionsWithGenotypes(&annotations, false, alleleDepths)?);
+    lines.extend(getVCFAnnotationDescriptionsWithGenotypes(&annotations, false, genotypes)?);
+    // The merger can derive INFO/DP from sample depths even without Coverage.
+    // Only an identical INFO line satisfies the upstream LinkedHashSet.add.
+    if !annotations.contains(&crate::variant_annotator_engine_native::InfoFieldAnnotation::Coverage) {
+        let depth = VCFStandardHeaderLines::getInfoLine(VCFConstants::DEPTH_KEY).map_err(internal)?;
+        if inputHeader.getInfoHeaderLine(VCFConstants::DEPTH_KEY) != Some(depth) {
+            lines.push(depth.clone().into());
+        }
+    }
     // CombineGVCFs declares DB in the header, but its merger only combines
     // raw annotations. It never calls annotateContext on the merged blocks.
     if dbsnp.dbsnp.is_some() {
         lines.push(VCFStandardHeaderLines::getInfoLine("DB").map_err(internal)?.clone().into());
     }
+    #[cfg(not(feature = "htsjdk-jni"))]
+    if somatic {
+        use crate::reference_confidence_variant_context_merger_native::STANDARD_MUTECT_INFO_FIELDS_FOR_FILTERING;
+        use crate::gatk_vcf_header_lines_native::getEquivalentFormatHeaderLine;
+        lines.push(VCFStandardHeaderLines::getFormatLine(
+            ruhtsjdk::htsjdk::variant::vcf::VCFConstants::GENOTYPE_FILTER_KEY,
+        ).map_err(internal)?.clone().into());
+        if !dropSomatic {
+            for &key in STANDARD_MUTECT_INFO_FIELDS_FOR_FILTERING {
+                lines.push(getEquivalentFormatHeaderLine(key)?.into());
+            }
+        }
+    }
     let header = VCFHeader::fromMetaDataAndSamples(lines, samples).map_err(internal)?;
     let mut writer =
-        VariantWalkerBase::createVCFWriterWithDictionary(
+        VariantWalkerBase::createVCFWriterWithShardLimit(
             args,
             &mut Some(dict.clone()),
             args.get("output").unwrap(),
+            shardSize,
         )?;
     let status = writer
         .writeHeader(&header)
@@ -529,25 +678,40 @@ fn execute(args: &ParsedArguments) -> HtsResult<()> {
                     &inputHeader,
                     &annotations,
                     call,
-                ),
+                ).withSomaticMerge(somatic, dropSomatic),
                 multipleAtWhichToBreakBands: multiple,
                 makeGenotypeCalls: call,
+                referenceWindowPadding: grouping.referenceWindowPadding,
                 noCalls: Arc::from([]),
                 active: Vec::new(),
+                samples: grouping.spansMultipleStarts().then(HashSet::new),
                 prevPos: None,
                 refAfterPrevPos: 0,
                 seen: false,
             };
-            crate::multi_variant_data_source_native::getMergedIteratorFromDataSources(
+            crate::multi_variant_data_source_native::getMergedIteratorWithNext::<_, true>(
                 &mut readers,
                 &dict,
                 intervals,
                 enabled(args, "ignore-variants-starting-outside-interval", false),
-                |group| state.apply(group),
+                |first, last, current| grouping.startsNewGroup(first, last, current),
+                |_, record| record,
+                |group, drivers, next| state.apply(group, drivers, &names, next),
             )?;
             state.onTraversalSuccess()
         });
-    let closed = writer.close().map_err(internal);
+    let closed = writer.close().map_err(|err| {
+        if shardSize == 0 {
+            if let Ok(path) = HtsPath::new(args.get("output").unwrap()) {
+                if let Ok(path) = path.toPath() {
+                    return internal(crate::sharding_vcf_writer_native::ShardingVCFWriter::fileError(
+                        err, path.display().to_string(), true,
+                    ));
+                }
+            }
+        }
+        internal(err)
+    });
     status?;
     closed?;
     for mut reader in readers {

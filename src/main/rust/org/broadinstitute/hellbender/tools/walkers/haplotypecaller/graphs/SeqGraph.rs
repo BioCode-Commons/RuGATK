@@ -1,13 +1,13 @@
 //! Linear-chain compression for sequence vertices.
 #![allow(non_snake_case)]
 use crate::{
-    base_graph::BaseGraph, kmer::invalid, reference_types::HtsResult, seq_vertex::SeqVertex,
+    base_graph::BaseGraph, kmer::invalid, failure::HtsResult, seq_vertex::SeqVertex,
 };
-use jni::JNIEnv;
+use crate::base_vertex::GraphContext;
 pub type SeqGraph = BaseGraph<SeqVertex>;
 
 impl SeqGraph {
-    pub fn zipLinearChains(&mut self, env: &mut JNIEnv) -> HtsResult<bool> {
+    pub fn zipLinearChains(&mut self, env: &mut GraphContext) -> HtsResult<bool> {
         // Snapshot starts before changing degrees. Each merge is visible to
         // the next trace, but dense Rust indices stay stable until the end.
         let starts: Vec<_> = (0..self.vertices.len())
@@ -59,7 +59,7 @@ impl SeqGraph {
     }
     fn mergeLinearChainVertex(
         &mut self,
-        env: &mut JNIEnv,
+        env: &mut GraphContext,
         chain: &[usize],
         live: &mut Vec<bool>,
     ) -> HtsResult<Option<usize>> {
@@ -98,7 +98,7 @@ impl SeqGraph {
         self.removeLinearChain(env, chain, live)?;
         Ok(Some(added))
     }
-    fn mergeLinearChainVertices(&self, env: &mut JNIEnv, chain: &[usize]) -> HtsResult<SeqVertex> {
+    fn mergeLinearChainVertices(&self, env: &mut GraphContext, chain: &[usize]) -> HtsResult<SeqVertex> {
         let mut bases = Vec::with_capacity(
             chain
                 .iter()
@@ -114,15 +114,15 @@ impl SeqGraph {
 
 use crate::{
     merge_common_suffices::MergeCommonSuffices, merge_diamonds::MergeDiamonds,
-    merge_tails::MergeTails, reference_types::Failure, split_common_suffices::SplitCommonSuffices,
+    merge_tails::MergeTails, failure::Failure, split_common_suffices::SplitCommonSuffices,
     vertex_based_transformer::VertexBasedTransformer,
 };
 const MAX_REASONABLE_SIMPLIFICATION_CYCLES: i32 = 100;
 impl SeqGraph {
-    pub fn simplifyGraph(&mut self, env: &mut JNIEnv) -> HtsResult<()> {
+    pub fn simplifyGraph(&mut self, env: &mut GraphContext) -> HtsResult<()> {
         self.simplifyGraphWithLimit(env, i32::MAX)
     }
-    pub fn simplifyGraphWithLimit(&mut self, env: &mut JNIEnv, maxCycles: i32) -> HtsResult<()> {
+    pub fn simplifyGraphWithLimit(&mut self, env: &mut GraphContext, maxCycles: i32) -> HtsResult<()> {
         self.zipLinearChains(env)?;
         let mut prev = None;
         for i in 0..maxCycles {
@@ -143,7 +143,7 @@ impl SeqGraph {
         }
         Ok(())
     }
-    fn simplifyGraphOnce(&mut self, env: &mut JNIEnv) -> HtsResult<bool> {
+    fn simplifyGraphOnce(&mut self, env: &mut GraphContext) -> HtsResult<bool> {
         let mut changed = MergeDiamonds.transformUntilComplete(env, self)?;
         changed |= MergeTails.transformUntilComplete(env, self)?;
         changed |= SplitCommonSuffices::default().transformUntilComplete(env, self)?;

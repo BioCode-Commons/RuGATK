@@ -68,12 +68,16 @@ impl SimpleCountCollection {
             } else {
                 Self::readTSV(file)?
             };
-        if let Some(subset) = subset.filter(|s| !s.is_empty()) {
-            collection
-                .records
-                .retain(|r| subset.contains(r.getInterval()));
+        if let Some(subset) = subset {
+            collection.retainIntervals(subset);
         }
         Ok(collection)
+    }
+
+    pub(crate) fn retainIntervals(&mut self, subset: &HashSet<SimpleInterval>) {
+        if !subset.is_empty() {
+            self.records.retain(|r| subset.contains(r.getInterval()));
+        }
     }
 
     fn readTSV(file: &Path) -> HtsResult<Self> {

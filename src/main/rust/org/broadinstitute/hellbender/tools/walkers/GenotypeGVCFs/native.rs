@@ -1,17 +1,24 @@
-//! Germline GenotypeGVCFs with a local GenomicsDB reader and indexed FASTA.
+//! GenotypeGVCFs with a local GenomicsDB reader and indexed FASTA.
 #![allow(non_snake_case)]
 
 #[path = "command_line.rs"]
 mod command_line;
 
+#[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+use crate::tandem_repeat_native as tandem_repeat;
+
 use crate::{
     allele_frequency_calculator_native::AlleleFrequencyCalculator,
     failure::{Failure, HtsResult},
+    gatk_annotation_registry::annotation::{
+        Annotation, StandardAnnotation, StandardFlowBasedAnnotation, StandardHCAnnotation,
+        StandardMutectAnnotation, JumboGenotypeAnnotation, JumboInfoAnnotation,
+    },
     gatk_tool_native,
     gatk_variant_context_utils_native::isSpanningDeletionOnly,
     genomicsdb_options::{GenomicsDBArgumentCollection, GenomicsDBOptions},
     genotype_gvcfs_engine_native::getVariantSubsetToProcess,
-    genotype_gvcfs_header_native::setupVCFWriterWithDbsnp,
+    genotype_gvcfs_header_native::{setupVCFWriterWithDbsnp, GenotypeAnnotations},
     genotype_gvcfs_regenotype_native::{GenotypeGVCFsEngine, VariantAnnotatorEngine as Annotations},
     genotyping_engine_native::GenotypingArguments,
     interval_filtering_vcf_writer_native::{detector, IntervalFilteringVcfWriter, Mode},
@@ -88,8 +95,9 @@ fn isSelected(
     requested: &[String],
     disabled: &[String],
     disableDefaults: bool,
+    enableAll: bool,
 ) -> bool {
-    ((!disableDefaults && memberships.contains(&"StandardAnnotation"))
+    (enableAll || (!disableDefaults && StandardAnnotation::isMember(memberships))
         || groups.iter().any(|g| memberships.contains(&g.as_str()))
         || requested.iter().any(|n| n == name))
         && !disabled.iter().any(|n| n == name)
@@ -102,35 +110,84 @@ pub(crate) fn makeVariantAnnotations(
     requested: &[String],
     disabled: &[String],
     disableDefaults: bool,
+    enableAll: bool,
     unsupported: impl Fn(&str) -> Failure,
-) -> HtsResult<(Vec<Info>, bool)> {
+) -> HtsResult<(Vec<Info>, GenotypeAnnotations)> {
     use crate::as_standard_annotation::MEMBERS;
     use Info::*;
     crate::gatk_annotation_plugin_native::validateAndResolvePlugins(requested, disabled, groups)?;
     for group in groups {
-        if !matches!(group.as_str(), "StandardAnnotation" | "AS_StandardAnnotation") {
+        // Apply individual exclusions before deciding whether a requested
+        // group still contains annotations that need unavailable evidence.
+        if !matches!(group.as_str(), StandardAnnotation::NAME | "AS_StandardAnnotation"
+            | StandardHCAnnotation::NAME | StandardMutectAnnotation::NAME
+            | StandardFlowBasedAnnotation::NAME | JumboInfoAnnotation::NAME
+            | JumboGenotypeAnnotation::NAME | "ReducibleAnnotation" | "GenotypeAnnotation"
+            | "AlleleSpecificAnnotation" | "InfoFieldAnnotation" | "VariantAnnotation") {
             return Err(unsupported(group));
         }
     }
     let mut selected = Vec::new();
-    let mut alleleDepths = false;
+    let mut genotypes = GenotypeAnnotations::default();
     // The registry is in the same simple-class-name order as Java's
     // TreeSet. Group membership is applied before individual exclusions.
     for &(name, memberships) in crate::gatk_annotation_registry::ANNOTATIONS {
-        if !isSelected(name, memberships, groups, requested, disabled, disableDefaults) {
+        if !isSelected(name, memberships, groups, requested, disabled, disableDefaults, enableAll) {
             continue;
+        }
+        #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+        if JumboInfoAnnotation::isMember(memberships) {
+            match name {
+                "AssemblyComplexity" => genotypes.assemblyComplexity = true,
+                "HaplotypeFilteringAnnotation" => genotypes.haplotypeFiltering = true,
+                _ => return Err(unsupported(name)),
+            }
+            continue;
+        }
+        #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+        if StandardMutectAnnotation::isMember(memberships) {
+            let field = match name {
+                "AS_StrandBiasMutectAnnotation" => Some(&mut genotypes.asStrandBias),
+                "BaseQuality" => Some(&mut genotypes.baseQuality),
+                "FragmentDepthPerAlleleBySample" => Some(&mut genotypes.fragmentDepth),
+                "FragmentLength" => Some(&mut genotypes.fragmentLength),
+                "MappingQuality" => Some(&mut genotypes.mappingQuality),
+                "OrientationBiasReadCounts" => Some(&mut genotypes.orientationBias),
+                "ReadPosition" => Some(&mut genotypes.readPosition),
+                "StrandBiasBySample" => Some(&mut genotypes.keepSB),
+                "TandemRepeat" => Some(&mut genotypes.tandemRepeat),
+                _ => None,
+            };
+            if let Some(field) = field {
+                *field = true;
+                continue;
+            }
         }
         let info = match name {
             "BaseQualityRankSumTest" => BaseQualityRankSumTest,
             "ChromosomeCounts" => ChromosomeCounts,
             "Coverage" => Coverage,
             "DepthPerAlleleBySample" => {
-                alleleDepths = true;
+                genotypes.alleleDepths = true;
+                continue;
+            }
+            "DepthPerSampleHC" => {
+                // GenotypeGVCFs and CombineGVCFs supply null read likelihoods.
+                // DepthPerSampleHC.annotate then leaves the genotype unchanged.
+                genotypes.sampleDepth = true;
                 continue;
             }
             "ExcessHet" => ExcessHet,
             "FisherStrand" => FisherStrand,
             "InbreedingCoeff" => InbreedingCoeff,
+            #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+            "IndelClassify" => IndelClassify,
+            #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+            "IndelLength" => IndelLength,
+            #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+            name if genotypes.flow.select(name) => continue,
+            #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+            name if genotypes.extra.select(name) => continue,
             "MappingQualityRankSumTest" => MappingQualityRankSumTest,
             "QualByDepth" => QualByDepth,
             "RMSMappingQuality" => RMSMappingQuality,
@@ -143,7 +200,49 @@ pub(crate) fn makeVariantAnnotations(
         };
         selected.push(info);
     }
-    Ok((selected, alleleDepths))
+    Ok((selected, genotypes))
+}
+
+/// Check the actual resolved annotations after exclusions. The return value
+/// indicates that a caller needs the founder subset for genotype statistics.
+#[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+pub(crate) fn validateFounders(
+    names: &[String], annotations: &[Info], genotypes: GenotypeAnnotations,
+) -> HtsResult<bool> {
+    if names.is_empty() { return Ok(false); }
+    let stats = annotations.iter().any(|a| matches!(a, Info::ExcessHet | Info::InbreedingCoeff));
+    if !genotypes.extra.validateFounderArguments() && !stats {
+        return Err(Failure(1, concat!(
+            "Pedigree argument \"pedigree\" or \"founder-id\" was specified without a pedigree annotation ",
+            "being requested, (eg: InbreedingCoeff, ExcessHet, PossibleDeNovo, TransmittedSingleton))"
+        ).into()));
+    }
+    Ok(stats)
+}
+
+/// The joint callers have no read groups supplying likelihoods. The first
+/// unqualified order is used, falling back to the default at annotation time.
+#[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+pub(crate) fn establishFlowOrder<'a>(
+    orders: &'a [String], annotations: &[Info], genotypes: GenotypeAnnotations,
+) -> HtsResult<Option<&'a str>> {
+    if !orders.is_empty() && !genotypes.flow.needsRef() &&
+        !annotations.iter().any(|x| matches!(x, Info::IndelLength | Info::IndelClassify))
+    {
+        // FlowAnnotatorBase subclasses in GATKAnnotationPluginDescriptor
+        // discovery order (the same order used by FlowAnnotatorBase.rs).
+        let examples = [
+            "HmerIndelLength", "HmerMotifs", "GcContent", "IndelLength",
+            "VariantType", "IndelClassify", "HmerIndelNuc", "CycleSkipStatus",
+        ];
+        return Err(Failure(1, format!(
+            "Flow argument \"flow-order-for-annotations\" was specified without a flow based annotation being requested, (eg: {}))",
+            examples.join(", ")
+        )));
+    }
+    // String.split(":") drops trailing empty components.
+    Ok(orders.iter().map(|s| s.trim_end_matches(':'))
+        .find(|s| !s.contains(':')))
 }
 
 fn getAnnotationsToKeep(args: &JointArguments) -> HtsResult<Vec<String>> {
@@ -161,6 +260,7 @@ fn getAnnotationsToKeep(args: &JointArguments) -> HtsResult<Vec<String>> {
                 args.values("annotation"),
                 args.values("annotations-to-exclude"),
                 args.get("disable-tool-default-annotations") == Some("true"),
+                args.get("enable-all-annotations") == Some("true"),
             )
         });
         if !selected {
@@ -168,8 +268,9 @@ fn getAnnotationsToKeep(args: &JointArguments) -> HtsResult<Vec<String>> {
                 "Requested --keep-specific-combined-raw-annotation: {name} was not found in annotation list. Was it excluded with --annotations-to-exclude or not provided with --annotation?"
             )));
         }
-        // VariantAnnotatorEngine asks for getKeyNames(), which can differ
-        // from getRawKeyNames() even for reducible annotations.
+        // VariantAnnotatorEngine asks each selected VariantAnnotation for
+        // getKeyNames(), not its raw keys. Even a FORMAT annotation can
+        // select an INFO value with the same name (for example AF or DP).
         let names: &[&str] = match name.as_str() {
             "AS_BaseQualityRankSumTest" => &[AS_BASE_QUAL_RANK_SUM_KEY],
             "AS_FisherStrand" => &[AS_FISHER_STRAND_KEY],
@@ -178,20 +279,55 @@ fn getAnnotationsToKeep(args: &JointArguments) -> HtsResult<Vec<String>> {
             "AS_QualByDepth" => &[AS_QUAL_BY_DEPTH_KEY],
             "AS_RMSMappingQuality" => &[AS_RMS_MAPPING_QUALITY_KEY],
             "AS_ReadPosRankSumTest" => &[AS_READ_POS_RANK_SUM_KEY],
+            "AS_StrandBiasMutectAnnotation" => &[AS_SB_TABLE_KEY],
             "AS_StrandOddsRatio" => &[AS_STRAND_ODDS_RATIO_KEY],
+            "AlleleFraction" => &[ALLELE_FRACTION_KEY],
+            "AllelePseudoDepth" => &[PSEUDO_DEPTH_KEY, PSEUDO_FRACTION_KEY],
+            "AssemblyComplexity" => &[
+                HAPLOTYPE_EQUIVALENCE_COUNTS_KEY, HAPLOTYPE_COMPLEXITY_KEY, HAPLOTYPE_DOMINANCE_KEY,
+            ],
+            "BaseQuality" => &[MEDIAN_BASE_QUALITY_KEY],
+            "BaseQualityHistogram" => &[BASE_QUAL_HISTOGRAM_KEY],
             "BaseQualityRankSumTest" => &[BASE_QUAL_RANK_SUM_KEY],
             "ChromosomeCounts" => crate::chromosome_counts_native::getKeyNames(),
-            "Coverage" => &[VCFConstants::DEPTH_KEY],
+            "ClippingRankSumTest" => &[CLIPPING_RANK_SUM_KEY],
+            "CountNs" => &[N_COUNT_KEY],
+            "Coverage" | "DepthPerSampleHC" => &[VCFConstants::DEPTH_KEY],
+            "CycleSkipStatus" => &[FLOW_CYCLESKIP_STATUS],
             "DepthPerAlleleBySample" => &[VCFConstants::GENOTYPE_ALLELE_DEPTHS],
             "ExcessHet" => &[EXCESS_HET_KEY],
             "FisherStrand" => &[FISHER_STRAND_KEY],
+            "FragmentDepthPerAlleleBySample" => &[FRAGMENT_ALLELE_DEPTHS],
+            "FragmentLength" => &[MEDIAN_FRAGMENT_LENGTH_KEY],
+            "GcContent" => &[FLOW_GC_CONTENT],
+            "GenotypeSummaries" => &[NOCALL_CHROM_KEY, GQ_MEAN_KEY, GQ_STDEV_KEY],
+            "HaplotypeFilteringAnnotation" => &[HAPLOTYPES_BEFORE_FILTERING_KEY, HAPLOTYPES_FILTERED_KEY],
+            "HmerIndelLength" => &[FLOW_HMER_INDEL_LENGTH],
+            "HmerIndelNuc" => &[FLOW_HMER_INDEL_NUC],
+            "HmerMotifs" => &[FLOW_LEFT_MOTIF, FLOW_RIGHT_MOTIF],
             "InbreedingCoeff" => &[INBREEDING_COEFFICIENT_KEY],
+            "IndelClassify" => &[FLOW_INDEL_CLASSIFY],
+            "IndelLength" => &[FLOW_INDEL_LENGTH],
+            "LikelihoodRankSumTest" => &[LIKELIHOOD_RANK_SUM_KEY],
+            "MappingQuality" => &[MEDIAN_MAPPING_QUALITY_KEY],
             "MappingQualityRankSumTest" => &[MAP_QUAL_RANK_SUM_KEY],
+            "MappingQualityZero" => &[VCFConstants::MAPPING_QUALITY_ZERO_KEY],
+            "OrientationBiasReadCounts" => &[F1R2_KEY, F2R1_KEY],
+            "OriginalAlignment" => &[ORIGINAL_CONTIG_MISMATCH_KEY],
+            "PossibleDeNovo" => &[HI_CONF_DENOVO_KEY, LO_CONF_DENOVO_KEY],
             "QualByDepth" => &[QUAL_BY_DEPTH_KEY],
             "RMSMappingQuality" => &[VCFConstants::RMS_MAPPING_QUALITY_KEY, RAW_MAPPING_QUALITY_WITH_DEPTH_KEY],
             "RawGtCount" => &[RAW_GENOTYPE_COUNT_KEY],
             "ReadPosRankSumTest" => &[READ_POS_RANK_SUM_KEY],
+            "ReadPosition" => &[MEDIAN_READ_POSITON_KEY],
+            "ReferenceBases" => &[REFERENCE_BASES_KEY],
+            "SampleList" => &[SAMPLE_LIST_KEY],
+            "StrandBiasBySample" => &[STRAND_BIAS_BY_SAMPLE_KEY],
             "StrandOddsRatio" => &[STRAND_ODDS_RATIO_KEY],
+            "TandemRepeat" => &[STR_PRESENT_KEY, REPEAT_UNIT_KEY, REPEATS_PER_ALLELE_KEY],
+            "TransmittedSingleton" => &[TRANSMITTED_SINGLETON, NON_TRANSMITTED_SINGLETON],
+            "UniqueAltReadCount" => &[AS_UNIQUE_ALT_READ_SET_COUNT_KEY],
+            "VariantType" => &[FLOW_VARIANT_TYPE],
             _ => return Err(unsupported(name)),
         };
         for &key in names {
@@ -227,7 +363,19 @@ pub(crate) fn log10(x: f64) -> f64 {
 /// Overlaps are applied at the end of annotateContext, including for
 /// hom-ref sites, before the caller cleans up the polymorphic genotypes.
 struct GermlineAnnotations<'a, W: FnMut(&str)> {
+    founders: Vec<String>,
     engine: VariantAnnotatorEngine<'a, W>,
+    reference: &'a mut ReferenceContext,
+    #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+    flow: crate::variant_annotator::flow_annotator_base::window::Selection,
+    #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+    flowOrder: Option<&'a str>,
+    #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+    tandemRepeat: bool,
+    #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+    extra: crate::variant_annotator::no_likelihoods::NoLikelihoods,
+    #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+    locus: (i32, i32),
     #[cfg(feature = "gkl-bgzf")]
     overlaps: Option<crate::variant_annotator::VariantOverlapAnnotator>,
 }
@@ -242,7 +390,27 @@ impl<W: FnMut(&str)> Annotations for GermlineAnnotations<'_, W> {
     }
 
     fn annotateContext(&mut self, vc: VariantContext, homRef: bool) -> HtsResult<VariantContext> {
-        let annotated = self.engine.annotateContext(vc, homRef)?;
+        #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+        let vc = if homRef { vc } else { self.extra.annotateGenotypes(vc)? };
+        let annotated = self.engine.annotateContextWithFounders(vc, homRef, &self.founders)?;
+        #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+        let annotated = if homRef {
+            annotated
+        } else {
+            self.extra.addInfoAnnotations(annotated, self.reference, self.locus)?
+        };
+        #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+        let annotated = if !homRef && self.tandemRepeat {
+            tandem_repeat::annotate(self.reference, self.locus, annotated)?
+        } else {
+            annotated
+        };
+        #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+        let annotated = if !homRef && self.flow.needsRef() {
+            self.flow.annotate(self.reference, self.locus, annotated, self.flowOrder)?
+        } else {
+            annotated
+        };
         #[cfg(feature = "gkl-bgzf")]
         if let Some(overlaps) = &mut self.overlaps {
             return overlaps.annotateOverlaps(annotated);
@@ -254,8 +422,9 @@ impl<W: FnMut(&str)> Annotations for GermlineAnnotations<'_, W> {
 /// Keep the calling state, random generator, and one-shot warnings across
 /// intervals. Force-output and ordinary calls use separate deletion histories.
 struct Traversal<'a, W: FnMut(&str)> {
-    reference: &'a mut ReferenceContext,
     outputHeader: &'a VCFHeader,
+    #[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+    somatic: Option<crate::genotype_gvcfs_regenotype_native::SomaticThresholds>,
     merger: ReferenceConfidenceVariantContextMerger<'a>,
     annotationEngine: GermlineAnnotations<'a, W>,
     gvcfEngine: GenotypeGVCFsEngine,
@@ -269,6 +438,7 @@ impl<W: FnMut(&str)> Traversal<'_, W> {
         &mut self,
         loc: Location<'_>,
         variants: &[VariantContext],
+        byLocus: Option<&VariantContext>,
         base: u8,
         force: bool,
         warn: &mut impl FnMut(&str),
@@ -286,15 +456,40 @@ impl<W: FnMut(&str)> Traversal<'_, W> {
         else {
             return Ok(());
         };
-        if let Some(vc) = self.gvcfEngine.regenotypeVC(
-            merged,
-            force,
-            self.outputHeader,
-            &mut self.annotationEngine,
-            warn,
-        )? {
+        // setWindow(10, 10) is relative to the input interval, even if
+        // regenotyping trims the reference or alternate alleles.
+        #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+        { self.annotationEngine.locus = (loc.start, loc.end); }
+        let mut germline = |vc| self.gvcfEngine.regenotypeVC(
+            vc, force, self.outputHeader, &mut self.annotationEngine, warn,
+        );
+        #[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+        let result = if let Some(thresholds) = self.somatic {
+            self.gvcfEngine.regenotypeSomaticVC(merged, force, self.outputHeader, thresholds)
+        } else {
+            germline(merged)
+        };
+        #[cfg(not(all(feature = "jvm-free", not(feature = "htsjdk-jni"))))]
+        let result = germline(merged);
+        if let Some(vc) = result? {
             if force || !isSpanningDeletionOnly(&vc) {
-                self.writer.add(vc).map_err(error)?;
+                self.writer.add(vc).map_err(|err| {
+                    // VariantLocusWalker.traverse wraps IllegalStateException
+                    // with the original driving record, not the merged call.
+                    use ruhtsjdk::htsjdk::variant::vcf::VCFEncoderError;
+                    let Some(cause) = err.get_ref()
+                        .and_then(|e| e.downcast_ref::<VCFEncoderError>())
+                        .filter(|e| e.className() == "java.lang.IllegalStateException")
+                    else { return error(err); };
+                    let Some(source) = byLocus.or_else(|| variants.first()) else {
+                        return error(err);
+                    };
+                    let what = if byLocus.is_some() { "first variant start " } else { "" };
+                    error(format!(
+                        "org.broadinstitute.hellbender.exceptions.GATKException: Exception thrown at {what}{}:{} {}\nCaused by: {}: {}",
+                        source.getContig(), source.getStart(), source, cause.className(), cause,
+                    ))
+                })?;
             }
         }
         Ok(())
@@ -308,11 +503,12 @@ impl<W: FnMut(&str)> Traversal<'_, W> {
     ) -> HtsResult<()> {
         let force = self.includeNonVariants
             || self.forceOutputIntervals.as_ref().is_some_and(|sites| sites.overlapsAny(&loc));
+        let first = variants.first();
         let variants = getVariantSubsetToProcess(loc.start, variants, self.includeNonVariants)?;
-        let base = self
+        let base = self.annotationEngine
             .reference
             .getBaseForInterval(loc.contig, loc.start, loc.end)?;
-        self.callRegion(loc, variants, base, force, warn)
+        self.callRegion(loc, variants, first, base, force, warn)
     }
 
     fn traverse(
@@ -327,10 +523,14 @@ impl<W: FnMut(&str)> Traversal<'_, W> {
         }
         let mut cache = GenomicsDBBCFReferenceCache::default();
         walker.traverseVariantSites(intervals, bcf, |loc, variant, header| {
-            let base = self
+            let base = self.annotationEngine
                 .reference
                 .getBaseForInterval(loc.contig, loc.start, loc.end)?;
             let Some(vc) = variant else { return Ok(()) };
+            #[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+            if self.somatic.is_some() {
+                return self.callRegion(loc, std::slice::from_ref(&vc), None, base, false, warn);
+            }
             // Only a non-emitting singleton can bypass the general merger.
             // The codec must still validate its fields and compute depth.
             let trial = if bcf {
@@ -342,7 +542,7 @@ impl<W: FnMut(&str)> Traversal<'_, W> {
             if ReferenceBlock::prepare(&vc, header, false)?.is_some() {
                 return Ok(());
             }
-            self.callRegion(loc, std::slice::from_ref(&vc), base, false, warn)
+            self.callRegion(loc, std::slice::from_ref(&vc), None, base, false, warn)
         })
     }
 }
@@ -366,6 +566,52 @@ pub fn run(args: &JointArguments) -> HtsResult<()> {
     )
 }
 
+/// FeatureManager registers GenotypeCalculationArgumentCollection.supportVariants
+/// before dbSNP and the driving variants. GenotypeGVCFsEngine does not query
+/// its records (HaplotypeCallerEngine does), but its dictionary participates
+/// in GATKTool validation. The registration can release its reader after that
+/// header is captured.
+#[cfg(feature = "gkl-bgzf")]
+fn populationDictionary(
+    args: &JointArguments,
+    options: &GenotypeOptions,
+    reference: &Path,
+    temp: Option<&Path>,
+) -> HtsResult<Option<Vec<(String, i32)>>> {
+    use crate::{feature_data_source_native::variant_track::FeatureDataSource, variant_walker::native::user};
+    use ruhtsjdk::htsjdk::variant::vcf::VCFReader;
+    let name = "population-callset";
+    let tag = args.tags(name).first().and_then(Option::as_deref);
+    let Some(raw) = args.parsed.get(name).filter(|s| tag.is_some() || *s != "null") else {
+        return Ok(None);
+    };
+    let dictionary = if let Some(workspace) = raw.strip_prefix("gendb://") {
+        if workspace.is_empty() || workspace.contains("://") {
+            return Err(unsupported("non-local population-callset workspace"));
+        }
+        let workspace = Path::new(workspace);
+        if temp.is_some() && workspace.exists() {
+            crate::genomicsdb_import_native_cli::check_genomicsdb_tmp(temp)?;
+        }
+        let db = getGenomicsDBOptions(
+            reference.to_str().ok_or_else(|| error("Invalid reference path"))?, options,
+        )?;
+        let reader = VariantLocusWalker::initializeDrivingVariants(workspace, db)?;
+        let header = reader.getHeaderForVariants();
+        reader.close()?;
+        header?.getSequenceDictionary().map_err(user)?
+    } else {
+        if raw.contains("://") && !raw.starts_with("file://") {
+            return Err(unsupported("non-local population-callset"));
+        }
+        let mut source = FeatureDataSource::new(raw, tag)?;
+        let dictionary = source.reader.getFileHeader().getSequenceDictionary();
+        source.reader.close().map_err(user)?;
+        dictionary.map_err(user)?
+    };
+    dictionary.as_ref().map(gatk_tool_native::sequences).transpose()
+}
+
 fn execute(args: &JointArguments, temp: Option<&Path>, mut mode: Mode) -> HtsResult<()> {
     let Action::Genotype(options) = &args.action else {
         return Err(unsupported("a non-genotype action"));
@@ -379,19 +625,56 @@ fn execute(args: &JointArguments, temp: Option<&Path>, mut mode: Mode) -> HtsRes
     }
     let local = workspace.is_none();
     let output = args.get("output").ok_or_else(|| error("Missing output"))?;
-    let compressed = cfg!(feature = "gkl-bgzf") && output.ends_with(".vcf.gz");
-    if output.contains("://") || !(output.ends_with(".vcf") || compressed) {
+    #[cfg(feature = "gkl-bgzf")]
+    let shardSize = crate::sharding_vcf_writer_native::maxVariantsPerShard(
+        args.parsed.get("max-variants-per-shard"),
+    )?;
+    #[cfg(not(feature = "gkl-bgzf"))]
+    let shardSize = 0;
+    let uri;
+    let pathOut = if output.starts_with("file:") {
+        use ruhtsjdk::htsjdk::io::{HtsPath, IOPath};
+        uri = HtsPath::new(output).map_err(error)?;
+        uri.toPath().map_err(error)?
+    } else if output.contains("://") {
+        return Err(unsupported("remote outputs"));
+    } else {
+        Path::new(output)
+    };
+    #[cfg(not(feature = "gkl-bgzf"))]
+    if !pathOut.to_string_lossy().ends_with(".vcf") {
         return Err(unsupported("the requested variant output format or path"));
     }
     let enabled = |name: &str| args.get(name) == Some("true");
-    let (annotations, alleleDepths) = makeVariantAnnotations(
+    let somaticInput = enabled("input-is-somatic");
+    #[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+    let somatic = somaticInput.then_some(crate::genotype_gvcfs_regenotype_native::SomaticThresholds {
+        tlodThreshold: number(args, "tumor-lod-to-emit", 3.5)?,
+        sqThreshold: number(args, "somatic-quality-threshold", 3.0)?,
+        afTolerance: number(args, "allele-fraction-error", 0.001)?,
+    });
+    crate::gatk_annotation_plugin_native::validateJointArguments(&args.parsed)?;
+    let (annotations, genotypes) = makeVariantAnnotations(
         args.values("annotation-group"),
         args.values("annotation"),
         args.values("annotations-to-exclude"),
         enabled("disable-tool-default-annotations"),
+        enabled("enable-all-annotations"),
         |name| unsupported(name),
     )?;
-    let alleleSpecific = annotations.iter().any(|a| a.isAlleleSpecific());
+    #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+    let founders = if validateFounders(args.values("founder-id"), &annotations, genotypes)? {
+        crate::pedigree_annotation_native::PedigreeAnnotation::orderedFounderIds(args.values("founder-id"))?
+    } else {
+        Vec::new()
+    };
+    #[cfg(not(feature = "gkl-bgzf"))]
+    let founders = Vec::new();
+    #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+    let flowOrder = establishFlowOrder(
+        args.values("flow-order-for-annotations"), &annotations, genotypes,
+    )?;
+    let alleleSpecific = genotypes.asStrandBias || annotations.iter().any(|a| a.isAlleleSpecific());
     let annotateDiscovered = enabled("annotate-with-num-discovered-alleles");
     let math = genotypingMath();
     let af = AlleleFrequencyCalculator::makeCalculator(
@@ -409,6 +692,10 @@ fn execute(args: &JointArguments, temp: Option<&Path>, mut mode: Mode) -> HtsRes
         Ok(dict)
     })?;
     let (path, mut reference) = opened.ok_or_else(|| error("Missing reference"))?;
+    #[cfg(feature = "gkl-bgzf")]
+    let population = populationDictionary(args, options, &path, temp)?;
+    #[cfg(not(feature = "gkl-bgzf"))]
+    let population: Option<Vec<(String, i32)>> = None;
     #[cfg(feature = "gkl-bgzf")]
     let dbsnp = crate::joint_arguments::dbsnp_argument_collection::DbsnpArgumentCollection::new(&args.parsed)?;
     let walker = if let Some(workspace) = workspace {
@@ -434,7 +721,8 @@ fn execute(args: &JointArguments, temp: Option<&Path>, mut mode: Mode) -> HtsRes
     let dbsnp_dictionary = dbsnp.getSequenceDictionary()?;
     #[cfg(not(feature = "gkl-bgzf"))]
     let dbsnp_dictionary: Option<Vec<(String, i32)>> = None;
-    let features: Vec<_> = dbsnp_dictionary.as_deref().into_iter().chain(driving.as_deref()).collect();
+    let features: Vec<_> = population.as_deref().into_iter()
+        .chain(dbsnp_dictionary.as_deref()).chain(driving.as_deref()).collect();
     inputs.validate_sequence_dictionaries(driving.as_deref(), &features)?;
     let best = inputs
         .best_available(driving.as_deref(), &features)
@@ -506,10 +794,31 @@ fn execute(args: &JointArguments, temp: Option<&Path>, mut mode: Mode) -> HtsRes
         crate::variant_annotator::VariantOverlapAnnotator::new(&args.parsed, vec![source])
     }).transpose()?;
     let header = setupVCFWriterWithDbsnp(
-        &input, &annotations, combined, alleleDepths, annotateDiscovered, metadata, args.get("dbsnp").is_some(),
+        &input, &annotations, combined, genotypes, annotateDiscovered, metadata, args.get("dbsnp").is_some(),
     )?;
     let mut builder = VariantContextWriterBuilder::new();
-    builder.setOutputPath(output).map_err(error)?.clearOptions();
+    builder.clearOptions();
+    if shardSize == 0 {
+        use ruhtsjdk::htsjdk::variant::variantcontext::writer::OutputType;
+        builder.setOutputPath(pathOut).map_err(writer_error)?;
+        // GATKVariantContextUtils.createVCFWriter lets HTSJDK select BCF
+        // and block compression. Unrecognized suffixes default to text VCF.
+        // The two common suffixes already determine the type unambiguously.
+        if !output.ends_with(".vcf.gz") && !output.ends_with(".vcf") {
+            match VariantContextWriterBuilder::determineOutputTypeFromFile(pathOut).map_err(writer_error)? {
+                OutputType::UNSPECIFIED => {
+                    if !matches!(args.verbosity, "ERROR" | "OFF") {
+                        let suffix = pathOut.file_name().and_then(|n| n.to_str())
+                            .and_then(|n| n.rsplit_once('.')).map_or("", |(_, ext)| ext);
+                        eprintln!("WARN  GATKVariantContextUtils - Can't determine output variant file format from output file extension \"{suffix}\". Defaulting to VCF.");
+                    }
+                    builder.setOutputFileType(OutputType::VCF).map_err(writer_error)?;
+                }
+                OutputType::VCF_STREAM | OutputType::BCF_STREAM => return Err(unsupported("output streams")),
+                _ => {}
+            }
+        }
+    }
     if args.get("create-output-variant-index") != Some("false") {
         let dict = if driving.as_deref() == Some(best) {
             dictionary
@@ -527,6 +836,11 @@ fn execute(args: &JointArguments, temp: Option<&Path>, mut mode: Mode) -> HtsRes
         builder.setOption(Options::DO_NOT_WRITE_GENOTYPES);
     }
     builder.setCreateMD5(enabled("create-output-variant-md5"));
+    #[cfg(feature = "gkl-bgzf")]
+    let mut unfiltered = crate::sharding_vcf_writer_native::build(
+        builder, pathOut, shardSize,
+    ).map_err(writer_error)?;
+    #[cfg(not(feature = "gkl-bgzf"))]
     let mut unfiltered = builder.build().map_err(writer_error)?;
     let mut filtered;
     let writer: &mut dyn VariantContextWriter = if mode == Mode::Anywhere {
@@ -547,11 +861,28 @@ fn execute(args: &JointArguments, temp: Option<&Path>, mut mode: Mode) -> HtsRes
         }
     };
     let mut rng = crate::utils::getRandomGenerator();
+    if somaticInput {
+        warn("Note that the Mutect2 reference confidence mode is in BETA -- the likelihoods model and output format are subject to change in subsequent versions.");
+    }
     let mut traversal = Traversal {
-        reference: &mut reference,
         outputHeader: &header,
-        merger: ReferenceConfidenceVariantContextMerger::new(&input, &annotations),
+        #[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+        somatic,
+        merger: ReferenceConfidenceVariantContextMerger::new(&input, &annotations)
+            .withSomaticMerge(somaticInput, false),
         annotationEngine: GermlineAnnotations {
+            founders,
+            reference: &mut reference,
+            #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+            flow: genotypes.flow,
+            #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+            flowOrder,
+            #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+            tandemRepeat: genotypes.tandemRepeat,
+            #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+            extra: crate::variant_annotator::no_likelihoods::NoLikelihoods::new(genotypes.extra),
+            #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+            locus: (0, 0),
             engine: VariantAnnotatorEngine {
                 infoAnnotations: &annotations,
                 keepRawCombinedAnnotations: combined,
@@ -573,7 +904,7 @@ fn execute(args: &JointArguments, temp: Option<&Path>, mut mode: Mode) -> HtsRes
                 annotateDiscovered,
             },
             options.standard_confidence_for_calling,
-            false,
+            genotypes.keepSB,
         ),
         writer,
         includeNonVariants: options.include_non_variant_sites,
@@ -589,7 +920,15 @@ fn execute(args: &JointArguments, temp: Option<&Path>, mut mode: Mode) -> HtsRes
     #[cfg(feature = "gkl-bgzf")]
     let status = status.and(traversal.annotationEngine.overlaps.as_mut()
         .map_or(Ok(()), |resource| resource.close()));
-    let close = writer.close().map_err(writer_error);
+    let close = writer.close().map_err(|err| {
+        #[cfg(feature = "gkl-bgzf")]
+        if shardSize == 0 {
+            return writer_error(crate::sharding_vcf_writer_native::ShardingVCFWriter::fileError(
+                err, pathOut.display().to_string(), true,
+            ));
+        }
+        writer_error(err)
+    });
     let close_reference = reference.close();
     status.and(close).and(close_reference).and(walker.close())
 }

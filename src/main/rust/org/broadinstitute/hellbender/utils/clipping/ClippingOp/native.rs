@@ -63,7 +63,7 @@ pub(crate) fn converted(result: HtsResult<Vec<Element>>) -> HtsResult<Cigar> {
     Ok(cigar)
 }
 
-fn position(read: &mut SAMRecord, start: i32) -> HtsResult<()> {
+pub(crate) fn position(read: &mut SAMRecord, start: i32) -> HtsResult<()> {
     let contig = read.getReferenceName();
     if start < 1 || contig == "*" || !mapped(read) {
         let name = if mapped(read) { contig } else { "null" };

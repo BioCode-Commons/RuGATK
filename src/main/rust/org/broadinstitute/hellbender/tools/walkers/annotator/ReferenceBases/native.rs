@@ -17,12 +17,22 @@ impl VariantAnnotation for ReferenceBases {
 
 impl InfoFieldAnnotation for ReferenceBases {
     fn annotate(&mut self, reference: Option<&mut ReferenceContext>, vc: &VC, info: &mut Fields) -> HtsResult<()> {
+        // VariantAnnotator requests a 100-base window around its input.
+        Self::annotateInWindow(reference, vc, 1, i32::MAX, info)
+    }
+}
+
+impl ReferenceBases {
+    pub(super) fn annotateInWindow(
+        reference: Option<&mut ReferenceContext>, vc: &VC,
+        first: i32, last: i32, info: &mut Fields,
+    ) -> HtsResult<()> {
         let mut sequence = [b'N'; REFERENCE_CONTEXT_LENGTH];
         if let Some(context) = reference {
-            // The expanded ReferenceContext always contains this subwindow.
-            // At the left edge GATK shifts it right, padding only on the right.
-            let start = (vc.getStart() - NUM_BASES_ON_EITHER_SIDE).max(1);
-            let end = start.saturating_add(REFERENCE_CONTEXT_LENGTH as i32 - 1);
+            // The caller's window can end before a trimmed allele's 21st
+            // base. GATK pads on the right without reading beyond the window.
+            let start = (vc.getStart() - NUM_BASES_ON_EITHER_SIDE).max(first);
+            let end = start.saturating_add(REFERENCE_CONTEXT_LENGTH as i32 - 1).min(last);
             let local = context.getBases(vc.getContig(), start, end)?;
             sequence[..local.len()].copy_from_slice(&local);
         }

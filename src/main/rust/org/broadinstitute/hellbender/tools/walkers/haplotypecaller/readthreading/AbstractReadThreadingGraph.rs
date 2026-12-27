@@ -1,14 +1,14 @@
 //! Sequence intake and construction shared by GATK read-threading graphs.
 //! This implementation targets the ReadThreadingGraph branch of the assembler.
 #![allow(non_snake_case)]
+use crate::base_vertex::GraphContext;
 use crate::{
+    failure::{Failure, HtsResult},
     kmer::{bounds, invalid, Kmer},
     multi_de_bruijn_vertex::MultiDeBruijnVertex as Vertex,
     multi_sample_edge::MultiSampleEdge,
     read_threading_graph::ReadThreadingGraph,
-    reference_types::{Failure, HtsResult},
 };
-use jni::JNIEnv;
 use std::rc::Rc;
 pub struct SequenceForKmers {
     pub name: String,
@@ -104,6 +104,15 @@ impl ReadThreadingGraph {
         sequence: Rc<[u8]>,
         qualities: &[u8],
     ) -> HtsResult<()> {
+        self.addReadWithSample(name, || Ok(sample), sequence, qualities)
+    }
+    pub(crate) fn addReadWithSample<'h>(
+        &mut self,
+        name: &str,
+        mut sample: impl FnMut() -> HtsResult<Option<&'h str>>,
+        sequence: Rc<[u8]>,
+        qualities: &[u8],
+    ) -> HtsResult<()> {
         let mut lastGood = -1;
         for end in 0..=sequence.len() {
             if end == sequence.len()
@@ -126,7 +135,7 @@ impl ReadThreadingGraph {
                         1,
                         false,
                     )?;
-                    self.addSegment(sample, segment)?;
+                    self.addSegment(sample()?, segment)?;
                 }
                 lastGood = -1;
             } else if lastGood == -1 {
@@ -138,7 +147,7 @@ impl ReadThreadingGraph {
     fn baseIsUsableForAssembly(&self, base: u8, qual: i8) -> bool {
         base != b'N' && qual >= self.minBaseQualityToUseInAssembly
     }
-    pub fn buildGraphIfNecessary(&mut self, env: &mut JNIEnv) -> HtsResult<()> {
+    pub fn buildGraphIfNecessary(&mut self, env: &mut GraphContext) -> HtsResult<()> {
         if self.alreadyBuilt {
             return Ok(());
         }
@@ -164,7 +173,7 @@ impl ReadThreadingGraph {
         }
         Ok(())
     }
-    fn threadSequence(&mut self, env: &mut JNIEnv, seq: &SequenceForKmers) -> HtsResult<()> {
+    fn threadSequence(&mut self, env: &mut GraphContext, seq: &SequenceForKmers) -> HtsResult<()> {
         let start = self.findStart(seq)?;
         if start < 0 {
             return Ok(());
@@ -215,7 +224,7 @@ impl ReadThreadingGraph {
     }
     fn getOrCreateKmerVertex(
         &mut self,
-        env: &mut JNIEnv,
+        env: &mut GraphContext,
         sequence: &Rc<[u8]>,
         start: i32,
     ) -> HtsResult<usize> {
@@ -232,7 +241,7 @@ impl ReadThreadingGraph {
             self.findKmer(k)
         }
     }
-    fn createVertex(&mut self, env: &mut JNIEnv, mut k: Kmer) -> HtsResult<usize> {
+    fn createVertex(&mut self, env: &mut GraphContext, mut k: Kmer) -> HtsResult<usize> {
         let vertex = Vertex::newIn(env, &self.graph.objects, k.bases(), false)?;
         let id = self.graph.addVertex(env, vertex)?;
         self.trackKmer(k, id);
@@ -240,7 +249,7 @@ impl ReadThreadingGraph {
     }
     fn extendChainByOne(
         &mut self,
-        env: &mut JNIEnv,
+        env: &mut GraphContext,
         prev: usize,
         sequence: &Rc<[u8]>,
         kmerStart: i32,
@@ -277,7 +286,7 @@ impl ReadThreadingGraph {
 impl ReadThreadingGraph {
     pub(crate) fn removeChainsAndOrphans(
         &mut self,
-        env: &mut JNIEnv,
+        env: &mut GraphContext,
         remove: &[bool],
     ) -> HtsResult<()> {
         if !remove.iter().any(|&d| d) && !self.getSources().any(|i| self.isSink(i)) {
@@ -424,7 +433,7 @@ impl ReadThreadingGraph {
     #[allow(clippy::too_many_arguments)]
     pub fn recoverDanglingTails(
         &mut self,
-        env: &mut JNIEnv,
+        env: &mut GraphContext,
         pruneFactor: i32,
         minDanglingBranchLength: i32,
         recoverAll: bool,
@@ -451,13 +460,13 @@ impl ReadThreadingGraph {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn recoverDanglingTailsWithAligner(
         &mut self,
-        env: &mut JNIEnv,
+        env: &mut GraphContext,
         pruneFactor: i32,
         minDanglingBranchLength: i32,
         recoverAll: bool,
         minMatchingBases: i32,
         mut aligner: impl FnMut(
-            &mut JNIEnv,
+            &mut GraphContext,
             &[u8],
             &[u8],
             Parameters,
@@ -496,7 +505,7 @@ impl ReadThreadingGraph {
     #[allow(clippy::too_many_arguments)]
     pub fn recoverDanglingHeads(
         &mut self,
-        env: &mut JNIEnv,
+        env: &mut GraphContext,
         pruneFactor: i32,
         minDanglingBranchLength: i32,
         recoverAll: bool,
@@ -523,13 +532,13 @@ impl ReadThreadingGraph {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn recoverDanglingHeadsWithAligner(
         &mut self,
-        env: &mut JNIEnv,
+        env: &mut GraphContext,
         pruneFactor: i32,
         minDanglingBranchLength: i32,
         recoverAll: bool,
         minMatchingBases: i32,
         mut aligner: impl FnMut(
-            &mut JNIEnv,
+            &mut GraphContext,
             &[u8],
             &[u8],
             Parameters,
@@ -557,8 +566,14 @@ impl ReadThreadingGraph {
             if self.isRefSink(alt[0]) || alt.len() <= minDanglingBranchLength as usize {
                 continue;
             }
-            let chain =
-                self.generateCigarAgainstReferencePath(env, alt, true, None, &mut aligner, parameters)?;
+            let chain = self.generateCigarAgainstReferencePath(
+                env,
+                alt,
+                true,
+                None,
+                &mut aligner,
+                parameters,
+            )?;
             if cigarIsOkayToMerge(&chain.cigar, true, false) {
                 self.mergeDanglingHead(env, chain, minMatchingBases)?;
             }
@@ -693,12 +708,12 @@ impl ReadThreadingGraph {
     }
     fn generateCigarAgainstReferencePath(
         &self,
-        env: &mut JNIEnv,
+        env: &mut GraphContext,
         alt: Vec<usize>,
         upwards: bool,
         blocked: Option<usize>,
         aligner: &mut impl FnMut(
-            &mut JNIEnv,
+            &mut GraphContext,
             &[u8],
             &[u8],
             Parameters,
@@ -734,7 +749,7 @@ impl ReadThreadingGraph {
 
     fn mergeDanglingTail(
         &mut self,
-        env: &mut JNIEnv,
+        env: &mut GraphContext,
         c: &DanglingChainMergeHelper,
         minimum: i32,
     ) -> HtsResult<()> {
@@ -766,7 +781,7 @@ impl ReadThreadingGraph {
 
     fn mergeDanglingHead(
         &mut self,
-        env: &mut JNIEnv,
+        env: &mut GraphContext,
         mut c: DanglingChainMergeHelper,
         minimum: i32,
     ) -> HtsResult<()> {
@@ -799,7 +814,7 @@ impl ReadThreadingGraph {
 
     fn extendDanglingPathAgainstReference(
         &mut self,
-        env: &mut JNIEnv,
+        env: &mut GraphContext,
         c: &mut DanglingChainMergeHelper,
         n: usize,
     ) -> HtsResult<bool> {

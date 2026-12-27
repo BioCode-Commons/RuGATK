@@ -1,5 +1,4 @@
-//! State created by the GATK 4.7 ReadThreadingAssembler constructor and
-//! setters. This layer only configures the assembler, it does not run a graph.
+//! Settings and input preparation for GATK 4.7 local assembly.
 #![allow(non_snake_case)]
 use crate::{
     failure::{Failure, HtsResult},
@@ -154,3 +153,17 @@ impl ReadThreadingAssembler {
         });
     }
 }
+
+#[cfg(not(feature = "htsjdk-jni"))]
+#[path = "prepare.rs"]
+mod prepare;
+#[cfg(not(feature = "htsjdk-jni"))]
+pub use prepare::{LocalAssembly, LocalAssemblyInput, ThreadingRead};
+
+#[cfg(not(feature = "htsjdk-jni"))]
+#[path = "graph.rs"]
+mod graph;
+
+#[cfg(not(feature = "htsjdk-jni"))]
+#[path = "assembly.rs"]
+mod assembly;

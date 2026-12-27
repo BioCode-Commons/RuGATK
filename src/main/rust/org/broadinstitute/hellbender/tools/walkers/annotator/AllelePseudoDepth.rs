@@ -32,6 +32,12 @@ impl VariantAnnotation for AllelePseudoDepth {
     fn getKeyNames(&self) -> &'static [&'static str] { &[PSEUDO_DEPTH_KEY, PSEUDO_FRACTION_KEY] }
 
     fn getDescriptions(&self) -> HtsResult<Vec<Line>> {
+        Self::headerLines()
+    }
+}
+
+impl AllelePseudoDepth {
+    pub(super) fn headerLines() -> HtsResult<Vec<Line>> {
         let line = |key, description| VCFFormatHeaderLine::new(
             key, VCFHeaderLineCount::R, VCFHeaderLineType::Float, description
         ).map(Line::from).map_err(internal);

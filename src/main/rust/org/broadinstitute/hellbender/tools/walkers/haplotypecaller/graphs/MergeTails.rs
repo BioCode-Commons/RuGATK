@@ -1,17 +1,17 @@
 //! Merge terminal branches with at least ten matching suffix bases.
 #![allow(non_snake_case)]
 use crate::{
-    reference_types::HtsResult, seq_graph::SeqGraph,
+    failure::HtsResult, seq_graph::SeqGraph,
     shared_vertex_sequence_splitter::SharedVertexSequenceSplitter,
     vertex_based_transformer::VertexBasedTransformer,
 };
-use jni::JNIEnv;
+use crate::base_vertex::GraphContext;
 const MIN_COMMON_SEQUENCE_TO_MERGE_SOURCE_SINK_VERTICES: usize = 10;
 pub struct MergeTails;
 impl VertexBasedTransformer for MergeTails {
     fn tryToTransform(
         &mut self,
-        env: &mut JNIEnv,
+        env: &mut GraphContext,
         g: &mut SeqGraph,
         top: usize,
     ) -> HtsResult<bool> {

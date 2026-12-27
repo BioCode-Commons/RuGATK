@@ -72,3 +72,25 @@ impl ReadCoordinateComparator<'_> {
         })
     }
 }
+
+/// Compare assigned coordinates only, including positions of unmapped reads.
+/// Keep the raw sequence-index difference for PositionalDownsampler.
+pub(crate) fn compareCoordinates(
+    first: &SAMRecord,
+    second: &SAMRecord,
+    header: &SAMFileHeader,
+) -> i32 {
+    let left = header.getSequenceIndex(first.getReferenceName());
+    let right = header.getSequenceIndex(second.getReferenceName());
+    if left == -1 {
+        return i32::from(right != -1);
+    }
+    if right == -1 {
+        return -1;
+    }
+    let difference = left.wrapping_sub(right);
+    if difference != 0 {
+        return difference;
+    }
+    first.getAlignmentStart().cmp(&second.getAlignmentStart()) as i32
+}

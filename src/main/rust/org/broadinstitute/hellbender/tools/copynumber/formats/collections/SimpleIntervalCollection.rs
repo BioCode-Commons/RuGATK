@@ -57,6 +57,9 @@ impl SimpleIntervalCollection {
     pub fn getRecords(&self) -> &[SimpleInterval] {
         &self.records
     }
+    pub(crate) fn intoIntervals(self) -> Vec<SimpleInterval> {
+        self.records
+    }
     pub fn getIntervals(&self) -> &[SimpleInterval] {
         &self.records
     }

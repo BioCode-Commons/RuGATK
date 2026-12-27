@@ -489,14 +489,22 @@ impl<'a> ReferenceBlock<'a> {
 #[path = "attributes.rs"]
 mod attributes;
 
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "somatic.rs"]
+mod somatic;
+#[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+pub(crate) use somatic::STANDARD_MUTECT_INFO_FIELDS_FOR_FILTERING;
+
 use crate::variant_annotator_engine_native::InfoFieldAnnotation;
 
-/// Germline merger. The header and warning state are scoped to one traversal.
+/// The header and warning state are scoped to one traversal.
 pub struct ReferenceConfidenceVariantContextMerger<'a> {
     header: &'a VCFHeader,
     annotations: &'a [InfoFieldAnnotation],
     warnings: attributes::Warnings,
     callGTAlleles: bool,
+    doSomaticMerge: bool,
+    dropSomaticFilteringAnnotations: bool,
 }
 
 fn determineReferenceAlleleGivenReferenceBase(
@@ -529,7 +537,15 @@ impl<'a> ReferenceConfidenceVariantContextMerger<'a> {
             annotations,
             warnings: attributes::Warnings::default(),
             callGTAlleles,
+            doSomaticMerge: false,
+            dropSomaticFilteringAnnotations: false,
         }
+    }
+
+    pub(crate) fn withSomaticMerge(mut self, somatic: bool, dropFiltering: bool) -> Self {
+        self.doSomaticMerge = somatic;
+        self.dropSomaticFilteringAnnotations = dropFiltering;
+        self
     }
 
     /// GenotypeGVCFs sets callGTAlleles and removes the symbolic NON_REF.
@@ -557,7 +573,7 @@ impl<'a> ReferenceConfidenceVariantContextMerger<'a> {
         for vc in vcs {
             let isSpanningEvent = vc.getStart() != start;
             let newAlleles = if isSpanningEvent {
-                Cow::Owned(replaceWithNoCallsAndDels(vc, false))
+                Cow::Owned(replaceWithNoCallsAndDels(vc, self.doSomaticMerge))
             } else {
                 remapAlleles(vc, &reference)?
             };
@@ -574,13 +590,14 @@ impl<'a> ReferenceConfidenceVariantContextMerger<'a> {
         let mut genotypes = Vec::new();
         for pair in &pairs {
             let vc = pair.vc;
-            let calls = mergeRefConfidenceGenotypes(
+            let calls = mergeRefConfidenceGenotypesWithMode(
                 vc,
                 &pair.newAlleles,
                 &targets,
                 samplesAreUniquified,
                 useRemappedAllelesForGenotyping,
                 self.callGTAlleles,
+                self.doSomaticMerge.then_some((self.header, self.dropSomaticFilteringAnnotations)),
             )?;
             genotypes.extend(calls.into_iter().map(Arc::new));
             depth = depth.wrapping_add(calculateVCDepth(vc)?);
@@ -620,6 +637,10 @@ impl<'a> ReferenceConfidenceVariantContextMerger<'a> {
             .unfiltered()
             .attributes(&attributes)
             .log10PError(1.0);
+        #[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+        if self.doSomaticMerge {
+            somatic::aggregateFilters(vcs, &mut builder);
+        }
         builder.makeOwned().map(Some).map_err(error)
     }
 }
@@ -786,6 +807,19 @@ pub fn mergeRefConfidenceGenotypes(
     useRemappedAllelesForGenotyping: bool,
     callGTAlleles: bool,
 ) -> HtsResult<Vec<Genotype>> {
+    mergeRefConfidenceGenotypesWithMode(vc, remappedAlleles, targetAlleles, samplesAreUniquified,
+        useRemappedAllelesForGenotyping, callGTAlleles, None)
+}
+
+fn mergeRefConfidenceGenotypesWithMode(
+    vc: &VariantContext,
+    remappedAlleles: &[Allele],
+    targetAlleles: &[Allele],
+    samplesAreUniquified: bool,
+    useRemappedAllelesForGenotyping: bool,
+    callGTAlleles: bool,
+    somatic: Option<(&VCFHeader, bool)>,
+) -> HtsResult<Vec<Genotype>> {
     vc.getMaxPloidy(2).map_err(error)?;
     let samples = vc.getGenotypes().iterator().map_err(error)?;
     let mut result = Vec::with_capacity(samples.len());
@@ -794,7 +828,13 @@ pub fn mergeRefConfidenceGenotypes(
     for g in samples {
         let mut builder = GenotypeBuilder::fromGenotype(g);
         let ploidy = g.getPloidy();
-        if g.hasPL() || g.hasAD() {
+        if let Some((header, dropFiltering)) = somatic {
+            #[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+            somatic::mergeRefConfidenceGenotypes(vc, g, &mut builder, remappedAlleles,
+                targetAlleles, header, dropFiltering)?;
+            #[cfg(not(all(feature = "jvm-free", not(feature = "htsjdk-jni"))))]
+            return Err(error("Somatic projection requires the JVM-free backend"));
+        } else if g.hasPL() || g.hasAD() {
             let local;
             let (projection, sample_specific) = if let Some(map) = &shared {
                 (map, false)

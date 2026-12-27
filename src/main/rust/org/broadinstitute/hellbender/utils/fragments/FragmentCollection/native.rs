@@ -50,11 +50,17 @@ pub(crate) fn create(
 pub(crate) fn createFromReads(
     reads: &[ruhtsjdk::htsjdk::samtools::SAMRecord],
 ) -> HtsResult<Vec<(usize, usize)>> {
+    createFromIndexedReads(reads.iter().enumerate())
+}
+
+pub(crate) fn createFromIndexedReads<'a>(
+    reads: impl IntoIterator<Item = (usize, &'a ruhtsjdk::htsjdk::samtools::SAMRecord)>,
+) -> HtsResult<Vec<(usize, usize)>> {
     use crate::{queryname_sam::sam_error, read_walker_native::library::mate_unmapped};
     let mut pending = HashMap::new();
     let mut pairs = Vec::new();
     let mut last = -1;
-    for (i, read) in reads.iter().enumerate() {
+    for (i, read) in reads {
         let start = read.getAlignmentStart();
         if start < last {
             return Err(exception("java.lang.IllegalArgumentException", format!(

@@ -30,15 +30,7 @@ impl PileupElement<'_> {
         self.0.reverse
     }
 }
-pub struct AlignmentContext<'a> {
-    pub interval: &'a SimpleInterval,
-    pub(crate) elements: &'a [Row],
-}
-impl AlignmentContext<'_> {
-    pub fn getBasePileup(&self) -> impl ExactSizeIterator<Item = PileupElement<'_>> {
-        self.elements.iter().map(PileupElement)
-    }
-}
+pub use crate::alignment_context::AlignmentContext;
 pub struct FeatureContext<'a, F> {
     pub interval: &'a SimpleInterval,
     pub features: Option<&'a mut F>,
@@ -46,6 +38,9 @@ pub struct FeatureContext<'a, F> {
 /// Like the Java @FunctionalInterface, this does not provide a scoring model.
 /// Access to the reference uses the interval supplied with the pileup.
 pub trait AssemblyRegionEvaluator<F = ()> {
+    /// Only evaluators inspecting neighboring CIGAR operations and clipped
+    /// qualities require full read evidence across loci.
+    fn needsActivityReads(&self) -> bool { false }
     fn isActive(
         &mut self,
         locusPileup: AlignmentContext<'_>,
@@ -55,6 +50,7 @@ pub trait AssemblyRegionEvaluator<F = ()> {
 }
 
 impl<E: AssemblyRegionEvaluator<F> + ?Sized, F> AssemblyRegionEvaluator<F> for &mut E {
+    fn needsActivityReads(&self) -> bool { (**self).needsActivityReads() }
     fn isActive(
         &mut self,
         locusPileup: AlignmentContext<'_>,

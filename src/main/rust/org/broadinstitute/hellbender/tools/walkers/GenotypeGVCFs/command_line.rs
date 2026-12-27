@@ -30,6 +30,7 @@ const DECLARATIONS: &[(&str, Option<&str>)] = &[
     ("max-alternate-alleles", Some("6")),
     ("max-genotype-count", Some("1024")),
     ("sample-ploidy", Some("2")),
+    ("population-callset", None),
     ("num-reference-samples-if-no-call", Some("0")),
     ("genotype-assignment-method", Some("USE_PLS_TO_ASSIGN")),
     ("genomicsdb-max-alternate-alleles", Some("50")),
@@ -86,10 +87,8 @@ const DECLARATIONS: &[(&str, Option<&str>)] = &[
     ("annotation-group", None),
     ("disable-tool-default-annotations", Some("false")),
     ("enable-all-annotations", Some("false")),
-    (
-        "allow-old-rms-mapping-quality-annotation-data",
-        Some("false"),
-    ),
+    ("founder-id", None),
+    ("flow-order-for-annotations", None),
 ];
 
 pub(super) fn get_default_tool_vcf_header_lines(
@@ -101,7 +100,8 @@ pub(super) fn get_default_tool_vcf_header_lines(
     }
     let mut command = args.tool.to_owned();
     let mut defaults = String::new();
-    for &(name, default) in DECLARATIONS {
+    let plugins = crate::gatk_annotation_plugin_native::jointArgumentDefaults(&args.parsed);
+    for &(name, default) in DECLARATIONS.iter().chain(&plugins) {
         if !args.has(name) {
             if let Some(text) = default {
                 defaults.push_str(" --");
@@ -113,7 +113,8 @@ pub(super) fn get_default_tool_vcf_header_lines(
         }
         // Barclay joins explicit arguments with spaces. An explicitly
         // cleared scalar contributes an empty entry, keeping its separator.
-        if matches!(name, "variant-output-filtering" | "dbsnp" | "read-validation-stringency")
+        if matches!(name, "variant-output-filtering" | "dbsnp" | "population-callset"
+            | "read-validation-stringency" | "genotype-assignment-method")
             && args.get(name).is_none()
             && args.tags(name).first().is_none_or(Option::is_none)
         {
@@ -141,7 +142,7 @@ pub(super) fn get_default_tool_vcf_header_lines(
         }
         for (i, value) in args.values(name).iter().enumerate() {
             let tag = args.tags(name).get(i).and_then(|s| s.as_deref());
-            if name == "dbsnp" {
+            if matches!(name, "dbsnp" | "population-callset") {
                 use rupicard_barclay::argparser::tagged_argument_parser::ParsedArgument;
                 use ruhtsjdk::htsjdk::io::{HtsPath, IOPath};
                 let tag = tag.map(|s| ParsedArgument::of(name, s)).transpose()
@@ -156,8 +157,14 @@ pub(super) fn get_default_tool_vcf_header_lines(
                     command.push_str(name);
                     command.push(' ');
                 }
-                let path = HtsPath::new(value).map_err(super::error)?;
-                command.push_str(path.getURIPath().unwrap_or(value));
+                if let Some(workspace) = value.strip_prefix("gendb://") {
+                    let absolute = std::path::absolute(workspace).map_err(super::error)?;
+                    command.push_str("gendb://");
+                    command.push_str(absolute.to_str().ok_or_else(|| super::error("Invalid workspace path"))?);
+                } else {
+                    let path = HtsPath::new(value).map_err(super::error)?;
+                    command.push_str(path.getURIPath().unwrap_or(value));
+                }
                 continue;
             }
             command.push_str(" --");
@@ -180,10 +187,18 @@ pub(super) fn get_default_tool_vcf_header_lines(
                     command.push_str(&options.max_genomicsdb_alternate_alleles.to_string())
                 }
                 "sample-ploidy" => command.push_str(&options.sample_ploidy.to_string()),
+                "num-reference-samples-if-no-call" | "denovo-parent-gq-threshold" | "denovo-depth-threshold"
+                | "max-variants-per-shard" => {
+                    use rupicard_jdk::java::lang::{integer, j_str::JStr};
+                    let number = integer::parseInt(&JStr::from(value.as_str())).map_err(super::error)?;
+                    command.push_str(&number.to_string());
+                }
                 "standard-min-confidence-threshold-for-calling" => {
                     command.push_str(&double::toString(options.standard_confidence_for_calling))
                 }
-                "heterozygosity" | "heterozygosity-stdev" | "indel-heterozygosity" => {
+                "heterozygosity" | "heterozygosity-stdev" | "indel-heterozygosity"
+                | "dirichlet-prior-pseudo-count" | "pseudo-count-weight-decay-rate"
+                | "tumor-lod-to-emit" | "somatic-quality-threshold" | "allele-fraction-error" => {
                     command.push_str(&double::toString(super::number(args, name, 0.0)?))
                 }
                 _ => command.push_str(value),

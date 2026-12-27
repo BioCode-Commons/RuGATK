@@ -7,6 +7,28 @@ use crate::{
 use ruhtsjdk::htsjdk::variant::variantcontext::{Allele, VariantContext};
 use std::collections::HashSet;
 
+#[cfg(not(feature = "htsjdk-jni"))]
+#[path = "pileup_haplotypes.rs"]
+mod pileup_haplotypes;
+#[cfg(not(feature = "htsjdk-jni"))]
+pub use pileup_haplotypes::{filterPileupHaplotypes,getKmerReadCounts};
+
+#[cfg(not(feature = "htsjdk-jni"))]
+#[path = "realign.rs"]
+mod realign;
+#[cfg(not(feature = "htsjdk-jni"))]
+pub use realign::realignReadsToTheirBestHaplotype;
+#[cfg(not(feature = "htsjdk-jni"))]
+pub(crate) use realign::realignRecordsToTheirBestHaplotype;
+
+#[cfg(not(feature = "htsjdk-jni"))]
+#[path = "split_reads.rs"]
+mod split_reads;
+#[cfg(not(feature = "htsjdk-jni"))]
+pub use split_reads::splitReadsBySample;
+#[cfg(not(feature = "htsjdk-jni"))]
+pub(crate) use split_reads::splitRecordsBySample;
+
 /// Borrow the region's event maps. A partially determined haplotype can
 /// provide evidence at its determined position only.
 pub trait ActiveHaplotype {
@@ -346,3 +368,18 @@ pub use bamout::{
     haplotypeAlignmentTiebreakingPriority, SUPPORTED_ALLELES_TAG,
     ALIGNMENT_REGION_TAG, CALLABLE_REGION_TAG,
 };
+
+#[cfg(not(feature = "htsjdk-jni"))]
+#[path = "reference.rs"]
+mod reference;
+#[cfg(not(feature = "htsjdk-jni"))]
+pub use reference::{
+    createReferenceHaplotype, getPaddedReferenceLoc, prepareAssemblyReference, AssemblyReference,
+    REFERENCE_PADDING_FOR_ASSEMBLY,
+};
+
+#[cfg(not(feature = "htsjdk-jni"))]
+#[path = "assemble.rs"]
+mod assemble;
+#[cfg(not(feature = "htsjdk-jni"))]
+pub use assemble::assembleReads;

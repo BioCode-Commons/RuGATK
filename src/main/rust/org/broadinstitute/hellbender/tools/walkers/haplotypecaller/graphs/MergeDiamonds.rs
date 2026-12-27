@@ -1,16 +1,16 @@
 //! Factor sequence shared by all branches of a two-level diamond.
 #![allow(non_snake_case)]
 use crate::{
-    reference_types::HtsResult, seq_graph::SeqGraph,
+    failure::HtsResult, seq_graph::SeqGraph,
     shared_vertex_sequence_splitter::SharedVertexSequenceSplitter,
     vertex_based_transformer::VertexBasedTransformer,
 };
-use jni::JNIEnv;
+use crate::base_vertex::GraphContext;
 pub struct MergeDiamonds;
 impl VertexBasedTransformer for MergeDiamonds {
     fn tryToTransform(
         &mut self,
-        env: &mut JNIEnv,
+        env: &mut GraphContext,
         g: &mut SeqGraph,
         top: usize,
     ) -> HtsResult<bool> {

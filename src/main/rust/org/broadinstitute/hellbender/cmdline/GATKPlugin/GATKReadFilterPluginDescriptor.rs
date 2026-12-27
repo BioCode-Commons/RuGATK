@@ -562,6 +562,33 @@ pub(crate) mod native {
         Ok(result)
     }
 
+    // Only discovered plugins contribute their own named arguments.
+    pub(crate) fn isAvailable(names: &[&str], option: &str) -> bool {
+        use crate::read_filter_argument_definitions as rf;
+        if matches!(option, rf::MINIMUM_MAPPING_QUALITY_NAME | rf::MAXIMUM_MAPPING_QUALITY_NAME) {
+            return names.contains(&"MappingQualityReadFilter");
+        }
+        crate::read_walker_native::library::ARGUMENTS.iter()
+            .all(|(spec, owner)| option != spec.name || names.contains(owner))
+    }
+
+    /// getUserEnabledInstances resolves the explicitly requested instance
+    /// from the discovered plugins, even when a tool default shares its name.
+    /// A missing default survives validation and fails after the writer opens.
+    pub(crate) fn checkResolvedInstances(args: &ParsedArguments<'_>) -> HtsResult<()> {
+        let Some(discovered) = crate::config_factory_native::restrictedReadFilters() else {
+            return Ok(());
+        };
+        let missing = |name: &String| !discovered.contains(&name.as_str());
+        if args.getUserEnabledInvertedReadFilterNames().iter().any(missing) {
+            return Err(Failure(3, r#"java.lang.NullPointerException: Cannot invoke "org.broadinstitute.hellbender.engine.filters.ReadFilter.negate()" because the return value of "java.util.Map.get(Object)" is null"#.into()));
+        }
+        if args.getUserEnabledReadFilterNames().iter().any(missing) {
+            return Err(Failure(3, r#"java.lang.NullPointerException: Cannot invoke "org.broadinstitute.hellbender.engine.filters.ReadFilter.setHeader(htsjdk.samtools.SAMFileHeader)" because "f" is null"#.into()));
+        }
+        Ok(())
+    }
+
     pub(crate) fn validateAndResolvePlugins(args:&ParsedArguments<'_>,defaults:&[&str])->HtsResult<()> {
         let enabled=args.getUserEnabledReadFilterNames();
         let disabled=args.getUserDisabledReadFilterNames();
@@ -582,8 +609,10 @@ pub(crate) mod native {
             // 4.7.0.0 formats the preceding, empty intersection in this error.
             return Err(Failure(1,"The read filter(s):  are both enabled and inverted".into()));
         }
+        let configured = crate::config_factory_native::restrictedReadFilters();
+        let names = configured.as_deref().unwrap_or(NAMES);
         for n in disabled {
-            if !NAMES.contains(&n.as_str()) {
+            if !names.contains(&n.as_str()) {
                 return Err(Failure(1,format!("Illegal argument value: Disabled filter ({n}) does not exist")));
             }
             if !defaults.contains(&n.as_str()) {
@@ -598,6 +627,13 @@ pub(crate) mod native {
             let bad=order.into_iter().filter(|n|inverted.contains(n)).collect::<Vec<_>>();
             if !bad.is_empty() {
                 return Err(Failure(1,format!("The read filter(s): [{}] exist as tool default filters and were inverted, disable tool default read filters in order to use this filter",bad.join(", "))));
+            }
+        }
+        if configured.is_some() {
+            for n in all {
+                if !names.contains(&n.as_str()) && !defaults.contains(&n.as_str()) {
+                    return Err(Failure(1, format!("Unrecognized read filter name: {n}")));
+                }
             }
         }
         Ok(())

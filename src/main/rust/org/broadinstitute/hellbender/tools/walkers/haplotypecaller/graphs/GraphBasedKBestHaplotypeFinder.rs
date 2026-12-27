@@ -1,17 +1,16 @@
 //! K-best traversal of a sequence graph with GATK score and base tie-breaking.
 #![allow(non_snake_case)]
+use crate::base_vertex::GraphContext;
 use crate::{
-    base_utils::BASES_COMPARATOR, k_best_haplotype::KBestHaplotype,
-    k_best_haplotype_finder::KBestHaplotypeFinder, reference_types::HtsResult, seq_graph::SeqGraph,
-    tranche::doubleCompare,
+    base_utils::BASES_COMPARATOR, failure::HtsResult, k_best_haplotype::KBestHaplotype,
+    k_best_haplotype_finder::KBestHaplotypeFinder, seq_graph::SeqGraph, tranche::doubleCompare,
 };
-use jni::JNIEnv;
 use std::cmp::Ordering;
 
 pub struct GraphBasedKBestHaplotypeFinder<'g>(KBestHaplotypeFinder<'g>);
 impl<'g> GraphBasedKBestHaplotypeFinder<'g> {
     pub fn new(
-        env: &mut JNIEnv,
+        env: &mut GraphContext,
         graph: &'g SeqGraph,
         source: usize,
         sink: usize,
@@ -23,7 +22,7 @@ impl<'g> GraphBasedKBestHaplotypeFinder<'g> {
             vec![sink],
         )?))
     }
-    pub fn fromGraph(env: &mut JNIEnv, graph: &'g SeqGraph) -> HtsResult<Self> {
+    pub fn fromGraph(env: &mut GraphContext, graph: &'g SeqGraph) -> HtsResult<Self> {
         Ok(Self(KBestHaplotypeFinder::new(
             env,
             graph,
@@ -36,7 +35,7 @@ impl<'g> GraphBasedKBestHaplotypeFinder<'g> {
     }
     pub fn findBestHaplotypes(
         &self,
-        env: &mut JNIEnv,
+        env: &mut GraphContext,
         maxNumberOfHaplotypes: i32,
     ) -> HtsResult<Vec<KBestHaplotype<'_>>> {
         let graph = self.getGraph();

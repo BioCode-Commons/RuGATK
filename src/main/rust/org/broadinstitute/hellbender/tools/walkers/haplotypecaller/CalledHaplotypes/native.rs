@@ -25,9 +25,7 @@ impl<'a> MappedHaplotype<'a> {
     pub fn new(haplotype: &'a Haplotype, events: &'a EventMap) -> Self {
         // Arrays.hashCode(byte[]). The immutable borrow keeps it valid for
         // every variant in this assembly, even after insertion in the set.
-        let hash = haplotype.getBases().iter().fold(1i32, |h, &b| {
-            h.wrapping_mul(31).wrapping_add(i32::from(b as i8))
-        });
+        let hash = haplotype.hashCode();
         Self {
             haplotype,
             events,

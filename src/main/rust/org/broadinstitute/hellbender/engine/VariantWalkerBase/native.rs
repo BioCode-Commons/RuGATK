@@ -164,6 +164,7 @@ fn getCommandLine(
                 | "autosomal-ref-copy-number" | "clustering-breakend-window" | "minimum-qs-score"
                 | "maximum-number-of-unlabeled-variants" | "reservoir-sampling-random-seed"
                 | "max-leading-bases" | "max-indel-length" | "num-reference-samples-if-no-call" | "break-bands-at-multiples-of"
+                | "combine-variants-distance" | "max-distance" | "ref-padding"
                 | "max-alternate-alleles" | "max-genotype-count" => {
                     let number = rupicard_jdk::java::lang::integer::parseInt(&JStr::from(value.as_str()))
                         .map_err(|e| Failure(1, e.to_string()))?;
@@ -188,15 +189,21 @@ fn getCommandLine(
         ("sites-only-vcf-output", Some("false")), ("tmp-dir", None),
     ]);
     // The SpecialArgumentsCollection precedes verbosity and QUIET in the default list.
+    let fields;
     let plugins: &[(&str, Option<&str>)] = if tool == "CombineGVCFs" {
-        &[
+        let [assembly, rms, prior, keep, decay, parentGq, depth] =
+            crate::gatk_annotation_plugin_native::jointArgumentDefaults(args);
+        fields = [
             ("annotation", None),
             ("annotations-to-exclude", None),
             ("annotation-group", None),
             ("disable-tool-default-annotations", Some("false")),
             ("enable-all-annotations", Some("false")),
-            ("allow-old-rms-mapping-quality-annotation-data", Some("false")),
-        ]
+            ("founder-id", None),
+            ("flow-order-for-annotations", None),
+            assembly, rms, prior, keep, decay, parentGq, depth,
+        ];
+        &fields
     } else {
         &[]
     };
@@ -401,7 +408,17 @@ impl VariantWalkerBase {
         dictionary: &mut Option<SAMSequenceDictionary>,
         output: &str,
     ) -> HtsResult<Box<dyn VariantContextWriter>> {
-        Self::writerWithOptions(args, dictionary, output, false, false)
+        Self::writerWithOptions(args, dictionary, output, false, false, None)
+    }
+
+    #[cfg(feature = "gkl-bgzf")]
+    pub(crate) fn createVCFWriterWithShardLimit(
+        args: &ParsedArguments<'_>,
+        dictionary: &mut Option<SAMSequenceDictionary>,
+        output: &str,
+        maxVariantsPerShard: i32,
+    ) -> HtsResult<Box<dyn VariantContextWriter>> {
+        Self::writerWithOptions(args, dictionary, output, false, false, Some(maxVariantsPerShard))
     }
 
     pub(crate) fn createVCFWriterWithClosePolicy(
@@ -420,25 +437,29 @@ impl VariantWalkerBase {
         discardUnflushedOnDrop: bool,
         includeCause: bool,
     ) -> HtsResult<Box<dyn VariantContextWriter>> {
-        Self::writerWithOptions(args, &mut self.dictionary, output, discardUnflushedOnDrop, includeCause)
+        Self::writerWithOptions(args, &mut self.dictionary, output, discardUnflushedOnDrop, includeCause, None)
     }
 
-    fn writerWithOptions(
+    pub(crate) fn writerWithOptions(
         args: &ParsedArguments<'_>,
         dictionary: &mut Option<SAMSequenceDictionary>,
         output: &str,
         discardUnflushedOnDrop: bool,
         includeCause: bool,
+        shardLimit: Option<i32>,
     ) -> HtsResult<Box<dyn VariantContextWriter>> {
         let output = HtsPath::new(output).map_err(user)?;
         let path = output.toPath().map_err(user)?;
         let mut builder = VariantContextWriterBuilder::new();
         builder.setDiscardUnflushedOnDrop(discardUnflushedOnDrop);
-        builder.clearOptions().setOutputPath(path).map_err(internal)?;
-        if VariantContextWriterBuilder::determineOutputTypeFromFile(path).map_err(internal)?
-            == OutputType::UNSPECIFIED
-        {
-            builder.setOutputFileType(OutputType::VCF).map_err(internal)?;
+        builder.clearOptions();
+        if shardLimit.unwrap_or(0) == 0 {
+            builder.setOutputPath(path).map_err(internal)?;
+            if VariantContextWriterBuilder::determineOutputTypeFromFile(path).map_err(internal)?
+                == OutputType::UNSPECIFIED
+            {
+                builder.setOutputFileType(OutputType::VCF).map_err(internal)?;
+            }
         }
         if enabled(args, "create-output-variant-index", true) {
             builder.setReferenceDictionary(dictionary.take()).setOption(Options::INDEX_ON_THE_FLY);
@@ -446,6 +467,10 @@ impl VariantWalkerBase {
         if enabled(args, "sites-only-vcf-output", false) { builder.setOption(Options::DO_NOT_WRITE_GENOTYPES); }
         if enabled(args, "lenient", false) { builder.setOption(Options::ALLOW_MISSING_FIELDS_IN_HEADER); }
         builder.setCreateMD5(enabled(args, "create-output-variant-md5", false));
+        #[cfg(feature = "gkl-bgzf")]
+        if let Some(limit) = shardLimit {
+            return crate::sharding_vcf_writer_native::build(builder, path, limit).map_err(internal);
+        }
         builder.build().map_err(|e| {
             if let Some(runtime) = e.get_ref().and_then(|x| x.downcast_ref::<RuntimeIOException>()) {
                 if includeCause && runtime.getCause().and_then(|x| x.downcast_ref::<std::io::Error>())

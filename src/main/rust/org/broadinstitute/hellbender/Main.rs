@@ -17,6 +17,56 @@ fn printVersionInfo() {
     }
 }
 
+/// Pinned per-tool usage text. These tools have identical public and hidden help.
+#[cfg(feature = "jvm-free")]
+#[derive(Clone, Copy)]
+pub(crate) struct ToolUsage(&'static str);
+
+#[cfg(feature = "jvm-free")]
+impl ToolUsage {
+    pub(crate) const DETERMINE_GERMLINE_CONTIG_PLOIDY: Self = Self(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/main/resources/org/broadinstitute/hellbender/tools/copynumber/DetermineGermlineContigPloidy.usage.txt"
+    )));
+    pub(crate) const GERMLINE_CNV_CALLER: Self = Self(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/main/resources/org/broadinstitute/hellbender/tools/copynumber/GermlineCNVCaller.usage.txt"
+    )));
+    pub(crate) const POSTPROCESS_GERMLINE_CNV_CALLS: Self = Self(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/main/resources/org/broadinstitute/hellbender/tools/copynumber/PostprocessGermlineCNVCalls.usage.txt"
+    )));
+
+    /// Barclay returns before required checks and CommandLineProgram startup.
+    /// Only a version request discovered during parsing (e.g. an arguments
+    /// file) reaches this branch. Main handles raw version flags separately.
+    pub(crate) fn handle_special_arguments(
+        self,
+        parsed: &rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments<'_>,
+    ) -> crate::failure::HtsResult<bool> {
+        let help = parsed.get("help") == Some("true");
+        if !help && parsed.get("version") == Some("true") {
+            eprintln!("Version:4.7.0.0");
+        } else {
+            // Both the bundled help and gCNV execution use release defaults.
+            // Main loads the raw command line before Barclay expands argument
+            // files. Leave expanded values and explicit nulls to the formatter.
+            if let Some(key) = crate::config_factory_native::firstNonDefaultSetting() {
+                return Err(crate::failure::Failure(
+                    69,
+                    format!("The JVM-free gCNV tools do not support a non-default value for {key}."),
+                ));
+            }
+            if !help {
+                return Ok(false);
+            }
+            eprint!("{}", self.0);
+        }
+        println!("Tool returned:\n0");
+        Ok(true)
+    }
+}
+
 #[cfg(feature = "jvm-free")]
 #[allow(non_snake_case)]
 pub fn getToolDeprecationMessage(toolName: &str) -> Option<String> {
@@ -41,6 +91,37 @@ pub(crate) fn print_version_to_system_out(env: &mut jni::JNIEnv) -> crate::refer
     Ok(())
 }
 
+/// Main.setupConfigAndExtractProgram initializes configuration even when
+/// the request returns before a tool is instantiated. Normal dispatch leaves
+/// the configuration scope to the tool so no file is loaded twice.
+#[cfg(feature = "jvm-free")]
+#[allow(non_snake_case)]
+fn handleGlobalRequest(argv: &[std::ffi::OsString]) -> Option<ExitCode> {
+    let first = argv.first().and_then(|arg| arg.to_str());
+    let help = argv.is_empty() || matches!(first, Some("-h" | "--help"));
+    let version = !help && argv.iter().any(|arg| arg == "--version" || arg == "-version");
+    if !help && !version && first != Some("--gatk-config-file") {
+        return None;
+    }
+
+    use crate::variant_walker::native::{report, user};
+    let _config = match crate::config_factory_native::initializeConfigurationsFromCommandLineArgs(argv) {
+        Ok(scope) => scope,
+        Err(error) => return Some(report(Err(error))),
+    };
+    if help {
+        usage::printUsage(std::io::stdout());
+    } else if version {
+        printVersionInfo();
+    } else {
+        // A configuration option in the command slot does not select a
+        // program. Other names may be real tools absent from this build.
+        usage::printUsage(std::io::stderr());
+        return Some(report(Err(user("'--gatk-config-file' is not a valid command.\n"))));
+    }
+    Some(ExitCode::SUCCESS)
+}
+
 #[allow(non_snake_case)]
 pub fn mainEntry() -> ExitCode {
     #[cfg(not(feature = "jvm-free"))]
@@ -49,12 +130,13 @@ pub fn mainEntry() -> ExitCode {
         return ExitCode::from(69);
     }
     let argv: Vec<_> = env::args_os().skip(1).collect();
-    let (tool, args) = match argv.split_first() {
-        Some(parts) => parts,
-        None => {
-            eprintln!("Usage: gatk-rs <tool> [arguments]\nUse --list to see native tools.");
-            return ExitCode::FAILURE;
-        }
+    #[cfg(feature = "jvm-free")]
+    if let Some(status) = handleGlobalRequest(&argv) {
+        return status;
+    }
+    let Some((tool, args)) = argv.split_first() else {
+        eprintln!("Usage: gatk-rs <tool> [arguments]\nUse --list to see native tools.");
+        return ExitCode::FAILURE;
     };
     let Some(tool) = tool.to_str() else {
         eprintln!("Unknown native tool");
@@ -65,146 +147,21 @@ pub fn mainEntry() -> ExitCode {
     #[cfg(feature = "jvm-free")]
     {
         use crate::read_walker_native::sam::SAMWriterReadWalker;
-        const TOOLS: &[&str] = &[
-            "CountBases", "CountReads", "GenomicsDBImport", "GenotypeGVCFs",
-            "CountVariants", "Concordance", "CountBasesInReference",
-            "CountFalsePositives", "FastaReferenceMaker", "FastaAlternateReferenceMaker", "GetSampleName",
-            "IndexFeatureFile", "FlagStat", "PrintReadsHeader", "EvaluateInfoFieldConcordance",
-            "ReferenceBlockConcordance", "AnnotateIntervals", "PreprocessIntervals",
-            "VCFComparator", "VariantRecalibrator", "ApplyVQSR", "ExtractVariantAnnotations", "TrainVariantAnnotationsModel", "NVScoreVariants", "ScoreVariantAnnotations", "ValidateBasicSomaticShortMutations", "AnnotateVcfWithBamDepth", "FilterIntervals", "CalculateMixingFractions",
-            "PrintBGZFBlockInformation", "CollectReadCounts", "CRAMIssue8768Detector", "CompareBaseQualities",
-            "SplitCRAM",
-            "DumpTabixIndex",
-            "GetPileupSummaries",
-            "GatherPileupSummaries",
-            "CalculateContamination",
-            "GetNormalArtifactData",
-            "GatherNormalArtifactData",
-            "MergeMutectStats",
-            "ShiftFasta",
-            "GatherTranches",
-            "FilterVariantTranches",
-            "RemoveNearbyIndels",
-            "UpdateVCFSequenceDictionary",
-            "AnnotateVcfWithExpectedAlleleFraction",
-            "MTLowHeteroplasmyFilterTool",
-            "NuMTFilterTool",
-            "CreateSomaticPanelOfNormals",
-            "CalculateAverageCombinedAnnotations",
-            "ValidateVariants",
-            "LeftAlignAndTrimVariants",
-            "VariantsToTable",
-            "CompareIntervalLists",
-            "SplitIntervals",
-            "LearnReadOrientationModel",
-            "CollectF1R2Counts",
-            "VariantFiltration",
-            "PrintFileDiagnostics",
-            "GatherVcfsCloud", "TransferReadTags", "PostProcessReadsForRSEM", "PrintDistantMates",
-            "CallCopyRatioSegments", "ConvertCountsToDepthFile", "CondenseDepthEvidence",
-            "PrintReadCounts", "PrintSVEvidence", "GeneExpressionEvaluation", "SiteDepthtoBAF", "CollectSVEvidence", "ModelSegments",
-            "CombineSegmentBreakpoints",
-            "TagGermlineEvents",
-            "ConvertHeaderlessHadoopBamShardToBam",
-            "CreateHadoopBamSplittingIndex",
-            "DenoiseReadCounts",
-            "PlotDenoisedCopyRatios", "PlotModeledSegments",
-            "CreateReadCountPanelOfNormals",
-            "HaplotypeBasedVariantRecaller",
-            "SplitNCigarReads", "ASEReadCounter", "MethylationTypeCaller", "DepthOfCoverage", "CallableLoci", "Pileup", "CheckPileup", "ClipReads", "PrintReads", "UnmarkDuplicates", "AddOriginalAlignmentTags",
-            "FixMisencodedBaseQualityReads",
-            "RevertBaseQualityScores",
-            "ApplyBQSR",
-            "AnalyzeCovariates",
-            #[cfg(feature = "gkl-bgzf")]
-            "ComposeSTRTableFile",
-            #[cfg(feature = "gkl-bgzf")]
-            "CalibrateDragstrModel",
-            #[cfg(feature = "gkl-bgzf")]
-            "VariantEval",
-            #[cfg(feature = "gkl-bgzf")]
-            "AlleleFrequencyQC",
-            #[cfg(feature = "gkl-bgzf")]
-            "CalculateGenotypePosteriors",
-            #[cfg(feature = "gkl-bgzf")]
-            "SelectVariants",
-            #[cfg(feature = "gkl-bgzf")]
-            "VariantAnnotator",
-            #[cfg(feature = "gkl-bgzf")]
-            "SVAnnotate",
-            #[cfg(feature = "gkl-bgzf")]
-            "SVConcordance",
-            #[cfg(feature = "gkl-bgzf")]
-            "GroupedSVCluster",
-            #[cfg(feature = "gkl-bgzf")]
-            "SVCluster",
-            #[cfg(feature = "gkl-bgzf")]
-            "JointGermlineCNVSegmentation",
-            #[cfg(feature = "gkl-bgzf")]
-            "FilterFuncotations",
-            #[cfg(feature = "gkl-bgzf")]
-            "FuncotateSegments",
-            #[cfg(feature = "gkl-bgzf")]
-            "Funcotator",
-            #[cfg(feature = "gkl-bgzf")]
-            "SVStratify",
-            #[cfg(feature = "gkl-bgzf")]
-            "CombineGVCFs",
-            #[cfg(feature = "gkl-bgzf")]
-            "GnarlyGenotyper",
-            "BaseRecalibrator",
-            "GatherBQSRReports",
-            "SplitReads",
-            "LeftAlignIndels",
-            #[cfg(all(feature = "bwa-index", target_os = "linux", target_arch = "x86_64"))]
-            "BwaMemIndexImageCreator",
-            "GtfToBed", "CompareReferences", "CheckReferenceCompatibility",
-            "GroundTruthScorer",
-            "FlowFeatureMapper",
-            "AddFlowBaseQuality",
-            "AddFlowSNVQuality",
-            "ReadAnonymizer",
-            "CollectAllelicCounts",
-            "CollectAllelicCountsSpark", "PrintVariantsSpark", "PrintReadsSpark", "SortSamSpark", "RevertSamSpark",
-            "MarkDuplicatesSpark", "CompareDuplicatesSpark", "PileupSpark",
-            "ExtractOriginalAlignmentRecordsByNameSpark",
-            "CalcMetadataSpark", "ExtractSVEvidenceSpark",
-            "ApplyBQSRSpark",
-            "BaseRecalibratorSpark",
-            "BQSRPipelineSpark",
-            "CountReadsSpark", "CountBasesSpark", "CountVariantsSpark", "FlagStatSpark",
-            "CollectQualityYieldMetricsSpark", "CollectInsertSizeMetricsSpark", "CollectMultipleMetricsSpark",
-            "MeanQualityByCycleSpark", "QualityScoreDistributionSpark", "CollectBaseDistributionByCycleSpark",
-            "MergeAnnotatedRegions", "MergeAnnotatedRegionsByAnnotation",
-        ];
-        if args.is_empty() && matches!(tool, "--list" | "--help" | "-h") {
-            println!("{}", TOOLS.join("\n"));
+        use usage::{TOOLS, toolNames};
+        if args.is_empty() && tool == "--list" {
+            println!("{}", toolNames());
             return ExitCode::SUCCESS;
         }
-        if args.is_empty() && matches!(tool, "--version" | "-version") {
-            printVersionInfo();
-            return ExitCode::SUCCESS;
-        }
-        if !TOOLS.contains(&tool) {
+        if !TOOLS.iter().any(|info| info.name == tool) {
             if let Some(message) = getToolDeprecationMessage(tool) {
-                // Main.extractCommandLineProgram checks for version flags before
-                // reporting a retired command, even when other arguments are present.
-                if args.iter().any(|a| a == "--version" || a == "-version") {
-                    printVersionInfo();
-                    return ExitCode::SUCCESS;
-                }
                 // Show only commands that can run in this build, as --help does.
-                eprintln!("{}", TOOLS.join("\n"));
+                eprintln!("{}", toolNames());
                 return crate::variant_walker::native::report(Err(
                     crate::variant_walker::native::user(message),
                 ));
             }
             eprintln!("{tool} is not available in the JVM-free build");
             return ExitCode::from(69);
-        }
-        if matches!(args, [arg] if arg == "--version" || arg == "-version") {
-            printVersionInfo();
-            return ExitCode::SUCCESS;
         }
         match tool {
             "CountReads" | "CountBases" | "FlagStat" => return crate::read_walker_native::run_os(tool, args),
@@ -227,6 +184,9 @@ pub fn mainEntry() -> ExitCode {
             "CollectReadCounts" => return crate::collect_read_counts::run_os(args),
             "ConvertHeaderlessHadoopBamShardToBam" => return crate::convert_headerless_hadoop_bam_shard_to_bam::run_cli_os(args),
             "CreateHadoopBamSplittingIndex" => return crate::create_hadoop_bam_splitting_index::run_cli_os(args),
+            "DetermineGermlineContigPloidy" => return crate::determine_germline_contig_ploidy::run_os(args),
+            "GermlineCNVCaller" => return crate::germline_cnv_caller::run_os(args),
+            "PostprocessGermlineCNVCalls" => return crate::postprocess_germline_cnv_calls::run_os(args),
             "DenoiseReadCounts" => return crate::denoise_read_counts::run_os(args),
             "PlotDenoisedCopyRatios" => return crate::plot_denoised_copy_ratios::run_os(args),
             "PlotModeledSegments" => return crate::plot_modeled_segments::run_os(args),
@@ -534,6 +494,7 @@ pub fn mainEntry() -> ExitCode {
         "UpdateVCFSequenceDictionary" => return crate::update_vcf_sequence_dictionary::run_cli_os(args),
         _ => {}
     }
+    #[cfg(not(feature = "jvm-free"))]
     if !matches!(tool, "-h" | "--help")
         && argv
             .iter()
@@ -980,5 +941,289 @@ mod picard {
                 ExitCode::from(3)
             }
         }
+    }
+}
+
+#[cfg(feature = "jvm-free")]
+#[allow(non_snake_case)]
+mod usage {
+    use crate::copy_number_program_group::CopyNumberProgramGroup;
+    use crate::coverage_analysis_program_group::CoverageAnalysisProgramGroup;
+    use crate::flow_based_program_group::FlowBasedProgramGroup;
+    use crate::methylation_program_group::MethylationProgramGroup;
+    use crate::short_variant_discovery_program_group::ShortVariantDiscoveryProgramGroup;
+    use crate::structural_variant_discovery_program_group::StructuralVariantDiscoveryProgramGroup;
+    use rupicard_core::picard::cmdline::programgroups::diagnostics_and_qc_program_group::DiagnosticsAndQCProgramGroup;
+    use rupicard_core::picard::cmdline::programgroups::intervals_manipulation_program_group::IntervalsManipulationProgramGroup;
+    use rupicard_core::picard::cmdline::programgroups::other_program_group::OtherProgramGroup;
+    use rupicard_core::picard::cmdline::programgroups::read_data_manipulation_program_group::ReadDataManipulationProgramGroup;
+    use rupicard_core::picard::cmdline::programgroups::reference_program_group::ReferenceProgramGroup;
+    use rupicard_core::picard::cmdline::programgroups::variant_evaluation_program_group::VariantEvaluationProgramGroup;
+    use rupicard_core::picard::cmdline::programgroups::variant_filtering_program_group::VariantFilteringProgramGroup;
+    use rupicard_core::picard::cmdline::programgroups::variant_manipulation_program_group::VariantManipulationProgramGroup;
+    use std::collections::BTreeMap;
+    use std::fmt::Write;
+    const KNRM: &str = "\x1b[0m";
+    const RED: &str = "\x1b[31m";
+    const GREEN: &str = "\x1b[32m";
+    const CYAN: &str = "\x1b[36m";
+    const WHITE: &str = "\x1b[37m";
+    const BOLDRED: &str = "\x1b[1m\x1b[31m";
+    const RULE: &str =
+        "--------------------------------------------------------------------------------------";
+
+    #[derive(Clone, Copy)]
+    enum Stage {
+        Stable,
+        Beta,
+        Experimental,
+    }
+
+    pub(super) struct CommandLineProgramProperties {
+        pub(super) name: &'static str,
+        group: &'static str,
+        description: &'static str,
+        stage: Stage,
+        oneLineSummary: &'static str,
+    }
+
+    macro_rules! program {
+        ($name:literal,$group:ident,$stage:ident,$summary:literal) => {
+            CommandLineProgramProperties {
+                name: $name,
+                group: $group::getName(),
+                description: $group::getDescription(),
+                stage: Stage::$stage,
+                oneLineSummary: $summary,
+            }
+        };
+    }
+
+    // GATK 4.7.0.0 CommandLineProgramProperties for the native dispatch table.
+    // Grouping and display order are applied only when rendering usage.
+    #[rustfmt::skip]
+    pub(super) const TOOLS: &[CommandLineProgramProperties] = &[
+        program!("CountBases", CoverageAnalysisProgramGroup, Stable, "Count bases in a SAM/BAM/CRAM file"),
+        program!("CountReads", CoverageAnalysisProgramGroup, Stable, "Count reads in a SAM/BAM/CRAM file"),
+        program!("GenomicsDBImport", ShortVariantDiscoveryProgramGroup, Stable, "Import VCFs to GenomicsDB"),
+        program!("GenotypeGVCFs", ShortVariantDiscoveryProgramGroup, Stable, "Perform joint genotyping on one or more samples pre-called with HaplotypeCaller"),
+        program!("CountVariants", VariantEvaluationProgramGroup, Stable, "Counts variant records in a VCF file, regardless of filter status."),
+        program!("Concordance", VariantEvaluationProgramGroup, Stable, "Evaluate concordance of an input VCF against a validated truth VCF"),
+        program!("CountBasesInReference", ReferenceProgramGroup, Stable, "Count the numbers of each base in a reference file"),
+        program!("CountFalsePositives", VariantEvaluationProgramGroup, Beta, "Count PASS variants"),
+        program!("FastaReferenceMaker", ReferenceProgramGroup, Stable, "Create snippets of a fasta file"),
+        program!("FastaAlternateReferenceMaker", ReferenceProgramGroup, Stable, "Create an alternative reference by combining a fasta with a vcf."),
+        program!("GetSampleName", DiagnosticsAndQCProgramGroup, Stable, "Emit a single sample name"),
+        program!("IndexFeatureFile", OtherProgramGroup, Stable, "Creates an index for a feature file, e.g. VCF or BED file."),
+        program!("FlagStat", DiagnosticsAndQCProgramGroup, Stable, "Accumulate flag statistics given a BAM file"),
+        program!("PrintReadsHeader", ReadDataManipulationProgramGroup, Stable, "Print the header from a SAM/BAM/CRAM file"),
+        program!("EvaluateInfoFieldConcordance", VariantEvaluationProgramGroup, Beta, "Evaluate concordance of info fields in an input VCF against a validated truth VCF"),
+        program!("ReferenceBlockConcordance", VariantEvaluationProgramGroup, Stable, "Evaluate GVCF reference block concordance of an input GVCF against a truth GVCF"),
+        program!("AnnotateIntervals", CopyNumberProgramGroup, Stable, "Annotates intervals with GC content, mappability, and segmental-duplication content"),
+        program!("PreprocessIntervals", IntervalsManipulationProgramGroup, Stable, "Prepares bins for coverage collection"),
+        program!("VCFComparator", VariantEvaluationProgramGroup, Experimental, "Compare two VCFs"),
+        program!("VariantRecalibrator", VariantFilteringProgramGroup, Stable, "Build a recalibration model to score variant quality for filtering purposes"),
+        program!("ApplyVQSR", VariantFilteringProgramGroup, Stable, " Apply a score cutoff to filter variants based on a recalibration table"),
+        program!("ExtractVariantAnnotations", VariantFilteringProgramGroup, Beta, "Extracts site-level variant annotations, labels, and other metadata from a VCF file to HDF5 files"),
+        program!("TrainVariantAnnotationsModel", VariantFilteringProgramGroup, Beta, "Trains a model for scoring variant calls based on site-level annotations"),
+        program!("NVScoreVariants", VariantFilteringProgramGroup, Beta, "Annotate a VCF with scores from a PyTorch-based Convolutional Neural Network (CNN)"),
+        program!("ScoreVariantAnnotations", VariantFilteringProgramGroup, Beta, "Scores variant calls in a VCF file based on site-level annotations using a previously trained model"),
+        program!("ValidateBasicSomaticShortMutations", VariantEvaluationProgramGroup, Experimental, "Check variants against tumor-normal bams representing the same samples, though not the ones from the actual calls."),
+        program!("AnnotateVcfWithBamDepth", VariantEvaluationProgramGroup, Stable, "(Internal) Annotate a vcf with a bam's read depth at each variant locus"),
+        program!("FilterIntervals", CopyNumberProgramGroup, Stable, "Filters intervals based on annotations and/or count statistics"),
+        program!("CalculateMixingFractions", VariantEvaluationProgramGroup, Stable, "(Internal) Calculate proportions of different samples in a pooled bam"),
+        program!("PrintBGZFBlockInformation", OtherProgramGroup, Experimental, "Print information about the compressed blocks in a BGZF format file"),
+        program!("CollectReadCounts", CoverageAnalysisProgramGroup, Stable, "Collects read counts at specified intervals"),
+        program!("CRAMIssue8768Detector", OtherProgramGroup, Experimental, "Analyze a CRAM file to check for base corruption caused by GATK issue 8768"),
+        program!("CompareBaseQualities", DiagnosticsAndQCProgramGroup, Stable, "Compares the base qualities of two SAM/BAM/CRAM files"),
+        program!("SplitCRAM", FlowBasedProgramGroup, Experimental, "Split CRAM files to smaller files efficiently"),
+        program!("DumpTabixIndex", DiagnosticsAndQCProgramGroup, Stable, "Dumps a tabix index file."),
+        program!("GetPileupSummaries", CoverageAnalysisProgramGroup, Stable, "Tabulates pileup metrics for inferring contamination"),
+        program!("GatherPileupSummaries", DiagnosticsAndQCProgramGroup, Stable, "Combine output files from GetPileupSummary in the order defined by a sequence dictionary"),
+        program!("CalculateContamination", DiagnosticsAndQCProgramGroup, Stable, "Calculate the fraction of reads coming from cross-sample contamination"),
+        program!("GetNormalArtifactData", CoverageAnalysisProgramGroup, Stable, "Collects data for training normal artifact filter"),
+        program!("GatherNormalArtifactData", CoverageAnalysisProgramGroup, Stable, "Combine output files from GetNormalArtifactData in the order defined by a sequence dictionary"),
+        program!("MergeMutectStats", ShortVariantDiscoveryProgramGroup, Stable, "Merge the stats output by scatters of a single Mutect2 job"),
+        program!("ShiftFasta", ReferenceProgramGroup, Beta, "Creates a shifted fasta file and shift_back file"),
+        program!("GatherTranches", OtherProgramGroup, Beta, "Gathers scattered VQSLOD tranches into a single file"),
+        program!("FilterVariantTranches", VariantFilteringProgramGroup, Stable, "Apply tranche filtering"),
+        program!("RemoveNearbyIndels", VariantManipulationProgramGroup, Stable, "(Internal) Remove indels from the VCF file that are close to each other."),
+        program!("UpdateVCFSequenceDictionary", VariantManipulationProgramGroup, Stable, "Updates the sequence dictionary in a variant file."),
+        program!("AnnotateVcfWithExpectedAlleleFraction", VariantEvaluationProgramGroup, Stable, "(Internal) Annotate a vcf with expected allele fractions in pooled sequencing"),
+        program!("MTLowHeteroplasmyFilterTool", VariantFilteringProgramGroup, Stable, "If too many low het sites, filter all low het sites"),
+        program!("NuMTFilterTool", VariantFilteringProgramGroup, Stable, "Uses the median autosomal coverage and the allele depth to determine whether the allele might be a NuMT"),
+        program!("CreateSomaticPanelOfNormals", VariantFilteringProgramGroup, Beta, "Make a panel of normals for use with Mutect2"),
+        program!("CalculateAverageCombinedAnnotations", FlowBasedProgramGroup, Experimental, "Divides annotations that were summed by genomicsDB by number of samples to calculate average."),
+        program!("ValidateVariants", VariantEvaluationProgramGroup, Stable, "Validate VCF"),
+        program!("LeftAlignAndTrimVariants", VariantManipulationProgramGroup, Stable, "Left align and trim vairants"),
+        program!("VariantsToTable", VariantEvaluationProgramGroup, Stable, "Extract fields from a VCF file to a tab-delimited table"),
+        program!("CompareIntervalLists", IntervalsManipulationProgramGroup, Stable, "Compare two interval lists for equality"),
+        program!("SplitIntervals", IntervalsManipulationProgramGroup, Stable, "Split intervals into sub-interval files."),
+        program!("LearnReadOrientationModel", ShortVariantDiscoveryProgramGroup, Stable, "Get the maximum likelihood estimates of artifact prior probabilities in the orientation bias mixture model filter"),
+        program!("CollectF1R2Counts", CoverageAnalysisProgramGroup, Stable, "Collect F1R2 read counts for the Mutect2 orientation bias mixture model filter"),
+        program!("VariantFiltration", VariantFilteringProgramGroup, Stable, "Filter variant calls based on INFO and/or FORMAT annotations"),
+        program!("PrintFileDiagnostics", OtherProgramGroup, Experimental, "Print diagnostic information about a genomics file to stdout"),
+        program!("GatherVcfsCloud", VariantManipulationProgramGroup, Stable, "Gathers multiple VCF files from a scatter operation into a single VCF file"),
+        program!("TransferReadTags", ReadDataManipulationProgramGroup, Experimental, "Incorporate read tags in a SAM file to that of a matching SAM file"),
+        program!("PostProcessReadsForRSEM", ReadDataManipulationProgramGroup, Beta, "Reorder reads before running RSEM"),
+        program!("PrintDistantMates", ReadDataManipulationProgramGroup, Stable, "Unmaps reads with distant mates."),
+        program!("CallCopyRatioSegments", CopyNumberProgramGroup, Stable, "Calls copy-ratio segments as amplified, deleted, or copy-number neutral"),
+        program!("ConvertCountsToDepthFile", StructuralVariantDiscoveryProgramGroup, Experimental, "Converts *.counts.tsv to .rd.txt"),
+        program!("CondenseDepthEvidence", StructuralVariantDiscoveryProgramGroup, Experimental, "Merges adjacent DepthEvidence records."),
+        program!("PrintReadCounts", StructuralVariantDiscoveryProgramGroup, Experimental, "Prints count files for CNV determination."),
+        program!("PrintSVEvidence", StructuralVariantDiscoveryProgramGroup, Experimental, "Merges SV evidence records."),
+        program!("GeneExpressionEvaluation", CoverageAnalysisProgramGroup, Beta, "Evaluate gene expression from RNA-seq reads aligned to genome."),
+        program!("SiteDepthtoBAF", StructuralVariantDiscoveryProgramGroup, Experimental, "Convert SiteDepth to BafEvidence"),
+        program!("CollectSVEvidence", StructuralVariantDiscoveryProgramGroup, Beta, "Gathers paired-end and split read evidence files for use in the GATK-SV pipeline."),
+        program!("ModelSegments", CopyNumberProgramGroup, Stable, "Models segmented copy ratios from denoised copy ratios and segmented minor-allele fractions from allelic counts"),
+        program!("CombineSegmentBreakpoints", CopyNumberProgramGroup, Experimental, "Combine the breakpoints of two segment files and annotate the resulting intervals with chosen columns from each file."),
+        program!("TagGermlineEvents", CopyNumberProgramGroup, Experimental, "Do a simplistic tagging of germline events in a tumor segment file."),
+        program!("ConvertHeaderlessHadoopBamShardToBam", ReadDataManipulationProgramGroup, Beta, "Convert a headerless BAM shard into a readable BAM"),
+        program!("CreateHadoopBamSplittingIndex", OtherProgramGroup, Beta, "Create a Hadoop BAM splitting index"),
+        program!("DenoiseReadCounts", CopyNumberProgramGroup, Stable, "Denoises read counts to produce denoised copy ratios"),
+        program!("DetermineGermlineContigPloidy", CopyNumberProgramGroup, Stable, "Determines the baseline contig ploidy for germline samples given counts data"),
+        program!("GermlineCNVCaller", CopyNumberProgramGroup, Stable, "Calls copy-number variants in germline samples given their counts and the output of DetermineGermlineContigPloidy"),
+        program!("PostprocessGermlineCNVCalls", CopyNumberProgramGroup, Stable, "Postprocesses the output of GermlineCNVCaller and generates VCFs and denoised copy ratios"),
+        program!("PlotDenoisedCopyRatios", CopyNumberProgramGroup, Stable, "Creates plots of denoised copy ratios"),
+        program!("PlotModeledSegments", CopyNumberProgramGroup, Stable, "Creates plots of denoised and segmented copy-ratio and minor-allele-fraction estimates"),
+        program!("CreateReadCountPanelOfNormals", CopyNumberProgramGroup, Stable, "Creates a panel of normals for read-count denoising"),
+        program!("HaplotypeBasedVariantRecaller", ShortVariantDiscoveryProgramGroup, Experimental, "Calculate likelihood matrix for each Allele in VCF against a set of Reads limited by a set of Haplotypes"),
+        program!("SplitNCigarReads", ReadDataManipulationProgramGroup, Stable, "Split Reads with N in Cigar"),
+        program!("ASEReadCounter", CoverageAnalysisProgramGroup, Stable, "Generates table of filtered base counts at het sites for allele specific expression"),
+        program!("MethylationTypeCaller", MethylationProgramGroup, Experimental, "Identify methylated bases from bisulfite sequenced, methylation-aware BAMs"),
+        program!("DepthOfCoverage", CoverageAnalysisProgramGroup, Beta, "Generate coverage summary information for reads data"),
+        program!("CallableLoci", CoverageAnalysisProgramGroup, Experimental, "Determine callable status of loci"),
+        program!("Pileup", CoverageAnalysisProgramGroup, Stable, "Prints read alignments in samtools pileup format"),
+        program!("CheckPileup", DiagnosticsAndQCProgramGroup, Stable, "Compare GATK's internal pileup to a reference Samtools mpileup"),
+        program!("ClipReads", ReadDataManipulationProgramGroup, Stable, "Clip reads in a SAM/BAM/CRAM file"),
+        program!("PrintReads", ReadDataManipulationProgramGroup, Stable, "Print reads in the SAM/BAM/CRAM file"),
+        program!("UnmarkDuplicates", ReadDataManipulationProgramGroup, Stable, "Clears the 0x400 duplicate SAM flag"),
+        program!("AddOriginalAlignmentTags", ReadDataManipulationProgramGroup, Experimental, "Adds Original Alignment tag and original mate contig tag"),
+        program!("FixMisencodedBaseQualityReads", ReadDataManipulationProgramGroup, Stable, "Fix Illumina base quality scores in a SAM/BAM/CRAM file"),
+        program!("RevertBaseQualityScores", ReadDataManipulationProgramGroup, Stable, "Revert Quality Scores in a SAM/BAM/CRAM file"),
+        program!("ApplyBQSR", ReadDataManipulationProgramGroup, Stable, "Apply base quality score recalibration"),
+        program!("AnalyzeCovariates", DiagnosticsAndQCProgramGroup, Stable, "Evaluate and compare base quality score recalibration (BQSR) tables"),
+        #[cfg(feature = "gkl-bgzf")]
+        program!("ComposeSTRTableFile", ReferenceProgramGroup, Stable, "Composes a genome-wide STR location table used for DragSTR model auto-calibration"),
+        #[cfg(feature = "gkl-bgzf")]
+        program!("CalibrateDragstrModel", ShortVariantDiscoveryProgramGroup, Stable, "estimates the parameters for the DRAGstr model"),
+        #[cfg(feature = "gkl-bgzf")]
+        program!("VariantEval", VariantEvaluationProgramGroup, Beta, "General-purpose tool for variant evaluation (% in dbSNP, genotype concordance, Ti/Tv ratios, and a lot more)"),
+        #[cfg(feature = "gkl-bgzf")]
+        program!("AlleleFrequencyQC", VariantEvaluationProgramGroup, Beta, "General-purpose tool for variant evaluation (% in dbSNP, genotype concordance, Ti/Tv ratios, and a lot more)"),
+        #[cfg(feature = "gkl-bgzf")]
+        program!("CalculateGenotypePosteriors", VariantEvaluationProgramGroup, Stable, "Calculate genotype posterior probabilities given family and/or known population genotypes"),
+        #[cfg(feature = "gkl-bgzf")]
+        program!("SelectVariants", VariantManipulationProgramGroup, Stable, "Select a subset of variants from a VCF file"),
+        #[cfg(feature = "gkl-bgzf")]
+        program!("VariantAnnotator", VariantManipulationProgramGroup, Stable, "Tool for adding annotations to VCF files"),
+        #[cfg(feature = "gkl-bgzf")]
+        program!("SVAnnotate", StructuralVariantDiscoveryProgramGroup, Stable, "Adds gene overlap and variant consequence annotations to SV VCF from GATK-SV pipeline"),
+        #[cfg(feature = "gkl-bgzf")]
+        program!("SVConcordance", StructuralVariantDiscoveryProgramGroup, Beta, "Annotates structural variant genotype concordance"),
+        #[cfg(feature = "gkl-bgzf")]
+        program!("GroupedSVCluster", StructuralVariantDiscoveryProgramGroup, Beta, "Clusters structural variants grouping by type, size, and track overlap"),
+        #[cfg(feature = "gkl-bgzf")]
+        program!("SVCluster", StructuralVariantDiscoveryProgramGroup, Beta, "Clusters structural variants"),
+        #[cfg(feature = "gkl-bgzf")]
+        program!("JointGermlineCNVSegmentation", StructuralVariantDiscoveryProgramGroup, Beta, "Combine segmented gCNV VCFs."),
+        #[cfg(feature = "gkl-bgzf")]
+        program!("FilterFuncotations", VariantEvaluationProgramGroup, Experimental, "Filter variants based on clinically-significant Funcotations."),
+        #[cfg(feature = "gkl-bgzf")]
+        program!("FuncotateSegments", VariantEvaluationProgramGroup, Beta, "Functional annotation for segment files.  The output formats are not well-defined and subject to change."),
+        #[cfg(feature = "gkl-bgzf")]
+        program!("Funcotator", VariantEvaluationProgramGroup, Stable, "Functional Annotator"),
+        #[cfg(feature = "gkl-bgzf")]
+        program!("SVStratify", StructuralVariantDiscoveryProgramGroup, Beta, "Annotates variants by SV type, size, and reference tracks"),
+        #[cfg(feature = "gkl-bgzf")]
+        program!("CombineGVCFs", ShortVariantDiscoveryProgramGroup, Stable, "Merges one or more HaplotypeCaller GVCF files into a single GVCF with appropriate annotations"),
+        #[cfg(feature = "gkl-bgzf")]
+        program!("GnarlyGenotyper", ShortVariantDiscoveryProgramGroup, Beta, "Perform \"quick and dirty\" joint genotyping on one or more samples pre-called with HaplotypeCaller"),
+        program!("BaseRecalibrator", ReadDataManipulationProgramGroup, Stable, "Generates recalibration table for Base Quality Score Recalibration (BQSR)"),
+        program!("GatherBQSRReports", OtherProgramGroup, Stable, "Gathers scattered BQSR recalibration reports into a single file"),
+        program!("SplitReads", ReadDataManipulationProgramGroup, Stable, "Outputs reads from a SAM/BAM/CRAM by read group, sample and library name"),
+        program!("LeftAlignIndels", ReadDataManipulationProgramGroup, Stable, "Left-aligns indels from reads in a SAM/BAM/CRAM file"),
+        #[cfg(all(feature = "bwa-index", target_os = "linux", target_arch = "x86_64"))]
+        program!("BwaMemIndexImageCreator", ReferenceProgramGroup, Stable, "Create a BWA-MEM index image file for use with GATK BWA tools"),
+        program!("GtfToBed", ShortVariantDiscoveryProgramGroup, Stable, "Gencode GTF to BED"),
+        program!("CompareReferences", ReferenceProgramGroup, Experimental, "Display reference comparison as a tab-delimited table and summarize reference differences."),
+        program!("CheckReferenceCompatibility", ReferenceProgramGroup, Experimental, "Check a BAM/VCF for compatibility against specified references."),
+        program!("GroundTruthScorer", FlowBasedProgramGroup, Experimental, "Score reads against a reference/ground truth"),
+        program!("FlowFeatureMapper", FlowBasedProgramGroup, Experimental, "Map/find features in BAM file, output VCF. Initially mapping SNVs"),
+        program!("AddFlowBaseQuality", FlowBasedProgramGroup, Experimental, "Add base quality attribute to reads in in the SAM/BAM/CRAM file"),
+        program!("AddFlowSNVQuality", FlowBasedProgramGroup, Experimental, "Add SNV Quality to the flow-based CRAM"),
+        program!("ReadAnonymizer", OtherProgramGroup, Experimental, "Replace bases in reads with reference bases."),
+        program!("CollectAllelicCounts", CoverageAnalysisProgramGroup, Stable, "Collects reference and alternate allele counts at specified sites"),
+        program!("CollectAllelicCountsSpark", CoverageAnalysisProgramGroup, Stable, "Collects reference and alternate allele counts at specified sites"),
+        program!("PrintVariantsSpark", VariantManipulationProgramGroup, Stable, "Prints out variants from the input VCF."),
+        program!("PrintReadsSpark", ReadDataManipulationProgramGroup, Stable, "PrintReads on Spark"),
+        program!("SortSamSpark", ReadDataManipulationProgramGroup, Beta, "SortSam on Spark (works on SAM/BAM/CRAM)"),
+        program!("RevertSamSpark", ReadDataManipulationProgramGroup, Beta, "Reverts SAM, BAM or CRAM files to a previous state."),
+        program!("MarkDuplicatesSpark", ReadDataManipulationProgramGroup, Stable, "MarkDuplicates on Spark"),
+        program!("CompareDuplicatesSpark", DiagnosticsAndQCProgramGroup, Beta, "Determine if two potentially identical BAMs have the same duplicate reads"),
+        program!("PileupSpark", CoverageAnalysisProgramGroup, Beta, "Prints read alignments in samtools pileup format"),
+        program!("ExtractOriginalAlignmentRecordsByNameSpark", ReadDataManipulationProgramGroup, Beta, "Subsets reads by name"),
+        program!("CalcMetadataSpark", DiagnosticsAndQCProgramGroup, Beta, "(Internal) Collects read metrics relevant to structural variant discovery"),
+        program!("ExtractSVEvidenceSpark", StructuralVariantDiscoveryProgramGroup, Beta, "(Internal) Extracts evidence of structural variations from reads"),
+        program!("ApplyBQSRSpark", ReadDataManipulationProgramGroup, Beta, "Apply base quality score recalibration on Spark"),
+        program!("BaseRecalibratorSpark", ReadDataManipulationProgramGroup, Beta, "Generate recalibration table for Base Quality Score Recalibration (BQSR) on Spark"),
+        program!("BQSRPipelineSpark", ReadDataManipulationProgramGroup, Beta, "Both steps of BQSR (BaseRecalibrator and ApplyBQSR) on Spark"),
+        program!("CountReadsSpark", CoverageAnalysisProgramGroup, Stable, "Counts reads in the input SAM/BAM"),
+        program!("CountBasesSpark", CoverageAnalysisProgramGroup, Stable, "Counts bases in the input SAM/BAM"),
+        program!("CountVariantsSpark", VariantEvaluationProgramGroup, Stable, "CountVariants on Spark"),
+        program!("FlagStatSpark", DiagnosticsAndQCProgramGroup, Stable, "Spark tool to accumulate flag statistics"),
+        program!("CollectQualityYieldMetricsSpark", DiagnosticsAndQCProgramGroup, Beta, "Collects quality yield metrics from SAM/BAM/CRAM file(s)."),
+        program!("CollectInsertSizeMetricsSpark", DiagnosticsAndQCProgramGroup, Beta, "Collects insert size distribution information on alignment data"),
+        program!("CollectMultipleMetricsSpark", DiagnosticsAndQCProgramGroup, Beta, "Runs multiple metrics collection modules for a given alignment file"),
+        program!("MeanQualityByCycleSpark", DiagnosticsAndQCProgramGroup, Beta, "MeanQualityByCycle on Spark"),
+        program!("QualityScoreDistributionSpark", DiagnosticsAndQCProgramGroup, Beta, "QualityScoreDistribution on Spark"),
+        program!("CollectBaseDistributionByCycleSpark", DiagnosticsAndQCProgramGroup, Beta, "Collects base distribution per cycle in SAM/BAM/CRAM file(s)."),
+        program!("MergeAnnotatedRegions", CopyNumberProgramGroup, Experimental, "Merge annotated genomic regions based entirely on touching/overlapping intervals."),
+        program!("MergeAnnotatedRegionsByAnnotation", CopyNumberProgramGroup, Experimental, "Merge annotated genomic regions within specified distance if annotation value(s) are exactly the same."),
+    ];
+
+    pub(super) fn toolNames() -> String {
+        TOOLS
+            .iter()
+            .map(|tool| tool.name)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn getDisplaySummaryForTool(out: &mut String, tool: &CommandLineProgramProperties) {
+        let name = tool.name;
+        if name.len() >= 45 {
+            write!(out, "{GREEN}    {name}    ").unwrap();
+        } else {
+            write!(out, "{GREEN}    {name:<45}").unwrap();
+        }
+        match tool.stage {
+            Stage::Experimental => write!(out, "{RED}(EXPERIMENTAL Tool) ").unwrap(),
+            Stage::Beta => write!(out, "{RED}(BETA Tool) ").unwrap(),
+            Stage::Stable => {}
+        }
+        writeln!(out, "{CYAN}{}{KNRM}", tool.oneLineSummary).unwrap();
+    }
+
+    pub(super) fn printUsage(mut destination: impl std::io::Write) {
+        let mut out=format!("{BOLDRED}USAGE:  {GREEN}<program name>{BOLDRED} [-h]\n\n{KNRM}{BOLDRED}Available Programs:\n{KNRM}");
+        let mut programsByGroup = BTreeMap::new();
+        for tool in TOOLS {
+            programsByGroup
+                .entry(tool.group)
+                .or_insert_with(Vec::new)
+                .push(tool);
+        }
+        for (group, mut tools) in programsByGroup {
+            let heading = format!("{group}:");
+            write!(out, "{WHITE}{RULE}\n{KNRM}").unwrap();
+            writeln!(out, "{RED}{heading:<48} {:<45}{KNRM}", tools[0].description).unwrap();
+            tools.sort_unstable_by_key(|tool| tool.name);
+            for tool in tools {
+                getDisplaySummaryForTool(&mut out, tool);
+            }
+            out.push('\n');
+        }
+        let _ = writeln!(destination, "{out}{WHITE}{RULE}\n{KNRM}");
     }
 }

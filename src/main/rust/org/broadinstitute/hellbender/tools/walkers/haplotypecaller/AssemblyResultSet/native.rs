@@ -199,6 +199,13 @@ impl GivenAlleleResult<'_> {
     }
 }
 
+fn haplotypeEventComparator(a: &Event, b: &Event) -> std::cmp::Ordering {
+    a.getStart()
+        .cmp(&b.getStart())
+        .then_with(|| a.refAllele().length().cmp(&b.refAllele().length()))
+        .then_with(|| a.altAllele().cmp(b.altAllele()))
+}
+
 fn getAllVariantContexts(maps: &[EventMap]) -> Vec<&Event> {
     // The TreeSet comparator differs from Event.equals. Stable sorting
     // retains the first event when two different sources compare equal.
@@ -206,15 +213,94 @@ fn getAllVariantContexts(maps: &[EventMap]) -> Vec<&Event> {
         .iter()
         .flat_map(EventMap::getEvents)
         .collect::<Vec<_>>();
-    let order = |a: &Event, b: &Event| {
-        a.getStart()
-            .cmp(&b.getStart())
-            .then_with(|| a.refAllele().length().cmp(&b.refAllele().length()))
-            .then_with(|| a.altAllele().cmp(b.altAllele()))
-    };
-    events.sort_by(|a, b| order(a, b));
-    events.dedup_by(|a, b| order(a, b).is_eq());
+    events.sort_by(|a, b| haplotypeEventComparator(a, b));
+    events.dedup_by(|a, b| haplotypeEventComparator(a, b).is_eq());
     events
+}
+
+/// Event maps are aligned with the input haplotypes, including the reference.
+/// The ordered union retains the first event under HAPLOTYPE_EVENT_COMPARATOR.
+pub struct VariationEvents {
+    maxMnpDistance: i32,
+    eventMaps: Vec<EventMap>,
+    events: Vec<Event>,
+}
+
+impl VariationEvents {
+    pub fn eventMaps(&self) -> &[EventMap] {
+        &self.eventMaps
+    }
+    pub fn maxMnpDistance(&self) -> i32 {
+        self.maxMnpDistance
+    }
+    pub fn events(&self) -> &[Event] {
+        &self.events
+    }
+}
+
+fn buildEventMap(
+    h: &Haplotype,
+    reference: Option<&[u8]>,
+    loc: Option<&SimpleInterval>,
+    maxMnpDistance: i32,
+) -> HtsResult<EventMap> {
+    let missing = || Failure(3, "java.lang.NullPointerException".into());
+    EventMap::fromHaplotype(
+        HaplotypeAlignment {
+            bases: h.getBases(),
+            cigar: h.getCigar().ok_or_else(missing)?,
+            alignmentStartHapwrtRef: h.getAlignmentStartHapwrtRef(),
+            collapsed: h.isCollapsed(),
+        },
+        reference.ok_or_else(missing)?,
+        loc.ok_or_else(missing)?,
+        maxMnpDistance,
+    )
+}
+
+fn regenerateVariationEvents<'a>(
+    haplotypes: impl Iterator<Item = &'a Haplotype>,
+    reference: Option<&[u8]>,
+    loc: Option<&SimpleInterval>,
+    maxMnpDistance: i32,
+) -> HtsResult<VariationEvents> {
+    if maxMnpDistance < 0 {
+        return Err(argument("maxMnpDistance may not be negative."));
+    }
+    let eventMaps = haplotypes
+        .map(|h| buildEventMap(h, reference, loc, maxMnpDistance))
+        .collect::<HtsResult<Vec<_>>>()?;
+    let events = getAllVariantContexts(&eventMaps)
+        .into_iter()
+        .cloned()
+        .collect();
+    Ok(VariationEvents {
+        maxMnpDistance,
+        eventMaps,
+        events,
+    })
+}
+
+impl<A> AssemblyResultSet<'_, A> {
+    pub fn getVariationEvents(&self, maxMnpDistance: i32) -> HtsResult<VariationEvents> {
+        regenerateVariationEvents(
+            self.haplotypes.iter(),
+            self.fullReferenceWithPadding,
+            self.paddedReferenceLoc,
+            maxMnpDistance,
+        )
+    }
+}
+
+impl<A> TrimmedAssemblyResultSet<'_, '_, A> {
+    pub fn getVariationEvents(&self, maxMnpDistance: i32) -> HtsResult<VariationEvents> {
+        regenerateVariationEvents(
+            self.haplotypes.iter().map(|h| &h.haplotype),
+            self.fullReferenceWithPadding,
+            self.paddedReferenceLoc,
+            maxMnpDistance,
+        )
+    }
 }
 
 fn isSymbolic(a: &Allele) -> bool {
@@ -240,15 +326,10 @@ impl<'a, A> AssemblyResultSet<'a, A> {
         }
         let missing = || Failure(3, "java.lang.NullPointerException".into());
         let build = |h: &Haplotype| {
-            EventMap::fromHaplotype(
-                HaplotypeAlignment {
-                    bases: h.getBases(),
-                    cigar: h.getCigar().ok_or_else(missing)?,
-                    alignmentStartHapwrtRef: h.getAlignmentStartHapwrtRef(),
-                    collapsed: h.isCollapsed(),
-                },
-                self.fullReferenceWithPadding.ok_or_else(missing)?,
-                self.paddedReferenceLoc.ok_or_else(missing)?,
+            buildEventMap(
+                h,
+                self.fullReferenceWithPadding,
+                self.paddedReferenceLoc,
                 maxMnpDistance,
             )
         };
@@ -318,3 +399,132 @@ impl<'a, A> AssemblyResultSet<'a, A> {
         }))
     }
 }
+
+/// The event set used by HaplotypeCallerEngine.callRegion for trimming.
+/// Bad events only exclude assembled events. Both pileup and given alleles
+/// are then added, in that order, with the TreeSet comparator. With the
+/// ordinary empty inputs, reuse the existing ordered event slice.
+pub fn allVariationEvents<'a>(
+    assembled: &'a [Event],
+    goodPileupEvents: &[Event],
+    badPileupEvents: &HashSet<Event>,
+    givenAlleles: &[Event],
+) -> std::borrow::Cow<'a, [Event]> {
+    use std::borrow::Cow;
+    if goodPileupEvents.is_empty() && badPileupEvents.is_empty() && givenAlleles.is_empty() {
+        return Cow::Borrowed(assembled);
+    }
+    let mut events = assembled
+        .iter()
+        .filter(|e| !badPileupEvents.contains(*e))
+        .chain(goodPileupEvents)
+        .chain(givenAlleles)
+        .cloned()
+        .collect::<Vec<_>>();
+    events.sort_by(haplotypeEventComparator);
+    events.dedup_by(|a, b| haplotypeEventComparator(a, b).is_eq());
+    Cow::Owned(events)
+}
+
+impl<'a> AssemblyResultSet<'a, ()> {
+    /// The ordinary sequence-graph branch calls add(h), not add(h, result).
+    /// Its associations remain empty even when a variant was discovered.
+    pub(crate) fn fromSequenceGraph(
+        haplotypes: &'a [Haplotype],
+        refHaplotype: &'a Haplotype,
+        fullReferenceWithPadding: Option<&'a [u8]>,
+        paddedReferenceLoc: Option<&'a SimpleInterval>,
+    ) -> Self {
+        use std::sync::LazyLock;
+        static EMPTY: LazyLock<HashMap<&'static Haplotype, &'static ()>> =
+            LazyLock::new(HashMap::new);
+        Self {
+            haplotypes,
+            refHaplotype: Some(refHaplotype),
+            assemblyResultByHaplotype: &EMPTY,
+            fullReferenceWithPadding,
+            paddedReferenceLoc,
+        }
+    }
+}
+
+/// A contiguous list for the native likelihood calculators. The original
+/// region remains with the caller so its trimmed reads can be filtered
+/// independently without cloning either the reads or the haplotypes.
+pub struct GenotypingAssembly {
+    haplotypes: Vec<Haplotype>,
+    refIndex: usize,
+    variationPresent: bool,
+    eventMaps: Option<Vec<EventMap>>,
+    preRemovalEvents: Option<Vec<Event>>,
+    lastMaxMnpDistanceUsed: i32,
+}
+
+impl GenotypingAssembly {
+    pub fn getHaplotypeList(&self) -> &[Haplotype] {
+        &self.haplotypes
+    }
+    pub fn getReferenceHaplotype(&self) -> &Haplotype {
+        &self.haplotypes[self.refIndex]
+    }
+    pub fn isVariationPresent(&self) -> bool {
+        self.variationPresent && self.haplotypes.len() > 1
+    }
+    pub fn getHaplotypeCount(&self) -> usize {
+        self.haplotypes.len()
+    }
+    pub fn eventMaps(&self) -> Option<&[EventMap]> {
+        self.eventMaps.as_deref()
+    }
+}
+
+impl TrimmedAssemblyResultSet<'_, '_, ()> {
+    /// Complete ordinary sequence-graph trimming. This consumes the
+    /// correspondence to untrimmed haplotypes after trimTo has transferred
+    /// the reference and ordering. The original assembly remains unchanged.
+    pub fn addGivenAlleles(
+        self,
+        givenAlleles: &[Event],
+        maxMnpDistance: i32,
+        haplotypeToReferenceSWParameters: Parameters,
+    ) -> HtsResult<GenotypingAssembly> {
+        let mut result = GenotypingAssembly {
+            haplotypes: self.haplotypes.into_iter().map(|h| h.haplotype).collect(),
+            refIndex: self.refIndex,
+            variationPresent: self.variationPresent,
+            eventMaps: None,
+            preRemovalEvents: None,
+            lastMaxMnpDistanceUsed: maxMnpDistance,
+        };
+        if !givenAlleles.is_empty() {
+            let source = AssemblyResultSet::fromSequenceGraph(
+                &result.haplotypes,
+                result.getReferenceHaplotype(),
+                self.fullReferenceWithPadding,
+                self.paddedReferenceLoc,
+            );
+            if let Some(given) = source.addGivenAlleles(
+                givenAlleles,
+                maxMnpDistance,
+                haplotypeToReferenceSWParameters,
+            )? {
+                let GivenAlleleResult {
+                    added,
+                    eventMaps,
+                    variationPresent,
+                    ..
+                } = given;
+                result.haplotypes.extend(added);
+                result.eventMaps = Some(eventMaps);
+                result.variationPresent = variationPresent;
+            }
+        }
+        Ok(result)
+    }
+}
+
+#[cfg(not(feature = "htsjdk-jni"))]
+#[path = "pileup.rs"]
+mod pileup;
+#[cfg(not(feature = "htsjdk-jni"))]
+pub use pileup::HAPLOTYPE_DELETION_WARNING;

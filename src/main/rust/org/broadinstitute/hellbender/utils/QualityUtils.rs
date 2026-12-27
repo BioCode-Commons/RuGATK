@@ -157,3 +157,20 @@ pub fn qualToErrorProbByte(env: &mut jni::JNIEnv, qual: i8) -> jni::errors::Resu
     }
     qualToErrorProb(env, qual as u8 as f64)
 }
+
+/// Same division as QualityUtils.qualToErrorProb(double). Do not substitute
+/// the -0.1 multiplication from the log10 variant.
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[allow(non_snake_case)]
+pub fn qualToProb(qual: f64, pow10: fn(f64) -> f64) -> crate::failure::HtsResult<f64> {
+    if qual >= 0.0 {
+        return Ok(1.0 - pow10(qual / -10.0));
+    }
+    Err(crate::failure::Failure(
+        3,
+        format!(
+            "java.lang.IllegalArgumentException: qual must be >= 0.0 but got {}",
+            rupicard_jdk::java::lang::double::toString(qual)
+        ),
+    ))
+}

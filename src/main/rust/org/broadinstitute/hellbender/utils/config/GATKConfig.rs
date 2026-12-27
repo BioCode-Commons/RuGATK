@@ -184,12 +184,16 @@ pub(crate) const FIELDS: &[Field] = &[
 impl GATKConfig {
     #[allow(non_snake_case)]
     pub fn discoveredReadFilters(&self) -> Vec<&'static str> {
+        #[cfg(feature = "htsjdk-jni")]
+        use crate::read_walker::filter_options::header::NAMES;
+        #[cfg(not(feature = "htsjdk-jni"))]
+        use crate::read_walker_native::filter_options::NAMES;
         let packages = self
             .read_filter_packages()
             .split(',')
             .map(str::trim)
             .collect::<Vec<_>>();
-        crate::read_walker::filter_options::header::NAMES
+        NAMES
             .iter()
             .copied()
             .filter(|name| {

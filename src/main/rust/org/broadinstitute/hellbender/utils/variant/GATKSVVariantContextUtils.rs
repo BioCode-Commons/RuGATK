@@ -1,7 +1,7 @@
 //! Allele calls from sample and reference copy numbers.
 #![allow(non_snake_case)]
 use crate::{
-    failure::HtsResult, sv_call_record_utils::argument, variant_walker_base_native::internal,
+    failure::HtsResult, queryname_sam::exception, variant_walker_base_native::internal,
 };
 use ruhtsjdk::htsjdk::variant::variantcontext::Allele;
 pub(crate) fn getAlleleForCopyNumber(copy: i32, ploidy: i32, reference: &Allele) -> Allele {
@@ -12,7 +12,8 @@ pub(crate) fn getAlleleForCopyNumber(copy: i32, ploidy: i32, reference: &Allele)
     }
 }
 pub(crate) fn copies(n: i32, a: &Allele) -> HtsResult<Vec<Allele>> {
-    let n = usize::try_from(n).map_err(|_| argument(format!("List length = {n}")))?;
+    let n = usize::try_from(n)
+        .map_err(|_| exception("java.lang.IllegalArgumentException", format!("List length = {n}")))?;
     let mut v = Vec::new();
     v.try_reserve_exact(n).map_err(internal)?;
     v.resize(n, a.clone());

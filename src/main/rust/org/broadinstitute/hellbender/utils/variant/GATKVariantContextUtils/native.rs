@@ -786,7 +786,7 @@ pub(crate) fn applyGenotypeFilters(
 #[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
 pub(crate) mod pileup {
     use super::{Allele, HtsResult};
-    use crate::{queryname_sam::exception, read_pileup::variant::Element};
+    use crate::{queryname_sam::exception, read_pileup::variant::Element, trilean::Trilean};
     #[derive(Copy, Clone, PartialEq, Eq)]
     pub(crate) enum Type {
         NoVariation,
@@ -845,10 +845,10 @@ pub(crate) mod pileup {
             && !a.starts_with(r)
     }
 
-    pub(crate) fn doesReadContainAllele(pe: &Element<'_>, allele: &Allele) -> Option<bool> {
+    pub(crate) fn doesReadContainAllele(pe: &Element<'_>, allele: &Allele) -> Trilean {
         pe.bases
             .get(pe.offset..pe.offset + allele.getBases().len())
-            .map(|s| allele.basesMatch(s))
+            .map_or(Trilean::UNKNOWN, |s| Trilean::of(allele.basesMatch(s)))
     }
 
     fn isIndelInThePileupElement(
@@ -882,7 +882,7 @@ pub(crate) mod pileup {
         minBQ: i32,
     ) -> HtsResult<Option<&'a Allele>> {
         let mut chosen = None;
-        if doesReadContainAllele(pe, reference) == Some(true)
+        if doesReadContainAllele(pe, reference) == Trilean::TRUE
             && !pe.beforeDeletion
             && !pe.beforeInsertion
         {
@@ -892,7 +892,7 @@ pub(crate) mod pileup {
             for alt in alts {
                 if match typeOfVariant(reference, alt)? {
                     Type::Indel => isIndelInThePileupElement(pe, reference, alt)?,
-                    Type::Mnp | Type::Snp => doesReadContainAllele(pe, alt) == Some(true),
+                    Type::Mnp | Type::Snp => doesReadContainAllele(pe, alt) == Trilean::TRUE,
                     _ => false,
                 } {
                     chosen = Some(alt);

@@ -35,22 +35,26 @@ impl<'a> CompositeOutputRenderer<'a> {
     }
     pub fn write(&mut self, seg: &Segment<'_>, annotation: Option<[String; 5]>) -> HtsResult<()> {
         let symbolic = annotation.is_some();
-        let [genes, left, right, start_exon, end_exon] =
-            annotation.unwrap_or_else(|| std::array::from_fn(|_| "__UNKNOWN__".to_owned()));
-        let start = seg.record.getStart().to_string();
-        let end = seg.record.getEnd().to_string();
+        let [genes, left, right, start_exon, end_exon] = annotation.unwrap_or_else(|| {
+            std::array::from_fn(|_| super::shared::UNKNOWN_VALUE_STRING.to_owned())
+        });
+        let location = super::locatable::create(seg.record);
         let field = |name: &str| seg.field(name);
-        let allele = if symbolic { "" } else { "__UNKNOWN__" };
+        let allele = if symbolic {
+            ""
+        } else {
+            super::shared::UNKNOWN_VALUE_STRING
+        };
         let row: [&str; 15] = [
             allele,
             &right,
-            &end,
+            &location.end,
             &left,
             field("Segment_Mean"),
             &genes,
             field("Sample"),
-            &start,
-            seg.record.getContig(),
+            &location.start,
+            location.contig,
             field("build"),
             field("Num_Probes"),
             &start_exon,

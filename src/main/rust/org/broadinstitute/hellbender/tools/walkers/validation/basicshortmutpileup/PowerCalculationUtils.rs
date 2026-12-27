@@ -5,6 +5,7 @@ use crate::{
     failure::HtsResult,
     gatk_variant_context_utils_native::pileup::{chooseAlleleForRead, doesReadContainAllele},
     read_pileup::variant::Element,
+    trilean::Trilean,
     variant_walker_base_native::internal,
 };
 use commons_math::special::regularized_beta_35;
@@ -54,11 +55,11 @@ pub(crate) fn calculateMaxAltRatio(
         // Trilean.UNKNOWN (short read) is excluded unless followed by an indel.
         if pe.beforeDeletion || pe.beforeInsertion {
             alt += 1;
-        } else if let Some(equal) = doesReadContainAllele(pe, reference) {
-            if equal {
-                matching += 1;
-            } else {
-                alt += 1;
+        } else {
+            match doesReadContainAllele(pe, reference) {
+                Trilean::TRUE => matching += 1,
+                Trilean::FALSE => alt += 1,
+                Trilean::UNKNOWN => {}
             }
         }
     }

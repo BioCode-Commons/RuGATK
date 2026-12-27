@@ -1,9 +1,6 @@
 //! Local Spark arguments corresponding to SparkCommandLineArgumentCollection.java.
 #![allow(non_snake_case)]
-use crate::{
-    failure::{Failure, HtsResult},
-    variant_walker::native::user,
-};
+use crate::failure::{Failure, HtsResult};
 use rupicard_barclay::argparser::command_line_argument_parser::{
     ArgumentSpec as Spec, ParsedArguments,
 };
@@ -50,8 +47,8 @@ impl<'a> SparkCommandLineArgumentCollection<'a> {
         Ok(entries)
     }
 
-    pub(crate) fn getSparkMaster(&self) -> &'a str {
-        self.sparkMaster.unwrap_or("local[*]")
+    pub(crate) fn getSparkMaster<'v>(&'v self, default: &'v str) -> &'v str {
+        self.sparkMaster.unwrap_or(default)
     }
 
     pub(crate) fn getSparkVerbosity<'v>(&'v self, toolVerbosity: &'v str) -> &'v str {
@@ -59,50 +56,5 @@ impl<'a> SparkCommandLineArgumentCollection<'a> {
             "WARNING" => "WARN",
             other => other,
         })
-    }
-
-    pub(crate) fn localSettings(&self, args: &ParsedArguments<'_>) -> HtsResult<(&'a str, bool)> {
-        let mut master = self.getSparkMaster();
-        let mut javaSerializer = false;
-        for (key, value) in self.getSparkProperties()? {
-            match key {
-                "spark.master" => master = value,
-                "spark.serializer" => match value {
-                    "org.apache.spark.serializer.KryoSerializer" => (),
-                    "org.apache.spark.serializer.JavaSerializer" => javaSerializer = true,
-                    _ => {
-                        return Err(Failure(
-                            69,
-                            format!("Unsupported Spark serializer: {value}"),
-                        ))
-                    }
-                },
-                "spark.ui.enabled" | "spark.app.name" => (),
-                k if !k.starts_with("spark.") => (),
-                _ => {
-                    return Err(Failure(
-                        69,
-                        format!("Unsupported local Spark property: {key}"),
-                    ))
-                }
-            }
-        }
-        let level = self.getSparkVerbosity(args.get("verbosity").unwrap_or("INFO"));
-        if ![
-            "ALL", "DEBUG", "ERROR", "WARN", "INFO", "OFF", "FATAL", "TRACE",
-        ]
-        .iter()
-        .any(|v| v.eq_ignore_ascii_case(level))
-        {
-            return Err(Failure(3,format!("java.lang.IllegalArgumentException: requirement failed: Supplied level {level} did not match one of: ALL,DEBUG,ERROR,WARN,INFO,OFF,FATAL,TRACE")));
-        }
-        // Disq broadcasts non-serializable traversal parameters only
-        // for interval-restricted input. Whole-file reads need no broadcast.
-        if javaSerializer && (args.has("intervals") || args.has("exclude-intervals")) {
-            if let Some(path) = args.get("input") {
-                return Err(user(format!("Failed to load reads from {path}\n Caused by:org.disq_bio.disq.HtsjdkReadsTraversalParameters")));
-            }
-        }
-        Ok((master, javaSerializer))
     }
 }

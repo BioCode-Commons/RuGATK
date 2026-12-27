@@ -95,13 +95,7 @@ impl PartitionStatistics {
                 libraries.len() - 1
             }
         };
-        let aligned = read
-            .getCigar()
-            .map_err(user)?
-            .getCigarElements()
-            .iter()
-            .filter(|e| e.getOperator().isAlignment())
-            .fold(0i32, |n, e| n.wrapping_add(e.getLength()));
+        let aligned = crate::cigar_utils::countAlignedBases(read.getCigar().map_err(user)?);
         let testable = filter.isTemplateLenTestable(read, aligned)?;
         let qualities = read
             .getBaseQualities()

@@ -101,13 +101,7 @@ pub(crate) fn buildMetadata(
             if read.getFlags() & 0x100 == 0 {
                 let aligned = match aligned {
                     Some(n) => n,
-                    None => read
-                        .getCigar()
-                        .map_err(user)?
-                        .getCigarElements()
-                        .iter()
-                        .filter(|e| e.getOperator().isAlignment())
-                        .fold(0i32, |n, e| n.wrapping_add(e.getLength())),
+                    None => crate::cigar_utils::countAlignedBases(read.getCigar().map_err(user)?),
                 };
                 if filter.isEvidence(&read, aligned) {
                     reads.push((read, contig, aligned))

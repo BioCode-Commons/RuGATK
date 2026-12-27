@@ -1,7 +1,10 @@
 //! Local GENCODE configuration and optional sources for variant annotation.
 use super::{
     unsupported, user,
-    variant::{factory::Source, vcf_source::Config as VcfConfig, xsv::Config as XsvConfig},
+    variant::{
+        factory::Source, locatable::Config as LocatableConfig, vcf_source::Config as VcfConfig,
+        xsv::Config as XsvConfig,
+    },
     HtsResult,
 };
 use ruhtsjdk::htsjdk::io::{HtsPath, IOPath};
@@ -63,6 +66,15 @@ pub(super) fn getGencodeSource(
                     };
                     properties.insert(k.trim(), v.trim());
                 }
+                if variant && properties.get("type") == Some(&"locatableXSV") {
+                    let config =
+                        createLocatableXsvDataSource(&parent, &properties, contents.as_bytes())?;
+                    if !names.insert(config.name.clone()) || config.name == "Gencode" {
+                        return Err(super::variant::unsupported("duplicate data source name"));
+                    }
+                    tables.push(Source::Locatable(config));
+                    continue;
+                }
                 if variant && properties.get("type") == Some(&"simpleXSV") {
                     let config = createSimpleXsvDataSource(&parent, &properties)?;
                     if !names.insert(config.name.clone()) || config.name == "Gencode" {
@@ -81,7 +93,7 @@ pub(super) fn getGencodeSource(
                 }
                 if variant && properties.get("type") != Some(&"gencode") {
                     return Err(super::variant::unsupported(
-                        "expected GENCODE, gene-keyed simpleXSV or indexed VCF",
+                        "expected GENCODE, gene-keyed simpleXSV, indexed locatableXSV or indexed VCF",
                     ));
                 }
                 if properties.get("type") != Some(&"gencode") {
@@ -208,5 +220,48 @@ fn createVcfDataSource(parent: &Path, properties: &BTreeMap<&str, &str>) -> HtsR
         name: name.to_owned(),
         version: version.to_owned(),
         file: filename.to_owned(),
+    })
+}
+
+fn createLocatableXsvDataSource(
+    parent: &Path,
+    properties: &BTreeMap<&str, &str>,
+    raw: &[u8],
+) -> HtsResult<LocatableConfig> {
+    use super::variant::unsupported;
+    let get = |key: &str| {
+        properties
+            .get(key)
+            .copied()
+            .ok_or_else(|| unsupported("incomplete locatableXSV configuration"))
+    };
+    let name = get("name")?;
+    let version = get("version")?;
+    if !name.is_ascii() || name.is_empty() || !version.is_ascii() {
+        return Err(unsupported("unrecognized locatableXSV name or version"));
+    }
+    if get("xsv_delimiter")? != r"\t"
+        || properties
+            .get("isB37DataSource")
+            .is_some_and(|v| !v.eq_ignore_ascii_case("false"))
+    {
+        return Err(unsupported(
+            "expected tab-delimited locatableXSV on the same reference build",
+        ));
+    }
+    let file = parent.join(get("src_file")?);
+    if !file.is_file()
+        || file.to_string_lossy().ends_with(".gz")
+        || !Path::new(&format!("{}.idx", file.display())).is_file()
+    {
+        return Err(unsupported(
+            "expected an uncompressed indexed local locatableXSV file",
+        ));
+    }
+    Ok(LocatableConfig {
+        name: name.to_owned(),
+        version: version.to_owned(),
+        file,
+        properties: raw.to_owned(),
     })
 }

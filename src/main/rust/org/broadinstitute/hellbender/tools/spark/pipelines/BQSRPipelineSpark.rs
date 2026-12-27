@@ -3,7 +3,7 @@
 use crate::{
     apply_bqsr_unique_arguments::ApplyBQSRUniqueArgumentCollection,
     failure::{Failure, HtsResult},
-    gatk_spark_tool::{bamPartitionSplitSize, localWorkers, GATKSparkTool},
+    gatk_spark_tool::{bamPartitionSplitSize, GATKSparkTool},
     join_reads_with_variants::JoinReadsWithVariants,
     read_walker_native::{sam::spark_filters, Filter},
     reads_spark_sink::{ReadsSparkSink, WriteArguments},
@@ -56,12 +56,13 @@ pub(crate) fn runTool(
             input,
             args,
             Some(path),
-            localWorkers(args)?,
+            initialReads.workers,
             bamPartitionSplitSize(args)?,
         )?),
         filters,
         intervals: initialReads.intervals.clone(),
         unmapped: initialReads.unmapped,
+        workers: initialReads.workers,
         javaSerializer: initialReads.javaSerializer,
     };
     let report =

@@ -33,6 +33,11 @@ impl<'p, F> ReferenceMultiSparkSource<'p, F> {
                 referenceWindowFunction,
             });
         }
+        Self::fromFasta(spec, referenceWindowFunction)
+    }
+
+    /// For callers that already dispatched two-bit references separately.
+    pub(crate) fn fromFasta(spec: &'p HtsPath, referenceWindowFunction: F) -> HtsResult<Self> {
         if !spec.isFasta() {
             return Err(user(format!(
                 "Couldn't read the given reference, reference must be a .fasta or .2bit file.\n Reference provided was: {}",

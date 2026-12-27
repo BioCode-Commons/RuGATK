@@ -106,6 +106,7 @@ pub(crate) fn runTool(
         reads: Some(reads),
         intervals: ctx.intervals,
         unmapped: ctx.unmapped,
+        workers: ctx.workers,
         javaSerializer: ctx.javaSerializer,
         filters: vec![predicate],
     };

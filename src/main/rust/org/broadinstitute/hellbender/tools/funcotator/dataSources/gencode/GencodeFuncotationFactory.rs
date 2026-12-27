@@ -11,30 +11,8 @@ use std::{
     path::Path,
 };
 
-pub(super) struct Exon {
-    pub start: i32,
-    pub end: i32,
-    pub number: usize,
-}
-pub(super) struct Tx {
-    pub id: String,
-    pub(super) name: String,
-    pub(super) start: i32,
-    pub(super) end: i32,
-    pub reverse: bool,
-    pub exons: Vec<Exon>,
-    pub level: i32,
-    pub coding: bool,
-    pub length: i32,
-    pub appris: usize,
-    pub mane: bool,
-    pub(super) gene_coding: bool,
-    pub(super) lincrna: bool,
-    pub(super) cds: Vec<(i32, i32)>,
-    pub(super) stop_codon: Vec<(i32, i32)>,
-    pub(super) utr: Vec<(i32, i32)>,
-    pub(super) start_codon: Vec<(i32, i32)>,
-}
+pub(super) use crate::gtf_codec::transcript::GencodeGtfTranscriptFeature as Tx;
+use crate::gtf_codec::transcript::Leaf;
 impl Tx {
     fn overlaps(&self, start: i32, end: i32) -> bool {
         self.start <= end && self.end >= start
@@ -42,10 +20,10 @@ impl Tx {
     // Segment breakpoints are scored as a reference-to-reference substitution.
     pub fn classification(&self, p: i32, window: i32) -> i32 {
         let in_range = |&(s, e): &(i32, i32)| s <= p && p <= e;
-        if self.start_codon.iter().any(in_range) {
+        if self.start_codons().any(in_range) {
             return 3;
         }
-        if self.utr.iter().any(in_range) {
+        if self.getUtrs().any(in_range) {
             return 6;
         }
         for (i, exon) in self.exons.iter().enumerate() {
@@ -140,7 +118,8 @@ impl GencodeFuncotationFactory {
                 input.seek(SeekFrom::Start(start)).map_err(user)?;
                 let mut reader = BufReader::new((&mut *input).take(end - start));
                 let mut raw = String::new();
-                let mut current = None;
+                let mut current: Option<usize> = None;
+                let mut leaves = Vec::new();
                 loop {
                     raw.clear();
                     if reader.read_line(&mut raw).map_err(user)? == 0 {
@@ -156,16 +135,19 @@ impl GencodeFuncotationFactory {
                     let Some(kind) = columns.nth(1) else {
                         return Err(user("Malformed GTF feature"));
                     };
+                    if matches!(kind, "gene" | "transcript") {
+                        if let Some(idx) = current.take() {
+                            list[idx].attach(&mut leaves)?;
+                        }
+                    }
                     if kind == "gene" {
                         if retain_genes {
                             let gene = GencodeGtfFeature::create(raw.trim_end(), genes.len() + 1)?;
                             genes.push((gene.pos.getStart(), gene.pos.getEnd()));
                         }
-                        current = None;
                         continue;
                     }
                     if kind == "transcript" {
-                        current = None;
                         let row = GencodeGtfFeature::create(raw.trim_end(), list.len() + 1)?;
                         if !row.hasBasicTag || row.pos.getStart() > hi || row.pos.getEnd() < lo {
                             continue;
@@ -177,62 +159,37 @@ impl GencodeFuncotationFactory {
                         if id.is_empty() {
                             return Err(unsupported("GENCODE transcript with no transcript ID"));
                         }
-                        let tx = Tx {
-                            id: id.to_owned(),
-                            name: attr("gene_name").to_owned(),
-                            start: row.pos.getStart(),
-                            end: row.pos.getEnd(),
-                            reverse: raw.split('\t').nth(6) == Some("-"),
-                            exons: Vec::new(),
-                            level: attr("level").parse().unwrap_or(0),
-                            coding: attr("transcript_type") == "protein_coding",
-                            gene_coding: attr("gene_type") == "protein_coding",
-                            lincrna: matches!(attr("gene_type"), "lincRNA" | "macro_lncRNA"),
-                            cds: Vec::new(),
-                            stop_codon: Vec::new(),
-                            length: 0,
-                            appris: getApprisRank(&raw),
-                            mane: raw.contains("tag \"MANE_Select\"")
-                                || raw.contains("tag \"MANE_Plus_Clinical\""),
-                            utr: Vec::new(),
-                            start_codon: Vec::new(),
-                        };
+                        let tx = Tx::create(&row, id, getApprisRank(&raw));
                         current = Some(list.len());
                         list.push(tx);
                     } else if let Some(which) = current {
                         if !matches!(kind, "exon" | "UTR" | "start_codon")
-                            && !(variants && matches!(kind, "CDS" | "stop_codon"))
+                            && !(variants
+                                && matches!(kind, "CDS" | "stop_codon" | "Selenocysteine"))
                         {
                             continue;
                         }
                         let ord = list.len() + 1;
                         let tx = &mut list[which];
-                        let row = GencodeGtfFeature::create(raw.trim_end(), ord)?;
+                        let row = GencodeGtfFeature::createForTranscript(raw.trim_end(), ord)?;
                         if row.attrs.get("transcript_id") != Some(&tx.id) {
                             return Err(unsupported("non-grouped GENCODE transcript"));
                         }
-                        let start = row.pos.getStart();
-                        let end = row.pos.getEnd();
-                        match kind {
-                            "exon" => {
-                                tx.length += end - start + 1;
-                                let number = row
-                                    .attrs
-                                    .get("exon_number")
-                                    .and_then(|n| n.parse().ok())
-                                    .ok_or_else(|| user("Missing GENCODE exon_number"))?;
-                                tx.exons.push(Exon { start, end, number });
-                            }
-                            "UTR" => tx.utr.push((start, end)),
-                            "CDS" => tx.cds.push((start, end)),
-                            "stop_codon" => tx.stop_codon.push((start, end)),
-                            _ => tx.start_codon.push((start, end)),
+                        if kind == "exon" {
+                            let number = row
+                                .attrs
+                                .get("exon_number")
+                                .and_then(|n| n.parse().ok())
+                                .ok_or_else(|| user("Missing GENCODE exon_number"))?;
+                            tx.addExon(&row, number);
+                        } else {
+                            leaves.push(Leaf::create(&row));
                         }
                     }
                 }
-            }
-            for tx in list {
-                tx.exons.sort_by_key(|e| e.start);
+                if let Some(idx) = current {
+                    list[idx].attach(&mut leaves)?;
+                }
             }
         }
         Ok(Self { transcripts, genes })

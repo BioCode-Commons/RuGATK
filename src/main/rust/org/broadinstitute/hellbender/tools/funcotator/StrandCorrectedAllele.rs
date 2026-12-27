@@ -12,7 +12,7 @@ pub(super) fn getBaseString(bases: &str, negative: bool) -> Cow<'_, str> {
                 b'C' => 'G',
                 b'G' => 'C',
                 b'T' => 'A',
-                _ => 'N',
+                _ => crate::funcotate_segments::shared::MASKED_ANY_BASE,
             })
             .collect(),
     )

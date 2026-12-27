@@ -8,14 +8,14 @@ use crate::{
     simple_interval::SimpleInterval,
     variant_walker::native::user,
 };
-use ruhtsjdk::htsjdk::samtools::QueryInterval;
+use ruhtsjdk::htsjdk::samtools::{QueryInterval, SAMSequenceDictionary};
 use rupicard_barclay::argparser::command_line_argument_parser::{
     ArgumentSpec as Spec, ParsedArguments,
 };
 use std::{path::Path, thread};
 
 pub(crate) const FIELDS: &[Spec<'static>] = &[
-    Spec::new("program-name", "", false, false),
+    Spec::new(crate::spark_command_line_program::SPARK_PROGRAM_NAME_LONG_NAME, "", false, false),
     Spec::new("use-jdk-inflater", "jdk-inflater", true, false),
     Spec::new("read-shard-size", "read-shard-size", false, false),
     Spec::new("shuffle", "shuffle", true, false),
@@ -30,13 +30,12 @@ pub(crate) struct LocusWalkerSpark {
 type ReadFilters = for<'a, 'b> fn(&'a ParsedArguments<'b>) -> HtsResult<Vec<Predicate<'a>>>;
 
 impl LocusWalkerSpark {
-    pub(crate) fn new(args: &ParsedArguments, readShardSize: i32) -> HtsResult<Self> {
-        let workers = crate::gatk_spark_tool::localWorkers(args)?;
-        Ok(Self {
+    pub(crate) fn new(args: &ParsedArguments, readShardSize: i32, workers: usize) -> Self {
+        Self {
             readShardSize,
             shuffle: args.get("shuffle") == Some("true"),
             workers,
-        })
+        }
     }
 
     pub(crate) fn getDownsamplingInfo(&self, maxDepthPerSample: i32) -> HtsResult<()> {
@@ -56,27 +55,18 @@ impl LocusWalkerSpark {
     pub(crate) fn getAlignments(
         &self,
         intervals: &[SimpleInterval],
+        dictionary: &SAMSequenceDictionary,
     ) -> HtsResult<Vec<SimpleInterval>> {
-        if self.readShardSize < 1 {
-            return Err(Failure(
-                3,
-                "java.lang.IllegalArgumentException: shardSize must be >= 1".into(),
-            ));
+        if intervals.is_empty() {
+            crate::shard::validateShardSize(self.readShardSize)?;
         }
         let mut shards = Vec::new();
         for interval in intervals {
-            let mut start = interval.getStart();
-            loop {
-                let end = start
-                    .saturating_add(self.readShardSize - 1)
-                    .min(interval.getEnd());
-                shards.push(
-                    SimpleInterval::new(Some(interval.getContig()), start, end).map_err(user)?,
-                );
-                if end == interval.getEnd() {
-                    break;
-                }
-                start = end + 1;
+            let mut division = crate::shard::divideIntervalIntoShards(
+                interval, self.readShardSize, 0, dictionary,
+            )?;
+            while let Some(span) = division.nextInterval()? {
+                shards.push(span);
             }
         }
         Ok(shards)

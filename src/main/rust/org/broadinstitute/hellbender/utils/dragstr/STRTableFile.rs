@@ -80,6 +80,5 @@ impl STRTableFile {
             interval.getStart(),
             interval.getEnd(),
         )
-        .map_err(user)
     }
 }

@@ -21,28 +21,7 @@ use ruhtsjdk::htsjdk::{
 use rupicard_barclay::argparser::command_line_argument_parser::{
     ArgumentSpec as Spec, CommandLineArgumentParser, ParsedArguments,
 };
-use std::{ffi::OsStr, fs::File, io::Write, path::Path, process::ExitCode, thread};
-
-pub(crate) fn localWorkers(args: &ParsedArguments) -> HtsResult<usize> {
-    Ok(localSettings(args)?.0)
-}
-fn localSettings(args: &ParsedArguments) -> HtsResult<(usize, bool)> {
-    use crate::spark_command_line_argument_collection::SparkCommandLineArgumentCollection;
-    let (master, javaSerializer) =
-        SparkCommandLineArgumentCollection::new(args).localSettings(args)?;
-    let workers = match master {
-        "local" => Ok(1),
-        "local[*]" => Ok(thread::available_parallelism().map_or(1, usize::from)),
-        master => master
-            .strip_prefix("local[")
-            .and_then(|s| s.strip_suffix(']'))
-            .and_then(|s| s.parse::<u32>().ok())
-            .filter(|&n| n > 0)
-            .map(|n| n as usize)
-            .ok_or_else(|| Failure(69, "Only local Spark execution is supported.".into())),
-    }?;
-    Ok((workers, javaSerializer))
-}
+use std::{ffi::OsStr, fs::File, io::Write, path::Path, process::ExitCode};
 
 // GATKSparkTool declares a Long, then ReadsSparkSource narrows it to
 // a Java int before creating the underlying alignment reader.
@@ -77,6 +56,7 @@ pub(crate) struct GATKSparkTool<'a> {
     pub(crate) reads: Option<ReadsSparkSource>,
     pub(crate) intervals: Option<Vec<SimpleInterval>>,
     pub(crate) unmapped: bool,
+    pub(crate) workers: usize,
     pub(crate) javaSerializer: bool,
     pub(crate) filters: Vec<(Filter<'a>, bool)>,
 }
@@ -92,7 +72,7 @@ impl<'a> GATKSparkTool<'a> {
             let path = spec.toPath().map_err(user)?;
             return Ok((path, ReferenceTwoBitSparkSource::dictionaryOnly(spec)?));
         }
-        let source = ReferenceMultiSparkSource::new(spec, Self::getReferenceWindowFunction())?;
+        let source = ReferenceMultiSparkSource::fromFasta(spec, Self::getReferenceWindowFunction())?;
         let raw = spec.getRawInputString();
         let dict = source.getReferenceSequenceDictionary(None)?.ok_or_else(||user(format!(
             "Fasta dict file for reference {raw} does not exist. Please see https://gatk.broadinstitute.org/hc/articles/360035531652-FASTA-Reference-genome-format for help creating it."
@@ -124,12 +104,13 @@ impl<'a> GATKSparkTool<'a> {
     }
 
     fn initializeInputs(
+        context: &crate::spark_context_factory::LocalSparkContext,
         args: &'a ParsedArguments,
         defaults: &'static [&'static str],
     ) -> HtsResult<Self> {
         let splitSize = bamPartitionSplitSize(args)?;
         let filters = read_walker_native::sam::spark_filters(args, defaults)?;
-        let (workers, javaSerializer) = localSettings(args)?;
+        let workers = context.workers;
         let source = args
             .get("reference")
             .map(HtsPath::new)
@@ -172,7 +153,8 @@ impl<'a> GATKSparkTool<'a> {
             reads,
             intervals,
             unmapped,
-            javaSerializer,
+            workers,
+            javaSerializer: context.javaSerializer,
             filters,
         })
     }
@@ -345,7 +327,7 @@ fn instanceMain(tool: &str, argv: &[impl AsRef<OsStr>]) -> HtsResult<()> {
     }
     specs.extend_from_slice(crate::spark_command_line_argument_collection::ARGUMENTS);
     specs.extend([
-        Spec::new("program-name", "", false, false),
+        Spec::new(crate::spark_command_line_program::SPARK_PROGRAM_NAME_LONG_NAME, "", false, false),
         Spec::new("use-jdk-inflater", "jdk-inflater", true, false),
         Spec::new("bam-partition-size", "", false, false),
         Spec::new("use-nio", "", true, false),
@@ -357,127 +339,127 @@ fn instanceMain(tool: &str, argv: &[impl AsRef<OsStr>]) -> HtsResult<()> {
         .parseArguments(&raw)
         .map_err(|e| Failure(1, e.message))?;
     crate::command_line_program_native::checkTempDir(args.get("tmp-dir"))?;
-    if recalibrate {
-        let options = crate::recalibration_arguments::RecalibrationArgumentCollection::new(&args)?;
-        if pipeline {
+    let program = crate::spark_command_line_program::SparkCommandLineProgram::new(tool, &args);
+    program.doWork(&args, |context| {
+        let initialize = |defaults| GATKSparkTool::initializeInputs(context, &args, defaults);
+        if recalibrate {
+            let options = crate::recalibration_arguments::RecalibrationArgumentCollection::new(&args)?;
+            if pipeline {
+                let settings = crate::reads_spark_sink::validateArguments(&args)?;
+                let apply = crate::apply_bqsr_unique_arguments::ApplyBQSRUniqueArgumentCollection::new(&args)?;
+                let ctx = initialize(&["WellformedReadFilter"])?;
+                return crate::bqsr_pipeline_spark::runTool(ctx, &args, settings, options, apply);
+            }
+            let ctx = initialize(crate::base_recalibrator_spark::getDefaultReadFilters())?;
+            return crate::base_recalibrator_spark::runTool(ctx,&args,options);
+        }
+        if printVariants {
+            return crate::variant_walker_spark::runPipeline(&args, context.maxTaskFailures);
+        }
+        if metadata {
+            crate::reads_spark_sink::validateArguments(&args)?;
+            let ctx = initialize(&["WellformedReadFilter"])?;
+            return crate::calc_metadata_spark::runTool(ctx, &args);
+        }
+        if svEvidence {
+            crate::reads_spark_sink::validateArguments(&args)?;
+            let params = crate::structural_variation_discovery_arguments::FindBreakpointEvidenceSparkArgumentCollection::new(&args)?;
+            let ctx = initialize(&["WellformedReadFilter"])?;
+            return crate::extract_sv_evidence_spark::runTool(ctx, &args, params);
+        }
+        if writesReads {
+            let sort = tool == "SortSamSpark";
             let settings = crate::reads_spark_sink::validateArguments(&args)?;
-            let apply = crate::apply_bqsr_unique_arguments::ApplyBQSRUniqueArgumentCollection::new(&args)?;
-            let ctx = GATKSparkTool::initializeInputs(&args, &["WellformedReadFilter"])?;
-            return crate::bqsr_pipeline_spark::runTool(ctx, &args, settings, options, apply);
+            if bqsr {
+                let options = crate::apply_bqsr_arguments::ApplyBQSRArgumentCollection::new(&args)?;
+                let ctx = initialize(&["WellformedReadFilter"])?;
+                return crate::apply_bqsr_spark::runTool(ctx, &args, settings, options);
+            }
+            if extract {
+                let ctx = initialize(&["WellformedReadFilter"])?;
+                return crate::extract_original_alignment_records_by_name_spark::runTool(
+                    ctx, &args, settings,
+                );
+            }
+            if mark {
+                let options = crate::mark_duplicates_spark::customCommandLineValidation(&args)?;
+                let ctx = initialize(
+                    crate::mark_duplicates_spark::getDefaultReadFilters(),
+                )?;
+                return crate::mark_duplicates_spark::runTool(ctx, &args, settings, options);
+            }
+            if compare {
+                let ctx = initialize(
+                    crate::compare_duplicates_spark::getDefaultReadFilters(),
+                )?;
+                return crate::compare_duplicates_spark::runTool(ctx, &args, settings);
+            }
+            if revert {
+                crate::revert_sam_spark::customCommandLineValidation(&args)?;
+                let ctx = initialize(
+                    crate::revert_sam_spark::getDefaultReadFilters(),
+                )?;
+                return crate::revert_sam_spark::runTool(ctx, &args, settings);
+            }
+            if sort {
+                let ctx = initialize(
+                    crate::sort_sam_spark::getDefaultReadFilters(),
+                )?;
+                return crate::sort_sam_spark::runTool(ctx, &args, settings);
+            }
+            let ctx = initialize(&["WellformedReadFilter"])?;
+            return crate::print_reads_spark::runTool(ctx, &args, settings);
         }
-        let ctx = GATKSparkTool::initializeInputs(&args, crate::base_recalibrator_spark::getDefaultReadFilters())?;
-        return crate::base_recalibrator_spark::runTool(ctx,&args,options);
-    }
-    if printVariants {
-        return crate::variant_walker_spark::runPipeline(&args);
-    }
-    if metadata {
-        crate::reads_spark_sink::validateArguments(&args)?;
-        let ctx = GATKSparkTool::initializeInputs(&args, &["WellformedReadFilter"])?;
-        return crate::calc_metadata_spark::runTool(ctx, &args);
-    }
-    if svEvidence {
-        crate::reads_spark_sink::validateArguments(&args)?;
-        let params = crate::structural_variation_discovery_arguments::FindBreakpointEvidenceSparkArgumentCollection::new(&args)?;
-        let ctx = GATKSparkTool::initializeInputs(&args, &["WellformedReadFilter"])?;
-        return crate::extract_sv_evidence_spark::runTool(ctx, &args, params);
-    }
-    if writesReads {
-        let sort = tool == "SortSamSpark";
-        let settings = crate::reads_spark_sink::validateArguments(&args)?;
-        if bqsr {
-            let options = crate::apply_bqsr_arguments::ApplyBQSRArgumentCollection::new(&args)?;
-            let ctx = GATKSparkTool::initializeInputs(&args, &["WellformedReadFilter"])?;
-            return crate::apply_bqsr_spark::runTool(ctx, &args, settings, options);
+        if multiple {
+            let selection = crate::collect_multiple_metrics_spark::getCollectorsToRun(&args)?;
+            let ctx = initialize(&["WellformedReadFilter"])?;
+            return crate::collect_multiple_metrics_spark::runTool(ctx, &args, selection);
         }
-        if extract {
-            let ctx = GATKSparkTool::initializeInputs(&args, &["WellformedReadFilter"])?;
-            return crate::extract_original_alignment_records_by_name_spark::runTool(
-                ctx, &args, settings,
-            );
+        if insertMetrics {
+            let input = crate::collect_insert_size_metrics_spark::getInputArguments(&args)?;
+            let defaults = crate::insert_size_metrics_collector::getDefaultReadFilters();
+            let ctx = initialize(defaults)?;
+            return crate::collect_insert_size_metrics_spark::runTool(ctx, &args, input);
         }
-        if mark {
-            let options = crate::mark_duplicates_spark::customCommandLineValidation(&args)?;
-            let ctx = GATKSparkTool::initializeInputs(
-                &args,
-                crate::mark_duplicates_spark::getDefaultReadFilters(),
-            )?;
-            return crate::mark_duplicates_spark::runTool(ctx, &args, settings, options);
+        if chartMetrics && args.has("chart") {
+            return Err(Failure(
+                69,
+                "The local Spark metrics implementation does not support R charts.".into(),
+            ));
         }
-        if compare {
-            let ctx = GATKSparkTool::initializeInputs(
-                &args,
-                crate::compare_duplicates_spark::getDefaultReadFilters(),
-            )?;
-            return crate::compare_duplicates_spark::runTool(ctx, &args, settings);
-        }
-        if revert {
-            crate::revert_sam_spark::customCommandLineValidation(&args)?;
-            let ctx = GATKSparkTool::initializeInputs(
-                &args,
-                crate::revert_sam_spark::getDefaultReadFilters(),
-            )?;
-            return crate::revert_sam_spark::runTool(ctx, &args, settings);
-        }
-        if sort {
-            let ctx = GATKSparkTool::initializeInputs(
-                &args,
-                crate::sort_sam_spark::getDefaultReadFilters(),
-            )?;
-            return crate::sort_sam_spark::runTool(ctx, &args, settings);
-        }
-        let ctx = GATKSparkTool::initializeInputs(&args, &["WellformedReadFilter"])?;
-        return crate::print_reads_spark::runTool(ctx, &args, settings);
-    }
-    if multiple {
-        let selection = crate::collect_multiple_metrics_spark::getCollectorsToRun(&args)?;
-        let ctx = GATKSparkTool::initializeInputs(&args, &["WellformedReadFilter"])?;
-        return crate::collect_multiple_metrics_spark::runTool(ctx, &args, selection);
-    }
-    if insertMetrics {
-        let input = crate::collect_insert_size_metrics_spark::getInputArguments(&args)?;
-        let defaults = crate::insert_size_metrics_collector::getDefaultReadFilters();
-        let ctx = GATKSparkTool::initializeInputs(&args, defaults)?;
-        return crate::collect_insert_size_metrics_spark::runTool(ctx, &args, input);
-    }
-    if chartMetrics && args.has("chart") {
-        return Err(Failure(
-            69,
-            "The local Spark metrics implementation does not support R charts.".into(),
-        ));
-    }
-    let defaults = match tool {
-        "PileupSpark" => crate::pileup_spark::getDefaultReadFilters(),
-        _ if chartMetrics => &["AllowAllReadsReadFilter"],
-        "CollectQualityYieldMetricsSpark" => {
-            crate::collect_quality_yield_metrics_spark::getDefaultReadFilters()
-        }
-        "CountReadsSpark" => crate::count_reads_spark::DEFAULT_READ_FILTERS,
-        "CountBasesSpark" | "FlagStatSpark" => &["WellformedReadFilter"],
-        _ => &[],
-    };
-    let ctx = GATKSparkTool::initializeInputs(&args, defaults)?;
-    let result = match tool {
-        "PileupSpark" => return crate::pileup_spark::processAlignments(ctx, &args),
-        "QualityScoreDistributionSpark" => {
-            return crate::quality_score_distribution_spark::runTool(ctx, &args)
-        }
-        "MeanQualityByCycleSpark" => {
-            return crate::mean_quality_by_cycle_spark::runTool(ctx, &args)
-        }
-        "CollectBaseDistributionByCycleSpark" => {
-            return crate::collect_base_distribution_by_cycle_spark::runTool(ctx, &args)
-        }
-        "CollectQualityYieldMetricsSpark" => {
-            return crate::collect_quality_yield_metrics_spark::runTool(ctx, &args)
-        }
-        "CountReadsSpark" => crate::count_reads_spark::runTool(ctx)?.to_string(),
-        "CountBasesSpark" => crate::count_bases_spark::runTool(ctx)?.to_string(),
-        "CountVariantsSpark" => crate::count_variants_spark::runTool(ctx, &args)?.to_string(),
-        "FlagStatSpark" => crate::flag_stat_spark::runTool(ctx)?,
-        _ => return Err(Failure(69, "Unsupported Spark tool.".into())),
-    };
-    writeResult(&result, args.get("output"))
+        let defaults = match tool {
+            "PileupSpark" => crate::pileup_spark::getDefaultReadFilters(),
+            _ if chartMetrics => &["AllowAllReadsReadFilter"],
+            "CollectQualityYieldMetricsSpark" => {
+                crate::collect_quality_yield_metrics_spark::getDefaultReadFilters()
+            }
+            "CountReadsSpark" => crate::count_reads_spark::DEFAULT_READ_FILTERS,
+            "CountBasesSpark" | "FlagStatSpark" => &["WellformedReadFilter"],
+            _ => &[],
+        };
+        let ctx = initialize(defaults)?;
+        let result = match tool {
+            "PileupSpark" => return crate::pileup_spark::processAlignments(ctx, &args),
+            "QualityScoreDistributionSpark" => {
+                return crate::quality_score_distribution_spark::runTool(ctx, &args)
+            }
+            "MeanQualityByCycleSpark" => {
+                return crate::mean_quality_by_cycle_spark::runTool(ctx, &args)
+            }
+            "CollectBaseDistributionByCycleSpark" => {
+                return crate::collect_base_distribution_by_cycle_spark::runTool(ctx, &args)
+            }
+            "CollectQualityYieldMetricsSpark" => {
+                return crate::collect_quality_yield_metrics_spark::runTool(ctx, &args)
+            }
+            "CountReadsSpark" => crate::count_reads_spark::runTool(ctx)?.to_string(),
+            "CountBasesSpark" => crate::count_bases_spark::runTool(ctx)?.to_string(),
+            "CountVariantsSpark" => crate::count_variants_spark::runTool(ctx, &args)?.to_string(),
+            "FlagStatSpark" => crate::flag_stat_spark::runTool(ctx)?,
+            _ => return Err(Failure(69, "Unsupported Spark tool.".into())),
+        };
+        writeResult(&result, args.get("output"))
+    })
 }
 
 pub(crate) fn run_os(tool: &str, args: &[impl AsRef<OsStr>]) -> ExitCode {

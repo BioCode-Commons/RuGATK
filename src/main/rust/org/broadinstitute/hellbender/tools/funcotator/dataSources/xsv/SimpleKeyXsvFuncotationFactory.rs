@@ -1,6 +1,11 @@
 //! Delimited single-key tables. Preserve file order for columns, keep the
 //! final row for duplicate keys, and supply a blank row for absent keys.
-use super::{table::TableFuncotation, unsupported, user, HtsResult};
+use super::{
+    metadata::FuncotationMetadata,
+    metadata_utils::createWithUnknownAttributes,
+    table::{Format, TableFuncotation},
+    unsupported, user, HtsResult,
+};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::File,
@@ -22,6 +27,7 @@ pub(in crate::funcotate_segments) struct SimpleKeyXsvFuncotationFactory {
     columns: Vec<String>,
     annotation_map: HashMap<String, TableFuncotation>,
     empty: TableFuncotation,
+    format: Format,
 }
 
 fn split(raw: &str, sep: char) -> Vec<&str> {
@@ -39,6 +45,7 @@ impl SimpleKeyXsvFuncotationFactory {
         config: Config,
         overrides: &BTreeMap<String, String>,
         excluded: &HashSet<&str>,
+        format: Format,
     ) -> HtsResult<Self> {
         let mut lines = BufReader::new(File::open(&config.file).map_err(user)?).lines();
         let header = lines
@@ -46,12 +53,18 @@ impl SimpleKeyXsvFuncotationFactory {
             .ok_or_else(|| unsupported("missing XSV header"))?
             .map_err(user)?;
         let columns = Self::createColumnNames(&config, &header)?;
-        let empty =
-            TableFuncotation::create(&columns, &vec![""; columns.len()], overrides, excluded);
+        let empty = TableFuncotation::create(
+            &columns,
+            &vec![""; columns.len()],
+            overrides,
+            excluded,
+            format,
+        );
         let mut factory = Self {
             info: format!("{} {}", config.name, config.version),
             columns,
             empty,
+            format,
             annotation_map: HashMap::new(),
         };
         factory.populateAnnotationMap(&config, lines, overrides, excluded)?;
@@ -70,10 +83,11 @@ impl SimpleKeyXsvFuncotationFactory {
                 .trim_matches(|c: char| c.is_ascii_whitespace() || c == '\u{000b}')
                 .replace(' ', "_");
             let name = format!("{}_{key}", config.name);
-            if columns.contains(&name) {
-                return Err(unsupported("duplicate XSV columns"));
-            }
             columns.push(name);
+        }
+        let metadata = createWithUnknownAttributes(&columns)?;
+        if metadata.retrieveAllHeaderInfo().len() != columns.len() {
+            return Err(unsupported("duplicate XSV columns"));
         }
         Ok(columns)
     }
@@ -106,7 +120,8 @@ impl SimpleKeyXsvFuncotationFactory {
                 }
                 values.resize(self.columns.len(), "");
             }
-            let item = TableFuncotation::create(&self.columns, &values, overrides, excluded);
+            let item =
+                TableFuncotation::create(&self.columns, &values, overrides, excluded, self.format);
             self.annotation_map.insert(key.to_owned(), item);
         }
         Ok(())

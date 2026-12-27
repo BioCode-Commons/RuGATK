@@ -1,10 +1,17 @@
 //! Big-endian GATK STR site records and sparse byte offsets.
 #![allow(non_snake_case)]
-use crate::dragstr_locus::DragstrLocus;
-use crate::failure::HtsResult;
+use crate::{
+    binary_table_reader::{BinaryRecordReader, BinaryTableReader, ReadError},
+    binary_table_writer::{BinaryRecordWriter, BinaryTableWriter},
+    dragstr_locus::DragstrLocus,
+    failure::HtsResult,
+    variant_walker::native::user,
+};
 use std::{
     collections::BTreeMap,
-    io::{BufReader, Read, Seek, SeekFrom},
+    fs::File,
+    io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
+    path::Path,
 };
 
 pub(crate) struct BinaryTableIndex(BTreeMap<i32, Vec<(i32, u64)>>);
@@ -44,7 +51,9 @@ impl BinaryTableIndex {
     }
 }
 pub(crate) struct SitesReader {
-    stream: Option<BufReader<File>>,
+    stream: BinaryTableReader<BufReader<File>, LocusReader>,
+}
+struct LocusReader {
     idx: i32,
     start: i64,
     end: i64,
@@ -56,61 +65,64 @@ impl SitesReader {
         idx: i32,
         start: i32,
         end: i32,
-    ) -> io::Result<Self> {
-        let stream = if let Some(offset) = index.offset(idx, start, end) {
-            let mut file = File::open(path)?;
-            file.seek(SeekFrom::Start(offset))?;
-            Some(BufReader::new(file))
-        } else {
-            None
-        };
-        Ok(Self {
-            stream,
+    ) -> HtsResult<Self> {
+        let reader = LocusReader {
             idx,
             start: start.into(),
             end: end.into(),
-        })
+        };
+        let stream = if let Some(offset) = index.offset(idx, start, end) {
+            let mut file = File::open(path).map_err(user)?;
+            file.seek(SeekFrom::Start(offset)).map_err(user)?;
+            BinaryTableReader::new(BufReader::new(file), reader)?
+        } else {
+            BinaryTableReader::emptyReader(reader)
+        };
+        Ok(Self { stream })
     }
     pub(crate) fn readRecord(&mut self) -> HtsResult<Option<DragstrLocus>> {
-        let Some(input) = &mut self.stream else {
-            return Ok(None);
-        };
+        self.stream.next().transpose()
+    }
+}
+impl BinaryRecordReader for LocusReader {
+    type Record = DragstrLocus;
+    fn readRecord(&mut self, input: &mut impl Read) -> Result<Option<DragstrLocus>, ReadError> {
         let mut row = [0; 23];
-        while input
-            .read(&mut row[..1])
-            .map_err(crate::variant_walker::native::user)?
-            != 0
-        {
-            input
-                .read_exact(&mut row[1..])
-                .map_err(crate::variant_walker::native::user)?;
+        loop {
+            input.read_exact(&mut row)?;
             let c = i32::from_be_bytes(row[..4].try_into().unwrap());
             let start = i64::from_be_bytes(row[4..12].try_into().unwrap());
             if c != self.idx || start > self.end {
-                break;
+                return Ok(None);
             }
             if start >= self.start {
                 let length = i16::from_be_bytes(row[13..15].try_into().unwrap());
                 let mask = i64::from_be_bytes(row[15..].try_into().unwrap());
-                return DragstrLocus::make(c, start, row[12], length, mask).map(Some);
+                return Ok(Some(DragstrLocus::make(c, start, row[12], length, mask)?));
             }
         }
-        self.stream = None;
-        Ok(None)
     }
 }
-use std::{
-    fs::File,
-    io::{self, BufWriter, Write},
-    path::Path,
-};
 const INDEX_BYTE_INTERVAL: u64 = 1 << 16;
+
+impl BinaryRecordWriter for DragstrLocus {
+    fn writeRecord(&self, output: &mut impl Write) -> io::Result<()> {
+        let mut row = [0_u8; 23];
+        row[..4].copy_from_slice(&self.chromosomeIndex.to_be_bytes());
+        row[4..12].copy_from_slice(&self.start.to_be_bytes());
+        row[12] = self.period;
+        row[13..15].copy_from_slice(&self.length.to_be_bytes());
+        row[15..].copy_from_slice(&self.mask.to_be_bytes());
+        output.write_all(&row)
+    }
+}
+
 pub(crate) struct SitesWriter {
-    data: BufWriter<File>,
+    data: BinaryTableWriter<BufWriter<File>>,
     index: BufWriter<File>,
     text: Option<BufWriter<File>>,
     lastChromosomeIndex: i32,
-    offset: u64,
+    chromosomeOffsets: BTreeMap<i32, u64>,
     lastEntryOffset: u64,
     headerWritten: bool,
 }
@@ -124,24 +136,34 @@ impl SitesWriter {
             None
         };
         Ok(Self {
-            data,
+            data: BinaryTableWriter::new(data),
             index,
             text,
             lastChromosomeIndex: -1,
-            offset: 0,
+            chromosomeOffsets: BTreeMap::new(),
             lastEntryOffset: 0,
             headerWritten: false,
         })
     }
     fn outputIndexWhenApplies(&mut self, record: &DragstrLocus) -> io::Result<()> {
-        if record.chromosomeIndex != self.lastChromosomeIndex
-            || self.offset - self.lastEntryOffset >= INDEX_BYTE_INTERVAL
-        {
+        let offset = self.data.offset();
+        let nextChromosome = record.chromosomeIndex != self.lastChromosomeIndex;
+        if nextChromosome || offset - self.lastEntryOffset >= INDEX_BYTE_INTERVAL {
+            if nextChromosome {
+                if self.chromosomeOffsets.contains_key(&record.chromosomeIndex) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("cannot index the output when not sorted; chromosome index {} appears in more than one piece ", record.chromosomeIndex),
+                    ));
+                }
+                self.chromosomeOffsets.insert(record.chromosomeIndex, offset);
+            }
+            self.data.flush()?;
             self.index
                 .write_all(&record.chromosomeIndex.to_be_bytes())?;
             self.index.write_all(&(record.start as i32).to_be_bytes())?;
-            self.index.write_all(&self.offset.to_be_bytes())?;
-            self.lastEntryOffset = self.offset;
+            self.index.write_all(&offset.to_be_bytes())?;
+            self.lastEntryOffset = offset;
             self.lastChromosomeIndex = record.chromosomeIndex;
         }
         Ok(())
@@ -160,12 +182,7 @@ impl SitesWriter {
     }
     pub(crate) fn writeRecord(&mut self, r: &DragstrLocus, id: &str) -> io::Result<()> {
         self.outputIndexWhenApplies(r)?;
-        self.data.write_all(&r.chromosomeIndex.to_be_bytes())?;
-        self.data.write_all(&r.start.to_be_bytes())?;
-        self.data.write_all(&[r.period])?;
-        self.data.write_all(&r.length.to_be_bytes())?;
-        self.data.write_all(&r.mask.to_be_bytes())?;
-        self.offset += 23;
+        self.data.write(r)?;
         self.textHeader()?;
         if let Some(out) = &mut self.text {
             writeln!(
@@ -184,6 +201,7 @@ impl SitesWriter {
         Ok(())
     }
     pub(crate) fn flush(&mut self) -> io::Result<()> {
+        debug_assert_eq!(self.data.offset(), 23 * self.data.numberOfRecords());
         self.data.flush()?;
         self.index.flush()?;
         self.textHeader()?;

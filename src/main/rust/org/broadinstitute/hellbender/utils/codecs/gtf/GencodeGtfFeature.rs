@@ -15,25 +15,46 @@ pub(super) fn unexpected(value: &str) -> Failure {
         format!("java.lang.IllegalArgumentException: Unexpected value: {value}"),
     )
 }
+#[path = "GencodeGtfFeatureBaseData.rs"]
+mod base_data;
+use base_data::GencodeGtfFeatureBaseData;
+
 pub(crate) struct GencodeGtfFeature {
-    pub pos: SimpleInterval,
-    pub kind: String,
-    pub source: String,
-    pub attrs: BTreeMap<String, String>,
-    // Multiple tag fields are legal. A later tag must not hide "basic".
-    pub hasBasicTag: bool,
-    pub line: String,
-    pub order: usize,
+    pub(crate) baseData: GencodeGtfFeatureBaseData,
 }
+
+impl std::ops::Deref for GencodeGtfFeature {
+    type Target=GencodeGtfFeatureBaseData;
+    fn deref(&self)->&Self::Target { &self.baseData }
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Retain {
+    All,
+    GeneAndTranscript,
+    Gene,
+    TranscriptKeys,
+}
+
 impl GencodeGtfFeature {
     pub fn create(line: &str, line_number: usize) -> HtsResult<Self> {
-        Self::createForGroup(line, line_number, true)
+        Self::parse(line, line_number, Retain::All)
     }
 
     // During aggregation only gene and transcript fields are consumed.
     // Parse and validate every attribute even if the child is used solely
     // for its position and type. Diagnostics request the full child record.
-    pub(super) fn createForGroup(line: &str, line_number: usize, keep_children: bool) -> HtsResult<Self> {
+    pub(super) fn createForGroup(line: &str, line_number: usize, keep_transcripts: bool) -> HtsResult<Self> {
+        let retain = if keep_transcripts { Retain::GeneAndTranscript } else { Retain::Gene };
+        Self::parse(line, line_number, retain)
+    }
+
+    /// Child rows are validated in full. For the indexed projection only
+    /// the grouping key and the exon ordinal are subsequently accessed.
+    #[cfg(feature = "jvm-free")]
+    pub(crate) fn createForTranscript(line:&str,line_number:usize)->HtsResult<Self>{
+        Self::parse(line, line_number, Retain::TranscriptKeys)
+    }
+    fn parse(line:&str,line_number:usize, mode: Retain)->HtsResult<Self>{
         use std::borrow::Cow;
         use rupicard_jdk::java::lang::{integer,j_str::JStr};
         let parse = |s:&str| s.parse::<i32>().or_else(|_|integer::parseInt(&JStr::from(s)));
@@ -67,7 +88,9 @@ impl GencodeGtfFeature {
         if !matches!(fields[7], "0" | "1" | "2" | ".") {
             return Err(unexpected(fields[7]));
         }
-        let retain = keep_children || matches!(kind.as_str(), "gene" | "transcript");
+        let retain = mode == Retain::All || kind == "gene"
+            || (mode != Retain::Gene && kind == "transcript");
+        let keep_transcript_keys = mode == Retain::TranscriptKeys;
         let mut hasBasicTag = false;
         let mut attrs = BTreeMap::new();
         for attribute in fields[8].split(';') {
@@ -97,11 +120,11 @@ impl GencodeGtfFeature {
                 let number = parse(&value).map_err(|_| {
                     malformed(format!("Could not convert field value into integer: {value}"))
                 })?;
-                if retain {
+                if retain || keep_transcript_keys {
                     value = Cow::Owned(number.to_string());
                 }
             }
-            if !retain {
+            if !retain && !(keep_transcript_keys && (key == "transcript_id" || key == EXON_NUMBER)) {
                 continue;
             }
             let key = match key {
@@ -112,7 +135,8 @@ impl GencodeGtfFeature {
             hasBasicTag |= key == GencodeOptionalFields::TAG && value == "basic";
             attrs.insert(key.to_owned(), value.into_owned());
         }
-        Ok(Self {
+        Ok(Self {baseData: GencodeGtfFeatureBaseData {
+            reverse: fields[6]=="-",
             order: line_number,
             pos,
             kind,
@@ -120,7 +144,7 @@ impl GencodeGtfFeature {
             attrs,
             hasBasicTag,
             line: if retain { line.to_owned() } else { String::new() },
-        })
+        }})
     }
     fn key(name: &str) -> &str {
         match name {

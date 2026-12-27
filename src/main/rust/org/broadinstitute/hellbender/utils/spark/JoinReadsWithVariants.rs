@@ -2,7 +2,7 @@
 //! record only once per lookahead window; do not assume reads are sorted.
 #![allow(non_snake_case)]
 use crate::{
-    failure::HtsResult, feature_context_native::FeatureContext, queryname_sam::exception,
+    failure::{Failure, HtsResult}, feature_context_native::FeatureContext, queryname_sam::exception,
     variant_walker::native::user,
 };
 use ruhtsjdk::htsjdk::{
@@ -46,6 +46,11 @@ impl JoinReadsWithVariants {
         self.features.getValues(read)
     }
     pub(crate) fn close(self) -> HtsResult<()> {
-        self.features.close()
+        // CloseAtEndIterator.hasNext wraps the collection's exception once.
+        self.features.closeCollection().map_err(|failure| {
+            let cause = failure.1;
+            let message = cause.lines().next().unwrap_or_default();
+            Failure(3, format!("java.lang.RuntimeException: {message}\nCaused by: {cause}"))
+        })
     }
 }

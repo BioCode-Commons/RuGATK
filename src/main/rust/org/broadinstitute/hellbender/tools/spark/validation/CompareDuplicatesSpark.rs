@@ -2,7 +2,7 @@
 #![allow(non_snake_case, non_camel_case_types)]
 use crate::{
     failure::{Failure, HtsResult},
-    gatk_spark_tool::{bamPartitionSplitSize, localWorkers, GATKSparkTool},
+    gatk_spark_tool::{bamPartitionSplitSize, GATKSparkTool},
     mark_duplicates_spark_utils::{constructLibraryIndex, getLibraryForRead, UNKNOWN_LIBRARY},
     read_coordinate_comparator_native::ReadCoordinateComparator,
     read_walker_native::mapped,
@@ -307,7 +307,7 @@ pub(crate) fn runTool(
         input2,
         args,
         None,
-        localWorkers(args)?,
+        ctx.workers,
         bamPartitionSplitSize(args)?,
         None,
     )?;

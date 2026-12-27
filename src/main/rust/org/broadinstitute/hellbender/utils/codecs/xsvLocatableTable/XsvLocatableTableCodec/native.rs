@@ -181,3 +181,87 @@ impl XsvLocatableTableCodec {
         Ok(Some((region, other)))
     }
 }
+
+#[path = "../XsvTableFeature.rs"]
+mod feature;
+use feature::XsvTableFeature;
+
+impl XsvLocatableTableCodec {
+    /// Funcotator permits numeric column selectors in addition to names.
+    /// Keep this separate from the default annotated-interval configuration.
+    pub(crate) fn readDataSourceHeader(
+        input: &mut impl Iterator<Item = std::io::Result<String>>,
+        name: &str,
+        config: &[u8],
+    ) -> HtsResult<Self> {
+        let mut prefix = '#';
+        for (i, line) in input.enumerate() {
+            let line = line.map_err(user)?;
+            if i == 0 && line.starts_with(SAM_FILE_HEADER_START) {
+                prefix = '@';
+            }
+            if line.starts_with(prefix) {
+                continue;
+            }
+            let raw = line
+                .trim_end_matches('\t')
+                .split('\t')
+                .map(String::from)
+                .collect::<Vec<_>>();
+            let header = raw
+                .iter()
+                .map(|s| format!("{name}_{s}"))
+                .collect::<Vec<_>>();
+            for (i, column) in header.iter().enumerate() {
+                if let Some(j) = header[..i].iter().position(|s| s == column) {
+                    return Err(Failure(3, format!("java.lang.IllegalStateException: Duplicate key {column} (attempted merging values {j} and {i})")));
+                }
+            }
+            let determineFinalColumn = |key: &str| -> HtsResult<usize> {
+                let key = key.trim();
+                if !key.is_empty() && key.bytes().all(|b| b.is_ascii_digit()) {
+                    let column = parseInt(&JStr::from(key)).map_err(|_| {
+                        Failure(
+                            3,
+                            format!("java.lang.NumberFormatException: For input string: \"{key}\""),
+                        )
+                    })?;
+                    if column as usize >= raw.len() {
+                        return Err(Failure(3,format!("java.lang.IndexOutOfBoundsException: Index {column} out of bounds for length {}",raw.len())));
+                    }
+                    Ok(column as usize)
+                } else {
+                    determineColumnNameToUse(&raw, key)
+                }
+            };
+            let [c, s, e] = columns(config)?;
+            let [c, s, e] = [
+                determineFinalColumn(&c)?,
+                determineFinalColumn(&s)?,
+                determineFinalColumn(&e)?,
+            ];
+            if c == s || c == e {
+                return Err(user(format!("Bad input: Contig column: {} is the same as start or end column.  Start: {}  End: {}",header[c],header[s],header[e])));
+            }
+            return Ok(Self {
+                header,
+                positions: [c, s, e],
+                preambleLineStart: prefix,
+                currentLine: i + 1,
+                hasFirstRecordBeenRead: false,
+            });
+        }
+        Err(user(
+            "Bad input: Given file is malformed - does not contain a header!",
+        ))
+    }
+
+    pub(crate) fn decodeFeature<'a>(
+        &mut self,
+        line: &'a str,
+    ) -> HtsResult<Option<XsvTableFeature<'a>>> {
+        Ok(self
+            .decode(line)?
+            .map(|(location, values)| XsvTableFeature::new(location, values)))
+    }
+}

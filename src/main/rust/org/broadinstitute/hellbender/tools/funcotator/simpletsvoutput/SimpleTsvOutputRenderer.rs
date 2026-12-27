@@ -68,55 +68,21 @@ impl SimpleTsvOutputRenderer {
         if names.is_empty() {
             return Err(super::exception("java.lang.IllegalArgumentException","TSV output renderer has been configured to produce a blank file.  This is usually a user error.  Please check excluded columns."));
         }
-        let source = |key: &str| -> Option<usize> {
-            if let Some(i) = columns.iter().position(|v| *v == key) {
-                return Some(i);
-            }
-            // Explicitly requested fields can also refer to the names before
-            // TSV aliasing. A present but empty value suppresses the default.
-            let orig = match key {
-                "CONTIG" => "chr",
-                "START" => "start",
-                "END" => "end",
-                _ => key.strip_prefix(&annotations.gencode).unwrap_or(key),
-            };
-            let alias = if genes {
-                match orig {
-                    "Segment_Mean" => "segment_mean",
-                    "Sample" => "sample",
-                    "Segment_Call" => "segment_call",
-                    "Num_Probes" => "segment_num_probes",
-                    "chr" if key == "CONTIG" => "segment_contig",
-                    "start" if key == "START" => "segment_start",
-                    "end" if key == "END" => "segment_end",
-                    "start_gene" | "start_exon" | "end_gene" | "end_exon" if orig != key => {
-                        return columns
-                            .iter()
-                            .position(|v| v.strip_prefix("segment_") == Some(orig))
-                    }
-                    _ => return None,
-                }
-            } else if orig != key {
-                orig
-            } else {
-                return None;
-            };
-            columns.iter().position(|v| *v == alias)
+        let provider = super::aliases::AliasProvider {
+            columns,
+            genes,
+            gencode: &annotations.gencode,
         };
         let mut plan = Vec::with_capacity(names.len());
-        for &name in &names {
+        for (name, source) in provider.createColumnNameToFieldNameMap(&names) {
             plan.push(if let Some(value) = annotations.overrides.get(name) {
                 Cell::Text(value.clone())
-            } else if let Some(index) = source(name) {
+            } else if let Some(index) = source {
                 Cell::Input(index)
             } else {
-                Cell::Text(
-                    annotations
-                        .defaults
-                        .get(name)
-                        .cloned()
-                        .unwrap_or_else(|| "__UNKNOWN__".into()),
-                )
+                Cell::Text(annotations.defaults.get(name).cloned().unwrap_or_else(|| {
+                    crate::funcotate_segments::shared::UNKNOWN_VALUE_STRING.into()
+                }))
             });
         }
         let mut output = BufWriter::new(File::create(path).map_err(user)?);

@@ -35,6 +35,30 @@ mod feature;
 mod gencode;
 use feature::malformed;
 pub(crate) use feature::GencodeGtfFeature;
+#[path = "GencodeGtfGeneFeature.rs"]
+mod gene;
+#[cfg(feature = "jvm-free")]
+#[path = "GencodeGtfCDSFeature.rs"]
+pub(crate) mod cds;
+#[cfg(feature = "jvm-free")]
+#[path = "GencodeGtfStartCodonFeature.rs"]
+pub(crate) mod start;
+#[cfg(feature = "jvm-free")]
+#[path = "GencodeGtfStopCodonFeature.rs"]
+pub(crate) mod stop;
+#[cfg(feature = "jvm-free")]
+#[path = "GencodeGtfUTRFeature.rs"]
+pub(crate) mod utr;
+#[cfg(feature = "jvm-free")]
+#[path = "GencodeGtfSelenocysteineFeature.rs"]
+pub(crate) mod selenocysteine;
+#[cfg(feature = "jvm-free")]
+#[path = "GencodeGtfExonFeature.rs"]
+pub(crate) mod exon;
+#[cfg(feature = "jvm-free")]
+#[path = "GencodeGtfTranscriptFeature.rs"]
+pub(crate) mod transcript;
+use gene::GencodeGtfGeneFeature;
 #[cfg(feature = "htsjdk-jni")]
 pub(crate) use gencode::canDecode as canDecodeGencode;
 pub(crate) enum AbstractGtfCodec {
@@ -89,7 +113,7 @@ impl AbstractGtfCodec {
         self.decodeFrom(&mut JavaLines(env, lines))
     }
     fn decodeFrom(&mut self, lines: &mut impl GtfSource) -> HtsResult<Option<SimpleInterval>> {
-        Ok(self.decodeGroup::<false>(lines)?.map(|(gene, _)| gene.pos))
+        Ok(self.decodeGroup::<false>(lines)?.map(|(gene, _)| gene.baseData.pos))
     }
 
     // GtfToBed also needs the transcript records. Index construction keeps
@@ -107,8 +131,7 @@ impl AbstractGtfCodec {
         lines: &mut impl GtfSource,
         mut attached: impl FnMut(usize, &GencodeGtfFeature),
     ) -> HtsResult<Option<(GencodeGtfFeature, Vec<GencodeGtfFeature>)>> {
-        let mut transcripts = Vec::new();
-        let mut gene = None;
+        let mut group=GencodeGtfGeneFeature::default();
         let mut diagnostic = None;
         let mut transcript = false;
         let mut exons = Vec::new();
@@ -131,20 +154,23 @@ impl AbstractGtfCodec {
                 lines.takeLine()?;
                 return Ok(None);
             }
-            let record = if KEEP_TRANSCRIPTS && diagnostic.is_none() {
-                GencodeGtfFeature::createForGroup(line, order, false)?
+            // Once the parent gene is valid, indexing needs only positions
+            // and feature kinds. Still parse and validate every child field,
+            // retaining full records for malformed-group diagnostics.
+            let record = if diagnostic.is_none() && group.gene.is_some() {
+                GencodeGtfFeature::createForGroup(line, order, KEEP_TRANSCRIPTS)?
             } else {
                 GencodeGtfFeature::create(line, order)?
             };
             match record.kind.as_str() {
-                "gene" if gene.is_some() => {
+                "gene" if group.gene.is_some() => {
                     aggregateRecordsIntoGeneFeature(
                         true,
                         transcript,
                         &mut exons,
                         &mut leaves,
                         &mut diagnostic,
-                        &mut |leaf| attached(transcripts.len(), leaf),
+                        &mut |leaf| attached(group.getTranscripts().len(), leaf),
                     )?;
                     finished = true;
                     break;
@@ -152,14 +178,14 @@ impl AbstractGtfCodec {
                 "transcript" if transcript => {
                     remember(&mut diagnostic, &record);
                     aggregateRecordsIntoGeneFeature(
-                        gene.is_some(),
+                        group.gene.is_some(),
                         true,
                         &mut exons,
                         &mut leaves,
                         &mut diagnostic,
-                        &mut |leaf| attached(transcripts.len(), leaf),
+                        &mut |leaf| attached(group.getTranscripts().len(), leaf),
                     )?;
-                    if KEEP_TRANSCRIPTS { transcripts.push(record); }
+                    if KEEP_TRANSCRIPTS { group.addTranscript(record); }
                     flush = true;
                 }
                 kind => {
@@ -171,11 +197,11 @@ impl AbstractGtfCodec {
                                 diagnostic = Some(Vec::new());
                                 remember(&mut diagnostic, &record);
                             }
-                            gene = Some(record)
+                            group.gene = Some(record)
                         }
                         "transcript" => {
                             remember(&mut diagnostic, &record);
-                            if KEEP_TRANSCRIPTS { transcripts.push(record); }
+                            if KEEP_TRANSCRIPTS { group.addTranscript(record); }
                             transcript = true
                         }
                         "exon" => exons.push(record),
@@ -190,20 +216,21 @@ impl AbstractGtfCodec {
             }
             lines.takeLine()?;
         }
-        if gene.is_some() && (flush || !exons.is_empty() || !leaves.is_empty()) {
+        if group.gene.is_some() && (flush || !exons.is_empty() || !leaves.is_empty()) {
             aggregateRecordsIntoGeneFeature(
                 true,
                 transcript,
                 &mut exons,
                 &mut leaves,
                 &mut diagnostic,
-                &mut |leaf| attached(transcripts.len(), leaf),
+                &mut |leaf| attached(group.getTranscripts().len(), leaf),
             )?;
             finished = true;
         }
         if !exons.is_empty() || !leaves.is_empty() {
             return Err(Failure(3,format!("org.broadinstitute.hellbender.exceptions.GATKException$ShouldNeverReachHereException: Aggregated data left over after parsing complete: Exons: {} ; LeafFeatures: {}",exons.len(),leaves.len())));
         }
+        let (gene,transcripts) = group.into_parts();
         let gene = gene
             .filter(|_| finished)
             .ok_or_else(|| malformed("Decoded feature is not valid: null"))?;

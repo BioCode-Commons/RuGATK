@@ -52,16 +52,18 @@ impl DataSourceFuncotationFactory {
     }
 }
 
-use super::{vcf_source, xsv, HtsResult, VC};
+use super::{locatable, table::Format, vcf_source, xsv, HtsResult, VC};
 use std::collections::HashSet;
 
 pub(in crate::funcotate_segments) enum Source {
     Xsv(xsv::Config),
+    Locatable(locatable::Config),
     Vcf(vcf_source::Config),
 }
 
 pub(in crate::funcotate_segments) enum Factory {
     Xsv(xsv::SimpleKeyXsvFuncotationFactory),
+    Locatable(Box<locatable::LocatableXsvFuncotationFactory>),
     Vcf(Box<vcf_source::VcfFuncotationFactory>),
 }
 impl Factory {
@@ -69,25 +71,31 @@ impl Factory {
         source: Source,
         overrides: &BTreeMap<String, String>,
         exclude: &HashSet<&str>,
+        format: Format,
     ) -> HtsResult<Self> {
         Ok(match source {
+            Source::Locatable(config) => Self::Locatable(Box::new(
+                locatable::LocatableXsvFuncotationFactory::new(config, overrides, exclude, format)?,
+            )),
             Source::Xsv(config) => Self::Xsv(xsv::SimpleKeyXsvFuncotationFactory::new(
-                config, overrides, exclude,
+                config, overrides, exclude, format,
             )?),
             Source::Vcf(config) => Self::Vcf(Box::new(vcf_source::VcfFuncotationFactory::new(
-                config, overrides, exclude,
+                config, overrides, exclude, format,
             )?)),
         })
     }
     pub(in crate::funcotate_segments) fn getInfoString(&self) -> &str {
         match self {
             Self::Xsv(f) => f.getInfoString(),
+            Self::Locatable(f) => f.getInfoString(),
             Self::Vcf(f) => f.getInfoString(),
         }
     }
     pub(in crate::funcotate_segments) fn getSupportedFuncotationFields(&self) -> &[String] {
         match self {
             Self::Xsv(f) => f.getSupportedFuncotationFields(),
+            Self::Locatable(f) => f.getSupportedFuncotationFields(),
             Self::Vcf(f) => f.getSupportedFuncotationFields(),
         }
     }
@@ -96,15 +104,17 @@ impl Factory {
         variant: &VC,
         lookahead: i32,
     ) -> HtsResult<()> {
-        if let Self::Vcf(f) = self {
-            f.createFuncotationsOnVariant(variant, lookahead)?;
+        match self {
+            Self::Locatable(f) => f.createFuncotationsOnVariant(variant, lookahead),
+            Self::Vcf(f) => f.createFuncotationsOnVariant(variant, lookahead),
+            Self::Xsv(_) => Ok(()),
         }
-        Ok(())
     }
     pub(in crate::funcotate_segments) fn render(&self, gene: &str, alt: usize) -> &str {
         match self {
             Self::Xsv(f) => f.createFuncotationsOnVariant(gene).render(),
             Self::Vcf(f) => f.annotation(alt).render(),
+            Self::Locatable(f) => f.annotation().render(),
         }
     }
     pub(in crate::funcotate_segments) fn close(&mut self) -> HtsResult<()> {

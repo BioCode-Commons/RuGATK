@@ -1,8 +1,11 @@
 //! Local VCF data sources. A source is queried once for the entire variant,
 //! and its allele annotations are reused across transcripts.
 use super::{
-    metadata::FuncotationMetadata, table::TableFuncotation, unsupported, user,
-    vcf_metadata::VcfFuncotationMetadata, HtsResult, VC,
+    metadata::FuncotationMetadata,
+    table::{Format, TableFuncotation},
+    unsupported, user,
+    vcf_metadata::VcfFuncotationMetadata,
+    HtsResult, VC,
 };
 use crate::{
     feature_data_source_native::variant_track::FeatureDataSource,
@@ -40,6 +43,7 @@ pub(in crate::funcotate_segments) struct VcfFuncotationFactory {
     source: FeatureDataSource,
     layout: Layout,
     annotations: Vec<TableFuncotation>,
+    format: Format,
 }
 
 fn createFinalFieldName(name: &str, raw: &str) -> String {
@@ -250,6 +254,7 @@ impl VcfFuncotationFactory {
         config: Config,
         overrides: &BTreeMap<String, String>,
         excluded: &HashSet<&str>,
+        format: Format,
     ) -> HtsResult<Self> {
         let source = FeatureDataSource::new(&config.file, None)?;
         let layout = Layout::populateSupportedFieldNamesFromVcfFile(
@@ -263,6 +268,7 @@ impl VcfFuncotationFactory {
             source,
             layout,
             annotations: Vec::new(),
+            format,
         })
     }
     pub(in crate::funcotate_segments) fn getInfoString(&self) -> &str {
@@ -313,7 +319,11 @@ impl VcfFuncotationFactory {
                 .map(|v| v.iter().map(String::as_str).collect::<Vec<_>>());
             let row = values.as_deref().unwrap_or(&l.initial);
             self.annotations.push(TableFuncotation::create(
-                &l.fields, row, overrides, &excluded,
+                &l.fields,
+                row,
+                overrides,
+                &excluded,
+                self.format,
             ));
         }
         Ok(())

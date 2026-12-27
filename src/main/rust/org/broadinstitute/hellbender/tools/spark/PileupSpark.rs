@@ -245,14 +245,14 @@ pub(crate) fn processAlignments(ctx: GATKSparkTool, args: &ParsedArguments) -> H
     let shardSize = integer(args, "read-shard-size", 10_000)?;
     let depth = integer(args, "max-depth-per-sample", 0)?;
     let reducers = integer(args, "num-reducers", 0)?;
-    let walker = LocusWalkerSpark::new(args, shardSize)?;
+    let walker = LocusWalkerSpark::new(args, shardSize, ctx.workers);
     walker.getDownsamplingInfo(depth)?;
-    if shardSize < 1 {
-        return Err(Failure(
-            3,
-            "java.lang.IllegalArgumentException: shardSize must be >= 1".into(),
-        ));
-    }
+    let mut reads = ctx.reads.ok_or("Missing reads")?;
+    crate::shard::validateSparseIntervals(
+        ctx.intervals.as_deref(),
+        reads.getHeader().getSequenceDictionary(),
+        shardSize,
+    )?;
     if reducers < 0 {
         return Err(Failure(3,format!("java.lang.IllegalArgumentException: requirement failed: Number of partitions ({reducers}) must be positive.")));
     }
@@ -301,7 +301,6 @@ pub(crate) fn processAlignments(ctx: GATKSparkTool, args: &ParsedArguments) -> H
     };
     let showVerbose = args.get("show-verbose") == Some("true");
     let outputInsertLength = args.get("output-insert-length") == Some("true");
-    let mut reads = ctx.reads.ok_or("Missing reads")?;
     let spec = args
         .get("reference")
         .map(HtsPath::new)
@@ -367,7 +366,7 @@ pub(crate) fn processAlignments(ctx: GATKSparkTool, args: &ParsedArguments) -> H
     let partPath = |n: usize| output.join(format!("part-{n:05}"));
     let mut active = 0usize;
     let mut previous: Option<crate::simple_interval::SimpleInterval> = None;
-    let mut emit = |context: LocusWalkerContext, plan: &Option<PartitionReadExtents>| {
+    let mut emit = |context: LocusWalkerContext, plan: &mut Option<PartitionReadExtents>| {
         getFeaturesString(&context, &mut metadata, &mut features)?;
         let (contig, start) = (context.contig, context.start);
         pileupFunction(
@@ -386,9 +385,6 @@ pub(crate) fn processAlignments(ctx: GATKSparkTool, args: &ParsedArguments) -> H
                 {
                     let interval = map.interval(contig, start)?;
                     let next = plan.getPartitionIndex(&interval)?;
-                    if next < active {
-                        return Err(Failure(69, "Non-monotonic Spark partition layout.".into()));
-                    }
                     if let Some(layout) = &mut coalesced {
                         if next != active {
                             layout.finish(&mut writer).map_err(failure)?;
@@ -425,9 +421,9 @@ pub(crate) fn processAlignments(ctx: GATKSparkTool, args: &ParsedArguments) -> H
             if let Some(plan) = &mut extents {
                 plan.computePartitionReadExtents(read)?;
             }
-            contexts.addRead(read, &mut |ctx| emit(ctx, &extents))
+            contexts.addRead(read, &mut |ctx| emit(ctx, &mut extents))
         })
-        .and_then(|()| contexts.finish(&mut |ctx| emit(ctx, &extents)))
+        .and_then(|()| contexts.finish(&mut |ctx| emit(ctx, &mut extents)))
         .and_then(|()| match &mut coalesced {
             Some(layout) => layout.finish(&mut writer).map_err(failure),
             None => writer.flush().map_err(failure),
@@ -452,13 +448,14 @@ pub(crate) fn processAlignments(ctx: GATKSparkTool, args: &ParsedArguments) -> H
         return Err(e);
     }
     // The non-shuffle SparkSharder cannot place nonempty intervals
-    // when every input record was filtered out before partitioning.
+    // when every input record was filtered out before partitioning. The
+    // failing index targets the parent RDD, before reducer coalescing.
     if !shuffle && !seen && intervals.is_none_or(|regions| !regions.is_empty()) {
         let _ = fs::remove_file(&part);
         let _ = fs::remove_dir(output);
         return Err(Failure(
             3,
-            "java.lang.ArrayIndexOutOfBoundsException: Index -1 out of bounds for length 1".into(),
+            format!("java.lang.ArrayIndexOutOfBoundsException: Index -1 out of bounds for length {partitions}"),
         ));
     }
     for input in metadata {

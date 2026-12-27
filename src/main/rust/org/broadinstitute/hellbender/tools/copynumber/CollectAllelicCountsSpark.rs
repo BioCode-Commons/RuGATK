@@ -39,7 +39,7 @@ fn combineAllelicCountCollectors(
     AllelicCountCollector::combine(a, b)
 }
 
-fn processAlignments(args: &ParsedArguments) -> HtsResult<()> {
+fn processAlignments(args: &ParsedArguments, workers: usize) -> HtsResult<()> {
     let minimumBaseQuality = integer(
         args,
         MINIMUM_BASE_QUALITY_LONG_NAME,
@@ -49,7 +49,7 @@ fn processAlignments(args: &ParsedArguments) -> HtsResult<()> {
         return Err(Failure(1,format!("Argument minimum-base-quality has a bad value: {minimumBaseQuality}. minimum allowed value 0")));
     }
     let depth = integer(args, MAX_DEPTH_PER_SAMPLE_NAME, 0)?;
-    let spark = LocusWalkerSpark::new(args, integer(args, "read-shard-size", 10000)?)?;
+    let spark = LocusWalkerSpark::new(args, integer(args, "read-shard-size", 10000)?, workers);
     let output = Path::new(args.get("output").ok_or("Missing output")?);
     let mut filters = getDefaultReadFilters(args)?;
     if args.values("input").len() != 1 {
@@ -85,7 +85,7 @@ fn processAlignments(args: &ParsedArguments) -> HtsResult<()> {
             source.has_cram,
         )?;
     }
-    let shards = spark.getAlignments(&intervals)?;
+    let shards = spark.getAlignments(&intervals, master)?;
     spark.getDownsamplingInfo(depth)?;
     validateOutputFiles(&[output])?;
     let metadata = SimpleSampleLocatableMetadata::fromParts(
@@ -138,7 +138,8 @@ fn instanceMain(args: &[impl AsRef<OsStr>]) -> HtsResult<()> {
         .parseArguments(&raw)
         .map_err(|e| Failure(1, e.message))?;
     crate::command_line_program_native::checkTempDir(parsed.get("tmp-dir"))?;
-    processAlignments(&parsed)
+    crate::spark_command_line_program::SparkCommandLineProgram::new("CollectAllelicCountsSpark", &parsed)
+        .doWork(&parsed, |context| processAlignments(&parsed, context.workers))
 }
 
 pub fn run_os(args: &[impl AsRef<OsStr>]) -> ExitCode {

@@ -351,7 +351,7 @@ pub fn median_values(values: &[i32], doubles: &mut [f64]) {
     }
 }
 
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 #[allow(non_snake_case)]
 pub(crate) fn fastRound(d: f64) -> i32 {
     if d > 0.0 {

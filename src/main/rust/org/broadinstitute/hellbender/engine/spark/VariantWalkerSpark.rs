@@ -2,7 +2,7 @@
 #![allow(non_snake_case)]
 use crate::{
     failure::{Failure, HtsResult},
-    gatk_spark_tool::{localWorkers, GATKSparkTool},
+    gatk_spark_tool::GATKSparkTool,
     simple_interval::SimpleInterval,
     spark_sharder::{Groups, SparkSharder},
     variant_walker::native::user,
@@ -43,25 +43,25 @@ pub(crate) struct VariantWalkerSpark {
     intervals: Option<Vec<SimpleInterval>>,
     variantShardSize: i32,
     shuffle: bool,
+    maxTaskFailures: i32,
     started: bool,
     drivingVariantFile: String,
     noPartitions: bool,
 }
 
-pub(crate) fn runPipeline(args: &ParsedArguments) -> HtsResult<()> {
+pub(crate) fn runPipeline(args: &ParsedArguments, maxTaskFailures: i32) -> HtsResult<()> {
     let shardSize = match args.get("variantShardSize") {
         None => 10000,
         Some(raw) => parseInt(&JStr::from_slice(&raw.encode_utf16().collect::<Vec<_>>())).map_err(|_|Failure(1,format!(
             "Argument variantShardSize has a bad value: {raw}. Failure constructing 'Integer' from the string '{raw}'.")))?,
     };
-    localWorkers(args)?;
     if args.has("input") || args.has("read-index") || args.has("bam-partition-size") {
         return Err(Failure(
             69,
             "The local Spark variant walker does not load a BAM source.".into(),
         ));
     }
-    let mut walker = VariantWalkerSpark::initializeVariants(args, shardSize)?;
+    let mut walker = VariantWalkerSpark::initializeVariants(args, shardSize, maxTaskFailures)?;
     let result = walker
         .computePartitionReadExtents()
         .and_then(|_| crate::print_variants_spark::processVariants(&mut walker, args));
@@ -70,7 +70,11 @@ pub(crate) fn runPipeline(args: &ParsedArguments) -> HtsResult<()> {
 }
 
 impl VariantWalkerSpark {
-    fn initializeVariants(args: &ParsedArguments, variantShardSize: i32) -> HtsResult<Self> {
+    fn initializeVariants(
+        args: &ParsedArguments,
+        variantShardSize: i32,
+        maxTaskFailures: i32,
+    ) -> HtsResult<Self> {
         let drivingVariantFile = args.get("variant").ok_or("Missing variant input")?;
         let spec = args
             .get("reference")
@@ -99,12 +103,7 @@ impl VariantWalkerSpark {
             )
             .map_err(|error| Failure(3, error.toString()))?;
         }
-        if variantShardSize < 1 {
-            return Err(Failure(
-                3,
-                "java.lang.IllegalArgumentException: shardSize must be >= 1".into(),
-            ));
-        }
+        crate::shard::validateSparseIntervals(intervals.as_deref(), &dictionary, variantShardSize)?;
         if intervals.is_some() && !reader.isQueryable().map_err(user)? {
             let suffix = if drivingVariantFile.ends_with(".gz") {
                 ".tbi"
@@ -121,6 +120,7 @@ impl VariantWalkerSpark {
             intervals,
             variantShardSize,
             shuffle,
+            maxTaskFailures,
             started: false,
             drivingVariantFile: drivingVariantFile.to_owned(),
             noPartitions: false,
@@ -157,7 +157,7 @@ impl VariantWalkerSpark {
                 .map_err(user)?
         };
         match first {
-            Some(v) if v.hasGenotypes() => Err(Self::genotypeSerializationError(false)),
+            Some(v) if v.hasGenotypes() => Err(Self::genotypeSerializationError(None)),
             Some(_) => Ok(()),
             None => Err(Self::emptySplitPoints(self.noInputPartitions()?)),
         }
@@ -200,11 +200,20 @@ impl VariantWalkerSpark {
     // without its transient parser. Collecting the first variant per split
     // triggers this before the sink starts. With a shuffle it happens
     // during the write, after .parts exists.
-    fn genotypeSerializationError(shuffle: bool) -> Failure {
-        let phase = if shuffle {
-            "Shuffle read failed"
+    fn genotypeSerializationError(shuffleFailures: Option<i32>) -> Failure {
+        let phase = if let Some(limit) = shuffleFailures {
+            // The local variant walker has one map split and Groups::new()
+            // creates one reduce partition. Map task 0 completes in stage 0.
+            // The deterministic parser failure occurs on the reduce task.
+            // Each additional attempt receives the next task ID.
+            let attempt = (limit - 1).max(0);
+            let taskId = 1 + attempt;
+            format!(
+                "Task 0 in stage 1.0 failed {limit} times, most recent failure: \
+                 Lost task 0.{attempt} in stage 1.0 (TID {taskId}) (localhost executor driver)"
+            )
         } else {
-            "Exception while getting task result"
+            "Exception while getting task result".to_owned()
         };
         Failure(
             3,
@@ -306,7 +315,9 @@ impl VariantWalkerSpark {
             };
             if variant.hasGenotypes() {
                 self.started = self.shuffle;
-                return Err(Self::genotypeSerializationError(self.shuffle));
+                return Err(Self::genotypeSerializationError(
+                    self.shuffle.then_some(self.maxTaskFailures),
+                ));
             }
             self.started = true;
             if let (Some(map), Some(groups)) = (&sharder, &mut groups) {
@@ -354,8 +365,9 @@ impl VariantWalkerSpark {
             }
         }
         if let Some(groups) = groups {
-            for interval in groups.intervals() {
-                for variant in buffered.remove(&interval).unwrap_or_default() {
+            for boundary in groups.boundaries() {
+                let variants = buffered.remove(boundary.getInterval()).unwrap_or_default();
+                for variant in boundary.createShard(variants) {
                     emit(VariantWalkerContext::new(variant))?;
                 }
             }

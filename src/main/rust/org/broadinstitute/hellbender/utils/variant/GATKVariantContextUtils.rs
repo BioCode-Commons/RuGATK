@@ -2338,18 +2338,7 @@ pub mod tandem {
         bases.len() + 1
     }
 
-    pub(crate) fn findNumberOfRepetitions(unit: &[u8], bases: &[u8], leading: bool) -> i32 {
-        if !leading {
-            return bases
-                .rchunks_exact(unit.len())
-                .take_while(|chunk| *chunk == unit)
-                .count() as i32;
-        }
-        bases
-            .chunks_exact(unit.len())
-            .take_while(|chunk| *chunk == unit)
-            .count() as i32
-    }
+    pub(crate) use crate::tandem_utils::findNumberOfRepetitions;
 
     pub fn getNumTandemRepeatUnitsForBases(
         reference: &[u8],

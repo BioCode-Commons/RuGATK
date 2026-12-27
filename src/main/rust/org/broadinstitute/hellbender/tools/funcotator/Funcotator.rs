@@ -25,19 +25,28 @@ mod amino_acid;
 #[path = "dataSources/gencode/GencodeFuncotation.rs"]
 pub(super) mod annotation;
 #[path = "FuncotatorVariantArgumentCollection.rs"]
-pub(super) mod args;
+pub(in crate::funcotate_segments) mod args;
 #[path = "dataSources/gencode/GencodeFuncotationBuilder.rs"]
 mod builder;
 #[path = "DataSourceFuncotationFactory.rs"]
-pub(super) mod factory;
+pub(in crate::funcotate_segments) mod factory;
 #[path = "FlankSettings.rs"]
 mod flank;
+#[path = "Funcotation.rs"]
+pub(super) mod funcotation;
 #[path = "metadata/FuncotationMetadata.rs"]
 mod metadata;
+#[path = "metadata/FuncotationMetadataUtils.rs"]
+mod metadata_utils;
 #[path = "ProteinChangeInfo.rs"]
 mod protein;
+#[path = "StrandCorrectedReferenceBases.rs"]
+mod reference_bases;
 #[path = "SequenceComparison.rs"]
 mod sequence;
+use reference_bases::StrandCorrectedReferenceBases;
+#[path = "dataSources/xsv/LocatableXsvFuncotationFactory.rs"]
+pub(super) mod locatable;
 #[path = "StrandCorrectedAllele.rs"]
 mod strand;
 #[path = "dataSources/TableFuncotation.rs"]
@@ -49,14 +58,14 @@ pub(super) mod vcf_source;
 #[path = "dataSources/xsv/SimpleKeyXsvFuncotationFactory.rs"]
 pub(super) mod xsv;
 
-pub(super) use annotation::GencodeFuncotation;
+pub(in crate::funcotate_segments) use annotation::GencodeFuncotation;
 use args::FuncotatorVariantArgumentCollection as Settings;
 use flank::FlankSettings;
-pub(super) fn unsupported(detail: &str) -> Failure {
+pub(in crate::funcotate_segments) fn unsupported(detail: &str) -> Failure {
     Failure(69, format!("Funcotator: {detail}"))
 }
 
-pub(super) struct Site<'a> {
+pub(in crate::funcotate_segments) struct Site<'a> {
     source: &'a VC,
     pub chromosome: &'a str,
     pub assembly: &'a str,
@@ -66,7 +75,7 @@ pub(super) struct Site<'a> {
     pub alt: &'a str,
     pub kind: &'static str,
     pub gc: String,
-    pub context: String,
+    pub context: StrandCorrectedReferenceBases,
     pub change: String,
 }
 impl<'a> Site<'a> {
@@ -141,9 +150,10 @@ impl<'a> Site<'a> {
         let gc = double::toString(count as f64 / bases.len() as f64);
         let first = ((start - 10 + if kind == "NA" { 0 } else { shift }).max(1) - lo) as usize;
         let last = ((end.saturating_add(10) - lo + 1) as usize).min(bases.len());
-        let context = std::str::from_utf8(&bases[first..last])
-            .map_err(internal)?
-            .to_owned();
+        let context = StrandCorrectedReferenceBases::new(
+            std::str::from_utf8(&bases[first..last]).map_err(internal)?,
+            false,
+        );
         Ok(Self {
             source: input,
             chromosome,
@@ -307,9 +317,7 @@ fn checkReferenceDictionaryIsSupersetOfVariantDictionary(
     header: &ruhtsjdk::htsjdk::variant::vcf::VCFHeader,
 ) -> HtsResult<()> {
     use crate::{gatk_tool_native::sequences, sequence_dictionary_utils::validateDictionaries};
-    let driving = header.getSequenceDictionary().map_err(internal)?.ok_or_else(|| {
-        user("Bad input: Funcotator by default requires that the variant input have a sequence dictionary in its header. To disable this safety check, use argument --disable-sequence-dictionary-validation")
-    })?;
+    let driving=header.getSequenceDictionary().map_err(internal)?.ok_or_else(||user("Bad input: Funcotator by default requires that the variant input have a sequence dictionary in its header. To disable this safety check, use argument --disable-sequence-dictionary-validation"))?;
     validateDictionaries(
         "Reference",
         &sequences(reference.getSequenceDictionary()?)?,
@@ -339,7 +347,12 @@ fn execute(args: &ParsedArguments<'_>) -> HtsResult<()> {
         engine::splitAnnotationArgsIntoMap(&field(args, options::ANNOTATION_DEFAULTS_LONG_NAME))?;
     let overrides =
         engine::splitAnnotationArgsIntoMap(&field(args, options::ANNOTATION_OVERRIDES_LONG_NAME))?;
-    if header.getOtherHeaderLine("Funcotator Version").is_some() {
+    if header
+        .getOtherHeaderLine(
+            crate::funcotate_segments::shared::FUNCOTATOR_VERSION_VCF_HEADERLINE_KEY,
+        )
+        .is_some()
+    {
         if !config.reannotate {
             return Err(user(format!(
                 "Bad input: Given VCF {} has already been annotated!",
@@ -348,10 +361,8 @@ fn execute(args: &ParsedArguments<'_>) -> HtsResult<()> {
         }
         return Err(unsupported("reannotating an existing FUNCOTATION field"));
     }
-    if config.output_format != "VCF"
-        || enabled(args, "force-b37-to-hg19-reference-contig-conversion", false)
-    {
-        return Err(unsupported("expected VCF output without contig conversion"));
+    if enabled(args, "force-b37-to-hg19-reference-contig-conversion", false) {
+        return Err(unsupported("contig conversion is unavailable"));
     }
     let mut roots = field(args, options::DATA_SOURCES_PATH_LONG_NAME);
     roots.sort();
@@ -361,6 +372,62 @@ fn execute(args: &ParsedArguments<'_>) -> HtsResult<()> {
     }
     let mut db = gencode::open(&source.gtf)?;
     let mut fasta = TranscriptFasta::open(&source.fasta)?;
+    if config.output_format == "MAF" {
+        let mut renderer = super::maf::variants::Renderer::new(
+            args,
+            header,
+            &source.version,
+            config.mode,
+            source.tables,
+            defaults,
+            overrides,
+        )?;
+        let outcome = input.traverse(|v| {
+            if config.remove_filtered && v.isFiltered() {
+                return Ok(());
+            }
+            let flank = config.flanks.max();
+            let window = (
+                (v.getStart() - flank).max(1),
+                v.getEnd().saturating_add(flank),
+            );
+            let retain = renderer.factory.has_overrides();
+            let (txs, genes) =
+                db.query(v.getContig(), window.0, window.1, config.lookahead, retain)?;
+            let compatible = retain && renderer.factory.isFeatureListCompatible(genes, window);
+            // FuncotationMap uses the ordered union of transcript keys over
+            // all ALT alleles, not the independent sort order for each ALT.
+            let mut alleles = Vec::with_capacity(v.getAlternateAlleles().len());
+            let mut ids = Vec::new();
+            for alt in v.getAlternateAlleles() {
+                let site = Site::new(&v, alt.getBases(), &source.assembly, &mut reference)?;
+                let rows =
+                    createGencodeFuncotationsByAllTranscripts(&site, txs, &config, &mut fasta)?;
+                for row in rows
+                    .iter()
+                    .take(if config.mode == "ALL" { rows.len() } else { 1 })
+                {
+                    if !ids.iter().any(|(id, _)| *id == row.id()) {
+                        ids.push((row.id(), row.gene()))
+                    }
+                }
+                alleles.push((site, rows));
+            }
+            renderer.prepare(&v, config.lookahead)?;
+            let info = renderer.createFuncotationsFromMetadata(&v)?;
+            for (i, (site, rows)) in alleles.iter().enumerate() {
+                renderer.write(&v, site, rows, i, config.mode, compatible, &ids, &info)?;
+            }
+            Ok(())
+        });
+        let closed = renderer.close();
+        outcome?;
+        closed?;
+        reference.close()?;
+        input.close()?;
+        println!("Tool returned:\ntrue");
+        return Ok(());
+    }
     let mut renderer = VcfOutputRenderer::new(
         args,
         &format!("Gencode_{}_", source.version),

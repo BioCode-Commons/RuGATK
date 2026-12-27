@@ -83,6 +83,9 @@ impl<'a> Fragment<'a> {
         }
         Self::create(&[first, second])
     }
+    pub(crate) fn interval(&self) -> &SimpleInterval {
+        &self.interval
+    }
     pub fn getReads(&self) -> &[&'a SAMRecord] {
         &self.reads[..self.count]
     }

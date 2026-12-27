@@ -1,6 +1,7 @@
 //! Standard non-DRAGstr PairHMM scoring for indexed haplotypes.
 //! Raw scores, normalized matrices and retained evidence are exposed separately.
 #![allow(non_snake_case)]
+#[cfg(feature = "htsjdk-jni")]
 use crate::{
     math_utils::fastRound,
     pairhmm_input_score_imputator::PairHMMReadAdapter,
@@ -10,12 +11,15 @@ use crate::{
     reference_types::{Failure, HtsResult},
     sam_record_read::ReadData,
 };
+#[cfg(feature = "htsjdk-jni")]
 use jni::{
     objects::{GlobalRef, JObject, JValue},
     JNIEnv,
 };
 
+#[cfg(feature = "htsjdk-jni")]
 const INITIAL_QSCORE: f64 = 40.0;
+#[cfg(feature = "htsjdk-jni")]
 const MIN_ADJUSTED_QSCORE: i32 = 10;
 pub const HMM_BASE_QUALITIES_TAG: &str = "HMMQuals";
 
@@ -40,30 +44,34 @@ impl PCRErrorModel {
     }
 }
 
-#[cfg(feature = "jdk-math")]
+#[cfg(all(feature = "jdk-math", feature = "htsjdk-jni"))]
 enum InputScoreImputator {
     Standard(crate::standard_pairhmm_input_score_imputator::StandardPairHMMInputScoreImputator),
     Dragstr(crate::dragstr_pairhmm_input_score_imputator::DragstrPairHMMInputScoreImputator),
 }
 
+#[cfg(feature = "htsjdk-jni")]
 pub struct PairHMMLikelihoodCalculationEngine {
     adapter: PairHMMReadAdapter,
     pcrIndelErrorModelCache: Option<[u8; MAX_REPEAT_LENGTH + 1]>,
     baseQualityScoreThreshold: i8,
     disableCapReadQualitiesToMapQ: bool,
     modifySoftclippedBases: bool,
-    #[cfg(feature = "jdk-math")]
+    #[cfg(all(feature = "jdk-math", feature = "htsjdk-jni"))]
     inputScoreImputator: InputScoreImputator,
-    #[cfg(feature = "jdk-math")]
+    #[cfg(all(feature = "jdk-math", feature = "htsjdk-jni"))]
     debug: Option<crate::pairhmm_factory::ResultsWriter>,
 }
+#[cfg(feature = "htsjdk-jni")]
 fn invalid(message: impl std::fmt::Display) -> Failure {
     Failure(3, format!("java.lang.IllegalArgumentException: {message}"))
 }
+#[cfg(feature = "htsjdk-jni")]
 fn quality_at(scores: &mut [u8], index: usize) -> HtsResult<&mut u8> {
     let length = scores.len();
     scores.get_mut(index).ok_or_else(||Failure(3,format!("java.lang.ArrayIndexOutOfBoundsException: Index {index} out of bounds for length {length}")))
 }
+#[cfg(feature = "htsjdk-jni")]
 fn setToFixedValueIfTooLow(value: u8, min: i8) -> u8 {
     if (value as i8) < min {
         MIN_USABLE_Q_SCORE as u8
@@ -72,6 +80,7 @@ fn setToFixedValueIfTooLow(value: u8, min: i8) -> u8 {
     }
 }
 
+#[cfg(feature = "htsjdk-jni")]
 impl PairHMMLikelihoodCalculationEngine {
     pub fn new(
         env: &mut JNIEnv,
@@ -242,7 +251,7 @@ impl PairHMMLikelihoodCalculationEngine {
     }
 
     /// One sample, with the original allele-major likelihood matrix layout.
-    #[cfg(feature = "jdk-math")]
+    #[cfg(all(feature = "jdk-math", feature = "htsjdk-jni"))]
     pub fn computeReadLikelihoods(
         &self,
         env: &mut JNIEnv,
@@ -256,7 +265,7 @@ impl PairHMMLikelihoodCalculationEngine {
                 .map_err(invalid)
         })
     }
-    #[cfg(feature = "jdk-math")]
+    #[cfg(all(feature = "jdk-math", feature = "htsjdk-jni"))]
     fn computeScalar(
         &self,
         env: &mut JNIEnv,
@@ -335,6 +344,7 @@ impl Default for ReadLikelihoodOptions {
     }
 }
 
+#[cfg(feature = "htsjdk-jni")]
 impl ReadLikelihoodOptions {
     pub fn normalizeAndFilter(
         &self,
@@ -366,7 +376,7 @@ impl ReadLikelihoodOptions {
     }
 }
 
-#[cfg(feature = "jdk-math")]
+#[cfg(all(feature = "jdk-math", feature = "htsjdk-jni"))]
 impl PairHMMLikelihoodCalculationEngine {
     /// Run the standard postprocessing on a single sample with indexed, distinct
     /// haplotypes in matrix order. The original public overload always filters.
@@ -433,10 +443,10 @@ impl PairHMMLikelihoodCalculationEngine {
     }
 }
 
-#[cfg(feature = "jdk-math")]
+#[cfg(all(feature = "jdk-math", feature = "htsjdk-jni"))]
 pub use ordinary::{OrdinaryPairHMM, PairHMMArguments};
 
-#[cfg(feature = "jdk-math")]
+#[cfg(all(feature = "jdk-math", feature = "htsjdk-jni"))]
 mod ordinary {
     use super::*;
     use crate::{

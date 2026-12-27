@@ -715,3 +715,25 @@ pub(super) const OUTPUT_FIELD_NAME_MAP: &[(&str, &[&str])] = &[
     ("n_alt_count", &["n_alt_count"]),
     ("n_ref_count", &["n_ref_count"]),
 ];
+
+// The same order is used by MafOutputRenderer for other-transcript text.
+// The omitted start-codon classifications have no MAF substitution.
+pub(super) const VARIANT_CLASSIFICATION_MAP: &[(&str, &str)] = &[
+    ("IN_FRAME_DEL", "In_Frame_Del"),
+    ("IN_FRAME_INS", "In_Frame_Ins"),
+    ("FRAME_SHIFT_INS", "Frame_Shift_Ins"),
+    ("FRAME_SHIFT_DEL", "Frame_Shift_Del"),
+    ("MISSENSE", "Missense_Mutation"),
+    ("NONSENSE", "Nonsense_Mutation"),
+    ("SILENT", "Silent"),
+    ("SPLICE_SITE", "Splice_Site"),
+    ("START_CODON_DEL", "Translation_Start_Site"),
+    ("NONSTOP", "Nonstop_Mutation"),
+    ("FIVE_PRIME_UTR", "5'UTR"),
+    ("THREE_PRIME_UTR", "3'UTR"),
+    ("FIVE_PRIME_FLANK", "5'Flank"),
+    ("INTRON", "Intron"),
+    ("LINCRNA", "RNA"),
+];
+
+pub(super) const DBSNP_DS_NAME: &str = "dbSNP";

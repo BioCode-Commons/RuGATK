@@ -1,6 +1,6 @@
 //! Short tandem repeats used for PCR-adjusted indel penalties.
 #![allow(non_snake_case)]
-use crate::gatk_variant_context_utils::tandem::findNumberOfRepetitions;
+use crate::tandem_utils::findNumberOfRepetitions;
 
 pub const MAX_STR_UNIT_LENGTH: usize = 8;
 pub const MAX_REPEAT_LENGTH: usize = 20;
@@ -43,7 +43,7 @@ pub const DEFAULT_EXPECTED_ERROR_RATE_PER_BASE: f64 = 0.02;
 
 // Upstream lookup by unsigned base quality, clamped to Q1..Q40.
 // Store just the mean and variance; the quality is the one-based row index.
-const DYNAMIC_READ_QUAL_THRESH_LOOKUP_TABLE: [(f64, f64); 40] = [
+pub(crate) const DYNAMIC_READ_QUAL_THRESH_LOOKUP_TABLE: [(f64, f64); 40] = [
     (5.996842844, 0.196616587),
     (5.870018422, 1.388545569),
     (5.401558531, 5.641990128),
@@ -86,10 +86,12 @@ const DYNAMIC_READ_QUAL_THRESH_LOOKUP_TABLE: [(f64, f64); 40] = [
     (0.004911394, 0.200422214),
 ];
 
+#[cfg(feature = "htsjdk-jni")]
 use crate::{
     allele_likelihoods::SampleEvidenceLikelihoods,
     pairhmm_likelihood_calculation_engine::HMM_BASE_QUALITIES_TAG, reference_types::HtsResult,
 };
+#[cfg(feature = "htsjdk-jni")]
 use jni::{
     objects::{JByteArray, JObject, JValue},
     JNIEnv,
@@ -109,6 +111,7 @@ pub fn log10MinTrueLikelihood(
     errors * -4.0
 }
 
+#[cfg(feature = "htsjdk-jni")]
 pub fn calculateLog10DynamicReadQualThreshold(
     env: &mut JNIEnv,
     baseQualities: &[u8],
@@ -135,6 +138,7 @@ pub fn calculateLog10DynamicReadQualThreshold(
     )?)
 }
 
+#[cfg(feature = "htsjdk-jni")]
 pub fn daynamicLog10MinLiklihoodModel(
     env: &mut JNIEnv,
     baseQualities: &[u8],
@@ -151,6 +155,7 @@ pub fn daynamicLog10MinLiklihoodModel(
     })
 }
 
+#[cfg(feature = "htsjdk-jni")]
 pub fn filterPoorlyModeledEvidence(
     env: &mut JNIEnv,
     result: &mut SampleEvidenceLikelihoods,
@@ -229,7 +234,7 @@ pub enum Implementation {
 
 /// The flow engines use the original read length even when dynamic filtering
 /// consults a separate HMM_BASE_QUALITIES_TAG array.
-#[cfg(feature = "jdk-math")]
+#[cfg(all(feature = "jdk-math", feature = "htsjdk-jni"))]
 pub(crate) fn filterFlowEvidence(
     env: &mut JNIEnv,
     results: &mut [SampleEvidenceLikelihoods],
@@ -290,7 +295,7 @@ pub(crate) fn filterFlowEvidence(
     Ok(())
 }
 
-#[cfg(feature = "jdk-math")]
+#[cfg(all(feature = "jdk-math", feature = "htsjdk-jni"))]
 pub enum ReadLikelihoodCalculationEngine<'vm> {
     PairHMM(Box<crate::pairhmm_likelihood_calculation_engine::OrdinaryPairHMM<'vm>>),
     FlowBased(
@@ -298,7 +303,7 @@ pub enum ReadLikelihoodCalculationEngine<'vm> {
     ),
     FlowBasedHMM(Box<crate::flow_based_hmm_engine::FlowBasedHMMEngine<'vm>>),
 }
-#[cfg(feature = "jdk-math")]
+#[cfg(all(feature = "jdk-math", feature = "htsjdk-jni"))]
 impl ReadLikelihoodCalculationEngine<'_> {
     pub fn close(self, env: &mut JNIEnv) -> HtsResult<()> {
         match self {

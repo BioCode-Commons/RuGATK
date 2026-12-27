@@ -221,3 +221,66 @@ impl SomaticGenotypingEngine {
         Ok(result)
     }
 }
+
+use crate::{allele_likelihoods_native::MarginalizedEvidence, fragment::Fragment};
+use std::borrow::Cow;
+
+/// Read-only projection for the two Mutect2 call-site matrices. For a single
+/// sample the marginal already has the exact row and column order required.
+pub struct CombinedLikelihoodMatrix<'sample, 'group, 'read> {
+    evidence: Cow<'sample, [&'group Fragment<'read>]>,
+    rows: Cow<'sample, [Vec<f64>]>,
+}
+
+impl<'group, 'read> CombinedLikelihoodMatrix<'_, 'group, 'read> {
+    pub fn evidence(&self) -> &[&'group Fragment<'read>] {
+        &self.evidence
+    }
+
+    pub fn borrowedRows(&self) -> Vec<&[f64]> {
+        self.rows.iter().map(Vec::as_slice).collect()
+    }
+}
+
+impl SomaticGenotypingEngine {
+    /// All samples here were marginalized using the same ordered allele map.
+    /// A missing normal sample set has one empty row per tumor allele.
+    pub fn combinedLikelihoodMatrix<'sample, 'group, 'read>(
+        matrices: &[&'sample MarginalizedEvidence<'group, 'read>],
+        alleleList: &[Allele],
+    ) -> HtsResult<CombinedLikelihoodMatrix<'sample, 'group, 'read>> {
+        if matrices.iter().any(|m| m.rows().len() != alleleList.len()) {
+            return Err(illegalArgument("Allele count must match the source matrix"));
+        }
+        if let [single] = matrices {
+            return Ok(CombinedLikelihoodMatrix {
+                evidence: Cow::Borrowed(single.evidence()),
+                rows: Cow::Borrowed(single.rows()),
+            });
+        }
+        let count = matrices.iter().try_fold(0usize, |sum, m| {
+            sum.checked_add(m.evidence().len())
+                .filter(|&n| n <= i32::MAX as usize)
+                .ok_or_else(|| {
+                    exception(
+                        "java.lang.OutOfMemoryError",
+                        "Required array size too large",
+                    )
+                })
+        })?;
+        let mut evidence = Vec::with_capacity(count);
+        let mut rows: Vec<_> = (0..alleleList.len())
+            .map(|_| Vec::with_capacity(count))
+            .collect();
+        for matrix in matrices {
+            evidence.extend_from_slice(matrix.evidence());
+            for (row, source) in rows.iter_mut().zip(matrix.rows()) {
+                row.extend_from_slice(source);
+            }
+        }
+        Ok(CombinedLikelihoodMatrix {
+            evidence: Cow::Owned(evidence),
+            rows: Cow::Owned(rows),
+        })
+    }
+}

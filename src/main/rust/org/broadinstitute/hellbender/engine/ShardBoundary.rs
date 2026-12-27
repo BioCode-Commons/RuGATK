@@ -1,10 +1,12 @@
 //! ShardBoundary identity is independent of which span is being queried.
 #![allow(non_snake_case)]
-use crate::{failure::HtsResult, simple_interval::SimpleInterval};
+use crate::{
+    failure::HtsResult, shard_boundary_shard::ShardBoundaryShard, simple_interval::SimpleInterval,
+};
 use rupicard_jdk::java::lang::object::{JavaEq, JavaHash};
 
 #[derive(Clone)]
-pub(crate) struct ShardBoundary {
+pub struct ShardBoundary {
     interval: SimpleInterval,
     paddedSpan: SimpleInterval,
     padded: bool,
@@ -22,17 +24,27 @@ impl ShardBoundary {
         })
     }
 
-    pub(crate) fn paddedShardBoundary(mut self) -> Self {
+    pub fn createShard<I: IntoIterator>(self, locatables: I) -> ShardBoundaryShard<I> {
+        ShardBoundaryShard::new(self, locatables)
+    }
+
+    pub fn paddedShardBoundary(mut self) -> Self {
         self.padded = true;
         self
     }
-    pub(crate) fn getInterval(&self) -> &SimpleInterval {
+    pub fn getInterval(&self) -> &SimpleInterval {
         &self.interval
     }
-    pub(crate) fn getPaddedSpan(&self) -> &SimpleInterval {
+    pub fn getPaddedSpan(&self) -> &SimpleInterval {
         &self.paddedSpan
     }
-    pub(crate) fn getEnd(&self) -> i32 {
+    pub fn getContig(&self) -> &str {
+        self.getInterval().getContig()
+    }
+    pub fn getStart(&self) -> i32 {
+        (if self.padded { self.getPaddedSpan() } else { self.getInterval() }).getStart()
+    }
+    pub fn getEnd(&self) -> i32 {
         (if self.padded {
             self.getPaddedSpan()
         } else {

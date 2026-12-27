@@ -3,6 +3,9 @@
 #![allow(non_snake_case)]
 use crate::gatksv_vcf_constants::StructuralVariantAnnotationType as Type;
 
+#[path = "SVLocatable.rs"]
+pub(crate) mod locatable;
+
 pub(crate) struct SVCallRecord<'a> {
     pub(crate) contigA: &'a str,
     pub(crate) positionA: i32,
@@ -86,7 +89,7 @@ impl ActiveCall {
         }
     }
     pub(crate) fn isIntrachromosomal(&self) -> bool {
-        self.site.getContig() == self.contigB
+        locatable::SVLocatable::isIntrachromosomal(self)
     }
     pub(crate) fn isCarrier(&self, g: &Genotype) -> HtsResult<bool> {
         if self.site.getAlternateAlleles().is_empty() {

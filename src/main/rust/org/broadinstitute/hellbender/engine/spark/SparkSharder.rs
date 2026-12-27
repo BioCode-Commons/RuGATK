@@ -5,15 +5,15 @@
 #![allow(non_snake_case)]
 use crate::{
     failure::{Failure, HtsResult},
+    range_partition_coalescer::RangePartitionCoalescer,
     read_walker_native::mapped,
     shard_boundary::ShardBoundary,
     simple_interval::SimpleInterval,
-    variant_walker::native::user,
 };
 use ruhtsjdk::htsjdk::samtools::{SAMRecord, SAMSequenceDictionary};
 use rupicard_jdk::java::util::hash_set::HashSet;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io::{self, Read, Seek, SeekFrom, Write},
 };
 
@@ -80,7 +80,9 @@ pub(crate) struct PartitionReadExtents {
     count: usize,
     maxLocatableLength: i32,
     contigs: HashMap<String, i32>,
-    splitPoints: Vec<(usize, i32, i32)>,
+    splitPoints: VecDeque<(usize, i32, i32)>,
+    coalescer: RangePartitionCoalescer,
+    shardEnd: Option<(i32, i32)>,
 }
 
 impl PartitionReadExtents {
@@ -101,7 +103,9 @@ impl PartitionReadExtents {
             count,
             maxLocatableLength,
             contigs,
-            splitPoints: Vec::new(),
+            splitPoints: VecDeque::new(),
+            coalescer: RangePartitionCoalescer::new(count),
+            shardEnd: None,
         }
     }
 
@@ -114,40 +118,53 @@ impl PartitionReadExtents {
         )?;
         if self
             .splitPoints
-            .last()
+            .back()
             .is_none_or(|&(prev, _, _)| prev != index)
         {
             let contig = *self
                 .contigs
                 .get(read.getReferenceName())
                 .ok_or("Contig missing from dictionary")?;
-            self.splitPoints
-                .push((index, contig, read.getAlignmentStart()));
+            let start = read.getAlignmentStart();
+            // A later split can still contribute to a shard already being
+            // written. Extend the active range without reopening that split.
+            if self.shardEnd.is_some_and(|end| (contig, start) <= end) {
+                if let Some(&(owner, _, _)) = self.splitPoints.front() {
+                    self.coalescer.coalesce(self.count, owner, index)?;
+                }
+            }
+            self.splitPoints.push_back((index, contig, start));
         }
         Ok(())
     }
 
     // Loci with output are guaranteed to have an overlapping read. The
     // first partition whose extended end reaches this shard is its owner.
-    pub(crate) fn getPartitionIndex(&self, interval: &SimpleInterval) -> HtsResult<usize> {
+    pub(crate) fn getPartitionIndex(&mut self, interval: &SimpleInterval) -> HtsResult<usize> {
         let contig = *self
             .contigs
             .get(interval.getContig())
             .ok_or("Missing shard contig")?;
-        let first = self
-            .splitPoints
-            .get(1..)
-            .unwrap_or_default()
-            .partition_point(|&(_, next, start)| {
-                next < contig
-                    || next == contig
-                        && start.saturating_add(self.maxLocatableLength) < interval.getStart()
-            });
-        Ok(self
-            .splitPoints
-            .get(first)
-            .ok_or("Missing split point for shard")?
-            .0)
+        // SparkSharder.joinOverlapping indexes each shard by its first and
+        // last intersecting extent. Both readers and shards advance in order.
+        // An expired extent cannot overlap another shard. Each split point
+        // enters and leaves this queue at most once.
+        while self.splitPoints.get(1).is_some_and(|&(_, next, start)| {
+            next < contig || next == contig
+                && start.saturating_add(self.maxLocatableLength) < interval.getStart()
+        }) {
+            self.splitPoints.pop_front();
+        }
+        let end = (contig, interval.getEnd());
+        let first = self.splitPoints.front().ok_or("Missing split point for shard")?.0;
+        // The read which caused the previous loci to be emitted can belong
+        // to the next shard. Do not include that partition prematurely.
+        let last = self.splitPoints.iter().rev()
+            .find(|&&(_, next, start)| (next, start) <= end)
+            .ok_or("Missing partition overlap for shard")?.0;
+        self.shardEnd = Some(end);
+        let group = self.coalescer.coalesce(self.count, first, last)?;
+        Ok(*group.start())
     }
 }
 
@@ -184,13 +201,12 @@ impl Groups {
             .insert(key);
     }
 
-    pub(crate) fn intervals(self) -> impl Iterator<Item = SimpleInterval> {
+    pub(crate) fn boundaries(self) -> impl Iterator<Item = ShardBoundary> {
         self.keys
             .into_iter()
             .flatten()
             .flat_map(|m| m.slots)
             .flatten()
-            .map(|key| key.getInterval().clone())
     }
 }
 
@@ -230,12 +246,7 @@ impl SparkSharder {
 
     fn boundary(&self, contig: &str, start: i32, end: i32, pos: i32) -> HtsResult<SimpleInterval> {
         let from = start + ((pos - start) / self.size) * self.size;
-        SimpleInterval::new(
-            Some(contig),
-            from,
-            from.saturating_add(self.size - 1).min(end),
-        )
-        .map_err(user)
+        crate::shard::nextShardInterval(contig, from, end, self.size)
     }
 
     pub(crate) fn interval(&self, contig: &str, pos: i32) -> HtsResult<SimpleInterval> {

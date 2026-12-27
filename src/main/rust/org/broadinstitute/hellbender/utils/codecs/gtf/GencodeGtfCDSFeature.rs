@@ -1,0 +1,15 @@
+//! The CDS projection retains the inclusive genomic interval read by
+//! transcript annotation. The parent transcript carries the strand and name.
+use super::GencodeGtfFeature;
+
+pub(crate) struct GencodeGtfCDSFeature {
+    pub(super) interval: (i32, i32),
+}
+
+impl GencodeGtfCDSFeature {
+    pub(super) fn create(feature: &GencodeGtfFeature) -> Self {
+        Self {
+            interval: (feature.pos.getStart(), feature.pos.getEnd()),
+        }
+    }
+}

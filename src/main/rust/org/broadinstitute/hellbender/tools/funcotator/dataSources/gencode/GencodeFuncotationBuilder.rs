@@ -50,20 +50,15 @@ impl<'a> GencodeFuncotation<'a> {
                 ));
             }
             result.classification = "COULD_NOT_DETERMINE";
-        } else if tx
-            .cds
-            .iter()
-            .any(|&(s, e)| s <= site.start && e >= site.end)
+        } else if tx.cds().any(|&(s, e)| s <= site.start && e >= site.end)
             || tx
-                .start_codon
-                .iter()
-                .chain(&tx.stop_codon)
+                .start_codons()
+                .chain(tx.stop_codons())
                 .any(|&x| overlaps(x, site.start, site.end))
         {
             result.createExonFuncotation(tx, site, fasta, window)?;
         } else if let Some(&utr) = tx
-            .utr
-            .iter()
+            .getUtrs()
             .rev()
             .find(|&&x| overlaps(x, site.start, site.end))
         {
@@ -144,10 +139,13 @@ impl<'a> GencodeFuncotation<'a> {
         if let Some(e) = tx.exons.iter().find(|e| e.start <= utr.0 && e.end >= utr.1) {
             self.exon = e.number.to_string()
         }
-        let five =
-            tx.start_codon
-                .first()
-                .is_some_and(|&(s, e)| if tx.reverse { utr.0 > e } else { utr.1 < s });
+        let five = tx.first_start_codon.as_ref().is_some_and(|&(s, e)| {
+            if tx.reverse {
+                utr.0 > e
+            } else {
+                utr.1 < s
+            }
+        });
         self.classification = if five {
             "FIVE_PRIME_UTR"
         } else {
@@ -159,7 +157,7 @@ impl<'a> GencodeFuncotation<'a> {
         let n = site.reference.len();
         let extra = if n < 3 { 3 } else { n + 1 };
         if let Some(utr_size) = fasta.utrLength(&tx.id, extra) {
-            let bases = getBaseString(&site.context, tx.reverse);
+            let bases = site.context.getBaseString(tx.reverse);
             let front = usize::from(!tx.reverse && site.alt.len() != n);
             let back = usize::from(tx.reverse && site.alt.len() != n);
             let fragment = format!(
@@ -207,10 +205,9 @@ impl<'a> GencodeFuncotation<'a> {
         // transcript-facing anchor lies outside every coding interval.
         let anchor = if tx.reverse { site.end } else { site.start };
         if !tx
-            .cds
-            .iter()
-            .chain(&tx.start_codon)
-            .chain(&tx.stop_codon)
+            .cds()
+            .chain(tx.start_codons())
+            .chain(tx.stop_codons())
             .any(|&(a, b)| a <= anchor && anchor <= b)
         {
             site.transcriptError(
@@ -240,10 +237,9 @@ impl<'a> GencodeFuncotation<'a> {
         };
         self.exon = e.number.to_string();
         let mut coding: Vec<_> = tx
-            .cds
-            .iter()
-            .chain(&tx.start_codon)
-            .chain(&tx.stop_codon)
+            .cds()
+            .chain(tx.start_codons())
+            .chain(tx.stop_codons())
             .copied()
             .collect();
         coding.sort_unstable();
@@ -334,8 +330,7 @@ impl<'a> GencodeFuncotation<'a> {
             (class, stop_present)
         } else {
             let start_codon = tx
-                .start_codon
-                .iter()
+                .start_codons()
                 .any(|&x| overlaps(x, site.start + 1, site.start + site.reference.len() as i32));
             let Some((codon, protein, has_stop)) = seq.createIndel(&tx.id, fasta, start_codon)?
             else {
@@ -378,12 +373,12 @@ impl<'a> GencodeFuncotation<'a> {
         let end = adjust(e.end);
         let splice = (left && overlaps((start - window, start + window - trim), lo, hi))
             || (right && overlaps((end - window + 1, end + window - trim + 1), lo, hi));
-        self.classification = if tx.stop_codon.iter().any(|&x| overlaps(x, lo, hi)) && !has_stop {
+        self.classification = if tx.stop_codons().any(|&x| overlaps(x, lo, hi)) && !has_stop {
             "NONSTOP"
         } else if splice {
             self.secondary = coding_class;
             "SPLICE_SITE"
-        } else if tx.start_codon.iter().any(|&x| overlaps(x, lo, hi)) {
+        } else if tx.start_codons().any(|&x| overlaps(x, lo, hi)) {
             match site.kind {
                 "INS" => "START_CODON_INS",
                 "DEL" => "START_CODON_DEL",

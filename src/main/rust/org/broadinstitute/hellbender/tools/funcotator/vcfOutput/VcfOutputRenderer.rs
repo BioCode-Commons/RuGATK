@@ -80,9 +80,12 @@ impl VcfOutputRenderer {
             .collect();
         let version = format!("4.7.0.0 | {source}");
         lines.push(
-            VCFHeaderLine::new("Funcotator Version", version.as_str())
-                .map_err(internal)?
-                .into(),
+            VCFHeaderLine::new(
+                crate::funcotate_segments::shared::FUNCOTATOR_VERSION_VCF_HEADERLINE_KEY,
+                version.as_str(),
+            )
+            .map_err(internal)?
+            .into(),
         );
         let description = format!(
             "Functional annotation from the Funcotator tool.  Funcotation fields are: {}",
@@ -163,7 +166,6 @@ impl VcfOutputRenderer {
 }
 
 pub(super) mod variants {
-    use ruhtsjdk::htsjdk::variant::variantcontext::VariantContext as VC;
     use crate::{
         failure::HtsResult,
         filter_funcotations::funcotator_utils::variants::sanitizeFuncotationFieldForVcf,
@@ -179,6 +181,7 @@ pub(super) mod variants {
         },
         variant_walker_base_native::{getDefaultToolVCFHeaderLines, internal},
     };
+    use ruhtsjdk::htsjdk::variant::variantcontext::VariantContext as VC;
     use ruhtsjdk::htsjdk::variant::vcf::{
         VCFHeader, VCFHeaderLine, VCFHeaderLineCount, VCFHeaderLineType, VCFInfoHeaderLine,
     };
@@ -210,7 +213,14 @@ pub(super) mod variants {
             engine::getUnaccountedForAnnotations(&mut overrides, prefix);
             let mut tables = sources
                 .into_iter()
-                .map(|config| Factory::new(config, &overrides, &exclude))
+                .map(|config| {
+                    Factory::new(
+                        config,
+                        &overrides,
+                        &exclude,
+                        crate::funcotate_segments::variant::table::Format::Vcf,
+                    )
+                })
                 .collect::<HtsResult<Vec<_>>>()?;
             tables.sort_by(|a, b| a.getInfoString().cmp(b.getInfoString()));
             let mut extra_fields = Vec::new();
@@ -304,9 +314,12 @@ pub(super) mod variants {
                 provenance.push_str(table.getInfoString());
             }
             lines.push(
-                VCFHeaderLine::new("Funcotator Version", provenance)
-                    .map_err(internal)?
-                    .into(),
+                VCFHeaderLine::new(
+                    crate::funcotate_segments::shared::FUNCOTATOR_VERSION_VCF_HEADERLINE_KEY,
+                    provenance,
+                )
+                .map_err(internal)?
+                .into(),
             );
             lines.push(VCFInfoHeaderLine::new("FUNCOTATION",VCFHeaderLineCount::A,VCFHeaderLineType::String,
                 &format!("Functional annotation from the Funcotator tool.  Funcotation fields are: {fields}")).map_err(internal)?.into());
@@ -372,9 +385,9 @@ pub(super) mod variants {
                 {
                     // Intergenic annotations use createReferenceSnippet rather
                     // than the transcript-specific symbolic allele route.
-                    &site.context[1..]
+                    &site.context.as_str()[1..]
                 } else {
-                    &site.context
+                    site.context.as_str()
                 },
                 others,
             ];

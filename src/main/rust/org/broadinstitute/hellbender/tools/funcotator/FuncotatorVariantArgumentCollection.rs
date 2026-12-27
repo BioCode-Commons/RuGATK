@@ -1,8 +1,8 @@
-use super::{engine, field, options::*, unsupported, Failure, FlankSettings, HtsResult, Selection};
+use super::{engine, field, options::*, FlankSettings, HtsResult, Selection};
+use crate::funcotate_segments::base_args::{int_arg, BaseFuncotatorArgumentCollection};
 use rupicard_barclay::argparser::command_line_argument_parser::{
     ArgumentSpec as Spec, ParsedArguments,
 };
-use rupicard_jdk::java::lang::{integer::parseInt, j_str::JStr};
 
 pub(super) const ARGUMENTS: &[Spec<'static>] = &[
     Spec::new("output", "O", false, false).required(),
@@ -72,52 +72,24 @@ pub(super) struct FuncotatorVariantArgumentCollection {
 impl FuncotatorVariantArgumentCollection {
     pub fn parse(args: &ParsedArguments<'_>) -> HtsResult<Self> {
         let arg = |name: &str| args.get(name).unwrap_or_default();
-        let choose = |name: &str,
-                      ty: &str,
-                      values: &'static [&'static str],
-                      default: &'static str|
-         -> HtsResult<&'static str> {
-            let raw = args.get(name).unwrap_or(default);
-            values.iter().copied().find(|&x|x==raw).ok_or_else(||Failure(1,format!("Argument {name} has a bad value: {raw}. '{raw}' is not a valid value for {ty}. Allowed values are Possible values: {{{}}} ",values.join(", "))))
-        };
-        let number = |name: &str, default: i32| -> HtsResult<i32> {
-            let Some(raw) = args.get(name) else {
-                return Ok(default);
-            };
-            let n=parseInt(&JStr::from(raw)).map_err(|_|Failure(1,format!("Argument {name} has a bad value: {raw}. Failure constructing 'Integer' from the string '{raw}'.")))?;
-            if n < 0 {
-                return Err(unsupported("negative lookahead, flank or splice window"));
-            }
-            Ok(n)
-        };
-        let output_format = choose(
-            OUTPUT_FORMAT_LONG_NAME,
-            "OutputFormatType",
-            &["VCF", "MAF", "SEG"],
-            "VCF",
-        )?;
-        let mode = choose(
-            TRANSCRIPT_SELECTION_MODE_LONG_NAME,
-            "TranscriptSelectionMode",
-            &["BEST_EFFECT", "CANONICAL", "ALL"],
-            "CANONICAL",
-        )?;
-        number(MIN_NUM_BASES_FOR_SEGMENT_FUNCOTATION, 150)?;
+        let base = BaseFuncotatorArgumentCollection::parse(args, "VCF")?;
+        let mode = base.transcriptSelectionMode;
+        let output_format = base.outputFormatType;
         let strategy = Selection {
             user: engine::processTranscriptList(&field(args, TRANSCRIPT_LIST_LONG_NAME)),
             prefer_mane: arg(PREFER_MANE_TRANSCRIPT_MODE) == "true",
             best_effect: mode == "BEST_EFFECT",
-            splice_window: number(SPLICE_SITE_WINDOW_SIZE, 2)?,
+            splice_window: base.spliceSiteWindow,
         };
         Ok(Self {
             mode,
             strategy,
             output_format,
             flanks: FlankSettings {
-                five_prime: number("five-prime-flank-size", 5000)?,
-                three_prime: number("three-prime-flank-size", 0)?,
+                five_prime: int_arg(args, "five-prime-flank-size", 5000)?,
+                three_prime: int_arg(args, "three-prime-flank-size", 0)?,
             },
-            lookahead: number(LOOKAHEAD_CACHE_IN_BP_NAME, 100000)?,
+            lookahead: base.lookaheadFeatureCachingInBp,
             remove_filtered: arg("remove-filtered-variants") == "true",
             reannotate: arg("reannotate-vcf") == "true",
         })

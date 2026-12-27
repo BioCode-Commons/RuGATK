@@ -2,6 +2,7 @@
 //! that begin before the read. Keep feature source order for multi-track input.
 #![allow(non_snake_case)]
 use crate::{
+    auto_closeable_collection::AutoCloseableCollection,
     failure::{Failure, HtsResult},
     feature_manager_native::{getCodecForFile, Codec},
     gatk_tool_native::sequences,
@@ -36,6 +37,16 @@ pub(crate) struct FeatureContext {
     sources: Vec<Source>,
     hits: Vec<(i32, i32)>,
     lookahead: i32,
+}
+impl Source {
+    fn close(self) -> HtsResult<()> {
+        match self.reader {
+            Reader::Vcf(mut r) => r.close().map_err(user)?,
+            Reader::Bed(mut r) => r.close().map_err(user)?,
+            Reader::Unindexed(_) => (),
+        }
+        Ok(())
+    }
 }
 impl FeatureContext {
     fn new(readers: Vec<Reader>, lookahead: i32) -> Self {
@@ -179,12 +190,12 @@ impl FeatureContext {
     }
     pub(crate) fn close(self) -> HtsResult<()> {
         for source in self.sources {
-            match source.reader {
-                Reader::Vcf(mut r) => r.close().map_err(user)?,
-                Reader::Bed(mut r) => r.close().map_err(user)?,
-                Reader::Unindexed(_) => (),
-            }
+            source.close()?;
         }
         Ok(())
+    }
+
+    pub(crate) fn closeCollection(self) -> HtsResult<()> {
+        AutoCloseableCollection::new(self.sources).close(Source::close)
     }
 }

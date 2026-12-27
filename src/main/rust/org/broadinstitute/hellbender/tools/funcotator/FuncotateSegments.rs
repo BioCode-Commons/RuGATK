@@ -12,6 +12,8 @@ mod exon;
 mod gencode;
 #[path = "genelistoutput/GeneListOutputRenderer.rs"]
 mod genes;
+#[path = "dataSources/LocatableFuncotationCreator.rs"]
+mod locatable;
 #[path = "FuncotatorArgumentDefinitions.rs"]
 mod options;
 #[path = "dataSources/gencode/segment/SegmentExonOverlaps.rs"]
@@ -27,10 +29,14 @@ mod sources;
 mod maf;
 #[path = "OutputRenderer.rs"]
 mod render;
-#[path = "vcfOutput/VcfOutputRenderer.rs"]
-mod vcf;
+#[path = "metadata/SamplePairExtractor.rs"]
+mod sample_pair;
+#[path = "metadata/TumorNormalPair.rs"]
+mod tn_pair;
 #[path = "Funcotator.rs"]
 pub(crate) mod variant;
+#[path = "vcfOutput/VcfOutputRenderer.rs"]
+mod vcf;
 use crate::{
     failure::{Failure, HtsResult},
     queryname_sam::{exception, run_cli},
@@ -44,7 +50,14 @@ use ruhtsjdk::htsjdk::io::{HtsPath, IOPath};
 use rupicard_barclay::argparser::command_line_argument_parser::{
     ArgumentSpec as Spec, ParsedArguments,
 };
-use rupicard_jdk::java::lang::{integer::parseInt, j_str::JStr};
+#[path = "AliasProvider.rs"]
+mod aliases;
+#[path = "BaseFuncotatorArgumentCollection.rs"]
+mod base_args;
+#[path = "FuncotatorSegmentArgumentCollection.rs"]
+mod segment_args;
+#[path = "FuncotatorConstants.rs"]
+mod shared;
 use std::{ffi::OsStr, path::Path, process::ExitCode};
 fn unsupported(detail: &str) -> Failure {
     Failure(69, format!("FuncotateSegments: {detail}"))
@@ -95,44 +108,11 @@ fn field<'a>(args: &'a ParsedArguments<'_>, name: &str) -> Vec<&'a str> {
 }
 fn execute(args: &ParsedArguments<'_>) -> HtsResult<()> {
     let arg = |name: &str| args.get(name).unwrap_or_default();
-    let choice = |name: &str, ty: &str, choices: &[&str], default: usize| -> HtsResult<usize> {
-        let Some(raw) = args.get(name) else {
-            return Ok(default);
-        };
-        choices.iter().position(|&v|v==raw).ok_or_else(||Failure(1,format!("Argument {name} has a bad value: {raw}. '{raw}' is not a valid value for {ty}. Allowed values are Possible values: {{{}}} ",choices.join(", "))))
-    };
-    let int_arg = |key: &str, default: i32| -> HtsResult<i32> {
-        let Some(raw) = args.get(key) else {
-            return Ok(default);
-        };
-        parseInt(&JStr::from(raw)).map_err(|_|Failure(1,format!("Argument {key} has a bad value: {raw}. Failure constructing 'Integer' from the string '{raw}'.")))
-    };
-    let fmt = choice(
-        OUTPUT_FORMAT_LONG_NAME,
-        "OutputFormatType",
-        &["VCF", "MAF", "SEG"],
-        2,
-    )?;
-    let mode = choice(
-        TRANSCRIPT_SELECTION_MODE_LONG_NAME,
-        "TranscriptSelectionMode",
-        &["BEST_EFFECT", "CANONICAL", "ALL"],
-        1,
-    )?;
-    let min = int_arg(MIN_NUM_BASES_FOR_SEGMENT_FUNCOTATION, 150)?;
-    let splice_window = int_arg(SPLICE_SITE_WINDOW_SIZE, 2)?;
-    let lookahead = int_arg(LOOKAHEAD_CACHE_IN_BP_NAME, 100000)?;
-    for (name, val) in [
-        (LOOKAHEAD_CACHE_IN_BP_NAME, lookahead),
-        (SPLICE_SITE_WINDOW_SIZE, splice_window),
-    ] {
-        if val < 0 {
-            return Err(Failure(
-                1,
-                format!("Argument {name} has a bad value: {val}. minimum allowed value 0"),
-            ));
-        }
-    }
+    let options = segment_args::FuncotatorSegmentArgumentCollection::parse(args)?;
+    let fmt = options.output_index();
+    let mode = options.0.transcriptSelectionMode;
+    let min = options.0.minNumBasesForValidSegment;
+    let splice_window = options.0.spliceSiteWindow;
     if crate::command_line_program_native::warnEnabled() {
         crate::tool_status::warnOnToolStatus(
             "FuncotateSegments",
@@ -147,7 +127,7 @@ fn execute(args: &ParsedArguments<'_>) -> HtsResult<()> {
         ));
     }
     let segments = AnnotatedIntervalCollection::fromPath(path, None)?;
-    if mode == 2 {
+    if mode == "ALL" {
         return Err(exception("java.lang.IllegalArgumentException","Cannot funcotate segments with the ALL transcript selection mode.  Please select another mode."));
     }
     let mut defaults =
@@ -157,7 +137,7 @@ fn execute(args: &ParsedArguments<'_>) -> HtsResult<()> {
     let selection = selection::Selection {
         user: engine::processTranscriptList(&field(args, TRANSCRIPT_LIST_LONG_NAME)),
         prefer_mane: arg(PREFER_MANE_TRANSCRIPT_MODE) == "true",
-        best_effect: mode == 0,
+        best_effect: mode == "BEST_EFFECT",
         splice_window,
     };
     let mut roots = field(args, DATA_SOURCES_PATH_LONG_NAME);

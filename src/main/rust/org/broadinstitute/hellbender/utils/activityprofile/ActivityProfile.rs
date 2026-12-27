@@ -1,18 +1,25 @@
 //! Sliding activity profile. State offsets are relative to the first unconsumed
 //! locus and include probability propagated past the last observed position.
 #![allow(non_snake_case)]
+#[cfg(not(feature = "htsjdk-jni"))]
+use crate::failure::{Failure, HtsResult};
+#[cfg(feature = "htsjdk-jni")]
+use crate::instance_method::invoke;
+#[cfg(feature = "htsjdk-jni")]
+use crate::reference_types::{Failure, HtsResult};
 use crate::{
     activity_profile_state::{invalid, ActivityProfileState as State, Type},
     assembly_region::AssemblyRegion,
-    instance_method::invoke,
-    reference_types::{Failure, HtsResult},
     simple_interval::{IntervalError, SimpleInterval},
 };
+#[cfg(feature = "htsjdk-jni")]
 use jni::{
     objects::{GlobalRef, JObject},
     JNIEnv,
 };
 use std::collections::VecDeque;
+#[cfg(not(feature = "htsjdk-jni"))]
+use {ruhtsjdk::htsjdk::samtools::SAMFileHeader, std::sync::Arc};
 
 fn interval(e: IntervalError) -> Failure {
     Failure(3, e.to_string())
@@ -23,16 +30,20 @@ pub struct ActivityProfile {
     activeProbThreshold: f64,
     regionStartLoc: Option<SimpleInterval>,
     regionStopLoc: Option<SimpleInterval>,
+    #[cfg(feature = "htsjdk-jni")]
     samHeader: GlobalRef,
+    #[cfg(not(feature = "htsjdk-jni"))]
+    samHeader: Arc<SAMFileHeader>,
     contigLength: i32,
     pub(crate) kernel: Vec<f64>,
 }
 impl ActivityProfile {
     pub fn new(
-        env: &mut JNIEnv,
+        #[cfg(feature = "htsjdk-jni")] env: &mut JNIEnv,
         maxProbPropagationDistance: i32,
         activeProbThreshold: f64,
-        header: &JObject,
+        #[cfg(feature = "htsjdk-jni")] header: &JObject,
+        #[cfg(not(feature = "htsjdk-jni"))] header: Arc<SAMFileHeader>,
     ) -> HtsResult<Self> {
         Ok(Self {
             stateList: VecDeque::new(),
@@ -40,7 +51,10 @@ impl ActivityProfile {
             activeProbThreshold,
             regionStartLoc: None,
             regionStopLoc: None,
+            #[cfg(feature = "htsjdk-jni")]
             samHeader: env.new_global_ref(header)?,
+            #[cfg(not(feature = "htsjdk-jni"))]
+            samHeader: header,
             contigLength: -1,
             kernel: Vec::new(),
         })
@@ -88,7 +102,11 @@ impl ActivityProfile {
             .map(Some)
             .map_err(interval)
     }
-    pub fn add(&mut self, env: &mut JNIEnv, state: State) -> HtsResult<()> {
+    pub fn add(
+        &mut self,
+        #[cfg(feature = "htsjdk-jni")] env: &mut JNIEnv,
+        state: State,
+    ) -> HtsResult<()> {
         let loc = state.getLoc();
         if let Some(prev) = &self.regionStopLoc {
             if prev.getStart() != loc.getStart().wrapping_sub(1) {
@@ -98,25 +116,40 @@ impl ActivityProfile {
         } else {
             self.regionStartLoc = Some(loc.clone());
             self.regionStopLoc = Some(loc.clone());
-            let key = env.new_string(loc.getContig())?;
-            let key = env.auto_local(key);
-            let seq = invoke!(
-                env,
-                self.samHeader.as_obj(),
-                "getSequence",
-                "(Ljava/lang/String;)Lhtsjdk/samtools/SAMSequenceRecord;",
-                &[(&*key).into()]
-            )?
-            .l()?;
-            let seq = env.auto_local(seq);
-            if seq.is_null() {
-                return Err(Failure(3,r#"java.lang.NullPointerException: Cannot invoke "htsjdk.samtools.SAMSequenceRecord.getSequenceLength()" because the return value of "htsjdk.samtools.SAMFileHeader.getSequence(String)" is null"#.into()));
+            #[cfg(feature = "htsjdk-jni")]
+            {
+                let key = env.new_string(loc.getContig())?;
+                let key = env.auto_local(key);
+                let seq = invoke!(
+                    env,
+                    self.samHeader.as_obj(),
+                    "getSequence",
+                    "(Ljava/lang/String;)Lhtsjdk/samtools/SAMSequenceRecord;",
+                    &[(&*key).into()]
+                )?
+                .l()?;
+                let seq = env.auto_local(seq);
+                if seq.is_null() {
+                    return Err(Failure(3,r#"java.lang.NullPointerException: Cannot invoke "htsjdk.samtools.SAMSequenceRecord.getSequenceLength()" because the return value of "htsjdk.samtools.SAMFileHeader.getSequence(String)" is null"#.into()));
+                }
+                self.contigLength = invoke!(env, &*seq, "getSequenceLength", "()I", &[])?.i()?;
             }
-            self.contigLength = invoke!(env, &*seq, "getSequenceLength", "()I", &[])?.i()?;
+            #[cfg(not(feature = "htsjdk-jni"))]
+            {
+                self.contigLength=self.samHeader.getSequence(loc.getContig()).ok_or_else(||Failure(3,r#"java.lang.NullPointerException: Cannot invoke "htsjdk.samtools.SAMSequenceRecord.getSequenceLength()" because the return value of "htsjdk.samtools.SAMFileHeader.getSequence(String)" is null"#.into()))?.getSequenceLength();
+            }
         }
-        self.processState(env, state)
+        self.processState(
+            #[cfg(feature = "htsjdk-jni")]
+            env,
+            state,
+        )
     }
-    fn processState(&mut self, env: &mut JNIEnv, state: State) -> HtsResult<()> {
+    fn processState(
+        &mut self,
+        #[cfg(feature = "htsjdk-jni")] env: &mut JNIEnv,
+        state: State,
+    ) -> HtsResult<()> {
         let clips = state.getResultState() == Type::HighQualitySoftClips;
         let distance = if clips {
             let n=state.getResultValue().ok_or_else(||Failure(3,r#"java.lang.NullPointerException: Cannot invoke "java.lang.Number.intValue()" because the return value of "org.broadinstitute.hellbender.utils.activityprofile.ActivityProfileState.getResultValue()" is null"#.into()))?;
@@ -126,7 +159,11 @@ impl ActivityProfile {
         };
         let p = state.isActiveProb();
         if !clips && (self.kernel.is_empty() || p <= 0.0 || p.is_nan()) {
-            return self.incorporateSingleState(env, state);
+            return self.incorporateSingleState(
+                #[cfg(feature = "htsjdk-jni")]
+                env,
+                state,
+            );
         }
         for i in distance.wrapping_neg()..=distance {
             let loc = if clips {
@@ -138,7 +175,11 @@ impl ActivityProfile {
                 state.getLoc().clone()
             };
             if self.kernel.is_empty() {
-                self.incorporateSingleState(env, State::new(loc, p)?)?;
+                self.incorporateSingleState(
+                    #[cfg(feature = "htsjdk-jni")]
+                    env,
+                    State::new(loc, p)?,
+                )?;
             } else if p > 0.0 {
                 // BandPassActivityProfile uses the original input locus for every
                 // super-state. Repeated additions must preserve their rounding order.
@@ -146,16 +187,28 @@ impl ActivityProfile {
                 for j in -radius..=radius {
                     let prob = p * self.kernel[(j + radius) as usize];
                     if let Some(center) = self.getLocForOffset(state.getLoc(), j)? {
-                        self.incorporateSingleState(env, State::new(center, prob)?)?;
+                        self.incorporateSingleState(
+                            #[cfg(feature = "htsjdk-jni")]
+                            env,
+                            State::new(center, prob)?,
+                        )?;
                     }
                 }
             } else {
-                self.incorporateSingleState(env, state.clone())?;
+                self.incorporateSingleState(
+                    #[cfg(feature = "htsjdk-jni")]
+                    env,
+                    state.clone(),
+                )?;
             }
         }
         Ok(())
     }
-    fn incorporateSingleState(&mut self, env: &mut JNIEnv, state: State) -> HtsResult<()> {
+    fn incorporateSingleState(
+        &mut self,
+        #[cfg(feature = "htsjdk-jni")] env: &mut JNIEnv,
+        state: State,
+    ) -> HtsResult<()> {
         let pos = state.getOffset(self.regionStartLoc.as_ref().expect("profile started"));
         if pos < 0 {
             return Ok(());
@@ -164,7 +217,10 @@ impl ActivityProfile {
         if i > self.size() {
             return Err(invalid(format!(
                 "Must add state contiguous to existing states: adding {}",
-                state.toString(env)?
+                state.toString(
+                    #[cfg(feature = "htsjdk-jni")]
+                    env
+                )?
             )));
         }
         if let Some(existing) = self.stateList.get_mut(i) {
@@ -176,17 +232,24 @@ impl ActivityProfile {
     }
     pub fn popReadyAssemblyRegions(
         &mut self,
-        env: &mut JNIEnv,
+        #[cfg(feature = "htsjdk-jni")] env: &mut JNIEnv,
         extension: i32,
         min: i32,
         max: i32,
         force: bool,
     ) -> HtsResult<Vec<AssemblyRegion>> {
-        self.popReadyAssemblyRegionsWithContexts(env, extension, min, max, force)
+        self.popReadyAssemblyRegionsWithContexts(
+            #[cfg(feature = "htsjdk-jni")]
+            env,
+            extension,
+            min,
+            max,
+            force,
+        )
     }
     pub fn popReadyAssemblyRegionsWithContexts<A, R>(
         &mut self,
-        env: &mut JNIEnv,
+        #[cfg(feature = "htsjdk-jni")] env: &mut JNIEnv,
         extension: i32,
         min: i32,
         max: i32,
@@ -204,14 +267,21 @@ impl ActivityProfile {
             return Err(invalid(format!("maxRegionSize must be >= 1 but got {max}")));
         }
         let mut regions = Vec::new();
-        while let Some(region) = self.popNextReadyAssemblyRegion(env, extension, min, max, force)? {
+        while let Some(region) = self.popNextReadyAssemblyRegion(
+            #[cfg(feature = "htsjdk-jni")]
+            env,
+            extension,
+            min,
+            max,
+            force,
+        )? {
             regions.push(region)
         }
         Ok(regions)
     }
     fn popNextReadyAssemblyRegion<A, R>(
         &mut self,
-        env: &mut JNIEnv,
+        #[cfg(feature = "htsjdk-jni")] env: &mut JNIEnv,
         extension: i32,
         min: i32,
         max: i32,
@@ -246,8 +316,16 @@ impl ActivityProfile {
         if self.isEmpty() {
             self.regionStopLoc = None
         }
-        AssemblyRegion::newWithContexts(env, loc, active, extension, self.samHeader.as_obj())
-            .map(Some)
+        #[cfg(feature = "htsjdk-jni")]
+        {
+            AssemblyRegion::newWithContexts(env, loc, active, extension, self.samHeader.as_obj())
+                .map(Some)
+        }
+        #[cfg(not(feature = "htsjdk-jni"))]
+        {
+            AssemblyRegion::newWithContexts(loc, active, extension, Arc::clone(&self.samHeader))
+                .map(Some)
+        }
     }
     fn findEndOfRegion(
         &self,

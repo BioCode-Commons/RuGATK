@@ -474,11 +474,15 @@ pub(crate) fn createSAMWriterAt(
         // ReadAnonymizer buffers records for sorting in its writer.
         // A second queue would transfer each record twice.
         factory.setUseAsyncIo(!direct_bam && tool != "ReadAnonymizer" && tool != "SplitNCigarReads" && (tool != "ClipReads" || presorted));
-        if tool == "ClipReads"
-            && (direct_bam || !presorted)
+        // The ordered writer commits compressed blocks and index offsets
+        // together. Only use its direct path for a new coordinate BAM.
+        let ordered_direct = direct_bam
+            && matches!(tool, "ClipReads" | "UnmarkDuplicates" | "AddOriginalAlignmentTags");
+        let sorted_clip = tool == "ClipReads"
+            && !presorted
             && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("bam"))
-            && path.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-        {
+            && path.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        if ordered_direct || sorted_clip {
             let width = std::thread::available_parallelism().map_or(1, usize::from);
             factory.setOrderedBamWorkers(width.saturating_sub(1).min(6));
         }

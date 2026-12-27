@@ -7,17 +7,24 @@ use crate::{
     pairhmm_likelihood_calculation_engine::PCRErrorModel,
     pairhmm_likelihood_calculation_engine_native::{self as ordinary, ReadScoreModel},
     pd_pairhmm_native::{Allele, PDPairHMM, ProcessedRead},
+    pd_pairhmm_native_argument_collection::PDPairHMMNativeArgumentCollection,
     queryname_sam::{exception, sam_error},
     simple_interval::SimpleInterval,
+    vector_logless_pair_pdhmm::VectorLoglessPairPDHMM,
 };
 use ruhtsjdk::htsjdk::samtools::SAMRecord;
 
 pub const UNCLIPPED_ORIGINAL_SPAN_ATTR: &str = "originalAlignment";
 pub type QualityModifiedRead = ordinary::QualityModifiedRead<SimpleInterval>;
+enum Implementation {
+    Logless(PDPairHMM),
+    Vector(VectorLoglessPairPDHMM),
+}
+
 pub struct PDPairHMMLikelihoodCalculationEngine {
     scoring: ReadScoreModel,
     rangeForReadOverlapToDeterminedBases: i32,
-    pdPairHMM: PDPairHMM,
+    pdPairHMM: Implementation,
 }
 
 impl PDPairHMMLikelihoodCalculationEngine {
@@ -41,8 +48,17 @@ impl PDPairHMMLikelihoodCalculationEngine {
         Ok(Self {
             scoring,
             rangeForReadOverlapToDeterminedBases,
-            pdPairHMM: PDPairHMM::default(),
+            pdPairHMM: Implementation::Logless(PDPairHMM::default()),
         })
+    }
+    /// Select the SCALAR/AVX2/AVX512 arithmetic and batch layout used by
+    /// VectorLoglessPairPDHMM, without loading GKL.
+    pub fn withNativeArguments(
+        mut self,
+        args: PDPairHMMNativeArgumentCollection,
+    ) -> HtsResult<Self> {
+        self.pdPairHMM = Implementation::Vector(VectorLoglessPairPDHMM::new(args)?);
+        Ok(self)
     }
     pub fn applyPCRErrorModel(
         &self,
@@ -87,11 +103,11 @@ impl PDPairHMMLikelihoodCalculationEngine {
                 originalSpan: Some(&r.originalSpan),
             })
             .collect();
-        self.pdPairHMM.computeLog10Likelihoods(
-            alleles,
-            &input,
-            self.rangeForReadOverlapToDeterminedBases,
-        )
+        let margin = self.rangeForReadOverlapToDeterminedBases;
+        match &mut self.pdPairHMM {
+            Implementation::Logless(hmm) => hmm.computeLog10Likelihoods(alleles, &input, margin),
+            Implementation::Vector(hmm) => hmm.computeLog10Likelihoods(alleles, &input, margin),
+        }
     }
 }
 impl PDPairHMMLikelihoodCalculationEngine {
@@ -129,7 +145,10 @@ impl PDPairHMMLikelihoodCalculationEngine {
                     "Requested array size exceeds VM limit",
                 )
             })?;
-        self.pdPairHMM.initialize(maxRead, maxHap)
+        match &mut self.pdPairHMM {
+            Implementation::Logless(hmm) => hmm.initialize(maxRead, maxHap),
+            Implementation::Vector(hmm) => hmm.initialize(maxRead, maxHap),
+        }
     }
 
     /// The input allele list has already been indexed and deduplicated.

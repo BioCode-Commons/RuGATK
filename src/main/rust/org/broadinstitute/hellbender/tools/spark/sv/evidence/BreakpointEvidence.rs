@@ -50,13 +50,71 @@ pub(crate) enum BreakpointEvidence<'a> {
     Read(ReadEvidence<'a>),
 }
 
+/// Fields consulted by the density and clustering stages. A qualifying
+/// split read has exactly one SA alignment. Other mapped evidence has at
+/// most one distal mate, and aggregate evidence never has a target.
+#[derive(Clone, Copy, Debug)]
+pub struct Evidence {
+    location: SVInterval,
+    weight: i32,
+    validated: bool,
+    target: Option<crate::paired_stranded_intervals::PairedStrandedIntervals>,
+}
+impl Evidence {
+    pub fn new(location: SVInterval, weight: i32, validated: bool) -> Self {
+        Self {location, weight, validated, target: None}
+    }
+    pub fn withTarget(mut self, upstream: bool, target: crate::stranded_interval::StrandedInterval) -> Self {
+        self.target = Some(crate::paired_stranded_intervals::PairedStrandedIntervals::new(
+            crate::stranded_interval::StrandedInterval::new(self.location, upstream), target,
+        ));
+        self
+    }
+    pub fn getLocation(self) -> SVInterval { self.location }
+    pub fn getWeight(self) -> i32 { self.weight }
+    pub fn isValidated(self) -> bool { self.validated }
+    pub fn setValidated(&mut self, validated: bool) { self.validated = validated; }
+    pub fn target(self) -> Option<crate::paired_stranded_intervals::PairedStrandedIntervals> {
+        self.target
+    }
+}
+
+impl From<&BreakpointEvidence<'_>> for Evidence {
+    fn from(evidence: &BreakpointEvidence<'_>) -> Self {
+        match evidence {
+            BreakpointEvidence::TemplateSizeAnomaly {location, ..} => Self::new(*location, 5, false),
+            BreakpointEvidence::Read(read) => {
+                let item = Self::new(read.location, 1, false);
+                if let Some((loc, strand)) = read.distalTarget {
+                    item.withTarget(read.forwardStrand, crate::stranded_interval::StrandedInterval::new(loc, strand))
+                } else {
+                    item
+                }
+            }
+        }
+    }
+}
+
+impl<'a> From<BreakpointEvidence<'a>> for crate::find_breakpoint_evidence_spark::ClassifiedEvidence<'a> {
+    fn from(item: BreakpointEvidence<'a>) -> Self {
+        let evidence = Evidence::from(&item);
+        let (template,splitRead) = match item {
+            BreakpointEvidence::Read(read) if read.distalTarget.is_some() => {
+                (Some(read.name), matches!(read.kind, ReadKind::SplitRead))
+            }
+            _ => (None,false),
+        };
+        Self { evidence, template, splitRead }
+    }
+}
+
 fn gatk(message: impl std::fmt::Display) -> Failure {
     Failure(
         3,
         format!("org.broadinstitute.hellbender.exceptions.GATKException: {message}"),
     )
 }
-fn fixedWidthInterval(contig: i32, locus: i32, uncertainty: i32) -> HtsResult<SVInterval> {
+pub(crate) fn fixedWidthInterval(contig: i32, locus: i32, uncertainty: i32) -> HtsResult<SVInterval> {
     SVInterval::new(
         contig,
         locus.wrapping_sub(uncertainty).max(1),

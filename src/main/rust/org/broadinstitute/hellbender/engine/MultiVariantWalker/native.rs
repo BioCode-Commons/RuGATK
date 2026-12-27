@@ -200,7 +200,7 @@ impl MultiVariantWalker {
 /// FeatureDataSource wraps the codec's source and nested exception on open.
 pub(crate) fn featureReaderError(
     path: &std::path::Path,
-    mut e: std::io::Error,
+    e: std::io::Error,
 ) -> crate::failure::Failure {
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let mut err = exception(
@@ -210,6 +210,17 @@ pub(crate) fn featureReaderError(
             absolute.display()
         ),
     );
+    appendFeatureReaderCause(&absolute, e, &mut err);
+    err
+}
+
+/// The CLI also reports a Rust source location. Library callers retain the
+/// exception and codec cause chain without creating a command-line trace.
+pub(crate) fn appendFeatureReaderCause(
+    absolute: &std::path::Path,
+    mut e: std::io::Error,
+    err: &mut crate::failure::Failure,
+) {
     // The VCF reader receives a URI. FeatureDataSource reports
     // its own source path for the enclosing feature reader.
     if let Some(cause) = e
@@ -219,7 +230,6 @@ pub(crate) fn featureReaderError(
         cause.setSource(Some(&absolute.to_string_lossy()));
     }
     append_cause(&mut err.1, &e);
-    err
 }
 
 fn append_cause(message: &mut String, e: &(dyn std::error::Error + 'static)) {

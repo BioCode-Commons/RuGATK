@@ -1,4 +1,9 @@
 #![allow(non_snake_case)]
+#[cfg(feature="htsjdk-jni")]
+use crate::reference_types::{Failure,HtsResult};
+#[cfg(not(feature="htsjdk-jni"))]
+use crate::failure::{Failure,HtsResult};
+
 pub struct AssemblyRegionArgumentCollection {
     pub forceActive: bool,
     pub indelPaddingForGenotyping: i32,
@@ -33,8 +38,7 @@ impl Default for AssemblyRegionArgumentCollection {
 }
 
 impl AssemblyRegionArgumentCollection {
-    pub fn validate(&self) -> crate::reference_types::HtsResult<()> {
-        use crate::reference_types::Failure;
+    pub fn validate(&self) -> HtsResult<()> {
         let bad = |message: String| {
             Failure(2,format!("org.broadinstitute.barclay.argparser.CommandLineException$BadArgumentValue: {message}"))
         };
@@ -75,7 +79,7 @@ impl AssemblyRegionArgumentCollection {
     }
 }
 
-#[cfg(feature="jdk-math")]
+#[cfg(all(feature="jdk-math",feature="htsjdk-jni"))]
 pub(crate) mod arguments {
     use super::AssemblyRegionArgumentCollection;
     use crate::{

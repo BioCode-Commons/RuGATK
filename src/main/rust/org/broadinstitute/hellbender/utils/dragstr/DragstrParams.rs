@@ -1,10 +1,7 @@
 //! Validated DRAGstr matrix values. Rows index repeat periods and columns
 //! index the number of complete units, both one-based in the public API.
 #![allow(non_snake_case)]
-#[cfg(feature = "gkl-bgzf")]
 use crate::failure::{Failure, HtsResult};
-#[cfg(not(feature = "gkl-bgzf"))]
-use crate::reference_types::{Failure, HtsResult};
 #[cfg(feature = "gkl-bgzf")]
 #[path = "DragstrParams/native.rs"]
 mod native;

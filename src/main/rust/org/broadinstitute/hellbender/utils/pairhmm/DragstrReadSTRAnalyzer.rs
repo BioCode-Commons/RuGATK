@@ -1,10 +1,10 @@
 //! Repeat counts at read boundaries used by DRAGstr PairHMM scoring.
 #![allow(non_snake_case)]
-use crate::{
-    pairhmm_input_score_imputator::PairHMMRead,
-    reference_types::{Failure, HtsResult},
-};
-use jni::{objects::JIntArray, JNIEnv};
+use crate::failure::{Failure, HtsResult};
+#[cfg(feature = "htsjdk-jni")]
+use crate::pairhmm_input_score_imputator::PairHMMRead;
+#[cfg(feature = "htsjdk-jni")]
+use jni::JNIEnv;
 
 pub struct DragstrReadSTRAnalyzer {
     repeatsByPeriodAndPosition: Vec<Vec<i32>>,
@@ -18,11 +18,16 @@ fn outside() -> Failure {
 }
 
 impl DragstrReadSTRAnalyzer {
+    #[cfg(feature = "htsjdk-jni")]
     pub fn ofRead(read: &mut PairHMMRead<'_, '_>, maxPeriod: i32) -> HtsResult<Self> {
         let bases = read.0.getBasesNoCopy()?;
         Self::of(read.0.env, &bases, maxPeriod)
     }
-    pub fn of(env: &mut JNIEnv, bases: &[u8], maxPeriod: i32) -> HtsResult<Self> {
+    #[cfg(feature = "htsjdk-jni")]
+    pub fn of(_env: &mut JNIEnv, bases: &[u8], maxPeriod: i32) -> HtsResult<Self> {
+        Self::ofBases(bases, maxPeriod)
+    }
+    pub fn ofBases(bases: &[u8], maxPeriod: i32) -> HtsResult<Self> {
         if maxPeriod <= 0 {
             return Err(Failure(
                 3,
@@ -41,7 +46,7 @@ impl DragstrReadSTRAnalyzer {
             repeatsByPeriodAndPosition: vec![vec![0; bases.len()]; maxPeriod as usize],
             periodWithMostRepeats: vec![1; bases.len()],
         };
-        result.analyzeBases(env, bases)?;
+        result.analyzeBases(bases)?;
         Ok(result)
     }
     pub fn numberOfRepeats(&self, position: i32, period: i32) -> HtsResult<i32> {
@@ -63,22 +68,13 @@ impl DragstrReadSTRAnalyzer {
             .ok_or_else(outside)?;
         Ok(self.repeatsByPeriodAndPosition[*period as usize - 1][position as usize])
     }
-    fn analyzeBases(&mut self, env: &mut JNIEnv, bases: &[u8]) -> HtsResult<()> {
+    fn analyzeBases(&mut self, bases: &[u8]) -> HtsResult<()> {
         let rows = &mut self.repeatsByPeriodAndPosition;
         Self::calculateRepeatsForPeriodOne(bases, &mut rows[0]);
         let mut run = vec![0; bases.len() + 1];
         let mut heap = vec![0; rows.len() + 1];
-        let array = env.auto_local(env.new_int_array(heap.len() as i32)?);
         for (idx, row) in rows.iter_mut().enumerate().skip(1) {
-            Self::calculateRepeatsForPeriodTwoAndAbove(
-                env,
-                bases,
-                idx + 1,
-                &mut run,
-                &mut heap,
-                &array,
-                row,
-            )?;
+            Self::calculateRepeatsForPeriodTwoAndAbove(bases, idx + 1, &mut run, &mut heap, row)?;
         }
         // A tie keeps the shorter period.
         let mut most = rows[0].clone();
@@ -93,12 +89,10 @@ impl DragstrReadSTRAnalyzer {
         Ok(())
     }
     fn calculateRepeatsForPeriodTwoAndAbove(
-        env: &mut JNIEnv,
         bases: &[u8],
         period: usize,
         run: &mut [i32],
         heap: &mut [i32],
-        array: &JIntArray,
         output: &mut [i32],
     ) -> HtsResult<()> {
         let n = bases.len();
@@ -153,20 +147,13 @@ impl DragstrReadSTRAnalyzer {
             let old = run[out];
             let next = run[p + 1];
             if next != old {
-                env.set_int_array_region(array, 0, heap)?;
-                let idx = env
-                    .call_static_method(
-                        "org/apache/commons/lang3/ArrayUtils",
-                        "indexOf",
-                        "([II)I",
-                        &[array.into(), old.into()],
-                    )?
-                    .i()?;
-                if idx < 0 {
+                // ArrayUtils.indexOf searches in order, including duplicate keys.
+                // The outgoing run is present in the active heap prefix.
+                let Some(idx) = heap.iter().position(|&value| value == old) else {
                     return Err(Failure(3,format!("java.lang.ArrayIndexOutOfBoundsException: Index -1 out of bounds for length {}",heap.len())));
-                }
-                heap[idx as usize] = next;
-                Self::fixHeap(&mut heap[..size], idx as usize);
+                };
+                heap[idx] = next;
+                Self::fixHeap(&mut heap[..size], idx);
                 current = heap[0];
             }
             output[p] = current;

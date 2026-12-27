@@ -80,7 +80,8 @@ pub(crate) fn emptyRead(read: &mut SAMRecord) -> HtsResult<()> {
     let rg = read.getAttribute("RG").map_err(|e| exception(e.className(), e))?.cloned();
     read.setReadUnmappedFlag(true);
     read.setMappingQuality(0);
-    read.setCigar(Cigar::new());
+    // ReadUtils.emptyRead sets the literal string. An empty Cigar renders as "*".
+    read.setCigarString("");
     read.setReadBases(Vec::new());
     read.setBaseQualities(Vec::new());
     read.clearAttributes();

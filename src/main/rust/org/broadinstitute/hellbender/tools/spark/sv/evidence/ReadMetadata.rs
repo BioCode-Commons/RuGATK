@@ -253,8 +253,22 @@ impl ReadMetadata {
             libraries,
         })
     }
+    pub(crate) fn getMaxMedianFragmentSize(&self) -> i32 {
+        self.libraries.iter().map(|(_, stats)| stats.median).max().unwrap_or(0)
+    }
+    pub(crate) fn getAllPartitionBounds(&self) -> Vec<crate::partition_crossing_checker::PartitionBounds> {
+        use crate::partition_crossing_checker::PartitionBounds;
+        self.partitions.iter().map(|part| {
+            let (firstContigID, firstStart) = part.first.unwrap_or((PartitionBounds::UNMAPPED, -1));
+            let (lastContigID, lastEnd) = part.last.unwrap_or((PartitionBounds::UNMAPPED, -1));
+            PartitionBounds {firstContigID, firstStart, lastContigID, lastEnd}
+        }).collect()
+    }
     pub(crate) fn getContigID(&self, name: &str) -> HtsResult<i32> {
-        let id = self.header.getSequenceIndex(name);
+        Self::contigID(&self.header, name)
+    }
+    pub(crate) fn contigID(header: &SAMFileHeader, name: &str) -> HtsResult<i32> {
+        let id = header.getSequenceIndex(name);
         if id < 0 {
             return Err(Failure(3,format!("org.broadinstitute.hellbender.exceptions.GATKException: No such contig name: {name}")));
         }
@@ -322,13 +336,29 @@ impl ReadMetadata {
 // The output primitive widths and string framing follow the Kryo Output
 // bundled in GATK 4.7.0.0. A primitive crossing a boundary moves in its
 // entirety to the next buffer. The byte stream is big-endian.
-struct KryoOutput<W> {
+pub(crate) struct KryoOutput<W> {
     stream: W,
     bytes: [u8; 4096],
     used: usize,
 }
+impl KryoOutput<Vec<u8>> {
+    /// Reuse the same encoding as the metadata writer. Normally both names
+    /// fit the fixed buffer and no additional allocation or copy is needed.
+    pub(crate) fn writeReferenceNames(
+        &mut self, output: &mut impl Write, referenceName: &str, mateReferenceName: &str,
+    ) -> std::io::Result<()> {
+        self.stream.clear();
+        self.used = 0;
+        self.writeString(Some(referenceName))?;
+        self.writeString(Some(mateReferenceName))?;
+        if !self.stream.is_empty() {
+            output.write_all(&self.stream)?;
+        }
+        output.write_all(&self.bytes[..self.used])
+    }
+}
 impl<W: Write> KryoOutput<W> {
-    fn new(stream: W) -> Self {
+    pub(crate) fn new(stream: W) -> Self {
         Self {
             stream,
             bytes: [0; 4096],

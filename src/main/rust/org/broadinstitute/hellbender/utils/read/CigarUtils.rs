@@ -17,6 +17,48 @@ pub struct CigarElement {
 }
 
 #[cfg(feature = "jvm-free")]
+pub fn invertCigar(cigar: &Cigar) -> Cigar {
+    Cigar::fromCigarElements(cigar.getCigarElements().iter().rev().cloned().collect())
+}
+
+#[cfg(feature = "jvm-free")]
+pub fn computeAssociatedDistOnRead(
+    cigar: &Cigar, start: i32, refDist: i32, backward: bool,
+) -> Result<i32, AlignmentError> {
+    if refDist <= 0 || start <= 0 {
+        return Err(AlignmentError::IllegalArgument(format!(
+            "start {start} or distance {refDist} is non-positive."
+        )));
+    }
+    let skip = if backward { cigar.getReadLength().wrapping_sub(start) } else { start - 1 };
+    let (mut read, mut reference) = (0i32, 0i32);
+    let elements = cigar.getCigarElements();
+    for i in 0..elements.len() {
+        let index = if backward { elements.len() - 1 - i } else { i };
+        let element = &elements[index];
+        let op = element.getOperator();
+        let before = read;
+        if op.consumesReadBases() {
+            read = read.wrapping_add(element.getLength());
+        }
+        if read <= skip {
+            continue;
+        }
+        if op.consumesReferenceBases() {
+            let skipped = skip.wrapping_sub(before).max(0);
+            reference = reference.wrapping_add(element.getLength().wrapping_sub(skipped));
+        }
+        if reference >= refDist {
+            let excess = if op.consumesReadBases() { reference - refDist } else { 0 };
+            return Ok(read.wrapping_sub(skip).wrapping_sub(excess));
+        }
+    }
+    Err(AlignmentError::IllegalArgument(format!(
+        "Cigar {cigar}does not contain at least {refDist} reference bases past red start {start}."
+    )))
+}
+
+#[cfg(feature = "jvm-free")]
 pub fn countUnclippedReadBases(cigar: &Cigar) -> i32 {
     cigar.getCigarElements().iter()
         .filter(|e| e.getOperator().isClipping() || e.getOperator().consumesReadBases())

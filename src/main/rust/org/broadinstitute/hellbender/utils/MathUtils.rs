@@ -60,7 +60,7 @@ pub(crate) fn logToLog10(ln: f64, log10_e: f64) -> f64 {
 }
 
 /// The double-array overload adds in encounter order, starting at positive zero.
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni",feature = "jvm-free"))]
 pub(crate) fn sum(values: &[f64]) -> f64 {
     values.iter().fold(0.0, |sum, value| sum + value)
 }

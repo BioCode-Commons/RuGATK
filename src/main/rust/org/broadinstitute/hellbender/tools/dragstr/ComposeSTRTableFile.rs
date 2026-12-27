@@ -5,7 +5,7 @@ use crate::{
     dragstr_locus::DragstrLocus,
     failure::{Failure, HtsResult},
     nucleotide::Nucleotide,
-    queryname_sam::{getCommandLineWith, run_cli_with_temp},
+    queryname_sam::{getCommandLineWithSpecialArguments, run_cli_with_temp},
     reference_context_native::ReferenceContext,
     required_interval_argument_collection::resolveIntervals,
     str_decimation_table::STRDecimationTable,
@@ -40,7 +40,7 @@ const FIELDS: &[Spec<'static>] = &[
     Spec::new("use-jdk-inflater", "jdk-inflater", true, false),
 ];
 fn getCommandLine(args: &ParsedArguments) -> String {
-    getCommandLineWith(
+    getCommandLineWithSpecialArguments(
         "ComposeSTRTableFile",
         args,
         &[
@@ -75,6 +75,7 @@ fn getCommandLine(args: &ParsedArguments) -> String {
             ("sites-only-vcf-output", Some("false")),
             ("tmp-dir", None),
         ],
+        true,
     )
 }
 struct BestPeriodRepeat {

@@ -23,7 +23,7 @@ impl SVIntervalTree {
 /// Index of overlapping, labeled intervals. The ordered construction stage
 /// replaces duplicate keys (SVIntervalTree.put). Prefix maxima let a query
 /// include long intervals starting well before the search window.
-pub(crate) struct LabeledSVIntervalTree<T> {
+pub struct LabeledSVIntervalTree<T> {
     entries: Vec<(SVInterval, T)>,
     maximum_end: Vec<(i32, i32)>,
 }
@@ -41,7 +41,17 @@ impl<T> LabeledSVIntervalTree<T> {
             maximum_end,
         }
     }
-    pub(crate) fn overlappers(&self, q: SVInterval) -> impl Iterator<Item = &(SVInterval, T)> {
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &(SVInterval, T)> {
+        self.entries.iter()
+    }
+    pub fn size(&self) -> usize { self.entries.len() }
+    pub fn overlapFraction<U>(&self, that: &LabeledSVIntervalTree<U>) -> f32 {
+        let count = self.entries.iter()
+            .filter(|(q,_)| that.overlappers(*q).next().is_some())
+            .count();
+        count as f32 / self.size() as f32
+    }
+    pub fn overlappers(&self, q: SVInterval) -> impl Iterator<Item = &(SVInterval, T)> {
         let first = self
             .maximum_end
             .partition_point(|&bound| bound <= (q.contig, q.start));
@@ -49,6 +59,9 @@ impl<T> LabeledSVIntervalTree<T> {
             .iter()
             .take_while(move |(i, _)| (i.contig, i.start) < (q.contig, q.end))
             .filter(move |(i, _)| i.overlaps(q))
+    }
+    pub(crate) fn findByIndex(&self, idx: usize) -> Option<&(SVInterval, T)> {
+        self.entries.get(idx)
     }
     pub(crate) fn min(&self, q: SVInterval) -> Option<&(SVInterval, T)> {
         self.entries

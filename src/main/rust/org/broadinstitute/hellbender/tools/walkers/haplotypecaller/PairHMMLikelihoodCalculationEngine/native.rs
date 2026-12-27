@@ -1,19 +1,23 @@
-//! Standard non-DRAGstr read preparation and ordinary likelihood matrices for LOGLESS_CACHING
-//! with the standard (non-DRAGstr) indel score imputator.
+//! Ordinary LOGLESS_CACHING and vector PairHMM matrices
+//! with the standard or DRAGstr indel score imputator.
 #![allow(non_snake_case)]
 use crate::{
     allele_likelihoods_native::SampleEvidenceLikelihoods,
+    dragstr_pairhmm_input_score_imputator::DragstrPairHMMInputScoreImputator,
+    dragstr_params::DragstrParams,
     failure::{Failure, HtsResult},
     logless_pairhmm_native::Read,
     math_utils::fastRound,
     pairhmm_likelihood_calculation_engine::ReadLikelihoodOptions,
     pairhmm_likelihood_calculation_engine::{PCRErrorModel, HMM_BASE_QUALITIES_TAG},
     pairhmm_native::PairHMM,
+    pairhmm_native_argument_collection::PairHMMNativeArgumentCollection,
     quality_utils::MIN_USABLE_Q_SCORE,
     queryname_sam::{exception, sam_error},
     read_clipper_native::ReadClipper,
     read_likelihood_calculation_engine::{findTandemRepeatUnits, MAX_REPEAT_LENGTH},
     read_likelihood_calculation_engine_native::filterPoorlyModeledEvidence,
+    vector_logless_pairhmm_native::{Haplotype, VectorLoglessPairHMM},
 };
 use ruhtsjdk::htsjdk::samtools::{CigarOperator, SAMRecord, SAMUtils};
 use rupicard_jdk::java::lang::math::exp_f64;
@@ -36,6 +40,7 @@ pub struct QualityModifiedRead<S> {
 
 pub(crate) struct ReadScoreModel {
     pub(crate) constantGCP: u8,
+    dragstr: Option<DragstrPairHMMInputScoreImputator>,
     pcrIndelErrorModelCache: Option<[u8; MAX_REPEAT_LENGTH + 1]>,
     baseQualityScoreThreshold: i8,
     disableCapReadQualitiesToMapQ: bool,
@@ -101,6 +106,7 @@ impl ReadScoreModel {
         }
         Ok(Self {
             constantGCP: constantGCP as u8,
+            dragstr: None,
             pcrIndelErrorModelCache,
             baseQualityScoreThreshold,
             disableCapReadQualitiesToMapQ,
@@ -219,9 +225,14 @@ impl ReadScoreModel {
     }
 }
 
+enum Implementation {
+    Logless(PairHMM),
+    Vector(VectorLoglessPairHMM),
+}
+
 pub struct PairHMMLikelihoodCalculationEngine {
     scoring: ReadScoreModel,
-    pairHMM: PairHMM,
+    pairHMM: Implementation,
 }
 impl PairHMMLikelihoodCalculationEngine {
     pub fn new(
@@ -243,12 +254,31 @@ impl PairHMMLikelihoodCalculationEngine {
         scoring.options = options;
         Ok(Self {
             scoring,
-            pairHMM: PairHMM::default(),
+            pairHMM: Implementation::Logless(PairHMM::default()),
         })
     }
 
+    /// As in the GATK constructor, supplying DRAGstr disables the PCR
+    /// model. Quality modification still runs before gap imputation.
+    pub fn withDragstrParams(mut self, params: DragstrParams) -> Self {
+        self.scoring.pcrIndelErrorModelCache = None;
+        self.scoring.dragstr = Some(DragstrPairHMMInputScoreImputator::of(params));
+        self
+    }
+
+    /// Select the original vector arithmetic and precision policy. The
+    /// caller distinguishes AVX_LOGLESS_CACHING from its OpenMP variant.
+    pub fn withNativeArguments(
+        mut self,
+        args: PairHMMNativeArgumentCollection,
+        openMP: bool,
+    ) -> HtsResult<Self> {
+        self.pairHMM = Implementation::Vector(VectorLoglessPairHMM::new(args, openMP)?);
+        Ok(self)
+    }
+
     fn initializePairHMM(
-        &mut self,
+        model: &mut PairHMM,
         alleles: &[&[u8]],
         perSampleReadList: &[&[SAMRecord]],
     ) -> HtsResult<()> {
@@ -265,7 +295,7 @@ impl PairHMMLikelihoodCalculationEngine {
                     "Requested array size exceeds VM limit",
                 )
             })?;
-        self.pairHMM.initialize(readMaxLength, haplotypeMaxLength)
+        model.initialize(readMaxLength, haplotypeMaxLength)
     }
 
     pub fn modifyReadQualities(
@@ -276,16 +306,96 @@ impl PairHMMLikelihoodCalculationEngine {
         self.scoring.modifyReadQualities(reads, |_| Ok(()))
     }
 
-    fn computeReadLikelihoodsForSample(
+    /// The bases-only overload receives an already indexed allele list.
+    /// The index distinguishes equal sequences that were distinct in that
+    /// list. Prefer computeReadLikelihoodsWithHaplotypes when metadata exists.
+    pub fn computeReadLikelihoods(
         &mut self,
         alleles: &[&[u8]],
+        reference: Option<usize>,
+        perSampleReadList: &[&[SAMRecord]],
+        filterPoorly: bool,
+    ) -> HtsResult<Vec<SampleEvidenceLikelihoods>> {
+        match &mut self.pairHMM {
+            Implementation::Logless(model) => {
+                Self::initializePairHMM(model, alleles, perSampleReadList)?;
+                self.scoring
+                    .computeSamples(reference, perSampleReadList, |input| {
+                        model.computeLog10Likelihoods(alleles, input)
+                    })
+            }
+            Implementation::Vector(_) => {
+                let haplotypes: Vec<_> = alleles
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &bases)| Haplotype {
+                        bases,
+                        reference: reference == Some(i),
+                        uniquenessValue: i as i32,
+                    })
+                    .collect();
+                self.computeReadLikelihoodsWithHaplotypes(
+                    &haplotypes,
+                    reference,
+                    perSampleReadList,
+                    filterPoorly,
+                )
+            }
+        }
+    }
+
+    /// Input haplotypes are in IndexedAlleleList order. The vector path
+    /// builds its index once before visiting samples, independent of the
+    /// number of reads and of their post-clipping lengths.
+    pub fn computeReadLikelihoodsWithHaplotypes(
+        &mut self,
+        alleles: &[Haplotype<'_>],
+        reference: Option<usize>,
+        perSampleReadList: &[&[SAMRecord]],
+        filterPoorly: bool,
+    ) -> HtsResult<Vec<SampleEvidenceLikelihoods>> {
+        match &mut self.pairHMM {
+            Implementation::Vector(model) => {
+                let initialized = model.initialize(alleles);
+                self.scoring
+                    .computeSamples(reference, perSampleReadList, |input| {
+                        model.computeLog10Likelihoods(&initialized, alleles, input)
+                    })
+            }
+            Implementation::Logless(_) => {
+                let bases: Vec<_> = alleles.iter().map(|a| a.bases).collect();
+                self.computeReadLikelihoods(&bases, reference, perSampleReadList, filterPoorly)
+            }
+        }
+    }
+}
+
+impl ReadScoreModel {
+    fn computeReadLikelihoodsForSample(
+        &self,
         reads: &[SAMRecord],
+        compute: &mut impl FnMut(&[Read<'_>]) -> HtsResult<Vec<Vec<f64>>>,
     ) -> HtsResult<Vec<Vec<f64>>> {
-        let prepared = self.modifyReadQualities(reads)?;
-        let gcp = vec![
-            self.scoring.constantGCP;
-            prepared.iter().map(|r| r.bases.len()).max().unwrap_or(0)
-        ];
+        let prepared = self.modifyReadQualities(reads, |_| Ok(()))?;
+        if let Some(imputator) = &self.dragstr {
+            let scores = prepared
+                .iter()
+                .map(|r| imputator.impute(&r.bases))
+                .collect::<HtsResult<Vec<_>>>()?;
+            let input: Vec<_> = prepared
+                .iter()
+                .zip(&scores)
+                .map(|(r, score)| Read {
+                    bases: &r.bases,
+                    quals: &r.quals,
+                    insertionGOP: &score.gop,
+                    deletionGOP: &score.gop,
+                    overallGCP: &score.gcp,
+                })
+                .collect();
+            return compute(&input);
+        }
+        let gcp = vec![self.constantGCP; prepared.iter().map(|r| r.bases.len()).max().unwrap_or(0)];
         let input: Vec<_> = prepared
             .iter()
             .map(|r| Read {
@@ -296,30 +406,27 @@ impl PairHMMLikelihoodCalculationEngine {
                 overallGCP: &gcp[..r.bases.len()],
             })
             .collect();
-        self.pairHMM.computeLog10Likelihoods(alleles, &input)
+        compute(&input)
     }
 
-    /// Input haplotypes have already passed through IndexedAlleleList.
-    /// 4.7.0.0 runs the filter regardless of the filterPoorly argument.
-    pub fn computeReadLikelihoods(
-        &mut self,
-        alleles: &[&[u8]],
+    /// GATK 4.7.0.0 normalizes all samples before filtering evidence and
+    /// runs the filter regardless of the filterPoorly argument.
+    fn computeSamples(
+        &self,
         reference: Option<usize>,
         perSampleReadList: &[&[SAMRecord]],
-        _filterPoorly: bool,
+        mut compute: impl FnMut(&[Read<'_>]) -> HtsResult<Vec<Vec<f64>>>,
     ) -> HtsResult<Vec<SampleEvidenceLikelihoods>> {
-        self.initializePairHMM(alleles, perSampleReadList)?;
         let mut result = Vec::with_capacity(perSampleReadList.len());
         for reads in perSampleReadList {
-            let rows = self.computeReadLikelihoodsForSample(alleles, reads)?;
+            let rows = self.computeReadLikelihoodsForSample(reads, &mut compute)?;
             result.push(SampleEvidenceLikelihoods::new(
                 rows,
                 reads.len(),
                 reference,
             )?);
         }
-        self.scoring
-            .normalizeAndFilter(&mut result, perSampleReadList)?;
+        self.normalizeAndFilter(&mut result, perSampleReadList)?;
         Ok(result)
     }
 }

@@ -21,7 +21,7 @@ use std::{
 fn failure(e: io::Error) -> Failure {
     Failure(3, e.to_string())
 }
-fn validatePartition(ctx: &GATKSparkTool, args: &ParsedArguments) -> HtsResult<()> {
+pub(crate) fn validatePartition(ctx: &GATKSparkTool, args: &ParsedArguments) -> HtsResult<()> {
     let input = HtsPath::new(args.get("input").ok_or("Missing reads")?).map_err(user)?;
     if ctx.intervals.is_some() && !ctx.reads.as_ref().ok_or("Missing reads")?.hasIndex() {
         let uri = input.getURI().replacen("file:///", "file:/", 1);

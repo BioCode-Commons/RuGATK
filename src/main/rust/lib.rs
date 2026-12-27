@@ -178,6 +178,15 @@ pub(crate) mod sv_segment;
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/utils/SVUtils.rs"]
 pub(crate) mod sv_annotation_utils;
 #[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/utils/CNVInputReader.rs"]
+pub mod cnv_input_reader;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/utils/SVVCFReader.rs"]
+pub mod sv_vcf_reader;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/discovery/SvDiscoveryUtils.rs"]
+pub mod sv_discovery_utils;
+#[cfg(feature = "gkl-bgzf")]
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/utils/GATKSVVCFConstants.rs"]
 pub(crate) mod gatksv_vcf_constants;
 #[cfg(feature = "gkl-bgzf")]
@@ -246,9 +255,9 @@ pub(crate) mod dragstr_locus_cases;
 #[cfg(feature = "gkl-bgzf")]
 #[path = "org/broadinstitute/hellbender/tools/dragstr/StratifiedDragstrLocusCases.rs"]
 pub(crate) mod stratified_dragstr_locus_cases;
-#[cfg(feature = "gkl-bgzf")]
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
 #[path = "org/broadinstitute/hellbender/utils/dragstr/DragstrParamUtils/native.rs"]
-pub(crate) mod dragstr_param_utils_native;
+pub mod dragstr_param_utils_native;
 #[cfg(feature = "gkl-bgzf")]
 #[path = "org/broadinstitute/hellbender/transformers/DRAGENMappingQualityReadTransformer/native.rs"]
 pub(crate) mod dragen_mapping_quality_native;
@@ -411,6 +420,9 @@ pub mod compare_matrix;
 #[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/engine/ReadsContext.rs"]
 pub mod reads_context;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/IntervalPileup.rs"]
+pub mod interval_pileup;
 #[path = "org/broadinstitute/hellbender/tools/walkers/CountVariants.rs"]
 pub mod count_variants;
 #[cfg(all(feature = "native-genotypes",not(feature = "htsjdk-jni")))]
@@ -521,7 +533,7 @@ pub mod likelihood_engine_argument_collection;
 #[cfg(all(feature = "jdk-math", feature = "htsjdk-jni"))]
 #[path = "org/broadinstitute/hellbender/utils/pairhmm/PDPairHMM.rs"]
 pub mod pd_pairhmm;
-#[cfg(all(feature = "jdk-math", feature = "htsjdk-jni"))]
+#[cfg(any(all(feature = "jdk-math", feature = "htsjdk-jni"), all(feature = "jvm-free", not(feature = "htsjdk-jni"))))]
 #[path = "org/broadinstitute/hellbender/tools/walkers/haplotypecaller/PDPairHMMNativeArgumentCollection.rs"]
 pub mod pd_pairhmm_native_argument_collection;
 #[cfg(feature = "htsjdk-jni")]
@@ -536,7 +548,7 @@ pub mod read_likelihood_calculation_engine;
 #[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 #[path = "org/broadinstitute/hellbender/tools/walkers/haplotypecaller/PairHMMLikelihoodCalculationEngine.rs"]
 pub mod pairhmm_likelihood_calculation_engine;
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni",feature = "jvm-free"))]
 #[path = "org/broadinstitute/hellbender/tools/walkers/haplotypecaller/PairHMMNativeArgumentCollection.rs"]
 pub mod pairhmm_native_argument_collection;
 #[cfg(feature = "htsjdk-jni")]
@@ -2633,14 +2645,68 @@ pub mod posterior_probabilities_utils;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/engine/AssemblyRegion.rs"]
 pub mod assembly_region;
+#[cfg(all(feature = "jvm-free",not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/engine/AssemblyRegion/native.rs"]
+pub mod assembly_region;
+#[cfg(all(feature = "jvm-free",not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/engine/AssemblyRegionEvaluator.rs"]
+pub mod assembly_region_evaluator;
+#[cfg(all(feature = "jvm-free",not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/engine/ActivityProfileStateIterator.rs"]
+pub mod activity_profile_state_iterator;
+#[cfg(all(feature = "jvm-free",not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/engine/AssemblyRegionFromActivityProfileStateIterator.rs"]
+pub mod assembly_region_from_activity_profile_state_iterator;
+#[cfg(all(feature = "jvm-free",not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/utils/activityprofile/ActivityProfileStateRange.rs"]
+pub mod activity_profile_state_range;
+#[cfg(all(feature = "jvm-free",not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/engine/ReadlessAssemblyRegion.rs"]
+pub mod readless_assembly_region;
+#[cfg(all(feature = "jvm-free",not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/utils/downsampling/PositionalDownsampler/native.rs"]
+pub mod positional_downsampler_native;
+#[cfg(all(feature = "jvm-free",not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/utils/downsampling/ReadsDownsamplingIterator/native.rs"]
+pub mod reads_downsampling_iterator_native;
+#[cfg(all(feature = "jvm-free",not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/DownsampleableSparkReadShard.rs"]
+pub mod downsampleable_spark_read_shard;
+#[cfg(all(feature = "jvm-free",not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/engine/spark/AssemblyRegionWalkerContext.rs"]
+pub mod assembly_region_walker_context;
+#[cfg(all(feature = "jvm-free",not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/engine/spark/FindAssemblyRegionsSpark.rs"]
+pub mod find_assembly_regions_spark;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/engine/AssemblyRegionIterator.rs"]
 pub mod assembly_region_iterator;
+#[cfg(all(feature = "jvm-free",not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/engine/AssemblyRegionIterator/native.rs"]
+pub mod assembly_region_iterator;
+#[cfg(all(feature = "jvm-free",not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/engine/spark/AssemblyRegionReadShardArgumentCollection.rs"]
+pub mod assembly_region_read_shard_argument_collection;
+#[cfg(all(feature = "jvm-free",not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/engine/spark/AssemblyRegionWalkerSpark.rs"]
+pub mod assembly_region_walker_spark;
+#[cfg(all(feature = "jvm-free",not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/engine/spark/ReadWalkerContext.rs"]
+pub mod read_walker_context;
+#[cfg(all(feature = "jvm-free",not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/engine/spark/ReadWalkerSpark.rs"]
+pub mod read_walker_spark;
+#[cfg(all(feature = "jvm-free",not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/engine/spark/IntervalWalkerContext.rs"]
+pub mod interval_walker_context;
+#[cfg(all(feature = "jvm-free",not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/engine/spark/IntervalWalkerSpark.rs"]
+pub mod interval_walker_spark;
 #[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 #[path = "org/broadinstitute/hellbender/engine/AlignmentAndReferenceContext.rs"]
 pub mod alignment_and_reference_context;
 
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 #[path = "org/broadinstitute/hellbender/utils/activityprofile/ActivityProfile.rs"]
 pub mod activity_profile;
 
@@ -2648,7 +2714,7 @@ pub mod activity_profile;
 #[path = "org/broadinstitute/hellbender/utils/activityprofile/ActivityProfileState.rs"]
 pub mod activity_profile_state;
 
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 #[path = "org/broadinstitute/hellbender/utils/activityprofile/BandPassActivityProfile.rs"]
 pub mod band_pass_activity_profile;
 
@@ -2755,7 +2821,7 @@ pub mod alignment_context;
 #[cfg(all(feature = "htsjdk-jni", feature = "jdk-math"))]
 #[path = "org/broadinstitute/hellbender/engine/AssemblyRegionWalker.rs"]
 pub mod assembly_region_walker;
-#[cfg(all(feature = "htsjdk-jni", feature = "jdk-math"))]
+#[cfg(any(feature = "jvm-free",all(feature = "htsjdk-jni", feature = "jdk-math")))]
 #[path = "org/broadinstitute/hellbender/engine/spark/AssemblyRegionArgumentCollection.rs"]
 pub mod assembly_region_argument_collection;
 #[cfg(all(feature = "htsjdk-jni", feature = "jdk-math"))]
@@ -2994,7 +3060,7 @@ pub mod dragen_genotypes_model;
 #[path = "org/broadinstitute/hellbender/tools/walkers/genotyper/GenotypeLikelihoodCalculatorDRAGEN.rs"]
 pub mod genotype_likelihood_calculator_dragen;
 
-#[cfg(any(feature = "htsjdk-jni", feature = "gkl-bgzf"))]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 #[path = "org/broadinstitute/hellbender/utils/dragstr/DragstrParams.rs"]
 pub mod dragstr_params;
 #[cfg(feature = "htsjdk-jni")]
@@ -3011,10 +3077,10 @@ pub mod dragstr_param_utils;
 #[path = "org/broadinstitute/hellbender/tools/walkers/haplotypecaller/DragstrVariantContextAnnotations.rs"]
 pub mod dragstr_variant_context_annotations;
 
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 #[path = "org/broadinstitute/hellbender/utils/pairhmm/DragstrReadSTRAnalyzer.rs"]
 pub mod dragstr_read_str_analyzer;
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 #[path = "org/broadinstitute/hellbender/tools/walkers/haplotypecaller/DragstrPairHMMInputScoreImputator.rs"]
 pub mod dragstr_pairhmm_input_score_imputator;
 
@@ -3530,6 +3596,15 @@ pub(crate) mod extract_original_alignment_records_by_name_spark;
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/evidence/ReadMetadata.rs"]
 pub(crate) mod sv_read_metadata;
 #[cfg(feature = "jvm-free")]
+#[path = "htsjdk/samtools/SAMRecordSparkCodec.rs"]
+pub mod sam_record_spark_codec;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/engine/spark/SAMRecordSerializer.rs"]
+pub mod sam_record_serializer;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/engine/spark/SAMRecordToGATKReadAdapterSerializer.rs"]
+pub mod sam_record_to_gatk_read_adapter_serializer;
+#[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/evidence/LibraryStatistics.rs"]
 pub(crate) mod sv_library_statistics;
 #[cfg(feature = "jvm-free")]
@@ -3543,7 +3618,13 @@ pub(crate) mod structural_variation_discovery_arguments;
 pub(crate) mod spark_int_histogram;
 #[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/utils/SVInterval.rs"]
-pub(crate) mod sv_interval;
+pub mod sv_interval;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/utils/SVLocation.rs"]
+pub mod sv_location;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/utils/SVFileUtils.rs"]
+pub mod sv_file_utils;
 #[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/utils/SVIntervalTree.rs"]
 pub(crate) mod sv_interval_tree;
@@ -3567,7 +3648,10 @@ pub(crate) mod calc_metadata_spark;
 pub(crate) mod extract_sv_evidence_spark;
 #[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/evidence/FindBreakpointEvidenceSpark.rs"]
-pub(crate) mod find_breakpoint_evidence_spark;
+pub mod find_breakpoint_evidence_spark;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/utils/ComplexityPartitioner.rs"]
+pub mod complexity_partitioner;
 #[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/evidence/IntervalCoverageFinder.rs"]
 pub(crate) mod sv_interval_coverage_finder;
@@ -3576,10 +3660,43 @@ pub(crate) mod sv_interval_coverage_finder;
 pub(crate) mod sv_read_classifier;
 #[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/evidence/BreakpointEvidence.rs"]
-pub(crate) mod sv_breakpoint_evidence;
+pub mod sv_breakpoint_evidence;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/utils/StrandedInterval.rs"]
+pub mod stranded_interval;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/utils/PairedStrandedIntervals.rs"]
+pub mod paired_stranded_intervals;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/utils/PairedStrandedIntervalTree.rs"]
+pub mod paired_stranded_interval_tree;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/evidence/PartitionCrossingChecker.rs"]
+pub mod partition_crossing_checker;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/evidence/BreakpointEvidenceClusterer.rs"]
+pub mod breakpoint_evidence_clusterer;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/evidence/BreakpointDensityFilter.rs"]
+pub mod breakpoint_density_filter;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/evidence/EvidenceTargetLink.rs"]
+pub mod evidence_target_link;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/evidence/EvidenceTargetLinkClusterer.rs"]
+pub mod evidence_target_link_clusterer;
 #[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/evidence/TemplateFragmentOrdinal.rs"]
 pub(crate) mod template_fragment_ordinal;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/utils/Strand.rs"]
+pub mod sv_strand;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/discovery/alignment/AlignmentInterval.rs"]
+pub mod sv_alignment_interval;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/utils/SVFastqUtils.rs"]
+pub mod sv_fastq_utils;
 #[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/evidence/KSWindowFinder.rs"]
 pub(crate) mod ks_window_finder;
@@ -3900,3 +4017,47 @@ pub mod pairhmm_native;
 #[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
 #[path = "org/broadinstitute/hellbender/tools/walkers/haplotypecaller/PairHMMLikelihoodCalculationEngine/native.rs"]
 pub mod pairhmm_likelihood_calculation_engine_native;
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/utils/pairhmm/VectorLoglessPairPDHMM.rs"]
+pub mod vector_logless_pair_pdhmm;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/utils/pairhmm/VectorLoglessPairHMM/native.rs"]
+pub mod vector_logless_pairhmm_native;
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/transformers/ReadTransformer.rs"]
+pub mod read_transformer;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/transformers/BaseQualityReadTransformer.rs"]
+pub mod base_quality_read_transformer;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/transformers/BaseQualityClipReadTransformer.rs"]
+pub mod base_quality_clip_read_transformer;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/transformers/StripMateNumberTransformer.rs"]
+pub mod strip_mate_number_transformer;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/transformers/AdapterTrimTransformer.rs"]
+pub mod adapter_trim_transformer;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/transformers/SimpleRepeatMaskTransformer.rs"]
+pub mod simple_repeat_mask_transformer;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/utils/illumina/AdapterPair.rs"]
+pub mod adapter_pair;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/utils/illumina/IlluminaAdapterPair.rs"]
+pub mod illumina_adapter_pair;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/spark/utils/ReadTransformerSparkifier.rs"]
+pub mod read_transformer_sparkifier;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/spark/utils/ReadFilterSparkifier.rs"]
+pub mod read_filter_sparkifier;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/engine/PartialReadWalker.rs"]
+pub mod partial_read_walker;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/utils/iterators/CloseAtEndIterator.rs"]
+pub mod close_at_end_iterator;

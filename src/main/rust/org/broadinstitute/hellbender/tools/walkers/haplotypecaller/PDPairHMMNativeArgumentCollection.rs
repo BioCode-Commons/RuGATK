@@ -36,22 +36,30 @@ impl Default for PDPairHMMNativeArgumentCollection {
     }
 }
 
+#[cfg(feature = "htsjdk-jni")]
 use crate::{
     java_stack_trace::{AtJavaSite, Site},
     reference_types::HtsResult,
 };
+#[cfg(feature = "htsjdk-jni")]
 use jni::{objects::JObject, JNIEnv};
 
+#[cfg(feature = "htsjdk-jni")]
 const CLASS: &str = "org/broadinstitute/gatk/nativebindings/pdhmm/PDHMMNativeArguments";
+#[cfg(feature = "htsjdk-jni")]
 const AVX_CLASS: &str =
     "org/broadinstitute/gatk/nativebindings/pdhmm/PDHMMNativeArguments$AVXLevel";
+#[cfg(feature = "htsjdk-jni")]
 const AVX_SIG: &str =
     "Lorg/broadinstitute/gatk/nativebindings/pdhmm/PDHMMNativeArguments$AVXLevel;";
+#[cfg(feature = "htsjdk-jni")]
 const OPEN_MP_CLASS: &str =
     "org/broadinstitute/gatk/nativebindings/pdhmm/PDHMMNativeArguments$OpenMPSetting";
+#[cfg(feature = "htsjdk-jni")]
 const OPEN_MP_SIG: &str =
     "Lorg/broadinstitute/gatk/nativebindings/pdhmm/PDHMMNativeArguments$OpenMPSetting;";
 
+#[cfg(feature = "htsjdk-jni")]
 impl PDPairHMMNativeArgumentCollection {
     pub fn getPDPairHMMArgs<'j>(&self, env: &mut JNIEnv<'j>) -> HtsResult<JObject<'j>> {
         self.nativeArguments(env, "getPDPairHMMArgs", 34)

@@ -7,7 +7,7 @@ use crate::{
     dragstr_params::DragstrParams,
     failure::{Failure, HtsResult},
     gatk_tool_native::sequences,
-    queryname_sam::{exception, getCommandLineWith, run_cli_with_temp, sam_error},
+    queryname_sam::{exception, getCommandLineWithSpecialArguments, run_cli_with_temp, sam_error},
     read_walker_native::open_reader,
     reference_context_native::ReferenceContext,
     required_interval_argument_collection::resolveIntervals,
@@ -67,7 +67,7 @@ const FIELDS: &[Spec<'static>] = &[
     Spec::new("use-jdk-inflater", "jdk-inflater", true, false),
 ];
 fn getCommandLine(args: &ParsedArguments) -> String {
-    getCommandLineWith(
+    getCommandLineWithSpecialArguments(
         "CalibrateDragstrModel",
         args,
         &[
@@ -117,6 +117,7 @@ fn getCommandLine(args: &ParsedArguments) -> String {
             ("sites-only-vcf-output", Some("false")),
             ("tmp-dir", None),
         ],
+        true,
     )
 }
 

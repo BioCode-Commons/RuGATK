@@ -103,7 +103,7 @@ impl<'a> GATKSparkTool<'a> {
         Ok((Some(regions), unmapped))
     }
 
-    fn initializeInputs(
+    pub(crate) fn initializeInputs(
         context: &crate::spark_context_factory::LocalSparkContext,
         args: &'a ParsedArguments,
         defaults: &'static [&'static str],

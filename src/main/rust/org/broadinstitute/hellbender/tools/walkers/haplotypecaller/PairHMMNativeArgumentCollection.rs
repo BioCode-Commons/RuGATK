@@ -1,7 +1,9 @@
 //! Native PairHMM settings forwarded to the original GATK nativebindings.
 #![allow(non_snake_case)]
 
+#[cfg(feature = "htsjdk-jni")]
 use crate::reference_types::HtsResult;
+#[cfg(feature = "htsjdk-jni")]
 use jni::{
     objects::{JObject, JValue},
     JNIEnv,
@@ -22,6 +24,7 @@ impl Default for PairHMMNativeArgumentCollection {
     }
 }
 
+#[cfg(feature = "htsjdk-jni")]
 impl PairHMMNativeArgumentCollection {
     /// Allocate a fresh argument object for each call. Native code owns the
     /// interpretation of the thread count, including non-positive values.

@@ -10,6 +10,28 @@ pub const MAX_REPEAT_LENGTH: usize = 20;
 /// even if a different motif repeats on the left.
 pub fn findTandemRepeatUnits(readBases: &[u8], offset: usize) -> (&[u8], usize) {
     let (left, right) = readBases.split_at(offset + 1);
+    if !right.is_empty() {
+        // At an internal boundary Java always returns the forward unit.
+        // Its backward count is the suffix count for that very unit: if
+        // the units match, Java already counted it, and otherwise Java
+        // recomputes it. In the one-base fallback, both counts are one
+        // when the corresponding side has no repeated unit.
+        let mut unit = &right[..1];
+        let mut forward = 1;
+        // The first copy is the candidate itself. Only a second complete
+        // copy can select this length, so longer candidates cannot win.
+        for len in 1..=MAX_STR_UNIT_LENGTH.min(right.len() / 2) {
+            if right[0] == right[len] && right[1..len] == right[len + 1..2 * len] {
+                unit = &right[..len];
+                forward = 2 + findNumberOfRepetitions(unit, &right[2 * len..], true) as usize;
+                break;
+            }
+        }
+        let backward = findNumberOfRepetitions(unit, left, false) as usize;
+        return (unit, (backward + forward).min(MAX_REPEAT_LENGTH));
+    }
+    // At the final base there is no forward unit. Preserve the original
+    // backward-only search and its shortest-motif tie break.
     let mut unit = &left[offset..];
     let mut backward = 0;
     for len in 1..=MAX_STR_UNIT_LENGTH.min(left.len()) {
@@ -20,23 +42,7 @@ pub fn findTandemRepeatUnits(readBases: &[u8], offset: usize) -> (&[u8], usize) 
             break;
         }
     }
-    if right.is_empty() {
-        return (unit, backward.min(MAX_REPEAT_LENGTH));
-    }
-    let mut forward_unit = &right[..1];
-    let mut forward = 0;
-    for len in 1..=MAX_STR_UNIT_LENGTH.min(right.len()) {
-        let candidate = &right[..len];
-        forward = findNumberOfRepetitions(candidate, right, true) as usize;
-        if forward > 1 {
-            forward_unit = candidate;
-            break;
-        }
-    }
-    if unit != forward_unit {
-        backward = findNumberOfRepetitions(forward_unit, left, false) as usize;
-    }
-    (forward_unit, (backward + forward).min(MAX_REPEAT_LENGTH))
+    (unit, backward.min(MAX_REPEAT_LENGTH))
 }
 
 pub const DEFAULT_EXPECTED_ERROR_RATE_PER_BASE: f64 = 0.02;

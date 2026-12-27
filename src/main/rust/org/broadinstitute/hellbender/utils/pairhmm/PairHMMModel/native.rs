@@ -26,7 +26,12 @@ pub fn qualToErrorProb(qual: u8) -> HtsResult<f64> {
     })
 }
 
-fn matchToMatchLog10(i: usize, j: usize) -> f64 {
+pub(crate) fn matchToMatchLog10(
+    i: usize,
+    j: usize,
+    pow10: fn(f64) -> f64,
+    log10: fn(f64) -> f64,
+) -> f64 {
     let a = -0.1 * i as f64;
     let b = -0.1 * j as f64;
     let diff = b - a;
@@ -45,7 +50,7 @@ static MATCH: LazyLock<Vec<f64>> = LazyLock::new(|| {
     let mut table = Vec::with_capacity((MAX_GAP + 1) * (MAX_GAP + 2) / 2);
     for i in 0..=MAX_GAP {
         for j in 0..=i {
-            table.push(pow10(matchToMatchLog10(i, j)));
+            table.push(pow10(matchToMatchLog10(i, j, pow10, log10)));
         }
     }
     table

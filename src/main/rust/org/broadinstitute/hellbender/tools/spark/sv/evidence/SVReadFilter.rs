@@ -15,8 +15,11 @@ impl SVReadFilter {
     pub(crate) fn isPrimaryLine(read: &SAMRecord) -> bool {
         read.getFlags() & (0x100 | 0x800) == 0
     }
+    pub(crate) fn isMapped(read: &SAMRecord) -> bool {
+        Self::notJunk(read) && mapped(read)
+    }
     pub(crate) fn isMappedPrimary(read: &SAMRecord) -> bool {
-        Self::notJunk(read) && mapped(read) && Self::isPrimaryLine(read)
+        Self::isMapped(read) && Self::isPrimaryLine(read)
     }
     pub(crate) fn isMappedToPrimaryContig(
         read: &SAMRecord,

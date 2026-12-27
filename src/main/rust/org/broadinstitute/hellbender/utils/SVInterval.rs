@@ -4,13 +4,13 @@ use crate::failure::{Failure, HtsResult};
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub(crate) struct SVInterval {
+pub struct SVInterval {
     pub(crate) contig: i32,
     pub(crate) start: i32,
     pub(crate) end: i32,
 }
 impl SVInterval {
-    pub(crate) fn new(contig: i32, start: i32, end: i32) -> HtsResult<Self> {
+    pub fn new(contig: i32, start: i32, end: i32) -> HtsResult<Self> {
         for (name, value) in [("contig", contig), ("start", start), ("end", end)] {
             if value < 0 {
                 return Err(Failure(
@@ -23,6 +23,17 @@ impl SVInterval {
         }
         // The Java constructor permits end < start for short fragments.
         Ok(Self { contig, start, end })
+    }
+    pub fn getContig(self) -> i32 { self.contig }
+    pub fn getStart(self) -> i32 { self.start }
+    pub fn getEnd(self) -> i32 { self.end }
+    pub fn getStartLocation(self) -> crate::sv_location::SVLocation {
+        crate::sv_location::SVLocation::new(self.contig, self.start)
+    }
+    pub fn hashCode(self) -> i32 {
+        self.contig.wrapping_mul(47).wrapping_mul(47)
+            .wrapping_add(self.start).wrapping_mul(47)
+            .wrapping_add(self.end).wrapping_mul(47)
     }
     pub(crate) fn getLength(self) -> i32 {
         self.end - self.start
@@ -46,6 +57,13 @@ impl SVInterval {
         } else {
             (self.end.min(that.end) - self.start.max(that.start)).max(0)
         }
+    }
+    pub fn intersect(self, that: Self) -> Option<Self> {
+        self.overlaps(that).then(|| Self {
+            contig: self.contig,
+            start: self.start.max(that.start),
+            end: self.end.min(that.end),
+        })
     }
     pub(crate) fn join(self, that: Self) -> Self {
         debug_assert_eq!(self.contig, that.contig);

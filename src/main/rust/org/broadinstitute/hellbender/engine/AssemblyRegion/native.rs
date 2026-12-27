@@ -150,3 +150,137 @@ impl<'a> AssemblyRegionWithReads<'a> {
         self.reads.clear()
     }
 }
+
+/// A region may own its read records or refer to the records in the state
+/// iterator. Trimming uses the same implementation for either storage form.
+impl<'a> AssemblyRegionWithReads<'a> {
+    pub fn asTrimInput(&self) -> trim::AssemblyRegion<'_, &'a ruhtsjdk::htsjdk::samtools::SAMRecord> {
+        trim::AssemblyRegion {
+            activeSpan: self.getSpan(),
+            paddedSpan: self.getPaddedSpan(),
+            isActive: self.isActive(),
+            header: self.getHeader(),
+            reads: self.getReads(),
+        }
+    }
+}
+
+pub mod trim {
+    //! Trim projection of an HC assembly region. Input is the primary mapped
+    //! track, since trim never transfers the pileup track or the finalized flag.
+    #![allow(non_snake_case)]
+
+    use crate::{
+        failure::{Failure, HtsResult},
+        queryname_sam::{exception, sam_error},
+        read_clipper_native::ReadClipper,
+        read_coordinate_comparator_native::ReadCoordinateComparator,
+        read_walker_native::mapped,
+        simple_interval::{with_dictionary, IntervalError, SimpleInterval},
+    };
+    use ruhtsjdk::htsjdk::samtools::{SAMFileHeader, SAMRecord};
+    use std::borrow::Cow;
+
+    pub struct AssemblyRegion<'a, R = SAMRecord> {
+        pub activeSpan: &'a SimpleInterval,
+        pub paddedSpan: &'a SimpleInterval,
+        pub isActive: bool,
+        pub header: &'a SAMFileHeader,
+        pub reads: &'a [R],
+    }
+
+    /// Java retains the same read object when hardClipToRegion needs no
+    /// clipping. The borrowed records stay shared until a mutable projection
+    /// explicitly requests an owned record.
+    pub struct TrimmedRegion<'a> {
+        pub activeSpan: SimpleInterval,
+        pub paddedSpan: SimpleInterval,
+        pub isActive: bool,
+        pub header: &'a SAMFileHeader,
+        pub reads: Vec<Cow<'a, SAMRecord>>,
+    }
+
+    fn interval(e: IntervalError) -> Failure {
+        Failure(3, e.to_string())
+    }
+    fn invalid(msg: &str) -> Failure {
+        exception("java.lang.IllegalArgumentException", msg)
+    }
+
+    impl<'a, R: std::borrow::Borrow<SAMRecord>> AssemblyRegion<'a, R> {
+        pub fn trim(&self, span: &SimpleInterval, padding: i32) -> HtsResult<TrimmedRegion<'a>> {
+            if padding < 0 {
+                return Err(invalid("the padding size must be 0 or greater"));
+            }
+            let dictionary = self.header.getSequenceDictionary();
+            let padded = with_dictionary::expandWithinContig(
+                span,
+                padding,
+                Some(&|name| dictionary.getSequence(name).map(|c| c.getSequenceLength())),
+            )
+            .map_err(interval)?
+            .ok_or_else(|| {
+                exception(
+                    "java.lang.IllegalArgumentException",
+                    "Active region padded span cannot be null",
+                )
+            })?;
+            self.trimWithPaddedSpan(span, &padded)
+        }
+
+        pub fn trimWithPaddedSpan(
+            &self,
+            span: &SimpleInterval,
+            padded: &SimpleInterval,
+        ) -> HtsResult<TrimmedRegion<'a>> {
+            if !padded.contains(Some(span)) {
+                return Err(invalid(
+                    "The requested padded span must fully contain the requested span",
+                ));
+            }
+            let activeSpan = self.activeSpan.intersect(Some(span)).map_err(interval)?;
+            let paddedSpan = self.paddedSpan.intersect(Some(padded)).map_err(interval)?;
+            if !paddedSpan.contains(Some(&activeSpan)) {
+                return Err(exception(
+                    "java.lang.IllegalStateException",
+                    "Padded span must contain active span.",
+                ));
+            }
+            let left = paddedSpan.getStart();
+            let right = paddedSpan.getEnd();
+            let mut reads = Vec::with_capacity(self.reads.len());
+            for read in self.reads {
+                let read: &SAMRecord = read.borrow();
+                let mut clipped = Cow::Borrowed(read);
+                let start = read.getAlignmentStart();
+                let end = read.getAlignmentEnd().map_err(sam_error)?;
+                if start < left || end > right || end < left || start > right {
+                    // Keep the empty-read path, including RG decoding, even
+                    // when this read cannot be part of the final output.
+                    ReadClipper::hardClipToRegion(clipped.to_mut(), left, right)?;
+                }
+                if clipped.getReadLength() != 0
+                    && mapped(&clipped)
+                    && clipped.getReferenceName() == paddedSpan.getContig()
+                    && clipped.getAlignmentStart() <= right
+                    && clipped.getAlignmentEnd().map_err(sam_error)? >= left
+                {
+                    reads.push(clipped);
+                }
+            }
+            // The overlap gate above and this stable coordinate sort establish
+            // the constraints enforced by AssemblyRegion.addAll.
+            let comparator = ReadCoordinateComparator {
+                header: self.header,
+            };
+            reads.sort_by(|a, b| comparator.compare(a, b));
+            Ok(TrimmedRegion {
+                activeSpan,
+                paddedSpan,
+                isActive: self.isActive,
+                header: self.header,
+                reads,
+            })
+        }
+    }
+}

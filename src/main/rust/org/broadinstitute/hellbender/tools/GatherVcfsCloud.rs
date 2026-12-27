@@ -2,6 +2,7 @@
 #![allow(non_snake_case)]
 use crate::{
     failure::{Failure, HtsResult},
+    progress_logger::ProgressLogger,
     queryname_sam::{exception, run_cli_with_level},
 };
 use ruhtsjdk::htsjdk::{
@@ -237,6 +238,7 @@ fn gatherConventionally(
     outputFile: &Path,
     disableContigOrderingCheck: bool,
     progressLoggerFrequency: i32,
+    info: bool,
 ) -> HtsResult<()> {
     let mut builder = VariantContextWriterBuilder::new();
     builder
@@ -245,6 +247,16 @@ fn gatherConventionally(
         .setReferenceDictionary(sequenceDictionary)
         .modifyOption(Options::INDEX_ON_THE_FLY, createIndex);
     let mut out = builder.build().map_err(|e| io_error(e))?;
+    // Java checks the period on the first progress.record, after out.add.
+    // A period of zero must not fail on an empty file or mask a write error.
+    let mut progress = ProgressLogger::withFrequency(
+        move |message| {
+            if info {
+                eprintln!("INFO  GatherVcfsCloud - {message}");
+            }
+        },
+        progressLoggerFrequency,
+    );
     let result = (|| -> HtsResult<()> {
         let mut previous: Option<Position> = None;
         let mut lastFile = &inputFiles[0];
@@ -327,9 +339,11 @@ fn gatherConventionally(
                         }
                     }
                 }
-                if progressLoggerFrequency == 0 {
-                    return Err(exception("java.lang.ArithmeticException", "/ by zero"));
-                }
+                let progress = progress
+                    .as_mut()
+                    .map_err(|message| exception("java.lang.ArithmeticException", *message))?;
+                let last = previous.as_ref().expect("Current position was recorded before writing");
+                progress.recordPosition(Some(&last.contig), last.start);
             }
             iter.close();
             drop(iter);
@@ -489,6 +503,7 @@ fn doWork(args: &ParsedArguments<'_>) -> HtsResult<()> {
             &output,
             disableOrdering,
             progressLoggerFrequency,
+            !matches!(args.get("verbosity"), Some("ERROR" | "WARNING")),
         )
     }
 }

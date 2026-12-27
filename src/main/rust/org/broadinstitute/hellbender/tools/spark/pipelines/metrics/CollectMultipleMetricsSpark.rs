@@ -77,6 +77,9 @@ impl SparkCollectors {
             CollectInsertSizeMetrics => {
                 let inputs = InsertSizeMetricsArgumentCollection {
                     base: MetricsArgumentCollection { output: insertPath },
+                    histogramPlotFile: None,
+                    producePlot: false,
+                    tmp: None,
                     maxMADTolerance: 10.,
                     histogramWidth: None,
                     minimumPct: 0.05,

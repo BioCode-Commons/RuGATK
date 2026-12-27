@@ -91,3 +91,26 @@ pub(crate) fn encodeStringList(values: &[String]) -> String {
 pub(crate) fn encodeAnyASListWithRawDelim(values: &[String]) -> String {
     values.join("|").replace(['[', ']'], "")
 }
+
+#[cfg(feature = "jvm-free")]
+pub fn generateMissingDataWarning(
+    vc: &ruhtsjdk::htsjdk::variant::variantcontext::VariantContext,
+    g: &ruhtsjdk::htsjdk::variant::variantcontext::Genotype,
+    likelihoodsPresent: bool,
+) -> String {
+    let mut message = format!(
+        "Annotation will not be calculated at position {}:{} and possibly subsequent",
+        vc.getContig(),
+        vc.getStart()
+    );
+    if !g.isCalled() {
+        message.push_str(&format!(
+            "; genotype for sample {} is not called",
+            g.getSampleName().unwrap_or("null")
+        ));
+    }
+    if !likelihoodsPresent {
+        message.push_str("; alleleLikelihoodMap is null");
+    }
+    message
+}

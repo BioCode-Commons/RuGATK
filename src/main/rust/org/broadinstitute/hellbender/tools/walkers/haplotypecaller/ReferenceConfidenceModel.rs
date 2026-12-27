@@ -1,6 +1,10 @@
 //! HaplotypeCaller reference confidence before and after realignment.
 #![allow(non_snake_case)]
 
+#[cfg(feature = "jvm-free")]
+#[path = "ReferenceConfidenceModel/native.rs"]
+pub mod native;
+
 use crate::alignment_utils::GAP_CHARACTER;
 use crate::nucleotide::Nucleotide;
 
@@ -383,34 +387,104 @@ pub use active_region::ConfidenceError;
 #[cfg(feature = "jdk-math")]
 pub use active_region::ReferenceConfidenceModel;
 
-#[cfg(feature = "jdk-math")]
+#[cfg(any(feature = "jdk-math", feature = "jvm-free"))]
 mod active_region {
+    #[cfg(feature = "jdk-math")]
+    use crate::{math_utils::Log10Math, pairhmm::jdk_math::JdkMath, quality_utils::qual_to_prob_log10};
     use crate::{
         alignment_utils::{countHighQualitySoftClips, AlignmentError},
-        math_utils::{Log10Math, RunningAverage},
-        pairhmm::jdk_math::JdkMath,
+        math_utils::RunningAverage,
         pileup_element::{CigarIndexError, PileupElement, PileupReadBases, PileupReadQualities},
-        quality_utils::{qual_to_error_prob_log10, qual_to_prob_log10},
+        quality_utils::qual_to_error_prob_log10,
         read_pileup::ReadPileup,
         ref_vs_any_result::RefVsAnyResult,
     };
-    const BASE_QUAL_THRESHOLD: i8 = 6;
+    pub(super) const BASE_QUAL_THRESHOLD: i8 = 6;
     const HQ_BASE_QUALITY_SOFTCLIP_THRESHOLD: i8 = 28;
     fn bounds(e: CigarIndexError) -> AlignmentError {
         AlignmentError::ArrayIndexOutOfBounds(e.to_string())
     }
 
-    /// Per-thread state. Cached HTSJDK objects belong to this model and its JVM.
-    pub struct ReferenceConfidenceModel<'vm> {
+    // Keep a single accumulation loop. Both backends supply the same ordered
+    // log10 operations, including the Jacobian correction lookup.
+    pub trait ReferenceMath {
+        fn log10(&self, x: f64) -> f64;
+        fn check(&self) -> Result<(), &'static str>;
+        fn approximateLog10SumLog10(&self, a: f64, b: f64) -> f64;
+    }
+
+    #[cfg(feature = "jdk-math")]
+    impl ReferenceMath for Log10Math<'_> {
+        fn log10(&self, x: f64) -> f64 {
+            self.ops.log10(x)
+        }
+        fn check(&self) -> Result<(), &'static str> {
+            self.ops.check()
+        }
+        fn approximateLog10SumLog10(&self, a: f64, b: f64) -> f64 {
+            Log10Math::approximateLog10SumLog10(self, a, b)
+        }
+    }
+
+    #[cfg(feature = "jdk-math")]
+    pub type ReferenceConfidenceModel<'vm> = ConfidenceModel<Log10Math<'vm>>;
+
+    #[cfg(feature = "jvm-free")]
+    pub struct NativeMath;
+
+    #[cfg(feature = "jvm-free")]
+    impl ReferenceMath for NativeMath {
+        fn log10(&self, x: f64) -> f64 {
+            crate::qual_quantizer::log10(x)
+        }
+        fn check(&self) -> Result<(), &'static str> {
+            Ok(())
+        }
+        fn approximateLog10SumLog10(&self, a: f64, b: f64) -> f64 {
+            crate::math_utils_native::approximateLog10SumLog10(a, b)
+        }
+    }
+
+    #[cfg(feature = "jvm-free")]
+    pub type RefVsAnyModel = ConfidenceModel<NativeMath>;
+
+    #[cfg(feature = "jvm-free")]
+    impl RefVsAnyModel {
+        pub fn new(refModelDeletionQuality: i8, flowBasedModel: bool) -> Self {
+            let math = crate::genotype_gvcfs_native::genotypingMath();
+            let qualToProbLog10 = std::array::from_fn(|q| {
+                // Use the exact quality table for the ordinary SAM range.
+                let error = crate::quality_utils_bqsr::ERROR_PROB
+                    .get(q)
+                    .copied()
+                    .unwrap_or_else(|| (math.pow10)(q as f64 / -10.0));
+                NativeMath.log10(1.0 - error)
+            });
+            Self {
+                refModelDeletionQuality,
+                flowBasedModel,
+                log10: NativeMath,
+                log10OneThird: -NativeMath.log10(3.0),
+                qualToProbLog10,
+                log10Copies: vec![f64::NEG_INFINITY],
+                #[cfg(all(feature = "htsjdk-jni", feature = "jdk-math"))]
+                indelPLCache: None,
+            }
+        }
+    }
+
+    /// Per-thread state. JVM handles, when present, belong to this model.
+    pub struct ConfidenceModel<M> {
         refModelDeletionQuality: i8,
         flowBasedModel: bool,
-        log10: Log10Math<'vm>,
+        log10: M,
         log10OneThird: f64,
         qualToProbLog10: [f64; 256],
         log10Copies: Vec<f64>,
-        #[cfg(feature = "htsjdk-jni")]
+        #[cfg(all(feature = "htsjdk-jni", feature = "jdk-math"))]
         indelPLCache: Option<(i32, jni::objects::GlobalRef)>,
     }
+    #[cfg(feature = "jdk-math")]
     impl<'vm> ReferenceConfidenceModel<'vm> {
         pub fn new(
             math: JdkMath<'vm>,
@@ -427,10 +501,13 @@ mod active_region {
                 log10OneThird,
                 qualToProbLog10,
                 log10Copies: vec![f64::NEG_INFINITY],
-                #[cfg(feature = "htsjdk-jni")]
+                #[cfg(all(feature = "htsjdk-jni", feature = "jdk-math"))]
                 indelPLCache: None,
             })
         }
+    }
+
+    impl<M: ReferenceMath> ConfidenceModel<M> {
         pub fn isAltBeforeAssembly<R: PileupReadBases + ?Sized>(
             element: &PileupElement<R>,
             refBase: u8,
@@ -510,7 +587,7 @@ mod active_region {
         }
 
         #[allow(clippy::too_many_arguments)]
-        fn refVsAny<
+        pub(super) fn refVsAny<
             const REALIGNED: bool,
             R: PileupReadBases + PileupReadQualities + ?Sized,
             E: From<AlignmentError>,
@@ -531,7 +608,7 @@ mod active_region {
             }
             while self.log10Copies.len() <= ploidy as usize {
                 self.log10Copies
-                    .push(self.log10.ops.log10(self.log10Copies.len() as f64));
+                    .push(self.log10.log10(self.log10Copies.len() as f64));
             }
             let mut readCount = 0i32;
             for element in pileup.elements() {
@@ -558,7 +635,6 @@ mod active_region {
                 )?;
             }
             self.log10
-                .ops
                 .check()
                 .map_err(|m| AlignmentError::IllegalArgument(m.into()))?;
             let denominator = f64::from(readCount) * self.log10Copies[ploidy as usize];
@@ -622,7 +698,7 @@ mod active_region {
             Ok(())
         }
     }
-    #[cfg(feature = "htsjdk-jni")]
+    #[cfg(all(feature = "htsjdk-jni", feature = "jdk-math"))]
     mod confidence {
         use super::super::{
             calcNReadsWithNoPlausibleIndelsReads, IndelPileupRead, PileupEvidenceError,
@@ -1152,7 +1228,7 @@ mod active_region {
         }
     }
 
-    #[cfg(feature = "htsjdk-jni")]
+    #[cfg(all(feature = "htsjdk-jni", feature = "jdk-math"))]
     pub use confidence::ConfidenceError;
 }
 

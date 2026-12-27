@@ -67,6 +67,8 @@ pub(super) struct Locus<'a> {
     pub refBases: &'a [u8],
     pub overlapping: bool,
     pub eval: Option<&'a VC>,
+    pub comp: Option<&'a VC>,
+    pub afScale: arguments::StratifyingScale,
     pub evalName: &'a str,
     pub compName: Option<&'a str>,
     pub sample: &'a str,
@@ -118,7 +120,7 @@ impl super::stratifier::Stratifier<String> for Stratifier {
             Self::SnpEffPositionModifier => {
                 snp_eff_position_modifier::ALL.map(str::to_owned).to_vec()
             }
-            Self::AlleleFrequency => allele_frequency::states(),
+            Self::AlleleFrequency => allele_frequency::states(options.afScale),
             Self::IndelSize => indel_size::states(),
             Self::OneBPIndel => one_bp::ALL.map(str::to_owned).to_vec(),
             Self::CpG => cpg::ALL.map(str::to_owned).to_vec(),
@@ -182,7 +184,9 @@ impl Stratifier {
                     Self::AlleleCount => {
                         allele_count::getRelevantStates(vc, names.len() as i32 - 1)?
                     }
-                    Self::AlleleFrequency => allele_frequency::getRelevantStates(vc),
+                    Self::AlleleFrequency => {
+                        allele_frequency::getRelevantStates(vc, loc.comp, loc.afScale)
+                    }
                     _ => indel_size::getRelevantStates(vc),
                 };
                 [index.and_then(|i| names.get(i)).map(String::as_str), None]

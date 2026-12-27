@@ -598,3 +598,180 @@ fn overlappingFilteredReads(
     }
     Ok(selected)
 }
+
+pub(crate) fn forceKeepAllele(
+    allele: &ruhtsjdk::htsjdk::variant::variantcontext::Allele,
+    referenceConfidenceMode: crate::reference_confidence_mode::ReferenceConfidenceMode,
+) -> bool {
+    use ruhtsjdk::htsjdk::variant::variantcontext::Allele;
+    allele == &Allele::NON_REF_ALLELE
+        || referenceConfidenceMode
+            != crate::reference_confidence_mode::ReferenceConfidenceMode::NONE
+}
+
+/// Only DRAGEN uses the STR analyzer for genotype likelihoods. Both
+/// models use it when resolving genotype priors after the GL calculation.
+pub trait HaplotypeCallerModel<'r>: crate::genotyping_model::GenotypingModel {
+    fn likelihoodContext<'s>(
+        strs: Option<&'s DragstrReferenceAnalyzer<'r>>,
+    ) -> Option<&'s Self::DragstrReferenceAnalyzer>;
+}
+
+use crate::independent_sample_genotypes_model::IndependentSampleGenotypesModel;
+
+impl<'r> HaplotypeCallerModel<'r> for IndependentSampleGenotypesModel {
+    fn likelihoodContext<'s>(_strs: Option<&'s DragstrReferenceAnalyzer<'r>>) -> Option<&'s ()> {
+        None
+    }
+}
+
+impl<'r> HaplotypeCallerModel<'r> for crate::dragen_genotypes_model::DRAGENGenotypesModel<'r> {
+    fn likelihoodContext<'s>(
+        strs: Option<&'s DragstrReferenceAnalyzer<'r>>,
+    ) -> Option<&'s DragstrReferenceAnalyzer<'r>> {
+        strs
+    }
+}
+
+/// The genotyping engine retains the upstream deletion state across loci.
+/// A DRAGEN model borrows the evidence retained for the current event only.
+pub struct HaplotypeCallerGenotypingEngine<'a, M = IndependentSampleGenotypesModel> {
+    pub genotypingEngine: &'a mut crate::genotyping_engine_native::GenotypingEngine,
+    pub alleleFrequencyCalculator:
+        &'a crate::allele_frequency_calculator_native::AlleleFrequencyCalculator,
+    pub genotypingModel: &'a M,
+    pub maxAlternateAlleles: i32,
+    pub annotateDiscovered: bool,
+    pub genotypeAssignmentMethod: crate::genotype_assignment_method::GenotypeAssignmentMethod,
+    pub usePosteriorProbabilitiesToCalculateQual: bool,
+    pub referenceConfidenceMode: crate::reference_confidence_mode::ReferenceConfidenceMode,
+    pub snpHeterozygosity: f64,
+    pub indelHeterozygosity: f64,
+    pub dragstrParams: Option<&'a DragstrParams>,
+    pub dontUseDragstrPriors: bool,
+    pub dragstrHetHomRatio: i32,
+}
+
+impl<M> HaplotypeCallerGenotypingEngine<'_, M> {
+    /// The segment of assignGenotypeLikelihoods between read likelihood
+    /// preparation (including optional NON_REF) and call annotation. Use the
+    /// same engine in event order so spanning deletions retain their state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn assignGenotypeLikelihoodsForEvent<'r>(
+        &mut self,
+        readAlleleLikelihoods: &crate::genotyping_data::GenotypingData<'_>,
+        mergedVC: &VariantContext,
+        noCallAlleles: &std::sync::Arc<[Allele]>,
+        reference: &[u8],
+        offsetForRefIntoEvent: i32,
+        dragstrs: Option<&DragstrReferenceAnalyzer<'r>>,
+        givenAlleles: &[crate::haplotype_event_native::Event],
+        warn: &mut impl FnMut(&str),
+    ) -> HtsResult<Option<VariantContext>>
+    where
+        M: HaplotypeCallerModel<'r>,
+    {
+        use crate::genotyping_engine_native::{GenotypingArguments, HaplotypeCallerSite};
+        let genotypes = calculateGLsForThisEvent(
+            self.genotypingModel,
+            readAlleleLikelihoods,
+            mergedVC,
+            noCallAlleles,
+            reference,
+            offsetForRefIntoEvent,
+            M::likelihoodContext(dragstrs),
+        )?;
+        let gpc = resolveGenotypePriorCalculator(
+            dragstrs,
+            offsetForRefIntoEvent.wrapping_add(1),
+            self.snpHeterozygosity,
+            self.indelHeterozygosity,
+            self.dragstrParams,
+            self.dontUseDragstrPriors,
+            self.dragstrHetHomRatio,
+        )?;
+        let mut builder = VariantContextBuilder::fromVariant(mergedVC);
+        builder.genotypes(genotypes);
+        let input = builder.makeOwned().map_err(variantError)?;
+        let args = GenotypingArguments {
+            maxAlternateAlleles: self.maxAlternateAlleles,
+            // The Java constructor passes false to GenotypingEngine even
+            // when the later annotation engine has an AS group enabled.
+            doAlleleSpecificCalcs: false,
+            annotateDiscovered: self.annotateDiscovered,
+        };
+        let site = HaplotypeCallerSite {
+            givenAlleles,
+            referenceConfidenceMode: self.referenceConfidenceMode,
+            genotypeAssignmentMethod: self.genotypeAssignmentMethod,
+            genotypePriors: Some(&gpc),
+            usePosteriorProbabilitiesToCalculateQual: self.usePosteriorProbabilitiesToCalculateQual,
+        };
+        self.genotypingEngine.calculateGenotypesForHaplotypeCaller(
+            &input,
+            self.alleleFrequencyCalculator,
+            &args,
+            &site,
+            warn,
+        )
+    }
+}
+
+/// Invoke the selected annotations before propagating collapsed alleles or
+/// reverse trimming. The callback can capture the feature context and both
+/// likelihood matrices, which must remain keyed to the original alleles.
+pub fn makeAnnotatedCall(
+    reference: &[u8],
+    refLoc: &SimpleInterval,
+    sequenceDictionary: &ruhtsjdk::htsjdk::samtools::SAMSequenceDictionary,
+    mergedVC: &VariantContext,
+    mergedAllelesListSizeBeforePossibleTrimming: usize,
+    call: VariantContext,
+    annotateContext: impl FnOnce(
+        VariantContext,
+        &crate::reference_context_memory::ReferenceContext<'_>,
+    ) -> HtsResult<VariantContext>,
+) -> HtsResult<VariantContext> {
+    use crate::{
+        assembly_based_caller_utils_native::EXT_COLLAPSED_TAG,
+        reference_context_memory::ReferenceContext,
+        reference_memory_source_native::ReferenceMemorySource,
+        utils_reference_bases_native::ReferenceBases,
+    };
+    use ruhtsjdk::htsjdk::variant::variantcontext::VariantAttribute;
+    let locus = SimpleInterval::new(
+        Some(mergedVC.getContig()),
+        mergedVC.getStart(),
+        mergedVC.getEnd(),
+    )
+    .map_err(|e| Failure(3, e.to_string()))?;
+    let refData =
+        ReferenceMemorySource::new(ReferenceBases::new(reference, refLoc)?, sequenceDictionary);
+    let referenceContext = ReferenceContext::new(refData, locus, refLoc)?;
+    let mut untrimmedResult = annotateContext(call, &referenceContext)?;
+    if let Some(value) = mergedVC
+        .getAttribute(EXT_COLLAPSED_TAG)
+        .filter(|v| !matches!(v, VariantAttribute::Null))
+    {
+        // CommonInfo.putAttribute(key, value) rejects overwrites, whereas
+        // VariantContextBuilder.attribute replaces an existing value.
+        if untrimmedResult.hasAttribute(EXT_COLLAPSED_TAG) {
+            return Err(Failure(3,format!("java.lang.IllegalStateException: Attempting to overwrite key->value binding: key = {EXT_COLLAPSED_TAG} this = {}",untrimmedResult.getCommonInfo())));
+        }
+        let mut builder = VariantContextBuilder::fromOwnedVariant(untrimmedResult);
+        builder.attribute(EXT_COLLAPSED_TAG, value.clone());
+        untrimmedResult = builder.makeOwned().map_err(variantError)?;
+    }
+    if untrimmedResult.getAlleles().len() == mergedAllelesListSizeBeforePossibleTrimming {
+        Ok(untrimmedResult)
+    } else {
+        crate::gatk_variant_context_utils_native::reverseTrimAlleles(untrimmedResult)
+    }
+}
+
+/// Complete the post-genotyping part of assignGenotypeLikelihoods for
+/// standard read-based annotations. The returned calls are VCF-bound.
+/// Fragment, pedigree, overlap, and BAM-out annotations are separate paths.
+#[cfg(all(feature = "jvm-free",not(feature = "htsjdk-jni")))]
+#[path = "annotations.rs"]
+pub mod annotations;

@@ -126,10 +126,10 @@ impl PerUnitInsertSizeMetricsCollector {
 }
 
 impl PerUnitMetricCollector for PerUnitInsertSizeMetricsCollector {
-    type Args = InsertSizeMetricsCollectorArgs;
+    type Args<'r> = InsertSizeMetricsCollectorArgs;
     type Key = i32;
 
-    fn acceptRecord(&mut self, args: &Self::Args) {
+    fn acceptRecord(&mut self, args: &Self::Args<'_>) {
         let index = match args.getPairOrientation() {
             FR => 0,
             TANDEM => 1,

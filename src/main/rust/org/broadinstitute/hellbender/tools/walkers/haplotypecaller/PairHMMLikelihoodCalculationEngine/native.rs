@@ -226,6 +226,7 @@ impl ReadScoreModel {
 }
 
 enum Implementation {
+    Log10(crate::log10_pairhmm_native::Log10PairHMM),
     Logless(PairHMM),
     Vector(VectorLoglessPairHMM),
 }
@@ -263,6 +264,11 @@ impl PairHMMLikelihoodCalculationEngine {
     pub fn withDragstrParams(mut self, params: DragstrParams) -> Self {
         self.scoring.pcrIndelErrorModelCache = None;
         self.scoring.dragstr = Some(DragstrPairHMMInputScoreImputator::of(params));
+        self
+    }
+
+    pub fn withLog10PairHMM(mut self, exact: bool) -> Self {
+        self.pairHMM = Implementation::Log10(crate::log10_pairhmm_native::Log10PairHMM::new(exact));
         self
     }
 
@@ -317,6 +323,12 @@ impl PairHMMLikelihoodCalculationEngine {
         filterPoorly: bool,
     ) -> HtsResult<Vec<SampleEvidenceLikelihoods>> {
         match &mut self.pairHMM {
+            Implementation::Log10(model) => {
+                self.scoring
+                    .computeSamples(reference, perSampleReadList, |input| {
+                        model.computeLog10Likelihoods(alleles, input)
+                    })
+            }
             Implementation::Logless(model) => {
                 Self::initializePairHMM(model, alleles, perSampleReadList)?;
                 self.scoring
@@ -362,7 +374,7 @@ impl PairHMMLikelihoodCalculationEngine {
                         model.computeLog10Likelihoods(&initialized, alleles, input)
                     })
             }
-            Implementation::Logless(_) => {
+            Implementation::Logless(_) | Implementation::Log10(_) => {
                 let bases: Vec<_> = alleles.iter().map(|a| a.bases).collect();
                 self.computeReadLikelihoods(&bases, reference, perSampleReadList, filterPoorly)
             }
@@ -377,6 +389,26 @@ impl ReadScoreModel {
         compute: &mut impl FnMut(&[Read<'_>]) -> HtsResult<Vec<Vec<f64>>>,
     ) -> HtsResult<Vec<Vec<f64>>> {
         let prepared = self.modifyReadQualities(reads, |_| Ok(()))?;
+        if crate::haplotype_caller_genotyping_debugger::HaplotypeCallerGenotypingDebugger::isEnabled(
+        ) {
+            use crate::{
+                haplotype_caller_genotyping_debugger::HaplotypeCallerGenotypingDebugger as Debug,
+                read_constants::{NO_MAPPING_QUALITY, UNSET_POSITION},
+            };
+            for (counter, (source, read)) in reads.iter().zip(&prepared).enumerate() {
+                // PairHMM's ReadUtils.emptyRead copy preserves the source
+                // name but clears the position, mapping quality and CIGAR.
+                let name = source.getReadName().unwrap_or("null");
+                let cigar = SAMRecord::NO_ALIGNMENT_CIGAR;
+                let pos = UNSET_POSITION;
+                Debug::println(&format!("read {counter}: {name} cigar: {cigar} mapQ: {NO_MAPPING_QUALITY} loc: [{pos}-{pos}] unclippedloc: [{pos}-{pos}]"));
+                Debug::println(&format!(
+                    "{:?}",
+                    read.quals.iter().map(|&q| q as i8).collect::<Vec<_>>()
+                ));
+            }
+        }
+
         if let Some(imputator) = &self.dragstr {
             let scores = prepared
                 .iter()

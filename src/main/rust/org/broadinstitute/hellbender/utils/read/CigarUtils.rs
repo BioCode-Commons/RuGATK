@@ -166,8 +166,10 @@ fn countRefBasesAndMaybeAlsoClips(
     Ok(total)
 }
 
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
+use crate::failure::HtsResult;
 #[cfg(feature = "htsjdk-jni")]
-use crate::{reference_types::HtsResult, sam_record_read::ReadData};
+use crate::sam_record_read::ReadData;
 #[cfg(feature = "htsjdk-jni")]
 use jni::objects::JObject;
 
@@ -298,7 +300,7 @@ pub(crate) fn operation(operator: u8, length: i32) -> CigarElement {
     }
 }
 
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 fn isSWFailure(alignment: &crate::smith_waterman::Alignment) -> bool {
     alignment.alignment_offset > 0
         || alignment
@@ -309,19 +311,21 @@ fn isSWFailure(alignment: &crate::smith_waterman::Alignment) -> bool {
 
 /// Align an assembly path to the reference. Terminal deletion counts survive
 /// both removal of the N padding and left alignment of the remaining indels.
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 pub fn calculateCigar(
     refSeq: &[u8],
     altSeq: &[u8],
     parameters: crate::smith_waterman::Parameters,
     strategy: crate::smith_waterman::OverhangStrategy,
-) -> crate::reference_types::HtsResult<Option<Vec<CigarElement>>> {
+) -> HtsResult<Option<Vec<CigarElement>>> {
     calculateCigarWithAligner(refSeq, altSeq, |r, a| {
-        crate::smith_waterman::align(r, a, parameters, strategy).map_err(crate::kmer::invalid)
+        crate::smith_waterman::align(r, a, parameters, strategy).map_err(|msg| {
+            crate::failure::Failure(3, format!("java.lang.IllegalArgumentException: {msg}"))
+        })
     })
 }
 
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 pub(crate) fn calculateCigarWithAligner(
     refSeq: &[u8],
     altSeq: &[u8],

@@ -206,6 +206,41 @@ impl AlleleFrequencyCalculator {
         let reference = snp / (stdev * stdev);
         Self::new(reference, snp * reference, indel * reference, ploidy, math)
     }
+    /// Exact single-sample biallelic marginalization for activity detection.
+    /// The first maximum wins before and after adding the prior, including ties.
+    #[cfg(feature = "jvm-free")]
+    pub fn calculateSingleSampleBiallelicNonRefPosterior(
+        &self,
+        log10GenotypeLikelihoods: &[f64],
+        returnZeroIfRefIsMax: bool,
+    ) -> HtsResult<f64> {
+        use crate::math_utils::{logToLog10, maxElementIndex};
+        use commons_math::{combinatorics::binomial_coefficient_log, special::log_gamma};
+        if returnZeroIfRefIsMax && maxElementIndex(log10GenotypeLikelihoods)? == 0 {
+            return Ok(0.0);
+        }
+
+        let ploidy = log10GenotypeLikelihoods.len() as i32 - 1;
+        let log10_e = (self.math.log10)(std::f64::consts::E);
+        let mut posteriors = Vec::with_capacity(log10GenotypeLikelihoods.len());
+        for (index, &likelihood) in log10GenotypeLikelihoods.iter().enumerate() {
+            let n = index as i32;
+            let weight = binomial_coefficient_log(ploidy, n).map_err(error)?
+                + log_gamma(f64::from(n) + self.snpPseudocount)
+                + log_gamma(f64::from(ploidy - n) + self.refPseudocount);
+            posteriors.push(likelihood + logToLog10(weight, log10_e));
+        }
+        if returnZeroIfRefIsMax && maxElementIndex(&posteriors)? == 0 {
+            return Ok(0.0);
+        }
+
+        // normalizeFromLog10ToLinearSpace(...)[0] uses the entire ordered
+        // sum, then only the reference posterior survives the conversion.
+        let sum = self.math.log10SumLog10(&posteriors)?;
+        let reference = posteriors.first().ok_or_else(|| indexError(0, 0))?;
+        Ok(1.0 - (self.math.pow10)(reference - sum))
+    }
+
     pub fn getPloidy(&self) -> i32 {
         self.defaultPloidy
     }
@@ -494,12 +529,12 @@ impl AlleleFrequencyCalculator {
             let e = &enumerations[row.enumeration];
             self.log10NormalizedGenotypePosteriors(row, e, p)?;
             for (state, &prob) in e.states.iter().zip(p.iter()) {
-                for &(a, c) in state.counts.allele_counts() {
+                state.counts.forEachAlleleIndexAndCount(|a, c| {
                     let v = &mut result[a as usize];
                     *v = self
                         .math
                         .log10SumLog10Pair(*v, prob + e.logCopies[c as usize]);
-                }
+                });
             }
         }
         for v in result {

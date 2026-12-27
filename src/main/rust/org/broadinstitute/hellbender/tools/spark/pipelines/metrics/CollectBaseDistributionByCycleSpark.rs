@@ -2,9 +2,8 @@
 use crate::{
     base_distribution_by_cycle_metrics::BaseDistributionByCycleMetrics,
     failure::{Failure, HtsResult},
-    gatk_spark_tool::GATKSparkTool,
+    gatk_spark_tool::{CycleChart, GATKSparkTool},
     metrics_collector_spark_tool::collectCycleMetrics,
-    metrics_utils::saveResults,
 };
 use ruhtsjdk::htsjdk::samtools::{metrics::MetricsFile, SAMRecord};
 use rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments;
@@ -89,10 +88,14 @@ impl HistogramGenerator {
 }
 
 pub(crate) fn runTool(ctx: GATKSparkTool, args: &ParsedArguments) -> HtsResult<()> {
+    let chart = ctx.cycleChart(args);
     let mut result = HistogramGenerator::default();
     let mut metrics = collectCycleMetrics("CollectBaseDistributionByCycleSpark", ctx, args, |r| {
         result.addRead(r)
     })?;
     result.addToMetricsFile(&mut metrics);
-    saveResults(&metrics, args.get("output"))
+    CycleChart::saveResults(chart, &metrics, args, "baseDistributionByCycle.R", include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/main/resources/org/broadinstitute/hellbender/tools/spark/pipelines/metrics/baseDistributionByCycle.R"
+    )))
 }

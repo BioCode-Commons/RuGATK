@@ -3,9 +3,8 @@
 #![allow(non_snake_case)]
 use crate::{
     failure::{Failure, HtsResult},
-    gatk_spark_tool::GATKSparkTool,
+    gatk_spark_tool::{CycleChart, GATKSparkTool},
     metrics_collector_spark_tool::collectCycleMetrics,
-    metrics_utils::saveResults,
 };
 use ruhtsjdk::htsjdk::samtools::{
     metrics::{MetricHistogramKey, MetricsFile},
@@ -113,6 +112,7 @@ impl Counts {
 }
 
 pub(crate) fn runTool(ctx: GATKSparkTool, args: &ParsedArguments) -> HtsResult<()> {
+    let chart = ctx.cycleChart(args);
     let mut result = Counts {
         qCounts: [0; MAX_BASE_QUALITY + 1],
         oqCounts: [0; MAX_BASE_QUALITY + 1],
@@ -122,5 +122,8 @@ pub(crate) fn runTool(ctx: GATKSparkTool, args: &ParsedArguments) -> HtsResult<(
         result.addRead(r)
     })?;
     result.makeMetrics(&mut metrics);
-    saveResults(&metrics, args.get("output"))
+    CycleChart::saveResults(chart, &metrics, args, "qualityScoreDistribution.R", include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/main/resources/org/broadinstitute/hellbender/tools/spark/pipelines/metrics/qualityScoreDistribution.R"
+    )))
 }

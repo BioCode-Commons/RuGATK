@@ -54,7 +54,7 @@ pub fn dirichletMultinomial(
 
 /// LOG10_E is initialized by the pinned release from Math.log10(Math.E).
 #[allow(non_snake_case)]
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 pub(crate) fn logToLog10(ln: f64, log10_e: f64) -> f64 {
     ln * log10_e
 }
@@ -598,11 +598,11 @@ pub fn sumArrayFunction(
 }
 
 /// The first maximum wins, including equal values and an initial NaN.
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 #[allow(non_snake_case)]
-pub fn maxElementIndex(array: &[f64]) -> crate::reference_types::HtsResult<usize> {
+pub fn maxElementIndex(array: &[f64]) -> crate::failure::HtsResult<usize> {
     if array.is_empty() {
-        return Err(crate::reference_types::Failure(
+        return Err(crate::failure::Failure(
             3, "java.lang.IllegalArgumentException: array may not be empty".into(),
         ));
     }

@@ -5,14 +5,14 @@ use ruhtsjdk::htsjdk::samtools::{
 };
 
 #[derive(Default)]
-pub(crate) struct MultiLevelMetrics {
-    pub(crate) SAMPLE: Option<String>,
-    pub(crate) LIBRARY: Option<String>,
-    pub(crate) READ_GROUP: Option<String>,
+pub struct MultiLevelMetrics {
+    pub SAMPLE: Option<String>,
+    pub LIBRARY: Option<String>,
+    pub READ_GROUP: Option<String>,
 }
 
 impl MultiLevelMetrics {
-    pub(crate) fn new(
+    pub fn new(
         sample: Option<&str>,
         library: Option<&str>,
         readGroup: Option<&str>,
@@ -24,7 +24,7 @@ impl MultiLevelMetrics {
         }
     }
 
-    pub(crate) fn fields(&self) -> MetricBase {
+    pub fn fields(&self) -> MetricBase {
         let nullable =
             |s: &Option<String>| s.clone().map_or(FormatValue::Null, FormatValue::String);
         MetricBase::withFields(

@@ -73,6 +73,11 @@ pub(super) fn tracks<'a>(args: &'a ParsedArguments) -> HtsResult<Vec<Track<'a>>>
     }
     Ok(result)
 }
+#[derive(Clone, Copy)]
+pub(super) enum StratifyingScale {
+    Linear,
+    Logarithmic,
+}
 pub(super) struct VariantEvalArgumentCollection<'a> {
     pub tracks: Vec<Track<'a>>,
     pub nEval: usize,
@@ -88,6 +93,7 @@ pub(super) struct VariantEvalArgumentCollection<'a> {
     pub merge: bool,
     pub strict: bool,
     pub keepAC0: bool,
+    pub afScale: StratifyingScale,
 }
 pub(super) fn missing(name: &str) -> Failure {
     Failure(1,format!("Module {name} could not be found; please check that you have specified the class name correctly"))
@@ -98,6 +104,7 @@ impl<'a> VariantEvalArgumentCollection<'a> {
         tracks: Vec<Track<'a>>,
         samples: Vec<String>,
         readers: &[VCFFileReader],
+        alleleFrequencyQC: bool,
     ) -> HtsResult<Self> {
         let strictness = PedigreeValidationType::parse(args.get("pedigreeValidationType"))?;
         let key = "mendelian-violation-qual-threshold";
@@ -123,9 +130,13 @@ impl<'a> VariantEvalArgumentCollection<'a> {
         let jexlExpressions = jexl_expression::JexlExpression::new(
             args.values("selectNames"), args.values("selectExps"),
         )?;
-        let strata = strat::initializeStratificationObjects(args)?;
+        let (strata, modules, afScale) = if alleleFrequencyQC {
+            allele_frequency_qc::AlleleFrequencyQC::variantEvalArgs()
+        } else {
+            let strata = strat::initializeStratificationObjects(args)?;
+            (strata, evaluator::initializeEvaluationObjects(args)?, StratifyingScale::Linear)
+        };
         let byFamily = strata.contains(&strat::Stratifier::Family);
-        let modules = evaluator::initializeEvaluationObjects(args)?;
         let trios = if byFamily || modules.contains(&Module::MendelianViolationEvaluator) {
             db.getTrios()?
         } else { Vec::new() };
@@ -171,7 +182,8 @@ impl<'a> VariantEvalArgumentCollection<'a> {
             modules,
             merge: enabled("merge-evals"),
             strict: enabled("require-strict-allele-match"),
-            keepAC0: enabled("keep-ac0"),
+            keepAC0: alleleFrequencyQC || enabled("keep-ac0"),
+            afScale,
         })
     }
 }

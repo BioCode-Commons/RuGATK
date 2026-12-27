@@ -1,16 +1,18 @@
-//! AnalyzeCovariates CSV generation from one or more standard GATK BQSR reports.
+//! AnalyzeCovariates CSV and optional PDF generation from standard GATK BQSR reports.
 #![allow(non_snake_case)]
 use crate::{
     failure::{Failure, HtsResult},
     queryname_sam::run_cli_with_level,
+    r_script_executor::RScriptExecutor,
     recalibration_report::{CovariateReport, RecalibrationReport},
+    train_variant_annotations_model::TemporaryFiles,
     variant_walker::native::user,
 };
 use ruhtsjdk::htsjdk::samtools::util::IOUtil;
 use rupicard_barclay::argparser::command_line_argument_parser::{
     ArgumentSpec as Spec, ParsedArguments,
 };
-use std::{ffi::OsString, path::Path, process::ExitCode};
+use std::{ffi::OsString, path::{Path, PathBuf}, process::ExitCode};
 
 const ARGUMENTS: &[Spec<'static>] = &[
     Spec::new("before-report-file", "before", false, false),
@@ -102,6 +104,14 @@ fn checkReportConsistency(reports: &[(&str, CovariateReport)]) -> HtsResult<()> 
     }
     Ok(())
 }
+fn resolveCsvFile(csv: Option<&str>, tmp: Option<&Path>) -> HtsResult<(PathBuf, Option<TemporaryFiles>)> {
+    if let Some(path) = csv {
+        return Ok((path.into(), None));
+    }
+    let mut files = TemporaryFiles::create(tmp)?;
+    Ok((files.path("AnalyzeCovariates", ".csv"), Some(files)))
+}
+
 fn doWork(args: &ParsedArguments) -> HtsResult<()> {
     let mut files = Vec::new();
     for (role, short, long) in [
@@ -121,6 +131,9 @@ fn doWork(args: &ParsedArguments) -> HtsResult<()> {
     let csv = args.get("intermediate-csv-file");
     if let Some(path) = plots {
         checkOutputFile("plots", path)?;
+        crate::script_executor::ScriptExecutor::checkIfRunningInGatkLiteDocker(
+            "Generating a PDF file requires R, which is not available in the GATK Lite Docker image.",
+        ).map_err(RScriptExecutor::messageOnly)?;
     }
     if let Some(path) = csv {
         checkOutputFile("csv", path)?;
@@ -129,21 +142,23 @@ fn doWork(args: &ParsedArguments) -> HtsResult<()> {
     if plots.is_none() && csv.is_none() {
         return Err(user("you need to request at least one output: the intermediate csv file (-csv FILE) or the final plot file (-plots FILE)."));
     }
+    let exampleReportFile = Path::new(files[0].1);
     let reports = files
         .into_iter()
         .map(|(role, path)| Ok((role, RecalibrationReport::forCovariates(path)?)))
         .collect::<HtsResult<Vec<_>>>()?;
     checkReportConsistency(&reports)?;
-    if plots.is_some() {
-        return Err(Failure(69,"AnalyzeCovariates PDF plots require the original R plotting runtime, unavailable in this build.".into()));
-    }
-    let csv = csv.ok_or("Missing CSV destination")?;
-    let file = std::fs::File::create(csv).map_err(|e| {
+    let tmp = args.get("tmp-dir").map(Path::new);
+    let (csv, _temporary) = resolveCsvFile(csv, tmp)?;
+    let file = std::fs::File::create(&csv).map_err(|e| {
         user(format!(
-            "There is a problem creating the intermediary Csv file '{csv}': {e}"
+            "There is a problem creating the intermediary Csv file '{}': {e}", csv.display()
         ))
     })?;
     crate::recal_utils::generateCsv(&mut std::io::BufWriter::new(file), &reports)?;
+    if let Some(plotsFile) = plots {
+        crate::recal_utils::generatePlots(&csv, exampleReportFile, Path::new(plotsFile), tmp)?;
+    }
     println!("Tool returned:\nOptional.empty");
     Ok(())
 }

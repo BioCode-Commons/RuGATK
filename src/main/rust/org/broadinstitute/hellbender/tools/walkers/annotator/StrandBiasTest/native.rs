@@ -85,17 +85,73 @@ pub fn getTableFromSamples(genotypes: &GenotypesContext) -> HtsResult<Option<Str
             continue;
         };
         found = true;
+        tables.addSample(data);
+    }
+    Ok(found.then_some(tables))
+}
+
+/// One HC sample, with ordinary (non-inverse) alleles. Choose the best
+/// allele from the original matrix *before* checking membership in the
+/// called set. In contrast, FORMAT/AD marginalizes to the call first.
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+pub fn getContingencyTable(
+    vc: &ruhtsjdk::htsjdk::variant::variantcontext::VariantContext,
+    alleles: &[ruhtsjdk::htsjdk::variant::variantcontext::Allele],
+    likelihoods: crate::genotyping_data::SampleMatrix<'_>,
+    isNaturalLog: bool,
+    mut isReverseStrand: impl FnMut(usize) -> HtsResult<bool>,
+) -> HtsResult<[i32; 4]> {
+    use crate::{
+        allele_likelihoods_native::bestAllelesBreakingTies, likelihood_matrix::LikelihoodMatrix,
+        variant_walker_base_native::internal,
+    };
+    if alleles.len() != likelihoods.values.len() {
+        return Err(internal("Mismatched allele and likelihood row counts"));
+    }
+    let rows = likelihoods
+        .values
+        .iter()
+        .map(|row| {
+            row.get(..likelihoods.evidenceCount)
+                .ok_or_else(|| internal("missing allele likelihood column"))
+        })
+        .collect::<HtsResult<Vec<_>>>()?;
+    let matrix =
+        LikelihoodMatrix::new(&rows, likelihoods.evidenceCount as i32).map_err(internal)?;
+    let reference = alleles.iter().position(|a| a.isReference());
+    let mut sampleTable = [0_i32; 4];
+    for (i, ba) in bestAllelesBreakingTies(matrix, reference, isNaturalLog).enumerate() {
+        if !ba.isInformative() {
+            continue;
+        }
+        let allele = &alleles[ba.allele.expect("an informative read has an allele")];
+        let offset = if allele.equalsWithReferenceState(vc.getReference(), true) {
+            0
+        } else if vc.getAlternateAlleles().contains(allele) {
+            2
+        } else {
+            continue;
+        };
+        let index = offset + usize::from(isReverseStrand(i)?);
+        sampleTable[index] = sampleTable[index].wrapping_add(1);
+    }
+    Ok(sampleTable)
+}
+
+impl StrandTables {
+    /// The FS minimum is strictly greater than two per sample. SOR includes
+    /// every nonempty sample. Both use the same unfiltered likelihood table.
+    pub fn addSample(&mut self, data: [i32; 4]) {
         let total = data.into_iter().fold(0i32, i32::wrapping_add);
         if total > 0 {
-            for (dst, x) in tables.odds.iter_mut().zip(data) {
+            for (dst, x) in self.odds.iter_mut().zip(data) {
                 *dst = dst.wrapping_add(x);
             }
         }
         if total > 2 {
-            for (dst, x) in tables.fisher.iter_mut().zip(data) {
+            for (dst, x) in self.fisher.iter_mut().zip(data) {
                 *dst = dst.wrapping_add(x);
             }
         }
     }
-    Ok(found.then_some(tables))
 }

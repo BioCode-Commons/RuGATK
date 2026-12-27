@@ -17,6 +17,6 @@ pub trait ReferenceSparkSource {
 
     // Keep ownership of the HTSJDK allocation when exposing its bytes.
     fn getBases<'i>(&self, window: &'i SimpleInterval) -> HtsResult<impl AsRef<[u8]> + 'i> {
-        self.getReferenceBases(window)
+        crate::basic_reference::BasicReference::getBases(self, window)
     }
 }

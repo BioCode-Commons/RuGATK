@@ -2,10 +2,10 @@
 use crate::failure::HtsResult;
 use ruhtsjdk::htsjdk::samtools::metrics::{MetricHistogramKey, MetricsFile};
 
-pub(crate) trait PerUnitMetricCollector {
-    type Args;
+pub trait PerUnitMetricCollector {
+    type Args<'r>;
     type Key: MetricHistogramKey;
-    fn acceptRecord(&mut self, args: &Self::Args);
+    fn acceptRecord(&mut self, args: &Self::Args<'_>);
     fn finish(&mut self) {}
     fn addMetricsToFile(self, file: &mut MetricsFile<Self::Key>) -> HtsResult<()>;
 }

@@ -5,10 +5,10 @@ use crate::{
     variant_walker::native::user,
 };
 use crate::{
-    mark_duplicates_scoring_strategy::MarkDuplicatesScoringStrategy,
+    mark_duplicates_spark_arguments::MarkDuplicatesSparkArgumentCollection,
     mark_duplicates_spark::{NO_OPTICAL_MARKER, OPTICAL_DUPLICATE_MARKER},
     mark_duplicates_spark_record::{
-        EmptyFragment, Fragment, MarkDuplicatesSparkRecord, Pair, PairedEnds, Passthrough,
+        EmptyFragment, FlowModeFragment, Fragment, MarkDuplicatesSparkRecord, Pair, PairedEnds, Passthrough,
     },
     read_walker_native::mapped,
     reads_key::{KeyForFragment, KeyForPair, ReadEnd},
@@ -147,6 +147,7 @@ pub(crate) fn readHasMappedMate(read: &SAMRecord) -> bool {
 struct Groups<'a> {
     // Only the presence of an empty fragment is needed by splitByType.
     fragments: HashMap<KeyForFragment, Option<Vec<PairedEnds<'a>>>>,
+    flow: HashMap<KeyForFragment, Vec<FlowModeFragment<'a>>>,
     pairs: HashMap<KeyForPair, Vec<Pair<'a>>>,
     passthrough: Vec<Passthrough<'a>>,
 }
@@ -166,6 +167,7 @@ impl<'a> Groups<'a> {
                     group.push(fragment.ends);
                 }
             }
+            R::FlowModeFragment(key, fragment) => self.flow.entry(key).or_default().push(fragment),
             R::Pair(pair) => self.pairs.entry(pair.key).or_default().push(pair),
             R::Passthrough(record) => self.passthrough.push(record),
         }
@@ -277,13 +279,72 @@ fn handlePassthroughs(records: Vec<Passthrough>, result: &mut [Partition]) -> Ht
     Ok(())
 }
 
+fn handleFragmentsWithEndPosition(
+    group: &mut [FlowModeFragment],
+    finder: &mut OpticalDuplicateFinder,
+    result: &mut [Partition],
+    uncertainty: i32,
+) -> HtsResult<()> {
+    use crate::flow_based_read_utils_native::FLOW_BASED_INSIGNIFICANT_END;
+    if group.len() == 1 {
+        let item = &group[0].ends;
+        return put(result, item.getPartitionIndex(), item.name, 0);
+    }
+    group.sort_by_key(|item| item.getEnd());
+    let mut first = 0;
+    let (mut min, mut max) = (0, 0);
+    // A matching end extends the current range. An unknown end joins the
+    // current group without setting bounds. Preserve zero as the sentinel.
+    for i in 0..group.len() {
+        let end = group[i].getEnd();
+        if end == FLOW_BASED_INSIGNIFICANT_END {
+            continue;
+        }
+        let low = end.wrapping_sub(uncertainty);
+        let high = end.wrapping_add(uncertainty);
+        if min != 0 && end >= min && end <= max {
+            min = min.min(low);
+            max = max.max(high);
+            continue;
+        }
+        if min != 0 {
+            emitFlowWinner(&mut group[first..i], finder, result)?;
+            first = i;
+        }
+        min = low;
+        max = high;
+    }
+    emitFlowWinner(&mut group[first..], finder, result)
+}
+
+fn emitFlowWinner(
+    group: &mut [FlowModeFragment],
+    finder: &mut OpticalDuplicateFinder,
+    result: &mut [Partition],
+) -> HtsResult<()> {
+    let index = best(group.iter_mut().map(|item| &mut item.ends), finder)?;
+    let winner = &group[index].ends;
+    put(result, winner.getPartitionIndex(), winner.name, NO_OPTICAL_MARKER)
+}
+
 fn markDuplicateRecords(
+    mdArgs: &MarkDuplicatesSparkArgumentCollection,
     groups: Groups,
     numPartitions: usize,
     finder: &mut OpticalDuplicateFinder,
     markOptical: bool,
 ) -> HtsResult<Vec<Partition>> {
     let mut result = vec![Partition::new(); numPartitions];
+    for (key, mut fragments) in groups.flow {
+        if matches!(groups.fragments.get(&key), Some(None)) {
+            continue;
+        }
+        if mdArgs.flow.significantEnd {
+            handleFragmentsWithEndPosition(&mut fragments, finder, &mut result, mdArgs.flow.uncertainty)?;
+        } else {
+            emitFlowWinner(&mut fragments, finder, &mut result)?;
+        }
+    }
     for mut fragments in groups.fragments.into_values().flatten() {
         let winner = best(fragments.iter_mut(), finder)?;
         put(&mut result, fragments[winner].getPartitionIndex(), fragments[winner].name, NO_OPTICAL_MARKER)?;
@@ -297,13 +358,15 @@ fn markDuplicateRecords(
 
 pub(crate) fn transformToDuplicateNames(
     header: &SAMFileHeader,
-    strategy: MarkDuplicatesScoringStrategy,
+    mdArgs: &MarkDuplicatesSparkArgumentCollection,
     finder: &mut OpticalDuplicateFinder,
     reads: &[SAMRecord],
     partitions: &[usize],
     markOptical: bool,
 ) -> HtsResult<Vec<Partition>> {
     use MarkDuplicatesSparkRecord as R;
+    let strategy = mdArgs.duplicatesScoringStrategy;
+    let flow = mdArgs.flow.isFlowEnabled();
     let groupIndex = getHeaderReadGroupIndexMap(header)?;
     let libraries = constructLibraryIndex(header)?;
     let mut groups = Groups::default();
@@ -331,6 +394,11 @@ pub(crate) fn transformToDuplicateNames(
                 if readHasMappedMate(read) {
                     groups.splitByType(R::EmptyFragment(EmptyFragment::new(end)));
                     paired.push((read, end));
+                } else if flow {
+                    let (key, fragment) = FlowModeFragment::new(
+                        name, partitionIndex, read, header, end, mdArgs,
+                    )?;
+                    groups.splitByType(R::FlowModeFragment(key, fragment));
                 } else {
                     groups.splitByType(R::Fragment(Fragment::new(name, partitionIndex, read, end, strategy)?));
                 }
@@ -356,5 +424,5 @@ pub(crate) fn transformToDuplicateNames(
     if !input.is_empty() {
         return Err("Incomplete partition sizes".into());
     }
-    markDuplicateRecords(groups, partitions.len(), finder, markOptical)
+    markDuplicateRecords(mdArgs, groups, partitions.len(), finder, markOptical)
 }

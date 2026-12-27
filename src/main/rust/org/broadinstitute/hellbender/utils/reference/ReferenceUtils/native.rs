@@ -10,6 +10,18 @@ use ruhtsjdk::htsjdk::{
 };
 use std::fs::File;
 
+/// The File overload, unlike the GATKPath overload, supplies an absolute path.
+pub(crate) fn loadFastaDictionaryFile(file: &std::path::Path) -> HtsResult<SAMSequenceDictionary> {
+    let absolute = std::env::current_dir().map_err(user)?.join(file);
+    let name = absolute.to_str().ok_or("Invalid UTF-8 dictionary path")?;
+    loadFastaDictionary(name).map_err(|mut failure| {
+        if failure.0 == 3 && matches!(absolute.try_exists(), Ok(false)) {
+            failure.1.push_str(&format!("\nCaused by: java.nio.file.NoSuchFileException: {name}"));
+        }
+        failure
+    })
+}
+
 pub(crate) fn loadFastaDictionary(raw: &str) -> HtsResult<SAMSequenceDictionary> {
     let path = HtsPath::new(raw).map_err(user)?;
     let file = File::open(path.toPath().map_err(user)?).map_err(|_| {

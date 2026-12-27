@@ -307,14 +307,18 @@ pub fn getNumHardClippedBases(cigar: &[CigarElement]) -> i32 {
         .fold(0i32, |n, e| n.wrapping_add(e.length))
 }
 
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 pub use crate::cigar_builder::CigarBuilderResult;
-#[cfg(feature = "htsjdk-jni")]
-use crate::reference_types::{Failure, HtsResult};
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
+use crate::failure::{Failure, HtsResult};
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
+fn invalid(message: &str) -> Failure {
+    Failure(3, format!("java.lang.IllegalArgumentException: {message}"))
+}
 
 /// Project an inclusive reference span onto a haplotype. An endpoint in
 /// a deletion has no matching base. Internal insertions remain in the slice.
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 pub fn getBasesCoveringRefInterval<'a>(
     refStart: i32,
     refEnd: i32,
@@ -322,7 +326,6 @@ pub fn getBasesCoveringRefInterval<'a>(
     basesStartOnRef: i32,
     cigar: &[CigarElement],
 ) -> HtsResult<Option<&'a [u8]>> {
-    use crate::haplotype_event::invalid;
     if refStart < 0 || refEnd < refStart {
         return Err(invalid(&format!(
             "Bad start {refStart} and/or stop {refEnd}"
@@ -393,7 +396,7 @@ pub fn getBasesCoveringRefInterval<'a>(
     Ok(Some(&bases[first as usize..=last as usize]))
 }
 
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 pub fn trimCigarByReference(
     cigar: &[CigarElement],
     start: i32,
@@ -402,7 +405,7 @@ pub fn trimCigarByReference(
     trimCigar(cigar, start, end, true)
 }
 
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 pub fn trimCigarByBases(
     cigar: &[CigarElement],
     start: i32,
@@ -411,14 +414,14 @@ pub fn trimCigarByBases(
     trimCigar(cigar, start, end, false)
 }
 
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 fn trimCigar(
     cigar: &[CigarElement],
     start: i32,
     end: i32,
     byReference: bool,
 ) -> HtsResult<CigarBuilderResult> {
-    use crate::{cigar_builder::CigarBuilder, haplotype_event::invalid};
+    use crate::cigar_builder::CigarBuilder;
     if start < 0 {
         return Err(invalid("start position can't be negative"));
     }
@@ -896,4 +899,21 @@ mod realignment {
             Ok(env.new_global_ref(copy)?)
         })
     }
+}
+
+/// HaplotypeCaller applies this after clipping and before genotyping.
+/// Hard clips are outside the read length and are not subtracted again.
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+pub fn unclippedReadLength(
+    read: &ruhtsjdk::htsjdk::samtools::SAMRecord,
+) -> crate::failure::HtsResult<i32> {
+    use ruhtsjdk::htsjdk::samtools::CigarOperator;
+    let cigar = read.getCigar().map_err(|err| crate::queryname_sam::exception(err.className(), err))?;
+    let mut softClippedBases = 0i32;
+    for element in cigar.getCigarElements() {
+        if element.getOperator() == CigarOperator::S {
+            softClippedBases = softClippedBases.wrapping_add(element.getLength());
+        }
+    }
+    Ok(read.getReadLength().wrapping_sub(softClippedBases))
 }

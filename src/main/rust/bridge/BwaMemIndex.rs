@@ -1,4 +1,4 @@
-//! gatk-bwamem-jni 1.0.4, BwaMemIndex.createIndexImageFromFastaFile only.
+//! gatk-bwamem-jni 1.0.4, BwaMemIndex image creation, mapping and lifetime.
 //! Calls the original Linux x86-64 binary. It contains BWA commit
 //! cb950614ce7217788780b9a8d445c64cd4d8f62e. No BWA algorithm is reimplemented.
 #![allow(non_snake_case)]
@@ -16,7 +16,11 @@ use std::{
     sync::Mutex,
 };
 
-pub(crate) struct BwaMemIndex;
+pub struct BwaMemIndex {
+    indexImageFile: String,
+    refContigNames: Vec<String>,
+    state: Mutex<State>,
+}
 
 // The JVM wrapper ignores both boolean return values. Preserve that behavior.
 // The C library also uses process-global state while constructing an index.
@@ -24,7 +28,10 @@ static INDEX_LOCK: Mutex<()> = Mutex::new(());
 
 #[track_caller]
 fn error(class: &str, message: impl std::fmt::Display) -> Failure {
-    exception(&format!("org.broadinstitute.hellbender.utils.bwa.{class}"), message)
+    exception(
+        &format!("org.broadinstitute.hellbender.utils.bwa.{class}"),
+        message,
+    )
 }
 
 struct TemporaryIndex(PathBuf);
@@ -46,32 +53,51 @@ impl BwaMemIndex {
             )));
         }
         let mut head = [0; 4092 * 3];
-        let n = File::open(fasta).and_then(|mut f| f.read(&mut head)).unwrap_or(0);
+        let n = File::open(fasta)
+            .and_then(|mut f| f.read(&mut head))
+            .unwrap_or(0);
         if n == 0 {
-            return Err(error("CouldNotReadReferenceException", format!(
+            return Err(error(
+                "CouldNotReadReferenceException",
+                format!(
                 "cannot read the reference file '{fasta}': input file unreachable or not a file"
-            )));
+            ),
+            ));
         }
         // Java Character.isSpaceChar (Zs, Zl and Zp), not isWhitespace.
         let text = String::from_utf8_lossy(&head[..n]);
-        let first = text.chars().take(4092).find(|&c| !matches!(c,
-            ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{2028}' |
-            '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
-        ));
+        let first = text.chars().take(4092).find(|&c| {
+            !matches!(
+                c,
+                ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'
+                    ..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+            )
+        });
         if first.is_some_and(|c| c != '>') {
             // The two-argument Java constructor discards its detail string.
-            return Err(error("InvalidFileFormatException", format!("file {fasta}: invalid format")));
+            return Err(error(
+                "InvalidFileFormatException",
+                format!("file {fasta}: invalid format"),
+            ));
         }
         Ok(())
     }
 
     fn assertCanCreateOrOverwriteImageFile(image: &str) -> HtsResult<()> {
-        let reject = |msg: &str| error("CouldNotCreateIndexImageException",
-            format!("could not create index image '{image}': {msg}"));
+        let reject = |msg: &str| {
+            error(
+                "CouldNotCreateIndexImageException",
+                format!("could not create index image '{image}': {msg}"),
+            )
+        };
         match File::create_new(image) {
-            Ok(_) => { let _ = fs::remove_file(image); }
+            Ok(_) => {
+                let _ = fs::remove_file(image);
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                if !Path::new(image).is_file() || OpenOptions::new().write(true).open(image).is_err() {
+                if !Path::new(image).is_file()
+                    || OpenOptions::new().write(true).open(image).is_err()
+                {
                     return Err(reject("already exists as a non-regular or unwritable file"));
                 }
             }
@@ -84,16 +110,25 @@ impl BwaMemIndex {
     }
 
     fn createTempIndexPrefix(tmp: &Path) -> HtsResult<TemporaryIndex> {
-        let fail = |_| error("CouldNotCreateIndexException", ": failure to create a temporal file");
+        let fail = |_| {
+            error(
+                "CouldNotCreateIndexException",
+                ": failure to create a temporal file",
+            )
+        };
         let mut id = [0u8; 8];
-        File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut id)).map_err(fail)?;
+        File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut id))
+            .map_err(fail)?;
         let dir = tmp.join(format!("temporal-index{}", u64::from_ne_bytes(id)));
         DirBuilder::new().mode(0o700).create(&dir).map_err(fail)?;
         Ok(TemporaryIndex(dir))
     }
 
     pub(crate) fn createIndexImageFromFastaFile(
-        fasta: &str, image: &str, tmp: &Path,
+        fasta: &str,
+        image: &str,
+        tmp: &Path,
     ) -> HtsResult<()> {
         Self::assertLooksLikeFastaFile(fasta)?;
         Self::assertCanCreateOrOverwriteImageFile(image)?;
@@ -109,7 +144,9 @@ impl BwaMemIndex {
         let fasta = cpath(Path::new(fasta))?;
         let image = cpath(Path::new(image))?;
         let prefix = cpath(&dir.0.join("index"))?;
-        let _guard = INDEX_LOCK.lock().map_err(|_| Failure(69, "BWA indexing failed".into()))?;
+        let _guard = INDEX_LOCK
+            .lock()
+            .map_err(|_| Failure(69, "BWA indexing failed".into()))?;
         let lib = Library::open()?;
         let build = lib.symbol(c"bwa_idx_build")?;
         let create = lib.symbol(c"jnibwa_createIndexFile")?;
@@ -143,9 +180,13 @@ struct Library {
 impl Library {
     fn open() -> HtsResult<Self> {
         const HASH: &str = "91454971318dc1b7890926964ee7cf12c2933a5267e233f4eabe96ab764c7e41";
-        let rejected = || Failure(69, "Set RUGATK_BWA_LIB to the absolute path of GATK 4.7.0.0's original libbwa.Linux.so (gatk-bwamem-jni 1.0.4).".into());
-        let path = std::env::var_os("RUGATK_BWA_LIB").map(PathBuf::from)
-            .filter(|p| p.is_absolute()).ok_or_else(rejected)?;
+        let rejected = || {
+            Failure(69, "Set RUGATK_BWA_LIB to the absolute path of GATK 4.7.0.0's original libbwa.Linux.so (gatk-bwamem-jni 1.0.4).".into())
+        };
+        let path = std::env::var_os("RUGATK_BWA_LIB")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .ok_or_else(rejected)?;
         let file = File::open(path).map_err(|_| rejected())?;
         let info = file.metadata().map_err(|_| rejected())?;
         if !info.is_file() || info.len() != 744135 {
@@ -159,7 +200,14 @@ impl Library {
         let fd = CString::new(fd).expect("numeric file descriptor");
         // SAFETY: the verified file and C string are live. RTLD_NOW | RTLD_LOCAL.
         let handle = unsafe { dlopen(fd.as_ptr(), 2) };
-        if handle.is_null() { Err(rejected()) } else { Ok(Self { handle, _file: file }) }
+        if handle.is_null() {
+            Err(rejected())
+        } else {
+            Ok(Self {
+                handle,
+                _file: file,
+            })
+        }
     }
 
     fn symbol(&self, name: &std::ffi::CStr) -> HtsResult<*mut c_void> {
@@ -176,6 +224,223 @@ impl Library {
 impl Drop for Library {
     fn drop(&mut self) {
         // SAFETY: we own one dlopen reference. The File drops after dlclose.
-        unsafe { dlclose(self.handle); }
+        unsafe {
+            dlclose(self.handle);
+        }
     }
 }
+
+// jnibwa.h in the same pinned gatk-bwamem-jni release. These symbols use
+// plain C calling conventions and descriptor ownership, not Java objects.
+type OpenIndex = unsafe extern "C" fn(c_int) -> *mut c_void;
+type DestroyIndex = unsafe extern "C" fn(*mut c_void) -> c_int;
+type ContigNames = unsafe extern "C" fn(*mut c_void, *mut usize) -> *mut c_void;
+
+struct MappedIndex {
+    handle: std::ptr::NonNull<c_void>,
+    destroy: DestroyIndex,
+    _library: Library,
+}
+
+// SAFETY: the mapping has no thread affinity. The index's mutex serializes
+// changes to the handle. The library stays loaded until destruction finishes.
+unsafe impl Send for MappedIndex {}
+
+impl Drop for MappedIndex {
+    fn drop(&mut self) {
+        // SAFETY: a mapping is uniquely owned here. A live lease prevents
+        // destruction, and jnibwa_destroyIndex is from the retained library.
+        unsafe {
+            (self.destroy)(self.handle.as_ptr());
+        }
+    }
+}
+
+struct State {
+    index: Option<MappedIndex>,
+    users: usize,
+}
+
+/// A borrowed reference prevents close() during a native operation.
+pub struct IndexLease<'a> {
+    owner: &'a BwaMemIndex,
+    handle: std::ptr::NonNull<c_void>,
+}
+impl IndexLease<'_> {
+    /// The pointer is borrowed. Never free it or use it beyond this lease.
+    pub fn as_ptr(&self) -> *mut c_void {
+        self.handle.as_ptr()
+    }
+}
+impl Drop for IndexLease<'_> {
+    fn drop(&mut self) {
+        self.owner.deRefIndex()
+    }
+}
+
+// jnibwa_getRefContigNames returns a malloc-owned byte buffer. Its capacity
+// includes spare bytes after the last name. Never form a slice over that tail.
+struct RefContigNames {
+    data: std::ptr::NonNull<u8>,
+    size: usize,
+    position: usize,
+}
+impl Drop for RefContigNames {
+    fn drop(&mut self) {
+        unsafe extern "C" {
+            fn free(p: *mut c_void);
+        }
+        // SAFETY: sole owner of the allocation from jnibwa_getRefContigNames.
+        unsafe {
+            free(self.data.as_ptr().cast());
+        }
+    }
+}
+impl RefContigNames {
+    fn take(&mut self, n: usize) -> Option<&[u8]> {
+        let end = self.position.checked_add(n)?;
+        if end > self.size {
+            return None;
+        }
+        // SAFETY: the pinned ABI initializes this prefix, bounded by the count
+        // and the byte length preceding each name. The image must be valid.
+        let bytes = unsafe { std::slice::from_raw_parts(self.data.as_ptr().add(self.position), n) };
+        self.position = end;
+        Some(bytes)
+    }
+    fn nextInt(&mut self) -> Option<usize> {
+        usize::try_from(i32::from_ne_bytes(self.take(4)?.try_into().ok()?)).ok()
+    }
+    fn decode(&mut self) -> Option<Vec<String>> {
+        let n = self.nextInt()?;
+        if n > (self.size - 4) / 4 {
+            return None;
+        }
+        let mut names = Vec::with_capacity(n);
+        for _ in 0..n {
+            let len = self.nextInt()?;
+            names.push(String::from_utf8_lossy(self.take(len)?).into_owned());
+        }
+        Some(names)
+    }
+}
+
+impl BwaMemIndex {
+    /// # Safety
+    /// The image, when present, must be a valid unmodified index produced
+    /// by this exact BWA release. The file must not be changed or truncated
+    /// for as long as a mapping is open. The C parser trusts image contents.
+    pub(crate) unsafe fn openImage(path: &str) -> HtsResult<Self> {
+        use std::os::fd::{FromRawFd, IntoRawFd};
+        let bad = |why: &str| {
+            error(
+                "CouldNotReadImageException",
+                format!("cannot read the image file '{path}': {why}"),
+            )
+        };
+        let unreadable = || bad("is empty or is not readable");
+        let _lock = INDEX_LOCK
+            .lock()
+            .map_err(|_| Failure(69, "BWA index lock unavailable".into()))?;
+        let library = Library::open()?;
+        let mut file = File::open(path).map_err(|_| unreadable())?;
+        let metadata = file.metadata().map_err(|_| unreadable())?;
+        if !metadata.is_file() || metadata.len() == 0 {
+            return Err(unreadable());
+        }
+        file.read_exact(&mut [0]).map_err(|_| unreadable())?;
+        // SAFETY: Library::open pins the library SHA, platform and ABI.
+        let (open, destroy, names): (OpenIndex, DestroyIndex, ContigNames) = unsafe {
+            (
+                std::mem::transmute(library.symbol(c"jnibwa_openIndex")?),
+                std::mem::transmute(library.symbol(c"jnibwa_destroyIndex")?),
+                std::mem::transmute(library.symbol(c"jnibwa_getRefContigNames")?),
+            )
+        };
+        let fd = file.into_raw_fd();
+        // SAFETY: the caller provided an immutable genuine image. The native
+        // function assumes ownership of fd after fstat succeeds.
+        let Some(handle) = std::ptr::NonNull::new(unsafe { open(fd) }) else {
+            // SAFETY: a null result is only returned on fstat failure, before close.
+            drop(unsafe { File::from_raw_fd(fd) });
+            return Err(bad("unable to open bwa-mem index"));
+        };
+        let index = MappedIndex {
+            handle,
+            destroy,
+            _library: library,
+        };
+        let mut size = 0;
+        // SAFETY: the mapped image remains live, and size is writable.
+        let data = unsafe { names(handle.as_ptr(), &mut size) };
+        let malformed = || bad("unable to retrieve reference contig names from bwa-mem index");
+        let data = std::ptr::NonNull::new(data.cast::<u8>()).ok_or_else(malformed)?;
+        let mut buffer = RefContigNames {
+            data,
+            size,
+            position: 0,
+        };
+        let refContigNames = buffer.decode().ok_or_else(malformed)?;
+        Ok(Self {
+            indexImageFile: path.to_owned(),
+            refContigNames,
+            state: Mutex::new(State {
+                index: Some(index),
+                users: 0,
+            }),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+    pub fn isOpen(&self) -> bool {
+        self.lock().index.is_some()
+    }
+    pub fn getReferenceContigNames(&self) -> &[String] {
+        &self.refContigNames
+    }
+    pub fn refIndex(&self) -> HtsResult<IndexLease<'_>> {
+        let mut state = self.lock();
+        let handle = state
+            .index
+            .as_ref()
+            .ok_or_else(|| {
+                exception(
+                    "java.lang.IllegalStateException",
+                    format!("Index image {} has been closed", self.indexImageFile),
+                )
+            })?
+            .handle;
+        state.users = state
+            .users
+            .checked_add(1)
+            .ok_or_else(|| Failure(69, "Too many active BWA leases".into()))?;
+        Ok(IndexLease {
+            owner: self,
+            handle,
+        })
+    }
+    fn deRefIndex(&self) {
+        self.lock().users -= 1;
+    }
+    pub fn close(&self) -> HtsResult<()> {
+        let mut state = self.lock();
+        if state.index.is_some() && state.users != 0 {
+            return Err(exception(
+                "java.lang.IllegalStateException",
+                format!(
+                    "Index image {} can't be closed:  it's in use.",
+                    self.indexImageFile
+                ),
+            ));
+        }
+        drop(state.index.take());
+        Ok(())
+    }
+}
+
+#[path = "BwaMemAligner.rs"]
+pub mod aligner;

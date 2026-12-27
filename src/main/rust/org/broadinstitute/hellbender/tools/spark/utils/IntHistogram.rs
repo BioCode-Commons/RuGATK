@@ -39,6 +39,56 @@ impl IntHistogram {
         self.totalObservations += 1;
         Ok(())
     }
+    // IntHistogram.addObservations(int, long), distinct from the
+    // addObservations(IntHistogram) overload.
+    pub(crate) fn addFrequency(&mut self, value: usize, n: i64) -> HtsResult<()> {
+        if n < 0 {
+            return Err(Failure(
+                3,
+                "java.lang.IllegalArgumentException: nObservations must be non-negative".into(),
+            ));
+        }
+        let bin = value.min(self.counts.len() - 1);
+        self.counts[bin] = self.counts[bin].wrapping_add(n);
+        self.totalObservations = self.totalObservations.wrapping_add(n);
+        Ok(())
+    }
+    pub(crate) fn getNObservations(&self, value: usize) -> HtsResult<i64> {
+        self.counts.get(value).copied().ok_or_else(|| Failure(3,
+            "java.lang.IllegalArgumentException: observedValue must be non-negative, and no more than 1 greater than the maximum tracked observed value".into()))
+    }
+    pub(crate) fn empiricalDistribution(&self, smoothing: i32) -> HtsResult<EmpiricalDistribution> {
+        if smoothing < 0 {
+            return Err(Failure(
+                3,
+                "java.lang.IllegalArgumentException: the smoothing must be zero or positive".into(),
+            ));
+        }
+        // The overflow bin contributes neither counts nor prior mass.
+        let mut counts = self.counts[..self.counts.len() - 1].to_vec();
+        let mut cumulativeCounts = Vec::with_capacity(counts.len());
+        let mut totalCounts = 0.;
+        let mut sum = 0.;
+        let mut sqSum = 0.;
+        for (i, count) in counts.iter_mut().enumerate() {
+            let i = i as i64;
+            *count = count.wrapping_add(i64::from(smoothing));
+            let weighted = count.wrapping_mul(i);
+            sum += weighted as f64;
+            sqSum += weighted.wrapping_mul(i) as f64;
+            totalCounts += *count as f64;
+            cumulativeCounts.push(totalCounts);
+        }
+        let mean = sum / totalCounts;
+        Ok(EmpiricalDistribution {
+            counts,
+            cumulativeCounts,
+            smoothing,
+            inverseTotalCounts: 1. / totalCounts,
+            mean,
+            variance: sqSum / totalCounts - mean * mean,
+        })
+    }
     pub(crate) fn getCDF(self) -> CDF {
         let mut sum = 0i64;
         let cdfFractions = self
@@ -53,6 +103,30 @@ impl IntHistogram {
             cdfFractions,
             nCounts: self.totalObservations,
         }
+    }
+}
+
+pub(crate) struct EmpiricalDistribution {
+    counts: Vec<i64>,
+    cumulativeCounts: Vec<f64>,
+    smoothing: i32,
+    inverseTotalCounts: f64,
+    pub(crate) mean: f64,
+    pub(crate) variance: f64,
+}
+impl EmpiricalDistribution {
+    pub(crate) fn probability(&self, x: i32) -> f64 {
+        if x < 0 {
+            return 0.;
+        }
+        let n = self.counts.get(x as usize).copied().unwrap_or(i64::from(self.smoothing));
+        n as f64 * self.inverseTotalCounts
+    }
+    pub(crate) fn cumulativeProbability(&self, x: i32) -> f64 {
+        if x < 0 {
+            return 0.;
+        }
+        self.cumulativeCounts.get(x as usize).map_or(1., |n| n * self.inverseTotalCounts)
     }
 }
 

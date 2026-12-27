@@ -324,6 +324,13 @@ pub(crate) fn run_sam(
     extra_args: &[Spec<'static>],
     execute: impl FnOnce(&ParsedArguments<'_>) -> HtsResult<()>,
 ) -> ExitCode {
+    run_cli(args, &sam_specs(requires_reference, extra_args), execute)
+}
+
+pub(crate) fn sam_specs(
+    requires_reference: bool,
+    extra_args: &[Spec<'static>],
+) -> Vec<Spec<'static>> {
     let mut specs = ARGS.to_vec();
     for spec in &mut specs {
         match spec.name {
@@ -341,5 +348,5 @@ pub(crate) fn run_sam(
         Spec::new("use-jdk-inflater", "jdk-inflater", true, false),
     ]);
     specs.extend(library::ARGUMENTS.iter().map(|(spec, _)| *spec));
-    run_cli(args, &specs, execute)
+    specs
 }

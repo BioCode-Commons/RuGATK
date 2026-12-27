@@ -12,6 +12,94 @@ pub(crate) fn illegalArgument(message: impl std::fmt::Display) -> Failure {
 }
 
 #[cfg(feature = "jvm-free")]
+pub(crate) fn getValidatedMetadata<'a, M: PartialEq + 'a>(
+    metadata: impl IntoIterator<Item = Option<&'a M>>,
+) -> HtsResult<&'a M> {
+    let mut supplied = metadata.into_iter().flatten();
+    let first = supplied.next()
+        .ok_or_else(|| illegalArgument("At least one collection must be non-null."))?;
+    if supplied.any(|m| m != first) {
+        return Err(illegalArgument("Metadata do not match."));
+    }
+    Ok(first)
+}
+
+#[cfg(feature = "jvm-free")]
+pub(crate) fn validateInputs<'a>(inputs: impl IntoIterator<Item = &'a str>) -> HtsResult<()> {
+    use crate::variant_walker::native::user;
+    use ruhtsjdk::htsjdk::samtools::util::IOUtil;
+    for input in inputs {
+        if input.contains("://") {
+            return Err(Failure(69, "Copy-number plots require local files in this build.".into()));
+        }
+        let path = std::path::Path::new(input);
+        // The File overload defers missing inputs until the collection is read.
+        let Ok(metadata) = path.metadata() else { continue; };
+        if metadata.is_file() && IOUtil::assertFileIsReadable(path).is_err() {
+            return Err(user(format!(
+                "Couldn't read file {}. Error was: The input file cannot be read.  Check the permissions.",
+                std::env::current_dir().map_err(user)?.join(path).display()
+            )));
+        }
+        if metadata.is_dir() && IOUtil::assertDirectoryIsReadable(path).is_err() {
+            return Err(user(std::env::current_dir().map_err(user)?.join(path).display()));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "jvm-free")]
+pub(crate) fn validateAndPrepareOutputDirectories(dirs: &[&std::path::Path]) -> HtsResult<()> {
+    use crate::variant_walker::native::user;
+    use ruhtsjdk::htsjdk::samtools::util::IOUtil;
+    for dir in dirs {
+        let output = std::env::current_dir().map_err(user)?.join(dir);
+        if !output.exists() {
+            std::fs::create_dir_all(&output).map_err(|_| user(format!(
+                "Couldn't write file {} because : The output directory does not exist and could not be created.",
+                output.display()
+            )))?;
+            continue;
+        }
+        let writable = if output.is_dir() {
+            IOUtil::assertDirectoryIsWritable(&output)
+        } else {
+            IOUtil::assertFileIsWritable(&output)
+        };
+        if writable.is_err() {
+            return Err(user(format!(
+                "Couldn't write file {} because : The output directory is not writeable.",
+                output.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "jvm-free")]
+pub(crate) fn getCanonicalPath(file: &std::path::Path) -> HtsResult<String> {
+    use crate::variant_walker::native::user;
+    use std::path::Component;
+    // Java's canonical path can end with components that have not been created yet.
+    let mut absolute = std::env::current_dir().map_err(user)?.join(file);
+    let mut tail = Vec::new();
+    while !absolute.exists() {
+        match absolute.components().next_back() {
+            Some(Component::Normal(name)) => tail.push(Some(name.to_owned())),
+            Some(Component::ParentDir) => tail.push(None),
+            _ => break,
+        }
+        if !absolute.pop() { break; }
+    }
+    let mut result = absolute.canonicalize().map_err(user)?;
+    for component in tail.into_iter().rev() {
+        if let Some(name) = component { result.push(name); }
+        else { result.pop(); }
+    }
+    result.into_os_string().into_string().map_err(|_| user("Invalid UTF-8 path"))
+}
+
+#[cfg(feature = "jvm-free")]
 pub(crate) fn integer(
     args: &rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments,
     name: &str, default: i32,

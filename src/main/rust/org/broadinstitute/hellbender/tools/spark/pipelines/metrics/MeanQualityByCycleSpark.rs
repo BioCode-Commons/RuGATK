@@ -1,9 +1,8 @@
 #![allow(non_snake_case)]
 use crate::{
     failure::{Failure, HtsResult},
-    gatk_spark_tool::GATKSparkTool,
+    gatk_spark_tool::{CycleChart, GATKSparkTool},
     metrics_collector_spark_tool::collectCycleMetrics,
-    metrics_utils::saveResults,
 };
 use ruhtsjdk::htsjdk::samtools::{util::Histogram, SAMRecord};
 use rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments;
@@ -83,6 +82,7 @@ impl HistogramGeneratorPair {
 }
 
 pub(crate) fn runTool(ctx: GATKSparkTool, args: &ParsedArguments) -> HtsResult<()> {
+    let chart = ctx.cycleChart(args);
     let mut pair = HistogramGeneratorPair::default();
     let mut metrics =
         collectCycleMetrics("MeanQualityByCycleSpark", ctx, args, |r| pair.addRead(r))?;
@@ -93,5 +93,8 @@ pub(crate) fn runTool(ctx: GATKSparkTool, args: &ParsedArguments) -> HtsResult<(
                 .getMeanQualityHistogram("MEAN_ORIGINAL_QUALITY"),
         );
     }
-    saveResults(&metrics, args.get("output"))
+    CycleChart::saveResults(chart, &metrics, args, "meanQualityByCycle.R", include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/main/resources/org/broadinstitute/hellbender/tools/spark/pipelines/metrics/meanQualityByCycle.R"
+    )))
 }

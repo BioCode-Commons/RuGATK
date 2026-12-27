@@ -12,6 +12,7 @@ use crate::{
     genotype_gvcfs_header_native::getVCFAnnotationDescriptions,
     gnarly_genotyper_engine::GnarlyGenotyperEngine,
     joint_arguments::dbsnp_argument_collection::{DbsnpArgumentCollection, ARGUMENT, DBSNP_LONG_NAME},
+    one_shot_logger::OneShotLogger,
     reference_context_native::ReferenceContext,
     required_interval_argument_collection::resolveIntervals,
     simple_interval::{Locatable, SimpleInterval},
@@ -169,12 +170,13 @@ fn transformTraversalIntervals(ranges: &[SimpleInterval]) -> HtsResult<Vec<Simpl
     Ok(spanning)
 }
 
+static WARNING: OneShotLogger = OneShotLogger::new("GnarlyGenotyper");
+
 struct GnarlyGenotyper<'a> {
     engine: GnarlyGenotyperEngine,
     vcfWriter: &'a mut dyn VariantContextWriter,
     annotationDatabaseWriter: Option<Box<dyn VariantContextWriter>>,
     outputIntervals: Option<&'a [SimpleInterval]>,
-    warned: bool,
 }
 impl GnarlyGenotyper<'_> {
     fn apply(&mut self, vc: VariantContext) -> HtsResult<()> {
@@ -197,10 +199,8 @@ impl GnarlyGenotyper<'_> {
             return Ok(());
         }
         if !vc.hasAttribute(RAW_QUAL_APPROX_KEY) {
-            if !self.warned && warnEnabled() {
-                eprintln!("WARN  GnarlyGenotyper - At least one variant cannot be genotyped because it is missing the QUALapproxkey assigned by the ReblockGVCFs tool. GnarlyGenotyper output may be empty.");
-                self.warned = true;
-            }
+            WARNING.warn(warnEnabled(),
+                "At least one variant cannot be genotyped because it is missing the QUALapproxkey assigned by the ReblockGVCFs tool. GnarlyGenotyper output may be empty.");
             return Ok(());
         }
         let mut raw = self
@@ -309,7 +309,6 @@ fn execute(args: &ParsedArguments) -> HtsResult<()> {
         outputIntervals: (limited
             && enabled(args, "only-output-calls-starting-in-intervals", false))
         .then_some(&intervals),
-        warned: false,
     };
     let status = (|| {
         tool.vcfWriter.writeHeader(&header).map_err(writerError)?;

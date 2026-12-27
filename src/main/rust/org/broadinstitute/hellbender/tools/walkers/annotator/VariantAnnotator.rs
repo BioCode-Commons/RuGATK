@@ -16,7 +16,7 @@ use ruhtsjdk::htsjdk::{
     io::HtsPath,
     variant::{
         variantcontext::{writer::VariantContextWriter, VariantContext as VC, VariantContextBuilder as Builder},
-        vcf::{VCFContigHeaderLine, VCFHeader, VCFHeaderFields, VCFMetadataLine as Line, VCFStandardHeaderLines},
+        vcf::{VCFHeader, VCFMetadataLine as Line, VCFStandardHeaderLines},
     },
 };
 use rupicard_barclay::argparser::command_line_argument_parser::{ArgumentSpec as Spec, ParsedArguments};
@@ -177,16 +177,10 @@ impl VariantAnnotator {
         if let Some(context) = context {
             let reference = HtsPath::new(args.get("reference").ok_or("Missing reference")?).map_err(user)?;
             lines = crate::vcf_utils_native::updateHeaderContigLines(lines, &reference, context.getSequenceDictionary()?, false)?;
+        } else if let Some(dictionary) = walker.getBestAvailableSequenceDictionary() {
+            lines = crate::vcf_utils_native::updateHeaderContigLines(lines, None, dictionary, false)?;
         } else {
             lines.retain(|l| !matches!(l, Line::Contig(_)) && l.getKey() != "reference");
-            if let Some(dictionary) = walker.getBestAvailableSequenceDictionary() {
-                for record in dictionary.getSequences() {
-                    let mut fields = VCFHeaderFields::new();
-                    fields.insert("ID", record.getSequenceName().ok_or("Unnamed contig")?);
-                    fields.insert("length", record.getSequenceLength().to_string());
-                    lines.push(VCFContigHeaderLine::fromFields(fields, record.getSequenceIndex()).map_err(internal)?.into());
-                }
-            }
         }
         VCFHeader::fromMetaDataAndSamples(lines, input.getGenotypeSamples().to_vec()).map_err(internal)
     }

@@ -8,6 +8,12 @@ use crate::{
 use ruhtsjdk::htsjdk::io::{HtsPath, IOPath};
 
 pub(crate) trait ReferenceWalker {
+    fn initializeFeatures(
+        &mut self,
+        _reference: &ruhtsjdk::htsjdk::samtools::SAMSequenceDictionary,
+    ) -> HtsResult<()> {
+        Ok(())
+    }
     fn onTraversalStart(&mut self) -> HtsResult<()> {
         Ok(())
     }
@@ -37,7 +43,9 @@ pub(crate) fn traverse(
     let mut reference =
         ReferenceContext::new(path.toPath().map_err(crate::variant_walker::native::user)?)?;
     let result = (|| {
-        let ranges = intervals.getTraversalParameters(reference.getSequenceDictionary()?)?;
+        let dictionary = reference.getSequenceDictionary()?;
+        walker.initializeFeatures(dictionary)?;
+        let ranges = intervals.getTraversalParameters(dictionary)?;
         walker.onTraversalStart()?;
         for interval in ranges {
             let mut locus = i64::from(interval.getStart());

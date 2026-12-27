@@ -3,7 +3,7 @@
 #[cfg(feature = "jdk-math")]
 use crate::pairhmm::jdk_math::JdkMath;
 
-#[cfg(feature = "jdk-math")]
+#[cfg(any(feature = "jdk-math", feature = "jvm-free"))]
 pub(crate) fn qual_to_error_prob_log10(quality: u8) -> f64 {
     -0.1 * f64::from(quality)
 }

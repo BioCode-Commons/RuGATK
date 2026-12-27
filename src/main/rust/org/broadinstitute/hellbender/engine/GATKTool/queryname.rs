@@ -48,10 +48,7 @@ pub(crate) fn unsupported(message: &str) -> Failure {
 // Barclay serializes explicitly set fields in declaration order, then the defaults.
 // None denotes a field with no default string in the @PG CL attribute.
 pub(crate) fn getCommandLine(tool: &str, args: &ParsedArguments<'_>) -> String {
-    getCommandLineWith(
-        tool,
-        args,
-        &[
+    let declarations = &[
             ("unmapped-sam", None),
             ("output", None),
             ("bqsr-recal-file", None),
@@ -124,8 +121,45 @@ pub(crate) fn getCommandLine(tool: &str, args: &ParsedArguments<'_>) -> String {
             ("disable-bam-index-caching", Some("false")),
             ("sites-only-vcf-output", Some("false")),
             ("tmp-dir", None),
-        ],
-    )
+        ];
+    if matches!(tool, "AddFlowBaseQuality" | "AddFlowSNVQuality" | "FlowFeatureMapper") {
+        use crate::flow_based_argument_collection_native::FlowBasedArgumentCollection;
+        let mut flow = vec![("output", None)];
+        let bands;
+        if tool == "FlowFeatureMapper" {
+            use crate::flow_feature_mapper::FlowFeatureMapper;
+            flow.extend(FlowFeatureMapper::ARGUMENTS.iter().map(|(s, d)| (s.name, *d)));
+            flow.push(("emit-ref-confidence", Some("NONE")));
+            bands = (1..=60).chain([70,80,90,99]).map(|x| x.to_string()).collect::<Vec<_>>();
+            if args.values("gvcf-gq-bands").is_empty() {
+                flow.extend(bands.iter().map(|s| ("gvcf-gq-bands", Some(s.as_str()))));
+            } else { flow.push(("gvcf-gq-bands", None)); }
+            flow.extend([("floor-blocks",Some("false")),("include-qc-failed-reads",Some("false"))]);
+        }
+        if tool == "AddFlowBaseQuality" {
+            flow.extend([
+                ("minimal-error-rate", Some("0.001")),
+                ("maximal-quality-score", Some("93")),
+                ("replace-quality-mode", Some("false")),
+            ]);
+        }
+        flow.extend(FlowBasedArgumentCollection::ARGUMENTS.iter().map(|(s, d)| (s.name, *d)));
+        if tool == "AddFlowSNVQuality" {
+            flow.extend([
+                ("max-phred-score", Some("NaN")),
+                ("keep-supplementary-alignments", Some("true")),
+                ("include-qc-failed-read", Some("true")),
+                ("snvq-mode", Some("Geometric")),
+                ("output-quality-attribute", None),
+                ("debug-read-name", None),
+                ("debug-collect-stats-into", None),
+            ]);
+        }
+        flow.extend(declarations.iter().copied().skip_while(|(key, _)| *key != "intervals"));
+        getCommandLineWithSpecialArguments(tool, args, &flow, true)
+    } else {
+        getCommandLineWith(tool, args, declarations)
+    }
 }
 
 pub(crate) fn getCommandLineWith(
@@ -171,7 +205,11 @@ pub(crate) fn getCommandLineWithPlugins(
         ("version", Some("false")),
         ("showHidden", Some("false")),
     ];
-    if specialArgumentsFirst {
+    if specialArgumentsFirst || matches!(
+        tool,
+        "PrintReads" | "UnmarkDuplicates" | "AddOriginalAlignmentTags"
+            | "FixMisencodedBaseQualityReads" | "RevertBaseQualityScores"
+    ) {
         leading.rotate_left(2);
     }
     for (key, default) in declarations.iter().copied().chain(leading).chain([
@@ -285,6 +323,15 @@ pub(crate) fn getCommandLineWithPlugins(
                         | "down-sample-size"
                         | "shard-size"
                         | "ref-base-quality"
+                        | "maximal-quality-score"
+                        | "snv-identical-bases"
+                        | "snv-identical-bases-after"
+                        | "surrounding-median-quality-size"
+                        | "surrounding-mean-quality-size"
+                        | "gvcf-gq-bands"
+                        | "flow-quantization-bins"
+                        | "flow-probability-scaling-factor"
+                        | "flow-order-cycle-length"
                         | "preserve-qscores-less-than"
                         | "quantize-quals"
                         | "static-quantized-quals"
@@ -311,6 +358,12 @@ pub(crate) fn getCommandLineWithPlugins(
                     "histogram-plot-deviations-tolerance"
                         | "het-to-hom-ratio"
                         | "global-qscore-prior"
+                        | "minimal-error-rate"
+                        | "max-phred-score"
+                        | "limit-score"
+                        | "min-score"
+                        | "max-score"
+                        | "flow-fill-empty-bins-value"
                         | "ambig-filter-frac"
                         | "max-soft-clipped-ratio"
                         | "max-soft-clipped-leading-trailing-ratio"
@@ -439,6 +492,8 @@ pub(crate) fn createSAMWriterAt(
             | "UnmarkDuplicates"
             | "AddOriginalAlignmentTags"
             | "ReadAnonymizer"
+            | "AddFlowBaseQuality"
+            | "AddFlowSNVQuality"
             | "SplitNCigarReads"
             | "FixMisencodedBaseQualityReads"
             | "ClipReads"

@@ -101,6 +101,20 @@ impl Drop for TemporaryFiles {
 }
 impl TemporaryFiles {
     pub(crate) fn create(tmp: Option<&Path>) -> HtsResult<Self> {
+        Self::createTempDirectory(tmp, |id| format!("gatk-annotation-{}-{id}", std::process::id()))
+    }
+
+    pub(crate) fn createModelDirectory() -> HtsResult<Self> {
+        Self::createTempDirectory(None, |id| {
+            let nonce = ((std::process::id() as u64) << 32) | id;
+            format!("NVScoreVariants_models{nonce}")
+        })
+    }
+
+    pub(crate) fn createTempDirectory(
+        tmp: Option<&Path>,
+        name: impl Fn(u64) -> String,
+    ) -> HtsResult<Self> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SEQUENCE: AtomicU64 = AtomicU64::new(0);
         // OpenJDK on Linux defaults java.io.tmpdir to /tmp even when the
@@ -118,11 +132,7 @@ impl TemporaryFiles {
             builder.mode(0o700);
         }
         for _ in 0..1000 {
-            let directory = root.join(format!(
-                "gatk-annotation-{}-{}",
-                std::process::id(),
-                SEQUENCE.fetch_add(1, Ordering::Relaxed)
-            ));
+            let directory = root.join(name(SEQUENCE.fetch_add(1, Ordering::Relaxed)));
             match builder.create(&directory) {
                 Ok(()) => {
                     return Ok(Self {
@@ -146,6 +156,37 @@ impl TemporaryFiles {
         self.files.push(path.clone());
         path
     }
+    /// Files.createTempDirectory uses the JVM's cached startup temporary
+    /// root even when File.createTempFile has been redirected by --tmp-dir.
+    /// Keep rename semantics across mounts, including the EXDEV failure.
+    pub(crate) fn moveResource(
+        &mut self,
+        source: &Path,
+        directory: &mut Self,
+        name: &str,
+    ) -> HtsResult<()> {
+        if Path::new(name).file_name() != Some(OsStr::new(name)) {
+            return Err(internal("Expected a resource basename"));
+        }
+        let index = self.files.iter().position(|p| p == source)
+            .ok_or_else(|| internal("Unknown temporary resource"))?;
+        let target = directory.directory.join(name);
+        if fs::rename(source, &target).is_err() {
+            return Err(user(format!(
+                "Error moving {} to {}",
+                absolute(source)?.display(),
+                absolute(&directory.directory)?.display()
+            )));
+        }
+        self.files.swap_remove(index);
+        directory.files.push(target);
+        Ok(())
+    }
+
+    pub(crate) fn directory(&self) -> &Path {
+        &self.directory
+    }
+
     pub(crate) fn writeTempResource(
         &mut self,
         prefix: &str,

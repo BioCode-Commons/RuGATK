@@ -12,6 +12,24 @@ use ruhtsjdk::htsjdk::variant::variantcontext::{
 };
 use std::collections::HashMap;
 
+/// GenotypeMergeType from GATKVariantContextUtils.java.
+#[allow(non_camel_case_types)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GenotypeMergeType {
+    UNIQUIFY,
+    PRIORITIZE,
+    UNSORTED,
+    REQUIRE_UNIQUE,
+}
+
+pub fn mergedSampleName(trackName: &str, sampleName: &str, uniquify: bool) -> String {
+    if uniquify {
+        format!("{sampleName}.{trackName}")
+    } else {
+        sampleName.to_owned()
+    }
+}
+
 const SUM_GL_THRESH_NOCALL: f64 = -0.1;
 
 /// Equivalent to testing the values of createAlleleMapping, without allocating
@@ -1062,6 +1080,30 @@ pub(crate) fn simpleMerge(vcs: &[VariantContext]) -> HtsResult<Option<VariantCon
     builder.makeOwned().map(Some).map_err(failure)
 }
 
+#[path = "gq.rs"]
+mod gq;
+pub use gq::calculateGQFromPLs;
+
+/// Rightmost call overlapping one locus. Equal starts retain input order.
+#[cfg(feature = "jvm-free")]
+pub fn getOverlappingVariantContext<'v>(
+    contig: &str,
+    position: i32,
+    maybeOverlapping: &'v [VariantContext],
+) -> Option<&'v VariantContext> {
+    let mut overlaps: Option<&VariantContext> = None;
+    for vc in maybeOverlapping {
+        if vc.getContig() == contig
+            && vc.getStart() <= position
+            && vc.getEnd() >= position
+            && overlaps.is_none_or(|old| vc.getStart() > old.getStart())
+        {
+            overlaps = Some(vc);
+        }
+    }
+    overlaps
+}
+
 /// Index the first allele list in the second after extending shorter REF
 /// representations. createAlleleMapping omits the REF entry and any symbolic
 /// ALT that cannot be extended. Java therefore uses a null key in both cases.
@@ -1127,4 +1169,25 @@ pub fn alleleIndices(alleles1: &[Allele], alleles2: &[Allele]) -> HtsResult<Vec<
         .iter()
         .map(|a| commonToIndex2.get(&a.as_deref()).copied())
         .collect())
+}
+
+/// GATK's biallelic splitter returns a singleton containing the original
+/// record. Keep that path borrowed to avoid touching lazy genotypes.
+#[cfg(all(feature="jvm-free",not(feature="htsjdk-jni")))]
+pub fn splitVariantContextToEvents(
+    vc: &VariantContext,
+    trimLeft: bool,
+    genotypeAssignmentMethod: GenotypeAssignmentMethod,
+    keepOriginalChrCounts: bool,
+) -> HtsResult<Vec<crate::haplotype_event_native::Event>> {
+    use crate::haplotype_event_native::Event;
+    if !vc.isVariant() {
+        return Ok(Vec::new());
+    }
+    if vc.isBiallelic() {
+        return Ok(vec![Event::ofWithoutAttributes(vc)?]);
+    }
+    splitVariantContextToBiallelics(
+        vc.clone(), trimLeft, genotypeAssignmentMethod, keepOriginalChrCounts,
+    )?.iter().map(Event::ofWithoutAttributes).collect()
 }

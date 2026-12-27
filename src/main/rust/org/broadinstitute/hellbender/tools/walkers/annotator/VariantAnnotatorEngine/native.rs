@@ -389,3 +389,7 @@ impl<W: FnMut(&str)> Annotations for VariantAnnotatorEngine<'_, W> {
         }
     }
 }
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "reads.rs"]
+pub mod reads;

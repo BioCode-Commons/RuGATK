@@ -1,4 +1,13 @@
 //! Simple indel, SNP, SNP mask and sample-IUPAC rules of FastaAlternateReferenceMaker.
+#[cfg(feature = "jvm-free")]
+#[path = "FastaAlternateReferenceMaker/native.rs"]
+mod jvm_free;
+#[cfg(feature = "jvm-free")]
+pub use jvm_free::{run, run_cli, run_os};
+#[cfg(not(feature = "jvm-free"))]
+pub use legacy::{run, run_cli};
+#[cfg(not(feature = "jvm-free"))]
+mod legacy {
 use crate::{
     base_utils::basesToIUPAC,
     fasta_reference_maker::{generate, Args, Dictionary, FastaError, Traversal},
@@ -336,4 +345,5 @@ pub fn run(args: &[String]) -> Result<(), String> {
 
 pub fn run_cli(args: &[String]) -> ExitCode {
     FastaError::exit_status(generate_alternate(args))
+}
 }

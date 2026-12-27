@@ -106,8 +106,7 @@ fn execute(args:&ParsedArguments<'_>)->HtsResult<()> {
         VariantWalkerBase::new(args,&mut Vec::new())?
     };
     let input=walker.getHeaderForVariants();
-    let mut samples=input.getGenotypeSamples().to_vec();
-    samples.sort_by(|left,right|left.encode_utf16().cmp(right.encode_utf16()));
+    let samples=crate::vcf_utils_native::getSortedSampleSetForHeader(input).to_vec();
     let lines=updateHeaderContigLines(createVCFHeaderLineList(input,args)?,&reference,
         bases.getSequenceDictionary()?,enabled(args,"suppress-reference-path",false))?;
     let header=VCFHeader::fromMetaDataAndSamples(lines,samples).map_err(internal)?;

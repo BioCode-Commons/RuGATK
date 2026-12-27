@@ -61,7 +61,57 @@ pub(crate) struct GATKSparkTool<'a> {
     pub(crate) filters: Vec<(Filter<'a>, bool)>,
 }
 
+/// Argument values that have to survive once the reads are consumed.
+pub(crate) struct CycleChart<'a> {
+    pub(crate) output: &'a str,
+    pub(crate) subtitle: String,
+}
+
+impl CycleChart<'_> {
+    pub(crate) fn saveResults<K: ruhtsjdk::htsjdk::samtools::metrics::MetricHistogramKey>(
+        chart: Option<Self>,
+        metrics: &ruhtsjdk::htsjdk::samtools::metrics::MetricsFile<K>,
+        args: &ParsedArguments,
+        name: &'static str,
+        script: &'static [u8],
+    ) -> HtsResult<()> {
+        use crate::r_script_executor::RScriptExecutor;
+        // The metrics file is committed even if the subsequent R command fails.
+        crate::metrics_utils::saveResults(metrics, args.get("output"))?;
+        let Some(chart) = chart else { return Ok(()); };
+        // All three Java saveResults methods check the histogram list itself.
+        // A table with metrics rows but no histograms does not produce a chart.
+        if metrics.getAllHistograms().is_empty() {
+            if !matches!(args.get("verbosity"), Some("ERROR" | "FATAL" | "OFF")) {
+                eprintln!("No valid bases found in input file.");
+            }
+            return Ok(());
+        }
+        let mut executor = RScriptExecutor::new();
+        executor.addScript(name, script);
+        executor.addArgs([
+            args.get("output").ok_or("Missing metrics output")?.to_owned(),
+            rupicard_jdk::java::io::file::absolute(Path::new(chart.output)).map_err(user)?,
+            args.get("input").ok_or("Missing reads")?.to_owned(),
+            chart.subtitle,
+        ]);
+        executor.exec(args.get("tmp-dir").map(Path::new))
+            .map_err(RScriptExecutor::messageOnly)?;
+        Ok(())
+    }
+}
+
 impl<'a> GATKSparkTool<'a> {
+    pub(crate) fn cycleChart<'b>(&self, args: &'b ParsedArguments) -> Option<CycleChart<'b>> {
+        let output = args.get("chart")?;
+        let groups = self.reads.as_ref()?.getHeader().getReadGroups();
+        let subtitle = match groups {
+            [one] => one.getLibrary().unwrap_or_default().to_owned(),
+            _ => String::new(),
+        };
+        Some(CycleChart { output, subtitle })
+    }
+
     fn getReferenceWindowFunction() -> IdentityFunction {
         IDENTITY_FUNCTION
     }
@@ -339,6 +389,11 @@ fn instanceMain(tool: &str, argv: &[impl AsRef<OsStr>]) -> HtsResult<()> {
         .parseArguments(&raw)
         .map_err(|e| Failure(1, e.message))?;
     crate::command_line_program_native::checkTempDir(args.get("tmp-dir"))?;
+    if chartMetrics && args.has("chart") {
+        crate::script_executor::ScriptExecutor::checkIfRunningInGatkLiteDocker(
+            "Generating a chart file requires R, which is not available in the GATK Lite Docker image."
+        ).map_err(crate::r_script_executor::RScriptExecutor::messageOnly)?;
+    }
     let program = crate::spark_command_line_program::SparkCommandLineProgram::new(tool, &args);
     program.doWork(&args, |context| {
         let initialize = |defaults| GATKSparkTool::initializeInputs(context, &args, defaults);
@@ -420,12 +475,6 @@ fn instanceMain(tool: &str, argv: &[impl AsRef<OsStr>]) -> HtsResult<()> {
             let defaults = crate::insert_size_metrics_collector::getDefaultReadFilters();
             let ctx = initialize(defaults)?;
             return crate::collect_insert_size_metrics_spark::runTool(ctx, &args, input);
-        }
-        if chartMetrics && args.has("chart") {
-            return Err(Failure(
-                69,
-                "The local Spark metrics implementation does not support R charts.".into(),
-            ));
         }
         let defaults = match tool {
             "PileupSpark" => crate::pileup_spark::getDefaultReadFilters(),

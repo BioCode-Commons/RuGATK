@@ -87,6 +87,13 @@ impl SampleEvidenceLikelihoods {
     }
     pub fn filterPoorlyModeledEvidence(
         &mut self,
+        log10MinTrueLikelihood: impl FnMut(usize) -> crate::failure::HtsResult<f64>,
+    ) -> crate::failure::HtsResult<()> {
+        self.filterPoorlyModeledEvidenceForReads(None, log10MinTrueLikelihood)
+    }
+    pub(crate) fn filterPoorlyModeledEvidenceForReads(
+        &mut self,
+        reads: Option<&[ruhtsjdk::htsjdk::samtools::SAMRecord]>,
         mut log10MinTrueLikelihood: impl FnMut(usize) -> crate::failure::HtsResult<f64>,
     ) -> crate::failure::HtsResult<()> {
         if self.values.is_empty() {
@@ -97,6 +104,19 @@ impl SampleEvidenceLikelihoods {
         for (r, &read) in self.evidence.iter().enumerate() {
             if self.maximumLikelihoodOverAllAlleles(r) < log10MinTrueLikelihood(read)? {
                 remove.push(r);
+            }
+        }
+        if let Some(reads) = reads {
+            use crate::haplotype_caller_genotyping_debugger::HaplotypeCallerGenotypingDebugger as Debug;
+            use rupicard_jdk::java::lang::double;
+            for &idx in &remove {
+                if Debug::isEnabled() {
+                    let read = self.evidence[idx];
+                    let name = reads[read].getReadName().unwrap_or("null");
+                    let max = double::toString(self.maximumLikelihoodOverAllAlleles(idx));
+                    let threshold = double::toString(log10MinTrueLikelihood(read)?);
+                    Debug::println(&format!("disqualified read: {idx} {name} with max likelihood {max} and threshold {threshold}"));
+                }
             }
         }
         self.removeEvidenceByIndex(&remove);

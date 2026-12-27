@@ -66,7 +66,7 @@ pub struct Transitions {
     pub deletionToDeletion: f64,
 }
 
-pub fn qualToTransProbs(insQual: u8, delQual: u8, gcp: u8) -> HtsResult<Transitions> {
+fn validateQualities(insQual: u8, delQual: u8, gcp: u8) -> HtsResult<()> {
     for (val, text) in [
         (insQual, "insert quality cannot less than 0"),
         (delQual, "deletion quality cannot be less than 0"),
@@ -79,6 +79,11 @@ pub fn qualToTransProbs(insQual: u8, delQual: u8, gcp: u8) -> HtsResult<Transiti
             ));
         }
     }
+    Ok(())
+}
+
+pub fn qualToTransProbs(insQual: u8, delQual: u8, gcp: u8) -> HtsResult<Transitions> {
+    validateQualities(insQual, delQual, gcp)?;
     let hi = insQual.max(delQual) as usize;
     let lo = insQual.min(delQual) as usize;
     let gap = ERRORS[gcp as usize];
@@ -88,6 +93,44 @@ pub fn qualToTransProbs(insQual: u8, delQual: u8, gcp: u8) -> HtsResult<Transiti
         matchToInsertion: ERRORS[insQual as usize],
         insertionToInsertion: gap,
         matchToDeletion: ERRORS[delQual as usize],
+        deletionToDeletion: gap,
+    })
+}
+
+// Log10PairHMM reads log-space transitions. Taking the logarithm of
+// MATCH would add a second rounding operation absent from GATK.
+pub(crate) fn qualToProbLog10(qual: u8) -> HtsResult<f64> {
+    static CACHE: LazyLock<[f64; MAX_QUAL + 1]> =
+        LazyLock::new(|| std::array::from_fn(|i| log10(1.0 - ERRORS[i])));
+    CACHE.get(qual as usize).copied().ok_or_else(|| {
+        exception(
+            "java.lang.ArrayIndexOutOfBoundsException",
+            format!("Index {qual} out of bounds for length {}", CACHE.len()),
+        )
+    })
+}
+
+pub(crate) fn qualToTransProbsLog10(insQual: u8, delQual: u8, gcp: u8) -> HtsResult<Transitions> {
+    use crate::quality_utils::qual_to_error_prob_log10;
+    static LOG_MATCH: LazyLock<Vec<f64>> = LazyLock::new(|| {
+        let mut values = Vec::with_capacity((MAX_GAP + 1) * (MAX_GAP + 2) / 2);
+        for i in 0..=MAX_GAP {
+            for j in 0..=i {
+                values.push(matchToMatchLog10(i, j, pow10, log10));
+            }
+        }
+        values
+    });
+    validateQualities(insQual, delQual, gcp)?;
+    let hi = insQual.max(delQual) as usize;
+    let lo = insQual.min(delQual) as usize;
+    let gap = qual_to_error_prob_log10(gcp);
+    Ok(Transitions {
+        matchToMatch: LOG_MATCH[hi * (hi + 1) / 2 + lo],
+        indelToMatch: qualToProbLog10(gcp)?,
+        matchToInsertion: qual_to_error_prob_log10(insQual),
+        insertionToInsertion: gap,
+        matchToDeletion: qual_to_error_prob_log10(delQual),
         deletionToDeletion: gap,
     })
 }

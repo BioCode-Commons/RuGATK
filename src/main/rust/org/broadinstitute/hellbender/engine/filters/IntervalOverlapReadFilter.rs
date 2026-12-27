@@ -61,20 +61,27 @@ pub(crate) fn test(
 pub(crate) mod native {
     use crate::{
         failure::{Failure, HtsResult},
+        one_shot_logger::OneShotLogger,
         read_walker_native::{intervals, mapped},
     };
     use ruhtsjdk::htsjdk::samtools::{QueryInterval, SAMRecord, SAMSequenceDictionary};
-    use std::sync::{Once, OnceLock};
+    use std::sync::OnceLock;
 
     pub(crate) struct IntervalOverlapReadFilter<'a> {
         strings: &'a [String],
-        warning: Option<Once>,
+        warning: OneShotLogger,
+        warn: bool,
         detector: OnceLock<(Vec<QueryInterval>, bool)>,
     }
 
     impl<'a> IntervalOverlapReadFilter<'a> {
         pub(crate) fn new(strings: &'a [String], warn: bool) -> Self {
-            Self { strings, warning: warn.then(Once::new), detector: OnceLock::new() }
+            Self {
+                strings,
+                warning: OneShotLogger::new("IntervalOverlapReadFilter"),
+                warn,
+                detector: OnceLock::new(),
+            }
         }
 
         // Initialize only after all earlier filters have admitted a read.
@@ -84,9 +91,7 @@ pub(crate) mod native {
             if let Some(detector) = self.detector.get() {
                 return Ok(detector);
             }
-            if let Some(warning) = &self.warning {
-                warning.call_once(|| eprintln!("You are using the IntervalOverlapReadFilter to subset your input, this is a very slow operation and it will usually be preferable to use the '-L' command or provide an interval list file for a sorted and indexed input file"));
-            }
+            self.warning.warn(self.warn, "You are using the IntervalOverlapReadFilter to subset your input, this is a very slow operation and it will usually be preferable to use the '-L' command or provide an interval list file for a sorted and indexed input file");
             // ReadFilterNegate leaves the underlying filter's header unset.
             if inverted {
                 return Err(Failure(3, "java.lang.NullPointerException: Cannot invoke \"htsjdk.samtools.SAMFileHeader.getSequenceDictionary()\" because \"this.samHeader\" is null".into()));
@@ -101,7 +106,7 @@ pub(crate) mod native {
                 return Ok(*unmapped);
             }
             // Merged closed intervals are sorted and disjoint per contig.
-            let index = read.getReferenceIndex().map_err(|e| Failure(3, e.to_string()))?;
+            let index = dict.getSequenceIndex(read.getReferenceName());
             let start = read.getAlignmentStart();
             let i = ranges.partition_point(|iv| {
                 iv.referenceIndex < index || iv.referenceIndex == index && iv.end < start

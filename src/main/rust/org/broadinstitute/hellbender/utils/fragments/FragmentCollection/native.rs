@@ -43,3 +43,37 @@ pub(crate) fn create(
     }
     Ok(())
 }
+
+/// FragmentCollection.create(List<GATKRead>), restricted to the indices
+/// consumed by cleanOverlappingReadPairs. Unlike the ReadPileup overload,
+/// the incoming records must already be ordered by alignment start.
+pub(crate) fn createFromReads(
+    reads: &[ruhtsjdk::htsjdk::samtools::SAMRecord],
+) -> HtsResult<Vec<(usize, usize)>> {
+    use crate::{queryname_sam::sam_error, read_walker_native::library::mate_unmapped};
+    let mut pending = HashMap::new();
+    let mut pairs = Vec::new();
+    let mut last = -1;
+    for (i, read) in reads.iter().enumerate() {
+        let start = read.getAlignmentStart();
+        if start < last {
+            return Err(exception("java.lang.IllegalArgumentException", format!(
+                "FragmentUtils.create assumes that the incoming objects are ordered by SAMRecord alignment start, but saw a read {} with alignment start {start} before the previous start {last}",
+                read.getReadName().unwrap_or("null")
+            )));
+        }
+        last = start;
+        if !read.getReadPairedFlag() || mate_unmapped(read)
+            || read.getMateAlignmentStart() > read.getAlignmentEnd().map_err(sam_error)?
+        {
+            continue;
+        }
+        let name = read.getReadName();
+        if let Some(j) = pending.remove(&name) {
+            pairs.push((j, i));
+        } else {
+            pending.insert(name, i);
+        }
+    }
+    Ok(pairs)
+}

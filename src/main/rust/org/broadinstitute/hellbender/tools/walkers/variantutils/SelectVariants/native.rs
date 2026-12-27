@@ -25,7 +25,7 @@ use ruhtsjdk::htsjdk::{
             VariantContext as VC, VariantContextBuilder as Builder, VariantContextUtils,
         },
         vcf::{
-            VCFContigHeaderLine, VCFHeader, VCFHeaderFields, VCFHeaderLineCount as Count,
+            VCFHeader, VCFHeaderLineCount as Count,
             VCFHeaderLineType as Type, VCFInfoHeaderLine, VCFMetadataLine as Line,
             VCFStandardHeaderLines, VCFUtils,
         },
@@ -220,7 +220,7 @@ fn createSampleNameInclusionList(
     args: &ParsedArguments,
     header: &VCFHeader,
 ) -> HtsResult<(Vec<String>, bool)> {
-    let input = header.getGenotypeSamples();
+    let input = crate::vcf_utils_native::getSortedSampleSetForHeader(header);
     let mut missing = Vec::new();
     let mut samples = Vec::new();
     for name in args.values("sample-name") {
@@ -249,7 +249,7 @@ fn createSampleNameInclusionList(
     let exclude = args.values("exclude-sample-name");
     let excluded = filterCollectionByExpressions(input, args.values("exclude-sample-expressions"))?;
     samples.retain(|name| !exclude.contains(name) && !excluded.contains(name));
-    samples.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+    if !all { samples.sort_unstable_by(|a, b| a.encode_utf16().cmp(b.encode_utf16())); }
     let noSamplesSpecified = all && exclude.is_empty() && excluded.is_empty();
     if samples.is_empty() && !noSamplesSpecified {
         return Err(user("All samples requested to be included were also requested to be excluded."));
@@ -384,14 +384,9 @@ impl SelectVariants {
                 lines, &reference, dictionary, flag("suppress-reference-path"),
             )?;
         } else if let Some(dictionary) = input.getSequenceDictionary().map_err(internal)? {
-            lines.retain(|l| !matches!(l,Line::Contig(_)) && l.getKey() != "reference");
-            for record in dictionary.getSequences() {
-                let mut fields = VCFHeaderFields::new();
-                fields.insert("ID", record.getSequenceName().ok_or("Unnamed contig")?);
-                fields.insert("length", record.getSequenceLength().to_string());
-                lines.push(VCFContigHeaderLine::fromFields(fields, record.getSequenceIndex())
-                    .map_err(internal)?.into());
-            }
+            lines = crate::vcf_utils_native::updateHeaderContigLines(
+                lines, None, &dictionary, flag("suppress-reference-path"),
+            )?;
         }
         let header = VCFHeader::fromMetaDataAndSamples(lines, samples.clone()).map_err(internal)?;
         let state = Self {

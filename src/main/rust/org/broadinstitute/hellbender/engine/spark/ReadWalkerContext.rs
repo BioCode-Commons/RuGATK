@@ -56,7 +56,7 @@ impl ReadReferenceContext<'_> {
     pub fn getBases(&mut self) -> HtsResult<Cow<'_, [u8]>> {
         match (self.interval, self.reference.as_deref_mut()) {
             (Some(loc), Some(reference)) => {
-                reference.getBases(loc.getContig(), loc.getStart(), loc.getEnd())
+                crate::basic_reference::BasicReference::getBases(reference, loc)
             }
             _ => Ok(Cow::Borrowed(&[])),
         }

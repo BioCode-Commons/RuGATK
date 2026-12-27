@@ -3,7 +3,7 @@
 use crate::{
     compare_matrix::{dimension, out_of_bounds, CompareMatrix},
     failure::{Failure, HtsResult},
-    read_walker_native::open_reader,
+    picard_command_line_program::{self as picard, PicardCommandLineProgram},
 };
 use ruhtsjdk::htsjdk::{
     io::{HtsPath, IOPath},
@@ -22,11 +22,15 @@ use std::{ffi::OsStr, fmt::Display, path::Path, process::ExitCode};
 
 const OPTIONS: &[Spec<'static>] = &[
     Spec::new("output", "O", false, false),
-    Spec::new("reference", "R", false, false),
     Spec::new("static-quantized-quals", "", false, true),
     Spec::new("round-down-quantized", "", true, false),
     Spec::new("throw-on-diff", "", true, false),
-    Spec::new("VALIDATION_STRINGENCY", "", false, false),
+    picard::VALIDATION_STRINGENCY,
+    picard::COMPRESSION_LEVEL,
+    picard::MAX_RECORDS_IN_RAM,
+    picard::CREATE_INDEX,
+    picard::CREATE_MD5_FILE,
+    picard::REFERENCE_SEQUENCE,
     Spec::new("QUIET", "", true, false),
     Spec::new("verbosity", "verbosity", false, false),
     Spec::new("tmp-dir", "", false, false),
@@ -62,41 +66,35 @@ fn read_failure(error: SamReaderError) -> Failure {
 fn open_input(
     input: &str,
     reference: Option<&Path>,
-    stringency: &str,
+    stringency: Option<ValidationStringency>,
 ) -> HtsResult<FactorySamReader<'static>> {
     let source = HtsPath::new(input).map_err(bad_record)?;
-    if reference.is_none() && source.isCram() {
-        // PicardCommandLineProgram permits an embedded or default reference.
-        // GATKTool's up-front reference check would reject these inputs.
-        let mut factory = SamReaderFactory::makeDefault();
-        factory.setValidationStringency(match stringency {
-            "SILENT" => ValidationStringency::SILENT,
-            "LENIENT" => ValidationStringency::LENIENT,
-            _ => ValidationStringency::STRICT,
-        });
-        // Java explicitly calls referenceSequence(null), installing a
-        // ReferenceSource with no FASTA rather than a lazy default source.
-        factory
-            .referenceSequenceNullable(None)
-            .map_err(bad_record)?;
-        return factory
-            .openPath(source.toPath().map_err(bad_record)?)
-            .map_err(|e| {
-                Failure(
-                    3,
-                    format!(
-                        "{}: {e}\nRust source: {}:{}",
-                        e.className(),
-                        file!(),
-                        line!()
-                    ),
-                )
-            });
-    }
-    let mut reader = open_reader(input, None, reference, stringency, false)?;
+    let mut factory = SamReaderFactory::makeDefault();
+    // Picard installs the reference even for SAM and BAM. A null FASTA
+    // allows an embedded CRAM reference. The validation policy is checked
+    // by SamReaderFactory.open only after referenceSequence succeeds.
+    factory.referenceSequenceNullable(reference).map_err(|e| {
+        let mut message = format!("{}: {e}", e.className());
+        if let Some(path) = reference {
+            if e.className() == "htsjdk.samtools.SAMException"
+                && e.to_string().starts_with("Error opening file: ")
+                && matches!(path.try_exists(), Ok(false))
+            {
+                message.push_str(&format!("\nCaused by: java.nio.file.NoSuchFileException: {}", path.display()));
+            }
+        }
+        Failure(3, message)
+    })?;
+    let policy = stringency.ok_or_else(|| {
+        Failure(3, "java.lang.IllegalArgumentException: null validationStringency not allowed".into())
+    })?;
+    factory.setValidationStringency(policy);
+    let mut reader = factory
+        .openPath(source.toPath().map_err(bad_record)?)
+        .map_err(|e| Failure(3, format!("{}: {e}", e.className())))?;
     // CompareBaseQualities only consumes each reader once. Retain validated
     // BAM attributes as packed bytes until a caller actually requests them.
-    if stringency == "STRICT" {
+    if policy == ValidationStringency::STRICT {
         reader.prepare_packed_bam_scan(0);
     }
     Ok(reader)
@@ -122,10 +120,11 @@ fn parse(args: &[impl AsRef<OsStr>]) -> HtsResult<(Vec<&str>, ParsedArguments<'s
             files.push(arg);
             continue;
         }
-        let (name, value) = arg
-            .split_once('=')
-            .map_or((arg, None), |(n, v)| (n, Some(v)));
+        let name = arg;
         let alias = name.trim_start_matches('-');
+        if alias.contains('=') {
+            return Err(Failure(1, format!("Can't parse option name containing an embedded '=' ({alias})")));
+        }
         let Some(spec) = OPTIONS
             .iter()
             .find(|s| s.name == alias || !s.short.is_empty() && s.short == alias)
@@ -139,9 +138,7 @@ fn parse(args: &[impl AsRef<OsStr>]) -> HtsResult<(Vec<&str>, ParsedArguments<'s
             ));
         };
         options.push(name.to_owned());
-        if let Some(v) = value {
-            options.push(v.to_owned());
-        } else if !spec.flag
+        if !spec.flag
             || tokens
                 .peek()
                 .is_some_and(|s| StrictBooleanConverter::convert(s).is_some())
@@ -156,12 +153,6 @@ fn parse(args: &[impl AsRef<OsStr>]) -> HtsResult<(Vec<&str>, ParsedArguments<'s
         .parseArguments(&options)
         .map_err(|e| Failure(1, e.to_string()))?;
     crate::command_line_program_native::checkTempDir(parsed.get("tmp-dir"))?;
-    if files.len() < 2 {
-        return Err("Argument Positional Argument was missing: At least 2 positional arguments must be specified.".into());
-    }
-    if files.len() > 2 {
-        return Err("No more than 2 positional arguments may be specified.".into());
-    }
     Ok((files, parsed))
 }
 
@@ -257,7 +248,7 @@ fn sequential(
     reader1: &mut FactorySamReader<'_>,
     input: &str,
     reference: Option<&Path>,
-    stringency: &str,
+    stringency: Option<ValidationStringency>,
     matrix: &mut CompareMatrix,
 ) -> HtsResult<()> {
     let mut reader2 = open_input(input, reference, stringency)?;
@@ -338,7 +329,7 @@ fn parallel(
         let (send, receive) = sync_channel(0);
         let worker = std::thread::Builder::new()
             .spawn_scoped(scope, move || -> HtsResult<()> {
-                let mut reader2 = open_input(input, reference, "STRICT")?;
+                let mut reader2 = open_input(input, reference, Some(ValidationStringency::STRICT))?;
                 if opened.send(()).is_err() {
                     return Ok(());
                 }
@@ -404,15 +395,35 @@ fn parallel(
     })
 }
 
-fn doWork(samFiles: &[&str], args: &ParsedArguments<'_>) -> HtsResult<i32> {
-    let staticQuantizationQuals = args.values("static-quantized-quals").iter()
-        .map(|s| s.parse::<i32>().map_err(|_| Failure(1, format!("Argument static-quantized-quals has a bad value: {s}. Failure constructing 'Integer' from the string '{s}'."))))
-        .collect::<HtsResult<Vec<_>>>()?;
-    let roundDown = args.get("round-down-quantized") == Some("true");
-    let stringency = args.get("VALIDATION_STRINGENCY").unwrap_or("STRICT");
-    if !matches!(stringency, "STRICT" | "SILENT" | "LENIENT") {
-        return Err(Failure(1, format!("Argument VALIDATION_STRINGENCY has a bad value: {stringency}. '{stringency}' is not a valid value for ValidationStringency. Allowed values are Possible values: {{STRICT, LENIENT, SILENT}} ")));
+fn instanceMain(samFiles: &[&str], args: &ParsedArguments<'_>) -> HtsResult<i32> {
+    let mut staticQuantizationQuals = Vec::new();
+    for value in args.values("static-quantized-quals") {
+        if value == "null" {
+            staticQuantizationQuals.clear();
+        } else {
+            staticQuantizationQuals.push(picard::parseInteger("static-quantized-quals", value)?);
+        }
     }
+    let common = PicardCommandLineProgram::parseArgs(args)?;
+    if samFiles.len() < 2 {
+        return Err("Argument Positional Argument was missing: At least 2 positional arguments must be specified.".into());
+    }
+    if samFiles.len() > 2 {
+        return Err("No more than 2 positional arguments may be specified.".into());
+    }
+    common.instanceMain(|common| {
+        doWork(samFiles, args, common, staticQuantizationQuals)
+    })
+}
+
+fn doWork(
+    samFiles: &[&str],
+    args: &ParsedArguments<'_>,
+    common: PicardCommandLineProgram<'_>,
+    staticQuantizationQuals: Vec<i32>,
+) -> HtsResult<i32> {
+    let roundDown = args.get("round-down-quantized") == Some("true");
+    let stringency = common.VALIDATION_STRINGENCY;
     if roundDown && staticQuantizationQuals.is_empty() {
         return Err("Argument round-down-quantized has a bad value: true. This option can only be used if static-quantized-quals is also used.".into());
     }
@@ -434,10 +445,10 @@ fn doWork(samFiles: &[&str], args: &ParsedArguments<'_>) -> HtsResult<i32> {
             )
         })?;
     }
-    let reference = args.get("reference").map(Path::new);
+    let reference = common.REFERENCE_SEQUENCE;
     let mut reader1 = open_input(samFiles[0], reference, stringency)?;
     let mut finalMatrix = CompareMatrix::new(&staticQuantizedMapping);
-    let parallel_bams = stringency == "STRICT"
+    let parallel_bams = stringency == Some(ValidationStringency::STRICT)
         && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
         && samFiles.iter().all(|file| {
             Path::new(file)
@@ -456,7 +467,7 @@ fn doWork(samFiles: &[&str], args: &ParsedArguments<'_>) -> HtsResult<i32> {
             &mut finalMatrix,
         )?;
     }
-    finalMatrix.printOutResults(args.get("output"))?;
+    finalMatrix.printOutResults(args.get("output").filter(|&s| s != "null"))?;
     let different = finalMatrix.hasNonDiagonalElements();
     if args.get("throw-on-diff") == Some("true") && different {
         return Err(Failure(
@@ -468,7 +479,7 @@ fn doWork(samFiles: &[&str], args: &ParsedArguments<'_>) -> HtsResult<i32> {
 }
 
 pub fn run_cli_os(args: &[impl AsRef<OsStr>]) -> ExitCode {
-    match parse(args).and_then(|(files, parsed)| doWork(&files, &parsed)) {
+    match parse(args).and_then(|(files, parsed)| instanceMain(&files, &parsed)) {
         Ok(result) => {
             // GATK Main prints the return value, and exits successfully for both.
             println!("Tool returned:\n{result}");

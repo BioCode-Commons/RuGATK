@@ -23,6 +23,8 @@ use std::{ffi::OsString, path::Path, process::ExitCode};
 mod allele_count;
 #[path = "stratifications/AlleleFrequency.rs"]
 mod allele_frequency;
+#[path = "AlleleFrequencyQC.rs"]
+pub(crate) mod allele_frequency_qc;
 #[path = "util/Analysis.rs"]
 mod analysis;
 #[path = "util/AnalysisModuleScanner.rs"]
@@ -128,7 +130,41 @@ mod variant_type;
 #[path = "VariantEvalReportWriter.rs"]
 mod writer;
 use arguments::VariantEvalArgumentCollection;
-fn run(args: &ParsedArguments, _tmp: Option<&Path>) -> HtsResult<()> {
+fn traverseGroups(
+    readers: &mut [VCFFileReader],
+    dictionary: &ruhtsjdk::htsjdk::samtools::SAMSequenceDictionary,
+    intervals: Option<&[crate::simple_interval::SimpleInterval]>,
+    startsOnly: bool,
+    retainSource: bool,
+    mut apply: impl FnMut(&[Vec<VC>], Option<usize>) -> HtsResult<()>,
+) -> HtsResult<()> {
+    if !retainSource || readers.len() == 1 {
+        return crate::multi_variant_walker_grouped_on_start::traverse(
+            readers, dictionary, intervals, startsOnly, |group| apply(group, None),
+        );
+    }
+    // HTSJDK's merging iterator keeps a heap between positions. At a
+    // tied start its first record need not be from the first input file.
+    let mut group: Vec<_> = readers.iter().map(|_| Vec::new()).collect();
+    crate::multi_variant_data_source_native::getMergedIteratorWithSource(
+        readers,
+        dictionary,
+        intervals,
+        startsOnly,
+        |i, vc| (i, vc),
+        |records| {
+            let first = records.first().map(|(i, _)| *i);
+            for (index, row) in records.drain(..) {
+                group[index].push(row);
+            }
+            apply(&group, first)?;
+            group.iter_mut().for_each(Vec::clear);
+            Ok(())
+        },
+    )
+}
+
+fn traverse(args: &ParsedArguments, mut qc: Option<allele_frequency_qc::AlleleFrequencyQC>) -> HtsResult<()> {
     let mut reference =
         ReferenceContext::new(Path::new(args.get("reference").ok_or("Missing reference")?))?;
     let dict = reference.getSequenceDictionary()?;
@@ -196,9 +232,19 @@ fn run(args: &ParsedArguments, _tmp: Option<&Path>) -> HtsResult<()> {
     samples.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
     samples.dedup();
     let ranges = resolveIntervals(&specs, args, dict)?;
-    ruhtsjdk::htsjdk::samtools::util::IOUtil::assertFileIsWritable(args.get("output").ok_or("Missing output")?)
-        .map_err(|e| crate::queryname_sam::exception(e.className(),e))?;
-    let options = VariantEvalArgumentCollection::new(args, inputs, samples, &readers)?;
+    let output = args.get("output").ok_or("Missing output")?;
+    let alleleFrequencyQC = qc.is_some();
+    let reportPath = if let Some(qc) = &mut qc {
+        qc.onTraversalStart(&readers)?;
+        qc.outFile.as_path()
+    } else {
+        Path::new(output)
+    };
+    ruhtsjdk::htsjdk::samtools::util::IOUtil::assertFileIsWritable(reportPath)
+        .map_err(|e| crate::queryname_sam::exception(e.className(), e))?;
+    let options = VariantEvalArgumentCollection::new(
+        args, inputs, samples, &readers, alleleFrequencyQC,
+    )?;
     let needCpG = options.strata.contains(&strat::Stratifier::CpG);
     let needTandem = options.strata.contains(&strat::Stratifier::TandemRepeat);
     // The walker needs immutable access to the dictionary while a
@@ -223,18 +269,18 @@ fn run(args: &ParsedArguments, _tmp: Option<&Path>) -> HtsResult<()> {
     // first record at the next start. MultiVariantWalker.traverse includes
     // this record in the exception. The final flush is outside that catch.
     let mut pending: Option<Failure> = None;
-    crate::multi_variant_walker_grouped_on_start::traverse(
+    traverseGroups(
         &mut readers,
         &traversalDict,
         limited.then_some(&ranges),
         args.get("ignore-variants-starting-outside-interval") == Some("true"),
-        |group| {
+        alleleFrequencyQC,
+        |group, firstSource| {
             if let Some(failure) = pending.take() {
-                let (i, next) = group
-                    .iter()
-                    .enumerate()
-                    .find_map(|(i, g)| g.first().map(|vc| (i, vc)))
+                let i = firstSource
+                    .or_else(|| group.iter().position(|rows| !rows.is_empty()))
                     .ok_or("Empty variant group")?;
+                let next = group[i].first().ok_or("Empty variant group")?;
                 let source = keys
                     .iter()
                     .find_map(|(key, &index)| (index == i).then_some(key.as_str()))
@@ -311,13 +357,17 @@ fn run(args: &ParsedArguments, _tmp: Option<&Path>) -> HtsResult<()> {
         reader.close()?;
     }
     reference.close()?;
-    state.finalizeReport(Path::new(args.get("output").ok_or("Missing output")?))
+    state.finalizeReport(reportPath)?;
+    if let Some(qc) = qc {
+        qc.onTraversalSuccess(output)?;
+    }
+    Ok(())
 }
 pub(crate) fn run_os(argv: &[OsString]) -> ExitCode {
     run_cli_with_temp(
         argv,
         arguments::FIELDS,
         crate::gkl_bgzf::Level::Launcher,
-        run,
+        |args, _| traverse(args, None),
     )
 }

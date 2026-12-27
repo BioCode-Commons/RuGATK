@@ -1,4 +1,4 @@
-//! GenotypeGVCFs calls MinimalGenotypingEngine without given alleles.
+//! HaplotypeCaller and GenotypeGVCFs share the per-site genotyping calculation.
 //! Preserve the original site coordinates even if the AF input was subset.
 #![allow(non_snake_case)]
 
@@ -35,6 +35,17 @@ pub struct GenotypingArguments {
     pub maxAlternateAlleles: i32,
     pub doAlleleSpecificCalcs: bool,
     pub annotateDiscovered: bool,
+}
+
+/// Inputs specific to HaplotypeCaller at a single site, after the caller
+/// has resolved its genotype prior calculator and reference confidence mode.
+#[cfg(feature = "jvm-free")]
+pub struct HaplotypeCallerSite<'a> {
+    pub givenAlleles: &'a [crate::haplotype_event_native::Event],
+    pub referenceConfidenceMode: crate::reference_confidence_mode::ReferenceConfidenceMode,
+    pub genotypeAssignmentMethod: GenotypeAssignmentMethod,
+    pub genotypePriors: Option<&'a crate::genotype_prior_calculator::GenotypePriorCalculator>,
+    pub usePosteriorProbabilitiesToCalculateQual: bool,
 }
 
 fn error(e: impl ToString) -> Failure {
@@ -157,6 +168,36 @@ impl GenotypingEngine {
         args: &GenotypingArguments,
         warn: &mut impl FnMut(&str),
     ) -> HtsResult<Option<VariantContext>> {
+        self.calculateGenotypesForCaller(
+            vc,
+            calculator,
+            args,
+            warn,
+            #[cfg(feature = "jvm-free")]
+            None,
+        )
+    }
+
+    #[cfg(feature = "jvm-free")]
+    pub fn calculateGenotypesForHaplotypeCaller(
+        &mut self,
+        vc: &VariantContext,
+        calculator: &AlleleFrequencyCalculator,
+        args: &GenotypingArguments,
+        site: &HaplotypeCallerSite<'_>,
+        warn: &mut impl FnMut(&str),
+    ) -> HtsResult<Option<VariantContext>> {
+        self.calculateGenotypesForCaller(vc, calculator, args, warn, Some(site))
+    }
+
+    fn calculateGenotypesForCaller(
+        &mut self,
+        vc: &VariantContext,
+        calculator: &AlleleFrequencyCalculator,
+        args: &GenotypingArguments,
+        warn: &mut impl FnMut(&str),
+        #[cfg(feature = "jvm-free")] hc: Option<&HaplotypeCallerSite<'_>>,
+    ) -> HtsResult<Option<VariantContext>> {
         if self.cannotBeGenotyped(vc, warn)? || vc.getNSamples() == 0 {
             return Ok(None);
         }
@@ -187,7 +228,28 @@ impl GenotypingEngine {
                 input.getStart(), input.getNAlleles()));
         }
         let af = calculator.calculate(input)?;
-        let decision = self.decideSite(&af, vc.getContig(), vc.getStart())?;
+        #[cfg(feature = "jvm-free")]
+        let (decision, source) = if let Some(site) = hc {
+            (
+                self.decideSiteForHaplotypeCaller(
+                    &af,
+                    vc,
+                    site.givenAlleles,
+                    site.referenceConfidenceMode,
+                )?,
+                "HC_call",
+            )
+        } else {
+            (
+                self.decideSite(&af, vc.getContig(), vc.getStart())?,
+                "UG_call",
+            )
+        };
+        #[cfg(not(feature = "jvm-free"))]
+        let (decision, source) = (
+            self.decideSite(&af, vc.getContig(), vc.getStart())?,
+            "UG_call",
+        );
         if !decision.emit {
             return Ok(None);
         }
@@ -197,7 +259,7 @@ impl GenotypingEngine {
         alleles.extend(subset.alleles.into_iter().cloned());
         let mut builder = VariantContextBuilder::new();
         builder
-            .source("UG_call")
+            .source(source)
             .loc(
                 vc.getContig(),
                 i64::from(vc.getStart()),
@@ -207,15 +269,46 @@ impl GenotypingEngine {
         if !decision.passesCallThreshold {
             builder.filter(LOW_QUAL_FILTER_NAME).map_err(error)?;
         }
-        // Project from the original VC, including when AF estimation trimmed
-        // its input. PREFER_PLS and subsetToRefOnly both remove GP, so
-        // GenotypingEngine.hasPosteriors is false even with --gp-qual.
-        let genotypes = Self::project(
-            vc,
-            defaultPloidy,
-            &alleles,
-            GenotypeAssignmentMethod::PREFER_PLS,
-        )?;
+        // Project from the original VC, including when AF estimation reduced
+        // its input. GenotypeGVCFs uses PREFER_PLS, which removes GP.
+        let minimal = || {
+            Self::project(
+                vc,
+                defaultPloidy,
+                &alleles,
+                GenotypeAssignmentMethod::PREFER_PLS,
+            )
+        };
+        #[cfg(feature = "jvm-free")]
+        let genotypes = if let Some(site) = hc {
+            let genotypes = if alleles.len() == 1 {
+                Self::project(vc, defaultPloidy, &alleles, site.genotypeAssignmentMethod)?
+            } else {
+                crate::allele_subsetting_utils::native::subsetAllelesWithPriors(
+                    vc.getGenotypes(),
+                    defaultPloidy,
+                    vc.getAlleles(),
+                    &alleles,
+                    site.genotypePriors,
+                    site.genotypeAssignmentMethod,
+                )?
+            };
+            if site.usePosteriorProbabilitiesToCalculateQual {
+                if let Some(update) = posteriorQualUpdate(
+                    &alleles,
+                    &genotypes,
+                    subset.siteIsMonomorphic,
+                    self.annotateAllSitesWithPLs,
+                )? {
+                    builder.log10PError(update);
+                }
+            }
+            genotypes
+        } else {
+            minimal()?
+        };
+        #[cfg(not(feature = "jvm-free"))]
+        let genotypes = minimal()?;
         attributes::composeCallAttributes(
             &mut builder,
             vc,
@@ -284,6 +377,18 @@ impl GenotypingEngine {
         contig: &str,
         start: i32,
     ) -> HtsResult<OutputAlleleSubset<'a>> {
+        self.calculateOutputAlleleSubsetWithPolicy(result, contig, start, |_| {
+            self.annotateAllSitesWithPLs
+        })
+    }
+
+    fn calculateOutputAlleleSubsetWithPolicy<'a>(
+        &self,
+        result: &AFCalculationResult<'a>,
+        contig: &str,
+        start: i32,
+        keep: impl Fn(&Allele) -> bool,
+    ) -> HtsResult<OutputAlleleSubset<'a>> {
         let alts = &result.getAllelesUsedInGenotyping()[1..];
         let mut subset = OutputAlleleSubset {
             alleles: Vec::new(),
@@ -298,7 +403,7 @@ impl GenotypingEngine {
             }
             subset.siteIsMonomorphic &= !plausible;
             let loneNonRef = alts.len() == 1 && *allele == Allele::NON_REF_ALLELE;
-            if plausible || self.annotateAllSitesWithPLs || loneNonRef {
+            if plausible || keep(allele) || loneNonRef {
                 subset.alleles.push(allele);
                 subset.mleCounts.push(result.getAlleleCountsOfMLE()[i]);
             }
@@ -315,6 +420,58 @@ impl GenotypingEngine {
         start: i32,
     ) -> HtsResult<SiteDecision<'a>> {
         let subset = self.calculateOutputAlleleSubset(result, contig, start)?;
+        self.applyEmissionGates(
+            result,
+            contig,
+            start,
+            &result.getAllelesUsedInGenotyping()[0],
+            subset,
+            false,
+        )
+    }
+
+    /// HaplotypeCaller uses its own forceKeepAllele policy. The original
+    /// site is needed even when the AF calculation used a reduced allele set.
+    #[cfg(feature = "jvm-free")]
+    pub fn decideSiteForHaplotypeCaller<'a>(
+        &mut self,
+        result: &AFCalculationResult<'a>,
+        vc: &VariantContext,
+        givenAlleles: &[crate::haplotype_event_native::Event],
+        referenceConfidenceMode: crate::reference_confidence_mode::ReferenceConfidenceMode,
+    ) -> HtsResult<SiteDecision<'a>> {
+        use crate::{
+            assembly_based_caller_utils_native::allelesConsistentWithGivenAlleles,
+            haplotype_caller_genotyping_engine_native::forceKeepAllele,
+        };
+        let forcedAlleles = allelesConsistentWithGivenAlleles(givenAlleles, vc);
+        let subset = self.calculateOutputAlleleSubsetWithPolicy(
+            result,
+            vc.getContig(),
+            vc.getStart(),
+            |allele| {
+                forceKeepAllele(allele, referenceConfidenceMode) || forcedAlleles.contains(allele)
+            },
+        )?;
+        self.applyEmissionGates(
+            result,
+            vc.getContig(),
+            vc.getStart(),
+            vc.getReference(),
+            subset,
+            !forcedAlleles.is_empty(),
+        )
+    }
+
+    fn applyEmissionGates<'a>(
+        &mut self,
+        result: &AFCalculationResult<'a>,
+        contig: &str,
+        start: i32,
+        reference: &Allele,
+        subset: OutputAlleleSubset<'a>,
+        forced: bool,
+    ) -> HtsResult<SiteDecision<'a>> {
         let log10Confidence = if !subset.siteIsMonomorphic || self.annotateAllSitesWithPLs {
             result.log10ProbOnlyRefAlleleExists()
         } else {
@@ -329,14 +486,10 @@ impl GenotypingEngine {
         let emit = self.emitAllActiveSites()
             || (!onlySpan
                 && (self.passesEmitThreshold(phredScaledConfidence, subset.siteIsMonomorphic)
-                    || nonRefFirst));
+                    || nonRefFirst
+                    || forced));
         if emit {
-            self.recordDeletions(
-                contig,
-                start,
-                &result.getAllelesUsedInGenotyping()[0],
-                alleles,
-            )?;
+            self.recordDeletions(contig, start, reference, alleles)?;
         }
         Ok(SiteDecision {
             outputAlternativeAlleles: subset,
@@ -346,4 +499,20 @@ impl GenotypingEngine {
             emit,
         })
     }
+}
+
+/// Single-sample active-region path. The activity genotyper supplies its
+/// own configured calculator and PL-rounded genotype log likelihoods.
+#[cfg(feature = "jvm-free")]
+pub fn calculateSingleSampleRefVsAnyActiveStateProfileValue(
+    alleleFrequencyCalculator: &AlleleFrequencyCalculator,
+    log10GenotypeLikelihoods: Option<&[f64]>,
+) -> HtsResult<f64> {
+    let likelihoods = log10GenotypeLikelihoods.ok_or_else(|| {
+        Failure(
+            3,
+            "java.lang.IllegalArgumentException: the input likelihoods cannot be null".into(),
+        )
+    })?;
+    alleleFrequencyCalculator.calculateSingleSampleBiallelicNonRefPosterior(likelihoods, true)
 }

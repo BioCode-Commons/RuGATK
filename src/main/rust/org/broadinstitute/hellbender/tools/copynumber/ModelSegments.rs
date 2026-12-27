@@ -157,7 +157,7 @@ struct ModelSegments {
     modelingArguments: SomaticModelingArgumentCollection,
 }
 
-fn count(args: &ParsedArguments, name: &str, default: i32, min: i32) -> HtsResult<i32> {
+pub(crate) fn count(args: &ParsedArguments, name: &str, default: i32, min: i32) -> HtsResult<i32> {
     let n = integer(args, name, default)?;
     if n < min {
         return Err(Failure(
@@ -168,7 +168,7 @@ fn count(args: &ParsedArguments, name: &str, default: i32, min: i32) -> HtsResul
     Ok(n)
 }
 
-fn real(args: &ParsedArguments, name: &str, default: f64, min: f64, max: f64) -> HtsResult<f64> {
+pub(crate) fn real(args: &ParsedArguments, name: &str, default: f64, min: f64, max: f64) -> HtsResult<f64> {
     let Some(raw) = args.get(name) else {
         return Ok(default);
     };
@@ -558,14 +558,14 @@ impl ModelSegments {
     }
 }
 
-struct ModelSegmentsData {
+pub(crate) struct ModelSegmentsData {
     denoisedCopyRatiosPerSample: Vec<CopyRatioCollection>,
     genotypingResult: NaiveHeterozygousPileupGenotypingResult,
     segments: Option<SimpleIntervalCollection>,
 }
 
 impl ModelSegmentsData {
-    fn readFile<T>(file: &str, read: impl FnOnce(&Path) -> HtsResult<T>) -> HtsResult<T> {
+    pub(crate) fn readFile<T>(file: &str, read: impl FnOnce(&Path) -> HtsResult<T>) -> HtsResult<T> {
         let path = Path::new(file);
         if matches!(path.try_exists(), Ok(false)) {
             let full = std::env::current_dir().map_err(user)?.join(path);

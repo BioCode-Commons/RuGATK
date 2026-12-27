@@ -1,0 +1,171 @@
+//! Local partition operations for GATK 4.7.0.0 BwaSparkEngine.
+//! Image distribution is outside the local executor. The caller supplies
+//! a trusted, already resolved BwaMemIndex and manages the shared cache.
+#![allow(non_snake_case)]
+use crate::{
+    bwa_mem_aligner::BwaMemAligner,
+    bwa_mem_alignment_utils::{applyAlignment, createSATags},
+    bwa_mem_index_cache::BwaMemIndex,
+    failure::{Failure, HtsResult},
+    queryname_sam::{exception, sam_error},
+};
+use ruhtsjdk::htsjdk::samtools::{
+    SAMFileHeader, SAMRecord, SAMSequenceDictionary, SAMTagValue, SortOrder,
+};
+use std::sync::Arc;
+
+pub struct BwaSparkEngine {
+    index: Arc<BwaMemIndex>,
+    broadcastHeader: Arc<SAMFileHeader>,
+}
+impl BwaSparkEngine {
+    pub fn new(
+        index: Arc<BwaMemIndex>,
+        mut inputHeader: Arc<SAMFileHeader>,
+        refDictionary: Option<&SAMSequenceDictionary>,
+    ) -> HtsResult<Self> {
+        if inputHeader.getSequenceDictionary().isEmpty() {
+            let dictionary = refDictionary.ok_or_else(|| {
+                exception(
+                    "java.lang.IllegalArgumentException",
+                    "Null object is not allowed here.",
+                )
+            })?;
+            let mut copy = inputHeader
+                .tryClone()
+                .map_err(|e| exception(e.className(), e))?;
+            copy.setSequenceDictionary(dictionary.clone());
+            inputHeader = Arc::new(copy);
+        }
+        Ok(Self {
+            index,
+            broadcastHeader: inputHeader,
+        })
+    }
+    pub fn getHeader(&self) -> &Arc<SAMFileHeader> {
+        &self.broadcastHeader
+    }
+
+    pub fn alignPaired<'a>(
+        &self,
+        unalignedReads: impl IntoIterator<Item = &'a SAMRecord>,
+    ) -> HtsResult<Vec<SAMRecord>> {
+        self.align(unalignedReads, true)
+    }
+    pub fn alignUnpaired<'a>(
+        &self,
+        unalignedReads: impl IntoIterator<Item = &'a SAMRecord>,
+    ) -> HtsResult<Vec<SAMRecord>> {
+        self.align(unalignedReads, false)
+    }
+    /// Exactly one Spark partition per call. Splitting it changes BWA's
+    /// paired-end insert-size estimation, so do not repartition internally.
+    pub fn align<'a>(
+        &self,
+        unalignedReads: impl IntoIterator<Item = &'a SAMRecord>,
+        pairedAlignment: bool,
+    ) -> HtsResult<Vec<SAMRecord>> {
+        ReadAligner::new(&self.index, self.getHeader(), pairedAlignment)?.apply(unalignedReads)
+    }
+}
+
+struct ReadAligner<'a> {
+    bwaMemIndex: &'a BwaMemIndex,
+    readsHeader: &'a Arc<SAMFileHeader>,
+    alignsPairs: bool,
+}
+impl<'a> ReadAligner<'a> {
+    fn new(
+        bwaMemIndex: &'a BwaMemIndex,
+        readsHeader: &'a Arc<SAMFileHeader>,
+        alignsPairs: bool,
+    ) -> HtsResult<Self> {
+        if alignsPairs && readsHeader.getSortOrder() != SortOrder::queryname {
+            return Err(exception(
+                "org.broadinstitute.hellbender.exceptions.UserException",
+                "Input must be queryname sorted unless you use single-ended alignment mode.",
+            ));
+        }
+        Ok(Self {
+            bwaMemIndex,
+            readsHeader,
+            alignsPairs,
+        })
+    }
+    fn apply<'r>(
+        &self,
+        readItr: impl IntoIterator<Item = &'r SAMRecord>,
+    ) -> HtsResult<Vec<SAMRecord>> {
+        let inputReads: Vec<_> = readItr.into_iter().collect();
+        if self.alignsPairs {
+            const ERROR: &str = "org.broadinstitute.hellbender.exceptions.GATKException";
+            if inputReads.len() & 1 != 0 {
+                return Err(exception(ERROR,"We're supposed to be aligning paired reads, but there are an odd number of them."));
+            }
+            for pair in inputReads.chunks_exact(2) {
+                let first = pair[0].getReadName();
+                let second = pair[1].getReadName();
+                if first != second {
+                    return Err(exception(
+                        ERROR,
+                        format!(
+                            "Read pair has varying template name: {} .vs {}",
+                            first.unwrap_or("null"),
+                            second.unwrap_or("null")
+                        ),
+                    ));
+                }
+            }
+        }
+        if inputReads.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let seqs: Vec<_> = inputReads
+            .iter()
+            .map(|r| r.getReadBases().unwrap_or_default())
+            .collect();
+        let mut aligner = BwaMemAligner::new(self.bwaMemIndex)?;
+        if self.alignsPairs {
+            aligner.alignPairs();
+        }
+        let allAlignments = aligner.alignSeqs(&seqs)?;
+        if allAlignments.len() != inputReads.len() {
+            return Err(Failure(
+                69,
+                "BWA result count differs from input read count".into(),
+            ));
+        }
+        let refNames = self.bwaMemIndex.getReferenceContigNames();
+        let mut outputReads = Vec::with_capacity(allAlignments.iter().map(Vec::len).sum());
+        for ((originalRead, bases), row) in inputReads.into_iter().zip(seqs).zip(allAlignments) {
+            let readName = originalRead.getReadName().unwrap_or("*");
+            let quals = originalRead.getBaseQualities().unwrap_or_default();
+            let readGroup = originalRead
+                .getStringAttribute("RG")
+                .map_err(|e| exception(e.className(), e))?;
+            let alignments: Vec<_> = row.iter().map(|item| item.asAlignment()).collect();
+            let mut saTagMap = createSATags(&alignments, refNames)?;
+            for (i, alignment) in alignments.iter().enumerate() {
+                let mut rec = applyAlignment(
+                    readName,
+                    bases,
+                    Some(quals),
+                    readGroup.as_deref(),
+                    alignment,
+                    refNames,
+                    self.readsHeader,
+                    false,
+                    true,
+                )?;
+                rec.setHeaderStrict(None).map_err(sam_error)?;
+                if let Some(tag) = saTagMap.remove(&i) {
+                    rec.setAttribute(i16::from_le_bytes(*b"SA"), Some(SAMTagValue::String(tag)))
+                        .map_err(|e| exception(e.className(), e))?;
+                }
+                outputReads.push(rec);
+            }
+        }
+        Ok(outputReads)
+    }
+}

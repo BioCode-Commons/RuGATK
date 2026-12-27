@@ -5,33 +5,54 @@ use super::{
 };
 use crate::{
     annotation_utils_native::formatFourDecimals, gaussian_mixture_model::GaussianMixtureModel,
+    r_script_executor::RScriptExecutor, script_executor::ScriptExecutor,
 };
 use std::io::{BufWriter, Write};
+use std::path::Path;
 
-pub(super) fn requireScriptOnly(disabled: bool) -> HtsResult<()> {
-    if disabled {
-        return Ok(());
-    }
-    let found = std::env::var_os("PATH").is_some_and(|path| {
-        std::env::split_paths(&path).any(|dir| {
-            let Ok(metadata) = dir.join("Rscript").metadata() else {
-                return false;
-            };
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-            }
-            #[cfg(not(unix))]
-            {
-                metadata.is_file()
-            }
-        })
-    });
-    if !found {
+pub(super) fn initialize(disabled: bool) -> HtsResult<Option<RScriptExecutor>> {
+    ScriptExecutor::checkIfRunningInGatkLiteDocker(
+        "Using rscript-file file requires R, which is not available in the GATK Lite Docker image.",
+    ).map_err(RScriptExecutor::messageOnly)?;
+    let executor = RScriptExecutor::new();
+    if !executor.externalExecutableExists() && !disabled {
         return Err(user("Rscript not found in environment path. Fix executor or run with --dont-run-rscript argument to generate rscript file without running."));
     }
-    Err(Failure(69,"Native VariantRecalibrator can write the plot script with --dont-run-rscript true but cannot execute Rscript".into()))
+    Ok((!disabled).then_some(executor))
+}
+
+pub(super) fn runScript(
+    path: &str,
+    manager: &VariantDataManager,
+    tmp: Option<&Path>,
+) -> HtsResult<()> {
+    // Both labels and frame identifiers are interpolated by the upstream
+    // script. Only execute scripts whose fields are valid R name segments.
+    if path.contains(['"', '\\', '\n', '\r']) || manager.annotationKeys.iter().any(|key| {
+        !key.chars().all(|c| c.is_alphanumeric() || c == '.' || c == '_')
+    }) {
+        return Err(Failure(69, "Unsupported path or annotation name for VQSR R execution".into()));
+    }
+    let mut executor = RScriptExecutor::new();
+    executor.addScriptFile(Path::new(path));
+    executor.exec(tmp).map_err(RScriptExecutor::messageOnly)?;
+    Ok(())
+}
+
+pub(super) fn plotTranches(
+    executor: &mut RScriptExecutor,
+    file: &Path,
+    target: f64,
+    tmp: Option<&Path>,
+) -> HtsResult<()> {
+    use rupicard_jdk::java::{io::file::absolute, lang::double};
+    executor.addScript("plot_Tranches.R", include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/main/resources/org/broadinstitute/hellbender/tools/walkers/vqsr/plot_Tranches.R"
+    )));
+    executor.addArgs([absolute(file).map_err(user)?, double::toString(target).to_string()]);
+    executor.exec(tmp).map_err(RScriptExecutor::messageOnly)?;
+    Ok(())
 }
 
 const NUM_TO_ADD: usize = 1000;

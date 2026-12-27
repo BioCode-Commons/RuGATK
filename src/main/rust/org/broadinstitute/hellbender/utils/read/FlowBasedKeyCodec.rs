@@ -1,6 +1,6 @@
 //! The GATK flow-space encoder used by the germline flow annotations.
 #![allow(non_snake_case)]
-use crate::reference_types::{Failure, HtsResult};
+use crate::failure::{Failure, HtsResult};
 
 pub fn baseArrayToKey(bases: &[u8], flowOrder: &str) -> HtsResult<Vec<i32>> {
     baseArrayToKeyBytes(bases, flowOrder, flowOrder.as_bytes())
@@ -41,6 +41,7 @@ pub(crate) fn baseArrayToKeyBytes(
 
 /// Convert per-base scores to flow scores. Empty flows carry the preceding
 /// score, whereas unused trailing slots keep Java's zero initialization.
+#[cfg(feature = "htsjdk-jni")]
 pub fn baseArrayToKeySpace(
     env: &mut jni::JNIEnv,
     bases: &[u8],
@@ -57,14 +58,47 @@ pub fn baseArrayToKeySpace(
         ));
     }
     let n = usize::try_from(keyLength).map_err(|_| {
-        Failure(3, format!("java.lang.NegativeArraySizeException: {keyLength}"))
+        Failure(
+            3,
+            format!("java.lang.NegativeArraySizeException: {keyLength}"),
+        )
     })?;
-    let mut result = vec![0; n];
     let bytes = invoke!(env, flowOrder, "getBytes", "()[B", &[])?.l()?;
     let bytes = env.auto_local(jni::objects::JByteArray::from(bytes));
     let order = env.convert_byte_array(&*bytes)?;
+    toKeySpace(bases, n, baseSpacedArrayToConvert, defaultQual, &order)
+}
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+pub(crate) fn baseArrayToKeySpace(
+    bases: &[u8],
+    n: usize,
+    baseSpacedArrayToConvert: &[u8],
+    defaultQual: u8,
+    order: &[u8],
+) -> HtsResult<Vec<u8>> {
+    if bases.len() != baseSpacedArrayToConvert.len() {
+        return Err(Failure(
+            3,
+            "java.lang.IllegalArgumentException: Read and qual arrays do not match".into(),
+        ));
+    }
+    toKeySpace(bases, n, baseSpacedArrayToConvert, defaultQual, order)
+}
+
+fn toKeySpace(
+    bases: &[u8],
+    n: usize,
+    baseSpacedArrayToConvert: &[u8],
+    defaultQual: u8,
+    order: &[u8],
+) -> HtsResult<Vec<u8>> {
+    let mut result = vec![0; n];
     if order.is_empty() && !bases.is_empty() {
-        return Err(Failure(3, "java.lang.ArithmeticException: / by zero".into()));
+        return Err(Failure(
+            3,
+            "java.lang.ArithmeticException: / by zero".into(),
+        ));
     }
     let mut loc = 0;
     let mut flowNumber = 0;
@@ -104,6 +138,7 @@ pub fn getKeyToBase(key: &[i32]) -> HtsResult<Vec<i32>> {
 }
 
 /// The Java codec narrows charAt to a byte here, unlike getBytes in baseArrayToKey.
+#[cfg(feature = "htsjdk-jni")]
 pub fn getFlowToBase(
     env: &mut jni::JNIEnv,
     flowOrder: &jni::objects::JString,
@@ -147,7 +182,12 @@ pub fn getFlowToBase(
                 flowOrder,
                 "getChars",
                 "(II[CI)V",
-                &[(start as i32).into(), (end as i32).into(), (&*chars).into(), 0.into()]
+                &[
+                    (start as i32).into(),
+                    (end as i32).into(),
+                    (&*chars).into(),
+                    0.into()
+                ]
             )?;
             let chunk = &mut units[..end - start];
             env.get_char_array_region(&*chars, 0, chunk)?;

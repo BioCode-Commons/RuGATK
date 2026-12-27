@@ -117,7 +117,6 @@ fn numbers(args: &ParsedArguments<'_>, key: &str) -> HtsResult<Vec<f64>> {
 fn settings(args: &ParsedArguments<'_>) -> HtsResult<Settings> {
     let mode = args.get("mode").unwrap_or("SNP");
     let number = |k: &str, d: f64| args.get(k).map_or(Ok(d), |v| decimal(k, v));
-    number("target-titv", 2.15)?;
     Ok(Settings{
         MODE:Mode::valueOf(mode).ok_or_else(||Failure(1,format!("Argument mode has a bad value: {mode}. '{mode}' is not a valid value for Mode. Allowed values are Possible values: {{SNP, INDEL, BOTH}} ")))?,
         useASannotations:enabled(args,AS,false),
@@ -142,6 +141,10 @@ struct VariantRecalibrator<'a> {
     cfg: Settings,
     dataManager: VariantDataManager,
     rscript: Option<&'a str>,
+    rScriptExecutor: Option<crate::r_script_executor::RScriptExecutor>,
+    tranchesFile: &'a std::path::Path,
+    targetTiTv: f64,
+    tmp: Option<&'a std::path::Path>,
     random: Random,
     truth: Vec<f64>,
     scores: Vec<f64>,
@@ -246,20 +249,13 @@ impl VariantRecalibrator<'_> {
             getDefaultToolVCFHeaderLines(&mut lines, args, TOOL, &declarations)?;
         }
         addVQSRStandardHeaderLines(&mut lines)?;
-        let dict = source.getBestAvailableSequenceDictionary();
-        if let (Some(d), Some(path)) = (dict, args.get("reference")) {
+        if let Some(dictionary) = source.getBestAvailableSequenceDictionary() {
+            let path = args.get("reference").map(HtsPath::new).transpose().map_err(user)?;
             lines = crate::vcf_utils_native::updateHeaderContigLines(
-                lines,
-                &HtsPath::new(path).map_err(user)?,
-                d,
-                true,
+                lines, path.as_ref(), dictionary, true,
             )?;
         }
-        let mut header = VCFHeader::fromMetaData(lines);
-        if let (Some(d), None) = (dict, args.get("reference")) {
-            header.setSequenceDictionary(d).map_err(internal)?;
-        }
-        Ok(header)
+        Ok(VCFHeader::fromMetaData(lines))
     }
 
     fn addDatum(
@@ -437,6 +433,14 @@ impl VariantRecalibrator<'_> {
         m.writeOutRecalibrationTable(writer, source.getBestAvailableSequenceDictionary())?;
         if let Some((path, projection)) = self.rscript.zip(projection) {
             projection.createVisualizationScript(path, m, &mut good, &mut bad, random)?;
+            if let Some(executor) = &mut self.rScriptExecutor {
+                visualization::runScript(path, m, self.tmp)?;
+                if cfg.MODE != Mode::INDEL && !self.scatter {
+                    visualization::plotTranches(
+                        executor, self.tranchesFile, self.targetTiTv, self.tmp,
+                    )?;
+                }
+            }
         }
         Ok(())
     }
@@ -451,16 +455,28 @@ impl VariantRecalibrator<'_> {
             match self.fit(source,writer,tranches){
                 Ok(())=>return Ok(true),
                 Err(e) if attempt==self.maxAttempts=>return Err(e),
-                Err(e)=>eprintln!("Exception occurred on attempt {attempt} of {}. Trying again. Message was: '{}'",self.maxAttempts,e.1)
+                Err(e) => {
+                    if crate::command_line_program_native::infoEnabled() {
+                        let message = e.1.strip_prefix(
+                            "org.broadinstitute.hellbender.utils.R.RScriptExecutorException: "
+                        ).unwrap_or(&e.1);
+                        eprintln!("Exception occurred on attempt {attempt} of {}. Trying again. Message was: '{message}'", self.maxAttempts);
+                    }
+                }
             }
         }
         Ok(false)
     }
 }
 fn execute(args: &ParsedArguments<'_>) -> HtsResult<()> {
+    let path = args.get("tranches-file").unwrap();
     let mut tool = VariantRecalibrator {
         inputModel: None,
         rscript: args.get("rscript-file"),
+        rScriptExecutor: None,
+        tranchesFile: std::path::Path::new(path),
+        targetTiTv: args.get("target-titv").map_or(Ok(2.15), |v| decimal("target-titv", v))?,
+        tmp: args.get("tmp-dir").map(std::path::Path::new),
         outputModel: args.get("output-model"),
         cfg: settings(args)?,
         dataManager: VariantDataManager::new(args.values("use-annotation")),
@@ -480,13 +496,20 @@ fn execute(args: &ParsedArguments<'_>) -> HtsResult<()> {
     let (aggregate, training) = resources.split_at_mut(args.values("aggregate").len());
     let mut inputs = MultiVariantDataSource::new(args, &mut source)?;
     if tool.rscript.is_some() {
-        visualization::requireScriptOnly(enabled(args, "dont-run-rscript", false))?;
+        tool.rScriptExecutor = visualization::initialize(enabled(args, "dont-run-rscript", false))?;
     }
-    let path = args.get("tranches-file").unwrap();
     let mut tranches = File::create(path)
         .map_err(|e| user(format!("Couldn't write file {path}. Error was: {e}")))?;
     let header = tool.onTraversalStart(args, &source)?;
+    // The index writer takes ownership of the sequence dictionary. VQSR
+    // still needs the same contig order after traversal to sort the table.
+    let sortDictionary = enabled(args, "create-output-variant-index", true)
+        .then(|| source.getBestAvailableSequenceDictionary().cloned())
+        .flatten();
     let mut writer = source.createWriter(args, args.get("output").unwrap(), false, true)?;
+    if let Some(dict) = sortDictionary {
+        source.installMergedDictionary(dict);
+    }
     let status = (|| {
         writer.writeHeader(&header).map_err(writerError)?;
         for _ in 0..replicate.wrapping_mul(2) {

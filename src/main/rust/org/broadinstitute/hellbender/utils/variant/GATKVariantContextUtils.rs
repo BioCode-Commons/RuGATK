@@ -2325,43 +2325,8 @@ pub mod tandem {
         JNIEnv,
     };
 
-    pub fn findRepeatedSubstring(bases: &[u8]) -> usize {
-        for length in 1..=bases.len() {
-            let prefix = &bases[..length];
-            // Arrays.copyOfRange pads a short final piece with zero bytes.
-            if bases[length..].chunks(length).all(|piece| {
-                prefix.starts_with(piece) && prefix[piece.len()..].iter().all(|&b| b == 0)
-            }) {
-                return length;
-            }
-        }
-        bases.len() + 1
-    }
-
+    pub use crate::tandem_utils::{findRepeatedSubstring, getNumTandemRepeatUnitsForBases};
     pub(crate) use crate::tandem_utils::findNumberOfRepetitions;
-
-    pub fn getNumTandemRepeatUnitsForBases(
-        reference: &[u8],
-        alternate: &[u8],
-        remaining: &[u8],
-    ) -> ([i32; 2], Vec<u8>) {
-        let longer = if alternate.len() > reference.len() {
-            alternate
-        } else {
-            reference
-        };
-        let size = findRepeatedSubstring(longer);
-        let unit = if longer.is_empty() {
-            vec![0]
-        } else {
-            longer[..size].to_vec()
-        };
-        let existing = findNumberOfRepetitions(&unit, reference, true);
-        let counts = [reference, alternate].map(|a| {
-            findNumberOfRepetitions(&unit, &[a, remaining].concat(), true).wrapping_sub(existing)
-        });
-        (counts, unit)
-    }
 
     fn withoutPad(env: &mut JNIEnv, a: &JObject) -> HtsResult<Vec<u8>> {
         env.with_local_frame(4, |env| {
@@ -2448,29 +2413,9 @@ pub mod tandem {
     }
 }
 
-/// The GQ is the difference of the two smallest values, including ties.
-pub fn calculateGQFromPLs(plValues: &[i32]) -> crate::reference_types::HtsResult<i32> {
-    if plValues.len() < 2 {
-        return Err(crate::reference_types::Failure(
-            3,
-            "java.lang.IllegalArgumentException: Array of PL values must contain at least two elements.".into(),
-        ));
-    }
-    let (mut first, mut second) = (plValues[0], plValues[1]);
-    if first > second {
-        std::mem::swap(&mut first, &mut second);
-    }
-    for &candidate in &plValues[2..] {
-        if candidate < second {
-            second = candidate;
-            if candidate <= first {
-                second = first;
-                first = candidate;
-            }
-        }
-    }
-    Ok(second.wrapping_sub(first))
-}
+#[path = "GATKVariantContextUtils/gq.rs"]
+mod gq;
+pub use gq::calculateGQFromPLs;
 
 pub fn isConcreteAlt(env: &mut JNIEnv, a: &JObject) -> Result<bool> {
     use crate::instance_method::invoke;

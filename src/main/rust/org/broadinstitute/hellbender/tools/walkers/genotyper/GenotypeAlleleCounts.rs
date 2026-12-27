@@ -1,7 +1,10 @@
 //! A sparse unphased genotype and its index in VCF genotype-likelihood order.
 //! Mirrors tools/walkers/genotyper/GenotypeAlleleCounts.java from GATK 4.7.0.0.
 
-use crate::{genotype_index_calculator::genotype_count, index_range::IndexRange};
+use crate::{
+    genotype_index_calculator::genotype_count, index_range::IndexRange,
+    int_bi_consumer::IntBiConsumer, int_to_double_bi_function::IntToDoubleBiFunction,
+};
 use std::{
     cmp::Ordering,
     fmt,
@@ -165,14 +168,12 @@ impl GenotypeAlleleCounts {
     }
 
     #[allow(non_snake_case)]
-    pub fn forEachAlleleIndexAndCount(&self, mut action: impl FnMut(u32, u32)) {
-        self.ranks()
-            .forEach(Some(&mut |i| {
-                let (allele, count) = self.pairs[i as usize];
-                action(allele, count);
-                Ok(())
-            }))
-            .expect("the supplied action is present and infallible");
+    #[inline]
+    pub fn forEachAlleleIndexAndCount(&self, mut action: impl IntBiConsumer<u32>) {
+        // The live prefix is exactly the rank range [0, distinctAlleleCount).
+        for &(allele, count) in self.allele_counts() {
+            action.accept(allele, count);
+        }
     }
 
     pub fn for_each_absent_allele_index(
@@ -199,11 +200,11 @@ impl GenotypeAlleleCounts {
     }
 
     #[allow(non_snake_case)]
-    pub fn sumOverAlleleIndicesAndCounts(&self, mut func: impl FnMut(u32, u32) -> f64) -> f64 {
+    pub fn sumOverAlleleIndicesAndCounts(&self, mut func: impl IntToDoubleBiFunction<u32>) -> f64 {
         self.ranks()
             .sum(Some(&mut |i| {
                 let (allele, count) = self.pairs[i as usize];
-                Ok(func(allele, count))
+                Ok(func.apply(allele, count))
             }))
             .expect("the supplied function is present and infallible")
     }

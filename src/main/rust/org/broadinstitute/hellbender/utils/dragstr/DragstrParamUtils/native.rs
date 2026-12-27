@@ -2,6 +2,7 @@
 #![allow(non_snake_case)]
 use crate::{
     annotation_utils_native::formatTwoDecimals, dragstr_params::DragstrParams, failure::HtsResult,
+    int_to_double_bi_function::IntToDoubleBiFunction,
     variant_walker::native::user,
 };
 use std::{
@@ -30,23 +31,30 @@ pub(crate) fn print(
             .collect())
     )
     .map_err(user)?;
-    for (name, get) in [
-        (
-            "GOP",
-            DragstrParams::gop as fn(&DragstrParams, i32, i32) -> HtsResult<f64>,
-        ),
-        ("GCP", DragstrParams::gcp),
-        ("API", DragstrParams::api),
-    ] {
-        writeln!(out, "{name}:").map_err(user)?;
-        for p in 1..=params.maximumPeriod() {
-            let values = (1..=params.maximumRepeats())
-                .map(|r| Ok(format!("{:>5}", formatTwoDecimals(get(params, p, r)?))))
-                .collect::<HtsResult<Vec<_>>>()?;
-            writeln!(out, "{}", row(values)).map_err(user)?;
-        }
-    }
+    printTable(&mut out, "GOP", params, |p, r| params.gop(p, r))?;
+    printTable(&mut out, "GCP", params, |p, r| params.gcp(p, r))?;
+    printTable(&mut out, "API", params, |p, r| params.api(p, r))?;
     out.flush().map_err(user)
+}
+
+fn printTable(
+    out: &mut impl Write,
+    name: &str,
+    params: &DragstrParams,
+    mut func: impl IntToDoubleBiFunction<i32, HtsResult<f64>>,
+) -> HtsResult<()> {
+    writeln!(out, "{name}:").map_err(user)?;
+    for p in 1..=params.maximumPeriod() {
+        for r in 1..=params.maximumRepeats() {
+            if r > 1 {
+                out.write_all(b"  ").map_err(user)?;
+            }
+            let value = formatTwoDecimals(func.apply(p, r)?);
+            write!(out, "{value:>5}").map_err(user)?;
+        }
+        writeln!(out).map_err(user)?;
+    }
+    Ok(())
 }
 use crate::failure::Failure;
 use rupicard_jdk::java::lang::{double::parseDouble, integer::parseInt, j_str::JStr};

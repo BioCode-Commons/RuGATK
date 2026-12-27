@@ -20,7 +20,7 @@ fn byte(input: &mut impl Read) -> HtsResult<u8> {
     Ok(b[0])
 }
 
-fn readString(input: &mut impl Read) -> HtsResult<Option<String>> {
+pub(crate) fn readString(input: &mut impl Read) -> HtsResult<Option<String>> {
     let first = byte(input)?;
     if first & 0x80 == 0 {
         // An ASCII name terminates at the byte with the upper bit set.

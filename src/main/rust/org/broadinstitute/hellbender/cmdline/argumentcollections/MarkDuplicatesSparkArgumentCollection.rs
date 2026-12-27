@@ -29,6 +29,7 @@ pub(crate) enum DuplicateTaggingPolicy {
 }
 
 pub(crate) struct MarkDuplicatesSparkArgumentCollection {
+    pub(crate) flow: FlowArguments,
     pub(crate) duplicatesScoringStrategy: MarkDuplicatesScoringStrategy,
     pub(crate) dontMarkUnmappedMates: bool,
     pub(crate) taggingPolicy: DuplicateTaggingPolicy,
@@ -66,18 +67,49 @@ impl MarkDuplicatesSparkArgumentCollection {
                 ));
             }
         }
-        if ARGUMENTS[5..].iter().any(|x| args.has(x.name)) {
-            return Err(Failure(
-                69,
-                "Flow-based duplicate marking is unavailable.".into(),
-            ));
-        }
         Ok(Self {
+            flow: FlowArguments::parse(args)?,
             duplicatesScoringStrategy: strategy,
             dontMarkUnmappedMates: args.get("do-not-mark-unmapped-mates") == Some("true"),
             taggingPolicy: policy,
             removeAllDuplicates: args.get("remove-all-duplicates") == Some("true"),
             removeSequencingDuplicates: args.get("remove-sequencing-duplicates") == Some("true"),
         })
+    }
+}
+
+pub(crate) struct FlowArguments {
+    pub(crate) qualitySum: bool,
+    pub(crate) significantEnd: bool,
+    pub(crate) uncertainty: i32,
+    pub(crate) clipped: bool,
+    pub(crate) skip: i32,
+    pub(crate) qKnown: bool,
+}
+
+impl FlowArguments {
+    // ModeArgumentUtils supplies defaults only. Preserve explicit false and zero.
+    fn parse(args: &ParsedArguments) -> HtsResult<Self> {
+        use rupicard_jdk::java::lang::{integer::parseInt, j_str::JStr};
+        let mode = args.get("flowbased") == Some("true");
+        let integer = |name: &str, default: i32| -> HtsResult<i32> {
+            let Some(raw) = args.get(name) else { return Ok(default); };
+            parseInt(&JStr::from(raw)).map_err(|_| Failure(1, format!(
+                "Argument {name} has a bad value: {raw}. Failure constructing 'Integer' from the string '{raw}'."
+            )))
+        };
+        Ok(Self {
+            qualitySum: args.get("flow-quality-sum-strategy") == Some("true"),
+            significantEnd: args.get("single-end-reads-end-position-significant")
+                .map_or(mode, |s| s == "true"),
+            uncertainty: integer("flow-end-pos-uncertainty", i32::from(mode))?,
+            clipped: args.get("single-end-reads-clipping-is-end").map_or(mode, |s| s == "true"),
+            skip: integer("flow-skip-start-homopolymers", 0)?,
+            qKnown: args.get("flow-q-is-known-end") == Some("true"),
+        })
+    }
+
+    pub(crate) fn isFlowEnabled(&self) -> bool {
+        self.qualitySum || self.significantEnd || self.clipped || self.skip != 0
     }
 }

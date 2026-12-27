@@ -1,6 +1,7 @@
 #![allow(non_snake_case)]
 use crate::{
     copy_number_argument_validation_utils::integer,
+    exome_standard_argument_definitions::{SEGMENT_FILE_LONG_NAME, SEGMENT_FILE_SHORT_NAME},
     failure::{Failure, HtsResult},
     merge_annotated_regions::run,
     reference_context_native::ReferenceContext,
@@ -21,7 +22,7 @@ pub const GERMLINE_TAG_HEADER: &str = "POSSIBLE_GERMLINE";
 pub const INPUT_CALL_HEADER: &str = "input-call-header";
 const FIELDS: &[Spec<'static>] = &[
     Spec::new("reference", "R", false, false).required(),
-    Spec::new("segments", "S", false, false).required(),
+    Spec::new(SEGMENT_FILE_LONG_NAME, SEGMENT_FILE_SHORT_NAME, false, false).required(),
     Spec::new(MATCHED_NORMAL_SEGMENT_FILE_LONG_NAME, "", false, false).required(),
     Spec::new(PADDING_IN_BP_LONG_NAME, "", false, false),
     Spec::new(INPUT_CALL_HEADER, "", false, false),

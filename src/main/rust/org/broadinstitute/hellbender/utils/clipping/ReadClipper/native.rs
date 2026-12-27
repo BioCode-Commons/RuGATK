@@ -274,3 +274,143 @@ impl ReadClipper {
         Ok(())
     }
 }
+impl ReadClipper {
+    /// Hard clipping uses inclusive reference positions, not raw read offsets.
+    /// The right tail must be clipped first when both endpoints are outside.
+    pub(crate) fn hardClipToRegion(
+        read: &mut SAMRecord,
+        refStart: i32,
+        refStop: i32,
+    ) -> HtsResult<()> {
+        let start = read.getAlignmentStart();
+        let stop = read.getAlignmentEnd().map_err(sam_error)?;
+        if start > refStop || stop < refStart {
+            return crate::clipping_op_native::emptyRead(read);
+        }
+        if start < refStart && stop > refStop {
+            return Self::hardClipBothEndsByReferenceCoordinates(read, refStart - 1, refStop + 1);
+        }
+        if start < refStart {
+            return Self::hardClipByReferenceCoordinatesLeftTail(read, refStart - 1);
+        }
+        if stop > refStop {
+            return Self::hardClipByReferenceCoordinatesRightTail(read, refStop + 1);
+        }
+        Ok(())
+    }
+
+    fn hardClipBothEndsByReferenceCoordinates(
+        read: &mut SAMRecord,
+        left: i32,
+        right: i32,
+    ) -> HtsResult<()> {
+        use crate::clipping_op_native::emptyRead;
+        if read.getReadLength() == 0 || left == right {
+            return emptyRead(read);
+        }
+        Self::hardClipByReferenceCoordinatesRightTail(read, right)?;
+        if left > read.getAlignmentEnd().map_err(sam_error)? {
+            return emptyRead(read);
+        }
+        Self::hardClipByReferenceCoordinatesLeftTail(read, left)
+    }
+    fn hardClipByReferenceCoordinatesLeftTail(read: &mut SAMRecord, refStop: i32) -> HtsResult<()> {
+        Self::hardClipByReferenceCoordinates(read, true, refStop)
+    }
+    fn hardClipByReferenceCoordinatesRightTail(
+        read: &mut SAMRecord,
+        refStart: i32,
+    ) -> HtsResult<()> {
+        Self::hardClipByReferenceCoordinates(read, false, refStart)
+    }
+    fn hardClipByReferenceCoordinates(
+        read: &mut SAMRecord,
+        left: bool,
+        coord: i32,
+    ) -> HtsResult<()> {
+        use crate::read_utils_native::{getReadIndexForReferenceCoordinate, getSoftStart};
+        let len = read.getReadLength();
+        if len == 0 {
+            return Ok(());
+        }
+        let Some((index, op)) = getReadIndexForReferenceCoordinate(
+            getSoftStart(read)?,
+            read.getCigar().map_err(sam_error)?,
+            coord,
+        ) else {
+            return Ok(());
+        };
+        let clip = if left {
+            ClippingOp {
+                start: 0,
+                stop: index - i32::from(!op.consumesReadBases()),
+            }
+        } else {
+            ClippingOp {
+                start: index,
+                stop: len - 1,
+            }
+        };
+        if clip.stop < 0 {
+            return Ok(());
+        }
+        if clip.start > clip.stop {
+            return Err(crate::queryname_sam::exception("org.broadinstitute.hellbender.exceptions.GATKException",format!("START ({}) > ({}) STOP -- this should never happen, please check read: {} (CIGAR: {})",clip.start,clip.stop,read.toString().map_err(sam_error)?,read.getCigarString().unwrap_or("*"))));
+        }
+        clip.applyHardClipBases(read)
+    }
+}
+
+impl ReadClipper {
+    pub(crate) fn revertSoftClippedBases(read: &mut SAMRecord) -> HtsResult<()> {
+        ClippingOp::applyRevertSoftClippedBases(read)
+    }
+
+    pub(crate) fn hardClipLowQualEnds(&mut self, read: &mut SAMRecord, lowQual: i8) -> HtsResult<()> {
+        self.clipLowQualEnds(read, ClippingRepresentation::HARDCLIP_BASES, lowQual)
+    }
+
+    pub(crate) fn softClipLowQualEnds(&mut self, read: &mut SAMRecord, lowQual: i8) -> HtsResult<()> {
+        self.clipLowQualEnds(read, ClippingRepresentation::SOFTCLIP_BASES, lowQual)
+    }
+
+    fn clipLowQualEnds(
+        &mut self,
+        read: &mut SAMRecord,
+        algorithm: ClippingRepresentation,
+        lowQual: i8,
+    ) -> HtsResult<()> {
+        let length = read.getReadLength();
+        if length == 0 {
+            return Ok(());
+        }
+        let q = read.getBaseQualities().unwrap_or_default();
+        let low = |i: i32| {
+            q.get(i as usize).map(|v| (*v as i8) <= lowQual).ok_or_else(|| {
+                crate::queryname_sam::exception(
+                    "java.lang.ArrayIndexOutOfBoundsException",
+                    format!("Index {i} out of bounds for length {}", q.len()),
+                )
+            })
+        };
+        let mut left = 0;
+        let mut right = length - 1;
+        while right >= 0 && low(right)? {
+            right -= 1;
+        }
+        while left < length && low(left)? {
+            left += 1;
+        }
+        if left > right {
+            return crate::clipping_op_native::emptyRead(read);
+        }
+        // Right before left: both offsets refer to the original read.
+        if right < length - 1 {
+            self.addOp(ClippingOp { start: right + 1, stop: length - 1 });
+        }
+        if left > 0 {
+            self.addOp(ClippingOp { start: 0, stop: left - 1 });
+        }
+        self.clipRead(read, algorithm, false, false).map(|_| ())
+    }
+}

@@ -229,3 +229,32 @@ fn getNumOfReads(vc: &VariantContext) -> HtsResult<i64> {
     }
     Ok(if reads <= 0 { -1 } else { reads })
 }
+
+/// No reads omits MQ, while nonempty evidence containing only unavailable
+/// mapping qualities produces the raw pair (0,0) and the final value NaN.
+#[cfg(feature = "jvm-free")]
+pub fn calculateRawData(mappingQualities: impl IntoIterator<Item = i32>) -> Option<[i64; 2]> {
+    let mut hasEvidence = false;
+    let (mut squareSum, mut numReadsUsed) = (0_i64, 0_i64);
+    for quality in mappingQualities {
+        hasEvidence = true;
+        if quality != crate::quality_utils::MAPPING_QUALITY_UNAVAILABLE {
+            let mq = i64::from(quality);
+            squareSum = squareSum.wrapping_add(mq * mq);
+            numReadsUsed = numReadsUsed.wrapping_add(1);
+        }
+    }
+    hasEvidence.then_some([squareSum, numReadsUsed])
+}
+
+#[cfg(feature = "jvm-free")]
+pub fn annotateRawData(mappingQualities: impl IntoIterator<Item = i32>) -> Option<String> {
+    let [squares, count] = calculateRawData(mappingQualities)?;
+    Some(format!("{squares},{count}"))
+}
+
+#[cfg(feature = "jvm-free")]
+pub fn annotate(mappingQualities: impl IntoIterator<Item = i32>) -> Option<String> {
+    let [squares, count] = calculateRawData(mappingQualities)?;
+    Some(makeFinalizedAnnotationString(count, squares))
+}

@@ -24,7 +24,7 @@ impl<'a> MetricsCollectorSpark for InsertSizeMetricsCollectorSpark<'a> {
         header: &SAMFileHeader,
         defaultHeaders: &[String],
     ) -> HtsResult<Self> {
-        let collector = InsertSizeMetricsCollector::initialize(args, header);
+        let collector = InsertSizeMetricsCollector::initialize(args, header)?;
         let mut metricsFile = MetricsFile::<i32>::new();
         for header in defaultHeaders {
             metricsFile
@@ -42,11 +42,11 @@ impl<'a> MetricsCollectorSpark for InsertSizeMetricsCollectorSpark<'a> {
         self.collector.acceptRecord(read)
     }
 
-    fn saveMetrics(mut self, _inputBaseName: &str) -> HtsResult<()> {
+    fn saveMetrics(mut self, inputBaseName: &str) -> HtsResult<()> {
         if self.empty {
             return Err(Failure(3,
             "org.broadinstitute.hellbender.exceptions.GATKException: No valid reads found in input file.".into()));
         }
-        self.collector.finish(&mut self.metricsFile)
+        self.collector.finish(&mut self.metricsFile, inputBaseName)
     }
 }

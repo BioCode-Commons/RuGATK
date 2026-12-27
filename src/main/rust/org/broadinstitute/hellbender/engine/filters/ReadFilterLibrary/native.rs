@@ -214,7 +214,7 @@ fn read_group_record(read: &SAMRecord, inverted: bool) -> HtsResult<Option<&SAMR
 }
 
 // SAMRecordToGATKReadAdapter.mateIsUnmapped is only valid for paired reads.
-fn mate_unmapped(read: &SAMRecord) -> bool {
+pub(crate) fn mate_unmapped(read: &SAMRecord) -> bool {
     read.getFlags() & 0x8 != 0
         || read.getMateReferenceName() == "*"
         || read.getMateAlignmentStart() == 0
@@ -332,7 +332,7 @@ pub(crate) enum Filter<'a> {
     Platform(platform::native::PlatformReadFilter),
     PlatformUnit(HashSet<&'a str>),
     ReadGroupBlackList(&'a [String], Vec<(String, String)>),
-    ReadGroupHasFlowOrder(bool, std::sync::Once),
+    ReadGroupHasFlowOrder(bool),
     IntervalOverlap(overlap::native::IntervalOverlapReadFilter<'a>),
     Metrics(metrics::MetricsReadFilter),
     NotOpticalDuplicate,
@@ -340,7 +340,7 @@ pub(crate) enum Filter<'a> {
     HmerQualitySymetric,
     FlowBasedTPAttributeSymetric,
     FlowBasedTPAttributeValid(super::tp_valid::FlowBasedTPAttributeValidReadFilter),
-    WellformedFlowBased(bool, std::sync::Once),
+    WellformedFlowBased(bool),
 }
 
 impl<'a> Filter<'a> {
@@ -381,7 +381,6 @@ impl<'a> Filter<'a> {
             ),
             "WellformedFlowBasedReadFilter" => Self::WellformedFlowBased(
                 args.get("verbosity") != Some("ERROR"),
-                std::sync::Once::new(),
             ),
             "PassesVendorQualityCheckReadFilter" => Self::PassesVendorQualityCheck,
             "PrimaryLineReadFilter" => Self::PrimaryLine,
@@ -468,7 +467,6 @@ impl<'a> Filter<'a> {
             }
             "ReadGroupHasFlowOrderReadFilter" => Self::ReadGroupHasFlowOrder(
                 args.get("verbosity") != Some("ERROR"),
-                std::sync::Once::new(),
             ),
             "IntervalOverlapReadFilter" => {
                 required("keep-intervals")?;
@@ -519,7 +517,7 @@ impl<'a> Filter<'a> {
                     .test_native(read)
             }
             Self::FlowBasedTPAttributeValid(filter) => return filter.test_native(read),
-            Self::WellformedFlowBased(warn, once) => {
+            Self::WellformedFlowBased(warn) => {
                 if inverted {
                     return Err(bad_record(concat!(
                         "java.lang.NullPointerException: Cannot invoke \"org.broadinstitute.hellbender.engine.filters.ReadFilter.test(",
@@ -528,7 +526,7 @@ impl<'a> Filter<'a> {
                 }
                 return super::wellformed_flow::test_native(read, || {
                     Ok(wellformed::test(read, dictionary)?
-                        && flow::test_native(read_group_record(read, false)?, *warn, once))
+                        && flow::test_native(read_group_record(read, false)?, *warn))
                 });
             }
             Self::PassesVendorQualityCheck => !read.getReadFailsVendorQualityCheckFlag(),
@@ -673,13 +671,13 @@ impl<'a> Filter<'a> {
             Self::ReadGroupBlackList(_, terms) => {
                 blacklist::test_native(read_group_record(read, inverted)?, terms)
             }
-            Self::ReadGroupHasFlowOrder(warn, once) => {
+            Self::ReadGroupHasFlowOrder(warn) => {
                 if inverted && read_group(read)?.is_some() {
                     return Err(bad_record(
                         "java.lang.NullPointerException: Cannot invoke \"htsjdk.samtools.SAMFileHeader.getReadGroup(String)\" because \"this.samHeader\" is null"
                     ));
                 }
-                flow::test_native(read_group_record(read, inverted)?, *warn, once)
+                flow::test_native(read_group_record(read, inverted)?, *warn)
             }
             Self::Platform(filter) => {
                 filter.test(read_group_record(read, inverted)?.and_then(|rg| rg.getPlatform()))

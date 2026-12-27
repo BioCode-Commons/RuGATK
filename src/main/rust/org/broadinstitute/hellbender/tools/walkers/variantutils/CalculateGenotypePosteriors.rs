@@ -94,8 +94,7 @@ fn onTraversalStart(
             return Err(user("Bad input: VCF does not have a properly formatted MLEAC field: the field type should be \"Integer\""));
         }
     }
-    let mut samples = header.getGenotypeSamples().to_vec();
-    samples.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+    let samples = crate::vcf_utils_native::getSortedSampleSetForHeader(header).to_vec();
     let mut lines = VCFUtils::smartMergeHeaders(&mut [header.clone()], true).map_err(internal)?;
     for key in ["AC", "AF", "AN"] {
         lines.push(

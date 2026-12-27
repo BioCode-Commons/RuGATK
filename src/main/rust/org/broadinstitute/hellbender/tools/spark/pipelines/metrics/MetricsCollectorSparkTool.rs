@@ -5,7 +5,7 @@ use crate::{
     failure::{Failure, HtsResult},
     gatk_spark_tool::GATKSparkTool,
     metrics_collector_spark::MetricsCollectorSpark,
-    queryname_sam::getCommandLineWith,
+    queryname_sam::getCommandLineWithSpecialArguments,
     read_walker_native::library::metrics::MetricsReadFilter,
     variant_walker::native::user,
 };
@@ -47,8 +47,14 @@ pub(crate) fn getDefaultHeaders(
         ("create-output-variant-index", Some("true")),
         ("spark-master", Some("local[*]")),
     ]);
+    if matches!(tool,
+        "CollectBaseDistributionByCycleSpark" | "MeanQualityByCycleSpark" |
+        "QualityScoreDistributionSpark" | "MarkDuplicatesSpark" | "CollectInsertSizeMetricsSpark"
+    ) {
+        declarations.push(("tmp-dir", None));
+    }
     Ok([
-        getCommandLineWith(tool, args, &declarations),
+        getCommandLineWithSpecialArguments(tool, args, &declarations, tool == "MarkDuplicatesSpark"),
         format!("Started on: {}", getDateTimeForDisplay()?),
     ])
 }

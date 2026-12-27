@@ -169,7 +169,9 @@ fn instanceMain(args: &[impl AsRef<OsStr>]) -> HtsResult<()> {
     let path =
         reference.ok_or("Argument reference was missing: Argument 'reference' is required")?;
     let mut tool = FastaReferenceMaker::new(output, width)?;
-    traverse(path, &intervals, &mut tool)
+    crate::gkl_bgzf::with_compression(crate::gkl_bgzf::Level::Launcher, false, || {
+        traverse(path, &intervals, &mut tool)
+    })
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {

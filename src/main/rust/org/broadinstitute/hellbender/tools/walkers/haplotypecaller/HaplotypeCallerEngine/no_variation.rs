@@ -1,0 +1,274 @@
+//! HC no-variation arm with optional AssemblyBasedCallerUtils.finalizeRegion.
+//! One sample, no posterior priors and no debug writer.
+use super::called::GenotypedRegion;
+use crate::{
+    alignment_utils::unclippedReadLength,
+    assembly_based_caller_utils_native::{
+        finalizeRegion, AssemblyRegionReads, FinalizationOptions, ReferenceEvidence,
+    },
+    clipping_op_native::elements,
+    failure::{Failure, HtsResult},
+    queryname_sam::{exception, sam_error},
+    read_walker_native::library::{read_group, Filter},
+    reference_confidence_model::{
+        native::{
+            ConfidenceError, RefVsAnyModel, ReferenceConfidenceModel, ReferenceConfidenceRegion,
+            ReferenceRead,
+        },
+        ORIGINAL_SOFTCLIP_END_TAG, ORIGINAL_SOFTCLIP_START_TAG,
+    },
+    reference_context_native::ReferenceContext,
+    simple_interval::SimpleInterval,
+    vector_logless_pairhmm_native::Haplotype,
+};
+use ruhtsjdk::htsjdk::{
+    samtools::{SAMFileHeader, SAMRecord},
+    variant::variantcontext::VariantContext,
+};
+use std::borrow::{Borrow, Cow};
+
+const READ_LENGTH_FILTER_THRESHOLD: i32 = 10;
+
+pub struct FinalizedAssemblyRegion<'a, R = SAMRecord> {
+    pub header: &'a SAMFileHeader,
+    pub span: &'a SimpleInterval,
+    pub paddedSpan: &'a SimpleInterval,
+    pub reads: &'a mut Vec<R>,
+    pub sample: &'a str,
+    pub ploidy: i32,
+    pub mappingQualityThreshold: i32,
+    pub keepRG: Option<&'a str>,
+    pub useSoftClippedBases: bool,
+    pub indelInformativeDepthIndelSize: i32,
+}
+
+/// In referenceModelForNoVariation the returned set of rejected reads is
+/// unused. Record decisions first so a failing predicate leaves the region
+/// intact. The surviving reads retain the same order as removeAll.
+pub fn filterNonPassingReads<R: Borrow<SAMRecord>>(
+    region: &mut FinalizedAssemblyRegion<'_, R>,
+) -> HtsResult<()> {
+    let mut rejected = Vec::new();
+    let dictionary = region.header.getSequenceDictionary();
+    for (i, rec) in region.reads.iter().enumerate() {
+        let rec = rec.borrow();
+        if unclippedReadLength(rec)? < READ_LENGTH_FILTER_THRESHOLD
+            || rec.getMappingQuality() < region.mappingQualityThreshold
+            || !Filter::MateOnSameContigOrNoMappedMate.test(rec, dictionary, false)?
+            || if let Some(id) = region.keepRG {
+                read_group(rec)?.ok_or_else(||exception(
+                    "java.lang.NullPointerException",
+                    "Cannot invoke \"String.equals(Object)\" because the return value of \"org.broadinstitute.hellbender.utils.read.GATKRead.getReadGroup()\" is null"
+                ))? != id
+            } else {
+                false
+            }
+        {
+            rejected.push(i);
+        }
+    }
+    if !rejected.is_empty() {
+        let mut gone = rejected.into_iter().peekable();
+        let mut i = 0;
+        region.reads.retain(|_| {
+            let keep = gone.next_if_eq(&i).is_none();
+            i += 1;
+            keep
+        });
+    }
+    Ok(())
+}
+
+/// No priors and no variant calls: the dummy likelihoods contain the one
+/// reference haplotype and the retained evidence. No likelihood matrix is
+/// accessed by calculateRefConfidence.
+pub fn referenceModelForNoVariation<R: Borrow<SAMRecord>>(
+    model: &mut ReferenceConfidenceModel,
+    snps: &mut RefVsAnyModel,
+    referenceReader: &mut ReferenceContext,
+    mut region: FinalizedAssemblyRegion<'_, R>,
+    emitReferenceConfidence: bool,
+) -> Result<Vec<VariantContext>, ConfidenceError> {
+    if !emitReferenceConfidence {
+        return Ok(Vec::new());
+    }
+    filterNonPassingReads(&mut region).map_err(ConfidenceError::Failure)?;
+
+    // Here paddedReferenceLoc is exactly region.getPaddedSpan(). The
+    // reference alignment starts at offset 0 and spans the normalized FASTA
+    // bases. Only the sequence and Haplotype equality participate below.
+    let paddedLoc = region.paddedSpan;
+    let bases = referenceReader
+        .getBases(
+            paddedLoc.getContig(),
+            paddedLoc.getStart(),
+            paddedLoc.getEnd(),
+        )
+        .map_err(ConfidenceError::Failure)?;
+    let refHaplotype = Haplotype {
+        bases: &bases,
+        reference: true,
+        uniquenessValue: 0,
+    };
+    let haplotypes = [refHaplotype];
+    for read in &*region.reads {
+        let id = read_group(read.borrow()).map_err(ConfidenceError::Failure)?;
+        if region
+            .header
+            .getReadGroup(id)
+            .and_then(|group| group.getSample())
+            != Some(region.sample)
+        {
+            return Err(ConfidenceError::Failure(Failure(
+                69,
+                "HC confidence requires evidence assigned to the selected sample".into(),
+            )));
+        }
+    }
+    let sites = calculateRegionConfidence(
+        model,
+        snps,
+        GenotypedRegion {
+            header: region.header,
+            span: region.span,
+            paddedSpan: paddedLoc,
+            reads: region.reads,
+            sample: region.sample,
+            ploidy: region.ploidy,
+            useSoftClippedBases: region.useSoftClippedBases,
+            indelInformativeDepthIndelSize: region.indelInformativeDepthIndelSize,
+            refHaplotype,
+            calledHaplotypes: &haplotypes,
+            variantCalls: &[],
+        },
+    )?;
+    Ok(sites.into_iter().map(Cow::into_owned).collect())
+}
+
+/// Both flanks and the genotyped center share the same pileup extraction.
+/// Borrowing intact flanking reads avoids materializing another SAM record.
+pub(super) fn calculateRegionConfidence<'v, R: Borrow<SAMRecord>>(
+    model: &mut ReferenceConfidenceModel,
+    snps: &mut RefVsAnyModel,
+    region: GenotypedRegion<'_, 'v, R>,
+) -> Result<Vec<Cow<'v, VariantContext>>, ConfidenceError> {
+    let cigars = region
+        .reads
+        .iter()
+        .map(|read| read.borrow().getCigar().map(elements).map_err(sam_error))
+        .collect::<HtsResult<Vec<_>>>()
+        .map_err(ConfidenceError::Failure)?;
+
+    let mut plain = Vec::new();
+    let mut masked = Vec::new();
+    if region.useSoftClippedBases {
+        plain.reserve(cigars.len());
+    } else {
+        masked.reserve(cigars.len());
+    }
+    for (rec, cigar) in region.reads.iter().zip(&cigars) {
+        let rec = rec.borrow();
+        let read = ReferenceRead::new(
+            rec.getReadBases().unwrap_or_default(),
+            rec.getBaseQualities().unwrap_or_default(),
+            cigar,
+        );
+        if region.useSoftClippedBases {
+            plain.push(ReferenceEvidence::new(rec, read).map_err(ConfidenceError::Failure)?);
+        } else {
+            let bound = |tag: &str| {
+                rec.getIntegerAttribute(tag)
+                    .map_err(|e| ConfidenceError::Failure(sam_error(e.into())))
+            };
+            let read = read.withOriginalSoftClipBounds(
+                bound(ORIGINAL_SOFTCLIP_START_TAG)?,
+                bound(ORIGINAL_SOFTCLIP_END_TAG)?,
+            );
+            masked.push(ReferenceEvidence::new(rec, read).map_err(ConfidenceError::Failure)?);
+        }
+    }
+    let input = ReferenceConfidenceRegion {
+        refHaplotype: region.refHaplotype,
+        calledHaplotypes: region.calledHaplotypes,
+        header: region.header,
+        span: region.span,
+        paddedSpan: region.paddedSpan,
+        samples: &[region.sample],
+        ploidy: region.ploidy,
+        evidence: &mut plain,
+        variantCalls: region.variantCalls,
+        indelInformativeDepthIndelSize: region.indelInformativeDepthIndelSize,
+    };
+    let sites = if region.useSoftClippedBases {
+        model.calculateRefConfidence(snps, input)?
+    } else {
+        model.calculateRefConfidenceWithoutSoftClips(
+            snps,
+            ReferenceConfidenceRegion {
+                evidence: &mut masked,
+                refHaplotype: input.refHaplotype,
+                calledHaplotypes: input.calledHaplotypes,
+                header: input.header,
+                span: input.span,
+                paddedSpan: input.paddedSpan,
+                samples: input.samples,
+                ploidy: input.ploidy,
+                variantCalls: input.variantCalls,
+                indelInformativeDepthIndelSize: input.indelInformativeDepthIndelSize,
+            },
+        )?
+    };
+    Ok(sites)
+}
+
+/// Inputs for one HC reference-only region, before optional finalization.
+/// Ploidy is already resolved by the local genotyping engine for this span.
+/// No priors or auxiliary debug writer are used here.
+pub struct NoVariationRegion<'a, 'r> {
+    pub region: &'a mut AssemblyRegionReads<'r>,
+    pub header: &'a SAMFileHeader,
+    pub span: &'a SimpleInterval,
+    pub sample: &'a str,
+    pub ploidy: i32,
+    pub mappingQualityThreshold: i32,
+    pub keepRG: Option<&'a str>,
+    pub indelInformativeDepthIndelSize: i32,
+    pub finalization: &'a FinalizationOptions,
+}
+
+/// Both tracks are finalized together. Only the primary track participates
+/// in the subsequent HC non-passing read filter and reference model.
+pub fn referenceModelForNoVariationWithFinalization(
+    model: &mut ReferenceConfidenceModel,
+    snps: &mut RefVsAnyModel,
+    referenceReader: &mut ReferenceContext,
+    input: NoVariationRegion<'_, '_>,
+    needsToBeFinalized: bool,
+    emitReferenceConfidence: bool,
+) -> Result<Vec<VariantContext>, ConfidenceError> {
+    if !emitReferenceConfidence {
+        return Ok(Vec::new());
+    }
+    if needsToBeFinalized {
+        finalizeRegion(input.region, input.header, input.sample, input.finalization)
+            .map_err(ConfidenceError::Failure)?;
+    }
+    referenceModelForNoVariation(
+        model,
+        snps,
+        referenceReader,
+        FinalizedAssemblyRegion {
+            header: input.header,
+            span: input.span,
+            paddedSpan: input.region.paddedSpan,
+            reads: &mut input.region.reads,
+            sample: input.sample,
+            ploidy: input.ploidy,
+            mappingQualityThreshold: input.mappingQualityThreshold,
+            keepRG: input.keepRG,
+            useSoftClippedBases: !input.finalization.overrideSoftclipFragmentCheck,
+            indelInformativeDepthIndelSize: input.indelInformativeDepthIndelSize,
+        },
+        true,
+    )
+}

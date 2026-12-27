@@ -105,6 +105,9 @@ struct Partitions<'a> {
 enum Input<'a> {
     Original(GATKSparkTool<'a>),
     Prepared(Vec<SAMRecord>, Vec<usize>),
+    // ReadsSparkSink's overload without explicit index booleans writes
+    // both indexes when permitted by the output format and sort order.
+    LazySingle(Box<dyn FnOnce() -> HtsResult<Vec<SAMRecord>> + 'a>),
 }
 impl Partitions<'_> {
     fn nextPartition(
@@ -387,6 +390,16 @@ impl ReadsSparkSink {
         )
     }
 
+    pub(crate) fn writeLazySinglePartition(
+        args: &ParsedArguments,
+        header: Arc<SAMFileHeader>,
+        settings: WriteArguments,
+        output: &str,
+        records: impl FnOnce() -> HtsResult<Vec<SAMRecord>>,
+    ) -> HtsResult<()> {
+        Self::write(Input::LazySingle(Box::new(records)), args, header, false, settings, output)
+    }
+
     fn write(
         source: Input,
         args: &ParsedArguments,
@@ -448,11 +461,20 @@ impl ReadsSparkSink {
         }
         // With one reducer the transformed RDD is evaluated by the write
         // stage itself. With range sampling evaluation precedes staging.
-        let duringWrite = sort
+        let automaticIndexes = matches!(&source, Input::LazySingle(_));
+        let duringWrite = automaticIndexes || sort
             && reducers == 1
             && matches!(&source,Input::Original(ctx) if ctx.reads.as_ref().is_some_and(|reads| reads.transform.is_some()));
         let prepare = || -> HtsResult<_> {
             Ok(match source {
+                Input::LazySingle(materialize) => {
+                    let records = materialize()?;
+                    Partitions {
+                        input: None,
+                        sizes: vec![records.len()].into_iter(),
+                        sorted: records.into_iter(),
+                    }
+                }
                 Input::Prepared(records, sizes) => Partitions {
                     input: None,
                     sizes: sizes.into_iter(),
@@ -505,9 +527,9 @@ impl ReadsSparkSink {
         let reads = materialize()?;
         let part = parts.join("part-00000");
         let bai = !sam
-            && args.get("create-output-bam-index") != Some("false")
+            && (automaticIndexes || args.get("create-output-bam-index") != Some("false"))
             && header.getSortOrder() == SortOrder::coordinate;
-        let sbi = !sam && args.get("create-output-bam-splitting-index") != Some("false");
+        let sbi = !sam && (automaticIndexes || args.get("create-output-bam-splitting-index") != Some("false"));
         let result = if sam {
             Self::writeSam(reads, header, &part)
         } else {

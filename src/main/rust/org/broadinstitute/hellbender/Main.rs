@@ -17,6 +17,12 @@ fn printVersionInfo() {
     }
 }
 
+#[cfg(feature = "jvm-free")]
+#[allow(non_snake_case)]
+pub fn getToolDeprecationMessage(toolName: &str) -> Option<String> {
+    crate::deprecated_tools_registry::DeprecatedToolsRegistry::getToolDeprecationInfo(toolName)
+}
+
 #[cfg(feature = "htsjdk-jni")]
 pub(crate) fn print_version_to_system_out(env: &mut jni::JNIEnv) -> crate::reference_types::HtsResult<()> {
     let out = env.get_static_field("java/lang/System", "out", "Ljava/io/PrintStream;")?.l()?;
@@ -62,10 +68,10 @@ pub fn mainEntry() -> ExitCode {
         const TOOLS: &[&str] = &[
             "CountBases", "CountReads", "GenomicsDBImport", "GenotypeGVCFs",
             "CountVariants", "Concordance", "CountBasesInReference",
-            "CountFalsePositives", "FastaReferenceMaker", "GetSampleName",
+            "CountFalsePositives", "FastaReferenceMaker", "FastaAlternateReferenceMaker", "GetSampleName",
             "IndexFeatureFile", "FlagStat", "PrintReadsHeader", "EvaluateInfoFieldConcordance",
             "ReferenceBlockConcordance", "AnnotateIntervals", "PreprocessIntervals",
-            "VCFComparator", "VariantRecalibrator", "ApplyVQSR", "ExtractVariantAnnotations", "TrainVariantAnnotationsModel", "ScoreVariantAnnotations", "ValidateBasicSomaticShortMutations", "AnnotateVcfWithBamDepth", "FilterIntervals", "CalculateMixingFractions",
+            "VCFComparator", "VariantRecalibrator", "ApplyVQSR", "ExtractVariantAnnotations", "TrainVariantAnnotationsModel", "NVScoreVariants", "ScoreVariantAnnotations", "ValidateBasicSomaticShortMutations", "AnnotateVcfWithBamDepth", "FilterIntervals", "CalculateMixingFractions",
             "PrintBGZFBlockInformation", "CollectReadCounts", "CRAMIssue8768Detector", "CompareBaseQualities",
             "SplitCRAM",
             "DumpTabixIndex",
@@ -102,7 +108,9 @@ pub fn mainEntry() -> ExitCode {
             "ConvertHeaderlessHadoopBamShardToBam",
             "CreateHadoopBamSplittingIndex",
             "DenoiseReadCounts",
+            "PlotDenoisedCopyRatios", "PlotModeledSegments",
             "CreateReadCountPanelOfNormals",
+            "HaplotypeBasedVariantRecaller",
             "SplitNCigarReads", "ASEReadCounter", "MethylationTypeCaller", "DepthOfCoverage", "CallableLoci", "Pileup", "CheckPileup", "ClipReads", "PrintReads", "UnmarkDuplicates", "AddOriginalAlignmentTags",
             "FixMisencodedBaseQualityReads",
             "RevertBaseQualityScores",
@@ -114,6 +122,8 @@ pub fn mainEntry() -> ExitCode {
             "CalibrateDragstrModel",
             #[cfg(feature = "gkl-bgzf")]
             "VariantEval",
+            #[cfg(feature = "gkl-bgzf")]
+            "AlleleFrequencyQC",
             #[cfg(feature = "gkl-bgzf")]
             "CalculateGenotypePosteriors",
             #[cfg(feature = "gkl-bgzf")]
@@ -149,6 +159,10 @@ pub fn mainEntry() -> ExitCode {
             #[cfg(all(feature = "bwa-index", target_os = "linux", target_arch = "x86_64"))]
             "BwaMemIndexImageCreator",
             "GtfToBed", "CompareReferences", "CheckReferenceCompatibility",
+            "GroundTruthScorer",
+            "FlowFeatureMapper",
+            "AddFlowBaseQuality",
+            "AddFlowSNVQuality",
             "ReadAnonymizer",
             "CollectAllelicCounts",
             "CollectAllelicCountsSpark", "PrintVariantsSpark", "PrintReadsSpark", "SortSamSpark", "RevertSamSpark",
@@ -172,6 +186,19 @@ pub fn mainEntry() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         if !TOOLS.contains(&tool) {
+            if let Some(message) = getToolDeprecationMessage(tool) {
+                // Main.extractCommandLineProgram checks for version flags before
+                // reporting a retired command, even when other arguments are present.
+                if args.iter().any(|a| a == "--version" || a == "-version") {
+                    printVersionInfo();
+                    return ExitCode::SUCCESS;
+                }
+                // Show only commands that can run in this build, as --help does.
+                eprintln!("{}", TOOLS.join("\n"));
+                return crate::variant_walker::native::report(Err(
+                    crate::variant_walker::native::user(message),
+                ));
+            }
             eprintln!("{tool} is not available in the JVM-free build");
             return ExitCode::from(69);
         }
@@ -189,6 +216,7 @@ pub fn mainEntry() -> ExitCode {
             "VCFComparator" => return crate::vcf_comparator::run_os(args),
             "VariantRecalibrator" => return crate::variant_recalibrator::run_os(args),
             "ExtractVariantAnnotations" => return crate::extract_variant_annotations::run_os(args),
+            "NVScoreVariants" => return crate::nv_score_variants::run_os(args),
             "ScoreVariantAnnotations" => return crate::score_variant_annotations::run_os(args),
             "TrainVariantAnnotationsModel" => return crate::train_variant_annotations_model::run_os(args),
             "ValidateBasicSomaticShortMutations" => return crate::validate_basic_somatic_short_mutations::run_os(args),
@@ -200,6 +228,8 @@ pub fn mainEntry() -> ExitCode {
             "ConvertHeaderlessHadoopBamShardToBam" => return crate::convert_headerless_hadoop_bam_shard_to_bam::run_cli_os(args),
             "CreateHadoopBamSplittingIndex" => return crate::create_hadoop_bam_splitting_index::run_cli_os(args),
             "DenoiseReadCounts" => return crate::denoise_read_counts::run_os(args),
+            "PlotDenoisedCopyRatios" => return crate::plot_denoised_copy_ratios::run_os(args),
+            "PlotModeledSegments" => return crate::plot_modeled_segments::run_os(args),
             "CreateReadCountPanelOfNormals" => return crate::create_read_count_panel_of_normals::run_os(args),
             "SplitNCigarReads" => return crate::split_n_cigar_reads::run_os(args),
             "ASEReadCounter" => return crate::ase_read_counter::run_os(args),
@@ -208,6 +238,7 @@ pub fn mainEntry() -> ExitCode {
             "CallableLoci" => return crate::callable_loci::run_os(args),
             "CheckPileup" => return crate::check_pileup::run_os(args),
             "Pileup" => return crate::pileup::run_os(args),
+            "HaplotypeBasedVariantRecaller" => return crate::haplotype_based_variant_recaller::HaplotypeBasedVariantRecaller::run_os(args),
             "ClipReads" => return crate::clip_reads::run_os(args),
             "PrintReads" => return crate::print_reads_native::PrintReads::run_os(args),
             "UnmarkDuplicates" => return crate::unmark_duplicates_native::UnmarkDuplicates::run_os(args),
@@ -222,6 +253,8 @@ pub fn mainEntry() -> ExitCode {
             "CalibrateDragstrModel" => return crate::calibrate_dragstr_model::run_os(args),
             #[cfg(feature = "gkl-bgzf")]
             "VariantEval" => return crate::variant_eval::run_os(args),
+            #[cfg(feature = "gkl-bgzf")]
+            "AlleleFrequencyQC" => return crate::variant_eval::allele_frequency_qc::run_os(args),
             #[cfg(feature = "gkl-bgzf")]
             "CalculateGenotypePosteriors" => return crate::calculate_genotype_posteriors::run_os(args),
             #[cfg(feature = "gkl-bgzf")]
@@ -259,6 +292,10 @@ pub fn mainEntry() -> ExitCode {
             "CompareReferences" => return crate::compare_references::run_os(args),
             "LeftAlignIndels" => return crate::left_align_indels::LeftAlignIndels::run_os(args),
             "GtfToBed" => return crate::gtf_to_bed::run_os(args),
+            "AddFlowSNVQuality" => return crate::add_flow_snv_quality_native::AddFlowSNVQuality::run_os(args),
+            "GroundTruthScorer" => return crate::ground_truth_scorer::GroundTruthScorer::run_os(args),
+            "FlowFeatureMapper" => return crate::flow_feature_mapper::FlowFeatureMapper::run_os(args),
+            "AddFlowBaseQuality" => return crate::add_flow_base_quality::AddFlowBaseQuality::run_os(args),
             "ReadAnonymizer" => return crate::read_anonymizer::ReadAnonymizer::run_os(args),
             "CollectAllelicCounts" => return crate::collect_allelic_counts::run_os(args),
             "CollectAllelicCountsSpark" => return crate::collect_allelic_counts_spark::run_os(args),
@@ -322,6 +359,7 @@ pub fn mainEntry() -> ExitCode {
             "TransferReadTags" => return crate::transfer_read_tags::run_cli_os(args),
             "PostProcessReadsForRSEM" => return crate::post_process_reads_for_rsem::run_cli_os(args),
             "FastaReferenceMaker" => return crate::fasta_reference_maker::run_os(args),
+            "FastaAlternateReferenceMaker" => return crate::fasta_alternate_reference_maker::run_os(args),
             _ => {}
         }
     }

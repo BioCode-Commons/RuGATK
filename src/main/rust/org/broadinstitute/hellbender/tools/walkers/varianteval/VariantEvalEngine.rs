@@ -181,6 +181,8 @@ impl<'a> VariantEvalEngine<'a> {
                             refBases: vec.getReferenceContext(),
                             overlapping,
                             eval,
+                            comp,
+                            afScale: opt.afScale,
                             compName: inputs.get(index).map(|t| t.name),
                             evalName,
                             sample: sample.unwrap_or(sample::ALL),

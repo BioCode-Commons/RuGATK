@@ -8,6 +8,49 @@ use std::hash::Hash;
 
 #[cfg(feature = "jvm-free")]
 #[allow(non_snake_case)]
+pub(crate) fn generatePlots(
+    csvFile: &std::path::Path,
+    maybeGzipedExampleReportFile: &std::path::Path,
+    output: &std::path::Path,
+    tmp: Option<&std::path::Path>,
+) -> crate::failure::HtsResult<()> {
+    use crate::{
+        r_script_executor::RScriptExecutor,
+        train_variant_annotations_model::TemporaryFiles,
+        variant_walker::native::user,
+    };
+    use ruhtsjdk::htsjdk::samtools::util::IOUtil;
+    use rupicard_jdk::java::io::file::absolute;
+    // IOUtils.gunzipToTempIfNeeded tests the literal ".gz" suffix. Keep the
+    // uncompressed report alive until R finishes reading its argument table.
+    let mut unzipped;
+    let path;
+    let exampleReportFile = if maybeGzipedExampleReportFile.as_os_str().as_encoded_bytes().ends_with(b".gz") {
+        unzipped = TemporaryFiles::create(tmp)?;
+        path = unzipped.path("unzippedFile", "tmp");
+        let mut input = IOUtil::openGzipFileForReading(maybeGzipedExampleReportFile).map_err(user)?;
+        let mut file = std::fs::File::create(&path).map_err(user)?;
+        std::io::copy(&mut input, &mut file).map_err(user)?;
+        path.as_path()
+    } else {
+        maybeGzipedExampleReportFile
+    };
+    let mut executor = RScriptExecutor::new();
+    executor.addScript("BQSR.R", include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/main/resources/org/broadinstitute/hellbender/utils/recalibration/BQSR.R"
+    )));
+    executor.addArgs([
+        absolute(csvFile).map_err(user)?,
+        absolute(exampleReportFile).map_err(user)?,
+        absolute(output).map_err(user)?,
+    ]);
+    executor.exec(tmp).map_err(RScriptExecutor::messageOnly)?;
+    Ok(())
+}
+
+#[cfg(feature = "jvm-free")]
+#[allow(non_snake_case)]
 pub(crate) fn generateCsv(
     out: &mut impl std::io::Write,
     reports: &[(&str, crate::recalibration_report::CovariateReport)],

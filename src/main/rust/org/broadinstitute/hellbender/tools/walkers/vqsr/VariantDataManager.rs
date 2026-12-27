@@ -390,7 +390,7 @@ impl VariantDataManager {
             Allele::create("N", true).map_err(internal)?,
             Allele::create("<VQSR>", false).map_err(internal)?,
         ];
-        for d in &self.data {
+        let record = |d: &VariantDatum| {
             let alleles = d.alleles.as_ref().unwrap_or(&standard).to_vec();
             let mut b = VariantContextBuilder::withLocation(
                 "VQSR",
@@ -412,9 +412,22 @@ impl VariantDataManager {
             if d.atAntiTrainingSite {
                 b.attribute(NEGATIVE_LABEL_KEY, true);
             }
-            writer
-                .add(b.makeOwned().map_err(internal)?)
-                .map_err(writerError)?;
+            b.makeOwned().map_err(internal)
+        };
+        for d in &self.data {
+            if let Err(error) = writer.add(record(d)?) {
+                // A failed plot can trigger a retry against the same open writer.
+                // Java's TabixIndexCreator reports the Feature, not just its contig.
+                let reason = error.to_string();
+                if reason == format!("Sequence {} added out sequence of order", d.contig) {
+                    return Err(exception("java.lang.IllegalArgumentException",
+                        format!("Sequence {} added out sequence of order", record(d)?)));
+                }
+                if reason.starts_with("Features added out of order:") {
+                    return Err(exception("java.lang.IllegalArgumentException", reason));
+                }
+                return Err(writerError(error));
+            }
         }
         Ok(())
     }

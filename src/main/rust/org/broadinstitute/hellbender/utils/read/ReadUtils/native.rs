@@ -6,6 +6,10 @@ use crate::{
 };
 use ruhtsjdk::htsjdk::samtools::SAMRecord;
 
+#[path = "coordinate.rs"]
+mod coordinate;
+pub(crate) use coordinate::getReadIndexForReferenceCoordinateInCigar;
+
 pub(crate) fn getOriginalBaseQualities(read: &SAMRecord) -> HtsResult<Option<Vec<u8>>> {
     use crate::queryname_sam::{exception, unsupported};
     use ruhtsjdk::htsjdk::samtools::{SAMTag, SAMTagValue, SAMUtils};
@@ -78,7 +82,7 @@ pub(crate) fn getReadIndexForReferenceCoordinate(
 }
 const DEFAULT_ADAPTOR_SIZE: i32 = 100;
 
-fn hasWellDefinedFragmentSize(read: &SAMRecord) -> HtsResult<bool> {
+pub(crate) fn hasWellDefinedFragmentSize(read: &SAMRecord) -> HtsResult<bool> {
     let flags = read.getFlags();
     let fragmentLength = read.getInferredInsertSize();
     if fragmentLength == 0
@@ -157,4 +161,28 @@ pub(crate) fn getSoftEnd(read: &SAMRecord) -> HtsResult<i32> {
         }
     }
     Ok(end)
+}
+
+/// Quality at an aligned reference base. Deletions and reference skips
+/// have a read offset but no corresponding quality.
+#[cfg(all(feature = "jvm-free",not(feature = "htsjdk-jni")))]
+pub(crate) fn getReadBaseQualityAtReferenceCoordinate(
+    read:&SAMRecord, refCoord:i32,
+) -> HtsResult<Option<i8>> {
+    use crate::queryname_sam::sam_error;
+    if refCoord < read.getAlignmentStart() || read.getAlignmentEnd().map_err(sam_error)? < refCoord {
+        return Ok(None);
+    }
+    let offset=getReadIndexForReferenceCoordinate(getSoftStart(read)?, read.getCigar().map_err(sam_error)?,refCoord);
+    match offset {
+        Some((index,op)) if op.consumesReadBases() => {
+            let qualities=read.getBaseQualities().unwrap_or_default();
+            let quality=qualities.get(index as usize).ok_or_else(||Failure(3,format!(
+                "java.lang.ArrayIndexOutOfBoundsException: Index {index} out of bounds for length {}",
+                qualities.len()
+            )))?;
+            Ok(Some(*quality as i8))
+        }
+        _ => Ok(None)
+    }
 }

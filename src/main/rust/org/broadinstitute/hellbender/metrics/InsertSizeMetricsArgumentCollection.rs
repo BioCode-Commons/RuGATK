@@ -24,6 +24,9 @@ pub(crate) const ARGUMENTS: [Spec<'static>; 7] = [
 
 pub(crate) struct InsertSizeMetricsArgumentCollection<'a> {
     pub(crate) base: MetricsArgumentCollection<'a>,
+    pub(crate) histogramPlotFile: Option<&'a str>,
+    pub(crate) producePlot: bool,
+    pub(crate) tmp: Option<&'a std::path::Path>,
     pub(crate) maxMADTolerance: f64,
     pub(crate) histogramWidth: Option<i32>,
     pub(crate) minimumPct: f32,
@@ -58,14 +61,11 @@ impl<'a> InsertSizeMetricsArgumentCollection<'a> {
             .transpose()?
             .unwrap_or(0.05);
         let metricAccumulationLevel = MetricAccumulationLevelArgumentCollection::new(args)?;
-        if args.get("produce-plot") == Some("true") {
-            return Err(Failure(
-                69,
-                "The local insert-size collector does not support R plots.".into(),
-            ));
-        }
         Ok(Self {
             base: MetricsArgumentCollection::new(args)?,
+            histogramPlotFile: args.get("histogram-plot-file"),
+            producePlot: args.get("produce-plot") == Some("true"),
+            tmp: args.get("tmp-dir").map(std::path::Path::new),
             maxMADTolerance,
             histogramWidth,
             minimumPct,

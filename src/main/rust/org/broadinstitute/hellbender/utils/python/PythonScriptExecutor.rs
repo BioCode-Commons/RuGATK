@@ -122,11 +122,28 @@ impl PythonScriptExecutor {
         self.executeArgs(args)
     }
     pub fn checkPythonEnvironmentForPackage(packageName: &str) -> HtsResult<()> {
+        Self::checkPackageImport(packageName, false)
+    }
+
+    /// NVScoreVariants surfaces the failed import through the exception chain.
+    /// Capture that same Python process's diagnostics without repeating the import.
+    pub(crate) fn checkPythonEnvironmentForPackageWithCause(packageName: &str) -> HtsResult<()> {
+        Self::checkPackageImport(packageName, true)
+    }
+
+    fn checkPackageImport(packageName: &str, includeCause: bool) -> HtsResult<()> {
         let mut runner = Self::new(true)?;
-        match runner.executeCommand(&format!("import {packageName}\n"),&[],&[]){
-   Ok(true)=>Ok(()),
-   Err(e) if !e.1.starts_with("org.broadinstitute.hellbender.utils.python.PythonScriptExecutorException:")=>Err(e),
-   _=>Err(Failure(3,format!("java.lang.RuntimeException: A required Python package (\"{packageName}\") could not be imported into the Python environment. This tool requires that the GATK Python environment is properly established and activated. Please refer to GATK README.md file for instructions on setting up the GATK Python environment.")))
-  }
+        let cause = match runner.executeCommand(&format!("import {packageName}\n"), &[], &[]) {
+            Ok(true) => return Ok(()),
+            Err(e) if !e.1.starts_with("org.broadinstitute.hellbender.utils.python.PythonScriptExecutorException:") => return Err(e),
+            Err(e) if includeCause => Some(e.1),
+            _ => None,
+        };
+        let mut message = format!("java.lang.RuntimeException: A required Python package (\"{packageName}\") could not be imported into the Python environment. This tool requires that the GATK Python environment is properly established and activated. Please refer to GATK README.md file for instructions on setting up the GATK Python environment.");
+        if let Some(cause) = cause {
+            message.push_str("\nCaused by: ");
+            message.push_str(&cause);
+        }
+        Err(Failure(3, message))
     }
 }

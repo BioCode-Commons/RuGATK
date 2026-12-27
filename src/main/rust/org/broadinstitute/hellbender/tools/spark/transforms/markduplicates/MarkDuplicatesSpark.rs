@@ -77,7 +77,17 @@ pub(crate) fn customCommandLineValidation(args: &ParsedArguments) -> HtsResult<O
     Ok(Options { finder, md })
 }
 
-fn mark(
+impl Options {
+    pub(crate) fn forAlignment(args: &ParsedArguments<'_>) -> HtsResult<Self> {
+        // The pipeline exposes the marking arguments but no finder overrides.
+        Ok(Self {
+            finder: optical_duplicates_arguments::finder(args)?,
+            md: MarkDuplicatesSparkArgumentCollection::parse(args)?,
+        })
+    }
+}
+
+pub(crate) fn mark(
     reads: &mut [SAMRecord],
     partitions: &[usize],
     header: &SAMFileHeader,
@@ -89,7 +99,7 @@ fn mark(
     let markOptical = args.taggingPolicy != DuplicateTaggingPolicy::DontTag;
     let winners = transformToDuplicateNames(
         header,
-        args.duplicatesScoringStrategy,
+        args,
         &mut options.finder,
         reads,
         partitions,

@@ -56,7 +56,7 @@ pub(crate) fn filterPoorlyModeledEvidence(
     reads: &[SAMRecord],
     options: &ReadLikelihoodOptions,
 ) -> HtsResult<()> {
-    result.filterPoorlyModeledEvidence(|i| {
+    result.filterPoorlyModeledEvidenceForReads(Some(reads), |i| {
         let read = &reads[i];
         let adjusted = read
             .getTransientAttribute(HMM_BASE_QUALITIES_TAG)

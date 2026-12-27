@@ -17,7 +17,7 @@ use std::{
 };
 
 const MIN_COVERAGE: f32 = 10.0;
-const CDF_PREFIX: &str = "template size cumulative counts:";
+pub(crate) const CDF_PREFIX: &str = "template size cumulative counts:";
 
 struct LibraryRawStatistics {
     fragmentSizes: IntHistogram,
@@ -444,6 +444,119 @@ impl<W: Write> KryoOutput<W> {
 }
 
 impl ReadMetadata {
+    /// Local branch of BucketUtils.openFile. FileInputStream normalizes
+    /// repeated and trailing separators but leaves "." and ".." intact.
+    pub(crate) fn openMetadataInput(raw: &str) -> HtsResult<Box<dyn std::io::Read>> {
+        use ruhtsjdk::htsjdk::samtools::util::IOUtil;
+        use rupicard_jdk::java::io::file::file_name;
+        use std::io::{Error, ErrorKind, Read};
+        if raw.starts_with("gs://") || raw.starts_with("hdfs://") {
+            return Err(Failure(69, "A local read metadata file is required.".into()));
+        }
+        let path = file_name(raw);
+        let failure = |message: String| Failure(2, format!(
+            "org.broadinstitute.hellbender.exceptions.UserException$CouldNotReadInputFile: Couldn't read file. Error was: {raw} with exception: {message}"
+        ));
+        let cause = |error: &Error| {
+            let message = error.to_string();
+            let reason = message.split(" (os error ").next().unwrap_or(&message);
+            failure(format!("{path} ({reason})"))
+        };
+        if IOUtil::hasBlockCompressedExtension(raw) {
+            return IOUtil::openGzipFileForReading(&path).map_err(|error| {
+                if let Some(e) = error.getCause() {
+                    if e.raw_os_error().is_some() || e.kind() == ErrorKind::IsADirectory {
+                        return cause(e);
+                    }
+                }
+                let mut signature = [0; 2];
+                if std::fs::File::open(&path)
+                    .and_then(|mut f| f.read_exact(&mut signature)).is_ok()
+                    && signature != [0x1f, 0x8b]
+                {
+                    return failure("Not in GZIP format".into());
+                }
+                failure(error.getMessage().into())
+            });
+        }
+        let file = std::fs::File::open(&path).map_err(|e| cause(&e))?;
+        if file.metadata().is_ok_and(|m| m.is_dir()) {
+            return Err(failure(format!("{path} (Is a directory)")));
+        }
+        Ok(Box::new(file))
+    }
+
+    /// ReadMetadata.Serializer.readStandalone, projected onto the library
+    /// CDFs needed for insert sizes. Consume each field in serializer order.
+    /// CalcMetadataSpark's untagged output is a different format.
+    pub(crate) fn readStandaloneCDFs(path: &str) -> HtsResult<Vec<crate::spark_int_histogram::CDF>> {
+        use crate::{sam_record_serializer::readString, spark_int_histogram::CDF};
+        use rupicard_jdk::java::util::hash_map::HashMap;
+        use std::io::{BufReader, Read};
+        fn invalid() -> Failure {
+            Failure(2, "Invalid read-metadata serialization".into())
+        }
+        fn fixed<const N: usize>(stream: &mut impl Read) -> HtsResult<[u8; N]> {
+            let mut v = [0; N];
+            stream.read_exact(&mut v).map_err(|_| invalid())?;
+            Ok(v)
+        }
+        fn count(stream: &mut impl Read) -> HtsResult<usize> {
+            usize::try_from(i32::from_be_bytes(fixed(stream)?)).map_err(|_| invalid())
+        }
+        let mut input = BufReader::new(Self::openMetadataInput(path)?);
+        // The on-disk Kryo magic is an ASCII string with a terminating
+        // high bit. Restrict the first read in case this is a text input.
+        const MAGIC_STRING: &str = "9wdgy2yEbw0jg";
+        const VERSION_STRING: &str = "0.1";
+        if readString(&mut input.by_ref().take(MAGIC_STRING.len() as u64))?.as_deref() != Some(MAGIC_STRING)
+            || readString(&mut input)?.as_deref() != Some(VERSION_STRING)
+        {
+            return Err(invalid());
+        }
+        for _ in 0..count(&mut input)? {
+            fixed::<4>(&mut input)?;
+        }
+        for _ in 0..count(&mut input)? {
+            readString(&mut input)?;
+            readString(&mut input)?;
+        }
+        let contigs = count(&mut input)?;
+        for _ in 0..contigs {
+            readString(&mut input)?;
+            if count(&mut input)? >= contigs {
+                return Err(invalid());
+            }
+        }
+        // nReads, avgReadLen, nRefBases, maxReadsInPartition, coverage, meanBaseQuality
+        fixed::<36>(&mut input)?;
+        for _ in 0..count(&mut input)? {
+            fixed::<20>(&mut input)?; // PartitionBounds: five ints
+        }
+        let mut libraries = Vec::new();
+        for _ in 0..count(&mut input)? {
+            let key = readString(&mut input)?;
+            let mut cdfFractions = Vec::new();
+            for _ in 0..count(&mut input)? {
+                cdfFractions.push(f32::from_be_bytes(fixed(&mut input)?));
+            }
+            let nCounts = i64::from_be_bytes(fixed(&mut input)?);
+            fixed::<20>(&mut input)?; // two floats, a long and a float
+            libraries.push((key, CDF { cdfFractions, nCounts }));
+        }
+        // Java traverses the deserialized HashMap, including the last
+        // value for each duplicate library. Keep that order for f64 sums.
+        let mut order = HashMap::withCapacity((libraries.len() * 4 / 3 + 1) as i32)
+            .map_err(|_| invalid())?;
+        let unsupported = |_| Failure(69, "Metadata requires Java tree bin ordering".into());
+        for (i, (key, _)) in libraries.iter().enumerate() {
+            order.put(key.as_deref(), i).map_err(unsupported)?;
+        }
+        let indices: Vec<_> = order.entrySet().map_err(unsupported)?.map(|(_, &i)| i).collect();
+        let mut cdfs: Vec<_> = libraries.into_iter().map(|(_, cdf)| Some(cdf)).collect();
+        Ok(indices.into_iter().map(|i| cdfs[i].take().unwrap()).collect())
+    }
+
     fn serialize<W: Write>(
         &self,
         out: &mut KryoOutput<W>,

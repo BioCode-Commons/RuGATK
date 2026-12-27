@@ -562,3 +562,44 @@ impl MarginalizedReads<'_> {
         Ok(())
     }
 }
+
+#[path = "best.rs"]
+mod best;
+pub use best::{BestAllele, LOG_10_INFORMATIVE_THRESHOLD};
+
+/// Ties favor the reference. The final BestAllele.isInformative() keeps
+/// its fixed log10 threshold even for a natural-log input.
+pub fn bestAllelesBreakingTies<'a>(
+    matrix: LikelihoodMatrix<'a>,
+    reference: Option<usize>,
+    isNaturalLog: bool,
+) -> impl Iterator<Item = BestAllele> + 'a {
+    let threshold = if isNaturalLog {
+        LOG_10_INFORMATIVE_THRESHOLD * std::f64::consts::LN_10
+    } else {
+        LOG_10_INFORMATIVE_THRESHOLD
+    };
+    let rows = matrix.rows();
+    (0..matrix.evidenceCount() as usize)
+        .map(move |r| best::searchBestAllele(rows, r, reference, threshold, None))
+}
+
+/// Haplotype alignment uses a priority per row instead of a reference
+/// index. The matrix and tie search are shared with the other annotations.
+pub fn bestAllelesBreakingTiesWithPriorities<'a>(
+    matrix: LikelihoodMatrix<'a>,
+    priorities: &'a [f64],
+    isNaturalLog: bool,
+) -> HtsResult<impl Iterator<Item = BestAllele> + 'a> {
+    if priorities.len() != matrix.rows().len() {
+        return Err(internal("Haplotype priority count differs from likelihoods"));
+    }
+    let threshold = if isNaturalLog {
+        LOG_10_INFORMATIVE_THRESHOLD * std::f64::consts::LN_10
+    } else {
+        LOG_10_INFORMATIVE_THRESHOLD
+    };
+    let rows = matrix.rows();
+    Ok((0..matrix.evidenceCount() as usize)
+        .map(move |r| best::searchBestAllele(rows, r, None, threshold, Some(priorities))))
+}

@@ -41,14 +41,17 @@ impl ReadGroupHasFlowOrderReadFilter {
 }
 
 #[cfg(feature = "jvm-free")]
+static READ_GROUP_FILTERED: crate::one_shot_logger::OneShotLogger =
+    crate::one_shot_logger::OneShotLogger::new("ReadGroupHasFlowOrderReadFilter");
+
+#[cfg(feature = "jvm-free")]
 pub(crate) fn test_native(
     group: Option<&ruhtsjdk::htsjdk::samtools::SAMReadGroupRecord>,
     warn: bool,
-    once: &std::sync::Once,
 ) -> bool {
     let result = group.and_then(|rg| rg.getFlowOrder()).is_some();
-    if !result && warn {
-        once.call_once(|| eprintln!("at least one of  readgroup is missing or missing a flow order."));
+    if !result {
+        READ_GROUP_FILTERED.warn(warn, "at least one of  readgroup is missing or missing a flow order.");
     }
     result
 }

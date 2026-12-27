@@ -1,5 +1,6 @@
-//! GenotypeGVCFs supplies no read likelihoods to QualByDepth.
+//! QualByDepth with optional per-sample read evidence.
 #![allow(non_snake_case)]
+use crate::utils::GaussianSource;
 use crate::{
     annotation_utils_native::formatTwoDecimals,
     failure::{Failure, HtsResult},
@@ -7,9 +8,15 @@ use crate::{
     qual_by_depth::{self, Depth},
 };
 use ruhtsjdk::htsjdk::variant::variantcontext::{GenotypesContext, VariantContext};
-use crate::utils::GaussianSource;
 
 pub fn getDepth(genotypes: &GenotypesContext) -> HtsResult<i32> {
+    getDepthWithEvidence(genotypes, |_| Ok(None))
+}
+
+fn getDepthWithEvidence(
+    genotypes: &GenotypesContext,
+    mut sampleEvidenceCount: impl FnMut(Option<&str>) -> HtsResult<Option<i32>>,
+) -> HtsResult<i32> {
     let mut depth = Depth {
         total: 0,
         ad_restricted: 0,
@@ -28,7 +35,9 @@ pub fn getDepth(genotypes: &GenotypesContext) -> HtsResult<i32> {
                 continue;
             }
         }
-        if g.hasDP() {
+        if let Some(count) = sampleEvidenceCount(g.getSampleName())? {
+            depth.total = Depth::with_fallback(depth.total, count);
+        } else if g.hasDP() {
             depth.total = Depth::with_fallback(depth.total, g.getDP());
         }
     }
@@ -42,11 +51,21 @@ pub fn fixTooHighQD(qd: f64, random: &mut dyn GaussianSource) -> f64 {
 }
 
 pub fn annotate(vc: &VariantContext, random: &mut dyn GaussianSource) -> HtsResult<Option<String>> {
+    annotateWithEvidence(vc, random, |_| Ok(None))
+}
+
+/// AD wins over sample evidence, which wins over FORMAT/DP. Resolve the
+/// read count only for a variant genotype with absent or zero-sum AD.
+pub fn annotateWithEvidence(
+    vc: &VariantContext,
+    random: &mut dyn GaussianSource,
+    sampleEvidenceCount: impl FnMut(Option<&str>) -> HtsResult<Option<i32>>,
+) -> HtsResult<Option<String>> {
     if !(vc.hasLog10PError() || vc.hasAttribute(RAW_QUAL_APPROX_KEY)) || vc.getGenotypes().isEmpty()
     {
         return Ok(None);
     }
-    let depth = getDepth(vc.getGenotypes())?;
+    let depth = getDepthWithEvidence(vc.getGenotypes(), sampleEvidenceCount)?;
     if depth == 0 {
         return Ok(None);
     }

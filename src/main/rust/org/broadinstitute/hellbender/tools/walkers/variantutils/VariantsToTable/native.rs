@@ -51,28 +51,30 @@ fn decode(error: VariantContextError) -> crate::failure::Failure {
 // output must retain cell boundaries until all missing fields have been checked.
 struct Record {
     text: String,
-    first: bool,
+    used: usize,
     cells: Option<Vec<String>>,
 }
 
 impl Record {
     fn new(molten: bool) -> Self {
-        Self { text: String::new(), first: true, cells: molten.then(Vec::new) }
+        Self { text: String::new(), used: 0, cells: molten.then(Vec::new) }
     }
 
     fn clear(&mut self) {
         self.text.clear();
-        self.first = true;
-        if let Some(cells) = self.cells.as_mut() { cells.clear(); }
+        self.used = 0;
     }
 
     fn next(&mut self) -> &mut String {
+        let i = self.used;
+        self.used += 1;
         if let Some(cells) = self.cells.as_mut() {
-            cells.push(String::new());
-            return cells.last_mut().unwrap();
+            // Reuse the cell buffers between sites, including after a shorter row.
+            if i == cells.len() { cells.push(String::new()); }
+            cells[i].clear();
+            return &mut cells[i];
         }
-        if !self.first { self.text.push('\t'); }
-        self.first = false;
+        if i != 0 { self.text.push('\t'); }
         &mut self.text
     }
 }
@@ -269,12 +271,22 @@ fn site(
     Ok(())
 }
 
+struct SampleColumn {
+    name: String,
+    offset: Option<usize>,
+    display: Option<String>,
+}
+
+impl SampleColumn {
+    fn label(&self) -> &str { self.display.as_deref().unwrap_or(&self.name) }
+}
+
 struct VariantsToTable {
     fieldsToTake: Vec<String>,
-    asFieldsToTake: Vec<String>,
+    asFieldsToTake: Vec<(String, Option<VCFHeaderLineCount>)>,
     genotypeFieldsToTake: Vec<String>,
-    asGenotypeFieldsToTake: Vec<String>,
-    samples: Vec<String>,
+    asGenotypeFieldsToTake: Vec<(String, Option<VCFHeaderLineCount>)>,
+    samples: Vec<SampleColumn>,
     splitMultiAllelic: bool,
     moltenizeOutput: bool,
     errorIfMissingData: bool,
@@ -303,10 +315,9 @@ impl VariantsToTable {
                 if id == "GT" { genotype.insert(0, id); } else { genotype.push(id); }
             }
         }
-        let mut samples = Vec::new();
+        let mut samples: &[String] = &[];
         if !genotype.is_empty() || !specificGenotype.is_empty() {
-            samples = header.getGenotypeSamples().to_vec();
-            samples.sort_unstable_by(utf16order);
+            samples = crate::vcf_utils_native::getSortedSampleSetForHeader(header);
             if samples.is_empty() {
                 genotype.clear();
                 specificGenotype.clear();
@@ -321,22 +332,38 @@ impl VariantsToTable {
             warn("Allele-specific fields will only be split if splitting multi-allelic variants is specified (`--split-multi-allelic` or `-SMA`");
         }
         let molten = enabled(args, "moltenize", false);
+        let offsets = header.getSampleNameToOffset();
+        let samples: Vec<_> = samples.iter().map(|name| SampleColumn {
+            offset: offsets.and_then(|index| index.get(name)).and_then(|&i| usize::try_from(i).ok()),
+            name: name.clone(),
+            display: name.contains(' ').then(|| name.replace(' ', "_")),
+        }).collect();
         if molten {
             writeln!(out, "RecordID\tSample\tVariable\tValue").map_err(internal)?;
         } else {
             let mut labels = fields.clone();
             labels.extend(specific.iter().cloned());
             for sample in &samples {
-                let prefix = sample.replace(' ', "_");
+                let prefix = sample.label();
                 for gf in genotype.iter().chain(&specificGenotype) {
                     labels.push(format!("{prefix}.{gf}"));
                 }
             }
             writeln!(out, "{}", labels.join("\t")).map_err(internal)?;
         }
+        // The header remains constant throughout this traversal. Resolve Number=A/R
+        // once, preserving the original error only when a field is actually read.
+        let asFieldsToTake = specific.into_iter().map(|key| {
+            let count = header.getInfoHeaderLine(&key).map(|line| line.getCountType());
+            (key, count)
+        }).collect();
+        let asGenotypeFieldsToTake = specificGenotype.into_iter().map(|key| {
+            let count = header.getFormatHeaderLine(&key).map(|line| line.getCountType());
+            (key, count)
+        }).collect();
         Ok(Self {
-            fieldsToTake: fields, asFieldsToTake: specific,
-            genotypeFieldsToTake: genotype, asGenotypeFieldsToTake: specificGenotype, samples,
+            fieldsToTake: fields, asFieldsToTake,
+            genotypeFieldsToTake: genotype, asGenotypeFieldsToTake, samples,
             splitMultiAllelic: split, moltenizeOutput: molten,
             errorIfMissingData: enabled(args, "error-if-missing-data", false),
             showFiltered: enabled(args, "show-filtered", false),
@@ -347,7 +374,6 @@ impl VariantsToTable {
     fn apply(
         &mut self,
         vc: VariantContext,
-        header: &VCFHeader,
         out: &mut impl Write,
     ) -> HtsResult<()> {
         if !self.showFiltered && vc.getCommonInfo().isFiltered() {
@@ -363,13 +389,12 @@ impl VariantsToTable {
         for field in &self.fieldsToTake {
             site(&vc, field, records, self.splitMultiAllelic, self.errorIfMissingData, &mut self.lastQual)?;
         }
-        for key in &self.asFieldsToTake {
+        for (key, count) in &self.asFieldsToTake {
             if vc.getCommonInfo().hasAttribute(key) {
                 let text = vc.getCommonInfo().getAttributeAsString(key, ".")
                     .unwrap_or_default().replace(['[', ']'], "");
                 if self.splitMultiAllelic {
-                    let count = header.getInfoHeaderLine(key).map(|line| line.getCountType());
-                    addAlleleSpecificFieldValue(records, &text, count, true)?;
+                    addAlleleSpecificFieldValue(records, &text, *count, true)?;
                 } else {
                     scalar(records, text);
                 }
@@ -377,15 +402,25 @@ impl VariantsToTable {
                 handleMissingData(self.errorIfMissingData, key, records, &vc)?;
             }
         }
+        // Resolve a lazy row only when a genotype field was requested. BCF and VCF
+        // may expose different orders. Use the header offset only on a name match.
+        let genotypes = if self.samples.is_empty() {
+            &[][..]
+        } else {
+            vc.getGenotypes().getGenotypes().map_err(|e| decode(e.into()))?
+        };
         for sample in &self.samples {
-            let genotype = vc.getGenotype(sample.as_str()).map_err(decode)?.map(|g| g.as_ref());
+            let genotype = match sample.offset.and_then(|i| genotypes.get(i)) {
+                Some(g) if g.getSampleName() == Some(sample.name.as_str()) => Some(g.as_ref()),
+                _ => vc.getGenotype(sample.name.as_str()).map_err(decode)?.map(|g| g.as_ref()),
+            };
             for field in &self.genotypeFieldsToTake {
                 if genotype.is_some_and(|g| addGenotypeField(records, g, field)) {
                     continue;
                 }
                 handleMissingData(self.errorIfMissingData, field, records, &vc)?;
             }
-            for key in &self.asGenotypeFieldsToTake {
+            for (key, count) in &self.asGenotypeFieldsToTake {
                 let Some(g) = genotype.filter(|g| g.hasAnyAttribute(key)) else {
                     handleMissingData(self.errorIfMissingData, key, records, &vc)?;
                     continue;
@@ -393,9 +428,21 @@ impl VariantsToTable {
                 if key == "AD" {
                     let depths = g.getAD().expect("hasAD checked");
                     if self.splitMultiAllelic {
-                        let pairs = depths.iter().skip(1).map(|x| format!("{},{x}", depths[0]))
-                            .collect::<Vec<_>>();
-                        addList(records, &pairs);
+                        // Match addList: one pair per allele for equal widths.
+                        // For other widths each record gets the full list of pairs.
+                        if records.len() > 1 && depths.len() == records.len() + 1 {
+                            for (r, alt) in records.iter_mut().zip(&depths[1..]) {
+                                write!(r.next(), "{},{alt}", depths[0]).unwrap();
+                            }
+                        } else {
+                            for record in records.iter_mut() {
+                                let dst = record.next();
+                                for (i, alt) in depths.iter().skip(1).enumerate() {
+                                    if i != 0 { dst.push(','); }
+                                    write!(dst, "{},{alt}", depths[0]).unwrap();
+                                }
+                            }
+                        }
                     } else {
                         for r in records.iter_mut() { joined(r.next(), depths); }
                     }
@@ -404,8 +451,7 @@ impl VariantsToTable {
                         "java.lang.NullPointerException",
                         "Cannot invoke \"Object.toString()\" because the return value of \"htsjdk.variant.variantcontext.Genotype.getExtendedAttribute(String)\" is null"
                     ))?;
-                    let count = header.getFormatHeaderLine(key).map(|line| line.getCountType());
-                    addAlleleSpecificFieldValue(records, &raw.to_string(), count, false)?;
+                    addAlleleSpecificFieldValue(records, &raw.to_string(), *count, false)?;
                 } else {
                     let raw = g.getAnyAttribute(key).ok_or_else(|| exception(
                         "java.lang.NullPointerException",
@@ -419,12 +465,12 @@ impl VariantsToTable {
             if let Some(cells) = &record.cells {
                 // Molten output reads the original columns sequentially and
                 // deliberately omits labels for allele-specific fields.
-                let mut cells = cells.iter();
+                let mut cells = cells[..record.used].iter();
                 for field in &self.fieldsToTake {
                     writeln!(out, "{}\tsite\t{}\t{}", self.nRecords, field, cells.next().unwrap()).map_err(internal)?;
                 }
                 for sample in &self.samples {
-                    let label = sample.replace(' ', "_");
+                    let label = sample.label();
                     for gf in &self.genotypeFieldsToTake {
                         writeln!(out, "{}\t{}\t{}\t{}", self.nRecords, label, gf, cells.next().unwrap()).map_err(internal)?;
                     }
@@ -493,14 +539,13 @@ fn addGenotypeField(records: &mut [Record], g: &Genotype, key: &str) -> bool {
 
 fn execute(args: &ParsedArguments<'_>) -> HtsResult<()> {
     let mut walker = VariantWalkerBase::new(args, &mut Vec::new())?;
-    let header = walker.getHeaderForVariants().clone();
     let path = args.get("output").expect("required output");
     // CouldNotCreateOutputFile(String, Exception) forwards the original
     // string as the complete user-facing message.
     let file = File::create(path).map_err(|_| user(path))?;
     let mut out = BufWriter::with_capacity(64 * 1024, file);
-    let mut tool = VariantsToTable::onTraversalStart(args, &header, &mut out)?;
-    let status = walker.traverse(|vc| tool.apply(vc, &header, &mut out));
+    let mut tool = VariantsToTable::onTraversalStart(args, walker.getHeaderForVariants(), &mut out)?;
+    let status = walker.traverse(|vc| tool.apply(vc, &mut out));
     let flushed = out.flush().map_err(internal);
     let closed = walker.close();
     status?;

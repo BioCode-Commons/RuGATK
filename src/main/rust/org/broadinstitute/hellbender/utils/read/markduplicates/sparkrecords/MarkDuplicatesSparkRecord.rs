@@ -4,6 +4,9 @@
 mod empty_fragment;
 #[path = "PairedEnds.rs"]
 mod ends;
+#[path = "FlowModeFragment.rs"]
+mod flow_fragment;
+pub(crate) use flow_fragment::FlowModeFragment;
 #[path = "Fragment.rs"]
 mod fragment;
 #[path = "TransientFieldPhysicalLocation.rs"]
@@ -32,6 +35,7 @@ pub enum Type {
 pub(crate) enum MarkDuplicatesSparkRecord<'a> {
     EmptyFragment(EmptyFragment),
     Fragment(Fragment<'a>),
+    FlowModeFragment(KeyForFragment, FlowModeFragment<'a>),
     Pair(Pair<'a>),
     Passthrough(Passthrough<'a>),
 }

@@ -73,8 +73,15 @@ pub(super) fn test(read: &SAMRecord, dict: &SAMSequenceDictionary) -> HtsResult<
         {
             return Ok(false);
         }
-        let Some(contig) = dict.getSequenceByIndex(read.getReferenceIndex().map_err(bad_record)?)
-        else {
+        // ReadUtils resolves the contig in the filter's header. Spark
+        // alignments may be headerless. Reuse a cached numeric index only
+        // when both sequence dictionaries are the same object.
+        let contig = if read.getHeader().is_some_and(|h| std::ptr::eq(h.getSequenceDictionary(), dict)) {
+            dict.getSequenceByIndex(read.getReferenceIndex().map_err(bad_record)?)
+        } else {
+            dict.getSequence(read.getReferenceName())
+        };
+        let Some(contig) = contig else {
             return Ok(false);
         };
         if start > contig.getSequenceLength() {

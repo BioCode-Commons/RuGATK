@@ -110,8 +110,7 @@ pub(crate) struct CovariateReport {
 
 impl RecalibrationReport {
     pub(crate) fn forCovariates(path: &str) -> HtsResult<CovariateReport> {
-        let input = crate::extract_original_alignment_records_by_name_spark::readNameFile(path)?;
-        let report = GATKReport::loadReport(&input)?;
+        let report = GATKReport::fromFile(path)?;
         let groups = report.getReadGroups()?;
         let arguments = RecalibrationArgumentCollection::initializeComparisonArguments(
             report.getTable("Arguments")?,
@@ -155,8 +154,7 @@ impl RecalibrationReport {
         let mut first = None;
         let mut tables: [ReportTable; 3] = Default::default();
         for (index, raw) in inputs.iter().enumerate() {
-            let bytes = crate::extract_original_alignment_records_by_name_spark::readNameFile(raw)?;
-            let mut report = GATKReport::loadReport(&bytes)?;
+            let mut report = GATKReport::fromFile(raw)?;
             let rac = RecalibrationArgumentCollection::initializeArgumentCollectionTable(
                 report.getTable("Arguments")?,
             )?;
@@ -225,8 +223,7 @@ impl RecalibrationReport {
             let mut groups = tables[0].keys().chain(other[0].keys())
                 .map(|key| key.readGroup.clone()).collect::<std::collections::HashSet<_>>();
             for path in remaining {
-                let bytes = crate::extract_original_alignment_records_by_name_spark::readNameFile(path)?;
-                let report = GATKReport::loadReport(&bytes)?;
+                let report = GATKReport::fromFile(path)?;
                 groups.extend(report.getReadGroups()?.iter().map(|s| s.encode_utf16().collect::<Vec<_>>()));
             }
             let n = groups.len();

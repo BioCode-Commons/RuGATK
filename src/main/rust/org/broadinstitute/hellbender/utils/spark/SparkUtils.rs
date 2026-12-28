@@ -22,6 +22,16 @@ pub fn convertHeaderlessHadoopBamShardToBam(
     header: &SAMFileHeader,
     destination: &Path,
 ) -> HtsResult<()> {
+    convertHeaderlessHadoopBamShardToBamWithInput(Some(bamShard), header, destination)
+}
+
+/// FileUtils.copyFile consumes the input File only after the BAM header
+/// has been flushed to the destination.
+pub(crate) fn convertHeaderlessHadoopBamShardToBamWithInput(
+    bamShard: Option<&Path>,
+    header: &SAMFileHeader,
+    destination: &Path,
+) -> HtsResult<()> {
     let failure = |_: io::Error| {
         let absolute = std::env::current_dir()
             .unwrap_or_default()
@@ -30,6 +40,9 @@ pub fn convertHeaderlessHadoopBamShardToBam(
     };
     let mut outStream = File::create(destination).map_err(failure)?;
     writeBAMHeaderToStream(header, &mut outStream)?;
+    let bamShard = bamShard.ok_or_else(|| Failure(3,
+        r#"java.lang.NullPointerException: Cannot invoke "java.io.File.toPath()" because "input" is null"#.into(),
+    ))?;
     let input = File::open(bamShard).map_err(failure)?;
     let metadata = input.metadata().map_err(failure)?;
     let limit = if metadata.is_file() {

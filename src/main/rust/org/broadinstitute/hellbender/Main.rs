@@ -28,6 +28,8 @@ pub(crate) enum ToolUsage {
     CountBasesInReference,
     GetSampleName,
     PrintReadsHeader,
+    PrintBGZFBlockInformation,
+    ConvertHeaderlessHadoopBamShardToBam,
     #[cfg(feature = "gkl-bgzf")]
     VariantAnnotator,
     #[cfg(not(feature = "htsjdk-jni"))]
@@ -75,6 +77,14 @@ impl ToolUsage {
             Self::PrintReadsHeader => include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/src/main/resources/org/broadinstitute/hellbender/tools/PrintReadsHeader.usage.txt"
+            )),
+            Self::PrintBGZFBlockInformation => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/main/resources/org/broadinstitute/hellbender/tools/PrintBGZFBlockInformation.usage.txt"
+            )),
+            Self::ConvertHeaderlessHadoopBamShardToBam => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/main/resources/org/broadinstitute/hellbender/tools/ConvertHeaderlessHadoopBamShardToBam.usage.txt"
             )),
             #[cfg(feature = "gkl-bgzf")]
             Self::VariantAnnotator => include_str!(concat!(

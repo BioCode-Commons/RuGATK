@@ -1,6 +1,10 @@
 //! Scope the log threshold to a native command on the calling thread.
 #![allow(non_snake_case)]
 use crate::failure::{Failure, HtsResult};
+use crate::main_program::ToolUsage;
+use rupicard_barclay::argparser::command_line_argument_parser::{
+    ArgumentSpec as Spec, ParsedArguments,
+};
 use std::cell::Cell;
 
 #[derive(Clone, Copy, PartialEq, PartialOrd)]
@@ -41,6 +45,80 @@ pub(crate) fn warnEnabled() -> bool {
     VERBOSITY.get() >= LogLevel::Warning
 }
 
+/// The local file utilities extend CommandLineProgram directly, without
+/// GATKTool's interval, reference, read or plugin arguments.
+pub(crate) fn runFileCommand(
+    args: &[impl AsRef<std::ffi::OsStr>],
+    fields: &[Spec<'static>],
+    usage: ToolUsage,
+    name: &str,
+    status: crate::tool_status::ToolStatus,
+    doWork: impl FnOnce(&ParsedArguments<'_>) -> HtsResult<()>,
+) -> std::process::ExitCode {
+    const COMMON: &[Spec<'static>] = &[
+        Spec::new("tmp-dir", "", false, false).taggable(),
+        Spec::new("verbosity", "", false, false),
+        Spec::new("QUIET", "", true, false),
+        Spec::new("use-jdk-deflater", "jdk-deflater", true, false),
+        Spec::new("use-jdk-inflater", "jdk-inflater", true, false),
+        Spec::new("gcs-max-retries", "gcs-retries", false, false),
+        Spec::new("gcs-project-for-requester-pays", "", false, false),
+        Spec::new(crate::config_factory_native::GATK_CONFIG_FILE_OPTION, "", false, false),
+    ];
+    // Barclay binds typed fields before checking for missing arguments.
+    // Let the shared parser resolve help, version, tags and argument files,
+    // then check required scalar fields in their declaration order below.
+    let mut specs = Vec::with_capacity(fields.len() + COMMON.len());
+    for mut spec in fields.iter().copied() {
+        spec.required = false;
+        specs.push(spec);
+    }
+    specs.extend_from_slice(COMMON);
+    crate::queryname_sam::run_cli_with_usage(
+        args, &specs, crate::gkl_bgzf::Level::Launcher, Some(usage),
+        |args| {
+            let retries = bindFileArguments(args, fields)
+                .inspect_err(|_| usage.print_parse_error_usage())?;
+            if args.get("verbosity") == Some("null") {
+                return Err(Failure(3, "java.lang.NullPointerException".into()));
+            }
+            Ok(retries)
+        },
+        |args, _, retries| {
+            // BucketUtils sets its defaults after temporary directory checks,
+            // including for purely local inputs.
+            if retries.is_some_and(|value| value < 0) {
+                return Err(Failure(3, "java.lang.IllegalArgumentException: maxRetries must be >= 0".into()));
+            }
+            if args.get("verbosity") != Some("ERROR") {
+                crate::tool_status::warnOnToolStatus(name, status);
+            }
+            doWork(args)
+        },
+    )
+}
+
+fn bindFileArguments(args: &ParsedArguments<'_>, fields: &[Spec<'_>]) -> HtsResult<Option<i32>> {
+    use rupicard_jdk::java::lang::{integer::parseInt, j_str::JStr};
+    if let Some(level) = args.get("verbosity").filter(|&v| v != "null") {
+        withVerbosity(Some(level), || Ok(()))?;
+    }
+    let retries = match args.get("gcs-max-retries") {
+        None => None,
+        Some("null") => return Err(Failure(1, "Illegal argument value: Argument 'gcs-retries/gcs-max-retries' is not a nullable argument type.".into())),
+        Some(raw) => Some(parseInt(&JStr::from(raw)).map_err(|_| Failure(1, format!(
+            "Argument gcs-max-retries has a bad value: {raw}. Failure constructing 'Integer' from the string '{raw}'."
+        )))?),
+    };
+    for field in fields {
+        if field.required && !args.has(field.name) {
+            let name = field.name;
+            return Err(Failure(1, format!("Argument {name} was missing: Argument '{name}' is required")));
+        }
+    }
+    Ok(retries)
+}
+
 /// CommandLineProgram.instanceMainPostParseArgs checks the explicit temporary
 /// path before startup. Use the filesystem access check, without creating
 /// missing directories or probing a path by writing a file into it.
@@ -56,16 +134,17 @@ pub(crate) fn checkedTempPath(value: Option<&str>) -> HtsResult<Option<std::path
 
 pub(crate) fn checkedReadToolTempPath(
     value: Option<&str>,
-    usage: crate::main_program::ToolUsage,
+    usage: ToolUsage,
     verbosity: Option<&str>,
 ) -> HtsResult<Option<std::path::PathBuf>> {
-    use crate::main_program::ToolUsage;
     let logger = match usage {
         ToolUsage::MergeMutect2CallsWithMC3 => "MergeMutect2CallsWithMC3",
         ToolUsage::CompareIntervalLists => "CompareIntervalLists",
         ToolUsage::CountBasesInReference => "CountBasesInReference",
         ToolUsage::GetSampleName => "GetSampleName",
         ToolUsage::PrintReadsHeader => "PrintReadsHeader",
+        ToolUsage::PrintBGZFBlockInformation => "PrintBGZFBlockInformation",
+        ToolUsage::ConvertHeaderlessHadoopBamShardToBam => "ConvertHeaderlessHadoopBamShardToBam",
         _ => return checkedTempPath(value),
     };
     let warn = matches!(verbosity, None | Some("DEBUG" | "INFO" | "WARNING"));

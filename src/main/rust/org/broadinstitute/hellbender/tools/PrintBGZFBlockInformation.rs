@@ -17,21 +17,29 @@ struct BGZFBlockMetadata {
     uncompressedSize: i32,
 }
 
+impl BGZFBlockMetadata {
+    fn new(blockOffset: i64, compressedSize: i32, uncompressedSize: i32) -> Self {
+        Self { blockOffset, compressedSize, uncompressedSize }
+    }
+}
+
 fn malformed(message: impl std::fmt::Display) -> Failure {
     Failure(2, format!("Couldn't read file. Error was: Error while parsing BGZF file. with exception: {message}"))
 }
 
-fn readBytes(stream: &mut impl Read, mut buffer: &mut [u8]) -> HtsResult<usize> {
+fn readBytes(stream: &mut impl Read, mut buffer: &mut [u8]) -> HtsResult<i32> {
     let len = buffer.len();
     while !buffer.is_empty() {
         match stream.read(buffer) {
+            Ok(0) if buffer.len() == len => return Ok(-1),
             Ok(0) => break,
             Ok(n) => buffer = &mut buffer[n..],
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(malformed(e)),
         }
     }
-    Ok(len - buffer.len())
+    // Each request fits inside MAX_COMPRESSED_BLOCK_SIZE.
+    Ok((len - buffer.len()) as i32)
 }
 
 fn unpackInt16(buffer: &[u8], offset: usize) -> usize {
@@ -109,10 +117,10 @@ impl<'a> PrintBGZFBlockInformation<'a> {
         let streamSource = self.bgzfPathString;
         let blockAddress = self.streamOffset;
         let headerByteCount = readBytes(stream, &mut buffer[..BGZF::BLOCK_HEADER_LENGTH])?;
-        if headerByteCount == 0 {
+        if headerByteCount <= 0 {
             return Ok(None);
         }
-        if headerByteCount != BGZF::BLOCK_HEADER_LENGTH {
+        if headerByteCount != BGZF::BLOCK_HEADER_LENGTH as i32 {
             return Err(malformed(format!(
                 "Incorrect header size for file: {streamSource}"
             )));
@@ -126,7 +134,7 @@ impl<'a> PrintBGZFBlockInformation<'a> {
         }
         let remaining = blockLength - BGZF::BLOCK_HEADER_LENGTH;
         let dataByteCount = readBytes(stream, &mut buffer[BGZF::BLOCK_HEADER_LENGTH..blockLength])?;
-        if dataByteCount != remaining {
+        if dataByteCount != remaining as i32 {
             return Err(malformed(format!("Premature end of file: {streamSource}")));
         }
         self.streamOffset = self.streamOffset.wrapping_add(dataByteCount as i64);
@@ -136,11 +144,9 @@ impl<'a> PrintBGZFBlockInformation<'a> {
                 "{streamSource} has invalid uncompressed length: {uncompressedLength}"
             )));
         }
-        Ok(Some(BGZFBlockMetadata {
-            blockOffset: blockAddress,
-            compressedSize: blockLength as i32,
-            uncompressedSize: uncompressedLength,
-        }))
+        Ok(Some(BGZFBlockMetadata::new(
+            blockAddress, blockLength as i32, uncompressedLength,
+        )))
     }
 
     fn doWork(&mut self) -> HtsResult<()> {
@@ -185,38 +191,26 @@ impl<'a> PrintBGZFBlockInformation<'a> {
 
 #[cfg(feature = "jvm-free")]
 pub fn run_native_os(args: &[impl AsRef<std::ffi::OsStr>]) -> std::process::ExitCode {
-    use crate::variant_walker::native::{arguments, report};
-    report((|| {
-        let (mut input, mut output) = (None, None);
-        let intervals = arguments(args, |name, value| {
-            let (slot, option) = match name {
-                "bgzf-file" => (&mut input, "bgzf-file"),
-                "O" | "output" => (&mut output, "O/output"),
-                _ => {
-                    let prefix = if name.len() == 1 { "-" } else { "" };
-                    return Err(format!("{prefix}{name} is not a recognized option").into());
-                }
-            };
-            if slot.replace(value).is_some() {
-                return Err(format!("Illegal argument value: Argument '{option}' cannot be specified more than once.").into());
-            }
+    use rupicard_barclay::argparser::command_line_argument_parser::ArgumentSpec as Spec;
+    const FIELDS: &[Spec<'static>] = &[
+        Spec::new("bgzf-file", "", false, false).required(),
+        Spec::new("output", "O", false, false),
+    ];
+    crate::command_line_program_native::runFileCommand(
+        args, FIELDS, crate::main_program::ToolUsage::PrintBGZFBlockInformation,
+        "PrintBGZFBlockInformation", crate::tool_status::ToolStatus::Experimental,
+        |args| {
+            let mut tool = PrintBGZFBlockInformation::onStartup(
+                args.get("bgzf-file").filter(|&v| v != "null"),
+                args.get("output").filter(|&v| v != "null"),
+            )?;
+            let result = tool.doWork();
+            tool.onShutdown();
+            result?;
+            let _ = writeln!(io::stdout(), "Tool returned:\n0");
             Ok(())
-        })?;
-        if !intervals.is_empty() {
-            return Err("-L is not a recognized option".into());
-        }
-        let input =
-            input.ok_or("Argument bgzf-file was missing: Argument 'bgzf-file' is required")?;
-        let mut tool = PrintBGZFBlockInformation::onStartup(
-            (input != "null").then_some(input),
-            output.filter(|v| *v != "null"),
-        )?;
-        let result = tool.doWork();
-        tool.onShutdown();
-        result?;
-        let _ = writeln!(io::stdout(), "Tool returned:\n0");
-        Ok(())
-    })())
+        },
+    )
 }
 
 #[cfg(feature = "htsjdk-jni")]

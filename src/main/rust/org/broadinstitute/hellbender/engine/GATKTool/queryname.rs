@@ -821,6 +821,8 @@ pub(crate) fn run_with_usage<T>(
             Some(tool @ (crate::main_program::ToolUsage::MergeMutect2CallsWithMC3
                 | crate::main_program::ToolUsage::CompareIntervalLists
                 | crate::main_program::ToolUsage::CountBasesInReference
+                | crate::main_program::ToolUsage::PrintBGZFBlockInformation
+                | crate::main_program::ToolUsage::ConvertHeaderlessHadoopBamShardToBam
                 | crate::main_program::ToolUsage::CheckReferenceCompatibility)) => {
                 crate::command_line_program_native::checkedReadToolTempPath(
                     scalarGATKPath(&parsed, "tmp-dir"), tool, parsed.get("verbosity"),

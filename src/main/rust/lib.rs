@@ -380,7 +380,7 @@ pub(crate) mod gatk_report_column_format;
 pub(crate) mod gatk_report_version;
 #[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/utils/text/TextFormattingUtils.rs"]
-pub(crate) mod text_formatting_utils;
+pub mod text_formatting_utils;
 #[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/utils/recalibration/RecalibrationReport.rs"]
 pub(crate) mod recalibration_report;
@@ -1621,7 +1621,7 @@ pub mod annotated_interval_collection;
 pub mod copy_number_argument_validation_utils;
 #[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/utils/param/ParamUtils.rs"]
-pub(crate) mod param_utils;
+pub mod param_utils;
 
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/copynumber/datacollection/AllelicCountCollector.rs"]

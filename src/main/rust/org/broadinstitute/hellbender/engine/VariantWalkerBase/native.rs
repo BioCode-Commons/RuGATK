@@ -5,8 +5,12 @@ use crate::{
     failure::{Failure, HtsResult},
     feature_data_source_native::variant_track::FeatureDataSource,
     gatk_tool_native::sequences,
+    optional_reference_input_argument_collection_native::{
+        referenceInputPathSpecifier, OptionalReferenceInputArgumentCollection,
+    },
     queryname_sam::{exception, getCommandLineWithPlugins, run_cli_with_setup},
     reference_context_native::ReferenceContext,
+    reference_input_argument_collection_native::ReferenceInputArgumentCollection,
     required_interval_argument_collection::{checkIndex, resolveIntervals},
     sequence_dictionary_utils::validateDictionaries,
     simple_interval::SimpleInterval,
@@ -38,7 +42,7 @@ use std::{ffi::OsStr, fmt::Display, process::ExitCode};
 pub(crate) const DEFAULT_DRIVING_VARIANTS_LOOKAHEAD_BASES: i32 = 100_000;
 pub(crate) const OPTIONS: &[Spec<'static>] = &[
     Spec::new("variant", "V", false, false).required().taggable(),
-    Spec::new("reference", "R", false, false).taggable(),
+    referenceInputPathSpecifier,
     Spec::new("intervals", "L", false, true).suppress_file_expansion(),
     Spec::new("exclude-intervals", "XL", false, true).suppress_file_expansion(),
     Spec::new("interval-set-rule", "isr", false, false),
@@ -341,8 +345,8 @@ impl VariantWalkerBase {
         best: impl Fn(Option<&SAMSequenceDictionary>, Option<&SAMSequenceDictionary>)
             -> HtsResult<Option<SAMSequenceDictionary>>,
     ) -> HtsResult<(Self, Option<ReferenceContext>)> {
-        let reference = args.get("reference").map(HtsPath::new).transpose().map_err(user)?;
-        let reference = reference.as_ref().map(IOPath::toPath).transpose().map_err(user)?
+        let spec = OptionalReferenceInputArgumentCollection::new(args)?;
+        let reference = spec.getReferencePath()?
             .map(ReferenceContext::new).transpose()?;
         Self::openVariantTracks(args, resources, drivingName, master, reader_error, best, reference, None)
     }
@@ -356,17 +360,10 @@ impl VariantWalkerBase {
         resources: &mut Vec<FeatureDataSource>,
         master: Option<&SAMSequenceDictionary>,
     ) -> HtsResult<(Self, Option<ReferenceContext>, Option<crate::read_walker_native::ReadsPathDataSource<'a>>)> {
-        let spec = args.get("reference").map(HtsPath::new).transpose().map_err(user)?;
-        let path = spec.as_ref().map(IOPath::toPath).transpose().map_err(user)?;
+        let spec = OptionalReferenceInputArgumentCollection::new(args)?;
+        let path = spec.getReferencePath()?;
         let reference = path.map(ReferenceContext::new).transpose()?;
-        let reads = if args.values("input").is_empty() {
-            None
-        } else {
-            if args.get("read-validation-stringency") == Some("null") {
-                return Err(exception("java.lang.IllegalArgumentException", "null validationStringency not allowed"));
-            }
-            Some(crate::read_walker_native::ReadsPathDataSource::new(args, path)?)
-        };
+        let reads = crate::read_walker_native::ReadsPathDataSource::fromOptionalInputs(args, path)?;
         let header = reads.as_ref().map(|r| (r.getHeader().getSequenceDictionary(), r.has_cram));
         let (walker, reference) = Self::openVariantTracks(
             args, resources, Some(DRIVING_VARIANT_FILE), master, |_, e| user(e),

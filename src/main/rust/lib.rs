@@ -472,6 +472,9 @@ pub mod ps_tree_node;
 #[path = "org/broadinstitute/hellbender/tools/spark/pathseq/PSTree.rs"]
 pub mod ps_tree;
 #[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/pathseq/PSUtils.rs"]
+pub mod ps_utils;
+#[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/tools/spark/pathseq/loggers/PSFilterLogger.rs"]
 pub mod ps_filter_logger;
 #[cfg(feature = "jvm-free")]
@@ -777,6 +780,21 @@ pub mod read_input_argument_collection_native;
 #[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
 pub use read_input_argument_collection_native as read_input_argument_collection;
 #[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/cmdline/argumentcollections/OptionalReadInputArgumentCollection/native.rs"]
+pub mod optional_read_input_argument_collection_native;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+pub use optional_read_input_argument_collection_native as optional_read_input_argument_collection;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/cmdline/argumentcollections/ReferenceInputArgumentCollection/native.rs"]
+pub mod reference_input_argument_collection_native;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+pub use reference_input_argument_collection_native as reference_input_argument_collection;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/cmdline/argumentcollections/OptionalReferenceInputArgumentCollection/native.rs"]
+pub mod optional_reference_input_argument_collection_native;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+pub use optional_reference_input_argument_collection_native as optional_reference_input_argument_collection;
+#[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/cmdline/argumentcollections/RequiredReadInputArgumentCollection/native.rs"]
 pub mod required_read_input_argument_collection_native;
 #[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
@@ -794,6 +812,9 @@ pub mod optional_reference_input_argument_collection;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/engine/GATKPath.rs"]
 mod gatk_path;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/engine/GATKPath/native.rs"]
+pub mod gatk_path_native;
 
 #[path = "org/broadinstitute/hellbender/cmdline/argumentcollections/SequenceDictionaryValidationArgumentCollection.rs"]
 pub mod sequence_dictionary_validation_argument_collection;
@@ -1345,6 +1366,9 @@ mod logging_utils;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/utils/gcs/BucketUtils.rs"]
 mod bucket_utils;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/gcs/BucketUtils/native.rs"]
+pub mod bucket_utils_native;
 
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/utils/config/ConfigFactory.rs"]
@@ -4223,6 +4247,9 @@ pub(crate) mod extract_original_alignment_records_by_name_spark;
 #[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/evidence/ReadMetadata.rs"]
 pub(crate) mod sv_read_metadata;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/evidence/AlignedAssemblyOrExcuse.rs"]
+pub mod sv_aligned_assembly_or_excuse;
 #[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/InsertSizeDistributionShape.rs"]
 pub mod insert_size_distribution_shape;

@@ -7,9 +7,9 @@ use ruhtsjdk::htsjdk::samtools::{
     metrics::{MetricBase, MetricHistogramKey, MetricSchema, MetricsFile},
     SAMException,
 };
-use std::fs::File;
+use crate::bucket_utils_native::createFile;
 #[cfg(unix)]
-use std::io;
+use crate::bucket_utils_native::closeFile;
 
 pub(crate) fn saveMetrics<K: MetricHistogramKey>(
     metricsFile: &MetricsFile<K>,
@@ -35,50 +35,6 @@ pub(crate) fn saveMetrics<K: MetricHistogramKey>(
         }
         user(format!("Could not write metrics to file: {metricsOutputPath}"))
     })
-}
-
-// BucketUtils.createFile(String) checks two case-sensitive prefixes.
-// Everything else goes to FileOutputStream(String), including "file:"
-// and percent escapes. Opening creates or truncates the output in place.
-fn createFile(path: &str) -> HtsResult<File> {
-    if path.starts_with("gs://") || path.starts_with("hdfs://") {
-        return Err(Failure(69, "Only local metrics output is supported.".into()));
-    }
-    if path.contains('\0') {
-        return Err(user(format!(
-            "Could not create file at path:{path} due to Invalid file path"
-        )));
-    }
-    let normalized;
-    let name = if path.ends_with('/') || path.contains("//") {
-        normalized = rupicard_jdk::java::io::file::file_name(path);
-        normalized.as_str()
-    } else {
-        path
-    };
-    File::create(name).map_err(|error| {
-        let text = error.to_string();
-        let reason = text.split(" (os error ").next().unwrap_or(&text);
-        user(format!("Could not create file at path:{path} due to {name} ({reason})"))
-    })
-}
-
-// File's Drop discards close errors. Unix can report a delayed I/O error
-// on close, and FileOutputStream.close propagates that error to the caller.
-#[cfg(unix)]
-fn closeFile(out: File) -> io::Result<()> {
-    use std::{ffi::c_int, os::fd::IntoRawFd};
-    unsafe extern "C" {
-        fn close(fd: c_int) -> c_int;
-    }
-    let fd = out.into_raw_fd();
-    // SAFETY: into_raw_fd transfers sole ownership of this descriptor.
-    // Never retry close, as another thread could already have reused fd.
-    if unsafe { close(fd) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
 }
 
 // In the chart-capable Spark tools -O is declared optional. The Java

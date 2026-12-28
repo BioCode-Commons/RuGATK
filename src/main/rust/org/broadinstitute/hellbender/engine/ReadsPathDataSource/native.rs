@@ -1,6 +1,6 @@
 //! ReadsPathDataSource.java — local SAM, BAM and CRAM input for native ReadWalker tools.
 #![allow(non_snake_case)]
-use super::{bad_record, input_error, open_source_with_stringency, traverse, Predicate};
+use super::{bad_record, input_error, open_source_with_stringency, traverse, Predicate, ReadArguments};
 use crate::failure::HtsResult;
 use ruhtsjdk::htsjdk::{
     io::{HtsPath, IOPath},
@@ -15,6 +15,17 @@ use std::{path::Path, sync::Arc};
 #[path = "../../utils/iterators/SamReaderQueryingIterator/native.rs"]
 mod querying;
 use querying::SamReaderQueryingIterator;
+
+/// The common per-input check runs after all index paths have been resolved
+/// and counted, before the reader can reject a null validation policy.
+pub(crate) fn assertReadable(path: &Path) -> HtsResult<()> {
+    ruhtsjdk::htsjdk::samtools::util::IOUtil::assertFileIsReadable(path).map_err(|e| {
+        input_error(format!(
+            "Couldn't read file. Error was: {} with exception: {e}",
+            path.display()
+        ))
+    })
+}
 
 // ReadsPathDataSource.getIntervalsOverlappingReader and
 // SamReaderQueryingIterator.prepareQueryIntervals. A given sequence index
@@ -114,6 +125,10 @@ pub(crate) struct ReadsPathDataSource<'a> {
     pub(crate) has_cram: bool,
 }
 
+type OpenedReaders = (
+    Vec<FactorySamReader<'static>>, Vec<Arc<SAMFileHeader>>, Option<SamFileHeaderMerger>,
+);
+
 impl<'a> ReadsPathDataSource<'a> {
     pub(crate) fn new(args: &'a ParsedArguments<'_>, ref_path: Option<&Path>) -> HtsResult<Self> {
         Self::newWithIndexCaching(args, ref_path, args.get("disable-bam-index-caching") != Some("true"))
@@ -150,25 +165,73 @@ impl<'a> ReadsPathDataSource<'a> {
             .map(|input| HtsPath::new(input).map_err(input_error))
             .collect::<HtsResult<Vec<_>>>()?;
         let has_cram = sources.iter().any(IOPath::isCram);
+        Self::checkReference(has_cram, ref_path)?;
+        let inputs = sources.iter().enumerate().map(|(i, source)| {
+            (source, ReadArguments::Raw { index: indices.get(i).map(String::as_str), stringency })
+        });
+        let (readers, headers, merger) = Self::openReaders(
+            inputs, indices.len(), ref_path, cache_index, args.get("verbosity") != Some("ERROR"),
+        )?;
+        Ok(Self { sources, indices, readers, headers, merger, has_cram })
+    }
+
+    /// GATKTool.initializeReads leaves the source absent for an empty
+    /// optional list. When populated, resolve *all* input paths, then
+    /// *all* explicit index paths, before checking counts and opening files.
+    #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+    pub(crate) fn fromOptionalInputs(
+        args: &'a ParsedArguments<'_>, ref_path: Option<&Path>,
+    ) -> HtsResult<Option<Self>> {
+        use crate::{
+            optional_read_input_argument_collection_native::OptionalReadInputArgumentCollection,
+            read_input_argument_collection_native::ReadInputArgumentCollection,
+        };
+        let bound = OptionalReadInputArgumentCollection::new(args)?;
+        let sources = bound.getReadPathSpecifiers();
+        if sources.is_empty() { return Ok(None); }
+        let has_cram = sources.iter().any(|s| s.path.isCram());
+        Self::checkReference(has_cram, ref_path)?;
+        let paths = bound.getReadPaths()?;
+        let indices = bound.getReadIndexPaths()?.unwrap_or_default();
+        let stringency = bound.getReadValidationStringency();
+        let inputs = sources.iter().zip(paths).enumerate().map(|(i, (source, path))| {
+            (&source.path, ReadArguments::Bound { path, index: indices.get(i).copied(), stringency })
+        });
+        let bounded = !args.values("intervals").is_empty() || !args.values("exclude-intervals").is_empty();
+        let (readers, headers, merger) = Self::openReaders(
+            inputs, indices.len(), ref_path,
+            bounded && args.get("disable-bam-index-caching") != Some("true"),
+            args.get("verbosity") != Some("ERROR"),
+        )?;
+        // Preserve the original index strings only for later query diagnostics.
+        Ok(Some(Self {
+            sources: bound.intoSources(), indices: args.values("read-index"),
+            readers, headers, merger, has_cram,
+        }))
+    }
+
+    fn checkReference(has_cram: bool, ref_path: Option<&Path>) -> HtsResult<()> {
         if has_cram && ref_path.is_none() {
             return Err(input_error("A reference file is required when using CRAM files.  A reference is specified with the -R command line argument."));
         }
-        if !indices.is_empty() && indices.len() != sources.len() {
+        Ok(())
+    }
+
+    fn openReaders<'s, 'v>(
+        inputs: impl ExactSizeIterator<Item = (&'s HtsPath, ReadArguments<'v>)>,
+        num_indices: usize, ref_path: Option<&Path>, cache_index: bool, warn_index_resolution: bool,
+    ) -> HtsResult<OpenedReaders> {
+        if num_indices != 0 && num_indices != inputs.len() {
             return Err(input_error(format!(
-            "Must have the same number of BAM/CRAM/SAM paths and indices. Saw {} BAM/CRAM/SAMs but {} indices",
-            sources.len(), indices.len()
-        )));
+                "Must have the same number of BAM/CRAM/SAM paths and indices. Saw {} BAM/CRAM/SAMs but {} indices",
+                inputs.len(), num_indices
+            )));
         }
-        let mut readers = Vec::with_capacity(sources.len());
-        let mut headers = Vec::with_capacity(sources.len());
-        for (i, source) in sources.iter().enumerate() {
+        let mut readers = Vec::with_capacity(inputs.len());
+        let mut headers = Vec::with_capacity(inputs.len());
+        for (source, binding) in inputs {
             let reader = open_source_with_stringency(
-                source,
-                indices.get(i).map(String::as_str),
-                ref_path,
-                stringency,
-                cache_index,
-                args.get("verbosity") != Some("ERROR"),
+                source, binding, ref_path, cache_index, warn_index_resolution,
             )?;
             headers.push(
                 reader
@@ -187,14 +250,7 @@ impl<'a> ReadsPathDataSource<'a> {
                 headers.clone(),
             )?)
         };
-        Ok(Self {
-            sources,
-            indices,
-            readers,
-            headers,
-            merger,
-            has_cram,
-        })
+        Ok((readers, headers, merger))
     }
 
     pub(crate) fn prepare_packed_bam_queries(&mut self) {

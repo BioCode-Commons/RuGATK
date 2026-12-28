@@ -4,16 +4,20 @@
 use crate::{
     failure::{Failure, HtsResult},
     gatk_tool_native::{createHeaderMerger, initialize_reference, sequences},
+    optional_reference_input_argument_collection_native::{
+        referenceInputPathSpecifier, OptionalReferenceInputArgumentCollection,
+    },
     queryname_sam::scalarGATKPath,
     read_input_argument_collection_native::{self as read_args, ReadInputArgumentCollection},
-    read_walker_native::{setReadTraversalBounds, ARGS},
+    read_walker_native::{assertReadable, setReadTraversalBounds, ARGS},
+    reference_input_argument_collection_native::ReferenceInputArgumentCollection,
     required_read_input_argument_collection_native::{readFilesNames, RequiredReadInputArgumentCollection},
     sequence_dictionary_utils::validateDictionaries,
 };
 use ruhtsjdk::htsjdk::{
     io::{HtsPath, IOPath},
     samtools::{
-        util::IOUtil, SAMFileHeader, SAMSequenceDictionary, SAMSequenceRecord, SamInputResource,
+        SAMFileHeader, SAMSequenceDictionary, SAMSequenceRecord, SamInputResource,
         SamReader, SamReaderFactory, SamReaderFactoryOption,
     },
 };
@@ -65,15 +69,8 @@ fn run(args: &ParsedArguments<'_>, action: HeaderAction) -> HtsResult<()> {
         tag: args.tags("output").first().and_then(Option::as_deref),
     };
     let reads = RequiredReadInputArgumentCollection::new(args)?;
-    let reference = scalarGATKPath(args, "reference")
-        .map(HtsPath::new)
-        .transpose()
-        .map_err(user_error)?;
-    let ref_path = reference
-        .as_ref()
-        .map(IOPath::toPath)
-        .transpose()
-        .map_err(user_error)?;
+    let reference = OptionalReferenceInputArgumentCollection::new(args)?;
+    let ref_path = reference.getReferencePath()?;
     let ref_dict = ref_path.map(initialize_reference).transpose()?;
     let has_cram = reads.getReadPathSpecifiers().iter().any(|input| input.path.isCram());
     let mut factory = SamReaderFactory::makeDefault();
@@ -86,7 +83,7 @@ fn run(args: &ParsedArguments<'_>, action: HeaderAction) -> HtsResult<()> {
     } else if has_cram {
         return Err(user_error("A reference file is required when using CRAM files.  A reference is specified with the -R command line argument."));
     }
-    let bounded = args.has("intervals") || args.has("exclude-intervals");
+    let bounded = !args.values("intervals").is_empty() || !args.values("exclude-intervals").is_empty();
     if bounded && args.get("disable-bam-index-caching") != Some("true") {
         factory.enable([SamReaderFactoryOption::CACHE_FILE_BASED_INDEXES]);
     }
@@ -102,12 +99,7 @@ fn run(args: &ParsedArguments<'_>, action: HeaderAction) -> HtsResult<()> {
     }
     let mut headers = Vec::with_capacity(paths.len());
     for (i, path) in paths.into_iter().enumerate() {
-        IOUtil::assertFileIsReadable(path).map_err(|e| {
-            user_error(format!(
-                "Couldn't read file. Error was: {} with exception: {e}",
-                path.display()
-            ))
-        })?;
+        assertReadable(path)?;
         // Keep a cleared policy distinct from the default. As in ReadWalker,
         // an unreadable input fails before a null policy reaches the decoder.
         if stringency.is_none() {
@@ -181,7 +173,7 @@ pub(crate) fn execute(
             "input" => *spec = readFilesNames,
             "read-index" => *spec = read_args::readIndices,
             "read-validation-stringency" => *spec = read_args::readValidationStringency,
-            "reference" => spec.taggable = true,
+            "reference" => *spec = referenceInputPathSpecifier,
             "output" => {
                 spec.taggable = true;
                 spec.required = true;

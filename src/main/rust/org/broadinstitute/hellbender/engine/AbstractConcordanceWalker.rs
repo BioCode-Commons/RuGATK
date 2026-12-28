@@ -216,33 +216,10 @@ pub(crate) mod full_records {
         pub(crate) dict: Option<SAMSequenceDictionary>,
     }
 
-    // AbstractConcordanceWalker.initializeTruthVariantsIfNecessary calls
-    // BucketUtils.fileExists on the raw String before creating a FeatureInput.
-    // FileInputStream uses that literal local path, even for a file: URI.
-    // A successful EOF is enough. For compressed files probe the decoded byte.
-    fn readTruthByte(name: &str) -> std::io::Result<()> {
-        use ruhtsjdk::htsjdk::samtools::{
-            cram::io::CRAMByteReader,
-            util::{BlockCompressedInputStream, IOUtil},
-        };
-        use std::io::{BufRead, BufReader, Read};
-
-        let mut file = std::fs::File::open(name)?;
-        let mut byte = [0];
-        if !IOUtil::hasBlockCompressedExtension(name) {
-            return file.read(&mut byte).map(|_| ());
-        }
-        let mut input = BufReader::new(file);
-        if BlockCompressedInputStream::isValidFile(&mut CRAMByteReader::new(input.fill_buf()?))? {
-            BlockCompressedInputStream::withBuffering(input, false).read().map(|_| ())
-        } else {
-            rupicard_zlib::gzip_input::GzipReader::new(input, 512)?.read(&mut byte).map(|_| ())
-        }
-    }
-
     fn source(name: &str, tag: &str) -> HtsResult<(VCFFileReader, bool, HtsPath)> {
-        if tag == "truth" && !name.starts_with("gs://") && !name.starts_with("hdfs://")
-            && readTruthByte(name).is_err()
+        use crate::bucket_utils_native::{fileExists, isGcsUrl, isHadoopUrl};
+        // The truth input is checked as a String before resolving the feature URI.
+        if tag == "truth" && !isGcsUrl(name) && !isHadoopUrl(name) && !fileExists(name)?
         {
             return Err(internal(format!(
                 "java.lang.IllegalArgumentException: Truth variants file {name} does not exist or is not readable."

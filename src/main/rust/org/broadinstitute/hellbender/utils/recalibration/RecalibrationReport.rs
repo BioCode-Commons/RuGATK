@@ -110,8 +110,7 @@ pub(crate) struct CovariateReport {
 
 impl RecalibrationReport {
     pub(crate) fn forCovariates(path: &str) -> HtsResult<CovariateReport> {
-        let input = crate::extract_original_alignment_records_by_name_spark::readNameFile(path)?;
-        let report = GATKReport::loadReport(&input)?;
+        let report = GATKReport::fromFile(path)?;
         let groups = report.getReadGroups()?;
         let arguments = RecalibrationArgumentCollection::initializeComparisonArguments(
             report.getTable("Arguments")?,
@@ -155,8 +154,7 @@ impl RecalibrationReport {
         let mut arguments = None;
         let mut tables: [ReportTable; 3] = Default::default();
         for raw in inputs {
-            let bytes = crate::extract_original_alignment_records_by_name_spark::readNameFile(raw)?;
-            let mut report = GATKReport::loadReport(&bytes)?;
+            let mut report = GATKReport::fromFile(raw)?;
             let rac = RecalibrationArgumentCollection::initializeArgumentCollectionTable(
                 report.getTable("Arguments")?,
             )?;

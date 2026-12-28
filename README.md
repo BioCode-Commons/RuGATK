@@ -1,5 +1,7 @@
 # RuGATK
 
+This candidate branch includes partial ports and changes awaiting validation against GATK 4.7.0.0. A matching source path does not establish command, option or output parity. For example, `PSUtils.rs` contains only general list, logging and local file-size helpers.
+
 RuGATK is an incremental Rust port of [GATK 4.7.0.0](https://github.com/broadinstitute/gatk/tree/0cde69eed30339f5978cbb1ac6e5cf3662f9e1f8). Rust sources follow the upstream package directories and class names. Run `gatk-rs --list` for the commands with a Rust implementation.
 
 The JVM-free launcher lists the registered commands by group with `RUGATK_BACKEND=jvm-free python3 gatk --list`. For a plain list of command names use `gatk-rs --list`. The list describes the local implementation and covers a subset of GATK options.

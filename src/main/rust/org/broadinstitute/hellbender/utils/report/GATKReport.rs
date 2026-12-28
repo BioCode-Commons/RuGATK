@@ -1,17 +1,35 @@
 //! Read v1.0 and v1.1 GATK reports on the local file system.
 #![allow(non_snake_case)]
 use crate::{
+    bucket_utils_native::{fileName, openFile, unchecked},
     failure::HtsResult,
     gatk_report_table::{count, GATKReportTable},
     gatk_report_version::GATKReportVersion,
     variant_walker::native::user,
 };
 use std::collections::HashMap;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 pub(crate) struct GATKReport {
     tables: HashMap<String, GATKReportTable>,
 }
 impl GATKReport {
+    pub(crate) fn fromFile(path: &str) -> HtsResult<Self> {
+        // GATKReport(File) delegates through File.getPath(), after Unix
+        // separator normalization. The String overload uses the raw name.
+        Self::fromFilename(&fileName(path))
+    }
+
+    pub(crate) fn fromFilename(filename: &str) -> HtsResult<Self> {
+        let mut input = openFile(filename)?;
+        let mut bytes = Vec::new();
+        input.read_to_end(&mut bytes).map_err(|e| {
+            unchecked(&e).unwrap_or_else(|| user(
+                "Could not read input covariates table file for base quality score recalibration"
+            ))
+        })?;
+        Self::loadReport(&bytes)
+    }
+
     pub(crate) fn loadReport(bytes: &[u8]) -> HtsResult<Self> {
         let text = String::from_utf8_lossy(bytes).replace("\r\n", "\n");
         let mut lines = text.split_terminator(['\r', '\n']);

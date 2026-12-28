@@ -23,7 +23,7 @@ pub(crate) mod read_filter;
 pub(crate) mod library;
 #[path = "../ReadsPathDataSource/native.rs"]
 mod reads_path_data_source;
-pub(crate) use reads_path_data_source::ReadsPathDataSource;
+pub(crate) use reads_path_data_source::{assertReadable, ReadsPathDataSource};
 #[path = "../../utils/read/SAMRecordToGATKReadAdapter/native.rs"]
 mod adapter;
 pub(crate) use adapter::getAttributeAsInteger;
@@ -421,15 +421,24 @@ fn open_source(
     warn_index_resolution: bool,
 ) -> HtsResult<ruhtsjdk::htsjdk::samtools::FactorySamReader<'static>> {
     open_source_with_stringency(
-        source, index, reference, Some(stringency), cache_index, warn_index_resolution,
+        source, ReadArguments::Raw { index, stringency: Some(stringency) },
+        reference, cache_index, warn_index_resolution,
     )
+}
+
+#[derive(Clone, Copy)]
+enum ReadArguments<'a> {
+    Raw { index: Option<&'a str>, stringency: Option<&'a str> },
+    #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+    Bound {
+        path: &'a Path, index: Option<&'a Path>, stringency: Option<ValidationStringency>,
+    },
 }
 
 fn open_source_with_stringency(
     source: &HtsPath,
-    index: Option<&str>,
+    arguments: ReadArguments<'_>,
     reference: Option<&Path>,
-    stringency: Option<&str>,
     cache_index: bool,
     warn_index_resolution: bool,
 ) -> HtsResult<ruhtsjdk::htsjdk::samtools::FactorySamReader<'static>> {
@@ -439,13 +448,23 @@ fn open_source_with_stringency(
     if has_cram && reference.is_none() {
         return Err(input_error("A reference file is required when using CRAM files.  A reference is specified with the -R command line argument."));
     }
-    let path = source.toPath().map_err(input_error)?;
-    if !path.exists() {
-        return Err(input_error(format!(
-            "Couldn't read file. Error was: {} with exception: Cannot read non-existent file: {}",
-            path.display(), source.getURIString()
-        )));
-    }
+    let path = match arguments {
+        ReadArguments::Raw { .. } => {
+            let path = source.toPath().map_err(input_error)?;
+            if !path.exists() {
+                return Err(input_error(format!(
+                    "Couldn't read file. Error was: {} with exception: Cannot read non-existent file: {}",
+                    path.display(), source.getURIString()
+                )));
+            }
+            path
+        }
+        #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+        ReadArguments::Bound { path, .. } => {
+            assertReadable(path)?;
+            path
+        }
+    };
     // ReadsPathDataSource delegates format detection to SamReaderFactory.
     // In particular, gzip SAM and extensionless inputs are identified by
     // their contents. Keep GATKTool's CRAM reference check above.
@@ -458,26 +477,35 @@ fn open_source_with_stringency(
     }
     // SAMTextHeaderCodec.setValidationStringency rejects a cleared
     // ValidationStringency after the input path checks, before any output.
-    let stringency = stringency.ok_or_else(|| bad_record(
+    let stringency = match arguments {
+        ReadArguments::Raw { stringency, .. } => match stringency {
+            Some("SILENT") => Some(ValidationStringency::SILENT),
+            Some("LENIENT") => Some(ValidationStringency::LENIENT),
+            Some("STRICT") => Some(ValidationStringency::STRICT),
+            Some(other) => return Err(input_error(format!("Unknown read validation stringency {other}"))),
+            None => None,
+        },
+        #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+        ReadArguments::Bound { stringency, .. } => stringency,
+    };
+    factory.setValidationStringency(stringency.ok_or_else(|| bad_record(
         "java.lang.IllegalArgumentException: null validationStringency not allowed",
-    ))?;
-    factory.setValidationStringency(match stringency {
-        "SILENT" => ValidationStringency::SILENT,
-        "LENIENT" => ValidationStringency::LENIENT,
-        "STRICT" => ValidationStringency::STRICT,
-        other => {
-            return Err(input_error(format!(
-                "Unknown read validation stringency {other}"
-            )))
-        }
-    });
+    ))?);
     if cache_index {
         factory.enable([SamReaderFactoryOption::CACHE_FILE_BASED_INDEXES]);
     }
+    let parsed;
+    let index = match arguments {
+        ReadArguments::Raw { index: Some(raw), .. } => {
+            parsed = HtsPath::new(raw).map_err(input_error)?;
+            Some(parsed.toPath().map_err(input_error)?)
+        }
+        ReadArguments::Raw { index: None, .. } => None,
+        #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+        ReadArguments::Bound { index, .. } => index,
+    };
     if let Some(index) = index {
         let mut resource = SamInputResource::ofPath(path);
-        let index = HtsPath::new(index).map_err(input_error)?;
-        let index = index.toPath().map_err(input_error)?;
         resource.indexPath(index);
         let reader = factory.openResource(resource).map_err(|err| {
             // HTSJDK opens the explicit CRAM index during reader creation.

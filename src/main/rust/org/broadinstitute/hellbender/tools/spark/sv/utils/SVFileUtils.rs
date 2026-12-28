@@ -18,6 +18,20 @@ pub fn writeSAMFile(
     header: std::sync::Arc<ruhtsjdk::htsjdk::samtools::SAMFileHeader>,
     preOrdered: bool,
 ) -> HtsResult<()> {
+    writeSAMFileWith(outputName, || Ok(alignments), header, preOrdered)
+}
+
+/// Like Java's Stream.iterator(), the producer may defer materializing
+/// records until after the writer opens. Always close even on input error.
+pub(crate) fn writeSAMFileWith<I>(
+    outputName: &str,
+    produce: impl FnOnce() -> HtsResult<I>,
+    header: std::sync::Arc<ruhtsjdk::htsjdk::samtools::SAMFileHeader>,
+    preOrdered: bool,
+) -> HtsResult<()>
+where
+    I: IntoIterator<Item = ruhtsjdk::htsjdk::samtools::SAMRecord>,
+{
     use crate::{gkl_bgzf::SAMJDK_COMPRESSION_LEVEL, queryname_sam::writer_error};
     use ruhtsjdk::htsjdk::{
         io::{HtsPath, IOPath},
@@ -36,13 +50,12 @@ pub fn writeSAMFile(
     let mut writer = factory
         .makeSAMOrBAMWriter(header, preOrdered, file)
         .map_err(writer_error)?;
-    let mut result = Ok(());
-    for alignment in alignments {
-        if let Err(error) = writer.addAlignment(alignment) {
-            result = Err(writer_error(error));
-            break;
+    let result = produce().and_then(|alignments| {
+        for record in alignments {
+            writer.addAlignment(record).map_err(writer_error)?;
         }
-    }
+        Ok(())
+    });
     let close = writer.close().map_err(writer_error);
     result.and(close)
 }

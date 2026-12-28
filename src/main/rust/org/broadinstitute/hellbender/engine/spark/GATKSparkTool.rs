@@ -21,7 +21,7 @@ use ruhtsjdk::htsjdk::{
 use rupicard_barclay::argparser::command_line_argument_parser::{
     ArgumentSpec as Spec, CommandLineArgumentParser, ParsedArguments,
 };
-use std::{ffi::OsStr, fs::File, io::Write, path::Path, process::ExitCode};
+use std::{ffi::OsStr, io::Write, path::Path, process::ExitCode};
 
 // GATKSparkTool declares a Long, then ReadsSparkSource narrows it to
 // a Java int before creating the underlying alignment reader.
@@ -299,18 +299,7 @@ impl<'a> GATKSparkTool<'a> {
     }
 }
 
-pub(crate) fn createFile(output: &str) -> HtsResult<File> {
-    let spec = HtsPath::new(output).map_err(user)?;
-    let path = spec.toPath().map_err(user)?;
-    File::create(path).map_err(|e| {
-        let text = e.to_string();
-        let message = text.split(" (os error ").next().unwrap_or(&text);
-        user(format!(
-            "Could not create file at path:{output} due to {} ({message})",
-            path.display()
-        ))
-    })
-}
+pub(crate) use crate::bucket_utils_native::createFile;
 
 // Spark prints the tally before creating its optional output file. Even
 // an unsuccessful file open must leave that line on standard output.

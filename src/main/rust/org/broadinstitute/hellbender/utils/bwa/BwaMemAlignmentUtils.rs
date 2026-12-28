@@ -196,18 +196,28 @@ pub fn createSATags(
     alignments: &[BwaMemAlignment],
     refNames: &[String],
 ) -> HtsResult<HashMap<usize, String>> {
+    tagsForViews(alignments.iter().copied(), refNames)
+}
+
+fn tagsForViews<'a>(
+    alignments: impl ExactSizeIterator<Item = BwaMemAlignment<'a>>,
+    refNames: &[String],
+) -> HtsResult<HashMap<usize, String>> {
     if alignments.len() < 2 {
         return Ok(HashMap::new());
     }
     let mut selfTags = Vec::with_capacity(alignments.len());
-    for (idx, alignment) in alignments.iter().enumerate() {
+    let mut total = 0;
+    for (idx, alignment) in alignments.enumerate() {
         if SAMFlag::SECONDARY_ALIGNMENT.isUnset(alignment.samFlag) {
-            selfTags.push((idx, asTag(alignment, refNames)?));
+            let tag = asTag(&alignment, refNames)?;
+            total += tag.len();
+            selfTags.push((idx, tag));
         }
     }
     let mut saTags = HashMap::with_capacity(selfTags.len());
-    for (idx, _) in &selfTags {
-        let mut saTag = String::new();
+    for (idx, own) in &selfTags {
+        let mut saTag = String::with_capacity(total - own.len());
         for (idx2, tag) in &selfTags {
             if idx2 != idx {
                 saTag.push_str(tag)
@@ -243,14 +253,30 @@ pub fn toSAMStreamForRead<'a>(
     refNames: &'a [String],
     contigAlignmentsReadGroup: Option<&'a SAMReadGroupRecord>,
 ) -> HtsResult<impl Iterator<Item = HtsResult<SAMRecord>> + 'a> {
-    let mut saTagMap = createSATags(alignments, refNames)?;
-    Ok(alignments.iter().enumerate().map(move |(idx, a)| {
+    recordsForViews(
+        readName, contigSequence, alignments.iter().copied(), header, refNames,
+        contigAlignmentsReadGroup,
+    )
+}
+
+/// Borrow the original fields in both passes. The second pass creates each
+/// SAM record only when requested, and can own a formatted name.
+pub(crate) fn recordsForViews<'a>(
+    readName: impl AsRef<str> + 'a,
+    contigSequence: &'a [u8],
+    alignments: impl ExactSizeIterator<Item = BwaMemAlignment<'a>> + Clone + 'a,
+    header: &'a Arc<SAMFileHeader>,
+    refNames: &'a [String],
+    contigAlignmentsReadGroup: Option<&'a SAMReadGroupRecord>,
+) -> HtsResult<impl Iterator<Item = HtsResult<SAMRecord>> + 'a> {
+    let mut saTagMap = tagsForViews(alignments.clone(), refNames)?;
+    Ok(alignments.enumerate().map(move |(idx, a)| {
         let mut record = applyAlignment(
-            readName,
+            readName.as_ref(),
             contigSequence,
             None,
             None,
-            a,
+            &a,
             refNames,
             header,
             false,

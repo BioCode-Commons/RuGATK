@@ -1,0 +1,115 @@
+USAGE: CreateReadCountPanelOfNormals [arguments]
+
+Creates a panel of normals for read-count denoising given the read counts for samples in the panel
+Version:4.7.0.0
+
+
+Required Arguments:
+
+--input,-I <File>             Input TSV or HDF5 files containing integer read counts in genomic intervals for all
+                              samples in the panel of normals (output of CollectReadCounts).  Intervals must be
+                              identical and in the same order for all samples.  This argument must be specified at least
+                              once. Required. 
+
+--output,-O <File>            Output file for the panel of normals.  Required. 
+
+
+Optional Arguments:
+
+--annotated-intervals <File>  Input file containing annotations for GC content in genomic intervals (output of
+                              AnnotateIntervals).  If provided, explicit GC correction will be performed before
+                              performing SVD.  Intervals must be identical to and in the same order as those in the
+                              input read-counts files.  Default value: null. 
+
+--arguments_file <File>       read one or more arguments files and add them to the command line  This argument may be
+                              specified 0 or more times. Default value: null. 
+
+--conf <String>               Spark properties to set on the Spark context in the format <property>=<value>  This
+                              argument may be specified 0 or more times. Default value: null. 
+
+--do-impute-zeros <Boolean>   If true, impute zero-coverage values as the median of the non-zero values in the
+                              corresponding interval.  (This is applied after all filters.)  Default value: true.
+                              Possible values: {true, false} 
+
+--extreme-outlier-truncation-percentile <Double>
+                              Fractional coverages normalized by genomic-interval medians that are strictly below this
+                              percentile or strictly above the complementary percentile are set to the corresponding
+                              percentile value.  (This is applied after all filters and imputation.)  Default value:
+                              0.1. 
+
+--extreme-sample-median-percentile <Double>
+                              Samples with a median (across genomic intervals) of fractional coverage normalized by
+                              genomic-interval medians  strictly below this percentile or strictly above the
+                              complementary percentile are filtered out.  (This is the fourth filter applied.)  Default
+                              value: 2.5. 
+
+--gatk-config-file <String>   A configuration file to use with the GATK.  Default value: null. 
+
+--gcs-max-retries,-gcs-retries <Integer>
+                              If the GCS bucket channel errors out, how many times it will attempt to re-initiate the
+                              connection  Default value: 20. 
+
+--gcs-project-for-requester-pays <String>
+                              Project to bill when accessing "requester pays" buckets. If unset, these buckets cannot be
+                              accessed.  User must have storage.buckets.get permission on the bucket being accessed. 
+                              Default value: . 
+
+--help,-h <Boolean>           display the help message  Default value: false. Possible values: {true, false} 
+
+--maximum-zeros-in-interval-percentage <Double>
+                              Genomic intervals with a fraction of zero-coverage samples greater than or equal to this
+                              percentage are filtered out.  (This is the third filter applied.)  Default value: 5.0. 
+
+--maximum-zeros-in-sample-percentage <Double>
+                              Samples with a fraction of zero-coverage genomic intervals greater than or equal to this
+                              percentage are filtered out.  (This is the second filter applied.)  Default value: 5.0. 
+
+--minimum-interval-median-percentile <Double>
+                              Genomic intervals with a median (across samples) of fractional coverage (optionally
+                              corrected for GC bias) less than or equal to this percentile are filtered out.  (This is
+                              the first filter applied.)  Default value: 10.0. 
+
+--number-of-eigensamples <Integer>
+                              Number of eigensamples to use for truncated SVD and to store in the panel of normals.  The
+                              number of samples retained after filtering will be used instead if it is smaller than
+                              this.  Default value: 20. 
+
+--program-name <String>       Name of the program running  Default value: null. 
+
+--QUIET <Boolean>             Whether to suppress job-summary info on System.err.  Default value: false. Possible
+                              values: {true, false} 
+
+--spark-master <String>       URL of the Spark Master to submit jobs to when using the Spark pipeline runner.  Default
+                              value: local[*]. 
+
+--spark-verbosity <String>    Spark verbosity. Overrides --verbosity for Spark-generated logs only. Possible values:
+                              {ALL, DEBUG, INFO, WARN, ERROR, FATAL, OFF, TRACE}  Default value: null. 
+
+--tmp-dir <GATKPath>          Temp directory to use.  Default value: null. 
+
+--use-jdk-deflater,-jdk-deflater <Boolean>
+                              Whether to use the JdkDeflater (as opposed to IntelDeflater)  Default value: false.
+                              Possible values: {true, false} 
+
+--use-jdk-inflater,-jdk-inflater <Boolean>
+                              Whether to use the JdkInflater (as opposed to IntelInflater)  Default value: false.
+                              Possible values: {true, false} 
+
+--verbosity <LogLevel>        Control verbosity of logging.  Default value: INFO. Possible values: {ERROR, WARNING,
+                              INFO, DEBUG} 
+
+--version <Boolean>           display the version number for this tool  Default value: false. Possible values: {true,
+                              false} 
+
+
+Advanced Arguments:
+
+--maximum-chunk-size <Integer>Maximum HDF5 matrix chunk size.  Large matrices written to HDF5 are chunked into equally
+                              sized subsets of rows (plus a subset containing the remainder, if necessary) to avoid a
+                              hard limit in Java HDF5 on the number of elements in a matrix.  However, since a single
+                              row is not allowed to be split across multiple chunks, the number of columns must be less
+                              than the maximum number of values in each chunk.  Decreasing this number will reduce heap
+                              usage when writing chunks.  Default value: 16777215. 
+
+--showHidden <Boolean>        display hidden arguments  Default value: false. Possible values: {true, false} 
+

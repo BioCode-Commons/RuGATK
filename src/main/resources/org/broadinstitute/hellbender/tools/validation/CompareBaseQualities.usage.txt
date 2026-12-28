@@ -1,0 +1,88 @@
+USAGE: CompareBaseQualities [arguments]
+
+Compares the base qualities of two SAM/BAM/CRAM files. The reads in the two files must have exactly the same names and
+appear in the same order.
+Version:4.7.0.0
+
+
+Positional Arguments:
+
+--POSITIONAL (must be first) <GATKPath>
+                              Undocumented option  This argument must be specified at least once. 
+
+
+Optional Arguments:
+
+--arguments_file <File>       read one or more arguments files and add them to the command line  This argument may be
+                              specified 0 or more times. Default value: null. 
+
+--COMPRESSION_LEVEL <Integer> Compression level for all compressed files created (e.g. BAM and GELI).  Default value: 2.
+
+--CREATE_INDEX <Boolean>      Whether to create a BAM index when writing a coordinate-sorted BAM file.  Default value:
+                              false. Possible values: {true, false} 
+
+--CREATE_MD5_FILE <Boolean>   Whether to create an MD5 digest for any BAM or FASTQ files created.    Default value:
+                              false. Possible values: {true, false} 
+
+--gatk-config-file <String>   A configuration file to use with the GATK.  Default value: null. 
+
+--gcs-max-retries,-gcs-retries <Integer>
+                              If the GCS bucket channel errors out, how many times it will attempt to re-initiate the
+                              connection  Default value: 20. 
+
+--gcs-project-for-requester-pays <String>
+                              Project to bill when accessing "requester pays" buckets. If unset, these buckets cannot be
+                              accessed.  User must have storage.buckets.get permission on the bucket being accessed. 
+                              Default value: . 
+
+--help,-h <Boolean>           display the help message  Default value: false. Possible values: {true, false} 
+
+--MAX_RECORDS_IN_RAM <Integer>When writing SAM files that need to be sorted, this will specify the number of records
+                              stored in RAM before spilling to disk. Increasing this number reduces the number of file
+                              handles needed to sort a SAM file, and increases the amount of RAM needed.  Default value:
+                              500000. 
+
+--output,-O <String>          Summary output file.  Default value: null. 
+
+--QUIET <Boolean>             Whether to suppress job-summary info on System.err.  Default value: false. Possible
+                              values: {true, false} 
+
+--reference,-R <File>         Reference sequence file.  Default value: null. 
+
+--throw-on-diff <Boolean>     Throw exception on difference.  Default value: false. Possible values: {true, false} 
+
+--tmp-dir <GATKPath>          Temp directory to use.  Default value: null. 
+
+--use-jdk-deflater,-jdk-deflater <Boolean>
+                              Whether to use the JdkDeflater (as opposed to IntelDeflater)  Default value: false.
+                              Possible values: {true, false} 
+
+--use-jdk-inflater,-jdk-inflater <Boolean>
+                              Whether to use the JdkInflater (as opposed to IntelInflater)  Default value: false.
+                              Possible values: {true, false} 
+
+--VALIDATION_STRINGENCY <ValidationStringency>
+                              Validation stringency for all SAM files read by this program.  Setting stringency to
+                              SILENT can improve performance when processing a BAM file in which variable-length data
+                              (read, qualities, tags) do not otherwise need to be decoded.  Default value: STRICT.
+                              Possible values: {STRICT, LENIENT, SILENT} 
+
+--verbosity <LogLevel>        Control verbosity of logging.  Default value: INFO. Possible values: {ERROR, WARNING,
+                              INFO, DEBUG} 
+
+--version <Boolean>           display the version number for this tool  Default value: false. Possible values: {true,
+                              false} 
+
+
+Advanced Arguments:
+
+--round-down-quantized <Boolean>
+                              Round down quality scores to nearest quantized value.  Default value: false. Possible
+                              values: {true, false} 
+
+--showHidden <Boolean>        display hidden arguments  Default value: false. Possible values: {true, false} 
+
+--static-quantized-quals <Integer>
+                              Use static quantized quality scores to a given number of levels (with --bqsr-recal-file) 
+                              This argument may be specified 0 or more times. Default value: null. 
+

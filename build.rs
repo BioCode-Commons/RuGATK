@@ -21,6 +21,8 @@ use std::{env, path::PathBuf};
 mod gkl_bgzf;
 
 fn main() {
+    #[cfg(feature = "jvm-free")]
+    emit_tool_usage().expect("embed tool help");
     #[cfg(feature = "gkl-bgzf")]
     gkl_bgzf::build();
     #[cfg(feature = "htsjdk-jni")]
@@ -106,4 +108,47 @@ fn emit_jni_classes() {
     comparator
         .write(&output, "PileupSummaryFileComparator")
         .expect("emit JNI comparator signature");
+}
+
+
+// Index the release's help pages at compile time. Each page follows its
+// tool's package, so neither a JAR nor a run-time resource path is needed.
+#[cfg(feature = "jvm-free")]
+fn emit_tool_usage() -> std::io::Result<()> {
+    use std::{collections::BTreeMap, env, fs, path::{Path, PathBuf}};
+
+    fn collect(dir: &Path, pages: &mut BTreeMap<String, PathBuf>) -> std::io::Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                collect(&entry.path(), pages)?;
+            } else if kind.is_file() {
+                let filename = entry.file_name();
+                let Some(name) = filename.to_str().and_then(|s| s.strip_suffix(".usage.txt")) else {
+                    continue;
+                };
+                if !name.ends_with(".hidden") {
+                    assert!(pages.insert(name.to_owned(), entry.path()).is_none(),
+                            "duplicate command help for {name}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    let root = Path::new("src/main/resources/org/broadinstitute/hellbender/tools");
+    let mut pages = BTreeMap::new();
+    collect(root, &mut pages)?;
+    let mut source = String::from("match name {\n");
+    for (name, path) in pages {
+        let hidden = path.with_file_name(format!("{name}.hidden.usage.txt"));
+        if hidden.is_file() {
+            source.push_str(&format!("    {name:?} if show_hidden => Some(include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/\", {hidden:?}))),\n"));
+        }
+        source.push_str(&format!("    {name:?} => Some(include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/\", {path:?}))),\n"));
+    }
+    source.push_str("    _ => None,\n}\n");
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
+    fs::write(out.join("tool_usage.rs"), source)
 }

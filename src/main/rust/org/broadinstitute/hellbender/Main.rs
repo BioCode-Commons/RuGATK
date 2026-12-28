@@ -271,6 +271,46 @@ pub(crate) fn handleGlobalRequest(argv: &[std::ffi::OsString]) -> Option<ExitCod
     globalRequest(argv).map(crate::variant_walker::native::report)
 }
 
+/// Resolve standalone documentation requests before a tool opens inputs.
+/// Mixed invocations and argument files still go to the tool's parser,
+/// which knows its aliases, plugin arguments and validation order.
+#[cfg(feature = "jvm-free")]
+#[allow(non_snake_case)]
+fn standaloneToolHelp(name: &str, args: &[std::ffi::OsString]) -> Option<ExitCode> {
+    use rupicard_barclay::argparser::command_line_argument_parser::CommandLineArgumentParser;
+
+    let first = args.first()?.to_str()?;
+    if !matches!(first, "-h" | "--help" | "-help" | "--showHidden" | "-showHidden") {
+        return None;
+    }
+    let args = args.iter().map(|arg| {
+        let text = arg.to_str()?;
+        match text {
+            "-h" | "--help" | "-help" | "--showHidden" | "-showHidden" => Some(text.to_owned()),
+            _ if text.eq_ignore_ascii_case("true") || text.eq_ignore_ascii_case("false") => {
+                Some(text.to_owned())
+            }
+            _ => None,
+        }
+    }).collect::<Option<Vec<_>>>()?;
+    let parsed = CommandLineArgumentParser::new(&[]).parseArguments(&args).ok()?;
+    if parsed.get("help") != Some("true") {
+        return None;
+    }
+    let show_hidden = parsed.get("showHidden") == Some("true");
+    let page = include!(concat!(env!("OUT_DIR"), "/tool_usage.rs"))?;
+    let _config = match crate::config_factory_native::initializeConfigurationsFromCommandLineArgs(&args) {
+        Ok(scope) => scope,
+        Err(error) => return Some(crate::variant_walker::native::report(Err(error))),
+    };
+    if crate::config_factory_native::firstNonDefaultSetting().is_some() {
+        return None;
+    }
+    eprint!("{page}");
+    println!("Tool returned:\n0");
+    Some(ExitCode::SUCCESS)
+}
+
 #[allow(non_snake_case)]
 pub fn mainEntry() -> ExitCode {
     #[cfg(not(feature = "jvm-free"))]
@@ -311,6 +351,9 @@ pub fn mainEntry() -> ExitCode {
             }
             eprintln!("{tool} is not available in the JVM-free build");
             return ExitCode::from(69);
+        }
+        if let Some(status) = standaloneToolHelp(tool, args) {
+            return status;
         }
         match tool {
             "CountReads" | "CountBases" | "FlagStat" => return crate::read_walker_native::run_os(tool, args),

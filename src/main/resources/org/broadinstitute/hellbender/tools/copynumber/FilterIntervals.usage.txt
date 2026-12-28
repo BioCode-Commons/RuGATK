@@ -1,0 +1,128 @@
+USAGE: FilterIntervals [arguments]
+
+Filters intervals based on annotations and/or count statistics
+Version:4.7.0.0
+
+
+Required Arguments:
+
+--intervals,-L <String>       One or more genomic intervals over which to operate  This argument must be specified at
+                              least once. Required. 
+
+--output,-O <File>            Output Picard interval-list file containing the filtered intervals.  Required. 
+
+
+Optional Arguments:
+
+--annotated-intervals <File>  Input file containing annotations for genomic intervals (output of AnnotateIntervals). 
+                              Must be provided if no counts files are provided.  Default value: null. 
+
+--arguments_file <File>       read one or more arguments files and add them to the command line  This argument may be
+                              specified 0 or more times. Default value: null. 
+
+--exclude-intervals,-XL <String>
+                              One or more genomic intervals to exclude from processing  This argument may be specified 0
+                              or more times. Default value: null. 
+
+--extreme-count-filter-maximum-percentile <Double>
+                              Maximum-percentile parameter for the extreme-count filter.  Intervals with a count that
+                              has a percentile strictly greater than this in a percentage of samples strictly greater
+                              than extreme-count-filter-percentage-of-samples will be filtered out.  (This is the second
+                              count-based filter applied.)  Default value: 99.0. 
+
+--extreme-count-filter-minimum-percentile <Double>
+                              Minimum-percentile parameter for the extreme-count filter.  Intervals with a count that
+                              has a percentile strictly less than this in a percentage of samples strictly greater than
+                              extreme-count-filter-percentage-of-samples will be filtered out.  (This is the second
+                              count-based filter applied.)  Default value: 1.0. 
+
+--extreme-count-filter-percentage-of-samples <Double>
+                              Percentage-of-samples parameter for the extreme-count filter.  Intervals with a count that
+                              has a percentile outside of [extreme-count-filter-minimum-percentile,
+                              extreme-count-filter-maximum-percentile] in a percentage of samples strictly greater than
+                              this will be filtered out.  (This is the second count-based filter applied.)  Default
+                              value: 90.0. 
+
+--gatk-config-file <String>   A configuration file to use with the GATK.  Default value: null. 
+
+--gcs-max-retries,-gcs-retries <Integer>
+                              If the GCS bucket channel errors out, how many times it will attempt to re-initiate the
+                              connection  Default value: 20. 
+
+--gcs-project-for-requester-pays <String>
+                              Project to bill when accessing "requester pays" buckets. If unset, these buckets cannot be
+                              accessed.  User must have storage.buckets.get permission on the bucket being accessed. 
+                              Default value: . 
+
+--help,-h <Boolean>           display the help message  Default value: false. Possible values: {true, false} 
+
+--input,-I <File>             Input TSV or HDF5 files containing integer read counts in genomic intervals (output of
+                              CollectReadCounts).  Must be provided if no annotated-intervals file is provided.  This
+                              argument may be specified 0 or more times. Default value: null. 
+
+--interval-exclusion-padding,-ixp <Integer>
+                              Amount of padding (in bp) to add to each interval you are excluding.  Default value: 0. 
+
+--interval-merging-rule,-imr <IntervalMergingRule>
+                              Interval merging rule for abutting intervals  Default value: ALL. Possible values: {ALL,
+                              OVERLAPPING_ONLY} 
+
+--interval-padding,-ip <Integer>
+                              Amount of padding (in bp) to add to each interval you are including.  Default value: 0. 
+
+--interval-set-rule,-isr <IntervalSetRule>
+                              Set merging approach to use for combining interval inputs  Default value: UNION. Possible
+                              values: {UNION, INTERSECTION} 
+
+--low-count-filter-count-threshold <Integer>
+                              Count-threshold parameter for the low-count filter.  Intervals with a count strictly less
+                              than this threshold in a percentage of samples strictly greater than
+                              low-count-filter-percentage-of-samples will be filtered out.  (This is the first
+                              count-based filter applied.)  Default value: 10. 
+
+--low-count-filter-percentage-of-samples <Double>
+                              Percentage-of-samples parameter for the low-count filter.  Intervals with a count strictly
+                              less than low-count-filter-count-threshold in a percentage of samples strictly greater
+                              than this will be filtered out.  (This is the first count-based filter applied.)  Default
+                              value: 50.0. 
+
+--maximum-gc-content <Double> Maximum allowed value for GC-content annotation (inclusive).  Default value: 0.9. 
+
+--maximum-mappability <Double>Maximum allowed value for mappability annotation (inclusive).  Default value: 1.0. 
+
+--maximum-segmental-duplication-content <Double>
+                              Maximum allowed value for segmental-duplication-content annotation (inclusive).  Default
+                              value: 0.5. 
+
+--minimum-gc-content <Double> Minimum allowed value for GC-content annotation (inclusive).  Default value: 0.1. 
+
+--minimum-mappability <Double>Minimum allowed value for mappability annotation (inclusive).  Default value: 0.9. 
+
+--minimum-segmental-duplication-content <Double>
+                              Minimum allowed value for segmental-duplication-content annotation (inclusive).  Default
+                              value: 0.0. 
+
+--QUIET <Boolean>             Whether to suppress job-summary info on System.err.  Default value: false. Possible
+                              values: {true, false} 
+
+--tmp-dir <GATKPath>          Temp directory to use.  Default value: null. 
+
+--use-jdk-deflater,-jdk-deflater <Boolean>
+                              Whether to use the JdkDeflater (as opposed to IntelDeflater)  Default value: false.
+                              Possible values: {true, false} 
+
+--use-jdk-inflater,-jdk-inflater <Boolean>
+                              Whether to use the JdkInflater (as opposed to IntelInflater)  Default value: false.
+                              Possible values: {true, false} 
+
+--verbosity <LogLevel>        Control verbosity of logging.  Default value: INFO. Possible values: {ERROR, WARNING,
+                              INFO, DEBUG} 
+
+--version <Boolean>           display the version number for this tool  Default value: false. Possible values: {true,
+                              false} 
+
+
+Advanced Arguments:
+
+--showHidden <Boolean>        display hidden arguments  Default value: false. Possible values: {true, false} 
+

@@ -1,0 +1,74 @@
+USAGE: DenoiseReadCounts [arguments]
+
+Denoises read counts to produce denoised copy ratios
+Version:4.7.0.0
+
+
+Required Arguments:
+
+--denoised-copy-ratios <File> Output file for denoised copy ratios.  Required. 
+
+--input,-I <File>             Input TSV or HDF5 file containing integer read counts in genomic intervals for a single
+                              case sample (output of CollectReadCounts).  Required. 
+
+--standardized-copy-ratios <File>
+                              Output file for standardized copy ratios.  GC-bias correction will be performed if
+                              annotations for GC content are provided.  Required. 
+
+
+Optional Arguments:
+
+--annotated-intervals <File>  Input file containing annotations for GC content in genomic intervals (output of
+                              AnnotateIntervals).  Intervals must be identical to and in the same order as those in the
+                              input read-counts file.  If a panel of normals is provided, this input will be ignored. 
+                              Default value: null. 
+
+--arguments_file <File>       read one or more arguments files and add them to the command line  This argument may be
+                              specified 0 or more times. Default value: null. 
+
+--count-panel-of-normals <File>
+                              Input HDF5 file containing the panel of normals (output of CreateReadCountPanelOfNormals).
+                              Default value: null. 
+
+--gatk-config-file <String>   A configuration file to use with the GATK.  Default value: null. 
+
+--gcs-max-retries,-gcs-retries <Integer>
+                              If the GCS bucket channel errors out, how many times it will attempt to re-initiate the
+                              connection  Default value: 20. 
+
+--gcs-project-for-requester-pays <String>
+                              Project to bill when accessing "requester pays" buckets. If unset, these buckets cannot be
+                              accessed.  User must have storage.buckets.get permission on the bucket being accessed. 
+                              Default value: . 
+
+--help,-h <Boolean>           display the help message  Default value: false. Possible values: {true, false} 
+
+--number-of-eigensamples <Integer>
+                              Number of eigensamples to use for denoising.  If not specified or if the number of
+                              eigensamples available in the panel of normals is smaller than this, all eigensamples will
+                              be used.  Default value: null. 
+
+--QUIET <Boolean>             Whether to suppress job-summary info on System.err.  Default value: false. Possible
+                              values: {true, false} 
+
+--tmp-dir <GATKPath>          Temp directory to use.  Default value: null. 
+
+--use-jdk-deflater,-jdk-deflater <Boolean>
+                              Whether to use the JdkDeflater (as opposed to IntelDeflater)  Default value: false.
+                              Possible values: {true, false} 
+
+--use-jdk-inflater,-jdk-inflater <Boolean>
+                              Whether to use the JdkInflater (as opposed to IntelInflater)  Default value: false.
+                              Possible values: {true, false} 
+
+--verbosity <LogLevel>        Control verbosity of logging.  Default value: INFO. Possible values: {ERROR, WARNING,
+                              INFO, DEBUG} 
+
+--version <Boolean>           display the version number for this tool  Default value: false. Possible values: {true,
+                              false} 
+
+
+Advanced Arguments:
+
+--showHidden <Boolean>        display hidden arguments  Default value: false. Possible values: {true, false} 
+

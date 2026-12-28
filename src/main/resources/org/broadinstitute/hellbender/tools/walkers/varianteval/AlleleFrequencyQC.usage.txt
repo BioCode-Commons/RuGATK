@@ -1,0 +1,274 @@
+
+
+**BETA FEATURE - WORK IN PROGRESS**
+
+USAGE: AlleleFrequencyQC [arguments]
+
+Given a variant callset, it is common to calculate various quality control metrics. These metrics include the number of
+raw or filtered SNP counts; ratio of transition mutations to transversions; concordance of a particular sample's calls
+to a genotyping chip; number of singletons per sample; etc. Furthermore, it is often useful to stratify these metrics by
+various criteria like functional class (missense, nonsense, silent), whether the site is CpG site, the amino acid
+degeneracy of the site, etc. VariantEval facilitates these calculations in two ways: by providing several built-in
+evaluation and stratification modules, and by providing a framework that permits the easy development of new evaluation
+and stratification modules.
+Version:4.7.0.0
+
+
+Required Arguments:
+
+--eval <FeatureInput>         Input evaluation file(s)  This argument must be specified at least once. Required. 
+
+--output,-O <File>            File to which variants should be written  Required. 
+
+--reference,-R <GATKPath>     Reference sequence file  Required. 
+
+
+Optional Arguments:
+
+--add-output-sam-program-record <Boolean>
+                              If true, adds a PG tag to created SAM/BAM/CRAM files.  Default value: true. Possible
+                              values: {true, false} 
+
+--add-output-vcf-command-line <Boolean>
+                              If true, adds a command line header line to created VCF files.  Default value: true.
+                              Possible values: {true, false} 
+
+--allowedVariance,-allowed-variance <Double>
+                              Variance allowed in calculating the modified chi squared statistic.  Default value: 0.01. 
+
+--ancestral-alignments,-aa <File>
+                              Fasta file with ancestral alleles  Default value: null. 
+
+--arguments_file <File>       read one or more arguments files and add them to the command line  This argument may be
+                              specified 0 or more times. Default value: null. 
+
+--cloud-index-prefetch-buffer,-CIPB <Integer>
+                              Size of the cloud-only prefetch buffer (in MB; 0 to disable). Defaults to
+                              cloudPrefetchBuffer if unset.  Default value: -1. 
+
+--cloud-prefetch-buffer,-CPB <Integer>
+                              Size of the cloud-only prefetch buffer (in MB; 0 to disable).  Default value: 40. 
+
+--comparison,-comp <FeatureInput>
+                              Input comparison file(s)  This argument may be specified 0 or more times. Default value:
+                              null. 
+
+--create-output-bam-index,-OBI <Boolean>
+                              If true, create a BAM/CRAM index when writing a coordinate-sorted BAM/CRAM file.  Default
+                              value: true. Possible values: {true, false} 
+
+--create-output-bam-md5,-OBM <Boolean>
+                              If true, create a MD5 digest for any BAM/SAM/CRAM file created  Default value: false.
+                              Possible values: {true, false} 
+
+--create-output-variant-index,-OVI <Boolean>
+                              If true, create a VCF index when writing a coordinate-sorted VCF file.  Default value:
+                              true. Possible values: {true, false} 
+
+--create-output-variant-md5,-OVM <Boolean>
+                              If true, create a a MD5 digest any VCF file created.  Default value: false. Possible
+                              values: {true, false} 
+
+--dbsnp,-D <FeatureInput>     dbSNP file  Default value: null. 
+
+--debugFile,-debug-file <File>File to save the results from variant eval for debugging  Default value: null. 
+
+--disable-bam-index-caching,-DBIC <Boolean>
+                              If true, don't cache bam indexes, this will reduce memory requirements but may harm
+                              performance if many intervals are specified.  Caching is automatically disabled if there
+                              are no intervals specified.  Default value: false. Possible values: {true, false} 
+
+--disable-sequence-dictionary-validation <Boolean>
+                              If specified, do not check the sequence dictionaries from our inputs for compatibility.
+                              Use at your own risk!  Default value: false. Possible values: {true, false} 
+
+--do-not-use-all-standard-modules,-no-ev <Boolean>
+                              Do not use the standard modules by default (instead, only those that are specified with
+                              the -EV option)  Default value: false. Possible values: {true, false} 
+
+--do-not-use-all-standard-stratifications,-no-st <Boolean>
+                              Do not use the standard stratification modules by default (instead, only those that are
+                              specified with the -S option)  Default value: false. Possible values: {true, false} 
+
+--eval-module,-EV <String>    One or more specific eval modules to apply to the eval track(s) (in addition to the
+                              standard modules, unless -no-ev is specified)  This argument may be specified 0 or more
+                              times. Default value: null. 
+
+--exclude-intervals,-XL <String>
+                              One or more genomic intervals to exclude from processing  This argument may be specified 0
+                              or more times. Default value: null. 
+
+--gatk-config-file <String>   A configuration file to use with the GATK.  Default value: null. 
+
+--gcs-max-retries,-gcs-retries <Integer>
+                              If the GCS bucket channel errors out, how many times it will attempt to re-initiate the
+                              connection  Default value: 20. 
+
+--gcs-project-for-requester-pays <String>
+                              Project to bill when accessing "requester pays" buckets. If unset, these buckets cannot be
+                              accessed.  User must have storage.buckets.get permission on the bucket being accessed. 
+                              Default value: . 
+
+--gold-standard,-gold <FeatureInput>
+                              Evaluations that count calls at sites of true variation (e.g., indel calls) will use this
+                              argument as their gold standard for comparison  Default value: null. 
+
+--help,-h <Boolean>           display the help message  Default value: false. Possible values: {true, false} 
+
+--input,-I <GATKPath>         BAM/SAM/CRAM file containing reads  This argument may be specified 0 or more times.
+                              Default value: null. 
+
+--interval-exclusion-padding,-ixp <Integer>
+                              Amount of padding (in bp) to add to each interval you are excluding.  Default value: 0. 
+
+--interval-merging-rule,-imr <IntervalMergingRule>
+                              Interval merging rule for abutting intervals  Default value: ALL. Possible values: {ALL,
+                              OVERLAPPING_ONLY} 
+
+--interval-padding,-ip <Integer>
+                              Amount of padding (in bp) to add to each interval you are including.  Default value: 0. 
+
+--interval-set-rule,-isr <IntervalSetRule>
+                              Set merging approach to use for combining interval inputs  Default value: UNION. Possible
+                              values: {UNION, INTERSECTION} 
+
+--intervals,-L <String>       One or more genomic intervals over which to operate  This argument may be specified 0 or
+                              more times. Default value: null. 
+
+--keep-ac0 <Boolean>          If provided, modules that track polymorphic sites will not require that a site have AC > 0
+                              when the input eval has genotypes  Default value: false. Possible values: {true, false} 
+
+--known-cnvs <FeatureInput>   File containing tribble-readable features describing a known list of copy number variants 
+                              Default value: null. 
+
+--knownNames,-known-name <String>
+                              Name of feature bindings containing variant sites that should be treated as known when
+                              splitting eval features into known and novel subsets  This argument may be specified 0 or
+                              more times. Default value: null. 
+
+--lenient,-LE <Boolean>       Lenient processing of VCF files  Default value: false. Possible values: {true, false} 
+
+--list,-ls <Boolean>          List the available eval modules and exit  Default value: false. Possible values: {true,
+                              false} 
+
+--max-variants-per-shard <Integer>
+                              If non-zero, partitions VCF output into shards, each containing up to the given number of
+                              records.  Default value: 0. 
+
+--mendelian-violation-qual-threshold,-mvq <Double>
+                              Minimum genotype QUAL score for each trio member required to accept a site as a violation.
+                              Default is 50.  Default value: 50.0. 
+
+--merge-evals <Boolean>       If provided, all -eval tracks will be merged into a single eval track  Default value:
+                              false. Possible values: {true, false} 
+
+--min-phase-quality,-mpq <Double>
+                              Minimum phasing quality  Default value: 10.0. 
+
+--output-cram-version <String>The CRAM version ('3.0' or '3.1') to write for CRAM output. Ignored for BAM/SAM output.
+                              Note that CRAM 3.1 (the default) cannot be read by tools that only support CRAM 3.0. 
+                              Default value: 3.1. 
+
+--pedigree,-ped <GATKPath>    Pedigree file for determining the population "founders"  Default value: null. 
+
+--pedigreeValidationType,-pedValidationType <PedigreeValidationType>
+                              The strictness for validating the pedigree.  Can be either STRICT or SILENT.  Default is
+                              STRICT  Default value: STRICT. Possible values: {STRICT, SILENT} 
+
+--QUIET <Boolean>             Whether to suppress job-summary info on System.err.  Default value: false. Possible
+                              values: {true, false} 
+
+--read-index <GATKPath>       Indices to use for the read inputs. If specified, an index must be provided for every read
+                              input and in the same order as the read inputs. If this argument is not specified, the
+                              path to the index for each input will be inferred automatically.  This argument may be
+                              specified 0 or more times. Default value: null. 
+
+--read-validation-stringency,-VS <ValidationStringency>
+                              Validation stringency for all SAM/BAM/CRAM/SRA files read by this program.  The default
+                              stringency value SILENT can improve performance when processing a BAM file in which
+                              variable-length data (read, qualities, tags) do not otherwise need to be decoded.  Default
+                              value: SILENT. Possible values: {STRICT, LENIENT, SILENT} 
+
+--require-strict-allele-match,-strict <Boolean>
+                              If provided only comp and eval tracks with exactly matching reference and alternate
+                              alleles will be counted as overlapping  Default value: false. Possible values: {true,
+                              false} 
+
+--sample,-sn <String>         Derive eval and comp contexts using only these sample genotypes, when genotypes are
+                              available in the original context  This argument may be specified 0 or more times. Default
+                              value: null. 
+
+--sample-ploidy,-ploidy <Integer>
+                              Per-sample ploidy (number of chromosomes per sample)  Default value: 2. 
+
+--seconds-between-progress-updates <Double>
+                              Output traversal statistics every time this many seconds elapse  Default value: 10.0. 
+
+--selectExps,-select <String> One or more stratifications to use when evaluating the data  This argument may be
+                              specified 0 or more times. Default value: null. 
+
+--selectNames,-select-name <String>
+                              Names to use for the list of stratifications (must be a 1-to-1 mapping)  This argument may
+                              be specified 0 or more times. Default value: null. 
+
+--sequence-dictionary <GATKPath>
+                              Use the given sequence dictionary as the master/canonical sequence dictionary.  Must be a
+                              .dict file.  Default value: null. 
+
+--sites-only-vcf-output <Boolean>
+                              If true, don't emit genotype fields when writing vcf file output.  Default value: false.
+                              Possible values: {true, false} 
+
+--strat-intervals <FeatureInput>
+                              File containing tribble-readable features for the IntervalStratificiation  Default value:
+                              null. 
+
+--stratification-module,-ST <String>
+                              One or more specific stratification modules to apply to the eval track(s) (in addition to
+                              the standard stratifications, unless -noS is specified)  This argument may be specified 0
+                              or more times. Default value: null. 
+
+--threshold,-pvalue-threshold <Double>
+                              Threshold to cut off the pvalue.  Default value: 0.05. 
+
+--tmp-dir <GATKPath>          Temp directory to use.  Default value: null. 
+
+--use-jdk-deflater,-jdk-deflater <Boolean>
+                              Whether to use the JdkDeflater (as opposed to IntelDeflater)  Default value: false.
+                              Possible values: {true, false} 
+
+--use-jdk-inflater,-jdk-inflater <Boolean>
+                              Whether to use the JdkInflater (as opposed to IntelInflater)  Default value: false.
+                              Possible values: {true, false} 
+
+--verbosity <LogLevel>        Control verbosity of logging.  Default value: INFO. Possible values: {ERROR, WARNING,
+                              INFO, DEBUG} 
+
+--version <Boolean>           display the version number for this tool  Default value: false. Possible values: {true,
+                              false} 
+
+
+Advanced Arguments:
+
+--combine-variants-distance <Integer>
+                              Maximum distance for variants to be grouped together  Default value: 0. 
+
+--ignore-variants-starting-outside-interval <Boolean>
+                              Restrict variant output to sites that start within provided intervals (only applies when
+                              an interval is specified)  Default value: false. Possible values: {true, false} 
+
+--max-distance <Integer>      Maximum distance for variants to be grouped together  Default value: 2147483647. 
+
+--ref-padding <Integer>       Number of bases on either side to expand spanning reference window  Default value: 1. 
+
+--showHidden <Boolean>        display hidden arguments  Default value: false. Possible values: {true, false} 
+
+--variant-output-filtering <Mode>
+                              Restrict the output variants to ones that match the specified intervals according to the
+                              specified matching mode.  Default value: null. STARTS_IN (starts within any of the given
+                              intervals)
+                              ENDS_IN (ends within any of the given intervals)
+                              OVERLAPS (overlaps any of the given intervals)
+                              CONTAINED (contained completely within a contiguous block of intervals without overlap)
+                              ANYWHERE (no filtering)
+

@@ -1,0 +1,696 @@
+USAGE: VariantRecalibrator [arguments]
+
+Build a recalibration model to score variant quality for filtering purposes
+Version:4.7.0.0
+
+
+Required Arguments:
+
+--output,-O <GATKPath>        The output recal file used by ApplyVQSR  Required. 
+
+--resource <FeatureInput>     A list of sites for which to apply a prior probability of being correct but which aren't
+                              used by the algorithm (training and truth sets are required to run)  This argument must be
+                              specified at least once. Required. 
+
+--tranches-file <File>        The output tranches file used by ApplyVQSR  Required. 
+
+--use-annotation,-an <String> The names of the annotations which should used for calculations  This argument must be
+                              specified at least once. Required. 
+
+--variant,-V <GATKPath>       One or more VCF files containing variants  This argument must be specified at least once.
+                              Required. 
+
+
+Optional Arguments:
+
+--add-output-sam-program-record <Boolean>
+                              If true, adds a PG tag to created SAM/BAM/CRAM files.  Default value: true. Possible
+                              values: {true, false} 
+
+--add-output-vcf-command-line <Boolean>
+                              If true, adds a command line header line to created VCF files.  Default value: true.
+                              Possible values: {true, false} 
+
+--aggregate <FeatureInput>    This argument is DEPRECATED (This argument is not tested or used in any pipeline).
+                              Additional raw input variants to be used in building the model  This argument may be
+                              specified 0 or more times. Default value: null. 
+
+--arguments_file <File>       read one or more arguments files and add them to the command line  This argument may be
+                              specified 0 or more times. Default value: null. 
+
+--cloud-index-prefetch-buffer,-CIPB <Integer>
+                              Size of the cloud-only prefetch buffer (in MB; 0 to disable). Defaults to
+                              cloudPrefetchBuffer if unset.  Default value: -1. 
+
+--cloud-prefetch-buffer,-CPB <Integer>
+                              Size of the cloud-only prefetch buffer (in MB; 0 to disable).  Default value: 40. 
+
+--create-output-bam-index,-OBI <Boolean>
+                              If true, create a BAM/CRAM index when writing a coordinate-sorted BAM/CRAM file.  Default
+                              value: true. Possible values: {true, false} 
+
+--create-output-bam-md5,-OBM <Boolean>
+                              If true, create a MD5 digest for any BAM/SAM/CRAM file created  Default value: false.
+                              Possible values: {true, false} 
+
+--create-output-variant-index,-OVI <Boolean>
+                              If true, create a VCF index when writing a coordinate-sorted VCF file.  Default value:
+                              true. Possible values: {true, false} 
+
+--create-output-variant-md5,-OVM <Boolean>
+                              If true, create a a MD5 digest any VCF file created.  Default value: false. Possible
+                              values: {true, false} 
+
+--disable-bam-index-caching,-DBIC <Boolean>
+                              If true, don't cache bam indexes, this will reduce memory requirements but may harm
+                              performance if many intervals are specified.  Caching is automatically disabled if there
+                              are no intervals specified.  Default value: false. Possible values: {true, false} 
+
+--disable-read-filter,-DF <String>
+                              Read filters to be disabled before analysis  This argument may be specified 0 or more
+                              times. Default value: null. Possible values: {WellformedReadFilter} 
+
+--disable-sequence-dictionary-validation <Boolean>
+                              If specified, do not check the sequence dictionaries from our inputs for compatibility.
+                              Use at your own risk!  Default value: false. Possible values: {true, false} 
+
+--exclude-intervals,-XL <String>
+                              One or more genomic intervals to exclude from processing  This argument may be specified 0
+                              or more times. Default value: null. 
+
+--gatk-config-file <String>   A configuration file to use with the GATK.  Default value: null. 
+
+--gcs-max-retries,-gcs-retries <Integer>
+                              If the GCS bucket channel errors out, how many times it will attempt to re-initiate the
+                              connection  Default value: 20. 
+
+--gcs-project-for-requester-pays <String>
+                              Project to bill when accessing "requester pays" buckets. If unset, these buckets cannot be
+                              accessed.  User must have storage.buckets.get permission on the bucket being accessed. 
+                              Default value: . 
+
+--help,-h <Boolean>           display the help message  Default value: false. Possible values: {true, false} 
+
+--ignore-all-filters <Boolean>If specified, the variant recalibrator will ignore all input filters. Useful to rerun the
+                              VQSR from a filtered output file.  Default value: false. Possible values: {true, false} 
+
+--ignore-filter <String>      If specified, the variant recalibrator will also use variants marked as filtered by the
+                              specified filter name in the input VCF file  This argument may be specified 0 or more
+                              times. Default value: null. 
+
+--input,-I <GATKPath>         BAM/SAM/CRAM file containing reads  This argument may be specified 0 or more times.
+                              Default value: null. 
+
+--input-model <GATKPath>      If specified, the variant recalibrator will read the VQSR model from this file path. 
+                              Default value: null. 
+
+--interval-exclusion-padding,-ixp <Integer>
+                              Amount of padding (in bp) to add to each interval you are excluding.  Default value: 0. 
+
+--interval-merging-rule,-imr <IntervalMergingRule>
+                              Interval merging rule for abutting intervals  Default value: ALL. Possible values: {ALL,
+                              OVERLAPPING_ONLY} 
+
+--interval-padding,-ip <Integer>
+                              Amount of padding (in bp) to add to each interval you are including.  Default value: 0. 
+
+--interval-set-rule,-isr <IntervalSetRule>
+                              Set merging approach to use for combining interval inputs  Default value: UNION. Possible
+                              values: {UNION, INTERSECTION} 
+
+--intervals,-L <String>       One or more genomic intervals over which to operate  This argument may be specified 0 or
+                              more times. Default value: null. 
+
+--inverted-read-filter,-XRF <String>
+                              Inverted (with flipped acceptance/failure conditions) read filters applied before analysis
+                              (after regular read filters).  This argument may be specified 0 or more times. Default
+                              value: null. 
+
+--lenient,-LE <Boolean>       Lenient processing of VCF files  Default value: false. Possible values: {true, false} 
+
+--max-variants-per-shard <Integer>
+                              If non-zero, partitions VCF output into shards, each containing up to the given number of
+                              records.  Default value: 0. 
+
+--mode <Mode>                 Recalibration mode to employ  Default value: SNP. Possible values: {SNP, INDEL, BOTH} 
+
+--output-cram-version <String>The CRAM version ('3.0' or '3.1') to write for CRAM output. Ignored for BAM/SAM output.
+                              Note that CRAM 3.1 (the default) cannot be read by tools that only support CRAM 3.0. 
+                              Default value: 3.1. 
+
+--output-model <GATKPath>     If specified, the variant recalibrator will output the VQSR model to this file path. 
+                              Default value: null. 
+
+--output-tranches-for-scatter <Boolean>
+                              Output tranches in a format appropriate to running VariantRecalibrator in scatter-gather 
+                              Default value: false. Possible values: {true, false} 
+
+--QUIET <Boolean>             Whether to suppress job-summary info on System.err.  Default value: false. Possible
+                              values: {true, false} 
+
+--read-filter,-RF <String>    Read filters to be applied before analysis  This argument may be specified 0 or more
+                              times. Default value: null. Possible values: {AlignmentAgreesWithHeaderReadFilter,
+                              AllowAllReadsReadFilter, AmbiguousBaseReadFilter, CigarContainsNoNOperator,
+                              ExcessiveEndClippedReadFilter, FirstOfPairReadFilter,
+                              FlowBasedTPAttributeSymetricReadFilter, FlowBasedTPAttributeValidReadFilter,
+                              FragmentLengthReadFilter, GoodCigarReadFilter, HasReadGroupReadFilter,
+                              HmerQualitySymetricReadFilter, IntervalOverlapReadFilter,
+                              JexlExpressionReadTagValueFilter, LibraryReadFilter, MappedReadFilter,
+                              MappingQualityAvailableReadFilter, MappingQualityNotZeroReadFilter,
+                              MappingQualityReadFilter, MatchingBasesAndQualsReadFilter, MateDifferentStrandReadFilter,
+                              MateDistantReadFilter, MateOnSameContigOrNoMappedMateReadFilter,
+                              MateUnmappedAndUnmappedReadFilter, MetricsReadFilter,
+                              NonChimericOriginalAlignmentReadFilter, NonZeroFragmentLengthReadFilter,
+                              NonZeroReferenceLengthAlignmentReadFilter, NotDuplicateReadFilter,
+                              NotOpticalDuplicateReadFilter, NotProperlyPairedReadFilter,
+                              NotSecondaryAlignmentReadFilter, NotSupplementaryAlignmentReadFilter,
+                              OverclippedReadFilter, PairedReadFilter, PassesVendorQualityCheckReadFilter,
+                              PlatformReadFilter, PlatformUnitReadFilter, PrimaryLineReadFilter,
+                              ProperlyPairedReadFilter, ReadGroupBlackListReadFilter, ReadGroupHasFlowOrderReadFilter,
+                              ReadGroupReadFilter, ReadLengthEqualsCigarLengthReadFilter, ReadLengthReadFilter,
+                              ReadNameReadFilter, ReadStrandFilter, ReadTagValueFilter, SampleReadFilter,
+                              SecondOfPairReadFilter, SeqIsStoredReadFilter, SoftClippedReadFilter,
+                              ValidAlignmentEndReadFilter, ValidAlignmentStartReadFilter, WellformedFlowBasedReadFilter,
+                              WellformedReadFilter} 
+
+--read-index <GATKPath>       Indices to use for the read inputs. If specified, an index must be provided for every read
+                              input and in the same order as the read inputs. If this argument is not specified, the
+                              path to the index for each input will be inferred automatically.  This argument may be
+                              specified 0 or more times. Default value: null. 
+
+--read-validation-stringency,-VS <ValidationStringency>
+                              Validation stringency for all SAM/BAM/CRAM/SRA files read by this program.  The default
+                              stringency value SILENT can improve performance when processing a BAM file in which
+                              variable-length data (read, qualities, tags) do not otherwise need to be decoded.  Default
+                              value: SILENT. Possible values: {STRICT, LENIENT, SILENT} 
+
+--reference,-R <GATKPath>     Reference sequence  Default value: null. 
+
+--replicate <Integer>         Used to debug the random number generation inside the VQSR. Do not use.  Default value:
+                              200. 
+
+--rscript-file <File>         The output rscript file generated by the VQSR to aid in visualization of the input data
+                              and learned model  Default value: null. 
+
+--sample-every-Nth-variant,-sample-every <Integer>
+                              If specified, the variant recalibrator will use (and output) only a subset of variants
+                              consisting of every Nth variant where N is specified by this argument; for use with
+                              --output-model -- see argument details  Default value: 1. 
+
+--seconds-between-progress-updates <Double>
+                              Output traversal statistics every time this many seconds elapse  Default value: 10.0. 
+
+--sequence-dictionary <GATKPath>
+                              Use the given sequence dictionary as the master/canonical sequence dictionary.  Must be a
+                              .dict file.  Default value: null. 
+
+--sites-only-vcf-output <Boolean>
+                              If true, don't emit genotype fields when writing vcf file output.  Default value: false.
+                              Possible values: {true, false} 
+
+--target-titv,-titv <Double>  The expected novel Ti/Tv ratio to use when calculating FDR tranches and for display on the
+                              optimization curve output figures. (approx 2.15 for whole genome experiments). ONLY USED
+                              FOR PLOTTING PURPOSES!  Default value: 2.15. 
+
+--tmp-dir <GATKPath>          Temp directory to use.  Default value: null. 
+
+--truth-sensitivity-tranche,-tranche <Double>
+                              The levels of truth sensitivity at which to slice the data. (in percent, that is 1.0 for 1
+                              percent)  This argument may be specified 0 or more times. Default value: [100.0, 99.9,
+                              99.0, 90.0]. 
+
+--use-allele-specific-annotations,-AS <Boolean>
+                              If specified, the variant recalibrator will attempt to use the allele-specific versions of
+                              the specified annotations.  Default value: false. Possible values: {true, false} 
+
+--use-jdk-deflater,-jdk-deflater <Boolean>
+                              Whether to use the JdkDeflater (as opposed to IntelDeflater)  Default value: false.
+                              Possible values: {true, false} 
+
+--use-jdk-inflater,-jdk-inflater <Boolean>
+                              Whether to use the JdkInflater (as opposed to IntelInflater)  Default value: false.
+                              Possible values: {true, false} 
+
+--verbosity <LogLevel>        Control verbosity of logging.  Default value: INFO. Possible values: {ERROR, WARNING,
+                              INFO, DEBUG} 
+
+--version <Boolean>           display the version number for this tool  Default value: false. Possible values: {true,
+                              false} 
+
+--vqslod-tranche <Double>     The levels of VQSLOD at which to slice the data.  This argument may be specified 0 or more
+                              times. Default value: [10.0, 9.9, 9.8, 9.700000000000001, 9.600000000000001,
+                              9.500000000000002, 9.400000000000002, 9.300000000000002, 9.200000000000003,
+                              9.100000000000003, 9.000000000000004, 8.900000000000004, 8.800000000000004,
+                              8.700000000000005, 8.600000000000005, 8.500000000000005, 8.400000000000006,
+                              8.300000000000006, 8.200000000000006, 8.100000000000007, 8.000000000000007,
+                              7.9000000000000075, 7.800000000000008, 7.700000000000008, 7.6000000000000085,
+                              7.500000000000009, 7.400000000000009, 7.30000000000001, 7.20000000000001,
+                              7.10000000000001, 7.000000000000011, 6.900000000000011, 6.800000000000011,
+                              6.700000000000012, 6.600000000000012, 6.500000000000012, 6.400000000000013,
+                              6.300000000000013, 6.2000000000000135, 6.100000000000014, 6.000000000000014,
+                              5.900000000000015, 5.800000000000015, 5.700000000000015, 5.600000000000016,
+                              5.500000000000016, 5.400000000000016, 5.300000000000017, 5.200000000000017,
+                              5.100000000000017, 5.000000000000018, 5.0, 4.99, 4.98, 4.970000000000001,
+                              4.960000000000001, 4.950000000000001, 4.940000000000001, 4.9300000000000015,
+                              4.920000000000002, 4.910000000000002, 4.900000000000002, 4.890000000000002,
+                              4.880000000000003, 4.870000000000003, 4.860000000000003, 4.850000000000003,
+                              4.840000000000003, 4.830000000000004, 4.820000000000004, 4.810000000000004,
+                              4.800000000000004, 4.7900000000000045, 4.780000000000005, 4.770000000000005,
+                              4.760000000000005, 4.750000000000005, 4.7400000000000055, 4.730000000000006,
+                              4.720000000000006, 4.710000000000006, 4.700000000000006, 4.690000000000007,
+                              4.680000000000007, 4.670000000000007, 4.660000000000007, 4.6500000000000075,
+                              4.640000000000008, 4.630000000000008, 4.620000000000008, 4.610000000000008,
+                              4.6000000000000085, 4.590000000000009, 4.580000000000009, 4.570000000000009,
+                              4.560000000000009, 4.55000000000001, 4.54000000000001, 4.53000000000001, 4.52000000000001,
+                              4.5100000000000104, 4.500000000000011, 4.490000000000011, 4.480000000000011,
+                              4.470000000000011, 4.4600000000000115, 4.450000000000012, 4.440000000000012,
+                              4.430000000000012, 4.420000000000012, 4.410000000000013, 4.400000000000013,
+                              4.390000000000013, 4.380000000000013, 4.370000000000013, 4.360000000000014,
+                              4.350000000000014, 4.340000000000014, 4.330000000000014, 4.3200000000000145,
+                              4.310000000000015, 4.300000000000015, 4.290000000000015, 4.280000000000015,
+                              4.270000000000016, 4.260000000000016, 4.250000000000016, 4.240000000000016,
+                              4.230000000000016, 4.220000000000017, 4.210000000000017, 4.200000000000017,
+                              4.190000000000017, 4.1800000000000175, 4.170000000000018, 4.160000000000018,
+                              4.150000000000018, 4.140000000000018, 4.1300000000000185, 4.120000000000019,
+                              4.110000000000019, 4.100000000000019, 4.090000000000019, 4.08000000000002,
+                              4.07000000000002, 4.06000000000002, 4.05000000000002, 4.0400000000000205,
+                              4.030000000000021, 4.020000000000021, 4.010000000000021, 4.000000000000021,
+                              3.9900000000000215, 3.9800000000000217, 3.970000000000022, 3.960000000000022,
+                              3.9500000000000224, 3.9400000000000226, 3.930000000000023, 3.920000000000023,
+                              3.9100000000000232, 3.9000000000000234, 3.8900000000000237, 3.880000000000024,
+                              3.870000000000024, 3.8600000000000243, 3.8500000000000245, 3.8400000000000247,
+                              3.830000000000025, 3.820000000000025, 3.8100000000000254, 3.8000000000000256,
+                              3.790000000000026, 3.780000000000026, 3.770000000000026, 3.7600000000000264,
+                              3.7500000000000266, 3.740000000000027, 3.730000000000027, 3.7200000000000273,
+                              3.7100000000000275, 3.7000000000000277, 3.690000000000028, 3.680000000000028,
+                              3.6700000000000284, 3.6600000000000286, 3.6500000000000288, 3.640000000000029,
+                              3.630000000000029, 3.6200000000000294, 3.6100000000000296, 3.60000000000003,
+                              3.59000000000003, 3.5800000000000303, 3.5700000000000305, 3.5600000000000307,
+                              3.550000000000031, 3.540000000000031, 3.5300000000000313, 3.5200000000000315,
+                              3.5100000000000318, 3.500000000000032, 3.490000000000032, 3.4800000000000324,
+                              3.4700000000000326, 3.460000000000033, 3.450000000000033, 3.4400000000000333,
+                              3.4300000000000335, 3.4200000000000337, 3.410000000000034, 3.400000000000034,
+                              3.3900000000000343, 3.3800000000000345, 3.3700000000000347, 3.360000000000035,
+                              3.350000000000035, 3.3400000000000354, 3.3300000000000356, 3.320000000000036,
+                              3.310000000000036, 3.3000000000000362, 3.2900000000000365, 3.2800000000000367,
+                              3.270000000000037, 3.260000000000037, 3.2500000000000373, 3.2400000000000375,
+                              3.2300000000000377, 3.220000000000038, 3.210000000000038, 3.2000000000000384,
+                              3.1900000000000386, 3.180000000000039, 3.170000000000039, 3.160000000000039,
+                              3.1500000000000394, 3.1400000000000396, 3.13000000000004, 3.12000000000004,
+                              3.1100000000000403, 3.1000000000000405, 3.0900000000000407, 3.080000000000041,
+                              3.070000000000041, 3.0600000000000414, 3.0500000000000416, 3.040000000000042,
+                              3.030000000000042, 3.020000000000042, 3.0100000000000424, 3.0000000000000426,
+                              2.990000000000043, 2.980000000000043, 2.9700000000000433, 2.9600000000000435,
+                              2.9500000000000437, 2.940000000000044, 2.930000000000044, 2.9200000000000443,
+                              2.9100000000000446, 2.9000000000000448, 2.890000000000045, 2.880000000000045,
+                              2.8700000000000454, 2.8600000000000456, 2.850000000000046, 2.840000000000046,
+                              2.8300000000000463, 2.8200000000000465, 2.8100000000000467, 2.800000000000047,
+                              2.790000000000047, 2.7800000000000473, 2.7700000000000475, 2.7600000000000477,
+                              2.750000000000048, 2.740000000000048, 2.7300000000000484, 2.7200000000000486,
+                              2.710000000000049, 2.700000000000049, 2.6900000000000492, 2.6800000000000495,
+                              2.6700000000000497, 2.66000000000005, 2.65000000000005, 2.6400000000000503,
+                              2.6300000000000505, 2.6200000000000507, 2.610000000000051, 2.600000000000051,
+                              2.5900000000000514, 2.5800000000000516, 2.570000000000052, 2.560000000000052,
+                              2.5500000000000522, 2.5400000000000524, 2.5300000000000527, 2.520000000000053,
+                              2.510000000000053, 2.5000000000000533, 2.4900000000000535, 2.4800000000000537,
+                              2.470000000000054, 2.460000000000054, 2.4500000000000544, 2.4400000000000546,
+                              2.430000000000055, 2.420000000000055, 2.410000000000055, 2.4000000000000554,
+                              2.3900000000000556, 2.380000000000056, 2.370000000000056, 2.3600000000000563,
+                              2.3500000000000565, 2.3400000000000567, 2.330000000000057, 2.320000000000057,
+                              2.3100000000000573, 2.3000000000000576, 2.2900000000000578, 2.280000000000058,
+                              2.270000000000058, 2.2600000000000584, 2.2500000000000586, 2.240000000000059,
+                              2.230000000000059, 2.2200000000000593, 2.2100000000000595, 2.2000000000000597,
+                              2.19000000000006, 2.18000000000006, 2.1700000000000603, 2.1600000000000605,
+                              2.1500000000000608, 2.140000000000061, 2.130000000000061, 2.1200000000000614,
+                              2.1100000000000616, 2.100000000000062, 2.090000000000062, 2.0800000000000622,
+                              2.0700000000000625, 2.0600000000000627, 2.050000000000063, 2.040000000000063,
+                              2.0300000000000633, 2.0200000000000635, 2.0100000000000637, 2.000000000000064,
+                              1.990000000000064, 1.980000000000064, 1.970000000000064, 1.960000000000064,
+                              1.950000000000064, 1.940000000000064, 1.9300000000000639, 1.9200000000000639,
+                              1.9100000000000639, 1.9000000000000639, 1.8900000000000639, 1.8800000000000638,
+                              1.8700000000000638, 1.8600000000000638, 1.8500000000000638, 1.8400000000000638,
+                              1.8300000000000638, 1.8200000000000638, 1.8100000000000638, 1.8000000000000638,
+                              1.7900000000000638, 1.7800000000000638, 1.7700000000000637, 1.7600000000000637,
+                              1.7500000000000637, 1.7400000000000637, 1.7300000000000637, 1.7200000000000637,
+                              1.7100000000000637, 1.7000000000000637, 1.6900000000000637, 1.6800000000000637,
+                              1.6700000000000637, 1.6600000000000636, 1.6500000000000636, 1.6400000000000636,
+                              1.6300000000000636, 1.6200000000000636, 1.6100000000000636, 1.6000000000000636,
+                              1.5900000000000636, 1.5800000000000636, 1.5700000000000636, 1.5600000000000636,
+                              1.5500000000000635, 1.5400000000000635, 1.5300000000000635, 1.5200000000000635,
+                              1.5100000000000635, 1.5000000000000635, 1.4900000000000635, 1.4800000000000635,
+                              1.4700000000000635, 1.4600000000000635, 1.4500000000000635, 1.4400000000000635,
+                              1.4300000000000634, 1.4200000000000634, 1.4100000000000634, 1.4000000000000634,
+                              1.3900000000000634, 1.3800000000000634, 1.3700000000000634, 1.3600000000000634,
+                              1.3500000000000634, 1.3400000000000634, 1.3300000000000634, 1.3200000000000633,
+                              1.3100000000000633, 1.3000000000000633, 1.2900000000000633, 1.2800000000000633,
+                              1.2700000000000633, 1.2600000000000633, 1.2500000000000633, 1.2400000000000633,
+                              1.2300000000000633, 1.2200000000000633, 1.2100000000000632, 1.2000000000000632,
+                              1.1900000000000632, 1.1800000000000632, 1.1700000000000632, 1.1600000000000632,
+                              1.1500000000000632, 1.1400000000000632, 1.1300000000000632, 1.1200000000000632,
+                              1.1100000000000632, 1.1000000000000631, 1.0900000000000631, 1.0800000000000631,
+                              1.0700000000000631, 1.0600000000000631, 1.050000000000063, 1.040000000000063,
+                              1.030000000000063, 1.020000000000063, 1.010000000000063, 1.000000000000063,
+                              0.990000000000063, 0.980000000000063, 0.970000000000063, 0.960000000000063,
+                              0.950000000000063, 0.940000000000063, 0.930000000000063, 0.920000000000063,
+                              0.910000000000063, 0.900000000000063, 0.890000000000063, 0.880000000000063,
+                              0.870000000000063, 0.8600000000000629, 0.8500000000000629, 0.8400000000000629,
+                              0.8300000000000629, 0.8200000000000629, 0.8100000000000629, 0.8000000000000629,
+                              0.7900000000000629, 0.7800000000000629, 0.7700000000000629, 0.7600000000000628,
+                              0.7500000000000628, 0.7400000000000628, 0.7300000000000628, 0.7200000000000628,
+                              0.7100000000000628, 0.7000000000000628, 0.6900000000000628, 0.6800000000000628,
+                              0.6700000000000628, 0.6600000000000628, 0.6500000000000627, 0.6400000000000627,
+                              0.6300000000000627, 0.6200000000000627, 0.6100000000000627, 0.6000000000000627,
+                              0.5900000000000627, 0.5800000000000627, 0.5700000000000627, 0.5600000000000627,
+                              0.5500000000000627, 0.5400000000000627, 0.5300000000000626, 0.5200000000000626,
+                              0.5100000000000626, 0.5000000000000626, 0.4900000000000626, 0.4800000000000626,
+                              0.4700000000000626, 0.4600000000000626, 0.45000000000006257, 0.44000000000006256,
+                              0.43000000000006255, 0.42000000000006255, 0.41000000000006254, 0.40000000000006253,
+                              0.3900000000000625, 0.3800000000000625, 0.3700000000000625, 0.3600000000000625,
+                              0.3500000000000625, 0.3400000000000625, 0.33000000000006247, 0.32000000000006246,
+                              0.31000000000006245, 0.30000000000006244, 0.29000000000006243, 0.2800000000000624,
+                              0.2700000000000624, 0.2600000000000624, 0.2500000000000624, 0.24000000000006239,
+                              0.23000000000006238, 0.22000000000006237, 0.21000000000006236, 0.20000000000006235,
+                              0.19000000000006234, 0.18000000000006233, 0.17000000000006232, 0.16000000000006231,
+                              0.1500000000000623, 0.1400000000000623, 0.1300000000000623, 0.12000000000006229,
+                              0.1100000000000623, 0.1000000000000623, 0.09000000000006231, 0.08000000000006231,
+                              0.07000000000006232, 0.060000000000062316, 0.050000000000062314, 0.04000000000006231,
+                              0.03000000000006231, 0.020000000000062308, 0.010000000000062308, 6.230779781013496E-14,
+                              -0.009999999999937692, -0.019999999999937693, -0.029999999999937695,
+                              -0.039999999999937697, -0.0499999999999377, -0.0599999999999377, -0.0699999999999377,
+                              -0.07999999999993769, -0.08999999999993769, -0.09999999999993768, -0.10999999999993768,
+                              -0.11999999999993767, -0.12999999999993767, -0.13999999999993767, -0.14999999999993768,
+                              -0.1599999999999377, -0.1699999999999377, -0.1799999999999377, -0.18999999999993772,
+                              -0.19999999999993773, -0.20999999999993774, -0.21999999999993775, -0.22999999999993775,
+                              -0.23999999999993776, -0.24999999999993777, -0.2599999999999378, -0.2699999999999378,
+                              -0.2799999999999378, -0.2899999999999378, -0.2999999999999378, -0.3099999999999378,
+                              -0.31999999999993783, -0.32999999999993784, -0.33999999999993785, -0.34999999999993786,
+                              -0.35999999999993787, -0.3699999999999379, -0.3799999999999379, -0.3899999999999379,
+                              -0.3999999999999379, -0.4099999999999379, -0.4199999999999379, -0.42999999999993793,
+                              -0.43999999999993794, -0.44999999999993795, -0.45999999999993796, -0.46999999999993797,
+                              -0.479999999999938, -0.489999999999938, -0.499999999999938, -0.509999999999938,
+                              -0.519999999999938, -0.529999999999938, -0.539999999999938, -0.549999999999938,
+                              -0.559999999999938, -0.569999999999938, -0.579999999999938, -0.589999999999938,
+                              -0.599999999999938, -0.609999999999938, -0.619999999999938, -0.629999999999938,
+                              -0.6399999999999381, -0.6499999999999381, -0.6599999999999381, -0.6699999999999381,
+                              -0.6799999999999381, -0.6899999999999381, -0.6999999999999381, -0.7099999999999381,
+                              -0.7199999999999381, -0.7299999999999381, -0.7399999999999382, -0.7499999999999382,
+                              -0.7599999999999382, -0.7699999999999382, -0.7799999999999382, -0.7899999999999382,
+                              -0.7999999999999382, -0.8099999999999382, -0.8199999999999382, -0.8299999999999382,
+                              -0.8399999999999382, -0.8499999999999382, -0.8599999999999383, -0.8699999999999383,
+                              -0.8799999999999383, -0.8899999999999383, -0.8999999999999383, -0.9099999999999383,
+                              -0.9199999999999383, -0.9299999999999383, -0.9399999999999383, -0.9499999999999383,
+                              -0.9599999999999383, -0.9699999999999384, -0.9799999999999384, -0.9899999999999384,
+                              -0.9999999999999384, -1.0099999999999383, -1.0199999999999383, -1.0299999999999383,
+                              -1.0399999999999383, -1.0499999999999383, -1.0599999999999383, -1.0699999999999383,
+                              -1.0799999999999383, -1.0899999999999384, -1.0999999999999384, -1.1099999999999384,
+                              -1.1199999999999384, -1.1299999999999384, -1.1399999999999384, -1.1499999999999384,
+                              -1.1599999999999384, -1.1699999999999384, -1.1799999999999384, -1.1899999999999384,
+                              -1.1999999999999384, -1.2099999999999385, -1.2199999999999385, -1.2299999999999385,
+                              -1.2399999999999385, -1.2499999999999385, -1.2599999999999385, -1.2699999999999385,
+                              -1.2799999999999385, -1.2899999999999385, -1.2999999999999385, -1.3099999999999385,
+                              -1.3199999999999386, -1.3299999999999386, -1.3399999999999386, -1.3499999999999386,
+                              -1.3599999999999386, -1.3699999999999386, -1.3799999999999386, -1.3899999999999386,
+                              -1.3999999999999386, -1.4099999999999386, -1.4199999999999386, -1.4299999999999387,
+                              -1.4399999999999387, -1.4499999999999387, -1.4599999999999387, -1.4699999999999387,
+                              -1.4799999999999387, -1.4899999999999387, -1.4999999999999387, -1.5099999999999387,
+                              -1.5199999999999387, -1.5299999999999387, -1.5399999999999388, -1.5499999999999388,
+                              -1.5599999999999388, -1.5699999999999388, -1.5799999999999388, -1.5899999999999388,
+                              -1.5999999999999388, -1.6099999999999388, -1.6199999999999388, -1.6299999999999388,
+                              -1.6399999999999388, -1.6499999999999388, -1.6599999999999389, -1.6699999999999389,
+                              -1.6799999999999389, -1.6899999999999389, -1.699999999999939, -1.709999999999939,
+                              -1.719999999999939, -1.729999999999939, -1.739999999999939, -1.749999999999939,
+                              -1.759999999999939, -1.769999999999939, -1.779999999999939, -1.789999999999939,
+                              -1.799999999999939, -1.809999999999939, -1.819999999999939, -1.829999999999939,
+                              -1.839999999999939, -1.849999999999939, -1.859999999999939, -1.869999999999939,
+                              -1.879999999999939, -1.889999999999939, -1.899999999999939, -1.909999999999939,
+                              -1.919999999999939, -1.929999999999939, -1.939999999999939, -1.9499999999999391,
+                              -1.9599999999999391, -1.9699999999999391, -1.9799999999999391, -1.9899999999999392,
+                              -1.9999999999999392, -2.009999999999939, -2.0199999999999387, -2.0299999999999385,
+                              -2.0399999999999383, -2.049999999999938, -2.059999999999938, -2.0699999999999377,
+                              -2.0799999999999375, -2.0899999999999372, -2.099999999999937, -2.109999999999937,
+                              -2.1199999999999366, -2.1299999999999364, -2.139999999999936, -2.149999999999936,
+                              -2.1599999999999357, -2.1699999999999355, -2.1799999999999353, -2.189999999999935,
+                              -2.199999999999935, -2.2099999999999347, -2.2199999999999345, -2.2299999999999343,
+                              -2.239999999999934, -2.249999999999934, -2.2599999999999336, -2.2699999999999334,
+                              -2.279999999999933, -2.289999999999933, -2.2999999999999328, -2.3099999999999326,
+                              -2.3199999999999323, -2.329999999999932, -2.339999999999932, -2.3499999999999317,
+                              -2.3599999999999315, -2.3699999999999313, -2.379999999999931, -2.389999999999931,
+                              -2.3999999999999306, -2.4099999999999304, -2.41999999999993, -2.42999999999993,
+                              -2.43999999999993, -2.4499999999999296, -2.4599999999999294, -2.469999999999929,
+                              -2.479999999999929, -2.4899999999999287, -2.4999999999999285, -2.5099999999999283,
+                              -2.519999999999928, -2.529999999999928, -2.5399999999999276, -2.5499999999999274,
+                              -2.5599999999999272, -2.569999999999927, -2.579999999999927, -2.5899999999999266,
+                              -2.5999999999999264, -2.609999999999926, -2.619999999999926, -2.6299999999999257,
+                              -2.6399999999999255, -2.6499999999999253, -2.659999999999925, -2.669999999999925,
+                              -2.6799999999999247, -2.6899999999999245, -2.6999999999999242, -2.709999999999924,
+                              -2.719999999999924, -2.7299999999999236, -2.7399999999999234, -2.749999999999923,
+                              -2.759999999999923, -2.7699999999999227, -2.7799999999999225, -2.7899999999999223,
+                              -2.799999999999922, -2.809999999999922, -2.8199999999999217, -2.8299999999999215,
+                              -2.8399999999999213, -2.849999999999921, -2.859999999999921, -2.8699999999999206,
+                              -2.8799999999999204, -2.88999999999992, -2.89999999999992, -2.9099999999999198,
+                              -2.9199999999999195, -2.9299999999999193, -2.939999999999919, -2.949999999999919,
+                              -2.9599999999999187, -2.9699999999999185, -2.9799999999999183, -2.989999999999918,
+                              -2.999999999999918, -3.0099999999999176, -3.0199999999999174, -3.029999999999917,
+                              -3.039999999999917, -3.0499999999999168, -3.0599999999999166, -3.0699999999999164,
+                              -3.079999999999916, -3.089999999999916, -3.0999999999999157, -3.1099999999999155,
+                              -3.1199999999999153, -3.129999999999915, -3.139999999999915, -3.1499999999999146,
+                              -3.1599999999999144, -3.169999999999914, -3.179999999999914, -3.189999999999914,
+                              -3.1999999999999136, -3.2099999999999134, -3.219999999999913, -3.229999999999913,
+                              -3.2399999999999127, -3.2499999999999125, -3.2599999999999123, -3.269999999999912,
+                              -3.279999999999912, -3.2899999999999117, -3.2999999999999114, -3.3099999999999112,
+                              -3.319999999999911, -3.329999999999911, -3.3399999999999106, -3.3499999999999104,
+                              -3.35999999999991, -3.36999999999991, -3.3799999999999097, -3.3899999999999095,
+                              -3.3999999999999093, -3.409999999999909, -3.419999999999909, -3.4299999999999087,
+                              -3.4399999999999085, -3.4499999999999083, -3.459999999999908, -3.469999999999908,
+                              -3.4799999999999076, -3.4899999999999074, -3.499999999999907, -3.509999999999907,
+                              -3.5199999999999068, -3.5299999999999065, -3.5399999999999063, -3.549999999999906,
+                              -3.559999999999906, -3.5699999999999057, -3.5799999999999055, -3.5899999999999053,
+                              -3.599999999999905, -3.609999999999905, -3.6199999999999046, -3.6299999999999044,
+                              -3.639999999999904, -3.649999999999904, -3.6599999999999038, -3.6699999999999036,
+                              -3.6799999999999033, -3.689999999999903, -3.699999999999903, -3.7099999999999027,
+                              -3.7199999999999025, -3.7299999999999023, -3.739999999999902, -3.749999999999902,
+                              -3.7599999999999016, -3.7699999999999014, -3.779999999999901, -3.789999999999901,
+                              -3.799999999999901, -3.8099999999999006, -3.8199999999999004, -3.8299999999999,
+                              -3.8399999999999, -3.8499999999998997, -3.8599999999998995, -3.8699999999998993,
+                              -3.879999999999899, -3.889999999999899, -3.8999999999998987, -3.9099999999998984,
+                              -3.9199999999998982, -3.929999999999898, -3.939999999999898, -3.9499999999998976,
+                              -3.9599999999998974, -3.969999999999897, -3.979999999999897, -3.9899999999998967,
+                              -3.9999999999998965, -4.009999999999897, -4.0199999999998965, -4.029999999999896,
+                              -4.039999999999896, -4.049999999999896, -4.059999999999896, -4.0699999999998955,
+                              -4.079999999999895, -4.089999999999895, -4.099999999999895, -4.109999999999895,
+                              -4.119999999999894, -4.129999999999894, -4.139999999999894, -4.149999999999894,
+                              -4.159999999999894, -4.169999999999893, -4.179999999999893, -4.189999999999893,
+                              -4.199999999999893, -4.2099999999998925, -4.219999999999892, -4.229999999999892,
+                              -4.239999999999892, -4.249999999999892, -4.259999999999891, -4.269999999999891,
+                              -4.279999999999891, -4.289999999999891, -4.299999999999891, -4.30999999999989,
+                              -4.31999999999989, -4.32999999999989, -4.33999999999989, -4.3499999999998895,
+                              -4.359999999999889, -4.369999999999889, -4.379999999999889, -4.389999999999889,
+                              -4.3999999999998884, -4.409999999999888, -4.419999999999888, -4.429999999999888,
+                              -4.439999999999888, -4.449999999999887, -4.459999999999887, -4.469999999999887,
+                              -4.479999999999887, -4.4899999999998865, -4.499999999999886, -4.509999999999886,
+                              -4.519999999999886, -4.529999999999886, -4.5399999999998855, -4.549999999999885,
+                              -4.559999999999885, -4.569999999999885, -4.579999999999885, -4.589999999999884,
+                              -4.599999999999884, -4.609999999999884, -4.619999999999884, -4.6299999999998835,
+                              -4.639999999999883, -4.649999999999883, -4.659999999999883, -4.669999999999883,
+                              -4.6799999999998825, -4.689999999999882, -4.699999999999882, -4.709999999999882,
+                              -4.719999999999882, -4.729999999999881, -4.739999999999881, -4.749999999999881,
+                              -4.759999999999881, -4.769999999999881, -4.77999999999988, -4.78999999999988,
+                              -4.79999999999988, -4.80999999999988, -4.8199999999998795, -4.829999999999879,
+                              -4.839999999999879, -4.849999999999879, -4.859999999999879, -4.869999999999878,
+                              -4.879999999999878, -4.889999999999878, -4.899999999999878, -4.909999999999878,
+                              -4.919999999999877, -4.929999999999877, -4.939999999999877, -4.949999999999877,
+                              -4.9599999999998765, -4.969999999999876, -4.979999999999876, -4.989999999999876,
+                              -4.999999999999876, -5.0, -5.1, -5.199999999999999, -5.299999999999999,
+                              -5.399999999999999, -5.499999999999998, -5.599999999999998, -5.6999999999999975,
+                              -5.799999999999997, -5.899999999999997, -5.9999999999999964, -6.099999999999996,
+                              -6.199999999999996, -6.299999999999995, -6.399999999999995, -6.499999999999995,
+                              -6.599999999999994, -6.699999999999994, -6.799999999999994, -6.899999999999993,
+                              -6.999999999999993, -7.0999999999999925, -7.199999999999992, -7.299999999999992,
+                              -7.3999999999999915, -7.499999999999991, -7.599999999999991, -7.69999999999999,
+                              -7.79999999999999, -7.89999999999999, -7.999999999999989, -8.099999999999989,
+                              -8.199999999999989, -8.299999999999988, -8.399999999999988, -8.499999999999988,
+                              -8.599999999999987, -8.699999999999987, -8.799999999999986, -8.899999999999986,
+                              -8.999999999999986, -9.099999999999985, -9.199999999999985, -9.299999999999985,
+                              -9.399999999999984, -9.499999999999984, -9.599999999999984, -9.699999999999983,
+                              -9.799999999999983, -9.899999999999983, -9.999999999999982]. 
+
+
+Advanced Arguments:
+
+--bad-lod-score-cutoff,-bad-lod-cutoff <Double>
+                              LOD score cutoff for selecting bad variants  Default value: -5.0. 
+
+--debug-stdev-thresholding <Boolean>
+                              Output variants that fail standard deviation thresholding to the log for debugging
+                              purposes. Redirection of stdout to a file is recommended.  Default value: false. Possible
+                              values: {true, false} 
+
+--dirichlet <Double>          The dirichlet parameter in the variational Bayes algorithm.  Default value: 0.001. 
+
+--disable-tool-default-read-filters <Boolean>
+                              Disable all tool default read filters (WARNING: many tools will not function correctly
+                              without their default read filters on)  Default value: false. Possible values: {true,
+                              false} 
+
+--dont-run-rscript <Boolean>  Disable the RScriptExecutor to allow RScript to be generated but not run  Default value:
+                              false. Possible values: {true, false} 
+
+--k-means-iterations <Integer>Number of k-means iterations  Default value: 100. 
+
+--max-attempts <Integer>      Number of attempts to build a model before failing  Default value: 1. 
+
+--max-gaussians <Integer>     Max number of Gaussians for the positive model  Default value: 8. 
+
+--max-iterations <Integer>    Maximum number of VBEM iterations  Default value: 150. 
+
+--max-negative-gaussians <Integer>
+                              Max number of Gaussians for the negative model  Default value: 2. 
+
+--maximum-training-variants <Integer>
+                              Maximum number of training data  Default value: 2500000. 
+
+--minimum-bad-variants <Integer>
+                              Minimum number of bad variants  Default value: 1000. 
+
+--mq-cap-for-logit-jitter-transform,-mq-cap <Integer>
+                              Apply logit transform and jitter to MQ values  Default value: 0. 
+
+--mq-jitter <Double>          Amount of jitter (as a multiplier to a Normal(0,1) distribution) to add to the AS_MQ and
+                              transformed MQ values  Default value: 0.05. 
+
+--prior-counts <Double>       The number of prior counts to use in the variational Bayes algorithm.  Default value:
+                              20.0. 
+
+--showHidden <Boolean>        display hidden arguments  Default value: false. Possible values: {true, false} 
+
+--shrinkage <Double>          The shrinkage parameter in the variational Bayes algorithm.  Default value: 1.0. 
+
+--standard-deviation-threshold,-std <Double>
+                              Annotation value divergence threshold (number of standard deviations from the means)  
+                              Default value: 10.0. 
+
+--trust-all-polymorphic <Boolean>
+                              Trust that all the input training sets' unfiltered records contain only polymorphic sites
+                              to drastically speed up the computation.  Default value: false. Possible values: {true,
+                              false} 
+
+--variant-output-filtering <Mode>
+                              Restrict the output variants to ones that match the specified intervals according to the
+                              specified matching mode.  Default value: null. STARTS_IN (starts within any of the given
+                              intervals)
+                              ENDS_IN (ends within any of the given intervals)
+                              OVERLAPS (overlaps any of the given intervals)
+                              CONTAINED (contained completely within a contiguous block of intervals without overlap)
+                              ANYWHERE (no filtering)
+
+Conditional Arguments for readFilter:
+
+Valid only if "AmbiguousBaseReadFilter" is specified:
+--ambig-filter-bases <Integer>Threshold number of ambiguous bases. If null, uses threshold fraction; otherwise,
+                              overrides threshold fraction.  Default value: null.  Cannot be used in conjunction with
+                              argument(s) maxAmbiguousBaseFraction
+
+--ambig-filter-frac <Double>  Threshold fraction of ambiguous bases  Default value: 0.05.  Cannot be used in conjunction
+                              with argument(s) maxAmbiguousBases
+
+Valid only if "ExcessiveEndClippedReadFilter" is specified:
+--max-clipped-bases <Integer> Maximum number of clipped bases on either end of a given read  Default value: 1000. 
+
+Valid only if "FlowBasedTPAttributeValidReadFilter" is specified:
+--read-filter-max-hmer <Integer>
+                              maxHmer to use for testing in the filter  Default value: 12. 
+
+Valid only if "FragmentLengthReadFilter" is specified:
+--max-fragment-length <Integer>
+                              Maximum length of fragment (insert size)  Default value: 1000000. 
+
+--min-fragment-length <Integer>
+                              Minimum length of fragment (insert size)  Default value: 0. 
+
+Valid only if "IntervalOverlapReadFilter" is specified:
+--keep-intervals <String>     One or more genomic intervals to keep  This argument must be specified at least once.
+                              Required. 
+
+Valid only if "JexlExpressionReadTagValueFilter" is specified:
+--read-filter-expression <String>
+                              One or more JEXL expressions used to filter  This argument must be specified at least
+                              once. Required. 
+
+Valid only if "LibraryReadFilter" is specified:
+--library <String>            Name of the library to keep  This argument must be specified at least once. Required. 
+
+Valid only if "MappingQualityReadFilter" is specified:
+--maximum-mapping-quality <Integer>
+                              Maximum mapping quality to keep (inclusive)  Default value: null. 
+
+--minimum-mapping-quality <Integer>
+                              Minimum mapping quality to keep (inclusive)  Default value: 10. 
+
+Valid only if "MateDistantReadFilter" is specified:
+--mate-too-distant-length <Integer>
+                              Minimum start location difference at which mapped mates are considered distant  Default
+                              value: 1000. 
+
+Valid only if "OverclippedReadFilter" is specified:
+--dont-require-soft-clips-both-ends <Boolean>
+                              Allow a read to be filtered out based on having only 1 soft-clipped block. By default,
+                              both ends must have a soft-clipped block, setting this flag requires only 1 soft-clipped
+                              block  Default value: false. Possible values: {true, false} 
+
+--filter-too-short <Integer>  Minimum number of aligned bases  Default value: 30. 
+
+Valid only if "PlatformReadFilter" is specified:
+--platform-filter-name <String>
+                              Platform attribute (PL) to match  This argument must be specified at least once. Required.
+
+Valid only if "PlatformUnitReadFilter" is specified:
+--black-listed-lanes <String> Platform unit (PU) to filter out  This argument must be specified at least once. Required.
+
+Valid only if "ReadGroupBlackListReadFilter" is specified:
+--read-group-black-list <String>
+                              A read group filter expression in the form "attribute:value", where "attribute" is a two
+                              character read group attribute such as "RG" or "PU".  This argument must be specified at
+                              least once. Required. 
+
+Valid only if "ReadGroupReadFilter" is specified:
+--keep-read-group <String>    The name of the read group to keep  Required. 
+
+Valid only if "ReadLengthReadFilter" is specified:
+--max-read-length <Integer>   Keep only reads with length at most equal to the specified value  Required. 
+
+--min-read-length <Integer>   Keep only reads with length at least equal to the specified value  Default value: 1. 
+
+Valid only if "ReadNameReadFilter" is specified:
+--read-name <String>          Keep only reads with this read name  This argument must be specified at least once.
+                              Required. 
+
+Valid only if "ReadStrandFilter" is specified:
+--keep-reverse-strand-only <Boolean>
+                              Keep only reads on the reverse strand  Required. Possible values: {true, false} 
+
+Valid only if "ReadTagValueFilter" is specified:
+--read-filter-tag <String>    Look for this tag in read  Required. 
+
+--read-filter-tag-comp <Float>Compare value in tag to this value  Default value: 0.0. 
+
+--read-filter-tag-op <Operator>
+                              Compare value in tag to value with this operator. If T is the value in the tag, OP is the
+                              operation provided, and V is the value in read-filter-tag, then the read will pass the
+                              filter iff T OP V is true.  Default value: EQUAL. Possible values: {LESS, LESS_OR_EQUAL,
+                              GREATER, GREATER_OR_EQUAL, EQUAL, NOT_EQUAL} 
+
+Valid only if "SampleReadFilter" is specified:
+--sample <String>             The name of the sample(s) to keep, filtering out all others  This argument must be
+                              specified at least once. Required. 
+
+Valid only if "SoftClippedReadFilter" is specified:
+--max-soft-clipped-leading-trailing-ratio <Double>
+                              Threshold ratio of soft clipped bases (leading / trailing the cigar string) to total bases
+                              in read for read to be filtered.  Default value: null.  Cannot be used in conjunction with
+                              argument(s) maximumSoftClippedRatio
+
+--max-soft-clipped-ratio <Double>
+                              Threshold ratio of soft clipped bases (anywhere in the cigar string) to total bases in
+                              read for read to be filtered.  Default value: null.  Cannot be used in conjunction with
+                              argument(s) maximumLeadingTrailingSoftClippedRatio
+

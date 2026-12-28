@@ -1,0 +1,80 @@
+USAGE: GatherVcfsCloud [arguments]
+
+Gathers multiple VCF files from a scatter operation into a single VCF file. Input files must be supplied in genomic
+order and must not have events at overlapping positions.
+Version:4.7.0.0
+
+
+Required Arguments:
+
+--input,-I <String>           Input VCF file(s).  This argument must be specified at least once. Required. 
+
+--output,-O <File>            Output VCF file.  Required. 
+
+
+Optional Arguments:
+
+--arguments_file <File>       read one or more arguments files and add them to the command line  This argument may be
+                              specified 0 or more times. Default value: null. 
+
+--cloud-prefetch-buffer,-CPB <Integer>
+                              Size of the cloud-only prefetch buffer (in MB; 0 to disable).  Default value: 2. 
+
+--create-output-variant-index,-OVI <Boolean>
+                              If true, create a VCF index when writing a coordinate-sorted VCF file.  Default value:
+                              true. Possible values: {true, false} 
+
+--gather-type <GatherType>    Choose which method should be used to gather: BLOCK gathering is faster but onlyworks when
+                              you have both bgzipped inputs and outputs, while CONVENTIONAL gather is much slower but
+                              should work on all vcf files. AUTOMATIC chooses BLOCK if possible and CONVENTIONAL
+                              otherwise.  Default value: AUTOMATIC. Possible values: {BLOCK, CONVENTIONAL, AUTOMATIC} 
+
+--gatk-config-file <String>   A configuration file to use with the GATK.  Default value: null. 
+
+--gcs-max-retries,-gcs-retries <Integer>
+                              If the GCS bucket channel errors out, how many times it will attempt to re-initiate the
+                              connection  Default value: 20. 
+
+--gcs-project-for-requester-pays <String>
+                              Project to bill when accessing "requester pays" buckets. If unset, these buckets cannot be
+                              accessed.  User must have storage.buckets.get permission on the bucket being accessed. 
+                              Default value: . 
+
+--help,-h <Boolean>           display the help message  Default value: false. Possible values: {true, false} 
+
+--progress-logger-frequency <Integer>
+                              The frequency with which the progress is logged to output (i.e. every N records)  Default
+                              value: 10000. 
+
+--QUIET <Boolean>             Whether to suppress job-summary info on System.err.  Default value: false. Possible
+                              values: {true, false} 
+
+--tmp-dir <GATKPath>          Temp directory to use.  Default value: null. 
+
+--use-jdk-deflater,-jdk-deflater <Boolean>
+                              Whether to use the JdkDeflater (as opposed to IntelDeflater)  Default value: false.
+                              Possible values: {true, false} 
+
+--use-jdk-inflater,-jdk-inflater <Boolean>
+                              Whether to use the JdkInflater (as opposed to IntelInflater)  Default value: false.
+                              Possible values: {true, false} 
+
+--verbosity <LogLevel>        Control verbosity of logging.  Default value: INFO. Possible values: {ERROR, WARNING,
+                              INFO, DEBUG} 
+
+--version <Boolean>           display the version number for this tool  Default value: false. Possible values: {true,
+                              false} 
+
+
+Advanced Arguments:
+
+--disable-contig-ordering-check <Boolean>
+                              Don't check relative ordering of contigs when doing a conventional gather  Default value:
+                              false. Possible values: {true, false} 
+
+--ignore-safety-checks <Boolean>
+                              Disable sanity checks to improve performance, may result in silently creating corrupted
+                              outputs data  Default value: false. Possible values: {true, false} 
+
+--showHidden <Boolean>        display hidden arguments  Default value: false. Possible values: {true, false} 
+

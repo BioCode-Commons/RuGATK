@@ -1,0 +1,166 @@
+USAGE: ModelSegments [arguments]
+
+Models segmented copy ratios from denoised copy ratios and segmented minor-allele fractions from allelic counts; if
+multiple samples are specified, finds a joint segmentation that can be used in subsequent runs to perform modeling of
+each sample
+Version:4.7.0.0
+
+
+Required Arguments:
+
+--output,-O <File>            Output directory.  This will be created if it does not exist.  Required. 
+
+--output-prefix <String>      Prefix for output filenames.  Required. 
+
+
+Optional Arguments:
+
+--allelic-counts <File>       Input files containing allelic counts (output of CollectAllelicCounts).  If multiple
+                              samples are specified, multisample kernel segmentation will be performed but modeling will
+                              be skipped; sample order must match that of input denoised-copy-ratios files.  This
+                              argument may be specified 0 or more times. Default value: null. 
+
+--arguments_file <File>       read one or more arguments files and add them to the command line  This argument may be
+                              specified 0 or more times. Default value: null. 
+
+--denoised-copy-ratios <File> Input files containing denoised copy ratios (output of DenoiseReadCounts).  If multiple
+                              samples are specified, multisample kernel segmentation will be performed but modeling will
+                              be skipped; sample order must match that of input allelic-counts files.  This argument may
+                              be specified 0 or more times. Default value: null. 
+
+--gatk-config-file <String>   A configuration file to use with the GATK.  Default value: null. 
+
+--gcs-max-retries,-gcs-retries <Integer>
+                              If the GCS bucket channel errors out, how many times it will attempt to re-initiate the
+                              connection  Default value: 20. 
+
+--gcs-project-for-requester-pays <String>
+                              Project to bill when accessing "requester pays" buckets. If unset, these buckets cannot be
+                              accessed.  User must have storage.buckets.get permission on the bucket being accessed. 
+                              Default value: . 
+
+--genotyping-base-error-rate <Double>
+                              Maximum base-error rate for genotyping and filtering homozygous allelic counts, if
+                              available.  The likelihood for an allelic count to be generated from a homozygous site
+                              will be integrated from zero base-error rate up to this value.  Decreasing this value will
+                              increase the number of sites assumed to be heterozygous for modeling.  Default value:
+                              0.05. 
+
+--genotyping-homozygous-log-ratio-threshold <Double>
+                              Log-ratio threshold for genotyping and filtering homozygous allelic counts, if available. 
+                              Increasing this value will increase the number of sites assumed to be heterozygous for
+                              modeling.  Default value: -10.0. 
+
+--help,-h <Boolean>           display the help message  Default value: false. Possible values: {true, false} 
+
+--kernel-approximation-dimension <Integer>
+                              Dimension of the kernel approximation.  A subsample containing this number of data points
+                              will be used to construct the approximation for each chromosome.  If the total number of
+                              data points in a chromosome is greater than this number, then all data points in the
+                              chromosome will be used.  Time complexity scales quadratically and space complexity scales
+                              linearly with this parameter.  Default value: 100. 
+
+--kernel-scaling-allele-fraction <Double>
+                              Relative scaling S of the kernel K_AF for allele-fraction segmentation to the kernel K_CR
+                              for copy-ratio segmentation.  If multidimensional segmentation is performed, the total
+                              kernel used will be K_CR + S * K_AF.  Default value: 1.0. 
+
+--kernel-variance-allele-fraction <Double>
+                              Variance of Gaussian kernel for allele-fraction segmentation, if performed.  If zero, a
+                              linear kernel will be used.  Default value: 0.025. 
+
+--kernel-variance-copy-ratio <Double>
+                              Variance of Gaussian kernel for copy-ratio segmentation, if performed.  If zero, a linear
+                              kernel will be used.  Default value: 0.0. 
+
+--maximum-number-of-segments-per-chromosome <Integer>
+                              Maximum number of segments allowed per chromosome.  Default value: 1000. 
+
+--maximum-number-of-smoothing-iterations <Integer>
+                              Maximum number of iterations allowed for segmentation smoothing.  Default value: 25. 
+
+--minimum-total-allele-count-case <Integer>
+                              Minimum total count for filtering allelic counts in the case sample, if available.  The
+                              default value of zero is appropriate for matched-normal mode; increase to an appropriate
+                              value for case-only mode.  Default value: 0. 
+
+--minimum-total-allele-count-normal <Integer>
+                              Minimum total count for filtering allelic counts in the matched-normal sample, if
+                              available.  Default value: 30. 
+
+--minor-allele-fraction-prior-alpha <Double>
+                              Alpha hyperparameter for the 4-parameter beta-distribution prior on segment minor-allele
+                              fraction. The prior for the minor-allele fraction f in each segment is assumed to be
+                              Beta(alpha, 1, 0, 1/2). Increasing this hyperparameter will reduce the effect of reference
+                              bias at the expense of sensitivity.  Default value: 25.0. 
+
+--normal-allelic-counts <File>Input file containing allelic counts for a matched normal (output of
+                              CollectAllelicCounts).  If specified, these allelic counts will be used to perform
+                              genotyping but will not be used for multisample kernel segmentation; if the latter is
+                              desired, additionally specify this file as one of the arguments to --allelic-counts. 
+                              Default value: null. 
+
+--number-of-burn-in-samples-allele-fraction <Integer>
+                              Number of burn-in samples to discard for allele-fraction model.  Default value: 50. 
+
+--number-of-burn-in-samples-copy-ratio <Integer>
+                              Number of burn-in samples to discard for copy-ratio model.  Default value: 50. 
+
+--number-of-changepoints-penalty-factor <Double>
+                              Factor A for the penalty on the number of changepoints per chromosome for segmentation. 
+                              Adds a penalty of the form A * C * [1 + log (N / C)], where C is the number of
+                              changepoints in the chromosome and N is the number of data points in the chromosome, to
+                              the cost function for each chromosome.  Must be non-negative.  Default value: 1.0. 
+
+--number-of-samples-allele-fraction <Integer>
+                              Total number of MCMC samples for allele-fraction model.  Default value: 100. 
+
+--number-of-samples-copy-ratio <Integer>
+                              Total number of MCMC samples for copy-ratio model.  Default value: 100. 
+
+--number-of-smoothing-iterations-per-fit <Integer>
+                              Number of segmentation-smoothing iterations per MCMC model refit. (Increasing this will
+                              decrease runtime, but the final number of segments may be higher. Setting this to 0 will
+                              completely disable model refitting between iterations.)  Default value: 0. 
+
+--QUIET <Boolean>             Whether to suppress job-summary info on System.err.  Default value: false. Possible
+                              values: {true, false} 
+
+--smoothing-credible-interval-threshold-allele-fraction <Double>
+                              Number of 10% equal-tailed credible-interval widths to use for allele-fraction
+                              segmentation smoothing.  Default value: 2.0. 
+
+--smoothing-credible-interval-threshold-copy-ratio <Double>
+                              Number of 10% equal-tailed credible-interval widths to use for copy-ratio segmentation
+                              smoothing.  Default value: 2.0. 
+
+--tmp-dir <GATKPath>          Temp directory to use.  Default value: null. 
+
+--use-jdk-deflater,-jdk-deflater <Boolean>
+                              Whether to use the JdkDeflater (as opposed to IntelDeflater)  Default value: false.
+                              Possible values: {true, false} 
+
+--use-jdk-inflater,-jdk-inflater <Boolean>
+                              Whether to use the JdkInflater (as opposed to IntelInflater)  Default value: false.
+                              Possible values: {true, false} 
+
+--verbosity <LogLevel>        Control verbosity of logging.  Default value: INFO. Possible values: {ERROR, WARNING,
+                              INFO, DEBUG} 
+
+--version <Boolean>           display the version number for this tool  Default value: false. Possible values: {true,
+                              false} 
+
+--window-size <Integer>       Window sizes to use for calculating local changepoint costs.  For each window size, the
+                              cost for each data point to be a changepoint will be calculated assuming that the point
+                              demarcates two adjacent segments of that size.  Including small (large) window sizes will
+                              increase sensitivity to small (large) events.  Duplicate values will be ignored.  This
+                              argument may be specified 0 or more times. Default value: [8, 16, 32, 64, 128, 256]. 
+
+
+Advanced Arguments:
+
+--segments <File>             Input Picard interval-list file specifying segments.  If provided, kernel segmentation
+                              will be skipped.  Default value: null. 
+
+--showHidden <Boolean>        display hidden arguments  Default value: false. Possible values: {true, false} 
+

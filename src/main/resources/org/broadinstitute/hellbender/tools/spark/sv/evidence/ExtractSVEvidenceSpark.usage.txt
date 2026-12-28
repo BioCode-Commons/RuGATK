@@ -1,0 +1,475 @@
+
+
+**BETA FEATURE - WORK IN PROGRESS**
+
+USAGE: ExtractSVEvidenceSpark [arguments]
+
+This tool is used in development and should not be of interest to most researchers.  It packages one step of the
+structural variation workflow as a separate tool for the convenience of developers. This tool examines a SAM/BAM/CRAM
+for reads, or groups of reads, that demonstrate evidence of a structural variation in the vicinity.  It records this
+evidence as a group of text files in a specified output directory on Spark's HDFS file system.
+Version:4.7.0.0
+
+
+Required Arguments:
+
+--aligner-index-image <String>bwa-mem index image file  Required. 
+
+--input,-I <GATKPath>         BAM/SAM/CRAM file containing reads  This argument must be specified at least once.
+                              Required. 
+
+--kmers-to-ignore <String>    file containing ubiquitous kmer list. see FindBadGenomicKmersSpark to generate it. 
+                              Required. 
+
+--output,-O <String>          HDFS path for output  Required. 
+
+
+Optional Arguments:
+
+--adapter-sequence <String>   Adapter sequence.  Default value: null. 
+
+--add-output-vcf-command-line <Boolean>
+                              If true, adds a command line header line to created VCF files.  Default value: true.
+                              Possible values: {true, false} 
+
+--allowed-short-fragment-overhang <Integer>
+                              Proper pairs have the positive strand read upstream of the negative strand read, but we
+                              allow this much slop for short fragments.  Default value: 10. 
+
+--arguments_file <File>       read one or more arguments files and add them to the command line  This argument may be
+                              specified 0 or more times. Default value: null. 
+
+--assembled-contigs-output-order,-sort <SortOrder>
+                              sorting order to be used for the output assembly alignments SAM/BAM file (currently only
+                              coordinate or query name is supported)  Default value: coordinate. Possible values:
+                              {unsorted, queryname, coordinate, duplicate, unknown} 
+
+--assembly-to-mapped-size-ratio-guess <Integer>
+                              Guess at the ratio of reads in the final assembly to the number reads mapped to the
+                              interval.  Default value: 7. 
+
+--bam-partition-size <Long>   maximum number of bytes to read from a file into each partition of reads. Setting this
+                              higher will result in fewer partitions. Note that this will not be equal to the size of
+                              the partition in memory. Defaults to 0, which uses the default split size (determined by
+                              the Hadoop input format, typically the size of one HDFS block).  Default value: 0. 
+
+--breakpoint-evidence-dir <String>
+                              directory for evidence output  Default value: null. 
+
+--breakpoint-intervals <String>
+                              file for breakpoint intervals output  Default value: null. 
+
+--cleaner-max-copy-number <Integer>
+                              KmerCleaner maximum copy number (not count, but copy number) for a kmer. Kmers observed
+                              too frequently are probably mismapped or ubiquitous.  Default value: 4. 
+
+--cleaner-max-intervals <Integer>
+                              KmerCleaner maximum number of intervals for a localizing kmer. If a kmer occurs in too
+                              many intervals, it isn't sufficiently local.  Default value: 3. 
+
+--cleaner-min-kmer-count <Integer>
+                              KmerCleaner minimum kmer count for a localizing kmer.  If we see it less often than this
+                              many times, we're guessing it's erroneous.  Default value: 4. 
+
+--conf <String>               Spark properties to set on the Spark context in the format <property>=<value>  This
+                              argument may be specified 0 or more times. Default value: null. 
+
+--create-output-bam-index,-OBI <Boolean>
+                              If true, create a BAM index when writing a coordinate-sorted BAM file.  Default value:
+                              true. Possible values: {true, false} 
+
+--create-output-bam-splitting-index <Boolean>
+                              If true, create a BAM splitting index (SBI) when writing a coordinate-sorted BAM file. 
+                              Default value: true. Possible values: {true, false} 
+
+--create-output-variant-index,-OVI <Boolean>
+                              If true, create a VCF index when writing a coordinate-sorted VCF file.  Default value:
+                              true. Possible values: {true, false} 
+
+--cross-contigs-to-ignore <String>
+                              file containing alt contig names that will be ignored when looking for inter-contig pairs 
+                              Default value: null. 
+
+--disable-read-filter,-DF <String>
+                              Read filters to be disabled before analysis  This argument may be specified 0 or more
+                              times. Default value: null. Possible values: {WellformedReadFilter} 
+
+--disable-sequence-dictionary-validation <Boolean>
+                              If specified, do not check the sequence dictionaries from our inputs for compatibility.
+                              Use at your own risk!  Default value: false. Possible values: {true, false} 
+
+--exclude-intervals,-XL <String>
+                              One or more genomic intervals to exclude from processing  This argument may be specified 0
+                              or more times. Default value: null. 
+
+--exclusion-interval-padding <Integer>
+                              Exclusion interval padding.  Default value: 0. 
+
+--exclusion-intervals <String>file of reference intervals to exclude  Default value: null. 
+
+--external-evidence <String>  external evidence input file  Default value: null. 
+
+--external-evidence-uncertainty <Integer>
+                              Uncertainty in location of external evidence.  Default value: 150. 
+
+--external-evidence-weight <Integer>
+                              Weight to give external evidence.  Default value: 10. 
+
+--fastq-dir <String>          output dir for assembled fastqs  Default value: null. 
+
+--gatk-config-file <String>   A configuration file to use with the GATK.  Default value: null. 
+
+--gcs-max-retries,-gcs-retries <Integer>
+                              If the GCS bucket channel errors out, how many times it will attempt to re-initiate the
+                              connection  Default value: 20. 
+
+--gcs-project-for-requester-pays <String>
+                              Project to bill when accessing "requester pays" buckets. If unset, these buckets cannot be
+                              accessed.  User must have storage.buckets.get permission on the bucket being accessed. 
+                              Default value: . 
+
+--help,-h <Boolean>           display the help message  Default value: false. Possible values: {true, false} 
+
+--high-coverage-intervals <String>
+                              file for high-coverage intervals output  Default value: null. 
+
+--high-depth-coverage-factor <Integer>
+                              We filter out contiguous regions of the genome that have coverage of at least
+                              high-depth-coverage-factor * avg-coverage and a peak coverage of
+                              high-depth-coverage-peak-factor * avg-coverage, because the reads mapped to those regions
+                              tend to be non-local and high depth prevents accurate assembly.  Default value: 3. 
+
+--high-depth-coverage-peak-factor <Integer>
+                              We filter out contiguous regions of the genome that have coverage of at least
+                              high-depth-coverage-factor * avg-coverage and a peak coverage of
+                              high-depth-coverage-peak-factor * avg-coverage, because the reads mapped to those regions
+                              tend to be non-local and high depth prevents accurate assembly.  Default value: 7. 
+
+--include-mapping-location <Boolean>
+                              Include read mapping location in FASTQ files.  Default value: true. Possible values:
+                              {true, false} 
+
+--interval-exclusion-padding,-ixp <Integer>
+                              Amount of padding (in bp) to add to each interval you are excluding.  Default value: 0. 
+
+--interval-merging-rule,-imr <IntervalMergingRule>
+                              Interval merging rule for abutting intervals  Default value: ALL. Possible values: {ALL,
+                              OVERLAPPING_ONLY} 
+
+--interval-only-assembly <Boolean>
+                              Don't look for extra reads mapped outside the interval.  Default value: false. Possible
+                              values: {true, false} 
+
+--interval-padding,-ip <Integer>
+                              Amount of padding (in bp) to add to each interval you are including.  Default value: 0. 
+
+--interval-set-rule,-isr <IntervalSetRule>
+                              Set merging approach to use for combining interval inputs  Default value: UNION. Possible
+                              values: {UNION, INTERSECTION} 
+
+--intervals,-L <String>       One or more genomic intervals over which to operate  This argument may be specified 0 or
+                              more times. Default value: null. 
+
+--inverted-read-filter,-XRF <String>
+                              Inverted (with flipped acceptance/failure conditions) read filters applied before analysis
+                              (after regular read filters).  This argument may be specified 0 or more times. Default
+                              value: null. 
+
+--k-size <Integer>            Kmer size.  Default value: 51. 
+
+--kmer-intervals <String>     file for kmer intervals output  Default value: null. 
+
+--kmer-max-dust-score <Integer>
+                              Maximum kmer DUST score.  Default value: 49. 
+
+--max-fastq-size <Integer>    Maximum total bases in FASTQs that can be assembled.  Default value: 3000000. 
+
+--max-tracked-fragment-length <Integer>
+                              Largest fragment size that will be explicitly counted in determining fragment size
+                              statistics.  Default value: 2000. 
+
+--min-coherent-evidence-coverage-ratio <Double>
+                              Minimum weight of the evidence that shares a distal target locus to validate the evidence,
+                              as a ratio of the mean coverage in the BAM. The default value is coherent-count / mean
+                              coverage ~ 7 / 42.9 ~ 0.163  Default value: 0.1633408753260167. 
+
+--min-evidence-coverage-ratio <Double>
+                              Minimum weight of the corroborating read evidence to validate some single piece of
+                              evidence, as a ratio of the mean coverage in the BAM. The default value is overlap-count /
+                              mean coverage ~ 15 / 42.9 ~ 0.350  Default value: 0.35001616141289293. 
+
+--min-evidence-mapq <Integer> The minimum mapping quality for reads used to gather evidence of breakpoints.  Default
+                              value: 20. 
+
+--min-evidence-match-length <Integer>
+                              The minimum length of the matched portion of an interesting alignment.  Reads that don't
+                              match at least this many reference bases won't be used in gathering evidence.  Default
+                              value: 45. 
+
+--min-kmers-per-interval <Integer>
+                              Minimum number of localizing kmers in a valid interval.  Default value: 5. 
+
+--num-reducers <Integer>      For tools that shuffle data or write an output, sets the number of reducers. Defaults to
+                              0, which gives one partition per 10MB of input.  Default value: 0. 
+
+--output-cram-version <String>The CRAM version to write for CRAM output. Spark tools can only write CRAM 3.1; specifying
+                              3.0 will cause the tool to fail.  Default value: 3.1. 
+
+--output-shard-tmp-dir <String>
+                              when writing a bam, in single sharded mode this directory to write the temporary
+                              intermediate output shards, if not specified .parts/ will be used  Default value: null. 
+                              Cannot be used in conjunction with argument(s) shardedOutput
+
+--program-name <String>       Name of the program running  Default value: null. 
+
+--qname-intervals-for-assembly <String>
+                              file for mapped qname intervals output  Default value: null. 
+
+--qname-intervals-mapped <String>
+                              file for mapped qname intervals output  Default value: null. 
+
+--QUIET <Boolean>             Whether to suppress job-summary info on System.err.  Default value: false. Possible
+                              values: {true, false} 
+
+--read-filter,-RF <String>    Read filters to be applied before analysis  This argument may be specified 0 or more
+                              times. Default value: null. Possible values: {AlignmentAgreesWithHeaderReadFilter,
+                              AllowAllReadsReadFilter, AmbiguousBaseReadFilter, CigarContainsNoNOperator,
+                              ExcessiveEndClippedReadFilter, FirstOfPairReadFilter,
+                              FlowBasedTPAttributeSymetricReadFilter, FlowBasedTPAttributeValidReadFilter,
+                              FragmentLengthReadFilter, GoodCigarReadFilter, HasReadGroupReadFilter,
+                              HmerQualitySymetricReadFilter, IntervalOverlapReadFilter,
+                              JexlExpressionReadTagValueFilter, LibraryReadFilter, MappedReadFilter,
+                              MappingQualityAvailableReadFilter, MappingQualityNotZeroReadFilter,
+                              MappingQualityReadFilter, MatchingBasesAndQualsReadFilter, MateDifferentStrandReadFilter,
+                              MateDistantReadFilter, MateOnSameContigOrNoMappedMateReadFilter,
+                              MateUnmappedAndUnmappedReadFilter, MetricsReadFilter,
+                              NonChimericOriginalAlignmentReadFilter, NonZeroFragmentLengthReadFilter,
+                              NonZeroReferenceLengthAlignmentReadFilter, NotDuplicateReadFilter,
+                              NotOpticalDuplicateReadFilter, NotProperlyPairedReadFilter,
+                              NotSecondaryAlignmentReadFilter, NotSupplementaryAlignmentReadFilter,
+                              OverclippedReadFilter, PairedReadFilter, PassesVendorQualityCheckReadFilter,
+                              PlatformReadFilter, PlatformUnitReadFilter, PrimaryLineReadFilter,
+                              ProperlyPairedReadFilter, ReadGroupBlackListReadFilter, ReadGroupHasFlowOrderReadFilter,
+                              ReadGroupReadFilter, ReadLengthEqualsCigarLengthReadFilter, ReadLengthReadFilter,
+                              ReadNameReadFilter, ReadStrandFilter, ReadTagValueFilter, SampleReadFilter,
+                              SecondOfPairReadFilter, SeqIsStoredReadFilter, SoftClippedReadFilter,
+                              ValidAlignmentEndReadFilter, ValidAlignmentStartReadFilter, WellformedFlowBasedReadFilter,
+                              WellformedReadFilter} 
+
+--read-index <GATKPath>       Indices to use for the read inputs. If specified, an index must be provided for every read
+                              input and in the same order as the read inputs. If this argument is not specified, the
+                              path to the index for each input will be inferred automatically.  This argument may be
+                              specified 0 or more times. Default value: null. 
+
+--read-metadata <String>      output file for read metadata  Default value: null. 
+
+--read-validation-stringency,-VS <ValidationStringency>
+                              Validation stringency for all SAM/BAM/CRAM/SRA files read by this program.  The default
+                              stringency value SILENT can improve performance when processing a BAM file in which
+                              variable-length data (read, qualities, tags) do not otherwise need to be decoded.  Default
+                              value: SILENT. Possible values: {STRICT, LENIENT, SILENT} 
+
+--reference,-R <GATKPath>     Reference sequence  Default value: null. 
+
+--run-without-gaps-annotation <Boolean>
+                              Allow evidence filter to run without gaps annotation (assume no gaps).  Default value:
+                              false. Possible values: {true, false} 
+
+--run-without-umap-s100-annotation <Boolean>
+                              Allow evidence filter to run without annotation for single-read mappability of 100-mers
+                              (assume all mappable).  Default value: false. Possible values: {true, false} 
+
+--sharded-output <Boolean>    For tools that write an output, write the output in multiple pieces (shards)  Default
+                              value: false. Possible values: {true, false}  Cannot be used in conjunction with
+                              argument(s) shardedPartsDir
+
+--spark-master <String>       URL of the Spark Master to submit jobs to when using the Spark pipeline runner.  Default
+                              value: local[*]. 
+
+--spark-verbosity <String>    Spark verbosity. Overrides --verbosity for Spark-generated logs only. Possible values:
+                              {ALL, DEBUG, INFO, WARN, ERROR, FATAL, OFF, TRACE}  Default value: null. 
+
+--splitting-index-granularity <Long>
+                              Granularity to use when writing a splitting index, one entry will be put into the index
+                              every n reads where n is this granularity value. Smaller granularity results in a larger
+                              index with more available split points.  Default value: 4096. 
+
+--sv-evidence-filter-model-file <String>
+                              Path to xgboost classifier model file for evidence filtering  Default value: null. 
+
+--sv-evidence-filter-threshold-probability <Double>
+                              Minimum classified probability for a piece of evidence to pass xgboost evidence filter 
+                              Default value: 0.92. 
+
+--sv-genome-gaps-file <String>Path to file enumerating gaps in the reference genome, used by classifier to score
+                              evidence for filtering. To use classifier without specifying gaps file, pass the flag
+                              --run-without-gaps-annotation  Default value: null. 
+
+--sv-genome-umap-s100-file <String>
+                              Path to single read 100-mer mappability file in the reference genome, used by classifier
+                              to score evidence for filtering. To use classifier without specifying mappability file,
+                              pass the flag --run-without-umap-s100-annotation  Default value: null. 
+
+--target-link-file <String>   output file for non-assembled breakpoints in bedpe format  Default value: null. 
+
+--tmp-dir <GATKPath>          Temp directory to use.  Default value: null. 
+
+--unfiltered-breakpoint-evidence-dir <String>
+                              directory for evidence output  Default value: null. 
+
+--use-jdk-deflater,-jdk-deflater <Boolean>
+                              Whether to use the JdkDeflater (as opposed to IntelDeflater)  Default value: false.
+                              Possible values: {true, false} 
+
+--use-jdk-inflater,-jdk-inflater <Boolean>
+                              Whether to use the JdkInflater (as opposed to IntelInflater)  Default value: false.
+                              Possible values: {true, false} 
+
+--use-nio <Boolean>           Whether to use NIO or the Hadoop filesystem (default) for reading files. (Note that the
+                              Hadoop filesystem is always used for writing files.)  Default value: false. Possible
+                              values: {true, false} 
+
+--verbosity <LogLevel>        Control verbosity of logging.  Default value: INFO. Possible values: {ERROR, WARNING,
+                              INFO, DEBUG} 
+
+--version <Boolean>           display the version number for this tool  Default value: false. Possible values: {true,
+                              false} 
+
+--write-gfas <Boolean>        Write GFA representation of assemblies in fastq-dir.  Default value: false. Possible
+                              values: {true, false} 
+
+
+Advanced Arguments:
+
+--disable-tool-default-read-filters <Boolean>
+                              Disable all tool default read filters (WARNING: many tools will not function correctly
+                              without their default read filters on)  Default value: false. Possible values: {true,
+                              false} 
+
+--expand-assembly-graph <Boolean>
+                              Traverse assembly graph and produce contigs for all paths.  Default value: true. Possible
+                              values: {true, false} 
+
+--pop-variant-bubbles <Boolean>
+                              Aggressively simplify local assemblies, ignoring small variants.  Default value: false.
+                              Possible values: {true, false} 
+
+--remove-shadowed-contigs <Boolean>
+                              Simplify local assemblies by removing contigs shadowed by similar contigs.  Default value:
+                              true. Possible values: {true, false} 
+
+--showHidden <Boolean>        display hidden arguments  Default value: false. Possible values: {true, false} 
+
+--z-dropoff <Integer>         ZDropoff (see Bwa mem manual) for contig alignment.  Default value: 20. 
+
+Conditional Arguments for readFilter:
+
+Valid only if "AmbiguousBaseReadFilter" is specified:
+--ambig-filter-bases <Integer>Threshold number of ambiguous bases. If null, uses threshold fraction; otherwise,
+                              overrides threshold fraction.  Default value: null.  Cannot be used in conjunction with
+                              argument(s) maxAmbiguousBaseFraction
+
+--ambig-filter-frac <Double>  Threshold fraction of ambiguous bases  Default value: 0.05.  Cannot be used in conjunction
+                              with argument(s) maxAmbiguousBases
+
+Valid only if "ExcessiveEndClippedReadFilter" is specified:
+--max-clipped-bases <Integer> Maximum number of clipped bases on either end of a given read  Default value: 1000. 
+
+Valid only if "FlowBasedTPAttributeValidReadFilter" is specified:
+--read-filter-max-hmer <Integer>
+                              maxHmer to use for testing in the filter  Default value: 12. 
+
+Valid only if "FragmentLengthReadFilter" is specified:
+--max-fragment-length <Integer>
+                              Maximum length of fragment (insert size)  Default value: 1000000. 
+
+--min-fragment-length <Integer>
+                              Minimum length of fragment (insert size)  Default value: 0. 
+
+Valid only if "IntervalOverlapReadFilter" is specified:
+--keep-intervals <String>     One or more genomic intervals to keep  This argument must be specified at least once.
+                              Required. 
+
+Valid only if "JexlExpressionReadTagValueFilter" is specified:
+--read-filter-expression <String>
+                              One or more JEXL expressions used to filter  This argument must be specified at least
+                              once. Required. 
+
+Valid only if "LibraryReadFilter" is specified:
+--library <String>            Name of the library to keep  This argument must be specified at least once. Required. 
+
+Valid only if "MappingQualityReadFilter" is specified:
+--maximum-mapping-quality <Integer>
+                              Maximum mapping quality to keep (inclusive)  Default value: null. 
+
+--minimum-mapping-quality <Integer>
+                              Minimum mapping quality to keep (inclusive)  Default value: 10. 
+
+Valid only if "MateDistantReadFilter" is specified:
+--mate-too-distant-length <Integer>
+                              Minimum start location difference at which mapped mates are considered distant  Default
+                              value: 1000. 
+
+Valid only if "OverclippedReadFilter" is specified:
+--dont-require-soft-clips-both-ends <Boolean>
+                              Allow a read to be filtered out based on having only 1 soft-clipped block. By default,
+                              both ends must have a soft-clipped block, setting this flag requires only 1 soft-clipped
+                              block  Default value: false. Possible values: {true, false} 
+
+--filter-too-short <Integer>  Minimum number of aligned bases  Default value: 30. 
+
+Valid only if "PlatformReadFilter" is specified:
+--platform-filter-name <String>
+                              Platform attribute (PL) to match  This argument must be specified at least once. Required.
+
+Valid only if "PlatformUnitReadFilter" is specified:
+--black-listed-lanes <String> Platform unit (PU) to filter out  This argument must be specified at least once. Required.
+
+Valid only if "ReadGroupBlackListReadFilter" is specified:
+--read-group-black-list <String>
+                              A read group filter expression in the form "attribute:value", where "attribute" is a two
+                              character read group attribute such as "RG" or "PU".  This argument must be specified at
+                              least once. Required. 
+
+Valid only if "ReadGroupReadFilter" is specified:
+--keep-read-group <String>    The name of the read group to keep  Required. 
+
+Valid only if "ReadLengthReadFilter" is specified:
+--max-read-length <Integer>   Keep only reads with length at most equal to the specified value  Required. 
+
+--min-read-length <Integer>   Keep only reads with length at least equal to the specified value  Default value: 1. 
+
+Valid only if "ReadNameReadFilter" is specified:
+--read-name <String>          Keep only reads with this read name  This argument must be specified at least once.
+                              Required. 
+
+Valid only if "ReadStrandFilter" is specified:
+--keep-reverse-strand-only <Boolean>
+                              Keep only reads on the reverse strand  Required. Possible values: {true, false} 
+
+Valid only if "ReadTagValueFilter" is specified:
+--read-filter-tag <String>    Look for this tag in read  Required. 
+
+--read-filter-tag-comp <Float>Compare value in tag to this value  Default value: 0.0. 
+
+--read-filter-tag-op <Operator>
+                              Compare value in tag to value with this operator. If T is the value in the tag, OP is the
+                              operation provided, and V is the value in read-filter-tag, then the read will pass the
+                              filter iff T OP V is true.  Default value: EQUAL. Possible values: {LESS, LESS_OR_EQUAL,
+                              GREATER, GREATER_OR_EQUAL, EQUAL, NOT_EQUAL} 
+
+Valid only if "SampleReadFilter" is specified:
+--sample <String>             The name of the sample(s) to keep, filtering out all others  This argument must be
+                              specified at least once. Required. 
+
+Valid only if "SoftClippedReadFilter" is specified:
+--max-soft-clipped-leading-trailing-ratio <Double>
+                              Threshold ratio of soft clipped bases (leading / trailing the cigar string) to total bases
+                              in read for read to be filtered.  Default value: null.  Cannot be used in conjunction with
+                              argument(s) maximumSoftClippedRatio
+
+--max-soft-clipped-ratio <Double>
+                              Threshold ratio of soft clipped bases (anywhere in the cigar string) to total bases in
+                              read for read to be filtered.  Default value: null.  Cannot be used in conjunction with
+                              argument(s) maximumLeadingTrailingSoftClippedRatio
+

@@ -1,48 +1,56 @@
-//! Rust orchestration of the HTSJDK writer used by FastaReferenceMaker.
-#[path = "reference_jvm.rs"]
-mod reference_jvm;
-use reference_jvm::{diagnostic, nio_path, with_jvm};
-
-use jni::{
-    errors::{Error, Result as JniResult},
-    objects::JObject,
-    JNIEnv,
+//! Length-framed FASTA output for the reference command driver.
+//! RuHTSJDK owns wrapping, record offsets, checksums and dictionary serialization.
+use ruhtsjdk::htsjdk::samtools::reference::{
+    FastaReferenceWriter, FastaReferenceWriterBuilder, FastaReferenceWriterError,
 };
 use std::{
     env,
-    io::{self, Read},
+    fs::File,
+    io::{self, BufWriter, Read},
     process::ExitCode,
 };
 
-const BUILDER: &str = "htsjdk/samtools/reference/FastaReferenceWriterBuilder";
-
-fn open<'l>(env: &mut JNIEnv<'l>, paths: &[String], width: i32) -> JniResult<JObject<'l>> {
-    let builder = env.new_object(BUILDER, "()V", &[])?;
-    for (method, path) in ["setFastaFile", "setIndexFile", "setDictFile"]
-        .iter()
-        .zip(paths)
-    {
-        let path = nio_path(env, path)?;
-        env.call_method(
-            &builder,
-            *method,
-            "(Ljava/nio/file/Path;)Lhtsjdk/samtools/reference/FastaReferenceWriterBuilder;",
-            &[(&path).into()],
-        )?;
+fn diagnostic(error: FastaReferenceWriterError) -> String {
+    match error.getMessage() {
+        Some(message) => format!("{}: {message}", error.className()),
+        None => error.className().to_owned(),
     }
-    env.call_method(
-        &builder,
-        "setBasesPerLine",
-        "(I)Lhtsjdk/samtools/reference/FastaReferenceWriterBuilder;",
-        &[width.into()],
-    )?;
-    env.call_method(
-        &builder,
-        "build",
-        "()Lhtsjdk/samtools/reference/FastaReferenceWriter;",
-        &[],
-    )?
-    .l()
+}
+
+// Open in the builder's order. Keep the failed path for the NIO diagnostic
+// without preflighting or re-opening the destination.
+fn output(path: &str) -> Result<BufWriter<File>, String> {
+    File::create(path).map(BufWriter::new).map_err(|error| {
+        let kind = match error.kind() {
+            io::ErrorKind::NotFound => "NoSuchFileException",
+            io::ErrorKind::PermissionDenied => "AccessDeniedException",
+            _ => {
+                let text = error.to_string();
+                let reason = text.split(" (os error ").next().unwrap_or(&text);
+                return format!("java.nio.file.FileSystemException: {path}: {reason}");
+            }
+        };
+        format!("java.nio.file.{kind}: {path}")
+    })
+}
+
+fn open(paths: &[String], width: i32) -> Result<FastaReferenceWriter<'static>, String> {
+    FastaReferenceWriterBuilder::checkBasesPerLine(width).map_err(diagnostic)?;
+    let mut builder = FastaReferenceWriterBuilder::new();
+    builder.setBasesPerLine(width);
+    if [".gz", ".gzip", ".bfq"].iter().any(|ext| paths[0].ends_with(ext)) {
+        // The file overload installs the BGZF stream and its GZI sidecar.
+        builder
+            .setFastaFile(&paths[0])
+            .setIndexFile(&paths[1])
+            .setDictFile(&paths[2]);
+    } else {
+        builder
+            .setFastaOutput(output(&paths[0])?)
+            .setIndexOutput(output(&paths[1])?)
+            .setDictOutput(output(&paths[2])?);
+    }
+    builder.build().map_err(diagnostic)
 }
 
 fn field(input: &mut impl Read) -> io::Result<Vec<u8>> {
@@ -64,21 +72,15 @@ fn field(input: &mut impl Read) -> io::Result<Vec<u8>> {
     Ok(result)
 }
 
-fn write_records(env: &mut JNIEnv, writer: &JObject, width: i32, count: i32) -> Result<(), String> {
+fn write_records(writer: &mut FastaReferenceWriter<'_>, width: i32, count: i32) -> Result<(), String> {
     let mut input = io::BufReader::new(io::stdin().lock());
     for index in 1..=count {
         let description = String::from_utf8(field(&mut input).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
         let bases = field(&mut input).map_err(|e| e.to_string())?;
-        env.with_local_frame(8, |env| {
-            let name = env.new_string(index.to_string())?;
-            let description = env.new_string(description)?;
-            let bases = env.byte_array_from_slice(&bases)?;
-            env.call_method(writer, "appendSequence",
-                "(Ljava/lang/String;Ljava/lang/String;I[B)Lhtsjdk/samtools/reference/FastaReferenceWriter;",
-                &[(&name).into(), (&description).into(), width.into(), (&bases).into()])?;
-            Ok::<_, Error>(())
-        }).map_err(|e| diagnostic(env, e))?;
+        writer
+            .appendSequenceWithWidth(&index.to_string(), description.as_str(), width, &bases)
+            .map_err(diagnostic)?;
     }
     let mut tail = [0];
     if input.read(&mut tail).map_err(|e| e.to_string())? != 0 {
@@ -97,29 +99,16 @@ fn write() -> Result<(), String> {
     if count < 0 {
         return Err("negative FASTA sequence count".into());
     }
-    with_jvm(|env| write_to(env, &args[..3], width, count))
+    gatk_rs::with_reference_output_compression(&args[0], || write_to(&args[..3], width, count))
 }
 
-fn write_to(env: &mut JNIEnv, paths: &[String], width: i32, count: i32) -> Result<(), String> {
-    let writer = open(env, paths, width).map_err(|e| diagnostic(env, e))?;
-    let result = write_records(env, &writer, width, count);
-    let closed = match env.call_method(&writer, "close", "()V", &[]) {
-        Ok(_) => Ok(()),
-        Err(Error::JavaException) if count == 0 => {
-            // GATK FastaReferenceMaker.closeTool() catches IllegalStateException for an empty writer.
-            let pending = env.exception_occurred().map_err(|e| e.to_string())?;
-            env.exception_clear().map_err(|e| e.to_string())?;
-            if env
-                .is_instance_of(&pending, "java/lang/IllegalStateException")
-                .map_err(|e| e.to_string())?
-            {
-                Ok(())
-            } else {
-                env.throw(pending).map_err(|e| e.to_string())?;
-                Err(diagnostic(env, Error::JavaException))
-            }
-        }
-        Err(error) => Err(diagnostic(env, error)),
+fn write_to(paths: &[String], width: i32, count: i32) -> Result<(), String> {
+    let mut writer = open(paths, width)?;
+    let result = write_records(&mut writer, width, count);
+    // Always close, including on a broken input frame. Preserve the first error.
+    let closed = match writer.close() {
+        Err(FastaReferenceWriterError::IllegalState(_)) if count == 0 => Ok(()),
+        other => other.map_err(diagnostic),
     };
     result.and(closed)
 }

@@ -1809,9 +1809,15 @@ mod mummer_executor;
 #[path = "org/broadinstitute/hellbender/tools/reference/CheckReferenceCompatibility.rs"]
 pub mod check_reference_compatibility;
 
-#[cfg(all(feature = "native-genotypes", not(feature = "htsjdk-jni")))]
+#[cfg(feature = "native-genotypes")]
 #[path = "bridge/gkl_bgzf.rs"]
 mod gkl_bgzf;
+
+/// Use the same scoped encoder for the standalone writer and the native CLI.
+#[cfg(feature = "native-genotypes")]
+pub fn with_reference_output_compression<T>(output: &str, write: impl FnOnce() -> T) -> T {
+    gkl_bgzf::with_fasta_compression(output, write)
+}
 
 #[path = "org/broadinstitute/hellbender/utils/variant/GATKVCFConstants.rs"]
 pub mod gatk_vcf_constants;

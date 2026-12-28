@@ -1,140 +1,75 @@
-//! Indexed FASTA dictionary and ordered raw slices from the original HTSJDK reader.
-use gatk_rs::cached_reference::{checkFastaPath, FastaError};
-#[path = "reference_jvm.rs"]
-mod reference_jvm;
-
-use jni::{
-    errors::Error,
-    objects::{JByteArray, JObject, JString},
-    JNIEnv,
+//! Indexed FASTA dictionary and ordered raw slices for the reference worker.
+use gatk_rs::reference_context_native::checkFastaPath;
+use ruhtsjdk::htsjdk::samtools::{
+    reference::{ReferenceSequenceFile, ReferenceSequenceFileFactory as Fasta},
+    util::FormatUtil,
 };
-use reference_jvm::{diagnostic, nio_path, with_jvm};
 use std::{
     env,
     io::{self, Write},
+    path::Path,
     process::ExitCode,
 };
 
-fn dictionary(env: &mut JNIEnv, reference: &JObject, out: &mut dyn Write) -> Result<(), String> {
-    let dict = env
-        .call_method(
-            reference,
-            "getSequenceDictionary",
-            "()Lhtsjdk/samtools/SAMSequenceDictionary;",
-            &[],
-        )
-        .and_then(|v| v.l())
-        .map_err(|e| diagnostic(env, e))?;
-    if dict.is_null()
-        || env
-            .call_method(&dict, "isEmpty", "()Z", &[])
-            .and_then(|v| v.z())
-            .map_err(|e| diagnostic(env, e))?
-    {
-        return Err(
-            "java.lang.IllegalArgumentException: FASTA input must have a dictionary".into(),
-        );
-    }
-    let list = env
-        .call_method(&dict, "getSequences", "()Ljava/util/List;", &[])
-        .and_then(|v| v.l())
-        .map_err(|e| diagnostic(env, e))?;
-    let count = env
-        .call_method(&list, "size", "()I", &[])
-        .and_then(|v| v.i())
-        .map_err(|e| diagnostic(env, e))?;
-    for index in 0..count {
-        let (name, length) = env
-            .with_local_frame(8, |env| {
-                let rec = env
-                    .call_method(&list, "get", "(I)Ljava/lang/Object;", &[index.into()])?
-                    .l()?;
-                let name = JString::from(
-                    env.call_method(&rec, "getSequenceName", "()Ljava/lang/String;", &[])?
-                        .l()?,
-                );
-                let name: String = env.get_string(&name)?.into();
-                let length = env
-                    .call_method(&rec, "getSequenceLength", "()I", &[])?
-                    .i()?;
-                Ok::<_, Error>((name, length))
-            })
-            .map_err(|e| diagnostic(env, e))?;
-        writeln!(out, "{name}\t{length}").map_err(|e| e.to_string())?;
+// Only the compatibility build still uses the legacy interval command.
+#[cfg(feature = "htsjdk-jni")]
+mod reference_jvm;
+
+fn dictionary(reference: &dyn ReferenceSequenceFile, out: &mut dyn Write) -> Result<(), String> {
+    let dict = reference
+        .getSequenceDictionary()
+        .filter(|dict| !dict.isEmpty())
+        .ok_or("java.lang.IllegalArgumentException: FASTA input must have a dictionary")?;
+    for record in dict.getSequences() {
+        let name = record
+            .getSequenceName()
+            .ok_or("java.lang.NullPointerException")?;
+        writeln!(out, "{name}\t{}", record.getSequenceLength()).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
 
 fn slices(
-    env: &mut JNIEnv,
-    reference: &JObject,
+    reference: &mut dyn ReferenceSequenceFile,
     triples: &[String],
     out: &mut dyn Write,
 ) -> Result<(), String> {
-    let mut signed = vec![0i8; 65536];
-    let mut bytes = vec![0u8; 65536];
-    for iv in triples.chunks(3) {
-        let mut coordinate = |value: &str| {
-            env.with_local_frame(4, |env| {
-                let value = env.new_string(value)?;
-                env.call_static_method(
-                    "java/lang/Long",
-                    "parseLong",
-                    "(Ljava/lang/String;)J",
-                    &[(&value).into()],
-                )?
-                .j()
-            })
-            .map_err(|e| diagnostic(env, e))
-        };
+    let format = FormatUtil::new();
+    let coordinate = |s: &str| {
+        format
+            .parseLong(s)
+            .map_err(|e| format!("java.lang.NumberFormatException: {e}"))
+    };
+    // Parse each request in order. A later failure must leave earlier output intact.
+    for iv in triples.chunks_exact(3) {
         let start = coordinate(&iv[1])?;
         let end = coordinate(&iv[2])?;
-        let name = env.new_string(&iv[0]).map_err(|e| diagnostic(env, e))?;
-        let seq = env
-            .call_method(
-                reference,
-                "getSubsequenceAt",
-                "(Ljava/lang/String;JJ)Lhtsjdk/samtools/reference/ReferenceSequence;",
-                &[(&name).into(), start.into(), end.into()],
-            )
-            .and_then(|v| v.l())
-            .map_err(|e| diagnostic(env, e))?;
-        let array = env
-            .call_method(&seq, "getBases", "()[B", &[])
-            .and_then(|v| v.l())
-            .map(JByteArray::from)
-            .map_err(|e| diagnostic(env, e))?;
-        let length = env
-            .get_array_length(&array)
-            .map_err(|e| diagnostic(env, e))?;
-        if i64::from(length) != end.wrapping_sub(start).wrapping_add(1) {
+        let seq = reference
+            .getSubsequenceAt(&iv[0], start, end)
+            .map_err(|e| e.toString())?
+            .ok_or("java.lang.NullPointerException")?;
+        let bases = seq.getBases();
+        if bases.len() as i64 != end.wrapping_sub(start).wrapping_add(1) {
             return Err("java.lang.IllegalStateException: truncated HTSJDK reference slice".into());
         }
-        let mut offset = 0;
-        while offset < length {
-            let n = (length - offset).min(signed.len() as i32) as usize;
-            env.get_byte_array_region(&array, offset, &mut signed[..n])
-                .map_err(|e| diagnostic(env, e))?;
-            for (to, &from) in bytes[..n].iter_mut().zip(&signed[..n]) {
-                *to = from as u8;
-            }
-            out.write_all(&bytes[..n]).map_err(|e| e.to_string())?;
-            offset += n as i32;
-        }
-        env.delete_local_ref(array)
-            .map_err(|e| diagnostic(env, e))?;
-        env.delete_local_ref(seq).map_err(|e| diagnostic(env, e))?;
-        env.delete_local_ref(name).map_err(|e| diagnostic(env, e))?;
+        out.write_all(bases).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
 
 fn read() -> Result<ExitCode, String> {
+    // Native tools must see the complete command, including global version
+    // requests, before argument-file expansion and required-argument checks.
+    #[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+    if matches!(env::args().nth(1).as_deref(), Some("CountBasesInReference" | "CompareIntervalLists")) {
+        return Ok(gatk_rs::main_program::mainEntry());
+    }
     let args: Vec<_> = env::args().skip(1).collect();
+    #[cfg(feature = "htsjdk-jni")]
     if let Some((tool, options)) = args.split_first() {
         match tool.as_str() {
             "CountBasesInReference" => {
-                let options=std::env::args_os().skip(2).collect::<Vec<_>>();
+                let options = env::args_os().skip(2).collect::<Vec<_>>();
                 return Ok(gatk_rs::count_bases_in_reference::run_os(&options));
             }
             "CompareIntervalLists" => {
@@ -150,55 +85,36 @@ fn read() -> Result<ExitCode, String> {
     let [path, operation, rest @ ..] = args.as_slice() else {
         return Err("java.lang.IllegalArgumentException: expected FASTA path and operation".into());
     };
-    with_jvm(|env| {
-        let path = nio_path(env, path).map_err(|e| diagnostic(env, e))?;
-        if operation == "checked-dictionary" && rest.is_empty() {
-            match checkFastaPath(env, &path) {
-                Ok(()) => {}
-                Err(FastaError::Gatk { message, .. }) => {
-                    writeln!(io::stdout().lock(), "{message}").map_err(|e| e.to_string())?;
-                    return Ok(ExitCode::from(2));
-                }
-                Err(FastaError::Java(error)) => return Err(diagnostic(env, error)),
+    let path = Path::new(path);
+    if operation == "checked-dictionary" && rest.is_empty() {
+        if let Err(failure) = checkFastaPath(path) {
+            if failure.0 != 2 {
+                return Err(failure.1);
+            }
+            writeln!(io::stdout().lock(), "{}", failure.1).map_err(|e| e.to_string())?;
+            return Ok(ExitCode::from(2));
+        }
+    }
+    let mut reference = Fasta::getReferenceSequenceFile(path).map_err(|e| e.toString())?;
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    let result = if !reference.isIndexed() {
+        Err("java.lang.IllegalArgumentException: FASTA input must have an index".into())
+    } else {
+        match operation.as_str() {
+            "dictionary" | "checked-dictionary" if rest.is_empty() => {
+                dictionary(reference.as_ref(), &mut out)
+            }
+            "slices" if rest.len() % 3 == 0 => slices(reference.as_mut(), rest, &mut out),
+            _ => {
+                Err("java.lang.IllegalArgumentException: invalid reference input operation".into())
             }
         }
-        let reference = env
-            .call_static_method(
-                "htsjdk/samtools/reference/ReferenceSequenceFileFactory",
-                "getReferenceSequenceFile",
-                "(Ljava/nio/file/Path;)Lhtsjdk/samtools/reference/ReferenceSequenceFile;",
-                &[(&path).into()],
-            )
-            .and_then(|v| v.l())
-            .map_err(|e| diagnostic(env, e))?;
-        let mut out = io::BufWriter::new(io::stdout().lock());
-        let result = (|| {
-            if !env
-                .call_method(&reference, "isIndexed", "()Z", &[])
-                .and_then(|v| v.z())
-                .map_err(|e| diagnostic(env, e))?
-            {
-                return Err(
-                    "java.lang.IllegalArgumentException: FASTA input must have an index".into(),
-                );
-            }
-            match operation.as_str() {
-                "dictionary" | "checked-dictionary" if rest.is_empty() => {
-                    dictionary(env, &reference, &mut out)
-                }
-                "slices" if rest.len() % 3 == 0 => slices(env, &reference, rest, &mut out),
-                _ => Err(
-                    "java.lang.IllegalArgumentException: invalid reference input operation".into(),
-                ),
-            }
-        })();
-        let flushed = out.flush().map_err(|e| e.to_string());
-        let closed = env
-            .call_method(&reference, "close", "()V", &[])
-            .map(|_| ())
-            .map_err(|e| diagnostic(env, e));
-        result.and(flushed).and(closed).map(|_| ExitCode::SUCCESS)
-    })
+    };
+    let flushed = out.flush().map_err(|e| e.to_string());
+    let closed = reference
+        .close()
+        .map_err(|e| format!("java.io.IOException: {e}"));
+    result.and(flushed).and(closed).map(|_| ExitCode::SUCCESS)
 }
 
 fn main() -> ExitCode {

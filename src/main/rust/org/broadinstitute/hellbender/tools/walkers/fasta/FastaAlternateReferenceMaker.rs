@@ -321,9 +321,9 @@ fn generate_alternate(args: &[String]) -> Result<(), FastaError> {
         let mut deletion = 0;
         Ok(Traversal {
             stopped,
-            transform: move |iv: &SimpleInterval, bases: Vec<u8>| {
+            transform: move |iv: &SimpleInterval, bases: &[u8]| {
                 let mut result = Vec::with_capacity(bases.len());
-                for (pos, base) in (iv.getStart()..=iv.getEnd()).zip(bases) {
+                for (pos, &base) in (iv.getStart()..=iv.getEnd()).zip(bases) {
                     match sites.handlePosition(iv.getContig(), pos, &mut deletion) {
                         Ok(Some(bases)) => result.extend_from_slice(bases),
                         Ok(None) => result.push(base),
@@ -333,7 +333,7 @@ fn generate_alternate(args: &[String]) -> Result<(), FastaError> {
                         Err(SiteError::MissingIndex(path)) => return Err(missing_index(path)),
                     }
                 }
-                Ok(result)
+                Ok(Some(result))
             },
         })
     })

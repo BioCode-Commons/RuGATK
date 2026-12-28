@@ -14,6 +14,8 @@ use crate::{
     htsjdk_io, io_utils::write_output_paths, simple_interval::SimpleInterval,
     variant_walker::parse_traversal_interval,
 };
+#[cfg(feature = "native-genotypes")]
+use ruhtsjdk::htsjdk::samtools::reference::ReferenceSequenceFile;
 use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
@@ -107,10 +109,38 @@ impl Args {
 
 pub(crate) type Dictionary = Vec<(String, i32)>;
 
-struct ReferenceInput(PathBuf);
+enum ReferenceInput<'a> {
+    #[cfg(feature = "native-genotypes")]
+    Local(Box<dyn ReferenceSequenceFile>),
+    Worker(&'a Path),
+}
 
-impl ReferenceInput {
-    fn open(path: &Path) -> Result<(Self, Dictionary), FastaError> {
+impl<'a> ReferenceInput<'a> {
+    fn open(path: &'a Path) -> Result<(Self, Dictionary), FastaError> {
+        // An explicit reader owns both operations, even if its path is empty.
+        #[cfg(feature = "native-genotypes")]
+        if std::env::var_os("RUGATK_REFERENCE_INPUT_BIN").is_none() {
+            use crate::reference_context_native::{checkFastaPath, ReferenceContext};
+            htsjdk_io::check_io_mode()?;
+            let reader = checkFastaPath(path)
+                .and_then(|()| ReferenceContext::openIndexedSource(path))
+                .map_err(|failure| match failure.0 {
+                    2 => FastaError::User(failure.1),
+                    _ => FastaError::Other(failure.1),
+                })?;
+            let dictionary = reader
+                .getSequenceDictionary()
+                .filter(|d| !d.isEmpty())
+                .ok_or("java.lang.IllegalArgumentException: FASTA input must have a dictionary")?
+                .getSequences()
+                .iter()
+                .map(|record| {
+                    let name = record.getSequenceName().ok_or("java.lang.NullPointerException")?;
+                    Ok((name.to_owned(), record.getSequenceLength()))
+                })
+                .collect::<Result<Dictionary, &str>>()?;
+            return Ok((Self::Local(reader), dictionary));
+        }
         let response = htsjdk_io::reference_reader_command()?
             .arg(path)
             .arg("checked-dictionary")
@@ -142,16 +172,33 @@ impl ReferenceInput {
                 Ok((name.to_owned(), length))
             })
             .collect::<Result<Dictionary, String>>()?;
-        Ok((Self(path.to_owned()), dictionary))
+        Ok((Self::Worker(path), dictionary))
     }
 
-    fn visit<F>(&self, intervals: &[SimpleInterval], mut visit: F) -> Result<(), String>
+    fn visit<F>(self, intervals: &[SimpleInterval], mut visit: F) -> Result<(), String>
     where
-        F: FnMut(&SimpleInterval, Vec<u8>) -> Result<(), String>,
+        F: FnMut(&SimpleInterval, &mut [u8]) -> Result<(), String>,
     {
-        // Keep the argument list bounded and use one JVM for each batch of slices.
+        let path = match self {
+            #[cfg(feature = "native-genotypes")]
+            Self::Local(mut reader) => {
+                // Request raw bases in traversal order. Close before the writer
+                // finishes, without masking an earlier query or output error.
+                let result = intervals.iter().try_for_each(|iv| {
+                    let mut sequence = reader
+                        .getSubsequenceAt(iv.getContig(), i64::from(iv.getStart()), i64::from(iv.getEnd()))
+                        .map_err(|e| e.toString())?
+                        .ok_or("java.lang.NullPointerException")?;
+                    visit(iv, sequence.getBasesMut())
+                });
+                let closed = reader.close().map_err(|e| format!("java.io.IOException: {e}"));
+                return result.and(closed);
+            }
+            Self::Worker(path) => path,
+        };
+        // Bound the external reader's argument list.
         for batch in intervals.chunks(128) {
-            let mut args = vec![self.0.as_os_str().to_owned(), OsString::from("slices")];
+            let mut args = vec![path.as_os_str().to_owned(), OsString::from("slices")];
             for iv in batch {
                 args.extend([
                     OsString::from(iv.getContig()),
@@ -166,7 +213,7 @@ impl ReferenceInput {
                     reader
                         .read_exact(&mut bases)
                         .map_err(|e| format!("truncated HTSJDK reference slice: {e}"))?;
-                    visit(iv, bases)?;
+                    visit(iv, &mut bases)?;
                 }
                 if !reader.fill_buf().map_err(|e| e.to_string())?.is_empty() {
                     return Err("extra HTSJDK reference bytes".into());
@@ -344,7 +391,7 @@ pub(crate) struct Traversal<T> {
 pub(crate) fn generate<P, T>(opts: &Args, prepare: P) -> Result<(), FastaError>
 where
     P: FnOnce(&[SimpleInterval], &Dictionary) -> Result<Traversal<T>, FastaError>,
-    T: FnMut(&SimpleInterval, Vec<u8>) -> Result<Vec<u8>, String>,
+    T: FnMut(&SimpleInterval, &[u8]) -> Result<Option<Vec<u8>>, String>,
 {
     let (reader, reference_dictionary) = ReferenceInput::open(&opts.reference)?;
     let intervals = query_intervals(opts, &reference_dictionary)?;
@@ -396,20 +443,20 @@ where
             OsStr::new(&count),
         ];
         htsjdk_io::with_reference_writer(&args, |stream| {
-            reader.visit(intervals, |iv, mut sequence| {
+            reader.visit(intervals, |iv, sequence| {
                 let region_text = iv.toString();
                 if sequence.len() != iv.size() as usize {
                     return Err(format!("truncated reference sequence at {region_text}"));
                 }
-                for b in &mut sequence {
+                for b in sequence.iter_mut() {
                     *b = match b.to_ascii_uppercase() {
                         c @ (b'A' | b'C' | b'G' | b'T' | b'N') => c,
                         b'R' | b'Y' | b'K' | b'M' | b'S' | b'W' | b'B' | b'D' | b'H' | b'V' => b'N',
                         _ => return Err(format!("invalid reference base at {region_text}")),
                     };
                 }
-                let bases = transform(iv, sequence)?;
-                finalizeSequence(stream, &region_text, &bases)
+                let replacement = transform(iv, sequence)?;
+                finalizeSequence(stream, &region_text, replacement.as_deref().unwrap_or(sequence))
             })
         })
     })?;
@@ -424,7 +471,7 @@ fn generate_reference(args: &[String]) -> Result<(), FastaError> {
     let opts = Args::parse(args, false)?;
     generate(&opts, |_, _| {
         Ok(Traversal {
-            transform: |_: &SimpleInterval, bases| Ok(bases),
+            transform: |_: &SimpleInterval, _: &[u8]| Ok(None),
             stopped: None,
         })
     })

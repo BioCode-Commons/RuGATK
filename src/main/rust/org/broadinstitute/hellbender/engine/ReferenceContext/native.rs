@@ -32,7 +32,7 @@ fn uri(path: &Path) -> String {
 
 // CachingIndexedFastaSequenceFile requires a dictionary even if HTSJDK
 // could open an indexed FASTA without one.
-fn checkFastaPath(path: &Path) -> HtsResult<()> {
+pub fn checkFastaPath(path: &Path) -> HtsResult<()> {
     if !path.exists() {
         return Err(Failure(
             2,
@@ -80,9 +80,8 @@ pub struct ReferenceContext {
 }
 
 impl ReferenceContext {
-    pub fn new(path: impl AsRef<Path>) -> HtsResult<Self> {
-        let path = path.as_ref();
-        checkFastaPath(path)?;
+    /// Open a validated path with the same error classification for raw and cached reads.
+    pub(crate) fn openIndexedSource(path: &Path) -> HtsResult<Box<dyn ReferenceSequenceFile>> {
         let source = Fasta::getReferenceSequenceFile(path).map_err(|e| {
             let reason = if e.getClassName() == "java.lang.IllegalArgumentException" {
                 "Could not read reference sequence.  The FASTA must have either a .fasta or .fa extension"
@@ -97,6 +96,13 @@ impl ReferenceContext {
                 "Couldn't read file {name}. Error was: Could not load {name} as an indexed fasta despite passing checks before loading."
             )));
         }
+        Ok(source)
+    }
+
+    pub fn new(path: impl AsRef<Path>) -> HtsResult<Self> {
+        let path = path.as_ref();
+        checkFastaPath(path)?;
+        let source = Self::openIndexedSource(path)?;
         if source.getSequenceDictionary().is_none() {
             return Err(Failure(
                 2,

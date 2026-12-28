@@ -48,13 +48,12 @@ The local Spark commands cover selected inputs and options, including `CalcMetad
 
 For `CompareReferences` in `FULL_ALIGNMENT` mode, set `RUGATK_MUMMER_DIR` to the absolute directory containing `nucmer`, `delta-filter` and `show-snps` from the MUMmer 4.0.0rc1 distribution bundled with GATK 4.7.0.0.
 
-For the GATK BGZF encoders, append `,htsjdk-libdeflate` to the feature list and set `GKL_DIR` to a directory containing these three files. The build checks their SHA-256 digests.
+For the GATK BGZF encoders, append `,htsjdk-libdeflate` to the feature list and set `GKL_DIR` to a directory containing these two files. The build and the Rust loader check their SHA-256 digests.
 
-* `igzip_lib.h` from `src/main/native/compression/isa-l-master/include/` in GKL 0.9.1
 * `libgkl_compression.so` from `com/intel/gkl/native/` in the GATK 4.7.0.0 local JAR
 * `libjlibdeflate.so` from `native/linux-x86_64/` in the same JAR
 
-Keep the two shared libraries beside the executable or in the original build directory specified by `GKL_DIR`. Compressed output can differ with other encoders.
+Keep the two shared libraries beside the executable or in the original build directory specified by `GKL_DIR`. On x86-64 GNU/Linux the basic build of `FastaReferenceMaker` and `gatk-reference-output` can also use the pinned `libgkl_compression.so` beside the executable. Without this library the basic build uses RuHTSJDK’s default encoder. Compressed bytes, size and offsets in the associated `.gzi` can then differ from GATK.
 
 ### Java compatibility backend
 
@@ -69,7 +68,7 @@ target/release/gatk-rs --list
 
 Set `RUGATK_BACKEND=stock` to use the official launcher’s JAR and wrapper lookup. For `FilterMutectCalls`, `RUGATK_BACKEND=upstream` also supports older installations that keep the original release JAR only in the annotation runtime directory.
 
-With the annotation runtime installed, the Python launcher uses Rust methods in local `GetPileupSummaries`, `CalculateContamination` and `CollectF1R2Counts`. Local `SelectVariants` uses the Rust allele-count reorder when `--keep-original-ac` appears on the command line. Calls without that option on the command line use the official release, including calls that supply it through an arguments file. Set `RUGATK_BACKEND=rust` or `RUGATK_BACKEND=annotations` to explicitly select the installed integration. Other commands default to upstream GATK. Select that path with the pinned release for jobs requiring upstream behavior across all inputs. The Rust commands implement selected options. They read inputs with the original HTSJDK 5.0.0 on Java 17. The Rust helpers `gatk-reference-input` and `gatk-reference-output` call the original HTSJDK FASTA reader and writer. `CountBasesInReference` applies its Rust interval traversal and base counts to the indexed reference. `CountVariants` uses `gatk-variant-input` to walk HTSJDK variant records and query indexed intervals. Install the helpers and generated dependency JARs beside `gatk-rs`. The four read commands access HTSJDK records directly through JNI. BAM and CRAM use the GKL and jlibdeflate libraries from the same release. Set `RUGATK_READ_HTSJDK_DIR` when installing the read dependencies separately.
+With the annotation runtime installed, the Python launcher uses Rust methods in local `GetPileupSummaries`, `CalculateContamination` and `CollectF1R2Counts`. Local `SelectVariants` uses the Rust allele-count reorder when `--keep-original-ac` appears on the command line. Calls without that option on the command line use the official release, including calls that supply it through an arguments file. Set `RUGATK_BACKEND=rust` or `RUGATK_BACKEND=annotations` to explicitly select the installed integration. Other commands default to upstream GATK. Select that path with the pinned release for jobs requiring upstream behavior across all inputs. The Rust commands implement selected options. They read inputs with the original HTSJDK 5.0.0 on Java 17. The FASTA workers `gatk-reference-input` and `gatk-reference-output` use RuHTSJDK for local dictionary, slice and write operations. Build both with `--no-default-features --features jvm-free` for native `CountBasesInReference` and `CompareIntervalLists` dispatch. The compatibility build retains the JVM for the two tool entry points. `CountBasesInReference` applies its Rust interval traversal and base counts to the indexed reference. `CountVariants` uses `gatk-variant-input` to walk HTSJDK variant records and query indexed intervals. Install the helpers and generated dependency JARs beside `gatk-rs`. The four read commands access HTSJDK records directly through JNI. BAM and CRAM use the GKL and jlibdeflate libraries from the same release. Set `RUGATK_READ_HTSJDK_DIR` when installing the read dependencies separately.
 
 ### Flow-based reads
 

@@ -26,7 +26,7 @@ jvm-free = ["native-import-cli", "native-genotypes", "dep:rupicard-zlib", "dep:r
 htsjdk-jni = ["dep:jni", "native-genotypes"]
 native-genomicsdb = ["dep:ruhtsjdk", "dep:rugatk-genomicsdb"]
 native-import-cli = ["native-genomicsdb", "dep:rupicard-barclay", "dep:rupicard-jdk"]
-native-genotypes = ["dep:commons-math", "dep:rupicard-core", "dep:rupicard-jdk", "dep:ruhtsjdk"]
+native-genotypes = ["ruhtsjdk/scoped-bgzf", "dep:commons-math", "dep:rupicard-core", "dep:rupicard-jdk", "dep:ruhtsjdk"]
 genotype-jni = ["dep:jni"]
 jdk-math = ["dep:jni"]
 
@@ -51,12 +51,12 @@ required-features = ["genotype-jni"]
 [[bin]]
 name = "gatk-reference-output"
 path = "src/main/rust/bridge/ReferenceOutput.rs"
-required-features = ["htsjdk-jni"]
+required-features = ["native-genotypes"]
 
 [[bin]]
 name = "gatk-reference-input"
 path = "src/main/rust/bridge/ReferenceInput.rs"
-required-features = ["htsjdk-jni"]
+required-features = ["native-genotypes"]
 
 [[bin]]
 name = "gatk-variant-input"

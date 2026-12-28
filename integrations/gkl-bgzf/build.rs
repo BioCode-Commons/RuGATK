@@ -1,4 +1,4 @@
-//! Build the C ABI shim only. Do not link GKL's zlib symbols into unrelated tools.
+//! Verify the native codecs. Their symbols are loaded privately at run time.
 use std::{env, path::PathBuf, process::Command};
 pub(super) fn build() {
     assert_eq!(env::var("TARGET").unwrap(), "x86_64-unknown-linux-gnu");
@@ -7,10 +7,6 @@ pub(super) fn build() {
         .canonicalize()
         .unwrap();
     for (file, hash) in [
-        (
-            "igzip_lib.h",
-            "a530a15b04b0745d406289d3448b0e7ee8313ab00d6582711a7285368be20af5",
-        ),
         (
             "libgkl_compression.so",
             "aa6e24bba8f3ee197c2c889d3eb6386e88938e045094ce8b24a7f6605c199a48",
@@ -32,31 +28,8 @@ pub(super) fn build() {
             Some(hash)
         );
     }
-    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let obj = out.join("gkl_adapter.o");
-    let source = "integrations/gkl-bgzf/adapter.c";
-    println!("cargo:rerun-if-changed={source}");
-    assert!(Command::new("cc")
-        .args(["-c", "-O2", "-fPIC", "-Wall", "-Werror", "-I"])
-        .arg(&dir)
-        .arg(source)
-        .arg("-o")
-        .arg(&obj)
-        .status()
-        .unwrap()
-        .success());
-    assert!(Command::new("ar")
-        .arg("rcs")
-        .arg(out.join("libgkl_adapter.a"))
-        .arg(&obj)
-        .status()
-        .unwrap()
-        .success());
     println!(
         "cargo:rustc-env=RUGATK_GKL_LIB={}",
         dir.join("libgkl_compression.so").display()
     );
-    println!("cargo:rustc-link-search=native={}", out.display());
-    println!("cargo:rustc-link-lib=static=gkl_adapter");
-    println!("cargo:rustc-link-lib=dl");
 }

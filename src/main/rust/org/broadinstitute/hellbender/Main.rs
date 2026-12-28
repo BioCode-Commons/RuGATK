@@ -22,6 +22,8 @@ pub(crate) fn printVersionInfo() {
 #[derive(Clone, Copy)]
 pub(crate) enum ToolUsage {
     GermlineCNV(&'static str),
+    GetSampleName,
+    PrintReadsHeader,
     DownsampleByDuplicateSet,
     HtsgetReader,
     #[cfg(feature = "gkl-bgzf")]
@@ -52,6 +54,14 @@ impl ToolUsage {
     pub(crate) fn text(self) -> &'static str {
         match self {
             Self::GermlineCNV(text) => text,
+            Self::GetSampleName => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/main/resources/org/broadinstitute/hellbender/tools/GetSampleName.usage.txt"
+            )),
+            Self::PrintReadsHeader => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/main/resources/org/broadinstitute/hellbender/tools/PrintReadsHeader.usage.txt"
+            )),
             #[cfg(all(feature = "gkl-bgzf", feature = "bwa-index", not(feature = "htsjdk-jni"), target_os = "linux", target_arch = "x86_64"))]
             Self::ReadsPipelineSpark => include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),

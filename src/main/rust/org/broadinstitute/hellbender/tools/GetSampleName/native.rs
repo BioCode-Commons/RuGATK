@@ -3,6 +3,7 @@
 #![allow(non_snake_case)]
 use crate::{
     failure::{Failure, HtsResult},
+    main_program::ToolUsage,
     read_headers_native::{self, HeaderOutput},
 };
 use ruhtsjdk::htsjdk::{
@@ -67,9 +68,9 @@ fn apply(header: &SAMFileHeader, output: &HeaderOutput<'_>, args: &ParsedArgumen
 }
 
 pub(crate) fn execute(args: &[String]) -> HtsResult<()> {
-    read_headers_native::execute(args, EXTRA, apply)
+    read_headers_native::execute(args, ToolUsage::GetSampleName, EXTRA, apply)
 }
 
 pub(crate) fn run_os(argv: &[OsString]) -> ExitCode {
-    read_headers_native::run_os(argv, EXTRA, apply)
+    read_headers_native::run_os(argv, ToolUsage::GetSampleName, EXTRA, apply)
 }

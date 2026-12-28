@@ -2,6 +2,7 @@
 //! header, including any sort-order, program and read-group adjustments.
 use crate::{
     failure::{Failure, HtsResult},
+    main_program::ToolUsage,
     read_headers_native::{self, HeaderOutput},
 };
 use ruhtsjdk::htsjdk::samtools::{SAMFileHeader, SAMTextHeaderCodec};
@@ -20,7 +21,7 @@ pub(crate) fn traverse(header: &SAMFileHeader, output: &HeaderOutput<'_>, info: 
 }
 
 pub(crate) fn run_os(argv: &[OsString]) -> ExitCode {
-    read_headers_native::run_os(argv, &[], |header, output, args| {
+    read_headers_native::run_os(argv, ToolUsage::PrintReadsHeader, &[], |header, output, args| {
         let info = matches!(args.get("verbosity").unwrap_or("INFO"), "DEBUG" | "INFO");
         traverse(header, output, info)
     })

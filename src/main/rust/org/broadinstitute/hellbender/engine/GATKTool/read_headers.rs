@@ -4,6 +4,7 @@
 use crate::{
     failure::{Failure, HtsResult},
     gatk_tool_native::{createHeaderMerger, initialize_reference, sequences},
+    main_program::ToolUsage,
     optional_reference_input_argument_collection_native::{
         referenceInputPathSpecifier, OptionalReferenceInputArgumentCollection,
     },
@@ -70,6 +71,9 @@ fn run(args: &ParsedArguments<'_>, action: HeaderAction) -> HtsResult<()> {
     };
     let reads = RequiredReadInputArgumentCollection::new(args)?;
     let reference = OptionalReferenceInputArgumentCollection::new(args)?;
+    // CommandLineProgram checks the temp directory after binding arguments
+    // and before GATKTool opens the reference or any input files.
+    crate::command_line_program_native::checkTempDir(scalarGATKPath(args, "tmp-dir"))?;
     let ref_path = reference.getReferencePath()?;
     let ref_dict = ref_path.map(initialize_reference).transpose()?;
     let has_cram = reads.getReadPathSpecifiers().iter().any(|input| input.path.isCram());
@@ -150,6 +154,7 @@ fn run(args: &ParsedArguments<'_>, action: HeaderAction) -> HtsResult<()> {
 
 pub(crate) fn execute(
     args: &[String],
+    usage: ToolUsage,
     extra: &[ArgumentSpec<'static>],
     action: HeaderAction,
 ) -> HtsResult<()> {
@@ -174,6 +179,7 @@ pub(crate) fn execute(
             "read-index" => *spec = read_args::readIndices,
             "read-validation-stringency" => *spec = read_args::readValidationStringency,
             "reference" => *spec = referenceInputPathSpecifier,
+            "tmp-dir" => spec.taggable = true,
             "output" => {
                 spec.taggable = true;
                 spec.required = true;
@@ -185,11 +191,17 @@ pub(crate) fn execute(
     let parsed = CommandLineArgumentParser::new(&specs)
         .parseArguments(args)
         .map_err(|e| Failure(1, e.to_string()))?;
+    // Barclay can return a partially bound command for a help request,
+    // including one discovered while expanding an arguments file.
+    if usage.handle_special_arguments(&parsed)? {
+        return Ok(());
+    }
     run(&parsed, action)
 }
 
 pub(crate) fn run_os(
     argv: &[OsString],
+    usage: ToolUsage,
     extra: &[ArgumentSpec<'static>],
     action: HeaderAction,
 ) -> ExitCode {
@@ -202,7 +214,7 @@ pub(crate) fn run_os(
                     .ok_or_else(|| user_error("Non-UTF-8 argument"))
             })
             .collect::<HtsResult<Vec<_>>>()?;
-        execute(&args, extra, action)
+        execute(&args, usage, extra, action)
     };
     match from_os() {
         Ok(()) => ExitCode::SUCCESS,

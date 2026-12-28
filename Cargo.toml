@@ -15,6 +15,9 @@ name = "gatk-rs"
 path = "src/main/rust/bridge/NativeMain.rs"
 
 [features]
+preview-file-tools = ["jvm-free"]
+preview-cloud-tools = ["jvm-free"]
+native-picard = ["jvm-free", "dep:rupicard"]
 bwa-index = ["jvm-free", "ruhtsjdk/scoped-bgzf"]
 apache-bzip2 = ["dep:rupicard-commons-compress", "ruhtsjdk/scoped-cram-bzip2"]
 gkl-bgzf = ["jvm-free", "ruhtsjdk/scoped-bgzf", "dep:rupicard-zlib"]
@@ -22,8 +25,10 @@ htsjdk-libdeflate = ["gkl-bgzf"]
 rust-query = ["jvm-free"]
 rust-import = ["native-import-cli","dep:rugatk-genomicsdb"]
 default = ["genotype-jni", "htsjdk-jni"]
-jvm-free = ["native-import-cli", "native-genotypes", "dep:rupicard-zlib", "dep:rupicard-hipparchus", "dep:sha2"]
-htsjdk-jni = ["dep:jni", "native-genotypes"]
+jvm-free = ["cli-workers", "native-import-cli", "native-genotypes", "dep:rupicard-zlib", "dep:rupicard-hipparchus", "dep:sha2"]
+htsjdk-jni = ["cli-workers", "dep:jni", "native-genotypes"]
+# Both complete backends implement the read and feature index worker protocols.
+cli-workers = []
 native-genomicsdb = ["dep:ruhtsjdk", "dep:rugatk-genomicsdb"]
 native-import-cli = ["native-genomicsdb", "dep:rupicard-barclay", "dep:rupicard-jdk"]
 native-genotypes = ["ruhtsjdk/scoped-bgzf", "dep:commons-math", "dep:rupicard-core", "dep:rupicard-jdk", "dep:ruhtsjdk"]
@@ -31,16 +36,17 @@ genotype-jni = ["dep:jni"]
 jdk-math = ["dep:jni"]
 
 [dependencies]
-rupicard-hipparchus = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "40a6db07257df128def88e26320ce26f72ba46f9", optional = true }
-rupicard-commons-compress = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "40a6db07257df128def88e26320ce26f72ba46f9", optional = true }
+rupicard-hipparchus = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "7c0c773a74475bdf25c289653dc98f655732930a", optional = true }
+rupicard-commons-compress = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "7c0c773a74475bdf25c289653dc98f655732930a", optional = true }
 rugatk-genomicsdb = { path = "GenomicsDB", optional = true }
-commons-math = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "40a6db07257df128def88e26320ce26f72ba46f9", optional = true }
+commons-math = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "7c0c773a74475bdf25c289653dc98f655732930a", optional = true }
 jni = { version = "=0.21.1", optional = true, features = ["invocation"] }
-rupicard-barclay = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "40a6db07257df128def88e26320ce26f72ba46f9", optional = true }
-rupicard-core = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "40a6db07257df128def88e26320ce26f72ba46f9", optional = true }
-rupicard-jdk = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "40a6db07257df128def88e26320ce26f72ba46f9", optional = true }
-rupicard-zlib = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "40a6db07257df128def88e26320ce26f72ba46f9", optional = true }
-ruhtsjdk = { git = "https://github.com/BioCode-Commons/RuHTSJDK.git", rev = "d5ec2fa5c0678603eb8ef8859619fad76f9fdff2", optional = true }
+rupicard-barclay = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "7c0c773a74475bdf25c289653dc98f655732930a", optional = true }
+rupicard = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "7c0c773a74475bdf25c289653dc98f655732930a", optional = true }
+rupicard-core = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "7c0c773a74475bdf25c289653dc98f655732930a", optional = true }
+rupicard-jdk = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "7c0c773a74475bdf25c289653dc98f655732930a", optional = true }
+rupicard-zlib = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "7c0c773a74475bdf25c289653dc98f655732930a", optional = true }
+ruhtsjdk = { git = "https://github.com/BioCode-Commons/RuHTSJDK.git", rev = "5563b2dfc464fa73f5d683d6cee9b230d1bf9cd6", optional = true }
 sha2 = { version = "=0.10.9", optional = true }
 
 [[bin]]
@@ -66,9 +72,9 @@ required-features = ["native-genotypes"]
 [[bin]]
 name = "gatk-read-input"
 path = "src/main/rust/bridge/ReadInput.rs"
-required-features = ["htsjdk-jni"]
+required-features = ["cli-workers"]
 
 [[bin]]
 name="gatk-feature-index"
 path="src/main/rust/bridge/FeatureIndex.rs"
-required-features=["htsjdk-jni"]
+required-features=["cli-workers"]

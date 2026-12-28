@@ -7,7 +7,7 @@ use ruhtsjdk::htsjdk::{
     variant::{variantcontext::VariantContext, vcf::{VCFFileReader, VCFReader}},
     tribble::{
         index::{Index, IndexFactory},
-        readers::TabixReader,
+        readers::TabixReader, CloseableTribbleIterator, Feature,
     },
 };
 use std::{
@@ -33,6 +33,21 @@ pub(crate) fn queryVariants<'a>(
     reader: &'a mut VCFFileReader,
     intervals: &'a [SimpleInterval],
 ) -> impl Iterator<Item = std::io::Result<VariantContext>> + 'a {
+    queryFeatures(reader, intervals, |r, q| {
+        r.query(q.getContig(), q.getStart(), q.getEnd())
+    })
+}
+
+/// Keep the reader borrowed between intervals for every supported Tribble codec.
+pub(crate) fn queryFeatures<'a, R: ?Sized, F: Feature + 'a>(
+    reader: &'a mut R,
+    intervals: &'a [SimpleInterval],
+    query: impl for<'b> Fn(
+        &'b mut R,
+        &SimpleInterval,
+    ) -> std::io::Result<Box<dyn CloseableTribbleIterator<F> + 'b>>
+    + 'a,
+) -> impl Iterator<Item = std::io::Result<F>> + 'a {
     use std::{
         cell::Cell,
         future::{poll_fn, Future},
@@ -44,12 +59,10 @@ pub(crate) fn queryVariants<'a>(
     let mut producer = Box::pin(async move {
         let mut previous = None;
         for interval in intervals {
-            let mut cursor = reader.query(
-                interval.getContig(), interval.getStart(), interval.getEnd(),
-            )?;
+            let mut cursor = query(reader, interval)?;
             for result in cursor.by_ref() {
                 let record = result?;
-                if !featureIsNovel(previous, record.getContig(), record.getStart(), record.getEnd()) {
+                if !featureIsNovel(previous, record.getContig().unwrap_or_default(), record.getStart(), record.getEnd()) {
                     continue;
                 }
                 let mut next = Some(record);

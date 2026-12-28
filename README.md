@@ -2,7 +2,7 @@
 
 RuGATK is an incremental Rust port of [GATK 4.7.0.0](https://github.com/broadinstitute/gatk/tree/0cde69eed30339f5978cbb1ac6e5cf3662f9e1f8). Rust sources follow the upstream package directories and class names. Run `gatk-rs --list` for the commands with a Rust implementation.
 
-The JVM-free launcher lists the registered commands by group with `RUGATK_BACKEND=jvm-free python3 gatk --list`. For a plain list of command names use `gatk-rs --list`. The list describes the local implementation and covers a subset of GATK options.
+With only the standalone release installed in `target/jvm-free/release`, use `python3 gatk --list` to list local commands by group. If a JAR, wrapper, or another backend is installed, select the standalone release explicitly with `RUGATK_BACKEND=jvm-free python3 gatk --list`. For a plain list of command names use `gatk-rs --list`. The list describes the local implementation and covers a subset of GATK options.
 
 `DetermineGermlineContigPloidy`, `GermlineCNVCaller` and `PostprocessGermlineCNVCalls` use the original GATK Python resources and require a compatible Python environment with gcnvkernel 0.9. Their help text comes from GATK 4.7.0.0 and includes options that are still being ported. Support for HaplotypeCaller assembly regions and structural variant k-mers is at the library level.
 
@@ -10,7 +10,7 @@ The JVM-free launcher lists the registered commands by group with `RUGATK_BACKEN
 
 For a ported Java class, replace `src/main/java` with `src/main/rust` and `.java` with `.rs`. Keep the package path, file stem and capitalization. Preserve upstream method names, including acronyms such as `BaseUtils.basesToIUPAC`. For overloads, use the Java parameter types to identify each Rust implementation in its source comment. Constructors use `new` and Rust trait methods follow the trait signature. Existing Rust aliases can name the same implementation. CLI options and external file formats retain their upstream spelling. Some earlier ports still use Rust-style names.
 
-The native `IndexFeatureFile` command supports local paths and the default codecs in the pinned release. It uses the original HTSJDK index creators and writers. The Rust GATK codecs implement the feature locations consumed when building an index.
+The native `IndexFeatureFile` command supports local paths and the default codecs in the pinned release. The standalone build uses RuHTSJDK index creators and writers. The JNI worker uses the original HTSJDK. The Rust GATK codecs implement the feature locations consumed when building an index.
 
 The Rust backend includes the `ReblockGVCF` command. The library implements parts of HaplotypeCaller, including assembly, read realignment, PairHMM likelihoods, DRAGstr scoring and per-event genotyping. The complete HaplotypeCaller command is still under development. Build the bridge to extract the pinned third-party classes and native libraries from GATK 4.7.0.0.
 
@@ -25,6 +25,14 @@ cargo build --release --locked --target-dir target/jvm-free --bin gatk-rs \
   --no-default-features --features jvm-free,apache-bzip2,rugatk-genomicsdb/fast-deflate,rugatk-genomicsdb/fast-inflate
 RUGATK_BACKEND=jvm-free python3 gatk --list
 ```
+
+Add `native-picard` to the feature list to include the commands that RuPicard registers as native. Use `--bins --lib` in place of `--bin gatk-rs` to build the library and standalone workers, including `gatk-read-input` and `gatk-feature-index`. The default Cargo build retains JNI compatibility. Both preview features require `--no-default-features` and cannot be combined with JNI features.
+
+Add `preview-file-tools` to the standalone feature list above to enable three commands still under validation.
+
+- `HtsgetReader` downloads ordered blocks from an htsget service. Use trusted endpoints and tickets only. Unsupported ticket encodings can return exit code 69.
+- `DownsampleByDuplicateSet` expects consecutive families sorted by numeric MI tag and writes SAM or BAM. Multiple unsorted inputs and CRAM output are unsupported.
+- `ExampleMultiFeatureWalker` prints local VCF and interval list records in coordinate order. Interval queries require indexes. Other recognized codecs return exit code 69.
 
 This backend runs local commands with selected options and has no Java fallback. Set `RUGATK_BIN` to select a different executable. The [GenomicsDB subset](GenomicsDB/README.md) covers new local germline workspaces with one or more interval partitions and joint genotyping. It uses Rust implementations of the storage and query operations.
 
@@ -49,6 +57,10 @@ The local Spark commands cover selected inputs and options, including `CalcMetad
 On Linux x86-64, `BwaSpark` and `BwaAndMarkDuplicatesPipelineSpark` use the same library with `bwa-index` and `htsjdk-libdeflate` enabled. Local execution supports BAM splits with or without an SBI sidecar and multiple output reducers. Use queryname-sorted input for paired reads. Set `RUGATK_BWA_INDEX_SHA256` to the SHA-256 recorded when a trusted producer built the exact index image with gatk-bwamem-jni 1.0.4. The native reader trusts the image contents, so do not derive this setting from an untrusted download. The CLI verifies a sealed in-memory copy before opening it. Allow additional memory for the image.
 
 Local Spark read output uses the Hadoop umask (default `022`). Set `--conf spark.hadoop.fs.permissions.umask-mode=077` for private BAM files and indexes.
+
+The optional `--no-default-features --features preview-cloud-tools` build adds two file transfer commands. Their help pages show the upstream options. `FuncotatorDataSourceDownloader` uses HTTPS to download one of four public GATK 4.7.0.0 archives to a local path and can verify SHA-256 with `--validate-integrity`. Automatic extraction, private objects, requester-pays billing and GCS retry settings are unavailable. A failed transfer can leave a partial file.
+
+`ParallelCopyGCSDirectoryIntoHDFSSpark` provides chunked reads and ordered concatenation through the Rust library’s `run_with_filesystems` entry point. Applications supply `CloudStorage` and `HadoopFileSystem` implementations. The standalone CLI validates arguments and exits with status 69 when the transfer needs these providers.
 
 For `CompareReferences` in `FULL_ALIGNMENT` mode, set `RUGATK_MUMMER_DIR` to the absolute directory containing `nucmer`, `delta-filter` and `show-snps` from the MUMmer 4.0.0rc1 distribution bundled with GATK 4.7.0.0.
 

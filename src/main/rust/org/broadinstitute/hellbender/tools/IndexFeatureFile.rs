@@ -1,4 +1,5 @@
-//! IndexFeatureFile from GATK 4.7.0.0. The release HTSJDK IndexFactory creates and writes the index.
+//! IndexFeatureFile from GATK 4.7.0.0. Both backends use their IndexFactory
+//! directly and accept the same single-tool worker arguments.
 #![allow(non_snake_case)]
 use std::process::ExitCode;
 #[cfg(not(feature = "jvm-free"))]
@@ -440,6 +441,18 @@ mod native {
 }
 #[cfg(feature = "htsjdk-jni")]
 pub use native::worker_os;
+
+// Keep the dedicated JNI worker available in the compatibility build,
+// including when both backends are compiled into the same package.
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+pub fn worker_os(args: &[std::ffi::OsString]) -> ExitCode {
+    run_cli_os(args)
+}
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+pub fn worker(args: &[String]) -> ExitCode {
+    run_cli_os(args)
+}
 
 #[cfg(feature = "htsjdk-jni")]
 pub fn worker(args: &[String]) -> ExitCode {

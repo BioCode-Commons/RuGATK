@@ -158,7 +158,7 @@ fn pipe_input<T>(
     Ok(value)
 }
 
-#[cfg(not(feature = "htsjdk-jni"))]
+#[cfg(not(any(feature = "htsjdk-jni", feature = "jvm-free")))]
 pub(crate) fn external_read_status(
     tool: &str,
     args: &[String],
@@ -173,7 +173,7 @@ pub(crate) fn external_read_status(
         .status()
         .map_err(|e| e.to_string())
 }
-#[cfg(not(feature = "htsjdk-jni"))]
+#[cfg(not(any(feature = "htsjdk-jni", feature = "jvm-free")))]
 pub(crate) fn external_read_tool(tool: &str, args: &[String]) -> Result<(), String> {
     let status = external_read_status(tool, args)?;
     if status.success() {

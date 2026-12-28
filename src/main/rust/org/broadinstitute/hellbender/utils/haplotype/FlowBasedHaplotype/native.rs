@@ -15,26 +15,37 @@ pub(crate) struct FlowBasedHaplotype {
     pub flowOrderArray: Vec<u8>,
     pub length: i32,
     flow2base: Vec<i32>,
-    start: i32,
-    cigar: Cigar,
+    alignment: Option<(i32, Cigar)>,
 }
 impl FlowBasedHaplotype {
     pub fn new(hap: &RegionHaplotype, flowOrder: &str) -> HtsResult<Self> {
-        let key = baseArrayToKey(&hap.bases, flowOrder)?;
+        let mut result = Self::fromBases(&hap.bases, flowOrder)?;
+        result.alignment = Some((
+            hap.genomeLocation.getStart(),
+            converted(Ok(hap.cigar.clone()))?,
+        ));
+        Ok(result)
+    }
+
+    /// FASTA haplotypes have neither a genomic interval nor an alignment.
+    pub fn fromBases(bases: &[u8], flowOrder: &str) -> HtsResult<Self> {
+        let key = baseArrayToKey(bases, flowOrder)?;
         let flow2base = getKeyToBase(&key)?;
         let flowOrderArray = flowOrder.bytes().cycle().take(key.len()).collect();
         Ok(Self {
             key,
             flowOrderArray,
-            length: hap.bases.len() as i32,
+            length: bases.len() as i32,
             flow2base,
-            start: hap.genomeLocation.getStart(),
-            cigar: converted(Ok(hap.cigar.clone()))?,
+            alignment: None,
         })
     }
 
     pub fn readIndex(&self, pos: i32) -> i32 {
-        getReadIndexForReferenceCoordinate(self.start, &self.cigar, pos).map_or(-1, |pair| pair.0)
+        self.alignment
+            .as_ref()
+            .and_then(|(start, cigar)| getReadIndexForReferenceCoordinate(*start, cigar, pos))
+            .map_or(-1, |pair| pair.0)
     }
 
     pub fn findLeftClipping(&self, bases: i32) -> usize {

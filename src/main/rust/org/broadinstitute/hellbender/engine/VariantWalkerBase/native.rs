@@ -83,14 +83,18 @@ pub(crate) fn featureTagName(raw: &str) -> &str {
 
 // Barclay renders explicitly supplied values before all defaults. The
 // FeatureInput display includes the tag's name in addition to the tagged key.
-fn getCommandLine(
+pub(crate) fn getCommandLine(
     args: &ParsedArguments<'_>,
     tool: &str,
     options: &[(&str, Option<&str>)],
 ) -> HtsResult<String> {
     let mut command = tool.to_owned();
     let mut defaults = Vec::new();
-    for &(name, default) in options.iter().chain(std::iter::once(&("variant", None))) {
+    // MultiVariantWalker declares variant before the VariantWalkerBase
+    // output interval mode. Preserve the ordering of both explicit options.
+    let outputMode = (tool == "FilterAlignmentArtifacts")
+        .then_some(("variant-output-filtering", None));
+    for (name, default) in options.iter().copied().chain([("variant", None)]).chain(outputMode) {
         if !args.has(name) {
             defaults.push((name, default));
             continue;
@@ -112,6 +116,12 @@ fn getCommandLine(
         }
         for (value, tag) in supplied.into_iter().flatten().chain(ordered) {
             // Barclay keeps the separator for a cleared scalar FeatureInput.
+            if tool == "FilterAlignmentArtifacts" && value == "null"
+                && matches!(name, "variant-output-filtering" | "bam-output")
+            {
+                command.push(' ');
+                continue;
+            }
             if tool == "ScoreVariantAnnotations" && name == "snp-key" && value == "null" {
                 command.push(' ');
                 continue;
@@ -130,6 +140,25 @@ fn getCommandLine(
             }
             command.push(' ');
             match name {
+                "drop-ratio" | "seed-split-factor" | "min-aligner-score-difference-per-base"
+                | "min-mismatch-difference-per-base" if tool == "FilterAlignmentArtifacts" => {
+                    let number = double::parseDouble(&JStr::from(value.as_str()))
+                        .map_err(|e| Failure(1, e.to_string()))?;
+                    command.push_str(&double::toString(number));
+                }
+                "max-reasonable-fragment-length" | "num-regular-contigs"
+                | "minimum-seed-length" | "kmer-size" | "indel-start-tolerance"
+                    if tool == "FilterAlignmentArtifacts" => {
+                    let number = rupicard_jdk::java::lang::integer::parseInt(&JStr::from(value.as_str()))
+                        .map_err(|e| Failure(1, e.to_string()))?;
+                    command.push_str(&number.to_string());
+                }
+                "output" if tool == "FilterAlignmentArtifacts" => {
+                    command.push_str(value);
+                    if let Some(t) = &tag {
+                        command.push_str(&t.getDisplayString(""));
+                    }
+                }
                 "variant" => {
                     command.push_str(value);
                     if let Some(t) = &tag {
@@ -180,11 +209,20 @@ fn getCommandLine(
             }
         }
     }
+    // RequiredReadInputArgumentCollection declares input on the subclass.
+    // Barclay visits it before ReadInputArgumentCollection's two fields.
+    let validation = ("read-validation-stringency", Some("SILENT"));
+    let input = ("input", None);
+    let (first, second) = if tool == "FilterAlignmentArtifacts" {
+        (input, validation)
+    } else {
+        (validation, input)
+    };
     defaults.extend([
         ("intervals", None), ("exclude-intervals", None), ("interval-set-rule", Some("UNION")),
         ("interval-padding", Some("0")), ("interval-exclusion-padding", Some("0")),
-        ("interval-merging-rule", Some("ALL")), ("read-validation-stringency", Some("SILENT")),
-        ("input", None), ("read-index", None), ("reference", None), ("sequence-dictionary", None), ("seconds-between-progress-updates", Some("10.0")),
+        ("interval-merging-rule", Some("ALL")), first,
+        second, ("read-index", None), ("reference", None), ("sequence-dictionary", None), ("seconds-between-progress-updates", Some("10.0")),
         ("disable-sequence-dictionary-validation", Some("false")),
         ("create-output-bam-index", Some("true")), ("create-output-bam-md5", Some("false")),
         ("output-cram-version", Some("3.1")), ("create-output-variant-index", Some("true")),
@@ -225,14 +263,21 @@ pub(crate) fn getDefaultToolVCFHeaderLines(
 ) -> HtsResult<()> {
     if enabled(args, "add-output-vcf-command-line", true) {
         let command = getCommandLine(args, tool, options)?;
-        let mut fields = VCFHeaderFields::new();
-        fields.insert("ID", tool);
-        fields.insert("CommandLine", command.as_str());
-        fields.insert("Version", "4.7.0.0");
-        fields.insert("Date", getDateTimeForDisplay()?);
-        lines.push(VCFHeaderLine::new("source", tool).map_err(internal)?.into());
-        lines.push(VCFSimpleHeaderLine::fromFields("GATKCommandLine", fields).map_err(internal)?.into());
+        addCommandLine(lines, tool, &command)?;
     }
+    Ok(())
+}
+
+pub(crate) fn addCommandLine(
+    lines: &mut Vec<VCFMetadataLine>, tool: &str, command: &str,
+) -> HtsResult<()> {
+    let mut fields = VCFHeaderFields::new();
+    fields.insert("ID", tool);
+    fields.insert("CommandLine", command);
+    fields.insert("Version", "4.7.0.0");
+    fields.insert("Date", getDateTimeForDisplay()?);
+    lines.push(VCFHeaderLine::new("source", tool).map_err(internal)?.into());
+    lines.push(VCFSimpleHeaderLine::fromFields("GATKCommandLine", fields).map_err(internal)?.into());
     Ok(())
 }
 

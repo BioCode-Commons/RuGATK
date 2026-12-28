@@ -136,3 +136,69 @@ impl MultiVariantWalkerGroupedByOverlap {
         }
     }
 }
+
+#[cfg(all(feature = "jvm-free", feature = "bwa-index", feature = "gkl-bgzf", not(feature = "htsjdk-jni"), target_os = "linux", target_arch = "x86_64"))]
+mod bounds {
+    use super::*;
+    use crate::variant_walker_base_native::internal;
+    use ruhtsjdk::htsjdk::samtools::util::{Locatable, OverlapDetector};
+// Borrow contig names for the detector's input and one-base lookups.
+// The detector owns its index and retains only integer identifiers.
+struct Span<'a> {
+    contig: &'a str,
+    start: i32,
+    end: i32,
+}
+
+impl Locatable for Span<'_> {
+    fn getContig(&self) -> Option<&str> { Some(self.contig) }
+    fn getStart(&self) -> i32 { self.start }
+    fn getEnd(&self) -> i32 { self.end }
+}
+
+/// Shared by MultiVariantWalkerGroupedByOverlap and GroupedOnStart.
+pub(crate) struct StartIntervals(Option<OverlapDetector<usize>>);
+
+impl StartIntervals {
+    pub(crate) fn new(intervals: Option<&[SimpleInterval]>) -> HtsResult<Self> {
+        let Some(intervals) = intervals else { return Ok(Self(None)) };
+        let mut detector = OverlapDetector::new(0, 0);
+        for (id, interval) in intervals.iter().enumerate() {
+            let span = Span {
+                contig: interval.getContig(),
+                start: interval.getStart(),
+                end: interval.getEnd(),
+            };
+            detector.addLhs(id, &span).map_err(internal)?;
+        }
+        Ok(Self(Some(detector)))
+    }
+
+    pub(crate) fn contains(&self, contig: &str, start: i32) -> bool {
+        self.0.as_ref().is_none_or(|detector| {
+            detector.overlapsAny(&Span { contig, start, end: start })
+        })
+    }
+
+    pub(crate) fn isWithinInterval(&self, vc: &VariantContext) -> bool {
+        self.contains(vc.getContig(), vc.getStart())
+    }
+}
+
+impl StartIntervals {
+    pub(crate) fn beforeTraverse(
+        args: &ParsedArguments<'_>,
+        intervals: &[SimpleInterval],
+    ) -> HtsResult<Self> {
+        // GATKTool.hasUserSuppliedIntervals() checks for null. When a
+        // supplied bound has no mapped intervals, the detector is empty.
+        let supplied = !intervals.is_empty() || !args.values("intervals").is_empty()
+            || !args.values("exclude-intervals").is_empty();
+        let startsOnly = enabled(args, "ignore-variants-starting-outside-interval", false);
+        Self::new((startsOnly && supplied).then_some(intervals))
+    }
+}
+
+}
+#[cfg(all(feature = "jvm-free", feature = "bwa-index", feature = "gkl-bgzf", not(feature = "htsjdk-jni"), target_os = "linux", target_arch = "x86_64"))]
+pub(crate) use bounds::StartIntervals;

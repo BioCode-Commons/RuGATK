@@ -49,6 +49,34 @@ pub(crate) struct ReadsPathDataSource<'a> {
 
 impl<'a> ReadsPathDataSource<'a> {
     pub(crate) fn new(args: &'a ParsedArguments<'_>, ref_path: Option<&Path>) -> HtsResult<Self> {
+        Self::open(args, ref_path, false)
+    }
+
+    pub(crate) fn open(args: &'a ParsedArguments<'_>, ref_path: Option<&Path>, nullable_cram: bool) -> HtsResult<Self> {
+        Self::newWithReader(args, ref_path, |source, input, index| {
+            open_source(
+                source,
+                input,
+                index,
+                ref_path,
+                match args.get("read-validation-stringency") {
+                    // The CRAM decoder accepts an explicitly cleared policy,
+                    // while the BAM reader rejects it at construction.
+                    Some("null") if nullable_cram && source.isCram() => "SILENT",
+                    Some(value) => value,
+                    None => "SILENT",
+                },
+                args.get("disable-bam-index-caching") != Some("true"),
+                args.get("verbosity") != Some("ERROR"),
+            )
+        })
+    }
+
+    pub(crate) fn newWithReader(
+        args: &'a ParsedArguments<'_>,
+        ref_path: Option<&Path>,
+        open: impl Fn(&HtsPath, &str, Option<&str>) -> HtsResult<FactorySamReader<'static>>,
+    ) -> HtsResult<Self> {
         let inputs = args.values("input");
         let indices = args.values("read-index");
         let sources = inputs
@@ -68,15 +96,7 @@ impl<'a> ReadsPathDataSource<'a> {
         let mut readers = Vec::with_capacity(sources.len());
         let mut headers = Vec::with_capacity(sources.len());
         for (i, source) in sources.iter().enumerate() {
-            let reader = open_source(
-                source,
-                &inputs[i],
-                indices.get(i).map(String::as_str),
-                ref_path,
-                args.get("read-validation-stringency").unwrap_or("SILENT"),
-                args.get("disable-bam-index-caching") != Some("true"),
-                args.get("verbosity") != Some("ERROR"),
-            )?;
+            let reader = open(source, &inputs[i], indices.get(i).map(String::as_str))?;
             headers.push(
                 reader
                     .getSharedFileHeader()
@@ -173,6 +193,55 @@ impl<'a> ReadsPathDataSource<'a> {
         Ok(())
     }
 
+    /// ReadsPathDataSource.query for multiple BAMs. The same readers and
+    /// merger stay open for the next site. Never deduplicate equal paths:
+    /// each contributes a separate sorted stream and its own RG/PG mapping.
+    #[cfg(all(feature = "jvm-free", feature = "bwa-index", feature = "gkl-bgzf",
+              not(feature = "htsjdk-jni"), target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn queryMerged(
+        &mut self,
+        interval: &crate::simple_interval::SimpleInterval,
+    ) -> HtsResult<MergingSamRecordIterator<'_>> {
+        let merger = self.merger.as_ref().ok_or("Missing header merger")?;
+        let mut missing = String::new();
+        for (reader, file) in self.readers.iter().zip(&self.sources) {
+            if !reader.hasIndex() {
+                let file = std::path::absolute(file.toPath().map_err(input_error)?).map_err(input_error)?;
+                missing.push_str(&format!("\nsamtools index {}", file.display()));
+            }
+        }
+        if !missing.is_empty() {
+            return Err(input_error(format!(
+                "Cannot query reads data source by interval unless all files are indexed\nPlease index all input files:\n{missing}\n"
+            )));
+        }
+        let mut streams = Vec::with_capacity(self.readers.len());
+        for (i, (reader, header)) in self.readers.iter_mut().zip(&self.headers).enumerate() {
+            // getIntervalsOverlappingReader uses the local sequence index
+            // and ignores a query extending beyond that reader's contig.
+            let Some(seq) = header.getSequenceDictionary().getSequence(interval.getContig()) else {
+                continue;
+            };
+            if interval.getEnd() > seq.getSequenceLength() {
+                continue;
+            }
+            let query = QueryInterval::new(seq.getSequenceIndex(), interval.getStart(), interval.getEnd())
+                .map_err(input_error)?;
+            let records = reader.queryOverlapping(&[query]).map_err(|err| {
+                if let Some(index) = self.indices.get(i).and_then(|p| HtsPath::new(p).ok()) {
+                    if let Ok(path) = index.toPath() {
+                        if let Some(failure) = crate::indexed_bam_source::missingIndexError(path, &err) {
+                            return failure;
+                        }
+                    }
+                }
+                crate::queryname_sam::reader_error(err)
+            })?;
+            streams.push((Arc::clone(header), records));
+        }
+        MergingSamRecordIterator::new(merger, streams, true).map_err(bad_record)
+    }
+
     // Consume the readers in a single pass. The merged header remains available
     // for output metadata, including dictionary and sample validation.
     pub(crate) fn traverse<T>(
@@ -210,6 +279,22 @@ impl<'a> ReadsPathDataSource<'a> {
         pre: impl Fn(&mut SAMRecord) -> HtsResult<()> + Copy,
         apply: impl Fn(&mut T, SAMRecord) -> HtsResult<()> + Copy,
     ) -> HtsResult<u64> {
+        self.traverse_until(regions, unmapped, filters, count, pre, apply, |_, _| false)
+    }
+
+    /// PartialReadWalker exits on the next accepted record. Stop both the
+    /// current iterator and any pending unmapped pass before closing readers.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn traverse_until<T>(
+        &mut self,
+        regions: &[QueryInterval],
+        unmapped: bool,
+        filters: &mut [Predicate<'_>],
+        count: &mut T,
+        pre: impl Fn(&mut SAMRecord) -> HtsResult<()> + Copy,
+        apply: impl Fn(&mut T, SAMRecord) -> HtsResult<()> + Copy,
+        stop: impl Fn(&T, &SAMRecord) -> bool + Copy,
+    ) -> HtsResult<u64> {
         let Self {
             readers,
             indices,
@@ -235,11 +320,11 @@ impl<'a> ReadsPathDataSource<'a> {
                     if e.className() == "htsjdk.samtools.SAMFormatException" {
                         return crate::queryname_sam::reader_error(e);
                     }
-                    if let Some(index) = indices.get(i) {
-                        if !index.contains("://") && !Path::new(index).exists() {
-                            return bad_record(format!(
-                                "htsjdk.samtools.util.RuntimeIOException: {index}"
-                            ));
+                    if let Some(index) = indices.get(i).and_then(|raw| HtsPath::new(raw).ok()) {
+                        if let Ok(path) = index.toPath() {
+                            if let Some(failure) = crate::indexed_bam_source::missingIndexError(path, &e) {
+                                return failure;
+                            }
                         }
                     }
                     bad_record(e)
@@ -266,14 +351,20 @@ impl<'a> ReadsPathDataSource<'a> {
             if streams.is_empty() {
                 continue;
             }
-            if let Some(merger) = merger.as_ref() {
+            let (seen, done) = if let Some(merger) = merger.as_ref() {
                 // Merge before filtering. HTSJDK translates colliding RG and PG
                 // IDs and maps both read and mate coordinates to the merged header.
                 let merged =
                     MergingSamRecordIterator::new(merger, streams, true).map_err(bad_record)?;
-                total += traverse(merged, &mut filter, already_checked, count, pre, apply)?;
+                traverse(merged, &mut filter, already_checked, count, pre, apply, stop)?
             } else if let Some((_, records)) = streams.pop() {
-                total += traverse(records, &mut filter, already_checked, count, pre, apply)?;
+                traverse(records, &mut filter, already_checked, count, pre, apply, stop)?
+            } else {
+                continue;
+            };
+            total += seen;
+            if done {
+                break;
             }
         }
         for reader in readers {

@@ -600,13 +600,26 @@ impl FlowFeatureMapper {
         order: &[u8],
     ) -> f64 {
         let first = order[read.start % order.len()];
+        Self::computeLikelihoodLocalFlows(read, key, length, order, first, read.start..read.end)
+    }
+
+    /// A reversed synthesis read visits its matrix columns in reverse.
+    /// Preserve the order of additions without transposing the matrix.
+    pub(crate) fn computeLikelihoodLocalFlows(
+        read: &ClippedRead<'_>,
+        key: &[i32],
+        length: usize,
+        order: &[u8],
+        first: u8,
+        flows: impl Iterator<Item = usize>,
+    ) -> f64 {
         let start = order
             .iter()
             .take(key.len())
             .position(|&base| base == first)
             .unwrap_or(0);
         let mut result = 0.;
-        for (flow, &n) in (read.start..read.end).zip(key.iter().take(length).skip(start)) {
+        for (flow, &n) in flows.zip(key.iter().take(length).skip(start)) {
             let prob = read.getProb(flow, (n & 255) as usize);
             result += log10(if prob.abs() <= f64::from_bits(1) {
                 0.0001

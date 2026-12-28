@@ -45,11 +45,6 @@ impl MultiVariantWalker {
             .map_err(user)?
             .map(ReferenceContext::new)
             .transpose()?;
-        let validate = !enabled(args, "disable-sequence-dictionary-validation", false);
-        let limited = args.has("intervals") || args.has("exclude-intervals");
-        let mut seen = HashSet::new();
-        let mut readers = Vec::new();
-        let mut headers = Vec::new();
         let dict = sequences(master)?;
         let reference = context
             .as_ref()
@@ -57,6 +52,41 @@ impl MultiVariantWalker {
             .transpose()?
             .map(sequences)
             .transpose()?;
+        let (readers, headers) = Self::openInputs(args, Some(dict), reference, None, None)?;
+        if let Some(context) = context {
+            context.close()?;
+        }
+        Self::withInputs(args, master, readers, headers)
+    }
+
+    #[cfg(all(feature = "jvm-free", feature = "bwa-index", feature = "gkl-bgzf", not(feature = "htsjdk-jni"), target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn newWithReads(
+        args: &ParsedArguments,
+        master: Option<&SAMSequenceDictionary>,
+        reference: Option<&SAMSequenceDictionary>,
+        reads: &SAMSequenceDictionary,
+        has_cram: bool,
+        temp: Option<&std::path::Path>,
+    ) -> HtsResult<Self> {
+        let dict = master.map(sequences).transpose()?;
+        let (readers, headers) =
+            Self::openInputs(args, dict, reference.map(sequences).transpose()?, Some((reads, has_cram)), temp)?;
+        Self::withInputs(args, master.or(reference).unwrap_or(reads), readers, headers)
+    }
+
+    fn openInputs(
+        args: &ParsedArguments,
+        dict: Option<Vec<(String, i32)>>,
+        reference: Option<Vec<(String, i32)>>,
+        reads: Option<(&SAMSequenceDictionary, bool)>,
+        temp: Option<&std::path::Path>,
+    ) -> HtsResult<(Vec<VCFFileReader>, Vec<VCFHeader>)> {
+        let validate = !enabled(args, "disable-sequence-dictionary-validation", false);
+        let limited = args.has("intervals") || args.has("exclude-intervals");
+        let mut seen = HashSet::new();
+        let mut readers = Vec::new();
+        let mut headers = Vec::new();
+        let mut features = Vec::new();
         for name in getDrivingVariantPaths(args) {
             let input = HtsPath::new(name).map_err(user)?;
             let path = input.toPath().map_err(user)?;
@@ -73,6 +103,14 @@ impl MultiVariantWalker {
                     input.getURI()
                 )));
             }
+            // FeatureManager checks the input before discovering codecs. The
+            // first discovery needs a temporary file for AnnotatedIntervalCodec.
+            if readers.is_empty() && temp.is_some_and(|dir| !dir.is_dir()) {
+                return Err(exception(
+                    "org.broadinstitute.hellbender.exceptions.GATKException",
+                    "Unable to automatically instantiate codec org.broadinstitute.hellbender.utils.codecs.AnnotatedIntervalCodec",
+                ));
+            }
             let mut reader = VCFFileReader::withRequirement(path, false)
                 .map_err(|e| featureReaderError(path, e))?;
             if limited && !reader.isQueryable().map_err(user)? {
@@ -81,16 +119,16 @@ impl MultiVariantWalker {
             let mut header = reader.getFileHeader().clone();
             if let Some(d) = header.getSequenceDictionary().map_err(user)? {
                 if validate {
-                    let features = sequences(&d)?;
-                    validateDictionaries(
-                        "master sequence dictionary",
-                        &dict,
-                        "features",
-                        &features,
-                        false,
-                    )?;
-                    if let Some(reference) = &reference {
-                        validateDictionaries("reference", reference, "features", &features, false)?;
+                    if reads.is_some() {
+                        features.push(sequences(&d)?);
+                    } else {
+                        let features = sequences(&d)?;
+                        if let Some(dict) = &dict {
+                            validateDictionaries("master sequence dictionary", dict, "features", &features, false)?;
+                        }
+                        if let Some(reference) = &reference {
+                            validateDictionaries("reference", reference, "features", &features, false)?;
+                        }
                     }
                 }
                 header.setSequenceDictionary(&d).map_err(internal)?;
@@ -98,9 +136,21 @@ impl MultiVariantWalker {
             headers.push(header);
             readers.push(reader);
         }
-        if let Some(context) = context {
-            context.close()?;
+        if let Some((reads, has_cram)) = reads.filter(|_| validate) {
+            let headers = crate::gatk_tool_native::InputHeaders::reads_and_features(dict, reference, reads, has_cram)?;
+            let dictionaries = features.iter().map(Vec::as_slice).collect::<Vec<_>>();
+            headers.validate_sequence_dictionaries(None, &dictionaries)?;
         }
+        Ok((readers, headers))
+    }
+
+    fn withInputs(
+        args: &ParsedArguments,
+        master: &SAMSequenceDictionary,
+        readers: Vec<VCFFileReader>,
+        mut headers: Vec<VCFHeader>,
+    ) -> HtsResult<Self> {
+        let limited = args.has("intervals") || args.has("exclude-intervals");
         let header = if headers.len() == 1 {
             headers.pop().ok_or("No variant input")?
         } else {
@@ -253,5 +303,68 @@ fn append_cause(message: &mut String, e: &(dyn std::error::Error + 'static)) {
     }
     if let Some(cause) = e.source() {
         append_cause(message, cause);
+    }
+}
+
+#[cfg(all(feature = "jvm-free", feature = "bwa-index", feature = "gkl-bgzf", not(feature = "htsjdk-jni"), target_os = "linux", target_arch = "x86_64"))]
+pub(crate) struct ReadTraversal(MultiVariantWalker);
+
+#[cfg(all(feature = "jvm-free", feature = "bwa-index", feature = "gkl-bgzf", not(feature = "htsjdk-jni"), target_os = "linux", target_arch = "x86_64"))]
+impl ReadTraversal {
+    pub(crate) fn new(
+        mut walker: MultiVariantWalker, createIndex: bool,
+    ) -> (Self, Option<SAMSequenceDictionary>) {
+        let dictionary = if walker.readers.len() == 1 {
+            let available = std::mem::take(&mut walker.dictionary);
+            createIndex.then_some(available)
+        } else {
+            createIndex.then(|| walker.dictionary.clone())
+        };
+        (Self(walker), dictionary)
+    }
+
+    pub(crate) fn getHeaderForVariants(&self) -> &VCFHeader {
+        self.0.getHeaderForVariants()
+    }
+
+    pub(crate) fn getTraversalIntervals(&self) -> &[SimpleInterval] {
+        self.0.getTraversalIntervals()
+    }
+
+    pub(crate) fn close(self) -> HtsResult<()> {
+        self.0.close()
+    }
+
+    pub(crate) fn traverse(
+        &mut self,
+        mut apply: impl FnMut(usize, VC) -> HtsResult<()>,
+    ) -> HtsResult<()> {
+        if self.0.readers.len() != 1 {
+            return self.0.traverseWithSource(apply);
+        }
+        // MultiVariantDataSource uses its source directly for one file. A
+        // merge would needlessly look up every contig, reorder failures,
+        // and hold all records with a shared start before dispatching any.
+        let reader = &mut self.0.readers[0];
+        if let Some(ranges) = self.0.ranges.as_deref().filter(|r| !r.is_empty()) {
+            // FeatureIntervalIterator.next loads the next novel feature
+            // before returning the current one, even across query boundaries.
+            let mut next = None;
+            for item in crate::feature_interval_iterator_native::queryVariants(reader, ranges) {
+                let vc = item.map_err(internal)?;
+                if let Some(current) = next.replace(vc) {
+                    apply(0, current)?;
+                }
+            }
+            if let Some(current) = next {
+                apply(0, current)?;
+            }
+            Ok(())
+        } else {
+            let mut cursor = reader.iterator().map_err(internal)?;
+            let result = cursor.by_ref().try_for_each(|item| apply(0, item.map_err(internal)?));
+            cursor.close();
+            result
+        }
     }
 }

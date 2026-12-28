@@ -455,6 +455,18 @@ pub mod count_bases_native;
 #[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/engine/ReadWalker/native.rs"]
 pub mod read_walker_native;
+#[cfg(all(feature = "preview-file-tools", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/engine/DuplicateSetWalker.rs"]
+pub(crate) mod duplicate_set_walker;
+#[cfg(all(feature = "preview-file-tools", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/consensus/MoleculeID.rs"]
+pub(crate) mod molecule_id;
+#[cfg(all(feature = "preview-file-tools", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/consensus/ReadsWithSameUMI.rs"]
+pub(crate) mod reads_with_same_umi;
+#[cfg(all(feature = "preview-file-tools", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/consensus/DownsampleByDuplicateSet.rs"]
+pub(crate) mod downsample_by_duplicate_set;
 #[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/tools/validation/CompareBaseQualities.rs"]
 pub mod compare_base_qualities;
@@ -589,6 +601,23 @@ mod htsjdk_io;
 pub mod get_pileup_summaries;
 #[path = "org/broadinstitute/hellbender/utils/Dirichlet.rs"]
 pub mod dirichlet;
+#[cfg(feature = "native-genotypes")]
+#[path = "org/broadinstitute/hellbender/utils/IntegrationUtils.rs"]
+pub mod integration_utils;
+#[cfg(feature = "native-genotypes")]
+#[path = "org/broadinstitute/hellbender/utils/KV.rs"]
+pub mod kv;
+#[path = "org/broadinstitute/hellbender/utils/SerializableConsumer.rs"]
+pub mod serializable_consumer;
+#[path = "org/broadinstitute/hellbender/utils/SerializableFunction.rs"]
+pub mod serializable_function;
+#[path = "org/broadinstitute/hellbender/utils/SerializablePredicate.rs"]
+pub mod serializable_predicate;
+#[path = "org/broadinstitute/hellbender/utils/SerializableSupplier.rs"]
+pub mod serializable_supplier;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/gvs/bigquery/BigQueryUtils.rs"]
+pub mod big_query_utils;
 #[path = "org/broadinstitute/hellbender/tools/walkers/genotyper/FRDBQDUtils.rs"]
 pub mod frdbqd_utils;
 #[path = "org/broadinstitute/hellbender/utils/IntervalUtils.rs"]
@@ -601,7 +630,7 @@ mod resource;
 #[cfg(any(feature = "jvm-free", feature = "jdk-math", feature = "htsjdk-jni"))]
 #[path = "org/broadinstitute/hellbender/utils/genotyper/LikelihoodMatrix.rs"]
 pub mod likelihood_matrix;
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "native-picard"))]
 #[path = "org/broadinstitute/hellbender/cmdline/PicardCommandLineProgramExecutor.rs"]
 pub mod picard_command_line_program_executor;
 #[path = "org/broadinstitute/hellbender/exceptions/PicardNonZeroExitException.rs"]
@@ -803,6 +832,11 @@ macro_rules! read_entry {
     ($module:ident, $tool:literal) => {
         pub mod $module {
             pub fn run(args: &[String]) -> Result<(), String> {
+                #[cfg(feature = "jvm-free")]
+                {
+                    crate::read_walker_native::run_command($tool, args).map_err(|e| e.1)
+                }
+                #[cfg(not(feature = "jvm-free"))]
                 crate::htsjdk_io::external_read_tool($tool, args)
             }
         }
@@ -818,6 +852,21 @@ read_entry!(flag_stat, "FlagStat");
 read_entry!(get_sample_name, "GetSampleName");
 #[cfg(all(not(feature = "htsjdk-jni"), feature = "jvm-free"))]
 pub use get_sample_name_native as get_sample_name;
+
+/// Keep worker arguments intact until the selected tool applies its own
+/// path and character conversion rules.
+#[cfg(feature = "jvm-free")]
+#[doc(hidden)]
+pub fn run_read_cli_os(tool: &str, args: &[std::ffi::OsString]) -> std::process::ExitCode {
+    let Some(run) = main_program::readTool(tool) else {
+        eprintln!("A USER ERROR has occurred: Unknown read tool {tool}");
+        return std::process::ExitCode::FAILURE;
+    };
+    if let Some(result) = main_program::namedRequest(tool, args) {
+        return variant_walker::native::report(result);
+    }
+    run(args)
+}
 
 /// Process exit codes for the read commands, including GATK user and runtime errors.
 pub fn run_read_cli(tool: &str, args: &[String]) -> std::process::ExitCode {
@@ -843,23 +892,18 @@ pub fn run_read_cli(tool: &str, args: &[String]) -> std::process::ExitCode {
         };
         gatk_tool::cli::run_with_args(kind, args)
     }
-    #[cfg(not(feature = "htsjdk-jni"))]
+    #[cfg(feature = "jvm-free")]
     {
-        #[cfg(feature = "jvm-free")]
-        if matches!(tool, "PrintReadsHeader" | "GetSampleName") {
-            let argv: Vec<_> = std::iter::once(tool)
-                .chain(args.iter().map(String::as_str))
-                .map(std::ffi::OsString::from)
-                .collect();
-            if let Some(status) = main_program::handleGlobalRequest(&argv) {
-                return status;
-            }
-            return if tool == "PrintReadsHeader" {
-                print_reads_header_native::run_os(&argv[1..])
-            } else {
-                get_sample_name_native::run_os(&argv[1..])
-            };
+        // These five commands already consume UTF-8 strings. Avoid copying
+        // every path into an OsString and converting it back in their walker.
+        if matches!(tool, "CountReads" | "CountBases" | "FlagStat" | "GetSampleName" | "PrintReadsHeader") {
+            return variant_walker::native::report(read_walker_native::run_command(tool, args));
         }
+        let args: Vec<_> = args.iter().map(std::ffi::OsString::from).collect();
+        run_read_cli_os(tool, &args)
+    }
+    #[cfg(not(any(feature = "htsjdk-jni", feature = "jvm-free")))]
+    {
         match htsjdk_io::external_read_status(tool, args) {
             Ok(s) => std::process::ExitCode::from(
                 s.code().and_then(|c| u8::try_from(c).ok()).unwrap_or(1),
@@ -1026,6 +1070,21 @@ mod user_exception;
 
 #[path = "org/broadinstitute/hellbender/utils/help/HelpConstants.rs"]
 pub mod help_constants;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/ClassUtils.rs"]
+pub mod class_utils;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/NativeUtils.rs"]
+pub mod native_utils;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/runtime/RuntimeUtils/native.rs"]
+pub mod runtime_utils_native;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/help/GATKHelpDoclet.rs"]
+pub mod gatk_help_doclet;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/help/GATKWDLDoclet.rs"]
+pub mod gatk_wdl_doclet;
 #[path = "org/broadinstitute/hellbender/cmdline/programgroups/CopyNumberProgramGroup.rs"]
 pub mod copy_number_program_group;
 #[path = "org/broadinstitute/hellbender/cmdline/programgroups/CoverageAnalysisProgramGroup.rs"]
@@ -1558,6 +1617,9 @@ pub mod script_executor;
 #[path = "org/broadinstitute/hellbender/utils/R/RScriptExecutor.rs"]
 pub mod r_script_executor;
 #[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/R/RScriptLibrary.rs"]
+pub mod r_script_library;
+#[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/utils/R/RScriptExecutorException.rs"]
 pub mod r_script_executor_exception;
 #[cfg(feature = "jvm-free")]
@@ -1819,6 +1881,15 @@ pub mod bwa_mem_index_cache;
 #[cfg(all(feature = "bwa-index", target_os = "linux", target_arch = "x86_64"))]
 #[path = "org/broadinstitute/hellbender/tools/BwaMemIndexImageCreator.rs"]
 pub mod bwa_mem_index_image_creator;
+#[cfg(all(feature = "jvm-free", feature = "bwa-index", feature = "gkl-bgzf", not(feature = "htsjdk-jni"), target_os = "linux", target_arch = "x86_64"))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/realignmentfilter/RealignmentArgumentCollection.rs"]
+pub mod realignment_argument_collection;
+#[cfg(all(feature = "jvm-free", feature = "bwa-index", feature = "gkl-bgzf", not(feature = "htsjdk-jni"), target_os = "linux", target_arch = "x86_64"))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/realignmentfilter/RealignmentEngine.rs"]
+pub mod realignment_engine;
+#[cfg(all(feature = "jvm-free", feature = "bwa-index", feature = "gkl-bgzf", not(feature = "htsjdk-jni"), target_os = "linux", target_arch = "x86_64"))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/realignmentfilter/FilterAlignmentArtifacts.rs"]
+pub mod filter_alignment_artifacts;
 #[cfg(feature = "jvm-free")]
 #[path = "bridge/BwaMemAlignment.rs"]
 pub mod bwa_mem_alignment;
@@ -3285,7 +3356,7 @@ pub mod chain_pruner;
 #[path = "org/broadinstitute/hellbender/tools/walkers/haplotypecaller/graphs/LowWeightChainPruner.rs"]
 pub mod low_weight_chain_pruner;
 
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 #[path = "org/broadinstitute/hellbender/tools/walkers/haplotypecaller/graphs/AdaptiveChainPruner.rs"]
 pub mod adaptive_chain_pruner;
 
@@ -3512,6 +3583,9 @@ pub mod print_distant_mates;
 #[path = "org/broadinstitute/hellbender/tools/FlowBasedArgumentCollection/native.rs"]
 pub(crate) mod flow_based_argument_collection_native;
 #[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/haplotypecaller/LikelihoodEngineArgumentCollection/native.rs"]
+pub(crate) mod likelihood_engine_argument_collection_native;
+#[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/utils/read/FlowBasedReadUtils/native.rs"]
 pub(crate) mod flow_based_read_utils_native;
 #[cfg(feature = "jvm-free")]
@@ -3526,6 +3600,18 @@ pub(crate) mod flow_feature_mapper;
 #[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/groundtruth/GroundTruthScorer.rs"]
 pub(crate) mod ground_truth_scorer;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/groundtruth/GroundTruthReadsBuilder.rs"]
+pub(crate) mod ground_truth_reads_builder;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/groundtruth/LocationTranslationException.rs"]
+pub(crate) mod location_translation_exception;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/groundtruth/AncestralContigLocationTranslator.rs"]
+pub(crate) mod ancestral_contig_location_translator;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/tools/walkers/groundtruth/SingleFileLocationTranslator.rs"]
+pub(crate) mod single_file_location_translator;
 #[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/utils/variant/writers/GVCFBlockCombiner/native.rs"]
 pub mod gvcf_block_combiner_native;
@@ -3850,6 +3936,12 @@ pub(crate) mod spark_command_line_program;
 #[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/engine/spark/GATKSparkTool.rs"]
 pub(crate) mod gatk_spark_tool;
+#[cfg(feature = "preview-cloud-tools")]
+#[path = "org/broadinstitute/hellbender/tools/spark/ParallelCopyGCSDirectoryIntoHDFSSpark.rs"]
+pub mod parallel_copy_gcs_directory_into_hdfs_spark;
+#[cfg(feature = "preview-cloud-tools")]
+#[path = "org/broadinstitute/hellbender/tools/funcotator/FuncotatorDataSourceDownloader.rs"]
+mod funcotator_data_source_downloader;
 #[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/engine/spark/datasources/ReadsSparkSource.rs"]
 pub(crate) mod reads_spark_source;
@@ -4280,6 +4372,9 @@ pub(crate) mod table_reader_native;
 #[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/engine/MultiFeatureWalker.rs"]
 mod multi_feature_walker;
+#[cfg(all(feature = "preview-file-tools", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/examples/ExampleMultiFeatureWalker.rs"]
+pub mod example_multi_feature_walker;
 #[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/tools/sv/DepthEvidenceSortMerger.rs"]
 mod depth_evidence_sort_merger;
@@ -4525,6 +4620,15 @@ pub(crate) mod flow_based_pair_hmm_native;
 #[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
 #[path = "org/broadinstitute/hellbender/tools/walkers/haplotypecaller/FlowBasedHMMEngine/native.rs"]
 pub(crate) mod flow_based_hmm_engine_native;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/haplotypecaller/AlleleLikelihoodWriter/native.rs"]
+pub(crate) mod allele_likelihood_writer_native;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/haplotypecaller/ConciseAlleleLikelihoodWriter/native.rs"]
+pub(crate) mod concise_allele_likelihood_writer_native;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/featuremapping/FlowPairHMMAlignReadsToHaplotypes/native.rs"]
+pub(crate) mod flow_pair_hmm_align_reads_to_haplotypes_native;
 #[cfg(all(feature = "jvm-free",not(feature = "htsjdk-jni")))]
 #[path = "org/broadinstitute/hellbender/tools/walkers/haplotypecaller/LongHomopolymerHaplotypeCollapsingEngine/native.rs"]
 pub(crate) mod long_homopolymer_haplotype_collapsing_engine_native;
@@ -4728,6 +4832,12 @@ pub mod process_controller_ack_result;
 #[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/utils/runtime/StreamingToolConstants.rs"]
 pub mod streaming_tool_constants;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/runtime/StreamingProcessController.rs"]
+pub mod streaming_process_controller;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/python/StreamingPythonScriptExecutor.rs"]
+pub mod streaming_python_script_executor;
 
 #[cfg(feature = "native-import-cli")]
 #[path = "org/broadinstitute/hellbender/cmdline/argumentcollections/OptionalFeatureInputArgumentCollection.rs"]
@@ -4764,6 +4874,22 @@ pub mod htsget_request_builder;
 #[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/tools/htsgetreader/HtsgetRequestField.rs"]
 pub mod htsget_request_field;
+
+#[cfg(all(feature = "preview-file-tools", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/utils/HttpUtils.rs"]
+pub mod http_utils;
+
+#[cfg(all(feature = "preview-file-tools", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/htsgetreader/HtsgetResponse.rs"]
+pub mod htsget_response;
+
+#[cfg(all(feature = "preview-file-tools", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/htsgetreader/HtsgetErrorResponse.rs"]
+pub mod htsget_error_response;
+
+#[cfg(all(feature = "preview-file-tools", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/HtsgetReader.rs"]
+pub mod htsget_reader;
 
 #[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/utils/UniqueIDWrapper.rs"]

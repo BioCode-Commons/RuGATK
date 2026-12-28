@@ -368,7 +368,8 @@ fn traverse<T, E: Display>(
     count: &mut T,
     pre: impl Fn(&mut SAMRecord) -> HtsResult<()>,
     apply: impl Fn(&mut T, SAMRecord) -> HtsResult<()>,
-) -> HtsResult<u64> {
+    stop: impl Fn(&T, &SAMRecord) -> bool,
+) -> HtsResult<(u64, bool)> {
     let mut total = 0;
     for record in reads {
         let mut read = record.map_err(bad_record)?;
@@ -377,6 +378,9 @@ fn traverse<T, E: Display>(
         if !filter.test(&read)? {
             continue;
         }
+        if stop(count, &read) {
+            return Ok((total, true));
+        }
         // ReadWalker.getReadInterval checks the alignment even if every
         // filter is disabled. These tools do not consume a reference context.
         if !already_checked && wellformed::mapped(&read) {
@@ -384,7 +388,7 @@ fn traverse<T, E: Display>(
         }
         apply(count, read)?;
     }
-    Ok(total)
+    Ok((total, false))
 }
 
 /// Open one local alignment source; each call creates an independent
@@ -471,9 +475,9 @@ fn open_source(
                     if io.kind() == std::io::ErrorKind::NotFound)
                 && matches!(index.try_exists(), Ok(false))
             {
+                let cause = format!("java.io.FileNotFoundException: {} (No such file or directory)", index.display());
                 return bad_record(format!(
-                    "htsjdk.samtools.util.RuntimeIOException: java.io.FileNotFoundException: {} (No such file or directory)",
-                    index.display()
+                    "htsjdk.samtools.util.RuntimeIOException: {cause}\nCaused by: {cause}"
                 ));
             }
             bad_record(err)
@@ -509,18 +513,11 @@ fn open_source(
 
 fn run<T: Default, R: Display>(
     args: &ParsedArguments<'_>,
+    mut filters: Vec<Predicate<'_>>,
     apply: impl Fn(&mut T, &SAMRecord) -> HtsResult<()> + Copy,
     onTraversalSuccess: impl Fn(T, Option<&str>, bool) -> HtsResult<R>,
 ) -> HtsResult<()> {
-    if args.get("help") == Some("true") || args.get("version") == Some("true") {
-        return Err(unsupported("special arguments in a traversal"));
-    }
-    let info = match args.get("verbosity").unwrap_or("INFO") {
-        "INFO" | "DEBUG" => true,
-        "WARNING" | "ERROR" => false,
-        level => return Err(input_error(format!("Invalid verbosity {level}"))),
-    };
-    let mut filters = sam::makeReadFilter(args, &["WellformedReadFilter"])?;
+    let info = crate::command_line_program_native::infoEnabled();
     let ref_source = args
         .get("reference")
         .map(HtsPath::new)
@@ -580,52 +577,97 @@ fn run<T: Default, R: Display>(
     Ok(())
 }
 
-pub(crate) fn run_os(tool: &str, argv: &[OsString]) -> ExitCode {
-    let execute = || -> HtsResult<()> {
-        let args = argv
-            .iter()
-            .map(|s| {
-                s.to_str()
-                    .map(str::to_owned)
-                    .ok_or_else(|| input_error("Non-UTF-8 read argument"))
-            })
-            .collect::<HtsResult<Vec<_>>>()?;
-        let mut specs = ARGS.to_vec();
-        specs.extend(library::ARGUMENTS.iter().map(|(spec, _)| *spec));
-        let parsed = CommandLineArgumentParser::new(&specs)
-            .parseArguments(&args)
-            .map_err(|e| Failure(1, e.to_string()))?;
-        crate::command_line_program_native::checkTempDir(parsed.get("tmp-dir"))?;
-        match tool {
-            "CountReads" => run(
-                &parsed,
+fn execute(tool: &str, args: &[String]) -> HtsResult<()> {
+    use crate::{command_line_program_native, main_program::ToolUsage};
+    let usage = match tool {
+        "CountReads" => ToolUsage::CountReads,
+        "CountBases" => ToolUsage::CountBases,
+        "FlagStat" => ToolUsage::FlagStat,
+        _ => return Err(unsupported(tool)),
+    };
+    let mut specs = ARGS.to_vec();
+    // Barclay resolves read-filter names before checking for a missing
+    // input. Keep the selected filters so usage can omit inactive groups.
+    specs[0].required = false;
+    specs.extend(library::ARGUMENTS.iter().map(|(spec, _)| *spec));
+    let parsed = CommandLineArgumentParser::new(&specs)
+        .parseArguments(args)
+        .map_err(|e| {
+            usage.print_parse_error_usage();
+            Failure(1, e.to_string())
+        })?;
+    if usage.handle_special_arguments(&parsed)? {
+        return Ok(());
+    }
+    // A literal null for a required collection is a conversion error, even
+    // if another -I follows it. The expanded collection loses that occurrence.
+    let mut inputs = parsed.occurrences().filter(|(name, _)| *name == "input");
+    if let Some(index) = inputs.position(|(_, value)| value == Some("null")) {
+        // NamedArgumentDefinition warns once, before failing on the first
+        // null and before the requested log level takes effect.
+        if index != 0 {
+            if let Some(warning) = parsed.warnings.iter().find(|s| s.ends_with(": I/input.")) {
+                eprintln!("WARN  NamedArgumentDefinition - {warning}");
+            }
+        }
+        usage.print_parse_error_usage();
+        return Err(Failure(1, r#"Non "null" value must be provided for 'I/input'"#.into()));
+    }
+    command_line_program_native::withVerbosity(parsed.get("verbosity"), || {
+        let resolved = sam::resolveReadFiltersWithStringency(
+            &parsed, &["WellformedReadFilter"], 0, None,
+            parsed.get("read-validation-stringency"), false,
+        )?;
+        if parsed.values("input").is_empty() {
+            return Err(Failure(1, "Argument input was missing: Argument 'input' is required".into()));
+        }
+        let filters = resolved.predicates(&parsed)?;
+        command_line_program_native::checkTempDir(parsed.get("tmp-dir"))?;
+        // Errors after binding retain only the active read-filter arguments.
+        let result = match usage {
+            ToolUsage::CountReads => run(
+                &parsed, filters,
                 crate::count_reads_native::apply,
                 crate::count_reads_native::onTraversalSuccess,
             ),
-            "CountBases" => run(
-                &parsed,
+            ToolUsage::CountBases => run(
+                &parsed, filters,
                 crate::count_bases_native::apply,
                 crate::count_bases_native::onTraversalSuccess,
             ),
-            "FlagStat" => run(
-                &parsed,
+            ToolUsage::FlagStat => run(
+                &parsed, filters,
                 crate::flag_stat_native::apply,
                 crate::flag_stat_native::onTraversalSuccess,
             ),
-            _ => Err(unsupported(tool)),
-        }
-    };
-    match execute() {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            if matches!(error.0, 1 | 2) {
-                eprintln!("***********************************************************************\n\nA USER ERROR has occurred: {error}\n\n***********************************************************************\nSet the system property GATK_STACKTRACE_ON_USER_EXCEPTION (--java-options '-DGATK_STACKTRACE_ON_USER_EXCEPTION=true') to print the stack trace.");
-            } else {
-                eprintln!("{error}");
-            }
-            ExitCode::from(error.0)
-        }
-    }
+            _ => unreachable!(),
+        };
+        Ok(result.inspect_err(|e| usage.print_read_interval_error_usage(&parsed, e)))
+    }).inspect_err(|e| sam::ReadToolOptions::binding_error(&parsed, usage, e))?
+}
+
+/// Direct library calls bypass Main's version and usage dispatch.
+/// Header-only commands must not open a record iterator.
+pub(crate) fn run_command(tool: &str, args: &[String]) -> HtsResult<()> {
+    crate::main_program::namedRequest(tool, args)
+        .unwrap_or_else(|| match tool {
+            "GetSampleName" => crate::get_sample_name_native::COMMAND.execute(args),
+            "PrintReadsHeader" => crate::print_reads_header_native::COMMAND.execute(args),
+            _ => execute(tool, args),
+        })
+}
+
+pub(crate) fn run_os(tool: &str, argv: &[OsString]) -> ExitCode {
+    let result = argv
+        .iter()
+        .map(|s| {
+            s.to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| input_error("Non-UTF-8 read argument"))
+        })
+        .collect::<HtsResult<Vec<_>>>()
+        .and_then(|args| execute(tool, &args));
+    crate::variant_walker::native::report(result)
 }
 
 pub(crate) fn wellformedReadFilter(

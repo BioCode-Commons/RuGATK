@@ -222,6 +222,11 @@ impl HeaderCommand {
                 )
             })
             .collect::<Vec<_>>();
+        // Barclay visits the command's output field before the inherited
+        // read arguments. This decides which absent requirement is reported.
+        if let Some(output) = specs.iter().position(|s| s.name == "output") {
+            specs[..=output].rotate_right(1);
+        }
         for spec in &mut specs {
             match spec.name {
                 "input" => {

@@ -42,6 +42,9 @@ pub(crate) fn withVerbosity<T>(
     let _restore = Restore(VERBOSITY.replace(level));
     run()
 }
+pub(crate) fn debugEnabled() -> bool {
+    VERBOSITY.get() >= LogLevel::Debug
+}
 pub(crate) fn infoEnabled() -> bool {
     VERBOSITY.get() >= LogLevel::Info
 }
@@ -58,6 +61,21 @@ pub(crate) fn runFileCommand(
     name: &str,
     status: crate::tool_status::ToolStatus,
     doWork: impl FnOnce(&ParsedArguments<'_>) -> HtsResult<()>,
+) -> std::process::ExitCode {
+    runFileCommandWithSetup(
+        args, fields, usage, Some((name, status)), |_| Ok(()), |args, ()| doWork(args),
+    )
+}
+
+/// Bind typed arguments before checking required options, and keep the
+/// objects for doWork. Stable commands have no tool-status warning.
+pub(crate) fn runFileCommandWithSetup<T>(
+    args: &[impl AsRef<std::ffi::OsStr>],
+    fields: &[Spec<'static>],
+    usage: ToolUsage,
+    warning: Option<(&str, crate::tool_status::ToolStatus)>,
+    bind: impl FnOnce(&ParsedArguments<'_>) -> HtsResult<T>,
+    doWork: impl FnOnce(&ParsedArguments<'_>, T) -> HtsResult<()>,
 ) -> std::process::ExitCode {
     const COMMON: &[Spec<'static>] = &[
         Spec::new("tmp-dir", "", false, false).taggable(),
@@ -81,28 +99,29 @@ pub(crate) fn runFileCommand(
     crate::queryname_sam::run_cli_with_usage(
         args, &specs, crate::gkl_bgzf::Level::Launcher, Some(usage),
         |args| {
+            let state = bind(args).inspect_err(|_| usage.print_parse_error_usage())?;
             let retries = bindFileArguments(args, fields)
                 .inspect_err(|_| usage.print_parse_error_usage())?;
             if args.get("verbosity") == Some("null") {
                 return Err(Failure(3, "java.lang.NullPointerException".into()));
             }
-            Ok(retries)
+            Ok((state, retries))
         },
-        |args, _, retries| {
+        |args, _, (state, retries)| {
             // BucketUtils sets its defaults after temporary directory checks,
             // including for purely local inputs.
             if retries.is_some_and(|value| value < 0) {
                 return Err(Failure(3, "java.lang.IllegalArgumentException: maxRetries must be >= 0".into()));
             }
-            if args.get("verbosity") != Some("ERROR") {
+            if let Some((name, status)) = warning.filter(|_| args.get("verbosity") != Some("ERROR")) {
                 crate::tool_status::warnOnToolStatus(name, status);
             }
-            doWork(args)
+            doWork(args, state)
         },
     )
 }
 
-fn bindFileArguments(args: &ParsedArguments<'_>, fields: &[Spec<'_>]) -> HtsResult<Option<i32>> {
+pub(crate) fn bindFileArguments(args: &ParsedArguments<'_>, fields: &[Spec<'_>]) -> HtsResult<Option<i32>> {
     use rupicard_jdk::java::lang::{integer::parseInt, j_str::JStr};
     if let Some(level) = args.get("verbosity").filter(|&v| v != "null") {
         parseVerbosity(level)?;
@@ -142,12 +161,25 @@ pub(crate) fn checkedReadToolTempPath(
     verbosity: Option<&str>,
 ) -> HtsResult<Option<std::path::PathBuf>> {
     let logger = match usage {
+        ToolUsage::GroundTruthReadsBuilder => "GroundTruthReadsBuilder",
+        ToolUsage::FlowPairHMMAlignReadsToHaplotypes => "FlowPairHMMAlignReadsToHaplotypes",
         ToolUsage::MergeMutect2CallsWithMC3 => "MergeMutect2CallsWithMC3",
+        #[cfg(all(feature = "jvm-free", feature = "bwa-index", feature = "gkl-bgzf", not(feature = "htsjdk-jni"), target_os = "linux", target_arch = "x86_64"))]
+        ToolUsage::FilterAlignmentArtifacts => "FilterAlignmentArtifacts",
         ToolUsage::CompareIntervalLists => "CompareIntervalLists",
         ToolUsage::CountBasesInReference => "CountBasesInReference",
+        #[cfg(all(feature = "preview-file-tools", not(feature = "htsjdk-jni")))]
+        ToolUsage::HtsgetReader => "HtsgetReader",
         ToolUsage::GetSampleName => "GetSampleName",
+        #[cfg(all(feature = "preview-file-tools", not(feature = "htsjdk-jni")))]
+        ToolUsage::DownsampleByDuplicateSet => "DownsampleByDuplicateSet",
         ToolUsage::PrintReadsHeader => "PrintReadsHeader",
+        #[cfg(feature = "preview-cloud-tools")]
+        ToolUsage::ParallelCopyGCSDirectoryIntoHDFSSpark => "ParallelCopyGCSDirectoryIntoHDFSSpark",
+        #[cfg(feature = "preview-cloud-tools")]
+        ToolUsage::FuncotatorDataSourceDownloader => "FuncotatorDataSourceDownloader",
         ToolUsage::PrintBGZFBlockInformation => "PrintBGZFBlockInformation",
+        ToolUsage::IndexFeatureFile => "IndexFeatureFile",
         ToolUsage::ConvertHeaderlessHadoopBamShardToBam => "ConvertHeaderlessHadoopBamShardToBam",
         _ => return checkedTempPath(value),
     };

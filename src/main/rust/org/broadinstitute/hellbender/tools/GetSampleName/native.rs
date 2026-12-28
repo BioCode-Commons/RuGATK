@@ -84,7 +84,7 @@ impl<'a> GetSampleName<'a> {
     }
 }
 
-const COMMAND: HeaderCommand = HeaderCommand {
+pub(crate) const COMMAND: HeaderCommand = HeaderCommand {
     usage: ToolUsage::GetSampleName,
     requiresReads: GetSampleName::requiresReads(),
     extra: &[ArgumentSpec::new(URL_ENCODING_LONG_NAME, URL_ENCODING_SHORT_NAME, true, false)],
@@ -98,10 +98,7 @@ const COMMAND: HeaderCommand = HeaderCommand {
 
 /// Keep the library's original Result interface without starting a separate worker.
 pub fn run(args: &[String]) -> Result<(), String> {
-    let argv: Vec<_> = std::iter::once("GetSampleName").chain(args.iter().map(String::as_str)).collect();
-    crate::main_program::globalRequest(&argv)
-        .unwrap_or_else(|| COMMAND.execute(args))
-        .map_err(|err| err.1)
+    crate::read_walker_native::run_command("GetSampleName", args).map_err(|err| err.1)
 }
 
 pub(crate) fn run_os(argv: &[OsString]) -> ExitCode {

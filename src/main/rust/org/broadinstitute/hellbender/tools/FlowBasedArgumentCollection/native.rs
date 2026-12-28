@@ -19,16 +19,26 @@ pub(crate) struct FlowBasedArgumentCollection {
     pub keepBoundaryFlows: bool,
     pub flowMatrixMods: Option<String>,
 }
+pub(crate) fn non_nullable(name: &str) -> Failure {
+    Failure(1, format!("Illegal argument value: Argument '{name}' is not a nullable argument type."))
+}
+
 pub(crate) fn integerArg(args: &ParsedArguments<'_>, name: &str, default: i32) -> HtsResult<i32> {
     let Some(raw) = args.get(name) else {
         return Ok(default);
     };
+    if raw == "null" {
+        return Err(non_nullable(name));
+    }
     parseInt(&JStr::from(raw)).map_err(|_|Failure(1,format!("Argument {name} has a bad value: {raw}. Failure constructing 'Integer' from the string '{raw}'.")))
 }
 pub(crate) fn doubleArg(args: &ParsedArguments<'_>, name: &str, default: f64) -> HtsResult<f64> {
     let Some(raw) = args.get(name) else {
         return Ok(default);
     };
+    if raw == "null" {
+        return Err(non_nullable(name));
+    }
     double::parseDouble(&JStr::from(raw)).map_err(|_|Failure(1,format!("Argument {name} has a bad value: {raw}. Failure constructing 'Double' from the string '{raw}'.")))
 }
 

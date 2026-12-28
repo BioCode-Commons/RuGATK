@@ -1,5 +1,5 @@
-//! Flow-space alignment likelihoods for HaplotypeBasedVariantRecaller.
-//! This path, as in GATK 4.7, normalizes all reads without filtering evidence.
+//! Flow-space alignment likelihoods with either an indexed region (recaller)
+//! or unlocated FASTA haplotypes (raw read-by-haplotype matrix).
 #![allow(non_snake_case)]
 use crate::{
     allele_likelihoods_native::SampleEvidenceLikelihoods,
@@ -8,6 +8,7 @@ use crate::{
     flow_based_haplotype_native::FlowBasedHaplotype,
     flow_based_read_native::FlowBasedRead,
     flow_based_read_utils_native::{getReadGroupInfo, ReadGroupInfo},
+    haplotype_native::Haplotype,
     haplotype_region_walker::RegionHaplotype,
     qual_quantizer::log10,
     queryname_sam::{exception, sam_error},
@@ -119,20 +120,55 @@ impl FlowBasedAlignmentLikelihoodEngine {
         reads: &[TrimmedRead],
         region: &SimpleInterval,
     ) -> HtsResult<SampleEvidenceLikelihoods> {
+        let mut result = self.computeMatrix(
+            header,
+            reads,
+            Some((region, haplotypes.first().map(|h| &h.genomeLocation))),
+            haplotypes,
+            |hap, order| FlowBasedHaplotype::new(hap, order),
+        )?;
+        result.normalizeLikelihoods(self.log10globalReadMismappingRate, true)?;
+        Ok(result)
+    }
+
+    /// computeReadLikelihoods(..., filterPoorly=false, normalizeLikelihoods=false).
+    pub fn computeReadLikelihoodsForFasta(
+        &self,
+        haplotypes: &[Haplotype],
+        header: &SAMFileHeader,
+        reads: &[TrimmedRead],
+    ) -> HtsResult<SampleEvidenceLikelihoods> {
+        self.computeMatrix(header, reads, None, haplotypes, |hap, order| {
+            FlowBasedHaplotype::fromBases(hap.getBases(), order)
+        })
+    }
+
+    fn computeMatrix<T>(
+        &self,
+        header: &SAMFileHeader,
+        reads: &[TrimmedRead],
+        bounds: Option<(&SimpleInterval, Option<&SimpleInterval>)>,
+        haplotypes: &[T],
+        convert: impl Fn(&T, &str) -> HtsResult<FlowBasedHaplotype>,
+    ) -> HtsResult<SampleEvidenceLikelihoods> {
         let mut groups = HashMap::new();
         let rg = Self::readGroupInfo(&self.fbargs, &mut groups, reads.first(), header)?;
-        let first = haplotypes.first().ok_or_else(|| {
-            exception(
-                "java.lang.IndexOutOfBoundsException",
-                "Index 0 out of bounds for length 0",
-            )
-        })?;
-        let left = first.genomeLocation.getStart();
-        let right = first.genomeLocation.getEnd();
-        let reuse = self.fbargs.reuseReaderMatrix
-            && self.fbargs.trimToHaplotype
-            && left == region.getStart()
-            && right == region.getEnd();
+        let (left, right, reuse) = if let Some((region, first)) = bounds {
+            let first = first.ok_or_else(|| {
+                exception(
+                    "java.lang.IndexOutOfBoundsException",
+                    "Index 0 out of bounds for length 0",
+                )
+            })?;
+            let reuse = self.fbargs.reuseReaderMatrix
+                && self.fbargs.trimToHaplotype
+                && first.getStart() == region.getStart()
+                && first.getEnd() == region.getEnd();
+            (first.getStart(), first.getEnd(), reuse)
+        } else {
+            debug_assert!(self.fbargs.exactMatching && !self.fbargs.trimToHaplotype);
+            (0, 0, false)
+        };
         let processed = reads
             .iter()
             .map(|r| self.processRead(r, &mut groups, &rg, left, right, reuse))
@@ -140,7 +176,7 @@ impl FlowBasedAlignmentLikelihoodEngine {
         let n = self.fbargs.flowLikelihoodParallelThreads.max(1) as usize;
         let mut values = Vec::with_capacity(haplotypes.len());
         for source in haplotypes {
-            let hap = FlowBasedHaplotype::new(source, &rg.flowOrder)?;
+            let hap = convert(source, &rg.flowOrder)?;
             let mut row = vec![f64::NEG_INFINITY; reads.len()];
             let calculate = |out: &mut [f64], offset: usize| {
                 for (v, r) in out.iter_mut().zip(&processed[offset..]) {
@@ -165,9 +201,7 @@ impl FlowBasedAlignmentLikelihoodEngine {
             }
             values.push(row);
         }
-        let mut result = SampleEvidenceLikelihoods::new(values, reads.len(), None)?;
-        result.normalizeLikelihoods(self.log10globalReadMismappingRate, true)?;
-        Ok(result)
+        SampleEvidenceLikelihoods::new(values, reads.len(), None)
     }
 
     fn haplotypeReadMatching(&self, h: &FlowBasedHaplotype, r: &FlowRead<'_>) -> f64 {

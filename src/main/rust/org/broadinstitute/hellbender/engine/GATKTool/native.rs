@@ -255,6 +255,38 @@ pub(crate) fn open_input_headers_with(
 }
 
 impl InputHeaders {
+    /// Reuse dictionaries already opened by read-backed variant walkers.
+    pub(crate) fn reads_and_features(
+        master: Option<Vec<(String, i32)>>,
+        reference: Option<Vec<(String, i32)>>,
+        reads: &SAMSequenceDictionary,
+        has_cram: bool,
+    ) -> HtsResult<Self> {
+        Ok(Self { master, reference, reads: Some(sequences(reads)?), has_cram,
+            validate: true, genotype: true })
+    }
+
+    #[cfg(all(feature = "preview-file-tools", not(feature = "htsjdk-jni")))]
+    pub(crate) fn validate_feature_headers(
+        master: Option<&SAMSequenceDictionary>,
+        reference: Option<&SAMSequenceDictionary>,
+        reads: Option<&SAMSequenceDictionary>,
+        has_cram: bool,
+        features: &[&SAMSequenceDictionary],
+    ) -> HtsResult<()> {
+        let headers = Self {
+            master: master.map(sequences).transpose()?,
+            reference: reference.map(sequences).transpose()?,
+            reads: reads.map(sequences).transpose()?,
+            has_cram,
+            validate: true,
+            genotype: false,
+        };
+        let contigs = features.iter().map(|d| sequences(d)).collect::<HtsResult<Vec<_>>>()?;
+        let dictionaries = contigs.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        headers.validate_sequence_dictionaries(None, &dictionaries)
+    }
+
     #[cfg(feature = "jvm-free")]
     pub(crate) fn validate_read_headers(
         master: Option<&SAMSequenceDictionary>,

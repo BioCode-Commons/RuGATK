@@ -160,10 +160,7 @@ fn filterCollectionByExpressions(
         let mut found = expressions.contains(name);
         for pattern in &patterns {
             if found { break; }
-            if !name.is_ascii() {
-                return Err(Failure(69, "Sample name expression requires an ASCII sample ID.".into()));
-            }
-            pattern.find_all_ascii(name.as_bytes(), |_, _| found = true).map_err(invalid)?;
+            found = pattern.find(name).map_err(invalid)?;
         }
         if found { matched.push(name.clone()); }
     }
@@ -221,8 +218,10 @@ fn createSampleNameInclusionList(
     header: &VCFHeader,
 ) -> HtsResult<(Vec<String>, bool)> {
     let input = crate::vcf_utils_native::getSortedSampleSetForHeader(header);
+    // Java compiles the inclusion patterns before reporting missing explicit
+    // names. Exclusion patterns are evaluated only after that check.
+    let mut samples = filterCollectionByExpressions(input, args.values("sample-expressions"))?;
     let mut missing = Vec::new();
-    let mut samples = Vec::new();
     for name in args.values("sample-name") {
         if !input.contains(name) {
             if !missing.contains(name) { missing.push(name.clone()); }
@@ -240,9 +239,6 @@ fn createSampleNameInclusionList(
         if warnEnabled() {
             eprintln!("WARN  SelectVariants - Samples present on command line input that are not present in the VCF. These samples will be ignored.");
         }
-    }
-    for name in filterCollectionByExpressions(input, args.values("sample-expressions"))? {
-        if !samples.contains(&name) { samples.push(name); }
     }
     let all = samples.is_empty();
     if all { samples = input.to_vec(); }

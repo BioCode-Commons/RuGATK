@@ -75,9 +75,48 @@ pub fn getPileupsOverReference<'a, 'r: 'a, Bounds>(
     }
     let comparator = ReadCoordinateComparator { header };
     order.sort_by(|a, b| comparator.compare(a.record, b.record));
-    let mut pending = order.into_iter().peekable();
     let mut result: Vec<Vec<_>> = (start..=end).map(|_| Vec::new()).collect();
-    let mut active: Vec<(&ReferenceEvidence<'r, Bounds>, Cursor, u8)> = Vec::new();
+    walkPileups(contig, order.into_iter(), start, end, |position, column| {
+        result[(position - start) as usize] = std::mem::take(column);
+        Ok::<(), Failure>(())
+    })?;
+    Ok(result)
+}
+
+/// LocusIteratorByState over a finalized, coordinate-ordered assembly region.
+/// Deliver only nonempty columns. The consumer borrows the current column,
+/// so a single allocation can serve every locus, even at high depth.
+pub(crate) fn forEachCoveredPileup<'a, 'r: 'a, Bounds>(
+    contig: &str,
+    evidence: &'a [ReferenceEvidence<'r, Bounds>],
+    mut visit: impl FnMut(i32, &[PileupElement<'a, ReferenceRead<'r, Bounds>>]) -> HtsResult<()>,
+) -> HtsResult<()> {
+    let mut previous = i32::MIN;
+    for entry in evidence {
+        let read = entry.record;
+        if read.getReferenceName() != contig || !crate::read_walker_native::mapped(read)
+            || read.getReadName().is_none() || read.getAlignmentStart() < previous {
+            return Err(Failure(69, "Realignment pileups require ordered mapped reads on the region contig".into()));
+        }
+        previous = read.getAlignmentStart();
+    }
+    // This LIBS constructor has no interval restriction. Use the original
+    // input order for reads sharing the same alignment start.
+    walkPileups(contig, evidence.iter(), i32::MIN, i32::MAX, |position, column| {
+        visit(position, column.as_slice())
+    })
+}
+
+fn walkPileups<'a, 'r: 'a, Bounds: 'a, E: From<Failure>>(
+    contig: &str,
+    reads: impl Iterator<Item = &'a ReferenceEvidence<'r, Bounds>>,
+    start: i32,
+    end: i32,
+    mut consume: impl FnMut(i32, &mut Vec<PileupElement<'a, ReferenceRead<'r, Bounds>>>) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut pending = reads.peekable();
+    let mut active: Vec<(&'a ReferenceEvidence<'r, Bounds>, Cursor, u8)> = Vec::new();
+    let mut column = Vec::new();
     let mut position = 0;
     loop {
         if active.is_empty() {
@@ -94,7 +133,8 @@ pub fn getPileupsOverReference<'a, 'r: 'a, Bounds>(
         let mut visible = false;
         let in_span = position >= start && position <= end;
         if in_span {
-            result[(position - start) as usize].reserve(active.len());
+            column.clear();
+            column.reserve(active.len());
         }
         for &(read, ref cursor, op) in &active {
             // This LIBS overload includes deletions but not skipped regions.
@@ -103,11 +143,11 @@ pub fn getPileupsOverReference<'a, 'r: 'a, Bounds>(
             }
             let (cigar, len) = read.read.alignment();
             if cursor.readOffset == -1 || cursor.readOffset == len {
-                return Err(Failure(3,"java.lang.IllegalStateException: Cannot make a pileup element from an edge alignment state".into()));
+                return Err(Failure(3,"java.lang.IllegalStateException: Cannot make a pileup element from an edge alignment state".into()).into());
             }
             visible = true;
             if in_span {
-                result[(position - start) as usize].push(PileupElement::new(
+                column.push(PileupElement::new(
                     &read.read,
                     cursor.readOffset,
                     &cigar[cursor.currentCigarElementOffset as usize],
@@ -130,10 +170,13 @@ pub fn getPileupsOverReference<'a, 'r: 'a, Bounds>(
             }
         }
         active.truncate(kept);
+        if visible && in_span {
+            consume(position, &mut column)?;
+        }
         if visible && position > end {
             break;
         }
         position = position.wrapping_add(1);
     }
-    Ok(result)
+    Ok(())
 }

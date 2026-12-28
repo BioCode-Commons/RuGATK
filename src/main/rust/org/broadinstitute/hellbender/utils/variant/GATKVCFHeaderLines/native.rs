@@ -8,6 +8,7 @@ use ruhtsjdk::htsjdk::variant::vcf::VCFFilterHeaderLine;
 
 pub(crate) fn getFilterLine(name: &str) -> HtsResult<VCFFilterHeaderLine> {
     let description = match name {
+        crate::gatk_vcf_constants::ALIGNMENT_ARTIFACT_FILTER_NAME => "Alignment artifact",
         crate::gatk_vcf_constants::LOW_QUAL_FILTER_NAME => "Low quality",
         LOW_HET_FILTER_NAME => "All low heteroplasmy sites are filtered when at least x low het sites pass all other filters",
         POSSIBLE_NUMT_FILTER_NAME => "Allele depth is below expected coverage of NuMT in autosome",
@@ -35,6 +36,12 @@ pub(crate) fn getInfoLine(name: &str) -> HtsResult<ruhtsjdk::htsjdk::variant::vc
         AS_UNIQUE_ALT_READ_SET_COUNT_KEY, ORIGINAL_CONTIG_MISMATCH_KEY,
     };
     let description = match name {
+        crate::gatk_vcf_constants::UNITIG_SIZES_KEY => return VCFInfoHeaderLine::new(name,
+            VCFHeaderLineCount::UNBOUNDED, VCFHeaderLineType::Integer, "Sizes of reassembled unitigs").map_err(internal),
+        crate::gatk_vcf_constants::JOINT_ALIGNMENT_COUNT_KEY => return VCFInfoHeaderLine::new(name, 1,
+            VCFHeaderLineType::Integer, "Number of joint alignments").map_err(internal),
+        crate::gatk_vcf_constants::ALIGNMENT_SCORE_DIFFERENCE_KEY => return VCFInfoHeaderLine::new(name, 1,
+            VCFHeaderLineType::Integer, "Difference in alignment score between best and next-best alignment").map_err(internal),
         CLIPPING_RANK_SUM_KEY => return VCFInfoHeaderLine::new(name, 1, VCFHeaderLineType::Float,
             "Z-score From Wilcoxon rank sum test of Alt vs. Ref number of hard clipped bases").map_err(internal),
         LIKELIHOOD_RANK_SUM_KEY => return VCFInfoHeaderLine::new(name, 1, VCFHeaderLineType::Float,

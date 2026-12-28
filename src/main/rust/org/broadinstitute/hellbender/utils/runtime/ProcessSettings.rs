@@ -6,11 +6,12 @@ use crate::{
     output_stream_settings::OutputStreamSettings,
 };
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     path::{Path, PathBuf},
 };
 pub struct ProcessSettings<'a> {
-    command: &'a [String],
+    command: Cow<'a, [String]>,
     environment: Option<BTreeMap<String, String>>,
     directory: Option<PathBuf>,
     redirectErrorStream: bool,
@@ -18,6 +19,14 @@ pub struct ProcessSettings<'a> {
     pub(crate) stdoutSettings: OutputStreamSettings,
     pub(crate) stderrSettings: OutputStreamSettings,
 }
+impl ProcessSettings<'static> {
+    /// Interactive callers assemble their command at start-up and keep it
+    /// alive after returning to the caller. Ordinary commands remain borrowed.
+    pub fn fromOwnedCommand(command: Vec<String>) -> Self {
+        Self { command: Cow::Owned(command), ..Self::new(&[]) }
+    }
+}
+
 impl<'a> ProcessSettings<'a> {
     pub fn new(command: &'a [String]) -> Self {
         Self::withSettings(command, false, None, None, None, None, None)
@@ -32,7 +41,7 @@ impl<'a> ProcessSettings<'a> {
         stderrSettings: Option<OutputStreamSettings>,
     ) -> Self {
         Self {
-            command,
+            command: Cow::Borrowed(command),
             environment,
             directory,
             redirectErrorStream,
@@ -60,13 +69,13 @@ impl<'a> ProcessSettings<'a> {
         Ok(())
     }
     pub fn getCommand(&self) -> &[String] {
-        self.command
+        &self.command
     }
     pub fn getCommandString(&self) -> String {
         self.command.join(" ")
     }
     pub fn setCommand(&mut self, command: &'a [String]) {
-        self.command = command
+        self.command = Cow::Borrowed(command)
     }
     pub fn isRedirectErrorStream(&self) -> bool {
         self.redirectErrorStream

@@ -21,13 +21,23 @@ impl Grouping {
     pub(crate) fn new(
         args: &rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments<'_>,
     ) -> HtsResult<Self> {
+        Self::withDefaults(args, 0, i32::MAX, 1)
+    }
+
+    // Subclasses can override the three Java default methods independently.
+    pub(crate) fn withDefaults(
+        args: &rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments<'_>,
+        distance: i32,
+        maxSpan: i32,
+        padding: i32,
+    ) -> HtsResult<Self> {
         let integer = |key, default| args.get(key).map_or(Ok(default), |raw| {
             crate::apply_bqsr_unique_arguments::integer(key, raw)
         });
         Ok(Self {
-            distanceToCombineVariants: integer("combine-variants-distance", 0)?,
-            maxCombinedDistance: integer("max-distance", i32::MAX)?,
-            referenceWindowPadding: integer("ref-padding", 1)?,
+            distanceToCombineVariants: integer("combine-variants-distance", distance)?,
+            maxCombinedDistance: integer("max-distance", maxSpan)?,
+            referenceWindowPadding: integer("ref-padding", padding)?,
         })
     }
 

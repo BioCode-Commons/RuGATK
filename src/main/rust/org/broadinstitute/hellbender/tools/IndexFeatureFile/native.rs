@@ -1,9 +1,10 @@
 //! IndexFeatureFile.doWork, default index names and index selection.
 #![allow(non_snake_case)]
 use crate::{
-    failure::HtsResult,
+    failure::{Failure, HtsResult},
     feature_manager_native::{getCodecForFile, Codec},
-    variant_walker::native::{arguments, report, user},
+    queryname_sam::scalarGATKPath,
+    variant_walker::native::user,
 };
 use ruhtsjdk::htsjdk::{
     io::{HtsPath, IOPath},
@@ -12,6 +13,9 @@ use ruhtsjdk::htsjdk::{
         index::{FactoryCodec, Index, IndexFactory, LoadedIndex},
         Tribble, TribbleException,
     },
+};
+use rupicard_barclay::argparser::command_line_argument_parser::{
+    ArgumentSpec as Spec, ParsedArguments,
 };
 use std::{
     ffi::OsStr,
@@ -22,6 +26,33 @@ use std::{
 
 const OPTIMAL_GVCF_INDEX_BIN_SIZE: i32 = 128000;
 const GVCF_FILE_EXTENSION: &str = ".g.vcf";
+const FIELDS: &[Spec<'static>] = &[
+    Spec::new("input", "I", false, false).taggable().required(),
+    Spec::new("output", "O", false, false).taggable(),
+];
+
+struct IndexFeatureFile {
+    featurePath: Option<HtsPath>,
+    outputPath: Option<HtsPath>,
+}
+
+fn bind(args: &ParsedArguments<'_>) -> HtsResult<IndexFeatureFile> {
+    let path = |key: &str| {
+        scalarGATKPath(args, key)
+            .map(|raw| {
+                HtsPath::new(raw).map_err(|_| {
+                    Failure(1, format!(
+                        "Argument {key} has a bad value: {raw}. Failure constructing 'GATKPath' from the string '{raw}'."
+                    ))
+                })
+            })
+            .transpose()
+    };
+    Ok(IndexFeatureFile {
+        featurePath: path("input")?,
+        outputPath: path("output")?,
+    })
+}
 
 fn determineFileName(
     index: &LoadedIndex,
@@ -38,12 +69,12 @@ fn determineFileName(
     .map_err(user)
 }
 
-fn indexError(path: &Path, error: io::Error) -> crate::failure::Failure {
+fn indexError(path: &Path, error: io::Error) -> Failure {
     if let Some(e) = error
         .get_ref()
-        .and_then(|e| e.downcast_ref::<crate::failure::Failure>())
+        .and_then(|e| e.downcast_ref::<Failure>())
     {
-        return crate::failure::Failure(e.0, e.1.clone());
+        return Failure(e.0, e.1.clone());
     }
     let detail = if let Some(e) = error
         .get_ref()
@@ -51,9 +82,9 @@ fn indexError(path: &Path, error: io::Error) -> crate::failure::Failure {
     {
         if let Some(failure) = e
             .getCause()
-            .and_then(|cause| cause.downcast_ref::<crate::failure::Failure>())
+            .and_then(|cause| cause.downcast_ref::<Failure>())
         {
-            return crate::failure::Failure(failure.0, failure.1.clone());
+            return Failure(failure.0, failure.1.clone());
         }
         format!("{}: {}", e.getClassName().replace('$', "."), e.getMessage())
     } else {
@@ -68,13 +99,16 @@ fn indexError(path: &Path, error: io::Error) -> crate::failure::Failure {
 fn createAppropriateIndexInMemory(
     feature: &HtsPath,
     output: Option<&HtsPath>,
+    tag: Option<&str>,
     codec: &mut impl FactoryCodec,
 ) -> HtsResult<LoadedIndex> {
     let path = feature.toPath().map_err(user)?;
     if IOUtil::hasBlockCompressedExtensionPath(path) {
         if output.is_some_and(|p| !p.getURIString().ends_with(".tbi")) {
+            // GATKPath.toString displays the tag only in the diagnostic.
+            let suffix = tag.map(|t| format!(":{t}")).unwrap_or_default();
             return Err(user(format!(
-                "The index for {} must be written to a file with a \".tbi\" extension",
+                "The index for {}{suffix} must be written to a file with a \".tbi\" extension",
                 feature.getRawInputString()
             )));
         }
@@ -88,27 +122,38 @@ fn createAppropriateIndexInMemory(
     .map_err(|e| indexError(path, e))
 }
 
-fn doWork(input: &str, output: Option<&str>) -> HtsResult<PathBuf> {
-    let feature = HtsPath::new(input).map_err(user)?;
+fn doWork(args: &ParsedArguments<'_>, tool: IndexFeatureFile) -> HtsResult<()> {
+    // A cleared scalar satisfies Barclay's required check. GATK first
+    // dereferences it here, after command-line startup has completed.
+    let feature = tool.featurePath.as_ref().ok_or_else(|| Failure(
+        3,
+        r#"java.lang.NullPointerException: Cannot invoke "org.broadinstitute.hellbender.engine.GATKPath.toPath()" because "this.featurePath" is null"#.into(),
+    ))?;
     let path = feature.toPath().map_err(user)?;
-    let uri = feature.getURIString();
+    // FeatureManager passes Path.toAbsolutePath().toUri() to codecs. For a
+    // plain filename HtsPath already computed this URI. An explicit file:
+    // URI may instead have a non-canonical prefix or escaped suffix.
+    let local = (feature.getRawInputString() == feature.getURIString())
+        .then(|| HtsPath::new(&path.to_string_lossy()).map_err(user))
+        .transpose()?;
+    let uri = local.as_ref().unwrap_or(feature).getURIString();
     if std::fs::File::open(path).is_err() {
         return Err(user(format!("Couldn't read file {uri}")));
     }
-    let output = output.map(HtsPath::new).transpose().map_err(user)?;
-    let output = output.as_ref();
+    let output = tool.outputPath.as_ref();
+    let tag = args.tags("input").first().and_then(Option::as_deref);
     let index = match getCodecForFile(uri)? {
-        Codec::Text(mut c) => createAppropriateIndexInMemory(&feature, output, &mut c),
-        Codec::Gtf(mut c) => createAppropriateIndexInMemory(&feature, output, &mut c),
-        Codec::Bcf(mut c) => createAppropriateIndexInMemory(&feature, output, &mut c),
+        Codec::Text(mut c) => createAppropriateIndexInMemory(feature, output, tag, &mut c),
+        Codec::Gtf(mut c) => createAppropriateIndexInMemory(feature, output, tag, &mut c),
+        Codec::Bcf(mut c) => createAppropriateIndexInMemory(feature, output, tag, &mut c),
         Codec::Vcf(c) if uri.ends_with(".g.vcf.gz") || uri.ends_with(GVCF_FILE_EXTENSION) => {
-            createAppropriateIndexInMemory(&feature, output, &mut c.intoIndexCodec())
+            createAppropriateIndexInMemory(feature, output, tag, &mut c.intoIndexCodec())
         }
-        Codec::Vcf(mut c) => createAppropriateIndexInMemory(&feature, output, &mut c),
-        Codec::Vcf3(mut c) => createAppropriateIndexInMemory(&feature, output, &mut c),
-        Codec::IntervalList(mut c) => createAppropriateIndexInMemory(&feature, output, &mut c),
-        Codec::Bed(mut c) => createAppropriateIndexInMemory(&feature, output, &mut c),
-        Codec::Gff(mut c) => createAppropriateIndexInMemory(&feature, output, &mut c),
+        Codec::Vcf(mut c) => createAppropriateIndexInMemory(feature, output, tag, &mut c),
+        Codec::Vcf3(mut c) => createAppropriateIndexInMemory(feature, output, tag, &mut c),
+        Codec::IntervalList(mut c) => createAppropriateIndexInMemory(feature, output, tag, &mut c),
+        Codec::Bed(mut c) => createAppropriateIndexInMemory(feature, output, tag, &mut c),
+        Codec::Gff(mut c) => createAppropriateIndexInMemory(feature, output, tag, &mut c),
     }?;
     let indexPath = determineFileName(&index, path, output)?;
     index.writePath(&indexPath).map_err(|_| {
@@ -117,34 +162,17 @@ fn doWork(input: &str, output: Option<&str>) -> HtsResult<PathBuf> {
             indexPath.display()
         ))
     })?;
-    Ok(indexPath)
-}
-
-fn execute(args: &[impl AsRef<OsStr>]) -> HtsResult<()> {
-    let (mut input, mut output) = (None, None);
-    let intervals = arguments(args, |key, value| {
-        let (slot, option) = match key {
-            "I" | "input" => (&mut input, "I/input"),
-            "O" | "output" => (&mut output, "O/output"),
-            _ => return Err(format!("{key} is not a recognized option").into()),
-        };
-        if slot.replace(value).is_some() {
-            return Err(format!(
-                "Illegal argument value: Argument '{option}' cannot be specified more than once."
-            )
-            .into());
-        }
-        Ok(())
-    })?;
-    if !intervals.is_empty() {
-        return Err("L is not a recognized option".into());
-    }
-    let input = input.ok_or("Argument input was missing: Argument 'input' is required")?;
-    let path = doWork(input, output)?;
-    println!("Tool returned:\n{}", path.display());
+    println!("Tool returned:\n{}", indexPath.display());
     Ok(())
 }
 
 pub fn run_cli_os(args: &[impl AsRef<OsStr>]) -> ExitCode {
-    report(execute(args))
+    crate::command_line_program_native::runFileCommandWithSetup(
+        args,
+        FIELDS,
+        crate::main_program::ToolUsage::IndexFeatureFile,
+        None,
+        bind,
+        doWork,
+    )
 }

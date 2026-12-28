@@ -143,6 +143,10 @@ fn emit_tool_usage() -> std::io::Result<()> {
     collect(root, &mut pages)?;
     let mut source = String::from("match name {\n");
     for (name, path) in pages {
+        #[cfg(not(feature = "preview-cloud-tools"))]
+        if matches!(name.as_str(), "FuncotatorDataSourceDownloader" | "ParallelCopyGCSDirectoryIntoHDFSSpark") {
+            continue;
+        }
         let hidden = path.with_file_name(format!("{name}.hidden.usage.txt"));
         if hidden.is_file() {
             source.push_str(&format!("    {name:?} if show_hidden => Some(include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/\", {hidden:?}))),\n"));

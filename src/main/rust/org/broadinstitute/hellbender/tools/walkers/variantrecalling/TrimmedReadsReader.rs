@@ -21,6 +21,10 @@ pub struct TrimmedRead {
     flow: Option<(FlowBasedRead, usize)>,
 }
 impl TrimmedRead {
+    pub(crate) fn untrimmed(record: SAMRecord) -> Self {
+        Self { record, flow: None }
+    }
+
     pub(crate) fn alignedFlow(&self) -> Option<(&FlowBasedRead, usize)> {
         self.flow.as_ref().map(|(f, offset)| (f, *offset))
     }

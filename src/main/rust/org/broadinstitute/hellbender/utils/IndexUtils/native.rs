@@ -10,13 +10,17 @@ use ruhtsjdk::htsjdk::{
 };
 use std::path::Path;
 
+pub(crate) fn warnMissingDictionary(uri: &str) {
+    if warnEnabled() {
+        eprintln!("WARN  IndexUtils - Feature file \"{uri}\" appears to contain no sequence dictionary. Attempting to retrieve a sequence dictionary from the associated index file");
+    }
+}
+
 pub(crate) fn createSequenceDictionaryFromFeatureIndex(
     path: &Path,
     uri: &str,
 ) -> HtsResult<Option<SAMSequenceDictionary>> {
-    if warnEnabled() {
-        eprintln!("WARN  IndexUtils - Feature file \"{uri}\" appears to contain no sequence dictionary. Attempting to retrieve a sequence dictionary from the associated index file");
-    }
+    warnMissingDictionary(uri);
     let tribble = format!("{}.idx", path.display());
     if Path::new(&tribble).try_exists().map_err(user)? {
         let index = IndexFactory::loadIndex(&tribble).map_err(user)?;

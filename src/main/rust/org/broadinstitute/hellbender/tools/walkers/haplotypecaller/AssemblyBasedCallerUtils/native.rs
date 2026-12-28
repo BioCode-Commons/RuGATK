@@ -20,6 +20,8 @@ mod realign;
 pub use realign::realignReadsToTheirBestHaplotype;
 #[cfg(not(feature = "htsjdk-jni"))]
 pub(crate) use realign::realignRecordsToTheirBestHaplotype;
+#[cfg(all(feature = "jvm-free", feature = "bwa-index", feature = "gkl-bgzf", not(feature = "htsjdk-jni"), target_os = "linux", target_arch = "x86_64"))]
+pub(crate) use realign::realignRecordsToTheirBestHaplotypeWithAligner;
 
 #[cfg(not(feature = "htsjdk-jni"))]
 #[path = "split_reads.rs"]
@@ -294,6 +296,8 @@ fn missingEventMap() -> Failure {
 #[path = "pileups.rs"]
 mod pileups;
 pub use pileups::{getPileupsOverReference, ReferenceEvidence};
+#[cfg(all(feature = "jvm-free", feature = "bwa-index", feature = "gkl-bgzf", not(feature = "htsjdk-jni"), target_os = "linux", target_arch = "x86_64"))]
+pub(crate) use pileups::forEachCoveredPileup;
 
 #[path = "../../../../utils/fragments/FragmentUtils/native.rs"]
 mod fragment_utils;

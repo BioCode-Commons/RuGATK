@@ -590,6 +590,15 @@ pub(crate) mod native {
     }
 
     pub(crate) fn validateAndResolvePlugins(args:&ParsedArguments<'_>,defaults:&[&str])->HtsResult<()> {
+        validateWalkerPlugins(args, defaults, false)
+    }
+
+    /// Resolve requested names while the descriptor still holds the
+    /// discovered filter set. ReadWalker accepts no additional ad hoc
+    /// filters, so Barclay checks their names before required arguments.
+    pub(crate) fn validateWalkerPlugins(
+        args: &ParsedArguments<'_>, defaults: &[&str], resolve_names: bool,
+    ) -> HtsResult<()> {
         let enabled=args.getUserEnabledReadFilterNames();
         let disabled=args.getUserDisabledReadFilterNames();
         let inverted=args.getUserEnabledInvertedReadFilterNames();
@@ -629,7 +638,7 @@ pub(crate) mod native {
                 return Err(Failure(1,format!("The read filter(s): [{}] exist as tool default filters and were inverted, disable tool default read filters in order to use this filter",bad.join(", "))));
             }
         }
-        if configured.is_some() {
+        if resolve_names || configured.is_some() {
             for n in all {
                 if !names.contains(&n.as_str()) && !defaults.contains(&n.as_str()) {
                     return Err(Failure(1, format!("Unrecognized read filter name: {n}")));

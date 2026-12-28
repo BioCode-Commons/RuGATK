@@ -19,10 +19,30 @@ pub struct ProcessControllerBase {
     controllerId: u64,
     destroyed: bool,
 }
+/// Keep the pipe type through capture. Streaming readers need the file
+/// descriptor to check for immediately available data after a blocking read.
+pub(crate) enum ProcessPipe {
+    Shared(io::PipeReader),
+    Stdout(std::process::ChildStdout),
+    Stderr(std::process::ChildStderr),
+    Empty,
+}
+
+impl Read for ProcessPipe {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Shared(pipe) => pipe.read(bytes),
+            Self::Stdout(pipe) => pipe.read(bytes),
+            Self::Stderr(pipe) => pipe.read(bytes),
+            Self::Empty => Ok(0),
+        }
+    }
+}
+
 pub(crate) struct Running {
     pub child: Child,
-    pub stdout: Option<Box<dyn Read + Send>>,
-    pub stderr: Option<Box<dyn Read + Send>>,
+    pub stdout: Option<ProcessPipe>,
+    pub stderr: Option<ProcessPipe>,
     controllerId: u64,
 }
 impl Drop for Running {
@@ -130,13 +150,13 @@ impl ProcessControllerBase {
         };
         let mut child = cmd.spawn().map_err(launchError)?;
         drop(cmd);
-        let stdout: Box<dyn Read + Send> = match shared {
-            Some(rx) => Box::new(rx),
-            None => Box::new(child.stdout.take().unwrap()),
+        let stdout = match shared {
+            Some(rx) => ProcessPipe::Shared(rx),
+            None => ProcessPipe::Stdout(child.stdout.take().unwrap()),
         };
-        let stderr: Box<dyn Read + Send> = match child.stderr.take() {
-            Some(rx) => Box::new(rx),
-            None => Box::new(io::empty()),
+        let stderr = match child.stderr.take() {
+            Some(rx) => ProcessPipe::Stderr(rx),
+            None => ProcessPipe::Empty,
         };
         RUNNING
             .lock()

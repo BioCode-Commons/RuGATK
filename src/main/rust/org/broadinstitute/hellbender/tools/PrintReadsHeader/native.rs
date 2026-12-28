@@ -36,7 +36,7 @@ impl<'a> PrintReadsHeader<'a> {
     }
 }
 
-const COMMAND: HeaderCommand = HeaderCommand {
+pub(crate) const COMMAND: HeaderCommand = HeaderCommand {
     usage: ToolUsage::PrintReadsHeader,
     requiresReads: PrintReadsHeader::requiresReads(),
     extra: &[],
@@ -51,5 +51,8 @@ pub fn run(args: &[String]) -> ExitCode {
 }
 
 pub fn run_os(argv: &[OsString]) -> ExitCode {
+    if let Some(result) = crate::main_program::namedRequest("PrintReadsHeader", argv) {
+        return crate::variant_walker::native::report(result);
+    }
     COMMAND.run_os(argv)
 }

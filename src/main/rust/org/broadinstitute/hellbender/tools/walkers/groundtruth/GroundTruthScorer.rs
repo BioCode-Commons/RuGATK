@@ -42,12 +42,12 @@ use std::{
 };
 
 const GATK_ERROR: &str = "org.broadinstitute.hellbender.exceptions.GATKException";
-enum Csv {
+pub(crate) enum Csv {
     Plain(BufWriter<File>),
     Gzip(GzipWriter<File>),
 }
 impl Csv {
-    fn new(path: &str) -> io::Result<Self> {
+    pub(crate) fn new(path: &str) -> io::Result<Self> {
         let file = File::create(path)?;
         if path.ends_with(".gz") {
             Ok(Self::Gzip(GzipWriter::new(file, 6)?))
@@ -55,7 +55,7 @@ impl Csv {
             Ok(Self::Plain(BufWriter::new(file)))
         }
     }
-    fn writeLine(&mut self, line: &str) -> HtsResult<()> {
+    pub(crate) fn writeLine(&mut self, line: &str) -> HtsResult<()> {
         let out: &mut dyn Write = match self {
             Self::Plain(s) => s,
             Self::Gzip(s) => s,
@@ -63,7 +63,7 @@ impl Csv {
         writeln!(out, "{line}")
             .map_err(|e| exception(GATK_ERROR, format!("failed to write output record: {e}")))
     }
-    fn close(&mut self) -> HtsResult<()> {
+    pub(crate) fn close(&mut self) -> HtsResult<()> {
         match self {
             Self::Plain(s) => s.flush(),
             Self::Gzip(s) => s.finish(),

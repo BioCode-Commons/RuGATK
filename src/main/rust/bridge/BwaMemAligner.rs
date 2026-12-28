@@ -177,23 +177,78 @@ impl Output {
     }
 }
 
+// Spark shares a cached index, whereas SingleSequenceReferenceAligner owns a
+// private one for exactly the lifetime of the aligner. Never self-borrow.
+enum Index<'a> {
+    Borrowed(&'a BwaMemIndex),
+    Owned(Box<BwaMemIndex>),
+}
+
+impl std::ops::Deref for Index<'_> {
+    type Target = BwaMemIndex;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(i) => i,
+            Self::Owned(i) => i,
+        }
+    }
+}
+
 pub struct BwaMemAligner<'a> {
-    index: &'a BwaMemIndex,
+    index: Index<'a>,
     flags: i32,
     nThreads: Option<i32>,
+    replaceFlags: bool,
+    minSeedLength: Option<i32>,
+    splitFactor: Option<f32>,
+    dropRatio: Option<f32>,
+    closed: bool,
+}
+impl BwaMemAligner<'static> {
+    pub(crate) fn withOwnedIndex(index: BwaMemIndex) -> HtsResult<Self> {
+        Self::fromIndex(Index::Owned(Box::new(index)))
+    }
+
+    pub(crate) fn closeOwnedIndex(&self) -> HtsResult<()> {
+        match &self.index {
+            Index::Owned(index) => index.close(),
+            Index::Borrowed(_) => Ok(()),
+        }
+    }
 }
 impl<'a> BwaMemAligner<'a> {
     pub fn new(index: &'a BwaMemIndex) -> HtsResult<Self> {
+        Self::fromIndex(Index::Borrowed(index))
+    }
+
+    fn fromIndex(index: Index<'a>) -> HtsResult<Self> {
         if !index.isOpen() {
             return Err(exception(
                 "java.lang.IllegalStateException",
                 "Can't create aligner: bwa-mem index has been closed",
             ));
         }
-        Ok(Self { index, flags: 0, nThreads: None })
+        Ok(Self {
+            index,
+            flags: 0,
+            nThreads: None,
+            replaceFlags: false,
+            minSeedLength: None,
+            splitFactor: None,
+            dropRatio: None,
+            closed: false,
+        })
     }
+
     pub(crate) fn setNThreadsOption(&mut self, threads: usize) {
         self.nThreads = Some(threads.clamp(1, i32::MAX as usize) as i32);
+    }
+
+    pub fn close(&mut self) {
+        // Only the wrapper owns the index. Closing the aligner releases its
+        // options, which the native bridge allocates per call.
+        self.closed = true;
     }
     pub fn alignPairs(&mut self) {
         self.flags |= 2
@@ -202,7 +257,46 @@ impl<'a> BwaMemAligner<'a> {
         self.flags |= 8
     }
 
+    fn ensureOpen(&self) -> HtsResult<()> {
+        if self.closed {
+            return Err(Failure(
+                3,
+                "java.lang.IllegalStateException: The aligner has been closed.".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) const MEM_F_ALL: i32 = 0x8;
+
+    pub(crate) fn setFlagOption(&mut self, flag: i32) -> HtsResult<()> {
+        self.ensureOpen()?;
+        self.replaceFlags = true;
+        self.flags = flag;
+        Ok(())
+    }
+
+    pub(crate) fn setMinSeedLengthOption(&mut self, length: i32) -> HtsResult<()> {
+        self.ensureOpen()?;
+        self.minSeedLength = Some(length);
+        Ok(())
+    }
+
+    pub(crate) fn setSplitFactorOption(&mut self, factor: f32) -> HtsResult<()> {
+        self.ensureOpen()?;
+        self.splitFactor = Some(factor);
+        Ok(())
+    }
+
+    pub(crate) fn setDropRatioOption(&mut self, ratio: f32) -> HtsResult<()> {
+        self.ensureOpen()?;
+        self.dropRatio = Some(ratio);
+        Ok(())
+    }
+
     pub fn alignSeqs(&self, sequences: &[&[u8]]) -> HtsResult<Vec<Vec<Alignment>>> {
+        // Java obtains getOpts() before checking the index or iterating input.
+        self.ensureOpen()?;
         if sequences.is_empty() {
             return Ok(Vec::new());
         }
@@ -271,14 +365,30 @@ impl<'a> BwaMemAligner<'a> {
             let opts = Allocation(NonNull::new(unsafe { init() }.cast()).ok_or_else(malformed)?);
             let mut size = 0;
             // SAFETY: cb950614, Linux x86-64, sizeof(mem_opt_t)=168,
-            // offsetof(flag)=60 and offsetof(n_threads)=92, as in the pinned
-            // setFlagOption and setNThreadsOption. The native call borrows
+            // gatk-bwamem-jni 1.0.4 BwaMemAligner.java lines 75-98 uses
+            // native-order int at 60/64/92 and float at 76/104. The allocation
+            // is malloc-aligned. Unspecified parameters keep the values
+            // initialized by mem_opt_init. The native call borrows
             // exactly the count-prefixed, NUL-terminated sequences above.
             let p = unsafe {
-                let flags = opts.0.as_ptr().add(60).cast::<i32>();
-                *flags |= self.flags;
+                let options = opts.0.as_ptr();
+                let flags = options.add(60).cast::<i32>();
+                if self.replaceFlags {
+                    *flags = self.flags;
+                } else {
+                    *flags |= self.flags;
+                }
+                if let Some(length) = self.minSeedLength {
+                    options.add(64).cast::<i32>().write(length);
+                }
+                if let Some(factor) = self.splitFactor {
+                    options.add(76).cast::<f32>().write(factor);
+                }
                 if let Some(threads) = self.nThreads {
-                    *opts.0.as_ptr().add(92).cast::<i32>() = threads;
+                    options.add(92).cast::<i32>().write(threads);
+                }
+                if let Some(ratio) = self.dropRatio {
+                    options.add(104).cast::<f32>().write(ratio);
                 }
                 align(
                     lease.as_ptr(),

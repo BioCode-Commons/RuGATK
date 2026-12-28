@@ -200,6 +200,32 @@ impl<R: PileupReadBases + ?Sized> PileupElement<'_, R> {
             self.read.getBase(self.offset)
         }
     }
+
+    /// getNextIndelCigarElement checks the following deletion before an
+    /// intervening insertion. Arrays.copyOfRange pads a short tail with zeros.
+    pub fn getBasesOfImmediatelyFollowingInsertion(&self) -> Result<Option<String>, CigarIndexError> {
+        if self.isBeforeDeletionStart()? || !self.isBeforeInsertion()? {
+            return Ok(None);
+        }
+        let element = self.read.getCigarElement(self.current_cigar_offset.wrapping_add(1))?;
+        let first = self.offset.wrapping_add(1);
+        let mut bases = Vec::with_capacity((element.length as usize).min(256));
+        for i in 0..element.length {
+            match self.read.getBase(first.wrapping_add(i)) {
+                Ok(base) => bases.push(base),
+                Err(err) if first >= 0 && (first as usize) <= err.size && err.index >= 0
+                    && (err.index as usize) >= err.size => {
+                    bases.resize(element.length as usize, 0);
+                    break;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(Some(match String::from_utf8(bases) {
+            Ok(s) => s,
+            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+        }))
+    }
 }
 /// Base qualities are signed Java bytes, including the deletion sentinel.
 pub trait PileupReadQualities: PileupRead {

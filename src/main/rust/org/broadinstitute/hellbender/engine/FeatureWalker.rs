@@ -10,7 +10,7 @@ use crate::{
     failure::{Failure, HtsResult},
     rd_codec,
     reference_context_native::ReferenceContext,
-    required_interval_argument_collection::resolveIntervals,
+    required_interval_argument_collection::collectionWithFiles,
     simple_interval::SimpleInterval,
     sv_features_header::SVFeaturesHeader,
     variant_walker::native::user,
@@ -269,6 +269,16 @@ impl FeatureWalker {
         indexed: bool,
         raw: &str,
     ) -> HtsResult<Vec<SimpleInterval>> {
+        Self::resolveFeatureIntervalsWithWarnings(args, dictionary, indexed, raw, false)
+    }
+
+    pub(crate) fn resolveFeatureIntervalsWithWarnings(
+        args: &ParsedArguments,
+        dictionary: Option<&SAMSequenceDictionary>,
+        indexed: bool,
+        raw: &str,
+        warn_unknown: bool,
+    ) -> HtsResult<Vec<SimpleInterval>> {
         let dict = dictionary
             .ok_or_else(|| user("We require a sequence dictionary from a reference, a source of reads, or a source of variants to process intervals.  Since reference and reads files generally contain sequence dictionaries, this error most commonly occurs for VariantWalkers that do not require a reference or reads.  You can fix the problem by passing a reference file with a sequence dictionary via the -R argument or you can run the tool UpdateVCFSequenceDictionary on your vcf."))?;
         if !indexed {
@@ -279,7 +289,9 @@ impl FeatureWalker {
             .iter()
             .map(String::as_str)
             .collect::<Vec<_>>();
-        resolveIntervals(&specs, args, dict)
+        let mut collection = collectionWithFiles(&specs, args, dict)?;
+        collection.warnOnUnknownLength = warn_unknown && crate::command_line_program_native::warnEnabled();
+        collection.getTraversalParameters(dict)
     }
 
     pub(crate) fn indexDictionary(index: &impl Index) -> HtsResult<SAMSequenceDictionary> {

@@ -29,6 +29,7 @@ pub struct DebugHistograms {
 }
 
 pub struct ReadThreadingAssembler {
+    pub smithWatermanImplementation: crate::smith_waterman::Implementation,
     pub kmerSizes: Vec<i32>,
     pub dontIncreaseKmerSizesForCycles: bool,
     pub allowNonUniqueKmersInRef: bool,
@@ -96,6 +97,7 @@ impl ReadThreadingAssembler {
             ChainPruner::LowWeight { pruneFactor }
         };
         Ok(Self {
+            smithWatermanImplementation: crate::smith_waterman::Implementation::default(),
             kmerSizes,
             dontIncreaseKmerSizesForCycles: args.dontIncreaseKmerSizesForCycles,
             allowNonUniqueKmersInRef: args.allowNonUniqueKmersInRef,

@@ -1,4 +1,4 @@
-//! FlowBasedHMMEngine in the indexed HaplotypeBasedVariantRecaller path.
+//! FlowBasedHMMEngine for indexed recall and raw FASTA haplotype likelihoods.
 #![allow(non_snake_case)]
 use crate::{
     allele_likelihoods_native::SampleEvidenceLikelihoods,
@@ -10,6 +10,7 @@ use crate::{
     flow_based_haplotype_native::FlowBasedHaplotype,
     flow_based_pair_hmm_native::FlowBasedPairHMM,
     flow_based_read_native::FlowBasedRead,
+    haplotype_native::Haplotype,
     haplotype_region_walker::RegionHaplotype,
     math_utils::fastRound,
     non_symmetrical_pairhmm_input_score_imputator::NonSymmetricalPairHMMInputScoreImputator,
@@ -109,6 +110,32 @@ impl FlowBasedHMMEngine {
         header: &SAMFileHeader,
         reads: &[TrimmedRead],
     ) -> HtsResult<SampleEvidenceLikelihoods> {
+        let mut result = self.computeMatrix(haplotypes, header, reads, |hap, order| {
+            FlowBasedHaplotype::new(hap, order)
+        })?;
+        result.normalizeLikelihoods(self.log10globalReadMismappingRate, true)?;
+        Ok(result)
+    }
+
+    /// The raw matrix is written without filtering or normalization.
+    pub fn computeReadLikelihoodsForFasta(
+        &mut self,
+        haplotypes: &[Haplotype],
+        header: &SAMFileHeader,
+        reads: &[TrimmedRead],
+    ) -> HtsResult<SampleEvidenceLikelihoods> {
+        self.computeMatrix(haplotypes, header, reads, |hap, order| {
+            FlowBasedHaplotype::fromBases(hap.getBases(), order)
+        })
+    }
+
+    fn computeMatrix<T>(
+        &mut self,
+        haplotypes: &[T],
+        header: &SAMFileHeader,
+        reads: &[TrimmedRead],
+        convert: impl Fn(&T, &str) -> HtsResult<FlowBasedHaplotype>,
+    ) -> HtsResult<SampleEvidenceLikelihoods> {
         let rg = FlowBasedAlignmentLikelihoodEngine::readGroupInfo(
             &self.fbargs,
             &mut HashMap::new(),
@@ -117,7 +144,7 @@ impl FlowBasedHMMEngine {
         )?;
         let haps = haplotypes
             .iter()
-            .map(|h| FlowBasedHaplotype::new(h, &rg.flowOrder))
+            .map(|h| convert(h, &rg.flowOrder))
             .collect::<HtsResult<Vec<_>>>()?;
         let mut values = (0..haps.len())
             .map(|_| Vec::with_capacity(reads.len()))
@@ -146,8 +173,6 @@ impl FlowBasedHMMEngine {
                 &mut values,
             )?;
         }
-        let mut result = SampleEvidenceLikelihoods::new(values, reads.len(), None)?;
-        result.normalizeLikelihoods(self.log10globalReadMismappingRate, true)?;
-        Ok(result)
+        SampleEvidenceLikelihoods::new(values, reads.len(), None)
     }
 }

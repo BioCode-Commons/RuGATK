@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 #
-# Launcher script for GATK tools. Delegates to java -jar, spark-submit, or gcloud as appropriate,
-# and sets many important Spark and htsjdk properties before launch.
+# A standalone JVM-free installation runs local tools directly. Mixed installations
+# retain the upstream launcher rules unless a backend is explicitly requested.
 #
 # If running a non-Spark tool, or a Spark tool in local mode, will search for GATK executables
 # as follows:
@@ -353,19 +353,37 @@ def cacheJarOnGCS(jar, dryRun):
             return jar
 
 
+def isStandaloneInstall(executable):
+    if not os.path.isfile(executable) or not os.access(executable, os.X_OK):
+        return False
+    if any(name in os.environ for name in (GATK_LOCAL_JAR_ENV_VARIABLE, "RUGATK_BIN", "RUGATK_ANNOTATIONS_DIR")):
+        return False
+    if os.path.exists(GATK_RUN_SCRIPT) or os.path.isfile(os.path.join(script, "target", "release", "gatk-rs")):
+        return False
+    if getNewestJarInDir(os.path.join(script, "target", "annotations"), ".jar", projectName):
+        return False
+    return not any(getNewestJarInDir(path, "local.jar", projectName) for path in (script, BIN_PATH))
+
+
 def runGATK(sparkRunner, suppliedSparkSubmitCommand, dryrun, gatkArgs, sparkArgs, javaOptions, debugPort, debugSuspend, native=None):
-    if os.environ.get("RUGATK_BACKEND") == "jvm-free":
+    backend = os.environ.get("RUGATK_BACKEND")
+    standalone = os.path.join(script, "target", "jvm-free", "release", "gatk-rs")
+    if (backend is None and native is None and sparkRunner in (None, "LOCAL")
+            and not suppliedSparkSubmitCommand and not sparkArgs and javaOptions is None
+            and debugPort is None and not debugSuspend and isStandaloneInstall(standalone)):
+        backend = "jvm-free"
+    if backend == "jvm-free":
         if sparkRunner not in (None, "LOCAL") or suppliedSparkSubmitCommand or sparkArgs:
             raise GATKLaunchException("Spark is unavailable with the jvm-free backend")
         if javaOptions is not None or debugPort is not None or debugSuspend:
             raise GATKLaunchException("JVM options are unavailable with the jvm-free backend")
-        executable = os.environ.get("RUGATK_BIN", os.path.join(script, "target", "jvm-free", "release", "gatk-rs"))
+        executable = os.environ.get("RUGATK_BIN", standalone)
         try:
             runCommand([executable] + gatkArgs, dryrun)
         except OSError as error:
             raise GATKLaunchException("Could not start the JVM-free RuGATK executable: " + str(error))
         return
-    if os.environ.get("RUGATK_BACKEND") == "bqsr":
+    if backend == "bqsr":
         if sparkRunner not in (None, "LOCAL"):
             raise GATKLaunchException("The bqsr backend requires the local GATK runtime")
         if not gatkArgs or (not gatkArgs[0].startswith("-") and gatkArgs[0] not in ("BaseRecalibrator", "ApplyBQSR")):
@@ -387,7 +405,6 @@ def runGATK(sparkRunner, suppliedSparkSubmitCommand, dryrun, gatkArgs, sparkArgs
         command += ["-Dgatk.rs.bqsr.library=" + library, "-jar", overlay]
         runCommand(command + gatkArgs + sparkArgs, dryrun)
         return
-    backend = os.environ.get("RUGATK_BACKEND")
     root = os.path.abspath(os.environ.get("RUGATK_ANNOTATIONS_DIR", os.path.join(script, "target", "annotations")))
     local_command = gatkArgs[0] if sparkRunner in (None, "LOCAL") and gatkArgs else None
     # FilterMutectCalls needs the original class layout to preserve the written sensitivity.

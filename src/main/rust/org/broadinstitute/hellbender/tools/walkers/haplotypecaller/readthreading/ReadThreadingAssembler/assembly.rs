@@ -176,7 +176,7 @@ impl ReadThreadingAssembler {
                 .getCigar()
                 .ok_or_else(|| illegal("Missing reference CIGAR"))?,
         );
-        let mut ws = Workspace::default();
+        let mut ws = Workspace::new(self.smithWatermanImplementation);
         let mut paths = Vec::<Haplotype>::new();
         // All local assembly results in this branch are temporary. Carry
         // one insertion-ordered set across graphs and materialize the final

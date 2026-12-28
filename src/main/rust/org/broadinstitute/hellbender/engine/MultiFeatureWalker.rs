@@ -282,3 +282,391 @@ impl<F: MultiFeature> MultiFeatureWalker<F> {
         Ok(())
     }
 }
+
+/// MultiFeatureWalker's traversal has a different contract from MultiVariantWalker.
+/// Retain the original header per source, do not merge equal-position variants,
+/// and use the end coordinate when ordering tied starts.
+#[cfg(all(feature = "preview-file-tools", not(feature = "htsjdk-jni")))]
+pub(crate) mod variants {
+    use super::{betterDictionary, DictSource, Dictionary, Key, MergingIterator};
+    use crate::{
+        failure::{Failure, HtsResult},
+        feature_input::native::FeatureInput,
+        feature_interval_iterator_native::queryFeatures,
+        feature_manager_native::{getCodecForFile, Codec},
+        feature_walker::FeatureWalker,
+        gatk_tool_native::{load_master_for_reads, InputHeaders},
+        index_utils_native::{createSequenceDictionaryFromFeatureIndex, warnMissingDictionary},
+        main_program::ToolUsage,
+        queryname_sam::scalarGATKPath,
+        read_walker_native::ReadsPathDataSource,
+        reference_context_native::ReferenceContext,
+        required_interval_argument_collection::checkIndex,
+        simple_interval::SimpleInterval,
+        variant_walker::native::user,
+    };
+    use ruhtsjdk::htsjdk::{
+        io::{HtsPath, IOPath},
+        samtools::{
+            util::{Interval, Locatable},
+            SAMFileHeader,
+        },
+        tribble::{AbstractFeatureReader, Feature, FeatureReader},
+        variant::{variantcontext::VariantContext, vcf::VCFHeader},
+    };
+    use rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments;
+    use std::{cell::OnceCell, io, sync::Arc};
+
+    pub enum WalkedFeature {
+        Variant(VariantContext),
+        Interval(Interval),
+    }
+
+    impl WalkedFeature {
+        fn location(&self) -> &dyn Locatable {
+            match self {
+                Self::Variant(v) => v,
+                Self::Interval(i) => i,
+            }
+        }
+    }
+
+    type Tribble<F, H> = Box<dyn FeatureReader<Record = F, Header = H>>;
+    type Iter<'a> = Box<dyn Iterator<Item = io::Result<WalkedFeature>> + 'a>;
+
+    enum Reader {
+        Variants(Tribble<VariantContext, Arc<VCFHeader>>),
+        Intervals(Tribble<Interval, SAMFileHeader>),
+    }
+
+    fn stream<'a, F: Feature + 'static, H: 'static>(
+        reader: &'a mut Tribble<F, H>,
+        intervals: Option<&'a [SimpleInterval]>,
+        wrap: fn(F) -> WalkedFeature,
+    ) -> io::Result<Iter<'a>> {
+        let records = match intervals {
+            None => reader.iterator()?,
+            Some([q]) => reader.query(q.getContig(), q.getStart(), q.getEnd())?,
+            Some(ranges) => {
+                let records = queryFeatures(reader.as_mut(), ranges, |r, q| {
+                    r.query(q.getContig(), q.getStart(), q.getEnd())
+                });
+                return Ok(Box::new(records.map(move |item| item.map(wrap))));
+            }
+        };
+        Ok(Box::new(records.map(move |item| item.map(wrap))))
+    }
+
+    struct Source<'a> {
+        input: FeatureInput<'a>,
+        reader: Reader,
+        indexed: bool,
+        dictionary: Option<Dictionary>,
+        index_dictionary: OnceCell<Option<Dictionary>>,
+    }
+
+    impl Source<'_> {
+        fn getSequenceDictionary(&self) -> HtsResult<Option<&Dictionary>> {
+            if let Some(d) = self.dictionary.as_ref().filter(|d| !d.isEmpty()) {
+                return Ok(Some(d));
+            }
+            if !self.indexed {
+                return Ok(None);
+            }
+            let file = self.input.asHtsPath();
+            if let Some(cached) = self.index_dictionary.get() {
+                // GATKTool may request dictionaries again during validation.
+                // Preserve its diagnostic without reading the same index again.
+                warnMissingDictionary(file.getURIString());
+                return Ok(cached.as_ref());
+            }
+            let dict = createSequenceDictionaryFromFeatureIndex(
+                file.toPath().map_err(user)?,
+                file.getURIString(),
+            )?;
+            Ok(self.index_dictionary.get_or_init(|| dict).as_ref())
+        }
+    }
+
+    fn getAllSequenceDictionaries<'a>(sources: &'a [Source<'_>]) -> HtsResult<Vec<&'a Dictionary>> {
+        sources
+            .iter()
+            .filter_map(|s| s.getSequenceDictionary().transpose())
+            .collect()
+    }
+
+    pub(crate) struct VariantFeatures<'a> {
+        sources: Vec<Source<'a>>,
+        dictionary: Dictionary,
+        intervals: Option<Vec<SimpleInterval>>,
+    }
+
+    fn initializeFeatures<'a>(args: &'a ParsedArguments<'_>) -> HtsResult<Vec<Source<'a>>> {
+        let files = args.values("feature");
+        let mut sources: Vec<Source<'a>> = Vec::with_capacity(files.len());
+        for (raw, tag) in files.iter().zip(args.tags("feature")) {
+            let input = FeatureInput::from_argument(raw, tag.as_deref())?;
+            if sources.iter().any(|source| source.input == input) {
+                continue;
+            }
+            let file = input.asHtsPath();
+            let path = file.toPath().map_err(user)?;
+            if !path.try_exists().map_err(user)? {
+                return Err(user(format!(
+                    "Couldn't read file {}. Error was: It doesn't exist.",
+                    file.getURIString()
+                )));
+            }
+            let uri = file.getURIString();
+            let on_error = |err| {
+                #[cfg(feature = "gkl-bgzf")]
+                {
+                    crate::multi_variant_walker_native::featureReaderError(path, err)
+                }
+                #[cfg(not(feature = "gkl-bgzf"))]
+                {
+                    user(err)
+                }
+            };
+            let mut reader = match getCodecForFile(uri)? {
+                Codec::Vcf(codec) => Reader::Variants(
+                    AbstractFeatureReader::getFeatureReaderWithRequirement(uri, codec, false)
+                        .map_err(on_error)?,
+                ),
+                Codec::Vcf3(codec) => Reader::Variants(
+                    AbstractFeatureReader::getFeatureReaderWithRequirement(uri, codec, false)
+                        .map_err(on_error)?,
+                ),
+                Codec::IntervalList(codec) => Reader::Intervals(
+                    AbstractFeatureReader::getFeatureReaderWithRequirement(uri, codec, false)
+                        .map_err(on_error)?,
+                ),
+                _ => {
+                    return Err(Failure(
+                        69,
+                        "ExampleMultiFeatureWalker supports local VCF and interval lists."
+                            .into(),
+                    ))
+                }
+            };
+            let indexed = match &mut reader {
+                Reader::Variants(r) => r.hasIndex(),
+                Reader::Intervals(r) => r.hasIndex(),
+            }
+            .map_err(user)?;
+            checkIndex(input.getFeaturePath(), input.getTag(), indexed)?;
+            // The list's SAM header decodes the input but is not a VCF
+            // dictionary. Its index is eligible for GATKTool validation only.
+            let dictionary = match &reader {
+                Reader::Variants(r) => r
+                    .getHeader()
+                    .ok_or_else(|| user("No VCF header found"))?
+                    .getSequenceDictionary()
+                    .map_err(user)?,
+                Reader::Intervals(_) => None,
+            };
+            sources.push(Source {
+                input,
+                reader,
+                indexed,
+                dictionary,
+                index_dictionary: OnceCell::new(),
+            });
+        }
+        Ok(sources)
+    }
+
+    impl<'a> VariantFeatures<'a> {
+        pub(crate) fn onStartup(
+            args: &'a ParsedArguments<'_>,
+            usage: ToolUsage,
+        ) -> HtsResult<Self> {
+            let master = load_master_for_reads(args)?;
+            let file = scalarGATKPath(args, "reference")
+                .map(HtsPath::new)
+                .transpose()
+                .map_err(user)?;
+            let path = file
+                .as_ref()
+                .map(IOPath::toPath)
+                .transpose()
+                .map_err(user)?;
+            let reference = path.map(ReferenceContext::new).transpose()?;
+            let mut reads = (!args.values("input").is_empty())
+                .then(|| ReadsPathDataSource::open(args, path, true))
+                .transpose()?;
+            let sources = initializeFeatures(args)?;
+            let referenceDict = reference
+                .as_ref()
+                .map(ReferenceContext::getSequenceDictionary)
+                .transpose()?;
+            let readDict = reads
+                .as_ref()
+                .map(|r| r.getHeader().getSequenceDictionary());
+            let primary = master.as_ref().or(referenceDict).or(readDict);
+            // GATKTool resolves intervals before MultiFeatureWalker selects its
+            // largest dictionary. A feature dictionary can drive -L only if unique.
+            let intervals = if args.values("intervals").is_empty()
+                && args.values("exclude-intervals").is_empty()
+            {
+                None
+            } else {
+                let best = if let Some(dict) = primary {
+                    Some(dict)
+                } else {
+                    match getAllSequenceDictionaries(&sources)?.as_slice() {
+                        [one] => Some(*one),
+                        _ => None,
+                    }
+                };
+                let resolved = FeatureWalker::resolveFeatureIntervalsWithWarnings(args, best, true, "", true)
+                    .inspect_err(|err| usage.print_read_interval_error_usage(args, err))?;
+                (!resolved.is_empty()).then_some(resolved)
+            };
+            if args.get("disable-sequence-dictionary-validation") != Some("true") {
+                let featureDicts = getAllSequenceDictionaries(&sources)?;
+                if primary.is_none() {
+                    // getBestAvailableSequenceDictionary consults the features
+                    // again when there is no master, reference or reads header.
+                    for source in &sources {
+                        if source.index_dictionary.get().is_some() {
+                            warnMissingDictionary(source.input.asHtsPath().getURIString());
+                        }
+                    }
+                }
+                InputHeaders::validate_feature_headers(
+                    master.as_ref(),
+                    referenceDict,
+                    readDict,
+                    reads.as_ref().is_some_and(|r| r.has_cram),
+                    &featureDicts,
+                )?;
+            }
+            let dictionary =
+                Self::setDictionaryAndSamples(master, referenceDict, readDict, &sources)?;
+            if let Some(reader) = &mut reads {
+                reader.close()?;
+            }
+            if let Some(reference) = reference {
+                reference.close()?;
+            }
+            Ok(Self {
+                sources,
+                dictionary,
+                intervals,
+            })
+        }
+
+        fn setDictionaryAndSamples(
+            master: Option<Dictionary>,
+            reference: Option<&Dictionary>,
+            reads: Option<&Dictionary>,
+            sources: &[Source<'_>],
+        ) -> HtsResult<Dictionary> {
+            let mut dict = master.map(|dictionary| DictSource {
+                source: "sequence-dictionary".into(),
+                dictionary,
+            });
+            if let Some(reference) = reference {
+                betterDictionary(&mut dict, "reference", reference)?;
+            }
+            if let Some(reads) = reads {
+                betterDictionary(&mut dict, "read-source", reads)?;
+            }
+            for source in sources {
+                if let Some(header) = source.dictionary.as_ref() {
+                    let name = source.input.getName()?.unwrap_or_default();
+                    betterDictionary(&mut dict, &name, header)?;
+                }
+            }
+            // Keep sample names in the original VCF headers. This walker prints
+            // each feature unchanged and never asks for their sorted union.
+            dict.map(|d| d.dictionary).ok_or_else(|| {
+                user("No dictionary found.  Provide one as --sequence-dictionary or --reference.")
+            })
+        }
+
+        pub(crate) fn traverse(
+            &mut self,
+            mut apply: impl FnMut(WalkedFeature) -> HtsResult<()>,
+        ) -> HtsResult<()> {
+            let mut queue = MergingIterator::default();
+            let mut inputs = Vec::with_capacity(self.sources.len());
+            for (i, source) in self.sources.iter_mut().enumerate() {
+                let reader = &mut source.reader;
+                if self.intervals.is_some() && !source.indexed {
+                    return Err(user(format!(
+                        "Input {} must support random access to enable traversal by intervals. If it's a file, please index it using the bundled tool IndexFeatureFile",
+                        source.input.getRawInputString()
+                    )));
+                }
+                let iterator = match reader {
+                    Reader::Variants(r) => {
+                        stream(r, self.intervals.as_deref(), WalkedFeature::Variant)
+                    }
+                    Reader::Intervals(r) => {
+                        stream(r, self.intervals.as_deref(), WalkedFeature::Interval)
+                    }
+                }
+                .map_err(user)?;
+                let mut context = PQContext {
+                    iterator,
+                    next: None,
+                };
+                if let Some(key) = context.advance(&self.dictionary)? {
+                    queue.addEntry((key, i));
+                }
+                inputs.push(context);
+            }
+            while let Some((key, index)) = queue.next() {
+                let src = &mut inputs[index];
+                let current = src.next.take().expect("a queued entry has a feature");
+                // MergingIterator.next enqueues and checks the successor before
+                // exposing the current feature to the tool.
+                if let Some(next) = src.advance(&self.dictionary)? {
+                    queue.addEntry((next, index));
+                    if next < key {
+                        let f = src.next.as_ref().expect("advanced source").location();
+                        return Err(user(format!(
+                            "inputs are not sorted at {}:{}",
+                            f.getContig().unwrap_or_default(),
+                            f.getStart()
+                        )));
+                    }
+                }
+                apply(current)?;
+            }
+            Ok(())
+        }
+
+        pub(crate) fn close(mut self) -> HtsResult<()> {
+            for source in &mut self.sources {
+                match &mut source.reader {
+                    Reader::Variants(r) => r.close(),
+                    Reader::Intervals(r) => r.close(),
+                }
+                .map_err(user)?;
+            }
+            Ok(())
+        }
+    }
+
+    struct PQContext<'a> {
+        iterator: Iter<'a>,
+        next: Option<WalkedFeature>,
+    }
+
+    impl PQContext<'_> {
+        fn advance(&mut self, dictionary: &Dictionary) -> HtsResult<Option<Key>> {
+            self.next = self.iterator.next().transpose().map_err(user)?;
+            Ok(self.next.as_ref().map(|f| {
+                let f = f.location();
+                (
+                    dictionary.getSequenceIndex(f.getContig().unwrap_or_default()),
+                    f.getStart(),
+                    f.getEnd(),
+                )
+            }))
+        }
+    }
+}

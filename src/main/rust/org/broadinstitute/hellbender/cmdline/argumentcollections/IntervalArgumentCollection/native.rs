@@ -17,6 +17,7 @@ pub(crate) struct IntervalArgumentCollection<'a> {
     pub intervalStrings: Vec<&'a str>,
     // Keep original argument names (including empty files) for diagnostics.
     pub(crate) expandedFiles: BTreeMap<&'a str, Vec<String>>,
+    pub(crate) warnOnUnknownLength: bool,
     excludeIntervalStrings: Vec<&'a str>,
     intervalSetRule: Option<&'a str>,
     intervalMergingRule: Option<&'a str>,
@@ -154,6 +155,12 @@ impl<'a> IntervalArgumentCollection<'a> {
                     }
                     let item = parse_traversal_interval(spec, &lengths)
                         .map_err(|_| invalid_interval(spec, &lengths))?;
+                    if self.warnOnUnknownLength && lengths.get(item.getContig()) == Some(&0) {
+                        eprintln!(
+                            "WARN  GenomeLocParser - The available sequence dictionary does not contain a sequence length for contig ({}). Skipping validation of the genome loc end coordinate ({}).",
+                            item.getContig(), item.getEnd()
+                        );
+                    }
                     if pad == 0 {
                         group.push(item);
                     } else {

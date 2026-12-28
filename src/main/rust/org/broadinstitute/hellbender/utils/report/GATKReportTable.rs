@@ -12,7 +12,7 @@ use crate::{
 };
 use rupicard_jdk::java::{
     lang::{double, integer::parseInt, j_str::JStr},
-    util::formatter::DoubleFormat,
+    util::formatter::{DoubleFormat, FormatError},
 };
 use std::{
     borrow::Cow,
@@ -110,12 +110,14 @@ impl<'a> Cell<'a> {
                 return Ok(self.javaText().into_owned());
             }
             let pattern = if ty == Type::Unknown { "%.8f" } else { format };
-            return DoubleFormat::parse(pattern)
-                .and_then(|formatter| formatter.format(value))
+            return decimal(pattern, value)
                 .map_err(|e| Failure(3, format!("{}: {}", e.class, e.message)));
         }
         match format {
-            "%D" => Err(Failure(3, "java.util.UnknownFormatConversionException: Conversion = 'D'".into())),
+            "%D" => Err(Failure(
+                3,
+                "java.util.UnknownFormatConversionException: Conversion = 'D'".into(),
+            )),
             "%B" | "%C" | "%S" => Ok(self.javaText().to_uppercase()),
             _ => Ok(self.javaText().into_owned()),
         }
@@ -140,6 +142,22 @@ impl<'a> Cell<'a> {
     }
 }
 
+// Report layouts use the same few precision patterns across all rows.
+// Cache only fixed, bounded patterns. User-provided formats stay local.
+fn decimal(format: &str, value: f64) -> Result<String, FormatError> {
+    type Cached = OnceLock<Result<DoubleFormat<'static>, FormatError>>;
+    static TWO: Cached = OnceLock::new();
+    static FOUR: Cached = OnceLock::new();
+    static EIGHT: Cached = OnceLock::new();
+    let formatter = match format {
+        "%.2f" => TWO.get_or_init(|| DoubleFormat::parse("%.2f")),
+        "%.4f" => FOUR.get_or_init(|| DoubleFormat::parse("%.4f")),
+        "%.8f" => EIGHT.get_or_init(|| DoubleFormat::parse("%.8f")),
+        _ => return DoubleFormat::parse(format)?.format(value),
+    };
+    formatter.as_ref().map_err(Clone::clone)?.format(value)
+}
+
 fn compareDouble(a: f64, b: f64) -> Ordering {
     if a.is_nan() || b.is_nan() {
         a.is_nan().cmp(&b.is_nan())
@@ -148,11 +166,15 @@ fn compareDouble(a: f64, b: f64) -> Ordering {
     }
 }
 
-fn ROW_COMPARATOR(a: &[Cell<'_>], b: &[Cell<'_>]) -> HtsResult<Ordering> {
+fn ROW_COMPARATOR(a: &DataRow, b: &DataRow, types: &[Type]) -> HtsResult<Ordering> {
     use Cell::*;
-    for (x, y) in a.iter().zip(b) {
+    for (col, &ty) in types.iter().take(a.text.len()).enumerate() {
+        let x = &a.value(col, ty)?;
+        let y = &b.value(col, ty)?;
         let result = match (x, y) {
-            (Null, _) | (_, Null) => return Err(Failure(3, "java.lang.NullPointerException".into())),
+            (Null, _) | (_, Null) => {
+                return Err(Failure(3, "java.lang.NullPointerException".into()))
+            }
             (Byte(x), Byte(y)) => x.cmp(y),
             (Short(x), Short(y)) => x.cmp(y),
             (Integer(x), Integer(y)) => x.cmp(y),
@@ -194,6 +216,14 @@ struct DataRow {
 }
 
 impl DataRow {
+    fn rendered<'s>(&'s self, i: usize, text: &'s str) -> &'s str {
+        if text.is_empty() && matches!(self.original(i), Some(Cell::Null)) {
+            "null"
+        } else {
+            text
+        }
+    }
+
     fn original(&self, col: usize) -> Option<&Cell<'static>> {
         self.cells.as_ref()?.get(col)?.as_ref()
     }
@@ -202,7 +232,13 @@ impl DataRow {
         match self.original(col) {
             Some(Cell::String(s)) => Ok(Cell::String(Cow::Borrowed(s))),
             Some(c) => Ok(c.clone()),
-            None => Ok(ty.Parse(self.text.get(col).ok_or_else(|| array_bounds(col, self.text.len()))?)?.into()),
+            None => Ok(ty
+                .Parse(
+                    self.text
+                        .get(col)
+                        .ok_or_else(|| array_bounds(col, self.text.len()))?,
+                )?
+                .into()),
         }
     }
 }
@@ -226,7 +262,10 @@ pub(crate) struct GATKReportTable {
 }
 
 fn exception(msg: impl std::fmt::Display) -> Failure {
-    Failure(3, format!("org.broadinstitute.hellbender.exceptions.GATKException: {msg}"))
+    Failure(
+        3,
+        format!("org.broadinstitute.hellbender.exceptions.GATKException: {msg}"),
+    )
 }
 
 fn array_bounds(index: usize, len: usize) -> Failure {
@@ -254,14 +293,24 @@ impl GATKReportTable {
         version: GATKReportVersion,
     ) -> HtsResult<Self> {
         if !matches!(version, GATKReportVersion::V1_1) {
-            return Err(exception("We no longer support older versions of the GATK Tables"));
+            return Err(exception(
+                "We no longer support older versions of the GATK Tables",
+            ));
         }
-        let mut next = || lines.next().ok_or_else(|| user("Unexpected end of GATK report."));
+        let mut next = || {
+            lines
+                .next()
+                .ok_or_else(|| user("Unexpected end of GATK report."))
+        };
         let layout = next()?;
         let label: Vec<_> = next()?.splitn(4, ':').collect();
-        let name = label.get(TableNameHeaderFields::NAME.index())
+        let name = label
+            .get(TableNameHeaderFields::NAME.index())
             .ok_or_else(|| user("Missing report table name."))?;
-        let description = label.get(TableNameHeaderFields::DESCRIPTION.index()).copied().unwrap_or_default();
+        let description = label
+            .get(TableNameHeaderFields::DESCRIPTION.index())
+            .copied()
+            .unwrap_or_default();
         let layout: Vec<_> = layout.split(':').collect();
         let width = count(layout.get(TableDataHeaderFields::COLS.index()).copied())?;
         let n = count(layout.get(TableDataHeaderFields::ROWS.index()).copied())?;
@@ -272,9 +321,13 @@ impl GATKReportTable {
             return Err(user("GATK report column count mismatch."));
         }
         let mut table = Self::empty(name, description, width, Sorting::DO_NOT_SORT);
-        let mut formats = layout.into_iter().skip(TableDataHeaderFields::FORMAT_START.index());
+        let mut formats = layout
+            .into_iter()
+            .skip(TableDataHeaderFields::FORMAT_START.index());
         for name in names {
-            let format = formats.next().ok_or_else(|| user("Missing GATK column format"))?;
+            let format = formats
+                .next()
+                .ok_or_else(|| user("Missing GATK column format"))?;
             table.pushColumn(name, format);
         }
         for _ in 0..n {
@@ -313,7 +366,12 @@ impl GATKReportTable {
         Self::withSorting(name, description, numColumns, Sorting::SORT_BY_ROW)
     }
 
-    pub(crate) fn withSorting(name: &str, description: &str, numColumns: i32, sortingWay: Sorting) -> HtsResult<Self> {
+    pub(crate) fn withSorting(
+        name: &str,
+        description: &str,
+        numColumns: i32,
+        sortingWay: Sorting,
+    ) -> HtsResult<Self> {
         if !Self::isValidName(name) {
             return Err(exception(format!("Attempted to set a GATKReportTable name of '{name}'.  GATKReportTable names must be purely alphanumeric - no spaces or special characters are allowed.")));
         }
@@ -321,13 +379,22 @@ impl GATKReportTable {
             return Err(exception(format!("Attempted to set a GATKReportTable description of '{description}'.  GATKReportTable descriptions must not contain newlines.")));
         }
         if numColumns < 0 {
-            return Err(Failure(3, format!("java.lang.IllegalArgumentException: Illegal Capacity: {numColumns}")));
+            return Err(Failure(
+                3,
+                format!("java.lang.IllegalArgumentException: Illegal Capacity: {numColumns}"),
+            ));
         }
-        Ok(Self::empty(name, description, numColumns as usize, sortingWay))
+        Ok(Self::empty(
+            name,
+            description,
+            numColumns as usize,
+            sortingWay,
+        ))
     }
 
     fn isValidName(name: &str) -> bool {
-        name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+        name.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
     }
 
     fn isValidDescription(description: &str) -> bool {
@@ -336,7 +403,9 @@ impl GATKReportTable {
 
     fn ids(&mut self) -> &mut HashMap<RowId, i32> {
         self.rowIdToIndex.get_or_insert_with(|| {
-            (0..self.rows.len() as i32).map(|n| (RowId::Integer(n), n)).collect()
+            (0..self.rows.len() as i32)
+                .map(|n| (RowId::Integer(n), n))
+                .collect()
         })
     }
 
@@ -349,14 +418,23 @@ impl GATKReportTable {
     }
 
     pub(crate) fn addRowID(&mut self, id: &str, populateFirstColumn: bool) -> HtsResult<()> {
-        self.addRowIDMappingWithValue(RowId::String(id.into()), self.getNumRows() as i32, populateFirstColumn)
+        self.addRowIDMappingWithValue(
+            RowId::String(id.into()),
+            self.getNumRows() as i32,
+            populateFirstColumn,
+        )
     }
 
     pub(crate) fn addRowIDMapping(&mut self, id: &str, index: i32) -> HtsResult<()> {
         self.addRowIDMappingWithValue(RowId::String(id.into()), index, false)
     }
 
-    pub(crate) fn addRowIDMappingWithValue(&mut self, id: RowId, index: i32, populateFirstColumn: bool) -> HtsResult<()> {
+    pub(crate) fn addRowIDMappingWithValue(
+        &mut self,
+        id: RowId,
+        index: i32,
+        populateFirstColumn: bool,
+    ) -> HtsResult<()> {
         self.expandTo(index, false);
         if populateFirstColumn {
             self.ids().insert(id.clone(), index);
@@ -383,14 +461,20 @@ impl GATKReportTable {
 
     fn verifyEntry(&self, rowIndex: i32, colIndex: i32) -> HtsResult<()> {
         if rowIndex < 0 || colIndex as usize >= self.getNumColumns() {
-            return Err(exception(format!("attempted to access a cell that does not exist in table '{}'", self.name)));
+            return Err(exception(format!(
+                "attempted to access a cell that does not exist in table '{}'",
+                self.name
+            )));
         }
         Ok(())
     }
 
     fn materializeOrder(&mut self) {
         if let Some(order) = self.columnOrder.take() {
-            self.rows = order.into_iter().map(|i| std::mem::take(&mut self.rows[i])).collect();
+            self.rows = order
+                .into_iter()
+                .map(|i| std::mem::take(&mut self.rows[i]))
+                .collect();
         }
     }
 
@@ -409,7 +493,7 @@ impl GATKReportTable {
                 map.insert(RowId::Integer(i), i);
             }
             self.rows.push(DataRow {
-                text: vec!["null".to_owned(); n],
+                text: vec![String::new(); n],
                 cells: Some(vec![Some(Cell::Null); n].into_boxed_slice()),
             });
         }
@@ -426,10 +510,19 @@ impl GATKReportTable {
     }
 
     fn columnIndex(&self, name: &str) -> HtsResult<i32> {
-        self.columns.iter().rposition(|s| s == name).map(|i| i as i32).ok_or_else(missing_index)
+        self.columns
+            .iter()
+            .rposition(|s| s == name)
+            .map(|i| i as i32)
+            .ok_or_else(missing_index)
     }
 
-    pub(crate) fn setById(&mut self, id: RowId, columnName: &str, value: Cell<'_>) -> HtsResult<()> {
+    pub(crate) fn setById(
+        &mut self,
+        id: RowId,
+        columnName: &str,
+        value: Cell<'_>,
+    ) -> HtsResult<()> {
         let (index, _) = self.rowForId(id);
         self.set(index, self.columnIndex(columnName)?, value)
     }
@@ -445,7 +538,9 @@ impl GATKReportTable {
         };
         let actual = Type::fromObject(value.asValue().unwrap());
         if ty != Type::Unknown && ty != actual {
-            return Err(exception(format!("Tried to add an object of type: {actual:?} to a column of type: {ty:?}")));
+            return Err(exception(format!(
+                "Tried to add an object of type: {actual:?} to a column of type: {ty:?}"
+            )));
         }
         self.materializeOrder();
         self.prepareFormatting();
@@ -455,9 +550,12 @@ impl GATKReportTable {
             return Err(array_bounds(i, n));
         }
         let text = value.formatted(ty, &self.formats[i])?;
-        row.cells.get_or_insert_with(|| vec![None; n].into_boxed_slice())[i] = value.retained(&text);
-        if let Some(columns) = self.columnFormats.as_mut() {
-            Self::updateFormatting(&mut columns[i], &text, "%s");
+        row.cells
+            .get_or_insert_with(|| vec![None; n].into_boxed_slice())[i] = value.retained(&text);
+        if self.fixed.get().is_none() {
+            if let Some(columns) = self.columnFormats.as_mut() {
+                Self::updateFormatting(&mut columns[i], &text, "%s");
+            }
         }
         row.text[i] = text;
         Ok(())
@@ -471,7 +569,9 @@ impl GATKReportTable {
         } else if let Cell::Integer(v) = self.get(index, col)? {
             v
         } else {
-            return Err(exception("Attempting to increment a value in a cell that is not an integer"));
+            return Err(exception(
+                "Attempting to increment a value in a cell that is not an integer",
+            ));
         };
         self.set(index, col, Cell::Integer(prev.wrapping_add(1)))
     }
@@ -519,7 +619,9 @@ impl GATKReportTable {
 
     pub(crate) fn get(&self, rowIndex: i32, columnIndex: i32) -> HtsResult<Cell<'_>> {
         self.verifyEntry(rowIndex, columnIndex)?;
-        self.getRow(rowIndex)?.data.value(columnIndex as usize, self.types[columnIndex as usize])
+        self.getRow(rowIndex)?
+            .data
+            .value(columnIndex as usize, self.types[columnIndex as usize])
     }
 
     /// The native callers pass cells already formatted by the producing tool.
@@ -530,25 +632,33 @@ impl GATKReportTable {
             let index = self.rows.len() as i32;
             ids.insert(RowId::Integer(index), index);
         }
-        if let Some(columns) = self.columnFormats.as_mut() {
+        if let Some(columns) = self
+            .columnFormats
+            .as_mut()
+            .filter(|_| self.fixed.get().is_none())
+        {
             for ((column, format), value) in columns.iter_mut().zip(&self.formats).zip(&values) {
                 Self::updateFormatting(column, value, format);
             }
         }
-        self.rows.push(DataRow { text: values, cells: None });
+        self.rows.push(DataRow {
+            text: values,
+            cells: None,
+        });
     }
 
     // Reading a report should not compute layout unless the table is
     // printed or edited. Capture widths before replacements and concatenation.
     fn initialFormatting(&self) -> Vec<GATKReportColumnFormat> {
-        let mut columns = self.columns.iter().enumerate().map(|(i, name)| {
-            GATKReportColumn::new(name, &self.formats[i], self.types[i])
-        }).collect::<Vec<_>>();
+        let mut columns = self
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, name)| GATKReportColumn::new(name, &self.formats[i], self.types[i]))
+            .collect::<Vec<_>>();
         for row in &self.rows {
-            for (index, (column, value)) in columns.iter_mut().zip(&row.text).enumerate() {
-                if !matches!(row.original(index), Some(Cell::Null)) {
-                    column.updateFormatting(value);
-                }
+            for (column, value) in columns.iter_mut().zip(&row.text) {
+                column.updateFormatting(value);
             }
         }
         columns.into_iter().map(|c| c.columnFormat).collect()
@@ -563,9 +673,13 @@ impl GATKReportTable {
     fn layout(&self) -> &[GATKReportColumnFormat] {
         self.fixed.get_or_init(|| match &self.columnFormats {
             None => self.initialFormatting(),
-            Some(columns) => columns.iter().map(|c| GATKReportColumnFormat {
-                width: c.width, right: c.right
-            }).collect(),
+            Some(columns) => columns
+                .iter()
+                .map(|c| GATKReportColumnFormat {
+                    width: c.width,
+                    right: c.right,
+                })
+                .collect(),
         })
     }
 
@@ -577,45 +691,67 @@ impl GATKReportTable {
     }
 
     pub(crate) fn write(&self, out: &mut impl Write) -> io::Result<()> {
-        self.writeWithSorting(out, self.sortingWay).map_err(io::Error::other)
+        self.writeWithSorting(out, self.sortingWay)
     }
 
-    pub(crate) fn writeWithSorting(&self, out: &mut impl Write, sortingWay: Sorting) -> HtsResult<()> {
-        let header = |out: &mut dyn Write| -> io::Result<()> {
-            write!(out, "#:GATKTable:{}:{}", self.getNumColumns(), self.getNumRows())?;
-            for i in 0..self.columns.len() {
-                write!(out, ":{}", self.format(i))?;
-            }
-            writeln!(out, ":;")?;
-            writeln!(out, "#:GATKTable:{}:{}", self.name, self.description)
-        };
-        header(out).map_err(writeFailure)?;
+    pub(crate) fn writeWithSorting(
+        &self,
+        out: &mut impl Write,
+        sortingWay: Sorting,
+    ) -> io::Result<()> {
+        write!(
+            out,
+            "#:GATKTable:{}:{}",
+            self.getNumColumns(),
+            self.getNumRows()
+        )?;
+        for i in 0..self.columns.len() {
+            write!(out, ":{}", self.format(i))?;
+        }
+        writeln!(out, ":;")?;
+        writeln!(out, "#:GATKTable:{}:{}", self.name, self.description)?;
         let columns = self.layout();
         for (i, (column, name)) in columns.iter().zip(&self.columns).enumerate() {
             if i != 0 {
-                out.write_all(b"  ").map_err(writeFailure)?;
+                out.write_all(b"  ")?;
             }
-            column.getNameFormat(out, name).map_err(writeFailure)?;
+            column.getNameFormat(out, name)?;
         }
-        writeln!(out).map_err(writeFailure)?;
-        if sortingWay == Sorting::SORT_BY_ROW && self.rowIdToIndex.as_ref().is_some_and(|m| m.len() != self.rows.len()) {
-            return Err(exception("There isn't a 1-to-1 mapping from row ID to index; this can happen when rows are not created consistently"));
+        writeln!(out)?;
+        if sortingWay == Sorting::SORT_BY_ROW
+            && self
+                .rowIdToIndex
+                .as_ref()
+                .is_some_and(|m| m.len() != self.rows.len())
+        {
+            return Err(io::Error::other(exception("There isn't a 1-to-1 mapping from row ID to index; this can happen when rows are not created consistently")));
         }
-        let order = self.getOrderedRows(sortingWay, true)?;
-        for row in 0..self.rows.len() {
-            let i = order.as_ref().map_or(row as i32, |keys| keys[row]);
-            let data = self.getRow(i)?.data;
-            Self::writeRow(out, data, columns).map_err(writeFailure)?;
+        if let Some(order) = self
+            .getOrderedRows(sortingWay, true)
+            .map_err(io::Error::other)?
+        {
+            for i in order {
+                let data = self.getRow(i).map_err(io::Error::other)?.data;
+                Self::writeRow(out, data, columns)?;
+            }
+        } else {
+            for row in self.rows() {
+                Self::writeRow(out, row.data, columns)?;
+            }
         }
-        writeln!(out).map_err(writeFailure)
+        writeln!(out)
     }
 
-    fn writeRow(out: &mut impl Write, row: &DataRow, columns: &[GATKReportColumnFormat]) -> io::Result<()> {
+    fn writeRow(
+        out: &mut impl Write,
+        row: &DataRow,
+        columns: &[GATKReportColumnFormat],
+    ) -> io::Result<()> {
         for (i, (column, value)) in columns.iter().zip(&row.text).enumerate() {
             if i != 0 {
                 out.write_all(b"  ")?;
             }
-            column.getValueFormat(out, value)?;
+            column.getValueFormat(out, row.rendered(i, value))?;
         }
         writeln!(out)
     }
@@ -633,7 +769,11 @@ impl GATKReportTable {
     }
 
     fn format(&self, i: usize) -> &str {
-        if self.types[i] == Type::Unknown { "%s" } else { &self.formats[i] }
+        if self.types[i] == Type::Unknown {
+            "%s"
+        } else {
+            &self.formats[i]
+        }
     }
 
     pub(crate) fn columnInfo(&self) -> impl ExactSizeIterator<Item = GATKReportColumn<'_>> {
@@ -666,7 +806,9 @@ impl GATKReportTable {
     /// offset after appending, even when resulting ID mappings are out of range.
     pub(crate) fn concat(&mut self, mut table: Self) -> HtsResult<()> {
         if !self.isSameFormat(&table) {
-            return Err(exception("Error trying to concatenate tables with different formats"));
+            return Err(exception(
+                "Error trying to concatenate tables with different formats",
+            ));
         }
         self.materializeOrder();
         table.materializeOrder();
@@ -677,7 +819,11 @@ impl GATKReportTable {
         let offset = self.getNumRows() as i32;
         let ids = self.ids();
         if let Some(other) = table.rowIdToIndex {
-            ids.extend(other.into_iter().map(|(id, i)| (id, i.wrapping_add(offset))));
+            ids.extend(
+                other
+                    .into_iter()
+                    .map(|(id, i)| (id, i.wrapping_add(offset))),
+            );
         } else {
             ids.extend((0..sourceSize).map(|i| (RowId::Integer(i), i.wrapping_add(offset))));
         }
@@ -685,7 +831,8 @@ impl GATKReportTable {
     }
 
     pub(crate) fn isSameFormat(&self, table: &Self) -> bool {
-        self.name == table.name && self.description == table.description
+        self.name == table.name
+            && self.description == table.description
             && self.columns == table.columns
             && (0..self.columns.len()).all(|i| self.format(i) == table.format(i))
     }
@@ -728,28 +875,33 @@ impl GATKReportTable {
             Sorting::DO_NOT_SORT => Ok(None),
             Sorting::SORT_BY_COLUMN => {
                 if self.columnOrder.get().is_none() && self.rows.len() > 1 {
-                    let mut keys = self.rows.iter().enumerate().map(|(index, row)| {
-                        let key = row.text.iter().enumerate().map(|(i, _)| row.value(i, self.types[i]))
-                            .collect::<HtsResult<Vec<_>>>()?;
-                        Ok((index, key))
-                    }).collect::<HtsResult<Vec<_>>>()?;
+                    let mut order = (0..self.rows.len()).collect::<Vec<_>>();
                     let mut error = None;
-                    keys.sort_by(|a, b| ROW_COMPARATOR(&a.1, &b.1).unwrap_or_else(|e| {
-                        error = Some(e);
-                        Ordering::Equal
-                    }));
+                    order.sort_by(|&a, &b| {
+                        ROW_COMPARATOR(&self.rows[a], &self.rows[b], &self.types).unwrap_or_else(
+                            |e| {
+                                error = Some(e);
+                                Ordering::Equal
+                            },
+                        )
+                    });
                     if let Some(e) = error {
                         return Err(e);
                     }
-                    let _ = self.columnOrder.set(keys.into_iter().map(|(i, _)| i).collect());
+                    let _ = self.columnOrder.set(order);
                 }
                 Ok(None)
             }
             Sorting::SORT_BY_ROW => {
-                let Some(map) = &self.rowIdToIndex else { return Ok(None) };
+                let Some(map) = &self.rowIdToIndex else {
+                    return Ok(None);
+                };
                 let mut ordered = map.iter().collect::<Vec<_>>();
                 if let Some(&(id, _)) = ordered.first() {
-                    if ordered.iter().any(|&(key, _)| std::mem::discriminant(id) != std::mem::discriminant(key)) {
+                    if ordered
+                        .iter()
+                        .any(|&(key, _)| std::mem::discriminant(id) != std::mem::discriminant(key))
+                    {
                         if writing {
                             return Err(exception("Unable to sort the rows based on the row IDs because the ID Objects are of different types"));
                         }
@@ -768,10 +920,6 @@ impl GATKReportTable {
     }
 }
 
-fn writeFailure(error: io::Error) -> Failure {
-    Failure(3, error.to_string())
-}
-
 pub(crate) struct Row<'a> {
     columns: &'a [String],
     types: &'a [Type],
@@ -786,16 +934,29 @@ impl<'a> Row<'a> {
     }
     pub(crate) fn get(&self, name: &str) -> HtsResult<&'a str> {
         let col = self.columnIndex(name)?;
-        self.data.text.get(col).map(String::as_str).ok_or_else(|| array_bounds(col, self.data.text.len()))
+        self.data
+            .text
+            .get(col)
+            .map(|s| self.data.rendered(col, s))
+            .ok_or_else(|| array_bounds(col, self.data.text.len()))
     }
 
     pub(crate) fn getObject(&self, name: &str) -> HtsResult<Value<'a>> {
         let i = self.columnIndex(name)?;
         if let Some(cell) = self.data.original(i) {
-            return cell.asValue().ok_or_else(|| Failure(3, "java.lang.NullPointerException".into()));
+            return cell
+                .asValue()
+                .ok_or_else(|| Failure(3, "java.lang.NullPointerException".into()));
         }
-        let ty = self.types.get(i).ok_or_else(|| user("Missing GATK column format"))?;
-        ty.Parse(self.data.text.get(i).ok_or_else(|| array_bounds(i, self.data.text.len()))?)
+        let ty = self
+            .types
+            .get(i)
+            .ok_or_else(|| user("Missing GATK column format"))?;
+        ty.Parse(
+            self.data
+                .text
+                .get(i)
+                .ok_or_else(|| array_bounds(i, self.data.text.len()))?,
+        )
     }
 }
-

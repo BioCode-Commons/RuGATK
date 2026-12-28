@@ -929,7 +929,7 @@ pub mod table_column_collection;
 
 #[cfg(any(feature = "htsjdk-jni", feature = "native-genomicsdb"))]
 #[path = "org/broadinstitute/hellbender/utils/SequenceDictionaryUtils.rs"]
-mod sequence_dictionary_utils;
+pub mod sequence_dictionary_utils;
 
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/engine/FeatureManager.rs"]

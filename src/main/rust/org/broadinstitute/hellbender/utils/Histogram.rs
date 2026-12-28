@@ -1,52 +1,109 @@
-//! Default 0.1-wide histogram used for raw allele-specific rank sums.
+//! Histogram.java. Bin indices, the midpoint and counts use Java's
+//! arithmetic widths. Only the final median is scaled back to data units.
 #![allow(non_snake_case)]
-#[cfg(feature = "htsjdk-jni")]
-use crate::{allele_specific_annotation_data::decimal, allele_subsetting_utils::MappingError};
-#[cfg(feature = "htsjdk-jni")]
-use jni::JNIEnv;
-use crate::compressed_data_list::CompressedDataList;
+use crate::{
+    compressed_data_list::CompressedDataList,
+    failure::{Failure, HtsResult},
+};
+use rupicard_jdk::java::{
+    lang::{double, math},
+    util::formatter::{DoubleFormat, FormatError},
+};
+use std::fmt::Write;
 
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub struct Histogram {
+    binSize: f64,
+    precision: i64,
     dataList: CompressedDataList<i32>,
 }
-#[cfg(feature = "htsjdk-jni")]
-fn invalid(message: &str) -> MappingError {
-    MappingError::Java(format!(
-        "org.broadinstitute.hellbender.exceptions.GATKException: {message}"
-    ))
+
+impl Default for Histogram {
+    fn default() -> Self {
+        Self::new()
+    }
 }
+
+fn invalid(message: impl std::fmt::Display) -> Failure {
+    Failure(
+        3,
+        format!("org.broadinstitute.hellbender.exceptions.GATKException: {message}"),
+    )
+}
+
+fn formatError(e: FormatError) -> Failure {
+    Failure(3, format!("{}: {}", e.class, e.message))
+}
+
 impl Histogram {
-    #[cfg(feature = "htsjdk-jni")]
-    pub(crate) fn add(&mut self, env: &mut JNIEnv, d: f64, count: i32) -> Result<(), MappingError> {
+    const BIN_EPSILON: f64 = 0.01;
+    pub fn new() -> Self {
+        Self {
+            binSize: 0.1,
+            precision: 1,
+            dataList: Default::default(),
+        }
+    }
+
+    pub fn withBinSize(binSize: f64) -> Self {
+        #[cfg(target_arch = "x86_64")]
+        let log =
+            math::log10_with_reciprocal(binSize, crate::math_utils_native::reciprocalEstimate);
+        #[cfg(not(target_arch = "x86_64"))]
+        let log = binSize.log10();
+        Self {
+            binSize,
+            precision: math::round_f64(-log),
+            dataList: Default::default(),
+        }
+    }
+
+    /// Unlike add(Double, int), this overload ignores NaN.
+    pub fn add(&mut self, d: f64) -> HtsResult<()> {
+        if d.is_nan() {
+            return Ok(());
+        }
+        self.addValue(d, 1)
+    }
+
+    pub fn addValue(&mut self, d: f64, count: i32) -> HtsResult<()> {
         if count < 1 {
             return Err(invalid("Cannot add non-positive counts to Histogram."));
         }
-        let scaled = (d + 0.01 * 0.1) / 0.1;
-        let floor = env
-            .call_static_method("java/lang/Math", "floor", "(D)D", &[scaled.into()])?
-            .d()?;
-        let key = env
-            .call_static_method("java/lang/Math", "round", "(D)J", &[floor.into()])?
-            .j()?;
-        let Ok(key) = i32::try_from(key) else {
-            let s = env
-                .call_static_method(
-                    "java/lang/Double",
-                    "toString",
-                    "(D)Ljava/lang/String;",
-                    &[d.into()],
-                )?
-                .l()?;
-            let s: String = env.get_string(&s.into())?.into();
-            return Err(invalid(&format!(
-                "Histogram values are suspiciously extreme.  Failed to add {s} to the Histogram."
+        let bin = self.getBinnedValue(d);
+        if !Self::isValidBinKey(bin) {
+            return Err(invalid(format_args!(
+                "Histogram values are suspiciously extreme.  Failed to add {} to the Histogram.",
+                double::toString(d)
             )));
-        };
-        self.dataList.add(key, count);
+        }
+        self.dataList.add(bin as i32, count);
         Ok(())
     }
-    /// GATK computes the midpoint in bin units before applying the bin size.
+
+    pub fn addHistogram(&mut self, h: &Self) -> HtsResult<()> {
+        // Double.equals distinguishes signed zero and treats all NaNs as equal.
+        if self.binSize.to_bits() != h.binSize.to_bits()
+            && !(self.binSize.is_nan() && h.binSize.is_nan())
+        {
+            return Err(invalid(format_args!(
+                "Histogram bin sizes are mismatched -- cannot add bin size {} to {}",
+                double::toString(self.binSize),
+                double::toString(h.binSize)
+            )));
+        }
+        self.dataList.addList(&h.dataList);
+        Ok(())
+    }
+
+    pub fn get(&self, d: f64) -> HtsResult<Option<i32>> {
+        let bin = self.getBinnedValue(d);
+        if !Self::isValidBinKey(bin) {
+            return Err(invalid(format_args!("Requested value is suspiciously extreme.  Failed to retrieve {} from the Histogram.",double::toString(d))));
+        }
+        Ok(self.dataList.getValueCounts().get(&(bin as i32)).copied())
+    }
+
     pub fn median(&self) -> Option<f64> {
         let counts = self.dataList.getValueCounts();
         let n = counts.values().copied().fold(0_i32, i32::wrapping_add);
@@ -57,63 +114,69 @@ impl Histogram {
             total = total.wrapping_add(count);
             let key = f64::from(key);
             if total > middle {
-                return Some(first.map_or(key, |v: f64| (v + key) / 2.0) * 0.1);
+                return Some(first.map_or(key, |v: f64| (v + key) / 2.0) * self.binSize);
             }
             if total == middle {
                 if n % 2 != 0 {
-                    return Some(key * 0.1);
+                    return Some(key * self.binSize);
                 }
                 first = Some(key);
             }
         }
         None
     }
-    pub(crate) fn isEmpty(&self) -> bool {
+
+    #[inline]
+    fn getBinnedValue(&self, d: f64) -> i64 {
+        // Math.round after floor is a saturating conversion, including NaN -> 0.
+        ((d + Self::BIN_EPSILON * self.binSize) / self.binSize).floor() as i64
+    }
+    #[inline]
+    fn isValidBinKey(binnedValue: i64) -> bool {
+        i32::try_from(binnedValue).is_ok()
+    }
+
+    pub fn isEmpty(&self) -> bool {
         self.dataList.isEmpty()
     }
-    #[cfg(feature = "htsjdk-jni")]
-    pub(crate) fn toString(&self, env: &mut JNIEnv) -> jni::errors::Result<String> {
+
+    pub fn toString(&self) -> HtsResult<String> {
         if self.isEmpty() {
-            return Ok("NaN".to_string());
+            return Ok("NaN".to_owned());
         }
-        let counts = self.dataList.getValueCounts();
-        let mut bins = Vec::with_capacity(counts.len());
-        for (key, count) in counts {
-            let value = decimal(env, "%.1f", f64::from(*key) * 0.1)?;
-            bins.push(format!("{value},{count}"));
-        }
-        Ok(bins.join(","))
-    }
-}
-
-#[cfg(feature = "native-genotypes")]
-impl Histogram {
-    pub(crate) fn addValue(&mut self, d: f64, count: i32) -> crate::failure::HtsResult<()> {
-        let invalid = |message: &str| crate::failure::Failure(3, format!(
-            "org.broadinstitute.hellbender.exceptions.GATKException: {message}"
-        ));
-        if count < 1 {
-            return Err(invalid("Cannot add non-positive counts to Histogram."));
-        }
-        // The upstream Math.round is applied after floor, so the value
-        // is integral. Java narrows the long only if the bin key fits.
-        let bin = ((d + 0.01 * 0.1) / 0.1).floor() as i64;
-        let key = i32::try_from(bin).map_err(|_| invalid(&format!(
-            "Histogram values are suspiciously extreme.  Failed to add {} to the Histogram.",
-            rupicard_jdk::java::lang::double::toString(d)
-        )))?;
-        self.dataList.add(key, count);
-        Ok(())
+        let mut out = String::new();
+        self.encode(&mut out)?;
+        Ok(out)
     }
 
-    pub(crate) fn encode(&self, out: &mut String) {
-        for (i, (bin, count)) in self.dataList.getValueCounts().iter().enumerate() {
+    pub(crate) fn encode(&self, out: &mut String) -> HtsResult<()> {
+        if self.isEmpty() {
+            return Ok(());
+        }
+        let format;
+        let formatter = if self.precision == 1 {
+            None
+        } else {
+            if self.precision < 0 {
+                return Err(Failure(
+                    3,
+                    "java.util.UnknownFormatConversionException: Conversion = '.'".into(),
+                ));
+            }
+            format = format!("%.{}f", self.precision);
+            Some(DoubleFormat::parse(&format).map_err(formatError)?)
+        };
+        for (i, (&key, &count)) in self.dataList.getValueCounts().iter().enumerate() {
             if i != 0 {
                 out.push(',');
             }
-            out.push_str(&crate::annotation_utils_native::formatDecimals::<1>(f64::from(*bin) * 0.1));
-            out.push(',');
-            out.push_str(&count.to_string());
+            let value = f64::from(key) * self.binSize;
+            match &formatter {
+                Some(f) => out.push_str(&f.format(value).map_err(formatError)?),
+                None => out.push_str(&crate::annotation_utils_native::formatDecimals::<1>(value)),
+            }
+            write!(out, ",{count}").expect("writing to String");
         }
+        Ok(())
     }
 }

@@ -113,7 +113,7 @@ fn makeCombinedAnnotationString(
             }
             let n = lookup(a).ok_or_else(|| error("java.lang.NullPointerException"))?;
             if !histograms[n].isEmpty() {
-                histograms[n].encode(&mut output);
+                histograms[n].encode(&mut output)?;
             }
         }
     }

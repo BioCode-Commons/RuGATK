@@ -2631,10 +2631,10 @@ mod instance_method;
 mod commons_binomial;
 #[cfg(any(feature = "htsjdk-jni", feature = "native-genotypes"))]
 #[path = "org/broadinstitute/hellbender/utils/CompressedDataList.rs"]
-mod compressed_data_list;
+pub mod compressed_data_list;
 #[cfg(any(feature = "htsjdk-jni", feature = "native-genotypes"))]
 #[path = "org/broadinstitute/hellbender/utils/Histogram.rs"]
-mod histogram;
+pub mod histogram;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/annotator/allelespecific/AS_RankSumTest.rs"]
 pub mod as_rank_sum_test;

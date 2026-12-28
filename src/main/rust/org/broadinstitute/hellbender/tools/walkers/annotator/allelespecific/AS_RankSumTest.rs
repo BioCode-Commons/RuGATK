@@ -74,7 +74,7 @@ fn accumulate(
             };
             if !count.is_empty() {
                 let n = parse_int(env, count)?;
-                histogram.add(env, value, n)?;
+                histogram.addValue(value, n).map_err(|e| MappingError::Java(e.1))?;
             }
         }
     }
@@ -96,7 +96,7 @@ pub(crate) fn combineRawData(env: &mut JNIEnv, data: &RawData) -> Result<String,
             out.push('|')
         }
         if !h.isEmpty() {
-            out.push_str(&h.toString(env)?)
+            h.encode(&mut out).map_err(|e| MappingError::Java(e.1))?;
         }
     }
     Ok(out)
@@ -170,7 +170,6 @@ fn makeReducedAnnotationString(
 }
 
 fn makeCombinedAnnotationString(
-    env: &mut JNIEnv,
     projected: &[usize],
     data: &[Histogram],
 ) -> HtsResult<String> {
@@ -180,7 +179,7 @@ fn makeCombinedAnnotationString(
         // The original subsequently dereferences the missing histogram after warning.
         let histogram=data.get(i).ok_or_else(||Failure(3,"java.lang.NullPointerException: Cannot invoke \"org.broadinstitute.hellbender.utils.Histogram.isEmpty()\" because \"alleleValue\" is null".into()))?;
         if !histogram.isEmpty() {
-            result.push_str(&histogram.toString(env)?);
+            histogram.encode(&mut result)?;
         }
     }
     Ok(result)
@@ -235,7 +234,7 @@ pub fn finalizeRawData<'j>(
         let (reduced, projected) = makeReducedAnnotationString(env, &alleles, &original, &medians)?;
         let reduced = env.new_string(reduced)?;
         put(env, &result, key, &reduced)?;
-        let combined = makeCombinedAnnotationString(env, &projected, &data)?;
+        let combined = makeCombinedAnnotationString(&projected, &data)?;
         let combined = env.new_string(combined)?;
         put(env, &result, rawKey, &combined)?;
         Ok(result)

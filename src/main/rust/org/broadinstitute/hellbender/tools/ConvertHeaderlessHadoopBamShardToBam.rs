@@ -35,25 +35,20 @@ pub fn doWork(args: &ParsedArguments<'_>) -> HtsResult<()> {
     let mut factory = SamReaderFactory::makeDefault();
     factory.setValidationStringency(ValidationStringency::SILENT);
     let mut headerReader = factory.openPath(bamWithHeader).map_err(|e| {
-        if matches!(bamWithHeader.try_exists(), Ok(false)) {
-            return exception(
-                "htsjdk.samtools.util.RuntimeIOException",
-                format!(
-                    "java.io.FileNotFoundException: {} (No such file or directory)",
-                    bamWithHeader.display()
-                ),
-            );
-        }
-        if bamWithHeader.is_dir() {
-            return exception(
-                "htsjdk.samtools.util.RuntimeIOException",
-                format!(
-                    "java.io.FileNotFoundException: {} (Is a directory)",
-                    bamWithHeader.display()
-                ),
-            );
-        }
-        exception(e.className(), e)
+        use ruhtsjdk::htsjdk::samtools::{SamReaderError, SamReaderFactoryError};
+        use std::io::ErrorKind;
+        // Preserve the cause from the open itself. A second metadata query
+        // can see a different path if the failed input has since moved.
+        let reason = match &e {
+            SamReaderFactoryError::Reader(SamReaderError::Io(io)) => match io.kind() {
+                ErrorKind::NotFound => "No such file or directory",
+                ErrorKind::IsADirectory => "Is a directory",
+                _ => return exception(e.className(), e),
+            },
+            _ => return exception(e.className(), e),
+        };
+        let cause = format!("java.io.FileNotFoundException: {} ({reason})", bamWithHeader.display());
+        exception("htsjdk.samtools.util.RuntimeIOException", format_args!("{cause}\nCaused by: {cause}"))
     })?;
     let header = headerReader.getSharedFileHeader();
     headerReader.close().map_err(|_| {

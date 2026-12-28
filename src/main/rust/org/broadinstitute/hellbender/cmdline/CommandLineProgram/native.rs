@@ -18,17 +18,21 @@ thread_local! {
     static VERBOSITY: Cell<LogLevel> = const { Cell::new(LogLevel::Info) };
 }
 
-pub(crate) fn withVerbosity<T>(
-    value: Option<&str>,
-    run: impl FnOnce() -> HtsResult<T>,
-) -> HtsResult<T> {
-    let level = match value.unwrap_or("INFO") {
+fn parseVerbosity(value: &str) -> HtsResult<LogLevel> {
+    Ok(match value {
         "ERROR" => LogLevel::Error,
         "WARNING" => LogLevel::Warning,
         "INFO" => LogLevel::Info,
         "DEBUG" => LogLevel::Debug,
         v => return Err(Failure(1, format!("Argument verbosity has a bad value: {v}. '{v}' is not a valid value for LogLevel. Allowed values are Possible values: {{ERROR, WARNING, INFO, DEBUG}} "))),
-    };
+    })
+}
+
+pub(crate) fn withVerbosity<T>(
+    value: Option<&str>,
+    run: impl FnOnce() -> HtsResult<T>,
+) -> HtsResult<T> {
+    let level = parseVerbosity(value.unwrap_or("INFO"))?;
     struct Restore(LogLevel);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -101,7 +105,7 @@ pub(crate) fn runFileCommand(
 fn bindFileArguments(args: &ParsedArguments<'_>, fields: &[Spec<'_>]) -> HtsResult<Option<i32>> {
     use rupicard_jdk::java::lang::{integer::parseInt, j_str::JStr};
     if let Some(level) = args.get("verbosity").filter(|&v| v != "null") {
-        withVerbosity(Some(level), || Ok(()))?;
+        parseVerbosity(level)?;
     }
     let retries = match args.get("gcs-max-retries") {
         None => None,

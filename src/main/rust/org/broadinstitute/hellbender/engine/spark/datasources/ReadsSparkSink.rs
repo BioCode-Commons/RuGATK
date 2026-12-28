@@ -6,7 +6,7 @@ use crate::{
     gatk_spark_tool::{bamPartitionSplitSize, GATKSparkTool},
     headerless_sam_record_coordinate_comparator::HeaderlessSAMRecordCoordinateComparator,
     reads_write_format::ReadsWriteFormat,
-    spark_utils::sortUsingElementsAsKeys,
+    spark_utils::sortUsingPartitionedElementsAsKeys,
     variant_walker::native::user,
 };
 use ruhtsjdk::htsjdk::{
@@ -118,7 +118,7 @@ enum Input<'a> {
     Prepared(Vec<SAMRecord>, Vec<usize>),
     // ReadsSparkSink's overload without explicit index booleans writes
     // both indexes when permitted by the output format and sort order.
-    LazySingle(Box<dyn FnOnce() -> HtsResult<Vec<SAMRecord>> + 'a>),
+    LazyPartitions(Box<dyn FnOnce() -> HtsResult<(Vec<SAMRecord>, Vec<usize>)> + 'a>),
 }
 impl Partitions<'_> {
     fn nextPartition(
@@ -154,16 +154,27 @@ impl ReadsSparkSink {
         reducers: usize,
         rddId: u32,
     ) -> HtsResult<Vec<usize>> {
+        let len = records.len();
+        Self::sortPartitionedReads(records, &[len], header, reducers, rddId)
+    }
+
+    pub(crate) fn sortPartitionedReads(
+        records: &mut [SAMRecord],
+        partitions: &[usize],
+        header: &SAMFileHeader,
+        reducers: usize,
+        rddId: u32,
+    ) -> HtsResult<Vec<usize>> {
         match header.getSortOrder() {
             SortOrder::coordinate => {
                 let comparator = HeaderlessSAMRecordCoordinateComparator { header };
-                sortUsingElementsAsKeys(records, reducers, rddId, |a, b| {
+                sortUsingPartitionedElementsAsKeys(records, partitions, reducers, rddId, |a, b| {
                     Ok(comparator.compare(a, b))
                 })
             }
             SortOrder::queryname => {
                 let comparator = SAMRecordQueryNameComparator::new();
-                sortUsingElementsAsKeys(records, reducers, rddId, |a, b| {
+                sortUsingPartitionedElementsAsKeys(records, partitions, reducers, rddId, |a, b| {
                     comparator
                         .compare(a, b)
                         .map(|i| i.cmp(&0))
@@ -173,7 +184,7 @@ impl ReadsSparkSink {
             SortOrder::duplicate => Err(user(
                 "The sort order \"duplicate\" is not supported in Spark.",
             )),
-            _ => Ok(vec![records.len()]),
+            _ => Ok(partitions.to_vec()),
         }
     }
 
@@ -403,14 +414,14 @@ impl ReadsSparkSink {
         )
     }
 
-    pub(crate) fn writeLazySinglePartition(
+    pub(crate) fn writeLazyPartitions(
         args: &ParsedArguments,
         header: Arc<SAMFileHeader>,
         settings: WriteArguments,
         output: &str,
-        records: impl FnOnce() -> HtsResult<Vec<SAMRecord>>,
+        records: impl FnOnce() -> HtsResult<(Vec<SAMRecord>, Vec<usize>)>,
     ) -> HtsResult<()> {
-        Self::write(Input::LazySingle(Box::new(records)), args, header, false, settings, output)
+        Self::write(Input::LazyPartitions(Box::new(records)), args, header, false, settings, output)
     }
 
     fn write(
@@ -454,7 +465,9 @@ impl ReadsSparkSink {
         } else {
             32 << 20
         };
-        if length > limit {
+        // BWA has already assigned each input record to a physical BAM split.
+        // The other writers do not all preserve input split boundaries.
+        if length > limit && !matches!(&source, Input::LazyPartitions(_)) {
             return Err(Failure(
                 69,
                 "Local Spark read output requires one input partition.".into(),
@@ -474,17 +487,20 @@ impl ReadsSparkSink {
         }
         // With one reducer the transformed RDD is evaluated by the write
         // stage itself. With range sampling evaluation precedes staging.
-        let automaticIndexes = matches!(&source, Input::LazySingle(_));
+        let automaticIndexes = matches!(&source, Input::LazyPartitions(_));
         let duringWrite = automaticIndexes || sort
             && reducers == 1
             && matches!(&source,Input::Original(ctx) if ctx.reads.as_ref().is_some_and(|reads| reads.transform.is_some()));
         let prepare = || -> HtsResult<_> {
             Ok(match source {
-                Input::LazySingle(materialize) => {
-                    let records = materialize()?;
+                Input::LazyPartitions(materialize) => {
+                    let (records, sizes) = materialize()?;
+                    if sizes.is_empty() || sizes.iter().sum::<usize>() != records.len() {
+                        return Err(Failure(3, "Invalid local Spark partition size.".into()));
+                    }
                     Partitions {
                         input: None,
-                        sizes: vec![records.len()].into_iter(),
+                        sizes: sizes.into_iter(),
                         sorted: records.into_iter(),
                     }
                 }

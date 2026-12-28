@@ -48,13 +48,13 @@ impl LocalAlignmentJob for BwaAndMarkDuplicatesPipelineSpark {
         args: &ParsedArguments<'_>,
         header: &SAMFileHeader,
         records: &mut [SAMRecord],
+        partitions: &[usize],
     ) -> HtsResult<()> {
-        // alignPaired requires a queryname-sorted header. No second grouping
-        // pass is needed within the input partition. The standalone tool's
-        // removal, metrics and coordinate sort are outside mark().
+        // Duplicate winners are selected across all aligned partitions.
+        // Preserve partition membership for the per-partition name lookup.
         mark_duplicates_spark::mark(
             records,
-            &[records.len()],
+            partitions,
             header,
             &mut self.markDuplicatesSparkArgumentCollection,
             args,

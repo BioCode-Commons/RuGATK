@@ -54,7 +54,7 @@ use rupicard_barclay::argparser::command_line_argument_parser::{
 };
 use std::{process::ExitCode, sync::Arc};
 
-/// Local, one-input-partition executor. The resolver must supply an
+/// Local BAM executor. The resolver must supply an
 /// already trusted BWA image. This layer never opens a caller-supplied
 /// binary image as a native index or invokes Spark workers.
 pub fn run_local(
@@ -86,6 +86,7 @@ pub(crate) trait LocalAlignmentJob: Sized {
         _args: &ParsedArguments<'_>,
         _header: &SAMFileHeader,
         _records: &mut [SAMRecord],
+        _partitions: &[usize],
     ) -> HtsResult<()> {
         Ok(())
     }
@@ -174,7 +175,7 @@ pub(crate) fn instanceMain<T: LocalAlignmentJob>(
         let input = args.get("input").ok_or("Missing reads")?;
         let path = HtsPath::new(input).map_err(user)?;
         let split = bamPartitionSplitSize(&args)?;
-        let source =
+        let mut source =
             ReadsSparkSource::new(input, &args, Some(referencePath), context.workers, split)?;
         let length = path.toPath().map_err(user)?.metadata().map_err(user)?.len();
         let (limit, parts) = ReadsSparkSource::bamPartitionLayout(
@@ -182,20 +183,20 @@ pub(crate) fn instanceMain<T: LocalAlignmentJob>(
             split,
             args.get("use-nio") == Some("true"),
         );
-        if !path.isBam() || parts != 1 || length > limit {
-            return Err(Failure(
-                69,
-                "Local BwaSpark requires one BAM input partition.".into(),
-            ));
+        if !path.isBam() {
+            return Err(Failure(69, "Local BWA alignment requires BAM input.".into()));
         }
-
-        let sharded = args.get("sharded-output") == Some("true");
-        if (T::SORT_TO_HEADER || sharded) && settings.getRecommendedNumReducers(length) > 1 {
-            return Err(Failure(
-                69,
-                format!("Local {} supports one reducer for sorted output.", T::TOOL),
-            ));
+        let mut sbi = path.toPath().map_err(user)?.as_os_str().to_owned();
+        sbi.push(".sbi");
+        let hasSbi = std::path::Path::new(&sbi).is_file();
+        if parts > 1 {
+            if hasSbi {
+                return Err(Failure(69, "Multi-partition BWA input with a splitting index is unavailable.".into()));
+            }
+            source.includeFileSource()?;
         }
+        let sort = T::SORT_TO_HEADER || args.get("sharded-output") == Some("true");
+        let reducers = settings.getRecommendedNumReducers(length);
         // BwaSpark selects NoValidationCollection because unaligned
         // inputs need not have a matching sequence dictionary.
         let (intervals, unmapped) = GATKSparkTool::initializeIntervals(&args, Some(&dict))?;
@@ -209,57 +210,84 @@ pub(crate) fn instanceMain<T: LocalAlignmentJob>(
         // evaluate the preceding alignment stage before output staging.
         let shuffle = T::ALWAYS_PAIRED && header.getSortOrder() != SortOrder::queryname
             && header.getGroupOrder() != GroupOrder::query;
-        let compute = || -> HtsResult<Vec<SAMRecord>> {
+        // RangePartitioner samples the keys of the pair RDD. Relative to
+        // ReadsSparkSink, alignment adds a mapPartitions and duplicate
+        // marking adds its own shuffle stages before the output sort.
+        let keyRdd = 15 - 2 * u32::from(hasSbi)
+            + 4 * u32::from(source.readNameGrouped) + 1
+            + 13 * u32::from(T::ALWAYS_PAIRED);
+        let compute = || -> HtsResult<(Vec<SAMRecord>, Vec<usize>)> {
             // Spark opens the worker index when this partition is evaluated.
             // Errors must leave the same staging directory as the Spark writer.
             let index = resolve(&bwaArgs.imageForReference(reference))?;
             let engine = BwaSparkEngine::fromBroadcast(index, header.clone());
-            let mut input = Vec::new();
-            let prefilter = if bwaArgs.singleEndAlignment {
+            let mut grouped = source.fixPartitionsIfQueryGrouped();
+            let sourceHeader = source.sharedHeader();
+            let mut before = if bwaArgs.singleEndAlignment {
                 std::mem::take(&mut filters)
             } else {
                 Vec::new()
             };
-            source.forEachOwnedRead(prefilter, intervals.as_deref(), unmapped, |read| {
-                input.push(read);
-                Ok(())
-            })?;
-            let mut records = if bwaArgs.singleEndAlignment {
-                engine.alignUnpaired(&input)?
-            } else {
-                let mut filter =
-                    ReadFilter::fromList(&mut filters, header.getSequenceDictionary())?;
-                let mut records = engine.alignPaired(&input)?;
-                let mut error = None;
-                records.retain(|read| {
-                    if error.is_some() {
-                        return false;
-                    }
-                    match filter.test(read) {
-                        Ok(keep) => keep,
-                        Err(e) => {
-                            error = Some(e);
-                            false
+            let mut prefilter = ReadFilter::fromList(&mut before, sourceHeader.getSequenceDictionary())?;
+            let mut postfilter = ReadFilter::fromList(&mut filters, header.getSequenceDictionary())?;
+            let mut input = Vec::new();
+            let mut records = Vec::new();
+            let mut sizes = Vec::new();
+            // A BWA batch has its own insert-size distribution. Never join
+            // physically adjacent batches, even for a single output reducer.
+            let mut align = |batch: &mut Vec<SAMRecord>| -> HtsResult<()> {
+                let start = records.len();
+                if bwaArgs.singleEndAlignment {
+                    records.extend(engine.alignUnpaired(&*batch)?);
+                } else {
+                    for record in engine.alignPaired(&*batch)? {
+                        if postfilter.test(&record)? {
+                            records.push(record);
                         }
                     }
-                });
-                if let Some(e) = error {
-                    return Err(e);
                 }
-                records
+                sizes.push(records.len() - start);
+                batch.clear();
+                Ok(())
             };
-            drop(input);
-            job.runTool(&args, &header, &mut records)?;
-            if T::SORT_TO_HEADER || sharded {
-                ReadsSparkSink::sortSamRecordsToMatchHeader(&mut records, &header, 1, 0)?;
+            let mut current = 0;
+            source.forEachOwnedRead(Vec::new(), intervals.as_deref(), unmapped, |read| {
+                let mut id = ReadsSparkSource::bamPartitionIndex(&read, limit, parts)?;
+                // Spark shifts each split's leading query-name group to
+                // its predecessor before running any read filters.
+                if let Some(groups) = grouped.as_mut() {
+                    id = groups.putReadsWithTheSameNameInTheSamePartition(id, read.getReadName());
+                }
+                if id < current {
+                    return Err(Failure(69, "Non-monotonic BWA BAM split order.".into()));
+                }
+                while current < id {
+                    align(&mut input)?;
+                    current += 1;
+                }
+                if !bwaArgs.singleEndAlignment || prefilter.test(&read)? {
+                    input.push(read);
+                }
+                Ok(())
+            })?;
+            while current < parts {
+                align(&mut input)?;
+                current += 1;
             }
-            Ok(records)
+            drop(input);
+            job.runTool(&args, &header, &mut records, &sizes)?;
+            if sort {
+                sizes = ReadsSparkSink::sortPartitionedReads(
+                    &mut records, &sizes, &header, reducers, keyRdd,
+                )?;
+            }
+            Ok((records, sizes))
         };
-        if shuffle {
+        if shuffle || (sort && reducers > 1) {
             let reads = compute()?;
-            ReadsSparkSink::writeLazySinglePartition(&args, header.clone(), settings, output, || Ok(reads))
+            ReadsSparkSink::writeLazyPartitions(&args, header.clone(), settings, output, || Ok(reads))
         } else {
-            ReadsSparkSink::writeLazySinglePartition(&args, header.clone(), settings, output, compute)
+            ReadsSparkSink::writeLazyPartitions(&args, header.clone(), settings, output, compute)
         }
     })
 }

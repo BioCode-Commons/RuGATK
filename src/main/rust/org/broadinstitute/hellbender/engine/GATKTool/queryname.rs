@@ -438,6 +438,11 @@ fn writesCRAM(path: &Path) -> bool {
         .hasValidFileExtension(path.file_name().and_then(|s| s.to_str()))
 }
 
+/// A tagged operand called "null" is a literal path in Barclay.
+pub(crate) fn scalarGATKPath<'a>(args: &'a ParsedArguments<'_>, key: &str) -> Option<&'a str> {
+    args.get(key).filter(|&v| v != "null" || args.tags(key).first().is_some_and(Option::is_some))
+}
+
 pub(crate) fn createSAMWriter(
     tool: &str,
     presorted: bool,
@@ -754,6 +759,17 @@ pub(crate) fn run_cli_with_usage<T>(
     setup: impl FnOnce(&ParsedArguments<'_>) -> HtsResult<T>,
     execute: impl FnOnce(&ParsedArguments<'_>, Option<&Path>, T) -> HtsResult<()>,
 ) -> ExitCode {
+    crate::variant_walker::native::report(run_with_usage(args, options, level, usage, setup, execute))
+}
+
+pub(crate) fn run_with_usage<T>(
+    args: &[impl AsRef<OsStr>],
+    options: &[Spec<'static>],
+    level: crate::gkl_bgzf::Level,
+    usage: Option<crate::main_program::ToolUsage>,
+    setup: impl FnOnce(&ParsedArguments<'_>) -> HtsResult<T>,
+    execute: impl FnOnce(&ParsedArguments<'_>, Option<&Path>, T) -> HtsResult<()>,
+) -> HtsResult<()> {
     let run = || -> HtsResult<()> {
         let tokens = args
             .iter()
@@ -801,7 +817,15 @@ pub(crate) fn run_cli_with_usage<T>(
             }
         }
         let state = setup(&parsed)?;
-        let temp = crate::command_line_program_native::checkedTempPath(parsed.get("tmp-dir"))?;
+        let temp = match usage {
+            Some(tool @ (crate::main_program::ToolUsage::CompareIntervalLists
+                | crate::main_program::ToolUsage::CountBasesInReference)) => {
+                crate::command_line_program_native::checkedReadToolTempPath(
+                    scalarGATKPath(&parsed, "tmp-dir"), tool, parsed.get("verbosity"),
+                )?
+            }
+            _ => crate::command_line_program_native::checkedTempPath(parsed.get("tmp-dir"))?,
+        };
         crate::gkl_bgzf::with_temp_path(
             level,
             parsed.get("use-jdk-deflater") == Some("true"),
@@ -824,18 +848,5 @@ pub(crate) fn run_cli_with_usage<T>(
             },
         )
     };
-    match run() {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            if matches!(err.0, 1 | 2) {
-                let rule =
-                    "***********************************************************************";
-                eprintln!("{rule}\n\nA USER ERROR has occurred: {err}\n\n{rule}");
-                eprintln!("Set the system property GATK_STACKTRACE_ON_USER_EXCEPTION (--java-options '-DGATK_STACKTRACE_ON_USER_EXCEPTION=true') to print the stack trace.");
-            } else {
-                eprintln!("{err}");
-            }
-            ExitCode::from(err.0)
-        }
-    }
+    run()
 }

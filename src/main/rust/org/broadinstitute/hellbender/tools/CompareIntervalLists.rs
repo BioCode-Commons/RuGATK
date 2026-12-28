@@ -1,6 +1,12 @@
 //! Command-line comparison of two interval lists, following GATK 4.7.0.0.
 use std::process::ExitCode;
 
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+pub fn run_cli(args: &[String]) -> ExitCode {
+    crate::compare_interval_lists_native::run_os(args)
+}
+
+#[cfg(any(not(feature = "jvm-free"), feature = "htsjdk-jni"))]
 pub fn run_cli(args: &[String]) -> ExitCode {
     let run = crate::htsjdk_io::reference_reader_command().and_then(|mut worker| {
         worker

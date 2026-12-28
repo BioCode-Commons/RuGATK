@@ -22,6 +22,8 @@ fn printVersionInfo() {
 #[derive(Clone, Copy)]
 pub(crate) enum ToolUsage {
     GermlineCNV(&'static str),
+    CompareIntervalLists,
+    CountBasesInReference,
     GetSampleName,
     PrintReadsHeader,
     #[cfg(feature = "gkl-bgzf")]
@@ -48,6 +50,14 @@ impl ToolUsage {
     pub(crate) fn text(self) -> &'static str {
         match self {
             Self::GermlineCNV(text) => text,
+            Self::CompareIntervalLists => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/main/resources/org/broadinstitute/hellbender/tools/CompareIntervalLists.usage.txt"
+            )),
+            Self::CountBasesInReference => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/main/resources/org/broadinstitute/hellbender/tools/walkers/fasta/CountBasesInReference.usage.txt"
+            )),
             Self::GetSampleName => include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/src/main/resources/org/broadinstitute/hellbender/tools/GetSampleName.usage.txt"
@@ -73,6 +83,51 @@ impl ToolUsage {
         if !matches!(self, Self::GermlineCNV(_)) {
             eprintln!("{}", self.text());
         }
+    }
+
+    /// Main.mainEntry prints getUsage() for CommandLineException. At interval
+    /// resolution Barclay has already dropped arguments of inactive plugins.
+    /// The default WellformedReadFilter has no conditional arguments.
+    #[cold]
+    pub(crate) fn print_read_interval_error_usage(
+        self,
+        args: &rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments<'_>,
+        error: &crate::failure::Failure,
+    ) {
+        if error.0 == 1 {
+            self.print_read_filter_usage(args);
+        }
+    }
+
+    #[cold]
+    fn print_read_filter_usage(
+        self,
+        args: &rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments<'_>,
+    ) {
+        use crate::gatk_read_filter_argument_collection::GATKReadFilterArgumentCollection;
+        const FILTERS: &str = "Conditional Arguments for readFilter:\n\n";
+        const OWNER: &str = "Valid only if \"";
+        let Some((common, groups)) = self.text().split_once(FILTERS) else {
+            return self.print_parse_error_usage();
+        };
+        let enabled = args.getUserEnabledReadFilterNames();
+        let inverted = args.getUserEnabledInvertedReadFilterNames();
+        if enabled.is_empty() && inverted.is_empty() {
+            eprintln!("{common}");
+            return;
+        }
+        let mut text = common.to_owned();
+        let mut heading = FILTERS;
+        for group in groups.split(OWNER).skip(1) {
+            let Some((name, _)) = group.split_once('"') else { continue };
+            if enabled.iter().chain(inverted).any(|item| item == name) {
+                text.push_str(heading);
+                heading = "";
+                text.push_str(OWNER);
+                text.push_str(group);
+            }
+        }
+        eprintln!("{text}");
     }
 
     /// Barclay returns before required checks and CommandLineProgram startup.

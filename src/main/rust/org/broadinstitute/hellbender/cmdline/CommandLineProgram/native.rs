@@ -51,6 +51,28 @@ pub(crate) fn checkTempDir(value: Option<&str>) -> HtsResult<()> {
 /// Preserve CommandLineProgram's distinction between the path checked by the
 /// filesystem and the value subsequently stored in java.io.tmpdir.
 pub(crate) fn checkedTempPath(value: Option<&str>) -> HtsResult<Option<std::path::PathBuf>> {
+    checkedTempPathWithLogger(value, None)
+}
+
+pub(crate) fn checkedReadToolTempPath(
+    value: Option<&str>,
+    usage: crate::main_program::ToolUsage,
+    verbosity: Option<&str>,
+) -> HtsResult<Option<std::path::PathBuf>> {
+    use crate::main_program::ToolUsage;
+    let logger = match usage {
+        ToolUsage::CompareIntervalLists => "CompareIntervalLists",
+        ToolUsage::CountBasesInReference => "CountBasesInReference",
+        _ => return checkedTempPath(value),
+    };
+    let warn = matches!(verbosity, None | Some("DEBUG" | "INFO" | "WARNING"));
+    checkedTempPathWithLogger(value, warn.then_some(logger))
+}
+
+fn checkedTempPathWithLogger(
+    value: Option<&str>,
+    logger: Option<&str>,
+) -> HtsResult<Option<std::path::PathBuf>> {
     use ruhtsjdk::htsjdk::io::{HtsPath, IOPath};
     let Some(raw) = value else {
         return Ok(None);
@@ -75,6 +97,16 @@ pub(crate) fn checkedTempPath(value: Option<&str>) -> HtsResult<Option<std::path
         return Err(Failure(2, format!(
             "Failure working with the tmp directory {}. Try changing the tmp dir with with --tmp-dir on the command line.  Exact error was {reason}",
             absolute.display()
+        )));
+    }
+    // A regular file can pass checkAccess but cannot contain the POSIX
+    // executable probe. No file was created, so there is nothing to delete.
+    if let Some(source) = logger.filter(|_| cfg!(unix) && path.is_file()) {
+        crate::gatk_annotation_plugin_native::warning(source, format_args!(concat!(
+            "Cannot create executable files within the configured temporary directory. It is possible ",
+            "this user does not have the proper permissions to execute files within this directory. ",
+            "This can cause issues for some GATK tools. You can specify a different directory using ",
+            "--tmp-dir"
         )));
     }
     // IOUtils.getAbsolutePathWithoutFileProtocol strips only the prefix of

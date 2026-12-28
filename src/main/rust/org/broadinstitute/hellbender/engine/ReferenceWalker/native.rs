@@ -39,13 +39,22 @@ pub(crate) fn traverse(
     intervals: &IntervalArgumentCollection<'_>,
     walker: &mut impl ReferenceWalker,
 ) -> HtsResult<()> {
+    traverseWithIntervals(path, walker, |dictionary| intervals.getTraversalParameters(dictionary))
+}
+
+pub(crate) fn traverseWithIntervals(
+    path: &str,
+    walker: &mut impl ReferenceWalker,
+    resolve: impl FnOnce(&ruhtsjdk::htsjdk::samtools::SAMSequenceDictionary)
+        -> HtsResult<Vec<crate::simple_interval::SimpleInterval>>,
+) -> HtsResult<()> {
     let path = HtsPath::new(path).map_err(crate::variant_walker::native::user)?;
     let mut reference =
         ReferenceContext::new(path.toPath().map_err(crate::variant_walker::native::user)?)?;
     let result = (|| {
         let dictionary = reference.getSequenceDictionary()?;
         walker.initializeFeatures(dictionary)?;
-        let ranges = intervals.getTraversalParameters(dictionary)?;
+        let ranges = resolve(dictionary)?;
         walker.onTraversalStart()?;
         for interval in ranges {
             let mut locus = i64::from(interval.getStart());

@@ -94,6 +94,76 @@ pub(crate) fn collectionWithFiles<'a>(
             )));
         }
     }
+    let joinAdjacent = args.get("interval-padding").is_none()
+        && args.get("interval-set-rule").unwrap_or("UNION") == "UNION"
+        && args.get("interval-merging-rule").unwrap_or("ALL") == "ALL";
+    let mut collection = expandCollection(specs, args, dictionary, joinAdjacent)?;
+    for name in [
+        "interval-set-rule",
+        "interval-merging-rule",
+        "interval-padding",
+        "interval-exclusion-padding",
+    ] {
+        if let Some(value) = args.get(name) {
+            collection.argument(name, value)?;
+        }
+    }
+    Ok(collection)
+}
+
+/// Barclay converts the scalar arguments even when no -L or -XL was
+/// supplied. Only file expansion and interval resolution require a dictionary.
+pub(crate) struct ReadIntervalOptions {
+    ip: Option<i32>,
+    ixp: i32,
+    intersection: bool,
+    adjacent: bool,
+}
+
+impl ReadIntervalOptions {
+    pub(crate) fn bind(args: &ParsedArguments<'_>) -> HtsResult<Self> {
+        let nondefault = |name: &str, class: &str, first: &str, second: &str| {
+            match args.get(name) {
+                None | Some("null") => Ok(false),
+                Some(raw) if raw == first => Ok(false),
+                Some(raw) if raw == second => Ok(true),
+                Some(raw) => Err(Failure(1, format!(
+                    "Argument {name} has a bad value: {raw}. '{raw}' is not a valid value for {class}. Allowed values are Possible values: {{{first}, {second}}} "
+                ))),
+            }
+        };
+        let padding = |name: &str, short: &str| {
+            match args.get(name) {
+                None => Ok(None),
+                Some("null") => Err(Failure(1, format!(
+                    "Illegal argument value: Argument '{short}/{name}' is not a nullable argument type."
+                ))),
+                Some(raw) => crate::apply_bqsr_unique_arguments::integer(name, raw)
+                    .map(|value| Some(value.max(0))),
+            }
+        };
+        // IntervalUtils treats a cleared set/merge rule like UNION/ALL.
+        let intersection = nondefault("interval-set-rule", "IntervalSetRule", "UNION", "INTERSECTION")?;
+        let adjacent = !nondefault("interval-merging-rule", "IntervalMergingRule", "ALL", "OVERLAPPING_ONLY")?;
+        let ixp = padding("interval-exclusion-padding", "ixp")?.unwrap_or(0);
+        let ip = padding("interval-padding", "ip")?;
+        Ok(Self { ip, ixp, intersection, adjacent })
+    }
+
+    pub(crate) fn resolve(
+        self, args: &ParsedArguments<'_>, dictionary: &SAMSequenceDictionary,
+    ) -> HtsResult<(Vec<SimpleInterval>, bool)> {
+        let specs = args.values("intervals").iter().map(String::as_str).collect::<Vec<_>>();
+        let ordinary = self.ip.is_none() && !self.intersection && self.adjacent;
+        expandCollection(&specs, args, dictionary, ordinary)?.parseBound(
+            || Ok(dictionary), self.ip.unwrap_or(0), self.ixp, self.intersection, i32::from(self.adjacent),
+        )
+    }
+}
+
+fn expandCollection<'a>(
+    specs: &[&'a str], args: &'a ParsedArguments, dictionary: &SAMSequenceDictionary, ordinary: bool,
+) -> HtsResult<IntervalArgumentCollection<'a>> {
     let mut collection = IntervalArgumentCollection::default();
     // IntervalUtils.loadIntervals combines the set from each occurrence
     // of -L, not each individual row of a BED, VCF or interval list.
@@ -106,10 +176,7 @@ pub(crate) fn collectionWithFiles<'a>(
     // intervals. A literal dictionary sequence named "chr:start-end"
     // would take priority over parsing that range; keep the full path
     // whenever such a name could be present.
-    let joinAdjacent = specs.len() == 1 && excluded.is_empty()
-        && args.get("interval-padding").is_none()
-        && args.get("interval-set-rule").unwrap_or("UNION") == "UNION"
-        && args.get("interval-merging-rule").unwrap_or("ALL") == "ALL";
+    let joinAdjacent = specs.len() == 1 && excluded.is_empty() && ordinary;
     for spec in specs
         .iter()
         .copied()
@@ -121,16 +188,6 @@ pub(crate) fn collectionWithFiles<'a>(
         let rows = expandIntervals(std::iter::once(spec), dictionary, joinAdjacent)?;
         if rows.len() != 1 || rows[0] != spec {
             collection.expandedFiles.insert(spec, rows);
-        }
-    }
-    for name in [
-        "interval-set-rule",
-        "interval-merging-rule",
-        "interval-padding",
-        "interval-exclusion-padding",
-    ] {
-        if let Some(value) = args.get(name) {
-            collection.argument(name, value)?;
         }
     }
     Ok(collection)

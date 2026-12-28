@@ -95,6 +95,13 @@ impl<'a> IntervalArgumentCollection<'a> {
             "OVERLAPPING_ONLY" => 0,
             rule => return Err(Failure(1, format!("Invalid interval merging rule {rule}"))),
         };
+        self.parseBound(get, ip, ixp, intersection, adjacent)
+    }
+
+    pub(crate) fn parseBound<D: std::borrow::Borrow<SAMSequenceDictionary>>(
+        &self, get: impl FnOnce() -> HtsResult<D>,
+        ip: i32, ixp: i32, intersection: bool, adjacent: i32,
+    ) -> HtsResult<(Vec<SimpleInterval>, bool)> {
         if !self.intervalsSpecified() {
             return Ok((Vec::new(), false));
         }

@@ -224,7 +224,7 @@ pub(crate) fn instanceMain<T: LocalAlignmentJob>(
             // Spark opens the worker index when this partition is evaluated.
             // Errors must leave the same staging directory as the Spark writer.
             let index = resolve(&bwaArgs.imageForReference(reference))?;
-            let engine = BwaSparkEngine::fromBroadcast(index, header.clone());
+            let engine = BwaSparkEngine::fromBroadcast(index, header.clone(), context.workers);
             let mut grouped = source.fixPartitionsIfQueryGrouped();
             let sourceHeader = source.sharedHeader();
             let mut before = if bwaArgs.singleEndAlignment {

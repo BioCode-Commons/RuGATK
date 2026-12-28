@@ -17,6 +17,7 @@ use std::sync::Arc;
 pub struct BwaSparkEngine {
     index: Arc<BwaMemIndex>,
     broadcastHeader: Arc<SAMFileHeader>,
+    workers: usize,
 }
 impl BwaSparkEngine {
     pub fn new(
@@ -25,14 +26,16 @@ impl BwaSparkEngine {
         refDictionary: Option<&SAMSequenceDictionary>,
     ) -> HtsResult<Self> {
         let header = Self::prepareHeader(inputHeader, refDictionary)?;
-        Ok(Self::fromBroadcast(index, header))
+        Ok(Self::fromBroadcast(index, header, 1))
     }
 
     pub(super) fn fromBroadcast(
         index: Arc<BwaMemIndex>,
         broadcastHeader: Arc<SAMFileHeader>,
+        workers: usize,
     ) -> Self {
-        Self { index, broadcastHeader }
+        let available = std::thread::available_parallelism().map_or(1, usize::from);
+        Self { index, broadcastHeader, workers: workers.clamp(1, available) }
     }
 
     /// Spark broadcasts the header on the driver before the read aligner
@@ -79,7 +82,7 @@ impl BwaSparkEngine {
         unalignedReads: impl IntoIterator<Item = &'a SAMRecord>,
         pairedAlignment: bool,
     ) -> HtsResult<Vec<SAMRecord>> {
-        ReadAligner::new(&self.index, self.getHeader(), pairedAlignment)?.apply(unalignedReads)
+        ReadAligner::new(&self.index, self.getHeader(), pairedAlignment)?.apply(unalignedReads, self.workers)
     }
 }
 
@@ -109,6 +112,7 @@ impl<'a> ReadAligner<'a> {
     fn apply<'r>(
         &self,
         readItr: impl IntoIterator<Item = &'r SAMRecord>,
+        workers: usize,
     ) -> HtsResult<Vec<SAMRecord>> {
         let inputReads: Vec<_> = readItr.into_iter().collect();
         if self.alignsPairs {
@@ -140,6 +144,12 @@ impl<'a> ReadAligner<'a> {
             .map(|r| r.getReadBases().unwrap_or_default())
             .collect();
         let mut aligner = BwaMemAligner::new(self.bwaMemIndex)?;
+        // The pinned library has process-wide formatter state. Keep one
+        // native alignment call live, with the local worker budget applied
+        // inside that call. Never repartition the batch to obtain parallelism.
+        if workers > 1 {
+            aligner.setNThreadsOption(workers.min(inputReads.len()));
+        }
         if self.alignsPairs {
             aligner.alignPairs();
         }

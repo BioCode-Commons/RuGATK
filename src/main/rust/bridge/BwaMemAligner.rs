@@ -180,6 +180,7 @@ impl Output {
 pub struct BwaMemAligner<'a> {
     index: &'a BwaMemIndex,
     flags: i32,
+    nThreads: Option<i32>,
 }
 impl<'a> BwaMemAligner<'a> {
     pub fn new(index: &'a BwaMemIndex) -> HtsResult<Self> {
@@ -189,7 +190,10 @@ impl<'a> BwaMemAligner<'a> {
                 "Can't create aligner: bwa-mem index has been closed",
             ));
         }
-        Ok(Self { index, flags: 0 })
+        Ok(Self { index, flags: 0, nThreads: None })
+    }
+    pub(crate) fn setNThreadsOption(&mut self, threads: usize) {
+        self.nThreads = Some(threads.clamp(1, i32::MAX as usize) as i32);
     }
     pub fn alignPairs(&mut self) {
         self.flags |= 2
@@ -267,12 +271,15 @@ impl<'a> BwaMemAligner<'a> {
             let opts = Allocation(NonNull::new(unsafe { init() }.cast()).ok_or_else(malformed)?);
             let mut size = 0;
             // SAFETY: cb950614, Linux x86-64, sizeof(mem_opt_t)=168,
-            // offsetof(flag)=60 (BwaMemAligner.setFlagOption). Only the
-            // paired and emit-all flags are touched. The native call borrows
+            // offsetof(flag)=60 and offsetof(n_threads)=92, as in the pinned
+            // setFlagOption and setNThreadsOption. The native call borrows
             // exactly the count-prefixed, NUL-terminated sequences above.
             let p = unsafe {
                 let flags = opts.0.as_ptr().add(60).cast::<i32>();
                 *flags |= self.flags;
+                if let Some(threads) = self.nThreads {
+                    *opts.0.as_ptr().add(92).cast::<i32>() = threads;
+                }
                 align(
                     lease.as_ptr(),
                     opts.0.as_ptr().cast(),

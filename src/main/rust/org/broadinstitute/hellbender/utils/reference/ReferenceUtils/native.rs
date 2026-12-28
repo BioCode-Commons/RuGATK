@@ -14,24 +14,28 @@ use std::fs::File;
 pub(crate) fn loadFastaDictionaryFile(file: &std::path::Path) -> HtsResult<SAMSequenceDictionary> {
     let absolute = std::env::current_dir().map_err(user)?.join(file);
     let name = absolute.to_str().ok_or("Invalid UTF-8 dictionary path")?;
-    loadFastaDictionary(name).map_err(|mut failure| {
-        if failure.0 == 3 && matches!(absolute.try_exists(), Ok(false)) {
-            failure.1.push_str(&format!("\nCaused by: java.nio.file.NoSuchFileException: {name}"));
-        }
-        failure
-    })
+    loadFastaDictionary(name)
 }
 
 pub(crate) fn loadFastaDictionary(raw: &str) -> HtsResult<SAMSequenceDictionary> {
     let path = HtsPath::new(raw).map_err(user)?;
-    let file = File::open(path.toPath().map_err(user)?).map_err(|_| {
-        Failure(
-            3,
-            format!(
-        "java.lang.RuntimeException: Could not create open input stream for {raw} (as URI {})",
-        path.getURIString()
-    ),
-        )
+    let local = path.toPath().map_err(user)?;
+    let file = File::open(local).map_err(|error| {
+        // Use the open error directly. Rechecking the file can lose the
+        // original cause, and the NIO path may differ from the user URI.
+        let mut message = format!(
+            "java.lang.RuntimeException: Could not create open input stream for {raw} (as URI {})",
+            path.getURIString()
+        );
+        let cause = match error.kind() {
+            std::io::ErrorKind::NotFound => Some("NoSuchFileException"),
+            std::io::ErrorKind::PermissionDenied => Some("AccessDeniedException"),
+            _ => None,
+        };
+        if let Some(class) = cause {
+            message.push_str(&format!("\nCaused by: java.nio.file.{class}: {}", local.display()));
+        }
+        Failure(3, message)
     })?;
     ReferenceSequenceFileFactory::loadDictionary(file).map_err(user)?
         .filter(|d| !d.getSequences().is_empty())

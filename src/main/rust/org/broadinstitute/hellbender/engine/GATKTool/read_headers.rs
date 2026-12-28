@@ -247,14 +247,18 @@ impl HeaderCommand {
         let parsed = CommandLineArgumentParser::new(&specs)
             .parseArguments(args)
             .map_err(|e| {
-                usage.print_parse_error_usage();
+                usage.print_header_argument_error_usage(e.class_name);
                 Failure(1, e.to_string())
             })?;
         // A request from an arguments file can also leave the command partially bound.
         if usage.handle_special_arguments(&parsed)? {
             return Ok(());
         }
-        run(&parsed, self)
+        // Scope the log level through startup. Only a conversion failure
+        // here is a parse error; startup errors retain their own diagnostics.
+        crate::command_line_program_native::withVerbosity(
+            parsed.get("verbosity"), || Ok(run(&parsed, self)),
+        ).inspect_err(|_| usage.print_parse_error_usage())?
     }
 
     pub(crate) fn run_os(&self, argv: &[OsString]) -> ExitCode {

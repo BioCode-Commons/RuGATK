@@ -85,6 +85,19 @@ impl ToolUsage {
         }
     }
 
+    /// After plugin resolution, neither header command has an active read
+    /// filter with conditional arguments.
+    #[cold]
+    pub(crate) fn print_header_argument_error_usage(self, class: &str) {
+        if class.ends_with("$MissingArgument") {
+            if let Some((common, _)) = self.text().split_once("Conditional Arguments for readFilter:\n\n") {
+                eprintln!("{common}");
+                return;
+            }
+        }
+        self.print_parse_error_usage();
+    }
+
     /// Main.mainEntry prints getUsage() for CommandLineException. At interval
     /// resolution Barclay has already dropped arguments of inactive plugins.
     /// The default WellformedReadFilter has no conditional arguments.

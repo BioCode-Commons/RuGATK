@@ -529,6 +529,12 @@ pub mod filter_analysis_record;
 #[cfg(all(feature = "native-genotypes", not(feature = "htsjdk-jni")))]
 #[path = "org/broadinstitute/hellbender/tools/walkers/validation/Concordance.rs"]
 pub mod concordance;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[path = "org/broadinstitute/hellbender/tools/walkers/validation/MergeMutect2CallsWithMC3.rs"]
+pub mod merge_mutect2_calls_with_mc3;
+#[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/utils/gcs/BucketUtils/native.rs"]
+pub mod bucket_utils_native;
 #[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/validation/CalculateMixingFractions.rs"]
 pub mod calculate_mixing_fractions;

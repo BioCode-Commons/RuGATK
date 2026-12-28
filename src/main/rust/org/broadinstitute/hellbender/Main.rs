@@ -23,6 +23,7 @@ fn printVersionInfo() {
 pub(crate) enum ToolUsage {
     GermlineCNV(&'static str),
     CheckReferenceCompatibility,
+    MergeMutect2CallsWithMC3,
     CompareIntervalLists,
     CountBasesInReference,
     GetSampleName,
@@ -54,6 +55,10 @@ impl ToolUsage {
             Self::CheckReferenceCompatibility => include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/src/main/resources/org/broadinstitute/hellbender/tools/reference/CheckReferenceCompatibility.usage.txt"
+            )),
+            Self::MergeMutect2CallsWithMC3 => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/main/resources/org/broadinstitute/hellbender/tools/walkers/validation/MergeMutect2CallsWithMC3.usage.txt"
             )),
             Self::CompareIntervalLists => include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
@@ -647,6 +652,8 @@ pub fn mainEntry() -> ExitCode {
         "SplitIntervals" => return crate::split_intervals::run_cli_os(args),
         "CalculateAverageCombinedAnnotations" => return crate::calculate_average_combined_annotations::run_cli_os(args),
         "CountFalsePositives" => return crate::count_false_positives::run_cli_os(args),
+        #[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+        "MergeMutect2CallsWithMC3" => return crate::merge_mutect2_calls_with_mc3::run_cli_os(args),
         #[cfg(all(feature = "native-genotypes", not(feature = "htsjdk-jni")))]
         "Concordance" => return crate::concordance::run_cli_os(args),
         #[cfg(all(feature = "native-genotypes", not(feature = "htsjdk-jni")))]
@@ -1142,6 +1149,7 @@ mod usage {
         program!("GenomicsDBImport", ShortVariantDiscoveryProgramGroup, Stable, "Import VCFs to GenomicsDB"),
         program!("GenotypeGVCFs", ShortVariantDiscoveryProgramGroup, Stable, "Perform joint genotyping on one or more samples pre-called with HaplotypeCaller"),
         program!("CountVariants", VariantEvaluationProgramGroup, Stable, "Counts variant records in a VCF file, regardless of filter status."),
+        program!("MergeMutect2CallsWithMC3", VariantEvaluationProgramGroup, Experimental, "UNSUPPORTED.  FOR EVALUATION ONLY. Merge M2 calls with MC"),
         program!("Concordance", VariantEvaluationProgramGroup, Stable, "Evaluate concordance of an input VCF against a validated truth VCF"),
         program!("CountBasesInReference", ReferenceProgramGroup, Stable, "Count the numbers of each base in a reference file"),
         program!("CountFalsePositives", VariantEvaluationProgramGroup, Beta, "Count PASS variants"),

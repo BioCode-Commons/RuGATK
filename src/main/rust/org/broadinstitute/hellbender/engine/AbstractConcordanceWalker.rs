@@ -189,6 +189,145 @@ fn nextEvalOnlyVariant(vc: &VCFStreamRecord) -> ConcordanceState {
     }
 }
 
+/// Walkers consuming full genotypes use the ordinary Tribble decoder even
+/// for a text reference block. Other walkers keep the projected stream.
+#[cfg(feature = "jvm-free")]
+pub(crate) mod full_records {
+    use super::*;
+    use crate::{
+        index_utils_native::createSequenceDictionaryFromFeatureIndex,
+        reference_context_native::ReferenceContext,
+        required_interval_argument_collection::{checkIndex, collectionWithFiles},
+        variant_walker_base_native::internal,
+    };
+    use ruhtsjdk::htsjdk::{
+        io::{HtsPath, IOPath},
+        samtools::SAMSequenceDictionary,
+        variant::vcf::{VCFFileReader, VCFReader, VCFStreamCursor},
+    };
+    use rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments;
+
+    pub(crate) struct ConcordanceInputs {
+        reference: Option<ReferenceContext>,
+        truth: VCFFileReader,
+        eval: VCFFileReader,
+        ranges: Vec<SimpleInterval>,
+        comparator: VariantContextComparator,
+        pub(crate) dict: Option<SAMSequenceDictionary>,
+    }
+
+    fn source(name: &str, tag: &str) -> HtsResult<(VCFFileReader, bool, HtsPath)> {
+        use crate::bucket_utils_native::{fileExists, isGcsUrl, isHadoopUrl};
+        // The truth input is checked as a String before resolving the feature URI.
+        if tag == "truth" && !isGcsUrl(name) && !isHadoopUrl(name) && !fileExists(name)?
+        {
+            return Err(internal(format!(
+                "java.lang.IllegalArgumentException: Truth variants file {name} does not exist or is not readable."
+            )));
+        }
+        let input = HtsPath::new(name).map_err(user)?;
+        let path = input.toPath().map_err(user)?;
+        if tag != "truth" && !path.try_exists().map_err(user)? {
+            return Err(user(format!("Couldn't read file {}. Error was: It doesn't exist.", input.getURI())));
+        }
+        let mut reader = VCFFileReader::withRequirement(path, false).map_err(user)?;
+        let indexed = reader.isQueryable().map_err(user)?;
+        checkIndex(name, Some(tag), indexed)?;
+        Ok((reader, indexed, input))
+    }
+
+    fn records<'a>(
+        reader: &'a mut VCFFileReader, range: Option<&SimpleInterval>,
+    ) -> HtsResult<Cursor<'a>> {
+        let iter = match range {
+            Some(i) => reader.query(i.getContig(), i.getStart(), i.getEnd()),
+            None => reader.iterator(),
+        }.map_err(user)?;
+        // This cursor arm wraps a complete VariantContext, for VCF as well as BCF.
+        Ok(VCFStreamCursor::Binary(iter))
+    }
+
+    impl ConcordanceInputs {
+        pub(crate) fn onStartup(args: &ParsedArguments<'_>) -> HtsResult<Self> {
+            // Barclay converts scalar arguments even if no interval was supplied.
+            for key in ["interval-padding", "interval-exclusion-padding"] {
+                crate::copy_number_argument_validation_utils::integer(args, key, 0)?;
+            }
+            // GATKTool initializes -R before opening the truth set. The
+            // concordance walker still takes its dictionary only from truth.
+            let reference = args.get("reference")
+                .filter(|s| *s != "null" || args.tags("reference").first().is_some_and(Option::is_some))
+                .map(|raw| {
+                    let path = HtsPath::new(raw).map_err(user)?;
+                    ReferenceContext::new(path.toPath().map_err(user)?)
+                })
+                .transpose()?;
+            let truthName = args.get("truth").ok_or("Argument truth was missing")?;
+            let evalName = args.get("evaluation").ok_or("Argument evaluation was missing")?;
+            let (truth, truthIndexed, path) = source(truthName, "truth")?;
+            let mut dict = truth.getHeader().getSequenceDictionary().map_err(user)?;
+            if dict.as_ref().is_none_or(|d| d.getSequences().is_empty()) {
+                dict = if truthIndexed {
+                    createSequenceDictionaryFromFeatureIndex(
+                        path.toPath().map_err(user)?, path.getURIString(),
+                    )?
+                } else { None };
+            }
+            let specs: Vec<_> = args.values("intervals").iter().map(String::as_str).collect();
+            let limited = !specs.is_empty() || !args.values("exclude-intervals").is_empty();
+            if limited && dict.is_none() {
+                return Err(user(concat!(
+                    "We require a sequence dictionary from a reference, a source of reads, or a source of variants to process intervals.  ",
+                    "Since reference and reads files generally contain sequence dictionaries, this error most commonly occurs ",
+                    "for VariantWalkers that do not require a reference or reads.  You can fix the problem by passing a reference file with a sequence dictionary ",
+                    "via the -R argument or you can run the tool UpdateVCFSequenceDictionary on your vcf."
+                )));
+            }
+            let ranges = if let Some(d) = dict.as_ref() {
+                let collection = collectionWithFiles(&specs, args, d)?;
+                // With no traversal bounds, keep a single sequential pass.
+                // An explicit whole-dictionary query would require an index.
+                if limited { collection.getTraversalParameters(d)? } else { Vec::new() }
+            } else { Vec::new() };
+            let (eval, evalIndexed, _) = source(evalName, "eval")?;
+            if !ranges.is_empty() {
+                for (name, indexed) in [(truthName, truthIndexed), (evalName, evalIndexed)] {
+                    if !indexed {
+                        return Err(user(format!(
+                            "Input {name} must support random access to enable traversal by intervals. If it's a file, please index it using the bundled tool IndexFeatureFile"
+                        )));
+                    }
+                }
+            }
+            let comparator = VariantContextComparator::fromDictionary(
+                dict.as_ref().ok_or_else(|| internal("java.lang.NullPointerException: No truth sequence dictionary"))?
+            ).map_err(internal)?;
+            Ok(Self { reference, truth, eval, ranges, comparator, dict })
+        }
+
+        pub(crate) fn traverse(&mut self, walker: &mut impl AbstractConcordanceWalker) -> HtsResult<()> {
+            walker.onTraversalStart(self.truth.getHeader(), self.eval.getHeader())?;
+            let mut previous = None;
+            for i in 0..self.ranges.len().max(1) {
+                let range = self.ranges.get(i);
+                walker.concordanceIterator(
+                    &self.comparator, records(&mut self.truth, range)?,
+                    records(&mut self.eval, range)?, previous,
+                )?;
+                previous = range;
+            }
+            Ok(())
+        }
+
+        pub(crate) fn onShutdown(&mut self) -> HtsResult<()> {
+            let reference = self.reference.take().map(ReferenceContext::close).transpose();
+            let truth = self.truth.close().map_err(user);
+            let eval = self.eval.close().map_err(user);
+            reference.and(truth).and(eval)
+        }
+    }
+}
+
 /// Barclay appends the explicit options in declaration order, followed by
 /// any default values. The VCF and MetricsFile writers both serialize them.
 pub(crate) fn appendWalkerArguments(

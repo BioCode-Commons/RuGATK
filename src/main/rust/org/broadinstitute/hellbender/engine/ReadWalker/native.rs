@@ -445,6 +445,9 @@ fn open_source(
         "SILENT" => ValidationStringency::SILENT,
         "LENIENT" => ValidationStringency::LENIENT,
         "STRICT" => ValidationStringency::STRICT,
+        "null" => {
+            return Err(Failure(3, "java.lang.IllegalArgumentException: null validationStringency not allowed".into()));
+        }
         other => {
             return Err(input_error(format!(
                 "Unknown read validation stringency {other}"

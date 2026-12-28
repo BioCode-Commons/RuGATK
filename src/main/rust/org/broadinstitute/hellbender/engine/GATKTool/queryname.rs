@@ -819,7 +819,8 @@ pub(crate) fn run_with_usage<T>(
         let state = setup(&parsed)?;
         let temp = match usage {
             Some(tool @ (crate::main_program::ToolUsage::CompareIntervalLists
-                | crate::main_program::ToolUsage::CountBasesInReference)) => {
+                | crate::main_program::ToolUsage::CountBasesInReference
+                | crate::main_program::ToolUsage::CheckReferenceCompatibility)) => {
                 crate::command_line_program_native::checkedReadToolTempPath(
                     scalarGATKPath(&parsed, "tmp-dir"), tool, parsed.get("verbosity"),
                 )?

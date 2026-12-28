@@ -23,6 +23,15 @@ use std::{collections::HashSet, process::ExitCode};
 
 #[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 const TOOL: &str = "CheckReferenceCompatibility";
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
+use crate::sequence_dictionary_validation_argument_collection::NoValidationCollection;
+
+// This tool compares dictionaries which need not agree on startup.
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
+fn getSequenceDictionaryValidationArgumentCollection() -> NoValidationCollection {
+    NoValidationCollection
+}
+
 #[cfg(feature = "htsjdk-jni")]
 const OWNER: &str = "org.broadinstitute.hellbender.tools.reference.CheckReferenceCompatibility";
 #[cfg(feature = "htsjdk-jni")]
@@ -79,13 +88,11 @@ impl Options {
         let mut engine =
             EngineOptions::parse(env, fields, config, None, shared, path_tags, enabled)?;
         engine.intervals.use_walker_logger = true;
-        use crate::sequence_dictionary_validation_argument_collection::{
-            NoValidationCollection, SequenceDictionaryValidationArgumentCollection,
-        };
+        use crate::sequence_dictionary_validation_argument_collection::SequenceDictionaryValidationArgumentCollection;
         engine
             .sequence_dictionary_validation_arguments
             .disableSequenceDictionaryValidation =
-            !NoValidationCollection.performSequenceDictionaryValidation();
+            !getSequenceDictionaryValidationArgumentCollection().performSequenceDictionaryValidation();
         if references.is_empty() {
             return Err(Failure(1,"Argument references-to-compare was missing: Argument 'references-to-compare' is required".into()));
         }
@@ -108,6 +115,24 @@ struct CompatibilityRecord {
     reference: String,
     compatibilityStatus: &'static str,
     summary: String,
+}
+
+impl CompatibilityRecord {
+    fn new(reference: String, compatibilityStatus: &'static str, summary: String) -> Self {
+        Self { reference, compatibilityStatus, summary }
+    }
+
+    fn getRefAsString(&self) -> &str {
+        &self.reference
+    }
+
+    fn getCompatibilityStatus(&self) -> &'static str {
+        self.compatibilityStatus
+    }
+
+    fn getSummary(&self) -> &str {
+        &self.summary
+    }
 }
 #[cfg(feature = "htsjdk-jni")]
 fn putDictionary(
@@ -337,11 +362,7 @@ impl CheckReferenceCompatibility {
                 .join(", ");
             ("NOT_COMPATIBLE",format!("Status: [{list}]. Run CompareReferences tool for more information on reference differences."))
         };
-        Ok(CompatibilityRecord {
-            reference: pair.getRef2AsString().to_owned(),
-            compatibilityStatus: label,
-            summary,
-        })
+        Ok(CompatibilityRecord::new(pair.getRef2AsString().to_owned(), label, summary))
     }
     fn evaluateCompatibilityWithoutMD5(
         &self,
@@ -359,11 +380,7 @@ impl CheckReferenceCompatibility {
             SequenceDictionaryCompatibility::SUPERSET=>("COMPATIBLE_SUBSET",format!("All sequence names and lengths present in the sequence dictionaries match, but {} is a subset of {}. Missing sequence(s): {}. Since the MD5s are lacking, we can't confirm there aren't mismatching bases in the references.",self.queryDictionaryPath.name, reference.name, self.getMissingSequencesIfSubset(env,dict)?)),
             other=>("NOT_COMPATIBLE",format!("Status: {other:?}. Run CompareReferences tool for more information on reference differences.")),
         };
-        Ok(CompatibilityRecord {
-            reference: reference.name.clone(),
-            compatibilityStatus: label,
-            summary,
-        })
+        Ok(CompatibilityRecord::new(reference.name.clone(), label, summary))
     }
     fn traverse(&self, env: &mut JNIEnv, opts: &Options) -> HtsResult<()> {
         let mut rows = Vec::new();
@@ -426,9 +443,9 @@ impl CheckReferenceCompatibility {
             let content = (|| -> HtsResult<()> {
                 for r in rows {
                     writer.writeRecord(env, COLUMNS, |_, line| {
-                        line.set("Reference", r.reference.clone())?;
-                        line.set("Compatibility", r.compatibilityStatus.into())?;
-                        line.set("Summary", r.summary.clone())
+                        line.set("Reference", r.getRefAsString().to_owned())?;
+                        line.set("Compatibility", r.getCompatibilityStatus().into())?;
+                        line.set("Summary", r.getSummary().to_owned())
                     })?;
                 }
                 Ok(())
@@ -616,6 +633,7 @@ mod native {
     use crate::{
         compare_references::column,
         failure::{Failure, HtsResult},
+        gatk_annotation_plugin_native::warning,
         gatk_tool_native::{load_master_for_reads, sequences},
         main_program::ToolUsage,
         queryname_sam::{exception, run_cli_with_usage, scalarGATKPath},
@@ -641,7 +659,7 @@ mod native {
         ffi::OsStr,
         fs::File,
         io::{self, BufWriter, Write},
-        path::PathBuf,
+        path::{Path, PathBuf},
         process::ExitCode,
     };
 
@@ -661,6 +679,49 @@ mod native {
         Ok(Reference { path, name })
     }
 
+    // GATKPath.equals includes the logical name and the attributes as a map.
+    // Barclay has already rejected empty components and duplicate attribute keys.
+    fn sameTag(a: Option<&str>, b: Option<&str>) -> bool {
+        if a == b {
+            return true;
+        }
+        let (Some(a), Some(b)) = (a, b) else { return false };
+        let (mut a, mut b) = (a.split(','), b.split(','));
+        a.next() == b.next()
+            && a.clone().count() == b.clone().count()
+            && a.all(|pair| b.clone().any(|other| pair == other))
+    }
+
+    struct CheckReferenceCompatibilityTableWriter<W: Write>(BufWriter<W>);
+
+    impl CheckReferenceCompatibilityTableWriter<File> {
+        fn new(path: &Path) -> io::Result<Self> {
+            File::create(path).map(Self::fromWriter)
+        }
+    }
+
+    impl<W: Write> CheckReferenceCompatibilityTableWriter<W> {
+        fn fromWriter(writer: W) -> Self {
+            Self(BufWriter::new(writer))
+        }
+
+        fn composeLine(&mut self, record: &CompatibilityRecord) -> io::Result<()> {
+            column(&mut self.0, record.getRefAsString())?;
+            write!(self.0, "\t{}\t", record.getCompatibilityStatus())?;
+            column(&mut self.0, record.getSummary())?;
+            writeln!(self.0)
+        }
+
+        fn write(mut self, name: &str, records: &[CompatibilityRecord]) -> io::Result<()> {
+            writeln!(self.0, "#Current Reference: {name}")?;
+            writeln!(self.0, "Reference\tCompatibility\tSummary")?;
+            for record in records {
+                self.composeLine(record)?;
+            }
+            self.0.flush()
+        }
+    }
+
     struct CheckReferenceCompatibility {
         dictionaries: Dictionaries,
         md5sPresent: bool,
@@ -669,11 +730,10 @@ mod native {
         fn dictionaryHasMD5s(dict: &SAMSequenceDictionary) -> bool {
             dict.getSequences().iter().all(|s| s.getMd5().is_some())
         }
-        fn initializeSequenceDictionaryForInput(
+        fn onTraversalStart(
             args: &ParsedArguments<'_>, options: ReadIntervalOptions,
         ) -> HtsResult<Self> {
-            let variant = scalarGATKPath(args, "variant");
-            let mut dictionaries = Dictionaries::new();
+            let super::NoValidationCollection = super::getSequenceDictionaryValidationArgumentCollection();
             let master = load_master_for_reads(args)?;
             let reference_arg = scalarGATKPath(args, "reference").map(path).transpose()?;
             let ref_path = reference_arg.as_deref();
@@ -686,7 +746,6 @@ mod native {
             } else {
                 Some(ReadsPathDataSource::new(args, ref_path)?)
             };
-            let has_input = reads.is_some() || variant.is_some();
             let validate_intervals = |reads: Option<&SAMSequenceDictionary>| -> HtsResult<()> {
                 if args.values("intervals").is_empty()
                     && args.values("exclude-intervals").is_empty()
@@ -706,6 +765,17 @@ mod native {
                 Ok(())
             };
             validate_intervals(reads.as_ref().map(|r| r.getHeader().getSequenceDictionary()))?;
+            Self::initializeSequenceDictionaryForInput(args, reads, supplied_reference)
+        }
+
+        fn initializeSequenceDictionaryForInput(
+            args: &ParsedArguments<'_>,
+            reads: Option<ReadsPathDataSource<'_>>,
+            supplied_reference: Option<ReferenceContext>,
+        ) -> HtsResult<Self> {
+            let variant = scalarGATKPath(args, "variant");
+            let has_input = reads.is_some() || variant.is_some();
+            let mut dictionaries = Dictionaries::new();
             if let Some(mut reads) = reads {
                 if variant.is_some() {
                     return Err(user(
@@ -744,17 +814,27 @@ mod native {
             let md5sPresent = dictionaries
                 .first()
                 .is_some_and(|(_, q)| Self::dictionaryHasMD5s(q));
-            for raw in args.values("references-to-compare") {
-                let spec = reference(raw)?;
+            let refs = args.values("references-to-compare");
+            let tags = args.tags("references-to-compare");
+            let first_reference = dictionaries.len();
+            let mut keys = Vec::new();
+            for (i, raw) in refs.iter().enumerate() {
+                let key = HtsPath::new(raw).map_err(user)?;
+                let spec = reference_path(key.toPath().map_err(user)?.to_owned())?;
                 let ctx = ReferenceContext::new(&spec.path)?;
                 let dict = ctx.getSequenceDictionary()?.clone();
                 ctx.close()?;
-                if let Some((_, entry)) = dictionaries.iter_mut().find(|(r, _)| r.path == spec.path)
-                {
-                    *entry = dict;
-                } else {
-                    dictionaries.push((spec, dict));
+                // LinkedHashMap replaces a repeated GATKPath in place. Distinct
+                // tags of the same URI remain separate, in insertion order.
+                if refs.len() > 1 {
+                    let tag = tags[i].as_deref();
+                    if let Some(at) = keys.iter().position(|(prior, t)| prior == &key && sameTag(*t, tag)) {
+                        dictionaries[first_reference + at].1 = dict;
+                        continue;
+                    }
+                    keys.push((key, tag));
                 }
+                dictionaries.push((spec, dict));
             }
             if !has_input {
                 return Err(user("Bad input: No input provided."));
@@ -804,11 +884,7 @@ mod native {
                     .join(", ");
                 ("NOT_COMPATIBLE",format!("Status: [{list}]. Run CompareReferences tool for more information on reference differences."))
             };
-            Ok(CompatibilityRecord {
-                reference: pair.getRef2AsString().to_owned(),
-                compatibilityStatus: label,
-                summary,
-            })
+            Ok(CompatibilityRecord::new(pair.getRef2AsString().to_owned(), label, summary))
         }
         fn evaluateCompatibilityWithoutMD5(
             query: &SAMSequenceDictionary,
@@ -823,11 +899,7 @@ mod native {
             SequenceDictionaryCompatibility::SUPERSET=>("COMPATIBLE_SUBSET",format!("All sequence names and lengths present in the sequence dictionaries match, but {} is a subset of {}. Missing sequence(s): {}. Since the MD5s are lacking, we can't confirm there aren't mismatching bases in the references.",queryName, reference.name, Self::getMissingSequencesIfSubset(query,dict))),
             other=>("NOT_COMPATIBLE",format!("Status: {other:?}. Run CompareReferences tool for more information on reference differences.")),
         };
-            Ok(CompatibilityRecord {
-                reference: reference.name.clone(),
-                compatibilityStatus: label,
-                summary,
-            })
+            Ok(CompatibilityRecord::new(reference.name.clone(), label, summary))
         }
         fn traverse(self, args: &ParsedArguments<'_>) -> HtsResult<()> {
             let warn = args.get("verbosity") != Some("ERROR");
@@ -847,7 +919,10 @@ mod native {
                 }
             } else {
                 if warn {
-                    eprintln!("WARN  CheckReferenceCompatibility - Comparison lacking MD5. All comparisons based on sequence name and length, which could hide mismatching references.");
+                    const RULE: &str = "************************************************************************************************************************";
+                    warning(super::TOOL, format_args!("{RULE}"));
+                    warning(super::TOOL, format_args!("* Comparison lacking MD5. All comparisons based on sequence name and length, which could hide mismatching references.  *"));
+                    warning(super::TOOL, format_args!("{RULE}"));
                 }
                 let query = &self.dictionaries[0].1;
                 let names = sequences(query)?;
@@ -866,30 +941,15 @@ mod native {
             name: &str,
             output: Option<&str>,
         ) -> HtsResult<()> {
-            fn write(
-                out: impl Write,
-                name: &str,
-                records: &[CompatibilityRecord],
-            ) -> io::Result<()> {
-                let mut w = BufWriter::new(out);
-                writeln!(w, "#Current Reference: {name}")?;
-                writeln!(w, "Reference\tCompatibility\tSummary")?;
-                for r in records {
-                    column(&mut w, &r.reference)?;
-                    write!(w, "\t{}\t", r.compatibilityStatus)?;
-                    column(&mut w, &r.summary)?;
-                    writeln!(w)?;
-                }
-                w.flush()
-            }
             if let Some(raw) = output {
                 let target = path(raw)?;
-                File::create(&target).and_then(|f|write(f,name,records)).map_err(|e|{
+                CheckReferenceCompatibilityTableWriter::new(&target).and_then(|w|w.write(name, records)).map_err(|e|{
             let detail=if e.kind()==io::ErrorKind::NotFound {target.display().to_string()} else {format!("{}: {}",target.display(),e.to_string().split(" (os error ").next().unwrap_or(""))};
             user(format!("Couldn't write file {raw} because Failed to write output table. with exception {detail}"))
         })
             } else {
-                write(io::stdout().lock(), name, records).map_err(user)
+                CheckReferenceCompatibilityTableWriter::fromWriter(io::stdout().lock())
+                    .write(name, records).map_err(user)
             }
         }
     }
@@ -918,26 +978,37 @@ mod native {
             args, &fields, crate::gkl_bgzf::Level::Writer,
             Some(ToolUsage::CheckReferenceCompatibility),
             |args| {
-                // Validate an explicit -VS before converting the interval
-                // fields. Optional readers are only opened after startup.
+                // NamedArgumentDefinition warns during binding, before GATK
+                // applies --verbosity or --QUIET. Preserve Barclay's order.
+                for message in &args.warnings {
+                    warning("NamedArgumentDefinition", format_args!("{message}"));
+                }
                 let bind = || {
-                    if let Some(raw) = args.get("read-validation-stringency") {
-                        if !matches!(raw, "STRICT" | "LENIENT" | "SILENT" | "null") {
-                            return Err(Failure(1, format!(
-                                "Argument read-validation-stringency has a bad value: {raw}. '{raw}' is not a valid value for ValidationStringency. Allowed values are Possible values: {{STRICT, LENIENT, SILENT}} "
-                            )));
-                        }
+                    if let Some(raw) = args.get("read-validation-stringency")
+                        .filter(|v| !matches!(*v, "STRICT" | "LENIENT" | "SILENT" | "null"))
+                    {
+                        return Err(Failure(1, format!(
+                            "Argument read-validation-stringency has a bad value: {raw}. '{raw}' is not a valid value for ValidationStringency. Allowed values are Possible values: {{STRICT, LENIENT, SILENT}} "
+                        )));
                     }
                     ReadIntervalOptions::bind(args)
                 };
-                bind().inspect_err(|_| ToolUsage::CheckReferenceCompatibility.print_parse_error_usage())
+                // LogLevel is bound before ValidationStringency, even when
+                // -VS occurs first on the command line.
+                match args.get("verbosity") {
+                    None | Some("null") => bind(),
+                    value => crate::command_line_program_native::withVerbosity(value, bind),
+                }.inspect_err(|_| ToolUsage::CheckReferenceCompatibility.print_parse_error_usage())
             },
             |args, _, options| {
+                if args.get("verbosity") == Some("null") {
+                    return Err(Failure(3, "java.lang.NullPointerException".into()));
+                }
                 if matches!(args.get("verbosity"), None | Some("INFO" | "WARNING" | "DEBUG")) {
                     use crate::tool_status::{warnOnToolStatus, ToolStatus};
                     warnOnToolStatus(super::TOOL, ToolStatus::Experimental);
                 }
-                CheckReferenceCompatibility::initializeSequenceDictionaryForInput(args, options)?.traverse(args)
+                CheckReferenceCompatibility::onTraversalStart(args, options)?.traverse(args)
             },
         )
     }

@@ -21,7 +21,7 @@ use jni::{
 #[cfg(feature = "htsjdk-jni")]
 use std::{collections::HashSet, process::ExitCode};
 
-#[cfg(feature = "htsjdk-jni")]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 const TOOL: &str = "CheckReferenceCompatibility";
 #[cfg(feature = "htsjdk-jni")]
 const OWNER: &str = "org.broadinstitute.hellbender.tools.reference.CheckReferenceCompatibility";
@@ -616,9 +616,11 @@ mod native {
     use crate::{
         compare_references::column,
         failure::{Failure, HtsResult},
-        gatk_tool_native::sequences,
-        queryname_sam::{exception, run_cli},
-        read_walker_native::open_reader,
+        gatk_tool_native::{load_master_for_reads, sequences},
+        main_program::ToolUsage,
+        queryname_sam::{exception, run_cli_with_usage, scalarGATKPath},
+        required_interval_argument_collection::ReadIntervalOptions,
+        read_walker_native::ReadsPathDataSource,
         reference_context_native::ReferenceContext,
         reference_pair::{ReferencePair, Status},
         reference_sequence_table::{
@@ -629,7 +631,7 @@ mod native {
     };
     use ruhtsjdk::htsjdk::{
         io::{HtsPath, IOPath},
-        samtools::{SAMSequenceDictionary, SamReader},
+        samtools::SAMSequenceDictionary,
     };
     use rupicard_barclay::argparser::command_line_argument_parser::{
         ArgumentSpec as Spec, ParsedArguments,
@@ -648,7 +650,9 @@ mod native {
         Ok(spec.toPath().map_err(user)?.to_owned())
     }
     fn reference(raw: &str) -> HtsResult<Reference> {
-        let path = path(raw)?;
+        reference_path(path(raw)?)
+    }
+    fn reference_path(path: PathBuf) -> HtsResult<Reference> {
         let name = path
             .file_name()
             .and_then(OsStr::to_str)
@@ -665,16 +669,24 @@ mod native {
         fn dictionaryHasMD5s(dict: &SAMSequenceDictionary) -> bool {
             dict.getSequences().iter().all(|s| s.getMd5().is_some())
         }
-        fn initializeSequenceDictionaryForInput(args: &ParsedArguments<'_>) -> HtsResult<Self> {
-            let input = args.values("input");
-            let variant = args.get("variant");
+        fn initializeSequenceDictionaryForInput(
+            args: &ParsedArguments<'_>, options: ReadIntervalOptions,
+        ) -> HtsResult<Self> {
+            let variant = scalarGATKPath(args, "variant");
             let mut dictionaries = Dictionaries::new();
-            let has_input = !input.is_empty() || variant.is_some();
-            let reference_path = args.get("reference").map(path).transpose()?;
-            let supplied_reference = reference_path
-                .as_deref()
-                .map(ReferenceContext::new)
-                .transpose()?;
+            let master = load_master_for_reads(args)?;
+            let reference_arg = scalarGATKPath(args, "reference").map(path).transpose()?;
+            let ref_path = reference_arg.as_deref();
+            let supplied_reference = ref_path.map(ReferenceContext::new).transpose()?;
+            // GATKTool.onStartup opens all readers and resolves intervals
+            // before this tool checks the number of inputs. Only sequence
+            // dictionary compatibility checks are disabled here.
+            let reads = if args.values("input").is_empty() {
+                None
+            } else {
+                Some(ReadsPathDataSource::new(args, ref_path)?)
+            };
+            let has_input = reads.is_some() || variant.is_some();
             let validate_intervals = |reads: Option<&SAMSequenceDictionary>| -> HtsResult<()> {
                 if args.values("intervals").is_empty()
                     && args.values("exclude-intervals").is_empty()
@@ -683,49 +695,30 @@ mod native {
                 }
                 // GATKTool initializes intervals before this tool opens its independent
                 // VCF and -refcomp dictionaries. They cannot supply traversal bounds.
-                let dictionary=match supplied_reference.as_ref() {
-                    Some(ctx)=>ctx.getSequenceDictionary()?,
-                    None=>reads.ok_or_else(||user("We require a sequence dictionary from a reference, a source of reads, or a source of variants to process intervals.  Since reference and reads files generally contain sequence dictionaries, this error most commonly occurs for VariantWalkers that do not require a reference or reads.  You can fix the problem by passing a reference file with a sequence dictionary via the -R argument or you can run the tool UpdateVCFSequenceDictionary on your vcf."))?,
+                let dictionary = match (master.as_ref(), supplied_reference.as_ref()) {
+                    (Some(dict), _) => dict,
+                    (_, Some(ctx)) => ctx.getSequenceDictionary()?,
+                    _ => reads.ok_or_else(||user("We require a sequence dictionary from a reference, a source of reads, or a source of variants to process intervals.  Since reference and reads files generally contain sequence dictionaries, this error most commonly occurs for VariantWalkers that do not require a reference or reads.  You can fix the problem by passing a reference file with a sequence dictionary via the -R argument or you can run the tool UpdateVCFSequenceDictionary on your vcf."))?,
                 };
-                let specs: Vec<_> = args
-                    .values("intervals")
-                    .iter()
-                    .map(String::as_str)
-                    .collect();
-                crate::required_interval_argument_collection::resolveIntervals(
-                    &specs, args, dictionary,
-                )?;
+                options.resolve(args, dictionary).inspect_err(|err| {
+                    ToolUsage::CheckReferenceCompatibility.print_read_interval_error_usage(args, err)
+                })?;
                 Ok(())
             };
-            if input.is_empty() {
-                validate_intervals(None)?;
-            }
-            if let Some(raw) = input.first() {
-                let stringency = args.get("read-validation-stringency").unwrap_or("SILENT");
-                if !matches!(stringency, "STRICT" | "LENIENT" | "SILENT") {
-                    return Err(Failure(1,format!("Argument read-validation-stringency has a bad value: {stringency}. '{stringency}' is not a valid value for ValidationStringency. Allowed values are Possible values: {{STRICT, LENIENT, SILENT}} ")));
-                }
-                // NoValidationCollection permits an input dictionary to differ from the reference.
-                let mut reader = open_reader(
-                    raw,
-                    args.get("read-index"),
-                    reference_path.as_deref(),
-                    stringency,
-                    true,
-                )?;
-                let header = reader.getFileHeader().ok_or("Missing read header")?;
-                validate_intervals(Some(header.getSequenceDictionary()))?;
+            validate_intervals(reads.as_ref().map(|r| r.getHeader().getSequenceDictionary()))?;
+            if let Some(mut reads) = reads {
                 if variant.is_some() {
                     return Err(user(
                         "Bad input: Both BAM and VCF specified. Tool analyzes one input at a time.",
                     ));
                 }
-                if input.len() > 1 {
-                    return Err(user("Bad input: Tool analyzes one reads input at a time."));
-                }
-                let dict = header.getSequenceDictionary().clone();
-                reader.close().map_err(|e| exception(e.className(), e))?;
-                dictionaries.push((reference(raw)?, dict));
+                let input = reads.singleSource().ok_or_else(||
+                    user("Bad input: Tool analyzes one reads input at a time.")
+                )?;
+                let spec = reference_path(input.toPath().map_err(user)?.to_owned())?;
+                let dict = reads.getHeader().getSequenceDictionary().clone();
+                reads.close()?;
+                dictionaries.push((spec, dict));
             } else if let Some(raw) = variant {
                 let spec = reference(raw)?;
                 let mut reader = match open(spec.path.to_str().ok_or("Invalid VCF path")?, false) {
@@ -866,7 +859,7 @@ mod native {
                     }
                 }
             }
-            Self::writeOutput(&records, &name, args.get("output"))
+            Self::writeOutput(&records, &name, scalarGATKPath(args, "output"))
         }
         fn writeOutput(
             records: &[CompatibilityRecord],
@@ -902,25 +895,50 @@ mod native {
     }
     pub fn run_os(args: &[impl AsRef<OsStr>]) -> ExitCode {
         let fields = [
-            Spec::new("references-to-compare", "refcomp", false, true).required(),
-            Spec::new("variant", "V", false, false),
+            Spec::new("references-to-compare", "refcomp", false, true).required().taggable(),
+            Spec::new("variant", "V", false, false).taggable(),
             Spec::new("input", "I", false, true).taggable(),
             Spec::new("reference", "R", false, false).taggable(),
-            Spec::new("read-index", "", false, true),
+            Spec::new("read-index", "read-index", false, true).taggable(),
+            Spec::new("read-validation-stringency", "VS", false, false),
+            Spec::new("sequence-dictionary", "", false, false).taggable(),
+            Spec::new("disable-bam-index-caching", "DBIC", true, false),
             Spec::new("intervals", "L", false, true).suppress_file_expansion(),
             Spec::new("exclude-intervals", "XL", false, true).suppress_file_expansion(),
             Spec::new("interval-padding", "ip", false, false),
             Spec::new("interval-exclusion-padding", "ixp", false, false),
             Spec::new("interval-set-rule", "isr", false, false),
             Spec::new("interval-merging-rule", "imr", false, false),
-            Spec::new("read-validation-stringency", "VS", false, false),
-            Spec::new("output", "O", false, false),
-            Spec::new("tmp-dir", "", false, false),
+            Spec::new("output", "O", false, false).taggable(),
+            Spec::new("tmp-dir", "", false, false).taggable(),
             Spec::new("QUIET", "", true, false),
             Spec::new("verbosity", "", false, false),
         ];
-        run_cli(args, &fields, |args| {
-            CheckReferenceCompatibility::initializeSequenceDictionaryForInput(args)?.traverse(args)
-        })
+        run_cli_with_usage(
+            args, &fields, crate::gkl_bgzf::Level::Writer,
+            Some(ToolUsage::CheckReferenceCompatibility),
+            |args| {
+                // Validate an explicit -VS before converting the interval
+                // fields. Optional readers are only opened after startup.
+                let bind = || {
+                    if let Some(raw) = args.get("read-validation-stringency") {
+                        if !matches!(raw, "STRICT" | "LENIENT" | "SILENT" | "null") {
+                            return Err(Failure(1, format!(
+                                "Argument read-validation-stringency has a bad value: {raw}. '{raw}' is not a valid value for ValidationStringency. Allowed values are Possible values: {{STRICT, LENIENT, SILENT}} "
+                            )));
+                        }
+                    }
+                    ReadIntervalOptions::bind(args)
+                };
+                bind().inspect_err(|_| ToolUsage::CheckReferenceCompatibility.print_parse_error_usage())
+            },
+            |args, _, options| {
+                if matches!(args.get("verbosity"), None | Some("INFO" | "WARNING" | "DEBUG")) {
+                    use crate::tool_status::{warnOnToolStatus, ToolStatus};
+                    warnOnToolStatus(super::TOOL, ToolStatus::Experimental);
+                }
+                CheckReferenceCompatibility::initializeSequenceDictionaryForInput(args, options)?.traverse(args)
+            },
+        )
     }
 }

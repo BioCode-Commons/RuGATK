@@ -22,6 +22,7 @@ fn printVersionInfo() {
 #[derive(Clone, Copy)]
 pub(crate) enum ToolUsage {
     GermlineCNV(&'static str),
+    CheckReferenceCompatibility,
     CompareIntervalLists,
     CountBasesInReference,
     GetSampleName,
@@ -50,6 +51,10 @@ impl ToolUsage {
     pub(crate) fn text(self) -> &'static str {
         match self {
             Self::GermlineCNV(text) => text,
+            Self::CheckReferenceCompatibility => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/main/resources/org/broadinstitute/hellbender/tools/reference/CheckReferenceCompatibility.usage.txt"
+            )),
             Self::CompareIntervalLists => include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/src/main/resources/org/broadinstitute/hellbender/tools/CompareIntervalLists.usage.txt"

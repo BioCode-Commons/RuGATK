@@ -116,6 +116,20 @@ impl<'a> ReadsPathDataSource<'a> {
         }
     }
 
+    pub(crate) fn singleSource(&self) -> Option<&HtsPath> {
+        match self.sources.as_slice() {
+            [source] => Some(source),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn close(&mut self) -> HtsResult<()> {
+        for reader in &mut self.readers {
+            reader.close().map_err(bad_record)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn getHeader(&self) -> &SAMFileHeader {
         self.merger
             .as_ref()

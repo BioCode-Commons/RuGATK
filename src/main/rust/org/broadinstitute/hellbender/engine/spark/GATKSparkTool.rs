@@ -382,6 +382,10 @@ fn instanceMain(tool: &str, argv: &[impl AsRef<OsStr>]) -> HtsResult<()> {
         Spec::new("bam-partition-size", "", false, false),
         Spec::new("use-nio", "", true, false),
     ]);
+    #[cfg(feature = "htsjdk-libdeflate")]
+    if writesReads {
+        specs.push(Spec::new("use-jdk-deflater", "jdk-deflater", true, false));
+    }
     if !variants {
         specs.extend(library::ARGUMENTS.iter().map(|(spec, _)| *spec));
     }
@@ -395,12 +399,18 @@ fn instanceMain(tool: &str, argv: &[impl AsRef<OsStr>]) -> HtsResult<()> {
         ).map_err(crate::r_script_executor::RScriptExecutor::messageOnly)?;
     }
     let program = crate::spark_command_line_program::SparkCommandLineProgram::new(tool, &args);
-    program.doWork(&args, |context| {
+    program.doWorkWithProperties(&args, |properties| {
+        if writesReads {
+            crate::reads_spark_sink::takeUMask(properties)
+        } else {
+            Ok(None)
+        }
+    }, |context, mask| {
         let initialize = |defaults| GATKSparkTool::initializeInputs(context, &args, defaults);
         if recalibrate {
             let options = crate::recalibration_arguments::RecalibrationArgumentCollection::new(&args)?;
             if pipeline {
-                let settings = crate::reads_spark_sink::validateArguments(&args)?;
+                let settings = crate::reads_spark_sink::validateOutput(&args, mask)?;
                 let apply = crate::apply_bqsr_unique_arguments::ApplyBQSRUniqueArgumentCollection::new(&args)?;
                 let ctx = initialize(&["WellformedReadFilter"])?;
                 return crate::bqsr_pipeline_spark::runTool(ctx, &args, settings, options, apply);
@@ -424,7 +434,7 @@ fn instanceMain(tool: &str, argv: &[impl AsRef<OsStr>]) -> HtsResult<()> {
         }
         if writesReads {
             let sort = tool == "SortSamSpark";
-            let settings = crate::reads_spark_sink::validateArguments(&args)?;
+            let settings = crate::reads_spark_sink::validateOutput(&args, mask)?;
             if bqsr {
                 let options = crate::apply_bqsr_arguments::ApplyBQSRArgumentCollection::new(&args)?;
                 let ctx = initialize(&["WellformedReadFilter"])?;

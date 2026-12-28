@@ -160,10 +160,7 @@ pub(crate) fn instanceMain<T: LocalAlignmentJob>(
     let mut job = T::new(&args)?;
     let program = SparkCommandLineProgram::new(T::TOOL, &args);
     program.doWorkWithProperties(&args, reads_spark_sink::takeUMask, |context, mask| {
-        let mut settings = reads_spark_sink::validateArguments(&args)?;
-        settings.useJdkDeflater = args.get("use-jdk-deflater") == Some("true");
-        settings.permissions = crate::non_checksum_local_file_system::OutputPermissions::getUMask(mask)
-            .map_err(|message| Failure(3, message))?;
+        let settings = reads_spark_sink::validateOutput(&args, mask)?;
         let reference = args.get("reference").ok_or("Missing reference")?;
         let spec = HtsPath::new(reference).map_err(user)?;
         let (referencePath, dict) = GATKSparkTool::initializeReference(&spec)?;

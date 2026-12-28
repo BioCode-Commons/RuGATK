@@ -66,8 +66,8 @@ fn splittingIndexGranularity(args: &ParsedArguments) -> HtsResult<i64> {
 
 #[derive(Clone, Copy)]
 pub(crate) struct WriteArguments {
-    pub(crate) permissions: OutputPermissions,
-    pub(crate) useJdkDeflater: bool,
+    permissions: OutputPermissions,
+    useJdkDeflater: bool,
     granularity: i64,
     reducers: i32,
     pub(crate) precedingRdds: u32,
@@ -82,10 +82,18 @@ impl WriteArguments {
     }
 }
 
-#[cfg(all(feature = "bwa-index", target_os = "linux", target_arch = "x86_64"))]
 pub(crate) fn takeUMask<'a>(properties: &mut Vec<(&'a str, &'a str)>) -> HtsResult<Option<&'a str>> {
     Ok(properties.iter().position(|(key, _)| *key == OutputPermissions::PROPERTY)
         .map(|i| properties.remove(i).1))
+}
+
+/// Settings for the local Hadoop writer. Both the command driver and BWA
+/// use this path, including when only index or partition files are created.
+pub(crate) fn validateOutput(args: &ParsedArguments, mask: Option<&str>) -> HtsResult<WriteArguments> {
+    let mut settings = validateArguments(args)?;
+    settings.permissions = OutputPermissions::getUMask(mask).map_err(internal)?;
+    settings.useJdkDeflater = args.get("use-jdk-deflater") == Some("true");
+    Ok(settings)
 }
 
 pub(crate) fn validateArguments(args: &ParsedArguments) -> HtsResult<WriteArguments> {

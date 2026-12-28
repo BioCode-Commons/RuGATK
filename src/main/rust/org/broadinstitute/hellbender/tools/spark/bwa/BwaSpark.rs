@@ -190,11 +190,15 @@ pub(crate) fn instanceMain<T: LocalAlignmentJob>(
         sbi.push(".sbi");
         let hasSbi = std::path::Path::new(&sbi).is_file();
         if parts > 1 {
-            if hasSbi {
-                return Err(Failure(69, "Multi-partition BWA input with a splitting index is unavailable.".into()));
-            }
             source.includeFileSource()?;
         }
+        let mut indexed = if hasSbi && parts > 1 {
+            Some(crate::reads_spark_source::IndexedBamSplits::open(
+                std::path::Path::new(&sbi), length, limit, parts,
+            )?)
+        } else {
+            None
+        };
         let sort = T::SORT_TO_HEADER || args.get("sharded-output") == Some("true");
         let reducers = settings.getRecommendedNumReducers(length);
         // BwaSpark selects NoValidationCollection because unaligned
@@ -252,7 +256,10 @@ pub(crate) fn instanceMain<T: LocalAlignmentJob>(
             };
             let mut current = 0;
             source.forEachOwnedRead(Vec::new(), intervals.as_deref(), unmapped, |read| {
-                let mut id = ReadsSparkSource::bamPartitionIndex(&read, limit, parts)?;
+                let mut id = match indexed.as_mut() {
+                    Some(index) => index.partition(&read)?,
+                    None => ReadsSparkSource::bamPartitionIndex(&read, limit, parts)?,
+                };
                 // Spark shifts each split's leading query-name group to
                 // its predecessor before running any read filters.
                 if let Some(groups) = grouped.as_mut() {

@@ -26,6 +26,44 @@ pub(crate) struct ReadsSparkSource {
     pub(crate) transform: Option<Box<dyn FnMut(&mut SAMRecord) -> HtsResult<()> + Send>>,
 }
 
+/// Disq's indexed BAM reader asks for a chunk per physical split, even
+/// when a sparse index maps several consecutive splits to empty chunks.
+/// Keep the original split number for Spark's grouping and range sampling.
+pub(crate) struct IndexedBamSplits {
+    ranges: Vec<(u64, u64, usize)>,
+    current: usize,
+}
+
+impl IndexedBamSplits {
+    pub(crate) fn open(path: &Path, length: u64, split: u64, count: usize) -> HtsResult<Self> {
+        use ruhtsjdk::htsjdk::samtools::SBIIndex;
+        let index = SBIIndex::load(path).map_err(user)?;
+        let mut ranges = Vec::new();
+        for partition in 0..count {
+            let start = partition as u64 * split;
+            let end = if partition + 1 == count { length } else { start + split };
+            if let Some(chunk) = index.getChunk(start as i64, end as i64).map_err(user)? {
+                ranges.push((chunk.getChunkStart() as u64, chunk.getChunkEnd() as u64, partition));
+            }
+        }
+        Ok(Self { ranges, current: 0 })
+    }
+
+    pub(crate) fn partition(&mut self, read: &SAMRecord) -> HtsResult<usize> {
+        let offset = ReadsSparkSource::virtualOffset(read)?;
+        while let Some(&(start, end, id)) = self.ranges.get(self.current) {
+            if offset < start {
+                break;
+            }
+            if offset < end {
+                return Ok(id);
+            }
+            self.current += 1;
+        }
+        Err(Failure(69, "Record outside the indexed BAM split ranges.".into()))
+    }
+}
+
 impl ReadsSparkSource {
     pub(crate) fn checkCramReference<'p>(
         input: &HtsPath,
@@ -165,12 +203,16 @@ impl ReadsSparkSource {
         if count == 1 {
             return Ok(0);
         }
-        let offset = read
+        let offset = Self::virtualOffset(read)?;
+        Ok(((offset >> 16) / split).min((count - 1) as u64) as usize)
+    }
+
+    fn virtualOffset(read: &SAMRecord) -> HtsResult<u64> {
+        Ok(read
             .getFileSource()
             .and_then(|source| source.getFilePointer())
             .ok_or_else(|| Failure(69, "Missing BAM source offset for Spark partition".into()))?
-            .getFirstOffset() as u64;
-        Ok(((offset >> 16) / split).min((count - 1) as u64) as usize)
+            .getFirstOffset() as u64)
     }
 
     // Disq splits BAM at the first complete record in a BGZF block

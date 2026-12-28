@@ -1,4 +1,4 @@
-//! Local equivalent of sortByKey for one input partition. Range boundaries
+//! Local equivalent of sortByKey for partitioned input. Range boundaries
 //! affect the bytes in the BAM stream and both indexes even for SINGLE.
 #![allow(non_snake_case)]
 use crate::failure::HtsResult;
@@ -45,15 +45,18 @@ fn bytesHash(value: i64, mut hash: u32) -> u32 {
     hash ^ (hash >> 16)
 }
 
+fn byteswap32(value: u32) -> i64 {
+    const MIX: u32 = (-1640532531i32) as u32;
+    value.wrapping_mul(MIX).swap_bytes().wrapping_mul(MIX) as i32 as i64
+}
+
 struct XORShiftRandom(u64);
 impl XORShiftRandom {
     fn new(rddId: u32, partition: u32) -> Self {
         // RangePartitioner.sketch: byteswap32(partition XOR (rdd.id << 16)).
-        const MIX: u32 = (-1640532531i32) as u32;
-        let seed = ((rddId << 16) ^ partition)
-            .wrapping_mul(MIX)
-            .swap_bytes()
-            .wrapping_mul(MIX) as i32 as i64;
+        Self::fromSeed(byteswap32((rddId << 16) ^ partition))
+    }
+    fn fromSeed(seed: i64) -> Self {
         let low = bytesHash(seed, 1007110753);
         Self((u64::from(bytesHash(seed, low)) << 32) | u64::from(low))
     }
@@ -65,6 +68,44 @@ impl XORShiftRandom {
     }
     fn nextDouble(&mut self) -> f64 {
         ((self.next(26) << 27) | self.next(27)) as f64 / ((1u64 << 53) as f64)
+    }
+}
+
+/// Spark RangePartitioner resamples only the imbalanced partitions, in
+/// the order retained by PartitionPruningRDD. The sketch RDD here is the
+/// keys projection, one ID after the pair RDD used for the second seed.
+fn resample(
+    sample: &mut Vec<(usize, f32)>,
+    partitions: &[(usize, usize)],
+    rddId: u32,
+    fraction: f64,
+) {
+    let mut seeds = rupicard_jdk::java::util::random::Random::new(byteswap32(rddId.wrapping_neg()));
+    let weight = (1.0 / fraction) as f32;
+    for &(offset, count) in partitions {
+        // java.util.Random.nextLong sign-extends both 32-bit draws.
+        let seed = (i64::from(seeds.nextInt()) << 32).wrapping_add(i64::from(seeds.nextInt()));
+        let mut rng = XORShiftRandom::fromSeed(seed);
+        if fraction <= 0.4 {
+            // Spark GapSampling.advance skips a geometrically distributed
+            // number of elements before the first selection and after each hit.
+            let lnq = (-fraction).ln_1p();
+            let mut i = 0;
+            while i < count {
+                let skip = (rng.nextDouble().max(5e-11).ln() / lnq) as i32;
+                i += skip as usize;
+                if i < count {
+                    sample.push((offset + i, weight));
+                    i += 1;
+                }
+            }
+        } else {
+            for i in 0..count {
+                if fraction >= 1.0 || rng.nextDouble() <= fraction {
+                    sample.push((offset + i, weight));
+                }
+            }
+        }
     }
 }
 
@@ -159,21 +200,24 @@ pub(crate) fn sortUsingPartitionedElementsAsKeys<T>(
     let capacity = (3 * sampleSize).div_ceil(partitions.len());
     let fraction = (sampleSize as f64 / elements.len() as f64).min(1.0);
     let mut sample = Vec::new();
+    let mut imbalanced = Vec::new();
     let mut offset = 0;
     for (partition, &count) in partitions.iter().enumerate() {
         if count == 0 {
             continue;
         }
         if count as f64 * fraction > capacity as f64 {
-            return Err(crate::failure::Failure(
-                69,
-                "An imbalanced Spark partition needs a second sampling pass.".into(),
-            ));
+            imbalanced.push((offset, count));
+            offset += count;
+            continue;
         }
         let positions = reservoirSampleAndCount(count, capacity, rddId, partition as u32);
         let weight = (count as f64 / positions.len() as f64) as f32;
         sample.extend(positions.into_iter().map(|i| (offset + i, weight)));
         offset += count;
+    }
+    if !imbalanced.is_empty() {
+        resample(&mut sample, &imbalanced, rddId, fraction);
     }
     let mut order = (0..elements.len()).collect::<Vec<_>>();
     stableSort(&mut order, |&a, &b| compare(&elements[a], &elements[b]))?;

@@ -61,6 +61,8 @@ pub(crate) fn checkedTempPath(value: Option<&str>) -> HtsResult<Option<std::path
         let reason = match err.kind() {
             std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied =>
                 "should exist and have read/write access".to_owned(),
+            // NIO attaches the checked path to FileSystemException.getMessage().
+            std::io::ErrorKind::NotADirectory => format!("{}: Not a directory", path.display()),
             _ => err.to_string(),
         };
         // Java File.getAbsolutePath includes the current directory

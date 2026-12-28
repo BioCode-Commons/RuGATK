@@ -31,15 +31,15 @@ genotype-jni = ["dep:jni"]
 jdk-math = ["dep:jni"]
 
 [dependencies]
-rupicard-hipparchus = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "0c66bd89af9c015c260a394116faac2c0af2862b", optional = true }
-rupicard-commons-compress = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "0c66bd89af9c015c260a394116faac2c0af2862b", optional = true }
+rupicard-hipparchus = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "ab9c7b6e307de5d6471b5b5e26da5aa9ee8d9aa9", optional = true }
+rupicard-commons-compress = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "ab9c7b6e307de5d6471b5b5e26da5aa9ee8d9aa9", optional = true }
 rugatk-genomicsdb = { path = "GenomicsDB", optional = true }
-commons-math = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "0c66bd89af9c015c260a394116faac2c0af2862b", optional = true }
+commons-math = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "ab9c7b6e307de5d6471b5b5e26da5aa9ee8d9aa9", optional = true }
 jni = { version = "=0.21.1", optional = true, features = ["invocation"] }
-rupicard-barclay = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "0c66bd89af9c015c260a394116faac2c0af2862b", optional = true }
-rupicard-core = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "0c66bd89af9c015c260a394116faac2c0af2862b", optional = true }
-rupicard-jdk = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "0c66bd89af9c015c260a394116faac2c0af2862b", optional = true }
-rupicard-zlib = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "0c66bd89af9c015c260a394116faac2c0af2862b", optional = true }
+rupicard-barclay = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "ab9c7b6e307de5d6471b5b5e26da5aa9ee8d9aa9", optional = true }
+rupicard-core = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "ab9c7b6e307de5d6471b5b5e26da5aa9ee8d9aa9", optional = true }
+rupicard-jdk = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "ab9c7b6e307de5d6471b5b5e26da5aa9ee8d9aa9", optional = true }
+rupicard-zlib = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "ab9c7b6e307de5d6471b5b5e26da5aa9ee8d9aa9", optional = true }
 ruhtsjdk = { git = "https://github.com/BioCode-Commons/RuHTSJDK.git", rev = "3fe3382e6a4358d1a068e62da6e9c87e27828dcd", optional = true }
 sha2 = { version = "=0.10.9", optional = true }
 

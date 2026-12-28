@@ -152,22 +152,26 @@ impl RecalibrationReport {
     fn gatherReports(inputs: &[String]) -> HtsResult<GATKReport> {
         // Key by the actual group string so that missing groups never shift
         // another file's integer covariate indices. Each report is read once.
-        let mut arguments = None;
+        let mut first = None;
         let mut tables: [ReportTable; 3] = Default::default();
-        for raw in inputs {
+        for (index, raw) in inputs.iter().enumerate() {
             let bytes = crate::extract_original_alignment_records_by_name_spark::readNameFile(raw)?;
             let mut report = GATKReport::loadReport(&bytes)?;
             let rac = RecalibrationArgumentCollection::initializeArgumentCollectionTable(
                 report.getTable("Arguments")?,
             )?;
             let _ = QuantizationInfo::initializeQuantizationTable(report.getTable("Quantized")?)?;
-            if arguments.is_none() {
-                arguments = Some(report.removeTable("Arguments")?);
-            }
-            for (i, table) in tables.iter_mut().enumerate() {
-                let other =
-                    Self::parseReportTable(report.getTable(&format!("RecalTable{i}"))?, i, &rac)?;
-                crate::recal_utils::combineTables(table, other);
+            let dimensions = Self::additionalDimensions(&rac)?;
+            let parsed = [
+                Self::parseReportTable(report.getTable("RecalTable0")?, 0, &rac)?,
+                Self::parseReportTable(report.getTable("RecalTable1")?, 1, &rac)?,
+                Self::parseReportTable(report.getTable("RecalTable2")?, 2, &rac)?,
+            ];
+            if let Some((_, expected)) = &first {
+                Self::combine(&mut tables, parsed, *expected, dimensions, &inputs[index + 1..])?;
+            } else {
+                first = Some((report.removeTable("Arguments")?, dimensions));
+                tables = parsed;
             }
         }
         if tables.iter().all(ReportTable::is_empty) {
@@ -176,7 +180,7 @@ impl RecalibrationReport {
                 "there is no usable data in any input file",
             ));
         }
-        let arguments = arguments.ok_or("Cannot gather an empty list of inputs")?;
+        let (arguments, _) = first.ok_or("Cannot gather an empty list of inputs")?;
         let levels = RecalibrationArgumentCollection::quantizingLevels(&arguments)?;
         let quantization = QuantizationInfo::new(&mut tables[1], levels);
         Ok(GATKReport::fromTables(
@@ -184,6 +188,59 @@ impl RecalibrationReport {
                 .into_iter()
                 .chain(crate::recal_utils::generateReportTables(tables)),
         ))
+    }
+
+    // RecalibrationTables builds a distinct table for each additional
+    // covariate, in StandardCovariateList order (context, then cycle).
+    fn additionalDimensions(rac: &RecalibrationArgumentCollection) -> HtsResult<[i32; 2]> {
+        use crate::context_covariate::{maximumKeyValue, ContextSize};
+        let mismatches = rac.MISMATCHES_CONTEXT_SIZE;
+        let indels = rac.INDELS_CONTEXT_SIZE;
+        for (key, size) in [("mismatches_context_size", mismatches), ("indels_context_size", indels)] {
+            if size > 13 {
+                return Err(Failure(1, format!("Argument {key} has a bad value: context size cannot be bigger than 13, but was {size}")));
+            }
+        }
+        let (Some(m), Some(i)) = (ContextSize::new(mismatches), ContextSize::new(indels)) else {
+            return Err(Failure(1, format!("Context size must be positive. Mismatches: {mismatches} Indels: {indels}")));
+        };
+        let cycles = CycleCovariate { maximum_cycle_value: rac.MAXIMUM_CYCLE_VALUE };
+        Ok([maximumKeyValue(m, i) + 1, cycles.maximumKeyValue().wrapping_add(1)])
+    }
+
+    fn combine(
+        tables: &mut [ReportTable; 3],
+        other: [ReportTable; 3],
+        expected: [i32; 2],
+        incoming: [i32; 2],
+        remaining: &[String],
+    ) -> HtsResult<()> {
+        if other.iter().all(ReportTable::is_empty) {
+            return Ok(());
+        }
+        if let Some((left, right)) = expected.into_iter().zip(incoming).find(|(a, b)| a != b) {
+            // Java allocates every table with the union of all read groups.
+            // Sparse keys only need its size for this exact diagnostic. Avoid
+            // a second pass over all the reports on successful gathers.
+            let mut groups = tables[0].keys().chain(other[0].keys())
+                .map(|key| key.readGroup.clone()).collect::<std::collections::HashSet<_>>();
+            for path in remaining {
+                let bytes = crate::extract_original_alignment_records_by_name_spark::readNameFile(path)?;
+                let report = GATKReport::loadReport(&bytes)?;
+                groups.extend(report.getReadGroups()?.iter().map(|s| s.encode_utf16().collect::<Vec<_>>()));
+            }
+            let n = groups.len();
+            let q = QualityScoreCovariate::maximumKeyValue() + 1;
+            let events = crate::event_type::EventType::BASE_DELETION as i32 + 1;
+            return Err(crate::queryname_sam::exception(
+                "java.lang.IllegalArgumentException",
+                format!("Table1 {n},{q},{left},{events} not equal to {n},{q},{right},{events}"),
+            ));
+        }
+        for (table, source) in tables.iter_mut().zip(other) {
+            crate::recal_utils::combineTables(table, source);
+        }
+        Ok(())
     }
 
     fn parseReportTable(

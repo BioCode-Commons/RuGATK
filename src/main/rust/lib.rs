@@ -447,6 +447,8 @@ pub mod read_headers_native;
 #[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/tools/PrintReadsHeader/native.rs"]
 pub mod print_reads_header_native;
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+pub use print_reads_header_native as print_reads_header;
 #[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/tools/CountBases/native.rs"]
 pub mod count_bases_native;
@@ -806,8 +808,10 @@ read_entry!(count_bases, "CountBases");
 read_entry!(count_reads, "CountReads");
 #[cfg(not(feature = "htsjdk-jni"))]
 read_entry!(flag_stat, "FlagStat");
-#[cfg(not(feature = "htsjdk-jni"))]
+#[cfg(all(not(feature = "htsjdk-jni"), not(feature = "jvm-free")))]
 read_entry!(get_sample_name, "GetSampleName");
+#[cfg(all(not(feature = "htsjdk-jni"), feature = "jvm-free"))]
+pub use get_sample_name_native as get_sample_name;
 
 /// Process exit codes for the read commands, including GATK user and runtime errors.
 pub fn run_read_cli(tool: &str, args: &[String]) -> std::process::ExitCode {
@@ -825,6 +829,7 @@ pub fn run_read_cli(tool: &str, args: &[String]) -> std::process::ExitCode {
             "RevertBaseQualityScores" => ReadTool::RevertBaseQualityScores,
             "FixMisencodedBaseQualityReads" => ReadTool::FixMisencodedBaseQualityReads,
             "GetSampleName" => ReadTool::SampleName,
+            "PrintReadsHeader" => ReadTool::Header,
             _ => {
                 eprintln!("A USER ERROR has occurred: Unknown read tool {tool}");
                 return std::process::ExitCode::FAILURE;
@@ -834,6 +839,21 @@ pub fn run_read_cli(tool: &str, args: &[String]) -> std::process::ExitCode {
     }
     #[cfg(not(feature = "htsjdk-jni"))]
     {
+        #[cfg(feature = "jvm-free")]
+        if matches!(tool, "PrintReadsHeader" | "GetSampleName") {
+            let argv: Vec<_> = std::iter::once(tool)
+                .chain(args.iter().map(String::as_str))
+                .map(std::ffi::OsString::from)
+                .collect();
+            if let Some(status) = main_program::handleGlobalRequest(&argv) {
+                return status;
+            }
+            return if tool == "PrintReadsHeader" {
+                print_reads_header_native::run_os(&argv[1..])
+            } else {
+                get_sample_name_native::run_os(&argv[1..])
+            };
+        }
         match htsjdk_io::external_read_status(tool, args) {
             Ok(s) => std::process::ExitCode::from(
                 s.code().and_then(|c| u8::try_from(c).ok()).unwrap_or(1),

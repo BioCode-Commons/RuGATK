@@ -201,18 +201,23 @@ pub(crate) fn print_version_to_system_out(env: &mut jni::JNIEnv) -> crate::refer
 /// the configuration scope to the tool so no file is loaded twice.
 #[cfg(feature = "jvm-free")]
 #[allow(non_snake_case)]
-fn handleGlobalRequest(argv: &[std::ffi::OsString]) -> Option<ExitCode> {
-    let first = argv.first().and_then(|arg| arg.to_str());
+pub(crate) fn globalRequest(
+    argv: &[impl AsRef<std::ffi::OsStr>],
+) -> Option<crate::failure::HtsResult<()>> {
+    let first = argv.first().and_then(|arg| arg.as_ref().to_str());
     let help = argv.is_empty() || matches!(first, Some("-h" | "--help"));
-    let version = !help && argv.iter().any(|arg| arg == "--version" || arg == "-version");
+    let version = !help && argv.iter().any(|arg| {
+        let value = arg.as_ref();
+        value == "--version" || value == "-version"
+    });
     if !help && !version && first != Some("--gatk-config-file") {
         return None;
     }
 
-    use crate::variant_walker::native::{report, user};
+    use crate::variant_walker::native::user;
     let _config = match crate::config_factory_native::initializeConfigurationsFromCommandLineArgs(argv) {
         Ok(scope) => scope,
-        Err(error) => return Some(report(Err(error))),
+        Err(error) => return Some(Err(error)),
     };
     if help {
         usage::printUsage(std::io::stdout());
@@ -222,9 +227,15 @@ fn handleGlobalRequest(argv: &[std::ffi::OsString]) -> Option<ExitCode> {
         // A configuration option in the command slot does not select a
         // program. Other names may be real tools absent from this build.
         usage::printUsage(std::io::stderr());
-        return Some(report(Err(user("'--gatk-config-file' is not a valid command.\n"))));
+        return Some(Err(user("'--gatk-config-file' is not a valid command.\n")));
     }
-    Some(ExitCode::SUCCESS)
+    Some(Ok(()))
+}
+
+#[cfg(feature = "jvm-free")]
+#[allow(non_snake_case)]
+pub(crate) fn handleGlobalRequest(argv: &[std::ffi::OsString]) -> Option<ExitCode> {
+    globalRequest(argv).map(crate::variant_walker::native::report)
 }
 
 #[allow(non_snake_case)]

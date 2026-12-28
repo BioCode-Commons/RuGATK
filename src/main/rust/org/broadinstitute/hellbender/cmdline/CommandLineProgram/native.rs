@@ -63,6 +63,8 @@ pub(crate) fn checkedReadToolTempPath(
     let logger = match usage {
         ToolUsage::CompareIntervalLists => "CompareIntervalLists",
         ToolUsage::CountBasesInReference => "CountBasesInReference",
+        ToolUsage::GetSampleName => "GetSampleName",
+        ToolUsage::PrintReadsHeader => "PrintReadsHeader",
         _ => return checkedTempPath(value),
     };
     let warn = matches!(verbosity, None | Some("DEBUG" | "INFO" | "WARNING"));
@@ -100,7 +102,8 @@ fn checkedTempPathWithLogger(
         )));
     }
     // A regular file can pass checkAccess but cannot contain the POSIX
-    // executable probe. No file was created, so there is nothing to delete.
+    // executable probe. createTempFile fails before assigning tempFilePath,
+    // so the Java finally block also warns when deleteIfExists receives null.
     if let Some(source) = logger.filter(|_| cfg!(unix) && path.is_file()) {
         crate::gatk_annotation_plugin_native::warning(source, format_args!(concat!(
             "Cannot create executable files within the configured temporary directory. It is possible ",
@@ -108,6 +111,9 @@ fn checkedTempPathWithLogger(
             "This can cause issues for some GATK tools. You can specify a different directory using ",
             "--tmp-dir"
         )));
+        crate::gatk_annotation_plugin_native::warning(
+            source, format_args!("Failed to delete temp file for testing temp dir"),
+        );
     }
     // IOUtils.getAbsolutePathWithoutFileProtocol strips only the prefix of
     // Path.toAbsolutePath().toUri(). Percent escapes stay in the property.

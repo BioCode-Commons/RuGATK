@@ -79,6 +79,28 @@ fn load_master_sequence_dictionary(path: SourcePath<'_>) -> HtsResult<Vec<(Strin
     sequences(&dict)
 }
 
+// GATKTool.loadMasterSequenceDictionary runs before initializeReference,
+// including when --disable-sequence-dictionary-validation was specified.
+#[cfg(feature = "jvm-free")]
+pub(crate) fn load_master_for_reads(
+    args: &rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments<'_>,
+) -> HtsResult<Option<SAMSequenceDictionary>> {
+    let key = "sequence-dictionary";
+    let Some(raw) = crate::queryname_sam::scalarGATKPath(args, key) else {
+        return Ok(None);
+    };
+    crate::reference_utils_native::loadFastaDictionary(raw).map(Some).map_err(|mut err| {
+        // Only this malformed-file message uses GATKPath.toString.
+        if err.1.starts_with("Unknown file is malformed: Could not read sequence dictionary from given fasta file ") {
+            if let Some(tag) = args.tags(key).first().and_then(Option::as_deref) {
+                err.1.push(':');
+                err.1.push_str(tag);
+            }
+        }
+        err
+    })
+}
+
 // CachingIndexedFastaSequenceFile.checkFastaPath. Generic FASTA readers also
 // support unindexed streams, which the GATK reference source must reject.
 fn check_fasta_path(path: &Path) -> HtsResult<()> {
@@ -233,6 +255,24 @@ pub(crate) fn open_input_headers_with(
 }
 
 impl InputHeaders {
+    #[cfg(feature = "jvm-free")]
+    pub(crate) fn validate_read_headers(
+        master: Option<&SAMSequenceDictionary>,
+        reference: Option<Vec<(String, i32)>>,
+        reads: &SAMSequenceDictionary,
+        has_cram: bool,
+    ) -> HtsResult<()> {
+        Self {
+            master: master.map(sequences).transpose()?,
+            reference,
+            reads: Some(sequences(reads)?),
+            has_cram,
+            validate: true,
+            genotype: false,
+        }
+        .validate_sequence_dictionaries(None, &[])
+    }
+
     /// The caller supplies the merged header for GenomicsDBImport, or the
     /// driving variant header for GenotypeGVCFs. A dictionary synthesized from
     /// an index has only unknown lengths and is a last resort for a walker.

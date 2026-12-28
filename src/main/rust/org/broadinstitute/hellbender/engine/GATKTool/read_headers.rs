@@ -4,6 +4,7 @@
 use crate::{
     failure::{Failure, HtsResult},
     gatk_tool_native::{createHeaderMerger, initialize_reference, sequences},
+    main_program::ToolUsage,
     read_walker_native::{setReadTraversalBounds, ARGS},
     sequence_dictionary_utils::validateDictionaries,
 };
@@ -40,6 +41,12 @@ fn run(args: &ParsedArguments<'_>, action: HeaderAction) -> HtsResult<()> {
         .map(HtsPath::new)
         .transpose()
         .map_err(user_error)?;
+    // Check the temp directory before opening a reference or any read input.
+    // An untagged null clears the argument, while a tagged null is a path.
+    let tmp = args.get("tmp-dir").filter(|&v| {
+        v != "null" || args.tags("tmp-dir").first().is_some_and(Option::is_some)
+    });
+    crate::command_line_program_native::checkTempDir(tmp)?;
     let ref_path = reference
         .as_ref()
         .map(IOPath::toPath)
@@ -137,6 +144,7 @@ fn run(args: &ParsedArguments<'_>, action: HeaderAction) -> HtsResult<()> {
 
 pub(crate) fn run_os(
     argv: &[OsString],
+    usage: ToolUsage,
     extra: &[ArgumentSpec<'static>],
     action: HeaderAction,
 ) -> ExitCode {
@@ -165,14 +173,20 @@ pub(crate) fn run_os(
             })
             .collect::<Vec<_>>();
         for spec in &mut specs {
-            if spec.name == "output" {
-                spec.required = true;
+            match spec.name {
+                "output" => spec.required = true,
+                "tmp-dir" => spec.taggable = true,
+                _ => {}
             }
         }
         specs.extend_from_slice(extra);
         let parsed = CommandLineArgumentParser::new(&specs)
             .parseArguments(&args)
             .map_err(|e| Failure(1, e.to_string()))?;
+        // A request from an arguments file can also leave the command partially bound.
+        if usage.handle_special_arguments(&parsed)? {
+            return Ok(());
+        }
         run(&parsed, action)
     };
     match execute() {

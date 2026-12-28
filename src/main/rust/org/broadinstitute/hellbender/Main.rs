@@ -22,6 +22,8 @@ fn printVersionInfo() {
 #[derive(Clone, Copy)]
 pub(crate) enum ToolUsage {
     GermlineCNV(&'static str),
+    GetSampleName,
+    PrintReadsHeader,
     #[cfg(feature = "gkl-bgzf")]
     VariantAnnotator,
     #[cfg(not(feature = "htsjdk-jni"))]
@@ -46,6 +48,14 @@ impl ToolUsage {
     pub(crate) fn text(self) -> &'static str {
         match self {
             Self::GermlineCNV(text) => text,
+            Self::GetSampleName => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/main/resources/org/broadinstitute/hellbender/tools/GetSampleName.usage.txt"
+            )),
+            Self::PrintReadsHeader => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/main/resources/org/broadinstitute/hellbender/tools/PrintReadsHeader.usage.txt"
+            )),
             #[cfg(feature = "gkl-bgzf")]
             Self::VariantAnnotator => include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),

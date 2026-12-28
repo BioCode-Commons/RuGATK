@@ -3,6 +3,7 @@
 #![allow(non_snake_case)]
 use crate::{
     failure::{Failure, HtsResult},
+    main_program::ToolUsage,
     read_headers_native,
 };
 use ruhtsjdk::htsjdk::{
@@ -65,7 +66,7 @@ fn onTraversalStart(header: &SAMFileHeader, output: &str, encode: bool) -> HtsRe
 
 pub(crate) fn run_os(argv: &[OsString]) -> ExitCode {
     let extra = [ArgumentSpec::new("use-url-encoding", "encode", true, false)];
-    read_headers_native::run_os(argv, &extra, |header, output, args| {
+    read_headers_native::run_os(argv, ToolUsage::GetSampleName, &extra, |header, output, args| {
         onTraversalStart(header, output, args.get("use-url-encoding") == Some("true"))
     })
 }

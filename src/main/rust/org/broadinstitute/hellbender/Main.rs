@@ -271,42 +271,64 @@ pub(crate) fn handleGlobalRequest(argv: &[std::ffi::OsString]) -> Option<ExitCod
     globalRequest(argv).map(crate::variant_walker::native::report)
 }
 
-/// Resolve standalone documentation requests before a tool opens inputs.
-/// Mixed invocations and argument files still go to the tool's parser,
-/// which knows its aliases, plugin arguments and validation order.
+/// Ordinary command lines do not load the usage pages or parse arguments twice.
+/// A help request still goes through Barclay. An unknown switch must fail even
+/// when help is present, while a missing required input must not start a walker.
 #[cfg(feature = "jvm-free")]
 #[allow(non_snake_case)]
-fn standaloneToolHelp(name: &str, args: &[std::ffi::OsString]) -> Option<ExitCode> {
-    use rupicard_barclay::argparser::command_line_argument_parser::CommandLineArgumentParser;
+fn toolHelp(name: &str, args: &[std::ffi::OsString]) -> Option<ExitCode> {
+    if !args.iter().any(|arg| matches!(arg.to_str(), Some("-h" | "--h" | "-help" | "--help"))) {
+        return None;
+    }
+    renderToolHelp(name, args)
+}
 
-    let first = args.first()?.to_str()?;
-    if !matches!(first, "-h" | "--help" | "-help" | "--showHidden" | "-showHidden") {
-        return None;
+#[cfg(feature = "jvm-free")]
+#[cold]
+#[allow(non_snake_case)]
+fn renderToolHelp(name: &str, args: &[std::ffi::OsString]) -> Option<ExitCode> {
+    use rupicard_barclay::argparser::command_line_argument_parser::{ArgumentSpec, CommandLineArgumentParser};
+    use crate::variant_walker::native::report;
+
+    fn page(name: &str, show_hidden: bool) -> Option<&'static str> {
+        include!(concat!(env!("OUT_DIR"), "/tool_usage.rs"))
     }
-    let args = args.iter().map(|arg| {
-        let text = arg.to_str()?;
-        match text {
-            "-h" | "--help" | "-help" | "--showHidden" | "-showHidden" => Some(text.to_owned()),
-            _ if text.eq_ignore_ascii_case("true") || text.eq_ignore_ascii_case("false") => {
-                Some(text.to_owned())
-            }
-            _ => None,
-        }
-    }).collect::<Option<Vec<_>>>()?;
-    let parsed = CommandLineArgumentParser::new(&[]).parseArguments(&args).ok()?;
-    if parsed.get("help") != Some("true") {
-        return None;
-    }
-    let show_hidden = parsed.get("showHidden") == Some("true");
-    let page = include!(concat!(env!("OUT_DIR"), "/tool_usage.rs"))?;
+
+    let standard = page(name, false)?;
+    let complete = page(name, true)?;
+    let args = args.iter().map(|arg| arg.to_str().map(str::to_owned)).collect::<Option<Vec<_>>>()?;
     let _config = match crate::config_factory_native::initializeConfigurationsFromCommandLineArgs(&args) {
         Ok(scope) => scope,
-        Err(error) => return Some(crate::variant_walker::native::report(Err(error))),
+        Err(error) => return Some(report(Err(error))),
     };
     if crate::config_factory_native::firstNonDefaultSetting().is_some() {
         return None;
     }
-    eprint!("{page}");
+
+    // Only option names, aliases and Boolean arity are needed before
+    // Barclay returns for help. Use the pinned release's unabridged option
+    // declarations, including hidden options, not examples in the preamble.
+    let (_, declarations) = complete.split_once("Version:4.7.0.0\n")?;
+    let specs: Vec<_> = declarations.lines().filter_map(|line| {
+        let (aliases, rest) = line.strip_prefix("--")?.split_once(" <")?;
+        if aliases.contains(' ') {
+            return None;
+        }
+        let (long, short) = aliases.split_once(",-").unwrap_or((aliases, ""));
+        Some(ArgumentSpec::new(long, short, rest.starts_with("Boolean>"), false))
+    }).collect();
+    let parsed = match CommandLineArgumentParser::new(&specs).parseArguments(&args) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            eprintln!("{standard}");
+            return Some(report(Err(crate::failure::Failure(1, error.to_string()))));
+        }
+    };
+    if parsed.get("help") != Some("true") {
+        return None;
+    }
+    let text = if parsed.get("showHidden") == Some("true") { complete } else { standard };
+    eprint!("{text}");
     println!("Tool returned:\n0");
     Some(ExitCode::SUCCESS)
 }
@@ -352,7 +374,7 @@ pub fn mainEntry() -> ExitCode {
             eprintln!("{tool} is not available in the JVM-free build");
             return ExitCode::from(69);
         }
-        if let Some(status) = standaloneToolHelp(tool, args) {
+        if let Some(status) = toolHelp(tool, args) {
             return status;
         }
         match tool {

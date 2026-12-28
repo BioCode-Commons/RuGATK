@@ -138,6 +138,7 @@ fn emit_tool_usage() -> std::io::Result<()> {
     }
 
     let root = Path::new("src/main/resources/org/broadinstitute/hellbender/tools");
+    println!("cargo:rerun-if-changed={}", root.display());
     let mut pages = BTreeMap::new();
     collect(root, &mut pages)?;
     let mut source = String::from("match name {\n");

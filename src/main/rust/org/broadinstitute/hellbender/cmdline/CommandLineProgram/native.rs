@@ -61,6 +61,7 @@ pub(crate) fn checkedReadToolTempPath(
 ) -> HtsResult<Option<std::path::PathBuf>> {
     use crate::main_program::ToolUsage;
     let logger = match usage {
+        ToolUsage::MergeMutect2CallsWithMC3 => "MergeMutect2CallsWithMC3",
         ToolUsage::CompareIntervalLists => "CompareIntervalLists",
         ToolUsage::CountBasesInReference => "CountBasesInReference",
         ToolUsage::GetSampleName => "GetSampleName",

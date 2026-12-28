@@ -187,34 +187,75 @@ fn execute(args: &ParsedArguments<'_>) -> HtsResult<()> {
 }
 
 pub fn run_cli_os(args: &[impl AsRef<OsStr>]) -> ExitCode {
-    let options = [
+    use crate::read_walker_native::sam::{makeReadFilter, sam_specs};
+    let fields = [
         Spec::new(crate::config_factory_native::GATK_CONFIG_FILE_OPTION, "", false, false),
-        Spec::new("output", "O", false, false).required(),
         Spec::new("truth", "truth", false, false).required(),
         Spec::new("evaluation", "eval", false, false).required(),
         // Declared by AbstractConcordanceWalker, unused by its traversal.
         Spec::new("confidence", "C", false, false),
-        Spec::new("intervals", "L", false, true).suppress_file_expansion(),
-        Spec::new("exclude-intervals", "XL", false, true).suppress_file_expansion(),
-        Spec::new("interval-set-rule", "isr", false, false),
-        Spec::new("interval-padding", "ip", false, false),
-        Spec::new("interval-exclusion-padding", "ixp", false, false),
-        Spec::new("interval-merging-rule", "imr", false, false),
-        Spec::new("reference", "R", false, false).taggable(),
         Spec::new("create-output-variant-index", "OVI", true, false),
         Spec::new("create-output-variant-md5", "OVM", true, false),
         #[cfg(feature = "gkl-bgzf")]
         Spec::new("max-variants-per-shard", "", false, false),
         Spec::new("sites-only-vcf-output", "", true, false),
         Spec::new("lenient", "LE", true, false),
-        Spec::new("add-output-vcf-command-line", "", true, false),
-        Spec::new("verbosity", "verbosity", false, false),
-        Spec::new("QUIET", "", true, false),
-        Spec::new("tmp-dir", "", false, false).taggable(),
-        Spec::new("use-jdk-deflater", "jdk-deflater", true, false),
-        Spec::new("use-jdk-inflater", "jdk-inflater", true, false),
+        Spec::new("sequence-dictionary", "", false, false).taggable(),
+        Spec::new("seconds-between-progress-updates", "", false, false),
+        Spec::new("cloud-prefetch-buffer", "CPB", false, false),
+        Spec::new("cloud-index-prefetch-buffer", "CIPB", false, false),
+        Spec::new("gcs-max-retries", "gcs-retries", false, false),
+        Spec::new("gcs-project-for-requester-pays", "", false, false),
     ];
-    run_cli_with_usage(args, &options, crate::gkl_bgzf::Level::Launcher,
-        Some(ToolUsage::MergeMutect2CallsWithMC3), |_| Ok(()),
-        |parsed, _, ()| execute(parsed))
+    let mut options = sam_specs(false, &fields);
+    for spec in &mut options {
+        if spec.name == "input" {
+            spec.required = false;
+        }
+        if matches!(spec.name, "reference" | "input" | "read-index" | "tmp-dir") {
+            spec.taggable = true;
+        }
+    }
+    let usage = ToolUsage::MergeMutect2CallsWithMC3;
+    run_cli_with_usage(args, &options, crate::gkl_bgzf::Level::Launcher, Some(usage),
+        |args| {
+            let level = args.get("verbosity");
+            let bound = crate::command_line_program_native::withVerbosity(
+                level.filter(|s| *s != "null"),
+                || {
+                    for key in ["cloud-prefetch-buffer", "cloud-index-prefetch-buffer", "gcs-max-retries"] {
+                        crate::copy_number_argument_validation_utils::integer(args, key, 0)?;
+                    }
+                    if let Some(raw) = args.get("seconds-between-progress-updates") {
+                        use rupicard_jdk::java::lang::{double::parseDouble, j_str::JStr};
+                        parseDouble(&JStr::from(raw)).map_err(|_| Failure(1, format!(
+                            "Argument seconds-between-progress-updates has a bad value: {raw}. Failure constructing 'Double' from the string '{raw}'."
+                        )))?;
+                    }
+                    // A concordance walker traverses variants, but the inherited
+                    // read-filter descriptor still validates all bound options.
+                    makeReadFilter(args, &[]).map(|_| ())
+                },
+            );
+            if matches!(&bound, Err(problem) if problem.0 == 1) {
+                usage.print_parse_error_usage();
+            }
+            bound?;
+            if level == Some("null") {
+                return Err(Failure(3, "java.lang.NullPointerException".into()));
+            }
+            Ok(())
+        },
+        |parsed, temp, ()| {
+            // AnnotatedIntervalCodec extracts its default config to a temporary
+            // file during feature discovery, before traversal opens an output.
+            if temp.is_some_and(|dir| dir.is_file()) {
+                return Err(crate::queryname_sam::exception(
+                    "org.broadinstitute.hellbender.exceptions.GATKException",
+                    "Unable to automatically instantiate codec org.broadinstitute.hellbender.utils.codecs.AnnotatedIntervalCodec",
+                ));
+            }
+            execute(parsed)
+        },
+    )
 }

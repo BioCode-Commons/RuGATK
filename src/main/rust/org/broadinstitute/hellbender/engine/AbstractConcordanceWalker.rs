@@ -249,21 +249,32 @@ pub(crate) mod full_records {
 
     impl ConcordanceInputs {
         pub(crate) fn onStartup(args: &ParsedArguments<'_>) -> HtsResult<Self> {
-            // Barclay converts scalar arguments even if no interval was supplied.
-            for key in ["interval-padding", "interval-exclusion-padding"] {
-                crate::copy_number_argument_validation_utils::integer(args, key, 0)?;
+            // Optional reads are opened for dictionary validation only.
+            // The comparator still uses the truth header, never the read header.
+            use crate::gatk_tool_native::{load_master_for_reads, sequences, InputHeaders};
+            use crate::read_walker_native::ReadsPathDataSource;
+            let master = load_master_for_reads(args)?;
+            let path = crate::queryname_sam::scalarGATKPath(args, "reference")
+                .map(HtsPath::new).transpose().map_err(user)?;
+            let refPath = path.as_ref().map(IOPath::toPath).transpose().map_err(user)?;
+            let reference = refPath.map(ReferenceContext::new).transpose()?;
+            if !args.values("input").is_empty() {
+                let mut reads = ReadsPathDataSource::new(args, refPath)?;
+                let check = if args.get("disable-sequence-dictionary-validation") != Some("true") {
+                    let refDict = reference.as_ref()
+                        .map(|r| sequences(r.getSequenceDictionary()?)).transpose()?;
+                    InputHeaders::validate_read_headers(master.as_ref(), refDict,
+                        reads.getHeader().getSequenceDictionary(), reads.has_cram)
+                } else {
+                    Ok(())
+                };
+                check.and(reads.close())?;
             }
-            // GATKTool initializes -R before opening the truth set. The
-            // concordance walker still takes its dictionary only from truth.
-            let reference = args.get("reference")
-                .filter(|s| *s != "null" || args.tags("reference").first().is_some_and(Option::is_some))
-                .map(|raw| {
-                    let path = HtsPath::new(raw).map_err(user)?;
-                    ReferenceContext::new(path.toPath().map_err(user)?)
-                })
-                .transpose()?;
             let truthName = args.get("truth").ok_or("Argument truth was missing")?;
             let evalName = args.get("evaluation").ok_or("Argument evaluation was missing")?;
+            if truthName == "null" {
+                return Err(internal("java.lang.IllegalArgumentException: Null object is not allowed here."));
+            }
             let (truth, truthIndexed, path) = source(truthName, "truth")?;
             let mut dict = truth.getHeader().getSequenceDictionary().map_err(user)?;
             if dict.as_ref().is_none_or(|d| d.getSequences().is_empty()) {
@@ -289,6 +300,9 @@ pub(crate) mod full_records {
                 // An explicit whole-dictionary query would require an index.
                 if limited { collection.getTraversalParameters(d)? } else { Vec::new() }
             } else { Vec::new() };
+            if evalName == "null" {
+                return Err(internal("java.lang.IllegalArgumentException: object cannot be null."));
+            }
             let (eval, evalIndexed, _) = source(evalName, "eval")?;
             if !ranges.is_empty() {
                 for (name, indexed) in [(truthName, truthIndexed), (evalName, evalIndexed)] {

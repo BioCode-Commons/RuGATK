@@ -395,7 +395,7 @@ pub(crate) mod quantization_info;
 pub(crate) mod qual_quantizer;
 #[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/utils/collections/NestedIntegerArray.rs"]
-pub(crate) mod nested_integer_array;
+pub mod nested_integer_array;
 #[path = "org/broadinstitute/hellbender/utils/recalibration/RecalibrationTables.rs"]
 pub mod recalibration_tables;
 #[path = "org/broadinstitute/hellbender/tools/walkers/genotyper/AlleleSubsettingUtils.rs"]

@@ -83,6 +83,16 @@ impl<E: Eq + Hash + ?Sized> IndexedSet<E> {
         self.elements.clear();
         self.indexByElement.clear();
     }
+    /// equals(Object) accepts null and unrelated objects. The overload
+    /// taking an IndexedSet rejects null before comparing insertion order.
+    pub fn equalsObject(&self, other: Option<&dyn std::any::Any>) -> bool
+    where
+        E: 'static,
+    {
+        other.and_then(|value| value.downcast_ref::<Self>())
+            .is_some_and(|set| std::ptr::eq(self, set) || self.elements == set.elements)
+    }
+
     pub fn equals(&self, other: Option<&Self>) -> SampleResult<bool> {
         let other = other.ok_or_else(|| illegal("other cannot be null"))?;
         Ok(self.elements == other.elements)

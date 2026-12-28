@@ -12,7 +12,7 @@ use crate::{
     event_type::EventType,
     failure::{Failure, HtsResult},
     gatk_report::GATKReport,
-    nested_integer_array::NestedIntegerArray,
+    nested_integer_array::PackedRecalibrationArray as NestedIntegerArray,
     per_read_covariate_matrix::{MatrixError, MatrixStorage},
     quantization_info::QuantizationInfo,
     queryname_sam::{exception, sam_error},

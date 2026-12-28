@@ -25,3 +25,13 @@ pub fn getLegalSizeBelow(maxElements: i64, loadFactor: f64) -> HtsResult<usize> 
             "java.lang.IllegalArgumentException: No legal sizes small enough for size {maxElements}"
         )))
 }
+
+/// One-argument overload of getLegalSizeAbove(long).
+pub fn getLegalSizeAboveDefault(minElements: i64) -> HtsResult<usize> {
+    getLegalSizeAbove(minElements, 1.0)
+}
+
+/// One-argument overload of getLegalSizeBelow(long).
+pub fn getLegalSizeBelowDefault(maxElements: i64) -> HtsResult<usize> {
+    getLegalSizeBelow(maxElements, 1.0)
+}

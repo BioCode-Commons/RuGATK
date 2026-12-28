@@ -48,12 +48,6 @@ pub(crate) fn writeChunkedDoubleMatrix(
     }
     let numRowsPerFilledChunk = maxChunkSize / numColumns;
     let numChunks = numRows.div_ceil(numRowsPerFilledChunk);
-    if numChunks > 253 {
-        return Err(crate::failure::Failure(
-            69,
-            "More than 253 chunks require a multilevel HDF5 symbol tree.".into(),
-        ));
-    }
     for (suffix, n) in [
         (NUMBER_OF_ROWS_SUB_PATH, numRows),
         (NUMBER_OF_COLUMNS_SUB_PATH, numColumns),

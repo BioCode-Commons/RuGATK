@@ -2,6 +2,7 @@
 #![allow(non_snake_case)]
 use crate::{
     instance_method::invoke,
+    pairhmm_likelihood_calculation_engine::VectorRead,
     pairhmm_input_score_imputation::PairHMMInputScoreImputation,
     pairhmm_input_score_imputator::{PairHMMInputScoreImputator, PairHMMReadAdapter},
     reference_types::{Failure, HtsResult},
@@ -76,7 +77,7 @@ impl VectorLoglessPairHMM {
         &self,
         env: &mut JNIEnv,
         haplotypes: &JObjectArray,
-        processedReads: &[GlobalRef],
+        processedReads: &[VectorRead],
         adapter: &PairHMMReadAdapter,
         imputator: &impl PairHMMInputScoreImputator,
         debug: Option<&super::ResultsWriter>,
@@ -101,30 +102,53 @@ impl VectorLoglessPairHMM {
             let insertionGOP = env.get_field_id(&class, "insertionGOP", "[B")?;
             let deletionGOP = env.get_field_id(&class, "deletionGOP", "[B")?;
             let overallGCP = env.get_field_id(&class, "overallGCP", "[B")?;
-            for (i, record) in processedReads.iter().enumerate() {
+            let mut gap = Vec::new();
+            for (i, input) in processedReads.iter().enumerate() {
                 env.with_local_frame(48, |env| -> HtsResult<()> {
                     // SAFETY: this is the zero-argument constructor of the
                     // pinned ReadDataHolder class held by the enclosing frame.
                     let holder = unsafe { env.new_object_unchecked(&class, constructor, &[])? };
-                    let bases = invoke!(env, record.as_obj(), "getReadBases", "()[B", &[])?.l()?;
-                    env.set_field_unchecked(&holder, readBases, (&bases).into())?;
-                    let quals =
-                        invoke!(env, record.as_obj(), "getBaseQualities", "()[B", &[])?.l()?;
-                    env.set_field_unchecked(&holder, readQuals, (&quals).into())?;
-                    let (ins, del, gcp) = {
-                        let obj = env.new_local_ref(record)?;
-                        let read = adapter.read(env, obj)?;
-                        let mut scores = imputator.impute(read);
-                        let ins = scores.insOpenPenalties()?;
-                        let del = scores.delOpenPenalties()?;
-                        let gcp = scores.gapContinuationPenalties()?;
-                        (ins, del, gcp)
-                    };
-                    for (field, data) in
-                        [(insertionGOP, ins), (deletionGOP, del), (overallGCP, gcp)]
-                    {
-                        let bytes = env.byte_array_from_slice(&data)?;
-                        env.set_field_unchecked(&holder, field, (&bytes).into())?;
+                    match input {
+                        VectorRead::Arrays { bases, adjusted, ins, del, constantGCP } => {
+                            let raw = env.byte_array_from_slice(bases)?;
+                            env.set_field_unchecked(&holder, readBases, (&raw).into())?;
+                            env.set_field_unchecked(&holder, readQuals, adjusted.as_obj().into())?;
+                            // The standard input policy is fixed per sample.
+                            // Each Java holder still gets its own gap array.
+                            if gap.len() < bases.len() {
+                                gap.resize(bases.len(), *constantGCP);
+                            }
+                            for (field, data) in [
+                                (insertionGOP, ins.as_slice()),
+                                (deletionGOP, del.as_deref().unwrap_or(ins)),
+                                (overallGCP, &gap[..bases.len()]),
+                            ] {
+                                let bytes = env.byte_array_from_slice(data)?;
+                                env.set_field_unchecked(&holder, field, (&bytes).into())?;
+                            }
+                        }
+                        VectorRead::Record(record) => {
+                            let bases = invoke!(env, record.as_obj(), "getReadBases", "()[B", &[])?.l()?;
+                            env.set_field_unchecked(&holder, readBases, (&bases).into())?;
+                            let quals =
+                                invoke!(env, record.as_obj(), "getBaseQualities", "()[B", &[])?.l()?;
+                            env.set_field_unchecked(&holder, readQuals, (&quals).into())?;
+                            let (ins, del, gcp) = {
+                                let obj = env.new_local_ref(record)?;
+                                let read = adapter.read(env, obj)?;
+                                let mut scores = imputator.impute(read);
+                                let ins = scores.insOpenPenalties()?;
+                                let del = scores.delOpenPenalties()?;
+                                let gcp = scores.gapContinuationPenalties()?;
+                                (ins, del, gcp)
+                            };
+                            for (field, data) in
+                                [(insertionGOP, ins), (deletionGOP, del), (overallGCP, gcp)]
+                            {
+                                let bytes = env.byte_array_from_slice(&data)?;
+                                env.set_field_unchecked(&holder, field, (&bytes).into())?;
+                            }
+                        }
                     }
                     env.set_object_array_element(&reads, i as i32, holder)?;
                     Ok(())

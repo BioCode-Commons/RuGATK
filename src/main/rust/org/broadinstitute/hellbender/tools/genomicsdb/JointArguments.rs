@@ -686,39 +686,21 @@ fn parse_import(p: &ParsedArguments<'_>) -> Result<ImportOptions, ArgumentError>
             p.get("output-interval-list-to-file"),
             None | Some("" | "null")
         );
-    if p.values("variant").is_empty()
-        && matches!(p.get(MAP), None | Some("null"))
-        && !get_intervals_from_existing_workspace
-    {
-        return Err(ArgumentError::missing(
-            "variant",
-            "One of --variant or --sample-name-map must be specified".into(),
-        ));
-    }
+    use crate::genomicsdb_import::validation;
+    validation::assertVariantPathsOrSampleNameFileWasSpecified(
+        p.values("variant"), !matches!(p.get(MAP), None | Some("null")),
+        get_intervals_from_existing_workspace,
+    ).map_err(|reason| ArgumentError::missing("variant", reason.into()))?;
     let overwrite_existing_workspace =
         p.get("overwrite-existing-genomicsdb-workspace") == Some("true");
-    if incremental && overwrite_existing_workspace {
-        return Err(ArgumentError::invalid(
-            "overwrite-existing-genomicsdb-workspace cannot be set to true when genomicsdb-update-workspace-path is set".into(),
-        ));
-    }
+    validation::assertOverwriteWorkspaceAndIncrementalImportMutuallyExclusive(
+        overwrite_existing_workspace, incremental,
+    ).map_err(|reason| ArgumentError::invalid(reason.into()))?;
     let avoid_nio = p.get("avoid-nio") == Some("true");
     let bypass_feature_reader = p.get("bypass-feature-reader") == Some("true");
-    if avoid_nio {
-        let mut missing = Vec::new();
-        if !bypass_feature_reader {
-            missing.push("bypass-feature-reader");
-        }
-        if matches!(p.get("header"), None | Some("null")) {
-            missing.push("header");
-        }
-        if !missing.is_empty() {
-            return Err(ArgumentError::missing(
-                &missing.join(" and "),
-                "If --avoid-nio is set then --bypass-feature-reader and --header must also be specified.".into(),
-            ));
-        }
-    }
+    validation::assertAvoidNioConditionsAreValid(
+        avoid_nio, bypass_feature_reader, !matches!(p.get("header"), None | Some("null")),
+    ).map_err(|(name, reason)| ArgumentError::missing(name, reason.into()))?;
     if matches!(
         p.get(UPDATE).or_else(|| p.get(WORKSPACE)),
         None | Some("" | "null")

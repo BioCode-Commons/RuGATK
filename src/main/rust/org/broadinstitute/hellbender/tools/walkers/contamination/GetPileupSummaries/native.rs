@@ -147,12 +147,6 @@ fn run(args: &ParsedArguments<'_>) -> HtsResult<()> {
         return Err(Failure(69, "LocusWalker downsampling is not available.".into()));
     }
     let mut filters = withMappingQualityDefault(args, FILTERS, DEFAULT_MINIMUM_MAPPING_QUALITY)?;
-    if args.values("disable-read-filter").iter().any(|n| n == "MappingQualityReadFilter") {
-        // GATK's plugin descriptor sees the tool's default quality as a
-        // supplied dependent argument before --verbosity is applied.
-        crate::read_walker_native::filter_options::native::warning(
-            "Values were supplied for (MappingQualityReadFilter) that is also disabled");
-    }
     let reference = args.get("reference").map(HtsPath::new).transpose().map_err(user)?;
     let refPath = reference.as_ref().map(IOPath::toPath).transpose().map_err(user)?;
     let reference = refPath.map(ReferenceContext::new).transpose()?;

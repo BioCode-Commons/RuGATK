@@ -41,24 +41,81 @@ pub(crate) fn withReadLengthDefault<'a>(
     default_min: i32,
     default_length: Option<i32>,
 ) -> HtsResult<Vec<Predicate<'a>>> {
-    for (key, class, choices) in [
+    withResolvedReadFilters(args, defaults, default_min, default_length, || Ok(()))
+        .map(|(filters, ())| filters)
+}
+
+/// Barclay resolves the read filter descriptor before validating the tool's
+/// fields. A caller with another descriptor can resolve it and check its own
+/// required fields before validation of the filter-specific fields.
+pub(crate) fn withResolvedReadFilters<'a, T>(
+    args: &'a ParsedArguments<'_>,
+    defaults: &'static [&'static str],
+    default_min: i32,
+    default_length: Option<i32>,
+    after_descriptor: impl FnOnce() -> HtsResult<T>,
+) -> HtsResult<(Vec<Predicate<'a>>, T)> {
+    let (resolved, bound) = resolveReadFilters(
+        args, defaults, default_min, default_length, after_descriptor,
+    )?;
+    Ok((resolved.predicates(args)?, bound))
+}
+
+/// Plugin selection and scalar binding happen once per invocation. Each
+/// Spark partition still owns its predicate state, header and rejection counts.
+pub(crate) struct ResolvedReadFilters {
+    defaults: &'static [&'static str],
+    min: i32,
+    max: i32,
+    default_length: Option<i32>,
+    values: library::BoundValues,
+}
+
+pub(crate) fn resolveReadFilters<T>(
+    args: &ParsedArguments<'_>,
+    defaults: &'static [&'static str],
+    default_min: i32,
+    default_length: Option<i32>,
+    after_descriptor: impl FnOnce() -> HtsResult<T>,
+) -> HtsResult<(ResolvedReadFilters, T)> {
+    resolveReadFiltersWithStringency(
+        args, defaults, default_min, default_length, args.get("read-validation-stringency"),
+        after_descriptor,
+    )
+}
+
+/// The parser may leave a nullable ValidationStringency unset. Such a
+/// value reaches the header codec after all plugin and path checks.
+pub(crate) fn resolveReadFiltersWithStringency<T>(
+    args: &ParsedArguments<'_>,
+    defaults: &'static [&'static str],
+    default_min: i32,
+    default_length: Option<i32>,
+    stringency: Option<&str>,
+    after_descriptor: impl FnOnce() -> HtsResult<T>,
+) -> HtsResult<(ResolvedReadFilters, T)> {
+    let mut values = library::bind_values(args)?;
+    for (key, raw, class, choices) in [
         (
             "read-validation-stringency",
+            stringency,
             "ValidationStringency",
             "STRICT, LENIENT, SILENT",
         ),
         (
             "interval-set-rule",
+            args.get("interval-set-rule"),
             "IntervalSetRule",
             "UNION, INTERSECTION",
         ),
         (
             "interval-merging-rule",
+            args.get("interval-merging-rule"),
             "IntervalMergingRule",
             "ALL, OVERLAPPING_ONLY",
         ),
     ] {
-        if let Some(raw) = args.get(key) {
+        if let Some(raw) = raw {
             if !choices.split(", ").any(|value| raw == value) {
                 return Err(Failure(1, format!(
                     "Argument {key} has a bad value: {raw}. '{raw}' is not a valid value for {class}. Allowed values are Possible values: {{{choices}}} "
@@ -66,92 +123,105 @@ pub(crate) fn withReadLengthDefault<'a>(
             }
         }
     }
-    let number = |key: &str, fallback: i32| -> HtsResult<i32> {
-        args.get(key).map_or(Ok(fallback), |raw| {
-            parseInt(&JStr::from(raw)).map_err(|_| Failure(1, format!(
+    let number = |key: &str| -> HtsResult<Option<i32>> {
+        args.get(key).map_or(Ok(None), |raw| {
+            if raw == "null" {
+                // Boxed Integer fields accept null. The matching predicate
+                // interprets the cleared bound, including lazy unboxing of
+                // ReadLengthReadFilter.maxReadLength.
+                let alias = match key {
+                    "maximum-mapping-quality" | "ambig-filter-bases" | "max-read-length" => {
+                        return Ok(None);
+                    }
+                    "interval-padding" => "ip/interval-padding",
+                    "interval-exclusion-padding" => "ixp/interval-exclusion-padding",
+                    _ => key,
+                };
+                return Err(Failure(1, format!(
+                    "Illegal argument value: Argument '{alias}' is not a nullable argument type."
+                )));
+            }
+            parseInt(&JStr::from(raw)).map(Some).map_err(|_| Failure(1, format!(
                 "Argument {key} has a bad value: {raw}. Failure constructing 'Integer' from the string '{raw}'."
             )))
         })
     };
-    for key in [
-        "interval-padding",
-        "interval-exclusion-padding",
-        "ambig-filter-bases",
-        "mate-too-distant-length",
-        "filter-too-short",
-        "max-clipped-bases",
-        "max-fragment-length",
-        "min-fragment-length",
-        "max-read-length",
-        "min-read-length",
-        "read-filter-max-hmer",
-    ] {
-        number(key, 0)?;
-    }
+    let _ = number("interval-padding")?;
+    let _ = number("interval-exclusion-padding")?;
+    values.bind_numbers(&number)?;
     // CollectInsertSizeMetricsSpark registers MappingQualityReadFilter(0).
     // A filter enabled from the command line uses the no-arg constructor.
     let mapping_default = defaults.contains(&"MappingQualityReadFilter");
-    let min = number(
-        "minimum-mapping-quality",
-        if mapping_default { default_min } else { 10 },
-    )?;
-    let max = number("maximum-mapping-quality", i32::MAX)?;
-    library::validate_defaults(args, mapping_default, default_length.is_some())?;
+    let min = number("minimum-mapping-quality")?
+        .unwrap_or(if mapping_default { default_min } else { 10 });
+    let max = number("maximum-mapping-quality")?.unwrap_or(i32::MAX);
+    library::validate_dependencies(args, defaults)?;
     validateAndResolvePlugins(args, defaults)?;
-    let mut filters = Vec::new();
-    if !args.getDisableToolDefaultReadFilters() {
+    let bound = after_descriptor()?;
+    library::validate_values(args, default_length.is_some())?;
+    Ok((ResolvedReadFilters { defaults, min, max, default_length, values }, bound))
+}
+
+impl ResolvedReadFilters {
+    pub(crate) fn predicates<'a>(
+        &self, args: &'a ParsedArguments<'_>,
+    ) -> HtsResult<Vec<Predicate<'a>>> {
+        let defaults: &[&'static str] = if args.getDisableToolDefaultReadFilters() {
+            &[]
+        } else {
+            self.defaults
+        };
+        let enabled = args.getUserEnabledReadFilterNames();
+        let inverted = args.getUserEnabledInvertedReadFilterNames();
+        let count = defaults.len() + enabled.len() + inverted.len();
+        let mut filters = Vec::with_capacity(count.max(1));
+        let make = |name: &str| Filter::parse_bound(
+            name, args, self.min, self.max, self.default_length, Some(&self.values),
+        );
         for &name in defaults {
-            if args.getUserDisabledReadFilterNames().iter().any(|n| n == name) {
-                continue;
+            if !args.getUserDisabledReadFilterNames().iter().any(|n| n == name) {
+                filters.push(Predicate::new(name, make(name)?, false));
             }
-            let filter = match (name, default_length) {
-                ("ReadLengthReadFilter", Some(minimum)) => {
-                    Filter::ReadLength(super::read_length_filter::ReadLengthReadFilter {
-                        minimum: number("min-read-length", minimum)?,
-                        maximum: number("max-read-length", i32::MAX)?,
-                    })
-                }
-                _ => Filter::parse(name, args, min, max)?,
-            };
-            filters.push(Predicate::new(name, filter, false));
         }
-    }
-    for (names, inverted) in [
-        (args.getUserEnabledReadFilterNames(), false),
-        (args.getUserEnabledInvertedReadFilterNames(), true),
-    ] {
-        for name in names {
-            if !inverted && filters.iter().any(|p| p.name == name) {
-                continue;
+        for (names, inverted) in [(enabled, false), (inverted, true)] {
+            for name in names {
+                if !inverted && filters.iter().any(|p| p.name == name) {
+                    continue;
+                }
+                // Barclay reuses a discovered default instance even when the
+                // user disables all defaults and explicitly re-enables it.
+                filters.push(Predicate::new(name, make(name)?, inverted));
             }
-            if !super::filter_options::NAMES.contains(&name.as_str()) {
-                return Err(Failure(1, format!("Unrecognized read filter name: {name}")));
-            }
+        }
+        if filters.is_empty() {
             filters.push(Predicate::new(
-                name,
-                Filter::parse(name, args, min, max)?,
-                inverted,
+                "AllowAllReadsReadFilter",
+                Filter::AllowAll,
+                false,
             ));
         }
+        Ok(filters)
     }
-    if filters.is_empty() {
-        filters.push(Predicate::new(
-            "AllowAllReadsReadFilter",
-            Filter::AllowAll,
-            false,
-        ));
-    }
-    Ok(filters)
 }
 
 pub(crate) fn spark_filters<'a>(
     args: &'a ParsedArguments<'_>,
     defaults: &'static [&'static str],
 ) -> HtsResult<Vec<(Filter<'a>, bool)>> {
-    Ok(makeReadFilter(args, defaults)?
-        .into_iter()
-        .map(|p| (p.filter, p.inverted))
-        .collect())
+    withSparkReadFilters(args, defaults, 0, || Ok(())).map(|(filters, ())| filters)
+}
+
+/// Spark uses the same descriptor as ReadWalker, without rejection counters.
+pub(crate) fn withSparkReadFilters<'a, T>(
+    args: &'a ParsedArguments<'_>,
+    defaults: &'static [&'static str],
+    default_min: i32,
+    after_descriptor: impl FnOnce() -> HtsResult<T>,
+) -> HtsResult<(Vec<(Filter<'a>, bool)>, T)> {
+    let (filters, bound) = withResolvedReadFilters(
+        args, defaults, default_min, None, after_descriptor,
+    )?;
+    Ok((filters.into_iter().map(|p| (p.filter, p.inverted)).collect(), bound))
 }
 
 pub(crate) trait SAMWriterReadWalker: Sized {
@@ -264,8 +334,20 @@ pub(crate) fn traverse_with_mapping_quality<T>(
             }
         }
     }
-    let reference = args
-        .get("reference")
+    traverse_with_predicates(args, filters, args.get("reference"), start, pre, apply, close)
+}
+
+/// Run already resolved filters without repeating argument validation or plugin setup.
+pub(crate) fn traverse_with_predicates<T>(
+    args: &ParsedArguments<'_>,
+    filters: Vec<Predicate<'_>>,
+    reference: Option<&str>,
+    start: impl FnOnce(&SAMFileHeader) -> HtsResult<T>,
+    pre: impl Fn(&mut SAMRecord) -> HtsResult<()> + Copy,
+    apply: impl Fn(&mut T, SAMRecord) -> HtsResult<()> + Copy,
+    close: impl FnOnce(&mut T) -> HtsResult<()>,
+) -> HtsResult<()> {
+    let reference = reference
         .map(HtsPath::new)
         .transpose()
         .map_err(super::input_error)?;
@@ -305,9 +387,90 @@ pub(crate) fn traverse_with_mapping_quality<T>(
     if !unmapped && regions.len() <= 1 {
         source.prepare_sam_input(args);
     }
+    traverse_source(args, source, filters, start, |source, filters, state| {
+        source.traverse_with_transform(&regions, unmapped, filters, state, pre, apply)
+    }, close)
+}
+
+/// ReadWalker startup for paths that accept --sequence-dictionary. Named
+/// intervals survive through reader initialization and writer opening.
+pub(crate) fn traverse_with_dictionary<T>(
+    args: &ParsedArguments<'_>,
+    filters: Vec<Predicate<'_>>,
+    seconds_between_updates: f64,
+    start: impl FnOnce(&SAMFileHeader) -> HtsResult<T>,
+    apply: impl Fn(&mut T, SAMRecord) -> HtsResult<()> + Copy,
+    close: impl FnOnce(&mut T) -> HtsResult<()>,
+) -> HtsResult<()> {
+    use crate::gatk_tool_native::{
+        load_master_for_reads, sequences, with_reference_dictionary, InputHeaders,
+    };
+    use ruhtsjdk::htsjdk::samtools::SAMSequenceDictionary;
+
+    let master = load_master_for_reads(args)?;
+    let prepare = |path: Option<&std::path::Path>, reference: Option<&SAMSequenceDictionary>| -> HtsResult<_> {
+        let bounded = !args.values("intervals").is_empty() || !args.values("exclude-intervals").is_empty();
+        let cache = bounded && args.get("disable-bam-index-caching") != Some("true");
+        let stringency = args.get("read-validation-stringency").or(Some("SILENT")).filter(|v| *v != "null");
+        let source = ReadsPathDataSource::newWithStringency(args, path, cache, stringency)?;
+        let reads = source.getHeader().getSequenceDictionary();
+        let (intervals, unmapped) = if !bounded {
+            (Vec::new(), false)
+        } else {
+            // IntervalArgumentCollection caches the named intervals parsed
+            // with the best available dictionary, even for a later reads query.
+            let best = master.as_ref().or(reference).unwrap_or(reads);
+            let specs = args.values("intervals").iter().map(String::as_str).collect::<Vec<_>>();
+            crate::required_interval_argument_collection::collectionWithFiles(&specs, args, best)?
+                .getReadTraversalParameters(best)?
+        };
+        if (master.is_some() || reference.is_some())
+            && args.get("disable-sequence-dictionary-validation") != Some("true")
+        {
+            let mut inputs = InputHeaders::forVariantWalker(master.as_ref(), reference)?;
+            inputs.reads = Some(sequences(reads)?);
+            inputs.has_cram = source.has_cram;
+            inputs.validate_sequence_dictionaries(None, &[])?;
+        }
+        // ProgressMeter is initialized after validation and before ReadWalker
+        // asks for indexes. Like the original comparison, reject NaN here.
+        if !(seconds_between_updates > 0.0) {
+            return Err(exception("java.lang.IllegalArgumentException",
+                "secondsBetweenUpdates must be > 0.0"));
+        }
+        if !intervals.is_empty() || unmapped {
+            source.requireTraversalIndexes()?;
+        }
+        Ok((source, intervals, unmapped))
+    };
+    let (mut source, intervals, unmapped) = match crate::queryname_sam::scalarGATKPath(args, "reference") {
+        Some(raw) => {
+            let reference = HtsPath::new(raw).map_err(super::input_error)?;
+            let path = reference.toPath().map_err(super::input_error)?;
+            with_reference_dictionary(path, |dict| prepare(Some(path), Some(dict)))?
+        }
+        None => prepare(None, None)?,
+    };
+    drop(master);
+    if !unmapped && intervals.len() <= 1 {
+        source.prepare_sam_input(args);
+    }
+    traverse_source(args, source, filters, start, |source, filters, state| {
+        source.traverseIntervals(&intervals, unmapped, filters, state, apply)
+    }, close)
+}
+
+fn traverse_source<'reads, 'filters, T>(
+    args: &ParsedArguments<'_>,
+    mut source: ReadsPathDataSource<'reads>,
+    mut filters: Vec<Predicate<'filters>>,
+    start: impl FnOnce(&SAMFileHeader) -> HtsResult<T>,
+    visit: impl FnOnce(&mut ReadsPathDataSource<'reads>, &mut [Predicate<'filters>], &mut T) -> HtsResult<u64>,
+    close: impl FnOnce(&mut T) -> HtsResult<()>,
+) -> HtsResult<()> {
     let mut state = start(source.getHeader())?;
-    let result = super::filter_options::native::checkResolvedInstances(args).and_then(|()|
-        source.traverse_with_transform(&regions, unmapped, &mut filters, &mut state, pre, apply));
+    let result = super::filter_options::native::checkResolvedInstances(args)
+        .and_then(|()| visit(&mut source, &mut filters, &mut state));
     let closed = close(&mut state);
     let total = result?;
     closed?;

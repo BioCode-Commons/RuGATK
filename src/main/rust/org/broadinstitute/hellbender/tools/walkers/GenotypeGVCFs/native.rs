@@ -10,6 +10,7 @@ use crate::tandem_repeat_native as tandem_repeat;
 use crate::{
     allele_frequency_calculator_native::AlleleFrequencyCalculator,
     failure::{Failure, HtsResult},
+    gatk_annotation_argument_collection::GATKAnnotationArgumentCollection,
     gatk_annotation_registry::annotation::{
         Annotation, StandardAnnotation, StandardFlowBasedAnnotation, StandardHCAnnotation,
         StandardMutectAnnotation, JumboGenotypeAnnotation, JumboInfoAnnotation,
@@ -17,12 +18,13 @@ use crate::{
     gatk_tool_native,
     gatk_variant_context_utils_native::isSpanningDeletionOnly,
     genomicsdb_options::{GenomicsDBArgumentCollection, GenomicsDBOptions},
+    genotype_gvcfs_annotation_argument_collection::GenotypeGVCFsAnnotationArgumentCollection as AnnotationArgs,
     genotype_gvcfs_engine_native::getVariantSubsetToProcess,
     genotype_gvcfs_header_native::{setupVCFWriterWithDbsnp, GenotypeAnnotations},
     genotype_gvcfs_regenotype_native::{GenotypeGVCFsEngine, VariantAnnotatorEngine as Annotations},
     genotyping_engine_native::GenotypingArguments,
     interval_filtering_vcf_writer_native::{detector, IntervalFilteringVcfWriter, Mode},
-    joint_arguments::{Action, GenotypeOptions, JointArguments},
+    joint_arguments::{Action, JointArguments},
     math_utils_native::{reciprocalEstimate, Log10Math},
     reference_confidence_variant_context_merger_native::{
         tryDiscardGenomicsDBBCFReference, tryDiscardGenomicsDBReference,
@@ -106,15 +108,17 @@ fn isSelected(
 /// Resolve the germline annotation descriptor shared by GenotypeGVCFs
 /// and CombineGVCFs. Both default to StandardAnnotation.
 pub(crate) fn makeVariantAnnotations(
-    groups: &[String],
-    requested: &[String],
-    disabled: &[String],
-    disableDefaults: bool,
-    enableAll: bool,
+    selection: &impl GATKAnnotationArgumentCollection,
+    mut resolved: impl FnMut(&'static str),
     unsupported: impl Fn(&str) -> Failure,
 ) -> HtsResult<(Vec<Info>, GenotypeAnnotations)> {
     use crate::as_standard_annotation::MEMBERS;
     use Info::*;
+    let groups = selection.getUserEnabledAnnotationGroups();
+    let requested = selection.getUserEnabledAnnotationNames();
+    let disabled = selection.getUserDisabledAnnotationNames();
+    let disableDefaults = selection.getDisableToolDefaultAnnotations();
+    let enableAll = selection.getEnableAllAnnotations();
     crate::gatk_annotation_plugin_native::validateAndResolvePlugins(requested, disabled, groups)?;
     for group in groups {
         // Apply individual exclusions before deciding whether a requested
@@ -135,6 +139,7 @@ pub(crate) fn makeVariantAnnotations(
         if !isSelected(name, memberships, groups, requested, disabled, disableDefaults, enableAll) {
             continue;
         }
+        resolved(name);
         #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
         if JumboInfoAnnotation::isMember(memberships) {
             match name {
@@ -245,25 +250,15 @@ pub(crate) fn establishFlowOrder<'a>(
         .find(|s| !s.contains(':')))
 }
 
-fn getAnnotationsToKeep(args: &JointArguments) -> HtsResult<Vec<String>> {
+fn getAnnotationsToKeep(args: &AnnotationArgs<&[String]>, resolved: &[&str]) -> HtsResult<Vec<String>> {
     use crate::gatk_vcf_constants::*;
     use ruhtsjdk::htsjdk::variant::vcf::VCFConstants;
 
     let mut keys = Vec::new();
-    for name in args.values("keep-specific-combined-raw-annotation") {
-        // getResolvedInstancesMap filters the discovered annotations to
-        // those actually enabled, in particular after individual exclusions.
-        let selected = crate::gatk_annotation_registry::ANNOTATIONS.iter().any(|(known, groups)| {
-            *known == name && isSelected(
-                name, groups,
-                args.values("annotation-group"),
-                args.values("annotation"),
-                args.values("annotations-to-exclude"),
-                args.get("disable-tool-default-annotations") == Some("true"),
-                args.get("enable-all-annotations") == Some("true"),
-            )
-        });
-        if !selected {
+    for name in args.getKeepSpecifiedCombinedAnnotationNames() {
+        // Match getResolvedInstancesMap after exclusions. Delay the lookup
+        // until traversal setup, even though plugin resolution ran earlier.
+        if !resolved.contains(&name.as_str()) {
             return Err(Failure(2, format!(
                 "Requested --keep-specific-combined-raw-annotation: {name} was not found in annotation list. Was it excluded with --annotations-to-exclude or not provided with --annotation?"
             )));
@@ -337,23 +332,6 @@ fn getAnnotationsToKeep(args: &JointArguments) -> HtsResult<Vec<String>> {
         }
     }
     Ok(keys)
-}
-
-fn getGenomicsDBOptions<'a>(
-    path: &'a str,
-    options: &GenotypeOptions,
-) -> HtsResult<GenomicsDBOptions<'a>> {
-    let mut db = GenomicsDBArgumentCollection {
-        maxDiploidAltAllelesThatCanBeGenotyped: options.max_genomicsdb_alternate_alleles,
-        useBCFCodec: options.use_bcf_codec,
-        ..Default::default()
-    };
-    GenomicsDBOptions::forGenotypeGVCFs(
-        Some(path),
-        &mut db,
-        options.max_alternate_alleles,
-        options.max_genotype_count,
-    )
 }
 
 pub(crate) fn log10(x: f64) -> f64 {
@@ -548,9 +526,7 @@ impl<W: FnMut(&str)> Traversal<'_, W> {
 }
 
 pub fn run(args: &JointArguments) -> HtsResult<()> {
-    if args.has("keep-combined-raw-annotations") && args.has("keep-specific-combined-raw-annotation") {
-        return Err(Failure(1, "Argument 'keep-combined-raw-annotations' cannot be used in conjunction with argument(s) keep-specific-combined-raw-annotation".into()));
-    }
+    AnnotationArgs::validateMutex(&args.parsed)?;
     let mode = Mode::from_argument(args.get("variant-output-filtering").unwrap_or("ANYWHERE"))?;
     if args.has("variant-output-filtering") && args.has("only-output-calls-starting-in-intervals") {
         return Err(Failure(1, "Argument 'only-output-calls-starting-in-intervals' cannot be used in conjunction with argument(s) variant-output-filtering".into()));
@@ -572,10 +548,9 @@ pub fn run(args: &JointArguments) -> HtsResult<()> {
 /// in GATKTool validation. The registration can release its reader after that
 /// header is captured.
 #[cfg(feature = "gkl-bgzf")]
-fn populationDictionary(
+fn populationDictionary<'a>(
     args: &JointArguments,
-    options: &GenotypeOptions,
-    reference: &Path,
+    dbOptions: impl FnOnce() -> HtsResult<GenomicsDBOptions<'a>>,
     temp: Option<&Path>,
 ) -> HtsResult<Option<Vec<(String, i32)>>> {
     use crate::{feature_data_source_native::variant_track::FeatureDataSource, variant_walker::native::user};
@@ -593,21 +568,27 @@ fn populationDictionary(
         if temp.is_some() && workspace.exists() {
             crate::genomicsdb_import_native_cli::check_genomicsdb_tmp(temp)?;
         }
-        let db = getGenomicsDBOptions(
-            reference.to_str().ok_or_else(|| error("Invalid reference path"))?, options,
-        )?;
+        let db = dbOptions()?;
         let reader = VariantLocusWalker::initializeDrivingVariants(workspace, db)?;
         let header = reader.getHeaderForVariants();
         reader.close()?;
-        header?.getSequenceDictionary().map_err(user)?
+        let header = header?;
+        if !args.perform_sequence_dictionary_validation() {
+            return Ok(None);
+        }
+        header.getSequenceDictionary().map_err(user)?
     } else {
         if raw.contains("://") && !raw.starts_with("file://") {
             return Err(unsupported("non-local population-callset"));
         }
         let mut source = FeatureDataSource::new(raw, tag)?;
-        let dictionary = source.reader.getFileHeader().getSequenceDictionary();
+        let dictionary = if args.perform_sequence_dictionary_validation() {
+            source.getSequenceDictionary()
+        } else {
+            Ok(None)
+        };
         source.reader.close().map_err(user)?;
-        dictionary.map_err(user)?
+        dictionary?
     };
     dictionary.as_ref().map(gatk_tool_native::sequences).transpose()
 }
@@ -653,13 +634,17 @@ fn execute(args: &JointArguments, temp: Option<&Path>, mut mode: Mode) -> HtsRes
         sqThreshold: number(args, "somatic-quality-threshold", 3.0)?,
         afTolerance: number(args, "allele-fraction-error", 0.001)?,
     });
-    crate::gatk_annotation_plugin_native::validateJointArguments(&args.parsed)?;
+    let selection = AnnotationArgs::fromParsed(&args.parsed);
+    crate::gatk_annotation_plugin_native::validateJointArguments(&args.parsed, &selection)?;
+    let keepSpecific = !selection.getKeepSpecifiedCombinedAnnotationNames().is_empty();
+    let mut resolved = Vec::new();
     let (annotations, genotypes) = makeVariantAnnotations(
-        args.values("annotation-group"),
-        args.values("annotation"),
-        args.values("annotations-to-exclude"),
-        enabled("disable-tool-default-annotations"),
-        enabled("enable-all-annotations"),
+        &selection,
+        |name| {
+            if keepSpecific {
+                resolved.push(name);
+            }
+        },
         |name| unsupported(name),
     )?;
     #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
@@ -685,15 +670,30 @@ fn execute(args: &JointArguments, temp: Option<&Path>, mut mode: Mode) -> HtsRes
         math,
     );
     let mut opened = None;
-    let inputs = gatk_tool_native::open_input_headers_with(args, |path| {
+    let (inputs, master) = gatk_tool_native::open_input_headers_with(args, |path| {
         let reference = ReferenceContext::new(path)?;
         let dict = sequences(reference.getSequenceDictionary()?)?;
         opened = Some((path.to_owned(), reference));
         Ok(dict)
     })?;
     let (path, mut reference) = opened.ok_or_else(|| error("Missing reference"))?;
+    // Both feature initialization and the driving workspace use the same
+    // lazy GenotypeGVCFs export settings. Local VCFs need no export.
+    let mut cached = None;
+    let mut dbArgs = GenomicsDBArgumentCollection {
+        maxDiploidAltAllelesThatCanBeGenotyped: options.max_genomicsdb_alternate_alleles,
+        useBCFCodec: options.use_bcf_codec,
+        ..Default::default()
+    };
+    let mut dbOptions = || {
+        let name = path.to_str().ok_or_else(|| error("Invalid reference path"))?;
+        crate::genotype_gvcfs::getGenomicsDBOptions(
+            &mut cached, Some(name), &mut dbArgs, options.max_alternate_alleles,
+            options.max_genotype_count,
+        ).copied()
+    };
     #[cfg(feature = "gkl-bgzf")]
-    let population = populationDictionary(args, options, &path, temp)?;
+    let population = populationDictionary(args, &mut dbOptions, temp)?;
     #[cfg(not(feature = "gkl-bgzf"))]
     let population: Option<Vec<(String, i32)>> = None;
     #[cfg(feature = "gkl-bgzf")]
@@ -702,42 +702,47 @@ fn execute(args: &JointArguments, temp: Option<&Path>, mut mode: Mode) -> HtsRes
         if temp.is_some() && Path::new(workspace).exists() {
             crate::genomicsdb_import_native_cli::check_genomicsdb_tmp(temp)?;
         }
-        let db = getGenomicsDBOptions(
-            path.to_str()
-                .ok_or_else(|| error("Invalid reference path"))?,
-            options,
-        )?;
+        let db = dbOptions()?;
         VariantLocusWalker::initializeDrivingVariants(Path::new(workspace), db)?
     } else {
-        VariantLocusWalker::initializeLocalDrivingVariants(
-            inputName,
-            args.has("intervals") || args.has("exclude-intervals"),
-        )?
+        // A plain VCF needs an index for a non-empty traversal restriction.
+        // Resolve -L and -XL before deciding whether that restriction exists.
+        VariantLocusWalker::initializeLocalDrivingVariants(inputName, false)?
     };
-    let input = walker.getHeaderForVariants()?;
-    let dictionary = input.getSequenceDictionary().map_err(error)?;
-    let driving = dictionary.as_ref().map(sequences).transpose()?;
-    #[cfg(feature = "gkl-bgzf")]
-    let dbsnp_dictionary = dbsnp.getSequenceDictionary()?;
-    #[cfg(not(feature = "gkl-bgzf"))]
-    let dbsnp_dictionary: Option<Vec<(String, i32)>> = None;
-    let features: Vec<_> = population.as_deref().into_iter()
-        .chain(dbsnp_dictionary.as_deref()).chain(driving.as_deref()).collect();
-    inputs.validate_sequence_dictionaries(driving.as_deref(), &features)?;
-    let best = inputs
-        .best_available(driving.as_deref(), &features)
-        .ok_or_else(|| error("Missing sequence dictionary"))?;
+    let input = walker.headerForTraversal()?;
+    let dictionary = walker.getSequenceDictionaryForDrivingVariants(&input)?;
+    // VariantWalkerBase prefers the driving dictionary unless all lengths
+    // are unknown. GenotypeGVCFs requires a reference, so the fallback is
+    // always the explicit master or the reference, in that order.
+    let useDriving = dictionary.as_ref().is_some_and(|dict| dict.getSequences().iter().any(
+        |record| record.getSequenceLength() != ruhtsjdk::htsjdk::samtools::SAMSequenceRecord::UNKNOWN_SEQUENCE_LENGTH
+    ));
     let specified = args.has("intervals") || args.has("exclude-intervals");
     let mut intervals = if specified {
-        let dict = dictionary.as_ref().filter(|_| driving.as_deref() == Some(best))
-            .unwrap_or(reference.getSequenceDictionary()?);
-        args.traversal_intervals(dict, false)?
+        let selected = if useDriving { dictionary.as_ref() } else { master.as_ref() };
+        let selected = match selected {
+            Some(dict) => dict,
+            None => reference.getSequenceDictionary()?,
+        };
+        args.traversal_intervals(selected, false)?
     } else {
         Vec::new()
     };
+    if args.perform_sequence_dictionary_validation() {
+        let driving = dictionary.as_ref().map(sequences).transpose()?;
+        #[cfg(feature = "gkl-bgzf")]
+        let dbsnp_dictionary = dbsnp.getSequenceDictionary()?;
+        #[cfg(not(feature = "gkl-bgzf"))]
+        let dbsnp_dictionary: Option<Vec<(String, i32)>> = None;
+        let features: Vec<_> = population.as_deref().into_iter()
+            .chain(dbsnp_dictionary.as_deref()).chain(driving.as_deref()).collect();
+        inputs.validate_sequence_dictionaries(driving.as_deref(), &features)?;
+    }
+    drop(population);
     if !specified && mode != Mode::Anywhere {
         return Err(Failure(1, "Argument -L or -XL was missing: Intervals are required if --variant-output-filtering was specified or if the tool uses interval filtering.".into()));
     }
+    walker.setIntervalsForTraversal(&intervals)?;
     // onTraversalStart applies the deprecated flag after GATKTool's
     // missing-interval check, before creating the unfiltered writer.
     if enabled("only-output-calls-starting-in-intervals") {
@@ -748,47 +753,33 @@ fn execute(args: &JointArguments, temp: Option<&Path>, mut mode: Mode) -> HtsRes
     }
     // The output filter sees the resolved intervals even when a traversal
     // spans the gaps between them. Resolve each input file only once.
-    let spans = if specified && options.merge_input_intervals {
-        Some(JointArguments::spanning_intervals(&intervals)?)
-    } else {
-        None
-    };
-    let forced = args.values("force-output-intervals");
-    if options.include_non_variant_sites && !forced.is_empty() {
-        let message = concat!(
-            "Force output (--force-output-intervals) is incompatible with including non-variants ",
-            "(--include-non-variant-sites and --all-sites).  Use the latter to force genotyping at all sites ",
-            "and the former to force genotyping only at given sites.In both cases, variant sites are genotyped as usual."
-        );
-        return Err(Failure(1, format!("Illegal argument value: {message}")));
-    }
-    let force_present = !forced.is_empty();
-    let forced = if force_present {
-        // Force-output uses the driving dictionary and UNION, ALL, 0
-        // regardless of any -L, -XL or padding on the traversal itself.
-        let specs = forced.iter().map(String::as_str).collect::<Vec<_>>();
-        crate::required_interval_argument_collection::resolveIntervals(
-            &specs, &Default::default(),
-            dictionary.as_ref().unwrap_or(reference.getSequenceDictionary()?),
-        )?
-    } else {
-        Vec::new()
-    };
-    // Like onTraversalStart, build the interval index once and distinguish
-    // no force argument from a supplied file containing zero records.
-    let forceOutputIntervals = if force_present {
-        Some(detector(&forced)?)
-    } else {
-        None
-    };
+    let spans = crate::genotype_gvcfs::traversal::transformTraversalIntervals(
+        &intervals, specified && options.merge_input_intervals,
+    )?;
+    let (dictionary, forced) = crate::genotype_gvcfs::traversal::initializeForceOutputIntervals(
+        dictionary, args.values(crate::genotype_gvcfs::FORCE_OUTPUT_INTERVALS_NAME),
+        options.include_non_variant_sites,
+    )?;
+    let force_present = forced.is_some();
+    let forceOutputIntervals = forced.as_deref().map(detector).transpose()?;
     if !specified && (options.include_non_variant_sites || force_present) {
-        for (name, length) in best {
+        // GATKTool.getTraversalIntervals covers the entire reference in
+        // reference order, even for a subset or differently ordered input.
+        #[cfg(not(feature = "htsjdk-jni"))]
+        {
+            intervals = crate::genome_loc_sorted_set_native::createSetFromSequenceDictionary(
+                reference.getSequenceDictionary()?,
+            )?;
+        }
+        #[cfg(feature = "htsjdk-jni")]
+        for (name, length) in inputs.reference.as_deref().ok_or_else(|| error("Missing reference"))? {
             intervals.push(SimpleInterval::new(Some(name), 1, *length).map_err(error)?);
         }
     }
+    drop(inputs);
     let metadata = command_line::get_default_tool_vcf_header_lines(args, options)?;
     let combined = options.keep_combined_raw_annotations;
-    let rawAnnotationsToKeep = getAnnotationsToKeep(args)?;
+    let rawAnnotationsToKeep = getAnnotationsToKeep(&selection, &resolved)?;
     #[cfg(feature = "gkl-bgzf")]
     let overlaps = dbsnp.dbsnp.map(|source| {
         crate::variant_annotator::VariantOverlapAnnotator::new(&args.parsed, vec![source])
@@ -819,15 +810,23 @@ fn execute(args: &JointArguments, temp: Option<&Path>, mut mode: Mode) -> HtsRes
             }
         }
     }
+    let selected = if useDriving {
+        drop(master);
+        Some(dictionary)
+    } else {
+        drop(dictionary);
+        master
+    };
     if args.get("create-output-variant-index") != Some("false") {
-        let dict = if driving.as_deref() == Some(best) {
-            dictionary
-        } else {
-            Some(reference.getSequenceDictionary()?.clone())
+        let dict = match selected {
+            Some(dict) => dict,
+            None => reference.getSequenceDictionary()?.clone(),
         };
         builder
-            .setReferenceDictionary(dict)
+            .setReferenceDictionary(Some(dict))
             .setOption(Options::INDEX_ON_THE_FLY);
+    } else {
+        drop(selected);
     }
     if enabled("lenient") {
         builder.setOption(Options::ALLOW_MISSING_FIELDS_IN_HEADER);

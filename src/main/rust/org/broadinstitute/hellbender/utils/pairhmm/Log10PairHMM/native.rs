@@ -5,7 +5,7 @@ use crate::{
     math_utils_native::{approximateLog10SumLog10, Log10Math},
     n2_memory_pairhmm::{checked, N2MemoryPairHMM, Read, State},
     pairhmm_model_native::{qualToProbLog10, qualToTransProbsLog10},
-    pairhmm_native::{computeMatrix, length},
+    pairhmm_native::{computeMatrixForReads, length, PrefixCache, ScalarOutput},
     qual_quantizer::log10,
     quality_utils::qual_to_error_prob_log10,
     queryname_sam::exception,
@@ -19,6 +19,7 @@ const IMPOSSIBLE: State = State {
 
 pub struct Log10PairHMM {
     memory: N2MemoryPairHMM,
+    cache: PrefixCache,
     doExactLog10: bool,
     mLogLikelihoodArray: Option<Vec<f64>>,
     math: Log10Math,
@@ -28,6 +29,7 @@ impl Log10PairHMM {
     pub fn new(doExactLog10: bool) -> Self {
         Self {
             memory: Default::default(),
+            cache: PrefixCache::default(),
             doExactLog10,
             mLogLikelihoodArray: None,
             math: crate::genotype_gvcfs_native::genotypingMath(),
@@ -208,6 +210,15 @@ impl Log10PairHMM {
         alleles: &[&[u8]],
         reads: &[Read<'_>],
     ) -> HtsResult<Vec<Vec<f64>>> {
+        self.computeLog10LikelihoodsWithResults(alleles, reads, ScalarOutput::MatrixAndArray)
+    }
+
+    pub(crate) fn computeLog10LikelihoodsWithResults(
+        &mut self,
+        alleles: &[&[u8]],
+        reads: &[Read<'_>],
+        output: ScalarOutput<'_>,
+    ) -> HtsResult<Vec<Vec<f64>>> {
         if reads.is_empty() {
             return Ok(vec![Vec::new(); alleles.len()]);
         }
@@ -216,36 +227,12 @@ impl Log10PairHMM {
             length(alleles.iter().map(|h| h.len()).max().unwrap_or(0))?,
         )?;
         let m = &mut self.memory;
-        let mut boundaries = Vec::with_capacity(alleles.len() + 1);
-        boundaries.push(0);
-        for pair in alleles.windows(2) {
-            let (one, two) = (pair[0], pair[1]);
-            let shared = if one.len() == two.len() {
-                one.iter().zip(two).take_while(|(x, y)| x == y).count()
-            } else {
-                0
-            };
-            // As in PairHMM, a retreat would require columns that were
-            // not saved. Recalculate from zero on the next haplotype.
-            boundaries.push(if shared < *boundaries.last().unwrap() {
-                0
-            } else {
-                shared
-            });
-        }
-        boundaries.push(0);
-        let mut prefix = vec![
-            IMPOSSIBLE;
-            if boundaries.iter().any(|&i| i > 0) {
-                reads.iter().map(|r| r.bases.len()).max().unwrap_or(0)
-            } else {
-                0
-            }
-        ];
-        computeMatrix(
+        self.cache.prepare(alleles, m.maxReadLength as usize);
+        computeMatrixForReads(
             &mut self.mLogLikelihoodArray,
-            alleles.len(),
-            reads.len(),
+            alleles,
+            reads,
+            output,
             |a, r| {
                 let (bases, read) = (alleles[a], reads[r]);
                 m.validateInput(bases.len(), read)?;
@@ -259,15 +246,16 @@ impl Log10PairHMM {
                 if a == 0 {
                     Self::initializeLog10Probabilities(m, read)?;
                 }
+                let prefix = self.cache.forAllele(a);
                 if self.doExactLog10 {
                     Self::subComputeReadLikelihoodGivenHaplotypeLog10::<true>(
                         m,
                         &self.math,
                         bases,
                         read,
-                        boundaries[a],
-                        boundaries[a + 1],
-                        &mut prefix,
+                        prefix.hapStartIndex,
+                        prefix.nextHapStartIndex,
+                        prefix.column,
                     )
                 } else {
                     Self::subComputeReadLikelihoodGivenHaplotypeLog10::<false>(
@@ -275,9 +263,9 @@ impl Log10PairHMM {
                         &self.math,
                         bases,
                         read,
-                        boundaries[a],
-                        boundaries[a + 1],
-                        &mut prefix,
+                        prefix.hapStartIndex,
+                        prefix.nextHapStartIndex,
+                        prefix.column,
                     )
                 }
             },

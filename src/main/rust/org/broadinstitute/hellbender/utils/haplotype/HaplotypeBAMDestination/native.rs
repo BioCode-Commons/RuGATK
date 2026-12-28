@@ -17,7 +17,11 @@ impl HaplotypeBAMDestination {
         let mut bamOutputHeader = SAMFileHeader::new();
         bamOutputHeader.setSequenceDictionary(sourceHeader.getSequenceDictionary().clone());
         bamOutputHeader.setSortOrder(SortOrder::coordinate);
-        let mut readGroups = sourceHeader.getReadGroups().to_vec();
+        let sourceGroups = sourceHeader.getReadGroups();
+        let mut readGroups = Vec::with_capacity(
+            sourceGroups.len() + usize::from(haplotypeReadGroupID.is_some()),
+        );
+        readGroups.extend_from_slice(sourceGroups);
         if let Some(id) = haplotypeReadGroupID {
             let mut rec = SAMReadGroupRecord::new(id);
             rec.setSample(Some(HAPLOTYPE_SAMPLE_TAG));
@@ -25,7 +29,9 @@ impl HaplotypeBAMDestination {
             readGroups.push(rec);
         }
         bamOutputHeader.setReadGroups(readGroups);
-        let mut programRecords = sourceHeader.getProgramRecords().to_vec();
+        let sourcePrograms = sourceHeader.getProgramRecords();
+        let mut programRecords = Vec::with_capacity(sourcePrograms.len() + 1);
+        programRecords.extend_from_slice(sourcePrograms);
         programRecords.push(SAMProgramRecord::new("HaplotypeBAMWriter"));
         bamOutputHeader.setProgramRecords(programRecords);
         Self {

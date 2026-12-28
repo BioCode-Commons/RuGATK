@@ -12,22 +12,72 @@ use jni::{
 };
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
-/// Rust owns GATK haplotypes. The JDK owns HashSet bucket growth and traversal.
+use rupicard_jdk::java::{
+    lang::object::{JavaEq, JavaHash},
+    util::hash_set::HashSet as JdkSet,
+};
+
+// Even if all hashes collide, HashMap.put needs eight preexisting
+// neighbours before requesting a tree bin. Keep larger sets on the JDK.
+const MAX_LIST_KEYS: usize = 8;
+
+#[derive(Clone, Copy)]
+struct Key {
+    index: usize,
+    hash: i32,
+}
+
+impl JavaHash for Key {
+    fn java_hash(&self) -> i32 {
+        self.hash
+    }
+}
+impl JavaEq for Key {
+    fn java_equals(&self, other: &Self) -> bool {
+        self.index == other.index && self.hash == other.hash
+    }
+}
+
+enum Keys {
+    Small(JdkSet<Key>),
+    Java(GlobalRef),
+}
+
 pub struct CalledHaplotypeSet {
-    keys: GlobalRef,
+    keys: Keys,
     entries: Vec<SharedHaplotype>,
     byHash: HashMap<i32, Vec<usize>>,
 }
 
 impl CalledHaplotypeSet {
-    pub fn new(env: &mut JNIEnv) -> HtsResult<Self> {
-        let keys = env.new_object("java/util/HashSet", "()V", &[])?;
-        let keys = env.auto_local(keys);
+    pub fn new(_env: &mut JNIEnv) -> HtsResult<Self> {
         Ok(Self {
-            keys: env.new_global_ref(&*keys)?,
+            keys: Keys::Small(JdkSet::new()),
             entries: Vec::new(),
             byHash: HashMap::new(),
         })
+    }
+    fn addJava(env: &mut JNIEnv, set: &JObject, entry: Key) -> HtsResult<()> {
+        let token = crate::occurrence_matrix::key(env, entry.index, entry.hash)?;
+        let token = env.auto_local(token);
+        invoke!(env, set, "add", "(Ljava/lang/Object;)Z", &[(&*token).into()])?;
+        Ok(())
+    }
+    // Replay the original insertion order, not the order of HashSet.iterator().
+    // The stored hashes belong to insertion time. No haplotype is read again.
+    fn javaSet(env: &mut JNIEnv, small: &JdkSet<Key>) -> HtsResult<GlobalRef> {
+        let mut hashes = [0; MAX_LIST_KEYS];
+        let keys = small.iter().expect("at most eight keys");
+        let count = keys.len();
+        for k in keys {
+            hashes[k.index] = k.hash;
+        }
+        let set = env.new_object("java/util/HashSet", "()V", &[])?;
+        let set = env.auto_local(set);
+        for (index, &hash) in hashes[..count].iter().enumerate() {
+            Self::addJava(env, &set, Key { index, hash })?;
+        }
+        Ok(env.new_global_ref(&*set)?)
     }
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
@@ -48,36 +98,18 @@ impl CalledHaplotypeSet {
         }) {
             return Ok(false);
         }
-        let index = self.entries.len() as i32;
-        // Map.Entry.hashCode is key ^ value. The two boxed integers give
-        // each distinct haplotype an independent token with exactly its hash,
-        // including when two different sequences have the same Arrays.hashCode.
-        env.with_local_frame(8, |env| -> HtsResult<()> {
-            let mut boxed = |n: i32| {
-                env.call_static_method(
-                    "java/lang/Integer",
-                    "valueOf",
-                    "(I)Ljava/lang/Integer;",
-                    &[n.into()],
-                )?
-                .l()
-            };
-            let key = boxed(index)?;
-            let value = boxed(index ^ hash)?;
-            let token = env.new_object(
-                "java/util/AbstractMap$SimpleImmutableEntry",
-                "(Ljava/lang/Object;Ljava/lang/Object;)V",
-                &[(&key).into(), (&value).into()],
-            )?;
-            invoke!(
-                env,
-                self.keys.as_obj(),
-                "add",
-                "(Ljava/lang/Object;)Z",
-                &[(&token).into()]
-            )?;
-            Ok(())
-        })?;
+        let entry = Key { index: self.entries.len(), hash };
+        match &mut self.keys {
+            Keys::Small(keys) if entry.index < MAX_LIST_KEYS => {
+                keys.add(entry).expect("at most eight keys");
+            }
+            Keys::Small(keys) => {
+                let set = Self::javaSet(env, keys)?;
+                Self::addJava(env, set.as_obj(), entry)?;
+                self.keys = Keys::Java(set);
+            }
+            Keys::Java(set) => Self::addJava(env, set.as_obj(), entry)?,
+        }
         self.byHash
             .entry(hash)
             .or_default()
@@ -95,32 +127,60 @@ impl CalledHaplotypeSet {
         reference: Option<&SharedHaplotype>,
     ) -> HtsResult<Vec<SharedHaplotype>> {
         use crate::occurrence_matrix::{indices, key};
+        let extra = |env: &mut JNIEnv, h: &SharedHaplotype| -> HtsResult<Key> {
+            let hap = h.borrow();
+            let hash = hap.hashCode(env)?;
+            let index = self.byHash.get(&hash).into_iter().flatten().copied()
+                .find(|&i| hap.equals(&self.entries[i].borrow()))
+                .unwrap_or(self.len());
+            Ok(Key { index, hash })
+        };
+        let get = |i: usize| {
+            self.entries.get(i).or(reference).cloned()
+                .ok_or_else(|| crate::reference_types::Failure(3, "Missing BAM haplotype".into()))
+        };
+        let restored;
+        let set = match &self.keys {
+            Keys::Small(keys) if reference.is_none() || self.len() < MAX_LIST_KEYS => {
+                let ordered = keys.iter().expect("at most eight keys");
+                let mut copy = JdkSet::fromCollection(ordered.copied()).expect("at most eight keys");
+                if let Some(h) = reference {
+                    copy.add(extra(env, h)?).expect("at most eight keys");
+                }
+                return copy.iter().expect("at most eight keys").map(|k| get(k.index)).collect();
+            }
+            Keys::Small(keys) => {
+                restored = Self::javaSet(env, keys)?;
+                &restored
+            }
+            Keys::Java(set) => set,
+        };
         env.with_local_frame(12, |env| {
             let copy = env.new_object(
                 "java/util/HashSet",
                 "(Ljava/util/Collection;)V",
-                &[self.keys.as_obj().into()],
+                &[set.as_obj().into()],
             )?;
             if let Some(h) = reference {
-                let hap = h.borrow();
-                let hash = hap.hashCode(env)?;
-                let i = self.byHash.get(&hash).into_iter().flatten().copied()
-                    .find(|&i| hap.equals(&self.entries[i].borrow()))
-                    .unwrap_or(self.len());
-                let token = key(env, i, hash)?;
+                let k = extra(env, h)?;
+                let token = key(env, k.index, k.hash)?;
                 invoke!(env, &copy, "add", "(Ljava/lang/Object;)Z", &[(&token).into()])?;
             }
-            indices(env, &copy)?.into_iter().map(|i| {
-                self.entries.get(i).or(reference).cloned()
-                    .ok_or_else(|| crate::reference_types::Failure(3, "Missing BAM haplotype".into()))
-            }).collect()
+            indices(env, &copy)?.into_iter().map(get).collect()
         })
     }
 
     pub fn ordered(&self, env: &mut JNIEnv) -> HtsResult<Vec<SharedHaplotype>> {
+        let set = match &self.keys {
+            Keys::Small(keys) => {
+                let entries = keys.iter().expect("at most eight keys");
+                return Ok(entries.map(|k| self.entries[k.index].clone()).collect());
+            }
+            Keys::Java(set) => set,
+        };
         let tokens = invoke!(
             env,
-            self.keys.as_obj(),
+            set.as_obj(),
             "toArray",
             "()[Ljava/lang/Object;",
             &[]

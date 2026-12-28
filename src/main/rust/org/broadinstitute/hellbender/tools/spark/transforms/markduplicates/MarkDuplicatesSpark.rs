@@ -11,7 +11,7 @@ use crate::{
     optical_duplicates_arguments,
     read_query_name_comparator::ReadQueryNameComparator,
     read_walker_native::mapped,
-    reads_spark_sink::{ReadsSparkSink, WriteArguments},
+    reads_spark_sink::{MeasuredInput, ReadsSparkSink, WriteArguments},
     reads_spark_source::ReadsSparkSource,
     revert_sam_spark::putReadsWithTheSameNameInTheSamePartition,
     spark_utils::{sortUsingElementsAsKeys, sortUsingPartitionedElementsAsKeys},
@@ -190,27 +190,24 @@ pub(crate) fn runTool(
 ) -> HtsResult<()> {
     let source = ctx.reads.ok_or("Missing reads")?;
     let input = HtsPath::new(args.get("input").ok_or("Missing reads")?).map_err(user)?;
-    if ctx.intervals.is_some() && !source.hasIndex() {
-        let path = input.getURI().replacen("file:///", "file:/", 1);
-        return Err(Failure(3,format!("java.lang.IllegalArgumentException: Intervals set but no index file found for {path}")));
+    // getReads validates the URI eagerly. getRecommendedNumReducers runs
+    // before mark can trigger an index lookup or publish any metrics.
+    let useNio = args.get("use-nio") == Some("true");
+    if useNio {
+        ReadsSparkSource::checkNioPath(input.getRawInputString())?;
     }
-    let reducers = settings.getRecommendedNumReducers(
-        input
-            .toPath()
-            .map_err(user)?
-            .metadata()
-            .map_err(user)?
-            .len(),
-    );
+    let measured = MeasuredInput::new(&input, settings)?;
+    if ctx.intervals.is_some() && !source.hasIndex() {
+        return Err(ReadsSparkSource::missingIndexError(&input, useNio));
+    }
+    let reducers = measured.reducers;
     if reducers > 1 && !input.isBam() {
         return Err(Failure(
             69,
             "Range partitioning requires a local BAM input.".into(),
         ));
     }
-    let mut index = input.toPath().map_err(user)?.as_os_str().to_owned();
-    index.push(".sbi");
-    let hasSbi = reducers > 1 && std::path::Path::new(&index).is_file();
+    let hasSbi = reducers > 1 && measured.hasSplittingIndex()?;
     let mut header = source.getHeader().tryClone().map_err(user)?;
     let treatUnsorted = args.get("treat-unsorted-as-querygroup-ordered") == Some("true");
     if treatUnsorted
@@ -282,12 +279,13 @@ pub(crate) fn runTool(
         sortUsingPartitionedElementsAsKeys(&mut reads, &partitions, reducers, rddId, |a, b| {
             Ok(comparator.compare(a, b))
         })?;
-    ReadsSparkSink::writePreparedReads(
+    ReadsSparkSink::writePreparedReadsWithInput(
         reads,
         sizes,
         args,
         Arc::new(header),
         settings,
         args.get("output").ok_or("Missing output")?,
+        Some(measured),
     )
 }

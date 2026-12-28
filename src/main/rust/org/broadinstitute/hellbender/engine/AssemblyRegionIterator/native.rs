@@ -5,7 +5,7 @@ use crate::{
     activity_profile_state_iterator::{exhausted, unsupported, ActivityProfileStateIterator},
     alignment_and_reference_context::AlignmentAndReferenceContext,
     assembly_region::{
-        AssemblyRegion, AssemblyRegionWithReads, RegionAlignmentContext, RegionAlignmentData,
+        AssemblyRegion, ReadBackedAssemblyRegion, RegionAlignmentContext, RegionAlignmentData,
     },
     assembly_region_argument_collection::AssemblyRegionArgumentCollection,
     assembly_region_evaluator::AssemblyRegionEvaluator,
@@ -17,13 +17,33 @@ use crate::{
     simple_interval::SimpleInterval,
 };
 use ruhtsjdk::htsjdk::samtools::{SAMFileHeader, SAMRecord};
-use std::{collections::VecDeque, rc::Rc, sync::Arc};
-pub struct AssemblyRegionIterator<'a, E, F = ()> {
+use std::{collections::VecDeque, ops::Deref, rc::Rc, sync::Arc};
+
+/// A pending region has already resolved its contig in the reads header.
+/// Other names can refer to an alias and still require comparing positions.
+fn isAfter(
+    header: &SAMFileHeader, contig: &str, start: i32, padded: &SimpleInterval,
+) -> HtsResult<bool> {
+    if contig == padded.getContig() {
+        return Ok(start > padded.getEnd());
+    }
+    let a = header.getSequenceIndex(contig);
+    let b = header.getSequenceIndex(padded.getContig());
+    if a == -1 || b == -1 {
+        return Err(Failure(3, concat!(
+            "java.lang.IllegalArgumentException: Can't do comparison because ",
+            "Locatables' contigs not found in sequence dictionary"
+        ).into()));
+    }
+    Ok(a > b || a == b && start > padded.getEnd())
+}
+
+pub struct AssemblyRegionIterator<'a, E, F = (), R = &'a SAMRecord> {
     readHeader: Arc<SAMFileHeader>,
     assemblyRegionArgs: &'a AssemblyRegionArgumentCollection,
-    readyRegion: Option<AssemblyRegionWithReads<'a>>,
+    readyRegion: Option<ReadBackedAssemblyRegion<R>>,
     pendingRegions: VecDeque<AssemblyRegion>,
-    locusIterator: ActivityProfileStateIterator<'a, E, F>,
+    locusIterator: ActivityProfileStateIterator<'a, E, F, R>,
     activityProfile: BandPassActivityProfile,
     pendingAlignmentData: Option<VecDeque<RegionAlignmentData>>,
 }
@@ -52,10 +72,19 @@ impl<'a, E: AssemblyRegionEvaluator<F>, F> AssemblyRegionIterator<'a, E, F> {
             trackPileups,
         )
     }
+    pub fn nextContext(&mut self) -> HtsResult<AssemblyRegionWalkerContext<'a, '_, F>> {
+        let (ar, reference, features) = self.nextWithSources()?;
+        Ok(AssemblyRegionWalkerContext::new(ar, reference, features))
+    }
+}
+
+impl<'a, E: AssemblyRegionEvaluator<F>, F, R: Deref<Target = SAMRecord> + Clone + 'a>
+    AssemblyRegionIterator<'a, E, F, R>
+{
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn withReads(
         intervals: &'a [SimpleInterval],
-        reads: impl Iterator<Item = HtsResult<&'a SAMRecord>> + 'a,
+        reads: impl Iterator<Item = HtsResult<R>> + 'a,
         header: Arc<SAMFileHeader>,
         reference: Option<&'a mut ReferenceContext>,
         features: Option<&'a mut F>,
@@ -89,15 +118,22 @@ impl<'a, E: AssemblyRegionEvaluator<F>, F> AssemblyRegionIterator<'a, E, F> {
     pub fn hasNext(&self) -> bool {
         self.readyRegion.is_some()
     }
-    pub fn tryNext(&mut self) -> HtsResult<AssemblyRegionWithReads<'a>> {
+    pub fn tryNext(&mut self) -> HtsResult<ReadBackedAssemblyRegion<R>> {
         let current = self.readyRegion.take().ok_or_else(exhausted)?;
         self.readyRegion = self.loadNextAssemblyRegion(current.getReads())?;
         Ok(current)
     }
-    pub fn nextContext(&mut self) -> HtsResult<AssemblyRegionWalkerContext<'a, '_, F>> {
+    /// Single-machine walkers can take ownership of the selected read list
+    /// and borrow the same reference and feature caches used for activity.
+    /// As in nextContext, fetch lookahead before exposing the current region.
+    pub fn nextWithSources(&mut self) -> HtsResult<(
+        ReadBackedAssemblyRegion<R>,
+        Option<&mut ReferenceContext>,
+        Option<&mut F>,
+    )> {
         let ar = self.tryNext()?;
         let (reference, features) = self.locusIterator.contextSources();
-        Ok(AssemblyRegionWalkerContext::new(ar, reference, features))
+        Ok((ar, reference, features))
     }
     fn queue(&mut self, force: bool) -> HtsResult<()> {
         let a = self.assemblyRegionArgs;
@@ -112,37 +148,38 @@ impl<'a, E: AssemblyRegionEvaluator<F>, F> AssemblyRegionIterator<'a, E, F> {
     }
     fn loadNextAssemblyRegion(
         &mut self,
-        previous: &[&'a SAMRecord],
-    ) -> HtsResult<Option<AssemblyRegionWithReads<'a>>> {
+        previous: &[R],
+    ) -> HtsResult<Option<ReadBackedAssemblyRegion<R>>> {
         let mut next = None;
         while self.locusIterator.hasNext() {
+            // Java consumes IntervalAlignmentContextIterator.next() and its
+            // lookahead before flushing a discontinuous activity profile.
+            let pileup = self.locusIterator.nextPileup()?;
+            let loc = &pileup.interval;
             if let Some(end) = self.activityProfile.getEnd() {
-                self.queue(self.locusIterator.nextPosition() != end.wrapping_add(1))?;
+                self.queue(loc.getStart() != end.wrapping_add(1))?;
             }
-            let (state, pileup) = self.locusIterator.nextWithPileup()?;
-            let loc = state.getLoc();
-            let after = self.pendingRegions.front().is_some_and(|r| {
-                let a = self.readHeader.getSequenceIndex(loc.getContig());
-                let b = self
-                    .readHeader
-                    .getSequenceIndex(r.getPaddedSpan().getContig());
-                a > b || a == b && loc.getStart() > r.getPaddedSpan().getEnd()
-            });
+            let state = self.locusIterator.evaluate(&pileup)?;
+            let score = state.getOriginalActiveProb();
+            self.activityProfile.add(state)?;
             if let Some(data) = self.pendingAlignmentData.as_mut() {
                 let ctx = AlignmentAndReferenceContext::new(
                     RegionAlignmentContext {
                         interval: loc.clone(),
-                        elements: pileup,
+                        elements: pileup.elements,
                     },
                     loc.clone(),
                 );
-                ctx.setActivityScore(state.getOriginalActiveProb());
+                ctx.setActivityScore(score);
                 data.push_back(Rc::new(ctx));
+            } else {
+                self.locusIterator.releasePileup(pileup.elements);
             }
-            self.activityProfile.add(state)?;
-            if after {
-                next = self.pendingRegions.pop_front();
-                break;
+            if let Some(head) = self.pendingRegions.front() {
+                if isAfter(&self.readHeader, loc.getContig(), loc.getStart(), head.getPaddedSpan())? {
+                    next = self.pendingRegions.pop_front();
+                    break;
+                }
             }
         }
         if !self.locusIterator.hasNext() {
@@ -155,15 +192,15 @@ impl<'a, E: AssemblyRegionEvaluator<F>, F> AssemblyRegionIterator<'a, E, F> {
             }
         }
         let Some(region) = next else { return Ok(None) };
-        let mut result = AssemblyRegionWithReads::new(region);
+        let mut result = ReadBackedAssemblyRegion::new(region);
         self.fillNextAssemblyRegionWithReads(&mut result, previous)?;
         self.fillNextAssemblyRegionWithPileupData(&mut result);
         Ok(Some(result))
     }
     fn fillNextAssemblyRegionWithReads(
         &mut self,
-        region: &mut AssemblyRegionWithReads<'a>,
-        previous: &[&'a SAMRecord],
+        region: &mut ReadBackedAssemblyRegion<R>,
+        previous: &[R],
     ) -> HtsResult<()> {
         let overlaps = |read: &SAMRecord, span: &SimpleInterval| -> HtsResult<bool> {
             Ok(span.getContig() == read.getReferenceName()
@@ -173,29 +210,27 @@ impl<'a, E: AssemblyRegionEvaluator<F>, F> AssemblyRegionIterator<'a, E, F> {
                     .map_err(|e| Failure(3, e.to_string()))?
                     >= span.getStart())
         };
-        for &read in previous {
+        for read in previous {
             if overlaps(read, region.getPaddedSpan())? {
-                region.add(read)?;
+                // Borrowed partitions copy a pointer. Owned streams share
+                // the original record only for a read spanning both regions.
+                region.addOverlapping(R::clone(read))?;
             }
         }
         let cache = self.locusIterator.readCache();
-        let index = self
-            .readHeader
-            .getSequenceIndex(region.getPaddedSpan().getContig());
-        while let Some(&read) = cache.front() {
+        while let Some(read) = cache.front() {
             let span = region.getPaddedSpan();
-            let ri = self.readHeader.getSequenceIndex(read.getReferenceName());
-            if ri > index || ri == index && read.getAlignmentStart() > span.getEnd() {
+            if isAfter(&self.readHeader, read.getReferenceName(), read.getAlignmentStart(), span)? {
                 break;
             }
-            cache.pop_front();
-            if overlaps(read, span)? {
-                region.add(read)?;
+            let read = cache.pop_front().expect("cached read");
+            if overlaps(&read, span)? {
+                region.addOverlapping(read)?;
             }
         }
         Ok(())
     }
-    fn fillNextAssemblyRegionWithPileupData(&mut self, region: &mut AssemblyRegionWithReads<'a>) {
+    fn fillNextAssemblyRegionWithPileupData(&mut self, region: &mut ReadBackedAssemblyRegion<R>) {
         let Some(data) = self.pendingAlignmentData.as_mut() else {
             return;
         };
@@ -219,8 +254,10 @@ impl<'a, E: AssemblyRegionEvaluator<F>, F> AssemblyRegionIterator<'a, E, F> {
         Err(unsupported())
     }
 }
-impl<'a, E: AssemblyRegionEvaluator<F>, F> Iterator for AssemblyRegionIterator<'a, E, F> {
-    type Item = HtsResult<AssemblyRegionWithReads<'a>>;
+impl<'a, E: AssemblyRegionEvaluator<F>, F, R: Deref<Target = SAMRecord> + Clone + 'a> Iterator
+    for AssemblyRegionIterator<'a, E, F, R>
+{
+    type Item = HtsResult<ReadBackedAssemblyRegion<R>>;
     fn next(&mut self) -> Option<Self::Item> {
         self.hasNext().then(|| self.tryNext())
     }

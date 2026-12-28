@@ -2,6 +2,7 @@
 #![allow(non_snake_case)]
 use crate::{
     failure::{Failure, HtsResult},
+    native_utils::NativeUtils,
     variant_walker::native::user,
 };
 use std::{
@@ -28,10 +29,16 @@ impl MummerExecutor {
         })
     }
     fn selectCorrectMummerDistributionForPlatform() -> HtsResult<&'static str> {
-        match (std::env::consts::OS, std::env::consts::ARCH) {
-            ("linux", "x86_64") => Ok(MUMMER_X86_64_LINUX_BINARIES_ZIPFILE),
-            ("macos", "x86_64") => Ok(MUMMER_X86_64_MAC_BINARIES_ZIPFILE),
-            (os, arch) => Err(user(format!("Unable to run MUMmer aligner: GATK does not contain a MUMmer distribution for system architecture {arch} on operating system {os}"))),
+        if NativeUtils::runningOnMac() && NativeUtils::runningOn64BitX86Architecture() {
+            Ok(MUMMER_X86_64_MAC_BINARIES_ZIPFILE)
+        } else if NativeUtils::runningOnLinux() && NativeUtils::runningOn64BitX86Architecture() {
+            Ok(MUMMER_X86_64_LINUX_BINARIES_ZIPFILE)
+        } else {
+            Err(user(format!(
+                "Unable to run MUMmer aligner: GATK does not contain a MUMmer distribution for system architecture {} on operating system {}",
+                NativeUtils::osArch(),
+                NativeUtils::osName()
+            )))
         }
     }
     fn getMummerExecutableDirectory(&self) -> &Path {

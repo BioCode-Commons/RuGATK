@@ -2,7 +2,8 @@
 use super::{
     unsupported, user,
     variant::{
-        factory::Source, locatable::Config as LocatableConfig, vcf_source::Config as VcfConfig,
+        cosmic::Config as CosmicConfig, factory::Source, locatable::Config as LocatableConfig,
+        vcf_source::Config as VcfConfig,
         xsv::Config as XsvConfig,
     },
     HtsResult,
@@ -13,6 +14,17 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
+
+pub(crate) const DATA_SOURCES_BUCKET_PATH: &str = "gs://gcp-public-data--broad-references/funcotator/";
+pub(crate) const DATA_SOURCES_NAME_PREFIX: &str = "funcotator_dataSources";
+pub(crate) const DS_SOMATIC_NAME_MODIFIER: &str = "s";
+pub(crate) const DS_GERMLINE_NAME_MODIFIER: &str = "g";
+pub(crate) const DS_EXTENSION: &str = ".tar.gz";
+pub(crate) const DS_CHECKSUM_EXTENSION: &str = ".sha256";
+
+pub(crate) fn getDataSourceMaxVersionString(reference: u8) -> String {
+    format!("v1.8.hg{reference}.20230908")
+}
 
 pub(super) fn getAndValidateDataSourcesFromPaths(
     version: &str,
@@ -66,6 +78,13 @@ pub(super) fn getGencodeSource(
                     };
                     properties.insert(k.trim(), v.trim());
                 }
+                if variant && properties.get("type") == Some(&"cosmic") {
+                    if !names.insert("Cosmic".to_owned()) {
+                        return Err(super::variant::unsupported("duplicate data source name"));
+                    }
+                    tables.push(Source::Cosmic(createCosmicDataSource(&parent, &properties)?));
+                    continue;
+                }
                 if variant && properties.get("type") == Some(&"locatableXSV") {
                     let config =
                         createLocatableXsvDataSource(&parent, &properties, contents.as_bytes())?;
@@ -93,7 +112,7 @@ pub(super) fn getGencodeSource(
                 }
                 if variant && properties.get("type") != Some(&"gencode") {
                     return Err(super::variant::unsupported(
-                        "expected GENCODE, gene-keyed simpleXSV, indexed locatableXSV or indexed VCF",
+                        "expected GENCODE, local COSMIC, gene-keyed simpleXSV, indexed locatableXSV or indexed VCF",
                     ));
                 }
                 if properties.get("type") != Some(&"gencode") {
@@ -146,6 +165,19 @@ pub(super) fn getGencodeSource(
     })?;
     result.tables = tables;
     Ok(result)
+}
+
+fn createCosmicDataSource(parent: &Path, properties: &BTreeMap<&str, &str>) -> HtsResult<CosmicConfig> {
+    use super::variant::unsupported;
+    let get = |key: &str| properties.get(key).copied().filter(|s| !s.is_empty())
+        .ok_or_else(|| unsupported("incomplete COSMIC configuration"));
+    let _name = get("name")?;
+    let version = get("version")?.to_owned();
+    let source = get("src_file")?;
+    if source.contains("://") {
+        return Err(unsupported("expected a local COSMIC database"));
+    }
+    Ok(CosmicConfig { file: parent.join(source), version })
 }
 
 fn createSimpleXsvDataSource(

@@ -11,7 +11,7 @@ const VERSION_LINES: [&str; 3] = [
 ];
 
 #[allow(non_snake_case)]
-fn printVersionInfo() {
+pub(crate) fn printVersionInfo() {
     for line in VERSION_LINES {
         println!("{line}");
     }
@@ -22,6 +22,12 @@ fn printVersionInfo() {
 #[derive(Clone, Copy)]
 pub(crate) enum ToolUsage {
     GermlineCNV(&'static str),
+    DownsampleByDuplicateSet,
+    HtsgetReader,
+    #[cfg(feature = "gkl-bgzf")]
+    StructuralVariantDiscoverer,
+    #[cfg(all(feature = "gkl-bgzf", feature = "bwa-index", not(feature = "htsjdk-jni"), target_os = "linux", target_arch = "x86_64"))]
+    ReadsPipelineSpark,
     #[cfg(feature = "gkl-bgzf")]
     VariantAnnotator,
     #[cfg(not(feature = "htsjdk-jni"))]
@@ -46,6 +52,24 @@ impl ToolUsage {
     pub(crate) fn text(self) -> &'static str {
         match self {
             Self::GermlineCNV(text) => text,
+            #[cfg(all(feature = "gkl-bgzf", feature = "bwa-index", not(feature = "htsjdk-jni"), target_os = "linux", target_arch = "x86_64"))]
+            Self::ReadsPipelineSpark => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/main/resources/org/broadinstitute/hellbender/tools/spark/pipelines/ReadsPipelineSpark.usage.txt"
+            )),
+            #[cfg(feature = "gkl-bgzf")]
+            Self::StructuralVariantDiscoverer => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/main/resources/org/broadinstitute/hellbender/tools/StructuralVariantDiscoverer.usage.txt"
+            )),
+            Self::HtsgetReader => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/main/resources/org/broadinstitute/hellbender/tools/HtsgetReader.usage.txt"
+            )),
+            Self::DownsampleByDuplicateSet => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/main/resources/org/broadinstitute/hellbender/tools/walkers/consensus/DownsampleByDuplicateSet.usage.txt"
+            )),
             #[cfg(feature = "gkl-bgzf")]
             Self::VariantAnnotator => include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
@@ -89,6 +113,15 @@ impl ToolUsage {
             }
             if !help {
                 return Ok(false);
+            }
+            #[cfg(feature = "gkl-bgzf")]
+            if matches!(self, Self::StructuralVariantDiscoverer) && parsed.get("showHidden") == Some("true") {
+                eprint!("{}", include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/src/main/resources/org/broadinstitute/hellbender/tools/StructuralVariantDiscoverer.hidden.txt"
+                )));
+                println!("Tool returned:\n0");
+                return Ok(true);
             }
             #[cfg(not(feature = "htsjdk-jni"))]
             if matches!(self, Self::VCFComparator) && parsed.get("showHidden") == Some("true") {
@@ -136,18 +169,23 @@ pub(crate) fn print_version_to_system_out(env: &mut jni::JNIEnv) -> crate::refer
 /// the configuration scope to the tool so no file is loaded twice.
 #[cfg(feature = "jvm-free")]
 #[allow(non_snake_case)]
-fn handleGlobalRequest(argv: &[std::ffi::OsString]) -> Option<ExitCode> {
-    let first = argv.first().and_then(|arg| arg.to_str());
+pub(crate) fn globalRequest(
+    argv: &[impl AsRef<std::ffi::OsStr>],
+) -> Option<crate::failure::HtsResult<()>> {
+    let first = argv.first().and_then(|arg| arg.as_ref().to_str());
     let help = argv.is_empty() || matches!(first, Some("-h" | "--help"));
-    let version = !help && argv.iter().any(|arg| arg == "--version" || arg == "-version");
+    let version = !help && argv.iter().any(|arg| {
+        let value = arg.as_ref();
+        value == "--version" || value == "-version"
+    });
     if !help && !version && first != Some("--gatk-config-file") {
         return None;
     }
 
-    use crate::variant_walker::native::{report, user};
+    use crate::variant_walker::native::user;
     let _config = match crate::config_factory_native::initializeConfigurationsFromCommandLineArgs(argv) {
         Ok(scope) => scope,
-        Err(error) => return Some(report(Err(error))),
+        Err(error) => return Some(Err(error)),
     };
     if help {
         usage::printUsage(std::io::stdout());
@@ -157,9 +195,35 @@ fn handleGlobalRequest(argv: &[std::ffi::OsString]) -> Option<ExitCode> {
         // A configuration option in the command slot does not select a
         // program. Other names may be real tools absent from this build.
         usage::printUsage(std::io::stderr());
-        return Some(report(Err(user("'--gatk-config-file' is not a valid command.\n"))));
+        return Some(Err(user("'--gatk-config-file' is not a valid command.\n")));
     }
-    Some(ExitCode::SUCCESS)
+    Some(Ok(()))
+}
+
+#[cfg(feature = "jvm-free")]
+#[allow(non_snake_case)]
+pub(crate) fn handleGlobalRequest(argv: &[std::ffi::OsString]) -> Option<ExitCode> {
+    globalRequest(argv).map(crate::variant_walker::native::report)
+}
+
+// The library exposes only the read commands accepted by run_read_cli.
+// Keep their JVM-free dispatch in one place, separate from global options.
+#[cfg(feature = "jvm-free")]
+#[allow(non_snake_case)]
+pub(crate) fn readCommand(tool: &str) -> Option<fn(&str, &[std::ffi::OsString]) -> ExitCode> {
+    use crate::read_walker_native::sam::SAMWriterReadWalker;
+    let run: fn(&str, &[std::ffi::OsString]) -> ExitCode = match tool {
+        "CountReads" | "CountBases" | "FlagStat" => crate::read_walker_native::run_os,
+        "GetSampleName" => |_, args| crate::get_sample_name_native::run_os(args),
+        "PrintReads" => |_, args| crate::print_reads_native::PrintReads::run_os(args),
+        "UnmarkDuplicates" => |_, args| crate::unmark_duplicates_native::UnmarkDuplicates::run_os(args),
+        "AddOriginalAlignmentTags" => |_, args| crate::add_original_alignment_tags_native::AddOriginalAlignmentTags::run_os(args),
+        "FixMisencodedBaseQualityReads" => |_, args| crate::fix_misencoded_base_quality_reads_native::FixMisencodedBaseQualityReads::run_os(args),
+        "RevertBaseQualityScores" => |_, args| crate::revert_base_quality_scores_native::RevertBaseQualityScores::run_os(args),
+        "SplitReads" => |_, args| crate::split_reads_native::run_os(args),
+        _ => return None,
+    };
+    Some(run)
 }
 
 #[allow(non_snake_case)]
@@ -203,9 +267,10 @@ pub fn mainEntry() -> ExitCode {
             eprintln!("{tool} is not available in the JVM-free build");
             return ExitCode::from(69);
         }
+        if let Some(run) = readCommand(tool) {
+            return run(tool, args);
+        }
         match tool {
-            "CountReads" | "CountBases" | "FlagStat" => return crate::read_walker_native::run_os(tool, args),
-            "GetSampleName" => return crate::get_sample_name_native::run_os(args),
             "PrintReadsHeader" => return crate::print_reads_header_native::run_os(args),
             "AnnotateIntervals" => return crate::annotate_intervals::run_os(args),
             "PreprocessIntervals" => return crate::preprocess_intervals::run_os(args),
@@ -240,11 +305,6 @@ pub fn mainEntry() -> ExitCode {
             "Pileup" => return crate::pileup::run_os(args),
             "HaplotypeBasedVariantRecaller" => return crate::haplotype_based_variant_recaller::HaplotypeBasedVariantRecaller::run_os(args),
             "ClipReads" => return crate::clip_reads::run_os(args),
-            "PrintReads" => return crate::print_reads_native::PrintReads::run_os(args),
-            "UnmarkDuplicates" => return crate::unmark_duplicates_native::UnmarkDuplicates::run_os(args),
-            "AddOriginalAlignmentTags" => return crate::add_original_alignment_tags_native::AddOriginalAlignmentTags::run_os(args),
-            "FixMisencodedBaseQualityReads" => return crate::fix_misencoded_base_quality_reads_native::FixMisencodedBaseQualityReads::run_os(args),
-            "RevertBaseQualityScores" => return crate::revert_base_quality_scores_native::RevertBaseQualityScores::run_os(args),
             "ApplyBQSR" => return crate::apply_bqsr::ApplyBQSR::run_os(args),
             "AnalyzeCovariates" => return crate::analyze_covariates::run_os(args),
             #[cfg(feature = "gkl-bgzf")]
@@ -278,14 +338,25 @@ pub fn mainEntry() -> ExitCode {
             #[cfg(feature = "gkl-bgzf")]
             "Funcotator" => return crate::funcotate_segments::variant::run_os(args),
             #[cfg(feature = "gkl-bgzf")]
+            "FuncotatorDataSourceDownloader" => return crate::funcotator_data_source_downloader::run_os(args),
+            #[cfg(feature = "gkl-bgzf")]
             "SVStratify" => return crate::sv_stratify::run_os(args),
             #[cfg(feature = "gkl-bgzf")]
             "CombineGVCFs" => return crate::combine_gvcfs::run_os(args),
+            #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+            "ReblockGVCF" => return crate::reblock_gvcf::native::run_os(args),
+            #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+            "HaplotypeCaller" => return crate::haplotype_caller_native::run_os(args),
+            #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+            "FilterMutectCalls" => return crate::filter_mutect_calls::run_cli(args),
+            #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+            "HaplotypeCallerSpark" => return crate::gatk_spark_tool::run_os(tool, args),
+            #[cfg(all(feature = "gkl-bgzf", feature = "bwa-index", not(feature = "htsjdk-jni"), target_os = "linux", target_arch = "x86_64"))]
+            "ReadsPipelineSpark" => return crate::gatk_spark_tool::run_os(tool, args),
             #[cfg(feature = "gkl-bgzf")]
             "GnarlyGenotyper" => return crate::gnarly_genotyper::run_os(args),
             "BaseRecalibrator" => return crate::base_recalibrator::native::run_os(args),
             "GatherBQSRReports" => return crate::gather_bqsr_reports::run_os(args),
-            "SplitReads" => return crate::split_reads_native::run_os(args),
             "CheckReferenceCompatibility" => return crate::check_reference_compatibility::run_os(args),
             #[cfg(all(feature = "bwa-index", target_os = "linux", target_arch = "x86_64"))]
             "BwaMemIndexImageCreator" => return crate::bwa_mem_index_image_creator::run_os(args),
@@ -299,10 +370,14 @@ pub fn mainEntry() -> ExitCode {
             "ReadAnonymizer" => return crate::read_anonymizer::ReadAnonymizer::run_os(args),
             "CollectAllelicCounts" => return crate::collect_allelic_counts::run_os(args),
             "CollectAllelicCountsSpark" => return crate::collect_allelic_counts_spark::run_os(args),
+            #[cfg(feature = "gkl-bgzf")]
+            "StructuralVariantDiscoverer" => return crate::structural_variant_discoverer::run_os(args),
+            #[cfg(feature = "gkl-bgzf")]
+            "CpxVariantReInterpreterSpark" | "SvDiscoverFromLocalAssemblyContigAlignmentsSpark" => return crate::gatk_spark_tool::run_os(tool, args),
             "CountReadsSpark" | "CountBasesSpark" | "CountVariantsSpark" | "FlagStatSpark" | "PrintVariantsSpark"
             | "PrintReadsSpark" | "SortSamSpark" | "RevertSamSpark"
             | "MarkDuplicatesSpark" | "CompareDuplicatesSpark" | "PileupSpark"
-            | "ExtractOriginalAlignmentRecordsByNameSpark"
+            | "ExtractOriginalAlignmentRecordsByNameSpark" | "FindBadGenomicKmersSpark"
 
             | "CalcMetadataSpark" | "ExtractSVEvidenceSpark"
             | "ApplyBQSRSpark"
@@ -334,6 +409,8 @@ pub fn mainEntry() -> ExitCode {
             "GetNormalArtifactData" => return crate::get_normal_artifact_data_native::run_os(args),
             "GatherNormalArtifactData" => return crate::gather_normal_artifact_data_native::run_os(args),
             "MergeMutectStats" => return crate::merge_mutect_stats_native::run_os(args),
+            #[cfg(not(feature = "htsjdk-jni"))]
+            "MergeMutect2CallsWithMC3" => return crate::merge_mutect2_calls_with_mc3::run_cli_os(args),
             "ShiftFasta" => return crate::shift_fasta_native::run_os(args),
             "GatherTranches" => return crate::gather_tranches_native::run_os(args),
             "FilterVariantTranches" => return crate::filter_variant_tranches_native::run_os(args),
@@ -354,6 +431,8 @@ pub fn mainEntry() -> ExitCode {
             "VariantFiltration" => return crate::variant_filtration::run_os(args),
             "PrintFileDiagnostics" => return crate::print_file_diagnostics_native::run_os(args),
             "CompareBaseQualities" => return crate::compare_base_qualities::run_cli_os(args),
+            "HtsgetReader" => return crate::htsget_reader::run_os(args),
+            "DownsampleByDuplicateSet" => return crate::downsample_by_duplicate_set::run_os(args),
             "PrintDistantMates" => return crate::print_distant_mates::run_cli_os(args),
             "GatherVcfsCloud" => return crate::gather_vcfs_cloud::run_cli_os(args),
             "TransferReadTags" => return crate::transfer_read_tags::run_cli_os(args),
@@ -429,8 +508,8 @@ pub fn mainEntry() -> ExitCode {
         }
         let result = match tool {
             #[cfg(feature = "jvm-free")]
-            "GenotypeGVCFs" => crate::genotype_gvcfs_native::run(&parsed),
-            _ => crate::genomicsdb_import_native_cli::run(&parsed),
+            "GenotypeGVCFs" => crate::genotype_gvcfs::run(&parsed),
+            _ => crate::genomicsdb_import::run(&parsed),
         };
         return match result {
             Ok(()) => ExitCode::SUCCESS,
@@ -989,6 +1068,7 @@ mod picard {
 mod usage {
     use crate::copy_number_program_group::CopyNumberProgramGroup;
     use crate::coverage_analysis_program_group::CoverageAnalysisProgramGroup;
+    use crate::example_program_group::ExampleProgramGroup;
     use crate::flow_based_program_group::FlowBasedProgramGroup;
     use crate::methylation_program_group::MethylationProgramGroup;
     use crate::short_variant_discovery_program_group::ShortVariantDiscoveryProgramGroup;
@@ -1058,6 +1138,8 @@ mod usage {
         program!("FlagStat", DiagnosticsAndQCProgramGroup, Stable, "Accumulate flag statistics given a BAM file"),
         program!("PrintReadsHeader", ReadDataManipulationProgramGroup, Stable, "Print the header from a SAM/BAM/CRAM file"),
         program!("EvaluateInfoFieldConcordance", VariantEvaluationProgramGroup, Beta, "Evaluate concordance of info fields in an input VCF against a validated truth VCF"),
+        #[cfg(not(feature = "htsjdk-jni"))]
+        program!("MergeMutect2CallsWithMC3", VariantEvaluationProgramGroup, Experimental, "UNSUPPORTED.  FOR EVALUATION ONLY. Merge M2 calls with MC"),
         program!("ReferenceBlockConcordance", VariantEvaluationProgramGroup, Stable, "Evaluate GVCF reference block concordance of an input GVCF against a truth GVCF"),
         program!("AnnotateIntervals", CopyNumberProgramGroup, Stable, "Annotates intervals with GC content, mappability, and segmental-duplication content"),
         program!("PreprocessIntervals", IntervalsManipulationProgramGroup, Stable, "Prepares bins for coverage collection"),
@@ -1106,6 +1188,8 @@ mod usage {
         program!("GatherVcfsCloud", VariantManipulationProgramGroup, Stable, "Gathers multiple VCF files from a scatter operation into a single VCF file"),
         program!("TransferReadTags", ReadDataManipulationProgramGroup, Experimental, "Incorporate read tags in a SAM file to that of a matching SAM file"),
         program!("PostProcessReadsForRSEM", ReadDataManipulationProgramGroup, Beta, "Reorder reads before running RSEM"),
+        program!("HtsgetReader", ExampleProgramGroup, Experimental, "Download a file using htsget"),
+        program!("DownsampleByDuplicateSet", ReadDataManipulationProgramGroup, Beta, "Discard a set fraction of duplicate sets from a UMI-grouped bam"),
         program!("PrintDistantMates", ReadDataManipulationProgramGroup, Stable, "Unmaps reads with distant mates."),
         program!("CallCopyRatioSegments", CopyNumberProgramGroup, Stable, "Calls copy-ratio segments as amplified, deleted, or copy-number neutral"),
         program!("ConvertCountsToDepthFile", StructuralVariantDiscoveryProgramGroup, Experimental, "Converts *.counts.tsv to .rd.txt"),
@@ -1174,9 +1258,21 @@ mod usage {
         #[cfg(feature = "gkl-bgzf")]
         program!("Funcotator", VariantEvaluationProgramGroup, Stable, "Functional Annotator"),
         #[cfg(feature = "gkl-bgzf")]
+        program!("FuncotatorDataSourceDownloader", VariantEvaluationProgramGroup, Stable, "Data source downloader for Funcotator."),
+        #[cfg(feature = "gkl-bgzf")]
         program!("SVStratify", StructuralVariantDiscoveryProgramGroup, Beta, "Annotates variants by SV type, size, and reference tracks"),
         #[cfg(feature = "gkl-bgzf")]
         program!("CombineGVCFs", ShortVariantDiscoveryProgramGroup, Stable, "Merges one or more HaplotypeCaller GVCF files into a single GVCF with appropriate annotations"),
+        #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+        program!("ReblockGVCF", OtherProgramGroup, Stable, "Condenses homRef blocks in a single-sample GVCF"),
+        #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+        program!("HaplotypeCaller", ShortVariantDiscoveryProgramGroup, Stable, "Call germline SNPs and indels via local re-assembly of haplotypes"),
+        #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+        program!("FilterMutectCalls", VariantFilteringProgramGroup, Stable, "Filter somatic SNVs and indels called by Mutect2"),
+        #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+        program!("HaplotypeCallerSpark", ShortVariantDiscoveryProgramGroup, Beta, "HaplotypeCaller on Spark"),
+        #[cfg(all(feature = "gkl-bgzf", feature = "bwa-index", not(feature = "htsjdk-jni"), target_os = "linux", target_arch = "x86_64"))]
+        program!("ReadsPipelineSpark", ShortVariantDiscoveryProgramGroup, Beta, "Runs BWA (if specified), MarkDuplicates, BQSR, and HaplotypeCaller on unaligned or aligned reads to generate a VCF."),
         #[cfg(feature = "gkl-bgzf")]
         program!("GnarlyGenotyper", ShortVariantDiscoveryProgramGroup, Beta, "Perform \"quick and dirty\" joint genotyping on one or more samples pre-called with HaplotypeCaller"),
         program!("BaseRecalibrator", ReadDataManipulationProgramGroup, Stable, "Generates recalibration table for Base Quality Score Recalibration (BQSR)"),
@@ -1188,6 +1284,7 @@ mod usage {
         program!("GtfToBed", ShortVariantDiscoveryProgramGroup, Stable, "Gencode GTF to BED"),
         program!("CompareReferences", ReferenceProgramGroup, Experimental, "Display reference comparison as a tab-delimited table and summarize reference differences."),
         program!("CheckReferenceCompatibility", ReferenceProgramGroup, Experimental, "Check a BAM/VCF for compatibility against specified references."),
+        program!("FindBadGenomicKmersSpark", ReferenceProgramGroup, Beta, "Identifies sequences that occur at high frequency in a reference"),
         program!("GroundTruthScorer", FlowBasedProgramGroup, Experimental, "Score reads against a reference/ground truth"),
         program!("FlowFeatureMapper", FlowBasedProgramGroup, Experimental, "Map/find features in BAM file, output VCF. Initially mapping SNVs"),
         program!("AddFlowBaseQuality", FlowBasedProgramGroup, Experimental, "Add base quality attribute to reads in in the SAM/BAM/CRAM file"),
@@ -1204,6 +1301,12 @@ mod usage {
         program!("PileupSpark", CoverageAnalysisProgramGroup, Beta, "Prints read alignments in samtools pileup format"),
         program!("ExtractOriginalAlignmentRecordsByNameSpark", ReadDataManipulationProgramGroup, Beta, "Subsets reads by name"),
         program!("CalcMetadataSpark", DiagnosticsAndQCProgramGroup, Beta, "(Internal) Collects read metrics relevant to structural variant discovery"),
+        #[cfg(feature = "gkl-bgzf")]
+        program!("StructuralVariantDiscoverer", StructuralVariantDiscoveryProgramGroup, Beta, "(Internal) Examines aligned contigs from local assemblies and calls structural variants or their breakpoints"),
+        #[cfg(feature = "gkl-bgzf")]
+        program!("CpxVariantReInterpreterSpark", StructuralVariantDiscoveryProgramGroup, Beta, "(Internal) Tries to extract simple variants from a provided GATK-SV CPX.vcf"),
+        #[cfg(feature = "gkl-bgzf")]
+        program!("SvDiscoverFromLocalAssemblyContigAlignmentsSpark", StructuralVariantDiscoveryProgramGroup, Beta, "(Internal) Examines aligned contigs from local assemblies and calls structural variants or their breakpoints"),
         program!("ExtractSVEvidenceSpark", StructuralVariantDiscoveryProgramGroup, Beta, "(Internal) Extracts evidence of structural variations from reads"),
         program!("ApplyBQSRSpark", ReadDataManipulationProgramGroup, Beta, "Apply base quality score recalibration on Spark"),
         program!("BaseRecalibratorSpark", ReadDataManipulationProgramGroup, Beta, "Generate recalibration table for Base Quality Score Recalibration (BQSR) on Spark"),

@@ -215,6 +215,11 @@ impl GenotypeAlleleCounts {
 
     #[allow(non_snake_case)] // Same method name as the upstream Java class.
     pub fn log10CombinationCount(&self) -> Result<f64, String> {
+        #[cfg(feature = "native-genotypes")]
+        if self.ploidy <= i32::MAX as u32 {
+            return Ok(self.native_log10_combination_count(std::f64::consts::LOG10_E));
+        }
+        // The worker-only build also retains the original Java int range check.
         let ploidy_log = crate::genotype_math::factorial_log(self.ploidy)?;
         let allele_sum = self.ranks().sum(Some(&mut |i| {
             crate::genotype_math::factorial_log(self.pairs[i as usize].1)
@@ -222,8 +227,18 @@ impl GenotypeAlleleCounts {
         Ok((ploidy_log - allele_sum) * crate::genotype_math::log10_e()?)
     }
 
-    /// The embedded engine already has access to the pinned Commons Math.
-    /// Keep the factorial order of the worker-backed overload.
+    /// Each copy count is bounded by the ploidy. Sum over the distinct ranks
+    /// in the same order as the upstream IndexRange, then convert to log10.
+    #[cfg(feature = "native-genotypes")]
+    fn native_log10_combination_count(&self, log10_e: f64) -> f64 {
+        use commons_math::combinatorics::factorial_log;
+        let ploidy_log = factorial_log(self.ploidy);
+        let sum = self.sum_over_allele_indices_and_counts(|_, copies| factorial_log(copies));
+        (ploidy_log - sum) * log10_e
+    }
+
+    /// Keep the exact Java exception for a negative ploidy represented by
+    /// the signed-to-unsigned JNI conversion.
     #[allow(non_snake_case)]
     #[cfg(feature = "htsjdk-jni")]
     pub(crate) fn log10CombinationCountInProcess(
@@ -231,6 +246,9 @@ impl GenotypeAlleleCounts {
         env: &mut jni::JNIEnv,
         log10_e: f64,
     ) -> jni::errors::Result<f64> {
+        if self.ploidy <= i32::MAX as u32 {
+            return Ok(self.native_log10_combination_count(log10_e));
+        }
         fn factorial(env: &mut jni::JNIEnv, n: u32) -> jni::errors::Result<f64> {
             env.call_static_method(
                 "org/apache/commons/math3/util/CombinatoricsUtils",

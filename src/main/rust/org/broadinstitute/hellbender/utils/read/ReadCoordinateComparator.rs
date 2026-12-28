@@ -40,17 +40,33 @@ pub struct ReadCoordinateComparator {
 
 impl ReadCoordinateComparator {
     pub fn new(env: &mut JNIEnv, header: &JObject) -> HtsResult<Self> {
+        Self::withMethods(env, header, None)
+    }
+
+    // Preparation and sorting run in the same region. Reuse the SAM bindings
+    // already resolved there, never the per-record ReadData or its local refs.
+    pub(crate) fn withMethods(
+        env: &mut JNIEnv,
+        header: &JObject,
+        methods: Option<Methods>,
+    ) -> HtsResult<Self> {
         if header.is_null() {
             return Err(Failure(
                 3,
                 "java.lang.IllegalArgumentException: header must be non-null".into(),
             ));
         }
-        let methods = env.with_local_frame(48, Methods::new)?;
+        let methods = match methods {
+            Some(methods) => methods,
+            None => env.with_local_frame(48, Methods::new)?,
+        };
         Ok(Self {
             header: env.new_global_ref(header)?,
             methods,
         })
+    }
+    pub(crate) fn samMethods(&self) -> &Methods {
+        &self.methods
     }
     pub fn compare(&self, env: &mut JNIEnv, first: &JObject, second: &JObject) -> HtsResult<i32> {
         let header = self.header.as_obj();

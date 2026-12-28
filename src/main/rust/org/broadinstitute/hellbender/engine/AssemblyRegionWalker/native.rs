@@ -101,3 +101,68 @@ pub fn onStartup<'a, F>(
     };
     makeReadShards(intervals, assemblyRegionArgs, dictionary, readsSource)
 }
+
+use crate::{
+    assembly_region::ReadBackedAssemblyRegion,
+    assembly_region_evaluator::AssemblyRegionEvaluator,
+    assembly_region_iterator::AssemblyRegionIterator,
+    reads_downsampling_iterator_native::shared::ReadsDownsamplingIterator,
+    reference_context_native::ReferenceContext,
+};
+use rupicard_jdk::java::util::random::Random;
+use std::{cell::RefCell, rc::Rc, sync::Arc};
+
+/// One contig's lazy, transformed and filtered read stream. Use the original
+/// intervals for activity, even though the reader queried their padded union.
+/// Keep the same RNG across the optional per-shard sampler and the caller.
+#[allow(clippy::too_many_arguments)]
+pub fn processReadShard<'a, E: AssemblyRegionEvaluator<F>, F>(
+    intervals: &'a [SimpleInterval],
+    reads: impl Iterator<Item = HtsResult<SAMRecord>> + 'a,
+    header: &'a Arc<SAMFileHeader>,
+    reference: Option<&'a mut ReferenceContext>,
+    features: Option<&'a mut F>,
+    evaluator: E,
+    args: &'a AssemblyRegionArgumentCollection,
+    trackPileups: bool,
+    nonRandomDownsamplingMode: bool,
+    random: &'a RefCell<Random>,
+    mut beforeApply: impl FnMut(&ReadBackedAssemblyRegion<Rc<SAMRecord>>) -> HtsResult<()>,
+    mut apply: impl FnMut(
+        &mut ReadBackedAssemblyRegion<Rc<SAMRecord>>,
+        Option<&mut ReferenceContext>,
+        Option<&mut F>,
+    ) -> HtsResult<()>,
+    mut progress: impl FnMut(&SimpleInterval),
+) -> HtsResult<()> {
+    // Rc also lets the sampler track the last read even when it was
+    // discarded. A rejected read never enters the activity read cache.
+    let mut direct = Some(reads.map(|r| r.map(Rc::new)));
+    let mut sampled = match createDownsampler(args, header, nonRandomDownsamplingMode)? {
+        Some(sampler) => Some(ReadsDownsamplingIterator::new(
+            direct.take().expect("unsampled reads"),
+            sampler,
+            &mut random.borrow_mut(),
+        )?),
+        None => None,
+    };
+    let stream = std::iter::from_fn(move || match &mut sampled {
+        Some(iter) => iter.hasNext().then(|| iter.next(&mut random.borrow_mut())),
+        None => direct.as_mut()?.next(),
+    });
+    let mut iter = AssemblyRegionIterator::withReads(
+        intervals, stream, Arc::clone(header), reference, features, evaluator, args, trackPileups,
+    )?;
+    while iter.hasNext() {
+        // Fetch the next region before forceActive, logging, optional IGV
+        // output or a caller-side change to this region's read list.
+        let (mut region, reference, features) = iter.nextWithSources()?;
+        if args.forceActive {
+            region.setIsActive(true);
+        }
+        beforeApply(&region)?;
+        apply(&mut region, reference, features)?;
+        progress(region.getSpan());
+    }
+    Ok(())
+}

@@ -28,6 +28,10 @@ impl AssemblyRegionWalkerSpark {
     pub fn getDefaultReadFilters(&self) -> [&'static str; 2] {
         ["WellformedReadFilter", "MappedReadFilter"]
     }
+    /// Hand off the completed plan without copying every shard.
+    pub(crate) fn takeIntervalShards(&mut self) -> Vec<ShardBoundary> {
+        std::mem::take(&mut self.intervalShards)
+    }
     pub fn intervalShards(&self) -> &[ShardBoundary] {
         &self.intervalShards
     }

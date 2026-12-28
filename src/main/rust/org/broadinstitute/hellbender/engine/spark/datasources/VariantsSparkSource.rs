@@ -27,6 +27,25 @@ impl VariantsSparkSource {
         Ok((reader, header))
     }
 
+    /// Full-context projection for a whole local VCF. Keep the parsed header
+    /// with these records so an output writer need not reopen the file.
+    #[cfg(feature = "gkl-bgzf")]
+    pub(crate) fn getParallelVariantContextsWithHeader(
+        vcf: &str,
+    ) -> HtsResult<(Vec<ruhtsjdk::htsjdk::variant::variantcontext::VariantContext>, VCFHeader)> {
+        let spec = HtsPath::new(vcf).map_err(user)?;
+        if !spec.toPath().map_err(user)?.exists() {
+            return Err(Failure(3,format!("java.lang.RuntimeException: java.io.FileNotFoundException: File {vcf} does not exist")));
+        }
+        let (mut reader, header) = Self::getHeader(vcf)?;
+        let records = reader.iterator().map_err(user)?
+            .map(|item| item.map_err(user)).collect::<HtsResult<Vec<_>>>();
+        let closed = reader.close().map_err(user);
+        let records = records?;
+        closed?;
+        Ok((records, header))
+    }
+
     pub(crate) fn getParallelVariantContexts(
         vcf: &str,
         intervals: Option<&[SimpleInterval]>,

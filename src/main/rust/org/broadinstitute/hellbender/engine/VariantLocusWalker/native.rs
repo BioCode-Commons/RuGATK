@@ -8,6 +8,7 @@ use crate::{
     genomicsdb_options::GenomicsDBOptions,
     simple_interval::SimpleInterval,
 };
+use ruhtsjdk::htsjdk::samtools::SAMSequenceDictionary;
 use ruhtsjdk::htsjdk::variant::variantcontext::VariantContext;
 use ruhtsjdk::htsjdk::variant::vcf::{VCFHeader, VCFIteratorBuilder};
 use std::path::Path;
@@ -63,10 +64,44 @@ impl VariantLocusWalker {
         Ok(Self { driving: DrivingVariants::Local(local::LocalVCF::open(name, limited)?) })
     }
 
+    /// FeatureDataSource.getSequenceDictionary uses an index only when the
+    /// header is missing contigs. Do not add inferred contig lines to the VCF.
+    pub(crate) fn getSequenceDictionaryForDrivingVariants(
+        &self, header: &VCFHeader,
+    ) -> HtsResult<Option<SAMSequenceDictionary>> {
+        let dictionary = header.getSequenceDictionary().map_err(|e| Failure(3, e.to_string()))?;
+        let indexed = match &self.driving {
+            DrivingVariants::Local(reader) => reader.indexed.then_some(&reader.input),
+            DrivingVariants::GenomicsDB(_) => None,
+        };
+        crate::feature_data_source_native::variant_track::dictionaryForVariants(dictionary, indexed)
+    }
+
+    /// VariantLocusWalker.onStartup runs this after GATKTool.onStartup.
+    /// An empty interval set clears the restriction, even with an explicit -L.
+    pub(crate) fn setIntervalsForTraversal(&self, ranges: &[SimpleInterval]) -> HtsResult<()> {
+        if !ranges.is_empty() {
+            if let DrivingVariants::Local(reader) = &self.driving {
+                reader.requireRandomAccess("traversal by intervals")?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn close(self) -> HtsResult<()> {
         match self.driving {
             DrivingVariants::GenomicsDB(_) => Ok(()),
             DrivingVariants::Local(reader) => reader.close(),
+        }
+    }
+
+    /// A local reader owns the header for its entire traversal. In a database
+    /// query the first partition stream is short-lived, so retain its header.
+    pub(crate) fn headerForTraversal(&self) -> HtsResult<std::borrow::Cow<'_, VCFHeader>> {
+        use std::borrow::Cow;
+        match &self.driving {
+            DrivingVariants::Local(reader) => Ok(Cow::Borrowed(&reader.header)),
+            DrivingVariants::GenomicsDB(_) => self.getHeaderForVariants().map(Cow::Owned),
         }
     }
 
@@ -150,8 +185,13 @@ impl VariantLocusWalker {
         let db = match &self.driving {
             DrivingVariants::GenomicsDB(db) => db,
             DrivingVariants::Local(reader) => {
+                // The callback owns the record and borrows its location. Keep
+                // the contig for the run instead of cloning it at each site.
+                let mut contig = String::new();
                 return reader.traverseByVariantOwned(intervals, |vc, header| {
-                    let contig = vc.getContig().to_owned();
+                    if contig != vc.getContig() {
+                        vc.getContig().clone_into(&mut contig);
+                    }
                     let loc = Location { contig: &contig, start: vc.getStart(), end: vc.getEnd() };
                     apply(loc, Some(vc), header)
                 });
@@ -171,28 +211,60 @@ impl VariantLocusWalker {
                 Ok((config, contig, lo, hi, previous))
             })
         });
+        // FeatureIntervalIterator.next obtains the next novel feature before
+        // dispatching the current one. This is in addition to codec lookahead.
+        // The unbounded iterator has no FeatureIntervalIterator wrapper.
+        let mut emit = |contig: &str, record: Record, header: &VCFHeader| -> HtsResult<()> {
+            let (chrom, start, end) = record.coordinates(contig);
+            SimpleInterval::validatePositions(Some(chrom), start, end)
+                .map_err(|e| Failure(3, e.to_string()))?;
+            let actual = (chrom != contig).then(|| chrom.to_owned());
+            let loc = Location { contig: actual.as_deref().unwrap_or(contig), start, end };
+            let variant = match record {
+                Record::Variant(vc) => Some(*vc),
+                Record::Reference(_) => None,
+            };
+            apply(loc, variant, header)
+        };
+        let mut carry: Option<(&str, Record, std::sync::Arc<VCFHeader>)> = None;
+        // A whole-workspace traversal and a single interval query visit
+        // each partition at most once. Avoid retaining metadata in both.
+        let mut cache = (intervals.len() > 1)
+            .then(rugatk_genomicsdb::genomicsdb::query_metadata::QueryMetadataCache::default);
         for query in whole.chain(queries) {
             let (config, contig, lo, hi, previous) = query?;
-            reference_blocks::visit(config, contig, lo, hi, bcf, |record, header| {
-                let (start, end, variant) = match record {
-                    Record::Variant(vc) => (vc.getStart(), vc.getEnd(), Some(*vc)),
-                    Record::Reference(span) => (span.start, span.end, None),
-                };
-                let chrom = variant.as_ref().map_or(contig, |vc| vc.getContig());
-                if previous.is_some_and(|last| {
-                    last.getContig() == chrom && last.getStart() <= end && last.getEnd() >= start
-                }) {
-                    return Ok(());
+            let mut pending = None;
+            let header = reference_blocks::visit(config, contig, lo, hi, bcf, cache.as_mut(), |record, header| {
+                if intervals.is_empty() {
+                    return emit(contig, record, header);
                 }
-                SimpleInterval::validatePositions(Some(chrom), start, end)
-                    .map_err(|e| Failure(3, e.to_string()))?;
-                // A gendb stream is bound to the requested contig.
-                if chrom != contig {
-                    let actual = chrom.to_owned();
-                    return apply(Location { contig: &actual, start, end }, variant, header);
+                if previous.is_some() {
+                    let (chrom, start, end) = record.coordinates(contig);
+                    // Java constructs the overlap interval before suppressing
+                    // duplicate features, including the first row of a shard.
+                    SimpleInterval::validatePositions(Some(chrom), start, end)
+                        .map_err(|e| Failure(3, e.to_string()))?;
+                    if !crate::feature_interval_iterator_native::featureIsNovel(
+                        previous, chrom, start, end,
+                    ) {
+                        return Ok(());
+                    }
                 }
-                apply(Location { contig, start, end }, variant, header)
+                if let Some(prior) = pending.replace(record) {
+                    emit(contig, prior, header)?;
+                } else if let Some((prior_contig, prior, prior_header)) = carry.take() {
+                    emit(prior_contig, prior, &prior_header)?;
+                }
+                Ok(())
             })?;
+            // Move only the last record and its shared header. An empty
+            // partition must leave any earlier pending record untouched.
+            if let Some(last) = pending {
+                carry = Some((contig, last, header));
+            }
+        }
+        if let Some((contig, last, header)) = carry {
+            emit(contig, last, &header)?;
         }
         Ok(())
     }

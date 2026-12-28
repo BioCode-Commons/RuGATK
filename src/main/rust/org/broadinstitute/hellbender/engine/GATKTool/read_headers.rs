@@ -4,20 +4,23 @@
 use crate::{
     failure::{Failure, HtsResult},
     gatk_tool_native::{createHeaderMerger, initialize_reference, sequences},
+    queryname_sam::scalarGATKPath,
+    read_input_argument_collection_native::{self as read_args, ReadInputArgumentCollection},
     read_walker_native::{setReadTraversalBounds, ARGS},
+    required_read_input_argument_collection_native::{readFilesNames, RequiredReadInputArgumentCollection},
     sequence_dictionary_utils::validateDictionaries,
 };
 use ruhtsjdk::htsjdk::{
     io::{HtsPath, IOPath},
     samtools::{
         util::IOUtil, SAMFileHeader, SAMSequenceDictionary, SAMSequenceRecord, SamInputResource,
-        SamReader, SamReaderFactory, SamReaderFactoryOption, ValidationStringency,
+        SamReader, SamReaderFactory, SamReaderFactoryOption,
     },
 };
 use rupicard_barclay::argparser::command_line_argument_parser::{
     ArgumentSpec, CommandLineArgumentParser, ParsedArguments,
 };
-use std::{ffi::OsString, fmt::Display, process::ExitCode};
+use std::{ffi::OsString, fmt::{self, Display}, io::Write, process::ExitCode};
 
 fn user_error(reason: impl Display) -> Failure {
     Failure(2, reason.to_string())
@@ -26,17 +29,43 @@ fn runtime(reason: impl Display) -> Failure {
     Failure(3, reason.to_string())
 }
 
-type HeaderAction = fn(&SAMFileHeader, &str, &ParsedArguments<'_>) -> HtsResult<()>;
+/// Barclay treats an untagged scalar "null" as an explicitly set null
+/// object. Defer dereferencing the output until the command starts writing.
+pub(crate) struct HeaderOutput<'a> {
+    raw: Option<&'a str>,
+    tag: Option<&'a str>,
+}
+
+impl HeaderOutput<'_> {
+    pub(crate) fn getOutputStream(&self, field: &str) -> HtsResult<Box<dyn Write + Send>> {
+        let raw = self.raw.ok_or_else(|| runtime(format!(
+            r#"java.lang.NullPointerException: Cannot invoke "org.broadinstitute.hellbender.engine.GATKPath.getOutputStream()" because "this.{field}" is null"#
+        )))?;
+        let path = HtsPath::new(raw).map_err(user_error)?;
+        path.getOutputStream().map_err(|e| runtime(format!("{}: {}", e.className(), e.getMessage())))
+    }
+}
+
+impl Display for HeaderOutput<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str(self.raw.unwrap_or("null"))?;
+        if let Some(tag) = self.tag { write!(out, ":{tag}")?; }
+        Ok(())
+    }
+}
+
+type HeaderAction = fn(&SAMFileHeader, &HeaderOutput<'_>, &ParsedArguments<'_>) -> HtsResult<()>;
 
 fn run(args: &ParsedArguments<'_>, action: HeaderAction) -> HtsResult<()> {
-    let output = args.get("output").ok_or_else(|| {
-        Failure(
-            1,
-            "Argument output was missing: Argument 'output' is required".into(),
-        )
-    })?;
-    let reference = args
-        .get("reference")
+    if !args.has("output") {
+        return Err(Failure(1, "Argument output was missing: Argument 'output' is required".into()));
+    }
+    let output = HeaderOutput {
+        raw: scalarGATKPath(args, "output"),
+        tag: args.tags("output").first().and_then(Option::as_deref),
+    };
+    let reads = RequiredReadInputArgumentCollection::new(args)?;
+    let reference = scalarGATKPath(args, "reference")
         .map(HtsPath::new)
         .transpose()
         .map_err(user_error)?;
@@ -46,27 +75,12 @@ fn run(args: &ParsedArguments<'_>, action: HeaderAction) -> HtsResult<()> {
         .transpose()
         .map_err(user_error)?;
     let ref_dict = ref_path.map(initialize_reference).transpose()?;
-    let paths = args
-        .values("input")
-        .iter()
-        .map(|s| HtsPath::new(s).map_err(user_error))
-        .collect::<HtsResult<Vec<_>>>()?;
-    let indices = args.values("read-index");
-    let has_cram = paths.iter().any(IOPath::isCram);
+    let has_cram = reads.getReadPathSpecifiers().iter().any(|input| input.path.isCram());
     let mut factory = SamReaderFactory::makeDefault();
-    factory.setValidationStringency(
-        match args.get("read-validation-stringency").unwrap_or("SILENT") {
-            "SILENT" => ValidationStringency::SILENT,
-            "LENIENT" => ValidationStringency::LENIENT,
-            "STRICT" => ValidationStringency::STRICT,
-            mode => {
-                return Err(Failure(
-                    1,
-                    format!("Invalid read validation stringency: {mode}"),
-                ))
-            }
-        },
-    );
+    let stringency = reads.getReadValidationStringency();
+    if let Some(mode) = stringency {
+        factory.setValidationStringency(mode);
+    }
     if let Some(reference) = ref_path {
         factory.referenceSequence(reference).map_err(user_error)?;
     } else if has_cram {
@@ -76,6 +90,10 @@ fn run(args: &ParsedArguments<'_>, action: HeaderAction) -> HtsResult<()> {
     if bounded && args.get("disable-bam-index-caching") != Some("true") {
         factory.enable([SamReaderFactoryOption::CACHE_FILE_BASED_INDEXES]);
     }
+    // GATKTool converts all read specifiers and then all index specifiers
+    // before ReadsPathDataSource checks the counts or opens the first file.
+    let paths = reads.getReadPaths()?;
+    let indices = reads.getReadIndexPaths()?.unwrap_or_default();
     if !indices.is_empty() && paths.len() != indices.len() {
         return Err(user_error(format!(
             "Must have the same number of BAM/CRAM/SAM paths and indices. Saw {} BAM/CRAM/SAMs but {} indices",
@@ -83,18 +101,21 @@ fn run(args: &ParsedArguments<'_>, action: HeaderAction) -> HtsResult<()> {
         )));
     }
     let mut headers = Vec::with_capacity(paths.len());
-    for (i, resource) in paths.iter().enumerate() {
-        let path = resource.toPath().map_err(user_error)?;
+    for (i, path) in paths.into_iter().enumerate() {
         IOUtil::assertFileIsReadable(path).map_err(|e| {
             user_error(format!(
                 "Couldn't read file. Error was: {} with exception: {e}",
                 path.display()
             ))
         })?;
-        let mut reader = if let Some(index) = indices.get(i) {
+        // Keep a cleared policy distinct from the default. As in ReadWalker,
+        // an unreadable input fails before a null policy reaches the decoder.
+        if stringency.is_none() {
+            return Err(runtime("java.lang.IllegalArgumentException: null validationStringency not allowed"));
+        }
+        let mut reader = if let Some(&index) = indices.get(i) {
             let mut source = SamInputResource::ofPath(path);
-            let index = HtsPath::new(index).map_err(user_error)?;
-            source.indexPath(index.toPath().map_err(user_error)?);
+            source.indexPath(index);
             factory.openResource(source)
         } else {
             factory.openPath(path)
@@ -132,7 +153,47 @@ fn run(args: &ParsedArguments<'_>, action: HeaderAction) -> HtsResult<()> {
             validateDictionaries("reference", reference, "reads", &reads, has_cram)?;
         }
     }
-    action(header, output, args)
+    action(header, &output, args)
+}
+
+pub(crate) fn execute(
+    args: &[String],
+    extra: &[ArgumentSpec<'static>],
+    action: HeaderAction,
+) -> HtsResult<()> {
+    let mut specs = ARGS
+        .iter()
+        .copied()
+        .filter(|s| {
+            !matches!(
+                s.name,
+                "read-filter"
+                    | "inverted-read-filter"
+                    | "disable-read-filter"
+                    | "disable-tool-default-read-filters"
+                    | "minimum-mapping-quality"
+                    | "maximum-mapping-quality"
+            )
+        })
+        .collect::<Vec<_>>();
+    for spec in &mut specs {
+        match spec.name {
+            "input" => *spec = readFilesNames,
+            "read-index" => *spec = read_args::readIndices,
+            "read-validation-stringency" => *spec = read_args::readValidationStringency,
+            "reference" => spec.taggable = true,
+            "output" => {
+                spec.taggable = true;
+                spec.required = true;
+            }
+            _ => {}
+        }
+    }
+    specs.extend_from_slice(extra);
+    let parsed = CommandLineArgumentParser::new(&specs)
+        .parseArguments(args)
+        .map_err(|e| Failure(1, e.to_string()))?;
+    run(&parsed, action)
 }
 
 pub(crate) fn run_os(
@@ -140,7 +201,7 @@ pub(crate) fn run_os(
     extra: &[ArgumentSpec<'static>],
     action: HeaderAction,
 ) -> ExitCode {
-    let execute = || -> HtsResult<()> {
+    let from_os = || -> HtsResult<()> {
         let args = argv
             .iter()
             .map(|s| {
@@ -149,33 +210,9 @@ pub(crate) fn run_os(
                     .ok_or_else(|| user_error("Non-UTF-8 argument"))
             })
             .collect::<HtsResult<Vec<_>>>()?;
-        let mut specs = ARGS
-            .iter()
-            .copied()
-            .filter(|s| {
-                !matches!(
-                    s.name,
-                    "read-filter"
-                        | "inverted-read-filter"
-                        | "disable-read-filter"
-                        | "disable-tool-default-read-filters"
-                        | "minimum-mapping-quality"
-                        | "maximum-mapping-quality"
-                )
-            })
-            .collect::<Vec<_>>();
-        for spec in &mut specs {
-            if spec.name == "output" {
-                spec.required = true;
-            }
-        }
-        specs.extend_from_slice(extra);
-        let parsed = CommandLineArgumentParser::new(&specs)
-            .parseArguments(&args)
-            .map_err(|e| Failure(1, e.to_string()))?;
-        run(&parsed, action)
+        execute(&args, extra, action)
     };
-    match execute() {
+    match from_os() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             if matches!(error.0, 1 | 2) {

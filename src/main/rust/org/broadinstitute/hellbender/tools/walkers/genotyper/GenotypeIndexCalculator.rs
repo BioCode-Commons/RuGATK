@@ -159,8 +159,6 @@ pub fn computeMaxAcceptableAlleleCount(
     ploidy: i32,
     max_genotype_count: i32,
 ) -> Result<i32, String> {
-    #[cfg(not(feature = "jvm-free"))]
-    use crate::genotype_math::{binomial_log, factorial_log, unary_double};
     if ploidy < 0 {
         return Err(format!(
             "java.lang.IllegalArgumentException: negative ploidy {ploidy}"
@@ -169,54 +167,74 @@ pub fn computeMaxAcceptableAlleleCount(
     if ploidy == 1 {
         return Ok(max_genotype_count);
     }
+    #[cfg(feature = "jvm-free")]
+    return native_max_alleles(ploidy, max_genotype_count);
+
     #[cfg(not(feature = "jvm-free"))]
-    let (log_limit, x) = {
+    {
+        use crate::genotype_math::{binomial_log, factorial_log, unary_double};
+        // The HC worker already links the same JDK and Commons Math ports
+        // as the JVM-free path on x86-64. Keep the Java exception path for
+        // invalid inputs and any count the native implementation rejects.
+        #[cfg(all(feature = "native-genotypes", target_arch = "x86_64"))]
+        if ploidy > 1 && max_genotype_count > 0 {
+            if let Ok(count) = native_max_alleles(ploidy, max_genotype_count) {
+                return Ok(count);
+            }
+        }
         let log_limit = unary_double("log", f64::from(max_genotype_count))?;
         let x = unary_double(
             "exp",
             (factorial_log(ploidy as u32)? + log_limit) / f64::from(ploidy),
         )?;
-        (log_limit, x)
-    };
-    #[cfg(feature = "jvm-free")]
-    let (log_limit, x) = {
-        // A nonpositive budget starts at allele count zero. As the search
-        // descends, Commons Math first rejects n = -1 (not a negative k).
-        // Zero ploidy with log(1) / 0 reaches the same check via NaN.
-        if max_genotype_count <= 0 || (ploidy == 0 && max_genotype_count == 1) {
-            return Err("org.apache.commons.math3.exception.NotPositiveException: must have n >= 0 for binomial coefficient (n, k), got n = -1".into());
-        }
-        let value = f64::from(max_genotype_count);
-        #[cfg(target_arch = "x86_64")]
-        let log_limit = rupicard_jdk::java::lang::math::log_with_reciprocal(
-            value,
-            crate::math_utils_native::reciprocalEstimate,
-        );
-        #[cfg(not(target_arch = "x86_64"))]
-        let log_limit = value.ln();
-        let x = commons_math::special::fast_exp_35(
-            (commons_math::combinatorics::factorial_log(ploidy as u32) + log_limit)
-                / f64::from(ploidy),
-        );
-        (log_limit, x)
-    };
-    // Rust's saturating float-to-int cast matches Java d2i, including NaN.
-    #[cfg(not(feature = "jvm-free"))]
-    let (lower, mut a) = (
-        unary_double("floor", x)? as i32,
-        unary_double("ceil", x)? as i32,
+        search_max_alleles(
+            ploidy,
+            log_limit,
+            unary_double("floor", x)? as i32,
+            unary_double("ceil", x)? as i32,
+            binomial_log,
+        )
+    }
+}
+
+#[cfg(any(feature = "jvm-free", all(feature = "native-genotypes", target_arch = "x86_64")))]
+fn native_max_alleles(ploidy: i32, max_genotype_count: i32) -> Result<i32, String> {
+    // A nonpositive budget starts at allele count zero. As the search
+    // descends, Commons Math first rejects n = -1 (not a negative k).
+    // Zero ploidy with log(1) / 0 reaches the same check via NaN.
+    if max_genotype_count <= 0 || (ploidy == 0 && max_genotype_count == 1) {
+        return Err("org.apache.commons.math3.exception.NotPositiveException: must have n >= 0 for binomial coefficient (n, k), got n = -1".into());
+    }
+    let value = f64::from(max_genotype_count);
+    #[cfg(target_arch = "x86_64")]
+    let log_limit = rupicard_jdk::java::lang::math::log_with_reciprocal(
+        value,
+        crate::math_utils_native::reciprocalEstimate,
     );
-    #[cfg(feature = "jvm-free")]
-    let (lower, mut a) = (x.floor() as i32, x.ceil() as i32);
+    #[cfg(not(target_arch = "x86_64"))]
+    let log_limit = value.ln();
+    let x = commons_math::special::fast_exp_35(
+        (commons_math::combinatorics::factorial_log(ploidy as u32) + log_limit)
+            / f64::from(ploidy),
+    );
+    // Rust's saturating float-to-int cast matches Java d2i, including NaN.
+    search_max_alleles(ploidy, log_limit, x.floor() as i32, x.ceil() as i32, |n, k| {
+        commons_math::combinatorics::binomial_coefficient_log(n, k)
+            .map_err(|e| format!("binomialCoefficientLog({n}, {k}): {e:?}"))
+    })
+}
+
+fn search_max_alleles(
+    ploidy: i32,
+    log_limit: f64,
+    lower: i32,
+    mut a: i32,
+    binomial_log: impl Fn(i32, i32) -> Result<f64, String>,
+) -> Result<i32, String> {
     let lower = lower.wrapping_sub(ploidy).wrapping_sub(1);
     while a >= lower {
         let (n, k) = binomial_args(ploidy, a);
-        #[cfg(not(feature = "jvm-free"))]
-        let log_count = binomial_log(n, k)?;
-        #[cfg(feature = "jvm-free")]
-        let log_count = commons_math::combinatorics::binomial_coefficient_log(n, k)
-            .map_err(|e| format!("binomialCoefficientLog({n}, {k}): {e:?}"))?;
-        if log_limit >= log_count {
+        if log_limit >= binomial_log(n, k)? {
             return Ok(a);
         }
         a = a.wrapping_sub(1);

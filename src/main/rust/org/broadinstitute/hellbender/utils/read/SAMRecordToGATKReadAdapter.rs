@@ -110,6 +110,8 @@ pub(crate) struct Methods {
     byte_array_class: std::cell::OnceCell<GlobalRef>,
     optical_tag: std::cell::OnceCell<(JMethodID, GlobalRef)>,
     original_qualities_tag: std::cell::OnceCell<(JMethodID, GlobalRef)>,
+    insertion_qualities_tag: std::cell::OnceCell<(JMethodID, GlobalRef)>,
+    deletion_qualities_tag: std::cell::OnceCell<(JMethodID, GlobalRef)>,
     set_base_qualities: std::cell::OnceCell<JMethodID>,
     string_empty: std::cell::OnceCell<JMethodID>,
     fastq_to_phred: std::cell::OnceCell<(jni::objects::JStaticMethodID, GlobalRef)>,
@@ -152,6 +154,8 @@ impl Methods {
             byte_array_class: std::cell::OnceCell::new(),
             optical_tag: std::cell::OnceCell::new(),
             original_qualities_tag: std::cell::OnceCell::new(),
+            insertion_qualities_tag: std::cell::OnceCell::new(),
+            deletion_qualities_tag: std::cell::OnceCell::new(),
             set_base_qualities: std::cell::OnceCell::new(),
             string_empty: std::cell::OnceCell::new(),
             fastq_to_phred: std::cell::OnceCell::new(),
@@ -1121,13 +1125,15 @@ impl<'a, 'j, 'r> Attributes<'a, 'j, 'r> {
     }
 
     fn attributeValue(&mut self, name: &str) -> HtsResult<JObject<'j>> {
-        // Optical duplicate, original quality and edit distance use fixed tags.
-        // Cache its JNI binding for this traversal only. Attribute values still
-        // come from each record via the original virtual getAttribute(String).
+        // Cache each fixed tag's JNI binding for this traversal only.
+        // Attribute values still come from the original virtual
+        // getAttribute(String) on the current record.
         if let Some(binding) = self.methods.and_then(|methods| match name {
             "NM" => Some(&methods.edit_distance_tag),
             "OD" => Some(&methods.optical_tag),
             "OQ" => Some(&methods.original_qualities_tag),
+            "BI" => Some(&methods.insertion_qualities_tag),
+            "BD" => Some(&methods.deletion_qualities_tag),
             _ => None,
         }) {
             if binding.get().is_none() {

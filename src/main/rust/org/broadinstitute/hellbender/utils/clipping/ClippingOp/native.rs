@@ -40,6 +40,10 @@ use ruhtsjdk::htsjdk::samtools::{
 };
 
 pub(crate) fn elements(cigar: &Cigar) -> Vec<Element> {
+    iterElements(cigar).collect()
+}
+
+pub(crate) fn iterElements(cigar: &Cigar) -> impl ExactSizeIterator<Item = Element> + '_ {
     cigar.getCigarElements().iter().map(|e| {
         let op = e.getOperator();
         Element {
@@ -48,7 +52,7 @@ pub(crate) fn elements(cigar: &Cigar) -> Vec<Element> {
             consumes_read_bases: op.consumesReadBases(),
             consumes_reference_bases: op.consumesReferenceBases(),
         }
-    }).collect()
+    })
 }
 
 pub(crate) fn converted(result: HtsResult<Vec<Element>>) -> HtsResult<Cigar> {
@@ -135,19 +139,32 @@ fn baseIndelQualities(read: &mut SAMRecord, start: usize, length: usize) -> HtsR
     {
         return Ok(());
     }
-    for tag in ["BI", "BD"] {
-        let text = read.getStringAttribute(tag).map_err(|e| exception(e.className(), e))?;
-        let q = SAMUtils::fastqToPhred(text).map_err(|e| exception(e.className(), e))?;
-        let value = if let Some(values) = q {
-            let clipped = values.get(start..start + length)
-                .ok_or_else(|| exception("java.lang.ArrayIndexOutOfBoundsException", format!(
-                    "arraycopy: last source index {} out of bounds for byte[{}]", start + length, values.len()
-                )))?;
-            SAMUtils::phredToFastq(clipped).map_err(|e| exception(e.className(), e))?.unwrap_or_default()
-        } else {
+    let clipped = |tag: &'static str| -> HtsResult<String> {
+        let Some(text) = crate::read_utils_native::getQualityTagAsString(read, tag)? else {
             // ReadUtils.DEFAULT_INSERTION_DELETION_QUAL is Q45.
-            "N".repeat(length)
+            return Ok("N".repeat(length));
         };
+        let end = start + length;
+        let beyond = |n: usize| {
+            exception("java.lang.ArrayIndexOutOfBoundsException", format!(
+                "arraycopy: last source index {end} out of bounds for byte[{n}]"
+            ))
+        };
+        // On printable FASTQ bytes encoding reverses decoding exactly.
+        // Check the entire original value, including any discarded ends.
+        if text.as_bytes().iter().all(|b| (33..=126).contains(b)) {
+            return text.get(start..end).map(str::to_owned).ok_or_else(|| beyond(text.len()));
+        }
+        let values = SAMUtils::fastqToPhred(text.as_ref())
+            .map_err(|e| exception(e.className(), e))?.unwrap_or_default();
+        let range = values.get(start..end).ok_or_else(|| beyond(values.len()))?;
+        Ok(SAMUtils::phredToFastq(range)
+            .map_err(|e| exception(e.className(), e))?.unwrap_or_default())
+    };
+    // Match ClippingOp: read both inputs before updating either attribute.
+    let ins = clipped("BI")?;
+    let del = clipped("BD")?;
+    for (tag, value) in [("BI", ins), ("BD", del)] {
         read.setAttribute(tag, Some(SAMTagValue::String(value)))
             .map_err(|e| exception(e.className(), e))?;
     }

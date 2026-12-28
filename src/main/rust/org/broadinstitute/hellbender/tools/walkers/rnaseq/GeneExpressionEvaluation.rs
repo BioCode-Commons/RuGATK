@@ -397,10 +397,6 @@ fn execute(args:&ParsedArguments<'_>)->HtsResult<()> {
     }
     let mut min = integer(args,"minimum-mapping-quality",10)?;
     if args.get("multi-map-method")==Some("EQUAL") {min = 0;}
-    if args.values("disable-read-filter").iter().any(|x|x=="MappingQualityReadFilter") {
-        crate::read_walker_native::filter_options::native::warning(
-            "Values were supplied for (MappingQualityReadFilter) that is also disabled");
-    }
     let mut state = None;
     traverse_with_mapping_quality(args,DEFAULT_FILTERS,
         |header| GeneExpressionEvaluation::onTraversalStart(args,header,min).map(Some),

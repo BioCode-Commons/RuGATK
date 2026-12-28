@@ -3,6 +3,70 @@
 //! global offsets; no conversion belongs on the workspace partition path.
 #![allow(non_snake_case)]
 
+// Keep one set of rules for the parsed arguments and the transitional
+// adapters. Error translation belongs to the caller.
+pub(crate) mod validation {
+    pub(crate) fn assertVariantPathsOrSampleNameFileWasSpecified(
+        variantPaths: &[String], hasMap: bool, getIntervalsFromExistingWorkspace: bool,
+    ) -> Result<(), &'static str> {
+        if variantPaths.is_empty() && !hasMap && !getIntervalsFromExistingWorkspace {
+            return Err("One of --variant or --sample-name-map must be specified");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn assertOverwriteWorkspaceAndIncrementalImportMutuallyExclusive(
+        overwriteExistingWorkspace: bool, doIncrementalImport: bool,
+    ) -> Result<(), &'static str> {
+        if overwriteExistingWorkspace && doIncrementalImport {
+            return Err("overwrite-existing-genomicsdb-workspace cannot be set to true when genomicsdb-update-workspace-path is set");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn assertAvoidNioConditionsAreValid(
+        avoidNio: bool, bypassFeatureReader: bool, headerOverride: bool,
+    ) -> Result<(), (&'static str, &'static str)> {
+        if !avoidNio {
+            return Ok(());
+        }
+        let missing = match (bypassFeatureReader, headerOverride) {
+            (true, true) => return Ok(()),
+            (false, false) => "bypass-feature-reader and header",
+            (false, true) => "bypass-feature-reader",
+            (true, false) => "header",
+        };
+        Err((missing, "If --avoid-nio is set then --bypass-feature-reader and --header must also be specified."))
+    }
+
+    pub(crate) fn assertGVCFHasOnlyOneSample(variantPath: &str, n: i32) -> Result<(), String> {
+        if n != 1 {
+            return Err(format!("Input GVCF: {variantPath} was expected to contain a single sample but actually contained {n} samples."));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "native-import-cli")]
+pub use crate::genomicsdb_import_native_cli::run;
+
+#[cfg(feature = "jvm-free")]
+pub(crate) fn initializeIntervalsFromDictionary(
+    args: &crate::joint_arguments::JointArguments,
+    dictionary: &ruhtsjdk::htsjdk::samtools::SAMSequenceDictionary,
+    mergeInputIntervals: bool,
+) -> crate::failure::HtsResult<Vec<(String, i32, i32)>> {
+    use crate::failure::Failure;
+    if args.values("intervals").is_empty() && args.values("exclude-intervals").is_empty() {
+        return Err(Failure(2, "No intervals specified".into()));
+    }
+    let intervals = args.traversal_intervals(dictionary, mergeInputIntervals)?;
+    Ok(intervals.into_iter().map(|interval| {
+        (interval.getContig().to_owned(), interval.getStart(), interval.getEnd())
+    }).collect())
+}
+
+#[cfg(feature = "htsjdk-jni")]
 use crate::{
     bucket_utils::getPrefetchingWrapperForBuffer,
     gatk_genomicsdb_utils::{
@@ -14,15 +78,18 @@ use crate::{
     sample_name_map::SampleNameMap,
     simple_interval::SimpleInterval,
 };
+#[cfg(feature = "htsjdk-jni")]
 pub use crate::{
     gatk_genomicsdb_utils::{genomicsDBApppendPaths, genomicsDBGetAbsolutePath},
     io_utils::appendPathToDir,
 };
+#[cfg(feature = "htsjdk-jni")]
 use jni::{
     objects::{JLongArray, JObject, JObjectArray},
     JNIEnv,
 };
 
+#[cfg(feature = "htsjdk-jni")]
 pub struct HeaderInputs<'a> {
     pub variantPaths: &'a [String],
     pub sampleNameMapFile: Option<&'a str>,
@@ -37,14 +104,18 @@ pub struct HeaderInputs<'a> {
     pub addOutputVCFCommandLine: bool,
     pub command: &'a str,
 }
+#[cfg(feature = "htsjdk-jni")]
 pub struct HeaderMappings<'j> {
     pub sampleNameMap: Option<SampleNameMap>,
     pub mergedHeaderLines: JObject<'j>,
     pub mergedHeaderSequenceDictionary: JObject<'j>,
 }
+#[cfg(feature = "htsjdk-jni")]
 const USER: &str = "org.broadinstitute.hellbender.exceptions.UserException";
+#[cfg(feature = "htsjdk-jni")]
 const MISSING: &str = "org.broadinstitute.barclay.argparser.CommandLineException$MissingArgument";
 
+#[cfg(feature = "htsjdk-jni")]
 fn site(method: &'static str, line: i32) -> Site {
     Site::new(
         "org.broadinstitute.hellbender.tools.genomicsdb.GenomicsDBImport",
@@ -53,66 +124,58 @@ fn site(method: &'static str, line: i32) -> Site {
         line,
     )
 }
+#[cfg(feature = "htsjdk-jni")]
 fn init(line: i32) -> Site {
     site("initializeHeaderAndSampleMappings", line)
 }
+#[cfg(feature = "htsjdk-jni")]
 fn failure(code: u8, class: &str, message: impl Into<String>, location: Site) -> Failure {
     let mut frames = vec![location];
     frames.extend(CallerScope::frames());
     Failure(code, message.into()).with_java_trace(class, &frames)
 }
 
+#[cfg(feature = "htsjdk-jni")]
 pub fn assertVariantPathsOrSampleNameFileWasSpecified(input: &HeaderInputs) -> HtsResult<()> {
-    if input.variantPaths.is_empty()
-        && input.sampleNameMapFile.is_none()
-        && !input.getIntervalsFromExistingWorkspace
-    {
-        return Err(failure(
-            1,
-            MISSING,
-            "Argument variant was missing: One of --variant or --sample-name-map must be specified",
-            site("assertVariantPathsOrSampleNameFileWasSpecified", 508),
-        ));
-    }
-    Ok(())
+    validation::assertVariantPathsOrSampleNameFileWasSpecified(
+        input.variantPaths, input.sampleNameMapFile.is_some(), input.getIntervalsFromExistingWorkspace,
+    ).map_err(|reason| failure(
+        1, MISSING, format!("Argument variant was missing: {reason}"),
+        site("assertVariantPathsOrSampleNameFileWasSpecified", 508),
+    ))
 }
+#[cfg(feature = "htsjdk-jni")]
 pub fn assertOverwriteWorkspaceAndIncrementalImportMutuallyExclusive(
     overwriteExistingWorkspace: bool,
     doIncrementalImport: bool,
 ) -> HtsResult<()> {
-    if overwriteExistingWorkspace && doIncrementalImport {
-        return Err(failure(1,"org.broadinstitute.barclay.argparser.CommandLineException","overwrite-existing-genomicsdb-workspace cannot be set to true when genomicsdb-update-workspace-path is set",site("assertOverwriteWorkspaceAndIncrementalImportMutuallyExclusive",501)));
-    }
-    Ok(())
+    validation::assertOverwriteWorkspaceAndIncrementalImportMutuallyExclusive(
+        overwriteExistingWorkspace, doIncrementalImport,
+    ).map_err(|reason| failure(
+        1, "org.broadinstitute.barclay.argparser.CommandLineException", reason,
+        site("assertOverwriteWorkspaceAndIncrementalImportMutuallyExclusive", 501),
+    ))
 }
+#[cfg(feature = "htsjdk-jni")]
 pub fn assertAvoidNioConditionsAreValid(input: &HeaderInputs) -> HtsResult<()> {
-    if input.avoidNio {
-        let mut missing = Vec::new();
-        if !input.bypassFeatureReader {
-            missing.push("bypass-feature-reader");
-        }
-        if input.headerOverride.is_none() {
-            missing.push("header");
-        }
-        if !missing.is_empty() {
-            return Err(failure(1,MISSING,format!("Argument {} was missing: If --avoid-nio is set then --bypass-feature-reader and --header must also be specified.",missing.join(" and ")),site("assertAvoidNioConditionsAreValid",525)));
-        }
-    }
-    Ok(())
+    validation::assertAvoidNioConditionsAreValid(
+        input.avoidNio, input.bypassFeatureReader, input.headerOverride.is_some(),
+    ).map_err(|(missing, reason)| failure(
+        1, MISSING, format!("Argument {missing} was missing: {reason}"),
+        site("assertAvoidNioConditionsAreValid", 525),
+    ))
 }
+#[cfg(feature = "htsjdk-jni")]
 pub fn assertGVCFHasOnlyOneSample(
     env: &mut JNIEnv,
     variantPath: &str,
     header: &JObject,
 ) -> HtsResult<()> {
-    let n = env
-        .call_method(header, "getNGenotypeSamples", "()I", &[])?
-        .i()?;
-    if n != 1 {
-        return Err(failure(2,USER,format!("Input GVCF: {variantPath} was expected to contain a single sample but actually contained {n} samples."),site("assertGVCFHasOnlyOneSample",659)));
-    }
-    Ok(())
+    let n = env.call_method(header, "getNGenotypeSamples", "()I", &[])?.i()?;
+    validation::assertGVCFHasOnlyOneSample(variantPath, n)
+        .map_err(|message| failure(2, USER, message, site("assertGVCFHasOnlyOneSample", 659)))
 }
+#[cfg(feature = "htsjdk-jni")]
 fn caused(
     env: &mut JNIEnv,
     message: String,
@@ -129,6 +192,7 @@ fn caused(
         throw,
     )
 }
+#[cfg(feature = "htsjdk-jni")]
 pub fn getHeaderFromPath<'j>(
     env: &mut JNIEnv<'j>,
     variantPath: &JObject,
@@ -194,6 +258,7 @@ pub fn getHeaderFromPath<'j>(
     }
 }
 
+#[cfg(feature = "htsjdk-jni")]
 fn copyHeader<'j>(
     env: &mut JNIEnv<'j>,
     path: &JObject,
@@ -221,6 +286,7 @@ fn copyHeader<'j>(
     Ok((lines, dict))
 }
 
+#[cfg(feature = "htsjdk-jni")]
 fn addVariant(
     env: &mut JNIEnv,
     path: &str,
@@ -287,6 +353,7 @@ fn addVariant(
     map.addSample(env, Some(&sample), &uri)
 }
 
+#[cfg(feature = "htsjdk-jni")]
 fn workspaceDictionary<'j>(env: &mut JNIEnv<'j>, workspace: &str) -> HtsResult<JObject<'j>> {
     let name = appendPathToDir(env, workspace, "vcfheader.vcf")?;
     {
@@ -332,6 +399,7 @@ fn workspaceDictionary<'j>(env: &mut JNIEnv<'j>, workspace: &str) -> HtsResult<J
         .l()?)
 }
 
+#[cfg(feature = "htsjdk-jni")]
 pub fn initializeHeaderAndSampleMappings<'j>(
     env: &mut JNIEnv<'j>,
     input: &HeaderInputs,
@@ -440,23 +508,32 @@ pub fn initializeHeaderAndSampleMappings<'j>(
     })
 }
 
+#[cfg(feature = "htsjdk-jni")]
 const UTILS: &str = "org/genomicsdb/GenomicsDBUtils";
+#[cfg(feature = "htsjdk-jni")]
 const PARTITION: &str = "org/genomicsdb/model/GenomicsDBImportConfiguration$Partition";
+#[cfg(feature = "htsjdk-jni")]
 const COLUMN: &str = "org/genomicsdb/model/Coordinates$GenomicsDBColumn";
+#[cfg(feature = "htsjdk-jni")]
 const POSITION: &str = "org/genomicsdb/model/Coordinates$ContigPosition";
+#[cfg(feature = "htsjdk-jni")]
 const ARRAY_COLUMN_BOUNDS_START: usize = 0;
+#[cfg(feature = "htsjdk-jni")]
 const ARRAY_COLUMN_BOUNDS_END: usize = 1;
 
+#[cfg(feature = "htsjdk-jni")]
 fn new_builder<'j>(env: &mut JNIEnv<'j>, kind: &str) -> HtsResult<JObject<'j>> {
     Ok(env
         .call_static_method(kind, "newBuilder", format!("()L{kind}$Builder;"), &[])?
         .l()?)
 }
+#[cfg(feature = "htsjdk-jni")]
 fn build<'j>(env: &mut JNIEnv<'j>, builder: &JObject, kind: &str) -> HtsResult<JObject<'j>> {
     Ok(env
         .call_method(builder, "build", format!("()L{kind};"), &[])?
         .l()?)
 }
+#[cfg(feature = "htsjdk-jni")]
 fn arrays<'j>(env: &mut JNIEnv<'j>, workspace: &JObject) -> HtsResult<JObjectArray<'j>> {
     Ok(JObjectArray::from(
         env.call_static_method(
@@ -468,6 +545,7 @@ fn arrays<'j>(env: &mut JNIEnv<'j>, workspace: &JObject) -> HtsResult<JObjectArr
         .l()?,
     ))
 }
+#[cfg(feature = "htsjdk-jni")]
 fn bounds(env: &mut JNIEnv, workspace: &JObject, partition: &JObject) -> HtsResult<[i64; 2]> {
     let values = JLongArray::from(
         env.call_static_method(
@@ -483,6 +561,7 @@ fn bounds(env: &mut JNIEnv, workspace: &JObject, partition: &JObject) -> HtsResu
     env.get_long_array_region(&*values, 0, &mut pair)?;
     Ok(pair)
 }
+#[cfg(feature = "htsjdk-jni")]
 fn createPartitionWithBeginAndEnd<'j>(
     env: &mut JNIEnv<'j>,
     workspace: &JObject,
@@ -512,6 +591,7 @@ fn createPartitionWithBeginAndEnd<'j>(
     )?;
     build(env, &builder, PARTITION)
 }
+#[cfg(feature = "htsjdk-jni")]
 fn tiledb_column<'j>(env: &mut JNIEnv<'j>, value: i64) -> HtsResult<JObject<'j>> {
     let builder = new_builder(env, COLUMN)?;
     env.call_method(
@@ -522,6 +602,7 @@ fn tiledb_column<'j>(env: &mut JNIEnv<'j>, value: i64) -> HtsResult<JObject<'j>>
     )?;
     build(env, &builder, COLUMN)
 }
+#[cfg(feature = "htsjdk-jni")]
 fn contig_column<'j>(
     env: &mut JNIEnv<'j>,
     position: &JObject,
@@ -545,6 +626,7 @@ fn contig_column<'j>(
 }
 
 /// Return the release List<Partition> consumed by addAllColumnPartitions.
+#[cfg(feature = "htsjdk-jni")]
 pub fn generatePartitionListFromWorkspace<'j>(
     env: &mut JNIEnv<'j>,
     workspace: &str,
@@ -578,6 +660,7 @@ pub fn generatePartitionListFromWorkspace<'j>(
     Ok(result)
 }
 /// Construct the release partitions in the original traversal interval order.
+#[cfg(feature = "htsjdk-jni")]
 pub fn generatePartitionListFromIntervals<'j>(
     env: &mut JNIEnv<'j>,
     workspace: &str,
@@ -609,11 +692,13 @@ pub fn generatePartitionListFromIntervals<'j>(
     }
     Ok(result)
 }
+#[cfg(feature = "htsjdk-jni")]
 fn interval(contig: &str, start: i32, end: i32) -> HtsResult<SimpleInterval> {
     SimpleInterval::new(Some(contig), start, end).map_err(|e| Failure(3, e.to_string()))
 }
 /// A merged array covers complete contigs. Test the contig's first column
 /// against both inclusive bounds, preserving array order and VID order.
+#[cfg(feature = "htsjdk-jni")]
 pub fn generateIntervalListFromVidMap(
     env: &mut JNIEnv,
     workspace: &str,
@@ -670,6 +755,7 @@ pub fn generateIntervalListFromVidMap(
 }
 /// Ignore non-triplet array names, e.g. the numeric names of merged arrays.
 /// An empty result is the signal to fall back to generateIntervalListFromVidMap.
+#[cfg(feature = "htsjdk-jni")]
 pub fn generateIntervalListFromWorkspace(
     env: &mut JNIEnv,
     workspace: &str,
@@ -719,6 +805,7 @@ pub fn generateIntervalListFromWorkspace(
     Ok(result)
 }
 /// Write the same Picard interval_list using the caller's best dictionary.
+#[cfg(feature = "htsjdk-jni")]
 pub fn writeIntervalListToFile(
     env: &mut JNIEnv,
     dictionary: &JObject,
@@ -753,10 +840,14 @@ pub fn writeIntervalListToFile(
 }
 
 // GenomicsDBImport.onStartup determines the mode before validating the inputs.
+#[cfg(feature = "htsjdk-jni")]
 const LOGGER: &str = "org.broadinstitute.hellbender.tools.genomicsdb.GenomicsDBImport";
+#[cfg(feature = "htsjdk-jni")]
 const CREATE_ERROR: &str = "org.broadinstitute.hellbender.tools.genomicsdb.GenomicsDBImport$UnableToCreateGenomicsDBWorkspace";
+#[cfg(feature = "htsjdk-jni")]
 const INTERVAL_LIST_SIZE_WARNING_THRESHOLD: usize = 100;
 
+#[cfg(feature = "htsjdk-jni")]
 pub struct WorkspaceMode<'a> {
     pub workspace: &'a str,
     pub doIncrementalImport: bool,
@@ -764,6 +855,7 @@ pub struct WorkspaceMode<'a> {
     pub intervalListOutputPathString: Option<&'a str>,
 }
 
+#[cfg(feature = "htsjdk-jni")]
 pub struct WorkspacePaths {
     pub workspaceDir: String,
     pub vidMapJSONFile: String,
@@ -771,6 +863,7 @@ pub struct WorkspacePaths {
     pub vcfHeaderFile: String,
 }
 
+#[cfg(feature = "htsjdk-jni")]
 pub fn initializeWorkspaceAndToolMode<'a>(
     env: &mut JNIEnv,
     workspace: &'a str,
@@ -791,6 +884,7 @@ pub fn initializeWorkspaceAndToolMode<'a>(
     })
 }
 
+#[cfg(feature = "htsjdk-jni")]
 pub fn overwriteCreateOrCheckWorkspace(
     env: &mut JNIEnv,
     mode: &WorkspaceMode,
@@ -839,6 +933,7 @@ pub fn overwriteCreateOrCheckWorkspace(
 
 /// The workspace part of onTraversalStart. The caller starts any reader pool
 /// after these paths and log messages are ready.
+#[cfg(feature = "htsjdk-jni")]
 pub fn onTraversalStart(
     env: &mut JNIEnv,
     mode: &WorkspaceMode,
@@ -888,6 +983,7 @@ pub fn onTraversalStart(
     })
 }
 
+#[cfg(feature = "htsjdk-jni")]
 pub fn getBestAvailableSequenceDictionary<'a, 'j>(
     mergedHeaderSequenceDictionary: &'a JObject<'j>,
     fallback: &'a JObject<'j>,
@@ -899,6 +995,7 @@ pub fn getBestAvailableSequenceDictionary<'a, 'j>(
     }
 }
 
+#[cfg(feature = "htsjdk-jni")]
 pub fn transformTraversalIntervals(
     env: &mut JNIEnv,
     intervals: Vec<SimpleInterval>,
@@ -913,6 +1010,7 @@ pub fn transformTraversalIntervals(
 }
 
 // Entry point for the tool's onStartup, before GATKTool initializes traversal.
+#[cfg(feature = "htsjdk-jni")]
 pub(crate) fn initializeIntervals<S: crate::interval_argument_collection::IntervalString>(
     env: &mut JNIEnv,
     mode: &WorkspaceMode,
@@ -967,6 +1065,7 @@ pub(crate) fn initializeIntervals<S: crate::interval_argument_collection::Interv
     transformTraversalIntervals(env, intervals, dictionary, mergeInputIntervals)
 }
 
+#[cfg(feature = "htsjdk-jni")]
 pub fn assertIntervalsCoverEntireContigs(
     env: &mut JNIEnv,
     importer: &JObject,
@@ -1029,6 +1128,7 @@ pub fn assertIntervalsCoverEntireContigs(
 
 /// Inputs after argument parsing. A header override is the Path resolved
 /// by FeatureInput.toPath(). The workspace mode is resolved once per run.
+#[cfg(feature = "htsjdk-jni")]
 pub struct GenomicsDBImport<'a> {
     pub workspace: &'a str,
     pub incrementalImportWorkspace: Option<&'a str>,
@@ -1056,6 +1156,7 @@ pub struct GenomicsDBImport<'a> {
     pub command: &'a str,
 }
 
+#[cfg(feature = "htsjdk-jni")]
 impl Default for GenomicsDBImport<'_> {
     fn default() -> Self {
         Self {
@@ -1087,12 +1188,14 @@ impl Default for GenomicsDBImport<'_> {
     }
 }
 
+#[cfg(feature = "htsjdk-jni")]
 struct ImportState<'a, 'j> {
     mode: WorkspaceMode<'a>,
     headers: HeaderMappings<'j>,
     intervals: Vec<SimpleInterval>,
 }
 
+#[cfg(feature = "htsjdk-jni")]
 impl<'a> GenomicsDBImport<'a> {
     fn onStartup<'j, S: crate::interval_argument_collection::IntervalString>(
         &self,
@@ -1420,6 +1523,7 @@ impl<'a> GenomicsDBImport<'a> {
 
 // onStartup runs before doWork. Keep logical CLI frames scoped to the
 // matching phase, including native user errors constructed inside that phase.
+#[cfg(feature = "htsjdk-jni")]
 fn importPhase<'j, T>(
     env: &mut JNIEnv<'j>,
     cli: bool,

@@ -1,5 +1,4 @@
-//! Length-only access for the two native count traversals. Records come
-//! directly from SamReader and neither traversal edits or exposes their arrays.
+//! Native SAMRecord access for read traversals.
 use super::{bad_record, HtsResult, SAMRecord};
 
 // SAMRecord::getVariableBinaryRepresentation only returns the original
@@ -46,4 +45,27 @@ pub(super) fn getLengthAndQualityCount(read: &SAMRecord) -> HtsResult<(i32, i32)
         .map_err(bad_record)?
         .map_or(0, |s| s.len() as i32);
     Ok((length, qualities))
+}
+
+/// For fixed, already validated SAM tags. GATK accepts scalar numeric text
+/// and numeric characters in addition to HTSJDK's integral representations.
+/// A float's Java spelling always has a decimal point or is non-numeric.
+#[allow(non_snake_case)]
+pub(crate) fn getAttributeAsInteger(read: &SAMRecord, tag: &'static str) -> HtsResult<Option<i32>> {
+    use crate::queryname_sam::{exception, sam_error};
+    use ruhtsjdk::htsjdk::samtools::SAMTagValue;
+    use rupicard_jdk::java::lang::{integer, j_str::JStr};
+
+    let Some(value) = read.getAttribute(tag).map_err(|e| sam_error(e.into()))? else {
+        return Ok(None);
+    };
+    let n = match value {
+        SAMTagValue::String(text) => integer::parseInt(&JStr::from(text.as_str())).ok(),
+        SAMTagValue::Character(c) => integer::parseInt(&JStr::from_slice(&[*c])).ok(),
+        other => other.asInteger().and_then(|v| i32::try_from(v).ok()),
+    };
+    n.map(Some).ok_or_else(|| exception(
+        "org.broadinstitute.hellbender.exceptions.GATKException$ReadAttributeTypeMismatch",
+        format!("Attribute {tag} not of (or convertible to) type integer"),
+    ))
 }

@@ -104,6 +104,27 @@ pub fn qualToErrorProb(env: &mut jni::JNIEnv, qual: f64) -> jni::errors::Result<
     crate::math_utils::pow10(env, qual / -10.0)
 }
 
+/// QualityUtils.errorProbToQual(double) for an in-process assembly.
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[allow(non_snake_case)]
+pub fn errorProbToQual(errorRate: f64) -> crate::failure::HtsResult<i8> {
+    use rupicard_jdk::java::lang::{double::toString, math::round_f64};
+    if !(0.0..=1.0).contains(&errorRate) {
+        return Err(crate::queryname_sam::exception(
+            "java.lang.IllegalArgumentException",
+            format!("errorRate must be good probability but got {}", toString(errorRate)),
+        ));
+    }
+    // The original narrows the rounded long through double. In particular
+    // log10(0) produces a saturated high quality instead of a wrapped int.
+    const MAX_SAM_QUAL_SCORE: i32 = 93;
+    if errorRate == 0.0 {
+        return Ok(MAX_SAM_QUAL_SCORE as i8);
+    }
+    let d = round_f64(-10.0 * crate::qual_quantizer::log10(errorRate)) as f64;
+    Ok((d as i32).clamp(1, MAX_SAM_QUAL_SCORE) as i8)
+}
+
 /// QualityUtils.errorProbToQual(double), with the pinned SAMUtils.MAX_PHRED_SCORE.
 #[cfg(feature = "htsjdk-jni")]
 #[allow(non_snake_case)]

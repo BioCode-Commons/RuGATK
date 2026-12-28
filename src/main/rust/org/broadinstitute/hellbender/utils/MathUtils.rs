@@ -343,8 +343,7 @@ impl BinomialCall {
 }
 
 /// Convert the values used by median(int[]) in input order. Every Java int has
-/// an exact f64 representation. The pinned Commons Median and FastMath.round
-/// still run at their original call sites.
+/// an exact f64 representation.
 pub fn median_values(values: &[i32], doubles: &mut [f64]) {
     for (double, value) in doubles.iter_mut().zip(values) {
         *double = f64::from(*value);
@@ -407,18 +406,34 @@ mod genotyping {
     use jni::signature::{Primitive, ReturnType};
     use jni::sys::jvalue;
 
-    /// Keep the JDK class and its method IDs in the current site's JNI frame.
-    /// No floating point result or reference is carried over to the next site.
+    /// Keep the scalar choice local to the calling algorithm. The genotype
+    /// calculator uses the same x86 math as JVM-free GenotypeGVCFs, while
+    /// flow-based readers retain their original JDK bindings.
+    pub(crate) type Log10Methods<'j> = Log10Operations<'j, false>;
+    pub(crate) type AlleleFrequencyLog10Methods<'j> =
+        Log10Operations<'j, { cfg!(target_arch = "x86_64") }>;
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jdkLog10(x: f64) -> f64 {
+        rupicard_jdk::java::lang::math::log10_with_reciprocal(
+            x, crate::math_utils_native::reciprocalEstimate,
+        )
+    }
+
+    /// A retained JDK class and its method IDs belong to one site's JNI frame.
     #[derive(Default)]
-    pub(crate) struct Log10Methods<'j> {
+    pub(crate) struct Log10Operations<'j, const NATIVE: bool> {
         binding: Option<(AutoLocal<'j, JClass<'j>>, JStaticMethodID)>,
         pow: std::cell::Cell<Option<JStaticMethodID>>,
     }
 
-    impl<'j> Log10Methods<'j> {
+    impl<'j, const NATIVE: bool> Log10Operations<'j, NATIVE> {
         // The first operation in the allele-frequency loop is log10(n).
         // Resolve pow only if execution actually reaches its first use.
         pub(crate) fn bind(env: &mut JNIEnv<'j>) -> Result<Self> {
+            if NATIVE {
+                return Ok(Self::default());
+            }
             let class = env.find_class("java/lang/Math")?;
             let class = env.auto_local(class);
             let id = env.get_static_method_id(&*class, "log10", "(D)D")?;
@@ -429,6 +444,10 @@ mod genotyping {
         }
 
         pub(crate) fn log10(&self, env: &mut JNIEnv, x: f64) -> Result<f64> {
+            #[cfg(target_arch = "x86_64")]
+            if NATIVE {
+                return Ok(jdkLog10(x));
+            }
             let Some((class, id)) = &self.binding else {
                 return unary(env, "log10", x);
             };
@@ -444,6 +463,10 @@ mod genotyping {
         }
 
         pub(crate) fn pow10(&self, env: &mut JNIEnv, x: f64) -> Result<f64> {
+            if NATIVE {
+                use rupicard_core::picard::fingerprint::haplotype_probabilities_using_log_likelihoods::probability_pow10;
+                return Ok(probability_pow10(x));
+            }
             let Some((class, _)) = &self.binding else {
                 return pow10(env, x);
             };
@@ -536,7 +559,9 @@ mod genotyping {
     }
 }
 #[cfg(feature = "htsjdk-jni")]
-pub(crate) use genotyping::Log10Methods;
+pub(crate) use genotyping::{AlleleFrequencyLog10Methods, Log10Methods};
+#[cfg(all(feature = "htsjdk-jni", target_arch = "x86_64"))]
+pub(crate) use genotyping::jdkLog10;
 #[cfg(feature = "htsjdk-jni")]
 pub use genotyping::{
     log10SumLog10, log10SumLog10Pair, log10SumLog10Triple, normalizeLog10, pow10,
@@ -700,22 +725,28 @@ impl RunningAverage {
     }
 }
 
-/// Integer median uses the original Commons Math estimator and rounding.
+/// MathUtils.median(int[]) uses FastMath.round. The empty array gives
+/// NaN and rounds to zero. Collection callers check emptiness separately.
 #[cfg(feature = "htsjdk-jni")]
-pub fn median(env: &mut jni::JNIEnv, values: &[i32]) -> jni::errors::Result<i32> {
-    env.with_local_frame(8, |env| {
-        let estimator = env.new_object(
-            "org/apache/commons/math3/stat/descriptive/rank/Median", "()V", &[],
-        )?;
-        let mut doubles = vec![0.0; values.len()];
-        median_values(values, &mut doubles);
-        let array = env.new_double_array(values.len() as i32)?;
-        env.set_double_array_region(&array, 0, &doubles)?;
-        let value = env.call_method(&estimator, "evaluate", "([D)D", &[(&array).into()])?.d()?;
-        Ok(env.call_static_method(
-            "org/apache/commons/math3/util/FastMath", "round", "(D)J", &[value.into()],
-        )?.j()? as i32)
-    })
+pub fn median(_env: &mut jni::JNIEnv, values: &[i32]) -> jni::errors::Result<i32> {
+    let len = values.len();
+    match values {
+        [] => return Ok(0),
+        [only] => return Ok(*only),
+        _ => (),
+    }
+    // Selection mutates its input. Preserve the caller's list and reuse a
+    // stack buffer for the usual short per-allele and per-block inputs.
+    let mut inline = [0; 16];
+    let mut overflow;
+    let scratch = if len <= inline.len() {
+        inline[..len].copy_from_slice(values);
+        &mut inline[..len]
+    } else {
+        overflow = values.to_vec();
+        overflow.as_mut_slice()
+    };
+    Ok(crate::math_utils_native::roundedIntegerMedian(scratch))
 }
 
 #[cfg(feature = "htsjdk-jni")]

@@ -11,20 +11,19 @@ use crate::{
 };
 use ruhtsjdk::htsjdk::samtools::SAMFileHeader;
 use std::{collections::VecDeque, sync::Arc};
-pub struct AssemblyRegionFromActivityProfileStateIterator<I> {
+
+/// Each contig owns a separate band-pass filter. Spark may supply several
+/// disjoint chunks before a contig ends, so a chunk boundary never flushes it.
+pub(crate) struct ActivityRegionBuffer {
     readHeader: Arc<SAMFileHeader>,
     minRegionSize: i32,
     maxRegionSize: i32,
     assemblyRegionPadding: i32,
-    readyRegion: Option<AssemblyRegion>,
     pendingRegions: VecDeque<AssemblyRegion>,
-    activityProfileStateIterator: I,
     activityProfile: BandPassActivityProfile,
-    exhausted: bool,
 }
-impl<I: Iterator<Item = HtsResult<State>>> AssemblyRegionFromActivityProfileStateIterator<I> {
-    pub fn new(
-        activityProfileStateIterator: I,
+impl ActivityRegionBuffer {
+    pub(crate) fn new(
         readHeader: Arc<SAMFileHeader>,
         minRegionSize: i32,
         maxRegionSize: i32,
@@ -57,15 +56,82 @@ impl<I: Iterator<Item = HtsResult<State>>> AssemblyRegionFromActivityProfileStat
             DEFAULT_SIGMA,
             Arc::clone(&readHeader),
         )?;
-        let mut iter = Self {
+        Ok(Self {
             readHeader,
             minRegionSize,
             maxRegionSize,
             assemblyRegionPadding,
-            readyRegion: None,
             pendingRegions: VecDeque::new(),
-            activityProfileStateIterator,
             activityProfile,
+        })
+    }
+    fn queue(&mut self, force: bool) -> HtsResult<()> {
+        self.pendingRegions
+            .extend(self.activityProfile.popReadyAssemblyRegions(
+                self.assemblyRegionPadding,
+                self.minRegionSize,
+                self.maxRegionSize,
+                force,
+            )?);
+        Ok(())
+    }
+    fn isAfter(&self, first: &SimpleInterval, second: &SimpleInterval) -> bool {
+        let (a, b) = (first.getContig(), second.getContig());
+        if a == b {
+            return first.getStart() > second.getEnd();
+        }
+        // Distinct names can be aliases for the same dictionary entry.
+        let i = self.readHeader.getSequenceIndex(a);
+        let j = self.readHeader.getSequenceIndex(b);
+        i > j || i == j && first.getStart() > second.getEnd()
+    }
+    pub(crate) fn accept(&mut self, state: State) -> HtsResult<Option<AssemblyRegion>> {
+        let loc = state.getLoc();
+        if let Some(end) = self.activityProfile.getEnd() {
+            self.queue(loc.getStart() != end.wrapping_add(1))?;
+        }
+        let after = self
+            .pendingRegions
+            .front()
+            .is_some_and(|r| self.isAfter(loc, r.getPaddedSpan()));
+        self.activityProfile.add(state)?;
+        Ok(if after { self.pendingRegions.pop_front() } else { None })
+    }
+    fn finish(&mut self) -> HtsResult<()> {
+        if !self.activityProfile.isEmpty() {
+            self.queue(true)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn intoPending(mut self) -> HtsResult<VecDeque<AssemblyRegion>> {
+        self.finish()?;
+        Ok(self.pendingRegions)
+    }
+}
+
+pub struct AssemblyRegionFromActivityProfileStateIterator<I> {
+    regions: ActivityRegionBuffer,
+    readyRegion: Option<AssemblyRegion>,
+    activityProfileStateIterator: I,
+    exhausted: bool,
+}
+impl<I: Iterator<Item = HtsResult<State>>> AssemblyRegionFromActivityProfileStateIterator<I> {
+    pub fn new(
+        activityProfileStateIterator: I,
+        readHeader: Arc<SAMFileHeader>,
+        minRegionSize: i32,
+        maxRegionSize: i32,
+        assemblyRegionPadding: i32,
+        activeProbThreshold: f64,
+        maxProbPropagationDistance: i32,
+    ) -> HtsResult<Self> {
+        let mut iter = Self {
+            regions: ActivityRegionBuffer::new(
+                readHeader, minRegionSize, maxRegionSize, assemblyRegionPadding,
+                activeProbThreshold, maxProbPropagationDistance,
+            )?,
+            readyRegion: None,
+            activityProfileStateIterator,
             exhausted: false,
         };
         iter.readyRegion = iter.loadNextAssemblyRegion()?;
@@ -79,21 +145,6 @@ impl<I: Iterator<Item = HtsResult<State>>> AssemblyRegionFromActivityProfileStat
         self.readyRegion = self.loadNextAssemblyRegion()?;
         Ok(current)
     }
-    fn queue(&mut self, force: bool) -> HtsResult<()> {
-        self.pendingRegions
-            .extend(self.activityProfile.popReadyAssemblyRegions(
-                self.assemblyRegionPadding,
-                self.minRegionSize,
-                self.maxRegionSize,
-                force,
-            )?);
-        Ok(())
-    }
-    fn isAfter(&self, first: &SimpleInterval, second: &SimpleInterval) -> bool {
-        let a = self.readHeader.getSequenceIndex(first.getContig());
-        let b = self.readHeader.getSequenceIndex(second.getContig());
-        a > b || a == b && first.getStart() > second.getEnd()
-    }
     fn loadNextAssemblyRegion(&mut self) -> HtsResult<Option<AssemblyRegion>> {
         let mut nextRegion = None;
         while !self.exhausted {
@@ -101,28 +152,16 @@ impl<I: Iterator<Item = HtsResult<State>>> AssemblyRegionFromActivityProfileStat
                 self.exhausted = true;
                 break;
             };
-            let state = state?;
-            let loc = state.getLoc();
-            if let Some(end) = self.activityProfile.getEnd() {
-                self.queue(loc.getStart() != end.wrapping_add(1))?;
-            }
-            let after = self
-                .pendingRegions
-                .front()
-                .is_some_and(|r| self.isAfter(loc, r.getPaddedSpan()));
-            self.activityProfile.add(state)?;
-            if after {
-                nextRegion = self.pendingRegions.pop_front();
+            nextRegion = self.regions.accept(state?)?;
+            if nextRegion.is_some() {
                 self.exhausted = self.activityProfileStateIterator.size_hint().1 == Some(0);
                 break;
             }
         }
         if self.exhausted {
-            if !self.activityProfile.isEmpty() {
-                self.queue(true)?;
-            }
+            self.regions.finish()?;
             if nextRegion.is_none() {
-                nextRegion = self.pendingRegions.pop_front();
+                nextRegion = self.regions.pendingRegions.pop_front();
             }
         }
         Ok(nextRegion)

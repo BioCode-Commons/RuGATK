@@ -32,7 +32,7 @@ use std::{
 pub(crate) struct ReadDetails {
     pub(crate) group: Option<usize>,
     #[cfg(not(feature = "htsjdk-jni"))]
-    pub(crate) activity: Option<Box<crate::locus_read_native::LocusRead<'static, ()>>>,
+    pub(crate) activity: Option<Box<crate::locus_read_native::ActivityRead<'static>>>,
     pub(crate) name: String,
     pub(crate) start: i32,
     pub(crate) canOverlapMate: bool,
@@ -60,15 +60,21 @@ pub(crate) struct LocusWalkerContext<'a> {
     pub(crate) start: i32,
     reference: Option<u8>,
     referenceReader: Option<&'a mut ReferenceContext>,
-    elements: &'a [PileupElement],
+    elements: Option<&'a mut Vec<PileupElement>>,
 }
 
 impl LocusWalkerContext<'_> {
     pub(crate) fn empty(contig: &str, start: i32, reference: Option<u8>) -> LocusWalkerContext<'_> {
-        LocusWalkerContext { contig, start, reference, referenceReader: None, elements: &[] }
+        LocusWalkerContext { contig, start, reference, referenceReader: None, elements: None }
     }
     pub(crate) fn getAlignmentContext(&self) -> &[PileupElement] {
-        self.elements
+        self.elements.as_deref().map(Vec::as_slice).unwrap_or_default()
+    }
+    /// ActivityProfileStateIterator retains the pileup across a lookahead.
+    /// Other walkers only borrow it during their callback.
+    #[cfg(not(feature = "htsjdk-jni"))]
+    pub(crate) fn takeAlignmentContext(self) -> Vec<PileupElement> {
+        self.elements.map_or_else(Vec::new, std::mem::take)
     }
     pub(crate) fn getReferenceContext(&self) -> Option<u8> {
         self.reference
@@ -297,7 +303,7 @@ pub(crate) struct ContextIterator<'a> {
     verbose: bool,
     checkMates: bool,
     #[cfg(not(feature = "htsjdk-jni"))]
-    activityReads: bool,
+    activityGroups: Option<HashMap<String, (usize, Option<String>)>>,
     downsampling: bool,
     maxLength: Option<i32>,
 }
@@ -324,6 +330,16 @@ impl<'a> ContextIterator<'a> {
             .enumerate()
             .map(|(i, s)| (s, i))
             .collect();
+        Ok(Self::withSamples(samples, intervals, reference, verbose, maxLength))
+    }
+
+    fn withSamples(
+        samples: HashMap<String, usize>,
+        intervals: Option<&'a [SimpleInterval]>,
+        reference: Option<ReferenceContext>,
+        verbose: bool,
+        maxLength: Option<i32>,
+    ) -> Self {
         let intervals = intervals.map(|regions| {
             let mut byContig = HashMap::<_, Vec<_>>::new();
             for r in regions {
@@ -334,7 +350,7 @@ impl<'a> ContextIterator<'a> {
             }
             byContig
         });
-        Ok(Self {
+        Self {
             samples,
             readGroups: None,
             intervals,
@@ -342,7 +358,7 @@ impl<'a> ContextIterator<'a> {
             verbose,
             checkMates: false,
             #[cfg(not(feature = "htsjdk-jni"))]
-            activityReads: false,
+            activityGroups: None,
             downsampling: false,
             maxLength,
             pending: BTreeMap::new(),
@@ -352,12 +368,27 @@ impl<'a> ContextIterator<'a> {
             emptyLoci: None,
             includeNs: false,
             skips: BTreeMap::new(),
-        })
+        }
     }
 
+    /// AssemblyRegionIterator passes ReadUtils.getSamplesFromHeader to
+    /// LIBS. Its TreeSet order becomes ReadStateManager's iteration order.
     #[cfg(not(feature = "htsjdk-jni"))]
-    pub(crate) fn enableActivityReads(&mut self) {
-        self.activityReads = true;
+    pub(crate) fn forActivity(header: &SAMFileHeader, intervals: &'a [SimpleInterval]) -> Self {
+        let mut names: Vec<_> = header.getReadGroups().iter().filter_map(|g| g.getSample()).collect();
+        names.sort_unstable_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+        names.dedup();
+        let multiple = names.len() > 1;
+        let samples: HashMap<String, usize> = names.into_iter().enumerate()
+            .map(|(i, s)| (s.to_owned(), i)).collect();
+        let groups = header.getReadGroups().iter().filter_map(|group| {
+            let id = group.getReadGroupId()?;
+            let name = header.getReadGroup(id)?.getSample()?;
+            Some((id.to_owned(), (samples[name], multiple.then(|| name.to_owned()))))
+        }).collect();
+        let mut iter = Self::withSamples(samples, Some(intervals), None, false, None);
+        iter.activityGroups = Some(groups);
+        iter
     }
 
     pub(crate) fn setNeedsMateInformation(&mut self, enabled: bool) {
@@ -436,18 +467,23 @@ impl<'a> ContextIterator<'a> {
                 start: pos,
                 reference,
                 referenceReader: self.reference.as_mut(),
-                elements: &elements,
+                elements: Some(&mut elements),
             })?;
-            if let Some(pool) = &mut self.recycled {
-                // Reuse only empty vectors of bounded size. Never retain reads
-                // or reserve memory in proportion to the length of a contig.
-                if elements.capacity() <= 256 && pool.len() < 64 {
-                    elements.clear();
-                    pool.push(elements);
-                }
-            }
+            self.recyclePileup(elements);
         }
         Ok(())
+    }
+
+    pub(crate) fn recyclePileup(&mut self, mut elements: Vec<PileupElement>) {
+        if elements.capacity() == 0 { return; }
+        if let Some(pool) = &mut self.recycled {
+            // A transferred vector leaves an empty placeholder. Return the
+            // original storage only after its consumer releases the pileup.
+            if elements.capacity() <= 256 && pool.len() < 64 {
+                elements.clear();
+                pool.push(elements);
+            }
+        }
     }
 
     pub(crate) fn sampleCount(&self) -> usize {
@@ -527,12 +563,23 @@ impl<'a> ContextIterator<'a> {
             }
         } else {
             #[cfg(not(feature = "htsjdk-jni"))]
-            if self.activityReads {
-                let (sample, index) = self.sampleInfo(read)?;
-                activity = Some(Box::new(crate::locus_read_native::LocusRead::fromView(
-                    read, sample.map(|s| std::borrow::Cow::Owned(s.to_owned())),
+            if let Some(groups) = &self.activityGroups {
+                // SamplePartitioner validates the RG before HC's later
+                // single-sample shortcut in splitContextBySampleName.
+                if self.samples.is_empty() {
+                    return Err(Failure(3, "java.lang.IllegalArgumentException: samples list must not be empty".into()));
+                }
+                let id = crate::read_walker_native::library::read_group(read)?;
+                let (index, sample) = id.and_then(|id| groups.get(id)).ok_or_else(|| {
+                    Failure(3, concat!(
+                        "java.lang.IllegalStateException: Offered read with sample name null to SamplePartitioner ",
+                        "but this sample wasn't provided as one of possible samples at construction"
+                    ).into())
+                })?;
+                activity = Some(Box::new(crate::locus_read_native::ActivityRead::fromView(
+                    read, sample.clone().map(std::borrow::Cow::Owned),
                 )?));
-                (None, index)
+                (None, *index)
             } else {
                 (None, self.sampleIndex(read)?)
             }

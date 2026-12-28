@@ -8,7 +8,7 @@ use crate::{
     genotype_index_calculator::in_process::{alleleCountsToIndex, genotypeCount},
     genotype_utils::{approximateDiploidLikelihoods, genotypeIsUsableForAFCalculation},
     instance_method::invoke,
-    math_utils::{normalizeLog10, pow10, Log10Methods},
+    math_utils::{normalizeLog10, pow10, AlleleFrequencyLog10Methods},
     natural_log_utils::unary,
     reference_types::HtsResult,
 };
@@ -122,7 +122,7 @@ fn genotypeIndicesWithOnlyRefAndSpanDel(
 // change on every iteration, even when genotype likelihoods are fixed.
 #[derive(Default)]
 struct SiteConstants<'j> {
-    math: Log10Methods<'j>,
+    math: AlleleFrequencyLog10Methods<'j>,
     diploid_count: Option<i32>,
     log10_e: Option<f64>,
     log10_copies: [Option<f64>; 2],
@@ -274,7 +274,7 @@ fn diploidPosteriors(
     env: &mut JNIEnv,
     rows: &[[f64; 3]],
     frequencies: &[f64],
-    math: &Log10Methods,
+    math: &AlleleFrequencyLog10Methods,
     mut consume: impl FnMut(&mut JNIEnv, [f64; 3]) -> HtsResult<()>,
 ) -> HtsResult<()> {
     let weights = [
@@ -458,7 +458,7 @@ impl AlleleFrequencyCalculator {
         })?;
         let mut alleleCounts = vec![0.; n];
         let mut site = SiteConstants {
-            math: Log10Methods::bind(env)?,
+            math: AlleleFrequencyLog10Methods::bind(env)?,
             ..SiteConstants::default()
         };
         let mut frequencies = vec![-site.math.log10(env, n as f64)?; n];
@@ -493,7 +493,9 @@ impl AlleleFrequencyCalculator {
             for ((posterior, &a), &b) in frequencies.iter_mut().zip(&prior).zip(&alleleCounts) {
                 *posterior = a + b;
             }
-            frequencies = Dirichlet::new(env, &frequencies)?.log10MeanWeights(env)?;
+            // The posterior is private to this iteration. Only its transformed
+            // weights are needed on the next pass or in finish().
+            Dirichlet::log10MeanWeightsInPlace(env, &mut frequencies)?;
         }
         Self::finish(
             &mut site,
@@ -651,6 +653,33 @@ impl AlleleFrequencyCalculator {
         returnZeroIfRefIsMax: bool,
     ) -> HtsResult<f64> {
         use crate::math_utils::{logToLog10, maxElementIndex};
+        #[cfg(target_arch = "x86_64")]
+        {
+            use crate::{
+                allele_frequency_calculator_native::AlleleFrequencyCalculator as Native,
+                math_utils_native::Log10Math,
+            };
+            let native = Native::new(
+                self.refPseudocount,
+                self.snpPseudocount,
+                self.indelPseudocount,
+                self.defaultPloidy,
+                Log10Math {
+                    exp: rupicard_jdk::java::lang::math::exp_f64,
+                    log10: crate::math_utils::jdkLog10,
+                    factorialLog: commons_math::combinatorics::factorial_log,
+                    pow10: rupicard_core::picard::fingerprint::haplotype_probabilities_using_log_likelihoods::probability_pow10,
+                },
+            );
+            // An invalid vector can require a pending Java exception. Preserve
+            // the original diagnostic path when the native reduction fails.
+            if let Ok(result) = native.calculateSingleSampleBiallelicNonRefPosterior(
+                log10GenotypeLikelihoods,
+                returnZeroIfRefIsMax,
+            ) {
+                return Ok(result);
+            }
+        }
         if returnZeroIfRefIsMax && maxElementIndex(log10GenotypeLikelihoods)? == 0 {
             return Ok(0.0);
         }

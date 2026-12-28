@@ -28,6 +28,7 @@
 use std::collections::HashSet;
 use std::io::{self, ErrorKind, Read};
 use std::path::Path;
+use std::sync::Arc;
 
 const VERSION: u32 = u32::MAX - 2;
 const VAR_NUM: i32 = i32::MAX;
@@ -53,8 +54,13 @@ pub struct ArraySchema {
     array_workspace: Vec<u8>,
     array_name: Vec<u8>,
     capacity: usize,
-    attributes: Vec<String>,
     domain: [i64; 4],
+    fields: Arc<FieldLayout>,
+}
+
+#[derive(Debug)]
+struct FieldLayout {
+    attributes: Vec<String>,
     types: Vec<u8>,
     cell_val_num: Vec<i32>,
     compression_level: Vec<u8>,
@@ -120,6 +126,31 @@ fn validate_length(names: &HashSet<&str>, name: &str, n: i32) -> io::Result<()> 
 }
 
 impl ArraySchema {
+    fn local_name(array_path: &Path) -> io::Result<&[u8]> {
+        let path = array_path.as_os_str().as_encoded_bytes();
+        if !array_path.is_absolute()
+            || array_path.file_name().is_none()
+            || path.len() > TILEDB_NAME_MAX_LEN
+            || path.contains(&0)
+        {
+            return Err(invalid("Invalid local array path"));
+        }
+        Ok(path)
+    }
+
+    /// Create a partition of the same import. Physical attributes and
+    /// codec levels are immutable. The array name is always the new path,
+    /// with the same spelling and validation as in ArraySchema::new.
+    pub fn at_path(&self, array_path: &Path) -> io::Result<Self> {
+        Ok(Self {
+            array_workspace: Vec::new(),
+            array_name: Self::local_name(array_path)?.to_vec(),
+            capacity: self.capacity,
+            domain: self.domain,
+            fields: Arc::clone(&self.fields),
+        })
+    }
+
     /// Initialize a local sparse array with default gzip compression and
     /// delta coding of coordinates and variable-width offsets. The caller
     /// supplies physical attributes in storage order, excluding coordinates.
@@ -129,14 +160,7 @@ impl ArraySchema {
         domain: [i64; 4],
         fields: Vec<(String, FieldType, Option<usize>)>,
     ) -> io::Result<Self> {
-        let path = array_path.as_os_str().as_encoded_bytes();
-        if !array_path.is_absolute()
-            || array_path.file_name().is_none()
-            || path.len() > TILEDB_NAME_MAX_LEN
-            || path.contains(&0)
-        {
-            return Err(invalid("Invalid local array path"));
-        }
+        let path = Self::local_name(array_path)?;
         let count = fields.len();
         if capacity == 0
             || capacity > isize::MAX as usize / 16
@@ -181,12 +205,14 @@ impl ArraySchema {
             array_workspace: Vec::new(),
             array_name: path.to_vec(),
             capacity,
-            attributes,
             domain,
-            types,
-            cell_val_num,
-            compression_level: vec![level; count + 1],
-            offsets_compression_level,
+            fields: Arc::new(FieldLayout {
+                attributes,
+                types,
+                cell_val_num,
+                compression_level: vec![level; count + 1],
+                offsets_compression_level,
+            }),
         })
     }
 
@@ -273,24 +299,26 @@ impl ArraySchema {
             array_workspace,
             array_name,
             capacity,
-            attributes,
             domain,
-            types,
-            cell_val_num,
-            compression_level,
-            offsets_compression_level,
+            fields: Arc::new(FieldLayout {
+                attributes,
+                types,
+                cell_val_num,
+                compression_level,
+                offsets_compression_level,
+            }),
         })
     }
 
     pub fn serialize(&self) -> Vec<u8> {
-        let count = self.attributes.len();
+        let count = self.fields.attributes.len();
         let mut out = VERSION.to_le_bytes().to_vec();
         put_string(&mut out, &self.array_workspace);
         put_string(&mut out, &self.array_name);
         out.extend_from_slice(&[0, 0, 1]);
         out.extend_from_slice(&(self.capacity as i64).to_le_bytes());
         out.extend_from_slice(&(count as i32).to_le_bytes());
-        for name in &self.attributes {
+        for name in &self.fields.attributes {
             put_string(&mut out, name.as_bytes());
         }
         out.extend_from_slice(&2i32.to_le_bytes());
@@ -301,27 +329,27 @@ impl ArraySchema {
             out.extend_from_slice(&v.to_le_bytes());
         }
         out.extend_from_slice(&0i32.to_le_bytes());
-        out.extend_from_slice(&self.types);
-        for v in &self.cell_val_num {
+        out.extend_from_slice(&self.fields.types);
+        for v in &self.fields.cell_val_num {
             out.extend_from_slice(&v.to_le_bytes());
         }
         out.resize(out.len() + count, GZIP);
         out.push(DELTA_GZIP);
-        out.extend_from_slice(&self.compression_level);
+        out.extend_from_slice(&self.fields.compression_level);
         out.extend(
-            self.cell_val_num
+            self.fields.cell_val_num
                 .iter()
                 .map(|&n| if n == VAR_NUM { DELTA_GZIP } else { 0 }),
         );
-        out.extend_from_slice(&self.offsets_compression_level);
+        out.extend_from_slice(&self.fields.offsets_compression_level);
         out
     }
 
     /// Compare the cell layout independently of array location and compression.
     pub fn same_layout(&self, other: &Self) -> bool {
-        self.attributes == other.attributes
-            && self.types == other.types
-            && self.cell_val_num == other.cell_val_num
+        self.fields.attributes == other.fields.attributes
+            && self.fields.types == other.fields.types
+            && self.fields.cell_val_num == other.fields.cell_val_num
             && self.capacity == other.capacity
             && self.domain == other.domain
     }
@@ -330,31 +358,31 @@ impl ArraySchema {
         self.capacity
     }
     pub fn attributes(&self) -> &[String] {
-        &self.attributes
+        &self.fields.attributes
     }
     pub fn domain(&self) -> [i64; 4] {
         self.domain
     }
     pub fn var_size(&self, id: usize) -> bool {
-        self.cell_val_num.get(id) == Some(&VAR_NUM)
+        self.fields.cell_val_num.get(id) == Some(&VAR_NUM)
     }
 
     /// Fixed file width per cell. Variable attributes store one u64 offset.
     pub fn cell_size(&self, id: usize) -> io::Result<usize> {
-        if id == self.attributes.len() {
+        if id == self.fields.attributes.len() {
             return Ok(16);
         }
         if self.var_size(id) {
             return Ok(8);
         }
-        let width: usize = match self.types.get(id) {
+        let width: usize = match self.fields.types.get(id) {
             Some(0 | 2) => 4,
             Some(1 | 3) => 8,
             Some(4) => 1,
             _ => return Err(invalid("Unknown attribute")),
         };
         width
-            .checked_mul(self.cell_val_num[id] as usize)
+            .checked_mul(self.fields.cell_val_num[id] as usize)
             .ok_or_else(|| invalid("Cell too large"))
     }
 
@@ -363,9 +391,9 @@ impl ArraySchema {
             if !self.var_size(id) {
                 return Err(invalid("No offsets for fixed field"));
             }
-            &self.offsets_compression_level
+            &self.fields.offsets_compression_level
         } else {
-            &self.compression_level
+            &self.fields.compression_level
         };
         levels
             .get(id)

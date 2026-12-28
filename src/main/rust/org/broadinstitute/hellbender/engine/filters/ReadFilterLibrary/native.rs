@@ -23,7 +23,7 @@ mod flow;
 #[path = "../MetricsReadFilter.rs"]
 pub(crate) mod metrics;
 #[path = "../NotOpticalDuplicateReadFilter.rs"]
-mod optical;
+pub(crate) mod optical;
 #[path = "../OverclippedReadFilter.rs"]
 mod overclipped;
 #[path = "../IntervalOverlapReadFilter.rs"]
@@ -37,52 +37,33 @@ mod read_tag;
 #[path = "../SoftClippedReadFilter.rs"]
 mod soft_clipped;
 
-// Filter-specific options must only become required when their plugin is active.
+// Pinned JAR discovery order, followed by declaration order within each
+// filter. These fields are required only when their plugin is active.
 use crate::read_filter_argument_definitions as rf;
 pub(crate) const ARGUMENTS: &[(Spec<'static>, &str)] = &[
     (
-        Spec::new(rf::MIN_READ_LENGTH_ARG_NAME, "", false, false),
-        "ReadLengthReadFilter",
+        Spec::new(rf::AMBIGUOUS_FILTER_FRACTION_NAME, "", false, false),
+        "AmbiguousBaseReadFilter",
     ),
     (
-        Spec::new(rf::MAX_READ_LENGTH_ARG_NAME, "", false, false),
-        "ReadLengthReadFilter",
+        Spec::new(rf::AMBIGUOUS_FILTER_BASES_NAME, "", false, false),
+        "AmbiguousBaseReadFilter",
     ),
     (
-        Spec::new(rf::MIN_FRAGMENT_LENGTH_NAME, "", false, false),
-        "FragmentLengthReadFilter",
-    ),
-    (
-        Spec::new(rf::MAX_FRAGMENT_LENGTH_NAME, "", false, false),
-        "FragmentLengthReadFilter",
-    ),
-    (
-        Spec::new(rf::KEEP_REVERSE_STRAND_ONLY_NAME, "", true, false),
-        "ReadStrandFilter",
-    ),
-    (
-        Spec::new(rf::READ_NAME_LONG_NAME, "", false, true),
-        "ReadNameReadFilter",
-    ),
-    (
-        Spec::new(rf::KEEP_READ_GROUP_LONG_NAME, "", false, false),
-        "ReadGroupReadFilter",
-    ),
-    (
-        Spec::new(rf::SAMPLE_NAME, rf::SAMPLE_NAME, false, true),
-        "SampleReadFilter",
-    ),
-    (
-        Spec::new(rf::LIBRARY_NAME, rf::LIBRARY_NAME, false, true),
-        "LibraryReadFilter",
+        Spec::new(rf::READ_FILTER_EXPRESSION_LONG_NAME, "", false, true),
+        "JexlExpressionReadTagValueFilter",
     ),
     (
         Spec::new(rf::MATE_TOO_DISTANT_LENGTH, "", false, false),
         "MateDistantReadFilter",
     ),
     (
-        Spec::new(rf::MAXIMUM_END_CLIPPED_BASES, "", false, false),
-        "ExcessiveEndClippedReadFilter",
+        Spec::new(rf::LIBRARY_NAME, rf::LIBRARY_NAME, false, true),
+        "LibraryReadFilter",
+    ),
+    (
+        Spec::new(rf::KEEP_REVERSE_STRAND_ONLY_NAME, "", true, false),
+        "ReadStrandFilter",
     ),
     (
         Spec::new(rf::FILTER_TOO_SHORT_NAME, "", false, false),
@@ -93,12 +74,24 @@ pub(crate) const ARGUMENTS: &[(Spec<'static>, &str)] = &[
         "OverclippedReadFilter",
     ),
     (
-        Spec::new(rf::AMBIGUOUS_FILTER_FRACTION_NAME, "", false, false),
-        "AmbiguousBaseReadFilter",
+        Spec::new(rf::MAXIMUM_END_CLIPPED_BASES, "", false, false),
+        "ExcessiveEndClippedReadFilter",
     ),
     (
-        Spec::new(rf::AMBIGUOUS_FILTER_BASES_NAME, "", false, false),
-        "AmbiguousBaseReadFilter",
+        Spec::new(rf::KEEP_INTERVAL_NAME, "", false, true).suppress_file_expansion(),
+        "IntervalOverlapReadFilter",
+    ),
+    (
+        Spec::new(rf::BLACK_LISTED_LANES_LONG_NAME, "", false, true),
+        "PlatformUnitReadFilter",
+    ),
+    (
+        Spec::new(rf::KEEP_READ_GROUP_LONG_NAME, "", false, false),
+        "ReadGroupReadFilter",
+    ),
+    (
+        Spec::new(rf::READ_GROUP_BLACK_LIST_LONG_NAME, "", false, true),
+        "ReadGroupBlackListReadFilter",
     ),
     (
         Spec::new(rf::SOFT_CLIPPED_RATIO_THRESHOLD, "", false, false),
@@ -107,6 +100,22 @@ pub(crate) const ARGUMENTS: &[(Spec<'static>, &str)] = &[
     (
         Spec::new(rf::SOFT_CLIPPED_LEADING_TRAILING_RATIO_THRESHOLD, "", false, false),
         "SoftClippedReadFilter",
+    ),
+    (
+        Spec::new(rf::MAX_FRAGMENT_LENGTH_NAME, "", false, false),
+        "FragmentLengthReadFilter",
+    ),
+    (
+        Spec::new(rf::MIN_FRAGMENT_LENGTH_NAME, "", false, false),
+        "FragmentLengthReadFilter",
+    ),
+    (
+        Spec::new(rf::READ_NAME_LONG_NAME, "", false, true),
+        "ReadNameReadFilter",
+    ),
+    (
+        Spec::new(rf::SAMPLE_NAME, rf::SAMPLE_NAME, false, true),
+        "SampleReadFilter",
     ),
     (
         Spec::new(rf::READ_FILTER_TAG, "", false, false),
@@ -121,20 +130,16 @@ pub(crate) const ARGUMENTS: &[(Spec<'static>, &str)] = &[
         "ReadTagValueFilter",
     ),
     (
+        Spec::new(rf::MAX_READ_LENGTH_ARG_NAME, "", false, false),
+        "ReadLengthReadFilter",
+    ),
+    (
+        Spec::new(rf::MIN_READ_LENGTH_ARG_NAME, "", false, false),
+        "ReadLengthReadFilter",
+    ),
+    (
         Spec::new(rf::PL_FILTER_NAME_LONG_NAME, "", false, true),
         "PlatformReadFilter",
-    ),
-    (
-        Spec::new(rf::BLACK_LISTED_LANES_LONG_NAME, "", false, true),
-        "PlatformUnitReadFilter",
-    ),
-    (
-        Spec::new(rf::READ_GROUP_BLACK_LIST_LONG_NAME, "", false, true),
-        "ReadGroupBlackListReadFilter",
-    ),
-    (
-        Spec::new(rf::KEEP_INTERVAL_NAME, "", false, true).suppress_file_expansion(),
-        "IntervalOverlapReadFilter",
     ),
     (
         Spec::new("read-filter-max-hmer", "", false, false),
@@ -142,18 +147,90 @@ pub(crate) const ARGUMENTS: &[(Spec<'static>, &str)] = &[
     ),
 ];
 
-pub(crate) fn validate(args: &ParsedArguments<'_>, mapping_quality_default: bool) -> HtsResult<()> {
-    validate_defaults(args, mapping_quality_default, false)
+const INTEGER_ARGUMENTS: [&str; 9] = [
+    rf::AMBIGUOUS_FILTER_BASES_NAME,
+    rf::MATE_TOO_DISTANT_LENGTH,
+    rf::FILTER_TOO_SHORT_NAME,
+    rf::MAXIMUM_END_CLIPPED_BASES,
+    rf::MAX_FRAGMENT_LENGTH_NAME,
+    rf::MIN_FRAGMENT_LENGTH_NAME,
+    rf::MAX_READ_LENGTH_ARG_NAME,
+    rf::MIN_READ_LENGTH_ARG_NAME,
+    "read-filter-max-hmer",
+];
+
+#[derive(Default)]
+pub(super) struct BoundValues {
+    numbers: [Option<i32>; INTEGER_ARGUMENTS.len()],
+    ambiguous_fraction: Option<f64>,
+    clipped_ratio: Option<f64>,
+    leading_trailing_ratio: Option<f64>,
+    tag: read_tag::native::Arguments,
 }
 
-pub(crate) fn validate_defaults(args: &ParsedArguments<'_>, mapping_quality_default: bool,
-                               read_length_default: bool) -> HtsResult<()> {
-    let selected = |owner: &str| {
-        (read_length_default && owner == "ReadLengthReadFilter") || args.getAllUserEnabledReadFilterNames()
-            .any(|name| name == owner)
-    };
+impl BoundValues {
+    pub(super) fn bind_numbers(
+        &mut self, number: impl Fn(&str) -> HtsResult<Option<i32>>,
+    ) -> HtsResult<()> {
+        for (value, key) in self.numbers.iter_mut().zip(INTEGER_ARGUMENTS) {
+            *value = number(key)?;
+        }
+        Ok(())
+    }
+
+    fn number(&self, key: &str) -> Option<Option<i32>> {
+        INTEGER_ARGUMENTS.iter().position(|&name| name == key).map(|i| self.numbers[i])
+    }
+}
+
+// Barclay constructs scalar arguments before checking plugin ownership.
+// Use the unexpanded operands here so that literal nulls from list files
+// remain data. The parser has already rejected repeated scalar options.
+pub(super) fn bind_values(args: &ParsedArguments<'_>) -> HtsResult<BoundValues> {
+    let mut bound = BoundValues::default();
+    for (key, value) in args.occurrences() {
+        let Some(raw) = value else { continue; };
+        match key {
+            rf::AMBIGUOUS_FILTER_FRACTION_NAME => {
+                if raw == "null" {
+                    return Err(Failure(1, "Illegal argument value: Argument 'ambig-filter-frac' is not a nullable argument type.".into()));
+                }
+                bound.ambiguous_fraction = Some(decimal(key, raw)?);
+            }
+            rf::SOFT_CLIPPED_RATIO_THRESHOLD if raw != "null" => {
+                bound.clipped_ratio = Some(decimal(key, raw)?);
+            }
+            rf::SOFT_CLIPPED_LEADING_TRAILING_RATIO_THRESHOLD if raw != "null" => {
+                bound.leading_trailing_ratio = Some(decimal(key, raw)?);
+            }
+            rf::READ_FILTER_TAG => bound.tag.set_name(raw),
+            rf::READ_FILTER_TAG_COMP => bound.tag.set_comparison(raw)?,
+            rf::READ_FILTER_TAG_OP => bound.tag.set_operator(raw)?,
+            _ if raw == "null" => {
+                let alias = match key {
+                    rf::SAMPLE_NAME => "sample/sample",
+                    rf::LIBRARY_NAME => "library/library",
+                    rf::READ_NAME_LONG_NAME | rf::BLACK_LISTED_LANES_LONG_NAME
+                    | rf::PL_FILTER_NAME_LONG_NAME | rf::READ_FILTER_EXPRESSION_LONG_NAME
+                    | rf::READ_GROUP_BLACK_LIST_LONG_NAME | rf::KEEP_INTERVAL_NAME => key,
+                    _ => continue,
+                };
+                return Err(Failure(1, format!("Non \"null\" value must be provided for '{alias}'")));
+            }
+            _ => {}
+        }
+    }
+    Ok(bound)
+}
+
+pub(super) fn validate_dependencies(
+    args: &ParsedArguments<'_>, defaults: &[&str],
+) -> HtsResult<()> {
     let check = |key: &str, short: &str, owner: &str| {
-        if args.has(key) && !selected(owner) {
+        if args.has(key)
+            && !defaults.contains(&owner)
+            && !args.getAllUserEnabledReadFilterNames().any(|name| name == owner)
+        {
             return Err(Failure(1, format!(
                 "Argument \"{short}/{key}\" is only valid when the argument \"{owner}\" is specified"
             )));
@@ -161,36 +238,60 @@ pub(crate) fn validate_defaults(args: &ParsedArguments<'_>, mapping_quality_defa
         Ok(())
     };
     for (spec, owner) in ARGUMENTS {
+        // ReadWalker registers the two MQ fields separately. Their position
+        // in the 4.7.0.0 descriptor is just before OverclippedReadFilter.
+        if spec.name == rf::FILTER_TOO_SHORT_NAME {
+            check(rf::MINIMUM_MAPPING_QUALITY_NAME, "", "MappingQualityReadFilter")?;
+            check(rf::MAXIMUM_MAPPING_QUALITY_NAME, "", "MappingQualityReadFilter")?;
+        }
         check(spec.name, spec.short, owner)?;
     }
-    if !mapping_quality_default {
-        for key in ["minimum-mapping-quality", "maximum-mapping-quality"] {
-            check(key, "", "MappingQualityReadFilter")?;
-        }
+    Ok(())
+}
+
+// Barclay validates mutual exclusions and required fields only after the
+// descriptor has emitted its warnings and checked the requested names.
+pub(super) fn validate_values(
+    args: &ParsedArguments<'_>, read_length_default: bool,
+) -> HtsResult<()> {
+    if args.getAllUserEnabledReadFilterNames().next().is_none() {
+        return Ok(());
     }
-    for (first, second) in [
-        ("ambig-filter-frac", "ambig-filter-bases"),
-        (
-            "max-soft-clipped-ratio",
-            "max-soft-clipped-leading-trailing-ratio",
-        ),
-    ] {
-        if args.has(first) && args.has(second) {
-            return Err(Failure(
-                1,
-                format!(
-                    "Argument '{first}' cannot be used in conjunction with argument(s) {second}"
-                ),
-            ));
+    for (spec, owner) in ARGUMENTS {
+        let key = spec.name;
+        match key {
+            rf::AMBIGUOUS_FILTER_FRACTION_NAME | rf::SOFT_CLIPPED_RATIO_THRESHOLD => {
+                let second = if key == rf::AMBIGUOUS_FILTER_FRACTION_NAME {
+                    rf::AMBIGUOUS_FILTER_BASES_NAME
+                } else {
+                    rf::SOFT_CLIPPED_LEADING_TRAILING_RATIO_THRESHOLD
+                };
+                if args.has(key) && args.has(second) {
+                    return Err(Failure(1, format!(
+                        "Argument '{key}' cannot be used in conjunction with argument(s) {second}"
+                    )));
+                }
+                continue;
+            }
+            rf::MAX_READ_LENGTH_ARG_NAME if read_length_default => continue,
+            rf::MAX_READ_LENGTH_ARG_NAME | rf::KEEP_REVERSE_STRAND_ONLY_NAME
+            | rf::KEEP_READ_GROUP_LONG_NAME | rf::READ_FILTER_TAG => {}
+            _ if spec.collection => {}
+            _ => continue,
+        }
+        if args.get(key).is_none()
+            && args.getAllUserEnabledReadFilterNames().any(|name| name.as_str() == *owner)
+        {
+            return Err(Failure(1, format!("Argument {key} was missing: Argument '{key}' is required")));
         }
     }
     Ok(())
 }
 
-fn decimal(args: &ParsedArguments<'_>, name: &str) -> HtsResult<Option<f64>> {
-    args.get(name).map(|raw| double::parseDouble(&JStr::from(raw)).map_err(|_| Failure(1, format!(
+fn decimal(name: &str, raw: &str) -> HtsResult<f64> {
+    double::parseDouble(&JStr::from(raw)).map_err(|_| Failure(1, format!(
         "Argument {name} has a bad value: {raw}. Failure constructing 'Double' from the string '{raw}'."
-    )))).transpose()
+    )))
 }
 
 pub(crate) fn read_group(read: &SAMRecord) -> HtsResult<Option<&str>> {
@@ -304,10 +405,11 @@ pub(crate) enum Filter<'a> {
     MappingQualityNotZero,
     MappingQuality(i32, i32),
     ReadLength(ReadLengthReadFilter),
+    ReadLengthNullMaximum(i32),
     FragmentLength(FragmentLengthReadFilter),
     ReadStrand(bool),
     ReadName(HashSet<&'a str>),
-    ReadGroup(&'a str),
+    ReadGroup(Option<&'a str>),
     Sample(HashSet<&'a str>),
     Library(HashSet<&'a str>),
     CigarContainsNoN,
@@ -350,6 +452,25 @@ impl<'a> Filter<'a> {
         min: i32,
         max: i32,
     ) -> HtsResult<Self> {
+        Self::parse_bound(name, args, min, max, None, None)
+    }
+
+    /// Shared ReadWalker bindings are already validated. Callers supplying
+    /// one filter directly continue to parse just that filter's arguments.
+    pub(super) fn parse_bound(
+        name: &str,
+        args: &'a ParsedArguments<'_>,
+        min: i32,
+        max: i32,
+        default_length: Option<i32>,
+        bound: Option<&BoundValues>,
+    ) -> HtsResult<Self> {
+        let configured = |key: &str, fallback: i32| -> HtsResult<i32> {
+            match bound.and_then(|values| values.number(key)) {
+                Some(value) => Ok(value.unwrap_or(fallback)),
+                None => number(args, key, fallback),
+            }
+        };
         let required = |key: &str| {
             args.get(key).ok_or_else(|| {
                 Failure(
@@ -373,11 +494,7 @@ impl<'a> Filter<'a> {
             "HmerQualitySymetricReadFilter" => Self::HmerQualitySymetric,
             "FlowBasedTPAttributeSymetricReadFilter" => Self::FlowBasedTPAttributeSymetric,
             "FlowBasedTPAttributeValidReadFilter" => Self::FlowBasedTPAttributeValid(
-                super::tp_valid::FlowBasedTPAttributeValidReadFilter(number(
-                    args,
-                    "read-filter-max-hmer",
-                    12,
-                )?),
+                super::tp_valid::FlowBasedTPAttributeValidReadFilter(configured("read-filter-max-hmer", 12)?),
             ),
             "WellformedFlowBasedReadFilter" => Self::WellformedFlowBased(
                 args.get("verbosity") != Some("ERROR"),
@@ -396,19 +513,29 @@ impl<'a> Filter<'a> {
             "MappingQualityNotZeroReadFilter" => Self::MappingQualityNotZero,
             "MappingQualityReadFilter" => Self::MappingQuality(min, max),
             "ReadLengthReadFilter" => {
-                required("max-read-length")?;
-                Self::ReadLength(ReadLengthReadFilter {
-                    minimum: number(args, "min-read-length", 1)?,
-                    maximum: number(args, "max-read-length", i32::MAX)?,
-                })
+                let maximum = match default_length {
+                    Some(_) => args.get("max-read-length"),
+                    None => Some(required("max-read-length")?),
+                };
+                let minimum = configured("min-read-length", default_length.unwrap_or(1))?;
+                if maximum == Some("null") {
+                    Self::ReadLengthNullMaximum(minimum)
+                } else {
+                    Self::ReadLength(ReadLengthReadFilter {
+                        minimum, maximum: configured("max-read-length", i32::MAX)?,
+                    })
+                }
             }
             "FragmentLengthReadFilter" => Self::FragmentLength(FragmentLengthReadFilter {
-                minimum: number(args, "min-fragment-length", 0)?,
-                maximum: number(args, "max-fragment-length", 1_000_000)?,
+                minimum: configured("min-fragment-length", 0)?,
+                maximum: configured("max-fragment-length", 1_000_000)?,
             }),
             "ReadStrandFilter" => Self::ReadStrand(required("keep-reverse-strand-only")? == "true"),
             "ReadNameReadFilter" => Self::ReadName(values("read-name")?),
-            "ReadGroupReadFilter" => Self::ReadGroup(required("keep-read-group")?),
+            "ReadGroupReadFilter" => {
+                let group = required("keep-read-group")?;
+                Self::ReadGroup((group != "null").then_some(group))
+            }
             "SampleReadFilter" => Self::Sample(values("sample")?),
             "LibraryReadFilter" => Self::Library(values("library")?),
             "CigarContainsNoNOperator" => Self::CigarContainsNoN,
@@ -425,19 +552,23 @@ impl<'a> Filter<'a> {
             "MateUnmappedAndUnmappedReadFilter" => Self::MateUnmappedAndUnmapped,
             "AlignmentAgreesWithHeaderReadFilter" => Self::AlignmentAgreesWithHeader,
             "MateDistantReadFilter" => {
-                Self::MateDistant(number(args, "mate-too-distant-length", 1000)?)
+                Self::MateDistant(configured("mate-too-distant-length", 1000)?)
             }
             "ExcessiveEndClippedReadFilter" => {
-                Self::ExcessiveEndClipped(number(args, "max-clipped-bases", 1000)?)
+                Self::ExcessiveEndClipped(configured("max-clipped-bases", 1000)?)
             }
             "OverclippedReadFilter" => Self::Overclipped(
-                number(args, "filter-too-short", 30)?,
+                configured("filter-too-short", 30)?,
                 args.get("dont-require-soft-clips-both-ends") == Some("true"),
             ),
             "AmbiguousBaseReadFilter" => Self::AmbiguousBase(
-                decimal(args, "ambig-filter-frac")?.unwrap_or(0.05),
-                args.get("ambig-filter-bases")
-                    .map(|_| number(args, "ambig-filter-bases", 0))
+                match bound {
+                    Some(values) => values.ambiguous_fraction,
+                    None => args.get(rf::AMBIGUOUS_FILTER_FRACTION_NAME)
+                        .map(|raw| decimal(rf::AMBIGUOUS_FILTER_FRACTION_NAME, raw)).transpose()?,
+                }.unwrap_or(0.05),
+                args.get("ambig-filter-bases").filter(|raw| *raw != "null")
+                    .map(|_| configured("ambig-filter-bases", 0))
                     .transpose()?,
             ),
             "SoftClippedReadFilter" => {
@@ -447,13 +578,23 @@ impl<'a> Filter<'a> {
                 } else {
                     "max-soft-clipped-ratio"
                 };
-                Self::SoftClipped(decimal(args, key)?, ends)
+                let maximum = match bound {
+                    Some(values) if ends => values.leading_trailing_ratio,
+                    Some(values) => values.clipped_ratio,
+                    None => args.get(key).filter(|&raw| raw != "null")
+                        .map(|raw| decimal(key, raw)).transpose()?,
+                };
+                Self::SoftClipped(maximum, ends)
             }
-            "ReadTagValueFilter" => Self::ReadTagValue(read_tag::native::ReadTagValueFilter::new(
-                required("read-filter-tag")?,
-                args.get("read-filter-tag-comp"),
-                args.get("read-filter-tag-op"),
-            )?),
+            "ReadTagValueFilter" => {
+                let name = required(rf::READ_FILTER_TAG)?;
+                Self::ReadTagValue(match bound {
+                    Some(values) => values.tag.filter(name),
+                    None => read_tag::native::ReadTagValueFilter::new(
+                        name, args.get(rf::READ_FILTER_TAG_COMP), args.get(rf::READ_FILTER_TAG_OP),
+                    )?,
+                })
+            }
             "PlatformReadFilter" => {
                 required("platform-filter-name")?;
                 Self::Platform(platform::native::PlatformReadFilter::new(
@@ -543,6 +684,16 @@ impl<'a> Filter<'a> {
             Self::MappingQualityNotZero => read.getMappingQuality() != 0,
             Self::MappingQuality(min, max) => (*min..=*max).contains(&read.getMappingQuality()),
             Self::ReadLength(filter) => filter.test(getLength(read)?),
+            Self::ReadLengthNullMaximum(minimum) => {
+                // Java unboxes the nullable upper bound only if the lower
+                // bound passed. Earlier filters may have rejected all reads.
+                if getLength(read)? >= *minimum {
+                    return Err(bad_record(
+                        "java.lang.NullPointerException: Cannot invoke \"java.lang.Integer.intValue()\" because \"this.maxReadLength\" is null"
+                    ));
+                }
+                false
+            }
             Self::FragmentLength(filter) => {
                 filter.test(read.getReadPairedFlag(), read.getInferredInsertSize())
             }
@@ -649,11 +800,16 @@ impl<'a> Filter<'a> {
                 .map_err(bad_record)?
                 .is_some_and(|name| names.contains(name)),
             Self::ReadGroup(group) => {
-                // With the default filter disabled a missing RG reaches
-                // ReadGroupReadFilter.test and fails on rg.equals(...).
-                read_group(read)?.ok_or_else(|| bad_record(
-                    "java.lang.NullPointerException: Cannot invoke \"String.equals(Object)\" because \"rg\" is null"
-                ))? == *group
+                // ReadGroupReadFilter obtains the RG first, then tests
+                // readGroup != null before evaluating rg.equals(...).
+                let rg = read_group(read)?;
+                if let Some(group) = group {
+                    rg.ok_or_else(|| bad_record(
+                        "java.lang.NullPointerException: Cannot invoke \"String.equals(Object)\" because \"rg\" is null"
+                    ))? == *group
+                } else {
+                    false
+                }
             }
             Self::Sample(names) | Self::Library(names) => {
                 let group = read_group_record(read, inverted)?;

@@ -1,13 +1,14 @@
 //! GATK 4.7.0.0 Spark properties and local worker selection.
 #![allow(non_snake_case)]
+use crate::non_checksum_local_file_system::NonChecksumLocalFileSystem;
 use crate::failure::{Failure, HtsResult};
 use rupicard_jdk::java::lang::{integer::parseInt, j_str::JStr};
 use std::{borrow::Cow, thread};
 
 pub const MANDATORY_PROPERTIES: &[(&str, &str)] = &[
     ("spark.serializer", "org.apache.spark.serializer.KryoSerializer"),
-    ("spark.kryo.registrator", "org.broadinstitute.hellbender.engine.spark.GATKRegistrator"),
-    ("spark.hadoop.fs.file.impl", "org.broadinstitute.hellbender.engine.spark.NonChecksumLocalFileSystem"),
+    ("spark.kryo.registrator", crate::gatk_registrator::GATKRegistrator::CLASS_NAME),
+    ("spark.hadoop.fs.file.impl", NonChecksumLocalFileSystem::CLASS_NAME),
 ];
 pub const DEFAULT_PROPERTIES: &[(&str, &str)] = &[
     ("spark.kryoserializer.buffer.max", "512m"),

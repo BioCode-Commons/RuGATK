@@ -2,6 +2,7 @@
 #![allow(non_snake_case)]
 use crate::{
     failure::{Failure, HtsResult},
+    feature_interval_iterator_native::traverseVariants,
     gatk_tool_native::sequences,
     mixing_fraction_native::MixingFraction,
     read_walker_native::wellformedReadFilter,
@@ -132,16 +133,16 @@ impl CalculateMixingFractions {
         }))
     }
 
-    fn accumulate(
-        &mut self,
-        sites: &mut Vec<Singleton>,
+    fn countReads(
+        sites: &mut [Singleton],
         context: &mut ReadsContext<'_>,
     ) -> HtsResult<()> {
-        if sites.is_empty() {
-            return Ok(());
-        }
-        let intervals: Vec<_> = sites.iter().map(|s| &s.locus).collect();
-        let reads = context.iteratorForIntervals(&intervals)?;
+        let reads = if let [site] = &*sites {
+            context.iteratorForInterval(Some(&site.locus))?
+        } else {
+            let intervals: Vec<_> = sites.iter().map(|s| &s.locus).collect();
+            context.iteratorForIntervals(&intervals)?
+        };
         for read in reads {
             let read = read?;
             if read.getReadFailsVendorQualityCheckFlag() {
@@ -160,13 +161,55 @@ impl CalculateMixingFractions {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn addSite(&mut self, site: Singleton) -> HtsResult<()> {
+        let counts = self
+            .sampleCounts
+            .getMut(&site.sample)
+            .map_err(user)?
+            .ok_or_else(|| internal(format!("Unknown genotype sample {}", site.sample)))?;
+        counts.addCounts(site.counts.altCount, site.counts.totalCount);
+        Ok(())
+    }
+
+    #[cold]
+    fn replaySites(
+        &mut self,
+        sites: &mut Vec<Singleton>,
+        context: &mut ReadsContext<'_>,
+    ) -> HtsResult<()> {
+        // A later locus in a merged query can fail before the first locus
+        // has finished. No counts were committed, so discard the partial
+        // values and repeat the original one-context-per-variant traversal.
+        for mut site in sites.drain(..) {
+            site.counts = AltAndTotalReadCounts::default();
+            Self::countReads(std::slice::from_mut(&mut site), context)?;
+            self.addSite(site)?;
+        }
+        Ok(())
+    }
+
+    fn accumulate(
+        &mut self,
+        sites: &mut Vec<Singleton>,
+        context: &mut ReadsContext<'_>,
+    ) -> HtsResult<()> {
+        if sites.is_empty() {
+            return Ok(());
+        }
+        if context.hasBackingDataSource() {
+            if let Err(error) = Self::countReads(sites, context) {
+                if sites.len() == 1 {
+                    sites.clear();
+                    return Err(error);
+                }
+                return self.replaySites(sites, context);
+            }
+        }
         for site in sites.drain(..) {
-            let counts = self
-                .sampleCounts
-                .getMut(&site.sample)
-                .map_err(user)?
-                .ok_or_else(|| internal(format!("Unknown genotype sample {}", site.sample)))?;
-            counts.addCounts(site.counts.altCount, site.counts.totalCount);
+            self.addSite(site)?;
         }
         Ok(())
     }
@@ -309,38 +352,26 @@ fn execute(args: &[impl AsRef<OsStr>]) -> HtsResult<()> {
     tool.onTraversalStart(header)?;
     let mut context = ReadsContext::new(reads.as_mut(), None, Some(wellformedReadFilter));
     let mut batch: Vec<Singleton> = Vec::with_capacity(256);
-    for i in 0..ranges.len().max(1) {
-        let cursor = match ranges.get(i) {
-            Some(region) => reader.query(region.getContig(), region.getStart(), region.getEnd()),
-            None => reader.iterator(),
+    let traversal = traverseVariants(&mut reader, &ranges, |vc| {
+        let Some(site) = CalculateMixingFractions::apply(&vc)? else {
+            return Ok(());
+        };
+        if batch.last().is_some_and(|s| {
+            site.locus.getContig() != s.locus.getContig()
+                || site.locus.getStart() < s.locus.getStart()
+        }) {
+            tool.accumulate(&mut batch, &mut context)?;
         }
-        .map_err(user)?;
-        for row in cursor {
-            let vc = row.map_err(user)?;
-            if i > 0 {
-                let prev = &ranges[i - 1];
-                if prev.getContig() == vc.getContig()
-                    && prev.getStart() <= vc.getEnd()
-                    && prev.getEnd() >= vc.getStart()
-                {
-                    continue;
-                }
-            }
-            let Some(site) = CalculateMixingFractions::apply(&vc)? else {
-                continue;
-            };
-            if batch.len() == 256
-                || batch.last().is_some_and(|s| {
-                    site.locus.getContig() != s.locus.getContig()
-                        || site.locus.getStart() < s.locus.getStart()
-                })
-            {
-                tool.accumulate(&mut batch, &mut context)?;
-            }
-            batch.push(site);
+        batch.push(site);
+        if batch.len() == 256 {
+            tool.accumulate(&mut batch, &mut context)?;
         }
-        tool.accumulate(&mut batch, &mut context)?;
-    }
+        Ok(())
+    });
+    // VariantWalker queried these earlier singletons before any later
+    // VCF iterator or genotype error. A failed BAM batch drains itself.
+    tool.accumulate(&mut batch, &mut context)?;
+    traversal?;
     let result = tool.onTraversalSuccess(output)?;
     reader.close().map_err(user)?;
     if let Some(reads) = reads {

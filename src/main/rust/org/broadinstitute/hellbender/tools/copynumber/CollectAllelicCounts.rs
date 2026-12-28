@@ -2,13 +2,13 @@
 #![allow(non_snake_case)]
 use crate::{
     allelic_count_collector_native::AllelicCountCollector,
-    collect_read_counts::getDefaultReadFilters,
+    collect_read_counts::{countOutput, resolveDefaultReadFilters, runWithReadFilters},
     copy_number_argument_validation_utils::{integer, validateOutputFiles},
     failure::{Failure, HtsResult},
     gatk_tool_native::sequences,
     locus_walker_native::{traverse, LocusWalker, MAX_DEPTH_PER_SAMPLE_NAME},
     nucleotide::{Counter, Nucleotide},
-    read_walker_native::{library, ReadsPathDataSource},
+    read_walker_native::ReadsPathDataSource,
     reference_context_native::ReferenceContext,
     required_interval_argument_collection::RequiredIntervalArgumentCollection,
     sequence_dictionary_utils::validateDictionaries,
@@ -21,7 +21,7 @@ use ruhtsjdk::htsjdk::{
     samtools::{QueryInterval, SAMFileHeader},
 };
 use rupicard_barclay::argparser::command_line_argument_parser::{
-    ArgumentSpec as Spec, CommandLineArgumentParser, ParsedArguments,
+    ArgumentSpec as Spec, ParsedArguments,
 };
 use std::{ffi::OsStr, path::Path, process::ExitCode};
 
@@ -115,10 +115,12 @@ fn run(args: &ParsedArguments) -> HtsResult<()> {
         return Err(Failure(1,format!("Argument minimum-base-quality has a bad value: {minimumBaseQuality}. minimum allowed value 0")));
     }
     let depth = integer(args, MAX_DEPTH_PER_SAMPLE_NAME, 0)?;
-    let output = Path::new(args.get("output").ok_or("Missing output")?);
     // The additional library filters and MappingQualityReadFilter(30)
     // coincide with CollectReadCounts after duplicate MAPPED is resolved.
-    let mut filters = getDefaultReadFilters(args)?;
+    let mut filters = resolveDefaultReadFilters(
+        args, &["output", "intervals", "input", "reference"],
+    )?.predicates(args)?;
+    crate::command_line_program_native::checkTempDir(args.get("tmp-dir"))?;
     let spec = HtsPath::new(args.get("reference").ok_or("Missing reference")?).map_err(user)?;
     let path = spec.toPath().map_err(user)?;
     let mut reference = ReferenceContext::new(path)?;
@@ -156,6 +158,7 @@ fn run(args: &ParsedArguments) -> HtsResult<()> {
         .collect::<HtsResult<Vec<_>>>()?;
     let regions = QueryInterval::optimizeIntervals(&mut regions);
     source.setTraversalBounds(&regions, unmapped)?;
+    let output = countOutput(args)?;
     let mut tool = CollectAllelicCounts::onTraversalStart(header, output, minimumBaseQuality)?;
     if depth < 0 {
         return Err(Failure(1,format!("Argument max-depth-per-sample has a bad value: {depth}. should be a positive number")));
@@ -179,25 +182,6 @@ fn run(args: &ParsedArguments) -> HtsResult<()> {
     tool.onTraversalSuccess(output)
 }
 
-fn instanceMain(args: &[impl AsRef<OsStr>]) -> HtsResult<()> {
-    let raw = args
-        .iter()
-        .map(|arg| {
-            arg.as_ref()
-                .to_str()
-                .map(str::to_owned)
-                .ok_or("Invalid UTF-8 argument")
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut specs = FIELDS.to_vec();
-    specs.extend(library::ARGUMENTS.iter().map(|(spec, _)| *spec));
-    let parsed = CommandLineArgumentParser::new(&specs)
-        .parseArguments(&raw)
-        .map_err(|e| Failure(1, e.message))?;
-    crate::command_line_program_native::checkTempDir(parsed.get("tmp-dir"))?;
-    run(&parsed)
-}
-
 pub fn run_os(args: &[impl AsRef<OsStr>]) -> ExitCode {
-    report(instanceMain(args))
+    report(runWithReadFilters(args, FIELDS.to_vec(), run))
 }

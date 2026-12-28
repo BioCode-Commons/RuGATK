@@ -5,7 +5,9 @@ use super::{
     AlleleFrequencyCalculator, Failure, HtsResult, SimpleInterval,
 };
 use crate::{
-    genotyping_engine_native::{GenotypingArguments, GenotypingEngine},
+    genotype_assignment_method::GenotypeAssignmentMethod,
+    genotype_prior_calculator::GenotypePriorCalculator,
+    genotyping_engine_native::{GenotypeProjection, GenotypingArguments, GenotypingEngine},
     math_utils_native::Log10Math,
     quality_utils::qualToProb,
 };
@@ -22,6 +24,10 @@ pub struct ActiveRegionEvaluationGenotyper {
     engine: GenotypingEngine,
     calculator: AlleleFrequencyCalculator,
     args: GenotypingArguments,
+    assignment: Option<(GenotypeAssignmentMethod, bool)>,
+    snpHeterozygosity: f64,
+    indelHeterozygosity: f64,
+    genotypePriors: Option<GenotypePriorCalculator>,
     alleles: [Allele; 2],
     pow10: fn(f64) -> f64,
 }
@@ -50,6 +56,10 @@ impl ActiveRegionEvaluationGenotyper {
                 active.annotateAllSitesWithPLs,
             ),
             calculator,
+            assignment: None,
+            snpHeterozygosity,
+            indelHeterozygosity,
+            genotypePriors: None,
             args: GenotypingArguments {
                 maxAlternateAlleles,
                 doAlleleSpecificCalcs: false,
@@ -61,6 +71,15 @@ impl ActiveRegionEvaluationGenotyper {
             ],
             pow10: math.pow10,
         })
+    }
+
+    /// HC copies genotype arguments into its active-region configuration.
+    /// A caller without explicit HC arguments retains the minimal path.
+    pub(crate) fn withGenotypeAssignment(
+        mut self, method: GenotypeAssignmentMethod, usePosteriorProbabilitiesToCalculateQual: bool,
+    ) -> Self {
+        self.assignment = Some((method, usePosteriorProbabilitiesToCalculateQual));
+        self
     }
 
     pub fn samplePloidy(&self) -> i32 {
@@ -92,7 +111,7 @@ impl ActiveRegionEvaluationGenotyper {
         let mut builder = self.noCallBuilder()?;
         for sample in samples {
             let genotype = builder
-                .name(sample.name)
+                .nameOptional(Some(sample.name))
                 .PLFromLog10(sample.genotypeLikelihoods)
                 .make();
             genotypes.add(genotype).map_err(failure)?;
@@ -132,9 +151,26 @@ impl ActiveRegionEvaluationGenotyper {
         );
         builder.genotypes(genotypes);
         let vc = builder.makeOwned().map_err(failure)?;
-        let call = self
-            .engine
-            .calculateGenotypes(&vc, &self.calculator, &self.args, warn)?;
+        let call = if let Some((genotypeAssignmentMethod, usePosteriorProbabilitiesToCalculateQual)) = self.assignment {
+            // MinimalGenotypingEngine resolves HW priors at the first joint
+            // locus. This evaluator has fixed heterozygosities and no STR
+            // context, so the immutable prior table serves every joint site.
+            if self.genotypePriors.is_none() {
+                self.genotypePriors = Some(GenotypePriorCalculator::assumingHWFromArgs(
+                    Some(self.snpHeterozygosity), self.indelHeterozygosity,
+                )?);
+            }
+            let projection = GenotypeProjection {
+                genotypeAssignmentMethod,
+                genotypePriors: self.genotypePriors.as_ref(),
+                usePosteriorProbabilitiesToCalculateQual,
+            };
+            self.engine.calculateGenotypesForActivity(
+                &vc, &self.calculator, &self.args, projection, warn,
+            )?
+        } else {
+            self.engine.calculateGenotypes(&vc, &self.calculator, &self.args, warn)?
+        };
         let probability = match call.as_ref() {
             Some(vcOut) => qualToProb(vcOut.getPhredScaledQual(), self.pow10)?,
             None => 0.0,
@@ -291,17 +327,17 @@ impl ActiveRegionEvaluationGenotyper {
         for sample in &split {
             let p = ReadPileup::new(&sample.elements);
             let refBase = prepare(&locus, &p).map_err(ConfidenceError::Failure)?;
-            let result = referenceConfidenceModel.calcGenotypeLikelihoodsOfRefVsAny(
+            let pls = referenceConfidenceModel.calcActivityPLs(
                 self.samplePloidy(),
                 &p,
                 refBase,
                 minBaseQualityScore,
-                Some(&mut average),
+                &mut average,
                 activeRegionAltMultiplier,
             )?;
             let gt = builder
-                .name(sample.name)
-                .PLFromLog10(&result.genotypeLikelihoods)
+                .nameOptional(Some(sample.name))
+                .PLFromSlice(&pls)
                 .make();
             genotypes
                 .add(gt)

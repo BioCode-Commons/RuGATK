@@ -476,6 +476,30 @@ impl GenotypingAssembly {
     pub fn eventMaps(&self) -> Option<&[EventMap]> {
         self.eventMaps.as_deref()
     }
+
+    /// Final event map pass for this assembly's original padded reference.
+    /// Trimming discards old maps. Forced-allele insertion builds them in
+    /// trimmed haplotype order and subsequent removal/injection keeps the
+    /// two arrays aligned. Realignment changes only the reads.
+    #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+    pub(crate) fn takeEventMapsForGenotyping(
+        &mut self,
+        fullReferenceWithPadding: &[u8],
+        paddedReferenceLoc: &SimpleInterval,
+        maxMnpDistance: i32,
+    ) -> HtsResult<Vec<EventMap>> {
+        if maxMnpDistance < 0 {
+            return Err(argument("maxMnpDistance may not be negative."));
+        }
+        if let Some(maps) = self.eventMaps.take() {
+            if self.lastMaxMnpDistanceUsed == maxMnpDistance && maps.len() == self.haplotypes.len() {
+                return Ok(maps);
+            }
+        }
+        self.haplotypes.iter().map(|h| {
+            buildEventMap(h, Some(fullReferenceWithPadding), Some(paddedReferenceLoc), maxMnpDistance)
+        }).collect()
+    }
 }
 
 impl TrimmedAssemblyResultSet<'_, '_, ()> {

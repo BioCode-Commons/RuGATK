@@ -23,7 +23,7 @@ mod selection;
 #[path = "simpletsvoutput/SimpleTsvOutputRenderer.rs"]
 mod simple;
 #[path = "dataSources/DataSourceUtils.rs"]
-mod sources;
+pub(crate) mod sources;
 
 #[path = "mafOutput/MafOutputRenderer.rs"]
 mod maf;

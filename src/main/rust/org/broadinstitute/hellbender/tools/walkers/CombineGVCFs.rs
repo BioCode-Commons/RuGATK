@@ -4,6 +4,7 @@
 use crate::{
     apply_bqsr_unique_arguments::integer,
     command_line_program_native::warnEnabled,
+    default_gatk_variant_annotation_argument_collection::DefaultGATKVariantAnnotationArgumentCollection as AnnotationArgs,
     failure::HtsResult,
     gatk_tool_native::sequences,
     gatk_variant_context_utils_native::makeGenotypeCall,
@@ -11,10 +12,10 @@ use crate::{
     genotype_gvcfs_header_native::getVCFAnnotationDescriptionsWithGenotypes,
     genotype_gvcfs_native::makeVariantAnnotations,
     joint_arguments::dbsnp_argument_collection::{DbsnpArgumentCollection, ARGUMENT, DBSNP_LONG_NAME},
+    multi_variant_data_source_native::{getMergedIteratorWithStartIntervals, StartIntervals},
     reference_confidence_variant_context_merger_native::ReferenceConfidenceVariantContextMerger,
     reference_context_native::ReferenceContext,
     required_interval_argument_collection::resolveIntervals,
-    simple_interval::SimpleInterval,
     variant_walker::native::user,
     variant_walker_base_native::{
         enabled, getDefaultToolVCFHeaderLines, internal, run_cli, writerError,
@@ -95,7 +96,7 @@ const DECLARATIONS: &[(&str, Option<&str>)] = &[
 struct CombineGVCFs<'a> {
     reference: &'a mut ReferenceContext,
     dictionary: &'a SAMSequenceDictionary,
-    intervals: Option<&'a [SimpleInterval]>,
+    intervals: &'a StartIntervals,
     vcfWriter: &'a mut dyn VariantContextWriter,
     merger: ReferenceConfidenceVariantContextMerger<'a>,
     multipleAtWhichToBreakBands: i32,
@@ -326,11 +327,7 @@ impl CombineGVCFs<'_> {
             } else {
                 break;
             };
-            if self.intervals.is_some_and(|ranges| {
-                !ranges
-                    .iter()
-                    .any(|r| r.getContig() == contig && r.getStart() <= stop && r.getEnd() >= stop)
-            }) {
+            if !self.intervals.contains(contig, stop) {
                 continue;
             }
             let bases = self
@@ -524,14 +521,12 @@ fn execute(args: &ParsedArguments) -> HtsResult<()> {
     let shardSize = crate::sharding_vcf_writer_native::maxVariantsPerShard(
         args.get("max-variants-per-shard"),
     )?;
-    crate::gatk_annotation_plugin_native::validateJointArguments(args)?;
+    let selection = AnnotationArgs::fromParsed(args);
+    crate::gatk_annotation_plugin_native::validateJointArguments(args, &selection)?;
     let grouping = crate::multi_variant_walker_grouped_on_start::Grouping::new(args)?;
     let (annotations, genotypes) = makeVariantAnnotations(
-        args.values("annotation-group"),
-        args.values("annotation"),
-        args.values("annotations-to-exclude"),
-        enabled(args, "disable-tool-default-annotations", false),
-        enabled(args, "enable-all-annotations", false),
+        &selection,
+        |_| {},
         |name| user(format!("Unsupported annotation or annotation group for CombineGVCFs: {name}")),
     )?;
     #[cfg(not(feature = "htsjdk-jni"))]
@@ -669,10 +664,14 @@ fn execute(args: &ParsedArguments) -> HtsResult<()> {
         .writeHeader(&header)
         .map_err(writerError)
         .and_then(|_| {
+            // Intermediate stops are always bounded. Input starts are
+            // filtered only when the user enabled the grouped walker flag.
+            let bounds = StartIntervals::new(intervals)?;
+            let startsOnly = enabled(args, "ignore-variants-starting-outside-interval", false);
             let mut state = CombineGVCFs {
                 reference: &mut reference,
                 dictionary: &dict,
-                intervals,
+                intervals: &bounds,
                 vcfWriter: &mut *writer,
                 merger: ReferenceConfidenceVariantContextMerger::withGenotypeCalls(
                     &inputHeader,
@@ -689,11 +688,11 @@ fn execute(args: &ParsedArguments) -> HtsResult<()> {
                 refAfterPrevPos: 0,
                 seen: false,
             };
-            crate::multi_variant_data_source_native::getMergedIteratorWithNext::<_, true>(
+            getMergedIteratorWithStartIntervals::<_, true>(
                 &mut readers,
                 &dict,
                 intervals,
-                enabled(args, "ignore-variants-starting-outside-interval", false),
+                startsOnly.then_some(&bounds),
                 |first, last, current| grouping.startsNewGroup(first, last, current),
                 |_, record| record,
                 |group, drivers, next| state.apply(group, drivers, &names, next),

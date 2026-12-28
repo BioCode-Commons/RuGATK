@@ -113,6 +113,48 @@ impl AlignmentInterval {
             cigarAlong5to3DirectionOfContig, forwardStrand, mapQual, mismatches, alnScore, alnModType })
     }
 
+    pub fn fromBwaMemAlignment(
+        alignment: crate::bwa_mem_alignment::BwaMemAlignment<'_>,
+        refNames: &[String],
+        unclippedContigLength: i32,
+    ) -> HtsResult<Self> {
+        use crate::cigar_utils::countClippedBasesForType;
+        let name = refNames.get(alignment.refId as usize).ok_or_else(|| {
+            Failure(3, format!("java.lang.IndexOutOfBoundsException: Index: {}, Size: {}",
+                alignment.refId, refNames.len()))
+        })?;
+        let referenceSpan = SimpleInterval::new(
+            Some(name), alignment.refStart.wrapping_add(1), alignment.refEnd,
+        ).map_err(|e| Failure(3, e.to_string()))?;
+        let forwardStrand = alignment.samFlag & 0x10 == 0;
+        let cigar = Cigar::fromCigarString(alignment.cigar.ok_or_else(|| {
+            Failure(3, "java.lang.NullPointerException".into())
+        })?).map_err(invalid)?;
+        let cigar = if forwardStrand { cigar } else { invertCigar(&cigar) };
+        let hardClips = countClippedBasesForType(&cigar, CigarOperator::HARD_CLIP)
+            .map_err(|e| Failure(3, e.to_string()))?;
+        if cigar.getReadLength().wrapping_add(hardClips) != unclippedContigLength {
+            // Java appends Object.toString() with a per-instance JVM identity hash.
+            return Err(invalid(format!(
+                "contig length provided in constructor and inferred length by computation are different: {unclippedContigLength}\torg.broadinstitute.hellbender.utils.bwa.BwaMemAlignment"
+            )));
+        }
+        let (startInAssembledContig, endInAssembledContig) = if forwardStrand {
+            (alignment.seqStart.wrapping_add(1), alignment.seqEnd)
+        } else {
+            (unclippedContigLength.wrapping_sub(alignment.seqEnd).wrapping_add(1),
+             unclippedContigLength.wrapping_sub(alignment.seqStart))
+        };
+        Ok(Self {
+            referenceSpan, forwardStrand, startInAssembledContig, endInAssembledContig,
+            cigarAlong5to3DirectionOfContig: cigar,
+            mapQual: SAMRecord::NO_MAPPING_QUALITY.max(alignment.mapQual),
+            mismatches: alignment.nMismatches,
+            alnScore: alignment.alignerScore,
+            alnModType: AlnModType::NONE,
+        })
+    }
+
     pub fn fromSATag(samSAtagString: &str) -> HtsResult<Self> {
         let text = samSAtagString.strip_suffix(';').unwrap_or(samSAtagString);
         if text.contains(';') {
@@ -195,9 +237,9 @@ impl AlignmentInterval {
     pub(crate) fn checkValidArgument(
         cigar: &Cigar, referenceSpan: &SimpleInterval, readStart: i32, readEnd: i32,
     ) -> HtsResult<()> {
-        // A split block is bounded by alignment operators. Any terminal
-        // insertion outside those bounds has already become a soft clip.
-        let softClippedBases = cigar.getCigarElements().iter()
+        // Only the clip count uses the temporary normalized CIGAR.
+        let normalized = crate::cigar_utils::convertTerminalInsertionToSoftClip(cigar)?;
+        let softClippedBases = normalized.getCigarElements().iter()
             .filter(|ce| ce.getOperator() == CigarOperator::S)
             .fold(0i32, |sum, ce| sum.wrapping_add(ce.getLength()));
         let readLength = cigar.getReadLength().wrapping_sub(softClippedBases);

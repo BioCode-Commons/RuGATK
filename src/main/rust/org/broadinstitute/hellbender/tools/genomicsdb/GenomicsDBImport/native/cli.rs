@@ -49,25 +49,7 @@ pub(crate) fn check_genomicsdb_tmp(path: Option<&Path>) -> HtsResult<()> {
 }
 
 #[cfg(feature = "jvm-free")]
-fn initialize_intervals(
-    args: &JointArguments,
-    dictionary: &[(String, i32)],
-    span: bool,
-) -> HtsResult<Vec<(String, i32, i32)>> {
-    use ruhtsjdk::htsjdk::samtools::{SAMSequenceDictionary, SAMSequenceRecord};
-    if args.values("intervals").is_empty() && args.values("exclude-intervals").is_empty() {
-        return Err(input_error("No intervals specified"));
-    }
-    let mut dict = SAMSequenceDictionary::new();
-    for (name, length) in dictionary {
-        dict.addSequence(SAMSequenceRecord::new(name, *length).map_err(input_error)?)
-            .map_err(input_error)?;
-    }
-    let intervals = args.traversal_intervals(&dict, span)?;
-    Ok(intervals.into_iter().map(|interval| {
-        (interval.getContig().to_owned(), interval.getStart(), interval.getEnd())
-    }).collect())
-}
+use crate::genomicsdb_import::initializeIntervalsFromDictionary as initialize_intervals;
 
 /// The standalone importer omits the GATK interval file readers.
 /// The default GATK interval set rule is UNION and its merging rule ALL.
@@ -196,8 +178,6 @@ pub fn run(args: &JointArguments) -> HtsResult<()> {
         .ok_or_else(|| input_error("Missing GenomicsDB workspace"))?;
     if [
         Some(workspace),
-        args.get("sample-name-map"),
-        args.get("header"),
         #[cfg(not(feature = "jvm-free"))]
         args.get("tmp-dir"),
     ]
@@ -213,10 +193,21 @@ pub fn run(args: &JointArguments) -> HtsResult<()> {
     if let Some(path) = &temp {
         std::fs::create_dir_all(path).map_err(input_error)?;
     }
-    let inputs = match args.get("sample-name-map") {
+    let input_path = |name: &str| {
+        args.get(name).map(crate::io_utils::getLocalPath).transpose().map_err(|error| {
+            if error.kind() == io::ErrorKind::Unsupported {
+                unsupported("URI paths")
+            } else {
+                input_error(error)
+            }
+        })
+    };
+    let sample_map = input_path("sample-name-map")?;
+    let header = input_path("header")?;
+    let inputs = match sample_map.as_deref() {
         Some(path) => Source::SampleNameMap {
             path: Path::new(path),
-            header: args.get("header"),
+            header: header.as_deref(),
         },
         None => Source::Variants(args.values("variant")),
     };
@@ -225,14 +216,18 @@ pub fn run(args: &JointArguments) -> HtsResult<()> {
         check_genomicsdb_tmp(temp.as_deref())?;
         return interval_list::run(args, Path::new(workspace), inputs, options.bypass_feature_reader);
     }
-    let mappings = initialize_mappings(
+    let (mappings, merged_dictionary) = initialize_mappings(
         inputs,
         options.bypass_feature_reader,
         command_line::get_default_tool_vcf_header_lines(args, options)?,
     )
     .map_err(input_error)?;
     let dictionary = mappings.dictionary.as_slice();
+    #[cfg(feature = "jvm-free")]
+    let intervals = initialize_intervals(args, &merged_dictionary, options.merge_input_intervals)?;
+    #[cfg(not(feature = "jvm-free"))]
     let intervals = initialize_intervals(args, dictionary, options.merge_input_intervals)?;
+    drop(merged_dictionary);
     let opened = gatk_tool_native::open_input_headers(args)?;
     // An override supplies both the merged header and the sole registered
     // feature dictionary. Ordinary -V arguments are handled by the importer.

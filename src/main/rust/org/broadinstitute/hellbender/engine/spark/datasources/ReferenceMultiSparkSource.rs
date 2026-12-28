@@ -1,8 +1,9 @@
-//! Select the local indexed FASTA or in-memory two-bit implementation.
+//! Select the FASTA, Hadoop or in-memory two-bit reference implementation.
 #![allow(non_snake_case)]
 use crate::{
-    failure::{Failure, HtsResult},
+    failure::HtsResult,
     reference_file_spark_source::ReferenceFileSparkSource,
+    reference_hadoop_spark_source::ReferenceHadoopSparkSource,
     reference_spark_source::ReferenceSparkSource,
     reference_two_bit_spark_source::ReferenceTwoBitSparkSource,
     simple_interval::SimpleInterval,
@@ -17,6 +18,7 @@ use std::path::Path;
 
 enum Source<'p> {
     Fasta(ReferenceFileSparkSource<'p>),
+    Hadoop(ReferenceHadoopSparkSource),
     TwoBit(Box<ReferenceTwoBitSparkSource<'p>>),
 }
 
@@ -44,19 +46,23 @@ impl<'p, F> ReferenceMultiSparkSource<'p, F> {
                 spec.getRawInputString()
             )));
         }
-        if spec.getScheme() == "hdfs" {
-            return Err(Failure(69, "HDFS Spark references are unavailable.".into()));
-        }
+        let referenceSource = if spec.getScheme() == "hdfs" {
+            Source::Hadoop(ReferenceHadoopSparkSource::new(spec))
+        } else {
+            Source::Fasta(ReferenceFileSparkSource::new(spec)?)
+        };
         Ok(Self {
-            referenceSource: Source::Fasta(ReferenceFileSparkSource::new(spec)?),
+            referenceSource,
             referenceWindowFunction,
         })
     }
 
-    pub fn getReferencePath(&self) -> &'p Path {
+    /// Only sources backed by a local file can be passed to a local reads reader.
+    pub fn getReferencePath(&self) -> HtsResult<&'p Path> {
         match &self.referenceSource {
-            Source::Fasta(file) => file.getReferencePath(),
-            Source::TwoBit(file) => file.getReferencePath(),
+            Source::Fasta(file) => Ok(file.getReferencePath()),
+            Source::Hadoop(file) => Err(file.hdfsFailure()),
+            Source::TwoBit(file) => Ok(file.getReferencePath()),
         }
     }
 
@@ -69,6 +75,7 @@ impl<F> ReferenceSparkSource for ReferenceMultiSparkSource<'_, F> {
     fn getReferenceBases<'i>(&self, interval: &'i SimpleInterval) -> HtsResult<ReferenceBases<'i>> {
         match &self.referenceSource {
             Source::Fasta(file) => file.getReferenceBases(interval),
+            Source::Hadoop(file) => file.getReferenceBases(interval),
             Source::TwoBit(file) => file.getReferenceBases(interval),
         }
     }
@@ -79,6 +86,7 @@ impl<F> ReferenceSparkSource for ReferenceMultiSparkSource<'_, F> {
     ) -> HtsResult<Option<SAMSequenceDictionary>> {
         match &self.referenceSource {
             Source::Fasta(file) => file.getReferenceSequenceDictionary(optReadSequenceDictionaryToMatch),
+            Source::Hadoop(file) => file.getReferenceSequenceDictionary(optReadSequenceDictionaryToMatch),
             Source::TwoBit(file) => file.getReferenceSequenceDictionary(optReadSequenceDictionaryToMatch),
         }
     }

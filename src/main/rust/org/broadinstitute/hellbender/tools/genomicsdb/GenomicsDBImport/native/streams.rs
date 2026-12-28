@@ -1,10 +1,11 @@
 //! Feed complete VCF records from local feature readers to the Rust importer.
 use super::Plan;
+use rugatk_genomicsdb::loader::vcf2tiledb::PartitionDictionary;
 use ruhtsjdk::htsjdk::variant::{
     variantcontext::{writer::VCFWriter, Allele, VariantContext},
     vcf::{VCFEncoder, VCFStreamCursor, VCFStreamReader, VCFStreamRecord},
 };
-use std::{collections::HashMap, io, path::Path};
+use std::{collections::HashMap, io, path::Path, sync::OnceLock};
 
 struct Stream<'a> {
     path: &'a str,
@@ -12,7 +13,6 @@ struct Stream<'a> {
     first: Option<VCFStreamRecord>,
     encoder: VCFEncoder,
     capacity: usize,
-    block: String,
     pending: String,
 }
 
@@ -63,11 +63,11 @@ impl Stream<'_> {
         Ok(())
     }
 
-    fn next_block(&mut self) -> io::Result<()> {
-        self.block.clear();
+    fn next_block(&mut self, block: &mut String) -> io::Result<()> {
+        block.clear();
         if !self.pending.is_empty() {
             self.ensure_capacity(self.pending.len())?;
-            self.block.push_str(&self.pending);
+            block.push_str(&self.pending);
             self.pending.clear();
         }
         loop {
@@ -81,29 +81,29 @@ impl Stream<'_> {
                     vc
                 }
             };
-            let mark = self.block.len();
+            let mark = block.len();
             // VCFStreamCodec checks the entire reference line before forwarding it.
             let needs_ascii_check = matches!(&vc, VCFStreamRecord::Parsed(_));
             match vc {
-                VCFStreamRecord::ReferenceBlock { line, .. } => self.block.push_str(&line),
+                VCFStreamRecord::ReferenceBlock { line, .. } => block.push_str(&line),
                 VCFStreamRecord::Parsed(vc) => self
                     .encoder
-                    .write(&mut self.block, &vc)
+                    .write(&mut *block, &vc)
                     .map_err(io::Error::other)?,
             }
-            self.block.push('\n');
-            if needs_ascii_check && !self.block[mark..].is_ascii() {
+            block.push('\n');
+            if needs_ascii_check && !block[mark..].is_ascii() {
                 return Err(io::Error::other(
                     "Non-ASCII VCF record in GenomicsDB stream",
                 ));
             }
-            if self.block.len() > self.capacity {
+            if block.len() > self.capacity {
                 if mark != 0 {
-                    self.pending.push_str(&self.block[mark..]);
-                    self.block.truncate(mark);
+                    self.pending.push_str(&block[mark..]);
+                    block.truncate(mark);
                     break;
                 }
-                self.ensure_capacity(self.block.len())?;
+                self.ensure_capacity(block.len())?;
             }
         }
         Ok(())
@@ -124,7 +124,6 @@ enum Readers<'a> {
     Parallel {
         workers: Vec<Worker>,
         count: usize,
-        current: String,
         started: bool,
     },
 }
@@ -136,18 +135,19 @@ impl Readers<'_> {
         }
     }
 
-    fn next_block(&mut self, index: usize) -> io::Result<&str> {
+    // load_batch passes an empty buffer whose previous records have all
+    // been consumed. Serial readers fill it in place. Workers take ownership
+    // while decoding and transfer the same allocation back to the loader.
+    fn next_block(&mut self, index: usize, block: &mut String) -> io::Result<()> {
         let unknown = || io::Error::other("Unknown VCF stream");
         match self {
             Self::Serial(streams) => {
                 let stream = streams.get_mut(index).ok_or_else(unknown)?;
-                stream.next_block()?;
-                Ok(&stream.block)
+                stream.next_block(block)
             }
             Self::Parallel {
                 workers,
                 count,
-                current,
                 started,
             } => {
                 if index >= *count {
@@ -171,30 +171,32 @@ impl Readers<'_> {
                     }
                     let worker = &mut workers[index];
                     if worker.exhausted {
-                        return Ok("");
+                        block.clear();
+                        return Ok(());
                     }
                     let ready = worker.response.recv().map_err(io::Error::other)??;
                     if ready.is_empty() {
                         worker.exhausted = true;
-                        return Ok("");
+                        block.clear();
+                        return Ok(());
                     }
                     // The loader has released the previous buffer.
-                    let spare = std::mem::replace(current, ready);
+                    let spare = std::mem::replace(block, ready);
                     worker
                         .request
                         .send((0, spare))
                         .map_err(|_| io::Error::other("VCF reader closed"))?;
-                    return Ok(current);
+                    return Ok(());
                 }
                 // A worker shared by several inputs cannot predict which
                 // one will be requested next. Preserve the on-demand path.
                 let worker = &workers[index * workers.len() / *count];
                 worker
                     .request
-                    .send((index - worker.first, std::mem::take(current)))
+                    .send((index - worker.first, std::mem::take(block)))
                     .map_err(|_| io::Error::other("VCF reader closed"))?;
-                *current = worker.response.recv().map_err(io::Error::other)??;
-                Ok(current)
+                *block = worker.response.recv().map_err(io::Error::other)??;
+                Ok(())
             }
         }
     }
@@ -245,12 +247,13 @@ impl Inputs<'_> {
             let index=self.indices.get(sample);
             let result = VCFStreamReader::open(Path::new(path), index.map(Path::new));
             result.map_err(|e| {
-                let Ok(absolute)=std::path::absolute(path) else{return e};
-                let uri=format!("file://{}",absolute.display());
                 // Preserve the Tribble cause. Re-checking index paths here can
                 // misclassify malformed data and races with file creation.
                 let detail=e.to_string();
                 if !detail.starts_with("An index is required, but none found with file ending ") {return e;}
+                use ruhtsjdk::htsjdk::io::{HtsPath, IOPath};
+                let Ok(input) = HtsPath::new(path) else { return e };
+                let uri = input.getURI();
                 let msg=format!("Failed to create reader from {uri} because of the following error:\n\t{detail}");
                 let reason=if self.parallel(){
                     format!("Couldn't read file. Error was: Failure while waiting for FeatureReader to initialize  with exception: org.broadinstitute.hellbender.exceptions.UserException: {msg}")
@@ -282,7 +285,6 @@ impl Inputs<'_> {
                 first,
                 encoder: VCFEncoder::new(header, false, false),
                 capacity,
-                block: String::new(),
                 pending: String::new(),
             };
             stream.ensure_capacity(bytes.len())?;
@@ -309,7 +311,7 @@ impl Inputs<'_> {
     pub(super) fn iterateOverSamplesInBatches(
         &self,
         plan: &Plan,
-        dictionary: &[(String, i32)],
+        dictionary: &PartitionDictionary<'_>,
         limit: i32,
         size: i32,
         mut on_batch: impl FnMut(i32, i32) -> io::Result<()>,
@@ -319,12 +321,31 @@ impl Inputs<'_> {
         }
         let size = size as usize;
         let total = self.samples.len().div_ceil(size);
+        // Do not pre-open readers or validate later array paths early.
+        // Cache only immutable plans actually used by the first batch.
+        // Keep the estimated cache size within one partition buffer even
+        // for an exome with hundreds of thousands of small intervals.
+        let mut budget = self.partition_capacity;
+        let cached = if total > 1 {
+            self.intervals.iter().skip(1).take_while(|(contig, _, _)| {
+                if let Some(rest) = budget.checked_sub(plan.partition_bytes(contig)) {
+                    budget = rest;
+                    true
+                } else {
+                    false
+                }
+            }).count()
+        } else {
+            0
+        };
+        let plans: Vec<OnceLock<Plan>> = (0..cached).map(|_| OnceLock::new()).collect();
         for batch in 0..total {
             let begin = batch * size;
             let end = (begin + size).min(self.samples.len());
             self.iterateOverChromosomeIntervals(
                 plan,
                 dictionary,
+                &plans,
                 limit,
                 begin as i64,
                 (end - 1) as i64,
@@ -341,7 +362,8 @@ impl Inputs<'_> {
     fn iterateOverChromosomeIntervals(
         &self,
         first: &Plan,
-        dictionary: &[(String, i32)],
+        dictionary: &PartitionDictionary<'_>,
+        plans: &[OnceLock<Plan>],
         limit: i32,
         begin: i64,
         last: i64,
@@ -357,8 +379,18 @@ impl Inputs<'_> {
             if i == 0 {
                 return self.rank(first, 0, begin, last);
             }
-            let plan = first.next_partition(dictionary, &self.intervals[i])?;
-            self.rank(&plan, i as i32, begin, last)
+            let slot = plans.get(i - 1);
+            if let Some(plan) = slot.and_then(OnceLock::get) {
+                return self.rank(plan, i as i32, begin, last);
+            }
+            let plan = first.next_with_dictionary(dictionary, &self.intervals[i])?;
+            self.rank(&plan, i as i32, begin, last)?;
+            if let Some(slot) = slot {
+                // Each rank runs once and the next batch starts only after
+                // all workers have joined. No writer or reader is retained.
+                let _ = slot.set(plan);
+            }
+            Ok(())
         };
         let width = count.min(limit as usize);
         #[cfg(target_os = "linux")]
@@ -450,10 +482,7 @@ impl Inputs<'_> {
                                 }
                                 for (idx, mut block) in requests {
                                     let stream = &mut streams[idx];
-                                    std::mem::swap(&mut block, &mut stream.block);
-                                    let result = stream
-                                        .next_block()
-                                        .map(|_| std::mem::take(&mut stream.block));
+                                    let result = stream.next_block(&mut block).map(|_| block);
                                     if responses.send(result).is_err() {
                                         break;
                                     }
@@ -494,7 +523,6 @@ impl Inputs<'_> {
                 Readers::Parallel {
                     workers,
                     count,
-                    current: String::new(),
                     started: false,
                 },
             );
@@ -521,8 +549,7 @@ impl Inputs<'_> {
             return Err(io::Error::other("Invalid GenomicsDB partition reader set"));
         }
         let result = plan.load_batch(first, readers.len(), |row, block| {
-            block.push_str(readers.next_block(row)?);
-            Ok(())
+            readers.next_block(row, block)
         });
         if let Readers::Serial(streams) = &mut readers {
             for stream in streams {

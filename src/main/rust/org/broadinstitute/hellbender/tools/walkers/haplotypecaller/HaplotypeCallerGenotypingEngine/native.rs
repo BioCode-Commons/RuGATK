@@ -487,6 +487,21 @@ pub fn marginalizeForGenotyping<'a>(
     applyFRD: bool,
     isNaturalLog: bool,
 ) -> HtsResult<Vec<MarginalizedReads<'a>>> {
+    marginalizeForGenotypingFromReads(
+        source, map, reads, variantCallingRelevantOverlap, applyBQD, applyFRD, isNaturalLog,
+    )
+}
+
+#[cfg(not(feature = "htsjdk-jni"))]
+pub(crate) fn marginalizeForGenotypingFromReads<'a, R: std::borrow::Borrow<SAMRecord>>(
+    source: &'a mut [SampleEvidenceLikelihoods],
+    map: &AlleleIndexMap,
+    reads: &[&[R]],
+    variantCallingRelevantOverlap: &SimpleInterval,
+    applyBQD: bool,
+    applyFRD: bool,
+    isNaturalLog: bool,
+) -> HtsResult<Vec<MarginalizedReads<'a>>> {
     if source.len() != reads.len() {
         return Err(crate::failure::Failure(
             3,
@@ -503,7 +518,7 @@ pub fn marginalizeForGenotyping<'a>(
             let read = group.get(id).ok_or_else(|| {
                 crate::failure::Failure(3, "Missing read for sample likelihood".into())
             })?;
-            qualifies(read, variantCallingRelevantOverlap)
+            qualifies(read.borrow(), variantCallingRelevantOverlap)
         })?;
     }
     Ok(projected)
@@ -515,8 +530,8 @@ pub fn marginalizeForGenotyping<'a>(
 /// indices as marginalizeForGenotyping, in the likelihoods' sample order.
 #[cfg(not(feature = "htsjdk-jni"))]
 pub fn prepareReadAlleleLikelihoodsForAnnotation<'a>(
-    mut samples: Vec<MarginalizedReads<'a>>,
-    mut alleles: Vec<Allele>,
+    samples: Vec<MarginalizedReads<'a>>,
+    alleles: Vec<Allele>,
     alleleMapper: &AlleleIndexMap,
     reads: &[&[SAMRecord]],
     perSampleFilteredReadList: &[&[usize]],
@@ -526,6 +541,30 @@ pub fn prepareReadAlleleLikelihoodsForAnnotation<'a>(
     useFilteredReadMapForAnnotations: bool,
     isSampleContaminationPresent: bool,
 ) -> HtsResult<(Vec<Allele>, Vec<MarginalizedReads<'a>>)> {
+    prepareAnnotationFromReads(
+        samples, alleles, alleleMapper, reads, perSampleFilteredReadList, callAlleles,
+        relevantReadsOverlap, emitReferenceConfidence, useFilteredReadMapForAnnotations,
+        isSampleContaminationPresent,
+    )
+}
+
+#[cfg(not(feature = "htsjdk-jni"))]
+pub(crate) fn prepareAnnotationFromReads<'a, R: std::borrow::Borrow<SAMRecord>, I>(
+    mut samples: Vec<MarginalizedReads<'a>>,
+    mut alleles: Vec<Allele>,
+    alleleMapper: &AlleleIndexMap,
+    reads: &[&[R]],
+    perSampleFilteredReadList: &[I],
+    callAlleles: &[Allele],
+    relevantReadsOverlap: &SimpleInterval,
+    emitReferenceConfidence: bool,
+    useFilteredReadMapForAnnotations: bool,
+    isSampleContaminationPresent: bool,
+) -> HtsResult<(Vec<Allele>, Vec<MarginalizedReads<'a>>)>
+where
+    I: Clone + IntoIterator,
+    I::Item: std::borrow::Borrow<usize>,
+{
     use crate::allele_likelihoods_native::{addNonReferenceAllele, updateNonRefAlleleLikelihoods};
     let mapped = alleleMapper.numberOfAlleles();
     let extraNonRef = emitReferenceConfidence
@@ -556,7 +595,7 @@ pub fn prepareReadAlleleLikelihoodsForAnnotation<'a>(
                 let read = group.get(id).ok_or_else(|| {
                     crate::failure::Failure(3, "Missing read for sample likelihood".into())
                 })?;
-                overlaps(read, relevantReadsOverlap)
+                overlaps(read.borrow(), relevantReadsOverlap)
             })?;
         }
         if emitReferenceConfidence {
@@ -569,26 +608,33 @@ pub fn prepareReadAlleleLikelihoodsForAnnotation<'a>(
     for (s, ids) in
         overlappingFilteredReads(reads, perSampleFilteredReadList, relevantReadsOverlap)?
     {
-        samples[s].addEvidence(reads[s], &ids, 0.0)?;
+        samples[s].addEvidenceFromReads(reads[s], &ids, 0.0)?;
     }
     Ok((alleles, samples))
 }
 
 #[cfg(not(feature = "htsjdk-jni"))]
-fn overlappingFilteredReads(
-    reads: &[&[SAMRecord]],
-    perSampleFilteredReadList: &[&[usize]],
+fn overlappingFilteredReads<R: std::borrow::Borrow<SAMRecord>, I>(
+    reads: &[&[R]],
+    perSampleFilteredReadList: &[I],
     loc: &SimpleInterval,
-) -> HtsResult<Vec<(usize, Vec<usize>)>> {
+) -> HtsResult<Vec<(usize, Vec<usize>)>>
+where
+    I: Clone + IntoIterator,
+    I::Item: std::borrow::Borrow<usize>,
+{
     let mut selected = Vec::new();
     let overlaps = composeReadQualifiesForGenotypingPredicate(false, false);
-    for (s, &originalList) in perSampleFilteredReadList.iter().enumerate() {
+    for (s, originalList) in perSampleFilteredReadList.iter().enumerate() {
         let mut newList = Vec::new();
-        for &id in originalList {
+        // Both a borrowed index slice and the HC exclusion range are
+        // constant-size views. Materialize only the IDs that overlap.
+        for item in (*originalList).clone() {
+            let id = *std::borrow::Borrow::<usize>::borrow(&item);
             let read = reads[s].get(id).ok_or_else(|| {
                 crate::failure::Failure(3, "Missing read for sample likelihood".into())
             })?;
-            if overlaps(read, loc)? {
+            if overlaps(read.borrow(), loc)? {
                 newList.push(id);
             }
         }

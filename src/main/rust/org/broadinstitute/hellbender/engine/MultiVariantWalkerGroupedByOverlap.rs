@@ -2,7 +2,7 @@
 #![allow(non_snake_case)]
 use crate::{
     command_line_program_native::warnEnabled,
-    failure::{Failure, HtsResult},
+    failure::HtsResult,
     multi_variant_data_source_native::{describe, MultiVariantDataSource},
     queryname_sam::exception,
     simple_interval::SimpleInterval,
@@ -23,30 +23,42 @@ impl Deref for NamedVariant {
     }
 }
 
+pub(crate) use crate::multi_variant_data_source_native::StartIntervals;
+
+impl StartIntervals {
+    pub(crate) fn beforeTraverse(
+        args: &ParsedArguments<'_>,
+        intervals: &[SimpleInterval],
+    ) -> HtsResult<Self> {
+        // GATKTool.hasUserSuppliedIntervals() checks for null. When a
+        // supplied bound has no mapped intervals, the detector is empty.
+        let supplied = !intervals.is_empty() || !args.values("intervals").is_empty()
+            || !args.values("exclude-intervals").is_empty();
+        let startsOnly = enabled(args, "ignore-variants-starting-outside-interval", false);
+        Self::new((startsOnly && supplied).then_some(intervals))
+    }
+}
+
 pub(crate) struct MultiVariantWalkerGroupedByOverlap {
     currentVariants: Vec<NamedVariant>,
     lastCurrentVariantEnd: i32,
     referenceWindowPadding: i32,
     ignoreReferenceBlocks: bool,
-    intervals: Vec<SimpleInterval>,
+    intervals: StartIntervals,
 }
 impl MultiVariantWalkerGroupedByOverlap {
     pub(crate) fn beforeTraverse(
         args: &ParsedArguments<'_>,
         base: &VariantWalkerBase,
         referenceWindowPadding: i32,
-    ) -> Self {
-        Self {
+    ) -> HtsResult<Self> {
+        Ok(Self {
             referenceWindowPadding,
             currentVariants: Vec::new(),
             lastCurrentVariantEnd: 0,
             ignoreReferenceBlocks: enabled(args, "ignore-reference-blocks", false),
-            intervals: if enabled(args, "ignore-variants-starting-outside-interval", false) {
-                base.getIntervals().to_vec()
-            } else {
-                Vec::new()
-            },
-        }
+            intervals: StartIntervals::beforeTraverse(args, base.getIntervals())?,
+        })
     }
 
     fn apply(&self, apply: &mut impl FnMut(&[NamedVariant]) -> HtsResult<()>) -> HtsResult<()> {
@@ -62,12 +74,7 @@ impl MultiVariantWalkerGroupedByOverlap {
     }
 
     fn isWithinInterval(&self, vc: &VariantContext) -> bool {
-        self.intervals.is_empty()
-            || self.intervals.iter().any(|i| {
-                i.getContig() == vc.getContig()
-                    && i.getStart() <= vc.getStart()
-                    && i.getEnd() >= vc.getStart()
-            })
+        self.intervals.isWithinInterval(vc)
     }
 
     pub(crate) fn traverse(
@@ -81,7 +88,7 @@ impl MultiVariantWalkerGroupedByOverlap {
             .iter()
             .map(|s| Rc::<str>::from(s.as_str()))
             .collect::<Vec<_>>();
-        inputs.traverse(base, |vc, src| {
+        inputs.traverseWithSource(base, |vc, driver, src| {
             if !self.isWithinInterval(&vc)
                 || (self.ignoreReferenceBlocks && vc.getAlternateAlleles()==[Allele::NON_REF_ALLELE])
             {
@@ -114,9 +121,12 @@ impl MultiVariantWalkerGroupedByOverlap {
             } else {
                 self.lastCurrentVariantEnd.max(vc.getEnd())
             };
-            let source = names.iter().find(|name| name.as_ref() == src).cloned()
-                .ok_or_else(|| Failure(3, "Unknown driving source".into()))?;
-            self.currentVariants.push(NamedVariant { source, variant:vc });
+            // The merge queue already tracks the input ordinal. Tags may
+            // share long prefixes, so do not search for them per record.
+            self.currentVariants.push(NamedVariant {
+                source: Rc::clone(&names[driver]),
+                variant: vc,
+            });
             Ok(())
         })?;
         self.afterTraverse(apply)

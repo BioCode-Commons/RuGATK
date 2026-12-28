@@ -2,19 +2,13 @@
 //! header, including any sort-order, program and read-group adjustments.
 use crate::{
     failure::{Failure, HtsResult},
-    read_headers_native,
+    read_headers_native::{self, HeaderOutput},
 };
-use ruhtsjdk::htsjdk::{
-    io::{HtsPath, IOPath},
-    samtools::{SAMFileHeader, SAMTextHeaderCodec},
-};
+use ruhtsjdk::htsjdk::samtools::{SAMFileHeader, SAMTextHeaderCodec};
 use std::{ffi::OsString, io::BufWriter, process::ExitCode};
 
-pub(crate) fn traverse(header: &SAMFileHeader, output: &str, info: bool) -> HtsResult<()> {
-    let path = HtsPath::new(output).map_err(|e| Failure(2, e.to_string()))?;
-    let stream = path
-        .getOutputStream()
-        .map_err(|e| Failure(3, format!("{}: {}", e.className(), e.getMessage())))?;
+pub(crate) fn traverse(header: &SAMFileHeader, output: &HeaderOutput<'_>, info: bool) -> HtsResult<()> {
+    let stream = output.getOutputStream("outputFile")?;
     // SAMTextHeaderCodec flushes the writer after the final line.
     SAMTextHeaderCodec::new()
         .encode(&mut BufWriter::new(stream), header)

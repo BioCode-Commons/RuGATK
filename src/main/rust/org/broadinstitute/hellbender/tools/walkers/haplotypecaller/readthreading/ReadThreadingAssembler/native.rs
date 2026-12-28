@@ -5,7 +5,10 @@ use crate::{
     queryname_sam::exception,
     read_threading_assembler_argument_collection::ReadThreadingAssemblerArgumentCollection as Arguments,
 };
-use std::{collections::BTreeMap, path::PathBuf};
+use rupicard_jdk::java::io::file::{absolute, file_name};
+use std::{
+    collections::BTreeMap, fmt::Write as _, fs::File, io::Write as _, path::PathBuf, sync::Mutex,
+};
 
 #[derive(Clone, Debug)]
 pub enum ChainPruner {
@@ -28,7 +31,53 @@ pub struct DebugHistograms {
     pub kmersUsedHistogram: BTreeMap<i32, i32>,
 }
 
+impl DebugHistograms {
+    // These two Histogram(1.0) inputs are integers. Their bin keys are
+    // unchanged, and the upstream "%.0f" renders the keys without a fraction.
+    fn add(counts: &mut BTreeMap<i32, i32>, key: i32) {
+        let count = counts.entry(key).or_default();
+        *count = count.wrapping_add(1);
+    }
+
+    fn toString(counts: &BTreeMap<i32, i32>) -> String {
+        if counts.is_empty() {
+            return "NaN".into();
+        }
+        let mut line = String::new();
+        for (key, count) in counts {
+            if !line.is_empty() {
+                line.push(',');
+            }
+            let _ = write!(line, "{key},{count}");
+        }
+        line
+    }
+
+    fn printDebugHistograms(&self) -> HtsResult<()> {
+        let path = &self.graphHaplotypeHistogramPath;
+        let mut writer = File::create(path).map_err(|e| {
+            let full = absolute(path).unwrap_or_else(|_| path.display().to_string());
+            let message = e.to_string();
+            let reason = message.split(" (os error ").next().unwrap_or(&message);
+            let detail = if path.as_os_str().as_encoded_bytes().contains(&0) {
+                "Invalid file path".to_owned()
+            } else {
+                format!("{} ({reason})", path.display())
+            };
+            Failure(2, format!("Couldn't write file {full} because exception {detail}"))
+        })?;
+        // PrintStream records I/O errors after opening. GATK does not call
+        // checkError() on this diagnostic stream.
+        let _ = writeln!(writer, "Histogram over the number of haplotypes recovered per active region:");
+        let _ = writeln!(writer, "{}", Self::toString(&self.haplotypeHistogram));
+        let _ = writeln!(writer, "\nHistogram over the average kmer size used for assembly:");
+        let _ = writeln!(writer, "{}", Self::toString(&self.kmersUsedHistogram));
+        Ok(())
+    }
+}
+
 pub struct ReadThreadingAssembler {
+    pub smithWatermanImplementation: crate::smith_waterman::Implementation,
     pub kmerSizes: Vec<i32>,
     pub dontIncreaseKmerSizesForCycles: bool,
     pub allowNonUniqueKmersInRef: bool,
@@ -49,7 +98,7 @@ pub struct ReadThreadingAssembler {
     pub chainPruner: ChainPruner,
     pub minMatchingBasesToDanglingEndRecovery: i32,
     pub graphOutputPath: Option<PathBuf>,
-    pub debugOutput: Option<DebugHistograms>,
+    pub debugOutput: Option<Box<Mutex<DebugHistograms>>>,
 }
 impl ReadThreadingAssembler {
     pub fn new(
@@ -96,6 +145,7 @@ impl ReadThreadingAssembler {
             ChainPruner::LowWeight { pruneFactor }
         };
         Ok(Self {
+            smithWatermanImplementation: crate::smith_waterman::Implementation::default(),
             kmerSizes,
             dontIncreaseKmerSizesForCycles: args.dontIncreaseKmerSizesForCycles,
             allowNonUniqueKmersInRef: args.allowNonUniqueKmersInRef,
@@ -146,11 +196,23 @@ impl ReadThreadingAssembler {
         self.graphOutputPath = Some(file);
     }
     pub fn setDebugHistogramOutput(&mut self, file: PathBuf) {
-        self.debugOutput = Some(DebugHistograms {
-            graphHaplotypeHistogramPath: file,
+        // This option is a String passed through java.io.File, not a GATKPath.
+        let path = match file.to_str() {
+            Some(text) => PathBuf::from(file_name(text)),
+            None => file,
+        };
+        self.debugOutput = Some(Box::new(Mutex::new(DebugHistograms {
+            graphHaplotypeHistogramPath: path,
             haplotypeHistogram: BTreeMap::new(),
             kmersUsedHistogram: BTreeMap::new(),
-        });
+        })));
+    }
+
+    pub fn printDebugHistograms(&self) -> HtsResult<()> {
+        if let Some(output) = &self.debugOutput {
+            output.lock().unwrap_or_else(|e| e.into_inner()).printDebugHistograms()?;
+        }
+        Ok(())
     }
 }
 
@@ -159,6 +221,12 @@ impl ReadThreadingAssembler {
 mod prepare;
 #[cfg(not(feature = "htsjdk-jni"))]
 pub use prepare::{LocalAssembly, LocalAssemblyInput, ThreadingRead};
+
+#[cfg(not(feature = "htsjdk-jni"))]
+#[path = "event_map_output.rs"]
+mod event_map_output;
+#[cfg(not(feature = "htsjdk-jni"))]
+pub(crate) use event_map_output::AssembledEventMapVariants;
 
 #[cfg(not(feature = "htsjdk-jni"))]
 #[path = "graph.rs"]

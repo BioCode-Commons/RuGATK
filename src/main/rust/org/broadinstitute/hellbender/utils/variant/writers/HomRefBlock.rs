@@ -60,19 +60,21 @@ fn update(
         return Ok(());
     }
     if let Some(original) = slot {
-        let old = JIntArray::from(env.new_local_ref(original.as_obj())?);
+        // The block owns this global handle through the in-place update.
+        // Re-read its elements each time, including when both arrays alias.
+        let old: &JIntArray = original.as_obj().into();
         let n = env.get_array_length(&array)?;
-        let m = env.get_array_length(&old)?;
+        let m = env.get_array_length(old)?;
         if n != m {
             return Err(Failure(3,format!("org.broadinstitute.hellbender.exceptions.GATKException: trying to merge different {which} array sizes: {n} != {m}")));
         }
         let mut previous = Values::default();
         let mut incoming = Values::default();
-        let mins = previous.read(env, &old, m)?;
+        let mins = previous.read(env, old, m)?;
         for (a, &b) in mins.iter_mut().zip(incoming.read(env, &array, n)?.iter()) {
             *a = (*a).min(b);
         }
-        env.set_int_array_region(&old, 0, mins)?;
+        env.set_int_array_region(old, 0, mins)?;
     } else {
         *slot = Some(env.new_global_ref(array)?);
     }
@@ -129,9 +131,9 @@ impl HomRefBlock {
             update(env, &mut self.minPPs, pp, "PP")?;
         }
         if let Some(array) = self.minPPs.as_ref().or(self.minPLs.as_ref()) {
-            let array = JIntArray::from(env.new_local_ref(array)?);
-            let len = env.get_array_length(&array)?;
-            self.minGQ = calculateGQFromPLs(Values::default().read(env, &array, len)?)?;
+            let array: &JIntArray = array.as_obj().into();
+            let len = env.get_array_length(array)?;
+            self.minGQ = calculateGQFromPLs(Values::default().read(env, array, len)?)?;
         } else if !initial || invoke!(env, g, "hasGQ", "()Z", &[])?.z()? {
             let gq = invoke!(env, g, "getGQ", "()I", &[])?.i()?;
             self.minGQ = if self.minGQ == -1 {

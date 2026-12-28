@@ -3,12 +3,15 @@
 use crate::{
     failure::{Failure, HtsResult},
     locus_walker_native::{traverseShards, LocusWalker},
-    read_walker_native::{Predicate, ReadsPathDataSource},
+    read_walker_native::{sam::ResolvedReadFilters, Predicate, ReadsPathDataSource},
     reference_context_native::ReferenceContext,
     simple_interval::SimpleInterval,
     variant_walker::native::user,
 };
-use ruhtsjdk::htsjdk::samtools::{QueryInterval, SAMSequenceDictionary};
+use ruhtsjdk::htsjdk::{
+    io::{HtsPath, IOPath},
+    samtools::{QueryInterval, SAMSequenceDictionary},
+};
 use rupicard_barclay::argparser::command_line_argument_parser::{
     ArgumentSpec as Spec, ParsedArguments,
 };
@@ -23,19 +26,24 @@ pub(crate) const FIELDS: &[Spec<'static>] = &[
 
 pub(crate) struct LocusWalkerSpark {
     readShardSize: i32,
+    bamPartitionSplitSize: i32,
     shuffle: bool,
     workers: usize,
 }
-
-type ReadFilters = for<'a, 'b> fn(&'a ParsedArguments<'b>) -> HtsResult<Vec<Predicate<'a>>>;
 
 impl LocusWalkerSpark {
     pub(crate) fn new(args: &ParsedArguments, readShardSize: i32, workers: usize) -> Self {
         Self {
             readShardSize,
+            bamPartitionSplitSize: 0,
             shuffle: args.get("shuffle") == Some("true"),
             workers,
         }
+    }
+
+    pub(crate) fn withBamPartitionSplitSize(mut self, size: i32) -> Self {
+        self.bamPartitionSplitSize = size;
+        self
     }
 
     pub(crate) fn getDownsamplingInfo(&self, maxDepthPerSample: i32) -> HtsResult<()> {
@@ -49,6 +57,44 @@ impl LocusWalkerSpark {
             ));
         }
         Ok(())
+    }
+
+    // Disq receives the reads path, not the inherited --read-index value.
+    // Use the same companion-index discovery on the driver and all workers.
+    pub(crate) fn openReads<'a, 'p>(
+        args: &'a ParsedArguments<'_>, path: impl Into<Option<&'p Path>>,
+    ) -> HtsResult<ReadsPathDataSource<'a>> {
+        let stringency = args.get("read-validation-stringency").unwrap_or("SILENT");
+        let mut source = ReadsPathDataSource::newWithReadIndices(
+            args, path.into(), true, Some(stringency), &[],
+        )?;
+        if stringency == "STRICT" {
+            source.prepare_packed_bam_queries();
+        }
+        Ok(source)
+    }
+
+    pub(crate) fn checkEmptyReadExtents(&self, args: &ParsedArguments<'_>) -> HtsResult<()> {
+        if self.shuffle {
+            return Ok(());
+        }
+        // SparkSharder assigns an unmatched interval to the last read extent.
+        // With no extents the index is -1. The array belongs to the input
+        // partitions, independent of the thread count or the locus shards.
+        let input = HtsPath::new(args.get("input").ok_or("Missing reads")?).map_err(user)?;
+        let partitions = if input.isBam() {
+            let length = input.toPath().map_err(user)?.metadata().map_err(user)?.len();
+            crate::reads_spark_source::ReadsSparkSource::bamPartitionLayout(
+                length,
+                self.bamPartitionSplitSize,
+                args.get("use-nio") == Some("true"),
+            ).1
+        } else {
+            1
+        };
+        Err(Failure(3, format!(
+            "java.lang.ArrayIndexOutOfBoundsException: Index -1 out of bounds for length {partitions}"
+        )))
     }
 
     // Each requested interval starts a new unpadded shard sequence.
@@ -119,7 +165,7 @@ impl LocusWalkerSpark {
         reference: &mut ReferenceContext,
         shards: &[SimpleInterval],
         filters: &mut [Predicate<'_>],
-        getDefaultReadFilters: ReadFilters,
+        resolved: &ResolvedReadFilters,
         distributedCount: impl Fn() -> T + Sync,
     ) -> HtsResult<Vec<T>> {
         if shards.is_empty() {
@@ -138,12 +184,11 @@ impl LocusWalkerSpark {
                 tasks.push(
                     thread::Builder::new()
                         .spawn_scoped(scope, move || {
-                            let mut local = ReadsPathDataSource::new(args, Some(path))?;
-                            if args.get("read-validation-stringency") == Some("STRICT") {
-                                local.prepare_packed_bam_queries();
-                            }
+                            let mut local = Self::openReads(args, path)?;
                             let mut bases = ReferenceContext::new(path)?;
-                            let mut predicates = getDefaultReadFilters(args)?;
+                            // Recreate only the worker's mutable predicates.
+                            // The driver already resolved options and emitted warnings.
+                            let mut predicates = resolved.predicates(args)?;
                             let result = self.getAlignmentsFunction(
                                 make(),
                                 &mut local,
@@ -171,14 +216,8 @@ impl LocusWalkerSpark {
                         .map_err(|_| Failure(3, "Local Spark worker failed.".into()))??,
                 );
             }
-            if !self.shuffle && !out.iter().any(|(_, seen)| *seen) {
-                // SparkSharder inserts unmatched intervals into the final
-                // partition. An empty set of split points yields index -1.
-                return Err(Failure(
-                    3,
-                    "java.lang.ArrayIndexOutOfBoundsException: Index -1 out of bounds for length 1"
-                        .into(),
-                ));
+            if !out.iter().any(|(_, seen)| *seen) {
+                self.checkEmptyReadExtents(args)?;
             }
             Ok(out.into_iter().map(|(tool, _)| tool).collect())
         })

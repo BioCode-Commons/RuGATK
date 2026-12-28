@@ -16,17 +16,25 @@ pub(crate) struct ReadClipper {
 
 impl ReadClipper {
     pub(crate) fn hardClipAdaptorSequence(read: &mut SAMRecord) -> HtsResult<()> {
+        if let Some(clip) = Self::adaptorClip(read)? {
+            clip.applyHardClipBases(read)?;
+        }
+        Ok(())
+    }
+
+    /// Resolve the clip before taking mutable ownership of a training read.
+    pub(crate) fn adaptorClip(read: &SAMRecord) -> HtsResult<Option<ClippingOp>> {
         let boundary = crate::read_utils_native::getAdaptorBoundary(read)?;
         let start = read.getAlignmentStart();
         if boundary < start || boundary > read.getAlignmentEnd().map_err(sam_error)? {
-            return Ok(());
+            return Ok(None);
         }
         let cigar = read.getCigar().map_err(sam_error)?;
         let soft_start = start - Self::softBounds(cigar).0;
         let Some((offset, op)) = crate::read_utils_native::getReadIndexForReferenceCoordinate(
             soft_start, cigar, boundary,
         ) else {
-            return Ok(());
+            return Ok(None);
         };
         let clip = if read.getReadNegativeStrandFlag() {
             ClippingOp {
@@ -39,11 +47,9 @@ impl ReadClipper {
                 stop: read.getReadLength() - 1,
             }
         };
-        if clip.start <= clip.stop {
-            clip.applyHardClipBases(read)?;
-        }
-        Ok(())
+        Ok((clip.start <= clip.stop).then_some(clip))
     }
+
     fn softBounds(cigar: &ruhtsjdk::htsjdk::samtools::Cigar) -> (i32, i32) {
         use ruhtsjdk::htsjdk::samtools::CigarOperator;
         let elements = cigar.getCigarElements();

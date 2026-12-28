@@ -1,10 +1,20 @@
 //! Reblocking of hom-ref and variant records in a single-sample GVCF.
 #![allow(non_snake_case)]
+#[cfg(not(feature = "htsjdk-jni"))]
+#[path = "ReblockGVCF/native.rs"]
+pub(crate) mod native;
+#[cfg(not(feature = "htsjdk-jni"))]
+pub(crate) use native::isHomRefBlock;
+
 #[path = "ReblockGVCF/cli.rs"]
+#[cfg(feature = "htsjdk-jni")]
 pub mod cli;
+#[cfg(feature = "htsjdk-jni")]
 use crate::{instance_method::invoke, reference_types::HtsResult};
+#[cfg(feature = "htsjdk-jni")]
 use jni::{objects::JObject, JNIEnv};
 
+#[cfg(feature = "htsjdk-jni")]
 pub fn isHomRefBlock(env: &mut JNIEnv, result: &JObject) -> HtsResult<bool> {
     let alts = invoke!(
         env,
@@ -35,6 +45,7 @@ pub fn isHomRefBlock(env: &mut JNIEnv, result: &JObject) -> HtsResult<bool> {
     Ok(invoke!(env, alt, "equals", "(Ljava/lang/Object;)Z", &[(&nr).into()])?.z()?)
 }
 
+#[cfg(feature = "htsjdk-jni")]
 use crate::{
     allele_subsetting_utils::{self as sub, subset},
     cached_reference::CachingIndexedFastaSequenceFile as Reference,
@@ -51,8 +62,11 @@ use crate::{
     reference_types::{text, Failure},
     variant_annotator_engine::VariantAnnotatorEngine as Engine,
 };
+#[cfg(feature = "htsjdk-jni")]
 use jni::objects::{JIntArray, JString};
+#[cfg(feature = "htsjdk-jni")]
 const OWNER: &str = "org.broadinstitute.hellbender.tools.walkers.variantutils.ReblockGVCF";
+#[cfg(feature = "htsjdk-jni")]
 const REMOVE: &[&str] = &[
     crate::gvcf_writer::GVCF_BLOCK,
     HAPLOTYPE_SCORE_KEY,
@@ -63,21 +77,32 @@ const REMOVE: &[&str] = &[
     AS_INBREEDING_COEFFICIENT_KEY,
     DOWNSAMPLED_KEY,
 ];
+#[cfg(feature = "htsjdk-jni")]
 const AL: &str = "htsjdk/variant/variantcontext/Allele";
+#[cfg(feature = "htsjdk-jni")]
 const GL: &str = "htsjdk/variant/variantcontext/GenotypeLikelihoods";
+#[cfg(feature = "htsjdk-jni")]
 const GB: &str = "htsjdk/variant/variantcontext/GenotypeBuilder";
+#[cfg(feature = "htsjdk-jni")]
 const VC: &str = "htsjdk/variant/variantcontext/VariantContext";
+#[cfg(feature = "htsjdk-jni")]
 const VCB: &str = "htsjdk/variant/variantcontext/VariantContextBuilder";
+#[cfg(feature = "htsjdk-jni")]
 const STANDARD: &str = "htsjdk/variant/vcf/VCFStandardHeaderLines";
 
 #[path = "ReblockGVCF/annotations.rs"]
+#[cfg(feature = "htsjdk-jni")]
 mod annotations;
 #[path = "ReblockGVCF/genotypes.rs"]
+#[cfg(feature = "htsjdk-jni")]
 mod genotypes;
 #[path = "ReblockGVCF/header.rs"]
+#[cfg(feature = "htsjdk-jni")]
 mod header;
 #[path = "ReblockGVCF/variants.rs"]
+#[cfg(feature = "htsjdk-jni")]
 mod variants;
+#[cfg(feature = "htsjdk-jni")]
 use genotypes::*;
 
 /// Inputs to reblocking and optional single-sample regenotyping.
@@ -102,6 +127,7 @@ pub struct Options {
 }
 pub const DEFAULT_GQ_BANDS: &[i32] = &[20, 100];
 
+#[cfg(feature = "htsjdk-jni")]
 pub struct ReblockGVCF<'r> {
     vcfWriter: Writer<'r>,
     annotationEngine: Engine,
@@ -119,52 +145,65 @@ pub fn getDefaultVariantAnnotationGroups() -> &'static [&'static str] {
     &["StandardAnnotation", "AS_StandardAnnotation"]
 }
 
+#[cfg(feature = "htsjdk-jni")]
 fn user(msg: String) -> Failure {
     Failure(2, msg).with_java_trace(
         "org.broadinstitute.hellbender.exceptions.UserException",
         &[],
     )
 }
+#[cfg(feature = "htsjdk-jni")]
 fn bad(msg: String) -> Failure {
     Failure(2, format!("Bad input: {msg}")).with_java_trace(
         "org.broadinstitute.hellbender.exceptions.UserException$BadInput",
         &[],
     )
 }
+#[cfg(feature = "htsjdk-jni")]
 fn warn(e: &mut JNIEnv, msg: &str) -> HtsResult<()> {
     crate::logging_utils::log(e, OWNER, "warn", msg)
 }
+#[cfg(feature = "htsjdk-jni")]
 fn pos(e: &mut JNIEnv, v: &JObject) -> HtsResult<i32> {
     Ok(invoke!(e, v, "getStart", "()I", &[])?.i()?)
 }
+#[cfg(feature = "htsjdk-jni")]
 fn end(e: &mut JNIEnv, v: &JObject) -> HtsResult<i32> {
     Ok(invoke!(e, v, "getEnd", "()I", &[])?.i()?)
 }
+#[cfg(feature = "htsjdk-jni")]
 fn array<'j>(e: &mut JNIEnv<'j>) -> HtsResult<JObject<'j>> {
     Ok(e.new_object("java/util/ArrayList", "()V", &[])?)
 }
+#[cfg(feature = "htsjdk-jni")]
 fn add(e: &mut JNIEnv, l: &JObject, x: &JObject) -> HtsResult<()> {
     invoke!(e, l, "add", "(Ljava/lang/Object;)Z", &[x.into()])?;
     Ok(())
 }
+#[cfg(feature = "htsjdk-jni")]
 fn pair<'j>(e: &mut JNIEnv<'j>, x: &JObject, y: &JObject) -> HtsResult<JObject<'j>> {
     let l = array(e)?;
     add(e, &l, x)?;
     add(e, &l, y)?;
     Ok(l)
 }
+#[cfg(feature = "htsjdk-jni")]
 fn map<'j>(e: &mut JNIEnv<'j>) -> HtsResult<JObject<'j>> {
     Ok(e.new_object("java/util/LinkedHashMap", "()V", &[])?)
 }
+#[cfg(feature = "htsjdk-jni")]
 fn size(e: &mut JNIEnv, l: &JObject) -> HtsResult<i32> {
     Ok(invoke!(e, l, "size", "()I", &[])?.i()?)
 }
+#[cfg(feature = "htsjdk-jni")]
 fn get<'j>(e: &mut JNIEnv<'j>, l: &JObject, i: i32) -> HtsResult<JObject<'j>> {
     Ok(invoke!(e, l, "get", "(I)Ljava/lang/Object;", &[i.into()])?.l()?)
 }
+#[cfg(feature = "htsjdk-jni")]
 fn contains(e: &mut JNIEnv, l: &JObject, a: &JObject) -> HtsResult<bool> {
     Ok(invoke!(e, l, "contains", "(Ljava/lang/Object;)Z", &[a.into()])?.z()?)
 }
+#[cfg(feature = "htsjdk-jni")]
 fn each(
     e: &mut JNIEnv,
     l: &JObject,
@@ -179,21 +218,26 @@ fn each(
     }
     Ok(())
 }
+#[cfg(feature = "htsjdk-jni")]
 fn allele<'j>(e: &mut JNIEnv<'j>, name: &str) -> HtsResult<JObject<'j>> {
     Ok(
         e.get_static_field(AL, name, "Lhtsjdk/variant/variantcontext/Allele;")?
             .l()?,
     )
 }
+#[cfg(feature = "htsjdk-jni")]
 fn nr<'j>(e: &mut JNIEnv<'j>) -> HtsResult<JObject<'j>> {
     allele(e, "NON_REF_ALLELE")
 }
+#[cfg(feature = "htsjdk-jni")]
 fn alleles<'j>(e: &mut JNIEnv<'j>, o: &JObject) -> HtsResult<JObject<'j>> {
     Ok(invoke!(e, o, "getAlleles", "()Ljava/util/List;", &[])?.l()?)
 }
+#[cfg(feature = "htsjdk-jni")]
 fn alts<'j>(e: &mut JNIEnv<'j>, o: &JObject) -> HtsResult<JObject<'j>> {
     Ok(invoke!(e, o, "getAlternateAlleles", "()Ljava/util/List;", &[])?.l()?)
 }
+#[cfg(feature = "htsjdk-jni")]
 fn reference<'j>(e: &mut JNIEnv<'j>, v: &JObject) -> HtsResult<JObject<'j>> {
     Ok(invoke!(
         e,
@@ -204,11 +248,13 @@ fn reference<'j>(e: &mut JNIEnv<'j>, v: &JObject) -> HtsResult<JObject<'j>> {
     )?
     .l()?)
 }
+#[cfg(feature = "htsjdk-jni")]
 fn setGT(e: &mut JNIEnv, b: &JObject, g: &JObject) -> HtsResult<()> {
     let a = e.new_object_array(1, "htsjdk/variant/variantcontext/Genotype", g)?;
     invoke!(e,b,"genotypes","([Lhtsjdk/variant/variantcontext/Genotype;)Lhtsjdk/variant/variantcontext/VariantContextBuilder;",&[(&a).into()])?;
     Ok(())
 }
+#[cfg(feature = "htsjdk-jni")]
 fn setAlleles(e: &mut JNIEnv, b: &JObject, l: &JObject) -> HtsResult<()> {
     invoke!(
         e,
@@ -219,6 +265,7 @@ fn setAlleles(e: &mut JNIEnv, b: &JObject, l: &JObject) -> HtsResult<()> {
     )?;
     Ok(())
 }
+#[cfg(feature = "htsjdk-jni")]
 fn put(e: &mut JNIEnv, m: &JObject, k: &str, a: &JObject) -> HtsResult<()> {
     let key = e.new_string(k)?;
     invoke!(
@@ -230,10 +277,12 @@ fn put(e: &mut JNIEnv, m: &JObject, k: &str, a: &JObject) -> HtsResult<()> {
     )?;
     Ok(())
 }
+#[cfg(feature = "htsjdk-jni")]
 fn putInt(e: &mut JNIEnv, m: &JObject, k: &str, n: i32) -> HtsResult<()> {
     let a = boxed(e, n)?;
     put(e, m, k, &a)
 }
+#[cfg(feature = "htsjdk-jni")]
 fn setAttrs(e: &mut JNIEnv, b: &JObject, m: &JObject) -> HtsResult<()> {
     invoke!(
         e,
@@ -244,6 +293,7 @@ fn setAttrs(e: &mut JNIEnv, b: &JObject, m: &JObject) -> HtsResult<()> {
     )?;
     Ok(())
 }
+#[cfg(feature = "htsjdk-jni")]
 fn has(e: &mut JNIEnv, v: &JObject, k: &str) -> HtsResult<bool> {
     let k = e.new_string(k)?;
     Ok(invoke!(
@@ -255,6 +305,7 @@ fn has(e: &mut JNIEnv, v: &JObject, k: &str) -> HtsResult<bool> {
     )?
     .z()?)
 }
+#[cfg(feature = "htsjdk-jni")]
 fn attrDouble(e: &mut JNIEnv, v: &JObject, k: &str, default: f64) -> HtsResult<f64> {
     let k = e.new_string(k)?;
     Ok(invoke!(
@@ -266,6 +317,7 @@ fn attrDouble(e: &mut JNIEnv, v: &JObject, k: &str, default: f64) -> HtsResult<f
     )?
     .d()?)
 }
+#[cfg(feature = "htsjdk-jni")]
 fn depth(e: &mut JNIEnv, v: &JObject) -> HtsResult<i32> {
     let k = e.new_string("DP")?;
     Ok(invoke!(
@@ -277,12 +329,14 @@ fn depth(e: &mut JNIEnv, v: &JObject) -> HtsResult<i32> {
     )?
     .i()?)
 }
+#[cfg(feature = "htsjdk-jni")]
 fn round(e: &mut JNIEnv, x: f64) -> HtsResult<i32> {
     Ok(
         e.call_static_method("java/lang/Math", "round", "(D)J", &[x.into()])?
             .j()? as i32,
     )
 }
+#[cfg(feature = "htsjdk-jni")]
 impl ReblockGVCF<'_> {
     fn createGenotypingEngine(
         e: &mut JNIEnv,
@@ -444,8 +498,10 @@ impl ReblockGVCF<'_> {
     }
 }
 
+#[cfg(feature = "htsjdk-jni")]
 pub use header::{defaultAnnotations, Inputs};
 
+#[cfg(feature = "htsjdk-jni")]
 impl crate::variant_walker::VariantWalker for ReblockGVCF<'_> {
     fn apply(
         &mut self,
@@ -456,6 +512,7 @@ impl crate::variant_walker::VariantWalker for ReblockGVCF<'_> {
         self.apply(e, v)
     }
 }
+#[cfg(feature = "htsjdk-jni")]
 impl ReblockGVCF<'_> {
     pub fn traverse(
         &mut self,

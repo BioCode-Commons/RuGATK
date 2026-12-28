@@ -23,9 +23,9 @@ pub struct KmerCounter<'a> {
 
 // The broadcast map is read-only. Only the count in the partition-local
 // table can change through a shared lookup. Keep a single copy of its key.
-struct CountEntry {
-    key: SVKmerLong,
-    count: Cell<i32>,
+pub(crate) struct CountEntry {
+    pub(crate) key: SVKmerLong,
+    pub(crate) count: Cell<i32>,
 }
 
 impl HopscotchEntry for CountEntry {

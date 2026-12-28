@@ -698,6 +698,34 @@ impl CachingIndexedFastaSequenceFile {
             )
         }?)
     }
+    /// One position on the same contig as the last successful single-base
+    /// lookup. Only the file-backed traversal cursor holds this exclusive borrow.
+    #[cfg(feature = "jdk-math")]
+    pub(crate) fn cachedTraversalBase(
+        &mut self,
+        env: &mut JNIEnv,
+        position: i64,
+    ) -> FastaResult<Option<u8>> {
+        if position < 1 || position < self.cache.start || position > self.cache.stop {
+            return Ok(None);
+        }
+        let Some(seq) = &self.cache.seq else {
+            return Ok(None);
+        };
+        let Ok(index) = i32::try_from(position - self.cache.start) else {
+            return Ok(None);
+        };
+        let bases: &JByteArray = seq.bases.as_obj().into();
+        if index >= env.get_array_length(bases)? {
+            // Let the original copyOfRange handle a truncated reference.
+            return Ok(None);
+        }
+        let mut base = [0];
+        env.get_byte_array_region(bases, index, &mut base)?;
+        self.cacheHits = self.cacheHits.wrapping_add(1);
+        Ok(Some(base[0] as u8))
+    }
+
     // ReferenceWalker visits consecutive single positions. Deliver one cache window at a
     // time, accounting for each original single-locus access, without one JNI call per base.
     pub(crate) fn sequentialBases(

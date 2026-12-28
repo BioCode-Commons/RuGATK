@@ -1,4 +1,4 @@
-//! Eight consecutive rows of the SOFTCLIP matrix. Lane k on step d
+//! Eight consecutive Smith-Waterman rows. Lane k on step d
 //! computes (row + k, d - k), with one-based columns. Carry the last
 //! live lane's score and vertical gap across strips.
 use super::{calculate_cigar, Alignment, Gap, OverhangStrategy, Parameters};
@@ -37,9 +37,23 @@ impl Scratch {
         reference: &[u8],
         alternate: &[u8],
         p: Parameters,
+        strategy: OverhangStrategy,
     ) -> Result<Alignment, &'static str> {
         let width = alternate.len();
         let height = reference.len();
+        let penalize = matches!(
+            strategy,
+            OverhangStrategy::Indel | OverhangStrategy::LeadingIndel
+        );
+        // Scores on row zero and column zero in the scalar recurrence.
+        let boundary = |n: usize| {
+            if n == 0 {
+                0
+            } else {
+                p.gap_open_penalty
+                    .wrapping_add(p.gap_extend_penalty.wrapping_mul((n - 1) as i32))
+            }
+        };
         let stride = width + N - 1;
         let bad = |_| "alignment matrix is too large";
         let size = height
@@ -51,6 +65,11 @@ impl Scratch {
         self.edges.clear();
         self.edges.try_reserve(stride + 1).map_err(bad)?;
         self.edges.resize(stride + 1, (0, Gap::INITIAL));
+        if penalize {
+            for c in 1..=width {
+                self.edges[c].0 = boundary(c);
+            }
+        }
         self.reversed.clear();
         self.reversed.try_reserve(width + 2 * N).map_err(bad)?;
         self.reversed.resize(N, 0);
@@ -89,8 +108,19 @@ impl Scratch {
                 *r = i32::from(b);
             }
             let target = load(ref_bases);
-            let mut current = zero;
-            let mut diagonal = zero;
+            // Lane k starts at d = k + 1. Until then it must hold the
+            // left boundary so the next lane sees the correct diagonal.
+            let left = if penalize {
+                load(std::array::from_fn(|k| boundary(strip * N + k + 1)))
+            } else {
+                zero
+            };
+            let mut current = left;
+            let mut diagonal = if penalize {
+                _mm256_set1_epi32(boundary(strip * N))
+            } else {
+                zero
+            };
             let mut h = initial;
             let mut v = initial;
             let mut hlen = zero;
@@ -122,9 +152,9 @@ impl Scratch {
                 );
                 diagonal = north;
                 if d < N {
-                    // The left boundary is zero and carries no open gap.
+                    // Boundary cells carry no open gap.
                     let valid = _mm256_cmpgt_epi32(_mm256_set1_epi32(d as i32), lanes);
-                    current = _mm256_and_si256(valid, current);
+                    current = _mm256_blendv_epi8(left, current, valid);
                     h = _mm256_blendv_epi8(initial, h, valid);
                     hlen = _mm256_and_si256(valid, hlen);
                     v = _mm256_blendv_epi8(initial, v, valid);
@@ -150,12 +180,16 @@ impl Scratch {
                 }
             }
         }
-        for c in 1..=width {
-            let score = self.edges[c].0;
-            if score > best || (score == best && height.abs_diff(c) < end_i.abs_diff(end_j)) {
-                best = score;
-                end_i = height;
-                end_j = c;
+        if strategy == OverhangStrategy::Indel {
+            end_i = height;
+        } else if strategy != OverhangStrategy::LeadingIndel {
+            for c in 1..=width {
+                let score = self.edges[c].0;
+                if score > best || (score == best && height.abs_diff(c) < end_i.abs_diff(end_j)) {
+                    best = score;
+                    end_i = height;
+                    end_j = c;
+                }
             }
         }
         Ok(calculate_cigar(
@@ -167,7 +201,7 @@ impl Scratch {
             width,
             end_i,
             end_j,
-            OverhangStrategy::SoftClip,
+            strategy,
         ))
     }
 }

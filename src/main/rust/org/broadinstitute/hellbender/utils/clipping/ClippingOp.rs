@@ -276,22 +276,23 @@ pub(crate) fn copyClippedRecord(
                 read_utils::setDeletionBaseQualities(&mut copy, &del)?;
             }
             let bases = env.byte_array_from_slice(&read.bases)?;
-            env.call_method(&obj, "setReadBases", "([B)V", &[(&bases).into()])?;
+            invoke!(env, &obj, "setReadBases", "([B)V", &[(&bases).into()])?;
         }
         let quals = env.byte_array_from_slice(&read.quals)?;
-        env.call_method(&obj, "setBaseQualities", "([B)V", &[(&quals).into()])?;
+        invoke!(env, &obj, "setBaseQualities", "([B)V", &[(&quals).into()])?;
         let mut s = String::new();
         for e in &read.cigar {
             write!(s, "{}{}", e.length, char::from(e.operator)).unwrap();
         }
         let cigar = env.new_string(s)?;
-        env.call_method(
+        invoke!(
+            env,
             &obj,
             "setCigarString",
             "(Ljava/lang/String;)V",
             &[(&cigar).into()],
         )?;
-        env.call_method(&obj, "setAlignmentStart", "(I)V", &[read.start.into()])?;
+        invoke!(env, &obj, "setAlignmentStart", "(I)V", &[read.start.into()])?;
         Ok(env.new_global_ref(obj)?)
     })
 }

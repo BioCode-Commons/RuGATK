@@ -9,15 +9,98 @@ use crate::{
     },
     queryname_sam::{exception, sam_error, writer_error},
 };
-use ruhtsjdk::htsjdk::samtools::{
-    FactorySAMFileWriter, SAMFileHeader, SAMFileWriterFactory, SAMRecord,
+use ruhtsjdk::htsjdk::{
+    io::{HtsPath, IOPath},
+    samtools::{FactorySAMFileWriter, SAMFileHeader, SAMFileWriterFactory, SAMRecord},
 };
-use std::{borrow::Cow, path::Path, sync::Arc};
+use rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments;
+use std::{
+    borrow::Cow,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 pub struct SAMFileDestination {
     destination: HaplotypeBAMDestination,
     writerHeader: Arc<SAMFileHeader>,
     samWriter: FactorySAMFileWriter<'static>,
+}
+
+/// AssemblyBasedCallerUtils.createBamWriter opens the destination before the
+/// delegating HaplotypeBAMWriter constructor checks a nullable writer type.
+pub(crate) fn createBamWriter(
+    args: &ParsedArguments<'_>,
+    writerType: Option<WriterType>,
+    sourceHeader: &SAMFileHeader,
+) -> HtsResult<Option<HaplotypeBAMWriter<SAMFileDestination>>> {
+    let Some(raw) = args.get("bam-output").filter(|s| *s != "null") else {
+        return Ok(None);
+    };
+    let path = getPath(raw)?;
+    let config = crate::config_factory_native::getGATKConfig();
+    let createIndex = args.get("create-output-bam-index").map_or_else(
+        || config.as_ref().is_none_or(|c| c.createOutputBamIndex()),
+        |value| value != "false",
+    );
+    // HC validates the launcher's compression settings before startup and
+    // installs its BGZF encoder around the whole traversal, including close.
+    let mut factory = SAMFileDestination::factory(
+        createIndex,
+        args.get("create-output-bam-md5") == Some("true"),
+        config.as_ref().is_none_or(|c| c.get("samjdk.use_async_io_write_samtools") == "true"),
+    );
+    if let Some(tmp) = args.get("tmp-dir") {
+        // CommandLineProgram already checked the directory. The sort spill
+        // path is java.io.tmpdir, which retains the URI's percent escapes.
+        let source = HtsPath::new(tmp).map_err(|e| Failure(2, e.to_string()))?;
+        let local = source.toPath().map_err(|e| Failure(2, e.to_string()))?;
+        let encoded = HtsPath::new(&local.to_string_lossy())
+            .map_err(|e| Failure(2, e.to_string()))?;
+        let uri = encoded.getURI();
+        factory.setTempDirectory(Some(Path::new(uri.strip_prefix("file://").unwrap_or(uri))));
+    }
+    let id = (writerType != Some(WriterType::NO_HAPLOTYPES))
+        .then_some(DEFAULT_HAPLOTYPE_READ_GROUP_ID);
+    let output = SAMFileDestination::open(&path, sourceHeader, id, factory)?;
+    let writerType = writerType
+        .ok_or_else(|| exception("java.lang.IllegalArgumentException", "type cannot be null"))?;
+    Ok(Some(HaplotypeBAMWriter::withDestination(writerType, output)))
+}
+
+/// IOUtils.getPath takes a String. Names without a scheme, including
+/// percent signs, are literal paths. Only an explicit file URI is decoded.
+pub(crate) fn getPath(raw: &str) -> HtsResult<PathBuf> {
+    let literal = || {
+        let path = raw.trim_end_matches('/');
+        PathBuf::from(if path.is_empty() && !raw.is_empty() { "/" } else { path })
+    };
+    if raw.contains('\0') {
+        return Err(exception(
+            "java.nio.file.InvalidPathException",
+            format!("Nul character not allowed: {raw}"),
+        ));
+    }
+    let parsed = match HtsPath::new(raw) {
+        Ok(parsed) => parsed,
+        // URI.create rejects malformed schemes. Java retries Paths.get(String).
+        Err(e) if e.className() == "java.lang.IllegalArgumentException" => return Ok(literal()),
+        Err(e) => return Err(exception(e.className(), e.getMessage())),
+    };
+    if !parsed.getScheme().eq_ignore_ascii_case("file") {
+        // Unknown provider names can be literal local filenames (e.g. a
+        // contig and interval). Never redirect a remote output to a local path.
+        if raw.contains("://") || ["gs", "http", "https", "hdfs", "s3", "jar", "jrt"]
+            .iter().any(|s| parsed.getScheme().eq_ignore_ascii_case(s))
+        {
+            return Err(Failure(69, format!(
+                "Native HaplotypeCaller cannot yet write output with scheme {}",
+                parsed.getScheme(),
+            )));
+        }
+        return Ok(literal());
+    }
+    parsed.toPath().map(Path::to_owned)
+        .map_err(|e| exception(e.className(), e.getMessage()))
 }
 
 impl SAMFileDestination {
@@ -30,13 +113,31 @@ impl SAMFileDestination {
         sourceHeader: &SAMFileHeader,
         haplotypeReadGroupID: Option<&str>,
     ) -> HtsResult<Self> {
-        let destination = HaplotypeBAMDestination::new(sourceHeader, haplotypeReadGroupID);
+        let factory = Self::factory(createBamOutIndex, createBamOutMD5, true);
+        Self::open(outPath, sourceHeader, haplotypeReadGroupID, factory)
+    }
+
+    fn factory(
+        createBamOutIndex: bool,
+        createBamOutMD5: bool,
+        asynchronous: bool,
+    ) -> SAMFileWriterFactory {
         let mut factory = SAMFileWriterFactory::new();
         factory
             .setCompressionLevel(SAMJDK_COMPRESSION_LEVEL)
             .setCreateIndex(createBamOutIndex)
             .setCreateMd5File(createBamOutMD5)
-            .setUseAsyncIo(true);
+            .setUseAsyncIo(asynchronous);
+        factory
+    }
+
+    fn open(
+        outPath: &Path,
+        sourceHeader: &SAMFileHeader,
+        haplotypeReadGroupID: Option<&str>,
+        factory: SAMFileWriterFactory,
+    ) -> HtsResult<Self> {
+        let destination = HaplotypeBAMDestination::new(sourceHeader, haplotypeReadGroupID);
         // ReadUtils.createCommonSAMWriterFromFactory receives a null reference
         // for BAM-out, including when HC itself has a reference FASTA.
         if outPath.as_os_str().as_encoded_bytes().ends_with(b".cram") {

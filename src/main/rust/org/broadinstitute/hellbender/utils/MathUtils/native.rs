@@ -3,6 +3,22 @@
 #![allow(non_snake_case)]
 use crate::failure::{Failure, HtsResult};
 
+/// Math.round(MathUtils.median(values)) for a nonempty list of Java ints.
+/// The two middle values and their half-sum are exact in the Java double
+/// calculation. Widen before adding and round half-integers toward +infinity.
+/// Selection may rearrange the caller's scratch slice.
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
+pub(crate) fn roundedIntegerMedian(values: &mut [i32]) -> i32 {
+    let n = values.len();
+    let (left, high, _) = values.select_nth_unstable(n / 2);
+    if n % 2 == 1 {
+        *high
+    } else {
+        let low = *left.iter().max().expect("lower median");
+        (i64::from(low) + i64::from(*high) + 1).div_euclid(2) as i32
+    }
+}
+
 /// Keep the two sums and the log-to-log10 conversion in MathUtils order.
 #[cfg(feature = "gkl-bgzf")]
 pub(crate) fn dirichletMultinomial(params: &[f64], counts: &[i32]) -> HtsResult<f64> {

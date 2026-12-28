@@ -130,40 +130,6 @@ mod variant_type;
 #[path = "VariantEvalReportWriter.rs"]
 mod writer;
 use arguments::VariantEvalArgumentCollection;
-fn traverseGroups(
-    readers: &mut [VCFFileReader],
-    dictionary: &ruhtsjdk::htsjdk::samtools::SAMSequenceDictionary,
-    intervals: Option<&[crate::simple_interval::SimpleInterval]>,
-    startsOnly: bool,
-    retainSource: bool,
-    mut apply: impl FnMut(&[Vec<VC>], Option<usize>) -> HtsResult<()>,
-) -> HtsResult<()> {
-    if !retainSource || readers.len() == 1 {
-        return crate::multi_variant_walker_grouped_on_start::traverse(
-            readers, dictionary, intervals, startsOnly, |group| apply(group, None),
-        );
-    }
-    // HTSJDK's merging iterator keeps a heap between positions. At a
-    // tied start its first record need not be from the first input file.
-    let mut group: Vec<_> = readers.iter().map(|_| Vec::new()).collect();
-    crate::multi_variant_data_source_native::getMergedIteratorWithSource(
-        readers,
-        dictionary,
-        intervals,
-        startsOnly,
-        |i, vc| (i, vc),
-        |records| {
-            let first = records.first().map(|(i, _)| *i);
-            for (index, row) in records.drain(..) {
-                group[index].push(row);
-            }
-            apply(&group, first)?;
-            group.iter_mut().for_each(Vec::clear);
-            Ok(())
-        },
-    )
-}
-
 fn traverse(args: &ParsedArguments, mut qc: Option<allele_frequency_qc::AlleleFrequencyQC>) -> HtsResult<()> {
     let mut reference =
         ReferenceContext::new(Path::new(args.get("reference").ok_or("Missing reference")?))?;
@@ -265,91 +231,65 @@ fn traverse(args: &ParsedArguments, mut qc: Option<allele_frequency_qc::AlleleFr
         .contains(&strat::Stratifier::IntervalStratification);
     let mut intervals = interval_stratification::new(args, needInterval)?;
     let mut state = engine::VariantEvalEngine::new(options, &ranges)?;
-    // MultiVariantWalkerGroupedOnStart flushes a group while visiting the
-    // first record at the next start. MultiVariantWalker.traverse includes
-    // this record in the exception. The final flush is outside that catch.
-    let mut pending: Option<Failure> = None;
-    traverseGroups(
+    let mut applyGroup = |group: &[Vec<VC>]| -> HtsResult<()> {
+        // One reference window per start, shared by all tracks and samples.
+        // TandemRepeat uses the anchor plus 50 forward bases only for indels.
+        let pad = if needTandem
+            && group
+                .iter()
+                .flatten()
+                .any(|vc| vc.isIndel() || vc.isMixed())
+        {
+            50
+        } else if needCpG {
+            1
+        } else {
+            0
+        };
+        let bases = if let Some(reference) = basesReader.as_mut().filter(|_| pad > 0) {
+            let first = group.iter().flatten().next().ok_or("Empty variant group")?;
+            reference.getBases(
+                first.getContig(),
+                first.getStart(),
+                first.getStart().saturating_add(pad),
+            )?
+        } else {
+            std::borrow::Cow::Borrowed(&[][..])
+        };
+        state.apply(
+            group,
+            &bases,
+            if needInterval { intervals.as_deref_mut() } else { None },
+        )
+    };
+    crate::multi_variant_walker_grouped_on_start::traverseWithNext(
         &mut readers,
         &traversalDict,
         limited.then_some(&ranges),
         args.get("ignore-variants-starting-outside-interval") == Some("true"),
-        alleleFrequencyQC,
-        |group, firstSource| {
-            if let Some(failure) = pending.take() {
-                let i = firstSource
-                    .or_else(|| group.iter().position(|rows| !rows.is_empty()))
-                    .ok_or("Empty variant group")?;
-                let next = group[i].first().ok_or("Empty variant group")?;
-                let source = keys
-                    .iter()
-                    .find_map(|(key, &index)| (index == i).then_some(key.as_str()))
-                    .ok_or("Missing variant source")?;
-                let record =
-                    ruhtsjdk::htsjdk::variant::variantcontext::VariantContextBuilder::fromVariant(
-                        next,
-                    )
-                    .source(source)
-                    .make()
-                    .map_err(user)?;
-                return Err(crate::queryname_sam::exception(
-                    "org.broadinstitute.hellbender.exceptions.GATKException",
-                    format!(
-                        "Exception thrown at {}:{} {record}\nCaused by: {}",
-                        next.getContig(),
-                        next.getStart(),
-                        if failure.0 == 2 {
-                            format!(
-                                "org.broadinstitute.hellbender.exceptions.UserException: {}",
-                                failure.1
-                            )
-                        } else {
-                            failure.1
-                        }
-                    ),
-                ));
+        |group, next| {
+            // Do not delay a failed group until all records at the next
+            // position have been read. A later decode error must not mask it.
+            let Err(failure) = applyGroup(group) else { return Ok(()) };
+            let Some((driver, vc)) = next else { return Err(failure) };
+            if failure.0 == 69 {
+                return Err(failure);
             }
-            // One reference window per start, shared by all tracks and samples.
-            // TandemRepeat uses the anchor plus 50 forward bases only for indels.
-            let pad = if needTandem
-                && group
-                    .iter()
-                    .flatten()
-                    .any(|vc| vc.isIndel() || vc.isMixed())
-            {
-                50
-            } else if needCpG {
-                1
+            let source = keys.iter()
+                .find_map(|(key, &index)| (index == driver).then_some(key.as_str()))
+                .ok_or("Missing variant source")?;
+            let record = crate::multi_variant_data_source_native::describe(vc, source);
+            let cause = if failure.0 == 2 {
+                format!("org.broadinstitute.hellbender.exceptions.UserException: {}", failure.1)
             } else {
-                0
+                failure.1
             };
-            let bases = if let Some(reference) = basesReader.as_mut().filter(|_| pad > 0) {
-                let first = group.iter().flatten().next().ok_or("Empty variant group")?;
-                reference.getBases(
-                    first.getContig(),
-                    first.getStart(),
-                    first.getStart().saturating_add(pad),
-                )?
-            } else {
-                std::borrow::Cow::Borrowed(&[][..])
-            };
-            pending = state
-                .apply(
-                    group,
-                    &bases,
-                    if needInterval {
-                        intervals.as_deref_mut()
-                    } else {
-                        None
-                    },
-                )
-                .err();
-            Ok(())
+            Err(crate::queryname_sam::exception(
+                "org.broadinstitute.hellbender.exceptions.GATKException",
+                format!("Exception thrown at {}:{} {record}\nCaused by: {cause}", vc.getContig(), vc.getStart()),
+            ))
         },
     )?;
-    if let Some(failure) = pending {
-        return Err(failure);
-    }
     for mut reader in readers {
         reader.close().map_err(user)?;
     }

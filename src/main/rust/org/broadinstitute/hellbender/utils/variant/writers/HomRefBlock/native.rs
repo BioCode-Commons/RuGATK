@@ -1,25 +1,18 @@
-//! Single-sample reference bands for ordinary HC (no posterior adjustment).
+//! Single-sample reference bands for HC, including posterior-adjusted calls.
 use super::{
     exception, genotype, gvcf_block::GVCFBlock, internal, Genotype, HtsResult, VariantContext,
 };
 use crate::{failure::Failure, gatk_variant_context_utils_native::calculateGQFromPLs};
-use ruhtsjdk::htsjdk::variant::variantcontext::GenotypeBuilder;
+use ruhtsjdk::htsjdk::variant::variantcontext::{GenotypeBuilder, VariantAttribute as Value};
+
+use posterior_probabilities_utils::{parsePosteriorsIntoPhredSpace, PhredPosteriors};
 
 pub(super) struct HomRefBlock {
     pub block: GVCFBlock,
     pub ploidy: i32,
     pub minPLs: Option<Vec<i32>>,
+    minPPs: Option<PhredPosteriors>,
     minGQ: i32,
-}
-
-fn checkPosterior(g: &Genotype) -> HtsResult<()> {
-    if g.hasExtendedAttribute("PP") {
-        return Err(Failure(
-            69,
-            "HC reference blocks with posterior probabilities require PP aggregation".into(),
-        ));
-    }
-    Ok(())
 }
 
 impl HomRefBlock {
@@ -30,10 +23,11 @@ impl HomRefBlock {
             .getMaxPloidy(defaultPloidy)
             .map_err(internal)?;
         let g = genotype(&block.startingVC)?;
-        checkPosterior(g)?;
         // The block owns its running minima; never mutate a shared genotype.
-        let minPLs = g.getPL().map(<[i32]>::to_vec);
-        let minGQ = match &minPLs {
+        let mut minPLs = g.getPL().map(<[i32]>::to_vec);
+        let mut minPPs = None;
+        updatePosteriors(&mut minPPs, &mut minPLs, true, g)?;
+        let minGQ = match getMinPPs(&minPPs, &minPLs).or(minPLs.as_deref()) {
             Some(pls) => calculateGQFromPLs(pls)?,
             None => g.getGQ(),
         };
@@ -41,6 +35,7 @@ impl HomRefBlock {
             block,
             ploidy,
             minPLs,
+            minPPs,
             minGQ,
         })
     }
@@ -65,6 +60,11 @@ impl HomRefBlock {
         }
         if !self.block.DPs.is_empty() {
             gb.DP(self.block.getMedianDP());
+        }
+        if let Some(pps) = getMinPPs(&self.minPPs, &self.minPLs) {
+            let values = pps.iter().copied().map(Value::Integer).collect();
+            gb.attribute(crate::gatk_vcf_constants::PHRED_SCALED_POSTERIORS_KEY, Value::List(values))
+                .map_err(internal)?;
         }
         Ok(gb.into_genotype())
     }
@@ -104,7 +104,7 @@ impl HomRefBlock {
                 self.block.maxGQ
             )));
         }
-        checkPosterior(g)?;
+        let firstPL = self.minPLs.is_none();
         if let Some(pls) = g.getPL() {
             if let Some(minima) = self.minPLs.as_mut() {
                 if pls.len() != minima.len() {
@@ -124,7 +124,8 @@ impl HomRefBlock {
                 self.minPLs = Some(pls.to_vec());
             }
         }
-        self.minGQ = match &self.minPLs {
+        updatePosteriors(&mut self.minPPs, &mut self.minPLs, firstPL, g)?;
+        self.minGQ = match getMinPPs(&self.minPPs, &self.minPLs).or(self.minPLs.as_deref()) {
             Some(pls) => calculateGQFromPLs(pls)?,
             None if self.minGQ == -1 => g.getGQ(),
             None => self.minGQ.min(g.getGQ()),
@@ -136,3 +137,66 @@ impl HomRefBlock {
         Ok(())
     }
 }
+
+fn updatePosteriors(
+    minPPs: &mut Option<PhredPosteriors>,
+    minPLs: &mut Option<Vec<i32>>,
+    firstPL: bool,
+    g: &Genotype,
+) -> HtsResult<()> {
+    let Some(pp) = parsePosteriorsIntoPhredSpace(g)? else {
+        return Ok(());
+    };
+    let Some(previous) = minPPs else {
+        // If this read installed minPLs, the PL fallback aliases that array.
+        // A later read's fallback has its own storage, even for equal values.
+        *minPPs = match pp {
+            PhredPosteriors::UsePL => g.getPL().map(|v| {
+                if firstPL {
+                    PhredPosteriors::UsePL
+                } else {
+                    PhredPosteriors::Values(v.to_vec())
+                }
+            }),
+            values => Some(values),
+        };
+        return Ok(());
+    };
+    let incoming = match &pp {
+        PhredPosteriors::UsePL => g.getPL().ok_or_else(|| {
+            Failure(3, "java.lang.NullPointerException: Cannot read the array length because \"pps\" is null".into())
+        })?,
+        PhredPosteriors::Values(values) => values.as_slice(),
+    };
+    let minima = match previous {
+        PhredPosteriors::UsePL => minPLs.as_mut().expect("PP alias requires an existing PL array"),
+        PhredPosteriors::Values(values) => values,
+    };
+    if incoming.len() != minima.len() {
+        return Err(exception(
+            "org.broadinstitute.hellbender.exceptions.GATKException",
+            format!(
+                "trying to merge different PP array sizes: {} != {}",
+                incoming.len(),
+                minima.len()
+            ),
+        ));
+    }
+    for (value, &posterior) in minima.iter_mut().zip(incoming) {
+        *value = (*value).min(posterior);
+    }
+    Ok(())
+}
+
+fn getMinPPs<'a>(
+    minPPs: &'a Option<PhredPosteriors>,
+    minPLs: &'a Option<Vec<i32>>,
+) -> Option<&'a [i32]> {
+    match minPPs.as_ref()? {
+        PhredPosteriors::UsePL => minPLs.as_deref(),
+        PhredPosteriors::Values(values) => Some(values),
+    }
+}
+
+#[path = "../../../../tools/walkers/variantutils/PosteriorProbabilitiesUtils/phred.rs"]
+mod posterior_probabilities_utils;

@@ -11,7 +11,7 @@ use crate::{
     simple_interval::SimpleInterval,
 };
 use ruhtsjdk::htsjdk::samtools::{SAMFileHeader, SAMRecord};
-use std::collections::VecDeque;
+use std::{collections::VecDeque, ops::Deref};
 pub(crate) fn exhausted() -> Failure {
     Failure(
         3,
@@ -26,22 +26,22 @@ pub(crate) fn unsupported() -> Failure {
     )
 }
 
-struct Observed {
-    interval: SimpleInterval,
-    elements: Vec<PileupElement>,
+pub(crate) struct Observed {
+    pub(crate) interval: SimpleInterval,
+    pub(crate) elements: Vec<PileupElement>,
 }
-pub struct ActivityProfileStateIterator<'a, E, F = ()> {
+pub struct ActivityProfileStateIterator<'a, E, F = (), R = &'a SAMRecord> {
     reference: Option<&'a mut ReferenceContext>,
     features: Option<&'a mut F>,
     evaluator: E,
     locusIterator: Option<ContextIterator<'a>>,
-    reads: Box<dyn Iterator<Item = HtsResult<&'a SAMRecord>> + 'a>,
+    reads: Box<dyn Iterator<Item = HtsResult<R>> + 'a>,
     intervals: &'a [SimpleInterval],
     position: i32,
     remaining: usize,
     observed: VecDeque<Observed>,
     deferredFailure: Option<Failure>,
-    cache: Option<VecDeque<&'a SAMRecord>>,
+    cache: Option<VecDeque<R>>,
 }
 impl<'a, E: AssemblyRegionEvaluator<F>, F> ActivityProfileStateIterator<'a, E, F> {
     pub fn new<S: MultiIntervalShard>(
@@ -75,20 +75,26 @@ impl<'a, E: AssemblyRegionEvaluator<F>, F> ActivityProfileStateIterator<'a, E, F
             intervals, reads, readHeader, reference, features, evaluator, false,
         )
     }
+}
+
+impl<'a, E: AssemblyRegionEvaluator<F>, F, R: Deref<Target = SAMRecord> + 'a>
+    ActivityProfileStateIterator<'a, E, F, R>
+{
     pub(crate) fn withReadCache(
         intervals: &'a [SimpleInterval],
-        reads: impl Iterator<Item = HtsResult<&'a SAMRecord>> + 'a,
+        reads: impl Iterator<Item = HtsResult<R>> + 'a,
         readHeader: &SAMFileHeader,
         reference: Option<&'a mut ReferenceContext>,
         features: Option<&'a mut F>,
         evaluator: E,
         cacheReads: bool,
     ) -> HtsResult<Self> {
-        let mut libs = ContextIterator::new(readHeader, Some(intervals), None, false, None)?;
+        let mut libs = if evaluator.needsActivityReads() {
+            ContextIterator::forActivity(readHeader, intervals)
+        } else {
+            ContextIterator::new(readHeader, Some(intervals), None, false, None)?
+        };
         libs.setPileupCache(true);
-        if evaluator.needsActivityReads() {
-            libs.enableActivityReads();
-        }
         let mut result = Self {
             reference,
             features,
@@ -123,23 +129,27 @@ impl<'a, E: AssemblyRegionEvaluator<F>, F> ActivityProfileStateIterator<'a, E, F
             let mut emit = |ctx: crate::locus_walker_context::LocusWalkerContext<'_>| {
                 let interval = SimpleInterval::new(Some(ctx.contig), ctx.start, ctx.start)
                     .map_err(|e| Failure(3, e.to_string()))?;
-                pending.push_back(Observed {
-                    interval,
-                    elements: ctx.getAlignmentContext().to_vec(),
-                });
+                let elements = ctx.takeAlignmentContext();
+                pending.push_back(Observed { interval, elements });
                 Ok(())
             };
             if let Some(read) = self.reads.next() {
-                let read = read?;
-                if let Some(cache) = &mut self.cache {
-                    cache.push_back(read);
-                }
+                let item = read?;
+                let read: &SAMRecord = match &mut self.cache {
+                    Some(cache) => {
+                        cache.push_back(item);
+                        cache.back().expect("cached read")
+                    }
+                    None => &item,
+                };
                 if !crate::read_walker_native::mapped(read) {
                     // ReadStateManager drains existing read states before comparing
                     // the null contig of the first unmapped read.
                     self.deferredFailure = iter.rejectUnmappedRead(&mut emit).err();
                 } else {
-                    iter.addRead(read, &mut emit)?;
+                    // The first read of a later alignment start can flush
+                    // several earlier loci before SamplePartitioner sees it.
+                    self.deferredFailure = iter.addRead(read, &mut emit).err();
                 }
             } else {
                 self.locusIterator
@@ -150,13 +160,10 @@ impl<'a, E: AssemblyRegionEvaluator<F>, F> ActivityProfileStateIterator<'a, E, F
         }
         Ok(())
     }
-    pub(crate) fn readCache(&mut self) -> &mut VecDeque<&'a SAMRecord> {
+    pub(crate) fn readCache(&mut self) -> &mut VecDeque<R> {
         self.cache
             .as_mut()
             .expect("AssemblyRegionIterator enables the read cache")
-    }
-    pub(crate) fn nextPosition(&self) -> i32 {
-        self.position
     }
     pub(crate) fn drainLoci(&mut self) -> HtsResult<()> {
         while self.locusIterator.is_some() || self.deferredFailure.is_some() {
@@ -170,9 +177,20 @@ impl<'a, E: AssemblyRegionEvaluator<F>, F> ActivityProfileStateIterator<'a, E, F
         (self.reference.as_deref_mut(), self.features.as_deref_mut())
     }
     pub fn tryNext(&mut self) -> HtsResult<State> {
-        self.nextWithPileup().map(|(state, _)| state)
+        let pileup = self.nextPileup()?;
+        let state = self.evaluate(&pileup)?;
+        self.releasePileup(pileup.elements);
+        Ok(state)
     }
-    pub(crate) fn nextWithPileup(&mut self) -> HtsResult<(State, Vec<PileupElement>)> {
+
+    /// Return the original storage to the same bounded pool as the other
+    /// walkers. After the final flush the iterator no longer needs a pool.
+    pub(crate) fn releasePileup(&mut self, elements: Vec<PileupElement>) {
+        if let Some(iter) = self.locusIterator.as_mut() {
+            iter.recyclePileup(elements);
+        }
+    }
+    pub(crate) fn nextPileup(&mut self) -> HtsResult<Observed> {
         let Some(span) = self.intervals.first() else {
             return Err(exhausted());
         };
@@ -180,7 +198,7 @@ impl<'a, E: AssemblyRegionEvaluator<F>, F> ActivityProfileStateIterator<'a, E, F
         let hit = self.observed.front().is_some_and(|o| {
             o.interval.getStart() == pos && o.interval.getContig() == span.getContig()
         });
-        let Observed { interval, elements } = if hit {
+        let pileup = if hit {
             self.observed.pop_front().expect("front locus")
         } else {
             Observed {
@@ -202,21 +220,26 @@ impl<'a, E: AssemblyRegionEvaluator<F>, F> ActivityProfileStateIterator<'a, E, F
         if hit && self.remaining != 0 {
             self.advance()?;
         }
-        let state = self.evaluator.isActive(
+        Ok(pileup)
+    }
+
+    pub(crate) fn evaluate(&mut self, pileup: &Observed) -> HtsResult<State> {
+        self.evaluator.isActive(
             AlignmentContext {
-                interval: &interval,
-                elements: &elements,
+                interval: &pileup.interval,
+                elements: &pileup.elements,
             },
             self.reference.as_deref_mut(),
             FeatureContext {
-                interval: &interval,
+                interval: &pileup.interval,
                 features: self.features.as_deref_mut(),
             },
-        )?;
-        Ok((state, elements))
+        )
     }
 }
-impl<E: AssemblyRegionEvaluator<F>, F> Iterator for ActivityProfileStateIterator<'_, E, F> {
+impl<'a, E: AssemblyRegionEvaluator<F>, F, R: Deref<Target = SAMRecord> + 'a> Iterator
+    for ActivityProfileStateIterator<'a, E, F, R>
+{
     type Item = HtsResult<State>;
     fn next(&mut self) -> Option<Self::Item> {
         if !self.hasNext() {

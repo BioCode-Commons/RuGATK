@@ -54,7 +54,12 @@ pub(crate) fn getDefaultHeaders(
         declarations.push(("tmp-dir", None));
     }
     Ok([
-        getCommandLineWithSpecialArguments(tool, args, &declarations, tool == "MarkDuplicatesSpark"),
+        getCommandLineWithSpecialArguments(
+            tool,
+            args,
+            &declarations,
+            matches!(tool, "MarkDuplicatesSpark" | "CollectQualityYieldMetricsSpark"),
+        ),
         format!("Started on: {}", getDateTimeForDisplay()?),
     ])
 }
@@ -100,6 +105,7 @@ pub(crate) fn collectCycleMetrics<K: MetricHistogramKey>(
             "java.lang.IllegalArgumentException: Null object is not allowed here.".into(),
         )
     })?;
+    reads.checkIntervalIndex(args, ctx.intervals.as_deref())?;
     reads.forEachRead(
         ctx.filters,
         ctx.intervals.as_deref(),
@@ -121,7 +127,8 @@ pub(crate) fn runTool<C: MetricsCollectorSpark>(
     inputArgs: C::Inputs,
     declarations: &[(&str, Option<&str>)],
 ) -> HtsResult<()> {
-    let header = ctx.reads.as_ref().ok_or("Missing reads")?.getHeader();
+    let reads = ctx.reads.as_ref().ok_or("Missing reads")?;
+    let header = reads.getHeader();
     let inputName = args.get("input").ok_or("Missing reads")?;
     validateExpectedSortOrder(header.getSortOrder(), C::getExpectedSortOrder(), inputName)?;
     let mut collector = C::initialize(
@@ -129,6 +136,7 @@ pub(crate) fn runTool<C: MetricsCollectorSpark>(
         header,
         &getDefaultHeaders(tool, args, declarations)?,
     )?;
+    reads.checkIntervalIndex(args, ctx.intervals.as_deref())?;
     collector.collectMetrics(ctx)?;
     collector.saveMetrics(inputName)
 }

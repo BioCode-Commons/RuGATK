@@ -25,6 +25,8 @@ pub(crate) fn runTool(
     let reference =
         HtsPath::new(args.get("reference").ok_or("Missing reference")?).map_err(user)?;
     let sites = JoinReadsWithVariants::join(args.values("known-sites"))?;
+    ctx.reads.as_ref().ok_or("Missing reads")?
+        .checkIntervalIndex(args, ctx.intervals.as_deref())?;
     let report = crate::base_recalibrator_spark_fn::apply(
         ctx,
         reference.toPath().map_err(user)?,

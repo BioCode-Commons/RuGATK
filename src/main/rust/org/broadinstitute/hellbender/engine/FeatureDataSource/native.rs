@@ -37,6 +37,7 @@ pub(crate) mod variant_track {
     use crate::{required_interval_argument_collection::checkIndex, variant_walker::native::user};
     use ruhtsjdk::htsjdk::{
         io::{HtsPath, IOPath},
+        samtools::SAMSequenceDictionary,
         variant::{variantcontext::VariantContext, vcf::{VCFFileReader, VCFReader}},
     };
     use std::collections::VecDeque;
@@ -47,24 +48,57 @@ pub(crate) mod variant_track {
         contig: String,
         start: i32,
         end: i32,
-        name: String,
+        input: HtsPath,
         indexed: bool,
+    }
+
+    /// Both the driving VCF and auxiliary tracks must reject an unindexed
+    /// block-compressed file before interval processing starts.
+    pub(crate) fn openVariantFile(
+        raw: &str, tag: Option<&str>,
+    ) -> HtsResult<(HtsPath, VCFFileReader, bool)> {
+        let spec = HtsPath::new(raw).map_err(user)?;
+        let path = spec.toPath().map_err(user)?;
+        if !path.try_exists().map_err(user)? {
+            return Err(user(format!("Couldn't read file {}. Error was: It doesn't exist.", spec.getURIString())));
+        }
+        let mut reader = VCFFileReader::withRequirement(path, false).map_err(user)?;
+        let indexed = reader.isQueryable().map_err(user)?;
+        checkIndex(raw, tag, indexed)?;
+        Ok((spec, reader, indexed))
+    }
+
+    /// Header contigs take precedence. Look in the index only on a header
+    /// miss, without modifying VCF metadata or reopening the variant file.
+    pub(crate) fn dictionaryForVariants(
+        header: Option<SAMSequenceDictionary>, indexed: Option<&HtsPath>,
+    ) -> HtsResult<Option<SAMSequenceDictionary>> {
+        if header.as_ref().is_some_and(|d| !d.isEmpty()) {
+            return Ok(header);
+        }
+        #[cfg(not(feature = "htsjdk-jni"))]
+        if let Some(spec) = indexed {
+            return crate::index_utils_native::createSequenceDictionaryFromFeatureIndex(
+                spec.toPath().map_err(user)?, spec.getURIString(),
+            );
+        }
+        Ok(None)
     }
 
     impl FeatureDataSource {
         const DEFAULT_QUERY_LOOKAHEAD_BASES: i32 = 1000;
 
         pub(crate) fn new(raw: &str, tag: Option<&str>) -> HtsResult<Self> {
-            let spec = HtsPath::new(raw).map_err(user)?;
-            let path = spec.toPath().map_err(user)?;
-            if !path.try_exists().map_err(user)? {
-                return Err(user(format!("Couldn't read file {}. Error was: It doesn't exist.", spec.getURIString())));
-            }
-            let mut reader = VCFFileReader::withRequirement(path, false).map_err(user)?;
-            let indexed = reader.isQueryable().map_err(user)?;
-            checkIndex(raw, tag, indexed)?;
+            let (input, reader, indexed) = openVariantFile(raw, tag)?;
             Ok(Self { reader, cache: VecDeque::new(), contig: String::new(), start: 0, end: 0,
-                name: raw.to_owned(), indexed })
+                input, indexed })
+        }
+
+        pub(crate) fn getSequenceDictionary(&self) -> HtsResult<Option<SAMSequenceDictionary>> {
+            dictionaryForVariants(
+                self.reader.getFileHeader().getSequenceDictionary().map_err(user)?,
+                self.indexed.then_some(&self.input),
+            )
         }
 
         pub(crate) fn firstOverlapping(&mut self, contig: &str, pos: i32) -> HtsResult<Option<&VariantContext>> {
@@ -82,7 +116,7 @@ pub(crate) mod variant_track {
 
         fn seek(&mut self, contig: &str, pos: i32, stop: i32, queryLookaheadBases: i32) -> HtsResult<()> {
             if !self.indexed {
-                return Err(user(format!("Input {} must support random access to enable queries by interval. If it's a file, please index it using the bundled tool IndexFeatureFile", self.name)));
+                return Err(user(format!("Input {} must support random access to enable queries by interval. If it's a file, please index it using the bundled tool IndexFeatureFile", self.input.getRawInputString())));
             }
             if self.contig != contig || self.start > pos || self.end < stop {
                 self.cache.clear();

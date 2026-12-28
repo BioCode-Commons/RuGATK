@@ -4,6 +4,7 @@
 use crate::{
     base_utils::{convertIUPACtoN, isNBase, isNucleotide},
     failure::{Failure, HtsResult},
+    queryname_sam::sam_error,
 };
 use ruhtsjdk::htsjdk::samtools::SAMRecord;
 
@@ -20,7 +21,15 @@ impl IUPACReadTransformer {
         }
     }
     pub fn apply(&mut self, read: &mut SAMRecord, warn: &mut impl FnMut(&str)) -> HtsResult<()> {
-        let bases = read.getReadBases().unwrap_or_default();
+        self.applyWithWarnings(read, true, warn)
+    }
+
+    pub(crate) fn applyWithWarnings(
+        &mut self, read: &mut SAMRecord, enabled: bool, warn: &mut impl FnMut(&str),
+    ) -> HtsResult<()> {
+        // Decode before any read filter. A truncated BAM frame is an error
+        // even when the original mapping quality would reject the read.
+        let bases = read.tryGetReadBases().map_err(sam_error)?.unwrap_or_default();
         let Some(first) = bases.iter().position(|&base| {
             !matches!(
                 base,
@@ -33,23 +42,24 @@ impl IUPACReadTransformer {
         convertIUPACtoN(&mut converted[first..], self.strictMode, false)
             .map_err(|s| Failure(2, s))?;
         if converted[first..] != bases[first..] {
-            if !self.warned {
-                let name = read.getReadName().unwrap_or("null");
-                let invalid = bases[first..]
-                    .iter()
-                    .copied()
-                    .filter(|&base| !isNucleotide(base) && !isNBase(base))
-                    // Java's (char)(int)(byte) first widens the signed byte.
-                    .map(|base| {
-                        char::from_u32((base as i8 as u16) as u32)
-                            .unwrap()
-                            .to_string()
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                warn(&format!("At least one read contains IUPAC bases that have been transformed.  Read {name} contains: [{invalid}]"));
-                self.warned = true;
+            // OneShotLogger evaluates its message supplier only once and
+            // only when warnings are enabled. Defer read-name decoding too.
+            if !self.warned && enabled {
+                let name = read.tryGetReadName().map_err(sam_error)?.unwrap_or("null");
+                let mut message = format!("At least one read contains IUPAC bases that have been transformed.  Read {name} contains: [");
+                let mut separator = "";
+                for &base in &bases[first..] {
+                    if !isNucleotide(base) && !isNBase(base) {
+                        message.push_str(separator);
+                        // Java's (char)(int)(byte) first widens the signed byte.
+                        message.push(char::from_u32((base as i8 as u16) as u32).unwrap());
+                        separator = ", ";
+                    }
+                }
+                message.push(']');
+                warn(&message);
             }
+            self.warned = true;
             read.setReadBases(converted);
         }
         Ok(())

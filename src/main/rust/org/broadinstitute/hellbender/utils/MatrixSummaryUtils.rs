@@ -4,20 +4,31 @@ use commons_math::inference::{Percentile, Variance};
 
 pub(crate) fn median(values: &[f64]) -> f64 {
     let mut sorted: Vec<_> = values.iter().copied().filter(|v| !v.is_nan()).collect();
-    sorted.sort_unstable_by(f64::total_cmp);
+    medianWithoutNaNs(&mut sorted)
+}
+
+fn medianWithoutNaNs(values: &mut [f64]) -> f64 {
+    values.sort_unstable_by(f64::total_cmp);
     Percentile::new(50.)
         .expect("valid percentile")
-        .evaluate_sorted(&sorted)
+        .evaluate_sorted(values)
 }
 
 pub fn getColumnMedians(matrix: &[&[f64]]) -> Vec<f64> {
     let Some(row) = matrix.first() else {
         return Vec::new();
     };
+    if row.is_empty() {
+        return Vec::new();
+    }
+    // Gather valid observations in row order into the same scratch space
+    // for each column. Keep the source matrix untouched.
+    let mut column = Vec::with_capacity(matrix.len());
     (0..row.len())
         .map(|i| {
-            let column: Vec<_> = matrix.iter().map(|values| values[i]).collect();
-            median(&column)
+            column.clear();
+            column.extend(matrix.iter().map(|values| values[i]).filter(|v| !v.is_nan()));
+            medianWithoutNaNs(&mut column)
         })
         .collect()
 }

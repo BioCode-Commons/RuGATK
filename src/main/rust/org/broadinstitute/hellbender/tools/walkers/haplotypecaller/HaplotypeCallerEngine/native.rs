@@ -38,20 +38,15 @@ pub fn isActive<R: PileupReadBases + PileupReadQualities + ?Sized>(
         return ActivityProfileState::new(locus, 0.0).map_err(ConfidenceError::Failure);
     };
     let mut averageHQSoftClips = RunningAverage::default();
-    let result = referenceConfidenceModel.calcGenotypeLikelihoodsOfRefVsAny(
+    let pls = referenceConfidenceModel.calcActivityPLs(
         ploidy,
         pileup,
         refBase,
         minBaseQualityScore,
-        Some(&mut averageHQSoftClips),
+        &mut averageHQSoftClips,
         activeRegionAltMultiplier,
     )?;
-    isActiveSingleSample(
-        calculator,
-        locus,
-        result.genotypeLikelihoods,
-        averageHQSoftClips.mean(),
-    )
+    isActiveFromPLs(calculator, locus, &pls, averageHQSoftClips.mean())
     .map_err(ConfidenceError::Failure)
 }
 
@@ -80,7 +75,16 @@ pub fn isActiveSingleSample(
         .getAsPLs()
         .map_err(failure)?
         .expect("numeric genotype likelihoods");
-    let rounded = GenotypeLikelihoods::fromPLs(&pls);
+    isActiveFromPLs(calculator, locus, &pls, averageHQSoftClips)
+}
+
+fn isActiveFromPLs(
+    calculator: &AlleleFrequencyCalculator,
+    locus: SimpleInterval,
+    pls: &[i32],
+    averageHQSoftClips: f64,
+) -> HtsResult<ActivityProfileState> {
+    let rounded = GenotypeLikelihoods::fromPLs(pls);
     let gts = rounded
         .getAsVector()
         .map_err(failure)?
@@ -107,9 +111,15 @@ fn activityState(
     Ok(output)
 }
 
+#[path = "assembly_debug.rs"]
+mod assembly_debug;
+pub(crate) use assembly_debug::AssemblyDebugOutStream;
+
 #[path = "assemble.rs"]
 mod assemble;
-pub use assemble::{AssembledRegion, AssemblyOptions, GenotypingInput};
+pub use assemble::{
+    prepareStreamedRegion, AssembledRegion, AssemblyOptions, GenotypingInput, PreparedStreamRegion,
+};
 
 #[path = "no_variation.rs"]
 mod no_variation;
@@ -120,7 +130,16 @@ pub use no_variation::{
 
 #[path = "called.rs"]
 mod called;
-pub use called::{containsCalls, referenceModelForCalledRegion, GenotypedRegion};
+pub use called::{
+    containsCalls, referenceModelForCalledRegion, referenceModelForCalledRegionWithPloidy,
+    GenotypedRegion,
+};
+#[cfg(feature = "gkl-bgzf")]
+pub use called::referenceModelForCalledRegionWithPriors;
+#[cfg(feature = "gkl-bgzf")]
+pub use no_variation::{
+    referenceModelForNoVariationWithPriors, referenceModelForNoVariationWithFinalizationAndPriors,
+};
 
 /// The force-calling stage in callRegion, after the active-region check.
 /// Input is FeatureContext.getValues(alleles) over the **padded** span.
@@ -138,11 +157,14 @@ pub fn givenAllelesForRegion<'a>(
 #[path = "bamout.rs"]
 mod bamout;
 #[cfg(not(feature = "htsjdk-jni"))]
-pub use bamout::{calledHaplotypeSet, writeBamOutput};
+pub use bamout::{calledHaplotypeSet, writeBamOutput, writeBamOutputCow, writeBamOutputForRegion};
 
 #[path = "prepare.rs"]
 mod prepare;
-pub use prepare::{initializeSamples, removeReadsFromAllSamplesExcept, RegionDecision, RegionPreparation, SampleSelection};
+pub use prepare::{
+    initializeSamples, removeReadsFromAllSamplesExcept, HaplotypeCallerFeatures, RegionDecision,
+    RegionPreparation, SampleSelection, SupportingVariants,
+};
 
 #[path = "ploidy.rs"]
 mod ploidy;
@@ -155,7 +177,8 @@ pub use input::{makeStandardHCReadFilters, makeStandardHCReadTransformer, HCRead
 #[path = "header.rs"]
 mod header;
 pub use header::{
-    getStandardHaplotypeCallerAnnotationGroups, makeVCFHeader, standardAnnotationDescriptions, HeaderArguments,
+    getStandardHaplotypeCallerAnnotationGroups, makeVCFHeader, makeVCFWriter,
+    standardAnnotationDescriptions, writeHeader, HaplotypeCallerWriter, HeaderArguments,
 };
 
 #[path = "initialize.rs"]
@@ -168,4 +191,4 @@ pub use activity::{ActiveRegionEvaluationGenotyper, SampleLikelihoods};
 
 #[path = "evaluator.rs"]
 mod evaluator;
-pub use evaluator::{ActivityAlleles, HaplotypeCallerActivityEvaluator};
+pub use evaluator::{ActivityAlleles, HaplotypeCallerActivityEvaluator, HaplotypeCallerFeatureEvaluator};

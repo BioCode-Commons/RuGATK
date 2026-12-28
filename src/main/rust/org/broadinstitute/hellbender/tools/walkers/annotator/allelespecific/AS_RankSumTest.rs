@@ -1,4 +1,4 @@
-//! Combine run-length encoded rank sums using the default GATK histogram.
+//! Produce and combine allele-specific rank sums using the default GATK histogram.
 #![allow(non_snake_case)]
 pub use crate::histogram::Histogram;
 use crate::{
@@ -119,13 +119,64 @@ pub fn parseRawDataString(
         }
         Ok(Some(i))
     })
-    .map_err(|e| match e {
+    .map_err(mappingFailure)?;
+    Ok(data)
+}
+
+fn mappingFailure(e: MappingError) -> Failure {
+    match e {
         MappingError::Jni(e) => e.into(),
         MappingError::Java(msg) => Failure(3, msg),
         MappingError::UserException(msg) => Failure(2, msg),
         MappingError::BadInput(failure) => failure,
+    }
+}
+
+fn outputSingletonValueAsHistogram(env: &mut JNIEnv, z: f64) -> HtsResult<String> {
+    let mut h = Histogram::default();
+    // Histogram.add(Double) skips NaN. Its counted overload does not.
+    if !z.is_nan() {
+        h.add(env, z, 1).map_err(mappingFailure)?;
+    }
+    Ok(h.toString(env)?)
+}
+
+pub(crate) fn annotateRawDataWithLikelihoods(
+    env: &mut JNIEnv,
+    vc: &JObject,
+    reads: &crate::variant_annotator_engine::ReadLikelihoods,
+    test: crate::rank_sum_test::RankSumTest,
+) -> HtsResult<String> {
+    if invoke!(env, vc, "getNSamples", "()I", &[])?.i()? != 1 {
+        return Err(Failure(3, "java.lang.IllegalStateException: Calculating raw data for allele-specific rank sums requires variant context input with exactly one sample, as in a gVCF.".into()));
+    }
+    let likelihoods = reads.likelihoods;
+    let mut values = vec![Vec::new(); likelihoods.allele_count];
+    test.forEachUsableValue(env, reads.variant, likelihoods, |row, value| {
+        values[row].push(f64::from(value as i32));
     })?;
-    Ok(data)
+    let rows = reads.variant.allele_rows;
+    let reference = likelihoods.reference.filter(|r| rows.contains(r))
+        .ok_or_else(|| Failure(3, "Missing reference in allele-specific rank sum".into()))?;
+    // MannWhitneyU sorts both inputs. Reusing the sorted reference across
+    // alternates preserves its multiplicities without copying it each time.
+    let mut refs = std::mem::take(&mut values[reference]);
+    let mut output = String::new();
+    for (i, &row) in rows.iter().enumerate() {
+        if row == reference {
+            continue;
+        }
+        if i != 0 {
+            output.push('|');
+        }
+        // With no REF evidence Java emits an empty field for each ALT.
+        // With REF but no ALT it emits the empty histogram ("NaN").
+        if !refs.is_empty() {
+            let score = reads.rankSum.testFirstDominates(env, &mut values[row], &mut refs)?;
+            output.push_str(&outputSingletonValueAsHistogram(env, score.z)?);
+        }
+    }
+    Ok(output)
 }
 
 pub(crate) fn annotateRawData<'j>(env: &mut JNIEnv<'j>) -> HtsResult<JObject<'j>> {

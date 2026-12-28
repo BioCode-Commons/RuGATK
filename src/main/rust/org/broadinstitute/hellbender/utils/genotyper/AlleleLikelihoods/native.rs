@@ -24,7 +24,7 @@ mod realign;
 #[cfg(not(feature = "htsjdk-jni"))]
 pub use realign::{changeEvidence, switchToNaturalLog};
 #[cfg(not(feature = "htsjdk-jni"))]
-pub(crate) use realign::changeEvidenceRecords;
+pub(crate) use realign::{changeEvidenceRecords, changeEvidenceRecordsWithAliases, EvidenceAliases};
 
 pub struct GroupedEvidence<'a> {
     pub fragments: Vec<Fragment<'a>>,
@@ -51,19 +51,28 @@ impl JavaHash for ReadKey {
 }
 
 fn identify<R: std::borrow::Borrow<SAMRecord>>(reads: &[R]) -> HtsResult<(Vec<ReadKey>, Vec<usize>)> {
-    let mut latest = Vec::with_capacity(reads.len());
+    identifyAt(reads.len(), |i| Ok(reads[i].borrow()))
+}
+
+// Reuse the same equality and latest-index rules for the subset of
+// sample evidence that overlaps one event. Never hash excluded records.
+fn identifyAt<'r>(
+    len: usize,
+    readAt: impl Fn(usize) -> HtsResult<&'r SAMRecord>,
+) -> HtsResult<(Vec<ReadKey>, Vec<usize>)> {
+    let mut latest = Vec::with_capacity(len);
     // These buckets are used for lookups only. Group iteration below uses
     // Java HashMap.computeIfAbsent in original evidence order.
-    let mut head = HashMap::<i32, usize>::with_capacity(reads.len());
-    let mut prev = Vec::with_capacity(reads.len());
-    let mut keys = Vec::with_capacity(reads.len());
-    for (i, read) in reads.iter().enumerate() {
-        let read = read.borrow();
+    let mut head = HashMap::<i32, usize>::with_capacity(len);
+    let mut prev = Vec::with_capacity(len);
+    let mut keys = Vec::with_capacity(len);
+    for i in 0..len {
+        let read = readAt(i)?;
         let hash = read.hashCode().map_err(sam_error)?;
         let mut next = head.get(&hash).copied();
         let mut first = i;
         while let Some(j) = next {
-            if read.equals(reads[j].borrow()).map_err(sam_error)? {
+            if read.equals(readAt(j)?).map_err(sam_error)? {
                 first = j;
                 break;
             }
@@ -336,6 +345,75 @@ impl SampleEvidenceLikelihoods {
     }
 }
 
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+impl MarginalizedReads<'_> {
+    /// AlleleLikelihoods.contaminationDownsampling for one sample. Called
+    /// before NON_REF is appended, in the engine's sample-list order.
+    pub(crate) fn contaminationDownsampling<R: std::borrow::Borrow<SAMRecord>>(
+        &mut self,
+        alleles: &[ruhtsjdk::htsjdk::variant::variantcontext::Allele],
+        reads: &[R],
+        fraction: f64,
+        random: &mut commons_math::random::Well19937c,
+    ) -> HtsResult<()> {
+        use crate::allele_biased_downsampling_utils_native::selectAlleleBiasedEvidence;
+        if fraction.is_nan() || fraction <= 0.0 || self.evidence.is_empty() {
+            return Ok(());
+        }
+        if self.values.len() != alleles.len() {
+            return Err(internal("Inconsistent allele and likelihood counts"));
+        }
+        let n = self.evidence.len();
+        let selected = if fraction >= 1.0 {
+            // Every column is a removal candidate, including uninformative
+            // evidence. Equality can still collapse several keys into one.
+            None
+        } else {
+            // The Java map is insertion ordered. Search without reference
+            // priority, retaining only the original informative columns.
+            let rows: Vec<_> = self.values.iter().map(Vec::as_slice).collect();
+            let mut groups = vec![Vec::new(); alleles.len()];
+            for i in 0..n {
+                let best = best::searchBestAllele(
+                    &rows, i, None, LOG_10_INFORMATIVE_THRESHOLD, None,
+                );
+                if best.isInformative() {
+                    if let Some(a) = best.allele {
+                        groups[a].push(i);
+                    }
+                }
+            }
+            Some(selectAlleleBiasedEvidence(alleles, &groups, fraction, random)?)
+        };
+        // removeEvidence resolves each read in the active index, where
+        // the last equal record wins. Do not filter by read name or ID.
+        let (keys, latest) = identifyAt(n, |i| {
+            reads.get(self.evidence[i])
+                .map(<R as std::borrow::Borrow<SAMRecord>>::borrow)
+                .ok_or_else(|| internal("Missing read for sample likelihood"))
+        })?;
+        let remove = if let Some(mut columns) = selected {
+            for i in &mut columns {
+                *i = latest[keys[*i].first];
+            }
+            columns.sort_unstable();
+            columns.dedup();
+            columns
+        } else {
+            (0..n).filter(|&i| latest[keys[i].first] == i).collect()
+        };
+        // These reads are removed from this event only. Keep the caller's
+        // disqualified reads and the full parent matrix intact.
+        if !remove.is_empty() {
+            sample::compact(&mut self.evidence, &remove);
+            for row in &mut self.values {
+                sample::compact(row, &remove);
+            }
+        }
+        Ok(())
+    }
+}
+
 impl MarginalizedReads<'_> {
     pub fn evidence(&self) -> &[usize] {
         &self.evidence
@@ -519,6 +597,17 @@ impl MarginalizedReads<'_> {
         newSampleEvidence: &[usize],
         initialLikelihood: f64,
     ) -> HtsResult<()> {
+        self.addEvidenceFromReads(reads, newSampleEvidence, initialLikelihood)
+    }
+
+    /// A caller may hold both borrowed and realigned reads. Resolve the
+    /// SAM record only when comparing evidence, retaining the same IDs.
+    pub(crate) fn addEvidenceFromReads<R: std::borrow::Borrow<SAMRecord>>(
+        &mut self,
+        reads: &[R],
+        newSampleEvidence: &[usize],
+        initialLikelihood: f64,
+    ) -> HtsResult<()> {
         if newSampleEvidence.is_empty() {
             return Ok(());
         }
@@ -533,9 +622,9 @@ impl MarginalizedReads<'_> {
         Ok(())
     }
 
-    fn appendEvidence(
+    fn appendEvidence<R: std::borrow::Borrow<SAMRecord>>(
         &mut self,
-        reads: &[SAMRecord],
+        reads: &[R],
         newSampleEvidence: &[usize],
     ) -> HtsResult<()> {
         let oldEvidenceCount = self.evidence.len();
@@ -545,9 +634,9 @@ impl MarginalizedReads<'_> {
         let mut head = HashMap::<i32, usize>::with_capacity(capacity);
         let mut previous = Vec::with_capacity(capacity);
         let readAt = |id: usize| {
-            reads.get(id).ok_or_else(|| {
-                crate::failure::Failure(3, "Missing read for sample likelihood".into())
-            })
+            reads.get(id)
+                .map(<R as std::borrow::Borrow<SAMRecord>>::borrow)
+                .ok_or_else(|| crate::failure::Failure(3, "Missing read for sample likelihood".into()))
         };
         for (column, &id) in self.evidence.iter().enumerate() {
             previous.push(head.insert(readAt(id)?.hashCode().map_err(sam_error)?, column));

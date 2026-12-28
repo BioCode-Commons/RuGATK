@@ -1,6 +1,7 @@
 //! GenotypeGVCFs ordered by-variant traversal from the Rust operator.
 use super::BcfWriter;
 use crate::failure::{Failure, HtsResult};
+use rugatk_genomicsdb::genomicsdb::query_metadata::QueryMetadataCache;
 use rugatk_genomicsdb::genomicsdb::query_variants::{ExportConfiguration, Record as Row};
 use ruhtsjdk::htsjdk::{tribble::readers::PositionalBufferedStream, variant::bcf2::BCF2Codec};
 use ruhtsjdk::htsjdk::{
@@ -53,15 +54,34 @@ pub(crate) enum Record {
     Variant(Box<VariantContext>),
 }
 
+impl Record {
+    pub(crate) fn coordinates<'a>(&'a self, contig: &'a str) -> (&'a str, i32, i32) {
+        match self {
+            Self::Reference(span) => (contig, span.start, span.end),
+            Self::Variant(vc) => (vc.getContig(), vc.getStart(), vc.getEnd()),
+        }
+    }
+}
+
+/// Return ownership of the codec header at EOF. An interval iterator may
+/// still have one feature pending after its partition has been closed.
 pub(crate) fn visit(
     config: &ExportConfiguration,
     contig: &str,
     start: i32,
     end: i32,
     bcf: bool,
+    cache: Option<&mut QueryMetadataCache>,
     mut apply: impl FnMut(Record, &VCFHeader) -> HtsResult<()>,
-) -> HtsResult<()> {
-    let meta = config.metadata(contig).map_err(error)?;
+) -> HtsResult<std::sync::Arc<VCFHeader>> {
+    let owned;
+    let meta = match cache {
+        Some(cache) => config.metadata_for_query(contig, cache).map_err(error)?,
+        None => {
+            owned = config.metadata(contig).map_err(error)?;
+            &owned
+        }
+    };
     let mut codec = VCFCodec::new();
     let encoder = bcf
         .then(|| BcfWriter::new(&meta.header, contig))
@@ -81,7 +101,7 @@ pub(crate) fn visit(
     let mut pending = None;
     let mut failure = None;
     let result = config.visit_encoded(
-        &meta,
+        meta,
         contig,
         start.into(),
         end.into(),
@@ -141,5 +161,5 @@ pub(crate) fn visit(
     if let Some(last) = pending {
         apply(last, &header)?
     }
-    Ok(())
+    Ok(header)
 }

@@ -1,5 +1,5 @@
 //! ReadThreadingAssembler's sequence graph path for finalized regions.
-use super::{LocalAssembly, ReadThreadingAssembler, ThreadingRead};
+use super::{DebugHistograms, LocalAssembly, ReadThreadingAssembler, ThreadingRead};
 use crate::{
     assembly_based_caller_utils_native::{AssemblyReference, AssemblyRegionReads},
     assembly_result::{AssemblyResult, Status},
@@ -60,7 +60,6 @@ impl ReadThreadingAssembler {
         let mut prepared = self.prepareLocalAssembly(assemblyRegion, reference)?;
         if !self.generateSeqGraph
             || self.debugGraphTransformations
-            || self.debugOutput.is_some()
             || self.graphOutputPath.is_some()
         {
             return Err(Failure(
@@ -143,17 +142,43 @@ impl ReadThreadingAssembler {
             header,
             dangling,
         )?;
+        // Dispatch once per region. Without debug output the empty visitor
+        // needs no counters, allocations, locks, or per-graph option check.
+        if let Some(output) = &self.debugOutput {
+            let graphs = {
+                let mut hist = output.lock().unwrap_or_else(|e| e.into_inner());
+                Self::checkedGraphs(&results, set.getReferenceHaplotype(), |graph| {
+                    DebugHistograms::add(&mut hist.kmersUsedHistogram, graph.getKmerSize());
+                })?
+            };
+            self.findBestPaths(context, &graphs, set, parameters)?;
+            let mut hist = output.lock().unwrap_or_else(|e| e.into_inner());
+            DebugHistograms::add(&mut hist.haplotypeHistogram, set.getHaplotypeCount() as i32);
+            Ok(())
+        } else {
+            let graphs = Self::checkedGraphs(&results, set.getReferenceHaplotype(), |_| {})?;
+            self.findBestPaths(context, &graphs, set, parameters)
+        }
+    }
+
+    #[inline]
+    fn checkedGraphs<'g>(
+        results: &'g [AssemblyResult],
+        reference: &Haplotype,
+        mut record: impl FnMut(&SeqGraph),
+    ) -> HtsResult<Vec<(&'g SeqGraph, usize, usize)>> {
         let mut graphs = Vec::new();
-        for result in &results {
+        for result in results {
             if result.getStatus() == Status::ASSEMBLED_SOME_VARIATION {
                 let g = result
                     .getSeqGraph()
                     .ok_or_else(|| illegal("Missing assembled sequence graph"))?;
-                let (source, sink) = sanityCheckGraph(g, set.getReferenceHaplotype())?;
+                let (source, sink) = sanityCheckGraph(g, reference)?;
                 graphs.push((g, source, sink));
+                record(g);
             }
         }
-        self.findBestPaths(context, &graphs, set, parameters)
+        Ok(graphs)
     }
 
     fn findBestPaths(
@@ -176,7 +201,7 @@ impl ReadThreadingAssembler {
                 .getCigar()
                 .ok_or_else(|| illegal("Missing reference CIGAR"))?,
         );
-        let mut ws = Workspace::default();
+        let mut ws = Workspace::new(self.smithWatermanImplementation);
         let mut paths = Vec::<Haplotype>::new();
         // All local assembly results in this branch are temporary. Carry
         // one insertion-ordered set across graphs and materialize the final

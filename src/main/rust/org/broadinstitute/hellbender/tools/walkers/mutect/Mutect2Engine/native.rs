@@ -35,6 +35,40 @@ pub struct PileupMath {
     digammas:Vec<f64>
 }
 
+/// Mutect2Engine.logLikelihoodRatio(int, int, double). The same quality
+/// applies to every copy of the alternate allele in this pruning pass.
+pub struct ConstantErrorModel<'a> {
+    math: &'a mut PileupMath,
+    errorProbability: f64,
+    quality: Option<i8>,
+    byCount: std::collections::HashMap<(i32, i32), f64>,
+}
+
+impl<'a> ConstantErrorModel<'a> {
+    pub fn new(math: &'a mut PileupMath, errorProbability: f64) -> Self {
+        Self { math, errorProbability, quality: None, byCount: Default::default() }
+    }
+
+    pub fn logLikelihoodRatio(&mut self, nRef: i32, nAlt: i32) -> HtsResult<f64> {
+        if let Some(&result) = self.byCount.get(&(nRef, nAlt)) {
+            return Ok(result);
+        }
+        // A chain from source to sink has zero log odds on both sides.
+        // Such a graph never asks QualityUtils to validate an error rate.
+        let quality = match self.quality {
+            Some(q) => q,
+            None => {
+                let q = crate::quality_utils::errorProbToQual(self.errorProbability)?;
+                self.quality = Some(q);
+                q
+            }
+        };
+        let result = self.math.logLikelihoodRatio(nRef, &[quality], nAlt, None)?;
+        self.byCount.insert((nRef, nAlt), result);
+        Ok(result)
+    }
+}
+
 impl PileupMath {
     fn digamma(&mut self,i:i32)->HtsResult<f64>{
         if i<0 {return Err(exception("java.lang.IllegalArgumentException",format!("Cache doesn't apply to negative number {i}")));}

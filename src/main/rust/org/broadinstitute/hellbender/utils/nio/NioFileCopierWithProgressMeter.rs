@@ -1,5 +1,4 @@
-//! Local Path copy and SHA-256 verification used by FuncotatorDataSourceDownloader.
-//! Other file system providers and other MessageDigest families need their own adapters.
+//! Copy from a local path or a provider stream and optionally verify SHA-256.
 #![allow(non_snake_case)]
 
 use crate::failure::{DetailedFailure, Failure, HtsResult};
@@ -34,8 +33,11 @@ impl Verbosity {
     }
 }
 
+type StreamProvider = fn(&Path) -> io::Result<(Box<dyn Read + Send>, i64)>;
+
 pub struct NioFileCopierWithProgressMeter {
     source: PathBuf,
+    provider: Option<StreamProvider>,
     dest: PathBuf,
     overwriteExisting: bool,
     verbosity: Verbosity,
@@ -101,8 +103,30 @@ impl NioFileCopierWithProgressMeter {
         overwriteExisting: bool,
         verbosity: Verbosity,
     ) -> HtsResult<Self> {
+        Self::new(absolute(source)?, None, dest, overwriteExisting, verbosity)
+    }
+
+    // Providers defer opening the source until initiateCopy has checked the
+    // destination. Preserve the original URI in the result and diagnostics.
+    pub(crate) fn createWithProvider(
+        source: &Path,
+        provider: StreamProvider,
+        dest: &Path,
+        overwriteExisting: bool,
+    ) -> HtsResult<Self> {
+        Self::new(source.to_owned(), Some(provider), dest, overwriteExisting, Verbosity::MODERATE)
+    }
+
+    fn new(
+        source: PathBuf,
+        provider: Option<StreamProvider>,
+        dest: &Path,
+        overwriteExisting: bool,
+        verbosity: Verbosity,
+    ) -> HtsResult<Self> {
         Ok(Self {
-            source: absolute(source)?,
+            source,
+            provider,
             dest: absolute(dest)?,
             overwriteExisting,
             verbosity,
@@ -126,6 +150,14 @@ impl NioFileCopierWithProgressMeter {
 
     pub fn getSource(&self) -> &Path {
         &self.source
+    }
+
+    fn sourceUri(&self) -> String {
+        if self.provider.is_some() {
+            self.source.display().to_string()
+        } else {
+            uri(&self.source)
+        }
     }
 
     pub fn getDest(&self) -> &Path {
@@ -236,10 +268,10 @@ impl NioFileCopierWithProgressMeter {
     }
 
     fn updateCopyProgress(&mut self, bytesRead: usize) {
+        self.totalBytesRead += bytesRead as i64;
         if self.isSilent() {
             return;
         }
-        self.totalBytesRead += bytesRead as i64;
         self.progressBytesRead += bytesRead as i64;
         let rawProgressValuePercent = (self.totalBytesRead as f64 / self.srcFileSize as f64) * 100.0;
         let increment = self.progressPercentDisplayIncrement;
@@ -293,14 +325,26 @@ impl NioFileCopierWithProgressMeter {
         } else {
             format!("java.io.IOException: {reason}")
         };
-        userError("", format!("Could not copy file: {} -> {}", uri(&self.source), uri(&self.dest)), Some(cause))
+        userError("", format!("Could not copy file: {} -> {}", self.sourceUri(), uri(&self.dest)), Some(cause))
     }
 
     fn doCopy(&mut self) -> HtsResult<()> {
-        let mut input = File::open(&self.source).map_err(|e| self.copyError(Some(&self.source), e))?;
-        let mut output = File::create(&self.dest).map_err(|e| self.copyError(Some(&self.dest), e))?;
+        if let Some(open) = self.provider {
+            let (input, size) = open(&self.source).map_err(|e| self.copyError(None, e))?;
+            let output = File::options().write(true).create(true).truncate(true)
+                .create_new(!self.overwriteExisting).open(&self.dest)
+                .map_err(|e| self.copyError(Some(&self.dest), e))?;
+            self.srcFileSize = size;
+            return self.copyStream(input, output);
+        }
+        let input = File::open(&self.source).map_err(|e| self.copyError(Some(&self.source), e))?;
+        let output = File::create(&self.dest).map_err(|e| self.copyError(Some(&self.dest), e))?;
         self.srcFileSize = std::fs::metadata(&self.source)
             .map_err(|e| self.copyError(Some(&self.source), e))?.len() as i64;
+        self.copyStream(input, output)
+    }
+
+    fn copyStream(&mut self, mut input: impl Read, mut output: File) -> HtsResult<()> {
         let size = self.srcFileSize as f64;
         #[cfg(target_arch = "x86_64")]
         let logarithm = rupicard_jdk::java::lang::math::log10_with_reciprocal(
@@ -311,7 +355,7 @@ impl NioFileCopierWithProgressMeter {
         self.srcFileSizeNumDigits = logarithm.ceil() as usize;
         self.determineProgessDisplayIncrement(self.srcFileSize);
         if !self.isSilent() {
-            eprintln!("INFO  {LOGGER} - Initiating copy from {} to {}", uri(&self.source), uri(&self.dest));
+            eprintln!("INFO  {LOGGER} - Initiating copy from {} to {}", self.sourceUri(), uri(&self.dest));
             eprintln!("INFO  {LOGGER} - File size: {} bytes ({}).", self.srcFileSize, byteCountToDisplaySize(self.srcFileSize));
             eprintln!("INFO  {LOGGER} - Please wait.  This could take a while...");
         }
@@ -325,6 +369,10 @@ impl NioFileCopierWithProgressMeter {
             output.write_all(&self.copyBuffer[..bytesRead]).map_err(|e| self.copyError(None, e))?;
             self.updateMessageDigest(0, bytesRead);
             self.updateCopyProgress(bytesRead);
+        }
+        if self.provider.is_some() && self.totalBytesRead != self.srcFileSize {
+            return Err(self.copyError(None, io::Error::new(io::ErrorKind::UnexpectedEof,
+                format!("Expected {} bytes, received {}", self.srcFileSize, self.totalBytesRead))));
         }
         self.calculateChecksumFromMessageDigest();
         output.flush().map_err(|e| self.copyError(None, e))

@@ -20,6 +20,9 @@ pub struct MappedHaplotype<'a> {
     pub haplotype: &'a Haplotype,
     events: &'a EventMap,
     hash: i32,
+    // The per-region likelihood row belongs to this mapper only. It is
+    // never part of Java equality, hashing, or the order of the support set.
+    likelihoodIndex: u32,
 }
 impl<'a> MappedHaplotype<'a> {
     pub fn new(haplotype: &'a Haplotype, events: &'a EventMap) -> Self {
@@ -30,7 +33,22 @@ impl<'a> MappedHaplotype<'a> {
             haplotype,
             events,
             hash,
+            likelihoodIndex: u32::MAX,
         }
+    }
+
+    pub(crate) fn withLikelihoodIndex(mut self, index: usize) -> Self {
+        self.likelihoodIndex = u32::try_from(index).unwrap_or(u32::MAX);
+        self
+    }
+
+    pub(crate) fn indexIn(&self, source: &[Self]) -> Option<usize> {
+        let index = self.likelihoodIndex as usize;
+        if source.get(index).is_some_and(|h| std::ptr::eq(h, self)) {
+            return Some(index);
+        }
+        // Preserve identity lookup for unindexed or reordered inputs.
+        source.iter().position(|h| std::ptr::eq(h, self))
     }
 }
 
@@ -145,6 +163,11 @@ impl<'a> CalledHaplotypes<'a> {
 
     pub fn getCalls(&self) -> &[VariantContext] {
         &self.calls
+    }
+    /// Non-reference-confidence callers can transfer the completed calls
+    /// directly to the writer after releasing the haplotype support.
+    pub(crate) fn intoCalls(self) -> Vec<VariantContext> {
+        self.calls
     }
     pub fn getCalledHaplotypes(&self) -> &[MappedHaplotype<'a>] {
         &self.calledHaplotypes

@@ -30,6 +30,13 @@ pub struct CallAnnotations<'a> {
     pub random: &'a mut dyn GaussianSource,
 }
 
+/// The mapper refers to the untrimmed call. Retain just the matching
+/// groups until any per-event BAM tags have been committed to the reads.
+pub(crate) struct AnnotatedEvent<'m, 'a> {
+    pub call: VariantContext,
+    pub support: Vec<&'m [&'m MappedHaplotype<'a>]>,
+}
+
 impl CallAnnotations<'_> {
     /// Evidence has passed prepareReadAlleleLikelihoodsForAnnotation.
     /// Preserve the genotyper's original alleles when looking up support,
@@ -50,6 +57,35 @@ impl CallAnnotations<'_> {
         calledHaplotypes: &mut CalledHaplotypeSet<'a>,
         warn: &mut impl FnMut(&str),
     ) -> HtsResult<VariantContext> {
+        let event = self.annotateCalledEventWithOverlaps(
+            call, evidence, reference, refLoc, loc, mergedVC,
+            mergedAllelesListSizeBeforePossibleTrimming, suspicious, dragstrs,
+            alleleMapper, warn, Ok,
+        )?;
+        for group in event.support {
+            calledHaplotypes.addGroup(group)?;
+        }
+        Ok(event.call)
+    }
+
+    /// Apply resource matching after read annotations but before reverse
+    /// trimming changes allele spellings or the interval used to match them.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn annotateCalledEventWithOverlaps<'m, 'a, R: AnnotationRead>(
+        &mut self,
+        call: VariantContext,
+        evidence: &ReadEvidence<'_, R>,
+        reference: &[u8],
+        refLoc: &SimpleInterval,
+        loc: i32,
+        mergedVC: &VariantContext,
+        mergedAllelesListSizeBeforePossibleTrimming: usize,
+        suspicious: bool,
+        dragstrs: Option<(&DragstrParams, &DragstrReferenceAnalyzer<'_>)>,
+        alleleMapper: &'m [(Allele, Vec<&'m MappedHaplotype<'a>>)],
+        warn: &mut impl FnMut(&str),
+        annotateOverlaps: impl FnOnce(VariantContext) -> HtsResult<VariantContext>,
+    ) -> HtsResult<AnnotatedEvent<'m, 'a>> {
         let support = call
             .getAlleles()
             .iter()
@@ -68,7 +104,7 @@ impl CallAnnotations<'_> {
             mergedAllelesListSizeBeforePossibleTrimming,
             call,
             |vc, _| {
-                self.annotationEngine.annotateContext(
+                let annotated = self.annotationEngine.annotateContext(
                     vc,
                     evidence,
                     self.genotypeAnnotations,
@@ -77,7 +113,8 @@ impl CallAnnotations<'_> {
                     self.math,
                     self.random,
                     warn,
-                )
+                )?;
+                annotateOverlaps(annotated)
             },
         )?;
         if suspicious {
@@ -102,10 +139,6 @@ impl CallAnnotations<'_> {
                 )?;
             }
         }
-        // Publish support only after every fallible annotation has succeeded.
-        for group in support {
-            calledHaplotypes.addGroup(group)?;
-        }
-        Ok(annotatedCall)
+        Ok(AnnotatedEvent { call: annotatedCall, support })
     }
 }

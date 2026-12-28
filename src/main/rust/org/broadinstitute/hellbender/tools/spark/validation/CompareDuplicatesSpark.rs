@@ -296,21 +296,18 @@ pub(crate) fn runTool(
     };
     let reads = ctx.reads.ok_or("Missing reads")?;
     let header = reads.sharedHeader();
+    // Both RDDs are constructed before the first count. URI errors surface
+    // immediately, while index failures belong to the corresponding action.
+    let traversal = match reads.checkIntervalIndex(args, ctx.intervals.as_deref()) {
+        Err(failure) if failure.0 == 2 => return Err(failure),
+        result => result,
+    };
     let input2 = args.get("input2").ok_or("Missing second reads input")?;
     let spec = HtsPath::new(input2).map_err(user)?;
-    if !spec.toPath().map_err(user)?.exists() {
-        return Err(user(format!(
-            "Failed to load reads from {input2}\n Caused by:File {input2} does not exist"
-        )));
-    }
-    let reads2 = ReadsSparkSource::withIndex(
-        input2,
-        args,
-        None,
-        ctx.workers,
-        bamPartitionSplitSize(args)?,
-        None,
+    let reads2 = ReadsSparkSource::openParallelReads(
+        &spec, args, ctx.workers, bamPartitionSplitSize(args)?,
     )?;
+    traversal?;
     let grouped = [reads.readNameGrouped, reads2.readNameGrouped];
     let mut first = Vec::new();
     let mut second = Vec::new();
@@ -324,8 +321,9 @@ pub(crate) fn runTool(
         },
     )?;
     if ctx.intervals.is_some() && !reads2.hasIndex() {
-        let path = spec.getURI().replacen("file:///", "file:/", 1);
-        return Err(Failure(3,format!("java.lang.IllegalArgumentException: Intervals set but no index file found for {path}")));
+        return Err(ReadsSparkSource::missingIndexError(
+            &spec, args.get("use-nio") == Some("true"),
+        ));
     }
     reads2.forEachOwnedRead(Vec::new(), ctx.intervals.as_deref(), ctx.unmapped, |read| {
         second.push(removeNonReadGroupAttributes(read)?);

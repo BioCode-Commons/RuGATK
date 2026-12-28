@@ -181,7 +181,7 @@ fn execute(args: &ParsedArguments) -> HtsResult<()> {
         split,
     )
     .and_then(|()| {
-        walker.traverse(|vc| {
+        walker.traverseWithName(|source, vc| {
             let value = annotate(
                 &vc,
                 &master,
@@ -191,24 +191,7 @@ fn execute(args: &ParsedArguments) -> HtsResult<()> {
                 split,
                 multiple,
             )
-            .map_err(|cause| {
-                let mut description = Builder::fromVariant(&vc);
-                if args.values("variant").len() == 1 {
-                    description.source(args.get("variant"));
-                }
-                let text = description
-                    .makeOwned()
-                    .and_then(|v| v.toString())
-                    .unwrap_or_else(|_| vc.toStringWithoutGenotypes());
-                let mut error = gatk(format!(
-                    "Exception thrown at {}:{} {text}",
-                    vc.getContig(),
-                    vc.getStart()
-                ));
-                error.1.push_str("\nCaused by: ");
-                error.1.push_str(&cause.1);
-                error
-            })?;
+            .map_err(|cause| MultiVariantWalker::traversalFailure(&vc, source, cause))?;
             let mut b = Builder::fromOwnedVariant(vc);
             b.attribute(STRATUM_INFO_KEY, value);
             let out = b.makeOwned().map_err(internal)?;

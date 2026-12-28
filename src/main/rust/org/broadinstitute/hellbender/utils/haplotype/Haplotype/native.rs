@@ -86,6 +86,16 @@ impl Haplotype {
     pub fn getBases(&self) -> &[u8] {
         self.allele.getBases()
     }
+
+    /// Haplotype.toString uses the display bases, including symbolic
+    /// alleles. Borrow the ordinary WGS sequence without allocating.
+    pub(crate) fn getDisplayString(&self) -> std::borrow::Cow<'_, str> {
+        match std::str::from_utf8(self.allele.getDisplayBases()) {
+            Ok(text) => std::borrow::Cow::Borrowed(text),
+            Err(_) => std::borrow::Cow::Owned(self.allele.getDisplayString()),
+        }
+    }
+
     pub fn isReference(&self) -> bool {
         self.allele.isReference()
     }

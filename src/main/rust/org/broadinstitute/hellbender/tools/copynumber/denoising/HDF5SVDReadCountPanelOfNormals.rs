@@ -109,22 +109,123 @@ impl HDF5SVDReadCountPanelOfNormals {
         hdf5_utils::writeSimpleIntervals(
             &mut file,
             PANEL_INTERVALS_PATH,
-            panelIntervals.into_iter(),
+            // writeSimpleIntervals clones its iterator for each output field.
+            // Borrow the references so those clones do not duplicate the vector.
+            panelIntervals.iter().copied(),
         )?;
+        drop(panelIntervals);
         file.makeDoubleArray(
             PANEL_INTERVAL_FRACTIONAL_MEDIANS_PATH,
             &result.panelIntervalFractionalMedians,
         )
         .map_err(user)?;
         let numPanelSamples = result.preprocessedStandardizedValues.len();
-        let numEigensamples = numEigensamplesRequested.min(numPanelSamples);
-        if numPanelSamples > 1 && numEigensamples > 0 {
+        if numPanelSamples > 1 && numEigensamplesRequested > 0 {
+            #[cfg(not(feature = "jvm-free"))]
             return Err(Failure(
                 69,
                 "Nonzero-rank panels require the Spark-compatible SVD.".into(),
             ));
+            #[cfg(feature = "jvm-free")]
+            Self::writeEigensamples(
+                &mut file,
+                result.preprocessedStandardizedValues,
+                numEigensamplesRequested,
+                maximumChunkSize,
+            )?;
         }
-        file.close(outFile).map_err(user)
+        file.closePanel(outFile).map_err(|err| creationFailure(user(err)))
+    }
+
+    #[cfg(feature = "jvm-free")]
+    fn writeEigensamples(
+        file: &mut Writer,
+        mut values: Vec<Vec<f64>>,
+        numEigensamplesRequested: usize,
+        maximumChunkSize: usize,
+    ) -> HtsResult<()> {
+        use crate::{
+            command_line_program_native::warnEnabled,
+            spark_converter::{SparkConverter, SparkFactors},
+            spark_row_matrix::LocalSparkContext,
+        };
+        const NUM_SLICES_FOR_SPARK_MATRIX_CONVERSION: usize = 100;
+        const EPSILON: f64 = 1.0e-9;
+        let unsupported = || Failure(
+            69,
+            "Nonzero-rank panels require the Spark-compatible SVD.".into(),
+        );
+        let numPanelSamples = values.len();
+        let numPanelIntervals = values.first().map_or(0, Vec::len);
+        let numEigensamples = numEigensamplesRequested.min(numPanelSamples);
+        // Reject unsupported solvers before allocating the transposed matrix.
+        // LocalSparkContext also checks its own MLlib strategy at computeSVD.
+        if numPanelSamples > rupicard_lapack::SMLSIZ
+            || numEigensamples < numPanelSamples / 3
+            || numPanelIntervals == 0
+            || values.iter().any(|row| row.len() != numPanelIntervals)
+        {
+            return Err(unsupported());
+        }
+        let cachedRows = i32::try_from(numPanelIntervals).map_err(|_| unsupported())?;
+        if numEigensamples < numEigensamplesRequested && warnEnabled() {
+            eprintln!("WARN  HDF5SVDReadCountPanelOfNormals - {numEigensamplesRequested} eigensamples were requested but only {numEigensamples} are available in the panel of normals...");
+        }
+        let SparkFactors { U, s, .. } = {
+            // Spark receives one row per interval, with retained samples in input order.
+            let mut rows = Vec::with_capacity(numPanelIntervals);
+            for i in 0..numPanelIntervals {
+                let mut row = Vec::with_capacity(numPanelSamples);
+                for sample in &values {
+                    let x = sample[i];
+                    if !x.is_finite() {
+                        return Err(unsupported());
+                    }
+                    row.push(x);
+                }
+                rows.push(row);
+            }
+            let context = LocalSparkContext;
+            let matrix = SparkConverter::convertRealMatrixToSparkRowMatrix(
+                &context,
+                &rows,
+                NUM_SLICES_FOR_SPARK_MATRIX_CONVERSION,
+            )?;
+            matrix.computeSVD(numEigensamples, true, EPSILON)
+                .map_err(|error| if error.0 == 69 { error } else { creationFailure(error) })?
+        };
+        let rank = s.len();
+        if rank > numEigensamples || s.iter().any(|&x| !x.is_finite() || x < 0.0) {
+            return Err(unsupported());
+        }
+        if !s.iter().any(|&x| x > EPSILON) {
+            return Err(creationFailure(user("org.broadinstitute.hellbender.exceptions.UserException: No non-zero singular values were found.  It may be necessary to use stricter parameters for filtering.  For example, use a larger value of minimum-interval-median-percentile.")));
+        }
+        if rank < numEigensamples && warnEnabled() {
+            eprintln!("WARN  HDF5SVDReadCountPanelOfNormals - Attempted to truncate at {numEigensamples} eigensamples, but only {rank} non-zero singular values were found...");
+        }
+        if U.len() != numPanelIntervals || U.first().map(Vec::len) != Some(rank) {
+            return Err(unsupported());
+        }
+        let vectors = SparkConverter::convertSparkRowMatrixToRealMatrix(Some(U), cachedRows)?;
+        // writeEigensampleVectors stores U transposed. The retained rank cannot
+        // exceed the sample count, so reuse the standardized rows as storage.
+        values.truncate(rank);
+        for (i, row) in vectors.into_iter().enumerate() {
+            for (dest, x) in values.iter_mut().zip(row) {
+                if !x.is_finite() {
+                    return Err(unsupported());
+                }
+                dest[i] = x;
+            }
+        }
+        file.makeDoubleArray(PANEL_SINGULAR_VALUES_PATH, &s).map_err(user)?;
+        hdf5_utils::writeChunkedDoubleMatrix(
+            file,
+            PANEL_EIGENSAMPLE_VECTORS_PATH,
+            &values,
+            maximumChunkSize,
+        )
     }
 
     pub fn read(filename: &Path) -> HtsResult<Self> {

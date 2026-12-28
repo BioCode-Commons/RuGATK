@@ -14,7 +14,7 @@ mod gvcf_block;
 mod hom_ref_block;
 use hom_ref_block::HomRefBlock;
 
-fn genotype(vc: &VariantContext) -> HtsResult<&Genotype> {
+pub(crate) fn genotype(vc: &VariantContext) -> HtsResult<&Genotype> {
     vc.getGenotypeByIndex(0)
         .map_err(internal)?
         .map(AsRef::as_ref)
@@ -115,13 +115,27 @@ impl GVCFBlockCombiner {
 
 impl GVCFBlockCombiner {
     pub fn new(gqPartitions: &[i32], floorBlocks: bool) -> HtsResult<Self> {
-        let invalid = |msg: String| exception("java.lang.IllegalArgumentException", msg);
+        Self::withPartitions(gqPartitions, floorBlocks)
+            .map_err(|msg| exception("java.lang.IllegalArgumentException", msg))
+    }
+
+    pub(crate) fn withPartitions(gqPartitions: &[i32], floorBlocks: bool) -> Result<Self, String> {
         if gqPartitions.is_empty() {
-            return Err(invalid("collection must not be null or empty.".into()));
+            return Err("collection must not be null or empty.".into());
         }
-        let mut this = Self::parsePartitions(gqPartitions).map_err(invalid)?;
+        let mut this = Self::parsePartitions(gqPartitions)?;
         this.state.floorBlocks = floorBlocks;
         Ok(this)
+    }
+
+    /// Equivalent to a new combiner with exactly the same GQ ranges and
+    /// floor-blocks flag. Spark finishes and drains each partition first.
+    pub(crate) fn resetForPartition(&mut self) {
+        let state = &mut self.state;
+        state.toOutput.clear();
+        state.currentBlock = None;
+        state.nextAvailable = None;
+        state.sampleName = None;
     }
 
     fn genotypeCanBeMergedInCurrentBlock(&self, g: &Genotype) -> bool {
@@ -165,7 +179,7 @@ impl GVCFBlockCombiner {
         Ok(())
     }
 
-    fn addHomRefSite(&mut self, vc: VariantContext) -> HtsResult<Option<VariantContext>> {
+    pub(crate) fn addHomRefSite(&mut self, vc: VariantContext) -> HtsResult<Option<VariantContext>> {
         if let Some((contig, end)) = &self.state.nextAvailable {
             // A deletion suppresses fully covered confidence sites only.
             if vc.getStart() <= *end && vc.getContig() == contig && vc.getEnd() <= *end {
@@ -192,6 +206,16 @@ impl GVCFBlockCombiner {
 
     /// Submit a single-sample call from HC without posterior adjustment.
     pub fn submit(&mut self, vc: VariantContext) -> HtsResult<()> {
+        self.submitWithHomRef(vc, Self::addHomRefSite)
+    }
+
+    /// Reblocking overrides only addHomRefSite. Preserve the order of sample
+    /// validation, non-contiguous flush and allele classification in submit.
+    pub(crate) fn submitWithHomRef(
+        &mut self,
+        vc: VariantContext,
+        add: impl FnOnce(&mut Self, VariantContext) -> HtsResult<Option<VariantContext>>,
+    ) -> HtsResult<()> {
         self.validateForSubmission(&vc)?;
         if self.state.sampleName.is_none() {
             self.state.sampleName = genotype(&vc)?.getSampleName().map(str::to_owned);
@@ -215,7 +239,7 @@ impl GVCFBlockCombiner {
                     )
                 })? == 0);
         if homRef && vc.hasAlternateAllele(&Allele::NON_REF_ALLELE) && vc.isBiallelic() {
-            if let Some(completed) = self.addHomRefSite(vc)? {
+            if let Some(completed) = add(self, vc)? {
                 self.state.toOutput.push(completed);
             }
         } else {

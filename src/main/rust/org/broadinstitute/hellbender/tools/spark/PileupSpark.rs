@@ -5,6 +5,7 @@ use crate::{
     gatk_spark_tool::{bamPartitionSplitSize, GATKSparkTool},
     locus_walker_context::{ContextIterator, FeatureInput, LocusWalkerContext, PileupElement},
     locus_walker_spark::LocusWalkerSpark,
+    non_checksum_local_file_system::OutputPermissions,
     reference_context_native::ReferenceContext,
     spark_sharder::{Groups, PartitionReadExtents, Ranges, SparkSharder},
     variant_walker::native::user,
@@ -212,10 +213,10 @@ impl CoalescedPartitions {
     // Only a seed arriving after another nonempty member needs reordering.
     // Keep a single output stream open. An earlier member is appended after
     // the seed, without buffering an entire partition in memory.
-    fn open(&mut self, index: usize, path: std::path::PathBuf) -> io::Result<File> {
+    fn open(&mut self, index: usize, path: std::path::PathBuf, permissions: OutputPermissions) -> io::Result<File> {
         let g = self.owner[index];
         if !self.opened[g] {
-            let file = File::create_new(path)?;
+            let file = permissions.createNew(path)?;
             self.opened[g] = true;
             return Ok(file);
         }
@@ -223,7 +224,7 @@ impl CoalescedPartitions {
             let tail = path.with_extension("tail");
             fs::rename(&path, &tail)?;
             self.tail = Some(tail);
-            File::create_new(path)
+            permissions.createNew(path)
         } else {
             File::options().append(true).open(path)
         }
@@ -241,18 +242,26 @@ impl CoalescedPartitions {
     }
 }
 
-pub(crate) fn processAlignments(ctx: GATKSparkTool, args: &ParsedArguments) -> HtsResult<()> {
+pub(crate) fn processAlignments(
+    ctx: GATKSparkTool, args: &ParsedArguments, mask: Option<&str>,
+) -> HtsResult<()> {
     let shardSize = integer(args, "read-shard-size", 10_000)?;
     let depth = integer(args, "max-depth-per-sample", 0)?;
     let reducers = integer(args, "num-reducers", 0)?;
     let walker = LocusWalkerSpark::new(args, shardSize, ctx.workers);
-    walker.getDownsamplingInfo(depth)?;
     let mut reads = ctx.reads.ok_or("Missing reads")?;
     crate::shard::validateSparseIntervals(
         ctx.intervals.as_deref(),
         reads.getHeader().getSequenceDictionary(),
         shardSize,
     )?;
+    // The ordered sharder collects its partition boundaries eagerly.
+    // The shuffle path first needs the input partitions in saveAsTextFile.
+    let shuffle = args.get("shuffle") == Some("true");
+    if !shuffle {
+        reads.checkIntervalIndex(args, ctx.intervals.as_deref())?;
+    }
+    walker.getDownsamplingInfo(depth)?;
     if reducers < 0 {
         return Err(Failure(3,format!("java.lang.IllegalArgumentException: requirement failed: Number of partitions ({reducers}) must be positive.")));
     }
@@ -279,7 +288,6 @@ pub(crate) fn processAlignments(ctx: GATKSparkTool, args: &ParsedArguments) -> H
         split,
         args.get("use-nio") == Some("true"),
     );
-    let shuffle = args.get("shuffle") == Some("true");
     let multiple = !shuffle && partitions > 1 && reducers != 1;
     if partitions > 1
         && (shuffle || multiple)
@@ -342,15 +350,22 @@ pub(crate) fn processAlignments(ctx: GATKSparkTool, args: &ParsedArguments) -> H
     )?;
     let dest = HtsPath::new(args.get("output").ok_or("Missing output")?).map_err(user)?;
     let output = dest.toPath().map_err(user)?;
+    // Spark writes both the partition files and _SUCCESS through Hadoop.
+    let permissions = OutputPermissions::getUMask(mask).map_err(|e| Failure(3, e))?;
     if let Some(parent) = output.parent() {
-        fs::create_dir_all(parent).map_err(failure)?;
+        permissions.mkdirs(parent).map_err(failure)?;
     }
-    if let Err(e) = fs::create_dir(output) {
+    if let Err(e) = permissions.mkdir(output) {
         if e.kind() == io::ErrorKind::AlreadyExists {
             let path = std::path::absolute(output).map_err(failure)?;
             return Err(Failure(3,format!("org.apache.hadoop.mapred.FileAlreadyExistsException: Output directory file:{} already exists",path.display())));
         }
         return Err(failure(e));
+    }
+    if shuffle {
+        // Hadoop has already created the output directory. A failed
+        // traversal leaves it empty, without a partition or _SUCCESS.
+        reads.checkIntervalIndex(args, intervals)?;
     }
     let part = output.join("part-00000");
     let path = if shuffle {
@@ -359,7 +374,7 @@ pub(crate) fn processAlignments(ctx: GATKSparkTool, args: &ParsedArguments) -> H
         part.clone()
     };
     let mut writer =
-        BufWriter::with_capacity(128 * 1024, File::create_new(&path).map_err(failure)?);
+        BufWriter::with_capacity(128 * 1024, permissions.createNew(&path).map_err(failure)?);
     let mut line = Vec::new();
     let mut features = String::new();
     let mut seen = false;
@@ -389,7 +404,7 @@ pub(crate) fn processAlignments(ctx: GATKSparkTool, args: &ParsedArguments) -> H
                         if next != active {
                             layout.finish(&mut writer).map_err(failure)?;
                             let file = layout
-                                .open(next, partPath(layout.owner[next]))
+                                .open(next, partPath(layout.owner[next]), permissions)
                                 .map_err(failure)?;
                             writer = BufWriter::with_capacity(128 * 1024, file);
                             active = next;
@@ -399,7 +414,7 @@ pub(crate) fn processAlignments(ctx: GATKSparkTool, args: &ParsedArguments) -> H
                             writer.flush().map_err(failure)?;
                             writer = BufWriter::with_capacity(
                                 128 * 1024,
-                                File::create_new(partPath(active + 1)).map_err(failure)?,
+                                permissions.createNew(partPath(active + 1)).map_err(failure)?,
                             );
                             active += 1;
                         }
@@ -464,12 +479,12 @@ pub(crate) fn processAlignments(ctx: GATKSparkTool, args: &ParsedArguments) -> H
     if let Some(layout) = coalesced {
         for (n, opened) in layout.opened.into_iter().enumerate() {
             if !opened {
-                File::create_new(partPath(n)).map_err(failure)?;
+                permissions.createNew(partPath(n)).map_err(failure)?;
             }
         }
     } else if multiple {
         for n in active + 1..partitions {
-            File::create_new(partPath(n)).map_err(failure)?;
+            permissions.createNew(partPath(n)).map_err(failure)?;
         }
     }
     if let Some(groups) = groups {
@@ -481,7 +496,7 @@ pub(crate) fn processAlignments(ctx: GATKSparkTool, args: &ParsedArguments) -> H
         };
         let mut created = 0;
         let result = SparkSharder::shard(groups, ranges, input, outputs, |n| {
-            let file = File::create_new(partPath(n))?;
+            let file = permissions.createNew(partPath(n))?;
             created += 1;
             Ok(BufWriter::new(file))
         });
@@ -493,6 +508,6 @@ pub(crate) fn processAlignments(ctx: GATKSparkTool, args: &ParsedArguments) -> H
             return Err(failure(e));
         }
     }
-    File::create_new(output.join("_SUCCESS")).map_err(failure)?;
+    permissions.createNew(output.join("_SUCCESS")).map_err(failure)?;
     Ok(())
 }

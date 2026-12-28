@@ -1,7 +1,11 @@
 //! FeatureIntervalIterator.java. Queries use the on-disk feature index.
 //! Only records overlapping the immediately preceding query are duplicates.
 #![allow(non_snake_case)]
-use crate::{failure::HtsResult, simple_interval::SimpleInterval, variant_walker::native::user};
+use crate::{
+    failure::{Failure, HtsResult},
+    simple_interval::SimpleInterval,
+    variant_walker::native::user,
+};
 use ruhtsjdk::htsjdk::{
     samtools::util::IOUtil,
     variant::{variantcontext::VariantContext, vcf::{VCFFileReader, VCFReader}},
@@ -25,6 +29,102 @@ pub fn featureIsNovel(
     previous.is_none_or(|q| q.getContig() != contig || q.getEnd() < start || end < q.getStart())
 }
 
+/// RuHTSJDK transports unchecked decoder exceptions inside io::Error.
+/// Preserve the concrete Java class through the tool's exit boundary.
+#[cold]
+#[track_caller]
+pub(crate) fn recordFailure(error: &std::io::Error) -> Option<Failure> {
+    use ruhtsjdk::htsjdk::{
+        samtools::util::RuntimeIOException, tribble::TribbleException, variant::vcf::VCFCodecError,
+    };
+    let cause = error.get_ref()?;
+    let class = if let Some(tribble) = cause.downcast_ref::<TribbleException>() {
+        tribble.getClassName()
+    } else if let Some(codec) = cause.downcast_ref::<VCFCodecError>() {
+        codec.className()
+    } else if cause.is::<RuntimeIOException>() {
+        "htsjdk.samtools.util.RuntimeIOException"
+    } else {
+        return None;
+    };
+    let mut failure = crate::queryname_sam::exception(class, cause);
+    if let Some(parent) = cause.source() {
+        append_cause(&mut failure.1, parent);
+    }
+    Some(failure)
+}
+
+#[cold]
+pub(crate) fn queryFailure(error: std::io::Error) -> Failure {
+    recordFailure(&error).unwrap_or_else(|| user(error))
+}
+
+pub(crate) fn append_cause(message: &mut String, e: &(dyn std::error::Error + 'static)) {
+    use ruhtsjdk::htsjdk::{tribble::TribbleException, variant::vcf::VCFCodecError};
+    if let Some(io) = e.downcast_ref::<std::io::Error>() {
+        if let Some(cause) = io.get_ref() {
+            return append_cause(message, cause);
+        }
+    }
+    if let Some(tribble) = e.downcast_ref::<TribbleException>() {
+        let detail = tribble;
+        message.push_str(&format!(
+            "\nCaused by: {}: {}",
+            detail.getClassName(),
+            detail
+        ));
+    } else if let Some(codec) = e.downcast_ref::<VCFCodecError>() {
+        message.push_str(&format!("\nCaused by: {}: {}", codec.className(), codec));
+    } else {
+        message.push_str(&format!("\nCaused by: {e}"));
+    }
+    if let Some(cause) = e.source() {
+        append_cause(message, cause);
+    }
+}
+
+/// Visit a single driving VCF with one pending feature. Each cursor is
+/// closed before the next query starts, including on early failure.
+pub(crate) fn traverseVariants(
+    reader: &mut VCFFileReader,
+    intervals: &[SimpleInterval],
+    mut apply: impl FnMut(VariantContext) -> HtsResult<()>,
+) -> HtsResult<()> {
+    // FeatureDataSource.setIntervalsForTraversal clears an empty bound.
+    // In particular an unbounded input does not require an index.
+    if intervals.is_empty() {
+        let mut cursor = reader.iterator().map_err(user)?;
+        let status = cursor.by_ref().try_for_each(|row| apply(row.map_err(user)?));
+        cursor.close();
+        return status;
+    }
+    let mut previous = None;
+    let mut nextFeature = None;
+    for interval in intervals {
+        let mut cursor = reader.query(
+            interval.getContig(), interval.getStart(), interval.getEnd(),
+        ).map_err(queryFailure)?;
+        let status = cursor.by_ref().try_for_each(|row| -> HtsResult<()> {
+            let candidate = row.map_err(queryFailure)?;
+            if featureIsNovel(previous, candidate.getContig(), candidate.getStart(), candidate.getEnd()) {
+                // next() loads the following novel feature before it
+                // returns the current one, even across empty intervals.
+                if let Some(current) = nextFeature.replace(candidate) {
+                    apply(current)?;
+                }
+            }
+            Ok(())
+        });
+        cursor.close();
+        status?;
+        previous = Some(interval);
+    }
+    if let Some(last) = nextFeature {
+        apply(last)?;
+    }
+    Ok(())
+}
+
 /// One borrowed query cursor per interval, retained between calls to next.
 /// The compiler-generated state machine keeps that borrow scoped to the
 /// current interval. This is a synchronous iterator, with no worker threads
@@ -39,15 +139,23 @@ pub(crate) fn queryVariants<'a>(
         rc::Rc,
         task::{Context, Poll, Waker},
     };
+    // Dropping the suspended producer on a merge error also closes the
+    // currently borrowed query. Only one cursor can be live per reader.
+    struct Active<'a>(Box<dyn ruhtsjdk::htsjdk::tribble::CloseableTribbleIterator<VariantContext> + 'a>);
+    impl Drop for Active<'_> {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
     let pending = Rc::new(Cell::new(None));
     let output = Rc::clone(&pending);
     let mut producer = Box::pin(async move {
         let mut previous = None;
         for interval in intervals {
-            let mut cursor = reader.query(
+            let mut cursor = Active(reader.query(
                 interval.getContig(), interval.getStart(), interval.getEnd(),
-            )?;
-            for result in cursor.by_ref() {
+            )?);
+            for result in cursor.0.by_ref() {
                 let record = result?;
                 if !featureIsNovel(previous, record.getContig(), record.getStart(), record.getEnd()) {
                     continue;
@@ -63,7 +171,7 @@ pub(crate) fn queryVariants<'a>(
                     }
                 }).await;
             }
-            cursor.close();
+            drop(cursor);
             previous = Some(interval);
         }
         Ok::<(), std::io::Error>(())

@@ -101,33 +101,42 @@ macro_rules! precision {
                 prior: Vec<Prior>,
                 row: Vec<[T; 3]>,
                 #[cfg(target_arch = "x86_64")]
-                stripe: Vec<[super::avx512::$name::Register; 3]>,
+                stripe: Vec<[std::arch::x86_64::__m128i; 3]>,
+                #[cfg(target_arch = "x86_64")]
+                packed: Vec<([super::avx512::$name::Register; 7], std::arch::x86_64::__m512i)>,
+                #[cfg(target_arch = "x86_64")]
+                readLength: usize,
             }
             impl Kernel {
                 #[cfg(target_arch = "x86_64")]
                 stripes!($name);
-                pub(super) fn prepare(&mut self, read: Read<'_>) {
+                pub(super) fn prepare<const FUSED: bool>(&mut self, read: Read<'_>) {
                     let errors = &*PH2PR;
                     let matches = &*MATCH;
+                    let priors = read.bases.iter().enumerate().map(|(i, &x)| {
+                        let ins = usize::from(read.insertionGOP[i] & 127);
+                        let del = usize::from(read.deletionGOP[i] & 127);
+                        let high = ins.max(del);
+                        let mm = matches[high * (high + 1) / 2 + ins.min(del)];
+                        let gap = errors[usize::from(read.overallGCP[i] & 127)];
+                        let q = errors[usize::from(read.quals[i] & 127)];
+                        Prior {
+                            base: convert(x),
+                            values: [q / 3.0, 1.0 - q],
+                            mm,
+                            gapToMatch: 1.0 - gap,
+                            ins: errors[ins],
+                            del: errors[del],
+                            gap,
+                        }
+                    });
+                    #[cfg(target_arch = "x86_64")]
+                    if FUSED && std::is_x86_feature_detected!("avx512f") {
+                        // SAFETY: the matching compute path checks the same feature.
+                        return unsafe { self.prepareAVX512(priors) };
+                    }
                     self.prior.clear();
-                    self.prior
-                        .extend(read.bases.iter().enumerate().map(|(i, &x)| {
-                            let ins = usize::from(read.insertionGOP[i] & 127);
-                            let del = usize::from(read.deletionGOP[i] & 127);
-                            let high = ins.max(del);
-                            let mm = matches[high * (high + 1) / 2 + ins.min(del)];
-                            let gap = errors[usize::from(read.overallGCP[i] & 127)];
-                            let q = errors[usize::from(read.quals[i] & 127)];
-                            Prior {
-                                base: convert(x),
-                                values: [q / 3.0, 1.0 - q],
-                                mm,
-                                gapToMatch: 1.0 - gap,
-                                ins: errors[ins],
-                                del: errors[del],
-                                gap,
-                            }
-                        }));
+                    self.prior.extend(priors);
                 }
                 #[inline(always)]
                 pub(super) fn compute_full_prob<const FUSED: bool>(&mut self, hap: &[u8]) -> T {
@@ -137,8 +146,8 @@ macro_rules! precision {
                         return unsafe { self.computeAVX512([hap], 0)[0] };
                     }
                     let init = [0.0, 0.0, INITIAL_CONSTANT / hap.len() as T];
+                    self.row.clear();
                     self.row.resize(hap.len() + 1, init);
-                    self.row.fill(init);
                     for p in &self.prior {
                         let mut diag = std::mem::take(&mut self.row[0]);
                         let mut left = [0.0 as T; 3];
@@ -192,7 +201,7 @@ impl Worker {
     ) -> f64 {
         if p < MIN_ACCEPTED {
             if !*prepared {
-                self.double.prepare(read);
+                self.double.prepare::<FUSED>(read);
                 *prepared = true;
             }
             double::log10(self.double.compute_full_prob::<FUSED>(hap))
@@ -212,9 +221,9 @@ impl Worker {
         let haps = &initialized.masks;
         for (read, row) in reads.iter().copied().zip(out.chunks_exact_mut(haps.len())) {
             if useDouble {
-                self.double.prepare(read);
+                self.double.prepare::<FUSED>(read);
             } else {
-                self.single.prepare(read);
+                self.single.prepare::<FUSED>(read);
             }
             let mut haveDouble = useDouble;
             let mut start = 0;
@@ -294,19 +303,28 @@ impl VectorLoglessPairHMM {
     /// This entrypoint models the vector implementation only. The original
     /// FASTEST_AVAILABLE fallback to LOGLESS_CACHING belongs in the caller.
     pub fn new(args: PairHMMNativeArgumentCollection, openMP: bool) -> HtsResult<Self> {
+        Self::tryNew(args, openMP).map_err(|reason| exception(
+            "org.broadinstitute.hellbender.exceptions.UserException$HardwareFeatureException",
+            reason,
+        ))
+    }
+
+    // Keep a hardware error distinct from later scoring or file errors.
+    // The caller can handle FASTEST_AVAILABLE without parsing exception text.
+    pub(crate) fn tryNew(
+        args: PairHMMNativeArgumentCollection,
+        openMP: bool,
+    ) -> Result<Self, &'static str> {
         #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         let supported = std::is_x86_feature_detected!("avx");
         #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
         let supported = false;
         if !supported {
-            return Err(exception(
-                "org.broadinstitute.hellbender.exceptions.UserException$HardwareFeatureException",
-                if openMP {
-                    "Machine does not support OpenMP AVX PairHMM."
-                } else {
-                    "Machine does not support AVX PairHMM."
-                },
-            ));
+            return Err(if openMP {
+                "Machine does not support OpenMP AVX PairHMM."
+            } else {
+                "Machine does not support AVX PairHMM."
+            });
         }
         let threads = if openMP {
             (args.pairHmmNativeThreads.max(1) as usize)
@@ -366,6 +384,18 @@ impl VectorLoglessPairHMM {
         alleles: &[Haplotype<'a>],
         processedReads: &[Read<'_>],
     ) -> HtsResult<Vec<Vec<f64>>> {
+        self.computeLog10LikelihoodRows(initialized, alleles, processedReads, None)
+    }
+
+    // Only the enclosing likelihood engine supplies scratch space. A direct
+    // API call retains the complete read-major array for getLogLikelihoodArray.
+    pub(crate) fn computeLog10LikelihoodRows<'a>(
+        &mut self,
+        initialized: &IndexedHaplotypes<'a>,
+        alleles: &[Haplotype<'a>],
+        processedReads: &[Read<'_>],
+        scratch: Option<&mut Vec<f64>>,
+    ) -> HtsResult<Vec<Vec<f64>>> {
         let n = processedReads.len();
         let k = alleles.len();
         if n == 0 {
@@ -393,41 +423,52 @@ impl VectorLoglessPairHMM {
                 ));
             }
         }
-        let flat = self.mLogLikelihoodArray.get_or_insert_with(Vec::new);
-        flat.resize(count as usize, 0.0);
-        // Matrix rows depend only on all five immutable input slices.
-        // Compare the slices themselves, not hashes or just read bases.
-        // A discovery-order index also preserves the first occurrence
-        // independently of HashMap's iteration order.
+        // Hash and compare all five immutable slices through a borrowed
+        // Read. Keep the input as-is until the first duplicate, so distinct
+        // reads require neither a second read list nor a permutation.
         let mut unique = Vec::new();
         let mut order = Vec::new();
         if n > 1 {
+            use std::collections::hash_map::Entry;
             let mut index = HashMap::with_capacity(n);
-            unique.reserve(n);
-            order.reserve(n);
-            for &read in processedReads {
-                let key = [
-                    read.bases,
-                    read.quals,
-                    read.insertionGOP,
-                    read.deletionGOP,
-                    read.overallGCP,
-                ];
-                let i = *index.entry(key).or_insert_with(|| {
-                    let j = unique.len();
-                    unique.push(read);
-                    j
-                });
-                order.push(i);
+            for (row, read) in processedReads.iter().enumerate() {
+                let source = match index.entry(read) {
+                    Entry::Vacant(entry) if order.is_empty() => {
+                        entry.insert(row);
+                        continue;
+                    }
+                    Entry::Vacant(entry) => {
+                        let source = unique.len();
+                        entry.insert(source);
+                        unique.push(*read);
+                        source
+                    }
+                    Entry::Occupied(entry) => {
+                        if order.is_empty() {
+                            unique.reserve(n - 1);
+                            unique.extend_from_slice(&processedReads[..row]);
+                            order.reserve(n - row);
+                        }
+                        *entry.get()
+                    }
+                };
+                // Store a score offset once for all allele columns.
+                order.push(source * k);
             }
         }
-        let processedReads = if n > 1 {
-            unique.as_slice()
-        } else {
+        let processedReads = if order.is_empty() {
             processedReads
+        } else {
+            unique.as_slice()
         };
+        let total = n;
         let n = processedReads.len();
-        let result = flat;
+        let retainArray = scratch.is_none();
+        let result = match scratch {
+            Some(workspace) => workspace,
+            None => self.mLogLikelihoodArray.get_or_insert_with(Vec::new),
+        };
+        result.resize(if retainArray { count as usize } else { n * k }, 0.0);
         let flat = &mut result[..n * k];
         let per = n.div_ceil(self.threads);
         let jobs = n.div_ceil(per);
@@ -451,24 +492,33 @@ impl VectorLoglessPairHMM {
                 w.run(initialized, r, double, out);
             });
         }
-        // The source index is never greater than its output row.
-        // Expanding backwards therefore never overwrites a needed row.
         let flat = result;
-        if order.len() > n {
-            for (row, &source) in order.iter().enumerate().rev() {
-                if row != source {
-                    flat.copy_within(source * k..(source + 1) * k, row * k);
-                }
+        if retainArray {
+            // The public array must include duplicates. Expand backwards,
+            // so no later copy clobbers a source still needed by this pass.
+            let mut target = flat.len();
+            for &source in order.iter().rev() {
+                target -= k;
+                flat.copy_within(source..source + k, target);
             }
+            order.clear();
         }
-        alleles.iter().map(|a|{
-            let &column=initialized.indices.get(a).ok_or_else(||{
+
+        // The prefix is already in read order. For the private engine
+        // transpose the remaining unique scores directly into their final
+        // columns, without expanding a second read-major matrix.
+        let prefix = &flat[..(total - order.len()) * k];
+        alleles.iter().map(|a| {
+            let &column = initialized.indices.get(a).ok_or_else(|| {
                 exception(
                     "java.lang.NullPointerException",
                     "Cannot invoke \"java.lang.Integer.intValue()\" because the return value of \"java.util.Map.get(Object)\" is null",
                 )
             })?;
-            Ok(flat.chunks_exact(k).map(|row|row[column]).collect())
+            let mut values = Vec::with_capacity(total);
+            values.extend(prefix.chunks_exact(k).map(|row| row[column]));
+            values.extend(order.iter().map(|&source| flat[source + column]));
+            Ok(values)
         }).collect()
     }
 }

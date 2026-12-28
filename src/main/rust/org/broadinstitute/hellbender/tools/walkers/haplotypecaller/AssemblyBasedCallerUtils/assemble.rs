@@ -27,16 +27,12 @@ pub fn assembleReads<'a, 'span>(
     bypassAssembly: bool,
 ) -> HtsResult<LocalAssembly<'a, 'span>> {
     let opts = &argumentCollection.assemblerArgs.assemblerArgs;
-    let args = FinalizationOptions {
-        errorCorrectReads: opts.errorCorrectReads,
-        dontUseSoftClippedBases: argumentCollection.dontUseSoftClippedBases,
-        minTailQuality: argumentCollection.minBaseQualityScore.wrapping_sub(1),
-        correctOverlappingBaseQualities,
-        softClipLowQualityEnds: argumentCollection.softClipLowQualityEnds,
-        overrideSoftclipFragmentCheck: argumentCollection.overrideSoftclipFragmentCheck,
-        trackHardclippedReads: true,
-    };
-    finalizeRegionForSamples(region, header, sampleList, &args)?;
+    if !region.finalized {
+        let args = FinalizationOptions::forCaller(
+            argumentCollection, correctOverlappingBaseQualities, true,
+        );
+        finalizeRegionForSamples(region, header, sampleList, &args)?;
+    }
     let reference = prepareAssemblyReference(region.paddedSpan, referenceReader)?;
     if opts.errorCorrectReads || opts.pileupErrorCorrectionLogOdds != f64::NEG_INFINITY {
         return Err(Failure(

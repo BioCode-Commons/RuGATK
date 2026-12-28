@@ -74,6 +74,20 @@ fn parseRawDataString(raw: &str, n: usize) -> HtsResult<Vec<Option<f64>>> {
     Ok(values)
 }
 
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+pub(crate) fn annotateRawDataWithLikelihoods<'a, R: crate::variant_annotator_engine_native::reads::AnnotationRead>(
+    vc: &VariantContext,
+    evidence: &crate::variant_annotator_engine_native::reads::ReadEvidence<'a, R>,
+    ranked: Option<&crate::rank_sum_test_native::RankedReads<'a, R>>,
+) -> HtsResult<String> {
+    let mut squares = vec![0.0; vc.getAlleles().len()];
+    crate::rank_sum_test_native::RankedReads::forEachMappingQuality(vc, evidence, ranked, |i, mq| {
+        // Java multiplies two ints and widens the product to double.
+        squares[i] += f64::from(mq.wrapping_mul(mq));
+    })?;
+    Ok(makeRawAnnotationString(squares.into_iter().map(Some)))
+}
+
 fn makeRawAnnotationString(values: impl IntoIterator<Item = Option<f64>>) -> String {
     let mut result = String::new();
     for value in values {

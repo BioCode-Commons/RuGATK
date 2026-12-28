@@ -2,8 +2,11 @@
 //! and groups. Registered names whose computations are not implemented
 //! remain the responsibility of the calling annotation engine.
 #![allow(non_snake_case)]
+#[cfg(feature = "gkl-bgzf")]
+use crate::default_gatk_variant_annotation_argument_collection::DefaultGATKVariantAnnotationArgumentCollection as AnnotationArgs;
 use crate::{
     failure::{Failure, HtsResult},
+    gatk_annotation_argument_collection::GATKAnnotationArgumentCollection,
     gatk_annotation_registry::{annotation::{Annotation, StandardAnnotation}, ANNOTATIONS},
 };
 use rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments;
@@ -12,15 +15,25 @@ use rupicard_jdk::java::util::hash_set::HashSet;
 /// As in isDependentArgumentAllowed, evaluate explicit names, requested
 /// groups and the tool's StandardAnnotation group before applying exclusions.
 /// A disabled owner is diagnosed separately by validateAndResolvePlugins.
-fn isDependentArgumentAllowed(args: &ParsedArguments<'_>, name: &str) -> bool {
-    isEnabledBeforeExclusions(args, name, &[StandardAnnotation::NAME])
+fn isDependentArgumentAllowed(selection: &impl GATKAnnotationArgumentCollection, name: &str) -> bool {
+    isEnabledBeforeExclusions(
+        selection.getUserEnabledAnnotationNames(),
+        selection.getUserEnabledAnnotationGroups(),
+        name,
+        &[StandardAnnotation::NAME],
+    )
 }
 
-fn isEnabledBeforeExclusions(args: &ParsedArguments<'_>, name: &str, defaults: &[&str]) -> bool {
-    args.values("annotation").iter().any(|n| n == name)
+fn isEnabledBeforeExclusions(
+    enabled: &[String],
+    requestedGroups: &[String],
+    name: &str,
+    defaults: &[&str],
+) -> bool {
+    enabled.iter().any(|n| n == name)
         || ANNOTATIONS.iter().any(|(known, groups)| {
             *known == name && (defaults.iter().any(|g| groups.contains(g))
-                || args.values("annotation-group").iter().any(|g| groups.contains(&g.as_str())))
+                || requestedGroups.iter().any(|g| groups.contains(&g.as_str())))
         })
 }
 
@@ -37,9 +50,12 @@ const DEPTH: &str = "denovo-depth-threshold";
 pub(crate) fn jointArgumentDefaults(
     args: &ParsedArguments<'_>,
 ) -> [(&'static str, Option<&'static str>); 7] {
-    let assembly = isDependentArgumentAllowed(args, "AssemblyComplexity");
-    let pseudo = isDependentArgumentAllowed(args, "AllelePseudoDepth");
-    let deNovo = isDependentArgumentAllowed(args, "PossibleDeNovo");
+    let enabled = args.values("annotation");
+    let groups = args.values("annotation-group");
+    let allowed = |name| isEnabledBeforeExclusions(enabled, groups, name, &[StandardAnnotation::NAME]);
+    let assembly = allowed("AssemblyComplexity");
+    let pseudo = allowed("AllelePseudoDepth");
+    let deNovo = allowed("PossibleDeNovo");
     [
         (MODE, assembly.then_some("false")),
         ("allow-old-rms-mapping-quality-annotation-data", Some("false")),
@@ -51,7 +67,10 @@ pub(crate) fn jointArgumentDefaults(
     ]
 }
 
-pub(crate) fn validateJointArguments(args: &ParsedArguments<'_>) -> HtsResult<()> {
+pub(crate) fn validateJointArguments(
+    args: &ParsedArguments<'_>,
+    selection: &impl GATKAnnotationArgumentCollection,
+) -> HtsResult<()> {
     use rupicard_jdk::java::lang::{double, j_str::JStr};
     // Barclay constructs and range-checks values before checking owners.
     for key in [PRIOR, DECAY] {
@@ -88,7 +107,7 @@ pub(crate) fn validateJointArguments(args: &ParsedArguments<'_>) -> HtsResult<()
             PARENT_GQ | DEPTH => "PossibleDeNovo",
             _ => "AllelePseudoDepth",
         };
-        if args.has(key) && !isDependentArgumentAllowed(args, owner) {
+        if args.has(key) && !isDependentArgumentAllowed(selection, owner) {
             return Err(Failure(1, format!(
                 "Argument \"/{key}\" is only valid when the argument \"{owner}\" is specified"
             )));
@@ -148,7 +167,7 @@ pub(crate) fn validateAndResolvePlugins(
 /// Barclay checks dependent argument owners before resolving exclusions.
 #[cfg(feature = "gkl-bgzf")]
 pub(crate) fn variantArgumentAllowed(args: &ParsedArguments<'_>, name: &str) -> bool {
-    isEnabledBeforeExclusions(args, name, &[])
+    isEnabledBeforeExclusions(args.values("annotation"), args.values("annotation-group"), name, &[])
 }
 
 #[cfg(feature = "gkl-bgzf")]
@@ -160,11 +179,12 @@ pub(crate) fn warnArgument(message: &str) {
 /// TreeSet. Only the resolved annotations require a native implementation.
 #[cfg(feature = "gkl-bgzf")]
 pub(crate) fn variantAnnotationNames(args: &ParsedArguments<'_>) -> HtsResult<Vec<&'static str>> {
-    let enabled = args.values("annotation");
-    let disabled = args.values("annotations-to-exclude");
-    let groups = args.values("annotation-group");
+    let selection = AnnotationArgs::fromParsed(args);
+    let enabled = selection.getUserEnabledAnnotationNames();
+    let disabled = selection.getUserDisabledAnnotationNames();
+    let groups = selection.getUserEnabledAnnotationGroups();
     validateWithDefaults(enabled, disabled, groups, &[])?;
-    let all = args.get("enable-all-annotations") == Some("true");
+    let all = selection.getEnableAllAnnotations();
     let mut resolved = Vec::new();
     if all || !enabled.is_empty() || !groups.is_empty() {
         for &(name, memberships) in ANNOTATIONS {
@@ -179,7 +199,7 @@ pub(crate) fn variantAnnotationNames(args: &ParsedArguments<'_>) -> HtsResult<Ve
     Ok(resolved)
 }
 
-fn validateWithDefaults(
+pub(crate) fn validateWithDefaults(
     enabled: &[String],
     disabled: &[String],
     groups: &[String],

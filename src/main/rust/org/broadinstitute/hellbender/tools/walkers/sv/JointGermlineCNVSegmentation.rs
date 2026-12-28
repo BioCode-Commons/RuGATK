@@ -8,6 +8,7 @@ use crate::{
     failure::{Failure, HtsResult},
     gatksv_variant_context_utils::{copies, makeGenotypeAllelesFromCopyNumber},
     multi_variant_input_argument_collection::VARIANT,
+    multi_variant_walker_grouped_by_overlap::StartIntervals,
     multi_variant_walker_native::MultiVariantWalker,
     queryname_sam::run_cli_with_temp,
     reference_context_native::ReferenceContext,
@@ -20,11 +21,10 @@ use crate::{
         createBinnedCNVDefragmenter, createCNVDefragmenter, createCanonical,
     },
     sv_clustering_parameters::ClusteringParameters,
-    sv_stratification_engine::gatk,
     variant_context_getters_native::getAttributeAsInt,
     variant_walker::native::user,
     variant_walker_base_native::{
-        enabled, getDefaultToolVCFHeaderLines, internal, writerError, VariantWalkerBase,
+        getDefaultToolVCFHeaderLines, internal, writerError, VariantWalkerBase,
     },
 };
 use ruhtsjdk::htsjdk::{
@@ -434,21 +434,9 @@ impl JointGermlineCNVSegmentation {
         let mut pending = Vec::<VC>::new();
         let distance = number(args, DISTANCE, 0)?;
         let max = number(args, MAX, i32::MAX)?;
-        let restrict = enabled(args, IGNORE, false);
-        let intervals = if restrict {
-            walker.getTraversalIntervals().to_vec()
-        } else {
-            Vec::new()
-        };
-        walker.traverseWithSource(|index, vc| {
-            if restrict
-                && !intervals.is_empty()
-                && !intervals.iter().any(|r| {
-                    r.getContig() == vc.getContig()
-                        && r.getStart() <= vc.getStart()
-                        && r.getEnd() >= vc.getStart()
-                })
-            {
+        let intervals = StartIntervals::beforeTraverse(args, walker.getTraversalIntervals())?;
+        walker.traverseWithName(|source, vc| {
+            if !intervals.isWithinInterval(&vc) {
                 return Ok(());
             }
             if let Some(last) = pending.last() {
@@ -459,22 +447,7 @@ impl JointGermlineCNVSegmentation {
                     // The input that triggered the flush supplies the source
                     // and coordinate in MultiVariantWalker's exception.
                     self.apply(&mut pending, reference, writer)
-                        .map_err(|cause| {
-                            let mut b = Builder::fromVariant(&vc);
-                            b.source(args.values("variant").get(index).map(String::as_str));
-                            let text = b
-                                .makeOwned()
-                                .and_then(|v| v.toString())
-                                .unwrap_or_else(|_| vc.toStringWithoutGenotypes());
-                            let mut error = gatk(format!(
-                                "Exception thrown at {}:{} {text}",
-                                vc.getContig(),
-                                vc.getStart()
-                            ));
-                            error.1.push_str("\nCaused by: ");
-                            error.1.push_str(&cause.1);
-                            error
-                        })?;
+                        .map_err(|cause| MultiVariantWalker::traversalFailure(&vc, source, cause))?;
                 }
             }
             pending.push(vc);
@@ -589,7 +562,8 @@ fn execute(args: &ParsedArguments) -> HtsResult<()> {
     let strategy = collapser(args)?;
     let input = HtsPath::new(args.get("reference").ok_or("Reference missing")?).map_err(user)?;
     let mut reference = ReferenceContext::new(input.toPath().map_err(user)?)?;
-    let mut walker = MultiVariantWalker::new(args, reference.getSequenceDictionary()?)?;
+    // doDictionaryCrossValidation() is false for JointGermlineCNVSegmentation.
+    let mut walker = MultiVariantWalker::newWithReference(args, reference.getSequenceDictionary()?, false)?;
     let outcome = (|| {
         let samples = walker.getSamplesForVariants();
         let pedigree = args.get("pedigree").ok_or("Missing pedigree")?;

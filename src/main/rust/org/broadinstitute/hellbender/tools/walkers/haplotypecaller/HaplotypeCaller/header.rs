@@ -1,4 +1,5 @@
 //! HaplotypeCaller command-line metadata only. The CLI binds and validates arguments separately.
+#[cfg(feature = "htsjdk-jni")]
 use crate::{
     command_line_program::{self as program, Argument, Cardinality},
     default_gatk_variant_annotation_argument_collection as annotations,
@@ -6,12 +7,29 @@ use crate::{
     reference_types::HtsResult,
     variant_walker::arguments::arg,
 };
+#[cfg(feature = "htsjdk-jni")]
 use jni::JNIEnv;
+
+// HaplotypeCallerArgumentCollection builds this list once. Keep the
+// writer bounds and their pre-parse command-line form in the same order.
+macro_rules! default_gq_bands {
+    ($($bound:literal),+ $(,)?) => {
+        pub(super) const DEFAULT_GQ_BANDS: &[i32] = &[$($bound),+];
+        pub(super) const DEFAULT_GQ_LABELS: &[&str] = &[$(stringify!($bound)),+];
+    };
+}
+default_gq_bands! {
+     1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15,
+    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
+    31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45,
+    46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60,
+    70, 80, 90, 99,
+}
 
 // Declaration order and scalar defaults exposed by Barclay NamedArgumentDefinition
 // on GATK 4.7.0.0 HaplotypeCaller, before HC adjusts settings for the selected mode.
 // Collections with nonempty defaults are expanded below only if omitted.
-const DECLARATIONS: &[(&str, &str)] = &[
+pub(super) const DECLARATIONS: &[(&str, &str)] = &[
     // GenotypeCalculationArgumentCollection
     ("use-posteriors-to-calculate-qual", "false"),
     ("dont-use-dragstr-priors", "false"),
@@ -248,6 +266,7 @@ const DECLARATIONS: &[(&str, &str)] = &[
     ("assembly-region-out", "null"),
 ];
 
+#[cfg(feature = "htsjdk-jni")]
 pub(super) fn command_line(
     env: &mut JNIEnv,
     fields: &[Argument],
@@ -261,14 +280,10 @@ pub(super) fn command_line(
     let mut declarations = Vec::with_capacity(320);
     // HaplotypeCallerArgumentCollection.GVCFGQBands and
     // ReadThreadingAssemblerArgumentCollection.kmerSizes are Java Lists.
-    let bands = (1..=60)
-        .chain([70, 80, 90, 99])
-        .map(|i| i.to_string())
-        .collect::<Vec<_>>();
     for &(name, value) in DECLARATIONS {
         match name {
             "gvcf-gq-bands" if !supplied(name) => {
-                declarations.extend(bands.iter().map(|v| (name, v.as_str())))
+                declarations.extend(DEFAULT_GQ_LABELS.iter().map(|&v| (name, v)))
             }
             "kmer-size" if !supplied(name) => declarations.extend([(name, "10"), (name, "25")]),
             _ => declarations.push((name, value)),

@@ -5,26 +5,49 @@ use crate::{
     instance_method::invoke,
     interval_utils::trimIntervalToContig,
     positional_downsampler::commonToString,
-    read_utils::readHasNoAssignedPosition,
-    reference_types::{dictionary, get_sequences, text, Failure, HtsResult},
+    read_constants::{UNSET_CONTIG, UNSET_POSITION},
+    reference_types::{dictionary, get_sequences, Failure, HtsResult},
     simple_interval::SimpleInterval,
 };
 use jni::{
-    objects::{GlobalRef, JObject},
+    objects::{GlobalRef, JObject, JString},
     JNIEnv,
 };
+use std::borrow::Cow;
 
 fn invalid(msg: impl std::fmt::Display) -> Failure {
     Failure(3, format!("java.lang.IllegalArgumentException: {msg}"))
 }
 
-pub(crate) fn contig(env: &mut JNIEnv, read: &JObject) -> HtsResult<Option<String>> {
-    if invoke!(env, read, "getReadUnmappedFlag", "()Z", &[])?.z()?
-        || readHasNoAssignedPosition(env, read)?
-    {
+// SAMRecordToGATKReadAdapter.isUnmapped checks the flag, reference and start
+// in this order. Reuse the same getters for getContig and getStart within a
+// single validation only. Reads may be clipped or modified between calls.
+fn withMappedPosition<T>(
+    env: &mut JNIEnv,
+    read: &JObject,
+    mapped: impl FnOnce(&mut JNIEnv, Cow<'_, str>, i32) -> HtsResult<T>,
+) -> HtsResult<Option<T>> {
+    if invoke!(env, read, "getReadUnmappedFlag", "()Z", &[])?.z()? {
         return Ok(None);
     }
-    text(env, read, "getReferenceName").map(Some)
+    let name = invoke!(env, read, "getReferenceName", "()Ljava/lang/String;", &[])?.l()?;
+    let name = env.auto_local(JString::from(name));
+    if name.is_null() {
+        return Ok(None);
+    }
+    let value = env.get_string(&name)?;
+    if value.to_bytes() == UNSET_CONTIG.as_bytes() {
+        return Ok(None);
+    }
+    let pos = start(env, read)?;
+    if pos == UNSET_POSITION {
+        return Ok(None);
+    }
+    mapped(env, (&value).into(), pos).map(Some)
+}
+
+pub(crate) fn contig(env: &mut JNIEnv, read: &JObject) -> HtsResult<Option<String>> {
+    withMappedPosition(env, read, |_, name, _| Ok(name.into_owned()))
 }
 pub(crate) fn start(env: &mut JNIEnv, read: &JObject) -> HtsResult<i32> {
     Ok(invoke!(env, read, "getAlignmentStart", "()I", &[])?.i()?)
@@ -223,9 +246,11 @@ impl<A, R> AssemblyRegion<A, R> {
     }
     pub(crate) fn overlaps(&self, env: &mut JNIEnv, read: &JObject) -> HtsResult<bool> {
         let span = &self.paddedSpan;
-        Ok(contig(env, read)?.as_deref() == Some(span.getContig())
-            && span.getStart() <= end(env, read)?
-            && start(env, read)? <= span.getEnd())
+        Ok(withMappedPosition(env, read, |env, name, pos| {
+            Ok(name == span.getContig()
+                && span.getStart() <= end(env, read)?
+                && pos <= span.getEnd())
+        })?.unwrap_or(false))
     }
     pub fn add(&mut self, env: &mut JNIEnv, read: GlobalRef) -> HtsResult<()> {
         env.with_local_frame(16, |env| {
@@ -242,13 +267,10 @@ impl<A, R> AssemblyRegion<A, R> {
         if r.is_null() {
             return Err(invalid("Read cannot be null"));
         }
-        let name = contig(env, r)?;
-        let (pos, stop) = if name.is_some() {
-            (start(env, r)?, end(env, r)?)
-        } else {
-            (0, 0)
-        };
-        let loc = SimpleInterval::new(name.as_deref(), pos, stop)
+        let loc = withMappedPosition(env, r, |env, name, pos| {
+            Ok(SimpleInterval::new(Some(name.as_ref()), pos, end(env, r)?))
+        })?
+            .unwrap_or_else(|| SimpleInterval::new(None, UNSET_POSITION, UNSET_POSITION))
             .map_err(|e| Failure(3, e.to_string()))?;
         if !paddedSpan.overlaps(Some(&loc)) {
             return Err(invalid(format!(
@@ -258,10 +280,13 @@ impl<A, R> AssemblyRegion<A, R> {
         }
         if let Some(prev) = reads.last() {
             let last = prev.as_obj();
-            if contig(env, last)? != name {
+            let previous = withMappedPosition(env, last, |_, name, pos| {
+                Ok((name == loc.getContig(), pos))
+            })?;
+            let Some((true, prev_pos)) = previous else {
                 return Err(invalid(format!("Attempting to add a read to ActiveRegion not on the same contig as other reads: lastRead {} attempting to add {}",commonToString(env,last)?,commonToString(env,r)?)));
-            }
-            let prev_pos = start(env, last)?;
+            };
+            let pos = loc.getStart();
             if pos < prev_pos {
                 return Err(invalid(format!("Attempting to add a read to ActiveRegion out of order w.r.t. other reads: lastRead {} at {prev_pos} attempting to add {} at {pos}",commonToString(env,last)?,commonToString(env,r)?)));
             }

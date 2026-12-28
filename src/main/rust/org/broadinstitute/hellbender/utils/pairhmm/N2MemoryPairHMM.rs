@@ -71,7 +71,8 @@ impl N2MemoryPairHMM {
         Ok(())
     }
 }
-#[derive(Clone, Copy)]
+// Equality covers every immutable input consumed by the PairHMM kernels.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Read<'a> {
     pub bases: &'a [u8],
     pub quals: &'a [u8],

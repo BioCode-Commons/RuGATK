@@ -60,6 +60,28 @@ impl<'a> HCReadFilters<'a> {
         }
         Ok(true)
     }
+    /// The pre-transformer and the filters must see the original mapping
+    /// quality. Only surviving records read XQ before positional downsampling.
+    pub fn getTransformedReadStreamWithPostFilter<'r, I, F>(
+        &'r mut self,
+        reads: I,
+        warn: F,
+        transformDRAGENMapQ: bool,
+    ) -> impl Iterator<Item = HtsResult<SAMRecord>> + 'r + use<'a, 'r, I, F>
+    where
+        I: IntoIterator<Item = HtsResult<SAMRecord>>,
+        I::IntoIter: 'r,
+        F: FnMut(&str) + 'r,
+    {
+        self.getTransformedReadStream(reads, warn).map(move |result| {
+            let mut read = result?;
+            if transformDRAGENMapQ {
+                crate::dragen_mapping_quality_native::applyToRead(&mut read)?;
+            }
+            Ok(read)
+        })
+    }
+
     /// Transform before filtering, even for reads that will be rejected.
     /// The resulting stream precedes any optional post-filter transformer
     /// (identity for standard HC) and the positional downsampler.

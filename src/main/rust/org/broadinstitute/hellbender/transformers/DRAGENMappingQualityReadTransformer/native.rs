@@ -1,4 +1,4 @@
-//! Apply DRAGEN's optional XQ tag without modifying the source SAM record.
+//! DRAGEN's optional XQ tag for read-only and post-filter callers.
 #![allow(non_snake_case)]
 use crate::{
     failure::HtsResult,
@@ -10,6 +10,19 @@ pub(crate) fn apply(read: &SAMRecord) -> HtsResult<i32> {
         .getIntegerAttribute("XQ")
         .map_err(|e| sam_error(e.into()))?
         .unwrap_or_else(|| read.getMappingQuality());
+    checkMappingQuality(quality)
+}
+
+/// HaplotypeCaller applies this only after all read filters have passed.
+/// If XQ is absent Java leaves the read completely untouched.
+pub(crate) fn applyToRead(read: &mut SAMRecord) -> HtsResult<()> {
+    if let Some(quality) = crate::read_walker_native::getAttributeAsInteger(read, "XQ")? {
+        read.setMappingQuality(checkMappingQuality(quality)?);
+    }
+    Ok(())
+}
+
+fn checkMappingQuality(quality: i32) -> HtsResult<i32> {
     if !(0..=255).contains(&quality) {
         return Err(exception(
             "java.lang.IllegalArgumentException",

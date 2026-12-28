@@ -60,7 +60,7 @@ pub(crate) fn sequences(dict: &SAMSequenceDictionary) -> HtsResult<Vec<(String, 
         .collect()
 }
 
-fn load_master_sequence_dictionary(path: SourcePath<'_>) -> HtsResult<Vec<(String, i32)>> {
+fn load_master_sequence_dictionary(path: SourcePath<'_>) -> HtsResult<SAMSequenceDictionary> {
     let spec = source(path)?;
     let file = File::open(spec.toPath().map_err(input_error)?).map_err(|_| {
         input_error(format!(
@@ -76,7 +76,29 @@ fn load_master_sequence_dictionary(path: SourcePath<'_>) -> HtsResult<Vec<(Strin
                 path.raw
             ))
         })?;
-    sequences(&dict)
+    Ok(dict)
+}
+
+// GATKTool.loadMasterSequenceDictionary runs before initializeReference,
+// including when --disable-sequence-dictionary-validation was specified.
+#[cfg(feature = "jvm-free")]
+pub(crate) fn load_master_for_reads(
+    args: &rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments<'_>,
+) -> HtsResult<Option<SAMSequenceDictionary>> {
+    let key = "sequence-dictionary";
+    let Some(raw) = crate::queryname_sam::scalarGATKPath(args, key) else {
+        return Ok(None);
+    };
+    crate::reference_utils_native::loadFastaDictionary(raw).map(Some).map_err(|mut err| {
+        // Only this malformed-file message uses GATKPath.toString.
+        if err.1.starts_with("Unknown file is malformed: Could not read sequence dictionary from given fasta file ") {
+            if let Some(tag) = args.tags(key).first().and_then(Option::as_deref) {
+                err.1.push(':');
+                err.1.push_str(tag);
+            }
+        }
+        err
+    })
 }
 
 // CachingIndexedFastaSequenceFile.checkFastaPath. Generic FASTA readers also
@@ -105,6 +127,15 @@ fn check_fasta_path(path: &Path) -> HtsResult<()> {
 }
 
 pub(crate) fn initialize_reference(path: &Path) -> HtsResult<Vec<(String, i32)>> {
+    with_reference_dictionary(path, sequences)
+}
+
+/// Borrow the indexed reference dictionary through input initialization.
+/// Its sequence aliases and offsets remain available for interval parsing.
+pub(crate) fn with_reference_dictionary<T>(
+    path: &Path,
+    project: impl FnOnce(&SAMSequenceDictionary) -> HtsResult<T>,
+) -> HtsResult<T> {
     check_fasta_path(path)?;
     let mut reference = Fasta::getReferenceSequenceFile(path).map_err(input_error)?;
     let result = if !reference.isIndexed() {
@@ -119,7 +150,7 @@ pub(crate) fn initialize_reference(path: &Path) -> HtsResult<Vec<(String, i32)>>
         reference
             .getSequenceDictionary()
             .ok_or_else(|| input_error("Missing sequence dictionary for indexed reference"))
-            .and_then(sequences)
+            .and_then(project)
     };
     reference.close().map_err(input_error)?;
     result
@@ -170,18 +201,21 @@ pub(crate) fn createHeaderMerger(
 }
 
 pub fn open_input_headers(args: &JointArguments) -> HtsResult<InputHeaders> {
-    open_input_headers_with(args, initialize_reference)
+    open_input_headers_with(args, initialize_reference).map(|(inputs, _)| inputs)
 }
 
 /// A traversal can keep the reference reader it just opened for validation.
+/// Preserve the actual master records (including aliases) for interval
+/// resolution and indexing. The validation projection alone loses attributes.
 pub(crate) fn open_input_headers_with(
     args: &JointArguments,
     open_reference: impl FnOnce(&Path) -> HtsResult<Vec<(String, i32)>>,
-) -> HtsResult<InputHeaders> {
-    let master = args
+) -> HtsResult<(InputHeaders, Option<SAMSequenceDictionary>)> {
+    let master_dictionary = args
         .master_sequence_dictionary()
         .map(load_master_sequence_dictionary)
         .transpose()?;
+    let master = master_dictionary.as_ref().map(sequences).transpose()?;
     let ref_source = args.reference().map(source).transpose()?;
     let ref_path = ref_source
         .as_ref()
@@ -198,14 +232,14 @@ pub(crate) fn open_input_headers_with(
             return Err(Failure(3, "java.lang.IllegalArgumentException: null validationStringency not allowed".into()));
         }
         let reads = crate::read_walker_native::ReadsPathDataSource::new(&args.parsed, ref_path)?;
-        return Ok(InputHeaders {
+        return Ok((InputHeaders {
             master,
             reference,
             reads: Some(sequences(reads.getHeader().getSequenceDictionary())?),
             has_cram: reads.has_cram,
             validate: args.perform_sequence_dictionary_validation(),
             genotype: true,
-        });
+        }, master_dictionary));
     }
     let paths = args
         .read_paths()
@@ -222,17 +256,52 @@ pub(crate) fn open_input_headers_with(
             !args.values("intervals").is_empty(),
         )?)
     };
-    Ok(InputHeaders {
+    Ok((InputHeaders {
         master,
         reference,
         reads,
         has_cram,
         validate: args.perform_sequence_dictionary_validation(),
         genotype: args.tool == "GenotypeGVCFs",
-    })
+    }, master_dictionary))
 }
 
 impl InputHeaders {
+    /// VariantWalkerBase uses the already-open sources for dictionary
+    /// validation. An absent source is distinct from an empty dictionary.
+    #[cfg(feature = "jvm-free")]
+    #[allow(non_snake_case)]
+    pub(crate) fn forVariantWalker(
+        master: Option<&SAMSequenceDictionary>,
+        reference: Option<&SAMSequenceDictionary>,
+    ) -> HtsResult<Self> {
+        Ok(Self {
+            master: master.map(sequences).transpose()?,
+            reference: reference.map(sequences).transpose()?,
+            reads: None,
+            has_cram: false,
+            validate: true,
+            genotype: true,
+        })
+    }
+
+    /// Reuse the dictionaries already opened by a local BAM-backed walker.
+    /// As in VariantWalkerBase, an index-only driving dictionary gives way
+    /// to a complete master or reference dictionary.
+    #[cfg(all(feature = "bwa-index", feature = "gkl-bgzf", not(feature = "htsjdk-jni"), target_os = "linux", target_arch = "x86_64"))]
+    #[allow(non_snake_case)]
+    pub(crate) fn forBamVariantWalker(
+        master: Option<&SAMSequenceDictionary>,
+        reference: &SAMSequenceDictionary,
+        reads: &SAMSequenceDictionary,
+        validate: bool,
+    ) -> HtsResult<Self> {
+        let mut inputs = Self::forVariantWalker(master, Some(reference))?;
+        inputs.reads = Some(sequences(reads)?);
+        inputs.validate = validate;
+        Ok(inputs)
+    }
+
     /// The caller supplies the merged header for GenomicsDBImport, or the
     /// driving variant header for GenotypeGVCFs. A dictionary synthesized from
     /// an index has only unknown lengths and is a last resort for a walker.

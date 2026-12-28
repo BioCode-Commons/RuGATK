@@ -3,15 +3,17 @@
 #[cfg(feature = "jvm-free")]
 pub(crate) mod native {
     use crate::failure::{Failure, HtsResult};
-    use ruhtsjdk::htsjdk::samtools::{util::FormatUtil, SAMRecord, SAMTagValue};
+    use ruhtsjdk::htsjdk::samtools::{util::FormatUtil, SAMRecord, SAMTag, SAMTagValue};
 
+    #[derive(Clone, Copy)]
     enum Operator {
         Less, LessOrEqual, Greater, GreaterOrEqual, Equal, NotEqual,
     }
     pub(crate) struct ReadTagValueFilter<'a> {
         name: &'a str,
-        comparison: f32,
-        op: Operator,
+        binary_tag: Option<i16>,
+        comparison: Option<f32>,
+        op: Option<Operator>,
     }
 
     fn parse_float(value: &str) -> Option<f32> {
@@ -21,40 +23,94 @@ pub(crate) mod native {
         FormatUtil::new().parseFloat(value).ok()
     }
 
-    impl<'a> ReadTagValueFilter<'a> {
-        pub(crate) fn new(name: &'a str, comparison: Option<&str>, op: Option<&str>) -> HtsResult<Self> {
-            let comparison = match comparison {
-                None => 0.0,
-                Some(raw) => parse_float(raw).ok_or_else(|| Failure(1, format!(
+    // These values are bound by Barclay before filter selection. The
+    // unboxed tag and comparison are immutable across worker instances.
+    #[derive(Clone, Copy)]
+    pub(crate) struct Arguments {
+        binary_tag: Option<i16>,
+        comparison: Option<f32>,
+        op: Option<Operator>,
+    }
+
+    impl Default for Arguments {
+        fn default() -> Self {
+            Self { binary_tag: None, comparison: Some(0.0), op: Some(Operator::Equal) }
+        }
+    }
+
+    impl Arguments {
+        pub(crate) fn set_comparison(&mut self, raw: &str) -> HtsResult<()> {
+            self.comparison = match raw {
+                "null" => None,
+                _ => Some(parse_float(raw).ok_or_else(|| Failure(1, format!(
                     "Argument read-filter-tag-comp has a bad value: {raw}. Failure constructing 'Float' from the string '{raw}'."
-                )))?,
+                )))?),
             };
-            let op = match op.unwrap_or("EQUAL") {
-                "LESS" => Operator::Less,
-                "LESS_OR_EQUAL" => Operator::LessOrEqual,
-                "GREATER" => Operator::Greater,
-                "GREATER_OR_EQUAL" => Operator::GreaterOrEqual,
-                "EQUAL" => Operator::Equal,
-                "NOT_EQUAL" => Operator::NotEqual,
+            Ok(())
+        }
+
+        pub(crate) fn set_operator(&mut self, raw: &str) -> HtsResult<()> {
+            self.op = match raw {
+                "null" => None,
+                "LESS" => Some(Operator::Less),
+                "LESS_OR_EQUAL" => Some(Operator::LessOrEqual),
+                "GREATER" => Some(Operator::Greater),
+                "GREATER_OR_EQUAL" => Some(Operator::GreaterOrEqual),
+                "EQUAL" => Some(Operator::Equal),
+                "NOT_EQUAL" => Some(Operator::NotEqual),
                 other => return Err(Failure(1, format!(
                     "Argument read-filter-tag-op has a bad value: {other}. '{other}' is not a valid value for Operator. Allowed values are Possible values: {{LESS, LESS_OR_EQUAL, GREATER, GREATER_OR_EQUAL, EQUAL, NOT_EQUAL}} "
                 ))),
             };
-            Ok(Self { name, comparison, op })
+            Ok(())
+        }
+
+        pub(crate) fn set_name(&mut self, name: &str) {
+            // Compute the SAM key once, but only fail if the read reaches
+            // this predicate. A preceding filter may reject every read.
+            self.binary_tag = match name.as_bytes() {
+                [a, b] if a.is_ascii_alphabetic() && b.is_ascii_alphanumeric() => {
+                    SAMTag::makeBinaryTag(name).ok()
+                }
+                _ => None,
+            };
+        }
+
+        pub(crate) fn filter<'a>(self, name: &'a str) -> ReadTagValueFilter<'a> {
+            ReadTagValueFilter {
+                name,
+                binary_tag: self.binary_tag,
+                comparison: self.comparison,
+                op: self.op,
+            }
+        }
+    }
+
+    impl<'a> ReadTagValueFilter<'a> {
+        pub(crate) fn new(name: &'a str, comparison: Option<&str>, op: Option<&str>) -> HtsResult<Self> {
+            let mut values = Arguments::default();
+            if let Some(raw) = comparison { values.set_comparison(raw)?; }
+            if let Some(raw) = op { values.set_operator(raw)?; }
+            values.set_name(name);
+            Ok(values.filter(name))
         }
 
         pub(crate) fn test(&self, read: &SAMRecord) -> HtsResult<bool> {
-            // ReadUtils.assertAttributeNameIsLegal runs when a record reaches
-            // this predicate. Arbitrary Unicode tags require JDK Character.
-            if !self.name.is_ascii() {
-                return Err(Failure(69, "Non-ASCII SAM attribute names are unsupported".into()));
-            }
-            if !matches!(self.name.as_bytes(), [a, b] if a.is_ascii_alphabetic() && b.is_ascii_alphanumeric()) {
+            let Some(tag) = self.binary_tag else {
+                if !self.name.is_ascii() {
+                    return Err(Failure(69, "Non-ASCII SAM attribute names are unsupported".into()));
+                }
                 return Err(Failure(3, format!("java.lang.IllegalArgumentException: Read attribute {} invalid: attribute names must be non-null two-character Strings matching the pattern /[A-Za-z][A-Za-z0-9]/", self.name)));
-            }
-            let Some(value) = read.getAttribute(self.name).map_err(|e| Failure(3, e.to_string()))? else {
+            };
+            let Some(value) = read.getAttribute(tag).map_err(|e| Failure(3, e.to_string()))? else {
                 return Ok(false);
             };
+            // Java evaluates hasAttribute before the boxed comparison and
+            // dereferences the operator before converting a present tag.
+            let Some(y) = self.comparison else { return Ok(false); };
+            let op = self.op.as_ref().ok_or_else(|| Failure(3,
+                "java.lang.NullPointerException: Cannot read field \"comp\" because \"this.readFilterTagOp\" is null".into(),
+            ))?;
             let x = match value {
                 SAMTagValue::Float(x) => Some(*x),
                 SAMTagValue::String(s) => parse_float(s),
@@ -65,10 +121,9 @@ pub(crate) mod native {
             }.ok_or_else(|| Failure(3, format!(
                 "org.broadinstitute.hellbender.exceptions.GATKException$ReadAttributeTypeMismatch: Attribute {} not of (or convertible to) type integer", self.name
             )))?;
-            let y = self.comparison;
             // Float.equals distinguishes signed zeros and canonicalizes NaNs.
             let equal = || x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan());
-            Ok(match self.op {
+            Ok(match op {
                 Operator::Less => x < y,
                 Operator::LessOrEqual => x <= y,
                 Operator::Greater => x > y,

@@ -11,7 +11,7 @@ use crate::{
 use ruhtsjdk::htsjdk::{
     io::{HtsPath, IOPath},
     samtools::{
-        FactorySamReader, GroupOrder, QueryInterval, SAMFileHeader, SAMRecord, SamReader, SortOrder,
+        util::IOUtil, FactorySamReader, GroupOrder, QueryInterval, SAMFileHeader, SAMRecord, SamReader, SortOrder,
     },
 };
 use rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments;
@@ -36,8 +36,13 @@ impl ReadsSparkSource {
                 crate::two_bit_reference::TWO_BIT_EXTENSION.as_bytes(),
             )
         });
-        if input.isCram() && twoBit {
-            return Err(user("A 2bit file cannot be used as a CRAM file reference"));
+        if input.isCram() {
+            if reference.is_none() {
+                return Err(user("A reference is required for CRAM input"));
+            }
+            if twoBit {
+                return Err(user("A 2bit file cannot be used as a CRAM file reference"));
+            }
         }
         // A two-bit source belongs to the Spark traversal only. Supplying it
         // to HTSJDK's CRAM reference factory would make even a BAM require
@@ -52,14 +57,10 @@ impl ReadsSparkSource {
         workers: usize,
         splitSize: i32,
     ) -> HtsResult<Self> {
-        Self::withIndex(
-            input,
-            args,
-            reference,
-            workers,
-            splitSize,
-            args.get("read-index"),
-        )
+        // GATKSparkTool passes only the reads path to Disq, even when
+        // ReadInputArgumentCollection bound an explicit read index. Both
+        // the header and interval traversal discover the companion index.
+        Self::withIndex(input, args, reference, workers, splitSize, None)
     }
 
     pub(crate) fn withIndex(
@@ -72,12 +73,70 @@ impl ReadsSparkSource {
     ) -> HtsResult<Self> {
         let spec = HtsPath::new(input).map_err(user)?;
         let reference = Self::checkCramReference(&spec, reference)?;
+        let path = Self::localInputPath(&spec, "read bam header", false)?;
+        Self::openResolved(&spec, path, args, reference, workers, splitSize, index)
+    }
+
+    // CompareDuplicatesSpark supplies its second file directly to Disq.
+    // Unlike the primary input, it has no preceding Hadoop header read.
+    pub(crate) fn openParallelReads(
+        spec: &HtsPath, args: &ParsedArguments, workers: usize, splitSize: i32,
+    ) -> HtsResult<Self> {
+        Self::checkCramReference(spec, None)?;
+        let path = Self::localInputPath(spec, "load reads", args.get("use-nio") == Some("true"))?;
+        Self::openResolved(spec, path, args, None, workers, splitSize, None)
+    }
+
+    fn escapedFileURI(input: &str) -> bool {
+        input.starts_with("file:/") && input.contains('%')
+    }
+
+    // LocusWalkerSpark otherwise opens its own readers. Only escaped
+    // file URIs need a separate comparison with Hadoop's literal path.
+    pub(crate) fn checkHadoopHeaderPath(input: &str) -> HtsResult<()> {
+        if Self::escapedFileURI(input) {
+            let spec = HtsPath::new(input).map_err(user)?;
+            Self::localInputPath(&spec, "read bam header", false)?;
+        }
+        Ok(())
+    }
+
+    fn localInputPath<'p>(spec: &'p HtsPath, action: &str, useNio: bool) -> HtsResult<&'p Path> {
+        let input = spec.getRawInputString();
+        if useNio {
+            Self::checkNioPath(input)?;
+        }
         let path = spec.toPath().map_err(user)?;
+        // Hadoop Path(String) treats a percent escape as literal filename bytes.
+        if !useNio && Self::escapedFileURI(input) {
+            let literal = Self::hadoopLocalPath(input);
+            if !literal.exists() {
+                return Err(user(format!(
+                    "Failed to {action} from {input}\n Caused by:File file:{} does not exist",
+                    literal.display()
+                )));
+            }
+            if literal != path {
+                return Err(Failure(69, "Ambiguous escaped Hadoop and NIO input paths.".into()));
+            }
+        }
         if !path.exists() {
             return Err(user(format!(
-                "Failed to read bam header from {input}\n Caused by:File {input} does not exist"
+                "Failed to {action} from {input}\n Caused by:File {input} does not exist"
             )));
         }
+        Ok(path)
+    }
+
+    fn openResolved(
+        spec: &HtsPath,
+        path: &Path,
+        args: &ParsedArguments,
+        reference: Option<&Path>,
+        workers: usize,
+        splitSize: i32,
+        index: Option<&str>,
+    ) -> HtsResult<Self> {
         let tasks = if splitSize > 0 {
             workers.min(
                 path.metadata()
@@ -89,7 +148,7 @@ impl ReadsSparkSource {
             workers
         };
         let reader = open_reader(
-            input,
+            spec.getRawInputString(),
             index,
             reference,
             args.get("read-validation-stringency").unwrap_or("SILENT"),
@@ -130,6 +189,65 @@ impl ReadsSparkSource {
 
     pub(crate) fn hasIndex(&self) -> bool {
         self.reader.hasIndex()
+    }
+
+    pub(crate) fn hadoopLocalPath(uri: &str) -> &Path {
+        Path::new(uri.strip_prefix("file://").or_else(|| uri.strip_prefix("file:")).unwrap_or(uri))
+    }
+
+    // Disq parses the original input as a URI on the NIO path, before
+    // the first Spark action and before output staging.
+    pub(crate) fn checkNioPath(raw: &str) -> HtsResult<()> {
+        let failed = |message: &str| user(format!(
+            "Failed to load reads from {raw}\n Caused by:{message}"
+        ));
+        let path = raw.split(['?', '#']).next().unwrap_or_default();
+        if let Some(i) = path.find(['[', ']']) {
+            let pos = path[..i].encode_utf16().count();
+            return Err(failed(&format!("Illegal character in path at index {pos}: {raw}")));
+        }
+        if let Err(e) = IOUtil::getPath(raw) {
+            if e.getMessage().contains(" at index ") {
+                return Err(failed(e.getMessage()));
+            }
+        }
+        Ok(())
+    }
+
+    // Disq checks the index for any non-null traversal, even when
+    // exclusions leave only unmapped reads. A whole-file scan passes None.
+    pub(crate) fn checkIntervalIndex(
+        &self, args: &ParsedArguments<'_>, intervals: Option<&[SimpleInterval]>,
+    ) -> HtsResult<()> {
+        let useNio = args.get("use-nio") == Some("true");
+        if useNio {
+            Self::checkNioPath(args.get("input").ok_or("Missing reads")?)?;
+        }
+        if intervals.is_some() && !self.hasIndex() {
+            let input = HtsPath::new(args.get("input").ok_or("Missing reads")?).map_err(user)?;
+            Self::checkUnindexedInput(&input, useNio)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn checkUnindexedInput(input: &HtsPath, useNio: bool) -> HtsResult<()> {
+        if input.isBam() {
+            return Err(Self::missingIndexError(input, useNio));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn missingIndexError(input: &HtsPath, useNio: bool) -> Failure {
+        // Disq retains the input spelling for a local BAM opened with NIO.
+        // Preserve the qualified path on other readers' existing error paths.
+        let path = if useNio && input.isBam() {
+            input.getRawInputString().to_owned()
+        } else {
+            input.getURI().replacen("file:///", "file:/", 1)
+        };
+        Failure(3, format!(
+            "java.lang.IllegalArgumentException: Intervals set but no index file found for {path}"
+        ))
     }
 
     pub(crate) fn fixPartitionsIfQueryGrouped(

@@ -48,6 +48,23 @@ pub struct HaplotypeCallerSite<'a> {
     pub usePosteriorProbabilitiesToCalculateQual: bool,
 }
 
+/// Activity evaluation uses MinimalGenotypingEngine's site-selection
+/// policy and source, but copies the HC genotype arguments. GenotypeGVCFs
+/// instead fixes its minimal arguments to PREFER_PLS.
+#[cfg(feature = "jvm-free")]
+pub(crate) struct GenotypeProjection<'a> {
+    pub genotypeAssignmentMethod: GenotypeAssignmentMethod,
+    pub genotypePriors: Option<&'a crate::genotype_prior_calculator::GenotypePriorCalculator>,
+    pub usePosteriorProbabilitiesToCalculateQual: bool,
+}
+
+#[cfg(feature = "jvm-free")]
+enum Caller<'a> {
+    Minimal,
+    Activity(GenotypeProjection<'a>),
+    Haplotype(&'a HaplotypeCallerSite<'a>),
+}
+
 fn error(e: impl ToString) -> Failure {
     Failure(3, e.to_string())
 }
@@ -174,8 +191,20 @@ impl GenotypingEngine {
             args,
             warn,
             #[cfg(feature = "jvm-free")]
-            None,
+            Caller::Minimal,
         )
+    }
+
+    #[cfg(feature = "jvm-free")]
+    pub(crate) fn calculateGenotypesForActivity(
+        &mut self,
+        vc: &VariantContext,
+        calculator: &AlleleFrequencyCalculator,
+        args: &GenotypingArguments,
+        projection: GenotypeProjection<'_>,
+        warn: &mut impl FnMut(&str),
+    ) -> HtsResult<Option<VariantContext>> {
+        self.calculateGenotypesForCaller(vc, calculator, args, warn, Caller::Activity(projection))
     }
 
     #[cfg(feature = "jvm-free")]
@@ -187,7 +216,7 @@ impl GenotypingEngine {
         site: &HaplotypeCallerSite<'_>,
         warn: &mut impl FnMut(&str),
     ) -> HtsResult<Option<VariantContext>> {
-        self.calculateGenotypesForCaller(vc, calculator, args, warn, Some(site))
+        self.calculateGenotypesForCaller(vc, calculator, args, warn, Caller::Haplotype(site))
     }
 
     fn calculateGenotypesForCaller(
@@ -196,7 +225,7 @@ impl GenotypingEngine {
         calculator: &AlleleFrequencyCalculator,
         args: &GenotypingArguments,
         warn: &mut impl FnMut(&str),
-        #[cfg(feature = "jvm-free")] hc: Option<&HaplotypeCallerSite<'_>>,
+        #[cfg(feature = "jvm-free")] caller: Caller<'_>,
     ) -> HtsResult<Option<VariantContext>> {
         if self.cannotBeGenotyped(vc, warn)? || vc.getNSamples() == 0 {
             return Ok(None);
@@ -229,7 +258,7 @@ impl GenotypingEngine {
         }
         let af = calculator.calculate(input)?;
         #[cfg(feature = "jvm-free")]
-        let (decision, source) = if let Some(site) = hc {
+        let (decision, source) = if let Caller::Haplotype(site) = &caller {
             (
                 self.decideSiteForHaplotypeCaller(
                     &af,
@@ -280,7 +309,17 @@ impl GenotypingEngine {
             )
         };
         #[cfg(feature = "jvm-free")]
-        let genotypes = if let Some(site) = hc {
+        let projection = match caller {
+            Caller::Minimal => None,
+            Caller::Activity(projection) => Some(projection),
+            Caller::Haplotype(site) => Some(GenotypeProjection {
+                genotypeAssignmentMethod: site.genotypeAssignmentMethod,
+                genotypePriors: site.genotypePriors,
+                usePosteriorProbabilitiesToCalculateQual: site.usePosteriorProbabilitiesToCalculateQual,
+            }),
+        };
+        #[cfg(feature = "jvm-free")]
+        let genotypes = if let Some(site) = projection {
             let genotypes = if alleles.len() == 1 {
                 Self::project(vc, defaultPloidy, &alleles, site.genotypeAssignmentMethod)?
             } else {

@@ -247,7 +247,7 @@ impl ValidateBasicSomaticShortMutations<'_> {
 
     fn traverse(&mut self, source: &mut VariantWalkerBase) -> HtsResult<()> {
         let mut batch = Vec::<Candidate>::with_capacity(32);
-        let traversal = source.traverse(|vc| {
+        let traversal = source.traverseWithReadAhead(|vc| {
             if batch.len() == 32
                 || batch.last().is_some_and(|v| {
                     v.vc.getContig() != vc.getContig() || v.vc.getStart() > vc.getStart()

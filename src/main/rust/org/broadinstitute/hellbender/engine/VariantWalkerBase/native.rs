@@ -83,14 +83,18 @@ pub(crate) fn featureTagName(raw: &str) -> &str {
 
 // Barclay renders explicitly supplied values before all defaults. The
 // FeatureInput display includes the tag's name in addition to the tagged key.
-fn getCommandLine(
+pub(crate) fn getCommandLine(
     args: &ParsedArguments<'_>,
     tool: &str,
     options: &[(&str, Option<&str>)],
 ) -> HtsResult<String> {
     let mut command = tool.to_owned();
     let mut defaults = Vec::new();
-    for &(name, default) in options.iter().chain(std::iter::once(&("variant", None))) {
+    // MultiVariantWalker declares variant before the VariantWalkerBase
+    // output interval mode. Preserve the ordering of both explicit options.
+    let outputMode = (tool == "FilterAlignmentArtifacts")
+        .then_some(("variant-output-filtering", None));
+    for (name, default) in options.iter().copied().chain([("variant", None)]).chain(outputMode) {
         if !args.has(name) {
             defaults.push((name, default));
             continue;
@@ -112,6 +116,12 @@ fn getCommandLine(
         }
         for (value, tag) in supplied.into_iter().flatten().chain(ordered) {
             // Barclay keeps the separator for a cleared scalar FeatureInput.
+            if tool == "FilterAlignmentArtifacts" && value == "null"
+                && matches!(name, "variant-output-filtering" | "bam-output")
+            {
+                command.push(' ');
+                continue;
+            }
             if tool == "ScoreVariantAnnotations" && name == "snp-key" && value == "null" {
                 command.push(' ');
                 continue;
@@ -130,6 +140,25 @@ fn getCommandLine(
             }
             command.push(' ');
             match name {
+                "drop-ratio" | "seed-split-factor" | "min-aligner-score-difference-per-base"
+                | "min-mismatch-difference-per-base" if tool == "FilterAlignmentArtifacts" => {
+                    let number = double::parseDouble(&JStr::from(value.as_str()))
+                        .map_err(|e| Failure(1, e.to_string()))?;
+                    command.push_str(&double::toString(number));
+                }
+                "max-reasonable-fragment-length" | "num-regular-contigs"
+                | "minimum-seed-length" | "kmer-size" | "indel-start-tolerance"
+                    if tool == "FilterAlignmentArtifacts" => {
+                    let number = rupicard_jdk::java::lang::integer::parseInt(&JStr::from(value.as_str()))
+                        .map_err(|e| Failure(1, e.to_string()))?;
+                    command.push_str(&number.to_string());
+                }
+                "output" if tool == "FilterAlignmentArtifacts" => {
+                    command.push_str(value);
+                    if let Some(t) = &tag {
+                        command.push_str(&t.getDisplayString(""));
+                    }
+                }
                 "variant" => {
                     command.push_str(value);
                     if let Some(t) = &tag {
@@ -225,14 +254,21 @@ pub(crate) fn getDefaultToolVCFHeaderLines(
 ) -> HtsResult<()> {
     if enabled(args, "add-output-vcf-command-line", true) {
         let command = getCommandLine(args, tool, options)?;
-        let mut fields = VCFHeaderFields::new();
-        fields.insert("ID", tool);
-        fields.insert("CommandLine", command.as_str());
-        fields.insert("Version", "4.7.0.0");
-        fields.insert("Date", getDateTimeForDisplay()?);
-        lines.push(VCFHeaderLine::new("source", tool).map_err(internal)?.into());
-        lines.push(VCFSimpleHeaderLine::fromFields("GATKCommandLine", fields).map_err(internal)?.into());
+        addCommandLine(lines, tool, &command)?;
     }
+    Ok(())
+}
+
+pub(crate) fn addCommandLine(
+    lines: &mut Vec<VCFMetadataLine>, tool: &str, command: &str,
+) -> HtsResult<()> {
+    let mut fields = VCFHeaderFields::new();
+    fields.insert("ID", tool);
+    fields.insert("CommandLine", command);
+    fields.insert("Version", "4.7.0.0");
+    fields.insert("Date", getDateTimeForDisplay()?);
+    lines.push(VCFHeaderLine::new("source", tool).map_err(internal)?.into());
+    lines.push(VCFSimpleHeaderLine::fromFields("GATKCommandLine", fields).map_err(internal)?.into());
     Ok(())
 }
 
@@ -308,6 +344,52 @@ impl VariantWalkerBase {
         let reference = args.get("reference").map(HtsPath::new).transpose().map_err(user)?;
         let reference = reference.as_ref().map(IOPath::toPath).transpose().map_err(user)?
             .map(ReferenceContext::new).transpose()?;
+        Self::openVariantTracks(args, resources, drivingName, master, reader_error, best, reference, None)
+    }
+
+    /// The reads are optional GATKTool inputs, not another driving source.
+    /// Open them between the reference and the variant tracks, retain the
+    /// readers through traversal and never iterate their records here.
+    #[cfg(feature = "gkl-bgzf")]
+    pub(crate) fn newWithReadHeaders<'a>(
+        args: &'a ParsedArguments<'_>,
+        resources: &mut Vec<FeatureDataSource>,
+        master: Option<&SAMSequenceDictionary>,
+    ) -> HtsResult<(Self, Option<ReferenceContext>, Option<crate::read_walker_native::ReadsPathDataSource<'a>>)> {
+        let spec = args.get("reference").map(HtsPath::new).transpose().map_err(user)?;
+        let path = spec.as_ref().map(IOPath::toPath).transpose().map_err(user)?;
+        let reference = path.map(ReferenceContext::new).transpose()?;
+        let reads = if args.values("input").is_empty() {
+            None
+        } else {
+            if args.get("read-validation-stringency") == Some("null") {
+                return Err(exception("java.lang.IllegalArgumentException", "null validationStringency not allowed"));
+            }
+            Some(crate::read_walker_native::ReadsPathDataSource::new(args, path)?)
+        };
+        let header = reads.as_ref().map(|r| (r.getHeader().getSequenceDictionary(), r.has_cram));
+        let (walker, reference) = Self::openVariantTracks(
+            args, resources, Some(DRIVING_VARIANT_FILE), master, |_, e| user(e),
+            |driving, reference| Self::defaultDictionary(
+                driving, master.or(reference).or_else(|| header.map(|(dictionary, _)| dictionary)),
+            ),
+            reference, header,
+        )?;
+        Ok((walker, reference, reads))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn openVariantTracks(
+        args: &ParsedArguments<'_>,
+        resources: &mut Vec<FeatureDataSource>,
+        drivingName: Option<&str>,
+        master: Option<&SAMSequenceDictionary>,
+        reader_error: fn(&std::path::Path, std::io::Error) -> Failure,
+        best: impl Fn(Option<&SAMSequenceDictionary>, Option<&SAMSequenceDictionary>)
+            -> HtsResult<Option<SAMSequenceDictionary>>,
+        reference: Option<ReferenceContext>,
+        reads: Option<(&SAMSequenceDictionary, bool)>,
+    ) -> HtsResult<(Self, Option<ReferenceContext>)> {
         for key in ["aggregate", "resource", "germline-resource", "dbsnp", "supporting-callsets", "recal-file"] {
             for (name, tag) in args.values(key).iter().zip(args.tags(key)) {
                 let resource = FeatureDataSource::new(name, tag.as_deref().map(featureTagName)).map_err(|failure| {
@@ -351,12 +433,10 @@ impl VariantWalkerBase {
         let mut reader = VCFFileReader::withRequirement(path, false).map_err(|e| reader_error(path, e))?;
         let indexed = reader.isQueryable().map_err(user)?;
         checkIndex(name, drivingName.or(tag), indexed)?;
-        let mut variantDictionary = reader.getHeader().getSequenceDictionary().map_err(user)?;
-        if indexed && variantDictionary.as_ref().is_none_or(|d| d.getSequences().is_empty()) {
-            variantDictionary = crate::index_utils_native::createSequenceDictionaryFromFeatureIndex(
-                path, input.getURIString(),
-            )?;
-        }
+        let variantDictionary = crate::feature_data_source_native::variant_track::dictionaryForVariants(
+            reader.getHeader().getSequenceDictionary().map_err(user)?,
+            indexed.then_some(&input),
+        )?;
         let context = reference;
         let reference = context.as_ref().map(ReferenceContext::getSequenceDictionary).transpose()?;
         let validate = !enabled(args, "disable-sequence-dictionary-validation", false);
@@ -378,12 +458,22 @@ impl VariantWalkerBase {
         let mut features = Vec::new();
         if validate {
             for resource in resources {
-                if let Some(d) = resource.reader.getHeader().getSequenceDictionary().map_err(user)? {
+                if let Some(d) = resource.getSequenceDictionary()? {
                     features.push(sequences(&d)?);
                 }
             }
             if let Some(d) = &variantDictionary { features.push(sequences(d)?); }
-            if let Some(m) = master {
+            if let Some((dict, has_cram)) = reads {
+                // CRAM requires supersets for the master/reference/read
+                // comparisons. Preserve GATKTool's error precedence before
+                // resolving the final writer dictionary.
+                let mut headers = crate::gatk_tool_native::InputHeaders::forVariantWalker(master, reference)?;
+                headers.reads = Some(sequences(dict)?);
+                headers.has_cram = has_cram;
+                let refs = features.iter().map(Vec::as_slice).collect::<Vec<_>>();
+                let driving = variantDictionary.as_ref().and_then(|_| refs.last().copied());
+                headers.validate_sequence_dictionaries(driving, &refs)?;
+            } else if let Some(m) = master {
                 let names = sequences(m)?;
                 if let Some(r) = reference {
                     validateDictionaries("master sequence dictionary", &names, "reference", &sequences(r)?, false)?;
@@ -394,7 +484,7 @@ impl VariantWalkerBase {
             }
         }
         let dictionary = match selected { Some(d) => d, None => select()? };
-        if validate {
+        if validate && reads.is_none() {
             let refDict = reference.map(sequences).transpose()?;
             let bestDict = dictionary.as_ref().map(sequences).transpose()?;
             for feature in &features {
@@ -517,6 +607,15 @@ impl VariantWalkerBase {
         })
     }
 
+    /// Use the same bounded lookahead as FeatureIntervalIterator without
+    /// copying the interval list to acquire a mutable reader.
+    pub(crate) fn traverseWithReadAhead(
+        &mut self,
+        apply: impl FnMut(VariantContext) -> HtsResult<()>,
+    ) -> HtsResult<()> {
+        crate::feature_interval_iterator_native::traverseVariants(&mut self.reader, &self.ranges, apply)
+    }
+
     pub(crate) fn traverse(
         &mut self,
         mut apply: impl FnMut(VariantContext) -> HtsResult<()>,
@@ -577,6 +676,9 @@ pub(crate) fn run_cli_with_plugins<T>(
 impl VariantWalkerBase {
     pub(crate) fn drivingReader(&mut self) -> &mut VCFFileReader {
         &mut self.reader
+    }
+    pub(crate) fn drivingReaderWithIntervals(&mut self) -> (&mut VCFFileReader, &[SimpleInterval]) {
+        (&mut self.reader, &self.ranges)
     }
     pub(crate) fn installMergedDictionary(&mut self, dictionary: SAMSequenceDictionary) {
         self.dictionary = Some(dictionary);

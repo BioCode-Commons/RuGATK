@@ -47,6 +47,15 @@ pub(crate) fn lod(env: &mut JNIEnv, g: &JObject) -> HtsResult<f64> {
     if value.is_null() {
         return Err(Failure(3,"java.lang.NullPointerException: Cannot invoke \"Object.toString()\" because the return value of \"htsjdk.variant.variantcontext.Genotype.getExtendedAttribute(String)\" is null".into()));
     }
+    // The somatic reference model writes a boxed Double. For finite doubles
+    // the Java decimal round trip preserves all bits, including signed zero.
+    // Always fetch the current attribute; no value survives this call.
+    if env.is_instance_of(&value, "java/lang/Double")? {
+        let number = invoke!(env, &value, "doubleValue", "()D", &[])?.d()?;
+        if number.is_finite() {
+            return Ok(number);
+        }
+    }
     let s = invoke!(env, value, "toString", "()Ljava/lang/String;", &[])?.l()?;
     Ok(env
         .call_static_method(

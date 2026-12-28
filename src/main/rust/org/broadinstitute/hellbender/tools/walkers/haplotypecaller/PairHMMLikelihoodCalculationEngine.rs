@@ -5,11 +5,14 @@
 use crate::{
     math_utils::fastRound,
     pairhmm_input_score_imputator::PairHMMReadAdapter,
+    read_utils,
+    reference_types::Failure,
+    sam_record_read::ReadData,
+};
+use crate::{
+    failure::HtsResult,
     quality_utils::MIN_USABLE_Q_SCORE,
     read_likelihood_calculation_engine::{findTandemRepeatUnits, MAX_REPEAT_LENGTH},
-    read_utils,
-    reference_types::{Failure, HtsResult},
-    sam_record_read::ReadData,
 };
 #[cfg(feature = "htsjdk-jni")]
 use jni::{
@@ -51,8 +54,39 @@ enum InputScoreImputator {
 }
 
 #[cfg(feature = "htsjdk-jni")]
+struct ModifiedQualities {
+    bases: Vec<u8>,
+    #[cfg(feature = "jdk-math")]
+    qualities: Vec<u8>,
+    ins: Vec<u8>,
+    del: Option<Vec<u8>>,
+    #[cfg(feature = "jdk-math")]
+    direct: Option<u8>,
+}
+
+#[cfg(feature = "htsjdk-jni")]
+impl ModifiedQualities {
+    fn deletion(&self) -> &[u8] {
+        self.del.as_deref().unwrap_or(&self.ins)
+    }
+}
+
+#[cfg(all(feature = "jdk-math", feature = "htsjdk-jni"))]
+pub(crate) enum VectorRead {
+    Record(GlobalRef),
+    Arrays {
+        bases: Vec<u8>,
+        adjusted: GlobalRef,
+        ins: Vec<u8>,
+        del: Option<Vec<u8>>,
+        constantGCP: u8,
+    },
+}
+
+#[cfg(feature = "htsjdk-jni")]
 pub struct PairHMMLikelihoodCalculationEngine {
     adapter: PairHMMReadAdapter,
+    qualityTag: std::cell::OnceCell<GlobalRef>,
     pcrIndelErrorModelCache: Option<[u8; MAX_REPEAT_LENGTH + 1]>,
     baseQualityScoreThreshold: i8,
     disableCapReadQualitiesToMapQ: bool,
@@ -66,18 +100,70 @@ pub struct PairHMMLikelihoodCalculationEngine {
 fn invalid(message: impl std::fmt::Display) -> Failure {
     Failure(3, format!("java.lang.IllegalArgumentException: {message}"))
 }
-#[cfg(feature = "htsjdk-jni")]
 fn quality_at(scores: &mut [u8], index: usize) -> HtsResult<&mut u8> {
     let length = scores.len();
-    scores.get_mut(index).ok_or_else(||Failure(3,format!("java.lang.ArrayIndexOutOfBoundsException: Index {index} out of bounds for length {length}")))
+    scores.get_mut(index).ok_or_else(|| {
+        let message = format!("Index {index} out of bounds for length {length}");
+        #[cfg(feature = "htsjdk-jni")]
+        {
+            Failure(3, format!("java.lang.ArrayIndexOutOfBoundsException: {message}"))
+        }
+        #[cfg(not(feature = "htsjdk-jni"))]
+        {
+            crate::queryname_sam::exception("java.lang.ArrayIndexOutOfBoundsException", message)
+        }
+    })
 }
-#[cfg(feature = "htsjdk-jni")]
 fn setToFixedValueIfTooLow(value: u8, min: i8) -> u8 {
     if (value as i8) < min {
         MIN_USABLE_Q_SCORE as u8
     } else {
         value
     }
+}
+
+// The original Java and pure Rust readers consume the same quality bytes.
+// If BI and BD coincide, their PCR limits and threshold changes coincide too.
+pub(crate) fn adjustIndelQualities(
+    cache: Option<&[u8; MAX_REPEAT_LENGTH + 1]>,
+    bases: &[u8],
+    ins: &mut [u8],
+    mut del: Option<&mut [u8]>,
+) -> HtsResult<()> {
+    if let Some(cache) = cache {
+        for i in 1..bases.len() {
+            let limit = cache[findTandemRepeatUnits(bases, i - 1).1];
+            let q = quality_at(ins, i - 1)?;
+            *q = (*q).min(limit);
+            if let Some(del) = del.as_deref_mut() {
+                let q = quality_at(del, i - 1)?;
+                *q = (*q).min(limit);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn capQualityArrays(
+    mapq: Option<i32>,
+    threshold: i8,
+    qualities: &mut [u8],
+    ins: &mut [u8],
+    mut del: Option<&mut [u8]>,
+) -> HtsResult<()> {
+    for (i, base) in qualities.iter_mut().enumerate() {
+        if let Some(cap) = mapq {
+            *base = i32::from(*base).min(cap) as u8;
+        }
+        *base = setToFixedValueIfTooLow(*base, threshold);
+        let q = quality_at(ins, i)?;
+        *q = setToFixedValueIfTooLow(*q, MIN_USABLE_Q_SCORE);
+        if let Some(del) = del.as_deref_mut() {
+            let q = quality_at(del, i)?;
+            *q = setToFixedValueIfTooLow(*q, MIN_USABLE_Q_SCORE);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(feature = "htsjdk-jni")]
@@ -98,6 +184,7 @@ impl PairHMMLikelihoodCalculationEngine {
         }
         Ok(Self{
             adapter:PairHMMReadAdapter::new(env)?,
+            qualityTag: std::cell::OnceCell::new(),
             modifySoftclippedBases:true,
             pcrIndelErrorModelCache,baseQualityScoreThreshold,disableCapReadQualitiesToMapQ,
             #[cfg(feature="jdk-math")]
@@ -146,17 +233,7 @@ impl PairHMMLikelihoodCalculationEngine {
         ins: &mut [u8],
         del: &mut [u8],
     ) -> HtsResult<()> {
-        let Some(cache) = &self.pcrIndelErrorModelCache else {
-            return Ok(());
-        };
-        for i in 1..bases.len() {
-            let limit = cache[findTandemRepeatUnits(bases, i - 1).1];
-            let q = quality_at(ins, i - 1)?;
-            *q = (*q).min(limit);
-            let q = quality_at(del, i - 1)?;
-            *q = (*q).min(limit);
-        }
-        Ok(())
+        adjustIndelQualities(self.pcrIndelErrorModelCache.as_ref(), bases, ins, Some(del))
     }
 
     fn capMinimumReadQualities(
@@ -164,7 +241,7 @@ impl PairHMMLikelihoodCalculationEngine {
         read: &mut ReadData,
         qualities: &mut [u8],
         ins: &mut [u8],
-        del: &mut [u8],
+        del: Option<&mut [u8]>,
     ) -> HtsResult<()> {
         // A single SAMRecord has one MAPQ and no writes during the loop.
         let mapq = if self.disableCapReadQualitiesToMapQ || qualities.is_empty() {
@@ -172,17 +249,13 @@ impl PairHMMLikelihoodCalculationEngine {
         } else {
             Some(read.getMappingQuality()?)
         };
-        for (i, base) in qualities.iter_mut().enumerate() {
-            if let Some(cap) = mapq {
-                *base = (*base).min(cap);
-            }
-            *base = setToFixedValueIfTooLow(*base, self.baseQualityScoreThreshold);
-            let q = quality_at(ins, i)?;
-            *q = setToFixedValueIfTooLow(*q, MIN_USABLE_Q_SCORE);
-            let q = quality_at(del, i)?;
-            *q = setToFixedValueIfTooLow(*q, MIN_USABLE_Q_SCORE);
-        }
-        Ok(())
+        capQualityArrays(
+            mapq.map(i32::from),
+            self.baseQualityScoreThreshold,
+            qualities,
+            ins,
+            del,
+        )
     }
 
     fn createQualityModifiedRead(
@@ -219,6 +292,61 @@ impl PairHMMLikelihoodCalculationEngine {
         env: &mut JNIEnv,
         reads: &[JObject],
     ) -> HtsResult<Vec<GlobalRef>> {
+        self.prepareReads(env, reads, None, |read, adjusted, q| {
+            self.createQualityModifiedRead(read, &q.bases, adjusted, &q.ins, q.deletion())
+        })
+    }
+
+    #[cfg(feature = "jdk-math")]
+    fn prepareVectorReads(
+        &self,
+        env: &mut JNIEnv,
+        reads: &[JObject],
+    ) -> HtsResult<Vec<VectorRead>> {
+        let standard = match &self.inputScoreImputator {
+            InputScoreImputator::Standard(policy) => Some(policy.constantGapContinuationPenalty()),
+            InputScoreImputator::Dragstr(_) => None,
+        };
+        self.prepareReads(env, reads, standard, |read, adjusted, q| {
+            if let Some(constantGCP) = q.direct {
+                let len = q.bases.len();
+                // Only elide the private SAM copy for known concrete
+                // records and lossless Phred -> FASTQ -> Phred values.
+                if len == q.qualities.len()
+                    && len == q.ins.len()
+                    && len == q.deletion().len()
+                    && q.qualities.iter().all(|&b| b <= i8::MAX as u8)
+                    && q.ins.iter().all(|&b| b <= 93)
+                    && q.del.as_ref().is_none_or(|d| d.iter().all(|&b| b <= 93))
+                {
+                    read.read_group_value()?;
+                    return Ok(VectorRead::Arrays {
+                        bases: q.bases,
+                        adjusted: read.env.new_global_ref(adjusted)?,
+                        ins: q.ins,
+                        del: q.del,
+                        constantGCP,
+                    });
+                }
+            }
+            self.createQualityModifiedRead(read, &q.bases, adjusted, &q.ins, q.deletion())
+                .map(VectorRead::Record)
+        })
+    }
+
+    // Store the adjusted qualities on the original read before validating
+    // the copy, even when the input was temporarily hard-clipped.
+    fn prepareReads<T>(
+        &self,
+        env: &mut JNIEnv,
+        reads: &[JObject],
+        standard: Option<u8>,
+        mut retain: impl FnMut(
+            &mut ReadData<'_, '_>,
+            &jni::objects::JByteArray<'_>,
+            ModifiedQualities,
+        ) -> HtsResult<T>,
+    ) -> HtsResult<Vec<T>> {
         reads
             .iter()
             .map(|record| {
@@ -232,19 +360,66 @@ impl PairHMMLikelihoodCalculationEngine {
                     let mut read = self.adapter.read(env, local)?.0;
                     let bases = read.getBasesNoCopy()?;
                     let mut quals = read.getBaseQualitiesNoCopy()?;
-                    let mut ins = read_utils::getBaseInsertionQualities(&mut read)?;
-                    let mut del = read_utils::getBaseDeletionQualities(&mut read)?;
-                    self.applyPCRErrorModel(&bases, &mut ins, &mut del)?;
-                    self.capMinimumReadQualities(&mut read, &mut quals, &mut ins, &mut del)?;
+                    let direct = if standard.is_some()
+                        && self.adapter.is_concrete_record(&mut read)?
+                    {
+                        standard
+                    } else {
+                        None
+                    };
+                    let (mut ins, mut del) = if direct.is_some() {
+                        // For SAMRecord/BAMRecord getBaseQualityCount is the
+                        // length of the original qualities just fetched. If
+                        // both tags are missing the same Q45 vector suffices.
+                        let default = || vec![read_utils::DEFAULT_INSERTION_DELETION_QUAL; quals.len()];
+                        let bi = read_utils::getExistingBaseInsertionQualities(&mut read)?;
+                        let absent = bi.is_none();
+                        let ins = bi.unwrap_or_else(default);
+                        let del = match read_utils::getExistingBaseDeletionQualities(&mut read)? {
+                            None if absent => None,
+                            other => Some(other.unwrap_or_else(default)),
+                        };
+                        (ins, del)
+                    } else {
+                        (
+                            read_utils::getBaseInsertionQualities(&mut read)?,
+                            Some(read_utils::getBaseDeletionQualities(&mut read)?),
+                        )
+                    };
+                    adjustIndelQualities(
+                        self.pcrIndelErrorModelCache.as_ref(),
+                        &bases,
+                        &mut ins,
+                        del.as_deref_mut(),
+                    )?;
+                    self.capMinimumReadQualities(
+                        &mut read,
+                        &mut quals,
+                        &mut ins,
+                        del.as_deref_mut(),
+                    )?;
                     let adjusted = read.env.byte_array_from_slice(&quals)?;
-                    let key = read.env.new_string(HMM_BASE_QUALITIES_TAG)?;
-                    read.env.call_method(
+                    if self.qualityTag.get().is_none() {
+                        let name = read.env.new_string(HMM_BASE_QUALITIES_TAG)?;
+                        let _ = self.qualityTag.set(read.env.new_global_ref(&name)?);
+                    }
+                    let key = self.qualityTag.get().expect("HMMQuals key");
+                    crate::instance_method::invoke!(
+                        read.env,
                         record,
                         "setTransientAttribute",
                         "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
-                        &[JValue::Object(&key), JValue::Object(&adjusted)],
+                        &[JValue::Object(key.as_obj()), JValue::Object(&adjusted)],
                     )?;
-                    self.createQualityModifiedRead(&mut read, &bases, &adjusted, &ins, &del)
+                    retain(&mut read, &adjusted, ModifiedQualities {
+                        bases,
+                        #[cfg(feature = "jdk-math")]
+                        qualities: quals,
+                        ins,
+                        del,
+                        #[cfg(feature = "jdk-math")]
+                        direct,
+                    })
                 })
             })
             .collect()
@@ -618,7 +793,7 @@ mod ordinary {
                                 haplotypes,
                                 self.options,
                                 |env, reads| {
-                                    let processed = self.engine.modifyReadQualities(env, reads)?;
+                                    let processed = self.engine.prepareVectorReads(env, reads)?;
                                     match &self.engine.inputScoreImputator {
                                         InputScoreImputator::Standard(policy) => v
                                             .computeLog10Likelihoods(

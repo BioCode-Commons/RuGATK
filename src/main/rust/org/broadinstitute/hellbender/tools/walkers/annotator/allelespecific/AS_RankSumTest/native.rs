@@ -1,5 +1,4 @@
-//! AS_RankSumTest for genotyping gVCFs, where every raw data field is
-//! already a run-length encoded histogram with a 0.1-wide bin.
+//! Allele-specific raw rank sums and combined gVCF histograms.
 #![allow(non_snake_case)]
 use crate::{
     annotation_utils_native::formatThreeDecimals,
@@ -47,6 +46,58 @@ impl Test {
 
 fn error(reason: impl ToString) -> Failure {
     Failure(3, reason.to_string())
+}
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+pub(crate) fn annotateRawDataWithLikelihoods<'a, R: crate::variant_annotator_engine_native::reads::AnnotationRead>(
+    vc: &VariantContext,
+    evidence: &crate::variant_annotator_engine_native::reads::ReadEvidence<'a, R>,
+    ranked: &mut Option<crate::rank_sum_test_native::RankedReads<'a, R>>,
+    test: Test,
+) -> HtsResult<String> {
+    use crate::rank_sum_test_native::{RankSumTest, RankedReads};
+    if vc.getNSamples() != 1 {
+        return Err(error("java.lang.IllegalStateException: Calculating raw data for allele-specific rank sums requires variant context input with exactly one sample, as in a gVCF."));
+    }
+    let test = match test {
+        Test::BaseQuality => RankSumTest::BaseQuality,
+        Test::MappingQuality => RankSumTest::MappingQuality,
+        Test::ReadPos => RankSumTest::ReadPosition,
+    };
+    let mut values = vec![Vec::new(); vc.getAlleles().len()];
+    RankedReads::forSite(ranked, vc, evidence)?.forEachAlleleValue(vc, test, |row, value| {
+        // AS_RankSumTest casts to int before compressing the observations.
+        values[row].push(f64::from(value as i32));
+    })?;
+    let (reference, alternates) = values.split_first_mut()
+        .ok_or_else(|| error("Missing reference in allele-specific rank sum"))?;
+    let mut result = String::new();
+    for alt in alternates {
+        result.push('|');
+        // No REF reads gives an empty field. No ALT reads gives NaN.
+        if reference.is_empty() {
+            continue;
+        }
+        // testFirstDominates sorts both inputs. The sorted reference
+        // retains its multiset and is reusable with each alternate.
+        let z = crate::mann_whitney_u::native::testFirstDominates(alt, reference).z;
+        outputSingletonValueAsHistogram(z, &mut result)?;
+    }
+    Ok(result)
+}
+
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+fn outputSingletonValueAsHistogram(z: f64, result: &mut String) -> HtsResult<()> {
+    // The single-value Histogram.add overload skips NaN. An empty
+    // histogram is then printed as NaN, unlike a missing histogram.
+    if z.is_nan() {
+        result.push_str("NaN");
+    } else {
+        let mut h = Histogram::default();
+        h.addValue(z, 1)?;
+        h.encode(result);
+    }
+    Ok(())
 }
 
 fn parseRawDataString(

@@ -241,3 +241,23 @@ pub(crate) fn annotate<'j>(env: &mut JNIEnv<'j>, vc: &JObject) -> HtsResult<JObj
 pub(crate) fn annotateRawData<'j>(env: &mut JNIEnv<'j>) -> HtsResult<JObject<'j>> {
     Ok(empty_map(env)?)
 }
+
+/// HaplotypeCaller emits the same raw AS_SB_TABLE for both strand tests.
+/// The read view already maps the retained VC alleles to likelihood rows.
+pub(crate) fn annotateRawDataWithLikelihoods<'j>(
+    env: &mut JNIEnv<'j>,
+    vc: &JObject,
+    reads: &crate::variant_annotator_engine::ReadLikelihoods<'_>,
+) -> HtsResult<JObject<'j>> {
+    env.with_local_frame_returning_local(16, |env| {
+        let result = env.new_object("java/util/HashMap", "()V", &[])?;
+        let alleles = invoke!(env, vc, "getAlleles", "()Ljava/util/List;", &[])?.l()?;
+        check_reference(env, &alleles)?;
+        let counts = crate::strand_bias_utils::computeSBAnnotation(
+            env, reads.variant, reads.likelihoods, reads.isReverse,
+        )?;
+        let value = env.new_string(counts)?;
+        put(env, &result, AS_SB_TABLE_KEY, &value)?;
+        Ok(result)
+    })
+}

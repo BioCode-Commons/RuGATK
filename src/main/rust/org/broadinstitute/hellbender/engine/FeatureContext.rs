@@ -9,6 +9,8 @@ use crate::{
 };
 use jni::{objects::GlobalRef, JNIEnv};
 
+#[doc = include!("DoNotSubclass.rs")]
+/// This concrete Rust type keeps its source and interval private.
 pub(crate) struct FeatureContext<'a> {
     source: Option<&'a mut IndexedFeatureSource>,
     interval: Option<&'a SimpleInterval>,

@@ -44,6 +44,36 @@ macro_rules! pack {
 }
 macro_rules! stripes {
     ($name:ident) => {
+        // These lanes depend only on the current read, not on either
+        // haplotype. Refresh them once per read and precision. Only the
+        // final stripe needs padding, as in the original diagonal loop.
+        #[target_feature(enable = "avx512f")]
+        fn prepareAVX512(&mut self, mut priors: impl ExactSizeIterator<Item = Prior>) {
+            use super::avx512::$name::*;
+            self.readLength = priors.len();
+            let count = self.readLength.div_ceil(LANES);
+            self.packed.clear();
+            self.packed.reserve(count);
+            for _ in 0..count {
+                let mut values = [[0.0 as T; LANES]; 7];
+                let mut bases = [0 as Int; LANES];
+                for (j, t) in priors.by_ref().take(LANES).enumerate() {
+                    values[0][j] = t.mm;
+                    values[1][j] = t.gapToMatch;
+                    values[2][j] = t.ins;
+                    values[3][j] = t.del;
+                    values[4][j] = t.gap;
+                    values[5][j] = t.values[0];
+                    values[6][j] = t.values[1];
+                    bases[j] = Int::from(t.base);
+                }
+                self.packed.push((
+                    values.map(|v| pack!($name, load, v)),
+                    pack!($name, load_int, bases),
+                ));
+            }
+        }
+
         #[target_feature(enable = "avx512f")]
         pub(super) fn computeAVX512<const W: usize>(
             &mut self,
@@ -51,7 +81,10 @@ macro_rules! stripes {
             shared: usize,
         ) -> [T; W] {
             use super::avx512::$name::*;
-            use std::arch::x86_64::{_mm512_setzero_si512, _CMP_NLT_UQ};
+            use std::arch::x86_64::{
+                _mm_setzero_si128, _mm512_broadcast_i32x4, _mm512_extracti32x4_epi32,
+                _mm512_setzero_si512, _CMP_NLT_UQ,
+            };
             const SHIFT: i32 = (LANES - 1) as i32;
             let minimum = splat(T::MIN_POSITIVE);
             macro_rules! flush {
@@ -65,28 +98,15 @@ macro_rules! stripes {
             // double-precision retry. The shorter suffix stops independently.
             let max = h.iter().map(|s| s.len()).max().unwrap();
             let init = h.map(|row| splat(INITIAL_CONSTANT / row.len() as T));
-            if self.stripe.len() < (max + LANES) * W {
-                self.stripe.resize((max + LANES) * W, [z; 3]);
+            let n = self.readLength;
+            if n > LANES && self.stripe.len() < (max + LANES) * W {
+                self.stripe.resize((max + LANES) * W, [_mm_setzero_si128(); 3]);
             }
-            let n = self.prior.len();
-            for (index, chunk) in self.prior.chunks(LANES).enumerate() {
-                let active = chunk.len();
+            for (index, &([mm, toMatch, ins, del, gap, non, yes], read)) in
+                self.packed.iter().enumerate()
+            {
+                let active = LANES.min(n - index * LANES);
                 let last = index * LANES + active == n;
-                let mut values = [[0.0 as T; LANES]; 7];
-                let mut bases = [0 as Int; LANES];
-                for (j, t) in chunk.iter().enumerate() {
-                    values[0][j] = t.mm;
-                    values[1][j] = t.gapToMatch;
-                    values[2][j] = t.ins;
-                    values[3][j] = t.del;
-                    values[4][j] = t.gap;
-                    values[5][j] = t.values[0];
-                    values[6][j] = t.values[1];
-                    bases[j] = Int::from(t.base);
-                }
-                let [mm, toMatch, ins, del, gap, non, yes] = values.map(|v| pack!($name, load, v));
-                let read = pack!($name, load_int, bases);
-
                 let mut hap = [_mm512_setzero_si512(); W];
                 let (mut sumM, mut sumX) = ([z; W], [z; W]);
                 let mut left = [[z; 3]; W];
@@ -104,13 +124,17 @@ macro_rules! stripes {
                     ($column:expr,$stream:expr) => {{
                         let j = $column;
                         let k = $stream;
+                        // alignr with SHIFT = LANES - 1 consumes only the
+                        // highest lane of the preceding stripe. Broadcasting
+                        // its last 128 bits therefore restores every bit used
+                        // by both the f32 and f64 recurrences.
                         let top = if index == 0 {
-                            [z, z, init[k]]
+                            [integer(z), integer(z), integer(init[k])]
                         } else {
-                            self.stripe[W * j + k]
+                            self.stripe[W * j + k].map(|v| _mm512_broadcast_i32x4(v))
                         };
                         let above: [Register; 3] = std::array::from_fn(|i| {
-                            floating(align::<SHIFT>(integer(left[k][i]), integer(top[i])))
+                            floating(align::<SHIFT>(integer(left[k][i]), top[i]))
                         });
                         let code = h[k].get(j - 1).copied().unwrap_or(0);
                         hap[k] = align::<SHIFT>(hap[k], splat_int(Int::from(code)));
@@ -130,7 +154,8 @@ macro_rules! stripes {
                             sumM[k] = add(sumM[k], m);
                             sumX[k] = add(sumX[k], x);
                         } else if j >= LANES {
-                            self.stripe[W * (j + 1 - LANES) + k] = left[k];
+                            self.stripe[W * (j + 1 - LANES) + k] =
+                                left[k].map(|v| _mm512_extracti32x4_epi32::<3>(integer(v)));
                         }
                     }};
                 }

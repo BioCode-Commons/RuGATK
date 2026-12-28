@@ -192,6 +192,7 @@ pub(super) mod variants {
         pub(in crate::funcotate_segments) factory: DataSourceFuncotationFactory,
         manual: Option<String>,
         tables: Vec<Factory>,
+        cosmic: Option<usize>,
         extra_fields: Vec<String>,
     }
     impl VcfOutputRenderer {
@@ -251,6 +252,7 @@ pub(super) mod variants {
             let manual =
                 (!defaults.is_empty() || !overrides.is_empty()).then(|| manual_values.join("|"));
             Ok(Self {
+                cosmic: tables.iter().position(|t| matches!(t, Factory::Cosmic(_))),
                 tables,
                 keep: std::array::from_fn(|i| {
                     !exclude.contains(format!("{prefix}{}", FIELDS[i]).as_str())
@@ -272,9 +274,23 @@ pub(super) mod variants {
             }
             Ok(())
         }
+        pub fn addGencode(&mut self, tx: &GencodeFuncotation<'_>) {
+            let Some(i) = self.cosmic else { return; };
+            if let Factory::Cosmic(factory) = &mut self.tables[i] {
+                factory.addGencode(tx);
+            }
+        }
+        pub fn finishGencode(&mut self, vc: &VC) -> HtsResult<()> {
+            let Some(i) = self.cosmic else { return Ok(()); };
+            if let Factory::Cosmic(factory) = &mut self.tables[i] {
+                factory.createFuncotationsOnVariant(vc)?;
+            }
+            Ok(())
+        }
         pub fn appendTableAnnotations(
             &self,
             out: &mut String,
+            transcript: &str,
             gene: &str,
             alt: usize,
             mut has_previous: bool,
@@ -282,7 +298,7 @@ pub(super) mod variants {
             for value in self
                 .tables
                 .iter()
-                .map(|f| f.render(gene, alt))
+                .map(|f| f.render(transcript, gene, alt))
                 .chain(self.manual.as_deref())
             {
                 if has_previous {

@@ -116,6 +116,8 @@ pub(crate) fn instanceMain<T: LocalAlignmentJob>(
             false,
         ),
         Spec::new("use-jdk-inflater", "jdk-inflater", true, false),
+        #[cfg(feature = "htsjdk-libdeflate")]
+        reads_spark_sink::USE_JDK_DEFLATER,
         Spec::new("bam-partition-size", "", false, false),
         Spec::new("use-nio", "", true, false),
     ]);
@@ -145,8 +147,9 @@ pub(crate) fn instanceMain<T: LocalAlignmentJob>(
         singleEndAlignment: !T::ALWAYS_PAIRED && args.get(A::SINGLE_END_ALIGNMENT_FULL_NAME) == Some("true"),
     };
     let mut job = T::new(&args)?;
-    SparkCommandLineProgram::new(T::TOOL, &args).doWork(&args, |context| {
-        let settings = reads_spark_sink::validateArguments(&args)?;
+    let program = SparkCommandLineProgram::new(T::TOOL, &args);
+    program.doWorkWithProperties(&args, reads_spark_sink::takeUMask, |context, mask| {
+        let settings = reads_spark_sink::validateOutput(&args, mask)?;
         let reference = args.get("reference").ok_or("Missing reference")?;
         let spec = HtsPath::new(reference).map_err(user)?;
         let (referencePath, dict) = GATKSparkTool::initializeReference(&spec)?;

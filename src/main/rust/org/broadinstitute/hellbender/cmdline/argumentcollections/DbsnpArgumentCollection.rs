@@ -13,7 +13,6 @@ use crate::{
     failure::HtsResult,
     feature_data_source_native::variant_track::FeatureDataSource,
     gatk_tool_native::sequences,
-    variant_walker::native::user,
 };
 
 #[cfg(feature = "gkl-bgzf")]
@@ -39,7 +38,6 @@ impl DbsnpArgumentCollection {
         let Some(source) = &self.dbsnp else {
             return Ok(None);
         };
-        source.reader.getFileHeader().getSequenceDictionary()
-            .map_err(user)?.as_ref().map(sequences).transpose()
+        source.getSequenceDictionary()?.as_ref().map(sequences).transpose()
     }
 }

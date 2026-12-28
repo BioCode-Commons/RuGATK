@@ -21,25 +21,35 @@ fn user(error: impl Display) -> Failure {
 pub(super) struct LocalVCF {
     reader: RefCell<VCFFileReader>,
     pub(super) header: VCFHeader,
+    pub(super) input: HtsPath,
+    pub(super) indexed: bool,
 }
 impl LocalVCF {
     pub(super) fn open(name: &str, limited: bool) -> HtsResult<Self> {
-        let input = HtsPath::new(name).map_err(user)?;
-        let path = input.toPath().map_err(user)?;
-        if !path.exists() {
-            return Err(user(format!(
-                "Couldn't read file file://{}. Error was: It doesn't exist.",
-                std::path::absolute(path).map_err(user)?.display()
-            )));
-        }
-        let mut reader = VCFFileReader::withRequirement(path, false).map_err(user)?;
-        if limited && !reader.isQueryable().map_err(user)? {
-            return Err(user(format!("Input {} must support random access to enable traversal by intervals. If it's a file, please index it using the bundled tool IndexFeatureFile",path.display())));
-        }
-        Ok(Self {
+        let (input, reader, indexed) =
+            crate::feature_data_source_native::variant_track::openVariantFile(
+                name, Some("drivingVariantFile"),
+            )?;
+        let source = Self {
             header: reader.getFileHeader().clone(),
             reader: RefCell::new(reader),
-        })
+            input,
+            indexed,
+        };
+        if limited {
+            source.requireRandomAccess("traversal by intervals")?;
+        }
+        Ok(source)
+    }
+
+    pub(super) fn requireRandomAccess(&self, operation: &str) -> HtsResult<()> {
+        if !self.indexed {
+            return Err(user(format!(
+                "Input {} must support random access to enable {operation}. If it's a file, please index it using the bundled tool IndexFeatureFile",
+                self.input.getRawInputString()
+            )));
+        }
+        Ok(())
     }
 
     pub(super) fn visit(
@@ -47,6 +57,9 @@ impl LocalVCF {
         range: Option<&SimpleInterval>,
         mut apply: impl FnMut(VariantContext) -> HtsResult<()>,
     ) -> HtsResult<()> {
+        if range.is_some() {
+            self.requireRandomAccess("queries by interval")?;
+        }
         let mut reader = self.reader.try_borrow_mut().map_err(user)?;
         let mut cursor = match range {
             Some(r) => reader.query(r.getContig(), r.getStart(), r.getEnd()),
@@ -65,24 +78,17 @@ impl LocalVCF {
         ranges: &[SimpleInterval],
         mut apply: impl FnMut(VariantContext, &VCFHeader) -> HtsResult<()>,
     ) -> HtsResult<()> {
-        let mut previous: Option<&SimpleInterval> = None;
-        for i in 0..ranges.len().max(1) {
-            let range = ranges.get(i);
-            self.visit(range, |vc| {
-                if previous.is_some_and(|r| {
-                    r.getContig() == vc.getContig()
-                        && r.getEnd() >= vc.getStart()
-                        && r.getStart() <= vc.getEnd()
-                }) {
-                    return Ok(());
-                }
-                SimpleInterval::validatePositions(Some(vc.getContig()), vc.getStart(), vc.getEnd())
-                    .map_err(|e| Failure(3, e.to_string()))?;
-                apply(vc, &self.header)
-            })?;
-            previous = range;
+        let mut visit = |vc: VariantContext| {
+            SimpleInterval::validatePositions(Some(vc.getContig()), vc.getStart(), vc.getEnd())
+                .map_err(|e| Failure(3, e.to_string()))?;
+            apply(vc, &self.header)
+        };
+        if ranges.is_empty() {
+            return self.visit(None, visit);
         }
-        Ok(())
+        self.requireRandomAccess("traversal by intervals")?;
+        let mut reader = self.reader.try_borrow_mut().map_err(user)?;
+        crate::feature_interval_iterator_native::traverseVariants(&mut reader, ranges, &mut visit)
     }
 
     pub(super) fn close(self) -> HtsResult<()> {

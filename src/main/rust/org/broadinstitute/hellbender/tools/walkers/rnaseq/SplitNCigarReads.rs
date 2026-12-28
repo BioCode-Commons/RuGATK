@@ -2,6 +2,7 @@
 //! use the mate corrections from the first traversal on the second pass.
 #![allow(non_snake_case)]
 use crate::{
+    artificial_read_utils::createArtificialRead,
     cigar_utils::{clipCigar, countRefBasesAndClips, CigarElement},
     clipping_op_native::{converted, elements},
     copy_number_argument_validation_utils::integer,
@@ -20,7 +21,7 @@ use ruhtsjdk::htsjdk::samtools::{Cigar, CigarOperator, SAMFileHeader, SAMRecord,
 use rupicard_barclay::argparser::command_line_argument_parser::{
     ArgumentSpec as Spec, ParsedArguments,
 };
-use std::{ffi::OsString, process::ExitCode};
+use std::{borrow::Cow, ffi::OsString, process::ExitCode};
 
 const ARGS: &[Spec<'static>] = &[
     Spec::new("refactor-cigar-string", "fixNDN", true, false),
@@ -89,6 +90,13 @@ fn trimmed(
     while first < end && e[first].operator == b'D' { first += 1; }
     while second > start && e[second-1].operator == b'D' { second -= 1; }
     if first > second {
+        // The Java trim loops inspect the adjacent operator. A deletion-only
+        // run at the outer boundary exhausts the list before the range check.
+        if first == e.len() || second == 0 {
+            let index = if first == e.len() { first as i32 } else { -1 };
+            return Err(exception("java.lang.IndexOutOfBoundsException",
+                format!("Index {index} out of bounds for length {}", e.len())));
+        }
         return Err(exception("java.lang.IllegalArgumentException", format!(
             "Cannot split this read (might be an empty section between Ns, for example 1N1D1N): {cigar}"
         )));
@@ -97,60 +105,156 @@ fn trimmed(
 }
 
 // For the MC attribute only the CIGAR of the first surviving section is
-// used. No sequence, qualities or reference lookup belong to the mate.
-fn mateCigar(text: &str) -> HtsResult<String> {
-    let cigar = Cigar::fromCigarString(text)
-        .map_err(|e| exception("java.lang.IllegalArgumentException", e))?;
-    if !cigar.getCigarElements().iter().any(|e| e.getOperator() == CigarOperator::N) {
-        return Ok(cigar.to_string());
-    }
-    let e = elements(&cigar);
-    let mut start = 0;
-    let mut first = None;
-    for end in 0..=e.len() {
-        if end != e.len() && e[end].operator != b'N' { continue; }
-        if hasMatch(&e[start..end]) && (first.is_some() || end < e.len()) {
-            let (from, to) = trimmed(&cigar, &e, start, end)?;
-            first.get_or_insert((from, to));
+// used. The header supplies the reference index without fetching bases.
+fn mateCigar(text: &str, header: Option<&SAMFileHeader>) -> HtsResult<String> {
+    let cigar = Cigar::fromCigarString(text).map_err(|e| {
+        // TextCigarCodec reads past the byte array when the last length
+        // has no operator. Preserve the same distinction as SAMRecord.
+        if e.starts_with("Index ") {
+            exception("java.lang.ArrayIndexOutOfBoundsException", e)
+        } else {
+            exception("java.lang.IllegalArgumentException", e)
+        }
+    })?;
+    let mate = createArtificialRead(header, cigar)?;
+    let Some(first) = mate.firstSection else { return Ok(mate.cigar.to_string()); };
+    let e = elements(&mate.cigar);
+    let length = mate.readLength;
+    // ReadClipper.clipByReferenceCoordinates checks start > stop before
+    // ClippingOp's short-read guard. A terminal N or trimmed D can place
+    // the right cut just beyond the last read base.
+    let checkRightCut = |readEnd: i32, keptEnd: usize| -> HtsResult<()> {
+        if length > 0 && readEnd == length && e.get(keptEnd).is_some_and(|op| op.length > 0) {
+            let contig = SAMRecord::resolveNameFromIndex(0, header).map_err(sam_error)?;
+            let last = 9999i32.wrapping_add(mate.cigar.getReferenceLength());
+            return Err(exception("org.broadinstitute.hellbender.exceptions.GATKException", format!(
+                "START ({length}) > ({}) STOP -- this should never happen, please check read: default_read {contig}:10000-{last} (CIGAR: {})",
+                length - 1, mate.cigar
+            )));
+        }
+        Ok(())
+    };
+
+    let (_, keptEnd) = trimmed(&mate.cigar, &e, first.elements.start, first.elements.end)?;
+    // An initial insertion alone has refStop < unclippedStart. Java returns
+    // an empty read even if the original read was too short to soft clip.
+    let empty = !e[..keptEnd].iter().any(|op| {
+        op.length > 0 && (op.consumes_reference_bases || matches!(op.operator, b'H' | b'S'))
+    });
+    let from = first.bases.start;
+    let to = first.bases.end;
+    let clipped = if empty {
+        Some(Cigar::new())
+    } else {
+        checkRightCut(to, keptEnd)?;
+        if length <= 2 {
+            None
+        } else if to < length {
+            let mut right = clipCigar(&e, to, length, b'S');
+            if from > 0 {
+                right = right.and_then(|ops| clipCigar(&ops, 0, from, b'S'));
+            }
+            Some(converted(right)?)
+        } else if from > 0 {
+            Some(converted(clipCigar(&e, 0, from, b'S'))?)
+        } else {
+            None
+        }
+    };
+
+    // Java finishes each section before starting the next, including
+    // the final run. Only the first result is retained for the MC tag.
+    let mut start = first.elements.end + 1;
+    let mut readEnd = to;
+    for end in start..=e.len() {
+        if end != e.len() && e[end].operator != b'N' {
+            if e[end].consumes_read_bases {
+                readEnd = readEnd.wrapping_add(e[end].length);
+            }
+            continue;
+        }
+        if hasMatch(&e[start..end]) {
+            let (_, keptEnd) = trimmed(&mate.cigar, &e, start, end)?;
+            checkRightCut(readEnd, keptEnd)?;
         }
         start = end + 1;
     }
-    let Some((from, to)) = first else { return Ok(cigar.to_string()); };
-    let offset = |end: usize| e[..end].iter().filter(|op| op.consumes_read_bases)
-        .fold(0i32, |sum, op| sum.wrapping_add(op.length));
-    let length = offset(e.len());
-    if length <= 2 { return Ok(cigar.to_string()); }
-    let mut clipped = if offset(to) < length {
-        converted(clipCigar(&e, offset(to), length, b'S'))?
-    } else { cigar };
-    if offset(from) > 0 {
-        clipped = converted(clipCigar(&elements(&clipped), 0, offset(from), b'S'))?;
-    }
-    Ok(clipped.to_string())
+    Ok(clipped.as_ref().unwrap_or(&mate.cigar).to_string())
+}
+
+// SAMRecordToGATKReadAdapter.getAttributeAsString decodes byte[] as UTF-8.
+// Java treats an encoded surrogate as a single malformed subsequence.
+fn decodeBytes(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|err| {
+        let mut rest = err.as_bytes();
+        let mut decoded = String::with_capacity(rest.len());
+        while let Some(i) = rest.windows(2).position(|p| p[0] == 0xed && p[1] & 0xe0 == 0xa0) {
+            decoded.push_str(&String::from_utf8_lossy(&rest[..i]));
+            decoded.push(char::REPLACEMENT_CHARACTER);
+            rest = &rest[i + 2..];
+            if rest.first().is_some_and(|b| b & 0xc0 == 0x80) {
+                rest = &rest[1..];
+            }
+        }
+        decoded.push_str(&String::from_utf8_lossy(rest));
+        decoded
+    })
+}
+
+fn getAttributeAsString(value: &SAMTagValue) -> HtsResult<Cow<'_, str>> {
+    use SAMTagValue as Tag;
+    Ok(Cow::Owned(match value {
+        Tag::String(s) => return Ok(Cow::Borrowed(s)),
+        Tag::ByteArray(v) => decodeBytes(v.toVec()),
+        Tag::Byte(v) => v.to_string(),
+        Tag::Short(v) => v.to_string(),
+        Tag::Integer(v) => v.to_string(),
+        Tag::Long(v) => v.to_string(),
+        Tag::Character(v) => String::from_utf16_lossy(&[*v]),
+        Tag::Float(v) => rupicard_jdk::java::lang::double::floatToString(*v),
+        Tag::ShortArray(_) | Tag::IntArray(_) | Tag::FloatArray(_) => {
+            // Java array identity strings always start with '[' and cannot
+            // decode as a CIGAR. Keep the diagnostic without an identity hash.
+            return Err(exception("java.lang.IllegalArgumentException",
+                format!("Malformed CIGAR string: {}", value.className())));
+        }
+    }))
 }
 
 fn splitNCigarRead(
     mut read: SAMRecord, manager: &mut OverhangFixingManager, secondary: bool,
 ) -> HtsResult<()> {
-    if let Some(mc) = read.getStringAttribute("MC").map_err(|e| exception(e.className(), e))? {
+    // numCigarElements() in the adapter decodes the read before any MC
+    // lookup. Neither mate correction below changes this read's CIGAR.
+    let cigar = read.getCigar().map_err(sam_error)?;
+    let split = (secondary || read.getFlags() & 0x100 == 0)
+        && cigar.containsOperator(CigarOperator::N);
+    if let Some(value) = read.getAttribute("MC").map_err(|e| exception(e.className(), e))? {
+        let mc = getAttributeAsString(value)?;
         // A canonical single match is already the final MC. The bound
         // keeps the integer parser and its overflow checks on long inputs.
         let unchanged = mc.strip_suffix('M').is_some_and(|s| {
             (1..=8).contains(&s.len()) && !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit())
         });
-        if !unchanged {
-            let new = mateCigar(mc)?;
+        let replacement = if unchanged {
+            SAMRecord::resolveNameFromIndex(0, read.getHeader()).map_err(sam_error)?;
+            match mc {
+                Cow::Borrowed(_) => None,
+                // Write the decoded tag as Z even when the CIGAR is unchanged.
+                Cow::Owned(text) => Some(text),
+            }
+        } else {
+            Some(mateCigar(&mc, read.getHeader())?)
+        };
+        if let Some(new) = replacement {
             read.setAttribute("MC", SAMTagValue::String(new)).map_err(|e| exception(e.className(), e))?;
         }
     }
     manager.setPredictedMateInformation(&mut read)?;
-    let cigar = read.getCigar().map_err(sam_error)?;
-    if (!secondary && read.getFlags() & 0x100 != 0)
-        || !cigar.getCigarElements().iter().any(|e| e.getOperator() == CigarOperator::N)
-    {
+    if !split {
         return manager.addReadGroup(vec![read]);
     }
-    let e = elements(cigar);
+    let e = elements(read.getCigar().map_err(sam_error)?);
     let mut family = Vec::with_capacity(2);
     let mut start = 0;
     for (end, op) in e.iter().enumerate() {

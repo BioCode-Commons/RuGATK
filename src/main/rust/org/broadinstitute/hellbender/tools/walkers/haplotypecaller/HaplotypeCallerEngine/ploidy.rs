@@ -122,6 +122,25 @@ impl PloidyRegions {
             .unwrap_or(-1)
     }
 
+    /// Resolve the ploidy used by the homogeneous genotyper, not the
+    /// larger minimum used in active-region discovery.
+    pub fn samplePloidyForRegion(
+        &self,
+        region: &SimpleInterval,
+        defaultPloidy: i32,
+    ) -> HtsResult<i32> {
+        let ploidy = match self.getPloidyToUseAtThisSite(region) {
+            -1 => defaultPloidy,
+            current => current,
+        };
+        if ploidy <= 0 {
+            return Err(crate::genotyping_data::sampleError(
+                crate::sample_list::illegal("does not support negative ploidy"),
+            ));
+        }
+        Ok(ploidy)
+    }
+
     /// Active-region genotypers are keyed by the original ploidy even when
     /// their internal discovery model has a higher minimum.
     pub fn getLocalActiveGenotyper<'a, T>(

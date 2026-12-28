@@ -3,12 +3,17 @@
 use crate::{
     failure::{Failure, HtsResult},
     queryname_sam::{
-        createSAMWriter, exception, openAligned, reader_error, run_cli, sam_error, writer_error,
+        createSAMWriter, exception, openAligned, reader_error, run_cli_with_setup, sam_error,
+        writer_error,
     },
-    read_walker_native::{mapped, setReadTraversalBounds, Filter},
+    read_walker_native::{
+        filter_options::native::checkResolvedInstances, logFilterSummary, mapped,
+        read_filter::ReadFilter, sam::{resolveReadFilters, ResolvedReadFilters},
+        setReadTraversalBounds, Predicate,
+    },
 };
 use ruhtsjdk::htsjdk::samtools::{
-    FactorySAMFileWriter, SAMRecord, SAMSequenceDictionary, SAMTagValue, SamReadIterator, SamReader,
+    FactorySAMFileWriter, SAMRecord, SAMTagValue, SamReadIterator, SamReader,
 };
 use rupicard_barclay::argparser::command_line_argument_parser::{
     ArgumentSpec as Spec, ParsedArguments,
@@ -18,8 +23,8 @@ use std::{ffi::OsStr, process::ExitCode};
 
 pub const DISTANT_MATE_TAG: &str = "DM";
 const OPTIONS: &[Spec<'static>] = &[
-    Spec::new("output", "O", false, false).required(),
-    Spec::new("input", "I", false, true).required(),
+    Spec::new("output", "O", false, false),
+    Spec::new("input", "I", false, true),
     Spec::new("read-index", "read-index", false, true),
     Spec::new("read-validation-stringency", "VS", false, false),
     Spec::new("reference", "R", false, false),
@@ -186,13 +191,7 @@ pub fn undoDistantMateAlterations(read: &SAMRecord) -> HtsResult<SAMRecord> {
     restore().ok_or_else(|| Failure(2, format!("can't recover alignment from OA tag: {oa}")))
 }
 
-struct ReadFilter<'a> {
-    name: &'a str,
-    filter: Filter<'a>,
-    inverted: bool,
-    rejected: u64,
-}
-fn getDefaultReadFilters<'a>(args: &'a ParsedArguments<'_>) -> HtsResult<Vec<ReadFilter<'a>>> {
+fn getDefaultReadFilters(args: &ParsedArguments<'_>) -> HtsResult<ResolvedReadFilters> {
     const DEFAULT: &[&str] = &[
         "WellformedReadFilter",
         "PairedReadFilter",
@@ -200,107 +199,42 @@ fn getDefaultReadFilters<'a>(args: &'a ParsedArguments<'_>) -> HtsResult<Vec<Rea
         "NotDuplicateReadFilter",
         "MateDistantReadFilter",
     ];
-    use crate::read_walker_native::filter_options::native::{validateAndResolvePlugins, warning};
-    let mut distance = 1000;
-    let (mut min, mut max) = (10, i32::MAX);
-    for key in [
-        "mate-too-distant-length",
-        "interval-padding",
-        "interval-exclusion-padding",
-        "minimum-mapping-quality",
-        "maximum-mapping-quality",
-    ] {
-        if let Some(raw) = args.get(key) {
-            let n=parseInt(&JStr::from(raw)).map_err(|_| Failure(1,format!(
-                "Argument {key} has a bad value: {raw}. Failure constructing 'Integer' from the string '{raw}'.")))?;
-            match key {
-                "mate-too-distant-length" => distance = n,
-                "minimum-mapping-quality" => min = n,
-                "maximum-mapping-quality" => max = n,
-                _ => {}
+    // This entry point has no tagged collection operands. An explicit null
+    // clears a collection while an expanded file can contain a literal "null".
+    if args.occurrences().any(|item| item == ("input", Some("null"))) {
+        return Err(Failure(1, "Non \"null\" value must be provided for 'I/input'".into()));
+    }
+    let (resolved, ()) = resolveReadFilters(args, DEFAULT, 10, None, || {
+        for name in ["output", "input"] {
+            if args.get(name).is_none() {
+                return Err(Failure(1, format!(
+                    "Argument {name} was missing: Argument '{name}' is required"
+                )));
             }
         }
-    }
-    for key in ["minimum-mapping-quality", "maximum-mapping-quality"] {
-        if args.has(key)
-            && !args
-                .values("read-filter")
-                .iter()
-                .chain(args.values("inverted-read-filter"))
-                .any(|n| n == "MappingQualityReadFilter")
-        {
-            return Err(Failure(1,format!("Argument \"/{key}\" is only valid when the argument \"MappingQualityReadFilter\" is specified")));
-        }
-    }
-    validateAndResolvePlugins(args, DEFAULT)?;
-    let disabled = args.values("disable-read-filter");
-    let mut list = Vec::new();
-    let parse = |name: &'a str, inverted| -> HtsResult<ReadFilter<'a>> {
-        let filter = if name == "MateDistantReadFilter" {
-            Filter::MateDistant(distance)
-        } else {
-            Filter::parse(name, args, min, max).map_err(|e| {
-                if e.0 == 69 {
-                    Failure(1, format!("Unrecognized read filter name: {name}"))
-                } else {
-                    e
-                }
-            })?
-        };
-        Ok(ReadFilter {
-            name,
-            filter,
-            inverted,
-            rejected: 0,
-        })
-    };
-    for name in disabled {
-        if name == "MateDistantReadFilter" {
-            warning(format_args!(
-                "Values were supplied for ({name}) that is also disabled"
-            ));
-        }
-    }
-    if args.get("disable-tool-default-read-filters") != Some("true") {
-        for &name in DEFAULT {
-            if !disabled.iter().any(|s| s == name) {
-                list.push(parse(name, false)?);
-            }
-        }
-    }
-    for (key, inverted) in [("read-filter", false), ("inverted-read-filter", true)] {
-        for name in args.values(key) {
-            if inverted || !list.iter().any(|f| f.name == name) {
-                list.push(parse(name, inverted)?);
-            }
-        }
-    }
-    Ok(list)
+        Ok(())
+    })?;
+    Ok(resolved)
 }
 
 fn traverse(
     reads: SamReadIterator<'_>,
-    dict: &SAMSequenceDictionary,
-    filters: &mut [ReadFilter<'_>],
+    filter: &mut ReadFilter<'_, Predicate<'_>>,
     writer: &mut FactorySAMFileWriter<'_>,
     total: &mut u64,
 ) -> HtsResult<()> {
-    'reads: for next in reads {
+    for next in reads {
         let read = next.map_err(reader_error)?;
         *total += 1;
-        for f in &mut *filters {
-            if f.filter.test(&read, dict, f.inverted)? == f.inverted {
-                f.rejected += 1;
-                continue 'reads;
-            }
+        if filter.test(&read)? {
+            writer.addAlignment(apply(read)?).map_err(writer_error)?;
         }
-        writer.addAlignment(apply(read)?).map_err(writer_error)?;
     }
     Ok(())
 }
 
-fn execute(args: &ParsedArguments<'_>) -> HtsResult<()> {
-    let mut filters = getDefaultReadFilters(args)?;
+fn execute(args: &ParsedArguments<'_>, resolved: ResolvedReadFilters) -> HtsResult<()> {
+    let mut filters = resolved.predicates(args)?;
     let (mut reader, header) = openAligned(args)?;
     let shared = reader.getSharedFileHeader().ok_or("No BAM header")?;
     let dict = shared.getSequenceDictionary();
@@ -315,22 +249,30 @@ fn execute(args: &ParsedArguments<'_>) -> HtsResult<()> {
             crate::queryname_sam::prepareSAMInput(&mut reader, args, input, 1);
         }
     }
+    // GATKTool.createSAMWriter dereferences an explicitly cleared GATKPath
+    // here, after traversal bounds were checked. Never create a file named null.
+    if args.get("output") == Some("null") {
+        let method = if args.get("reference").is_some() { "toPath" } else { "isCram" };
+        return Err(Failure(3, format!(
+            "java.lang.NullPointerException: Cannot invoke \"org.broadinstitute.hellbender.engine.GATKPath.{method}()\" because \"outputPathSpecifier\" is null"
+        )));
+    }
     let mut writer = createSAMWriter("PrintDistantMates", false, header, args)?;
     let result = (|| -> HtsResult<()> {
+        checkResolvedInstances(args)?;
+        let mut filter = ReadFilter::fromList(&mut filters, dict)?;
         let mut total = 0;
         if !regions.is_empty() {
             traverse(
                 reader.query(&regions, false).map_err(reader_error)?,
-                dict,
-                &mut filters,
+                &mut filter,
                 &mut writer,
                 &mut total,
             )?;
         } else if !unmapped {
             traverse(
                 reader.iterator().map_err(reader_error)?,
-                dict,
-                &mut filters,
+                &mut filter,
                 &mut writer,
                 &mut total,
             )?;
@@ -338,25 +280,13 @@ fn execute(args: &ParsedArguments<'_>) -> HtsResult<()> {
         if unmapped {
             traverse(
                 reader.queryUnmapped().map_err(reader_error)?,
-                dict,
-                &mut filters,
+                &mut filter,
                 &mut writer,
                 &mut total,
             )?;
         }
         if matches!(args.get("verbosity").unwrap_or("INFO"), "INFO" | "DEBUG") {
-            for f in &filters {
-                eprintln!(
-                    "{} read(s) filtered by: {}{} ",
-                    f.rejected,
-                    if f.inverted { "NOT " } else { "" },
-                    f.name
-                );
-            }
-            if filters.len() > 1 {
-                let rejected = filters.iter().map(|f| f.rejected).sum::<u64>();
-                eprintln!("{rejected} total reads filtered out of {total} reads processed");
-            }
+            logFilterSummary(&filters, total);
         }
         Ok(())
     })();
@@ -365,5 +295,8 @@ fn execute(args: &ParsedArguments<'_>) -> HtsResult<()> {
     reader.close().map_err(reader_error)
 }
 pub fn run_cli_os(args: &[impl AsRef<OsStr>]) -> ExitCode {
-    run_cli(args, OPTIONS, execute)
+    run_cli_with_setup(
+        args, OPTIONS, crate::gkl_bgzf::Level::Writer,
+        getDefaultReadFilters, |parsed, _, resolved| execute(parsed, resolved),
+    )
 }

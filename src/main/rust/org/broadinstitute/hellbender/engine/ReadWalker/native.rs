@@ -26,6 +26,7 @@ mod reads_path_data_source;
 pub(crate) use reads_path_data_source::ReadsPathDataSource;
 #[path = "../../utils/read/SAMRecordToGATKReadAdapter/native.rs"]
 mod adapter;
+pub(crate) use adapter::getAttributeAsInteger;
 #[path = "../filters/flow/FlowBasedHmerBasedReadFilterHelper.rs"]
 pub(crate) mod flow_hmer_helper;
 #[path = "../filters/FragmentLengthReadFilter.rs"]
@@ -100,7 +101,8 @@ pub(crate) fn print(output: Option<&str>, count: impl Display) -> HtsResult<()> 
 
 fn number(args: &ParsedArguments<'_>, key: &str, default: i32) -> HtsResult<i32> {
     args.get(key).map_or(Ok(default), |s| {
-        s.parse::<i32>()
+        use rupicard_jdk::java::lang::{integer::parseInt, j_str::JStr};
+        parseInt(&JStr::from(s))
             .map_err(|_| input_error(format!("Invalid value for {key}: {s}")))
     })
 }
@@ -418,6 +420,19 @@ fn open_source(
     cache_index: bool,
     warn_index_resolution: bool,
 ) -> HtsResult<ruhtsjdk::htsjdk::samtools::FactorySamReader<'static>> {
+    open_source_with_stringency(
+        source, index, reference, Some(stringency), cache_index, warn_index_resolution,
+    )
+}
+
+fn open_source_with_stringency(
+    source: &HtsPath,
+    index: Option<&str>,
+    reference: Option<&Path>,
+    stringency: Option<&str>,
+    cache_index: bool,
+    warn_index_resolution: bool,
+) -> HtsResult<ruhtsjdk::htsjdk::samtools::FactorySamReader<'static>> {
     // GATKTool requires a reference at startup for CRAM, including when
     // no record would have reached the traversal or passed the filters.
     let has_cram = source.isCram();
@@ -441,6 +456,11 @@ fn open_source(
     if let Some(reference) = reference {
         factory.referenceSequence(reference).map_err(input_error)?;
     }
+    // SAMTextHeaderCodec.setValidationStringency rejects a cleared
+    // ValidationStringency after the input path checks, before any output.
+    let stringency = stringency.ok_or_else(|| bad_record(
+        "java.lang.IllegalArgumentException: null validationStringency not allowed",
+    ))?;
     factory.setValidationStringency(match stringency {
         "SILENT" => ValidationStringency::SILENT,
         "LENIENT" => ValidationStringency::LENIENT,
@@ -504,6 +524,21 @@ fn open_source(
     }
 }
 
+pub(crate) fn logFilterSummary(filters: &[Predicate<'_>], total: u64) {
+    for filter in filters {
+        eprintln!(
+            "{} read(s) filtered by: {}{} ",
+            filter.rejected,
+            if filter.inverted { "NOT " } else { "" },
+            filter.name
+        );
+    }
+    if filters.len() > 1 {
+        let rejected = filters.iter().map(|p| p.rejected).sum::<u64>();
+        eprintln!("{rejected} total reads filtered out of {total} reads processed");
+    }
+}
+
 fn run<T: Default, R: Display>(
     args: &ParsedArguments<'_>,
     apply: impl Fn(&mut T, &SAMRecord) -> HtsResult<()> + Copy,
@@ -559,26 +594,42 @@ fn run<T: Default, R: Display>(
     let mut count = T::default();
     let total = source.traverse(&regions, unmapped, &mut filters, &mut count, apply)?;
     if info {
-        for filter in &filters {
-            eprintln!(
-                "{} read(s) filtered by: {}{} ",
-                filter.rejected,
-                if filter.inverted { "NOT " } else { "" },
-                filter.name
-            );
-        }
-        if filters.len() > 1 {
-            let rejected = filters.iter().map(|p| p.rejected).sum::<u64>();
-            eprintln!("{rejected} total reads filtered out of {total} reads processed");
-        }
+        logFilterSummary(&filters, total);
     }
     let result = onTraversalSuccess(count, args.get("output"), info)?;
     println!("Tool returned:\n{result}");
     Ok(())
 }
 
+pub(crate) fn execute(tool: &str, args: &[String]) -> HtsResult<()> {
+    let mut specs = ARGS.to_vec();
+    specs.extend(library::ARGUMENTS.iter().map(|(spec, _)| *spec));
+    let parsed = CommandLineArgumentParser::new(&specs)
+        .parseArguments(args)
+        .map_err(|e| Failure(1, e.to_string()))?;
+    crate::command_line_program_native::checkTempDir(parsed.get("tmp-dir"))?;
+    match tool {
+        "CountReads" => run(
+            &parsed,
+            crate::count_reads_native::apply,
+            crate::count_reads_native::onTraversalSuccess,
+        ),
+        "CountBases" => run(
+            &parsed,
+            crate::count_bases_native::apply,
+            crate::count_bases_native::onTraversalSuccess,
+        ),
+        "FlagStat" => run(
+            &parsed,
+            crate::flag_stat_native::apply,
+            crate::flag_stat_native::onTraversalSuccess,
+        ),
+        _ => Err(unsupported(tool)),
+    }
+}
+
 pub(crate) fn run_os(tool: &str, argv: &[OsString]) -> ExitCode {
-    let execute = || -> HtsResult<()> {
+    let from_os = || -> HtsResult<()> {
         let args = argv
             .iter()
             .map(|s| {
@@ -587,32 +638,9 @@ pub(crate) fn run_os(tool: &str, argv: &[OsString]) -> ExitCode {
                     .ok_or_else(|| input_error("Non-UTF-8 read argument"))
             })
             .collect::<HtsResult<Vec<_>>>()?;
-        let mut specs = ARGS.to_vec();
-        specs.extend(library::ARGUMENTS.iter().map(|(spec, _)| *spec));
-        let parsed = CommandLineArgumentParser::new(&specs)
-            .parseArguments(&args)
-            .map_err(|e| Failure(1, e.to_string()))?;
-        crate::command_line_program_native::checkTempDir(parsed.get("tmp-dir"))?;
-        match tool {
-            "CountReads" => run(
-                &parsed,
-                crate::count_reads_native::apply,
-                crate::count_reads_native::onTraversalSuccess,
-            ),
-            "CountBases" => run(
-                &parsed,
-                crate::count_bases_native::apply,
-                crate::count_bases_native::onTraversalSuccess,
-            ),
-            "FlagStat" => run(
-                &parsed,
-                crate::flag_stat_native::apply,
-                crate::flag_stat_native::onTraversalSuccess,
-            ),
-            _ => Err(unsupported(tool)),
-        }
+        execute(tool, &args)
     };
-    match execute() {
+    match from_os() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             if matches!(error.0, 1 | 2) {

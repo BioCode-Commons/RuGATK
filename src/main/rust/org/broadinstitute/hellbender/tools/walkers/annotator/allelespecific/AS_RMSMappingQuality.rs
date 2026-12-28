@@ -1,4 +1,4 @@
-//! Allele-specific RMS mapping quality reduction.
+//! Allele-specific raw mapping quality sums and RMS reduction.
 #![allow(non_snake_case)]
 use crate::allele_specific_annotation_data::{decimal, fields, parse_double, RawData};
 use jni::{errors::Result, JNIEnv};
@@ -41,6 +41,41 @@ use jni::objects::{JIntArray, JObject, JString};
 use std::sync::atomic::{AtomicBool, Ordering};
 const OWNER: &str =
     "org.broadinstitute.hellbender.tools.walkers.annotator.allelespecific.AS_RMSMappingQuality";
+
+pub(crate) fn annotateRawDataWithLikelihoods(
+    env: &mut JNIEnv,
+    reads: &crate::variant_annotator_engine::ReadLikelihoods,
+) -> HtsResult<String> {
+    let likelihoods = reads.likelihoods;
+    let mut totals = vec![0.0; likelihoods.allele_count];
+    for sample in likelihoods.samples {
+        let matrix = sample.likelihoods;
+        if matrix.numberOfAlleles() as usize != totals.len()
+            || matrix.evidenceCount() as usize != sample.evidence.len()
+        {
+            return Err(Failure(3, "allele likelihood matrix dimensions do not match evidence".into()));
+        }
+        let best = crate::allele_likelihoods::bestAllelesBreakingTies(
+            env, matrix, likelihoods.reference, likelihoods.natural_log,
+        )?;
+        for (ba, read) in best.zip(sample.evidence) {
+            let mq = read.mapping_quality;
+            if ba.isInformative() && mq != crate::quality_utils::MAPPING_QUALITY_UNAVAILABLE {
+                if let Some(row) = ba.allele {
+                    totals[row] += f64::from(mq.wrapping_mul(mq));
+                }
+            }
+        }
+    }
+    let mut output = String::new();
+    for &row in reads.variant.allele_rows {
+        if !output.is_empty() {
+            output.push('|');
+        }
+        output.push_str(&decimal(env, "%.2f", totals[row])?);
+    }
+    Ok(output)
+}
 
 pub fn getADcounts(env: &mut JNIEnv, vc: &JObject) -> HtsResult<Option<Vec<i32>>> {
     env.with_local_frame(10,|env|{

@@ -14,6 +14,11 @@ impl StandardPairHMMInputScoreImputator {
     pub fn newInstance(constantGCP: i8) -> Self {
         Self { constantGCP }
     }
+
+    #[cfg(feature = "jdk-math")]
+    pub(crate) fn constantGapContinuationPenalty(&self) -> u8 {
+        self.constantGCP as u8
+    }
 }
 
 impl PairHMMInputScoreImputator for StandardPairHMMInputScoreImputator {

@@ -49,7 +49,9 @@ pub(crate) struct VariantWalkerSpark {
     noPartitions: bool,
 }
 
-pub(crate) fn runPipeline(args: &ParsedArguments, maxTaskFailures: i32) -> HtsResult<()> {
+pub(crate) fn runPipeline(
+    args: &ParsedArguments, maxTaskFailures: i32, mask: Option<&str>,
+) -> HtsResult<()> {
     let shardSize = match args.get("variantShardSize") {
         None => 10000,
         Some(raw) => parseInt(&JStr::from_slice(&raw.encode_utf16().collect::<Vec<_>>())).map_err(|_|Failure(1,format!(
@@ -64,7 +66,7 @@ pub(crate) fn runPipeline(args: &ParsedArguments, maxTaskFailures: i32) -> HtsRe
     let mut walker = VariantWalkerSpark::initializeVariants(args, shardSize, maxTaskFailures)?;
     let result = walker
         .computePartitionReadExtents()
-        .and_then(|_| crate::print_variants_spark::processVariants(&mut walker, args));
+        .and_then(|_| crate::print_variants_spark::processVariants(&mut walker, args, mask));
     let closed = walker.reader.close().map_err(user);
     result.and(closed)
 }

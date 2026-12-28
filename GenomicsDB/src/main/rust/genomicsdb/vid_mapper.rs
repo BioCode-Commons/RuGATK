@@ -306,7 +306,6 @@ impl QueryFields {
 /// reserved fields, then INFO, then FORMAT. A shared DP has two storage
 /// columns. FORMAT values come from FormatFields in its internal order.
 pub(crate) struct ImportLayout {
-    physical: Vec<(String, FieldType, Option<usize>)>,
     pub info: Vec<ImportField>,
     pub indices: HashMap<Vec<u8>, usize>,
     pub filters: HashMap<Vec<u8>, i32>,
@@ -323,17 +322,6 @@ pub(crate) struct ImportField {
 }
 
 impl ImportLayout {
-    /// The array path belongs to the partition. Its field definitions are
-    /// shared by every interval in the same import.
-    pub fn schema_for(&self, path: &Path, first: &ArraySchema) -> io::Result<ArraySchema> {
-        ArraySchema::new(
-            path,
-            first.capacity(),
-            first.domain(),
-            self.physical.clone(),
-        )
-    }
-
     pub fn from_vid_map(path: &Path, vid: &str) -> io::Result<(Self, ArraySchema)> {
         use super::variant_array_schema::{build_tiledb_array_schema, Field};
         let mapping: Value = serde_json::from_str(vid).map_err(invalid)?;
@@ -342,7 +330,6 @@ impl ImportLayout {
             .ok_or_else(|| invalid("Missing GenomicsDB field declarations"))?;
         let projection = QueryFields::parse(fields)?;
         let mut layout = Self {
-            physical: Vec::new(),
             info: Vec::new(),
             indices: HashMap::new(),
             filters: HashMap::new(),
@@ -463,18 +450,9 @@ impl ImportLayout {
             return Err(unsupported("germline FORMAT/ID"));
         }
         let schema = build_tiledb_array_schema(path, true, &info, &format)?;
+        // This checks the VID names, storage order, types and cardinalities
+        // before any partition can reuse the validated schema.
         projection.bind(&schema)?;
-        layout.physical = schema
-            .attributes()
-            .iter()
-            .map(|name| {
-                let &(ty, width) = projection
-                    .shapes
-                    .get(name)
-                    .ok_or_else(|| unsupported(name))?;
-                Ok((name.clone(), ty, width))
-            })
-            .collect::<io::Result<_>>()?;
         Ok((layout, schema))
     }
 }

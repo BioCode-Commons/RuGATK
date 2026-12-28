@@ -3,7 +3,9 @@
 use crate::{
     allele_fraction_prior::AlleleFractionPrior,
     allelic_count_collection::AllelicCountCollection,
-    copy_number_argument_validation_utils::{illegalArgument, integer},
+    copy_number_argument_validation_utils::{
+        illegalArgument, integer, validateAndPrepareOutputDirectories, validateInputs,
+    },
     copy_number_sample_metadata::SampleMetadata,
     copy_ratio::CopyRatio,
     copy_ratio_collection::CopyRatioCollection,
@@ -40,7 +42,6 @@ use rupicard_jdk::java::{
 };
 use std::{
     ffi::OsStr,
-    fs,
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -144,7 +145,7 @@ const FIELDS: &[Spec<'static>] = &[
         false,
         false,
     ),
-    Spec::new("tmp-dir", "", false, false),
+    Spec::new("tmp-dir", "", false, false).taggable(),
     Spec::new("QUIET", "", true, false),
     Spec::new("verbosity", "", false, false),
 ];
@@ -196,8 +197,17 @@ pub(crate) fn real(args: &ParsedArguments, name: &str, default: f64, min: f64, m
     Ok(v)
 }
 
+// Optional java.io.File scalars can be explicitly cleared by Barclay.
+fn optionalFile<'a>(args: &'a ParsedArguments<'_>, name: &str) -> Option<&'a str> {
+    args.get(name).filter(|&value| value != "null")
+}
+
 impl ModelSegments {
-    fn setModesAndValidateArguments(args: &ParsedArguments) -> HtsResult<Self> {
+    fn parseArguments(args: &ParsedArguments) -> HtsResult<(
+        SomaticGenotypingArgumentCollection,
+        SomaticSegmentationArgumentCollection,
+        SomaticModelingArgumentCollection,
+    )> {
         let mut g = SomaticGenotypingArgumentCollection::default();
         g.minTotalAlleleCountCase = count(
             args,
@@ -337,45 +347,53 @@ impl ModelSegments {
             m.numSmoothingIterationsPerFit,
             0,
         )?;
+        Ok((g, s, m))
+    }
+
+    fn setModesAndValidateArguments(
+        args: &ParsedArguments,
+        g: SomaticGenotypingArgumentCollection,
+        s: SomaticSegmentationArgumentCollection,
+        m: SomaticModelingArgumentCollection,
+    ) -> HtsResult<Self> {
         let copies = args.values("denoised-copy-ratios");
         let cases = args.values("allelic-counts");
-        let normal = args.get("normal-allelic-counts");
-        let segments = args.get("segments");
+        let normal = optionalFile(args, "normal-allelic-counts");
+        let segments = optionalFile(args, "segments");
         let output = args.get("output").ok_or("Output directory is required.")?;
         let prefix = args
             .get("output-prefix")
             .ok_or("Output prefix is required.")?;
-        for p in copies
+        let inputs = copies
             .iter()
             .chain(cases)
             .map(String::as_str)
             .chain(normal)
-            .chain(segments)
-            .chain([output])
-        {
-            if p.contains("://") {
-                return Err(Failure(
-                    69,
-                    "ModelSegments requires local inputs and outputs in this build.".into(),
-                ));
-            }
+            .chain(segments);
+        if inputs.clone().chain([output]).any(|p| p.contains("://")) {
+            return Err(Failure(
+                69,
+                "ModelSegments requires local inputs and outputs in this build.".into(),
+            ));
+        }
+        // The File overload checks existing inputs now. Missing inputs
+        // are reported later, when the respective collection is read.
+        validateInputs(inputs)?;
+        if prefix == "null" {
+            return Err(illegalArgument(
+                "The string is null: string must not be null or empty.",
+            ));
         }
         if prefix.is_empty() {
             return Err(illegalArgument(
                 "The string is empty: string must not be null or empty.",
             ));
         }
-        let outputDir = std::env::current_dir().map_err(user)?.join(output);
-        if !outputDir.exists() {
-            fs::create_dir_all(&outputDir).map_err(|_| user(format!(
-                "Couldn't write file {} because : The output directory does not exist and could not be created.", outputDir.display()
-            )))?;
-        } else if outputDir.metadata().map_err(user)?.permissions().readonly() {
-            return Err(user(format!(
-                "Couldn't write file {} because : The output directory is not writeable.",
-                outputDir.display()
-            )));
+        if output == "null" {
+            return Err(illegalArgument("Null object is not allowed here."));
         }
+        let outputDir = std::env::current_dir().map_err(user)?.join(output);
+        validateAndPrepareOutputDirectories(&[&outputDir])?;
         if copies.is_empty() && cases.is_empty() {
             return Err(illegalArgument(
                 "Must provide at least one denoised-copy-ratios file or allelic-counts file.",
@@ -636,11 +654,10 @@ impl ModelSegmentsData {
         {
             return Err(illegalArgument("Metadata do not match."));
         }
-        let normal = args
-            .get("normal-allelic-counts")
+        let normal = optionalFile(args, "normal-allelic-counts")
             .map(|p| Self::readFile(p, AllelicCountCollection::fromFile))
             .transpose()?;
-        let segments = args.get("segments").map(Self::readSegments).transpose()?;
+        let segments = optionalFile(args, "segments").map(Self::readSegments).transpose()?;
         let cr = copies
             .first()
             .ok_or_else(|| illegalArgument("No case samples."))?;
@@ -702,9 +719,15 @@ fn instanceMain(args: &[impl AsRef<OsStr>]) -> HtsResult<()> {
     let parsed = CommandLineArgumentParser::new(FIELDS)
         .parseArguments(&raw)
         .map_err(|e| Failure(1, e.message))?;
-    crate::command_line_program_native::checkTempDir(parsed.get("tmp-dir"))?;
+    // Barclay converts numeric values and enforces their declared ranges
+    // before CommandLineProgram validates the temporary directory.
+    let (g, s, m) = ModelSegments::parseArguments(&parsed)?;
     crate::command_line_program_native::withVerbosity(parsed.get("verbosity"), || {
-        ModelSegments::setModesAndValidateArguments(&parsed)?.doWork(&parsed)
+        let temp = parsed.get("tmp-dir").filter(|&value| {
+            value != "null" || parsed.tags("tmp-dir").first().is_some_and(Option::is_some)
+        });
+        crate::command_line_program_native::checkTempDir(temp)?;
+        ModelSegments::setModesAndValidateArguments(&parsed, g, s, m)?.doWork(&parsed)
     })
 }
 

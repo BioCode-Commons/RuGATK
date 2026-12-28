@@ -1,12 +1,17 @@
 //! Merge reference-ordered sources by contig/start. Most callers group
 //! identical starts. CombineGVCFs also exposes the maximum gap and span.
 #![allow(non_snake_case)]
-use crate::{failure::HtsResult, simple_interval::SimpleInterval, variant_walker::native::user};
+use crate::{
+    failure::HtsResult,
+    multi_variant_data_source_native::{getMergedIteratorFromDataSources, StartIntervals},
+    simple_interval::SimpleInterval,
+    variant_walker::native::user,
+};
 use ruhtsjdk::htsjdk::{
     samtools::SAMSequenceDictionary,
     variant::{
         variantcontext::VariantContext,
-        vcf::{VCFFileReader, VCFReader},
+        vcf::VCFFileReader,
     },
 };
 
@@ -21,13 +26,23 @@ impl Grouping {
     pub(crate) fn new(
         args: &rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments<'_>,
     ) -> HtsResult<Self> {
+        Self::withDefaults(args, 0, i32::MAX, 1)
+    }
+
+    // Subclasses can override the three Java default methods independently.
+    pub(crate) fn withDefaults(
+        args: &rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments<'_>,
+        distance: i32,
+        maxSpan: i32,
+        padding: i32,
+    ) -> HtsResult<Self> {
         let integer = |key, default| args.get(key).map_or(Ok(default), |raw| {
             crate::apply_bqsr_unique_arguments::integer(key, raw)
         });
         Ok(Self {
-            distanceToCombineVariants: integer("combine-variants-distance", 0)?,
-            maxCombinedDistance: integer("max-distance", i32::MAX)?,
-            referenceWindowPadding: integer("ref-padding", 1)?,
+            distanceToCombineVariants: integer("combine-variants-distance", distance)?,
+            maxCombinedDistance: integer("max-distance", maxSpan)?,
+            referenceWindowPadding: integer("ref-padding", padding)?,
         })
     }
 
@@ -49,61 +64,47 @@ pub(crate) fn traverse(
     startsOnly: bool,
     mut apply: impl FnMut(&[Vec<VariantContext>]) -> HtsResult<()>,
 ) -> HtsResult<()> {
-    let mut groups: Vec<_> = readers.iter().map(|_| Vec::new()).collect();
-    let mut previous: Option<&SimpleInterval> = None;
-    for i in 0..intervals.map_or(1, <[SimpleInterval]>::len) {
-        let range = intervals.map(|s| &s[i]);
-        let mut cursors = readers
-            .iter_mut()
-            .map(|reader| {
-                match range {
-                    Some(r) => reader.query(r.getContig(), r.getStart(), r.getEnd()),
-                    None => reader.iterator(),
-                }
-                .map_err(user)
-            })
-            .collect::<HtsResult<Vec<_>>>()?;
-        let next =
-            |cursor: &mut dyn Iterator<Item = std::io::Result<VariantContext>>| -> HtsResult<_> {
-                for item in cursor {
-                    let vc = item.map_err(user)?;
-                    let contig = vc.getContig();
-                    let idx = dictionary.getSequenceIndex(contig);
-                    if idx < 0 {
-                        return Err(user(format!(
-                            "Contig {contig} is not present in the reference dictionary"
-                        )));
+    traverseWithNext(readers, dictionary, intervals, startsOnly, |group, _| apply(group))
+}
+
+// VariantEval needs per-track slices, but the first record in the next
+// group may be from any input. Preserve that record through the callback.
+pub(crate) fn traverseWithNext(
+    readers: &mut [VCFFileReader],
+    dictionary: &SAMSequenceDictionary,
+    intervals: Option<&[SimpleInterval]>,
+    startsOnly: bool,
+    mut apply: impl FnMut(&[Vec<VariantContext>], Option<(usize, &VariantContext)>) -> HtsResult<()>,
+) -> HtsResult<()> {
+    let starts = StartIntervals::new(intervals.filter(|_| startsOnly))?;
+    let mut groups: Vec<Vec<VariantContext>> = readers.iter().map(|_| Vec::new()).collect();
+    let mut populated = Vec::<usize>::new();
+    let (first, additional) = readers.split_first_mut()
+        .ok_or_else(|| user("One or more CloseableIterators must be provided."))?;
+    getMergedIteratorFromDataSources(
+        first, additional, dictionary, intervals.unwrap_or_default(),
+        |driver, vc| {
+            if !starts.isWithinInterval(&vc) {
+                return Ok(());
+            }
+            if let Some(&firstDriver) = populated.first() {
+                let head = &groups[firstDriver][0];
+                if head.getStart() != vc.getStart() || head.getContig() != vc.getContig() {
+                    apply(&groups, Some((driver, &vc)))?;
+                    for index in populated.drain(..) {
+                        groups[index].clear();
                     }
-                    if startsOnly && range.is_some_and(|r| vc.getStart() < r.getStart()) {
-                        continue;
-                    }
-                    if previous.is_some_and(|r| {
-                        r.getContig() == contig
-                            && r.getEnd() >= vc.getStart()
-                            && r.getStart() <= vc.getEnd()
-                    }) {
-                        continue;
-                    }
-                    return Ok(Some(((idx, vc.getStart()), vc)));
-                }
-                Ok(None)
-            };
-        let mut current = cursors
-            .iter_mut()
-            .map(|c| next(c))
-            .collect::<HtsResult<Vec<_>>>()?;
-        while let Some(key) = current.iter().flatten().map(|(k, _)| *k).min() {
-            for ((row, position), cursor) in groups.iter_mut().zip(&mut current).zip(&mut cursors) {
-                row.clear();
-                while position.as_ref().is_some_and(|(k, _)| *k == key) {
-                    let (_, vc) = position.take().ok_or("Missing variant")?;
-                    row.push(vc);
-                    *position = next(cursor)?;
                 }
             }
-            apply(&groups)?;
-        }
-        previous = range;
+            if groups[driver].is_empty() {
+                populated.push(driver);
+            }
+            groups[driver].push(vc);
+            Ok(())
+        },
+    )?;
+    if !populated.is_empty() {
+        apply(&groups, None)?;
     }
     Ok(())
 }

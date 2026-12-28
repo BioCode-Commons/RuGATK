@@ -11,7 +11,9 @@ use crate::{
     depth_per_allele_by_sample_native::{self as ad, AlleleDepths},
     depth_per_sample_hc_native::DepthPerSampleHC,
     failure::{Failure, HtsResult},
-    gatk_vcf_constants::INBREEDING_COEFFICIENT_KEY,
+    gatk_vcf_constants::{
+        AS_INBREEDING_COEFFICIENT_KEY, AS_RAW_RMS_MAPPING_QUALITY_KEY, INBREEDING_COEFFICIENT_KEY,
+    },
     gatk_vcf_constants::{
         EXCESS_HET_KEY, FISHER_STRAND_KEY, QUAL_BY_DEPTH_KEY, RAW_MAPPING_QUALITY_WITH_DEPTH_KEY,
         STRAND_ODDS_RATIO_KEY,
@@ -24,6 +26,7 @@ use crate::{
     rank_sum_test_native::{RankSumTest, RankedReads},
     rms_mapping_quality_native as mq,
     strand_bias_by_sample_native::StrandBiasBySample,
+    strand_bias_utils_native::StrandCounts,
     strand_bias_test_native::{getContingencyTable, getTableFromSamples, StrandTables},
     utils::GaussianSource,
 };
@@ -47,6 +50,59 @@ pub enum GenotypeAnnotation {
     DepthPerAlleleBySample,
     DepthPerSampleHC,
     StrandBiasBySample,
+}
+
+/// One set of INFO and FORMAT annotations for header generation and the
+/// per-event annotation engine. Keep descriptor order in each group.
+pub struct AnnotationPlan {
+    pub(crate) genotypeAnnotations: Vec<GenotypeAnnotation>,
+    pub(crate) infoAnnotations: Vec<InfoFieldAnnotation>,
+}
+
+impl AnnotationPlan {
+    /// Names are already selected, ordered and filtered by the HC plugin
+    /// descriptor, including the GVCF override of the sample SB annotation.
+    pub fn fromResolved(
+        annotations: &[&str],
+        raw: bool,
+        unsupported: impl Fn(&str) -> Failure,
+    ) -> HtsResult<Self> {
+        use GenotypeAnnotation as Format;
+        use InfoFieldAnnotation as Info;
+        if !raw && annotations.iter().any(|&a| {
+            a.starts_with("AS_") && a != "AS_StrandBiasMutectAnnotation"
+        }) {
+            return Err(Failure(2, "Allele-specific annotations are not yet supported in the VCF mode".into()));
+        }
+        let mut info = Vec::new();
+        let mut format = Vec::new();
+        for &a in annotations {
+            match a {
+                "DepthPerAlleleBySample" => format.push(Format::DepthPerAlleleBySample),
+                "DepthPerSampleHC" => format.push(Format::DepthPerSampleHC),
+                "StrandBiasBySample" => format.push(Format::StrandBiasBySample),
+                "BaseQualityRankSumTest" => info.push(Info::BaseQualityRankSumTest),
+                "ChromosomeCounts" => info.push(Info::ChromosomeCounts),
+                "Coverage" => info.push(Info::Coverage),
+                "ExcessHet" => info.push(Info::ExcessHet),
+                "FisherStrand" => info.push(Info::FisherStrand),
+                "InbreedingCoeff" => info.push(Info::InbreedingCoeff),
+                "MappingQualityRankSumTest" => info.push(Info::MappingQualityRankSumTest),
+                "QualByDepth" => info.push(Info::QualByDepth),
+                "RMSMappingQuality" => info.push(Info::RMSMappingQuality),
+                "ReadPosRankSumTest" => info.push(Info::ReadPosRankSumTest),
+                "StrandOddsRatio" => info.push(Info::StrandOddsRatio),
+                _ => {
+                    let Some(&(_, kind)) = crate::as_standard_annotation::MEMBERS.iter()
+                        .find(|(name, _)| *name == a) else {
+                        return Err(unsupported(a));
+                    };
+                    info.push(kind);
+                }
+            }
+        }
+        Ok(Self { genotypeAnnotations: format, infoAnnotations: info })
+    }
 }
 
 /// Rank sums for positions and base qualities additionally need the aligned record.
@@ -146,6 +202,7 @@ impl VariantAnnotatorEngine {
         vc: &VariantContext,
         likelihoods: &ReadEvidence<'_, R>,
         annotations: &[GenotypeAnnotation],
+        mut rawStrands: Option<&mut StrandCounts>,
         warn: &mut impl FnMut(&str),
     ) -> HtsResult<GenotypesContext> {
         let mut genotypes = GenotypesContext::withCapacity(vc.getNSamples()).map_err(failure)?;
@@ -158,8 +215,9 @@ impl VariantAnnotatorEngine {
             let mut gb = GenotypeBuilder::fromGenotype(g);
             // Uncalled samples still see present likelihoods, but none of
             // these genotype annotations looks up a matrix for them.
-            let matrix = if g.isCalled() {
-                likelihoods.likelihoods.matrices[likelihoods.indexOfSample(g.getSampleName())?]
+            let index = g.isCalled().then(|| likelihoods.indexOfSample(g.getSampleName())).transpose()?;
+            let matrix = if let Some(i) = index {
+                likelihoods.likelihoods.matrices[i]
             } else {
                 crate::genotyping_data::SampleMatrix {
                     values: &[],
@@ -180,8 +238,11 @@ impl VariantAnnotatorEngine {
                         g,
                         &mut gb,
                         Some(|| {
-                            likelihoods
-                                .sampleTable(vc, likelihoods.indexOfSample(g.getSampleName())?)
+                            let i = index.ok_or_else(|| failure("Missing sample in read likelihoods"))?;
+                            match rawStrands.as_deref_mut() {
+                                Some(cache) => cache.getStrandCountsFromLikelihoodMap(vc, likelihoods, i),
+                                None => likelihoods.sampleTable(vc, i),
+                            }
                         }),
                         warn,
                     )?,
@@ -208,10 +269,15 @@ impl VariantAnnotatorEngine {
     ) -> HtsResult<VariantContext> {
         use InfoFieldAnnotation as Info;
         likelihoods.validate()?;
+        let mut rawStrands = (useRawAnnotations && infoAnnotations.iter().any(|a| {
+            matches!(a, Info::ASFisherStrand | Info::ASStrandOddsRatio)
+        })).then(|| StrandCounts::new(vc.getAlleles().len(), likelihoods.sampleNames.len()));
         let vc = if genotypeAnnotations.is_empty() {
             vc
         } else {
-            let genotypes = self.annotateGenotypes(&vc, likelihoods, genotypeAnnotations, warn)?;
+            let genotypes = self.annotateGenotypes(
+                &vc, likelihoods, genotypeAnnotations, rawStrands.as_mut(), warn,
+            )?;
             let mut builder = VariantContextBuilder::fromOwnedVariant(vc);
             builder.genotypes(genotypes);
             builder.makeOwned().map_err(failure)?
@@ -223,6 +289,33 @@ impl VariantAnnotatorEngine {
         let genotypes = vc.getGenotypes();
         for (i, &annotation) in infoAnnotations.iter().enumerate() {
             let result = match annotation {
+                Info::ASInbreedingCoeff if useRawAnnotations => {
+                    crate::as_inbreeding_coeff_native::annotate(&vc, math)?
+                        .map(|s| (AS_INBREEDING_COEFFICIENT_KEY, s))
+                }
+                // AS_QualByDepth exposes its final header but has no
+                // read-backed raw data. GenotypeGVCFs computes AS_QUAL.
+                Info::ASQualByDepth if useRawAnnotations => continue,
+                Info::ASRMSMappingQuality if useRawAnnotations => {
+                    if ranked.is_none() && infoAnnotations[i + 1..].iter().any(|a| {
+                        matches!(a, Info::BaseQualityRankSumTest | Info::MappingQualityRankSumTest
+                            | Info::ReadPosRankSumTest) || a.asRankSum().is_some()
+                    }) {
+                        ranked = Some(RankedReads::new(&vc, likelihoods)?);
+                    }
+                    let raw = crate::as_rms_mapping_quality_native::annotateRawDataWithLikelihoods(
+                        &vc, likelihoods, ranked.as_ref(),
+                    )?;
+                    Some((AS_RAW_RMS_MAPPING_QUALITY_KEY, raw))
+                }
+                Info::ASBaseQualityRankSumTest | Info::ASMappingQualityRankSumTest
+                | Info::ASReadPosRankSumTest if useRawAnnotations => {
+                    let test = annotation.asRankSum().expect("allele-specific rank sum");
+                    let raw = crate::as_rank_sum_test_native::annotateRawDataWithLikelihoods(
+                        &vc, likelihoods, &mut ranked, test,
+                    )?;
+                    Some((test.getPrimaryRawKey(), raw))
+                }
                 Info::InbreedingCoeff => {
                     if genotypes.size() < 10 || !vc.isVariant() {
                         if !self.warnedInbreedingCoeff {
@@ -257,13 +350,7 @@ impl VariantAnnotatorEngine {
                         Info::MappingQualityRankSumTest => RankSumTest::MappingQuality,
                         _ => RankSumTest::ReadPosition,
                     };
-                    if ranked.is_none() {
-                        ranked = Some(RankedReads::new(&vc, likelihoods)?);
-                    }
-                    ranked
-                        .as_ref()
-                        .expect("prepared rank sums")
-                        .annotate(&vc, test)?
+                    RankedReads::forSite(&mut ranked, &vc, likelihoods)?.annotate(&vc, test)?
                 }
                 Info::Coverage => coverage_native::annotate(Some(&likelihoods.likelihoods))
                     .map(|s| (VCFConstants::DEPTH_KEY, s)),
@@ -297,6 +384,15 @@ impl VariantAnnotatorEngine {
                         math,
                     )?;
                     (n >= 1).then(|| (EXCESS_HET_KEY, formatFourDecimals(score)))
+                }
+                Info::ASFisherStrand | Info::ASStrandOddsRatio if useRawAnnotations => {
+                    // Identical raw keys. Emit at the first request, and
+                    // never project FORMAT/SB counts back onto the ALTs.
+                    let Some(cache) = rawStrands.take() else { continue };
+                    let value = crate::as_strand_bias_test_native::annotateRawDataWithLikelihoods(
+                        &vc, likelihoods, cache,
+                    )?;
+                    Some((crate::gatk_vcf_constants::AS_SB_TABLE_KEY, value))
                 }
                 Info::FisherStrand | Info::StrandOddsRatio => {
                     if !vc.isVariant() {

@@ -83,101 +83,6 @@ pub struct SamplePileup<'a, R: SampleRead + ?Sized> {
     pub elements: std::borrow::Cow<'a, [PileupElement<'a, R>]>,
 }
 
-#[cfg(feature = "htsjdk-jni")]
-impl<'a, R: SampleRead + ?Sized> ReadPileup<'a, R> {
-    /// Preserve the first encounter order of unique names for Collectors.toSet,
-    /// followed by the JDK HashMap iteration order used by splitBySample.
-    pub fn splitBySample(
-        &self,
-        env: &mut jni::JNIEnv,
-        unknownSampleName: Option<&'a str>,
-    ) -> crate::reference_types::HtsResult<Vec<SamplePileup<'a, R>>> {
-        use crate::{
-            instance_method::invoke,
-            reference_types::{Failure, HtsResult},
-        };
-        use jni::objects::{JObject, JObjectArray, JString};
-        use std::{borrow::Cow, collections::HashMap};
-        let mut indices = HashMap::new();
-        let mut groups: Vec<(Option<&str>, Vec<_>)> = Vec::new();
-        for pe in self.elements {
-            let name = pe.getRead().getSampleName();
-            let index = *indices.entry(name).or_insert_with(|| {
-                groups.push((name, Vec::new()));
-                groups.len() - 1
-            });
-            groups[index].1.push(*pe);
-        }
-        let missing = |pe: &PileupElement<R>| {
-            Failure(2, format!("SAM/BAM/CRAM file (unknown) is malformed: Read {} is missing the read group (RG) tag, which is required by the GATK.  Please use http://gatkforums.broadinstitute.org/discussion/59/companion-utilities-replacereadgroups to fix this problem",pe.getRead().getName()))
-        };
-        if groups.len() == 1 {
-            let (name, elements) = groups.pop().unwrap();
-            let name = name
-                .or(unknownSampleName)
-                .ok_or_else(|| missing(&elements[0]))?;
-            return Ok(vec![SamplePileup {
-                name,
-                elements: Cow::Owned(elements),
-            }]);
-        }
-        env.with_local_frame(24, |env| -> HtsResult<_> {
-            let set = env.new_object("java/util/HashSet", "()V", &[])?;
-            let map = env.new_object("java/util/HashMap", "()V", &[])?;
-            for (name, _) in &groups {
-                let key = env.auto_local(match name {
-                    Some(s) => JObject::from(env.new_string(s)?),
-                    None => JObject::null(),
-                });
-                invoke!(env, &set, "add", "(Ljava/lang/Object;)Z", &[(&*key).into()])?;
-            }
-            let names = JObjectArray::from(
-                invoke!(env, &set, "toArray", "()[Ljava/lang/Object;", &[])?.l()?,
-            );
-            for i in 0..groups.len() as i32 {
-                env.with_local_frame(8, |env| -> HtsResult<()> {
-                    let name = env.get_object_array_element(&names, i)?;
-                    let key = if name.is_null() {
-                        let idx = indices[&None];
-                        let s = unknownSampleName.ok_or_else(|| missing(&groups[idx].1[0]))?;
-                        JObject::from(env.new_string(s)?)
-                    } else {
-                        env.new_local_ref(&name)?
-                    };
-                    invoke!(
-                        env,
-                        &map,
-                        "put",
-                        "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
-                        &[(&key).into(), (&name).into()]
-                    )?;
-                    Ok(())
-                })?;
-            }
-            let values = invoke!(env, &map, "values", "()Ljava/util/Collection;", &[])?.l()?;
-            let order = JObjectArray::from(
-                invoke!(env, &values, "toArray", "()[Ljava/lang/Object;", &[])?.l()?,
-            );
-            let mut result = Vec::new();
-            for i in 0..env.get_array_length(&order)? {
-                let object = env.get_object_array_element(&order, i)?;
-                let key = env.auto_local(JString::from(object));
-                let name: Option<String> = if key.is_null() {
-                    None
-                } else {
-                    Some(env.get_string(&key)?.into())
-                };
-                let (name, els) = &mut groups[indices[&name.as_deref()]];
-                result.push(SamplePileup {
-                    name: name.or(unknownSampleName).unwrap(),
-                    elements: Cow::Owned(std::mem::take(els)),
-                });
-            }
-            Ok(result)
-        })
-    }
-}
-
 /// A single location from ReadPileup(Locatable, Iterable<GATKRead>).
 /// It is deliberately not the LIBS traversal: it does not clip adaptors,
 /// downsample, or drop reads with a deletion at the requested position.
@@ -302,13 +207,14 @@ pub(crate) mod variant {
     }
 }
 
-#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 impl<'a, R: SampleRead + ?Sized> ReadPileup<'a, R> {
     /// Collectors.toSet followed by HashMap.put. Rust's lookup table is used
     /// solely to group borrowed pileup elements. Both iterations over names
     /// use the JDK String bucket order, including a null read-group sample.
     pub fn splitBySample(
         &self,
+        #[cfg(feature = "htsjdk-jni")] _env: &mut jni::JNIEnv,
         unknownSampleName: Option<&'a str>,
     ) -> crate::failure::HtsResult<Vec<SamplePileup<'a, R>>> {
         use crate::failure::Failure;
@@ -348,6 +254,10 @@ impl<'a, R: SampleRead + ?Sized> ReadPileup<'a, R> {
         if groups.is_empty() {
             return Ok(vec![SamplePileup {
                 name: resolve(first_name, first)?,
+                // Keep the owned pileup expected by existing JNI callers.
+                #[cfg(feature = "htsjdk-jni")]
+                elements: Cow::Owned(self.elements.to_vec()),
+                #[cfg(not(feature = "htsjdk-jni"))]
                 elements: Cow::Borrowed(self.elements),
             }]);
         }

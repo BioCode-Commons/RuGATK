@@ -1,5 +1,5 @@
 //! Sequence intake and construction shared by GATK read-threading graphs.
-//! This implementation targets the ReadThreadingGraph branch of the assembler.
+//! Dangling-end alignment and merging share a caller-supplied reference path.
 #![allow(non_snake_case)]
 use crate::base_vertex::GraphContext;
 use crate::{
@@ -465,6 +465,29 @@ impl ReadThreadingGraph {
         minDanglingBranchLength: i32,
         recoverAll: bool,
         minMatchingBases: i32,
+        aligner: impl FnMut(
+            &mut GraphContext,
+            &[u8],
+            &[u8],
+            Parameters,
+            OverhangStrategy,
+        ) -> HtsResult<Alignment>,
+        parameters: Parameters,
+    ) -> HtsResult<()> {
+        self.recoverDanglingTailsWithReferencePath(
+            env, pruneFactor, minDanglingBranchLength, recoverAll, minMatchingBases,
+            aligner, parameters, Self::getReferencePath,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn recoverDanglingTailsWithReferencePath(
+        &mut self,
+        env: &mut GraphContext,
+        pruneFactor: i32,
+        minDanglingBranchLength: i32,
+        recoverAll: bool,
+        minMatchingBases: i32,
         mut aligner: impl FnMut(
             &mut GraphContext,
             &[u8],
@@ -473,6 +496,7 @@ impl ReadThreadingGraph {
             OverhangStrategy,
         ) -> HtsResult<Alignment>,
         parameters: Parameters,
+        path: impl Fn(&Self, usize, bool, Option<usize>) -> Vec<usize>,
     ) -> HtsResult<()> {
         self.validateRecovery("recoverDanglingTails", pruneFactor, minDanglingBranchLength)?;
         for v in 0..self.vertexSet().len() {
@@ -487,11 +511,12 @@ impl ReadThreadingGraph {
                 continue;
             }
             let blocked = self.getHeaviestEdge(self.incomingEdgesOf(alt[1]))?;
+            let reference = path(self, alt[0], false, Some(blocked));
             let chain = self.generateCigarAgainstReferencePath(
                 env,
                 alt,
                 false,
-                Some(blocked),
+                reference,
                 &mut aligner,
                 parameters,
             )?;
@@ -537,6 +562,29 @@ impl ReadThreadingGraph {
         minDanglingBranchLength: i32,
         recoverAll: bool,
         minMatchingBases: i32,
+        aligner: impl FnMut(
+            &mut GraphContext,
+            &[u8],
+            &[u8],
+            Parameters,
+            OverhangStrategy,
+        ) -> HtsResult<Alignment>,
+        parameters: Parameters,
+    ) -> HtsResult<()> {
+        self.recoverDanglingHeadsWithReferencePath(
+            env, pruneFactor, minDanglingBranchLength, recoverAll, minMatchingBases,
+            aligner, parameters, Self::getReferencePath,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn recoverDanglingHeadsWithReferencePath(
+        &mut self,
+        env: &mut GraphContext,
+        pruneFactor: i32,
+        minDanglingBranchLength: i32,
+        recoverAll: bool,
+        minMatchingBases: i32,
         mut aligner: impl FnMut(
             &mut GraphContext,
             &[u8],
@@ -545,6 +593,7 @@ impl ReadThreadingGraph {
             OverhangStrategy,
         ) -> HtsResult<Alignment>,
         parameters: Parameters,
+        path: impl Fn(&Self, usize, bool, Option<usize>) -> Vec<usize>,
     ) -> HtsResult<()> {
         self.validateRecovery("recoverDanglingHeads", pruneFactor, minDanglingBranchLength)?;
         // New sources introduced by extension are not candidates in this pass.
@@ -566,11 +615,12 @@ impl ReadThreadingGraph {
             if self.isRefSink(alt[0]) || alt.len() <= minDanglingBranchLength as usize {
                 continue;
             }
+            let reference = path(self, alt[0], true, None);
             let chain = self.generateCigarAgainstReferencePath(
                 env,
                 alt,
                 true,
-                None,
+                reference,
                 &mut aligner,
                 parameters,
             )?;
@@ -711,7 +761,7 @@ impl ReadThreadingGraph {
         env: &mut GraphContext,
         alt: Vec<usize>,
         upwards: bool,
-        blocked: Option<usize>,
+        reference: Vec<usize>,
         aligner: &mut impl FnMut(
             &mut GraphContext,
             &[u8],
@@ -721,7 +771,6 @@ impl ReadThreadingGraph {
         ) -> HtsResult<Alignment>,
         parameters: Parameters,
     ) -> HtsResult<DanglingChainMergeHelper> {
-        let reference = self.getReferencePath(alt[0], upwards, blocked);
         let refBases = self.getBasesForPath(&reference, upwards)?;
         let altBases = self.getBasesForPath(&alt, upwards)?;
         let mut cigar = aligner(

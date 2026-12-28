@@ -200,6 +200,7 @@ fn calculateKernelApproximationDiagonal(z: &Matrix) -> Vec<f64> {
         })
         .collect()
 }
+#[derive(Default)]
 struct Cost {
     d: f64,
     w: Vec<f64>,
@@ -226,39 +227,65 @@ impl Cost {
         self.v += -2. * dot + diagonal[i];
     }
 }
-fn calculateSegmentCost(start: usize, end: usize, z: &Matrix, diagonal: &[f64]) -> Cost {
+fn calculateSegmentCost(
+    start: usize,
+    end: usize,
+    z: &Matrix,
+    diagonal: &[f64],
+    cost: &mut Cost,
+) -> f64 {
     let n = z.height();
     let row = z.row(start);
-    let mut cost = Cost {
-        d: diagonal[start],
-        w: row.to_vec(),
-        v: api::stream_sum(row.iter().map(|w| w * w)),
-        c: 0.,
-    };
-    let len = if end >= start {
-        end - start + 1
-    } else {
-        n - start + end + 1
-    };
-    for offset in 1..len {
-        cost.add((start + offset) % n, z, diagonal);
+    cost.d = diagonal[start];
+    cost.w.clear();
+    cost.w.extend_from_slice(row);
+    cost.v = api::stream_sum(row.iter().map(|w| w * w));
+    // Traverse the same two ordered ranges as the Java recurrence. The
+    // initial row is already included, also for a one-point segment.
+    let stop = if start <= end { end + 1 } else { n };
+    for i in start + 1..stop {
+        cost.add(i, z, diagonal);
+    }
+    let mut len = stop - start;
+    if start > end {
+        for i in 0..=end {
+            cost.add(i, z, diagonal);
+        }
+        len += end + 1;
     }
     cost.c = cost.d - cost.v / (len as f64);
-    cost
+    cost.c
 }
-fn calculateWindowCosts(z: &Matrix, diag: &[f64], windowSize: usize) -> Vec<f64> {
+
+#[derive(Default)]
+struct WindowScratch {
+    left: Cost,
+    right: Cost,
+    total: Cost,
+    windowCosts: Vec<f64>,
+}
+
+fn calculateWindowCosts(
+    z: &Matrix,
+    diag: &[f64],
+    windowSize: usize,
+    scratch: &mut WindowScratch,
+) {
     let n = z.height();
     let mut start = (n + 1 - windowSize) % n;
     let mut end = windowSize % n;
-    let mut left = calculateSegmentCost(start, 0, z, diag);
-    let mut right = calculateSegmentCost(1, end, z, diag);
-    let mut total = calculateSegmentCost(start, end, z, diag);
-    let mut windowCosts = vec![0.; n];
+    let WindowScratch { left, right, total, windowCosts } = scratch;
+    calculateSegmentCost(start, 0, z, diag, left);
+    calculateSegmentCost(1, end, z, diag, right);
+    calculateSegmentCost(start, end, z, diag, total);
+    windowCosts.resize(n, 0.);
     windowCosts[0] = left.c + right.c - total.c;
     let reciprocal = 1. / (windowSize as f64);
+    let advance = |i: usize| if i + 1 == n { 0 } else { i + 1 };
+    // The final slide rewrites slot zero with its accumulated rounding.
     for center in 0..n {
-        let next = (center + 1) % n;
-        let endNext = (end + 1) % n;
+        let next = advance(center);
+        let endNext = advance(end);
         left.remove(start, z, diag);
         left.add(next, z, diag);
         left.c = left.d - left.v * reciprocal;
@@ -269,10 +296,9 @@ fn calculateWindowCosts(z: &Matrix, diag: &[f64], windowSize: usize) -> Vec<f64>
         total.add(endNext, z, diag);
         total.c = total.d - 0.5 * total.v * reciprocal;
         windowCosts[next] = left.c + right.c - total.c;
-        start = (start + 1) % n;
+        start = advance(start);
         end = endNext;
     }
-    windowCosts
 }
 fn findChangepointCandidates(
     #[cfg(feature = "htsjdk-jni")] env: &mut JNIEnv,
@@ -283,6 +309,7 @@ fn findChangepointCandidates(
 ) -> HtsResult<Vec<usize>> {
     let mut candidates = Vec::new();
     let n = z.height();
+    let mut scratch = WindowScratch::default();
     for &w in windows {
         #[cfg(feature = "htsjdk-jni")]
         log(
@@ -296,7 +323,7 @@ fn findChangepointCandidates(
             log(env,LOGGER,"warn",&format!("Number of points needed to calculate local changepoint costs (2 * window size = {}) exceeds number of data points ({n}).  Local changepoint costs will not be calculated for this window size.",2*w))?;
             continue;
         }
-        let costs = calculateWindowCosts(z, diagonal, w);
+        calculateWindowCosts(z, diagonal, w, &mut scratch);
         #[cfg(feature = "htsjdk-jni")]
         log(
             env,
@@ -304,13 +331,28 @@ fn findChangepointCandidates(
             "debug",
             &format!("Finding local minima of local changepoint costs for window size {w}..."),
         )?;
-        let minima = PersistenceOptimizer::new(&costs).map_err(|msg| Failure(3, msg.into()))?;
+        let minima = PersistenceOptimizer::new(&scratch.windowCosts)
+            .map_err(|msg| Failure(3, msg.into()))?;
+        // ArrayList.remove(Integer.valueOf(index)) removes only the first
+        // occurrence of each endpoint, before truncation to the window limit.
+        let mut first = Some(0);
+        let mut last = Some(n - 1);
         candidates.extend(
             minima
                 .getMinimaIndices()
                 .iter()
                 .copied()
-                .filter(|&i| i != 0 && i != n - 1)
+                .filter(|&i| {
+                    if first == Some(i) {
+                        first = None;
+                        false
+                    } else if last == Some(i) {
+                        last = None;
+                        false
+                    } else {
+                        true
+                    }
+                })
                 .take(max),
         );
     }
@@ -354,20 +396,24 @@ fn selectChangepoints(
         .collect::<Vec<_>>();
     candidates.sort_unstable();
     candidates.dedup();
-    let mut segments = Vec::new();
+    let mut segments = Vec::with_capacity(candidates.len() + 1);
+    // Only the scalar cost survives here. Each recomputation overwrites
+    // every accumulator, including the entire first row of W.
+    let mut scratch = Cost::default();
     let mut start = 0;
     for end in candidates.into_iter().chain(std::iter::once(n - 1)) {
         segments.push(Segment {
             start,
             end,
-            cost: calculateSegmentCost(start, end, z, d).c,
+            cost: calculateSegmentCost(start, end, z, d, &mut scratch),
         });
         start = (end + 1).min(n - 1);
     }
-    let mut totals = vec![api::stream_sum(segments.iter().map(|s| s.cost))];
-    let mut changes = Vec::new();
-    let pairCost = |left: &Segment, right: &Segment| {
-        let merged = calculateSegmentCost(left.start, right.end, z, d).c;
+    let mut totals = Vec::with_capacity(segments.len());
+    totals.push(api::stream_sum(segments.iter().map(|s| s.cost)));
+    let mut changes = Vec::with_capacity(segments.len() - 1);
+    let mut pairCost = |left: &Segment, right: &Segment| {
+        let merged = calculateSegmentCost(left.start, right.end, z, d, &mut scratch);
         (merged, left.cost + right.cost - merged)
     };
     let mut pairs = segments

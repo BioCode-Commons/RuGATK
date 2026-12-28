@@ -22,11 +22,23 @@ pub struct Sample {
     pub pl: Vec<i32>,
 }
 
+#[derive(Default)]
 pub struct Merged {
     pub(crate) additional_info: AdditionalInfo,
     pub reference: Vec<u8>,
     pub alternates: Vec<Vec<u8>>,
     pub samples: Vec<Sample>,
+}
+
+// One workspace per active scan. The borrowed result is valid through the
+// synchronous VCF or BCF writer call. There are no pointers into prior calls.
+#[derive(Default)]
+pub(crate) struct MergeScratch {
+    merged: Merged,
+    forward: Vec<usize>,
+    ends: Vec<usize>,
+    reverse: Vec<usize>,
+    non_ref: Option<Vec<u8>>,
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -63,7 +75,8 @@ impl Site<'_> {
     /// For a spanning deletion the selected allele always maps to '*'.
     /// Likelihoods select its sample index, which is not part of this result.
     pub fn merged_alternates(&self) -> io::Result<(usize, Vec<Vec<u8>>)> {
-        let reference = merge_reference_allele(self.calls, self.start)?;
+        let mut reference = Vec::new();
+        merge_reference_allele(self.calls, self.start, &mut reference)?;
         let mut alternates = Vec::new();
         let mut forward = Vec::new();
         let mut has_non_ref = false;
@@ -120,8 +133,9 @@ pub fn spanning(call: &Call, pos: i64) -> bool {
     call.start < pos && contains_deletion_or_mnv(call)
 }
 
-fn merge_reference_allele(calls: &[Option<Call>], pos: i64) -> io::Result<Vec<u8>> {
-    let mut merged = vec![b'N'];
+fn merge_reference_allele(calls: &[Option<Call>], pos: i64, merged: &mut Vec<u8>) -> io::Result<()> {
+    merged.clear();
+    merged.push(b'N');
     for call in calls.iter().flatten() {
         let reference = call.field(REF);
         if reference.is_empty() {
@@ -138,7 +152,7 @@ fn merge_reference_allele(calls: &[Option<Call>], pos: i64) -> io::Result<Vec<u8
             merged.extend_from_slice(&reference[len..]);
         }
     }
-    Ok(merged)
+    Ok(())
 }
 
 // Variable-length integer fields are invalid if every element is a
@@ -305,12 +319,13 @@ fn remap_data_based_on_genotype(
     reverse: &[usize],
     ploidy: usize,
     max_genotypes: usize,
-) -> Vec<i32> {
+    out: &mut Vec<i32>,
+) {
     let Some(count) = genotype_count(reverse.len() - 1, ploidy).filter(|&n| n <= max_genotypes)
     else {
-        return Vec::new();
+        return;
     };
-    let mut out = Vec::with_capacity(count);
+    out.reserve(count);
     match ploidy {
         // The upstream zero-ploidy remapper leaves the resized copy intact.
         0 => out.push(element(pl, 0).unwrap_or(MISSING)),
@@ -352,7 +367,6 @@ fn remap_data_based_on_genotype(
             }
         }
     }
-    out
 }
 
 pub fn merge(
@@ -362,30 +376,40 @@ pub fn merge(
     max_alt: usize,
     max_genotypes: usize,
 ) -> io::Result<Merged> {
-    merge_with_fields(calls, pos, base, max_alt, max_genotypes, &[])
+    let mut scratch = MergeScratch::default();
+    merge_with_fields(calls, pos, base, max_alt, max_genotypes, &[], &mut scratch)?;
+    Ok(scratch.merged)
 }
 
-pub(crate) fn merge_with_fields(
+pub(crate) fn merge_with_fields<'a>(
     calls: &[Option<Call>],
     pos: i64,
     base: impl FnOnce() -> io::Result<u8>,
     max_alt: usize,
     max_genotypes: usize,
     extra: &[InfoField],
-) -> io::Result<Merged> {
-    let mut reference = merge_reference_allele(calls, pos)?;
-    let mut alternates = Vec::new();
+    scratch: &'a mut MergeScratch,
+) -> io::Result<&'a Merged> {
+    let MergeScratch { merged, forward, ends, reverse, non_ref } = scratch;
+    let Merged { reference, alternates, samples, additional_info } = merged;
+    merge_reference_allele(calls, pos, reference)?;
+    if alternates.last().is_some_and(|a| a.as_slice() == NON_REF) {
+        *non_ref = alternates.pop();
+    }
+    alternates.clear();
     let mut has_non_ref = false;
-    let mut forward = Vec::with_capacity(calls.len().saturating_mul(2));
-    let mut ends = Vec::with_capacity(calls.len());
+    forward.clear();
+    forward.reserve(calls.len().saturating_mul(2));
+    ends.clear();
+    ends.reserve(calls.len());
     for call in calls {
         if let Some(call) = call {
-            has_non_ref |= merge_alt_alleles(call, pos, &reference, &mut alternates, &mut forward)?;
+            has_non_ref |= merge_alt_alleles(call, pos, reference, alternates, forward)?;
         }
         ends.push(forward.len());
     }
     if has_non_ref {
-        alternates.push(NON_REF.to_vec());
+        alternates.push(non_ref.take().unwrap_or_else(|| NON_REF.to_vec()));
     }
     let last = alternates.len();
     if last > i32::MAX as usize || last == 0 {
@@ -398,21 +422,24 @@ pub(crate) fn merge_with_fields(
             reference[0] = base;
         }
     }
-    let mut samples = Vec::with_capacity(calls.len());
-    let mut reverse = vec![UNMAPPED; last + 1];
+    samples.resize_with(calls.len(), Sample::default);
+    reverse.resize(last + 1, UNMAPPED);
     let mut combined = CombinedInfo::new(extra);
     let mut start = 0;
-    for (call, end) in calls.iter().zip(ends) {
+    for ((call, &end), sample) in calls.iter().zip(ends.iter()).zip(samples.iter_mut()) {
         let map = &forward[start..end];
         start = end;
+        // A missing call or suppressed PL must not inherit any previous
+        // field. Keep the allocations, including for a row absent here.
+        sample.gt.clear();
+        sample.ad.clear();
+        sample.pl.clear();
         let Some(call) = call else {
-            samples.push(Sample::default());
             continue;
         };
         let gt = vector(call, GT)?;
         let ad = vector(call, AD)?;
         let pl = vector(call, PL)?;
-        let mut sample = Sample::default();
         let fallback = map.iter().rposition(|&n| n == LAST);
         if !gt.is_empty() {
             sample.gt.extend(call.ints(GT));
@@ -431,10 +458,10 @@ pub(crate) fn merge_with_fields(
                 }
             }
             if have_info {
-                combined.add(call, &reverse, fallback)?;
+                combined.add(call, reverse, fallback)?;
             }
             if let Some(source) = fallback {
-                for index in &mut reverse {
+                for index in reverse.iter_mut() {
                     if *index == UNMAPPED {
                         *index = source;
                     }
@@ -456,11 +483,12 @@ pub(crate) fn merge_with_fields(
                     .extend(reverse.iter().map(|&i| element(ad, i).unwrap_or(MISSING)));
             }
             if !pl.is_empty() && last <= max_alt {
-                sample.pl = remap_data_based_on_genotype(
+                remap_data_based_on_genotype(
                     pl,
-                    &reverse,
+                    reverse,
                     sample.gt.len().div_ceil(2),
                     max_genotypes,
+                    &mut sample.pl,
                 );
             }
         }
@@ -471,12 +499,7 @@ pub(crate) fn merge_with_fields(
                 *allele = if i % 2 == 0 { -1 } else { 0 };
             }
         }
-        samples.push(sample);
     }
-    Ok(Merged {
-        additional_info: combined.finish(),
-        reference,
-        alternates,
-        samples,
-    })
+    *additional_info = combined.finish();
+    Ok(merged)
 }

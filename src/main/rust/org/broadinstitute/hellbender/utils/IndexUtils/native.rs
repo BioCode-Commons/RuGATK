@@ -10,6 +10,13 @@ use ruhtsjdk::htsjdk::{
 };
 use std::path::Path;
 
+// IndexUtils.getSamSequenceDictionaryFromIndex returns null if there
+// are no names. An empty dictionary would enter feature validation.
+fn getSamSequenceDictionaryFromIndex(index: &impl Index) -> HtsResult<Option<SAMSequenceDictionary>> {
+    let dictionary = FeatureWalker::indexDictionary(index)?;
+    Ok((!dictionary.isEmpty()).then_some(dictionary))
+}
+
 pub(crate) fn createSequenceDictionaryFromFeatureIndex(
     path: &Path,
     uri: &str,
@@ -21,14 +28,14 @@ pub(crate) fn createSequenceDictionaryFromFeatureIndex(
     if Path::new(&tribble).try_exists().map_err(user)? {
         let index = IndexFactory::loadIndex(&tribble).map_err(user)?;
         if index.isCurrentVersion() {
-            return FeatureWalker::indexDictionary(&index).map(Some);
+            return getSamSequenceDictionaryFromIndex(&index);
         }
     }
     let tabix = format!("{}.tbi", path.display());
     if Path::new(&tabix).try_exists().map_err(user)? {
         let index = TabixIndex::fromPath(tabix).map_err(user)?;
         if index.isCurrentVersion() {
-            return FeatureWalker::indexDictionary(&index).map(Some);
+            return getSamSequenceDictionaryFromIndex(&index);
         }
     }
     Ok(None)

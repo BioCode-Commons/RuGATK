@@ -3,14 +3,13 @@
 #![allow(non_snake_case)]
 use crate::{
     failure::{Failure, HtsResult},
-    read_headers_native,
+    read_headers_native::{self, HeaderOutput},
 };
 use ruhtsjdk::htsjdk::{
-    io::{HtsPath, IOPath},
     samtools::SAMFileHeader,
     tribble::gff::Gff3Writer,
 };
-use rupicard_barclay::argparser::command_line_argument_parser::ArgumentSpec;
+use rupicard_barclay::argparser::command_line_argument_parser::{ArgumentSpec, ParsedArguments};
 use std::{collections::HashSet, ffi::OsString, fmt::Display, io::Write, process::ExitCode};
 
 fn user_error(reason: impl Display) -> Failure {
@@ -26,7 +25,7 @@ pub(crate) fn urlEncode(sample: &str) -> String {
     Gff3Writer::encodeString(sample).replace(' ', "+")
 }
 
-fn onTraversalStart(header: &SAMFileHeader, output: &str, encode: bool) -> HtsResult<()> {
+fn onTraversalStart(header: &SAMFileHeader, output: &HeaderOutput<'_>, encode: bool) -> HtsResult<()> {
     let groups = header.getReadGroups();
     if groups.is_empty() {
         return Err(user_error(
@@ -41,10 +40,7 @@ fn onTraversalStart(header: &SAMFileHeader, output: &str, encode: bool) -> HtsRe
         .collect::<Vec<_>>();
     // Match the side effect of opening/truncating the file before mapping
     // names. A missing SM and an empty string have different semantics.
-    let target = HtsPath::new(output).map_err(user_error)?;
-    let mut stream = target
-        .getOutputStream()
-        .map_err(|e| runtime(format!("{}: {}", e.className(), e.getMessage())))?;
+    let mut stream = output.getOutputStream("outputSampleNameFile")?;
     let mut text = String::new();
     for (i, name) in names.into_iter().enumerate() {
         if i != 0 {
@@ -63,9 +59,17 @@ fn onTraversalStart(header: &SAMFileHeader, output: &str, encode: bool) -> HtsRe
         .map_err(|_| user_error(format!("Could not write to output file {output}.")))
 }
 
+const EXTRA: &[ArgumentSpec<'static>] =
+    &[ArgumentSpec::new("use-url-encoding", "encode", true, false)];
+
+fn apply(header: &SAMFileHeader, output: &HeaderOutput<'_>, args: &ParsedArguments<'_>) -> HtsResult<()> {
+    onTraversalStart(header, output, args.get("use-url-encoding") == Some("true"))
+}
+
+pub(crate) fn execute(args: &[String]) -> HtsResult<()> {
+    read_headers_native::execute(args, EXTRA, apply)
+}
+
 pub(crate) fn run_os(argv: &[OsString]) -> ExitCode {
-    let extra = [ArgumentSpec::new("use-url-encoding", "encode", true, false)];
-    read_headers_native::run_os(argv, &extra, |header, output, args| {
-        onTraversalStart(header, output, args.get("use-url-encoding") == Some("true"))
-    })
+    read_headers_native::run_os(argv, EXTRA, apply)
 }

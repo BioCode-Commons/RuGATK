@@ -99,7 +99,24 @@ pub fn getContingencyTable(
     alleles: &[ruhtsjdk::htsjdk::variant::variantcontext::Allele],
     likelihoods: crate::genotyping_data::SampleMatrix<'_>,
     isNaturalLog: bool,
+    isReverseStrand: impl FnMut(usize) -> HtsResult<bool>,
+) -> HtsResult<[i32; 4]> {
+    getContingencyTableWithAlleles(
+        vc, alleles, likelihoods, isNaturalLog, isReverseStrand, |_, _, _| {},
+    )
+}
+
+/// FORMAT/SB and AS_SB_TABLE select the same informative evidence on
+/// the complete matrix. Report the matching VC slot before collapsing
+/// all alternate alleles into one pair of strand counts for FORMAT/SB.
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+pub(crate) fn getContingencyTableWithAlleles(
+    vc: &ruhtsjdk::htsjdk::variant::variantcontext::VariantContext,
+    alleles: &[ruhtsjdk::htsjdk::variant::variantcontext::Allele],
+    likelihoods: crate::genotyping_data::SampleMatrix<'_>,
+    isNaturalLog: bool,
     mut isReverseStrand: impl FnMut(usize) -> HtsResult<bool>,
+    mut observe: impl FnMut(&ruhtsjdk::htsjdk::variant::variantcontext::Allele, usize, usize),
 ) -> HtsResult<[i32; 4]> {
     use crate::{
         allele_likelihoods_native::bestAllelesBreakingTies, likelihood_matrix::LikelihoodMatrix,
@@ -125,15 +142,17 @@ pub fn getContingencyTable(
             continue;
         }
         let allele = &alleles[ba.allele.expect("an informative read has an allele")];
-        let offset = if allele.equalsWithReferenceState(vc.getReference(), true) {
+        let slot = if allele.equalsWithReferenceState(vc.getReference(), true) {
             0
-        } else if vc.getAlternateAlleles().contains(allele) {
-            2
+        } else if let Some(alt) = vc.getAlternateAlleles().iter().position(|a| a == allele) {
+            alt + 1
         } else {
             continue;
         };
-        let index = offset + usize::from(isReverseStrand(i)?);
+        let strand = usize::from(isReverseStrand(i)?);
+        let index = if slot == 0 { strand } else { 2 + strand };
         sampleTable[index] = sampleTable[index].wrapping_add(1);
+        observe(allele, slot, strand);
     }
     Ok(sampleTable)
 }

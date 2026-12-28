@@ -31,6 +31,18 @@ pub struct SvType {
 }
 
 impl SvType {
+    pub const NO_APPLICABLE_END: i32 = -1;
+    pub const NO_APPLICABLE_LEN: i32 = -1;
+
+    pub fn makeLocationString(chr1: &str, pos1: i32, chr2: &str, pos2: i32) -> String {
+        let sep = crate::gatksv_vcf_constants::INTERVAL_VARIANT_ID_FIELD_SEPARATOR;
+        if chr1 == chr2 {
+            format!("{chr1}{sep}{pos1}{sep}{pos2}")
+        } else {
+            format!("{chr1}{sep}{pos1}{sep}{chr2}{sep}{pos2}")
+        }
+    }
+
     pub fn getBasicInformation(&self) -> VariantContextBuilder {
         let mut builder = VariantContextBuilder::new();
         let stop = if self.hasApplicableEnd() { self.variantStop } else { self.variantStart };

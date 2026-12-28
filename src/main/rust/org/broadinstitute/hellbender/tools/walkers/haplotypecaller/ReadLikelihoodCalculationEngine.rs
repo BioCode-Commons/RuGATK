@@ -5,6 +5,38 @@ use crate::tandem_utils::findNumberOfRepetitions;
 pub const MAX_STR_UNIT_LENGTH: usize = 8;
 pub const MAX_REPEAT_LENGTH: usize = 20;
 
+// The maximum motif length is fixed by the upstream PCR model. Keep
+// the comparisons fixed-size so this per-base search needs no generic
+// slice comparison for each of the eight candidates.
+#[inline]
+fn repeated<const N: usize>(bases: &[u8]) -> bool {
+    bases.len() >= 2 * N && bases[..N] == bases[N..2 * N]
+}
+
+#[inline]
+fn forwardUnitLength(right: &[u8]) -> usize {
+    const _: () = assert!(MAX_STR_UNIT_LENGTH == 8);
+    if right.len() < 4 || right[0] == right[1] {
+        1
+    } else if repeated::<2>(right) {
+        2
+    } else if repeated::<3>(right) {
+        3
+    } else if repeated::<4>(right) {
+        4
+    } else if repeated::<5>(right) {
+        5
+    } else if repeated::<6>(right) {
+        6
+    } else if repeated::<7>(right) {
+        7
+    } else if repeated::<8>(right) {
+        8
+    } else {
+        1
+    }
+}
+
 /// Return the shortest repeated motif and its capped count at a read boundary.
 /// At an internal boundary the forward motif determines the backward count,
 /// even if a different motif repeats on the left.
@@ -16,19 +48,25 @@ pub fn findTandemRepeatUnits(readBases: &[u8], offset: usize) -> (&[u8], usize) 
         // the units match, Java already counted it, and otherwise Java
         // recomputes it. In the one-base fallback, both counts are one
         // when the corresponding side has no repeated unit.
-        let mut unit = &right[..1];
-        let mut forward = 1;
-        // The first copy is the candidate itself. Only a second complete
-        // copy can select this length, so longer candidates cannot win.
-        for len in 1..=MAX_STR_UNIT_LENGTH.min(right.len() / 2) {
-            if right[0] == right[len] && right[1..len] == right[len + 1..2 * len] {
-                unit = &right[..len];
-                forward = 2 + findNumberOfRepetitions(unit, &right[2 * len..], true) as usize;
-                break;
-            }
+        let len = forwardUnitLength(right);
+        let unit = &right[..len];
+        // No count beyond the cap can change the selected motif or
+        // returned count. Scan one-byte runs without variable-width chunks.
+        if len == 1 {
+            let base = right[0];
+            let forward = right.iter().take(MAX_REPEAT_LENGTH)
+                .take_while(|&&b| b == base).count();
+            let backward = left.iter().rev().take(MAX_REPEAT_LENGTH - forward)
+                .take_while(|&&b| b == base).count();
+            return (unit, forward + backward);
         }
-        let backward = findNumberOfRepetitions(unit, left, false) as usize;
-        return (unit, (backward + forward).min(MAX_REPEAT_LENGTH));
+        // Two full copies selected this motif. On the left only a suffix
+        // of complete copies can contribute to the backward count.
+        let end = right.len().min(MAX_REPEAT_LENGTH * len);
+        let forward = 2 + findNumberOfRepetitions(unit, &right[2 * len..end], true) as usize;
+        let start = left.len().saturating_sub((MAX_REPEAT_LENGTH - forward) * len);
+        let backward = findNumberOfRepetitions(unit, &left[start..], false) as usize;
+        return (unit, forward + backward);
     }
     // At the final base there is no forward unit. Preserve the original
     // backward-only search and its shortest-motif tie break.

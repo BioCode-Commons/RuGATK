@@ -6,7 +6,9 @@ use crate::{
     },
     failure::{Failure, HtsResult},
     gatk_tool_native::sequences,
-    read_walker_native::{library, mapped, Filter, Predicate, ReadsPathDataSource},
+    read_walker_native::{
+        library, mapped, sam::{resolveReadFilters, ResolvedReadFilters}, Predicate, ReadsPathDataSource,
+    },
     reference_context_native::ReferenceContext,
     required_interval_argument_collection::RequiredIntervalArgumentCollection,
     sequence_dictionary_utils::validateDictionaries,
@@ -59,96 +61,47 @@ fn runtime(err: impl ToString) -> Failure {
     Failure(3, err.to_string())
 }
 
-pub(crate) fn getDefaultReadFilters<'a>(
-    args: &'a ParsedArguments<'_>,
-) -> HtsResult<Vec<Predicate<'a>>> {
-    library::validate(args, true)?;
-    let minimum = integer(
-        args,
-        "minimum-mapping-quality",
-        DEFAULT_MINIMUM_MAPPING_QUALITY,
-    )?;
-    let maximum = integer(args, "maximum-mapping-quality", i32::MAX)?;
-    let defaults = [
+// CollectAllelicCounts inherits a second MappedReadFilter from LocusWalker.
+// The descriptor retains one filter for each name, in first-seen order.
+pub(crate) fn resolveDefaultReadFilters(
+    args: &ParsedArguments<'_>, required: &[&str],
+) -> HtsResult<ResolvedReadFilters> {
+    const DEFAULTS: &[&str] = &[
         "WellformedReadFilter",
         "MappedReadFilter",
         "NonZeroReferenceLengthAlignmentReadFilter",
         "NotDuplicateReadFilter",
         "MappingQualityReadFilter",
     ];
-    // GATKReadFilterPluginDescriptor.validateAndResolvePlugins, scoped to
-    // this tool's defaults. Re-enabling a default should not apply it twice.
-    let disabled = args.values("disable-read-filter");
-    let requested = args.values("read-filter");
-    let inverted = args.values("inverted-read-filter");
-    let no_defaults = args.get("disable-tool-default-read-filters") == Some("true");
-    let is_default = |name: &str| defaults.contains(&name);
-    for (names, action) in [(requested, "enabled"), (disabled, "disabled")] {
-        for (i, name) in names.iter().enumerate() {
-            if names[..i].contains(name) {
-                return Err(Failure(1, format!("Illegal argument value: The read filter(s) are {action} more than once: {name}")));
+    let (filters, ()) = resolveReadFilters(args, DEFAULTS, DEFAULT_MINIMUM_MAPPING_QUALITY, None, || {
+        // GATKTool and GATKSparkTool declare their inherited fields in
+        // different orders. A null scalar was present, an empty list was not.
+        for &name in required {
+            if args.get(name).is_none() {
+                return Err(Failure(1, format!(
+                    "Argument {name} was missing: Argument '{name}' is required"
+                )));
             }
         }
-    }
-    if let Some(name) = requested
-        .iter()
-        .chain(inverted)
-        .find(|n| disabled.contains(n))
-    {
-        return Err(Failure(
-            1,
-            format!("The read filter(s): {name} are both enabled and disabled"),
-        ));
-    }
-    if requested.iter().any(|n| inverted.contains(n)) {
-        // The original prints the previously computed, empty disabled intersection.
-        return Err(Failure(
-            1,
-            "The read filter(s):  are both enabled and inverted".into(),
-        ));
-    }
-    for name in disabled.iter().filter(|n| !is_default(n)) {
-        Filter::parse(name, args, minimum, maximum)?;
-        eprintln!("WARN  GATKReadFilterPluginDescriptor - Disabled filter ({name}) is not enabled by this tool");
-    }
-    for name in requested.iter().filter(|n| is_default(n)) {
-        eprintln!("WARN  GATKReadFilterPluginDescriptor - Redundant enabled filter ({name}) is enabled for this tool by default");
-    }
-    if !no_defaults {
-        if let Some(name) = inverted.iter().find(|n| is_default(n)) {
-            return Err(Failure(1, format!("The read filter(s): [{name}] exist as tool default filters and were inverted, disable tool default read filters in order to use this filter")));
-        }
-    }
-    if disabled.iter().any(|n| n == "MappingQualityReadFilter") {
-        eprintln!("WARN  GATKReadFilterPluginDescriptor - Values were supplied for (MappingQualityReadFilter) that is also disabled");
-    }
-    let mut filters = Vec::new();
-    for name in defaults {
-        if !no_defaults && !disabled.iter().any(|n| n == name) {
-            filters.push(Predicate::new(
-                name,
-                Filter::parse(name, args, minimum, maximum)?,
-                false,
-            ));
-        }
-    }
-    for name in requested {
-        if no_defaults || !is_default(name) {
-            filters.push(Predicate::new(
-                name,
-                Filter::parse(name, args, minimum, maximum)?,
-                false,
-            ));
-        }
-    }
-    for name in inverted {
-        filters.push(Predicate::new(
-            name,
-            Filter::parse(name, args, minimum, maximum)?,
-            true,
-        ));
-    }
+        Ok(())
+    })?;
     Ok(filters)
+}
+
+pub(crate) fn getDefaultReadFilters<'a>(
+    args: &'a ParsedArguments<'_>,
+) -> HtsResult<Vec<Predicate<'a>>> {
+    resolveDefaultReadFilters(args, &["output", "intervals", "input"])?.predicates(args)
+}
+
+// The File scalar satisfies Barclay's presence check even when cleared.
+// Validate at the original validateOutputFiles call, before any output.
+pub(crate) fn countOutput<'a>(args: &'a ParsedArguments<'_>) -> HtsResult<&'a Path> {
+    match args.get("output") {
+        None => Err(Failure(1, "Argument output was missing: Argument 'output' is required".into())),
+        Some("null") => Err(illegalArgument("Null object is not allowed here.")),
+        Some(output) => Ok(Path::new(output)),
+    }
 }
 
 /// The detector is scoped to the current contig. The input ranges are already
@@ -267,19 +220,17 @@ impl CollectReadCounts {
 
 fn run(args: &ParsedArguments) -> HtsResult<()> {
     let hdf5 = match args.get(FORMAT_LONG_NAME).unwrap_or("HDF5") {
-        "TSV" => false,
+        "TSV" | "null" => false,
         "HDF5" => true,
         value => return Err(Failure(1, format!(
             "Argument format has a bad value: {value}. '{value}' is not a valid value for Format. Allowed values are Possible values: {{TSV, HDF5}} "
         ))),
     };
-    let output = Path::new(
-        args.get("output")
-            .ok_or("Argument output was missing: Argument 'output' is required")?,
-    );
     let mut filters = getDefaultReadFilters(args)?;
+    crate::command_line_program_native::checkTempDir(args.get("tmp-dir"))?;
     let spec = args
         .get("reference")
+        .filter(|v| *v != "null" || args.tags("reference").first().is_some_and(Option::is_some))
         .map(HtsPath::new)
         .transpose()
         .map_err(user)?;
@@ -331,6 +282,7 @@ fn run(args: &ParsedArguments) -> HtsResult<()> {
         integer(args, "interval-padding", 0)?,
         args.get("interval-merging-rule").unwrap_or("ALL"),
     )?;
+    let output = countOutput(args)?;
     validateOutputFiles(&[output])?;
     let sample = SimpleSampleMetadata::fromHeader(header)?;
     let mut tool = CollectReadCounts::onTraversalStart(intervals);
@@ -352,25 +304,45 @@ fn run(args: &ParsedArguments) -> HtsResult<()> {
     )
 }
 
-fn instanceMain(args: &[impl AsRef<OsStr>]) -> HtsResult<()> {
-    let raw = args
-        .iter()
-        .map(|arg| {
-            arg.as_ref()
-                .to_str()
-                .map(str::to_owned)
-                .ok_or("Invalid UTF-8 argument")
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut specs = FIELDS.to_vec();
+// The parser normally checks required fields before the caller can resolve
+// plugins. Keep its binding-time error for null collection operands, including
+// those in response files. A tagged path called "null" remains a real input.
+pub(crate) fn runWithReadFilters(
+    args: &[impl AsRef<OsStr>],
+    mut specs: Vec<Spec<'static>>,
+    run: impl FnOnce(&ParsedArguments<'_>) -> HtsResult<()>,
+) -> HtsResult<()> {
+    let mut bindCollections = false;
+    let mut raw = Vec::with_capacity(args.len());
+    for arg in args {
+        let value = arg.as_ref().to_str().ok_or("Invalid UTF-8 argument")?;
+        bindCollections |= matches!(value, "null" | "-arguments_file" | "--arguments_file");
+        raw.push(value.to_owned());
+    }
     specs.extend(library::ARGUMENTS.iter().map(|(spec, _)| *spec));
+    for spec in &mut specs {
+        if matches!(spec.name, "input" | "intervals" | "output" | "reference") {
+            spec.required &= spec.collection && bindCollections;
+        }
+    }
+    match CommandLineArgumentParser::new(&specs).parseArguments(&raw) {
+        Ok(parsed) => return run(&parsed),
+        Err(e) if bindCollections && e.class_name.ends_with("$MissingArgument") => {}
+        Err(e) => return Err(Failure(1, e.message)),
+    }
+    // Only an absent or empty required collection can reach this path.
+    // An explicit null in a required collection has already failed above.
+    for spec in &mut specs {
+        if matches!(spec.name, "input" | "intervals") {
+            spec.required = false;
+        }
+    }
     let parsed = CommandLineArgumentParser::new(&specs)
         .parseArguments(&raw)
         .map_err(|e| Failure(1, e.message))?;
-    crate::command_line_program_native::checkTempDir(parsed.get("tmp-dir"))?;
     run(&parsed)
 }
 
 pub fn run_os(args: &[impl AsRef<OsStr>]) -> ExitCode {
-    report(instanceMain(args))
+    report(runWithReadFilters(args, FIELDS.to_vec(), run))
 }

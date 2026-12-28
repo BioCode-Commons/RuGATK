@@ -43,6 +43,62 @@ pub(crate) fn changeEvidenceRecords<R: std::borrow::Borrow<SAMRecord>>(
     evidenceReplacements: Vec<Vec<(usize, SAMRecord)>>,
     own: impl Fn(SAMRecord) -> R,
 ) -> HtsResult<()> {
+    changeEvidenceRecordsWithAliases(samples, reads, evidenceReplacements, own, None)
+}
+
+type ReadPosition = (usize, usize);
+
+/// Java installs the same replacement object for equal keys. Retain the
+/// last active column as the owner, so its last AR assignment wins. Only
+/// extra copies need an entry, and only BAM-out observes their tag writes.
+#[derive(Default)]
+pub(crate) struct EvidenceAliases {
+    copies: Vec<(ReadPosition, ReadPosition)>,
+}
+
+impl EvidenceAliases {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.copies.is_empty()
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (ReadPosition, ReadPosition)> + '_ {
+        self.copies.iter().copied()
+    }
+
+    pub(crate) fn owner(&self, position: ReadPosition) -> ReadPosition {
+        self.copies.binary_search_by_key(&position, |&(key, _)| key)
+            .map_or(position, |index| self.copies[index].1)
+    }
+
+    fn record(
+        &mut self,
+        samples: &[SampleEvidenceLikelihoods],
+        position: ReadPosition,
+        mut last: usize,
+    ) {
+        // last is relative to the start of this sample. A key may span
+        // sample boundaries, including empty intervening groups.
+        for (s, sample) in samples.iter().enumerate().skip(position.0) {
+            let ids = sample.evidence();
+            if let Some(&id) = ids.get(last) {
+                if position != (s, id) {
+                    self.copies.push((position, (s, id)));
+                }
+                return;
+            }
+            last -= ids.len();
+        }
+        unreachable!("last column comes from the same evidence list")
+    }
+}
+
+pub(crate) fn changeEvidenceRecordsWithAliases<R: std::borrow::Borrow<SAMRecord>>(
+    samples: &[SampleEvidenceLikelihoods],
+    reads: &mut [&mut [R]],
+    evidenceReplacements: Vec<Vec<(usize, SAMRecord)>>,
+    own: impl Fn(SAMRecord) -> R,
+    mut aliases: Option<&mut EvidenceAliases>,
+) -> HtsResult<()> {
     if samples.len() != reads.len() || samples.len() != evidenceReplacements.len() {
         return Err(internal("Read and likelihood sample counts differ"));
     }
@@ -80,13 +136,22 @@ pub(crate) fn changeEvidenceRecords<R: std::borrow::Borrow<SAMRecord>>(
             slots[key.first] = slots[i].take();
         }
     }
+    if let Some(out) = aliases.as_deref_mut() {
+        out.copies.clear();
+    }
     let mut i = 0;
-    for (sample, group) in samples.iter().zip(reads.iter_mut()) {
+    for (s, (sample, group)) in samples.iter().zip(reads.iter_mut()).enumerate() {
+        let start = i;
         for &id in sample.evidence() {
             let first = keys[i].first;
             let replacement = if latest[first] == i {
                 slots[first].take()
             } else {
+                if let Some(out) = aliases.as_deref_mut() {
+                    if slots[first].is_some() {
+                        out.record(samples, (s, id), latest[first] - start);
+                    }
+                }
                 slots[first].clone()
             };
             if let Some(read) = replacement {
@@ -94,6 +159,12 @@ pub(crate) fn changeEvidenceRecords<R: std::borrow::Borrow<SAMRecord>>(
             }
             i += 1;
         }
+    }
+    if let Some(out) = aliases {
+        // HC columns already follow read order. Also accept explicit
+        // evidence lists with repeated or reordered read IDs.
+        out.copies.sort_unstable_by_key(|&(key, _)| key);
+        out.copies.dedup();
     }
     Ok(())
 }

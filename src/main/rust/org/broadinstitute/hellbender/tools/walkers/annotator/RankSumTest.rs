@@ -89,6 +89,25 @@ impl RankSumTest {
         likelihoods: &Likelihoods,
     ) -> HtsResult<(Vec<f64>, Vec<f64>)> {
         let (mut reference, mut alternate) = (vec![], vec![]);
+        self.forEachUsableValue(env, vc, likelihoods, |row, value| {
+            if Some(row) == likelihoods.reference {
+                reference.push(value);
+            } else if vc.allele_rows.contains(&row) {
+                alternate.push(value);
+            }
+        })?;
+        Ok((reference, alternate))
+    }
+
+    /// Standard rank sums pool alternate reads. The raw AS annotations
+    /// retain the matrix row until the final projection into VC order.
+    pub(crate) fn forEachUsableValue(
+        self,
+        env: &mut JNIEnv,
+        vc: &Variant,
+        likelihoods: &Likelihoods,
+        mut visit: impl FnMut(usize, f64),
+    ) -> HtsResult<()> {
         for sample in likelihoods.samples {
             let matrix = sample.likelihoods;
             if matrix.numberOfAlleles() as usize != likelihoods.allele_count
@@ -132,14 +151,10 @@ impl RankSumTest {
                     if x == f64::NEG_INFINITY {
                         continue;
                     }
-                    if Some(row) == likelihoods.reference {
-                        reference.push(x);
-                    } else if vc.allele_rows.contains(&row) {
-                        alternate.push(x);
-                    }
+                    visit(row, x);
                 }
             }
         }
-        Ok((reference, alternate))
+        Ok(())
     }
 }

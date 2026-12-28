@@ -51,7 +51,49 @@ pub(crate) fn with_cache<'j, T>(
 pub struct ReferenceFileSource {
     reference: CachingIndexedFastaSequenceFile,
 }
+/// One activity traversal owns the file reader and its read-only dictionary.
+/// No other query can change the cached sequence between calls to getBase.
+#[cfg(feature = "jdk-math")]
+pub(crate) struct TraversalBases<'a> {
+    source: &'a mut ReferenceFileSource,
+    contig: Option<String>,
+}
+
+#[cfg(feature = "jdk-math")]
+impl TraversalBases<'_> {
+    #[allow(non_snake_case)]
+    pub(crate) fn getBase(
+        &mut self,
+        env: &mut JNIEnv,
+        locus: &crate::simple_interval::SimpleInterval,
+    ) -> HtsResult<u8> {
+        let single = locus.getStart() > 0 && locus.getStart() == locus.getEnd();
+        if single && self.contig.as_deref() == Some(locus.getContig()) {
+            let position = i64::from(locus.getStart());
+            if let Some(base) = self.source.reference.cachedTraversalBase(env, position)? {
+                return Ok(base);
+            }
+        }
+        // Preserve the ordinary dictionary lookup, normalization and original
+        // errors on cold reads, window changes and non-singleton intervals.
+        self.contig = None;
+        let base = crate::reference_context::ReferenceContext::new(
+            Some(&mut *self.source),
+            Some(locus.clone()),
+        ).getBase(env)?;
+        if single {
+            self.contig = Some(locus.getContig().to_owned());
+        }
+        Ok(base as u8)
+    }
+}
+
 impl ReferenceFileSource {
+    #[cfg(feature = "jdk-math")]
+    pub(crate) fn traversal_bases(&mut self) -> TraversalBases<'_> {
+        TraversalBases { source: self, contig: None }
+    }
+
     pub(crate) fn for_traversal(env: &mut JNIEnv, path: &JObject) -> HtsResult<Self> {
         use crate::cached_reference::FastaError;
         use crate::java_stack_trace::{CallerScope, Site, diagnostic};

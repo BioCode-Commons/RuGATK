@@ -12,7 +12,8 @@ struct Cell<T> {
 
 // With one sorted input per sample, at most one cell per row is pending.
 // A spanning cell becomes its own reverse copy when its start is emitted.
-// Only keys move in the tournament tree; payloads stay in their row slots.
+// Only keys move in the tournament tree. An EMPTY leaf has no pending
+// output, but may still hold a retired allocation for that row's decoder.
 struct PendingRows<T> {
     cells: Vec<Option<Cell<T>>>,
     keys: Vec<Key>,
@@ -65,13 +66,12 @@ impl<T> PendingRows<T> {
                 cell.end = col;
                 self.update(i, (end, row));
             } else {
-                self.cells[i] = None;
                 self.update(i, EMPTY);
             }
         }
     }
 
-    fn operate<F>(&mut self, row: i64, begin: i64, cell: Cell<T>, sink: &mut F) -> io::Result<()>
+    fn operate<F>(&mut self, row: i64, begin: i64, cell: Cell<T>, sink: &mut F) -> io::Result<Option<T>>
     where
         F: FnMut(i64, i64, i64, &T) -> io::Result<()>,
     {
@@ -82,7 +82,8 @@ impl<T> PendingRows<T> {
         // The previous start in this row was strictly before begin, so it
         // has already drained. Only a reverse END >= begin can survive.
         let i = row as usize;
-        if let Some(old) = &self.cells[i] {
+        if self.keys[self.cells.len() + i] != EMPTY {
+            let old = self.cells[i].as_ref().ok_or_else(|| invalid("No pending cell"))?;
             if old.end >= begin {
                 return Err(invalid("Invalid overlapping GenomicsDB cells"));
             }
@@ -90,9 +91,11 @@ impl<T> PendingRows<T> {
                 sink(row, begin - 1, old.end, &old.data)?;
             }
         }
-        self.cells[i] = Some(cell);
+        // At this point either drain_through wrote the last cell for this
+        // row, or its remaining reverse END was resolved immediately above.
+        let retired = self.cells[i].replace(cell).map(|old| old.data);
         self.update(i, (begin, row));
-        Ok(())
+        Ok(retired)
     }
 }
 
@@ -143,6 +146,22 @@ impl<T> LoaderArrayWriter<T> {
     where
         F: FnMut(i64, i64, i64, &T) -> io::Result<()>,
     {
+        self.operate_reusing(row, begin, end, data, sink).map(drop)
+    }
+
+    /// A dense batch can give the decoder its previous payload back after
+    /// the final sink call. Sparse rows retain their original ownership.
+    pub(crate) fn operate_reusing<F>(
+        &mut self,
+        row: i64,
+        begin: i64,
+        end: i64,
+        data: T,
+        sink: &mut F,
+    ) -> io::Result<Option<T>>
+    where
+        F: FnMut(i64, i64, i64, &T) -> io::Result<()>,
+    {
         if self.failed {
             return Err(invalid("A prior fragment write failed"));
         }
@@ -151,10 +170,10 @@ impl<T> LoaderArrayWriter<T> {
             return Err(invalid("Invalid or unordered GenomicsDB input cell"));
         }
         if let Some(dense) = &mut self.dense {
-            dense.operate(row, begin, Cell { end, data }, sink)?;
+            let retired = dense.operate(row, begin, Cell { end, data }, sink)?;
             self.previous = Some((begin, row));
             self.failed = false;
-            return Ok(());
+            return Ok(retired);
         }
         // Retain pending cells beyond (begin-1,row). A previous deletion
         // in this row can end at the preceding column after truncation.
@@ -190,7 +209,7 @@ impl<T> LoaderArrayWriter<T> {
         self.previous = Some((begin, row));
         self.last_end_position_for_row.insert(row, end);
         self.failed = false;
-        Ok(())
+        Ok(None)
     }
 
     fn write_top_element_to_disk<F>(&mut self, sink: &mut F) -> io::Result<()>

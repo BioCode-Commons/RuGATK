@@ -16,17 +16,17 @@ use ruhtsjdk::htsjdk::variant::variantcontext::{
 };
 use rupicard_jdk::java::lang::{integer, j_str::JStr};
 
-struct Projection {
+pub(super) struct Projection {
     ploidy: i32,
     expected: usize,
-    indices: Vec<i32>,
+    pub(super) indices: Vec<i32>,
 }
 
 fn error(e: impl ToString) -> Failure {
     Failure(3, e.to_string())
 }
 
-fn subsettedPLIndices(ploidy: i32, n: i32, keep: &[i32]) -> HtsResult<Projection> {
+pub(super) fn subsettedPLIndices(ploidy: i32, n: i32, keep: &[i32]) -> HtsResult<Projection> {
     let size = GenotypeLikelihoods::numLikelihoods(keep.len() as i32, ploidy).map_err(error)?;
     // Preserve validation of the original space, but enumerate only the
     // retained genotypes. The allele map is injective on VariantContext alleles.

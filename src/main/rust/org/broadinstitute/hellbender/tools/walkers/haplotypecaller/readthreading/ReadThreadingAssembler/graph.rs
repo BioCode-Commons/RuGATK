@@ -3,8 +3,9 @@
 use super::{ChainPruner, ReadThreadingAssembler};
 use crate::{
     abstract_read_threading_graph::SequenceForKmers,
+    adaptive_chain_pruner::AdaptiveChainPruner,
     base_vertex::GraphContext,
-    chain_pruner::ChainPruner as _,
+    chain_pruner::ChainPruner as PruningAlgorithm,
     failure::{Failure, HtsResult},
     low_weight_chain_pruner::LowWeightChainPruner,
     queryname_sam::sam_error,
@@ -46,12 +47,6 @@ impl ReadThreadingAssembler {
                 "Read-threading requires a non-junction graph without graph debugging".into(),
             ));
         }
-        let ChainPruner::LowWeight { pruneFactor } = self.chainPruner else {
-            return Err(Failure(
-                3,
-                "Adaptive chain pruning is unavailable for this graph".into(),
-            ));
-        };
         let reference: Rc<[u8]> = Rc::from(refBases);
         if !allowNonUniqueKmersInRef {
             let seq = SequenceForKmers::new(
@@ -99,7 +94,27 @@ impl ReadThreadingAssembler {
             )?;
         }
         graph.buildGraphIfNecessary(context)?;
-        let pruner = LowWeightChainPruner::new(pruneFactor)?;
+        let (fixed, adaptive);
+        let pruner: &dyn PruningAlgorithm = match self.chainPruner {
+            ChainPruner::LowWeight { pruneFactor } => {
+                fixed = LowWeightChainPruner::new(pruneFactor)?;
+                &fixed
+            }
+            ChainPruner::Adaptive {
+                initialErrorProbability,
+                logOddsThreshold,
+                seedingLogOddsThreshold,
+                maxUnprunedVariants,
+            } => {
+                adaptive = AdaptiveChainPruner::new(
+                    initialErrorProbability,
+                    logOddsThreshold,
+                    seedingLogOddsThreshold,
+                    maxUnprunedVariants,
+                )?;
+                &adaptive
+            }
+        };
         if self.pruneBeforeCycleCounting {
             pruner.pruneLowWeightChains(context, &mut graph)?;
         }
@@ -110,7 +125,7 @@ impl ReadThreadingAssembler {
             pruner.pruneLowWeightChains(context, &mut graph)?;
         }
         if self.recoverDanglingBranches {
-            let mut workspace = Workspace::default();
+            let mut workspace = Workspace::new(self.smithWatermanImplementation);
             graph.recoverDanglingTails(
                 context,
                 self.pruneFactor,

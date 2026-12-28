@@ -1,6 +1,8 @@
 //! Bindings to the release Commons Math.
-//! Class references and method IDs are scoped to the caller's JVM frame.
+//! Bindings belong to the current local frame or to one HC traversal.
 use crate::reference_types::HtsResult;
+#[cfg(feature = "jdk-math")]
+use jni::objects::GlobalRef;
 use jni::{
     objects::{AutoLocal, JClass, JObject, JStaticMethodID, JString, JValue},
     signature::{Primitive, ReturnType},
@@ -8,14 +10,43 @@ use jni::{
     JNIEnv,
 };
 
-pub struct ClusterMath<'a, 'j> {
-    env: &'a mut JNIEnv<'j>,
-    gamma: AutoLocal<'j, JClass<'j>>,
+// The active-region evaluator outlives many local frames. Its class owners
+// keep the exact IDs resolved by new() valid only during that traversal.
+#[cfg(feature = "jdk-math")]
+pub(crate) struct TraversalMethods {
+    gamma: GlobalRef,
     digamma: JStaticMethodID,
     log_gamma: JStaticMethodID,
-    beta: AutoLocal<'j, JClass<'j>>,
+    beta: GlobalRef,
     log_beta: JStaticMethodID,
-    combinations: AutoLocal<'j, JClass<'j>>,
+    combinations: GlobalRef,
+    log_choose: JStaticMethodID,
+}
+
+enum BoundClass<'a> {
+    Local(AutoLocal<'a, JClass<'a>>),
+    #[cfg(feature = "jdk-math")]
+    Traversal(&'a GlobalRef),
+}
+
+impl BoundClass<'_> {
+    fn class(&self) -> &JClass<'_> {
+        match self {
+            Self::Local(local) => local,
+            #[cfg(feature = "jdk-math")]
+            Self::Traversal(owner) => owner.as_obj().into(),
+        }
+    }
+}
+
+pub struct ClusterMath<'a, 'j> {
+    env: &'a mut JNIEnv<'j>,
+    gamma: BoundClass<'a>,
+    digamma: JStaticMethodID,
+    log_gamma: JStaticMethodID,
+    beta: BoundClass<'a>,
+    log_beta: JStaticMethodID,
+    combinations: BoundClass<'a>,
     log_choose: JStaticMethodID,
 }
 
@@ -34,14 +65,45 @@ impl<'a, 'j> ClusterMath<'a, 'j> {
             env.get_static_method_id(&*combinations, "binomialCoefficientLog", "(II)D")?;
         Ok(Self {
             env,
-            gamma,
+            gamma: BoundClass::Local(gamma),
             digamma,
             log_gamma,
-            beta,
+            beta: BoundClass::Local(beta),
             log_beta,
-            combinations,
+            combinations: BoundClass::Local(combinations),
             log_choose,
         })
+    }
+
+    #[cfg(feature = "jdk-math")]
+    pub(crate) fn for_traversal(
+        env: &'a mut JNIEnv<'j>,
+        methods: &'a mut Option<TraversalMethods>,
+    ) -> HtsResult<Self> {
+        if let Some(ids) = methods {
+            return Ok(Self {
+                env,
+                gamma: BoundClass::Traversal(&ids.gamma),
+                digamma: ids.digamma,
+                log_gamma: ids.log_gamma,
+                beta: BoundClass::Traversal(&ids.beta),
+                log_beta: ids.log_beta,
+                combinations: BoundClass::Traversal(&ids.combinations),
+                log_choose: ids.log_choose,
+            });
+        }
+        // Resolve in the original order only at the first non-empty locus.
+        let first = Self::new(env)?;
+        *methods = Some(TraversalMethods {
+            gamma: first.env.new_global_ref(first.gamma.class())?,
+            digamma: first.digamma,
+            log_gamma: first.log_gamma,
+            beta: first.env.new_global_ref(first.beta.class())?,
+            log_beta: first.log_beta,
+            combinations: first.env.new_global_ref(first.combinations.class())?,
+            log_choose: first.log_choose,
+        });
+        Ok(first)
     }
 
     pub fn env(&mut self) -> &mut JNIEnv<'j> {
@@ -52,7 +114,7 @@ impl<'a, 'j> ClusterMath<'a, 'j> {
         // SAFETY: new binds Gamma.digamma(D)D on this retained class.
         Ok(unsafe {
             self.env.call_static_method_unchecked(
-                &*self.gamma,
+                self.gamma.class(),
                 self.digamma,
                 ReturnType::Primitive(Primitive::Double),
                 &[jvalue { d: x }],
@@ -65,7 +127,7 @@ impl<'a, 'j> ClusterMath<'a, 'j> {
         // SAFETY: new binds Gamma.logGamma(D)D on this retained class.
         Ok(unsafe {
             self.env.call_static_method_unchecked(
-                &*self.gamma,
+                self.gamma.class(),
                 self.log_gamma,
                 ReturnType::Primitive(Primitive::Double),
                 &[jvalue { d: x }],
@@ -78,7 +140,7 @@ impl<'a, 'j> ClusterMath<'a, 'j> {
         // SAFETY: new binds Beta.logBeta(DD)D on this retained class.
         Ok(unsafe {
             self.env.call_static_method_unchecked(
-                &*self.beta,
+                self.beta.class(),
                 self.log_beta,
                 ReturnType::Primitive(Primitive::Double),
                 &[jvalue { d: a }, jvalue { d: b }],
@@ -91,7 +153,7 @@ impl<'a, 'j> ClusterMath<'a, 'j> {
         // SAFETY: new binds CombinatoricsUtils.binomialCoefficientLog(II)D on this retained class.
         Ok(unsafe {
             self.env.call_static_method_unchecked(
-                &*self.combinations,
+                self.combinations.class(),
                 self.log_choose,
                 ReturnType::Primitive(Primitive::Double),
                 &[jvalue { i: n }, jvalue { i: k }],

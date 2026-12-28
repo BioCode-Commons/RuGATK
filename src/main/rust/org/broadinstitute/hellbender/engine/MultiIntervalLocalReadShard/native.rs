@@ -45,6 +45,19 @@ impl<'a, F> MultiIntervalLocalReadShard<'a, F> {
         })
     }
 
+    /// A mutable SamReader can lend a stream only until its next query.
+    /// Keep this borrow inside one shard, without materializing the records.
+    pub(crate) fn withReads<T>(
+        &self,
+        query: impl FnOnce(&F, &[SimpleInterval], &[SimpleInterval]) -> T,
+    ) -> T {
+        query(
+            self.readsSource,
+            &self.intervals,
+            self.paddedIntervals.as_deref().unwrap_or(&self.intervals),
+        )
+    }
+
     /// Invoke the reader factory anew on each traversal. It owns the pre-filter,
     /// filter and post-filter transformer chain. Do not query each span separately.
     pub fn iterator<I>(&self) -> I

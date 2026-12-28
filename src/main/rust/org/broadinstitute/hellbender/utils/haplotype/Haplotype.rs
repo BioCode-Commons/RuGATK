@@ -13,8 +13,9 @@ use jni::{objects::GlobalRef, JNIEnv};
 use std::{cmp::Ordering, rc::Rc};
 
 pub struct Haplotype {
-    allele: GlobalRef,
+    allele: Option<GlobalRef>,
     bases: Rc<Vec<u8>>,
+    hash: std::cell::OnceCell<i32>,
     reference: bool,
     genomeLocation: Option<SimpleInterval>,
     eventMap: Option<Rc<EventMap>>,
@@ -28,30 +29,46 @@ pub struct Haplotype {
 
 impl Haplotype {
     pub fn new(env: &mut JNIEnv, sequence: &[u8], isRef: bool) -> HtsResult<Self> {
-        // Construct a private copy through the same SimpleAllele constructor.
-        // HTSJDK performs allele validation, normalization and symbolic handling.
-        env.with_local_frame(8, |env| {
-            let data = env.byte_array_from_slice(sequence)?;
-            let simple = env.new_object(
-                "htsjdk/variant/variantcontext/SimpleAllele",
-                "([BZ)V",
-                &[(&data).into(), isRef.into()],
-            )?;
-            let bases = bases(env, &simple)?;
-            let reference = invoke!(env, &simple, "isReference", "()Z", &[])?.z()?;
-            Ok(Self {
-                allele: env.new_global_ref(simple)?,
-                bases: Rc::new(bases),
-                reference,
-                genomeLocation: None,
-                eventMap: None,
-                cigar: None,
-                alignmentStartHapwrtRef: 0,
-                score: f64::NAN,
-                isCollapsed: false,
-                uniquenessValue: 0,
-                kmerSize: 0,
-            })
+        use crate::base_utils::{isNBase, isNucleotide};
+        use ruhtsjdk::htsjdk::samtools::util::StringUtil;
+        // SimpleAllele's ordinary case copies the input and uppercases the
+        // private bytes. Its bases and display bytes then agree. Do not use
+        // isRegularBase here, because that also accepts the '*' allele.
+        let (allele, bases, reference) = if !sequence.is_empty()
+            && sequence.len() <= i32::MAX as usize
+            && sequence.iter().all(|&b| isNucleotide(b) || isNBase(b))
+        {
+            let mut bases = sequence.to_vec();
+            StringUtil::toUpperCaseInPlace(&mut bases);
+            (None, bases, isRef)
+        } else {
+            // Preserve HTSJDK's validation, diagnostics, no-call and symbolic
+            // display semantics for all other constructor inputs.
+            env.with_local_frame(8, |env| -> HtsResult<_> {
+                let data = env.byte_array_from_slice(sequence)?;
+                let simple = env.new_object(
+                    "htsjdk/variant/variantcontext/SimpleAllele",
+                    "([BZ)V",
+                    &[(&data).into(), isRef.into()],
+                )?;
+                let bases = bases(env, &simple)?;
+                let reference = invoke!(env, &simple, "isReference", "()Z", &[])?.z()?;
+                Ok((Some(env.new_global_ref(simple)?), bases, reference))
+            })?
+        };
+        Ok(Self {
+            allele,
+            bases: Rc::new(bases),
+            hash: std::cell::OnceCell::new(),
+            reference,
+            genomeLocation: None,
+            eventMap: None,
+            cigar: None,
+            alignmentStartHapwrtRef: 0,
+            score: f64::NAN,
+            isCollapsed: false,
+            uniquenessValue: 0,
+            kmerSize: 0,
         })
     }
     pub fn aligned(
@@ -154,13 +171,10 @@ impl Haplotype {
             && self.reference == other.reference
             && self.bases == other.bases
     }
-    pub fn hashCode(&self, env: &mut JNIEnv) -> HtsResult<i32> {
-        env.with_local_frame(4, |env| {
-            let data = invoke!(env, &self.allele, "getBases", "()[B", &[])?.l()?;
-            Ok(env
-                .call_static_method("java/util/Arrays", "hashCode", "([B)I", &[(&data).into()])?
-                .i()?)
-        })
+    pub fn hashCode(&self, _env: &mut JNIEnv) -> HtsResult<i32> {
+        // Arrays.hashCode(byte[]) starts at one and treats each byte as
+        // signed. Only the private immutable bases participate in the hash.
+        Ok(*self.hash.get_or_init(|| crate::kmer::byteHash(self.getBases(), 1)))
     }
     pub fn SIZE_AND_BASE_ORDER(&self, other: &Self) -> Ordering {
         self.bases
@@ -169,7 +183,10 @@ impl Haplotype {
             .then_with(|| self.bases.cmp(&other.bases))
     }
     pub fn toString(&self, env: &mut JNIEnv) -> HtsResult<String> {
-        env.with_local_frame(4, |env| text(env, &self.allele, "getDisplayString"))
+        if let Some(allele) = &self.allele {
+            return env.with_local_frame(4, |env| text(env, allele, "getDisplayString"));
+        }
+        Ok(String::from_utf8(self.getBases().to_vec()).expect("ordinary ASCII haplotype"))
     }
     pub fn setCigar(&mut self, cigar: &[CigarElement]) -> HtsResult<()> {
         let mut builder = CigarBuilder::new(false);

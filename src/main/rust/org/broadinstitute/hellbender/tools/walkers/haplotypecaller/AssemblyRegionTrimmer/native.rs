@@ -36,7 +36,7 @@ pub struct Result<'r, 'a> {
     spans: Option<(SimpleInterval, SimpleInterval)>,
 }
 impl<'r, 'a> Result<'r, 'a> {
-    fn new(
+    pub(crate) fn new(
         region: &'r AssemblyRegion<'a>,
         args: &AssemblyRegionArgumentCollection,
         variantSpan: SimpleInterval,

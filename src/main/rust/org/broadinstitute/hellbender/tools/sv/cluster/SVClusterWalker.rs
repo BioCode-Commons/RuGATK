@@ -14,7 +14,6 @@ use crate::{
     sv_call_record::ActiveCall as Call,
     sv_call_record_utils::{argument, createWithIntervals, getVariantBuilder},
     sv_cluster_engine::{ClusteringType, SVClusterEngine},
-    sv_stratification_engine::gatk,
     sv_stratify::addStratifyMetadata,
     variant_walker::native::user,
     variant_walker_base_native::{enabled, internal, writerError, VariantWalkerBase},
@@ -293,28 +292,13 @@ impl SVClusterWalker {
     fn apply(
         &mut self,
         vc: VC,
-        source: Option<&str>,
+        source: &str,
         reference: &mut ReferenceContext,
     ) -> HtsResult<()> {
         use std::rc::Rc;
         // Keep the original record available to error reporting through the
         // end of addAndFlush. Usually the cluster retains it beyond this call.
-        let report = |vc: &VC, cause: Failure| {
-            let mut b = Builder::fromVariant(vc);
-            b.source(source);
-            let text = b
-                .makeOwned()
-                .and_then(|v| v.toString())
-                .unwrap_or_else(|_| vc.toStringWithoutGenotypes());
-            let mut error = gatk(format!(
-                "Exception thrown at {}:{} {text}",
-                vc.getContig(),
-                vc.getStart()
-            ));
-            error.1.push_str("\nCaused by: ");
-            error.1.push_str(&cause.1);
-            error
-        };
+        let report = |vc: &VC, cause: Failure| MultiVariantWalker::traversalFailure(vc, source, cause);
         let mut intervals = Vec::new();
         let site = createWithIntervals(&vc, &self.dictionary, Some(&mut intervals))
             .map_err(|cause| report(&vc, cause))?;
@@ -387,7 +371,7 @@ fn execute(args: &ParsedArguments, tmp: Option<&Path>, grouped: bool) -> HtsResu
     let source = HtsPath::new(args.get("reference").ok_or("Missing reference")?).map_err(user)?;
     let mut reference = ReferenceContext::new(source.toPath().map_err(user)?)?;
     let dictionary = reference.getSequenceDictionary()?.clone();
-    let mut walker = MultiVariantWalker::new(args, &dictionary)?;
+    let mut walker = MultiVariantWalker::newWithReference(args, &dictionary, true)?;
     let ploidyTable = PloidyTable::new(args.get("ploidy-table").ok_or("Missing ploidy table")?)?;
     let mut writer = VariantWalkerBase::createVCFWriterWithDictionary(
         args,
@@ -442,13 +426,7 @@ fn execute(args: &ParsedArguments, tmp: Option<&Path>, grouped: bool) -> HtsResu
             engines,
         };
         let result = walker
-            .traverseWithSource(|index, vc| {
-                tool.apply(
-                    vc,
-                    args.values("variant").get(index).map(String::as_str),
-                    &mut reference,
-                )
-            })
+            .traverseWithName(|source, vc| tool.apply(vc, source, &mut reference))
             .and_then(|()| tool.onTraversalSuccess(&mut reference, writer.as_mut()));
         tool.sortingBuffer.cleanup();
         result

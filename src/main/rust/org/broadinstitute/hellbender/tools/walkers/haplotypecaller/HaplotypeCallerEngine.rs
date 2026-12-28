@@ -11,6 +11,7 @@ use crate::{
     simple_interval::SimpleInterval,
 };
 use jni::{objects::JDoubleArray, JNIEnv};
+use ruhtsjdk::htsjdk::variant::variantcontext::{GenotypeLikelihoods, VariantContextError};
 
 pub const MIN_TAIL_QUALITY_WITH_ERROR_CORRECTION: i8 = 6;
 const AVERAGE_HQ_SOFTCLIPS_HQ_BASES_THRESHOLD: f64 = 6.0;
@@ -24,35 +25,26 @@ pub enum SingleSampleEvidence<'a> {
     },
 }
 
-/// GenotypeBuilder.PL(double[]) and Genotype.getLikelihoods() make this round
-/// trip through HTSJDK's integer PLs before either probability is calculated.
-fn likelihoods(env: &mut JNIEnv, values: &[f64]) -> HtsResult<Vec<f64>> {
-    const GL: &str = "htsjdk/variant/variantcontext/GenotypeLikelihoods";
-    env.with_local_frame(12, |env| {
-        let raw = env.new_double_array(values.len() as i32)?;
-        env.set_double_array_region(&raw, 0, values)?;
-        let original = env
-            .call_static_method(
-                GL,
-                "fromLog10Likelihoods",
-                "([D)Lhtsjdk/variant/variantcontext/GenotypeLikelihoods;",
-                &[(&raw).into()],
-            )?
-            .l()?;
-        let pls = invoke!(env, &original, "getAsPLs", "()[I", &[])?.l()?;
-        let rounded = env
-            .call_static_method(
-                GL,
-                "fromPLs",
-                "([I)Lhtsjdk/variant/variantcontext/GenotypeLikelihoods;",
-                &[(&pls).into()],
-            )?
-            .l()?;
-        let vector = JDoubleArray::from(invoke!(env, &rounded, "getAsVector", "()[D", &[])?.l()?);
-        let mut result = vec![0.0; env.get_array_length(&vector)? as usize];
-        env.get_double_array_region(&vector, 0, &mut result)?;
-        Ok(result)
-    })
+fn likelihoodError(error: impl Into<VariantContextError>) -> Failure {
+    let error = error.into();
+    Failure(
+        3,
+        match error.getMessage() {
+            Some(message) => format!("{}: {message}", error.className()),
+            None => error.className().into(),
+        },
+    )
+}
+
+/// Match GenotypeBuilder.PL(double[]) then Genotype.getLikelihoods(). Both
+/// scores borrow the vector reconstructed from the same integer PLs.
+fn likelihoods(values: impl Into<Vec<f64>>) -> HtsResult<GenotypeLikelihoods> {
+    let raw = GenotypeLikelihoods::fromLog10Likelihoods(values);
+    let pls = raw
+        .getAsPLs()
+        .map_err(likelihoodError)?
+        .expect("numeric genotype likelihoods");
+    Ok(GenotypeLikelihoods::fromPLs(&pls))
 }
 
 pub fn isActiveSingleSample(
@@ -61,20 +53,31 @@ pub fn isActiveSingleSample(
     locus: SimpleInterval,
     evidence: SingleSampleEvidence<'_>,
 ) -> HtsResult<ActivityProfileState> {
-    let (gl, average) = match evidence {
-        SingleSampleEvidence::ForcedAllele => return ActivityProfileState::new(locus, 1.0),
-        SingleSampleEvidence::EmptyPileup => return ActivityProfileState::new(locus, 0.0),
+    match evidence {
+        SingleSampleEvidence::ForcedAllele => ActivityProfileState::new(locus, 1.0),
+        SingleSampleEvidence::EmptyPileup => ActivityProfileState::new(locus, 0.0),
         SingleSampleEvidence::RefVsAny {
             genotypeLikelihoods,
             averageHQSoftClips,
-        } => (
-            likelihoods(math.env(), genotypeLikelihoods)?,
-            averageHQSoftClips,
-        ),
-    };
+        } => singleSampleActivity(math, calculator, locus, genotypeLikelihoods, averageHQSoftClips),
+    }
+}
+
+fn singleSampleActivity(
+    math: &mut ClusterMath,
+    calculator: &AlleleFrequencyCalculator,
+    locus: SimpleInterval,
+    genotypeLikelihoods: impl Into<Vec<f64>>,
+    average: f64,
+) -> HtsResult<ActivityProfileState> {
+    let rounded = likelihoods(genotypeLikelihoods)?;
+    let gl = rounded
+        .getAsVector()
+        .map_err(likelihoodError)?
+        .expect("PL-derived genotype likelihoods");
     let probability =
-        calculateSingleSampleRefVsAnyActiveStateProfileValue(math, calculator, Some(&gl))?;
-    activityState(math.env(), locus, probability, average, &gl)
+        calculateSingleSampleRefVsAnyActiveStateProfileValue(math, calculator, Some(gl))?;
+    activityState(math.env(), locus, probability, average, gl)
 }
 
 fn activityState(
@@ -380,14 +383,12 @@ impl ActiveRegionEvaluationGenotyper {
             results.push(result.genotypeLikelihoods);
         }
         if results.len() == 1 {
-            return isActiveSingleSample(
+            return singleSampleActivity(
                 math,
                 self.caller.alleleFrequencyCalculator(),
                 locus,
-                SingleSampleEvidence::RefVsAny {
-                    genotypeLikelihoods: &results[0],
-                    averageHQSoftClips: average.mean(),
-                },
+                results.pop().expect("single sample"),
+                average.mean(),
             );
         }
         math.env().with_local_frame(128, |env| -> HtsResult<_> {
@@ -492,9 +493,8 @@ mod activity_traversal {
         pairhmm::jdk_math::JdkMath,
         read_pileup::ReadPileup,
         reference_confidence_model::ReferenceConfidenceModel,
-        reference_context::ReferenceContext,
         reference_data_source::ReferenceDataSource,
-        reference_file_source::ReferenceFileSource,
+        reference_file_source::{ReferenceFileSource, TraversalBases},
     };
     pub trait ActivityConsumer {
         fn onTraversalStart(&mut self, _env: &mut JNIEnv, _header: &JObject) -> HtsResult<()> {
@@ -560,7 +560,7 @@ mod activity_traversal {
             let ac = env.find_class("htsjdk/variant/variantcontext/Allele")?;
                 let mut evaluator = Evaluator {
                     consumer,
-                    reference: referenceSource,
+                    reference: referenceSource.traversal_bases(),
                     genotyper,
                     model: ReferenceConfidenceModel::new(
                         JdkMath::new(&vm)?,
@@ -569,6 +569,7 @@ mod activity_traversal {
                     )
                     .map_err(|e| Failure(3, e.into()))?,
                     span: SpanningDeletionAlleles::new(env, &ac)?,
+                    math_methods: None,
                     minBaseQualityScore: self.minBaseQualityScore,
                     activeRegionAltMultiplier: self.activeRegionAltMultiplier,
                 };
@@ -577,10 +578,11 @@ mod activity_traversal {
     }
     struct Evaluator<'a, 'vm, C> {
         consumer: &'a mut C,
-        reference: &'a mut ReferenceFileSource,
+        reference: TraversalBases<'a>,
         genotyper: ActiveGenotypers<'a>,
         model: ReferenceConfidenceModel<'vm>,
         span: SpanningDeletionAlleles<'a>,
+        math_methods: Option<crate::cluster_math::TraversalMethods>,
         minBaseQualityScore: i8,
         activeRegionAltMultiplier: f64,
     }
@@ -601,9 +603,8 @@ mod activity_traversal {
             } else if pileup.elements().is_empty() {
                 ActivityProfileState::new(locus, 0.)?
             } else {
-                let base = ReferenceContext::new(Some(self.reference), Some(locus.clone()))
-                    .getBase(env)? as u8;
-                let mut math = ClusterMath::new(env)?;
+                let base = self.reference.getBase(env, &locus)?;
+                let mut math = ClusterMath::for_traversal(env, &mut self.math_methods)?;
                 genotyper.isActive(
                     &mut math,
                     &mut self.model,

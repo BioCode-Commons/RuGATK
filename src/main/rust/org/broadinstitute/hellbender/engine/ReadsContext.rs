@@ -3,6 +3,10 @@
 use crate::{
     failure::HtsResult,
     gatk_data_source::GATKDataSource,
+    indexed_bam_source::{
+        read_filtering_iterator_native::ReadFilteringIterator,
+        sam_reader_querying_iterator_native::SamReaderQueryingIterator,
+    },
     simple_interval::SimpleInterval,
 };
 use ruhtsjdk::htsjdk::samtools::{SAMRecord, SAMSequenceDictionary};
@@ -28,6 +32,12 @@ impl<'a> ReadsContext<'a> {
             interval,
             readFilter,
         }
+    }
+
+    /// ReadsContext(ReadsContext, SimpleInterval). Reborrow the same reader
+    /// so two contexts cannot accidentally open overlapping live cursors.
+    pub fn withInterval<'b>(&'b mut self, interval: Option<&'b SimpleInterval>) -> ReadsContext<'b> {
+        ReadsContext::new(self.dataSource.as_deref_mut(), interval, self.readFilter)
     }
 
     pub fn hasBackingDataSource(&self) -> bool {
@@ -62,26 +72,39 @@ impl<'a> ReadsContext<'a> {
         else {
             return Ok(Box::new(std::iter::empty()));
         };
-        let filter = self.readFilter;
-        let header = filter.map(|_| data.sharedHeader()).transpose()?;
-        let query = if let [region] = intervals {
-            data.query(region)?
-        } else {
-            data.queryIntervals(intervals)?
+        let filter = self.readFilter
+            .map(|test| data.sharedHeader().map(|header| (test, header)))
+            .transpose()?;
+        if let [region] = intervals {
+            // A Java ReadsContext represents exactly one interval. Query
+            // before constructing the filter, and prefetch through both
+            // iterators before exposing any passing read to apply().
+            let query = SamReaderQueryingIterator::fromQuery(data.query(region)?)?;
+            if let Some((test, header)) = filter {
+                let reads = ReadFilteringIterator::new(query, move |read| {
+                    test(read, header.getSequenceDictionary())
+                })?;
+                return Ok(Box::new(reads));
+            }
+            return Ok(Box::new(query));
+        }
+        // A batched query combines independent loci. A record from a later
+        // locus must not be prefetched as part of an earlier context. Keep
+        // the streaming union here and use the single-locus path for replay.
+        let query = data.queryIntervals(intervals)?;
+        let Some((test, header)) = filter else {
+            return Ok(Box::new(query));
         };
         Ok(Box::new(query.filter_map(move |item| {
             let read = match item {
                 Ok(read) => read,
                 Err(e) => return Some(Err(e)),
             };
-            if let (Some(test), Some(header)) = (filter, &header) {
-                match test(&read, header.getSequenceDictionary()) {
-                    Ok(false) => return None,
-                    Err(e) => return Some(Err(e)),
-                    Ok(true) => {}
-                }
+            match test(&read, header.getSequenceDictionary()) {
+                Ok(false) => None,
+                Err(e) => Some(Err(e)),
+                Ok(true) => Some(Ok(read)),
             }
-            Some(Ok(read))
         })))
     }
 }

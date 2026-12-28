@@ -27,11 +27,29 @@ pub fn writeVCF(
     defaultToolVCFHeaderLines: impl IntoIterator<Item = VCFMetadataLine>,
     logger: Option<&mut dyn FnMut(&str)>,
 ) -> HtsResult<()> {
+    writeVCFWithOptionalName(
+        localVariants, Some(vcfFileName), referenceSequenceDictionary, defaultToolVCFHeaderLines, logger,
+    )
+}
+
+/// An explicitly cleared String argument is not a path named "null".
+/// In SVVCFWriter the path is first consumed by BucketUtils.createFile,
+/// after sorting the variants and reporting the per-type counts.
+pub(crate) fn writeVCFWithOptionalName(
+    localVariants: Vec<VariantContext>,
+    vcfFileName: Option<&str>,
+    referenceSequenceDictionary: &SAMSequenceDictionary,
+    defaultToolVCFHeaderLines: impl IntoIterator<Item = VCFMetadataLine>,
+    logger: Option<&mut dyn FnMut(&str)>,
+) -> HtsResult<()> {
     let sorted = sortVariantsByCoordinate(localVariants, referenceSequenceDictionary)?;
     if let Some(logger) = logger {
         logNumOfVarByTypes(&sorted, logger)?;
     }
-    writeVariants(vcfFileName, sorted, referenceSequenceDictionary, defaultToolVCFHeaderLines)
+    let name = vcfFileName.ok_or_else(|| Failure(
+        3, "java.lang.IllegalArgumentException: Null object is not allowed here.".into(),
+    ))?;
+    writeVariants(name, sorted, referenceSequenceDictionary, defaultToolVCFHeaderLines)
 }
 
 fn logNumOfVarByTypes(variants: &[VariantContext], logger: &mut dyn FnMut(&str)) -> HtsResult<()> {

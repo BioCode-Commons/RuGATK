@@ -10,31 +10,54 @@ use ruhtsjdk::htsjdk::samtools::SAMRecord;
 mod coordinate;
 pub(crate) use coordinate::getReadIndexForReferenceCoordinateInCigar;
 
-pub(crate) fn getOriginalBaseQualities(read: &SAMRecord) -> HtsResult<Option<Vec<u8>>> {
+// ReadUtils calls GATKRead.getAttributeAsString, not HTSJDK's strict
+// String accessor. Borrow normal Z tags and preserve missing vs empty.
+pub(crate) fn getQualityTagAsString<'a>(
+    read: &'a SAMRecord,
+    tag: &'static str,
+) -> HtsResult<Option<std::borrow::Cow<'a, str>>> {
     use crate::queryname_sam::{exception, unsupported};
-    use ruhtsjdk::htsjdk::samtools::{SAMTag, SAMTagValue, SAMUtils};
+    use ruhtsjdk::htsjdk::samtools::{SAMTag, SAMTagValue};
     use std::borrow::Cow;
 
-    // ReadUtils uses GATKRead.getAttributeAsString rather than a strict
-    // String cast. Borrow the common OQ:Z value directly from the record.
-    let text = match read
-        .getAttribute(SAMTag::OQ)
-        .map_err(|e| exception(e.className(), e))?
-    {
+    let value = match tag {
+        "OQ" => read.getAttribute(SAMTag::OQ),
+        "BI" => read.getAttribute(i16::from_le_bytes(*b"BI")),
+        "BD" => read.getAttribute(i16::from_le_bytes(*b"BD")),
+        _ => read.getAttribute(tag),
+    }
+    .map_err(|e| exception(e.className(), e))?;
+    let text = match value {
         None => return Ok(None),
         Some(SAMTagValue::String(s)) => Cow::Borrowed(s.as_str()),
-        Some(SAMTagValue::ByteArray(v)) => {
-            Cow::Owned(String::from_utf8(v.toVec()).map_err(|_| unsupported("non-UTF-8 OQ tag"))?)
-        }
+        Some(SAMTagValue::ByteArray(v)) => Cow::Owned(match String::from_utf8(v.toVec()) {
+            Ok(text) => text,
+            Err(_) if tag == "OQ" => return Err(unsupported("non-UTF-8 OQ tag")),
+            // Java's UTF-8 constructor substitutes U+FFFD. fastqToPhred
+            // rejects the first such character, before any following one.
+            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+        }),
         Some(SAMTagValue::Character(v)) => Cow::Owned(String::from_utf16_lossy(&[*v])),
         Some(SAMTagValue::Float(v)) => {
             Cow::Owned(rupicard_jdk::java::lang::double::floatToString(*v))
         }
+        // Short[], int[] and float[] produce identity-dependent Java
+        // strings. Never substitute an invented quality sequence.
         Some(v) => Cow::Owned(
             v.asInteger()
-                .ok_or_else(|| unsupported("non-byte array OQ tag"))?
+                .ok_or_else(|| unsupported(&format!("non-byte array {tag} tag")))?
                 .to_string(),
         ),
+    };
+    Ok(Some(text))
+}
+
+pub(crate) fn getOriginalBaseQualities(read: &SAMRecord) -> HtsResult<Option<Vec<u8>>> {
+    use crate::queryname_sam::exception;
+    use ruhtsjdk::htsjdk::samtools::SAMUtils;
+
+    let Some(text) = getQualityTagAsString(read, "OQ")? else {
+        return Ok(None);
     };
     if text.is_empty() {
         return Ok(None);

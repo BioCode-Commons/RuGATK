@@ -3,14 +3,24 @@
 #![allow(non_snake_case)]
 use crate::{
     dragstr_variant_context_annotations,
-    failure::HtsResult,
+    failure::{Failure, HtsResult},
+    gatk_variant_context_utils_native::createVCFWriter,
     gatk_vcf_constants::*,
     gatk_vcf_header_lines_native::{getFilterLine, getFormatLine, getInfoLine},
     genotype_assignment_method::GenotypeAssignmentMethod,
     genotype_gvcfs_header_native::{getVCFAnnotationDescriptionsWithGenotypes, GenotypeAnnotations},
+    gvcf_writer_native::GVCFWriter,
+    reference_confidence_mode::ReferenceConfidenceMode,
     reference_confidence_model::native::getVCFHeaderLines,
-    variant_annotator_engine_native::InfoFieldAnnotation,
-    variant_walker_base_native::internal,
+    variant_annotator_engine_native::{
+        reads::{AnnotationPlan, GenotypeAnnotation},
+        InfoFieldAnnotation,
+    },
+    variant_walker_base_native::{internal, writerError},
+};
+use ruhtsjdk::htsjdk::variant::variantcontext::{
+    writer::{Options, VariantContextWriter},
+    VariantContext,
 };
 use ruhtsjdk::htsjdk::{
     samtools::SAMSequenceDictionary,
@@ -65,10 +75,11 @@ pub fn standardAnnotationDescriptions(
     if emitReferenceConfidence {
         filterReferenceConfidenceAnnotations(&mut annotations);
     }
-    let mut lines = getVCFAnnotationDescriptionsWithGenotypes(
+    let mut lines = readAnnotationDescriptions(
         &annotations,
         emitReferenceConfidence,
-        GenotypeAnnotations { alleleDepths: !disableToolDefaultAnnotations, ..Default::default() },
+        !disableToolDefaultAnnotations,
+        false,
     )?;
     // HaplotypeCaller.makeVariantAnnotations adds HaplotypeFilteringAnnotation
     // even if all optional annotations were disabled.
@@ -78,9 +89,47 @@ pub fn standardAnnotationDescriptions(
         }
     }
     if emitReferenceConfidence {
-        // The reducible MQ annotation returns only the raw description
-        // when requested by HC. GenotypeGVCFs can request both.
-        lines.retain(|line| line.getID() != Some(VCFConstants::RMS_MAPPING_QUALITY_KEY));
+        lines.push(getFormatLine(STRAND_BIAS_BY_SAMPLE_KEY)?.into());
+    }
+    Ok(lines)
+}
+
+impl AnnotationPlan {
+    pub fn descriptions(&self, raw: bool) -> HtsResult<Vec<VCFMetadataLine>> {
+        readAnnotationDescriptions(
+            &self.infoAnnotations,
+            raw,
+            self.genotypeAnnotations.contains(&GenotypeAnnotation::DepthPerAlleleBySample),
+            self.genotypeAnnotations.contains(&GenotypeAnnotation::StrandBiasBySample),
+        )
+    }
+}
+
+fn readAnnotationDescriptions(
+    info: &[InfoFieldAnnotation],
+    raw: bool,
+    alleleDepths: bool,
+    keepSB: bool,
+) -> HtsResult<Vec<VCFMetadataLine>> {
+    // HC declares DP unconditionally in makeVCFHeader.
+    let mut lines = getVCFAnnotationDescriptionsWithGenotypes(
+        info,
+        raw,
+        GenotypeAnnotations { alleleDepths, ..Default::default() },
+    )?;
+    if raw {
+        // GenotypeGVCFs can emit both raw and final items. HC requests
+        // only getRawDescriptions. AS_QualByDepth explicitly returns the
+        // final AS_QD line even though its annotateRawData is empty.
+        lines.retain(|line| !matches!(
+            line.getID(),
+            Some(VCFConstants::RMS_MAPPING_QUALITY_KEY | AS_RMS_MAPPING_QUALITY_KEY
+                | AS_BASE_QUAL_RANK_SUM_KEY | AS_MAP_QUAL_RANK_SUM_KEY
+                | AS_READ_POS_RANK_SUM_KEY | AS_FISHER_STRAND_KEY
+                | AS_STRAND_ODDS_RATIO_KEY)
+        ));
+    }
+    if keepSB {
         lines.push(getFormatLine(STRAND_BIAS_BY_SAMPLE_KEY)?.into());
     }
     Ok(lines)
@@ -192,4 +241,105 @@ pub fn makeVCFHeader(
         .setSequenceDictionary(sequenceDictionary)
         .map_err(internal)?;
     Ok(header)
+}
+
+/// A single output stays open for the whole traversal. Only GVCF mode
+/// combines calls into blocks, including across assembly-region boundaries.
+pub enum HaplotypeCallerWriter {
+    Direct(Box<dyn VariantContextWriter>),
+    Blocks(GVCFWriter<Box<dyn VariantContextWriter>>),
+}
+
+impl HaplotypeCallerWriter {
+    pub fn writeHeader(&mut self, header: &mut VCFHeader) -> HtsResult<()> {
+        match self {
+            Self::Direct(w) => w.writeHeader(header).map_err(writerError),
+            Self::Blocks(w) => w.writeHeader(header),
+        }
+    }
+
+    pub fn setHeader(&mut self, header: &mut VCFHeader) -> HtsResult<()> {
+        match self {
+            Self::Direct(w) => w.setHeader(header).map_err(writerError),
+            Self::Blocks(w) => w.setHeader(header),
+        }
+    }
+
+    pub fn add(&mut self, vc: VariantContext) -> HtsResult<()> {
+        match self {
+            Self::Direct(w) => w.add(vc).map_err(writerError),
+            Self::Blocks(w) => w.add(vc),
+        }
+    }
+
+    pub fn checkError(&self) -> bool {
+        match self {
+            Self::Direct(w) => w.checkError(),
+            Self::Blocks(w) => w.checkError(),
+        }
+    }
+
+    pub fn close(&mut self) -> HtsResult<()> {
+        match self {
+            Self::Direct(w) => w.close().map_err(writerError),
+            Self::Blocks(w) => w.close(),
+        }
+    }
+}
+
+/// Call inside gvcf_writer_native::withCompression and close in that scope.
+/// As in the original, the underlying output is opened before GQ validation.
+#[allow(clippy::too_many_arguments)]
+pub fn makeVCFWriter(
+    outputVCF: &std::path::Path,
+    readsDictionary: SAMSequenceDictionary,
+    createOutputVariantIndex: bool,
+    createOutputVariantMD5: bool,
+    sitesOnlyMode: bool,
+    emitReferenceConfidence: ReferenceConfidenceMode,
+    GVCFGQBands: &[i32],
+    floorBlocks: bool,
+    warn: impl FnOnce(&str),
+) -> HtsResult<HaplotypeCallerWriter> {
+    let options = [
+        createOutputVariantIndex.then_some(Options::INDEX_ON_THE_FLY),
+        sitesOnlyMode.then_some(Options::DO_NOT_WRITE_GENOTYPES),
+    ];
+    let writer = createVCFWriter(
+        outputVCF,
+        Some(readsDictionary),
+        createOutputVariantMD5,
+        options.into_iter().flatten(),
+        warn,
+    )?;
+    if emitReferenceConfidence == ReferenceConfidenceMode::GVCF {
+        GVCFWriter::new(writer, GVCFGQBands, floorBlocks)
+            .map(HaplotypeCallerWriter::Blocks)
+            .map_err(malformedBands)
+    } else {
+        Ok(HaplotypeCallerWriter::Direct(writer))
+    }
+}
+
+fn malformedBands(error: Failure) -> Failure {
+    let Some(detail) = error.1.strip_prefix("java.lang.IllegalArgumentException: ") else {
+        return error;
+    };
+    // Barclay receives the exception message without the diagnostic location.
+    let message = detail.split_once("\nRust source: ").map_or(detail, |(msg, _)| msg);
+    Failure(1, format!("Argument GQBands has a bad value: are malformed: {message}"))
+}
+
+pub fn writeHeader(
+    vcfWriter: &mut HaplotypeCallerWriter,
+    sequenceDictionary: &SAMSequenceDictionary,
+    sampleSet: &[&str],
+    defaultToolHeaderLines: Vec<VCFMetadataLine>,
+    annotationDescriptions: Vec<VCFMetadataLine>,
+    hcArgs: &HeaderArguments,
+) -> HtsResult<()> {
+    let mut header = makeVCFHeader(
+        sequenceDictionary, sampleSet, defaultToolHeaderLines, annotationDescriptions, hcArgs,
+    )?;
+    vcfWriter.writeHeader(&mut header)
 }

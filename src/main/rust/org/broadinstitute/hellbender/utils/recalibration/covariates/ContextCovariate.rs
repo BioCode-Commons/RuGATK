@@ -8,6 +8,42 @@ const LENGTH_MASK: i32 = 15;
 const MAX_DNA_CONTEXT: u8 = 13;
 pub const UNKNOWN_OR_ERROR_CONTEXT_CODE: i32 = -1;
 
+/// ReadClipper.WRITE_NS leaves the length unchanged unless every quality is
+/// in the low tail. The two BQSR passes only read this view of the bases.
+#[cfg(feature = "jvm-free")]
+pub(crate) fn getStrandedClippedBytes<'a>(
+    bases: &'a [u8],
+    quals: &[u8],
+    lowQTail: i8,
+    reverse: bool,
+) -> std::borrow::Cow<'a, [u8]> {
+    use std::borrow::Cow;
+    let mut left = 0;
+    let mut right = quals.len();
+    while right > left && (quals[right - 1] as i8) <= lowQTail {
+        right -= 1;
+    }
+    while left < right && (quals[left] as i8) <= lowQTail {
+        left += 1;
+    }
+    if left == right {
+        return Cow::Borrowed(&[]);
+    }
+    if !reverse && left == 0 && right == bases.len() {
+        return Cow::Borrowed(bases);
+    }
+    // N complements to N. Mirroring the mask avoids a second allocation
+    // when the reverse strand also has a low-quality tail.
+    let (mut oriented, left, right) = if reverse {
+        (crate::base_utils::simpleReverseComplement(bases), bases.len() - right, bases.len() - left)
+    } else {
+        (bases.to_vec(), left, right)
+    };
+    oriented[..left].fill(b'N');
+    oriented[right..].fill(b'N');
+    Cow::Owned(oriented)
+}
+
 /// Represents a context size already validated by the upstream constructor.
 #[derive(Clone, Copy)]
 pub struct ContextSize(u8);
@@ -44,11 +80,20 @@ pub fn keyFromContext(dna: &[u8]) -> i32 {
 }
 
 pub fn getReadContextAtEachPosition(bases: &[u8], contextSize: ContextSize, mask: i32) -> Vec<i32> {
+    let mut keys = Vec::new();
+    getReadContextAtEachPositionInto(bases, contextSize, mask, &mut keys);
+    keys
+}
+
+fn getReadContextAtEachPositionInto(
+    bases: &[u8], contextSize: ContextSize, mask: i32, keys: &mut Vec<i32>,
+) {
     let size = usize::from(contextSize.0);
-    let mut keys = Vec::with_capacity(bases.len());
+    keys.clear();
+    keys.reserve(bases.len());
     keys.resize((size - 1).min(bases.len()), UNKNOWN_OR_ERROR_CONTEXT_CODE);
     if bases.len() < size {
-        return keys;
+        return;
     }
     let newBaseOffset = 2 * (size - 1) + LENGTH_BITS as usize;
     let mut currentKey = keyFromContext(&bases[..size]);
@@ -87,7 +132,6 @@ pub fn getReadContextAtEachPosition(bases: &[u8], contextSize: ContextSize, mask
             keys.push(UNKNOWN_OR_ERROR_CONTEXT_CODE);
         }
     }
-    keys
 }
 
 pub fn contextFromKey(key: i32) -> Result<String, &'static str> {
@@ -135,6 +179,22 @@ impl ContextCovariate {
             indelsContextSize,
             mismatchesKeyMask: createMask(mismatchesContextSize),
             indelsKeyMask: createMask(indelsContextSize),
+        }
+    }
+
+    /// ApplyBQSR needs only the substitution column. Keep it in strand order
+    /// until the quality update so the caller can reuse the key buffer.
+    #[cfg(feature = "jvm-free")]
+    pub(crate) fn recordSubstitutionValues(
+        &self, originalReadLength: usize, strandedClippedBases: &[u8], keys: &mut Vec<i32>,
+    ) {
+        getReadContextAtEachPositionInto(
+            strandedClippedBases, self.mismatchesContextSize, self.mismatchesKeyMask, keys,
+        );
+        // WRITE_NS either keeps the full length or clips the entire read.
+        // recordValues clears all matrix entries in the latter case.
+        if strandedClippedBases.is_empty() {
+            keys.resize(originalReadLength, 0);
         }
     }
 

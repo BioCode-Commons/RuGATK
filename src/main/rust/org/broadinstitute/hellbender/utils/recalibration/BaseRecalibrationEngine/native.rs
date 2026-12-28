@@ -2,10 +2,10 @@
 #![allow(non_snake_case)]
 use super::{CovariateRows, Finalized};
 use crate::{
-    base_utils::{basesAreEqual, isRegularBase, simpleReverseComplement},
+    base_utils::{basesAreEqual, isRegularBase},
     cigar_builder::CigarBuilder,
-    clipping_op_native::{converted, elements},
-    context_covariate::{ContextCovariate, ContextSize},
+    clipping_op_native::{converted, iterElements},
+    context_covariate::{getStrandedClippedBytes, ContextCovariate, ContextSize},
     covariate::Covariate,
     covariate_key_cache::CovariateKeyCache,
     cycle_covariate::{CycleCovariate, CycleLimit, ReadCycle},
@@ -117,8 +117,8 @@ struct Read<'a> {
     second: bool,
     tail: i8,
 }
-impl StandardRead<String> for Read<'_> {
-    type ContextBases = Vec<u8>;
+impl<'a> StandardRead<String> for Read<'a> {
+    type ContextBases = Cow<'a, [u8]>;
     type Error = CovariateError;
     fn length(&mut self) -> Result<i32, Self::Error> {
         Ok(self.bases.len() as i32)
@@ -136,34 +136,12 @@ impl StandardRead<String> for Read<'_> {
             }),
         })
     }
-    fn context_inputs(&mut self) -> Result<ContextInputs<Vec<u8>>, Self::Error> {
-        let mut left = 0;
-        let mut right = self.quals.len();
-        while right > left && (self.quals[right - 1] as i8) <= self.tail {
-            right -= 1;
-        }
-        while left < right && (self.quals[left] as i8) <= self.tail {
-            left += 1;
-        }
-        let mut oriented = if left == right {
-            Vec::new()
-        } else if self.reverse {
-            simpleReverseComplement(self.bases)
-        } else {
-            self.bases.to_vec()
-        };
-        if !oriented.is_empty() {
-            let (l, r) = if self.reverse {
-                (self.bases.len() - right, self.bases.len() - left)
-            } else {
-                (left, right)
-            };
-            oriented[..l].fill(b'N');
-            oriented[r..].fill(b'N');
-        }
+    fn context_inputs(&mut self) -> Result<ContextInputs<Self::ContextBases>, Self::Error> {
         Ok(ContextInputs {
             original_length: self.length()?,
-            stranded_clipped_bases: oriented,
+            stranded_clipped_bases: getStrandedClippedBytes(
+                self.bases, self.quals, self.tail, self.reverse,
+            ),
         })
     }
     fn context_reverse(&mut self) -> Result<bool, Self::Error> {
@@ -299,7 +277,7 @@ impl<'a> BaseRecalibrationEngine<'a> {
         })
     }
 
-    fn makeReadTransform(&self, read: &mut SAMRecord) -> HtsResult<()> {
+    fn makeReadTransform(&self, read: &mut Cow<'_, SAMRecord>) -> HtsResult<()> {
         let cigar = read.getCigar().map_err(sam_error)?;
         let source = cigar.getCigarElements();
         if source.len() != 1
@@ -307,33 +285,41 @@ impl<'a> BaseRecalibrationEngine<'a> {
             || source[0].getOperator() != CigarOperator::M
         {
             let mut builder = CigarBuilder::new(true);
-            for e in elements(cigar) {
+            for e in iterElements(cigar) {
                 builder.add(e)?;
             }
-            read.setCigar(converted(builder.make())?);
+            let normalized = converted(builder.make())?;
+            read.to_mut().setCigar(normalized);
         }
         let n = read.getReadLength() as usize;
         if self.args.defaultBaseQualities >= 0
             && read.getBaseQualities().is_none_or(|q| q.len() < n)
         {
-            read.setBaseQualities(vec![self.args.defaultBaseQualities as u8; n]);
+            read.to_mut().setBaseQualities(vec![self.args.defaultBaseQualities as u8; n]);
         }
         if self.args.useOriginalBaseQualities {
             if let Some(qualities) = getOriginalBaseQualities(read)? {
-                read.setBaseQualities(qualities);
+                read.to_mut().setBaseQualities(qualities);
             }
         }
-        ReadClipper::hardClipAdaptorSequence(read)?;
-        ReadClipper::hardClipSoftClippedBases(read)
+        if let Some(clip) = ReadClipper::adaptorClip(read)? {
+            clip.applyHardClipBases(read.to_mut())?;
+        }
+        // Only a single non-empty M operation bypassed normalization.
+        // A still-borrowed read therefore cannot contain a soft clip.
+        if let Cow::Owned(changed) = read {
+            ReadClipper::hardClipSoftClippedBases(changed)?;
+        }
+        Ok(())
     }
     fn calculateIsSNPOrIndel(
         &mut self,
         read: &SAMRecord,
         bases: &[u8],
         reference: &mut ReferenceContext,
+        end: i32,
     ) -> HtsResult<()> {
         let start = read.getAlignmentStart();
-        let end = read.getAlignmentEnd().map_err(sam_error)?;
         let refBases = reference.getWindowBases(read.getReferenceName(), start, end)?;
         let reverse = read.getReadNegativeStrandFlag();
         for e in &mut self.errors {
@@ -383,22 +369,28 @@ impl<'a> BaseRecalibrationEngine<'a> {
         bases: &[u8],
         quals: &[u8],
         sites: &[(i32, i32)],
+        end: i32,
     ) -> HtsResult<()> {
         self.skip.clear();
         self.skip.extend(bases.iter().zip(quals).map(|(&b, &q)| {
             !isRegularBase(b) || i32::from(q as i8) < self.args.PRESERVE_QSCORES_LESS_THAN
         }));
+        if sites.is_empty() {
+            return Ok(());
+        }
         let length = bases.len() as i32;
         let start = read.getAlignmentStart();
-        let end = read.getAlignmentEnd().map_err(sam_error)?;
         let cigar = read.getCigar().map_err(sam_error)?;
         for &(a, b) in sites {
             if b < start || a > end {
                 continue;
             }
             let index = |v| getReadIndexForReferenceCoordinate(start, cigar, v);
-            let left = index(a).map_or(0, |(i, op)| i - i32::from(op == CigarOperator::D));
-            let right = index(b).map_or(length, |(i, _)| i + 1);
+            let first = index(a);
+            let last = if a == b { first } else { index(b) };
+            // Deletions shift only the inclusive start, even at a single site.
+            let left = first.map_or(0, |(i, op)| i - i32::from(op == CigarOperator::D));
+            let right = last.map_or(length, |(i, _)| i + 1);
             if left < right && left < length {
                 self.skip[left.max(0) as usize..right.min(length) as usize].fill(true);
             }
@@ -447,11 +439,32 @@ impl<'a> BaseRecalibrationEngine<'a> {
     }
     pub(crate) fn processRead(
         &mut self,
-        mut read: SAMRecord,
+        read: SAMRecord,
+        reference: &mut ReferenceContext,
+        known: &[(i32, i32)],
+    ) -> HtsResult<()> {
+        self.processRecord(Cow::Owned(read), reference, known)
+    }
+
+    /// ReadsPipelineSpark reuses the untransformed record when applying
+    /// the report. Detach once, at the first mutation of its training copy.
+    pub(crate) fn processBorrowedRead(
+        &mut self,
+        read: &SAMRecord,
+        reference: &mut ReferenceContext,
+        known: &[(i32, i32)],
+    ) -> HtsResult<()> {
+        self.processRecord(Cow::Borrowed(read), reference, known)
+    }
+
+    fn processRecord(
+        &mut self,
+        mut read: Cow<'_, SAMRecord>,
         reference: &mut ReferenceContext,
         known: &[(i32, i32)],
     ) -> HtsResult<()> {
         self.makeReadTransform(&mut read)?;
+        let read: &SAMRecord = read.as_ref();
         let length = read.getReadLength();
         if length == 0 {
             return Ok(());
@@ -474,10 +487,13 @@ impl<'a> BaseRecalibrationEngine<'a> {
         if quals.len() != bases.len() {
             return Err(user("Missing or incomplete base quality array."));
         }
-        self.calculateIsSNPOrIndel(&read, bases, reference)?;
+        // This is the transformed interval. No further clipping occurs before
+        // the known-site mask, so reuse the same CIGAR-derived end position.
+        let end = read.getAlignmentEnd().map_err(sam_error)?;
+        self.calculateIsSNPOrIndel(read, bases, reference, end)?;
         if let Some(baq) = self.baq.as_mut() {
             if self.errors.iter().flatten().any(|&e| e != 0.0) {
-                let Some(tag) = baq.baqRead(&read, reference)? else {
+                let Some(tag) = baq.baqRead(read, reference)? else {
                     return Ok(());
                 };
                 for errors in &mut self.errors {
@@ -485,7 +501,7 @@ impl<'a> BaseRecalibrationEngine<'a> {
                 }
             }
         }
-        self.calculateSkipArray(&read, bases, quals, known)?;
+        self.calculateSkipArray(read, bases, quals, known, end)?;
         let indel = |tag: &str| -> HtsResult<Option<Vec<u8>>> {
             let value = read.getStringAttribute(tag).map_err(user)?;
             match value {

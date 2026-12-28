@@ -59,14 +59,51 @@ impl AssemblyRegionEvaluator<ActivityAlleles<'_>> for HaplotypeCallerActivityEva
         reference: Option<&mut ReferenceContext>,
         features: FeatureContext<'_, ActivityAlleles<'_>>,
     ) -> HtsResult<ActivityProfileState> {
+        self.isActiveWithAlleles(locusPileup, reference, || match features.features {
+            Some(overlap) => overlap(features.interval),
+            None => Ok(false),
+        })
+    }
+}
+
+/// For a single-machine assembly iterator using the same variant reader
+/// at each locus and when preparing the associated padded assembly region.
+pub struct HaplotypeCallerFeatureEvaluator<'a> {
+    pub activity: HaplotypeCallerActivityEvaluator<'a>,
+    pub forceCallFiltered: bool,
+}
+
+impl AssemblyRegionEvaluator<super::HaplotypeCallerFeatures> for HaplotypeCallerFeatureEvaluator<'_> {
+    fn needsActivityReads(&self) -> bool {
+        true
+    }
+
+    fn isActive(
+        &mut self,
+        locusPileup: AlignmentContext<'_>,
+        reference: Option<&mut ReferenceContext>,
+        features: FeatureContext<'_, super::HaplotypeCallerFeatures>,
+    ) -> HtsResult<ActivityProfileState> {
+        let filtered = self.forceCallFiltered;
+        self.activity.isActiveWithAlleles(locusPileup, reference, || match features.features {
+            Some(source) => source.hasActivityAlleles(features.interval, filtered),
+            None => Ok(false),
+        })
+    }
+}
+
+impl HaplotypeCallerActivityEvaluator<'_> {
+    fn isActiveWithAlleles(
+        &mut self,
+        locusPileup: AlignmentContext<'_>,
+        reference: Option<&mut ReferenceContext>,
+        forced: impl FnOnce() -> HtsResult<bool>,
+    ) -> HtsResult<ActivityProfileState> {
         self.genotypers
             .dispatchActivity(
                 self.ploidyRegions,
                 locusPileup.getLocation().clone(),
-                || match features.features {
-                    Some(overlap) => overlap(features.interval),
-                    None => Ok(false),
-                },
+                forced,
                 locusPileup.elements.is_empty(),
                 |model, locus| {
                     let mut elements = Vec::with_capacity(locusPileup.elements.len());

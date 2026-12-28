@@ -17,7 +17,12 @@ use rupicard_jdk::java::lang::{double, math};
 const MAX_INDEL_SIZE_IN_PRIOR_MAP: i32 = 10;
 const INITIAL_HIGH_AF_WEIGHT: f64 = 0.01;
 
-pub struct SomaticClusteringModel {
+/// The filters borrow this same model throughout the traversal. A record is
+/// first scored against the learned parameters, then added to the training
+/// data. No filter sees a transient copy or a partially learned iteration.
+pub struct SomaticClusteringModel(std::cell::RefCell<ClusteringState>);
+
+struct ClusteringState {
     logVariantPriors: [f64; 21],
     outsidePriors: std::cell::RefCell<Vec<(i32, f64)>>,
     data: Vec<Datum>,
@@ -48,7 +53,7 @@ pub(crate) fn ln(x: f64) -> f64 {
     math::log_with_reciprocal(x, reciprocalEstimate)
 }
 
-impl SomaticClusteringModel {
+impl ClusteringState {
     pub fn new(
         logSnvPrior: f64,
         logIndelPrior: f64,
@@ -203,7 +208,7 @@ fn compare(a: f64, b: f64) -> std::cmp::Ordering {
     }
 }
 
-impl SomaticClusteringModel {
+impl ClusteringState {
     pub fn withStats(
         logSnvPrior: f64,
         logIndelPrior: f64,
@@ -227,12 +232,12 @@ impl SomaticClusteringModel {
         }
         Ok(model)
     }
-    pub fn record(
+    fn record(
         &mut self,
         tumorADs: &mut [i32],
-        tumorLogOdds: &[f64],
-        artifactProbabilities: &[f64],
-        nonSomaticProbabilities: &[f64],
+        tumorLogOdds: Option<&[f64]>,
+        artifactProbabilities: Option<&[f64]>,
+        nonSomaticProbabilities: Option<&[f64]>,
         vc: &VariantContext,
     ) -> HtsResult<()> {
         if tumorADs.len() != vc.getAlleles().len() {
@@ -248,8 +253,15 @@ impl SomaticClusteringModel {
             }
         }
         let total = tumorADs.iter().copied().map(i64::from).sum::<i64>() as i32;
+        let tumorLogOdds = tumorLogOdds.ok_or_else(|| {
+            exception("java.lang.NullPointerException", "Cannot read the array length because \"tumorLogOdds\" is null")
+        })?;
         for (i, &lod) in tumorLogOdds.iter().enumerate() {
-            let get = |array: &[f64]| {
+            let get = |array: Option<&[f64]>, name: &str| {
+                let array = array.ok_or_else(|| exception(
+                    "java.lang.NullPointerException",
+                    format!("Cannot invoke \"java.util.List.get(int)\" because \"{name}\" is null"),
+                ))?;
                 array.get(i).copied().ok_or_else(|| {
                     exception(
                         "java.lang.IndexOutOfBoundsException",
@@ -273,12 +285,12 @@ impl SomaticClusteringModel {
             {
                 continue;
             }
-            let artifact = get(artifactProbabilities)?;
+            let artifact = get(artifactProbabilities, "artifactProbabilities")?;
             if artifact > OBVIOUS_ARTIFACT_PROBABILITY_THRESHOLD {
                 self.obviousArtifactCount = self.obviousArtifactCount.wrapping_add(1);
                 continue;
             }
-            let nonSomatic = get(nonSomaticProbabilities)?;
+            let nonSomatic = get(nonSomaticProbabilities, "nonSomaticProbabilities")?;
             if nonSomatic > OBVIOUS_ARTIFACT_PROBABILITY_THRESHOLD {
                 continue;
             }
@@ -525,5 +537,76 @@ impl SomaticClusteringModel {
             cluster.learn(&self.data, &r)?;
         }
         Ok(())
+    }
+}
+
+impl SomaticClusteringModel {
+    pub fn new(
+        logSnvPrior: f64,
+        logIndelPrior: f64,
+        initialLogPriorOfVariantVersusArtifact: f64,
+    ) -> HtsResult<Self> {
+        ClusteringState::new(logSnvPrior, logIndelPrior, initialLogPriorOfVariantVersusArtifact)
+            .map(|state| Self(state.into()))
+    }
+
+    pub fn withStats(
+        logSnvPrior: f64,
+        logIndelPrior: f64,
+        initialLogPriorOfVariantVersusArtifact: f64,
+        stats: &Path,
+    ) -> HtsResult<Self> {
+        ClusteringState::withStats(
+            logSnvPrior, logIndelPrior, initialLogPriorOfVariantVersusArtifact, stats,
+        ).map(|state| Self(state.into()))
+    }
+
+    pub fn indelLength(vc: &VariantContext, altIndex: usize) -> HtsResult<i32> {
+        ClusteringState::indelLength(vc, altIndex)
+    }
+    pub fn getLogPriorOfSomaticVariant(&self, vc: &VariantContext, altIndex: usize) -> HtsResult<f64> {
+        self.0.borrow().getLogPriorOfSomaticVariant(vc, altIndex)
+    }
+    pub fn getLogPriorOfVariantVersusArtifact(&self) -> f64 {
+        self.0.borrow().getLogPriorOfVariantVersusArtifact()
+    }
+    pub fn probabilityOfSequencingError(&self, datum: &Datum) -> HtsResult<f64> {
+        self.0.borrow().probabilityOfSequencingError(datum)
+    }
+    pub fn logLikelihoodGivenSomatic(&self, totalCount: i32, altCount: i32) -> HtsResult<f64> {
+        self.0.borrow().logLikelihoodGivenSomatic(totalCount, altCount)
+    }
+    pub fn backgroundProbGivenSomatic(&self, totalCount: i32, altCount: i32) -> HtsResult<f64> {
+        self.0.borrow().backgroundProbGivenSomatic(totalCount, altCount)
+    }
+    pub fn clusteringMetadata(&self) -> Vec<(String, String)> {
+        self.0.borrow().clusteringMetadata()
+    }
+    pub fn record(
+        &self,
+        tumorADs: &mut [i32],
+        tumorLogOdds: &[f64],
+        artifactProbabilities: &[f64],
+        nonSomaticProbabilities: &[f64],
+        vc: &VariantContext,
+    ) -> HtsResult<()> {
+        self.recordNullable(
+            tumorADs, Some(tumorLogOdds), Some(artifactProbabilities), Some(nonSomaticProbabilities), vc,
+        )
+    }
+    pub(crate) fn recordNullable(
+        &self,
+        tumorADs: &mut [i32],
+        tumorLogOdds: Option<&[f64]>,
+        artifactProbabilities: Option<&[f64]>,
+        nonSomaticProbabilities: Option<&[f64]>,
+        vc: &VariantContext,
+    ) -> HtsResult<()> {
+        self.0.borrow_mut().record(
+            tumorADs, tumorLogOdds, artifactProbabilities, nonSomaticProbabilities, vc,
+        )
+    }
+    pub fn learnAndClearAccumulatedData(&self) -> HtsResult<()> {
+        self.0.borrow_mut().learnAndClearAccumulatedData()
     }
 }

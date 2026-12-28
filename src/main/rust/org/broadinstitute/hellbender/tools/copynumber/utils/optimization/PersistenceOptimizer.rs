@@ -5,6 +5,9 @@ use crate::contamination_math::double_cmp;
 #[cfg(feature = "jvm-free")]
 use crate::kernel_segmenter::double_cmp;
 
+// Components are indices into a Vec, so this value can never be assigned.
+const NO_COLOR: usize = usize::MAX;
+
 struct Component {
     leftIndex: usize,
     rightIndex: usize,
@@ -45,10 +48,17 @@ impl PersistenceOptimizer {
         let mut sortedIndices: Vec<_> = (0..data.len()).collect();
         sortedIndices.sort_by(|&a, &b| double_cmp(data[a], data[b]));
         let pairs = Self::findExtremaPairs(data, &sortedIndices);
-        let mut minimaIndices = vec![sortedIndices[0]];
-        minimaIndices.extend(pairs.iter().map(|p| p.minIndex));
-        let mut persistences = vec![data[sortedIndices[data.len() - 1]] - data[sortedIndices[0]]];
-        persistences.extend(pairs.into_iter().map(|p| p.persistence));
+        let minIndex = sortedIndices[0];
+        let globalPersistence = data[sortedIndices[data.len() - 1]] - data[minIndex];
+        drop(sortedIndices);
+        let mut minimaIndices = Vec::with_capacity(pairs.len() + 1);
+        let mut persistences = Vec::with_capacity(pairs.len() + 1);
+        minimaIndices.push(minIndex);
+        persistences.push(globalPersistence);
+        for pair in pairs {
+            minimaIndices.push(pair.minIndex);
+            persistences.push(pair.persistence);
+        }
         Ok(Self {
             minimaIndices,
             persistences,
@@ -63,14 +73,14 @@ impl PersistenceOptimizer {
     }
     fn findExtremaPairs(data: &[f64], sortedIndices: &[usize]) -> Vec<ExtremaPair> {
         let mut components = Vec::<Component>::new();
-        let mut colors = vec![None; data.len()];
+        let mut colors = vec![NO_COLOR; data.len()];
         let mut pairs = Vec::new();
         for &i in sortedIndices {
-            let left = i.checked_sub(1).and_then(|n| colors[n]);
-            let right = colors.get(i + 1).copied().flatten();
+            let left = if i == 0 { NO_COLOR } else { colors[i - 1] };
+            let right = colors.get(i + 1).copied().unwrap_or(NO_COLOR);
             match (left, right) {
-                (None, None) => {
-                    colors[i] = Some(components.len());
+                (NO_COLOR, NO_COLOR) => {
+                    colors[i] = components.len();
                     components.push(Component {
                         leftIndex: i,
                         rightIndex: i,
@@ -78,16 +88,16 @@ impl PersistenceOptimizer {
                         minValue: data[i],
                     });
                 }
-                (Some(c), None) | (None, Some(c)) => {
+                (c, NO_COLOR) | (NO_COLOR, c) => {
                     let component = &mut components[c];
                     if i + 1 == component.leftIndex {
                         component.leftIndex = i;
                     } else if i.checked_sub(1) == Some(component.rightIndex) {
                         component.rightIndex = i;
                     }
-                    colors[i] = Some(c);
+                    colors[i] = c;
                 }
-                (Some(l), Some(r)) => {
+                (l, r) => {
                     let a = components[l].minValue;
                     let b = components[r].minValue;
                     let dying = if b < a { l } else { r };
@@ -103,8 +113,8 @@ impl PersistenceOptimizer {
                     };
                     let from = components[merge].leftIndex;
                     let to = components[merge].rightIndex;
-                    colors[from] = Some(keep);
-                    colors[to] = Some(keep);
+                    colors[from] = keep;
+                    colors[to] = keep;
                     if components[keep].minIndex > components[merge].minIndex {
                         components[keep].leftIndex = from;
                     } else {
@@ -114,6 +124,9 @@ impl PersistenceOptimizer {
                 }
             }
         }
+        drop(colors);
+        drop(components);
+        // Ties retain the encounter order of the watershed traversal.
         pairs.sort_by(|a, b| double_cmp(b.persistence, a.persistence));
         pairs
     }

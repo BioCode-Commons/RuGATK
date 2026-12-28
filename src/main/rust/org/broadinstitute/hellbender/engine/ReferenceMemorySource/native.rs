@@ -2,11 +2,12 @@
 //! original padded ReferenceBases, including queries on a cropped window.
 #![allow(non_snake_case)]
 use crate::{
+    byte_array_iterator_native::{validIndex, ByteArrayIterator},
     failure::{Failure, HtsResult},
     simple_interval::SimpleInterval,
     utils_reference_bases_native::ReferenceBases,
 };
-use ruhtsjdk::htsjdk::samtools::SAMSequenceDictionary;
+use ruhtsjdk::htsjdk::samtools::{reference::ReferenceSequence, SAMSequenceDictionary};
 
 pub struct ReferenceMemorySource<'a> {
     bases: ReferenceBases<'a, &'a [u8]>,
@@ -15,17 +16,6 @@ pub struct ReferenceMemorySource<'a> {
 
 fn argument(reason: String) -> Failure {
     Failure(3, format!("java.lang.IllegalArgumentException: {reason}"))
-}
-
-fn validIndex(i: i32, size: i32) -> HtsResult<()> {
-    crate::utils::validIndex(i, size)
-        .map(|_| ())
-        .map_err(|e| match e {
-            crate::sample_list::SampleListError::IllegalArgumentException(message) => {
-                argument(message)
-            }
-            _ => unreachable!("validIndex only throws an IllegalArgumentException"),
-        })
 }
 
 impl<'a> ReferenceMemorySource<'a> {
@@ -44,26 +34,10 @@ impl<'a> ReferenceMemorySource<'a> {
     }
 
     /// Same half-open bounds and validation order as ByteArrayIterator.
-    pub fn query(&self, interval: &SimpleInterval) -> HtsResult<impl Iterator<Item = u8> + 'a> {
+    pub fn query(&self, interval: &SimpleInterval) -> HtsResult<ByteArrayIterator<'a>> {
         let startIndex = interval.getStart() - self.bases.getInterval().getStart();
         let stopIndex = startIndex.wrapping_add(interval.size());
-        let size = self.bases.getInterval().size();
-        validIndex(startIndex, size)?;
-        if stopIndex > size {
-            return Err(argument(format!(
-                "stopIndex is {stopIndex} yet we only have {size} bytes."
-            )));
-        }
-        if stopIndex < startIndex {
-            return Err(argument(format!(
-                "stopIndex<firstIndex ({stopIndex}<{startIndex})"
-            )));
-        }
-        Ok(
-            self.bases.getBases()[startIndex as usize..stopIndex as usize]
-                .iter()
-                .copied(),
-        )
+        ByteArrayIterator::range(self.bases.getBases(), startIndex, stopIndex)
     }
 
     /// Returns the dictionary index and the immutable sequence. The target
@@ -97,5 +71,22 @@ impl<'a> ReferenceMemorySource<'a> {
             return Err(argument(format!("{startIndex} > {end}")));
         }
         Ok((contigIndex, &bytes[startIndex as usize..end as usize]))
+    }
+}
+
+impl crate::reference_data_source_native::ReferenceDataSource for ReferenceMemorySource<'_> {
+    fn queryAndPrefetch(
+        &mut self, contig: &str, start: i64, stop: i64,
+    ) -> HtsResult<ReferenceSequence> {
+        let (index, bytes) = ReferenceMemorySource::queryAndPrefetch(self, contig, start, stop)?;
+        Ok(ReferenceSequence::new(contig, index, bytes))
+    }
+
+    fn query(&mut self, interval: &SimpleInterval) -> HtsResult<ByteArrayIterator<'_>> {
+        ReferenceMemorySource::query(self, interval)
+    }
+
+    fn getSequenceDictionary(&self) -> HtsResult<&SAMSequenceDictionary> {
+        Ok(ReferenceMemorySource::getSequenceDictionary(self))
     }
 }

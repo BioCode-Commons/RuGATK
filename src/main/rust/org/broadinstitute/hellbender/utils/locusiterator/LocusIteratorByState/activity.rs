@@ -13,7 +13,10 @@ use crate::{
     read_walker_native::library::read_group,
 };
 use ruhtsjdk::htsjdk::samtools::{SAMFileHeader, SAMRecord, SAMRecordBuffer};
-use std::{borrow::Cow, cell::RefCell};
+use std::{
+    borrow::Cow,
+    cell::{Cell, RefCell},
+};
 
 pub struct LocusRead<'h, R = RefCell<SAMRecord>> {
     record: R,
@@ -23,6 +26,10 @@ pub struct LocusRead<'h, R = RefCell<SAMRecord>> {
     bases: Option<SAMRecordBuffer>,
     quals: Option<SAMRecordBuffer>,
 }
+
+// Activity pileups share one cursor per read. Its two fields are the
+// CIGAR element index and that element's start relative to the alignment.
+pub(crate) type ActivityRead<'h> = LocusRead<'h, Cell<(u32, i32)>>;
 
 impl<'h> LocusRead<'h> {
     /// Use the merged header. The known single-sample shortcut intentionally
@@ -39,7 +46,7 @@ impl<'h> LocusRead<'h> {
                 .getReadGroup(read_group(&read)?)
                 .and_then(|group| group.getSample()),
         };
-        let view = LocusRead::fromView(&read, sample.map(Cow::Borrowed))?;
+        let view = ActivityRead::fromView(&read, sample.map(Cow::Borrowed))?;
         Ok(Self {
             record: RefCell::new(read),
             sample: view.sample,
@@ -64,7 +71,7 @@ impl<'h> LocusRead<'h> {
 
 // A borrowed shard retains its SAM records. The read-only activity path
 // needs only the shared base/quality buffers and CIGAR, never auxiliary tags.
-impl<'h> LocusRead<'h, ()> {
+impl<'h> LocusRead<'h, Cell<(u32, i32)>> {
     pub(crate) fn fromView(read: &SAMRecord, sample: Option<Cow<'h, str>>) -> HtsResult<Self> {
         let cigar = read
             .getCigar()
@@ -79,28 +86,53 @@ impl<'h> LocusRead<'h, ()> {
             cigar,
             bases: read.getReadBasesBuffer(),
             quals: read.getBaseQualitiesBuffer(),
-            record: (),
+            record: Cell::new((0, 0)),
         })
     }
 
     pub(crate) fn atReferenceOffset(
         &self,
         offset: i32,
-        mut referenceOffset: i32,
+        referenceOffset: i32,
     ) -> HtsResult<PileupElement<'_, Self>> {
-        for (i, op) in self.cigar.iter().enumerate() {
+        // A single aligned run needs no cursor load. Keep the ordinary
+        // edge-state error below for positions outside the alignment.
+        if let [op] = self.cigar.as_slice() {
+            if op.consumes_reference_bases && referenceOffset >= 0 && referenceOffset < op.length {
+                return Ok(PileupElement::new(self, offset, op, 0, referenceOffset));
+            }
+        }
+        let (cached, start) = self.record.get();
+        // A repeated locus or a backward step within this element still
+        // uses its start. Earlier offsets require the original prefix.
+        let (mut i, mut remaining) = if referenceOffset >= start {
+            (cached as usize, referenceOffset - start)
+        } else {
+            (0, referenceOffset)
+        };
+        let mut cacheable = referenceOffset >= 0;
+        while let Some(op) = self.cigar.get(i) {
             if op.consumes_reference_bases {
-                if referenceOffset >= 0 && referenceOffset < op.length {
+                if remaining >= 0 && remaining < op.length {
+                    // For a nonnegative prefix all skipped lengths fit in
+                    // the requested offset, so this subtraction cannot wrap.
+                    if i != cached as usize && cacheable && i <= u32::MAX as usize {
+                        self.record.set((i as u32, referenceOffset - remaining));
+                    }
                     return Ok(PileupElement::new(
                         self,
                         offset,
                         op,
                         i as i32,
-                        referenceOffset,
+                        remaining,
                     ));
                 }
-                referenceOffset = referenceOffset.wrapping_sub(op.length);
+                // Preserve Java int subtraction even for a wrapped query.
+                // Do not cache a prefix reached by wrapping arithmetic.
+                cacheable &= op.length >= 0;
+                remaining = remaining.wrapping_sub(op.length);
             }
+            i += 1;
         }
         Err(exception(
             "java.lang.IllegalArgumentException",

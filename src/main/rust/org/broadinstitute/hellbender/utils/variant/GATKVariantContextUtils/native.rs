@@ -112,10 +112,14 @@ pub(crate) fn makeGenotypeCall(
     allelesToUse: &[Allele],
     originalGT: &Genotype,
 ) -> HtsResult<bool> {
-    use GenotypeAssignmentMethod::{BEST_MATCH_TO_ORIGINAL, DO_NOT_ASSIGN_GENOTYPES, PREFER_PLS, SET_TO_NO_CALL_NO_ANNOTATIONS, USE_PLS_TO_ASSIGN};
+    use GenotypeAssignmentMethod::{
+        BEST_MATCH_TO_ORIGINAL, DO_NOT_ASSIGN_GENOTYPES, PREFER_PLS, SET_TO_NO_CALL,
+        SET_TO_NO_CALL_NO_ANNOTATIONS, USE_PLS_TO_ASSIGN, USE_POSTERIORS_ANNOTATION,
+    };
     if !matches!(
         assignmentMethod,
-        BEST_MATCH_TO_ORIGINAL | DO_NOT_ASSIGN_GENOTYPES | PREFER_PLS | SET_TO_NO_CALL_NO_ANNOTATIONS | USE_PLS_TO_ASSIGN
+        BEST_MATCH_TO_ORIGINAL | DO_NOT_ASSIGN_GENOTYPES | PREFER_PLS | SET_TO_NO_CALL
+            | SET_TO_NO_CALL_NO_ANNOTATIONS | USE_PLS_TO_ASSIGN | USE_POSTERIORS_ANNOTATION
     ) {
         return Err(Failure(3, format!(
             "java.lang.UnsupportedOperationException: unsupported native genotype assignment method {assignmentMethod:?}"
@@ -124,13 +128,20 @@ pub(crate) fn makeGenotypeCall(
     // Assignment uses the original ploidy, even when the caller used a
     // nonzero default to compute the shape of a ploidy-zero sample's PLs.
     let ploidy = originalGT.getPloidy();
+    if assignmentMethod == SET_TO_NO_CALL {
+        // The upstream method deliberately bypasses the zero-depth reset
+        // in this mode. Preserve projected PL, DP, GQ and allele counts.
+        gb.alleles(vec![Allele::NO_CALL; ploidy as usize]);
+        return Ok(true);
+    }
     // For the supported assignment modes every later branch replaces GT.
     // Only the early return requires materializing this initial no-call.
     if noData(gb, originalGT) { return Ok(false); }
 
-    if assignmentMethod == DO_NOT_ASSIGN_GENOTYPES {
-        // SelectVariants retains the original alleles after likelihood
-        // projection, except a zero-quality hom-ref or missing genotype.
+    if matches!(assignmentMethod, DO_NOT_ASSIGN_GENOTYPES | USE_POSTERIORS_ANNOTATION) {
+        // Neither mode enters an assignment branch in GATK 4.7.0.0.
+        // The copied input GT survives unless the preliminary zero-quality
+        // hom-ref or missing-genotype check has already reset it.
         if originalGT.getGQ() == 0 && (originalGT.isHomRef() || originalGT.isNoCall()) {
             gb.alleles(vec![Allele::NO_CALL; ploidy as usize]);
         } else {
@@ -1190,4 +1201,67 @@ pub fn splitVariantContextToEvents(
     splitVariantContextToBiallelics(
         vc.clone(), trimLeft, genotypeAssignmentMethod, keepOriginalChrCounts,
     )?.iter().map(Event::ofWithoutAttributes).collect()
+}
+
+/// Create the writer for a resolved output path. The caller supplies its
+/// logger so the unrecognized-extension warning respects the current level.
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+pub fn createVCFWriter(
+    outPath: &std::path::Path,
+    referenceDictionary: Option<ruhtsjdk::htsjdk::samtools::SAMSequenceDictionary>,
+    createMD5: bool,
+    options: impl IntoIterator<Item = ruhtsjdk::htsjdk::variant::variantcontext::writer::Options>,
+    warn: impl FnOnce(&str),
+) -> HtsResult<Box<dyn ruhtsjdk::htsjdk::variant::variantcontext::writer::VariantContextWriter>> {
+    createVCFWriterWithClosePolicy(outPath, referenceDictionary, createMD5, options, warn, false)
+}
+
+/// If the caller can abandon the stream before close(), it may opt in to
+/// Java BufferedOutputStream's behavior of discarding the pending bytes.
+/// Already committed writes and an explicit close are unaffected.
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+pub(crate) fn createVCFWriterWithClosePolicy(
+    outPath: &std::path::Path,
+    referenceDictionary: Option<ruhtsjdk::htsjdk::samtools::SAMSequenceDictionary>,
+    createMD5: bool,
+    options: impl IntoIterator<Item = ruhtsjdk::htsjdk::variant::variantcontext::writer::Options>,
+    warn: impl FnOnce(&str),
+    discardUnflushedOnDrop: bool,
+) -> HtsResult<Box<dyn ruhtsjdk::htsjdk::variant::variantcontext::writer::VariantContextWriter>> {
+    use ruhtsjdk::htsjdk::{
+        samtools::util::RuntimeIOException,
+        variant::variantcontext::writer::{OutputType, VariantContextWriterBuilder},
+    };
+    fn writerFailure(e: std::io::Error) -> Failure {
+        if e.get_ref().is_some_and(|cause| cause.is::<RuntimeIOException>()) {
+            crate::queryname_sam::exception("htsjdk.samtools.util.RuntimeIOException", e)
+        } else {
+            crate::variant_walker_base_native::writerError(e)
+        }
+    }
+
+    let mut builder = VariantContextWriterBuilder::new();
+    builder.setDiscardUnflushedOnDrop(discardUnflushedOnDrop);
+    builder.clearOptions().setOutputPath(outPath).map_err(writerFailure)?;
+    if VariantContextWriterBuilder::determineOutputTypeFromFile(outPath).map_err(writerFailure)?
+        == OutputType::UNSPECIFIED
+    {
+        let name = outPath.file_name().unwrap_or_default().to_string_lossy();
+        let suffix = name.rsplit(['/', '\\']).next()
+            .and_then(|file| file.rsplit_once('.')).map_or("", |(_, suffix)| suffix);
+        warn(&format!(
+            "Can't determine output variant file format from output file extension \"{suffix}\". Defaulting to VCF."
+        ));
+        builder.setOutputFileType(OutputType::VCF).map_err(writerFailure)?;
+    }
+    if createMD5 {
+        builder.setCreateMD5(true);
+    }
+    if let Some(dictionary) = referenceDictionary {
+        builder.setReferenceDictionary(dictionary);
+    }
+    for option in options {
+        builder.setOption(option);
+    }
+    builder.build().map_err(writerFailure)
 }

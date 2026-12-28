@@ -93,6 +93,22 @@ fn getAttributeAsStringStream(
     })
 }
 
+pub const GATKSV_CONTIG_ALIGNMENTS_READ_GROUP_ID: &str = "GATKSVContigAlignments";
+
+pub fn getSamRecordComparator(
+    sortOrder: ruhtsjdk::htsjdk::samtools::SortOrder,
+) -> HtsResult<Box<dyn ruhtsjdk::htsjdk::samtools::SAMRecordComparator + Send + Sync>> {
+    use ruhtsjdk::htsjdk::samtools::SortOrder;
+    match sortOrder {
+        SortOrder::queryname | SortOrder::coordinate => {
+            Ok(sortOrder.getComparatorInstance().expect("SAM record order"))
+        }
+        _ => Err(crate::variant_walker::native::user(
+            "Unsupported assembly alignment sort order specified",
+        )),
+    }
+}
+
 pub(crate) fn getSampleId(
     header: &ruhtsjdk::htsjdk::samtools::SAMFileHeader,
 ) -> HtsResult<Option<&str>> {
@@ -157,4 +173,22 @@ pub(crate) fn fnvLong64(start: i64, toHash: i64) -> i64 {
     toHash.to_be_bytes().into_iter().fold(start, |hash, byte| {
         (hash ^ i64::from(byte)).wrapping_mul(1_099_511_628_211)
     })
+}
+
+pub(crate) fn uniquify(
+    coll1: Option<&[crate::sv_kmer_long::SVKmerLong]>,
+    coll2: Option<&[crate::sv_kmer_long::SVKmerLong]>,
+) -> HtsResult<crate::hopscotch_set_spark::HopscotchSetSpark<crate::sv_kmer_long::SVKmerLong>> {
+    let null = |which: &str| crate::failure::Failure(3,
+        format!("java.lang.IllegalArgumentException: {which} collection of kmers is null")
+    );
+    let first = coll1.ok_or_else(|| null("first"))?;
+    let second = coll2.ok_or_else(|| null("second"))?;
+    let mut kmers = crate::hopscotch_set_spark::HopscotchSetSpark::new(
+        (first.len() as i32).wrapping_add(second.len() as i32)
+    );
+    for &kmer in first.iter().chain(second) {
+        kmers.add(kmer)?;
+    }
+    Ok(kmers)
 }

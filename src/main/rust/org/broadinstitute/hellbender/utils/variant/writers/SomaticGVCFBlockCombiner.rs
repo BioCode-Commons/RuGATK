@@ -77,7 +77,7 @@ impl SomaticGVCFBlockCombiner {
         let key = boxed(env, n)?;
         let range = invoke!(
             env,
-            self.gqPartitions.as_obj(),
+            self.javaPartitions()?,
             "get",
             "(Ljava/lang/Comparable;)Ljava/lang/Object;",
             &[(&key).into()]

@@ -28,6 +28,10 @@ RUGATK_BACKEND=jvm-free python3 gatk --list
 
 This backend runs local commands with selected options and has no Java fallback. Set `RUGATK_BIN` to select a different executable. The [GenomicsDB subset](GenomicsDB/README.md) covers new local germline workspaces with one or more interval partitions and joint genotyping. It uses Rust implementations of the storage and query operations.
 
+The JVM-free `GetSampleName` and `PrintReadsHeader` commands accept tagged inputs and preserve input order. If you specify `--read-index`, provide one index per input in the same order.
+
+The local Spark `RowMatrix` implementation reports error code 69 for SVD requests that require ARPACK or DBDSDC divide-and-conquer. The R library resource is the unmodified `gsalib` 2.1 archive from GATK 4.7.0.0, including its license and example table.
+
 For local structural variant VCFs, use `SVAnnotate`, `SVStratify`, `SVCluster`, `GroupedSVCluster` and `SVConcordance`. `JointGermlineCNVSegmentation` supports local inputs with pedigree annotations. `FilterFuncotations` filters VCFs already annotated by Funcotator. `CollectF1R2Counts` produces count archives for `LearnReadOrientationModel`.
 
 Enable `htsjdk-libdeflate` as described below to use `Funcotator` and `FuncotateSegments`. The local hg38 implementation supports GENCODE v27. `Funcotator` writes VCF and accepts selected simpleXSV and indexed VCF data sources. Reannotation of existing FUNCOTATION fields is unavailable. `FuncotateSegments` writes annotated segments and a gene list in SEG mode. The Rust library also contains Mutect2 components. The full Mutect2 command is still in development.

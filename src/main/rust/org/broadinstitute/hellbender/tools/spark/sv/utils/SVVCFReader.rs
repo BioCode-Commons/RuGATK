@@ -38,7 +38,9 @@ pub(crate) fn withVariantSource<T>(
         }
     })?;
     let result = (|| {
-        checkIndex(raw,None,source.isQueryable().map_err(user)?)?;
+        // FeatureDataSource(String, null, ...) uses the original path as
+        // the feature name as well as its source.
+        checkIndex(raw, Some(raw), source.isQueryable().map_err(user)?)?;
         scan(&mut source)
     })();
     let closed = source.close().map_err(user);

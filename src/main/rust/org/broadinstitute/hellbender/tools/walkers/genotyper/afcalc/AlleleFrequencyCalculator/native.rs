@@ -221,7 +221,7 @@ impl AlleleFrequencyCalculator {
     }
     /// Exact single-sample biallelic marginalization for activity detection.
     /// The first maximum wins before and after adding the prior, including ties.
-    #[cfg(feature = "jvm-free")]
+    #[cfg(any(feature = "jvm-free", feature = "htsjdk-jni"))]
     pub fn calculateSingleSampleBiallelicNonRefPosterior(
         &self,
         log10GenotypeLikelihoods: &[f64],

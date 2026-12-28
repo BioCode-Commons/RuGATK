@@ -1,8 +1,10 @@
 //! HaplotypeCallerEngine.callRegion after genotyping, in single-sample
-//! reference confidence mode. No posterior priors or per-interval ploidy.
+//! reference confidence mode. Each flank is a separate assembly region.
 use super::no_variation::{
-    calculateRegionConfidence, referenceModelForNoVariation, FinalizedAssemblyRegion,
+    calculateRegionConfidence, referenceModelForNoVariationWithPriors, FinalizedAssemblyRegion,
 };
+#[cfg(feature = "gkl-bgzf")]
+use crate::reference_confidence_model::native::RegionPriors;
 use crate::{
     assembly_region_native::TrimmedRegion,
     assembly_region_trimmer_native::{Flank, Result as TrimmingResult},
@@ -20,7 +22,7 @@ use ruhtsjdk::htsjdk::{
     samtools::{SAMFileHeader, SAMRecord},
     variant::variantcontext::VariantContext,
 };
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 
 /// A read likelihood projection for one sample. The evidence in this
 /// region has already been realigned to haplotypes, unlike the reads that
@@ -56,23 +58,79 @@ pub fn containsCalls(calls: &[VariantContext]) -> HtsResult<bool> {
 /// Called after containsCalls returned true. Without any called genotypes
 /// HC runs referenceModelForNoVariation on the original, untrimmed region
 /// instead, independently of the trimmed variant span.
-pub fn referenceModelForCalledRegion<'v>(
+pub fn referenceModelForCalledRegion<'v, R: Borrow<SAMRecord>>(
     model: &mut ReferenceConfidenceModel,
     snps: &mut RefVsAnyModel,
     referenceReader: &mut ReferenceContext,
     trimmingResult: &TrimmingResult<'_, '_>,
-    input: GenotypedRegion<'_, 'v>,
+    input: GenotypedRegion<'_, 'v, R>,
     mappingQualityThreshold: i32,
     keepRG: Option<&str>,
 ) -> Result<Vec<Cow<'v, VariantContext>>, ConfidenceError> {
-    let sample = input.sample;
+    referenceModelForCalledRegionWithPriors(
+        model,
+        snps,
+        referenceReader,
+        trimmingResult,
+        input,
+        mappingQualityThreshold,
+        keepRG,
+        #[cfg(feature = "gkl-bgzf")]
+        None,
+    )
+}
+
+/// The same support records from the untrimmed assembly region apply to
+/// both flanks and the center. An empty callset still requests posteriors.
+#[allow(clippy::too_many_arguments)]
+pub fn referenceModelForCalledRegionWithPriors<'v, R: Borrow<SAMRecord>>(
+    model: &mut ReferenceConfidenceModel,
+    snps: &mut RefVsAnyModel,
+    referenceReader: &mut ReferenceContext,
+    trimmingResult: &TrimmingResult<'_, '_>,
+    input: GenotypedRegion<'_, 'v, R>,
+    mappingQualityThreshold: i32,
+    keepRG: Option<&str>,
+    #[cfg(feature = "gkl-bgzf")] priors: Option<&RegionPriors<'_>>,
+) -> Result<Vec<Cow<'v, VariantContext>>, ConfidenceError> {
     let ploidy = input.ploidy;
+    referenceModelForCalledRegionWithPloidy(
+        model, snps, referenceReader, trimmingResult, input, mappingQualityThreshold, keepRG,
+        None, ploidy,
+        #[cfg(feature = "gkl-bgzf")]
+        priors,
+    )
+}
+
+/// The center already has the genotyper selected for the *original* span.
+/// A trimmed flank independently selects a model from its unpadded span,
+/// falling back to the global sample ploidy, not to the center's ploidy.
+#[allow(clippy::too_many_arguments)]
+pub fn referenceModelForCalledRegionWithPloidy<'v, R: Borrow<SAMRecord>>(
+    model: &mut ReferenceConfidenceModel,
+    snps: &mut RefVsAnyModel,
+    referenceReader: &mut ReferenceContext,
+    trimmingResult: &TrimmingResult<'_, '_>,
+    input: GenotypedRegion<'_, 'v, R>,
+    mappingQualityThreshold: i32,
+    keepRG: Option<&str>,
+    ploidyRegions: Option<&super::PloidyRegions>,
+    defaultPloidy: i32,
+    #[cfg(feature = "gkl-bgzf")] priors: Option<&RegionPriors<'_>>,
+) -> Result<Vec<Cow<'v, VariantContext>>, ConfidenceError> {
+    let sample = input.sample;
     let useSoftClippedBases = input.useSoftClippedBases;
     let indelInformativeDepthIndelSize = input.indelInformativeDepthIndelSize;
     let mut calculateFlank = |model: &mut ReferenceConfidenceModel,
                               snps: &mut RefVsAnyModel,
                               mut flank: TrimmedRegion<'_>| {
-        referenceModelForNoVariation(
+        let ploidy = match ploidyRegions {
+            Some(regions) => regions
+                .samplePloidyForRegion(&flank.activeSpan, defaultPloidy)
+                .map_err(ConfidenceError::Failure)?,
+            None => defaultPloidy,
+        };
+        referenceModelForNoVariationWithPriors(
             model,
             snps,
             referenceReader,
@@ -89,6 +147,8 @@ pub fn referenceModelForCalledRegion<'v>(
                 indelInformativeDepthIndelSize,
             },
             true,
+            #[cfg(feature = "gkl-bgzf")]
+            priors,
         )
     };
     let mut result = Vec::new();
@@ -109,7 +169,13 @@ pub fn referenceModelForCalledRegion<'v>(
         }
         None => {}
     }
-    let center = calculateRegionConfidence(model, snps, input)?;
+    let center = calculateRegionConfidence(
+        model,
+        snps,
+        input,
+        #[cfg(feature = "gkl-bgzf")]
+        priors,
+    )?;
     if result.is_empty() {
         result = center;
     } else {

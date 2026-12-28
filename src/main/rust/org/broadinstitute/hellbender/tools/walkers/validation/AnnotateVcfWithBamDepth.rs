@@ -3,6 +3,7 @@
 use crate::{
     abstract_concordance_walker::{appendWalkerArguments, getDateTimeForDisplay},
     failure::{Failure, HtsResult},
+    feature_interval_iterator_native::traverseVariants,
     gatk_tool_native::sequences,
     read_walker_native::wellformedReadFilter,
     reads_context::{ReadsContext, ReadsDataSource},
@@ -184,7 +185,12 @@ impl AnnotateVcfWithBamDepth {
                     self.apply(&vc, depth)?;
                 }
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                // The caller flushes a pending prefix on an input error.
+                // This singleton has already been queried and must not run twice.
+                variants.clear();
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -302,45 +308,23 @@ fn execute(args: &[impl AsRef<OsStr>]) -> HtsResult<()> {
         let mut batch: Vec<VariantContext> = Vec::with_capacity(batch_size);
         let mut context =
             ReadsContext::new(reads.as_mut(), None, filter.then_some(wellformedReadFilter));
-        for i in 0..ranges.len().max(1) {
-            let cursor = match ranges.get(i) {
-                Some(region) => {
-                    reader.query(region.getContig(), region.getStart(), region.getEnd())
-                }
-                None => reader.iterator(),
+        let status = traverseVariants(&mut reader, &ranges, |vc| {
+            if batch.len() == batch_size
+                || batch.last().is_some_and(|last| {
+                    last.getContig() != vc.getContig()
+                        || vc.getStart() < last.getStart()
+                        || vc.getStart().saturating_sub(last.getEnd()) > 16_384
+                })
+            {
+                tool.applyBatch(&mut batch, &mut context)?;
             }
-            .map_err(user)?;
-            for row in cursor {
-                let vc = match row {
-                    Ok(vc) => vc,
-                    Err(error) => {
-                        tool.applyBatch(&mut batch, &mut context)?;
-                        return Err(user(error));
-                    }
-                };
-                if i > 0 {
-                    let prev = &ranges[i - 1];
-                    if prev.getContig() == vc.getContig()
-                        && prev.getStart() <= vc.getEnd()
-                        && prev.getEnd() >= vc.getStart()
-                    {
-                        continue;
-                    }
-                }
-                if batch.len() == batch_size
-                    || batch.last().is_some_and(|last| {
-                        last.getContig() != vc.getContig()
-                            || vc.getStart() < last.getStart()
-                            || vc.getStart().saturating_sub(last.getEnd()) > 16_384
-                    })
-                {
-                    tool.applyBatch(&mut batch, &mut context)?;
-                }
-                batch.push(vc);
-            }
-            tool.applyBatch(&mut batch, &mut context)?;
-        }
-        Ok(())
+            batch.push(vc);
+            Ok(())
+        });
+        // Only variants already delivered by the driving iterator can
+        // contribute to the partial VCF ahead of a subsequent read error.
+        tool.applyBatch(&mut batch, &mut context)?;
+        status
     })();
     let close = tool.closeTool();
     traversal?;

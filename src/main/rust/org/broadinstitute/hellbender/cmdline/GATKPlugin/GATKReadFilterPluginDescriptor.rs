@@ -555,11 +555,40 @@ pub(crate) mod native {
         let ms=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().subsec_millis();
         eprintln!("{time}.{ms:03} WARN  GATKReadFilterPluginDescriptor - {message}");
     }
-    fn hashOrder(names:&[String])->HtsResult<Vec<String>> {
-        let unsupported=||Failure(69,"Unsupported Java hash set tree for read filter names".into());
-        let set=HashSet::fromCollection(names.iter().cloned()).map_err(|_|unsupported())?;
-        let result=set.iter().map_err(|_|unsupported())?.cloned().collect();
+    fn unsupportedTree() -> Failure {
+        Failure(69, "Unsupported Java hash set tree for read filter names".into())
+    }
+
+    // The descriptor uses HashSet(Collection) for the ordered intersections
+    // it displays. Borrow the names rather than copying each string.
+    fn hashOrder<'a>(names: &[&'a str]) -> HtsResult<Vec<&'a str>> {
+        let set = HashSet::fromCollection(names.iter().copied()).map_err(|_| unsupportedTree())?;
+        let result = set.iter().map_err(|_| unsupportedTree())?.copied().collect();
         Ok(result)
+    }
+
+    fn checkDuplicates(names: &[String], action: &str) -> HtsResult<()> {
+        if names.len() < 2 { return Ok(()); }
+        // Utils.getDuplicatedItems uses a default HashSet via Collectors.toSet.
+        // In particular, repeated input does not determine its capacity.
+        let mut duplicates = HashSet::new();
+        for (i, name) in names.iter().enumerate() {
+            if names[..i].contains(name) {
+                duplicates.add(name.as_str()).map_err(|_| unsupportedTree())?;
+            }
+        }
+        let mut ordered = duplicates.iter().map_err(|_| unsupportedTree())?.copied();
+        if let Some(first) = ordered.next() {
+            let mut joined = first.to_owned();
+            for name in ordered {
+                joined.push_str(", ");
+                joined.push_str(name);
+            }
+            return Err(Failure(1, format!(
+                "Illegal argument value: The read filter(s) are {action} more than once: {joined}"
+            )));
+        }
+        Ok(())
     }
 
     // Only discovered plugins contribute their own named arguments.
@@ -576,6 +605,7 @@ pub(crate) mod native {
     /// from the discovered plugins, even when a tool default shares its name.
     /// A missing default survives validation and fails after the writer opens.
     pub(crate) fn checkResolvedInstances(args: &ParsedArguments<'_>) -> HtsResult<()> {
+        if args.getAllUserEnabledReadFilterNames().next().is_none() { return Ok(()); }
         let Some(discovered) = crate::config_factory_native::restrictedReadFilters() else {
             return Ok(());
         };
@@ -589,51 +619,76 @@ pub(crate) mod native {
         Ok(())
     }
 
-    pub(crate) fn validateAndResolvePlugins(args:&ParsedArguments<'_>,defaults:&[&str])->HtsResult<()> {
-        let enabled=args.getUserEnabledReadFilterNames();
-        let disabled=args.getUserDisabledReadFilterNames();
-        let inverted=args.getUserEnabledInvertedReadFilterNames();
-        for (names,action) in [(enabled,"enabled"),(disabled,"disabled")] {
-            let duplicates=names.iter().enumerate().filter_map(|(i,n)|names[..i].contains(n).then_some(n.clone())).collect::<Vec<_>>();
-            if !duplicates.is_empty() {
-                let dup=hashOrder(&duplicates)?.join(", ");
-                return Err(Failure(1,format!("Illegal argument value: The read filter(s) are {action} more than once: {dup}")));
-            }
+    pub(crate) fn validateAndResolvePlugins(
+        args: &ParsedArguments<'_>, defaults: &[&str],
+    ) -> HtsResult<()> {
+        let enabled = args.getUserEnabledReadFilterNames();
+        let disabled = args.getUserDisabledReadFilterNames();
+        let inverted = args.getUserEnabledInvertedReadFilterNames();
+        // Dependent argument checks run before this method. With no explicit
+        // filter names none of the intersections or warnings below can fire.
+        if enabled.is_empty() && disabled.is_empty() && inverted.is_empty() {
+            return Ok(());
         }
-        let all=args.getAllUserEnabledReadFilterNames().cloned().collect::<Vec<_>>();
-        let both=hashOrder(&all)?.into_iter().filter(|n|disabled.contains(n)).collect::<Vec<_>>();
-        if !both.is_empty() {
-            return Err(Failure(1,format!("The read filter(s): {} are both enabled and disabled",both.join(", "))));
+        checkDuplicates(enabled, "enabled")?;
+        checkDuplicates(disabled, "disabled")?;
+        if !disabled.is_empty() && args.getAllUserEnabledReadFilterNames().any(|n| disabled.contains(n)) {
+            let all: Vec<_> = args.getAllUserEnabledReadFilterNames().map(String::as_str).collect();
+            let mut both = hashOrder(&all)?;
+            both.retain(|n| disabled.iter().any(|s| s.as_str() == *n));
+            return Err(Failure(1, format!(
+                "The read filter(s): {} are both enabled and disabled", both.join(", ")
+            )));
         }
-        if enabled.iter().any(|n|inverted.contains(n)) {
+        if enabled.iter().any(|n| inverted.contains(n)) {
             // 4.7.0.0 formats the preceding, empty intersection in this error.
-            return Err(Failure(1,"The read filter(s):  are both enabled and inverted".into()));
+            return Err(Failure(1, "The read filter(s):  are both enabled and inverted".into()));
         }
         let configured = crate::config_factory_native::restrictedReadFilters();
         let names = configured.as_deref().unwrap_or(NAMES);
         for n in disabled {
             if !names.contains(&n.as_str()) {
-                return Err(Failure(1,format!("Illegal argument value: Disabled filter ({n}) does not exist")));
+                return Err(Failure(1, format!("Illegal argument value: Disabled filter ({n}) does not exist")));
             }
             if !defaults.contains(&n.as_str()) {
                 warning(format_args!("Disabled filter ({n}) is not enabled by this tool"));
             }
         }
-        let order=hashOrder(&defaults.iter().map(|n|n.to_string()).collect::<Vec<_>>())?;
-        for n in order.iter().filter(|n|enabled.contains(n)) {
-            warning(format_args!("Redundant enabled filter ({n}) is enabled for this tool by default"));
-        }
-        if !args.getDisableToolDefaultReadFilters() {
-            let bad=order.into_iter().filter(|n|inverted.contains(n)).collect::<Vec<_>>();
-            if !bad.is_empty() {
-                return Err(Failure(1,format!("The read filter(s): [{}] exist as tool default filters and were inverted, disable tool default read filters in order to use this filter",bad.join(", "))));
+        let check_inverted = !args.getDisableToolDefaultReadFilters() && !inverted.is_empty();
+        if enabled.iter().any(|n| defaults.contains(&n.as_str()))
+            || (check_inverted && inverted.iter().any(|n| defaults.contains(&n.as_str())))
+        {
+            let mut order = hashOrder(defaults)?;
+            for n in order.iter().copied().filter(|n| enabled.iter().any(|s| s.as_str() == *n)) {
+                warning(format_args!("Redundant enabled filter ({n}) is enabled for this tool by default"));
+            }
+            if check_inverted {
+                order.retain(|n| inverted.iter().any(|s| s.as_str() == *n));
+                if !order.is_empty() {
+                    return Err(Failure(1, format!(
+                        "The read filter(s): [{}] exist as tool default filters and were inverted, disable tool default read filters in order to use this filter",
+                        order.join(", ")
+                    )));
+                }
             }
         }
-        if configured.is_some() {
-            for n in all {
-                if !names.contains(&n.as_str()) && !defaults.contains(&n.as_str()) {
-                    return Err(Failure(1, format!("Unrecognized read filter name: {n}")));
-                }
+
+        // Barclay asks about every discovered dependent argument, even if
+        // the user did not supply it. A parameterized default is therefore
+        // a required predecessor and generates this warning when disabled.
+        for name in disabled {
+            if defaults.contains(&name.as_str()) && (name == "MappingQualityReadFilter"
+                || crate::read_walker_native::library::ARGUMENTS.iter()
+                    .any(|(_, owner)| *owner == name.as_str()))
+            {
+                warning(format_args!("Values were supplied for ({name}) that is also disabled"));
+            }
+        }
+        // Unknown names are checked after warnings but before validateValues
+        // can reject a missing required argument from another plugin.
+        for n in args.getAllUserEnabledReadFilterNames() {
+            if !names.contains(&n.as_str()) && !defaults.contains(&n.as_str()) {
+                return Err(Failure(1, format!("Unrecognized read filter name: {n}")));
             }
         }
         Ok(())

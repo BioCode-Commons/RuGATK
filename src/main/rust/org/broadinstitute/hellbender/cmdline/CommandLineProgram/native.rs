@@ -34,6 +34,9 @@ pub(crate) fn withVerbosity<T>(
     let _restore = Restore(VERBOSITY.replace(level));
     run()
 }
+pub(crate) fn debugEnabled() -> bool {
+    VERBOSITY.get() >= LogLevel::Debug
+}
 pub(crate) fn infoEnabled() -> bool {
     VERBOSITY.get() >= LogLevel::Info
 }

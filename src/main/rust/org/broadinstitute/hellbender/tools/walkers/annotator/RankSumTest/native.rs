@@ -23,8 +23,10 @@ pub(crate) enum RankSumTest {
 
 #[derive(Clone, Copy)]
 enum Group {
-    Reference,
-    Alternate,
+    Called(usize),
+    // Ordinary ranks accept any reference, whereas allele-specific
+    // values require an exact match to the called reference.
+    OtherReference,
     Filtered,
 }
 
@@ -36,56 +38,114 @@ pub(crate) struct RankedReads<'a, R> {
 }
 impl<'a, R: AnnotationRead> RankedReads<'a, R> {
     pub(crate) fn new(vc: &VariantContext, evidence: &ReadEvidence<'a, R>) -> HtsResult<Self> {
-        let alleles = evidence.likelihoods.alleles;
-        let reference = alleles.iter().position(|a| a.isReference());
         let mut reads = Vec::new();
         if !vc.getGenotypes().isEmpty() {
-            for (&sample, likelihoods) in evidence.reads.iter().zip(evidence.likelihoods.matrices) {
-                if alleles.len() != likelihoods.values.len()
-                    || sample.len() != likelihoods.evidenceCount
-                {
-                    return Err(internal(
-                        "allele likelihood matrix dimensions do not match evidence",
-                    ));
-                }
-                let rows = likelihoods
-                    .values
-                    .iter()
-                    .map(|row| {
-                        row.get(..sample.len())
-                            .ok_or_else(|| internal("missing allele likelihood column"))
-                    })
-                    .collect::<HtsResult<Vec<_>>>()?;
-                let matrix = LikelihoodMatrix::new(&rows, sample.len() as i32).map_err(internal)?;
-                for (ba, read) in
-                    bestAllelesBreakingTies(matrix, reference, evidence.isNaturalLog).zip(sample)
-                {
-                    if !ba.isInformative() || matches!(read.getMappingQuality(), 0 | 255) {
-                        continue;
-                    }
-                    let allele = &alleles[ba.allele.expect("an informative read has an allele")];
-                    let group = if allele.isReference() {
-                        Group::Reference
-                    } else if vc.hasAllele(allele) {
-                        Group::Alternate
-                    } else {
-                        // The read accessor can still fail before hasAllele
-                        // discards the value. Do not remove this read early.
-                        Group::Filtered
-                    };
-                    reads.push((read, group));
-                }
-            }
+            Self::forEachInformative(vc, evidence, |read, group, _| reads.push((read, group)))?;
         }
         Ok(Self { reads })
     }
 
-    fn fillQualsFromLikelihood(
+    pub(crate) fn forSite<'b>(
+        cache: &'b mut Option<Self>,
+        vc: &VariantContext,
+        evidence: &ReadEvidence<'a, R>,
+    ) -> HtsResult<&'b Self> {
+        if cache.is_none() {
+            *cache = Some(Self::new(vc, evidence)?);
+        }
+        Ok(cache.as_ref().expect("prepared rank sums"))
+    }
+
+    fn forEachInformative(
+        vc: &VariantContext,
+        evidence: &ReadEvidence<'a, R>,
+        mut accept: impl FnMut(&'a R, Group, i32),
+    ) -> HtsResult<()> {
+        let alleles = evidence.likelihoods.alleles;
+        let reference = alleles.iter().position(|a| a.isReference());
+        // Resolve each likelihood allele against the emitted set once.
+        // Keep filtered rows in the likelihood matrix for tie breaking.
+        let mut small = [Group::Filtered; 8];
+        let mut large;
+        let groups = if alleles.len() <= small.len() {
+            &mut small[..alleles.len()]
+        } else {
+            large = vec![Group::Filtered; alleles.len()];
+            &mut large[..]
+        };
+        for (group, allele) in groups.iter_mut().zip(alleles) {
+            *group = match usize::try_from(vc.getAlleleIndex(allele)) {
+                Ok(i) => Group::Called(i),
+                Err(_) if allele.isReference() => Group::OtherReference,
+                Err(_) => Group::Filtered,
+            };
+        }
+        for (&sample, likelihoods) in evidence.reads.iter().zip(evidence.likelihoods.matrices) {
+            if alleles.len() != likelihoods.values.len() || sample.len() != likelihoods.evidenceCount {
+                return Err(internal("allele likelihood matrix dimensions do not match evidence"));
+            }
+            let mut local: [&[f64]; 8] = [&[]; 8];
+            let mut overflow;
+            let rows = if alleles.len() <= local.len() {
+                &mut local[..alleles.len()]
+            } else {
+                overflow = vec![&[][..]; alleles.len()];
+                &mut overflow[..]
+            };
+            for (dest, row) in rows.iter_mut().zip(likelihoods.values) {
+                *dest = row.get(..sample.len())
+                    .ok_or_else(|| internal("missing allele likelihood column"))?;
+            }
+            let matrix = LikelihoodMatrix::new(rows, sample.len() as i32).map_err(internal)?;
+            for (ba, read) in
+                bestAllelesBreakingTies(matrix, reference, evidence.isNaturalLog).zip(sample)
+            {
+                if !ba.isInformative() {
+                    continue;
+                }
+                let mq = read.getMappingQuality();
+                // Zero fails RankSumTest.isUsableRead. Its contribution
+                // to the initially positive-zero AS MQ sum is also zero.
+                if matches!(mq, 0 | 255) {
+                    continue;
+                }
+                let i = ba.allele.expect("an informative read has an allele");
+                accept(read, groups[i], mq);
+            }
+        }
+        Ok(())
+    }
+
+    /// An MQ-only request need not retain any reads. Reuse the called
+    /// allele of each read when rank annotations also need the same site.
+    pub(crate) fn forEachMappingQuality(
+        vc: &VariantContext,
+        evidence: &ReadEvidence<'a, R>,
+        ranked: Option<&Self>,
+        mut accept: impl FnMut(usize, i32),
+    ) -> HtsResult<()> {
+        if let Some(ranked) = ranked.filter(|_| !vc.getGenotypes().isEmpty()) {
+            for &(read, group) in &ranked.reads {
+                if let Group::Called(index) = group {
+                    accept(index, read.getMappingQuality());
+                }
+            }
+            Ok(())
+        } else {
+            Self::forEachInformative(vc, evidence, |_, group, mq| {
+                if let Group::Called(index) = group {
+                    accept(index, mq);
+                }
+            })
+        }
+    }
+
+    fn forEachUsableValue(
         &self,
         vc: &VariantContext,
         test: RankSumTest,
-    ) -> HtsResult<(Vec<f64>, Vec<f64>)> {
-        let (mut reference, mut alternate) = (Vec::new(), Vec::new());
+        mut accept: impl FnMut(Group, f64),
+    ) -> HtsResult<()> {
         for &(read, group) in &self.reads {
             let value = match test {
                 RankSumTest::BaseQuality => {
@@ -104,13 +164,38 @@ impl<'a, R: AnnotationRead> RankedReads<'a, R> {
                 if x == f64::NEG_INFINITY {
                     continue;
                 }
-                match group {
-                    Group::Reference => reference.push(x),
-                    Group::Alternate => alternate.push(x),
-                    Group::Filtered => {}
-                }
+                // The read accessor may fail before the original
+                // membership check discards an uncalled allele.
+                accept(group, x);
             }
         }
+        Ok(())
+    }
+
+    pub(crate) fn forEachAlleleValue(
+        &self,
+        vc: &VariantContext,
+        test: RankSumTest,
+        mut accept: impl FnMut(usize, f64),
+    ) -> HtsResult<()> {
+        self.forEachUsableValue(vc, test, |group, x| {
+            if let Group::Called(index) = group {
+                accept(index, x);
+            }
+        })
+    }
+
+    fn fillQualsFromLikelihood(
+        &self,
+        vc: &VariantContext,
+        test: RankSumTest,
+    ) -> HtsResult<(Vec<f64>, Vec<f64>)> {
+        let (mut reference, mut alternate) = (Vec::new(), Vec::new());
+        self.forEachUsableValue(vc, test, |group, x| match group {
+            Group::Called(0) | Group::OtherReference => reference.push(x),
+            Group::Called(_) => alternate.push(x),
+            Group::Filtered => {}
+        })?;
         Ok((reference, alternate))
     }
 

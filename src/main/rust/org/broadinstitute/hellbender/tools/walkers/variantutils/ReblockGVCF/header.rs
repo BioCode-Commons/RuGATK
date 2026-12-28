@@ -337,7 +337,7 @@ impl<'r> ReblockGVCF<'r> {
 pub fn defaultAnnotations(e: &mut JNIEnv) -> HtsResult<Descriptor> {
     Descriptor::validateAndResolvePlugins(
         e,
-        &AnnotationArgs::default(),
+        &AnnotationArgs::<Vec<String>>::default(),
         getDefaultVariantAnnotationGroups(),
     )
 }

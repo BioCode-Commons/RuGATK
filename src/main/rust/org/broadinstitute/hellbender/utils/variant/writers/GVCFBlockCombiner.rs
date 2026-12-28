@@ -104,20 +104,36 @@ impl ReferenceBlock for HomRefBlock {
 }
 
 pub type GVCFBlockCombiner = BlockCombiner<HomRefBlock>;
+
+// The validated integer bands cover 0..100 without gaps. Scaled somatic
+// thresholds need a different domain and retain their original range map.
+enum Partitions {
+    GQ([(u8, u8); MAX_GENOTYPE_QUAL as usize + 1]),
+    Java(GlobalRef),
+}
 pub struct BlockCombiner<B: ReferenceBlock> {
     pub(crate) settings: B::Settings,
-    pub(crate) gqPartitions: GlobalRef,
+    gqPartitions: Partitions,
     floorBlocks: bool,
     toOutput: VecDeque<GlobalRef>,
     nextAvailableStart: i32,
     contigOfNextAvailableStart: Option<GlobalRef>,
     sampleName: Option<GlobalRef>,
+    nonRefAllele: Option<GlobalRef>,
     pub(crate) currentBlock: Option<B>,
 }
 impl GVCFBlockCombiner {
     pub fn new(env: &mut JNIEnv, partitions: &JObject, floorBlocks: bool) -> HtsResult<Self> {
-        let map = Self::parsePartitions(env, partitions)?;
-        Self::withPartitions(env, &map, floorBlocks, ())
+        let bands = Self::parseBands(
+            env,
+            partitions,
+            |_| Ok([(0u8, 0u8); MAX_GENOTYPE_QUAL as usize + 1]),
+            |_, bands, lower, upper| {
+                bands[lower as usize..upper as usize].fill((lower as u8, upper as u8));
+                Ok(())
+            },
+        )?;
+        Ok(Self::fromPartitions(Partitions::GQ(bands), floorBlocks, ()))
     }
 }
 impl<B: ReferenceBlock> BlockCombiner<B> {
@@ -127,16 +143,32 @@ impl<B: ReferenceBlock> BlockCombiner<B> {
         floorBlocks: bool,
         settings: B::Settings,
     ) -> HtsResult<Self> {
-        Ok(Self {
+        Ok(Self::fromPartitions(
+            Partitions::Java(env.new_global_ref(map)?),
+            floorBlocks,
             settings,
-            gqPartitions: env.new_global_ref(map)?,
+        ))
+    }
+
+    fn fromPartitions(gqPartitions: Partitions, floorBlocks: bool, settings: B::Settings) -> Self {
+        Self {
+            settings,
+            gqPartitions,
             floorBlocks,
             toOutput: VecDeque::new(),
             nextAvailableStart: -1,
             contigOfNextAvailableStart: None,
             sampleName: None,
+            nonRefAllele: None,
             currentBlock: None,
-        })
+        }
+    }
+
+    pub(crate) fn javaPartitions(&self) -> HtsResult<&JObject<'static>> {
+        match &self.gqPartitions {
+            Partitions::Java(map) => Ok(map.as_obj()),
+            Partitions::GQ(_) => Err(Failure(3, "Expected a Java partition map".into())),
+        }
     }
 }
 impl GVCFBlockCombiner {
@@ -144,6 +176,27 @@ impl GVCFBlockCombiner {
         env: &mut JNIEnv<'j>,
         partitions: &JObject,
     ) -> HtsResult<JObject<'j>> {
+        Self::parseBands(
+            env,
+            partitions,
+            |env| Ok(env.call_static_method(
+                MAP,
+                "create",
+                "()Lorg/broadinstitute/hellbender/relocated/com/google/common/collect/TreeRangeMap;",
+                &[],
+            )?.l()?),
+            |env, map, lower, upper| put(env, map, lower, upper),
+        )
+    }
+
+    // Preserve the null pre-pass and intValue validation order for both
+    // representations. Only the requested representation is materialized.
+    fn parseBands<'j, T>(
+        env: &mut JNIEnv<'j>,
+        partitions: &JObject,
+        create: impl FnOnce(&mut JNIEnv<'j>) -> HtsResult<T>,
+        insert: impl Fn(&mut JNIEnv, &mut T, i32, i32) -> HtsResult<()>,
+    ) -> HtsResult<T> {
         if partitions.is_null() {
             return Err(invalid(
                 "The collection is null: collection must not be null or empty.",
@@ -162,7 +215,7 @@ impl GVCFBlockCombiner {
             }
             env.delete_local_ref(v)?;
         }
-        let map=env.call_static_method(MAP,"create","()Lorg/broadinstitute/hellbender/relocated/com/google/common/collect/TreeRangeMap;",&[])?.l()?;
+        let mut map = create(env)?;
         let invalid_band = |line, message: String| {
             let mut err = invalid(message);
             err.2 = Some(
@@ -205,11 +258,11 @@ impl GVCFBlockCombiner {
                     )?,
                 ));
             }
-            put(env, &map, last, v)?;
+            insert(env, &mut map, last, v)?;
             last = v;
         }
         if last <= MAX_GENOTYPE_QUAL {
-            put(env, &map, last, MAX_GENOTYPE_QUAL + 1)?;
+            insert(env, &mut map, last, MAX_GENOTYPE_QUAL + 1)?;
         }
         Ok(map)
     }
@@ -220,6 +273,14 @@ impl<B: ReferenceBlock> BlockCombiner<B> {
         range: &JObject,
     ) -> HtsResult<JObject<'j>> {
         let (a, b) = endpoints(env, range)?;
+        Self::headerLineForBounds(env, a, b)
+    }
+
+    fn headerLineForBounds<'j>(
+        env: &mut JNIEnv<'j>,
+        a: i32,
+        b: i32,
+    ) -> HtsResult<JObject<'j>> {
         let key = format_numbers(env, &format!("{GVCF_BLOCK}%d-%d"), &[a, b])?;
         let key = env.new_string(key)?;
         let value = env.new_string(format!("minGQ={a}(inclusive),maxGQ={b}(exclusive)"))?;
@@ -255,9 +316,21 @@ impl<B: ReferenceBlock> BlockCombiner<B> {
         add(env, &line)?;
         let line = GATKVCFHeaderLines::default().getFormatLine(env, MIN_DP_FORMAT_KEY, false)?;
         add(env, &line)?;
+        if let Partitions::GQ(bands) = &self.gqPartitions {
+            let mut lower = 0;
+            while lower < bands.len() {
+                let (a, b) = bands[lower];
+                env.with_local_frame(24, |env| {
+                    let line = Self::headerLineForBounds(env, i32::from(a), i32::from(b))?;
+                    add(env, &line)
+                })?;
+                lower = usize::from(b);
+            }
+            return Ok(());
+        }
         let ranges = invoke!(
             env,
-            self.gqPartitions.as_obj(),
+            self.javaPartitions()?,
             "asMapOfRanges",
             "()Ljava/util/Map;",
             &[]
@@ -294,8 +367,8 @@ impl GVCFBlockCombiner {
         }
         if let Some(pl) = block.getMinPLs() {
             if invoke!(env, g, "hasPL", "()Z", &[])?.z()? {
-                let old = JIntArray::from(env.new_local_ref(pl)?);
-                let n = env.get_array_length(&old)?;
+                let old: &JIntArray = pl.into();
+                let n = env.get_array_length(old)?;
                 let new = JIntArray::from(invoke!(env, g, "getPL", "()[I", &[])?.l()?);
                 return Ok(n == env.get_array_length(&new)?);
             }
@@ -315,21 +388,31 @@ impl GVCFBlockCombiner {
         } else {
             0
         };
-        let n = boxed(env, gq)?;
-        let partition = invoke!(
-            env,
-            self.gqPartitions.as_obj(),
-            "get",
-            "(Ljava/lang/Comparable;)Ljava/lang/Object;",
-            &[(&n).into()]
-        )?
-        .l()?;
-        if partition.is_null() {
+        let bounds = match &self.gqPartitions {
+            Partitions::GQ(bands) => bands.get(gq as usize)
+                .map(|&(lower, upper)| (i32::from(lower), i32::from(upper))),
+            Partitions::Java(map) => {
+                let n = boxed(env, gq)?;
+                let partition = invoke!(
+                    env,
+                    map.as_obj(),
+                    "get",
+                    "(Ljava/lang/Comparable;)Ljava/lang/Object;",
+                    &[(&n).into()]
+                )?
+                .l()?;
+                if partition.is_null() {
+                    None
+                } else {
+                    Some(endpoints(env, &partition)?)
+                }
+            }
+        };
+        let Some((lo, hi)) = bounds else {
             let gt = text(env, g, "toString")?;
             let record = text(env, vc, "toString")?;
             return Err(Failure(3,format!("org.broadinstitute.hellbender.exceptions.GATKException: GQ {gt} from {record} didn't fit into any partition")));
-        }
-        let (lo, hi) = endpoints(env, &partition)?;
+        };
         let ploidy = invoke!(env, g, "getPloidy", "()I", &[])?.i()?;
         HomRefBlock::new(env, vc, lo, hi, ploidy)
     }
@@ -457,19 +540,27 @@ impl<B: ReferenceBlock> BlockCombiner<B> {
                         first[0] == 0
                     });
             if hom_ref {
-                let nonref = env
-                    .get_static_field(
-                        "htsjdk/variant/variantcontext/Allele",
-                        "NON_REF_ALLELE",
-                        "Lhtsjdk/variant/variantcontext/Allele;",
-                    )?
-                    .l()?;
+                // Resolve HTSJDK's static final field only when first needed.
+                // Keep its global handle with the combiner, never the submit frame.
+                let nonref = match &self.nonRefAllele {
+                    Some(allele) => allele,
+                    None => {
+                        let allele = env
+                            .get_static_field(
+                                "htsjdk/variant/variantcontext/Allele",
+                                "NON_REF_ALLELE",
+                                "Lhtsjdk/variant/variantcontext/Allele;",
+                            )?
+                            .l()?;
+                        self.nonRefAllele.insert(env.new_global_ref(allele)?)
+                    }
+                };
                 if invoke!(
                     env,
                     vc,
                     "hasAlternateAllele",
                     "(Lhtsjdk/variant/variantcontext/Allele;)Z",
-                    &[(&nonref).into()]
+                    &[nonref.as_obj().into()]
                 )?
                 .z()?
                     && invoke!(env, vc, "isBiallelic", "()Z", &[])?.z()?

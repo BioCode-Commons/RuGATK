@@ -177,6 +177,7 @@ pub(crate) fn runTool(
     }
     // Defer per-collector failures until that collector's turn to save.
     // Earlier files must survive e.g. an empty insert-size traversal.
+    reads.checkIntervalIndex(args, ctx.intervals.as_deref())?;
     reads.forEachRead(Vec::new(), ctx.intervals.as_deref(), ctx.unmapped, |read| {
         let selected = dict
             .as_ref()

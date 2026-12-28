@@ -17,9 +17,10 @@ use crate::{
     ref_vs_any_result::RefVsAnyResult,
 };
 use ruhtsjdk::htsjdk::variant::variantcontext::{
-    Allele, GenotypeBuilder, GenotypeLikelihoods, VariantContext, VariantContextBuilder,
+    Allele, Genotype, GenotypeBuilder, GenotypeLikelihoods, VariantContext, VariantContextBuilder,
     VariantContextError,
 };
+use std::borrow::Cow;
 
 const INITIAL_INDEL_LK_CACHE_PLOIDY_CAPACITY: usize = 20;
 const IDX_HOM_REF: i32 = 0;
@@ -34,8 +35,23 @@ pub enum ConfidenceError {
     Failure(Failure),
 }
 
+struct IndelLikelihoods {
+    gl: GenotypeLikelihoods,
+    // Only calculated if this depth actually wins the worst-GQ comparison.
+    pls: Option<Vec<i32>>,
+}
+impl IndelLikelihoods {
+    fn new(values: Vec<f64>) -> Self {
+        Self {
+            gl: GenotypeLikelihoods::fromLog10Likelihoods(values),
+            pls: None,
+        }
+    }
+}
+
 pub struct ReferenceConfidenceModel {
-    indelPLCache: Vec<Option<Vec<GenotypeLikelihoods>>>,
+    indelPLCache: Vec<Option<Vec<IndelLikelihoods>>>,
+    siteTemplates: [Option<Genotype>; 5],
 }
 impl Default for ReferenceConfidenceModel {
     fn default() -> Self {
@@ -63,10 +79,11 @@ impl ReferenceConfidenceModel {
             indelPLCache: std::iter::repeat_with(|| None)
                 .take(INITIAL_INDEL_LK_CACHE_PLOIDY_CAPACITY + 1)
                 .collect(),
+            siteTemplates: std::array::from_fn(|_| None),
         }
     }
 
-    fn initializeIndelPLCache(&mut self, ploidy: i32) -> HtsResult<&[GenotypeLikelihoods]> {
+    fn initializeIndelPLCache(&mut self, ploidy: i32) -> HtsResult<&mut [IndelLikelihoods]> {
         let p = usize::try_from(ploidy).map_err(|_| arrayIndex(ploidy, self.indelPLCache.len()))?;
         if p >= self.indelPLCache.len() {
             let n = ploidy.wrapping_shl(1);
@@ -94,13 +111,13 @@ impl ReferenceConfidenceModel {
                 terms.push(approximateLog10SumLog10(reference, alternate) + denominator);
             }
             let mut result = Vec::with_capacity(MAX_N_INDEL_INFORMATIVE_READS as usize + 1);
-            result.push(GenotypeLikelihoods::fromLog10Likelihoods(vec![0.0; p + 1]));
+            result.push(IndelLikelihoods::new(vec![0.0; p + 1]));
             for depth in 1..=MAX_N_INDEL_INFORMATIVE_READS {
                 let values = terms
                     .iter()
                     .map(|&term| f64::from(depth) * term)
                     .collect::<Vec<_>>();
-                result.push(GenotypeLikelihoods::fromLog10Likelihoods(values));
+                result.push(IndelLikelihoods::new(values));
             }
             result
         }))
@@ -111,9 +128,18 @@ impl ReferenceConfidenceModel {
         ploidy: i32,
         nInformativeReads: i32,
     ) -> HtsResult<&GenotypeLikelihoods> {
+        Ok(&self.indelLikelihoods(ploidy, nInformativeReads)?.gl)
+    }
+
+    fn indelLikelihoods(
+        &mut self,
+        ploidy: i32,
+        nInformativeReads: i32,
+    ) -> HtsResult<&mut IndelLikelihoods> {
         let n = nInformativeReads.min(MAX_N_INDEL_INFORMATIVE_READS);
         let row = self.initializeIndelPLCache(ploidy)?;
-        row.get(n as usize).ok_or_else(|| arrayIndex(n, row.len()))
+        let len = row.len();
+        row.get_mut(n as usize).ok_or_else(|| arrayIndex(n, len))
     }
 
     fn getGQForHomRef(gl: &GenotypeLikelihoods) -> HtsResult<f64> {
@@ -128,11 +154,14 @@ impl ReferenceConfidenceModel {
         gl1: &'g GenotypeLikelihoods,
         gl2: &'g GenotypeLikelihoods,
     ) -> HtsResult<&'g GenotypeLikelihoods> {
-        Ok(if Self::getGQForHomRef(gl1)? > Self::getGQForHomRef(gl2)? {
-            gl1
-        } else {
-            gl2
-        })
+        Ok(if Self::firstHasWorseGQ(gl1, gl2)? { gl1 } else { gl2 })
+    }
+
+    fn firstHasWorseGQ(
+        gl1: &GenotypeLikelihoods,
+        gl2: &GenotypeLikelihoods,
+    ) -> HtsResult<bool> {
+        Ok(Self::getGQForHomRef(gl1)? > Self::getGQForHomRef(gl2)?)
     }
 
     /// Calculate the SNP cap before examining the pileup. This preserves
@@ -165,17 +194,36 @@ impl ReferenceConfidenceModel {
         let snpGLs = GenotypeLikelihoods::fromLog10Likelihoods(
             homRefCalc.getGenotypeLikelihoodsCappedByHomRefLikelihood(),
         );
-        let n = count().map_err(ConfidenceError::Evidence)?;
-        let indelGLs = self
-            .getIndelPLs(ploidy, n)
-            .map_err(ConfidenceError::Failure)?;
-        let selected =
-            Self::getGLwithWorstGQ(indelGLs, &snpGLs).map_err(ConfidenceError::Failure)?;
-        homRefCalc.finalPhredScaledGenotypeLikelihoods = selected
-            .getAsPLs()
-            .map_err(|e| ConfidenceError::Failure(glError(e)))?
-            .expect("fromLog10Likelihoods always has a vector");
+        // The public result remains independently writable.
+        homRefCalc.finalPhredScaledGenotypeLikelihoods =
+            self.selectPLs(ploidy, &snpGLs, count)?.into_owned();
         Ok(())
+    }
+
+    fn selectPLs(
+        &mut self,
+        ploidy: i32,
+        snpGLs: &GenotypeLikelihoods,
+        count: impl FnOnce() -> Result<i32, PileupEvidenceError>,
+    ) -> Result<Cow<'_, [i32]>, ConfidenceError> {
+        let n = count().map_err(ConfidenceError::Evidence)?;
+        let indel = self
+            .indelLikelihoods(ploidy, n)
+            .map_err(ConfidenceError::Failure)?;
+        let asPLs = |gl: &GenotypeLikelihoods| -> Result<Vec<i32>, ConfidenceError> {
+            Ok(gl
+                .getAsPLs()
+                .map_err(|e| ConfidenceError::Failure(glError(e)))?
+                .expect("fromLog10Likelihoods always has a vector"))
+        };
+        if Self::firstHasWorseGQ(&indel.gl, snpGLs).map_err(ConfidenceError::Failure)? {
+            if indel.pls.is_none() {
+                indel.pls = Some(asPLs(&indel.gl)?);
+            }
+            Ok(Cow::Borrowed(indel.pls.as_deref().expect("PLs initialized")))
+        } else {
+            Ok(Cow::Owned(asPLs(snpGLs)?))
+        }
     }
 
     /// A single post-assembly HC reference call, with the ordinary soft-clip
@@ -198,6 +246,7 @@ impl ReferenceConfidenceModel {
         indelInformativeDepthIndelSize: i32,
     ) -> Result<VariantContext, ConfidenceError> {
         self.makeReferenceSite(
+            snps,
             ploidy,
             reference,
             sampleName,
@@ -207,10 +256,7 @@ impl ReferenceConfidenceModel {
             start,
             offset,
             indelInformativeDepthIndelSize,
-            |base| {
-                snps.calcGenotypeLikelihoodsAfterAssembly(ploidy, pileup, base)
-                    .map_err(ConfidenceError::Alignment)
-            },
+            |_| Ok(true),
         )
     }
 
@@ -231,6 +277,7 @@ impl ReferenceConfidenceModel {
         indelInformativeDepthIndelSize: i32,
     ) -> Result<VariantContext, ConfidenceError> {
         self.makeReferenceSite(
+            snps,
             ploidy,
             reference,
             sampleName,
@@ -240,13 +287,14 @@ impl ReferenceConfidenceModel {
             start,
             offset,
             indelInformativeDepthIndelSize,
-            |base| snps.calcGenotypeLikelihoodsWithoutSoftClips(ploidy, pileup, base, start),
+            |read| read.coversOriginalPosition(start),
         )
     }
 
     #[allow(clippy::too_many_arguments)]
     fn makeReferenceSite<R: IndelPileupRead + PileupReadBases + PileupReadQualities + ?Sized>(
         &mut self,
+        snps: &mut RefVsAnyModel,
         ploidy: i32,
         reference: &[u8],
         sampleName: &str,
@@ -256,13 +304,21 @@ impl ReferenceConfidenceModel {
         start: i32,
         offset: i32,
         indelInformativeDepthIndelSize: i32,
-        calculate: impl FnOnce(u8) -> Result<RefVsAnyResult, ConfidenceError>,
+        keep: impl FnMut(&R) -> Result<bool, ConfidenceError>,
     ) -> Result<VariantContext, ConfidenceError> {
         let refOffset = offset.wrapping_add(globalRefOffset);
         let refBase = *reference
             .get(refOffset as usize)
             .ok_or_else(|| ConfidenceError::Failure(arrayIndex(refOffset, reference.len())))?;
-        let mut result = calculate(refBase)?;
+        let (counts, mut snpGLs) = snps.refVsAnyWithLikelihoods::<true, R>(
+            ploidy,
+            pileup,
+            refBase,
+            super::active_region::BASE_QUAL_THRESHOLD,
+            None,
+            1.0,
+            keep,
+        )?;
         let refAllele =
             Allele::createByte(refBase, true).map_err(|e| ConfidenceError::Failure(glError(e)))?;
         let position = i64::from(start);
@@ -279,26 +335,70 @@ impl ReferenceConfidenceModel {
                 "java.lang.IllegalArgumentException: ploidy cannot be negative".into(),
             ))
         })?;
-        let mut gb = GenotypeBuilder::withAlleles(sampleName, vec![refAllele; copies]);
-        gb.AD(result.counts.getAD());
-        gb.DP(result.counts.getDP());
+        let mut gb = self.siteBuilder(sampleName, copies, refBase, refAllele);
+        gb.ADFromSlice(&counts.getAD());
+        gb.DP(counts.getDP());
 
-        self.doIndelRefConfCalc(
-            ploidy,
-            reference,
-            pileup.elements().iter().copied(),
-            refOffset,
-            indelInformativeDepthIndelSize,
-            &mut result,
-        )?;
-        Self::addGenotypeData(&result, &mut gb).map_err(ConfidenceError::Failure)?;
+        let gl = snpGLs
+            .getAsVectorMut()
+            .map_err(|e| ConfidenceError::Failure(glError(e)))?
+            .expect("fromLog10Likelihoods always has a vector");
+        RefVsAnyResult::capGenotypeLikelihoodsByHomRefLikelihood(gl);
+        let pls = self.selectPLs(ploidy, &snpGLs, || {
+            calcNReadsWithNoPlausibleIndelsReads(
+                pileup.elements().iter().copied(),
+                refOffset,
+                reference,
+                indelInformativeDepthIndelSize,
+            )
+        })?;
+        Self::addPLs(pls.as_ref(), &mut gb).map_err(ConfidenceError::Failure)?;
         vcb.genotypeList([gb.into_genotype()]);
-        vcb.makeOwned()
-            .map_err(|e| ConfidenceError::Failure(glError(e)))
+        let site = vcb
+            .makeOwned()
+            .map_err(|e| ConfidenceError::Failure(glError(e)))?;
+        snps.siteGLs = Some((ploidy, snpGLs));
+        Ok(site)
+    }
+
+    // Cache only the sample and homozygous allele list. Take the snapshot
+    // before any site-specific field or extended attribute can be assigned.
+    fn siteBuilder(
+        &mut self,
+        sample: &str,
+        copies: usize,
+        base: u8,
+        allele: Allele,
+    ) -> GenotypeBuilder {
+        // Allele::createByte already validated the base and canonicalized case.
+        let slot = match base.to_ascii_uppercase() {
+            b'A' => Some(0),
+            b'C' => Some(1),
+            b'G' => Some(2),
+            b'T' => Some(3),
+            b'N' => Some(4),
+            _ => None,
+        };
+        let slot = slot.filter(|_| copies <= INITIAL_INDEL_LK_CACHE_PLOIDY_CAPACITY);
+        if let Some(g) = slot.and_then(|i| self.siteTemplates[i].as_ref()) {
+            if g.getSampleName() == Some(sample) && g.getAlleles().len() == copies {
+                return GenotypeBuilder::fromOwnedGenotype(g.clone());
+            }
+        }
+        let mut gb = GenotypeBuilder::new();
+        gb.nameOptional(Some(sample));
+        gb.alleles(vec![allele; copies]);
+        if let Some(i) = slot {
+            self.siteTemplates[i] = Some(gb.make());
+        }
+        gb
     }
 
     pub fn addGenotypeData(result: &RefVsAnyResult, gb: &mut GenotypeBuilder) -> HtsResult<()> {
-        let pls = &result.finalPhredScaledGenotypeLikelihoods;
+        Self::addPLs(&result.finalPhredScaledGenotypeLikelihoods, gb)
+    }
+
+    fn addPLs(pls: &[i32], gb: &mut GenotypeBuilder) -> HtsResult<()> {
         gb.PLFromSlice(pls);
         gb.GQ(calculateGQFromPLs(pls)?);
         Ok(())
@@ -338,12 +438,28 @@ impl<'r> ReferenceRead<'r> {
         start: Option<i32>,
         end: Option<i32>,
     ) -> ReferenceRead<'r, OriginalSoftClipBounds> {
+        self.withBounds(OriginalSoftClipBounds { start, end })
+    }
+
+    #[cfg(not(feature = "htsjdk-jni"))]
+    pub(crate) fn withOriginalSoftClipTags(
+        self,
+        record: &'r ruhtsjdk::htsjdk::samtools::SAMRecord,
+    ) -> ReferenceRead<'r, OriginalSoftClipTags<'r>> {
+        self.withBounds(OriginalSoftClipTags {
+            record,
+            start: std::cell::Cell::new(None),
+            end: std::cell::Cell::new(None),
+        })
+    }
+
+    fn withBounds<B>(self, bounds: B) -> ReferenceRead<'r, B> {
         ReferenceRead {
             bases: self.bases,
             qualities: self.qualities,
             cigar: self.cigar,
             indelInformativeBases: self.indelInformativeBases,
-            bounds: OriginalSoftClipBounds { start, end },
+            bounds,
         }
     }
 }
@@ -422,13 +538,52 @@ pub struct OriginalSoftClipBounds {
     end: Option<i32>,
 }
 impl ReferenceRead<'_, OriginalSoftClipBounds> {
+    fn coversOriginalPosition(&self, start: i32) -> Result<bool, ConfidenceError> {
+        Ok(self.getOriginalSoftStart().map_err(ConfidenceError::Failure)? <= start
+            && self.getOriginalSoftEnd().map_err(ConfidenceError::Failure)? >= start)
+    }
+
     pub fn getOriginalSoftStart(&self) -> HtsResult<i32> {
-        self.bounds.start.ok_or_else(|| Failure(3,
-            "org.broadinstitute.hellbender.exceptions.GATKException: Attempt to read soft clip start that was not saved".into()))
+        self.bounds.start.ok_or_else(|| missingSoftClip("start"))
     }
     pub fn getOriginalSoftEnd(&self) -> HtsResult<i32> {
-        self.bounds.end.ok_or_else(|| Failure(3,
-            "org.broadinstitute.hellbender.exceptions.GATKException: Attempt to read soft clip end that was not saved".into()))
+        self.bounds.end.ok_or_else(|| missingSoftClip("end"))
+    }
+}
+
+fn missingSoftClip(bound: &str) -> Failure {
+    Failure(3, format!(
+        "org.broadinstitute.hellbender.exceptions.GATKException: Attempt to read soft clip {bound} that was not saved"
+    ))
+}
+
+/// The record is borrowed immutably for one reference region. Consult each
+/// tag only if the quality check and the preceding bound permit it. Reads at
+/// a called site, or those outside the pileup, may never require either tag.
+#[cfg(not(feature = "htsjdk-jni"))]
+pub(crate) struct OriginalSoftClipTags<'r> {
+    record: &'r ruhtsjdk::htsjdk::samtools::SAMRecord,
+    start: std::cell::Cell<Option<i32>>,
+    end: std::cell::Cell<Option<i32>>,
+}
+
+#[cfg(not(feature = "htsjdk-jni"))]
+impl ReferenceRead<'_, OriginalSoftClipTags<'_>> {
+    fn coversOriginalPositionFromTags(&self, position: i32) -> Result<bool, ConfidenceError> {
+        let bound = |slot: &std::cell::Cell<Option<i32>>, tag: &'static str, name: &str|
+            -> HtsResult<i32> {
+            if let Some(value) = slot.get() {
+                return Ok(value);
+            }
+            let value = crate::read_walker_native::getAttributeAsInteger(self.bounds.record, tag)?
+                .ok_or_else(|| missingSoftClip(name))?;
+            slot.set(Some(value));
+            Ok(value)
+        };
+        Ok(bound(&self.bounds.start, super::ORIGINAL_SOFTCLIP_START_TAG, "start")
+            .map_err(ConfidenceError::Failure)? <= position
+            && bound(&self.bounds.end, super::ORIGINAL_SOFTCLIP_END_TAG, "end")
+                .map_err(ConfidenceError::Failure)? >= position)
     }
 }
 
@@ -439,6 +594,74 @@ impl From<crate::alignment_utils::AlignmentError> for ConfidenceError {
 }
 
 impl RefVsAnyModel {
+    #[allow(clippy::too_many_arguments)]
+    fn refVsAnyWithLikelihoods<
+        const REALIGNED: bool,
+        R: PileupReadBases + PileupReadQualities + ?Sized,
+    >(
+        &mut self,
+        ploidy: i32,
+        pileup: &crate::read_pileup::ReadPileup<R>,
+        refBase: u8,
+        minBaseQual: i8,
+        average: Option<&mut crate::math_utils::RunningAverage>,
+        weight: f64,
+        keep: impl FnMut(&R) -> Result<bool, ConfidenceError>,
+    ) -> Result<(crate::reference_confidence_result::ReferenceConfidenceResult, GenotypeLikelihoods), ConfidenceError> {
+        // This GL object never leaves the model. It is only read as a
+        // vector or as freshly converted PLs, never as a cached string.
+        // A failed site drops its partial result instead of retaining it.
+        let (mut snpGLs, reused) = match self.siteGLs.take() {
+            Some((p, gl)) if p == ploidy => (gl, true),
+            _ => {
+                let size = RefVsAnyResult::checkedCapacity(ploidy.wrapping_add(1))
+                    .map_err(|m| alignment_utils::AlignmentError::IllegalArgument(m.into()))?;
+                (GenotypeLikelihoods::fromLog10Likelihoods(vec![0.0; size]), false)
+            }
+        };
+        let gl = snpGLs
+            .getAsVectorMut()
+            .map_err(|e| ConfidenceError::Failure(glError(e)))?
+            .expect("fromLog10Likelihoods always has a vector");
+        if reused {
+            gl.fill(0.0);
+        }
+        let counts = self.refVsAnyInto::<REALIGNED, R, ConfidenceError>(
+            ploidy,
+            pileup,
+            refBase,
+            minBaseQual,
+            average,
+            weight,
+            keep,
+            gl,
+        )?;
+        Ok((counts, snpGLs))
+    }
+
+    /// isActive uses GenotypeBuilder.PL(double[]) immediately. Keep that
+    /// exact conversion, without allocating the unused zero-filled final PLs
+    /// or copying the GL vector into a second temporary likelihood object.
+    #[cfg(not(feature = "htsjdk-jni"))]
+    pub(crate) fn calcActivityPLs<R: PileupReadBases + PileupReadQualities + ?Sized>(
+        &mut self,
+        ploidy: i32,
+        pileup: &crate::read_pileup::ReadPileup<R>,
+        refBase: u8,
+        minBaseQual: i8,
+        average: &mut crate::math_utils::RunningAverage,
+        weight: f64,
+    ) -> Result<Vec<i32>, ConfidenceError> {
+        let (_, gl) = self.refVsAnyWithLikelihoods::<false, R>(
+            ploidy, pileup, refBase, minBaseQual, Some(average), weight, |_| Ok(true),
+        )?;
+        let pls = gl.getAsPLs()
+            .map_err(|e| ConfidenceError::Failure(glError(e)))?
+            .expect("fromLog10Likelihoods always has a vector");
+        self.siteGLs = Some((ploidy, gl));
+        Ok(pls)
+    }
+
     pub fn calcGenotypeLikelihoodsWithoutSoftClips(
         &mut self,
         ploidy: i32,
@@ -453,16 +676,7 @@ impl RefVsAnyModel {
             super::active_region::BASE_QUAL_THRESHOLD,
             None,
             1.0,
-            |read| {
-                Ok(read
-                    .getOriginalSoftStart()
-                    .map_err(ConfidenceError::Failure)?
-                    <= pileupStart
-                    && read
-                        .getOriginalSoftEnd()
-                        .map_err(ConfidenceError::Failure)?
-                        >= pileupStart)
-            },
+            |read| read.coversOriginalPosition(pileupStart),
         )
     }
 }
@@ -472,6 +686,8 @@ impl RefVsAnyModel {
 mod region;
 #[cfg(not(feature = "htsjdk-jni"))]
 pub use region::ReferenceConfidenceRegion;
+#[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+pub use region::RegionPriors;
 
 pub fn getVCFHeaderLines() -> HtsResult<Vec<ruhtsjdk::htsjdk::variant::vcf::VCFMetadataLine>> {
     use crate::gatk_vcf_constants::{

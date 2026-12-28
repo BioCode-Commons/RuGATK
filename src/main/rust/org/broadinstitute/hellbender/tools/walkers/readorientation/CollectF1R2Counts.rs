@@ -40,16 +40,6 @@ fn run(args: &ParsedArguments<'_>) -> HtsResult<()> {
         READ_QUALITY_FILTER_THRESHOLD,
         Some(MIN_READ_LENGTH),
     )?;
-    for name in args.values("disable-read-filter") {
-        if matches!(
-            name.as_str(),
-            "ReadLengthReadFilter" | "MappingQualityReadFilter"
-        ) {
-            crate::read_walker_native::filter_options::native::warning(&format!(
-                "Values were supplied for ({name}) that is also disabled"
-            ));
-        }
-    }
     let reference = HtsPath::new(args.get("reference").unwrap()).map_err(user)?;
     let refPath = reference.toPath().map_err(user)?;
     let mut reference = ReferenceContext::new(refPath)?;

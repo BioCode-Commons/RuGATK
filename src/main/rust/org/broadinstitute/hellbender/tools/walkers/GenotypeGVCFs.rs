@@ -1,11 +1,62 @@
 //! Traversal intervals and per-locus output of GenotypeGVCFs.
 #![allow(non_snake_case)]
 
+use crate::failure::HtsResult;
+
+#[cfg(feature = "jvm-free")]
+pub use crate::genotype_gvcfs_native::run;
+
+#[cfg(feature = "jvm-free")]
+pub(crate) mod traversal {
+    use crate::{
+        failure::{Failure, HtsResult},
+        joint_arguments::JointArguments,
+        simple_interval::SimpleInterval,
+    };
+    use ruhtsjdk::htsjdk::samtools::SAMSequenceDictionary;
+
+    // The output filter keeps the original list. Only allocate another
+    // vector when traversal spans gaps between user intervals.
+    pub(crate) fn transformTraversalIntervals(
+        intervals: &[SimpleInterval], mergeInputIntervals: bool,
+    ) -> HtsResult<Option<Vec<SimpleInterval>>> {
+        mergeInputIntervals.then(|| JointArguments::spanning_intervals(intervals)).transpose()
+    }
+
+    pub(crate) fn initializeForceOutputIntervals(
+        dictionary: Option<SAMSequenceDictionary>, forced: &[String], includeNonVariants: bool,
+    ) -> HtsResult<(SAMSequenceDictionary, Option<Vec<SimpleInterval>>)> {
+        if includeNonVariants && !forced.is_empty() {
+            let message = concat!(
+                "Force output (--force-output-intervals) is incompatible with including non-variants ",
+                "(--include-non-variant-sites and --all-sites).  Use the latter to force genotyping at all sites ",
+                "and the former to force genotyping only at given sites.In both cases, variant sites are genotyped as usual."
+            );
+            return Err(Failure(1, format!("Illegal argument value: {message}")));
+        }
+        // onTraversalStart constructs GenomeLocParser for the driving source
+        // even with no force-output file. Never substitute the FASTA here.
+        let dictionary = dictionary.ok_or_else(|| Failure(1, "Failed to load reference dictionary".into()))?;
+        if forced.is_empty() {
+            return Ok((dictionary, None));
+        }
+        // Force output uses UNION, ALL and zero padding, independently of -L.
+        let specs = forced.iter().map(String::as_str).collect::<Vec<_>>();
+        let intervals = crate::required_interval_argument_collection::resolveIntervals(
+            &specs, &Default::default(), &dictionary,
+        )?;
+        // A supplied file with zero records still switches to locus traversal.
+        Ok((dictionary, Some(intervals)))
+    }
+}
+
+#[cfg(feature = "htsjdk-jni")]
 use crate::{
     gatk_variant_context_utils::isSpanningDeletionOnly,
     gatk_vcf_constants::SpanningDeletionAlleles, interval_utils::getSpanningIntervals,
-    reference_types::HtsResult, simple_interval::SimpleInterval,
+    simple_interval::SimpleInterval,
 };
+#[cfg(feature = "htsjdk-jni")]
 use jni::{objects::JObject, JNIEnv};
 
 pub const PHASED_HOM_VAR_STRING: &str = "1|1";
@@ -18,6 +69,7 @@ pub const KEEP_COMBINED_SHORT_NAME: &str = "keep-combined";
 pub const FORCE_OUTPUT_INTERVALS_NAME: &str = "force-output-intervals";
 pub const SOMATIC_QUALITY_THRESHOLD_NAME: &str = "somatic-quality-threshold";
 
+#[cfg(feature = "htsjdk-jni")]
 pub fn transformTraversalIntervals(
     env: &mut JNIEnv,
     getIntervals: Vec<SimpleInterval>,
@@ -40,6 +92,7 @@ pub const fn useVariantAnnotations() -> bool {
 
 /// State retained between consecutive apply calls. None means the argument
 /// list was empty, even if a supplied interval file could itself be empty.
+#[cfg(feature = "htsjdk-jni")]
 pub struct GenotypeGVCFs<'a, 'j, W = JObject<'j>> {
     pub includeNonVariants: bool,
     pub forceOutputIntervals: Option<&'a JObject<'j>>,
@@ -47,6 +100,7 @@ pub struct GenotypeGVCFs<'a, 'j, W = JObject<'j>> {
     pub deletions: &'a SpanningDeletionAlleles<'j>,
 }
 
+#[cfg(feature = "htsjdk-jni")]
 impl<W: GenotypeWriter> GenotypeGVCFs<'_, '_, W> {
     /// The caller binds the locus, source variants, contexts and genotyping
     /// arguments to callRegion. Only the per-locus forceOutput flag is added here.
@@ -83,6 +137,7 @@ impl<W: GenotypeWriter> GenotypeGVCFs<'_, '_, W> {
 }
 
 /// Support both a caller-owned HTSJDK writer and the GATKTool writer chain.
+#[cfg(feature = "htsjdk-jni")]
 pub trait GenotypeWriter {
     fn writeHeader(&self, env: &mut JNIEnv, header: &JObject) -> HtsResult<()>;
     fn add(&self, env: &mut JNIEnv, variant: &JObject) -> HtsResult<()>;
@@ -97,6 +152,7 @@ pub trait GenotypeWriter {
     fn close(&self, env: &mut JNIEnv) -> HtsResult<()>;
 }
 
+#[cfg(feature = "htsjdk-jni")]
 impl GenotypeWriter for JObject<'_> {
     fn writeHeader(&self, env: &mut JNIEnv, header: &JObject) -> HtsResult<()> {
         env.call_method(self, "writeHeader", "(Lhtsjdk/variant/vcf/VCFHeader;)V", &[header.into()])?;
@@ -116,13 +172,19 @@ impl GenotypeWriter for JObject<'_> {
     }
 }
 
+#[cfg(feature = "htsjdk-jni")]
 use crate::java_stack_trace::{self, Site};
+#[cfg(feature = "htsjdk-jni")]
 use jni::objects::{GlobalRef, JThrowable};
+#[cfg(feature = "htsjdk-jni")]
 use std::cell::RefCell;
 
+#[cfg(feature = "htsjdk-jni")]
 const TOOL: &str = "org.broadinstitute.hellbender.tools.walkers.GenotypeGVCFs";
+#[cfg(feature = "htsjdk-jni")]
 const WALKER: &str = "org.broadinstitute.hellbender.engine.VariantLocusWalker";
 
+#[cfg(feature = "htsjdk-jni")]
 struct ToolWriter {
     inner: RefCell<Box<dyn crate::sharding_vcf_writer::VariantContextWriter>>,
     byVariant: bool,
@@ -131,6 +193,7 @@ struct ToolWriter {
     primary: RefCell<Option<GlobalRef>>,
 }
 
+#[cfg(feature = "htsjdk-jni")]
 impl GenotypeWriter for ToolWriter {
     fn acceptsDirectVariant(&self) -> bool {
         self.byVariant
@@ -155,6 +218,7 @@ impl GenotypeWriter for ToolWriter {
     }
 }
 
+#[cfg(feature = "htsjdk-jni")]
 impl ToolWriter {
     fn traversalFailure(&self, env: &mut JNIEnv, variants: &JObject, error: Failure) -> Failure {
         if !env.exception_check().unwrap_or(false) {
@@ -256,6 +320,7 @@ pub fn getDefaultVariantAnnotationGroups() -> &'static [&'static str] {
 
 /// Resolve requested names against the enabled annotations. Iterating the
 /// command line in order preserves the first missing name in an error.
+#[cfg(feature = "htsjdk-jni")]
 pub fn getAnnotationsToKeep(
     pluginDescriptor: &crate::gatk_annotation_plugin_descriptor::GATKAnnotationPluginDescriptor,
     genotypeGVCFsAnnotationArgs: &crate::genotype_gvcfs_annotation_argument_collection::GenotypeGVCFsAnnotationArgumentCollection,
@@ -269,6 +334,7 @@ pub fn getAnnotationsToKeep(
     }).collect()
 }
 
+#[cfg(feature = "htsjdk-jni")]
 pub(crate) struct PluginDescriptors {
     pub readFilterDescriptor: crate::read_walker::filter_options::header::GATKReadFilterPluginDescriptor,
     pub annotationDescriptor: crate::gatk_annotation_plugin_descriptor::GATKAnnotationPluginDescriptor,
@@ -276,6 +342,7 @@ pub(crate) struct PluginDescriptors {
 
 /// GenotypeGVCFs always enables variant annotations and inherits the
 /// WellformedReadFilter default from GATKTool.
+#[cfg(feature = "htsjdk-jni")]
 pub(crate) fn getPluginDescriptors(
     config: &crate::gatk_config::GATKConfig,
 ) -> HtsResult<PluginDescriptors> {
@@ -295,6 +362,7 @@ pub(crate) fn getPluginDescriptors(
 
 /// Annotation initialization in onTraversalStart. The walker registers
 /// its side input with FeatureManager before constructing this engine.
+#[cfg(feature = "htsjdk-jni")]
 pub fn initializeAnnotationEngine(
     plugin: &crate::gatk_annotation_plugin_descriptor::GATKAnnotationPluginDescriptor,
     args: &crate::genotype_gvcfs_annotation_argument_collection::GenotypeGVCFsAnnotationArgumentCollection,
@@ -313,6 +381,7 @@ pub fn initializeAnnotationEngine(
     Ok(engine)
 }
 
+#[cfg(feature = "htsjdk-jni")]
 use crate::{
     feature_manager::FeatureManager,
     genotype_calculation_argument_collection::GenotypeCalculationArgumentCollection,
@@ -326,6 +395,7 @@ use crate::{
 
 /// Bind the feature context for one apply call. The two genotyping engines
 /// and their warning and spanning-deletion state live across these borrows.
+#[cfg(feature = "htsjdk-jni")]
 pub trait GermlineTraversal {
     type Calls<'a>: for<'j> GermlineCalls<'j>
     where
@@ -338,6 +408,7 @@ pub trait GermlineTraversal {
     ) -> Self::Calls<'a>;
 }
 
+#[cfg(feature = "htsjdk-jni")]
 pub fn initializeDrivingVariants<'a, 'r>(
     env: &mut JNIEnv,
     features: &mut FeatureManager,
@@ -357,6 +428,7 @@ pub fn initializeDrivingVariants<'a, 'r>(
     VariantLocusWalker::initializeDrivingVariants(env, features, drivingVariantFile, *options)
 }
 
+#[cfg(feature = "htsjdk-jni")]
 fn sequenceName(env: &mut JNIEnv, dictionary: &JObject, index: i32) -> HtsResult<String> {
     let sequence = env.call_method(
         dictionary, "getSequence", "(I)Lhtsjdk/samtools/SAMSequenceRecord;", &[index.into()],
@@ -366,6 +438,7 @@ fn sequenceName(env: &mut JNIEnv, dictionary: &JObject, index: i32) -> HtsResult
 
 /// Retain the distinction between no --force-output-intervals argument
 /// and an argument whose resolved interval list happens to be empty.
+#[cfg(feature = "htsjdk-jni")]
 pub fn initializeForceOutputIntervals<'j>(
     env: &mut JNIEnv<'j>,
     walker: &VariantLocusWalker,
@@ -419,6 +492,7 @@ pub fn initializeForceOutputIntervals<'j>(
     Ok(present.then_some(detector))
 }
 
+#[cfg(feature = "htsjdk-jni")]
 fn referenceIntervals(env: &mut JNIEnv, reference: &dyn ReferenceDataSource) -> HtsResult<Vec<SimpleInterval>> {
     let dictionary = reference.getSequenceDictionary(env)?;
     crate::genome_loc_sorted_set::createSetFromSequenceDictionary(env, &dictionary)?
@@ -430,6 +504,7 @@ fn referenceIntervals(env: &mut JNIEnv, reference: &dyn ReferenceDataSource) -> 
         .collect()
 }
 
+#[cfg(feature = "htsjdk-jni")]
 impl<W: GenotypeWriter> GenotypeGVCFs<'_, '_, W> {
     /// The caller owns the reference, manager and writer. User intervals have
     /// already passed through transformTraversalIntervals. None selects the
@@ -533,6 +608,7 @@ impl<W: GenotypeWriter> GenotypeGVCFs<'_, '_, W> {
     }
 }
 
+#[cfg(feature = "htsjdk-jni")]
 pub struct GermlineArguments<'a> {
     pub genotypeArgs: &'a GenotypeCalculationArgumentCollection<'a>,
     pub plugin: &'a crate::gatk_annotation_plugin_descriptor::GATKAnnotationPluginDescriptor,
@@ -544,6 +620,7 @@ pub struct GermlineArguments<'a> {
     pub includeNonVariants: bool,
 }
 
+#[cfg(feature = "htsjdk-jni")]
 pub struct GermlineOutput<'a, 'j> {
     pub path: &'a JObject<'j>,
     pub dictionary: &'a JObject<'j>,
@@ -556,6 +633,7 @@ pub struct GermlineOutput<'a, 'j> {
 /// Unfiltered single-file output for library callers. The CLI supplies
 /// its parsed writer arguments and filtering mode to onTraversalStart.
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "htsjdk-jni")]
 pub fn openGermlineOutput<'j>(
     env: &mut JNIEnv<'j>,
     walker: &VariantLocusWalker,
@@ -578,6 +656,7 @@ pub fn openGermlineOutput<'j>(
 }
 
 #[must_use = "call finish with the traversal result, including on errors"]
+#[cfg(feature = "htsjdk-jni")]
 pub struct GermlineRun<'j> {
     includeNonVariants: bool,
     forceOutputIntervals: Option<JObject<'j>>,
@@ -591,6 +670,7 @@ pub struct GermlineRun<'j> {
 
 /// GATKTool checks the original output mode before onTraversalStart
 /// applies the deprecated only-output-calls-starting-in-intervals alias.
+#[cfg(feature = "htsjdk-jni")]
 pub fn missingOutputFilteringIntervals() -> Failure {
     crate::gatk_tool::missingOutputFilteringIntervalsFor(crate::java_stack_trace::Site::new(
         "org.broadinstitute.hellbender.engine.VariantLocusWalker",
@@ -598,6 +678,7 @@ pub fn missingOutputFilteringIntervals() -> Failure {
     ))
 }
 
+#[cfg(feature = "htsjdk-jni")]
 pub fn onTraversalStart<'j>(
     env: &mut JNIEnv<'j>,
     walker: &VariantLocusWalker,
@@ -653,6 +734,7 @@ pub fn onTraversalStart<'j>(
     })
 }
 
+#[cfg(feature = "htsjdk-jni")]
 impl GermlineRun<'_> {
     pub(crate) fn setSomaticInput(
         &mut self,

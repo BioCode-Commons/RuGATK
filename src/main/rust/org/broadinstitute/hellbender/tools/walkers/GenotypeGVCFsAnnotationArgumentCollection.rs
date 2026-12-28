@@ -1,21 +1,29 @@
 //! GenotypeGVCFs annotation arguments. Selection resolves before traversal;
 //! a specific name to retain is looked up only in getAnnotationsToKeep.
 #![allow(non_snake_case)]
+#[cfg(feature = "htsjdk-jni")]
 use crate::command_line_program::{self as program, Argument, Cardinality, ParsedArguments};
-use crate::default_gatk_variant_annotation_argument_collection::{
-    self as defaults, DefaultGATKVariantAnnotationArgumentCollection,
-};
+use crate::default_gatk_variant_annotation_argument_collection::DefaultGATKVariantAnnotationArgumentCollection;
+#[cfg(feature = "htsjdk-jni")]
+use crate::default_gatk_variant_annotation_argument_collection as defaults;
 use crate::gatk_annotation_argument_collection::GATKAnnotationArgumentCollection;
+#[cfg(feature = "htsjdk-jni")]
 use crate::gatk_annotation_plugin_descriptor::GATKAnnotationPluginDescriptor;
+#[cfg(feature = "htsjdk-jni")]
 use crate::reference_types::{Failure, HtsResult};
+#[cfg(feature = "htsjdk-jni")]
 use crate::variant_walker::arguments::arg;
+#[cfg(feature = "htsjdk-jni")]
 use jni::JNIEnv;
+#[cfg(feature = "htsjdk-jni")]
 use std::ffi::OsStr;
 
 pub const KEEP_SPECIFIED_RAW_COMBINED_ANNOTATION_LONG_NAME: &str =
     "keep-specific-combined-raw-annotation";
 pub const KEEP_SPECIFIED_RAW_COMBINED_ANNOTATION_SHORT_NAME: &str = "keep-specific-combined";
+#[cfg(feature = "htsjdk-jni")]
 use crate::genotype_gvcfs::{KEEP_COMBINED_LONG_NAME as KEEP_COMBINED, KEEP_COMBINED_SHORT_NAME};
+#[cfg(feature = "htsjdk-jni")]
 pub(crate) const KEEP_SPECIFIC: Argument = arg(
     KEEP_SPECIFIED_RAW_COMBINED_ANNOTATION_LONG_NAME,
     KEEP_SPECIFIED_RAW_COMBINED_ANNOTATION_SHORT_NAME,
@@ -24,14 +32,43 @@ pub(crate) const KEEP_SPECIFIC: Argument = arg(
 );
 
 #[derive(Default)]
-pub struct GenotypeGVCFsAnnotationArgumentCollection {
-    pub defaults: DefaultGATKVariantAnnotationArgumentCollection,
-    keepSpecifiedCombined: Vec<String>,
+pub struct GenotypeGVCFsAnnotationArgumentCollection<Names = Vec<String>> {
+    pub defaults: DefaultGATKVariantAnnotationArgumentCollection<Names>,
+    keepSpecifiedCombined: Names,
 }
-impl GenotypeGVCFsAnnotationArgumentCollection {
+
+impl<Names: AsRef<[String]>> GenotypeGVCFsAnnotationArgumentCollection<Names> {
     pub fn getKeepSpecifiedCombinedAnnotationNames(&self) -> &[String] {
-        &self.keepSpecifiedCombined
+        self.keepSpecifiedCombined.as_ref()
     }
+}
+
+#[cfg(feature = "jvm-free")]
+impl<'a> GenotypeGVCFsAnnotationArgumentCollection<&'a [String]> {
+    pub fn fromParsed(
+        args: &'a rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments<'_>,
+    ) -> Self {
+        Self {
+            defaults: DefaultGATKVariantAnnotationArgumentCollection::fromParsed(args),
+            keepSpecifiedCombined: args.values(KEEP_SPECIFIED_RAW_COMBINED_ANNOTATION_LONG_NAME),
+        }
+    }
+
+    pub(crate) fn validateMutex(
+        args: &rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments<'_>,
+    ) -> crate::failure::HtsResult<()> {
+        const KEEP_COMBINED: &str = "keep-combined-raw-annotations";
+        if args.has(KEEP_COMBINED) && args.has(KEEP_SPECIFIED_RAW_COMBINED_ANNOTATION_LONG_NAME) {
+            return Err(crate::failure::Failure(1, format!(
+                "Argument '{KEEP_COMBINED}' cannot be used in conjunction with argument(s) {KEEP_SPECIFIED_RAW_COMBINED_ANNOTATION_LONG_NAME}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "htsjdk-jni")]
+impl GenotypeGVCFsAnnotationArgumentCollection {
 
     pub(crate) fn fromParsed(values: &[(&Argument, Vec<String>)]) -> Self {
         let keepSpecifiedCombined = values
@@ -141,7 +178,9 @@ impl GenotypeGVCFsAnnotationArgumentCollection {
         Ok((args, keepCombined))
     }
 }
-impl GATKAnnotationArgumentCollection for GenotypeGVCFsAnnotationArgumentCollection {
+impl<Names: AsRef<[String]>> GATKAnnotationArgumentCollection
+    for GenotypeGVCFsAnnotationArgumentCollection<Names>
+{
     fn getUserEnabledAnnotationNames(&self) -> &[String] {
         self.defaults.getUserEnabledAnnotationNames()
     }

@@ -396,39 +396,60 @@ struct Clip {
 }
 type Pending<'a> = (&'a GlobalRef, Clip, AssemblyRead);
 
+// Keep only immutable tag names and the exact Integer.valueOf binding in the
+// enclosing preparation frame. The two positions belong to the current read.
+#[derive(Default)]
+struct PositionTags<'j> {
+    tags: [Option<jni::objects::AutoLocal<'j, jni::objects::JString<'j>>>; 2],
+    integer: Option<(
+        jni::objects::AutoLocal<'j, jni::objects::JClass<'j>>,
+        jni::objects::JStaticMethodID,
+    )>,
+}
+
 // AssemblyBasedCallerUtils.revertSoftClippedBases records both original
 // alignment bounds even if the input CIGAR has no soft clips.
-fn saveOriginalPosition(
-    env: &mut JNIEnv,
+fn saveOriginalPosition<'j>(
+    env: &mut JNIEnv<'j>,
+    bindings: &mut PositionTags<'j>,
     record: &GlobalRef,
     (start, end): (i32, i32),
 ) -> HtsResult<()> {
     use crate::reference_confidence_model::{
         ORIGINAL_SOFTCLIP_END_TAG, ORIGINAL_SOFTCLIP_START_TAG,
     };
-    env.with_local_frame(8, |env| -> HtsResult<()> {
-        for (name, pos) in [
-            (ORIGINAL_SOFTCLIP_START_TAG, start),
-            (ORIGINAL_SOFTCLIP_END_TAG, end),
-        ] {
-            let tag = env.new_string(name)?;
-            let value = env
-                .call_static_method(
-                    "java/lang/Integer",
-                    "valueOf",
-                    "(I)Ljava/lang/Integer;",
-                    &[pos.into()],
-                )?
-                .l()?;
-            env.call_method(
-                record.as_obj(),
-                "setAttribute",
-                "(Ljava/lang/String;Ljava/lang/Object;)V",
-                &[(&tag).into(), (&value).into()],
-            )?;
+    for (slot, (name, pos)) in bindings.tags.iter_mut().zip([
+        (ORIGINAL_SOFTCLIP_START_TAG, start),
+        (ORIGINAL_SOFTCLIP_END_TAG, end),
+    ]) {
+        let tag = match slot {
+            Some(tag) => tag,
+            None => slot.insert(env.auto_local(env.new_string(name)?)),
+        };
+        let (class, method) = match &bindings.integer {
+            Some(binding) => binding,
+            None => {
+                let integer = env.find_class("java/lang/Integer")?;
+                let class = env.auto_local(integer);
+                let id = env.get_static_method_id(&*class, "valueOf", "(I)Ljava/lang/Integer;")?;
+                bindings.integer.insert((class, id))
+            }
+        };
+        // SAFETY: the class handle stays live for this frame, and the static
+        // descriptor takes one int argument and returns an Integer object.
+        let value = unsafe {
+            env.call_static_method_unchecked(
+                &**class,
+                *method,
+                jni::signature::ReturnType::Object,
+                &[jni::sys::jvalue { i: pos }],
+            )?
         }
-        Ok(())
-    })
+        .l()?;
+        let value = env.auto_local(value);
+        setReadTag(env, record, tag, &value)?;
+    }
+    Ok(())
 }
 
 // Materializing the primary SAM records does not require the independent
@@ -516,7 +537,7 @@ fn prepareRegion(
             kept.push((original, leading, item));
         }
     }
-    let comparator = ReadCoordinateComparator::new(env, header)?;
+    let comparator = ReadCoordinateComparator::withMethods(env, header, Some(methods))?;
     sortRecords(env, &comparator, &mut kept)?;
     if withPileup {
         sortRecords(env, &comparator, &mut pileup)?;
@@ -538,6 +559,7 @@ fn prepareRegion(
     } else {
         None
     };
+    let mut positionTags = PositionTags::default();
     let mut copies =
         |data: &[AssemblyRead], original: Vec<(&GlobalRef, Clip)>| -> HtsResult<Vec<_>> {
             data.iter()
@@ -545,13 +567,13 @@ fn prepareRegion(
                 .map(|(r, (obj, n))| {
                     let record = crate::clipping_op::copyClippedRecord(
                         env,
-                        &methods,
+                        comparator.samMethods(),
                         obj.as_obj(),
                         &r.read,
                         n.leading,
                     )?;
                     if let Some(bounds) = n.original {
-                        saveOriginalPosition(env, &record, bounds)?;
+                        saveOriginalPosition(env, &mut positionTags, &record, bounds)?;
                     }
                     Ok(record)
                 })
@@ -1916,7 +1938,7 @@ pub fn getPileupsOverReference(
     let mut positions = (activeRegionSpan.getStart()..=activeRegionSpan.getEnd()).peekable();
     let empty = ReadPileup::new(&[]);
     let contig = activeRegionSpan.getContig();
-    let methods = env.with_local_frame(48, Methods::new)?;
+    let methods = comparator.samMethods();
     'pileups: {
         let mut emit =
             |env: &mut JNIEnv, name: &str, start: i32, pileup: &ReadPileup<LocusRead>| {
@@ -1943,7 +1965,7 @@ pub fn getPileupsOverReference(
             }
             let read = env.with_local_frame(48, |env| -> HtsResult<_> {
                 let obj = env.new_local_ref(record)?;
-                let mut data = ReadData::new(env, &methods, obj)?;
+                let mut data = ReadData::new(env, methods, obj)?;
                 let mut read =
                     LocusRead::fromRecord::<true>(&mut data, readsHeader)?.ok_or_else(|| {
                         Failure(

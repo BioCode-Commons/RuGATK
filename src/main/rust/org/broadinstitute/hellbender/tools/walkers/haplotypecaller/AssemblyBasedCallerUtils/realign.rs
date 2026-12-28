@@ -8,7 +8,7 @@ use crate::{
     likelihood_matrix::LikelihoodMatrix,
     queryname_sam::exception,
     simple_interval::SimpleInterval,
-    smith_waterman::Parameters,
+    smith_waterman::{Implementation, Parameters, Workspace},
     variant_walker_base_native::internal,
 };
 use ruhtsjdk::htsjdk::samtools::SAMRecord;
@@ -45,6 +45,29 @@ pub(crate) fn realignRecordsToTheirBestHaplotype(
     paddedReferenceLoc: &SimpleInterval,
     readToHaplotypeSWParameters: Parameters,
 ) -> HtsResult<Vec<Vec<(usize, SAMRecord)>>> {
+    realignRecordsToTheirBestHaplotypeWithAligner(
+        haplotypes,
+        originalReadLikelihoods,
+        reads,
+        isNaturalLog,
+        refHaplotype,
+        paddedReferenceLoc,
+        readToHaplotypeSWParameters,
+        Implementation::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn realignRecordsToTheirBestHaplotypeWithAligner(
+    haplotypes: &[Haplotype],
+    originalReadLikelihoods: &[SampleEvidenceLikelihoods],
+    reads: &[&[impl std::borrow::Borrow<SAMRecord>]],
+    isNaturalLog: bool,
+    refHaplotype: &Haplotype,
+    paddedReferenceLoc: &SimpleInterval,
+    readToHaplotypeSWParameters: Parameters,
+    smithWatermanImplementation: Implementation,
+) -> HtsResult<Vec<Vec<(usize, SAMRecord)>>> {
     if reads.len() != originalReadLikelihoods.len() {
         return Err(internal("Read and likelihood sample counts differ"));
     }
@@ -52,7 +75,7 @@ pub(crate) fn realignRecordsToTheirBestHaplotype(
         .iter()
         .map(haplotypeAlignmentTiebreakingPriority)
         .collect::<Vec<_>>();
-    let mut workspace = crate::smith_waterman::Workspace::default();
+    let mut workspace = Workspace::new(smithWatermanImplementation);
     let mut result = Vec::with_capacity(reads.len());
     for (sample, group) in originalReadLikelihoods.iter().zip(reads) {
         let width = i32::try_from(sample.evidence().len()).map_err(internal)?;

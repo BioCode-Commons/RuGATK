@@ -19,7 +19,7 @@ mod realign;
 #[cfg(not(feature = "htsjdk-jni"))]
 pub use realign::realignReadsToTheirBestHaplotype;
 #[cfg(not(feature = "htsjdk-jni"))]
-pub(crate) use realign::realignRecordsToTheirBestHaplotype;
+pub(crate) use realign::realignRecordsToTheirBestHaplotypeWithAligner;
 
 #[cfg(not(feature = "htsjdk-jni"))]
 #[path = "split_reads.rs"]
@@ -294,6 +294,7 @@ fn missingEventMap() -> Failure {
 #[path = "pileups.rs"]
 mod pileups;
 pub use pileups::{getPileupsOverReference, ReferenceEvidence};
+pub(crate) use pileups::{forEachCoveredPileup, mapReferencePileups};
 
 #[path = "../../../../utils/fragments/FragmentUtils/native.rs"]
 mod fragment_utils;
@@ -363,8 +364,11 @@ fn allelesAreConsistent(ref1: &Allele, alt1: &Allele, ref2: &Allele, alt2: &Alle
 #[path = "bamout.rs"]
 mod bamout;
 #[cfg(not(feature = "htsjdk-jni"))]
+pub(crate) use bamout::annotateReadLikelihoodsWithRegionsCowWithAliases;
+#[cfg(not(feature = "htsjdk-jni"))]
 pub use bamout::{
-    annotateReadLikelihoodsWithRegions, annotateReadLikelihoodsWithSupportedAlleles,
+    annotateReadLikelihoodsWithRegions, annotateReadLikelihoodsWithRegionsCow,
+    annotateReadLikelihoodsWithSupportedAlleles, prepareSupportedAlleles, SupportedAlleleTags,
     haplotypeAlignmentTiebreakingPriority, SUPPORTED_ALLELES_TAG,
     ALIGNMENT_REGION_TAG, CALLABLE_REGION_TAG,
 };

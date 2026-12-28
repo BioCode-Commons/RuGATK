@@ -398,6 +398,7 @@ mod active_region {
         quality_utils::qual_to_error_prob_log10,
         read_pileup::ReadPileup,
         ref_vs_any_result::RefVsAnyResult,
+        reference_confidence_result::ReferenceConfidenceResult,
     };
     pub(super) const BASE_QUAL_THRESHOLD: i8 = 6;
     const HQ_BASE_QUALITY_SOFTCLIP_THRESHOLD: i8 = 28;
@@ -467,8 +468,14 @@ mod active_region {
                 log10OneThird: -NativeMath.log10(3.0),
                 qualToProbLog10,
                 log10Copies: vec![f64::NEG_INFINITY],
+                diploidSums: Some(Vec::new()),
+                siteGLs: None,
                 #[cfg(all(feature = "htsjdk-jni", feature = "jdk-math"))]
                 indelPLCache: None,
+                #[cfg(all(feature = "htsjdk-jni", feature = "jdk-math"))]
+                indelScores: Vec::new(),
+                #[cfg(all(feature = "htsjdk-jni", feature = "jdk-math"))]
+                siteMethods: confidence::SiteMethods::default(),
             }
         }
     }
@@ -481,8 +488,19 @@ mod active_region {
         log10OneThird: f64,
         qualToProbLog10: [f64; 256],
         log10Copies: Vec<f64>,
+        #[cfg(feature = "jvm-free")]
+        diploidSums: Option<Vec<Option<f64>>>,
+        #[cfg(feature = "jvm-free")]
+        pub(super) siteGLs: Option<(
+            i32,
+            ruhtsjdk::htsjdk::variant::variantcontext::GenotypeLikelihoods,
+        )>,
         #[cfg(all(feature = "htsjdk-jni", feature = "jdk-math"))]
         indelPLCache: Option<(i32, jni::objects::GlobalRef)>,
+        #[cfg(all(feature = "htsjdk-jni", feature = "jdk-math"))]
+        indelScores: Vec<Option<confidence::IndelTable>>,
+        #[cfg(all(feature = "htsjdk-jni", feature = "jdk-math"))]
+        siteMethods: confidence::SiteMethods,
     }
     #[cfg(feature = "jdk-math")]
     impl<'vm> ReferenceConfidenceModel<'vm> {
@@ -501,8 +519,16 @@ mod active_region {
                 log10OneThird,
                 qualToProbLog10,
                 log10Copies: vec![f64::NEG_INFINITY],
+                #[cfg(feature = "jvm-free")]
+                diploidSums: None,
+                #[cfg(feature = "jvm-free")]
+                siteGLs: None,
                 #[cfg(all(feature = "htsjdk-jni", feature = "jdk-math"))]
                 indelPLCache: None,
+                #[cfg(all(feature = "htsjdk-jni", feature = "jdk-math"))]
+                indelScores: Vec::new(),
+                #[cfg(all(feature = "htsjdk-jni", feature = "jdk-math"))]
+                siteMethods: confidence::SiteMethods::default(),
             })
         }
     }
@@ -597,12 +623,44 @@ mod active_region {
             pileup: &ReadPileup<R>,
             refBase: u8,
             minBaseQual: i8,
-            mut hqSoftClips: Option<&mut RunningAverage>,
+            hqSoftClips: Option<&mut RunningAverage>,
             altReadWeight: f64,
-            mut keep: impl FnMut(&R) -> Result<bool, E>,
+            keep: impl FnMut(&R) -> Result<bool, E>,
         ) -> Result<RefVsAnyResult, E> {
             let mut result = RefVsAnyResult::new(ploidy.wrapping_add(1))
                 .map_err(|m| AlignmentError::IllegalArgument(m.into()))?;
+            result.counts = self.refVsAnyInto::<REALIGNED, R, E>(
+                ploidy,
+                pileup,
+                refBase,
+                minBaseQual,
+                hqSoftClips,
+                altReadWeight,
+                keep,
+                &mut result.genotypeLikelihoods,
+            )?;
+            Ok(result)
+        }
+
+        // Public calls own the entire result. A native reference site needs
+        // only depths and a zeroed GL slice of length ploidy + 1.
+        #[allow(clippy::too_many_arguments)]
+        pub(super) fn refVsAnyInto<
+            const REALIGNED: bool,
+            R: PileupReadBases + PileupReadQualities + ?Sized,
+            E: From<AlignmentError>,
+        >(
+            &mut self,
+            ploidy: i32,
+            pileup: &ReadPileup<R>,
+            refBase: u8,
+            minBaseQual: i8,
+            mut hqSoftClips: Option<&mut RunningAverage>,
+            altReadWeight: f64,
+            mut keep: impl FnMut(&R) -> Result<bool, E>,
+            gl: &mut [f64],
+        ) -> Result<ReferenceConfidenceResult, E> {
+            let mut counts = ReferenceConfidenceResult::default();
             if ploidy < 0 {
                 return Err(AlignmentError::IllegalArgument("negative ploidy".into()).into());
             }
@@ -627,7 +685,8 @@ mod active_region {
                 readCount += 1;
                 self.applyPileupElementRefVsNonRefLikelihoodAndCount::<REALIGNED, R>(
                     refBase,
-                    &mut result,
+                    &mut counts,
+                    gl,
                     element,
                     qual,
                     hqSoftClips.as_deref_mut(),
@@ -638,18 +697,20 @@ mod active_region {
                 .check()
                 .map_err(|m| AlignmentError::IllegalArgument(m.into()))?;
             let denominator = f64::from(readCount) * self.log10Copies[ploidy as usize];
-            for value in &mut result.genotypeLikelihoods {
+            for value in gl {
                 *value -= denominator
             }
-            Ok(result)
+            Ok(counts)
         }
+        #[allow(clippy::too_many_arguments)]
         fn applyPileupElementRefVsNonRefLikelihoodAndCount<
             const REALIGNED: bool,
             R: PileupReadBases + PileupReadQualities + ?Sized,
         >(
-            &self,
+            &mut self,
             refBase: u8,
-            result: &mut RefVsAnyResult,
+            counts: &mut ReferenceConfidenceResult,
+            gl: &mut [f64],
             element: &PileupElement<R>,
             qual: i8,
             hqSoftClips: Option<&mut RunningAverage>,
@@ -664,23 +725,40 @@ mod active_region {
             let correct = self.qualToProbLog10[qual as u8 as usize];
             let error = qual_to_error_prob_log10(qual as u8) + self.log10OneThird;
             let (reference, nonRef, weight) = if isAlt {
-                result.counts.nonRefDepth += 1;
+                counts.nonRefDepth += 1;
                 (error, correct, altReadWeight)
             } else {
-                result.counts.refDepth += 1;
+                counts.refDepth += 1;
                 (correct, error, 1.0)
             };
-            let gl = &mut result.genotypeLikelihoods;
             let ploidy = gl.len() - 1;
             let log10Ploidy = self.log10Copies[ploidy];
             gl[0] += weight * (reference + log10Ploidy);
             gl[ploidy] += weight * (nonRef + log10Ploidy);
-            for (i, x) in gl.iter_mut().enumerate().take(ploidy).skip(1) {
-                *x += weight
-                    * self.log10.approximateLog10SumLog10(
-                        reference + self.log10Copies[ploidy - i],
-                        nonRef + self.log10Copies[i],
-                    );
+            let log10 = &self.log10;
+            let copies = &self.log10Copies;
+            let contribution = |i: usize| {
+                log10.approximateLog10SumLog10(reference + copies[ploidy - i], nonRef + copies[i])
+            };
+            // For two copies the sole heterozygote has fixed operands for
+            // this quality and ref/alt orientation. Keep the weight and the
+            // ordered addition outside the cache, even for repeated reads.
+            #[cfg(feature = "jvm-free")]
+            let cached = self.diploidSums.as_mut().filter(|_| ploidy == 2).map(|sums| {
+                let index = 2 * usize::from(qual as u8) + usize::from(isAlt);
+                if index >= sums.len() {
+                    sums.resize(index + 1, None);
+                }
+                *sums[index].get_or_insert_with(|| contribution(1))
+            });
+            #[cfg(not(feature = "jvm-free"))]
+            let cached: Option<f64> = None;
+            if let Some(value) = cached {
+                gl[1] += weight * value;
+            } else {
+                for (i, x) in gl.iter_mut().enumerate().take(ploidy).skip(1) {
+                    *x += weight * contribution(i);
+                }
             }
             if isAlt {
                 if let Some(acc) = hqSoftClips {
@@ -714,7 +792,8 @@ mod active_region {
             sam_record_read::Attributes,
         };
         use jni::{
-            objects::{JIntArray, JObject, JObjectArray},
+            objects::{GlobalRef, JIntArray, JMethodID, JObject, JObjectArray, JStaticFieldID, JStaticMethodID, JValue},
+            signature::{JavaType, ReturnType},
             JNIEnv,
         };
 
@@ -722,6 +801,43 @@ mod active_region {
         const INITIAL_INDEL_LK_CACHE_PLOIDY_CAPACITY: i32 = 20;
         const INDEL_ERROR_RATE: f64 = -4.5;
         const IDX_HOM_REF: i32 = 0;
+
+        use ruhtsjdk::htsjdk::variant::variantcontext::GenotypeLikelihoods;
+
+        // Only private, reference-capped rows use Rust. Exposing a Java
+        // likelihood vector permanently transfers authority to that live cache.
+        pub(super) struct IndelTable {
+            factors: Vec<f64>,
+            rows: Vec<Option<IndelRow>>,
+        }
+
+        struct IndelRow {
+            gq: f64,
+            gl: GenotypeLikelihoods,
+            pls: Option<Vec<i32>>,
+        }
+
+        impl IndelRow {
+            fn getAsPLs(&mut self) -> &Vec<i32> {
+                let gl = &self.gl;
+                self.pls.get_or_insert_with(|| {
+                    gl.getAsPLs().expect("numeric indel likelihoods")
+                        .expect("present indel likelihood vector")
+                })
+            }
+        }
+
+        fn homRefGQ(values: &[f64]) -> f64 {
+            GenotypeLikelihoods::getGQLog10FromLikelihoods(IDX_HOM_REF, Some(values))
+                .expect("nonempty reference-capped likelihoods")
+        }
+
+        fn snpPLs(capped: Vec<f64>) -> Vec<i32> {
+            GenotypeLikelihoods::fromLog10Likelihoods(capped)
+                .getAsPLs()
+                .expect("numeric genotype likelihoods")
+                .expect("present likelihood vector")
+        }
 
         #[derive(Debug)]
         pub enum ConfidenceError {
@@ -757,6 +873,43 @@ mod active_region {
         enum Position<'a> {
             Locatable(&'a JObject<'a>),
             Known(&'a jni::objects::JString<'a>, i32),
+        }
+
+        // Retain only class handles, their IDs and the immutable source string.
+        // Every list, array, builder and resulting record belongs to a single site.
+        // Resolve lazily so failures occur at the same point as the first call.
+        #[derive(Default)]
+        pub(super) struct SiteMethods {
+            allele: Option<(GlobalRef, JStaticMethodID)>,
+            nonRef: Option<JStaticFieldID>,
+            asList: Option<(GlobalRef, JStaticMethodID)>,
+            source: Option<GlobalRef>,
+            variantBuilder: Option<(GlobalRef, JMethodID)>,
+            genotypeBuilder: Option<(GlobalRef, JMethodID)>,
+            genotype: Option<GlobalRef>,
+        }
+
+        fn cached<T>(
+            slot: &mut Option<T>,
+            resolve: impl FnOnce() -> jni::errors::Result<T>,
+        ) -> jni::errors::Result<&T> {
+            Ok(match slot {
+                Some(value) => value,
+                None => slot.insert(resolve()?),
+            })
+        }
+
+        fn constructor<'a>(
+            slot: &'a mut Option<(GlobalRef, JMethodID)>,
+            env: &mut JNIEnv,
+            name: &str,
+            signature: &str,
+        ) -> jni::errors::Result<&'a (GlobalRef, JMethodID)> {
+            cached(slot, || {
+                let class = env.find_class(name)?;
+                let id = env.get_method_id(&class, "<init>", signature)?;
+                Ok((env.new_global_ref(class)?, id))
+            })
         }
 
         fn site(method: &'static str, line: i32) -> Site {
@@ -855,6 +1008,65 @@ mod active_region {
         }
 
         impl ReferenceConfidenceModel<'_> {
+            fn privateIndelRow(
+                &mut self,
+                ploidy: i32,
+                depth: i32,
+            ) -> HtsResult<Option<&mut IndelRow>> {
+                if self.indelPLCache.is_some()
+                    || !(1..=INITIAL_INDEL_LK_CACHE_PLOIDY_CAPACITY).contains(&ploidy)
+                    || depth < 0
+                    || self.log10Copies.len() <= ploidy as usize
+                {
+                    return Ok(None);
+                }
+                let p = ploidy as usize;
+                if self.indelScores.len() <= p {
+                    self.indelScores.resize_with(p + 1, || None);
+                }
+                if self.indelScores[p].is_none() {
+                    // refVsAny already evaluated Math.log10 for every copy
+                    // count. Preserve the original order inside each product.
+                    const QUAL: u8 = (INDEL_ERROR_RATE * -10.0) as u8; // exactly 45
+                    let noIndel = self.qualToProbLog10[usize::from(QUAL)];
+                    let indel = qual_to_error_prob_log10(QUAL);
+                    let denominator = -self.log10Copies[p];
+                    let mut factors = Vec::with_capacity(p + 1);
+                    factors.push(noIndel);
+                    for alt in 1..=p {
+                        let r = noIndel + self.log10Copies[p - alt];
+                        let a = indel + self.log10Copies[alt];
+                        factors.push(self.log10.approximateLog10SumLog10(r, a) + denominator);
+                    }
+                    self.log10.ops.check()?;
+                    // Keep normalization and unusual floating inputs on the
+                    // original HTSJDK path. The accepted rows need subtraction only.
+                    if !factors.iter().all(|&x| x.is_finite() && x <= noIndel) {
+                        return Ok(None);
+                    }
+                    let rows = std::iter::repeat_with(|| None)
+                        .take(MAX_N_INDEL_INFORMATIVE_READS as usize + 1)
+                        .collect();
+                    self.indelScores[p] = Some(IndelTable { factors, rows });
+                }
+                let table = self.indelScores[p].as_mut().expect("initialized indel table");
+                let n = depth.min(MAX_N_INDEL_INFORMATIVE_READS);
+                let factors = &table.factors;
+                Ok(Some(table.rows[n as usize].get_or_insert_with(|| {
+                    // The depth-zero row is positive zero, not 0 * a negative log.
+                    let values = if n == 0 {
+                        vec![0.0; p + 1]
+                    } else {
+                        factors.iter().map(|&x| f64::from(n) * x).collect()
+                    };
+                    IndelRow {
+                        gq: homRefGQ(&values),
+                        gl: GenotypeLikelihoods::fromLog10Likelihoods(values),
+                        pls: None,
+                    }
+                })))
+            }
+
             /// Keep the HTSJDK arrays attached to the model's JVM. Populate a
             /// complete row before publishing it, including depth zero.
             fn initializeIndelPLCache<'j>(
@@ -872,6 +1084,7 @@ mod active_region {
                     )?;
                     let table = env.auto_local(table);
                     *cache = Some((length, env.new_global_ref(&table)?));
+                    self.indelScores.clear();
                 }
                 let (capacity, table) = cache.as_mut().unwrap();
                 if *capacity <= ploidy {
@@ -1096,14 +1309,47 @@ mod active_region {
                     other => other,
                 })?;
                 env.with_local_frame_returning_local(32, |env| {
-                    let allele = env.call_static_method(ALLELE, "create",
-                        "(BZ)Lhtsjdk/variant/variantcontext/Allele;", &[(refBase as i8).into(), true.into()])?.l()?;
-                    let non_ref = env.get_static_field(ALLELE, "NON_REF_ALLELE", "Lhtsjdk/variant/variantcontext/Allele;")?.l()?;
-                    let alleles = env.new_object_array(2, ALLELE, JObject::null())?;
+                    let methods = &mut self.siteMethods;
+                    let (allele_class, create) = cached(&mut methods.allele, || {
+                        let class = env.find_class(ALLELE)?;
+                        let id = env.get_static_method_id(
+                            &class, "create", "(BZ)Lhtsjdk/variant/variantcontext/Allele;",
+                        )?;
+                        Ok((env.new_global_ref(class)?, id))
+                    })?;
+                    // SAFETY: create is the pinned Allele.create(byte, boolean) returning Allele.
+                    let allele = unsafe {
+                        env.call_static_method_unchecked(
+                            allele_class, *create, ReturnType::Object,
+                            &[JValue::Byte(refBase as i8).as_jni(), JValue::Bool(1).as_jni()],
+                        )?
+                    }.l()?;
+                    let non_ref_field = cached(&mut methods.nonRef, || {
+                        env.get_static_field_id(allele_class, "NON_REF_ALLELE", "Lhtsjdk/variant/variantcontext/Allele;")
+                    })?;
+                    let non_ref = env.get_static_field_unchecked(
+                        allele_class, *non_ref_field, JavaType::Object(String::new()),
+                    )?.l()?;
+                    let alleles = env.new_object_array(2, allele_class, JObject::null())?;
                     env.set_object_array_element(&alleles,0,&allele)?;
                     env.set_object_array_element(&alleles,1,&non_ref)?;
-                    let list = env.call_static_method("java/util/Arrays","asList","([Ljava/lang/Object;)Ljava/util/List;", &[(&alleles).into()])?.l()?;
-                    let source = env.new_string("HC")?;
+                    let (arrays, as_list) = cached(&mut methods.asList, || {
+                        let class = env.find_class("java/util/Arrays")?;
+                        let id = env.get_static_method_id(
+                            &class, "asList", "([Ljava/lang/Object;)Ljava/util/List;",
+                        )?;
+                        Ok((env.new_global_ref(class)?, id))
+                    })?;
+                    // SAFETY: the fresh Allele[] is an Object[] and Arrays.asList returns a List.
+                    let list = unsafe {
+                        env.call_static_method_unchecked(
+                            arrays, *as_list, ReturnType::Object, &[JValue::Object(&alleles).as_jni()],
+                        )?
+                    }.l()?;
+                    let source = cached(&mut methods.source, || {
+                        let source = env.new_string("HC")?;
+                        env.new_global_ref(source)
+                    })?;
                     let local;
                     let (contig,start,stop): (&JObject,i32,i32) = match position {
                         Position::Known(contig,start) => (contig.as_ref(),start,start),
@@ -1114,12 +1360,33 @@ mod active_region {
                             (&local,start,stop)
                         }
                     };
-                    let vcb = env.new_object("htsjdk/variant/variantcontext/VariantContextBuilder",
+                    let (class, init) = constructor(
+                        &mut methods.variantBuilder, env, "htsjdk/variant/variantcontext/VariantContextBuilder",
                         "(Ljava/lang/String;Ljava/lang/String;JJLjava/util/Collection;)V",
-                        &[(&source).into(),contig.into(),i64::from(start).into(),i64::from(stop).into(),(&list).into()])?;
+                    )?;
+                    // SAFETY: source and contig are strings, the two coordinates are
+                    // Java longs, and the final argument is the new List above.
+                    let vcb = unsafe {
+                        env.new_object_unchecked(class, *init, &[
+                            JValue::Object(source.as_obj()).as_jni(),
+                            JValue::Object(contig).as_jni(),
+                            JValue::Long(i64::from(start)).as_jni(),
+                            JValue::Long(i64::from(stop)).as_jni(),
+                            JValue::Object(&list).as_jni(),
+                        ])?
+                    };
                     let homo = crate::gatk_variant_context_utils::homozygousAlleleList(env,&allele,ploidy)?;
-                    let gb = env.new_object("htsjdk/variant/variantcontext/GenotypeBuilder",
-                        "(Ljava/lang/String;Ljava/util/List;)V", &[sampleName.into(),(&homo).into()])?;
+                    let (class, init) = constructor(
+                        &mut methods.genotypeBuilder, env, "htsjdk/variant/variantcontext/GenotypeBuilder",
+                        "(Ljava/lang/String;Ljava/util/List;)V",
+                    )?;
+                    // SAFETY: this constructor takes a String and the per-site allele List.
+                    let gb = unsafe {
+                        env.new_object_unchecked(class, *init, &[
+                            JValue::Object(sampleName).as_jni(),
+                            JValue::Object(&homo).as_jni(),
+                        ])?
+                    };
                     let ad = env.new_int_array(2)?;
                     env.set_int_array_region(&ad,0,&result.counts.getAD())?;
                     invoke!(env, &gb,"AD","([I)Lhtsjdk/variant/variantcontext/GenotypeBuilder;",&[(&ad).into()])?;
@@ -1127,8 +1394,16 @@ mod active_region {
                     let pls = self.doIndelRefConfCalcWithPLs(
                         env, ploidy, reference, pileup, refOffset, indelInformativeDepthIndelSize, &mut result,
                     )?;
+                    let pls = match pls {
+                        Some(array) => array,
+                        None => Self::plArray(env, &result)?,
+                    };
                     Self::addGenotypeDataWithPLs(env, &result, &gb, &pls)?;
-                    let genotypes=env.new_object_array(1,GT,JObject::null())?;
+                    let gt_class = cached(&mut self.siteMethods.genotype, || {
+                        let class = env.find_class(GT)?;
+                        env.new_global_ref(class)
+                    })?;
+                    let genotypes = env.new_object_array(1, gt_class, JObject::null())?;
                     let gt=invoke!(env, &gb,"make","()Lhtsjdk/variant/variantcontext/Genotype;",&[])?.l()?;
                     env.set_object_array_element(&genotypes,0,&gt)?;
                     let b=invoke!(env, &vcb,"genotypes","([Lhtsjdk/variant/variantcontext/Genotype;)Lhtsjdk/variant/variantcontext/VariantContextBuilder;",&[(&genotypes).into()])?.l()?;
@@ -1148,15 +1423,15 @@ mod active_region {
                 result: &mut RefVsAnyResult,
             ) -> Result<(), ConfidenceError> {
                 env.with_local_frame(16, |env| {
-                    self.doIndelRefConfCalcWithPLs(
+                    let _ = self.doIndelRefConfCalcWithPLs(
                         env, ploidy, reference, pileup, refOffset, indelInformativeDepthIndelSize, result,
                     )?;
                     Ok(())
                 })
             }
 
-            // Keep the HTSJDK int[] in the site's JNI frame. GenotypeBuilder.PL
-            // receives that same array, as in the Java reference caller.
+            // Return the original int[] if HTSJDK produced it. On the private
+            // Rust path only the builder, not the calculation, needs an array.
             #[allow(clippy::too_many_arguments)]
             fn doIndelRefConfCalcWithPLs<'j, R: IndelPileupRead + PileupReadBases + ?Sized>(
                 &mut self,
@@ -1167,11 +1442,19 @@ mod active_region {
                 refOffset: i32,
                 indelInformativeDepthIndelSize: i32,
                 result: &mut RefVsAnyResult,
-            ) -> Result<JIntArray<'j>, ConfidenceError> {
-                let snp = likelihoods(
-                    env,
-                    &result.getGenotypeLikelihoodsCappedByHomRefLikelihood(),
-                )?;
+            ) -> Result<Option<JIntArray<'j>>, ConfidenceError> {
+                let capped = result.getGenotypeLikelihoodsCappedByHomRefLikelihood();
+                // Leave malformed, empty and non-finite inputs on the original path.
+                // A valid SNP vector is capped at the reference value, so HTSJDK
+                // uses subtraction alone and never normalizes these likelihoods.
+                let java_snp = if !(1..i32::MAX).contains(&ploidy)
+                    || capped.len() != ploidy as usize + 1
+                    || !capped.iter().all(|x| x.is_finite())
+                {
+                    Some(likelihoods(env, &capped)?)
+                } else {
+                    None
+                };
                 let depth = calcNReadsWithNoPlausibleIndelsReads(
                     pileup.elements().iter().copied(),
                     refOffset,
@@ -1179,14 +1462,45 @@ mod active_region {
                     indelInformativeDepthIndelSize,
                 )
                 .map_err(ConfidenceError::Evidence)?;
+                if java_snp.is_none() {
+                    if let Some(row) = self.privateIndelRow(ploidy, depth)? {
+                        // A tie, including opposite signed zeroes, selects SNP.
+                        if row.gq > homRefGQ(&capped) {
+                            result.finalPhredScaledGenotypeLikelihoods.clone_from(row.getAsPLs());
+                        } else {
+                            result.finalPhredScaledGenotypeLikelihoods = snpPLs(capped);
+                        }
+                        return Ok(None);
+                    }
+                }
                 let indel = self.getIndelPLs(env, ploidy, depth)?;
-                let worst = Self::getGLwithWorstGQ(env, &indel, &snp)?;
+                let worst = if let Some(snp) = &java_snp {
+                    Self::getGLwithWorstGQ(env, &indel, snp)?
+                } else if Self::getGQForHomRef(env, &indel)? > homRefGQ(&capped) {
+                    &indel
+                } else {
+                    let values = snpPLs(capped);
+                    let array = env.new_int_array(values.len() as i32)?;
+                    env.set_int_array_region(&array, 0, &values)?;
+                    result.finalPhredScaledGenotypeLikelihoods = values;
+                    return Ok(Some(array));
+                };
                 let pls =
                     JIntArray::from(invoke!(env, worst, "getAsPLs", "()[I", &[])?.l()?);
                 let values = &mut result.finalPhredScaledGenotypeLikelihoods;
                 values.resize(env.get_array_length(&pls)? as usize, 0);
                 env.get_int_array_region(&pls, 0, values)?;
-                Ok(pls)
+                Ok(Some(pls))
+            }
+
+            fn plArray<'j>(
+                env: &mut JNIEnv<'j>,
+                result: &RefVsAnyResult,
+            ) -> HtsResult<JIntArray<'j>> {
+                let values = &result.finalPhredScaledGenotypeLikelihoods;
+                let array = env.new_int_array(values.len() as i32)?;
+                env.set_int_array_region(&array, 0, values)?;
+                Ok(array)
             }
 
             pub fn addGenotypeData(
@@ -1195,9 +1509,7 @@ mod active_region {
                 gb: &JObject,
             ) -> HtsResult<()> {
                 env.with_local_frame(8, |env| {
-                    let pls = &result.finalPhredScaledGenotypeLikelihoods;
-                    let array = env.new_int_array(pls.len() as i32)?;
-                    env.set_int_array_region(&array, 0, pls)?;
+                    let array = Self::plArray(env, result)?;
                     Self::addGenotypeDataWithPLs(env, result, gb, &array)
                 })
             }

@@ -581,6 +581,35 @@ pub struct ReadLikelihoods<'a> {
 }
 
 impl ReadLikelihoods<'_> {
+    fn addRawInfo(
+        &self,
+        env: &mut JNIEnv,
+        annotation: &Annotation,
+        vc: &JObject,
+        info: &JObject,
+    ) -> HtsResult<bool> {
+        use crate::rank_sum_test::RankSumTest;
+        let rank = match annotation.name {
+            "AS_BaseQualityRankSumTest" => Some(RankSumTest::BaseQuality),
+            "AS_MappingQualityRankSumTest" => Some(RankSumTest::MappingQuality),
+            "AS_ReadPosRankSumTest" => Some(RankSumTest::ReadPosition),
+            "AS_RMSMappingQuality" => None,
+            "AS_FisherStrand" | "AS_StrandOddsRatio" => {
+                let values = crate::as_strand_bias_test::annotateRawDataWithLikelihoods(env, vc, self)?;
+                putAll(env, info, &values)?;
+                return Ok(true);
+            }
+            _ => return Ok(false),
+        };
+        let value = match rank {
+            Some(test) => crate::as_rank_sum_test::annotateRawDataWithLikelihoods(env, vc, self, test)?,
+            None => crate::as_rms_mapping_quality::annotateRawDataWithLikelihoods(env, self)?,
+        };
+        let encoded = env.new_string(value)?;
+        crate::annotation_values::put(env, info, annotation.raw[0], &encoded)?;
+        Ok(true)
+    }
+
     /// Standard read INFO annotations. Leave other annotations to the caller.
     fn addInfo(
         &self,
@@ -837,6 +866,14 @@ impl VariantAnnotatorEngine {
                 } else {
                     InfoMode::Standard
                 };
+                if let (false, InfoMode::Raw, Some(evidence)) = (self.noReadLikelihoods, mode, reads) {
+                    let handled = env.with_local_frame(16, |env| {
+                        evidence.addRawInfo(env, annotation, newVC, &info)
+                    }).at_pending(env, annotationSite("addInfoAnnotations", 392))?;
+                    if handled {
+                        continue;
+                    }
+                }
                 if let (false, InfoMode::Standard, Some(evidence)) = (self.noReadLikelihoods, mode, reads) {
                     let handled = env.with_local_frame(16, |env| {
                         evidence.addInfo(env, annotation.name, newVC, &info)
@@ -931,14 +968,16 @@ impl VariantAnnotatorEngine {
                     (true, InfoMode::Standard, "AS_QualByDepth", _) => {
                         crate::as_qual_by_depth::annotate(env, newVC)?
                     }
-                    (true, InfoMode::Raw, "AS_QualByDepth", _) => {
+                    (_, InfoMode::Raw, "AS_QualByDepth", _) if self.noReadLikelihoods || reads.is_some() => {
                         crate::as_qual_by_depth::annotateRawData(env)?
                     }
                     (true, InfoMode::Standard, "QualByDepth", _) => {
                         crate::qual_by_depth::germline::annotate(env, newVC)?
                     }
                     (true, InfoMode::Standard, "Coverage", _) => crate::coverage::annotateWithoutLikelihoods(env, newVC)?,
-                    (true, InfoMode::Standard, "AS_InbreedingCoeff", _) => crate::as_inbreeding_coeff::germline::annotate(env, newVC)?,
+                    (_, InfoMode::Standard, "AS_InbreedingCoeff", _) if self.noReadLikelihoods || reads.is_some() => {
+                        crate::as_inbreeding_coeff::germline::annotate(env, newVC)?
+                    }
                     (true, InfoMode::Standard, "ChromosomeCounts", _) => {
                         env.with_local_frame_returning_local(12, |env| crate::chromosome_counts::annotate(env, newVC))?
                     }

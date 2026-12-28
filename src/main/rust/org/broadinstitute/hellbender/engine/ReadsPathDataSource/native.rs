@@ -1,16 +1,20 @@
 //! ReadsPathDataSource.java — local SAM, BAM and CRAM input for native ReadWalker tools.
 #![allow(non_snake_case)]
-use super::{bad_record, input_error, open_source, traverse, Predicate};
+use super::{bad_record, input_error, open_source_with_stringency, traverse, Predicate};
 use crate::failure::HtsResult;
 use ruhtsjdk::htsjdk::{
     io::{HtsPath, IOPath},
     samtools::{
         FactorySamReader, MergingSamRecordIterator, QueryInterval, SAMFileHeader, SAMRecord,
-        SAMSequenceDictionary, SamFileHeaderMerger, SamReader,
+        SAMSequenceDictionary, SamFileHeaderMerger, SamReadIterator, SamReader,
     },
 };
 use rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments;
 use std::{path::Path, sync::Arc};
+
+#[path = "../../utils/iterators/SamReaderQueryingIterator/native.rs"]
+mod querying;
+use querying::SamReaderQueryingIterator;
 
 // ReadsPathDataSource.getIntervalsOverlappingReader and
 // SamReaderQueryingIterator.prepareQueryIntervals. A given sequence index
@@ -38,6 +42,69 @@ fn getIntervalsOverlappingReader(
     Ok(QueryInterval::optimizeIntervals(&mut selected))
 }
 
+/// Use the same per-reader index errors and mapping into the local
+/// sequence dictionary for ordinary walkers and assembly shards.
+fn readerIterator<'r>(
+    reader: &'r mut FactorySamReader<'static>,
+    index: Option<&String>,
+    regions: &[QueryInterval],
+    unmapped_pass: bool,
+    merged: Option<&SAMSequenceDictionary>,
+    source_header: &SAMFileHeader,
+) -> HtsResult<Option<SamReadIterator<'r>>> {
+    let query_error = |e: ruhtsjdk::htsjdk::samtools::SamReaderError| {
+        // BAMFileReader.getIndexType checks the suffix before file I/O.
+        if e.className() == "htsjdk.samtools.SAMFormatException" {
+            return crate::queryname_sam::reader_error(e);
+        }
+        if let Some(index) = index {
+            if !index.contains("://") && !Path::new(index).exists() {
+                return bad_record(format!(
+                    "htsjdk.samtools.util.RuntimeIOException: {index}"
+                ));
+            }
+        }
+        bad_record(e)
+    };
+    let records = if unmapped_pass {
+        reader.queryUnmapped().map_err(query_error)?
+    } else if regions.is_empty() {
+        reader.iterator().map_err(bad_record)?
+    } else if let Some(dict) = merged {
+        let local = getIntervalsOverlappingReader(
+            dict,
+            source_header.getSequenceDictionary(),
+            regions,
+        )?;
+        if local.is_empty() {
+            return Ok(None);
+        }
+        reader.query(&local, false).map_err(query_error)?
+    } else {
+        reader.query(regions, false).map_err(query_error)?
+    };
+    Ok(Some(records))
+}
+
+enum ShardReads<'r> {
+    Single(SamReaderQueryingIterator<'r>),
+    Merged(MergingSamRecordIterator<'r>),
+    Empty,
+}
+
+impl Iterator for ShardReads<'_> {
+    type Item = HtsResult<SAMRecord>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Single(stream) => stream.next().map(|r| r.map_err(bad_record)),
+            Self::Merged(stream) => stream.next().map(|r| r.map_err(bad_record)),
+            Self::Empty => None,
+        }
+    }
+}
+
 pub(crate) struct ReadsPathDataSource<'a> {
     sources: Vec<HtsPath>,
     indices: &'a [String],
@@ -49,8 +116,35 @@ pub(crate) struct ReadsPathDataSource<'a> {
 
 impl<'a> ReadsPathDataSource<'a> {
     pub(crate) fn new(args: &'a ParsedArguments<'_>, ref_path: Option<&Path>) -> HtsResult<Self> {
+        Self::newWithIndexCaching(args, ref_path, args.get("disable-bam-index-caching") != Some("true"))
+    }
+
+    pub(crate) fn newWithIndexCaching(
+        args: &'a ParsedArguments<'_>,
+        ref_path: Option<&Path>,
+        cache_index: bool,
+    ) -> HtsResult<Self> {
+        Self::newWithStringency(args, ref_path, cache_index,
+            Some(args.get("read-validation-stringency").unwrap_or("SILENT")))
+    }
+
+    pub(crate) fn newWithStringency(
+        args: &'a ParsedArguments<'_>,
+        ref_path: Option<&Path>,
+        cache_index: bool,
+        stringency: Option<&str>,
+    ) -> HtsResult<Self> {
+        Self::newWithReadIndices(args, ref_path, cache_index, stringency, args.values("read-index"))
+    }
+
+    pub(crate) fn newWithReadIndices(
+        args: &'a ParsedArguments<'_>,
+        ref_path: Option<&Path>,
+        cache_index: bool,
+        stringency: Option<&str>,
+        indices: &'a [String],
+    ) -> HtsResult<Self> {
         let inputs = args.values("input");
-        let indices = args.values("read-index");
         let sources = inputs
             .iter()
             .map(|input| HtsPath::new(input).map_err(input_error))
@@ -68,13 +162,12 @@ impl<'a> ReadsPathDataSource<'a> {
         let mut readers = Vec::with_capacity(sources.len());
         let mut headers = Vec::with_capacity(sources.len());
         for (i, source) in sources.iter().enumerate() {
-            let reader = open_source(
+            let reader = open_source_with_stringency(
                 source,
-                &inputs[i],
                 indices.get(i).map(String::as_str),
                 ref_path,
-                args.get("read-validation-stringency").unwrap_or("SILENT"),
-                args.get("disable-bam-index-caching") != Some("true"),
+                stringency,
+                cache_index,
                 args.get("verbosity") != Some("ERROR"),
             )?;
             headers.push(
@@ -122,39 +215,177 @@ impl<'a> ReadsPathDataSource<'a> {
             .map_or(self.headers[0].as_ref(), |m| m.getMergedHeader())
     }
 
+    #[cfg(feature = "jvm-free")]
+    pub(crate) fn firstUnindexedSource(&self) -> Option<&HtsPath> {
+        self.readers.iter().zip(&self.sources)
+            .find_map(|(reader, source)| (!reader.hasIndex()).then_some(source))
+    }
+
     pub(crate) fn setTraversalBounds(
         &self,
         regions: &[QueryInterval],
         unmapped: bool,
     ) -> HtsResult<()> {
-        let Self {
-            readers,
-            sources,
-            merger,
-            ..
-        } = self;
         if !regions.is_empty() || unmapped {
-            let mut missing = String::new();
-            for (reader, source) in readers.iter().zip(sources) {
-                if !reader.hasIndex() {
-                    let path = source.toPath().map_err(input_error)?;
-                    let absolute = std::path::absolute(path).map_err(input_error)?;
-                    missing.push_str(&format!("\nsamtools index {}", absolute.display()));
-                }
+            self.requireTraversalIndexes()?;
+            if self.merger.is_some() && regions.is_empty() {
+                return Err(Self::nullQueryIntervals());
             }
-            if !missing.is_empty() {
-                return Err(input_error(format!(
+        }
+        Ok(())
+    }
+
+    // setTraversalBounds checks indexes during startup. Conversion to
+    // reader-specific contig indexes takes place later, in the iterator.
+    pub(crate) fn requireTraversalIndexes(&self) -> HtsResult<()> {
+        let mut missing = String::new();
+        for (reader, source) in self.readers.iter().zip(&self.sources) {
+            if !reader.hasIndex() {
+                let path = source.toPath().map_err(input_error)?;
+                let absolute = std::path::absolute(path).map_err(input_error)?;
+                missing.push_str(&format!("\nsamtools index {}", absolute.display()));
+            }
+        }
+        if !missing.is_empty() {
+            return Err(input_error(format!(
                 "Traversal by intervals was requested but some input files are not indexed.\nPlease index all input files:\n{missing}\n"
             )));
+        }
+        Ok(())
+    }
+
+    fn nullQueryIntervals() -> crate::failure::Failure {
+        crate::queryname_sam::exception(
+            "java.lang.NullPointerException",
+            r#"Cannot invoke "java.util.List.stream()" because "queryIntervals" is null"#,
+        )
+    }
+
+    /// ReadWalker may parse -L against a master or reference dictionary
+    /// whose contig order differs from the BAM. Match by name before
+    /// preparing the reader's optimized queries.
+    pub(crate) fn traverseIntervals<T>(
+        &mut self,
+        intervals: &[crate::simple_interval::SimpleInterval],
+        unmapped: bool,
+        filters: &mut [Predicate<'_>],
+        state: &mut T,
+        apply: impl Fn(&mut T, SAMRecord) -> HtsResult<()> + Copy,
+    ) -> HtsResult<u64> {
+        if intervals.is_empty() {
+            if unmapped && self.merger.is_some() {
+                // getIntervalsOverlappingReader calls queryIntervals.stream().
+                return Err(Self::nullQueryIntervals());
             }
-            if merger.is_some() && regions.is_empty() {
-                // ReadsPathDataSource.getIntervalsOverlappingReader calls
-                // queryIntervals.stream() on null in the unmapped-only case.
-                return Err(crate::queryname_sam::exception(
-                    "java.lang.NullPointerException",
-                    r#"Cannot invoke "java.util.List.stream()" because "queryIntervals" is null"#,
-                ));
+            return self.traverse_owned(&[], unmapped, filters, state, apply);
+        }
+        let dict = self.getHeader().getSequenceDictionary();
+        let mut regions = Vec::with_capacity(intervals.len());
+        for interval in intervals {
+            let name = interval.getContig();
+            let index = dict.getSequenceIndex(name);
+            if index < 0 {
+                if self.merger.is_some() {
+                    // Multi-reader traversal filters each input by name and length.
+                    continue;
+                }
+                return Err(input_error(format!(
+                    "Contig {name} not present in reads sequence dictionary"
+                )));
             }
+            regions.push(QueryInterval::new(index, interval.getStart(), interval.getEnd())
+                .map_err(input_error)?);
+        }
+        if self.merger.is_some() {
+            // readerIterator optimizes only after filtering each reader's
+            // intervals. An empty overlap must not trigger a whole-file scan.
+            if regions.is_empty() && !unmapped {
+                super::read_filter::ReadFilter::fromList(filters, dict)?;
+                self.close()?;
+                return Ok(0);
+            }
+        } else {
+            regions = QueryInterval::optimizeIntervals(&mut regions);
+        }
+        self.traverse_owned(&regions, unmapped, filters, state, apply)
+    }
+
+    pub(crate) fn getSharedHeader(&self) -> Arc<SAMFileHeader> {
+        match &self.merger {
+            Some(merger) => merger.sharedHeader(),
+            None => Arc::clone(&self.headers[0]),
+        }
+    }
+
+    /// One overlap query for all the padded intervals of a local shard.
+    /// The caller drops this iterator before the next shard borrows the readers.
+    pub(crate) fn iteratorForShard<'r>(
+        &'r mut self,
+        regions: &[QueryInterval],
+    ) -> HtsResult<impl Iterator<Item = HtsResult<SAMRecord>> + 'r + use<'a, 'r>> {
+        self.setTraversalBounds(regions, false)?;
+        let bounded = !regions.is_empty();
+        let Self { readers, headers, indices, merger, .. } = self;
+        if let Some(merger) = merger.as_ref() {
+            let dictionary = merger.getMergedHeader().getSequenceDictionary();
+            let mut streams = Vec::with_capacity(readers.len());
+            for (i, (reader, header)) in readers.iter_mut().zip(headers.iter()).enumerate() {
+                let Some(records) = readerIterator(
+                    reader, indices.get(i), regions, false, Some(dictionary), header,
+                )? else {
+                    continue;
+                };
+                let records = if bounded {
+                    SamReadIterator::new(
+                        SamReaderQueryingIterator::new(records, true).map_err(bad_record)?,
+                    )
+                } else {
+                    records
+                };
+                streams.push((Arc::clone(header), records));
+            }
+            if streams.is_empty() {
+                return Ok(ShardReads::Empty);
+            }
+            let merged = if streams.len() > 1
+                && merger.getMergedHeader().getSortOrder()
+                    == ruhtsjdk::htsjdk::samtools::SortOrder::unsorted
+            {
+                // Initialization assigns a key to the first record of each nonempty
+                // stream. A single such stream never compares identity keys. Avoid
+                // consuming extra records to detect a JVM-dependent merge order.
+                let count = std::rc::Rc::new(std::cell::Cell::new(0usize));
+                let seen = std::rc::Rc::clone(&count);
+                let merged = MergingSamRecordIterator::withIdentityHash(
+                    merger, streams, true, move |_, ordinal, _| {
+                        if ordinal == 0 {
+                            seen.set(seen.get() + 1);
+                        }
+                        0
+                    },
+                ).map_err(bad_record)?;
+                if count.get() > 1 {
+                    return Err(crate::failure::Failure(
+                        69, "HaplotypeCaller requires JVM-dependent ordering for overlapping unsorted read inputs".into(),
+                    ));
+                }
+                merged
+            } else {
+                MergingSamRecordIterator::new(merger, streams, true).map_err(bad_record)?
+            };
+            return Ok(ShardReads::Merged(merged));
+        }
+        let records = readerIterator(
+            &mut readers[0], indices.first(), regions, false, None, &headers[0],
+        )?.expect("a single source uses the complete interval list");
+        Ok(ShardReads::Single(
+            SamReaderQueryingIterator::new(records, bounded).map_err(bad_record)?,
+        ))
+    }
+
+    pub(crate) fn close(&mut self) -> HtsResult<()> {
+        for reader in &mut self.readers {
+            reader.close().map_err(bad_record)?;
         }
         Ok(())
     }
@@ -216,36 +447,11 @@ impl<'a> ReadsPathDataSource<'a> {
             }
             let mut streams = Vec::with_capacity(readers.len());
             for (i, (reader, source_header)) in readers.iter_mut().zip(headers.iter()).enumerate() {
-                let query_error = |e: ruhtsjdk::htsjdk::samtools::SamReaderError| {
-                    // BAMFileReader.getIndexType checks the suffix before file I/O.
-                    if e.className() == "htsjdk.samtools.SAMFormatException" {
-                        return crate::queryname_sam::reader_error(e);
-                    }
-                    if let Some(index) = indices.get(i) {
-                        if !index.contains("://") && !Path::new(index).exists() {
-                            return bad_record(format!(
-                                "htsjdk.samtools.util.RuntimeIOException: {index}"
-                            ));
-                        }
-                    }
-                    bad_record(e)
-                };
-                let records = if unmapped_pass {
-                    reader.queryUnmapped().map_err(query_error)?
-                } else if regions.is_empty() {
-                    reader.iterator().map_err(bad_record)?
-                } else if merger.is_none() {
-                    reader.query(regions, false).map_err(query_error)?
-                } else {
-                    let local = getIntervalsOverlappingReader(
-                        dict,
-                        source_header.getSequenceDictionary(),
-                        regions,
-                    )?;
-                    if local.is_empty() {
-                        continue;
-                    }
-                    reader.query(&local, false).map_err(query_error)?
+                let Some(records) = readerIterator(
+                    reader, indices.get(i), regions, unmapped_pass,
+                    merger.as_ref().map(|_| dict), source_header,
+                )? else {
+                    continue;
                 };
                 streams.push((source_header.clone(), records));
             }
@@ -262,9 +468,7 @@ impl<'a> ReadsPathDataSource<'a> {
                 total += traverse(records, &mut filter, already_checked, count, pre, apply)?;
             }
         }
-        for reader in readers {
-            reader.close().map_err(bad_record)?;
-        }
+        self.close()?;
         Ok(total)
     }
 }

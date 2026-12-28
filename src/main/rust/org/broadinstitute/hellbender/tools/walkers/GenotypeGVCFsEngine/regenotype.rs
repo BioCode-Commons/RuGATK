@@ -55,17 +55,25 @@ pub fn addGenotypingAnnotations(
 pub fn assignNoCallsAnnotationExcludedGenotypes(
     genotypes: &GenotypesContext,
 ) -> HtsResult<GenotypesContext> {
-    let mut result = GenotypesContext::withCapacity(genotypes.size()).map_err(error)?;
-    for old in genotypes.iterator().map_err(error)? {
+    let input = genotypes.iterator().map_err(error)?;
+    let mut result = Vec::with_capacity(input.len());
+    let mut diploid: Option<Arc<[Allele]>> = None;
+    for old in input {
         if excludeFromAnnotations(old) {
             let mut called = GenotypeBuilder::fromGenotype(old);
-            called.alleles(vec![Allele::NO_CALL; old.getAlleles().len()]);
-            result.add(called.into_genotype()).map_err(error)?;
+            let ploidy = old.getAlleles().len();
+            if ploidy == 2 {
+                let pair = diploid.get_or_insert_with(|| Arc::from([Allele::NO_CALL, Allele::NO_CALL]));
+                called.shared_alleles(Arc::clone(pair));
+            } else {
+                called.alleles(vec![Allele::NO_CALL; ploidy]);
+            }
+            result.push(Arc::new(called.into_genotype()));
         } else {
-            result.add(Arc::clone(old)).map_err(error)?;
+            result.push(Arc::clone(old));
         }
     }
-    Ok(result)
+    Ok(GenotypesContext::fromGenotypes(result))
 }
 
 pub fn subsetAlleleSpecificFormatFields(
@@ -73,55 +81,54 @@ pub fn subsetAlleleSpecificFormatFields(
     originalGs: &GenotypesContext,
     relevantIndices: &[i32],
 ) -> HtsResult<GenotypesContext> {
-    let mut out = GenotypesContext::withCapacity(originalGs.size()).map_err(error)?;
-    for g in originalGs.iterator().map_err(error)? {
-        // Take one independent snapshot. Project into its existing slots,
-        // without copying the entire map a second time in the builder.
-        let mut attrs = g.getExtendedAttributes();
-        let mut changed = matches!(g.getFilters(), Some("" | "PASS"));
-        for (key, old) in &mut attrs {
-            let line = outputHeader.getFormatHeaderLine(key).ok_or_else(|| error(
-                "java.lang.NullPointerException: Cannot invoke \"htsjdk.variant.vcf.VCFFormatHeaderLine.getCountType()\" because \"headerLine\" is null"
-            ))?;
-            let count = line.getCountType();
-            let scalar =
-                count == VCFHeaderLineCount::INTEGER && line.getCount().map_err(error)? == 1;
-            let raw = if Genotype::isForbiddenKey(key) {
-                g.getAnyAttribute(key).unwrap_or(Value::Null)
-            } else {
-                if scalar {
-                    continue;
-                }
-                // An existing list with an allele-independent count already
-                // has the representation returned by attributeToList.
-                if !matches!(count, VCFHeaderLineCount::A | VCFHeaderLineCount::R)
-                    && matches!(old, Value::List(_))
+    let input = originalGs.iterator().map_err(error)?;
+    let mut out = Vec::with_capacity(input.len());
+    for g in input {
+        // Examine every header in the original order. An unchanged sample
+        // can retain its genotype without copying the extended attributes.
+        let changed = g.withExtendedAttributes(|attrs| -> HtsResult<Option<VariantAttributes>> {
+            let mut copy = None;
+            for (key, old) in attrs {
+                let line = outputHeader.getFormatHeaderLine(key).ok_or_else(|| error(
+                    "java.lang.NullPointerException: Cannot invoke \"htsjdk.variant.vcf.VCFFormatHeaderLine.getCountType()\" because \"headerLine\" is null"
+                ))?;
+                let count = line.getCountType();
+                let scalar = count == VCFHeaderLineCount::INTEGER && line.getCount().map_err(error)? == 1;
+                let primary = Genotype::isForbiddenKey(key);
+                if !primary && (scalar || (!matches!(count, VCFHeaderLineCount::A | VCFHeaderLineCount::R)
+                    && matches!(old, Value::List(_))))
                 {
                     continue;
                 }
-                std::mem::replace(old, Value::Null)
-            };
-            *old = if scalar {
-                raw
-            } else {
-                Value::List(generateAnnotationValueVector(
-                    count,
-                    attributeToList(raw),
-                    relevantIndices,
-                )?)
-            };
-            changed = true;
-        }
-        // Copy only changed records, preserving GenotypeBuilder's PASS
-        // normalization even when no FORMAT value needed remapping.
-        if changed {
-            out.add(GenotypeBuilder::fromGenotypeWithAttributes(g, attrs).into_genotype())
-        } else {
-            out.add(Arc::clone(g))
-        }
-        .map_err(error)?;
+                let fields = copy.get_or_insert_with(|| attrs.clone());
+                let slot = fields.get_mut(key).expect("existing FORMAT key in copied attributes");
+                let raw = if primary {
+                    // For the six primary keys getAnyAttribute reads the
+                    // genotype columns directly, without entering the map.
+                    g.getAnyAttribute(key).unwrap_or(Value::Null)
+                } else {
+                    std::mem::replace(slot, Value::Null)
+                };
+                *slot = if scalar {
+                    raw
+                } else {
+                    Value::List(generateAnnotationValueVector(
+                        count, attributeToList(raw), relevantIndices,
+                    )?)
+                };
+            }
+            // A newly built genotype also normalizes empty and PASS filters.
+            if copy.is_none() && matches!(g.getFilters(), Some("" | "PASS")) {
+                copy = Some(attrs.clone());
+            }
+            Ok(copy)
+        })?;
+        out.push(match changed {
+            Some(attrs) => Arc::new(GenotypeBuilder::fromGenotypeWithAttributes(g, attrs).into_genotype()),
+            None => Arc::clone(g),
+        });
     }
-    Ok(out)
+    Ok(GenotypesContext::fromGenotypes(out))
 }
 
 /// Annotation implementations receive the untrimmed call and source VC

@@ -865,10 +865,47 @@ fn composeReadQualifiesForGenotypingPredicate(applyBQD: bool, applyFRD: bool) ->
     }
 }
 
+// Bind only immutable method IDs and global class/constant handles.
+// Each read, header and coordinate remains local to the current operation.
+fn overlapMethods<'m>(
+    env: &mut JNIEnv,
+    methods: &'m mut Option<Methods>,
+) -> HtsResult<&'m Methods> {
+    if methods.is_none() {
+        *methods = Some(Methods::new(env)?);
+    }
+    Ok(methods.as_ref().expect("SAM methods initialized"))
+}
+
 /// retainEvidence step of assignGenotypeLikelihoods, after allele trimming
 /// and marginalization but before any contamination downsampling.
 #[allow(clippy::too_many_arguments)]
 pub fn retainEvidenceForGenotyping(
+    env: &mut JNIEnv,
+    mergedVC: &JObject,
+    sequenceDictionary: &JObject,
+    informativeReadOverlapMargin: i32,
+    applyBQD: bool,
+    applyFRD: bool,
+    likelihoods: &mut crate::allele_likelihoods::GenotypingLikelihoods,
+    readsBySample: &[&[GlobalRef]],
+) -> HtsResult<()> {
+    retainEvidenceForGenotypingWithMethods(
+        &mut None,
+        env,
+        mergedVC,
+        sequenceDictionary,
+        informativeReadOverlapMargin,
+        applyBQD,
+        applyFRD,
+        likelihoods,
+        readsBySample,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn retainEvidenceForGenotypingWithMethods(
+    bindings: &mut Option<Methods>,
     env: &mut JNIEnv,
     mergedVC: &JObject,
     sequenceDictionary: &JObject,
@@ -911,6 +948,7 @@ pub fn retainEvidenceForGenotyping(
         .ok_or_else(|| Failure(3, "java.lang.NullPointerException".into()))
     })?;
     retainOverlappingEvidence(
+        bindings,
         env,
         likelihoods,
         readsBySample,
@@ -930,16 +968,45 @@ pub fn overlappingFilteredReads<'a>(
     perSampleFilteredReadList: &[SampleEvidenceBatch<'a>],
     loc: &SimpleInterval,
 ) -> HtsResult<Vec<SampleEvidenceBatch<'a>>> {
+    overlappingFilteredReadsWithMethods(
+        &mut None,
+        env,
+        perSampleFilteredReadList,
+        loc,
+    )
+}
+
+fn overlappingFilteredReadsWithMethods<'a>(
+    bindings: &mut Option<Methods>,
+    env: &mut JNIEnv,
+    perSampleFilteredReadList: &[SampleEvidenceBatch<'a>],
+    loc: &SimpleInterval,
+) -> HtsResult<Vec<SampleEvidenceBatch<'a>>> {
+    use ruhtsjdk::htsjdk::samtools::util::CoordMath;
+    use rupicard_jdk::java::{lang::j_str::JStr, util::hash_map::HashMap as JdkMap};
+
+    let count = perSampleFilteredReadList.len();
+    // No record requires a SAM method binding when all sample lists are empty.
+    // Leave an out-of-range capacity to the original Java constructor.
+    let first = if count > i32::MAX as usize {
+        0
+    } else if let Some(i) = perSampleFilteredReadList.iter().position(|b| !b.ids.is_empty()) {
+        i
+    } else {
+        return Ok(Vec::new());
+    };
     env.with_local_frame(12, |env| -> HtsResult<_> {
-        let order = env.new_object(
-            "java/util/HashMap",
-            "(I)V",
-            &[(perSampleFilteredReadList.len() as i32).into()],
-        )?;
+        // HashMap.put cannot request a tree bin before its ninth distinct
+        // key. Keep the original JDK implementation for larger input maps.
+        let javaOrder = if count > 8 {
+            Some(env.new_object("java/util/HashMap", "(I)V", &[(count as i32).into()])?)
+        } else {
+            None
+        };
         let mut selected = Vec::new();
         let contig = env.new_string(loc.getContig())?;
-        let methods = Methods::new(env)?;
-        for batch in perSampleFilteredReadList {
+        let methods = overlapMethods(env, bindings)?;
+        for batch in &perSampleFilteredReadList[first..] {
             if batch.ids.is_empty() {
                 continue;
             }
@@ -951,7 +1018,7 @@ pub fn overlappingFilteredReads<'a>(
                     .ok_or_else(|| Failure(3, format!("Missing SAM record for evidence {id}")))?;
                 let keep = env.with_local_frame(10, |env| -> HtsResult<bool> {
                     let local = env.new_local_ref(record)?;
-                    let mut read = ReadData::new(env, &methods, local)?;
+                    let mut read = ReadData::new(env, methods, local)?;
                     let name = read.getContig()?;
                     if name.is_null()
                         || !invoke!(
@@ -967,20 +1034,7 @@ pub fn overlappingFilteredReads<'a>(
                     }
                     let start = read.getStart()?;
                     let end = read.getEnd()?;
-                    Ok(read
-                        .env
-                        .call_static_method(
-                            "htsjdk/samtools/util/CoordMath",
-                            "overlaps",
-                            "(IIII)Z",
-                            &[
-                                start.into(),
-                                end.into(),
-                                loc.getStart().into(),
-                                loc.getEnd().into(),
-                            ],
-                        )?
-                        .z()?)
+                    Ok(CoordMath::overlaps(start, end, loc.getStart(), loc.getEnd()))
                 })?;
                 if keep {
                     ids.push(id);
@@ -989,33 +1043,53 @@ pub fn overlappingFilteredReads<'a>(
             if ids.is_empty() {
                 continue;
             }
-            env.with_local_frame(6, |env| -> HtsResult<()> {
-                let chars = env.new_char_array(batch.name.len() as i32)?;
-                env.set_char_array_region(&chars, 0, &batch.name)?;
-                let name = env.new_object("java/lang/String", "([C)V", &[(&chars).into()])?;
-                let value = env
-                    .call_static_method(
-                        "java/lang/Integer",
-                        "valueOf",
-                        "(I)Ljava/lang/Integer;",
-                        &[(selected.len() as i32).into()],
-                    )?
-                    .l()?;
-                invoke!(
-                    env,
-                    &order,
-                    "put",
-                    "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
-                    &[(&name).into(), (&value).into()]
-                )?;
-                Ok(())
-            })?;
-            selected.push(Some(SampleEvidenceBatch {
+            if let Some(order) = &javaOrder {
+                env.with_local_frame(6, |env| -> HtsResult<()> {
+                    let chars = env.new_char_array(batch.name.len() as i32)?;
+                    env.set_char_array_region(&chars, 0, &batch.name)?;
+                    let name = env.new_object("java/lang/String", "([C)V", &[(&chars).into()])?;
+                    let value = env
+                        .call_static_method(
+                            "java/lang/Integer",
+                            "valueOf",
+                            "(I)Ljava/lang/Integer;",
+                            &[(selected.len() as i32).into()],
+                        )?
+                        .l()?;
+                    invoke!(
+                        env,
+                        order,
+                        "put",
+                        "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                        &[(&name).into(), (&value).into()]
+                    )?;
+                    Ok(())
+                })?;
+            }
+            let entry = SampleEvidenceBatch {
                 name: batch.name.clone(),
                 reads: batch.reads,
                 ids,
-            }));
+            };
+            if count == 1 {
+                return Ok(vec![entry]);
+            }
+            selected.push(Some(entry));
         }
+        let Some(order) = javaOrder else {
+            if selected.len() < 2 {
+                return Ok(selected.into_iter().flatten().collect());
+            }
+            // Map capacity is based on the unfiltered input. Inserting the
+            // UTF-16 names in encounter order also preserves replacements.
+            let mut map = JdkMap::withCapacity(count as i32).expect("nonnegative capacity");
+            for (i, item) in selected.iter().enumerate() {
+                let name = &item.as_ref().expect("unconsumed batch").name;
+                map.put(JStr::from_slice(name), i).expect("at most eight keys");
+            }
+            let ordered = map.values().expect("at most eight keys");
+            return Ok(ordered.map(|&i| selected[i].take().expect("unique map entry")).collect());
+        };
         let values = invoke!(env, &order, "values", "()Ljava/util/Collection;", &[])?.l()?;
         let iterator = invoke!(env, &values, "iterator", "()Ljava/util/Iterator;", &[])?.l()?;
         let mut result = Vec::with_capacity(selected.len());
@@ -1030,6 +1104,7 @@ pub fn overlappingFilteredReads<'a>(
 }
 
 fn retainOverlappingEvidence(
+    bindings: &mut Option<Methods>,
     env: &mut JNIEnv,
     likelihoods: &mut crate::allele_likelihoods::GenotypingLikelihoods,
     readsBySample: &[&[GlobalRef]],
@@ -1038,7 +1113,7 @@ fn retainOverlappingEvidence(
 ) -> HtsResult<()> {
     let contig = env.new_string(target.getContig())?;
     let contig = env.auto_local(contig);
-    let methods = Methods::new(env)?;
+    let methods = overlapMethods(env, bindings)?;
     likelihoods.retainEvidence(|s, id| {
         let record = readsBySample
             .get(s)
@@ -1051,7 +1126,7 @@ fn retainOverlappingEvidence(
             })?;
         env.with_local_frame(16, |env| {
             let obj = env.new_local_ref(record)?;
-            let mut read = ReadData::new(env, &methods, obj)?;
+            let mut read = ReadData::new(env, methods, obj)?;
             predicate(&mut read, target, &contig)
         })
     })
@@ -1075,6 +1150,39 @@ pub fn prepareReadAlleleLikelihoodsForAnnotation<'a>(
     useFilteredReadMapForAnnotations: bool,
     sampleContaminationPresent: bool,
 ) -> HtsResult<crate::allele_likelihoods::GenotypingLikelihoods<'a>> {
+    prepareReadAlleleLikelihoodsForAnnotationWithMethods(
+        &mut None,
+        env,
+        haplotypes,
+        perSampleFilteredReadList,
+        emitReferenceConfidence,
+        alleleMapper,
+        readAlleleLikelihoodsForGenotyping,
+        call,
+        relevantReadsOverlap,
+        samples,
+        readsBySample,
+        useFilteredReadMapForAnnotations,
+        sampleContaminationPresent,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepareReadAlleleLikelihoodsForAnnotationWithMethods<'a>(
+    bindings: &mut Option<Methods>,
+    env: &mut JNIEnv,
+    haplotypes: &[SharedHaplotype],
+    perSampleFilteredReadList: &[SampleEvidenceBatch],
+    emitReferenceConfidence: bool,
+    alleleMapper: &AlleleMapper,
+    readAlleleLikelihoodsForGenotyping: crate::allele_likelihoods::GenotypingLikelihoods<'a>,
+    call: &JObject,
+    relevantReadsOverlap: &SimpleInterval,
+    samples: &dyn crate::sample_list::SampleList,
+    readsBySample: &[&[GlobalRef]],
+    useFilteredReadMapForAnnotations: bool,
+    sampleContaminationPresent: bool,
+) -> HtsResult<crate::allele_likelihoods::GenotypingLikelihoods<'a>> {
     let mut result = if useFilteredReadMapForAnnotations || !sampleContaminationPresent {
         readAlleleLikelihoodsForGenotyping
     } else {
@@ -1083,6 +1191,7 @@ pub fn prepareReadAlleleLikelihoodsForAnnotation<'a>(
         // This branch uses relevantReadsOverlap::overlaps even under BQD/FRD,
         // and does not set the variant-calling subset on the new projection.
         retainOverlappingEvidence(
+            bindings,
             env,
             &mut projected,
             readsBySample,
@@ -1101,7 +1210,9 @@ pub fn prepareReadAlleleLikelihoodsForAnnotation<'a>(
     if invoke!(env, &*alleles, "size", "()I", &[])?.i()? as usize != result.alleles.len() {
         result.updateNonRefAlleleLikelihoodsForAlleles(env, Some(&alleles))?;
     }
-    let overlap = overlappingFilteredReads(env, perSampleFilteredReadList, relevantReadsOverlap)?;
+    let overlap = overlappingFilteredReadsWithMethods(
+        bindings, env, perSampleFilteredReadList, relevantReadsOverlap,
+    )?;
     result.addEvidence(env, samples, &overlap, 0.0)?;
     Ok(result)
 }
@@ -1911,6 +2022,7 @@ impl HaplotypeCallerGenotypingEngine {
         )?;
         let includeSpanning = !options.disableSpanningEventGenotyping;
         let mut annotationReference: Option<GlobalRef> = None;
+        let mut overlapBindings = None;
         for &loc in eventStarts.range(activeRegionWindow.getStart()..=activeRegionWindow.getEnd()) {
             env.with_local_frame(192, |env| -> HtsResult<()> {
                 let events = assembly::getVariantsFromActiveHaplotypes(
@@ -1959,7 +2071,8 @@ impl HaplotypeCallerGenotypingEngine {
                     &[]
                 )?
                 .l()?;
-                retainEvidenceForGenotyping(
+                retainEvidenceForGenotypingWithMethods(
+                    &mut overlapBindings,
                     env,
                     &vc,
                     &dictionary,
@@ -2025,7 +2138,8 @@ impl HaplotypeCallerGenotypingEngine {
                     .getVariantCallingSubsetApplied()
                     .ok_or_else(|| invalid("Missing variant calling interval"))?
                     .clone();
-                let prepared = prepareReadAlleleLikelihoodsForAnnotation(
+                let prepared = prepareReadAlleleLikelihoodsForAnnotationWithMethods(
+                    &mut overlapBindings,
                     env,
                     haplotypes,
                     perSampleFilteredReadList,

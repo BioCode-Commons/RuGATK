@@ -44,8 +44,12 @@ impl ApplyBQSR {
             .ok_or("Missing recalibration table")?;
         let bytes = crate::extract_original_alignment_records_by_name_spark::readNameFile(table)?;
         let report = RecalibrationReport::new(&bytes)?;
-        let header = header.tryClone().map_err(|e| exception(e.className(), e))?;
-        BQSRReadTransformer::new(Arc::new(header), report, options)
+        // The writer has already round-tripped the entire input header.
+        // The transformer only looks up read groups by ID. Preserve their
+        // order and lookup rules without parsing the sequence dictionary twice.
+        let mut groups = SAMFileHeader::new();
+        groups.setReadGroups(header.getReadGroups().iter().cloned());
+        BQSRReadTransformer::new(Arc::new(groups), report, options)
     }
 
     fn onTraversalStart(
@@ -57,7 +61,8 @@ impl ApplyBQSR {
         let mut outputWriter = createSAMWriter("ApplyBQSR", true, out, args)?;
         // ReadWalker builds the post-filter after opening the writer. Even a
         // bad report therefore leaves a finalized empty alignment and index.
-        let transformer = match Self::makePostReadFilterTransformer(header, args, options) {
+        let validated = outputWriter.getFileHeader().unwrap_or(header);
+        let transformer = match Self::makePostReadFilterTransformer(validated, args, options) {
             Ok(transformer) => transformer,
             Err(error) => {
                 outputWriter.close().map_err(writer_error)?;

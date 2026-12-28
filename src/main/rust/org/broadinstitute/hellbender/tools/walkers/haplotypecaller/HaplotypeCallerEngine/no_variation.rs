@@ -1,21 +1,20 @@
 //! HC no-variation arm with optional AssemblyBasedCallerUtils.finalizeRegion.
-//! One sample, no posterior priors and no debug writer.
+//! One sample and no debug writer.
 use super::called::GenotypedRegion;
+#[cfg(feature = "gkl-bgzf")]
+use crate::reference_confidence_model::native::RegionPriors;
 use crate::{
     alignment_utils::unclippedReadLength,
     assembly_based_caller_utils_native::{
         finalizeRegion, AssemblyRegionReads, FinalizationOptions, ReferenceEvidence,
     },
-    clipping_op_native::elements,
+    clipping_op_native::iterElements,
     failure::{Failure, HtsResult},
     queryname_sam::{exception, sam_error},
     read_walker_native::library::{read_group, Filter},
-    reference_confidence_model::{
-        native::{
-            ConfidenceError, RefVsAnyModel, ReferenceConfidenceModel, ReferenceConfidenceRegion,
-            ReferenceRead,
-        },
-        ORIGINAL_SOFTCLIP_END_TAG, ORIGINAL_SOFTCLIP_START_TAG,
+    reference_confidence_model::native::{
+        ConfidenceError, RefVsAnyModel, ReferenceConfidenceModel, ReferenceConfidenceRegion,
+        ReferenceRead,
     },
     reference_context_native::ReferenceContext,
     simple_interval::SimpleInterval,
@@ -101,8 +100,27 @@ pub fn referenceModelForNoVariation<R: Borrow<SAMRecord>>(
     model: &mut ReferenceConfidenceModel,
     snps: &mut RefVsAnyModel,
     referenceReader: &mut ReferenceContext,
+    region: FinalizedAssemblyRegion<'_, R>,
+    emitReferenceConfidence: bool,
+) -> Result<Vec<VariantContext>, ConfidenceError> {
+    referenceModelForNoVariationWithPriors(
+        model,
+        snps,
+        referenceReader,
+        region,
+        emitReferenceConfidence,
+        #[cfg(feature = "gkl-bgzf")]
+        None,
+    )
+}
+
+pub fn referenceModelForNoVariationWithPriors<R: Borrow<SAMRecord>>(
+    model: &mut ReferenceConfidenceModel,
+    snps: &mut RefVsAnyModel,
+    referenceReader: &mut ReferenceContext,
     mut region: FinalizedAssemblyRegion<'_, R>,
     emitReferenceConfidence: bool,
+    #[cfg(feature = "gkl-bgzf")] priors: Option<&RegionPriors<'_>>,
 ) -> Result<Vec<VariantContext>, ConfidenceError> {
     if !emitReferenceConfidence {
         return Ok(Vec::new());
@@ -156,6 +174,8 @@ pub fn referenceModelForNoVariation<R: Borrow<SAMRecord>>(
             calledHaplotypes: &haplotypes,
             variantCalls: &[],
         },
+        #[cfg(feature = "gkl-bgzf")]
+        priors,
     )?;
     Ok(sites.into_iter().map(Cow::into_owned).collect())
 }
@@ -166,22 +186,31 @@ pub(super) fn calculateRegionConfidence<'v, R: Borrow<SAMRecord>>(
     model: &mut ReferenceConfidenceModel,
     snps: &mut RefVsAnyModel,
     region: GenotypedRegion<'_, 'v, R>,
+    #[cfg(feature = "gkl-bgzf")] priors: Option<&RegionPriors<'_>>,
 ) -> Result<Vec<Cow<'v, VariantContext>>, ConfidenceError> {
-    let cigars = region
-        .reads
-        .iter()
-        .map(|read| read.borrow().getCigar().map(elements).map_err(sam_error))
-        .collect::<HtsResult<Vec<_>>>()
-        .map_err(ConfidenceError::Failure)?;
+    // Complete CIGAR decoding before reading any os/oe tags or adaptor
+    // bounds, as before. Elements are immutable for this entire region.
+    let mut lengths = Vec::with_capacity(region.reads.len());
+    let mut storage = Vec::with_capacity(region.reads.len());
+    for record in region.reads {
+        let cigar = record.borrow().getCigar().map_err(sam_error)
+            .map_err(ConfidenceError::Failure)?;
+        let ops = iterElements(cigar);
+        lengths.push(ops.len());
+        storage.extend(ops);
+    }
 
     let mut plain = Vec::new();
     let mut masked = Vec::new();
     if region.useSoftClippedBases {
-        plain.reserve(cigars.len());
+        plain.reserve(lengths.len());
     } else {
-        masked.reserve(cigars.len());
+        masked.reserve(lengths.len());
     }
-    for (rec, cigar) in region.reads.iter().zip(&cigars) {
+    let mut rest = storage.as_slice();
+    for (rec, length) in region.reads.iter().zip(lengths) {
+        let (cigar, tail) = rest.split_at(length);
+        rest = tail;
         let rec = rec.borrow();
         let read = ReferenceRead::new(
             rec.getReadBases().unwrap_or_default(),
@@ -191,14 +220,7 @@ pub(super) fn calculateRegionConfidence<'v, R: Borrow<SAMRecord>>(
         if region.useSoftClippedBases {
             plain.push(ReferenceEvidence::new(rec, read).map_err(ConfidenceError::Failure)?);
         } else {
-            let bound = |tag: &str| {
-                rec.getIntegerAttribute(tag)
-                    .map_err(|e| ConfidenceError::Failure(sam_error(e.into())))
-            };
-            let read = read.withOriginalSoftClipBounds(
-                bound(ORIGINAL_SOFTCLIP_START_TAG)?,
-                bound(ORIGINAL_SOFTCLIP_END_TAG)?,
-            );
+            let read = read.withOriginalSoftClipTags(rec);
             masked.push(ReferenceEvidence::new(rec, read).map_err(ConfidenceError::Failure)?);
         }
     }
@@ -214,31 +236,37 @@ pub(super) fn calculateRegionConfidence<'v, R: Borrow<SAMRecord>>(
         variantCalls: region.variantCalls,
         indelInformativeDepthIndelSize: region.indelInformativeDepthIndelSize,
     };
-    let sites = if region.useSoftClippedBases {
-        model.calculateRefConfidence(snps, input)?
+    if region.useSoftClippedBases {
+        #[cfg(feature = "gkl-bgzf")]
+        if let Some(priors) = priors {
+            return model.calculateRefConfidenceWithPriors(snps, input, priors);
+        }
+        model.calculateRefConfidence(snps, input)
     } else {
-        model.calculateRefConfidenceWithoutSoftClips(
+        let input = ReferenceConfidenceRegion {
+            evidence: &mut masked,
+            refHaplotype: input.refHaplotype,
+            calledHaplotypes: input.calledHaplotypes,
+            header: input.header,
+            span: input.span,
+            paddedSpan: input.paddedSpan,
+            samples: input.samples,
+            ploidy: input.ploidy,
+            variantCalls: input.variantCalls,
+            indelInformativeDepthIndelSize: input.indelInformativeDepthIndelSize,
+        };
+        model.calculateRefConfidenceFromTags(
             snps,
-            ReferenceConfidenceRegion {
-                evidence: &mut masked,
-                refHaplotype: input.refHaplotype,
-                calledHaplotypes: input.calledHaplotypes,
-                header: input.header,
-                span: input.span,
-                paddedSpan: input.paddedSpan,
-                samples: input.samples,
-                ploidy: input.ploidy,
-                variantCalls: input.variantCalls,
-                indelInformativeDepthIndelSize: input.indelInformativeDepthIndelSize,
-            },
-        )?
-    };
-    Ok(sites)
+            input,
+            #[cfg(feature = "gkl-bgzf")]
+            priors,
+        )
+    }
 }
 
 /// Inputs for one HC reference-only region, before optional finalization.
 /// Ploidy is already resolved by the local genotyping engine for this span.
-/// No priors or auxiliary debug writer are used here.
+/// No auxiliary debug writer is used here.
 pub struct NoVariationRegion<'a, 'r> {
     pub region: &'a mut AssemblyRegionReads<'r>,
     pub header: &'a SAMFileHeader,
@@ -261,6 +289,27 @@ pub fn referenceModelForNoVariationWithFinalization(
     needsToBeFinalized: bool,
     emitReferenceConfidence: bool,
 ) -> Result<Vec<VariantContext>, ConfidenceError> {
+    referenceModelForNoVariationWithFinalizationAndPriors(
+        model,
+        snps,
+        referenceReader,
+        input,
+        needsToBeFinalized,
+        emitReferenceConfidence,
+        #[cfg(feature = "gkl-bgzf")]
+        None,
+    )
+}
+
+pub fn referenceModelForNoVariationWithFinalizationAndPriors(
+    model: &mut ReferenceConfidenceModel,
+    snps: &mut RefVsAnyModel,
+    referenceReader: &mut ReferenceContext,
+    input: NoVariationRegion<'_, '_>,
+    needsToBeFinalized: bool,
+    emitReferenceConfidence: bool,
+    #[cfg(feature = "gkl-bgzf")] priors: Option<&RegionPriors<'_>>,
+) -> Result<Vec<VariantContext>, ConfidenceError> {
     if !emitReferenceConfidence {
         return Ok(Vec::new());
     }
@@ -268,7 +317,7 @@ pub fn referenceModelForNoVariationWithFinalization(
         finalizeRegion(input.region, input.header, input.sample, input.finalization)
             .map_err(ConfidenceError::Failure)?;
     }
-    referenceModelForNoVariation(
+    referenceModelForNoVariationWithPriors(
         model,
         snps,
         referenceReader,
@@ -285,5 +334,7 @@ pub fn referenceModelForNoVariationWithFinalization(
             indelInformativeDepthIndelSize: input.indelInformativeDepthIndelSize,
         },
         true,
+        #[cfg(feature = "gkl-bgzf")]
+        priors,
     )
 }

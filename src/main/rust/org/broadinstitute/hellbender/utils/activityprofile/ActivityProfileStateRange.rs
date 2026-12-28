@@ -29,7 +29,7 @@ impl ActivityProfileStateRange {
         activityProfileStateIterator: impl IntoIterator<Item = HtsResult<State>>,
     ) -> HtsResult<Self> {
         let interval = match shard.getIntervals() {
-            [i] => i.clone(),
+            [i] => i,
             [] => return Err(Failure(3, "java.util.NoSuchElementException".into())),
             all => {
                 let examples = all
@@ -42,9 +42,15 @@ impl ActivityProfileStateRange {
                 return Err(Failure(3,format!("java.lang.IllegalArgumentException: expected one element but was: <{examples}{suffix}>")));
             }
         };
+        Self::fromInterval(interval, activityProfileStateIterator)
+    }
+    pub(crate) fn fromInterval(
+        interval: &SimpleInterval,
+        activityProfileStateIterator: impl IntoIterator<Item = HtsResult<State>>,
+    ) -> HtsResult<Self> {
         let size = interval.size() as usize;
         let mut range = Self {
-            interval,
+            interval: interval.clone(),
             activeProb: Vec::with_capacity(size),
             resultState: Vec::with_capacity(size),
             resultValue: Vec::with_capacity(size),

@@ -22,6 +22,36 @@ pub fn invertCigar(cigar: &Cigar) -> Cigar {
 }
 
 #[cfg(feature = "jvm-free")]
+pub(crate) fn buildNativeCigar(
+    elements: impl IntoIterator<Item = CigarElement>,
+) -> HtsResult<Cigar> {
+    use crate::{cigar_builder::CigarBuilder, failure::Failure};
+    let invalid = |e: Failure| Failure(3, format!("java.lang.IllegalStateException: {}", e.1));
+    let mut builder = CigarBuilder::new(true);
+    for element in elements {
+        builder.add(element).map_err(invalid)?;
+    }
+    crate::clipping_op_native::converted(Ok(builder.make().map_err(invalid)?))
+}
+
+#[cfg(feature = "jvm-free")]
+pub fn convertTerminalInsertionToSoftClip(cigar: &Cigar) -> HtsResult<Cigar> {
+    let elements = cigar.getCigarElements();
+    if elements.len() < 2 {
+        return Ok(cigar.clone());
+    }
+    // Test neighbors in the original CIGAR, before the builder merges runs.
+    buildNativeCigar(elements.iter().enumerate().map(|(i, e)| {
+        let op = e.getOperator();
+        let clipped = op == CigarOperator::I
+            && (i == 0 || i + 1 == elements.len()
+                || elements[i - 1].getOperator().isClipping()
+                || elements[i + 1].getOperator().isClipping());
+        operation(if clipped { b'S' } else { op.enumToCharacter() }, e.getLength())
+    }))
+}
+
+#[cfg(feature = "jvm-free")]
 pub fn computeAssociatedDistOnRead(
     cigar: &Cigar, start: i32, refDist: i32, backward: bool,
 ) -> Result<i32, AlignmentError> {

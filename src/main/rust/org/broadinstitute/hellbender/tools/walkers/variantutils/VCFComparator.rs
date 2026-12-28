@@ -226,9 +226,8 @@ fn execute(args: &ParsedArguments<'_>) -> HtsResult<()> {
     let mut base = VariantWalkerBase::newMulti(args, &mut Vec::new())?;
     let mut inputs = MultiVariantDataSource::newWithCrossValidation(args, &mut base, false)?;
     tool.onTraversalStart(&inputs, &base, args)?;
-    let grouped = MultiVariantWalkerGroupedByOverlap::beforeTraverse(args, &base, padding);
-    let result = grouped
-        .traverse(&mut inputs, &mut base, |group| tool.apply(group))
+    let result = MultiVariantWalkerGroupedByOverlap::beforeTraverse(args, &base, padding)
+        .and_then(|grouped| grouped.traverse(&mut inputs, &mut base, |group| tool.apply(group)))
         .and_then(|_| tool.onTraversalSuccess());
     tool.closeTool()?;
     inputs.close()?;

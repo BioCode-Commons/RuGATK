@@ -8,20 +8,26 @@ use crate::{
     failure::{Failure, HtsResult},
     logless_pairhmm_native::Read,
     math_utils::fastRound,
-    pairhmm_likelihood_calculation_engine::ReadLikelihoodOptions,
-    pairhmm_likelihood_calculation_engine::{PCRErrorModel, HMM_BASE_QUALITIES_TAG},
-    pairhmm_native::PairHMM,
+    pairhmm_likelihood_calculation_engine::{
+        adjustIndelQualities, capQualityArrays, PCRErrorModel, ReadLikelihoodOptions,
+        HMM_BASE_QUALITIES_TAG,
+    },
+    pairhmm_native::{PairHMM, ResultsWriter, ScalarOutput},
     pairhmm_native_argument_collection::PairHMMNativeArgumentCollection,
     quality_utils::MIN_USABLE_Q_SCORE,
     queryname_sam::{exception, sam_error},
     read_clipper_native::ReadClipper,
-    read_likelihood_calculation_engine::{findTandemRepeatUnits, MAX_REPEAT_LENGTH},
+    read_likelihood_calculation_engine::MAX_REPEAT_LENGTH,
     read_likelihood_calculation_engine_native::filterPoorlyModeledEvidence,
+    read_utils_native::getQualityTagAsString,
     vector_logless_pairhmm_native::{Haplotype, VectorLoglessPairHMM},
 };
-use ruhtsjdk::htsjdk::samtools::{CigarOperator, SAMRecord, SAMUtils};
+use ruhtsjdk::htsjdk::{
+    io::HtsPath,
+    samtools::{CigarOperator, SAMRecord, SAMUtils},
+};
 use rupicard_jdk::java::lang::math::exp_f64;
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 use std::sync::Arc;
 
 const MIN_ADJUSTED_QSCORE: i32 = 10;
@@ -39,6 +45,31 @@ pub struct QualityModifiedRead<S> {
     pub originalSpan: S,
 }
 
+struct PreparedRead<'a, S> {
+    bases: Cow<'a, [u8]>,
+    quals: Arc<Vec<u8>>,
+    insertionGOP: Vec<u8>,
+    // None means identical BI and BD, including two absent tags.
+    deletionGOP: Option<Vec<u8>>,
+    originalSpan: S,
+}
+
+impl<S> PreparedRead<'_, S> {
+    fn deletion(&self) -> &[u8] {
+        self.deletionGOP.as_deref().unwrap_or(&self.insertionGOP)
+    }
+
+    fn into_owned(self) -> QualityModifiedRead<S> {
+        QualityModifiedRead {
+            bases: self.bases.into_owned(),
+            quals: self.quals,
+            deletionGOP: self.deletionGOP.unwrap_or_else(|| self.insertionGOP.clone()),
+            insertionGOP: self.insertionGOP,
+            originalSpan: self.originalSpan,
+        }
+    }
+}
+
 pub(crate) struct ReadScoreModel {
     pub(crate) constantGCP: u8,
     dragstr: Option<DragstrPairHMMInputScoreImputator>,
@@ -47,23 +78,6 @@ pub(crate) struct ReadScoreModel {
     disableCapReadQualitiesToMapQ: bool,
     modifySoftclippedBases: bool,
     pub(crate) options: ReadLikelihoodOptions,
-}
-
-fn quality_at(a: &mut [u8], index: usize) -> HtsResult<&mut u8> {
-    let n = a.len();
-    a.get_mut(index).ok_or_else(|| {
-        exception(
-            "java.lang.ArrayIndexOutOfBoundsException",
-            format!("Index {index} out of bounds for length {n}"),
-        )
-    })
-}
-fn setToFixedValueIfTooLow(currentVal: u8, minQual: i8, fixedQual: i8) -> u8 {
-    if (currentVal as i8) < minQual {
-        fixedQual as u8
-    } else {
-        currentVal
-    }
 }
 
 fn getErrorModelAdjustedQual(repeatLength: usize, rateFactor: f64) -> u8 {
@@ -77,10 +91,7 @@ fn initializePCRErrorModel(pcrErrorModel: PCRErrorModel) -> Option<[u8; MAX_REPE
     })
 }
 
-fn indel_qualities(read: &SAMRecord, tag: &str, count: usize) -> HtsResult<Vec<u8>> {
-    let text = read
-        .getStringAttribute(tag)
-        .map_err(|e| exception(e.className(), e))?;
+fn indel_qualities(text: Option<&str>, count: usize) -> HtsResult<Vec<u8>> {
     Ok(SAMUtils::fastqToPhred(text)
         .map_err(|e| exception(e.className(), e))?
         .unwrap_or_else(|| vec![45; count]))
@@ -95,20 +106,31 @@ impl ReadScoreModel {
         disableCapReadQualitiesToMapQ: bool,
         modifySoftclippedBases: bool,
     ) -> HtsResult<Self> {
+        let mut model = Self::beforeHMM(
+            constantGCP, log10globalReadMismappingRate, baseQualityScoreThreshold,
+            disableCapReadQualitiesToMapQ, modifySoftclippedBases,
+        )?;
+        model.afterHMM(pcrErrorModel)?;
+        Ok(model)
+    }
+
+    fn beforeHMM(
+        constantGCP: i8,
+        log10globalReadMismappingRate: f64,
+        baseQualityScoreThreshold: i8,
+        disableCapReadQualitiesToMapQ: bool,
+        modifySoftclippedBases: bool,
+    ) -> HtsResult<Self> {
         if constantGCP < 0 {
             return Err(invalid("gap continuation penalty must be non-negative"));
         }
         if log10globalReadMismappingRate > 0.0 {
             return Err(invalid("log10globalReadMismappingRate must be negative"));
         }
-        let pcrIndelErrorModelCache = initializePCRErrorModel(pcrErrorModel);
-        if baseQualityScoreThreshold < MIN_USABLE_Q_SCORE {
-            return Err(invalid(format!("baseQualityScoreThreshold must be greater than or equal to {MIN_USABLE_Q_SCORE} (QualityUtils.MIN_USABLE_Q_SCORE)")));
-        }
         Ok(Self {
             constantGCP: constantGCP as u8,
             dragstr: None,
-            pcrIndelErrorModelCache,
+            pcrIndelErrorModelCache: None,
             baseQualityScoreThreshold,
             disableCapReadQualitiesToMapQ,
             modifySoftclippedBases,
@@ -118,54 +140,65 @@ impl ReadScoreModel {
             },
         })
     }
+
+    fn afterHMM(&mut self, pcrErrorModel: PCRErrorModel) -> HtsResult<()> {
+        if self.dragstr.is_none() {
+            self.pcrIndelErrorModelCache = initializePCRErrorModel(pcrErrorModel);
+        }
+        if self.baseQualityScoreThreshold < MIN_USABLE_Q_SCORE {
+            return Err(invalid(format!("baseQualityScoreThreshold must be greater than or equal to {MIN_USABLE_Q_SCORE} (QualityUtils.MIN_USABLE_Q_SCORE)")));
+        }
+        Ok(())
+    }
+
     pub fn applyPCRErrorModel(
         &self,
         readBases: &[u8],
         readInsQuals: &mut [u8],
         readDelQuals: &mut [u8],
     ) -> HtsResult<()> {
-        if let Some(cache) = &self.pcrIndelErrorModelCache {
-            for i in 1..readBases.len() {
-                let limit = cache[findTandemRepeatUnits(readBases, i - 1).1];
-                let q = quality_at(readInsQuals, i - 1)?;
-                *q = (*q).min(limit);
-                let q = quality_at(readDelQuals, i - 1)?;
-                *q = (*q).min(limit);
-            }
-        }
-        Ok(())
+        adjustIndelQualities(
+            self.pcrIndelErrorModelCache.as_ref(),
+            readBases,
+            readInsQuals,
+            Some(readDelQuals),
+        )
     }
+
     fn capMinimumReadQualities(
         &self,
         read: &SAMRecord,
         qualities: &mut [u8],
         ins: &mut [u8],
-        del: &mut [u8],
+        del: Option<&mut [u8]>,
     ) -> HtsResult<()> {
         let mapq = (!self.disableCapReadQualitiesToMapQ && !qualities.is_empty())
             .then(|| read.getMappingQuality());
-        for (i, q) in qualities.iter_mut().enumerate() {
-            if let Some(cap) = mapq {
-                *q = i32::from(*q).min(cap) as u8;
-            }
-            *q = setToFixedValueIfTooLow(*q, self.baseQualityScoreThreshold, MIN_USABLE_Q_SCORE);
-            let x = quality_at(ins, i)?;
-            *x = setToFixedValueIfTooLow(*x, MIN_USABLE_Q_SCORE, MIN_USABLE_Q_SCORE);
-            let x = quality_at(del, i)?;
-            *x = setToFixedValueIfTooLow(*x, MIN_USABLE_Q_SCORE, MIN_USABLE_Q_SCORE);
-        }
-        Ok(())
+        capQualityArrays(mapq, self.baseQualityScoreThreshold, qualities, ins, del)
     }
+
     pub(crate) fn modifyReadQualities<S>(
         &self,
         reads: &[impl Borrow<SAMRecord>],
         span: impl Fn(&SAMRecord) -> HtsResult<S>,
     ) -> HtsResult<Vec<QualityModifiedRead<S>>> {
+        self.prepareReadQualities(reads, span, PreparedRead::into_owned)
+    }
+
+    // During a single scoring call unchanged SAM bases are immutable and
+    // can be borrowed. Keep a snapshot for a temporary hard-clipped record.
+    // The public and PD paths still request fully owned modified reads.
+    fn prepareReadQualities<'a, S, R>(
+        &self,
+        reads: &'a [impl Borrow<SAMRecord>],
+        span: impl Fn(&SAMRecord) -> HtsResult<S>,
+        retain: impl Fn(PreparedRead<'a, S>) -> R,
+    ) -> HtsResult<Vec<R>> {
         let mut result = Vec::with_capacity(reads.len());
         for read in reads {
-            let read = read.borrow();
+            let read: &'a SAMRecord = read.borrow();
             let mut clipped;
-            let current = if !self.modifySoftclippedBases
+            let (current, originalBases) = if !self.modifySoftclippedBases
                 && read.getReadLength() != 0
                 && read
                     .getCigar()
@@ -176,30 +209,55 @@ impl ReadScoreModel {
             {
                 clipped = read.clone();
                 ReadClipper::hardClipSoftClippedBases(&mut clipped)?;
-                &clipped
+                (&clipped, None)
             } else {
-                read
+                (read, Some(read.getReadBases().unwrap_or_default()))
             };
-            let bases = current.getReadBases().unwrap_or_default();
+            let bases = match originalBases {
+                Some(bases) => bases,
+                None => current.getReadBases().unwrap_or_default(),
+            };
             let originalSpan = span(read)?;
             let mut quals = current.getBaseQualities().unwrap_or_default().to_vec();
-            let mut insertionGOP = indel_qualities(current, "BI", quals.len())?;
-            let mut deletionGOP = indel_qualities(current, "BD", quals.len())?;
-            self.applyPCRErrorModel(bases, &mut insertionGOP, &mut deletionGOP)?;
-            self.capMinimumReadQualities(current, &mut quals, &mut insertionGOP, &mut deletionGOP)?;
+            // Finish BI decoding before reading BD to preserve error order.
+            // Equal tags receive the same PCR limits and minimum qualities.
+            let bi = getQualityTagAsString(current, "BI")?;
+            let mut insertionGOP = indel_qualities(bi.as_deref(), quals.len())?;
+            let bd = getQualityTagAsString(current, "BD")?;
+            let mut deletionGOP = if bi == bd {
+                None
+            } else {
+                Some(indel_qualities(bd.as_deref(), quals.len())?)
+            };
+            adjustIndelQualities(
+                self.pcrIndelErrorModelCache.as_ref(),
+                bases,
+                &mut insertionGOP,
+                deletionGOP.as_deref_mut(),
+            )?;
+            self.capMinimumReadQualities(
+                current,
+                &mut quals,
+                &mut insertionGOP,
+                deletionGOP.as_deref_mut(),
+            )?;
             let quals = Arc::new(quals);
             read.setTransientAttribute(HMM_BASE_QUALITIES_TAG, Some(quals.clone()));
             let n = bases.len();
-            if quals.len() != n || insertionGOP.len() != n || deletionGOP.len() != n {
-                return Err(invalid(format!("Read bases and read quality arrays aren't the same size: Bases: {n} vs Base Q's: {} vs Insert Q's: {} vs Delete Q's: {}.",quals.len(),insertionGOP.len(),deletionGOP.len())));
+            let delLen = deletionGOP.as_ref().map_or(insertionGOP.len(), Vec::len);
+            if quals.len() != n || insertionGOP.len() != n || delLen != n {
+                return Err(invalid(format!("Read bases and read quality arrays aren't the same size: Bases: {n} vs Base Q's: {} vs Insert Q's: {} vs Delete Q's: {delLen}.",quals.len(),insertionGOP.len())));
             }
-            result.push(QualityModifiedRead {
-                bases: bases.to_vec(),
+            result.push(retain(PreparedRead {
+                bases: match originalBases {
+                    Some(bases) => Cow::Borrowed(bases),
+                    None => Cow::Owned(bases.to_vec()),
+                },
                 quals,
                 insertionGOP,
                 deletionGOP,
                 originalSpan,
-            });
+            }));
         }
         Ok(result)
     }
@@ -230,12 +288,15 @@ impl ReadScoreModel {
 enum Implementation {
     Log10(crate::log10_pairhmm_native::Log10PairHMM),
     Logless(PairHMM),
-    Vector(VectorLoglessPairHMM),
+    // The vector kernel needs a read-major workspace only for distinct
+    // reads. Keep its capacity between samples and assembly regions.
+    Vector(VectorLoglessPairHMM, Vec<f64>),
 }
 
 pub struct PairHMMLikelihoodCalculationEngine {
     scoring: ReadScoreModel,
     pairHMM: Implementation,
+    debugOutputStream: Option<Box<ResultsWriter>>,
 }
 impl PairHMMLikelihoodCalculationEngine {
     pub fn new(
@@ -246,19 +307,47 @@ impl PairHMMLikelihoodCalculationEngine {
         disableCapReadQualitiesToMapQ: bool,
         modifySoftclippedBases: bool,
     ) -> HtsResult<Self> {
-        let mut scoring = ReadScoreModel::new(
-            constantGCP,
-            options.log10globalReadMismappingRate,
-            pcrErrorModel,
-            baseQualityScoreThreshold,
-            disableCapReadQualitiesToMapQ,
-            modifySoftclippedBases,
+        Self::newWithResultsFile(
+            constantGCP, options, pcrErrorModel, baseQualityScoreThreshold,
+            disableCapReadQualitiesToMapQ, modifySoftclippedBases, None, Ok,
+        )
+    }
+
+    /// In the original constructor argument checks precede HMM creation,
+    /// but the PCR cache and quality threshold follow opening the file.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn newWithResultsFile(
+        constantGCP: i8,
+        options: ReadLikelihoodOptions,
+        pcrErrorModel: PCRErrorModel,
+        baseQualityScoreThreshold: i8,
+        disableCapReadQualitiesToMapQ: bool,
+        modifySoftclippedBases: bool,
+        resultsFile: Option<&HtsPath>,
+        makeNewHMM: impl FnOnce(Self) -> HtsResult<Self>,
+    ) -> HtsResult<Self> {
+        let mut scoring = ReadScoreModel::beforeHMM(
+            constantGCP, options.log10globalReadMismappingRate, baseQualityScoreThreshold,
+            disableCapReadQualitiesToMapQ, modifySoftclippedBases,
         )?;
         scoring.options = options;
-        Ok(Self {
+        let mut engine = makeNewHMM(Self {
             scoring,
             pairHMM: Implementation::Logless(PairHMM::default()),
-        })
+            debugOutputStream: None,
+        })?;
+        engine.debugOutputStream = resultsFile
+            .map(ResultsWriter::setAndInitializeDebugOutputStream)
+            .transpose()?;
+        engine.scoring.afterHMM(pcrErrorModel)?;
+        Ok(engine)
+    }
+
+    pub fn close(&mut self) -> HtsResult<()> {
+        if let Some(output) = self.debugOutputStream.take() {
+            output.close()?;
+        }
+        Ok(())
     }
 
     /// As in the GATK constructor, supplying DRAGstr disables the PCR
@@ -277,12 +366,16 @@ impl PairHMMLikelihoodCalculationEngine {
     /// Select the original vector arithmetic and precision policy. The
     /// caller distinguishes AVX_LOGLESS_CACHING from its OpenMP variant.
     pub fn withNativeArguments(
-        mut self,
+        self,
         args: PairHMMNativeArgumentCollection,
         openMP: bool,
     ) -> HtsResult<Self> {
-        self.pairHMM = Implementation::Vector(VectorLoglessPairHMM::new(args, openMP)?);
-        Ok(self)
+        Ok(self.withVector(VectorLoglessPairHMM::new(args, openMP)?))
+    }
+
+    pub(crate) fn withVector(mut self, vector: VectorLoglessPairHMM) -> Self {
+        self.pairHMM = Implementation::Vector(vector, Vec::new());
+        self
     }
 
     fn initializePairHMM(
@@ -338,17 +431,21 @@ impl PairHMMLikelihoodCalculationEngine {
             Implementation::Log10(model) => {
                 self.scoring
                     .computeSamples(reference, perSampleReadList, |input| {
-                        model.computeLog10Likelihoods(alleles, input)
+                        model.computeLog10LikelihoodsWithResults(
+                            alleles, input, ScalarOutput::MatrixOnly(self.debugOutputStream.as_deref_mut()),
+                        )
                     })
             }
             Implementation::Logless(model) => {
                 Self::initializePairHMM(model, alleles, perSampleReadList)?;
                 self.scoring
                     .computeSamples(reference, perSampleReadList, |input| {
-                        model.computeLog10Likelihoods(alleles, input)
+                        model.computeLog10LikelihoodsWithResults(
+                            alleles, input, ScalarOutput::MatrixOnly(self.debugOutputStream.as_deref_mut()),
+                        )
                     })
             }
-            Implementation::Vector(_) => {
+            Implementation::Vector(..) => {
                 let haplotypes: Vec<_> = alleles
                     .iter()
                     .enumerate()
@@ -389,11 +486,26 @@ impl PairHMMLikelihoodCalculationEngine {
         filterPoorly: bool,
     ) -> HtsResult<Vec<SampleEvidenceLikelihoods>> {
         match &mut self.pairHMM {
-            Implementation::Vector(model) => {
+            Implementation::Vector(model, workspace) => {
                 let initialized = model.initialize(alleles);
                 self.scoring
                     .computeSamples(reference, perSampleReadList, |input| {
-                        model.computeLog10Likelihoods(&initialized, alleles, input)
+                        let rows = model.computeLog10LikelihoodRows(
+                            &initialized, alleles, input, Some(&mut *workspace),
+                        )?;
+                        if let Some(output) = self.debugOutputStream.as_deref_mut() {
+                            // The vector engine has restored duplicates and
+                            // mapped every column back to allele-list order.
+                            // Scores are still raw until computeSamples returns.
+                            for (r, &read) in input.iter().enumerate() {
+                                for (a, allele) in alleles.iter().enumerate() {
+                                    output.writeToResultsFileIfApplicable(
+                                        read, allele.bases, rows[a][r], a == 0,
+                                    )?;
+                                }
+                            }
+                        }
+                        Ok(rows)
                     })
             }
             Implementation::Logless(_) | Implementation::Log10(_) => {
@@ -410,7 +522,7 @@ impl ReadScoreModel {
         reads: &[impl Borrow<SAMRecord>],
         compute: &mut impl FnMut(&[Read<'_>]) -> HtsResult<Vec<Vec<f64>>>,
     ) -> HtsResult<Vec<Vec<f64>>> {
-        let prepared = self.modifyReadQualities(reads, |_| Ok(()))?;
+        let prepared = self.prepareReadQualities(reads, |_| Ok(()), std::convert::identity)?;
         if crate::haplotype_caller_genotyping_debugger::HaplotypeCallerGenotypingDebugger::isEnabled(
         ) {
             use crate::{
@@ -456,7 +568,7 @@ impl ReadScoreModel {
                 bases: &r.bases,
                 quals: &r.quals,
                 insertionGOP: &r.insertionGOP,
-                deletionGOP: &r.deletionGOP,
+                deletionGOP: r.deletion(),
                 overallGCP: &gcp[..r.bases.len()],
             })
             .collect();

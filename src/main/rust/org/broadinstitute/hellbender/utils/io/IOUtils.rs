@@ -143,6 +143,37 @@ where
     Ok(())
 }
 
+/// Local subset of IOUtils.getPath. A scheme-less name is a literal
+/// filesystem path, including any percent signs. Only a file URI is decoded.
+#[cfg(feature = "native-genomicsdb")]
+#[allow(non_snake_case)]
+pub(crate) fn getLocalPath(raw: &str) -> std::io::Result<std::borrow::Cow<'_, str>> {
+    use ruhtsjdk::htsjdk::io::{HtsPath, IOPath};
+    use std::{borrow::Cow, io};
+    let Some((scheme, _)) = raw.split_once(':') else {
+        return Ok(Cow::Borrowed(raw));
+    };
+    if scheme.contains('/') {
+        return Ok(Cow::Borrowed(raw));
+    }
+    if !scheme.eq_ignore_ascii_case("file") {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "Expected a local file path"));
+    }
+    let invalid = |msg: &str| io::Error::new(io::ErrorKind::InvalidInput, msg.to_owned());
+    let parsed = HtsPath::new(raw).map_err(|e| invalid(e.getMessage()))?;
+    // HtsPath can fall back to a literal filename on malformed URI syntax.
+    // A file: argument must never be redirected to a relative file this way.
+    if parsed.getURI() != raw {
+        return Err(invalid("Malformed local file URI"));
+    }
+    let path = parsed.toPath().map_err(|e| invalid(e.getMessage()))?;
+    if !path.is_absolute() {
+        return Err(invalid("URI is not hierarchical"));
+    }
+    let name = path.to_str().ok_or_else(|| invalid("Non-UTF8 local file URI"))?;
+    Ok(Cow::Owned(name.to_owned()))
+}
+
 #[cfg(feature = "htsjdk-jni")]
 #[allow(non_snake_case)]
 pub(crate) fn getPath<'j>(
@@ -596,6 +627,11 @@ mod delete_recursively_on_exit_path_hook;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "IOUtils/archive.rs"]
 mod archive;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "IOUtils/extract.rs"]
+mod extract;
+#[cfg(feature = "gkl-bgzf")]
+pub(crate) use extract::extractTarGz;
 #[cfg(feature = "htsjdk-jni")]
 pub(crate) use archive::{createTempDir, extractTarGzWithInfo, urlEncode, writeTarGz};
 #[cfg(feature = "htsjdk-jni")]
@@ -682,13 +718,23 @@ pub(crate) fn makePrintStreamMaybeGzipped(
     path: &Path,
     print: impl FnOnce(&mut std::io::BufWriter<&mut dyn std::io::Write>) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    use rupicard_zlib::gzip::GzipWriter;
-    use std::io::{BufWriter, Write};
-    let mut file = File::create(path)?;
     let compressed = path
         .file_name()
         .and_then(|s| s.as_encoded_bytes().last_chunk::<3>())
         .is_some_and(|s| s.eq_ignore_ascii_case(b".gz"));
+    write_buffered_stream(path, compressed, print)
+}
+
+// Some callers test the suffix of the raw input string themselves.
+#[cfg(feature = "jvm-free")]
+pub(crate) fn write_buffered_stream(
+    path: &Path,
+    compressed: bool,
+    print: impl FnOnce(&mut std::io::BufWriter<&mut dyn std::io::Write>) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use rupicard_zlib::gzip::GzipWriter;
+    use std::io::{BufWriter, Write};
+    let mut file = File::create(path)?;
     if compressed {
         let mut gzip = GzipWriter::new(file, -1)?;
         let mut buffer = BufWriter::with_capacity(65536, &mut gzip as &mut dyn Write);

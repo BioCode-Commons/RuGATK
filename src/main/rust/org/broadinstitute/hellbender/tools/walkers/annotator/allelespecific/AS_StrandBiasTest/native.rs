@@ -40,7 +40,8 @@ fn count(pair: &[i32], i: usize) -> HtsResult<i32> {
     )))
 }
 
-fn makeRawAnnotationString<'a>(rows: impl IntoIterator<Item=Option<&'a [i32]>>) -> String {
+pub(crate) fn makeRawAnnotationString<'a>(rows: impl IntoIterator<Item=Option<&'a [i32]>>) -> String {
+    use std::fmt::Write;
     let mut result = String::new();
     for row in rows {
         if !result.is_empty() {
@@ -50,7 +51,7 @@ fn makeRawAnnotationString<'a>(rows: impl IntoIterator<Item=Option<&'a [i32]>>) 
             if i > 0 {
                 result.push(',');
             }
-            result.push_str(&n.to_string());
+            write!(&mut result, "{n}").expect("String write");
         }
     }
     result
@@ -140,4 +141,17 @@ impl Test {
         let projected = vc.getAlleles().iter().map(|a| lookup(a).map(|i| counts[i].as_slice()));
         Ok(Some((annotation, makeRawAnnotationString(projected))))
     }
+}
+
+/// Like AS_StrandBiasTest.annotateRawData, this entry point is used only
+/// when likelihoods are present. Both tests write the same primary key.
+#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
+pub(crate) fn annotateRawDataWithLikelihoods<
+    R: crate::variant_annotator_engine_native::reads::AnnotationRead,
+>(
+    vc: &VariantContext,
+    likelihoods: &crate::variant_annotator_engine_native::reads::ReadEvidence<'_, R>,
+    counts: crate::strand_bias_utils_native::StrandCounts,
+) -> HtsResult<String> {
+    crate::strand_bias_utils_native::computeSBAnnotation(vc, likelihoods, counts)
 }

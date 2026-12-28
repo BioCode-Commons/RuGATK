@@ -21,9 +21,26 @@ pub struct BwaSparkEngine {
 impl BwaSparkEngine {
     pub fn new(
         index: Arc<BwaMemIndex>,
-        mut inputHeader: Arc<SAMFileHeader>,
+        inputHeader: Arc<SAMFileHeader>,
         refDictionary: Option<&SAMSequenceDictionary>,
     ) -> HtsResult<Self> {
+        let header = Self::prepareHeader(inputHeader, refDictionary)?;
+        Ok(Self::fromBroadcast(index, header))
+    }
+
+    pub(super) fn fromBroadcast(
+        index: Arc<BwaMemIndex>,
+        broadcastHeader: Arc<SAMFileHeader>,
+    ) -> Self {
+        Self { index, broadcastHeader }
+    }
+
+    /// Spark broadcasts the header on the driver before the read aligner
+    /// on the worker opens the index for its partition.
+    pub(super) fn prepareHeader(
+        mut inputHeader: Arc<SAMFileHeader>,
+        refDictionary: Option<&SAMSequenceDictionary>,
+    ) -> HtsResult<Arc<SAMFileHeader>> {
         if inputHeader.getSequenceDictionary().isEmpty() {
             let dictionary = refDictionary.ok_or_else(|| {
                 exception(
@@ -37,10 +54,7 @@ impl BwaSparkEngine {
             copy.setSequenceDictionary(dictionary.clone());
             inputHeader = Arc::new(copy);
         }
-        Ok(Self {
-            index,
-            broadcastHeader: inputHeader,
-        })
+        Ok(inputHeader)
     }
     pub fn getHeader(&self) -> &Arc<SAMFileHeader> {
         &self.broadcastHeader

@@ -44,10 +44,23 @@ impl<'a> SparkCommandLineProgram<'a> {
         args: &ParsedArguments<'_>,
         runPipeline: impl FnOnce(&LocalSparkContext) -> HtsResult<T>,
     ) -> HtsResult<T> {
+        self.doWorkWithProperties(args, |_| Ok(()), |context, ()| runPipeline(context))
+    }
+
+    /// Local tools that implement individual Spark settings can consume
+    /// them after parsing. The usual validation still covers all other keys.
+    pub(crate) fn doWorkWithProperties<T, C>(
+        &self,
+        args: &ParsedArguments<'_>,
+        configure: impl FnOnce(&mut Vec<(&'a str, &'a str)>) -> HtsResult<C>,
+        runPipeline: impl FnOnce(&LocalSparkContext, C) -> HtsResult<T>,
+    ) -> HtsResult<T> {
         let defaultMaster = SparkContextFactory::determineDefaultSparkMaster()?;
+        let mut overrides = self.sparkArgs.getSparkProperties()?;
+        let settings = configure(&mut overrides)?;
         let context = SparkContextFactory::getSparkContext(
             self.getProgramName(),
-            &self.sparkArgs.getSparkProperties()?,
+            &overrides,
             self.sparkArgs.getSparkMaster(&defaultMaster),
         )?;
         self.setSparkVerbosity(args.get("verbosity").unwrap_or("INFO"))?;
@@ -60,6 +73,6 @@ impl<'a> SparkCommandLineProgram<'a> {
         }
         // Each local context is scoped to a single pipeline and released
         // on either return path, including failures.
-        runPipeline(&context)
+        runPipeline(&context, settings)
     }
 }

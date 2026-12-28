@@ -4029,6 +4029,9 @@ pub(crate) mod print_variants_spark;
 #[path = "org/broadinstitute/hellbender/engine/spark/datasources/ReadsSparkSink.rs"]
 pub(crate) mod reads_spark_sink;
 #[cfg(feature = "jvm-free")]
+#[path = "org/broadinstitute/hellbender/engine/spark/NonChecksumLocalFileSystem.rs"]
+pub(crate) mod non_checksum_local_file_system;
+#[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/tools/spark/pipelines/PrintReadsSpark.rs"]
 pub(crate) mod print_reads_spark;
 #[cfg(feature = "jvm-free")]

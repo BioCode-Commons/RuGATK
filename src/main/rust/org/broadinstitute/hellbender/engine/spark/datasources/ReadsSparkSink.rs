@@ -1,6 +1,7 @@
 //! Local SAM/BAM output for Spark read tools with one input partition.
 #![allow(non_snake_case)]
 use crate::{
+    non_checksum_local_file_system::OutputPermissions,
     failure::{Failure, HtsResult},
     gatk_spark_tool::{bamPartitionSplitSize, GATKSparkTool},
     headerless_sam_record_coordinate_comparator::HeaderlessSAMRecordCoordinateComparator,
@@ -65,6 +66,8 @@ fn splittingIndexGranularity(args: &ParsedArguments) -> HtsResult<i64> {
 
 #[derive(Clone, Copy)]
 pub(crate) struct WriteArguments {
+    pub(crate) permissions: OutputPermissions,
+    pub(crate) useJdkDeflater: bool,
     granularity: i64,
     reducers: i32,
     pub(crate) precedingRdds: u32,
@@ -79,6 +82,12 @@ impl WriteArguments {
     }
 }
 
+#[cfg(all(feature = "bwa-index", target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn takeUMask<'a>(properties: &mut Vec<(&'a str, &'a str)>) -> HtsResult<Option<&'a str>> {
+    Ok(properties.iter().position(|(key, _)| *key == OutputPermissions::PROPERTY)
+        .map(|i| properties.remove(i).1))
+}
+
 pub(crate) fn validateArguments(args: &ParsedArguments) -> HtsResult<WriteArguments> {
     if args.has("sharded-output") && args.has("output-shard-tmp-dir") {
         return Err(Failure(1,"Argument 'sharded-output' cannot be used in conjunction with argument(s) output-shard-tmp-dir".into()));
@@ -90,6 +99,8 @@ pub(crate) fn validateArguments(args: &ParsedArguments) -> HtsResult<WriteArgume
         0
     };
     Ok(WriteArguments {
+        permissions: OutputPermissions::PROCESS,
+        useJdkDeflater: false,
         reducers,
         granularity: splittingIndexGranularity(args)?,
         precedingRdds: 0,
@@ -211,6 +222,7 @@ impl ReadsSparkSink {
     }
 
     fn writeSharded(
+        permissions: OutputPermissions,
         mut reads: Partitions,
         header: Arc<SAMFileHeader>,
         path: &Path,
@@ -218,7 +230,7 @@ impl ReadsSparkSink {
         for i in 0..reads.sizes.len() {
             let part = path.join(format!("part-r-{i:05}.bam"));
             let mut stream = BlockCompressedOutputStream::new(
-                File::create_new(&part).map_err(user)?,
+                permissions.createNew(&part).map_err(user)?,
                 Some(&part),
             )
             .map_err(internal)?;
@@ -246,13 +258,13 @@ impl ReadsSparkSink {
             }
             stream.close().map_err(internal)?;
         }
-        File::create_new(path.join("_SUCCESS")).map_err(user)?;
+        permissions.createNew(path.join("_SUCCESS")).map_err(user)?;
         Ok(())
     }
 
-    fn writeSam(mut reads: Partitions, header: Arc<SAMFileHeader>, part: &Path) -> HtsResult<()> {
+    fn writeSam(permissions: OutputPermissions, mut reads: Partitions, header: Arc<SAMFileHeader>, part: &Path) -> HtsResult<()> {
         let mut output =
-            BufWriter::with_capacity(128 * 1024, File::create_new(part).map_err(user)?);
+            BufWriter::with_capacity(128 * 1024, permissions.createNew(part).map_err(user)?);
         SAMTextHeaderCodec::new()
             .encodeWithVersion(&mut output, &header, true)
             .map_err(internal)?;
@@ -265,6 +277,7 @@ impl ReadsSparkSink {
     }
 
     fn writeBam(
+        permissions: OutputPermissions,
         mut reads: Partitions,
         header: Arc<SAMFileHeader>,
         part: &Path,
@@ -272,7 +285,7 @@ impl ReadsSparkSink {
         sbi: bool,
         granularity: i64,
     ) -> HtsResult<()> {
-        let mut file = File::create_new(part).map_err(user)?;
+        let mut file = permissions.createNew(part).map_err(user)?;
         BAMFileWriter::writeHeader(&mut file, &header).map_err(internal)?;
         let mut length = file.metadata().map_err(internal)?.len() as i64;
         // Disq merges BAI fragments even when there is only one partition.
@@ -280,14 +293,14 @@ impl ReadsSparkSink {
         // those holes from the preceding virtual offset, starting at zero.
         let mut baiOut = if bai {
             Some(BufWriter::new(
-                File::create_new(suffix(part, ".bai")).map_err(user)?,
+                permissions.createNew(suffix(part, ".bai")).map_err(user)?,
             ))
         } else {
             None
         };
         let mut sbiOut = if sbi {
             Some(BufWriter::new(
-                File::create_new(suffix(part, ".sbi")).map_err(user)?,
+                permissions.createNew(suffix(part, ".sbi")).map_err(user)?,
             ))
         } else {
             None
@@ -499,16 +512,17 @@ impl ReadsSparkSink {
             Some(reads) => Ok(reads),
             None => deferred.expect("deferred Spark transform")(),
         };
+        let permissions = settings.permissions;
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(user)?;
+            permissions.mkdirs(parent).map_err(user)?;
         }
         if format == ReadsWriteFormat::SHARDED {
-            fs::create_dir(path).map_err(user)?;
+            permissions.mkdir(path).map_err(user)?;
             let reads = materialize()?;
             return crate::gkl_bgzf::with_compression(
                 crate::gkl_bgzf::Level::Launcher,
-                false,
-                || Self::writeSharded(reads, header, path),
+                settings.useJdkDeflater,
+                || Self::writeSharded(permissions, reads, header, path),
             );
         }
         let parts = if let Some(custom) = args.get("output-shard-tmp-dir") {
@@ -521,9 +535,9 @@ impl ReadsSparkSink {
             suffix(path, ".parts")
         };
         if let Some(parent) = parts.parent() {
-            fs::create_dir_all(parent).map_err(user)?;
+            permissions.mkdirs(parent).map_err(user)?;
         }
-        fs::create_dir(&parts).map_err(user)?;
+        permissions.mkdir(&parts).map_err(user)?;
         let reads = materialize()?;
         let part = parts.join("part-00000");
         let bai = !sam
@@ -531,10 +545,10 @@ impl ReadsSparkSink {
             && header.getSortOrder() == SortOrder::coordinate;
         let sbi = !sam && (automaticIndexes || args.get("create-output-bam-splitting-index") != Some("false"));
         let result = if sam {
-            Self::writeSam(reads, header, &part)
+            Self::writeSam(permissions, reads, header, &part)
         } else {
-            crate::gkl_bgzf::with_compression(crate::gkl_bgzf::Level::Launcher, false, || {
-                Self::writeBam(reads, header, &part, bai, sbi, settings.granularity)
+            crate::gkl_bgzf::with_compression(crate::gkl_bgzf::Level::Launcher, settings.useJdkDeflater, || {
+                Self::writeBam(permissions, reads, header, &part, bai, sbi, settings.granularity)
             })
         };
         for (write, ext) in [(true, ""), (bai, ".bai"), (sbi, ".sbi")] {

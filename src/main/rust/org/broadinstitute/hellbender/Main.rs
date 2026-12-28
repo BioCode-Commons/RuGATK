@@ -462,6 +462,10 @@ pub fn mainEntry() -> ExitCode {
             "SplitReads" => return crate::split_reads_native::run_os(args),
             "CheckReferenceCompatibility" => return crate::check_reference_compatibility::run_os(args),
             #[cfg(all(feature = "bwa-index", target_os = "linux", target_arch = "x86_64"))]
+            "BwaSpark" => return crate::bwa_spark::run_os::<crate::bwa_spark::BwaSpark>(args),
+            #[cfg(all(feature = "bwa-index", target_os = "linux", target_arch = "x86_64"))]
+            "BwaAndMarkDuplicatesPipelineSpark" => return crate::bwa_spark::run_os::<crate::bwa_and_mark_duplicates_pipeline_spark::BwaAndMarkDuplicatesPipelineSpark>(args),
+            #[cfg(all(feature = "bwa-index", target_os = "linux", target_arch = "x86_64"))]
             "BwaMemIndexImageCreator" => return crate::bwa_mem_index_image_creator::run_os(args),
             "CompareReferences" => return crate::compare_references::run_os(args),
             "LeftAlignIndels" => return crate::left_align_indels::LeftAlignIndels::run_os(args),
@@ -1360,6 +1364,10 @@ mod usage {
         program!("GatherBQSRReports", OtherProgramGroup, Stable, "Gathers scattered BQSR recalibration reports into a single file"),
         program!("SplitReads", ReadDataManipulationProgramGroup, Stable, "Outputs reads from a SAM/BAM/CRAM by read group, sample and library name"),
         program!("LeftAlignIndels", ReadDataManipulationProgramGroup, Stable, "Left-aligns indels from reads in a SAM/BAM/CRAM file"),
+        #[cfg(all(feature = "bwa-index", target_os = "linux", target_arch = "x86_64"))]
+        program!("BwaSpark", ReadDataManipulationProgramGroup, Beta, "Align reads to a given reference using BWA on Spark"),
+        #[cfg(all(feature = "bwa-index", target_os = "linux", target_arch = "x86_64"))]
+        program!("BwaAndMarkDuplicatesPipelineSpark", ReadDataManipulationProgramGroup, Beta, "Takes name-sorted file and runs BWA and MarkDuplicates."),
         #[cfg(all(feature = "bwa-index", target_os = "linux", target_arch = "x86_64"))]
         program!("BwaMemIndexImageCreator", ReferenceProgramGroup, Stable, "Create a BWA-MEM index image file for use with GATK BWA tools"),
         program!("GtfToBed", ShortVariantDiscoveryProgramGroup, Stable, "Gencode GTF to BED"),

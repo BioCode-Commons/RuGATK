@@ -326,6 +326,68 @@ impl RefContigNames {
 }
 
 impl BwaMemIndex {
+    /// Load the CLI image from a sealed snapshot. The deployment pins the
+    /// SHA-256 of a known-good image produced by gatk-bwamem-jni 1.0.4.
+    /// Never take this digest from a sidecar next to an untrusted input.
+    pub(crate) fn openPinnedImage(path: &str) -> HtsResult<Self> {
+        use sha2::{Digest, Sha256};
+        use std::os::fd::FromRawFd;
+
+        unsafe extern "C" {
+            fn memfd_create(name: *const c_char, flags: u32) -> c_int;
+            fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+        }
+        const MFD_CLOEXEC: u32 = 1;
+        const MFD_ALLOW_SEALING: u32 = 2;
+        const F_ADD_SEALS: c_int = 1033;
+        const SEALS: c_int = 1 | 2 | 4 | 8; // SEAL, SHRINK, GROW, WRITE
+
+        let bad = |why: &str| error(
+            "CouldNotReadImageException",
+            format!("cannot read the image file '{path}': {why}"),
+        );
+        let unreadable = || bad("is empty or is not readable");
+        let mut image = File::open(path).map_err(|_| unreadable())?;
+        let info = image.metadata().map_err(|_| unreadable())?;
+        if !info.is_file() || info.len() == 0 {
+            return Err(unreadable());
+        }
+        let pin = std::env::var("RUGATK_BWA_INDEX_SHA256").ok()
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| Failure(69, "RUGATK_BWA_INDEX_SHA256 must pin a trusted gatk-bwamem-jni 1.0.4 image.".into()))?;
+        let snapshot_error = |err: std::io::Error| Failure(69, format!("BWA image snapshot: {err}"));
+        // SAFETY: a static NUL-terminated name and supported Linux flags.
+        let fd = unsafe { memfd_create(c"bwa-index".as_ptr(), MFD_CLOEXEC | MFD_ALLOW_SEALING) };
+        if fd < 0 {
+            return Err(snapshot_error(std::io::Error::last_os_error()));
+        }
+        // SAFETY: memfd_create returned a fresh descriptor, owned only here.
+        let mut snapshot = unsafe { File::from_raw_fd(fd) };
+        let len = std::io::copy(&mut image.by_ref().take(info.len()), &mut snapshot)
+            .map_err(snapshot_error)?;
+        if len != info.len() {
+            return Err(unreadable());
+        }
+        // SAFETY: F_ADD_SEALS takes an int bitmask. Seal before authenticating
+        // so that no writer can change a byte between verification and mmap.
+        if unsafe { fcntl(snapshot.as_raw_fd(), F_ADD_SEALS, SEALS) } < 0 {
+            return Err(snapshot_error(std::io::Error::last_os_error()));
+        }
+        let name = format!("/proc/self/fd/{}", snapshot.as_raw_fd());
+        let mut sealed = File::open(&name).map_err(snapshot_error)?;
+        let mut digest = Sha256::new();
+        std::io::copy(&mut sealed, &mut digest).map_err(snapshot_error)?;
+        if !pin.eq_ignore_ascii_case(&format!("{:x}", digest.finalize())) {
+            return Err(Failure(69, "BWA image differs from the trusted SHA-256.".into()));
+        }
+        // SAFETY: only a release image authenticated against the deployment
+        // pin reaches C. The sealed inode is retained by the private mapping
+        // even after closing the snapshot descriptor.
+        let mut index = unsafe { Self::openImage(&name)? };
+        index.indexImageFile = path.to_owned();
+        Ok(index)
+    }
+
     /// # Safety
     /// The image, when present, must be a valid unmodified index produced
     /// by this exact BWA release. The file must not be changed or truncated

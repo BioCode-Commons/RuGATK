@@ -64,6 +64,16 @@ pub fn run_local(
     report(instanceMain::<BwaSpark>(argv, resolve))
 }
 
+pub(crate) fn run_os<T: LocalAlignmentJob>(args: &[std::ffi::OsString]) -> ExitCode {
+    let run = || -> HtsResult<()> {
+        let argv = args.iter()
+            .map(|arg| arg.to_str().map(str::to_owned).ok_or("Invalid UTF-8 argument"))
+            .collect::<Result<Vec<_>, _>>()?;
+        instanceMain::<T>(&argv, |image| BwaMemIndex::openPinnedImage(image).map(Arc::new))
+    };
+    report(run())
+}
+
 pub(crate) trait LocalAlignmentJob: Sized {
     const TOOL: &'static str;
     const EXTRA_ARGS: &'static [Spec<'static>] = &[];
@@ -116,6 +126,8 @@ pub(crate) fn instanceMain<T: LocalAlignmentJob>(
             false,
         ),
         Spec::new("use-jdk-inflater", "jdk-inflater", true, false),
+        #[cfg(feature = "htsjdk-libdeflate")]
+        Spec::new("use-jdk-deflater", "jdk-deflater", true, false),
         Spec::new("bam-partition-size", "", false, false),
         Spec::new("use-nio", "", true, false),
     ]);
@@ -145,8 +157,12 @@ pub(crate) fn instanceMain<T: LocalAlignmentJob>(
         singleEndAlignment: !T::ALWAYS_PAIRED && args.get(A::SINGLE_END_ALIGNMENT_FULL_NAME) == Some("true"),
     };
     let mut job = T::new(&args)?;
-    SparkCommandLineProgram::new(T::TOOL, &args).doWork(&args, |context| {
-        let settings = reads_spark_sink::validateArguments(&args)?;
+    let program = SparkCommandLineProgram::new(T::TOOL, &args);
+    program.doWorkWithProperties(&args, reads_spark_sink::takeUMask, |context, mask| {
+        let mut settings = reads_spark_sink::validateArguments(&args)?;
+        settings.useJdkDeflater = args.get("use-jdk-deflater") == Some("true");
+        settings.permissions = crate::non_checksum_local_file_system::OutputPermissions::getUMask(mask)
+            .map_err(|message| Failure(3, message))?;
         let reference = args.get("reference").ok_or("Missing reference")?;
         let spec = HtsPath::new(reference).map_err(user)?;
         let (referencePath, dict) = GATKSparkTool::initializeReference(&spec)?;
@@ -183,9 +199,7 @@ pub(crate) fn instanceMain<T: LocalAlignmentJob>(
         // BwaSpark selects NoValidationCollection because unaligned
         // inputs need not have a matching sequence dictionary.
         let (intervals, unmapped) = GATKSparkTool::initializeIntervals(&args, Some(&dict))?;
-        let index = resolve(&bwaArgs.imageForReference(reference))?;
-        let engine = BwaSparkEngine::new(index, source.sharedHeader(), Some(&dict))?;
-        let header = engine.getHeader().clone();
+        let header = BwaSparkEngine::prepareHeader(source.sharedHeader(), Some(&dict))?;
         let mut filters = read_walker_native::sam::spark_filters(
             &args,
             T::DEFAULT_FILTERS,
@@ -196,6 +210,10 @@ pub(crate) fn instanceMain<T: LocalAlignmentJob>(
         let shuffle = T::ALWAYS_PAIRED && header.getSortOrder() != SortOrder::queryname
             && header.getGroupOrder() != GroupOrder::query;
         let compute = || -> HtsResult<Vec<SAMRecord>> {
+            // Spark opens the worker index when this partition is evaluated.
+            // Errors must leave the same staging directory as the Spark writer.
+            let index = resolve(&bwaArgs.imageForReference(reference))?;
+            let engine = BwaSparkEngine::fromBroadcast(index, header.clone());
             let mut input = Vec::new();
             let prefilter = if bwaArgs.singleEndAlignment {
                 std::mem::take(&mut filters)

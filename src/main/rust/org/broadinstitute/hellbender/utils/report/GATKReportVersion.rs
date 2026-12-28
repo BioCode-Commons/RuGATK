@@ -1,13 +1,34 @@
 #![allow(non_snake_case, non_camel_case_types)]
 use crate::{failure::HtsResult, variant_walker::native::user};
-#[derive(Clone, Copy)]
+
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum GATKReportVersion {
     V0_1,
     V0_2,
     V1_0,
     V1_1,
 }
+
 impl GATKReportVersion {
+    pub(crate) fn toString(self) -> &'static str {
+        match self {
+            Self::V0_1 => "v0.1",
+            Self::V0_2 => "v0.2",
+            Self::V1_0 => "v1.0",
+            Self::V1_1 => "v1.1",
+        }
+    }
+
+    pub(crate) fn equals(self, that: Self) -> bool {
+        self == that
+    }
+
+    pub(crate) fn fromHeaderNullable(header: Option<&str>) -> HtsResult<Self> {
+        Self::fromHeader(header.ok_or_else(|| {
+            user("Bad input: The GATK report has no version specified in the header")
+        })?)
+    }
+
     pub(crate) fn fromHeader(header: &str) -> HtsResult<Self> {
         for (prefix, version) in [
             ("##:GATKReport.v0.1 ", Self::V0_1),

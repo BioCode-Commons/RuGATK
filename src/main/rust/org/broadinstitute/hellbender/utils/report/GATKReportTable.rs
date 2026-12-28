@@ -104,7 +104,7 @@ impl<'a> Cell<'a> {
         }
     }
 
-    fn formatted(&self, ty: Type, format: &str) -> HtsResult<String> {
+    pub(crate) fn formatted(&self, ty: Type, format: &str) -> HtsResult<String> {
         if let Some(Value::Decimal(value)) = self.asValue() {
             if !value.is_finite() {
                 return Ok(self.javaText().into_owned());
@@ -554,7 +554,7 @@ impl GATKReportTable {
             .get_or_insert_with(|| vec![None; n].into_boxed_slice())[i] = value.retained(&text);
         if self.fixed.get().is_none() {
             if let Some(columns) = self.columnFormats.as_mut() {
-                Self::updateFormatting(&mut columns[i], &text, "%s");
+                GATKReportColumn::updateFormatted(&mut columns[i], &text, &self.formats[i]);
             }
         }
         row.text[i] = text;
@@ -638,7 +638,7 @@ impl GATKReportTable {
             .filter(|_| self.fixed.get().is_none())
         {
             for ((column, format), value) in columns.iter_mut().zip(&self.formats).zip(&values) {
-                Self::updateFormatting(column, value, format);
+                GATKReportColumn::updateFormatted(column, value, format);
             }
         }
         self.rows.push(DataRow {
@@ -654,14 +654,16 @@ impl GATKReportTable {
             .columns
             .iter()
             .enumerate()
-            .map(|(i, name)| GATKReportColumn::new(name, &self.formats[i], self.types[i]))
+            .map(|(i, name)| {
+                GATKReportColumn::new(name, &self.formats[i], self.types[i]).columnFormat
+            })
             .collect::<Vec<_>>();
         for row in &self.rows {
-            for (column, value) in columns.iter_mut().zip(&row.text) {
-                column.updateFormatting(value);
+            for ((column, value), format) in columns.iter_mut().zip(&row.text).zip(&self.formats) {
+                GATKReportColumn::updateFormatted(column, value, format);
             }
         }
-        columns.into_iter().map(|c| c.columnFormat).collect()
+        columns
     }
 
     fn prepareFormatting(&mut self) {
@@ -673,21 +675,8 @@ impl GATKReportTable {
     fn layout(&self) -> &[GATKReportColumnFormat] {
         self.fixed.get_or_init(|| match &self.columnFormats {
             None => self.initialFormatting(),
-            Some(columns) => columns
-                .iter()
-                .map(|c| GATKReportColumnFormat {
-                    width: c.width,
-                    right: c.right,
-                })
-                .collect(),
+            Some(columns) => columns.clone(),
         })
-    }
-
-    fn updateFormatting(target: &mut GATKReportColumnFormat, value: &str, format: &str) {
-        let mut column = GATKReportColumn::new("", format, Type::Unknown);
-        std::mem::swap(&mut column.columnFormat, target);
-        column.updateFormatting(value);
-        *target = column.columnFormat;
     }
 
     pub(crate) fn write(&self, out: &mut impl Write) -> io::Result<()> {
@@ -715,7 +704,7 @@ impl GATKReportTable {
             if i != 0 {
                 out.write_all(b"  ")?;
             }
-            column.getNameFormat(out, name)?;
+            column.writeName(out, name)?;
         }
         writeln!(out)?;
         if sortingWay == Sorting::SORT_BY_ROW
@@ -751,7 +740,7 @@ impl GATKReportTable {
             if i != 0 {
                 out.write_all(b"  ")?;
             }
-            column.getValueFormat(out, row.rendered(i, value))?;
+            column.writeValue(out, row.rendered(i, value))?;
         }
         writeln!(out)
     }
@@ -779,9 +768,7 @@ impl GATKReportTable {
     pub(crate) fn columnInfo(&self) -> impl ExactSizeIterator<Item = GATKReportColumn<'_>> {
         self.columns.iter().enumerate().map(|(i, name)| {
             let mut c = GATKReportColumn::new(name, &self.formats[i], self.types[i]);
-            let format = &self.layout()[i];
-            c.columnFormat.width = format.width;
-            c.columnFormat.right = format.right;
+            c.columnFormat = self.layout()[i];
             c
         })
     }

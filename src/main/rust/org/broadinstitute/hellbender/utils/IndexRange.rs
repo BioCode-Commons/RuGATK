@@ -176,8 +176,10 @@ impl IndexRange {
             .wrapping_mul(31)
             .wrapping_add(self.to.get())
     }
-    /// GATK calls the default-locale JDK String.format("%d-%d", from, to).
+    /// Main.java sets Locale.US before String.format("%d-%d", from, to).
+    /// Both endpoints use signed decimal digits without padding or grouping,
+    /// including the current values left behind by a failed shift.
     pub fn toString(&self) -> Result<String, String> {
-        crate::genotype_math::format_range(self.from.get(), self.to.get())
+        Ok(format!("{}-{}", self.from.get(), self.to.get()))
     }
 }

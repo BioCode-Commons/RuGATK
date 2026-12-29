@@ -341,6 +341,19 @@ pub(crate) fn namedRequest(
     globalRequestFor(Some(name), args).or_else(|| toolHelp(name, args))
 }
 
+/// Library callers pass the tool name separately from the command arguments.
+#[cfg(feature = "jvm-free")]
+pub(crate) fn run_named<T: AsRef<std::ffi::OsStr>>(
+    name: &str,
+    args: &[T],
+    run: impl FnOnce(&[T]) -> ExitCode,
+) -> ExitCode {
+    match namedRequest(name, args) {
+        Some(status) => crate::variant_walker::native::report(status),
+        None => run(args),
+    }
+}
+
 #[cfg(feature = "jvm-free")]
 #[allow(non_snake_case)]
 fn globalRequestFor(

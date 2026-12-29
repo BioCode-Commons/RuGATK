@@ -25,7 +25,7 @@ use std::{
     process::ExitCode,
 };
 
-const DEFAULT_SHARD_RECORDS: i64 = 10_000_000;
+pub const DEFAULT_SHARD_RECORDS: i64 = 10_000_000;
 const RUNTIME: &str = "java.lang.RuntimeException";
 const OPTIONS: &[Spec<'static>] = &[
     Spec::new("input", "I", false, false).required(),

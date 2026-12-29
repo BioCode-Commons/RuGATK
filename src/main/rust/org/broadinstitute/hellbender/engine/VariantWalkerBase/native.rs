@@ -5,7 +5,7 @@ use crate::{
     failure::{Failure, HtsResult},
     feature_data_source_native::variant_track::FeatureDataSource,
     gatk_tool_native::sequences,
-    queryname_sam::{exception, getCommandLineWithPlugins, run_cli_with_setup},
+    queryname_sam::{exception, getCommandLineWithPlugins, run_with_usage},
     reference_context_native::ReferenceContext,
     required_interval_argument_collection::{checkIndex, resolveIntervals},
     sequence_dictionary_utils::validateDictionaries,
@@ -605,10 +605,19 @@ pub(crate) fn run_cli_with_plugins<T>(
     setup: impl FnOnce(&ParsedArguments<'_>) -> HtsResult<T>,
     execute: impl FnOnce(&ParsedArguments<'_>, T) -> HtsResult<()>,
 ) -> ExitCode {
+    crate::variant_walker::native::report(run_with_plugins(args, specific, setup, execute))
+}
+
+pub(crate) fn run_with_plugins<T>(
+    args: &[impl AsRef<OsStr>],
+    specific: &[Spec<'static>],
+    setup: impl FnOnce(&ParsedArguments<'_>) -> HtsResult<T>,
+    execute: impl FnOnce(&ParsedArguments<'_>, T) -> HtsResult<()>,
+) -> HtsResult<()> {
     let mut options = specific.to_vec();
     // Reference-dependent walkers may supply a required reference argument.
     options.extend(OPTIONS.iter().filter(|opt| !specific.iter().any(|s| s.name==opt.name)).copied());
-    run_cli_with_setup(args, &options, crate::gkl_bgzf::Level::Launcher, setup, |parsed, _, state| {
+    run_with_usage(args, &options, crate::gkl_bgzf::Level::Launcher, None, setup, |parsed, _, state| {
         crate::command_line_program_native::withVerbosity(parsed.get("verbosity"), || {
             for warning in &parsed.warnings {
                 eprintln!("WARN  NamedArgumentDefinition - {warning}");

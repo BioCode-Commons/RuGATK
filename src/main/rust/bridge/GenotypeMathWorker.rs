@@ -1,26 +1,12 @@
-//! RuGATK transport hosting the external Commons Math and JDK primitives used by genotyping.
-mod commons_binomial;
-#[path = "pinned_jvm.rs"]
-mod pinned_jvm;
-
-use jni::{
-    errors::{Error, Result as JniResult},
-    objects::{JObject, JString, JValue},
-    InitArgsBuilder, JNIEnv, JNIVersion, JavaVM,
-};
-use std::{
-    env,
-    io::{self, BufRead, Write},
-    path::PathBuf,
-};
-
-const COMMONS: &str = "org/apache/commons/math3/util/CombinatoricsUtils";
-const LOCK: &str = include_str!("commons-math3-3.5.sha256");
+//! The original line protocol, backed by the same Rust functions as the library.
+#[path = "genotype_math.rs"]
+mod genotype_math;
+use std::io::{self, BufRead, Write};
 
 enum Primitive {
     Binomial(i32, i32),
     ApproximateBinomial(i32, i32, i32, i32),
-    UnaryDouble(&'static str, &'static str, f64),
+    UnaryDouble(&'static str, f64),
     BinomialLog(i32, i32),
     FormatRange(i32, i32),
     FactorialLog(i32),
@@ -48,11 +34,11 @@ impl Primitive {
                 let value = f64::from_bits((u64::from(hi) << 32) | u64::from(lo));
                 match name {
                     "exp" => {
-                        Self::UnaryDouble("org/apache/commons/math3/util/FastMath", "exp", value)
+                        Self::UnaryDouble("exp", value)
                     }
-                    "log" => Self::UnaryDouble("java/lang/Math", "log", value),
-                    "floor" => Self::UnaryDouble("java/lang/Math", "floor", value),
-                    _ => Self::UnaryDouble("java/lang/Math", "ceil", value),
+                    "log" => Self::UnaryDouble("log", value),
+                    "floor" => Self::UnaryDouble("floor", value),
+                    _ => Self::UnaryDouble("ceil", value),
                 }
             }
             Some("binomialLog") => Self::BinomialLog(integer()?, integer()?),
@@ -67,138 +53,34 @@ impl Primitive {
         Ok(request)
     }
 
-    fn call(&self, env: &mut JNIEnv<'_>) -> JniResult<String> {
+    fn call(&self) -> Result<String, String> {
+        use genotype_math::*;
+        let bits = |x: f64| (x.to_bits() as i64).to_string();
         match *self {
-            Self::Binomial(n, k) => {
-                let result = commons_binomial::coefficient(env, n, k)?;
-                Ok(result.to_string())
+            Self::Binomial(n, k) => binomial(n, k).map(|value| value.to_string()),
+            Self::UnaryDouble(op, value) => unary_double(op, value).map(bits),
+            Self::BinomialLog(n, k) => binomial_log(n, k).map(bits),
+            Self::ApproximateBinomial(n, k, ploidy, count) => {
+                approximate_binomial_diagnostic(n, k, ploidy, count)
             }
-            Self::UnaryDouble(class, method, value) => {
-                let v = env
-                    .call_static_method(class, method, "(D)D", &[value.into()])?
-                    .d()?;
-                Ok((v.to_bits() as i64).to_string())
-            }
-            Self::BinomialLog(n, k) => {
-                let v = env
-                    .call_static_method(
-                        COMMONS,
-                        "binomialCoefficientLog",
-                        "(II)D",
-                        &[n.into(), k.into()],
-                    )?
-                    .d()?;
-                Ok((v.to_bits() as i64).to_string())
-            }
-            Self::ApproximateBinomial(n, k, ploidy, allele_count) => {
-                commons_binomial::diagnostic(env, n, k, ploidy, allele_count)
-            }
-            Self::FormatRange(from, to) => {
-                let args = env.new_object_array(2, "java/lang/Object", JObject::null())?;
-                for (idx, number) in [from, to].into_iter().enumerate() {
-                    let boxed = env
-                        .call_static_method(
-                            "java/lang/Integer",
-                            "valueOf",
-                            "(I)Ljava/lang/Integer;",
-                            &[number.into()],
-                        )?
-                        .l()?;
-                    env.set_object_array_element(&args, idx as i32, boxed)?;
-                }
-                let fmt = env.new_string("%d-%d")?;
-                let text = env
-                    .call_static_method(
-                        "java/lang/String",
-                        "format",
-                        "(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;",
-                        &[JValue::Object(&fmt), JValue::Object(&args)],
-                    )?
-                    .l()?;
-                java_string(env, text)
-            }
-            Self::FactorialLog(n) => {
-                let value = env
-                    .call_static_method(COMMONS, "factorialLog", "(I)D", &[n.into()])?
-                    .d()?;
-                Ok((value.to_bits() as i64).to_string())
-            }
-            Self::Log10E => {
-                let e = env.get_static_field("java/lang/Math", "E", "D")?.d()?;
-                let value = env
-                    .call_static_method("java/lang/Math", "log10", "(D)D", &[e.into()])?
-                    .d()?;
-                Ok((value.to_bits() as i64).to_string())
-            }
+            Self::FormatRange(from, to) => Ok(format!("{from}-{to}")),
+            Self::FactorialLog(n) if n < 0 => Err(format!(
+                "org.apache.commons.math3.exception.NotPositiveException: must have n >= 0 for n!, got n = {}",
+                grouped(n)
+            )),
+            Self::FactorialLog(n) => factorial_log(n as u32).map(bits),
+            Self::Log10E => log10_e().map(bits),
         }
     }
 }
 
-fn java_string(env: &mut JNIEnv<'_>, obj: JObject<'_>) -> JniResult<String> {
-    env.get_string(&JString::from(obj)).map(Into::into)
-}
-
-fn evaluate(env: &mut JNIEnv<'_>, line: &str) -> Result<String, String> {
-    let request = Primitive::parse(line)?;
-    env.with_local_frame(24, |env| {
-        let result = match request.call(env) {
-            Ok(value) => Ok(value),
-            Err(Error::JavaException) => {
-                let error = env.exception_occurred()?;
-                env.exception_clear()?;
-                let message = env
-                    .call_method(error, "toString", "()Ljava/lang/String;", &[])?
-                    .l()?;
-                Err(java_string(env, message)?)
-            }
-            Err(error) => Err(error.to_string()),
-        };
-        Ok::<_, Error>(result)
-    })
-    .map_err(|e| e.to_string())?
-}
-
 fn serve() -> Result<(), String> {
-    let dir = match env::var_os("RUGATK_COMMONS_MATH_DIR") {
-        Some(dir) => PathBuf::from(dir),
-        None => env::current_exe()
-            .map_err(|e| e.to_string())?
-            .parent()
-            .ok_or("cannot locate the genotype math helper directory")?
-            .to_path_buf(),
-    };
-    let classpath = pinned_jvm::verified_classpath(&dir, LOCK)?;
-    let option = format!("-Djava.class.path={classpath}");
-    let options = pinned_jvm::launcher_options(InitArgsBuilder::new().version(JNIVersion::V8))?
-        .option(&option)
-        .build()
-        .map_err(|e| e.to_string())?;
-    let vm = JavaVM::new(options).map_err(|e| e.to_string())?;
-    let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
-    let actual = env
-        .with_local_frame(8, |env| {
-            let key = env.new_string("java.class.path")?;
-            let value = env
-                .call_static_method(
-                    "java/lang/System",
-                    "getProperty",
-                    "(Ljava/lang/String;)Ljava/lang/String;",
-                    &[JValue::Object(&key)],
-                )?
-                .l()?;
-            java_string(env, value)
-        })
-        .map_err(|e| e.to_string())?;
-    if actual != classpath {
-        return Err("JVM classpath differs from the verified Commons Math classpath".into());
-    }
-    env.find_class(COMMONS).map_err(|e| e.to_string())?;
     let mut output = io::BufWriter::new(io::stdout().lock());
     writeln!(output, "READY")
         .and_then(|_| output.flush())
         .map_err(|e| e.to_string())?;
     for line in io::stdin().lock().lines() {
-        let reply = match evaluate(&mut env, &line.map_err(|e| e.to_string())?) {
+        let reply = match Primitive::parse(&line.map_err(|e| e.to_string())?).and_then(|op| op.call()) {
             Ok(value) => format!("OK {value}"),
             Err(error) => format!("ERR {}", error.replace(['\r', '\n'], " ")),
         };

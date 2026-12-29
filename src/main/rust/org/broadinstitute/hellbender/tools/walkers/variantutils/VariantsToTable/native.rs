@@ -553,6 +553,15 @@ fn execute(args: &ParsedArguments<'_>) -> HtsResult<()> {
     closed
 }
 
+pub(crate) fn run(args: &[String]) -> HtsResult<()> {
+    if let Some(status) = crate::main_program::namedRequest("VariantsToTable", args) {
+        return status;
+    }
+    crate::variant_walker_base_native::run_with_plugins(
+        args, OPTIONS, |_| Ok(()), |parsed, ()| execute(parsed),
+    )
+}
+
 pub fn run_os(args: &[impl AsRef<OsStr>]) -> ExitCode {
     run_cli(args, OPTIONS, execute)
 }

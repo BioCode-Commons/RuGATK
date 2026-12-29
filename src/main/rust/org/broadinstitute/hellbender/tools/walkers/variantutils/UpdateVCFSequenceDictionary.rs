@@ -1,5 +1,11 @@
 //! GATK UpdateVCFSequenceDictionary over original HTSJDK variant records and writers.
 use std::process::ExitCode;
+#[cfg(feature = "jvm-free")]
+pub fn run_cli_os(args: &[impl AsRef<std::ffi::OsStr>]) -> ExitCode {
+    crate::main_program::run_named("UpdateVCFSequenceDictionary", args, crate::update_vcf_sequence_dictionary_native::run_os)
+}
+
+#[cfg(not(feature = "jvm-free"))]
 pub fn run_cli_os(args: &[impl AsRef<std::ffi::OsStr>]) -> ExitCode {
     match crate::htsjdk_io::variant_command().and_then(|mut worker| {
         worker

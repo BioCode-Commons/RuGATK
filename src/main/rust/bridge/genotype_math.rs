@@ -1,149 +1,65 @@
-//! Reuse one external-library JVM in a Rust helper process per calling thread.
-#[cfg(not(feature = "jvm-free"))]
-use std::{
-    cell::RefCell,
-    env,
-    fmt::Write as _,
-    io::{self, BufRead, BufReader, Write},
-    path::PathBuf,
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
-};
+//! Numerical primitives shared by the library and the standalone text protocol.
 
-#[cfg(not(feature = "jvm-free"))]
-struct Session {
-    child: Child,
-    input: ChildStdin,
-    output: BufReader<ChildStdout>,
-}
-
-#[cfg(not(feature = "jvm-free"))]
-impl Session {
-    fn start() -> Result<Self, String> {
-        let worker = match env::var_os("RUGATK_GENOTYPE_MATH_BIN") {
-            Some(path) => PathBuf::from(path),
-            None => env::current_exe()
-                .map_err(|e| format!("Cannot locate genotype math helper: {e}"))?
-                .with_file_name(format!("gatk-genotype-math{}", env::consts::EXE_SUFFIX)),
-        };
-        let mut child = Command::new(&worker)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .map_err(|e| {
-                format!(
-                    "Cannot start genotype math helper {}: {e}",
-                    worker.display()
-                )
-            })?;
-        let input = child.stdin.take().expect("piped helper stdin");
-        let output = BufReader::new(child.stdout.take().expect("piped helper stdout"));
-        let mut session = Self {
-            child,
-            input,
-            output,
-        };
-        let mut reply = String::new();
-        session
-            .output
-            .read_line(&mut reply)
-            .map_err(|e| e.to_string())?;
-        if reply.trim_end_matches(['\r', '\n']) == "READY" {
-            Ok(session)
-        } else {
-            Err(format!(
-                "Cannot initialize genotype math helper: {}",
-                reply
-                    .trim_end()
-                    .strip_prefix("ERR ")
-                    .unwrap_or("missing startup response")
-            ))
-        }
-    }
-
-    fn evaluate(&mut self, request: &str) -> io::Result<Result<String, String>> {
-        self.input.write_all(request.as_bytes())?;
-        self.input.flush()?;
-        let mut reply = String::new();
-        self.output.read_line(&mut reply)?;
-        if !reply.ends_with('\n') {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "incomplete genotype math response",
-            ));
-        }
-        let line = reply.trim_end_matches(['\r', '\n']);
-        if let Some(message) = line.strip_prefix("ERR ") {
-            return Ok(Err(message.to_owned()));
-        }
-        let result = line.strip_prefix("OK ").map(str::to_owned).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "invalid genotype math response")
-        })?;
-        Ok(Ok(result))
-    }
-}
-
-#[cfg(not(feature = "jvm-free"))]
-impl Drop for Session {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-#[cfg(not(feature = "jvm-free"))]
-thread_local! {
-    static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
-}
-
-#[cfg(feature = "jvm-free")]
-fn evaluate(command: &str, _: impl IntoIterator<Item = i32>) -> Result<String, String> {
-    Err(format!("Genotype math operation {command} is not available in the JVM-free build"))
-}
-
-#[cfg(not(feature = "jvm-free"))]
-fn evaluate(command: &str, args: impl IntoIterator<Item = i32>) -> Result<String, String> {
-    let mut request = command.to_owned();
-    for value in args {
-        write!(request, " {value}").expect("writing to String");
-    }
-    request.push('\n');
-    SESSION.with_borrow_mut(|slot| {
-        if slot.is_none() {
-            *slot = Some(Session::start()?);
-        }
-        match slot
-            .as_mut()
-            .expect("initialized session")
-            .evaluate(&request)
-        {
-            Ok(response) => response,
-            Err(error) => {
-                // A truncated or malformed reply makes this stream unusable for later calls.
-                *slot = None;
-                Err(format!(
-                    "Genotype math adapter communication failed: {error}"
-                ))
-            }
-        }
-    })
+/// SSE is part of the x86-64 ABI. Use the same estimate as the Java 17
+/// x86 log10 range reduction, which can differ from a rounded division.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub fn reciprocal_estimate(mantissa: f32) -> f32 {
+    use std::arch::x86_64::{_mm_cvtss_f32, _mm_rcp_ss, _mm_set_ss};
+    // SAFETY: x86-64 guarantees SSE. These instructions access registers only.
+    unsafe { _mm_cvtss_f32(_mm_rcp_ss(_mm_set_ss(mantissa))) }
 }
 
 pub(crate) fn java_int(value: u32) -> Result<i32, String> {
     i32::try_from(value).map_err(|_| "argument exceeds the Java int range".into())
 }
 
-fn integer(command: &str, args: impl IntoIterator<Item = i32>) -> Result<i64, String> {
-    evaluate(command, args)?
-        .parse()
-        .map_err(|_| "invalid integer from genotype math adapter".into())
+fn negative_k_result(n: i32, k: i32) -> Option<i64> {
+    // The Commons Math 3.5 worker checks n >= k and n >= 0 only. For
+    // negative k its k == n - 1 shortcut precedes the empty product.
+    if n >= 0 && k < 0 {
+        Some(if k == n - 1 { 0 } else { 1 })
+    } else {
+        None
+    }
+}
+
+// Commons Math's MessageFormat groups integers in the US locale.
+pub(crate) fn grouped(value: i32) -> String {
+    let mut text = value.to_string();
+    let mut i = text.len();
+    while i > 3 + usize::from(value < 0) {
+        i -= 3;
+        text.insert(i, ',');
+    }
+    text
+}
+
+fn binomial_error(n: i32, k: i32, error: commons_math::error::MathError) -> String {
+    // checkBinomial checks k > n first, including when n is negative.
+    if k > n {
+        format!(
+            "org.apache.commons.math3.exception.NumberIsTooLargeException: must have n >= k for binomial coefficient (n, k), got k = {}, n = {}",
+            grouped(k), grouped(n)
+        )
+    } else if n < 0 {
+        format!(
+            "org.apache.commons.math3.exception.NotPositiveException: must have n >= 0 for binomial coefficient (n, k), got n = {}",
+            grouped(n)
+        )
+    } else if error == commons_math::error::MathError::Overflow {
+        "org.apache.commons.math3.exception.MathArithmeticException: arithmetic exception".into()
+    } else {
+        format!("binomialCoefficient({n}, {k}): {error:?}")
+    }
 }
 
 pub(crate) fn binomial(n: i32, k: i32) -> Result<i64, String> {
-    #[cfg(feature = "jvm-free")]
-    return commons_math::combinatorics::binomial_coefficient(n, k)
-        .map_err(|e| format!("binomialCoefficient({n}, {k}): {e:?}"));
-    #[cfg(not(feature = "jvm-free"))]
-    integer("binomial", [n, k])
+    if let Some(value) = negative_k_result(n, k) {
+        return Ok(value);
+    }
+    commons_math::combinatorics::binomial_coefficient(n, k)
+        .map_err(|e| binomial_error(n, k, e))
 }
 
 pub(crate) fn approximate_binomial_diagnostic(
@@ -152,23 +68,53 @@ pub(crate) fn approximate_binomial_diagnostic(
     ploidy: i32,
     allele_count: i32,
 ) -> Result<String, String> {
-    evaluate("approx", [n, k, ploidy, allele_count])
+    use rupicard_jdk::java::util::formatter::DoubleFormat;
+    let value = match negative_k_result(n, k) {
+        Some(v) => v as f64,
+        None => commons_math::combinatorics::binomial_coefficient_double(n, k)
+            .map_err(|e| binomial_error(n, k, e))?,
+    };
+    // Formatter rounds the Java decimal representation, including numbers above 2^53.
+    let count = DoubleFormat::parse("%.0f")
+        .and_then(|fmt| fmt.format(value))
+        .map_err(|e| format!("{}: {}", e.class, e.message))?;
+    Ok(format!(
+        "the number of genotypes is too large for ploidy {ploidy} and {allele_count} alleles: approx. {count}"
+    ))
 }
 
 pub(crate) fn factorial_log(n: u32) -> Result<f64, String> {
-    integer("factorialLog", [java_int(n)?]).map(|bits| f64::from_bits(bits as u64))
+    // The worker accepts only nonnegative Java ints, even though the Rust API takes u32.
+    java_int(n)?;
+    Ok(commons_math::combinatorics::factorial_log(n))
 }
 
 pub(crate) fn log10_e() -> Result<f64, String> {
-    integer("log10E", []).map(|bits| f64::from_bits(bits as u64))
+    // MathUtils.LOG10_E uses Math.log10(Math.E). A reciprocal of rounded ln(10) differs.
+    Ok(std::f64::consts::LOG10_E)
 }
 
-/// Carry a double argument without rounding through the numeric worker's integer protocol.
 pub(crate) fn unary_double(name: &str, value: f64) -> Result<f64, String> {
-    let bits = value.to_bits();
-    integer(name, [(bits >> 32) as i32, bits as i32]).map(|bits| f64::from_bits(bits as u64))
+    use rupicard_jdk::java::lang::math;
+    match name {
+        "exp" => Ok(commons_math::special::fast_exp_35(value)),
+        #[cfg(target_arch = "x86_64")]
+        "log" => Ok(math::log_with_reciprocal(
+            value,
+            reciprocal_estimate,
+        )),
+        #[cfg(not(target_arch = "x86_64"))]
+        "log" => Ok(value.ln()),
+        "floor" => Ok(math::floor_f64(value)),
+        "ceil" => Ok(math::ceil_f64(value)),
+        _ => Err("unknown genotype math operation".into()),
+    }
 }
 
 pub(crate) fn binomial_log(n: i32, k: i32) -> Result<f64, String> {
-    integer("binomialLog", [n, k]).map(|bits| f64::from_bits(bits as u64))
+    if let Some(value) = negative_k_result(n, k) {
+        return Ok(if value == 0 { f64::NEG_INFINITY } else { 0.0 });
+    }
+    commons_math::combinatorics::binomial_coefficient_log(n, k)
+        .map_err(|e| binomial_error(n, k, e))
 }

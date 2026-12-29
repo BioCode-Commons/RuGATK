@@ -1,6 +1,25 @@
 //! Project selected GATK site and genotype fields from decoded HTSJDK records.
-use std::process::{ExitCode, ExitStatus};
+use std::process::ExitCode;
+#[cfg(not(feature = "jvm-free"))]
+use std::process::ExitStatus;
 
+#[cfg(feature = "jvm-free")]
+pub fn run(args: &[String]) -> Result<(), String> {
+    let result = crate::variants_to_table_native::run(args);
+    let code = result.as_ref().err().map(|failure| failure.0);
+    let _ = crate::variant_walker::native::report(result);
+    match code {
+        None | Some(0) => Ok(()),
+        Some(status) => Err(format!("VariantsToTable exited with exit status: {status}")),
+    }
+}
+
+#[cfg(feature = "jvm-free")]
+pub fn run_cli(args: &[String]) -> ExitCode {
+    crate::variant_walker::native::report(crate::variants_to_table_native::run(args))
+}
+
+#[cfg(not(feature = "jvm-free"))]
 fn launch(args: &[String]) -> Result<ExitStatus, String> {
     crate::htsjdk_io::variant_command()?
         .arg("VariantsToTable")
@@ -8,6 +27,7 @@ fn launch(args: &[String]) -> Result<ExitStatus, String> {
         .status()
         .map_err(|e| format!("Cannot start the variant reader: {e}"))
 }
+#[cfg(not(feature = "jvm-free"))]
 pub fn run(args: &[String]) -> Result<(), String> {
     let status = launch(args)?;
     if status.success() {
@@ -16,6 +36,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         Err(format!("VariantsToTable exited with {status}"))
     }
 }
+#[cfg(not(feature = "jvm-free"))]
 pub fn run_cli(args: &[String]) -> ExitCode {
     match launch(args) {
         Ok(status) => ExitCode::from(

@@ -19,9 +19,7 @@
 import sys
 from subprocess import check_call, CalledProcessError, call
 import os
-import hashlib
 import signal
-import re
 
 script = os.path.dirname(os.path.realpath(__file__))
 
@@ -291,12 +289,17 @@ def getJarFromEnv(envVariableName):
 
     return None
 
+def jarNamePattern(jarPrefix, jarSuffix):
+    import re
+    return re.compile("^" + jarPrefix + ".*" + jarSuffix + "$")
+
+
 def getNewestJarInDir(dir, jarSuffix, jarPrefix):
     if not os.path.exists(dir):
         return None
 
     dirContents = os.listdir(dir)
-    jarPattern = re.compile("^" + jarPrefix + ".*" + jarSuffix + "$")
+    jarPattern = jarNamePattern(jarPrefix, jarSuffix)
     jars = [f for f in dirContents if jarPattern.match(f)]
     if len(jars) != 0:
         newestJar = max(jars, key=lambda x: os.stat(dir + "/" + x).st_mtime)
@@ -305,6 +308,7 @@ def getNewestJarInDir(dir, jarSuffix, jarPrefix):
     return None
 
 def md5(file):
+    import hashlib
     hash = hashlib.md5()
     with open(file, "rb") as f:
         for chunk in iter(lambda: f.read(4096), b""):
@@ -353,33 +357,64 @@ def cacheJarOnGCS(jar, dryRun):
             return jar
 
 
-def isStandaloneInstall(executable):
+def hasInstalledJar(directory, pattern):
+    # Mixed installations use the original selection rules. Leave timestamps
+    # and selection of the newest matching jar to that backend.
+    try:
+        with os.scandir(directory) as entries:
+            return any(pattern.match(entry.name) for entry in entries)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        # An inaccessible directory cannot rule out a compatibility install.
+        return True
+
+
+def isStandaloneInstall(executable, sparkRunner=None):
+    if sparkRunner not in (None, "LOCAL", "SPARK", "GCS"):
+        return False  # Preserve the launcher's invalid runner diagnostic.
+    if GATK_LOCAL_JAR_ENV_VARIABLE in os.environ or "RUGATK_ANNOTATIONS_DIR" in os.environ:
+        return False
+    distributed = sparkRunner in ("SPARK", "GCS")
+    if distributed and GATK_SPARK_JAR_ENV_VARIABLE in os.environ:
+        return False
     if not os.path.isfile(executable) or not os.access(executable, os.X_OK):
         return False
-    if any(name in os.environ for name in (GATK_LOCAL_JAR_ENV_VARIABLE, "RUGATK_BIN", "RUGATK_ANNOTATIONS_DIR")):
-        return False
+    override = os.environ.get("RUGATK_BIN")
+    if override is not None:
+        # Resolve a bare command as subprocess would, not relative to cwd.
+        # An unrelated override may name an existing JNI installation.
+        from shutil import which
+        resolved = which(override)
+        try:
+            if not resolved or not os.path.samefile(resolved, executable):
+                return False
+        except OSError:
+            return False
     if os.path.exists(GATK_RUN_SCRIPT) or os.path.isfile(os.path.join(script, "target", "release", "gatk-rs")):
         return False
-    if getNewestJarInDir(os.path.join(script, "target", "annotations"), ".jar", projectName):
+    if hasInstalledJar(os.path.join(script, "target", "annotations"), jarNamePattern(projectName, ".jar")):
         return False
-    return not any(getNewestJarInDir(path, "local.jar", projectName) for path in (script, BIN_PATH))
+    # A local jar still marks a mixed installation when its Spark jar is
+    # missing. Keep the compatibility launcher's diagnostics in that case.
+    pattern = jarNamePattern(projectName, "(?:local|spark).jar" if distributed else "local.jar")
+    return not any(hasInstalledJar(path, pattern) for path in (script, BIN_PATH))
 
 
 def runGATK(sparkRunner, suppliedSparkSubmitCommand, dryrun, gatkArgs, sparkArgs, javaOptions, debugPort, debugSuspend, native=None):
     backend = os.environ.get("RUGATK_BACKEND")
     standalone = os.path.join(script, "target", "jvm-free", "release", "gatk-rs")
-    if (backend is None and native is None and sparkRunner in (None, "LOCAL")
-            and not suppliedSparkSubmitCommand and not sparkArgs and javaOptions is None
-            and debugPort is None and not debugSuspend and isStandaloneInstall(standalone)):
-        backend = "jvm-free"
-    if backend == "jvm-free":
-        if sparkRunner not in (None, "LOCAL") or suppliedSparkSubmitCommand or sparkArgs:
+    # Select the backend before validating launcher-only arguments. Supplying
+    # a JVM flag cannot make a standalone installation launch Java.
+    if backend == "jvm-free" or (backend is None and native is None
+                                 and isStandaloneInstall(standalone, sparkRunner)):
+        if sparkRunner not in (None, "LOCAL") or suppliedSparkSubmitCommand is not None or sparkArgs:
             raise GATKLaunchException("Spark is unavailable with the jvm-free backend")
         if javaOptions is not None or debugPort is not None or debugSuspend:
             raise GATKLaunchException("JVM options are unavailable with the jvm-free backend")
-        executable = os.environ.get("RUGATK_BIN", standalone)
+        executable = os.environ.get("RUGATK_BIN", standalone) if backend == "jvm-free" else standalone
         try:
-            runCommand([executable] + gatkArgs, dryrun)
+            runCommand([executable] + gatkArgs, dryrun, standalone=True)
         except OSError as error:
             raise GATKLaunchException("Could not start the JVM-free RuGATK executable: " + str(error))
         return
@@ -531,7 +566,7 @@ def runGATK(sparkRunner, suppliedSparkSubmitCommand, dryrun, gatkArgs, sparkArgs
     else:
         raise GATKLaunchException("Value: " + sparkRunner + " is not a valid value for --spark-runner.  Choose one of LOCAL, SPARK, GCS")
 
-def runCommand(cmd, dryrun, environment=None):
+def runCommand(cmd, dryrun, environment=None, standalone=False):
     if dryrun:
         print("\nDry run:\n")
 
@@ -547,6 +582,11 @@ def runCommand(cmd, dryrun, environment=None):
         sys.stderr.write("    " + " ".join(cmd)+"\n")
         gatk_env = (os.environ if environment is None else environment).copy()
         gatk_env["SUPPRESS_GCLOUD_CREDS_WARNING"] = "true"
+        if standalone:
+            # A misplaced compatibility binary must refuse this request
+            # instead of starting a JVM. Keep the caller's environment intact.
+            gatk_env["RUGATK_BACKEND"] = "jvm-free"
+            gatk_env.pop("RUGATK_LAUNCHER_JVM_OPTIONS", None)
         check_call(cmd, env=gatk_env)
 
 def getSplitArgs(args):

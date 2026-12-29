@@ -1,7 +1,7 @@
 //! Native implementations mapped to the matching GATK source package paths.
-#[cfg(all(feature="rust-import",any(feature="genotype-jni",feature="htsjdk-jni",feature="jdk-math")))]
+#[cfg(all(feature="rust-import",any(feature="htsjdk-jni",feature="jdk-math")))]
 compile_error!("Build rust-import in isolation using --no-default-features");
-#[cfg(all(feature = "jvm-free", any(feature = "genotype-jni", feature = "htsjdk-jni", feature = "jdk-math")))]
+#[cfg(all(feature = "jvm-free", any(feature = "htsjdk-jni", feature = "jdk-math")))]
 compile_error!("Use --no-default-features --features jvm-free without JNI features");
 #[path = "org/broadinstitute/hellbender/tools/walkers/bqsr/BaseRecalibrator.rs"]
 pub mod base_recalibrator;
@@ -1331,9 +1331,21 @@ pub(crate) mod feature_cache;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/DumpTabixIndex.rs"]
 pub mod dump_tabix_index;
+#[cfg(feature = "jvm-free")]
+pub mod dump_tabix_index {
+    pub fn run_os(args: &[std::ffi::OsString]) -> std::process::ExitCode {
+        crate::main_program::run_named("DumpTabixIndex", args, crate::dump_tabix_index_native::run_os)
+    }
+}
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/PrintFileDiagnostics.rs"]
 pub mod print_file_diagnostics;
+#[cfg(feature = "jvm-free")]
+pub mod print_file_diagnostics {
+    pub fn run_os(args: &[std::ffi::OsString]) -> std::process::ExitCode {
+        crate::main_program::run_named("PrintFileDiagnostics", args, crate::print_file_diagnostics_native::run_os)
+    }
+}
 #[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 #[path = "org/broadinstitute/hellbender/tools/PrintBGZFBlockInformation.rs"]
 pub mod print_bgzf_block_information;
@@ -1970,6 +1982,12 @@ pub mod fisher_strand;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/contamination/GatherPileupSummaries.rs"]
 pub mod gather_pileup_summaries;
+#[cfg(feature = "jvm-free")]
+pub mod gather_pileup_summaries {
+    pub fn run_os(args: &[impl AsRef<std::ffi::OsStr>]) -> std::process::ExitCode {
+        crate::main_program::run_named("GatherPileupSummaries", args, crate::gather_pileup_summaries_native::run_os)
+    }
+}
 
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/contamination/PileupSummary.rs"]
@@ -2388,6 +2406,13 @@ mod barclay_scalar;
 #[cfg(feature = "htsjdk-jni")]
 #[path = "org/broadinstitute/hellbender/tools/SplitCRAM.rs"]
 pub mod split_cram;
+#[cfg(feature = "jvm-free")]
+pub mod split_cram {
+    pub use crate::split_cram_native::DEFAULT_SHARD_RECORDS;
+    pub fn run_os(args: &[std::ffi::OsString]) -> std::process::ExitCode {
+        crate::main_program::run_named("SplitCRAM", args, crate::split_cram_native::run_os)
+    }
+}
 
 #[path = "org/broadinstitute/hellbender/tools/walkers/mutect/filtering/BaseQualityFilter.rs"]
 pub mod base_quality_filter;
@@ -2631,6 +2656,12 @@ pub mod variant_filtration;
 #[cfg(feature="htsjdk-jni")]
 #[path="org/broadinstitute/hellbender/tools/walkers/vqsr/GatherTranches.rs"]
 pub mod gather_tranches;
+#[cfg(feature = "jvm-free")]
+pub mod gather_tranches {
+    pub fn run_os(args: &[impl AsRef<std::ffi::OsStr>]) -> std::process::ExitCode {
+        crate::main_program::run_named("GatherTranches", args, crate::gather_tranches_native::run_os)
+    }
+}
 
 #[cfg(feature = "jvm-free")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/vqsr/GatherTranches/native.rs"]

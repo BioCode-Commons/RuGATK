@@ -44,15 +44,8 @@ pub struct Log10Math {
     pub factorialLog: fn(u32) -> f64,
 }
 
-/// SSE is part of the x86-64 ABI. Use the same estimate as the Java 17
-/// x86 log10 range reduction, which can differ from a rounded division.
 #[cfg(target_arch = "x86_64")]
-#[inline]
-pub fn reciprocalEstimate(mantissa: f32) -> f32 {
-    use std::arch::x86_64::{_mm_cvtss_f32, _mm_rcp_ss, _mm_set_ss};
-    // SAFETY: x86-64 guarantees SSE. These instructions access registers only.
-    unsafe { _mm_cvtss_f32(_mm_rcp_ss(_mm_set_ss(mantissa))) }
-}
+pub use crate::genotype_math::reciprocal_estimate as reciprocalEstimate;
 
 // 10^-16 is strictly below half an ulp at 1 (2^-53), even allowing one
 // ulp of error in pow. The running sum starts at 1 and can only grow.

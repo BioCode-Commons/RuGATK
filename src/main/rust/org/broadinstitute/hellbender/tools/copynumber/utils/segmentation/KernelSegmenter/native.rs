@@ -1,29 +1,38 @@
 //! KernelSegmenter.java, native matrix construction for arbitrary observations.
 #![allow(non_snake_case)]
-use super::{
-    calculateKernelApproximationDiagonal, findChangepointCandidates, selectChangepoints, Matrix,
-    EPSILON, RANDOM_SEED,
-};
+use super::{Matrix, EPSILON, RANDOM_SEED};
+#[cfg(feature = "jvm-free")]
+use super::{calculateKernelApproximationDiagonal, findChangepointCandidates, selectChangepoints};
 use crate::{copy_number_argument_validation_utils::illegalArgument, failure::HtsResult};
 use commons_math::linear::SingularValueDecomposition;
 use rupicard_jdk::java::util::random::Random;
+#[cfg(feature = "jvm-free")]
 use std::cmp::Ordering;
 
+#[cfg(feature = "jvm-free")]
 pub(super) use crate::copy_ratio_segment::doubleStreamSum as stream_sum;
 
+#[cfg(feature = "jvm-free")]
 pub(crate) fn double_cmp(a: f64, b: f64) -> Ordering {
     // Java Double.compare makes all NaNs equal, after positive infinity.
     let canonical = |x: f64| if x.is_nan() { f64::NAN } else { x };
     canonical(a).total_cmp(&canonical(b))
 }
 
-fn calculateReducedObservationMatrix<T>(
-    rng: &mut Random,
+/// Use the same reduction order in both backends. Only the progress
+/// callback needs the caller's logging context.
+pub(super) fn calculateReducedObservationMatrix<T>(
     data: &[T],
     kernel: impl Fn(&T, &T) -> f64,
     dimension: usize,
+    mut report: impl FnMut(&str, std::fmt::Arguments<'_>) -> HtsResult<()>,
 ) -> HtsResult<Matrix> {
+    if dimension > data.len() {
+        report("warn", format_args!("Specified dimension of the kernel approximation ({dimension}) exceeds the number of data points ({}) to segment; using all data points to calculate kernel matrix.", data.len()))?;
+    }
     let p = dimension.min(data.len());
+    report("debug", format_args!("Subsampling {p} points from data to find kernel approximation..."))?;
+    let mut rng = Random::new(RANDOM_SEED);
     let n = i32::try_from(data.len()).map_err(illegalArgument)?;
     let mut sample = Vec::with_capacity(p);
     if p == data.len() {
@@ -36,6 +45,7 @@ fn calculateReducedObservationMatrix<T>(
             sample.push(&data[i as usize]);
         }
     }
+    report("debug", format_args!("Calculating kernel matrix of subsampled data ({p} x {p})..."))?;
     let mut symmetric = vec![vec![0.; p]; p];
     for i in 0..p {
         for j in 0..=i {
@@ -44,7 +54,9 @@ fn calculateReducedObservationMatrix<T>(
             symmetric[j][i] = k;
         }
     }
+    report("debug", format_args!("Performing SVD of kernel matrix of subsampled data ({p} x {p})..."))?;
     let svd = SingularValueDecomposition::new(symmetric).map_err(illegalArgument)?;
+    report("debug", format_args!("Calculating reduced observation matrix ({} x {p})...", data.len()))?;
     let inverse = svd
         .getSingularValues()
         .iter()
@@ -70,6 +82,7 @@ fn calculateReducedObservationMatrix<T>(
     Ok(Matrix { values, columns: p })
 }
 
+#[cfg(feature = "jvm-free")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn findChangepoints<T>(
     data: &[T],
@@ -110,8 +123,7 @@ pub(crate) fn findChangepoints<T>(
     if max == 0 || data.is_empty() {
         return Ok(Vec::new());
     }
-    let mut rng = Random::new(RANDOM_SEED);
-    let z = calculateReducedObservationMatrix(&mut rng, data, kernel, dimension)?;
+    let z = calculateReducedObservationMatrix(data, kernel, dimension, |_, _| Ok(()))?;
     let diagonal = calculateKernelApproximationDiagonal(&z);
     let candidates = findChangepointCandidates(&z, &diagonal, max, windows)?;
     let mut selected = selectChangepoints(candidates, max, linear, logLinear, &z, &diagonal)?;

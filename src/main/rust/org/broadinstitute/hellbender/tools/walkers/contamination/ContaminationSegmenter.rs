@@ -235,15 +235,7 @@ fn findContigSegments(
     Ok(spans)
 }
 
-fn kernel(env: &mut JNIEnv, left: &[f64], right: &[f64]) -> HtsResult<Vec<f64>> {
-    let exponents = left
-        .iter()
-        .flat_map(|a| {
-            right.iter().map(move |b| {
-                let diff = a - b;
-                -(diff * diff) / (2. * 0.025)
-            })
-        })
-        .collect::<Vec<_>>();
-    api::transform(env, "exponentials", &exponents)
+fn kernel(a: &f64, b: &f64) -> f64 {
+    let diff = a - b;
+    commons_math::special::fast_exp_35(-(diff * diff) / (2. * 0.025))
 }

@@ -28,32 +28,6 @@ pub(crate) fn strings<'j, 'a>(
     }
     Ok(out)
 }
-pub(crate) fn transform(env: &mut JNIEnv, method: &str, values: &[f64]) -> HtsResult<Vec<f64>> {
-    use jni::signature::{Primitive, ReturnType};
-    let (owner, name) = match method {
-        "logarithms" => ("java/lang/Math", "log"),
-        "exponentials" => ("org/apache/commons/math3/util/FastMath", "exp"),
-        _ => return Err("Unknown contamination transform".into()),
-    };
-    let class = env.find_class(owner)?;
-    let class = env.auto_local(class);
-    let id = env.get_static_method_id(&*class, name, "(D)D")?;
-    values
-        .iter()
-        .map(|&x| {
-            // SAFETY: the retained class and static method above have signature (D)D.
-            let result = unsafe {
-                env.call_static_method_unchecked(
-                    &*class,
-                    id,
-                    ReturnType::Primitive(Primitive::Double),
-                    &[jni::sys::jvalue { d: x }],
-                )?
-            };
-            Ok(result.d()?)
-        })
-        .collect()
-}
 pub(crate) fn evaluate(
     env: &mut JNIEnv,
     stat: &str,

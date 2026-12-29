@@ -8,14 +8,10 @@ use crate::{
     reference_types::{Failure, HtsResult},
 };
 #[cfg(feature = "htsjdk-jni")]
-use jni::{
-    objects::{JDoubleArray, JObject},
-    JNIEnv,
-};
+use jni::JNIEnv;
 
 #[cfg(feature = "jvm-free")]
 use crate::failure::{Failure, HtsResult};
-#[cfg(feature = "jvm-free")]
 #[path = "KernelSegmenter/native.rs"]
 mod native;
 #[cfg(feature = "jvm-free")]
@@ -29,7 +25,7 @@ const LOGGER: &str =
 const RANDOM_SEED: i64 = 1216;
 const EPSILON: f64 = 1e-10;
 #[cfg(feature = "htsjdk-jni")]
-type Kernel = fn(&mut JNIEnv, &[f64], &[f64]) -> HtsResult<Vec<f64>>;
+type Kernel = fn(&f64, &f64) -> f64;
 
 struct Matrix {
     values: Vec<f64>,
@@ -44,152 +40,6 @@ impl Matrix {
     }
 }
 
-#[cfg(feature = "htsjdk-jni")]
-fn matrix<'j>(env: &mut JNIEnv<'j>, values: &[f64], width: usize) -> HtsResult<JObject<'j>> {
-    let rows = env.new_object_array((values.len() / width) as i32, "[D", JObject::null())?;
-    for (i, row) in values.chunks_exact(width).enumerate() {
-        let data = env.auto_local(api::doubles(env, row)?);
-        env.set_object_array_element(&rows, i as i32, &data)?;
-    }
-    Ok(env.new_object(
-        "org/apache/commons/math3/linear/Array2DRowRealMatrix",
-        "([[DZ)V",
-        &[(&rows).into(), false.into()],
-    )?)
-}
-
-#[cfg(feature = "htsjdk-jni")]
-fn appendRows(env: &mut JNIEnv, matrix: &JObject, values: &mut Vec<f64>) -> HtsResult<()> {
-    let height = env
-        .call_method(matrix, "getRowDimension", "()I", &[])?
-        .i()?;
-    let width = env
-        .call_method(matrix, "getColumnDimension", "()I", &[])?
-        .i()? as usize;
-    for i in 0..height {
-        let row = env
-            .call_method(matrix, "getRow", "(I)[D", &[i.into()])?
-            .l()?;
-        let row = env.auto_local(JDoubleArray::from(row));
-        let offset = values.len();
-        values.resize(offset + width, 0.);
-        env.get_double_array_region(&row, 0, &mut values[offset..])?;
-    }
-    Ok(())
-}
-
-#[cfg(feature = "htsjdk-jni")]
-fn calculateReducedObservationMatrix(
-    env: &mut JNIEnv,
-    data: &[f64],
-    kernel: Kernel,
-    dimension: usize,
-) -> HtsResult<Matrix> {
-    if dimension > data.len() {
-        log(env,LOGGER,"warn",&format!("Specified dimension of the kernel approximation ({dimension}) exceeds the number of data points ({}) to segment; using all data points to calculate kernel matrix.",data.len()))?;
-    }
-    let p = dimension.min(data.len());
-    log(
-        env,
-        LOGGER,
-        "debug",
-        &format!("Subsampling {p} points from data to find kernel approximation..."),
-    )?;
-    let seed = env.new_object("java/util/Random", "(J)V", &[RANDOM_SEED.into()])?;
-    let rng = env
-        .call_static_method(
-            "org/apache/commons/math3/random/RandomGeneratorFactory",
-            "createRandomGenerator",
-            "(Ljava/util/Random;)Lorg/apache/commons/math3/random/RandomGenerator;",
-            &[(&seed).into()],
-        )?
-        .l()?;
-    let sample = if p == data.len() {
-        data.to_vec()
-    } else {
-        let mut sample = Vec::with_capacity(p);
-        for _ in 0..p {
-            let i = env
-                .call_method(&rng, "nextInt", "(I)I", &[(data.len() as i32).into()])?
-                .i()?;
-            sample.push(data[i as usize]);
-        }
-        sample
-    };
-    log(
-        env,
-        LOGGER,
-        "debug",
-        &format!("Calculating kernel matrix of subsampled data ({p} x {p})..."),
-    )?;
-    let mut symmetric = vec![0.; p * p];
-    for i in 0..p {
-        let row = kernel(env, &sample[i..i + 1], &sample[..=i])?;
-        for (j, &value) in row.iter().enumerate() {
-            symmetric[i * p + j] = value;
-            symmetric[j * p + i] = value;
-        }
-    }
-    log(
-        env,
-        LOGGER,
-        "debug",
-        &format!("Performing SVD of kernel matrix of subsampled data ({p} x {p})..."),
-    )?;
-    let subKernelMatrix = matrix(env, &symmetric, p)?;
-    let svd = env.new_object(
-        "org/apache/commons/math3/linear/SingularValueDecomposition",
-        "(Lorg/apache/commons/math3/linear/RealMatrix;)V",
-        &[(&subKernelMatrix).into()],
-    )?;
-    log(
-        env,
-        LOGGER,
-        "debug",
-        &format!(
-            "Calculating reduced observation matrix ({} x {p})...",
-            data.len()
-        ),
-    )?;
-    let s = env
-        .call_method(&svd, "getSingularValues", "()[D", &[])?
-        .l()?;
-    let invSqrtSingularValues = api::read_doubles(env, s)?
-        .into_iter()
-        .map(|v| 1.0 / (v.sqrt() + EPSILON))
-        .collect::<Vec<_>>();
-    let u = env
-        .call_method(
-            &svd,
-            "getU",
-            "()Lorg/apache/commons/math3/linear/RealMatrix;",
-            &[],
-        )?
-        .l()?;
-    let mut subKernelU = Vec::with_capacity(p * p);
-    appendRows(env, &u, &mut subKernelU)?;
-    for row in subKernelU.chunks_exact_mut(p) {
-        for (v, scale) in row.iter_mut().zip(&invSqrtSingularValues) {
-            *v *= scale;
-        }
-    }
-    let subKernelU = matrix(env, &subKernelU, p)?;
-    let mut values = Vec::with_capacity(data.len() * p);
-    // Each output row has the same reduction order in Commons Math. Bound the Java
-    // transport buffers independently of the number of loci on this contig.
-    for rows in data.chunks(512) {
-        env.with_local_frame(8, |env| -> HtsResult<()> {
-            let block = kernel(env, rows, &sample)?;
-            let block = matrix(env, &block, p)?;
-            let product = env.call_method(
-                &block, "multiply", "(Lorg/apache/commons/math3/linear/RealMatrix;)Lorg/apache/commons/math3/linear/RealMatrix;",
-                &[(&subKernelU).into()])?.l()?;
-            appendRows(env, &product, &mut values)?;
-            Ok(())
-        })?;
-    }
-    Ok(Matrix { values, columns: p })
-}
 fn calculateKernelApproximationDiagonal(z: &Matrix) -> Vec<f64> {
     // Commons Math ArrayRealVector.getNorm accumulates squares in encounter order.
     z.values
@@ -337,16 +187,11 @@ fn selectChangepoints(
 ) -> HtsResult<Vec<usize>> {
     let n = z.height();
     #[cfg(feature = "htsjdk-jni")]
-    let logs = api::transform(
-        env,
-        "logarithms",
-        &(0..=max)
-            .map(|i| n as f64 / (i as f64 + EPSILON))
-            .collect::<Vec<_>>(),
-    )?;
+    use crate::genotype_math::jdk_log as logarithm;
     #[cfg(feature = "jvm-free")]
+    use commons_math::special::natural_log as logarithm;
     let logs = (0..=max.min(candidates.len()))
-        .map(|i| commons_math::special::natural_log(n as f64 / (i as f64 + EPSILON)));
+        .map(|i| logarithm(n as f64 / (i as f64 + EPSILON)));
     let penalties = logs
         .into_iter()
         .enumerate()
@@ -493,7 +338,9 @@ pub(crate) fn findChangepoints(
         "debug",
         "Calculating low-rank approximation to kernel matrix...",
     )?;
-    let z = calculateReducedObservationMatrix(env, data, kernel, dimension)?;
+    let z = native::calculateReducedObservationMatrix(
+        data, kernel, dimension, |level, message| log(env, LOGGER, level, &message.to_string()),
+    )?;
     let diagonal = calculateKernelApproximationDiagonal(&z);
     log(
         env,

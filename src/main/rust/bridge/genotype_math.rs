@@ -94,17 +94,20 @@ pub(crate) fn log10_e() -> Result<f64, String> {
     Ok(std::f64::consts::LOG10_E)
 }
 
+/// Keep Math.log's reduction identical for scalar and array operations.
+#[inline]
+pub(crate) fn jdk_log(value: f64) -> f64 {
+    #[cfg(target_arch = "x86_64")]
+    return rupicard_jdk::java::lang::math::log_with_reciprocal(value, reciprocal_estimate);
+    #[cfg(not(target_arch = "x86_64"))]
+    value.ln()
+}
+
 pub(crate) fn unary_double(name: &str, value: f64) -> Result<f64, String> {
     use rupicard_jdk::java::lang::math;
     match name {
         "exp" => Ok(commons_math::special::fast_exp_35(value)),
-        #[cfg(target_arch = "x86_64")]
-        "log" => Ok(math::log_with_reciprocal(
-            value,
-            reciprocal_estimate,
-        )),
-        #[cfg(not(target_arch = "x86_64"))]
-        "log" => Ok(value.ln()),
+        "log" => Ok(jdk_log(value)),
         "floor" => Ok(math::floor_f64(value)),
         "ceil" => Ok(math::ceil_f64(value)),
         _ => Err("unknown genotype math operation".into()),

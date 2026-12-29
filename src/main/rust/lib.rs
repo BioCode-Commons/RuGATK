@@ -413,6 +413,11 @@ pub mod variant_ids_variant_filter;
 pub mod variant_types_variant_filter;
 #[path = "org/broadinstitute/hellbender/engine/filters/CountingVariantFilter.rs"]
 pub mod counting_variant_filter;
+#[path = "org/broadinstitute/hellbender/tools/LocalAssembler.rs"]
+pub mod local_assembler;
+
+#[path = "org/broadinstitute/hellbender/tools/spark/pathseq/PSTree.rs"]
+pub mod ps_tree;
 #[path = "org/broadinstitute/hellbender/tools/spark/pathseq/PSUtils.rs"]
 pub mod ps_utils;
 

@@ -24,11 +24,19 @@ pub struct TableColumnCollection<'a> {
 
 impl<'a> TableColumnCollection<'a> {
     pub fn new(names: &'a [&'a str]) -> Result<Self, ColumnError> {
-        let index_by_name = Self::checkNames(names)
-            .map_err(|error| site("<init>", 58, error))?;
+        Self::fromNames(names).map_err(|error| site("<init>", 58, error))
+    }
+
+    /// Validate the supplied names at the factory call site. The borrowed
+    /// slice cannot change, so validation and indexing need only one pass.
+    pub fn make(columnNames: &'a [&'a str]) -> Result<Self, ColumnError> {
+        Self::fromNames(columnNames).map_err(|error| site("make", 115, error))
+    }
+
+    fn fromNames(names: &'a [&'a str]) -> HtsResult<Self> {
         Ok(Self {
             names: Cow::Borrowed(names),
-            index_by_name,
+            index_by_name: Self::checkNames(names)?,
         })
     }
 
@@ -102,6 +110,19 @@ impl<'a> TableColumnCollection<'a> {
         let index = valid_index(index, self.columnCount())
             .map_err(|e| site("matches", 219, e))?;
         Ok(self.names[index as usize] == name)
+    }
+
+    /// Match a consecutive run in order. An empty run can also start just
+    /// past the final column, but a larger offset is an invalid index.
+    pub fn matchesAll(&self, offset: i32, names: &[&str]) -> Result<bool, ColumnError> {
+        let start = valid_index(offset, self.columnCount().wrapping_add(1))
+            .map_err(|error| site("matchesAll", 233, error))?;
+        Ok(self.names[start as usize..].starts_with(names))
+    }
+
+    /// Require the same number of columns and the same order.
+    pub fn matchesExactly(&self, names: &[&str]) -> bool {
+        self.names.as_ref() == names
     }
 
     pub fn columnCount(&self) -> i32 {

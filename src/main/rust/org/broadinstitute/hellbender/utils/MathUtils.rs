@@ -2,9 +2,93 @@
 
 use crate::failure::{Failure, HtsResult};
 
+/// A repeated minimum counts as the second smallest element.
+#[allow(non_snake_case)]
+pub fn secondSmallestMinusSmallest(values: &[i32], defaultValue: i32) -> i32 {
+    if values.len() < 2 {
+        return defaultValue;
+    }
+    let mut smallest = values[0];
+    let mut second = i32::MAX;
+    for &value in &values[1..] {
+        if value < smallest {
+            second = smallest;
+            smallest = value;
+        } else if value < second {
+            second = value;
+        }
+    }
+    second.wrapping_sub(smallest)
+}
+
+/// The first call supplies the accumulator, including when min == max.
+#[allow(non_snake_case)]
+pub fn sumArrayFunction(
+    min: i32,
+    max: i32,
+    mut function: impl FnMut(i32) -> Vec<f64>,
+) -> HtsResult<Vec<f64>> {
+    if max < min {
+        return Err(Failure(
+            3, "java.lang.IllegalArgumentException: max must be at least as great as min".into(),
+        ));
+    }
+    let mut result = function(min);
+    // Java computes min + 1 as an int, including when min is Integer.MAX_VALUE.
+    for n in min.wrapping_add(1)..max {
+        let values = function(n);
+        if result.len() != values.len() {
+            return Err(Failure(
+                3, "java.lang.IllegalArgumentException: array function returns different sizes for different inputs!".into(),
+            ));
+        }
+        for (dest, value) in result.iter_mut().zip(values) {
+            *dest += value;
+        }
+    }
+    Ok(result)
+}
+
+#[allow(non_snake_case)]
+pub fn addToArrayInPlace(array: &mut [f64], summand: &[f64]) -> HtsResult<()> {
+    if array.len() != summand.len() {
+        return Err(Failure(3, "java.lang.IllegalArgumentException: Arrays must have same length".into()));
+    }
+    for (dest, &value) in array.iter_mut().zip(summand) {
+        *dest += value;
+    }
+    Ok(())
+}
+
+/// MathUtils.addToArrayInPlace(int[], int[]) uses Java int overflow.
+#[allow(non_snake_case)]
+pub fn addToArrayInPlaceInt(array: &mut [i32], summand: &[i32]) -> HtsResult<()> {
+    if array.len() != summand.len() {
+        return Err(Failure(3, "java.lang.IllegalArgumentException: Arrays must have same length".into()));
+    }
+    for (dest, &value) in array.iter_mut().zip(summand) {
+        *dest = dest.wrapping_add(value);
+    }
+    Ok(())
+}
+
+#[allow(non_snake_case)]
+pub fn vectorDiff(x: &[i32], y: &[i32]) -> HtsResult<Vec<i32>> {
+    if x.len() != y.len() {
+        return Err(Failure(3, "java.lang.IllegalArgumentException: Lengths of x and y must be the same".into()));
+    }
+    Ok(x.iter().zip(y).map(|(&a, &b)| a.wrapping_sub(b)).collect())
+}
+
 /// MathUtils.sum(int[]) accumulates in a Java long before its caller narrows the result.
 pub fn sum_ints(values: &[i32]) -> i64 {
     values.iter().map(|&value| i64::from(value)).sum()
+}
+
+/// MathUtils.sum(long[]) accumulates in an int and sign-extends only on return.
+pub fn sum_longs(values: &[i64]) -> i64 {
+    let total = values.iter().fold(0i32, |total, &v| total.wrapping_add(v as i32));
+    i64::from(total)
 }
 
 /// The original stream squares and sums as int before widening the result.
@@ -27,8 +111,85 @@ pub(crate) fn logToLog10(ln: f64, log10_e: f64) -> f64 {
 }
 
 /// The double-array overload adds in encounter order, starting at positive zero.
-pub(crate) fn sum(values: &[f64]) -> f64 {
+pub fn sum(values: &[f64]) -> f64 {
     values.iter().fold(0.0, |sum, value| sum + value)
+}
+
+/// MathUtils.sum(double[], int, int) uses a half-open range.
+#[allow(non_snake_case)]
+pub fn sumRange(values: &[f64], start: i32, stop: i32) -> HtsResult<f64> {
+    if start > stop {
+        return Err(Failure(3, format!("java.lang.IllegalArgumentException: {start} > {stop}")));
+    }
+    if start < 0 {
+        return Err(Failure(3, format!("java.lang.IllegalArgumentException: {start} < 0")));
+    }
+    if stop as usize > values.len() {
+        return Err(Failure(3, format!("java.lang.IllegalArgumentException: {stop} >  {}", values.len())));
+    }
+    Ok(sum(&values[start as usize..stop as usize]))
+}
+
+#[allow(non_snake_case)]
+pub fn sumDoubleFunction<E>(
+    collection: impl IntoIterator<Item = E>,
+    mut function: impl FnMut(E) -> f64,
+) -> f64 {
+    let mut result = 0.0;
+    for value in collection {
+        result += function(value);
+    }
+    result
+}
+
+#[allow(non_snake_case)]
+pub fn sumIntFunction<E>(
+    collection: impl IntoIterator<Item = E>,
+    mut function: impl FnMut(E) -> i32,
+) -> i32 {
+    let mut result = 0i32;
+    for value in collection {
+        result = result.wrapping_add(function(value));
+    }
+    result
+}
+
+#[allow(non_snake_case)]
+pub fn compareDoubles(a: f64, b: f64) -> i8 {
+    compareDoublesWithEpsilon(a, b, 1e-6)
+}
+
+/// Descending comparison. Equal infinities and unordered pairs fall through to 1.
+#[allow(non_snake_case)]
+pub fn compareDoublesWithEpsilon(a: f64, b: f64, epsilon: f64) -> i8 {
+    if (a - b).abs() < epsilon {
+        0
+    } else if a > b {
+        -1
+    } else {
+        1
+    }
+}
+
+pub fn square(x: f64) -> f64 {
+    x * x
+}
+
+/// The Java range is bounded by x. A longer y is allowed, a shorter one
+/// raises an array bounds error at its first missing element.
+#[allow(non_snake_case)]
+pub fn distanceSquared(x: &[f64], y: &[f64]) -> HtsResult<f64> {
+    let mut result = 0.0;
+    for (&a, &b) in x.iter().zip(y) {
+        result += square(a - b);
+    }
+    if y.len() < x.len() {
+        return Err(Failure(3, format!(
+            "java.lang.ArrayIndexOutOfBoundsException: Index {0} out of bounds for length {0}",
+            y.len()
+        )));
+    }
+    Ok(result)
 }
 
 #[allow(non_snake_case)]
@@ -108,6 +269,36 @@ pub(crate) fn fastRound(d: f64) -> i32 {
 #[allow(non_snake_case)]
 pub fn isValidLog10Probability(result: f64) -> bool {
     result <= 0.0
+}
+
+#[allow(non_snake_case)]
+pub fn isValidProbability(result: f64) -> bool {
+    (0.0..=1.0).contains(&result)
+}
+
+#[allow(non_snake_case)]
+pub fn wellFormedDouble(value: f64) -> bool {
+    value.is_finite()
+}
+
+/// Both Java overloads map input elements (int or double) to doubles.
+#[allow(non_snake_case)]
+pub fn applyToArray<T: Copy>(array: &[T], function: impl FnMut(T) -> f64) -> Vec<f64> {
+    array.iter().copied().map(function).collect()
+}
+
+#[allow(non_snake_case)]
+pub fn applyToArrayInPlace(array: &mut [f64], mut function: impl FnMut(f64) -> f64) -> &mut [f64] {
+    for value in array.iter_mut() {
+        *value = function(*value);
+    }
+    array
+}
+
+/// The predicate is never called for an empty array or after its first failure.
+#[allow(non_snake_case)]
+pub fn allMatch<T: Copy>(array: &[T], predicate: impl FnMut(T) -> bool) -> bool {
+    array.iter().copied().all(predicate)
 }
 
 /// The first maximum wins, including equal values and an initial NaN.

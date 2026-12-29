@@ -45,7 +45,7 @@ To compile every registered command on x86-64 GNU/Linux, build the library and a
 cargo build --locked --release --all-features --bins --lib
 ```
 
-Keep the executables in the same directory. Install the pinned `libgkl_compression.so` there for GKL compression. The expanded build includes preview commands and still requires the runtime components described below.
+Keep the executables in the same directory. Install the pinned [compression library](#compression) there for GKL compression. The expanded build includes preview commands and still requires the runtime components described below.
 
 Add features to the default build with `--features`. For example, to include both preview groups, run the following command.
 
@@ -58,15 +58,17 @@ cargo build --locked --release --bins --lib --features preview-file-tools,previe
 
 ### Compression
 
-The default `apache-bzip2` feature uses RuPicard's port of the Commons Compress 1.26.2 writer for CRAM output. On x86-64 GNU/Linux, `FastaReferenceMaker` and `gatk-reference-output` can also load the pinned `libgkl_compression.so` beside the executable. With RuHTSJDK's default encoder, compressed bytes, file size and offsets in the associated `.gzi` may differ from GATK.
+The default `apache-bzip2` feature uses RuPicard's port of the Commons Compress 1.26.2 writer for CRAM output. On x86-64 GNU/Linux, `FastaReferenceMaker` and `gatk-reference-output` can also load the pinned `librugatk_deflate.so` beside the executable. With RuHTSJDK's default encoder, compressed bytes, file size and offsets in the associated `.gzi` may differ from GATK.
 
-For the release BGZF encoders, use `libgkl_compression.so` from `com/intel/gkl/native/` in GATK 4.7.0.0. Place it beside the executables. For a separate installation, export `GKL_DIR` as the absolute directory containing it. Cargo verifies a configured library at build time without embedding its directory.
+The release library exports six C functions from the ISA-L and zlib sources in Intel GKL 0.9.1. It excludes the Java wrappers. Copy it and its license notices from the matching Linux package, or rebuild it from the pinned source revision. The build uses Git, Bash, GNU Make, patch, Autotools, Libtool, GCC, binutils and NASM. The release host runs Ubuntu 26.04 with GCC 15.2, binutils 2.46 and NASM 3.01. Other toolchains can produce different bytes. The script checks the ABI, exported symbols and pinned SHA-256 before installation.
 
 ```sh
-cargo build --locked --release --bins --lib --features htsjdk-libdeflate
+git clone --depth 1 --branch 0.9.1 https://github.com/Intel-HLS/GKL.git target/GKL
+integrations/gkl-bgzf/build-native.sh target/GKL "$PWD/target/release"
+GKL_DIR="$PWD/target/release" cargo build --locked --release --bins --lib --features htsjdk-libdeflate
 ```
 
-This feature enables `gkl-bgzf` and additional commands including `SelectVariants`, `VariantAnnotator` and `AlleleFrequencyQC`. The loader checks beside the executable first and verifies the library's SHA-256 digest before loading it. If the adjacent file is absent, the expanded build reads `GKL_DIR` at runtime. The adapter calls six C functions directly. The original library also exports unused JNI entry points. With `--use-jdk-deflater true`, the BGZF writer uses the same statically linked libdeflate as the RuHTSJDK reader.
+This feature enables `gkl-bgzf` and additional commands including `SelectVariants`, `VariantAnnotator` and `AlleleFrequencyQC`. Cargo verifies a configured library without embedding its directory. The loader checks beside the executable first and verifies the library's SHA-256 digest before loading it. If the adjacent file is absent, the expanded build reads `GKL_DIR` at runtime. Use an absolute directory for this variable. With `--use-jdk-deflater true`, the BGZF writer uses the same statically linked libdeflate as the RuHTSJDK reader.
 
 ### BWA and other native programs
 

@@ -20,8 +20,7 @@ use std::sync::OnceLock;
 
 #[path = "../../cmdline/argumentcollections/DbsnpArgumentCollection.rs"]
 pub(crate) mod dbsnp_argument_collection;
-#[path = "../../cmdline/argumentcollections/OptionalReadInputArgumentCollection.rs"]
-mod optional_read_input_argument_collection;
+use crate::optional_read_input_argument_collection;
 
 type Spec = ArgumentSpec<'static>;
 const fn flag(name: &'static str, short: &'static str) -> Spec {
@@ -339,7 +338,7 @@ impl JointArguments {
     /// OptionalReadInputArgumentCollection.getReadPathSpecifiers. The read
     /// inputs are independent of -V and retain declaration order and tags.
     pub fn read_paths(&self) -> impl ExactSizeIterator<Item = SourcePath<'_>> + '_ {
-        optional_read_input_argument_collection::OptionalReadInputArgumentCollection::new(&self.parsed)
+        optional_read_input_argument_collection::BorrowedReadInputs::new(&self.parsed)
             .getReadPathSpecifiers()
     }
     /// SequenceDictionaryValidationArgumentCollection.StandardValidationCollection.

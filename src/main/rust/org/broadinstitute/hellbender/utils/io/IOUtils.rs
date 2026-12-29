@@ -6,6 +6,10 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+#[path = "IOUtils/extract.rs"]
+mod extract;
+pub use extract::extractTarGz;
+
 struct Pending {
     target: PathBuf,
     temp: PathBuf,
@@ -182,7 +186,7 @@ pub(crate) fn getLocalPath(raw: &str) -> std::io::Result<std::borrow::Cow<'_, st
     let Some((scheme, _)) = raw.split_once(':') else {
         return Ok(Cow::Borrowed(raw));
     };
-    if scheme.contains('/') {
+    if scheme.contains(['/', '?', '#']) {
         return Ok(Cow::Borrowed(raw));
     }
     if !scheme.eq_ignore_ascii_case("file") {

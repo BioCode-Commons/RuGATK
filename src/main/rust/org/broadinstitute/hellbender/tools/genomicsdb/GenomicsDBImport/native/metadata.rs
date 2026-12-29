@@ -67,11 +67,13 @@ fn read_header(path: &str, feature_input: bool) -> io::Result<VCFHeader> {
 }
 
 fn check_index<'a>(
-    raw: &'a str, index: Option<&str>, bypass_feature_reader: bool,
+    raw: &'a str, index: Option<&str>, bypass_feature_reader: bool, from_map: bool,
 ) -> io::Result<Cow<'a, str>> {
     let local = crate::io_utils::getLocalPath(raw)?;
     let path = local.as_ref();
-    if matches!(&local, Cow::Borrowed(_)) && (!path.is_ascii()
+    // Map fields have already passed URI syntax checks. A scheme-less
+    // filename is literal, including non-ASCII text and percent triplets.
+    if !from_map && matches!(&local, Cow::Borrowed(_)) && (!path.is_ascii()
         || path.contains([':', '?', '#'])
         || path.bytes().any(|c| c <= b' ' || c == b'%'))
     {
@@ -134,12 +136,13 @@ fn merge_inputs(
     // SampleNameMap reports duplicate inputs with their original spelling.
     // Keep decoded URI paths separately only until those checks are done.
     let mut local_vcfs = HashMap::new();
+    let defer_paths = !bypass_feature_reader && matches!(&source, Source::SampleNameMap { .. });
     let (names, override_header) = match source {
         Source::Variants(files) => {
             let mut names = SampleNameMap::new();
             headers.reserve(files.len());
             for path in files {
-                let local = check_index(path, None, bypass_feature_reader)?;
+                let local = check_index(path, None, bypass_feature_reader, false)?;
                 let header = read_header(&local, false)?;
                 super::assertGVCFHasOnlyOneSample(
                     path, header.getNGenotypeSamples(),
@@ -155,7 +158,12 @@ fn merge_inputs(
         }
         Source::SampleNameMap { path, header } => {
             let names = SampleNameMap::loadWithSample(path, |sample, file, index| {
-                if let Cow::Owned(local) = check_index(file, index, bypass_feature_reader)? {
+                // The ordinary reader parses all rows before resolving
+                // filenames. Only bypass checks the index on each row.
+                if defer_paths {
+                    return Ok(());
+                }
+                if let Cow::Owned(local) = check_index(file, index, true, true)? {
                     local_vcfs.insert(sample.to_owned(), local);
                 }
                 Ok(())
@@ -164,7 +172,13 @@ fn merge_inputs(
         }
     };
     let (mut samples, indices) = names.intoSortedPaths();
-    if !local_vcfs.is_empty() {
+    if defer_paths {
+        for (_, path) in &mut samples {
+            if let Cow::Owned(local) = check_index(path, None, false, true)? {
+                *path = local;
+            }
+        }
+    } else if !local_vcfs.is_empty() {
         for (sample, path) in &mut samples {
             if let Some(local) = local_vcfs.remove(sample.as_str()) {
                 *path = local;

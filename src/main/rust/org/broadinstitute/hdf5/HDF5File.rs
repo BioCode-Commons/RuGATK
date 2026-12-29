@@ -49,12 +49,16 @@ fn alloc(v: &mut Vec<u8>, n: usize) -> usize {
     v.resize(start + align(n), 0);
     start
 }
-fn message(v: &mut Vec<u8>, kind: u16, constant: bool, payload: &[u8]) {
-    let p = alloc(v, 8 + payload.len());
+// alloc zeroes the payload and its padding. Fill numeric fields in place.
+fn message_payload(v: &mut Vec<u8>, kind: u16, constant: bool, len: usize) -> &mut [u8] {
+    let p = alloc(v, 8 + len);
     put16(v, p, kind);
-    put16(v, p + 2, align(payload.len()) as u16);
+    put16(v, p + 2, align(len) as u16);
     v[p + 4] = u8::from(constant);
-    v[p + 8..p + 8 + payload.len()].copy_from_slice(payload);
+    &mut v[p + 8..p + 8 + len]
+}
+fn message(v: &mut Vec<u8>, kind: u16, constant: bool, payload: &[u8]) {
+    message_payload(v, kind, constant, payload.len()).copy_from_slice(payload);
 }
 
 #[derive(Clone, Copy)]
@@ -227,14 +231,13 @@ impl Writer {
         v[address] = 1;
         put16(v, address + 2, 4);
         put32(v, address + 4, 1);
-        let mut dims = vec![0; 8 + 16 * shape.len()];
+        let dims = message_payload(v, 1, false, 8 + 16 * shape.len());
         dims[0] = 1;
         dims[1] = shape.len() as u8;
         dims[2] = 1;
         for (i, n) in shape.iter().chain(shape).enumerate() {
-            put64(&mut dims, 8 + i * 8, *n)
+            put64(dims, 8 + i * 8, *n)
         }
-        message(v, 1, false, &dims);
         message(v, 3, true, ty);
         message(
             v,
@@ -242,15 +245,18 @@ impl Writer {
             true,
             &[2, 2, if ty == &STRING { 0 } else { 2 }, 1, 0, 0, 0, 0],
         );
-        let mut layout = [0; 24];
+        let layout = message_payload(v, 8, true, 24);
         layout[0] = 3;
         layout[1] = 1;
-        put64(&mut layout, 2, raw);
-        put64(&mut layout, 10, length);
-        message(v, 8, true, &layout);
+        put64(layout, 2, raw);
+        put64(layout, 10, length);
         let size = (v.len() - address - 16) as u32;
         put32(v, address + 8, size);
-        let old = self.groups.entry(group.to_owned()).or_default().insert(
+        let entries = match self.groups.get_mut(group) {
+            Some(entries) => entries,
+            None => self.groups.entry(group.to_owned()).or_default(),
+        };
+        let old = entries.insert(
             name.to_owned(),
             Object {
                 address,
@@ -416,18 +422,35 @@ impl HDF5File {
         )?;
         Ok(Self(data))
     }
-    fn message(&self, object: usize, kind: usize) -> io::Result<Block<'_>> {
+    // Use the first occurrence of each requested kind in any order. Stop as
+    // soon as all have been found, just as the separate lookups did.
+    fn messages<const N: usize>(
+        &self,
+        object: usize,
+        kinds: [usize; N],
+    ) -> io::Result<[Block<'_>; N]> {
         let file = Block(&self.0);
         let header = file.slice(object, 16)?;
         header.signature(&[1])?;
         let body = file.slice(object + 16, header.int(8)?)?;
+        let mut blocks = [Block(&[]); N];
+        let mut found = [false; N];
+        let mut remaining = N;
         let mut pos = 0;
         for _ in 0..header.short(2)? {
             let h = body.slice(pos, 8)?;
             let len = h.short(2)?;
             let payload = body.slice(pos + 8, len)?;
-            if h.short(0)? == kind {
-                return Ok(payload);
+            let kind = h.short(0)?;
+            for (i, &wanted) in kinds.iter().enumerate() {
+                if kind == wanted && !found[i] {
+                    blocks[i] = payload;
+                    found[i] = true;
+                    remaining -= 1;
+                    if remaining == 0 {
+                        return Ok(blocks);
+                    }
+                }
             }
             pos += 8 + len;
         }
@@ -435,7 +458,7 @@ impl HDF5File {
     }
     fn lookup(&self, group: usize, name: &str) -> io::Result<Option<usize>> {
         let file = Block(&self.0);
-        let links = self.message(group, 17)?;
+        let [links] = self.messages(group, [17])?;
         let heap = file.slice(links.address(8)?, 32)?;
         heap.signature(b"HEAP\0")?;
         let names = file.slice(heap.address(24)?, heap.address(8)?)?;
@@ -511,14 +534,12 @@ impl HDF5File {
     ) -> io::Result<(usize, usize, Block<'_>)> {
         let file = Block(&self.0);
         let object = self.findObject(path)?.ok_or_else(invalid)?;
-        let dims = self.message(object, 1)?;
+        let [dims, datatype, layout] = self.messages(object, [1, 3, 8])?;
         dims.signature(&[1, rank as u8])?;
         let rows = dims.address(8)?;
         let cols = if rank == 1 { 1 } else { dims.address(16)? };
         let count = rows.checked_mul(cols).ok_or_else(invalid)?;
-        let datatype = self.message(object, 3)?;
         datatype.signature(kind)?;
-        let layout = self.message(object, 8)?;
         layout.signature(&[3, 1])?;
         let size = count.checked_mul(datatype.int(4)?).ok_or_else(invalid)?;
         check(layout.address(10)? == size)?;

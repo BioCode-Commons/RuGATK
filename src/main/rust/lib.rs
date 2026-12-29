@@ -451,6 +451,8 @@ pub mod transfer_read_tags;
 pub mod read_query_name_comparator;
 #[path = "org/broadinstitute/hellbender/engine/GATKTool/queryname.rs"]
 pub mod queryname_sam;
+#[path = "org/broadinstitute/hellbender/utils/read/ArtificialReadUtils.rs"]
+pub mod artificial_read_utils;
 #[path = "org/broadinstitute/hellbender/utils/read/GATKReadWriter.rs"]
 pub(crate) mod gatk_read_writer;
 #[path = "org/broadinstitute/hellbender/utils/read/SAMFileGATKReadWriter.rs"]
@@ -566,7 +568,7 @@ pub mod interval_set_rule;
 #[path = "org/broadinstitute/hellbender/utils/IntervalMergingRule.rs"]
 pub mod interval_merging_rule;
 #[path = "org/broadinstitute/hellbender/utils/io/IOUtils.rs"]
-mod io_utils;
+pub mod io_utils;
 #[path = "org/broadinstitute/hellbender/utils/genotyper/LikelihoodMatrix.rs"]
 pub mod likelihood_matrix;
 #[cfg(feature = "native-picard")]
@@ -2224,7 +2226,7 @@ pub(crate) mod flag_stat_spark;
 #[path = "org/broadinstitute/hellbender/metrics/MetricsArgumentCollection.rs"]
 pub(crate) mod metrics_argument_collection;
 #[path = "org/broadinstitute/hellbender/metrics/MetricsUtils.rs"]
-pub(crate) mod metrics_utils;
+pub mod metrics_utils;
 #[path = "org/broadinstitute/hellbender/metrics/QualityYieldMetrics.rs"]
 pub(crate) mod quality_yield_metrics;
 #[path = "org/broadinstitute/hellbender/metrics/QualityYieldMetricsArgumentCollection.rs"]
@@ -2867,6 +2869,8 @@ pub mod optional_feature_input_argument_collection;
 pub mod optional_text_output_argument_collection;
 #[path = "org/broadinstitute/hellbender/cmdline/argumentcollections/ReadInputArgumentCollection.rs"]
 pub mod read_input_argument_collection;
+#[path = "org/broadinstitute/hellbender/cmdline/argumentcollections/OptionalReadInputArgumentCollection.rs"]
+pub mod optional_read_input_argument_collection;
 #[path = "org/broadinstitute/hellbender/cmdline/argumentcollections/OptionalIntervalArgumentCollection.rs"]
 pub mod optional_interval_argument_collection;
 #[path = "org/broadinstitute/hellbender/cmdline/argumentcollections/RequiredReadInputArgumentCollection.rs"]

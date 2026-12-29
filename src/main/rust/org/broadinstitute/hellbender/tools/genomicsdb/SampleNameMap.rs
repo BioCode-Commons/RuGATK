@@ -28,6 +28,143 @@ fn sampleNameIsLegal(name: &str) -> bool {
     !name.is_empty() && trim(name) == name
 }
 
+fn illegalUriChar(c: char) -> bool {
+    c.is_control() || c.is_whitespace()
+        || matches!(c, '<' | '>' | '"' | '{' | '}' | '|' | '\\' | '^' | '\u{60}' | '#')
+}
+
+fn validEscape(raw: &str, pos: usize) -> bool {
+    raw.as_bytes().get(pos + 1..pos + 3)
+        .is_some_and(|p| p.iter().all(u8::is_ascii_hexdigit))
+}
+
+// The two path columns use new URI(String), even without index checks.
+// Do not resolve a provider or unescape a scheme-less filename here.
+fn validateMapUri(raw: &str) -> io::Result<()> {
+    let error = |reason: &str, pos: usize| {
+        let index = raw[..pos].encode_utf16().count();
+        io::Error::new(io::ErrorKind::InvalidInput, format!(
+            "Malformed URI: java.net.URISyntaxException: {reason} at index {index}: {raw}"
+        ))
+    };
+    let mut start = 0;
+    let mut part = "path";
+    if let Some((scheme, rest)) = raw.split_once(':').filter(|(s, _)| !s.contains(['/', '?', '#'])) {
+        if scheme.is_empty() {
+            return Err(error("Expected scheme name", 0));
+        }
+        for (i, c) in scheme.char_indices() {
+            if !(c.is_ascii_alphabetic() || i > 0 && (c.is_ascii_digit() || "+-.".contains(c))) {
+                return Err(error("Illegal character in scheme name", i));
+            }
+        }
+        start = scheme.len() + 1;
+        if rest.is_empty() || rest.starts_with('#') {
+            return Err(error("Expected scheme-specific part", start));
+        }
+        if !rest.starts_with('/') {
+            part = "opaque part";
+        }
+    }
+    if raw[start..].starts_with("//") {
+        start += 2;
+        if start == raw.len() {
+            return Err(error("Expected authority", start));
+        }
+        part = "authority";
+        let authority = raw[start..].split(['/', '?', '#']).next().unwrap_or_default();
+        if authority.contains(['[', ']']) {
+            validateServer(raw, authority, start, &error)?;
+            start += authority.len();
+            part = "path";
+        }
+    }
+    for (offset, c) in raw[start..].char_indices() {
+        let pos = start + offset;
+        match c {
+            '/' if part == "authority" => part = "path",
+            '?' if part == "path" || part == "authority" => part = "query",
+            '#' if part != "fragment" => part = "fragment",
+            '%' if !validEscape(raw, pos) => {
+                return Err(error("Malformed escape pair", pos));
+            }
+            _ if illegalUriChar(c) || part == "path" && matches!(c, '[' | ']') => {
+                // The JDK reports a rejected authority at its beginning.
+                let at = if part == "authority" { start } else { pos };
+                return Err(error(&format!("Illegal character in {part}"), at));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn validateServer(
+    raw: &str,
+    authority: &str,
+    start: usize,
+    error: &impl Fn(&str, usize) -> io::Error,
+) -> io::Result<()> {
+    // A bracketed host makes this a server authority. Ordinary
+    // registry-based authorities need not have a numeric port.
+    if authority.chars().any(illegalUriChar) {
+        return Err(error("Illegal character in authority", start));
+    }
+    let (user, host) = authority.split_once('@').unwrap_or(("", authority));
+    let at = start + authority.len() - host.len();
+    for (i, c) in user.char_indices() {
+        if c == '%' && !validEscape(user, i) {
+            return Err(error("Malformed escape pair", start + i));
+        }
+        if matches!(c, '[' | ']') {
+            return Err(error("Illegal character in user info", start + i));
+        }
+    }
+    let Some(literal) = host.strip_prefix('[') else {
+        let pos = host.find(['[', ']', '@']).unwrap_or_default();
+        let what = if host[..pos].contains(':') { "port number" } else { "hostname" };
+        return Err(error(&format!("Illegal character in {what}"), at + pos));
+    };
+    let end = literal.find(']').unwrap_or(literal.len());
+    if end == 0 || end == literal.len() {
+        return Err(error("Expected closing bracket for IPv6 address", at + 1 + end));
+    }
+    let (ip, zone) = literal[..end].split_once('%')
+        .map_or((&literal[..end], None), |(ip, zone)| (ip, Some(zone)));
+    if ip.parse::<std::net::Ipv6Addr>().is_err() {
+        let reason = if ip.split(':').all(|v| !v.is_empty() && v.len() <= 4
+            && v.bytes().all(|c| c.is_ascii_hexdigit())) && ip.split(':').count() < 8 {
+            "IPv6 address too short"
+        } else {
+            "Malformed IPv6 address"
+        };
+        return Err(error(reason, at + 1));
+    }
+    if let Some(zone) = zone {
+        if zone.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!(
+                "Malformed URI: java.net.URISyntaxException: scope id expected: {raw}"
+            )));
+        }
+        if let Some(i) = zone.find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.') {
+            return Err(error("Illegal character in scope id", at + 2 + ip.len() + i));
+        }
+    }
+    let tail = &literal[end + 1..];
+    if !tail.is_empty() {
+        let Some(port) = tail.strip_prefix(':') else {
+            return Err(error("Expected port number", at + end + 2));
+        };
+        if let Some(i) = port.find(|c: char| !c.is_ascii_digit()) {
+            return Err(error("Illegal character in port number", at + end + 3 + i));
+        }
+        if !port.is_empty() && port.parse::<i32>().is_err() {
+            return Err(error("Malformed port number", at + end + 3));
+        }
+    }
+    Ok(())
+}
+
 // TreeMap compares UTF-16 code units. Sorting once at handoff keeps the
 // importer's sample and batch order identical regardless of input row order.
 fn compareNames(left: &str, right: &str) -> Ordering {
@@ -98,7 +235,13 @@ impl SampleNameMap {
                     "Found a line in the sample name map file with an empty or all-whitespace value for the index:\n\"{line}\""
                 )));
             }
+            // A malformed file wins over a duplicate, but a duplicate wins
+            // over a malformed (nonempty) index on that same line.
+            validateMapUri(file)?;
             map.insert(sample, file, index, true)?;
+            if let Some(raw) = index {
+                validateMapUri(raw)?;
+            }
             check(sample, file, index)?;
         }
         Ok(map)

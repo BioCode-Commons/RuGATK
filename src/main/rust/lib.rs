@@ -413,6 +413,9 @@ pub mod variant_ids_variant_filter;
 pub mod variant_types_variant_filter;
 #[path = "org/broadinstitute/hellbender/engine/filters/CountingVariantFilter.rs"]
 pub mod counting_variant_filter;
+#[path = "org/broadinstitute/hellbender/tools/spark/pathseq/PSUtils.rs"]
+pub mod ps_utils;
+
 #[path = "org/broadinstitute/hellbender/tools/spark/pathseq/MarkedOpticalDuplicateReadFilter.rs"]
 pub mod marked_optical_duplicate_read_filter;
 #[cfg(feature = "preview-file-tools")]
@@ -2330,6 +2333,9 @@ pub(crate) mod mark_duplicates_spark_utils;
 pub(crate) mod mark_duplicates_spark;
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/utils/ExtractOriginalAlignmentRecordsByNameSpark.rs"]
 pub(crate) mod extract_original_alignment_records_by_name_spark;
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/evidence/AlignedAssemblyOrExcuse.rs"]
+pub mod aligned_assembly_or_excuse;
+
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/evidence/ReadMetadata.rs"]
 pub(crate) mod sv_read_metadata;
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/InsertSizeDistributionShape.rs"]
@@ -2613,6 +2619,9 @@ pub mod pileup_detection_argument_collection;
 
 #[path = "org/broadinstitute/hellbender/utils/pileup/PileupBasedAlleles.rs"]
 pub mod pileup_based_alleles;
+
+#[path = "org/broadinstitute/hellbender/tools/walkers/haplotypecaller/AlleleFiltering.rs"]
+pub mod allele_filtering;
 
 #[path = "org/broadinstitute/hellbender/tools/walkers/haplotypecaller/AlleleFilteringMutect.rs"]
 pub mod allele_filtering_mutect;

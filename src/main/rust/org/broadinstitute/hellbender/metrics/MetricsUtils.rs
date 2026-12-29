@@ -7,7 +7,7 @@ use crate::{
     user_exception::UserException,
 };
 use ruhtsjdk::htsjdk::samtools::{
-    metrics::{MetricHistogramKey, MetricsFile},
+    metrics::{MetricBase, MetricHistogramKey, MetricSchema, MetricsFile},
     SAMException,
 };
 
@@ -50,4 +50,49 @@ pub fn saveResults<K: MetricHistogramKey>(
         )
     })?;
     saveMetrics(file, output)
+}
+
+/// Tracks rows appended for one mutable metric in a standard metrics file.
+/// The exclusive borrow keeps those rows together at the end of the file.
+pub struct LoggedMetric<'a, K: MetricHistogramKey = i64> {
+    file: &'a mut MetricsFile<K>,
+    first: usize,
+    path: &'a str,
+}
+
+impl<'a, K: MetricHistogramKey> LoggedMetric<'a, K> {
+    /// Keep any existing rows outside the range updated by `refresh`.
+    pub fn new(file: &'a mut MetricsFile<K>, path: &'a str) -> Self {
+        Self {
+            first: file.getMetrics().len(),
+            file,
+            path,
+        }
+    }
+
+    /// Whether this writer has appended at least one row in memory.
+    pub fn hasRows(&self) -> bool {
+        self.first < self.file.getMetrics().len()
+    }
+
+    /// Update this writer's rows in memory without writing to disk.
+    pub fn refresh<M: Clone + Into<MetricBase>>(&mut self, metric: &M) {
+        if self.hasRows() {
+            self.file.getMetricsMut()[self.first..].fill(M::clone(metric).into());
+        }
+    }
+
+    /// Register the schema on the first append and save the entire file.
+    /// A failed save leaves the appended row in memory.
+    pub fn appendAndSave(
+        &mut self,
+        metric: impl Into<MetricBase>,
+        schema: impl FnOnce() -> MetricSchema,
+    ) -> HtsResult<()> {
+        if !self.hasRows() {
+            self.file.registerSchema(schema());
+        }
+        self.file.addMetric(metric.into());
+        saveMetrics(self.file, self.path)
+    }
 }

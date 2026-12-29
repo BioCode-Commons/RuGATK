@@ -1,4 +1,4 @@
-//! Write complete local output artifacts before replacing any destination.
+//! Local paths, buffered output and staged replacement of output files.
 use std::{
     fs::{self, File},
     io::ErrorKind,
@@ -147,22 +147,32 @@ where
     Ok(())
 }
 
-/// Match GATKPath.hasExtension(".gz") and the JDK's default GZIPOutputStream.
-/// Buffer formatted output before deflation so each field is not a separate
-/// write to the compressor. Finish the trailer before reporting success.
+/// Match GATKPath.hasExtension(".gz") when selecting gzip output.
 #[cfg(feature = "gkl-bgzf")]
 #[allow(non_snake_case)]
 pub(crate) fn makePrintStreamMaybeGzipped(
     path: &Path,
     print: impl FnOnce(&mut std::io::BufWriter<&mut dyn std::io::Write>) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    use rupicard_zlib::gzip::GzipWriter;
-    use std::io::{BufWriter, Write};
-    let mut file = File::create(path)?;
     let compressed = path
         .file_name()
         .and_then(|s| s.as_encoded_bytes().last_chunk::<3>())
         .is_some_and(|s| s.eq_ignore_ascii_case(b".gz"));
+    write_buffered_stream(path, compressed, print)
+}
+
+/// Create or truncate `path` and buffer the bytes written by `print`.
+/// Set `compressed` to write gzip regardless of the file extension.
+/// Success includes flushing the buffer and finishing any gzip trailer.
+/// An error can leave a partial file.
+pub fn write_buffered_stream(
+    path: &Path,
+    compressed: bool,
+    print: impl FnOnce(&mut std::io::BufWriter<&mut dyn std::io::Write>) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use rupicard_zlib::gzip::GzipWriter;
+    use std::io::{BufWriter, Write};
+    let mut file = File::create(path)?;
     if compressed {
         let mut gzip = GzipWriter::new(file, -1)?;
         let mut buffer = BufWriter::with_capacity(65536, &mut gzip as &mut dyn Write);

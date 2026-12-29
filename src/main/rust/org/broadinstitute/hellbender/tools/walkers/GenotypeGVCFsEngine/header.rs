@@ -199,9 +199,10 @@ pub(crate) fn getVCFAnnotationDescriptionsWithGenotypes(
     {
         use crate::gatk_vcf_constants::*;
         use crate::gatk_vcf_header_lines_native::{getFormatLine, getInfoLine};
+        use crate::gatk_annotation_registry::annotation::as_strand_bias_mutect_annotation;
         use crate::per_allele_annotation::PerAlleleAnnotation;
         if genotypes.asStrandBias && !strandTable {
-            lines.push(getInfoLine(AS_SB_TABLE_KEY)?.into());
+            lines.push(getInfoLine(as_strand_bias_mutect_annotation::getKeyNames()[0])?.into());
         }
         for key in PerAlleleAnnotation::selectedKeys(&genotypes) {
             lines.push(getInfoLine(key)?.into());

@@ -1,13 +1,17 @@
-//! Shared INFO field selection for VCF-only callers. These tools can
-//! declare and preserve existing values without constructing read evidence.
+//! Shared INFO field selection and integer summaries. The VCF-only callers
+//! preserve existing values. Library callers can supply their own integer slices.
 #![allow(non_snake_case)]
 use crate::{
-    gatk_vcf_constants::{
-        MEDIAN_BASE_QUALITY_KEY, MEDIAN_FRAGMENT_LENGTH_KEY, MEDIAN_MAPPING_QUALITY_KEY,
-        MEDIAN_READ_POSITON_KEY,
-    },
+    gatk_vcf_constants::MEDIAN_MAPPING_QUALITY_KEY,
     genotype_gvcfs_header_native::GenotypeAnnotations,
 };
+
+#[path = "BaseQuality.rs"]
+pub mod base_quality;
+#[path = "FragmentLength.rs"]
+pub mod fragment_length;
+#[path = "ReadPosition.rs"]
+pub mod read_position;
 
 #[derive(Clone, Copy)]
 pub enum PerAlleleAnnotation {
@@ -19,11 +23,14 @@ pub enum PerAlleleAnnotation {
 
 impl PerAlleleAnnotation {
     pub const fn getKeyNames(self) -> &'static [&'static str; 1] {
+        const BASE_QUALITY: [&str; 1] = [base_quality::getVcfKey()];
+        const FRAGMENT_LENGTH: [&str; 1] = [fragment_length::getVcfKey()];
+        const READ_POSITION: [&str; 1] = [read_position::getVcfKey()];
         match self {
-            Self::BaseQuality => &[MEDIAN_BASE_QUALITY_KEY],
-            Self::FragmentLength => &[MEDIAN_FRAGMENT_LENGTH_KEY],
+            Self::BaseQuality => &BASE_QUALITY,
+            Self::FragmentLength => &FRAGMENT_LENGTH,
             Self::MappingQuality => &[MEDIAN_MAPPING_QUALITY_KEY],
-            Self::ReadPosition => &[MEDIAN_READ_POSITON_KEY],
+            Self::ReadPosition => &READ_POSITION,
         }
     }
 

@@ -1,5 +1,9 @@
 //! Joint callers pass null read likelihoods. This differs from the empty
 //! likelihood matrix constructed by a readless VariantAnnotator traversal.
+use crate::gatk_annotation_registry::annotation::{
+    base_quality_histogram, count_ns, original_alignment,
+};
+
 use super::{
     allele_fraction::AlleleFraction, allele_pseudo_depth::AllelePseudoDepth,
     genotype_annotation::{annotateGenotypesWith, GenotypeAnnotation},
@@ -8,10 +12,6 @@ use super::{
     internal, unique_alt_read_count, Builder, HtsResult, Line, ReferenceContext, VariantAnnotation, VC,
 };
 use crate::{
-    gatk_vcf_constants::{
-        BASE_QUAL_HISTOGRAM_KEY, N_COUNT_KEY,
-        ORIGINAL_CONTIG_MISMATCH_KEY,
-    },
     gatk_vcf_header_lines_native::getInfoLine,
     possible_de_novo::PossibleDeNovo,
     queryname_sam::exception,
@@ -58,12 +58,12 @@ impl Selection {
             "GenotypeSummaries" => &mut self.summaries,
             "SampleList" => &mut self.samples,
             "ReferenceBases" => &mut self.referenceBases,
-            "BaseQualityHistogram" => &mut self.histogram,
+            base_quality_histogram::NAME => &mut self.histogram,
             "ClippingRankSumTest" => &mut self.clippingRankSum,
             "LikelihoodRankSumTest" => &mut self.likelihoodRankSum,
-            "CountNs" => &mut self.countNs,
+            count_ns::NAME => &mut self.countNs,
             "MappingQualityZero" => &mut self.mappingQualityZero,
-            "OriginalAlignment" => &mut self.originalAlignment,
+            original_alignment::NAME => &mut self.originalAlignment,
             "PossibleDeNovo" => &mut self.possibleDeNovo,
             "TransmittedSingleton" => &mut self.transmittedSingleton,
             "UniqueAltReadCount" => &mut self.uniqueAltReadCount,
@@ -74,16 +74,16 @@ impl Selection {
     }
 
     pub(crate) fn getDescriptions(self, lines: &mut Vec<Line>) -> HtsResult<()> {
-        if self.histogram { lines.push(getInfoLine(BASE_QUAL_HISTOGRAM_KEY)?.into()); }
+        if self.histogram { lines.push(getInfoLine(base_quality_histogram::getKeyNames()[0])?.into()); }
         if self.clippingRankSum { lines.push(getInfoLine(clipping_rank_sum_test::getKeyNames()[0])?.into()); }
-        if self.countNs { lines.push(getInfoLine(N_COUNT_KEY)?.into()); }
+        if self.countNs { lines.push(getInfoLine(count_ns::getKeyNames()[0])?.into()); }
         if self.summaries { lines.extend(GenotypeSummaries::default().getDescriptions()?); }
         if self.likelihoodRankSum { lines.push(getInfoLine(likelihood_rank_sum_test::getKeyNames()[0])?.into()); }
         if self.mappingQualityZero {
             lines.push(VCFStandardHeaderLines::getInfoLine(VCFConstants::MAPPING_QUALITY_ZERO_KEY)
                 .map_err(internal)?.clone().into());
         }
-        if self.originalAlignment { lines.push(getInfoLine(ORIGINAL_CONTIG_MISMATCH_KEY)?.into()); }
+        if self.originalAlignment { lines.push(getInfoLine(original_alignment::getKeyNames()[0])?.into()); }
         if self.possibleDeNovo {
             for key in PossibleDeNovo::getKeyNames() { lines.push(getInfoLine(key)?.into()); }
         }

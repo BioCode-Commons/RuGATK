@@ -1,5 +1,8 @@
 //! Jumbo FORMAT annotations. The engine only invokes annotate() when both
 //! fragment and haplotype likelihoods are present. Neither joint tool has them.
+#[cfg(feature = "gkl-bgzf")]
+use super::{fragment_depth_per_allele_by_sample, orientation_bias_read_counts};
+
 #[derive(Clone, Copy)]
 pub(crate) enum JumboGenotypeAnnotation {
     FragmentDepthPerAlleleBySample,
@@ -17,10 +20,11 @@ impl crate::variant_annotator::VariantAnnotation for JumboGenotypeAnnotation {
     }
 
     fn getKeyNames(&self) -> &'static [&'static str] {
-        use crate::gatk_vcf_constants::{F1R2_KEY, F2R1_KEY, FRAGMENT_ALLELE_DEPTHS};
         match self {
-            Self::FragmentDepthPerAlleleBySample => &[FRAGMENT_ALLELE_DEPTHS],
-            Self::OrientationBiasReadCounts => &[F1R2_KEY, F2R1_KEY],
+            Self::FragmentDepthPerAlleleBySample => {
+                fragment_depth_per_allele_by_sample::getKeyNames()
+            }
+            Self::OrientationBiasReadCounts => orientation_bias_read_counts::getKeyNames(),
         }
     }
 }

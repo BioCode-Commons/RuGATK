@@ -3,6 +3,20 @@
 #![allow(non_snake_case)]
 use crate::failure::{Failure, HtsResult};
 
+/// Destructive selection on a nonempty scratch buffer. Every pair of
+/// Java ints has an exactly representable half-sum in double precision.
+/// Round ties toward positive infinity, including negative half-integers.
+pub(crate) fn roundedIntegerMedian(values: &mut [i32]) -> i32 {
+    let n = values.len();
+    let (left, high, _) = values.select_nth_unstable(n / 2);
+    if n % 2 == 1 {
+        *high
+    } else {
+        let low = *left.iter().max().expect("lower median");
+        (i64::from(low) + i64::from(*high) + 1).div_euclid(2) as i32
+    }
+}
+
 /// Keep the two sums and the log-to-log10 conversion in MathUtils order.
 #[cfg(feature = "gkl-bgzf")]
 pub(crate) fn dirichletMultinomial(params: &[f64], counts: &[i32]) -> HtsResult<f64> {
@@ -96,7 +110,6 @@ impl Log10Math {
 
     /// This overload chooses the first maximum and adds the other terms
     /// in the original argument order, including for tied values.
-    #[cfg(feature = "jvm-free")]
     pub fn log10SumLog10Triple(&self, a: f64, b: f64, c: f64) -> f64 {
         let (max, x, y) = if a >= b && a >= c {
             (a, b, c)
@@ -117,23 +130,37 @@ impl Log10Math {
     }
 }
 
-#[cfg(feature = "jvm-free")]
 #[allow(non_snake_case)]
 pub(crate) fn sampleIndicesWithoutReplacement(
     random: &mut commons_math::random::Well19937c,
     n: i32,
     k: i32,
 ) -> crate::failure::HtsResult<Vec<i32>> {
-    use commons_math::random::RandomGenerator;
-    random
-        .next_permutation(n, k)
-        .map_err(|e| crate::failure::Failure(3, e.to_string()))
+    use crate::genotype_math::grouped;
+    use commons_math::{error::MathError, random::RandomGenerator};
+    random.next_permutation(n, k).map_err(|e| {
+        // Keep RandomDataGenerator's validation order and the original
+        // spelling of PERMUTATION_EXCEEDS_N in Commons Math 3.5.
+        let diagnostic = match e {
+            MathError::SampleTooLarge => format!(
+                "org.apache.commons.math3.exception.NumberIsTooLargeException: permutation size ({}) exceeds permuation domain ({})",
+                grouped(k), grouped(n)
+            ),
+            // The pinned JAR uses PERMUTATION_SIZE (no closing parenthesis),
+            // not NOT_POSITIVE_PERMUTATION, for a nonpositive k.
+            MathError::NonPositiveSize => format!(
+                "org.apache.commons.math3.exception.NotStrictlyPositiveException: permutation size ({}",
+                grouped(k)
+            ),
+            other => other.to_string(),
+        };
+        crate::failure::Failure(3, diagnostic)
+    })
 }
 
 /// The two-value overload of MathUtils.approximateLog10SumLog10.
 /// Its Jacobian correction uses fastRound(difference / step) with the
 /// precomputed reciprocal of the step. No interpolation is performed.
-#[cfg(feature = "jvm-free")]
 #[inline]
 pub fn approximateLog10SumLog10(a: f64, b: f64) -> f64 {
     const TABLE_STEP: f64 = 0.0001;

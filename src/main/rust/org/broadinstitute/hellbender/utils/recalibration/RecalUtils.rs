@@ -6,7 +6,6 @@ use crate::{
 };
 use std::hash::Hash;
 
-#[cfg(feature = "jvm-free")]
 #[allow(non_snake_case)]
 pub(crate) fn generatePlots(
     csvFile: &std::path::Path,
@@ -49,7 +48,6 @@ pub(crate) fn generatePlots(
     Ok(())
 }
 
-#[cfg(feature = "jvm-free")]
 #[allow(non_snake_case)]
 pub(crate) fn generateCsv(
     out: &mut impl std::io::Write,
@@ -67,7 +65,6 @@ pub(crate) fn generateCsv(
     out.flush().map_err(user)
 }
 
-#[cfg(feature = "jvm-free")]
 #[allow(non_snake_case)]
 fn writeCsv(
     out: &mut impl std::io::Write,
@@ -148,7 +145,6 @@ fn writeCsv(
     Ok(())
 }
 
-#[cfg(feature = "jvm-free")]
 #[allow(non_snake_case)]
 pub(crate) fn combineTables(
     target: &mut crate::recalibration_tables::ReportTable,
@@ -162,7 +158,6 @@ pub(crate) fn combineTables(
     }
 }
 
-#[cfg(feature = "jvm-free")]
 #[allow(non_snake_case)]
 pub(crate) fn generateReportTables(
     tables: [crate::recalibration_tables::ReportTable; 3],

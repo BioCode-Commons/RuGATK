@@ -1,10 +1,6 @@
 //! An ordered pair of GATKPath values and the results of their sequence comparison.
 #![allow(non_snake_case)]
 use crate::reference_sequence_table::{Reference, ReferenceSequenceTable};
-#[cfg(feature = "htsjdk-jni")]
-use crate::reference_types::HtsResult;
-#[cfg(feature = "htsjdk-jni")]
-use jni::JNIEnv;
 use std::collections::BTreeSet;
 use std::fmt::Write;
 
@@ -70,15 +66,6 @@ impl ReferencePair {
             writeln!(text, "\t{status:?}").expect("writing to String");
         }
         text
-    }
-    #[cfg(feature = "htsjdk-jni")]
-    pub fn equals(&self, env: &mut JNIEnv, other: &Self) -> HtsResult<bool> {
-        Ok(self.ref1.equals(env, &other.ref1)? && self.ref2.equals(env, &other.ref2)?)
-    }
-    #[cfg(feature = "htsjdk-jni")]
-    pub fn hashCode(&self, env: &mut JNIEnv) -> HtsResult<i32> {
-        let hash = 31_i32.wrapping_add(self.ref1.hashCode(env)?);
-        Ok(hash.wrapping_mul(31).wrapping_add(self.ref2.hashCode(env)?))
     }
 }
 

@@ -4,11 +4,7 @@ use crate::{
     variant_filter::VariantFilter,
     variant_filter_library::{VariantFilterLibrary, ALLOW_ALL_VARIANTS},
 };
-use jni::{
-    errors::Result,
-    objects::{JObject, JString},
-    JNIEnv,
-};
+use ruhtsjdk::htsjdk::variant::variantcontext::VariantContext;
 use std::{cell::Cell, rc::Rc};
 
 #[derive(Clone)]
@@ -26,25 +22,6 @@ pub enum NamedVariantFilter {
 impl From<VariantFilterLibrary> for NamedVariantFilter {
     fn from(filter: VariantFilterLibrary) -> Self {
         Self::Builtin(filter)
-    }
-}
-impl NamedVariantFilter {
-    pub fn from_java(env: &mut JNIEnv, predicate: &JObject) -> Result<Self> {
-        crate::variant_filter::require_argument(env, predicate)?;
-        let class = env.get_object_class(predicate)?;
-        let simple = JString::from(
-            env.call_method(class, "getSimpleName", "()Ljava/lang/String;", &[])?
-                .l()?,
-        );
-        let name: String = env.get_string(&simple)?.into();
-        let predicate = env.new_global_ref(predicate)?;
-        Ok(Self::Custom(
-            name,
-            Rc::new(move |env: &mut JNIEnv, vc: &JObject| {
-                env.call_method(&predicate, "test", "(Ljava/lang/Object;)Z", &[vc.into()])?
-                    .z()
-            }),
-        ))
     }
 }
 enum Delegate {
@@ -82,6 +59,8 @@ impl CountingVariantFilter {
     }
     pub fn resetFilteredCount(&self) {
         self.0.filteredCount.set(0);
+        // Only the binary subclasses override resetFilteredCount. A
+        // negation resets its own count and preserves its delegate's count.
         if let Delegate::And(lhs, rhs) | Delegate::Or(lhs, rhs) = &self.0.delegate {
             lhs.resetFilteredCount();
             rhs.resetFilteredCount();
@@ -130,19 +109,25 @@ impl CountingVariantFilter {
     pub fn negate(&self) -> Self {
         Self::with(Delegate::Not(self.clone()))
     }
-    pub fn test(&self, env: &mut JNIEnv, vc: &JObject) -> Result<bool> {
+    pub fn test(&self, vc: &VariantContext) -> bool {
         let accept = match &self.0.delegate {
-            Delegate::Leaf(NamedVariantFilter::Builtin(f)) => f.test(env, vc)?,
-            Delegate::Leaf(NamedVariantFilter::Custom(_, f)) => f.test(env, vc)?,
-            Delegate::And(l, r) => l.test(env, vc)? && r.test(env, vc)?,
-            Delegate::Or(l, r) => l.test(env, vc)? || r.test(env, vc)?,
-            Delegate::Not(f) => !f.test(env, vc)?,
+            Delegate::Leaf(NamedVariantFilter::Builtin(f)) => f.test(vc),
+            Delegate::Leaf(NamedVariantFilter::Custom(_, f)) => f.test(vc),
+            Delegate::And(l, r) => l.test(vc) && r.test(vc),
+            Delegate::Or(l, r) => l.test(vc) || r.test(vc),
+            Delegate::Not(f) => !f.test(vc),
         };
         if !accept {
             self.0
                 .filteredCount
                 .set(self.getFilteredCount().wrapping_add(1));
         }
-        Ok(accept)
+        accept
+    }
+}
+
+impl VariantFilter for CountingVariantFilter {
+    fn test(&self, vc: &VariantContext) -> bool {
+        CountingVariantFilter::test(self, vc)
     }
 }

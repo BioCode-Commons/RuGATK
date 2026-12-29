@@ -1,7 +1,7 @@
 //! Set operators for combining lists of intervals.
 #[allow(clippy::upper_case_acronyms)]
-#[derive(Clone, Copy, Default, Eq, PartialEq)]
-pub(crate) enum IntervalSetRule {
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
+pub enum IntervalSetRule {
     #[default]
     UNION,
     INTERSECTION,

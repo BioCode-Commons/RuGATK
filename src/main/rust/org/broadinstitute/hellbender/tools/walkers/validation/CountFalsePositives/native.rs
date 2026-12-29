@@ -50,7 +50,6 @@ impl CountFalsePositives {
             }
             // The stream codec exposes only canonical unfiltered <NON_REF> blocks.
             VariantSite::Local(VCFStreamRecord::ReferenceBlock { .. }) => false,
-            #[cfg(feature = "jvm-free")]
             VariantSite::Combined(site) => {
                 // The combined gVCF operator emits an unset FILTER. The ordinary
                 // VariantContext.getType includes NON_REF. A symbolic alternate

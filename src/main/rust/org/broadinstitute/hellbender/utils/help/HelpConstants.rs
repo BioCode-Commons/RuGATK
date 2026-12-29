@@ -33,7 +33,6 @@ pub const DOC_CAT_EXAMPLE: &str = "Example Tools";
 pub const DOC_CAT_TEST: &str = "Test Tools";
 
 /// Match the explicit membership of HelpConstants.getSuperCategoryMap.
-#[cfg(feature = "jvm-free")]
 #[allow(non_snake_case)]
 pub fn getSuperCategoryProperty(groupName: &str) -> &'static str {
     use crate::copy_number_program_group::CopyNumberProgramGroup;

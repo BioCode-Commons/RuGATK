@@ -1,25 +1,14 @@
-//! SampleReadFilter argument declarations for the GATK read filter descriptor.
+//! SampleReadFilter.test resolves the sample through the read group.
+use super::{read_group_record, rf, HtsResult, SAMRecord, Spec};
+use std::collections::HashSet;
 
-#[cfg(feature = "htsjdk-jni")]
-#[allow(non_upper_case_globals)]
-pub(crate) const samplesToKeep: crate::command_line_program::Argument =
-    crate::command_line_program::Argument {
-        name: "sample",
-        short: "sample",
-        kind: "String",
-        doc: "The name of the sample(s) to keep, filtering out all others",
-        cardinality: crate::command_line_program::Cardinality::ReadFilter(
-            crate::command_line_program::ReadFilterField {
-                owner: Some("SampleReadFilter"),
-                member: "samplesToKeep",
-                default_value: "null",
-                collection: true,
-                primitive: false,
-                optional: false,
-                expand: true,
-                advanced: false,
-                mutex: &[],
-                allowed: &[],
-            },
-        ),
-    };
+pub(super) const ARGUMENT: (Spec<'static>, &str) = (
+    Spec::new(rf::SAMPLE_NAME, rf::SAMPLE_NAME, false, true),
+    "SampleReadFilter",
+);
+
+#[inline]
+pub(super) fn test(read: &SAMRecord, inverted: bool, samples: &HashSet<&str>) -> HtsResult<bool> {
+    let sample = read_group_record(read, inverted)?.and_then(|rg| rg.getSample());
+    Ok(sample.is_some_and(|name| samples.contains(name)))
+}

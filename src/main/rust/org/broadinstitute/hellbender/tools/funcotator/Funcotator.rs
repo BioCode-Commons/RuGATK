@@ -28,6 +28,8 @@ pub(super) mod annotation;
 pub(in crate::funcotate_segments) mod args;
 #[path = "dataSources/gencode/GencodeFuncotationBuilder.rs"]
 mod builder;
+#[path = "dataSources/cosmic/CosmicFuncotationFactory.rs"]
+pub(super) mod cosmic;
 #[path = "DataSourceFuncotationFactory.rs"]
 pub(in crate::funcotate_segments) mod factory;
 #[path = "FlankSettings.rs"]
@@ -252,7 +254,7 @@ fn apply(
     settings: &Settings,
     reference: &mut ReferenceContext,
     fasta: &mut TranscriptFasta,
-    renderer: &VcfOutputRenderer,
+    renderer: &mut VcfOutputRenderer,
     compatible: bool,
 ) -> HtsResult<VC> {
     let mut ids: Vec<(&str, &str)> = Vec::new();
@@ -280,10 +282,12 @@ fn apply(
             }
             let mut value = String::new();
             renderer.write(&site, tx, &others, compatible, &mut value);
+            renderer.addGencode(tx);
             formatted.push((tx.id(), value));
         }
         annotations.push(formatted)
     }
+    renderer.finishGencode(&v)?;
     let mut attr = String::new();
     for (i, rows) in annotations.iter().enumerate() {
         if i != 0 {
@@ -298,7 +302,7 @@ fn apply(
             if let Some((_, s)) = row {
                 attr.push_str(s);
             }
-            renderer.appendTableAnnotations(&mut attr, gene, i, row.is_some());
+            renderer.appendTableAnnotations(&mut attr, id, gene, i, row.is_some());
             attr.push(']');
         }
     }
@@ -413,7 +417,9 @@ fn execute(args: &ParsedArguments<'_>) -> HtsResult<()> {
                 }
                 alleles.push((site, rows));
             }
-            renderer.prepare(&v, config.lookahead)?;
+            renderer.prepare(&v, config.lookahead, alleles.iter().flat_map(|(_, rows)| {
+                rows.iter().take(if config.mode == "ALL" { rows.len() } else { 1 })
+            }))?;
             let info = renderer.createFuncotationsFromMetadata(&v)?;
             for (i, (site, rows)) in alleles.iter().enumerate() {
                 renderer.write(&v, site, rows, i, config.mode, compatible, &ids, &info)?;
@@ -466,7 +472,7 @@ fn execute(args: &ParsedArguments<'_>) -> HtsResult<()> {
                 &config,
                 &mut reference,
                 &mut fasta,
-                &renderer,
+                &mut renderer,
                 compatible,
             )?;
             writer.add(result).map_err(writerError)

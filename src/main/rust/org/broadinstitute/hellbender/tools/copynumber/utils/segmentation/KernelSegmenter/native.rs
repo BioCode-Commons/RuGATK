@@ -1,18 +1,14 @@
 //! KernelSegmenter.java, native matrix construction for arbitrary observations.
 #![allow(non_snake_case)]
 use super::{Matrix, EPSILON, RANDOM_SEED};
-#[cfg(feature = "jvm-free")]
 use super::{calculateKernelApproximationDiagonal, findChangepointCandidates, selectChangepoints};
 use crate::{copy_number_argument_validation_utils::illegalArgument, failure::HtsResult};
 use commons_math::linear::SingularValueDecomposition;
 use rupicard_jdk::java::util::random::Random;
-#[cfg(feature = "jvm-free")]
 use std::cmp::Ordering;
 
-#[cfg(feature = "jvm-free")]
 pub(super) use crate::copy_ratio_segment::doubleStreamSum as stream_sum;
 
-#[cfg(feature = "jvm-free")]
 pub(crate) fn double_cmp(a: f64, b: f64) -> Ordering {
     // Java Double.compare makes all NaNs equal, after positive infinity.
     let canonical = |x: f64| if x.is_nan() { f64::NAN } else { x };
@@ -82,7 +78,6 @@ pub(super) fn calculateReducedObservationMatrix<T>(
     Ok(Matrix { values, columns: p })
 }
 
-#[cfg(feature = "jvm-free")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn findChangepoints<T>(
     data: &[T],

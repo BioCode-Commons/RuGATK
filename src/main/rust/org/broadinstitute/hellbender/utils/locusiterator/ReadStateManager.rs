@@ -1,79 +1,79 @@
-//! Collect all reads with the same start before advancing any sample.
+//! Downsample incoming reads per alignment start, then level each sample
+//! separately. Preserve the two distinct upstream random streams.
 #![allow(non_snake_case)]
 use crate::{
-    alignment_state_machine::AlignmentStateMachine,
-    libs_downsampling_info::LIBSDownsamplingInfo,
-    locus_iterator_by_state::LocusRead,
-    per_sample_read_state_manager::PerSampleReadStateManager,
-    reference_types::{Failure, HtsResult},
-    sample_partitioner::SamplePartitioner,
+    failure::{Failure, HtsResult},
+    locus_walker_context::{ContextIterator, LocusWalkerContext},
+    per_sample_read_state_manager_native::{ActiveState, PerSampleReadStateManager},
+    read_walker_native::mapped,
+    sample_partitioner_native::SamplePartitioner,
+    utils::newRandomDataGenerator,
 };
-use jni::JNIEnv;
+use commons_math::random::Well19937c;
+use ruhtsjdk::htsjdk::samtools::SAMRecord;
+use std::{cell::Cell, rc::Rc};
+
 pub(crate) struct ReadStateManager {
-    pub samples: Vec<PerSampleReadStateManager>,
+    samples: Vec<PerSampleReadStateManager>,
     partitioner: SamplePartitioner,
-    pending: Option<(String, i32)>,
+    random: Well19937c,
+    pending: Option<(i32, i32)>,
 }
+
 impl ReadStateManager {
-    pub fn new(samples: Vec<Option<String>>, info: LIBSDownsamplingInfo) -> HtsResult<Self> {
-        let mut active = Vec::with_capacity(samples.len());
-        for _ in &samples {
-            active.push(PerSampleReadStateManager::new(info)?);
-        }
-        Ok(Self {
-            samples: active,
-            partitioner: SamplePartitioner::new(info, samples)?,
+    pub(crate) fn new(samples: usize, target: i32) -> Self {
+        Self {
+            samples: (0..samples).map(|_| PerSampleReadStateManager::new(target)).collect(),
+            partitioner: SamplePartitioner::new(samples, target),
+            random: newRandomDataGenerator(),
             pending: None,
-        })
-    }
-    pub fn getFirst(&self) -> Option<&AlignmentStateMachine> {
-        self.samples.iter().find_map(|s| s.states.first())
-    }
-    pub fn readStartsAtCurrentPosition(&self, contig: &str, start: i32) -> bool {
-        self.pending
-            .as_ref()
-            .is_some_and(|(name, pos)| *pos == start && name == contig)
-    }
-    pub fn submitRead(&mut self, env: &mut JNIEnv, read: LocusRead) -> HtsResult<()> {
-        if self.samples.is_empty() {
-            return Err(Failure(
-                3,
-                "java.lang.IllegalArgumentException: samples list must not be empty".into(),
-            ));
         }
-        if self.pending.is_none() {
-            self.pending = Some((read.contig.clone(), read.start));
-        }
-        self.partitioner.submitRead(env, read)
     }
-    pub fn collectPendingReads(&mut self, env: &mut JNIEnv) -> HtsResult<()> {
-        self.collectPendingReadsWith(env, &mut |_| {})
-    }
-    pub(crate) fn collectPendingReadsWith(
-        &mut self,
-        env: &mut JNIEnv,
-        retain: &mut impl FnMut(&std::rc::Rc<LocusRead>),
+
+    pub(crate) fn submitRead(
+        &mut self, read: SAMRecord, contexts: &mut ContextIterator,
+        emit: &mut impl FnMut(LocusWalkerContext) -> HtsResult<()>,
     ) -> HtsResult<()> {
-        if self.pending.take().is_none() {
+        if !mapped(&read) {
             return Ok(());
         }
-        self.partitioner.doneSubmittingReads();
-        for (i, sample) in self.samples.iter_mut().enumerate() {
-            let reads = self.partitioner.getReadsForSample(i);
-            if reads.is_empty() {
-                continue;
-            }
-            let mut new_states = Vec::with_capacity(reads.len());
-            for read in reads {
-                let mut state = AlignmentStateMachine::new(read);
-                // A read without a reference-consuming CIGAR still belongs to
-                // the original read list, even though it makes no pileup.
-                retain(state.sharedRead());
-                if state.stepForwardOnGenome()?.is_some() {
-                    new_states.push(state);
+        let current = (
+            read.getReferenceIndex().map_err(|e| Failure(3, e.to_string()))?,
+            read.getAlignmentStart(),
+        );
+        if let Some(last) = self.pending {
+            if last != current {
+                self.collectPendingReads(contexts, emit)?;
+                if last.0 != current.0 {
+                    for sample in &mut self.samples {
+                        sample.clear();
+                    }
                 }
             }
-            sample.addStatesAtNextAlignmentStart(env, new_states)?;
+        }
+        self.pending = Some(current);
+        self.partitioner.submitRead(contexts.sampleIndex(&read)?, read)
+    }
+
+    pub(crate) fn collectPendingReads(
+        &mut self, contexts: &mut ContextIterator,
+        emit: &mut impl FnMut(LocusWalkerContext) -> HtsResult<()>,
+    ) -> HtsResult<()> {
+        let Some((_, start)) = self.pending.take() else {
+            return Ok(());
+        };
+        for (sample, manager) in self.samples.iter_mut().enumerate() {
+            let reads = self.partitioner.getReadsForSample(sample);
+            let mut states = Vec::with_capacity(reads.len());
+            for read in reads {
+                let end = read.getAlignmentEnd().map_err(|e| Failure(3, e.to_string()))?;
+                if end >= start {
+                    let lastIncluded = Rc::new(Cell::new(end));
+                    contexts.addSampledRead(&read, Some(lastIncluded.clone()), emit)?;
+                    states.push(ActiveState { end, lastIncluded });
+                }
+            }
+            manager.addStatesAtNextAlignmentStart(start, states, &mut self.random)?;
         }
         Ok(())
     }

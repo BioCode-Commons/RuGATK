@@ -59,69 +59,66 @@ fn runtime(err: impl ToString) -> Failure {
     Failure(3, err.to_string())
 }
 
+const DEFAULT_FILTERS: [&str; 5] = [
+    "WellformedReadFilter",
+    "MappedReadFilter",
+    "NonZeroReferenceLengthAlignmentReadFilter",
+    "NotDuplicateReadFilter",
+    "MappingQualityReadFilter",
+];
+
+fn validateReadFilters(args: &ParsedArguments<'_>) -> HtsResult<(i32, i32)> {
+    use crate::read_walker_native::filter_options::native::{validateWalkerPlugins, warning};
+    if !library::has_header_arguments(args) {
+        return Ok((DEFAULT_MINIMUM_MAPPING_QUALITY, i32::MAX));
+    }
+    let bounds = library::bind_plugin_fields(args, DEFAULT_MINIMUM_MAPPING_QUALITY)?;
+    for message in &args.warnings {
+        eprintln!("WARN  NamedArgumentDefinition - {message}");
+    }
+    library::validate_owners(args, true, false)?;
+    validateWalkerPlugins(args, &DEFAULT_FILTERS, true)?;
+    if args.values("disable-read-filter").iter().any(|n| n == "MappingQualityReadFilter") {
+        warning("Values were supplied for (MappingQualityReadFilter) that is also disabled");
+    }
+    Ok(bounds)
+}
+
+/// All three count commands register the same default filters. Resolve
+/// their names before checking required fields. Disabled plugins never
+/// need a predicate or the operands used by that predicate.
+pub(crate) fn parseReadCountArguments<'a>(
+    tool: &str,
+    specs: &'a [Spec<'a>],
+    raw: &[String],
+) -> HtsResult<Option<(ParsedArguments<'a>, (i32, i32))>> {
+    let mut bounds = (DEFAULT_MINIMUM_MAPPING_QUALITY, i32::MAX);
+    let parsed = CommandLineArgumentParser::new(specs)
+        .parseArgumentsWithPlugins(raw, |args| {
+            bounds = validateReadFilters(args).map_err(|e| e.1)?;
+            Ok(())
+        })
+        .map_err(|e| match e.class_name {
+            "joptsimple.MultipleArgumentsForOptionException" => Failure(3, format!("{}: {}", e.class_name, e.message)),
+            _ => Failure(1, e.message),
+        })?;
+    if crate::main_program::handle_file_request(tool, &parsed)? {
+        return Ok(None);
+    }
+    library::check_header_arguments(&parsed)?;
+    Ok(Some((parsed, bounds)))
+}
+
 pub(crate) fn getDefaultReadFilters<'a>(
     args: &'a ParsedArguments<'_>,
+    (minimum, maximum): (i32, i32),
 ) -> HtsResult<Vec<Predicate<'a>>> {
-    library::validate(args, true)?;
-    let minimum = integer(
-        args,
-        "minimum-mapping-quality",
-        DEFAULT_MINIMUM_MAPPING_QUALITY,
-    )?;
-    let maximum = integer(args, "maximum-mapping-quality", i32::MAX)?;
-    let defaults = [
-        "WellformedReadFilter",
-        "MappedReadFilter",
-        "NonZeroReferenceLengthAlignmentReadFilter",
-        "NotDuplicateReadFilter",
-        "MappingQualityReadFilter",
-    ];
-    // GATKReadFilterPluginDescriptor.validateAndResolvePlugins, scoped to
-    // this tool's defaults. Re-enabling a default should not apply it twice.
+    let defaults = DEFAULT_FILTERS;
     let disabled = args.values("disable-read-filter");
     let requested = args.values("read-filter");
     let inverted = args.values("inverted-read-filter");
     let no_defaults = args.get("disable-tool-default-read-filters") == Some("true");
     let is_default = |name: &str| defaults.contains(&name);
-    for (names, action) in [(requested, "enabled"), (disabled, "disabled")] {
-        for (i, name) in names.iter().enumerate() {
-            if names[..i].contains(name) {
-                return Err(Failure(1, format!("Illegal argument value: The read filter(s) are {action} more than once: {name}")));
-            }
-        }
-    }
-    if let Some(name) = requested
-        .iter()
-        .chain(inverted)
-        .find(|n| disabled.contains(n))
-    {
-        return Err(Failure(
-            1,
-            format!("The read filter(s): {name} are both enabled and disabled"),
-        ));
-    }
-    if requested.iter().any(|n| inverted.contains(n)) {
-        // The original prints the previously computed, empty disabled intersection.
-        return Err(Failure(
-            1,
-            "The read filter(s):  are both enabled and inverted".into(),
-        ));
-    }
-    for name in disabled.iter().filter(|n| !is_default(n)) {
-        Filter::parse(name, args, minimum, maximum)?;
-        eprintln!("WARN  GATKReadFilterPluginDescriptor - Disabled filter ({name}) is not enabled by this tool");
-    }
-    for name in requested.iter().filter(|n| is_default(n)) {
-        eprintln!("WARN  GATKReadFilterPluginDescriptor - Redundant enabled filter ({name}) is enabled for this tool by default");
-    }
-    if !no_defaults {
-        if let Some(name) = inverted.iter().find(|n| is_default(n)) {
-            return Err(Failure(1, format!("The read filter(s): [{name}] exist as tool default filters and were inverted, disable tool default read filters in order to use this filter")));
-        }
-    }
-    if disabled.iter().any(|n| n == "MappingQualityReadFilter") {
-        eprintln!("WARN  GATKReadFilterPluginDescriptor - Values were supplied for (MappingQualityReadFilter) that is also disabled");
-    }
     let mut filters = Vec::new();
     for name in defaults {
         if !no_defaults && !disabled.iter().any(|n| n == name) {
@@ -265,7 +262,7 @@ impl CollectReadCounts {
     }
 }
 
-fn run(args: &ParsedArguments) -> HtsResult<()> {
+fn run(args: &ParsedArguments, bounds: (i32, i32)) -> HtsResult<()> {
     let hdf5 = match args.get(FORMAT_LONG_NAME).unwrap_or("HDF5") {
         "TSV" => false,
         "HDF5" => true,
@@ -277,7 +274,7 @@ fn run(args: &ParsedArguments) -> HtsResult<()> {
         args.get("output")
             .ok_or("Argument output was missing: Argument 'output' is required")?,
     );
-    let mut filters = getDefaultReadFilters(args)?;
+    let mut filters = getDefaultReadFilters(args, bounds)?;
     let spec = args
         .get("reference")
         .map(HtsPath::new)
@@ -364,11 +361,11 @@ fn instanceMain(args: &[impl AsRef<OsStr>]) -> HtsResult<()> {
         .collect::<Result<Vec<_>, _>>()?;
     let mut specs = FIELDS.to_vec();
     specs.extend(library::ARGUMENTS.iter().map(|(spec, _)| *spec));
-    let parsed = CommandLineArgumentParser::new(&specs)
-        .parseArguments(&raw)
-        .map_err(|e| Failure(1, e.message))?;
+    let Some((parsed, bounds)) = parseReadCountArguments("CollectReadCounts", &specs, &raw)? else {
+        return Ok(());
+    };
     crate::command_line_program_native::checkTempDir(parsed.get("tmp-dir"))?;
-    run(&parsed)
+    run(&parsed, bounds)
 }
 
 pub fn run_os(args: &[impl AsRef<OsStr>]) -> ExitCode {

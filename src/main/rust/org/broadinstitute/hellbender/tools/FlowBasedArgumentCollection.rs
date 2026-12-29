@@ -1,64 +1,117 @@
-//! FlowBasedArgumentCollection, shared read-flow matrix settings.
+//! Flow-based options used when decoding the original tp/t0 representation.
 #![allow(non_snake_case)]
+use crate::failure::{Failure, HtsResult};
+use rupicard_barclay::argparser::command_line_argument_parser::{
+    ArgumentSpec as Spec, ParsedArguments,
+};
+use rupicard_jdk::java::lang::{double, integer::parseInt, j_str::JStr};
 
-use jni::objects::GlobalRef;
-
-pub const FLOW_USE_T0_TAG: &str = "flow-use-t0-tag";
-pub const REMOVE_LONGER_THAN_ONE_INDELS_LONG_NAME: &str = "flow-remove-non-single-base-pair-indels";
-pub const REMOVE_ONE_TO_ZERO_PROBS_LONG_NAME: &str = "flow-remove-one-zero-probs";
-pub const NUMBER_OF_POSSIBLE_PROBS_LONG_NAME: &str = "flow-quantization-bins";
-pub const FILLING_VALUE_LONG_NAME: &str = "flow-fill-empty-bins-value";
-pub const SYMMETRIC_INDELS_LONG_NAME: &str = "flow-symmetric-indel-probs";
-pub const REPORT_INS_OR_DEL_LONG_NAME: &str = "flow-report-insertion-or-deletion";
-pub const DISALLOW_LARGER_PROBS_LONG_NAME: &str = "flow-disallow-probs-larger-than-call";
-pub const LUMP_PROBS_LONG_NAME: &str = "flow-lump-probs";
-pub const PROB_SF_LONG_NAME: &str = "flow-probability-scaling-factor";
-pub const RETAIN_MAX_N_PROBS_BASE_LONG_NAME: &str = "flow-retain-max-n-probs-base-format";
-pub const FLOW_ORDER_CYCLE_LENGTH_LONG_NAME: &str = "flow-order-cycle-length";
-pub const FLOW_MATRIX_MODS_LONG_NAME: &str = "flow-matrix-mods";
-pub const FLOW_KEEP_BOUNDARY_FLOWS_LONG_NAME: &str = "keep-boundary-flows";
-
-pub const DEFAULT_FILLING_VALUE: f64 = 0.001;
-const DEFAULT_QUANTIZATION: i32 = 121;
-const DEFAULT_PROB_SCALING_FACTOR: i32 = 10;
-const DEFAULT_FLOW_ORDER_CYCLE_LENGTH: i32 = 4;
-
-#[derive(Clone)]
-pub struct FlowBasedArgumentCollection {
+pub(crate) struct FlowBasedArgumentCollection {
     pub useT0Tag: bool,
     pub removeLongerThanOneIndels: bool,
     pub removeOneToZeroProbs: bool,
-    pub probabilityQuantization: i32,
     pub fillingValue: f64,
     pub symmetricIndels: bool,
     pub onlyInsOrDel: bool,
     pub disallowLargerProbs: bool,
     pub lumpProbs: bool,
     pub retainMaxNProbs: bool,
-    pub probabilityScalingFactor: i32,
-    pub flowOrderCycleLength: i32,
-    // The read converter interprets the original Java String on demand.
-    pub flowMatrixMods: Option<GlobalRef>,
     pub keepBoundaryFlows: bool,
+    pub flowMatrixMods: Option<String>,
+}
+pub(crate) fn non_nullable(name: &str) -> Failure {
+    Failure(1, format!("Illegal argument value: Argument '{name}' is not a nullable argument type."))
 }
 
-impl Default for FlowBasedArgumentCollection {
-    fn default() -> Self {
-        Self {
-            useT0Tag: false,
-            removeLongerThanOneIndels: false,
-            removeOneToZeroProbs: false,
-            probabilityQuantization: DEFAULT_QUANTIZATION,
-            fillingValue: DEFAULT_FILLING_VALUE,
-            symmetricIndels: false,
-            onlyInsOrDel: false,
-            disallowLargerProbs: false,
-            lumpProbs: false,
-            retainMaxNProbs: false,
-            probabilityScalingFactor: DEFAULT_PROB_SCALING_FACTOR,
-            flowOrderCycleLength: DEFAULT_FLOW_ORDER_CYCLE_LENGTH,
-            flowMatrixMods: None,
-            keepBoundaryFlows: false,
-        }
+pub(crate) fn integerArg(args: &ParsedArguments<'_>, name: &str, default: i32) -> HtsResult<i32> {
+    let Some(raw) = args.get(name) else {
+        return Ok(default);
+    };
+    if raw == "null" {
+        return Err(non_nullable(name));
+    }
+    parseInt(&JStr::from(raw)).map_err(|_|Failure(1,format!("Argument {name} has a bad value: {raw}. Failure constructing 'Integer' from the string '{raw}'.")))
+}
+pub(crate) fn doubleArg(args: &ParsedArguments<'_>, name: &str, default: f64) -> HtsResult<f64> {
+    let Some(raw) = args.get(name) else {
+        return Ok(default);
+    };
+    if raw == "null" {
+        return Err(non_nullable(name));
+    }
+    double::parseDouble(&JStr::from(raw)).map_err(|_|Failure(1,format!("Argument {name} has a bad value: {raw}. Failure constructing 'Double' from the string '{raw}'.")))
+}
+
+impl FlowBasedArgumentCollection {
+    pub(crate) const ARGUMENTS: [(Spec<'static>, Option<&'static str>); 14] = [
+        (Spec::new("flow-use-t0-tag", "", true, false), Some("false")),
+        (
+            Spec::new("flow-remove-non-single-base-pair-indels", "", true, false),
+            Some("false"),
+        ),
+        (
+            Spec::new("flow-remove-one-zero-probs", "", true, false),
+            Some("false"),
+        ),
+        (
+            Spec::new("flow-quantization-bins", "", false, false),
+            Some("121"),
+        ),
+        (
+            Spec::new("flow-fill-empty-bins-value", "", false, false),
+            Some("0.001"),
+        ),
+        (
+            Spec::new("flow-symmetric-indel-probs", "", true, false),
+            Some("false"),
+        ),
+        (
+            Spec::new("flow-report-insertion-or-deletion", "", true, false),
+            Some("false"),
+        ),
+        (
+            Spec::new("flow-disallow-probs-larger-than-call", "", true, false),
+            Some("false"),
+        ),
+        (Spec::new("flow-lump-probs", "", true, false), Some("false")),
+        (
+            Spec::new("flow-retain-max-n-probs-base-format", "", true, false),
+            Some("false"),
+        ),
+        (
+            Spec::new("flow-probability-scaling-factor", "", false, false),
+            Some("10"),
+        ),
+        (
+            Spec::new("flow-order-cycle-length", "", false, false),
+            Some("4"),
+        ),
+        (Spec::new("flow-matrix-mods", "", false, false), None),
+        (
+            Spec::new("keep-boundary-flows", "", true, false),
+            Some("false"),
+        ),
+    ];
+
+    pub(crate) fn parse(args: &ParsedArguments<'_>) -> HtsResult<Self> {
+        let flag = |name| args.get(name) == Some("true");
+        // These options are parsed by Barclay but unused in the tp path.
+        integerArg(args, "flow-quantization-bins", 121)?;
+        let fillingValue = doubleArg(args, "flow-fill-empty-bins-value", 0.001)?;
+        integerArg(args, "flow-probability-scaling-factor", 10)?;
+        integerArg(args, "flow-order-cycle-length", 4)?;
+        Ok(Self {
+            useT0Tag: flag("flow-use-t0-tag"),
+            removeLongerThanOneIndels: flag("flow-remove-non-single-base-pair-indels"),
+            removeOneToZeroProbs: flag("flow-remove-one-zero-probs"),
+            fillingValue,
+            symmetricIndels: flag("flow-symmetric-indel-probs"),
+            onlyInsOrDel: flag("flow-report-insertion-or-deletion"),
+            disallowLargerProbs: flag("flow-disallow-probs-larger-than-call"),
+            lumpProbs: flag("flow-lump-probs"),
+            retainMaxNProbs: flag("flow-retain-max-n-probs-base-format"),
+            keepBoundaryFlows: flag("keep-boundary-flows"),
+            flowMatrixMods: args.get("flow-matrix-mods").map(str::to_owned),
+        })
     }
 }

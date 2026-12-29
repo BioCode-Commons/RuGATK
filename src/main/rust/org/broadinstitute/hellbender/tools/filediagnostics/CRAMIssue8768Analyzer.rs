@@ -1,6 +1,7 @@
 //! GATK 4.7.0.0 CRAMIssue8768Analyzer.
 #![allow(non_snake_case)]
 use crate::failure::{Failure, HtsResult};
+use crate::gatk_path::GATKPath;
 use ruhtsjdk::htsjdk::samtools::{
     cram::{
         build::{CRAMReferenceRegion, CramIO},
@@ -34,19 +35,28 @@ struct BadContig {
     badContainers: Vec<ContainerStats>,
 }
 pub(crate) struct CRAMIssue8768Analyzer<'a> {
-    inputPath: &'a str,
+    inputPath: Option<&'a GATKPath<'a>>,
     outputStream: File,
     referenceSource: ReferenceSource<'static>,
     compressorCache: CompressorCache,
     verbose: bool,
     echoToConsole: bool,
     mismatchRateThreshold: f64,
-    tsvOutputPath: Option<&'a str>,
+    tsvOutputPath: Option<GATKPath<'a>>,
     retCode: i32,
 }
 
 const RUNTIME: &str = "java.lang.RuntimeException";
 const IO: &str = "htsjdk.samtools.util.RuntimeIOException";
+
+#[track_caller]
+fn null_path(field: &str) -> Failure {
+    exception(
+        "java.lang.NullPointerException",
+        format!(r#"Cannot invoke "org.broadinstitute.hellbender.engine.GATKPath.toPath()" because "{field}" is null"#),
+    )
+}
+
 #[track_caller]
 fn exception(class: &str, message: impl Display) -> Failure {
     Failure(
@@ -159,18 +169,20 @@ fn tsv_field(s: &str) -> String {
 
 impl<'a> CRAMIssue8768Analyzer<'a> {
     pub(crate) fn new(
-        inputPath: &'a str,
-        textOutputPath: &str,
-        tsvOutputPath: Option<&'a str>,
-        referencePath: &str,
+        inputPath: Option<&'a GATKPath<'a>>,
+        textOutputPath: Option<GATKPath<'_>>,
+        tsvOutputPath: Option<GATKPath<'a>>,
+        referencePath: Option<GATKPath<'_>>,
         mismatchRateThreshold: f64,
         verbose: bool,
         echoToConsole: bool,
     ) -> HtsResult<Self> {
-        let referenceSource = ReferenceSource::fromPath(referencePath)
+        let referencePath = referencePath.ok_or_else(|| null_path("referencePath"))?;
+        let referenceSource = ReferenceSource::fromPath(referencePath.toPath()?)
             .map_err(|e| exception("htsjdk.samtools.SAMException", e))?;
-        let outputStream =
-            File::create(textOutputPath).map_err(|e| file_error(IO, textOutputPath, e))?;
+        let outputPath = textOutputPath.ok_or_else(|| null_path("this.outputPath"))?;
+        let path = outputPath.toPath()?;
+        let outputStream = File::create(path).map_err(|e| file_error(IO, &path.to_string_lossy(), e))?;
         Ok(Self {
             inputPath,
             outputStream,
@@ -199,11 +211,12 @@ impl<'a> CRAMIssue8768Analyzer<'a> {
         }
         Ok(())
     }
-    fn filename(&self) -> &str {
-        Path::new(self.inputPath)
+    fn filename(&self) -> HtsResult<&str> {
+        let input = self.inputPath.ok_or_else(|| null_path("this.inputPath"))?;
+        Ok(input.toPath()?
             .file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or(self.inputPath)
+            .unwrap_or(input.getRawInputString()))
     }
 
     pub(crate) fn doAnalysis(&mut self) -> HtsResult<()> {
@@ -214,12 +227,14 @@ impl<'a> CRAMIssue8768Analyzer<'a> {
         let mut ordinal = 0i32;
         let mut good_count = 0;
         let mut previous: Option<AlignmentContext> = None;
-        let input = File::open(self.inputPath).map_err(|e| file_error(IO, self.inputPath, e))?;
+        let inputPath = self.inputPath.ok_or_else(|| null_path("this.inputPath"))?;
+        let path = inputPath.toPath()?;
+        let input = File::open(path).map_err(|e| file_error(IO, &path.to_string_lossy(), e))?;
         let mut stream =
             CountingInputStream::new(InputStreamUtils::fromReader(BufReader::new(input)));
         let version = self.analyzeCRAMHeader(&mut stream)?.getCRAMVersion();
         let header = Arc::new(
-            Container::readSAMFileHeaderContainer(&version, &mut stream, Some(self.inputPath))
+            Container::readSAMFileHeaderContainer(&version, &mut stream, Some(inputPath.getRawInputString()))
                 .map_err(|e| exception(IO, e))?,
         );
         loop {
@@ -279,15 +294,15 @@ impl<'a> CRAMIssue8768Analyzer<'a> {
         }
         drop(stream);
         self.retCode = self.printTextResults(&badContigs, &goodContainers)?;
-        if let Some(path) = self.tsvOutputPath {
-            self.printTSVResults(&badContigs, &goodContainers, path, &header)?;
+        if let Some(path) = &self.tsvOutputPath {
+            self.printTSVResults(&badContigs, &goodContainers, path.toPath()?, &header)?;
         }
         Ok(())
     }
 
     fn analyzeCRAMHeader(&mut self, input: &mut impl CramInput) -> HtsResult<CramHeader> {
         let header = CramIO::readCramHeader(input).map_err(|e| exception(RUNTIME, e))?;
-        self.emitln(&format!("CRAM File Name: {}", self.filename()))?;
+        self.emitln(&format!("CRAM File Name: {}", self.filename()?))?;
         self.emitln(&format!(
             "CRAM Version: {}",
             header.getCRAMVersion().toString()
@@ -525,12 +540,12 @@ impl<'a> CRAMIssue8768Analyzer<'a> {
         &self,
         bad: &[BadContig],
         good: &[ContainerStats],
-        path: &str,
+        path: &Path,
         header: &SAMFileHeader,
     ) -> HtsResult<()> {
+        let filename = tsv_field(self.filename()?);
         let write = || -> io::Result<()> {
             let mut out = BufWriter::new(File::create(path)?);
-            let filename = tsv_field(self.filename());
             let composeLine = |out: &mut BufWriter<File>, s: &ContainerStats| -> io::Result<()> {
                 let ctx = s.alignmentContext;
                 let id = ctx.getReferenceContext().getReferenceContextID();
@@ -569,6 +584,6 @@ impl<'a> CRAMIssue8768Analyzer<'a> {
             }
             out.flush()
         };
-        write().map_err(|e| file_error(RUNTIME, path, e))
+        write().map_err(|e| file_error(RUNTIME, &path.to_string_lossy(), e))
     }
 }

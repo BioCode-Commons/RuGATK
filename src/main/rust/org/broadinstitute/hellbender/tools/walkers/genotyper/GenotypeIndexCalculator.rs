@@ -159,8 +159,6 @@ pub fn computeMaxAcceptableAlleleCount(
     ploidy: i32,
     max_genotype_count: i32,
 ) -> Result<i32, String> {
-    #[cfg(not(feature = "jvm-free"))]
-    use crate::genotype_math::{binomial_log, factorial_log, unary_double};
     if ploidy < 0 {
         return Err(format!(
             "java.lang.IllegalArgumentException: negative ploidy {ploidy}"
@@ -169,16 +167,6 @@ pub fn computeMaxAcceptableAlleleCount(
     if ploidy == 1 {
         return Ok(max_genotype_count);
     }
-    #[cfg(not(feature = "jvm-free"))]
-    let (log_limit, x) = {
-        let log_limit = unary_double("log", f64::from(max_genotype_count))?;
-        let x = unary_double(
-            "exp",
-            (factorial_log(ploidy as u32)? + log_limit) / f64::from(ploidy),
-        )?;
-        (log_limit, x)
-    };
-    #[cfg(feature = "jvm-free")]
     let (log_limit, x) = {
         // A nonpositive budget starts at allele count zero. As the search
         // descends, Commons Math first rejects n = -1 (not a negative k).
@@ -201,19 +189,10 @@ pub fn computeMaxAcceptableAlleleCount(
         (log_limit, x)
     };
     // Rust's saturating float-to-int cast matches Java d2i, including NaN.
-    #[cfg(not(feature = "jvm-free"))]
-    let (lower, mut a) = (
-        unary_double("floor", x)? as i32,
-        unary_double("ceil", x)? as i32,
-    );
-    #[cfg(feature = "jvm-free")]
     let (lower, mut a) = (x.floor() as i32, x.ceil() as i32);
     let lower = lower.wrapping_sub(ploidy).wrapping_sub(1);
     while a >= lower {
         let (n, k) = binomial_args(ploidy, a);
-        #[cfg(not(feature = "jvm-free"))]
-        let log_count = binomial_log(n, k)?;
-        #[cfg(feature = "jvm-free")]
         let log_count = commons_math::combinatorics::binomial_coefficient_log(n, k)
             .map_err(|e| format!("binomialCoefficientLog({n}, {k}): {e:?}"))?;
         if log_limit >= log_count {
@@ -264,7 +243,6 @@ fn map_with(
 
 /// PL reindexing on the native GenomicsDB path. This reuses the exact
 /// integer coefficients from the same RuPicard revision as the JDK port.
-#[cfg(feature = "native-genotypes")]
 pub mod native {
     pub fn indexOfFirstGenotypeWithAllele(ploidy: i32, allele: i32) -> Result<i64, String> {
         if allele == 0 {
@@ -301,7 +279,6 @@ pub mod native {
     }
 
     /// The caller has grouped allele counts in increasing allele order.
-    #[cfg(feature = "jvm-free")]
     pub(crate) fn alleleCountsToIndex(
         ploidy: i32,
         ascending: impl DoubleEndedIterator<Item = (i32, i32)>,
@@ -314,68 +291,5 @@ pub mod native {
             i32::try_from(map.len()).map_err(|_| "allele map exceeds the Java int range")?;
         let count = genotypeCount(ploidy, alleles)?;
         super::map_with(ploidy, map, count, &mut indexOfFirstGenotypeWithAllele)
-    }
-}
-
-/// JNI callers already own an HTSJDK JVM. Use its Commons Math classes and
-/// leave exceptions pending on the original thread instead of starting a worker.
-#[cfg(feature = "htsjdk-jni")]
-pub(crate) mod in_process {
-    use crate::commons_binomial;
-    use jni::JNIEnv;
-
-    pub(crate) fn indexOfFirstGenotypeWithAllele(
-        env: &mut JNIEnv,
-        ploidy: i32,
-        allele: i32,
-    ) -> Result<i64, String> {
-        if allele == 0 {
-            return Ok(0);
-        }
-        let (n, k) = super::binomial_args(ploidy, allele);
-        // Keep the original Java exception type and diagnostics on failure.
-        if let Ok(exact) = commons_math::combinatorics::binomial_coefficient(n, k) {
-            return Ok(exact);
-        }
-        commons_binomial::coefficient(env, n, k).map_err(|e| e.to_string())
-    }
-
-    pub(crate) fn genotypeCount(
-        env: &mut JNIEnv,
-        ploidy: i32,
-        alleles: i32,
-    ) -> Result<i32, String> {
-        let count = indexOfFirstGenotypeWithAllele(env, ploidy, alleles)?;
-        if count == -1 || count >= i64::from(i32::MAX) {
-            let (n, k) = super::binomial_args(ploidy, alleles);
-            let diagnostic = commons_binomial::diagnostic(env, n, k, ploidy, alleles)
-                .map_err(|e| e.to_string())?;
-            return Err(format!("java.lang.IllegalArgumentException: {diagnostic}"));
-        }
-        Ok(count as i32)
-    }
-
-    /// Counts are in ascending allele order and include zero-count entries.
-    pub(crate) fn alleleCountsToIndex(
-        env: &mut JNIEnv,
-        ploidy: i32,
-        counts: impl DoubleEndedIterator<Item = (i32, i32)>,
-    ) -> Result<i32, String> {
-        super::calculate_index_with(ploidy, counts.rev(), &mut |p, a| {
-            indexOfFirstGenotypeWithAllele(env, p, a)
-        })
-    }
-
-    pub(crate) fn newToOldGenotypeMap(
-        env: &mut JNIEnv,
-        ploidy: i32,
-        map: &[i32],
-    ) -> Result<Vec<i32>, String> {
-        let alleles =
-            i32::try_from(map.len()).map_err(|_| "allele map exceeds the Java int range")?;
-        let count = genotypeCount(env, ploidy, alleles)?;
-        super::map_with(ploidy, map, count, &mut |p, a| {
-            indexOfFirstGenotypeWithAllele(env, p, a)
-        })
     }
 }

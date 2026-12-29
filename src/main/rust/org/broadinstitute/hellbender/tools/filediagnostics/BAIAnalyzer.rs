@@ -1,38 +1,22 @@
-use super::*;
-pub(super) fn doAnalysis(env: &mut JNIEnv, input: &JObject, output: &JObject) -> HtsResult<()> {
-    let at = Site::new(
-        "org.broadinstitute.hellbender.tools.filediagnostics.BAIAnalyzer",
-        "doAnalysis",
-        "BAIAnalyzer.java",
-        24,
-    );
-    let label = if output.is_null() {
-        "null".into()
-    } else {
-        hts_analyzer::asString(env, output)?
-    };
-    program::system_line(env, "out", &format!("\nOutput written to {label}\n"))?;
-    let path = crate::gatk_path::toPath(env, input).at(env, at)?;
-    let source = env
-        .call_method(path, "toFile", "()Ljava/io/File;", &[])
-        .at(env, at)?
-        .l()?;
-    if output.is_null() {
-        env.throw_new("java/lang/NullPointerException",
-            r#"Cannot invoke "org.broadinstitute.hellbender.engine.GATKPath.getRawInputString()" because "this.outputPath" is null"#)?;
-        return Err(at.propagates(env, jni::errors::Error::JavaException));
+use super::{exception, GATKPath, HtsResult, IO};
+use ruhtsjdk::htsjdk::samtools::BAMIndexer;
+
+pub(super) fn doAnalysis(input: &GATKPath<'_>, output: Option<&GATKPath<'_>>) -> HtsResult<()> {
+    // The status message uses the tagged display name. The actual output
+    // is a java.io.File constructed from the untagged raw string.
+    match output {
+        Some(name) => println!("\nOutput written to {name}\n"),
+        None => println!("\nOutput written to null\n"),
     }
-    let raw = env
-        .call_method(output, "getRawInputString", "()Ljava/lang/String;", &[])
-        .at(env, at)?
-        .l()?;
-    let target = env.new_object("java/io/File", "(Ljava/lang/String;)V", &[(&raw).into()])?;
-    env.call_static_method(
-        "htsjdk/samtools/BAMIndexer",
-        "createAndWriteIndex",
-        "(Ljava/io/File;Ljava/io/File;Z)V",
-        &[(&source).into(), (&target).into(), true.into()],
-    )
-    .at(env, at)?;
-    Ok(())
+    let path = input.toPath()?;
+    let output = output.ok_or_else(|| exception(
+        "java.lang.NullPointerException",
+        r#"Cannot invoke "org.broadinstitute.hellbender.engine.GATKPath.getRawInputString()" because "this.outputPath" is null"#,
+    ))?;
+    let name = rupicard_jdk::java::io::file::file_name(output.getRawInputString());
+    if !path.exists() {
+        return Err(exception(IO, path.display()));
+    }
+    BAMIndexer::createAndWriteIndex(path, name, true)
+        .map_err(|e| exception("htsjdk.samtools.SAMException", e))
 }

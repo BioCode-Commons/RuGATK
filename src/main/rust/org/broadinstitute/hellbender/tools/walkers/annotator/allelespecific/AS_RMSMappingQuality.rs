@@ -1,183 +1,157 @@
-//! Allele-specific RMS mapping quality reduction.
+//! AS_RMSMappingQuality as a reducible joint-genotyping annotation.
 #![allow(non_snake_case)]
-use crate::allele_specific_annotation_data::{decimal, fields, parse_double, RawData};
-use jni::{errors::Result, JNIEnv};
-pub(crate) fn combineRawData(env: &mut JNIEnv, data: &RawData) -> Result<String> {
-    let mut totals: Vec<Option<f64>> = vec![None; data.count];
-    for row in &data.rows {
-        let mut sample = vec![None; data.count];
-        for (i, s) in fields(&row.value, '|').into_iter().enumerate() {
-            let pos = row.target(env, i)?;
-            let value = if s.is_empty() {
-                None
-            } else {
-                Some(parse_double(env, s)?)
-            };
-            if let Some(pos) = pos {
-                sample[pos] = value;
-            }
-        }
-        for (sum, value) in totals.iter_mut().zip(sample) {
-            if let Some(value) = value {
-                *sum = Some(sum.map_or(value, |n| n + value));
-            }
-        }
-    }
-    let mut output = Vec::with_capacity(data.count);
-    for n in totals {
-        output.push(decimal(env, "%.2f", n.unwrap_or(0.0))?)
-    }
-    Ok(output.join("|"))
-}
 
 use crate::{
-    annotation_values::{put, string_key},
-    gatk_vcf_constants::{AS_RAW_RMS_MAPPING_QUALITY_KEY, AS_RMS_MAPPING_QUALITY_KEY},
-    instance_method::invoke,
-    reference_types::{Failure, HtsResult},
-    rms_mapping_quality::{has, rawString, rms},
+    annotation_utils_native::formatTwoDecimals,
+    failure::{Failure, HtsResult},
+    gatk_vcf_constants::AS_RAW_RMS_MAPPING_QUALITY_KEY,
 };
-use jni::objects::{JIntArray, JObject, JString};
-use std::sync::atomic::{AtomicBool, Ordering};
-const OWNER: &str =
-    "org.broadinstitute.hellbender.tools.walkers.annotator.allelespecific.AS_RMSMappingQuality";
+use ruhtsjdk::htsjdk::variant::variantcontext::{Allele, VariantContext};
+use rupicard_jdk::java::lang::{double, j_str::JStr};
 
-pub fn getADcounts(env: &mut JNIEnv, vc: &JObject) -> HtsResult<Option<Vec<i32>>> {
-    env.with_local_frame(10,|env|{
- let gs=invoke!(env,vc,"getGenotypes","()Lhtsjdk/variant/variantcontext/GenotypesContext;",&[])?.l()?;
- if gs.is_null() || invoke!(env,&gs,"size","()I",&[])?.i()?==0{
- static GENOTYPE_LOGGER:AtomicBool=AtomicBool::new(false);
- if !GENOTYPE_LOGGER.swap(true,Ordering::Relaxed){crate::logging_utils::log(env,OWNER,"warn","VC does not have genotypes -- annotations were calculated in wrong order")?;}
- return Ok(None);
- }
- let n=invoke!(env,vc,"getNAlleles","()I",&[])?.i()? as usize;
- let mut sums=vec![0_i32;n];
- let mut counts=vec![0_i32;n];
- let it=invoke!(env,&gs,"iterator","()Ljava/util/Iterator;",&[])?.l()?;
- while invoke!(env,&it,"hasNext","()Z",&[])?.z()?{
- let gt=invoke!(env,&it,"next","()Ljava/lang/Object;",&[])?.l()?;
- let gt=env.auto_local(gt);
- if invoke!(env,&*gt,"hasAD","()Z",&[])?.z()? && n>1{
- let ad=JIntArray::from(invoke!(env,&*gt,"getAD","()[I",&[])?.l()?);
- let ad=env.auto_local(ad);
- let len=env.get_array_length(&*ad)? as usize;
- if len<n{return Err(Failure(3,format!("java.lang.ArrayIndexOutOfBoundsException: Index {} out of bounds for length {len}",len.max(1))));}
- env.get_int_array_region(&*ad,1,&mut counts[1..])?;
- for i in 1..n {sums[i]=sums[i].wrapping_add(counts[i]);}
- }
- }
- Ok(Some(sums))
- })
+fn error(e: impl ToString) -> Failure {
+    Failure(3, e.to_string())
 }
 
-fn parseRawDataString(
-    env: &mut JNIEnv,
-    original: &JObject,
-    raw: &str,
-) -> HtsResult<Vec<Option<f64>>> {
-    crate::allele_specific_annotation_data::check_reference(env, original)?;
-    let count = invoke!(env, original, "size", "()I", &[])?.i()? as usize;
-    let mut values = vec![None; count];
-    for (i, token) in fields(raw, '|').into_iter().enumerate() {
-        let Some(slot) = values.get_mut(i) else {
-            invoke!(
-                env,
-                original,
-                "get",
-                "(I)Ljava/lang/Object;",
-                &[(i as i32).into()]
-            )?;
-            return Err(Failure(3,format!("java.lang.IndexOutOfBoundsException: Index {i} out of bounds for length {count}")));
-        };
-        if !token.is_empty() {
-            *slot = Some(parse_double(env, token)?);
+/// Separate one-shot warnings for the two loggers in AS_RMSMappingQuality.
+#[cfg(feature = "gkl-bgzf")]
+#[derive(Default)]
+pub(crate) struct EmptyLikelihoods {
+    alleleWarning: bool,
+    genotypeWarning: bool,
+}
+
+#[cfg(feature = "gkl-bgzf")]
+impl EmptyLikelihoods {
+    fn warn(issued: &mut bool, text: &str) {
+        if !*issued {
+            *issued = true;
+            if crate::command_line_program_native::warnEnabled() {
+                crate::gatk_annotation_plugin_native::warning("AS_RMSMappingQuality", format_args!("{text}"));
+            }
+        }
+    }
+
+    /// No informative evidence means the per-allele square-sum map has no
+    /// ALT entries. getADcounts still precedes the missing-allele warning.
+    /// Validate the same AD indices without accumulating unused depths.
+    pub(crate) fn annotate(&mut self, vc: &VariantContext) -> HtsResult<String> {
+        let genotypes = vc.getGenotypes();
+        let alleles = vc.getAlleles().len();
+        if genotypes.isEmpty() {
+            Self::warn(&mut self.genotypeWarning, "VC does not have genotypes -- annotations were calculated in wrong order");
+        } else if alleles > 1 {
+            for gt in genotypes.iterator().map_err(error)? {
+                if let Some(ad) = gt.getAD() {
+                    if ad.len() < alleles {
+                        return Err(error(format!(
+                            "java.lang.ArrayIndexOutOfBoundsException: Index {} out of bounds for length {}",
+                            ad.len().max(1), ad.len(),
+                        )));
+                    }
+                }
+            }
+        }
+        if alleles > 1 {
+            Self::warn(&mut self.alleleWarning, "ERROR: VC allele is not found in annotation alleles -- maybe there was trimming?");
+        }
+        // The Java formatter appends neither a value nor a delimiter for
+        // missing ALT entries. HTSJDK writes the key with an empty value.
+        Ok(String::new())
+    }
+}
+
+fn parseRawDataString(raw: &str, n: usize) -> HtsResult<Vec<Option<f64>>> {
+    let mut values = vec![None; n];
+    for (i, part) in raw.trim_end_matches('|').split('|').enumerate() {
+        let slot = values.get_mut(i).ok_or_else(|| error(format!(
+            "java.lang.IndexOutOfBoundsException: Index {i} out of bounds for length {n}"
+        )))?;
+        if !part.is_empty() {
+            *slot = Some(double::parseDouble(&JStr::from(part)).map_err(error)?);
         }
     }
     Ok(values)
 }
 
-fn makeFinalizedAnnotationString(
-    env: &mut JNIEnv,
-    vc: &JObject,
-    original: &JObject,
-    values: &[Option<f64>],
-) -> HtsResult<(String, String)> {
-    let counts = getADcounts(env, vc)?;
-    let alleles = invoke!(env, vc, "getAlleles", "()Ljava/util/List;", &[])?.l()?;
-    let n = invoke!(env, &alleles, "size", "()I", &[])?.i()?;
-    let mut projected = Vec::with_capacity(n as usize);
+fn makeRawAnnotationString(values: impl IntoIterator<Item = Option<f64>>) -> String {
     let mut result = String::new();
-    for i in 0..n {
-        let allele = invoke!(env, &alleles, "get", "(I)Ljava/lang/Object;", &[i.into()])?.l()?;
-        let allele = env.auto_local(allele);
-        let index = invoke!(
-            env,
-            original,
-            "indexOf",
-            "(Ljava/lang/Object;)I",
-            &[(&*allele).into()]
-        )?
-        .i()?;
-        let value = values.get(index as usize);
-        projected.push(value.copied().flatten().unwrap_or(0.0));
-        if i == 0 {
-            continue;
-        }
+    for value in values {
         if !result.is_empty() {
-            result.push(',');
+            result.push('|');
         }
-        match value {
-            Some(Some(squares)) => {
-                let counts=counts.as_ref().ok_or_else(||Failure(3,"java.lang.NullPointerException: Cannot invoke \"java.util.Map.get(Object)\" because \"variantADs\" is null".into()))?;
-                let mq = rms(env, *squares, i64::from(counts[i as usize]))?;
-                result.push_str(&decimal(env, "%.2f", mq)?);
-            }
-            Some(None) => result.push('.'),
-            None => {
-                static ALLELE_LOGGER: AtomicBool = AtomicBool::new(false);
-                if !ALLELE_LOGGER.swap(true, Ordering::Relaxed) {
-                    crate::logging_utils::log(env,OWNER,"warn","ERROR: VC allele is not found in annotation alleles -- maybe there was trimming?")?;
-                }
+        if let Some(value) = value {
+            result.push_str(&formatTwoDecimals(value));
+        } else {
+            use crate::variant_annotator_engine_native::InfoFieldAnnotation::ASRMSMappingQuality;
+            result.push_str(ASRMSMappingQuality.getEmptyRawValue());
+        }
+    }
+    result
+}
+
+pub(crate) fn combineRawData<'a>(
+    targets: &[Allele],
+    rows: impl IntoIterator<Item = (&'a [Allele], &'a str)>,
+) -> HtsResult<String> {
+    let mut totals = vec![None; targets.len()];
+    for (alleles, raw) in rows {
+        let squares = parseRawDataString(raw, alleles.len())?;
+        for (a, sum) in targets.iter().zip(&mut totals) {
+            if let Some(value) = alleles.iter().rposition(|x| x == a).and_then(|i| squares[i]) {
+                *sum = Some(sum.map_or(value, |s| s + value));
             }
         }
     }
-    let raw = projected
-        .into_iter()
-        .map(|x| decimal(env, "%.2f", x))
-        .collect::<Result<Vec<_>>>()?
-        .join("|");
-    Ok((result, raw))
+    Ok(makeRawAnnotationString(totals))
 }
 
-pub fn finalizeRawData<'j>(
-    env: &mut JNIEnv<'j>,
-    vc: &JObject,
-    originalVC: &JObject,
-) -> HtsResult<JObject<'j>> {
-    env.with_local_frame_returning_local(28, |env| {
-        let key = string_key(env, AS_RAW_RMS_MAPPING_QUALITY_KEY)?;
-        let result = env.new_object("java/util/HashMap", "()V", &[])?;
-        if !has(env, vc, &key)? {
-            return Ok(result);
+fn getADcounts(vc: &VariantContext, warn: &mut impl FnMut(&str)) -> HtsResult<Vec<i32>> {
+    let genotypes = vc.getGenotypes();
+    if genotypes.size() == 0 {
+        warn("VC does not have genotypes -- annotations were calculated in wrong order");
+        return Err(error("java.lang.NullPointerException"));
+    }
+    let mut depths = vec![0i32; vc.getAlleles().len()];
+    for gt in genotypes.iterator().map_err(error)? {
+        if let Some(ad) = gt.getAD() {
+            for (i, d) in depths.iter_mut().enumerate().skip(1) {
+                let value = ad.get(i).ok_or_else(|| error(format!(
+                    "java.lang.ArrayIndexOutOfBoundsException: Index {i} out of bounds for length {}", ad.len()
+                )))?;
+                *d = d.wrapping_add(*value);
+            }
         }
-        let raw = rawString(env, vc, &key)?;
-        if raw.is_null() {
-            return Ok(result);
-        }
-        let raw: String = env.get_string(<&JString>::from(&raw))?.into();
-        let original = invoke!(env, originalVC, "getAlleles", "()Ljava/util/List;", &[])?.l()?;
-        let values = parseRawDataString(env, &original, &raw)?;
-        let (finalized, raw) = makeFinalizedAnnotationString(env, vc, &original, &values)?;
-        let finalized = env.new_string(finalized)?;
-        put(env, &result, AS_RMS_MAPPING_QUALITY_KEY, &finalized)?;
-        let raw = env.new_string(raw)?;
-        put(env, &result, AS_RAW_RMS_MAPPING_QUALITY_KEY, &raw)?;
-        Ok(result)
-    })
+    }
+    Ok(depths)
 }
 
-/// Both annotate and annotateRawData return an immutable empty map without likelihoods.
-pub(crate) fn annotate<'j>(env: &mut JNIEnv<'j>, vc: &JObject) -> HtsResult<JObject<'j>> {
-    crate::utils::nonNull(vc)?;
-    Ok(crate::annotation_values::empty_map(env)?)
+pub(crate) fn finalizeRawData(
+    vc: &VariantContext,
+    originalVC: &VariantContext,
+    warn: &mut impl FnMut(&str),
+) -> HtsResult<Option<(String, String)>> {
+    if !vc.hasAttribute(AS_RAW_RMS_MAPPING_QUALITY_KEY) {
+        return Ok(None);
+    }
+    let Some(raw) = vc.getAttributeAsString(AS_RAW_RMS_MAPPING_QUALITY_KEY, "") else {
+        return Ok(None);
+    };
+    let original = originalVC.getAlleles();
+    let values = parseRawDataString(&raw, original.len())?;
+    let depths = getADcounts(vc, warn)?;
+    let lookup = |a: &Allele| original.iter().position(|x| x == a);
+    let mut reduced = String::new();
+    for (a, depth) in vc.getAlternateAlleles().iter().zip(&depths[1..]) {
+        if !reduced.is_empty() {
+            reduced.push(',');
+        }
+        match lookup(a).map(|i| values[i]) {
+            Some(Some(value)) => reduced.push_str(&formatTwoDecimals((value / f64::from(*depth)).sqrt())),
+            Some(None) => reduced.push('.'),
+            None => warn("ERROR: VC allele is not found in annotation alleles -- maybe there was trimming?"),
+        }
+    }
+    let projected = vc.getAlleles().iter().map(|a| lookup(a).and_then(|i| values[i]));
+    Ok(Some((reduced, makeRawAnnotationString(projected))))
 }

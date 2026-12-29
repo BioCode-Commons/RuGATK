@@ -136,13 +136,6 @@ impl fmt::Display for Kmer {
 }
 
 impl Kmer {
-    #[cfg(feature = "htsjdk-jni")]
-    pub fn fromString(env: &mut jni::JNIEnv, value: &jni::objects::JObject) -> HtsResult<Self> {
-        crate::utils::nonNull(value)?;
-        let bytes = env.call_method(value, "getBytes", "()[B", &[])?.l()?;
-        let bytes = env.auto_local(jni::objects::JByteArray::from(bytes));
-        Ok(Self::fromBases(env.convert_byte_array(&*bytes)?.into()))
-    }
 
     pub fn start(&self) -> i32 {
         self.start as i32
@@ -150,14 +143,4 @@ impl Kmer {
 
     // Keep the JVM default charset and avoid materializing bases() in-place:
     // the backing array and start offset are observable in getDifferingPositions.
-    #[cfg(feature = "htsjdk-jni")]
-    pub fn toString<'j>(&self, env: &mut jni::JNIEnv<'j>) -> HtsResult<jni::objects::JString<'j>> {
-        env.with_local_frame_returning_local(12, |env| {
-            let bytes = env.byte_array_from_slice(self.window())?;
-            let text = env.new_object("java/lang/String", "([BII)V", &[
-                (&bytes).into(), 0i32.into(), self.length().into(),
-            ])?;
-            Ok(crate::logging_utils::formatJava(env, "Kmer{%s}", &[&text])?.into())
-        }).map(Into::into)
-    }
 }

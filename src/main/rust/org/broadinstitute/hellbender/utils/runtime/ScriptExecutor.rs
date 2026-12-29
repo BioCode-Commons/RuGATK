@@ -6,6 +6,7 @@ use crate::{
     process_controller::ProcessController,
     process_output::ProcessOutput,
     process_settings::ProcessSettings,
+    user_exception::UserException,
 };
 use std::path::PathBuf;
 pub const GATK_LITE_DOCKER_ENV_VAR: &str = "IN_GATKLITE_DOCKER";
@@ -47,7 +48,10 @@ impl ScriptExecutor {
     }
     pub fn executableMissing(&self) -> Failure {
         let name = self.externalScriptExecutableName;
-        Failure(2,format!("org.broadinstitute.hellbender.exceptions.UserException$CannotExecuteScript: Unable to execute {name} command: Please add the {name} directory to your environment ${{PATH}}"))
+        UserException::CannotExecuteScript(
+            name,
+            format_args!("Please add the {name} directory to your environment ${{PATH}}"),
+        )
     }
     pub fn getExceptionMessageFromScriptError(&self, p: &ProcessOutput) -> String {
         format!(

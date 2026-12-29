@@ -47,15 +47,15 @@ pub(crate) struct GenotypeAnnotations {
     pub(crate) readPosition: bool,
     pub(crate) assemblyComplexity: bool,
     pub(crate) haplotypeFiltering: bool,
-    #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+    #[cfg(feature = "gkl-bgzf")]
     pub(crate) flow: crate::variant_annotator::flow_annotator_base::window::Selection,
-    #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+    #[cfg(feature = "gkl-bgzf")]
     pub(crate) extra: crate::variant_annotator::no_likelihoods::Selection,
 }
 
 /// VariantAnnotatorEngine.getVCFAnnotationDescriptions(false), in the
 /// resolved plugin order. GATK-specific definitions mirror the 4.7.0.0
-/// GATKVCFHeaderLines registry, whose current Rust accessor requires JNI.
+/// GATKVCFHeaderLines registry.
 pub(crate) fn getVCFAnnotationDescriptions(
     annotations: &[InfoFieldAnnotation],
     keepCombined: bool,
@@ -74,7 +74,7 @@ pub(crate) fn getVCFAnnotationDescriptionsWithGenotypes(
     let mut strandTable = false;
     for &annotation in annotations {
         let line = match annotation {
-            #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+            #[cfg(feature = "gkl-bgzf")]
             IndelClassify | IndelLength => {
                 use crate::gatk_vcf_constants::{FLOW_INDEL_CLASSIFY, FLOW_INDEL_LENGTH};
                 let key = if matches!(annotation, IndelLength) { FLOW_INDEL_LENGTH } else { FLOW_INDEL_CLASSIFY };
@@ -186,30 +186,30 @@ pub(crate) fn getVCFAnnotationDescriptionsWithGenotypes(
         };
         lines.push(line.map_err(error)?.into());
     }
-    #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+    #[cfg(feature = "gkl-bgzf")]
     for key in genotypes.flow.getKeyNames() {
         lines.push(crate::gatk_vcf_header_lines_native::getInfoLine(key)?.into());
     }
-    #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+    #[cfg(feature = "gkl-bgzf")]
     genotypes.extra.getDescriptions(&mut lines)?;
     // The joint tools never supply read or fragment likelihoods. The
     // corresponding annotations still declare their INFO/FORMAT fields,
     // so existing values can survive merging and allele subsetting.
-    #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+    #[cfg(feature = "gkl-bgzf")]
     {
         use crate::gatk_vcf_constants::*;
         use crate::gatk_vcf_header_lines_native::{getFormatLine, getInfoLine};
-        for (enabled, key) in [
-            (genotypes.asStrandBias && !strandTable, AS_SB_TABLE_KEY),
-            (genotypes.baseQuality, MEDIAN_BASE_QUALITY_KEY),
-            (genotypes.fragmentLength, MEDIAN_FRAGMENT_LENGTH_KEY),
-            (genotypes.mappingQuality, MEDIAN_MAPPING_QUALITY_KEY),
-            (genotypes.readPosition, MEDIAN_READ_POSITON_KEY),
-            (genotypes.tandemRepeat, STR_PRESENT_KEY),
-            (genotypes.tandemRepeat, REPEAT_UNIT_KEY),
-            (genotypes.tandemRepeat, REPEATS_PER_ALLELE_KEY),
-        ] {
-            if enabled { lines.push(getInfoLine(key)?.into()); }
+        use crate::per_allele_annotation::PerAlleleAnnotation;
+        if genotypes.asStrandBias && !strandTable {
+            lines.push(getInfoLine(AS_SB_TABLE_KEY)?.into());
+        }
+        for key in PerAlleleAnnotation::selectedKeys(&genotypes) {
+            lines.push(getInfoLine(key)?.into());
+        }
+        if genotypes.tandemRepeat {
+            for key in [STR_PRESENT_KEY, REPEAT_UNIT_KEY, REPEATS_PER_ALLELE_KEY] {
+                lines.push(getInfoLine(key)?.into());
+            }
         }
         if genotypes.keepSB {
             lines.push(getFormatLine(STRAND_BIAS_BY_SAMPLE_KEY)?.into());

@@ -5,7 +5,6 @@ pub fn areAllelesArtifacts(qual: i32, minMedianBaseQuality: f64) -> bool {
     f64::from(qual) < minMedianBaseQuality
 }
 
-#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
 pub mod native {
     use crate::{
         failure::HtsResult, gatk_vcf_constants as keys, hard_allele_filter::HardAlleleFilter,

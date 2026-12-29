@@ -5,8 +5,6 @@ use crate::{
     base_vertex::{BaseVertex, GraphObjects, Identity},
     failure::HtsResult,
 };
-#[cfg(feature = "htsjdk-jni")]
-use jni::objects::JObject;
 use std::{
     fmt,
     ops::{Deref, DerefMut},
@@ -44,13 +42,8 @@ impl SeqVertex {
     pub fn hashCode(&self) -> i32 {
         self.identity.hash
     }
-    #[cfg(not(feature = "htsjdk-jni"))]
     pub(crate) fn key(&self) -> u64 {
         self.identity.key
-    }
-    #[cfg(feature = "htsjdk-jni")]
-    pub(crate) fn key(&self) -> &JObject<'static> {
-        self.identity.object()
     }
     pub fn withoutSuffix(&self, env: &mut GraphContext, suffix: &[u8]) -> HtsResult<Option<Self>> {
         self.withoutPrefixAndSuffix(env, &[], suffix)
@@ -70,11 +63,6 @@ impl SeqVertex {
 }
 impl PartialEq for SeqVertex {
     fn eq(&self, other: &Self) -> bool {
-        #[cfg(feature = "htsjdk-jni")]
-        {
-            self.key().as_raw() == other.key().as_raw()
-        }
-        #[cfg(not(feature = "htsjdk-jni"))]
         {
             self.key() == other.key()
         }

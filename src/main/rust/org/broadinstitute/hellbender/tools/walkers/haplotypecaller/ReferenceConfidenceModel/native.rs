@@ -467,10 +467,8 @@ impl RefVsAnyModel {
     }
 }
 
-#[cfg(not(feature = "htsjdk-jni"))]
 #[path = "region.rs"]
 mod region;
-#[cfg(not(feature = "htsjdk-jni"))]
 pub use region::ReferenceConfidenceRegion;
 
 pub fn getVCFHeaderLines() -> HtsResult<Vec<ruhtsjdk::htsjdk::variant::vcf::VCFMetadataLine>> {
@@ -489,7 +487,6 @@ pub fn getVCFHeaderLines() -> HtsResult<Vec<ruhtsjdk::htsjdk::variant::vcf::VCFM
 impl ReferenceConfidenceModel {
     /// The alignment offset is measured from the start of the full reference
     /// window, while the CIGAR spans only the region's own padded interval.
-    #[cfg(not(feature = "htsjdk-jni"))]
     pub fn createReferenceHaplotype(
         activeRegionPaddedSpan: &crate::simple_interval::SimpleInterval,
         refBases: &[u8],

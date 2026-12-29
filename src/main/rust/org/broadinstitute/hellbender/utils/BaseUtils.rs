@@ -238,36 +238,6 @@ pub fn equalUpToHmerChange(first: &[u8], second: &[u8]) -> bool {
     compareHmers(first, second, |_| Ok::<_, std::convert::Infallible>(true)).unwrap()
 }
 
-/// The original Pair<Byte,Integer> compares its boxed lengths by identity.
-/// For a matching length outside the JDK's mandatory cache, ask this JVM
-/// directly. A larger configured Integer cache also applies here.
-#[cfg(feature = "htsjdk-jni")]
-pub fn equalUpToHmerChangeWithJvm(
-    env: &mut jni::JNIEnv,
-    first: &[u8],
-    second: &[u8],
-) -> crate::reference_types::HtsResult<bool> {
-    compareHmers(first, second, |n| {
-        if n <= 127 {
-            return Ok(true);
-        }
-        env.with_local_frame(4, |env| {
-            let mut value = || {
-                env.call_static_method(
-                    "java/lang/Integer",
-                    "valueOf",
-                    "(I)Ljava/lang/Integer;",
-                    &[(n as i32).into()],
-                )?
-                .l()
-            };
-            let a = value()?;
-            let b = value()?;
-            Ok(env.is_same_object(a, b)?)
-        })
-    })
-}
-
 fn compareHmers<E>(
     first: &[u8],
     second: &[u8],

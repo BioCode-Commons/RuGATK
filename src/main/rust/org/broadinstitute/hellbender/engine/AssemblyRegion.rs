@@ -1,445 +1,336 @@
-//! Read-bearing portion of an assembly region. The records remain owned by HTSJDK.
+//! The state iterator creates empty regions. Reads are assigned separately.
 #![allow(non_snake_case)]
 use crate::{
-    alignment_and_reference_context::AlignmentData,
-    instance_method::invoke,
-    interval_utils::trimIntervalToContig,
-    positional_downsampler::commonToString,
-    read_utils::readHasNoAssignedPosition,
-    reference_types::{dictionary, get_sequences, text, Failure, HtsResult},
+    failure::{Failure, HtsResult},
     simple_interval::SimpleInterval,
 };
-use jni::{
-    objects::{GlobalRef, JObject},
-    JNIEnv,
-};
-
-fn invalid(msg: impl std::fmt::Display) -> Failure {
-    Failure(3, format!("java.lang.IllegalArgumentException: {msg}"))
-}
-
-pub(crate) fn contig(env: &mut JNIEnv, read: &JObject) -> HtsResult<Option<String>> {
-    if invoke!(env, read, "getReadUnmappedFlag", "()Z", &[])?.z()?
-        || readHasNoAssignedPosition(env, read)?
-    {
-        return Ok(None);
-    }
-    text(env, read, "getReferenceName").map(Some)
-}
-pub(crate) fn start(env: &mut JNIEnv, read: &JObject) -> HtsResult<i32> {
-    Ok(invoke!(env, read, "getAlignmentStart", "()I", &[])?.i()?)
-}
-fn end(env: &mut JNIEnv, read: &JObject) -> HtsResult<i32> {
-    Ok(invoke!(env, read, "getAlignmentEnd", "()I", &[])?.i()?)
-}
-
+use ruhtsjdk::htsjdk::samtools::SAMFileHeader;
+use std::{marker::PhantomData, sync::Arc};
 pub struct AssemblyRegion<A = SimpleInterval, R = SimpleInterval> {
-    alignmentData: Vec<AlignmentData<A, R>>,
-    header: GlobalRef,
+    header: Arc<SAMFileHeader>,
     activeSpan: SimpleInterval,
     paddedSpan: SimpleInterval,
     isActive: bool,
-    reads: Vec<GlobalRef>,
-    hardClippedPileupReads: Vec<GlobalRef>,
-    finalized: bool,
-}
-impl AssemblyRegion {
-    pub fn new(
-        env: &mut JNIEnv,
-        activeSpan: SimpleInterval,
-        isActive: bool,
-        padding: i32,
-        header: &JObject,
-    ) -> HtsResult<Self> {
-        Self::newWithContexts(env, activeSpan, isActive, padding, header)
-    }
+    contexts: PhantomData<(A, R)>,
 }
 impl<A, R> AssemblyRegion<A, R> {
-    pub fn getAlignmentData(&self) -> &[AlignmentData<A, R>] {
-        &self.alignmentData
-    }
-    pub fn addAllAlignmentData(&mut self, data: impl IntoIterator<Item = AlignmentData<A, R>>) {
-        self.alignmentData.extend(data);
-    }
     pub fn newWithContexts(
-        env: &mut JNIEnv,
         activeSpan: SimpleInterval,
         isActive: bool,
         padding: i32,
-        header: &JObject,
+        header: Arc<SAMFileHeader>,
     ) -> HtsResult<Self> {
-        let paddedSpan = Self::makePaddedSpan(env, &activeSpan, padding, header)?;
-        Self::withPaddedSpan(env, activeSpan, paddedSpan, isActive, header)
-    }
-    fn makePaddedSpan(
-        env: &mut JNIEnv,
-        span: &SimpleInterval,
-        padding: i32,
-        header: &JObject,
-    ) -> HtsResult<SimpleInterval> {
-        env.with_local_frame(12, |env| {
-            let name = span.getContig();
-            let key = env.new_string(name)?;
-            let seq = invoke!(
-                env,
-                header,
-                "getSequence",
-                "(Ljava/lang/String;)Lhtsjdk/samtools/SAMSequenceRecord;",
-                &[(&key).into()]
-            )?
-            .l()?;
-            if seq.is_null() {
-                let dict = dictionary(env, header)?;
-                let names: Vec<_> = get_sequences(env, &dict)?
-                    .into_iter()
-                    .map(|s| s.0)
-                    .collect();
-                return Err(Failure(
-                    2,
+        let length = header
+            .getSequence(activeSpan.getContig())
+            .ok_or_else(|| {
+                Failure(
+                    3,
                     format!(
-                        "Contig {name} not present in the sequence dictionary [{}]\n",
-                        names.join(", ")
+                        "java.lang.IllegalArgumentException: unknown contig id {}",
+                        activeSpan.getContig()
                     ),
-                ));
-            }
-            let len = invoke!(env, &seq, "getSequenceLength", "()I", &[])?.i()?;
-            trimIntervalToContig(
-                Some(name),
-                span.getStart().wrapping_sub(padding),
-                span.getEnd().wrapping_add(padding),
-                len,
-            )
+                )
+            })?
+            .getSequenceLength();
+        let paddedSpan = activeSpan
+            .expandWithinContig(padding, length)
             .map_err(|e| Failure(3, e.to_string()))?
-            .ok_or_else(|| invalid("Null object is not allowed here."))
-        })
-    }
-    pub fn withPaddedSpan(
-        env: &mut JNIEnv,
-        activeSpan: SimpleInterval,
-        paddedSpan: SimpleInterval,
-        isActive: bool,
-        header: &JObject,
-    ) -> HtsResult<Self> {
-        if header.is_null() {
-            return Err(invalid("Null object is not allowed here."));
-        }
-        if !paddedSpan.contains(Some(&activeSpan)) {
-            return Err(Failure(
-                3,
-                "java.lang.IllegalStateException: Padded span must contain active span.".into(),
-            ));
-        }
+            .ok_or_else(|| {
+                Failure(
+                    3,
+                    "java.lang.IllegalArgumentException: paddedSpan cannot be null".into(),
+                )
+            })?;
         Ok(Self {
-            header: env.new_global_ref(header)?,
+            header,
             activeSpan,
             paddedSpan,
             isActive,
-            reads: Vec::new(),
-            hardClippedPileupReads: Vec::new(),
-            finalized: false,
-            alignmentData: Vec::new(),
+            contexts: PhantomData,
         })
     }
-    pub fn getHeader(&self) -> &JObject<'_> {
-        self.header.as_obj()
+    pub fn getHeader(&self) -> &SAMFileHeader {
+        &self.header
     }
     pub fn isActive(&self) -> bool {
         self.isActive
     }
-    pub fn getPaddedSpan(&self) -> &SimpleInterval {
-        &self.paddedSpan
-    }
     pub fn getSpan(&self) -> &SimpleInterval {
         &self.activeSpan
     }
-    pub fn getReads(&self) -> Vec<GlobalRef> {
-        self.reads.clone()
+    pub fn getPaddedSpan(&self) -> &SimpleInterval {
+        &self.paddedSpan
     }
-    /// Borrow the original SAM handles only while the region is immutable.
-    pub(crate) fn readsSlice(&self) -> &[GlobalRef] {
-        &self.reads
+}
+
+/// Locus data retained only when the caller requested pileups.
+pub struct RegionAlignmentContext {
+    pub interval: SimpleInterval,
+    pub(crate) elements: Vec<crate::locus_walker_context::PileupElement>,
+}
+impl RegionAlignmentContext {
+    pub fn getBasePileup(
+        &self,
+    ) -> impl ExactSizeIterator<Item = crate::assembly_region_evaluator::PileupElement<'_>> {
+        self.elements
+            .iter()
+            .map(crate::assembly_region_evaluator::PileupElement)
     }
-    pub fn getHardClippedPileupReads(&self) -> Vec<GlobalRef> {
-        self.hardClippedPileupReads.clone()
+}
+pub type RegionAlignmentData =
+    crate::alignment_and_reference_context::AlignmentData<RegionAlignmentContext, SimpleInterval>;
+
+/// Read-backed view for a region formed after sharding. The records remain
+/// owned by the partition and are never converted to a second SAMRecord.
+pub struct AssemblyRegionWithReads<'a> {
+    region: AssemblyRegion,
+    alignmentData: Vec<RegionAlignmentData>,
+    reads: Vec<&'a ruhtsjdk::htsjdk::samtools::SAMRecord>,
+}
+impl std::ops::Deref for AssemblyRegionWithReads<'_> {
+    type Target = AssemblyRegion;
+    fn deref(&self) -> &Self::Target {
+        &self.region
     }
-    pub fn isFinalized(&self) -> bool {
-        self.finalized
+}
+impl<'a> AssemblyRegionWithReads<'a> {
+    pub(crate) fn new(region: AssemblyRegion) -> Self {
+        Self {
+            region,
+            reads: Vec::new(),
+            alignmentData: Vec::new(),
+        }
     }
-    pub fn setFinalized(&mut self, value: bool) {
-        self.finalized = value
-    }
-    pub fn clearReads(&mut self) {
-        self.reads.clear();
-        self.hardClippedPileupReads.clear();
-    }
-    /// Remove by SAMRecord equality as in SAMRecordToGATKReadAdapter.
-    /// The annotation pileup has a separate lifetime and is not filtered.
-    #[cfg(feature = "jdk-math")]
-    pub(crate) fn removeAll(&mut self, env: &mut JNIEnv, readsToRemove: &JObject) -> HtsResult<()> {
-        let mut failure = None;
-        self.reads.retain(|read| {
-            if failure.is_some() {
-                return true;
-            }
-            let mut contains = || -> HtsResult<bool> {
-                Ok(invoke!(
-                    env,
-                    readsToRemove,
-                    "contains",
-                    "(Ljava/lang/Object;)Z",
-                    &[read.as_obj().into()]
-                )?
-                .z()?)
-            };
-            match contains() {
-                Ok(found) => !found,
-                Err(e) => {
-                    failure = Some(e);
-                    true
-                }
-            }
-        });
-        failure.map_or(Ok(()), Err)
-    }
-    pub fn addHardClippedPileupReads(
+    pub(crate) fn addAll(
         &mut self,
-        env: &mut JNIEnv,
-        reads: Vec<GlobalRef>,
+        reads: impl IntoIterator<Item = HtsResult<&'a ruhtsjdk::htsjdk::samtools::SAMRecord>>,
     ) -> HtsResult<()> {
         for read in reads {
-            env.with_local_frame(16, |env| {
-                Self::addToReadCollectionAndValidate(
-                    &self.paddedSpan,
-                    &mut self.hardClippedPileupReads,
-                    env,
-                    read,
-                )
-            })?;
+            self.add(read?)?;
         }
         Ok(())
+    }
+    pub(crate) fn add(&mut self, read: &'a ruhtsjdk::htsjdk::samtools::SAMRecord) -> HtsResult<()> {
+        use crate::{
+            activity_profile_state::invalid, positional_downsampler_native::commonToString,
+        };
+        let start = read.getAlignmentStart();
+        let contig = read.getReferenceName();
+        let end = read
+            .getAlignmentEnd()
+            .map_err(|e| Failure(3, e.to_string()))?;
+        let padded = self.getPaddedSpan();
+        if contig != padded.getContig() || start > padded.getEnd() || end < padded.getStart() {
+            return Err(invalid(format!("Read location {contig}:{start}-{end} doesn't overlap with active region padded span {padded}")));
+        }
+        if let Some(last) = self.reads.last() {
+            if last.getReferenceName() != contig {
+                return Err(invalid(format!("Attempting to add a read to ActiveRegion not on the same contig as other reads: lastRead {} attempting to add {}",commonToString(last)?,commonToString(read)?)));
+            }
+            if start < last.getAlignmentStart() {
+                return Err(invalid(format!("Attempting to add a read to ActiveRegion out of order w.r.t. other reads: lastRead {} at {} attempting to add {} at {start}",commonToString(last)?,last.getAlignmentStart(),commonToString(read)?)));
+            }
+        }
+        self.reads.push(read);
+        Ok(())
+    }
+    pub fn getReads(&self) -> &[&'a ruhtsjdk::htsjdk::samtools::SAMRecord] {
+        &self.reads
     }
     pub fn size(&self) -> usize {
         self.reads.len()
     }
-    pub(crate) fn overlaps(&self, env: &mut JNIEnv, read: &JObject) -> HtsResult<bool> {
-        let span = &self.paddedSpan;
-        Ok(contig(env, read)?.as_deref() == Some(span.getContig())
-            && span.getStart() <= end(env, read)?
-            && start(env, read)? <= span.getEnd())
+    pub fn getAlignmentData(&self) -> &[RegionAlignmentData] {
+        &self.alignmentData
     }
-    pub fn add(&mut self, env: &mut JNIEnv, read: GlobalRef) -> HtsResult<()> {
-        env.with_local_frame(16, |env| {
-            Self::addToReadCollectionAndValidate(&self.paddedSpan, &mut self.reads, env, read)
-        })
+    pub fn addAllAlignmentData(&mut self, data: impl IntoIterator<Item = RegionAlignmentData>) {
+        self.alignmentData.extend(data);
     }
-    fn addToReadCollectionAndValidate(
-        paddedSpan: &SimpleInterval,
-        reads: &mut Vec<GlobalRef>,
-        env: &mut JNIEnv,
-        read: GlobalRef,
-    ) -> HtsResult<()> {
-        let r = read.as_obj();
-        if r.is_null() {
-            return Err(invalid("Read cannot be null"));
-        }
-        let name = contig(env, r)?;
-        let (pos, stop) = if name.is_some() {
-            (start(env, r)?, end(env, r)?)
-        } else {
-            (0, 0)
-        };
-        let loc = SimpleInterval::new(name.as_deref(), pos, stop)
-            .map_err(|e| Failure(3, e.to_string()))?;
-        if !paddedSpan.overlaps(Some(&loc)) {
-            return Err(invalid(format!(
-                "Read location {loc} doesn't overlap with active region padded span {}",
-                paddedSpan
-            )));
-        }
-        if let Some(prev) = reads.last() {
-            let last = prev.as_obj();
-            if contig(env, last)? != name {
-                return Err(invalid(format!("Attempting to add a read to ActiveRegion not on the same contig as other reads: lastRead {} attempting to add {}",commonToString(env,last)?,commonToString(env,r)?)));
-            }
-            let prev_pos = start(env, last)?;
-            if pos < prev_pos {
-                return Err(invalid(format!("Attempting to add a read to ActiveRegion out of order w.r.t. other reads: lastRead {} at {prev_pos} attempting to add {} at {pos}",commonToString(env,last)?,commonToString(env,r)?)));
-            }
-        }
-        reads.push(read);
-        Ok(())
+    pub fn clearReads(&mut self) {
+        self.reads.clear()
     }
 }
 
-impl<A, R> AssemblyRegion<A, R> {
-    pub fn getAssemblyRegionReference(
-        &self,
-        env: &mut JNIEnv,
-        reference: &mut dyn crate::reference_data_source::ReferenceDataSource,
-    ) -> HtsResult<Vec<u8>> {
-        let bases = crate::reference_data_source::prefetchBases(env, reference, &self.paddedSpan)?;
-        let bases = env.auto_local(bases);
-        Ok(env.convert_byte_array(&*bases)?)
-    }
-    pub(crate) fn paddedReferenceInterval(
-        &self,
-        env: &mut JNIEnv,
-        reference: &dyn crate::reference_data_source::ReferenceDataSource,
-        padding: i32,
-    ) -> HtsResult<SimpleInterval> {
-        env.with_local_frame(16,|env|->HtsResult<_>{
-      if padding<0{return Err(invalid(format!("padding must be a positive integer but got {padding}")))}
-      let name=self.paddedSpan.getContig();
-      let dict=reference.getSequenceDictionary(env)?;
-      let key=env.new_string(name)?;
-      let sequence=invoke!(env,&dict,"getSequence","(Ljava/lang/String;)Lhtsjdk/samtools/SAMSequenceRecord;",&[(&key).into()])?.l()?;
-      if sequence.is_null(){
-         let names:Vec<_>=get_sequences(env,&dict)?.into_iter().map(|s|s.0).collect();
-         return Err(Failure(2,format!("Contig: {name} not found in reference dictionary.\nPlease check that you are using a compatible reference for your data.\nReference Contigs: [{}]",names.join(", "))))
-      }
-      let len=invoke!(env,&sequence,"getSequenceLength","()I",&[])?.i()?;
-      SimpleInterval::new(Some(name),self.paddedSpan.getStart().wrapping_sub(padding).max(1),self.paddedSpan.getEnd().wrapping_add(padding).min(len)).map_err(|e|Failure(3,e.to_string()))
-     })
-    }
-    pub fn getAssemblyRegionReferenceWithPadding(
-        &self,
-        env: &mut JNIEnv,
-        reference: &mut dyn crate::reference_data_source::ReferenceDataSource,
-        padding: i32,
-    ) -> HtsResult<Vec<u8>> {
-        let span = self.paddedReferenceInterval(env, reference, padding)?;
-        let bases = crate::reference_data_source::prefetchBases(env, reference, &span)?;
-        let bases = env.auto_local(bases);
-        Ok(env.convert_byte_array(&*bases)?)
+/// A region may own its read records or refer to the records in the state
+/// iterator. Trimming uses the same implementation for either storage form.
+impl<'a> AssemblyRegionWithReads<'a> {
+    pub fn asTrimInput(&self) -> trim::AssemblyRegion<'_, &'a ruhtsjdk::htsjdk::samtools::SAMRecord> {
+        trim::AssemblyRegion {
+            activeSpan: self.getSpan(),
+            paddedSpan: self.getPaddedSpan(),
+            isActive: self.isActive(),
+            header: self.getHeader(),
+            reads: self.getReads(),
+        }
     }
 }
 
-impl<A, R> AssemblyRegion<A, R> {
-    pub fn trim(&self, env: &mut JNIEnv, span: &SimpleInterval, padding: i32) -> HtsResult<Self> {
-        if padding < 0 {
-            return Err(invalid("the padding size must be 0 or greater"));
-        }
-        let length = env.with_local_frame(8, |env| -> HtsResult<Option<i32>> {
-            let dict = dictionary(env, self.getHeader())?;
-            let name = env.new_string(span.getContig())?;
-            let seq = invoke!(
-                env,
-                &dict,
-                "getSequence",
-                "(Ljava/lang/String;)Lhtsjdk/samtools/SAMSequenceRecord;",
-                &[(&name).into()]
-            )?
-            .l()?;
-            if seq.is_null() {
-                Ok(None)
-            } else {
-                Ok(Some(
-                    invoke!(env, &seq, "getSequenceLength", "()I", &[])?.i()?,
-                ))
-            }
-        })?;
-        let padded = crate::simple_interval::with_dictionary::expandWithinContig(
-            span,
-            padding,
-            Some(&|_| length),
-        )
-        .map_err(|e| Failure(3, e.to_string()))?
-        .ok_or_else(|| invalid("Active region padded span cannot be null"))?;
-        self.trimWithPaddedSpan(env, span, &padded)
+pub mod trim {
+    //! Trim projection of an HC assembly region. Input is the primary mapped
+    //! track, since trim never transfers the pileup track or the finalized flag.
+    #![allow(non_snake_case)]
+
+    use crate::{
+        failure::{Failure, HtsResult},
+        queryname_sam::{exception, sam_error},
+        read_clipper_native::ReadClipper,
+        read_coordinate_comparator_native::ReadCoordinateComparator,
+        read_walker_native::mapped,
+        simple_interval::{with_dictionary, IntervalError, SimpleInterval},
+    };
+    use ruhtsjdk::htsjdk::samtools::{SAMFileHeader, SAMRecord};
+    use std::borrow::Cow;
+
+    pub struct AssemblyRegion<'a, R = SAMRecord> {
+        pub activeSpan: &'a SimpleInterval,
+        pub paddedSpan: &'a SimpleInterval,
+        pub isActive: bool,
+        pub header: &'a SAMFileHeader,
+        pub reads: &'a [R],
     }
 
-    pub fn trimWithPaddedSpan(
-        &self,
-        env: &mut JNIEnv,
-        span: &SimpleInterval,
-        paddedSpan: &SimpleInterval,
-    ) -> HtsResult<Self> {
-        use crate::{
-            clipping_op::{copyClippedRecord, leadingHardClip},
-            locus_iterator_by_state::LocusRead,
-            read_clipper::hardClipToRegion,
-            read_coordinate_comparator::ReadCoordinateComparator,
-            sam_record_read::{Methods, ReadData},
-        };
-        if !paddedSpan.contains(Some(span)) {
-            return Err(invalid(
-                "The requested padded span must fully contain the requested span",
-            ));
-        }
-        let active = self
-            .getSpan()
-            .intersect(Some(span))
-            .map_err(|e| Failure(3, e.to_string()))?;
-        let padded = self
-            .getPaddedSpan()
-            .intersect(Some(paddedSpan))
-            .map_err(|e| Failure(3, e.to_string()))?;
-        let (left, right) = (padded.getStart(), padded.getEnd());
-        let header = self.getHeader();
-        let mut result = Self::withPaddedSpan(env, active, padded, self.isActive(), header)?;
-        let comparator = ReadCoordinateComparator::new(env, header)?;
-        let mut kept = Vec::with_capacity(self.reads.len());
-        let mut methods = None;
-        for original in &self.reads {
-            let retained = env.with_local_frame(64, |env| -> HtsResult<Option<GlobalRef>> {
-                let record = original.as_obj();
-                let first = start(env, record)?;
-                let last = end(env, record)?;
-                // A disjoint read becomes an empty read and fails the stream filter.
-                if first > right || last < left {
-                    return Ok(None);
-                }
-                let clipped = if first >= left && last <= right {
-                    // The unclipped path preserves the same SAMRecord, including its tags.
-                    original.clone()
-                } else {
-                    let methods = match &methods {
-                        Some(existing) => existing,
-                        None => methods.insert(Methods::new(env)?),
-                    };
-                    let obj = env.new_local_ref(record)?;
-                    let mut data = ReadData::new(env, methods, obj)?;
-                    let Some(mut read) = LocusRead::fromRecord::<true>(&mut data, header)? else {
-                        return Ok(None);
-                    };
-                    let initial = leadingHardClip(&read);
-                    hardClipToRegion(&mut read, left, right)?;
-                    if read.bases.is_empty() {
-                        return Ok(None);
-                    }
-                    copyClippedRecord(env, methods, record, &read, initial)?
-                };
-                if invoke!(env, clipped.as_obj(), "getReadLength", "()I", &[])?.i()? == 0
-                    || !result.overlaps(env, clipped.as_obj())?
-                {
-                    return Ok(None);
-                }
-                Ok(Some(clipped))
+    /// Java retains the same read object when hardClipToRegion needs no
+    /// clipping. The borrowed records stay shared until a mutable projection
+    /// explicitly requests an owned record.
+    pub struct TrimmedRegion<'a> {
+        pub activeSpan: SimpleInterval,
+        pub paddedSpan: SimpleInterval,
+        pub isActive: bool,
+        pub header: &'a SAMFileHeader,
+        pub reads: Vec<Cow<'a, SAMRecord>>,
+    }
+
+    fn interval(e: IntervalError) -> Failure {
+        Failure(3, e.to_string())
+    }
+    fn invalid(msg: &str) -> Failure {
+        exception("java.lang.IllegalArgumentException", msg)
+    }
+
+    impl<'a, R: std::borrow::Borrow<SAMRecord>> AssemblyRegion<'a, R> {
+        pub fn trim(&self, span: &SimpleInterval, padding: i32) -> HtsResult<TrimmedRegion<'a>> {
+            if padding < 0 {
+                return Err(invalid("the padding size must be 0 or greater"));
+            }
+            let dictionary = self.header.getSequenceDictionary();
+            let padded = with_dictionary::expandWithinContig(
+                span,
+                padding,
+                Some(&|name| dictionary.getSequence(name).map(|c| c.getSequenceLength())),
+            )
+            .map_err(interval)?
+            .ok_or_else(|| {
+                exception(
+                    "java.lang.IllegalArgumentException",
+                    "Active region padded span cannot be null",
+                )
             })?;
-            if let Some(r) = retained {
-                kept.push(r);
-            }
+            self.trimWithPaddedSpan(span, &padded)
         }
-        // Distinct reads with equal comparator keys retain encounter order.
-        let mut error = None;
-        kept.sort_by(|a, b| {
-            if error.is_some() {
-                return std::cmp::Ordering::Equal;
+
+        pub fn trimWithPaddedSpan(
+            &self,
+            span: &SimpleInterval,
+            padded: &SimpleInterval,
+        ) -> HtsResult<TrimmedRegion<'a>> {
+            if !padded.contains(Some(span)) {
+                return Err(invalid(
+                    "The requested padded span must fully contain the requested span",
+                ));
             }
-            match env.with_local_frame(32, |env| comparator.compare(env, a.as_obj(), b.as_obj())) {
-                Ok(n) => n.cmp(&0),
-                Err(e) => {
-                    error = Some(e);
-                    std::cmp::Ordering::Equal
+            let activeSpan = self.activeSpan.intersect(Some(span)).map_err(interval)?;
+            let paddedSpan = self.paddedSpan.intersect(Some(padded)).map_err(interval)?;
+            if !paddedSpan.contains(Some(&activeSpan)) {
+                return Err(exception(
+                    "java.lang.IllegalStateException",
+                    "Padded span must contain active span.",
+                ));
+            }
+            let left = paddedSpan.getStart();
+            let right = paddedSpan.getEnd();
+            let mut reads = Vec::with_capacity(self.reads.len());
+            for read in self.reads {
+                let read: &SAMRecord = read.borrow();
+                let mut clipped = Cow::Borrowed(read);
+                let start = read.getAlignmentStart();
+                let end = read.getAlignmentEnd().map_err(sam_error)?;
+                if start < left || end > right || end < left || start > right {
+                    // Keep the empty-read path, including RG decoding, even
+                    // when this read cannot be part of the final output.
+                    ReadClipper::hardClipToRegion(clipped.to_mut(), left, right)?;
+                }
+                if clipped.getReadLength() != 0
+                    && mapped(&clipped)
+                    && clipped.getReferenceName() == paddedSpan.getContig()
+                    && clipped.getAlignmentStart() <= right
+                    && clipped.getAlignmentEnd().map_err(sam_error)? >= left
+                {
+                    reads.push(clipped);
                 }
             }
-        });
-        if let Some(e) = error {
-            return Err(e);
+            // The overlap gate above and this stable coordinate sort establish
+            // the constraints enforced by AssemblyRegion.addAll.
+            let comparator = ReadCoordinateComparator {
+                header: self.header,
+            };
+            reads.sort_by(|a, b| comparator.compare(a, b));
+            Ok(TrimmedRegion {
+                activeSpan,
+                paddedSpan,
+                isActive: self.isActive,
+                header: self.header,
+                reads,
+            })
         }
-        for r in kept {
-            result.add(env, r)?;
-        }
-        Ok(result)
+    }
+}
+
+/// Region spans use one-based closed coordinates. Keep the caller's
+/// padded span separate from the additional FASTA window for assembly.
+pub(crate) fn referenceWindow(
+    referenceReader: &crate::reference_context_native::ReferenceContext,
+    padding: i32,
+    genomeLoc: &SimpleInterval,
+) -> HtsResult<SimpleInterval> {
+    let contig = genomeLoc.getContig();
+    let dictionary = referenceReader.getSequenceDictionary()?;
+    let sequence = dictionary.getSequence(contig).ok_or_else(|| {
+        let names = dictionary
+            .getSequences()
+            .iter()
+            .map(|s| s.getSequenceName().unwrap_or_default())
+            .collect::<Vec<_>>();
+        Failure(2, format!(
+            "Contig: {contig} not found in reference dictionary.\nPlease check that you are using a compatible reference for your data.\nReference Contigs: [{}]",
+            names.join(", ")
+        ))
+    })?;
+    let left = genomeLoc.getStart().wrapping_sub(padding).max(1);
+    let right = genomeLoc.getEnd().wrapping_add(padding).min(sequence.getSequenceLength());
+    SimpleInterval::new(Some(contig), left, right).map_err(|e| Failure(3, e.to_string()))
+}
+
+pub fn getReference<'r>(
+    referenceReader: &'r mut crate::reference_context_native::ReferenceContext,
+    padding: i32,
+    genomeLoc: &SimpleInterval,
+) -> HtsResult<std::borrow::Cow<'r, [u8]>> {
+    if padding < 0 {
+        return Err(crate::queryname_sam::exception(
+            "java.lang.IllegalArgumentException",
+            format!("padding must be a positive integer but got {padding}"),
+        ));
+    }
+    let window = referenceWindow(referenceReader, padding, genomeLoc)?;
+    referenceReader.getWindowBases(window.getContig(), window.getStart(), window.getEnd())
+}
+
+impl<A, R> AssemblyRegion<A, R> {
+    pub fn getAssemblyRegionReference<'r>(
+        &self,
+        referenceReader: &'r mut crate::reference_context_native::ReferenceContext,
+        padding: i32,
+    ) -> HtsResult<std::borrow::Cow<'r, [u8]>> {
+        getReference(referenceReader, padding, self.getPaddedSpan())
     }
 }

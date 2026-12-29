@@ -1,11 +1,37 @@
 //! CountVariants.java, local indexed or whole-file traversal.
 #![allow(non_snake_case)]
-use crate::interval_argument_collection_native::IntervalArgumentCollection;
 use crate::{
-    failure::HtsResult,
-    variant_walker::native::{arguments, report, set_once, traverse, user},
+    command_line_program_native::{checkTempDir, withVerbosity},
+    failure::{Failure, HtsResult},
+    gatk_path::GATKPath,
+    interval_argument_collection_native::IntervalArgumentCollection,
+    optional_reference_input_argument_collection::REFERENCE,
+    optional_text_output_argument_collection::{OptionalTextOutputArgumentCollection, OUTPUT},
+    queryname_sam::scalarGATKPath,
+    read_input_argument_collection::{ReadInputArguments, READ_VALIDATION_STRINGENCY},
+    variant_walker::native::{report, traversePaths},
+};
+use rupicard_barclay::argparser::command_line_argument_parser::{
+    ArgumentSpec as Spec, CommandLineArgumentParser,
 };
 use std::{ffi::OsStr, process::ExitCode};
+
+const OPTIONS: &[Spec<'static>] = &[
+    Spec::new("help", "h", true, true),
+    Spec::new("variant", "V", false, false).required().taggable(),
+    REFERENCE.taggable(),
+    OUTPUT.taggable(),
+    Spec::new("tmp-dir", "", false, false).taggable(),
+    READ_VALIDATION_STRINGENCY,
+    Spec::new("intervals", "L", false, true).suppress_file_expansion(),
+    Spec::new("exclude-intervals", "XL", false, true).suppress_file_expansion(),
+    Spec::new("interval-set-rule", "isr", false, false),
+    Spec::new("interval-merging-rule", "imr", false, false),
+    Spec::new("interval-padding", "ip", false, false),
+    Spec::new("interval-exclusion-padding", "ixp", false, false),
+    Spec::new("QUIET", "", true, false),
+    Spec::new("verbosity", "verbosity", false, false),
+];
 
 #[derive(Default)]
 struct CountVariants {
@@ -17,34 +43,47 @@ impl CountVariants {
         self.count = self.count.wrapping_add(1);
     }
 
-    fn onTraversalSuccess(&self, output: Option<&str>) -> HtsResult<i64> {
-        if let Some(path) = output {
-            // OptionalTextOutputArgumentCollection.print, not println.
-            std::fs::write(path, self.count.to_string()).map_err(|_| user(path))?;
-        }
+    fn onTraversalSuccess(&self, output: &OptionalTextOutputArgumentCollection<'_>) -> HtsResult<i64> {
+        output.print(self.count)?;
         Ok(self.count)
     }
 }
 
 fn execute(args: &[impl AsRef<OsStr>]) -> HtsResult<()> {
-    let (mut variant, mut output, mut reference) = (None, None, None);
+    let raw = args.iter()
+        .map(|arg| arg.as_ref().to_str().map(str::to_owned).ok_or("Invalid UTF-8 argument"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let parsed = CommandLineArgumentParser::new(OPTIONS)
+        .parseArguments(&raw)
+        .map_err(|error| Failure(1, error.message))?;
+    if crate::main_program::ToolUsage::CountVariants.handle_special_arguments(&parsed)? {
+        return Ok(());
+    }
+    let input = GATKPath::fromArguments(&parsed, "variant")?;
+    let reference = GATKPath::fromArguments(&parsed, "reference")?;
+    let output = OptionalTextOutputArgumentCollection::fromArguments(&parsed)?;
+    ReadInputArguments::new(&parsed)?;
     let mut collection = IntervalArgumentCollection::default();
-    let intervals = arguments(args, |name, value| match name {
-        "V" | "variant" => set_once(&mut variant, name, value),
-        "O" | "output" => set_once(&mut output, name, value),
-        "R" | "reference" => set_once(&mut reference, name, value),
-        _ => collection.argument(name, value),
-    })?;
-    collection.intervalStrings = intervals;
-    let mut tool = CountVariants::default();
-    let input = variant.ok_or("Argument variant was missing")?;
-    traverse(input, &collection, reference, |_| {
-        tool.apply();
+    collection.intervalStrings = parsed.values("intervals").iter().map(String::as_str).collect();
+    for name in [
+        "exclude-intervals", "interval-set-rule", "interval-merging-rule",
+        "interval-padding", "interval-exclusion-padding",
+    ] {
+        for value in parsed.values(name) {
+            collection.argument(name, value)?;
+        }
+    }
+    withVerbosity(parsed.get("verbosity"), || {
+        checkTempDir(scalarGATKPath(&parsed, "tmp-dir"))?;
+        let mut tool = CountVariants::default();
+        traversePaths(input.as_ref(), &collection, reference.as_ref(), |_| {
+            tool.apply();
+            Ok(())
+        })?;
+        let count = tool.onTraversalSuccess(&output)?;
+        println!("Tool returned:\n{count}");
         Ok(())
-    })?;
-    let count = tool.onTraversalSuccess(output)?;
-    println!("Tool returned:\n{count}");
-    Ok(())
+    })
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {

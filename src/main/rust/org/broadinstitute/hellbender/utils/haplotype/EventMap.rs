@@ -1,299 +1,264 @@
-//! Reference-coordinate event construction for ordinary assembled haplotypes.
+//! Assembly events ordered by their one-based start on one contig.
 #![allow(non_snake_case)]
 use crate::{
-    assembly_based_caller_utils::EXT_COLLAPSED_TAG,
-    base_utils::{isAllRegularBases, isRegularBase},
-    haplotype::Haplotype,
-    haplotype_event::{invalid, same, Event},
-    reference_types::{text, Failure, HtsResult},
-    simple_interval::SimpleInterval,
+    failure::{Failure, HtsResult},
+    haplotype_event_native::{argument, Event},
 };
-use jni::JNIEnv;
-use std::collections::{BTreeMap, BTreeSet};
-use std::rc::Rc;
+use ruhtsjdk::htsjdk::variant::variantcontext::Allele;
+use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
+
 #[derive(Default)]
 pub struct EventMap {
-    events: BTreeMap<i32, Rc<Event>>,
-}
-fn range(seq: &[u8], start: usize, len: usize) -> HtsResult<&[u8]> {
-    let end = start.saturating_add(len);
-    seq.get(start..end).ok_or_else(|| {
-        Failure(
-            3,
-            format!(
-                "java.lang.ArrayIndexOutOfBoundsException: Index {} out of bounds for length {}",
-                start.max(seq.len()),
-                seq.len()
-            ),
-        )
-    })
+    events: BTreeMap<i32, Event>,
 }
 impl EventMap {
-    pub fn new(env: &mut JNIEnv, events: impl IntoIterator<Item = Event>) -> HtsResult<Self> {
+    pub fn of(events: impl IntoIterator<Item = Event>) -> HtsResult<Self> {
         let mut map = Self::default();
         for event in events {
-            map.addEvent(env, event)?;
+            map.addEvent(event)?;
         }
         Ok(map)
     }
-    pub fn fromHaplotype(
-        env: &mut JNIEnv,
-        haplotype: &Haplotype,
-        reference: &[u8],
-        refLoc: &SimpleInterval,
-        maxMnpDistance: i32,
-    ) -> HtsResult<Self> {
-        if maxMnpDistance < 0 {
-            return Err(invalid("maxMnpDistance may not be negative."));
-        }
-        let events =
-            Self::extractEvents(env, haplotype, reference, refLoc, maxMnpDistance as usize)?;
-        Self::new(env, events)
-    }
-    pub fn fromHaplotypeAtOwnLocation(
-        env: &mut JNIEnv,
-        haplotype: &Haplotype,
-        reference: &[u8],
-        maxMnpDistance: i32,
-    ) -> HtsResult<Self> {
-        let loc = haplotype
-            .getGenomeLocation()
-            .ok_or_else(|| Failure(3, "java.lang.NullPointerException".into()))?;
-        Self::fromHaplotype(env, haplotype, reference, loc, maxMnpDistance)
-    }
-    fn extractEvents(
-        env: &mut JNIEnv,
-        haplotype: &Haplotype,
-        reference: &[u8],
-        refLoc: &SimpleInterval,
-        distance: usize,
-    ) -> HtsResult<Vec<Event>> {
-        let mut proposed = Vec::new();
-        let Ok(mut refPos) = usize::try_from(haplotype.getAlignmentStartHapwrtRef()) else {
-            return Ok(proposed);
-        };
-        let cigar = haplotype
-            .getCigar()
-            .ok_or_else(|| Failure(3, "java.lang.NullPointerException".into()))?;
-        let alignment = haplotype.getBases();
-        let mut readPos = 0usize;
-        let contig = refLoc.getContig();
-        let pos = |offset: usize| refLoc.getStart().wrapping_add(offset as i32);
-        for (index, element) in cigar.iter().enumerate() {
-            let n = usize::try_from(element.length)
-                .map_err(|_| invalid("Cigar element length must be >= 0"))?;
-            match element.operator{
-    b'I'=>{
-     if refPos>0 && index>0 && index+1<cigar.len(){
-      let anchor=range(reference,refPos-1,1)?;
-      // Arrays.copyOfRange pads a short tail with zero, which is not a regular base.
-      if let Some(ins)=alignment.get(readPos..readPos+n){
-       if isRegularBase(anchor[0]) && isAllRegularBases(ins){
-        let mut alt=Vec::with_capacity(n+1);
-        alt.push(anchor[0]);alt.extend_from_slice(ins);
-        proposed.push(Event::fromBases(env,contig,pos(refPos-1),anchor,&alt)?);
-       }
-      }else if readPos>alignment.len(){range(alignment,readPos,n)?;}
-     }
-     readPos+=n;
-    }
-    b'S'=>readPos+=n,
-    b'D'=>{
-     if refPos>0{
-      let anchor=range(reference,refPos-1,1)?;
-      if let Some(del)=reference.get(refPos-1..refPos+n){
-       if isRegularBase(anchor[0]) && isAllRegularBases(del){
-        proposed.push(Event::fromBases(env,contig,pos(refPos-1),del,anchor)?);
-       }
-      }
-     }
-     refPos+=n;
-    }
-    b'M'|b'='|b'X'=>{
-     let r=range(reference,refPos,n)?;
-     let a=range(alignment,readPos,n)?;
-     // Mismatches are coalesced within this CIGAR element only. Distance
-     // is measured from the last included mismatch, not the first one.
-     let mut mismatches=(0..n).filter(|&i|r[i]!=a[i] && isRegularBase(r[i]) && isRegularBase(a[i])).peekable();
-     while let Some(first)=mismatches.next(){
-      let mut last=first;
-      while let Some(next)=mismatches.next_if(|&i|i-last<=distance){last=next;}
-      let mut event=Event::fromBases(env,contig,pos(refPos+first),&r[first..=last],&a[first..=last])?;
-      if haplotype.isCollapsed(){event.setVariantAttribute(env,EXT_COLLAPSED_TAG,"1")?;}
-      proposed.push(event);
-     }
-     refPos+=n;readPos+=n;
-    }
-    op=>return Err(Failure(3,format!("org.broadinstitute.hellbender.exceptions.GATKException: Unsupported cigar operator created during SW alignment: {}",op as char))),
-   }
-        }
-        Ok(proposed)
-    }
-
-    fn addEvent(&mut self, env: &mut JNIEnv, event: Event) -> HtsResult<()> {
-        use std::collections::btree_map::Entry;
+    fn addEvent(&mut self, event: Event) -> HtsResult<()> {
         match self.events.entry(event.getStart()) {
             Entry::Vacant(slot) => {
-                slot.insert(Rc::new(event));
+                slot.insert(event);
             }
             Entry::Occupied(mut slot) => {
-                let merged = Self::makeCompoundEvents(env, slot.get(), &event)?;
-                slot.insert(Rc::new(merged));
+                let compound = Self::makeCompoundEvents(slot.get(), &event)?;
+                slot.insert(compound);
             }
         }
         Ok(())
     }
-    pub fn makeCompoundEvents(env: &mut JNIEnv, e1: &Event, e2: &Event) -> HtsResult<Event> {
+
+    pub fn makeCompoundEvents(e1: &Event, e2: &Event) -> HtsResult<Event> {
         if e1.getStart() != e2.getStart() {
-            return Err(invalid("e1 and e2 must have the same start"));
+            return Err(argument("e1 and e2 must have the same start"));
         }
         if e1.isSNP() || e2.isSNP() {
             if e1.isSNP() && e2.isSNP() {
-                return Err(invalid("Trying to put two overlapping SNPs in one EventMap.  This could be a CIGAR bug."));
+                return Err(argument("Trying to put two overlapping SNPs in one EventMap.  This could be a CIGAR bug."));
             }
             let (snp, indel) = if e1.isSNP() { (e1, e2) } else { (e2, e1) };
-            if same(env, snp.refAllele(), indel.refAllele())? {
-                return env.with_local_frame(10, |env| {
-                    let mut bases = text(env, snp.altAllele(), "getDisplayString")?;
-                    let insertion = text(env, indel.altAllele(), "getDisplayString")?;
-                    bases.push_str(insertion.get(1..).ok_or_else(|| {
-                        Failure(3, "java.lang.StringIndexOutOfBoundsException".into())
-                    })?);
-                    let s = env.new_string(bases)?;
-                    let alt = env
-                        .call_static_method(
-                            "htsjdk/variant/variantcontext/Allele",
-                            "create",
-                            "(Ljava/lang/String;)Lhtsjdk/variant/variantcontext/Allele;",
-                            &[(&s).into()],
-                        )?
-                        .l()?;
-                    Event::new(env, snp.getContig(), snp.getStart(), snp.refAllele(), &alt)
-                });
+            if snp.refAllele() == indel.refAllele() {
+                let mut bases = snp.altAllele().getDisplayBases().to_vec();
+                bases.extend_from_slice(&indel.altAllele().getDisplayBases()[1..]);
+                let alt = Allele::create(&bases, false)
+                    .map_err(|e| Failure(3, format!("{}: {e}", e.className())))?;
+                return Event::new(snp.getContig(), snp.getStart(), snp.refAllele(), &alt);
             }
             return Event::new(
-                env,
                 snp.getContig(),
                 snp.getStart(),
                 indel.refAllele(),
                 snp.altAllele(),
             );
         }
-        let (insertion, deletion) = if e1.isSimpleDeletion() && e2.isSimpleInsertion() {
-            (e2, e1)
-        } else if e1.isSimpleInsertion() && e2.isSimpleDeletion() {
+        let (insertion, deletion) = if e1.isSimpleInsertion() && e2.isSimpleDeletion() {
             (e1, e2)
+        } else if e2.isSimpleInsertion() && e1.isSimpleDeletion() {
+            (e2, e1)
         } else {
-            return Err(invalid(
+            return Err(argument(
                 "Can only merge single insertion with deletion (or vice versa)",
             ));
         };
         Event::new(
-            env,
             e1.getContig(),
             e1.getStart(),
             deletion.refAllele(),
             insertion.altAllele(),
         )
     }
+
     pub fn getStartPositions(&self) -> impl Iterator<Item = i32> + '_ {
         self.events.keys().copied()
     }
-    pub fn getEvents(&self) -> impl Iterator<Item = &Event> {
-        self.events.values().map(Rc::as_ref)
-    }
-    pub(crate) fn sharedEvents(&self) -> impl Iterator<Item = &Rc<Event>> {
+    pub fn getEvents(&self) -> impl ExactSizeIterator<Item = &Event> {
         self.events.values()
     }
     pub fn getNumberOfEvents(&self) -> usize {
         self.events.len()
     }
-    pub fn toString(&self, env: &mut JNIEnv) -> HtsResult<String> {
-        use std::fmt::Write;
-        let mut result = String::from("EventMap{");
-        for event in self.getEvents() {
-            env.with_local_frame(4, |env| -> HtsResult<()> {
-                let r = text(env, event.refAllele(), "toString")?;
-                let a = text(env, event.altAllele(), "toString")?;
-                write!(
-                    result,
-                    "{}:{}-{} [{r}, {a}],",
-                    event.getContig(),
-                    event.getStart(),
-                    event.getEnd()
-                )
-                .expect("writing to a String");
-                Ok(())
-            })?;
-        }
-        result.push('}');
-        Ok(result)
-    }
-    /// This overload accepts the ordinary Haplotype class only.
-    pub fn buildEventMapsForHaplotypes(
-        env: &mut JNIEnv,
-        haplotypes: impl IntoIterator<Item = impl std::ops::DerefMut<Target = Haplotype>>,
-        reference: &[u8],
-        refLoc: &SimpleInterval,
-        debug: bool,
-        maxMnpDistance: i32,
-    ) -> HtsResult<()> {
-        use crate::logging_utils::log;
-        const OWNER: &str = "org.broadinstitute.hellbender.utils.haplotype.EventMap";
-        if maxMnpDistance < 0 {
-            return Err(invalid("maxMnpDistance may not be negative."));
-        }
-        if debug {
-            log(env, OWNER, "info", "=== Best Haplotypes ===")?;
-        }
-        for mut h in haplotypes {
-            let events = Self::fromHaplotype(env, &h, reference, refLoc, maxMnpDistance)?;
-            h.setEventMap(Some(events));
-            if debug {
-                let sequence = h.toString(env)?;
-                log(env, OWNER, "info", &sequence)?;
-                let cigar = h.getCigar().map_or_else(
-                    || "null".to_owned(),
-                    |v| {
-                        v.iter()
-                            .map(|e| format!("{}{}", e.length, e.operator as char))
-                            .collect::<String>()
-                    },
-                );
-                log(env, OWNER, "info", &format!("> Cigar = {cigar}"))?;
-                let map = h.getEventMap().expect("map just set").toString(env)?;
-                log(env, OWNER, "info", &format!(">> Events = {map}"))?;
-            }
-        }
-        Ok(())
-    }
-    pub fn getEventStartPositions(haplotypes: &[Haplotype]) -> HtsResult<BTreeSet<i32>> {
-        Self::getEventStartPositionsFrom(haplotypes)
+
+    pub fn getEventStartPositions<'a>(
+        maps: impl IntoIterator<Item = &'a EventMap>,
+    ) -> BTreeSet<i32> {
+        maps.into_iter()
+            .flat_map(EventMap::getStartPositions)
+            .collect()
     }
 
-    pub(crate) fn getEventStartPositionsFrom(
-        haplotypes: impl IntoIterator<Item = impl std::ops::Deref<Target = Haplotype>>,
-    ) -> HtsResult<BTreeSet<i32>> {
-        let mut result = BTreeSet::new();
-        for h in haplotypes {
-            result.extend(
-                h.getEventMap()
-                    .ok_or_else(|| invalid("Haplotype event map has not been set"))?
-                    .getStartPositions(),
-            );
-        }
-        Ok(result)
-    }
     pub fn getOverlappingEvents(&self, loc: i32) -> Vec<&Event> {
         let mut overlapping: Vec<_> = self
             .events
             .range(..=loc)
-            .map(|(_, e)| e.as_ref())
+            .map(|(_, e)| e)
             .filter(|e| e.getEnd() >= loc)
             .collect();
         if overlapping.iter().any(|e| e.isSimpleInsertion()) {
             overlapping.retain(|e| !(e.isSimpleDeletion() && e.getEnd() == loc));
         }
         overlapping
+    }
+}
+
+use crate::{
+    assembly_based_caller_utils_native::EXT_COLLAPSED_TAG,
+    base_utils::{isAllRegularBases, isRegularBase},
+    cigar_utils::CigarElement,
+    simple_interval::SimpleInterval,
+};
+use std::{cell::OnceCell, sync::Arc};
+
+/// Borrow the same alignment fields used by EventMap.getEvents.
+#[derive(Clone, Copy)]
+pub struct HaplotypeAlignment<'a> {
+    pub bases: &'a [u8],
+    pub cigar: &'a [CigarElement],
+    pub alignmentStartHapwrtRef: i32,
+    pub collapsed: bool,
+}
+
+fn indexError(index: i32, length: usize) -> Failure {
+    Failure(3,format!("java.lang.ArrayIndexOutOfBoundsException: Index {index} out of bounds for length {length}"))
+}
+fn anchor(seq: &[u8], n: i32) -> HtsResult<u8> {
+    seq.get(n as usize)
+        .copied()
+        .ok_or_else(|| indexError(n, seq.len()))
+}
+
+/// A Java Arrays.copyOfRange tail is zero-filled. Any such tail rules out
+/// an all-regular allele, so no allocation is needed for that case.
+fn regularRange(seq: &[u8], start: i32, end: i32) -> HtsResult<Option<&[u8]>> {
+    let n = end.wrapping_sub(start);
+    if n < 0 {
+        return Err(argument(&format!("{start} > {end}")));
+    }
+    if start < 0 {
+        return Err(Failure(3,format!("java.lang.ArrayIndexOutOfBoundsException: arraycopy: source index {start} out of bounds for byte[{}]",seq.len())));
+    }
+    if start as usize > seq.len() {
+        return Err(Failure(
+            3,
+            format!(
+                "java.lang.ArrayIndexOutOfBoundsException: arraycopy: length {} is negative",
+                seq.len() as i64 - i64::from(start)
+            ),
+        ));
+    }
+    Ok(seq
+        .get(start as usize..end as usize)
+        .filter(|b| isAllRegularBases(b)))
+}
+
+impl EventMap {
+    pub fn fromHaplotype(
+        haplotype: HaplotypeAlignment<'_>,
+        reference: &[u8],
+        refLoc: &SimpleInterval,
+        maxMnpDistance: i32,
+    ) -> HtsResult<Self> {
+        Self::of(Self::extractEvents(
+            haplotype,
+            reference,
+            refLoc,
+            maxMnpDistance,
+        )?)
+    }
+    pub fn extractEvents(
+        haplotype: HaplotypeAlignment<'_>,
+        reference: &[u8],
+        refLoc: &SimpleInterval,
+        maxMnpDistance: i32,
+    ) -> HtsResult<Vec<Event>> {
+        if maxMnpDistance < 0 {
+            return Err(argument("maxMnpDistance may not be negative."));
+        }
+        let mut refPos = haplotype.alignmentStartHapwrtRef;
+        let mut proposed = Vec::new();
+        if refPos < 0 {
+            return Ok(proposed);
+        }
+        let name = OnceCell::<Arc<str>>::new();
+        let event = |offset: i32, r: &[u8], a: &[u8]| {
+            let contig = name.get_or_init(|| refLoc.getContig().into()).clone();
+            let make = |b: &[u8], isRef| {
+                Allele::create(b, isRef).map_err(|e| Failure(3, format!("{}: {e}", e.className())))
+            };
+            Event::new(
+                contig,
+                refLoc.getStart().wrapping_add(offset),
+                &make(r, true)?,
+                &make(a, false)?,
+            )
+        };
+        let alignment = haplotype.bases;
+        let mut alignmentPos = 0i32;
+        for (index, element) in haplotype.cigar.iter().enumerate() {
+            let n = element.length;
+            if n < 0 {
+                return Err(argument("Cigar element length must be >= 0"));
+            }
+            let rb = refPos.wrapping_add(n);
+            let ab = alignmentPos.wrapping_add(n);
+            match element.operator{
+               b'I'=>{
+                   if refPos>0&&index>0&&index+1<haplotype.cigar.len(){
+                       let pad=anchor(reference,refPos-1)?;
+                       if let Some(ins)=regularRange(alignment,alignmentPos,ab)?{
+                           if isRegularBase(pad){
+                               let mut alternate=Vec::with_capacity(ins.len()+1);
+                               alternate.push(pad);
+                               alternate.extend_from_slice(ins);
+                               proposed.push(event(refPos-1,&[pad],&alternate)?);
+                           }
+                       }
+                   }
+                   alignmentPos=ab;
+               }
+               b'S'=>alignmentPos=ab,
+               b'D'=>{
+                   if refPos>0{
+                       let deletion=regularRange(reference,refPos-1,rb)?;
+                       let pad=anchor(reference,refPos-1)?;
+                       if let Some(del)=deletion{
+                           proposed.push(event(refPos-1,del,&[pad])?);
+                       }
+                   }
+                   refPos=rb;
+               }
+               b'M'|b'='|b'X'=>{
+                   if n==0{continue;}
+                   let r=reference.get(refPos as usize..rb as usize);
+                   let a=alignment.get(alignmentPos as usize..ab as usize);
+                   let (Some(r),Some(a))=(r,a) else{
+                       // Java examines reference first at every offset.
+                       let available=|offset:i32,len:usize|if offset<0{0}else{len.saturating_sub(offset as usize)};
+                       let nr=available(refPos,reference.len());
+                       let na=available(alignmentPos,alignment.len());
+                       return Err(if nr<=na{
+                           indexError(refPos.wrapping_add(nr as i32),reference.len())
+                       }else{
+                           indexError(alignmentPos.wrapping_add(na as i32),alignment.len())
+                       });
+                   };
+                   let mut mismatches=(0..r.len()).filter(|&i|r[i]!=a[i]&&isRegularBase(r[i])&&isRegularBase(a[i])).peekable();
+                   while let Some(first)=mismatches.next(){
+                       let mut last=first;
+                       while let Some(next)=mismatches.next_if(|&i|i-last<=maxMnpDistance as usize){last=next;}
+                       let mut change=event(refPos.wrapping_add(first as i32),&r[first..=last],&a[first..=last])?;
+                       if haplotype.collapsed{change.setVariantAttribute(EXT_COLLAPSED_TAG.into(),"1".into());}
+                       proposed.push(change);
+                   }
+                   refPos=rb;
+                   alignmentPos=ab;
+               }
+               op=>return Err(Failure(3,format!("org.broadinstitute.hellbender.exceptions.GATKException: Unsupported cigar operator created during SW alignment: {}",op as char))),
+           }
+        }
+        Ok(proposed)
     }
 }

@@ -1,5 +1,5 @@
-//! Bounded access-order map used by CovariateKeyCache. Links are stable
-//! indices into the entry vector, so a hit never shifts or clones a value.
+//! Bounded access-order map used by CovariateKeyCache. Links are indices
+//! into the entry vector, so a hit never shifts or clones a value.
 #![allow(non_snake_case)]
 
 use std::{collections::HashMap, hash::Hash};
@@ -30,8 +30,72 @@ impl<K: Eq + Hash + Clone, V> LRUCache<K, V> {
         }
     }
 
+    /// LinkedHashMap receives maxCapacity + 1 using signed Java arithmetic.
+    /// A limit of -1 constructs successfully and evicts every insertion.
+    pub fn newChecked(maxCapacity: i32) -> crate::failure::HtsResult<Self> {
+        let initialCapacity = maxCapacity.wrapping_add(1);
+        if initialCapacity < 0 {
+            let error = rupicard_jdk::java::util::hash_map::IllegalArgumentException {
+                initialCapacity,
+            };
+            return Err(crate::failure::Failure(
+                3,
+                format!("{}: {}", error.class_name(), error.message()),
+            ));
+        }
+        Ok(Self::new(maxCapacity.max(0) as usize))
+    }
+
     pub fn size(&self) -> usize {
         self.entries.len()
+    }
+
+    pub fn isEmpty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Neither membership checks nor iteration count as accesses.
+    pub fn containsKey(&self, key: &K) -> bool {
+        self.index.contains_key(key)
+    }
+
+    /// Borrow the entries in least-to-most-recent access order.
+    pub fn entrySet(&self) -> impl Iterator<Item = (&K, &V)> {
+        let mut current = self.eldest;
+        std::iter::from_fn(move || {
+            let entry = &self.entries[current?];
+            current = entry.newer;
+            Some((&entry.key, &entry.value))
+        })
+    }
+
+    pub fn clear(&mut self) {
+        self.index.clear();
+        self.entries.clear();
+        self.eldest = None;
+        self.newest = None;
+    }
+
+    pub fn remove(&mut self, key: &K) -> Option<V> {
+        let id = self.index.remove(key)?;
+        self.unlink(id);
+        let removed = self.entries.swap_remove(id);
+        if let Some(moved) = self.entries.get(id) {
+            // Repair references to the old last slot without touching access order.
+            *self.index.get_mut(&moved.key).expect("indexed cache entry") = id;
+            let (older, newer) = (moved.older, moved.newer);
+            if let Some(previous) = older {
+                self.entries[previous].newer = Some(id);
+            } else {
+                self.eldest = Some(id);
+            }
+            if let Some(next) = newer {
+                self.entries[next].older = Some(id);
+            } else {
+                self.newest = Some(id);
+            }
+        }
+        Some(removed.value)
     }
 
     fn unlink(&mut self, id: usize) {

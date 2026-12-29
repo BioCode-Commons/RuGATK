@@ -2,10 +2,12 @@
 #![allow(non_snake_case, non_camel_case_types)]
 
 use crate::{
-    reference_types::{Failure, HtsResult},
+    failure::{Failure, HtsResult},
+    read_walker_native::library::read_group,
     sequencer_flow_class::SequencerFlowClass,
 };
-use jni::{objects::JObject, JNIEnv};
+use ruhtsjdk::htsjdk::samtools::{SAMFileHeader, SAMRecord};
+use rupicard_jdk::java::lang::j_str::JStr;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NGSPlatform {
@@ -54,8 +56,8 @@ impl NGSPlatform {
         }
     }
 
-    pub fn getDefaultPlatform<'j>(self, env: &mut JNIEnv<'j>) -> HtsResult<JObject<'j>> {
-        Ok(env.new_string(self.BAM_PL_NAMES()[0])?.into())
+    pub fn getDefaultPlatform(self) -> &'static str {
+        self.BAM_PL_NAMES()[0]
     }
 
     pub fn getSequencerType(self) -> SequencerFlowClass {
@@ -68,71 +70,60 @@ impl NGSPlatform {
         }
     }
 
-    /// The SAMRecord backing the read and the caller-supplied SAMFileHeader.
-    pub fn fromRead(env: &mut JNIEnv, read: &JObject, header: &JObject) -> HtsResult<Self> {
-        if read.is_null() {
-            return Err(Failure(
-                3,
-                "java.lang.IllegalArgumentException: read cannot be null".into(),
-            ));
-        }
-        env.with_local_frame(8, |env| {
-            let platform = crate::read_utils::getPlatform(env, read, header)?;
-            Self::fromReadGroupPL(env, &platform)
-        })
-    }
-
-    pub fn fromReadGroupPL(env: &mut JNIEnv, plFromRG: &JObject) -> HtsResult<Self> {
-        if plFromRG.is_null() {
+    /// Match ReadUtils.getSAMReadGroupRecord against the caller's header.
+    /// A missing RG never dereferences the header.
+    pub fn fromRead(read: Option<&SAMRecord>, header: Option<&SAMFileHeader>) -> HtsResult<Self> {
+        let read = read.ok_or_else(|| {
+            Failure(3, "java.lang.IllegalArgumentException: read cannot be null".into())
+        })?;
+        let Some(id) = read_group(read)? else {
             return Ok(Self::UNKNOWN);
+        };
+        let header = header.ok_or_else(|| Failure(
+            3, "java.lang.NullPointerException: Cannot invoke \"htsjdk.samtools.SAMFileHeader.getReadGroup(String)\" because \"header\" is null".into()
+        ))?;
+        let platform = header.getReadGroup(id).and_then(|group| group.getPlatform());
+        Ok(Self::fromReadGroupPL(platform))
+    }
+
+    pub fn fromReadGroupPL(plFromRG: Option<&str>) -> Self {
+        let Some(pl) = plFromRG else {
+            return Self::UNKNOWN;
+        };
+        // GATK forces Locale.US at startup. Canonical ASCII tags need no copy.
+        let upper = (!pl.is_ascii() || pl.bytes().any(|b| b.is_ascii_lowercase()))
+            .then(|| JStr::from(pl).toUpperCase_en_US());
+        for platform in Self::values() {
+            for &name in platform.BAM_PL_NAMES() {
+                // The aliases are all ASCII. Compare directly with UTF-16
+                // units to avoid constructing a temporary string per alias.
+                let matched = match &upper {
+                    None => pl.contains(name),
+                    Some(s) => s.as_units().windows(name.len())
+                        .any(|part| part.iter().copied().eq(name.encode_utf16())),
+                };
+                if matched {
+                    return platform;
+                }
+            }
         }
-        env.with_local_frame(16, |env| {
-            // No Locale.ROOT here: the Java method uses the default locale.
-            let pl = env
-                .call_method(plFromRG, "toUpperCase", "()Ljava/lang/String;", &[])?
-                .l()?;
-            for platform in Self::values() {
-                for name in platform.BAM_PL_NAMES() {
-                    let needle = env.new_string(*name)?;
-                    if env
-                        .call_method(
-                            &pl,
-                            "contains",
-                            "(Ljava/lang/CharSequence;)Z",
-                            &[(&needle).into()],
-                        )?
-                        .z()?
-                    {
-                        return Ok(platform);
-                    }
-                }
-            }
-            Ok(Self::UNKNOWN)
-        })
+        Self::UNKNOWN
     }
 
-    pub fn isKnown(env: &mut JNIEnv, platform: &JObject) -> HtsResult<bool> {
-        Ok(Self::fromReadGroupPL(env, platform)? != Self::UNKNOWN)
+    pub fn isKnown(platform: Option<&str>) -> bool {
+        Self::fromReadGroupPL(platform) != Self::UNKNOWN
     }
 
-    pub fn knownPlatformsString<'j>(env: &mut JNIEnv<'j>) -> HtsResult<JObject<'j>> {
-        env.with_local_frame_returning_local(16, |env| {
-            let names = env.new_object("java/util/LinkedList", "()V", &[])?;
-            for platform in Self::values() {
-                for name in platform.BAM_PL_NAMES() {
-                    let item = env.new_string(*name)?;
-                    env.call_method(&names, "add", "(Ljava/lang/Object;)Z", &[(&item).into()])?;
+    pub fn knownPlatformsString() -> String {
+        let mut names = String::new();
+        for platform in Self::values() {
+            for name in platform.BAM_PL_NAMES() {
+                if !names.is_empty() {
+                    names.push(',');
                 }
+                names.push_str(name);
             }
-            let comma = env.new_string(",")?;
-            Ok(env
-                .call_static_method(
-                    "java/lang/String",
-                    "join",
-                    "(Ljava/lang/CharSequence;Ljava/lang/Iterable;)Ljava/lang/String;",
-                    &[(&comma).into(), (&names).into()],
-                )?
-                .l()?)
-        })
+        }
+        names
     }
 }

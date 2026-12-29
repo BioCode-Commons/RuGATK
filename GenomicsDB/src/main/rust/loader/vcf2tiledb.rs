@@ -14,7 +14,7 @@ use crate::vcf::vcf2binary::{
 use rugatk_tiledb::array::array_schema::ArraySchema;
 use std::{
     cmp::Reverse,
-    collections::{binary_heap::PeekMut, BinaryHeap},
+    collections::{binary_heap::PeekMut, BinaryHeap, HashMap},
     io,
     path::{Path, PathBuf},
     sync::Arc,
@@ -35,6 +35,97 @@ pub struct ImportPlan {
     rows: usize,
 }
 
+#[derive(Clone, Copy)]
+struct Sequence {
+    rank: usize,
+    length: i32,
+    offset: Result<i64, &'static str>,
+}
+
+/// Locations in the merged header, independent of sample batch and array.
+/// A single interval needs no index. For many intervals resolve names
+/// once, retaining the first occurrence just like the linear lookup.
+pub struct PartitionDictionary<'a> {
+    sequences: &'a [(String, i32)],
+    index: Option<HashMap<&'a str, Sequence>>,
+    single: Option<(&'a str, Sequence)>,
+}
+
+impl<'a> PartitionDictionary<'a> {
+    fn new(sequences: &'a [(String, i32)]) -> Self {
+        Self { sequences, index: None, single: None }
+    }
+
+    pub fn for_intervals(
+        sequences: &'a [(String, i32)],
+        intervals: &[(String, i32, i32)],
+    ) -> Self {
+        let mut result = Self::new(sequences);
+        let Some((name, _, _)) = intervals.first() else { return result };
+        if intervals.last().is_some_and(|end| end.0 == *name) {
+            // Valid intervals are ordered. On unsorted input the lookup
+            // below still resolves any intervening names for validation.
+            result.single = result.entries().find(|(key, _)| *key == name.as_str());
+            return result;
+        }
+        let mut index = HashMap::with_capacity(sequences.len());
+        for (name, sequence) in result.entries() {
+            index.entry(name).or_insert(sequence);
+        }
+        result.index = Some(index);
+        result
+    }
+
+    fn entries(&self) -> impl Iterator<Item = (&'a str, Sequence)> + 'a {
+        let mut next = Ok(0i64);
+        let sequences = self.sequences;
+        sequences.iter().enumerate().map(move |(rank, (name, length))| {
+            // Invalid lengths and arithmetic errors affect only lookups that
+            // reach them. Do not fail an earlier partition during indexing.
+            let offset = next.and_then(|value| {
+                if *length <= 0 { Err("Invalid sequence length") } else { Ok(value) }
+            });
+            next = offset.and_then(|value| {
+                value.checked_add(i64::from(*length)).ok_or("Sequence dictionary overflow")
+            });
+            (name.as_str(), Sequence { rank, length: *length, offset })
+        })
+    }
+
+    fn lookup(&self, name: &str) -> Option<Sequence> {
+        if let Some((key, sequence)) = self.single {
+            if key == name {
+                return Some(sequence);
+            }
+        }
+        match &self.index {
+            Some(index) => index.get(name).copied(),
+            None => self.entries().find(|(key, _)| *key == name).map(|(_, s)| s),
+        }
+    }
+
+    pub fn rank_and_length(&self, name: &str) -> Option<(usize, i32)> {
+        self.lookup(name).map(|s| (s.rank, s.length))
+    }
+
+    fn offset(&self, name: &str, stop: i32) -> io::Result<i64> {
+        if let Some(sequence) = self.lookup(name) {
+            let offset = sequence.offset.map_err(invalid)?;
+            if stop > sequence.length {
+                return Err(invalid("Interval outside contig"));
+            }
+            return Ok(offset);
+        }
+        // Preserve error priority on a failed lookup, including malformed
+        // public API dictionaries which did not come from a VCF header.
+        if let Some((_, last)) = self.entries().last() {
+            last.offset.map_err(invalid)?.checked_add(i64::from(last.length))
+                .ok_or_else(|| invalid("Sequence dictionary overflow"))?;
+        }
+        Err(invalid("Unknown reference contig"))
+    }
+}
+
 #[derive(Default)]
 struct Input<T> {
     block: String,
@@ -53,11 +144,29 @@ impl ImportPlan {
         n + (0..n).filter(|&id| self.schema.var_size(id)).count() + 1
     }
 
+    /// Estimate the additional owned bytes of a later partition. The
+    /// workspace and array name are embedded in both the filesystem path
+    /// and serialized schema. The layout and VID projection stay shared.
+    pub fn partition_bytes(&self, contig: &str) -> usize {
+        let workspace = self.path.parent().unwrap_or(Path::new(""));
+        let name = workspace.as_os_str().len() + 1 + contig.len() + 2 + 2 * 10;
+        std::mem::size_of::<std::sync::OnceLock<Self>>() + 2 * name + contig.len()
+    }
+
     /// Use the merged sequence dictionary and the original one-based range.
     /// The caller has checked the header's field layout before this point.
     pub fn new(
         workspace: &Path,
         dictionary: &[(String, i32)],
+        interval: &(String, i32, i32),
+        rows: usize,
+    ) -> io::Result<Self> {
+        Self::new_with_dictionary(workspace, &PartitionDictionary::new(dictionary), interval, rows)
+    }
+
+    pub fn new_with_dictionary(
+        workspace: &Path,
+        dictionary: &PartitionDictionary<'_>,
         interval: &(String, i32, i32),
         rows: usize,
     ) -> io::Result<Self> {
@@ -69,6 +178,14 @@ impl ImportPlan {
         dictionary: &[(String, i32)],
         interval: &(String, i32, i32),
     ) -> io::Result<Self> {
+        self.next_with_dictionary(&PartitionDictionary::new(dictionary), interval)
+    }
+
+    pub fn next_with_dictionary(
+        &self,
+        dictionary: &PartitionDictionary<'_>,
+        interval: &(String, i32, i32),
+    ) -> io::Result<Self> {
         let workspace = self
             .path
             .parent()
@@ -78,7 +195,7 @@ impl ImportPlan {
 
     fn for_partition(
         workspace: &Path,
-        dictionary: &[(String, i32)],
+        dictionary: &PartitionDictionary<'_>,
         interval: &(String, i32, i32),
         rows: usize,
         first: Option<&Self>,
@@ -94,26 +211,7 @@ impl ImportPlan {
         {
             return Err(invalid("Invalid workspace, range or sample count"));
         }
-        let mut offset = 0i64;
-        let mut found = false;
-        for (name, len) in dictionary {
-            if *len <= 0 {
-                return Err(invalid("Invalid sequence length"));
-            }
-            if name == contig {
-                if stop > len {
-                    return Err(invalid("Interval outside contig"));
-                }
-                found = true;
-                break;
-            }
-            offset = offset
-                .checked_add(i64::from(*len))
-                .ok_or_else(|| invalid("Sequence dictionary overflow"))?;
-        }
-        if !found {
-            return Err(invalid("Unknown reference contig"));
-        }
+        let offset = dictionary.offset(contig, *stop)?;
         let begin = offset
             .checked_add(i64::from(*start) - 1)
             .ok_or_else(|| invalid("Column overflow"))?;
@@ -121,14 +219,10 @@ impl ImportPlan {
             .checked_add(i64::from(*stop) - 1)
             .ok_or_else(|| invalid("Column overflow"))?;
         let path = workspace.join(format!("{contig}${start}${stop}"));
-        let (schema, projection) =
-            match first.and_then(|p| p.projection.as_ref().map(|layout| (&p.schema, layout))) {
-                Some((first_schema, layout)) => (
-                    layout.schema_for(&path, first_schema)?,
-                    Some(Arc::clone(layout)),
-                ),
-                None => (germline_array_schema(&path)?, None),
-            };
+        let (schema, projection) = match first {
+            Some(plan) => (plan.schema.at_path(&path)?, plan.projection.clone()),
+            None => (germline_array_schema(&path)?, None),
+        };
         Ok(Self {
             path,
             schema,
@@ -319,13 +413,18 @@ impl ImportPlan {
         while let Some(mut head) = queue.peek_mut() {
             let Reverse((col, row)) = *head;
             let src = &mut input[row];
-            writer.operate(
+            let retired = writer.operate_reusing(
                 row as i64,
                 col,
                 src.end,
                 std::mem::take(&mut src.cell),
                 &mut sink,
             )?;
+            // Both converters overwrite the record, including every field
+            // boundary. Reuse the allocation only within this callset row.
+            if let Some(cell) = retired {
+                src.cell = cell;
+            }
             if let Some(p) = next(row, src)? {
                 *head = Reverse((p, row));
             } else {

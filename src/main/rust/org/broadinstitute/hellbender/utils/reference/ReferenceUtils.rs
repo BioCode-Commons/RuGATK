@@ -1,136 +1,89 @@
-//! Decode the master sequence dictionary with the release HTSJDK text-header API.
+//! ReferenceUtils.loadFastaDictionary for native GATKPath inputs.
 #![allow(non_snake_case)]
-use crate::reference_types::{dictionary, hts_path, pending, text, Failure, HtsResult};
-use jni::{objects::JObject, JNIEnv};
-pub(crate) fn loadFastaDictionary<'j>(env: &mut JNIEnv<'j>, raw: &str) -> HtsResult<JObject<'j>> {
-    let path = hts_path(env, raw)?;
-    let input = dictionaryStream(env, &path)?;
-    decodeDictionary(env, raw, input)
-}
-pub(crate) fn loadFastaDictionaryFile<'j>(
-    env: &mut JNIEnv<'j>,
-    raw: &str,
-) -> HtsResult<JObject<'j>> {
-    use crate::java_stack_trace::{AtJavaSite, Site};
-    const OWNER: &str = "org.broadinstitute.hellbender.utils.reference.ReferenceUtils";
-    let path = crate::gatk_path::parse(env, "sequence-dictionary", raw, None)?;
-    let input = dictionaryStream(env, &path)
-        .at(
-            env,
-            Site::new(OWNER, "loadFastaDictionary", "ReferenceUtils.java", 78),
-        )?;
-    decodeDictionary(env, raw, input)
-}
-fn dictionaryStream<'j>(env: &mut JNIEnv<'j>, path: &JObject) -> HtsResult<JObject<'j>> {
-    use crate::java_stack_trace::{AtJavaSite, Site};
-    const OWNER: &str = "org.broadinstitute.hellbender.utils.reference.ReferenceUtils";
-    let input = env
-        .call_method(path, "getInputStream", "()Ljava/io/InputStream;", &[])
-        .map_err(|e| {
-            Site::new(
-                "org.broadinstitute.hellbender.engine.GATKPath",
-                "getInputStream",
-                "GATKPath.java",
-                98,
-            )
-            .callback_error(env, e)
-        })
-        .at(
-            env,
-            Site::new(OWNER, "loadFastaDictionary", "ReferenceUtils.java", 57),
-        )?
-        .l()?;
-    Ok(input)
-}
-fn decodeDictionary<'j>(
-    env: &mut JNIEnv<'j>,
-    raw: &str,
-    input: JObject<'j>,
-) -> HtsResult<JObject<'j>> {
-    let result=(||->HtsResult<_>{
-        let source=text(env,&input,"toString")?;let source=env.new_string(source)?;
-        let lines=env.new_object("htsjdk/samtools/util/BufferedLineReader","(Ljava/io/InputStream;)V",&[(&input).into()])?;
-        let codec=env.new_object("htsjdk/samtools/SAMTextHeaderCodec","()V",&[])?;
-        let header=env.call_method(codec,"decode","(Lhtsjdk/samtools/util/LineReader;Ljava/lang/String;)Lhtsjdk/samtools/SAMFileHeader;",&[(&lines).into(),(&source).into()])?.l()?;
-        let dict=dictionary(env,&header)?;
-        if env.call_method(&dict,"isEmpty","()Z",&[])?.z()?{return Err(Failure(2,format!("Unknown file is malformed: Could not read sequence dictionary from given fasta file {raw}")));}
-        Ok(dict)
-    })().map_err(|e|pending(env,e));
-    let close = env
-        .call_method(input, "close", "()V", &[])
-        .map_err(|e| pending(env, Failure(2, e.to_string())));
-    let output = result?;
-    close?;
-    Ok(output)
+use crate::{
+    failure::{Failure, HtsResult},
+    variant_walker::native::user,
+};
+use ruhtsjdk::htsjdk::{
+    io::{HtsPath, IOPath},
+    samtools::{reference::ReferenceSequenceFileFactory, SAMSequenceDictionary},
+};
+use std::fs::File;
+
+/// The File overload, unlike the GATKPath overload, supplies an absolute path.
+pub(crate) fn loadFastaDictionaryFile(file: &std::path::Path) -> HtsResult<SAMSequenceDictionary> {
+    let absolute = std::env::current_dir().map_err(user)?.join(file);
+    let name = absolute.to_str().ok_or("Invalid UTF-8 dictionary path")?;
+    loadFastaDictionary(name)
 }
 
-/// Calculate the release MD5 of a closed interval using the unnormalized bytes.
-/// HTSJDK uppercases ASCII while preserving IUPAC codes; the JDK supplies MD5.
-pub(crate) fn calculateMD5(
-    env: &mut JNIEnv,
-    referencePath: &JObject,
-    interval: &crate::simple_interval::SimpleInterval,
-) -> HtsResult<String> {
-    use jni::objects::{JByteArray, JString};
-    let algo = env.new_string("MD5")?;
-    let digest = env
-        .call_static_method(
-            "java/security/MessageDigest",
-            "getInstance",
-            "(Ljava/lang/String;)Ljava/security/MessageDigest;",
-            &[(&algo).into()],
-        )?
-        .l()?;
-    let path = crate::gatk_path::toPath(env, referencePath)?;
-    crate::reference_file_source::with_reference_path(env, &path, |env, source| {
-        let contig = env.new_string(interval.getContig())?;
-        let mut pos = i64::from(interval.getStart());
-        let stop = i64::from(interval.getEnd());
-        while pos <= stop {
-            let end = stop.min(pos + 1_000_000 - 1);
-            env.with_local_frame(12, |env| -> HtsResult<()> {
-                let result = env
-                    .call_method(
-                        source,
-                        "getSubsequenceAt",
-                        "(Ljava/lang/String;JJ)Lhtsjdk/samtools/reference/ReferenceSequence;",
-                        &[(&contig).into(), pos.into(), end.into()],
-                    )?
-                    .l()?;
-                let bases =
-                    JByteArray::from(env.call_method(result, "getBases", "()[B", &[])?.l()?);
-                env.call_static_method(
-                    "htsjdk/samtools/util/StringUtil",
-                    "toUpperCase",
-                    "([B)V",
-                    &[(&bases).into()],
-                )?;
-                env.call_method(&digest, "update", "([B)V", &[(&bases).into()])?;
-                Ok(())
-            })?;
-            pos = end + 1;
-        }
-        let bytes = env.call_method(&digest, "digest", "()[B", &[])?.l()?;
-        let hash = env.new_object(
-            "java/math/BigInteger",
-            "(I[B)V",
-            &[1.into(), (&bytes).into()],
-        )?;
-        let hex = JString::from(
-            env.call_method(hash, "toString", "(I)Ljava/lang/String;", &[16.into()])?
-                .l()?,
+pub(crate) fn loadFastaDictionary(raw: &str) -> HtsResult<SAMSequenceDictionary> {
+    let path = HtsPath::new(raw).map_err(user)?;
+    readDictionary(&path, raw)
+}
+
+pub(crate) fn loadFastaDictionaryPath(path: &crate::gatk_path::GATKPath<'_>) -> HtsResult<SAMSequenceDictionary> {
+    let input = path.asHtsPath();
+    if !input.isPath() {
+        return Err(user(input.getToPathFailureReason()));
+    }
+    readDictionary(input, path)
+}
+
+fn readDictionary(path: &HtsPath, display: impl std::fmt::Display) -> HtsResult<SAMSequenceDictionary> {
+    let raw = path.getRawInputString();
+    let local = path.toPath().map_err(user)?;
+    let file = File::open(local).map_err(|error| {
+        // Use the open error directly. Rechecking the file can lose the
+        // original cause, and the NIO path may differ from the user URI.
+        let mut message = format!(
+            "java.lang.RuntimeException: Could not create open input stream for {raw} (as URI {})",
+            path.getURIString()
         );
-        let raw: String = env.get_string(&hex)?.into();
-        Ok(format!("{raw:0>32}"))
-    })
+        let cause = match error.kind() {
+            std::io::ErrorKind::NotFound => Some("NoSuchFileException"),
+            std::io::ErrorKind::PermissionDenied => Some("AccessDeniedException"),
+            _ => None,
+        };
+        if let Some(class) = cause {
+            message.push_str(&format!("\nCaused by: java.nio.file.{class}: {}", local.display()));
+        }
+        Failure(3, message)
+    })?;
+    ReferenceSequenceFileFactory::loadDictionary(file).map_err(user)?
+        .filter(|d| !d.getSequences().is_empty())
+        .ok_or_else(|| user(format!("Unknown file is malformed: Could not read sequence dictionary from given fasta file {display}")))
 }
 
-pub(crate) fn getRefBaseAtPosition<'j>(
-    env: &mut JNIEnv<'j>,
-    reference: &mut crate::cached_reference::CachingIndexedFastaSequenceFile,
-    contig: &JObject,
-    start: i32,
-) -> HtsResult<JObject<'j>> {
-    let seq = reference.getSubsequenceAt(env, contig, start.into(), start.into())?;
-    Ok(env.call_method(seq, "getBases", "()[B", &[])?.l()?)
+/// Keep original IUPAC bytes and uppercase only, like ReferenceDataSource.of(path, true).
+/// Feed fixed-size ranges to the same MD5 digest without buffering whole chromosomes.
+pub(crate) fn calculateMD5(
+    reader: &mut dyn ruhtsjdk::htsjdk::samtools::reference::ReferenceSequenceFile,
+    name: &str,
+    length: i32,
+) -> HtsResult<String> {
+    use ruhtsjdk::htsjdk::samtools::util::{Md5CalculatingOutputStream, StringUtil};
+    let mut digest = Md5CalculatingOutputStream::new(std::io::sink(), None);
+    let error = |e: std::io::Error| Failure(3, format!("java.io.IOException: {e}"));
+    let mut next: i64 = 1;
+    let length = i64::from(length);
+    while next <= length {
+        let end = length.min(next + (1 << 20) - 1);
+        let mut chunk = reader
+            .getSubsequenceAt(name, next, end)
+            .map_err(|e| Failure(3, e.toString()))?
+            .ok_or_else(|| Failure(3, "java.lang.NullPointerException".into()))?;
+        let bytes = chunk.getBasesMut();
+        if bytes.len() as i64 != end - next + 1 {
+            return Err(Failure(
+                3,
+                format!("Truncated reference {name}:{next}-{end}"),
+            ));
+        }
+        StringUtil::toUpperCaseInPlace(bytes);
+        digest.write(bytes).map_err(error)?;
+        next = end + 1;
+    }
+    digest.close().map_err(error)?;
+    digest.md5().map(str::to_owned).map_err(error)
 }

@@ -1,5 +1,5 @@
 #![allow(non_snake_case, non_camel_case_types)]
-use crate::{failure::HtsResult, variant_walker::native::user};
+use crate::{failure::HtsResult, user_exception::UserException};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum GATKReportVersion {
@@ -25,7 +25,7 @@ impl GATKReportVersion {
 
     pub(crate) fn fromHeaderNullable(header: Option<&str>) -> HtsResult<Self> {
         Self::fromHeader(header.ok_or_else(|| {
-            user("Bad input: The GATK report has no version specified in the header")
+            UserException::BadInput("The GATK report has no version specified in the header")
         })?)
     }
 
@@ -40,8 +40,8 @@ impl GATKReportVersion {
                 return Ok(version);
             }
         }
-        Err(user(format!(
-            "Bad input: The GATK report has an unknown/unsupported version in the header: {header}"
+        Err(UserException::BadInput(format_args!(
+            "The GATK report has an unknown/unsupported version in the header: {header}"
         )))
     }
 }

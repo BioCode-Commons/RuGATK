@@ -1,52 +1,128 @@
-//! Forward-window feature caching used by FeatureDataSource.queryAndPrefetch.
+//! Ordered records from a single indexed query and its lookahead window.
 #![allow(non_snake_case)]
-use crate::{reference_types::HtsResult, simple_interval::SimpleInterval};
-use jni::{
-    objects::{GlobalRef, JObject},
-    JNIEnv,
+
+use crate::{
+    failure::{Failure, HtsResult},
+    simple_interval::{Locatable, SimpleInterval},
 };
-use std::collections::VecDeque;
+use ruhtsjdk::htsjdk::variant::variantcontext::VariantContext;
+use rupicard_jdk::java::util::formatter::DoubleFormat;
+use std::{collections::VecDeque, io::Write, sync::LazyLock};
 
-struct CachedFeature {
-    record: GlobalRef,
-    start: i32,
-    end: i32,
+/// Only the two inclusive coordinates are needed after the reader has
+/// selected the contig. A bounds-only reader need not retain the full record.
+pub trait CacheRecord {
+    fn start(&self) -> i32;
+    fn end(&self) -> i32;
 }
 
-#[derive(Default)]
-pub(crate) struct FeatureCache {
+impl CacheRecord for (i32, i32) {
+    fn start(&self) -> i32 { self.0 }
+    fn end(&self) -> i32 { self.1 }
+}
+
+impl CacheRecord for SimpleInterval {
+    fn start(&self) -> i32 { self.getStart() }
+    fn end(&self) -> i32 { self.getEnd() }
+}
+
+impl CacheRecord for VariantContext {
+    fn start(&self) -> i32 { self.getStart() }
+    fn end(&self) -> i32 { self.getEnd() }
+}
+
+pub struct FeatureCache<F> {
+    cache: VecDeque<F>,
+    // Keep the original interval and move just its lower bound on a hit.
+    // This avoids copying the contig name on every trim.
     cachedInterval: Option<SimpleInterval>,
-    cache: VecDeque<CachedFeature>,
-    pub(crate) statistics: CacheStatistics,
+    cacheStart: i32,
+    statistics: CacheStatistics,
 }
-impl FeatureCache {
-    pub fn fill(
+
+impl<F> Default for FeatureCache<F> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<F> FeatureCache<F> {
+    pub fn new() -> Self {
+        Self {
+            cache: VecDeque::new(),
+            cachedInterval: None,
+            cacheStart: 0,
+            statistics: CacheStatistics::default(),
+        }
+    }
+
+    fn interval(&self, method: &str) -> HtsResult<&SimpleInterval> {
+        self.cachedInterval.as_ref().ok_or_else(|| {
+            Failure(3, format!(
+                "java.lang.NullPointerException: Cannot invoke \"org.broadinstitute.hellbender.utils.SimpleInterval.{method}()\" because \"this.cachedInterval\" is null"
+            ))
+        })
+    }
+
+    pub fn getContig(&self) -> HtsResult<&str> {
+        Ok(self.interval("getContig")?.getContig())
+    }
+
+    pub fn getCacheStart(&self) -> HtsResult<i32> {
+        self.interval("getStart")?;
+        Ok(self.cacheStart)
+    }
+
+    pub fn getCacheEnd(&self) -> HtsResult<i32> {
+        Ok(self.interval("getEnd")?.getEnd())
+    }
+
+    pub fn isEmpty(&self) -> bool {
+        self.cache.is_empty()
+    }
+
+    pub fn getNumCacheHits(&self) -> i32 {
+        self.statistics.numCacheHits
+    }
+
+    pub fn getNumCacheMisses(&self) -> i32 {
+        self.statistics.numCacheMisses
+    }
+
+    pub fn fill(&mut self, featureIter: impl IntoIterator<Item = F>, interval: SimpleInterval) {
+        self.cache.clear();
+        self.cache.extend(featureIter);
+        self.cacheStart = interval.getStart();
+        self.cachedInterval = Some(interval);
+    }
+
+    /// A failing iterator leaves the already delivered prefix in the queue.
+    /// As in fill(), publish the new bounds only after reading the last item.
+    pub(crate) fn tryFill(
         &mut self,
-        env: &mut JNIEnv,
-        iter: &JObject,
+        featureIter: impl IntoIterator<Item = HtsResult<F>>,
         interval: SimpleInterval,
     ) -> HtsResult<()> {
         self.cache.clear();
-        while env.call_method(iter, "hasNext", "()Z", &[])?.z()? {
-            self.cache
-                .push_back(env.with_local_frame(5, |env| -> HtsResult<_> {
-                    let record = env
-                        .call_method(iter, "next", "()Ljava/lang/Object;", &[])?
-                        .l()?;
-                    Ok(CachedFeature {
-                        record: env.new_global_ref(&record)?,
-                        start: env.call_method(&record, "getStart", "()I", &[])?.i()?,
-                        end: env.call_method(&record, "getEnd", "()I", &[])?.i()?,
-                    })
-                })?);
+        for feature in featureIter {
+            self.cache.push_back(feature?);
         }
+        self.cacheStart = interval.getStart();
         self.cachedInterval = Some(interval);
         Ok(())
     }
-    pub fn cacheHit(&mut self, query: &SimpleInterval) -> bool {
-        let hit = self.cachedInterval
-            .as_ref()
-            .is_some_and(|interval| interval.contains(Some(query)));
+
+    pub fn cacheHit(&mut self, interval: &dyn Locatable) -> bool {
+        self.cacheHitBounds(interval.getContig(), interval.getStart(), interval.getEnd())
+    }
+
+    pub(crate) fn cacheHitBounds(&mut self, contig: Option<&str>, start: i32, stop: i32) -> bool {
+        // An empty query result still covers the entire queried interval.
+        let hit = self.cachedInterval.as_ref().is_some_and(|interval| {
+            Some(interval.getContig()) == contig
+                && self.cacheStart <= start
+                && interval.getEnd() >= stop
+        });
         let counter = if hit {
             &mut self.statistics.numCacheHits
         } else {
@@ -55,61 +131,87 @@ impl FeatureCache {
         *counter = counter.wrapping_add(1);
         hit
     }
-    pub fn trimToNewStartPosition(&mut self, start: i32) {
-        let mut retained = Vec::new();
-        while self
-            .cache
-            .front()
-            .is_some_and(|record| record.start < start)
-        {
-            let record = self.cache.pop_front().expect("front exists");
-            if record.end >= start {
-                retained.push(record);
-            }
-        }
-        for feature in retained.into_iter().rev() {
-            self.cache.push_front(feature);
-        }
-        let old = self.cachedInterval.as_ref().expect("cache hit");
-        self.cachedInterval = Some(
-            SimpleInterval::new(Some(old.getContig()), start, old.getEnd())
-                .expect("start lies in the cached interval"),
-        );
+
+    pub fn statistics(&self) -> CacheStatistics {
+        self.statistics
     }
-    pub fn getCachedFeaturesUpToStopPosition(&self, stop: i32) -> impl Iterator<Item = (i32, &GlobalRef)> {
-        self.cache
-            .iter()
-            .take_while(move |record| record.start <= stop)
-            // Indexed variant records have immutable coordinates. Return the position
-            // captured by fill() to avoid a second JNI getStart for every match.
-            .map(|record| (record.start, &record.record))
+
+    pub fn printCacheStatistics(&self) {
+        self.printCacheStatisticsFor("");
+    }
+
+    pub fn printCacheStatisticsFor(&self, sourceName: &str) {
+        self.statistics.printCacheStatistics(sourceName);
     }
 }
 
-/// Keep the query counters available after releasing cached features and the reader.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct CacheStatistics {
+impl<F: CacheRecord> FeatureCache<F> {
+    pub fn trimToNewStartPosition(&mut self, newStart: i32) -> HtsResult<()> {
+        let end = self.getCacheEnd()?;
+        if newStart > end {
+            return Err(Failure(3, format!(
+                "org.broadinstitute.hellbender.exceptions.GATKException: BUG: attempted to trim Feature cache to an improper new start position ({newStart}). Cache stop = {end}"
+            )));
+        }
+
+        // The prefix may contain short expired records behind long surviving
+        // ones. Pack survivors backwards in their original order, then drain
+        // only the discarded prefix. The untouched suffix never moves.
+        let prefix = self.cache.iter().take_while(|f| f.start() < newStart).count();
+        let mut first = prefix;
+        for i in (0..prefix).rev() {
+            if self.cache[i].end() >= newStart {
+                first -= 1;
+                if i != first {
+                    self.cache.swap(i, first);
+                }
+            }
+        }
+        if first > 0 {
+            self.cache.drain(..first);
+        }
+        SimpleInterval::validatePositions(Some(self.getContig()?), newStart, end)
+            .map_err(|e| Failure(3, e.to_string()))?;
+        self.cacheStart = newStart;
+        Ok(())
+    }
+
+    pub fn getCachedFeaturesUpToStopPosition(&self, stopPosition: i32) -> impl Iterator<Item = &F> {
+        self.cache.iter().take_while(move |feature| feature.start() <= stopPosition)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CacheStatistics {
     numCacheHits: i32,
     numCacheMisses: i32,
 }
 
 impl CacheStatistics {
-    pub(crate) fn printCacheStatistics(&self, env: &mut JNIEnv, source: &str) -> HtsResult<()> {
+    pub fn message(&self, sourceName: &str) -> String {
+        static FORMAT: LazyLock<DoubleFormat<'static>> =
+            LazyLock::new(|| DoubleFormat::parse("%.2f").expect("fixed cache hit rate format"));
         let total = self.numCacheHits.wrapping_add(self.numCacheMisses);
         let rate = if total > 0 {
             f64::from(self.numCacheHits) / f64::from(total) * 100.0
         } else {
             0.0
         };
-        let name = if source.is_empty() { String::new() } else { format!("for data source {source}") };
-        let name = env.new_string(name)?;
-        let rate = env.new_object("java/lang/Double", "(D)V", &[rate.into()])?;
-        let hits = env.new_object("java/lang/Integer", "(I)V", &[self.numCacheHits.into()])?;
-        let total = env.new_object("java/lang/Integer", "(I)V", &[total.into()])?;
-        let message = crate::logging_utils::format(
-            env, "Cache hit rate %s was %.2f%% (%d out of %d total queries)",
-            &[&name, &rate, &hits, &total],
-        )?;
-        crate::logging_utils::log(env, "org.broadinstitute.hellbender.engine.FeatureCache", "debug", &message)
+        let rate = FORMAT.format(rate).expect("valid double format");
+        let name = if sourceName.is_empty() {
+            String::new()
+        } else {
+            format!("for data source {sourceName}")
+        };
+        format!(
+            "Cache hit rate {name} was {rate}% ({} out of {total} total queries)",
+            self.numCacheHits
+        )
+    }
+
+    pub fn printCacheStatistics(&self, sourceName: &str) {
+        if crate::command_line_program_native::debugEnabled() {
+            let _ = writeln!(std::io::stderr().lock(), "DEBUG FeatureCache - {}", self.message(sourceName));
+        }
     }
 }

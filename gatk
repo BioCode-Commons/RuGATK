@@ -1,700 +1,132 @@
-#!/usr/bin/env python
-#
-# A standalone JVM-free installation runs local tools directly. Mixed installations
-# retain the upstream launcher rules unless a backend is explicitly requested.
-#
-# If running a non-Spark tool, or a Spark tool in local mode, will search for GATK executables
-# as follows:
-#     -If the GATK_LOCAL_JAR environment variable is set, uses that jar
-#     -Otherwise if the GATK_RUN_SCRIPT created by "gradle installDist" exists, uses that
-#     -Otherwise uses the newest local jar in the same directory as the script or the BIN_PATH
-#      (in that order of precedence)
-#
-# If running a Spark tool, searches for GATK executables as follows:
-#     -If the GATK_SPARK_JAR environment variable is set, uses that jar
-#     -Otherwise uses the newest Spark jar in the same directory as the script or the BIN_PATH
-#      (in that order of precedence)
-#
+#!/usr/bin/env python3
+"""Run the local RuGATK executable with the gatk launcher arguments."""
 
-import sys
-from subprocess import check_call, CalledProcessError, call
+import errno
 import os
-import signal
+import shutil
+import subprocess
+import sys
 
-script = os.path.dirname(os.path.realpath(__file__))
 
-projectName = "gatk"
+HELP = """
+Usage
+    gatk AnyTool toolArgs
+    gatk --list
+    gatk Tool --help
 
-BUILD_LOCATION = script +"/build/install/" + projectName + "/bin/"
-GATK_RUN_SCRIPT = BUILD_LOCATION + projectName
-GATK_LOCAL_JAR_ENV_VARIABLE = "GATK_LOCAL_JAR"
-GATK_SPARK_JAR_ENV_VARIABLE = "GATK_SPARK_JAR"
-BIN_PATH = script + "/build/libs"
+Launcher options
+    --dry-run               Print the command without running it
+    --spark-runner LOCAL    Use the local runner for Spark tools
 
-EXTRA_JAVA_OPTIONS_SPARK= "-DGATK_STACKTRACE_ON_USER_EXCEPTION=true " \
-                   "-Dsamjdk.use_async_io_read_samtools=false " \
-                   "-Dsamjdk.use_async_io_write_samtools=false " \
-                   "-Dsamjdk.use_async_io_write_tribble=false " \
-                   "-Dsamjdk.compression_level=2 "
+Tool options
+    --gatk-config-file PATH
+    gatk SparkTool toolArgs -- --spark-master 'local[4]'
+"""
 
-PACKAGED_LOCAL_JAR_OPTIONS= [
-                  "-Dsamjdk.use_async_io_read_samtools=false",
-                  "-Dsamjdk.use_async_io_write_samtools=true",
-                  "-Dsamjdk.use_async_io_write_tribble=false",
-                  "-Dsamjdk.compression_level=2"
-]
-
-DEFAULT_SPARK_ARGS_PREFIX = '--conf'
-DEFAULT_SPARK_ARGS = {
-    "spark.kryoserializer.buffer.max" : "512m",
-    "spark.driver.maxResultSize" : "0",
-    "spark.driver.userClassPathFirst" : "false",
-    "spark.io.compression.codec" : "lzf",
-    "spark.executor.memoryOverhead" : "600",
-    "spark.driver.extraJavaOptions" : EXTRA_JAVA_OPTIONS_SPARK,
-    "spark.executor.extraJavaOptions" : EXTRA_JAVA_OPTIONS_SPARK
-}
-
-def createSparkConfArgs(javaOptions):
-    sparkConfArgs = DEFAULT_SPARK_ARGS
-
-    if javaOptions is not None:
-        sparkConfArgs["spark.driver.extraJavaOptions"] = sparkConfArgs["spark.driver.extraJavaOptions"] + ' ' + javaOptions
-        sparkConfArgs["spark.executor.extraJavaOptions"] = sparkConfArgs["spark.executor.extraJavaOptions"] + ' ' + javaOptions
-
-    return DEFAULT_SPARK_ARGS_PREFIX, sparkConfArgs
 
 class GATKLaunchException(Exception):
     pass
 
 
-def signal_handler(signal, frame):
-    sys.exit(1)
-
-
-def main(args, native=None):
-    #suppress stack trace when killed by keyboard interrupt
-    signal.signal(signal.SIGINT, signal_handler)
-
-    try:
-        if len(args) == 0 or (len(args) == 1 and (args[0] == "--help" or args[0] == "-h")):
-            print("")
-            print(" Usage template for all tools (uses --spark-runner LOCAL when used with a Spark tool)")
-            print("    gatk AnyTool toolArgs")
-            print("")
-            print(" Usage template for Spark tools (will NOT work on non-Spark tools)")
-            print("    gatk SparkTool toolArgs  [ -- --spark-runner <LOCAL | SPARK | GCS> sparkArgs ]")
-            print("")
-            print(" Getting help")
-            print("    gatk --list       Print the list of available tools" )
-            print("")
-            print("    gatk Tool --help  Print help on a particular tool" )
-            print("")
-            print(" Configuration File Specification")
-            print("     --gatk-config-file                PATH/TO/GATK/PROPERTIES/FILE")
-            print("")
-            print(" gatk forwards commands to GATK and adds some sugar for submitting spark jobs")
-            print("")
-            print("   --spark-runner <target>    controls how spark tools are run")
-            print("     valid targets are:")
-            print("     LOCAL:      run using the in-memory spark runner")
-            print("     SPARK:      run using spark-submit on an existing cluster ")
-            print("                 --spark-master must be specified")
-            print("                 --spark-submit-command may be specified to control the Spark submit command")
-            print("                 arguments to spark-submit may optionally be specified after -- ")
-            print("     GCS:        run using Google cloud dataproc")
-            print("                 commands after the -- will be passed to dataproc")
-            print("                 --cluster <your-cluster> must be specified after the --")
-            print("                 spark properties and some common spark-submit parameters will be translated ")
-            print("                 to dataproc equivalents")
-            print("")
-            print("   --dry-run      may be specified to output the generated command line without running it")
-            print("   --java-options 'OPTION1[ OPTION2=Y ... ]'   optional - pass the given string of options to the ")
-            print("                 java JVM at runtime.  ")
-            print("                 Java options MUST be passed inside a single string with space-separated values.")
-            print("")
-            print("   --debug-port <number> sets up a Java VM debug agent to listen to debugger connections on a")
-            print("                         particular port number. This in turn will add the necessary java VM arguments")
-            print("                         so that you don't need to explicitly indicate these using --java-options.") 
-            print("   --debug-suspend       sets the Java VM debug agent up so that the run get immediatelly suspended")
-            print("                         waiting for a debugger to connect. By default the port number is 5005 but")
-            print("                         can be customized using --debug-port")
-            sys.exit(0)
-
-        if len(args) == 1 and args[0] == "--list":
-            args[0] = "--help"  # if we're invoked with --list, invoke the GATK with --help
-
-        dryRun = "--dry-run" in args
-        if dryRun:
-            dryRun = True
-            args.remove("--dry-run")
-
-
-        debugPort = getValueForArgument(args, "--debug-port")
-        if debugPort is not None:
-            i = args.index("--debug-port")
-            del args[i]
-            del args[i]
-
-        debugSuspend = "--debug-suspend" in args
-        if debugSuspend:
-            debugSuspend = True
-            i = args.index("--debug-suspend")
-            del args[i]
-            if debugPort is None:
-                debugPort = 5005
-  
-
-        javaOptions = takeJavaOptions(args)
-
-        sparkRunner = getValueForArgument(args, "--spark-runner")
-        if sparkRunner is not None:
-            i = args.index("--spark-runner")
-            del args[i] #remove spark target
-            del args[i] #and its parameter
-
-        sparkSubmitCommand = getValueForArgument(args, "--spark-submit-command")
-        if sparkSubmitCommand is not None:
-            i = args.index("--spark-submit-command")
-            del args[i] #remove sparkSubmitCommand target
-            del args[i] #and its parameter
-
-        (gatkArgs, sparkArgs) = getSplitArgs(args)
-
-        sparkMaster = getValueForArgument(sparkArgs, "--spark-master")
-        if sparkMaster is not None:
-            i = sparkArgs.index("--spark-master")
-            del sparkArgs[i] #remove spark target
-            del sparkArgs[i] #and its parameter
-            gatkArgs += ["--spark-master", sparkMaster]
-
-        runGATK(sparkRunner, sparkSubmitCommand, dryRun, gatkArgs, sparkArgs, javaOptions, debugPort, debugSuspend, native)
-
-    except GATKLaunchException as e:
-        sys.stderr.write(str(e)+"\n")
-        sys.exit(3)
-    except CalledProcessError as e:
-        sys.exit(e.returncode)
-
-def getSparkSubmitCommand(sparkSubmitCommand):
-    if sparkSubmitCommand is None:
-        sparkhome = os.environ.get("SPARK_HOME")
-        if sparkhome is not None:
-            return sparkhome +"/bin/spark-submit"
-        else:
-            return "spark-submit"
-    else:
-        return sparkSubmitCommand
-
-def getGCloudSubmitCommand(gcloudCmd):
-    if gcloudCmd is None:
-        gcloudHome = os.environ.get("GCLOUD_HOME")
-        if gcloudHome is not None:
-            return gcloudHome +"/gcloud"
-        else:
-            return "gcloud"
-    else:
-        return gcloudCmd
-
-def localJavaOptions(javaOptions, debugPort, debugSuspend):
-    options = [] if javaOptions is None else javaOptions.split()
-    if debugPort is not None:
-        options.append("-agentlib:jdwp=transport=dt_socket,server=y,suspend=" +
-                       ("y" if debugSuspend else "n") + ",address=" + str(debugPort))
-    return options
-
-
-def getLocalGatkRunCommand(javaOptions, debugPort, debugSuspend, fallbackJar=None):
-    localJarFromEnv = getJarFromEnv(GATK_LOCAL_JAR_ENV_VARIABLE)
-
-    PACKAGED_LOCAL_JAR_OPTIONS.extend(localJavaOptions(javaOptions, debugPort, debugSuspend))
-
-    if localJarFromEnv is not None:
-        return formatLocalJarCommand(localJarFromEnv)
-
-    wrapperScript = getGatkWrapperScript(throwIfNotFound=False)
-    if wrapperScript is not None:
-
-        # Add options to JAVA_OPTS environment var for dispatch script
-        if javaOptions is not None:
-            envJavaOpts = os.environ.get('JAVA_OPTS')
-            if envJavaOpts is not None:
-                envJavaOpts = envJavaOpts + ' ' + javaOptions
-            else:
-                envJavaOpts = javaOptions
-            os.environ['JAVA_OPTS'] = envJavaOpts
-
-        return [wrapperScript]
-    
-    jar = getLocalJar(throwIfNotFound=fallbackJar is None)
-    if jar is None:
-        sys.stderr.write("Using GATK jar " + fallbackJar)
-        jar = fallbackJar
-    return formatLocalJarCommand(jar)
-
-
-def formatLocalJarCommand(localJar):
-    return ["java"] + PACKAGED_LOCAL_JAR_OPTIONS + [ "-jar", localJar]
-
-def getGatkWrapperScript(throwIfNotFound=True):
-    if not os.path.exists(GATK_RUN_SCRIPT):
-        if throwIfNotFound:
-            raise GATKLaunchException("Missing GATK wrapper script: " + GATK_RUN_SCRIPT + "\nTo generate the wrapper run:\n\n    " + script + "/gradlew installDist")
-        else:
-            return None
-
-    sys.stderr.write("Using GATK wrapper script " + GATK_RUN_SCRIPT)
-    return GATK_RUN_SCRIPT
-
-def getLocalJar(throwIfNotFound=True):
-    localJar = findJar("local.jar", envVariableOverride=GATK_LOCAL_JAR_ENV_VARIABLE)
-    if localJar is None and throwIfNotFound:
-        raise GATKLaunchException("No local jar was found, please build one by running\n\n    " +
-                                  script + "/gradlew localJar\n"
-                                           "or\n"
-                                           "    export " + GATK_LOCAL_JAR_ENV_VARIABLE + "=<path_to_local_jar>")
-    return localJar
-
-def getSparkJar(throwIfNotFound=True):
-    sparkJar = findJar("spark.jar", envVariableOverride=GATK_SPARK_JAR_ENV_VARIABLE)
-    if sparkJar is None and throwIfNotFound:
-        raise GATKLaunchException("No spark jar was found, please build one by running\n\n    " +
-                                  script + "/gradlew sparkJar\n"
-                                  "or\n"
-                                  "    export " + GATK_SPARK_JAR_ENV_VARIABLE + "=<path_to_spark_jar>")
-    return sparkJar
-
-def findJar(jarSuffix, jarPrefix=projectName, envVariableOverride=None, jarSearchDirs=(script, BIN_PATH)):
-    if envVariableOverride is not None:
-        jarPathFromEnv = getJarFromEnv(envVariableOverride)
-        if jarPathFromEnv is not None:
-            return jarPathFromEnv
-
-    for jarDir in jarSearchDirs:
-        jar = getNewestJarInDir(jarDir, jarSuffix, jarPrefix)
-        if jar is not None:
-            sys.stderr.write("Using GATK jar " + jar)
-            return jar
-
-    return None
-
-def getJarFromEnv(envVariableName):
-    jarPathFromEnv = os.environ.get(envVariableName)
-    if jarPathFromEnv is not None:
-        if not os.path.exists(jarPathFromEnv):
-            raise GATKLaunchException(envVariableName + " was set to: " + jarPathFromEnv + " but this file doesn't exist. Please fix your environment")
-        else:
-            sys.stderr.write("Using GATK jar " + jarPathFromEnv + " defined in environment variable " + envVariableName)
-            return jarPathFromEnv
-
-    return None
-
-def jarNamePattern(jarPrefix, jarSuffix):
-    import re
-    return re.compile("^" + jarPrefix + ".*" + jarSuffix + "$")
-
-
-def getNewestJarInDir(dir, jarSuffix, jarPrefix):
-    if not os.path.exists(dir):
+def takeValueForArgument(args, name):
+    if name not in args:
         return None
-
-    dirContents = os.listdir(dir)
-    jarPattern = jarNamePattern(jarPrefix, jarSuffix)
-    jars = [f for f in dirContents if jarPattern.match(f)]
-    if len(jars) != 0:
-        newestJar = max(jars, key=lambda x: os.stat(dir + "/" + x).st_mtime)
-        return dir + "/" + newestJar
-
-    return None
-
-def md5(file):
-    import hashlib
-    hash = hashlib.md5()
-    with open(file, "rb") as f:
-        for chunk in iter(lambda: f.read(4096), b""):
-            hash.update(chunk)
-    return hash.hexdigest()
+    i = args.index(name)
+    if i + 1 == len(args):
+        raise GATKLaunchException(f"Argument: {name} requires a parameter")
+    value = args[i + 1]
+    del args[i:i + 2]
+    return value
 
 
-def cacheJarOnGCS(jar, dryRun):
-    staging = os.environ.get("GATK_GCS_STAGING")
-
-    if staging is not None:
-        staging = staging.strip('/')
-        staging = staging + '/'
-        if not staging.startswith("gs://"):
-            staging = "gs://" + staging
-    
-    if dryRun is True:
-        return jar
-    elif staging is None:
-        sys.stderr.write( "\njar caching is disabled because GATK_GCS_STAGING is not set\n\n"
-                              "please set GATK_GCS_STAGING to a bucket you have write access too in order to enable jar caching\n"
-                              "add the following line to you .bashrc or equivalent startup script\n\n"
-                              "    export GATK_GCS_STAGING=gs://<my_bucket>/\n")
-        return jar
-    else:
-        jarname = os.path.basename(jar)
-        (name, ext) = os.path.splitext(jarname)
-        jarmd5 = md5(jar)
-        gcsjar = staging + name + "_"+ jarmd5 + ext
-
-        try:
-            if call(["gsutil", "-q", "stat", gcsjar]) == 0:
-                    sys.stderr.write("\nfound cached jar: " + gcsjar + "\n")
-                    return gcsjar
-            else:
-                if call(["gsutil", "cp", jar, gcsjar]) == 0:
-                    sys.stderr.write("\nuploaded " + jar + " -> " + gcsjar + "\n")
-                    return gcsjar
-                else:
-                    sys.stderr.write("\nfailed to upload " + jar + " -> " + gcsjar + "\nThere may be something wrong with your bucket permissions or gsutil installation\n")
-                    return jar
-
-        except OSError:
-            sys.stderr.write("\nTried to execute gsutil to upload the jar but it wasn't available\n "
-                             "See https://cloud.google.com/sdk/#Quick_Start for instructions on installing gsutil\n\n")
-            return jar
-
-
-def hasInstalledJar(directory, pattern):
-    # Mixed installations use the original selection rules. Leave timestamps
-    # and selection of the newest matching jar to that backend.
-    try:
-        with os.scandir(directory) as entries:
-            return any(pattern.match(entry.name) for entry in entries)
-    except (FileNotFoundError, NotADirectoryError):
-        return False
-    except OSError:
-        # An inaccessible directory cannot rule out a compatibility install.
-        return True
-
-
-def isStandaloneInstall(executable, sparkRunner=None):
-    if sparkRunner not in (None, "LOCAL", "SPARK", "GCS"):
-        return False  # Preserve the launcher's invalid runner diagnostic.
-    if GATK_LOCAL_JAR_ENV_VARIABLE in os.environ or "RUGATK_ANNOTATIONS_DIR" in os.environ:
-        return False
-    distributed = sparkRunner in ("SPARK", "GCS")
-    if distributed and GATK_SPARK_JAR_ENV_VARIABLE in os.environ:
-        return False
-    if not os.path.isfile(executable) or not os.access(executable, os.X_OK):
-        return False
-    override = os.environ.get("RUGATK_BIN")
-    if override is not None:
-        # Resolve a bare command as subprocess would, not relative to cwd.
-        # An unrelated override may name an existing JNI installation.
-        from shutil import which
-        resolved = which(override)
-        try:
-            if not resolved or not os.path.samefile(resolved, executable):
-                return False
-        except OSError:
-            return False
-    if os.path.exists(GATK_RUN_SCRIPT) or os.path.isfile(os.path.join(script, "target", "release", "gatk-rs")):
-        return False
-    if hasInstalledJar(os.path.join(script, "target", "annotations"), jarNamePattern(projectName, ".jar")):
-        return False
-    # A local jar still marks a mixed installation when its Spark jar is
-    # missing. Keep the compatibility launcher's diagnostics in that case.
-    pattern = jarNamePattern(projectName, "(?:local|spark).jar" if distributed else "local.jar")
-    return not any(hasInstalledJar(path, pattern) for path in (script, BIN_PATH))
-
-
-def runGATK(sparkRunner, suppliedSparkSubmitCommand, dryrun, gatkArgs, sparkArgs, javaOptions, debugPort, debugSuspend, native=None):
-    backend = os.environ.get("RUGATK_BACKEND")
-    standalone = os.path.join(script, "target", "jvm-free", "release", "gatk-rs")
-    # Select the backend before validating launcher-only arguments. Supplying
-    # a JVM flag cannot make a standalone installation launch Java.
-    if backend == "jvm-free" or (backend is None and native is None
-                                 and isStandaloneInstall(standalone, sparkRunner)):
-        if sparkRunner not in (None, "LOCAL") or suppliedSparkSubmitCommand is not None or sparkArgs:
-            raise GATKLaunchException("Spark is unavailable with the jvm-free backend")
-        if javaOptions is not None or debugPort is not None or debugSuspend:
-            raise GATKLaunchException("JVM options are unavailable with the jvm-free backend")
-        executable = os.environ.get("RUGATK_BIN", standalone) if backend == "jvm-free" else standalone
-        try:
-            runCommand([executable] + gatkArgs, dryrun, standalone=True)
-        except OSError as error:
-            raise GATKLaunchException("Could not start the JVM-free RuGATK executable: " + str(error))
-        return
-    if backend == "bqsr":
-        if sparkRunner not in (None, "LOCAL"):
-            raise GATKLaunchException("The bqsr backend requires the local GATK runtime")
-        if not gatkArgs or (not gatkArgs[0].startswith("-") and gatkArgs[0] not in ("BaseRecalibrator", "ApplyBQSR")):
-            raise GATKLaunchException("The bqsr backend runs local BaseRecalibrator and ApplyBQSR")
-        root = os.environ.get("RUGATK_BQSR_DIR")
-        if not root:
-            raise GATKLaunchException("Set RUGATK_BQSR_DIR to the built BQSR integration")
-        root = os.path.abspath(root)
-        suffix = ".dylib" if sys.platform == "darwin" else ".so"
-        library = os.path.join(root, "librugatk_bqsr_jni" + suffix)
-        overlay = os.path.join(root, "gatk-rust-bqsr.jar")
-        release = os.path.join(root, "gatk-release.jar")
-        if not all(os.path.isfile(path) for path in (library, overlay, release)):
-            raise GATKLaunchException("Incomplete BQSR integration in " + root)
-        if os.path.islink(release):
-            raise GATKLaunchException("Reinstall the BQSR integration to replace its release symlink with a verified copy")
-        sys.stderr.write("Using installed GATK jar " + release)
-        command = ["java"] + PACKAGED_LOCAL_JAR_OPTIONS + localJavaOptions(javaOptions, debugPort, debugSuspend)
-        command += ["-Dgatk.rs.bqsr.library=" + library, "-jar", overlay]
-        runCommand(command + gatkArgs + sparkArgs, dryrun)
-        return
-    root = os.path.abspath(os.environ.get("RUGATK_ANNOTATIONS_DIR", os.path.join(script, "target", "annotations")))
-    local_command = gatkArgs[0] if sparkRunner in (None, "LOCAL") and gatkArgs else None
-    # FilterMutectCalls needs the original class layout to preserve the written sensitivity.
-    use_release = local_command == "FilterMutectCalls" and backend != "stock"
-    if local_command == "SelectVariants" and backend is None:
-        # Only an explicit command-line flag selects the native allele-count reorder.
-        # The original parser handles flags provided inside argument files.
-        use_release = not any(arg == "--keep-original-ac" or arg.startswith("--keep-original-ac=")
-                              for arg in gatkArgs)
-    if use_release:
-        release = os.path.join(root, "gatk-package-4.7.0.0-local.jar")
-        if backend == "upstream" and os.path.isfile(release):
-            # Older annotation-only installations keep their original release here.
-            command = getLocalGatkRunCommand(javaOptions, debugPort, debugSuspend, fallbackJar=release)
-        elif GATK_LOCAL_JAR_ENV_VARIABLE not in os.environ and os.path.isfile(release):
-            sys.stderr.write("Using GATK jar " + release)
-            command = ["java"] + PACKAGED_LOCAL_JAR_OPTIONS + localJavaOptions(javaOptions, debugPort, debugSuspend)
-            command += ["-jar", release]
-        else:
-            command = getLocalGatkRunCommand(javaOptions, debugPort, debugSuspend)
-        runCommand(command + gatkArgs + sparkArgs, dryrun)
-        return
-    local_annotation_tool = (sparkRunner in (None, "LOCAL") and bool(gatkArgs)
-                             and gatkArgs[0] in ("GetPileupSummaries", "CalculateContamination",
-                                                 "FilterIntervals", "LeftAlignAndTrimVariants", "HaplotypeCaller", "Mutect2", "GenotypeGVCFs", "VariantAnnotator"))
-    command_runtime = {"CollectF1R2Counts": "gatk-rust-read-orientation.jar",
-                       # The single release-format JAR preserves JDK launcher failures.
-                       "SelectVariants": "gatk-rust-mutect-filters.jar"}.get(local_command)
-    command_jar = os.path.join(root, command_runtime) if command_runtime else None
-    use_command_jar = command_jar is not None and (
-        backend in ("rust", "annotations") or (backend is None and os.path.isfile(command_jar)))
-    use_installed_annotation_tool = local_annotation_tool and (
-        (backend == "rust" and local_command not in ("GenotypeGVCFs", "GetPileupSummaries", "CalculateContamination"))
-        or (backend is None and ("RUGATK_ANNOTATIONS_DIR" in os.environ
-                                     or os.path.isfile(os.path.join(root, "gatk-rust-annotations.jar"))))
-    )
-    if backend == "annotations" or use_installed_annotation_tool or use_command_jar:
-        if sparkRunner not in (None, "LOCAL"):
-            raise GATKLaunchException("The annotations backend requires the local GATK runtime")
-        libraries = {"linux": "libgatk_annotations_jni.so", "darwin": "libgatk_annotations_jni.dylib",
-                     "win32": "gatk_annotations_jni.dll"}
-        library = os.path.join(root, libraries[sys.platform])
-        paths = [os.path.join(root, filename) for filename in
-                 ("gatk-rust-annotations.jar", "gatk-package-4.7.0.0-local.jar")]
-        if use_command_jar:
-            paths = [command_jar]
-        for artifact in [library] + paths:
-            if not os.path.isfile(artifact):
-                raise GATKLaunchException("Missing annotation runtime component: " + artifact)
-        options = PACKAGED_LOCAL_JAR_OPTIONS + localJavaOptions(javaOptions, debugPort, debugSuspend)
-        if use_command_jar:
-            options += ["-agentpath:" + library]
-        cmd = ["java"] + options + ["-Drugatk.annotations.library=" + library,
-                                    "-jar", paths[0]]
-        runCommand(cmd + gatkArgs + sparkArgs, dryrun)
-        return
-    if backend is None and sparkRunner in (None, "LOCAL") and gatkArgs:
-        installed = os.environ.get("RUGATK_BIN", os.path.join(script, "target", "release", "gatk-rs"))
-        if os.path.isfile(installed):
-            directory = os.path.dirname(installed)
-            if gatkArgs[0] in ("SplitIntervals", "CalculateAverageCombinedAnnotations", "NuMTFilterTool", "CreateSomaticPanelOfNormals", "DumpTabixIndex", "PrintFileDiagnostics", "SplitCRAM"):
-                native = installed
-            elif os.path.isfile(os.path.join(directory, "rugatk-picard.jar")):
-                registry = os.path.join(directory, "picard-tools.list")
-                with open(registry, encoding="ascii") as classes:
-                    if any(line.rstrip().rsplit("/", 1)[-1] == gatkArgs[0] for line in classes):
-                        native = installed
-    if native is not None:
-        if sparkRunner in ("SPARK", "GCS"):
-            raise GATKLaunchException("The native backend does not implement distributed Spark traversal")
-        if sparkRunner is None or sparkRunner == "LOCAL":
-            env = os.environ.copy()
-            env.pop("RUGATK_LAUNCHER_JVM_OPTIONS", None)
-            options = localJavaOptions(javaOptions, debugPort, debugSuspend)
-            if options:
-                # Python str.split() excludes newlines from its tokens. exec preserves
-                # Unix argv bytes decoded with the filesystem surrogateescape handler.
-                env["RUGATK_LAUNCHER_JVM_OPTIONS"] = "\n".join(options)
-            cmd = [native] + gatkArgs + sparkArgs
-            try:
-                runCommand(cmd, dryrun, env)
-            except OSError as error:
-                raise GATKLaunchException("Could not start RuGATK: " + str(error))
-            return
-    if sparkRunner is None or sparkRunner == "LOCAL":
-        cmd = getLocalGatkRunCommand(javaOptions, debugPort, debugSuspend) + gatkArgs + sparkArgs
-        runCommand(cmd, dryrun)
-    elif sparkRunner == "SPARK":
-        sparkSubmitCmd = getSparkSubmitCommand(suppliedSparkSubmitCommand)
-
-        sparkConfArgsPrefix, sparkConfArgs = createSparkConfArgs(javaOptions)
-        sparkConfArgList = [[sparkConfArgsPrefix, "%s=%s" % (a, sparkConfArgs[a])] for a in sparkConfArgs];
-
-        cmd = [ sparkSubmitCmd,
-          "--master", getSparkMasterSpecified(gatkArgs)] \
-              + [s for args in sparkConfArgList for s in args] \
-              + sparkArgs \
-              + [getSparkJar()] \
-              + gatkArgs
-
-        try:
-            runCommand(cmd, dryrun)
-        except OSError:
-            raise GATKLaunchException("Tried to run %s but failed.\nMake sure %s is available in your path" % (sparkSubmitCmd, sparkSubmitCmd))
-    elif sparkRunner == "GCS":
-        jarPath = cacheJarOnGCS(getSparkJar(), dryrun)
-        gcloudCmd = getGCloudSubmitCommand(suppliedSparkSubmitCommand)
-        # Note: For GCS we don't need the prefix for the sparkConfArgs, so we ignore it and only grab the second
-        # return value of createSparkConfArgs
-        sparkConfArgs = createSparkConfArgs(javaOptions)[1]
-
-        dataprocargs = convertSparkSubmitToDataprocArgs(sparkConfArgs, sparkArgs)
-
-        sys.stderr.write("\nReplacing spark-submit style args with dataproc style args\n\n" + " ".join(sparkArgs) +" -> " + " ".join(dataprocargs) +"\n" )
-
-        cmd = [ gcloudCmd, "dataproc", "jobs", "submit", "spark"] \
-              + dataprocargs \
-              + ["--jar", jarPath] \
-              + ["--"] + gatkArgs + ["--spark-master", "yarn"]
-        try:
-            runCommand(cmd, dryrun)
-        except OSError:
-            raise GATKLaunchException("Tried to run gcloud but failed.\nMake sure gcloud is available in your path and you are properly authenticated")
-    else:
-        raise GATKLaunchException("Value: " + sparkRunner + " is not a valid value for --spark-runner.  Choose one of LOCAL, SPARK, GCS")
-
-def runCommand(cmd, dryrun, environment=None, standalone=False):
-    if dryrun:
-        print("\nDry run:\n")
-
-        # Display environment variables for dry run
-        if len(os.environ) != 0:
-            print("    Env:\n")
-            print( '\n'.join(['        %s = %s' % (v, os.environ[v]) for v in os.environ]) )
-
-        print("    Cmd:\n")
-        print(("    " + " ".join(cmd)+"\n"))
-    else:
-        sys.stderr.write( "\nRunning:\n")
-        sys.stderr.write("    " + " ".join(cmd)+"\n")
-        gatk_env = (os.environ if environment is None else environment).copy()
-        gatk_env["SUPPRESS_GCLOUD_CREDS_WARNING"] = "true"
-        if standalone:
-            # A misplaced compatibility binary must refuse this request
-            # instead of starting a JVM. Keep the caller's environment intact.
-            gatk_env["RUGATK_BACKEND"] = "jvm-free"
-            gatk_env.pop("RUGATK_LAUNCHER_JVM_OPTIONS", None)
-        check_call(cmd, env=gatk_env)
-
-def getSplitArgs(args):
-    inFirstGroup = True
-    firstArgs = []
-    secondArgs = []
-
+def launcherArguments(args):
+    # A removed launcher option must never reach a tool as a positional value.
     for arg in args:
-        if arg == "--":
-            if not inFirstGroup:
-                raise GATKLaunchException("Argument '--' must only be specified once")
-            inFirstGroup = False
-        else:
-            if inFirstGroup:
-                firstArgs.append(arg)
-            else:
-                secondArgs.append(arg)
-    return (firstArgs, secondArgs)
+        name = arg.partition("=")[0]
+        if name in ("--java-options", "--debug-port", "--debug-suspend"):
+            raise GATKLaunchException(f"Unsupported launcher option: {name}")
+
+    if args == ["--list"]:
+        args[0] = "--help"
+    dryRun = "--dry-run" in args
+    if dryRun:
+        args.remove("--dry-run")
+
+    runner = takeValueForArgument(args, "--spark-runner")
+    submit = takeValueForArgument(args, "--spark-submit-command")
+    sparkArgs = []
+    if "--" in args:
+        i = args.index("--")
+        sparkArgs = args[i + 1:]
+        del args[i:]
+        if "--" in sparkArgs:
+            raise GATKLaunchException("Argument '--' must only be specified once")
+    master = takeValueForArgument(sparkArgs, "--spark-master")
+    if master is not None:
+        args.extend(["--spark-master", master])
+    if runner not in (None, "LOCAL") or submit is not None or sparkArgs:
+        raise GATKLaunchException("Only local Spark execution is supported")
+    return dryRun
 
 
-def isDryRun(args):
-    return "--dry-run" in args
+def nativeProgram():
+    if "RUGATK_BIN" in os.environ:
+        return os.environ["RUGATK_BIN"]
+    root = os.path.dirname(os.path.realpath(__file__))
+    name = "gatk-rs.exe" if os.name == "nt" else "gatk-rs"
+    return os.path.join(root, "target", "release", name)
 
 
-def takeJavaOptions(args):
-    javaOptions = getValueForArgument(args, "--java-options")
-    if javaOptions is not None:
-        i = args.index("--java-options")
-        del args[i:i + 2]
-    return javaOptions
+def executablePath(program):
+    if not os.path.dirname(program):
+        candidate = shutil.which(program)
+        if not candidate:
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), program)
+        program = candidate
+    target = os.path.realpath(program)
+    if os.path.samefile(target, __file__):
+        raise GATKLaunchException("RUGATK_BIN points to the gatk launcher itself")
+    if not os.path.isfile(target) or not os.access(target, os.X_OK):
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), target)
+    if os.path.splitext(os.path.basename(target))[0].lower() in ("java", "javaw"):
+        raise GATKLaunchException("RUGATK_BIN must name the native gatk-rs executable")
+    if os.name == "posix":
+        with open(target, "rb") as handle:
+            prefix = handle.read(4)
+        if prefix.startswith(b"#!") or (sys.platform == "linux" and prefix != b"\x7fELF"):
+            raise GATKLaunchException("RUGATK_BIN must name the native gatk-rs executable")
+    return target
 
 
-def getValueForArgument(args, argument):
-    if argument in args:
-        i = args.index(argument)
-        if len(args) <= i+1:
-            raise GATKLaunchException("Argument: " + argument + " requires a parameter")
-        return args[i+1]
-    return None
+def runGATK(args):
+    if not args or args in (["--help"], ["-h"]):
+        print(HELP, end="")
+        return 0
+    dryRun = launcherArguments(args)
+    program = nativeProgram()
+    command = "    " + " ".join([program] + args)
+    if dryRun:
+        sys.stdout.buffer.write(os.fsencode("\nDry run:\n\n    Cmd:\n\n" + command + "\n\n"))
+        return 0
 
-
-def getSparkMasterSpecified(args):
-    value = getValueForArgument(args, "--spark-master")
-    if value is None:
-        raise GATKLaunchException("The argument --spark-master <master url> must be specified")
-    else:
-        return value
-
-
-# translate select spark-submit parameters to their gcloud equivalent
-def convertSparkSubmitToDataprocArgs(sparkConfArgs, sparkArgs):
-    replacements = {"--driver-memory": "spark.driver.memory",
-                    "--driver-cores": "spark.driver.cores",
-                    "--executor-memory": "spark.executor.memory",
-                    "--executor-cores": "spark.executor.cores",
-                    "--num-executors": "spark.executor.instances" }
-
-    dataprocargs = []
-    filesToAdd = []
-    properties = []
+    sys.stderr.buffer.write(os.fsencode("\nRunning:\n" + command + "\n"))
+    sys.stderr.buffer.flush()
+    # Older builds recognize this value and refuse incompatible execution.
+    child = dict(os.environ, RUGATK_BACKEND="jvm-free", SUPPRESS_GCLOUD_CREDS_WARNING="true")
+    child.pop("RUGATK_LAUNCHER_JVM_OPTIONS", None)
     try:
-
-        # Arguments passed as the sparkConfArgs should be passed through as properties.
-        # In practice yarn files will be added through the 'sparkArgs' argument that is parsed below,
-        # so we don't need to check for them up here.
-        properties.extend(['%s=%s' % (p, sparkConfArgs[p]) for p in sparkConfArgs])
-
-        # Iterate through sparkArgs
-        i = 0
-        while i < len(sparkArgs):
-            arg = sparkArgs[i]
-            if arg == "--conf":
-                i += 1
-                property = sparkArgs[i]
-                if "spark.yarn.dist.files" in property:  #intercept yarn files and pass it through --files instead
-                    files = property.split("=")[1]
-                    filesToAdd = filesToAdd + files.split(",")
-                else:
-                    properties.append(sparkArgs[i])
-
-            elif not replacements.get(arg) is None:
-                i += 1
-                propertyname = replacements.get(arg)
-                properties.append(propertyname + "=" + sparkArgs[i])
-
-            else:
-                dataprocargs.append(arg)
-            i +=1
-    except IndexError:
-        raise GATKLaunchException("Found an argument: " + arg + "with no matching value.")
-
-    if not len(properties) == 0:
-        dataprocargs.append("--properties")
-        dataprocargs.append(",".join(properties))
-
-    if not len(filesToAdd) == 0:
-        dataprocargs.append("--files")
-        dataprocargs.append(",".join(filesToAdd))
-
-    return dataprocargs
+        return subprocess.call([executablePath(program)] + args, env=child)
+    except OSError as error:
+        raise GATKLaunchException(f"Could not start the native RuGATK executable: {error}") from error
 
 
 if __name__ == "__main__":
-    # An explicit upstream backend always selects the original command.
-    backend = os.environ.get("RUGATK_BACKEND", "upstream")
-    if backend not in ("rust", "jvm-free", "stock", "upstream", "annotations", "bqsr"):
-        sys.exit("RUGATK_BACKEND must be rust, jvm-free, stock, upstream, annotations, or bqsr")
-    native = None
-    if backend == "rust":
-        native = os.environ.get("RUGATK_BIN", os.path.join(script, "target", "release", "gatk-rs"))
-    main(sys.argv[1:], native)
+    if os.environ.get("RUGATK_BACKEND", "rust") not in ("rust", "jvm-free"):
+        sys.exit("Backend selection is unavailable. Unset RUGATK_BACKEND.")
+    try:
+        sys.exit(runGATK(sys.argv[1:]))
+    except GATKLaunchException as error:
+        print(error, file=sys.stderr)
+        sys.exit(3)
+    except KeyboardInterrupt:
+        sys.exit(1)

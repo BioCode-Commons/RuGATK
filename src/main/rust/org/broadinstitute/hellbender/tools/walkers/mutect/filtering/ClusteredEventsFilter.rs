@@ -10,7 +10,6 @@ pub fn isArtifact(
     maximumHaplotypeEvents > maxEventsInHaplotype || regionEventCounts > maxEventsInRegion
 }
 
-#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
 pub mod native {
     use crate::{
         failure::HtsResult, gatk_vcf_constants as keys, hard_filter::HardFilter,

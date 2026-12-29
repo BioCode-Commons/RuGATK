@@ -3,6 +3,8 @@
 use crate::{
     failure::{Failure, HtsResult},
     gatk_tool_native::sequences,
+    main_program::ToolUsage,
+    queryname_sam::scalarGATKPath,
     read_walker_native::{self, library, Filter},
     reads_spark_source::ReadsSparkSource,
     reference_multi_spark_source::ReferenceMultiSparkSource,
@@ -16,7 +18,7 @@ use crate::{
 };
 use ruhtsjdk::htsjdk::{
     io::{HtsPath, IOPath},
-    samtools::SAMSequenceDictionary,
+    samtools::{SAMSequenceDictionary, ValidationStringency},
 };
 use rupicard_barclay::argparser::command_line_argument_parser::{
     ArgumentSpec as Spec, CommandLineArgumentParser, ParsedArguments,
@@ -61,6 +63,71 @@ pub(crate) struct GATKSparkTool<'a> {
     pub(crate) filters: Vec<(Filter<'a>, bool)>,
 }
 
+struct CounterPaths<'a> {
+    input: HtsPath,
+    reference: Option<HtsPath>,
+    policy: ValidationStringency,
+    verbosity: Option<ruhtsjdk::htsjdk::samtools::util::LogLevel>,
+    temp: Option<crate::gatk_path::GATKPath<'a>>,
+    retries: i32,
+    splitSize: i32,
+}
+
+impl<'a> CounterPaths<'a> {
+    fn bind(args: &'a ParsedArguments<'_>) -> HtsResult<Self> {
+        use crate::flow_based_argument_collection_native::{integerArg, non_nullable};
+        use crate::read_input_argument_collection::{bindReadValidationStringency, BoundReadPaths};
+        let verbosity = crate::logging_utils::bindVerbosity(args.get("verbosity"))?;
+        // Omitted means GATK's SILENT. With an explicit clear, Disq skips
+        // the setter and keeps SamReaderFactory.makeDefault()'s policy.
+        let policy = bindReadValidationStringency(args)?
+            .unwrap_or(ValidationStringency::DEFAULT_STRINGENCY);
+        let sources = BoundReadPaths::bindRequiredInputs(args)?;
+        let reference = crate::reference_input_argument_collection::referenceSpecifier(
+            scalarGATKPath(args, "reference"),
+        )?;
+        // The counter still converts inherited options before checking the
+        // temporary path, explicit indices and missing required arguments.
+        let retries = read_walker_native::bindReadRetries(args)?;
+        integerArg(args, "num-reducers", 0)?;
+        if args.get("bam-partition-size") == Some("null") {
+            return Err(non_nullable("bam-partition-size"));
+        }
+        let splitSize = bamPartitionSplitSize(args)?;
+        if args.get("splitting-index-granularity") == Some("null") {
+            return Err(non_nullable("splitting-index-granularity"));
+        }
+        crate::reads_spark_sink::splittingIndexGranularity(args)?;
+        let temp = crate::gatk_path::GATKPath::fromArguments(args, "tmp-dir")?;
+        BoundReadPaths::bindIndices(args)?;
+        // Barclay warns about discarded collection values before the
+        // command installs its logging threshold. A cleared required
+        // input has already failed in bindRequiredInputs.
+        for warning in &args.warnings {
+            eprintln!("WARN  NamedArgumentDefinition - {warning}");
+        }
+        // Check multiple inputs at initializeReads, after loading the reference.
+        let input = sources.into_iter().next().ok_or_else(|| {
+            Failure(1, "Argument input was missing: Argument 'input' is required".into())
+        })?;
+        crate::reads_spark_sink::validateShardOptions(args)?;
+        Ok(Self { input, reference, policy, verbosity, temp, retries, splitSize })
+    }
+
+    fn start(&self, tool: &str, run: impl FnOnce() -> HtsResult<()>) -> HtsResult<()> {
+        crate::logging_utils::withBoundVerbosity(self.verbosity, || {
+            let _ = crate::command_line_program_native::checkedBoundTempPath(
+                self.temp.as_ref().map(crate::gatk_path::GATKPath::asHtsPath),
+                crate::logging_utils::warnEnabled().then_some(tool),
+            )?;
+            if self.retries < 0 {
+                return Err(Failure(3, "java.lang.IllegalArgumentException: maxRetries must be >= 0".into()));
+            }
+            run()
+        })
+    }
+}
+
 /// Argument values that have to survive once the reads are consumed.
 pub(crate) struct CycleChart<'a> {
     pub(crate) output: &'a str,
@@ -95,7 +162,7 @@ impl CycleChart<'_> {
             args.get("input").ok_or("Missing reads")?.to_owned(),
             chart.subtitle,
         ]);
-        executor.exec(args.get("tmp-dir").map(Path::new))
+        executor.exec(scalarGATKPath(args, "tmp-dir").map(Path::new))
             .map_err(RScriptExecutor::messageOnly)?;
         Ok(())
     }
@@ -158,15 +225,32 @@ impl<'a> GATKSparkTool<'a> {
         args: &'a ParsedArguments,
         defaults: &'static [&'static str],
     ) -> HtsResult<Self> {
-        let splitSize = bamPartitionSplitSize(args)?;
-        let filters = read_walker_native::sam::spark_filters(args, defaults)?;
+        Self::initializeWithPaths(context, args, defaults, None)
+    }
+
+    fn initializeWithPaths(
+        context: &crate::spark_context_factory::LocalSparkContext,
+        args: &'a ParsedArguments,
+        defaults: &'static [&'static str],
+        bound: Option<&CounterPaths<'_>>,
+    ) -> HtsResult<Self> {
+        let splitSize = match bound {
+            Some(paths) => paths.splitSize,
+            None => bamPartitionSplitSize(args)?,
+        };
+        let filters = match bound {
+            Some(_) => read_walker_native::sam::sparkFiltersWithStringency(args, defaults, None)?,
+            None => read_walker_native::sam::spark_filters(args, defaults)?,
+        };
         let workers = context.workers;
-        let source = args
-            .get("reference")
-            .map(HtsPath::new)
-            .transpose()
-            .map_err(user)?;
-        let (path, reference) = match source.as_ref() {
+        let unbound;
+        let source = if let Some(paths) = bound {
+            paths.reference.as_ref()
+        } else {
+            unbound = args.get("reference").map(HtsPath::new).transpose().map_err(user)?;
+            unbound.as_ref()
+        };
+        let (path, reference) = match source {
             Some(spec) => {
                 let (path, dict) = Self::initializeReference(spec)?;
                 (Some(path), Some(dict))
@@ -178,10 +262,15 @@ impl<'a> GATKSparkTool<'a> {
                 "Sorry, we only support a single reads input for for this spark tool.",
             ));
         }
-        let reads = args
-            .get("input")
-            .map(|input| ReadsSparkSource::new(input, args, path, workers, splitSize))
-            .transpose()?;
+        let reads = if let Some(paths) = bound {
+            // Disq receives the input path alone. Barclay constructs every
+            // --read-index operand, but the Spark reader discovers its index.
+            Some(ReadsSparkSource::withSource(&paths.input, paths.policy.name(), path, workers, splitSize, None)?)
+        } else {
+            args.get("input")
+                .map(|input| ReadsSparkSource::new(input, args, path, workers, splitSize))
+                .transpose()?
+        };
         let referenceDictionary = reference.as_ref();
         let readsDictionary = reads
             .as_ref()
@@ -223,14 +312,16 @@ pub(crate) fn createFile(output: &str) -> HtsResult<File> {
     })
 }
 
-// Spark prints the tally before creating its optional output file. Even
-// an unsuccessful file open must leave that line on standard output.
+// These four tools call println on stdout before opening the optional file.
+// Both PrintStreams record write errors internally and never checkError().
+// Opening the file itself can still throw CouldNotCreateOutputFile.
 fn writeResult(result: &str, output: Option<&str>) -> HtsResult<()> {
-    println!("{result}");
-    if let Some(output) = output {
-        createFile(output)?
-            .write_all(result.as_bytes())
-            .map_err(user)?;
+    let _ = writeln!(std::io::stdout().lock(), "{result}");
+    if let Some(output) = output.filter(|&value| value != "null") {
+        // The Spark counters declare String, so BucketUtils passes even
+        // file: URLs to FileOutputStream as literal names without decoding.
+        let mut out = crate::bucket_utils_native::createFile(output)?;
+        let _ = out.write_all(result.as_bytes());
     }
     Ok(())
 }
@@ -246,6 +337,12 @@ fn instanceMain(tool: &str, argv: &[impl AsRef<OsStr>]) -> HtsResult<()> {
         })
         .collect::<Result<Vec<_>, _>>()?;
     let printVariants = tool == "PrintVariantsSpark";
+    let readCounter = match tool {
+        "CountReadsSpark" => Some(ToolUsage::CountReadsSpark),
+        "CountBasesSpark" => Some(ToolUsage::CountBasesSpark),
+        "FlagStatSpark" => Some(ToolUsage::FlagStatSpark),
+        _ => None,
+    };
     let variants = printVariants || tool == "CountVariantsSpark";
     let yieldMetrics = tool == "CollectQualityYieldMetricsSpark";
     let insertMetrics = tool == "CollectInsertSizeMetricsSpark";
@@ -297,7 +394,7 @@ fn instanceMain(tool: &str, argv: &[impl AsRef<OsStr>]) -> HtsResult<()> {
         specs.extend(crate::structural_variation_discovery_arguments::ARGUMENTS);
         specs.extend(crate::reads_spark_sink::ARGUMENTS);
     }
-    if writesReads {
+    if writesReads || readCounter.is_some() {
         specs.extend(crate::reads_spark_sink::ARGUMENTS);
     }
     if pileup {
@@ -338,6 +435,14 @@ fn instanceMain(tool: &str, argv: &[impl AsRef<OsStr>]) -> HtsResult<()> {
         specs.push(Spec::new("variant", "V", false, false).required());
     }
     for mut spec in read_walker_native::ARGS.iter().copied() {
+        if readCounter.is_some() && matches!(spec.name, "input" | "read-index" | "reference") {
+            spec.taggable = true;
+            // Validate required inputs after constructing discarded groups.
+            spec.required = false;
+        }
+        if spec.name == "tmp-dir" {
+            spec.taggable = true;
+        }
         if recalibrate && spec.name == "reference" {
             spec.required = true;
         }
@@ -389,24 +494,62 @@ fn instanceMain(tool: &str, argv: &[impl AsRef<OsStr>]) -> HtsResult<()> {
     if !variants {
         specs.extend(library::ARGUMENTS.iter().map(|(spec, _)| *spec));
     }
+    let _config = if readCounter.is_some() {
+        use crate::standard_argument_definitions as names;
+        // The counters inherit GATKSparkTool's writer flags even though
+        // their output is plain text. Do not create a sink or change umask.
+        specs.extend([
+            Spec::new("help", "h", true, true),
+            Spec::new(names::CREATE_OUTPUT_VARIANT_INDEX_LONG_NAME, names::CREATE_OUTPUT_VARIANT_INDEX_SHORT_NAME, true, false),
+            Spec::new(names::ADD_OUTPUT_VCF_COMMANDLINE, names::ADD_OUTPUT_VCF_COMMANDLINE, true, false),
+            Spec::new(names::GATK_CONFIG_FILE_OPTION, "", false, false),
+            Spec::new(names::NIO_MAX_REOPENS_LONG_NAME, names::NIO_MAX_REOPENS_SHORT_NAME, false, false),
+            Spec::new(names::NIO_PROJECT_FOR_REQUESTER_PAYS_LONG_NAME, "", false, false),
+            Spec::new(names::USE_JDK_DEFLATER_LONG_NAME, names::USE_JDK_DEFLATER_SHORT_NAME, true, false),
+        ]);
+        let config = crate::config_factory_native::initializeReadConfigurations(&raw)?;
+        if let Some(names) = crate::config_factory_native::restrictedReadFilters() {
+            specs.retain(|arg| read_walker_native::filter_options::native::isAvailable(&names, arg.name));
+        }
+        Some(config)
+    } else {
+        None
+    };
     let args = CommandLineArgumentParser::new(&specs)
         .parseArguments(&raw)
+        .inspect_err(|_| {
+            if let Some(usage) = readCounter {
+                usage.print_parse_error_usage();
+            }
+        })
         .map_err(|e| Failure(1, e.message))?;
-    crate::command_line_program_native::checkTempDir(args.get("tmp-dir"))?;
+    // Argument files can request help before any input is bound or a local
+    // Spark context is created. Never open a reader for these requests.
+    let bound = if let Some(usage) = readCounter {
+        if usage.handle_special_arguments(&args)? {
+            return Ok(());
+        }
+        Some(CounterPaths::bind(&args).inspect_err(|error| {
+            read_walker_native::sam::ReadToolOptions::binding_error(&args, usage, error)
+        })?)
+    } else {
+        crate::command_line_program_native::checkTempDir(scalarGATKPath(&args, "tmp-dir"))?;
+        None
+    };
     if chartMetrics && args.has("chart") {
         crate::script_executor::ScriptExecutor::checkIfRunningInGatkLiteDocker(
             "Generating a chart file requires R, which is not available in the GATK Lite Docker image."
         ).map_err(crate::r_script_executor::RScriptExecutor::messageOnly)?;
     }
     let program = crate::spark_command_line_program::SparkCommandLineProgram::new(tool, &args);
-    program.doWorkWithProperties(&args, |properties| {
+    let run = || program.doWorkWithProperties(&args, |properties| {
         if writesReads {
             crate::reads_spark_sink::takeUMask(properties)
         } else {
             Ok(None)
         }
     }, |context, mask| {
-        let initialize = |defaults| GATKSparkTool::initializeInputs(context, &args, defaults);
+        let initialize = |defaults| GATKSparkTool::initializeWithPaths(context, &args, defaults, bound.as_ref());
         if recalibrate {
             let options = crate::recalibration_arguments::RecalibrationArgumentCollection::new(&args)?;
             if pipeline {
@@ -497,6 +640,9 @@ fn instanceMain(tool: &str, argv: &[impl AsRef<OsStr>]) -> HtsResult<()> {
             _ => &[],
         };
         let ctx = initialize(defaults)?;
+        if readCounter.is_some() {
+            read_walker_native::filter_options::native::checkResolvedInstances(&args)?;
+        }
         let result = match tool {
             "PileupSpark" => return crate::pileup_spark::processAlignments(ctx, &args),
             "QualityScoreDistributionSpark" => {
@@ -518,7 +664,11 @@ fn instanceMain(tool: &str, argv: &[impl AsRef<OsStr>]) -> HtsResult<()> {
             _ => return Err(Failure(69, "Unsupported Spark tool.".into())),
         };
         writeResult(&result, args.get("output"))
-    })
+    });
+    match bound.as_ref() {
+        Some(paths) => paths.start(tool, run),
+        None => run(),
+    }
 }
 
 pub(crate) fn run_os(tool: &str, args: &[impl AsRef<OsStr>]) -> ExitCode {

@@ -1,8 +1,8 @@
-//! Sample and HTSJDK dictionary used to order and validate copy-number records.
-#![allow(non_snake_case)]
-use jni::objects::JObject;
+//! A table with one named sample and a sequence dictionary. Inherit both
+//! accessors so callers borrow the original metadata without an adapter.
+use crate::{
+    copy_number_sample_metadata::SampleMetadata,
+    locatable_metadata::LocatableMetadata,
+};
 
-pub trait SampleLocatableMetadata {
-    fn getSampleName(&self) -> &str;
-    fn getSequenceDictionary(&self) -> &JObject<'_>;
-}
+pub trait SampleLocatableMetadata: LocatableMetadata + SampleMetadata {}

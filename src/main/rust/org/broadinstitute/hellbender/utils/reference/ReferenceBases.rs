@@ -1,101 +1,88 @@
-//! Reference bases with their inclusive interval. Whole-range access aliases the original array.
+//! Inclusive interval over a reference sequence or a borrowed assembly window.
 #![allow(non_snake_case)]
 use crate::{
-    reference_types::{Failure, HtsResult},
+    failure::{Failure, HtsResult},
     simple_interval::SimpleInterval,
 };
-use jni::{
-    objects::{GlobalRef, JByteArray, JString},
-    JNIEnv,
-};
+use ruhtsjdk::htsjdk::samtools::reference::ReferenceSequence;
+use std::borrow::Cow;
 
-pub struct ReferenceBases {
-    bases: GlobalRef,
-    interval: SimpleInterval,
+pub struct ReferenceBases<'i, B = ReferenceSequence> {
+    bases: B,
+    interval: Cow<'i, SimpleInterval>,
 }
 
-impl ReferenceBases {
-    pub fn new(env: &JNIEnv, bases: &JByteArray, interval: SimpleInterval) -> HtsResult<Self> {
-        if bases.is_null() {
-            return Err(Failure(
-                3,
-                "java.lang.IllegalArgumentException: Null object is not allowed here.".into(),
-            ));
-        }
-        let n = env.get_array_length(bases)?;
-        if interval.size() != n {
-            return Err(Failure(3,format!("java.lang.IllegalArgumentException: interval must have same length as bases, {interval} {},{n}",interval.size())));
-        }
-        Ok(Self {
-            bases: env.new_global_ref(bases)?,
-            interval,
-        })
+pub trait ReferenceStorage {
+    fn as_bases(&self) -> &[u8];
+}
+
+impl ReferenceStorage for ReferenceSequence {
+    fn as_bases(&self) -> &[u8] {
+        self.getBases()
     }
-    pub fn getBases(&self) -> &JByteArray<'static> {
-        self.bases.as_obj().into()
+}
+
+impl ReferenceStorage for &[u8] {
+    fn as_bases(&self) -> &[u8] {
+        self
     }
+}
+
+impl<'i, B: ReferenceStorage> ReferenceBases<'i, B> {
+    pub fn new(bases: B, interval: &'i SimpleInterval) -> HtsResult<Self> {
+        Self::withInterval(bases, Cow::Borrowed(interval))
+    }
+
+    pub(crate) fn withInterval(
+        bases: B,
+        interval: Cow<'i, SimpleInterval>,
+    ) -> HtsResult<Self> {
+        let length = bases.as_bases().len();
+        if length != interval.size() as usize {
+            return Err(Failure(3, format!(
+                "java.lang.IllegalArgumentException: interval must have same length as bases, {interval} {},{}",
+                interval.size(), length
+            )));
+        }
+        Ok(Self { bases, interval })
+    }
+
     pub fn getInterval(&self) -> &SimpleInterval {
-        &self.interval
+        self.interval.as_ref()
     }
-    pub fn getSubset(&self, env: &mut JNIEnv, subsetInterval: SimpleInterval) -> HtsResult<Self> {
-        if !self.interval.contains(Some(&subsetInterval)) {
-            return Err(Failure(3,format!("org.broadinstitute.hellbender.exceptions.GATKException: Reference doesn't match input interval (asked for {subsetInterval} but we have {})",self.interval)));
+
+    pub fn getSubset<'b>(
+        &'b self,
+        subsetInterval: &'b SimpleInterval,
+    ) -> HtsResult<ReferenceBases<'b, &'b [u8]>> {
+        if !self.interval.contains(Some(subsetInterval)) {
+            return Err(Failure(3, format!(
+                "org.broadinstitute.hellbender.exceptions.GATKException: Reference doesn't match input interval (asked for {subsetInterval} but we have {})",
+                self.interval
+            )));
         }
-        let start = subsetInterval.getStart() - self.interval.getStart();
-        let end = subsetInterval.getEnd() - self.interval.getStart();
-        let value = env
-            .call_static_method(
-                "java/util/Arrays",
-                "copyOfRange",
-                "([BII)[B",
-                &[self.bases.as_obj().into(), start.into(), (end + 1).into()],
-            )?
-            .l()?;
-        let copy = env.auto_local(value);
-        Self::new(env, (&*copy).into(), subsetInterval)
+        let start = (subsetInterval.getStart() - self.interval.getStart()) as usize;
+        let end = (subsetInterval.getEnd() - self.interval.getStart()) as usize;
+        ReferenceBases::new(&self.bases.as_bases()[start..=end], subsetInterval)
     }
-    pub fn toString(&self, env: &mut JNIEnv) -> HtsResult<String> {
-        let bases = JString::from(
-            env.call_static_method(
-                "java/util/Arrays",
-                "toString",
-                "([B)Ljava/lang/String;",
-                &[self.bases.as_obj().into()],
-            )?
-            .l()?,
-        );
-        let bases: String = env.get_string(&bases)?.into();
-        Ok(format!(
-            "ReferenceBases{{bases={bases}, interval={}}}",
-            self.interval
-        ))
+}
+
+impl ReferenceBases<'_> {
+    pub fn getBases(&self) -> &[u8] {
+        self.bases.getBases()
     }
-    pub fn equals(&self, env: &mut JNIEnv, other: Option<&Self>) -> HtsResult<bool> {
-        let Some(that) = other else {
-            return Ok(false);
-        };
-        if std::ptr::eq(self, that) {
-            return Ok(true);
-        }
-        Ok(env
-            .call_static_method(
-                "java/util/Arrays",
-                "equals",
-                "([B[B)Z",
-                &[self.bases.as_obj().into(), that.bases.as_obj().into()],
-            )?
-            .z()?
-            && self.interval == that.interval)
+}
+
+// Assembly windows borrow their data from the caller, even after a temporary
+// ReferenceMemorySource has gone out of scope.
+impl<'i> ReferenceBases<'i, &'i [u8]> {
+    pub fn getBases(&self) -> &'i [u8] {
+        self.bases
     }
-    pub fn hashCode(&self, env: &mut JNIEnv) -> HtsResult<i32> {
-        let hash = env
-            .call_static_method(
-                "java/util/Arrays",
-                "hashCode",
-                "([B)I",
-                &[self.bases.as_obj().into()],
-            )?
-            .i()?;
-        Ok(hash.wrapping_mul(31).wrapping_add(self.interval.hashCode()))
+}
+
+impl<B: ReferenceStorage> AsRef<[u8]> for ReferenceBases<'_, B> {
+    fn as_ref(&self) -> &[u8] {
+        self.bases.as_bases()
     }
 }

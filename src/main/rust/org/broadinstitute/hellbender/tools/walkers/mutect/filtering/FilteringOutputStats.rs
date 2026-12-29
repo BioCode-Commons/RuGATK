@@ -1,72 +1,104 @@
-//! The two probability tests and aggregate updates in FilteringOutputStats.recordCall.
+//! Final-pass aggregate and per-filter counts. Input identity is by filter
+//! instance in its original list, not by the potentially repeated display name.
 #![allow(non_snake_case)]
-
-use jni::{
-    errors::{Error, Result},
-    objects::{JClass, JFieldID, JObject, WeakRef},
-    signature::{Primitive, ReturnType},
-    JNIEnv,
+use crate::{
+    error_probabilities::ErrorProbabilities, failure::HtsResult, filter_stats::FilterStats,
+    mutect2_filter::Mutect2Filter, mutect2_filtering_engine_native::EPSILON,
+    queryname_sam::exception,
 };
-use std::sync::OnceLock;
+use std::path::Path;
 
-pub fn isFiltered(probability: f64, threshold: f64) -> bool {
-    probability > threshold
+pub struct FilteringOutputStats<'a> {
+    pass: i32,
+    TPs: f64,
+    FPs: f64,
+    FNs: f64,
+    filterFPs: Vec<f64>,
+    filterFNs: Vec<f64>,
+    filters: &'a [Box<dyn Mutect2Filter + 'a>],
 }
-
-pub fn attributesFalseNegative(allele_probability: f64, threshold: f64) -> bool {
-    const EPSILON: f64 = 1.0e-10;
-    allele_probability > EPSILON && allele_probability > threshold - EPSILON
-}
-
-// The receiver can be a subclass. Resolve fields on their declaring class,
-// supplied by the calling bytecode, and allow its class loader to be collected.
-struct Fields {
-    owner: WeakRef,
-    pass: JFieldID,
-    true_positives: JFieldID,
-    false_positives: JFieldID,
-    false_negatives: JFieldID,
-}
-
-impl Fields {
-    fn resolve(env: &mut JNIEnv, owner: &JClass) -> Result<Self> {
-        Ok(Self {
-            owner: env.new_weak_ref(owner)?.ok_or(Error::NullPtr("FilteringOutputStats.class"))?,
-            pass: env.get_field_id(owner, "pass", "I")?,
-            true_positives: env.get_field_id(owner, "TPs", "D")?,
-            false_positives: env.get_field_id(owner, "FPs", "D")?,
-            false_negatives: env.get_field_id(owner, "FNs", "D")?,
-        })
-    }
-
-    fn add(env: &mut JNIEnv, stats: &JObject, id: JFieldID, value: f64) -> Result<()> {
-        let old = env.get_field_unchecked(stats, id, ReturnType::Primitive(Primitive::Double))?.d()?;
-        env.set_field_unchecked(stats, id, (old + value).into())
-    }
-
-    fn record(&self, env: &mut JNIEnv, stats: &JObject, probability: f64, threshold: f64) -> Result<()> {
-        if isFiltered(probability, threshold) {
-            Self::add(env, stats, self.false_negatives, 1.0 - probability)
-        } else {
-            let pass = env.get_field_unchecked(stats, self.pass, ReturnType::Primitive(Primitive::Int))?.i()?;
-            env.set_field_unchecked(stats, self.pass, pass.wrapping_add(1).into())?;
-            Self::add(env, stats, self.false_positives, probability)?;
-            Self::add(env, stats, self.true_positives, 1.0 - probability)
+impl<'a> FilteringOutputStats<'a> {
+    pub fn new(filters: &'a [Box<dyn Mutect2Filter + 'a>]) -> Self {
+        Self {
+            pass: 0,
+            TPs: 0.,
+            FPs: 0.,
+            FNs: 0.,
+            filterFPs: vec![0.; filters.len()],
+            filterFNs: vec![0.; filters.len()],
+            filters,
         }
     }
-}
-
-/// One global-count update in the second stream traversal of recordCall.
-pub fn recordCall(env: &mut JNIEnv, stats: &JObject, owner: &JClass, probability: f64, threshold: f64) -> Result<()> {
-    static FIRST: OnceLock<Fields> = OnceLock::new();
-    if let Some(cached) = FIRST.get() {
-        if cached.owner.is_same_object(env, owner)? {
-            return cached.record(env, stats, probability, threshold);
+    pub fn recordCall(&mut self, errors: &ErrorProbabilities<'_>, threshold: f64) -> HtsResult<()> {
+        if !std::ptr::eq(self.filters, errors.filters) {
+            return Err(exception(
+                "java.lang.IllegalArgumentException",
+                "Filter counts require the same filter list",
+            ));
         }
+        let probabilities = errors.getCombinedErrorProbabilities();
+        for &p in probabilities {
+            if p > threshold {
+                self.FNs += 1. - p;
+            } else {
+                self.pass = self.pass.wrapping_add(1);
+                self.FPs += p;
+                self.TPs += 1. - p;
+            }
+        }
+        for (i, &p) in probabilities.iter().enumerate() {
+            let filtered = p > threshold;
+            for (&k, (_, v)) in errors
+                .filterIndices
+                .iter()
+                .zip(errors.getProbabilitiesByFilter())
+            {
+                let alleleProb = v[i];
+                if alleleProb > EPSILON && alleleProb > threshold - EPSILON {
+                    self.filterFNs[k] += 1. - p;
+                } else if !filtered {
+                    self.filterFPs[k] += alleleProb;
+                }
+            }
+        }
+        Ok(())
     }
-    let fields = Fields::resolve(env, owner)?;
-    match FIRST.set(fields) {
-        Ok(()) => FIRST.get().expect("initialized field cache").record(env, stats, probability, threshold),
-        Err(fields) => fields.record(env, stats, probability, threshold),
+    pub fn writeFilteringStats(
+        &self,
+        filteringStats: &Path,
+        threshold: f64,
+        clusteringMetadata: &[(String, String)],
+    ) -> HtsResult<()> {
+        let totalTrueVariants = self.TPs + self.FNs;
+        let pass = f64::from(self.pass);
+        let stats = self
+            .filters
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| {
+                let (fp, fn_) = (self.filterFPs[i], self.filterFNs[i]);
+                (fp > 0. || fn_ > 0.).then(|| {
+                    FilterStats::new(f.filterName(), fp, fp / pass, fn_, fn_ / totalTrueVariants)
+                })
+            })
+            .collect::<Vec<_>>();
+        FilterStats::writeM2FilterSummary(
+            &stats,
+            filteringStats,
+            clusteringMetadata,
+            threshold,
+            pass,
+            self.TPs,
+            self.FPs,
+            self.FNs,
+        )
+    }
+    pub fn clear(&mut self) {
+        self.pass = 0;
+        self.TPs = 0.;
+        self.FPs = 0.;
+        self.FNs = 0.;
+        self.filterFPs.fill(0.);
+        self.filterFNs.fill(0.);
     }
 }

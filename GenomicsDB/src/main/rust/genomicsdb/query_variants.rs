@@ -1,12 +1,12 @@
 //! Local, row-partitioned VariantQueryProcessor. Coordinates on disk are
 //! zero-based genome columns. All operator-facing positions are 1-based.
 use super::{
-    query_metadata::{read_query_metadata, QueryMetadata},
+    query_metadata::{read_query_metadata, QueryMetadata, QueryMetadataCache},
     variant_storage_manager::{VariantArray, VariantStorageManager},
 };
 use crate::query_operations::{
     broad_combined_gvcf::{bcf::BcfWriter, write_record},
-    variant_operations::{contains_deletion_or_mnv, merge_with_fields, Site},
+    variant_operations::{contains_deletion_or_mnv, merge_with_fields, MergeScratch, Site},
 };
 use std::{
     cmp::Reverse,
@@ -528,13 +528,25 @@ fn is_reference_span(calls: &[Option<Call>], pos: i64) -> bool {
 }
 
 impl ExportConfiguration {
-    pub fn metadata(&self, contig: &str) -> io::Result<QueryMetadata> {
+    fn validate_partition(&self, contig: &str) -> io::Result<()> {
         if self.array_name.split_once('$').map(|v| v.0) != Some(contig)
             || self.array_name.contains(['/', '\\', '\0'])
         {
             return Err(invalid("Expected a matching GenomicsDB contig partition"));
         }
+        Ok(())
+    }
+
+    pub fn metadata(&self, contig: &str) -> io::Result<QueryMetadata> {
+        self.validate_partition(contig)?;
         read_query_metadata(&self.workspace, &self.array_name, contig)
+    }
+
+    pub fn metadata_for_query<'a>(
+        &self, contig: &str, cache: &'a mut QueryMetadataCache,
+    ) -> io::Result<&'a QueryMetadata> {
+        self.validate_partition(contig)?;
+        cache.load(&self.workspace, &self.array_name, contig)
     }
     /// Unlike GenomicsDBBCFGenerator, the operator can hand a validated
     /// reference span directly to a visitor. The first reference following
@@ -573,6 +585,7 @@ impl ExportConfiguration {
         let extra = &meta.fields.extra;
         let compact = compact && extra.is_empty();
         let mut out = Vec::with_capacity(2048);
+        let mut scratch = MergeScratch::default();
         let mut previous = false;
         scan_and_operate::<false>(&array, meta, start, end, compact, |pos, stop, calls| {
             if compact {
@@ -592,13 +605,14 @@ impl ExportConfiguration {
                 self.max_alt,
                 self.max_genotypes,
                 extra,
+                &mut scratch,
             )?;
             out.clear();
             if let Some(writer) = bcf.as_mut() {
-                writer.write_record(&mut out, pos, stop, calls, &merged)?;
+                writer.write_record(&mut out, pos, stop, calls, merged)?;
                 return apply(Record::Bcf(&out));
             }
-            write_record(&mut out, contig, pos, stop, calls, &merged)?;
+            write_record(&mut out, contig, pos, stop, calls, merged)?;
             apply(Record::Vcf(&out))
         })
     }

@@ -1,6 +1,7 @@
 //! Local Spark arguments corresponding to SparkCommandLineArgumentCollection.java.
 #![allow(non_snake_case)]
 use crate::failure::{Failure, HtsResult};
+use crate::standard_argument_definitions::SPARK_PROPERTY_NAME;
 use rupicard_barclay::argparser::command_line_argument_parser::{
     ArgumentSpec as Spec, ParsedArguments,
 };
@@ -10,7 +11,7 @@ pub(crate) const SPARK_VERBOSITY_LONG_NAME: &str = "spark-verbosity";
 pub(crate) const ARGUMENTS: &[Spec<'static>] = &[
     Spec::new(SPARK_MASTER_LONG_NAME, "", false, false),
     Spec::new(SPARK_VERBOSITY_LONG_NAME, "", false, false),
-    Spec::new("conf", "", false, true),
+    Spec::new(SPARK_PROPERTY_NAME, "", false, true),
 ];
 
 pub(crate) struct SparkCommandLineArgumentCollection<'a> {
@@ -23,8 +24,8 @@ impl<'a> SparkCommandLineArgumentCollection<'a> {
     pub(crate) fn new(args: &'a ParsedArguments<'_>) -> Self {
         Self {
             sparkMaster: args.get(SPARK_MASTER_LONG_NAME),
-            sparkProperties: args.values("conf"),
-            sparkVerbosity: args.get(SPARK_VERBOSITY_LONG_NAME),
+            sparkProperties: args.values(SPARK_PROPERTY_NAME),
+            sparkVerbosity: args.get(SPARK_VERBOSITY_LONG_NAME).filter(|&value| value != "null"),
         }
     }
 

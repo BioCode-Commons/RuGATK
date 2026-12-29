@@ -2,7 +2,7 @@
 //! The AND tree is stored as a slice. Header initialization runs once,
 //! while tests stop at the first rejection and keep the caller's counters.
 #![allow(non_snake_case)]
-use super::{Filter, HtsResult, Predicate, SAMRecord, SAMSequenceDictionary};
+use super::{Filter, HtsResult, SAMRecord, SAMSequenceDictionary};
 
 pub(crate) trait Element {
     fn setHeader(&mut self) -> HtsResult<()>;
@@ -10,7 +10,7 @@ pub(crate) trait Element {
 }
 
 #[inline]
-fn testDelegate(
+pub(super) fn testDelegate(
     filter: &Filter<'_>,
     inverted: bool,
     read: &SAMRecord,
@@ -29,20 +29,6 @@ impl Element for (Filter<'_>, bool) {
     #[inline]
     fn test(&mut self, read: &SAMRecord, dictionary: &SAMSequenceDictionary) -> HtsResult<bool> {
         testDelegate(&self.0, self.1, read, dictionary)
-    }
-}
-
-impl Element for Predicate<'_> {
-    fn setHeader(&mut self) -> HtsResult<()> {
-        self.filter.set_header(self.inverted)
-    }
-    #[inline]
-    fn test(&mut self, read: &SAMRecord, dictionary: &SAMSequenceDictionary) -> HtsResult<bool> {
-        let passed = testDelegate(&self.filter, self.inverted, read, dictionary)?;
-        if !passed {
-            self.rejected += 1;
-        }
-        Ok(passed)
     }
 }
 

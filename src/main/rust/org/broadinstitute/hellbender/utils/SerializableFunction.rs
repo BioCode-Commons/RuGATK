@@ -27,7 +27,6 @@ impl<T, R, F: FnMut(T) -> R> SerializableFunction<T, R> for F {
     }
 }
 
-#[cfg(feature = "jvm-free")]
 mod windows {
     use super::SerializableFunction;
     use crate::{

@@ -1,51 +1,95 @@
-//! Default overlapping mate SNV adjustment; HC passes empty indel overrides.
+//! HC overlapping mates with the original empty PCR quality overrides.
 #![allow(non_snake_case)]
 use crate::{
-    locus_iterator_by_state::LocusRead,
-    read_utils::{getReadIndexForReferenceCoordinateInCigar, getSoftStart},
-    reference_types::{Failure, HtsResult},
+    failure::{Failure, HtsResult},
+    queryname_sam::{exception, sam_error},
+    read_utils_native::{getReadIndexForReferenceCoordinate, getSoftStart},
 };
+use ruhtsjdk::htsjdk::samtools::SAMRecord;
+
 const HALF_OF_DEFAULT_PCR_SNV_ERROR_QUAL: i8 = 20;
+
+fn bounds(index: i32, length: usize) -> Failure {
+    exception(
+        "java.lang.ArrayIndexOutOfBoundsException",
+        format!("Index {index} out of bounds for length {length}"),
+    )
+}
+
+/// The reads are paired by name by FragmentCollection. Keep Java's strict
+/// comparison for ties and its index-based overlap even across indels.
 pub(crate) fn adjustQualsOfOverlappingPairedFragments(
-    left: &mut LocusRead,
-    right: &mut LocusRead,
+    left: &mut SAMRecord,
+    right: &mut SAMRecord,
+    setConflictingToZero: bool,
 ) -> HtsResult<()> {
-    let soft = |r: &LocusRead| getSoftStart(r.start, &r.cigar);
-    let (a, b) = if soft(left) < soft(right) {
-        (left, right)
+    let l = getSoftStart(left)?;
+    let r = getSoftStart(right)?;
+    let (first, second, firstSoft, secondSoft) = if l < r {
+        (left, right, l, r)
     } else {
-        (right, left)
+        (right, left, r, l)
     };
-    if a.end < b.start || a.contig != b.contig {
+    if first.getReadName().is_none() {
+        return Err(exception("java.lang.NullPointerException",
+                    "Cannot invoke \"String.equals(Object)\" because the return value of \"org.broadinstitute.hellbender.utils.read.GATKRead.getName()\" is null"));
+    }
+    let end = first.getAlignmentEnd().map_err(sam_error)?;
+    let start = second.getAlignmentStart();
+    if end < start || first.getReferenceName() != second.getReferenceName() {
         return Ok(());
     }
-    let lookup =
-        |r: &LocusRead, pos: i32| getReadIndexForReferenceCoordinateInCigar(soft(r), &r.cigar, pos).map(|(i, e)| (i, e.operator));
-    let Some((offset, op)) = lookup(a, b.start) else {
+    let firstCigar = first.getCigar().map_err(sam_error)?;
+    let Some((offset, op)) = getReadIndexForReferenceCoordinate(firstSoft, firstCigar, start)
+    else {
         return Ok(());
     };
-    if matches!(op, b'H' | b'S') {
+    if offset == -1 || op.isClipping() {
         return Ok(());
     }
-    let index = |r: &LocusRead, pos: i32| lookup(r, pos).map_or(-1, |p| p.0);
-    let second = index(b, b.start);
-    let n = (index(a, a.end) - offset).min(index(b, b.end) - second) + 1;
-    for i in 0..n {
-        let x = (offset + i) as usize;
-        let y = (second + i) as usize;
-        if x >= a.bases.len() || y >= b.bases.len() {
-            return Err(Failure(
-                3,
-                "java.lang.ArrayIndexOutOfBoundsException".into(),
-            ));
-        }
-        if a.bases[x] == b.bases[y] {
-            a.quals[x] = (a.quals[x] as i8).min(HALF_OF_DEFAULT_PCR_SNV_ERROR_QUAL) as u8;
-            b.quals[y] = (b.quals[y] as i8).min(HALF_OF_DEFAULT_PCR_SNV_ERROR_QUAL) as u8;
-        } else {
-            a.quals[x] = 0;
-            b.quals[y] = 0;
+    let firstEnd =
+        getReadIndexForReferenceCoordinate(firstSoft, firstCigar, end).map_or(-1, |p| p.0);
+    let secondCigar = second.getCigar().map_err(sam_error)?;
+    let secondEnd = getReadIndexForReferenceCoordinate(
+        secondSoft,
+        secondCigar,
+        second.getAlignmentEnd().map_err(sam_error)?,
+    )
+    .map_or(-1, |p| p.0);
+    let secondOffset =
+        getReadIndexForReferenceCoordinate(secondSoft, secondCigar, start).map_or(-1, |p| p.0);
+    let length = firstEnd
+        .wrapping_sub(offset)
+        .min(secondEnd.wrapping_sub(secondOffset))
+        .wrapping_add(1);
+    let a = first.getReadBases().unwrap_or_default();
+    let b = second.getReadBases().unwrap_or_default();
+    // GATKRead.getBaseQualities returns an independent array. Do not
+    // partially update reads if an index check on a later base fails.
+    let mut aq = first.getBaseQualities().unwrap_or_default().to_vec();
+    let mut bq = second.getBaseQualities().unwrap_or_default().to_vec();
+    for i in 0..length {
+        let x = offset.wrapping_add(i);
+        let y = secondOffset.wrapping_add(i);
+        let aBase = a.get(x as usize).ok_or_else(|| bounds(x, a.len()))?;
+        let bBase = b.get(y as usize).ok_or_else(|| bounds(y, b.len()))?;
+        let agree = aBase == bBase;
+        if agree || setConflictingToZero {
+            let adjust = |q: &mut [u8], idx: i32| -> HtsResult<()> {
+                let n = q.len();
+                let slot = q.get_mut(idx as usize).ok_or_else(|| bounds(idx, n))?;
+                *slot = if agree {
+                    (*slot as i8).min(HALF_OF_DEFAULT_PCR_SNV_ERROR_QUAL) as u8
+                } else {
+                    0
+                };
+                Ok(())
+            };
+            adjust(&mut aq, x)?;
+            adjust(&mut bq, y)?;
         }
     }
+    first.setBaseQualities(aq);
+    second.setBaseQualities(bq);
     Ok(())
 }

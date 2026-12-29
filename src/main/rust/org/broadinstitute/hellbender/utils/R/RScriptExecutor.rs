@@ -2,6 +2,7 @@
 //! Bundled packages are installed locally only when requested with addLibrary.
 #![allow(non_snake_case)]
 use crate::{
+    delete_recursively_on_exit_path_hook::DeleteRecursivelyOnExitPathHook,
     failure::{Failure, HtsResult},
     r_script_executor_exception::RScriptExecutorException,
     r_script_library::RScriptLibrary,
@@ -16,16 +17,6 @@ pub struct RScriptExecutor {
     scriptResources: Vec<(&'static str, &'static [u8])>,
     scriptFiles: Vec<PathBuf>,
     args: Vec<String>,
-}
-
-// R creates a package tree under the installation directory. TemporaryFiles
-// normally tracks only the individual files written by the Rust caller.
-struct InstalledPackages<'a>(&'a Path);
-
-impl Drop for InstalledPackages<'_> {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(self.0);
-    }
 }
 
 fn literal(path: &Path) -> HtsResult<String> {
@@ -155,8 +146,11 @@ impl RScriptExecutor {
         let archives = self.libraries.iter()
             .map(|library| library.writeLibraryToTempFile(sourceDir))
             .collect::<HtsResult<Vec<_>>>()?;
-        let _cleanup = (!archives.is_empty()).then(|| InstalledPackages(installed.directory()));
+        let mut cleanup = DeleteRecursivelyOnExitPathHook::new();
         if !archives.is_empty() {
+            // Only this newly created package root may contain a tree written
+            // by R. Script and archive files retain their individual guards.
+            cleanup.add(&installed)?;
             let paths = archives.iter()
                 .map(|archive| literal(archive.as_ref()))
                 .collect::<HtsResult<Vec<_>>>()?;

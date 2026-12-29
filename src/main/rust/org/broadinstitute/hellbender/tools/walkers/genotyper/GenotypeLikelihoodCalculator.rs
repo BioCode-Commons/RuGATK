@@ -1,120 +1,6 @@
 //! GATK 4.7.0.0 genotype likelihoods in canonical unphased genotype order.
-#![allow(non_snake_case)]
-
-#[cfg(feature = "jdk-math")]
-use crate::pairhmm::Log10Math;
 use crate::{genotype_allele_counts::GenotypeAlleleCounts, likelihood_matrix::LikelihoodMatrix};
-#[cfg(feature = "jdk-math")]
-use jni::{objects::JObject, JNIEnv};
 
-/// Return the original HTSJDK GenotypeLikelihoods constructed from the Rust-computed vector.
-/// The JVM must provide the release's HTSJDK and Commons Math classes.
-#[cfg(feature = "jdk-math")]
-pub fn log10GenotypeLikelihoods<'local>(
-    ploidy: u32,
-    log10AlleleLikelihoods: LikelihoodMatrix<'_>,
-    math: &Log10Math<'_>,
-    env: &mut JNIEnv<'local>,
-) -> Result<JObject<'local>, String> {
-    let values = computeLog10GenotypeLikelihoods(ploidy, log10AlleleLikelihoods, math, env)?;
-    let array = env
-        .new_double_array(values.len() as i32)
-        .map_err(|e| e.to_string())?;
-    let array = env.auto_local(array);
-    env.set_double_array_region(&*array, 0, &values)
-        .map_err(|e| e.to_string())?;
-    env.call_static_method(
-        "htsjdk/variant/variantcontext/GenotypeLikelihoods",
-        "fromLog10Likelihoods",
-        "([D)Lhtsjdk/variant/variantcontext/GenotypeLikelihoods;",
-        &[(&*array).into()],
-    )
-    .and_then(|v| v.l())
-    .map_err(|e| e.to_string())
-}
-
-#[cfg(feature = "jdk-math")]
-pub fn computeLog10GenotypeLikelihoods(
-    ploidy: u32,
-    log10AlleleLikelihoods: LikelihoodMatrix<'_>,
-    math: &Log10Math<'_>,
-    env: &mut JNIEnv<'_>,
-) -> Result<Vec<f64>, String> {
-    math.ops.check()?;
-    let allele_count = log10AlleleLikelihoods.numberOfAlleles() as u32;
-    let triallelic = allele_count > 2 && ploidy > 2;
-    let scaled = if triallelic {
-        Some(rescaledNonLogLikelihoods(
-            log10AlleleLikelihoods,
-            math,
-            env,
-        )?)
-    } else {
-        None
-    };
-
-    // The embedded HC already holds the pinned Commons Math classes. Use the
-    // current JVM for the genotype count and advance a single object, as in
-    // GenotypeAlleleCounts.iterator in 4.7.0.0.
-    #[cfg(feature = "htsjdk-jni")]
-    let count = crate::genotype_index_calculator::in_process::genotypeCount(
-        env,
-        crate::genotype_math::java_int(ploidy)?,
-        crate::genotype_math::java_int(allele_count)?,
-    )?;
-    #[cfg(not(feature = "htsjdk-jni"))]
-    let count = crate::genotype_index_calculator::genotypeCount(ploidy, allele_count)?;
-    let result = calculateRows(
-        ploidy,
-        log10AlleleLikelihoods,
-        scaled,
-        count,
-        |x| math.ops.log10(x),
-        |a, b| math.approximateLog10SumLog10(a, b),
-    )?;
-    math.ops.check()?;
-    Ok(result)
-}
-
-#[cfg(feature = "jdk-math")]
-fn rescaledNonLogLikelihoods(
-    likelihoods: LikelihoodMatrix<'_>,
-    math: &Log10Math<'_>,
-    env: &mut JNIEnv<'_>,
-) -> Result<(Vec<Vec<f64>>, f64), String> {
-    let rows = likelihoods.rows();
-    let mut maxima = vec![f64::NEG_INFINITY; likelihoods.evidenceCount() as usize];
-    let fast = env
-        .find_class("org/apache/commons/math3/util/FastMath")
-        .map_err(|e| e.to_string())?;
-    let fast = env.auto_local(fast);
-    for &row in rows {
-        for (max, &value) in maxima.iter_mut().zip(row) {
-            *max = env
-                .call_static_method(&*fast, "max", "(DD)D", &[(*max).into(), value.into()])
-                .and_then(|v| v.d())
-                .map_err(|e| e.to_string())?;
-        }
-    }
-    let mut linear: Vec<Vec<_>> = rows
-        .iter()
-        .map(|row| {
-            row.iter()
-                .zip(&maxima)
-                .map(|(value, max)| value - max)
-                .collect()
-        })
-        .collect();
-    let scale = maxima.iter().fold(0.0, |sum, v| sum + v);
-    for row in &mut linear {
-        for value in row {
-            *value = math.ops.pow10(*value);
-        }
-    }
-    Ok((linear, scale))
-}
-
-#[cfg(feature = "jvm-free")]
 pub fn log10GenotypeLikelihoods(
     ploidy: i32,
     log10AlleleLikelihoods: LikelihoodMatrix<'_>,
@@ -123,7 +9,6 @@ pub fn log10GenotypeLikelihoods(
         .map(ruhtsjdk::htsjdk::variant::variantcontext::GenotypeLikelihoods::fromLog10Likelihoods)
 }
 
-#[cfg(feature = "jvm-free")]
 pub fn computeLog10GenotypeLikelihoods(
     ploidy: i32,
     log10AlleleLikelihoods: LikelihoodMatrix<'_>,
@@ -149,7 +34,6 @@ pub fn computeLog10GenotypeLikelihoods(
     )
 }
 
-#[cfg(feature = "jvm-free")]
 fn rescaledNonLogLikelihoods(likelihoods: LikelihoodMatrix<'_>) -> (Vec<Vec<f64>>, f64) {
     use rupicard_core::picard::fingerprint::haplotype_probabilities_using_log_likelihoods::probability_pow10;
     use rupicard_jdk::java::lang::math::max_f64;
@@ -209,10 +93,7 @@ fn calculateRows(
             }
             alleles => {
                 // In the source the empty genotype dereferences the null work buffer.
-                #[cfg(feature = "jvm-free")]
                 const NULL_BUFFER: &str = r#"java.lang.NullPointerException: Cannot read the array length because "a" is null"#;
-                #[cfg(feature = "jdk-math")]
-                const NULL_BUFFER: &str = "java.lang.NullPointerException";
                 let (linear, scale) = scaled.as_ref().ok_or(NULL_BUFFER)?;
                 per_read.fill(0.0);
                 for &(allele, copies) in alleles {
@@ -233,7 +114,6 @@ fn calculateRows(
 /// through ploidy, and the count of allele 0 is always its complement.
 /// This is the same order as GenotypeAlleleCounts.increase, without an
 /// allocated count vector and a second allocation for the first mixture.
-#[cfg(feature = "jvm-free")]
 fn biallelicLikelihoods(ploidy: usize, matrix: LikelihoodMatrix<'_>) -> Vec<f64> {
     use crate::{math_utils_native::approximateLog10SumLog10, qual_quantizer::log10};
     use std::sync::OnceLock;

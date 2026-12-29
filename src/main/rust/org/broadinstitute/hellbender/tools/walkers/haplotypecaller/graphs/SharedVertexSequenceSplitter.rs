@@ -93,10 +93,6 @@ impl SharedVertexSequenceSplitter {
         let bottom = bottom.map(|v| ids[v].expect("bottom survives split"));
         // Move the original JVM keys into the outer graph, including the
         // original split-edge tokens. Edge copies would reset sample support.
-        #[cfg(feature = "htsjdk-jni")]
-        let keys = (0..split.edges.len())
-            .map(|e| split.edgeKey(env, e))
-            .collect::<HtsResult<Vec<_>>>()?;
         let mut vertices = std::mem::take(&mut split.vertices).into_iter();
         let prefix = vertices.next().expect("prefix");
         let suffix = vertices.next().expect("suffix");
@@ -148,10 +144,7 @@ impl SharedVertexSequenceSplitter {
             // rejects a second insertion of the same edge object.
             if let Some(e) = edges[id].take() {
                 if let (Some(u), Some(v)) = (mapped[e.source], mapped[e.target]) {
-                    #[cfg(not(feature = "htsjdk-jni"))]
                     outer.addEdge(env, u, v, e.weight)?;
-                    #[cfg(feature = "htsjdk-jni")]
-                    outer.addEdgeWithKey(env, u, v, e.weight, keys[id].as_obj())?;
                 }
             }
         }

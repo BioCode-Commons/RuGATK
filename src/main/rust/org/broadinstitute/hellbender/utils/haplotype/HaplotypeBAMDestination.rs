@@ -1,176 +1,37 @@
-//! Common header and read group for haplotype BAM destinations.
+//! Header state shared by HC's haplotype and evidence record writers.
 #![allow(non_snake_case)]
-use crate::{
-    java_stack_trace::{AtJavaSite, Site},
-    reference_types::{Failure, HtsResult},
-};
-use jni::{
-    objects::{GlobalRef, JObject},
-    JNIEnv,
-};
+use ruhtsjdk::htsjdk::samtools::{SAMFileHeader, SAMProgramRecord, SAMReadGroupRecord, SortOrder};
+use std::sync::Arc;
 
-const SAMPLE_TAG: &str = "HC";
-
-fn constructor(line: i32) -> Site {
-    Site::new(
-        "org.broadinstitute.hellbender.utils.haplotype.HaplotypeBAMDestination",
-        "<init>",
-        "HaplotypeBAMDestination.java",
-        line,
-    )
-}
+const HAPLOTYPE_SAMPLE_TAG: &str = "HC";
 
 pub struct HaplotypeBAMDestination {
-    bamOutputHeader: GlobalRef,
+    bamOutputHeader: Arc<SAMFileHeader>,
     haplotypeReadGroupID: Option<String>,
 }
 
 impl HaplotypeBAMDestination {
-    /// None corresponds to Optional.empty(), not a null Optional.
-    pub fn new(
-        env: &mut JNIEnv,
-        sourceHeader: &JObject,
-        haplotypeReadGroupID: Option<&str>,
-    ) -> HtsResult<Self> {
-        if sourceHeader.is_null() {
-            return Err(Failure(
-                3,
-                "java.lang.IllegalArgumentException: sourceHeader cannot be null".into(),
-            )
-            .at_runtime(&[
-                Site::new(
-                    "org.broadinstitute.hellbender.utils.Utils",
-                    "nonNull",
-                    "Utils.java",
-                    643,
-                ),
-                constructor(31),
-            ]));
+    pub fn new(sourceHeader: &SAMFileHeader, haplotypeReadGroupID: Option<&str>) -> Self {
+        // The original starts a fresh header. Comments and unrelated @HD
+        // fields from the input must not appear in the BAM-out header.
+        let mut bamOutputHeader = SAMFileHeader::new();
+        bamOutputHeader.setSequenceDictionary(sourceHeader.getSequenceDictionary().clone());
+        bamOutputHeader.setSortOrder(SortOrder::coordinate);
+        let mut readGroups = sourceHeader.getReadGroups().to_vec();
+        if let Some(id) = haplotypeReadGroupID {
+            let mut rec = SAMReadGroupRecord::new(id);
+            rec.setSample(Some(HAPLOTYPE_SAMPLE_TAG));
+            rec.setSequencingCenter(Some("BI"));
+            readGroups.push(rec);
         }
-        env.with_local_frame(32, |env| {
-            let header = env
-                .new_object("htsjdk/samtools/SAMFileHeader", "()V", &[])
-                .at_pending(env, constructor(35))?;
-            let dictionary = env
-                .call_method(
-                    sourceHeader,
-                    "getSequenceDictionary",
-                    "()Lhtsjdk/samtools/SAMSequenceDictionary;",
-                    &[],
-                )
-                .at_pending(env, constructor(36))?
-                .l()?;
-            env.call_method(
-                &header,
-                "setSequenceDictionary",
-                "(Lhtsjdk/samtools/SAMSequenceDictionary;)V",
-                &[(&dictionary).into()],
-            )
-            .at_pending(env, constructor(36))?;
-            let coordinate = env
-                .get_static_field(
-                    "htsjdk/samtools/SAMFileHeader$SortOrder",
-                    "coordinate",
-                    "Lhtsjdk/samtools/SAMFileHeader$SortOrder;",
-                )
-                .at_pending(env, constructor(37))?
-                .l()?;
-            env.call_method(
-                &header,
-                "setSortOrder",
-                "(Lhtsjdk/samtools/SAMFileHeader$SortOrder;)V",
-                &[(&coordinate).into()],
-            )
-            .at_pending(env, constructor(37))?;
-
-            let groups = env
-                .new_object("java/util/ArrayList", "()V", &[])
-                .at_pending(env, constructor(39))?;
-            let original = env
-                .call_method(sourceHeader, "getReadGroups", "()Ljava/util/List;", &[])
-                .at_pending(env, constructor(40))?
-                .l()?;
-            env.call_method(
-                &groups,
-                "addAll",
-                "(Ljava/util/Collection;)Z",
-                &[(&original).into()],
-            )
-            .at_pending(env, constructor(40))?;
-            if let Some(id) = haplotypeReadGroupID {
-                let id = env.new_string(id)?;
-                let rg = env
-                    .new_object(
-                        "htsjdk/samtools/SAMReadGroupRecord",
-                        "(Ljava/lang/String;)V",
-                        &[(&id).into()],
-                    )
-                    .at_pending(env, constructor(44))?;
-                let sample = env.new_string(SAMPLE_TAG)?;
-                env.call_method(
-                    &rg,
-                    "setSample",
-                    "(Ljava/lang/String;)V",
-                    &[(&sample).into()],
-                )
-                .at_pending(env, constructor(45))?;
-                let center = env.new_string("BI")?;
-                env.call_method(
-                    &rg,
-                    "setSequencingCenter",
-                    "(Ljava/lang/String;)V",
-                    &[(&center).into()],
-                )
-                .at_pending(env, constructor(46))?;
-                env.call_method(&groups, "add", "(Ljava/lang/Object;)Z", &[(&rg).into()])
-                    .at_pending(env, constructor(47))?;
-            }
-            env.call_method(
-                &header,
-                "setReadGroups",
-                "(Ljava/util/List;)V",
-                &[(&groups).into()],
-            )
-            .at_pending(env, constructor(50))?;
-
-            let original = env
-                .call_method(sourceHeader, "getProgramRecords", "()Ljava/util/List;", &[])
-                .at_pending(env, constructor(51))?
-                .l()?;
-            let programs = env
-                .new_object(
-                    "java/util/ArrayList",
-                    "(Ljava/util/Collection;)V",
-                    &[(&original).into()],
-                )
-                .at_pending(env, constructor(51))?;
-            let id = env.new_string("HaplotypeBAMWriter")?;
-            let program = env
-                .new_object(
-                    "htsjdk/samtools/SAMProgramRecord",
-                    "(Ljava/lang/String;)V",
-                    &[(&id).into()],
-                )
-                .at_pending(env, constructor(52))?;
-            env.call_method(
-                &programs,
-                "add",
-                "(Ljava/lang/Object;)Z",
-                &[(&program).into()],
-            )
-            .at_pending(env, constructor(52))?;
-            env.call_method(
-                &header,
-                "setProgramRecords",
-                "(Ljava/util/List;)V",
-                &[(&programs).into()],
-            )
-            .at_pending(env, constructor(53))?;
-            Ok(Self {
-                bamOutputHeader: env.new_global_ref(header)?,
-                haplotypeReadGroupID: haplotypeReadGroupID.map(str::to_owned),
-            })
-        })
+        bamOutputHeader.setReadGroups(readGroups);
+        let mut programRecords = sourceHeader.getProgramRecords().to_vec();
+        programRecords.push(SAMProgramRecord::new("HaplotypeBAMWriter"));
+        bamOutputHeader.setProgramRecords(programRecords);
+        Self {
+            bamOutputHeader: Arc::new(bamOutputHeader),
+            haplotypeReadGroupID: haplotypeReadGroupID.map(str::to_owned),
+        }
     }
 
     pub fn getHaplotypeReadGroupID(&self) -> Option<&str> {
@@ -178,10 +39,21 @@ impl HaplotypeBAMDestination {
     }
 
     pub fn getHaplotypeSampleTag(&self) -> &'static str {
-        SAMPLE_TAG
+        HAPLOTYPE_SAMPLE_TAG
     }
 
-    pub fn getBAMOutputHeader(&self) -> &JObject<'static> {
-        self.bamOutputHeader.as_obj()
+    pub fn getBAMOutputHeader(&self) -> &Arc<SAMFileHeader> {
+        &self.bamOutputHeader
     }
+}
+
+/// The abstract output hooks. Borrow unmodified evidence until the destination
+/// decides whether it must retain a record, and transfer new records directly.
+pub trait HaplotypeReadSink {
+    fn destination(&self) -> &HaplotypeBAMDestination;
+    fn add(
+        &mut self,
+        read: std::borrow::Cow<'_, ruhtsjdk::htsjdk::samtools::SAMRecord>,
+    ) -> crate::failure::HtsResult<()>;
+    fn close(&mut self) -> crate::failure::HtsResult<()>;
 }

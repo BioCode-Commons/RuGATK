@@ -1,103 +1,78 @@
-//! Write GATK hom-reference bands through the original HTSJDK writer.
+//! Single-sample GVCF writer with common header and block output handling.
 #![allow(non_snake_case)]
 use crate::{
-    gvcf_block_combiner::{BlockCombiner, GVCFBlockCombiner, ReferenceBlock},
-    reference_types::HtsResult,
-    sharding_vcf_writer::VariantContextWriter,
+    failure::HtsResult,
+    gvcf_block_combiner_native::{BlockCombiner, GVCFBlockCombiner, HomRefBlock, ReferenceBlock},
+    variant_walker_base_native::writerError,
 };
-use jni::{
-    objects::{GlobalRef, JObject},
-    JNIEnv,
+use ruhtsjdk::htsjdk::variant::{
+    variantcontext::{writer::VariantContextWriter, VariantContext},
+    vcf::VCFHeader,
 };
-pub const GVCF_BLOCK: &str = "GVCFBlock";
-pub type GVCFWriter = BlockWriter<crate::hom_ref_block::HomRefBlock>;
-pub type BlockWriter<B> = CombiningWriter<BlockCombiner<B>>;
 
-pub trait HeaderCombiner: crate::push_pull_transformer::PushPullTransformer {
-    fn addRangesToHeader(&self, env: &mut JNIEnv, header: &JObject) -> HtsResult<()>;
-}
-impl<B: ReferenceBlock> HeaderCombiner for BlockCombiner<B> {
-    fn addRangesToHeader(&self, env: &mut JNIEnv, header: &JObject) -> HtsResult<()> {
-        self.addRangesToHeader(env, header)
-    }
-}
+pub type GVCFWriter<W> = BlockWriter<W, HomRefBlock>;
 
-pub struct CombiningWriter<C: HeaderCombiner, W = GlobalRef> {
+pub struct BlockWriter<W: VariantContextWriter, B: ReferenceBlock> {
     pub(crate) underlyingWriter: W,
-    pub(crate) gvcfBlockCombiner: C,
+    pub(crate) gvcfBlockCombiner: BlockCombiner<B>,
 }
-impl GVCFWriter {
-    pub fn new(
-        env: &mut JNIEnv,
-        writer: &JObject,
-        partitions: &JObject,
-        floorBlocks: bool,
-    ) -> HtsResult<Self> {
-        crate::utils::nonNull(writer)?;
+
+impl<W: VariantContextWriter> GVCFWriter<W> {
+    pub fn new(underlyingWriter: W, gqPartitions: &[i32], floorBlocks: bool) -> HtsResult<Self> {
         Ok(Self {
-            underlyingWriter: env.new_global_ref(writer)?,
-            gvcfBlockCombiner: GVCFBlockCombiner::new(env, partitions, floorBlocks)?,
+            underlyingWriter,
+            gvcfBlockCombiner: GVCFBlockCombiner::new(gqPartitions, floorBlocks)?,
         })
     }
 }
-impl<C: HeaderCombiner, W: VariantContextWriter> CombiningWriter<C, W> {
-    pub fn writeHeader(&mut self, env: &mut JNIEnv, header: &JObject) -> HtsResult<()> {
-        self.gvcfBlockCombiner.addRangesToHeader(env, header)?;
-        self.underlyingWriter.writeHeader(env, header)
+
+impl<W: VariantContextWriter, B: ReferenceBlock> BlockWriter<W, B> {
+    pub fn writeHeader(&mut self, header: &mut VCFHeader) -> HtsResult<()> {
+        self.gvcfBlockCombiner.addRangesToHeader(header)?;
+        self.underlyingWriter
+            .writeHeader(header)
+            .map_err(writerError)
     }
-    pub fn setHeader(&mut self, env: &mut JNIEnv, header: &JObject) -> HtsResult<()> {
-        self.gvcfBlockCombiner.addRangesToHeader(env, header)?;
-        self.underlyingWriter.setHeader(env, header)
+
+    pub fn setHeader(&mut self, header: &mut VCFHeader) -> HtsResult<()> {
+        self.gvcfBlockCombiner.addRangesToHeader(header)?;
+        self.underlyingWriter.setHeader(header).map_err(writerError)
     }
-    pub fn close(&mut self, env: &mut JNIEnv) -> HtsResult<()> {
-        let result = self
-            .gvcfBlockCombiner
-            .signalEndOfInput(env)
-            .and_then(|_| self.output(env));
-        // Java finally always runs close, whose failure overrides an earlier one.
-        let pending = if result.is_err() && env.exception_check()? {
-            let t = env.exception_occurred()?;
-            env.exception_clear()?;
-            Some(t)
-        } else {
-            None
-        };
-        self.underlyingWriter.close(env)?;
-        if let Some(t) = pending {
-            env.throw(t)?;
-        }
-        result
+
+    pub fn add(&mut self, vc: VariantContext) -> HtsResult<()> {
+        self.gvcfBlockCombiner.submit(vc)?;
+        self.output()
     }
-    pub fn checkError(&self, env: &mut JNIEnv) -> HtsResult<bool> {
-        self.underlyingWriter.checkError(env)
-    }
-    pub fn add(&mut self, env: &mut JNIEnv, vc: &JObject) -> HtsResult<()> {
-        self.gvcfBlockCombiner.submit(env, vc)?;
-        self.output(env)
-    }
-    fn output(&mut self, env: &mut JNIEnv) -> HtsResult<()> {
+
+    fn output(&mut self) -> HtsResult<()> {
         if self.gvcfBlockCombiner.hasFinalizedItems() {
-            for vc in self.gvcfBlockCombiner.consumeFinalizedItems() {
-                self.underlyingWriter.add(env, vc.as_obj())?;
+            // Remove every completed block even on an underlying write error,
+            // as consumeFinalizedItems does before forEach in GATK.
+            for item in self.gvcfBlockCombiner.drainFinalizedItems() {
+                self.underlyingWriter.add(item).map_err(writerError)?;
             }
         }
         Ok(())
     }
+
+    pub fn close(&mut self) -> HtsResult<()> {
+        let result = self
+            .gvcfBlockCombiner
+            .signalEndOfInput()
+            .and_then(|_| self.output());
+        // The Java finally clause closes even when the final emission fails.
+        // A close error takes precedence over the pending error.
+        self.underlyingWriter.close().map_err(writerError)?;
+        result
+    }
+
+    pub fn checkError(&self) -> bool {
+        self.underlyingWriter.checkError()
+    }
 }
-impl<C: HeaderCombiner, W: VariantContextWriter> VariantContextWriter for CombiningWriter<C, W> {
-    fn writeHeader(&mut self, e: &mut JNIEnv, h: &JObject) -> HtsResult<()> {
-        self.writeHeader(e, h)
-    }
-    fn setHeader(&mut self, e: &mut JNIEnv, h: &JObject) -> HtsResult<()> {
-        self.setHeader(e, h)
-    }
-    fn add(&mut self, e: &mut JNIEnv, v: &JObject) -> HtsResult<()> {
-        self.add(e, v)
-    }
-    fn close(&mut self, e: &mut JNIEnv) -> HtsResult<()> {
-        self.close(e)
-    }
-    fn checkError(&self, e: &mut JNIEnv) -> HtsResult<bool> {
-        self.checkError(e)
-    }
+
+/// Scope the same compression policy over the underlying writer's creation,
+/// all GVCF records, close, and the index.
+pub fn withCompression<T>(useJdkDeflater: bool, write: impl FnOnce() -> T) -> T {
+    crate::gkl_bgzf::with_compression(crate::gkl_bgzf::Level::Launcher, useJdkDeflater, write)
 }

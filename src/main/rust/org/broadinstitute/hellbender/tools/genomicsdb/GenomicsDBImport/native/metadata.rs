@@ -1,12 +1,16 @@
 //! Native local metadata for new workspaces (GenomicsDB 1.5.5).
 //! A complete header and the interval list are checked before any output is created.
+use crate::sample_name_map::SampleNameMap;
+use rugatk_genomicsdb::loader::vcf2tiledb::PartitionDictionary;
+use ruhtsjdk::htsjdk::samtools::SAMSequenceDictionary;
 use ruhtsjdk::htsjdk::variant::{
     variantcontext::writer::VCFWriter,
     vcf::{VCFFileReader, VCFHeader, VCFMetadataLine, VCFReader, VCFUtils},
 };
 use std::{
+    borrow::Cow,
     collections::HashMap,
-    fs::{self, File, OpenOptions},
+    fs::{File, OpenOptions},
     io::{self, Write},
     path::Path,
 };
@@ -62,10 +66,14 @@ fn read_header(path: &str, feature_input: bool) -> io::Result<VCFHeader> {
     Ok(header)
 }
 
-fn check_index(path: &str, index: Option<&str>, bypass_feature_reader: bool) -> io::Result<()> {
-    if !path.is_ascii()
+fn check_index<'a>(
+    raw: &'a str, index: Option<&str>, bypass_feature_reader: bool,
+) -> io::Result<Cow<'a, str>> {
+    let local = crate::io_utils::getLocalPath(raw)?;
+    let path = local.as_ref();
+    if matches!(&local, Cow::Borrowed(_)) && (!path.is_ascii()
         || path.contains([':', '?', '#'])
-        || path.bytes().any(|c| c <= b' ' || c == b'%')
+        || path.bytes().any(|c| c <= b' ' || c == b'%'))
     {
         return Err(invalid(
             "Native file import requires a local path without URI escapes",
@@ -77,20 +85,22 @@ fn check_index(path: &str, index: Option<&str>, bypass_feature_reader: bool) -> 
         if path.to_ascii_lowercase().ends_with(".bcf") {
             return Err(invalid("Native GenomicsDBImport expects VCF input"));
         }
-        return Ok(());
+        return Ok(local);
     }
     if !path.to_ascii_lowercase().ends_with(".vcf.gz") {
         return Err(invalid(format!("Input variant files must be block compressed vcfs when using bypass-feature-reader, but {path} does not end with the standard file extension .vcf.gz")));
     }
-    let default = format!("{path}.tbi");
-    let name = index.unwrap_or(&default);
+    let index_path = match index {
+        Some(name) => crate::io_utils::getLocalPath(name)?,
+        None => Cow::Owned(format!("{path}.tbi")),
+    };
+    let name = index_path.as_ref();
     let file = File::open(name).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
-            let absolute = std::path::absolute(name).unwrap_or_else(|_| name.into());
-            invalid(format!(
-                "Couldn't read file file://{}. Error was: It doesn't exist.",
-                absolute.display()
-            ))
+            use ruhtsjdk::htsjdk::io::{HtsPath, IOPath};
+            let uri = HtsPath::new(name).map(|p| p.getURI().to_owned())
+                .unwrap_or_else(|_| name.to_owned());
+            invalid(format!("Couldn't read file {uri}. Error was: It doesn't exist."))
         } else {
             error
         }
@@ -98,89 +108,69 @@ fn check_index(path: &str, index: Option<&str>, bypass_feature_reader: bool) -> 
     if !file.metadata()?.is_file() {
         return Err(invalid(format!("Index path {name} is not a regular file")));
     }
-    Ok(())
-}
-
-fn add_sample(
-    names: &mut HashMap<String, String>,
-    name: &str,
-    path: &str,
-    from_map: bool,
-) -> io::Result<()> {
-    if name.is_empty() || name.trim_matches(|c: char| c <= ' ') != name || path.is_empty() {
-        return Err(invalid(format!("Bad input: Sample name {name} is not legal. Sample names must be non-empty and not contain leading or trailing whitespace")));
-    }
-    if let Some(previous) = names.insert(name.to_owned(), path.to_owned()) {
-        let reason = if from_map {
-            format!("Found two mappings for the same sample: {name}\n{path}\n{previous}")
-        } else {
-            format!("Duplicate sample: {name}. Sample was found in both {path} and {previous}.")
-        };
-        return Err(invalid(format!("Bad input: {reason}")));
-    }
-    Ok(())
+    Ok(local)
 }
 
 /// GenomicsDBImport.initializeHeaderAndSampleMappings. The -V path merges
 /// headers in argument order. A sample map takes its first header in Java
 /// TreeMap order, even if the input lines are deliberately unsorted.
 pub fn initialize_header_and_sample_mappings(source: Source<'_>) -> io::Result<HeaderMappings> {
-    initialize_mappings(source, true, Vec::new())
+    initialize_mappings(source, true, Vec::new()).map(|(mappings, _)| mappings)
 }
 
-pub(crate) fn initialize_mappings(
+struct MergedInputs {
+    samples: Vec<(String, String)>,
+    indices: HashMap<String, String>,
+    lines: Vec<VCFMetadataLine>,
+    dictionary: SAMSequenceDictionary,
+}
+
+fn merge_inputs(
     source: Source<'_>,
     bypass_feature_reader: bool,
     defaults: Vec<VCFMetadataLine>,
-) -> io::Result<HeaderMappings> {
-    let mut names = HashMap::new();
+) -> io::Result<MergedInputs> {
     let mut headers = Vec::new();
-    let mut override_header = None;
-    let mut indices = HashMap::new();
-    match source {
+    // SampleNameMap reports duplicate inputs with their original spelling.
+    // Keep decoded URI paths separately only until those checks are done.
+    let mut local_vcfs = HashMap::new();
+    let (names, override_header) = match source {
         Source::Variants(files) => {
+            let mut names = SampleNameMap::new();
+            headers.reserve(files.len());
             for path in files {
-                check_index(path, None, bypass_feature_reader)?;
-                let header = read_header(path, false)?;
+                let local = check_index(path, None, bypass_feature_reader)?;
+                let header = read_header(&local, false)?;
+                super::assertGVCFHasOnlyOneSample(
+                    path, header.getNGenotypeSamples(),
+                ).map_err(invalid)?;
                 let samples = header.getGenotypeSamples();
-                if samples.len() != 1 {
-                    return Err(invalid(format!("Input GVCF: {path} was expected to contain a single sample but actually contained {} samples.",samples.len())));
+                names.addSample(&samples[0], path)?;
+                if let Cow::Owned(local) = local {
+                    local_vcfs.insert(samples[0].to_owned(), local);
                 }
-                add_sample(&mut names, &samples[0], path, false)?;
                 headers.push(header);
             }
+            (names, None)
         }
         Source::SampleNameMap { path, header } => {
-            override_header = header;
-            let rows = fs::read_to_string(path)?
-                .replace("\r\n", "\n")
-                .replace('\r', "\n");
-            for line in rows.lines() {
-                let columns: Vec<_> = line.split('\t').collect();
-                if !matches!(columns.len(), 2 | 3) {
-                    return Err(invalid(format!("Bad input: Sample name map file must have 2 or 3 fields per line in the format:\nSample\tFile\nor:\nSample\tFile\tIndex\nbut found line: \"{line}\" with {} fields",columns.len())));
+            let names = SampleNameMap::loadWithSample(path, |sample, file, index| {
+                if let Cow::Owned(local) = check_index(file, index, bypass_feature_reader)? {
+                    local_vcfs.insert(sample.to_owned(), local);
                 }
-                let whitespace = |c: char| c <= ' ';
-                let sample = columns[0];
-                let file = columns[1].trim_matches(whitespace);
-                if sample.is_empty() || sample.trim_matches(whitespace) != sample || file.is_empty()
-                {
-                    return Err(invalid(format!("Bad input: Sample name map file must have lines in the format:\nSample\tFile\nor:\nSample\tFile\tIndex\n but found line: '{line}'\nValid sample names must be non-empty strings that cannot begin or end with whitespace and valid file names must be non-empty and not all whitespace")));
-                }
-                let index = columns.get(2).map(|v| v.trim_matches(whitespace));
-                if index == Some("") {
-                    return Err(invalid(format!("Bad input: Found a line in the sample name map file with an empty or all-whitespace value for the index:\n\"{line}\"")));
-                }
-                if let Some(index) = index {
-                    indices.insert(sample.to_owned(), index.to_owned());
-                }
-                add_sample(&mut names, sample, file, true)?;
-                check_index(file, index, bypass_feature_reader)?;
+                Ok(())
+            })?;
+            (names, header)
+        }
+    };
+    let (mut samples, indices) = names.intoSortedPaths();
+    if !local_vcfs.is_empty() {
+        for (sample, path) in &mut samples {
+            if let Some(local) = local_vcfs.remove(sample.as_str()) {
+                *path = local;
             }
         }
     }
-    let mut samples: Vec<_> = names.into_iter().collect();
-    samples.sort_unstable_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
     let first=samples.first().ok_or_else(||invalid("Bad input: At least 1 sample is required but none were found in the sample mapping file"))?;
     let mut lines = if headers.is_empty() {
         read_header(
@@ -192,10 +182,52 @@ pub(crate) fn initialize_mappings(
         VCFUtils::smartMergeHeaders(&mut headers, true).map_err(invalid)?
     };
     lines.extend(defaults);
-    let (dictionary, vid_map, standard_layout) =
-        vid_map::generate_vid_map_from_merged_header(&lines)?;
+    // Preserve complete SAM records, including the VCF assembly attribute.
+    // The VID format uses only their names and lengths.
+    let mut dictionary = SAMSequenceDictionary::new();
+    for line in &lines {
+        if let VCFMetadataLine::Contig(contig) = line {
+            dictionary.addSequence(contig.getSAMSequenceRecord().map_err(invalid)?)
+                .map_err(invalid)?;
+        }
+    }
+    if dictionary.isEmpty() {
+        return Err(invalid("The merged vcf header has no sequence dictionary. Please provide a header that contains a sequence dictionary."));
+    }
     if bypass_feature_reader && !indices.is_empty() {
         return Err(invalid("Indices were specified for some VCFs in the sample name map file, but --bypass-feature-reader was also specified. Specifying explicit indices is not supported when running with --bypass-feature-reader"));
+    }
+    Ok(MergedInputs { samples, indices, lines, dictionary })
+}
+
+pub(crate) fn input_dictionary(
+    source: Source<'_>, bypass_feature_reader: bool,
+) -> io::Result<SAMSequenceDictionary> {
+    // Interval-list export never starts the VID mapper or workspace writer.
+    Ok(merge_inputs(source, bypass_feature_reader, Vec::new())?.dictionary)
+}
+
+pub(crate) fn initialize_mappings(
+    source: Source<'_>,
+    bypass_feature_reader: bool,
+    defaults: Vec<VCFMetadataLine>,
+) -> io::Result<(HeaderMappings, SAMSequenceDictionary)> {
+    let MergedInputs { samples, mut indices, lines, dictionary: merged_dictionary } =
+        merge_inputs(source, bypass_feature_reader, defaults)?;
+    let dictionary = merged_dictionary.getSequences().iter().map(|record| {
+        let name = record.getSequenceName().ok_or_else(|| invalid("Missing sequence name"))?;
+        Ok((name.to_owned(), record.getSequenceLength()))
+    }).collect::<io::Result<Vec<_>>>()?;
+    let (vid_map, standard_layout) =
+        vid_map::generate_vid_map_from_merged_header(&lines, &dictionary)?;
+    if !indices.is_empty() {
+        for (sample, _) in &samples {
+            if let Some(index) = indices.get_mut(sample) {
+                if let Cow::Owned(local) = crate::io_utils::getLocalPath(index)? {
+                    *index = local;
+                }
+            }
+        }
     }
     let mut header = String::new();
     let merged = VCFHeader::fromMetaData(lines);
@@ -212,21 +244,26 @@ pub(crate) fn initialize_mappings(
             "Non-ASCII GenomicsDB metadata requires the original header writer",
         ));
     }
-    Ok(HeaderMappings {
+    Ok((HeaderMappings {
         dictionary,
         samples,
         indices,
         header,
         vid_map,
         standard_layout,
-    })
+    }, merged_dictionary))
 }
 
 // JsonFormat.printer().preservingProtoFieldNames() quotes int64 values.
 // Field order, repeated-field spacing and absence of a final newline matter.
 fn quoted(text: &str) -> String {
-    use std::fmt::Write;
     let mut out = String::with_capacity(text.len() + 2);
+    push_quoted(&mut out, text, "");
+    out
+}
+
+fn push_quoted(out: &mut String, text: &str, suffix: &str) {
+    use std::fmt::Write;
     out.push('"');
     for c in text.chars() {
         match c {
@@ -243,24 +280,27 @@ fn quoted(text: &str) -> String {
             c => out.push(c),
         }
     }
+    // Only the importer's fixed ASCII suffix is appended without escaping.
+    out.push_str(suffix);
     out.push('"');
-    out
 }
 
 fn callset_map(samples: &[(String, String)], streams: bool) -> String {
+    use std::fmt::Write;
     let mut json = String::from("{\n  \"callsets\": [");
     for (row, (sample, path)) in samples.iter().enumerate() {
-        let stream_name;
-        let path = if streams {
-            stream_name = format!("{sample}_stream");
-            &stream_name
-        } else {
-            path
-        };
         if row > 0 {
             json.push_str(", ")
         }
-        json.push_str(&format!("{{\n    \"sample_name\": {},\n    \"row_idx\": \"{row}\",\n    \"idx_in_file\": \"0\",\n    \"stream_name\": {}\n  }}",quoted(sample),quoted(path)));
+        json.push_str("{\n    \"sample_name\": ");
+        push_quoted(&mut json, sample, "");
+        write!(json, ",\n    \"row_idx\": \"{row}\",\n    \"idx_in_file\": \"0\",\n    \"stream_name\": ").unwrap();
+        if streams {
+            push_quoted(&mut json, sample, "_stream");
+        } else {
+            push_quoted(&mut json, path, "");
+        }
+        json.push_str("\n  }");
     }
     json.push_str("]\n}");
     json
@@ -313,17 +353,15 @@ impl HeaderMappings {
         {
             return Err(invalid("Invalid GenomicsDB import dimensions"));
         }
+        let dictionary = PartitionDictionary::for_intervals(&self.dictionary, input.intervals);
         let mut previous = None;
         for (contig, start, end) in input.intervals {
-            let (idx, (_, length)) = self
-                .dictionary
-                .iter()
-                .enumerate()
-                .find(|(_, c)| &c.0 == contig)
+            let (idx, length) = dictionary
+                .rank_and_length(contig)
                 .ok_or_else(|| invalid(format!("Unknown contig {contig}")))?;
             if *start < 1
                 || start > end
-                || end > length
+                || *end > length
                 || contig.contains(['$', '/', '\0'])
                 || previous.is_some_and(|p| p >= (idx, *start))
             {
@@ -360,7 +398,6 @@ impl HeaderMappings {
             intervals: input.intervals,
             partition_capacity: capacity,
         });
-        let json = callset_map(&self.samples, streams.is_some());
         // Workspace creation uses the absolute path, but the partition path
         // is the spelling from the CLI. TileDB stores it in __array_schema.tdb.
         {
@@ -373,9 +410,9 @@ impl HeaderMappings {
                     "Rust storage requires a new absolute local workspace without consolidation",
                 ));
             }
-            let plan = super::Plan::new(
+            let plan = super::Plan::new_with_dictionary(
                 input.workspace,
-                &self.dictionary,
+                &dictionary,
                 &input.intervals[0],
                 self.samples.len(),
             )?;
@@ -391,12 +428,13 @@ impl HeaderMappings {
             write_new(&ws.join("vcfheader.vcf"), &self.header)?;
             reader.iterateOverSamplesInBatches(
                 &plan,
-                &self.dictionary,
+                &dictionary,
                 input.max_intervals_in_parallel,
                 batch_size,
                 on_batch,
             )?;
         }
-        write_new(&ws.join("callset.json"), &json)
+        // Do not keep the entire callset JSON live alongside every batch.
+        write_new(&ws.join("callset.json"), &callset_map(&self.samples, streams.is_some()))
     }
 }

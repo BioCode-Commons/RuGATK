@@ -1,159 +1,63 @@
-//! NaturalLogUtils for the genotyping engine. Resolve transcendental
-//! operations in the same JDK as the caller.
-#![allow(non_snake_case)]
-use jni::{errors::Result, JNIEnv};
-pub(crate) fn unary(env: &mut JNIEnv, name: &str, a: f64) -> Result<f64> {
-    env.call_static_method("java/lang/Math", name, "(D)D", &[a.into()])?
-        .d()
-}
-pub fn log1mexp(env: &mut JNIEnv, a: f64) -> Result<f64> {
+//! Natural logarithms and normalization in the original evaluation order.
+
+use crate::genotype_math::jdk_log;
+
+/// Compute ln(1 - exp(a)) without cancellation near zero.
+pub fn log1mexp(a: f64, exp: fn(f64) -> f64) -> f64 {
     if a > 0.0 {
-        return Ok(f64::NAN);
+        return f64::NAN;
     }
     if a == 0.0 {
-        return Ok(f64::NEG_INFINITY);
+        return f64::NEG_INFINITY;
     }
-    static THRESHOLD: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
-    if THRESHOLD.get().is_none() {
-        let _ = THRESHOLD.set(unary(env, "log", 0.5)?);
-    }
-    if a < *THRESHOLD.get().expect("initialized log(0.5)") {
-        let x = unary(env, "exp", a)?;
-        unary(env, "log1p", -x)
+    if a < -std::f64::consts::LN_2 {
+        (-exp(a)).ln_1p()
     } else {
-        let x = unary(env, "expm1", a)?;
-        unary(env, "log", -x)
+        (-a.exp_m1()).ln()
     }
 }
 
-/// Bind the two JDK methods once for a training run. Keep the defining
-/// class alive in this JNI frame and never share an ID across JVMs.
-pub(crate) struct LogMethods<'j> {
-    class: jni::objects::AutoLocal<'j, jni::objects::JClass<'j>>,
-    log: jni::objects::JStaticMethodID,
-    exp: jni::objects::JStaticMethodID,
-}
-impl<'j> LogMethods<'j> {
-    pub(crate) fn new(env: &mut JNIEnv<'j>) -> Result<Self> {
-        let class = env.find_class("java/lang/Math")?;
-        let class = env.auto_local(class);
-        let log = env.get_static_method_id(&*class, "log", "(D)D")?;
-        let exp = env.get_static_method_id(&*class, "exp", "(D)D")?;
-        Ok(Self { class, log, exp })
-    }
-    pub(crate) fn apply(&self, env: &mut JNIEnv, name: &str, x: f64) -> Result<f64> {
-        use jni::signature::{Primitive, ReturnType};
-        let id = match name {
-            "exp" => self.exp,
-            "log" => self.log,
-            _ => return unary(env, name, x),
-        };
-        // SAFETY: both IDs above resolve (D)D on the retained Math class.
-        unsafe {
-            env.call_static_method_unchecked(
-                &*self.class,
-                id,
-                ReturnType::Primitive(Primitive::Double),
-                &[jni::sys::jvalue { d: x }],
-            )?
-            .d()
-        }
-    }
+/// Retain the first maximum and add shifted exponentials in encounter order.
+#[allow(non_snake_case)]
+pub fn logSumExp(logValues: &[f64]) -> crate::failure::HtsResult<f64> {
+    logSumExpWith(logValues, jdk_log)
 }
 
-/// In the natural-log variant the first maximum anchors the ordered sum.
-pub fn logSumExp(env: &mut JNIEnv, logValues: &[f64]) -> crate::reference_types::HtsResult<f64> {
-    logSumExpWith(logValues, |name, x| unary(env, name, x))
-}
-fn logSumExpWith(
-    logValues: &[f64],
-    mut apply: impl FnMut(&str, f64) -> Result<f64>,
-) -> crate::reference_types::HtsResult<f64> {
-    use crate::reference_types::Failure;
-    if logValues.is_empty() {
-        return Err(Failure(
-            3,
-            "java.lang.IllegalArgumentException: array may not be empty".into(),
-        ));
-    }
-    let mut maxElementIndex = 0;
-    for i in 1..logValues.len() {
-        if logValues[i] > logValues[maxElementIndex] {
-            maxElementIndex = i;
-        }
-    }
+#[allow(non_snake_case)]
+pub(crate) fn logSumExpWith(logValues: &[f64], natural_log: fn(f64) -> f64) -> crate::failure::HtsResult<f64> {
+    use rupicard_jdk::java::lang::math::exp_f64;
+    let maxElementIndex = crate::math_utils::maxElementIndex(logValues)?;
     let maxValue = logValues[maxElementIndex];
     if maxValue == f64::NEG_INFINITY {
         return Ok(maxValue);
     }
     let mut sum = 1.0;
-    for (i, &curVal) in logValues.iter().enumerate() {
-        if i != maxElementIndex && curVal != f64::NEG_INFINITY {
-            sum += apply("exp", curVal - maxValue)?;
+    for (i, &v) in logValues.iter().enumerate() {
+        if i != maxElementIndex && v != f64::NEG_INFINITY {
+            sum += exp_f64(v - maxValue);
         }
     }
     if !sum.is_finite() {
-        return Err(Failure(
-            3,
-            "java.lang.IllegalArgumentException: logValues must be non-infinite and non-NAN".into(),
+        return Err(crate::failure::Failure(
+            3, "java.lang.IllegalArgumentException: logValues must be non-infinite and non-NAN".into(),
         ));
     }
-    Ok(maxValue + if sum != 1.0 { apply("log", sum)? } else { 0.0 })
+    Ok(maxValue + if sum == 1.0 { 0.0 } else { natural_log(sum) })
 }
 
-/// In-place overload. The release subtracts every log sum before exponentiating.
-pub fn normalizeLog(
-    env: &mut JNIEnv,
-    array: &mut [f64],
-    takeLogOfOutput: bool,
-) -> crate::reference_types::HtsResult<()> {
-    normalizeLogWith(array, takeLogOfOutput, |name, x| unary(env, name, x))
-}
-pub(crate) fn normalizeLogWith(
-    array: &mut [f64],
-    takeLogOfOutput: bool,
-    mut apply: impl FnMut(&str, f64) -> Result<f64>,
-) -> crate::reference_types::HtsResult<()> {
-    let logSum = logSumExpWith(array, &mut apply)?;
-    for x in array.iter_mut() {
-        *x -= logSum;
-    }
-    if !takeLogOfOutput {
-        for x in array.iter_mut() {
-            *x = apply("exp", *x)?;
-        }
+#[allow(non_snake_case)]
+pub fn normalizeFromLogToLinearSpace(logValues: &mut [f64], log: fn(f64)->f64) -> crate::failure::HtsResult<()> {
+    let logSum = logSumExpWith(logValues, log)?;
+    for value in logValues {
+        *value = rupicard_jdk::java::lang::math::exp_f64(*value - logSum);
     }
     Ok(())
 }
 
-pub fn normalizeFromLogToLinearSpace(
-    env: &mut JNIEnv,
-    array: &mut [f64],
-) -> crate::reference_types::HtsResult<()> {
-    normalizeLog(env, array, false)
-}
-
-pub fn qualToLogErrorProb(env: &mut JNIEnv, qual: i8) -> Result<f64> {
-    static FACTOR: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
-    if FACTOR.get().is_none() {
-        let _ = FACTOR.set(-unary(env, "log", 10.0)? / 10.0);
-    }
-    Ok(qual as u8 as f64 * *FACTOR.get().expect("initialized PHRED factor"))
-}
-pub fn qualToLogProb(env: &mut JNIEnv, qual: i8) -> Result<f64> {
-    static VALUES: [std::sync::OnceLock<f64>; 255] = [const { std::sync::OnceLock::new() }; 255];
-    let Some(entry) = VALUES.get(qual as u8 as usize) else {
-        env.throw_new(
-            "java/lang/ArrayIndexOutOfBoundsException",
-            "Index 255 out of bounds for length 255",
-        )?;
-        return Err(jni::errors::Error::JavaException);
-    };
-    if let Some(value) = entry.get() {
-        return Ok(*value);
-    }
-    let error = qualToLogErrorProb(env, qual)?;
-    let result = log1mexp(env, error)?;
-    let _ = entry.set(result);
-    Ok(result)
+/// Two-log form. Its exponential uses FastMath instead of java.lang.Math.
+#[allow(non_snake_case)]
+pub fn logSumLog(a: f64, b: f64) -> f64 {
+    use commons_math::special::fast_exp_35 as fast_exp;
+    let (high, low) = if a > b { (a, b) } else { (b, a) };
+    high + jdk_log(1.0 + fast_exp(low - high))
 }

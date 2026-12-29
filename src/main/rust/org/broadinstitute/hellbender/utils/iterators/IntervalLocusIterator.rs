@@ -1,7 +1,7 @@
 //! One-base sharding of the supplied intervals, in input order.
 #![allow(non_snake_case)]
 use crate::{
-    reference_types::{Failure, HtsResult},
+    failure::{Failure, HtsResult},
     simple_interval::SimpleInterval,
 };
 use std::{ops::RangeInclusive, vec::IntoIter};

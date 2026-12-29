@@ -1,20 +1,19 @@
 //! Compare the ordered, merged intervals from two independent arguments.
 #![allow(non_snake_case)]
 use crate::{
-    command_line_program_native::withVerbosity,
+    command_line_program_native::runFileCommandWithSetup,
     failure::{Failure, HtsResult},
     genome_loc::GenomeLoc,
     interval_utils::equateIntervals,
     main_program::ToolUsage,
-    queryname_sam::{run_cli_with_usage, scalarGATKPath},
+    queryname_sam::{exception, scalarGATKPath},
     reference_context_native::ReferenceContext,
+    reference_input_argument_collection::ReferenceInputArgumentCollection,
     required_interval_argument_collection::collectionWithFiles,
+    required_reference_input_argument_collection::{RequiredReferenceInputArgumentCollection, REFERENCE},
     variant_walker::native::user,
 };
-use ruhtsjdk::htsjdk::{
-    io::{HtsPath, IOPath},
-    samtools::SAMSequenceDictionary,
-};
+use ruhtsjdk::htsjdk::samtools::SAMSequenceDictionary;
 use rupicard_barclay::argparser::command_line_argument_parser::{
     ArgumentSpec as Spec, ParsedArguments,
 };
@@ -23,13 +22,7 @@ use std::{ffi::OsStr, process::ExitCode};
 const OPTIONS: &[Spec<'static>] = &[
     Spec::new("L", "", false, false).required().suppress_file_expansion(),
     Spec::new("L2", "", false, false).required().suppress_file_expansion(),
-    Spec::new("reference", "R", false, false).required().taggable(),
-    Spec::new("tmp-dir", "", false, false).taggable(),
-    Spec::new("gatk-config-file", "", false, false),
-    Spec::new("QUIET", "", true, false),
-    Spec::new("verbosity", "", false, false),
-    Spec::new("use-jdk-deflater", "jdk-deflater", true, false),
-    Spec::new("use-jdk-inflater", "jdk-inflater", true, false),
+    REFERENCE.taggable(),
 ];
 
 fn getGenomeLocs(
@@ -59,18 +52,34 @@ fn getGenomeLocs(
     Ok(locations)
 }
 
-fn doWork(args: &ParsedArguments<'_>) -> HtsResult<()> {
-    let reference = scalarGATKPath(args, "reference").ok_or_else(|| {
-        ToolUsage::CompareIntervalLists.print_parse_error_usage();
-        Failure(1, "Argument reference was missing: Argument 'reference' is required".into())
-    })?;
-    let path = HtsPath::new(reference).map_err(user)?;
-    let reference = ReferenceContext::new(path.toPath().map_err(user)?)?;
+fn bind(args: &ParsedArguments<'_>) -> HtsResult<Option<RequiredReferenceInputArgumentCollection>> {
+    // Required presence is checked separately. A cleared reference reaches
+    // ReferenceFileSource only after successful command startup.
+    scalarGATKPath(args, "reference")
+        .map(|raw| RequiredReferenceInputArgumentCollection::new(Some(raw)))
+        .transpose()
+}
+
+fn doWork(
+    args: &ParsedArguments<'_>,
+    input: Option<RequiredReferenceInputArgumentCollection>,
+) -> HtsResult<()> {
+    let input = input.ok_or_else(|| exception(
+        "java.lang.IllegalArgumentException", "Null object is not allowed here.",
+    ))?;
+    let path = input.getReferencePath()?.expect("required reference");
+    let reference = ReferenceContext::new(path)?;
     let dictionary = reference.getSequenceDictionary()?.clone();
     reference.close()?;
 
-    let first = getGenomeLocs(args, &dictionary, args.get("L").expect("required L"))?;
-    let second = getGenomeLocs(args, &dictionary, args.get("L2").expect("required L2"))?;
+    // IntervalUtils.parseIntervalArguments checks each string at first use.
+    let intervals = |key: &str| {
+        let raw = args.get(key).filter(|&v| v != "null")
+            .ok_or_else(|| exception("java.lang.IllegalArgumentException", "arg is null"))?;
+        getGenomeLocs(args, &dictionary, raw)
+    };
+    let first = intervals("L")?;
+    let second = intervals("L2")?;
     let difference = equateIntervals(first, second, |loc| {
         if loc == GenomeLoc::UNMAPPED {
             return Ok("unmapped".to_owned());
@@ -94,9 +103,8 @@ fn doWork(args: &ParsedArguments<'_>) -> HtsResult<()> {
 }
 
 pub fn run_os(args: &[impl AsRef<OsStr>]) -> ExitCode {
-    run_cli_with_usage(
-        args, OPTIONS, crate::gkl_bgzf::Level::Writer, Some(ToolUsage::CompareIntervalLists),
-        |_| Ok(()),
-        |parsed, _, ()| withVerbosity(parsed.get("verbosity"), || doWork(parsed)),
+    runFileCommandWithSetup(
+        args, OPTIONS, ToolUsage::CompareIntervalLists, None,
+        bind, doWork,
     )
 }

@@ -1,242 +1,174 @@
-//! Combine run-length encoded rank sums using the default GATK histogram.
+//! AS_RankSumTest for genotyping gVCFs, where every raw data field is
+//! already a run-length encoded histogram with a 0.1-wide bin.
 #![allow(non_snake_case)]
-pub use crate::histogram::Histogram;
 use crate::{
-    allele_specific_annotation_data::{check_reference, decimal},
-    annotation_values::{empty_map, put, string_key},
-    instance_method::invoke,
-    reference_types::{text, Failure, HtsResult},
+    annotation_utils_native::formatThreeDecimals,
+    as_base_quality_rank_sum_test as base,
+    as_mapping_quality_rank_sum_test as mapping,
+    as_read_pos_rank_sum_test as position,
+    failure::{Failure, HtsResult},
+    histogram::Histogram,
 };
-use crate::{
-    allele_specific_annotation_data::{fields, parse_double, parse_int, RawData},
-    allele_subsetting_utils::MappingError,
-};
-use jni::{
-    errors::Error,
-    objects::{JObject, JString},
-    JNIEnv,
-};
+use ruhtsjdk::htsjdk::variant::variantcontext::{Allele, VariantContext};
+use rupicard_jdk::java::lang::{double, integer, j_str::JStr};
 
-fn accumulate(
-    env: &mut JNIEnv,
-    value: &str,
-    histograms: &mut [Histogram],
-    mut target: impl FnMut(&mut JNIEnv, usize) -> jni::errors::Result<Option<usize>>,
-) -> Result<(), MappingError> {
-    if value.is_empty() {
-        env.throw_new(
-            "java/lang/StringIndexOutOfBoundsException",
-            "Index 0 out of bounds for length 0",
-        )?;
-        return Err(Error::JavaException.into());
-    }
-    let unwrapped;
-    let raw = if value.starts_with('[') {
-        if value.len() == 1 {
-            env.throw_new(
-                "java/lang/StringIndexOutOfBoundsException",
-                "begin 1, end 0, length 1",
-            )?;
-            return Err(Error::JavaException.into());
+#[derive(Clone, Copy)]
+pub(crate) enum Test {
+    BaseQuality,
+    MappingQuality,
+    ReadPos,
+}
+
+impl Test {
+    pub(crate) fn getKeyNames(self) -> &'static [&'static str] {
+        match self {
+            Self::BaseQuality => base::getKeyNames(),
+            Self::MappingQuality => mapping::getKeyNames(),
+            Self::ReadPos => position::getKeyNames(),
         }
-        unwrapped = value
-            .chars()
-            .skip(1)
-            .take(value.chars().count().saturating_sub(2))
-            .collect::<String>();
-        &unwrapped
-    } else {
-        value
-    };
-    for (i, s) in fields(raw, '|').into_iter().enumerate() {
-        let pos = target(env, i)?;
-        // Parse dropped alleles too, preserving validation failures.
+    }
+
+    pub(crate) fn getPrimaryRawKey(self) -> &'static str {
+        match self {
+            Self::BaseQuality => base::getPrimaryRawKey(),
+            Self::MappingQuality => mapping::getPrimaryRawKey(),
+            Self::ReadPos => position::getPrimaryRawKey(),
+        }
+    }
+
+    pub(crate) fn descriptions(self) -> (&'static str, &'static str) {
+        match self {
+            Self::BaseQuality => (base::DESCRIPTION, base::RAW_DESCRIPTION),
+            Self::MappingQuality => (mapping::DESCRIPTION, mapping::RAW_DESCRIPTION),
+            Self::ReadPos => (position::DESCRIPTION, position::RAW_DESCRIPTION),
+        }
+    }
+}
+
+fn error(reason: impl ToString) -> Failure {
+    Failure(3, reason.to_string())
+}
+
+fn parseRawDataString(
+    row: &[Allele],
+    raw: &str,
+    targets: &[Allele],
+    histograms: &mut [Histogram],
+) -> HtsResult<()> {
+    if raw.is_empty() {
+        return Err(error("java.lang.StringIndexOutOfBoundsException: Index 0 out of bounds for length 0"));
+    }
+    let raw = raw.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(raw);
+    // Java String.split removes trailing empty strings. Keep the reference
+    // placeholder and interior empty fields aligned to the source alleles.
+    for (i, values) in raw.trim_end_matches('|').split('|').enumerate() {
+        let allele = row.get(i).ok_or_else(|| error(format!(
+            "java.lang.IndexOutOfBoundsException: Index {i} out of bounds for length {}", row.len()
+        )))?;
+        if values.is_empty() {
+            continue;
+        }
         let mut discarded = Histogram::default();
-        let histogram = match pos {
-            Some(k) => &mut histograms[k],
+        // Adding counts directly to a target bin is the same wrapping
+        // integer sum as merging per-row histograms. Parse dropped alleles
+        // too so they cannot bypass data validation.
+        let h = match targets.iter().position(|target| target == allele) {
+            Some(j) => &mut histograms[j],
             None => &mut discarded,
         };
-        let entries = fields(s, ',');
-        for j in (0..entries.len()).step_by(2) {
-            if entries[j].is_empty() {
-                continue;
+        let mut fields = values.trim_end_matches(',').split(',');
+        let mut index = 1;
+        while let Some(raw_value) = fields.next() {
+            let count = fields.next();
+            if !raw_value.is_empty() {
+                let text = raw_value.trim_matches(|c| c <= ' ');
+                let value = double::parseDouble(&JStr::from(text)).map_err(error)?;
+                if !value.is_nan() {
+                    let count = count.ok_or_else(|| error(format!(
+                        "java.lang.ArrayIndexOutOfBoundsException: Index {index} out of bounds for length {index}"
+                    )))?;
+                    if !count.is_empty() {
+                        let count = count.trim_matches(|c| c <= ' ');
+                        let n = integer::parseInt(&JStr::from(count)).map_err(error)?;
+                        h.addValue(value, n)?;
+                    }
+                }
             }
-            let value = parse_double(env, entries[j])?;
-            if value.is_nan() {
-                continue;
-            }
-            let Some(count) = entries.get(j + 1) else {
-                env.throw_new(
-                    "java/lang/ArrayIndexOutOfBoundsException",
-                    format!("Index {} out of bounds for length {}", j + 1, entries.len()),
-                )?;
-                return Err(Error::JavaException.into());
-            };
-            if !count.is_empty() {
-                let n = parse_int(env, count)?;
-                histogram.addValue(value, n).map_err(|e| MappingError::Java(e.1))?;
-            }
+            index += 2;
         }
     }
     Ok(())
 }
-pub(crate) fn combineRawData(env: &mut JNIEnv, data: &RawData) -> Result<String, MappingError> {
-    let mut histograms = vec![Histogram::default(); data.count];
-    for row in &data.rows {
-        accumulate(env, &row.value, &mut histograms, |env, i| {
-            row.target(env, i)
-        })?;
-    }
-    let mut out = String::new();
-    for (i, h) in histograms.iter().enumerate() {
-        if i == data.reference {
-            continue;
-        }
-        if i != 0 {
-            out.push('|')
-        }
-        if !h.isEmpty() {
-            h.encode(&mut out).map_err(|e| MappingError::Java(e.1))?;
-        }
-    }
-    Ok(out)
-}
 
-/// The original alleles are all initialized, even when split() omits trailing empty fields.
-pub fn parseRawDataString(
-    env: &mut JNIEnv,
-    value: &str,
-    count: usize,
-) -> HtsResult<Vec<Histogram>> {
-    let mut data = vec![Histogram::default(); count];
-    accumulate(env, value, &mut data, |env, i| {
-        if i >= count {
-            env.throw_new(
-                "java/lang/IndexOutOfBoundsException",
-                format!("Index {i} out of bounds for length {count}"),
-            )?;
-            return Err(Error::JavaException);
-        }
-        Ok(Some(i))
-    })
-    .map_err(|e| match e {
-        MappingError::Jni(e) => e.into(),
-        MappingError::Java(msg) => Failure(3, msg),
-        MappingError::UserException(msg) => Failure(2, msg),
-        MappingError::BadInput(failure) => failure,
-    })?;
-    Ok(data)
-}
-
-pub(crate) fn annotateRawData<'j>(env: &mut JNIEnv<'j>) -> HtsResult<JObject<'j>> {
-    Ok(empty_map(env)?)
-}
-
-fn makeReducedAnnotationString(
-    env: &mut JNIEnv,
-    alleles: &JObject,
-    original: &JObject,
-    medians: &[Option<f64>],
-) -> HtsResult<(String, Vec<usize>)> {
-    let size = invoke!(env, alleles, "size", "()I", &[])?.i()?;
-    let mut result = String::new();
-    let mut projected = Vec::new();
-    for i in 1..size {
-        if !result.is_empty() {
-            result.push(',');
-        }
-        let alt = invoke!(env, alleles, "get", "(I)Ljava/lang/Object;", &[i.into()])?.l()?;
-        let alt = env.auto_local(alt);
-        let index = invoke!(
-            env,
-            original,
-            "indexOf",
-            "(Ljava/lang/Object;)I",
-            &[(&*alt).into()]
-        )?
-        .i()? as usize;
-        projected.push(index);
-        match medians.get(index) {
-            Some(Some(value)) => result.push_str(&decimal(env, "%.3f", *value)?),
-            Some(None) => result.push('.'),
-            None => {
-                let name = env.with_local_frame(4, |env| text(env, &alt, "getDisplayString"))?;
-                crate::logging_utils::log(env,"org.broadinstitute.hellbender.tools.walkers.annotator.allelespecific.AS_RankSumTest","warn",&format!("VC allele not found in annotation alleles -- maybe there was trimming?  Allele {name} will be marked as missing."))?;
-                result.push('.');
+fn makeCombinedAnnotationString(
+    alleles: &[Allele],
+    mut lookup: impl FnMut(&Allele) -> Option<usize>,
+    histograms: &[Histogram],
+) -> HtsResult<String> {
+    let mut output = String::new();
+    for (i, a) in alleles.iter().enumerate() {
+        if !a.isReference() {
+            if i > 0 {
+                output.push('|');
+            }
+            let n = lookup(a).ok_or_else(|| error("java.lang.NullPointerException"))?;
+            if !histograms[n].isEmpty() {
+                histograms[n].encode(&mut output)?;
             }
         }
     }
-    Ok((result, projected))
+    Ok(output)
 }
 
-fn makeCombinedAnnotationString(
-    projected: &[usize],
-    data: &[Histogram],
+pub(crate) fn combineRawData<'a>(
+    targets: &[Allele],
+    rows: impl IntoIterator<Item = (&'a [Allele], &'a str)>,
 ) -> HtsResult<String> {
-    let mut result = String::new();
-    for &i in projected {
-        result.push('|');
-        // The original subsequently dereferences the missing histogram after warning.
-        let histogram=data.get(i).ok_or_else(||Failure(3,"java.lang.NullPointerException: Cannot invoke \"org.broadinstitute.hellbender.utils.Histogram.isEmpty()\" because \"alleleValue\" is null".into()))?;
-        if !histogram.isEmpty() {
-            histogram.encode(&mut result)?;
+    let mut histograms = vec![Histogram::default(); targets.len()];
+    for (alleles, raw) in rows {
+        parseRawDataString(alleles, raw, targets, &mut histograms)?;
+    }
+    makeCombinedAnnotationString(
+        targets, |a| targets.iter().position(|v| v == a), &histograms,
+    )
+}
+
+pub(crate) fn finalizeRawData(
+    test: Test,
+    vc: &VariantContext,
+    originalVC: &VariantContext,
+    warn: &mut impl FnMut(&str),
+) -> HtsResult<Option<(String, String)>> {
+    let key = test.getPrimaryRawKey();
+    if !vc.hasAttribute(key) {
+        return Ok(None);
+    }
+    let Some(raw) = vc.getAttributeAsString(key, "") else {
+        return Ok(None);
+    };
+    let original = originalVC.getAlleles();
+    let mut histograms = vec![Histogram::default(); original.len()];
+    parseRawDataString(original, &raw, original, &mut histograms)?;
+    if original.len() <= 1 {
+        return Ok(None);
+    }
+    let lookup = |a: &Allele| original.iter().position(|v| v == a);
+    let mut output = String::new();
+    for a in vc.getAlternateAlleles() {
+        if !output.is_empty() {
+            output.push(',');
+        }
+        let index = lookup(a);
+        if index.is_none() {
+            warn(&format!(
+                "VC allele not found in annotation alleles -- maybe there was trimming?  Allele {} will be marked as missing.",
+                a.getDisplayString()
+            ));
+        }
+        match index.and_then(|i| histograms[i].median()) {
+            Some(value) => output.push_str(&formatThreeDecimals(value)),
+            None => output.push('.'),
         }
     }
-    Ok(result)
-}
-
-pub fn finalizeRawData<'j>(
-    env: &mut JNIEnv<'j>,
-    vc: &JObject,
-    originalVC: &JObject,
-    rawKey: &str,
-    key: &str,
-) -> HtsResult<JObject<'j>> {
-    env.with_local_frame_returning_local(18, |env| {
-        let result = env.new_object("java/util/HashMap", "()V", &[])?;
-        let primary = string_key(env, rawKey)?;
-        if !invoke!(
-            env,
-            vc,
-            "hasAttribute",
-            "(Ljava/lang/String;)Z",
-            &[(&primary).into()]
-        )?
-        .z()?
-        {
-            return Ok(result);
-        }
-        let value = invoke!(
-            env,
-            vc,
-            "getAttributeAsString",
-            "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
-            &[(&primary).into(), (&JObject::null()).into()]
-        )?
-        .l()?;
-        if value.is_null() {
-            return Ok(result);
-        }
-        let value: String = env.get_string(<&JString>::from(&value))?.into();
-        let original = invoke!(env, originalVC, "getAlleles", "()Ljava/util/List;", &[])?.l()?;
-        check_reference(env, &original)?;
-        let n = invoke!(env, &original, "size", "()I", &[])?.i()? as usize;
-        let data = parseRawDataString(env, &value, n)?;
-        if n == 1 {
-            return Ok(result);
-        }
-        let mut medians = vec![None; n];
-        // HTSJDK VariantContext puts the reference allele at index zero.
-        for i in 1..n {
-            medians[i] = data[i].median();
-        }
-        let alleles = invoke!(env, vc, "getAlleles", "()Ljava/util/List;", &[])?.l()?;
-        let (reduced, projected) = makeReducedAnnotationString(env, &alleles, &original, &medians)?;
-        let reduced = env.new_string(reduced)?;
-        put(env, &result, key, &reduced)?;
-        let combined = makeCombinedAnnotationString(&projected, &data)?;
-        let combined = env.new_string(combined)?;
-        put(env, &result, rawKey, &combined)?;
-        Ok(result)
-    })
+    Ok(Some((output, makeCombinedAnnotationString(vc.getAlleles(), lookup, &histograms)?)))
 }

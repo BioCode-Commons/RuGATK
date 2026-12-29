@@ -11,7 +11,6 @@ pub fn isArtifact(numPassingAltAlleles: i64, numAltAllelesThreshold: i32) -> boo
     numPassingAltAlleles > i64::from(numAltAllelesThreshold)
 }
 
-#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
 pub mod native {
     use crate::mutect2_filtering_engine_native::Mutect2FilteringEngine as Engine;
     use crate::{

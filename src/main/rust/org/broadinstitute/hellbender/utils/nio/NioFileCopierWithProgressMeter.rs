@@ -2,8 +2,10 @@
 //! also supplies a stream and the expected length for a fixed public object.
 #![allow(non_snake_case)]
 
-use crate::failure::{DetailedFailure, Failure, HtsResult};
+use crate::failure::{Failure, HtsResult};
+use crate::gatk_exception::GATK_EXCEPTION;
 use crate::nio_file_copier_with_progress_meter_results::NioFileCopierWithProgressMeterResults;
+use crate::user_exception::{UserException, COULD_NOT_CREATE_OUTPUT_FILE};
 use ruhtsjdk::htsjdk::samtools::util::DateParser;
 use rupicard_jdk::java::{io::file, util::date};
 use sha2::{Digest, Sha256};
@@ -17,7 +19,6 @@ use std::{
 
 const BUFFER_SIZE_BYTES: usize = 1024 * 1024;
 const COPY_SPEED_HISTORY_SIZE: usize = 10;
-const EXCEPTIONS: &str = "org.broadinstitute.hellbender.exceptions";
 const LOGGER: &str = "NioFileCopierWithProgressMeter";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -80,15 +81,6 @@ fn ioFailure(e: io::Error) -> Failure {
 
 fn uri(path: &Path) -> String {
     file::path_uri(path).expect("copier paths are already absolute")
-}
-
-fn userError(kind: &str, message: String, cause: Option<String>) -> Failure {
-    let mut detail = format!("{EXCEPTIONS}.UserException{kind}: {message}");
-    if let Some(cause) = cause {
-        detail.push_str("\nCaused by: ");
-        detail.push_str(&cause);
-    }
-    DetailedFailure(2, message, Some(detail))
 }
 
 impl NioFileCopierWithProgressMeter {
@@ -348,7 +340,10 @@ impl NioFileCopierWithProgressMeter {
         } else {
             format!("java.io.IOException: {reason}")
         };
-        userError("", format!("Could not copy file: {} -> {}", self.sourceUri(), uri(&self.dest)), Some(cause))
+        UserException::with_cause(
+            format!("Could not copy file: {} -> {}", self.sourceUri(), uri(&self.dest)),
+            &cause,
+        )
     }
 
     fn doCopy(&mut self) -> HtsResult<()> {
@@ -406,15 +401,17 @@ impl NioFileCopierWithProgressMeter {
     pub fn initiateCopy(&mut self) -> HtsResult<NioFileCopierWithProgressMeterResults> {
         if self.copyComplete {
             return Err(Failure(1, format!(
-                "{EXCEPTIONS}.GATKException: Attempted multiple file copies.  NioFileCopierWithProgressMeter can copy a file only once!"
+                "{GATK_EXCEPTION}: Attempted multiple file copies.  NioFileCopierWithProgressMeter can copy a file only once!"
             )));
         }
         if self.dest.exists() {
             if !self.isOverwriteExisting() {
-                return Err(userError("$CouldNotCreateOutputFile", format!(
-                    "Couldn't write file {} because Download aborted!  Output data sources file already exists!",
-                    uri(&self.dest)
-                ), None));
+                let mut error = UserException::CouldNotCreateOutputFile(
+                    uri(&self.dest),
+                    "Download aborted!  Output data sources file already exists!",
+                );
+                error.2 = Some(format!("{COULD_NOT_CREATE_OUTPUT_FILE}: {error}"));
+                return Err(error);
             }
             if self.warnEnabled() {
                 eprintln!("WARN  {LOGGER} - Destination already exists.  Overwriting file at location: {}", uri(&self.dest));

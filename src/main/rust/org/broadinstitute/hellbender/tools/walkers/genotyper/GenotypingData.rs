@@ -1,7 +1,4 @@
 //! A ploidy model and its ordered per-read allele likelihoods.
-#![allow(non_snake_case)]
-#[cfg(feature = "htsjdk-jni")]
-use crate::allele_likelihoods::{GenotypingLikelihoods, MarginalizedLikelihoods};
 use crate::allele_list::AlleleRef;
 use crate::{
     allele_list::{invalid, AlleleList},
@@ -27,68 +24,24 @@ pub(crate) fn sampleError(e: SampleListError) -> Failure {
 #[derive(Clone, Copy)]
 pub struct SampleMatrix<'a> {
     pub values: &'a [Vec<f64>],
-    #[cfg(feature = "htsjdk-jni")]
-    pub evidence: &'a [usize],
-    #[cfg(feature = "jvm-free")]
     pub evidenceCount: usize,
 }
 pub trait ReadLikelihoods: AlleleList {
     fn sampleCount(&self) -> usize;
     fn sampleMatrix(&self, index: usize) -> SampleMatrix<'_>;
 }
-#[cfg(feature = "htsjdk-jni")]
-impl AlleleList for GenotypingLikelihoods<'_> {
-    fn asListOfAlleles(&self) -> &[AlleleRef] {
-        &self.alleles
-    }
-}
-#[cfg(feature = "htsjdk-jni")]
-impl ReadLikelihoods for GenotypingLikelihoods<'_> {
-    fn sampleCount(&self) -> usize {
-        self.samples.len()
-    }
-    fn sampleMatrix(&self, index: usize) -> SampleMatrix<'_> {
-        let s = &self.samples[index];
-        SampleMatrix {
-            values: s.valuesByAllele(),
-            evidence: s.sampleEvidence(),
-        }
-    }
-}
-#[cfg(feature = "htsjdk-jni")]
-impl AlleleList for MarginalizedLikelihoods<'_> {
-    fn asListOfAlleles(&self) -> &[AlleleRef] {
-        &self.alleles
-    }
-}
-#[cfg(feature = "htsjdk-jni")]
-impl ReadLikelihoods for MarginalizedLikelihoods<'_> {
-    fn sampleCount(&self) -> usize {
-        self.samples.len()
-    }
-    fn sampleMatrix(&self, index: usize) -> SampleMatrix<'_> {
-        let s = &self.samples[index];
-        SampleMatrix {
-            values: &s.values,
-            evidence: &s.evidence,
-        }
-    }
-}
 
 /// Immutable view of the active evidence widths in the same sample order
 /// as the read-likelihood collection. The per-read values are not copied.
-#[cfg(feature = "jvm-free")]
 pub struct BorrowedReadLikelihoods<'a> {
     pub alleles: &'a [AlleleRef],
     pub matrices: &'a [SampleMatrix<'a>],
 }
-#[cfg(feature = "jvm-free")]
 impl AlleleList for BorrowedReadLikelihoods<'_> {
     fn asListOfAlleles(&self) -> &[AlleleRef] {
         self.alleles
     }
 }
-#[cfg(feature = "jvm-free")]
 impl ReadLikelihoods for BorrowedReadLikelihoods<'_> {
     fn sampleCount(&self) -> usize {
         self.matrices.len()

@@ -1,6 +1,6 @@
-//! x86-64 GNU/Linux ABI of the two compression libraries in GATK 4.7.0.0.
-//! Resolve functions only after checking the release digest. Library handles
-//! live as long as the thread's encoders. No JVM, JNI objects or C build shim.
+//! The x86-64 GNU/Linux GKL adapter checks the release digest before
+//! resolving symbols. The HTSJDK encoder uses the statically linked
+//! libdeflate C API already used by RuHTSJDK.
 use super::{Level, SAMJDK_COMPRESSION_LEVEL};
 use ruhtsjdk::htsjdk::samtools::util::BlockCompressedOutputStream;
 use std::{
@@ -281,37 +281,24 @@ impl Gkl {
 #[cfg(feature = "htsjdk-libdeflate")]
 mod hts {
     use super::*;
-    type Alloc = unsafe extern "C" fn(c_int) -> *mut c_void;
-    type Free = unsafe extern "C" fn(*mut c_void);
-    type Raw = unsafe extern "C" fn(*mut c_void, *const u8, usize, *mut u8, usize) -> usize;
+    use libdeflate_sys::{
+        libdeflate_alloc_compressor, libdeflate_compressor, libdeflate_deflate_compress,
+        libdeflate_free_compressor,
+    };
 
     pub(super) struct Encoder {
-        allocate: Alloc,
-        free: Free,
-        raw: Raw,
-        current: Option<(i32, NonNull<c_void>)>,
-        _library: Library,
+        current: Option<(i32, NonNull<libdeflate_compressor>)>,
     }
 
     impl Encoder {
-        pub(super) fn new() -> io::Result<Self> {
-            let lib = Library::open(
-                "libjlibdeflate.so",
-                "3d23f7857031f32b592e4b49bb1435e39f81d9f4f937ab83f015f0c546712deb",
-            )?;
-            Ok(Self {
-                allocate: function!(lib, c"libdeflate_alloc_compressor", Alloc),
-                free: function!(lib, c"libdeflate_free_compressor", Free),
-                raw: function!(lib, c"libdeflate_deflate_compress", Raw),
-                current: None,
-                _library: lib,
-            })
+        pub(super) const fn new() -> Self {
+            Self { current: None }
         }
 
         fn release(&mut self) {
             if let Some((_, p)) = self.current.take() {
-                // SAFETY: this allocation belongs to the pinned library, which is still loaded.
-                unsafe { (self.free)(p.as_ptr()) };
+                // SAFETY: take removes the only owner before freeing the compressor.
+                unsafe { libdeflate_free_compressor(p.as_ptr()) };
             }
         }
 
@@ -326,19 +313,20 @@ mod hts {
                 _ => {
                     self.release();
                     // SAFETY: the level was validated by the caller.
-                    let p = NonNull::new(unsafe { (self.allocate)(level) })
+                    let p = NonNull::new(unsafe { libdeflate_alloc_compressor(level) })
                         .ok_or_else(|| io::Error::other("BGZF deflate failed"))?;
                     self.current = Some((level, p));
                     p
                 }
             };
+            // A zero return tells the BGZF writer to emit a stored block.
             // SAFETY: exclusive compressor and disjoint slices with exact capacities.
             Ok(unsafe {
-                (self.raw)(
+                libdeflate_deflate_compress(
                     p.as_ptr(),
-                    src.as_ptr(),
+                    src.as_ptr().cast(),
                     src.len(),
-                    dst.as_mut_ptr(),
+                    dst.as_mut_ptr().cast(),
                     dst.len(),
                 )
             })
@@ -355,7 +343,7 @@ mod hts {
 thread_local! {
     static CTX: RefCell<Option<Gkl>> = const { RefCell::new(None) };
     #[cfg(feature = "htsjdk-libdeflate")]
-    static HTSJDK: RefCell<Option<hts::Encoder>> = const { RefCell::new(None) };
+    static HTSJDK: RefCell<hts::Encoder> = const { RefCell::new(hts::Encoder::new()) };
 }
 
 fn encode<const HTS: bool>(level: i32, src: &[u8], dst: &mut [u8]) -> io::Result<usize> {
@@ -366,12 +354,7 @@ fn encode<const HTS: bool>(level: i32, src: &[u8], dst: &mut [u8]) -> io::Result
         #[cfg(not(feature = "htsjdk-libdeflate"))]
         return Err(io::Error::other("HTSJDK encoder unavailable"));
         #[cfg(feature = "htsjdk-libdeflate")]
-        HTSJDK.with_borrow_mut(|slot| {
-            if slot.is_none() {
-                *slot = Some(hts::Encoder::new()?);
-            }
-            slot.as_mut().expect("initialized").encode(level, src, dst)
-        })?
+        HTSJDK.with_borrow_mut(|encoder| encoder.encode(level, src, dst))?
     } else {
         CTX.with_borrow_mut(|slot| {
             if slot.is_none() {

@@ -4,9 +4,6 @@ use std::{
     cell::{Cell, RefCell},
     rc::Rc,
 };
-#[cfg(feature = "htsjdk-jni")]
-use crate::haplotype::Haplotype;
-#[cfg(not(feature = "htsjdk-jni"))]
 use crate::haplotype_native::Haplotype;
 pub type SharedHaplotype = Rc<RefCell<Haplotype>>;
 pub type SharedHaplotypes = Rc<RefCell<Vec<SharedHaplotype>>>;

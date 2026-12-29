@@ -1,77 +1,55 @@
-//! File and memory-backed sources for reference windows.
+//! Indexed FASTA and in-memory interval queries.
 #![allow(non_snake_case)]
 use crate::{
     byte_array_iterator::ByteArrayIterator,
-    reference_file_source::ReferenceFileSource,
-    reference_memory_source::ReferenceMemorySource,
-    reference_types::{Failure, HtsResult},
+    failure::{Failure, HtsResult},
+    reference_file_source_native::ReferenceFileSource,
     simple_interval::SimpleInterval,
-    utils_reference_bases::ReferenceBases,
 };
-use jni::{
-    objects::{JByteArray, JObject},
-    JNIEnv,
-};
+use ruhtsjdk::htsjdk::samtools::{reference::ReferenceSequence, SAMSequenceDictionary};
+use std::path::Path;
+
+pub fn ofPath(path: impl AsRef<Path>) -> HtsResult<ReferenceFileSource> {
+    ReferenceFileSource::new(path)
+}
 
 pub fn of(
-    env: &mut JNIEnv,
-    path: &JObject,
-    preserveAmbiguityCodesAndCapitalization: bool,
+    path: impl AsRef<Path>, preserveAmbiguityCodesAndCapitalization: bool,
 ) -> HtsResult<ReferenceFileSource> {
-    ReferenceFileSource::new(env, path, preserveAmbiguityCodesAndCapitalization)
+    ReferenceFileSource::withPreservedBases(path, preserveAmbiguityCodesAndCapitalization)
 }
-pub fn ofBases(
-    env: &JNIEnv,
-    bases: ReferenceBases,
-    dict: &JObject,
-) -> HtsResult<ReferenceMemorySource> {
-    ReferenceMemorySource::new(env, bases, dict)
+
+pub fn ofBases<'a>(
+    bases: crate::utils_reference_bases_native::ReferenceBases<'a, &'a [u8]>,
+    dictionary: &'a SAMSequenceDictionary,
+) -> crate::reference_memory_source_native::ReferenceMemorySource<'a> {
+    crate::reference_memory_source_native::ReferenceMemorySource::new(bases, dictionary)
 }
 
 pub trait ReferenceDataSource {
-    fn queryAndPrefetch<'j>(
-        &mut self,
-        env: &mut JNIEnv<'j>,
-        contig: &str,
-        start: i64,
-        stop: i64,
-    ) -> HtsResult<JObject<'j>>;
-    fn queryAndPrefetchInterval<'j>(
-        &mut self,
-        env: &mut JNIEnv<'j>,
-        interval: &SimpleInterval,
-    ) -> HtsResult<JObject<'j>> {
+    fn queryAndPrefetch(
+        &mut self, contig: &str, start: i64, stop: i64,
+    ) -> HtsResult<ReferenceSequence>;
+
+    fn queryAndPrefetchInterval(&mut self, interval: &SimpleInterval) -> HtsResult<ReferenceSequence> {
         self.queryAndPrefetch(
-            env,
             interval.getContig(),
-            i64::from(interval.getStart()),
-            i64::from(interval.getEnd()),
+            interval.getStart().into(),
+            interval.getEnd().into(),
         )
     }
-    fn query<'j>(
-        &mut self,
-        env: &mut JNIEnv<'j>,
-        interval: &SimpleInterval,
-    ) -> HtsResult<ByteArrayIterator<'j>> {
-        let bases = prefetchBases(env, self, interval)?;
-        ByteArrayIterator::new(env, bases)
+
+    fn query(&mut self, interval: &SimpleInterval) -> HtsResult<ByteArrayIterator<'_>> {
+        ByteArrayIterator::prefetched(self.queryAndPrefetchInterval(interval)?)
     }
-    fn getSequenceDictionary<'j>(&self, env: &mut JNIEnv<'j>) -> HtsResult<JObject<'j>>;
-    fn close(&self, _env: &mut JNIEnv) -> HtsResult<()> {
+
+    fn getSequenceDictionary(&self) -> HtsResult<&SAMSequenceDictionary>;
+
+    fn iterator(&self) -> HtsResult<ByteArrayIterator<'_>> {
+        Err(Failure(3, "java.lang.UnsupportedOperationException: Iteration over entire reference not yet implemented".into()))
+    }
+
+    fn close(self) -> HtsResult<()> where Self: Sized {
         Ok(())
     }
-    fn iterator(&self) -> HtsResult<ByteArrayIterator<'_>> {
-        Err(Failure(3,"java.lang.UnsupportedOperationException: Iteration over entire reference not yet implemented".into()))
-    }
-}
-pub(crate) fn prefetchBases<'j>(
-    env: &mut JNIEnv<'j>,
-    src: &mut (impl ReferenceDataSource + ?Sized),
-    interval: &SimpleInterval,
-) -> HtsResult<JByteArray<'j>> {
-    let bases = env.with_local_frame_returning_local(24, |env| -> HtsResult<_> {
-        let seq = src.queryAndPrefetchInterval(env, interval)?;
-        Ok(env.call_method(seq, "getBases", "()[B", &[])?.l()?)
-    })?;
-    Ok(bases.into())
 }

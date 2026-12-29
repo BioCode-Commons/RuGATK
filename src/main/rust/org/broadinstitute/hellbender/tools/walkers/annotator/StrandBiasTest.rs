@@ -1,252 +1,156 @@
-//! Strand bias from per-sample FORMAT/SB or informative reads.
+//! GenotypeGVCFs strand bias from the per-sample SB values.
 #![allow(non_snake_case)]
+
 use crate::{
-    allele_likelihoods::{bestAllelesBreakingTies, SampleLikelihoods},
-    annotation_values::{empty_map, string_key},
-    gatk_vcf_constants::{FISHER_STRAND_KEY, STRAND_BIAS_BY_SAMPLE_KEY, STRAND_ODDS_RATIO_KEY},
-    instance_method::invoke,
-    reference_types::{Failure, HtsResult},
+    failure::{Failure, HtsResult},
+    gatk_vcf_constants::STRAND_BIAS_BY_SAMPLE_KEY,
+    reference_confidence_variant_context_merger_native::parseDepth,
 };
-use jni::{objects::JObject, JNIEnv};
+use ruhtsjdk::htsjdk::variant::variantcontext::{GenotypesContext, VariantAttribute as Value};
 
-#[derive(Clone, Copy)]
-pub enum StrandBiasTest {
-    FisherStrand,
-    StrandOddsRatio,
+#[derive(Clone, Copy, Default)]
+pub struct StrandTables {
+    pub fisher: [i32; 4],
+    pub odds: [i32; 4],
 }
 
-fn integer(env: &mut JNIEnv, s: &JObject) -> HtsResult<i32> {
-    Ok(env
-        .call_static_method(
-            "java/lang/Integer",
-            "parseInt",
-            "(Ljava/lang/String;)I",
-            &[s.into()],
-        )?
-        .i()?)
+fn unexpected() -> Failure {
+    Failure(
+        3,
+        "org.broadinstitute.hellbender.exceptions.GATKException: Unexpected SB type".into(),
+    )
 }
 
-fn encodeSBBS(env: &mut JNIEnv, value: &JObject) -> HtsResult<[i32; 4]> {
+fn encodeSBBS(value: &Value) -> HtsResult<[i32; 4]> {
     let mut result = [0; 4];
-    if env.is_instance_of(value, "java/lang/String")? {
-        let comma = string_key(env, ",")?;
-        let tokenizer = env.new_object(
-            "java/util/StringTokenizer",
-            "(Ljava/lang/String;Ljava/lang/String;Z)V",
-            &[value.into(), (&comma).into(), false.into()],
-        )?;
-        for x in &mut result {
-            let token = invoke!(env, &tokenizer, "nextToken", "()Ljava/lang/String;", &[])?.l()?;
-            *x = integer(env, &token)?;
-        }
-        return Ok(result);
-    }
-    let unexpected = || {
-        Failure(
-            3,
-            "org.broadinstitute.hellbender.exceptions.GATKException: Unexpected SB type".into(),
-        )
-    };
-    let class = env.get_object_class(value)?;
-    let list = env.find_class("java/util/ArrayList")?;
-    if !env.is_same_object(&class, &list)? {
-        return Err(unexpected());
-    }
-    let first = invoke!(env, value, "get", "(I)Ljava/lang/Object;", &[0.into()])?.l()?;
-    let strings = env.is_instance_of(&first, "java/lang/String")? && !first.is_null();
-    if !strings && (first.is_null() || !env.is_instance_of(&first, "java/lang/Integer")?) {
-        return Err(unexpected());
-    }
-    let len = invoke!(env, value, "size", "()I", &[])?.i()?;
-    // The string-list overload parses every token before encoding the four slots.
-    for i in 0..len {
-        let v = invoke!(env, value, "get", "(I)Ljava/lang/Object;", &[i.into()])?.l()?;
-        let v = env.auto_local(v);
-        let x = if strings {
-            let s = invoke!(env, &*v, "toString", "()Ljava/lang/String;", &[])?.l()?;
-            let s = env.auto_local(s);
-            integer(env, &s)?
-        } else {
-            if !env.is_instance_of(&*v, "java/lang/Integer")? {
-                let cls = env.find_class("java/lang/Integer")?;
-                env.call_method(
-                    &cls,
-                    "cast",
-                    "(Ljava/lang/Object;)Ljava/lang/Object;",
-                    &[(&*v).into()],
-                )?;
+    match value {
+        Value::String(s) => {
+            // StringTokenizer ignores empty tokens and reads just four.
+            let mut fields = s.split(',').filter(|s| !s.is_empty());
+            for dest in &mut result {
+                let field = fields.next()
+                    .ok_or_else(|| Failure(3, "java.util.NoSuchElementException".into()))?;
+                *dest = parseDepth(field)?;
             }
-            invoke!(env, &*v, "intValue", "()I", &[])?.i()?
-        };
-        if let Some(slot) = result.get_mut(i as usize) {
-            *slot = x;
-        } else if !strings {
-            break;
         }
-    }
-    if len > 4 {
-        return Err(Failure(
-            3,
-            "java.lang.ArrayIndexOutOfBoundsException: Index 4 out of bounds for length 4".into(),
-        ));
+        Value::List(items) => {
+            let strings = match items.first() {
+                Some(Value::String(_)) => true,
+                Some(Value::Integer(_)) => false,
+                None => return Err(Failure(3,
+                    "java.lang.IndexOutOfBoundsException: Index 0 out of bounds for length 0".into())),
+                _ => return Err(unexpected()),
+            };
+            for (i, item) in items.iter().enumerate() {
+                let x = match item {
+                    Value::Integer(n) => *n,
+                    Value::String(s) if strings => parseDepth(s)?,
+                    Value::Null => return Err(Failure(3, "java.lang.NullPointerException".into())),
+                    other if strings => parseDepth(&other.to_string())?,
+                    _ => return Err(Failure(3, "java.lang.ClassCastException".into())),
+                };
+                if let Some(dest) = result.get_mut(i) {
+                    *dest = x;
+                } else if !strings {
+                    break;
+                }
+            }
+            if items.len() > result.len() {
+                return Err(Failure(3,
+                    "java.lang.ArrayIndexOutOfBoundsException: Index 4 out of bounds for length 4".into()));
+            }
+        }
+        Value::Null => return Err(Failure(3, concat!(
+            "java.lang.NullPointerException: Cannot invoke \"Object.getClass()\" because the return value of ",
+            "\"htsjdk.variant.variantcontext.Genotype.getAnyAttribute(String)\" is null"
+        ).into())),
+        _ => return Err(unexpected()),
     }
     Ok(result)
 }
 
-pub fn getStrandCounts(env: &mut JNIEnv, g: &JObject) -> HtsResult<[i32; 4]> {
-    env.with_local_frame(12,|env|{
- let key=string_key(env,STRAND_BIAS_BY_SAMPLE_KEY)?;
- let value=invoke!(env,g,"getAnyAttribute","(Ljava/lang/String;)Ljava/lang/Object;",&[(&key).into()])?.l()?;
- if value.is_null(){return Err(Failure(3,"java.lang.NullPointerException: Cannot invoke \"Object.getClass()\" because the return value of \"htsjdk.variant.variantcontext.Genotype.getAnyAttribute(String)\" is null".into()));}
- encodeSBBS(env,&value)
- })
+/// FS and SOR read the same samples. Decode each SB once and preserve
+/// both strict thresholds. No SB data is distinct from an all-zero table.
+pub fn getTableFromSamples(genotypes: &GenotypesContext) -> HtsResult<Option<StrandTables>> {
+    let mut tables = StrandTables::default();
+    let mut found = false;
+    for g in genotypes
+        .iterator()
+        .map_err(|e| Failure(3, e.to_string()))?
+    {
+        let Some(data) = g.withExtendedAttribute(STRAND_BIAS_BY_SAMPLE_KEY, |sb| {
+            sb.map(encodeSBBS).transpose()
+        })?
+        else {
+            continue;
+        };
+        found = true;
+        tables.addSample(data);
+    }
+    Ok(found.then_some(tables))
 }
 
-pub fn passesMinimumThreshold(data: [i32; 4], minCount: i32) -> bool {
-    data.into_iter().fold(0, i32::wrapping_add) > minCount
-}
-
-pub fn getTableFromSamples(
-    env: &mut JNIEnv,
-    genotypes: &JObject,
-    minCount: i32,
-) -> HtsResult<Option<[i32; 4]>> {
-    if genotypes.is_null() {
-        return Ok(None);
-    }
-    env.with_local_frame(8, |env| {
-        let key = string_key(env, STRAND_BIAS_BY_SAMPLE_KEY)?;
-        let it = invoke!(env, genotypes, "iterator", "()Ljava/util/Iterator;", &[])?.l()?;
-        let mut found = false;
-        let mut totals = [0_i32; 4];
-        while invoke!(env, &it, "hasNext", "()Z", &[])?.z()? {
-            let gt = invoke!(env, &it, "next", "()Ljava/lang/Object;", &[])?.l()?;
-            let gt = env.auto_local(gt);
-            if !invoke!(
-                env,
-                &*gt,
-                "hasAnyAttribute",
-                "(Ljava/lang/String;)Z",
-                &[(&key).into()]
-            )?
-            .z()?
-            {
-                continue;
-            }
-            found = true;
-            let data = getStrandCounts(env, &gt)?;
-            if passesMinimumThreshold(data, minCount) {
-                for (sum, count) in totals.iter_mut().zip(data) {
-                    *sum = sum.wrapping_add(count);
-                }
-            }
-        }
-        Ok(found.then_some(totals))
-    })
-}
-
-impl StrandBiasTest {
-    pub(crate) fn key(self) -> &'static str {
-        match self {
-            Self::FisherStrand => FISHER_STRAND_KEY,
-            Self::StrandOddsRatio => STRAND_ODDS_RATIO_KEY,
-        }
-    }
-    pub(crate) fn calculate(self, env: &mut JNIEnv, table: [i32; 4]) -> HtsResult<f64> {
-        Ok(match self {
-            Self::FisherStrand => crate::fisher_strand::phredForTable(env, table)?,
-            Self::StrandOddsRatio => crate::strand_odds_ratio::calculateSOR(env, table)?,
-        })
-    }
-
-    pub fn annotate<'j>(self, env: &mut JNIEnv<'j>, vc: &JObject) -> HtsResult<JObject<'j>> {
-        self.annotateWithLikelihoods(env, vc, None)
-    }
-
-    pub fn annotateWithLikelihoods<'j>(
-        self,
-        env: &mut JNIEnv<'j>,
-        vc: &JObject,
-        likelihoods: Option<&[SampleStrands]>,
-    ) -> HtsResult<JObject<'j>> {
-        env.with_local_frame_returning_local(16, |env| {
-            crate::utils::nonNull(vc)?;
-            if !invoke!(env, vc, "isVariant", "()Z", &[])?.z()? {
-                return Ok(empty_map(env)?);
-            }
-            let min_count = match self {
-                Self::FisherStrand => 2,
-                Self::StrandOddsRatio => 0,
-            };
-            let from_genotypes = if invoke!(env, vc, "hasGenotypes", "()Z", &[])?.z()? {
-                let gs = invoke!(
-                    env, vc, "getGenotypes", "()Lhtsjdk/variant/variantcontext/GenotypesContext;", &[]
-                )?.l()?;
-                getTableFromSamples(env, &gs, min_count)?
-            } else {
-                None
-            };
-            let table = match (from_genotypes, likelihoods) {
-                (Some(table), _) => table,
-                (None, Some(samples)) => getContingencyTable(env, vc, samples, min_count)?,
-                (None, None) => return Ok(empty_map(env)?),
-            };
-            let value = self.calculate(env, table)?;
-            crate::annotation_utils::formatInfoResult(env, self.key(), value, "%.3f")
-        })
-    }
-}
-
-/// Strand flags follow the evidence columns of one sample's matrix.
-pub struct SampleStrands<'a, 'j> {
-    pub likelihoods: SampleLikelihoods<'a, 'j>,
-    pub reverse: &'a [bool],
-}
-
-/// Flattened 2 x 2 table in REF forward, REF reverse, ALT forward, ALT reverse order.
+/// One HC sample, with ordinary (non-inverse) alleles. Choose the best
+/// allele from the original matrix *before* checking membership in the
+/// called set. In contrast, FORMAT/AD marginalizes to the call first.
 pub fn getContingencyTable(
-    env: &mut JNIEnv,
-    vc: &JObject,
-    samples: &[SampleStrands],
-    minCount: i32,
+    vc: &ruhtsjdk::htsjdk::variant::variantcontext::VariantContext,
+    alleles: &[ruhtsjdk::htsjdk::variant::variantcontext::Allele],
+    likelihoods: crate::genotyping_data::SampleMatrix<'_>,
+    isNaturalLog: bool,
+    mut isReverseStrand: impl FnMut(usize) -> HtsResult<bool>,
 ) -> HtsResult<[i32; 4]> {
-    env.with_local_frame(16, |env| {
-        let reference = invoke!(env, vc, "getReference", "()Lhtsjdk/variant/variantcontext/Allele;", &[])?.l()?;
-        let alts = invoke!(env, vc, "getAlternateAlleles", "()Ljava/util/List;", &[])?.l()?;
-        let mut total = [0i32; 4];
-        for sample in samples {
-            let lh = &sample.likelihoods;
-            if sample.reverse.len() != lh.matrix.evidenceCount() as usize {
-                return Err(Failure(3, "strand count differs from likelihood matrix width".into()));
-            }
-            let mut ref_row = None;
-            let mut offsets = Vec::with_capacity(lh.matrix.numberOfAlleles() as usize);
-            for i in 0..lh.matrix.numberOfAlleles() {
-                let allele = invoke!(env, lh.alleles, "get", "(I)Ljava/lang/Object;", &[i.into()])?.l()?;
-                let allele = env.auto_local(allele);
-                if invoke!(env, &*allele, "isReference", "()Z", &[])?.z()? {
-                    ref_row = Some(i as usize);
-                }
-                let matches_ref = invoke!(env, &*allele, "equals",
-                    "(Lhtsjdk/variant/variantcontext/Allele;Z)Z", &[(&reference).into(), true.into()])?.z()?;
-                let matches_alt = invoke!(env, &alts, "contains", "(Ljava/lang/Object;)Z", &[(&*allele).into()])?.z()?;
-                offsets.push(if matches_ref { Some(0) } else if matches_alt { Some(2) } else { None });
-            }
-            let mut table = [0i32; 4];
-            let best = bestAllelesBreakingTies(env, lh.matrix, ref_row, lh.natural_log)?;
-            for (ba, &reverse) in best.zip(sample.reverse) {
-                if ba.isInformative() {
-                    if let Some(offset) = ba.allele.and_then(|i| offsets[i]) {
-                        table[offset + usize::from(reverse)] += 1;
-                    }
-                }
-            }
-            if passesMinimumThreshold(table, minCount) {
-                for (sum, count) in total.iter_mut().zip(table) {
-                    *sum = sum.wrapping_add(count);
-                }
+    use crate::{
+        allele_likelihoods_native::bestAllelesBreakingTies, likelihood_matrix::LikelihoodMatrix,
+        variant_walker_base_native::internal,
+    };
+    if alleles.len() != likelihoods.values.len() {
+        return Err(internal("Mismatched allele and likelihood row counts"));
+    }
+    let rows = likelihoods
+        .values
+        .iter()
+        .map(|row| {
+            row.get(..likelihoods.evidenceCount)
+                .ok_or_else(|| internal("missing allele likelihood column"))
+        })
+        .collect::<HtsResult<Vec<_>>>()?;
+    let matrix =
+        LikelihoodMatrix::new(&rows, likelihoods.evidenceCount as i32).map_err(internal)?;
+    let reference = alleles.iter().position(|a| a.isReference());
+    let mut sampleTable = [0_i32; 4];
+    for (i, ba) in bestAllelesBreakingTies(matrix, reference, isNaturalLog).enumerate() {
+        if !ba.isInformative() {
+            continue;
+        }
+        let allele = &alleles[ba.allele.expect("an informative read has an allele")];
+        let offset = if allele.equalsWithReferenceState(vc.getReference(), true) {
+            0
+        } else if vc.getAlternateAlleles().contains(allele) {
+            2
+        } else {
+            continue;
+        };
+        let index = offset + usize::from(isReverseStrand(i)?);
+        sampleTable[index] = sampleTable[index].wrapping_add(1);
+    }
+    Ok(sampleTable)
+}
+
+impl StrandTables {
+    /// The FS minimum is strictly greater than two per sample. SOR includes
+    /// every nonempty sample. Both use the same unfiltered likelihood table.
+    pub fn addSample(&mut self, data: [i32; 4]) {
+        let total = data.into_iter().fold(0i32, i32::wrapping_add);
+        if total > 0 {
+            for (dst, x) in self.odds.iter_mut().zip(data) {
+                *dst = dst.wrapping_add(x);
             }
         }
-        Ok(total)
-    })
+        if total > 2 {
+            for (dst, x) in self.fisher.iter_mut().zip(data) {
+                *dst = dst.wrapping_add(x);
+            }
+        }
+    }
 }

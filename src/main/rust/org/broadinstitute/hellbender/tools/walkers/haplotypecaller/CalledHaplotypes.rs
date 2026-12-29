@@ -1,181 +1,152 @@
-//! Paired calls and the set of assembly haplotypes supporting those calls.
+//! Variant calls and the distinct assembly haplotypes supporting them.
 #![allow(non_snake_case)]
+
 use crate::{
-    assembly_result::SharedHaplotype,
-    instance_method::invoke,
-    kmer::invalid,
-    reference_types::{text, HtsResult},
+    assembly_based_caller_utils_native::{phaseCalls, ActiveHaplotype},
+    failure::{Failure, HtsResult},
+    haplotype_event_map_native::EventMap,
+    haplotype_native::Haplotype,
 };
-use jni::{
-    objects::{GlobalRef, JObject, JObjectArray},
-    JNIEnv,
+use ruhtsjdk::htsjdk::variant::variantcontext::{Allele, VariantContext};
+use rupicard_jdk::java::{
+    lang::object::{JavaEq, JavaHash},
+    util::hash_set::HashSet,
 };
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
-/// Rust owns GATK haplotypes. The JDK owns HashSet bucket growth and traversal.
-pub struct CalledHaplotypeSet {
-    keys: GlobalRef,
-    entries: Vec<SharedHaplotype>,
-    byHash: HashMap<i32, Vec<usize>>,
+/// An ordinary assembled haplotype after buildEventMapsForHaplotypes.
+/// The support set borrows the same objects as the allele mapper.
+#[derive(Clone, Copy)]
+pub struct MappedHaplotype<'a> {
+    pub haplotype: &'a Haplotype,
+    events: &'a EventMap,
+    hash: i32,
+}
+impl<'a> MappedHaplotype<'a> {
+    pub fn new(haplotype: &'a Haplotype, events: &'a EventMap) -> Self {
+        // Arrays.hashCode(byte[]). The immutable borrow keeps it valid for
+        // every variant in this assembly, even after insertion in the set.
+        let hash = haplotype.hashCode();
+        Self {
+            haplotype,
+            events,
+            hash,
+        }
+    }
 }
 
-impl CalledHaplotypeSet {
-    pub fn new(env: &mut JNIEnv) -> HtsResult<Self> {
-        let keys = env.new_object("java/util/HashSet", "()V", &[])?;
-        let keys = env.auto_local(keys);
-        Ok(Self {
-            keys: env.new_global_ref(&*keys)?,
-            entries: Vec::new(),
-            byHash: HashMap::new(),
-        })
+impl ActiveHaplotype for MappedHaplotype<'_> {
+    fn getEventMap(&self) -> &EventMap {
+        self.events
     }
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-    pub fn contains(&self, haplotype: &crate::haplotype::Haplotype) -> bool {
-        self.entries.iter().any(|h| haplotype.equals(&h.borrow()))
-    }
+}
 
-    pub fn add(&mut self, env: &mut JNIEnv, haplotype: &SharedHaplotype) -> HtsResult<bool> {
-        let h = haplotype.borrow();
-        let hash = h.hashCode(env)?;
-        if self.byHash.get(&hash).into_iter().flatten().any(|&i| {
-            let other = &self.entries[i];
-            Rc::ptr_eq(haplotype, other) || h.equals(&other.borrow())
-        }) {
-            return Ok(false);
-        }
-        let index = self.entries.len() as i32;
-        // Map.Entry.hashCode is key ^ value. The two boxed integers give
-        // each distinct haplotype an independent token with exactly its hash,
-        // including when two different sequences have the same Arrays.hashCode.
-        env.with_local_frame(8, |env| -> HtsResult<()> {
-            let mut boxed = |n: i32| {
-                env.call_static_method(
-                    "java/lang/Integer",
-                    "valueOf",
-                    "(I)Ljava/lang/Integer;",
-                    &[n.into()],
-                )?
-                .l()
-            };
-            let key = boxed(index)?;
-            let value = boxed(index ^ hash)?;
-            let token = env.new_object(
-                "java/util/AbstractMap$SimpleImmutableEntry",
-                "(Ljava/lang/Object;Ljava/lang/Object;)V",
-                &[(&key).into(), (&value).into()],
-            )?;
-            invoke!(
-                env,
-                self.keys.as_obj(),
-                "add",
-                "(Ljava/lang/Object;)Z",
-                &[(&token).into()]
-            )?;
-            Ok(())
-        })?;
-        self.byHash
-            .entry(hash)
-            .or_default()
-            .push(self.entries.len());
-        self.entries.push(haplotype.clone());
-        Ok(true)
+impl JavaHash for MappedHaplotype<'_> {
+    fn java_hash(&self) -> i32 {
+        self.hash
     }
-    /// HaplotypeCallerEngine.callRegion copies the set before adding an
-    /// optional reference. The new HashSet can have a different capacity and
-    /// iteration order. Keep the original set unchanged for reference calls.
-    #[cfg(feature = "jdk-math")]
-    pub(crate) fn orderedForBamOut(
-        &self,
-        env: &mut JNIEnv,
-        reference: Option<&SharedHaplotype>,
-    ) -> HtsResult<Vec<SharedHaplotype>> {
-        use crate::occurrence_matrix::{indices, key};
-        env.with_local_frame(12, |env| {
-            let copy = env.new_object(
-                "java/util/HashSet",
-                "(Ljava/util/Collection;)V",
-                &[self.keys.as_obj().into()],
-            )?;
-            if let Some(h) = reference {
-                let hap = h.borrow();
-                let hash = hap.hashCode(env)?;
-                let i = self.byHash.get(&hash).into_iter().flatten().copied()
-                    .find(|&i| hap.equals(&self.entries[i].borrow()))
-                    .unwrap_or(self.len());
-                let token = key(env, i, hash)?;
-                invoke!(env, &copy, "add", "(Ljava/lang/Object;)Z", &[(&token).into()])?;
+}
+impl JavaEq for MappedHaplotype<'_> {
+    fn java_equals(&self, rhs: &Self) -> bool {
+        std::ptr::eq(self.haplotype, rhs.haplotype) || self.haplotype == rhs.haplotype
+    }
+}
+
+fn unsupported(error: impl std::fmt::Display) -> Failure {
+    Failure(69, format!("Haplotype HashSet: {error}"))
+}
+
+pub struct CalledHaplotypeSet<'a> {
+    set: HashSet<MappedHaplotype<'a>>,
+}
+impl Default for CalledHaplotypeSet<'_> {
+    fn default() -> Self {
+        Self {
+            set: HashSet::new(),
+        }
+    }
+}
+impl<'a> CalledHaplotypeSet<'a> {
+    /// Add support in the order of the untrimmed call's alleles. The
+    /// annotation step can crop the reference and alternates, so the
+    /// annotated site cannot be used as the lookup key.
+    pub fn addAll(
+        &mut self,
+        callAlleles: &[Allele],
+        alleleMapper: &[(Allele, Vec<&MappedHaplotype<'a>>)],
+    ) -> HtsResult<()> {
+        for allele in callAlleles {
+            if let Some((_, group)) = alleleMapper.iter().find(|(a, _)| a == allele) {
+                self.addGroup(group)?;
             }
-            indices(env, &copy)?.into_iter().map(|i| {
-                self.entries.get(i).or(reference).cloned()
-                    .ok_or_else(|| crate::reference_types::Failure(3, "Missing BAM haplotype".into()))
-            }).collect()
-        })
-    }
-
-    pub fn ordered(&self, env: &mut JNIEnv) -> HtsResult<Vec<SharedHaplotype>> {
-        let tokens = invoke!(
-            env,
-            self.keys.as_obj(),
-            "toArray",
-            "()[Ljava/lang/Object;",
-            &[]
-        )?
-        .l()?;
-        let tokens = env.auto_local(JObjectArray::from(tokens));
-        let mut result = Vec::with_capacity(self.len());
-        for i in 0..self.len() {
-            let token = env.get_object_array_element(&tokens, i as i32)?;
-            let token = env.auto_local(token);
-            let key = invoke!(env, &*token, "getKey", "()Ljava/lang/Object;", &[])?.l()?;
-            let key = env.auto_local(key);
-            let index = invoke!(env, &*key, "intValue", "()I", &[])?.i()?;
-            result.push(self.entries[index as usize].clone());
         }
-        Ok(result)
+        Ok(())
+    }
+
+    pub(crate) fn addGroup(&mut self, group: &[&MappedHaplotype<'a>]) -> HtsResult<()> {
+        for &&haplotype in group {
+            self.set.add(haplotype).map_err(unsupported)?;
+        }
+        Ok(())
+    }
+
+    fn ordered(&self) -> HtsResult<Vec<MappedHaplotype<'a>>> {
+        Ok(self.set.iter().map_err(unsupported)?.copied().collect())
     }
 }
 
-pub struct CalledHaplotypes {
-    calls: GlobalRef,
-    calledHaplotypes: Rc<RefCell<CalledHaplotypeSet>>,
+pub struct CalledHaplotypes<'a> {
+    calls: Vec<VariantContext>,
+    calledHaplotypes: Vec<MappedHaplotype<'a>>,
 }
 
-impl CalledHaplotypes {
-    pub fn new(
-        env: &mut JNIEnv,
-        calls: &JObject,
-        calledHaplotypes: Rc<RefCell<CalledHaplotypeSet>>,
+impl<'a> CalledHaplotypes<'a> {
+    fn new(
+        calls: Vec<VariantContext>,
+        calledHaplotypes: Vec<MappedHaplotype<'a>>,
     ) -> HtsResult<Self> {
-        if calls.is_null() {
-            return Err(invalid("calls cannot be null"));
-        }
-        let callsEmpty = invoke!(env, calls, "isEmpty", "()Z", &[])?.z()?;
-        let hapsEmpty = calledHaplotypes.borrow().is_empty();
-        // The upstream validateArg message is evaluated even on the success path.
-        let callText = env.with_local_frame(4, |env| text(env, calls, "toString"))?;
-        let hapText = calledHaplotypes
-            .borrow()
-            .ordered(env)?
-            .iter()
-            .map(|h| h.borrow().toString(env))
-            .collect::<HtsResult<Vec<_>>>()?;
-        if callsEmpty != hapsEmpty {
-            return Err(invalid(format!("Calls and calledHaplotypes should both be empty or both not but got calls={callText} calledHaplotypes=[{}]",hapText.join(", "))));
+        // Owned lists and immutable haplotype references preclude Java nulls.
+        if calls.is_empty() != calledHaplotypes.is_empty() {
+            let callText = calls
+                .iter()
+                .map(|vc| {
+                    vc.toString()
+                        .map_err(|e| Failure(3, format!("{}: {e}", e.className())))
+                })
+                .collect::<HtsResult<Vec<_>>>()?
+                .join(", ");
+            let hapText = calledHaplotypes
+                .iter()
+                .map(|h| String::from_utf8_lossy(h.haplotype.getBases()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(Failure(3,format!("java.lang.IllegalArgumentException: Calls and calledHaplotypes should both be empty or both not but got calls=[{callText}] calledHaplotypes=[{hapText}]")));
         }
         Ok(Self {
-            calls: env.new_global_ref(calls)?,
+            calls,
             calledHaplotypes,
         })
     }
-    pub fn getCalls(&self) -> &JObject<'static> {
-        self.calls.as_obj()
+
+    /// End of HaplotypeCallerGenotypingEngine.assignGenotypeLikelihoods.
+    pub fn finish(
+        calls: Vec<VariantContext>,
+        supporting: CalledHaplotypeSet<'a>,
+        doPhysicalPhasing: bool,
+    ) -> HtsResult<Self> {
+        let ordered = supporting.ordered()?;
+        let calls = if doPhysicalPhasing {
+            let maps = ordered.iter().map(|h| Some(h.events)).collect::<Vec<_>>();
+            phaseCalls(calls, &maps)?
+        } else {
+            calls
+        };
+        Self::new(calls, ordered)
     }
-    pub fn getCalledHaplotypes(&self) -> &Rc<RefCell<CalledHaplotypeSet>> {
+
+    pub fn getCalls(&self) -> &[VariantContext] {
+        &self.calls
+    }
+    pub fn getCalledHaplotypes(&self) -> &[MappedHaplotype<'a>] {
         &self.calledHaplotypes
     }
 }

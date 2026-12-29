@@ -1,68 +1,43 @@
-//! Informative sample depth from the VC allele subset.
+//! FORMAT/DP is informative depth after restricting to the site's alleles.
 #![allow(non_snake_case)]
-use crate::{
-    allele_likelihoods::{bestAllelesBreakingTies, SampleLikelihoods},
-    depth_per_allele_by_sample::subsetRows,
-    instance_method::invoke,
-    likelihood_matrix::LikelihoodMatrix,
-    reference_types::{text, Failure, HtsResult},
-};
-use jni::{objects::JObject, JNIEnv};
-use std::sync::atomic::AtomicBool;
+use crate::{depth_per_allele_by_sample_native::SampleDepth, failure::HtsResult};
+use ruhtsjdk::htsjdk::variant::variantcontext::GenotypeBuilder;
 
-pub(crate) fn annotateWithoutLikelihoods(
-    env: &mut JNIEnv,
-    vc: &JObject,
-    gt: &JObject,
-    builder: &JObject,
-) -> HtsResult<()> {
-    annotate(env, vc, gt, builder, None)
+#[derive(Default)]
+pub struct DepthPerSampleHC {
+    droppedElementLogged: bool,
 }
 
-pub fn annotate(
-    env: &mut JNIEnv,
-    vc: &JObject,
-    gt: &JObject,
-    builder: &JObject,
-    likelihoods: Option<&SampleLikelihoods>,
-) -> HtsResult<()> {
-    static WARNED: AtomicBool = AtomicBool::new(false);
-    if vc.is_null() || gt.is_null() || builder.is_null() {
-        return Err(Failure(
-            3,
-            "java.lang.IllegalArgumentException: Null object is not allowed here.".into(),
-        ));
-    }
-    const OWNER: &str = "org.broadinstitute.hellbender.tools.walkers.annotator.DepthPerSampleHC";
-    let lh = match likelihoods {
-        Some(lh) if invoke!(env, gt, "isCalled", "()Z", &[])?.z()? => lh,
-        _ => return crate::annotation_utils::warnMissingLikelihoods(env, vc, OWNER, &WARNED),
-    };
-    env.with_local_frame(24, |env| -> HtsResult<()> {
-        lh.validateSample(env, gt)?;
-        let width = lh.matrix.evidenceCount();
-        let depth = if width == 0 {
-            0
-        } else {
-            let alleles = invoke!(env, vc, "getAlleles", "()Ljava/util/List;", &[])?.l()?;
-            if !invoke!(env, lh.alleles, "containsAll", "(Ljava/util/Collection;)Z", &[(&alleles).into()])?.z()? {
-                let selected = text(env, &alleles, "toString")?;
-                let available = text(env, lh.alleles, "toString")?;
-                return crate::logging_utils::log(env, OWNER, "warn", &format!(
-                    "VC alleles {selected} not a strict subset of AlleleLikelihoods alleles {available}"
+impl DepthPerSampleHC {
+    pub fn annotate(
+        &mut self,
+        input: &SampleDepth<'_, '_>,
+        gb: &mut GenotypeBuilder,
+        warn: &mut impl FnMut(&str),
+    ) -> HtsResult<()> {
+        let vc = input.site.vc;
+        let Some(lh) = input.likelihoods.filter(|_| input.gt.isCalled()) else {
+            if !self.droppedElementLogged {
+                warn(&crate::annotation_utils_native::generateMissingDataWarning(
+                    vc,
+                    input.gt,
+                    input.likelihoods.is_some(),
                 ));
+                self.droppedElementLogged = true;
             }
-            let n = invoke!(env, &alleles, "size", "()I", &[])?.i()?;
-            let subset = subsetRows(env, &alleles, lh, n)?;
-            let matrix = LikelihoodMatrix::new(&subset.rows, width)?;
-            let best = bestAllelesBreakingTies(env, matrix, subset.reference, lh.natural_log)?;
-            best.filter(|ba| ba.isInformative()).count() as i32
+            return Ok(());
         };
-        invoke!(env, builder, "DP", "(I)Lhtsjdk/variant/variantcontext/GenotypeBuilder;", &[depth.into()])?;
+        let depth = if lh.evidenceCount == 0 {
+            0
+        } else if let Some(depth) = input.depth {
+            depth
+        } else if let Some(counts) = input.counts(lh)? {
+            counts.into_iter().sum()
+        } else {
+            warn(&input.site.missing("not a strict subset"));
+            return Ok(());
+        };
+        gb.DP(depth);
         Ok(())
-    })
-}
-
-pub fn getKeyNames() -> [&'static str; 1] {
-    ["DP"]
+    }
 }

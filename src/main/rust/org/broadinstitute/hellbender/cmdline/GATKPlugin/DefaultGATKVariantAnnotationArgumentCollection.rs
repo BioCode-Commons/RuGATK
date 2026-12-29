@@ -1,68 +1,55 @@
-//! The standard GATK variant annotation selection arguments.
+//! Standard annotation arguments borrowed from the native Barclay parser.
 #![allow(non_snake_case)]
-use crate::command_line_program::{
-    Argument,
-    Cardinality::{Bool, ManyOptional},
+use crate::{
+    gatk_annotation_argument_collection::GATKAnnotationArgumentCollection,
+    standard_argument_definitions as names,
 };
-use crate::gatk_annotation_argument_collection::GATKAnnotationArgumentCollection;
-use crate::variant_walker::arguments::arg;
+use rupicard_barclay::argparser::command_line_argument_parser::{
+    ArgumentSpec as Spec, ParsedArguments,
+};
 
-pub(crate) const ANNOTATION_LONG_NAME: &str = "annotation";
-pub(crate) const ANNOTATIONS_TO_EXCLUDE_LONG_NAME: &str = "annotations-to-exclude";
-const GROUP: &str = "annotation-group";
-const DISABLE: &str = "disable-tool-default-annotations";
-const ALL: &str = "enable-all-annotations";
-pub(crate) const ARGUMENTS: [Argument; 5] = [
-    arg(ANNOTATION_LONG_NAME, "A", "String", ManyOptional),
-    arg(
-        ANNOTATIONS_TO_EXCLUDE_LONG_NAME,
-        "AX",
-        "String",
-        ManyOptional,
-    ),
-    arg(GROUP, "G", "String", ManyOptional),
-    arg(DISABLE, DISABLE, "Boolean", Bool),
-    arg(ALL, "", "Boolean", Bool),
-];
+pub const ANNOTATION: Spec<'static> =
+    Spec::new(names::ANNOTATION_LONG_NAME, names::ANNOTATION_SHORT_NAME, false, true);
+pub const EXCLUDE: Spec<'static> = Spec::new(
+    names::ANNOTATIONS_TO_EXCLUDE_LONG_NAME, names::ANNOTATIONS_TO_EXCLUDE_SHORT_NAME, false, true,
+);
+pub const GROUP: Spec<'static> =
+    Spec::new(names::ANNOTATION_GROUP_LONG_NAME, names::ANNOTATION_GROUP_SHORT_NAME, false, true);
+pub const DISABLE: Spec<'static> = Spec::new(
+    names::DISABLE_TOOL_DEFAULT_ANNOTATIONS, names::DISABLE_TOOL_DEFAULT_ANNOTATIONS, true, false,
+);
+pub const ALL: Spec<'static> = Spec::new(names::ENABLE_ALL_ANNOTATIONS, "", true, false);
 
 #[derive(Default)]
-pub struct DefaultGATKVariantAnnotationArgumentCollection {
-    annotationsToUse: Vec<String>,
-    annotationsToExclude: Vec<String>,
-    annotationGroupsToUse: Vec<String>,
+pub struct DefaultGATKVariantAnnotationArgumentCollection<'a> {
+    annotationsToUse: &'a [String],
+    annotationsToExclude: &'a [String],
+    annotationGroupsToUse: &'a [String],
     disableToolDefaultAnnotations: bool,
     enableAllAnnotations: bool,
 }
-impl DefaultGATKVariantAnnotationArgumentCollection {
-    pub(crate) fn fromParsed(values: &[(&Argument, Vec<String>)]) -> Self {
-        let mut args = Self::default();
-        for (field, items) in values {
-            let enabled = || {
-                items
-                    .first()
-                    .is_some_and(|v| v.eq_ignore_ascii_case("true"))
-            };
-            match field.name {
-                ANNOTATION_LONG_NAME => args.annotationsToUse.clone_from(items),
-                ANNOTATIONS_TO_EXCLUDE_LONG_NAME => args.annotationsToExclude.clone_from(items),
-                GROUP => args.annotationGroupsToUse.clone_from(items),
-                DISABLE => args.disableToolDefaultAnnotations = enabled(),
-                ALL => args.enableAllAnnotations = enabled(),
-                _ => {}
-            }
+
+impl<'a> DefaultGATKVariantAnnotationArgumentCollection<'a> {
+    pub fn fromParsed(args: &'a ParsedArguments<'_>) -> Self {
+        Self {
+            annotationsToUse: args.values(ANNOTATION.name),
+            annotationsToExclude: args.values(EXCLUDE.name),
+            annotationGroupsToUse: args.values(GROUP.name),
+            disableToolDefaultAnnotations: args.get(DISABLE.name) == Some("true"),
+            enableAllAnnotations: args.get(ALL.name) == Some("true"),
         }
-        args
     }
 }
-impl GATKAnnotationArgumentCollection for DefaultGATKVariantAnnotationArgumentCollection {
+
+impl GATKAnnotationArgumentCollection for DefaultGATKVariantAnnotationArgumentCollection<'_> {
     fn getUserEnabledAnnotationNames(&self) -> &[String] {
-        &self.annotationsToUse
+        self.annotationsToUse
     }
     fn getUserEnabledAnnotationGroups(&self) -> &[String] {
-        &self.annotationGroupsToUse
+        self.annotationGroupsToUse
     }
     fn getUserDisabledAnnotationNames(&self) -> &[String] {
-        &self.annotationsToExclude
+        self.annotationsToExclude
     }
     fn getDisableToolDefaultAnnotations(&self) -> bool {
         self.disableToolDefaultAnnotations

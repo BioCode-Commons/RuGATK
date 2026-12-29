@@ -1,84 +1,49 @@
-//! Reblocking of hom-ref and variant records in a single-sample GVCF.
+//! ReblockGVCF for a single sample across one or more non-overlapping shards.
 #![allow(non_snake_case)]
-#[path = "ReblockGVCF/cli.rs"]
-pub mod cli;
-use crate::{instance_method::invoke, reference_types::HtsResult};
-use jni::{objects::JObject, JNIEnv};
-
-pub fn isHomRefBlock(env: &mut JNIEnv, result: &JObject) -> HtsResult<bool> {
-    let alts = invoke!(
-        env,
-        result,
-        "getAlternateAlleles",
-        "()Ljava/util/List;",
-        &[]
-    )?
-    .l()?;
-    if invoke!(env, alts, "size", "()I", &[])?.i()? != 1 {
-        return Ok(false);
-    }
-    let alt = invoke!(
-        env,
-        result,
-        "getAlternateAllele",
-        "(I)Lhtsjdk/variant/variantcontext/Allele;",
-        &[0.into()]
-    )?
-    .l()?;
-    let nr = env
-        .get_static_field(
-            "htsjdk/variant/variantcontext/Allele",
-            "NON_REF_ALLELE",
-            "Lhtsjdk/variant/variantcontext/Allele;",
-        )?
-        .l()?;
-    Ok(invoke!(env, alt, "equals", "(Ljava/lang/Object;)Z", &[(&nr).into()])?.z()?)
-}
-
 use crate::{
-    allele_subsetting_utils::{self as sub, subset},
-    cached_reference::CachingIndexedFastaSequenceFile as Reference,
-    default_gatk_variant_annotation_argument_collection::DefaultGATKVariantAnnotationArgumentCollection as AnnotationArgs,
-    gatk_annotation_plugin_descriptor::GATKAnnotationPluginDescriptor as Descriptor,
-    gatk_vcf_constants::*,
-    gatk_vcf_header_lines::GATKVCFHeaderLines,
-    gvcf_block::{boxed, genotype},
-    reblocking_gvcf_block_combiner::{
-        genotypeBuilder, make, makeGT, vcBuilder, ReblockingGVCFBlockCombiner as Combiner,
-    },
-    reblocking_gvcf_writer::ReblockingGVCFWriter as Writer,
+    allele_subsetting_utils::native::subsettedPLIndices,
+    command_line_program_native::warnEnabled,
+    failure::{Failure, HtsResult},
+    gatk_annotation_plugin_native::warning,
+    genotype_gvcfs_header_native::GenotypeAnnotations,
+    multi_variant_walker_native::MultiVariantWalker,
+    queryname_sam::exception,
+    reblocking_gvcf_writer_native::ReblockingGVCFWriter,
     reblocking_options::ReblockingOptions,
-    reference_types::{text, Failure},
-    variant_annotator_engine::VariantAnnotatorEngine as Engine,
+    reference_context_native::ReferenceContext,
+    variant_annotator_engine_native::InfoFieldAnnotation,
 };
-use jni::objects::{JIntArray, JString};
-const OWNER: &str = "org.broadinstitute.hellbender.tools.walkers.variantutils.ReblockGVCF";
-const REMOVE: &[&str] = &[
-    crate::gvcf_writer::GVCF_BLOCK,
-    HAPLOTYPE_SCORE_KEY,
-    INBREEDING_COEFFICIENT_KEY,
-    MLE_ALLELE_COUNT_KEY,
-    MLE_ALLELE_FREQUENCY_KEY,
-    EXCESS_HET_KEY,
-    AS_INBREEDING_COEFFICIENT_KEY,
-    DOWNSAMPLED_KEY,
-];
-const AL: &str = "htsjdk/variant/variantcontext/Allele";
-const GL: &str = "htsjdk/variant/variantcontext/GenotypeLikelihoods";
-const GB: &str = "htsjdk/variant/variantcontext/GenotypeBuilder";
-const VC: &str = "htsjdk/variant/variantcontext/VariantContext";
-const VCB: &str = "htsjdk/variant/variantcontext/VariantContextBuilder";
-const STANDARD: &str = "htsjdk/variant/vcf/VCFStandardHeaderLines";
+use ruhtsjdk::htsjdk::variant::{
+    variantcontext::{
+        writer::VariantContextWriter, Allele, GenotypeBuilder, VariantContext,
+        VariantContextBuilder as Builder,
+    },
+    vcf::VCFHeader,
+};
 
-#[path = "ReblockGVCF/annotations.rs"]
-mod annotations;
-#[path = "ReblockGVCF/genotypes.rs"]
-mod genotypes;
-#[path = "ReblockGVCF/header.rs"]
-mod header;
-#[path = "ReblockGVCF/variants.rs"]
-mod variants;
-use genotypes::*;
+#[path = "ReblockGVCF/native_annotations.rs"]
+mod native_annotations;
+#[path = "ReblockGVCF/native_cli.rs"]
+mod native_cli;
+#[path = "ReblockGVCF/native_engine.rs"]
+mod native_engine;
+#[path = "ReblockGVCF/native_genotypes.rs"]
+mod native_genotypes;
+#[path = "ReblockGVCF/native_header.rs"]
+mod native_header;
+#[path = "ReblockGVCF/native_subset.rs"]
+mod native_subset;
+#[path = "ReblockGVCF/native_variants.rs"]
+mod native_variants;
+
+use native_annotations::subsetAnnotationsIfNecessary;
+pub(crate) use native_cli::run_os;
+use native_engine::ReblockEngine;
+use native_genotypes::{
+    element, error, genotype, getGenotypePosteriorsOtherwiseLikelihoods, isMonomorphicCallWithAlts,
+    lowQualVariantToGQ0HomRef, secondSmallestMinusSmallest, shouldBeReblocked,
+};
+use native_variants::cleanUpHighQualityVariant;
 
 /// Inputs to reblocking and optional single-sample regenotyping.
 #[derive(Default)]
@@ -101,14 +66,6 @@ pub struct Options {
     pub posteriorsKey: Option<String>,
 }
 pub const DEFAULT_GQ_BANDS: &[i32] = &[20, 100];
-
-pub struct ReblockGVCF<'r> {
-    vcfWriter: Writer<'r>,
-    annotationEngine: Engine,
-    genotypingEngine: crate::haplotype_caller_genotyping_engine::HaplotypeCallerGenotypingEngine,
-    options: Options,
-    alleleBasedLengthAnnots: Vec<String>,
-}
 pub fn useVariantAnnotations() -> bool {
     true
 }
@@ -119,350 +76,235 @@ pub fn getDefaultVariantAnnotationGroups() -> &'static [&'static str] {
     &["StandardAnnotation", "AS_StandardAnnotation"]
 }
 
-fn user(msg: String) -> Failure {
-    Failure(2, msg).with_java_trace(
-        "org.broadinstitute.hellbender.exceptions.UserException",
-        &[],
-    )
+struct ReblockGVCF<'a> {
+    vcfWriter: ReblockingGVCFWriter<'a>,
+    reference: &'a mut ReferenceContext,
+    genotypingEngine: ReblockEngine,
+    options: Options,
+    alleleBasedLengthAnnots: Vec<String>,
+    annotations: Vec<InfoFieldAnnotation>,
+    genotypes: GenotypeAnnotations,
 }
-fn bad(msg: String) -> Failure {
-    Failure(2, format!("Bad input: {msg}")).with_java_trace(
-        "org.broadinstitute.hellbender.exceptions.UserException$BadInput",
-        &[],
-    )
-}
-fn warn(e: &mut JNIEnv, msg: &str) -> HtsResult<()> {
-    crate::logging_utils::log(e, OWNER, "warn", msg)
-}
-fn pos(e: &mut JNIEnv, v: &JObject) -> HtsResult<i32> {
-    Ok(invoke!(e, v, "getStart", "()I", &[])?.i()?)
-}
-fn end(e: &mut JNIEnv, v: &JObject) -> HtsResult<i32> {
-    Ok(invoke!(e, v, "getEnd", "()I", &[])?.i()?)
-}
-fn array<'j>(e: &mut JNIEnv<'j>) -> HtsResult<JObject<'j>> {
-    Ok(e.new_object("java/util/ArrayList", "()V", &[])?)
-}
-fn add(e: &mut JNIEnv, l: &JObject, x: &JObject) -> HtsResult<()> {
-    invoke!(e, l, "add", "(Ljava/lang/Object;)Z", &[x.into()])?;
-    Ok(())
-}
-fn pair<'j>(e: &mut JNIEnv<'j>, x: &JObject, y: &JObject) -> HtsResult<JObject<'j>> {
-    let l = array(e)?;
-    add(e, &l, x)?;
-    add(e, &l, y)?;
-    Ok(l)
-}
-fn map<'j>(e: &mut JNIEnv<'j>) -> HtsResult<JObject<'j>> {
-    Ok(e.new_object("java/util/LinkedHashMap", "()V", &[])?)
-}
-fn size(e: &mut JNIEnv, l: &JObject) -> HtsResult<i32> {
-    Ok(invoke!(e, l, "size", "()I", &[])?.i()?)
-}
-fn get<'j>(e: &mut JNIEnv<'j>, l: &JObject, i: i32) -> HtsResult<JObject<'j>> {
-    Ok(invoke!(e, l, "get", "(I)Ljava/lang/Object;", &[i.into()])?.l()?)
-}
-fn contains(e: &mut JNIEnv, l: &JObject, a: &JObject) -> HtsResult<bool> {
-    Ok(invoke!(e, l, "contains", "(Ljava/lang/Object;)Z", &[a.into()])?.z()?)
-}
-fn each(
-    e: &mut JNIEnv,
-    l: &JObject,
-    mut f: impl FnMut(&mut JNIEnv, &JObject) -> HtsResult<()>,
+
+#[allow(clippy::too_many_arguments)]
+fn run_native(
+    walker: &mut MultiVariantWalker,
+    reference: &mut ReferenceContext,
+    writer: &mut dyn VariantContextWriter,
+    mut header: VCFHeader,
+    options: Options,
+    bands: Vec<i32>,
+    alleleBasedLengthAnnots: Vec<String>,
+    annotations: Vec<InfoFieldAnnotation>,
+    genotypes: GenotypeAnnotations,
+    genotypingEngine: ReblockEngine,
 ) -> HtsResult<()> {
-    let it = invoke!(e, l, "iterator", "()Ljava/util/Iterator;", &[])?.l()?;
-    while invoke!(e, &it, "hasNext", "()Z", &[])?.z()? {
-        e.with_local_frame(20, |e| {
-            let x = invoke!(e, &it, "next", "()Ljava/lang/Object;", &[])?.l()?;
-            f(e, &x)
-        })?;
+    let settings = ReblockingOptions::new(
+        options.dropLowQuals, options.allowMissingHomRefData, options.rgqThreshold,
+    );
+    let vcfWriter = ReblockingGVCFWriter::new(writer, &bands, options.floorBlocks, settings)
+        .map_err(|msg| Failure(2, format!("Bad input: GQBands are malformed: {msg}")))?;
+    let mut tool = ReblockGVCF {
+        vcfWriter, reference, genotypingEngine, options, alleleBasedLengthAnnots, annotations, genotypes,
+    };
+    let result = tool.vcfWriter.writeHeader(&mut header)
+        .and_then(|_| walker.traverseWithName(|source, variant| tool.apply(variant, source)));
+    result.and(tool.vcfWriter.close())
+}
+
+pub(crate) fn isHomRefBlock(vc: &VariantContext) -> bool {
+    vc.getAlternateAlleles() == [Allele::NON_REF_ALLELE]
+}
+
+fn removeVCFFormatAnnotations(vc: VariantContext, fields: &[String]) -> HtsResult<VariantContext> {
+    let g = genotype(&vc)?;
+    let mut attributes = g.getExtendedAttributes();
+    if attributes.is_empty() {
+        return Ok(vc);
     }
-    Ok(())
+    for field in fields {
+        attributes.remove(field);
+    }
+    let updated = GenotypeBuilder::fromGenotypeWithAttributes(g, attributes).into_genotype();
+    let mut builder = Builder::fromOwnedVariant(vc);
+    builder.genotypeList([updated]);
+    builder.makeOwned().map_err(error)
 }
-fn allele<'j>(e: &mut JNIEnv<'j>, name: &str) -> HtsResult<JObject<'j>> {
-    Ok(
-        e.get_static_field(AL, name, "Lhtsjdk/variant/variantcontext/Allele;")?
-            .l()?,
-    )
-}
-fn nr<'j>(e: &mut JNIEnv<'j>) -> HtsResult<JObject<'j>> {
-    allele(e, "NON_REF_ALLELE")
-}
-fn alleles<'j>(e: &mut JNIEnv<'j>, o: &JObject) -> HtsResult<JObject<'j>> {
-    Ok(invoke!(e, o, "getAlleles", "()Ljava/util/List;", &[])?.l()?)
-}
-fn alts<'j>(e: &mut JNIEnv<'j>, o: &JObject) -> HtsResult<JObject<'j>> {
-    Ok(invoke!(e, o, "getAlternateAlleles", "()Ljava/util/List;", &[])?.l()?)
-}
-fn reference<'j>(e: &mut JNIEnv<'j>, v: &JObject) -> HtsResult<JObject<'j>> {
-    Ok(invoke!(
-        e,
-        v,
-        "getReference",
-        "()Lhtsjdk/variant/variantcontext/Allele;",
-        &[]
-    )?
-    .l()?)
-}
-fn setGT(e: &mut JNIEnv, b: &JObject, g: &JObject) -> HtsResult<()> {
-    let a = e.new_object_array(1, "htsjdk/variant/variantcontext/Genotype", g)?;
-    invoke!(e,b,"genotypes","([Lhtsjdk/variant/variantcontext/Genotype;)Lhtsjdk/variant/variantcontext/VariantContextBuilder;",&[(&a).into()])?;
-    Ok(())
-}
-fn setAlleles(e: &mut JNIEnv, b: &JObject, l: &JObject) -> HtsResult<()> {
-    invoke!(
-        e,
-        b,
-        "alleles",
-        "(Ljava/util/Collection;)Lhtsjdk/variant/variantcontext/VariantContextBuilder;",
-        &[l.into()]
-    )?;
-    Ok(())
-}
-fn put(e: &mut JNIEnv, m: &JObject, k: &str, a: &JObject) -> HtsResult<()> {
-    let key = e.new_string(k)?;
-    invoke!(
-        e,
-        m,
-        "put",
-        "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
-        &[(&key).into(), a.into()]
-    )?;
-    Ok(())
-}
-fn putInt(e: &mut JNIEnv, m: &JObject, k: &str, n: i32) -> HtsResult<()> {
-    let a = boxed(e, n)?;
-    put(e, m, k, &a)
-}
-fn setAttrs(e: &mut JNIEnv, b: &JObject, m: &JObject) -> HtsResult<()> {
-    invoke!(
-        e,
-        b,
-        "attributes",
-        "(Ljava/util/Map;)Lhtsjdk/variant/variantcontext/VariantContextBuilder;",
-        &[m.into()]
-    )?;
-    Ok(())
-}
-fn has(e: &mut JNIEnv, v: &JObject, k: &str) -> HtsResult<bool> {
-    let k = e.new_string(k)?;
-    Ok(invoke!(
-        e,
-        v,
-        "hasAttribute",
-        "(Ljava/lang/String;)Z",
-        &[(&k).into()]
-    )?
-    .z()?)
-}
-fn attrDouble(e: &mut JNIEnv, v: &JObject, k: &str, default: f64) -> HtsResult<f64> {
-    let k = e.new_string(k)?;
-    Ok(invoke!(
-        e,
-        v,
-        "getAttributeAsDouble",
-        "(Ljava/lang/String;D)D",
-        &[(&k).into(), default.into()]
-    )?
-    .d()?)
-}
-fn depth(e: &mut JNIEnv, v: &JObject) -> HtsResult<i32> {
-    let k = e.new_string("DP")?;
-    Ok(invoke!(
-        e,
-        v,
-        "getAttributeAsInt",
-        "(Ljava/lang/String;I)I",
-        &[(&k).into(), 0.into()]
-    )?
-    .i()?)
-}
-fn round(e: &mut JNIEnv, x: f64) -> HtsResult<i32> {
-    Ok(
-        e.call_static_method("java/lang/Math", "round", "(D)J", &[x.into()])?
-            .j()? as i32,
-    )
-}
+
 impl ReblockGVCF<'_> {
-    fn createGenotypingEngine(
-        e: &mut JNIEnv,
-        options: &Options,
-    ) -> HtsResult<crate::haplotype_caller_genotyping_engine::HaplotypeCallerGenotypingEngine> {
-        let mut args = options.genotypeArgs.clone();
-        if !options.dropLowQuals {
-            args.standardConfidenceForCalling = 0.0;
+    fn apply(&mut self, variant: VariantContext, source: &str) -> HtsResult<()> {
+        // MultiVariantWalker.traverse wraps UserExceptions thrown by apply in a
+        // GATKException. Writer construction and close are outside that boundary.
+        if !variant.hasAllele(&Allele::NON_REF_ALLELE) {
+            let cause = exception("org.broadinstitute.hellbender.exceptions.UserException", format!(
+                "Variant Context at {}:{} does not contain a <NON-REF> allele. This tool is only intended for use with GVCFs.",
+                variant.getContig(), variant.getStart()
+            ));
+            return Err(MultiVariantWalker::traversalFailure(&variant, source, cause));
         }
-        crate::haplotype_caller_genotyping_engine::HaplotypeCallerGenotypingEngine::forGVCF(
-            e, &args,
-        )
+        let original = if self.options.formatAnnotationsToRemove.is_empty() {
+            variant
+        } else {
+            removeVCFFormatAnnotations(variant, &self.options.formatAnnotationsToRemove)?
+        };
+        self.regenotypeVC(original, source)
     }
-    pub fn apply(&mut self, e: &mut JNIEnv, variant: &JObject) -> HtsResult<()> {
-        e.with_local_frame(160,|e|{
- let nonref=nr(e)?;
- if !invoke!(e,variant,"hasAllele","(Lhtsjdk/variant/variantcontext/Allele;)Z",&[(&nonref).into()])?.z()?{
- let err=user(format!("Variant Context at {}:{} does not contain a <NON-REF> allele. This tool is only intended for use with GVCFs.",text(e,variant,"getContig")?,pos(e,variant)?));
- return Err(err.with_java_trace("org.broadinstitute.hellbender.exceptions.UserException",&[crate::java_stack_trace::Site::new(OWNER,"apply","ReblockGVCF.java",341)]));
- }
- if !self.options.formatAnnotationsToRemove.is_empty(){let vc=self.removeVCFFormatAnnotations(e,variant)?;self.regenotypeVC(e,&vc)}else{self.regenotypeVC(e,variant)}
- })
+
+    fn previousEnd(&self, vc: &VariantContext) -> Option<i32> {
+        self.vcfWriter.getVcfOutputEnd()
+            .filter(|(contig, _)| *contig == vc.getContig())
+            .map(|(_, end)| end)
     }
-    fn removeVCFFormatAnnotations<'j>(
-        &self,
-        e: &mut JNIEnv<'j>,
-        v: &JObject,
-    ) -> HtsResult<JObject<'j>> {
-        let g = genotype(e, v)?;
-        let attrs = invoke!(e, &g, "getExtendedAttributes", "()Ljava/util/Map;", &[])?.l()?;
-        if invoke!(e, &attrs, "isEmpty", "()Z", &[])?.z()? {
-            return Ok(e.new_local_ref(v)?);
-        }
-        for name in &self.options.formatAnnotationsToRemove {
-            let k = e.new_string(name)?;
-            invoke!(
-                e,
-                &attrs,
-                "remove",
-                "(Ljava/lang/Object;)Ljava/lang/Object;",
-                &[(&k).into()]
-            )?;
-        }
-        let gb = genotypeBuilder(e, &g)?;
-        invoke!(
-            e,
-            &gb,
-            "noAttributes",
-            "()Lhtsjdk/variant/variantcontext/GenotypeBuilder;",
-            &[]
-        )?;
-        invoke!(
-            e,
-            &gb,
-            "attributes",
-            "(Ljava/util/Map;)Lhtsjdk/variant/variantcontext/GenotypeBuilder;",
-            &[(&attrs).into()]
-        )?;
-        let gt = makeGT(e, &gb)?;
-        let b = vcBuilder(e, v)?;
-        setGT(e, &b, &gt)?;
-        make(e, &b)
-    }
-    fn overlappingEnd(&self, e: &mut JNIEnv, v: &JObject) -> HtsResult<Option<i32>> {
-        if let Some(x) = self.vcfWriter.getVcfOutputEnd()? {
-            if text(e, v, "getContig")? == x.getContig() {
-                return Ok(Some(x.getEnd()));
+
+    fn regenotypeVC(&mut self, original: VariantContext, source: &str) -> HtsResult<()> {
+        let options = &self.options;
+        if isHomRefBlock(&original) {
+            if self.previousEnd(&original).is_some_and(|end| original.getEnd() <= end) {
+                return Ok(());
             }
-        }
-        Ok(None)
-    }
-    fn regenotypeVC(&mut self, e: &mut JNIEnv, v: &JObject) -> HtsResult<()> {
-        if isHomRefBlock(e, v)? {
-            if let Some(last) = self.overlappingEnd(e, v)? {
-                if end(e, v)? <= last {
-                    return Ok(());
-                }
-            }
-            let g = genotype(e, v)?;
-            if self.options.dropLowQuals
-                && (!invoke!(e, &g, "hasGQ", "()Z", &[])?.z()?
-                    || f64::from(invoke!(e, &g, "getGQ", "()I", &[])?.i()?)
-                        < self.options.rgqThreshold
-                    || invoke!(e, &g, "getGQ", "()I", &[])?.i()? == 0)
+            let g = genotype(&original)?;
+            if options.dropLowQuals
+                && (!g.hasGQ() || f64::from(g.getGQ()) < options.rgqThreshold || g.getGQ() == 0)
             {
                 return Ok(());
             }
-            if !invoke!(e, &g, "hasPL", "()Z", &[])?.z()? {
-                if invoke!(e, &g, "hasGQ", "()Z", &[])?.z()? {
-                    let msg=format!("PL is missing for hom ref genotype at at least one position for sample {}: {}:{}.  Using GQ to determine quality.",text(e,&g,"getSampleName")?,text(e,v,"getContig")?,pos(e,v)?);
-                    warn(e, &msg)?;
-                    self.vcfWriter.add(e, v)?;
-                } else {
-                    let msg=format!("Homozygous reference genotypes must contain GQ or PL. Both are missing for hom ref genotype at {}:{}",text(e,v,"getContig")?,pos(e,v)?);
-                    if !self.options.allowMissingHomRefData {
-                        return Err(bad(msg));
+            if !g.hasPL() {
+                let contig = original.getContig();
+                let start = original.getStart();
+                // Both missing-PL branches submit once inside the conditional
+                // and again below it. The second record is the original call.
+                let first = if g.hasGQ() {
+                    if warnEnabled() {
+                        let sample = g.getSampleName().unwrap_or("null");
+                        warning("ReblockGVCF", format_args!(
+                            "PL is missing for hom ref genotype at at least one position for sample {sample}: {contig}:{start}.  Using GQ to determine quality."
+                        ));
                     }
-                    warn(e, &msg)?;
-                    let b = vcBuilder(e, v)?;
-                    let gb = genotypeBuilder(e, &g)?;
-                    setGQ(e, &gb, 0)?;
-                    setPL(e, &gb, &[0, 0, 0])?;
-                    let gt = makeGT(e, &gb)?;
-                    setGT(e, &b, &gt)?;
-                    let x = make(e, &b)?;
-                    self.vcfWriter.add(e, &x)?;
-                }
+                    original.clone()
+                } else {
+                    let message = format!("Homozygous reference genotypes must contain GQ or PL. Both are missing for hom ref genotype at {contig}:{start}");
+                    if !options.allowMissingHomRefData {
+                        let cause = exception(
+                            "org.broadinstitute.hellbender.exceptions.UserException$BadInput",
+                            format!("Bad input: {message}"),
+                        );
+                        return Err(MultiVariantWalker::traversalFailure(&original, source, cause));
+                    }
+                    if warnEnabled() {
+                        warning("ReblockGVCF", format_args!("{message}"));
+                    }
+                    let mut gb = GenotypeBuilder::fromGenotype(g);
+                    gb.GQ(0).PL(vec![0, 0, 0]);
+                    let mut builder = Builder::fromVariant(&original);
+                    builder.genotypeList([gb.into_genotype()]);
+                    builder.makeOwned().map_err(error)?
+                };
+                self.vcfWriter.add(first, self.reference)?;
             }
-            // Upstream also submits the original after handling an absent PL.
-            return self.vcfWriter.add(e, v);
+            return self.vcfWriter.add(original, self.reference);
         }
-        let updated;
-        let v = if self.options.dropLowQuals
-            && depth(e, v)? > 0
-            && !self.isMonomorphicCallWithAlts(e, v)?
+
+        let result = if options.dropLowQuals && original.getAttributeAsInt("DP", 0).map_err(error)? > 0
+            && !isMonomorphicCallWithAlts(&original, options)?
         {
-            let called = self
-                .genotypingEngine
-                .calculateGenotypes(e, v)
-                .map_err(|err| {
-                    let site = |method, line| {
-                        crate::java_stack_trace::Site::new(OWNER, method, "ReblockGVCF.java", line)
-                    };
-                    site("apply", 344).native(site("regenotypeVC", 416).native(err))
-                })?;
-            if called.is_null() {
+            let Some(called) = self.genotypingEngine.calculateGenotypes(&original)? else {
+                return Ok(());
+            };
+            let annotations = subsetAnnotationsIfNecessary(
+                &self.annotations, &self.genotypes, options.doQualApprox, options.posteriorsKey.as_deref(),
+                &original, &called, &options.annotationsToKeep,
+            )?;
+            let mut builder = Builder::fromOwnedVariant(called);
+            builder.attributes(annotations.as_ref().unwrap_or_else(|| original.getAttributes()));
+            builder.makeOwned().map_err(error)?
+        } else {
+            original
+        };
+
+        if shouldBeReblocked(&result, options)? {
+            let end = self.previousEnd(&result);
+            if end.is_some_and(|pos| result.getEnd() <= pos) {
                 return Ok(());
             }
-            let builder = vcBuilder(e, &called)?;
-            let annotations = self.subsetAnnotationsIfNecessary(e, v, &called)?;
-            setAttrs(e, &builder, &annotations)?;
-            updated = make(e, &builder)?;
-            &updated
-        } else {
-            v
-        };
-        if self.shouldBeReblocked(e, v)? {
-            if let Some(last) = self.overlappingEnd(e, v)? {
-                if end(e, v)? <= last {
-                    return Ok(());
-                }
+            if let Some(block) = lowQualVariantToGQ0HomRef(&result, options, end, self.reference)? {
+                self.vcfWriter.add(block.makeOwned().map_err(error)?, self.reference)?;
             }
-            self.addLow(e, v)
-        } else {
-            let x = self.cleanUpHighQualityVariant(e, v)?;
-            self.vcfWriter.add(e, &x)
-        }
-    }
-    fn addLow(&mut self, e: &mut JNIEnv, v: &JObject) -> HtsResult<()> {
-        let b = self.lowQualVariantToGQ0HomRef(e, v)?;
-        if !b.is_null() {
-            let x = make(e, &b)?;
-            self.vcfWriter.add(e, &x)?
+        } else if let Some(trimmed) = cleanUpHighQualityVariant(
+            &result, options, &self.alleleBasedLengthAnnots, &self.annotations,
+            &self.genotypes, &mut self.vcfWriter, self.reference,
+        )? {
+            self.vcfWriter.add(trimmed, self.reference)?;
         }
         Ok(())
     }
-    pub fn closeTool(&mut self, e: &mut JNIEnv) -> HtsResult<()> {
-        self.vcfWriter.close(e)
-    }
 }
 
-pub use header::{defaultAnnotations, Inputs};
+fn addRefBlockIfNecessary(
+    original: &VariantContext,
+    allelesToDrop: &[Allele],
+    trimmed: &VariantContext,
+    refBlockDepth: i32,
+    options: &Options,
+    writer: &mut ReblockingGVCFWriter<'_>,
+    reference: &mut ReferenceContext,
+) -> HtsResult<()> {
+    let oldLength = original.getReference().length();
+    let newLength = trimmed.getReference().length();
+    let g = genotype(original)?;
+    // Unlike the low-quality branch this lookup has no contig predicate.
+    let last = writer.getVcfOutputEnd().map_or(-1, |(_, end)| end);
+    if newLength >= oldLength {
+        return Ok(());
+    }
+    let Some(values) = getGenotypePosteriorsOtherwiseLikelihoods(g, options.posteriorsKey.as_deref())?
+    else {
+        return Ok(());
+    };
+    // AlleleLengthComparator uses the base string, not the symbolic display
+    // spelling. Non-symbolic base strings are ASCII. Ties retain the first ALT.
+    let shortest = allelesToDrop.iter()
+        .filter(|a| **a != Allele::SPAN_DEL)
+        .min_by_key(|a| if a.isNoCall() { 1 } else { a.getBases().len() })
+        .ok_or_else(|| {
+            let names = allelesToDrop.iter().map(ToString::to_string).collect::<Vec<_>>();
+            exception("org.broadinstitute.hellbender.exceptions.GATKException", format!(
+                "No shortest ALT at {} across alleles: [{}]", original.getStart(), names.join(", ")
+            ))
+        })?;
+    let keep = [original.getAlleleIndex(original.getReference()), original.getAlleleIndex(shortest)];
+    let mut likelihoods = subsettedPLIndices(g.getPloidy(), original.getNAlleles(), &keep)?;
+    // Reuse the private index buffer. The original PL or PP vector is
+    // still needed for annotations.
+    for value in &mut likelihoods {
+        *value = element(&values, *value as usize)?;
+    }
+    let min = likelihoods.iter().min().copied().unwrap_or(0);
+    for value in &mut likelihoods {
+        *value = value.wrapping_sub(min);
+    }
+    if element(&likelihoods, 0)? != 0 {
+        // GATK writes element zero in the first iteration. Later iterations
+        // must see its new value rather than the old reference likelihood.
+        for i in 0..likelihoods.len() {
+            likelihoods[i] = likelihoods[i].wrapping_sub(likelihoods[0]).max(0);
+        }
+    }
 
-impl crate::variant_walker::VariantWalker for ReblockGVCF<'_> {
-    fn apply(
-        &mut self,
-        e: &mut JNIEnv,
-        v: &JObject,
-        _: &crate::simple_interval::SimpleInterval,
-    ) -> HtsResult<()> {
-        self.apply(e, v)
+    let stop = original.getEnd();
+    let start = stop.wrapping_sub(oldLength - newLength).max(last).wrapping_add(1);
+    let contig = original.getContig();
+    let base = reference.getRefBaseAtPosition(contig, start)?;
+    let allele = Allele::createByte(base, true).map_err(error)?;
+    let gq = secondSmallestMinusSmallest(&likelihoods);
+    let mut gb = GenotypeBuilder::new();
+    gb.PL(likelihoods).GQ(gq).alleles([allele.clone(), allele.clone()]).DP(refBlockDepth);
+    if start > last && stop > last {
+        let mut block = Builder::new();
+        block.chr(contig).start(i64::from(start)).stop(i64::from(stop))
+            .alleles([allele, Allele::NON_REF_ALLELE])
+            .attribute("END", stop)
+            .genotypeList([gb.into_genotype()]);
+        writer.add(block.makeOwned().map_err(error)?, reference)?;
     }
-}
-impl ReblockGVCF<'_> {
-    pub fn traverse(
-        &mut self,
-        e: &mut JNIEnv,
-        variants: &JObject,
-        update: impl FnMut(&mut JNIEnv, &crate::simple_interval::SimpleInterval) -> HtsResult<()>,
-    ) -> HtsResult<()> {
-        crate::multi_variant_walker::traverse(self, e, variants, update)
-    }
+    Ok(())
 }

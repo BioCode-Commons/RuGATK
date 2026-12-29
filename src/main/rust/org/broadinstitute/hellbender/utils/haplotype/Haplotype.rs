@@ -1,23 +1,29 @@
-//! Sequence and alignment of a standard assembly haplotype.
+//! Assembly haplotypes before and after trimming. Event maps are constructed
+//! separately from the resulting alignment. Trimming always clears a previous
+//! uniqueness value, collapsed state and events.
 #![allow(non_snake_case)]
+
 use crate::{
+    alignment_utils::{getBasesCoveringRefInterval, trimCigarByReference},
     cigar_builder::CigarBuilder,
     cigar_utils::CigarElement,
-    haplotype_event::{bases, invalid},
-    haplotype_event_map::EventMap,
-    instance_method::invoke,
-    reference_types::{text, Failure, HtsResult},
+    failure::{Failure, HtsResult},
     simple_interval::SimpleInterval,
+    vector_logless_pairhmm_native::Haplotype as LikelihoodHaplotype,
 };
-use jni::{objects::GlobalRef, JNIEnv};
-use std::{cmp::Ordering, rc::Rc};
+use ruhtsjdk::htsjdk::variant::variantcontext::Allele;
+use std::{
+    cmp::Ordering,
+    hash::{Hash, Hasher},
+};
+
+fn invalid(message: impl std::fmt::Display) -> Failure {
+    Failure(3, format!("java.lang.IllegalArgumentException: {message}"))
+}
 
 pub struct Haplotype {
-    allele: GlobalRef,
-    bases: Rc<Vec<u8>>,
-    reference: bool,
+    allele: Allele,
     genomeLocation: Option<SimpleInterval>,
-    eventMap: Option<Rc<EventMap>>,
     cigar: Option<Vec<CigarElement>>,
     alignmentStartHapwrtRef: i32,
     score: f64,
@@ -27,66 +33,61 @@ pub struct Haplotype {
 }
 
 impl Haplotype {
-    pub fn new(env: &mut JNIEnv, sequence: &[u8], isRef: bool) -> HtsResult<Self> {
-        // Construct a private copy through the same SimpleAllele constructor.
-        // HTSJDK performs allele validation, normalization and symbolic handling.
-        env.with_local_frame(8, |env| {
-            let data = env.byte_array_from_slice(sequence)?;
-            let simple = env.new_object(
-                "htsjdk/variant/variantcontext/SimpleAllele",
-                "([BZ)V",
-                &[(&data).into(), isRef.into()],
-            )?;
-            let bases = bases(env, &simple)?;
-            let reference = invoke!(env, &simple, "isReference", "()Z", &[])?.z()?;
-            Ok(Self {
-                allele: env.new_global_ref(simple)?,
-                bases: Rc::new(bases),
-                reference,
-                genomeLocation: None,
-                eventMap: None,
-                cigar: None,
-                alignmentStartHapwrtRef: 0,
-                score: f64::NAN,
-                isCollapsed: false,
-                uniquenessValue: 0,
-                kmerSize: 0,
-            })
+    pub fn getConsolidatedPaddedCigar(&self, padSize: i32) -> HtsResult<Vec<CigarElement>> {
+        if padSize < 0 {
+            return Err(invalid(format!("padSize must be >= 0 but got {padSize}")));
+        }
+        let mut builder = CigarBuilder::default();
+        for &element in self
+            .getCigar()
+            .ok_or_else(|| Failure(3, "java.lang.NullPointerException".into()))?
+        {
+            builder.add(element)?;
+        }
+        builder.add(crate::cigar_utils::operation(b'M', padSize))?;
+        builder.make()
+    }
+}
+
+impl PartialEq for Haplotype {
+    fn eq(&self, other: &Self) -> bool {
+        self.asLikelihoodHaplotype() == other.asLikelihoodHaplotype()
+    }
+}
+impl Eq for Haplotype {}
+impl Hash for Haplotype {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.getBases().hash(state);
+    }
+}
+
+impl Haplotype {
+    pub fn new(bases: &[u8], isRef: bool) -> HtsResult<Self> {
+        // Haplotype invokes the protected SimpleAllele constructor directly.
+        let allele =
+            Allele::new(bases, isRef).map_err(|e| Failure(3, format!("{}: {e}", e.className())))?;
+        Ok(Self {
+            allele,
+            genomeLocation: None,
+            cigar: None,
+            alignmentStartHapwrtRef: 0,
+            score: f64::NAN,
+            isCollapsed: false,
+            uniquenessValue: 0,
+            kmerSize: 0,
         })
     }
-    pub fn aligned(
-        env: &mut JNIEnv,
-        bases: &[u8],
-        isRef: bool,
-        offset: i32,
-        cigar: &[CigarElement],
-    ) -> HtsResult<Self> {
-        let mut out = Self::new(env, bases, isRef)?;
-        out.alignmentStartHapwrtRef = offset;
-        out.setCigar(cigar)?;
-        Ok(out)
-    }
-    // The location overload stores the supplied CIGAR without consolidation.
-    pub fn atLocation(
-        env: &mut JNIEnv,
-        bases: &[u8],
-        isRef: bool,
-        loc: SimpleInterval,
-        cigar: Option<Vec<CigarElement>>,
-    ) -> HtsResult<Self> {
-        let mut out = Self::new(env, bases, isRef)?;
-        out.genomeLocation = Some(loc);
-        out.cigar = cigar;
-        Ok(out)
-    }
-    pub(crate) fn sharedBases(&self) -> Rc<Vec<u8>> {
-        self.bases.clone()
+    /// java.util.Arrays.hashCode(byte[]). Uniqueness affects equality, not the hash.
+    pub fn hashCode(&self) -> i32 {
+        self.getBases().iter().fold(1i32, |h, &b| {
+            h.wrapping_mul(31).wrapping_add(i32::from(b as i8))
+        })
     }
     pub fn getBases(&self) -> &[u8] {
-        &self.bases
+        self.allele.getBases()
     }
     pub fn isReference(&self) -> bool {
-        self.reference
+        self.allele.isReference()
     }
     pub fn getCigar(&self) -> Option<&[CigarElement]> {
         self.cigar.as_deref()
@@ -97,30 +98,11 @@ impl Haplotype {
     pub fn setGenomeLocation(&mut self, loc: SimpleInterval) {
         self.genomeLocation = Some(loc);
     }
-    pub fn getContig(&self) -> Option<&str> {
-        self.getGenomeLocation().map(SimpleInterval::getContig)
-    }
-    pub fn getStart(&self) -> Option<i32> {
-        self.getGenomeLocation().map(SimpleInterval::getStart)
-    }
-    pub fn getEnd(&self) -> Option<i32> {
-        self.getGenomeLocation().map(SimpleInterval::getEnd)
-    }
     pub fn getAlignmentStartHapwrtRef(&self) -> i32 {
         self.alignmentStartHapwrtRef
     }
     pub fn setAlignmentStartHapwrtRef(&mut self, start: i32) {
         self.alignmentStartHapwrtRef = start;
-    }
-    pub fn getEventMap(&self) -> Option<&EventMap> {
-        self.eventMap.as_deref()
-    }
-    pub fn setEventMap(&mut self, map: Option<EventMap>) {
-        self.eventMap = map.map(Rc::new);
-    }
-    // Uncollapsing retains the existing event map until the caller replaces it.
-    pub(crate) fn shareEventMap(&mut self, source: &Self) {
-        self.eventMap.clone_from(&source.eventMap);
     }
     pub fn getScore(&self) -> f64 {
         self.score
@@ -143,156 +125,141 @@ impl Haplotype {
     pub fn isCollapsed(&self) -> bool {
         self.isCollapsed
     }
-    pub fn setCollapsed(&mut self, collapsed: bool) {
-        self.isCollapsed = collapsed;
+    pub fn setCollapsed(&mut self, value: bool) {
+        self.isCollapsed = value;
     }
-    pub fn isPartiallyDetermined(&self) -> bool {
-        false
-    }
-    pub fn equals(&self, other: &Self) -> bool {
-        self.uniquenessValue == other.uniquenessValue
-            && self.reference == other.reference
-            && self.bases == other.bases
-    }
-    pub fn hashCode(&self, env: &mut JNIEnv) -> HtsResult<i32> {
-        env.with_local_frame(4, |env| {
-            let data = invoke!(env, &self.allele, "getBases", "()[B", &[])?.l()?;
-            Ok(env
-                .call_static_method("java/util/Arrays", "hashCode", "([B)I", &[(&data).into()])?
-                .i()?)
-        })
+
+    pub fn asLikelihoodHaplotype(&self) -> LikelihoodHaplotype<'_> {
+        LikelihoodHaplotype {
+            bases: self.getBases(),
+            reference: self.isReference(),
+            uniquenessValue: self.uniquenessValue,
+        }
     }
     pub fn SIZE_AND_BASE_ORDER(&self, other: &Self) -> Ordering {
-        self.bases
+        // Equal-length, non-symbolic allele bases are ASCII, in Java String order.
+        self.getBases()
             .len()
-            .cmp(&other.bases.len())
-            .then_with(|| self.bases.cmp(&other.bases))
-    }
-    pub fn toString(&self, env: &mut JNIEnv) -> HtsResult<String> {
-        env.with_local_frame(4, |env| text(env, &self.allele, "getDisplayString"))
+            .cmp(&other.getBases().len())
+            .then_with(|| {
+                if self.allele.isNoCall() || other.allele.isNoCall() {
+                    self.allele
+                        .getBaseString()
+                        .cmp(&other.allele.getBaseString())
+                } else {
+                    self.getBases().cmp(other.getBases())
+                }
+            })
     }
     pub fn setCigar(&mut self, cigar: &[CigarElement]) -> HtsResult<()> {
         let mut builder = CigarBuilder::new(false);
-        for &e in cigar {
-            builder.add(e)?;
+        for &element in cigar {
+            builder.add(element)?;
         }
         let normalized = builder.make()?;
-        let length = normalized
-            .iter()
-            .filter(|e| e.consumes_read_bases)
-            .fold(0i32, |n, e| n.wrapping_add(e.length));
+        let length = |elements: &[CigarElement]| {
+            elements
+                .iter()
+                .filter(|e| e.consumes_read_bases)
+                .fold(0i32, |n, e| n.wrapping_add(e.length))
+        };
+        let bases = length(&normalized);
         self.cigar = Some(normalized);
-        if length != self.bases.len() as i32 {
-            let desc = self
+        if bases != self.allele.length() {
+            let description = self
                 .cigar
                 .iter()
                 .flatten()
                 .map(|e| format!("{}{}", e.length, e.operator as char))
                 .collect::<String>();
-            return Err(invalid(&format!(
-                "Read length {} not equal to the read length of the cigar {length} {desc}",
-                self.bases.len()
+            return Err(invalid(format!(
+                "Read length {} not equal to the read length of the cigar {} {description}",
+                self.allele.length(),
+                length(cigar)
             )));
         }
         Ok(())
     }
-    pub fn getConsolidatedPaddedCigar(&self, padSize: i32) -> HtsResult<Vec<CigarElement>> {
-        if padSize < 0 {
-            return Err(invalid(&format!("padSize must be >= 0 but got {padSize}")));
+
+    pub fn trim<'a>(
+        &self,
+        loc: impl Into<Option<&'a SimpleInterval>>,
+        ignoreRefState: bool,
+    ) -> HtsResult<Option<Self>> {
+        let loc = loc.into().ok_or_else(|| invalid("Loc cannot be null"))?;
+        let genome = self
+            .getGenomeLocation()
+            .ok_or_else(|| invalid("Cannot trim a Haplotype without containing GenomeLoc"))?;
+        if !genome.contains(Some(loc)) {
+            return Err(invalid(format!("Can only trim a Haplotype to a containing span.  My loc is {genome} but wanted trim to {loc}")));
         }
-        let mut b = CigarBuilder::default();
-        for &e in self
-            .getCigar()
-            .ok_or_else(|| Failure(3, "java.lang.NullPointerException".into()))?
-        {
-            b.add(e)?;
-        }
-        b.add(CigarElement {
-            length: padSize,
-            operator: b'M',
-            consumes_read_bases: true,
-            consumes_reference_bases: true,
+        let cigar = self.getCigar().ok_or_else(|| {
+            invalid(format!(
+                "Cannot trim haplotype without a cigar {}",
+                self.allele.getDisplayString()
+            ))
         })?;
-        b.make()
+        let start = loc.getStart() - genome.getStart();
+        let stop = loc.getEnd() - genome.getStart();
+        let Some(bases) = getBasesCoveringRefInterval(start, stop, self.getBases(), 0, cigar)?
+        else {
+            return Ok(None);
+        };
+        if bases.is_empty() {
+            return Ok(None);
+        }
+        let trimmed = trimCigarByReference(cigar, start, stop)?;
+        let elements = trimmed.getCigar();
+        // Insertions on either endpoint have no corresponding base in the
+        // inclusive reference projection. Do not strip terminal deletions.
+        let Some(first) = elements.first() else {
+            return Err(Failure(
+                3,
+                "java.lang.IndexOutOfBoundsException: Index 0 out of bounds for length 0".into(),
+            ));
+        };
+        let begin = usize::from(!first.consumes_reference_bases);
+        let end =
+            elements.len() - usize::from(!elements[elements.len() - 1].consumes_reference_bases);
+        if end <= begin {
+            return Ok(None);
+        }
+        let mut result = Self::new(bases, !ignoreRefState && self.isReference())?;
+        result.setCigar(&elements[begin..end])?;
+        result.setGenomeLocation(loc.clone());
+        result.setScore(self.score);
+        result.setKmerSize(self.kmerSize);
+        result.setAlignmentStartHapwrtRef(self.alignmentStartHapwrtRef.wrapping_add(start));
+        Ok(Some(result))
     }
 }
 
 impl Haplotype {
-    /// Inclusive subinterval, in genomic coordinates. The one-argument Java
-    /// overload passes false for ignoreRefState.
-    pub fn trim<'a>(
-        &self,
-        env: &mut JNIEnv,
-        loc: impl Into<Option<&'a SimpleInterval>>,
-        ignoreRefState: bool,
-    ) -> HtsResult<Option<Self>> {
-        use crate::alignment_utils::{getBasesCoveringRefInterval, trimCigarByReference};
-        let loc = loc.into().ok_or_else(|| invalid("Loc cannot be null"))?;
-        let genome = self
-            .genomeLocation
-            .as_ref()
-            .ok_or_else(|| invalid("Cannot trim a Haplotype without containing GenomeLoc"))?;
-        if !genome.contains(Some(loc)) {
-            return Err(invalid(&format!("Can only trim a Haplotype to a containing span.  My loc is {genome} but wanted trim to {loc}")));
-        }
-        let Some(cigar) = self.getCigar() else {
-            return Err(invalid(&format!(
-                "Cannot trim haplotype without a cigar {}",
-                self.toString(env)?
-            )));
-        };
-        let start = loc.getStart() - genome.getStart();
-        let end = loc.getEnd() - genome.getStart();
-        let Some(sequence) = getBasesCoveringRefInterval(start, end, self.getBases(), 0, cigar)?
-        else {
-            return Ok(None);
-        };
-        if sequence.is_empty() {
-            return Ok(None);
-        }
-        let trimmed = trimCigarByReference(cigar, start, end)?;
-        let elements = trimmed.getCigar();
-        // Endpoint insertions have no corresponding base in the projected slice.
-        let first = usize::from(!elements[0].consumes_reference_bases);
-        let stop =
-            elements.len() - usize::from(!elements[elements.len() - 1].consumes_reference_bases);
-        if stop <= first {
-            return Ok(None);
-        }
-        // setCigar uses CigarBuilder(false) on exactly the retained elements.
-        let mut result = Self::new(env, sequence, !ignoreRefState && self.isReference())?;
-        result.setCigar(&elements[first..stop])?;
-        result.setGenomeLocation(loc.clone());
-        result.setScore(self.getScore());
-        result.setKmerSize(self.getKmerSize());
-        result.setAlignmentStartHapwrtRef(start.wrapping_add(self.getAlignmentStartHapwrtRef()));
-        Ok(Some(result))
-    }
-
-    /// Replace the requested reference span, returning a new unaligned
-    /// haplotype. No alignment or event metadata is copied during insertion.
+    /// Replace bases on this haplotype. The resulting allele deliberately has
+    /// no inherited location, alignment, score, events or reference state.
     pub fn insertAllele(
         &self,
-        env: &mut JNIEnv,
-        refAllele: &jni::objects::JObject,
-        altAllele: &jni::objects::JObject,
+        refAllele: &Allele,
+        altAllele: &Allele,
         insertLocation: i32,
     ) -> HtsResult<Option<Self>> {
-        use crate::read_utils::getReadIndexForReferenceCoordinateInCigar;
-        let myBases = self.getBases();
-        let refLength = invoke!(env, refAllele, "length", "()I", &[])?.i()?;
-        let altLength = invoke!(env, altAllele, "length", "()I", &[])?.i()?;
-        let start=self.getStart().ok_or_else(||Failure(3,"java.lang.NullPointerException: Cannot invoke \"htsjdk.samtools.util.Locatable.getStart()\" because \"this.genomeLocation\" is null".into()))?;
+        use crate::read_utils_native::getReadIndexForReferenceCoordinateInCigar;
+
+        let bases = self.getBases();
+        let start = self.getGenomeLocation().ok_or_else(|| Failure(3, "java.lang.NullPointerException: Cannot invoke \"htsjdk.samtools.util.Locatable.getStart()\" because \"this.genomeLocation\" is null".into()))?.getStart();
+        let refLength = refAllele.length();
+        let altLength = altAllele.length();
         if refLength > altLength && insertLocation == start.wrapping_sub(1) {
-            let Some(rest) = myBases.get((refLength - altLength) as usize..) else {
+            // The common anchor lies immediately before the haplotype.
+            let Some(rest) = bases.get((refLength - altLength) as usize..) else {
                 return Ok(None);
             };
-            return Self::new(env, rest, false).map(Some);
+            return Self::new(rest, false).map(Some);
         }
         if insertLocation < start {
             return Ok(None);
         }
-        let cigar=self.getCigar().ok_or_else(||Failure(3,"java.lang.NullPointerException: Cannot invoke \"htsjdk.samtools.Cigar.iterator()\" because \"cigar\" is null".into()))?;
+        let cigar = self.getCigar().ok_or_else(|| Failure(3, "java.lang.NullPointerException: Cannot invoke \"htsjdk.samtools.Cigar.iterator()\" because \"cigar\" is null".into()))?;
         let Some((offset, op)) =
             getReadIndexForReferenceCoordinateInCigar(start, cigar, insertLocation)
         else {
@@ -303,14 +270,14 @@ impl Haplotype {
         }
         let offset = offset as usize;
         let after = offset + refLength as usize;
-        if after > myBases.len() {
+        if after > bases.len() {
             return Ok(None);
         }
-        let alt = bases(env, altAllele)?;
-        let mut sequence = Vec::with_capacity(myBases.len() - refLength as usize + alt.len());
-        sequence.extend_from_slice(&myBases[..offset]);
-        sequence.extend_from_slice(&alt);
-        sequence.extend_from_slice(&myBases[after..]);
-        Self::new(env, &sequence, false).map(Some)
+        let alt = altAllele.getBases();
+        let mut sequence = Vec::with_capacity(bases.len() - refLength as usize + alt.len());
+        sequence.extend_from_slice(&bases[..offset]);
+        sequence.extend_from_slice(alt);
+        sequence.extend_from_slice(&bases[after..]);
+        Self::new(&sequence, false).map(Some)
     }
 }

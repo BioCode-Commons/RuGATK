@@ -4,7 +4,7 @@ use crate::{
     copy_number_argument_validation_utils::integer,
     failure::{Failure, HtsResult},
     gatk_tool_native::sequences,
-    locus_walker_context::{ContextIterator, LocusWalkerContext},
+    locus_walker_context::LocusWalkerContext,
     locus_walker_native::MAX_DEPTH_PER_SAMPLE_NAME,
     read_walker_native::{library, sam::makeReadFilter, setReadTraversalBounds, ReadsPathDataSource, ARGS},
     reference_context_native::ReferenceContext,
@@ -17,6 +17,10 @@ use rupicard_barclay::argparser::command_line_argument_parser::{
     ArgumentSpec as Spec, ParsedArguments,
 };
 use std::{ffi::OsStr, process::ExitCode};
+
+#[path = "../../utils/locusiterator/AlignmentContextIteratorBuilder.rs"]
+mod alignment_context_builder;
+use alignment_context_builder::AlignmentContextIteratorBuilder;
 
 pub(crate) trait LocusWalker: Sized {
     const REQUIRES_REFERENCE: bool = false;
@@ -84,20 +88,8 @@ pub(crate) trait LocusWalker: Sized {
                 .and_then(|seq| seq.getSequenceName());
             SimpleInterval::new(name, region.start, region.end).map_err(user)
         }).collect::<HtsResult<Vec<_>>>()?;
-        let bounded = !intervals.is_empty() || unmapped;
-        let empty = if Self::EMIT_EMPTY_LOCI {
-            let requested = if bounded {
-                intervals.clone()
-            } else {
-                master.unwrap_or(dict).getSequences().iter().map(|sequence| {
-                    SimpleInterval::new(sequence.getSequenceName(), 1, sequence.getSequenceLength())
-                        .map_err(user)
-                }).collect::<HtsResult<Vec<_>>>()?
-            };
-            Some(crate::interval_alignment_context_iterator_native::IntervalAlignmentContextIterator::new(requested))
-        } else {
-            None
-        };
+        let mut builder = AlignmentContextIteratorBuilder::new(&intervals, unmapped);
+        builder.setEmitEmptyLoci(Self::EMIT_EMPTY_LOCI, master.unwrap_or(dict))?;
         Self::validateHeader(header)?;
         let mut tool = Self::onTraversalStart(args, header, master.unwrap_or(dict))?;
         let result = (|| {
@@ -106,17 +98,7 @@ pub(crate) trait LocusWalker: Sized {
                     "Argument max-depth-per-sample has a bad value: {depth}. should be a positive number"
                 )));
             }
-            let mut contexts = ContextIterator::new(
-                source.getHeader(), bounded.then_some(intervals.as_slice()), reference,
-                Self::needsReadNames(args), None,
-            )?;
-            if Self::NEEDS_READ_GROUPS {
-                contexts.enableReadGroups(source.getHeader());
-            }
-            contexts.setEmitEmptyLoci(empty);
-            contexts.setIncludeNs(Self::INCLUDE_NS);
-            contexts.setPileupCache(Self::USE_PILEUP_CACHE);
-            contexts.setNeedsMateInformation(Self::needsMateInformation(args));
+            let mut contexts = builder.build::<Self>(args, source.getHeader(), reference)?;
             if depth > 0 {
                 let manager = crate::read_state_manager_native::ReadStateManager::new(
                     contexts.sampleCount(), depth,

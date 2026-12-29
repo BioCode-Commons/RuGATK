@@ -6,7 +6,6 @@ pub fn isArtifact(alternate: i32, reference: i32, maxMedianFragmentLengthDiffere
     f64::from(alternate.wrapping_sub(reference).wrapping_abs()) > maxMedianFragmentLengthDifference
 }
 
-#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
 pub mod native {
     use crate::{
         failure::HtsResult, gatk_vcf_constants as keys, hard_filter::HardFilter,

@@ -1,91 +1,84 @@
-//! Allele-specific filter decoding, merging, and encoding.
+//! Native allele and site filter operations from AlleleFilterUtils.java.
 #![allow(non_snake_case)]
 use crate::{
-    annotation_utils as annotations,
+    annotation_utils_native as annotations,
+    failure::HtsResult,
     gatk_vcf_constants::{AS_FILTER_STATUS_KEY, SITE_LEVEL_FILTERS},
-    java_stack_trace::Site,
-    numt_diagnostics::native_error,
-    reference_types::HtsResult,
+    variant_walker_base_native::internal,
 };
-use jni::{
-    objects::{JObject, JString},
-    JNIEnv,
-};
-pub(crate) fn decodeASFilters(env: &mut JNIEnv, vc: &JObject) -> HtsResult<Vec<Vec<String>>> {
-    let info = env
-        .call_method(
-            vc,
-            "getCommonInfo",
-            "()Lhtsjdk/variant/variantcontext/CommonInfo;",
-            &[],
-        )?
-        .l()?;
-    let key = env.new_string(AS_FILTER_STATUS_KEY)?;
-    let empty = env.new_string("")?;
-    let s = JString::from(
-        env.call_method(
-            info,
-            "getAttributeAsString",
-            "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
-            &[(&key).into(), (&empty).into()],
-        )?
-        .l()?,
-    );
-    let raw: String = env.get_string(&s)?.into();
-    annotations::decodeAnyASListWithRawDelim(env, &raw)?
-        .into_iter()
-        .map(|v| {
-            Ok(annotations::decodeAnyASList(env, &v)?
-                .into_iter()
-                .map(|x| x.trim_matches(|c| c <= '\u{20}').to_owned())
-                .collect())
-        })
-        .collect()
+use ruhtsjdk::htsjdk::variant::variantcontext::{VariantContext, VariantContextBuilder};
+use rupicard_jdk::java::lang::j_str::JStr;
+
+pub(crate) fn decodeASFilters(vc: &VariantContext) -> Vec<Vec<String>> {
+    let Some(raw) = vc.getAttributeAsString(AS_FILTER_STATUS_KEY, None) else {
+        return Vec::new();
+    };
+    annotations::decodeAnyASListWithRawDelim(&raw).into_iter().map(|values| {
+        annotations::decodeAnyASList(&values).into_iter()
+            .map(|s| JStr::from(s.as_str()).trim().to_string_lossy()).collect()
+    }).collect()
 }
-fn encodeASFilters(value: &[Vec<String>]) -> String {
-    let rows = value
-        .iter()
-        .map(|v| annotations::encodeStringList(v))
-        .collect::<Vec<_>>();
-    annotations::encodeAnyASListWithRawDelim(&rows)
+
+pub(crate) fn encodeASFilters(filters: &[Vec<String>]) -> String {
+    let entries = filters.iter().map(|v| annotations::encodeStringList(v)).collect::<Vec<_>>();
+    annotations::encodeAnyASListWithRawDelim(&entries)
 }
-fn addAlleleFilters(current: &[String], new_filters: &[String]) -> Vec<String> {
-    if new_filters.is_empty() {
-        return current.to_vec();
-    }
+
+fn addAlleleFilters(current: Vec<String>, newFilters: &[String]) -> Vec<String> {
+    if newFilters.is_empty() { return current; }
     if current.is_empty() || (current.len() == 1 && current[0] == SITE_LEVEL_FILTERS) {
-        return new_filters.to_vec();
+        return newFilters.to_vec();
     }
-    let mut merged = Vec::new();
-    for filter in current.iter().chain(new_filters) {
-        if !merged.contains(filter) {
-            merged.push(filter.clone());
-        }
+    let mut merged = Vec::with_capacity(current.len() + newFilters.len());
+    for name in current.into_iter().chain(newFilters.iter().cloned()) {
+        if !merged.contains(&name) { merged.push(name); }
     }
     merged
 }
-pub(crate) fn getMergedASFilterString(
-    env: &mut JNIEnv,
-    vc: &JObject,
-    isFiltered: &[bool],
-    filterName: &str,
-) -> HtsResult<String> {
-    let alleleFilters = decodeASFilters(env, vc)?;
-    if isFiltered.len() != alleleFilters.len() {
-        return Err(native_error(env,"java.lang.IllegalArgumentException","java/lang/IllegalArgumentException","lists are not the same size",
-          &[Site::new("org.broadinstitute.hellbender.utils.Utils","validateArg","Utils.java",798),Site::new("org.broadinstitute.hellbender.tools.walkers.mutect.filtering.AlleleFilterUtils","getMergedASFilterString","AlleleFilterUtils.java",49)])?);
+
+pub(crate) fn addAlleleAndSiteFilters(
+    vc: VariantContext,
+    newAlleleFilters: &[Vec<String>],
+    invalidatePreviousFilters: bool,
+) -> HtsResult<VariantContext> {
+    let Some(first) = newAlleleFilters.first() else { return Ok(vc) };
+    let mut current = decodeASFilters(&vc);
+    if !current.is_empty() && newAlleleFilters.len() != current.len() {
+        return Ok(vc);
     }
-    let name = filterName.to_owned();
-    let updated = alleleFilters
-        .into_iter()
-        .zip(isFiltered)
-        .map(|(filters, pass)| {
-            if *pass {
-                addAlleleFilters(&filters, std::slice::from_ref(&name))
-            } else {
-                filters
-            }
-        })
-        .collect::<Vec<_>>();
-    Ok(encodeASFilters(&updated))
+    if current.is_empty() || invalidatePreviousFilters {
+        current = vec![vec![SITE_LEVEL_FILTERS.to_owned()]; newAlleleFilters.len()];
+    }
+    let updated = current.into_iter().zip(newAlleleFilters)
+        .map(|(previous, new)| addAlleleFilters(previous, new)).collect::<Vec<_>>();
+    let mut builder = VariantContextBuilder::fromVariant(&vc);
+    builder.attribute(AS_FILTER_STATUS_KEY, encodeASFilters(&updated));
+    if invalidatePreviousFilters { builder.unfiltered(); }
+    // Intersect only the newly generated allele sets. Previous site
+    // filters stay in the builder unless explicitly invalidated.
+    for name in first {
+        if newAlleleFilters[1..].iter().all(|s| s.contains(name)) {
+            builder.filter(name.as_str()).map_err(internal)?;
+        }
+    }
+    if !invalidatePreviousFilters && builder.getFilters().is_none_or(<[_]>::is_empty) {
+        builder.passFilters();
+    }
+    builder.makeOwned().map_err(internal)
+}
+
+pub(crate) fn getMergedASFilterString(
+    vc: &VariantContext, isFiltered: &[bool], name: &str,
+) -> HtsResult<String> {
+    let filters = decodeASFilters(vc);
+    if filters.len() != isFiltered.len() {
+        return Err(crate::queryname_sam::exception("java.lang.IllegalArgumentException", "lists are not the same size"));
+    }
+    let mut updated = String::new();
+    for (i, (current, &failed)) in filters.into_iter().zip(isFiltered).enumerate() {
+        if i != 0 { updated.push('|'); }
+        let names = if failed { addAlleleFilters(current, &[name.to_owned()]) } else { current };
+        updated.push_str(&names.join(","));
+    }
+    Ok(updated)
 }

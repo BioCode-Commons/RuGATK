@@ -3,6 +3,7 @@ use crate::{
     failure::HtsResult,
     genomicsdb_import_native_cli::command_line::tool_header_lines,
     joint_arguments::{GenotypeOptions, JointArguments},
+    queryname_sam::getCommandLineWithPlugins,
 };
 use ruhtsjdk::htsjdk::variant::vcf::VCFMetadataLine;
 use rupicard_jdk::java::lang::double;
@@ -70,25 +71,6 @@ const DECLARATIONS: &[(&str, Option<&str>)] = &[
     ("disable-bam-index-caching", Some("false")),
     ("sites-only-vcf-output", Some("false")),
     ("tmp-dir", None),
-    ("help", Some("false")),
-    ("version", Some("false")),
-    ("arguments_file", None),
-    ("showHidden", Some("false")),
-    ("verbosity", Some("INFO")),
-    ("QUIET", Some("false")),
-    ("use-jdk-deflater", Some("false")),
-    ("use-jdk-inflater", Some("false")),
-    ("gcs-max-retries", Some("20")),
-    ("gcs-project-for-requester-pays", Some("")),
-    ("disable-tool-default-read-filters", Some("false")),
-    ("keep-specific-combined-raw-annotation", None),
-    ("annotation", None),
-    ("annotations-to-exclude", None),
-    ("annotation-group", None),
-    ("disable-tool-default-annotations", Some("false")),
-    ("enable-all-annotations", Some("false")),
-    ("founder-id", None),
-    ("flow-order-for-annotations", None),
 ];
 
 pub(super) fn get_default_tool_vcf_header_lines(
@@ -99,15 +81,11 @@ pub(super) fn get_default_tool_vcf_header_lines(
         return Ok(vec![]);
     }
     let mut command = args.tool.to_owned();
-    let mut defaults = String::new();
-    let plugins = crate::gatk_annotation_plugin_native::jointArgumentDefaults(&args.parsed);
-    for &(name, default) in DECLARATIONS.iter().chain(&plugins) {
+    let mut defaults = Vec::with_capacity(DECLARATIONS.len());
+    for &(name, default) in DECLARATIONS {
         if !args.has(name) {
-            if let Some(text) = default {
-                defaults.push_str(" --");
-                defaults.push_str(name);
-                defaults.push(' ');
-                defaults.push_str(text);
+            if default.is_some() {
+                defaults.push((name, default));
             }
             continue;
         }
@@ -187,8 +165,7 @@ pub(super) fn get_default_tool_vcf_header_lines(
                     command.push_str(&options.max_genomicsdb_alternate_alleles.to_string())
                 }
                 "sample-ploidy" => command.push_str(&options.sample_ploidy.to_string()),
-                "num-reference-samples-if-no-call" | "denovo-parent-gq-threshold" | "denovo-depth-threshold"
-                | "max-variants-per-shard" => {
+                "num-reference-samples-if-no-call" | "max-variants-per-shard" => {
                     use rupicard_jdk::java::lang::{integer, j_str::JStr};
                     let number = integer::parseInt(&JStr::from(value.as_str())).map_err(super::error)?;
                     command.push_str(&number.to_string());
@@ -197,7 +174,6 @@ pub(super) fn get_default_tool_vcf_header_lines(
                     command.push_str(&double::toString(options.standard_confidence_for_calling))
                 }
                 "heterozygosity" | "heterozygosity-stdev" | "indel-heterozygosity"
-                | "dirichlet-prior-pseudo-count" | "pseudo-count-weight-decay-rate"
                 | "tumor-lod-to-emit" | "somatic-quality-threshold" | "allele-fraction-error" => {
                     command.push_str(&double::toString(super::number(args, name, 0.0)?))
                 }
@@ -209,6 +185,21 @@ pub(super) fn get_default_tool_vcf_header_lines(
             }
         }
     }
-    command.push_str(&defaults);
+    // getPluginDescriptors registers read filters first. The annotation
+    // collection declares its extra field before the inherited arguments.
+    let [assembly, rms, prior, keep, decay, parent_gq, depth] =
+        crate::gatk_annotation_plugin_native::jointArgumentDefaults(&args.parsed);
+    let plugins = [
+        ("keep-specific-combined-raw-annotation", None),
+        ("annotation", None),
+        ("annotations-to-exclude", None),
+        ("annotation-group", None),
+        ("disable-tool-default-annotations", Some("false")),
+        ("enable-all-annotations", Some("false")),
+        ("founder-id", None),
+        ("flow-order-for-annotations", None),
+        assembly, rms, prior, keep, decay, parent_gq, depth,
+    ];
+    let command = getCommandLineWithPlugins(&command, &args.parsed, &defaults, true, &plugins);
     tool_header_lines(args, command)
 }

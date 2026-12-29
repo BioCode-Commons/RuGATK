@@ -12,8 +12,6 @@ use std::{
 };
 
 // Only the compatibility build still uses the legacy interval command.
-#[cfg(feature = "htsjdk-jni")]
-mod reference_jvm;
 
 fn dictionary(reference: &dyn ReferenceSequenceFile, out: &mut dyn Write) -> Result<(), String> {
     let dict = reference
@@ -60,28 +58,10 @@ fn slices(
 fn read() -> Result<ExitCode, String> {
     // Native tools must see the complete command, including global version
     // requests, before argument-file expansion and required-argument checks.
-    #[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
     if matches!(env::args().nth(1).as_deref(), Some("CountBasesInReference" | "CompareIntervalLists")) {
         return Ok(gatk_rs::main_program::mainEntry());
     }
     let args: Vec<_> = env::args().skip(1).collect();
-    #[cfg(feature = "htsjdk-jni")]
-    if let Some((tool, options)) = args.split_first() {
-        match tool.as_str() {
-            "CountBasesInReference" => {
-                let options = env::args_os().skip(2).collect::<Vec<_>>();
-                return Ok(gatk_rs::count_bases_in_reference::run_os(&options));
-            }
-            "CompareIntervalLists" => {
-                return reference_jvm::with_tool_dependencies(
-                    reference_jvm::pinned_jvm::READ_COMMAND,
-                    false,
-                    |env| Ok(gatk_rs::compare_interval_lists::run_worker(env, options)),
-                )
-            }
-            _ => {}
-        }
-    }
     let [path, operation, rest @ ..] = args.as_slice() else {
         return Err("java.lang.IllegalArgumentException: expected FASTA path and operation".into());
     };

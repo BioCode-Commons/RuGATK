@@ -1,7 +1,8 @@
 //! Per-context alternate observations at depth one.
 #![allow(non_snake_case)]
 use crate::{
-    f1r2_filter_constants::{BIN_NAME, MIDDLE_INDEX},
+    f1r2_filter_constants::MIDDLE_INDEX,
+    f1r2_filter_utils::createAltHistogram,
     nucleotide::Nucleotide,
     read_orientation::ReadOrientation,
 };
@@ -21,12 +22,8 @@ impl DepthOneHistograms {
                 continue;
             }
             for orientation in ReadOrientation::values() {
-                let mut h = Histogram::withLabels(
-                    BIN_NAME,
-                    format!("{context}_{}_{orientation:?}", alt.encodeAsString()),
-                );
-                h.prefillBins(1..=maxDepth);
-                bins[Self::index(alt, orientation)] = Some(h);
+                bins[Self::index(alt, orientation)] =
+                    Some(createAltHistogram(context, alt, orientation, maxDepth));
             }
         }
         Self { maxDepth, bins }

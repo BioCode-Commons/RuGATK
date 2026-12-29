@@ -6,7 +6,7 @@ use std::{borrow::Cow, thread};
 
 pub const MANDATORY_PROPERTIES: &[(&str, &str)] = &[
     ("spark.serializer", "org.apache.spark.serializer.KryoSerializer"),
-    ("spark.kryo.registrator", "org.broadinstitute.hellbender.engine.spark.GATKRegistrator"),
+    ("spark.kryo.registrator", crate::gatk_registrator::GATKRegistrator::CLASS_NAME),
     ("spark.hadoop.fs.file.impl", "org.broadinstitute.hellbender.engine.spark.NonChecksumLocalFileSystem"),
 ];
 pub const DEFAULT_PROPERTIES: &[(&str, &str)] = &[

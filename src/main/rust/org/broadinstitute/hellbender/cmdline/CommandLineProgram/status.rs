@@ -1,7 +1,7 @@
 //! Shared tool status text for JNI and native command dispatch.
 #![allow(non_snake_case)]
 pub(crate) enum ToolStatus {
-    #[cfg_attr(not(feature = "htsjdk-jni"), allow(dead_code))]
+    #[allow(dead_code)]
     Beta,
     Experimental,
 }
@@ -20,7 +20,6 @@ pub(crate) fn getToolStatusWarning(name: &str, status: ToolStatus, useTerminalCo
     format!("\n\n{red}   {edge}\n\n   Warning: {name} is {description}\n\n   {edge}{reset}\n\n")
 }
 
-#[cfg(feature = "jvm-free")]
 pub(crate) fn warnOnToolStatus(name: &str, status: ToolStatus) {
     let date = rupicard_jdk::java::util::date::now_string();
     let time = date.split_ascii_whitespace().nth(3).unwrap_or_default();

@@ -5,6 +5,7 @@
 use crate::{
     failure::{Failure, HtsResult},
     interval_argument_collection_native::IntervalArgumentCollection,
+    optional_interval_argument_collection::OptionalIntervalArgumentCollection,
     path_line_iterator::PathLineIterator,
     simple_interval::SimpleInterval,
     variant_walker::native::user,
@@ -26,28 +27,23 @@ use std::{io, sync::Arc};
 
 #[derive(Default)]
 pub struct RequiredIntervalArgumentCollection<'a> {
-    intervalStrings: Vec<&'a str>,
+    intervals: OptionalIntervalArgumentCollection<'a>,
 }
 
 impl<'a> RequiredIntervalArgumentCollection<'a> {
-    pub const INTERVALS: ArgumentSpec<'static> = ArgumentSpec::new("intervals", "L", false, true)
-        .required()
-        .suppress_file_expansion();
+    pub const INTERVALS: ArgumentSpec<'static> =
+        OptionalIntervalArgumentCollection::INTERVALS.required();
 
     pub fn new(args: &'a ParsedArguments) -> Self {
-        let mut result = Self::default();
-        for spec in args.values("intervals") {
-            result.addToIntervalStrings(spec);
-        }
-        result
+        Self { intervals: OptionalIntervalArgumentCollection::new(args) }
     }
 
     pub fn getIntervalStrings(&self) -> &[&str] {
-        &self.intervalStrings
+        self.intervals.getIntervalStrings()
     }
 
     pub fn addToIntervalStrings(&mut self, newInterval: &'a str) {
-        self.intervalStrings.push(newInterval);
+        self.intervals.addToIntervalStrings(newInterval);
     }
 
     pub fn getIntervals(
@@ -55,7 +51,7 @@ impl<'a> RequiredIntervalArgumentCollection<'a> {
         args: &ParsedArguments,
         dictionary: &SAMSequenceDictionary,
     ) -> HtsResult<Vec<SimpleInterval>> {
-        if self.intervalStrings.is_empty() {
+        if self.getIntervalStrings().is_empty() {
             return Err("Argument intervals was missing: Argument 'intervals' is required".into());
         }
         resolveIntervals(self.getIntervalStrings(), args, dictionary)
@@ -97,7 +93,7 @@ pub(crate) fn collectionWithFiles<'a>(
     let joinAdjacent = args.get("interval-padding").is_none()
         && args.get("interval-set-rule").unwrap_or("UNION") == "UNION"
         && args.get("interval-merging-rule").unwrap_or("ALL") == "ALL";
-    let mut collection = expandCollection(specs, args, dictionary, joinAdjacent)?;
+    let mut collection = expandCollection(specs.to_vec(), args, dictionary, joinAdjacent)?;
     for name in [
         "interval-set-rule",
         "interval-merging-rule",
@@ -121,53 +117,87 @@ pub(crate) struct ReadIntervalOptions {
 }
 
 impl ReadIntervalOptions {
+    // These are the effective settings after argument conversion. Negative
+    // padding has already been clamped for traversal by bind().
+    pub(crate) fn getIntervalPadding(&self) -> i32 {
+        self.ip.unwrap_or(0)
+    }
+
+    pub(crate) fn getIntervalExclusionPadding(&self) -> i32 {
+        self.ixp
+    }
+
+    pub(crate) fn getIntervalSetRule(&self) -> crate::interval_set_rule::IntervalSetRule {
+        use crate::interval_set_rule::IntervalSetRule;
+        if self.intersection { IntervalSetRule::INTERSECTION } else { IntervalSetRule::UNION }
+    }
+
     pub(crate) fn bind(args: &ParsedArguments<'_>) -> HtsResult<Self> {
-        let nondefault = |name: &str, class: &str, first: &str, second: &str| {
-            match args.get(name) {
-                None | Some("null") => Ok(false),
-                Some(raw) if raw == first => Ok(false),
-                Some(raw) if raw == second => Ok(true),
-                Some(raw) => Err(Failure(1, format!(
-                    "Argument {name} has a bad value: {raw}. '{raw}' is not a valid value for {class}. Allowed values are Possible values: {{{first}, {second}}} "
-                ))),
-            }
-        };
-        let padding = |name: &str, short: &str| {
-            match args.get(name) {
-                None => Ok(None),
-                Some("null") => Err(Failure(1, format!(
-                    "Illegal argument value: Argument '{short}/{name}' is not a nullable argument type."
-                ))),
-                Some(raw) => crate::apply_bqsr_unique_arguments::integer(name, raw)
-                    .map(|value| Some(value.max(0))),
-            }
-        };
+        Self::bind_set(args)?.bind_merge(args)?.bind_exclusion(args)?.bind_padding(args)
+    }
+
+    // Barclay interleaves these conversions with unrelated tool options.
+    // Preserve None for an omitted padding, distinct from an explicit zero.
+    pub(crate) fn bind_set(args: &ParsedArguments<'_>) -> HtsResult<Self> {
+        let intersection = Self::nondefault(args, "interval-set-rule", "IntervalSetRule", "UNION", "INTERSECTION")?;
+        Ok(Self { ip: None, ixp: 0, intersection, adjacent: true })
+    }
+
+    pub(crate) fn bind_merge(mut self, args: &ParsedArguments<'_>) -> HtsResult<Self> {
+        self.adjacent = !Self::nondefault(args, "interval-merging-rule", "IntervalMergingRule", "ALL", "OVERLAPPING_ONLY")?;
+        Ok(self)
+    }
+
+    pub(crate) fn bind_exclusion(mut self, args: &ParsedArguments<'_>) -> HtsResult<Self> {
+        self.ixp = Self::padding(args, "interval-exclusion-padding", "ixp")?.unwrap_or(0);
+        Ok(self)
+    }
+
+    pub(crate) fn bind_padding(mut self, args: &ParsedArguments<'_>) -> HtsResult<Self> {
+        self.ip = Self::padding(args, "interval-padding", "ip")?;
+        Ok(self)
+    }
+
+    fn nondefault(
+        args: &ParsedArguments<'_>, name: &str, class: &str, first: &str, second: &str,
+    ) -> HtsResult<bool> {
         // IntervalUtils treats a cleared set/merge rule like UNION/ALL.
-        let intersection = nondefault("interval-set-rule", "IntervalSetRule", "UNION", "INTERSECTION")?;
-        let adjacent = !nondefault("interval-merging-rule", "IntervalMergingRule", "ALL", "OVERLAPPING_ONLY")?;
-        let ixp = padding("interval-exclusion-padding", "ixp")?.unwrap_or(0);
-        let ip = padding("interval-padding", "ip")?;
-        Ok(Self { ip, ixp, intersection, adjacent })
+        match args.get(name) {
+            None | Some("null") => Ok(false),
+            Some(raw) if raw == first => Ok(false),
+            Some(raw) if raw == second => Ok(true),
+            Some(raw) => Err(Failure(1, format!(
+                "Argument {name} has a bad value: {raw}. '{raw}' is not a valid value for {class}. Allowed values are Possible values: {{{first}, {second}}} "
+            ))),
+        }
+    }
+
+    fn padding(args: &ParsedArguments<'_>, name: &str, short: &str) -> HtsResult<Option<i32>> {
+        match args.get(name) {
+            None => Ok(None),
+            Some("null") => Err(Failure(1, format!(
+                "Illegal argument value: Argument '{short}/{name}' is not a nullable argument type."
+            ))),
+            Some(raw) => crate::apply_bqsr_unique_arguments::integer(name, raw)
+                .map(|value| Some(value.max(0))),
+        }
     }
 
     pub(crate) fn resolve(
         self, args: &ParsedArguments<'_>, dictionary: &SAMSequenceDictionary,
     ) -> HtsResult<(Vec<SimpleInterval>, bool)> {
-        let specs = args.values("intervals").iter().map(String::as_str).collect::<Vec<_>>();
+        let specs = OptionalIntervalArgumentCollection::new(args).intoIntervalStrings();
         let ordinary = self.ip.is_none() && !self.intersection && self.adjacent;
-        expandCollection(&specs, args, dictionary, ordinary)?.parseBound(
+        expandCollection(specs, args, dictionary, ordinary)?.parseBound(
             || Ok(dictionary), self.ip.unwrap_or(0), self.ixp, self.intersection, i32::from(self.adjacent),
         )
     }
 }
 
 fn expandCollection<'a>(
-    specs: &[&'a str], args: &'a ParsedArguments, dictionary: &SAMSequenceDictionary, ordinary: bool,
+    specs: Vec<&'a str>, args: &'a ParsedArguments, dictionary: &SAMSequenceDictionary, ordinary: bool,
 ) -> HtsResult<IntervalArgumentCollection<'a>> {
     let mut collection = IntervalArgumentCollection::default();
-    // IntervalUtils.loadIntervals combines the set from each occurrence
-    // of -L, not each individual row of a BED, VCF or interval list.
-    collection.intervalStrings = specs.to_vec();
     let excluded = args.values("exclude-intervals");
     for value in excluded {
         collection.argument("exclude-intervals", value)?;
@@ -190,6 +220,8 @@ fn expandCollection<'a>(
             collection.expandedFiles.insert(spec, rows);
         }
     }
+    // Keep each occurrence of -L as a unit, including file-backed arguments.
+    collection.intervalStrings = specs;
     Ok(collection)
 }
 
@@ -402,7 +434,7 @@ fn expandIntervals<'a>(
             featureFileToIntervals(spec, VCFIntervalCodec::default(), dictionary, &mut intervals, joinAdjacent)?;
         } else {
             let mut reader = PathLineIterator::new(&source)?;
-            for item in reader.iterator() {
+            for item in reader.iterator()? {
                 let line = item.map_err(|error| {
                     let reason = error.1.strip_prefix("java.io.UncheckedIOException: ")
                         .unwrap_or(&error.1);

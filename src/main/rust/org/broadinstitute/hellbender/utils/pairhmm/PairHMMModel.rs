@@ -1,98 +1,136 @@
-//! Transition probabilities from GATK PairHMMModel.
+//! Linear transition probabilities used by the Java LOGLESS_CACHING PDHMM.
+//! Keep the Jacobian table rounding and the log/log10 round-trip.
+#![allow(non_snake_case)]
+use crate::{failure::HtsResult, qual_quantizer::log10, queryname_sam::exception};
+use rupicard_core::picard::fingerprint::haplotype_probabilities_using_log_likelihoods::probability_pow10 as pow10;
+use std::sync::LazyLock;
 
-use super::quality_utils::{qual_to_error_prob_log10, qual_to_prob_log10};
-use super::Log10Math;
+const MAX_QUAL: usize = 254;
+const MAX_GAP: usize = i8::MAX as usize;
+static ERRORS: LazyLock<[f64; MAX_QUAL + 1]> = LazyLock::new(|| {
+    std::array::from_fn(|q| {
+        let table = &crate::quality_utils_bqsr::ERROR_PROB;
+        table
+            .get(q)
+            .copied()
+            .unwrap_or_else(|| pow10(q as f64 / -10.0))
+    })
+});
 
-pub(super) struct Transitions {
-    pub(super) insertion_open: f64,
-    pub(super) deletion_open: f64,
-    pub(super) gap_extend: f64,
-    pub(super) gap_close: f64,
-    pub(super) stay_matched: f64,
-}
-
-/// GATK PairHMMModel.qualToTransProbsLog10, with shared I/D gap transitions.
-pub(super) fn qual_to_trans_probs_log10(
-    ins: u8,
-    del: u8,
-    gcp: u8,
-    math: &Log10Math<'_>,
-) -> Result<Transitions, &'static str> {
-    if ins > 127 || del > 127 || gcp > 127 {
-        return Err("gap quality exceeds the signed Java byte range");
-    }
-    let insertion_open = qual_to_error_prob_log10(ins);
-    let deletion_open = qual_to_error_prob_log10(del);
-    Ok(Transitions {
-        insertion_open,
-        deletion_open,
-        gap_extend: qual_to_error_prob_log10(gcp),
-        gap_close: qual_to_prob_log10(gcp, &math.ops),
-        stay_matched: log_match_to_match(insertion_open, deletion_open, math),
+pub fn qualToErrorProb(qual: u8) -> HtsResult<f64> {
+    ERRORS.get(qual as usize).copied().ok_or_else(|| {
+        exception(
+            "java.lang.ArrayIndexOutOfBoundsException",
+            format!("Index {qual} out of bounds for length {}", ERRORS.len()),
+        )
     })
 }
 
-fn log_match_to_match(insertion: f64, deletion: f64, math: &Log10Math<'_>) -> f64 {
-    // The transition cache uses the Jacobian table even in EXACT mode.
-    let combined = insertion.max(deletion) + math.jacobian_correction((insertion - deletion).abs());
-    let error = math.ops.pow10(combined).min(1.0);
-    math.ops.log1p(-error) * math.ops.inv_ln10
+pub(crate) fn matchToMatchLog10(
+    i: usize,
+    j: usize,
+    pow10: fn(f64) -> f64,
+    log10: fn(f64) -> f64,
+) -> f64 {
+    let a = -0.1 * i as f64;
+    let b = -0.1 * j as f64;
+    let diff = b - a;
+    let correction = if diff < 8.0 {
+        let k = (diff * 10000.0 + 0.5) as i32;
+        log10(1.0 + pow10(f64::from(-k) * 0.0001))
+    } else {
+        0.0
+    };
+    (-pow10(b + correction).min(1.0)).ln_1p() * (1.0 / std::f64::consts::LN_10)
 }
 
-#[cfg(feature = "htsjdk-jni")]
-pub(super) struct ProbabilityTable {
-    errors: Vec<f64>,
-    matches: Vec<f64>,
+// qualToTransProbs rejects negative Java byte values, so only the signed
+// nonnegative part of the triangular table can be reached from this path.
+static MATCH: LazyLock<Vec<f64>> = LazyLock::new(|| {
+    let mut table = Vec::with_capacity((MAX_GAP + 1) * (MAX_GAP + 2) / 2);
+    for i in 0..=MAX_GAP {
+        for j in 0..=i {
+            table.push(pow10(matchToMatchLog10(i, j, pow10, log10)));
+        }
+    }
+    table
+});
+
+#[derive(Copy, Clone, Debug, Default)]
+pub struct Transitions {
+    pub matchToMatch: f64,
+    pub indelToMatch: f64,
+    pub matchToInsertion: f64,
+    pub insertionToInsertion: f64,
+    pub matchToDeletion: f64,
+    pub deletionToDeletion: f64,
 }
-#[cfg(feature = "htsjdk-jni")]
-#[allow(non_snake_case)]
-impl ProbabilityTable {
-    pub(super) fn new(math: &Log10Math<'_>) -> Self {
-        const MAX_QUAL: usize = 254;
-        let errors = (0..=MAX_QUAL)
-            .map(|i| math.ops.pow10(i as f64 / -10.0))
-            .collect();
-        let mut matches = Vec::with_capacity((MAX_QUAL + 1) * (MAX_QUAL + 2) / 2);
-        for i in 0..=MAX_QUAL {
+
+fn validateQualities(insQual: u8, delQual: u8, gcp: u8) -> HtsResult<()> {
+    for (val, text) in [
+        (insQual, "insert quality cannot less than 0"),
+        (delQual, "deletion quality cannot be less than 0"),
+        (gcp, "gcp cannot be less than 0"),
+    ] {
+        if val > i8::MAX as u8 {
+            return Err(exception(
+                "java.lang.IllegalArgumentException",
+                format!("{text}: {}", val as i8),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn qualToTransProbs(insQual: u8, delQual: u8, gcp: u8) -> HtsResult<Transitions> {
+    validateQualities(insQual, delQual, gcp)?;
+    let hi = insQual.max(delQual) as usize;
+    let lo = insQual.min(delQual) as usize;
+    let gap = ERRORS[gcp as usize];
+    Ok(Transitions {
+        matchToMatch: MATCH[hi * (hi + 1) / 2 + lo],
+        indelToMatch: 1.0 - gap,
+        matchToInsertion: ERRORS[insQual as usize],
+        insertionToInsertion: gap,
+        matchToDeletion: ERRORS[delQual as usize],
+        deletionToDeletion: gap,
+    })
+}
+
+// Log10PairHMM reads log-space transitions. Taking the logarithm of
+// MATCH would add a second rounding operation absent from GATK.
+pub(crate) fn qualToProbLog10(qual: u8) -> HtsResult<f64> {
+    static CACHE: LazyLock<[f64; MAX_QUAL + 1]> =
+        LazyLock::new(|| std::array::from_fn(|i| log10(1.0 - ERRORS[i])));
+    CACHE.get(qual as usize).copied().ok_or_else(|| {
+        exception(
+            "java.lang.ArrayIndexOutOfBoundsException",
+            format!("Index {qual} out of bounds for length {}", CACHE.len()),
+        )
+    })
+}
+
+pub(crate) fn qualToTransProbsLog10(insQual: u8, delQual: u8, gcp: u8) -> HtsResult<Transitions> {
+    use crate::quality_utils::qual_to_error_prob_log10;
+    static LOG_MATCH: LazyLock<Vec<f64>> = LazyLock::new(|| {
+        let mut values = Vec::with_capacity((MAX_GAP + 1) * (MAX_GAP + 2) / 2);
+        for i in 0..=MAX_GAP {
             for j in 0..=i {
-                // The Java cache round-trips through the log10 table.
-                let log = log_match_to_match(-0.1 * i as f64, -0.1 * j as f64, math);
-                matches.push(math.ops.pow10(log));
+                values.push(matchToMatchLog10(i, j, pow10, log10));
             }
         }
-        Self { errors, matches }
-    }
-
-    pub(super) fn qualToErrorProb(&self, qual: u8) -> crate::reference_types::HtsResult<f64> {
-        self.errors.get(usize::from(qual)).copied().ok_or_else(||crate::reference_types::Failure(3,format!("java.lang.ArrayIndexOutOfBoundsException: Index {qual} out of bounds for length {}",self.errors.len())))
-    }
-
-    pub(super) fn qualToTransProbs(
-        &self,
-        ins: u8,
-        del: u8,
-        gcp: u8,
-    ) -> crate::reference_types::HtsResult<Transitions> {
-        for (q, msg) in [
-            (ins, "insert quality cannot less than 0"),
-            (del, "deletion quality cannot be less than 0"),
-            (gcp, "gcp cannot be less than 0"),
-        ] {
-            if q > 127 {
-                return Err(crate::reference_types::Failure(
-                    3,
-                    format!("java.lang.IllegalArgumentException: {msg}: {}", q as i8),
-                ));
-            }
-        }
-        let (hi, lo) = (usize::from(ins.max(del)), usize::from(ins.min(del)));
-        let gap_extend = self.errors[usize::from(gcp)];
-        Ok(Transitions {
-            insertion_open: self.errors[usize::from(ins)],
-            deletion_open: self.errors[usize::from(del)],
-            gap_extend,
-            gap_close: 1.0 - gap_extend,
-            stay_matched: self.matches[hi * (hi + 1) / 2 + lo],
-        })
-    }
+        values
+    });
+    validateQualities(insQual, delQual, gcp)?;
+    let hi = insQual.max(delQual) as usize;
+    let lo = insQual.min(delQual) as usize;
+    let gap = qual_to_error_prob_log10(gcp);
+    Ok(Transitions {
+        matchToMatch: LOG_MATCH[hi * (hi + 1) / 2 + lo],
+        indelToMatch: qualToProbLog10(gcp)?,
+        matchToInsertion: qual_to_error_prob_log10(insQual),
+        insertionToInsertion: gap,
+        matchToDeletion: qual_to_error_prob_log10(delQual),
+        deletionToDeletion: gap,
+    })
 }

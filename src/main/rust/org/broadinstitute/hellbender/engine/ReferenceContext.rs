@@ -1,375 +1,151 @@
-//! Lazy reference windows. Only getBases() populates the cache, and every
-//! successful setWindow invalidates it, even when the bounds are unchanged.
+//! ReferenceContext for file-backed traversal. The reader owns a single
+//! cache across intervals. Traversal windows are clipped only where the
+//! corresponding ReferenceContext overload clips them in GATK.
 #![allow(non_snake_case)]
+
 use crate::{
-    byte_array_iterator::ByteArrayIterator,
-    reference_data_source::{prefetchBases, ReferenceDataSource},
-    reference_types::{Failure, HtsResult},
-    simple_interval::{IntervalError, SimpleInterval},
+    failure::{Failure, HtsResult},
+    reference_data_source_native::{self, ReferenceDataSource},
+    reference_file_source_native::ReferenceFileSource,
+    simple_interval::SimpleInterval,
 };
-use jni::{
-    objects::{AutoLocal, JByteArray, JObject, JString},
-    JNIEnv,
-};
+use ruhtsjdk::htsjdk::samtools::SAMSequenceDictionary;
+use std::path::Path;
 
-#[derive(Default)]
-pub struct ReferenceContext<'a, 'j> {
-    dataSource: Option<&'a mut dyn ReferenceDataSource>,
-    interval: Option<SimpleInterval>,
-    window: Option<SimpleInterval>,
-    cachedSequence: Option<AutoLocal<'j, JByteArray<'j>>>,
-    traversalLength: Option<&'a std::cell::RefCell<Option<(String, i32)>>>,
-}
-fn interval_error(e: IntervalError) -> Failure {
-    Failure(3, e.to_string())
-}
-fn invalid(message: impl AsRef<str>) -> Failure {
-    Failure(
-        3,
-        format!("java.lang.IllegalArgumentException: {}", message.as_ref()),
-    )
-}
-fn missing(name: &str) -> Failure {
-    Failure(3, format!("java.lang.NullPointerException: {name} is null"))
-}
-fn window_error(message: &str, line: i32) -> Failure {
-    let error = crate::gatk_exception::GATKException::new(message.to_owned()).into_failure();
-    crate::java_stack_trace::Site::new(
-        "org.broadinstitute.hellbender.engine.ReferenceContext",
-        "setWindow",
-        "ReferenceContext.java",
-        line,
-    )
-    .native(error)
-}
-fn trimToContigStart(start: i32) -> i32 {
-    start.max(1)
-}
-fn calculateWindowStart(locus: &SimpleInterval, leading: i32) -> i32 {
-    trimToContigStart(locus.getStart().wrapping_sub(leading))
+// Keep the public validation entry point used by the reference input binary.
+pub use crate::cached_reference_native::checkFastaPath;
+
+const WINDOW: i32 = 10;
+
+pub struct ReferenceContext {
+    source: ReferenceFileSource,
 }
 
-impl<'a, 'j> ReferenceContext<'a, 'j> {
-    pub fn new(
-        dataSource: Option<&'a mut dyn ReferenceDataSource>,
-        interval: Option<SimpleInterval>,
-    ) -> Self {
-        Self {
-            dataSource,
-            window: interval.clone(),
-            interval,
-            cachedSequence: None,
-            traversalLength: None,
-        }
+impl ReferenceContext {
+    pub fn new(path: impl AsRef<Path>) -> HtsResult<Self> {
+        Ok(Self { source: reference_data_source_native::ofPath(path)? })
     }
 
-    /// Only the file-backed CLI traversal owns a fixed, read-only dictionary.
-    /// The slot belongs to that traversal and stores no Java references.
-    pub(crate) fn useTraversalLength(
+    pub fn getSequenceDictionary(&self) -> HtsResult<&SAMSequenceDictionary> {
+        self.source.getSequenceDictionary()
+    }
+
+    fn contigInfo(&self, contig: &str) -> HtsResult<(i32, i32)> {
+        let record = self.getSequenceDictionary()?.getSequence(contig).ok_or_else(|| {
+            Failure(2, format!(
+                "Given reference file does not have data at the requested contig({contig})!"
+            ))
+        })?;
+        Ok((record.getSequenceIndex(), record.getSequenceLength()))
+    }
+
+    pub(crate) fn sequentialBases(
         &mut self,
-        slot: &'a std::cell::RefCell<Option<(String, i32)>>,
-    ) {
-        self.traversalLength = Some(slot);
+        contig: &str,
+        start: i64,
+        stop: i64,
+    ) -> HtsResult<&[u8]> {
+        self.source.reference.sequentialBases(contig, start, stop)
     }
 
-    pub fn windowed(
-        env: &mut JNIEnv,
-        dataSource: Option<&'a mut dyn ReferenceDataSource>,
-        interval: Option<SimpleInterval>,
-        leading: i32,
-        trailing: i32,
-    ) -> HtsResult<Self> {
-        let mut ctx = Self::new(dataSource, interval);
-        ctx.setWindow(env, leading, trailing)?;
-        Ok(ctx)
-    }
-    pub fn fromContext<'b>(
-        env: &mut JNIEnv,
-        other: &'b mut ReferenceContext<'a, '_>,
-        interval: Option<SimpleInterval>,
-    ) -> HtsResult<ReferenceContext<'b, 'j>> {
-        let leading = other.numWindowLeadingBases();
-        let trailing = other.numWindowTrailingBases();
-        let src = other
-            .dataSource
-            .as_mut()
-            .map(|src| &mut **src as &mut dyn ReferenceDataSource);
-        ReferenceContext::windowed(env, src, interval, leading, trailing)
-    }
-
-    pub fn withWindow(
-        env: &mut JNIEnv,
-        dataSource: Option<&'a mut dyn ReferenceDataSource>,
-        interval: Option<SimpleInterval>,
-        window: Option<&SimpleInterval>,
-    ) -> HtsResult<Self> {
-        let mut ctx = Self::new(dataSource, interval);
-        if let Some(w) = window {
-            let loc = ctx.interval.as_ref().ok_or_else(|| {
-                invalid(format!(
-                    "if interval is null then window must be null too but was {w}"
-                ))
-            })?;
-            if !w.contains(Some(loc)) {
-                return Err(invalid(format!(
-                    "window {w} does not contain the interval {loc}"
-                )));
-            }
-            ctx.window = Some(ctx.trimmed(env, w, 0, 0)?);
-        }
-        Ok(ctx)
-    }
-    fn locus(&self) -> HtsResult<&SimpleInterval> {
-        self.interval.as_ref().ok_or_else(|| missing("interval"))
-    }
-    pub fn getContig(&self) -> HtsResult<&str> {
-        Ok(self.locus()?.getContig())
-    }
-    pub fn getStart(&self) -> HtsResult<i32> {
-        Ok(self.locus()?.getStart())
-    }
-    pub fn getEnd(&self) -> HtsResult<i32> {
-        Ok(self.locus()?.getEnd())
-    }
-    pub fn getInterval(&self) -> Option<&SimpleInterval> {
-        self.interval.as_ref()
-    }
-    pub fn getWindow(&self) -> Option<&SimpleInterval> {
-        self.window.as_ref()
-    }
-    pub fn hasBackingDataSource(&self) -> bool {
-        self.dataSource.is_some()
-    }
-    fn sequence<'e>(&self, env: &mut JNIEnv<'e>, contig: &str) -> HtsResult<JObject<'e>> {
-        let src = self
-            .dataSource
-            .as_ref()
-            .ok_or_else(|| missing("dataSource"))?;
-        let dictionary = src.getSequenceDictionary(env)?;
-        let dict = env.auto_local(dictionary);
-        let name = env.auto_local(env.new_string(contig)?);
-        Ok(env
-            .call_method(
-                &dict,
-                "getSequence",
-                "(Ljava/lang/String;)Lhtsjdk/samtools/SAMSequenceRecord;",
-                &[(&*name).into()],
-            )?
-            .l()?)
-    }
-    pub fn getSequenceRecord<'e>(&self, env: &mut JNIEnv<'e>) -> HtsResult<JObject<'e>> {
-        if self.hasBackingDataSource() {
-            self.sequence(env, self.getContig()?)
-        } else {
-            Ok(JObject::null())
-        }
-    }
-
-    pub fn iterator(&mut self, env: &mut JNIEnv<'j>) -> HtsResult<ByteArrayIterator<'j>> {
-        match (&mut self.dataSource, &self.window) {
-            (Some(src), Some(w)) => src.query(env, w),
-            _ => ByteArrayIterator::new(env, env.new_byte_array(0)?),
-        }
-    }
-    pub fn getBases(&mut self, env: &mut JNIEnv<'j>) -> HtsResult<JByteArray<'j>> {
-        let (Some(src), Some(w)) = (&mut self.dataSource, &self.window) else {
-            return Ok(env.new_byte_array(0)?);
-        };
-        let cache = match &self.cachedSequence {
-            Some(cache) => cache,
-            None => {
-                let bases = prefetchBases(env, &mut **src, w)?;
-                self.cachedSequence.insert(env.auto_local(bases))
-            }
-        };
-        Ok(env.new_local_ref(&**cache)?.into())
-    }
-    pub fn getBasesInWindow(
+    /// ReferenceContext.getBases(SimpleInterval) trims to the contig.
+    pub(crate) fn getBases(
         &mut self,
-        env: &mut JNIEnv<'j>,
-        window: Option<&SimpleInterval>,
-    ) -> HtsResult<JByteArray<'j>> {
-        let Some(w) = window.filter(|_| self.hasBackingDataSource()) else {
-            return Ok(env.new_byte_array(0)?);
-        };
-        let trimmed = self.trimmed(env, w, 0, 0)?;
-        prefetchBases(
-            env,
-            &mut **self.dataSource.as_mut().expect("checked source"),
-            &trimmed,
-        )
-    }
-    pub fn getBasesWithPadding(
-        &mut self,
-        env: &mut JNIEnv<'j>,
-        leading: i32,
-        trailing: i32,
-    ) -> HtsResult<JByteArray<'j>> {
-        let Some(w) = self.window.as_ref().filter(|_| self.hasBackingDataSource()) else {
-            return Ok(env.new_byte_array(0)?);
-        };
-        let trimmed = self.trimmed(env, w, leading, trailing)?;
-        prefetchBases(
-            env,
-            &mut **self.dataSource.as_mut().expect("checked source"),
-            &trimmed,
-        )
-    }
-    pub fn getForwardBases(&mut self, env: &mut JNIEnv<'j>) -> HtsResult<JByteArray<'j>> {
-        let bases = self.getBases(env)?;
-        let mid = self.getStart()?
-            - self
-                .window
-                .as_ref()
-                .ok_or_else(|| missing("window"))?
-                .getStart();
-        // The original uses the JVM default charset in both directions.
-        let s = env.new_object("java/lang/String", "([B)V", &[(&bases).into()])?;
-        let tail = env
-            .call_method(s, "substring", "(I)Ljava/lang/String;", &[mid.into()])?
-            .l()?;
-        Ok(env.call_method(tail, "getBytes", "()[B", &[])?.l()?.into())
+        contig: &str,
+        start: i32,
+        end: i32,
+    ) -> HtsResult<std::borrow::Cow<'_, [u8]>> {
+        let (last, record) = self.clippedWindow(contig, start, end)?;
+        Ok(self.source.reference.window(contig, start.into(), last, record)?.into_bases())
     }
 
-    pub fn setWindow(&mut self, env: &mut JNIEnv, leading: i32, trailing: i32) -> HtsResult<()> {
-        if leading < 0 {
-            return Err(window_error("Reference window starts after the current interval", 304));
+    fn clippedWindow(
+        &self, contig: &str, start: i32, end: i32,
+    ) -> HtsResult<(i64, Option<(i32, i32)>)> {
+        let validate = |end| SimpleInterval::validatePositions(Some(contig), start, end)
+            .map_err(|e| Failure(3, e.to_string()));
+        validate(end)?;
+        if self.source.reference.covers(contig, start.into(), end.into()) {
+            return Ok((end.into(), None));
         }
-        if trailing < 0 {
-            return Err(window_error("Reference window ends before the current interval", 307));
+        let record = self.contigInfo(contig)?;
+        let last = end.min(record.1);
+        if last != end {
+            validate(last)?;
         }
-        self.window = match self.interval.as_ref() {
-            Some(loc) if leading != 0 || trailing != 0 => {
-                Some(self.trimmed(env, loc, leading, trailing)?)
-            }
-            other => other.cloned(),
-        };
-        self.cachedSequence = None;
-        Ok(())
+        Ok((last.into(), Some(record)))
     }
-    pub fn numWindowLeadingBases(&self) -> i32 {
-        match (&self.interval, &self.window) {
-            (Some(i), Some(w)) => i.getStart() - w.getStart(),
-            _ => 0,
-        }
-    }
-    pub fn numWindowTrailingBases(&self) -> i32 {
-        match (&self.interval, &self.window) {
-            (Some(i), Some(w)) => w.getEnd() - i.getEnd(),
-            _ => 0,
-        }
-    }
-    fn trimmed(
-        &self,
-        env: &mut JNIEnv,
-        w: &SimpleInterval,
-        leading: i32,
-        trailing: i32,
-    ) -> HtsResult<SimpleInterval> {
-        SimpleInterval::new(
-            Some(w.getContig()),
-            calculateWindowStart(w, leading),
-            self.calculateWindowStop(env, w, trailing)?,
-        )
-        .map_err(interval_error)
-    }
-    fn calculateWindowStop(
-        &self,
-        env: &mut JNIEnv,
-        locus: &SimpleInterval,
-        trailing: i32,
-    ) -> HtsResult<i32> {
-        self.trimToContigLength(
-            env,
-            locus.getContig(),
-            locus.getEnd().wrapping_add(trailing),
-        )
-    }
-    fn trimToContigLength(&self, env: &mut JNIEnv, contig: &str, end: i32) -> HtsResult<i32> {
-        Ok(end.min(self.getContigLength(env, contig)?))
-    }
-    fn getContigLength(&self, env: &mut JNIEnv, contig: &str) -> HtsResult<i32> {
-        if let Some(slot) = self.traversalLength {
-            if let Some((name, length)) = slot.borrow().as_ref() {
-                if name == contig {
-                    return Ok(*length);
-                }
-            }
-        }
-        let sequence = self.sequence(env, contig)?;
-        if sequence.is_null() {
-            return Err(Failure(
-                2,
-                format!(
-                    "Given reference file does not have data at the requested contig({contig})!"
-                ),
-            ));
-        }
-        let sequence = env.auto_local(sequence);
-        let length = env
-            .call_method(&sequence, "getSequenceLength", "()I", &[])?
-            .i()?;
-        if let Some(slot) = self.traversalLength {
-            slot.replace(Some((contig.to_owned(), length)));
-        }
-        Ok(length)
-    }
-    pub fn getBase(&mut self, env: &mut JNIEnv<'j>) -> HtsResult<i8> {
-        let bases = self.getBases(env)?;
-        let bases = env.auto_local(bases);
-        let idx = self.getStart()?
-            - self
-                .window
-                .as_ref()
-                .ok_or_else(|| missing("window"))?
-                .getStart();
-        let mut base = [0];
-        if let Err(error) = env.get_byte_array_region(&bases, idx, &mut base) {
-            // Bytecode uses a single array load. JNI's range-check exception
-            // describes a region instead of the failed Java array index.
-            if crate::reference_types::exception_if(env, "java/lang/ArrayIndexOutOfBoundsException")?.is_some() {
-                let length = env.get_array_length(&*bases)?;
-                let message = format!("java.lang.ArrayIndexOutOfBoundsException: Index {idx} out of bounds for length {length}");
-                return Err(crate::java_stack_trace::Site::new(
-                    "org.broadinstitute.hellbender.engine.ReferenceContext",
-                    "getBase",
-                    "ReferenceContext.java",
-                    411,
-                ).native(Failure(3, message)));
-            }
-            return Err(error.into());
-        }
-        Ok(base[0])
-    }
-    pub fn getKmerAround(
+
+    /// Consume a whole contig directly, including large uncached sequences.
+    pub(crate) fn withContigBases<T>(
         &mut self,
-        env: &mut JNIEnv<'j>,
-        center: i32,
-        numBasesOnEachSide: i32,
-    ) -> HtsResult<Option<JString<'j>>> {
-        if center < 1 {
-            return Err(invalid("start position must be positive"));
+        contig: &str,
+        length: i32,
+        consume: impl FnOnce(&[u8]) -> HtsResult<T>,
+    ) -> HtsResult<T> {
+        let (last, record) = self.clippedWindow(contig, 1, length)?;
+        let window = self.source.reference.window(contig, 1, last, record)?;
+        consume(window.bases())
+    }
+
+    /// ReferenceContext.getBases() uses its existing untrimmed window.
+    pub(crate) fn getWindowBases(
+        &mut self,
+        contig: &str,
+        start: i32,
+        end: i32,
+    ) -> HtsResult<std::borrow::Cow<'_, [u8]>> {
+        SimpleInterval::validatePositions(Some(contig), start, end)
+            .map_err(|e| Failure(3, e.to_string()))?;
+        Ok(self.source.reference.window(contig, start.into(), end.into(), None)?.into_bases())
+    }
+
+    /// ReferenceUtils.getRefBaseAtPosition requests exactly one base from
+    /// the backing reader, without the traversal context's ten-base padding.
+    pub(crate) fn getRefBaseAtPosition(&mut self, contig: &str, position: i32) -> HtsResult<u8> {
+        let pos = i64::from(position);
+        if let Some(base) = self.source.reference.cachedBase(contig, pos, pos, position) {
+            return Ok(base);
         }
-        let w = self.window.as_ref().ok_or_else(|| missing("window"))?;
-        if center < w.getStart() || center > w.getEnd() {
-            return Err(invalid("position must be smaller than end position"));
-        }
-        let point =
-            SimpleInterval::new(Some(w.getContig()), center, center).map_err(interval_error)?;
-        let expanded = point
-            .expandWithinContig(
-                numBasesOnEachSide,
-                self.getContigLength(env, w.getContig())?,
-            )
-            .map_err(interval_error)?
-            .ok_or_else(|| missing("newWindow"))?;
-        if expanded.getEnd() - expanded.getStart() < numBasesOnEachSide.wrapping_mul(2) {
-            return Ok(None);
-        }
-        let bases = self.getBasesInWindow(env, Some(&expanded))?;
-        Ok(Some(
-            env.new_object("java/lang/String", "([B)V", &[(&bases).into()])?
-                .into(),
+        let window = self.source.reference.window(contig, pos, pos, None)?;
+        window.bases().first().copied().ok_or_else(|| Failure(3,
+            "java.lang.ArrayIndexOutOfBoundsException: Index 0 out of bounds for length 0".into(),
         ))
+    }
+
+    pub fn getBase(&mut self, contig: &str, position: i32) -> HtsResult<u8> {
+        self.getBaseForInterval(contig, position, position)
+    }
+
+    pub fn getBaseForInterval(&mut self, contig: &str, start: i32, end: i32) -> HtsResult<u8> {
+        SimpleInterval::validatePositions(Some(contig), start, end)
+            .map_err(|e| Failure(3, e.to_string()))?;
+        let first = (i64::from(start) - i64::from(WINDOW)).max(1);
+        let last = i64::from(end) + i64::from(WINDOW);
+        if let Some(base) = self.source.reference.cachedBase(contig, first, last, start) {
+            return Ok(base);
+        }
+
+        let record = self.contigInfo(contig)?;
+        let first = start.wrapping_sub(WINDOW).max(1);
+        let last = end.wrapping_add(WINDOW).min(record.1);
+        SimpleInterval::validatePositions(Some(contig), first, last)
+            .map_err(|e| Failure(3, e.to_string()))?;
+        let offset = (start - first) as usize;
+        // Validate and normalize the entire fetched range before indexing.
+        let window = self.source.reference.window(contig, first.into(), last.into(), Some(record))?;
+        let bases = window.bases();
+        bases.get(offset).copied().ok_or_else(|| Failure(3, format!(
+            "java.lang.ArrayIndexOutOfBoundsException: Index {offset} out of bounds for length {}",
+            bases.len()
+        )))
+    }
+
+    pub(crate) fn resetWindow(&mut self) {
+        self.source.reference.resetWindow();
+    }
+
+    pub fn close(self) -> HtsResult<()> {
+        self.source.close()
     }
 }

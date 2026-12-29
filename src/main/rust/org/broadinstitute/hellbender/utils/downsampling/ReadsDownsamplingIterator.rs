@@ -1,73 +1,74 @@
-//! Pull reads through a push-based read downsampler, preserving look-ahead.
+//! Pull interface over the positional sampler. Do not score or copy a
+//! read until the preceding reservoir has been drained in replacement order.
 #![allow(non_snake_case)]
-use crate::{
-    push_pull_transformer::PushPullTransformer,
-    push_to_pull_iterator::{PushInput, PushToPullIterator},
-    read_filtering_iterator::ReadIterator,
-    reads_downsampler::ReadsDownsampler,
-    reference_types::{Failure, HtsResult},
-};
-use jni::{
-    objects::{GlobalRef, JObject},
-    JNIEnv,
-};
-use std::collections::VecDeque;
-struct Input<I>(I);
-struct Sampler<D>(D);
-impl<D: ReadsDownsampler<GlobalRef>> PushPullTransformer for Sampler<D> {
-    fn submit(&mut self, env: &mut JNIEnv, item: &JObject) -> HtsResult<()> {
-        let read = env.new_global_ref(item)?;
-        self.0.submit(env, read)
-    }
-    fn hasFinalizedItems(&self) -> bool {
-        self.0.hasFinalizedItems()
-    }
-    fn consumeFinalizedItems(&mut self) -> VecDeque<GlobalRef> {
-        self.0.consumeFinalizedItems().into()
-    }
-    fn signalEndOfInput(&mut self, _env: &mut JNIEnv) -> HtsResult<()> {
-        self.0.signalEndOfInput();
-        Ok(())
-    }
+use crate::{failure::HtsResult, positional_downsampler_native::PositionalDownsampler};
+use ruhtsjdk::htsjdk::samtools::SAMRecord;
+pub struct ReadsDownsamplingIterator<'a> {
+    iter: std::slice::Iter<'a, SAMRecord>,
+    downsampler: Option<PositionalDownsampler<'a>>,
+    done: bool,
 }
-impl<I: ReadIterator, D: ReadsDownsampler<GlobalRef>> PushInput<Sampler<D>> for Input<I> {
-    fn hasNext(&mut self, env: &mut JNIEnv) -> HtsResult<bool> {
-        self.0.hasNext(env)
-    }
-    fn submitNext(&mut self, env: &mut JNIEnv, transformer: &mut Sampler<D>) -> HtsResult<()> {
-        let read = self.0.next(env)?;
-        transformer.0.submit(env, read)
-    }
-}
-pub struct ReadsDownsamplingIterator<I, D>(PushToPullIterator<Sampler<D>, Input<I>>);
-impl<I: ReadIterator, D: ReadsDownsampler<GlobalRef>> ReadsDownsamplingIterator<I, D> {
-    pub fn new(env: &mut JNIEnv, iter: I, downsampler: D) -> HtsResult<Self> {
-        if iter.isNull() {
-            return Err(Failure(
-                3,
-                "java.lang.IllegalArgumentException: iterator must not be null".into(),
-            ));
+impl<'a> ReadsDownsamplingIterator<'a> {
+    pub fn new(reads: &'a [SAMRecord], downsampler: Option<PositionalDownsampler<'a>>) -> Self {
+        Self {
+            iter: reads.iter(),
+            downsampler,
+            done: false,
         }
-        Ok(Self(PushToPullIterator::fromInput(
-            env,
-            Input(iter),
-            Sampler(downsampler),
-        )?))
-    }
-    pub fn remove(&self) -> HtsResult<()> {
-        self.0.remove()
-    }
-    pub fn iterator(&mut self) -> &mut Self {
-        self
     }
 }
-impl<I: ReadIterator, D: ReadsDownsampler<GlobalRef>> ReadIterator
-    for ReadsDownsamplingIterator<I, D>
-{
-    fn hasNext(&mut self, _env: &mut JNIEnv) -> HtsResult<bool> {
-        Ok(self.0.hasNext())
+impl<'a> Iterator for ReadsDownsamplingIterator<'a> {
+    type Item = HtsResult<&'a SAMRecord>;
+    fn next(&mut self) -> Option<Self::Item> {
+        let Some(sampler) = self.downsampler.as_mut() else {
+            return self.iter.next().map(Ok);
+        };
+        loop {
+            if let Some(read) = sampler.nextFinalized() {
+                return Some(Ok(read));
+            }
+            if self.done {
+                return None;
+            }
+            let result = if let Some(read) = self.iter.next() {
+                sampler.submit(read)
+            } else {
+                self.done = true;
+                sampler.signalEndOfInput()
+            };
+            if let Err(e) = result {
+                self.done = true;
+                return Some(Err(e));
+            }
+        }
     }
-    fn next(&mut self, env: &mut JNIEnv) -> HtsResult<GlobalRef> {
-        self.0.next(env)
+}
+
+pub mod shared {
+    //! Pull adapter for the assembly walker's positional read sampler.
+    #![allow(non_snake_case)]
+    use crate::{
+        failure::HtsResult, positional_downsampler_native::shared::PositionalDownsampler,
+        push_pull_transformer_native::PushPullTransformer,
+        push_to_pull_iterator_native::PushToPullIterator,
+    };
+    use ruhtsjdk::htsjdk::samtools::SAMRecord;
+    use rupicard_jdk::java::util::random::Random;
+    use std::borrow::Borrow;
+    impl<R: Borrow<SAMRecord> + Clone> PushPullTransformer<R> for PositionalDownsampler<'_, R> {
+        fn submit(&mut self, item: R, random: &mut Random) -> HtsResult<()> {
+            self.submit(item, random).map(|_| ())
+        }
+        fn hasFinalizedItems(&self) -> bool {
+            self.hasFinalizedItems()
+        }
+        fn signalEndOfInput(&mut self) -> HtsResult<()> {
+            self.signalEndOfInput()
+        }
+        fn consumeFinalizedItems(&mut self) -> Vec<R> {
+            self.consumeFinalizedItems()
+        }
     }
+    pub type ReadsDownsamplingIterator<'h, R, I> =
+        PushToPullIterator<R, I, PositionalDownsampler<'h, R>>;
 }

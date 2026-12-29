@@ -12,7 +12,6 @@ pub enum GenotypeAssignmentMethod {
     PREFER_PLS,
 }
 
-#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
 impl GenotypeAssignmentMethod {
     /// Keep the declaration order used in Barclay's possible-values text.
     pub(crate) const VALUES: [(Self, &'static str); 8] = [

@@ -1,126 +1,91 @@
-//! TandemRepeat with the reference window of the current germline locus.
+//! Event and VariantContext overloads of TandemRepeat.
 #![allow(non_snake_case)]
 use crate::{
-    annotation_values::{empty_map, put},
-    gatk_variant_context_utils::tandem::{getNumTandemRepeatUnits, TandemRepeatUnits},
-    gatk_vcf_constants::{REPEATS_PER_ALLELE_KEY, REPEAT_UNIT_KEY, STR_PRESENT_KEY},
-    instance_method::invoke,
-    reference_context::ReferenceContext,
-    reference_types::{Failure, HtsResult},
-};
-use jni::{
-    objects::{JByteArray, JObject},
-    JNIEnv,
+    failure::HtsResult, haplotype_event_native::Event, queryname_sam::exception,
+    tandem_utils::getNumTandemRepeatUnitsForBases,
 };
 
-fn attributes<'j>(env: &mut JNIEnv<'j>, data: TandemRepeatUnits) -> HtsResult<JObject<'j>> {
-    let result = env.new_object("java/util/LinkedHashMap", "()V", &[])?;
-    let yes = env
-        .get_static_field("java/lang/Boolean", "TRUE", "Ljava/lang/Boolean;")?
-        .l()?;
-    put(env, &result, STR_PRESENT_KEY, &yes)?;
-    let unit = env.byte_array_from_slice(&data.repeatUnit)?;
-    let ru = env.new_object("java/lang/String", "([B)V", &[(&unit).into()])?;
-    put(env, &result, REPEAT_UNIT_KEY, &ru)?;
-    let repeats = env.new_object("java/util/ArrayList", "()V", &[])?;
-    for length in data.lengths {
-        let n = env
-            .call_static_method(
-                "java/lang/Integer",
-                "valueOf",
-                "(I)Ljava/lang/Integer;",
-                &[length.into()],
-            )?
-            .l()?;
-        let n = env.auto_local(n);
-        invoke!(
-            env,
-            &repeats,
-            "add",
-            "(Ljava/lang/Object;)Z",
-            &[(&*n).into()]
-        )?
-        .z()?;
-    }
-    put(env, &result, REPEATS_PER_ALLELE_KEY, &repeats)?;
-    Ok(env
-        .call_static_method(
-            "java/util/Collections",
-            "unmodifiableMap",
-            "(Ljava/util/Map;)Ljava/util/Map;",
-            &[(&result).into()],
-        )?
-        .l()?)
-}
-
-pub fn annotate<'j>(
-    env: &mut JNIEnv<'j>,
-    reference: &mut ReferenceContext<'_, 'j>,
-    vc: &JObject,
-) -> HtsResult<JObject<'j>> {
-    crate::utils::nonNull(vc)?;
-    if !invoke!(env, vc, "isIndel", "()Z", &[])?.z()? {
-        return Ok(empty_map(env)?);
-    }
-    let bases = reference.getBases(env)?;
-    let bases = env.auto_local(bases);
-    let start = invoke!(env, vc, "getStart", "()I", &[])?.i()?;
-    let window=reference.getWindow().ok_or_else(||Failure(3,"java.lang.NullPointerException: Cannot invoke \"org.broadinstitute.hellbender.utils.SimpleInterval.getStart()\" because the return value of \"org.broadinstitute.hellbender.engine.ReferenceContext.getWindow()\" is null".into()))?.getStart();
-    let offset = start.wrapping_add(1).wrapping_sub(window);
-    env.with_local_frame_returning_local(18, |env| {
-        let length = env.get_array_length(&*bases)?;
-        let suffix = env
-            .call_static_method(
-                "java/util/Arrays",
-                "copyOfRange",
-                "([BII)[B",
-                &[(&*bases).into(), offset.into(), length.into()],
-            )?
-            .l()?;
-        let remaining = env.convert_byte_array(JByteArray::from(suffix))?;
-        match getNumTandemRepeatUnits(env, vc, &remaining)? {
-            Some(data) => attributes(env, data),
-            None => Ok(empty_map(env)?),
+/// The original reference context includes the leading match base. Exclude
+/// this base both from the reference suffix and the two event alleles.
+pub fn getNumTandemRepeatUnits(
+    refBases: &[u8],
+    windowStart: i32,
+    event: &Event,
+) -> HtsResult<Option<([i32; 2], Vec<u8>)>> {
+    let startIndex = event.getStart().wrapping_add(1).wrapping_sub(windowStart);
+    let remaining = refBases.get(startIndex as usize..).ok_or_else(|| {
+        if startIndex < 0 {
+            exception(
+                "java.lang.ArrayIndexOutOfBoundsException",
+                format!(
+                    "arraycopy: source index {startIndex} out of bounds for byte[{}]",
+                    refBases.len()
+                ),
+            )
+        } else {
+            exception(
+                "java.lang.IllegalArgumentException",
+                format!("{startIndex} > {}", refBases.len()),
+            )
         }
-    })
+    })?;
+    if event.refAllele().length() == event.altAllele().length() {
+        return Ok(None);
+    }
+    fn withoutPad(bases: &[u8]) -> HtsResult<&[u8]> {
+        bases
+            .get(1..)
+            .ok_or_else(|| exception("java.lang.IllegalArgumentException", "1 > 0"))
+    }
+    let reference = withoutPad(event.refAllele().getBases())?;
+    let alternate = withoutPad(event.altAllele().getBases())?;
+    let (lengths, unit) = getNumTandemRepeatUnitsForBases(reference, alternate, remaining);
+    Ok((!lengths.contains(&0)).then_some((lengths, unit)))
 }
 
-pub fn getNumTandemRepeatUnitsForEvent<'j>(
-    env: &mut JNIEnv<'j>,
-    reference: &mut ReferenceContext<'_, 'j>,
-    event: &crate::haplotype_event::Event,
-) -> HtsResult<Option<TandemRepeatUnits>> {
-    let bases = reference.getBases(env)?;
-    let bases = env.auto_local(bases);
-    let window=reference.getWindow().ok_or_else(||Failure(3,"java.lang.NullPointerException: Cannot invoke \"org.broadinstitute.hellbender.utils.SimpleInterval.getStart()\" because the return value of \"org.broadinstitute.hellbender.engine.ReferenceContext.getWindow()\" is null".into()))?;
-    let offset = event
-        .getStart()
-        .wrapping_add(1)
-        .wrapping_sub(window.getStart());
-    env.with_local_frame(10, |env| {
-        let length = env.get_array_length(&*bases)?;
-        let suffix = env
-            .call_static_method(
-                "java/util/Arrays",
-                "copyOfRange",
-                "([BII)[B",
-                &[(&*bases).into(), offset.into(), length.into()],
-            )?
-            .l()?;
-        let remaining = env.convert_byte_array(JByteArray::from(suffix))?;
-        let alt = env
-            .call_static_method(
-                "java/util/Collections",
-                "singletonList",
-                "(Ljava/lang/Object;)Ljava/util/List;",
-                &[event.altAllele().into()],
-            )?
-            .l()?;
-        crate::gatk_variant_context_utils::tandem::getNumTandemRepeatUnitsForAlleles(
-            env,
-            event.refAllele(),
-            &alt,
-            &remaining,
+#[cfg(feature = "gkl-bgzf")]
+use crate::{
+    failure::Failure,
+    gatk_vcf_constants::{REPEATS_PER_ALLELE_KEY, REPEAT_UNIT_KEY, STR_PRESENT_KEY},
+    reference_context_native::ReferenceContext,
+};
+#[cfg(feature = "gkl-bgzf")]
+use ruhtsjdk::htsjdk::variant::variantcontext::{
+    VariantAttribute, VariantContext, VariantContextBuilder,
+};
+
+/// Annotate using the caller's reference context.
+#[cfg(feature = "gkl-bgzf")]
+pub(crate) fn annotate(
+    reference: &mut ReferenceContext,
+    locus: (i32, i32),
+    vc: VariantContext,
+) -> HtsResult<VariantContext> {
+    if !vc.isIndel() {
+        return Ok(vc);
+    }
+    let start = (locus.0 - 10).max(1);
+    let bases = reference.getBases(vc.getContig(), start, locus.1.saturating_add(10))?;
+    // The common first base is not part of the repeat unit.
+    let index = (vc.getStart() + 1 - start) as usize;
+    let remaining = bases.get(index..).ok_or_else(|| {
+        Failure(
+            3,
+            format!(
+                "java.lang.IllegalArgumentException: {index} > {}",
+                bases.len()
+            ),
         )
-    })
+    })?;
+    let Some((counts, unit)) = crate::tandem_utils::getNumTandemRepeatUnits(&vc, remaining)? else {
+        return Ok(vc);
+    };
+    let mut builder = VariantContextBuilder::fromVariant(&vc);
+    builder.attribute(STR_PRESENT_KEY, true);
+    builder.attribute(REPEAT_UNIT_KEY, String::from_utf8_lossy(&unit).into_owned());
+    builder.attribute(
+        REPEATS_PER_ALLELE_KEY,
+        VariantAttribute::List(counts.into_iter().map(VariantAttribute::Integer).collect()),
+    );
+    builder.makeOwned().map_err(|e| Failure(3, e.to_string()))
 }

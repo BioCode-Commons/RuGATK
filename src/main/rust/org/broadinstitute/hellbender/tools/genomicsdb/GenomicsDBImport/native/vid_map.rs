@@ -117,8 +117,8 @@ impl Field {
 
 pub(super) fn generate_vid_map_from_merged_header(
     lines: &[VCFMetadataLine],
-) -> io::Result<(Vec<(String, i32)>, String, bool)> {
-    let mut dictionary = Vec::new();
+    dictionary: &[(String, i32)],
+) -> io::Result<(String, bool)> {
     let mut fields = vec![Field {
         name: "ID".into(),
         original: None,
@@ -138,14 +138,6 @@ pub(super) fn generate_vid_map_from_merged_header(
             VCFMetadataLine::Info(info) => (1, info.getType().name(), get_vcf_header_length(info)?),
             VCFMetadataLine::Format(_) if id == "GT" => (2, "int", "PP".to_owned()),
             VCFMetadataLine::Format(fmt) => (2, fmt.getType().name(), get_vcf_header_length(fmt)?),
-            VCFMetadataLine::Contig(contig) => {
-                let size = contig
-                    .getSAMSequenceRecord()
-                    .map_err(invalid)?
-                    .getSequenceLength();
-                dictionary.push((id.to_owned(), size));
-                continue;
-            }
             _ => continue,
         };
         let prev = indices.entry(id).or_default();
@@ -210,9 +202,6 @@ pub(super) fn generate_vid_map_from_merged_header(
                     ) == spec
             })
     };
-    if dictionary.is_empty() {
-        return Err(invalid("The merged vcf header has no sequence dictionary. Please provide a header that contains a sequence dictionary."));
-    }
     let mut json = String::from("{\n  \"fields\": [");
     for (i, field) in fields.iter().enumerate() {
         if i != 0 {
@@ -230,5 +219,5 @@ pub(super) fn generate_vid_map_from_merged_header(
         offset += i64::from(*length);
     }
     json.push_str("]\n}");
-    Ok((dictionary, json, standard_layout))
+    Ok((json, standard_layout))
 }

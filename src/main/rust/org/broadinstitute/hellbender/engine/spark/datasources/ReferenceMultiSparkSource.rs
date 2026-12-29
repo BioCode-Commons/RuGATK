@@ -1,8 +1,10 @@
 //! Select the local indexed FASTA or in-memory two-bit implementation.
 #![allow(non_snake_case)]
 use crate::{
-    failure::{Failure, HtsResult},
+    failure::HtsResult,
+    gatk_path::HDFS_SCHEME,
     reference_file_spark_source::ReferenceFileSparkSource,
+    reference_hadoop_spark_source::ReferenceHadoopSparkSource,
     reference_spark_source::ReferenceSparkSource,
     reference_two_bit_spark_source::ReferenceTwoBitSparkSource,
     simple_interval::SimpleInterval,
@@ -44,8 +46,8 @@ impl<'p, F> ReferenceMultiSparkSource<'p, F> {
                 spec.getRawInputString()
             )));
         }
-        if spec.getScheme() == "hdfs" {
-            return Err(Failure(69, "HDFS Spark references are unavailable.".into()));
+        if spec.getScheme() == HDFS_SCHEME {
+            return Err(ReferenceHadoopSparkSource::hdfsFailure(spec.getURI()));
         }
         Ok(Self {
             referenceSource: Source::Fasta(ReferenceFileSparkSource::new(spec)?),

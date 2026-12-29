@@ -15,6 +15,13 @@ use ruhtsjdk::htsjdk::{
 use std::{fs::File, io::Read};
 
 pub struct PathLineIterator {
+    cursor: Option<LineCursor>,
+    started: bool,
+}
+
+/// A cursor already obtained from BufferedReader.lines() can still be
+/// consumed after the parent stream is closed.
+pub struct LineCursor {
     lines: BufferedLineReader<Box<dyn Read>>,
     finished: bool,
 }
@@ -48,20 +55,55 @@ impl PathLineIterator {
         // Match BufferedReader and InputStreamReader(UTF-8), including CR,
         // CRLF, lone LF, an unterminated last line, and malformed characters.
         let lines = BufferedLineReader::withBufferSize(input, 8192).map_err(|_| error())?;
-        Ok(Self { lines, finished: false })
+        Ok(Self {
+            cursor: Some(LineCursor { lines, finished: false }),
+            started: false,
+        })
     }
 
-    pub fn iterator(&mut self) -> &mut Self {
-        self
+    /// Claim the stream at acquisition time, before reading its first line.
+    pub fn iterator(&mut self) -> HtsResult<LineCursor> {
+        if !self.started {
+            if let Some(cursor) = self.cursor.take() {
+                return Ok(cursor);
+            }
+        }
+        Err(Failure(
+            3,
+            "java.lang.IllegalStateException: stream has already been operated upon or closed".into(),
+        ))
+    }
+
+    /// Sequential access to the same single-use stream.
+    pub fn spliterator(&mut self) -> HtsResult<LineCursor> {
+        self.iterator()
+    }
+
+    pub fn forEach(&mut self, mut action: impl FnMut(String) -> HtsResult<()>) -> HtsResult<()> {
+        for item in self.iterator()? {
+            action(item?)?;
+        }
+        Ok(())
     }
 
     pub fn close(&mut self) {
-        self.finished = true;
-        self.lines.close();
+        if let Some(mut cursor) = self.cursor.take() {
+            cursor.lines.close();
+        }
     }
 }
 
 impl Iterator for PathLineIterator {
+    type Item = HtsResult<String>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        // Direct Rust iteration also consumes the only stream.
+        self.started = true;
+        self.cursor.as_mut()?.next()
+    }
+}
+
+impl Iterator for LineCursor {
     type Item = HtsResult<String>;
 
     fn next(&mut self) -> Option<Self::Item> {

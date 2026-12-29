@@ -1,387 +1,339 @@
-//! ReadWalker that scores each read against a FASTA of candidate haplotypes.
+//! Read-by-haplotype likelihoods for one sample of reads. The two flow
+//! engines share the indexed caller's scoring code but do not normalize,
+//! filter or clip reads to coordinates in this FASTA-backed walker.
 #![allow(non_snake_case)]
 use crate::{
-    allele_likelihood_writer::AlleleLikelihoodWriter,
-    allele_likelihoods::SampleEvidenceLikelihoods,
-    assembly_result::SharedHaplotype,
-    concise_allele_likelihood_writer::ConciseAlleleLikelihoodWriter,
-    flow_based_alignment_argument_collection::FlowBasedAlignmentArgumentCollection,
-    flow_based_alignment_likelihood_engine::FlowBasedAlignmentLikelihoodEngine,
-    flow_based_hmm_engine::FlowBasedHMMEngine,
-    genotyping_data::sampleError,
-    haplotype::Haplotype,
-    indexed_sample_list::IndexedSampleList,
-    instance_method::invoke,
-    java_stack_trace::{AtJavaSite, Site},
-    likelihood_engine_argument_collection::LikelihoodEngineArgumentCollection,
-    read_likelihood_calculation_engine::{Implementation, ReadLikelihoodCalculationEngine},
-    reference_types::{Failure, HtsResult},
+    allele_likelihood_writer_native::AlleleLikelihoodWriter,
+    allele_likelihoods_native::SampleEvidenceLikelihoods,
+    concise_allele_likelihood_writer_native::ConciseAlleleLikelihoodWriter,
+    failure::{Failure, HtsResult},
+    flow_based_alignment_argument_collection_native::FlowBasedAlignmentArgumentCollection,
+    flow_based_alignment_likelihood_engine_native::FlowBasedAlignmentLikelihoodEngine,
+    flow_based_hmm_engine_native::FlowBasedHMMEngine,
+    haplotype_native::Haplotype,
+    likelihood_engine_argument_collection_native::{
+        check_enum, LikelihoodEngineArgumentCollection, ENGINES,
+    },
+    main_program::ToolUsage,
+    queryname_sam::{exception, run_cli_with_usage, scalarGATKPath},
+    read_walker_native::{
+        filter_options::native::checkResolvedInstances,
+        sam::{sam_specs, ReadToolOptions, ReadTraversal},
+    },
+    trimmed_reads_reader::TrimmedRead,
 };
-use jni::{
-    objects::{GlobalRef, JByteArray, JObject},
-    JNIEnv, JavaVM,
+use ruhtsjdk::htsjdk::{
+    io::{HtsPath, IOPath},
+    samtools::{
+        reference::{FastaSequenceFile, ReferenceSequenceFile},
+        util::{IOUtilError, Log, LogLevel},
+        SAMFileHeader, SAMRecord,
+    },
 };
-use std::{cell::RefCell, rc::Rc};
+use rupicard_barclay::argparser::command_line_argument_parser::{
+    ArgumentSpec as Spec, ParsedArguments,
+};
+use std::{collections::HashMap, ffi::OsString, io, process::ExitCode};
 
-#[path = "FlowPairHMMAlignReadsToHaplotypes/cli.rs"]
-pub mod cli;
-
-const OWNER: &str =
-    "org.broadinstitute.hellbender.tools.walkers.featuremapping.FlowPairHMMAlignReadsToHaplotypes";
 const BUFFER_SIZE_LIMIT: usize = 50;
+const USAGE: ToolUsage = ToolUsage::FlowPairHMMAlignReadsToHaplotypes;
 
-fn site(method: &'static str, line: i32) -> Site {
-    Site::new(
-        OWNER,
-        method,
-        "FlowPairHMMAlignReadsToHaplotypes.java",
-        line,
-    )
+enum Engine {
+    Flow(FlowBasedAlignmentLikelihoodEngine),
+    Hmm(Box<FlowBasedHMMEngine>),
 }
-
-fn start(line: i32) -> Site {
-    site("onTraversalStart", line)
-}
-
-/// The flow engine returns its indexed (possibly deduplicated) alleles in row order.
-pub type ReadByHaplotypeMatrix = (Vec<SharedHaplotype>, SampleEvidenceLikelihoods);
-
-enum OutputWriter {
-    Expanded(AlleleLikelihoodWriter),
+enum Output {
+    Full(AlleleLikelihoodWriter),
     Concise(ConciseAlleleLikelihoodWriter),
 }
 
-pub struct FlowPairHMMAlignReadsToHaplotypes {
-    outputWriter: OutputWriter,
-    haplotypeList: Vec<SharedHaplotype>,
-    haplotypeToName: GlobalRef,
-    readBuffer: Vec<GlobalRef>,
+struct Arguments {
+    fbargs: FlowBasedAlignmentArgumentCollection,
+    likelihood: LikelihoodEngineArgumentCollection,
+}
+impl Arguments {
+    fn parse(args: &ParsedArguments<'_>) -> HtsResult<Self> {
+        check_enum(args, "aligner", "Implementation", ENGINES)?;
+        let mut fbargs = FlowBasedAlignmentArgumentCollection::parse(args)?;
+        fbargs.flow.keepBoundaryFlows = true;
+        fbargs.trimToHaplotype = false;
+        fbargs.exactMatching = true;
+        let likelihood = LikelihoodEngineArgumentCollection::parse(args)?;
+        Ok(Self { fbargs, likelihood })
+    }
+}
+
+struct FlowPairHMMAlignReadsToHaplotypes {
+    sequenceHeader: SAMFileHeader,
+    aligner: Engine,
+    outputWriter: Output,
+    haplotypeList: Vec<Haplotype>,
+    haplotypeToName: Vec<String>,
+    readBuffer: Vec<TrimmedRead>,
     writeHeader: bool,
     readCount: i32,
 }
 
 impl FlowPairHMMAlignReadsToHaplotypes {
-    pub fn onTraversalStart(
-        env: &mut JNIEnv,
-        output: &str,
-        conciseOutputFormat: bool,
-        haplotypesFa: &str,
-        refHaplotypeName: Option<&str>,
-    ) -> HtsResult<Self> {
-        Self::onTraversalStartWithPaths(
-            env,
-            Some(output),
-            conciseOutputFormat,
-            Some(haplotypesFa),
-            refHaplotypeName,
-        )
+    fn traverse(
+        args: &ParsedArguments<'_>,
+        bound: Arguments,
+        options: ReadToolOptions,
+    ) -> HtsResult<()> {
+        use crate::tool_status::{warnOnToolStatus, ToolStatus};
+        match args.get("verbosity") {
+            Some("ERROR") => {}
+            _ => warnOnToolStatus(
+                "FlowPairHMMAlignReadsToHaplotypes",
+                ToolStatus::Experimental,
+            ),
+        }
+        let ReadTraversal {
+            mut source,
+            regions,
+            unmapped,
+            mut filters,
+        } = options.open(args, USAGE)?;
+        let mut walker = Self::onTraversalStart(source.getHeader(), args, bound)?;
+        checkResolvedInstances(args)?;
+        source.traverse_owned(&regions, unmapped, &mut filters, &mut walker, Self::apply)?;
+        walker.onTraversalSuccess()?;
+        source.close()
     }
 
-    fn onTraversalStartWithPaths(
-        env: &mut JNIEnv,
-        output: Option<&str>,
-        conciseOutputFormat: bool,
-        haplotypesFa: Option<&str>,
-        refHaplotypeName: Option<&str>,
+    fn onTraversalStart(
+        header: &SAMFileHeader,
+        args: &ParsedArguments<'_>,
+        bound: Arguments,
     ) -> HtsResult<Self> {
-        env.with_local_frame(32, |env| {
-            // An explicit Barclay null satisfies presence checks for these two
-            // scalar options. The walker opens its output before touching FASTA.
-            let output = output.ok_or_else(|| {
-                const UTILS: &str = "org.broadinstitute.hellbender.utils.Utils";
-                const IO: &str = "org.broadinstitute.hellbender.utils.io.IOUtils";
-                Failure(3, "java.lang.IllegalArgumentException: Null object is not allowed here.".into())
-                    .at_runtime(&[
-                        Site::new(UTILS, "nonNull", "Utils.java", 643),
-                        Site::new(UTILS, "nonNull", "Utils.java", 631),
-                        Site::new(IO, "getPath", "IOUtils.java", 763),
-                        start(if conciseOutputFormat { 117 } else { 115 }),
-                    ])
-            })?;
-            let path = crate::io_utils::getPath(env, output)
-                .at_pending(env, start(if conciseOutputFormat { 117 } else { 115 }))?;
-            let outputWriter = if conciseOutputFormat {
-                OutputWriter::Concise(
-                    ConciseAlleleLikelihoodWriter::new(env, &path).at_pending(env, start(117))?,
-                )
-            } else {
-                OutputWriter::Expanded(
-                    AlleleLikelihoodWriter::new(env, &path, None).at_pending(env, start(115))?,
-                )
-            };
-            let mut haplotypeList = Vec::new();
-            let haplotypesFa = haplotypesFa.ok_or_else(|| {
-                Failure(3, "java.lang.NullPointerException: Cannot invoke \"org.broadinstitute.hellbender.engine.GATKPath.toPath()\" because \"this.haplotypesFa\" is null".into())
-                    .at_runtime(&[start(123)])
-            })?;
-            let input = crate::gatk_path::parse(env, "haplotypes", haplotypesFa, None)?;
-            let fasta = crate::gatk_path::toPath(env, &input).at_pending(env, start(123))?;
-            let file = env
-                .new_object(
-                    "htsjdk/samtools/reference/FastaSequenceFile",
-                    "(Ljava/nio/file/Path;Z)V",
-                    &[(&fasta).into(), false.into()],
-                )
-                .at_pending(env, start(123))?;
-            let reference = refHaplotypeName
-                .map(|name| env.new_string(name))
-                .transpose()?
-                .map(JObject::from)
-                .unwrap_or_default();
-            let names = env.new_object("java/util/HashMap", "()V", &[])?;
-            loop {
-                let seq = invoke!(
-                    env,
-                    &file,
-                    "nextSequence",
-                    "()Lhtsjdk/samtools/reference/ReferenceSequence;",
-                    &[]
-                )
-                .at_pending(env, start(if haplotypeList.is_empty() { 124 } else { 131 }))?
-                .l()?;
-                if seq.is_null() {
-                    break;
+        let path = |s: &str| HtsPath::new(s).map_err(|e| Failure(2, e.to_string()));
+        let output = path(args.get("output").filter(|s| *s != "null").ok_or_else(|| {
+            exception(
+                "java.lang.IllegalArgumentException",
+                "Null object is not allowed here.",
+            )
+        })?)?;
+        let file =
+            AlleleLikelihoodWriter::new(output.toPath().map_err(|e| Failure(2, e.to_string()))?)?;
+        let outputWriter = if args.get("concise-output-format") == Some("true") {
+            Output::Concise(ConciseAlleleLikelihoodWriter(file))
+        } else {
+            Output::Full(file)
+        };
+        let source = path(scalarGATKPath(args, "haplotypes").ok_or_else(||
+            exception("java.lang.NullPointerException", r#"Cannot invoke "org.broadinstitute.hellbender.engine.GATKPath.toPath()" because "this.haplotypesFa" is null"#))?)?;
+        let fasta = source.toPath().map_err(|e| Failure(2, e.to_string()))?;
+        let (mut haplotypeFile, mut next) = FastaSequenceFile::openWithFirstSequence(fasta, false)
+            .map_err(|e| {
+                let mut err = exception(e.getClassName(), &e);
+                if let Some(cause) = e
+                    .getCause()
+                    .and_then(|c| c.downcast_ref::<IOUtilError>())
+                    .and_then(IOUtilError::getCause)
+                {
+                    let class = match cause.kind() {
+                        io::ErrorKind::NotFound => "NoSuchFileException",
+                        io::ErrorKind::PermissionDenied => "AccessDeniedException",
+                        _ => "FileSystemException",
+                    };
+                    err.1.push_str(&format!(
+                        "\nCaused by: java.nio.file.{class}: {}",
+                        fasta.display()
+                    ));
                 }
-                let seq = env.auto_local(seq);
-                env.with_local_frame(12, |env| -> HtsResult<()> {
-                    let bases =
-                        JByteArray::from(invoke!(env, &*seq, "getBases", "()[B", &[])?.l()?);
-                    let name = invoke!(env, &*seq, "getName", "()Ljava/lang/String;", &[])?.l()?;
-                    let isRef = invoke!(
-                        env,
-                        &name,
-                        "equals",
-                        "(Ljava/lang/Object;)Z",
-                        &[(&reference).into()]
-                    )?
-                    .z()?;
-                    let sequence = env.convert_byte_array(&bases)?;
-                    let hap = Haplotype::new(env, &sequence, isRef).at(env, start(128))?;
-                    haplotypeList.push(Rc::new(RefCell::new(hap)));
-                    // The map key uses the original FASTA bytes, before allele normalization.
-                    let key = env.new_object("java/lang/String", "([B)V", &[(&bases).into()])?;
-                    invoke!(
-                        env,
-                        &names,
-                        "put",
-                        "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
-                        &[(&key).into(), (&name).into()]
-                    )?;
-                    Ok(())
-                })?;
+                err
+            })?;
+        let mut haplotypeList = Vec::new();
+        let mut nameMap = HashMap::<Vec<u8>, (String, [bool; 2])>::new();
+        let reference = args.get("ref-haplotype").filter(|s| *s != "null");
+        while let Some(seq) = next {
+            let isRef = reference == Some(seq.getName());
+            let hap = Haplotype::new(seq.getBases(), isRef)?;
+            // Haplotype equality includes reference status. IndexedAlleleList
+            // keeps the first equal allele, while the base-to-name map keeps
+            // the last FASTA name regardless of reference status.
+            let (name, seen) = nameMap.entry(hap.getBases().to_vec()).or_default();
+            name.clear();
+            name.push_str(seq.getName());
+            if !std::mem::replace(&mut seen[usize::from(isRef)], true) {
+                haplotypeList.push(hap);
             }
-            Ok(Self {
-                outputWriter,
-                haplotypeList,
-                haplotypeToName: env.new_global_ref(names)?,
-                readBuffer: Vec::with_capacity(BUFFER_SIZE_LIMIT),
-                writeHeader: true,
-                readCount: 0,
-            })
+            next = haplotypeFile
+                .nextSequence()
+                .map_err(|e| exception(e.getClassName(), e))?;
+        }
+        let haplotypeToName = haplotypeList
+            .iter()
+            .map(|h| nameMap[h.getBases()].0.clone())
+            .collect();
+        let aligner = match args.get("aligner").unwrap_or("FlowBased") {
+            "FlowBased" => Engine::Flow(FlowBasedAlignmentLikelihoodEngine::new(
+                bound.fbargs,
+                10000.0,
+            )?),
+            "FlowBasedHMM" => {
+                let model = bound.likelihood
+                    .pcrErrorModel
+                    .ok_or_else(|| exception("java.lang.NullPointerException",
+                        r#"Cannot invoke "org.broadinstitute.hellbender.tools.walkers.haplotypecaller.PairHMMLikelihoodCalculationEngine$PCRErrorModel.hasRateFactor()" because "this.pcrErrorModel" is null"#))?;
+                Engine::Hmm(Box::new(FlowBasedHMMEngine::new(
+                    bound.fbargs,
+                    bound.likelihood.gcpHMM,
+                    10000.0,
+                    model,
+                    None,
+                    bound.likelihood.minUsableIndelScoreToUse,
+                    bound.likelihood.flatDeletionPenalty,
+                    bound.likelihood.flatInsertionPenalty,
+                )?))
+            }
+            _ => {
+                return Err(exception(
+                    "java.lang.RuntimeException",
+                    "Accepted engines are FlowBasedHMM or FlowBased",
+                ))
+            }
+        };
+        // Only the read groups are needed for an empty final block.
+        let mut sequenceHeader = SAMFileHeader::new();
+        sequenceHeader.setReadGroups(header.getReadGroups().iter().cloned());
+        Ok(Self {
+            sequenceHeader,
+            aligner,
+            outputWriter,
+            haplotypeList,
+            haplotypeToName,
+            readBuffer: Vec::with_capacity(BUFFER_SIZE_LIMIT),
+            writeHeader: true,
+            readCount: 0,
         })
     }
 
-    fn bufferRead(&mut self, read: GlobalRef) -> bool {
-        self.readBuffer.push(read);
+    fn apply(&mut self, read: SAMRecord) -> HtsResult<()> {
+        self.readBuffer.push(TrimmedRead::untrimmed(read));
         self.readCount = self.readCount.wrapping_add(1);
-        self.readBuffer.len() == BUFFER_SIZE_LIMIT
-    }
-
-    pub fn apply(
-        &mut self,
-        env: &mut JNIEnv,
-        read: GlobalRef,
-        calculate: impl FnOnce(
-            &mut JNIEnv,
-            &[SharedHaplotype],
-            &IndexedSampleList,
-            &[GlobalRef],
-        ) -> HtsResult<ReadByHaplotypeMatrix>,
-    ) -> HtsResult<()> {
-        if self.bufferRead(read) {
-            self.writeBatch(env, calculate)?;
+        if self.readBuffer.len() == BUFFER_SIZE_LIMIT {
+            self.writeBlock()?;
         }
         Ok(())
     }
 
-    pub fn onTraversalSuccess(
-        &mut self,
-        env: &mut JNIEnv,
-        calculate: impl FnOnce(
-            &mut JNIEnv,
-            &[SharedHaplotype],
-            &IndexedSampleList,
-            &[GlobalRef],
-        ) -> HtsResult<ReadByHaplotypeMatrix>,
-    ) -> HtsResult<()> {
-        // The original makes the final call even after a full last batch.
-        self.writeBatch(env, calculate)
-    }
-
-    fn writeBatch(
-        &mut self,
-        env: &mut JNIEnv,
-        calculate: impl FnOnce(
-            &mut JNIEnv,
-            &[SharedHaplotype],
-            &IndexedSampleList,
-            &[GlobalRef],
-        ) -> HtsResult<ReadByHaplotypeMatrix>,
-    ) -> HtsResult<()> {
-        let sample = "sm1".encode_utf16().collect::<Vec<_>>();
-        let samples =
-            IndexedSampleList::fromCollection(Some(&[Some(sample.into())])).map_err(sampleError)?;
-        let (alleles, matrix) = calculate(env, &self.haplotypeList, &samples, &self.readBuffer)?;
-        self.writeMatrix(env, &alleles, std::slice::from_ref(&matrix))?;
-        self.finishBatch();
-        Ok(())
-    }
-
-    fn writeMatrix(
-        &self,
-        env: &mut JNIEnv,
-        alleles: &[SharedHaplotype],
-        likelihoods: &[SampleEvidenceLikelihoods],
-    ) -> HtsResult<()> {
-        let reads = std::slice::from_ref(&self.readBuffer);
-        let offset = self.readCount.wrapping_sub(BUFFER_SIZE_LIMIT as i32);
-        match &self.outputWriter {
-            OutputWriter::Expanded(writer) => writer.writeAlleleLikelihoodsAsMatrix(
-                env,
-                alleles,
-                reads,
-                likelihoods,
-                self.haplotypeToName.as_obj(),
-                self.writeHeader,
-                offset,
+    fn calculateLikelihoods(&mut self) -> HtsResult<SampleEvidenceLikelihoods> {
+        match &mut self.aligner {
+            Engine::Flow(engine) => engine.computeReadLikelihoodsForFasta(
+                &self.haplotypeList,
+                &self.sequenceHeader,
+                &self.readBuffer,
             ),
-            OutputWriter::Concise(writer) => writer.writeAlleleLikelihoodsAsMatrix(
-                env,
-                alleles,
-                reads,
-                likelihoods,
-                self.haplotypeToName.as_obj(),
-                self.writeHeader,
-                offset,
+            Engine::Hmm(engine) => engine.computeReadLikelihoodsForFasta(
+                &self.haplotypeList,
+                &self.sequenceHeader,
+                &self.readBuffer,
             ),
         }
     }
 
-    fn finishBatch(&mut self) {
+    fn writeBlock(&mut self) -> HtsResult<()> {
+        let likelihoods = self.calculateLikelihoods()?;
+        let start = self.readCount.wrapping_sub(BUFFER_SIZE_LIMIT as i32);
+        match &mut self.outputWriter {
+            Output::Full(writer) => writer.writeAlleleLikelihoodsAsMatrix(
+                &likelihoods,
+                &self.readBuffer,
+                &self.haplotypeToName,
+                self.writeHeader,
+                start,
+            ),
+            Output::Concise(writer) => writer.writeAlleleLikelihoodsAsMatrix(
+                &likelihoods,
+                &self.readBuffer,
+                &self.haplotypeToName,
+                &self.haplotypeList,
+                self.writeHeader,
+                start,
+            ),
+        }
+        .map_err(AlleleLikelihoodWriter::writeError)?;
         self.writeHeader = false;
         self.readBuffer.clear();
-    }
-
-    // IndexedAlleleList keeps the first occurrence of each equal haplotype.
-    // The writer uses this order, but the sequence-to-name map above keeps
-    // the *last* name, including for duplicates. The FASTA never changes.
-    fn indexHaplotypes(&mut self) {
-        let keep = {
-            let haps = self
-                .haplotypeList
-                .iter()
-                .map(|h| h.borrow())
-                .collect::<Vec<_>>();
-            let mut seen = std::collections::HashSet::with_capacity(haps.len());
-            haps.iter()
-                .map(|h| seen.insert((h.getUniquenessValue(), h.isReference(), h.getBases())))
-                .collect::<Vec<_>>()
-        };
-        self.haplotypeList.retain({
-            let mut keep = keep.into_iter();
-            move |_| keep.next().expect("one index per FASTA entry")
-        });
-    }
-
-    fn initializeAligner<'vm>(
-        env: &mut JNIEnv,
-        vm: &'vm JavaVM,
-        alignerName: Option<Implementation>,
-        mut fbargs: FlowBasedAlignmentArgumentCollection,
-        mut likelihoodArgs: LikelihoodEngineArgumentCollection,
-    ) -> HtsResult<ReadLikelihoodCalculationEngine<'vm>> {
-        fbargs.keepBoundaryFlows = true;
-        fbargs.trimToHaplotype = false;
-        fbargs.exactMatching = true;
-        match alignerName {
-            Some(Implementation::FlowBasedHMM) => {
-                // The walker's constructor always passes null for DragstrParams.
-                likelihoodArgs.dontUseDragstrPairHMMScores = true;
-                FlowBasedHMMEngine::new(env, vm, &fbargs, &likelihoodArgs, 10000.0)
-                    .at(env, start(135))
-                    .map(Box::new)
-                    .map(ReadLikelihoodCalculationEngine::FlowBasedHMM)
-            }
-            Some(Implementation::FlowBased) => {
-                FlowBasedAlignmentLikelihoodEngine::new(env, &fbargs, 10000.0, 1.0, false, 0.0)
-                    .at(env, start(142))
-                    .map(FlowBasedAlignmentLikelihoodEngine::withReadBatchWorkers)
-                    .map(Box::new)
-                    .map(ReadLikelihoodCalculationEngine::FlowBased)
-            }
-            _ => Err(Failure(
-                3,
-                "java.lang.RuntimeException: Accepted engines are FlowBasedHMM or FlowBased".into(),
-            )
-            .at_runtime(&[start(146)])),
-        }
-    }
-
-    fn calculateLikelihoods(
-        &self,
-        env: &mut JNIEnv,
-        aligner: &mut ReadLikelihoodCalculationEngine,
-        sequenceHeader: &JObject,
-    ) -> HtsResult<Vec<SampleEvidenceLikelihoods>> {
-        let haps = self
-            .haplotypeList
-            .iter()
-            .map(|h| h.borrow())
-            .collect::<Vec<_>>();
-        let refs = haps.iter().map(|h| &**h).collect::<Vec<_>>();
-        // The sample map has one entry ("sm1"), irrespective of read group.
-        // Neither filtering nor normalization is requested by this walker.
-        let reads = std::slice::from_ref(&self.readBuffer);
-        match aligner {
-            ReadLikelihoodCalculationEngine::FlowBasedHMM(engine) => engine
-                .computeReadLikelihoods(env, &refs, sequenceHeader, reads, false, false)
-                .at(env, site("calculateLikelihoods", 176)),
-            ReadLikelihoodCalculationEngine::FlowBased(engine) => engine
-                .computeReadLikelihoods(env, &refs, sequenceHeader, reads, false, false)
-                .at(env, site("calculateLikelihoods", 178)),
-            ReadLikelihoodCalculationEngine::PairHMM(_) => {
-                unreachable!("rejected by onTraversalStart")
-            }
-        }
-    }
-
-    fn scoreBatch(
-        &mut self,
-        env: &mut JNIEnv,
-        aligner: &mut ReadLikelihoodCalculationEngine,
-        header: &JObject,
-        last: bool,
-    ) -> HtsResult<()> {
-        let (method, line) = if last {
-            ("onTraversalSuccess", 165)
-        } else {
-            ("apply", 156)
-        };
-        env.with_local_frame(128, |env| -> HtsResult<()> {
-            let likelihoods = self
-                .calculateLikelihoods(env, aligner, header)
-                .at(env, site(method, line))?;
-            self.writeMatrix(env, &self.haplotypeList, &likelihoods)
-                .at(env, site(method, line + 1))
-        })?;
-        self.finishBatch();
         Ok(())
     }
 
-    pub fn close(&self, env: &mut JNIEnv) -> HtsResult<()> {
-        match &self.outputWriter {
-            OutputWriter::Expanded(writer) => writer.close(env),
-            OutputWriter::Concise(writer) => writer.close(env),
+    fn onTraversalSuccess(&mut self) -> HtsResult<()> {
+        // Also computes the empty matrix for zero or exactly 50*n reads.
+        self.writeBlock()
+    }
+}
+
+pub(crate) fn run_os(argv: &[OsString]) -> ExitCode {
+    let mut specs = sam_specs(
+        false,
+        &[
+            Spec::new("haplotypes", "H", false, false).taggable(),
+            Spec::new("ref-haplotype", "", false, false),
+            Spec::new("concise-output-format", "", true, false),
+            Spec::new("aligner", "E", false, false),
+        ],
+    );
+    specs.extend_from_slice(LikelihoodEngineArgumentCollection::ARGUMENTS);
+    specs.extend_from_slice(ReadToolOptions::ARGUMENTS);
+    specs.extend(FlowBasedAlignmentArgumentCollection::arguments());
+    for s in &mut specs {
+        // Required fields are checked after binding, in Java declaration order.
+        if matches!(s.name, "input" | "output") {
+            s.required = false;
+        }
+        if matches!(s.name, "input" | "reference" | "read-index" | "tmp-dir") {
+            *s = s.taggable();
         }
     }
+    run_cli_with_usage(
+        argv,
+        &specs,
+        crate::gkl_bgzf::Level::Writer,
+        Some(USAGE),
+        |args| {
+            for warning in &args.warnings {
+                crate::gatk_annotation_plugin_native::warning(
+                    "NamedArgumentDefinition",
+                    format_args!("{warning}"),
+                );
+            }
+            let bind = || {
+                let bound = Arguments::parse(args)?;
+                let options = ReadToolOptions::bind(args)?;
+                Ok((bound, options))
+            };
+            let level = match args.get("verbosity").unwrap_or("INFO") {
+                "null" => None,
+                value => Some(LogLevel::valueOf(value).map_err(|_| {
+                    USAGE.print_parse_error_usage();
+                    Failure(1, format!("Argument verbosity has a bad value: {value}. '{value}' is not a valid value for LogLevel. Allowed values are Possible values: {{ERROR, WARNING, INFO, DEBUG}} "))
+                })?),
+            };
+            let (bound, options) =
+                bind().inspect_err(|err| ReadToolOptions::binding_error(args, USAGE, err))?;
+            for (key, missing) in [
+                ("haplotypes", !args.has("haplotypes")),
+                ("output", !args.has("output")),
+                ("input", args.values("input").is_empty()),
+            ] {
+                if missing {
+                    let err = Failure(
+                        1,
+                        format!("Argument {key} was missing: Argument '{key}' is required"),
+                    );
+                    USAGE.print_read_interval_error_usage(args, &err);
+                    return Err(err);
+                }
+            }
+            Ok((bound, options, level))
+        },
+        |args, _, (bound, options, level)| {
+            let level = level.ok_or_else(|| Failure(3, "java.lang.NullPointerException".into()))?;
+            Log::withLogLevel(level, || {
+                FlowPairHMMAlignReadsToHaplotypes::traverse(args, bound, options)
+            })
+        },
+    )
 }

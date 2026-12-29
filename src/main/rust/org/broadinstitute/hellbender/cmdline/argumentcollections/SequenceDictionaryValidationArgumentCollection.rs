@@ -24,14 +24,3 @@ impl SequenceDictionaryValidationArgumentCollection for NoValidationCollection {
         false
     }
 }
-
-#[cfg(feature = "htsjdk-jni")]
-#[allow(non_upper_case_globals)]
-pub(crate) const disableSequenceDictionaryValidation: crate::command_line_program::Argument =
-    crate::command_line_program::Argument {
-        name: "disable-sequence-dictionary-validation",
-        short: "disable-sequence-dictionary-validation",
-        kind: "Boolean",
-        cardinality: crate::command_line_program::Cardinality::Bool,
-        doc: "If specified, do not check the sequence dictionaries from our inputs for compatibility. Use at your own risk!",
-    };

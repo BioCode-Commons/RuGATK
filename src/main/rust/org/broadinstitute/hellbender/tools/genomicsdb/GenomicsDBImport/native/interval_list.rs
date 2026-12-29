@@ -1,7 +1,8 @@
 //! GenomicsDBImport's read-only --output-interval-list-to-file mode.
 #![allow(non_snake_case)]
 
-use super::{initialize_mappings, input_error, unsupported, Source};
+use super::{input_error, unsupported, Source};
+use crate::genomicsdb_import_native::metadata::input_dictionary;
 use crate::{
     failure::{Failure, HtsResult},
     gatk_tool_native, genomicsdb_constants as names,
@@ -13,7 +14,7 @@ use ruhtsjdk::htsjdk::{
     io::{HtsPath, IOPath},
     samtools::{
         util::{IOUtil, Interval, IntervalList},
-        SAMSequenceDictionary, SAMSequenceRecord,
+        SAMSequenceDictionary,
     },
     variant::vcf::VCFFileReader,
 };
@@ -31,13 +32,7 @@ fn initializeHeaderAndSampleMappings(
     // The original tool gives an explicit -V or sample name map precedence
     // over vcfheader.vcf, even when not importing any new records.
     if !matches!(&inputs, Source::Variants(paths) if paths.is_empty()) {
-        let metadata = initialize_mappings(inputs, bypass, Vec::new()).map_err(input_error)?;
-        let mut dictionary = SAMSequenceDictionary::new();
-        for (name, length) in metadata.dictionary {
-            dictionary.addSequence(SAMSequenceRecord::new(&name, length).map_err(input_error)?)
-                .map_err(input_error)?;
-        }
-        return Ok(dictionary);
+        return input_dictionary(inputs, bypass).map_err(input_error);
     }
     let file = workspace.join(names::DEFAULT_VCFHEADER_FILE_NAME);
     if !file.is_file() {

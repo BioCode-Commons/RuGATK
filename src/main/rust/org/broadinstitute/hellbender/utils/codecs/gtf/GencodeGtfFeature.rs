@@ -50,7 +50,6 @@ impl GencodeGtfFeature {
 
     /// Child rows are validated in full. For the indexed projection only
     /// the grouping key and the exon ordinal are subsequently accessed.
-    #[cfg(feature = "jvm-free")]
     pub(crate) fn createForTranscript(line:&str,line_number:usize)->HtsResult<Self>{
         Self::parse(line, line_number, Retain::TranscriptKeys)
     }

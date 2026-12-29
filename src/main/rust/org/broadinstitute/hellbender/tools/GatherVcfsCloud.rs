@@ -1,9 +1,11 @@
 //! Gather ordinary local VCFs and BGZF-compressed VCF shards as GATK 4.7.0.0 does.
 #![allow(non_snake_case)]
 use crate::{
+    command_line_program_native::{infoEnabled, runFileCommandWithSetup, warnEnabled},
     failure::{Failure, HtsResult},
+    main_program::ToolUsage,
     progress_logger::ProgressLogger,
-    queryname_sam::{exception, run_cli_with_level},
+    queryname_sam::exception,
 };
 use ruhtsjdk::htsjdk::{
     io::{HtsPath, IOPath},
@@ -47,11 +49,6 @@ const ARGUMENTS: &[Spec<'static>] = &[
     Spec::new("progress-logger-frequency", "", false, false),
     Spec::new(IGNORE_SAFETY_CHECKS_LONG_NAME, "", true, false),
     Spec::new("disable-contig-ordering-check", "", true, false),
-    Spec::new("verbosity", "verbosity", false, false),
-    Spec::new("QUIET", "", true, false),
-    Spec::new("tmp-dir", "", false, false),
-    Spec::new("use-jdk-deflater", "jdk-deflater", true, false),
-    Spec::new("use-jdk-inflater", "jdk-inflater", true, false),
 ];
 
 #[derive(Clone, Copy, PartialEq)]
@@ -418,7 +415,12 @@ fn gatherWithBlockCopying(vcfs: &[PathBuf], output: &Path, warn: bool) -> HtsRes
     out.write_all(&terminator).map_err(|e| io_error(e))
 }
 
-fn doWork(args: &ParsedArguments<'_>) -> HtsResult<()> {
+struct GatherOptions {
+    gatherType: Option<GatherType>,
+    progressLoggerFrequency: Option<i32>,
+}
+
+fn bind(args: &ParsedArguments<'_>) -> HtsResult<GatherOptions> {
     let number = |key: &str, default: i32| -> HtsResult<i32> {
         let Some(raw) = args.get(key) else {
             return Ok(default);
@@ -427,20 +429,35 @@ fn doWork(args: &ParsedArguments<'_>) -> HtsResult<()> {
             "Argument {key} has a bad value: {raw}. Failure constructing 'Integer' from the string '{raw}'."
         )))
     };
+    if args.get("cloud-prefetch-buffer") == Some("null") {
+        return Err(Failure(1, "Illegal argument value: Argument 'CPB/cloud-prefetch-buffer' is not a nullable argument type.".into()));
+    }
     let _cloudPrefetchBuffer = number("cloud-prefetch-buffer", 2)?;
-    let progressLoggerFrequency = number("progress-logger-frequency", 10000)?;
-    let createIndex = args.get("create-output-variant-index") != Some("false");
-    let ignoreSafetyChecks = args.get(IGNORE_SAFETY_CHECKS_LONG_NAME) == Some("true");
-    let disableOrdering = args.get("disable-contig-ordering-check") == Some("true");
-    let warn = args.get("verbosity") != Some("ERROR");
-    let mut gatherType = match args.get(GATHER_TYPE_LONG_NAME).unwrap_or("AUTOMATIC") {
-        "BLOCK" => GatherType::BLOCK,
-        "CONVENTIONAL" => GatherType::CONVENTIONAL,
-        "AUTOMATIC" => GatherType::AUTOMATIC,
+    let gatherType = match args.get(GATHER_TYPE_LONG_NAME).unwrap_or("AUTOMATIC") {
+        "BLOCK" => Some(GatherType::BLOCK),
+        "CONVENTIONAL" => Some(GatherType::CONVENTIONAL),
+        "AUTOMATIC" => Some(GatherType::AUTOMATIC),
+        "null" => None,
         raw => return Err(Failure(1, format!(
             "Argument gather-type has a bad value: {raw}. '{raw}' is not a valid value for GatherType. Allowed values are Possible values: {{BLOCK, CONVENTIONAL, AUTOMATIC}} "
         ))),
     };
+    // The boxed frequency is only unboxed by the conventional writer.
+    let progressLoggerFrequency = match args.get("progress-logger-frequency") {
+        Some("null") => None,
+        _ => Some(number("progress-logger-frequency", 10000)?),
+    };
+    Ok(GatherOptions { gatherType, progressLoggerFrequency })
+}
+
+fn doWork(
+    args: &ParsedArguments<'_>,
+    options: GatherOptions,
+) -> HtsResult<()> {
+    let createIndex = args.get("create-output-variant-index") != Some("false");
+    let ignoreSafetyChecks = args.get(IGNORE_SAFETY_CHECKS_LONG_NAME) == Some("true");
+    let disableOrdering = args.get("disable-contig-ordering-check") == Some("true");
+    let warn = warnEnabled();
     let inputPaths = args
         .values("input")
         .iter()
@@ -451,13 +468,16 @@ fn doWork(args: &ParsedArguments<'_>) -> HtsResult<()> {
                 .map_err(|_| Failure(69, "GatherVcfsCloud requires local inputs".into()))
         })
         .collect::<HtsResult<Vec<_>>>()?;
-    let output = PathBuf::from(args.get("output").expect("required output"));
+    // The output is a File, so an explicit null clears it. Preserve the
+    // input-readability checks before validating the destination.
+    let output = args.get("output").filter(|&s| s != "null").map(PathBuf::from);
     if !ignoreSafetyChecks {
         for f in &inputPaths {
             IOUtil::assertFileIsReadable(f).map_err(|e| exception(e.className(), e))?;
         }
     }
-    IOUtil::assertFileIsWritable(&output).map_err(|e| exception(e.className(), e))?;
+    IOUtil::assertFileIsWritableNullable(output.as_deref()).map_err(|e| exception(e.className(), e))?;
+    let output = output.expect("IOUtil rejected a cleared destination");
     let first_path = inputPaths
         .first()
         .ok_or_else(|| Failure(1, "Argument 'input' is required.".into()))?;
@@ -477,18 +497,17 @@ fn doWork(args: &ParsedArguments<'_>) -> HtsResult<()> {
         assertSameSamplesAndValidOrdering(&inputPaths, &first, dict.as_ref(), disableOrdering)?;
     }
     first.close().map_err(|e| io_error(e))?;
-    let block = canBlockCopy(&inputPaths, &output);
-    if gatherType == GatherType::AUTOMATIC {
-        gatherType = if block {
-            GatherType::BLOCK
-        } else {
-            GatherType::CONVENTIONAL
-        };
-    }
-    if gatherType == GatherType::BLOCK {
-        if !block {
+    let block = match options.gatherType {
+        Some(GatherType::AUTOMATIC) => canBlockCopy(&inputPaths, &output),
+        Some(GatherType::BLOCK) if !canBlockCopy(&inputPaths, &output) => {
             return Err(Failure(2, "Bad input: Requested block copy but some files are not bgzipped, all inputs and the output must be bgzipped to block copy".into()));
         }
+        Some(GatherType::BLOCK) => true,
+        Some(GatherType::CONVENTIONAL) => false,
+        None => return Err(exception("java.lang.NullPointerException",
+            r#"Cannot invoke "org.broadinstitute.hellbender.tools.GatherVcfsCloud$GatherType.ordinal()" because "this.gatherType" is null"#)),
+    };
+    if block {
         if createIndex && warn {
             eprintln!(
                 "Index creation not currently supported when gathering block compressed VCFs."
@@ -502,13 +521,16 @@ fn doWork(args: &ParsedArguments<'_>) -> HtsResult<()> {
             &inputPaths,
             &output,
             disableOrdering,
-            progressLoggerFrequency,
-            !matches!(args.get("verbosity"), Some("ERROR" | "WARNING")),
+            options.progressLoggerFrequency.ok_or_else(|| exception(
+                "java.lang.NullPointerException",
+                r#"Cannot invoke "java.lang.Integer.intValue()" because "this.progressLoggerFrequency" is null"#,
+            ))?,
+            infoEnabled(),
         )
     }
 }
 
 pub fn run_cli_os(args: &[impl AsRef<OsStr>]) -> ExitCode {
     // The launcher level applies to generated BGZF members and the index.
-    run_cli_with_level(args, ARGUMENTS, crate::gkl_bgzf::Level::Launcher, doWork)
+    runFileCommandWithSetup(args, ARGUMENTS, ToolUsage::GatherVcfsCloud, None, bind, doWork)
 }

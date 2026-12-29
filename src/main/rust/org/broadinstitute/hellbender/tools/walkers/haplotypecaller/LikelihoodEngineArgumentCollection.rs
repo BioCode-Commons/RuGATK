@@ -1,86 +1,164 @@
-//! Read-likelihood arguments shared by assembly-based callers.
+//! Native binding of LikelihoodEngineArgumentCollection, including the
+//! nested PairHMM and PDPairHMM argument collections. Path arguments stay
+//! on ParsedArguments until an engine actually consumes them.
 #![allow(non_snake_case)]
 use crate::{
-    pairhmm_factory::{Implementation as PairHMM, BASE_QUALITY_SCORE_THRESHOLD},
-    pairhmm_likelihood_calculation_engine::{PCRErrorModel, DEFAULT_DYNAMIC_DISQUALIFICATION_SCALE_FACTOR},
-    pairhmm_native_argument_collection::PairHMMNativeArgumentCollection,
-    pd_pairhmm_native_argument_collection::PDPairHMMNativeArgumentCollection,
-    pd_pairhmm::Implementation as PDPairHMM,
-    read_likelihood_calculation_engine::{Implementation, DEFAULT_EXPECTED_ERROR_RATE_PER_BASE},
+    failure::{Failure, HtsResult},
+    flow_based_argument_collection_native::{doubleArg, integerArg, non_nullable},
+    pairhmm_likelihood_calculation_engine::PCRErrorModel,
+};
+use rupicard_barclay::argparser::command_line_argument_parser::{
+    ArgumentSpec as Spec, ParsedArguments,
 };
 
-pub const BASE_QUALITY_SCORE_THRESHOLD_FULLNAME: &str = "base-quality-score-threshold";
-pub const DRAGSTR_PARAMS_PATH_FULLNAME: &str = "dragstr-params-path";
-pub const DRAGSTR_HET_HOM_RATIO_FULLNAME: &str = "dragstr-het-hom-ratio";
-pub const DONT_USE_DRAGSTR_PAIRHMM_FULLNAME: &str = "dont-use-dragstr-pair-hmm-scores";
-pub const DISABLE_CAP_BASE_QUALITIES_TO_MAP_QUALITY_LONG_NAME: &str = "disable-cap-base-qualities-to-map-quality";
-pub const ENABLE_DYNAMIC_READ_DISQUALIFICATION_FOR_GENOTYPING_LONG_NAME: &str = "enable-dynamic-read-disqualification-for-genotyping";
-pub const EXPECTED_MISMATCH_RATE_FOR_READ_DISQUALIFICATION_LONG_NAME: &str = "expected-mismatch-rate-for-read-disqualification";
-pub const LIKELIHOOD_CALCULATION_ENGINE_FULL_NAME: &str = "likelihood-calculation-engine";
-pub const PAIR_HMM_GAP_CONTINUATION_PENALTY_LONG_NAME: &str = "pair-hmm-gap-continuation-penalty";
-pub const PAIR_HMM_IMPLEMENTATION_LONG_NAME: &str = "pair-hmm-implementation";
-pub const DRAGEN_PD_PAIR_HMM_IMPLEMENTATION_LONG_NAME: &str = "dragen-pd-pair-hmm-implementation";
-pub const PCR_INDEL_MODEL_LONG_NAME: &str = "pcr-indel-model";
-pub const PHRED_SCALED_GLOBAL_READ_MISMAPPING_RATE_LONG_NAME: &str = "phred-scaled-global-read-mismapping-rate";
-pub const DISABLE_SYMMETRIC_HMM_NORMALIZING_LONG_NAME: &str = "disable-symmetric-hmm-normalizing";
-pub const DYNAMIC_READ_DISQUALIFICATION_THRESHOLD_LONG_NAME: &str = "dynamic-read-disqualification-threshold";
-pub const FLOW_HMM_ENGINE_MIN_INDEL_ADJUST_LONG_NAME: &str = "flow-hmm-engine-min-indel-adjust";
-pub const FLOW_HMM_ENGINE_FLAT_INSERTION_PENATLY_LONG_NAME: &str = "flow-hmm-engine-flat-insertion-penatly";
-pub const FLOW_HMM_ENGINE_FLAT_DELETION_PENATLY_LONG_NAME: &str = "flow-hmm-engine-flat-deletion-penatly";
+pub(crate) const ENGINES: &[&str] = &["PairHMM", "FlowBased", "FlowBasedHMM"];
 
-/// Paths retain their raw GATKPath input until the upstream operation opens them.
-#[derive(Clone)]
-pub struct LikelihoodEngineArgumentCollection {
-    pub likelihoodEngineImplementation: Implementation,
-    pub BASE_QUALITY_SCORE_THRESHOLD: i8,
-    pub dragstrParams: Option<String>,
-    pub dragstrHetHomRatio: i32,
-    pub dontUseDragstrPairHMMScores: bool,
-    pub gcpHMM: i32,
-    pub expectedErrorRatePerBase: f64,
-    pub pairHMM: PairHMM,
-    /// An explicit null is legal during parsing, but not at PairHMM construction.
-    pub pairHMMIsNull: bool,
-    pub pdPairHMM: PDPairHMM,
-    pub pcrErrorModel: PCRErrorModel,
-    pub phredScaledGlobalReadMismappingRate: i32,
-    pub disableSymmetricallyNormalizeAllelesToReference: bool,
-    pub disableCapReadQualitiesToMapQ: bool,
-    pub enableDynamicReadDisqualification: bool,
-    pub readDisqualificationThresholdConstant: f64,
-    pub pairHmmResultsFile: Option<String>,
-    pub pairHMMNativeArgs: PairHMMNativeArgumentCollection,
-    pub pdPairHMMNativeArgs: PDPairHMMNativeArgumentCollection,
-    pub minUsableIndelScoreToUse: i32,
-    pub flatInsertionPenatly: i32,
-    pub flatDeletionPenalty: i32,
+pub(crate) fn check_enum(
+    args: &ParsedArguments<'_>,
+    key: &str,
+    class: &str,
+    allowed: &[&str],
+) -> HtsResult<()> {
+    if let Some(v) = args
+        .get(key)
+        .filter(|s| *s != "null" && !allowed.contains(s))
+    {
+        return Err(Failure(1, format!("Argument {key} has a bad value: {v}. '{v}' is not a valid value for {class}. Allowed values are Possible values: {{{}}} ", allowed.join(", "))));
+    }
+    Ok(())
 }
 
-impl Default for LikelihoodEngineArgumentCollection {
-    fn default() -> Self {
-        Self {
-            likelihoodEngineImplementation: Implementation::PairHMM,
-            BASE_QUALITY_SCORE_THRESHOLD,
-            dragstrParams: None,
-            dragstrHetHomRatio: 2,
-            dontUseDragstrPairHMMScores: false,
-            gcpHMM: 10,
-            expectedErrorRatePerBase: DEFAULT_EXPECTED_ERROR_RATE_PER_BASE,
-            pairHMM: PairHMM::FASTEST_AVAILABLE,
-            pairHMMIsNull: false,
-            pdPairHMM: PDPairHMM::FASTEST_AVAILABLE,
-            pcrErrorModel: PCRErrorModel::CONSERVATIVE,
-            phredScaledGlobalReadMismappingRate: 45,
-            disableSymmetricallyNormalizeAllelesToReference: false,
-            disableCapReadQualitiesToMapQ: false,
-            enableDynamicReadDisqualification: false,
-            readDisqualificationThresholdConstant: DEFAULT_DYNAMIC_DISQUALIFICATION_SCALE_FACTOR,
-            pairHmmResultsFile: None,
-            pairHMMNativeArgs: Default::default(),
-            pdPairHMMNativeArgs: Default::default(),
-            minUsableIndelScoreToUse: 6,
-            flatInsertionPenatly: 45,
-            flatDeletionPenalty: 45,
+pub(crate) struct LikelihoodEngineArgumentCollection {
+    pub(crate) gcpHMM: i8,
+    pub(crate) pcrErrorModel: Option<PCRErrorModel>,
+    pub(crate) minUsableIndelScoreToUse: i8,
+    pub(crate) flatDeletionPenalty: i8,
+    pub(crate) flatInsertionPenalty: i8,
+}
+
+impl LikelihoodEngineArgumentCollection {
+    pub(crate) const ARGUMENTS: &'static [Spec<'static>] = &[
+        Spec::new("likelihood-calculation-engine", "", false, false),
+        Spec::new("base-quality-score-threshold", "", false, false),
+        Spec::new("pair-hmm-gap-continuation-penalty", "", false, false),
+        Spec::new("phred-scaled-global-read-mismapping-rate", "", false, false),
+        Spec::new("pair-hmm-implementation", "pairHMM", false, false),
+        Spec::new("native-pair-hmm-threads", "", false, false),
+        Spec::new("native-pair-hmm-use-double-precision", "", true, false),
+        Spec::new(
+            "dragen-pd-pair-hmm-implementation",
+            "pdPpairHMM",
+            false,
+            false,
+        ),
+        Spec::new("native-dragen-pd-pair-avx-level", "", false, false),
+        Spec::new("native-dragen-pd-pair-hmm-threads", "", false, false),
+        Spec::new("native-dragen-pd-pair-memory-limit", "", false, false),
+        Spec::new("native-dragen-pd-pair-open-mp-settings", "", false, false),
+        Spec::new("pair-hmm-results-file", "", false, false).taggable(),
+        Spec::new("pcr-indel-model", "", false, false),
+        Spec::new("disable-cap-base-qualities-to-map-quality", "", true, false),
+        Spec::new("disable-symmetric-hmm-normalizing", "", true, false),
+        Spec::new(
+            "enable-dynamic-read-disqualification-for-genotyping",
+            "",
+            true,
+            false,
+        ),
+        Spec::new("dynamic-read-disqualification-threshold", "", false, false),
+        Spec::new(
+            "expected-mismatch-rate-for-read-disqualification",
+            "",
+            false,
+            false,
+        ),
+        Spec::new("dragstr-het-hom-ratio", "", false, false),
+        Spec::new("dragstr-params-path", "", false, false).taggable(),
+        Spec::new("dont-use-dragstr-pair-hmm-scores", "", true, false),
+        Spec::new("flow-hmm-engine-min-indel-adjust", "", false, false),
+        Spec::new("flow-hmm-engine-flat-deletion-penatly", "", false, false),
+        Spec::new("flow-hmm-engine-flat-insertion-penatly", "", false, false),
+    ];
+
+    pub(crate) fn parse(args: &ParsedArguments<'_>) -> HtsResult<Self> {
+        let check =
+            |key: &str, class: &str, allowed: &[&str]| check_enum(args, key, class, allowed);
+        if let Some(raw) = args.get("base-quality-score-threshold") {
+            if raw == "null" {
+                return Err(non_nullable("base-quality-score-threshold"));
+            }
+            integerArg(args, "base-quality-score-threshold", 18)
+                .ok().and_then(|n| i8::try_from(n).ok())
+                .ok_or_else(|| Failure(1, format!("Argument base-quality-score-threshold has a bad value: {raw}. Failure constructing 'Byte' from the string '{raw}'.")))?;
         }
+        check("likelihood-calculation-engine", "Implementation", ENGINES)?;
+        let gcpHMM = integerArg(args, "pair-hmm-gap-continuation-penalty", 10)? as i8;
+        integerArg(args, "phred-scaled-global-read-mismapping-rate", 45)?;
+        check(
+            "pair-hmm-implementation",
+            "Implementation",
+            &[
+                "EXACT",
+                "ORIGINAL",
+                "LOGLESS_CACHING",
+                "AVX_LOGLESS_CACHING",
+                "AVX_LOGLESS_CACHING_OMP",
+                "FASTEST_AVAILABLE",
+            ],
+        )?;
+        integerArg(args, "native-pair-hmm-threads", 4)?;
+        check(
+            "dragen-pd-pair-hmm-implementation",
+            "Implementation",
+            &[
+                "LOGLESS_CACHING",
+                "AVX_LOGLESS_CACHING",
+                "FASTEST_AVAILABLE",
+            ],
+        )?;
+        integerArg(args, "native-dragen-pd-pair-hmm-threads", 8)?;
+        check(
+            "native-dragen-pd-pair-avx-level",
+            "AVXLevel",
+            &["FASTEST_AVAILABLE", "SCALAR", "AVX2", "AVX512"],
+        )?;
+        integerArg(args, "native-dragen-pd-pair-memory-limit", 1024)?;
+        check(
+            "native-dragen-pd-pair-open-mp-settings",
+            "OpenMPSetting",
+            &["FASTEST_AVAILABLE", "ENABLE", "DISABLE"],
+        )?;
+        check(
+            "pcr-indel-model",
+            "PCRErrorModel",
+            &["NONE", "HOSTILE", "AGGRESSIVE", "CONSERVATIVE"],
+        )?;
+        let pcrErrorModel = match args.get("pcr-indel-model") {
+            Some("NONE") => Some(PCRErrorModel::NONE),
+            Some("HOSTILE") => Some(PCRErrorModel::HOSTILE),
+            Some("AGGRESSIVE") => Some(PCRErrorModel::AGGRESSIVE),
+            Some("null") => None,
+            _ => Some(PCRErrorModel::CONSERVATIVE),
+        };
+        doubleArg(
+            args,
+            "expected-mismatch-rate-for-read-disqualification",
+            0.02,
+        )?;
+        doubleArg(args, "dynamic-read-disqualification-threshold", 1.0)?;
+        integerArg(args, "dragstr-het-hom-ratio", 2)?;
+        let minUsableIndelScoreToUse =
+            integerArg(args, "flow-hmm-engine-min-indel-adjust", 6)? as i8;
+        let flatDeletionPenalty =
+            integerArg(args, "flow-hmm-engine-flat-deletion-penatly", 45)? as i8;
+        let flatInsertionPenalty =
+            integerArg(args, "flow-hmm-engine-flat-insertion-penatly", 45)? as i8;
+        Ok(Self {
+            gcpHMM,
+            pcrErrorModel,
+            minUsableIndelScoreToUse,
+            flatDeletionPenalty,
+            flatInsertionPenalty,
+        })
     }
 }

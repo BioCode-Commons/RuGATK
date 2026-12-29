@@ -2,6 +2,7 @@
 #![allow(non_snake_case)]
 use crate::{
     failure::{Failure, HtsResult},
+    gatk_path::GATKPath,
     simple_interval::SimpleInterval,
 };
 use ruhtsjdk::htsjdk::{
@@ -40,7 +41,6 @@ pub(crate) fn arguments<'a, T: AsRef<OsStr>>(
     // Barclay checks tagged option syntax before binding any values. An
     // equals sign in an option name is not a value separator. Keep ordinary
     // argv borrowed, including paths that happen to contain '='.
-    #[cfg(feature = "native-import-cli")]
     if args.iter().any(|arg| {
         let bytes = arg.as_ref().as_encoded_bytes();
         bytes.first() == Some(&b'-') && bytes.contains(&b'=')
@@ -97,8 +97,14 @@ pub(crate) fn set_once<'a>(
 }
 
 pub(crate) fn open(path: &str, indexed: bool) -> HtsResult<VCFStreamReader> {
-    let path = Path::new(path);
+    openLocal(Path::new(path), indexed, None)
+}
+
+fn openLocal(path: &Path, indexed: bool, uri: Option<&str>) -> HtsResult<VCFStreamReader> {
     if !path.exists() {
+        if let Some(uri) = uri {
+            return Err(user(format!("Couldn't read file {uri}. Error was: It doesn't exist.")));
+        }
         let absolute = std::path::absolute(path).map_err(user)?;
         return Err(user(format!(
             "Couldn't read file file://{}. Error was: It doesn't exist.",
@@ -176,7 +182,6 @@ pub(crate) fn overlaps_previous(previous: Option<&SimpleInterval>, vc: &VCFStrea
 /// before INFO and sample formatting, so consumers can request just alleles.
 pub(crate) enum VariantSite<'a> {
     Local(&'a VCFStreamRecord),
-    #[cfg(feature = "jvm-free")]
     Combined(rugatk_genomicsdb::query_operations::variant_operations::Site<'a>),
 }
 
@@ -184,21 +189,77 @@ pub(crate) fn traverse(
     input: &str,
     specs: &crate::interval_argument_collection_native::IntervalArgumentCollection<'_>,
     reference: Option<&str>,
-    mut apply: impl FnMut(VariantSite<'_>) -> std::io::Result<()>,
+    apply: impl FnMut(VariantSite<'_>) -> std::io::Result<()>,
 ) -> HtsResult<Vec<SimpleInterval>> {
-    #[cfg(feature = "jvm-free")]
     if let Some(workspace) = input.strip_prefix("gendb://") {
         return traverseGenomicsDB(Path::new(workspace), specs, reference, apply);
     }
     let reference = reference
         .map(crate::reference_context_native::ReferenceContext::new)
         .transpose()?;
-    let mut reader = open(input, specs.intervalsSpecified())?;
-    #[cfg(feature = "native-import-cli")]
+    let reader = open(input, specs.intervalsSpecified())?;
     if let Some(reference) = &reference {
         validateReference(reference, reader.getHeader())?;
     }
     let ranges = specs.parseIntervals(reader.getHeader())?;
+    traverseLocal(reader, ranges, reference, apply)
+}
+
+/// Only callers declaring a scalar GATKPath use this entry. Other walkers
+/// pass literal file names to traverse() and retain their existing semantics.
+pub(crate) fn traversePaths(
+    input: Option<&GATKPath<'_>>,
+    specs: &crate::interval_argument_collection_native::IntervalArgumentCollection<'_>,
+    reference: Option<&GATKPath<'_>>,
+    apply: impl FnMut(VariantSite<'_>) -> std::io::Result<()>,
+) -> HtsResult<Vec<SimpleInterval>> {
+    let reference = reference.map(GATKPath::toPath).transpose()?;
+    // The workspace scheme belongs to the database reader, not to the
+    // local filesystem. Never reinterpret the workspace as a file URI.
+    if let Some(workspace) = input.and_then(|path| path.getRawInputString().strip_prefix("gendb://")) {
+        let reference = reference
+            .map(|p| p.to_str().ok_or_else(|| user("Non-UTF-8 reference path")))
+            .transpose()?;
+        return traverseGenomicsDB(Path::new(workspace), specs, reference, apply);
+    }
+    let reference = reference
+        .map(crate::reference_context_native::ReferenceContext::new)
+        .transpose()?;
+    // Barclay marks an explicit scalar null as supplied. It is the copy
+    // constructor for the driving FeatureInput that rejects the null path.
+    let input = input.ok_or_else(|| Failure(3,
+        "java.lang.IllegalArgumentException: object cannot be null.".into()
+    ))?;
+    if let Some(tag) = input.getTag().filter(|_| crate::command_line_program_native::warnEnabled()) {
+        eprintln!("WARN  FeatureInput - FeatureInput: user-provided tag name {tag} will be replaced with {}", super::DRIVING_VARIANT_FILE);
+    }
+    // FeatureDataSource opens the reader before asking it about the index.
+    // The same reader retains any discovered index for subsequent queries.
+    let mut reader = openLocal(input.toPath()?, false, Some(input.getURIString()))?;
+    let indexed = reader.isQueryable().map_err(user)?;
+    let name = input.getRawInputString();
+    crate::required_interval_argument_collection::checkIndex(
+        name, Some(super::DRIVING_VARIANT_FILE), indexed,
+    )?;
+    // GATKTool resolves intervals and validates dictionaries before
+    // VariantWalker.onStartup calls setIntervalsForTraversal. Plain VCF
+    // needs a queryable reader only for nonempty traversal intervals.
+    let ranges = specs.parseIntervals(reader.getHeader())?;
+    if let Some(reference) = &reference {
+        validateReference(reference, reader.getHeader())?;
+    }
+    if !ranges.is_empty() && !indexed {
+        return Err(user(format!("Input {name} must support random access to enable traversal by intervals. If it's a file, please index it using the bundled tool IndexFeatureFile")));
+    }
+    traverseLocal(reader, ranges, reference, apply)
+}
+
+fn traverseLocal(
+    mut reader: VCFStreamReader,
+    ranges: Vec<SimpleInterval>,
+    reference: Option<crate::reference_context_native::ReferenceContext>,
+    mut apply: impl FnMut(VariantSite<'_>) -> std::io::Result<()>,
+) -> HtsResult<Vec<SimpleInterval>> {
     let mut previous = None;
     for i in 0..ranges.len().max(1) {
         for row in cursor(&mut reader, ranges.get(i))? {
@@ -216,7 +277,6 @@ pub(crate) fn traverse(
     Ok(ranges)
 }
 
-#[cfg(feature = "native-import-cli")]
 fn validateReference(
     reference: &crate::reference_context_native::ReferenceContext,
     header: &VCFHeader,
@@ -235,7 +295,6 @@ fn validateReference(
 }
 
 /// One visit per combined gVCF range, including reference blocks.
-#[cfg(feature = "jvm-free")]
 fn traverseGenomicsDB(
     workspace: &Path,
     specs: &crate::interval_argument_collection_native::IntervalArgumentCollection<'_>,

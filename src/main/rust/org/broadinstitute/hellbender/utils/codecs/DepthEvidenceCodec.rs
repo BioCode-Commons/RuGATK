@@ -2,12 +2,6 @@
 #![allow(non_snake_case)]
 use crate::failure::{Failure, HtsResult};
 use crate::feature_codec::{illegal, parseUnsignedInt, Feature};
-#[cfg(feature = "htsjdk-jni")]
-use crate::index_lines::Lines;
-#[cfg(feature = "htsjdk-jni")]
-pub(crate) fn readActualHeader(env: &mut jni::JNIEnv, lines: &mut Lines) -> HtsResult<()> {
-    validateHeader(lines.take(env)?.as_deref())
-}
 pub(crate) fn validateHeader(row: Option<&str>) -> HtsResult<()> {
     let row = row.ok_or_else(|| {
         Failure(
@@ -40,7 +34,6 @@ fn decode_fields(line: &str, mut accept: impl FnMut(i32)) -> HtsResult<Option<(&
 pub(crate) fn decode(line: &str) -> HtsResult<Option<Feature>> {
     Ok(decode_fields(line, |_| {})?.map(|(c, s, e)| Feature::new(c, s, e)))
 }
-#[cfg(feature = "jvm-free")]
 pub(crate) mod native {
     use super::*;
     use crate::{depth_evidence::DepthEvidence, feature_output_stream::FeatureOutputStream, sv_features_header::SVFeaturesHeader};

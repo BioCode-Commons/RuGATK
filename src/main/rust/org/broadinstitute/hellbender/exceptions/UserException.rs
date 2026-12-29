@@ -1,87 +1,64 @@
-//! GATK 4.7.0.0 UserException constructors used by engine file and temporary-directory diagnostics.
-use crate::java_stack_trace::{self, CallerScope, Site};
-use crate::reference_types::{DetailedFailure, Failure, HtsResult};
-use jni::{objects::JObject, JNIEnv};
+//! User-facing errors use status 2. The CLI normally prints only the message.
+//! Keep a fully qualified diagnostic for consumers that already report causes.
+#![allow(non_snake_case)]
 
-pub(crate) const CLASS: &str = "org.broadinstitute.hellbender.exceptions.UserException";
-pub(crate) const COULD_NOT_CREATE_OUTPUT_FILE: &str =
+use crate::failure::{DetailedFailure, Failure};
+use std::fmt::Display;
+
+pub const CLASS: &str = "org.broadinstitute.hellbender.exceptions.UserException";
+pub const COULD_NOT_CREATE_OUTPUT_FILE: &str =
     "org.broadinstitute.hellbender.exceptions.UserException$CouldNotCreateOutputFile";
-pub(crate) const BAD_INPUT: &str =
-    "org.broadinstitute.hellbender.exceptions.UserException$BadInput";
+pub const BAD_INPUT: &str = "org.broadinstitute.hellbender.exceptions.UserException$BadInput";
+pub const CANNOT_EXECUTE_SCRIPT: &str =
+    "org.broadinstitute.hellbender.exceptions.UserException$CannotExecuteScript";
 
-/// Preserve the original JDK or HTSJDK exception as the cause of a GATK file
-/// exception. The Java printer retains provider frames and elides shared callers.
-pub(crate) fn file_error(
-    env: &mut JNIEnv,
-    class: &'static str,
-    message: String,
-    cause: &JObject,
-    cause_site: impl Into<Option<Site>>,
-    throw_site: Site,
-) -> HtsResult<Failure> {
-    if !crate::main_program::printStackTraceOnUserExceptions(env)? {
-        return Ok(Failure(2, message));
+pub enum UserException {}
+
+impl UserException {
+    pub fn new(message: impl Into<String>) -> Failure {
+        Failure(2, message.into())
     }
-    crate::gatk_path::install(env)?;
-    let detail = env.new_string(&message)?;
-    let wrapper = env.new_object(
-        class,
-        "(Ljava/lang/String;Ljava/lang/Throwable;)V",
-        &[(&detail).into(), cause.into()],
-    )?;
-    // A reader closed by with_close already carries its logical call site.
-    if let Some(site) = cause_site.into() {
-        java_stack_trace::add_frames(env, cause, &[site])?;
+
+    pub fn with_cause(message: String, cause: &str) -> Failure {
+        let detail = format!("{CLASS}: {message}\nCaused by: {cause}");
+        DetailedFailure(2, message, Some(detail))
     }
-    java_stack_trace::add_frames(env, &wrapper, &[throw_site])?;
-    env.throw(jni::objects::JThrowable::from(wrapper))?;
-    let trace = java_stack_trace::diagnostic(env, Failure(2, message.clone()), &CallerScope::frames());
-    Ok(DetailedFailure(2, message, Some(trace.1)))
-}
 
-#[allow(non_snake_case)]
-pub(crate) mod BadTempDir {
-    use crate::java_stack_trace::{self, CallerScope, Site};
-    use crate::reference_types::{DetailedFailure, Failure, HtsResult};
-    use crate::standard_argument_definitions::TMP_DIR_NAME;
-    use jni::{objects::JObject, JNIEnv};
+    pub fn getMessage<'a>(message: Option<&'a str>, class: &'a str) -> &'a str {
+        message.unwrap_or(class)
+    }
 
-    pub(crate) const CLASS: &str = "org.broadinstitute.hellbender.exceptions.UserException$BadTempDir";
+    // The String + Exception overload differs from the path + message overload.
+    pub fn CouldNotReadInputFile(message: impl Display, cause: impl Display) -> Failure {
+        Self::new(format!("Couldn't read file. Error was: {message} with exception: {cause}"))
+    }
 
-    /// BadTempDir(Path tmpDir, String message, Throwable cause).
-    pub(crate) fn new_path(
-        env: &mut JNIEnv,
-        tmp_dir: &JObject,
-        message: &JObject,
-        cause: &JObject,
-        cause_site: Site,
-        throw_site: Site,
-    ) -> HtsResult<Failure> {
-        let path = crate::io_utils::getAbsolutePathWithoutFileProtocol(env, tmp_dir)?;
-        let template = env.new_string(format!(
-            "Failure working with the tmp directory %s. Try changing the tmp dir with with --{TMP_DIR_NAME} on the command line.  Exact error was %s"
-        ))?;
-        let args = env.new_object_array(2, "java/lang/Object", JObject::null())?;
-        env.set_object_array_element(&args, 0, &path)?;
-        env.set_object_array_element(&args, 1, message)?;
-        let formatted = env.call_static_method(
-            "java/lang/String", "format", "(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;",
-            &[(&template).into(), (&args).into()],
-        )?.l()?;
-        let formatted = jni::objects::JString::from(formatted);
-        let text: String = env.get_string(&formatted)?.into();
-        java_stack_trace::add_frames(env, cause, &[cause_site])?;
-        let wrapper = java_stack_trace::wrap_native_cause(env, cause, &formatted, CLASS, throw_site)?;
-        let mut callers = CallerScope::frames();
-        // The read engine's scope also covers runTool. Its current catch site
-        // replaces that placeholder frame during startup.
-        if callers.first().is_some_and(|site| site.method == "instanceMainPostParseArgs") {
-            callers.remove(0);
-        }
-        if callers.is_empty() {
-            callers.extend(crate::command_line_program::commandLineCallerSites());
-        }
-        let rendered = java_stack_trace::diagnostic(env, wrapper, &callers);
-        Ok(DetailedFailure(2, text, Some(rendered.1)))
+    pub fn could_not_read_path(path: impl Display, message: impl Display) -> Failure {
+        Self::new(format!("Couldn't read file {path}. Error was: {message}"))
+    }
+
+    pub fn CouldNotCreateOutputFile(file: impl Display, reason: impl Display) -> Failure {
+        Self::new(format!("Couldn't write file {file} because {reason}"))
+    }
+
+    // BucketUtils uses the constructor that takes a complete message and an
+    // exception. Its message omits the "Couldn't write file" prefix.
+    pub fn could_not_create_at(path: impl Display, cause: impl Display) -> Failure {
+        Self::new(format!("Could not create file at path:{path} due to {cause}"))
+    }
+
+    pub fn BadTempDir(absolute_path: impl Display, reason: impl Display) -> Failure {
+        Self::new(format!(
+            "Failure working with the tmp directory {absolute_path}. Try changing the tmp dir with with --tmp-dir on the command line.  Exact error was {reason}"
+        ))
+    }
+
+    pub fn BadInput(message: impl Display) -> Failure {
+        Self::new(format!("Bad input: {message}"))
+    }
+
+    // ScriptExecutor reports the fully qualified exception as the primary text.
+    pub fn CannotExecuteScript(executor: &str, message: impl Display) -> Failure {
+        Self::new(format!("{CANNOT_EXECUTE_SCRIPT}: Unable to execute {executor} command: {message}"))
     }
 }

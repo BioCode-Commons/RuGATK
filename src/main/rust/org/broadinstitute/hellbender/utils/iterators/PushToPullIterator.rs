@@ -1,102 +1,103 @@
-//! GATK 4.7.0.0 PushToPullIterator over an HTSJDK input iterator.
+//! Preserve the look-ahead of PushToPullIterator at construction and at
+//! each next() call. Borrow the caller's context only while pulling inputs.
 #![allow(non_snake_case)]
 use crate::{
-    instance_method::invoke,
-    push_pull_transformer::PushPullTransformer,
-    reference_types::{Failure, HtsResult},
+    failure::{Failure, HtsResult},
+    push_pull_transformer_native::PushPullTransformer,
 };
-use jni::{
-    objects::{GlobalRef, JObject},
-    JNIEnv,
-};
-use std::collections::VecDeque;
-/// Native read pipelines can transfer a retained object directly. For a JVM
-/// iterator, submit its local reference without allocating an extra global.
-pub trait PushInput<T> {
-    fn hasNext(&mut self, env: &mut JNIEnv) -> HtsResult<bool>;
-    fn submitNext(&mut self, env: &mut JNIEnv, transformer: &mut T) -> HtsResult<()>;
+use rupicard_jdk::java::util::random::Random;
+use std::{iter::Peekable, marker::PhantomData};
+pub struct PushToPullIterator<T, I: Iterator, Transform, Context = Random> {
+    inputElements: Peekable<I>,
+    transformer: Transform,
+    cachedElements: std::vec::IntoIter<T>,
+    nextElement: Option<T>,
+    context: PhantomData<fn(&mut Context)>,
 }
-impl<T: PushPullTransformer> PushInput<T> for GlobalRef {
-    fn hasNext(&mut self, env: &mut JNIEnv) -> HtsResult<bool> {
-        Ok(invoke!(env, self.as_obj(), "hasNext", "()Z", &[])?.z()?)
-    }
-    fn submitNext(&mut self, env: &mut JNIEnv, transformer: &mut T) -> HtsResult<()> {
-        let value = invoke!(env, self.as_obj(), "next", "()Ljava/lang/Object;", &[])?.l()?;
-        let value = env.auto_local(value);
-        transformer.submit(env, &value)
-    }
-}
-pub struct PushToPullIterator<T, I = GlobalRef> {
-    inputElements: I,
-    transformer: T,
-    cachedElements: VecDeque<GlobalRef>,
-    nextElement: Option<GlobalRef>,
-}
-impl<T: PushPullTransformer> PushToPullIterator<T> {
-    pub fn new(env: &mut JNIEnv, input: &JObject, transformer: T) -> HtsResult<Self> {
-        if input.is_null() {
-            return Err(Failure(
-                3,
-                "java.lang.IllegalArgumentException: iterator must not be null".into(),
-            ));
-        }
-        let input = env.new_global_ref(input)?;
-        Self::fromInput(env, input, transformer)
-    }
-}
-impl<T: PushPullTransformer, I: PushInput<T>> PushToPullIterator<T, I> {
-    pub fn fromInput(env: &mut JNIEnv, inputElements: I, transformer: T) -> HtsResult<Self> {
-        let mut result = Self {
-            inputElements,
+impl<T, Input, I, Transform, Context> PushToPullIterator<T, I, Transform, Context>
+where
+    I: Iterator<Item = HtsResult<Input>>,
+    Transform: PushPullTransformer<T, Context, Input>,
+{
+    pub fn new(inputElements: I, transformer: Transform, context: &mut Context) -> HtsResult<Self> {
+        let mut iter = Self {
+            inputElements: inputElements.peekable(),
             transformer,
-            cachedElements: VecDeque::new(),
+            cachedElements: Vec::new().into_iter(),
             nextElement: None,
+            context: PhantomData,
         };
-        result.advanceToNextElement(env)?;
-        Ok(result)
+        iter.advanceToNextElement(context)?;
+        Ok(iter)
+    }
+    /// Check both arguments before the constructor performs any lookahead.
+    pub fn newChecked(
+        inputElements: Option<I>,
+        transformer: Option<Transform>,
+        context: &mut Context,
+    ) -> HtsResult<Self> {
+        let inputElements = inputElements.ok_or_else(|| {
+            Failure(3, "java.lang.IllegalArgumentException: iterator must not be null".into())
+        })?;
+        let transformer = transformer.ok_or_else(|| {
+            Failure(3, "java.lang.IllegalArgumentException: transformer must not be null".into())
+        })?;
+        Self::new(inputElements, transformer, context)
+    }
+    pub fn iterator(&mut self) -> &mut Self {
+        self
     }
     pub fn hasNext(&self) -> bool {
         self.nextElement.is_some()
     }
-    pub fn next(&mut self, env: &mut JNIEnv) -> HtsResult<GlobalRef> {
-        let item = self.nextElement.clone().ok_or_else(|| {
-            Failure(
+    pub fn next(&mut self, context: &mut Context) -> HtsResult<T> {
+        if self.nextElement.is_none() {
+            return Err(Failure(
                 3,
-                "java.util.NoSuchElementException: next() called when there are no more items"
-                    .into(),
-            )
-        })?;
-        self.advanceToNextElement(env)?;
-        Ok(item)
+                "java.util.NoSuchElementException: next() called when there are no more items".into(),
+            ));
+        }
+        Ok(self
+            .advanceToNextElement(context)?
+            .expect("checked existing value"))
     }
-    fn advanceToNextElement(&mut self, env: &mut JNIEnv) -> HtsResult<()> {
-        self.nextElement = if self.readyToReleaseItems() || self.fillCache(env)? {
-            self.cachedElements.pop_front()
+    pub fn transformer(&self) -> &Transform {
+        &self.transformer
+    }
+    fn advanceToNextElement(&mut self, context: &mut Context) -> HtsResult<Option<T>> {
+        let next = if self.readyToReleaseItems() || self.fillCache(context)? {
+            self.cachedElements.next()
         } else {
             None
         };
-        Ok(())
+        Ok(std::mem::replace(&mut self.nextElement, next))
     }
     fn readyToReleaseItems(&self) -> bool {
-        !self.cachedElements.is_empty()
+        self.cachedElements.len() != 0
     }
-    fn fillCache(&mut self, env: &mut JNIEnv) -> HtsResult<bool> {
-        while self.inputElements.hasNext(env)? && !self.transformer.hasFinalizedItems() {
-            self.inputElements.submitNext(env, &mut self.transformer)?;
+    fn fillCache(&mut self, context: &mut Context) -> HtsResult<bool> {
+        // The upstream iterator checks input availability first, including
+        // the case where a coordinate change just produced a full batch.
+        loop {
+            match self.inputElements.peek() {
+                None => {
+                    self.transformer.signalEndOfInput()?;
+                    break;
+                }
+                Some(Ok(_)) if self.transformer.hasFinalizedItems() => break,
+                Some(_) => {
+                    self.transformer
+                        .submit(self.inputElements.next().expect("peeked item")?, context)?;
+                }
+            }
         }
-        if !self.inputElements.hasNext(env)? {
-            self.transformer.signalEndOfInput(env)?;
-        }
-        self.cachedElements = self.transformer.consumeFinalizedItems();
+        self.cachedElements = self.transformer.consumeFinalizedItems().into_iter();
         Ok(self.readyToReleaseItems())
     }
-    pub fn remove(&self) -> HtsResult<()> {
+    pub fn remove(&mut self) -> HtsResult<()> {
         Err(Failure(
             3,
             "java.lang.UnsupportedOperationException: Cannot remove records via a Push".into(),
         ))
-    }
-    pub fn iterator(&mut self) -> &mut Self {
-        self
     }
 }

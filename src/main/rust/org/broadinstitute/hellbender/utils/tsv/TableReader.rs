@@ -1,452 +1,376 @@
-//! TableReader's path constructor, metadata handling and record iteration.
+//! Local TableReader with physical line numbers and borrowed fields for ordinary TSV rows.
 #![allow(non_snake_case)]
-use crate::reference_types::{exception_if, text, Failure, HtsResult};
-use jni::{
-    objects::{JObject, JObjectArray, JString},
-    JNIEnv,
+pub use crate::data_line::ReadDataLine as DataLine;
+use crate::{
+    failure::{Failure, HtsResult},
+    queryname_sam::exception,
+    table_column_collection::TableColumnCollection,
+    table_utils::{COLUMN_SEPARATOR, COLUMN_SEPARATOR_STRING, COMMENT_PREFIX, ESCAPE_CHARACTER, QUOTE_CHARACTER},
+    table_writer::METADATA_TAG,
+    variant_walker::native::user,
 };
-use std::collections::{HashMap, HashSet};
+use ruhtsjdk::htsjdk::samtools::util::{BufferedLineReader, IOUtil};
+use std::{borrow::Cow, collections::HashMap, fs::File, io::Read, path::{Path, PathBuf}};
 
-fn site(method: &'static str, line: i32) -> crate::java_stack_trace::Site {
-    crate::java_stack_trace::Site::new(
-        "org.broadinstitute.hellbender.utils.tsv.TableReader",
-        method,
-        "TableReader.java",
-        line,
-    )
-}
-fn data_line_site(method: &'static str, line: i32) -> crate::java_stack_trace::Site {
-    crate::java_stack_trace::Site::new(
-        "org.broadinstitute.hellbender.utils.tsv.DataLine",
-        method,
-        "DataLine.java",
-        line,
-    )
-}
-
-/// Rust reads each record directly. Recover the active JVM's caller frames for TableReader.stream().collect()
-/// only when reporting a failed record. A closed Scanner supplies Iterator's default forEachRemaining path.
-pub(crate) fn collect_record_error(env: &mut JNIEnv, mut error: Failure) -> Failure {
-    let render = |env: &mut JNIEnv| -> HtsResult<String> {
-        let empty = env.new_string("")?;
-        let iterator = env.new_object(
-            "java/util/Scanner",
-            "(Ljava/lang/String;)V",
-            &[(&empty).into()],
-        )?;
-        env.call_method(&iterator, "close", "()V", &[])?;
-        let spliterator = env
-            .call_static_method(
-                "java/util/Spliterators",
-                "spliteratorUnknownSize",
-                "(Ljava/util/Iterator;I)Ljava/util/Spliterator;",
-                &[(&iterator).into(), 0.into()],
-            )?
-            .l()?;
-        let stream = env
-            .call_static_method(
-                "java/util/stream/StreamSupport",
-                "stream",
-                "(Ljava/util/Spliterator;Z)Ljava/util/stream/Stream;",
-                &[(&spliterator).into(), false.into()],
-            )?
-            .l()?;
-        let collector = env
-            .call_static_method(
-                "java/util/stream/Collectors",
-                "toList",
-                "()Ljava/util/stream/Collector;",
-                &[],
-            )?
-            .l()?;
-        let _ = env.call_method(
-            stream,
-            "collect",
-            "(Ljava/util/stream/Collector;)Ljava/lang/Object;",
-            &[(&collector).into()],
-        );
-        let Some(throwable) = exception_if(env, "java/lang/IllegalStateException")? else {
-            return Ok(String::new());
-        };
-        let stack = JObjectArray::from(
-            env.call_method(
-                throwable,
-                "getStackTrace",
-                "()[Ljava/lang/StackTraceElement;",
-                &[],
-            )?
-            .l()?,
-        );
-        let mut frames = String::new();
-        for i in 0..env.get_array_length(&stack)? {
-            let frame = env.get_object_array_element(&stack, i)?;
-            if !frames.is_empty() || text(env, &frame, "getClassName")? == "java.util.Iterator" {
-                frames.push_str("\n\tat ");
-                frames.push_str(&text(env, &frame, "toString")?);
-                if text(env, &frame, "getClassName")? == "java.util.stream.ReferencePipeline" && text(env,&frame,"getMethodName")? == "collect" {break;}
-            }
-        }
-        Ok(frames)
+pub(crate) fn formatException(source: Option<&Path>, number: Option<i32>, msg: &str) -> Failure {
+    let Some(n) = number else {
+        return user(format!("Bad input: format error: {msg}"));
     };
-    let Ok(jdk_frames) = env.with_local_frame(40, render) else {
-        return error;
-    };
-    let trace = if error.0 == 3 {
-        &mut error.1
-    } else if let Some(trace) = error.2.as_mut() {
-        trace
-    } else {
-        return error;
-    };
-    let mut prefix = site("fetchNextRecord", 364).native(Failure(3, std::mem::take(trace)));
-    prefix = crate::java_stack_trace::Site::new(
-        "org.broadinstitute.hellbender.utils.tsv.TableReader$1",
-        "hasNext",
-        "TableReader.java",
-        472,
-    )
-    .native(prefix);
-    prefix.1.push_str(&jdk_frames);
-    *trace = site("toList", 532).native(prefix).1;
-    error
-}
-
-pub(crate) struct TableReader<'j> {
-    reader: JObject<'j>,
-    csvReader: JObject<'j>,
-    source: String,
-    pub(crate) metadata: HashMap<String, String>,
-    columns: Vec<String>,
-    commentPrefix: char,
-}
-pub(crate) struct DataRow<'a> {
-    fields: Vec<String>,
-    table: &'a TableReader<'a>,
-}
-impl DataRow<'_> {
-    pub(crate) fn get(&self, column: &str) -> HtsResult<&str> {
-        let index = self
-            .table
-            .columns
-            .iter()
-            .position(|c| c == column)
-            .ok_or_else(|| {
-                Failure(
-                    3,
-                    format!(
-                        "java.lang.IllegalArgumentException: there is no such column: {column}"
-                    ),
-                )
-            })?;
-        Ok(&self.fields[index])
-    }
-    pub(crate) fn get_enum(&self, column: &str) -> HtsResult<&str> {
-        self.get(column).map_err(|e| {
-            e.at_runtime(&[
-                data_line_site("columnIndex", 483),
-                data_line_site("get", 452),
-                data_line_site("get", 581),
-            ])
-        })
-    }
-    pub(crate) fn getInt_enum(&self, env: &mut JNIEnv, column: &str) -> HtsResult<i32> {
-        self.getInt(env, column).map_err(|e| {
-            if e.0 == 2 {
-                e.with_java_trace(
-                    "org.broadinstitute.hellbender.exceptions.UserException$BadInput",
-                    &[
-                        site("formatException", 237),
-                        data_line_site("getInt", 338),
-                        data_line_site("getInt", 500),
-                        data_line_site("getInt", 601),
-                    ],
-                )
-            } else {
-                e.at_runtime(&[
-                    data_line_site("columnIndex", 483),
-                    data_line_site("getInt", 500),
-                    data_line_site("getInt", 601),
-                ])
-            }
-        })
-    }
-    pub(crate) fn getDouble_enum(&self, env: &mut JNIEnv, column: &str) -> HtsResult<f64> {
-        self.getDouble(env, column).map_err(|e| {
-            if e.0 == 2 {
-                e.with_java_trace(
-                    "org.broadinstitute.hellbender.exceptions.UserException$BadInput",
-                    &[
-                        site("formatException", 237),
-                        data_line_site("getDouble", 438),
-                        data_line_site("getDouble", 416),
-                        data_line_site("getDouble", 561),
-                        data_line_site("getDouble", 621),
-                    ],
-                )
-            } else {
-                e.at_runtime(&[
-                    data_line_site("columnIndex", 483),
-                    data_line_site("getDouble", 561),
-                    data_line_site("getDouble", 621),
-                ])
-            }
-        })
-    }
-    fn number<T>(
-        &self,
-        env: &mut JNIEnv,
-        column: &str,
-        parse: impl FnOnce(&mut JNIEnv, &JString) -> jni::errors::Result<T>,
-    ) -> HtsResult<T> {
-        let value = self.get(column)?;
-        let s = env.new_string(value)?;
-        match parse(env, &s) {
-            Ok(n) => Ok(n),
-            Err(_) if exception_if(env, "java/lang/NumberFormatException")?.is_some() => {
-                Err(self.table.formatException(
-                    env,
-                    &format!("expected int value for column {column} but found {value}"),
-                )?)
-            }
-            Err(e) => Err(e.into()),
-        }
-    }
-    pub(crate) fn getInt(&self, env: &mut JNIEnv, column: &str) -> HtsResult<i32> {
-        self.number(env, column, |env, s| {
-            env.call_static_method(
-                "java/lang/Integer",
-                "parseInt",
-                "(Ljava/lang/String;)I",
-                &[s.into()],
-            )?
-            .i()
-        })
-    }
-    pub(crate) fn getDouble(&self, env: &mut JNIEnv, column: &str) -> HtsResult<f64> {
-        self.number(env, column, |env, s| {
-            env.call_static_method(
-                "java/lang/Double",
-                "parseDouble",
-                "(Ljava/lang/String;)D",
-                &[s.into()],
-            )?
-            .d()
-        })
+    match source {
+        Some(path) => user(format!("Bad input: format error in '{}' at line {n}: {msg}", path.display())),
+        None => user(format!("Bad input: format error at line {n}: {msg}")),
     }
 }
-impl<'j> TableReader<'j> {
-    pub(crate) fn new(env: &mut JNIEnv<'j>, path: &JObject) -> HtsResult<Self> {
-        Self::withCommentPrefix(env, path, '#')
-    }
 
-    pub(crate) fn columns(&self) -> &[String] {
-        &self.columns
+// Most current readers consume tables with at most eight columns. Borrow
+// those fields directly without allocating a separate vector per record.
+fn inlineFields<'a>(line: &'a str, fields: &mut [Cow<'a, str>]) -> Option<usize> {
+    if line.contains([QUOTE_CHARACTER, ESCAPE_CHARACTER]) {
+        return None;
     }
-
-    pub(crate) fn getSource(&self) -> &str {
-        &self.source
+    let mut count = 0;
+    for value in line.split(COLUMN_SEPARATOR) {
+        *fields.get_mut(count)? = Cow::Borrowed(value);
+        count += 1;
     }
+    Some(count)
+}
 
-    pub(crate) fn makeZippedInputStream(env: &mut JNIEnv<'j>, stream: &JObject) -> HtsResult<JObject<'j>> {
-        let bgzf = "htsjdk/samtools/util/BlockCompressedInputStream";
-        let is_bgzf = env
-            .call_static_method(
-                bgzf,
-                "isValidFile",
-                "(Ljava/io/InputStream;)Z",
-                &[stream.into()],
-            )?
-            .z()?;
-        let zipped = env.new_object(
-            if is_bgzf {
-                bgzf
-            } else {
-                "java/util/zip/GZIPInputStream"
-            },
-            "(Ljava/io/InputStream;)V",
-            &[stream.into()],
-        )?;
-        Ok(zipped)
+fn isAllWhiteSpace(text: &str) -> bool {
+    // Character.isWhitespace(char) in the upstream non-strict parser.
+    text.encode_utf16().all(|unit| matches!(unit,
+        9..=13 | 28..=32 | 0x1680 | 0x2000..=0x2006 | 0x2008..=0x200a |
+        0x2028 | 0x2029 | 0x205f | 0x3000))
+}
+
+// The parser consumes the next physical line only while inside a quoted field.
+// LineNumberReader strips CR, LF or CRLF and OpenCSV joins continuations with LF.
+fn parseRow<'a>(
+    first: &'a str,
+    width: usize,
+    mut continuation: impl FnMut() -> HtsResult<Option<String>>,
+) -> HtsResult<Vec<Cow<'a, str>>> {
+    let mut row = Vec::with_capacity(width.min(first.len() + 1));
+    if !first.contains([QUOTE_CHARACTER, ESCAPE_CHARACTER]) {
+        row.extend(first.split(COLUMN_SEPARATOR).map(Cow::Borrowed));
+        return Ok(row);
     }
-
-    pub(crate) fn withCommentPrefix(env: &mut JNIEnv<'j>, path: &JObject, commentPrefix: char) -> HtsResult<Self> {
-        let source = text(env, path, "toString")?;
-        let options = env.new_object_array(0, "java/nio/file/OpenOption", JObject::null())?;
-        let stream = env
-            .call_static_method(
-                "java/nio/file/Files",
-                "newInputStream",
-                "(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/InputStream;",
-                &[path.into(), (&options).into()],
-            )?
-            .l()?;
-        let mut stream = env.new_object(
-            "java/io/BufferedInputStream",
-            "(Ljava/io/InputStream;)V",
-            &[(&stream).into()],
-        )?;
-        if source.ends_with(".gz") {
-            stream = Self::makeZippedInputStream(env, &stream)?;
-        }
-        let chars = env.new_object(
-            "java/io/InputStreamReader",
-            "(Ljava/io/InputStream;)V",
-            &[(&stream).into()],
-        )?;
-        let reader = env.new_object(
-            "java/io/LineNumberReader",
-            "(Ljava/io/Reader;)V",
-            &[(&chars).into()],
-        )?;
-        let csvReader = env.new_object(
-            "com/opencsv/CSVReader",
-            "(Ljava/io/Reader;CCC)V",
-            &[
-                (&reader).into(),
-                (b'\t' as u16).into(),
-                (b'"' as u16).into(),
-                (b'\\' as u16).into(),
-            ],
-        )?;
-        let mut table = Self {
-            source,
-            reader,
-            csvReader,
-            metadata: HashMap::new(),
-            columns: vec![],
-            commentPrefix,
-        };
-        table
-            .findAndProcessHeaderLine(env)
-            .map_err(|mut error| {
-                let frames = [site("<init>",196), site("<init>",160)];
-                if let Some(trace) = error.2.as_mut() {
-                    *trace=frames.iter().fold(Failure(3,std::mem::take(trace)),|e,s|s.native(e)).1;
+    let mut field = String::new();
+    let mut quoted = false;
+    let mut inField = false;
+    let mut part = Cow::Borrowed(first);
+    loop {
+        let mut chars = part.char_indices().peekable();
+        while let Some((i, c)) = chars.next() {
+            match c {
+                COLUMN_SEPARATOR if !quoted => {
+                    row.push(Cow::Owned(std::mem::take(&mut field)));
+                    inField = false;
                 }
-                error.at_runtime(&frames)
-            })?;
-        Ok(table)
-    }
-    fn formatException(&self, env: &mut JNIEnv, msg: &str) -> HtsResult<Failure> {
-        let n = env
-            .call_method(&self.reader, "getLineNumber", "()I", &[])?
-            .i()?;
-        Ok(Failure(
-            2,
-            format!(
-                "Bad input: format error in '{}' at line {n}: {msg}",
-                self.source
-            ),
-        ))
-    }
-    fn skipCommentLines(&mut self, env: &mut JNIEnv) -> HtsResult<Option<Vec<String>>> {
-        loop {
-            let row = env.with_local_frame(20, |env| -> HtsResult<_> {
-                let array = env
-                    .call_method(&self.csvReader, "readNext", "()[Ljava/lang/String;", &[])?
-                    .l()?;
-                if array.is_null() {
-                    return Ok(None);
+                QUOTE_CHARACTER => {
+                    if (quoted || inField) && chars.peek().is_some_and(|&(_, ch)| ch == QUOTE_CHARACTER) {
+                        chars.next();
+                        field.push(QUOTE_CHARACTER);
+                    } else {
+                        quoted = !quoted;
+                        // OpenCSV 3.4 keeps embedded quotes after offset 2.
+                        // The offset counts UTF-16 units on this physical line.
+                        if i > 2 && part.as_bytes()[i - 1] != b'\t'
+                            && chars.peek().is_some_and(|&(_, ch)| ch != COLUMN_SEPARATOR)
+                            && part[..i].encode_utf16().take(3).count() == 3
+                        {
+                            if !field.is_empty() && isAllWhiteSpace(&field) {
+                                field.clear();
+                            } else {
+                                field.push(QUOTE_CHARACTER);
+                            }
+                        }
+                    }
+                    inField = !inField;
                 }
-                let array = JObjectArray::from(array);
-                let n = env.get_array_length(&array)?;
-                let mut fields = Vec::with_capacity(n as usize);
-                for i in 0..n {
-                    let s = JString::from(env.get_object_array_element(&array, i)?);
-                    let s = env.auto_local(s);
-                    fields.push(String::from(env.get_string(&s)?));
-                }
-                Ok(Some(fields))
-            })?;
-            let Some(fields) = row else { return Ok(None) };
-            if !fields.first().is_some_and(|s| s.starts_with(self.commentPrefix)) {
-                return Ok(Some(fields));
-            }
-            if let Some(value) = fields.join("\t")[self.commentPrefix.len_utf8()..].strip_prefix("<METADATA>") {
-                let mut parts: Vec<_> = value.split('=').collect();
-                if !value.is_empty() {
-                    while parts.last() == Some(&"") {
-                        parts.pop();
+                ESCAPE_CHARACTER => {
+                    if quoted || inField {
+                        if let Some((_, ch)) = chars.next_if(|&(_, ch)| ch == QUOTE_CHARACTER || ch == ESCAPE_CHARACTER) {
+                            field.push(ch);
+                        }
                     }
                 }
-                if parts.len() < 2 {
-                    return Err(Failure(3,format!("java.lang.ArrayIndexOutOfBoundsException: Index {} out of bounds for length {}",parts.len(),parts.len())).at_runtime(&[site("processCommentLine",397),site("processCommentLine",379)]));
+                _ => {
+                    field.push(c);
+                    inField = true;
                 }
-                self.metadata.insert(parts[0].into(), parts[1].into());
             }
         }
+        if !quoted {
+            row.push(Cow::Owned(field));
+            return Ok(row);
+        }
+        // At EOF CSVReader.readNext returns just the fields already produced
+        // by parseLineMulti. No complete fields means no record.
+        let Some(next) = continuation()? else { return Ok(row) };
+        part = Cow::Owned(next);
+        field.push('\n');
     }
-    fn findAndProcessHeaderLine(&mut self, env: &mut JNIEnv) -> HtsResult<()> {
-        let Some(columns) = self.skipCommentLines(env).map_err(|e| {
-            e.at_runtime(&[
-                site("skipCommentLines", 431),
-                site("findAndProcessHeaderLine", 207),
-            ])
-        })?
-        else {
-            return Err(self.formatException(env, "premature end of table: header line not found")?
-                .with_java_trace("org.broadinstitute.hellbender.exceptions.UserException$BadInput",
-                    &[site("formatException",237),site("findAndProcessHeaderLine",209)]));
+}
+
+pub struct TableReader {
+    source: Option<PathBuf>,
+    columns: HashMap<String, usize>,
+    metadata: HashMap<String, String>,
+    input: BufferedLineReader<Box<dyn Read>>,
+    commentPrefix: char,
+    exhausted: bool,
+}
+
+impl TableReader {
+    pub fn new(source: &Path) -> HtsResult<Self> {
+        Self::withCommentPrefix(source, '#')
+    }
+
+    pub fn withCommentPrefix(source: &Path, commentPrefix: char) -> HtsResult<Self> {
+        let file: Box<dyn Read> = if source.to_string_lossy().ends_with(".gz") {
+            IOUtil::openGzipFileForReading(source).map_err(|_| Self::readFailure(Some(source)))?
+        } else {
+            Box::new(File::open(source).map_err(|_| Self::readFailure(Some(source)))?)
         };
-        if columns.is_empty() {
-            return Err(Failure(
-                2,
-                "Bad input: there must be at least one column".into(),
-            ));
+        Self::open(Some(source), file, commentPrefix)
+    }
+
+    pub fn fromReader(source: &Path, file: Box<dyn Read>) -> HtsResult<Self> {
+        Self::open(Some(source), file, '#')
+    }
+
+    pub fn fromAnonymousReader(file: Box<dyn Read>) -> HtsResult<Self> {
+        Self::open(None, file, '#')
+    }
+
+    fn open(source: Option<&Path>, file: Box<dyn Read>, commentPrefix: char) -> HtsResult<Self> {
+        Self::fromBufferedReader(source, BufferedLineReader::new(file), commentPrefix)
+    }
+
+    /// A preceding header decoder can leave data in the buffer. Keep its
+    /// cursor and physical line count when switching to TSV records.
+    pub(crate) fn fromBufferedReader(
+        source: Option<&Path>,
+        input: BufferedLineReader<Box<dyn Read>>,
+        commentPrefix: char,
+    ) -> HtsResult<Self> {
+        let mut this = Self {
+            source: source.map(Path::to_owned),
+            columns: HashMap::new(),
+            metadata: HashMap::new(),
+            input,
+            commentPrefix,
+            exhausted: false,
+        };
+        this.findAndProcessHeaderLine()?;
+        Ok(this)
+    }
+
+    fn readFailure(source: Option<&Path>) -> Failure {
+        match source {
+            Some(path) => user(format!("Encountered an IO exception while reading from {}.", path.display())),
+            None => user("Encountered an IO exception while reading the table."),
         }
-        let mut seen = HashSet::new();
-        for column in &columns {
-            if !seen.insert(column) {
-                return Err(Failure(
-                    2,
-                    format!("Bad input: more than one column have the same name: {column}"),
-                ));
-            }
+    }
+
+    fn formatException(&self, msg: &str) -> Failure {
+        formatException(self.getSource(), Some(self.input.getLineNumber()), msg)
+    }
+
+    fn isCommentLine(&self, fields: &[Cow<'_, str>]) -> bool {
+        fields.first().is_some_and(|s| s.starts_with(self.commentPrefix))
+    }
+
+    fn processCommentLine(&mut self, fields: &[Cow<'_, str>]) -> HtsResult<()> {
+        let start = self.commentPrefix.len_utf8();
+        if !fields[0][start..].starts_with(METADATA_TAG) {
+            return Ok(());
         }
-        if columns[0].starts_with(crate::table_utils::COMMENT_PREFIX) {
-            return Err(Failure(2, "Bad input: the first column name cannot start with the comment prefix".into())
-                .with_java_trace(crate::user_exception::BAD_INPUT, &[
-                    crate::java_stack_trace::Site::new("org.broadinstitute.hellbender.utils.tsv.TableColumnCollection", "checkNames", "TableColumnCollection.java", 342),
-                    site("findAndProcessHeaderLine", 211),
-                ]));
-        }
-        self.columns = columns;
+        let joined;
+        let text = if fields.len() == 1 {
+            fields[0].as_ref()
+        } else {
+            joined = fields.join(COLUMN_SEPARATOR_STRING);
+            joined.as_str()
+        };
+        let meta = &text[start + METADATA_TAG.len()..];
+        // String.split("=") drops trailing empty fields except on empty input.
+        let trimmed = meta.trim_end_matches('=');
+        let mut parts = trimmed.split('=');
+        let key = parts.next().unwrap_or_default();
+        let value = parts.next().ok_or_else(|| {
+            let n = if trimmed.is_empty() && !meta.is_empty() { 0 } else { 1 };
+            exception("java.lang.ArrayIndexOutOfBoundsException",
+                format!("Index {n} out of bounds for length {n}"))
+        })?;
+        self.metadata.insert(key.to_owned(), value.to_owned());
         Ok(())
     }
-    pub(crate) fn toList<T>(
+
+    fn isHeaderLine(&self, fields: &[Cow<'_, str>]) -> bool {
+        fields.len() == self.columns.len() &&
+            fields.iter().enumerate().all(|(i, key)| self.columns.get(key.as_ref()) == Some(&i))
+    }
+
+    fn readPhysicalLine(&mut self) -> HtsResult<Option<String>> {
+        if self.exhausted {
+            return Ok(None);
+        }
+        let line = self.input.readLine().map_err(|_| Self::readFailure(self.getSource()))?;
+        self.exhausted = line.is_none();
+        Ok(line)
+    }
+
+    fn skipCommentLines<T>(
         &mut self,
-        env: &mut JNIEnv,
-        createRecord: impl Fn(&mut JNIEnv, DataRow) -> HtsResult<T>,
-    ) -> HtsResult<Vec<T>> {
-        let mut records = Vec::new();
-        while let Some(fields) = self.skipCommentLines(env)? {
-            if fields == self.columns {
-                continue;
+        create: impl FnOnce(&mut Self, &[Cow<'_, str>]) -> HtsResult<T>,
+    ) -> HtsResult<Option<T>> {
+        while let Some(raw) = self.readPhysicalLine()? {
+            let mut inline: [Cow<'_, str>; 8] = [const { Cow::Borrowed("") }; 8];
+            let width = self.columns.len();
+            let count = if width <= inline.len() { inlineFields(&raw, &mut inline) } else { None };
+            let parsed;
+            let fields = if let Some(n) = count {
+                &inline[..n]
+            } else {
+                parsed = parseRow(&raw, width, || self.readPhysicalLine())?;
+                if parsed.is_empty() {
+                    return Ok(None);
+                }
+                parsed.as_slice()
+            };
+            if self.isCommentLine(fields) {
+                self.processCommentLine(fields)?;
+            } else if !self.isHeaderLine(fields) {
+                return create(self, fields).map(Some);
             }
-            if fields.len() != self.columns.len() {
-                return Err(self.formatException(
-                    env,
-                    &format!(
-                        "mismatch between number of values in line ({}) and number of columns ({})",
-                        fields.len(),
-                        self.columns.len()
-                    ),
-                )?);
-            }
-            records.push(env.with_local_frame(20, |env| {
-                createRecord(
-                    env,
-                    DataRow {
-                        fields,
-                        table: self,
-                    },
-                )
-            })?);
         }
-        Ok(records)
+        Ok(None)
     }
-    pub(crate) fn close(&self, env: &mut JNIEnv) -> HtsResult<()> {
-        env.call_method(&self.csvReader, "close", "()V", &[])?;
+
+    fn findAndProcessHeaderLine(&mut self) -> HtsResult<()> {
+        let found = self.skipCommentLines(|table, columns| {
+            for (i, name) in columns.iter().enumerate() {
+                if table.columns.insert(name.to_string(), i).is_some() {
+                    return Err(user(format!("Bad input: more than one column have the same name: {name}")));
+                }
+            }
+            if table.columns.iter().any(|(name, &i)| i == 0 && name.starts_with(COMMENT_PREFIX)) {
+                return Err(user("Bad input: the first column name cannot start with the comment prefix"));
+            }
+            Ok(())
+        })?;
+        found.ok_or_else(|| self.formatException("premature end of table: header line not found"))
+    }
+
+    pub fn columns(&self) -> TableColumnCollection<'_> {
+        TableColumnCollection::fromIndex(&self.columns)
+    }
+
+    /// Project only the required columns and allow additional input columns.
+    pub(crate) fn mandatoryColumnIndices(&self, required: &[&str]) -> HtsResult<Vec<usize>> {
+        let mut indices = Vec::with_capacity(required.len());
+        for &name in required {
+            let Some(&index) = self.columns.get(name) else {
+                let message = crate::table_utils::missingColumnMessage(
+                    required, |key| self.columns.contains_key(key),
+                )?;
+                return Err(crate::user_exception::UserException::BadInput(message));
+            };
+            indices.push(index);
+        }
+        Ok(indices)
+    }
+
+    pub fn checkColumns(&self, required: &[&str]) -> HtsResult<()> {
+        for &column in required {
+            if !self.columns.contains_key(column) {
+                return Err(self.formatException(&format!("Missing column {column}")));
+            }
+        }
+        let count = self.columns.len();
+        // The upstream table parser reports the actual count in both places.
+        if count != required.len() {
+            return Err(self.formatException(&format!("Expected {count} columns but found {count}")));
+        }
         Ok(())
+    }
+
+    pub fn getMetadata(&self, key: &str) -> Option<&str> {
+        self.metadata.get(key).map(String::as_str)
+    }
+
+    pub fn metadata(&self) -> &HashMap<String, String> {
+        &self.metadata
+    }
+
+    pub fn getSource(&self) -> Option<&Path> {
+        self.source.as_deref()
+    }
+
+    pub fn readRecord<T>(
+        &mut self,
+        create: impl FnOnce(DataLine<'_>) -> HtsResult<T>,
+    ) -> HtsResult<Option<T>> {
+        self.skipCommentLines(|table, fields| {
+            if fields.len() != table.columns.len() {
+                return Err(table.formatException(&format!(
+                    "mismatch between number of values in line ({}) and number of columns ({})",
+                    fields.len(), table.columns.len())));
+            }
+            create(DataLine::new(&table.columns, fields, table.getSource(), Some(table.input.getLineNumber())))
+        })
+    }
+
+    // readRecord(String) neither consumes the input stream nor updates metadata.
+    pub fn readRecordFromLine<T>(
+        &self,
+        line: &str,
+        create: impl FnOnce(DataLine<'_>) -> HtsResult<T>,
+    ) -> HtsResult<Option<T>> {
+        let fields = parseRow(line, self.columns.len(), || Err(exception(
+            "org.broadinstitute.hellbender.exceptions.GATKException",
+            "the single line input is in fact a multi-line entry",
+        )))?;
+        if self.isCommentLine(&fields) || self.isHeaderLine(&fields) {
+            return Ok(None);
+        }
+        if fields.len() != self.columns.len() {
+            return Err(formatException(None, None, "invalid number of columns"));
+        }
+        create(DataLine::new(&self.columns, &fields, None, None)).map(Some)
+    }
+
+    pub fn iterator<'r, T: 'r>(
+        &'r mut self,
+        mut create: impl FnMut(DataLine<'_>) -> HtsResult<T> + 'r,
+    ) -> impl Iterator<Item = HtsResult<T>> + 'r {
+        std::iter::from_fn(move || self.readRecord(&mut create).transpose())
+    }
+
+    // The upstream spliterator reports unknown size and preserves encounter
+    // order. A single cursor owns the remaining input, including comments.
+    pub fn spliterator<'r, T: 'r>(
+        &'r mut self,
+        create: impl FnMut(DataLine<'_>) -> HtsResult<T> + 'r,
+    ) -> impl Iterator<Item = HtsResult<T>> + 'r {
+        self.iterator(create).fuse()
+    }
+
+    pub fn stream<'r, T: 'r>(
+        &'r mut self,
+        create: impl FnMut(DataLine<'_>) -> HtsResult<T> + 'r,
+    ) -> impl Iterator<Item = HtsResult<T>> + 'r {
+        self.spliterator(create)
+    }
+
+    pub fn toList<T>(&mut self, create: impl FnMut(DataLine<'_>) -> HtsResult<T>) -> HtsResult<Vec<T>> {
+        self.stream(create).collect()
+    }
+
+    pub fn close(&mut self) {
+        self.input.close();
+        self.exhausted = true;
     }
 }

@@ -1,4 +1,4 @@
-//! Local SAM/BAM output for Spark read tools with one input partition.
+//! Local SAM/BAM output for single-split tools and partition-aware writers.
 #![allow(non_snake_case)]
 use crate::{
     non_checksum_local_file_system::OutputPermissions,
@@ -52,7 +52,7 @@ fn suffix(path: &Path, ext: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn splittingIndexGranularity(args: &ParsedArguments) -> HtsResult<i64> {
+pub(crate) fn splittingIndexGranularity(args: &ParsedArguments) -> HtsResult<i64> {
     let Some(raw) = args.get("splitting-index-granularity") else {
         return Ok(SBIIndexWriter::<File>::DEFAULT_GRANULARITY);
     };
@@ -96,10 +96,15 @@ pub(crate) fn validateOutput(args: &ParsedArguments, mask: Option<&str>) -> HtsR
     Ok(settings)
 }
 
-pub(crate) fn validateArguments(args: &ParsedArguments) -> HtsResult<WriteArguments> {
+pub(crate) fn validateShardOptions(args: &ParsedArguments) -> HtsResult<()> {
     if args.has("sharded-output") && args.has("output-shard-tmp-dir") {
         return Err(Failure(1,"Argument 'sharded-output' cannot be used in conjunction with argument(s) output-shard-tmp-dir".into()));
     }
+    Ok(())
+}
+
+pub(crate) fn validateArguments(args: &ParsedArguments) -> HtsResult<WriteArguments> {
+    validateShardOptions(args)?;
     let reducers = if let Some(raw) = args.get("num-reducers") {
         parseInt(&JStr::from_slice(&raw.encode_utf16().collect::<Vec<_>>())).map_err(|_|Failure(1,format!(
             "Argument num-reducers has a bad value: {raw}. Failure constructing 'Integer' from the string '{raw}'.")))?
@@ -124,6 +129,8 @@ struct Partitions<'a> {
 enum Input<'a> {
     Original(GATKSparkTool<'a>),
     Prepared(Vec<SAMRecord>, Vec<usize>),
+    // The caller has preserved physical splits through sampling and sorting.
+    Repartitioned(Vec<SAMRecord>, Vec<usize>),
     // ReadsSparkSink's overload without explicit index booleans writes
     // both indexes when permitted by the output format and sort order.
     LazyPartitions(Box<dyn FnOnce() -> HtsResult<(Vec<SAMRecord>, Vec<usize>)> + 'a>),
@@ -409,9 +416,6 @@ impl ReadsSparkSink {
         settings: WriteArguments,
         output: &str,
     ) -> HtsResult<()> {
-        if sizes.is_empty() || sizes.iter().sum::<usize>() != records.len() {
-            return Err(Failure(3, "Invalid local Spark partition size.".into()));
-        }
         Self::write(
             Input::Prepared(records, sizes),
             args,
@@ -420,6 +424,17 @@ impl ReadsSparkSink {
             settings,
             output,
         )
+    }
+
+    pub(crate) fn writeRepartitionedReads(
+        records: Vec<SAMRecord>,
+        sizes: Vec<usize>,
+        args: &ParsedArguments,
+        header: Arc<SAMFileHeader>,
+        settings: WriteArguments,
+        output: &str,
+    ) -> HtsResult<()> {
+        Self::write(Input::Repartitioned(records, sizes), args, header, false, settings, output)
     }
 
     pub(crate) fn writeLazyPartitions(
@@ -440,6 +455,11 @@ impl ReadsSparkSink {
         settings: WriteArguments,
         output: &str,
     ) -> HtsResult<()> {
+        if let Input::Prepared(records, sizes) | Input::Repartitioned(records, sizes) = &source {
+            if sizes.is_empty() || sizes.iter().sum::<usize>() != records.len() {
+                return Err(Failure(3, "Invalid local Spark partition size.".into()));
+            }
+        }
         let destination = HtsPath::new(output).map_err(user)?;
         let path = destination.toPath().map_err(user)?;
         if destination.isCram() {
@@ -473,9 +493,7 @@ impl ReadsSparkSink {
         } else {
             32 << 20
         };
-        // BWA has already assigned each input record to a physical BAM split.
-        // The other writers do not all preserve input split boundaries.
-        if length > limit && !matches!(&source, Input::LazyPartitions(_)) {
+        if length > limit && !matches!(&source, Input::LazyPartitions(_) | Input::Repartitioned(..)) {
             return Err(Failure(
                 69,
                 "Local Spark read output requires one input partition.".into(),
@@ -512,7 +530,7 @@ impl ReadsSparkSink {
                         sorted: records.into_iter(),
                     }
                 }
-                Input::Prepared(records, sizes) => Partitions {
+                Input::Repartitioned(records, sizes) | Input::Prepared(records, sizes) => Partitions {
                     input: None,
                     sizes: sizes.into_iter(),
                     sorted: records.into_iter(),

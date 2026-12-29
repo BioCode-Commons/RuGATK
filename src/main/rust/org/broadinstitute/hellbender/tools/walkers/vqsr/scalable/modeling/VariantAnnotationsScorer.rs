@@ -23,7 +23,6 @@ pub fn writeScores(outputFile: &Path, scores: &[f64]) -> HtsResult<()> {
 
 /// The 4.7 scorer uses Hipparchus 2.0. The Commons Math distribution
 /// calculates a different CDF even on ordinary finite calibration data.
-#[cfg(feature = "jvm-free")]
 pub(crate) fn createScoreToCalibrationSensitivityConverter(
     calibrationScores: &[f64],
 ) -> HtsResult<rupicard_hipparchus::EmpiricalDistribution> {

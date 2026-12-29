@@ -12,7 +12,6 @@ pub fn isArtifact(nCount: i32, altCount: i32, maxNRatio: f64) -> bool {
     f64::from(nCount) / f64::from(altCount) >= maxNRatio
 }
 
-#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
 pub mod native {
     use crate::mutect2_filtering_engine_native::Mutect2FilteringEngine as Engine;
     use crate::{

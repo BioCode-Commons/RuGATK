@@ -5,14 +5,7 @@ use crate::{
     failure::{Failure, HtsResult},
     permutation::Permutation,
 };
-#[cfg(feature = "htsjdk-jni")]
-use crate::{instance_method::invoke, sample_list::NULL_OBJECT};
-#[cfg(feature = "htsjdk-jni")]
-use jni::{objects::JObject, JNIEnv};
 
-#[cfg(feature = "htsjdk-jni")]
-pub use jni::objects::GlobalRef as AlleleRef;
-#[cfg(feature = "jvm-free")]
 pub use ruhtsjdk::htsjdk::variant::variantcontext::Allele as AlleleRef;
 
 pub(crate) fn invalid(msg: impl std::fmt::Display) -> Failure {
@@ -30,10 +23,34 @@ pub(crate) fn checked(index: i32, length: usize) -> HtsResult<usize> {
     }
     Ok(index as usize)
 }
-#[cfg(feature = "htsjdk-jni")]
-fn same(env: &mut JNIEnv, a: &JObject, b: &JObject) -> HtsResult<bool> {
-    Ok(invoke!(env, a, "equals", "(Ljava/lang/Object;)Z", &[b.into()])?.z()?)
+
+// ActualPermutation reads the mapping arrays directly, without Utils.validIndex.
+fn arrayEntry<T: Copy>(array: &[T], index: i32) -> HtsResult<T> {
+    array.get(index as usize).copied().ok_or_else(|| {
+        Failure(3, format!(
+            "java.lang.ArrayIndexOutOfBoundsException: Index {index} out of bounds for length {}",
+            array.len()
+        ))
+    })
 }
+
+/// As in AlleleList.equals, order and reference status both participate.
+pub fn equals(first: Option<&dyn AlleleList>, second: Option<&dyn AlleleList>) -> HtsResult<bool> {
+    let (Some(first), Some(second)) = (first, second) else {
+        return Err(invalid("no null list allowed"));
+    };
+    let count = first.numberOfAlleles();
+    if count != second.numberOfAlleles() {
+        return Ok(false);
+    }
+    for i in 0..count {
+        if first.getAllele(i)? != second.getAllele(i)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 pub trait AlleleList {
     fn asListOfAlleles(&self) -> &[AlleleRef];
     fn numberOfAlleles(&self) -> i32 {
@@ -43,33 +60,7 @@ pub trait AlleleList {
         let list = self.asListOfAlleles();
         Ok(&list[checked(index, list.len())?])
     }
-    #[cfg(feature = "htsjdk-jni")]
-    fn indexOfAllele(&self, env: &mut JNIEnv, allele: &JObject) -> HtsResult<i32> {
-        if allele.is_null() {
-            return Err(invalid(NULL_OBJECT));
-        }
-        for (i, a) in self.asListOfAlleles().iter().enumerate() {
-            if same(env, allele, a.as_obj())? {
-                return Ok(i as i32);
-            }
-        }
-        Ok(-1)
-    }
-    #[cfg(feature = "htsjdk-jni")]
-    fn containsAllele(&self, env: &mut JNIEnv, allele: &JObject) -> HtsResult<bool> {
-        Ok(self.indexOfAllele(env, allele)? >= 0)
-    }
-    #[cfg(feature = "htsjdk-jni")]
-    fn indexOfReference(&self, env: &mut JNIEnv) -> HtsResult<i32> {
-        for (i, a) in self.asListOfAlleles().iter().enumerate() {
-            if invoke!(env, a.as_obj(), "isReference", "()Z", &[])?.z()? {
-                return Ok(i as i32);
-            }
-        }
-        Ok(-1)
-    }
 
-    #[cfg(feature = "jvm-free")]
     fn indexOfAllele(&self, allele: &AlleleRef) -> HtsResult<i32> {
         Ok(self
             .asListOfAlleles()
@@ -77,11 +68,9 @@ pub trait AlleleList {
             .position(|a| a == allele)
             .map_or(-1, |i| i as i32))
     }
-    #[cfg(feature = "jvm-free")]
     fn containsAllele(&self, allele: &AlleleRef) -> HtsResult<bool> {
         Ok(self.indexOfAllele(allele)? >= 0)
     }
-    #[cfg(feature = "jvm-free")]
     fn indexOfReference(&self) -> HtsResult<i32> {
         Ok(self
             .asListOfAlleles()
@@ -89,15 +78,17 @@ pub trait AlleleList {
             .position(AlleleRef::isReference)
             .map_or(-1, |i| i as i32))
     }
+    fn permutationChecked<'a>(
+        &'a self,
+        target: Option<&'a [AlleleRef]>,
+    ) -> HtsResult<Mapping<'a>> {
+        self.permutation(target.ok_or_else(|| invalid("no null list allowed"))?)
+    }
     fn permutation<'a>(
         &'a self,
-        #[cfg(feature = "htsjdk-jni")] env: &mut JNIEnv,
         target: &'a [AlleleRef],
     ) -> HtsResult<Mapping<'a>> {
         let from = self.asListOfAlleles();
-        #[cfg(feature = "htsjdk-jni")]
-        let same = equals(env, from, target)?;
-        #[cfg(feature = "jvm-free")]
         let same = from == target;
         if same {
             return Ok(Mapping::NonPermutation(from));
@@ -111,9 +102,6 @@ pub trait AlleleList {
         let mut fromIndex = Vec::with_capacity(target.len());
         let mut nonPermuted = from.len() == target.len();
         for (i, a) in target.iter().enumerate() {
-            #[cfg(feature = "htsjdk-jni")]
-            let index = self.indexOfAllele(env, a.as_obj())?;
-            #[cfg(feature = "jvm-free")]
             let index = self.indexOfAllele(a)?;
             if index < 0 {
                 return Err(mismatch());
@@ -136,28 +124,6 @@ impl AlleleList for [AlleleRef] {
         self
     }
 }
-#[cfg(feature = "htsjdk-jni")]
-pub fn equals(env: &mut JNIEnv, first: &[AlleleRef], second: &[AlleleRef]) -> HtsResult<bool> {
-    if first.len() != second.len() {
-        return Ok(false);
-    }
-    for (i, (a, b)) in first.iter().zip(second).enumerate() {
-        if a.as_obj().is_null() {
-            return Err(invalid(format!(
-                "no null samples allowed in sample-lists: first list at {i}"
-            )));
-        }
-        if b.as_obj().is_null() {
-            return Err(invalid(format!(
-                "no null samples allowed in sample-list: second list at {i}"
-            )));
-        }
-        if !same(env, a.as_obj(), b.as_obj())? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
 pub struct EmptyAlleleList;
 impl AlleleList for EmptyAlleleList {
     fn asListOfAlleles(&self) -> &[AlleleRef] {
@@ -169,13 +135,6 @@ impl AlleleList for EmptyAlleleList {
 }
 pub fn emptyAlleleList() -> &'static EmptyAlleleList {
     &EmptyAlleleList
-}
-#[cfg(feature = "htsjdk-jni")]
-pub fn newList(
-    env: &mut JNIEnv,
-    alleles: &JObject,
-) -> HtsResult<crate::indexed_allele_list::IndexedAlleleList> {
-    crate::indexed_allele_list::IndexedAlleleList::fromCollection(env, alleles)
 }
 
 pub enum Mapping<'a> {
@@ -198,27 +157,16 @@ impl Permutation<AlleleRef> for Mapping<'_> {
             Self::ActualPermutation { nonPermuted, .. } => *nonPermuted,
         }
     }
-    fn toIndex(&self, #[cfg(feature = "htsjdk-jni")] env: &mut JNIEnv, i: i32) -> HtsResult<i32> {
+    fn toIndex(&self, i: i32) -> HtsResult<i32> {
         match self {
             Self::NonPermutation(_) => Ok(i),
-            Self::ActualPermutation { from, to, .. } => {
-                #[cfg(feature = "htsjdk-jni")]
-                {
-                    to.indexOfAllele(env, from.getAllele(i)?.as_obj())
-                }
-                #[cfg(feature = "jvm-free")]
-                {
-                    to.indexOfAllele(from.getAllele(i)?)
-                }
-            }
+            Self::ActualPermutation { from, to, .. } => to.indexOfAllele(from.getAllele(i)?),
         }
     }
     fn fromIndex(&self, i: i32) -> HtsResult<i32> {
         match self {
             Self::NonPermutation(_) => Ok(i),
-            Self::ActualPermutation { fromIndex, .. } => {
-                Ok(fromIndex[checked(i, fromIndex.len())?])
-            }
+            Self::ActualPermutation { fromIndex, .. } => arrayEntry(fromIndex, i),
         }
     }
     fn isKept(&self, i: i32) -> HtsResult<bool> {
@@ -226,7 +174,7 @@ impl Permutation<AlleleRef> for Mapping<'_> {
             Self::NonPermutation(_) => Ok(true),
             Self::ActualPermutation {
                 keptFromIndices, ..
-            } => Ok(keptFromIndices[checked(i, keptFromIndices.len())?]),
+            } => arrayEntry(keptFromIndices, i),
         }
     }
     fn fromList(&self) -> &[AlleleRef] {

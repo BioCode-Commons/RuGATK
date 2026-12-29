@@ -1,7 +1,7 @@
 //! Choose whether adjacent intervals are merged.
 #[allow(non_camel_case_types, clippy::upper_case_acronyms)]
-#[derive(Clone, Copy, Default, Eq, PartialEq)]
-pub(crate) enum IntervalMergingRule {
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
+pub enum IntervalMergingRule {
     #[default]
     ALL,
     OVERLAPPING_ONLY,

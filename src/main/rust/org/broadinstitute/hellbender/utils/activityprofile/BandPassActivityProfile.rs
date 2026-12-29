@@ -1,16 +1,8 @@
 //! Gaussian kernel construction and adaptive truncation from GATK 4.7.0.0.
 #![allow(non_snake_case)]
-#[cfg(not(feature = "htsjdk-jni"))]
 use crate::failure::{Failure, HtsResult};
-#[cfg(feature = "htsjdk-jni")]
-use crate::math_utils::{normalDistribution, normalizeSumToOne};
-#[cfg(feature = "htsjdk-jni")]
-use crate::reference_types::{Failure, HtsResult};
 use crate::{activity_profile::ActivityProfile, activity_profile_state::invalid};
-#[cfg(feature = "htsjdk-jni")]
-use jni::{objects::JObject, JNIEnv};
 use std::ops::{Deref, DerefMut};
-#[cfg(not(feature = "htsjdk-jni"))]
 use {ruhtsjdk::htsjdk::samtools::SAMFileHeader, std::sync::Arc};
 pub const MAX_FILTER_SIZE: i32 = 50;
 const MIN_PROB_TO_KEEP_IN_FILTER: f64 = 1e-5;
@@ -33,17 +25,13 @@ impl DerefMut for BandPassActivityProfile {
 }
 impl BandPassActivityProfile {
     pub fn new(
-        #[cfg(feature = "htsjdk-jni")] env: &mut JNIEnv,
         maxProbPropagationDistance: i32,
         activeProbThreshold: f64,
         maxFilterSize: i32,
         sigma: f64,
-        #[cfg(feature = "htsjdk-jni")] header: &JObject,
-        #[cfg(not(feature = "htsjdk-jni"))] header: Arc<SAMFileHeader>,
+         header: Arc<SAMFileHeader>,
     ) -> HtsResult<Self> {
         Self::withAdaptiveFilter(
-            #[cfg(feature = "htsjdk-jni")]
-            env,
             maxProbPropagationDistance,
             activeProbThreshold,
             maxFilterSize,
@@ -53,18 +41,14 @@ impl BandPassActivityProfile {
         )
     }
     pub fn withAdaptiveFilter(
-        #[cfg(feature = "htsjdk-jni")] env: &mut JNIEnv,
         maxProbPropagationDistance: i32,
         activeProbThreshold: f64,
         maxFilterSize: i32,
         sigma: f64,
         adaptiveFilterSize: bool,
-        #[cfg(feature = "htsjdk-jni")] header: &JObject,
-        #[cfg(not(feature = "htsjdk-jni"))] header: Arc<SAMFileHeader>,
+         header: Arc<SAMFileHeader>,
     ) -> HtsResult<Self> {
         let mut profile = ActivityProfile::new(
-            #[cfg(feature = "htsjdk-jni")]
-            env,
             maxProbPropagationDistance,
             activeProbThreshold,
             header,
@@ -73,8 +57,6 @@ impl BandPassActivityProfile {
             return Err(invalid("Sigma must be greater than or equal to 0"));
         }
         let full = Self::makeKernel(
-            #[cfg(feature = "htsjdk-jni")]
-            env,
             maxFilterSize,
             sigma,
         )?;
@@ -87,8 +69,6 @@ impl BandPassActivityProfile {
             full
         } else {
             Self::makeKernel(
-                #[cfg(feature = "htsjdk-jni")]
-                env,
                 size,
                 sigma,
             )?
@@ -104,7 +84,6 @@ impl BandPassActivityProfile {
         (middle - end) as i32
     }
     fn makeKernel(
-        #[cfg(feature = "htsjdk-jni")] env: &mut JNIEnv,
         size: i32,
         sigma: f64,
     ) -> HtsResult<Vec<f64>> {
@@ -115,14 +94,6 @@ impl BandPassActivityProfile {
                 format!("java.lang.NegativeArraySizeException: {n}"),
             ));
         }
-        #[cfg(feature = "htsjdk-jni")]
-        {
-            let values = (0..n)
-                .map(|x| normalDistribution(env, size.into(), sigma, x.into()))
-                .collect::<HtsResult<Vec<_>>>()?;
-            normalizeSumToOne(env, &values)
-        }
-        #[cfg(not(feature = "htsjdk-jni"))]
         {
             use rupicard_jdk::java::lang::math::exp_f64;
             // MathUtils.normalDistribution followed by normalizeSumToOne.

@@ -3,16 +3,14 @@
 //! input and keep their tool-level diagnostic for a truncated row.
 #![allow(non_snake_case)]
 use crate::failure::{Failure, HtsResult};
+use crate::gatk_exception::GATKException;
 use rupicard_jdk::java::lang::j_str::JStr;
 
 /// The private Java constructor prevents instantiation.
 pub enum TextFormattingUtils {}
 
 fn null_argument(name: &str) -> Failure {
-    Failure(
-        3,
-        format!("org.broadinstitute.hellbender.exceptions.GATKException: {name} is null"),
-    )
+    GATKException::new(format_args!("{name} is null"))
 }
 
 impl TextFormattingUtils {

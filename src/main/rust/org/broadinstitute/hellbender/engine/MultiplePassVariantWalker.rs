@@ -1,40 +1,100 @@
-//! MultiplePassVariantWalker.traverse shares its filter and reads the driving source for each pass.
+//! Pass scheduling for a replayable driving source. The walker owns any
+//! auxiliary data sources and the read-filter state shared across passes.
 #![allow(non_snake_case)]
 use crate::{
-    command_line_program::toolInfo, reference_types::HtsResult, variant_walker::VariantWalker,
-    variant_walker_base::VariantWalkerBase,
+    counting_variant_filter::CountingVariantFilter,
+    failure::{Failure, HtsResult},
+    logging_utils::{infoEnabled, LoggingUtils},
+    progress_meter::ProgressMeter,
+    simple_interval::SimpleInterval,
+    variant_walker::native::user,
+    variant_walker_base_native::VariantWalkerBase,
 };
-use jni::JNIEnv;
+use ruhtsjdk::htsjdk::{
+    samtools::util::LogLevel,
+    variant::{
+        variantcontext::VariantContext,
+        vcf::{VCFFileReader, VCFReader},
+    },
+};
 
-pub(crate) trait MultiplePassVariantWalker: VariantWalker {
+pub trait MultiplePassVariantWalker {
     fn numberOfPasses(&self) -> i32;
-    fn startPass(&mut self, n: i32);
-    fn afterNthPass(&mut self, env: &mut JNIEnv, n: i32) -> HtsResult<()>;
-    fn readFilterSummary(&self) -> &str;
+    fn nthPassApply(
+        &mut self,
+        variant: VariantContext,
+        interval: &SimpleInterval,
+        n: i32,
+    ) -> HtsResult<()>;
+    fn afterNthPass(&mut self, n: i32) -> HtsResult<()>;
+    fn readFilterSummary(&self) -> String;
 }
 
-pub(crate) fn traverse<W: MultiplePassVariantWalker>(
-    walker: &mut W,
-    env: &mut JNIEnv,
-    owner: &str,
-    mut traverseVariants: impl FnMut(&mut JNIEnv, &mut W, &VariantWalkerBase) -> HtsResult<()>,
-) -> HtsResult<()> {
-    let pipeline = VariantWalkerBase::new(walker);
-    for n in 0..walker.numberOfPasses() {
-        toolInfo(
-            env,
-            owner,
-            &format!("Starting pass {n} through the variants"),
-        )?;
-        walker.startPass(n);
-        traverseVariants(env, walker, &pipeline)?;
-        toolInfo(
-            env,
-            owner,
-            &format!("Finished pass {n} through the variants"),
-        )?;
-        walker.afterNthPass(env, n)?;
+/// A call starts a new traversal. Implementations retain the open reader,
+/// never a materialized list of all the records in the first pass.
+pub trait DrivingVariants {
+    fn traverseVariants(
+        &mut self,
+        consume: impl FnMut(VariantContext) -> HtsResult<()>,
+    ) -> HtsResult<()>;
+}
+
+impl DrivingVariants for VariantWalkerBase {
+    fn traverseVariants(
+        &mut self,
+        consume: impl FnMut(VariantContext) -> HtsResult<()>,
+    ) -> HtsResult<()> {
+        self.traverse(consume)
     }
-    toolInfo(env, owner, &pipeline.variant_filter_summary())?;
-    toolInfo(env, owner, walker.readFilterSummary())
+}
+
+impl DrivingVariants for VCFFileReader {
+    fn traverseVariants(
+        &mut self,
+        mut consume: impl FnMut(VariantContext) -> HtsResult<()>,
+    ) -> HtsResult<()> {
+        let mut cursor = self.iterator().map_err(user)?;
+        let status = cursor.by_ref().try_for_each(|row| consume(row.map_err(user)?));
+        cursor.close();
+        status
+    }
+}
+
+/// Reuse the caller's counting filter and active progress meter. A failed
+/// record does not advance the meter or run the end-of-pass callback.
+pub fn traverse(
+    walker: &mut impl MultiplePassVariantWalker,
+    source: &mut impl DrivingVariants,
+    filter: &CountingVariantFilter,
+    progress: &mut ProgressMeter<'_>,
+    owner: &str,
+) -> HtsResult<()> {
+    let log = |message: std::fmt::Arguments<'_>| {
+        LoggingUtils::logDuringParsing(LogLevel::INFO, owner, message)
+    };
+    let mut n = 0;
+    while n < walker.numberOfPasses() {
+        if infoEnabled() {
+            log(format_args!("Starting pass {n} through the variants"));
+        }
+        source.traverseVariants(|vc| {
+            if !filter.test(&vc) {
+                return Ok(());
+            }
+            let interval = SimpleInterval::new(Some(vc.getContig()), vc.getStart(), vc.getEnd())
+                .map_err(|e| Failure(3, e.to_string()))?;
+            walker.nthPassApply(vc, &interval, n)?;
+            progress.update(|| Ok(Some((interval.getContig().to_owned(), interval.getStart()))))
+        })?;
+        if infoEnabled() {
+            log(format_args!("Finished pass {n} through the variants"));
+        }
+        walker.afterNthPass(n)?;
+        n += 1;
+    }
+    if infoEnabled() {
+        log(format_args!("{}", filter.getSummaryLine()));
+        log(format_args!("{}", walker.readFilterSummary()));
+    }
+    Ok(())
 }

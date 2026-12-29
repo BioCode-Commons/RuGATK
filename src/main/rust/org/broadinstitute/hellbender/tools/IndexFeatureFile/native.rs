@@ -3,6 +3,8 @@
 use crate::{
     failure::{Failure, HtsResult},
     feature_manager_native::{getCodecForFile, Codec},
+    progress_meter::ProgressMeter,
+    progress_reporting_delegating_codec::ProgressReportingDelegatingCodec,
     queryname_sam::scalarGATKPath,
     variant_walker::native::user,
 };
@@ -100,8 +102,13 @@ fn createAppropriateIndexInMemory(
     feature: &HtsPath,
     output: Option<&HtsPath>,
     tag: Option<&str>,
-    codec: &mut impl FactoryCodec,
+    codec: impl FactoryCodec,
 ) -> HtsResult<LoadedIndex> {
+    let mut progress = ProgressReportingDelegatingCodec::with_delegatee(
+        Some(codec),
+        ProgressMeter::DEFAULT_SECONDS_BETWEEN_UPDATES,
+    )?.intoFactoryCodec()?;
+    let codec = &mut progress;
     let path = feature.toPath().map_err(user)?;
     if IOUtil::hasBlockCompressedExtensionPath(path) {
         if output.is_some_and(|p| !p.getURIString().ends_with(".tbi")) {
@@ -143,17 +150,17 @@ fn doWork(args: &ParsedArguments<'_>, tool: IndexFeatureFile) -> HtsResult<()> {
     let output = tool.outputPath.as_ref();
     let tag = args.tags("input").first().and_then(Option::as_deref);
     let index = match getCodecForFile(uri)? {
-        Codec::Text(mut c) => createAppropriateIndexInMemory(feature, output, tag, &mut c),
-        Codec::Gtf(mut c) => createAppropriateIndexInMemory(feature, output, tag, &mut c),
-        Codec::Bcf(mut c) => createAppropriateIndexInMemory(feature, output, tag, &mut c),
+        Codec::Text(c) => createAppropriateIndexInMemory(feature, output, tag, c),
+        Codec::Gtf(c) => createAppropriateIndexInMemory(feature, output, tag, c),
+        Codec::Bcf(c) => createAppropriateIndexInMemory(feature, output, tag, c),
         Codec::Vcf(c) if uri.ends_with(".g.vcf.gz") || uri.ends_with(GVCF_FILE_EXTENSION) => {
-            createAppropriateIndexInMemory(feature, output, tag, &mut c.intoIndexCodec())
+            createAppropriateIndexInMemory(feature, output, tag, c.intoIndexCodec())
         }
-        Codec::Vcf(mut c) => createAppropriateIndexInMemory(feature, output, tag, &mut c),
-        Codec::Vcf3(mut c) => createAppropriateIndexInMemory(feature, output, tag, &mut c),
-        Codec::IntervalList(mut c) => createAppropriateIndexInMemory(feature, output, tag, &mut c),
-        Codec::Bed(mut c) => createAppropriateIndexInMemory(feature, output, tag, &mut c),
-        Codec::Gff(mut c) => createAppropriateIndexInMemory(feature, output, tag, &mut c),
+        Codec::Vcf(c) => createAppropriateIndexInMemory(feature, output, tag, c),
+        Codec::Vcf3(c) => createAppropriateIndexInMemory(feature, output, tag, c),
+        Codec::IntervalList(c) => createAppropriateIndexInMemory(feature, output, tag, c),
+        Codec::Bed(c) => createAppropriateIndexInMemory(feature, output, tag, c),
+        Codec::Gff(c) => createAppropriateIndexInMemory(feature, output, tag, c),
     }?;
     let indexPath = determineFileName(&index, path, output)?;
     index.writePath(&indexPath).map_err(|_| {
@@ -162,6 +169,14 @@ fn doWork(args: &ParsedArguments<'_>, tool: IndexFeatureFile) -> HtsResult<()> {
             indexPath.display()
         ))
     })?;
+    if crate::command_line_program_native::infoEnabled() {
+        use std::io::Write;
+        let _ = writeln!(
+            io::stderr().lock(),
+            "INFO  IndexFeatureFile - Successfully wrote index to {}",
+            indexPath.display()
+        );
+    }
     println!("Tool returned:\n{}", indexPath.display());
     Ok(())
 }

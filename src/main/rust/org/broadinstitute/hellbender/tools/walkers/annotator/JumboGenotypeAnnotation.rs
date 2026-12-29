@@ -10,7 +10,7 @@ impl super::Annotation for JumboGenotypeAnnotation {
     const NAME: &'static str = stringify!(JumboGenotypeAnnotation);
 }
 
-#[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+#[cfg(feature = "gkl-bgzf")]
 impl crate::variant_annotator::VariantAnnotation for JumboGenotypeAnnotation {
     fn annotationType(&self) -> ruhtsjdk::htsjdk::variant::vcf::SupportedHeaderLineType {
         ruhtsjdk::htsjdk::variant::vcf::SupportedHeaderLineType::FORMAT

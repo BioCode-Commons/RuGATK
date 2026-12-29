@@ -8,12 +8,9 @@ use crate::{
     joint_arguments::{Action, JointArguments},
 };
 use std::{fmt::Display, io, path::Path};
-#[cfg(not(feature = "jvm-free"))]
-use {crate::simple_interval::SimpleInterval, std::collections::HashMap};
 
 #[path = "command_line.rs"]
 pub(crate) mod command_line;
-#[cfg(feature = "jvm-free")]
 #[path = "interval_list.rs"]
 mod interval_list;
 
@@ -32,7 +29,6 @@ fn input_error(reason: impl Display) -> Failure {
 /// value set by CommandLineProgram can still contain percent escapes after
 /// the original path has passed read/write checks. Preserve the failure
 /// before publishing a workspace marker or opening an output VCF.
-#[cfg(feature = "jvm-free")]
 pub(crate) fn check_genomicsdb_tmp(path: Option<&Path>) -> HtsResult<()> {
     let Some(path) = path else { return Ok(()) };
     let reason = match path.metadata() {
@@ -48,84 +44,7 @@ pub(crate) fn check_genomicsdb_tmp(path: Option<&Path>) -> HtsResult<()> {
     Err(Failure(1, format!("java.io.IOException: {reason}")))
 }
 
-#[cfg(feature = "jvm-free")]
-fn initialize_intervals(
-    args: &JointArguments,
-    dictionary: &[(String, i32)],
-    span: bool,
-) -> HtsResult<Vec<(String, i32, i32)>> {
-    use ruhtsjdk::htsjdk::samtools::{SAMSequenceDictionary, SAMSequenceRecord};
-    if args.values("intervals").is_empty() && args.values("exclude-intervals").is_empty() {
-        return Err(input_error("No intervals specified"));
-    }
-    let mut dict = SAMSequenceDictionary::new();
-    for (name, length) in dictionary {
-        dict.addSequence(SAMSequenceRecord::new(name, *length).map_err(input_error)?)
-            .map_err(input_error)?;
-    }
-    let intervals = args.traversal_intervals(&dict, span)?;
-    Ok(intervals.into_iter().map(|interval| {
-        (interval.getContig().to_owned(), interval.getStart(), interval.getEnd())
-    }).collect())
-}
-
-/// The standalone importer omits the GATK interval file readers.
-/// The default GATK interval set rule is UNION and its merging rule ALL.
-/// --merge-input-intervals additionally spans gaps within a single contig.
-#[cfg(not(feature = "jvm-free"))]
-fn initialize_intervals(
-    args: &JointArguments,
-    dictionary: &[(String, i32)],
-    span: bool,
-) -> HtsResult<Vec<(String, i32, i32)>> {
-    let specs = args.values("intervals");
-    if specs.is_empty() {
-        return Err(input_error("No intervals specified"));
-    }
-    let index: HashMap<_, _> = dictionary
-        .iter()
-        .enumerate()
-        .map(|(i, (k, _))| (k.as_str(), i))
-        .collect();
-    let mut regions = Vec::with_capacity(specs.len());
-    for spec in specs {
-        if let Some(&rank) = index.get(spec.as_str()) {
-            regions.push((rank, 1, dictionary[rank].1));
-            continue;
-        }
-        if !spec.contains(':') && Path::new(spec).exists() {
-            return Err(unsupported("interval list files"));
-        }
-        let interval = SimpleInterval::parse(Some(spec)).map_err(input_error)?;
-        let contig = interval.getContig();
-        let rank=*index.get(contig).ok_or_else(||input_error(format!("Badly formed genome unclippedLoc: Contig {contig} given as location, but this contig isn't present in the Fasta sequence dictionary")))?;
-        let length = dictionary[rank].1;
-        let end = if spec.ends_with('+') {
-            length
-        } else {
-            interval.getEnd()
-        };
-        if interval.getStart() > length || end > length {
-            return Err(input_error(format!(
-                "Interval {spec} extends beyond the end of contig {contig} ({length})"
-            )));
-        }
-        regions.push((rank, interval.getStart(), end));
-    }
-    regions.sort_unstable();
-    let mut merged: Vec<(String, i32, i32)> = Vec::with_capacity(regions.len());
-    for (rank, start, stop) in regions {
-        let name = &dictionary[rank].0;
-        if let Some((last, _, end)) = merged.last_mut() {
-            if last == name && (span || start <= end.saturating_add(1)) {
-                *end = (*end).max(stop);
-                continue;
-            }
-        }
-        merged.push((name.clone(), start, stop));
-    }
-    Ok(merged)
-}
+use crate::genomicsdb_import_native::initializeIntervalsFromDictionary as initialize_intervals;
 
 pub fn run(args: &JointArguments) -> HtsResult<()> {
     let Action::Import(options) = &args.action else {
@@ -133,9 +52,7 @@ pub fn run(args: &JointArguments) -> HtsResult<()> {
     };
     args.require_supported(&[
         "genomicsdb-workspace-path",
-        #[cfg(feature = "jvm-free")]
         "genomicsdb-update-workspace-path",
-        #[cfg(feature = "jvm-free")]
         "output-interval-list-to-file",
         "genomicsdb-vcf-buffer-size",
         "genomicsdb-segment-size",
@@ -150,15 +67,10 @@ pub fn run(args: &JointArguments) -> HtsResult<()> {
         "genomicsdb-shared-posixfs-optimizations",
         "variant",
         "intervals",
-        #[cfg(feature = "jvm-free")]
         "exclude-intervals",
-        #[cfg(feature = "jvm-free")]
         "interval-set-rule",
-        #[cfg(feature = "jvm-free")]
         "interval-padding",
-        #[cfg(feature = "jvm-free")]
         "interval-exclusion-padding",
-        #[cfg(feature = "jvm-free")]
         "interval-merging-rule",
         "reader-threads",
         "max-num-intervals-to-import-in-parallel",
@@ -178,7 +90,6 @@ pub fn run(args: &JointArguments) -> HtsResult<()> {
     if options.incremental && !options.get_intervals_from_existing_workspace {
         return Err(unsupported("--genomicsdb-update-workspace-path"));
     }
-    #[cfg(feature = "jvm-free")]
     let temp = crate::command_line_program_native::checkedTempPath(args.get("tmp-dir"))?;
     if options.overwrite_existing_workspace {
         return Err(unsupported(
@@ -194,51 +105,45 @@ pub fn run(args: &JointArguments) -> HtsResult<()> {
     let workspace = args
         .workspace()
         .ok_or_else(|| input_error("Missing GenomicsDB workspace"))?;
-    if [
-        Some(workspace),
-        args.get("sample-name-map"),
-        args.get("header"),
-        #[cfg(not(feature = "jvm-free"))]
-        args.get("tmp-dir"),
-    ]
-    .into_iter()
-    .flatten()
-    .any(|path| path.contains(':'))
-    {
+    if workspace.contains(':') {
         return Err(unsupported("URI paths"));
     }
-    #[cfg(not(feature = "jvm-free"))]
-    let temp = args.get("tmp-dir").map(std::path::PathBuf::from);
-    #[cfg(not(feature = "jvm-free"))]
-    if let Some(path) = &temp {
-        std::fs::create_dir_all(path).map_err(input_error)?;
-    }
-    let inputs = match args.get("sample-name-map") {
+    let input_path = |name: &str| {
+        args.get(name).map(crate::io_utils::getLocalPath).transpose().map_err(|error| {
+            if error.kind() == io::ErrorKind::Unsupported {
+                unsupported("URI paths")
+            } else {
+                input_error(error)
+            }
+        })
+    };
+    let sample_map = input_path("sample-name-map")?;
+    let header = input_path("header")?;
+    let inputs = match sample_map.as_deref() {
         Some(path) => Source::SampleNameMap {
             path: Path::new(path),
-            header: args.get("header"),
+            header: header.as_deref(),
         },
         None => Source::Variants(args.values("variant")),
     };
-    #[cfg(feature = "jvm-free")]
     if options.get_intervals_from_existing_workspace {
         check_genomicsdb_tmp(temp.as_deref())?;
         return interval_list::run(args, Path::new(workspace), inputs, options.bypass_feature_reader);
     }
-    let mappings = initialize_mappings(
+    let (mappings, merged_dictionary) = initialize_mappings(
         inputs,
         options.bypass_feature_reader,
         command_line::get_default_tool_vcf_header_lines(args, options)?,
     )
     .map_err(input_error)?;
     let dictionary = mappings.dictionary.as_slice();
-    let intervals = initialize_intervals(args, dictionary, options.merge_input_intervals)?;
+    let intervals = initialize_intervals(args, &merged_dictionary, options.merge_input_intervals)?;
+    drop(merged_dictionary);
     let opened = gatk_tool_native::open_input_headers(args)?;
     // An override supplies both the merged header and the sole registered
     // feature dictionary. Ordinary -V arguments are handled by the importer.
     let features: Vec<_> = args.get("header").map(|_| dictionary).into_iter().collect();
     opened.validate_sequence_dictionaries(Some(dictionary), &features)?;
-    #[cfg(feature = "jvm-free")]
     check_genomicsdb_tmp(temp.as_deref())?;
     if intervals.is_empty() {
         // onTraversalStart creates the TileDB marker before GenomicsDBImporter

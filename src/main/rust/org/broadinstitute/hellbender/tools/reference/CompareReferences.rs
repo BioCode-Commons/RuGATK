@@ -2,7 +2,10 @@
 #![allow(non_snake_case, non_camel_case_types)]
 use crate::{
     failure::{Failure, HtsResult},
-    queryname_sam::{exception, run_cli},
+    gatk_exception::GATKException,
+    gatk_path::{argumentFailure, inputPathFailure, GATKPath},
+    logging_utils::{bindVerbosity, warnEnabled, withBoundVerbosity},
+    queryname_sam::{exception, scalarGATKPath, withCheckedTempPath, withParsedArguments},
     reference_context_native::ReferenceContext,
     reference_pair::{ReferencePair, Status},
     reference_sequence_table::{
@@ -13,6 +16,7 @@ use crate::{
 use ruhtsjdk::htsjdk::{
     io::{HtsPath, IOPath},
     samtools::reference::{ReferenceSequenceFile, ReferenceSequenceFileFactory as Fasta},
+    samtools::util::LogLevel,
 };
 use rupicard_barclay::argparser::command_line_argument_parser::{
     ArgumentSpec as Spec, ParsedArguments,
@@ -45,14 +49,89 @@ struct CompareReferences {
     digest: bool,
 }
 
+pub(crate) fn comparisonReferences<'a>(args: &'a ParsedArguments<'_>) -> HtsResult<Vec<GATKPath<'a>>> {
+    GATKPath::fromCollectionArguments(
+        args, "references-to-compare", Some("refcomp/references-to-compare"),
+    )
+}
+
+// Both experimental reference commands finish argument conversion before
+// applying the log level. A cleared level fails before checking --tmp-dir.
+pub(crate) fn withReferenceStartup(
+    args: &ParsedArguments<'_>,
+    tool: &str,
+    verbosity: Option<LogLevel>,
+    temp: Option<&HtsPath>,
+    execute: impl FnOnce(Option<&Path>) -> HtsResult<()>,
+) -> HtsResult<()> {
+    withBoundVerbosity(verbosity, || {
+        let warn = warnEnabled();
+        let temp = crate::command_line_program_native::checkedBoundTempPath(temp, warn.then_some(tool))?;
+        withCheckedTempPath(args, crate::gkl_bgzf::Level::Writer, temp.as_deref(), |tmp| {
+            if warn {
+                use crate::tool_status::{warnOnToolStatus, ToolStatus};
+                warnOnToolStatus(tool, ToolStatus::Experimental);
+            }
+            execute(tmp)
+        })
+    })
+}
+
+struct ReferenceArguments<'a> {
+    primary: Option<GATKPath<'a>>,
+    additional: Vec<GATKPath<'a>>,
+    output: Option<HtsPath>,
+    directory: Option<HtsPath>,
+    mode: MD5CalculationMode,
+    baseComparisonMode: BaseComparisonMode,
+}
+
+impl<'a> ReferenceArguments<'a> {
+    fn bind(args: &'a ParsedArguments<'_>) -> HtsResult<(Self, Option<LogLevel>, Option<HtsPath>)> {
+        // Bind in the command parser's option order. Finish argument
+        // conversion before required checks and filesystem access.
+        let verbosity = bindVerbosity(args.get("verbosity"))?;
+        let additional = comparisonReferences(args)?;
+        let primary = GATKPath::fromArguments(args, "reference")?;
+        let destination = |name| {
+            scalarGATKPath(args, name)
+                .map(|raw| HtsPath::new(raw).map_err(|_| argumentFailure(name, raw)))
+                .transpose()
+        };
+        let output = destination("output")?;
+        let mode = Self::md5_mode(args)?;
+        let temp = destination("tmp-dir")?;
+        let directory = destination("base-comparison-output")?;
+        let baseComparisonMode = Self::base_mode(args)?;
+        if additional.is_empty() || !args.has("reference") {
+            let name = if additional.is_empty() { "references-to-compare" } else { "reference" };
+            return Err(Failure(1, format!("Argument {name} was missing: Argument '{name}' is required")));
+        }
+        let paths = Self { primary, additional, output, directory, mode, baseComparisonMode };
+        Ok((paths, verbosity, temp))
+    }
+}
+
 fn enum_error(key: &str, raw: &str, name: &str, allowed: &str) -> Failure {
     Failure(1, format!("Argument {key} has a bad value: {raw}. '{raw}' is not a valid value for {name}. Allowed values are Possible values: {{{allowed}}} "))
 }
 
-fn write_error(name: &str, error: io::Error) -> Failure {
-    let message = error.to_string();
-    let cause = message.split(" (os error ").next().unwrap_or(&message);
-    user(format!("Couldn't write file {name} because Failed to write output table. with exception {name}: {cause}"))
+#[cold]
+fn write_error(name: &str, path: Option<&Path>, error: io::Error) -> Failure {
+    // CouldNotCreateOutputFile keeps the original GATKPath text. The NIO
+    // exception uses the resolved Path and may have no separate reason.
+    let detail = match (path, error.kind()) {
+        (Some(path), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) => path.display().to_string(),
+        _ => {
+            let message = error.to_string();
+            let cause = message.split(" (os error ").next().unwrap_or(&message);
+            match path {
+                Some(path) => format!("{}: {cause}", path.display()),
+                None => format!("{name}: {cause}"),
+            }
+        }
+    };
+    user(format!("Couldn't write file {name} because Failed to write output table. with exception {detail}"))
 }
 #[track_caller]
 fn io_error(error: io::Error) -> Failure {
@@ -81,9 +160,9 @@ pub(crate) fn column(out: &mut impl Write, value: &str) -> io::Result<()> {
     out.write_all(b"\"")
 }
 
-impl CompareReferences {
-    fn onTraversalStart(args: &ParsedArguments<'_>) -> HtsResult<Self> {
-        let mode = match args
+impl ReferenceArguments<'_> {
+    fn md5_mode(args: &ParsedArguments<'_>) -> HtsResult<MD5CalculationMode> {
+        Ok(match args
             .get("md5-calculation-mode")
             .unwrap_or("RECALCULATE_IF_MISSING")
         {
@@ -98,8 +177,11 @@ impl CompareReferences {
                     "USE_DICT, RECALCULATE_IF_MISSING, ALWAYS_RECALCULATE",
                 ))
             }
-        };
-        let baseComparisonMode = match args.get("base-comparison").unwrap_or("NO_BASE_COMPARISON") {
+        })
+    }
+
+    fn base_mode(args: &ParsedArguments<'_>) -> HtsResult<BaseComparisonMode> {
+        Ok(match args.get("base-comparison").unwrap_or("NO_BASE_COMPARISON") {
             "NO_BASE_COMPARISON" => BaseComparisonMode::NO_BASE_COMPARISON,
             "FIND_SNPS_ONLY" => BaseComparisonMode::FIND_SNPS_ONLY,
             "FULL_ALIGNMENT" => BaseComparisonMode::FULL_ALIGNMENT,
@@ -111,22 +193,33 @@ impl CompareReferences {
                     "NO_BASE_COMPARISON, FULL_ALIGNMENT, FIND_SNPS_ONLY",
                 ))
             }
-        };
-        let reference = args.get("reference").ok_or("Missing reference")?;
+        })
+    }
+}
+
+impl CompareReferences {
+    fn onTraversalStart(
+        args: &ParsedArguments<'_>, tmp: Option<&Path>, paths: ReferenceArguments<'_>,
+    ) -> HtsResult<Self> {
+        let baseComparisonMode = paths.baseComparisonMode;
+        // directlyAccessEngineReferenceDataSource rejects an explicitly
+        // cleared primary reference before opening any additional paths.
+        let reference = paths.primary
+            .ok_or_else(|| GATKException::new("Attempted to retrieve null reference!"))?;
         let mut dictionaries = Dictionaries::new();
-        for raw in std::iter::once(reference).chain(
-            args.values("references-to-compare")
-                .iter()
-                .map(String::as_str),
-        ) {
-            let source = HtsPath::new(raw).map_err(user)?;
-            let path = source.toPath().map_err(user)?.to_path_buf();
+        let mut keys = Vec::with_capacity(1 + paths.additional.len());
+        for source in std::iter::once(reference).chain(paths.additional) {
+            let path = source.asHtsPath().toPath().map_err(inputPathFailure)?.to_path_buf();
             let ctx = ReferenceContext::new(&path)?;
             let dict = ctx.getSequenceDictionary()?.clone();
             ctx.close()?;
-            if dictionaries.iter().any(|(r, _)| r.path == path) {
+            // LinkedHashMap uses the GATKPath key, including its tag and
+            // unordered attributes. Replacing a key preserves its position.
+            if let Some(i) = keys.iter().position(|key| key == &source) {
+                dictionaries[i].1 = dict;
                 continue;
             }
+            keys.push(source);
             let name = path
                 .file_name()
                 .and_then(OsStr::to_str)
@@ -136,12 +229,12 @@ impl CompareReferences {
         }
         let mut directory = None;
         if baseComparisonMode != BaseComparisonMode::NO_BASE_COMPARISON {
-            let raw = args.get("base-comparison-output").ok_or_else(|| exception(
+            let path = paths.directory.ok_or_else(|| exception(
                 "java.lang.NullPointerException",
                 "Cannot invoke \"org.broadinstitute.hellbender.engine.GATKPath.getRawInputString()\" because \"file\" is null"
             ))?;
-            let path = HtsPath::new(raw).map_err(user)?;
-            if !path.toPath().map_err(user)?.exists() {
+            if !path.toPath().map_err(inputPathFailure)?.exists() {
+                let raw = path.getRawInputString();
                 return Err(user(format!(
                     "Couldn't write file {raw} because Output directory non-existent."
                 )));
@@ -154,22 +247,14 @@ impl CompareReferences {
             directory = Some(path);
         }
         Ok(Self {
-            table: ReferenceSequenceTable::new(dictionaries, mode),
-            output: args
-                .get("output")
-                .map(HtsPath::new)
-                .transpose()
-                .map_err(user)?,
+            table: ReferenceSequenceTable::new(dictionaries, paths.mode),
+            output: paths.output,
             displaySequencesByName: args.get("display-sequences-by-name") == Some("true"),
             onlyDisplayDifferingSequences: args.get("display-only-differing-sequences")
                 == Some("true"),
             baseComparisonMode,
             baseComparisonOutputDirectory: directory,
-            tmp: args
-                .values("tmp-dir")
-                .first()
-                .map(PathBuf::from)
-                .unwrap_or_else(std::env::temp_dir),
+            tmp: tmp.map_or_else(std::env::temp_dir, Path::to_path_buf),
             index: args.get("create-output-variant-index") != Some("false"),
             digest: args.get("create-output-variant-md5") == Some("true"),
             warn: !matches!(args.get("verbosity"), Some("ERROR")),
@@ -200,7 +285,7 @@ impl CompareReferences {
             }
             writer.flush()
         };
-        write().map_err(|e| write_error(name, e))
+        write().map_err(|e| write_error(name, None, e))
     }
 
     fn writeTableBySequenceName(&self, out: &mut impl Write) -> HtsResult<()> {
@@ -331,8 +416,10 @@ impl CompareReferences {
         let mut stdout = io::stdout().lock();
         if let Some(output) = &self.output {
             let name = output.getRawInputString();
-            let file =
-                File::create(output.toPath().map_err(user)?).map_err(|e| write_error(name, e))?;
+            // Only stream creation failures reach the table writer's
+            // IOException handler. URI conversion fails before it opens.
+            let path = output.toPath().map_err(inputPathFailure)?;
+            let file = File::create(path).map_err(|e| write_error(name, Some(path), e))?;
             self.writeTable(file, name)?;
         } else {
             // TableWriter closes System.out here. Analysis still runs, but subsequent reports are suppressed.
@@ -368,25 +455,29 @@ impl CompareReferences {
 
 pub fn run_os(args: &[impl AsRef<OsStr>]) -> ExitCode {
     let fields = [
-        Spec::new("reference", "R", false, false)
-            .taggable()
-            .required(),
-        Spec::new("references-to-compare", "refcomp", false, true).required(),
-        Spec::new("output", "O", false, false),
-        Spec::new("md5-calculation-mode", "", false, false),
+        Spec::new("help", "h", true, true),
+        Spec::new("reference", "R", false, false).taggable(),
+        Spec::new("references-to-compare", "refcomp", false, true).taggable(),
+        Spec::new("output", "O", false, false).taggable(),
+        Spec::new("md5-calculation-mode", "md5-calculation-mode", false, false),
         Spec::new("display-sequences-by-name", "", true, false),
         Spec::new("display-only-differing-sequences", "", true, false),
         Spec::new("base-comparison", "", false, false),
-        Spec::new("base-comparison-output", "", false, false),
+        Spec::new("base-comparison-output", "", false, false).taggable(),
         Spec::new("create-output-variant-index", "OVI", true, false),
         Spec::new("create-output-variant-md5", "OVM", true, false),
-        Spec::new("tmp-dir", "", false, false),
+        Spec::new("tmp-dir", "", false, false).taggable(),
         Spec::new("QUIET", "", true, false),
-        Spec::new("verbosity", "", false, false),
+        Spec::new("verbosity", "verbosity", false, false),
     ];
-    run_cli(args, &fields, |args| {
-        CompareReferences::onTraversalStart(args)?.traverse()
-    })
+    let usage = crate::main_program::ToolUsage::CompareReferences;
+    crate::variant_walker::native::report(withParsedArguments(args, &fields, Some(usage), |args| {
+        let (paths, verbosity, temp) = ReferenceArguments::bind(args)
+            .inspect_err(|_| usage.print_parse_error_usage())?;
+        withReferenceStartup(args, "CompareReferences", verbosity, temp.as_ref(), |tmp| {
+            CompareReferences::onTraversalStart(args, tmp, paths)?.traverse()
+        })
+    }))
 }
 
 use crate::mummer_executor::{MummerExecutor, Workspace};

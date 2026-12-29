@@ -1,188 +1,106 @@
-//! GetSampleName reads the merged header during GATKTool.onTraversalStart.
-//! The tool requires reads but never traverses the individual records.
+//! GetSampleName.java, GATK 4.7.0.0. The tool only consumes the merged
+//! header. In particular, a requested interval does not require a BAM index.
+#![allow(non_snake_case)]
 use crate::{
-    command_line_program::{Argument, Cardinality},
-    gatk_tool::{cli, GATKTool},
-    java_stack_trace::{self, AtJavaSite, CallerScope, Site},
-    reference_types::{exception_if, Failure, HtsResult},
+    failure::{Failure, HtsResult},
+    main_program::ToolUsage,
+    read_headers_native::{HeaderCommand, HeaderOutput},
 };
-use jni::{objects::JObject, JNIEnv};
-
-pub(crate) const SUMMARY: &str = "Emit a single sample name from the bam header into an output file. The sample name is that in the read group (RG) sample (SM) field";
-pub(crate) const OUTPUT_DOC: &str = "Output file with only the sample name in it.";
-pub(crate) const URL_ENCODING: Argument = Argument {
-    name: "use-url-encoding",
-    short: "encode",
-    kind: "Boolean",
-    cardinality: Cardinality::Bool,
-    doc: "Apply URL encoding to convert spaces and other special characters in sample name.",
+use ruhtsjdk::htsjdk::{
+    samtools::SAMFileHeader,
+    tribble::gff::Gff3Writer,
 };
+use rupicard_barclay::argparser::command_line_argument_parser::ArgumentSpec;
+use std::{collections::HashSet, ffi::OsString, fmt::Display, io::Write, process::ExitCode};
 
-fn site(line: i32) -> Site {
-    Site::new(
-        "org.broadinstitute.hellbender.tools.GetSampleName",
-        "onTraversalStart",
-        "GetSampleName.java",
-        line,
-    )
+fn user_error(reason: impl Display) -> Failure {
+    Failure(2, reason.to_string())
+}
+fn runtime(reason: impl Display) -> Failure {
+    Failure(3, reason.to_string())
 }
 
-fn user_error(message: String, line: i32, class: &str) -> Failure {
-    let mut sites = vec![site(line)];
-    sites.extend(CallerScope::frames());
-    Failure(2, message).with_java_trace(class, &sites)
+pub(crate) fn urlEncode(sample: &str) -> String {
+    // RuHTSJDK applies Java's UTF-8 form escaping with one exception for
+    // GFF3. Restore the form encoding of space, after escaping literal '+'.
+    Gff3Writer::encodeString(sample).replace(' ', "+")
 }
 
-fn bad_input(message: &str, line: i32) -> Failure {
-    user_error(
-        format!("Bad input: {message}"),
-        line,
-        "org.broadinstitute.hellbender.exceptions.UserException$BadInput",
-    )
+/// Rust strings and HTSJDK's escaping routine both use this encoding.
+pub const STANDARD_ENCODING: &str = "UTF-8";
+pub const URL_ENCODING_LONG_NAME: &str = "use-url-encoding";
+pub const URL_ENCODING_SHORT_NAME: &str = "encode";
+
+struct GetSampleName<'a> {
+    outputSampleNameFile: HeaderOutput<'a>,
+    urlEncode: bool,
 }
 
-fn samples<'j>(env: &mut JNIEnv<'j>, header: &JObject) -> HtsResult<JObject<'j>> {
-    let groups = if header.is_null() {
-        JObject::null()
-    } else {
-        env.call_method(header, "getReadGroups", "()Ljava/util/List;", &[])?
-            .l()?
-    };
-    if groups.is_null() {
-        return Err(bad_input(
-            "The given input bam has no header or no read groups.  Cannot determine a sample name.",
-            85,
-        ));
+impl<'a> GetSampleName<'a> {
+    fn new(outputSampleNameFile: HeaderOutput<'a>, urlEncode: bool) -> Self {
+        Self { outputSampleNameFile, urlEncode }
     }
-    let count = env.call_method(&groups, "size", "()I", &[])?.i()?;
-    if count == 0 {
-        return Err(bad_input("The given bam input has no sample names.", 91));
-    }
-    // Stream.distinct() preserves encounter order, including a possible null SM.
-    let names = env.new_object("java/util/LinkedHashSet", "()V", &[])?;
-    for index in 0..count {
-        env.with_local_frame(8, |env| -> HtsResult<()> {
-            let group = env
-                .call_method(&groups, "get", "(I)Ljava/lang/Object;", &[index.into()])?
-                .l()?;
-            let sample = env
-                .call_method(group, "getSample", "()Ljava/lang/String;", &[])?
-                .l()?;
-            env.call_method(&names, "add", "(Ljava/lang/Object;)Z", &[(&sample).into()])?;
-            Ok(())
-        })?;
-    }
-    Ok(names)
-}
 
-fn write_samples(
-    env: &mut JNIEnv,
-    names: &JObject,
-    writer: &JObject,
-    encode: bool,
-) -> HtsResult<()> {
-    let iter = env
-        .call_method(names, "iterator", "()Ljava/util/Iterator;", &[])?
-        .l()?;
-    let delimiter = env.new_string("\n")?;
-    let joined = env.new_object(
-        "java/util/StringJoiner",
-        "(Ljava/lang/CharSequence;)V",
-        &[(&delimiter).into()],
-    )?;
-    let charset = if encode {
-        env.new_string("UTF-8")?.into()
-    } else {
-        JObject::null()
-    };
-    while env.call_method(&iter, "hasNext", "()Z", &[])?.z()? {
-        env.with_local_frame(8, |env| -> HtsResult<()> {
-            let mut sample = env
-                .call_method(&iter, "next", "()Ljava/lang/Object;", &[])?
-                .l()?;
-            if encode {
-                sample = env
-                    .call_static_method(
-                        "java/net/URLEncoder",
-                        "encode",
-                        "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
-                        &[(&sample).into(), (&charset).into()],
-                    )?
-                    .l()?;
-            }
-            env.call_method(
-                &joined,
-                "add",
-                "(Ljava/lang/CharSequence;)Ljava/util/StringJoiner;",
-                &[(&sample).into()],
-            )?;
-            Ok(())
-        })?;
-    }
-    let text = env
-        .call_method(joined, "toString", "()Ljava/lang/String;", &[])?
-        .l()?;
-    env.call_method(writer, "write", "(Ljava/lang/String;)V", &[(&text).into()])
-        .at_pending(env, site(98))?;
-    Ok(())
-}
+    // The original performs all work in onTraversalStart. Do not walk reads.
+    fn traverse(&self) {}
 
-pub(crate) fn on_traversal_start<'j>(
-    env: &mut JNIEnv<'j>,
-    engine: &GATKTool<'j>,
-    output: &str,
-    encode: bool,
-) -> HtsResult<()> {
-    let _work = CallerScope::enter(&[Site::new(
-        "org.broadinstitute.hellbender.engine.GATKTool",
-        "doWork",
-        "GATKTool.java",
-        1124,
-    )]);
-    let header = engine.getHeaderForReads(env)?;
-    let names = samples(env, &header)?;
-    // The original opens the writer after deduplication and before encoding.
-    let result = (|| -> HtsResult<()> {
-        let stream = crate::gatk_path::getOutputStream(env, output).map_err(|e| {
-            let e = Site::new(
-                "org.broadinstitute.hellbender.engine.GATKPath",
-                "getOutputStream",
-                "GATKPath.java",
-                126,
-            )
-            .callback_error(env, e);
-            site(94).propagates(env, e)
-        })?;
-        let writer = env.new_object(
-            "java/io/OutputStreamWriter",
-            "(Ljava/io/OutputStream;)V",
-            &[(&stream).into()],
-        )?;
-        let body = write_samples(env, &names, &writer, encode);
-        let close_site = site(if body.is_err() { 94 } else { 99 });
-        crate::record_table::finish(env, body, |env| {
-            env.call_method(&writer, "close", "()V", &[]).at_pending(env, close_site)?;
-            Ok(())
-        })
-    })();
-    if result.is_err() {
-        if let Some(cause) = exception_if(env, "java/io/IOException")? {
-            return Err(crate::user_exception::file_error(
-                env,
-                "org/broadinstitute/hellbender/exceptions/UserException",
-                format!("Could not write to output file {output}."),
-                &cause,
-                None,
-                site(100),
-            )?);
+    const fn requiresReads() -> bool {
+        true
+    }
+
+    fn onTraversalStart(&self, header: &SAMFileHeader) -> HtsResult<()> {
+        let output = &self.outputSampleNameFile;
+        let groups = header.getReadGroups();
+        if groups.is_empty() {
+            return Err(user_error(
+                "Bad input: The given bam input has no sample names.",
+            ));
         }
+        let mut seen = HashSet::with_capacity(groups.len());
+        let names = groups
+            .iter()
+            .map(|group| group.getSample())
+            .filter(|&name| seen.insert(name))
+            .collect::<Vec<_>>();
+        // Match the side effect of opening/truncating the file before mapping
+        // names. A missing SM and an empty string have different semantics.
+        let mut stream = output.getOutputStream("outputSampleNameFile")?;
+        let mut text = String::new();
+        for (i, name) in names.into_iter().enumerate() {
+            if i != 0 {
+                text.push('\n');
+            }
+            if self.urlEncode {
+                let name = name.ok_or_else(|| runtime("java.lang.NullPointerException"))?;
+                text.push_str(&urlEncode(name));
+            } else {
+                text.push_str(name.unwrap_or("null"));
+            }
+        }
+        stream
+            .write_all(text.as_bytes())
+            .and_then(|_| stream.flush())
+            .map_err(|_| user_error(format!("Could not write to output file {output}.")))
     }
-    result.map_err(|error| java_stack_trace::diagnostic(env, error, &CallerScope::frames()))
 }
 
+pub(crate) const COMMAND: HeaderCommand = HeaderCommand {
+    usage: ToolUsage::GetSampleName,
+    requiresReads: GetSampleName::requiresReads(),
+    extra: &[ArgumentSpec::new(URL_ENCODING_LONG_NAME, URL_ENCODING_SHORT_NAME, true, false)],
+    apply: |header, output, args| {
+        let tool = GetSampleName::new(output, args.get(URL_ENCODING_LONG_NAME) == Some("true"));
+        tool.onTraversalStart(header)?;
+        tool.traverse();
+        Ok(())
+    },
+};
+
+/// Keep the library's original Result interface without starting a separate worker.
 pub fn run(args: &[String]) -> Result<(), String> {
-    crate::read_runtime::with_header_jvm(|env| {
-        cli::execute_in_jvm(cli::ReadTool::SampleName, args.to_vec(), env)
-    })
-    .map_err(|e| e.1)
+    crate::read_walker_native::run_command("GetSampleName", args).map_err(|err| err.1)
+}
+
+pub(crate) fn run_os(argv: &[OsString]) -> ExitCode {
+    COMMAND.run_os(argv)
 }

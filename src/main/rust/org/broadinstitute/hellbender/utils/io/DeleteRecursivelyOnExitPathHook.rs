@@ -1,124 +1,111 @@
-//! Keep the extraction roots until JVM shutdown. The JDK owns the hook and
-//! paths, so cleanup also works after the native worker detaches.
+//! Ordered cleanup for temporary directory trees owned by one native command.
+//! The owning scope replaces a process-wide shutdown hook so one invocation
+//! cannot delete another command's temporary files.
 #![allow(non_snake_case)]
-use crate::{bucket_utils::unreflect, reference_types::HtsResult};
-use jni::{
-    objects::{AutoLocal, JObject},
-    JNIEnv,
+
+use crate::{
+    failure::{Failure, HtsResult},
+    train_variant_annotations_model::TemporaryFiles,
 };
+use ruhtsjdk::htsjdk::samtools::util::{Log, LogLevel};
+use std::{fs, io, path::Path};
 
-fn proxy<'j>(env: &mut JNIEnv<'j>, interface: &str, target: &JObject) -> HtsResult<JObject<'j>> {
-    let ty = env.find_class(interface)?;
-    Ok(env
-        .call_static_method(
-            "java/lang/invoke/MethodHandleProxies",
-            "asInterfaceInstance",
-            "(Ljava/lang/Class;Ljava/lang/invoke/MethodHandle;)Ljava/lang/Object;",
-            &[(&ty).into(), target.into()],
-        )?
-        .l()?)
+struct Directory<'a> {
+    path: &'a Path,
+    // Pin the original inode until cleanup. A freshly created directory at
+    // the same name must not inherit the original registration.
+    #[cfg(unix)]
+    original: fs::File,
+    #[cfg(not(unix))]
+    created: std::time::SystemTime,
 }
 
-fn bind<'j>(env: &mut JNIEnv<'j>, target: &JObject, receiver: &JObject) -> HtsResult<JObject<'j>> {
-    Ok(env
-        .call_method(
-            target,
-            "bindTo",
-            "(Ljava/lang/Object;)Ljava/lang/invoke/MethodHandle;",
-            &[receiver.into()],
-        )?
-        .l()?)
-}
-
-#[derive(Default)]
-pub(crate) struct DeleteRecursivelyOnExitPathHook<'j> {
-    paths: Option<AutoLocal<'j, JObject<'j>>>,
-}
-impl<'j> DeleteRecursivelyOnExitPathHook<'j> {
-    pub(crate) fn add(&mut self, env: &mut JNIEnv<'j>, path: &JObject) -> HtsResult<()> {
-        let paths = match &self.paths {
-            Some(p) => p,
-            None => {
-                let queue =
-                    env.new_object("java/util/concurrent/ConcurrentLinkedDeque", "()V", &[])?;
-                env.with_local_frame(64, |env| Self::register(env, &queue))?;
-                self.paths.insert(env.auto_local(queue))
-            }
+impl<'a> Directory<'a> {
+    fn ownedBy(owner: &'a TemporaryFiles) -> Option<Self> {
+        let path = owner.directory();
+        let metadata = path.symlink_metadata().ok()?;
+        if !metadata.is_dir() || path.file_name().is_none() {
+            return None;
+        }
+        let entry = Self {
+            path,
+            #[cfg(unix)]
+            original: fs::File::open(path).ok()?,
+            #[cfg(not(unix))]
+            created: metadata.created().ok()?,
         };
-        // Each createTempDirectory returns a fresh, distinct path.
-        env.call_method(
-            &**paths,
-            "addFirst",
-            "(Ljava/lang/Object;)V",
-            &[path.into()],
-        )?;
+        entry.matches(&metadata).then_some(entry)
+    }
+
+    fn matches(&self, metadata: &fs::Metadata) -> bool {
+        if !metadata.is_dir() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            self.original.metadata().is_ok_and(|original| {
+                original.dev() == metadata.dev() && original.ino() == metadata.ino()
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            metadata.created().is_ok_and(|created| created == self.created)
+        }
+    }
+
+    fn remove(&self) -> io::Result<()> {
+        let metadata = self.path.symlink_metadata()?;
+        if self.matches(&metadata) {
+            // Keep the original directory-only operation. Never follow a
+            // replacement root symlink or traverse symlinks in the tree.
+            fs::remove_dir_all(self.path)?;
+        }
         Ok(())
     }
-    fn register(env: &mut JNIEnv, queue: &JObject) -> HtsResult<()> {
-        let path = env.find_class("java/nio/file/Path")?;
-        let delete = unreflect(
-            env,
-            "htsjdk/samtools/util/IOUtil",
-            "recursiveDelete",
-            &[path],
-        )?;
-        // One failed deletion must not prevent the remaining roots from being visited.
-        let ex = env.find_class("java/lang/Exception")?;
-        let void = env
-            .get_static_field("java/lang/Void", "TYPE", "Ljava/lang/Class;")?
-            .l()?;
-        let ty = env
-            .call_static_method(
-                "java/lang/invoke/MethodType",
-                "methodType",
-                "(Ljava/lang/Class;Ljava/lang/Class;)Ljava/lang/invoke/MethodType;",
-                &[(&void).into(), (&ex).into()],
-            )?
-            .l()?;
-        let ignore = env
-            .call_static_method(
-                "java/lang/invoke/MethodHandles",
-                "empty",
-                "(Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
-                &[(&ty).into()],
-            )?
-            .l()?;
-        let safe = env
-            .call_static_method(
-                "java/lang/invoke/MethodHandles",
-                "catchException",
-                concat!(
-                    "(Ljava/lang/invoke/MethodHandle;Ljava/lang/Class;",
-                    "Ljava/lang/invoke/MethodHandle;)Ljava/lang/invoke/MethodHandle;"
-                ),
-                &[(&delete).into(), (&ex).into(), (&ignore).into()],
-            )?
-            .l()?;
-        let consumer = proxy(env, "java/util/function/Consumer", &safe)?;
-        let arg = env.find_class("java/util/function/Consumer")?;
-        let each = unreflect(env, "java/lang/Iterable", "forEach", &[arg])?;
-        let each = bind(env, &each, queue)?;
-        let target = bind(env, &each, &consumer)?;
-        let run = proxy(env, "java/lang/Runnable", &target)?;
-        let thread = env.new_object(
-            "java/lang/Thread",
-            "(Ljava/lang/Runnable;)V",
-            &[(&run).into()],
-        )?;
-        let runtime = env
-            .call_static_method(
-                "java/lang/Runtime",
-                "getRuntime",
-                "()Ljava/lang/Runtime;",
-                &[],
-            )?
-            .l()?;
-        env.call_method(
-            runtime,
-            "addShutdownHook",
-            "(Ljava/lang/Thread;)V",
-            &[(&thread).into()],
-        )?;
+}
+
+#[must_use = "Keep the guard until the last consumer of the registered directories exits"]
+pub(crate) struct DeleteRecursivelyOnExitPathHook<'a> {
+    paths: Option<Vec<Directory<'a>>>,
+}
+
+impl<'a> DeleteRecursivelyOnExitPathHook<'a> {
+    pub(crate) fn new() -> Self {
+        Self { paths: Some(Vec::new()) }
+    }
+
+    // Only accept an owner returned by exclusive directory creation. No
+    // caller-supplied output path or temporary-directory parent can be added.
+    pub(crate) fn add(&mut self, owner: &'a TemporaryFiles) -> HtsResult<()> {
+        let paths = self.paths.as_mut().ok_or_else(|| {
+            Failure(3, "java.lang.IllegalStateException: Shutdown in progress".into())
+        })?;
+        if !paths.iter().any(|entry| entry.path == owner.directory()) {
+            if let Some(entry) = Directory::ownedBy(owner) {
+                paths.push(entry);
+            }
+        }
         Ok(())
+    }
+
+    pub(crate) fn runHooks(&mut self) {
+        let Some(paths) = self.paths.take() else { return };
+        for entry in paths.into_iter().rev() {
+            if let Err(error) = entry.remove() {
+                if Log::isEnabled(LogLevel::DEBUG) {
+                    Log::getInstance("DeleteRecursivelyOnExitPathHook").debugWithThrowable(
+                        &error,
+                        [format!("Could not recursively delete {} during shutdown because we encountered the following exception:", entry.path.display())],
+                    );
+                }
+            }
+        }
+    }
+}
+
+impl Drop for DeleteRecursivelyOnExitPathHook<'_> {
+    fn drop(&mut self) {
+        self.runHooks();
     }
 }

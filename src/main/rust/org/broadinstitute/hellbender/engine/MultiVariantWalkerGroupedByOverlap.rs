@@ -2,11 +2,13 @@
 #![allow(non_snake_case)]
 use crate::{
     command_line_program_native::warnEnabled,
-    failure::{Failure, HtsResult},
-    multi_variant_data_source_native::{describe, MultiVariantDataSource},
+    failure::HtsResult,
+    multi_variant_data_source_native::describe,
+    multi_variant_walker_native::MultiVariantWalker,
+    progress_meter::ProgressMeter,
     queryname_sam::exception,
     simple_interval::SimpleInterval,
-    variant_walker_base_native::{enabled, VariantWalkerBase},
+    variant_walker_base_native::enabled,
 };
 use ruhtsjdk::htsjdk::variant::variantcontext::{Allele, VariantContext};
 use rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments;
@@ -27,26 +29,25 @@ pub(crate) struct MultiVariantWalkerGroupedByOverlap {
     currentVariants: Vec<NamedVariant>,
     lastCurrentVariantEnd: i32,
     referenceWindowPadding: i32,
+    hasReference: bool,
     ignoreReferenceBlocks: bool,
-    intervals: Vec<SimpleInterval>,
+    intervals: StartIntervals,
 }
 impl MultiVariantWalkerGroupedByOverlap {
     pub(crate) fn beforeTraverse(
         args: &ParsedArguments<'_>,
-        base: &VariantWalkerBase,
+        inputs: &MultiVariantWalker,
         referenceWindowPadding: i32,
-    ) -> Self {
-        Self {
+        hasReference: bool,
+    ) -> HtsResult<Self> {
+        Ok(Self {
             referenceWindowPadding,
+            hasReference,
             currentVariants: Vec::new(),
             lastCurrentVariantEnd: 0,
             ignoreReferenceBlocks: enabled(args, "ignore-reference-blocks", false),
-            intervals: if enabled(args, "ignore-variants-starting-outside-interval", false) {
-                base.getIntervals().to_vec()
-            } else {
-                Vec::new()
-            },
-        }
+            intervals: StartIntervals::beforeTraverse(args, inputs.getTraversalIntervals())?,
+        })
     }
 
     fn apply(&self, apply: &mut impl FnMut(&[NamedVariant]) -> HtsResult<()>) -> HtsResult<()> {
@@ -58,22 +59,26 @@ impl MultiVariantWalkerGroupedByOverlap {
                 "Reference window starts after the current interval",
             ));
         }
+        // ReferenceContext.setWindow is windowless for zero padding. It
+        // otherwise asks the reference for the contig length, even when
+        // there is a master dictionary for resolving traversal intervals.
+        if self.referenceWindowPadding != 0 && !self.hasReference {
+            return Err(exception(
+                "java.lang.NullPointerException",
+                r#"Cannot invoke "org.broadinstitute.hellbender.engine.ReferenceDataSource.getSequenceDictionary()" because "this.dataSource" is null"#,
+            ));
+        }
         apply(&self.currentVariants)
     }
 
     fn isWithinInterval(&self, vc: &VariantContext) -> bool {
-        self.intervals.is_empty()
-            || self.intervals.iter().any(|i| {
-                i.getContig() == vc.getContig()
-                    && i.getStart() <= vc.getStart()
-                    && i.getEnd() >= vc.getStart()
-            })
+        self.intervals.isWithinInterval(vc)
     }
 
     pub(crate) fn traverse(
         mut self,
-        inputs: &mut MultiVariantDataSource,
-        base: &mut VariantWalkerBase,
+        inputs: &mut MultiVariantWalker,
+        meter: &mut ProgressMeter<'_>,
         mut apply: impl FnMut(&[NamedVariant]) -> HtsResult<()>,
     ) -> HtsResult<()> {
         let names = inputs
@@ -81,11 +86,13 @@ impl MultiVariantWalkerGroupedByOverlap {
             .iter()
             .map(|s| Rc::<str>::from(s.as_str()))
             .collect::<Vec<_>>();
-        inputs.traverse(base, |vc, src| {
+        inputs.traverseNamedRecords(|index, src, vc| {
             if !self.isWithinInterval(&vc)
                 || (self.ignoreReferenceBlocks && vc.getAlternateAlleles()==[Allele::NON_REF_ALLELE])
             {
-                return Ok(());
+                // MultiVariantWalker increments its counter after every
+                // successful callback, including a skipped input record.
+                return meter.update(|| Ok(Some((vc.getContig().to_owned(), vc.getStart()))));
             }
             // The distance arguments do not expand the overlap group in 4.7.
             if self.currentVariants.first().is_some_and(|first| {
@@ -114,10 +121,13 @@ impl MultiVariantWalkerGroupedByOverlap {
             } else {
                 self.lastCurrentVariantEnd.max(vc.getEnd())
             };
-            let source = names.iter().find(|name| name.as_ref() == src).cloned()
-                .ok_or_else(|| Failure(3, "Unknown driving source".into()))?;
+            // The merge already supplies the exact input index. Do not
+            // re-scan the source names while buffering every record.
+            let source = Rc::clone(&names[index]);
             self.currentVariants.push(NamedVariant { source, variant:vc });
-            Ok(())
+            // Only materialize the label at the meter's time-check boundary.
+            meter.update(|| Ok(self.currentVariants.last()
+                .map(|record| (record.getContig().to_owned(), record.getStart()))))
         })?;
         self.afterTraverse(apply)
     }
@@ -137,7 +147,6 @@ impl MultiVariantWalkerGroupedByOverlap {
     }
 }
 
-#[cfg(all(feature = "jvm-free", feature = "bwa-index", feature = "gkl-bgzf", not(feature = "htsjdk-jni"), target_os = "linux", target_arch = "x86_64"))]
 mod bounds {
     use super::*;
     use crate::variant_walker_base_native::internal;
@@ -200,5 +209,4 @@ impl StartIntervals {
 }
 
 }
-#[cfg(all(feature = "jvm-free", feature = "bwa-index", feature = "gkl-bgzf", not(feature = "htsjdk-jni"), target_os = "linux", target_arch = "x86_64"))]
 pub(crate) use bounds::StartIntervals;

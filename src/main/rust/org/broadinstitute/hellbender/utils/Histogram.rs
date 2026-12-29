@@ -96,6 +96,12 @@ impl Histogram {
         Ok(())
     }
 
+    /// For h.add(h) the bin-size equality check always succeeds, even for
+    /// a NaN bin size. The same backing list supplies both operands.
+    pub fn addSelf(&mut self) {
+        self.dataList.addSelf();
+    }
+
     pub fn get(&self, d: f64) -> HtsResult<Option<i32>> {
         let bin = self.getBinnedValue(d);
         if !Self::isValidBinKey(bin) {

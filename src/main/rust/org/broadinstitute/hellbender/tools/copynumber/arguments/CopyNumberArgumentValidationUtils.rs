@@ -1,8 +1,4 @@
 //! Dictionary, strict sort order and overlap checks for copy-number records.
-#![allow(non_snake_case)]
-#[cfg(feature = "htsjdk-jni")]
-use crate::reference_types::{Failure, HtsResult};
-#[cfg(feature = "jvm-free")]
 use crate::failure::{Failure, HtsResult};
 use crate::simple_interval::Locatable;
 use std::collections::HashMap;
@@ -11,7 +7,6 @@ pub(crate) fn illegalArgument(message: impl std::fmt::Display) -> Failure {
     Failure(3, format!("java.lang.IllegalArgumentException: {message}"))
 }
 
-#[cfg(feature = "jvm-free")]
 pub(crate) fn getValidatedMetadata<'a, M: PartialEq + 'a>(
     metadata: impl IntoIterator<Item = Option<&'a M>>,
 ) -> HtsResult<&'a M> {
@@ -24,7 +19,6 @@ pub(crate) fn getValidatedMetadata<'a, M: PartialEq + 'a>(
     Ok(first)
 }
 
-#[cfg(feature = "jvm-free")]
 pub(crate) fn validateInputs<'a>(inputs: impl IntoIterator<Item = &'a str>) -> HtsResult<()> {
     use crate::variant_walker::native::user;
     use ruhtsjdk::htsjdk::samtools::util::IOUtil;
@@ -48,7 +42,6 @@ pub(crate) fn validateInputs<'a>(inputs: impl IntoIterator<Item = &'a str>) -> H
     Ok(())
 }
 
-#[cfg(feature = "jvm-free")]
 pub(crate) fn validateAndPrepareOutputDirectories(dirs: &[&std::path::Path]) -> HtsResult<()> {
     use crate::variant_walker::native::user;
     use ruhtsjdk::htsjdk::samtools::util::IOUtil;
@@ -78,7 +71,6 @@ pub(crate) fn validateAndPrepareOutputDirectories(dirs: &[&std::path::Path]) -> 
     Ok(())
 }
 
-#[cfg(feature = "jvm-free")]
 pub(crate) fn getCanonicalPath(file: &std::path::Path) -> HtsResult<String> {
     use crate::variant_walker::native::user;
     use std::path::Component;
@@ -103,7 +95,6 @@ pub(crate) fn getCanonicalPath(file: &std::path::Path) -> HtsResult<String> {
 
 /// GATK appends the prefix as text after the output directory's separator.
 /// Joining it as a path would discard the directory for a leading slash.
-#[cfg(feature = "jvm-free")]
 pub(crate) fn getCanonicalOutputPath(
     directory: &std::path::Path,
     prefix: &str,
@@ -119,7 +110,6 @@ pub(crate) fn getCanonicalOutputPath(
     getCanonicalPath(std::path::Path::new(&path))
 }
 
-#[cfg(feature = "jvm-free")]
 pub(crate) fn integer(
     args: &rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments,
     name: &str, default: i32,
@@ -131,7 +121,6 @@ pub(crate) fn integer(
     )))
 }
 
-#[cfg(feature = "jvm-free")]
 pub(crate) fn validateIntervalArgumentCollection(
     set: &str, exclusion_padding: i32, padding: i32, merging: &str,
 ) -> HtsResult<()> {
@@ -150,7 +139,6 @@ pub(crate) fn validateIntervalArgumentCollection(
     Ok(())
 }
 
-#[cfg(feature = "jvm-free")]
 pub(crate) fn validateOutputFiles(files: &[&std::path::Path]) -> HtsResult<()> {
     use ruhtsjdk::htsjdk::samtools::util::IOUtil;
 
@@ -182,19 +170,9 @@ pub(crate) fn validateIntervals<T: Locatable>(
     contigs: &HashMap<String, (i32, i32)>,
     trace: bool,
 ) -> HtsResult<()> {
-    #[cfg(feature = "jvm-free")]
     let failure = |message: &str, _line| {
         let _ = trace;
         illegalArgument(message)
-    };
-    #[cfg(feature = "htsjdk-jni")]
-    let failure = |message: &str, line| {
-        let e = illegalArgument(message);
-        if trace {
-            crate::java_stack_trace::Site::new("org.broadinstitute.hellbender.tools.copynumber.arguments.CopyNumberArgumentValidationUtils","validateIntervals","CopyNumberArgumentValidationUtils.java",line).native(e)
-        } else {
-            e
-        }
     };
     if intervals.iter().any(|i| {
         let Some(&(index, length)) = i.getContig().and_then(|name| contigs.get(name)) else { return true };
@@ -224,7 +202,6 @@ pub(crate) fn validateIntervals<T: Locatable>(
     Ok(())
 }
 
-#[cfg(feature="jvm-free")]
 pub(crate) fn resolveIntervals(
     path:&std::path::Path,
     args:Option<&rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments>,
@@ -247,7 +224,6 @@ pub(crate) fn resolveIntervals(
     Ok((first,selected))
 }
 
-#[cfg(feature="jvm-free")]
 pub(crate) fn withGermlineScript(
     tmp:Option<&str>,
     name:&str,

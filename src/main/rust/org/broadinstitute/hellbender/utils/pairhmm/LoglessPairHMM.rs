@@ -1,116 +1,119 @@
-//! Linear-space probabilities for the LOGLESS_CACHING PairHMM.
+//! Scalar LOGLESS_CACHING scores for the ordinary GATK PairHMM. The Java
+//! matrix dispatcher passes recacheReadValues=true for every pair, so it
+//! never consumes the prefix index computed for the next haplotype.
 #![allow(non_snake_case)]
-use super::{model::ProbabilityTable, Log10Math, Qualities};
-use crate::reference_types::{Failure, HtsResult};
+pub use crate::n2_memory_pairhmm::{Likelihood, Read};
+use crate::{
+    failure::HtsResult,
+    n2_memory_pairhmm::{checked, N2MemoryPairHMM, State},
+    pairhmm_model_native::qualToErrorProb,
+    qual_quantizer::log10,
+    queryname_sam::exception,
+};
 
-const INITIAL_CONDITION: f64 = f64::from_bits(2043u64 << 52); // 2^1020, exactly representable.
+const INITIAL_CONDITION: f64 = f64::from_bits(2043u64 << 52);
 const TRISTATE_CORRECTION: f64 = 3.0;
 
-#[derive(Default, Clone, Copy)]
-struct Cell {
-    matched: f64,
-    inserted: f64,
-    deleted: f64,
+pub struct LoglessPairHMM {
+    memory: N2MemoryPairHMM,
+    initialConditionLog10: f64,
 }
-
-pub struct LoglessPairHMM<'vm> {
-    math: Log10Math<'vm>,
-    initialLog10: f64,
-    table: ProbabilityTable,
+impl Default for LoglessPairHMM {
+    fn default() -> Self {
+        Self {
+            memory: N2MemoryPairHMM::default(),
+            initialConditionLog10: log10(INITIAL_CONDITION),
+        }
+    }
 }
+impl LoglessPairHMM {
+    pub fn initialize(&mut self, readMaxLength: i32, haplotypeMaxLength: i32) -> HtsResult<()> {
+        self.memory.initialize(readMaxLength, haplotypeMaxLength)
+    }
+    pub fn doNotUseTristateCorrection(&mut self) {
+        self.memory.doNotUseTristateCorrection();
+    }
 
-impl<'vm> LoglessPairHMM<'vm> {
-    pub(crate) fn new(math: Log10Math<'vm>) -> HtsResult<Self> {
-        let initialLog10 = math.ops.log10(INITIAL_CONDITION);
-        let table = ProbabilityTable::new(&math);
-        math.ops.check().map_err(|m| Failure(3, m.into()))?;
-        Ok(Self {
-            math,
-            initialLog10,
-            table,
+    /// Fresh calculation with hapStartIndex zero.
+    pub fn subComputeReadLikelihoodGivenHaplotypeLog10(
+        &mut self,
+        haplotypeBases: &[u8],
+        read: Read<'_>,
+    ) -> HtsResult<Likelihood> {
+        self.memory.validateInput(haplotypeBases.len(), read)?;
+        self.score(haplotypeBases, read)
+    }
+
+    fn score(&mut self, haplotypeBases: &[u8], read: Read<'_>) -> HtsResult<Likelihood> {
+        let m = &mut self.memory;
+        m.prepareTransitions(read, true)?;
+        let cols = haplotypeBases.len();
+        let row = &mut m.row[..=cols];
+        row.fill(State {
+            deleted: INITIAL_CONDITION / cols as f64,
+            ..State::default()
+        });
+        let divisor = if m.doNotUseTristateCorrection {
+            1.0
+        } else {
+            TRISTATE_CORRECTION
+        };
+        for (i, &x) in read.bases.iter().enumerate() {
+            let t = m.transition[i];
+            let error = if cols == 0 {
+                continue;
+            } else {
+                qualToErrorProb(read.quals[i])?
+            };
+            let priors = [error / divisor, 1.0 - error];
+            let mut diag = std::mem::take(&mut row[0]);
+            let mut left = State::default();
+            for (slot, &y) in row[1..].iter_mut().zip(haplotypeBases) {
+                let prior = priors[usize::from((x == y) | (x == b'N') | (y == b'N'))];
+                let above = *slot;
+                let matched = prior
+                    * (diag.matched * t.matchToMatch
+                        + diag.inserted * t.indelToMatch
+                        + diag.deleted * t.indelToMatch);
+                let inserted =
+                    above.matched * t.matchToInsertion + above.inserted * t.insertionToInsertion;
+                let deleted =
+                    left.matched * t.matchToDeletion + left.deleted * t.deletionToDeletion;
+                diag = above;
+                left = State {
+                    matched,
+                    inserted,
+                    deleted,
+                };
+                *slot = left;
+            }
+        }
+        let mut finalSumProbabilities = 0.0;
+        for cell in &row[1..] {
+            finalSumProbabilities += cell.matched + cell.inserted;
+        }
+        Ok(Likelihood {
+            finalSumProbabilities,
+            log10Likelihood: log10(finalSumProbabilities) - self.initialConditionLog10,
         })
     }
 
-    /// PairHMM.computeLog10Likelihoods in 4.7.0.0 passes a constant true
-    /// recacheReadValues for every allele. Thus column zero starts every
-    /// comparison, and only the preceding row must survive the update.
-    pub(crate) fn scorer(
-        &self,
-    ) -> impl FnMut(&[u8], &[u8], Qualities<'_>) -> HtsResult<f64> + use<'_, 'vm> {
-        let mut row = Vec::new();
-        move |hap, read, q| self.subComputeReadLikelihoodGivenHaplotypeLog10(hap, read, q, &mut row)
-    }
-
-    fn subComputeReadLikelihoodGivenHaplotypeLog10(
-        &self,
-        haplotype: &[u8],
-        read: &[u8],
-        q: Qualities<'_>,
-        row: &mut Vec<Cell>,
+    pub fn computeReadLikelihoodGivenHaplotypeLog10(
+        &mut self,
+        haplotypeBases: &[u8],
+        read: Read<'_>,
+        nextHaplotypeBases: Option<&[u8]>,
     ) -> HtsResult<f64> {
-        if haplotype.is_empty() {
-            return Err(Failure(
-                3,
-                "java.lang.IllegalArgumentException: haplotypeMaxLength must be > 0 but got 0"
-                    .into(),
+        self.memory.validateInput(haplotypeBases.len(), read)?;
+        // The look-ahead's only observable effect in the uncached path is
+        // findFirstPositionWhereHaplotypesDiffer rejecting two empty arrays.
+        if haplotypeBases.is_empty() && nextHaplotypeBases.is_some_and(<[u8]>::is_empty) {
+            return Err(exception(
+                "java.lang.IllegalArgumentException",
+                "Haplotype1 is bad []",
             ));
         }
-        if [q.base, q.insertion, q.deletion, q.gap_continuation]
-            .iter()
-            .any(|s| s.len() != read.len())
-        {
-            return Err(Failure(
-                3,
-                "java.lang.IllegalArgumentException: quality array length differs from read length"
-                    .into(),
-            ));
-        }
-        row.clear();
-        row.resize(
-            haplotype.len() + 1,
-            Cell {
-                deleted: INITIAL_CONDITION / haplotype.len() as f64,
-                ..Cell::default()
-            },
-        );
-        for (i, &x) in read.iter().enumerate() {
-            let t = self.table.qualToTransProbs(
-                q.insertion[i],
-                q.deletion[i],
-                q.gap_continuation[i],
-            )?;
-            let error = self.table.qualToErrorProb(q.base[i])?;
-            let mut diagonal = row[0];
-            row[0] = Cell::default();
-            for (j, &y) in haplotype.iter().enumerate() {
-                let prior = if x == y || x == b'N' || y == b'N' {
-                    1.0 - error
-                } else {
-                    error / TRISTATE_CORRECTION
-                };
-                let above = row[j + 1];
-                let left = row[j];
-                row[j + 1] = Cell {
-                    matched: prior
-                        * (diagonal.matched * t.stay_matched
-                            + diagonal.inserted * t.gap_close
-                            + diagonal.deleted * t.gap_close),
-                    inserted: above.matched * t.insertion_open + above.inserted * t.gap_extend,
-                    deleted: left.matched * t.deletion_open + left.deleted * t.gap_extend,
-                };
-                diagonal = above;
-            }
-        }
-        let mut sum = 0.0;
-        for cell in &row[1..] {
-            sum += cell.matched + cell.inserted;
-        }
-        let value = self.math.ops.log10(sum) - self.initialLog10;
-        self.math.ops.check().map_err(|m| Failure(3, m.into()))?;
-        if value <= 0.0 {
-            Ok(value)
-        } else {
-            Err(Failure(3,format!("java.lang.IllegalStateException: PairHMM Log Probability cannot be greater than 0: haplotype: {}, read: {}, result: {:.6}, PairHMM: LoglessPairHMM",String::from_utf8_lossy(haplotype),String::from_utf8_lossy(read),value)))
-        }
+        let value = self.score(haplotypeBases, read)?.log10Likelihood;
+        checked(value, haplotypeBases, read, "LoglessPairHMM")
     }
 }

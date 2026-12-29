@@ -1,34 +1,25 @@
-//! DRAGEN extended XQ mapping qualities and their piecewise phred transform.
+//! Apply DRAGEN's optional XQ tag without modifying the source SAM record.
 #![allow(non_snake_case)]
 use crate::{
-    allele_list::invalid,
-    gatk_exception::GATKException,
-    reference_types::{text, Failure, HtsResult},
-    sam_record_read::Attributes,
+    failure::HtsResult,
+    queryname_sam::{exception, sam_error},
 };
-use jni::{objects::JObject, JNIEnv};
-
-pub const EXTENDED_MAPPING_QUALITY_READ_TAG: &str = "XQ";
-
-fn message(env: &mut JNIEnv, prefix: &str, val: i32, suffix: &str) -> HtsResult<String> {
-    let start = env.new_string(prefix)?;
-    let b = env.new_object(
-        "java/lang/StringBuilder",
-        "(Ljava/lang/String;)V",
-        &[(&start).into()],
-    )?;
-    env.call_method(&b, "append", "(I)Ljava/lang/StringBuilder;", &[val.into()])?;
-    let end = env.new_string(suffix)?;
-    env.call_method(
-        &b,
-        "append",
-        "(Ljava/lang/String;)Ljava/lang/StringBuilder;",
-        &[(&end).into()],
-    )?;
-    text(env, &b, "toString")
+use ruhtsjdk::htsjdk::samtools::SAMRecord;
+pub(crate) fn apply(read: &SAMRecord) -> HtsResult<i32> {
+    let quality = read
+        .getIntegerAttribute("XQ")
+        .map_err(|e| sam_error(e.into()))?
+        .unwrap_or_else(|| read.getMappingQuality());
+    if !(0..=255).contains(&quality) {
+        return Err(exception(
+            "java.lang.IllegalArgumentException",
+            format!("mapping quality must be >= 0 and <= 255 \nMappingQuality: {quality}"),
+        ));
+    }
+    Ok(quality)
 }
 
-pub fn mapMappingQualityToPhredLikelihoodScore(env: &mut JNIEnv, val: i32) -> HtsResult<f64> {
+pub fn mapMappingQualityToPhredLikelihoodScore(val: i32) -> HtsResult<f64> {
     const X: [i32; 6] = [0, 30, 60, 100, 200, 256];
     const Y: [i32; 6] = [0, 30, 40, 45, 50, 50];
     for i in 1..X.len() {
@@ -37,30 +28,7 @@ pub fn mapMappingQualityToPhredLikelihoodScore(env: &mut JNIEnv, val: i32) -> Ht
             return Ok(Y[i - 1] as f64 + xfactor * (Y[i] - Y[i - 1]) as f64);
         }
     }
-    Err(GATKException::new(message(
-        env,
-        "Something went wrong trying to map an an invalid XQ tag '",
-        val,
-        "' val must fall between 0 and 250",
-    )?)
-    .into_failure())
-}
-
-pub fn apply<'r, 'j>(env: &mut JNIEnv, read: &'r JObject<'j>) -> HtsResult<&'r JObject<'j>> {
-    let mut attributes = Attributes::new(env, read);
-    if attributes.hasAttribute(Some(EXTENDED_MAPPING_QUALITY_READ_TAG))? {
-        let mq = attributes
-            .getAttributeAsInteger(EXTENDED_MAPPING_QUALITY_READ_TAG)?
-            .ok_or_else(|| Failure(3, "java.lang.NullPointerException".into()))?;
-        if !(0..=255).contains(&mq) {
-            return Err(invalid(message(
-                env,
-                "mapping quality must be >= 0 and <= 255 \nMappingQuality: ",
-                mq,
-                "",
-            )?));
-        }
-        env.call_method(read, "setMappingQuality", "(I)V", &[mq.into()])?;
-    }
-    Ok(read)
+    Err(crate::failure::Failure(3,format!(
+        "org.broadinstitute.hellbender.exceptions.GATKException: Something went wrong trying to map an an invalid XQ tag '{val}' val must fall between 0 and 250"
+    )))
 }

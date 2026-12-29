@@ -17,7 +17,6 @@ pub fn areAllelesArtifacts(maximumOrDefault: f64, minAf: f64) -> bool {
     maximumOrDefault < minAf
 }
 
-#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
 pub mod native {
     use crate::mutect2_filtering_engine_native::Mutect2FilteringEngine as Engine;
     use crate::{

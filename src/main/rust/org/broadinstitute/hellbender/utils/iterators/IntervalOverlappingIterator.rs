@@ -1,211 +1,157 @@
-//! IntervalOverlappingIterator for the ordered, nonempty pileups supplied by LIBS.
-//! next() advances the source before returning the saved pileup. Reservoir
-//! selection and the consuming walker can draw from the same random stream.
+//! Walk two sorted streams, retaining one input item and the current interval.
 #![allow(non_snake_case)]
+
 use crate::{
-    alignment_context_iterator_builder::site as builder, interval_utils::compareLocatables,
-    java_stack_trace::Site, reference_types::Failure, simple_interval::SimpleInterval,
+    close_at_end_iterator::Cursor,
+    failure::{Failure, HtsResult},
+    simple_interval::{Locatable, SimpleInterval},
 };
-use crate::{
-    alignment_state_machine::AlignmentStateMachine, gatk_tool::TraversalBounds,
-    locus_iterator_by_state::LocusRead, read_pileup::ReadPileup, reference_types::HtsResult,
-};
-use jni::{
-    objects::{GlobalRef, JObject},
-    JNIEnv,
-};
-use std::collections::HashMap;
+use ruhtsjdk::htsjdk::samtools::SAMSequenceDictionary;
+use std::cmp::Ordering;
 
-fn site(method: &'static str, line: i32) -> Site {
-    Site::new(
-        "org.broadinstitute.hellbender.utils.iterators.IntervalOverlappingIterator",
-        method,
-        "IntervalOverlappingIterator.java",
-        line,
-    )
-}
-fn constructionError(error: Failure, line: i32) -> Failure {
-    let e = site("<init>", line).native(error);
-    builder("build", 71).native(builder("createAlignmentContextIterator", 120).native(e))
+/// NoProgress is distinct from a Java exception. The original loop cannot
+/// advance when the current names differ but both dictionary indices and
+/// both coordinates are equal. Do not reject aliases before reaching a tie.
+#[derive(Debug)]
+pub enum IterationError {
+    Failure(Failure),
+    NoProgress,
 }
 
-enum Selection {
-    // The CLI resolves and merges traversal bounds before constructing LIBS.
-    Resolved {
-        ranges: HashMap<String, Vec<(i32, i32)>>,
-        lastContig: Option<String>,
-    },
-    // The builder also accepts an unfiltered stream. Keep its input order and
-    // only validate contigs when a nonoverlapping context reaches comparison.
-    Ordered {
-        intervals: std::vec::IntoIter<SimpleInterval>,
-        dictionary: GlobalRef,
-    },
+impl From<Failure> for IterationError {
+    fn from(error: Failure) -> Self {
+        Self::Failure(error)
+    }
 }
 
-pub(crate) struct IntervalOverlappingIterator {
-    selection: Selection,
-    next: Vec<AlignmentStateMachine>,
-    pub(crate) exhausted: bool,
-    pub(crate) skipping: bool,
+pub struct IntervalOverlappingIterator<'a, I: Cursor> {
+    iterator: I,
+    intervals: std::slice::Iter<'a, SimpleInterval>,
+    currentInterval: Option<&'a SimpleInterval>,
+    dictionary: &'a SAMSequenceDictionary,
+    next: Option<I::Item>,
 }
 
-impl IntervalOverlappingIterator {
-    pub(crate) fn new((ranges, _): &TraversalBounds) -> Self {
-        let mut grouped: HashMap<String, Vec<(i32, i32)>> = HashMap::new();
-        for (c, l, r) in ranges {
-            grouped.entry(c.clone()).or_default().push((*l, *r));
-        }
-        for intervals in grouped.values_mut() {
-            intervals.sort_unstable();
-            let mut end = i32::MIN;
-            for (_, r) in intervals {
-                end = end.max(*r);
-                *r = end;
-            }
-        }
-        Self {
-            selection: Selection::Resolved {
-                ranges: grouped,
-                lastContig: ranges.last().map(|(c, _, _)| c.clone()),
-            },
-            next: Vec::new(),
-            exhausted: false,
-            skipping: false,
-        }
+fn invalid(message: &str) -> Failure {
+    Failure(3, format!("java.lang.IllegalArgumentException: {message}"))
+}
+
+impl<'a, I: Cursor> IntervalOverlappingIterator<'a, I>
+where
+    I::Item: Locatable,
+{
+    pub fn new(
+        iterator: I,
+        intervals: &'a [SimpleInterval],
+        dictionary: &'a SAMSequenceDictionary,
+    ) -> Result<Self, IterationError> {
+        Self::newChecked(Some(iterator), Some(intervals), Some(dictionary))
     }
-    pub(crate) fn fromIntervals(
-        env: &mut JNIEnv,
-        header: &JObject,
-        intervals: Vec<SimpleInterval>,
-    ) -> HtsResult<Self> {
-        let dictionary = crate::instance_method::invoke!(
-            env,
-            header,
-            "getSequenceDictionary",
-            "()Lhtsjdk/samtools/SAMSequenceDictionary;",
-            &[]
-        )?
-        .l()?;
-        let dictionary = env.auto_local(dictionary);
-        if intervals.is_empty() {
-            let error = Failure(
-                3,
-                concat!(
-                    "java.lang.IllegalArgumentException: The collection is empty: ",
-                    "collection must not be null or empty."
-                )
-                .into(),
-            );
-            let non_empty = |line| {
-                Site::new(
-                    "org.broadinstitute.hellbender.utils.Utils",
-                    "nonEmpty",
-                    "Utils.java",
-                    line,
-                )
-            };
-            return Err(constructionError(
-                non_empty(726).native(non_empty(674).native(error)),
-                46,
-            ));
-        }
-        Ok(Self {
-            selection: Selection::Ordered {
-                intervals: intervals.into_iter(),
-                dictionary: env.new_global_ref(&dictionary)?,
-            },
-            next: Vec::new(),
-            exhausted: false,
-            skipping: false,
-        })
-    }
-    pub(crate) fn hasNext(&self) -> bool {
-        !self.next.is_empty()
-    }
-    pub(crate) fn advance(
-        &mut self,
-        env: &mut JNIEnv,
-        pileup: &mut Vec<AlignmentStateMachine>,
-        apply: &mut impl FnMut(&mut JNIEnv, &str, i32, &ReadPileup<LocusRead>) -> HtsResult<()>,
-    ) -> HtsResult<()> {
-        let Some(first) = pileup.first() else {
-            return Ok(());
-        };
-        let contig = first.getContig();
-        let pos = first.getGenomePosition();
-        match &mut self.selection {
-            Selection::Resolved { ranges, lastContig } => {
-                let ranges = ranges.get(contig).map_or(&[][..], Vec::as_slice);
-                let i = ranges.partition_point(|(left, _)| *left <= pos);
-                self.skipping = i == 0 || ranges[i - 1].1 < pos;
-                self.exhausted = self.skipping
-                    && lastContig.as_deref() == Some(contig)
-                    && ranges.last().is_some_and(|&(_, end)| pos > end);
-            }
-            Selection::Ordered {
-                intervals,
-                dictionary,
-            } => {
-                self.skipping = true;
-                while let Some(current) = intervals.as_slice().first() {
-                    if current.getContig() == contig
-                        && (current.getStart()..=current.getEnd()).contains(&pos)
-                    {
-                        self.skipping = false;
-                        break;
-                    }
-                    let comparison =
-                        compareLocatables(env, current, (contig, pos, pos), dictionary.as_obj())
-                            .map_err(|e| {
-                                let err = site("advance", 82).native(e);
-                                if self.next.is_empty() {
-                                    constructionError(err, 52)
-                                } else {
-                                    site("next", 19).native(site("next", 66).native(err))
-                                }
-                            })?;
-                    if !comparison.is_lt() {
-                        break;
-                    }
-                    intervals.next();
-                }
-                self.exhausted = intervals.len() == 0;
-            }
-        }
-        if self.skipping {
-            if self.exhausted {
-                self.deliver(env, apply)?;
-            }
-            pileup.clear();
-            return Ok(());
-        }
-        self.deliver(env, apply)?;
-        std::mem::swap(&mut self.next, pileup);
-        Ok(())
-    }
-    pub(crate) fn deliver(
-        &mut self,
-        env: &mut JNIEnv,
-        apply: &mut impl FnMut(&mut JNIEnv, &str, i32, &ReadPileup<LocusRead>) -> HtsResult<()>,
-    ) -> HtsResult<()> {
-        let Some(first) = self.next.first() else {
-            return Ok(());
-        };
-        let elements = self
-            .next
-            .iter()
-            .map(AlignmentStateMachine::pileupAtCursor)
-            .collect::<Vec<_>>();
-        env.with_local_frame(32, |env| {
-            apply(
-                env,
-                first.getContig(),
-                first.getGenomePosition(),
-                &ReadPileup::new(&elements),
-            )
+
+    pub fn newChecked(
+        iterator: Option<I>,
+        intervals: Option<&'a [SimpleInterval]>,
+        dictionary: Option<&'a SAMSequenceDictionary>,
+    ) -> Result<Self, IterationError> {
+        let missing = || invalid("Null object is not allowed here.");
+        let iterator = iterator.ok_or_else(missing)?;
+        let mut intervals = intervals.ok_or_else(|| {
+            invalid("The collection is null: collection must not be null or empty.")
+        })?.iter();
+        let first = intervals.next().ok_or_else(|| {
+            invalid("The collection is empty: collection must not be null or empty.")
         })?;
-        self.next.clear();
+        let dictionary = dictionary.ok_or_else(missing)?;
+        let mut result = Self {
+            iterator,
+            intervals,
+            currentInterval: Some(first),
+            dictionary,
+            next: None,
+        };
+        let _ = result.advance()?;
+        Ok(result)
+    }
+
+    pub fn hasNext(&self) -> bool {
+        self.next.is_some()
+    }
+
+    pub fn next(&mut self) -> Result<I::Item, IterationError> {
+        if !Self::hasNext(self) {
+            return Err(Failure(3, "java.util.NoSuchElementException".into()).into());
+        }
+        Ok(self.advance()?.expect("prefetched item"))
+    }
+
+    // The Java class inherits both methods directly from Iterator.
+    pub fn remove(&mut self) -> Result<(), IterationError> {
+        Err(Failure(3, "java.lang.UnsupportedOperationException: remove".into()).into())
+    }
+
+    pub fn forEachRemaining(
+        &mut self,
+        mut action: impl FnMut(I::Item) -> HtsResult<()>,
+    ) -> Result<(), IterationError> {
+        while self.hasNext() {
+            // next() finishes prefetching before calling the consumer.
+            // A failed consumer must not exhaust the remaining input.
+            action(self.next()?)?;
+        }
         Ok(())
+    }
+
+    fn read(iterator: &mut I) -> HtsResult<Option<I::Item>> {
+        if iterator.hasNext()? {
+            iterator.next().map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn advance(&mut self) -> Result<Option<I::Item>, IterationError> {
+        // Advance the input only once for an item spanning several intervals.
+        // Replace the previous item only after the first read succeeds.
+        let previous = std::mem::replace(&mut self.next, Self::read(&mut self.iterator)?);
+        while let (Some(interval), Some(item)) = (self.currentInterval, self.next.as_ref()) {
+            if interval.overlaps(Some(item)) {
+                return Ok(previous);
+            }
+            // IntervalUtils.compareLocatables consults the dictionary only
+            // when overlaps failed, even if a contig is unknown.
+            let first = self.dictionary.getSequenceIndex(interval.getContig());
+            let second = self.dictionary.getSequenceIndex(item.getContig());
+            if first == -1 || second == -1 {
+                return Err(invalid(
+                    "Can't do comparison because Locatables' contigs not found in sequence dictionary",
+                ).into());
+            }
+            match first.cmp(&second)
+                .then_with(|| interval.getStart().cmp(&item.getStart()))
+                .then_with(|| interval.getEnd().cmp(&item.getEnd()))
+            {
+                Ordering::Less => self.currentInterval = self.intervals.next(),
+                Ordering::Greater => self.next = Self::read(&mut self.iterator)?,
+                // Equal endpoints under different aliases can compare equal
+                // without overlapping. Neither input could advance in that case.
+                Ordering::Equal => {
+                    self.next = None;
+                    return Err(IterationError::NoProgress);
+                }
+            }
+        }
+        self.next = None;
+        Ok(previous)
+    }
+}
+
+impl<I: Cursor> Iterator for IntervalOverlappingIterator<'_, I>
+where
+    I::Item: Locatable,
+{
+    type Item = Result<I::Item, IterationError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        IntervalOverlappingIterator::hasNext(self).then(|| IntervalOverlappingIterator::next(self))
     }
 }

@@ -3,17 +3,17 @@
 #![allow(non_snake_case)]
 use crate::{
     failure::{Failure, HtsResult},
-    gatk_tool_native::{createHeaderMerger, initialize_reference, load_master_for_reads, InputHeaders},
+    gatk_path::GATKPath,
+    gatk_tool_native::{createHeaderMerger, initialize_reference, InputHeaders},
     main_program::ToolUsage,
-    queryname_sam::scalarGATKPath,
-    read_walker_native::ARGS,
-    required_interval_argument_collection::ReadIntervalOptions,
+    read_walker_native::{bindReadPaths, sam::ReadToolOptions, ReadArguments, ARGS, SEQUENCE_DICTIONARY},
+    reference_input_argument_collection::ReferenceInputArgumentCollection,
 };
 use ruhtsjdk::htsjdk::{
-    io::{HtsPath, IOPath},
+    io::IOPath,
     samtools::{
-        util::IOUtil, SAMFileHeader, SAMSequenceDictionary, SAMSequenceRecord, SamInputResource,
-        SamReader, SamReaderFactory, SamReaderFactoryOption, ValidationStringency,
+        SAMFileHeader, SAMSequenceDictionary, SAMSequenceRecord, SamFiles,
+        SamReader, SamReaderFactory, SamReaderFactoryOption,
     },
 };
 use rupicard_barclay::argparser::command_line_argument_parser::{
@@ -31,16 +31,21 @@ fn runtime(reason: impl Display) -> Failure {
 /// Barclay treats an untagged scalar "null" as an explicitly set null
 /// object. Defer dereferencing the output until the command starts writing.
 pub(crate) struct HeaderOutput<'a> {
-    raw: Option<&'a str>,
-    tag: Option<&'a str>,
+    path: Option<crate::gatk_path::GATKPath<'a>>,
 }
 
 impl HeaderOutput<'_> {
     pub(crate) fn getOutputStream(&self, field: &str) -> HtsResult<Box<dyn Write + Send>> {
-        let raw = self.raw.ok_or_else(|| runtime(format!(
+        let spec = self.path.as_ref().ok_or_else(|| runtime(format!(
             r#"java.lang.NullPointerException: Cannot invoke "org.broadinstitute.hellbender.engine.GATKPath.getOutputStream()" because "this.{field}" is null"#
         )))?;
-        let path = HtsPath::new(raw).map_err(user_error)?;
+        let path = spec.asHtsPath();
+        // GATKPath.getOutputStream checks isPath before the provider opens
+        // the file. A failed conversion is a user error, while an open error
+        // still carries the original runtime exception and nested NIO cause.
+        if !path.isPath() {
+            return Err(user_error(path.getToPathFailureReason()));
+        }
         path.getOutputStream().map_err(|e| {
             use std::{error::Error, io::{Error as IoError, ErrorKind}};
 
@@ -71,9 +76,10 @@ impl HeaderOutput<'_> {
 
 impl Display for HeaderOutput<'_> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        out.write_str(self.raw.unwrap_or("null"))?;
-        if let Some(tag) = self.tag { write!(out, ":{tag}")?; }
-        Ok(())
+        match &self.path {
+            Some(path) => Display::fmt(path, out),
+            None => out.write_str("null"),
+        }
     }
 }
 
@@ -85,53 +91,53 @@ pub(crate) struct HeaderCommand {
 }
 
 fn run(args: &ParsedArguments<'_>, command: &HeaderCommand) -> HtsResult<()> {
+    use crate::read_walker_native::{filter_options::native::validateWalkerPlugins, library};
     let usage = command.usage;
-    let output = HeaderOutput {
-        raw: scalarGATKPath(args, "output"),
-        tag: args.tags("output").first().and_then(Option::as_deref),
+    let arguments = bindReadPaths(args, || {
+        let path = GATKPath::fromArguments(args, "output")?;
+        Ok(HeaderOutput { path })
+    }).inspect_err(|_| usage.print_parse_error_usage())?;
+    // GATKTool registers the read filter descriptor for both commands.
+    // Neither traversal calls makeReadFilter: bind and resolve arguments,
+    // but do not set headers on delegates or consume any records.
+    let filters = library::has_header_arguments(args);
+    if filters {
+        library::validate_bound_header_arguments(args)
+            .and_then(|_| validateWalkerPlugins(args, &["WellformedReadFilter"], true))
+            .inspect_err(|_| usage.print_parse_error_usage())?;
+    }
+    if !args.has("output") || (command.requiresReads && arguments.reads.sources.is_empty()) {
+        let name = if args.has("output") { "input" } else { "output" };
+        let error = Failure(1, format!("Argument {name} was missing: Argument '{name}' is required"));
+        usage.print_read_interval_error_usage(args, &error);
+        return Err(error);
+    }
+    if filters {
+        library::check_header_arguments(args)
+            .inspect_err(|err| usage.print_read_interval_error_usage(args, err))?;
+    }
+    let tool = match usage {
+        ToolUsage::GetSampleName => "GetSampleName",
+        ToolUsage::PrintReadsHeader => "PrintReadsHeader",
+        _ => unreachable!(),
     };
-    let policy = match args.get("read-validation-stringency").unwrap_or("SILENT") {
-        "SILENT" => Some(ValidationStringency::SILENT),
-        "LENIENT" => Some(ValidationStringency::LENIENT),
-        "STRICT" => Some(ValidationStringency::STRICT),
-        "null" => None,
-        raw => {
-            usage.print_parse_error_usage();
-            return Err(Failure(1, format!(
-                "Argument read-validation-stringency has a bad value: {raw}. '{raw}' is not a valid value for ValidationStringency. Allowed values are Possible values: {{STRICT, LENIENT, SILENT}} "
-            )));
-        }
-    };
-    let options = ReadIntervalOptions::bind(args)
-        .inspect_err(|_| usage.print_parse_error_usage())?;
-    let reference = scalarGATKPath(args, "reference")
-        .map(HtsPath::new)
-        .transpose()
-        .map_err(user_error)?;
-    // Check the temp directory before opening a reference or any read input.
-    crate::command_line_program_native::checkedReadToolTempPath(
-        scalarGATKPath(args, "tmp-dir"),
-        usage,
-        args.get("verbosity"),
-    )?;
-    let master = load_master_for_reads(args)?;
-    let ref_path = reference
-        .as_ref()
-        .map(IOPath::toPath)
-        .transpose()
-        .map_err(user_error)?;
+    arguments.start(tool, |bound, _| start(args, command, bound))
+}
+
+fn start(
+    args: &ParsedArguments<'_>,
+    command: &HeaderCommand,
+    arguments: ReadArguments<'_, HeaderOutput<'_>>,
+) -> HtsResult<()> {
+    let usage = command.usage;
+    let ReadArguments {
+        reads: bound, reference, master, output, intervals: options, policy, seconds, ..
+    } = arguments;
+    let master = master.as_ref().map(crate::reference_utils_native::loadFastaDictionaryPath).transpose()?;
+    let ref_path = reference.getReferencePath()?;
     let ref_dict = ref_path.map(initialize_reference).transpose()?;
-    let paths = args
-        .values("input")
-        .iter()
-        .map(|s| HtsPath::new(s).map_err(user_error))
-        .collect::<HtsResult<Vec<_>>>()?;
-    let indices = args.values("read-index");
-    let has_cram = paths.iter().any(IOPath::isCram);
+    let has_cram = bound.sources.iter().any(IOPath::isCram);
     let mut factory = SamReaderFactory::makeDefault();
-    factory.setValidationStringency(policy.ok_or_else(|| runtime(
-        "java.lang.IllegalArgumentException: null validationStringency not allowed"
-    ))?);
     if let Some(reference) = ref_path {
         factory.referenceSequence(reference).map_err(user_error)?;
     } else if has_cram {
@@ -141,30 +147,45 @@ fn run(args: &ParsedArguments<'_>, command: &HeaderCommand) -> HtsResult<()> {
     if bounded && args.get("disable-bam-index-caching") != Some("true") {
         factory.enable([SamReaderFactoryOption::CACHE_FILE_BASED_INDEXES]);
     }
-    if !indices.is_empty() && paths.len() != indices.len() {
+    // Resolve both collections before opening a file. An invalid URI takes
+    // precedence over an index count mismatch or an unreadable file.
+    let paths = bound.sources.iter()
+        .map(|resource| resource.toPath().map_err(crate::gatk_path::inputPathFailure))
+        .collect::<HtsResult<Vec<_>>>()?;
+    let indices = bound.index_sources.iter()
+        .map(|resource| resource.toPath().map_err(crate::gatk_path::inputPathFailure))
+        .collect::<HtsResult<Vec<_>>>()?;
+    let index_count = indices.len();
+    if index_count != 0 && paths.len() != index_count {
         return Err(user_error(format!(
             "Must have the same number of BAM/CRAM/SAM paths and indices. Saw {} BAM/CRAM/SAMs but {} indices",
-            paths.len(), indices.len()
+            paths.len(), index_count
         )));
     }
     let mut headers = Vec::with_capacity(paths.len());
-    for (i, resource) in paths.iter().enumerate() {
-        let path = resource.toPath().map_err(user_error)?;
-        IOUtil::assertFileIsReadable(path).map_err(|e| {
-            user_error(format!(
-                "Couldn't read file. Error was: {} with exception: {e}",
-                path.display()
-            ))
-        })?;
-        let mut reader = if let Some(index) = indices.get(i) {
-            let mut source = SamInputResource::ofPath(path);
-            let index = HtsPath::new(index).map_err(user_error)?;
-            source.indexPath(index.toPath().map_err(user_error)?);
-            factory.openResource(source)
+    let mut indices = indices.into_iter();
+    for (source, path) in bound.sources.iter().zip(paths) {
+        crate::indexed_bam_source::require_readable(path)?;
+        // The header codec sees an explicitly cleared policy only after
+        // path resolution, index-count checks and format detection.
+        let mut reader = if let Some(index) = indices.next() {
+            crate::read_walker_native::openExplicitIndex(&factory, source, path, index, policy)?
         } else {
-            factory.openPath(path)
-        }
-        .map_err(runtime)?;
+            let discovered = if crate::logging_utils::warnEnabled() {
+                SamFiles::findIndex(path)
+            } else {
+                SamFiles::findIndexWithWarning(path, |_| {})
+            };
+            factory
+                .openLocalPathWithValidationStringency(path, discovered.as_deref(), policy)
+                .map_err(|err| {
+                    if policy.is_none() {
+                        runtime(format!("{}: {err}", err.className()))
+                    } else {
+                        runtime(err)
+                    }
+                })?
+        };
         let header = reader.getSharedFileHeader();
         reader.close().map_err(runtime)?;
         headers.push(header.ok_or_else(|| user_error(
@@ -201,40 +222,36 @@ fn run(args: &ParsedArguments<'_>, command: &HeaderCommand) -> HtsResult<()> {
             master.as_ref(), ref_dict, header.getSequenceDictionary(), has_cram,
         )?;
     }
-    (command.apply)(header, output, args)
+    use crate::progress_meter::ProgressMeter;
+    if !crate::command_line_program_native::infoEnabled() {
+        ProgressMeter::validateSeconds(seconds)?;
+        return (command.apply)(header, output, args);
+    }
+    // GetSampleName writes in onTraversalStart. PrintReadsHeader writes
+    // during traversal. Neither command iterates records.
+    let mut meter = ProgressMeter::new(seconds)?;
+    if matches!(usage, ToolUsage::GetSampleName) {
+        (command.apply)(header, output, args)?;
+        meter.start()?;
+    } else {
+        meter.start()?;
+        (command.apply)(header, output, args)?;
+    }
+    meter.stop()
 }
 
 impl HeaderCommand {
     pub(crate) fn execute(&self, args: &[String]) -> HtsResult<()> {
         let usage = self.usage;
-        let mut specs = ARGS
-            .iter()
-            .copied()
-            .filter(|s| {
-                !matches!(
-                    s.name,
-                    "read-filter"
-                        | "inverted-read-filter"
-                        | "disable-read-filter"
-                        | "disable-tool-default-read-filters"
-                        | "minimum-mapping-quality"
-                        | "maximum-mapping-quality"
-                )
-            })
-            .collect::<Vec<_>>();
-        // Barclay visits the command's output field before the inherited
-        // read arguments. This decides which absent requirement is reported.
-        if let Some(output) = specs.iter().position(|s| s.name == "output") {
-            specs[..=output].rotate_right(1);
-        }
+        let _config = crate::config_factory_native::initializeReadConfigurations(args)?;
+        let mut specs = ARGS.to_vec();
         for spec in &mut specs {
+            ReadToolOptions::preserve_flag_alias(spec);
             match spec.name {
-                "input" => {
-                    spec.required = self.requiresReads;
-                    spec.taggable = true;
-                }
-                "output" => {
-                    spec.required = true;
+                "input" | "output" => {
+                    // Bind path collections before reporting missing fields.
+                    // run checks the declared output before inherited inputs.
+                    spec.required = false;
                     spec.taggable = true;
                 }
                 "read-index" | "reference" | "tmp-dir" => spec.taggable = true,
@@ -244,11 +261,17 @@ impl HeaderCommand {
         // The two commands read only the header and write uncompressed text.
         // They inherit the compression switches without creating a BGZF writer.
         specs.extend([
-            ArgumentSpec::new("sequence-dictionary", "", false, false).taggable(),
-            ArgumentSpec::new("use-jdk-deflater", "jdk-deflater", true, false),
-            ArgumentSpec::new("use-jdk-inflater", "jdk-inflater", true, false),
+            ArgumentSpec::new("help", "h", true, true),
+            SEQUENCE_DICTIONARY,
+            ArgumentSpec::new(crate::config_factory_native::GATK_CONFIG_FILE_OPTION, "", false, false),
         ]);
+        ReadToolOptions::extend_inherited(&mut specs);
+        specs.extend_from_slice(ReadToolOptions::WRITER_ARGUMENTS);
         specs.extend_from_slice(self.extra);
+        specs.extend(crate::read_walker_native::library::ARGUMENTS.iter().map(|(spec, _)| *spec));
+        if let Some(names) = crate::config_factory_native::restrictedReadFilters() {
+            specs.retain(|spec| crate::read_walker_native::filter_options::native::isAvailable(&names, spec.name));
+        }
         let parsed = CommandLineArgumentParser::new(&specs)
             .parseArguments(args)
             .map_err(|e| {
@@ -259,11 +282,7 @@ impl HeaderCommand {
         if usage.handle_special_arguments(&parsed)? {
             return Ok(());
         }
-        // Scope the log level through startup. Only a conversion failure
-        // here is a parse error; startup errors retain their own diagnostics.
-        crate::command_line_program_native::withVerbosity(
-            parsed.get("verbosity"), || Ok(run(&parsed, self)),
-        ).inspect_err(|_| usage.print_parse_error_usage())?
+        run(&parsed, self)
     }
 
     pub(crate) fn run_os(&self, argv: &[OsString]) -> ExitCode {

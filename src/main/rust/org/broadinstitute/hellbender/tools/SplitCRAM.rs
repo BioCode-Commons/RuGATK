@@ -1,323 +1,209 @@
-//! GATK 4.7.0.0 SplitCRAM. HTSJDK reads and writes each complete CRAM container.
+//! Container-preserving SplitCRAM for local inputs and decimal shard templates.
 #![allow(non_snake_case)]
-use crate::command_line_program::{self as program, Argument, Cardinality, ScalarCommand};
-use crate::java_stack_trace::{self as trace, AtJavaSite, Site};
-use crate::reference_types::{exception_if, Failure, HtsResult};
-use jni::{objects::JObject, JNIEnv};
-use std::ffi::OsString;
+use crate::{
+    failure::{Failure, HtsResult},
+    gatk_path::GATKPath,
+    queryname_sam::exception,
+};
+use ruhtsjdk::htsjdk::samtools::{
+    cram::{
+        build::{CramContainerIterator, CramIO},
+        io::InputStreamUtils,
+        structure::{block::Block, Container},
+    },
+    util::FormatUtil,
+};
+use rupicard_barclay::argparser::command_line_argument_parser::{
+    ArgumentSpec as Spec, ParsedArguments,
+};
+use std::{
+    ffi::OsStr,
+    io::{self, BufReader, BufWriter, Write},
+    process::ExitCode,
+};
 
 pub const DEFAULT_SHARD_RECORDS: i64 = 10_000_000;
-const NUMERATOR_FORMAT: &str = "%[0-9]*d";
-const PATH_CLASS: &str = "org.broadinstitute.hellbender.engine.GATKPath";
-const CRAM_IO: &str = "htsjdk/samtools/cram/build/CramIO";
-const FIELDS: &[Argument] = &[
-    Argument {
-        name: "input",
-        short: "I",
-        kind: "GATKPath",
-        doc: "input cram file to split",
-        cardinality: Cardinality::Required,
-    },
-    Argument {
-        name: "output",
-        short: "O",
-        kind: "String",
-        doc: "output cram file template. should contain %d, which will be replaced by shard index",
-        cardinality: Cardinality::ReleaseDefault("output_%04d.cram"),
-    },
-    Argument {
-        name: "shard-records",
-        short: "",
-        kind: "Long",
-        doc: "minimum threshold for number of records per shard.",
-        cardinality: Cardinality::ReleaseDefault("10000000"),
-    },
-    Argument {
-        name: "shard-max-output-count",
-        short: "",
-        kind: "Integer",
-        doc: "maximal number of output shards to output.",
-        cardinality: Cardinality::ReleaseDefault("0"),
-    },
-    program::GATK_CONFIG_FILE,
-    program::VERBOSITY,
-    program::NIO_PROJECT_FOR_REQUESTER_PAYS,
-    program::NIO_MAX_REOPENS,
-    program::QUIET,
-    program::tmpDir,
-    program::useJdkDeflater,
-    program::useJdkInflater,
+const RUNTIME: &str = "java.lang.RuntimeException";
+const OPTIONS: &[Spec<'static>] = &[
+    Spec::new("input", "I", false, false).required().taggable(),
+    Spec::new("output", "O", false, false),
+    Spec::new("shard-records", "", false, false),
+    Spec::new("shard-max-output-count", "", false, false),
 ];
 
-struct SplitCRAM {
-    cramInput: Option<Option<String>>,
-    cramOutputTemplate: Option<String>,
-    shardRecords: i64,
-    shardMaxOutputCount: i32,
-    shard: i32,
-}
-impl Default for SplitCRAM {
-    fn default() -> Self {
-        Self {
-            cramInput: None,
-            cramOutputTemplate: Some("output_%04d.cram".into()),
-            shardRecords: DEFAULT_SHARD_RECORDS,
-            shardMaxOutputCount: 0,
-            shard: 0,
-        }
+fn onStartup(template: &str) -> HtsResult<()> {
+    // Explicitly clearing the string reaches Pattern.matcher(null), before
+    // any attempt to open the input. Omission keeps the default template.
+    if template == "null" {
+        return Err(exception(
+            "java.lang.NullPointerException",
+            r#"Cannot invoke "java.lang.CharSequence.length()" because "this.text" is null"#,
+        ));
     }
-}
-impl ScalarCommand for SplitCRAM {
-    const EXPERIMENTAL: bool = true;
-    const TOOL: &'static str = "SplitCRAM";
-    const OWNER: &'static str = "org.broadinstitute.hellbender.tools.SplitCRAM";
-    const SUMMARY: &'static str =
-        "Splits CRAM files efficiently by taking advantage of their container based structure";
-    const FIELDS: &'static [Argument] = FIELDS;
-    fn bind(&mut self, env: &mut JNIEnv, field: &Argument, value: Option<String>) -> HtsResult<()> {
-        match field.name {
-            "input" => self.cramInput = Some(value),
-            "output" => self.cramOutputTemplate = value,
-            "shard-max-output-count" => {
-                self.shardMaxOutputCount = program::integerValue(env, field, value.as_deref())?
-            }
-            "shard-records" => {
-                let raw = value.as_deref().unwrap_or("null");
-                let val = env.new_string(raw)?;
-                self.shardRecords = match env.call_static_method(
-                    "java/lang/Long",
-                    "parseLong",
-                    "(Ljava/lang/String;)J",
-                    &[(&val).into()],
-                ) {
-                    Ok(v) => v.j()?,
-                    Err(e) => {
-                        if exception_if(env, "java/lang/NumberFormatException")?.is_some() {
-                            return Err(Failure(1,format!("Argument {} has a bad value: {raw}. Failure constructing 'Long' from the string '{raw}'.",field.name)));
-                        }
-                        return Err(e.into());
-                    }
-                }
-            }
-            _ => unreachable!("unexpected SplitCRAM argument"),
-        }
-        Ok(())
+    // numeratorFormat.matcher(...).find(), independently of the later String.format.
+    if !template.match_indices('%').any(|(i, _)| {
+        template[i + 1..]
+            .trim_start_matches(|c: char| c.is_ascii_digit())
+            .starts_with('d')
+    }) {
+        return Err(exception(
+            "java.lang.IllegalArgumentException",
+            format!("output template missing a %d enumerator formatter: {template}"),
+        ));
     }
-    fn validate(&self) -> HtsResult<()> {
-        if self.cramInput.is_none() {
-            return Err(Failure(
-                1,
-                "Argument input was missing: Argument 'input' is required".into(),
+    Ok(())
+}
+
+fn nextOutputStream(mut template: &str, shard: i32) -> HtsResult<BufWriter<Box<dyn Write + Send>>> {
+    let mut filename = String::new();
+    let mut used = false;
+    while let Some((prefix, rest)) = template.split_once('%') {
+        filename.push_str(prefix);
+        if let Some(tail) = rest.strip_prefix('%') {
+            filename.push('%');
+            template = tail;
+            continue;
+        }
+        if let Some(tail) = rest.strip_prefix('n') {
+            filename.push('\n');
+            template = tail;
+            continue;
+        }
+        let tail = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+        let digits = &rest[..rest.len() - tail.len()];
+        template = tail.strip_prefix('d').ok_or_else(|| {
+            Failure(
+                69,
+                "SplitCRAM requires a decimal shard index (%d) in its local output template".into(),
+            )
+        })?;
+        if digits.starts_with("00") {
+            return Err(exception(
+                "java.util.DuplicateFormatFlagsException",
+                "Flags = '0'",
             ));
         }
-        Ok(())
-    }
-    fn execute(&mut self, env: &mut JNIEnv) -> HtsResult<Option<i32>> {
-        program::toolInfo(env, Self::OWNER, "Initializing engine")?;
-        let result = (|| {
-            self.onStartup(env)
-                .map_err(|error| program::runToolException(env, error, 148))?;
-            program::toolInfo(env, Self::OWNER, "Done initializing engine")?;
-            self.doWork(env)
-                .map_err(|error| program::runToolException(env, error, 150))
-        })();
-        let shutdown = program::toolInfo(env, Self::OWNER, "Shutting down engine");
-        result.and(shutdown)?;
-        Ok(None)
-    }
-}
-
-fn site(method: &'static str, line: i32) -> Site {
-    Site::new(SplitCRAM::OWNER, method, "SplitCRAM.java", line)
-}
-fn work(line: i32) -> Site {
-    site("doWork", line)
-}
-
-impl SplitCRAM {
-    fn onStartup(&self, env: &mut JNIEnv) -> HtsResult<()> {
-        let pattern = env.new_string(NUMERATOR_FORMAT)?;
-        let pattern = env
-            .call_static_method(
-                "java/util/regex/Pattern",
-                "compile",
-                "(Ljava/lang/String;)Ljava/util/regex/Pattern;",
-                &[(&pattern).into()],
-            )?
-            .l()?;
-        let input = match &self.cramOutputTemplate {
-            Some(s) => JObject::from(env.new_string(s)?),
-            None => JObject::null(),
-        };
-        let matcher = env
-            .call_method(
-                pattern,
-                "matcher",
-                "(Ljava/lang/CharSequence;)Ljava/util/regex/Matcher;",
-                &[(&input).into()],
-            )
-            .at(env, site("onStartup", 83))?
-            .l()?;
-        if !env
-            .call_method(matcher, "find", "()Z", &[])
-            .at(env, site("onStartup", 83))?
-            .z()?
-        {
-            let message = format!(
-                "output template missing a %d enumerator formatter: {}",
-                self.cramOutputTemplate.as_deref().unwrap_or("null")
-            );
-            env.throw_new("java/lang/IllegalArgumentException", message)?;
-            return Err(site("onStartup", 84).propagates(env, jni::errors::Error::JavaException));
+        if digits == "0" {
+            return Err(exception("java.util.MissingFormatWidthException", "%0d"));
         }
-        Ok(())
+        let width = if digits.is_empty() {
+            0
+        } else {
+            FormatUtil::new()
+                .parseInt(digits)
+                .map_err(|_| exception("java.util.IllegalFormatWidthException", i32::MIN))?
+                as usize
+        };
+        if used {
+            return Err(exception(
+                "java.util.MissingFormatArgumentException",
+                format!("Format specifier '%{digits}d'"),
+            ));
+        }
+        used = true;
+        if width > 4096 {
+            return Err(Failure(
+                69,
+                "SplitCRAM output field exceeds the local path limit".into(),
+            ));
+        }
+        if digits.starts_with('0') {
+            filename.push_str(&format!("{shard:0width$}"));
+        } else {
+            filename.push_str(&format!("{shard:width$}"));
+        }
     }
-    fn nextOutputStream<'j>(&mut self, env: &mut JNIEnv<'j>) -> HtsResult<JObject<'j>> {
-        let args = env.new_object_array(1, "java/lang/Object", JObject::null())?;
-        let n = self.shard;
-        self.shard = self.shard.wrapping_add(1);
-        let n = env
-            .call_static_method(
-                "java/lang/Integer",
-                "valueOf",
-                "(I)Ljava/lang/Integer;",
-                &[n.into()],
-            )?
-            .l()?;
-        env.set_object_array_element(&args, 0, &n)?;
-        let format = env.new_string(
-            self.cramOutputTemplate
-                .as_deref()
-                .expect("validated output template"),
-        )?;
-        let filename = env
-            .call_static_method(
-                "java/lang/String",
-                "format",
-                "(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;",
-                &[(&format).into(), (&args).into()],
-            )
-            .at(env, site("nextOutputStream", 136))?
-            .l()?;
-        let raw: String = env
-            .get_string(&jni::objects::JString::from(filename))?
-            .into();
-        let stream = crate::gatk_path::getOutputStream(env, &raw)
-            .map_err(|e| Site::new(PATH_CLASS, "getOutputStream", "GATKPath.java", 126)
-                .callback_error(env, e))
-            .at(env, site("nextOutputStream", 139))?;
-        env.new_object(
-            "java/io/BufferedOutputStream",
-            "(Ljava/io/OutputStream;)V",
-            &[(&stream).into()],
+    filename.push_str(template);
+    Ok(BufWriter::new(GATKPath::new(&filename)?.getOutputStream()?))
+}
+
+fn io_failure(e: io::Error) -> Failure {
+    exception("htsjdk.samtools.util.RuntimeIOException", e)
+}
+
+fn bind(args: &ParsedArguments<'_>) -> HtsResult<(i64, i32)> {
+    let bad_value = |name: &str, value: &str, ty: &str| {
+        Failure(1, format!("Argument {name} has a bad value: {value}. Failure constructing '{ty}' from the string '{value}'."))
+    };
+    let format = FormatUtil::new();
+    let shardRecords = match args.get("shard-records") {
+        Some("null") => return Err(Failure(1,
+            "Illegal argument value: Argument 'shard-records' is not a nullable argument type.".into())),
+        Some(s) => format
+            .parseLong(s)
+            .map_err(|_| bad_value("shard-records", s, "Long"))?,
+        None => DEFAULT_SHARD_RECORDS,
+    };
+    let shardMaxOutputCount = match args.get("shard-max-output-count") {
+        Some("null") => return Err(Failure(1,
+            "Illegal argument value: Argument 'shard-max-output-count' is not a nullable argument type.".into())),
+        Some(s) => format
+            .parseInt(s)
+            .map_err(|_| bad_value("shard-max-output-count", s, "Integer"))?,
+        None => 0,
+    };
+    Ok((shardRecords, shardMaxOutputCount))
+}
+
+fn doWork(args: &ParsedArguments<'_>, (shardRecords, shardMaxOutputCount): (i64, i32)) -> HtsResult<()> {
+    let input = GATKPath::fromArguments(args, "input")?;
+    let template = args.get("output").unwrap_or("output_%04d.cram");
+    onStartup(template)?;
+    let file = input.ok_or_else(|| {
+        exception(
+            "java.lang.NullPointerException",
+            r#"Cannot invoke "org.broadinstitute.hellbender.engine.GATKPath.getInputStream()" because "this.cramInput" is null"#,
         )
-        .at(env, site("nextOutputStream", 139))
-    }
-    fn doWork(&mut self, env: &mut JNIEnv) -> HtsResult<()> {
-        let Some(raw) = self.cramInput.as_ref().and_then(Option::as_deref) else {
-            env.throw_new("java/lang/NullPointerException", r#"Cannot invoke "org.broadinstitute.hellbender.engine.GATKPath.getInputStream()" because "this.cramInput" is null"#)?;
-            return Err(work(91).propagates(env, jni::errors::Error::JavaException));
-        };
-        let input = crate::gatk_path::getInputStream(env, raw)
-            .map_err(|e| Site::new(PATH_CLASS, "getInputStream", "GATKPath.java", 98)
-                .callback_error(env, e))
-            .at(env, work(91))?;
-        let buffered = env
-            .new_object(
-                "java/io/BufferedInputStream",
-                "(Ljava/io/InputStream;)V",
-                &[(&input).into()],
-            )
-            .at(env, work(91))?;
-        let iterator = env
-            .new_object(
-                "htsjdk/samtools/cram/build/CramContainerIterator",
-                "(Ljava/io/InputStream;)V",
-                &[(&buffered).into()],
-            )
-            .at(env, work(91))?;
-        let result = trace::with_close(env, &iterator, (work(127), work(91)), |env| {
-            let header = env
-                .call_method(
-                    &iterator,
-                    "getCramHeader",
-                    "()Lhtsjdk/samtools/cram/structure/CramHeader;",
-                    &[],
-                )
-                .at(env, work(94))?
-                .l()?;
-            while hasNext(env, &iterator).at(env, work(97))? {
-                env.with_local_frame(24, |env| -> HtsResult<()> {
-                    let out = self.nextOutputStream(env).at(env, work(100))?;
-                    trace::with_close(env, &out, (work(125), work(100)), |env| {
-                        env.call_static_method(
-                            CRAM_IO, "writeCramHeader",
-                            "(Lhtsjdk/samtools/cram/structure/CramHeader;Ljava/io/OutputStream;)J",
-                            &[(&header).into(), (&out).into()],
-                        ).at(env, work(103))?;
-                        let version = env.call_method(
-                            &header, "getCRAMVersion", "()Lhtsjdk/samtools/cram/common/CRAMVersion;", &[],
-                        ).at(env, work(104))?.l()?;
-                        let sam = env.call_method(
-                            &iterator, "getSamFileHeader", "()Lhtsjdk/samtools/SAMFileHeader;", &[],
-                        ).at(env, work(104))?.l()?;
-                        env.call_static_method(
-                            "htsjdk/samtools/cram/structure/Container", "writeSAMFileHeaderContainer",
-                            "(Lhtsjdk/samtools/cram/common/CRAMVersion;Lhtsjdk/samtools/SAMFileHeader;Ljava/io/OutputStream;)J",
-                            &[(&version).into(), (&sam).into(), (&out).into()],
-                        ).at(env, work(104))?;
-                        let mut records = 0i64;
-                        while hasNext(env, &iterator).at(env, work(108))? && records < self.shardRecords {
-                            let count = env.with_local_frame(16, |env| -> HtsResult<i32> {
-                                let container = env.call_method(
-                                    &iterator, "next", "()Lhtsjdk/samtools/cram/structure/Container;", &[],
-                                ).at(env, work(111))?.l()?;
-                                env.call_method(
-                                    &container, "write",
-                                    "(Lhtsjdk/samtools/cram/common/CRAMVersion;Ljava/io/OutputStream;)I",
-                                    &[(&version).into(), (&out).into()],
-                                ).at(env, work(114))?;
-                                let meta = env.call_method(
-                                    container, "getContainerHeader", "()Lhtsjdk/samtools/cram/structure/ContainerHeader;", &[],
-                                ).at(env, work(117))?.l()?;
-                                Ok(env.call_method(meta, "getNumberOfRecords", "()I", &[]).at(env, work(117))?.i()?)
-                            })?;
-                            records = records.wrapping_add(i64::from(count));
-                        }
-                        env.call_static_method(
-                            CRAM_IO, "writeCramEOF",
-                            "(Lhtsjdk/samtools/cram/common/CRAMVersion;Ljava/io/OutputStream;)J",
-                            &[(&version).into(), (&out).into()],
-                        ).at(env, work(120))?;
-                        Ok(())
-                    })
-                })?;
-                // The Java source initializes shardOuputCount inside the outer loop.
-                if self.shardMaxOutputCount != 0 && 1 >= self.shardMaxOutputCount {
-                    break;
-                }
-            }
-            Ok(())
-        });
-        if result.is_err() {
-            if let Some(err) = exception_if(env, "java/io/IOException")? {
-                return Err(trace::io_wrapper(env, &err, work(128))?);
-            }
+    })?.getInputStream()?;
+    let mut it = CramContainerIterator::new(InputStreamUtils::fromReader(BufReader::new(file)))
+        .map_err(|e| exception(RUNTIME, e))?;
+    let version = it.getCramHeader().unwrap().getCRAMVersion();
+    let mut shard = 0_i32;
+    while it.hasNext().map_err(io_failure)? {
+        // In GATK 4.7.0.0 shardOuputCount is reset *inside* the outer loop.
+        // Thus only a nonzero maximum <= 1 can terminate it before EOF.
+        let stopAfterShard = shardMaxOutputCount != 0 && shardMaxOutputCount <= 1;
+        if shardRecords <= 0 && !stopAfterShard {
+            return Err(Failure(
+                69,
+                "SplitCRAM would produce unbounded empty shards for these arguments".into(),
+            ));
         }
-        result
+        let mut os = nextOutputStream(template, shard)?;
+        shard = shard.wrapping_add(1);
+        CramIO::writeCramHeader(it.getCramHeader().unwrap(), &mut os).map_err(io_failure)?;
+        Block::with_file_header_compression_level(
+            crate::gkl_bgzf::SAMJDK_COMPRESSION_LEVEL,
+            || Container::writeSAMFileHeaderContainer(&version, it.getSamFileHeader(), &mut os),
+        )
+        .map_err(io_failure)?
+        .map_err(io_failure)?;
+        let mut records = 0_i64;
+        // hasNext performs one-container lookahead even when the shard is full.
+        while it.hasNext().map_err(io_failure)? && records < shardRecords {
+            let mut container = it.nextContainer().unwrap();
+            container.write(&version, &mut os).map_err(io_failure)?;
+            records = records.wrapping_add(i64::from(
+                container.getContainerHeader().getNumberOfRecords(),
+            ));
+        }
+        CramIO::writeCramEOF(&version, &mut os).map_err(io_failure)?;
+        os.flush()
+            .map_err(|e| exception("org.broadinstitute.hellbender.exceptions.GATKException", e))?;
+        if stopAfterShard {
+            break;
+        }
     }
-}
-fn hasNext(env: &mut JNIEnv, iterator: &JObject) -> HtsResult<bool> {
-    Ok(env.call_method(iterator, "hasNext", "()Z", &[])?.z()?)
+    it.close().map_err(io_failure)
 }
 
-pub fn run_os(args: &[OsString]) -> std::process::ExitCode {
-    use std::process::ExitCode;
-    match crate::htsjdk_io::variant_command().and_then(|mut worker|worker.arg("SplitCRAM").args(args).status().map_err(|e|e.to_string())) {
-        Ok(status)=>ExitCode::from(status.code().and_then(|v|v.try_into().ok()).unwrap_or(1)),
-        Err(error)=>{eprintln!("{error}");ExitCode::FAILURE}
-    }
-}
-pub fn run_worker_os(env:&mut JNIEnv,args:&[OsString])->std::process::ExitCode {
-    program::runScalarCommand::<SplitCRAM>(env,args)
+pub fn run_os(args: &[impl AsRef<OsStr>]) -> ExitCode {
+    crate::command_line_program_native::runFileCommandWithSetup(
+        args,
+        OPTIONS,
+        crate::main_program::ToolUsage::SplitCRAM,
+        Some(("SplitCRAM", crate::tool_status::ToolStatus::Experimental)),
+        bind,
+        doWork,
+    )
 }

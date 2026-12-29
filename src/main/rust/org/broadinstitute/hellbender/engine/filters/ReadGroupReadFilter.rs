@@ -1,25 +1,18 @@
-//! ReadGroupReadFilter argument declarations for the GATK read filter descriptor.
+//! ReadGroupReadFilter.test compares the RG identifier on the record.
+use super::{bad_record, read_group, rf, HtsResult, SAMRecord, Spec};
 
-#[cfg(feature = "htsjdk-jni")]
-#[allow(non_upper_case_globals)]
-pub(crate) const readGroup: crate::command_line_program::Argument =
-    crate::command_line_program::Argument {
-        name: "keep-read-group",
-        short: "",
-        kind: "String",
-        doc: "The name of the read group to keep",
-        cardinality: crate::command_line_program::Cardinality::ReadFilter(
-            crate::command_line_program::ReadFilterField {
-                owner: Some("ReadGroupReadFilter"),
-                member: "readGroup",
-                default_value: "null",
-                collection: false,
-                primitive: false,
-                optional: false,
-                expand: false,
-                advanced: false,
-                mutex: &[],
-                allowed: &[],
-            },
-        ),
-    };
+pub(super) const ARGUMENT: (Spec<'static>, &str) = (
+    Spec::new(rf::KEEP_READ_GROUP_LONG_NAME, "", false, false),
+    "ReadGroupReadFilter",
+);
+
+#[inline]
+pub(super) fn test(read: &SAMRecord, group: Option<&str>) -> HtsResult<bool> {
+    let rg = read_group(read)?;
+    let Some(group) = group else { return Ok(false) };
+    // With the default filter disabled a missing RG reaches rg.equals(...).
+    let rg = rg.ok_or_else(|| bad_record(
+        "java.lang.NullPointerException: Cannot invoke \"String.equals(Object)\" because \"rg\" is null"
+    ))?;
+    Ok(rg == group)
+}

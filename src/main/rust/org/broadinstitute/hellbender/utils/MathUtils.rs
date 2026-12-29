@@ -1,147 +1,36 @@
-//! GATK MathUtils.log10SumLog10 and approximateLog10SumLog10 for scalar PairHMM rows.
+//! Scalar and array utilities from GATK MathUtils.
 
-#[cfg(feature = "jdk-math")]
-use crate::pairhmm::{jdk_math::JdkMath, Log10Mode};
-#[cfg(feature = "jdk-math")]
-use std::sync::OnceLock;
+use crate::failure::{Failure, HtsResult};
 
 /// MathUtils.sum(int[]) accumulates in a Java long before its caller narrows the result.
 pub fn sum_ints(values: &[i32]) -> i64 {
     values.iter().map(|&value| i64::from(value)).sum()
 }
 
-/// Log10 probability of a count vector under a Dirichlet-multinomial model.
+/// The original stream squares and sums as int before widening the result.
 #[allow(non_snake_case)]
-#[cfg(feature = "htsjdk-jni")]
-pub fn dirichletMultinomial(
-    env: &mut jni::JNIEnv,
-    params: &[f64],
-    counts: &[i32],
-) -> crate::reference_types::HtsResult<f64> {
-    use crate::reference_types::{Failure, HtsResult};
-    if params.len() != counts.len() {
-        return Err(Failure(3, "java.lang.IllegalArgumentException: The number of dirichlet parameters must match the number of categories".into()));
-    }
-    let dirichletSum = sum(params);
-    let countSum = sum_ints(counts) as i32;
-    let log10_e = env
-        .call_static_method(
-            "java/lang/Math",
-            "log10",
-            "(D)D",
-            &[std::f64::consts::E.into()],
-        )?
-        .d()?;
-    let class = env.find_class("org/apache/commons/math3/special/Gamma")?;
-    let class = env.auto_local(class);
-    let mut gamma = |x: f64| -> HtsResult<f64> {
-        Ok(env
-            .call_static_method(&*class, "logGamma", "(D)D", &[x.into()])?
-            .d()?)
-    };
-    let base = gamma(f64::from(countSum.wrapping_add(1)))? + gamma(dirichletSum)?
-        - gamma(dirichletSum + f64::from(countSum))?;
-    let terms = crate::index_range::IndexRange::new(0, counts.len() as i32)?.try_sum(
-        |i| -> HtsResult<f64> {
-            let n = i as usize;
-            Ok(gamma(f64::from(counts[n]) + params[n])?
-                - gamma(params[n])?
-                - gamma(f64::from(counts[n].wrapping_add(1)))?)
-        },
-    )?;
-    Ok(logToLog10(base + terms, log10_e))
+pub fn sumOfSquares(values: &[i32]) -> f64 {
+    let sum = values.iter().fold(0i32, |acc, &x| acc.wrapping_add(x.wrapping_mul(x)));
+    f64::from(sum)
+}
+
+/// The public overload uses Utils' shared Commons Math permutation stream.
+#[allow(non_snake_case)]
+pub fn sampleIndicesWithoutReplacement(n: i32, k: i32) -> crate::failure::HtsResult<Vec<i32>> {
+    crate::utils::getRandomDataGenerator().nextPermutation(n, k)
 }
 
 /// LOG10_E is initialized by the pinned release from Math.log10(Math.E).
 #[allow(non_snake_case)]
-#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 pub(crate) fn logToLog10(ln: f64, log10_e: f64) -> f64 {
     ln * log10_e
 }
 
 /// The double-array overload adds in encounter order, starting at positive zero.
-#[cfg(any(feature = "htsjdk-jni",feature = "jvm-free"))]
 pub(crate) fn sum(values: &[f64]) -> f64 {
     values.iter().fold(0.0, |sum, value| sum + value)
 }
 
-/// GATK's Jacobian lookup table and the JVM used to compute its entries.
-#[cfg(feature = "jdk-math")]
-pub struct Log10Math<'vm> {
-    pub(crate) ops: JdkMath<'vm>,
-    table: OnceLock<Vec<f64>>,
-}
-
-#[cfg(feature = "jdk-math")]
-impl<'vm> Log10Math<'vm> {
-    pub const fn new(ops: JdkMath<'vm>) -> Self {
-        Self {
-            ops,
-            table: OnceLock::new(),
-        }
-    }
-
-    pub(super) fn jacobian_correction(&self, delta: f64) -> f64 {
-        if delta >= 8.0 {
-            return 0.0;
-        }
-        let table = self.table.get_or_init(|| {
-            (0..=80000)
-                .map(|i| self.ops.log10(1.0 + self.ops.pow10(-(i as f64) * 0.0001)))
-                .collect()
-        });
-        table[(delta * 10000.0 + 0.5) as usize]
-    }
-
-    /// The two-value MathUtils overload used for a biallelic genotype.
-    #[allow(non_snake_case)]
-    pub(crate) fn approximateLog10SumLog10(&self, a: f64, b: f64) -> f64 {
-        let (small, large) = if a > b { (b, a) } else { (a, b) };
-        if small == f64::NEG_INFINITY {
-            return large;
-        }
-        let difference = large - small;
-        large
-            + if difference < 8.0 {
-                self.jacobian_correction(difference)
-            } else {
-                0.0
-            }
-    }
-
-    pub(super) fn sum(&self, mode: Log10Mode, values: &[f64]) -> f64 {
-        let mut largest = 0;
-        for i in 1..values.len() {
-            if values[i] > values[largest] {
-                largest = i;
-            }
-        }
-        let max = values[largest];
-        if max == f64::NEG_INFINITY {
-            return max;
-        }
-
-        let others = values
-            .iter()
-            .enumerate()
-            .filter(|&(i, &v)| i != largest && v != f64::NEG_INFINITY);
-        match mode {
-            Log10Mode::Exact => {
-                let scaled = others.fold(1.0, |sum, (_, v)| sum + self.ops.pow10(v - max));
-                max + if scaled != 1.0 {
-                    self.ops.log10(scaled)
-                } else {
-                    0.0
-                }
-            }
-            Log10Mode::Original => {
-                others.fold(max, |sum, (_, v)| sum + self.jacobian_correction(sum - v))
-            }
-        }
-    }
-}
-
-#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 #[allow(non_snake_case)]
 pub(crate) fn binarySearchFindZero(
     f: impl Fn(f64) -> f64,
@@ -173,185 +62,40 @@ pub(crate) fn binarySearchFindZero(
     Some((bottom + top) / 2.0)
 }
 
-#[cfg(feature = "htsjdk-jni")]
-pub(crate) fn square(value: f64) -> f64 {
-    value * value
-}
-
-#[cfg(feature = "htsjdk-jni")]
-pub(crate) struct BinomialMethods<'j> {
-    class: jni::objects::JClass<'j>,
-    constructor: jni::objects::JMethodID,
-    probability: jni::objects::JMethodID,
-}
-
-#[cfg(feature = "htsjdk-jni")]
-impl<'j> BinomialMethods<'j> {
-    /// The same class supplies both IDs and stays reachable for the entire calculation.
-    pub(crate) fn resolve(env: &mut jni::JNIEnv<'j>) -> jni::errors::Result<Self> {
-        use jni::objects::{JMethodID, WeakRef};
-        static FIRST: std::sync::OnceLock<(WeakRef, JMethodID, JMethodID)> =
-            std::sync::OnceLock::new();
-
-        let class = env.find_class("org/apache/commons/math3/distribution/BinomialDistribution")?;
-        if let Some((owner, constructor, probability)) = FIRST.get() {
-            if owner.is_same_object(env, &class)? {
-                return Ok(Self {
-                    class,
-                    constructor: *constructor,
-                    probability: *probability,
-                });
-            }
+/// MathUtils.median(int[]). The default Commons Math percentile at 50%
+/// selects the middle element or interpolates halfway between the middle
+/// pair. The empty input produces NaN, which FastMath.round maps to zero.
+/// Preserve the source order by selecting only on a private copy.
+pub fn median(values: &[i32]) -> i32 {
+    match values {
+        [] => 0,
+        [only] => *only,
+        _ if values.len() <= 16 => {
+            let mut inline = [0; 16];
+            let scratch = &mut inline[..values.len()];
+            scratch.copy_from_slice(values);
+            crate::math_utils_native::roundedIntegerMedian(scratch)
         }
-        let constructor = env.get_method_id(
-            &class,
-            "<init>",
-            "(Lorg/apache/commons/math3/random/RandomGenerator;ID)V",
-        )?;
-        let probability = env.get_method_id(&class, "probability", "(I)D")?;
-        if FIRST.get().is_none() {
-            if let Some(owner) = env.new_weak_ref(&class)? {
-                let _ = FIRST.set((owner, constructor, probability));
-            }
-        }
-        Ok(Self {
-            class,
-            constructor,
-            probability,
-        })
+        _ => crate::math_utils_native::roundedIntegerMedian(&mut values.to_vec()),
     }
 }
 
-/// GATK 4.7.0.0 constructs each distribution with the release implementation and a null RNG.
-#[cfg(feature = "htsjdk-jni")]
+/// Nullable boundary for the Utils.nonNull check in median(int[]).
 #[allow(non_snake_case)]
-pub(crate) fn binomialProbability(
-    env: &mut jni::JNIEnv,
-    methods: &BinomialMethods,
-    trials: i32,
-    successes: i32,
-    probability: f64,
-) -> jni::errors::Result<f64> {
-    use jni::{
-        signature::{Primitive, ReturnType},
-        sys::jvalue,
-    };
-    let args = [
-        jvalue {
-            l: std::ptr::null_mut(),
-        },
-        jvalue { i: trials },
-        jvalue { d: probability },
-    ];
-    // SAFETY: resolve obtains both IDs from this exact class with the signatures
-    // above. The constructor returns an instance of that class on success.
-    let distribution =
-        unsafe { env.new_object_unchecked(&methods.class, methods.constructor, &args)? };
-    let distribution = env.auto_local(distribution);
-    let result = unsafe {
-        env.call_method_unchecked(
-            &*distribution,
-            methods.probability,
-            ReturnType::Primitive(Primitive::Double),
-            &[jvalue { i: successes }],
-        )?
-    };
-    result.d()
+pub fn medianNullable(values: Option<&[i32]>) -> HtsResult<i32> {
+    values.map(median).ok_or_else(|| {
+        Failure(3, "java.lang.IllegalArgumentException: Null object is not allowed here.".into())
+    })
 }
 
-/// A single JNI transition for the original Commons Math constructor and
-/// probability(int). A new distribution is created for every evaluation.
-#[cfg(feature = "htsjdk-jni")]
-#[derive(Clone)]
-pub(crate) struct BinomialCall {
-    adapter: jni::objects::GlobalRef,
-    invoke: jni::objects::JStaticMethodID,
-    target: jni::objects::GlobalRef,
-}
-
-#[cfg(feature = "htsjdk-jni")]
-impl BinomialCall {
-    pub(crate) fn resolve(env: &mut jni::JNIEnv, adapter: &str) -> jni::errors::Result<Self> {
-        use jni::objects::JObject;
-        env.with_local_frame(32, |env| {
-            let class = env.find_class("org/apache/commons/math3/distribution/BinomialDistribution")?;
-            let loader = env.call_method(&class, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?.l()?;
-            let lookup = env.call_static_method("java/lang/invoke/MethodHandles", "publicLookup",
-                "()Ljava/lang/invoke/MethodHandles$Lookup;", &[])?.l()?;
-            let mut method_type = |s: &str| {
-                let desc = env.new_string(s)?;
-                env.call_static_method("java/lang/invoke/MethodType", "fromMethodDescriptorString",
-                 "(Ljava/lang/String;Ljava/lang/ClassLoader;)Ljava/lang/invoke/MethodType;",
-                 &[(&desc).into(), (&loader).into()])?.l()
-            };
-            let ctor_type = method_type("(Lorg/apache/commons/math3/random/RandomGenerator;ID)V")?;
-            let prob_type = method_type("(I)D")?;
-            let ctor = env.call_method(&lookup, "findConstructor",
-                "(Ljava/lang/Class;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
-                &[(&class).into(),(&ctor_type).into()])?.l()?;
-            // GATK passes a null random generator. The remaining inputs are n, p.
-            let bound = env.call_method(&ctor, "bindTo",
-                "(Ljava/lang/Object;)Ljava/lang/invoke/MethodHandle;", &[(&JObject::null()).into()])?.l()?;
-            let name = env.new_string("probability")?;
-            let probability = env.call_method(&lookup, "findVirtual",
-                "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
-                &[(&class).into(),(&name).into(),(&prob_type).into()])?.l()?;
-            let call = env.call_static_method("java/lang/invoke/MethodHandles", "collectArguments",
-                "(Ljava/lang/invoke/MethodHandle;ILjava/lang/invoke/MethodHandle;)Ljava/lang/invoke/MethodHandle;",
-                &[(&probability).into(),0.into(),(&bound).into()])?.l()?;
-            let owner = env.find_class(adapter)?;
-            Ok(Self {
-                invoke: env.get_static_method_id(&owner, "invoke", "(Ljava/lang/invoke/MethodHandle;IDI)D")?,
-                adapter: env.new_global_ref(owner)?,
-                target: env.new_global_ref(call)?,
-            })
-        })
-    }
-
-    #[allow(non_snake_case)]
-    pub(crate) fn binomialProbability(
-        &self,
-        env: &mut jni::JNIEnv,
-        trials: i32,
-        successes: i32,
-        probability: f64,
-    ) -> jni::errors::Result<f64> {
-        use jni::{
-            signature::{Primitive, ReturnType},
-            sys::jvalue,
-        };
-        let args = [
-            jvalue {
-                l: self.target.as_obj().as_raw(),
-            },
-            jvalue { i: trials },
-            jvalue { d: probability },
-            jvalue { i: successes },
-        ];
-        // SAFETY: resolve retains the exact defining class and method handle,
-        // and these arguments match (MethodHandle, int, double, int).
-        unsafe {
-            env.call_static_method_unchecked(
-                &self.adapter,
-                self.invoke,
-                ReturnType::Primitive(Primitive::Double),
-                &args,
-            )?
-            .d()
-        }
-    }
-}
-
-/// Convert the values used by median(int[]) in input order. Every Java int has
-/// an exact f64 representation. The pinned Commons Median and FastMath.round
-/// still run at their original call sites.
+/// Convert Java ints to exact doubles in input order for callers that
+/// supply an existing output buffer.
 pub fn median_values(values: &[i32], doubles: &mut [f64]) {
     for (double, value) in doubles.iter_mut().zip(values) {
         *double = f64::from(*value);
     }
 }
 
-#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 #[allow(non_snake_case)]
 pub(crate) fn fastRound(d: f64) -> i32 {
     if d > 0.0 {
@@ -366,239 +110,7 @@ pub fn isValidLog10Probability(result: f64) -> bool {
     result <= 0.0
 }
 
-#[allow(non_snake_case)]
-#[cfg(feature = "htsjdk-jni")]
-pub fn log10OneMinusPow10(env: &mut jni::JNIEnv, a: f64) -> jni::errors::Result<f64> {
-    if a > 0.0 {
-        return Ok(f64::NAN);
-    }
-    if a == 0.0 {
-        return Ok(f64::NEG_INFINITY);
-    }
-    static LOG_10: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
-    if LOG_10.get().is_none() {
-        let _ = LOG_10.set(crate::natural_log_utils::unary(env, "log", 10.0)?);
-    }
-    let log10 = *LOG_10.get().expect("initialized log(10)");
-    let b = a * log10;
-    Ok(crate::natural_log_utils::log1mexp(env, b)? * (1.0 / log10))
-}
-
-/// The array and scalar overloads intentionally have different handling of
-/// negative infinity. Preserve the first maximum and the input sum order.
-#[cfg(feature = "htsjdk-jni")]
-#[allow(non_snake_case)]
-mod genotyping {
-    use crate::natural_log_utils::unary;
-    use jni::{
-        errors::{Error, Result},
-        JNIEnv,
-    };
-    pub fn pow10(env: &mut JNIEnv, x: f64) -> Result<f64> {
-        env.call_static_method(
-            "java/lang/Math",
-            "pow",
-            "(DD)D",
-            &[10.0_f64.into(), x.into()],
-        )?
-        .d()
-    }
-    use jni::objects::{AutoLocal, JClass, JStaticMethodID};
-    use jni::signature::{Primitive, ReturnType};
-    use jni::sys::jvalue;
-
-    /// Keep the JDK class and its method IDs in the current site's JNI frame.
-    /// No floating point result or reference is carried over to the next site.
-    #[derive(Default)]
-    pub(crate) struct Log10Methods<'j> {
-        binding: Option<(AutoLocal<'j, JClass<'j>>, JStaticMethodID)>,
-        pow: std::cell::Cell<Option<JStaticMethodID>>,
-    }
-
-    impl<'j> Log10Methods<'j> {
-        // The first operation in the allele-frequency loop is log10(n).
-        // Resolve pow only if execution actually reaches its first use.
-        pub(crate) fn bind(env: &mut JNIEnv<'j>) -> Result<Self> {
-            let class = env.find_class("java/lang/Math")?;
-            let class = env.auto_local(class);
-            let id = env.get_static_method_id(&*class, "log10", "(D)D")?;
-            Ok(Self {
-                binding: Some((class, id)),
-                pow: std::cell::Cell::new(None),
-            })
-        }
-
-        pub(crate) fn log10(&self, env: &mut JNIEnv, x: f64) -> Result<f64> {
-            let Some((class, id)) = &self.binding else {
-                return unary(env, "log10", x);
-            };
-            // SAFETY: bind resolved Math.log10(D)D on this retained class.
-            unsafe {
-                env.call_static_method_unchecked(
-                    &**class,
-                    *id,
-                    ReturnType::Primitive(Primitive::Double),
-                    &[jvalue { d: x }],
-                )?.d()
-            }
-        }
-
-        pub(crate) fn pow10(&self, env: &mut JNIEnv, x: f64) -> Result<f64> {
-            let Some((class, _)) = &self.binding else {
-                return pow10(env, x);
-            };
-            let id = match self.pow.get() {
-                Some(id) => id,
-                None => {
-                    let id = env.get_static_method_id(&**class, "pow", "(DD)D")?;
-                    self.pow.set(Some(id));
-                    id
-                }
-            };
-            // SAFETY: the same class owns Math.pow(DD)D; both operands are doubles.
-            unsafe {
-                env.call_static_method_unchecked(
-                    &**class,
-                    id,
-                    ReturnType::Primitive(Primitive::Double),
-                    &[jvalue { d: 10.0 }, jvalue { d: x }],
-                )?.d()
-            }
-        }
-
-        pub(crate) fn log10SumLog10(&self, env: &mut JNIEnv, values: &[f64]) -> Result<f64> {
-            if values.is_empty() {
-                return Ok(f64::NEG_INFINITY);
-            }
-            let mut maxIndex = 0;
-            for i in 1..values.len() {
-                if values[i] > values[maxIndex] {
-                    maxIndex = i;
-                }
-            }
-            let max = values[maxIndex];
-            if max == f64::NEG_INFINITY {
-                return Ok(max);
-            }
-            let mut sum = 1.0;
-            for (i, &x) in values.iter().enumerate() {
-                if i != maxIndex && x != f64::NEG_INFINITY {
-                    sum += self.pow10(env, x - max)?;
-                }
-            }
-            if sum.is_nan() || sum == f64::INFINITY {
-                env.throw_new(
-                    "java/lang/IllegalArgumentException",
-                    "log10 p: Values must be non-infinite and non-NAN",
-                )?;
-                return Err(Error::JavaException);
-            }
-            Ok(max
-                + if sum != 1.0 {
-                    self.log10(env, sum)?
-                } else {
-                    0.0
-                })
-        }
-        pub(crate) fn log10SumLog10Pair(&self, env: &mut JNIEnv, a: f64, b: f64) -> Result<f64> {
-            let (hi, lo) = if a > b { (a, b) } else { (b, a) };
-            let inner = 1.0 + self.pow10(env, lo - hi)?;
-            Ok(hi + self.log10(env, inner)?)
-        }
-        pub(crate) fn normalizeLog10(&self, env: &mut JNIEnv, values: &mut [f64]) -> Result<()> {
-            let sum = self.log10SumLog10(env, values)?;
-            for x in values {
-                *x -= sum;
-            }
-            Ok(())
-        }
-    }
-
-    pub fn log10SumLog10(env: &mut JNIEnv, values: &[f64]) -> Result<f64> {
-        Log10Methods::default().log10SumLog10(env, values)
-    }
-    pub fn log10SumLog10Pair(env: &mut JNIEnv, a: f64, b: f64) -> Result<f64> {
-        Log10Methods::default().log10SumLog10Pair(env, a, b)
-    }
-    pub fn log10SumLog10Triple(env: &mut JNIEnv, a: f64, b: f64, c: f64) -> Result<f64> {
-        let (hi, first, second) = if a >= b && a >= c {
-            (a, b, c)
-        } else if b >= c {
-            (b, a, c)
-        } else {
-            (c, a, b)
-        };
-        let inner = 1.0 + pow10(env, first - hi)? + pow10(env, second - hi)?;
-        Ok(hi + unary(env, "log10", inner)?)
-    }
-    pub fn normalizeLog10(env: &mut JNIEnv, values: &mut [f64]) -> Result<()> {
-        Log10Methods::default().normalizeLog10(env, values)
-    }
-}
-#[cfg(feature = "htsjdk-jni")]
-pub(crate) use genotyping::Log10Methods;
-#[cfg(feature = "htsjdk-jni")]
-pub use genotyping::{
-    log10SumLog10, log10SumLog10Pair, log10SumLog10Triple, normalizeLog10, pow10,
-};
-
-#[cfg(feature = "htsjdk-jni")]
-#[allow(non_snake_case)]
-pub fn normalizeSumToOne(
-    env: &mut jni::JNIEnv,
-    array: &[f64],
-) -> crate::reference_types::HtsResult<Vec<f64>> {
-    use crate::reference_types::{Failure, HtsResult};
-    let total = sum(array);
-    if total < 0.0 || total.is_nan() {
-        let description = env.with_local_frame(4, |env| -> HtsResult<String> {
-            let text: jni::objects::JString = env
-                .call_static_method(
-                    "java/lang/Double",
-                    "toString",
-                    "(D)Ljava/lang/String;",
-                    &[total.into()],
-                )?
-                .l()?
-                .into();
-            let value = env.get_string(&text)?.into();
-            Ok(value)
-        })?;
-        return Err(Failure(3,format!("java.lang.IllegalArgumentException: Values in probability array sum to a negative number {description}")));
-    }
-    Ok(array.iter().map(|x| x / total).collect())
-}
-
-/// Start with function(min), even for an empty interval, as in the original.
-#[cfg(feature = "htsjdk-jni")]
-#[allow(non_snake_case)]
-pub fn sumArrayFunction(
-    min: i32,
-    max: i32,
-    mut function: impl FnMut(i32) -> crate::reference_types::HtsResult<Vec<f64>>,
-) -> crate::reference_types::HtsResult<Vec<f64>> {
-    use crate::reference_types::Failure;
-    if max < min {
-        return Err(Failure(
-            3,
-            "java.lang.IllegalArgumentException: max must be at least as great as min".into(),
-        ));
-    }
-    let mut result = function(min)?;
-    for n in min.wrapping_add(1)..max {
-        let values = function(n)?;
-        if values.len() != result.len() {
-            return Err(Failure(3, "java.lang.IllegalArgumentException: array function returns different sizes for different inputs!".into()));
-        }
-        for (total, value) in result.iter_mut().zip(values) {
-            *total += value;
-        }
-    }
-    Ok(result)
-}
-
 /// The first maximum wins, including equal values and an initial NaN.
-#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 #[allow(non_snake_case)]
 pub fn maxElementIndex(array: &[f64]) -> crate::failure::HtsResult<usize> {
     if array.is_empty() {
@@ -615,26 +127,38 @@ pub fn maxElementIndex(array: &[f64]) -> crate::failure::HtsResult<usize> {
     Ok(maxI)
 }
 
-#[cfg(feature = "htsjdk-jni")]
+fn array_at<T: Copy>(array: &[T], index: i32) -> HtsResult<T> {
+    array.get(index as usize).copied().ok_or_else(|| {
+        Failure(3, format!(
+            "java.lang.ArrayIndexOutOfBoundsException: Index {index} out of bounds for length {}",
+            array.len()
+        ))
+    })
+}
+
+/// Java validates the array and the order of the bounds, then checks indices
+/// only on actual array access. A zero-length range can return its start.
 #[allow(non_snake_case)]
-pub fn sampleIndicesWithoutReplacement(
-    env: &mut jni::JNIEnv,
-    n: i32,
-    k: i32,
-) -> crate::reference_types::HtsResult<Vec<i32>> {
-    let random = crate::utils::getRandomDataGenerator(env)?;
-    let values = crate::instance_method::invoke!(
-        env,
-        random,
-        "nextPermutation",
-        "(II)[I",
-        &[n.into(), k.into()]
-    )?
-    .l()?;
-    let values = env.auto_local(jni::objects::JIntArray::from(values));
-    let mut result = vec![0; env.get_array_length(&*values)? as usize];
-    env.get_int_array_region(&*values, 0, &mut result)?;
-    Ok(result)
+pub fn maxElementIndexRange(array: &[f64], start: i32, endIndex: i32) -> HtsResult<i32> {
+    if array.is_empty() {
+        return Err(Failure(3, "java.lang.IllegalArgumentException: array may not be empty".into()));
+    }
+    if start > endIndex {
+        return Err(Failure(3, "java.lang.IllegalArgumentException: Start cannot be after end.".into()));
+    }
+    let mut maxI = start;
+    for i in start.wrapping_add(1)..endIndex {
+        // Keep the left-to-right order of array reads, even for invalid bounds.
+        if array_at(array, i)? > array_at(array, maxI)? {
+            maxI = i;
+        }
+    }
+    Ok(maxI)
+}
+
+#[allow(non_snake_case)]
+pub fn maxElementIndexTo(array: &[f64], endIndex: i32) -> HtsResult<i32> {
+    maxElementIndexRange(array, 0, endIndex)
 }
 
 /// MathUtils.maxElementIndex(int[]). Ties retain the first index.
@@ -651,24 +175,50 @@ pub fn maxElementIndexInt(array: &[i32]) -> usize {
     maxIndex
 }
 
-#[cfg(feature = "htsjdk-jni")]
 #[allow(non_snake_case)]
-pub fn normalDistribution(
-    env: &mut jni::JNIEnv,
-    mean: f64,
-    sd: f64,
-    x: f64,
-) -> crate::reference_types::HtsResult<f64> {
-    use crate::reference_types::Failure;
-    if sd < 0.0 || sd.is_nan() {
-        return Err(Failure(3, "java.lang.IllegalArgumentException: sd: Standard deviation of normal must be >= 0".into()));
+pub fn arrayMaxInt(array: &[i32]) -> HtsResult<i32> {
+    array_at(array, maxElementIndexInt(array) as i32)
+}
+
+#[allow(non_snake_case)]
+pub fn arrayMaxRange(array: &[i32], from: i32, to: i32, defaultValue: i32) -> HtsResult<i32> {
+    if to <= from {
+        if from < 0 {
+            // Explicit ArrayIndexOutOfBoundsException(int), unlike a VM bounds check.
+            return Err(Failure(3, format!(
+                "java.lang.ArrayIndexOutOfBoundsException: Array index out of range: {from}"
+            )));
+        }
+        return Ok(defaultValue);
     }
-    if !(mean.is_finite() && sd.is_finite() && x.is_finite()) {
-        return Err(Failure(3, "java.lang.IllegalArgumentException: mean, sd, or, x : Normal parameters must be well formatted (non-INF, non-NAN)".into()));
+    let mut value = array_at(array, from)?;
+    for i in from + 1..to {
+        value = value.max(array_at(array, i)?);
     }
-    let arg = -(x - mean) * (x - mean) / (2.0 * sd * sd);
-    let exp = env.call_static_method("java/lang/Math", "exp", "(D)D", &[arg.into()])?.d()?;
-    Ok(exp / (sd * std::f64::consts::TAU.sqrt()))
+    Ok(value)
+}
+
+#[allow(non_snake_case)]
+pub fn arrayMax(array: &[f64]) -> HtsResult<f64> {
+    Ok(array[maxElementIndex(array)?])
+}
+
+#[allow(non_snake_case)]
+pub fn arrayMin(array: &[i32]) -> HtsResult<i32> {
+    let first = array_at(array, 0)?;
+    Ok(array[1..].iter().copied().fold(first, i32::min))
+}
+
+#[allow(non_snake_case)]
+pub fn minElementIndex(array: &[i32]) -> HtsResult<usize> {
+    array.iter().enumerate().min_by_key(|&(_, value)| *value)
+        .map(|(index, _)| index)
+        .ok_or_else(|| Failure(3, "java.lang.IllegalArgumentException: array may not be empty".into()))
+}
+
+#[allow(non_snake_case)]
+pub fn toIntExactOrThrow<E>(toConvert: i64, exceptionSupplier: impl FnOnce() -> E) -> Result<i32, E> {
+    i32::try_from(toConvert).map_err(|_| exceptionSupplier())
 }
 
 #[derive(Clone, Default)]
@@ -686,6 +236,11 @@ impl RunningAverage {
         self.mean += (obs - self.mean) / self.obs_count as f64;
         self.s += (obs - old) * (obs - self.mean);
     }
+    pub fn addAll(&mut self, observations: impl IntoIterator<Item = f64>) {
+        for obs in observations {
+            self.add(obs);
+        }
+    }
     pub fn mean(&self) -> f64 {
         self.mean
     }
@@ -698,72 +253,21 @@ impl RunningAverage {
     pub fn stddev(&self) -> f64 {
         self.var().sqrt()
     }
+    pub fn merge(&mut self, other: &Self) {
+        let count = self.obs_count.wrapping_add(other.obs_count);
+        if self.obs_count > 0 || other.obs_count > 0 {
+            self.mean = (self.mean * self.obs_count as f64 + other.mean * other.obs_count as f64)
+                / count as f64;
+            // The original adds the two accumulated sums without a correction
+            // for the difference between their means.
+            self.s += other.s;
+        }
+        self.obs_count = count;
+    }
 }
 
-/// Integer median uses the original Commons Math estimator and rounding.
-#[cfg(feature = "htsjdk-jni")]
-pub fn median(env: &mut jni::JNIEnv, values: &[i32]) -> jni::errors::Result<i32> {
-    env.with_local_frame(8, |env| {
-        let estimator = env.new_object(
-            "org/apache/commons/math3/stat/descriptive/rank/Median", "()V", &[],
-        )?;
-        let mut doubles = vec![0.0; values.len()];
-        median_values(values, &mut doubles);
-        let array = env.new_double_array(values.len() as i32)?;
-        env.set_double_array_region(&array, 0, &doubles)?;
-        let value = env.call_method(&estimator, "evaluate", "([D)D", &[(&array).into()])?.d()?;
-        Ok(env.call_static_method(
-            "org/apache/commons/math3/util/FastMath", "round", "(D)J", &[value.into()],
-        )?.j()? as i32)
-    })
-}
-
-#[cfg(feature = "htsjdk-jni")]
-pub(crate) fn digamma(
-    cache: &mut crate::digamma_cache::DigammaCache,
-    math: &mut crate::cluster_math::ClusterMath,
-    i: i32,
-) -> crate::reference_types::HtsResult<f64> {
-    cache.get(math, i)
-}
 #[allow(non_snake_case)]
 pub fn fastBernoulliEntropy(p: f64) -> f64 {
     let product = p * (1.0 - p);
     product * (11.0 + 33.0 * product) / (2.0 + 20.0 * product)
-}
-
-/// The lowercase-s overload used on either side of a posterior maximum.
-/// Sum the other terms starting at zero, then add one (unlike log10SumLog10).
-#[cfg(feature = "htsjdk-jni")]
-#[allow(non_snake_case)]
-pub(crate) fn log10sumLog10(
-    env: &mut jni::JNIEnv,
-    values: &[f64],
-) -> crate::reference_types::HtsResult<f64> {
-    use crate::{index_range::IndexRange, natural_log_utils::unary, reference_types::Failure};
-    if values.len() < 2 {
-        return Ok(values.first().copied().unwrap_or(f64::NEG_INFINITY));
-    }
-    let best = maxElementIndex(values)?;
-    let max = values[best];
-    if max == f64::NEG_INFINITY {
-        return Ok(max);
-    }
-    let range = IndexRange::new(0, values.len() as i32).map_err(|m| Failure(3, m))?;
-    let sum = 1.0
-        + range.try_sum(|i| {
-            if i as usize == best {
-                Ok(0.0)
-            } else {
-                pow10(env, values[i as usize] - max)
-            }
-        })?;
-    if sum.is_nan() || sum == f64::INFINITY {
-        return Err(Failure(
-            3,
-            "java.lang.IllegalArgumentException: log10p values must be non-infinite and non-NAN"
-                .into(),
-        ));
-    }
-    Ok(max + unary(env, "log10", sum)?)
 }

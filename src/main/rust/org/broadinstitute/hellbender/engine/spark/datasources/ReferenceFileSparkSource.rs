@@ -3,7 +3,7 @@
 #![allow(non_snake_case)]
 use crate::{
     failure::{Failure, HtsResult},
-    reference_spark_source::ReferenceSparkSource,
+    reference_spark_source::{readReferenceBases, ReferenceSparkSource},
     simple_interval::SimpleInterval,
     utils_reference_bases_native::ReferenceBases,
     variant_walker::native::user,
@@ -23,7 +23,7 @@ pub struct ReferenceFileSparkSource<'p> {
 
 impl<'p> ReferenceFileSparkSource<'p> {
     pub fn new(spec: &'p HtsPath) -> HtsResult<Self> {
-        let referencePath = spec.toPath().map_err(user)?;
+        let referencePath = spec.toPath().map_err(crate::gatk_path::inputPathFailure)?;
         if !referencePath.exists() {
             return Err(user(format!(
                 "The specified fasta file ({}) does not exist.",
@@ -54,14 +54,9 @@ impl<'p> ReferenceFileSparkSource<'p> {
 impl ReferenceSparkSource for ReferenceFileSparkSource<'_> {
     fn getReferenceBases<'i>(&self, interval: &'i SimpleInterval) -> HtsResult<ReferenceBases<'i>> {
         self.withReference(|file| {
-            let seq = file.getSubsequenceAt(
-                interval.getContig(),
-                i64::from(interval.getStart()),
-                i64::from(interval.getEnd()),
-            )
-            .map_err(|error| Failure(3, error.toString()))?
-            .ok_or_else(|| user(format!("Unable to fetch reference bases for {interval}")))?;
-            ReferenceBases::new(seq, interval)
+            readReferenceBases(file, interval, || {
+                user(format!("Unable to fetch reference bases for {interval}"))
+            })
         })
     }
 

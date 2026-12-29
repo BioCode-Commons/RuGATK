@@ -2,7 +2,7 @@
 #![allow(non_snake_case)]
 use crate::{
     interval_utils::{beginOfShard, endOfShard, shardIndex},
-    reference_types::{Failure, HtsResult},
+    failure::{Failure, HtsResult},
     simple_interval::SimpleInterval,
 };
 

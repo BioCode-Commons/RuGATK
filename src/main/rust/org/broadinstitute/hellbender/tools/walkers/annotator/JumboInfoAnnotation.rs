@@ -10,7 +10,7 @@ impl super::Annotation for JumboInfoAnnotation {
     const NAME: &'static str = stringify!(JumboInfoAnnotation);
 }
 
-#[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+#[cfg(feature = "gkl-bgzf")]
 impl crate::variant_annotator::VariantAnnotation for JumboInfoAnnotation {
     fn annotationType(&self) -> ruhtsjdk::htsjdk::variant::vcf::SupportedHeaderLineType {
         ruhtsjdk::htsjdk::variant::vcf::SupportedHeaderLineType::INFO
@@ -21,8 +21,7 @@ impl crate::variant_annotator::VariantAnnotation for JumboInfoAnnotation {
         match self {
             Self::AssemblyComplexity => &[HAPLOTYPE_EQUIVALENCE_COUNTS_KEY,
                 HAPLOTYPE_COMPLEXITY_KEY, HAPLOTYPE_DOMINANCE_KEY],
-            Self::HaplotypeFilteringAnnotation => &[HAPLOTYPES_BEFORE_FILTERING_KEY,
-                HAPLOTYPES_FILTERED_KEY],
+            Self::HaplotypeFilteringAnnotation => crate::haplotype_filtering_annotation::getKeyNames(),
         }
     }
 }

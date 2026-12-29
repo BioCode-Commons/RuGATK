@@ -1,436 +1,226 @@
-//! Resolve annotation names and groups for the pinned GATK release.
-//! Names identify the shared annotation instances owned by the calling engine.
+//! Descriptor validation for native commands that enable named annotations
+//! and groups. Registered names whose computations are not implemented
+//! remain the responsibility of the calling annotation engine.
 #![allow(non_snake_case)]
-use crate::gatk_annotation_argument_collection::GATKAnnotationArgumentCollection;
-use crate::read_walker::filter_options::header::{getDuplicatedItems, intersection};
-use crate::reference_types::{Failure, HtsResult};
-use jni::JNIEnv;
-use std::collections::{BTreeMap, BTreeSet};
-
-const PACKAGE: &str = "org.broadinstitute.hellbender.tools.walkers.annotator";
-
-fn packageFor(groups: &[&str]) -> &'static str {
-    if groups.contains(&"AS_StandardAnnotation") {
-        "org.broadinstitute.hellbender.tools.walkers.annotator.allelespecific"
-    } else if groups.contains(&"StandardFlowBasedAnnotation") {
-        "org.broadinstitute.hellbender.tools.walkers.annotator.flow"
-    } else {
-        PACKAGE
-    }
-}
-
-const OWNER: &str =
-    "org.broadinstitute.hellbender.cmdline.GATKPlugin.GATKAnnotationPluginDescriptor";
-
-use crate::gatk_annotation_registry::ANNOTATIONS;
-
-use crate::command_line_program::{
-    self as program, Argument,
-    Cardinality::{Bool, ManyOptional, Optional},
+use crate::{
+    failure::{Failure, HtsResult},
+    gatk_annotation_registry::{annotation::{Annotation, StandardAnnotation}, ANNOTATIONS},
 };
-use crate::variant_walker::arguments::arg;
-const FOUNDER: &str = "founder-id";
-const PEDIGREE: &str = "pedigree";
-const FLOW: &str = "flow-order-for-annotations";
-pub(crate) const ARGUMENTS: [Argument; 3] = [
-    arg(FOUNDER, FOUNDER, "String", ManyOptional),
-    arg(PEDIGREE, "ped", "GATKPath", Optional),
-    arg(FLOW, "", "String", ManyOptional),
-];
+use rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments;
+use rupicard_jdk::java::util::hash_set::BorrowedStringSet;
 
+/// As in isDependentArgumentAllowed, evaluate explicit names, requested
+/// groups and the tool's StandardAnnotation group before applying exclusions.
+/// A disabled owner is diagnosed separately by validateAndResolvePlugins.
+fn isDependentArgumentAllowed(args: &ParsedArguments<'_>, name: &str) -> bool {
+    isEnabledBeforeExclusions(args, name, &[StandardAnnotation::NAME])
+}
+
+fn isEnabledBeforeExclusions(args: &ParsedArguments<'_>, name: &str, defaults: &[&str]) -> bool {
+    args.values("annotation").iter().any(|n| n == name)
+        || ANNOTATIONS.iter().any(|(known, groups)| {
+            *known == name && (defaults.iter().any(|g| groups.contains(g))
+                || args.values("annotation-group").iter().any(|g| groups.contains(&g.as_str())))
+        })
+}
+
+const MODE: &str = "assembly-complexity-reference-mode";
 const PRIOR: &str = "dirichlet-prior-pseudo-count";
-const KEEP_PRIOR: &str = "dirichlet-keep-prior-in-count";
+const KEEP: &str = "dirichlet-keep-prior-in-count";
 const DECAY: &str = "pseudo-count-weight-decay-rate";
-const ASSEMBLY: &str = "assembly-complexity-reference-mode";
-const GQ: &str = "denovo-parent-gq-threshold";
+const PARENT_GQ: &str = "denovo-parent-gq-threshold";
 const DEPTH: &str = "denovo-depth-threshold";
-const OLD_RMS: &str = "allow-old-rms-mapping-quality-annotation-data";
 
-/// Argument declarations from the four annotation plugins with dependent
-/// options. An explicit value is legal only for a requested predecessor.
-pub(crate) const DEPENDENT: &[(Argument, &str)] = &[
-    (arg(ASSEMBLY, "", "Boolean", Bool), "AssemblyComplexity"),
-    (arg(OLD_RMS, "", "Boolean", Bool), "RMSMappingQuality"),
-    (arg(PRIOR, "", "Double", Optional), "AllelePseudoDepth"),
-    (arg(KEEP_PRIOR, "", "Boolean", Bool), "AllelePseudoDepth"),
-    (arg(DECAY, "", "Double", Optional), "AllelePseudoDepth"),
-    (arg(GQ, "", "Integer", Optional), "PossibleDeNovo"),
-    (arg(DEPTH, "", "Integer", Optional), "PossibleDeNovo"),
-];
-
-pub struct AnnotationArguments {
-    pub prior: f64,
-    pub keepPriorInCount: bool,
-    pub weightDecay: f64,
-    pub germlineMode: bool,
-    pub parentGQThreshold: i32,
-    pub depthThreshold: i32,
-    pub allowOlderRawKeyValues: bool,
+/// The two joint callers have no haplotype or read likelihoods. Their
+/// dependent options still participate in argument validation and the
+/// command line recorded by the writer, in Barclay declaration order.
+pub(crate) fn jointArgumentDefaults(
+    args: &ParsedArguments<'_>,
+) -> [(&'static str, Option<&'static str>); 7] {
+    let assembly = isDependentArgumentAllowed(args, "AssemblyComplexity");
+    let pseudo = isDependentArgumentAllowed(args, "AllelePseudoDepth");
+    let deNovo = isDependentArgumentAllowed(args, "PossibleDeNovo");
+    [
+        (MODE, assembly.then_some("false")),
+        ("allow-old-rms-mapping-quality-annotation-data", Some("false")),
+        (PRIOR, pseudo.then_some("1.0")),
+        (KEEP, pseudo.then_some("false")),
+        (DECAY, pseudo.then_some("1.0")),
+        (PARENT_GQ, deNovo.then_some("20")),
+        (DEPTH, deNovo.then_some("0")),
+    ]
 }
 
-impl Default for AnnotationArguments {
-    fn default() -> Self {
-        Self {
-            prior: 1.0,
-            keepPriorInCount: false,
-            weightDecay: 1.0,
-            germlineMode: false,
-            parentGQThreshold: 20,
-            depthThreshold: 0,
-            allowOlderRawKeyValues: false,
+pub(crate) fn validateJointArguments(args: &ParsedArguments<'_>) -> HtsResult<()> {
+    use rupicard_jdk::java::lang::{double, j_str::JStr};
+    // Barclay constructs and range-checks values before checking owners.
+    for key in [PRIOR, DECAY] {
+        let Some(raw) = args.get(key) else { continue };
+        if raw == "null" {
+            return Err(Failure(1, format!(
+                "Illegal argument value: Argument '{key}' is not a nullable argument type."
+            )));
+        }
+        let value = double::parseDouble(&JStr::from(raw)).map_err(|_| Failure(1, format!(
+            "Argument {key} has a bad value: {raw}. Failure constructing 'Double' from the string '{raw}'."
+        )))?;
+        if key == DECAY && value < 0.0 {
+            return Err(Failure(1, format!(
+                "Argument {key} has a bad value: {}. minimum allowed value 0.0",
+                double::toString(value)
+            )));
         }
     }
-}
-
-pub(crate) fn doubleValue(env: &mut JNIEnv, name: &str, raw: &str) -> HtsResult<f64> {
-    let value = env.new_string(raw)?;
-    let number = match env.call_static_method(
-        "java/lang/Double",
-        "valueOf",
-        "(Ljava/lang/String;)Ljava/lang/Double;",
-        &[(&value).into()],
-    ) {
-        Ok(n) => n.l()?,
-        Err(e) => {
-            if crate::reference_types::exception_if(env, "java/lang/NumberFormatException")?
-                .is_some()
-            {
-                return Err(program::ArgumentExceptionSite::InvalidNumber.error(Failure(1,format!("Argument {name} has a bad value: {raw}. Failure constructing 'Double' from the string '{raw}'."))));
-            }
-            return Err(e.into());
+    for key in [PARENT_GQ, DEPTH] {
+        let Some(raw) = args.get(key) else { continue };
+        if raw == "null" {
+            return Err(Failure(1, format!(
+                "Illegal argument value: Argument '{key}' is not a nullable argument type."
+            )));
         }
-    };
-    let n = env.call_method(&number, "doubleValue", "()D", &[])?.d()?;
-    if name == DECAY && n < 0.0 {
-        let value = crate::reference_types::text(env, &number, "toString")?;
-        return Err(program::ArgumentExceptionSite::OutOfRange.error(Failure(
-            1,
-            format!("Argument {name} has a bad value: {value}. minimum allowed value 0.0"),
-        )));
+        rupicard_jdk::java::lang::integer::parseInt(&JStr::from(raw)).map_err(|_| Failure(1, format!(
+            "Argument {key} has a bad value: {raw}. Failure constructing 'Integer' from the string '{raw}'."
+        )))?;
     }
-    Ok(n)
-}
-
-type Plugin = (&'static str, &'static [&'static str]);
-
-pub struct GATKAnnotationPluginDescriptor {
-    packages: Vec<String>,
-    discovered: Vec<Plugin>,
-    toolDefaultAnnotations: Vec<&'static str>,
-    toolDefaultGroups: Vec<String>,
-    pub annotationArguments: AnnotationArguments,
-    pub pedigree: crate::pedigree_annotation::PedigreeAnnotation,
-    pub flow: crate::flow_annotator_base::FlowAnnotatorBase,
-    resolvedInstances: BTreeMap<&'static str, &'static str>,
-}
-
-impl GATKAnnotationPluginDescriptor {
-    pub fn new(toolDefaultGroups: &[&str]) -> Self {
-        Self::withPackages(toolDefaultGroups, PACKAGE)
-    }
-
-    pub(crate) fn withPackages(toolDefaultGroups: &[&str], configured: &str) -> Self {
-        let packages: Vec<String> = configured.split(',').map(|p| p.trim().to_owned()).collect();
-        // Only enumerate classes in the pinned release, with the same recursive
-        // package boundary as Barclay. Do not invent plugin classes from names.
-        let discovered = ANNOTATIONS
-            .iter()
-            .copied()
-            .filter(|(_, groups)| {
-                let package = packageFor(groups);
-                packages.iter().any(|p| {
-                    package == p
-                        || package
-                            .strip_prefix(p.as_str())
-                            .is_some_and(|s| s.starts_with('.'))
-                })
-            })
-            .collect();
-        Self {
-            packages,
-            discovered,
-            toolDefaultAnnotations: Vec::new(),
-            toolDefaultGroups: toolDefaultGroups.iter().map(|g| g.to_string()).collect(),
-            annotationArguments: Default::default(),
-            pedigree: Default::default(),
-            flow: Default::default(),
-            resolvedInstances: BTreeMap::new(),
-        }
-    }
-
-    pub(crate) fn bindArguments(
-        &mut self,
-        env: &mut JNIEnv,
-        values: &[(&Argument, Vec<String>)],
-    ) -> HtsResult<()> {
-        for (field, items) in values {
-            let value = items.first().map(String::as_str);
-            let enabled = || value.is_some_and(|v| v.eq_ignore_ascii_case("true"));
-            let plugin = &mut self.annotationArguments;
-            match field.name {
-                PRIOR => plugin.prior = doubleValue(env, PRIOR, value.unwrap_or("null"))?,
-                KEEP_PRIOR => plugin.keepPriorInCount = enabled(),
-                DECAY => plugin.weightDecay = doubleValue(env, DECAY, value.unwrap_or("null"))?,
-                ASSEMBLY => plugin.germlineMode = enabled(),
-                GQ => plugin.parentGQThreshold = program::integerValue(env, field, value)?,
-                DEPTH => plugin.depthThreshold = program::integerValue(env, field, value)?,
-                OLD_RMS => plugin.allowOlderRawKeyValues = enabled(),
-                FOUNDER => self.pedigree.setFounderIds(items),
-                PEDIGREE => {
-                    program::validateGATKPaths(env, field, items)?;
-                    self.pedigree.setPedigreeFile(items.first().cloned());
-                }
-                FLOW => self.flow.setFlowOrder(items),
-                _ => {}
-            }
-        }
-        Ok(())
-    }
-
-    pub(crate) fn validatePluginArgumentValues(
-        &self,
-        args: &impl GATKAnnotationArgumentCollection,
-        values: &[(&Argument, Vec<String>)],
-    ) -> HtsResult<()> {
-        for (field, owner) in DEPENDENT {
-            if values.iter().any(|(f, _)| f.name == field.name)
-                && !self.isDependentArgumentAllowed(args, owner)
-            {
-                return Err(Failure(1,format!("Argument \"{}/{}\" is only valid when the argument \"{owner}\" is specified",field.short,field.name)));
-            }
-        }
-        Ok(())
-    }
-
-    fn validateSharedArguments(&self, env: &mut JNIEnv) -> HtsResult<()> {
-        if self.pedigree.supplied() {
-            let mut matched = false;
-            for annotation in self
-                .getResolvedInstances()
-                .filter(|n| crate::pedigree_annotation::ANNOTATIONS.contains(n))
-            {
-                matched = true;
-                self.pedigree.validateArguments(env, annotation)?;
-            }
-            if !matched {
-                return Err(Failure(1,format!("Pedigree argument \"{PEDIGREE}\" or \"{FOUNDER}\" was specified without a pedigree annotation being requested, (eg: {}))",crate::pedigree_annotation::ANNOTATIONS.join(", "))));
-            }
-        }
-        if !self.flow.flowOrder().is_empty()
-            && !self
-                .getResolvedInstances()
-                .any(|n| crate::flow_annotator_base::ANNOTATIONS.contains(&n))
-        {
-            return Err(Failure(1,format!("Flow argument \"{FLOW}\" was specified without a flow based annotation being requested, (eg: {}))",crate::flow_annotator_base::ANNOTATIONS.join(", "))));
-        }
-        Ok(())
-    }
-
-    pub fn getPluginBaseClass(&self) -> &'static str {
-        "org.broadinstitute.hellbender.tools.walkers.annotator.Annotation"
-    }
-
-    pub fn getPackageNames(&self) -> &[String] {
-        &self.packages
-    }
-    pub fn getDisplayName(&self) -> &'static str {
-        "annotation"
-    }
-
-    fn defaultGroupMembers(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.discovered.iter().filter_map(|&(name, groups)| {
-            self.toolDefaultGroups
-                .iter()
-                .any(|g| groups.contains(&g.as_str()))
-                .then_some(name)
-        })
-    }
-
-    pub fn getDefaultInstances(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.toolDefaultAnnotations.iter().copied()
-    }
-
-    fn checkDefaultGroups(&self, operation: &str) -> HtsResult<()> {
-        if self.toolDefaultGroups.iter().any(|g| {
-            !self
-                .discovered
-                .iter()
-                .any(|(_, groups)| groups.contains(&g.as_str()))
-        }) {
-            return Err(Failure(3,format!("java.lang.NullPointerException: Cannot invoke \"java.util.Map.{operation}()\" because the return value of \"java.util.Map.get(Object)\" is null")));
-        }
-        Ok(())
-    }
-
-    pub fn getAllowedValuesForDescriptorHelp(
-        &self,
-        name: &str,
-    ) -> HtsResult<Option<BTreeSet<&'static str>>> {
-        Ok(match name {
-            "annotation" => Some(self.discovered.iter().map(|&(name, _)| name).collect()),
-            "annotations-to-exclude" => {
-                self.checkDefaultGroups("keySet")?;
-                Some(
-                    self.defaultGroupMembers()
-                        .chain(self.getDefaultInstances())
-                        .collect(),
-                )
-            }
-            "annotation-group" => Some(
-                self.discovered
-                    .iter()
-                    .flat_map(|(_, groups)| groups.iter().copied())
-                    .collect(),
-            ),
-            _ => None,
-        })
-    }
-
-    /// Return the fully qualified class name without loading GATK classes.
-    pub fn getClassForPluginHelp(&self, name: &str) -> Option<String> {
-        self.discovered
-            .iter()
-            .find(|(n, _)| *n == name)
-            .map(|(_, groups)| format!("{}.{name}", packageFor(groups)))
-    }
-
-    pub(crate) fn dependentArguments(&self) -> impl Iterator<Item = Argument> + '_ {
-        DEPENDENT
-            .iter()
-            .filter(|(_, owner)| self.discovered.iter().any(|(n, _)| n == owner))
-            .map(|(field, _)| *field)
-    }
-
-    pub fn isDependentArgumentAllowed(
-        &self,
-        args: &impl GATKAnnotationArgumentCollection,
-        predecessorName: &str,
-    ) -> bool {
-        args.getUserEnabledAnnotationNames()
-            .iter()
-            .any(|n| n == predecessorName)
-            || self.discovered.iter().any(|&(name, groups)| {
-                name == predecessorName
-                    && args
-                        .getUserEnabledAnnotationGroups()
-                        .iter()
-                        .chain(&self.toolDefaultGroups)
-                        .any(|g| groups.contains(&g.as_str()))
-            })
-    }
-
-    /// Validate the user selection before applying tool default groups. Only
-    /// groups supplied by the tool are implicit in the GenotypeGVCFs path.
-    pub fn validateAndResolvePlugins(
-        env: &mut JNIEnv,
-        args: &impl GATKAnnotationArgumentCollection,
-        toolDefaultGroups: &[&str],
-    ) -> HtsResult<Self> {
-        let mut descriptor = Self::new(toolDefaultGroups);
-        descriptor.resolve(env, args)?;
-        Ok(descriptor)
-    }
-
-    pub(crate) fn resolve(
-        &mut self,
-        env: &mut JNIEnv,
-        args: &impl GATKAnnotationArgumentCollection,
-    ) -> HtsResult<()> {
-        let enabled = args.getUserEnabledAnnotationNames();
-        let disabled = args.getUserDisabledAnnotationNames();
-        let groups = args.getUserEnabledAnnotationGroups();
-        for (names, action) in [(enabled, "enabled"), (disabled, "disabled")] {
-            if let Some(duplicates) = getDuplicatedItems(env, names)? {
-                return Err(Failure(1,format!("Illegal argument value: The annotation(s) are {action} more than once: {duplicates}")));
-            }
-        }
-        if let Some(both) = intersection(env, enabled, disabled)? {
-            return Err(Failure(
-                1,
-                format!("The annotation(s): {both} are both enabled and disabled"),
-            ));
-        }
-        let find = |name: &str| self.discovered.iter().find(|(s, _)| *s == name);
-        for name in disabled {
-            if find(name).is_none() {
-                return Err(Failure(
-                    1,
-                    format!("Illegal argument value: Disabled annotation ({name}) does not exist"),
-                ));
-            }
-            crate::logging_utils::log(
-                env,
-                OWNER,
-                "warn",
-                &format!("Disabled annotation ({name}) is not enabled by this tool"),
-            )?;
-        }
-        for group in &self.toolDefaultGroups {
-            if groups.iter().any(|g| g == group) {
-                crate::logging_utils::log(env,OWNER,"warn",&format!("Redundant enabled annotation group ({group}) is enabled for this tool by default"))?;
-            }
-        }
-        let selected =
-            |memberships: &[&str]| groups.iter().any(|g| memberships.contains(&g.as_str()));
-        let default = |memberships: &[&str]| {
-            self.toolDefaultGroups
-                .iter()
-                .any(|g| memberships.contains(&g.as_str()))
+    for key in [MODE, PRIOR, KEEP, DECAY, PARENT_GQ, DEPTH] {
+        let owner = match key {
+            MODE => "AssemblyComplexity",
+            PARENT_GQ | DEPTH => "PossibleDeNovo",
+            _ => "AllelePseudoDepth",
         };
-        // Barclay calls isDependentArgumentAllowed for the annotations that
-        // declare @Argument members even when their options are not supplied.
-        for name in disabled {
-            if DEPENDENT.iter().any(|(_, owner)| name == owner)
-                && self.isDependentArgumentAllowed(args, name)
+        if args.has(key) && !isDependentArgumentAllowed(args, owner) {
+            return Err(Failure(1, format!(
+                "Argument \"/{key}\" is only valid when the argument \"{owner}\" is specified"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validateDuplicates(names: &[String], action: &str) -> HtsResult<()> {
+    let duplicates = crate::utils::getDuplicatedItems(names);
+    if !duplicates.is_empty() {
+        let duplicates = duplicates.join(", ");
+        return Err(Failure(
+            1,
+            format!("Illegal argument value: The annotation(s) are {action} more than once: {duplicates}"),
+        ));
+    }
+    Ok(())
+}
+
+// Barclay resolves descriptors before CommandLineProgram applies --verbosity.
+// These parse-time warnings are visible even with --QUIET --verbosity ERROR.
+pub(crate) fn warning(source: &str, message: std::fmt::Arguments<'_>) {
+    use ruhtsjdk::htsjdk::samtools::util::LogLevel;
+    crate::logging_utils::LoggingUtils::logDuringParsing(LogLevel::WARNING, source, message);
+}
+
+pub(crate) fn validateAndResolvePlugins(
+    enabled: &[String],
+    disabled: &[String],
+    groups: &[String],
+) -> HtsResult<()> {
+    validateWithDefaults(enabled, disabled, groups, &[StandardAnnotation::NAME])
+}
+
+/// VariantAnnotator has neither individual defaults nor default groups.
+/// Barclay checks dependent argument owners before resolving exclusions.
+#[cfg(feature = "gkl-bgzf")]
+pub(crate) fn variantArgumentAllowed(args: &ParsedArguments<'_>, name: &str) -> bool {
+    isEnabledBeforeExclusions(args, name, &[])
+}
+
+#[cfg(feature = "gkl-bgzf")]
+pub(crate) fn warnArgument(message: &str) {
+    warning("NamedArgumentDefinition", format_args!("{message}"));
+}
+
+/// The discovery registry is in the same simple-name order as the upstream
+/// TreeSet. Only the resolved annotations require a native implementation.
+#[cfg(feature = "gkl-bgzf")]
+pub(crate) fn variantAnnotationNames(args: &ParsedArguments<'_>) -> HtsResult<Vec<&'static str>> {
+    let enabled = args.values("annotation");
+    let disabled = args.values("annotations-to-exclude");
+    let groups = args.values("annotation-group");
+    validateWithDefaults(enabled, disabled, groups, &[])?;
+    let all = args.get("enable-all-annotations") == Some("true");
+    let mut resolved = Vec::new();
+    if all || !enabled.is_empty() || !groups.is_empty() {
+        for &(name, memberships) in ANNOTATIONS {
+            if (all || enabled.iter().any(|n| n == name)
+                || groups.iter().any(|g| memberships.contains(&g.as_str())))
+                && !disabled.iter().any(|n| n == name)
             {
+                resolved.push(name);
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+fn validateWithDefaults(
+    enabled: &[String],
+    disabled: &[String],
+    groups: &[String],
+    defaultGroups: &[&str],
+) -> HtsResult<()> {
+    const LOGGER: &str = "GATKAnnotationPluginDescriptor";
+    validateDuplicates(enabled, "enabled")?;
+    validateDuplicates(disabled, "disabled")?;
+    if !disabled.is_empty() {
+        if enabled.iter().any(|name| disabled.contains(name)) {
+            // The descriptor constructs the full enabled HashSet before retainAll.
+            let set = BorrowedStringSet::fromCollection(enabled.iter().map(String::as_str));
+            let bad = set.iter()
+                .filter(|&name| disabled.iter().any(|n| n == name))
+                .collect::<Vec<_>>().join(", ");
+            return Err(Failure(1, format!("The annotation(s): {bad} are both enabled and disabled")));
+        }
+        for name in disabled {
+            if !ANNOTATIONS.iter().any(|(known, _)| *known == name) {
+                return Err(Failure(1, format!("Illegal argument value: Disabled annotation ({name}) does not exist")));
+            }
+            // These tools declare no individual defaults. Membership
+            // in a default group does not suppress the descriptor's warning.
+            warning(LOGGER, format_args!("Disabled annotation ({name}) is not enabled by this tool"));
+        }
+    }
+    // Java intersects a set of tool defaults with user groups, so a repeated
+    // request for the sole default group produces just one warning.
+    for &group in defaultGroups {
+        if groups.iter().any(|g| g == group) {
+            warning(LOGGER, format_args!("Redundant enabled annotation group ({group}) is enabled for this tool by default"));
+        }
+    }
+    if !disabled.is_empty() {
+        // isDependentArgumentAllowed records argument owners even for
+        // options supplied by default. The joint callers declare the
+        // StandardAnnotation group, not individual default annotations.
+        // As in the descriptor, exclusions are checked in command-line order.
+        for name in disabled {
+            let owner = matches!(name.as_str(), "RMSMappingQuality" | "AllelePseudoDepth"
+                | "AssemblyComplexity" | "PossibleDeNovo");
+            if owner && ANNOTATIONS.iter().any(|(known, interfaces)| {
+                *known == name && (defaultGroups.iter().any(|g| interfaces.contains(g))
+                    || groups.iter().any(|group| interfaces.contains(&group.as_str())))
+            }) {
                 return Err(Failure(
                     1,
                     format!("Values were supplied for ({name}) that is also disabled"),
                 ));
             }
         }
-        for name in enabled {
-            if find(name).is_none() {
-                return Err(Failure(1, format!("Unrecognized annotation name: {name}")));
-            }
+    }
+    for name in enabled {
+        if !ANNOTATIONS.iter().any(|(known, _)| *known == name) {
+            return Err(Failure(1, format!("Unrecognized annotation name: {name}")));
         }
-        for group in groups {
-            if !self
-                .discovered
-                .iter()
-                .any(|(_, memberships)| memberships.contains(&group.as_str()))
-            {
-                return Err(Failure(
-                    1,
-                    format!("Unrecognized annotation group name: {group}"),
-                ));
-            }
+    }
+    for group in groups {
+        if !ANNOTATIONS.iter().any(|(_, list)| list.contains(&group.as_str())) {
+            return Err(Failure(1, format!("Unrecognized annotation group name: {group}")));
         }
-        let mut resolvedInstances = BTreeMap::new();
-        self.checkDefaultGroups("values")?;
-        for &(name, memberships) in &self.discovered {
-            if (args.getEnableAllAnnotations()
-                || selected(memberships)
-                || (!args.getDisableToolDefaultAnnotations() && default(memberships))
-                || enabled.iter().any(|s| s == name))
-                && !disabled.iter().any(|s| s == name)
-            {
-                resolvedInstances.insert(name, name);
-            }
-        }
-        self.toolDefaultAnnotations = self.defaultGroupMembers().collect();
-        self.resolvedInstances = resolvedInstances;
-        self.validateSharedArguments(env)
     }
-    #[cfg(feature = "jdk-math")]
-    pub(crate) fn resolvedInstancesMut(&mut self) -> &mut BTreeMap<&'static str, &'static str> {
-        &mut self.resolvedInstances
-    }
-
-    pub fn getResolvedInstances(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.resolvedInstances.values().copied()
-    }
-    pub fn getResolvedInstancesMap(&self) -> &BTreeMap<&'static str, &'static str> {
-        &self.resolvedInstances
-    }
+    Ok(())
 }

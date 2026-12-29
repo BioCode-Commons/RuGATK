@@ -1,245 +1,106 @@
-//! SAM-header TSV input and output for copy-number records.
+//! Metadata, immutable record views and SAM-prefixed table I/O. The concrete
+//! collections supply their column names and codecs at the read or write call.
 #![allow(non_snake_case)]
 use crate::{
-    copy_number_argument_validation_utils::illegalArgument,
-    copy_number_metadata_utils::fromHeader,
-    data_line::DataLine,
-    reference_types::{exception_if, text, Failure, HtsResult},
-    simple_sample_locatable_metadata::SimpleSampleLocatableMetadata,
-    table_column_collection::TableColumnCollection,
-    table_reader::{DataRow, TableReader},
-    table_utils::checkMandatoryColumns,
-    table_writer::TableWriter,
+    copy_number_metadata::Metadata,
+    failure::HtsResult,
+    simple_sample_metadata::SimpleSampleMetadata,
+    table_reader_native::TableReader,
+    variant_walker::native::user,
 };
-use jni::{objects::JObject, JNIEnv};
+use ruhtsjdk::htsjdk::samtools::{
+    util::{BufferedLineReader, IOUtil},
+    SAMFileHeader, SAMTextHeaderCodec,
+};
+use std::{
+    fs::File,
+    io::{BufWriter, Write},
+    path::Path,
+};
 
-use crate::java_stack_trace::{diagnostic, Site};
+pub use crate::copy_number_formats_utils::formatDouble;
 
-fn site(method: &'static str, line: i32) -> Site {
-    Site::new("org.broadinstitute.hellbender.tools.copynumber.formats.collections.AbstractRecordCollection",method,"AbstractRecordCollection.java",line)
+#[derive(Clone, Debug, PartialEq)]
+pub struct AbstractRecordCollection<M: Metadata, T> {
+    metadata: M,
+    records: Vec<T>,
 }
 
-pub(crate) fn propagate(mut error: Failure, frames: &[Site]) -> Failure {
-    if let Some(trace) = error.2.take() {
-        error.2 = Some(
-            frames
-                .iter()
-                .fold(Failure(error.0, trace), |e, s| s.native(e))
-                .1,
-        );
+impl<M: Metadata, T> AbstractRecordCollection<M, T> {
+    pub fn new(metadata: M, records: Vec<T>) -> Self {
+        Self { metadata, records }
     }
-    error.at_runtime(frames)
-}
 
-// As in Java try-with-resources, a close error must not replace a prior exception.
-fn finish<T>(
-    env: &mut JNIEnv,
-    body: HtsResult<T>,
-    close: impl FnOnce(&mut JNIEnv) -> HtsResult<()>,
-) -> HtsResult<T> {
-    let primary = if env.exception_check()? {
-        let thrown = env.exception_occurred()?;
-        env.exception_clear()?;
-        Some(thrown)
-    } else {
-        None
-    };
-    let closed = close(env);
-    if body.is_err() && env.exception_check()? {
-        let error = env.exception_occurred()?;
-        env.exception_clear()?;
-        if let Some(original) = &primary {
-            env.call_method(
-                original,
-                "addSuppressed",
-                "(Ljava/lang/Throwable;)V",
-                &[(&error).into()],
-            )?;
+    pub fn getMetadata(&self) -> &M {
+        &self.metadata
+    }
+
+    pub fn getRecords(&self) -> &[T] {
+        &self.records
+    }
+
+    pub fn size(&self) -> usize {
+        self.records.len()
+    }
+
+    pub(crate) fn intoRecords(self) -> Vec<T> {
+        self.records
+    }
+
+    pub fn write(
+        &self,
+        path: &Path,
+        samHeader: bool,
+        columns: &[&str],
+        encode: impl Fn(&T, &mut BufWriter<File>) -> std::io::Result<()>,
+    ) -> HtsResult<()> {
+        let mut output = BufWriter::new(File::create(path).map_err(user)?);
+        if samHeader {
+            output
+                .write_all(self.metadata.toHeader().getSAMString().as_bytes())
+                .map_err(user)?;
         }
+        writeln!(output, "{}", columns.join("\t")).map_err(user)?;
+        for record in &self.records {
+            encode(record, &mut output).map_err(user)?;
+        }
+        output.flush().map_err(user)
     }
-    if let Some(thrown) = primary {
-        env.throw(thrown)?;
-    }
-    let result = body?;
-    closed?;
-    Ok(result)
 }
 
-fn ioError(
-    env: &mut JNIEnv,
-    file: &JObject,
-    writeLine: Option<i32>,
-    error: Failure,
-) -> HtsResult<Failure> {
-    let mut exception = exception_if(env, "java/io/IOException")?;
-    if exception.is_none() && writeLine.is_none() {
-        exception = exception_if(env, "java/io/UncheckedIOException")?;
-    }
-    let Some(exception) = exception else {
-        return Ok(error);
-    };
-    let name = text(env, file, "getAbsolutePath")?;
-    let msg = env
-        .call_method(&exception, "getMessage", "()Ljava/lang/String;", &[])?
-        .l()?;
-    let message = if msg.is_null() {
-        let class = env.get_object_class(&exception)?;
-        text(env, &class, "getName")?
-    } else {
-        String::from(env.get_string(&jni::objects::JString::from(msg))?)
-    };
-    let (class, caller, reason) = if let Some(line) = writeLine {
-        (
-            crate::user_exception::COULD_NOT_CREATE_OUTPUT_FILE,
-            site("write", if line < 128 { 126 } else { 131 }),
-            format!("Couldn't write file {name} because exception {message}"),
-        )
-    } else {
-        (
-            "org.broadinstitute.hellbender.exceptions.UserException$CouldNotReadInputFile",
-            site("<init>", 93),
-            format!("Couldn't read file. Error was: {name} with exception: {message}"),
-        )
-    };
-    let mut failure = Failure(2, reason).with_java_trace(class, &[caller]);
-    env.throw(jni::objects::JThrowable::from(exception))?;
-    let frames = writeLine
-        .map(|line| site("write", line))
-        .into_iter()
-        .collect::<Vec<_>>();
-    let cause = diagnostic(env, error, &frames);
-    if let Some(trace) = failure.2.as_mut() {
-        trace.push_str("\nCaused by: ");
-        trace.push_str(&cause.1);
-    }
-    Ok(failure)
-}
-
-// The header is decoded from a separate stream, just as RecordCollectionReader.getHeader does.
-fn getHeader<'j>(env: &mut JNIEnv<'j>, source: &str) -> HtsResult<JObject<'j>> {
-    let name = env.new_string(source)?;
-    let mut input = env.new_object(
-        "java/io/FileInputStream",
-        "(Ljava/lang/String;)V",
-        &[(&name).into()],
-    )?;
-    if env
-        .call_static_method(
-            "htsjdk/samtools/util/IOUtil",
-            "hasBlockCompressedExtension",
-            "(Ljava/lang/String;)Z",
-            &[(&name).into()],
-        )?
-        .z()?
-    {
-        let buffered = env.new_object(
-            "java/io/BufferedInputStream",
-            "(Ljava/io/InputStream;)V",
-            &[(&input).into()],
-        )?;
-        input = TableReader::makeZippedInputStream(env, &buffered)?;
-    }
-    let reader = env.new_object(
-        "htsjdk/samtools/util/BufferedLineReader",
-        "(Ljava/io/InputStream;)V",
-        &[(&input).into()],
-    )?;
-    let body = (|| {
-        let codec = env.new_object("htsjdk/samtools/SAMTextHeaderCodec", "()V", &[])?;
-        Ok(env.call_method(codec,"decode","(Lhtsjdk/samtools/util/LineReader;Ljava/lang/String;)Lhtsjdk/samtools/SAMFileHeader;",&[(&reader).into(),(&name).into()])?.l()?)
-    })();
-    finish(env, body, |e| {
-        e.call_method(&reader, "close", "()V", &[])?;
-        Ok(())
+pub(crate) fn readRecords<T>(
+    path: &Path,
+    sampleRequired: bool,
+    required: &[&str],
+    decode: impl Fn(&[&str], &[usize]) -> HtsResult<T>,
+) -> HtsResult<(SAMFileHeader, Option<SimpleSampleMetadata>, Vec<T>)> {
+    readNumberedRecords(path, sampleRequired, required, |row, indices, _| {
+        decode(row, indices)
     })
 }
 
-pub(crate) fn read<T>(
-    env: &mut JNIEnv,
-    file: &JObject,
-    columns: &[&str],
-    decode: impl Fn(&mut JNIEnv, DataRow) -> HtsResult<T>,
-) -> HtsResult<(SimpleSampleLocatableMetadata, Vec<T>)> {
-    crate::io_utils::canReadFile(env, file).map_err(|e| propagate(e, &[site("<init>", 82)]))?;
-    let result = env.with_local_frame(32, |env| -> HtsResult<_> {
-        let path = env
-            .call_method(file, "toPath", "()Ljava/nio/file/Path;", &[])?
-            .l()?;
-        let mut reader = TableReader::withCommentPrefix(env, &path, '@').map_err(|e|propagate(e,&[
-            Site::new("org.broadinstitute.hellbender.tools.copynumber.formats.collections.AbstractRecordCollection$RecordCollectionReader","<init>","AbstractRecordCollection.java",180),
-            site("<init>",88),
-        ]))?;
-        let body = (|| {
-            let header = getHeader(env, reader.getSource())?;
-            let metadata = fromHeader(env, &header).map_err(|e|e.at_runtime(&[site("<init>",89)]))?;
-            let names = reader
-                .columns()
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>();
-            checkMandatoryColumns(
-                env,
-                &TableColumnCollection::new(&names)?,
-                &TableColumnCollection::new(columns)?,
-                |m| Failure(2, format!("Bad input: {m}")).with_java_trace(crate::user_exception::BAD_INPUT,&[
-                    Site::new("org.broadinstitute.hellbender.utils.tsv.TableUtils","checkMandatoryColumns","TableUtils.java",247),
-                    site("<init>",90),
-                ]),
-            )?;
-            Ok((metadata, reader.toList(env, decode)?))
-        })();
-        finish(env, body, |e| reader.close(e))
-    });
-    match result {
-        Ok(value) => Ok(value),
-        Err(e) => Err(ioError(env, file, None, e)?),
+pub(crate) fn readNumberedRecords<T>(
+    path: &Path,
+    sampleRequired: bool,
+    required: &[&str],
+    decode: impl Fn(&[&str], &[usize], i32) -> HtsResult<T>,
+) -> HtsResult<(SAMFileHeader, Option<SimpleSampleMetadata>, Vec<T>)> {
+    let mut reader = BufferedLineReader::new(IOUtil::openFileForReading(path).map_err(user)?);
+    let header = SAMTextHeaderCodec::new()
+        .decode(&mut reader, path.to_str())
+        .map_err(user)?;
+    let sample = sampleRequired
+        .then(|| SimpleSampleMetadata::fromHeader(&header))
+        .transpose()?;
+    // The header decoder has consumed the leading SAM records. Continue
+    // from its buffered stream for quoted fields and embedded newlines.
+    let mut table = TableReader::fromBufferedReader(Some(path), reader, '@')?;
+    let indices = table.mandatoryColumnIndices(required)?;
+    let mut records = Vec::new();
+    while let Some(record) = table.readRecord(|line| {
+        line.withValues(|row| decode(row, &indices, line.getLineNumber() as i32))
+    })? {
+        records.push(record);
     }
-}
-
-pub(crate) fn write<T>(
-    env: &mut JNIEnv,
-    file: &JObject,
-    metadata: &SimpleSampleLocatableMetadata,
-    records: &[T],
-    columns: &'static [&'static str],
-    encode: impl Fn(&T, &mut DataLine) -> HtsResult<()>,
-) -> HtsResult<()> {
-    if file.is_null() {
-        return Err(illegalArgument("Null object is not allowed here."));
-    }
-    let mut writeLine = 123;
-    let result = env.with_local_frame(24, |env| -> HtsResult<()> {
-        let out = env.new_object("java/io/FileWriter", "(Ljava/io/File;)V", &[file.into()])?;
-        writeLine = 124;
-        let body = (|| {
-            let header = metadata.toHeader(env)?;
-            let sam = env
-                .call_method(header, "getSAMString", "()Ljava/lang/String;", &[])?
-                .l()?;
-            env.call_method(&out, "write", "(Ljava/lang/String;)V", &[(&sam).into()])?;
-            Ok(())
-        })();
-        finish(env, body, |e| {
-            e.call_method(out, "close", "()V", &[])?;
-            Ok(())
-        })?;
-        writeLine = 128;
-        let append = env.new_object(
-            "java/io/FileWriter",
-            "(Ljava/io/File;Z)V",
-            &[file.into(), true.into()],
-        )?;
-        let mut writer = TableWriter::fromWriter(env, &append)?;
-        writeLine = 129;
-        let body = records.iter().try_for_each(|record| {
-            env.with_local_frame(8, |env| {
-                writer.writeRecord(env, columns, |_, line| encode(record, line))
-            })
-        });
-        finish(env, body, |e| writer.close(e, columns))
-    });
-    match result {
-        Ok(()) => Ok(()),
-        Err(e) => Err(ioError(env, file, Some(writeLine), e)?),
-    }
+    Ok((header, sample, records))
 }

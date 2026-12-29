@@ -25,6 +25,24 @@ pub trait Cursor {
     }
 }
 
+/// Adapt a collection iterator without pulling an element during hasNext.
+/// In particular, a map closure must not run merely to probe availability.
+pub struct CollectionCursor<I>(pub I);
+
+impl<I: ExactSizeIterator> Cursor for CollectionCursor<I> {
+    type Item = I::Item;
+
+    fn hasNext(&mut self) -> HtsResult<bool> {
+        Ok(self.0.len() != 0)
+    }
+
+    fn next(&mut self) -> HtsResult<Self::Item> {
+        self.0
+            .next()
+            .ok_or_else(|| Failure(3, "java.util.NoSuchElementException".into()))
+    }
+}
+
 pub struct CloseAtEndIterator<I, C> {
     iterator: I,
     closeable: C,

@@ -222,28 +222,6 @@ impl GenotypeAlleleCounts {
         Ok((ploidy_log - allele_sum) * crate::genotype_math::log10_e()?)
     }
 
-    /// The embedded engine already has access to the pinned Commons Math.
-    /// Keep the factorial order of the worker-backed overload.
-    #[allow(non_snake_case)]
-    #[cfg(feature = "htsjdk-jni")]
-    pub(crate) fn log10CombinationCountInProcess(
-        &self,
-        env: &mut jni::JNIEnv,
-        log10_e: f64,
-    ) -> jni::errors::Result<f64> {
-        fn factorial(env: &mut jni::JNIEnv, n: u32) -> jni::errors::Result<f64> {
-            env.call_static_method(
-                "org/apache/commons/math3/util/CombinatoricsUtils",
-                "factorialLog",
-                "(I)D",
-                &[(n as i32).into()],
-            )?
-            .d()
-        }
-        let ploidy_log = factorial(env, self.ploidy)?;
-        let sum = self.ranks().try_sum(|i| factorial(env, self.pairs[i as usize].1))?;
-        Ok(crate::math_utils::logToLog10(ploidy_log - sum, log10_e))
-    }
     pub fn compare_to(&self, other: &Self) -> Ordering {
         (self.ploidy, self.index).cmp(&(other.ploidy, other.index))
     }

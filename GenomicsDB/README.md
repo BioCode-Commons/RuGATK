@@ -23,11 +23,26 @@ TileDB dependency at `86e72457`.
 - `src/main/rust/query_operations/` combines alleles, remaps genotypes
   and produces VCF text or uncompressed BCF 2.1 records.
 
-Build with `cargo build --release --locked --workspace`. Neither
-GenomicsDB C++ nor TileDB C++ is required by this workspace.
+## Build and run
 
-The RuGATK `rust-import` feature uses this crate for new local
-Linux workspaces. It supports interval partitions, sample batching and
+From the RuGATK repository root, build the command line and local workers
+with the default `standalone` feature. The Rust storage and query code
+runs without a JVM or the C++ GenomicsDB and TileDB libraries.
+
+```sh
+cargo build --locked --release --bins --lib
+./target/release/gatk GenomicsDBImport --help
+./target/release/gatk GenotypeGVCFs --help
+```
+
+See the [RuGATK build instructions](../README.md#build-and-run) for
+prerequisites and installation. To build only the storage libraries,
+run `cargo build --locked --release --workspace` from `GenomicsDB/`.
+
+## Supported workspaces
+
+`GenomicsDBImport` uses this crate for new local Linux workspaces.
+It supports interval partitions, sample batching and
 selected germline field layouts. The caller writes the merged header, VID
 map and callset map. Each nonempty batch contributes a fragment to its
 partition. Supported allele-specific fields include histogram annotations.
@@ -36,10 +51,7 @@ To export intervals from a local workspace, use `GenomicsDBImport` with
 together. This operation is read-only. Updating an existing workspace
 remains unsupported.
 
-The RuGATK `jvm-free` feature includes both local import and
-joint genotyping. The `rust-query` feature enables the same backend.
-See the [parent build instructions](../README.md#local-commands-without-a-jvm).
-The query path expects contig partitions, a complete GATK header,
+`GenotypeGVCFs` expects contig partitions, a complete GATK header,
 the germline VID mapping, contiguous sample rows and a plain indexed
 FASTA. It does not implement arbitrary VID mappings, compressed FASTA,
 incremental workspaces or cloud storage. Multiple distinct IDs at a
@@ -47,17 +59,17 @@ locus and ambiguous signed-zero medians can return unsupported errors.
 
 ## Compression
 
-By default, the writer uses the original zlib compression settings. Rewrites
-retain the settings recorded in the source schema. For new imports, the
-optional `fast-deflate` feature uses the same libdeflater release as RuHTSJDK
+The default RuGATK build enables both `fast-deflate` and `fast-inflate`.
+For new imports, `fast-deflate` uses the same libdeflater release as RuHTSJDK
 for selected columns. Fragments smaller than one full tile keep the
 original zlib levels on every stream. The `fast-inflate` option reuses a decoder for each
 column and checks both consumed and produced lengths for each tile.
-Build the import-only CLI with
-`--no-default-features --features rust-import,rugatk-genomicsdb/fast-deflate`.
+The separate storage workspace build leaves both features off and uses
+the original zlib compression settings. Rewrites retain the settings
+recorded in the source schema.
 
 Both modes write independent zlib members. Compressed bytes and physical
 offsets can differ. Compare decoded fields, logical index contents and
 downstream genotypes. Size depends on the input, so compare complete
-workspaces when evaluating compression. Use the default mode when the
-compressed representation must match the pinned zlib build.
+workspaces when evaluating compression. For comparisons requiring the
+pinned zlib settings, build the storage workspace without `fast-deflate`.

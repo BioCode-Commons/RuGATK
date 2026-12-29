@@ -1,39 +1,50 @@
-//! GATK 4.7.0.0 IntervalFilteringVcfWriter and its matching modes.
+//! Output filtering uses the final VariantContext, after genotyping and trimming.
 #![allow(non_snake_case)]
-use crate::{
-    genome_loc::GenomeLoc,
-    java_stack_trace::{AtJavaSite, Site},
-    logging_utils,
-    reference_types::{Failure, HtsResult},
-    sharding_vcf_writer::VariantContextWriter,
-};
-use jni::{
-    objects::{GlobalRef, JObject},
-    JNIEnv,
-};
-use std::sync::atomic::{AtomicI32, Ordering};
 
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
+use crate::{
+    failure::{Failure, HtsResult},
+    simple_interval::SimpleInterval,
+    variant_locus_walker_native::Location,
+};
+use ruhtsjdk::htsjdk::{
+    samtools::util::{Locatable, OverlapDetector},
+    variant::{
+        variantcontext::{writer::VariantContextWriter, VariantContext},
+        vcf::VCFHeader,
+    },
+};
+use std::{
+    io,
+    sync::atomic::{AtomicI32, Ordering},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
     StartsIn,
     EndsIn,
     Overlaps,
     Contained,
-    #[default]
     Anywhere,
 }
-
-const OWNER: &str =
-    "org.broadinstitute.hellbender.utils.variant.writers.IntervalFilteringVcfWriter";
-static FILTERED_COUNT: AtomicI32 = AtomicI32::new(0);
 
 impl Mode {
     pub(crate) fn from_argument(value: &str) -> HtsResult<Self> {
         match value {
-            "STARTS_IN"=>Ok(Self::StartsIn),"ENDS_IN"=>Ok(Self::EndsIn),"OVERLAPS"=>Ok(Self::Overlaps),"CONTAINED"=>Ok(Self::Contained),"ANYWHERE"=>Ok(Self::Anywhere),
-            _=>Err(Failure(1,format!("Argument variant-output-filtering has a bad value: {value}. '{value}' is not a valid value for Mode. Allowed values are STARTS_IN (starts within any of the given intervals)\nENDS_IN (ends within any of the given intervals)\nOVERLAPS (overlaps any of the given intervals)\nCONTAINED (contained completely within a contiguous block of intervals without overlap)\nANYWHERE (no filtering)")))
+            "STARTS_IN" => Ok(Self::StartsIn),
+            "ENDS_IN" => Ok(Self::EndsIn),
+            "OVERLAPS" => Ok(Self::Overlaps),
+            "CONTAINED" => Ok(Self::Contained),
+            "ANYWHERE" => Ok(Self::Anywhere),
+            _ => Err(Failure(1, format!(
+                "Argument variant-output-filtering has a bad value: {value}. '{value}' is not a valid value for Mode. Allowed values are STARTS_IN (starts within any of the given intervals)\n\
+                 ENDS_IN (ends within any of the given intervals)\n\
+                 OVERLAPS (overlaps any of the given intervals)\n\
+                 CONTAINED (contained completely within a contiguous block of intervals without overlap)\n\
+                 ANYWHERE (no filtering)"
+            ))),
         }
     }
+
     fn getName(self) -> &'static str {
         match self {
             Self::StartsIn => "STARTS_IN",
@@ -44,152 +55,77 @@ impl Mode {
         }
     }
 
-    fn test(self, env: &mut JNIEnv, detector: &JObject, query: &JObject) -> HtsResult<bool> {
-        let overlapsAny = |env: &mut JNIEnv, feature: &JObject| -> HtsResult<bool> {
-            Ok(env
-                .call_method(
-                    detector,
-                    "overlapsAny",
-                    "(Lhtsjdk/samtools/util/Locatable;)Z",
-                    &[feature.into()],
-                )?
-                .z()?)
-        };
+    fn test(self, detector: &OverlapDetector<Location<'_>>, query: &VariantContext) -> bool {
+        let point = |p| Location { contig: query.getContig(), start: p, end: p };
         match self {
-            Self::StartsIn | Self::EndsIn => {
-                let contig = env
-                    .call_method(query, "getContig", "()Ljava/lang/String;", &[])?
-                    .l()?;
-                let getter = if self == Self::StartsIn {
-                    "getStart"
-                } else {
-                    "getEnd"
-                };
-                let pos = env.call_method(query, getter, "()I", &[])?.i()?;
-                let point = env.new_object(
-                    "htsjdk/samtools/util/Interval",
-                    "(Ljava/lang/String;II)V",
-                    &[(&contig).into(), pos.into(), pos.into()],
-                )?;
-                overlapsAny(env, &point)
-            }
-            Self::Overlaps => overlapsAny(env, query),
-            Self::Contained => {
-                let overlaps = env
-                    .call_method(
-                        detector,
-                        "getOverlaps",
-                        "(Lhtsjdk/samtools/util/Locatable;)Ljava/util/Set;",
-                        &[query.into()],
-                    )?
-                    .l()?;
-                let iter = env
-                    .call_method(overlaps, "iterator", "()Ljava/util/Iterator;", &[])?
-                    .l()?;
-                while env.call_method(&iter, "hasNext", "()Z", &[])?.z()? {
-                    let interval = env
-                        .call_method(&iter, "next", "()Ljava/lang/Object;", &[])?
-                        .l()?;
-                    let contained = env
-                        .call_method(
-                            &interval,
-                            "contains",
-                            "(Lhtsjdk/samtools/util/Locatable;)Z",
-                            &[query.into()],
-                        )?
-                        .z()?;
-                    env.delete_local_ref(interval)?;
-                    if contained {
-                        return Ok(true);
-                    }
-                }
-                Ok(false)
-            }
-            Self::Anywhere => Ok(true),
+            Self::StartsIn => detector.overlapsAny(&point(query.getStart())),
+            Self::EndsIn => detector.overlapsAny(&point(query.getEnd())),
+            Self::Overlaps => detector.overlapsAny(query),
+            // Two adjacent intervals may be separate under OVERLAPPING_ONLY.
+            // One individual interval must contain the complete call.
+            Self::Contained => detector.getOverlaps(query).iter().any(|x| x.contains(Some(query))),
+            Self::Anywhere => true,
         }
     }
 }
 
-pub(crate) struct IntervalFilteringVcfWriter {
-    underlyingWriter: Box<dyn VariantContextWriter>,
-    detector: GlobalRef,
-    mode: Mode,
+pub(crate) fn detector(intervals: &[SimpleInterval]) -> HtsResult<OverlapDetector<Location<'_>>> {
+    let sites = intervals.iter().map(|i| Location {
+        contig: i.getContig(),
+        start: i.getStart(),
+        end: i.getEnd(),
+    }).collect::<Vec<_>>();
+    OverlapDetector::create(&sites).map_err(|err| Failure(3, err.to_string()))
 }
-impl IntervalFilteringVcfWriter {
+
+// The original class accumulates this diagnostic counter across writers.
+static FILTERED_COUNT: AtomicI32 = AtomicI32::new(0);
+
+pub(crate) struct IntervalFilteringVcfWriter<'a> {
+    underlyingWriter: &'a mut dyn VariantContextWriter,
+    detector: OverlapDetector<Location<'a>>,
+    mode: Mode,
+    logInfo: bool,
+}
+
+impl<'a> IntervalFilteringVcfWriter<'a> {
     pub(crate) fn new(
-        env: &mut JNIEnv,
-        writer: Box<dyn VariantContextWriter>,
-        dictionary: &JObject,
-        intervals: &[GenomeLoc],
+        underlyingWriter: &'a mut dyn VariantContextWriter,
+        intervals: &'a [SimpleInterval],
         mode: Mode,
+        logInfo: bool,
     ) -> HtsResult<Self> {
         if intervals.is_empty() {
-            return Err(Failure(3,"java.lang.IllegalArgumentException: The collection is empty: collection must not be null or empty.".into()));
+            return Err(Failure(3, "java.lang.IllegalArgumentException: The collection is empty: collection must not be null or empty.".into()));
         }
-        let list = env.new_object("java/util/ArrayList", "()V", &[])?;
-        for interval in intervals {
-            env.with_local_frame(6, |env| -> HtsResult<()> {
-                let sequence = env
-                    .call_method(
-                        dictionary,
-                        "getSequence",
-                        "(I)Lhtsjdk/samtools/SAMSequenceRecord;",
-                        &[interval.index.into()],
-                    )?
-                    .l()?;
-                let contig = env
-                    .call_method(sequence, "getSequenceName", "()Ljava/lang/String;", &[])?
-                    .l()?;
-                let loc = env.new_object(
-                    "htsjdk/samtools/util/Interval",
-                    "(Ljava/lang/String;II)V",
-                    &[
-                        (&contig).into(),
-                        interval.start.into(),
-                        interval.stop.into(),
-                    ],
-                )?;
-                env.call_method(&list, "add", "(Ljava/lang/Object;)Z", &[(&loc).into()])?;
-                Ok(())
-            })?;
-        }
-        let detector = env
-            .call_static_method(
-                "htsjdk/samtools/util/OverlapDetector",
-                "create",
-                "(Ljava/util/List;)Lhtsjdk/samtools/util/OverlapDetector;",
-                &[(&list).into()],
-            )?
-            .l()?;
-        Ok(Self {
-            underlyingWriter: writer,
-            detector: env.new_global_ref(detector)?,
-            mode,
-        })
+        Ok(Self { underlyingWriter, detector: detector(intervals)?, mode, logInfo })
     }
 }
-impl VariantContextWriter for IntervalFilteringVcfWriter {
-    fn writeHeader(&mut self, env: &mut JNIEnv, header: &JObject) -> HtsResult<()> {
-        self.underlyingWriter.writeHeader(env, header)
+
+impl VariantContextWriter for IntervalFilteringVcfWriter<'_> {
+    fn writeHeader(&mut self, header: &VCFHeader) -> io::Result<()> {
+        self.underlyingWriter.writeHeader(header)
     }
-    fn setHeader(&mut self, env: &mut JNIEnv, header: &JObject) -> HtsResult<()> {
-        self.underlyingWriter.setHeader(env, header)
+
+    fn setHeader(&mut self, header: &VCFHeader) -> io::Result<()> {
+        self.underlyingWriter.setHeader(header)
     }
-    fn close(&mut self, env: &mut JNIEnv) -> HtsResult<()> {
-        let n = FILTERED_COUNT.load(Ordering::Relaxed);
-        if n > 0 {
-            logging_utils::log(env,OWNER,"info",&format!("Removed {n} variants from the output according to '{}' variant interval filtering rule.",self.mode.getName()))?;
+
+    fn close(&mut self) -> io::Result<()> {
+        let count = FILTERED_COUNT.load(Ordering::Relaxed);
+        if self.logInfo && count > 0 {
+            eprintln!("Removed {count} variants from the output according to '{}' variant interval filtering rule.", self.mode.getName());
         }
-        self.underlyingWriter.close(env)
-            .at_pending(env, Site::new(OWNER, "close", "IntervalFilteringVcfWriter.java", 154))
+        self.underlyingWriter.close()
     }
-    fn checkError(&self, env: &mut JNIEnv) -> HtsResult<bool> {
-        self.underlyingWriter.checkError(env)
+
+    fn checkError(&self) -> bool {
+        self.underlyingWriter.checkError()
     }
-    fn add(&mut self, env: &mut JNIEnv, vc: &JObject) -> HtsResult<()> {
-        if self.mode.test(env, self.detector.as_obj(), vc)? {
-            self.underlyingWriter.add(env, vc)
-                .at_pending(env, Site::new(OWNER, "add", "IntervalFilteringVcfWriter.java", 169))
+
+    fn add(&mut self, vc: VariantContext) -> io::Result<()> {
+        if self.mode.test(&self.detector, &vc) {
+            self.underlyingWriter.add(vc)
         } else {
             FILTERED_COUNT.fetch_add(1, Ordering::Relaxed);
             Ok(())

@@ -41,7 +41,7 @@ impl XSVError {
         Self::new("java.lang.IllegalArgumentException", message)
     }
 
-    fn open(path: &Path, error: io::Error) -> Self {
+    pub(crate) fn open(path: &Path, error: io::Error) -> Self {
         let path = path.display().to_string();
         match error.kind() {
             io::ErrorKind::NotFound => Self::new("java.nio.file.NoSuchFileException", path),
@@ -328,7 +328,7 @@ impl<W: Write> LineBuilder<'_, W> {
     }
 }
 
-const ENCODER_BYTES: usize = 8192;
+pub(crate) const ENCODER_BYTES: usize = 8192;
 
 struct Output<W> {
     writer: Option<W>,
@@ -370,28 +370,10 @@ impl<W: Write> Output<W> {
         // OpenCSV writes through PrintWriter, which records I/O errors
         // internally. SimpleXSVWriter never calls checkError.
         if let Some(pending) = self.pending.as_mut() {
-            let _ = Self::encode(writer, pending, &self.line);
+            let _ = encodeUtf8(writer, pending, &self.line);
         } else {
             let _ = writer.write_all(self.line.as_bytes());
         }
-    }
-
-    // OutputStreamWriter keeps a partial UTF-8 buffer until close. On a
-    // failed traversal, dropping the writer must not flush that buffer.
-    fn encode(writer: &mut W, pending: &mut Vec<u8>, mut text: &str) -> io::Result<()> {
-        while !text.is_empty() {
-            let mut n = (ENCODER_BYTES - pending.len()).min(text.len());
-            while !text.is_char_boundary(n) {
-                n -= 1;
-            }
-            pending.extend_from_slice(&text.as_bytes()[..n]);
-            text = &text[n..];
-            if !text.is_empty() {
-                writer.write_all(pending)?;
-                pending.clear();
-            }
-        }
-        Ok(())
     }
 
     fn close(&mut self) -> Result<(), XSVError> {
@@ -417,4 +399,26 @@ impl<W: Write> Output<W> {
         }
         Ok(())
     }
+}
+
+// OutputStreamWriter keeps a partial UTF-8 buffer until flush or close. On a
+// failed traversal, dropping the writer must not flush that buffer.
+pub(crate) fn encodeUtf8<W: Write>(
+    writer: &mut W,
+    pending: &mut Vec<u8>,
+    mut text: &str,
+) -> io::Result<()> {
+    while !text.is_empty() {
+        let mut n = (ENCODER_BYTES - pending.len()).min(text.len());
+        while !text.is_char_boundary(n) {
+            n -= 1;
+        }
+        pending.extend_from_slice(&text.as_bytes()[..n]);
+        text = &text[n..];
+        if !text.is_empty() {
+            writer.write_all(pending)?;
+            pending.clear();
+        }
+    }
+    Ok(())
 }

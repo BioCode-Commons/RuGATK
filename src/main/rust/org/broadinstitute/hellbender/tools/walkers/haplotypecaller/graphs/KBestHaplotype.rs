@@ -51,13 +51,6 @@ impl<'g> KBestHaplotype<'g> {
         edgeMultiplicity: i32,
         totalOutgoingMultiplicity: i32,
     ) -> HtsResult<f64> {
-        #[cfg(feature = "htsjdk-jni")]
-        {
-            use crate::natural_log_utils::unary;
-            Ok(unary(env, "log10", f64::from(edgeMultiplicity))?
-                - unary(env, "log10", f64::from(totalOutgoingMultiplicity))?)
-        }
-        #[cfg(not(feature = "htsjdk-jni"))]
         {
             use crate::qual_quantizer::log10;
             let _ = env;
@@ -73,17 +66,9 @@ impl<'g> KBestHaplotype<'g> {
 }
 
 impl KBestHaplotype<'_> {
-    #[cfg(not(feature = "htsjdk-jni"))]
     pub fn haplotype(&self) -> HtsResult<crate::haplotype_native::Haplotype> {
         let mut haplotype =
             crate::haplotype_native::Haplotype::new(&self.getBases()?, self.isReference())?;
-        haplotype.setScore(self.score());
-        Ok(haplotype)
-    }
-    #[cfg(feature = "htsjdk-jni")]
-    pub fn haplotype(&self, env: &mut GraphContext) -> HtsResult<crate::haplotype::Haplotype> {
-        let mut haplotype =
-            crate::haplotype::Haplotype::new(env, &self.getBases()?, self.isReference())?;
         haplotype.setScore(self.score());
         Ok(haplotype)
     }

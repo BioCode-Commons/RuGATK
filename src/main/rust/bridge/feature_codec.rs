@@ -48,7 +48,6 @@ pub(crate) fn columns(line: &str, n: usize) -> HtsResult<Vec<&str>> {
     Ok(t)
 }
 
-#[cfg(feature = "jvm-free")]
 impl ruhtsjdk::htsjdk::samtools::util::Locatable for Feature {
     fn getContig(&self) -> Option<&str> {
         Some(&self.contig)
@@ -60,7 +59,6 @@ impl ruhtsjdk::htsjdk::samtools::util::Locatable for Feature {
         self.end
     }
 }
-#[cfg(feature = "jvm-free")]
 impl ruhtsjdk::htsjdk::tribble::Feature for Feature {}
 
 pub(crate) fn parseInt(value: &str) -> HtsResult<i32> {

@@ -2,7 +2,8 @@
 #![allow(non_snake_case)]
 use crate::{
     failure::{Failure, HtsResult},
-    queryname_sam::{exception, reader_error, run_cli},
+    queryname_sam::{exception, reader_error},
+    read_input_argument_collection::{bindReadValidationStringency, READ_VALIDATION_STRINGENCY},
 };
 use ruhtsjdk::htsjdk::samtools::{
     seekablestream::SeekableFileStream,
@@ -17,6 +18,7 @@ use ruhtsjdk::htsjdk::samtools::{
 use rupicard_barclay::argparser::command_line_argument_parser::{
     ArgumentSpec as Spec, ParsedArguments,
 };
+use rupicard_jdk::java::io::file::file_name;
 use std::{
     ffi::OsStr,
     fs::File,
@@ -30,15 +32,10 @@ pub const CREATE_BAI_LONG_NAME: &str = "create-bai";
 
 const ARGUMENTS: &[Spec<'static>] = &[
     Spec::new("input", "I", false, false).required(),
-    Spec::new("read-validation-stringency", "VS", false, false),
+    READ_VALIDATION_STRINGENCY,
     Spec::new("output", "O", false, false),
     Spec::new(SPLITTING_INDEX_GRANULARITY_LONG_NAME, "", false, false),
     Spec::new(CREATE_BAI_LONG_NAME, "", true, false),
-    Spec::new("verbosity", "verbosity", false, false),
-    Spec::new("QUIET", "", true, false),
-    Spec::new("tmp-dir", "", false, false),
-    Spec::new("use-jdk-deflater", "jdk-deflater", true, false),
-    Spec::new("use-jdk-inflater", "jdk-inflater", true, false),
 ];
 
 #[cold]
@@ -47,19 +44,38 @@ fn io_error(_: io::Error) -> Failure {
 }
 
 pub fn doWork(args: &ParsedArguments<'_>) -> HtsResult<()> {
-    let inputBam = Path::new(args.get("input").ok_or("Missing input")?);
-    let raw = args.get("read-validation-stringency").unwrap_or("SILENT");
-    let readValidationStringency = ValidationStringency::valueOf(raw).map_err(|_| Failure(1,
-        format!("Argument read-validation-stringency has a bad value: {raw}. '{raw}' is not a valid value for ValidationStringency. Allowed values are Possible values: {{STRICT, LENIENT, SILENT}} ")))?;
+    doWorkBound(args, bind(args)?)
+}
+
+fn bind(args: &ParsedArguments<'_>) -> HtsResult<(Option<ValidationStringency>, i64)> {
+    let readValidationStringency = bindReadValidationStringency(args)?;
     let granularity = match args.get(SPLITTING_INDEX_GRANULARITY_LONG_NAME) {
         None => SBIIndexWriter::<File>::DEFAULT_GRANULARITY,
+        Some("null") => return Err(Failure(1,
+            "Illegal argument value: Argument 'splitting-index-granularity' is not a nullable argument type.".into())),
         Some(text) => FormatUtil::new().parseLong(text).map_err(|_| Failure(1,
             format!("Argument splitting-index-granularity has a bad value: {text}. Failure constructing 'Long' from the string '{text}'.")))?,
     };
+    Ok((readValidationStringency, granularity))
+}
+
+fn doWorkBound(
+    args: &ParsedArguments<'_>,
+    (readValidationStringency, granularity): (Option<ValidationStringency>, i64),
+) -> HtsResult<()> {
     if granularity <= 0 {
         return Err(Failure(1, format!("Argument splitting-index-granularity has a bad value: {granularity}. Granularity must be > 0")));
     }
-    let index = getOutputFile(args.get("output"), inputBam, args.get("verbosity"));
+    // Both options are java.io.File fields. Do not resolve a file: string
+    // as a URI. A cleared output selects the default alongside the input.
+    let input = args.get("input").filter(|&v| v != "null").map(file_name);
+    let inputBam = input.as_deref().map(Path::new);
+    let output = args.get("output").filter(|&v| v != "null");
+    let index = getOutputFile(output, inputBam, args.get("verbosity"))?;
+    let inputBam = inputBam.ok_or_else(|| exception(
+        "java.lang.NullPointerException",
+        r#"Cannot invoke "java.io.File.getName()" because "inputBam" is null"#,
+    ))?;
     if args.get(CREATE_BAI_LONG_NAME) == Some("true") {
         createBaiAndSplittingIndex(inputBam, &index, granularity, readValidationStringency)?;
     } else {
@@ -108,9 +124,13 @@ fn createBaiAndSplittingIndex(
     inputBam: &Path,
     index: &Path,
     granularity: i64,
-    readValidationStringency: ValidationStringency,
+    readValidationStringency: Option<ValidationStringency>,
 ) -> HtsResult<()> {
     assertIsBam(inputBam)?;
+    let readValidationStringency = readValidationStringency.ok_or_else(|| exception(
+        "java.lang.IllegalArgumentException",
+        "null validationStringency not allowed",
+    ))?;
     let mut factory = SamReaderFactory::makeDefault();
     factory
         .setValidationStringency(readValidationStringency)
@@ -182,19 +202,35 @@ fn assertIsBam(inputBam: &Path) -> HtsResult<()> {
     Ok(())
 }
 
-fn getOutputFile(suggestedOutput: Option<&str>, input: &Path, verbosity: Option<&str>) -> PathBuf {
+fn getOutputFile(
+    suggestedOutput: Option<&str>,
+    input: Option<&Path>,
+    verbosity: Option<&str>,
+) -> HtsResult<PathBuf> {
     if let Some(output) = suggestedOutput {
+        let output = file_name(output);
         if !output.ends_with("bam.sbi") && !matches!(verbosity, Some("ERROR" | "FATAL" | "OFF")) {
             eprintln!("WARN CreateHadoopBamSplittingIndex - Creating a splitting index (SBI) with an extension that doesn't match bam.sbi.  Output file: {output}");
         }
-        output.into()
+        Ok(output.into())
     } else {
+        let input = input.ok_or_else(|| exception(
+            "java.lang.NullPointerException",
+            r#"Cannot invoke "java.io.File.getPath()" because "input" is null"#,
+        ))?;
         let mut name = input.as_os_str().to_owned();
         name.push(FileExtensions::SBI);
-        name.into()
+        Ok(name.into())
     }
 }
 
 pub fn run_cli_os(args: &[impl AsRef<OsStr>]) -> ExitCode {
-    run_cli(args, ARGUMENTS, doWork)
+    crate::command_line_program_native::runFileCommandWithSetup(
+        args,
+        ARGUMENTS,
+        crate::main_program::ToolUsage::CreateHadoopBamSplittingIndex,
+        Some(("CreateHadoopBamSplittingIndex", crate::tool_status::ToolStatus::Beta)),
+        bind,
+        doWorkBound,
+    )
 }

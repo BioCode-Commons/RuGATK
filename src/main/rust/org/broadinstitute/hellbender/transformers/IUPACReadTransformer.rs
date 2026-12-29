@@ -1,13 +1,11 @@
+//! SAM-backed IUPACReadTransformer. GATKRead.getBases() returns a copy,
+//! so an invalid byte must not leave a partially converted input read.
 #![allow(non_snake_case)]
 use crate::{
-    base_utils::convertIUPACtoN,
-    instance_method::invoke,
-    reference_types::{Failure, HtsResult},
+    base_utils::{convertIUPACtoN, isNBase, isNucleotide},
+    failure::{Failure, HtsResult},
 };
-use jni::{
-    objects::{GlobalRef, JByteArray},
-    JNIEnv,
-};
+use ruhtsjdk::htsjdk::samtools::SAMRecord;
 
 #[derive(Default)]
 pub struct IUPACReadTransformer {
@@ -21,25 +19,39 @@ impl IUPACReadTransformer {
             warned: false,
         }
     }
-    pub fn apply(&mut self, env: &mut JNIEnv, read: GlobalRef) -> HtsResult<GlobalRef> {
-        env.with_local_frame(8,|env|->HtsResult<()>{
-            let raw=JByteArray::from(invoke!(env,read.as_obj(),"getReadBases","()[B",&[])?.l()?);
-            let mut bases=env.convert_byte_array(raw)?;
-            if bases.iter().all(|b|matches!(b,b'A'|b'C'|b'T'|b'G'|b'N')){return Ok(());}
-            let old=bases.clone();
-            convertIUPACtoN(&mut bases,self.strictMode,false).map_err(|msg|Failure(2,msg))?;
-            if old!=bases{
-                if !self.warned{
-                    let name=crate::reference_types::text(env,read.as_obj(),"getReadName")?;
-                    let invalid=old.iter().copied().filter(|b|!matches!(b.to_ascii_uppercase(),b'A'|b'C'|b'T'|b'G'|b'N')).map(|b|char::from(b).to_string()).collect::<Vec<_>>().join(", ");
-                    crate::logging_utils::log(env,"org.broadinstitute.hellbender.transformers.IUPACReadTransformer","warn",&format!("At least one read contains IUPAC bases that have been transformed.  Read {name} contains: [{invalid}]"))?;
-                    self.warned=true;
-                }
-                let updated=env.byte_array_from_slice(&bases)?;
-                invoke!(env,read.as_obj(),"setReadBases","([B)V",&[(&updated).into()])?;
+    pub fn apply(&mut self, read: &mut SAMRecord, warn: &mut impl FnMut(&str)) -> HtsResult<()> {
+        let bases = read.getReadBases().unwrap_or_default();
+        let Some(first) = bases.iter().position(|&base| {
+            !matches!(
+                base,
+                b'A' | b'C' | b'G' | b'T' | b'N' | b'a' | b'c' | b'g' | b't'
+            )
+        }) else {
+            return Ok(());
+        };
+        let mut converted = bases.to_vec();
+        convertIUPACtoN(&mut converted[first..], self.strictMode, false)
+            .map_err(|s| Failure(2, s))?;
+        if converted[first..] != bases[first..] {
+            if !self.warned {
+                let name = read.getReadName().unwrap_or("null");
+                let invalid = bases[first..]
+                    .iter()
+                    .copied()
+                    .filter(|&base| !isNucleotide(base) && !isNBase(base))
+                    // Java's (char)(int)(byte) first widens the signed byte.
+                    .map(|base| {
+                        char::from_u32((base as i8 as u16) as u32)
+                            .unwrap()
+                            .to_string()
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                warn(&format!("At least one read contains IUPAC bases that have been transformed.  Read {name} contains: [{invalid}]"));
+                self.warned = true;
             }
-            Ok(())
-        })?;
-        Ok(read)
+            read.setReadBases(converted);
+        }
+        Ok(())
     }
 }

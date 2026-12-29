@@ -1,53 +1,46 @@
-//! Mutect2 genome-wide somatic VCF writer using TLOD bands.
+//! Write single-sample somatic gVCFs using the shared native writer.
 #![allow(non_snake_case)]
 use crate::{
-    gvcf_block::boxed,
-    gvcf_writer::{BlockWriter, GVCFWriter},
+    failure::HtsResult,
+    gvcf_block_combiner_native::{SomaticGVCFBlockCombiner, TLODBlock},
+    gvcf_writer_native::BlockWriter,
     homo_sapiens_constants::DEFAULT_PLOIDY,
-    reference_types::HtsResult,
-    somatic_gvcf_block_combiner::SomaticGVCFBlockCombiner,
-    tlod_block::{scale, TLODBlock},
 };
-use jni::{objects::JObject, JNIEnv};
+use ruhtsjdk::htsjdk::variant::variantcontext::writer::VariantContextWriter;
 
-pub type SomaticGVCFWriter = BlockWriter<TLODBlock>;
+pub type SomaticGVCFWriter<W> = BlockWriter<W, TLODBlock>;
 
-impl SomaticGVCFWriter {
-    pub fn new(env: &mut JNIEnv, writer: &JObject, partitions: &JObject) -> HtsResult<Self> {
-        Self::construct(env, writer, partitions, None)
-    }
-    pub fn withPrecision(
-        env: &mut JNIEnv,
-        writer: &JObject,
-        partitions: &JObject,
-        precision: i32,
-    ) -> HtsResult<Self> {
-        Self::construct(env, writer, partitions, Some(precision))
-    }
-    fn construct(
-        env: &mut JNIEnv,
-        writer: &JObject,
-        partitions: &JObject,
-        precision: Option<i32>,
-    ) -> HtsResult<Self> {
-        env.with_local_frame(32,|env|{
-            let a=boxed(env,1)?;
-            let b=boxed(env,10)?;
-            let c=boxed(env,20)?;
-            let defaults=env.call_static_method("org/broadinstitute/hellbender/relocated/com/google/common/collect/ImmutableList","of","(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Lorg/broadinstitute/hellbender/relocated/com/google/common/collect/ImmutableList;",&[(&a).into(),(&b).into(),(&c).into()])?.l()?;
-            let base=GVCFWriter::new(env,writer,&defaults,false)?;
-            let combiner=match precision{
-                None=>SomaticGVCFBlockCombiner::new(env,partitions,DEFAULT_PLOIDY)?,
-                Some(n)=>SomaticGVCFBlockCombiner::withPrecision(env,partitions,DEFAULT_PLOIDY,n)?,
-            };
-            Ok(Self{underlyingWriter:base.underlyingWriter,gvcfBlockCombiner:combiner})
+impl<W: VariantContextWriter> SomaticGVCFWriter<W> {
+    pub fn new(underlyingWriter: W, lodPartitions: &[f64]) -> HtsResult<Self> {
+        Ok(Self {
+            underlyingWriter,
+            gvcfBlockCombiner: SomaticGVCFBlockCombiner::new(lodPartitions, DEFAULT_PLOIDY)?,
         })
     }
-    // The writer's visible-for-testing conversion uses round, unlike block membership.
-    pub fn convertLODtoInt(&self, env: &mut JNIEnv, lod: f64) -> HtsResult<i32> {
-        let value = lod * scale(env, self.gvcfBlockCombiner.partitionPrecision())?;
-        Ok(env
-            .call_static_method("java/lang/Math", "round", "(D)J", &[value.into()])?
-            .j()? as i32)
+    pub fn withPartitionPrecision(
+        underlyingWriter: W,
+        lodPartitions: &[f64],
+        partitionPrecision: i32,
+    ) -> HtsResult<Self> {
+        Ok(Self {
+            underlyingWriter,
+            gvcfBlockCombiner: SomaticGVCFBlockCombiner::withPartitionPrecision(
+                lodPartitions,
+                DEFAULT_PLOIDY,
+                partitionPrecision,
+            )?,
+        })
+    }
+    pub fn convertLODtoInt(&self, value: f64) -> i32 {
+        // This writer helper uses Math.round(double) narrowed from long to int.
+        // The combiner itself uses floor followed by a direct cast to int.
+        let scaled = value * self.gvcfBlockCombiner.scale();
+        let lower = scaled.floor();
+        let rounded = if scaled - lower >= 0.5 {
+            lower + 1.0
+        } else {
+            lower
+        };
+        rounded as i64 as i32
     }
 }

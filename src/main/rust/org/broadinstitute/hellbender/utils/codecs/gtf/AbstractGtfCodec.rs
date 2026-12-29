@@ -1,31 +1,16 @@
 //! AbstractGtfCodec.decode(LineIterator). HTSJDK AbstractFeatureCodec.decodeLoc
 //! delegates to this multi-line gene decoder. Physical positions refer to the
 //! first line in each group, even when a record spans hundreds of source lines.
-#![allow(non_snake_case)]
-#[cfg(feature = "htsjdk-jni")]
-use crate::index_lines::Lines;
 use crate::{
     failure::{Failure, HtsResult},
     simple_interval::SimpleInterval,
 };
-#[cfg(feature = "htsjdk-jni")]
-use jni::JNIEnv;
-#[cfg(feature = "jvm-free")]
 #[path = "AbstractGtfCodec/native.rs"]
 pub(crate) mod native;
 
 trait GtfSource {
     fn peek(&mut self) -> HtsResult<Option<&str>>;
     fn takeLine(&mut self) -> HtsResult<String>;
-}
-#[cfg(feature = "htsjdk-jni")]
-struct JavaLines<'a, 'j, 'e>(&'a mut JNIEnv<'e>, &'a mut Lines<'j>);
-#[cfg(feature = "htsjdk-jni")]
-impl GtfSource for JavaLines<'_, '_, '_> {
-    fn peek(&mut self) -> HtsResult<Option<&str>> { Ok(self.1.peek()) }
-    fn takeLine(&mut self) -> HtsResult<String> {
-        self.1.take(self.0)?.ok_or_else(||malformed("Unexpected end of GTF input"))
-    }
 }
 #[path = "EnsemblGtfCodec.rs"]
 pub mod ensembl;
@@ -37,30 +22,21 @@ use feature::malformed;
 pub(crate) use feature::GencodeGtfFeature;
 #[path = "GencodeGtfGeneFeature.rs"]
 mod gene;
-#[cfg(feature = "jvm-free")]
 #[path = "GencodeGtfCDSFeature.rs"]
 pub(crate) mod cds;
-#[cfg(feature = "jvm-free")]
 #[path = "GencodeGtfStartCodonFeature.rs"]
 pub(crate) mod start;
-#[cfg(feature = "jvm-free")]
 #[path = "GencodeGtfStopCodonFeature.rs"]
 pub(crate) mod stop;
-#[cfg(feature = "jvm-free")]
 #[path = "GencodeGtfUTRFeature.rs"]
 pub(crate) mod utr;
-#[cfg(feature = "jvm-free")]
 #[path = "GencodeGtfSelenocysteineFeature.rs"]
 pub(crate) mod selenocysteine;
-#[cfg(feature = "jvm-free")]
 #[path = "GencodeGtfExonFeature.rs"]
 pub(crate) mod exon;
-#[cfg(feature = "jvm-free")]
 #[path = "GencodeGtfTranscriptFeature.rs"]
 pub(crate) mod transcript;
 use gene::GencodeGtfGeneFeature;
-#[cfg(feature = "htsjdk-jni")]
-pub(crate) use gencode::canDecode as canDecodeGencode;
 pub(crate) enum AbstractGtfCodec {
     Gencode {
         version: Option<i32>,
@@ -69,10 +45,6 @@ pub(crate) enum AbstractGtfCodec {
     Ensembl(ensembl::EnsemblGtfCodec),
 }
 impl AbstractGtfCodec {
-    #[cfg(feature = "htsjdk-jni")]
-    pub fn readHeader(env: &mut JNIEnv, lines: &mut Lines, is_gencode: bool) -> HtsResult<Self> {
-        Self::readHeaderFrom(&mut JavaLines(env, lines), is_gencode)
-    }
     fn readHeaderFrom(lines: &mut impl GtfSource, is_gencode: bool) -> HtsResult<Self> {
         if !is_gencode {
             let mut codec = ensembl::EnsemblGtfCodec::default();
@@ -103,14 +75,6 @@ impl AbstractGtfCodec {
             version,
             line_number: header.len() + 1,
         })
-    }
-    #[cfg(feature = "htsjdk-jni")]
-    pub fn decode(
-        &mut self,
-        env: &mut JNIEnv,
-        lines: &mut Lines,
-    ) -> HtsResult<Option<SimpleInterval>> {
-        self.decodeFrom(&mut JavaLines(env, lines))
     }
     fn decodeFrom(&mut self, lines: &mut impl GtfSource) -> HtsResult<Option<SimpleInterval>> {
         Ok(self.decodeGroup::<false>(lines)?.map(|(gene, _)| gene.baseData.pos))

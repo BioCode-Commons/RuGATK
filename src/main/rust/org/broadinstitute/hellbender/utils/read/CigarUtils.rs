@@ -2,9 +2,7 @@
 #![allow(non_snake_case)]
 
 use crate::alignment_utils::AlignmentError;
-#[cfg(feature = "jvm-free")]
 use crate::tail::Tail;
-#[cfg(feature = "jvm-free")]
 use ruhtsjdk::htsjdk::samtools::{Cigar, CigarOperator};
 
 /// CigarElement length, operator and its two consumption flags obtained from HTSJDK.
@@ -16,12 +14,10 @@ pub struct CigarElement {
     pub consumes_reference_bases: bool,
 }
 
-#[cfg(feature = "jvm-free")]
 pub fn invertCigar(cigar: &Cigar) -> Cigar {
     Cigar::fromCigarElements(cigar.getCigarElements().iter().rev().cloned().collect())
 }
 
-#[cfg(feature = "jvm-free")]
 pub fn computeAssociatedDistOnRead(
     cigar: &Cigar, start: i32, refDist: i32, backward: bool,
 ) -> Result<i32, AlignmentError> {
@@ -58,7 +54,6 @@ pub fn computeAssociatedDistOnRead(
     )))
 }
 
-#[cfg(feature = "jvm-free")]
 pub fn countUnclippedReadBases(cigar: &Cigar) -> i32 {
     cigar.getCigarElements().iter()
         .filter(|e| e.getOperator().isClipping() || e.getOperator().consumesReadBases())
@@ -67,7 +62,6 @@ pub fn countUnclippedReadBases(cigar: &Cigar) -> i32 {
 
 /// GATK counts only the contiguous run of H/S at the selected end, even
 /// when the other kind of clip is interleaved with the one being counted.
-#[cfg(feature = "jvm-free")]
 pub fn countClippedBases(
     cigar: &Cigar, tail: Tail, typeOfClip: CigarOperator,
 ) -> Result<i32, AlignmentError> {
@@ -101,25 +95,21 @@ pub fn countClippedBases(
     )))
 }
 
-#[cfg(feature = "jvm-free")]
 pub fn countClippedBasesForTail(cigar: &Cigar, tail: Tail) -> Result<i32, AlignmentError> {
     Ok(countClippedBases(cigar, tail, CigarOperator::SOFT_CLIP)?
         .wrapping_add(countClippedBases(cigar, tail, CigarOperator::HARD_CLIP)?))
 }
 
-#[cfg(feature = "jvm-free")]
 pub fn countClippedBasesForType(cigar: &Cigar, op: CigarOperator) -> Result<i32, AlignmentError> {
     Ok(countClippedBases(cigar, Tail::LEFT, op)?
         .wrapping_add(countClippedBases(cigar, Tail::RIGHT, op)?))
 }
 
-#[cfg(feature = "jvm-free")]
 pub fn countAllClippedBases(cigar: &Cigar) -> Result<i32, AlignmentError> {
     Ok(countClippedBasesForTail(cigar, Tail::LEFT)?
         .wrapping_add(countClippedBasesForTail(cigar, Tail::RIGHT)?))
 }
 
-#[cfg(feature = "jvm-free")]
 #[inline]
 pub fn countAlignedBases(cigar: &Cigar) -> i32 {
     cigar.getCigarElements().iter()
@@ -166,44 +156,8 @@ fn countRefBasesAndMaybeAlsoClips(
     Ok(total)
 }
 
-#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 use crate::failure::HtsResult;
-#[cfg(feature = "htsjdk-jni")]
-use crate::sam_record_read::ReadData;
-#[cfg(feature = "htsjdk-jni")]
-use jni::objects::JObject;
 
-#[cfg(feature = "htsjdk-jni")]
-pub(crate) fn isGood(read: &mut ReadData) -> HtsResult<bool> {
-    let cigar = read.getCigar()?;
-    let errors = crate::instance_method::invoke!(
-        read.env,
-        &cigar,
-        "isValid",
-        "(Ljava/lang/String;J)Ljava/util/List;",
-        &[(&JObject::null()).into(), (-1_i64).into()],
-    )?
-    .l()?;
-    if !errors.is_null() {
-        return Ok(false);
-    }
-    let elements = read.getCigarElements()?;
-    let mut previous_indel = false;
-    for (op, _) in &elements {
-        let indel = matches!(op.as_str(), "I" | "D");
-        if previous_indel && indel {
-            return Ok(false);
-        }
-        previous_indel = indel;
-    }
-    let mut unclipped = elements
-        .iter()
-        .filter(|e| !matches!(e.0.as_str(), "H" | "S"));
-    Ok(!unclipped.clone().next().is_some_and(|e| e.0 == "D")
-        && !unclipped.next_back().is_some_and(|e| e.0 == "D"))
-}
-
-#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 mod clipping {
     use super::CigarElement;
     use crate::{cigar_builder::CigarBuilder, failure::HtsResult};
@@ -287,10 +241,8 @@ mod clipping {
         shift
     }
 }
-#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 pub(crate) use clipping::{alignmentStartShift, clipCigar, revertSoftClips};
 
-#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 pub(crate) fn operation(operator: u8, length: i32) -> CigarElement {
     CigarElement {
         operator,
@@ -300,7 +252,6 @@ pub(crate) fn operation(operator: u8, length: i32) -> CigarElement {
     }
 }
 
-#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 fn isSWFailure(alignment: &crate::smith_waterman::Alignment) -> bool {
     alignment.alignment_offset > 0
         || alignment
@@ -311,7 +262,6 @@ fn isSWFailure(alignment: &crate::smith_waterman::Alignment) -> bool {
 
 /// Align an assembly path to the reference. Terminal deletion counts survive
 /// both removal of the N padding and left alignment of the remaining indels.
-#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 pub fn calculateCigar(
     refSeq: &[u8],
     altSeq: &[u8],
@@ -325,7 +275,6 @@ pub fn calculateCigar(
     })
 }
 
-#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 pub(crate) fn calculateCigarWithAligner(
     refSeq: &[u8],
     altSeq: &[u8],

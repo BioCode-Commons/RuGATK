@@ -1,127 +1,233 @@
-//! DRAGstr parameter files, including the original JDK number grammar and
-//! PrintWriter formatting. The input uses Paths.get on the raw path string.
-//! Output goes through GATKPath, as in DragstrParamUtils in GATK 4.7.0.0.
+//! GATK's fixed-width, two-decimal DRAGstr parameter format.
 #![allow(non_snake_case)]
 use crate::{
-    dragstr_params::DragstrParams,
-    java_stack_trace::{with_close, Site},
-    reference_types::{exception_if, text, Failure, HtsResult},
+    annotation_utils_native::formatTwoDecimals, dragstr_params::DragstrParams, failure::HtsResult,
+    int_to_double_bi_function::IntToDoubleBiFunction,
+    variant_walker::native::user,
 };
-use jni::{
-    objects::{JObject, JObjectArray, JString},
-    JNIEnv,
+use std::{
+    fs::File,
+    io::{BufWriter, Write},
+    path::Path,
 };
-use std::collections::HashMap;
-
-pub const GOP_TABLE_NAME: &str = "GOP";
-pub const GCP_TABLE_NAME: &str = "GCP";
-pub const API_TABLE_NAME: &str = "API";
-const LINE_BUILDER_BUFFER_SIZE: usize = 1024;
-type Matrix = Vec<Vec<f64>>;
-fn site(method: &'static str, line: i32) -> Site {
-    Site::new(
-        "org.broadinstitute.hellbender.utils.dragstr.DragstrParamUtils",
-        method,
-        "DragstrParamUtils.java",
-        line,
+pub(crate) fn print(
+    params: &DragstrParams,
+    path: &Path,
+    annotations: &[(&str, &str)],
+) -> HtsResult<()> {
+    let mut out = BufWriter::new(File::create(path).map_err(user)?);
+    let rule = "#".repeat(92);
+    writeln!(out, "{rule}\n# DragstrParams\n# -------------------------").map_err(user)?;
+    for (name, value) in annotations {
+        writeln!(out, "# {name} = {value}").map_err(user)?;
+    }
+    writeln!(out, "{rule}").map_err(user)?;
+    let row = |values: Vec<String>| values.join("  ");
+    writeln!(
+        out,
+        "{}",
+        row((1..=params.maximumRepeats())
+            .map(|i| format!("{i:>5}"))
+            .collect())
     )
+    .map_err(user)?;
+    printTable(&mut out, "GOP", params, |p, r| params.gop(p, r))?;
+    printTable(&mut out, "GCP", params, |p, r| params.gcp(p, r))?;
+    printTable(&mut out, "API", params, |p, r| params.api(p, r))?;
+    out.flush().map_err(user)
 }
+
+fn printTable(
+    out: &mut impl Write,
+    name: &str,
+    params: &DragstrParams,
+    mut func: impl IntToDoubleBiFunction<i32, HtsResult<f64>>,
+) -> HtsResult<()> {
+    writeln!(out, "{name}:").map_err(user)?;
+    for p in 1..=params.maximumPeriod() {
+        for r in 1..=params.maximumRepeats() {
+            if r > 1 {
+                out.write_all(b"  ").map_err(user)?;
+            }
+            let value = formatTwoDecimals(func.apply(p, r)?);
+            write!(out, "{value:>5}").map_err(user)?;
+        }
+        writeln!(out).map_err(user)?;
+    }
+    Ok(())
+}
+use crate::failure::Failure;
+use rupicard_jdk::java::lang::{double::parseDouble, integer::parseInt, j_str::JStr};
+use std::collections::HashMap;
+type Matrix = Vec<Vec<f64>>;
+
 fn bad(message: impl std::fmt::Display) -> Failure {
     Failure(2, format!("Bad input: {message}"))
 }
-fn readError(env: &mut JNIEnv, name: &str, error: Failure, opening: bool) -> HtsResult<Failure> {
-    let Some(cause) = exception_if(env, "java/io/IOException")? else {
-        return Ok(error);
-    };
-    let msg = env
-        .call_method(&cause, "getMessage", "()Ljava/lang/String;", &[])?
-        .l()?;
-    let message = if msg.is_null() {
-        let class = env.get_object_class(&cause)?;
-        text(env, &class, "getName")?
-    } else {
-        env.get_string(&JString::from(msg))?.into()
-    };
-    let lines = if opening {
-        [site("openBufferedReader", 113), site("parse", 80)]
-    } else {
-        [site("parse", 171), site("parse", 81)]
-    };
-    Ok(Failure(
-        2,
-        format!("Couldn't read file. Error was: {name} with exception: {message}"),
-    )
-    .with_java_trace(
-        "org.broadinstitute.hellbender.exceptions.UserException$CouldNotReadInputFile",
-        &lines,
-    ))
+
+// java.util.regex.Pattern's default \s is ASCII and also includes vertical tab.
+// String.split retains one leading empty field and discards trailing ones.
+fn split(line: &str) -> Vec<&str> {
+    if line.is_empty() {
+        return vec![""];
+    }
+    let space = |c: char| c.is_ascii_whitespace() || c == '\u{b}';
+    let mut fields = Vec::new();
+    if line.starts_with(space) && !line.trim_matches(space).is_empty() {
+        fields.push("");
+    }
+    fields.extend(line.split(space).filter(|v| !v.is_empty()));
+    fields
 }
-fn openBufferedReader<'j>(env: &mut JNIEnv<'j>, path: &str) -> HtsResult<JObject<'j>> {
-    let first = env.new_string(path)?;
-    let rest = env.new_object_array(0, "java/lang/String", JObject::null())?;
-    let nio = env
-        .call_static_method(
-            "java/nio/file/Paths",
-            "get",
-            "(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;",
-            &[(&first).into(), (&rest).into()],
-        )?
-        .l()?;
-    Ok(env
-        .call_static_method(
-            "java/nio/file/Files",
-            "newBufferedReader",
-            "(Ljava/nio/file/Path;)Ljava/io/BufferedReader;",
-            &[(&nio).into()],
-        )?
-        .l()?)
+fn linesToMatrix(lines: &[String], expected: usize) -> HtsResult<Matrix> {
+    let mut matrix = Vec::with_capacity(lines.len());
+    for (i, line) in lines.iter().enumerate() {
+        let parts = split(line);
+        // This first check deliberately counts a leading empty field.
+        if parts.len() < expected {
+            return Err(bad("line has the wrong number of columns"));
+        }
+        let mut row = vec![0.0; expected];
+        let mut k = 0;
+        for (j, s) in parts.into_iter().enumerate() {
+            if s.is_empty() {
+                continue;
+            }
+            if k >= expected {
+                return Err(bad("line has the wrong number of columns"));
+            }
+            let v = parseDouble(&JStr::from(s)).map_err(|_| {
+                bad(format!(
+                    "score is not a valid Phred value ({},{}) == {s}",
+                    i + 1,
+                    j + 1
+                ))
+            })?;
+            if !v.is_finite() || v < 0.0 {
+                return Err(Failure(3, "java.lang.NullPointerException".into()));
+            }
+            row[k] = v;
+            k += 1;
+        }
+        matrix.push(row);
+    }
+    Ok(matrix)
 }
 
-pub fn parse(env: &mut JNIEnv, path: Option<&str>) -> HtsResult<Option<DragstrParams>> {
-    let Some(name) = path else { return Ok(None) };
-    env.with_local_frame(32, |env| -> HtsResult<_> {
-        let reader = match openBufferedReader(env, name) {
-            Ok(r) => r,
-            Err(err) => return Err(readError(env, name, err, true)?),
-        };
-        match with_close(
-            env,
-            &reader,
-            (site("parse", 82), site("parse", 80)),
-            |env| parseReader(env, &reader, name),
-        ) {
-            Ok(p) => Ok(Some(p)),
-            Err(err) => Err(readError(env, name, err, false)?),
+fn mandatoryMatrix(tables: &mut HashMap<String, Matrix>, name: &str) -> HtsResult<Matrix> {
+    tables
+        .remove(name)
+        .ok_or_else(|| bad(format!("missing matrix {name}")))
+}
+use std::io::Read;
+
+fn readError(name: &str, detail: impl std::fmt::Display) -> Failure {
+    Failure(
+        2,
+        format!("Couldn't read file. Error was: {name} with exception: {detail}"),
+    )
+}
+fn ioError(name: &str, e: std::io::Error) -> Failure {
+    match e.kind() {
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied => {
+            readError(name, name)
         }
-    })
-}
-fn readLine(env: &mut JNIEnv, reader: &JObject) -> HtsResult<Option<String>> {
-    let obj = env
-        .call_method(reader, "readLine", "()Ljava/lang/String;", &[])?
-        .l()?;
-    if obj.is_null() {
-        return Ok(None);
+        _ => {
+            let detail = e.to_string();
+            readError(name, detail.split(" (os error ").next().unwrap_or(&detail))
+        }
     }
-    let line = env.auto_local(JString::from(obj));
-    let result = env.get_string(&line)?.into();
-    Ok(Some(result))
 }
-fn split<'j>(env: &mut JNIEnv<'j>, line: &str) -> HtsResult<JObjectArray<'j>> {
-    let value = env.new_string(line)?;
-    let pattern = env.new_string(r"\s+")?;
-    Ok(JObjectArray::from(
-        env.call_method(
-            value,
-            "split",
-            "(Ljava/lang/String;)[Ljava/lang/String;",
-            &[(&pattern).into()],
-        )?
-        .l()?,
-    ))
+
+// Files.newBufferedReader reads local UTF-8 text. Preserve readLine's CR,
+// LF and CRLF handling even when the two bytes span different fills.
+struct Lines<'a> {
+    name: &'a str,
+    file: File,
+    block: [u8; 8192],
+    begin: usize,
+    end: usize,
+    tail: usize,
+    skip_lf: bool,
 }
-fn parseReader(env: &mut JNIEnv, reader: &JObject, name: &str) -> HtsResult<DragstrParams> {
+impl<'a> Lines<'a> {
+    fn open(name: &'a str) -> HtsResult<Self> {
+        let file = File::open(name).map_err(|e| ioError(name, e))?;
+        Ok(Self {
+            name,
+            file,
+            block: [0; 8192],
+            begin: 0,
+            end: 0,
+            tail: 0,
+            skip_lf: false,
+        })
+    }
+    fn fill(&mut self) -> HtsResult<bool> {
+        self.block.copy_within(self.end..self.end + self.tail, 0);
+        let n = loop {
+            match self.file.read(&mut self.block[self.tail..]) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                result => break result.map_err(|e| ioError(self.name, e))?,
+            }
+        };
+        let size = n + self.tail;
+        self.begin = 0;
+        match std::str::from_utf8(&self.block[..size]) {
+            Ok(_) => {
+                self.end = size;
+                self.tail = 0;
+            }
+            Err(e) if n != 0 && e.error_len().is_none() => {
+                self.end = e.valid_up_to();
+                self.tail = size - self.end;
+            }
+            Err(e) => {
+                let n = e.error_len().unwrap_or(size - e.valid_up_to());
+                return Err(readError(self.name, format!("Input length = {n}")));
+            }
+        }
+        Ok(n != 0)
+    }
+    fn readLine(&mut self) -> HtsResult<Option<String>> {
+        let mut line = String::new();
+        loop {
+            if self.begin == self.end && !self.fill()? {
+                return Ok((!line.is_empty()).then_some(line));
+            }
+            let text = std::str::from_utf8(&self.block[self.begin..self.end])
+                .map_err(|e| readError(self.name, e))?;
+            if text.is_empty() {
+                continue;
+            }
+            if self.skip_lf {
+                self.skip_lf = false;
+                if text.starts_with('\n') {
+                    self.begin += 1;
+                    continue;
+                }
+            }
+            if let Some(end) = text.find(['\r', '\n']) {
+                line.push_str(&text[..end]);
+                self.begin += end + 1;
+                self.skip_lf = text.as_bytes()[end] == b'\r';
+                return Ok(Some(line));
+            }
+            line.push_str(text);
+            self.begin = self.end;
+        }
+    }
+}
+
+/// Local GATKPath.toString() input. Absence means no supplied model.
+pub fn parse(path: Option<&str>) -> HtsResult<Option<DragstrParams>> {
+    path.map(|name| parseReader(&mut Lines::open(name)?, name))
+        .transpose()
+}
+
+fn parseReader(reader: &mut Lines<'_>, name: &str) -> HtsResult<DragstrParams> {
     let header = loop {
-        let line = readLine(env, reader)?.ok_or_else(|| {
+        let line = reader.readLine()?.ok_or_else(|| {
             bad(format!(
                 "there is no content in the dragstr-params file {name}"
             ))
@@ -130,57 +236,43 @@ fn parseReader(env: &mut JNIEnv, reader: &JObject, name: &str) -> HtsResult<Drag
             break line;
         }
     };
-    let parts = split(env, &header)?;
-    let mut repeats = Vec::new();
-    for i in 0..env.get_array_length(&parts)? {
-        let obj = env.get_object_array_element(&parts, i)?;
-        let part = env.auto_local(obj);
-        if env.call_method(&part, "isEmpty", "()Z", &[])?.z()? {
-            continue;
-        }
-        match env.call_static_method(
-            "java/lang/Integer",
-            "parseInt",
-            "(Ljava/lang/String;)I",
-            &[(&*part).into()],
-        ) {
-            Ok(v) => repeats.push(v.i()?),
-            Err(error) => {
-                if exception_if(env, "java/lang/NumberFormatException")?.is_some() {
-                    return Err(bad("bad format for an integer"));
-                }
-                return Err(error.into());
-            }
-        }
-    }
+    let repeats = split(&header)
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .map(|s| parseInt(&JStr::from(s)).map_err(|_| bad("bad format for an integer")))
+        .collect::<HtsResult<Vec<_>>>()?;
     if repeats.iter().enumerate().any(|(i, x)| *x != i as i32 + 1) {
         return Err(bad(format!("the DRAGstr parameter file header line must contain integers starting at 1 {repeats:?}")));
     }
-    let mut tables = HashMap::new();
-    let first = readLine(env, reader)?.ok_or_else(|| bad("end of table list before expected"))?;
+    let first = reader
+        .readLine()?
+        .ok_or_else(|| bad("end of table list before expected"))?;
     let mut tableName = first.strip_suffix(':').unwrap_or(&first).to_owned();
-    let mut lines = Vec::new();
-    while let Some(line) = readLine(env, reader)? {
+    let mut tableLines = Vec::new();
+    let mut tables = HashMap::new();
+    while let Some(line) = reader.readLine()? {
         if line.is_empty() {
-            // Java line.charAt(line.length()-1) fails before flushing the preceding table.
-            let blank = env.new_string("")?;
-            env.call_method(blank, "charAt", "(I)C", &[(-1).into()])?;
+            return Err(Failure(
+                3,
+                "java.lang.StringIndexOutOfBoundsException: Index -1 out of bounds for length 0"
+                    .into(),
+            ));
         }
         if let Some(next) = line.strip_suffix(':') {
-            tables.insert(tableName, linesToMatrix(env, &lines, repeats.len())?);
+            tables.insert(tableName, linesToMatrix(&tableLines, repeats.len())?);
             tableName = next.to_owned();
-            lines.clear();
+            tableLines.clear();
         } else {
-            lines.push(line)
+            tableLines.push(line);
         }
     }
     if tableName.is_empty() {
         return Err(bad("table with no name"));
     }
-    tables.insert(tableName, linesToMatrix(env, &lines, repeats.len())?);
-    let gop = mandatoryMatrix(&mut tables, GOP_TABLE_NAME)?;
-    let gcp = mandatoryMatrix(&mut tables, GCP_TABLE_NAME)?;
-    let api = mandatoryMatrix(&mut tables, API_TABLE_NAME)?;
+    tables.insert(tableName, linesToMatrix(&tableLines, repeats.len())?);
+    let gop = mandatoryMatrix(&mut tables, "GOP")?;
+    let gcp = mandatoryMatrix(&mut tables, "GCP")?;
+    let api = mandatoryMatrix(&mut tables, "API")?;
     DragstrParams::of(
         gop.len() as i32,
         repeats.len() as i32,
@@ -189,183 +281,4 @@ fn parseReader(env: &mut JNIEnv, reader: &JObject, name: &str) -> HtsResult<Drag
         api,
         name.to_owned(),
     )
-}
-fn mandatoryMatrix(tables: &mut HashMap<String, Matrix>, name: &str) -> HtsResult<Matrix> {
-    tables
-        .remove(name)
-        .ok_or_else(|| bad(format!("missing matrix {name}")))
-}
-fn linesToMatrix(env: &mut JNIEnv, lines: &[String], expected: usize) -> HtsResult<Matrix> {
-    let mut result = Vec::with_capacity(lines.len());
-    for (i, line) in lines.iter().enumerate() {
-        result.push(env.with_local_frame(12, |env| -> HtsResult<_> {
-            let parts = split(env, line)?;
-            let length = env.get_array_length(&parts)?;
-            // The original checks the raw split length (possibly including a
-            // leading empty field). Unfilled cells keep the Java array default.
-            if (length as usize) < expected {
-                return Err(bad("line has the wrong number of columns"));
-            }
-            let mut row = vec![0.; expected];
-            let mut k = 0;
-            for j in 0..length {
-                let obj = env.get_object_array_element(&parts, j)?;
-                let part = env.auto_local(JString::from(obj));
-                if env.call_method(&part, "isEmpty", "()Z", &[])?.z()? {
-                    continue;
-                }
-                if k >= expected {
-                    return Err(bad("line has the wrong number of columns"));
-                }
-                let value = match env.call_static_method(
-                    "java/lang/Double",
-                    "parseDouble",
-                    "(Ljava/lang/String;)D",
-                    &[(&*part).into()],
-                ) {
-                    Ok(v) => v.d()?,
-                    Err(error) => {
-                        if exception_if(env, "java/lang/NumberFormatException")?.is_some() {
-                            let token: String = env.get_string(&part)?.into();
-                            return Err(bad(format!(
-                                "score is not a valid Phred value ({},{}) == {token}",
-                                i + 1,
-                                j + 1
-                            )));
-                        }
-                        return Err(error.into());
-                    }
-                };
-                if !value.is_finite() || value < 0.0 {
-                    return Err(site("linesToMatrix", 235)
-                        .native(Failure(3, "java.lang.NullPointerException".into())));
-                }
-                row[k] = value;
-                k += 1;
-            }
-            Ok(row)
-        })?);
-    }
-    Ok(result)
-}
-
-pub fn print(
-    env: &mut JNIEnv,
-    params: &mut DragstrParams,
-    path: &str,
-    annotations: &[JObject],
-) -> HtsResult<()> {
-    env.with_local_frame(32, |env| -> HtsResult<()> {
-        let stream = crate::gatk_path::getOutputStream(env, path)?;
-        let writer = env.new_object(
-            "java/io/PrintWriter",
-            "(Ljava/io/OutputStream;)V",
-            &[(&stream).into()],
-        )?;
-        with_close(
-            env,
-            &writer,
-            (site("print", 92), site("print", 90)),
-            |env| printWriter(env, params, &writer, annotations),
-        )?;
-        params.setName(path.to_owned());
-        Ok(())
-    })
-}
-fn println(env: &mut JNIEnv, writer: &JObject, line: &str) -> HtsResult<()> {
-    let value = env.auto_local(env.new_string(line)?);
-    env.call_method(
-        writer,
-        "println",
-        "(Ljava/lang/String;)V",
-        &[(&*value).into()],
-    )?;
-    Ok(())
-}
-fn printWriter(
-    env: &mut JNIEnv,
-    params: &DragstrParams,
-    writer: &JObject,
-    annotations: &[JObject],
-) -> HtsResult<()> {
-    const DIVIDER:&str="############################################################################################";
-    println(env, writer, DIVIDER)?;
-    println(env, writer, "# DragstrParams")?;
-    println(env, writer, "# -------------------------")?;
-    for pair in annotations.chunks(2) {
-        env.with_local_frame(8, |env| -> HtsResult<()> {
-            let name = if pair[0].is_null() {
-                "null".to_owned()
-            } else {
-                text(env, &pair[0], "toString")?
-            };
-            let line = if let Some(value) = pair.get(1).filter(|v| !v.is_null()) {
-                format!("# {name} = {}", text(env, value, "toString")?)
-            } else {
-                format!("# {name}")
-            };
-            println(env, writer, &line)
-        })?;
-    }
-    println(env, writer, DIVIDER)?;
-    printTables(env, params, writer)
-}
-fn printTables(env: &mut JNIEnv, params: &DragstrParams, writer: &JObject) -> HtsResult<()> {
-    use std::fmt::Write;
-    let mut line = String::with_capacity(LINE_BUILDER_BUFFER_SIZE);
-    for j in 1..=params.maximumRepeats() {
-        if j > 1 {
-            line.push_str("  ")
-        }
-        write!(line, "{j:>5}").unwrap();
-    }
-    println(env, writer, &line)?;
-    printTable(
-        env,
-        writer,
-        &mut line,
-        GOP_TABLE_NAME,
-        params,
-        DragstrParams::gop,
-    )?;
-    printTable(
-        env,
-        writer,
-        &mut line,
-        GCP_TABLE_NAME,
-        params,
-        DragstrParams::gcp,
-    )?;
-    printTable(
-        env,
-        writer,
-        &mut line,
-        API_TABLE_NAME,
-        params,
-        DragstrParams::api,
-    )
-}
-fn printTable(
-    env: &mut JNIEnv,
-    writer: &JObject,
-    line: &mut String,
-    name: &str,
-    params: &DragstrParams,
-    value: fn(&DragstrParams, i32, i32) -> HtsResult<f64>,
-) -> HtsResult<()> {
-    use std::fmt::Write;
-    println(env, writer, &format!("{name}:"))?;
-    for i in 1..=params.maximumPeriod() {
-        line.clear();
-        for j in 1..=params.maximumRepeats() {
-            if j > 1 {
-                line.push_str("  ")
-            }
-            let formatted =
-                crate::allele_specific_annotation_data::decimal(env, "%.2f", value(params, i, j)?)?;
-            write!(line, "{formatted:>5}").unwrap();
-        }
-        println(env, writer, line)?;
-    }
-    Ok(())
 }

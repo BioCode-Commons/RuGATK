@@ -2,12 +2,26 @@
 #![allow(non_snake_case)]
 use crate::{
     base_utils::isTransition,
-    command_line_program_native::warnEnabled,
-    failure::HtsResult,
-    queryname_sam::exception,
+    command_line_program_native::{checkedBoundTempPath, warnEnabled},
+    failure::{Failure, HtsResult},
+    gatk_path::GATKPath,
+    interval_filtering_vcf_writer_native::Mode,
+    logging_utils::{bindVerbosity, infoEnabled, withBoundVerbosity, LoggingUtils},
+    progress_meter::ProgressMeter,
+    queryname_sam::{exception, withCheckedTempPath, withParsedArguments},
+    read_input_argument_collection::{
+        bindReadValidationStringency, BoundReadPaths, READ_INDEX, READ_VALIDATION_STRINGENCY,
+    },
+    read_walker_native::{
+        bindReadRetries, filter_options::native::{checkResolvedInstances, validateWalkerPlugins},
+        library, sam::ReadToolOptions, ReadsPathDataSource, ARGS as READ_OPTIONS, SEQUENCE_DICTIONARY,
+    },
+    reference_context_native::ReferenceContext,
+    required_interval_argument_collection::ReadIntervalOptions,
     variant_walker::native::user,
-    variant_walker_base_native::{enabled, internal, run_cli, VariantWalkerBase},
+    variant_walker_base_native::{enabled, internal, VariantWalkerBase, OPTIONS as WALKER_OPTIONS},
 };
+use ruhtsjdk::htsjdk::{io::IOPath, samtools::util::LogLevel};
 use ruhtsjdk::htsjdk::variant::{
     variantcontext::{Genotype, VariantAttribute as Value, VariantContext, VariantContextError},
     vcf::{VCFHeader, VCFHeaderLineCount},
@@ -17,18 +31,21 @@ use rupicard_barclay::argparser::command_line_argument_parser::{
 };
 use rupicard_jdk::java::lang::double;
 use std::{
+    borrow::Cow,
     ffi::OsStr,
     fmt::{Display, Write as _},
     fs::File,
     io::{BufWriter, Write},
     process::ExitCode,
+    time::Instant,
 };
 
 const MISSING_DATA: &str = "NA";
 const SPLIT_MULTI_ALLELIC_LONG_NAME: &str = "split-multi-allelic";
 const SPLIT_MULTI_ALLELIC_SHORT_NAME: &str = "SMA";
 const OPTIONS: &[Spec<'static>] = &[
-    Spec::new("output", "O", false, false).required(),
+    Spec::new("help", "h", true, true),
+    Spec::new("output", "O", false, false),
     Spec::new("fields", "F", false, true),
     Spec::new("genotype-fields", "GF", false, true),
     Spec::new("asFieldsToTake", "ASF", false, true),
@@ -37,10 +54,166 @@ const OPTIONS: &[Spec<'static>] = &[
     Spec::new(SPLIT_MULTI_ALLELIC_LONG_NAME, SPLIT_MULTI_ALLELIC_SHORT_NAME, true, false),
     Spec::new("moltenize", "moltenize", true, false),
     Spec::new("error-if-missing-data", "EMD", true, false),
+    Spec::new("variant-output-filtering", "", false, false),
+    Spec::new("add-output-sam-program-record", "", true, false),
+    Spec::new("disable-bam-index-caching", "DBIC", true, false),
+    Spec::new(crate::config_factory_native::GATK_CONFIG_FILE_OPTION, "", false, false),
+    Spec::new("disable-tool-default-read-filters", "disable-tool-default-read-filters", true, false),
+    Spec::new("input", "I", false, true).taggable(),
+    READ_INDEX.taggable(),
+    SEQUENCE_DICTIONARY,
+    READ_VALIDATION_STRINGENCY,
 ];
+
+struct TableArguments<'a> {
+    variant: Option<GATKPath<'a>>,
+    reference: Option<GATKPath<'a>>,
+    master: Option<GATKPath<'a>>,
+    temp: Option<GATKPath<'a>>,
+    reads: BoundReadPaths<'a>,
+    verbosity: Option<LogLevel>,
+    intervals: ReadIntervalOptions,
+    mode: Mode,
+    retries: i32,
+    seconds: f64,
+}
+
+impl<'a> TableArguments<'a> {
+    fn specs() -> Vec<Spec<'static>> {
+        let mut options = OPTIONS.to_vec();
+        // GATKTool exposes both sets of writer options to text tools. Keep
+        // the full aliases on options also inherited from VariantWalkerBase.
+        ReadToolOptions::extend_inherited(&mut options);
+        options.extend_from_slice(ReadToolOptions::WRITER_ARGUMENTS);
+        options.extend(READ_OPTIONS.iter().filter(|s| matches!(
+            s.name, "read-filter" | "inverted-read-filter" | "disable-read-filter" |
+                "minimum-mapping-quality" | "maximum-mapping-quality"
+        )).copied());
+        options.extend(library::ARGUMENTS.iter().map(|(spec, _)| *spec));
+        for field in WALKER_OPTIONS {
+            if !options.iter().any(|s| s.name == field.name) {
+                // Keep aliases and tagging. Validate the driving input after
+                // scalar conversion and the tool's own required fields.
+                options.push(Spec { required: field.required && field.name != "variant", ..*field });
+            }
+        }
+        options.iter_mut().for_each(ReadToolOptions::preserve_flag_alias);
+        options
+    }
+
+    fn bind(args: &'a ParsedArguments<'_>) -> HtsResult<Self> {
+        // Barclay converts scalars before checking required output. A
+        // cleared verbosity is legal until CommandLineProgram applies it.
+        let verbosity = bindVerbosity(args.get("verbosity"))?;
+        bindReadValidationStringency(args)?;
+        ReadToolOptions::validate_shard_limit(args)?;
+        let intervals = ReadIntervalOptions::bind_set(args)?;
+        let sources = BoundReadPaths::bindOptionalInputs(args)?;
+        let seconds = ReadToolOptions::parse_seconds(args)?;
+        let intervals = intervals.bind_merge(args)?;
+        // Construct path values in descriptor order. Do not resolve either
+        // provider until startup, including when the other path is invalid.
+        let reference = GATKPath::fromArguments(args, "reference")?;
+        let retries = bindReadRetries(args)?;
+        let variant = GATKPath::fromArguments(args, "variant")?;
+        let master = GATKPath::fromArguments(args, "sequence-dictionary")?;
+        let intervals = intervals.bind_exclusion(args)?.bind_padding(args)?;
+        let mode = match args.get("variant-output-filtering") {
+            None | Some("null") => Mode::Anywhere,
+            Some(raw) => Mode::from_argument(raw)?,
+        };
+        // Convert the temp path and numeric filter operands before read
+        // indexes. Existence and permission checks still belong to startup.
+        let has_filters = library::has_header_arguments(args);
+        if has_filters {
+            library::bind_header_arguments(args)?;
+        }
+        let temp = GATKPath::fromArguments(args, "tmp-dir")?;
+        let reads = BoundReadPaths::bindRemaining(args, sources)?;
+        // GATKTool resolves plugin arguments before checking required
+        // tool options. With no reads, makeReadFilter selects ALLOW_ALL
+        // without setting a header or evaluating any of the predicates.
+        if has_filters {
+            validateWalkerPlugins(args, &["WellformedReadFilter"], true)?;
+        }
+        for name in ["output", "variant"] {
+            if !args.has(name) {
+                return Err(Failure(1, format!("Argument {name} was missing: Argument '{name}' is required")));
+            }
+        }
+        Ok(Self { variant, reference, master, temp, reads, verbosity, intervals, mode, retries, seconds })
+    }
+}
 
 fn warn(message: &str) {
     if warnEnabled() { eprintln!("WARN  VariantsToTable - {message}"); }
+}
+
+fn info(message: std::fmt::Arguments<'_>) {
+    if infoEnabled() {
+        LoggingUtils::logDuringParsing(LogLevel::INFO, "VariantsToTable", message);
+    }
+}
+
+fn displayTime() -> String {
+    crate::abstract_concordance_walker::getDateTimeForDisplay()
+        .unwrap_or_else(|_| rupicard_jdk::java::util::date::now_string())
+}
+
+fn printStartupMessage(args: &ParsedArguments<'_>, start: &str, retries: i32) {
+    const LINE: &str = "------------------------------------------------------------";
+    info(format_args!("{LINE}"));
+    info(format_args!("RuGATK v{} ({} {})", env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS, std::env::consts::ARCH));
+    info(format_args!("For support and documentation go to {}", crate::help_constants::GATK_MAIN_SITE));
+    // CommandLineProgram stops emitting the startup banner if the local
+    // hostname cannot be resolved. The engine and footer still run.
+    #[cfg(target_os = "linux")]
+    if let Ok(host) = std::fs::read_to_string("/proc/sys/kernel/hostname") {
+        use std::net::ToSocketAddrs;
+        let host = host.trim();
+        if !host.is_empty() && host != "localhost"
+            && (host, 0).to_socket_addrs().ok().and_then(|mut ips| ips.next()).is_none()
+        {
+            return;
+        }
+    }
+    info(format_args!("Start Date/Time: {start}"));
+    info(format_args!("{LINE}"));
+    info(format_args!("{LINE}"));
+    info(format_args!("GCS max retries/reopens: {retries}"));
+    let config = crate::config_factory_native::getGATKConfig();
+    let project = match args.get("gcs-project-for-requester-pays") {
+        Some("null") => None,
+        Some(id) => Some(id),
+        None => config.as_ref().map(|c| c.gcsProjectForRequesterPays()),
+    };
+    match project {
+        None | Some("") => info(format_args!("Requester pays: disabled")),
+        Some(id) => info(format_args!("Requester pays: enabled. Billed to: {id}")),
+    }
+}
+
+fn printCompletionMessage(start: Instant) {
+    // The footer goes directly to stderr at every verbosity, including
+    // after a failed startup. A logging failure must not replace the result.
+    let mut elapsed = format!("{:.2}", start.elapsed().as_millis() as f64 / 60_000.0);
+    let mut digits = elapsed.len() - 3;
+    while digits > 3 {
+        digits -= 3;
+        elapsed.insert(digits, ',');
+    }
+    let _ = writeln!(std::io::stderr().lock(),
+        "[{}] org.broadinstitute.hellbender.tools.walkers.variantutils.VariantsToTable done. Elapsed time: {elapsed} minutes.",
+        displayTime());
+    // A native process has no Java heap. Report the kernel's actual peak
+    // resident set when available, with an explicit metric and unit.
+    #[cfg(target_os = "linux")]
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        if let Some(peak) = status.lines().find_map(|line| line.strip_prefix("VmHWM:")) {
+            let _ = writeln!(std::io::stderr().lock(), "Peak RSS: {}", peak.trim());
+        }
+    }
 }
 
 fn decode(error: VariantContextError) -> crate::failure::Failure {
@@ -91,20 +264,51 @@ fn text(records: &mut [Record], value: &str) {
     }
 }
 
-fn joined<T: Display>(s: &mut String, values: &[T]) {
-    for (i, x) in values.iter().enumerate() {
-        if i > 0 { s.push(','); }
-        write!(s, "{x}").unwrap();
+// FILTER and wildcard fields always form one cell, even when their
+// cardinality happens to match the number of split records.
+fn textList(records: &mut [Record], values: &[String]) {
+    if let [value] = values {
+        return text(records, value);
+    }
+    for record in records {
+        joined(record.next(), values, |dst, value| dst.push_str(value));
     }
 }
 
-fn addList<T: Display>(records: &mut [Record], values: &[T]) {
+fn appendDisplay<T: Display>(s: &mut String, value: &T) {
+    write!(s, "{value}").unwrap();
+}
+
+// In a sample table, AD, PL, GQ and DP commonly contain only a few
+// decimal digits. Append those directly into the reused row buffer.
+#[inline]
+fn appendInteger(s: &mut String, &value: &i32) {
+    if !(0..1000).contains(&value) {
+        return appendDisplay(s, &value);
+    }
+    if value >= 100 { s.push(char::from(b'0' + (value / 100) as u8)); }
+    if value >= 10 { s.push(char::from(b'0' + (value / 10 % 10) as u8)); }
+    s.push(char::from(b'0' + (value % 10) as u8));
+}
+
+fn integer(records: &mut [Record], value: i32) {
+    for record in records { appendInteger(record.next(), &value); }
+}
+
+fn joined<T>(s: &mut String, values: &[T], append: impl Fn(&mut String, &T)) {
+    for (i, x) in values.iter().enumerate() {
+        if i > 0 { s.push(','); }
+        append(s, x);
+    }
+}
+
+fn addList<T>(records: &mut [Record], values: &[T], append: impl Fn(&mut String, &T) + Copy) {
     if records.len() != 1 && records.len() == values.len() {
         for (record, value) in records.iter_mut().zip(values) {
-            write!(record.next(), "{value}").unwrap();
+            append(record.next(), value);
         }
     } else {
-        for record in records { joined(record.next(), values); }
+        for record in records { joined(record.next(), values, append); }
     }
 }
 
@@ -117,8 +321,9 @@ fn prettyPrintObject(s: &mut String, value: &Value) {
                 prettyPrintObject(s, x);
             }
         }
-        Value::Alleles(a) => joined(s, a),
-        Value::Integers(a) => joined(s, a),
+        Value::Alleles(a) => joined(s, a, appendDisplay),
+        Value::Integer(x) => appendInteger(s, x),
+        Value::Integers(a) => joined(s, a, appendInteger),
         Value::Doubles(a) => {
             for (i, v) in a.iter().enumerate() {
                 if i > 0 { s.push(','); }
@@ -133,7 +338,7 @@ fn prettyPrintObject(s: &mut String, value: &Value) {
 fn addFieldValue(records: &mut [Record], value: &Value) {
     if let Value::List(items) = value {
         if records.len() != 1 && records.len() == items.len() {
-            addList(records, items);
+            addList(records, items, appendDisplay);
             return;
         }
     }
@@ -142,7 +347,7 @@ fn addFieldValue(records: &mut [Record], value: &Value) {
 
 fn addAlleleSpecificFieldValue(
     records: &mut [Record],
-    text: &str,
+    raw: &str,
     count: Option<VCFHeaderLineCount>,
     info: bool,
 ) -> HtsResult<()> {
@@ -153,15 +358,23 @@ fn addAlleleSpecificFieldValue(
             "Cannot invoke \"htsjdk.variant.vcf.{line}.getCountType()\" because the return value of \"htsjdk.variant.vcf.VCFHeader.{method}(String)\" is null"
         ))
     })?;
-    let mut parts: Vec<_> = text.split(',').collect();
-    if !text.is_empty() {
-        while parts.last() == Some(&"") { parts.pop(); }
+    // String.split(",") drops trailing empty fields, except that an
+    // empty input itself still has one field. A missing reference field
+    // must keep the subList error even if there are no rows to output.
+    let mut values = raw.trim_end_matches(',');
+    if kind == VCFHeaderLineCount::R {
+        if values.is_empty() && !raw.is_empty() {
+            return Err(exception("java.lang.IllegalArgumentException", "fromIndex(1) > toIndex(0)"));
+        }
+        values = values.split_once(',').map_or("", |(_, alts)| alts);
     }
-    let first = usize::from(kind == VCFHeaderLineCount::R);
-    if first > parts.len() {
-        return Err(exception("java.lang.IllegalArgumentException", "fromIndex(1) > toIndex(0)"));
+    if records.len() > 1 && values.split(',').count() == records.len() {
+        for (record, value) in records.iter_mut().zip(values.split(',')) {
+            record.next().push_str(value);
+        }
+    } else {
+        text(records, values);
     }
-    addList(records, &parts[first..]);
     Ok(())
 }
 
@@ -207,7 +420,7 @@ fn site(
             if alleles.is_empty() && !split {
                 text(records, ".");
             } else {
-                addList(records, alleles);
+                addList(records, alleles, appendDisplay);
             }
         }
         "EVENTLENGTH" => {
@@ -235,7 +448,7 @@ fn site(
             scalar(records, result);
         }
         "FILTER" if !info.isFiltered() => text(records, "PASS"),
-        "FILTER" => scalar(records, vc.filtersInIterationOrder().join(",")),
+        "FILTER" => textList(records, vc.filtersInIterationOrder()),
         "ID" => text(records, vc.getID()),
         "HET" => scalar(records, vc.getHetCount().map_err(decode)?),
         "HOM-REF" => scalar(records, vc.getHomRefCount().map_err(decode)?),
@@ -262,7 +475,7 @@ fn site(
                 values.sort_unstable_by(utf16order);
                 values.dedup();
                 if values.is_empty() { text(records, MISSING_DATA); }
-                else { scalar(records, values.join(",")); }
+                else { textList(records, &values); }
             } else {
                 handleMissingData(error, field, records, vc)?;
             }
@@ -373,7 +586,7 @@ impl VariantsToTable {
 
     fn apply(
         &mut self,
-        vc: VariantContext,
+        vc: &VariantContext,
         out: &mut impl Write,
     ) -> HtsResult<()> {
         if !self.showFiltered && vc.getCommonInfo().isFiltered() {
@@ -387,19 +600,27 @@ impl VariantsToTable {
         let records = &mut self.records[..n];
         for record in records.iter_mut() { record.clear(); }
         for field in &self.fieldsToTake {
-            site(&vc, field, records, self.splitMultiAllelic, self.errorIfMissingData, &mut self.lastQual)?;
+            site(vc, field, records, self.splitMultiAllelic, self.errorIfMissingData, &mut self.lastQual)?;
         }
         for (key, count) in &self.asFieldsToTake {
-            if vc.getCommonInfo().hasAttribute(key) {
-                let text = vc.getCommonInfo().getAttributeAsString(key, ".")
-                    .unwrap_or_default().replace(['[', ']'], "");
+            if let Some(value) = vc.getCommonInfo().getAttribute(key) {
+                // Preserve getAttributeAsString(key, ".") for explicit
+                // nulls. Most text VCF fields need no bracket removal.
+                let mut field: Cow<'_, str> = match value {
+                    Value::Null => Cow::Borrowed("."),
+                    Value::String(s) => Cow::Borrowed(s),
+                    other => Cow::Owned(other.to_string()),
+                };
+                if field.contains(['[', ']']) {
+                    field.to_mut().retain(|c| c != '[' && c != ']');
+                }
                 if self.splitMultiAllelic {
-                    addAlleleSpecificFieldValue(records, &text, *count, true)?;
+                    addAlleleSpecificFieldValue(records, &field, *count, true)?;
                 } else {
-                    scalar(records, text);
+                    text(records, &field);
                 }
             } else {
-                handleMissingData(self.errorIfMissingData, key, records, &vc)?;
+                handleMissingData(self.errorIfMissingData, key, records, vc)?;
             }
         }
         // Resolve a lazy row only when a genotype field was requested. BCF and VCF
@@ -418,11 +639,11 @@ impl VariantsToTable {
                 if genotype.is_some_and(|g| addGenotypeField(records, g, field)) {
                     continue;
                 }
-                handleMissingData(self.errorIfMissingData, field, records, &vc)?;
+                handleMissingData(self.errorIfMissingData, field, records, vc)?;
             }
             for (key, count) in &self.asGenotypeFieldsToTake {
                 let Some(g) = genotype.filter(|g| g.hasAnyAttribute(key)) else {
-                    handleMissingData(self.errorIfMissingData, key, records, &vc)?;
+                    handleMissingData(self.errorIfMissingData, key, records, vc)?;
                     continue;
                 };
                 if key == "AD" {
@@ -430,21 +651,22 @@ impl VariantsToTable {
                     if self.splitMultiAllelic {
                         // Match addList: one pair per allele for equal widths.
                         // For other widths each record gets the full list of pairs.
+                        let appendPair = |dst: &mut String, alt: &i32| {
+                            appendInteger(dst, &depths[0]);
+                            dst.push(',');
+                            appendInteger(dst, alt);
+                        };
                         if records.len() > 1 && depths.len() == records.len() + 1 {
                             for (r, alt) in records.iter_mut().zip(&depths[1..]) {
-                                write!(r.next(), "{},{alt}", depths[0]).unwrap();
+                                appendPair(r.next(), alt);
                             }
                         } else {
                             for record in records.iter_mut() {
-                                let dst = record.next();
-                                for (i, alt) in depths.iter().skip(1).enumerate() {
-                                    if i != 0 { dst.push(','); }
-                                    write!(dst, "{},{alt}", depths[0]).unwrap();
-                                }
+                                joined(record.next(), depths.get(1..).unwrap_or_default(), appendPair);
                             }
                         }
                     } else {
-                        for r in records.iter_mut() { joined(r.next(), depths); }
+                        for r in records.iter_mut() { joined(r.next(), depths, appendInteger); }
                     }
                 } else if self.splitMultiAllelic {
                     let raw = g.getExtendedAttribute(key).ok_or_else(|| exception(
@@ -476,7 +698,8 @@ impl VariantsToTable {
                     }
                 }
             } else {
-                writeln!(out, "{}", record.text).map_err(internal)?;
+                out.write_all(record.text.as_bytes()).map_err(internal)?;
+                out.write_all(b"\n").map_err(internal)?;
             }
         }
         Ok(())
@@ -512,16 +735,16 @@ fn addGenotypeField(records: &mut [Record], g: &Genotype, key: &str) -> bool {
         }
         "AD" => {
             let Some(ad) = g.getAD() else { return false; };
-            addList(records, ad);
+            addList(records, ad, appendInteger);
         }
         "PL" => {
             let Some(pl) = g.getPL() else { return false; };
-            addList(records, pl);
+            addList(records, pl, appendInteger);
         }
         "GQ" if !g.hasGQ() => return false,
-        "GQ" => scalar(records, g.getGQ()),
+        "GQ" => integer(records, g.getGQ()),
         "DP" if !g.hasDP() => return false,
-        "DP" => scalar(records, g.getDP()),
+        "DP" => integer(records, g.getDP()),
         "FT" => match g.getFilters() {
             Some(filter) => text(records, filter),
             None => return false,
@@ -537,31 +760,133 @@ fn addGenotypeField(records: &mut [Record], g: &Genotype, key: &str) -> bool {
     true
 }
 
-fn execute(args: &ParsedArguments<'_>) -> HtsResult<()> {
-    let mut walker = VariantWalkerBase::new(args, &mut Vec::new())?;
+fn execute(
+    args: &ParsedArguments<'_>, bound: TableArguments<'_>, temp: Option<&std::path::Path>,
+) -> HtsResult<()> {
+    // CommandLineProgram.runTool logs these stages even under --QUIET.
+    info(format_args!("Initializing engine"));
+    let mut reference = None;
+    let mut reads = None;
+    let mut walker = None;
+    let run = (|| {
+        let master = bound.master.as_ref().map(crate::reference_utils_native::loadFastaDictionaryPath).transpose()?;
+        let referencePath = bound.reference.as_ref().map(|p| p.asHtsPath().toPath())
+            .transpose().map_err(user)?;
+        reference = referencePath.map(ReferenceContext::new).transpose()?;
+        // GATKTool resolves indices only if at least one source remains
+        // after Barclay collection expansion and explicit clears.
+        if !bound.reads.sources.is_empty() {
+            reads = Some(ReadsPathDataSource::openBound(args, referencePath, true, bound.reads)?);
+        }
+        let inputs = reads.as_ref().map(|source| {
+            (source.getHeader().getSequenceDictionary(), source.has_cram)
+        });
+        let active = walker.insert(VariantWalkerBase::newForTraversal(
+            args, &mut Vec::new(), bound.intervals,
+            bound.variant.as_ref().map(GATKPath::asHtsPath),
+            reference.as_ref(), master.as_ref(), inputs, temp,
+        )?);
+        writeTable(args, active, bound.mode, bound.seconds, reads.is_some())
+    })();
+    // Close in GATKTool.onShutdown order even if initialization or writing
+    // failed. Preserve the original failure over a later close error.
+    info(format_args!("Shutting down engine"));
+    let closeReference = reference.map_or(Ok(()), ReferenceContext::close);
+    let closeReads = reads.as_mut().map_or(Ok(()), |source| source.close());
+    let closeFeatures = walker.map_or(Ok(()), VariantWalkerBase::close);
+    run.and(closeReference).and(closeReads).and(closeFeatures)
+}
+
+fn writeTable(
+    args: &ParsedArguments<'_>, walker: &mut VariantWalkerBase, mode: Mode, seconds: f64,
+    hasReads: bool,
+) -> HtsResult<()> {
+    // GATKTool enforces this after initializing the inputs, even when
+    // writing plain text. Only a VCF writer would filter the emitted rows.
+    if mode != Mode::Anywhere && args.values("intervals").is_empty()
+        && args.values("exclude-intervals").is_empty()
+    {
+        crate::main_program::ToolUsage::VariantsToTable.print_parse_error_usage();
+        return Err(Failure(1, "Argument -L or -XL was missing: Intervals are required if --variant-output-filtering was specified or if the tool uses interval filtering.".into()));
+    }
+    let progress = infoEnabled();
+    let mut meter = ProgressMeter::with_disabled(seconds, !progress)?;
+    meter.setRecordLabel("variants")?;
+    info(format_args!("Done initializing engine"));
     let path = args.get("output").expect("required output");
-    // CouldNotCreateOutputFile(String, Exception) forwards the original
-    // string as the complete user-facing message.
-    let file = File::create(path).map_err(|_| user(path))?;
-    let mut out = BufWriter::with_capacity(64 * 1024, file);
+    // createPrintStream uses System.out for a cleared String field. Missing
+    // -O is still a required-argument error, and ./null is a real file.
+    let mut stdout;
+    let mut file;
+    let destination: &mut dyn Write = if path == "null" {
+        stdout = std::io::stdout().lock();
+        &mut stdout
+    } else {
+        // CouldNotCreateOutputFile(String, Exception) reports the path.
+        file = File::create(path).map_err(|_| user(path))?;
+        &mut file
+    };
+    let mut out = BufWriter::with_capacity(64 * 1024, destination);
     let mut tool = VariantsToTable::onTraversalStart(args, walker.getHeaderForVariants(), &mut out)?;
-    let status = walker.traverse(|vc| tool.apply(vc, &mut out));
-    let flushed = out.flush().map_err(internal);
-    let closed = walker.close();
-    status?;
-    flushed?;
-    closed
+    meter.start()?;
+    // VariantWalker constructs its read filter after onTraversalStart. The
+    // table never asks the resulting reads context for any records.
+    if hasReads && library::has_header_arguments(args) {
+        checkResolvedInstances(args)?;
+        library::initialize_header_arguments(args)?;
+    }
+    let status = walker.traverse(|vc| {
+        tool.apply(&vc, &mut out)?;
+        if progress {
+            // ProgressMeter asks for coordinates only at a time check.
+            meter.update(|| Ok(Some((vc.getContig().to_owned(), vc.getStart()))))?;
+        }
+        Ok(())
+    }).and_then(|()| meter.stop());
+    status.and(out.flush().map_err(internal))
 }
 
 pub(crate) fn run(args: &[String]) -> HtsResult<()> {
     if let Some(status) = crate::main_program::namedRequest("VariantsToTable", args) {
         return status;
     }
-    crate::variant_walker_base_native::run_with_plugins(
-        args, OPTIONS, |_| Ok(()), |parsed, ()| execute(parsed),
-    )
+    run_tool(args)
+}
+
+fn run_tool(args: &[impl AsRef<OsStr>]) -> HtsResult<()> {
+    let usage = crate::main_program::ToolUsage::VariantsToTable;
+    let options = TableArguments::specs();
+    withParsedArguments(args, &options, Some(usage), |parsed| {
+        for warning in &parsed.warnings {
+            eprintln!("WARN  NamedArgumentDefinition - {warning}");
+        }
+        let bound = TableArguments::bind(parsed).inspect_err(|_| usage.print_parse_error_usage())?;
+        library::check_header_arguments(parsed)
+            .inspect_err(|e| usage.print_read_interval_error_usage(parsed, e))?;
+        withBoundVerbosity(bound.verbosity, || {
+            let start = (!enabled(parsed, "QUIET", false)).then(Instant::now);
+            let stamp = (start.is_some() && infoEnabled()).then(displayTime);
+            let temp = checkedBoundTempPath(
+                bound.temp.as_ref().map(GATKPath::asHtsPath),
+                warnEnabled().then_some("VariantsToTable"),
+            )?;
+            withCheckedTempPath(parsed, crate::gkl_bgzf::Level::Launcher, temp.as_deref(), |temp| {
+                if bound.retries < 0 {
+                    return Err(exception("java.lang.IllegalArgumentException", "maxRetries must be >= 0"));
+                }
+                if let Some(stamp) = stamp {
+                    printStartupMessage(parsed, &stamp, bound.retries);
+                }
+                let result = execute(parsed, bound, temp);
+                if let Some(start) = start {
+                    printCompletionMessage(start);
+                }
+                result
+            })
+        })
+    })
 }
 
 pub fn run_os(args: &[impl AsRef<OsStr>]) -> ExitCode {
-    run_cli(args, OPTIONS, execute)
+    crate::variant_walker::native::report(run_tool(args))
 }

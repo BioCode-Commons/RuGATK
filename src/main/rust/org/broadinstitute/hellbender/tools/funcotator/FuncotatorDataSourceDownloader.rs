@@ -4,7 +4,7 @@
 
 use crate::{
     bucket_utils_native::bucketPathToPublicHttpUrl,
-    command_line_program_native::{infoEnabled, runFileCommandWithSetup, withVerbosity},
+    command_line_program_native::{infoEnabled, runFileCommandWithSetup},
     failure::{Failure, HtsResult},
     main_program::ToolUsage,
     nio_file_copier_with_progress_meter::NioFileCopierWithProgressMeter,
@@ -230,7 +230,7 @@ pub fn run_os(args: &[impl AsRef<OsStr>]) -> ExitCode {
         flag(HG19_ARG_LONG_NAME),
     ];
     runFileCommandWithSetup(args, &options, ToolUsage::FuncotatorDataSourceDownloader, None,
-        FuncotatorDataSourceDownloader::fromArguments, |args, tool| withVerbosity(args.get("verbosity"), || {
+        FuncotatorDataSourceDownloader::fromArguments, |args, tool| {
             tool.onStartup()?;
             if args.get("gcs-project-for-requester-pays").is_some_and(|v| !v.is_empty() && v != "null")
                 || args.get("gcs-max-retries").is_some_and(|v| v != "20")
@@ -240,5 +240,5 @@ pub fn run_os(args: &[impl AsRef<OsStr>]) -> ExitCode {
             let result = tool.doWork()?;
             println!("Tool returned:\n{result}");
             Ok(())
-        }))
+        })
 }

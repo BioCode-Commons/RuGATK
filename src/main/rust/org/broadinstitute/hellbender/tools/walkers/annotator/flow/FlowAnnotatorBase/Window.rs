@@ -1,7 +1,19 @@
 //! Reference-dependent FlowAnnotatorBase operations for the germline caller.
 use super::{exception, isSpecial, HtsResult, ReferenceContext, Value, VC, GC_CONTENT_SIZE};
-use crate::{flow_based_key_codec::baseArrayToKey, gatk_vcf_constants::*};
-use ruhtsjdk::htsjdk::variant::variantcontext::{Allele, VariantContextBuilder};
+use crate::{
+    gatk_vcf_constants::FLOW_GC_CONTENT,
+    variant_annotator_engine_native::hmer_indel_nuc,
+};
+use ruhtsjdk::htsjdk::variant::variantcontext::VariantContextBuilder;
+
+#[path = "../CycleSkipStatus.rs"]
+mod cycle_skip_status;
+#[path = "../HmerIndelLength.rs"]
+mod hmer_indel_length;
+#[path = "../HmerMotifs.rs"]
+mod hmer_motifs;
+#[path = "../VariantType.rs"]
+mod variant_type;
 
 const MOTIF_SIZE: usize = 5;
 // FlowBasedRead.DEFAULT_FLOW_ORDER. CycleSkipStatus requires an actual order.
@@ -34,13 +46,13 @@ impl Selection {
 
     pub(crate) fn getKeyNames(self) -> impl Iterator<Item = &'static str> {
         [
-            (self.cycleSkip, FLOW_CYCLESKIP_STATUS),
+            (self.cycleSkip, cycle_skip_status::getKeyNames()[0]),
             (self.gc, FLOW_GC_CONTENT),
-            (self.hmerLength, FLOW_HMER_INDEL_LENGTH),
-            (self.hmerNucleotide, FLOW_HMER_INDEL_NUC),
-            (self.motifs, FLOW_LEFT_MOTIF),
-            (self.motifs, FLOW_RIGHT_MOTIF),
-            (self.variantType, FLOW_VARIANT_TYPE),
+            (self.hmerLength, hmer_indel_length::getKeyNames()[0]),
+            (self.hmerNucleotide, hmer_indel_nuc::getKeyNames()[0]),
+            (self.motifs, hmer_motifs::getKeyNames()[0]),
+            (self.motifs, hmer_motifs::getKeyNames()[1]),
+            (self.variantType, variant_type::getKeyNames()[0]),
         ].into_iter().filter_map(|(enabled, key)| enabled.then_some(key))
     }
 
@@ -75,17 +87,18 @@ impl Selection {
             let alts = vc.getAlternateAlleles();
             if let Some(rows) = &rows {
                 if self.hmerLength {
-                    result.attribute(FLOW_HMER_INDEL_LENGTH,
+                    result.attribute(hmer_indel_length::getKeyNames()[0],
                         Value::List(rows.iter().map(|r| Value::Integer(r.length)).collect()));
                 }
                 if self.hmerNucleotide {
-                    result.attribute(FLOW_HMER_INDEL_NUC, Value::List(rows.iter().map(|r| {
-                        r.nucleotide.map_or(Value::Null, |c| Value::String(c.to_string()))
-                    }).collect()));
+                    result.attribute(
+                        hmer_indel_nuc::getKeyNames()[0],
+                        hmer_indel_nuc::formatNucleotides(rows.iter().map(|r| r.nucleotide)),
+                    );
                 }
             }
             if self.variantType {
-                result.attribute(FLOW_VARIANT_TYPE, Value::from(variantType(&vc, rows.as_deref())));
+                result.attribute(variant_type::getKeyNames()[0], Value::from(variant_type::variantType(&vc, rows.as_deref())));
             }
             if self.motifs || self.cycleSkip {
                 let left = window.getLeftMotif(&vc);
@@ -104,16 +117,16 @@ impl Selection {
                             // getRightMotif could not fill a clipped motif.
                             let suffix = right.as_ref().map(|s| s[i].as_str())
                                 .or(hmers[i].right.as_deref()).unwrap_or("null");
-                            cycleSkip(vc.getReference(), alt, &left[i], suffix, orderToUse)?
+                            cycle_skip_status::cycleSkip(vc.getReference(), alt, &left[i], suffix, orderToUse)?
                         };
                         values.push(Value::from(value));
                     }
                     if order.is_some() {
-                        result.attribute(FLOW_CYCLESKIP_STATUS, Value::List(values));
+                        result.attribute(cycle_skip_status::getKeyNames()[0], Value::List(values));
                     }
                 }
                 if self.motifs {
-                    for (key, values) in [(FLOW_LEFT_MOTIF, left), (FLOW_RIGHT_MOTIF, right)] {
+                    for (key, values) in [(hmer_motifs::getKeyNames()[0], left), (hmer_motifs::getKeyNames()[1], right)] {
                         if let Some(values) = values {
                             result.attribute(key, Value::List(values.into_iter().map(Value::String).collect()));
                         }
@@ -142,108 +155,4 @@ impl Window<'_> {
         let i = usize::try_from(start.wrapping_sub(self.start)).ok()?;
         self.bases.get(i..i + length)
     }
-
-    fn getReferenceHmerPlus(&self, start: i32) -> Option<&[u8]> {
-        let seq = self.bases.get(usize::try_from(start - self.start).ok()?..)?;
-        let first = seq.first()?;
-        let n = seq.iter().take_while(|b| *b == first).count();
-        Some(&seq[..seq.len().min(n + MOTIF_SIZE)])
-    }
-
-    fn isHmerIndel(&self, vc: &VC, order: &str) -> HtsResult<Option<Vec<Hmer>>> {
-        let mut rows = Vec::with_capacity(vc.getAlternateAlleles().len());
-        // The reference haplotype and its key are the same for every alternate.
-        let mut shared = None;
-        for alt in vc.getAlternateAlleles() {
-            let mut entry = Hmer::default();
-            if !isSpecial(alt) {
-                if shared.is_none() {
-                    let index = vc.getStart() - 1 - self.start;
-                    let before = self.bases.get(index as usize).ok_or_else(|| {
-                        let msg = if index < 0 {
-                            format!("the index cannot be negative: {index}")
-                        } else {
-                            format!("the index points past the last element of the collection or array: {index} > {}", self.bases.len() as i64 - 1)
-                        };
-                        exception("java.lang.IllegalArgumentException", &msg)
-                    })?;
-                    let Some(after) = self.getReferenceHmerPlus(vc.getEnd().saturating_add(1)) else {
-                        return Ok(None);
-                    };
-                    let prefix = std::slice::from_ref(before);
-                    let hap = [prefix, vc.getReference().getBases(), after].concat();
-                    let key = baseArrayToKey(&hap, order)?;
-                    shared = Some((prefix, after, hap, key));
-                }
-                if let Some((before, after, hap, key)) = &shared {
-                    let altKey = baseArrayToKey(&[*before, alt.getBases(), *after].concat(), order)?;
-                    if key.len() == altKey.len() {
-                        let mut diffs = key.iter().zip(&altKey).enumerate().filter(|(_, (a, b))| a != b);
-                        if let Some((i, (&a, &b))) = diffs.next() {
-                            if diffs.next().is_none() && a.max(b) != 0 {
-                                entry.length = a.max(b);
-                                let nuc = order.as_bytes()[i % order.encode_utf16().count()];
-                                entry.nucleotide = char::from_u32(nuc as i8 as u16 as u32);
-                                if alt.length() != vc.getReference().length() {
-                                    let from = key[..=i].iter().sum::<i32>() as usize;
-                                    entry.right = Some(String::from_utf8_lossy(
-                                        &hap[from..hap.len().min(from + MOTIF_SIZE)]
-                                    ).into_owned());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            rows.push(entry);
-        }
-        Ok(Some(rows))
-    }
-
-    fn getLeftMotif(&self, vc: &VC) -> Option<Vec<String>> {
-        let m = self.getRefMotif(vc.getStart() - MOTIF_SIZE as i32, MOTIF_SIZE)?;
-        let reference = vc.getReference();
-        Some(vc.getAlternateAlleles().iter().map(|a| {
-            if reference.length() == a.length() {
-                String::from_utf8_lossy(m).into_owned()
-            } else {
-                let mut motif = String::from_utf8_lossy(&m[1..]).into_owned();
-                motif.push(char::from(reference.getBases()[0]));
-                motif
-            }
-        }).collect())
-    }
-
-    fn getRightMotif(&self, vc: &VC, rows: Option<&[Hmer]>) -> HtsResult<Option<Vec<String>>> {
-        let start = vc.getStart().wrapping_add(vc.getReference().length());
-        let Some(m) = self.getRefMotif(start, MOTIF_SIZE) else { return Ok(None) };
-        let rows = rows.ok_or_else(|| exception("java.lang.NullPointerException",
-            "Cannot invoke \"java.util.List.size()\" because \"localContext.rightMotif\" is null"))?;
-        Ok(Some(rows.iter().map(|r| r.right.clone().unwrap_or_else(||
-            String::from_utf8_lossy(m).into_owned())).collect()))
-    }
-}
-
-fn variantType(vc: &VC, rows: Option<&[Hmer]>) -> &'static str {
-    let alts = vc.getAlternateAlleles();
-    if alts.iter().all(|a| isSpecial(a) || a.length() == vc.getReference().length()) {
-        "snp"
-    } else if rows.is_some_and(|rows| alts.iter().zip(rows).all(|(a, r)| isSpecial(a) || r.length != 0)) {
-        "h-indel"
-    } else {
-        "non-h-indel"
-    }
-}
-
-fn cycleSkip(reference: &Allele, alt: &Allele, left: &str, right: &str, order: &str) -> HtsResult<&'static str> {
-    let key = |a: &Allele| baseArrayToKey(&[left.as_bytes(), a.getBases(), right.as_bytes()].concat(), order);
-    let r = key(reference)?;
-    let t = key(alt)?;
-    Ok(if r.len() != t.len() {
-        "cycle-skip"
-    } else if r.iter().zip(&t).any(|(&x, &y)| (x == 0) ^ (y == 0)) {
-        "possible-cycle-skip"
-    } else {
-        "non-skip"
-    })
 }

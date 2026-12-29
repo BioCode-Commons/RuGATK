@@ -19,7 +19,7 @@ pub(crate) struct SparkCommandLineProgram<'a> {
 impl<'a> SparkCommandLineProgram<'a> {
     pub(crate) fn new(className: &'a str, args: &'a ParsedArguments<'_>) -> Self {
         Self {
-            programName: args.get(SPARK_PROGRAM_NAME_LONG_NAME),
+            programName: args.get(SPARK_PROGRAM_NAME_LONG_NAME).filter(|&value| value != "null"),
             className,
             sparkArgs: SparkCommandLineArgumentCollection::new(args),
         }

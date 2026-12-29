@@ -1,206 +1,272 @@
-//! Open an optimized interval query followed by a separate unmapped query, never both at once.
+//! SamReaderQueryingIterator: optimize mapped intervals once, then open an
+//! optional unmapped query on the same reader after the first cursor closes.
 #![allow(non_snake_case)]
+
+use super::Reads;
 use crate::{
-    instance_method::invoke,
-    interval_utils::{convertSimpleIntervalToQueryInterval, intervalIsOnDictionaryContig},
-    read_filtering_iterator::ReadIterator,
-    reference_types::{dictionary, Failure, HtsResult},
+    failure::{Failure, HtsResult},
     simple_interval::SimpleInterval,
     traversal_parameters::TraversalParameters,
+    variant_walker::native::user,
 };
-use jni::{
-    objects::{GlobalRef, JObject},
-    JNIEnv,
+use ruhtsjdk::htsjdk::samtools::{QueryInterval, SAMRecord, SAMSequenceDictionary, SamReader};
+use std::{
+    cell::Cell,
+    future::{poll_fn, Future},
+    rc::Rc,
+    task::{Context, Poll, Waker},
 };
-const CLASS: &str = "org.broadinstitute.hellbender.utils.iterators.SamReaderQueryingIterator";
 
-/// The data source can supply traversal bounds directly without creating a second
-/// list of intervals. A merged header can contain contigs absent from this reader.
-pub(crate) fn prepareQueryIntervals<'j, 'a>(
-    env: &mut JNIEnv<'j>,
-    reader: &JObject,
-    raw: impl ExactSizeIterator<Item = (&'a str, i32, i32)>,
-    merged: bool,
-) -> HtsResult<Option<JObject<'j>>> {
-    if raw.len() == 0 {
-        return Ok(None);
+const NUMBER_OF_TRAVESAL_INTERVALS_WORTH_LOGGING_A_DEBUG_MESSAGE_OF_THEIR_PREPARATION: usize = 1000;
+
+// Independent indexed queries share the same conversion and optimization as
+// the read-ahead iterator, without fetching an extra record for a visitor.
+pub(super) fn convertSimpleIntervalToQueryInterval(
+    dictionary: &SAMSequenceDictionary,
+    interval: &SimpleInterval,
+) -> HtsResult<QueryInterval> {
+    let name = interval.getContig();
+    let index = dictionary.getSequenceIndex(name);
+    if index == -1 {
+        return Err(user(format!("Contig {name} not present in reads sequence dictionary")));
     }
-    let header = invoke!(
-        env,
-        reader,
-        "getFileHeader",
-        "()Lhtsjdk/samtools/SAMFileHeader;",
-        &[]
-    )?
-    .l()?;
-    let header = env.auto_local(header);
-    let dict = dictionary(env, &header)?;
-    let dict = env.auto_local(dict);
-    let mut kept = Vec::new();
-    let raw = if merged {
-        for (name, start, end) in raw {
-            let contig = env.new_string(name)?;
-            let contig = env.auto_local(contig);
-            if intervalIsOnDictionaryContig(env, &dict, &contig, end)? {
-                kept.push((name, start, end));
-            }
-        }
-        if kept.is_empty() {
-            return Ok(None);
-        }
-        None
-    } else {
-        Some(raw)
-    };
-    let count = raw.as_ref().map_or(kept.len(), ExactSizeIterator::len);
-    if count >= 1000 {
-        crate::logging_utils::log(env, CLASS, "debug", "Preparing intervals for traversal")?;
-    }
-    let arr = env.new_object_array(
-        count as i32,
-        "htsjdk/samtools/QueryInterval",
-        JObject::null(),
-    )?;
-    let arr = env.auto_local(arr);
-    for (i, (name, start, end)) in raw.into_iter().flatten().chain(kept).enumerate() {
-        let name = env.new_string(name)?;
-        let name = env.auto_local(name);
-        let interval = convertSimpleIntervalToQueryInterval(env, &dict, &name, start, end)?;
-        let interval = env.auto_local(interval);
-        env.set_object_array_element(&arr, i as i32, &interval)?;
-    }
-    let optimized = env
-        .call_static_method(
-            "htsjdk/samtools/QueryInterval",
-            "optimizeIntervals",
-            "([Lhtsjdk/samtools/QueryInterval;)[Lhtsjdk/samtools/QueryInterval;",
-            &[(&*arr).into()],
-        )?
-        .l()?;
-    Ok(Some(optimized))
+    QueryInterval::new(index, interval.getStart(), interval.getEnd()).map_err(user)
 }
-pub struct SamReaderQueryingIterator {
-    reader: GlobalRef,
-    queryIntervals: Option<GlobalRef>,
-    queryUnmapped: bool,
-    currentIterator: Option<GlobalRef>,
-    nextRecord: Option<GlobalRef>,
-    intervalQueryPerformed: bool,
-    unmappedQueryPerformed: bool,
+
+pub(super) fn prepareMappedIntervals<'a>(
+    dictionary: &SAMSequenceDictionary,
+    intervals: impl ExactSizeIterator<Item = &'a SimpleInterval>,
+) -> HtsResult<Vec<QueryInterval>> {
+    let mut raw = Vec::with_capacity(intervals.len());
+    for interval in intervals {
+        raw.push(convertSimpleIntervalToQueryInterval(dictionary, interval)?);
+    }
+    Ok(QueryInterval::optimizeIntervals(&mut raw))
 }
-impl SamReaderQueryingIterator {
-    pub fn new(
-        env: &mut JNIEnv,
-        reader: &JObject,
-        intervals: Option<&[SimpleInterval]>,
+
+enum Intervals {
+    Single([QueryInterval; 1]),
+    Multiple(Vec<QueryInterval>),
+}
+
+impl Intervals {
+    fn as_slice(&self) -> &[QueryInterval] {
+        match self {
+            Self::Single(one) => one,
+            Self::Multiple(many) => many,
+        }
+    }
+}
+
+struct Active<'r>(Reads<'r>);
+
+impl Drop for Active<'_> {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+enum Cursor<'r> {
+    Single(Active<'r>),
+    Sequential(Box<dyn FnMut(bool) -> HtsResult<Option<SAMRecord>> + 'r>),
+}
+
+pub struct SamReaderQueryingIterator<'r> {
+    currentIterator: Option<Cursor<'r>>,
+    nextRecord: Option<SAMRecord>,
+}
+
+impl<'r> SamReaderQueryingIterator<'r> {
+    pub fn newChecked<'input: 'r>(
+        reader: Option<&'r mut impl SamReader<'input>>,
+        queryIntervals: Option<&[SimpleInterval]>,
         queryUnmapped: bool,
     ) -> HtsResult<Self> {
-        if reader.is_null() {
-            return Err(Failure(
-                3,
-                "java.lang.IllegalArgumentException: Null object is not allowed here.".into(),
-            ));
-        }
-        let raw = intervals
-            .unwrap_or_default()
-            .iter()
-            .map(|i| (i.getContig(), i.getStart(), i.getEnd()));
-        let queryIntervals = prepareQueryIntervals(env, reader, raw, false)?
-            .map(|o| {
-                let o = env.auto_local(o);
-                env.new_global_ref(&o)
-            })
-            .transpose()?;
-        let mut it = Self {
-            reader: env.new_global_ref(reader)?,
-            queryIntervals,
-            queryUnmapped,
-            currentIterator: None,
-            nextRecord: None,
-            intervalQueryPerformed: false,
-            unmappedQueryPerformed: false,
-        };
-        it.loadNextIterator(env)?;
-        it.nextRecord = it.loadNextRecord(env)?;
-        Ok(it)
+        let reader = reader.ok_or_else(|| Failure(
+            3, "java.lang.IllegalArgumentException: Null object is not allowed here.".into(),
+        ))?;
+        Self::new(reader, queryIntervals, queryUnmapped)
     }
-    pub fn fromTraversal(
-        env: &mut JNIEnv,
-        reader: &JObject,
-        params: &TraversalParameters,
+
+    pub fn new<'input: 'r>(
+        reader: &'r mut impl SamReader<'input>,
+        queryIntervals: Option<&[SimpleInterval]>,
+        queryUnmapped: bool,
+    ) -> HtsResult<Self> {
+        let queries = Self::prepareQueryIntervals(reader, queryIntervals.unwrap_or_default())?;
+        let currentIterator = match (queries, queryUnmapped) {
+            (None, false) => None,
+            (Some(intervals), true) => Some(Self::sequential(reader, intervals)),
+            (single, _) => Some(Cursor::Single(loadNextIterator(reader, single.as_ref())?)),
+        };
+        Self::prefetch(currentIterator)
+    }
+
+    /// Keep the data source's index checks and error translation when it
+    /// has already opened a query.
+    pub(crate) fn fromQuery(query: Reads<'r>) -> HtsResult<Self> {
+        Self::prefetch(Some(Cursor::Single(Active(query))))
+    }
+
+    fn prefetch(currentIterator: Option<Cursor<'r>>) -> HtsResult<Self> {
+        let mut result = Self { currentIterator, nextRecord: None };
+        result.nextRecord = result.loadNextRecord()?;
+        Ok(result)
+    }
+
+    pub fn fromTraversal<'input: 'r>(
+        reader: &'r mut impl SamReader<'input>,
+        params: &TraversalParameters<'_>,
     ) -> HtsResult<Self> {
         Self::new(
-            env,
-            reader,
-            Some(params.getIntervalsForTraversal()),
-            params.traverseUnmappedReads(),
+            reader, Some(params.getIntervalsForTraversal()), params.traverseUnmappedReads(),
         )
     }
-    fn loadNextIterator(&mut self, env: &mut JNIEnv) -> HtsResult<()> {
-        self.close(env)?;
-        let next = if let Some(query) = self
-            .queryIntervals
-            .as_ref()
-            .filter(|_| !self.intervalQueryPerformed)
+
+    fn prepareQueryIntervals<'input>(
+        reader: &impl SamReader<'input>,
+        raw: &[SimpleInterval],
+    ) -> HtsResult<Option<Intervals>> {
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        if raw.len() >= NUMBER_OF_TRAVESAL_INTERVALS_WORTH_LOGGING_A_DEBUG_MESSAGE_OF_THEIR_PREPARATION
+            && crate::command_line_program_native::debugEnabled()
         {
-            self.intervalQueryPerformed = true;
-            invoke!(
-                env,
-                self.reader.as_obj(),
-                "queryOverlapping",
-                "([Lhtsjdk/samtools/QueryInterval;)Lhtsjdk/samtools/SAMRecordIterator;",
-                &[query.as_obj().into()]
-            )?
-            .l()?
-        } else if self.queryUnmapped && !self.unmappedQueryPerformed {
-            self.unmappedQueryPerformed = true;
-            invoke!(
-                env,
-                self.reader.as_obj(),
-                "queryUnmapped",
-                "()Lhtsjdk/samtools/SAMRecordIterator;",
-                &[]
-            )?
-            .l()?
+            eprintln!("DEBUG SamReaderQueryingIterator - Preparing intervals for traversal");
+        }
+        let dictionary = reader.getFileHeader()
+            .ok_or_else(|| Failure(3, "java.lang.IllegalStateException: File reader is closed".into()))?
+            .getSequenceDictionary();
+        // A single interval is already optimized, and is the common case
+        // for a variant's ReadsContext. Avoid two one-element vectors.
+        Ok(Some(match raw {
+            [only] => Intervals::Single([
+                convertSimpleIntervalToQueryInterval(dictionary, only)?,
+            ]),
+            _ => Intervals::Multiple(prepareMappedIntervals(dictionary, raw.iter())?),
+        }))
+    }
+
+    // Only a two-phase traversal needs this state machine. The first cursor
+    // exclusively borrows the reader until close, including on early return.
+    // A synchronous poll yields one record. No task or worker is spawned.
+    fn sequential<'input: 'r>(
+        reader: &'r mut impl SamReader<'input>,
+        intervals: Intervals,
+    ) -> Cursor<'r> {
+        struct Exchange {
+            record: Cell<Option<SAMRecord>>,
+            close: Cell<bool>,
+        }
+        let output = Rc::new(Exchange { record: Cell::new(None), close: Cell::new(false) });
+        let state = Rc::clone(&output);
+        let mut task = Box::pin(async move {
+            for query in [Some(&intervals), None] {
+                let mut active = Some(loadNextIterator(reader, query)?);
+                poll_fn(|context| {
+                    if state.close.replace(false) {
+                        active = None;
+                        context.waker().wake_by_ref();
+                        return Poll::Pending;
+                    }
+                    match active.as_mut().and_then(|cursor| cursor.0.next()) {
+                        Some(Ok(record)) => {
+                            state.record.set(Some(record));
+                            context.waker().wake_by_ref();
+                            Poll::Pending
+                        }
+                        Some(Err(error)) => Poll::Ready(Err(error)),
+                        None => Poll::Ready(Ok(())),
+                    }
+                }).await?;
+                drop(active);
+            }
+            Ok::<(), Failure>(())
+        });
+        let mut done = false;
+        Cursor::Sequential(Box::new(move |close| {
+            if done {
+                return Ok(None);
+            }
+            output.close.set(close);
+            match task.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+                Poll::Pending => Ok(output.record.take()),
+                Poll::Ready(status) => {
+                    done = true;
+                    status.map(|()| None)
+                }
+            }
+        }))
+    }
+
+    fn loadNextRecord(&mut self) -> HtsResult<Option<SAMRecord>> {
+        let next = match self.currentIterator.as_mut() {
+            Some(Cursor::Single(active)) => active.0.next().transpose()?,
+            Some(Cursor::Sequential(step)) => step(false)?,
+            None => return Ok(None),
+        };
+        if next.is_none() {
+            self.currentIterator = None;
+        }
+        Ok(next)
+    }
+
+    pub fn hasNext(&self) -> bool {
+        self.nextRecord.is_some()
+    }
+
+    pub fn next(&mut self) -> HtsResult<SAMRecord> {
+        if !self.hasNext() {
+            return Err(Failure(3, "java.util.NoSuchElementException: Iterator is exhausted".into()));
+        }
+        let next = self.loadNextRecord()?;
+        Ok(std::mem::replace(&mut self.nextRecord, next).expect("prefetched record"))
+    }
+
+    pub fn close(&mut self) -> HtsResult<()> {
+        // The original closes the active cursor without discarding the
+        // prefetched record or opening the next phase.
+        if let Some(Cursor::Sequential(step)) = self.currentIterator.as_mut() {
+            let _ = step(true)?;
         } else {
             self.currentIterator = None;
-            return Ok(());
-        };
-        let next = env.auto_local(next);
-        self.currentIterator = Some(env.new_global_ref(&next)?);
-        Ok(())
-    }
-    fn loadNextRecord(&mut self, env: &mut JNIEnv) -> HtsResult<Option<GlobalRef>> {
-        while let Some(current) = &mut self.currentIterator {
-            if current.hasNext(env)? {
-                return current.next(env).map(Some);
-            }
-            self.loadNextIterator(env)?;
-        }
-        Ok(None)
-    }
-    pub fn close(&self, env: &mut JNIEnv) -> HtsResult<()> {
-        if let Some(current) = &self.currentIterator {
-            invoke!(env, current.as_obj(), "close", "()V", &[])?;
         }
         Ok(())
     }
+
     pub fn iterator(&mut self) -> &mut Self {
         self
     }
 }
-impl ReadIterator for SamReaderQueryingIterator {
-    fn hasNext(&mut self, _env: &mut JNIEnv) -> HtsResult<bool> {
-        Ok(self.nextRecord.is_some())
+
+impl Iterator for SamReaderQueryingIterator<'_> {
+    type Item = HtsResult<SAMRecord>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.hasNext().then(|| SamReaderQueryingIterator::next(self))
     }
-    fn next(&mut self, env: &mut JNIEnv) -> HtsResult<GlobalRef> {
-        if self.nextRecord.is_none() {
-            return Err(Failure(
-                3,
-                "java.util.NoSuchElementException: Iterator is exhausted".into(),
-            ));
-        }
-        let next = self.loadNextRecord(env)?;
-        Ok(std::mem::replace(&mut self.nextRecord, next).expect("prefetched record"))
+}
+
+impl crate::close_at_end_iterator::Cursor for SamReaderQueryingIterator<'_> {
+    type Item = SAMRecord;
+
+    fn hasNext(&mut self) -> HtsResult<bool> {
+        Ok(SamReaderQueryingIterator::hasNext(self))
     }
+
+    fn next(&mut self) -> HtsResult<SAMRecord> {
+        SamReaderQueryingIterator::next(self)
+    }
+}
+
+fn loadNextIterator<'r, 'input: 'r>(
+    reader: &'r mut impl SamReader<'input>,
+    intervals: Option<&Intervals>,
+) -> HtsResult<Active<'r>> {
+    let cursor = match intervals {
+        Some(query) => reader.queryOverlapping(query.as_slice()),
+        None => reader.queryUnmapped(),
+    };
+    Reads::open(cursor, true).map(Active)
 }

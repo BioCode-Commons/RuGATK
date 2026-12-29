@@ -17,7 +17,7 @@ use crate::{
     simple_interval::SimpleInterval,
     variant_walker::native::user,
     variant_walker_base_native::{
-        enabled, getDefaultToolVCFHeaderLines, internal, run_cli, writerError,
+        enabled, getDefaultToolVCFHeaderLines, internal, run_with_tool_usage, writerError,
         VariantWalkerBase,
     },
 };
@@ -45,6 +45,7 @@ use std::{
 
 const BREAK_BANDS: &str = "break-bands-at-multiples-of";
 const FIELDS: &[Spec<'static>] = &[
+    Spec::new("help", "h", true, true),
     Spec::new("output", "O", false, false).required().taggable(),
     Spec::new("convert-to-base-pair-resolution", "", true, false),
     Spec::new(BREAK_BANDS, "", false, false),
@@ -61,7 +62,6 @@ const FIELDS: &[Spec<'static>] = &[
     Spec::new("annotation", "A", false, true),
     Spec::new("annotations-to-exclude", "AX", false, true),
     Spec::new("annotation-group", "G", false, true),
-    #[cfg(not(feature = "htsjdk-jni"))]
     Spec::new("flow-order-for-annotations", "", false, true),
     Spec::new("assembly-complexity-reference-mode", "", true, false),
     // CombineGVCFs combines raw MQ. Only finalization consults this flag.
@@ -534,11 +534,9 @@ fn execute(args: &ParsedArguments) -> HtsResult<()> {
         enabled(args, "enable-all-annotations", false),
         |name| user(format!("Unsupported annotation or annotation group for CombineGVCFs: {name}")),
     )?;
-    #[cfg(not(feature = "htsjdk-jni"))]
     crate::genotype_gvcfs_native::validateFounders(
         args.values("founder-id"), &annotations, genotypes,
     )?;
-    #[cfg(not(feature = "htsjdk-jni"))]
     crate::genotype_gvcfs_native::establishFlowOrder(
         args.values("flow-order-for-annotations"), &annotations, genotypes,
     )?;
@@ -551,12 +549,6 @@ fn execute(args: &ParsedArguments) -> HtsResult<()> {
         multiple = 1;
     }
     let somatic = enabled(args, "input-is-somatic", false);
-    #[cfg(feature = "htsjdk-jni")]
-    if somatic {
-        return Err(user(
-            "Combining somatic gVCFs is unsupported in this native path",
-        ));
-    }
     let dropSomatic = enabled(args, "drop-somatic-filtering-annotations", false);
     let call = enabled(args, "call-genotypes", false);
     let mut reference =
@@ -644,7 +636,6 @@ fn execute(args: &ParsedArguments) -> HtsResult<()> {
     if dbsnp.dbsnp.is_some() {
         lines.push(VCFStandardHeaderLines::getInfoLine("DB").map_err(internal)?.clone().into());
     }
-    #[cfg(not(feature = "htsjdk-jni"))]
     if somatic {
         use crate::reference_confidence_variant_context_merger_native::STANDARD_MUTECT_INFO_FIELDS_FOR_FILTERING;
         use crate::gatk_vcf_header_lines_native::getEquivalentFormatHeaderLine;
@@ -724,5 +715,8 @@ fn execute(args: &ParsedArguments) -> HtsResult<()> {
 }
 
 pub fn run_os(args: &[impl AsRef<OsStr>]) -> ExitCode {
-    run_cli(args, FIELDS, execute)
+    crate::variant_walker::native::report(run_with_tool_usage(
+        args, FIELDS, Some(crate::main_program::ToolUsage::CombineGVCFs),
+        |_| Ok(()), |parsed, ()| execute(parsed),
+    ))
 }

@@ -8,9 +8,6 @@ use crate::{
     sample_list::{SampleList, SampleResult},
     utils::validIndex,
 };
-#[cfg(feature = "htsjdk-jni")]
-use jni::objects::GlobalRef as LikelihoodRef;
-#[cfg(feature = "jvm-free")]
 use ruhtsjdk::htsjdk::variant::variantcontext::GenotypeLikelihoods as LikelihoodRef;
 
 pub struct GenotypingLikelihoods<'a> {
@@ -28,10 +25,6 @@ impl<'a> GenotypingLikelihoods<'a> {
             return Err(invalid(
                 "there must be exactly one likelihood set for each sample",
             ));
-        }
-        #[cfg(feature = "htsjdk-jni")]
-        if likelihoods.iter().any(|g| g.as_obj().is_null()) {
-            return Err(invalid("no genotype likelihood is allowed to be null"));
         }
         Ok(Self {
             alleles,

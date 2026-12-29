@@ -1,156 +1,265 @@
-//! Interval-by-interval feature iteration, corresponding to FeatureIntervalIterator.java.
+//! FeatureIntervalIterator.java. Queries use the on-disk feature index.
+//! Only records overlapping the immediately preceding query are duplicates.
 #![allow(non_snake_case)]
 use crate::{
-    genome_loc::GenomeLoc,
-    reference_types::{pending, Failure, HtsResult},
+    failure::{Failure, HtsResult},
     simple_interval::SimpleInterval,
-    variant_walker::VariantWalker,
+    variant_walker::native::user,
 };
-use jni::{
-    objects::{JClass, JMethodID, JObject, JString},
-    signature::{Primitive, ReturnType},
-    JNIEnv,
+use ruhtsjdk::htsjdk::{
+    samtools::util::IOUtil,
+    variant::{variantcontext::VariantContext, vcf::{VCFFileReader, VCFReader}},
+    tribble::{
+        index::{Index, IndexFactory},
+        readers::TabixReader, CloseableTribbleIterator, Feature,
+    },
+};
+use std::{
+    fs::File,
+    io::{BufRead, BufReader, Seek, SeekFrom},
+    path::Path,
 };
 
-fn featureIsNovel(previous: Option<&SimpleInterval>, feature: &SimpleInterval) -> bool {
-    previous.is_none_or(|before| !before.overlaps(Some(feature)))
-}
-
-/// Keep the declaring class alive in the traversal's outer JNI frame.
-/// An interval query can open many iterators in nested local frames.
-pub(crate) struct IteratorMethods<'j> {
-    locatable: JClass<'j>,
-    has_next: JMethodID,
-    next: JMethodID,
-    contig: JMethodID,
-    start: JMethodID,
-    end: JMethodID,
-}
-
-impl<'j> IteratorMethods<'j> {
-    pub(crate) fn new(env: &mut JNIEnv<'j>) -> HtsResult<Self> {
-        let locatable = env.find_class("htsjdk/samtools/util/Locatable")?;
-        Ok(Self {
-            has_next: env.get_method_id("java/util/Iterator", "hasNext", "()Z")?,
-            next: env.get_method_id("java/util/Iterator", "next", "()Ljava/lang/Object;")?,
-            contig: env.get_method_id(&locatable, "getContig", "()Ljava/lang/String;")?,
-            start: env.get_method_id(&locatable, "getStart", "()I")?,
-            end: env.get_method_id(&locatable, "getEnd", "()I")?,
-            locatable,
-        })
-    }
-
-    fn location(&self, env: &mut JNIEnv, record: &JObject) -> HtsResult<SimpleInterval> {
-        if record.is_null() || !env.is_instance_of(record, &self.locatable)? {
-            return Err(Failure(3, "Expected an HTSJDK Locatable feature".into()));
-        }
-        // SAFETY: the receiver implements Locatable. The zero-argument method
-        // descriptors above specify String, int and int in this order.
-        let (contig, start, end) = unsafe {
-            let name = env.call_method_unchecked(record, self.contig, ReturnType::Object, &[])?.l()?;
-            let contig: String = env.get_string(&JString::from(name))?.into();
-            let int = ReturnType::Primitive(Primitive::Int);
-            let start = env.call_method_unchecked(record, self.start, int.clone(), &[])?.i()?;
-            let end = env.call_method_unchecked(record, self.end, int, &[])?.i()?;
-            (contig, start, end)
-        };
-        SimpleInterval::new(Some(&contig), start, end).map_err(|e| Failure(3, e.to_string()))
-    }
-}
-
-pub(crate) fn consume(
-    env: &mut JNIEnv,
-    iterator: &JObject,
+pub fn featureIsNovel(
     previous: Option<&SimpleInterval>,
-    walker: &mut impl VariantWalker,
-    pipeline: &crate::variant_walker_base::VariantWalkerBase,
-    methods: &IteratorMethods,
-) -> HtsResult<()> {
-    let result = (|| {
-        if iterator.is_null() || !env.is_instance_of(iterator, "java/util/Iterator")? {
-            return Err(Failure(3, "Expected an HTSJDK feature iterator".into()));
-        }
-        // SAFETY: the iterator implements Iterator.hasNext()Z and next()Object.
-        while unsafe {
-            env.call_method_unchecked(iterator, methods.has_next, ReturnType::Primitive(Primitive::Boolean), &[])?
-        }.z()? {
-            env.with_local_frame(16, |env| -> HtsResult<()> {
-                let record = unsafe {
-                    env.call_method_unchecked(iterator, methods.next, ReturnType::Object, &[])?
-                }.l()?;
-                let original = if previous.is_some() {
-                    Some(methods.location(env, &record)?)
-                } else {
-                    None
-                };
-                if original
-                    .as_ref()
-                    .is_some_and(|feature| !featureIsNovel(previous, feature))
-                {
-                    return Ok(());
-                }
-                if let Some(variant) = pipeline.getTransformedVariantStream(env, record)? {
-                    let interval = match original {
-                        Some(coordinates) if pipeline.preserves_record() => coordinates,
-                        _ => methods.location(env, &variant)?,
-                    };
-                    walker.apply(env, &variant, &interval)?;
-                }
-                Ok(())
-            })?;
-        }
-        Ok(())
-    })()
-    .map_err(|failure| pending(env, failure));
-    let closed = env
-        .call_method(iterator, "close", "()V", &[])
-        .map(|_| ())
-        .map_err(|e| pending(env, e.into()));
-    result.and(closed)
+    contig: &str,
+    start: i32,
+    end: i32,
+) -> bool {
+    previous.is_none_or(|q| q.getContig() != contig || q.getEnd() < start || end < q.getStart())
 }
 
-pub(crate) fn queryNextInterval(
-    env: &mut JNIEnv,
-    reader: &JObject,
-    dict: &JObject,
-    intervals: &[GenomeLoc],
-    walker: &mut impl VariantWalker,
-    pipeline: &crate::variant_walker_base::VariantWalkerBase,
+/// RuHTSJDK transports unchecked decoder exceptions inside io::Error.
+/// Preserve the concrete Java class through the tool's exit boundary.
+#[cold]
+#[track_caller]
+pub(crate) fn recordFailure(error: &std::io::Error) -> Option<Failure> {
+    use ruhtsjdk::htsjdk::{
+        samtools::util::RuntimeIOException, tribble::TribbleException, variant::vcf::VCFCodecError,
+    };
+    let cause = error.get_ref()?;
+    let class = if let Some(tribble) = cause.downcast_ref::<TribbleException>() {
+        tribble.getClassName()
+    } else if let Some(codec) = cause.downcast_ref::<VCFCodecError>() {
+        codec.className()
+    } else if cause.is::<RuntimeIOException>() {
+        "htsjdk.samtools.util.RuntimeIOException"
+    } else {
+        return None;
+    };
+    let mut failure = crate::queryname_sam::exception(class, cause);
+    if let Some(parent) = cause.source() {
+        append_cause(&mut failure.1, parent);
+    }
+    Some(failure)
+}
+
+#[cold]
+pub(crate) fn queryFailure(error: std::io::Error) -> Failure {
+    recordFailure(&error).unwrap_or_else(|| user(error))
+}
+
+pub(crate) fn append_cause(message: &mut String, e: &(dyn std::error::Error + 'static)) {
+    use ruhtsjdk::htsjdk::{tribble::TribbleException, variant::vcf::VCFCodecError};
+    if let Some(io) = e.downcast_ref::<std::io::Error>() {
+        if let Some(cause) = io.get_ref() {
+            return append_cause(message, cause);
+        }
+    }
+    if let Some(tribble) = e.downcast_ref::<TribbleException>() {
+        let detail = tribble;
+        message.push_str(&format!(
+            "\nCaused by: {}: {}",
+            detail.getClassName(),
+            detail
+        ));
+    } else if let Some(codec) = e.downcast_ref::<VCFCodecError>() {
+        message.push_str(&format!("\nCaused by: {}: {}", codec.className(), codec));
+    } else {
+        message.push_str(&format!("\nCaused by: {e}"));
+    }
+    if let Some(cause) = e.source() {
+        append_cause(message, cause);
+    }
+}
+
+/// Visit a single driving VCF with one pending feature. Each cursor is
+/// closed before the next query starts, including on early failure.
+pub(crate) fn traverseVariants(
+    reader: &mut VCFFileReader,
+    intervals: &[SimpleInterval],
+    mut apply: impl FnMut(VariantContext) -> HtsResult<()>,
+) -> HtsResult<()> {
+    // FeatureDataSource.setIntervalsForTraversal clears an empty bound.
+    // In particular an unbounded input does not require an index.
+    if intervals.is_empty() {
+        let mut cursor = reader.iterator().map_err(user)?;
+        let status = cursor.by_ref().try_for_each(|row| apply(row.map_err(user)?));
+        cursor.close();
+        return status;
+    }
+    let mut previous = None;
+    let mut nextFeature = None;
+    for interval in intervals {
+        let mut cursor = reader.query(
+            interval.getContig(), interval.getStart(), interval.getEnd(),
+        ).map_err(queryFailure)?;
+        let status = cursor.by_ref().try_for_each(|row| -> HtsResult<()> {
+            let candidate = row.map_err(queryFailure)?;
+            if featureIsNovel(previous, candidate.getContig(), candidate.getStart(), candidate.getEnd()) {
+                // next() loads the following novel feature before it
+                // returns the current one, even across empty intervals.
+                if let Some(current) = nextFeature.replace(candidate) {
+                    apply(current)?;
+                }
+            }
+            Ok(())
+        });
+        cursor.close();
+        status?;
+        previous = Some(interval);
+    }
+    if let Some(last) = nextFeature {
+        apply(last)?;
+    }
+    Ok(())
+}
+
+/// One borrowed query cursor per interval, retained between calls to next.
+/// The compiler-generated state machine keeps that borrow scoped to the
+/// current interval. This is a synchronous iterator, with no worker threads
+/// or external executor. Each suspension delivers exactly one record.
+pub(crate) fn queryVariants<'a>(
+    reader: &'a mut VCFFileReader,
+    intervals: &'a [SimpleInterval],
+) -> impl Iterator<Item = std::io::Result<VariantContext>> + 'a {
+    queryFeatures(reader, intervals, |r, q| {
+        r.query(q.getContig(), q.getStart(), q.getEnd())
+    })
+}
+
+/// Keep the reader borrowed between intervals for every supported Tribble codec.
+pub(crate) fn queryFeatures<'a, R: ?Sized, F: Feature + 'a>(
+    reader: &'a mut R,
+    intervals: &'a [SimpleInterval],
+    query: impl for<'b> Fn(
+        &'b mut R,
+        &SimpleInterval,
+    ) -> std::io::Result<Box<dyn CloseableTribbleIterator<F> + 'b>>
+    + 'a,
+) -> impl Iterator<Item = std::io::Result<F>> + 'a {
+    use std::{
+        cell::Cell,
+        future::{poll_fn, Future},
+        rc::Rc,
+        task::{Context, Poll, Waker},
+    };
+    // An error in a different input can stop the merge while this
+    // producer is suspended. Close its current interval on that path too.
+    struct Active<'a, F: Feature>(Box<dyn CloseableTribbleIterator<F> + 'a>);
+    impl<F: Feature> Drop for Active<'_, F> {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+    let pending = Rc::new(Cell::new(None));
+    let output = Rc::clone(&pending);
+    let mut producer = Box::pin(async move {
+        let mut previous = None;
+        for interval in intervals {
+            let mut cursor = Active(query(reader, interval)?);
+            for result in cursor.0.by_ref() {
+                let record = result?;
+                if !featureIsNovel(previous, record.getContig().unwrap_or_default(), record.getStart(), record.getEnd()) {
+                    continue;
+                }
+                let mut next = Some(record);
+                poll_fn(|context| {
+                    if let Some(record) = next.take() {
+                        output.set(Some(record));
+                        context.waker().wake_by_ref();
+                        Poll::Pending
+                    } else {
+                        Poll::Ready(())
+                    }
+                }).await;
+            }
+            previous = Some(interval);
+        }
+        Ok::<(), std::io::Error>(())
+    });
+    let mut done = false;
+    std::iter::from_fn(move || {
+        if done {
+            return None;
+        }
+        let mut context = Context::from_waker(Waker::noop());
+        match producer.as_mut().poll(&mut context) {
+            Poll::Pending => pending.take().map(Ok),
+            Poll::Ready(status) => {
+                done = true;
+                status.err().map(Err)
+            }
+        }
+    })
+}
+
+pub fn queryText<T>(
+    path: &Path,
+    intervals: &[SimpleInterval],
+    decode: fn(&str) -> HtsResult<Option<T>>,
+    location: fn(&T) -> (&str, i32, i32),
+    mut apply: impl FnMut(T) -> HtsResult<()>,
 ) -> HtsResult<()> {
     let mut previous = None;
-    let methods = IteratorMethods::new(env)?;
-    for interval in intervals {
-        let current = env.with_local_frame(16, |env| -> HtsResult<SimpleInterval> {
-            let sequence = env
-                .call_method(
-                    dict,
-                    "getSequence",
-                    "(I)Lhtsjdk/samtools/SAMSequenceRecord;",
-                    &[interval.index.into()],
-                )?
-                .l()?;
-            let contig = JString::from(
-                env.call_method(sequence, "getSequenceName", "()Ljava/lang/String;", &[])?
-                    .l()?,
-            );
-            let name: String = env.get_string(&contig)?.into();
-            let query = env
-                .call_method(
-                    reader,
-                    "query",
-                    "(Ljava/lang/String;II)Lhtsjdk/tribble/CloseableTribbleIterator;",
-                    &[
-                        (&contig).into(),
-                        interval.start.into(),
-                        interval.stop.into(),
-                    ],
-                )?
-                .l()?;
-            consume(env, &query, previous.as_ref(), walker, pipeline, &methods)?;
-            SimpleInterval::new(Some(&name), interval.start, interval.stop)
-                .map_err(|e| crate::reference_types::Failure(3, e.to_string()))
-        })?;
-        previous = Some(current);
+    if IOUtil::hasBlockCompressedExtensionPath(path) {
+        let mut reader = TabixReader::new(&path.to_string_lossy()).map_err(user)?;
+        for q in intervals {
+            for row in reader.queryChromosome(q.getContig(), q.getStart() - 1, q.getEnd()) {
+                if let Some(feature) = decode(&row.map_err(user)?)? {
+                    let (name, start, end) = location(&feature);
+                    if featureIsNovel(previous, name, start, end) {
+                        apply(feature)?;
+                    }
+                }
+            }
+            previous = Some(q);
+        }
+        reader.close();
+        return Ok(());
+    }
+    let index = IndexFactory::loadIndex(&format!("{}.idx", path.display())).map_err(user)?;
+    let mut stream = BufReader::new(File::open(path).map_err(user)?);
+    let mut line = String::new();
+    for q in intervals {
+        let blocks = index
+            .getBlocks(q.getContig(), q.getStart() - 1, q.getEnd())
+            .map_err(user)?;
+        for block in blocks {
+            let mut pos = block.getStartPosition();
+            stream
+                .seek(SeekFrom::Start(u64::try_from(pos).map_err(user)?))
+                .map_err(user)?;
+            while pos < block.getEndPosition() {
+                line.clear();
+                let n = stream.read_line(&mut line).map_err(user)?;
+                if n == 0 {
+                    break;
+                }
+                pos += n as i64;
+                let Some(feature) = decode(line.trim_end_matches(['\r', '\n']))? else {
+                    continue;
+                };
+                let (name, start, end) = location(&feature);
+                if name != q.getContig() || start > q.getEnd() {
+                    break;
+                }
+                if end >= q.getStart() && featureIsNovel(previous, name, start, end) {
+                    apply(feature)?;
+                }
+            }
+        }
+        previous = Some(q);
     }
     Ok(())
 }

@@ -1,77 +1,78 @@
-//! Reblocking writer with delayed output of overlapping reference blocks.
+//! ReblockingGVCFWriter borrows the same reference across trimming and emission.
 #![allow(non_snake_case)]
 use crate::{
-    cached_reference::CachingIndexedFastaSequenceFile,
-    gvcf_writer::CombiningWriter,
-    instance_method::invoke,
-    reblocking_gvcf_block_combiner::ReblockingGVCFBlockCombiner,
+    failure::HtsResult,
+    reblocking_gvcf_block_combiner_native::ReblockingGVCFBlockCombiner,
     reblocking_options::ReblockingOptions,
-    reference_types::{text, Failure, HtsResult},
-    sharding_vcf_writer::VariantContextWriter,
-    simple_interval::SimpleInterval,
+    reference_context_native::ReferenceContext,
+    variant_walker_base_native::writerError,
 };
-use jni::{objects::JObject, JNIEnv};
+use ruhtsjdk::htsjdk::variant::{
+    variantcontext::{writer::VariantContextWriter, VariantContext},
+    vcf::VCFHeader,
+};
 
-pub type ReblockingGVCFWriter<'r> =
-    CombiningWriter<ReblockingGVCFBlockCombiner<'r>, Box<dyn VariantContextWriter>>;
-impl<'r> ReblockingGVCFWriter<'r> {
-    pub fn new(
-        env: &mut JNIEnv,
-        underlyingWriter: &JObject,
-        gqPartitions: &JObject,
+pub(crate) struct ReblockingGVCFWriter<'a> {
+    underlyingWriter: &'a mut dyn VariantContextWriter,
+    gvcfBlockCombiner: ReblockingGVCFBlockCombiner,
+}
+
+impl<'a> ReblockingGVCFWriter<'a> {
+    pub(crate) fn new(
+        underlyingWriter: &'a mut dyn VariantContextWriter,
+        gqPartitions: &[i32],
         floorBlocks: bool,
-        referenceReader: &'r mut CachingIndexedFastaSequenceFile,
-        reblockingOptions: ReblockingOptions,
-    ) -> HtsResult<Self> {
-        crate::utils::nonNull(underlyingWriter)?;
-        let writer = Box::new(env.new_global_ref(underlyingWriter)?);
-        Self::withWriter(
-            env,
-            writer,
-            gqPartitions,
-            floorBlocks,
-            referenceReader,
-            reblockingOptions,
-        )
-    }
-    pub(crate) fn withWriter(
-        env: &mut JNIEnv,
-        underlyingWriter: Box<dyn VariantContextWriter>,
-        gqPartitions: &JObject,
-        floorBlocks: bool,
-        referenceReader: &'r mut CachingIndexedFastaSequenceFile,
-        reblockingOptions: ReblockingOptions,
-    ) -> HtsResult<Self> {
-        let _base =
-            crate::gvcf_block_combiner::GVCFBlockCombiner::new(env, gqPartitions, floorBlocks)?;
+        options: ReblockingOptions,
+    ) -> Result<Self, String> {
         Ok(Self {
             underlyingWriter,
-            gvcfBlockCombiner: ReblockingGVCFBlockCombiner::new(
-                env,
-                gqPartitions,
-                floorBlocks,
-                referenceReader,
-                reblockingOptions,
-            )?,
+            gvcfBlockCombiner: ReblockingGVCFBlockCombiner::new(gqPartitions, floorBlocks, options)?,
         })
     }
-    pub fn getVcfOutputEnd(&self) -> HtsResult<Option<SimpleInterval>> {
-        let Some(contig) = self.gvcfBlockCombiner.getCurrentContig() else {
-            return Ok(None);
-        };
-        let pos = self.gvcfBlockCombiner.getVcfOutputEnd();
-        if pos == 0 {
-            return Ok(None);
-        }
-        SimpleInterval::new(Some(contig), pos, pos)
-            .map(Some)
-            .map_err(|e| Failure(3, e.to_string()))
+
+    pub(crate) fn writeHeader(&mut self, header: &mut VCFHeader) -> HtsResult<()> {
+        self.gvcfBlockCombiner.base.addRangesToHeader(header)?;
+        self.underlyingWriter.writeHeader(header).map_err(writerError)
     }
-    pub fn siteOverlapsBuffer(&self, env: &mut JNIEnv, vc: &JObject) -> HtsResult<bool> {
-        let c = &self.gvcfBlockCombiner;
-        Ok(!c.isBufferEmpty()
-            && Some(text(env, vc, "getContig")?.as_str()) == c.getCurrentContig()
-            && invoke!(env, vc, "getStart", "()I", &[])?.i()? <= c.getBufferEnd()
-            && invoke!(env, vc, "getStart", "()I", &[])?.i()? >= c.getBufferStart())
+
+    pub(crate) fn add(
+        &mut self,
+        vc: VariantContext,
+        reference: &mut ReferenceContext,
+    ) -> HtsResult<()> {
+        self.gvcfBlockCombiner.submit(vc, reference)?;
+        self.output()
+    }
+
+    fn output(&mut self) -> HtsResult<()> {
+        let base = &mut self.gvcfBlockCombiner.base;
+        if base.hasFinalizedItems() {
+            for item in base.drainFinalizedItems() {
+                self.underlyingWriter.add(item).map_err(writerError)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn getVcfOutputEnd(&self) -> Option<(&str, i32)> {
+        let combiner = &self.gvcfBlockCombiner;
+        let contig = combiner.getCurrentContig()?;
+        let position = combiner.getVcfOutputEnd();
+        (position != 0).then_some((contig, position))
+    }
+
+    pub(crate) fn siteOverlapsBuffer(&self, vc: &VariantContext) -> bool {
+        let combiner = &self.gvcfBlockCombiner;
+        !combiner.isBufferEmpty()
+            && Some(vc.getContig()) == combiner.getCurrentContig()
+            && vc.getStart() <= combiner.getBufferEnd()
+            && vc.getStart() >= combiner.getBufferStart()
+    }
+
+    pub(crate) fn close(&mut self) -> HtsResult<()> {
+        let result = self.gvcfBlockCombiner.signalEndOfInput().and_then(|_| self.output());
+        // The underlying writer is closed in a finally block.
+        self.underlyingWriter.close().map_err(writerError)?;
+        result
     }
 }

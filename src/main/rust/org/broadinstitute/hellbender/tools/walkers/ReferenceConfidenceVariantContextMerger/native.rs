@@ -20,7 +20,6 @@ fn error(e: impl ToString) -> Failure {
     Failure(3, e.to_string())
 }
 
-#[cfg(all(feature="jvm-free",not(feature="htsjdk-jni")))]
 pub(crate) fn generateAnnotationValueVector(
     count:VCFHeaderLineCount, values:Vec<VariantAttribute>, indices:&[i32],
 )->HtsResult<Vec<VariantAttribute>> {
@@ -489,10 +488,9 @@ impl<'a> ReferenceBlock<'a> {
 #[path = "attributes.rs"]
 mod attributes;
 
-#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
 #[path = "somatic.rs"]
 mod somatic;
-#[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+#[cfg(feature = "gkl-bgzf")]
 pub(crate) use somatic::STANDARD_MUTECT_INFO_FIELDS_FOR_FILTERING;
 
 use crate::variant_annotator_engine_native::InfoFieldAnnotation;
@@ -637,7 +635,6 @@ impl<'a> ReferenceConfidenceVariantContextMerger<'a> {
             .unfiltered()
             .attributes(&attributes)
             .log10PError(1.0);
-        #[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
         if self.doSomaticMerge {
             somatic::aggregateFilters(vcs, &mut builder);
         }
@@ -829,11 +826,8 @@ fn mergeRefConfidenceGenotypesWithMode(
         let mut builder = GenotypeBuilder::fromGenotype(g);
         let ploidy = g.getPloidy();
         if let Some((header, dropFiltering)) = somatic {
-            #[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
             somatic::mergeRefConfidenceGenotypes(vc, g, &mut builder, remappedAlleles,
                 targetAlleles, header, dropFiltering)?;
-            #[cfg(not(all(feature = "jvm-free", not(feature = "htsjdk-jni"))))]
-            return Err(error("Somatic projection requires the JVM-free backend"));
         } else if g.hasPL() || g.hasAD() {
             let local;
             let (projection, sample_specific) = if let Some(map) = &shared {

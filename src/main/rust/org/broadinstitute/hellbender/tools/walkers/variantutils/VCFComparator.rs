@@ -2,19 +2,31 @@
 #![allow(non_snake_case)]
 use crate::{
     allele_subsetting_utils::native::subsetAlleles,
-    command_line_program_native::warnEnabled,
+    command_line_program_native::{infoEnabled, warnEnabled},
     failure::{Failure, HtsResult},
+    flow_based_argument_collection_native::{doubleArg as argsDouble, integerArg as argsInt},
+    gatk_path::GATKPath,
     gatk_variant_context_utils_native::{isAlleleInList, reverseTrimAlleles},
     genotype_assignment_method::GenotypeAssignmentMethod::BEST_MATCH_TO_ORIGINAL,
+    interval_filtering_vcf_writer_native::Mode,
+    logging_utils::{parseVerbosity, LoggingUtils},
     main_program::ToolUsage,
-    multi_variant_data_source_native::MultiVariantDataSource,
+    multi_variant_input_argument_collection::DrivingVariantPaths,
+    multi_variant_walker_native::MultiVariantWalker,
     multi_variant_walker_grouped_by_overlap::{MultiVariantWalkerGroupedByOverlap, NamedVariant},
+    progress_meter::ProgressMeter,
     queryname_sam::exception,
+    read_input_argument_collection::BoundReadPaths,
+    read_walker_native::{
+        filter_options::native::{checkResolvedInstances, validateWalkerPlugins},
+        library, sam::ReadToolOptions, ReadsPathDataSource,
+    },
+    required_interval_argument_collection::ReadIntervalOptions,
     variant_walker::native::user,
-    variant_walker_base_native::{enabled, internal, VariantWalkerBase},
+    variant_walker_base_native::{enabled, internal},
 };
 use ruhtsjdk::htsjdk::{
-    io::{HtsPath, IOPath},
+    io::IOPath,
     variant::variantcontext::{
         Allele, Genotype, VariantAttribute as Value, VariantContext, VariantContextBuilder,
     },
@@ -39,9 +51,37 @@ mod genotypes;
 mod reblock;
 
 const OPTIONS: &[Spec<'static>] = &[
+    // Retain explicit Boolean operands across argument-file expansion for
+    // OptionSet.valueOf. The help handler rejects multiple values.
+    Spec::new("help", "h", true, true),
     // Required arguments are checked after value conversion and plugin resolution.
     Spec::new("variant", "V", false, true).taggable(),
     Spec::new("reference", "R", false, false).taggable(),
+    Spec::new("sequence-dictionary", "sequence-dictionary", false, false).taggable(),
+    Spec::new("input", "I", false, true).taggable(),
+    crate::read_input_argument_collection::READ_INDEX.taggable(),
+    // GATKTool accepts the writer options even for a tool that only writes
+    // plain-text warnings. No SAM or variant writer is created here.
+    Spec::new("lenient", "LE", true, false),
+    Spec::new("create-output-bam-index", "OBI", true, false),
+    Spec::new("create-output-bam-md5", "OBM", true, false),
+    // Barclay retains identical short and long names in diagnostics,
+    // although the generated help prints the name just once.
+    Spec::new("add-output-sam-program-record", "add-output-sam-program-record", true, false),
+    Spec::new("add-output-vcf-command-line", "add-output-vcf-command-line", true, false),
+    Spec::new("disable-sequence-dictionary-validation", "disable-sequence-dictionary-validation", true, false),
+    Spec::new("disable-tool-default-read-filters", "disable-tool-default-read-filters", true, false),
+    Spec::new("output-cram-version", "", false, false),
+    Spec::new("max-variants-per-shard", "", false, false),
+    Spec::new("variant-output-filtering", "", false, false),
+    Spec::new("disable-bam-index-caching", "DBIC", true, false),
+    crate::read_input_argument_collection::READ_VALIDATION_STRINGENCY,
+    Spec::new("seconds-between-progress-updates", "seconds-between-progress-updates", false, false),
+    Spec::new("cloud-index-prefetch-buffer", "CIPB", false, false),
+    Spec::new("cloud-prefetch-buffer", "CPB", false, false),
+    Spec::new("gcs-max-retries", "gcs-retries", false, false),
+    Spec::new("gcs-project-for-requester-pays", "", false, false),
+    Spec::new(crate::config_factory_native::GATK_CONFIG_FILE_OPTION, "", false, false),
     Spec::new("annotation", "A", false, true),
     Spec::new("annotations-to-exclude", "AX", false, true),
     Spec::new("annotation-group", "G", false, true),
@@ -76,7 +116,7 @@ const OPTIONS: &[Spec<'static>] = &[
     Spec::new("dp-change-allowed", "", false, false),
     Spec::new("ranksum-change-allowed", "", false, false),
     Spec::new("likelihood-change-allowed", "", false, false),
-    Spec::new("output-warnings", "", false, false),
+    Spec::new("output-warnings", "", false, false).taggable(),
     Spec::new("ignore-attribute", "", false, true),
     Spec::new("annotations-to-keep", "", false, true),
 ];
@@ -117,22 +157,31 @@ struct VCFComparator<'a> {
     likelihoodTolerance: i32,
 }
 
-fn argsInt(args: &ParsedArguments<'_>, key: &str, default: i32) -> HtsResult<i32> {
-    args.get(key).map_or(Ok(default),|v|integer::parseInt(&JStr::from(v)).map_err(|_|Failure(1,format!("Argument {key} has a bad value: {v}. Failure constructing 'Integer' from the string '{v}'."))))
-}
-fn argsDouble(args: &ParsedArguments<'_>, key: &str, default: f64) -> HtsResult<f64> {
-    args.get(key).map_or(Ok(default),|v|double::parseDouble(&JStr::from(v)).map_err(|_|Failure(1,format!("Argument {key} has a bad value: {v}. Failure constructing 'Double' from the string '{v}'."))))
-}
 // Barclay only lists active conditional arguments after resolving defaults.
 // Of the two default annotation groups only RMSMappingQuality has options.
-fn printResolvedUsage() {
+fn printResolvedUsage(args: &ParsedArguments<'_>) {
     const ANNOTATIONS: &str = "Conditional Arguments for annotation:\n\n";
     const RMS: &str = "Valid only if \"RMSMappingQuality\" is specified:";
+    const FILTERS: &str = "Conditional Arguments for readFilter:\n\n";
+    const OWNER: &str = "Valid only if \"";
     let usage = ToolUsage::VCFComparator.text();
     if let Some((common, rest)) = usage.split_once(ANNOTATIONS) {
         if let Some((_, tail)) = rest.split_once(RMS) {
-            if let Some((rms, _)) = tail.split_once("Conditional Arguments for readFilter:") {
-                eprintln!("{common}{ANNOTATIONS}{RMS}{rms}");
+            if let Some((rms, groups)) = tail.split_once(FILTERS) {
+                let mut text = format!("{common}{ANNOTATIONS}{RMS}{rms}");
+                let mut heading = FILTERS;
+                for group in groups.split(OWNER).skip(1) {
+                    let Some((name, _)) = group.split_once('"') else { continue };
+                    if args.values("read-filter").iter().chain(args.values("inverted-read-filter"))
+                        .any(|active| active == name)
+                    {
+                        text.push_str(heading);
+                        heading = "";
+                        text.push_str(OWNER);
+                        text.push_str(group);
+                    }
+                }
+                eprintln!("{text}");
                 return;
             }
         }
@@ -141,11 +190,8 @@ fn printResolvedUsage() {
 }
 
 fn validateArguments(args: &ParsedArguments<'_>) -> HtsResult<()> {
-    for key in ["variant", "reference"] {
-        if args.values(key).is_empty() {
-            return Err(Failure(1, format!("Argument {key} was missing: Argument '{key}' is required")));
-        }
-    }
+    // Barclay visits the concrete class before inherited input collections
+    // and makes mutex declarations symmetric before validating each field.
     if args.has("positions-only") {
         for key in [
             "ignore-quals",
@@ -154,16 +200,32 @@ fn validateArguments(args: &ParsedArguments<'_>) -> HtsResult<()> {
             "ignore-genotype-annotations",
             "ignore-filters",
             "ignore-attribute",
-            "allow-new-stars",
-            "allow-extra-alleles",
         ] {
             if args.has(key) {
                 return Err(Failure(1,format!("Argument '{key}' cannot be used in conjunction with argument(s) positions-only")));
             }
         }
+        // These two options are declared after positions-only. The parser
+        // reports both names in declaration order if both were supplied.
+        let conflicts = match (args.has("allow-new-stars"), args.has("allow-extra-alleles")) {
+            (true, true) => Some("allow-new-stars allow-extra-alleles"),
+            (true, false) => Some("allow-new-stars"),
+            (false, true) => Some("allow-extra-alleles"),
+            (false, false) => None,
+        };
+        if let Some(keys) = conflicts {
+            return Err(Failure(1, format!(
+                "Argument 'positions-only' cannot be used in conjunction with argument(s) {keys}"
+            )));
+        }
     }
     if args.has("allow-new-stars") && args.has("allow-extra-alleles") {
         return Err(Failure(1,"Argument 'allow-new-stars' cannot be used in conjunction with argument(s) allow-extra-alleles".into()));
+    }
+    for key in ["variant", "reference"] {
+        if args.values(key).is_empty() {
+            return Err(Failure(1, format!("Argument {key} was missing: Argument '{key}' is required")));
+        }
     }
     Ok(())
 }
@@ -210,46 +272,206 @@ fn parseValues<'a>(args: &'a ParsedArguments<'_>) -> HtsResult<(VCFComparator<'a
     Ok((tool, padding))
 }
 
-fn execute(args: &ParsedArguments<'_>) -> HtsResult<()> {
-    let (mut tool, padding) = parseValues(args).inspect_err(|_| ToolUsage::VCFComparator.print_parse_error_usage())?;
-    validateArguments(args).inspect_err(|_| printResolvedUsage())?;
-    // Let --help and --version short-circuit as in Barclay. The comparator
-    // currently implements allele subsetting with the default groups only.
-    if ["annotation", "annotations-to-exclude", "annotation-group"].iter()
-        .any(|key| !args.values(key).is_empty())
+struct BoundArguments<'a> {
+    tool: VCFComparator<'a>,
+    padding: i32,
+    paths: DrivingVariantPaths<'a>,
+    readPaths: BoundReadPaths<'a>,
+    reference: Option<GATKPath<'a>>,
+    tmpDir: Option<GATKPath<'a>>,
+    master: Option<GATKPath<'a>>,
+    warningsOutput: Option<GATKPath<'a>>,
+    intervals: ReadIntervalOptions,
+    mode: Mode,
+    retries: i32,
+    seconds: f64,
+}
+
+fn bind<'a>(args: &'a ParsedArguments<'_>) -> HtsResult<BoundArguments<'a>> {
+    let max = argsInt(args, "max-variants-per-shard", 0)?;
+    if max < 0 {
+        return Err(Failure(1, format!(
+            "Argument max-variants-per-shard has a bad value: {max}. minimum allowed value 0"
+        )));
+    }
+    if args.has("read-validation-stringency") {
+        crate::read_input_argument_collection::ReadInputArguments::new(args)?;
+    }
+    let mode = match args.get("variant-output-filtering") {
+        None | Some("null") => Mode::Anywhere,
+        Some(raw) => Mode::from_argument(raw)?,
+    };
+    let (retries, seconds) = ReadToolOptions::parse_numeric(args)?;
+    // withParsedArguments has loaded the raw command-line configuration
+    // before expanding argument files. Explicit options override its defaults.
+    let retries = if args.has("gcs-max-retries") {
+        retries
+    } else {
+        crate::config_factory_native::getGATKConfig()
+            .map_or(retries, |config| config.gcsMaxRetries())
+    };
+    let intervals = ReadIntervalOptions::bind(args)?;
+    let (tool, padding) = parseValues(args)?;
+    // Barclay binds these path arguments in OptionSet order, independent
+    // of the command-line order. Do not resolve or open the paths yet.
+    let reference = GATKPath::fromArguments(args, "reference")?;
+    let tmpDir = GATKPath::fromArguments(args, "tmp-dir")?;
+    let readPaths = BoundReadPaths::bindIndicesFirst(args)?;
+    crate::gatk_path::validateClearedPaths(args, "variant", Some("V/variant"))?;
+    let paths = DrivingVariantPaths::bind(args)?;
+    Ok(BoundArguments {
+        tool,
+        padding,
+        paths,
+        readPaths,
+        reference,
+        tmpDir,
+        master: GATKPath::fromArguments(args, "sequence-dictionary")?,
+        warningsOutput: GATKPath::fromArguments(args, "output-warnings")?,
+        intervals,
+        mode,
+        retries,
+        seconds,
+    })
+}
+
+fn resolveFilters(args: &ParsedArguments<'_>) -> HtsResult<bool> {
+    if !["read-filter", "inverted-read-filter", "disable-read-filter", "disable-tool-default-read-filters",
+         "minimum-mapping-quality", "maximum-mapping-quality"].iter().any(|name| args.has(name))
+        && !library::ARGUMENTS.iter().any(|(spec, _)| args.has(spec.name))
     {
-        return Err(Failure(69, "VCFComparator currently supports only the default annotation groups.".into()));
+        return Ok(false);
+    }
+    // Stringency and interval options were converted by bind(). Keep
+    // plugin resolution before validation of required input arguments.
+    library::bind_header_arguments(args)?;
+    validateWalkerPlugins(args, &["WellformedReadFilter"], true)?;
+    Ok(true)
+}
+
+fn execute(
+    args: &ParsedArguments<'_>,
+    bound: BoundArguments<'_>,
+    filters: bool,
+) -> HtsResult<()> {
+    let BoundArguments {
+        mut tool, padding, paths, readPaths, reference, master, warningsOutput, intervals, mode, retries, seconds, ..
+    } = bound;
+    // BucketUtils checks the retry count when setting the provider defaults,
+    // even if every path in the command turns out to be local.
+    if retries < 0 {
+        return Err(exception("java.lang.IllegalArgumentException", "maxRetries must be >= 0"));
     }
     if warnEnabled() {
         crate::tool_status::warnOnToolStatus("VCFComparator", crate::tool_status::ToolStatus::Experimental);
     }
-    let mut base = VariantWalkerBase::newMulti(args, &mut Vec::new())?;
-    let mut inputs = MultiVariantDataSource::newWithCrossValidation(args, &mut base, false)?;
-    tool.onTraversalStart(&inputs, &base, args)?;
-    let grouped = MultiVariantWalkerGroupedByOverlap::beforeTraverse(args, &base, padding);
-    let result = grouped
-        .traverse(&mut inputs, &mut base, |group| tool.apply(group))
-        .and_then(|_| tool.onTraversalSuccess());
-    tool.closeTool()?;
-    inputs.close()?;
-    base.close()?;
-    result
+    let master = master.as_ref().map(crate::reference_utils_native::loadFastaDictionaryPath).transpose()?;
+    // A required scalar must have been supplied, but untagged "null"
+    // supplies no reference. A tagged "null" still names a real path.
+    let referencePath = reference.as_ref().map(|path| {
+        path.asHtsPath().toPath().map_err(crate::gatk_path::inputPathFailure)
+    }).transpose()?;
+    let context = referencePath.map(crate::reference_context_native::ReferenceContext::new).transpose()?;
+    // initializeReads opens the headers after the reference and before
+    // features. The comparator never queries the supplied ReadsContexts.
+    let mut reads = (!readPaths.sources.is_empty()).then(|| {
+        ReadsPathDataSource::openBound(args, referencePath, true, readPaths)
+    }).transpose()?;
+    let inputs = context.as_ref().map(|c| c.getSequenceDictionary()).transpose().and_then(|dictionary| {
+        MultiVariantWalker::newWithReference(
+            args, paths, master.as_ref(), dictionary,
+            reads.as_ref().map(|source| (source.getHeader().getSequenceDictionary(), source.has_cram)),
+            false, intervals,
+        )
+    });
+    let closed = context.map_or(Ok(()), |c| c.close());
+    let mut inputs = inputs.inspect_err(|_| {
+        if let Some(source) = &mut reads {
+            let _ = source.close();
+        }
+    })?;
+    closed?;
+    // GATKTool checks this after dictionary validation and before
+    // onTraversalStart. An explicit unbounded mode has no such requirement.
+    if mode != Mode::Anywhere && args.values("intervals").is_empty()
+        && args.values("exclude-intervals").is_empty()
+    {
+        printResolvedUsage(args);
+        let _ = inputs.close();
+        if let Some(source) = &mut reads {
+            let _ = source.close();
+        }
+        return Err(Failure(1, "Argument -L or -XL was missing: Intervals are required if --variant-output-filtering was specified or if the tool uses interval filtering.".into()));
+    }
+    let result = ProgressMeter::with_disabled(seconds, !infoEnabled()).and_then(|mut meter| {
+        meter.setRecordLabel("variants")?;
+        tool.onTraversalStart(&inputs, warningsOutput.as_ref())?;
+        meter.start()?;
+        let grouped = MultiVariantWalkerGroupedByOverlap::beforeTraverse(
+            args, &inputs, padding, reference.is_some(),
+        )?;
+        // GATKTool.makeReadFilter only supplies headers when reads exist.
+        // The comparator does not ask the contexts for any read records.
+        if reads.is_some() && filters {
+            checkResolvedInstances(args)?;
+            library::initialize_header_arguments(args)?;
+        }
+        grouped.traverse(&mut inputs, &mut meter, |group| tool.apply(group))?;
+        meter.stop()?;
+        tool.onTraversalSuccess()
+    });
+    result.and(tool.closeTool()).and(inputs.close())
+        .and(reads.as_mut().map_or(Ok(()), ReadsPathDataSource::close))
 }
-pub fn run_os(args: &[impl AsRef<OsStr>]) -> ExitCode {
+pub(crate) fn argumentSpecs() -> Vec<Spec<'static>> {
     let mut options = OPTIONS.to_vec();
     options.extend(crate::variant_walker_base_native::OPTIONS.iter()
         .filter(|opt| !OPTIONS.iter().any(|s| s.name == opt.name)).copied());
-    crate::queryname_sam::run_cli_with_usage(
-        args, &options, crate::gkl_bgzf::Level::Launcher,
-        Some(ToolUsage::VCFComparator),
-        |_| Ok(()),
-        |parsed, _, ()| crate::command_line_program_native::withVerbosity(parsed.get("verbosity"), || {
+    options.extend(crate::read_walker_native::ARGS.iter().filter(|s| matches!(
+        s.name, "read-filter" | "inverted-read-filter" | "disable-read-filter" |
+            "minimum-mapping-quality" | "maximum-mapping-quality"
+    )).copied());
+    options.extend(library::ARGUMENTS.iter().map(|(spec, _)| *spec));
+    options
+}
+pub fn run_os(args: &[impl AsRef<OsStr>]) -> ExitCode {
+    let options = argumentSpecs();
+    let usage = ToolUsage::VCFComparator;
+    crate::variant_walker::native::report(crate::queryname_sam::withParsedArguments(
+        args, &options, Some(usage), |parsed| {
             for warning in &parsed.warnings {
                 eprintln!("WARN  NamedArgumentDefinition - {warning}");
             }
-            execute(parsed)
-        }),
-    )
+            // Barclay converts arguments and checks constraints before
+            // CommandLineProgram resolves the temporary directory.
+            let bound = bind(parsed).inspect_err(|_| usage.print_parse_error_usage())?;
+            let level = match parsed.get("verbosity") {
+                Some("null") => None,
+                value => Some(parseVerbosity(value.unwrap_or("INFO"))
+                    .inspect_err(|_| usage.print_parse_error_usage())?),
+            };
+            let filters = resolveFilters(parsed).inspect_err(|_| usage.print_parse_error_usage())?;
+            validateArguments(parsed).inspect_err(|_| printResolvedUsage(parsed))?;
+            if filters {
+                library::check_header_arguments(parsed)
+                    .inspect_err(|e| if e.0 == 1 { printResolvedUsage(parsed); })?;
+            }
+            if ["annotation", "annotations-to-exclude", "annotation-group"].iter()
+                .any(|key| !parsed.values(key).is_empty())
+            {
+                return Err(Failure(69, "VCFComparator currently supports only the default annotation groups.".into()));
+            }
+            let level = level.ok_or_else(|| Failure(3, "java.lang.NullPointerException".into()))?;
+            LoggingUtils::setLoggingLevel(level, || {
+                let temp = crate::command_line_program_native::checkedBoundTempPath(
+                    bound.tmpDir.as_ref().map(GATKPath::asHtsPath), None,
+                )?;
+                crate::queryname_sam::withCheckedTempPath(
+                    parsed, crate::gkl_bgzf::Level::Launcher, temp.as_deref(), |_| execute(parsed, bound, filters),
+                )
+            })
+        },
+    ))
 }
 
 fn genotypes(vc: &VariantContext) -> HtsResult<&[Arc<Genotype>]> {
@@ -305,9 +527,8 @@ fn list<T: Display>(values: &[T]) -> String {
 impl VCFComparator<'_> {
     fn onTraversalStart(
         &mut self,
-        inputs: &MultiVariantDataSource,
-        base: &VariantWalkerBase,
-        args: &ParsedArguments<'_>,
+        inputs: &MultiVariantWalker,
+        warningsOutput: Option<&GATKPath<'_>>,
     ) -> HtsResult<()> {
         if inputs.drivingNames().len() != 2 {
             return Err(user("Bad input: VCFComparator expects exactly two inputs -- one actual and one expected."));
@@ -323,9 +544,14 @@ impl VCFComparator<'_> {
                 "Bad input: Tool requires exactly one expected input file",
             ));
         }
-        self.isSingleSample = inputs.isSingleSample(base);
-        if let Some(path) = args.get("output-warnings") {
-            let p = HtsPath::new(path).map_err(user)?;
+        self.isSingleSample = inputs.isSingleSample();
+        if let Some(path) = warningsOutput {
+            // Bind the path at parse time, but do not truncate the user's
+            // file until the driving input names have been validated.
+            let p = path.asHtsPath();
+            if !p.isPath() {
+                return Err(user(p.getToPathFailureReason()));
+            }
             self.outputStream = Some(BufWriter::new(p.getOutputStream().map_err(|e| {
                 let mut message = format!(
                     "Could not open output stream for {} (as URI {})",

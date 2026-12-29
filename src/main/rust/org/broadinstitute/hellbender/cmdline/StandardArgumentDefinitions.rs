@@ -1,8 +1,89 @@
-//! upstream: src/main/java/org/broadinstitute/hellbender/cmdline/StandardArgumentDefinitions.java @ 0cde69e
-//! status: partial
-//! omitted: the remaining name constants (added by the packages whose commands use them)
+//! Shared GATK 4.7.0.0 command-line identifiers, aliases and WDL companion names.
 
+pub const INPUT_LONG_NAME: &str = "input";
+pub const OUTPUT_LONG_NAME: &str = "output";
+pub const REFERENCE_LONG_NAME: &str = "reference";
+pub const VARIANT_LONG_NAME: &str = "variant";
+pub const FEATURE_LONG_NAME: &str = "feature";
+pub const INTERVALS_LONG_NAME: &str = "intervals";
+pub const COMPARISON_LONG_NAME: &str = "comparison";
+pub const RESOURCE_LONG_NAME: &str = "resource";
+pub const READ_INDEX_LONG_NAME: &str = "read-index";
+pub const USE_ORIGINAL_QUALITIES_LONG_NAME: &str = "use-original-qualities";
+pub const LENIENT_LONG_NAME: &str = "lenient";
 pub const VERBOSITY_NAME: &str = "verbosity";
+pub const READ_VALIDATION_STRINGENCY_LONG_NAME: &str = "read-validation-stringency";
+pub const ASSUME_SORTED_LONG_NAME: &str = "assume-sorted";
+pub const DISABLE_TOOL_DEFAULT_ANNOTATIONS: &str = "disable-tool-default-annotations";
+pub const ENABLE_ALL_ANNOTATIONS: &str = "enable-all-annotations";
+pub const CREATE_OUTPUT_BAM_INDEX_LONG_NAME: &str = "create-output-bam-index";
+pub const CREATE_OUTPUT_BAM_MD5_LONG_NAME: &str = "create-output-bam-md5";
+pub const OUTPUT_CRAM_VERSION_LONG_NAME: &str = "output-cram-version";
+pub const CREATE_OUTPUT_VARIANT_INDEX_LONG_NAME: &str = "create-output-variant-index";
+pub const CREATE_OUTPUT_VARIANT_MD5_LONG_NAME: &str = "create-output-variant-md5";
+pub const MAX_VARIANTS_PER_SHARD_LONG_NAME: &str = "max-variants-per-shard";
+pub const METRIC_ACCUMULATION_LEVEL_LONG_NAME: &str = "metric-accumulation-level";
+pub const CLOUD_PREFETCH_BUFFER_LONG_NAME: &str = "cloud-prefetch-buffer";
+pub const CLOUD_INDEX_PREFETCH_BUFFER_LONG_NAME: &str = "cloud-index-prefetch-buffer";
+pub const DISABLE_BAM_INDEX_CACHING_LONG_NAME: &str = "disable-bam-index-caching";
+pub const DISABLE_SEQUENCE_DICT_VALIDATION_NAME: &str = "disable-sequence-dictionary-validation";
+pub const ADD_OUTPUT_SAM_PROGRAM_RECORD: &str = "add-output-sam-program-record";
+pub const ADD_OUTPUT_VCF_COMMANDLINE: &str = "add-output-vcf-command-line";
+pub const SEQUENCE_DICTIONARY_NAME: &str = "sequence-dictionary";
+pub const ANNOTATION_LONG_NAME: &str = "annotation";
+pub const ANNOTATION_GROUP_LONG_NAME: &str = "annotation-group";
+pub const ANNOTATIONS_TO_EXCLUDE_LONG_NAME: &str = "annotations-to-exclude";
+pub const SAMPLE_NAME_LONG_NAME: &str = "sample-name";
+pub const PEDIGREE_FILE_LONG_NAME: &str = "pedigree";
+pub const SITES_ONLY_LONG_NAME: &str = "sites-only-vcf-output";
+pub const INVALIDATE_PREVIOUS_FILTERS_LONG_NAME: &str = "invalidate-previous-filters";
+pub const SORT_ORDER_LONG_NAME: &str = "sort-order";
+pub const FLOW_ORDER_FOR_ANNOTATIONS: &str = "flow-order-for-annotations";
+pub const VARIANT_OUTPUT_INTERVAL_FILTERING_MODE_LONG_NAME: &str = "variant-output-filtering";
+
+pub const INPUT_SHORT_NAME: &str = "I";
+pub const OUTPUT_SHORT_NAME: &str = "O";
+pub const REFERENCE_SHORT_NAME: &str = "R";
+pub const VARIANT_SHORT_NAME: &str = "V";
+pub const FEATURE_SHORT_NAME: &str = "F";
+pub const INTERVALS_SHORT_NAME: &str = "L";
+pub const COMPARISON_SHORT_NAME: &str = "comp";
+pub const READ_INDEX_SHORT_NAME: &str = READ_INDEX_LONG_NAME;
+pub const LENIENT_SHORT_NAME: &str = "LE";
+pub const READ_VALIDATION_STRINGENCY_SHORT_NAME: &str = "VS";
+pub const SAMPLE_ALIAS_SHORT_NAME: &str = "ALIAS";
+pub const ASSUME_SORTED_SHORT_NAME: &str = "AS";
+pub const PROGRAM_RECORD_ID_SHORT_NAME: &str = "PG";
+pub const USE_ORIGINAL_QUALITIES_SHORT_NAME: &str = "OQ";
+pub const CREATE_OUTPUT_BAM_INDEX_SHORT_NAME: &str = "OBI";
+pub const CREATE_OUTPUT_BAM_MD5_SHORT_NAME: &str = "OBM";
+pub const CREATE_OUTPUT_VARIANT_INDEX_SHORT_NAME: &str = "OVI";
+pub const CREATE_OUTPUT_VARIANT_MD5_SHORT_NAME: &str = "OVM";
+pub const METRIC_ACCUMULATION_LEVEL_SHORT_NAME: &str = "LEVEL";
+pub const CLOUD_PREFETCH_BUFFER_SHORT_NAME: &str = "CPB";
+pub const CLOUD_INDEX_PREFETCH_BUFFER_SHORT_NAME: &str = "CIPB";
+pub const DISABLE_BAM_INDEX_CACHING_SHORT_NAME: &str = "DBIC";
+pub const ANNOTATION_SHORT_NAME: &str = "A";
+pub const ANNOTATION_GROUP_SHORT_NAME: &str = "G";
+pub const ANNOTATIONS_TO_EXCLUDE_SHORT_NAME: &str = "AX";
+pub const SAMPLE_NAME_SHORT_NAME: &str = "sn";
+pub const PEDIGREE_FILE_SHORT_NAME: &str = "ped";
+pub const SORT_ORDER_SHORT_NAME: &str = "SO";
+
+pub const SPARK_PROPERTY_NAME: &str = "conf";
+pub const BQSR_TABLE_SHORT_NAME: &str = "bqsr";
+pub const BQSR_TABLE_LONG_NAME: &str = "bqsr-recal-file";
+pub const DUPLICATE_SCORING_STRATEGY_LONG_NAME: &str = "duplicate-scoring-strategy";
+pub const DUPLICATE_SCORING_STRATEGY_SHORT_NAME: &str = "DS";
+pub const METRICS_FILE_LONG_NAME: &str = "metrics-file";
+pub const METRICS_FILE_SHORT_NAME: &str = "M";
+
+pub const INPUT_INDEX_COMPANION: &str = concat!("input", "Index");
+pub const VARIANT_INDEX_COMPANION: &str = concat!("variant", "Index");
+pub const OUTPUT_INDEX_COMPANION: &str = concat!("output", "Index");
+pub const REFERENCE_INDEX_COMPANION: &str = concat!("reference", "Index");
+pub const REFERENCE_DICTIONARY_COMPANION: &str = concat!("reference", "Dictionary");
+
 pub const GATK_CONFIG_FILE_OPTION: &str = "gatk-config-file";
 pub const TMP_DIR_NAME: &str = "tmp-dir";
 pub const QUIET_NAME: &str = "QUIET";

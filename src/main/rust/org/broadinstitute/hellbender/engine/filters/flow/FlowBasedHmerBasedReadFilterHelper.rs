@@ -1,18 +1,4 @@
-#![allow(non_snake_case)]
-#[cfg(feature = "htsjdk-jni")]
-use crate::{
-    base_utils::HmerIterator,
-    reference_types::{Failure, HtsResult},
-    sam_record_read::ReadData,
-};
-#[cfg(not(feature = "htsjdk-jni"))]
 use crate::{base_utils::HmerIterator, failure::{Failure, HtsResult}};
-
-#[cfg(feature = "htsjdk-jni")]
-pub(crate) trait FilterImpl {
-    fn getValuesOfInterest(&self, read: &mut ReadData) -> HtsResult<Option<Vec<u8>>>;
-    fn testHmer(&self, values: &[u8], ofs: usize, length: usize) -> HtsResult<bool>;
-}
 
 pub(crate) fn valueAt(values: &[u8], index: usize) -> HtsResult<u8> {
     values.get(index).copied().ok_or_else(|| Failure(3, format!(
@@ -27,20 +13,6 @@ pub(crate) fn isPalindrome(values: &[u8], ofs: usize, length: usize) -> HtsResul
         }
     }
     Ok(true)
-}
-
-#[cfg(feature = "htsjdk-jni")]
-pub(crate) fn test(read: &mut ReadData, filter: &impl FilterImpl) -> HtsResult<bool> {
-    use crate::java_stack_trace::{AtJavaSite,Site};
-    let site = |line| Site::new("org.broadinstitute.hellbender.engine.filters.flow.FlowBasedHmerBasedReadFilterHelper",
-        "test","FlowBasedHmerBasedReadFilterHelper.java",line);
-    let Some(values) = filter.getValuesOfInterest(read).at_pending(read.env, site(41))? else {
-        return Ok(false);
-    };
-    let startHardClipped = read.endIsHardClipped(true).at_pending(read.env,site(46))?;
-    let endHardClipped = read.endIsHardClipped(false).at_pending(read.env,site(47))?;
-    let bases = read.getBasesNoCopy()?;
-    testHmers(&bases, startHardClipped, endHardClipped, |ofs, len| filter.testHmer(&values, ofs, len))
 }
 
 fn testHmers(
@@ -63,7 +35,6 @@ fn testHmers(
     Ok(true)
 }
 
-#[cfg(feature = "jvm-free")]
 pub(crate) fn getValuesOfInterest(
     read: &ruhtsjdk::htsjdk::samtools::SAMRecord,
 ) -> HtsResult<Option<Vec<u8>>> {
@@ -77,7 +48,6 @@ pub(crate) fn getValuesOfInterest(
     }
 }
 
-#[cfg(feature = "jvm-free")]
 pub(crate) fn test_native(
     read: &ruhtsjdk::htsjdk::samtools::SAMRecord,
     values: &[u8],

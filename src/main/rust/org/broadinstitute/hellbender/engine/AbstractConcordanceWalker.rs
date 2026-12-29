@@ -191,7 +191,6 @@ fn nextEvalOnlyVariant(vc: &VCFStreamRecord) -> ConcordanceState {
 
 /// Walkers consuming full genotypes use the ordinary Tribble decoder even
 /// for a text reference block. Other walkers keep the projected stream.
-#[cfg(feature = "jvm-free")]
 pub(crate) mod full_records {
     use super::*;
     use crate::{

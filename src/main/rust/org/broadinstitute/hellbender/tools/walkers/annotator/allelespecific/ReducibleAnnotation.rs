@@ -14,7 +14,7 @@ impl InfoFieldAnnotation {
             Self::RMSMappingQuality => &[RAW_MAPPING_QUALITY_WITH_DEPTH_KEY],
             Self::ASQualByDepth => &[AS_RAW_QUAL_APPROX_KEY, AS_QUAL_KEY, AS_VARIANT_DEPTH_KEY],
             Self::RawGtCount => &[RAW_GENOTYPE_COUNT_KEY],
-            #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+            #[cfg(feature = "gkl-bgzf")]
             Self::IndelClassify | Self::IndelLength => &[],
             Self::ASInbreedingCoeff
             | Self::ChromosomeCounts

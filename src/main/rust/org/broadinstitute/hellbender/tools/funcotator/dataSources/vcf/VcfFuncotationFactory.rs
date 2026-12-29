@@ -19,7 +19,7 @@ use ruhtsjdk::htsjdk::variant::{
     },
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
-#[path = "../../../../utils/haplotype/Event/native.rs"]
+#[path = "../../../../utils/haplotype/Event.rs"]
 mod event;
 use event::Event;
 

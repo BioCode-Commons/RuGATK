@@ -4,7 +4,7 @@
 #![allow(non_snake_case)]
 use crate::{
     failure::{Failure, HtsResult},
-    read_walker_native::{open_reader, read_filter::ReadFilter, Filter},
+    read_walker_native::{open_bound_reader, read_filter::ReadFilter, Filter},
     simple_interval::SimpleInterval,
     variant_walker::native::user,
 };
@@ -109,11 +109,48 @@ impl ReadsSparkSource {
         index: Option<&str>,
     ) -> HtsResult<Self> {
         let spec = HtsPath::new(input).map_err(user)?;
-        let reference = Self::checkCramReference(&spec, reference)?;
-        let path = spec.toPath().map_err(user)?;
+        let policy = args.get("read-validation-stringency").unwrap_or("SILENT");
+        Self::withSource(&spec, policy, reference, workers, splitSize, index)
+    }
+
+    pub(crate) fn withSource(
+        spec: &HtsPath,
+        policy: &str,
+        reference: Option<&Path>,
+        workers: usize,
+        splitSize: i32,
+        index: Option<&str>,
+    ) -> HtsResult<Self> {
+        let reference = Self::checkCramReference(spec, reference)?;
+        let input = spec.getRawInputString();
+        // Disq passes the raw string to Hadoop Path. In a local file URI
+        // '?', '#' and percent escapes are literal parts of the filename.
+        // Never reinterpret a nonempty authority as a local pathname.
+        let local = input
+            .strip_prefix("file:")
+            .map(|name| name.strip_prefix("//").unwrap_or(name))
+            .filter(|name| name.starts_with('/'));
+        let literal;
+        let source = if let Some(name) = local.filter(|name| name.contains(['?', '#', '%'])) {
+            literal = HtsPath::new(name).map_err(user)?;
+            &literal
+        } else {
+            spec
+        };
+        let path = source.toPath().map_err(user)?;
         if !path.exists() {
+            let file = local.map(|name| format!("file:{name}"));
+            let file = file.as_deref().unwrap_or(input);
             return Err(user(format!(
-                "Failed to read bam header from {input}\n Caused by:File {input} does not exist"
+                "Failed to read bam header from {input}\n Caused by:File {file} does not exist"
+            )));
+        }
+        // Disq checks existence before inferring the format from the raw
+        // extension. A suffix like ".bam?q" is not a recognized extension,
+        // even when there is a readable BAM at that literal path.
+        if input.rsplit_once('.').is_some_and(|(_, ext)| ext.contains(['?', '#'])) {
+            return Err(user(format!(
+                "Failed to read bam header from {input}\n Caused by:Cannot find format extension for {input}"
             )));
         }
         let tasks = if splitSize > 0 {
@@ -126,13 +163,7 @@ impl ReadsSparkSource {
         } else {
             workers
         };
-        let reader = open_reader(
-            input,
-            index,
-            reference,
-            args.get("read-validation-stringency").unwrap_or("SILENT"),
-            true,
-        )?;
+        let reader = open_bound_reader(source, index, reference, policy, true)?;
         let header = reader
             .getSharedFileHeader()
             .ok_or_else(|| user("Missing alignment header."))?;

@@ -29,25 +29,26 @@ use std::{ffi::OsStr, process::ExitCode};
 #[path = "VariantAnnotation.rs"]
 mod variant_annotation;
 pub(crate) use variant_annotation::VariantAnnotation;
-#[cfg(not(feature = "htsjdk-jni"))]
 #[path = "VariantAnnotatorEngine/NoLikelihoods.rs"]
 pub(crate) mod no_likelihoods;
+#[path = "UniqueAltReadCount.rs"]
+mod unique_alt_read_count;
 #[path = "InfoFieldAnnotation.rs"]
 mod info_field_annotation;
-#[path = "SampleList/native.rs"]
+#[path = "SampleList.rs"]
 mod sample_list;
 #[path = "ReferenceBases/native.rs"]
 mod reference_bases;
-#[path = "GenotypeSummaries/native.rs"]
+#[path = "GenotypeSummaries.rs"]
 mod genotype_summaries;
 use info_field_annotation::InfoFieldAnnotation;
-#[path = "VariantOverlapAnnotator/native.rs"]
+#[path = "VariantOverlapAnnotator.rs"]
 mod variant_overlap_annotator;
 pub(crate) use variant_overlap_annotator::VariantOverlapAnnotator;
 
-#[path = "flow/FlowAnnotatorBase/native.rs"]
+#[path = "flow/FlowAnnotatorBase.rs"]
 pub(crate) mod flow_annotator_base;
-#[path = "flow/GcContent/native.rs"]
+#[path = "flow/GcContent.rs"]
 mod gc_content;
 #[path = "flow/IndelClassify.rs"]
 mod indel_classify;
@@ -58,7 +59,7 @@ mod indel_length;
 mod genotype_annotation;
 #[path = "AllelePseudoDepth.rs"]
 pub mod allele_pseudo_depth;
-#[path = "AlleleFraction/native.rs"]
+#[path = "AlleleFraction.rs"]
 mod allele_fraction;
 use genotype_annotation::{GenotypeAnnotation, annotateGenotypes};
 
@@ -91,6 +92,7 @@ struct VariantAnnotator {
     singleton: bool,
     chromosomeCounts: bool,
     standard: Vec<StandardInfo>,
+    headerOnly: no_likelihoods::Selection,
     alleleDepths: bool,
     founders: Vec<String>,
     asMQ: crate::as_rms_mapping_quality_native::EmptyLikelihoods,
@@ -177,11 +179,18 @@ impl VariantAnnotator {
         let names = descriptor::variantAnnotationNames(args)?;
         let requested = |key: &str| names.contains(&key);
         let mut standard = Vec::new();
+        let mut headerOnly = no_likelihoods::Selection::default();
         for &name in &names {
             // Preserve the descriptor's order when the joint and standalone
             // commands use the same implementation of an INFO annotation.
             match name {
                 "BaseQualityRankSumTest" => standard.push(StandardInfo::BaseQualityRankSumTest),
+                // This traversal has no reads. RankSumTest.annotate returns
+                // an empty map when both evidence lists are empty, leaving
+                // existing INFO values intact while declaring their headers.
+                "ClippingRankSumTest" | "LikelihoodRankSumTest" if !args.has("input") => {
+                    headerOnly.select(name);
+                }
                 "Coverage" => standard.push(StandardInfo::Coverage),
                 "ExcessHet" => standard.push(StandardInfo::ExcessHet),
                 "FisherStrand" => standard.push(StandardInfo::FisherStrand),
@@ -259,13 +268,14 @@ impl VariantAnnotator {
         Ok(Self {
             deNovo, singleton, chromosomeCounts, alleleDepths,
             needsGenotypeOrCustomAnnotations, asMQ: Default::default(),
-            standard, founders, pedigree, annotations, genotypes,
+            standard, headerOnly, founders, pedigree, annotations, genotypes,
         })
     }
 
     fn onTraversalStart(&self, args: &ParsedArguments, walker: &VariantWalkerBase, context: Option<&ReferenceContext>, overlaps: &VariantOverlapAnnotator) -> HtsResult<VCFHeader> {
         let input = walker.getHeaderForVariants();
         let mut lines = Vec::new();
+        self.headerOnly.getDescriptions(&mut lines)?;
         if self.alleleDepths || !self.standard.is_empty() {
             lines.extend(getVCFAnnotationDescriptionsWithGenotypes(
                 &self.standard, false,

@@ -1,31 +1,29 @@
 //! Sample-only metadata and encounter-order records for posterior tables.
 #![allow(non_snake_case)]
 use crate::{
-    copy_number_formats_utils::readRecords,
-    copy_number_metadata::{Metadata, Type},
+    abstract_record_collection::{readRecords, AbstractRecordCollection},
+    copy_number_metadata::Type,
     failure::HtsResult,
     simple_sample_metadata::SimpleSampleMetadata,
-    variant_walker::native::user,
 };
 use std::{
     fs::File,
-    io::{BufWriter, Write},
+    io::BufWriter,
     path::Path,
 };
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AbstractSampleRecordCollection<T> {
-    metadata: SimpleSampleMetadata,
-    records: Vec<T>,
+    inner: AbstractRecordCollection<SimpleSampleMetadata, T>,
 }
 
 impl<T> AbstractSampleRecordCollection<T> {
     pub(crate) fn intoRecords(self) -> Vec<T> {
-        self.records
+        self.inner.intoRecords()
     }
 
     pub fn new(metadata: SimpleSampleMetadata, records: Vec<T>) -> Self {
-        Self { metadata, records }
+        Self { inner: AbstractRecordCollection::new(metadata, records) }
     }
 
     pub(crate) fn read(
@@ -44,13 +42,13 @@ impl<T> AbstractSampleRecordCollection<T> {
         Type::SAMPLE
     }
     pub fn getMetadata(&self) -> &SimpleSampleMetadata {
-        &self.metadata
+        self.inner.getMetadata()
     }
     pub fn getRecords(&self) -> &[T] {
-        &self.records
+        self.inner.getRecords()
     }
     pub fn size(&self) -> usize {
-        self.records.len()
+        self.inner.size()
     }
 
     pub(crate) fn writeRecords(
@@ -59,14 +57,6 @@ impl<T> AbstractSampleRecordCollection<T> {
         columns: &[&str],
         encode: impl Fn(&T, &mut BufWriter<File>) -> std::io::Result<()>,
     ) -> HtsResult<()> {
-        let mut output = BufWriter::new(File::create(file).map_err(user)?);
-        output
-            .write_all(self.metadata.toHeader().getSAMString().as_bytes())
-            .map_err(user)?;
-        writeln!(output, "{}", columns.join("\t")).map_err(user)?;
-        for record in &self.records {
-            encode(record, &mut output).map_err(user)?;
-        }
-        output.flush().map_err(user)
+        self.inner.write(file, true, columns, encode)
     }
 }

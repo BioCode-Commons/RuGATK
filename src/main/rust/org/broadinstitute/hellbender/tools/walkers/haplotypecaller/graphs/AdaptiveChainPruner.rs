@@ -5,18 +5,7 @@ use crate::{
     base_utils::BASES_COMPARATOR, base_vertex::GraphContext, chain_pruner::ChainPruner,
     failure::HtsResult, kmer::invalid, path::Path,
 };
-#[cfg(not(feature = "htsjdk-jni"))]
 use crate::mutect2_engine_native::{ConstantErrorModel, PileupMath as DigammaCache};
-#[cfg(feature = "htsjdk-jni")]
-use crate::{
-    digamma_cache::DigammaCache, instance_method::invoke, mutect2_engine::ConstantErrorModel,
-    read_threading_graph::ReadThreadingGraph,
-};
-#[cfg(feature = "htsjdk-jni")]
-use jni::{
-    objects::{JObject, JObjectArray},
-    JNIEnv,
-};
 use std::cmp::Ordering;
 
 pub struct AdaptiveChainPruner {
@@ -93,64 +82,7 @@ impl AdaptiveChainPruner {
         }
         best
     }
-    #[cfg(feature = "htsjdk-jni")]
-    fn likelyErrorChains(
-        &self,
-        env: &mut JNIEnv,
-        chains: &[Path],
-        errorRate: f64,
-        cache: &mut DigammaCache,
-    ) -> HtsResult<Vec<bool>> {
-        let graph = chains[0].getGraph();
-        let scores = {
-            let mut model = ConstantErrorModel::new(env, cache, errorRate)?;
-            chains
-                .iter()
-                .map(|c| Self::chainLogOdds(c, &mut model))
-                .collect::<HtsResult<Vec<_>>>()?
-        };
-        env.with_local_frame(32, |env| -> HtsResult<_> {
-            let boxes = BoxIndex::resolve(env)?;
-            let seedable = multimap(env)?;
-            let incoming = multimap(env)?;
-            let outgoing = multimap(env)?;
-            for (i, chain) in chains.iter().enumerate() {
-                let (left, right) = scores[i];
-                let isRef = graph.edgeSet()[chain.getEdges()[0]].weight.isRef();
-                let start = chain.getFirstVertex();
-                let end = chain.getLastVertex();
-                let useIncoming = right >= self.logOddsThreshold || isRef;
-                let useOutgoing = left >= self.logOddsThreshold || isRef;
-                if useIncoming || useOutgoing {
-                    let id = boxes.valueOf(env, i)?;
-                    if useIncoming {
-                        put(env, &incoming, graph, end, &id)?;
-                    }
-                    if useOutgoing {
-                        put(env, &outgoing, graph, start, &id)?;
-                    }
-                }
-                if right >= self.seedingLogOddsThreshold && left >= self.seedingLogOddsThreshold {
-                    // Only the count and key order of seed groups are used.
-                    let startId = boxes.valueOf(env, start)?;
-                    let endId = boxes.valueOf(env, end)?;
-                    put(env, &seedable, graph, start, &startId)?;
-                    put(env, &seedable, graph, end, &endId)?;
-                }
-            }
-            self.grow(chains, seedVertices(env, &seedable)?, |q, v| {
-                for i in get(env, &outgoing, graph, v)? {
-                    q.add(i, scores[i].0)?;
-                }
-                for i in get(env, &incoming, graph, v)? {
-                    q.add(i, scores[i].1)?;
-                }
-                Ok(())
-            })
-        })
-    }
 
-    #[cfg(not(feature = "htsjdk-jni"))]
     fn likelyErrorChains(
         &self,
         _env: &mut GraphContext,
@@ -219,10 +151,8 @@ impl AdaptiveChainPruner {
             }
             Ok(())
         };
-        #[cfg(not(feature = "htsjdk-jni"))]
         let mut trackTies = seeds.len() > 1
             && (chains.len() as i64) > i64::from(self.maxUnprunedVariants) + 1;
-        #[cfg(not(feature = "htsjdk-jni"))]
         let mut ambiguous = false;
         for v in seeds {
             enqueue(&mut queue, v)?;
@@ -231,7 +161,6 @@ impl AdaptiveChainPruner {
         let mut hasOutgoing = vec![false; nVertices];
         let mut variantCount = 0i32;
         while variantCount <= self.maxUnprunedVariants {
-            #[cfg(not(feature = "htsjdk-jni"))]
             if trackTies && queue.hasTiedCandidates(&error)? {
                 ambiguous = true;
                 trackTies = false;
@@ -246,7 +175,6 @@ impl AdaptiveChainPruner {
             if hasOutgoing[start] {
                 variantCount = variantCount.wrapping_add(1);
                 if variantCount > self.maxUnprunedVariants {
-                    #[cfg(not(feature = "htsjdk-jni"))]
                     if ambiguous {
                         return Err(crate::failure::Failure(
                             69,
@@ -305,98 +233,6 @@ impl ChainPruner for AdaptiveChainPruner {
 
 // The pinned Guava implementation supplies iteration order for both vertex
 // keys and their incident chains. Keys are the exact objects used by JGraphT.
-#[cfg(feature = "htsjdk-jni")]
-fn multimap<'j>(env: &mut JNIEnv<'j>) -> HtsResult<JObject<'j>> {
-    Ok(env.call_static_method("org/broadinstitute/hellbender/relocated/com/google/common/collect/ArrayListMultimap","create","()Lorg/broadinstitute/hellbender/relocated/com/google/common/collect/ArrayListMultimap;",&[])?.l()?)
-}
-#[cfg(feature = "htsjdk-jni")]
-use jni::objects::{AutoLocal, JClass, JStaticMethodID};
-#[cfg(feature = "htsjdk-jni")]
-struct BoxIndex<'j> {
-    class: AutoLocal<'j, JClass<'j>>,
-    method: JStaticMethodID,
-}
-#[cfg(feature = "htsjdk-jni")]
-impl<'j> BoxIndex<'j> {
-    fn resolve(env: &mut JNIEnv<'j>) -> HtsResult<Self> {
-        let cls = env.find_class("java/lang/Integer")?;
-        let class = env.auto_local(cls);
-        let method = env.get_static_method_id(&*class, "valueOf", "(I)Ljava/lang/Integer;")?;
-        Ok(Self { class, method })
-    }
-    fn valueOf(&self, env: &mut JNIEnv<'j>, i: usize) -> HtsResult<AutoLocal<'j, JObject<'j>>> {
-        // SAFETY: the retained class owns Integer.valueOf(int). One int in, one reference out.
-        let index = jni::sys::jvalue { i: i as i32 };
-        let obj = unsafe {
-            env.call_static_method_unchecked(
-                &*self.class,
-                self.method,
-                jni::signature::ReturnType::Object,
-                &[index],
-            )?
-        }
-        .l()?;
-        Ok(env.auto_local(obj))
-    }
-}
-#[cfg(feature = "htsjdk-jni")]
-fn put(
-    env: &mut JNIEnv,
-    map: &JObject,
-    g: &ReadThreadingGraph,
-    v: usize,
-    value: &JObject,
-) -> HtsResult<()> {
-    invoke!(
-        env,
-        map,
-        "put",
-        "(Ljava/lang/Object;Ljava/lang/Object;)Z",
-        &[g.vertexSet()[v].key().into(), value.into()]
-    )?
-    .z()?;
-    Ok(())
-}
-#[cfg(feature = "htsjdk-jni")]
-fn get(env: &mut JNIEnv, map: &JObject, g: &ReadThreadingGraph, v: usize) -> HtsResult<Vec<usize>> {
-    let list = invoke!(
-        env,
-        map,
-        "get",
-        "(Ljava/lang/Object;)Ljava/util/List;",
-        &[g.vertexSet()[v].key().into()]
-    )?
-    .l()?;
-    let list = env.auto_local(list);
-    let n = invoke!(env, &*list, "size", "()I", &[])?.i()?;
-    let mut ids = Vec::with_capacity(n as usize);
-    for i in 0..n {
-        ids.push(at(env, &list, i)?);
-    }
-    Ok(ids)
-}
-#[cfg(feature = "htsjdk-jni")]
-fn at(env: &mut JNIEnv, list: &JObject, index: i32) -> HtsResult<usize> {
-    let x = invoke!(env, list, "get", "(I)Ljava/lang/Object;", &[index.into()])?.l()?;
-    let x = env.auto_local(x);
-    Ok(invoke!(env, &*x, "intValue", "()I", &[])?.i()? as usize)
-}
-#[cfg(feature = "htsjdk-jni")]
-fn seedVertices(env: &mut JNIEnv, map: &JObject) -> HtsResult<Vec<usize>> {
-    let asMap = invoke!(env, map, "asMap", "()Ljava/util/Map;", &[])?.l()?;
-    let values = invoke!(env, &asMap, "values", "()Ljava/util/Collection;", &[])?.l()?;
-    let lists =
-        JObjectArray::from(invoke!(env, &values, "toArray", "()[Ljava/lang/Object;", &[])?.l()?);
-    let mut vertices = vec![];
-    for i in 0..env.get_array_length(&lists)? {
-        let group = env.get_object_array_element(&lists, i)?;
-        let group = env.auto_local(group);
-        if invoke!(env, &*group, "size", "()I", &[])?.i()? > 2 {
-            vertices.push(at(env, &group, 0)?);
-        }
-    }
-    Ok(vertices)
-}
 fn compareStarts(x: &Path, y: &Path) -> Ordering {
     let a = x.getGraph().vertexSet()[x.getFirstVertex()].getSequence();
     let b = y.getGraph().vertexSet()[y.getFirstVertex()].getSequence();
@@ -412,7 +248,6 @@ impl ChainQueue<'_, '_> {
     // Guava's seed-key order can depend on JVM identity hashes. It cannot
     // change the result while the queue has a unique best unprocessed chain,
     // or when the traversal finishes without hitting the variant limit.
-    #[cfg(not(feature = "htsjdk-jni"))]
     fn hasTiedCandidates(&self, pending: &[bool]) -> HtsResult<bool> {
         let Some(&(first, _)) = self.heap.first() else { return Ok(false) };
         if !pending[first] {
@@ -421,7 +256,6 @@ impl ChainQueue<'_, '_> {
         Ok(self.tiedDescendant(1, pending)? || self.tiedDescendant(2, pending)?)
     }
 
-    #[cfg(not(feature = "htsjdk-jni"))]
     fn tiedDescendant(&self, i: usize, pending: &[bool]) -> HtsResult<bool> {
         let Some(&entry) = self.heap.get(i) else { return Ok(false) };
         let head = self.heap[0];

@@ -1,49 +1,29 @@
-//! Optional reference specifier parsed from the reference argument.
+//! Optional reference sequence specified by -R or --reference.
 #![allow(non_snake_case)]
 use crate::{
-    command_line_program::{Argument, Cardinality},
-    reference_input_argument_collection::ReferenceInputArgumentCollection,
-    reference_types::HtsResult,
+    failure::HtsResult,
+    reference_input_argument_collection::{referenceSpecifier, ReferenceInputArgumentCollection},
 };
-use jni::{
-    objects::{GlobalRef, JObject},
-    JNIEnv,
-};
+use ruhtsjdk::htsjdk::io::HtsPath;
+use rupicard_barclay::argparser::command_line_argument_parser::ArgumentSpec;
 
-#[allow(non_upper_case_globals)]
-pub(crate) const referenceInputPathSpecifier: Argument = Argument {
-    name: "reference",
-    short: "R",
-    kind: "GATKPath",
-    cardinality: Cardinality::Optional,
-    doc: "Reference sequence",
-};
+pub const REFERENCE: ArgumentSpec<'static> = ArgumentSpec::new("reference", "R", false, false);
 
 #[derive(Default)]
 pub struct OptionalReferenceInputArgumentCollection {
-    referenceInputPathSpecifier: Option<GlobalRef>,
+    referenceInputPathSpecifier: Option<HtsPath>,
 }
 
 impl OptionalReferenceInputArgumentCollection {
-    pub fn new(env: &mut JNIEnv, raw: Option<&str>) -> HtsResult<Self> {
-        Self::with_tag(env, raw, None)
-    }
-    pub fn with_tag(env: &mut JNIEnv, raw: Option<&str>, tag: Option<&str>) -> HtsResult<Self> {
-        let reference = raw
-            .map(|value| {
-                let path=crate::gatk_path::parse(env,referenceInputPathSpecifier.name,value,tag)?;
-                Ok::<_, crate::reference_types::Failure>(env.new_global_ref(path)?)
-            })
-            .transpose()?;
+    pub fn new(raw: Option<&str>) -> HtsResult<Self> {
         Ok(Self {
-            referenceInputPathSpecifier: reference,
+            referenceInputPathSpecifier: referenceSpecifier(raw)?,
         })
     }
 }
+
 impl ReferenceInputArgumentCollection for OptionalReferenceInputArgumentCollection {
-    fn getReferenceSpecifier(&self) -> Option<&JObject<'static>> {
-        self.referenceInputPathSpecifier
-            .as_ref()
-            .map(GlobalRef::as_obj)
+    fn getReferenceSpecifier(&self) -> Option<&HtsPath> {
+        self.referenceInputPathSpecifier.as_ref()
     }
 }

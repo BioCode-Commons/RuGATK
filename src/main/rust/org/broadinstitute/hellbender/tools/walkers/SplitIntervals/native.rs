@@ -5,7 +5,7 @@ use crate::{
     failure::{Failure, HtsResult},
     gatk_tool_native::sequences,
     genome_loc_sorted_set_native::createSetFromSequenceDictionary,
-    queryname_sam::{exception, run_cli},
+    queryname_sam::{exception, run_cli_with_usage},
     read_walker_native::ReadsPathDataSource,
     reference_context_native::ReferenceContext,
     required_interval_argument_collection::resolveIntervals,
@@ -42,6 +42,7 @@ const MODES: &[&str] = &[
     "INTERVAL_COUNT_WITH_DISTRIBUTED_REMAINDER",
 ];
 const OPTIONS: &[Spec<'static>] = &[
+    Spec::new("help", "h", true, true),
     Spec::new("output", "O", false, false).required(),
     Spec::new("scatter-count", "scatter", false, false),
     Spec::new("min-contig-size", "", false, false),
@@ -63,7 +64,7 @@ const OPTIONS: &[Spec<'static>] = &[
     Spec::new("interval-padding", "ip", false, false),
     Spec::new("interval-exclusion-padding", "ixp", false, false),
     Spec::new("interval-merging-rule", "imr", false, false),
-    Spec::new("tmp-dir", "", false, true),
+    Spec::new("tmp-dir", "", false, false).taggable(),
     Spec::new("QUIET", "", true, false),
     Spec::new("verbosity", "", false, false),
     Spec::new("use-jdk-deflater", "jdk-deflater", true, false),
@@ -71,7 +72,7 @@ const OPTIONS: &[Spec<'static>] = &[
 ];
 
 struct SplitIntervals<'a> {
-    outputDir: &'a Path,
+    outputDir: Option<&'a Path>,
     scatterCount: i32,
     minContigSize: i32,
     subdivisionMode: IntervalListScatterMode,
@@ -104,7 +105,7 @@ impl<'a> SplitIntervals<'a> {
             return Err(Failure(1, format!("Argument interval-file-num-digits has a bad value: {numDigits}. minimum allowed value 1")));
         }
         Ok(Self {
-            outputDir: Path::new(args.get("output").expect("required output")),
+            outputDir: args.get("output").filter(|&s| s != "null").map(Path::new),
             scatterCount, minContigSize, subdivisionMode,
             prefix: args.get("interval-file-prefix").unwrap_or(""),
             extension: args.get("extension").unwrap_or("-scattered.interval_list"),
@@ -121,8 +122,14 @@ impl<'a> SplitIntervals<'a> {
         if self.scatterCount < 1 {
             return Err(exception("java.lang.IllegalArgumentException", "scatter-count must be > 0."));
         }
-        if !self.outputDir.exists() && std::fs::create_dir(self.outputDir).is_err() {
-            let path = std::path::absolute(self.outputDir).map_err(internal)?;
+        // An explicit null clears the File. The original checks scatterCount
+        // before invoking exists() on that field.
+        let outputDir = self.outputDir.ok_or_else(|| exception(
+            "java.lang.NullPointerException",
+            r#"Cannot invoke "java.io.File.exists()" because "this.outputDir" is null"#,
+        ))?;
+        if !outputDir.exists() && std::fs::create_dir(outputDir).is_err() {
+            let path = std::path::absolute(outputDir).map_err(internal)?;
             return Err(exception("htsjdk.samtools.util.RuntimeIOException",
                 format!("Unable to create directory: {}", path.display())));
         }
@@ -162,7 +169,7 @@ impl<'a> SplitIntervals<'a> {
         let width = (self.scatterCount - 1).to_string().len().max(self.numDigits as usize);
         for (n, list) in scattered.iter().enumerate() {
             let name = format!("{}{n:0width$}{}", self.prefix, self.extension);
-            let output = self.outputDir.join(name.trim_start_matches('/'));
+            let output = outputDir.join(name.trim_start_matches('/'));
             list.write(output).map_err(|e| exception("htsjdk.samtools.util.RuntimeIOException", e))?;
         }
         Ok(())
@@ -211,5 +218,9 @@ fn execute(args: &ParsedArguments<'_>) -> HtsResult<()> {
 }
 
 pub fn run_os(args: &[impl AsRef<OsStr>]) -> ExitCode {
-    run_cli(args, OPTIONS, |parsed| withVerbosity(parsed.get("verbosity"), || execute(parsed)))
+    run_cli_with_usage(
+        args, OPTIONS, crate::gkl_bgzf::Level::Writer,
+        Some(crate::main_program::ToolUsage::SplitIntervals), |_| Ok(()),
+        |parsed, _, ()| withVerbosity(parsed.get("verbosity"), || execute(parsed)),
+    )
 }

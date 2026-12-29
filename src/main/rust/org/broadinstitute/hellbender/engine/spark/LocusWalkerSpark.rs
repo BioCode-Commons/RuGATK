@@ -27,7 +27,6 @@ pub(crate) struct LocusWalkerSpark {
     workers: usize,
 }
 
-type ReadFilters = for<'a, 'b> fn(&'a ParsedArguments<'b>) -> HtsResult<Vec<Predicate<'a>>>;
 
 impl LocusWalkerSpark {
     pub(crate) fn new(args: &ParsedArguments, readShardSize: i32, workers: usize) -> Self {
@@ -119,7 +118,8 @@ impl LocusWalkerSpark {
         reference: &mut ReferenceContext,
         shards: &[SimpleInterval],
         filters: &mut [Predicate<'_>],
-        getDefaultReadFilters: ReadFilters,
+        getDefaultReadFilters: impl for<'a, 'b> Fn(&'a ParsedArguments<'b>) -> HtsResult<Vec<Predicate<'a>>>
+            + Copy + Send,
         distributedCount: impl Fn() -> T + Sync,
     ) -> HtsResult<Vec<T>> {
         if shards.is_empty() {

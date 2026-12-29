@@ -4,7 +4,6 @@ use crate::recal_datum::DatumError;
 
 /// Sparse keys in the report's typed column order. In particular a quality
 /// is an integer whereas cycles and contexts occupy the same string column.
-#[cfg(feature = "jvm-free")]
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct ReportKey {
     pub(crate) readGroup: Vec<u16>,
@@ -13,7 +12,6 @@ pub(crate) struct ReportKey {
     pub(crate) covariateName: String,
     pub(crate) event: char,
 }
-#[cfg(feature = "jvm-free")]
 pub(crate) type ReportTable = std::collections::BTreeMap<ReportKey, crate::recal_datum::RecalDatum>;
 
 /// A table can refer to genuine externally-owned datum objects, including existing aliases.

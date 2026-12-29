@@ -1,278 +1,177 @@
-//! VariantContextWriter delegation and GATK 4.7.0.0 ShardingVCFWriter.
+//! GATK ShardingVCFWriter. Shard limits apply after interval filtering.
+//! Retain one writer and the installed header, never the records of a shard.
 #![allow(non_snake_case)]
-use crate::{
-    gatk_variant_context_utils, io_utils,
-    reference_types::{Failure, HtsResult},
+
+use ruhtsjdk::htsjdk::{
+    samtools::util::{FileExtensions, RuntimeIOException},
+    tribble::Tribble,
+    variant::{
+        variantcontext::{writer::{OutputType, VariantContextWriter, VariantContextWriterBuilder}, VariantContext},
+        vcf::VCFHeader,
+    },
 };
-use jni::{
-    objects::{GlobalRef, JObject},
-    JNIEnv,
-};
+use std::{io, path::Path};
 
-use crate::java_stack_trace::{AtJavaSite, Site};
+pub(crate) const MAX_VARIANTS_PER_SHARD: &str = "max-variants-per-shard";
+const SHARD_INDEX_PREFIX: &str = ".shard_";
+const SHARD_INDEX_SUFFIX: &str = FileExtensions::COMPRESSED_VCF;
 
-fn site(method: &'static str, line: i32) -> Site {
-    Site::new(
-        "org.broadinstitute.hellbender.utils.variant.writers.ShardingVCFWriter",
-        method,
-        "ShardingVCFWriter.java",
-        line,
-    )
+pub(crate) fn build(
+    mut builder: VariantContextWriterBuilder, path: &Path, limit: i32,
+) -> io::Result<Box<dyn VariantContextWriter>> {
+    if limit == 0 {
+        return builder.build().map_err(|err| ShardingVCFWriter::fileError(
+            err, path.display().to_string(), false,
+        ));
+    }
+    Ok(Box::new(ShardingVCFWriter::new(path, limit, builder)?))
 }
 
-pub trait VariantContextWriter {
-    fn writeHeader(&mut self, env: &mut JNIEnv, header: &JObject) -> HtsResult<()>;
-    fn setHeader(&mut self, env: &mut JNIEnv, header: &JObject) -> HtsResult<()>;
-    fn add(&mut self, env: &mut JNIEnv, variant: &JObject) -> HtsResult<()>;
-    fn close(&mut self, env: &mut JNIEnv) -> HtsResult<()>;
-    #[allow(dead_code)]
-    fn checkError(&self, env: &mut JNIEnv) -> HtsResult<bool>;
-}
-
-impl VariantContextWriter for Box<dyn VariantContextWriter> {
-    fn writeHeader(&mut self, e: &mut JNIEnv, h: &JObject) -> HtsResult<()> {
-        (**self).writeHeader(e, h)
+pub(crate) fn maxVariantsPerShard(value: Option<&str>) -> crate::failure::HtsResult<i32> {
+    use crate::{apply_bqsr_unique_arguments::integer, failure::Failure};
+    let Some(raw) = value else { return Ok(0); };
+    if raw == "null" {
+        return Err(Failure(1, format!(
+            "Illegal argument value: Argument '{MAX_VARIANTS_PER_SHARD}' is not a nullable argument type."
+        )));
     }
-    fn setHeader(&mut self, e: &mut JNIEnv, h: &JObject) -> HtsResult<()> {
-        (**self).setHeader(e, h)
+    let limit = integer(MAX_VARIANTS_PER_SHARD, raw)?;
+    if limit < 0 {
+        return Err(Failure(1, format!(
+            "Argument {MAX_VARIANTS_PER_SHARD} has a bad value: {limit}. minimum allowed value 0"
+        )));
     }
-    fn add(&mut self, e: &mut JNIEnv, v: &JObject) -> HtsResult<()> {
-        (**self).add(e, v)
-    }
-    fn close(&mut self, e: &mut JNIEnv) -> HtsResult<()> {
-        (**self).close(e)
-    }
-    fn checkError(&self, e: &mut JNIEnv) -> HtsResult<bool> {
-        (**self).checkError(e)
-    }
-}
-
-impl VariantContextWriter for GlobalRef {
-    fn writeHeader(&mut self, env: &mut JNIEnv, header: &JObject) -> HtsResult<()> {
-        env.call_method(
-            self.as_obj(),
-            "writeHeader",
-            "(Lhtsjdk/variant/vcf/VCFHeader;)V",
-            &[header.into()],
-        )?;
-        Ok(())
-    }
-    fn setHeader(&mut self, env: &mut JNIEnv, header: &JObject) -> HtsResult<()> {
-        env.call_method(
-            self.as_obj(),
-            "setHeader",
-            "(Lhtsjdk/variant/vcf/VCFHeader;)V",
-            &[header.into()],
-        )?;
-        Ok(())
-    }
-    fn add(&mut self, env: &mut JNIEnv, variant: &JObject) -> HtsResult<()> {
-        env.call_method(
-            self.as_obj(),
-            "add",
-            "(Lhtsjdk/variant/variantcontext/VariantContext;)V",
-            &[variant.into()],
-        )?;
-        Ok(())
-    }
-    fn close(&mut self, env: &mut JNIEnv) -> HtsResult<()> {
-        env.call_method(self.as_obj(), "close", "()V", &[])?;
-        Ok(())
-    }
-    fn checkError(&self, env: &mut JNIEnv) -> HtsResult<bool> {
-        Ok(env
-            .call_method(self.as_obj(), "checkError", "()Z", &[])?
-            .z()?)
-    }
+    Ok(limit)
 }
 
 pub(crate) struct ShardingVCFWriter {
-    writer: GlobalRef,
-    header: Option<GlobalRef>,
+    writer: Box<dyn VariantContextWriter>,
+    header: Option<VCFHeader>,
     maxVariantsPerShard: i32,
-    basePath: GlobalRef,
-    dictionary: GlobalRef,
-    createMD5: bool,
-    options: Vec<&'static str>,
+    basePath: String,
+    builder: VariantContextWriterBuilder,
     shardIndex: i32,
     shardSize: i32,
-    enableWriteHeader: Option<bool>,
+    enableWriteHeader: bool,
 }
 
 impl ShardingVCFWriter {
     pub(crate) fn new(
-        env: &mut JNIEnv,
-        basePath: &JObject,
-        maxVariantsPerShard: i32,
-        dictionary: &JObject,
-        createMD5: bool,
-        options: Vec<&'static str>,
-    ) -> HtsResult<Self> {
-        crate::utils::nonNull(basePath)?;
+        basePath: &Path, maxVariantsPerShard: i32, mut builder: VariantContextWriterBuilder,
+    ) -> io::Result<Self> {
         if maxVariantsPerShard <= 0 {
-            return Err(Failure(
-                3,
-                "java.lang.IllegalArgumentException: maxVariantsPerShard must be positive".into(),
-            ));
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "maxVariantsPerShard must be positive"));
         }
-        let extensions = env
-            .get_static_field(
-                "htsjdk/samtools/util/FileExtensions",
-                "VCF_LIST",
-                "Ljava/util/List;",
-            )?
-            .l()?;
-        let base = io_utils::removeExtension(env, basePath, &extensions)?;
-        let writer = Self::createNewWriter(env, &base, 0, dictionary, createMD5, &options)
-            .at_pending(env, site("<init>", 68))?;
+        let path = basePath.to_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid path"))?;
+        let prefix = FileExtensions::VCF_LIST.iter().find_map(|suffix| path.strip_suffix(*suffix)).unwrap_or(path);
+        let writer = Self::createNewWriter(&mut builder, prefix, 0)?;
         Ok(Self {
-            writer,
-            header: None,
-            maxVariantsPerShard,
-            basePath: env.new_global_ref(base)?,
-            dictionary: env.new_global_ref(dictionary)?,
-            createMD5,
-            options,
-            shardIndex: 0,
-            shardSize: 0,
-            enableWriteHeader: None,
+            writer, header: None, maxVariantsPerShard, basePath: prefix.to_owned(), builder,
+            shardIndex: 0, shardSize: 0, enableWriteHeader: false,
         })
     }
 
+    fn getShardFilename(basePath: &str, shardIndex: i32) -> String {
+        format!("{basePath}{SHARD_INDEX_PREFIX}{shardIndex:05}{SHARD_INDEX_SUFFIX}")
+    }
+
     fn createNewWriter(
-        env: &mut JNIEnv,
-        basePath: &JObject,
-        index: i32,
-        dictionary: &JObject,
-        createMD5: bool,
-        options: &[&str],
-    ) -> HtsResult<GlobalRef> {
-        let name = Self::getShardFilename(env, basePath, index)?;
-        let strings = env.new_object_array(0, "java/lang/String", JObject::null())?;
-        let path = env
-            .call_static_method(
-                "java/nio/file/Paths",
-                "get",
-                "(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;",
-                &[(&name).into(), (&strings).into()],
-            )?
-            .l()?;
-        let writer =
-            gatk_variant_context_utils::createVCFWriter(env, &path, dictionary, createMD5, options)
-                .at_pending(env, site("createNewWriter", 103))?;
-        Ok(env.new_global_ref(writer)?)
+        builder: &mut VariantContextWriterBuilder, basePath: &str, index: i32,
+    ) -> io::Result<Box<dyn VariantContextWriter>> {
+        let file = Self::getShardFilename(basePath, index);
+        builder.setOutputPath(&file)?.build().map_err(|err| Self::fileError(err, file, false))
     }
 
-    fn getShardFilename<'j>(
-        env: &mut JNIEnv<'j>,
-        basePath: &JObject,
-        index: i32,
-    ) -> HtsResult<JObject<'j>> {
-        let args = env.new_object_array(4, "java/lang/Object", JObject::null())?;
-        let prefix = env.new_string(".shard_")?;
-        let number = env
-            .call_static_method(
-                "java/lang/Integer",
-                "valueOf",
-                "(I)Ljava/lang/Integer;",
-                &[index.into()],
-            )?
-            .l()?;
-        let suffix = env
-            .get_static_field(
-                "htsjdk/samtools/util/FileExtensions",
-                "COMPRESSED_VCF",
-                "Ljava/lang/String;",
-            )?
-            .l()?;
-        for (i, arg) in [basePath, &prefix, &number, &suffix]
-            .into_iter()
-            .enumerate()
-        {
-            env.set_object_array_element(&args, i as i32, arg)?;
+    // HTSJDK wraps a stream or a tabix error when closing the writer. An MD5
+    // error propagates before index creation, with the stream's own filename.
+    pub(crate) fn fileError(err: io::Error, file: String, closing: bool) -> io::Error {
+        let Some(outer) = err.get_ref().and_then(|e| e.downcast_ref::<RuntimeIOException>()) else {
+            return err;
+        };
+        let nested = outer.getCause().and_then(|e| e.downcast_ref::<io::Error>())
+            .and_then(|e| e.get_ref()).and_then(|e| e.downcast_ref::<RuntimeIOException>());
+        let runtime = nested.unwrap_or(outer);
+        // BGZF.close promotes an underlying IOException to RuntimeIOException.
+        // Text and BCF streams let IndexingVariantContextWriter wrap it.
+        let blocked = closing && matches!(
+            VariantContextWriterBuilder::determineOutputTypeFromFile(&file),
+            Ok(OutputType::BLOCK_COMPRESSED_VCF),
+        );
+        let mut message = if blocked { runtime } else { outer }.toString();
+        if let Some(cause) = runtime.getCause().and_then(|e| e.downcast_ref::<io::Error>()) {
+            let path = if !closing {
+                file
+            } else if nested.is_some() {
+                format!("{file}{}", FileExtensions::MD5)
+            } else {
+                let index = if blocked {
+                    Tribble::tabixIndexPath(file)
+                } else {
+                    Tribble::indexPath(file)
+                };
+                let Ok(index) = index else { return io::Error::other(message); };
+                index.display().to_string()
+            };
+            let class = match cause.kind() {
+                io::ErrorKind::NotFound => "java.nio.file.NoSuchFileException",
+                io::ErrorKind::PermissionDenied => "java.nio.file.AccessDeniedException",
+                io::ErrorKind::IsADirectory | io::ErrorKind::NotADirectory | io::ErrorKind::ReadOnlyFilesystem =>
+                    "java.nio.file.FileSystemException",
+                _ => return io::Error::other(message),
+            };
+            message.push_str(&format!("\nCaused by: {class}: {path}"));
+            if class == "java.nio.file.FileSystemException" {
+                let os = cause.to_string();
+                let reason = os.split_once(" (os error ").map_or(os.as_str(), |v| v.0);
+                message.push_str(": ");
+                message.push_str(reason);
+            }
         }
-        let pattern = env.new_string("%s%s%05d%s")?;
-        Ok(env
-            .call_static_method(
-                "java/lang/String",
-                "format",
-                "(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;",
-                &[(&pattern).into(), (&args).into()],
-            )?
-            .l()?)
+        io::Error::new(err.kind(), message)
     }
 
-    fn createNextShard(&mut self, env: &mut JNIEnv) -> HtsResult<()> {
-        self.writer
-            .close(env)
-            .at_pending(env, site("createNextShard", 75))?;
+    fn createNextShard(&mut self) -> io::Result<()> {
+        self.close()?;
         self.shardIndex = self.shardIndex.wrapping_add(1);
         self.shardSize = 0;
-        self.writer = Self::createNewWriter(
-            env,
-            self.basePath.as_obj(),
-            self.shardIndex,
-            self.dictionary.as_obj(),
-            self.createMD5,
-            &self.options,
-        )
-        .at_pending(env, site("createNextShard", 78))?;
-        self.initializeShardHeader(env)
-            .at_pending(env, site("createNextShard", 80))
+        self.writer = Self::createNewWriter(&mut self.builder, &self.basePath, self.shardIndex)?;
+        self.initializeShardHeader()
     }
 
-    fn initializeShardHeader(&mut self, env: &mut JNIEnv) -> HtsResult<()> {
-        let header=self.header.as_ref().ok_or_else(|| Failure(3,"java.lang.IllegalArgumentException: Attempted to create new shard before header has been set".into()))?;
-        match self.enableWriteHeader {
-            Some(true) => self.writer.writeHeader(env, header.as_obj()),
-            Some(false) => self.writer.setHeader(env, header.as_obj()),
-            None => Ok(()),
-        }
+    fn initializeShardHeader(&mut self) -> io::Result<()> {
+        let header = self.header.as_ref().ok_or_else(||
+            io::Error::other("Attempted to create new shard before header has been set"))?;
+        if self.enableWriteHeader { self.writer.writeHeader(header) } else { self.writer.setHeader(header) }
     }
 
-    fn assignHeader(&mut self, env: &mut JNIEnv, header: &JObject, write: bool) -> HtsResult<()> {
-        if self.header.is_some() {
-            return Err(Failure(
-                3,
-                "java.lang.IllegalStateException: Cannot redefine header".into(),
-            ));
-        }
-        self.header = if header.is_null() {
-            None
-        } else {
-            Some(env.new_global_ref(header)?)
-        };
-        self.enableWriteHeader = Some(write);
-        if write {
-            self.writer.writeHeader(env, header)
-        } else {
-            self.writer.setHeader(env, header)
-        }
+    fn installHeader(&mut self, header: &VCFHeader, write: bool) -> io::Result<()> {
+        if self.header.is_some() { return Err(io::Error::other("Cannot redefine header")); }
+        self.header = Some(header.clone());
+        self.enableWriteHeader = write;
+        self.initializeShardHeader()
     }
 }
 
 impl VariantContextWriter for ShardingVCFWriter {
-    fn writeHeader(&mut self, env: &mut JNIEnv, header: &JObject) -> HtsResult<()> {
-        self.assignHeader(env, header, true)
+    fn setHeader(&mut self, header: &VCFHeader) -> io::Result<()> {
+        self.installHeader(header, false)
     }
-    fn setHeader(&mut self, env: &mut JNIEnv, header: &JObject) -> HtsResult<()> {
-        self.assignHeader(env, header, false)
+
+    fn writeHeader(&mut self, header: &VCFHeader) -> io::Result<()> {
+        self.installHeader(header, true)
     }
-    fn add(&mut self, env: &mut JNIEnv, variant: &JObject) -> HtsResult<()> {
-        if self.shardSize.wrapping_add(1) > self.maxVariantsPerShard {
-            self.createNextShard(env)
-                .at_pending(env, site("add", 167))?;
-        }
-        self.writer
-            .add(env, variant)
-            .at_pending(env, site("add", 169))?;
+
+    fn close(&mut self) -> io::Result<()> {
+        self.writer.close().map_err(|err| Self::fileError(
+            err, Self::getShardFilename(&self.basePath, self.shardIndex), true,
+        ))
+    }
+    fn checkError(&self) -> bool { self.writer.checkError() }
+
+    fn add(&mut self, vc: VariantContext) -> io::Result<()> {
+        if self.shardSize.wrapping_add(1) > self.maxVariantsPerShard { self.createNextShard()?; }
+        self.writer.add(vc)?;
         self.shardSize = self.shardSize.wrapping_add(1);
         Ok(())
-    }
-    fn close(&mut self, env: &mut JNIEnv) -> HtsResult<()> {
-        self.writer.close(env).at_pending(env, site("close", 151))
-    }
-    fn checkError(&self, env: &mut JNIEnv) -> HtsResult<bool> {
-        self.writer.checkError(env)
     }
 }

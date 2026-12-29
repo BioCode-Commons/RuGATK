@@ -1,6 +1,5 @@
 //! Update the quality-score and optional tables in GATK offset/event/covariate order.
 #![allow(non_snake_case)]
-#[cfg(feature = "jvm-free")]
 #[path = "BaseRecalibrationEngine/native.rs"]
 pub(crate) mod native;
 use crate::{

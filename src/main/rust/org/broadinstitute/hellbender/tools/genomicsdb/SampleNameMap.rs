@@ -1,334 +1,196 @@
-//! SampleNameMap from GATK 4.7.0.0. Keep the actual SortedMap<String, URI>
-//! consumed by GenomicsDB so ordering and mutations follow java.util.TreeMap.
+//! Sample-to-file mappings for the native local-file importer.
+//! Keep the original path spellings until the consumer requests a filesystem path.
 #![allow(non_snake_case)]
-use crate::{
-    io_utils,
-    java_stack_trace::{CallerScope, Site},
-    reference_types::{exception_if, text, Failure, HtsResult},
-};
-use jni::{
-    objects::{GlobalRef, JObject, JString},
-    JNIEnv,
+
+use crate::{failure::HtsResult, gatk_path::GATKPath};
+use std::{
+    cmp::Ordering,
+    collections::HashMap,
+    fs, io,
+    path::{Path, PathBuf},
 };
 
+#[derive(Default)]
 pub struct SampleNameMap {
-    sampleNameToVcfPath: GlobalRef,
-    sampleNameToVcfIndexPath: GlobalRef,
+    sampleNameToVcfPath: HashMap<String, String>,
+    sampleNameToVcfIndexPath: HashMap<String, String>,
 }
 
-fn site(method: &'static str, line: i32) -> Site {
-    Site::new(
-        "org.broadinstitute.hellbender.tools.genomicsdb.SampleNameMap",
-        method,
-        "SampleNameMap.java",
-        line,
-    )
+fn invalid(reason: impl std::fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, format!("Bad input: {reason}"))
 }
 
-fn bad_input(reason: String, location: Site) -> Failure {
-    let mut frames = vec![location];
-    frames.extend(CallerScope::frames());
-    Failure(2, format!("Bad input: {reason}")).with_java_trace(
-        "org.broadinstitute.hellbender.exceptions.UserException$BadInput",
-        &frames,
-    )
-}
-
-// Java String.trim() removes only units <= U+0020, including control characters.
 fn trim(value: &str) -> &str {
-    value.trim_matches(|c: char| c <= '\u{20}')
+    value.trim_matches(|c: char| c <= ' ')
 }
 
-fn put(
-    env: &mut JNIEnv,
-    map: &JObject,
-    sample: &JString,
-    uri: &JObject,
-) -> HtsResult<Option<String>> {
-    let previous = env
-        .call_method(
-            map,
-            "put",
-            "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
-            &[sample.into(), uri.into()],
-        )?
-        .l()?;
-    if previous.is_null() {
-        Ok(None)
-    } else {
-        Ok(Some(text(env, &previous, "toString")?))
-    }
+fn sampleNameIsLegal(name: &str) -> bool {
+    !name.is_empty() && trim(name) == name
 }
 
-fn uri<'j>(env: &mut JNIEnv<'j>, raw: &str) -> HtsResult<JObject<'j>> {
-    let value = env.new_string(raw)?;
-    match env.new_object("java/net/URI", "(Ljava/lang/String;)V", &[(&value).into()]) {
-        Ok(obj) => Ok(obj),
-        Err(error) => {
-            let Some(cause) = exception_if(env, "java/net/URISyntaxException")? else {
-                return Err(error.into());
-            };
-            let mut frames = vec![site("loadSampleNameMapFile", 153)];
-            frames.extend(CallerScope::frames());
-            Err(Failure(
-                2,
-                format!("Malformed URI: {}", text(env, &cause, "toString")?),
-            )
-            .with_java_trace(
-                "org.broadinstitute.hellbender.exceptions.UserException",
-                &frames,
-            ))
-        }
-    }
+// TreeMap compares UTF-16 code units. Sorting once at handoff keeps the
+// importer's sample and batch order identical regardless of input row order.
+fn compareNames(left: &str, right: &str) -> Ordering {
+    left.encode_utf16().cmp(right.encode_utf16())
 }
 
 impl SampleNameMap {
-    pub(crate) fn indexMap(&self) -> &JObject<'static> {
-        self.sampleNameToVcfIndexPath.as_obj()
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    pub fn new(env: &mut JNIEnv) -> HtsResult<Self> {
-        let mut map = || -> HtsResult<GlobalRef> {
-            let object = env.new_object("java/util/TreeMap", "()V", &[])?;
-            Ok(env.new_global_ref(object)?)
-        };
-        Ok(Self {
-            sampleNameToVcfPath: map()?,
-            sampleNameToVcfIndexPath: map()?,
-        })
+    /// Preserve Files.readAllLines error precedence and CR, LF and CRLF behavior.
+    /// The importer checks each path after insertion and before the next row.
+    pub fn loadSampleNameMapFile(
+        path: &Path,
+        mut check: impl FnMut(&str, Option<&str>) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        Self::loadWithSample(path, |_, file, index| check(file, index))
     }
 
-    /// SampleNameMap(Path)
-    pub fn from_path(env: &mut JNIEnv, path: &JObject) -> HtsResult<Self> {
-        let _scope = CallerScope::enter(&[site("<init>", 79)]);
-        Self::from_path_checked(env, path, false)
-    }
-
-    /// SampleNameMap(Path, boolean)
-    pub fn from_path_checked(env: &mut JNIEnv, path: &JObject, check: bool) -> HtsResult<Self> {
-        let result = Self::new(env)?;
-        let _scope = CallerScope::enter(&[site("<init>", 104)]);
-        result.loadSampleNameMapFile(env, path, check)?;
-        Ok(result)
-    }
-
-    fn loadSampleNameMapFile(
-        &self,
-        env: &mut JNIEnv,
-        path: &JObject,
-        check: bool,
-    ) -> HtsResult<()> {
-        let load = |line| site("loadSampleNameMapFile", line);
-        let lines = match env.call_static_method(
-            "java/nio/file/Files",
-            "readAllLines",
-            "(Ljava/nio/file/Path;)Ljava/util/List;",
-            &[path.into()],
-        ) {
-            Ok(list) => list.l()?,
-            Err(error) => {
-                let Some(cause) = exception_if(env, "java/io/IOException")? else {
-                    return Err(error.into());
-                };
-                let absolute = env
-                    .call_method(path, "toAbsolutePath", "()Ljava/nio/file/Path;", &[])?
-                    .l()?;
-                let uri = env
-                    .call_method(absolute, "toUri", "()Ljava/net/URI;", &[])?
-                    .l()?;
-                let name = text(env, &uri, "toString")?;
-                return Err(crate::user_exception::file_error(env,
-                    "org/broadinstitute/hellbender/exceptions/UserException$CouldNotReadInputFile",
-                    format!("Couldn't read file {name}. Error was: exception while reading sample->filename mapping file"),
-                    &cause, load(109), load(157),
-                )?);
-            }
-        };
-        let count = env.call_method(&lines, "size", "()I", &[])?.i()?;
-        if count == 0 {
-            return Err(bad_input(
-                "At least 1 sample is required but none were found in the sample mapping file"
-                    .into(),
-                load(111),
-            ));
+    // Keep the original name for diagnostics until all raw paths and
+    // duplicates have been validated. Decode file URIs only for local I/O.
+    pub(crate) fn loadWithSample(
+        path: &Path,
+        mut check: impl FnMut(&str, &str, Option<&str>) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        use ruhtsjdk::htsjdk::io::{HtsPath, IOPath};
+        let text = fs::read_to_string(path).map_err(|cause| {
+            let name = path.to_str().and_then(|s| HtsPath::new(s).ok())
+                .map(|p| p.getURI().to_owned()).unwrap_or_else(|| path.display().to_string());
+            io::Error::new(cause.kind(), format!(
+                "Couldn't read file {name}. Error was: exception while reading sample->filename mapping file"
+            ))
+        })?;
+        if text.is_empty() {
+            return Err(invalid("At least 1 sample is required but none were found in the sample mapping file"));
         }
-        for i in 0..count {
-            env.with_local_frame(48, |env| -> HtsResult<()> {
-                let object = env.call_method(&lines,"get","(I)Ljava/lang/Object;", &[i.into()])?.l()?;
-                let line: String = env.get_string(&JString::from(object))?.into();
-                // Unlike split_terminator, split retains trailing empty columns.
-                let fields: Vec<_> = line.split('\t').collect();
-                if !matches!(fields.len(), 2 | 3) {
-                    return Err(bad_input(format!("Sample name map file must have 2 or 3 fields per line in the format:\nSample\tFile\nor:\nSample\tFile\tIndex\nbut found line: \"{line}\" with {} fields", fields.len()),load(117)));
+        let mut map = Self::new();
+        let mut remaining = text.as_str();
+        while !remaining.is_empty() {
+            let line = match remaining.find(['\r', '\n']) {
+                Some(end) => {
+                    let (line, rest) = remaining.split_at(end);
+                    remaining = rest.strip_prefix("\r\n").unwrap_or(&rest[1..]);
+                    line
                 }
-                let sample = fields[0];
-                let path = trim(fields[1]);
-                if !Self::sampleNameIsLegal(Some(sample)) || path.is_empty() {
-                    return Err(bad_input(format!("Sample name map file must have lines in the format:\nSample\tFile\nor:\nSample\tFile\tIndex\n but found line: '{line}'\nValid sample names must be non-empty strings that cannot begin or end with whitespace and valid file names must be non-empty and not all whitespace"),load(121)));
-                }
-                let index = fields.get(2).map(|v| trim(v));
-                if index == Some("") {
-                    return Err(bad_input(format!("Found a line in the sample name map file with an empty or all-whitespace value for the index:\n\"{line}\""),load(131)));
-                }
-                let key = env.new_string(sample)?;
-                let vcf_uri = uri(env, path)?;
-                if let Some(existing) = put(env, self.sampleNameToVcfPath.as_obj(), &key, &vcf_uri)? {
-                    return Err(bad_input(format!("Found two mappings for the same sample: {sample}\n{path}\n{existing}"), load(138)));
-                }
-                if let Some(index) = index {
-                    let index_uri = uri(env, index)?;
-                    if let Some(existing) = put(env, self.sampleNameToVcfIndexPath.as_obj(), &key, &index_uri)? {
-                        return Err(bad_input(format!("Found two indices for the same sample: {sample}\n{index}\n{existing}"), load(144)));
-                    }
-                }
-                if check {
-                    let _scope = CallerScope::enter(&[load(149)]);
-                    let file = io_utils::getPath(env, path)?;
-                    let index = match index {
-                        Some(index) => io_utils::getPath(env, index)?,
-                        None => JObject::null(),
-                    };
-                    crate::gatk_genomicsdb_utils::assertVariantFileIsCompressedAndIndexed(env, &file, &index)?;
-                }
-                Ok(())
-            })?;
+                None => std::mem::take(&mut remaining),
+            };
+            // split retains trailing empty columns, like String.split("\\t", -1).
+            let mut fields = line.split('\t');
+            let sample = fields.next().unwrap_or_default();
+            let file = fields.next();
+            let index = fields.next().map(trim);
+            if file.is_none() || fields.next().is_some() {
+                return Err(invalid(format!(
+                    "Sample name map file must have 2 or 3 fields per line in the format:\nSample\tFile\nor:\nSample\tFile\tIndex\nbut found line: \"{line}\" with {} fields",
+                    line.split('\t').count()
+                )));
+            }
+            let file = trim(file.unwrap_or_default());
+            if !sampleNameIsLegal(sample) || file.is_empty() {
+                return Err(invalid(format!(
+                    "Sample name map file must have lines in the format:\nSample\tFile\nor:\nSample\tFile\tIndex\n but found line: '{line}'\nValid sample names must be non-empty strings that cannot begin or end with whitespace and valid file names must be non-empty and not all whitespace"
+                )));
+            }
+            if index == Some("") {
+                return Err(invalid(format!(
+                    "Found a line in the sample name map file with an empty or all-whitespace value for the index:\n\"{line}\""
+                )));
+            }
+            map.insert(sample, file, index, true)?;
+            check(sample, file, index)?;
+        }
+        Ok(map)
+    }
+
+    pub fn addSample(&mut self, sample: &str, file: &str) -> io::Result<()> {
+        self.addSampleWithIndex(sample, file, None)
+    }
+
+    pub fn addSampleWithIndex(
+        &mut self,
+        sample: &str,
+        file: &str,
+        index: Option<&str>,
+    ) -> io::Result<()> {
+        if !sampleNameIsLegal(sample) || file.is_empty() {
+            return Err(invalid(format!(
+                "Sample name {sample} is not legal. Sample names must be non-empty and not contain leading or trailing whitespace"
+            )));
+        }
+        self.insert(sample, file, index, false)
+    }
+
+    fn insert(
+        &mut self,
+        sample: &str,
+        file: &str,
+        index: Option<&str>,
+        from_map: bool,
+    ) -> io::Result<()> {
+        if let Some(previous) = self.sampleNameToVcfPath.insert(sample.into(), file.into()) {
+            let message = if from_map {
+                format!("Found two mappings for the same sample: {sample}\n{file}\n{previous}")
+            } else {
+                format!("Duplicate sample: {sample}. Sample was found in both {file} and {previous}.")
+            };
+            return Err(invalid(message));
+        }
+        // A second index for a name also duplicates its required file above.
+        if let Some(index) = index {
+            self.sampleNameToVcfIndexPath.insert(sample.into(), index.into());
         }
         Ok(())
     }
 
-    fn sampleNameIsLegal(sample: Option<&str>) -> bool {
-        sample.is_some_and(|s| !s.is_empty() && trim(s) == s)
+    pub fn getVCFForSample(&self, sample: &str) -> Option<&str> {
+        self.sampleNameToVcfPath.get(sample).map(String::as_str)
     }
 
-    /// addSample(String, URI)
-    pub fn addSample(
-        &mut self,
-        env: &mut JNIEnv,
-        sample: Option<&str>,
-        path: &JObject,
-    ) -> HtsResult<()> {
-        let _scope = CallerScope::enter(&[site("addSample", 181)]);
-        self.addSampleWithIndex(env, sample, path, &JObject::null())
+    pub fn getVCFIndexForSample(&self, sample: &str) -> Option<&str> {
+        self.sampleNameToVcfIndexPath.get(sample).map(String::as_str)
     }
 
-    /// addSample(String, URI, URI)
-    pub fn addSampleWithIndex(
-        &mut self,
-        env: &mut JNIEnv,
-        sample: Option<&str>,
-        path: &JObject,
-        index: &JObject,
-    ) -> HtsResult<()> {
-        let add = |line| site("addSample", line);
-        if !Self::sampleNameIsLegal(sample) {
-            return Err(bad_input(format!("Sample name {} is not legal. Sample names must be non-empty and not contain leading or trailing whitespace",sample.unwrap_or("null")),add(193)));
-        }
-        let sample = sample.expect("validated sample name");
-        if path.is_null() {
-            return Err(bad_input(
-                format!("VCF path for sample {sample} was null"),
-                add(196),
-            ));
-        }
-        env.with_local_frame(8, |env| -> HtsResult<()> {
-            let key = env.new_string(sample)?;
-            // put first: a duplicate replaces the previous URI before BadInput is thrown.
-            if let Some(previous) = put(env, self.sampleNameToVcfPath.as_obj(), &key, path)? {
-                return Err(bad_input(format!("Duplicate sample: {sample}. Sample was found in both {} and {previous}.",text(env,path,"toString")?),add(201)));
-            }
-            if !index.is_null() {
-                if let Some(previous) = put(env, self.sampleNameToVcfIndexPath.as_obj(), &key, index)? {
-                    return Err(bad_input(format!("For sample {sample}, attempted to specify multiple indices: {} and {previous}", text(env,index,"toString")?),add(208)));
-                }
-            }
-            Ok(())
-        })
+    pub fn getVCFForSampleAsPath(&self, sample: &str) -> HtsResult<Option<PathBuf>> {
+        self.getVCFForSample(sample).map(resolve).transpose()
     }
 
-    pub fn getSampleNameToVcfPath(&self) -> &JObject<'static> {
-        self.sampleNameToVcfPath.as_obj()
+    pub fn getVCFIndexForSampleAsPath(&self, sample: &str) -> HtsResult<Option<PathBuf>> {
+        self.getVCFIndexForSample(sample).map(resolve).transpose()
     }
 
-    fn lookup<'j>(
-        env: &mut JNIEnv<'j>,
-        map: &JObject,
-        sample: &str,
-        as_path: bool,
-    ) -> HtsResult<JObject<'j>> {
-        env.with_local_frame_returning_local(16, |env| {
-            let key = env.new_string(sample)?;
-            let uri = env
-                .call_method(
-                    map,
-                    "get",
-                    "(Ljava/lang/Object;)Ljava/lang/Object;",
-                    &[(&key).into()],
-                )?
-                .l()?;
-            if !as_path || uri.is_null() {
-                return Ok(uri);
-            }
-            let value = text(env, &uri, "toString")?;
-            io_utils::getPath(env, &value)
-        })
+    pub fn getNumSamples(&self) -> usize {
+        self.sampleNameToVcfPath.len()
     }
 
-    pub fn getVCFForSample<'j>(
-        &self,
-        env: &mut JNIEnv<'j>,
-        sample: &str,
-    ) -> HtsResult<JObject<'j>> {
-        Self::lookup(env, self.sampleNameToVcfPath.as_obj(), sample, false)
+    pub fn indicesSpecified(&self) -> bool {
+        !self.sampleNameToVcfIndexPath.is_empty()
     }
-    pub fn getVCFForSampleAsPath<'j>(
-        &self,
-        env: &mut JNIEnv<'j>,
-        sample: &str,
-    ) -> HtsResult<JObject<'j>> {
-        Self::lookup(env, self.sampleNameToVcfPath.as_obj(), sample, true)
+
+    pub fn getSampleNamesInSortedOrder(&self) -> Vec<&str> {
+        let mut names: Vec<_> = self.sampleNameToVcfPath.keys().map(String::as_str).collect();
+        names.sort_unstable_by(|a, b| compareNames(a, b));
+        names
     }
-    pub fn getVCFIndexForSample<'j>(
-        &self,
-        env: &mut JNIEnv<'j>,
-        sample: &str,
-    ) -> HtsResult<JObject<'j>> {
-        Self::lookup(env, self.sampleNameToVcfIndexPath.as_obj(), sample, false)
+
+    pub fn getSampleNameToVcfPath(&self) -> Vec<(&str, &str)> {
+        let mut entries: Vec<_> = self
+            .sampleNameToVcfPath
+            .iter()
+            .map(|(name, path)| (name.as_str(), path.as_str()))
+            .collect();
+        entries.sort_unstable_by(|a, b| compareNames(a.0, b.0));
+        entries
     }
-    pub fn getVCFIndexForSampleAsPath<'j>(
-        &self,
-        env: &mut JNIEnv<'j>,
-        sample: &str,
-    ) -> HtsResult<JObject<'j>> {
-        Self::lookup(env, self.sampleNameToVcfIndexPath.as_obj(), sample, true)
+
+    pub(crate) fn intoSortedPaths(self) -> (Vec<(String, String)>, HashMap<String, String>) {
+        let mut entries: Vec<_> = self.sampleNameToVcfPath.into_iter().collect();
+        entries.sort_unstable_by(|a, b| compareNames(&a.0, &b.0));
+        (entries, self.sampleNameToVcfIndexPath)
     }
-    pub fn getNumSamples(&self, env: &mut JNIEnv) -> HtsResult<i32> {
-        Ok(env
-            .call_method(self.sampleNameToVcfPath.as_obj(), "size", "()I", &[])?
-            .i()?)
-    }
-    pub fn getSampleNamesInSortedOrder<'j>(&self, env: &mut JNIEnv<'j>) -> HtsResult<JObject<'j>> {
-        let keys = env
-            .call_method(
-                self.sampleNameToVcfPath.as_obj(),
-                "keySet",
-                "()Ljava/util/Set;",
-                &[],
-            )?
-            .l()?;
-        Ok(env.new_object(
-            "java/util/ArrayList",
-            "(Ljava/util/Collection;)V",
-            &[(&keys).into()],
-        )?)
-    }
-    pub fn indicesSpecified(&self, env: &mut JNIEnv) -> HtsResult<bool> {
-        Ok(!env
-            .call_method(
-                self.sampleNameToVcfIndexPath.as_obj(),
-                "isEmpty",
-                "()Z",
-                &[],
-            )?
-            .z()?)
-    }
+}
+
+fn resolve(raw: &str) -> HtsResult<PathBuf> {
+    Ok(GATKPath::new(raw)?.toPath()?.to_owned())
 }

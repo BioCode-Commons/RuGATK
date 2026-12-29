@@ -6,8 +6,6 @@ use crate::{
     failure::HtsResult,
     kmer::bounds,
 };
-#[cfg(feature = "htsjdk-jni")]
-use jni::objects::JObject;
 use std::{
     fmt,
     ops::{Deref, DerefMut},
@@ -46,13 +44,8 @@ impl MultiDeBruijnVertex {
             self.identity.hash
         }
     }
-    #[cfg(not(feature = "htsjdk-jni"))]
     pub(crate) fn key(&self) -> u64 {
         self.identity.key
-    }
-    #[cfg(feature = "htsjdk-jni")]
-    pub(crate) fn key(&self) -> &JObject<'static> {
-        self.identity.object()
     }
     pub fn addRead(&self, _name: &str) {} // KEEP_TRACK_OF_READS is false in 4.7.0.0.
     pub fn getKmerSize(&self) -> i32 {

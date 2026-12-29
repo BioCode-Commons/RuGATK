@@ -1,80 +1,53 @@
-//! OptionalTextOutputArgumentCollection.print(Object) overwrites the supplied output.
-use crate::java_stack_trace::{CallerScope, Site};
-use crate::reference_types::{hts_path, nio, text, Failure, HtsResult};
-use jni::{objects::JObject, JNIEnv};
+//! Optional text output shared by read, reference and variant counters.
+#![allow(non_snake_case)]
+use crate::failure::{Failure, HtsResult};
+use crate::gatk_path::GATKPath;
+use rupicard_barclay::argparser::command_line_argument_parser::{ArgumentSpec, ParsedArguments};
+use std::fmt::Display;
 
-pub(crate) fn print(env: &mut JNIEnv, raw: Option<&str>, value: &str) -> HtsResult<()> {
-    print_with_caller(env, raw, value, None)
+pub const OUTPUT: ArgumentSpec<'static> = ArgumentSpec::new("output", "O", false, false);
+
+#[derive(Default)]
+pub struct OptionalTextOutputArgumentCollection<'a> {
+    output: Option<&'a str>,
+    bound: Option<GATKPath<'a>>,
 }
 
-pub(crate) fn print_on_traversal_success(
-    env: &mut JNIEnv,
-    raw: Option<&str>,
-    value: &str,
-    caller: Site,
-) -> HtsResult<()> {
-    print_with_caller(env, raw, value, Some(caller))
-}
-
-fn print_with_caller(
-    env: &mut JNIEnv,
-    raw: Option<&str>,
-    value: &str,
-    caller: Option<Site>,
-) -> HtsResult<()> {
-    let Some(raw) = raw else { return Ok(()) };
-    let hts = hts_path(env, raw)?;
-    let path = nio(env, &hts)?;
-    let string = env.new_string(value)?;
-    let bytes = env.call_method(&string, "getBytes", "()[B", &[])?.l()?;
-    let options = env.new_object_array(0, "java/nio/file/OpenOption", JObject::null())?;
-    match env.call_static_method(
-        "java/nio/file/Files",
-        "write",
-        "(Ljava/nio/file/Path;[B[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
-        &[(&path).into(), (&bytes).into(), (&options).into()],
-    ) {
-        Ok(_) => Ok(()),
-        Err(jni::errors::Error::JavaException) => {
-            let err = env.exception_occurred()?;
-            env.exception_clear()?;
-            if env.is_instance_of(&err, "java/io/IOException")? {
-                let message = text(env, &hts, "toString")?;
-                if let Some(site) = caller {
-                    return Err(output_failure(env, &err, message, site)?);
-                }
-                return Err(Failure(2, message));
-            }
-            Err(Failure(3, text(env, &err, "toString")?))
-        }
-        Err(error) => Err(error.into()),
+impl<'a> OptionalTextOutputArgumentCollection<'a> {
+    pub fn new(output: Option<&'a str>) -> Self {
+        Self { output, bound: None }
     }
-}
 
-/// Retain the original Files.write exception, including its JVM-specific
-/// provider frames, when the user requests a full diagnostic.
-fn output_failure(
-    env: &mut JNIEnv,
-    cause: &JObject,
-    message: String,
-    caller: Site,
-) -> HtsResult<Failure> {
-    let print = |line| Site::new(
-        "org.broadinstitute.hellbender.cmdline.argumentcollections.OptionalTextOutputArgumentCollection",
-        "print",
-        "OptionalTextOutputArgumentCollection.java",
-        line,
-    );
-    let _scope = CallerScope::enter(&[
-        Site::new("org.broadinstitute.hellbender.engine.GATKTool", "doWork", "GATKTool.java", 1130),
-        caller,
-    ]);
-    crate::user_exception::file_error(
-        env,
-        "org/broadinstitute/hellbender/exceptions/UserException$CouldNotCreateOutputFile",
-        message,
-        cause,
-        print(62),
-        print(64),
-    )
+    /// Bind the tagged value at argument conversion. Filesystem access still
+    /// occurs on traversal success, when the command has a result to write.
+    pub fn fromArguments(args: &'a ParsedArguments<'_>) -> HtsResult<Self> {
+        Ok(Self {
+            output: crate::queryname_sam::scalarGATKPath(args, OUTPUT.name),
+            bound: GATKPath::fromArguments(args, OUTPUT.name)?,
+        })
+    }
+
+    pub fn getOutputPath(&self) -> Option<&'a str> {
+        self.output
+    }
+
+    /// Each call replaces the previous contents.
+    /// Preserve the original argument spelling for output failures.
+    pub fn print(&self, value: impl Display) -> HtsResult<()> {
+        let Some(raw) = self.getOutputPath() else { return Ok(()) };
+        let unbound;
+        let spec = match &self.bound {
+            Some(path) => path,
+            None => {
+                unbound = GATKPath::new(raw)?;
+                &unbound
+            }
+        };
+        let path = spec.toPath()?;
+        std::fs::write(path, value.to_string()).map_err(|_| Failure(2, spec.to_string()))
+    }
+
+    pub fn println(&self, value: impl Display) -> HtsResult<()> {
+        self.print(format_args!("{value}\n"))
+    }
 }

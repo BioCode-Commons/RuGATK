@@ -144,9 +144,7 @@ impl GenotypeAnnotation for AllelePseudoDepth {
     }
 }
 
-#[cfg(not(feature = "htsjdk-jni"))]
 pub use evidence::{SampleLikelihoods, Scale};
-#[cfg(not(feature = "htsjdk-jni"))]
 mod evidence {
     use super::AllelePseudoDepth;
     use crate::{

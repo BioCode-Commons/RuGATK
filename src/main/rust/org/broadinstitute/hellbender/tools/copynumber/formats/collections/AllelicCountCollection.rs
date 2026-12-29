@@ -1,116 +1,128 @@
-//! In-memory allele counts with the sample metadata of their collector.
+//! Native SAM-prefixed allelic-count records for the allele-fraction model.
 #![allow(non_snake_case)]
 use crate::{
-    abstract_locatable_collection::sortRecords, allelic_count::AllelicCount,
-    reference_types::HtsResult, sample_locatable_metadata::SampleLocatableMetadata,
+    allelic_count::AllelicCount,
+    copy_number_argument_validation_utils::illegalArgument,
+    copy_number_formats_utils::{integer, readRecords, validateLocatables},
+    copy_number_metadata::Metadata,
+    failure::{Failure, HtsResult},
+    locatable_metadata::LocatableMetadata,
+    nucleotide::Nucleotide,
+    simple_interval::SimpleInterval,
+    simple_sample_locatable_metadata::SimpleSampleLocatableMetadata,
+    variant_walker::native::user,
 };
-use jni::JNIEnv;
-use std::sync::Arc;
+use ruhtsjdk::htsjdk::samtools::util::{Interval, OverlapDetector};
+use std::{
+    fs::File,
+    io::{BufWriter, Write},
+    path::Path,
+    sync::Arc,
+};
 
-pub struct AllelicCountCollection<M> {
-    metadata: Arc<M>,
+#[derive(Clone, Debug)]
+pub struct AllelicCountCollection {
+    metadata: SimpleSampleLocatableMetadata,
     records: Vec<AllelicCount>,
 }
-impl<M: SampleLocatableMetadata> AllelicCountCollection<M> {
-    pub fn new(env: &mut JNIEnv, metadata: Arc<M>, records: &[AllelicCount]) -> HtsResult<Self> {
-        let records = sortRecords(env, records, metadata.getSequenceDictionary())?;
+
+impl AllelicCountCollection {
+    pub const COLUMNS: [&'static str; 6] = [
+        "CONTIG",
+        "POSITION",
+        "REF_COUNT",
+        "ALT_COUNT",
+        "REF_NUCLEOTIDE",
+        "ALT_NUCLEOTIDE",
+    ];
+
+    pub fn new(
+        metadata: SimpleSampleLocatableMetadata,
+        mut records: Vec<AllelicCount>,
+    ) -> HtsResult<Self> {
+        let dictionary = metadata.getSequenceDictionary();
+        records.sort_by_key(|r| {
+            (
+                dictionary.getSequenceIndex(r.getContig()),
+                r.getStart(),
+                r.getEnd(),
+            )
+        });
+        validateLocatables(&records, dictionary)?;
         Ok(Self { metadata, records })
     }
-    pub fn size(&self) -> usize {
-        self.records.len()
+
+    pub fn fromFile(file: &Path) -> HtsResult<Self> {
+        let (header, sample, records) = readRecords(file, true, &Self::COLUMNS, |row, indices| {
+            let contig = row[indices[0]];
+            let position = integer(row[indices[1]])?;
+            let refReads = integer(row[indices[2]])?;
+            let altReads = integer(row[indices[3]])?;
+            let nucleotide = |s: &str| {
+                s.encode_utf16().next().map(Nucleotide::decodeChar)
+                .ok_or_else(|| Failure(3, "java.lang.StringIndexOutOfBoundsException: String index out of range: 0".into()))
+            };
+            let reference = nucleotide(row[indices[4]])?;
+            let alternate = nucleotide(row[indices[5]])?;
+            let point = SimpleInterval::new(Some(contig), position, position)
+                .map_err(|e| Failure(3, e.to_string()))?;
+            AllelicCount::new(
+                Some(Arc::new(point)),
+                refReads,
+                altReads,
+                Some(reference),
+                Some(alternate),
+            )
+            .map_err(illegalArgument)
+        })?;
+        validateLocatables(&records, header.getSequenceDictionary())?;
+        let metadata = SimpleSampleLocatableMetadata::fromParts(
+            sample.expect("validated single-sample table"),
+            header.getSequenceDictionary().clone(),
+        );
+        Ok(Self { metadata, records })
     }
-    pub fn getMetadata(&self) -> &M {
+
+    pub fn getMetadata(&self) -> &SimpleSampleLocatableMetadata {
         &self.metadata
     }
     pub fn getRecords(&self) -> &[AllelicCount] {
         &self.records
     }
-    pub(crate) fn intoRecords(self) -> Vec<AllelicCount> {
-        self.records
+    pub fn size(&self) -> usize {
+        self.records.len()
     }
-}
 
-use crate::{
-    abstract_locatable_collection::prepareRecords, abstract_record_collection,
-    copy_number_argument_validation_utils::illegalArgument, data_line::DataLine,
-    nucleotide::Nucleotide, reference_types::Failure, simple_interval::SimpleInterval,
-    simple_sample_locatable_metadata::SimpleSampleLocatableMetadata, table_reader::DataRow,
-};
-use jni::objects::JObject;
+    // Use row indices as detector keys. Validated point records are unique
+    // and their original order is already the reference dictionary order.
+    pub fn getOverlapDetector(&self) -> HtsResult<OverlapDetector<usize>> {
+        let mut detector = OverlapDetector::new(0, 0);
+        for (i, count) in self.records.iter().enumerate() {
+            let interval = Interval::new(count.getContig(), count.getStart(), count.getEnd());
+            detector.addLhs(i, &interval).map_err(user)?;
+        }
+        Ok(detector)
+    }
 
-const COLUMNS: &[&str] = &[
-    "CONTIG",
-    "POSITION",
-    "REF_COUNT",
-    "ALT_COUNT",
-    "REF_NUCLEOTIDE",
-    "ALT_NUCLEOTIDE",
-];
-
-fn decode(env: &mut JNIEnv, row: DataRow) -> HtsResult<AllelicCount> {
-    let contig = row.get_enum("CONTIG")?;
-    let position = row.getInt_enum(env, "POSITION")?;
-    let refReadCount = row.getInt_enum(env, "REF_COUNT")?;
-    let altReadCount = row.getInt_enum(env, "ALT_COUNT")?;
-    let base = |column: &str| -> HtsResult<Nucleotide> {
-        let value = row.get(column)?;
-        let first = value.encode_utf16().next().ok_or_else(|| {
-            Failure(
-                3,
-                "java.lang.StringIndexOutOfBoundsException: String index out of range: 0".into(),
+    pub fn write(&self, path: &Path) -> HtsResult<()> {
+        let mut writer = BufWriter::new(File::create(path).map_err(user)?);
+        writer
+            .write_all(self.metadata.toHeader().getSAMString().as_bytes())
+            .map_err(user)?;
+        writeln!(writer, "{}", Self::COLUMNS.join("\t")).map_err(user)?;
+        for count in &self.records {
+            writeln!(
+                writer,
+                "{}\t{}\t{}\t{}\t{:?}\t{:?}",
+                count.getContig(),
+                count.getEnd(),
+                count.getRefReadCount(),
+                count.getAltReadCount(),
+                count.getRefNucleotide(),
+                count.getAltNucleotide()
             )
-        })?;
-        Ok(Nucleotide::decodeChar(first))
-    };
-    let refNucleotide = base("REF_NUCLEOTIDE")?;
-    let altNucleotide = base("ALT_NUCLEOTIDE")?;
-    let interval = SimpleInterval::new(Some(contig), position, position)
-        .map_err(|e| Failure(3, e.to_string()))?;
-    AllelicCount::new(
-        Some(Arc::new(interval)),
-        refReadCount,
-        altReadCount,
-        Some(refNucleotide),
-        Some(altNucleotide),
-    )
-    .map_err(illegalArgument)
-}
-
-fn encode(record: &AllelicCount, line: &mut DataLine) -> HtsResult<()> {
-    line.set("CONTIG", record.getContig().to_owned())?;
-    line.set_long("POSITION", record.getEnd().into())?;
-    line.set_long("REF_COUNT", record.getRefReadCount().into())?;
-    line.set_long("ALT_COUNT", record.getAltReadCount().into())?;
-    line.set(
-        "REF_NUCLEOTIDE",
-        record.getRefNucleotide().encodeAsString().to_owned(),
-    )?;
-    line.set(
-        "ALT_NUCLEOTIDE",
-        record.getAltNucleotide().encodeAsString().to_owned(),
-    )
-}
-
-impl AllelicCountCollection<SimpleSampleLocatableMetadata> {
-    pub fn fromFile(env: &mut JNIEnv, file: &JObject) -> HtsResult<Self> {
-        use crate::java_stack_trace::Site;
-        let callers = |line| {
-            [
-            Site::new("org.broadinstitute.hellbender.tools.copynumber.formats.collections.AbstractLocatableCollection","<init>","AbstractLocatableCollection.java",line),
-            Site::new("org.broadinstitute.hellbender.tools.copynumber.formats.collections.AbstractSampleLocatableCollection","<init>","AbstractSampleLocatableCollection.java",44),
-            Site::new("org.broadinstitute.hellbender.tools.copynumber.formats.collections.AllelicCountCollection","<init>","AllelicCountCollection.java",58),
-        ]
-        };
-        let (metadata, mut records) = abstract_record_collection::read(env, file, COLUMNS, decode)
-            .map_err(|e| abstract_record_collection::propagate(e, &callers(58)))?;
-        prepareRecords(env, &mut records, metadata.getSequenceDictionary(), false)
-            .map_err(|e| abstract_record_collection::propagate(e, &callers(59)))?;
-        Ok(Self {
-            metadata: Arc::new(metadata),
-            records,
-        })
-    }
-    pub fn write(&self, env: &mut JNIEnv, file: &JObject) -> HtsResult<()> {
-        abstract_record_collection::write(env, file, &self.metadata, &self.records, COLUMNS, encode)
+            .map_err(user)?;
+        }
+        writer.flush().map_err(user)
     }
 }

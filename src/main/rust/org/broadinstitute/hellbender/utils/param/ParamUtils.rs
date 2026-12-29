@@ -3,7 +3,8 @@
 //! two positive checks. The module is not instantiable (private constructor).
 #![allow(non_snake_case)]
 
-use crate::failure::{DetailedFailure, Failure, HtsResult};
+use crate::failure::{Failure, HtsResult};
+use crate::gatk_exception::GATKException;
 use rupicard_jdk::java::{
     lang::{double, j_str::JStr},
     util::formatter::DoubleFormat,
@@ -95,11 +96,7 @@ pub fn log2(val: f64) -> f64 {
 
 fn io_failure(error: io::Error) -> Failure {
     // The upstream reader uses the same "write" message as the two writers.
-    DetailedFailure(
-        3,
-        "org.broadinstitute.hellbender.exceptions.GATKException: Cannot write to file.".into(),
-        Some(error.to_string()),
-    )
+    GATKException::with_cause("Cannot write to file.", error)
 }
 
 fn write_file(

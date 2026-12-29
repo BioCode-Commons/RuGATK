@@ -53,6 +53,22 @@ pub fn validateDictionariesWithOptions(
     requireSuperset: bool,
     checkContigOrdering: bool,
 ) -> HtsResult<()> {
+    validateAndClassifyDictionaries(
+        name1, dict1, name2, dict2, requireSuperset, checkContigOrdering,
+    )
+    .map(|_| ())
+}
+
+/// Reuse the comparison made during validation when selecting the dictionary
+/// whose sequence indices can be sent directly to a reader.
+pub(crate) fn validateAndClassifyDictionaries(
+    name1: &str,
+    dict1: &[Record],
+    name2: &str,
+    dict2: &[Record],
+    requireSuperset: bool,
+    checkContigOrdering: bool,
+) -> HtsResult<SequenceDictionaryCompatibility> {
     use SequenceDictionaryCompatibility::*;
     let names = |dict: &[Record]| getContigNamesList(dict).join(", ");
     let comparison = compare(dict1, dict2, checkContigOrdering);
@@ -70,8 +86,8 @@ pub fn validateDictionariesWithOptions(
                  \n  {name} contigs = [{}]", names(dict)
             )));
         }
-        Comparison::Status(IDENTICAL | SUPERSET) => return Ok(()),
-        Comparison::Status(COMMON_SUBSET) if !requireSuperset => return Ok(()),
+        Comparison::Status(status @ (IDENTICAL | SUPERSET)) => return Ok(status),
+        Comparison::Status(COMMON_SUBSET) if !requireSuperset => return Ok(COMMON_SUBSET),
         Comparison::Status(COMMON_SUBSET) => {
             // Only the error path needs a reverse lookup for the missing names.
             let present: HashSet<_> = dict1.iter().map(|(k, _)| k.as_str()).collect();

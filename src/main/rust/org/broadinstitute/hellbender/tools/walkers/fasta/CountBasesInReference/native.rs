@@ -6,18 +6,19 @@ use crate::{
     failure::{Failure, HtsResult},
     genome_loc_sorted_set_native::createSetFromSequenceDictionary,
     main_program::ToolUsage,
+    optional_text_output_argument_collection::{OptionalTextOutputArgumentCollection, OUTPUT},
     queryname_sam::{run_with_usage, scalarGATKPath},
     reference_walker_native::{traverseWithIntervals, ReferenceWalker},
     required_interval_argument_collection::ReadIntervalOptions,
-    variant_walker::native::{report, user},
+    variant_walker::native::report,
 };
-use ruhtsjdk::htsjdk::io::{HtsPath, IOPath};
 use rupicard_barclay::argparser::command_line_argument_parser::ArgumentSpec as Spec;
 use std::{ffi::OsStr, process::ExitCode};
 
 const OPTIONS: &[Spec<'static>] = &[
+    Spec::new("help", "h", true, true),
     Spec::new("reference", "R", false, false).taggable(),
-    Spec::new("output", "O", false, false).taggable(),
+    OUTPUT.taggable(),
     Spec::new("intervals", "L", false, true).suppress_file_expansion(),
     Spec::new("exclude-intervals", "XL", false, true).suppress_file_expansion(),
     Spec::new("interval-set-rule", "isr", false, false),
@@ -39,12 +40,7 @@ impl ReferenceWalker for CountBasesInReference<'_> {
 
     fn onTraversalSuccess(&mut self) -> HtsResult<()> {
         let text = self.counts_text();
-        if let Some(path) = self.output {
-            // OptionalTextOutputArgumentCollection.print truncates the file
-            // before writing. Only print to stdout once this write succeeds.
-            let output = HtsPath::new(path).map_err(user)?;
-            std::fs::write(output.toPath().map_err(user)?, &text).map_err(|_| user(path))?;
-        }
+        self.output.print(&text)?;
         print!("{text}");
         Ok(())
     }
@@ -69,7 +65,7 @@ fn instanceMain(args: &[impl AsRef<OsStr>]) -> HtsResult<()> {
             let path = parsed.get("reference").expect("validated reference");
             let mut tool = CountBasesInReference {
                 baseCounts: [0; 256],
-                output: scalarGATKPath(parsed, "output"),
+                output: OptionalTextOutputArgumentCollection::fromArguments(parsed)?,
             };
             traverseWithIntervals(path, &mut tool, |dictionary| {
                 if parsed.values("intervals").is_empty() && parsed.values("exclude-intervals").is_empty() {

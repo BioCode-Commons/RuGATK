@@ -286,7 +286,7 @@ impl<F: MultiFeature> MultiFeatureWalker<F> {
 /// MultiFeatureWalker's traversal has a different contract from MultiVariantWalker.
 /// Retain the original header per source, do not merge equal-position variants,
 /// and use the end coordinate when ordering tied starts.
-#[cfg(all(feature = "preview-file-tools", not(feature = "htsjdk-jni")))]
+#[cfg(feature = "preview-file-tools")]
 pub(crate) mod variants {
     use super::{betterDictionary, DictSource, Dictionary, Key, MergingIterator};
     use crate::{

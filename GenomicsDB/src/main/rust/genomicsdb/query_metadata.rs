@@ -31,7 +31,11 @@ fn invalid(message: impl Into<String>) -> io::Error {
 
 fn read_mapping(path: &Path) -> io::Result<Value> {
     let bytes = fs::read(path)?;
-    serde_json::from_slice(&bytes).map_err(|e| invalid(format!("{}: {e}", path.display())))
+    parse_mapping(path, &bytes)
+}
+
+fn parse_mapping(path: &Path, bytes: &[u8]) -> io::Result<Value> {
+    serde_json::from_slice(bytes).map_err(|e| invalid(format!("{}: {e}", path.display())))
 }
 
 fn entries<'a>(map: &'a Value, key: &str) -> io::Result<&'a [Value]> {
@@ -176,6 +180,71 @@ fn read_template<'a>(template: &'a str, header: &mut String) -> io::Result<HashS
     Ok(contigs)
 }
 
+#[derive(Default)]
+struct WorkspaceFiles {
+    vid: Option<Vec<u8>>,
+    callset: Option<Vec<u8>>,
+    template: Option<String>,
+}
+
+impl WorkspaceFiles {
+    // Compare in parse order. Once a file changes the normal parser must
+    // validate that file before any later input is touched. Retain the bytes
+    // already read so a change cannot make us reopen the same file twice.
+    fn matches(&mut self, workspace: &Path, prior: &Self) -> io::Result<bool> {
+        self.vid = Some(fs::read(workspace.join("vidmap.json"))?);
+        if self.vid != prior.vid {
+            return Ok(false);
+        }
+        self.callset = Some(fs::read(workspace.join("callset.json"))?);
+        if self.callset != prior.callset {
+            return Ok(false);
+        }
+        self.template = Some(fs::read_to_string(workspace.join("vcfheader.vcf"))?);
+        Ok(self.template == prior.template)
+    }
+
+    fn mapping(slot: &mut Option<Vec<u8>>, path: &Path) -> io::Result<Value> {
+        if slot.is_none() {
+            *slot = Some(fs::read(path)?);
+        }
+        parse_mapping(path, slot.as_deref().expect("mapping loaded"))
+    }
+}
+
+/// One traversal, one partition. No persistent or cross-reader state.
+/// Reuse parsed mappings only after byte comparison, never by mtime alone.
+#[derive(Default)]
+pub struct QueryMetadataCache {
+    previous: Option<(WorkspaceFiles, QueryMetadata)>,
+}
+
+impl QueryMetadataCache {
+    pub(super) fn load(
+        &mut self, workspace: &Path, array_name: &str, contig: &str,
+    ) -> io::Result<&QueryMetadata> {
+        let mut files = WorkspaceFiles::default();
+        let unchanged = match &self.previous {
+            Some((prior, meta)) if meta.workspace == workspace
+                && meta.array_name == array_name && meta.contig == contig =>
+            {
+                files.matches(workspace, prior)?
+            }
+            _ => false,
+        };
+        if unchanged {
+            let (_, meta) = self.previous.as_mut().expect("matched partition");
+            // A new batch may have appeared without a mapping change.
+            meta.batch_ends = check_row_range(&workspace.join(array_name), meta.samples)?;
+        } else {
+            self.previous = None;
+            let parsed = parse_query_metadata(workspace, array_name, contig, Some(&mut files))?;
+            self.previous = Some((files, parsed));
+        }
+        Ok(&self.previous.as_ref().expect("loaded partition").1)
+    }
+}
+
 /// Read the three files emitted by GenomicsDBImport for a local, single
 /// partition query over all samples. No source gVCFs are needed at query time.
 pub(super) fn read_query_metadata(
@@ -183,7 +252,20 @@ pub(super) fn read_query_metadata(
     array_name: &str,
     contig: &str,
 ) -> io::Result<QueryMetadata> {
-    let vid = read_mapping(&workspace.join("vidmap.json"))?;
+    parse_query_metadata(workspace, array_name, contig, None)
+}
+
+fn parse_query_metadata(
+    workspace: &Path,
+    array_name: &str,
+    contig: &str,
+    mut files: Option<&mut WorkspaceFiles>,
+) -> io::Result<QueryMetadata> {
+    let vid_path = workspace.join("vidmap.json");
+    let vid = match files.as_deref_mut() {
+        Some(f) => WorkspaceFiles::mapping(&mut f.vid, &vid_path)?,
+        None => read_mapping(&vid_path)?,
+    };
     let fields = entries(&vid, "fields")?;
     for (key, expected) in [("GT", "PP"), ("AD", "R"), ("PL", "G")] {
         let f = fields
@@ -201,12 +283,23 @@ pub(super) fn read_query_metadata(
             ));
         }
     }
-    let mapping = read_mapping(&workspace.join("callset.json"))?;
+    let callset_path = workspace.join("callset.json");
+    let mapping = match files.as_deref_mut() {
+        Some(f) => WorkspaceFiles::mapping(&mut f.callset, &callset_path)?,
+        None => read_mapping(&callset_path)?,
+    };
     let rows = parse_callsets(&mapping)?;
-    let template = fs::read_to_string(workspace.join("vcfheader.vcf"))?;
+    let template = match files.as_deref_mut().and_then(|f| f.template.take()) {
+        Some(template) => template,
+        None => fs::read_to_string(workspace.join("vcfheader.vcf"))?,
+    };
     let mut header = String::with_capacity(template.len() + PASS.len());
     let present = read_template(&template, &mut header)?;
     let (contig_offset, contig_length) = parse_contigs(&vid, contig, &present, &mut header)?;
+    drop(present);
+    if let Some(f) = files {
+        f.template = Some(template);
+    }
     header.push_str(COLUMNS);
     header.push_str("\tFORMAT");
     for sample in &rows {

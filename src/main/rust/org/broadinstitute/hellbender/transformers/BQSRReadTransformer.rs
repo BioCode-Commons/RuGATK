@@ -22,7 +22,6 @@ pub fn getBoundedIntegerQual(quality: f64) -> i8 {
     rounded.clamp(1, 93) as i8
 }
 
-#[cfg(feature = "jvm-free")]
 mod local {
     use super::{getBoundedIntegerQual, hierarchicalBayesianQualityEstimate};
     use crate::{
@@ -239,5 +238,4 @@ mod local {
         }
     }
 }
-#[cfg(feature = "jvm-free")]
 pub(crate) use local::BQSRReadTransformer;

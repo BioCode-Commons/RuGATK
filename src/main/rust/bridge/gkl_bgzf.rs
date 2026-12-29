@@ -2,8 +2,6 @@
 //! Only the writer chooses the block boundary. A copied BGZF member
 //! must never be unpacked and re-encoded merely to change its level.
 
-#![cfg_attr(feature = "htsjdk-jni", allow(dead_code))]
-
 /// GATKConfig.samjdk_compression_level and the packaged GATK launcher.
 pub(crate) const SAMJDK_COMPRESSION_LEVEL: i32 = 2;
 
@@ -16,7 +14,7 @@ pub(crate) enum Level {
 }
 
 /// Install the encoder once for the entire operation, including writer close.
-/// HTSJDK 5 uses the JAR's native libdeflate when GKL is disabled.
+/// Match HTSJDK 5's raw libdeflate calls when GKL is disabled.
 /// Builds without a given codec keep RuHTSJDK's own writer for that case.
 pub(crate) fn with_compression<T>(mode: Level, use_jdk: bool, body: impl FnOnce() -> T) -> T {
     #[cfg(feature = "gkl-bgzf")]

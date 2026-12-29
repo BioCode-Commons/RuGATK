@@ -5,17 +5,18 @@ use super::{
     genotype_annotation::{annotateGenotypesWith, GenotypeAnnotation},
     genotype_summaries::GenotypeSummaries, info_field_annotation::{Fields, InfoFieldAnnotation},
     reference_bases::ReferenceBases, sample_list::SampleList,
-    internal, Builder, HtsResult, Line, ReferenceContext, VariantAnnotation, VC,
+    internal, unique_alt_read_count, Builder, HtsResult, Line, ReferenceContext, VariantAnnotation, VC,
 };
 use crate::{
     gatk_vcf_constants::{
-        BASE_QUAL_HISTOGRAM_KEY, CLIPPING_RANK_SUM_KEY, LIKELIHOOD_RANK_SUM_KEY, N_COUNT_KEY,
-        AS_UNIQUE_ALT_READ_SET_COUNT_KEY, ORIGINAL_CONTIG_MISMATCH_KEY,
+        BASE_QUAL_HISTOGRAM_KEY, N_COUNT_KEY,
+        ORIGINAL_CONTIG_MISMATCH_KEY,
     },
     gatk_vcf_header_lines_native::getInfoLine,
     possible_de_novo::PossibleDeNovo,
     queryname_sam::exception,
     transmitted_singleton,
+    variant_annotator_engine_native::{clipping_rank_sum_test, likelihood_rank_sum_test},
 };
 use ruhtsjdk::htsjdk::variant::vcf::{VCFConstants, VCFStandardHeaderLines};
 
@@ -74,10 +75,10 @@ impl Selection {
 
     pub(crate) fn getDescriptions(self, lines: &mut Vec<Line>) -> HtsResult<()> {
         if self.histogram { lines.push(getInfoLine(BASE_QUAL_HISTOGRAM_KEY)?.into()); }
-        if self.clippingRankSum { lines.push(getInfoLine(CLIPPING_RANK_SUM_KEY)?.into()); }
+        if self.clippingRankSum { lines.push(getInfoLine(clipping_rank_sum_test::getKeyNames()[0])?.into()); }
         if self.countNs { lines.push(getInfoLine(N_COUNT_KEY)?.into()); }
         if self.summaries { lines.extend(GenotypeSummaries::default().getDescriptions()?); }
-        if self.likelihoodRankSum { lines.push(getInfoLine(LIKELIHOOD_RANK_SUM_KEY)?.into()); }
+        if self.likelihoodRankSum { lines.push(getInfoLine(likelihood_rank_sum_test::getKeyNames()[0])?.into()); }
         if self.mappingQualityZero {
             lines.push(VCFStandardHeaderLines::getInfoLine(VCFConstants::MAPPING_QUALITY_ZERO_KEY)
                 .map_err(internal)?.clone().into());
@@ -91,7 +92,7 @@ impl Selection {
         if self.transmittedSingleton {
             for key in transmitted_singleton::getKeyNames() { lines.push(getInfoLine(key)?.into()); }
         }
-        if self.uniqueAltReadCount { lines.push(getInfoLine(AS_UNIQUE_ALT_READ_SET_COUNT_KEY)?.into()); }
+        if self.uniqueAltReadCount { lines.push(getInfoLine(unique_alt_read_count::getKeyNames()[0])?.into()); }
         if self.alleleFraction { lines.extend(AlleleFraction.getDescriptions()?); }
         if self.pseudoDepth { lines.extend(AllelePseudoDepth::headerLines()?); }
         Ok(())
@@ -143,15 +144,7 @@ impl NoLikelihoods {
         }
         if self.selected.samples { SampleList.annotate(None, &vc, &mut self.fields)?; }
         if self.selected.uniqueAltReadCount {
-            // UniqueAltReadCount dereferences the null likelihoods within
-            // its per-ALT lambda. An empty list instead encodes as "".
-            if !vc.getAlternateAlleles().is_empty() {
-                return Err(exception("java.lang.NullPointerException", concat!(
-                    "Cannot invoke \"org.broadinstitute.hellbender.utils.genotyper.",
-                    "AlleleLikelihoods.bestAllelesBreakingTies()\" because \"likelihoods\" is null"
-                )));
-            }
-            self.fields.push((AS_UNIQUE_ALT_READ_SET_COUNT_KEY, String::new().into()));
+            unique_alt_read_count::annotateWithoutLikelihoods(&vc, &mut self.fields)?;
         }
         if self.fields.is_empty() { return Ok(vc); }
         let mut builder = Builder::fromOwnedVariant(vc);

@@ -1,6 +1,6 @@
 //! The three standard GATK variant predicates.
 use crate::variant_filter::VariantFilter;
-use jni::{errors::Result, objects::JObject, JNIEnv};
+use ruhtsjdk::htsjdk::variant::variantcontext::VariantContext;
 #[derive(Clone, Copy)]
 pub enum VariantFilterLibrary {
     AllowAllVariantsVariantFilter,
@@ -22,17 +22,12 @@ impl VariantFilterLibrary {
     }
 }
 impl VariantFilter for VariantFilterLibrary {
-    fn test(&self, env: &mut JNIEnv, vc: &JObject) -> Result<bool> {
-        let method = match self {
-            Self::AllowAllVariantsVariantFilter => return Ok(true),
-            Self::NotSymbolicOrSVVariantFilter => "isSymbolicOrSV",
-            Self::PassesFiltersVariantFilter => "isFiltered",
-        };
-        if vc.is_null() {
-            let message=format!("Cannot invoke \"htsjdk.variant.variantcontext.VariantContext.{method}()\" because \"variant\" is null");
-            env.throw_new("java/lang/NullPointerException", message)?;
-            return Err(jni::errors::Error::JavaException);
+    #[inline]
+    fn test(&self, vc: &VariantContext) -> bool {
+        match self {
+            Self::AllowAllVariantsVariantFilter => true,
+            Self::NotSymbolicOrSVVariantFilter => !vc.isSymbolicOrSV(),
+            Self::PassesFiltersVariantFilter => !vc.isFiltered(),
         }
-        Ok(!env.call_method(vc, method, "()Z", &[])?.z()?)
     }
 }

@@ -1,28 +1,27 @@
 //! Common SAM-prefixed table reader and ordered, single-sample record storage.
 #![allow(non_snake_case)]
 use crate::{
+    abstract_record_collection::AbstractRecordCollection,
     copy_number_formats_utils::{readTable, validateLocatables},
-    copy_number_metadata::Metadata,
+    copy_number_metadata::Type,
     failure::HtsResult,
-    locatable_metadata::LocatableMetadata,
+    sample_locatable_metadata::SampleLocatableMetadata,
     simple_interval::{Locatable, SimpleInterval},
     simple_sample_locatable_metadata::SimpleSampleLocatableMetadata,
-    variant_walker::native::user,
 };
 use std::{
     fs::File,
-    io::{BufWriter, Write},
+    io::BufWriter,
     path::Path,
 };
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct AbstractSampleLocatableCollection<T> {
-    metadata: SimpleSampleLocatableMetadata,
-    records: Vec<T>,
+pub struct AbstractSampleLocatableCollection<T, M: SampleLocatableMetadata = SimpleSampleLocatableMetadata> {
+    inner: AbstractRecordCollection<M, T>,
 }
 
-impl<T: Locatable> AbstractSampleLocatableCollection<T> {
-    pub fn new(metadata: SimpleSampleLocatableMetadata, mut records: Vec<T>) -> HtsResult<Self> {
+impl<T: Locatable, M: SampleLocatableMetadata> AbstractSampleLocatableCollection<T, M> {
+    pub fn new(metadata: M, mut records: Vec<T>) -> HtsResult<Self> {
         let dict = metadata.getSequenceDictionary();
         records.sort_by_key(|r| {
             (
@@ -32,9 +31,36 @@ impl<T: Locatable> AbstractSampleLocatableCollection<T> {
             )
         });
         validateLocatables(&records, dict)?;
-        Ok(Self { metadata, records })
+        Ok(Self { inner: AbstractRecordCollection::new(metadata, records) })
     }
 
+    pub fn getMetadataType(&self) -> Type {
+        Type::SAMPLE_LOCATABLE
+    }
+
+    pub fn getMetadata(&self) -> &M {
+        self.inner.getMetadata()
+    }
+    pub fn getRecords(&self) -> &[T] {
+        self.inner.getRecords()
+    }
+    pub fn size(&self) -> usize {
+        self.inner.size()
+    }
+
+    pub(crate) fn writeRecords(
+        &self,
+        path: &Path,
+        samHeader: bool,
+        columns: &[&str],
+        encode: impl Fn(&T, &mut BufWriter<File>) -> std::io::Result<()>,
+    ) -> HtsResult<()> {
+        self.inner.write(path, samHeader, columns, encode)
+    }
+}
+
+// Reading a SAM header constructs the concrete metadata used by existing tables.
+impl<T: Locatable> AbstractSampleLocatableCollection<T> {
     pub(crate) fn read<const N: usize>(
         path: &Path,
         columns: [&str; N],
@@ -45,36 +71,6 @@ impl<T: Locatable> AbstractSampleLocatableCollection<T> {
             sample.expect("validated single-sample table"),
             header.getSequenceDictionary().clone(),
         );
-        Ok(Self { metadata, records })
-    }
-
-    pub fn getMetadata(&self) -> &SimpleSampleLocatableMetadata {
-        &self.metadata
-    }
-    pub fn getRecords(&self) -> &[T] {
-        &self.records
-    }
-    pub fn size(&self) -> usize {
-        self.records.len()
-    }
-
-    pub(crate) fn writeRecords(
-        &self,
-        path: &Path,
-        samHeader: bool,
-        columns: &[&str],
-        encode: impl Fn(&T, &mut BufWriter<File>) -> std::io::Result<()>,
-    ) -> HtsResult<()> {
-        let mut output = BufWriter::new(File::create(path).map_err(user)?);
-        if samHeader {
-            output
-                .write_all(self.metadata.toHeader().getSAMString().as_bytes())
-                .map_err(user)?;
-        }
-        writeln!(output, "{}", columns.join("\t")).map_err(user)?;
-        for record in &self.records {
-            encode(record, &mut output).map_err(user)?;
-        }
-        output.flush().map_err(user)
+        Ok(Self { inner: AbstractRecordCollection::new(metadata, records) })
     }
 }

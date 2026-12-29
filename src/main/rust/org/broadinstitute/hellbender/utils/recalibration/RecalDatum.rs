@@ -19,7 +19,6 @@ pub struct RecalDatum {
 }
 
 impl RecalDatum {
-    #[cfg(feature = "jvm-free")]
     pub(crate) fn stringForCSV(&mut self) -> String {
         use crate::annotation_utils_native::formatTwoDecimals;
         let empirical = self.getEmpiricalQuality(self.reportedQuality);
@@ -76,7 +75,6 @@ pub fn getEmpiricalQuality<E>(
     Ok(f64::from(quality))
 }
 
-#[cfg(feature = "jvm-free")]
 impl RecalDatum {
     pub(crate) fn getNumMismatches(&self) -> f64 {
         self.numMismatches / MULTIPLIER

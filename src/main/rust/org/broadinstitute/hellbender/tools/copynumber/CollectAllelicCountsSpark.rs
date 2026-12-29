@@ -5,7 +5,7 @@ use crate::{
     collect_allelic_counts::{
         self, CollectAllelicCounts, DEFAULT_MINIMUM_BASE_QUALITY, MINIMUM_BASE_QUALITY_LONG_NAME,
     },
-    collect_read_counts::getDefaultReadFilters,
+    collect_read_counts::{getDefaultReadFilters, parseReadCountArguments},
     copy_number_argument_validation_utils::{integer, validateOutputFiles},
     failure::{Failure, HtsResult},
     gatk_tool_native::sequences,
@@ -20,9 +20,7 @@ use crate::{
     variant_walker::native::{report, user},
 };
 use ruhtsjdk::htsjdk::io::{HtsPath, IOPath};
-use rupicard_barclay::argparser::command_line_argument_parser::{
-    CommandLineArgumentParser, ParsedArguments,
-};
+use rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments;
 use std::{ffi::OsStr, path::Path, process::ExitCode};
 
 fn distributedCount(
@@ -39,7 +37,7 @@ fn combineAllelicCountCollectors(
     AllelicCountCollector::combine(a, b)
 }
 
-fn processAlignments(args: &ParsedArguments, workers: usize) -> HtsResult<()> {
+fn processAlignments(args: &ParsedArguments, workers: usize, bounds: (i32, i32)) -> HtsResult<()> {
     let minimumBaseQuality = integer(
         args,
         MINIMUM_BASE_QUALITY_LONG_NAME,
@@ -51,7 +49,7 @@ fn processAlignments(args: &ParsedArguments, workers: usize) -> HtsResult<()> {
     let depth = integer(args, MAX_DEPTH_PER_SAMPLE_NAME, 0)?;
     let spark = LocusWalkerSpark::new(args, integer(args, "read-shard-size", 10000)?, workers);
     let output = Path::new(args.get("output").ok_or("Missing output")?);
-    let mut filters = getDefaultReadFilters(args)?;
+    let mut filters = getDefaultReadFilters(args, bounds)?;
     if args.values("input").len() != 1 {
         return Err(user(
             "Sorry, we only support a single reads input for for this spark tool.",
@@ -99,7 +97,7 @@ fn processAlignments(args: &ParsedArguments, workers: usize) -> HtsResult<()> {
         &mut reference,
         &shards,
         &mut filters,
-        getDefaultReadFilters,
+        move |args| getDefaultReadFilters(args, bounds),
         || distributedCount(&metadata, minimumBaseQuality),
     )?;
     reference.close()?;
@@ -134,12 +132,12 @@ fn instanceMain(args: &[impl AsRef<OsStr>]) -> HtsResult<()> {
     specs.extend_from_slice(crate::spark_command_line_argument_collection::ARGUMENTS);
     specs.extend_from_slice(locus_walker_spark::FIELDS);
     specs.extend(library::ARGUMENTS.iter().map(|(spec, _)| *spec));
-    let parsed = CommandLineArgumentParser::new(&specs)
-        .parseArguments(&raw)
-        .map_err(|e| Failure(1, e.message))?;
+    let Some((parsed, bounds)) = parseReadCountArguments("CollectAllelicCountsSpark", &specs, &raw)? else {
+        return Ok(());
+    };
     crate::command_line_program_native::checkTempDir(parsed.get("tmp-dir"))?;
     crate::spark_command_line_program::SparkCommandLineProgram::new("CollectAllelicCountsSpark", &parsed)
-        .doWork(&parsed, |context| processAlignments(&parsed, context.workers))
+        .doWork(&parsed, |context| processAlignments(&parsed, context.workers, bounds))
 }
 
 pub fn run_os(args: &[impl AsRef<OsStr>]) -> ExitCode {

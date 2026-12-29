@@ -1,167 +1,286 @@
-//! Scalar read-to-haplotype likelihoods from GATK 4.7.0.0.
-//!
-//! Reference: [Log10PairHMM and PairHMMModel](https://github.com/broadinstitute/gatk/tree/0cde69eed30339f5978cbb1ac6e5cf3662f9e1f8/src/main/java/org/broadinstitute/hellbender/utils/pairhmm).
-//! Each call scores one prepared read against one nonempty haplotype.
-//! Enable `jdk-math` and attach the scoring thread to the same JDK runtime
-//! used by GATK to provide its elementary math functions.
+//! Log10PairHMM.java for the EXACT and ORIGINAL scalar implementations.
+#![allow(non_snake_case)]
+use crate::{
+    failure::HtsResult,
+    math_utils_native::{approximateLog10SumLog10, Log10Math},
+    n2_memory_pairhmm::{checked, N2MemoryPairHMM, Read, State},
+    pairhmm_model_native::{qualToProbLog10, qualToTransProbsLog10},
+    pairhmm_native::{computeMatrix, length},
+    qual_quantizer::log10,
+    quality_utils::qual_to_error_prob_log10,
+    queryname_sam::exception,
+};
 
-#[cfg(feature = "htsjdk-jni")]
-#[path = "LoglessPairHMM.rs"]
-pub mod logless;
-#[cfg(feature = "htsjdk-jni")]
-#[path = "FlowBasedPairHMM.rs"]
-pub mod flow_based_pair_hmm;
-#[path = "PairHMMModel.rs"]
-mod model;
-use crate::quality_utils;
-
-pub use crate::math_utils::Log10Math;
-#[path = "JdkMath.rs"]
-pub mod jdk_math;
-use model::{qual_to_trans_probs_log10, Transitions};
-use quality_utils::{qual_to_error_prob_log10, qual_to_prob_log10};
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Log10Mode {
-    /// GATK's EXACT mode, using ordinary log-sum-exp.
-    Exact,
-    /// GATK's ORIGINAL mode, using a quantized Jacobian logarithm.
-    Original,
-}
-
-/// Per-base numeric Phred scores (already decoded from SAM/FASTQ).
-#[derive(Clone, Copy, Debug)]
-pub struct Qualities<'a> {
-    pub base: &'a [u8],
-    pub insertion: &'a [u8],
-    pub deletion: &'a [u8],
-    pub gap_continuation: &'a [u8],
-}
-
-#[derive(Clone, Copy)]
-struct Cell {
-    matched: f64,
-    inserted: f64,
-    deleted: f64,
-}
-
-const IMPOSSIBLE: Cell = Cell {
+const IMPOSSIBLE: State = State {
     matched: f64::NEG_INFINITY,
     inserted: f64::NEG_INFINITY,
     deleted: f64::NEG_INFINITY,
 };
 
-/// Returns log10 P(read | haplotype) using the supplied JVM for elementary math.
-///
-/// Set `tristate_correction` to true for the GATK default mismatch emission.
-/// Each quality slice must have the length of `read`. Gap qualities span 0–127.
-/// Substitution qualities span 0–254. GATK also accepts 255 for mismatch-only
-/// rows. Bases are compared as bytes, with uppercase N matching every base.
-/// Computation takes O(read length × haplotype length) time and O(haplotype
-/// length) space.
-pub fn log10_likelihood_with_math(
-    haplotype: &[u8],
-    read: &[u8],
-    quality: Qualities<'_>,
-    mode: Log10Mode,
-    tristate_correction: bool,
-    math: &Log10Math<'_>,
-) -> Result<f64, &'static str> {
-    math.ops.check()?;
-    if haplotype.is_empty() {
-        return Err("haplotype must contain at least one base");
-    }
-    for scores in [
-        quality.base,
-        quality.insertion,
-        quality.deletion,
-        quality.gap_continuation,
-    ] {
-        if scores.len() != read.len() {
-            return Err("quality array length must equal read length");
+pub struct Log10PairHMM {
+    memory: N2MemoryPairHMM,
+    doExactLog10: bool,
+    mLogLikelihoodArray: Option<Vec<f64>>,
+    math: Log10Math,
+}
+
+impl Log10PairHMM {
+    pub fn new(doExactLog10: bool) -> Self {
+        Self {
+            memory: Default::default(),
+            doExactLog10,
+            mLogLikelihoodArray: None,
+            math: crate::genotype_gvcfs_native::genotypingMath(),
         }
     }
+    pub fn isDoingExactLog10Calculations(&self) -> bool {
+        self.doExactLog10
+    }
+    pub fn initialize(&mut self, readMaxLength: i32, haplotypeMaxLength: i32) -> HtsResult<()> {
+        self.memory.initialize(readMaxLength, haplotypeMaxLength)
+    }
+    pub fn doNotUseTristateCorrection(&mut self) {
+        self.memory.doNotUseTristateCorrection();
+    }
+    pub fn getLogLikelihoodArray(&self) -> Option<&[f64]> {
+        self.mLogLikelihoodArray.as_deref()
+    }
 
-    let initial = math.ops.log10(1.0 / haplotype.len() as f64);
-    let mut row = vec![
-        Cell {
-            deleted: initial,
+    fn initializeLog10Probabilities(m: &mut N2MemoryPairHMM, read: Read<'_>) -> HtsResult<()> {
+        for (i, t) in m.transition[..read.bases.len()].iter_mut().enumerate() {
+            *t = qualToTransProbsLog10(
+                read.insertionGOP[i],
+                read.deletionGOP[i],
+                read.overallGCP[i],
+            )?;
+        }
+        Ok(())
+    }
+
+    // MathUtils.approximateLog10SumLog10(double[]) selects the first
+    // maximum, then visits the remaining terms in input order. This is
+    // observably different from the scalar three-argument overload.
+    #[inline]
+    fn myLog10SumLog10<const EXACT: bool, const N: usize>(
+        math: &Log10Math,
+        v: [f64; N],
+    ) -> HtsResult<f64> {
+        let mut first = 0;
+        for i in 1..N {
+            if v[i] > v[first] {
+                first = i
+            }
+        }
+        if EXACT {
+            // Keep the double[] overload's exact order. Specializing it for
+            // a 2/3-way cell avoids repeated max scans and indirect math calls.
+            use rupicard_core::picard::fingerprint::haplotype_probabilities_using_log_likelihoods::probability_pow10;
+            let max = v[first];
+            if max == f64::NEG_INFINITY {
+                return Ok(max);
+            }
+            let mut weight = 1.0;
+            for (i, &x) in v.iter().enumerate() {
+                if i != first {
+                    let delta = x - max;
+                    // The running sum starts at 1, so 10^-16 is already below half an ULP.
+                    if delta <= -16.0 {
+                        continue;
+                    }
+                    weight += probability_pow10(delta);
+                }
+            }
+            if !weight.is_finite() {
+                return math.log10SumLog10(&v);
+            }
+            return Ok(max + if weight == 1.0 { 0.0 } else { log10(weight) });
+        }
+        let mut sum = v[first];
+        for (i, &x) in v.iter().enumerate() {
+            if i != first && x != f64::NEG_INFINITY {
+                sum = approximateLog10SumLog10(sum, x);
+            }
+        }
+        Ok(sum)
+    }
+
+    fn subComputeReadLikelihoodGivenHaplotypeLog10<const EXACT: bool>(
+        m: &mut N2MemoryPairHMM,
+        math: &Log10Math,
+        haplotype: &[u8],
+        read: Read<'_>,
+        hapStartIndex: usize,
+        nextHapStartIndex: usize,
+        prefix: &mut [State],
+    ) -> HtsResult<f64> {
+        if haplotype.is_empty() {
+            return Err(exception(
+                "java.lang.ArrayIndexOutOfBoundsException",
+                "Index 1 out of bounds for length 1",
+            ));
+        }
+        let row = &mut m.row[..=haplotype.len()];
+        // Priors and transitions depend only on this read, the current
+        // symbols and haplotype length. For two equally long haplotypes we
+        // can keep the prefix of the final row and one column for each read
+        // position. Never carry cells across reads or a length change.
+        let top = State {
+            deleted: log10(1.0 / haplotype.len() as f64),
             ..IMPOSSIBLE
         };
-        haplotype.len() + 1
-    ];
-    let mismatch_correction = if tristate_correction {
-        math.ops.log10(3.0)
-    } else {
-        0.0
-    };
-
-    for (i, &read_base) in read.iter().enumerate() {
-        let (ins, del, gcp) = (
-            quality.insertion[i],
-            quality.deletion[i],
-            quality.gap_continuation[i],
-        );
-        let Transitions {
-            insertion_open,
-            deletion_open,
-            gap_extend,
-            gap_close,
-            stay_matched,
-        } = qual_to_trans_probs_log10(ins, del, gcp, math)?;
-        let base_q = quality.base[i];
-        let match_emission = qual_to_prob_log10(base_q, &math.ops);
-        let mismatch_emission = qual_to_error_prob_log10(base_q) - mismatch_correction;
-
-        // The row holds the preceding read position to the right of column j
-        // and the current read position to its left.
-        let mut diagonal = row[0];
-        row[0] = IMPOSSIBLE;
-        for (offset, &hap_base) in haplotype.iter().enumerate() {
-            let j = offset + 1;
-            let above = row[j];
-            let left = row[j - 1];
-            let emission = if read_base == hap_base || read_base == b'N' || hap_base == b'N' {
-                if base_q == 255 {
-                    return Err("quality 255 has no GATK match emission");
-                }
-                match_emission
+        row[hapStartIndex + 1..].fill(top);
+        let mut above_left = top;
+        let correction = if m.doNotUseTristateCorrection {
+            0.0
+        } else {
+            log10(3.0)
+        };
+        for (i, &x) in read.bases.iter().enumerate() {
+            let t = m.transition[i];
+            let mismatch = qual_to_error_prob_log10(read.quals[i]) - correction;
+            let matched = if read.quals[i] == 255 {
+                None
             } else {
-                mismatch_emission
+                Some(qualToProbLog10(read.quals[i])?)
             };
-            row[j] = Cell {
-                matched: emission
-                    + math.sum(
-                        mode,
-                        &[
-                            diagonal.matched + stay_matched,
-                            diagonal.inserted + gap_close,
-                            diagonal.deleted + gap_close,
+            let mut diagonal = above_left;
+            let mut left = if hapStartIndex == 0 {
+                IMPOSSIBLE
+            } else {
+                prefix[i]
+            };
+            above_left = left;
+            for (slot, &y) in row[hapStartIndex + 1..]
+                .iter_mut()
+                .zip(&haplotype[hapStartIndex..])
+            {
+                let prior = if x == y || x == b'N' || y == b'N' {
+                    match matched {
+                        Some(v) => v,
+                        None => qualToProbLog10(read.quals[i])?,
+                    }
+                } else {
+                    mismatch
+                };
+                let above = *slot;
+                left = State {
+                    matched: prior
+                        + Self::myLog10SumLog10::<EXACT, 3>(
+                            math,
+                            [
+                                diagonal.matched + t.matchToMatch,
+                                diagonal.inserted + t.indelToMatch,
+                                diagonal.deleted + t.indelToMatch,
+                            ],
+                        )?,
+                    inserted: Self::myLog10SumLog10::<EXACT, 2>(
+                        math,
+                        [
+                            above.matched + t.matchToInsertion,
+                            above.inserted + t.insertionToInsertion,
                         ],
-                    ),
-                inserted: math.sum(
-                    mode,
-                    &[above.matched + insertion_open, above.inserted + gap_extend],
-                ),
-                deleted: math.sum(
-                    mode,
-                    &[left.matched + deletion_open, left.deleted + gap_extend],
-                ),
-            };
-            diagonal = above;
+                    )?,
+                    deleted: Self::myLog10SumLog10::<EXACT, 2>(
+                        math,
+                        [
+                            left.matched + t.matchToDeletion,
+                            left.deleted + t.deletionToDeletion,
+                        ],
+                    )?,
+                };
+                *slot = left;
+                diagonal = above;
+            }
+            if nextHapStartIndex > hapStartIndex {
+                prefix[i] = row[nextHapStartIndex];
+            }
         }
+        let mut result =
+            Self::myLog10SumLog10::<EXACT, 2>(math, [row[1].matched, row[1].inserted])?;
+        for s in &row[2..] {
+            result = Self::myLog10SumLog10::<EXACT, 3>(math, [result, s.matched, s.inserted])?;
+        }
+        checked(result, haplotype, read, "Log10PairHMM")
     }
 
-    // Free haplotype suffix: sum over all final match and insertion states.
-    let first = row[1];
-    let result = row[2..].iter().fold(
-        math.sum(mode, &[first.matched, first.inserted]),
-        |total, cell| math.sum(mode, &[total, cell.matched, cell.inserted]),
-    );
-    math.ops.check()?;
-    if result <= 0.0 {
-        Ok(result)
-    } else {
-        Err("PairHMM produced an invalid log10 probability")
+    pub fn computeLog10Likelihoods(
+        &mut self,
+        alleles: &[&[u8]],
+        reads: &[Read<'_>],
+    ) -> HtsResult<Vec<Vec<f64>>> {
+        if reads.is_empty() {
+            return Ok(vec![Vec::new(); alleles.len()]);
+        }
+        self.initialize(
+            length(reads.iter().map(|r| r.bases.len()).max().unwrap_or(0))?,
+            length(alleles.iter().map(|h| h.len()).max().unwrap_or(0))?,
+        )?;
+        let m = &mut self.memory;
+        let mut boundaries = Vec::with_capacity(alleles.len() + 1);
+        boundaries.push(0);
+        for pair in alleles.windows(2) {
+            let (one, two) = (pair[0], pair[1]);
+            let shared = if one.len() == two.len() {
+                one.iter().zip(two).take_while(|(x, y)| x == y).count()
+            } else {
+                0
+            };
+            // As in PairHMM, a retreat would require columns that were
+            // not saved. Recalculate from zero on the next haplotype.
+            boundaries.push(if shared < *boundaries.last().unwrap() {
+                0
+            } else {
+                shared
+            });
+        }
+        boundaries.push(0);
+        let mut prefix = vec![
+            IMPOSSIBLE;
+            if boundaries.iter().any(|&i| i > 0) {
+                reads.iter().map(|r| r.bases.len()).max().unwrap_or(0)
+            } else {
+                0
+            }
+        ];
+        computeMatrix(
+            &mut self.mLogLikelihoodArray,
+            alleles.len(),
+            reads.len(),
+            |a, r| {
+                let (bases, read) = (alleles[a], reads[r]);
+                m.validateInput(bases.len(), read)?;
+                if bases.is_empty() && alleles.get(a + 1).is_some_and(|h| h.is_empty()) {
+                    return Err(exception(
+                        "java.lang.IllegalArgumentException",
+                        "Haplotype1 is bad []",
+                    ));
+                }
+                // One transition row set per read, shared by all its haplotypes.
+                if a == 0 {
+                    Self::initializeLog10Probabilities(m, read)?;
+                }
+                if self.doExactLog10 {
+                    Self::subComputeReadLikelihoodGivenHaplotypeLog10::<true>(
+                        m,
+                        &self.math,
+                        bases,
+                        read,
+                        boundaries[a],
+                        boundaries[a + 1],
+                        &mut prefix,
+                    )
+                } else {
+                    Self::subComputeReadLikelihoodGivenHaplotypeLog10::<false>(
+                        m,
+                        &self.math,
+                        bases,
+                        read,
+                        boundaries[a],
+                        boundaries[a + 1],
+                        &mut prefix,
+                    )
+                }
+            },
+        )
     }
 }

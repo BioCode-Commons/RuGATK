@@ -265,41 +265,6 @@ pub fn countHighQualitySoftClips<R: crate::pileup_element::PileupReadQualities +
     Ok(count)
 }
 
-#[cfg(all(feature = "htsjdk-jni", feature = "jdk-math"))]
-pub(crate) fn unclippedReadLength(read: &mut crate::sam_record_read::ReadData) -> HtsResult<i32> {
-    use crate::instance_method::invoke;
-    let cigar = read.getCigar()?;
-    let count = invoke!(read.env, &cigar, "numCigarElements", "()I", &[])?.i()?;
-    let mut softClippedBases = 0i32;
-    for i in 0..count {
-        let e = invoke!(
-            read.env,
-            &cigar,
-            "getCigarElement",
-            "(I)Lhtsjdk/samtools/CigarElement;",
-            &[i.into()]
-        )?
-        .l()?;
-        let op = invoke!(
-            read.env,
-            &e,
-            "getOperator",
-            "()Lhtsjdk/samtools/CigarOperator;",
-            &[]
-        )?
-        .l()?;
-        if invoke!(read.env, &op, "isClipping", "()Z", &[])?.z()?
-            && invoke!(read.env, &op, "consumesReadBases", "()Z", &[])?.z()?
-        {
-            softClippedBases =
-                softClippedBases.wrapping_add(invoke!(read.env, &e, "getLength", "()I", &[])?.i()?);
-        }
-        read.env.delete_local_ref(op)?;
-        read.env.delete_local_ref(e)?;
-    }
-    Ok((read.getLength()? as i32).wrapping_sub(softClippedBases))
-}
-
 pub fn getNumHardClippedBases(cigar: &[CigarElement]) -> i32 {
     cigar
         .iter()
@@ -307,18 +272,14 @@ pub fn getNumHardClippedBases(cigar: &[CigarElement]) -> i32 {
         .fold(0i32, |n, e| n.wrapping_add(e.length))
 }
 
-#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 pub use crate::cigar_builder::CigarBuilderResult;
-#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 use crate::failure::{Failure, HtsResult};
-#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 fn invalid(message: &str) -> Failure {
     Failure(3, format!("java.lang.IllegalArgumentException: {message}"))
 }
 
 /// Project an inclusive reference span onto a haplotype. An endpoint in
 /// a deletion has no matching base. Internal insertions remain in the slice.
-#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 pub fn getBasesCoveringRefInterval<'a>(
     refStart: i32,
     refEnd: i32,
@@ -396,7 +357,6 @@ pub fn getBasesCoveringRefInterval<'a>(
     Ok(Some(&bases[first as usize..=last as usize]))
 }
 
-#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 pub fn trimCigarByReference(
     cigar: &[CigarElement],
     start: i32,
@@ -405,7 +365,6 @@ pub fn trimCigarByReference(
     trimCigar(cigar, start, end, true)
 }
 
-#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 pub fn trimCigarByBases(
     cigar: &[CigarElement],
     start: i32,
@@ -414,7 +373,6 @@ pub fn trimCigarByBases(
     trimCigar(cigar, start, end, false)
 }
 
-#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 fn trimCigar(
     cigar: &[CigarElement],
     start: i32,
@@ -463,9 +421,7 @@ fn trimCigar(
     builder.makeAndRecordDeletionsRemovedResult()
 }
 
-#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 pub use indels::leftAlignIndels;
-#[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
 mod indels {
     use super::{normalizeSlices, CigarElement};
     use crate::{
@@ -473,10 +429,7 @@ mod indels {
         cigar_utils::operation,
         failure::HtsResult,
     };
-    #[cfg(feature = "htsjdk-jni")]
-    use crate::kmer::invalid;
 
-    #[cfg(not(feature = "htsjdk-jni"))]
     #[track_caller]
     fn invalid(message: impl std::fmt::Display) -> crate::failure::Failure {
         crate::queryname_sam::exception("java.lang.IllegalArgumentException", message)
@@ -570,38 +523,11 @@ mod indels {
     }
 }
 
-#[cfg(any(
-    all(feature = "htsjdk-jni", feature = "jdk-math"),
-    all(feature = "jvm-free", not(feature = "htsjdk-jni"))
-))]
 pub use realignment::{applyCigarToCigar, createReadAlignedToRef, HAPLOTYPE_TAG};
-#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
 pub(crate) use realignment::createReadAlignedToRefWithWorkspace;
 
-#[cfg(any(
-    all(feature = "htsjdk-jni", feature = "jdk-math"),
-    all(feature = "jvm-free", not(feature = "htsjdk-jni"))
-))]
 mod realignment {
     use super::{leftAlignIndels, trimCigarByBases, CigarElement};
-    #[cfg(feature = "htsjdk-jni")]
-    use crate::{
-        cigar_builder::CigarBuilder,
-        cigar_utils::operation,
-        haplotype::Haplotype,
-        instance_method::invoke,
-        pairhmm_input_score_imputator::PairHMMReadAdapter,
-        read_clipper::hardClipPairHMMRead,
-        reference_types::{Failure, HtsResult},
-        smith_waterman::{OverhangStrategy, Parameters},
-        smith_waterman_aligner::SmithWatermanAligner,
-    };
-    #[cfg(feature = "htsjdk-jni")]
-    use jni::{
-        objects::{GlobalRef, JObject, JString, JValue},
-        JNIEnv,
-    };
-    #[cfg(not(feature = "htsjdk-jni"))]
     use crate::{cigar_builder::CigarBuilder, cigar_utils::operation, failure::{Failure, HtsResult}};
     use std::fmt::Write;
 
@@ -724,7 +650,6 @@ mod realignment {
         text
     }
 
-    #[cfg(not(feature = "htsjdk-jni"))]
     pub fn createReadAlignedToRef(
         originalRead: &ruhtsjdk::htsjdk::samtools::SAMRecord,
         haplotype: &crate::haplotype_native::Haplotype,
@@ -744,7 +669,6 @@ mod realignment {
         )
     }
 
-    #[cfg(not(feature = "htsjdk-jni"))]
     pub(crate) fn createReadAlignedToRefWithWorkspace(
         originalRead: &ruhtsjdk::htsjdk::samtools::SAMRecord,
         haplotype: &crate::haplotype_native::Haplotype,
@@ -909,202 +833,10 @@ mod realignment {
         Ok(copiedRead)
     }
 
-    #[cfg(feature = "htsjdk-jni")]
-    fn swCigar(env: &mut JNIEnv, cigar: &JObject) -> HtsResult<Vec<CigarElement>> {
-        let mut builder = CigarBuilder::default();
-        let count = invoke!(env, cigar, "numCigarElements", "()I", &[])?.i()?;
-        for i in 0..count {
-            let e = invoke!(
-                env,
-                cigar,
-                "getCigarElement",
-                "(I)Lhtsjdk/samtools/CigarElement;",
-                &[i.into()]
-            )?
-            .l()?;
-            let length = invoke!(env, &e, "getLength", "()I", &[])?.i()?;
-            let op = invoke!(
-                env,
-                &e,
-                "getOperator",
-                "()Lhtsjdk/samtools/CigarOperator;",
-                &[]
-            )?
-            .l()?;
-            let token = env
-                .call_static_method(
-                    "htsjdk/samtools/CigarOperator",
-                    "enumToCharacter",
-                    "(Lhtsjdk/samtools/CigarOperator;)B",
-                    &[(&op).into()],
-                )?
-                .b()?;
-            builder.add(operation(token as u8, length))?;
-            env.delete_local_ref(op)?;
-            env.delete_local_ref(e)?;
-        }
-        builder.make()
-    }
-    #[cfg(feature = "htsjdk-jni")]
-    fn setPosition(env: &mut JNIEnv, read: &JObject, start: i32) -> HtsResult<()> {
-        let contig = JString::from(
-            invoke!(env, read, "getReferenceName", "()Ljava/lang/String;", &[])?.l()?,
-        );
-        let star = env.new_string("*")?;
-        if contig.is_null()
-            || invoke!(
-                env,
-                &star,
-                "equals",
-                "(Ljava/lang/Object;)Z",
-                &[(&contig).into()]
-            )?
-            .z()?
-            || start < 1
-        {
-            let name = if contig.is_null() {
-                String::from("null")
-            } else {
-                env.get_string(&contig)?.into()
-            };
-            return Err(Failure(3,format!("java.lang.IllegalArgumentException: contig must be non-null and not equal to *, and start must be >= 1\nContig: {name}\nStart: {start}")));
-        }
-        invoke!(
-            env,
-            read,
-            "setReferenceName",
-            "(Ljava/lang/String;)V",
-            &[(&contig).into()]
-        )?;
-        invoke!(env, read, "setAlignmentStart", "(I)V", &[start.into()])?;
-        invoke!(env, read, "setReadUnmappedFlag", "(Z)V", &[JValue::Bool(0)])?;
-        Ok(())
-    }
-    #[cfg(feature = "htsjdk-jni")]
-    #[allow(clippy::too_many_arguments)]
-    pub fn createReadAlignedToRef(
-        env: &mut JNIEnv,
-        adapter: &PairHMMReadAdapter,
-        originalRead: &GlobalRef,
-        haplotype: &Haplotype,
-        refHaplotype: &Haplotype,
-        referenceStart: i32,
-        isInformative: bool,
-        aligner: &mut SmithWatermanAligner,
-        parameters: Parameters,
-    ) -> HtsResult<GlobalRef> {
-        if haplotype.getCigar().is_none() {
-            return Err(Failure(
-                3,
-                "java.lang.IllegalArgumentException: The input is null".into(),
-            ));
-        }
-        if referenceStart < 1 {
-            return Err(Failure(3,format!("java.lang.IllegalArgumentException: reference start much be >= 1 but got {referenceStart}")));
-        }
-        env.with_local_frame(128, |env| {
-            let orig = originalRead.as_obj();
-            let obj = env.new_local_ref(orig)?;
-            let clipped = hardClipPairHMMRead(adapter, env, obj)?;
-            let length = invoke!(env, orig, "getReadLength", "()I", &[])?.i()?;
-            let bases = adapter.read(env, clipped)?.0.getBasesNoCopy()?;
-            let soft = length - bases.len() as i32;
-            let alignment = aligner
-                .align(
-                    env,
-                    haplotype.getBases(),
-                    &bases,
-                    parameters,
-                    OverhangStrategy::SoftClip,
-                )
-                .map_err(|e| Failure(3, e.to_string()))?;
-            let offset = alignment.getAlignmentOffset();
-            if offset == -1 {
-                return Ok(originalRead.clone());
-            }
-            let sw = swCigar(env, alignment.getCigar())?;
-            let copy = invoke!(env, orig, "clone", "()Ljava/lang/Object;", &[])?.l()?;
-            if isInformative {
-                let key = env.new_string(HAPLOTYPE_TAG)?;
-                let hash = haplotype.hashCode(env)?;
-                let value = env
-                    .call_static_method(
-                        "java/lang/Integer",
-                        "valueOf",
-                        "(I)Ljava/lang/Integer;",
-                        &[hash.into()],
-                    )?
-                    .l()?;
-                invoke!(
-                    env,
-                    &copy,
-                    "setAttribute",
-                    "(Ljava/lang/String;Ljava/lang/Object;)V",
-                    &[(&key).into(), (&value).into()]
-                )?;
-            }
-            let padded = haplotype.getConsolidatedPaddedCigar(1000)?;
-            let start = readStartOnReferenceHaplotype(&padded, offset)?;
-            let absolute = referenceStart
-                .wrapping_add(haplotype.getAlignmentStartHapwrtRef())
-                .wrapping_add(start);
-            let hap = trimCigarByBases(&padded, offset, readLength(&padded) - 1)?;
-            let projected = applyCigarToCigar(&sw, hap.getCigar())?;
-            let left = leftAlignIndels(&projected, refHaplotype.getBases(), &bases, start)?;
-            setPosition(
-                env,
-                &copy,
-                absolute.wrapping_add(left.getLeadingDeletionBasesRemoved()),
-            )?;
-            let obj = env.new_local_ref(orig)?;
-            let original = adapter
-                .read(env, obj)?
-                .0
-                .getCigarElementsWith(|name, len| {
-                    operation(
-                        if name == "EQ" {
-                            b'='
-                        } else {
-                            name.as_bytes()[0]
-                        },
-                        len,
-                    )
-                })?;
-            let new = appendClippedElementsFromCigarToCigar(left.getCigar(), &original)?;
-            let text = env.new_string(cigarText(&new))?;
-            let cigar = env
-                .call_static_method(
-                    "htsjdk/samtools/TextCigarCodec",
-                    "decode",
-                    "(Ljava/lang/String;)Lhtsjdk/samtools/Cigar;",
-                    &[(&text).into()],
-                )?
-                .l()?;
-            invoke!(
-                env,
-                &copy,
-                "setCigar",
-                "(Lhtsjdk/samtools/Cigar;)V",
-                &[(&cigar).into()]
-            )?;
-            if readLength(left.getCigar()) + soft != length {
-                return Err(Failure(
-                    3,
-                    format!(
-                        "Cigar {} with read length {} != read length {length}",
-                        cigarText(left.getCigar()),
-                        readLength(left.getCigar())
-                    ),
-                ));
-            }
-            Ok(env.new_global_ref(copy)?)
-        })
-    }
 }
 
 /// HaplotypeCaller applies this after clipping and before genotyping.
 /// Hard clips are outside the read length and are not subtracted again.
-#[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
 pub fn unclippedReadLength(
     read: &ruhtsjdk::htsjdk::samtools::SAMRecord,
 ) -> crate::failure::HtsResult<i32> {

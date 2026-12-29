@@ -5,6 +5,11 @@
 //! the native backend cannot yet honor them. Reject those before any tool runs.
 //! Paths and intervals retain their original spelling until the consumer binds
 //! them. Suppressed list expansion is important for the GATK interval reader.
+use crate::{
+    default_gatk_variant_annotation_argument_collection as annotation_args,
+    genotype_calculation_argument_collection as calculation_args,
+    genotype_gvcfs_annotation_argument_collection::KEEP_SPECIFIC,
+};
 use rupicard_barclay::argparser::command_line_argument_parser::{
     ArgumentSpec, CommandLineArgumentParser, CommandLineException, ParsedArguments,
 };
@@ -30,8 +35,10 @@ const fn value(name: &'static str, short: &'static str) -> Spec {
 }
 
 // GATKTool, CommandLineProgram, interval collections and read-filter plugins.
-// Barclay contributes the four special arguments (help, version etc.) itself.
+// Keep explicit help operands through file expansion so Main can apply
+// jopt-simple's single-value check before tool-specific validation.
 const COMMON: &[Spec] = &[
+    Spec::new("help", "h", true, true),
     flag("genomicsdb-shared-posixfs-optimizations", ""),
     flag("genomicsdb-use-gcs-hdfs-connector", ""),
     list("intervals", "L").suppress_file_expansion(),
@@ -77,6 +84,10 @@ const COMMON: &[Spec] = &[
     value("gcs-max-retries", "gcs-retries"),
     value("gcs-project-for-requester-pays", ""),
     value("gatk-config-file", ""),
+];
+
+// GATKTool registers these descriptors even for a header-only context.
+pub(crate) const READ_FILTER_OPTIONS: &[Spec] = &[
     list("read-filter", "RF"),
     list("inverted-read-filter", "XRF"),
     list("disable-read-filter", "DF"),
@@ -139,7 +150,7 @@ const IMPORT: &[Spec] = &[
     flag("avoid-nio", ""),
 ];
 
-const GENOTYPE: &[Spec] = &[
+const GENOTYPE_BEFORE_CALCULATION: &[Spec] = &[
     value("output", "O").taggable(),
     flag("include-non-variant-sites", "all-sites"),
     flag("merge-input-intervals", "merge-input-intervals"),
@@ -148,23 +159,8 @@ const GENOTYPE: &[Spec] = &[
     value("somatic-quality-threshold", ""),
     value("allele-fraction-error", ""),
     flag("keep-combined-raw-annotations", "keep-combined"),
-    flag("use-posteriors-to-calculate-qual", "gp-qual"),
-    flag("dont-use-dragstr-priors", ""),
-    flag("use-new-qual-calculator", "new-qual"),
-    flag("annotate-with-num-discovered-alleles", ""),
-    value("heterozygosity", ""),
-    value("indel-heterozygosity", ""),
-    value("heterozygosity-stdev", ""),
-    value(
-        "standard-min-confidence-threshold-for-calling",
-        "stand-call-conf",
-    ),
-    value("max-alternate-alleles", ""),
-    value("max-genotype-count", ""),
-    value("sample-ploidy", "ploidy"),
-    value("population-callset", "population").taggable(),
-    value("num-reference-samples-if-no-call", ""),
-    value("genotype-assignment-method", "gam"),
+];
+const GENOTYPE_AFTER_CALCULATION: &[Spec] = &[
     value("genomicsdb-max-alternate-alleles", ""),
     flag("call-genotypes", ""),
     flag("genomicsdb-use-bcf-codec", ""),
@@ -173,18 +169,12 @@ const GENOTYPE: &[Spec] = &[
     dbsnp_argument_collection::ARGUMENT,
     value("variant", "V"),
     value("variant-output-filtering", ""),
-    list(
-        "keep-specific-combined-raw-annotation",
-        "keep-specific-combined",
-    ),
-    list("annotation", "A"),
-    list("annotations-to-exclude", "AX"),
-    list("annotation-group", "G"),
-    flag(
-        "disable-tool-default-annotations",
-        "disable-tool-default-annotations",
-    ),
-    flag("enable-all-annotations", ""),
+    KEEP_SPECIFIC,
+    annotation_args::ANNOTATION,
+    annotation_args::EXCLUDE,
+    annotation_args::GROUP,
+    annotation_args::DISABLE,
+    annotation_args::ALL,
     list("founder-id", "founder-id"),
     value("pedigree", "ped").taggable(),
     list("flow-order-for-annotations", ""),
@@ -366,7 +356,6 @@ impl JointArguments {
 
     /// GenomicsDBImport and GenotypeGVCFs both transform the resolved
     /// intervals, after set operations, padding and exclusions.
-    #[cfg(feature = "jvm-free")]
     pub(crate) fn traversal_intervals(
         &self,
         dictionary: &ruhtsjdk::htsjdk::samtools::SAMSequenceDictionary,
@@ -382,7 +371,6 @@ impl JointArguments {
         Self::spanning_intervals(&resolved)
     }
 
-    #[cfg(feature = "jvm-free")]
     pub(crate) fn spanning_intervals(
         resolved: &[crate::simple_interval::SimpleInterval],
     ) -> crate::failure::HtsResult<Vec<crate::simple_interval::SimpleInterval>> {
@@ -412,6 +400,7 @@ fn check_supported(
         .filter(|n| {
             !matches!(*n, "arguments_file" | "help" | "version" | "showHidden")
                 && !names.contains(n) && !extra.contains(n)
+                && !READ_FILTER_OPTIONS.iter().any(|spec| spec.name == *n)
         })
         .map(|name| format!("--{name}"))
         .collect();
@@ -457,11 +446,8 @@ const IMPORT_OPTIONS: &[&str] = &[
 const GENOTYPE_OPTIONS: &[&str] = &[
     #[cfg(feature = "gkl-bgzf")]
     "max-variants-per-shard",
-    #[cfg(feature = "jvm-free")]
     "read-index",
-    #[cfg(feature = "jvm-free")]
     "read-validation-stringency",
-    #[cfg(feature = "jvm-free")]
     "disable-bam-index-caching",
     #[cfg(feature = "gkl-bgzf")]
     dbsnp_argument_collection::DBSNP_LONG_NAME,
@@ -476,21 +462,16 @@ const GENOTYPE_OPTIONS: &[&str] = &[
     // GenotypeGVCFsEngine creates a fresh minimal configuration set to
     // PREFER_PLS for both normal and force-output calls. The original
     // validated choice is still used in the displayed command line.
-    #[cfg(all(feature = "native-genotypes", feature = "jvm-free", not(feature = "htsjdk-jni")))]
     "genotype-assignment-method",
     // GenotypeGVCFs.getGenomicsDBOptions forces called GTs independently
     // of the user's setting, which remains visible in the source header.
-    #[cfg(all(feature = "native-genotypes", feature = "jvm-free", not(feature = "htsjdk-jni")))]
     "call-genotypes",
     // No external population panel or DRAGstr model is bound in this
     // path. GATK 4.7 always uses the new AF calculator.
-    #[cfg(all(feature = "native-genotypes", feature = "jvm-free", not(feature = "htsjdk-jni")))]
     "num-reference-samples-if-no-call",
-    #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+    #[cfg(feature = "gkl-bgzf")]
     "population-callset",
-    #[cfg(all(feature = "native-genotypes", feature = "jvm-free", not(feature = "htsjdk-jni")))]
     "dont-use-dragstr-priors",
-    #[cfg(all(feature = "native-genotypes", feature = "jvm-free", not(feature = "htsjdk-jni")))]
     "use-new-qual-calculator",
     "use-posteriors-to-calculate-qual",
     "allow-old-rms-mapping-quality-annotation-data",
@@ -506,44 +487,35 @@ const GENOTYPE_OPTIONS: &[&str] = &[
     "intervals",
     "merge-input-intervals",
     "force-output-intervals",
-    #[cfg(feature = "jvm-free")]
     "variant-output-filtering",
-    #[cfg(feature = "jvm-free")]
     "only-output-calls-starting-in-intervals",
     "annotation",
     "annotation-group",
-    #[cfg(feature = "jvm-free")]
-    "keep-specific-combined-raw-annotation",
-    #[cfg(feature = "jvm-free")]
+    KEEP_SPECIFIC.name,
     "annotations-to-exclude",
-    #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+    #[cfg(feature = "gkl-bgzf")]
     "flow-order-for-annotations",
-    #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+    #[cfg(feature = "gkl-bgzf")]
     "assembly-complexity-reference-mode",
-    #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+    #[cfg(feature = "gkl-bgzf")]
     "dirichlet-prior-pseudo-count",
-    #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+    #[cfg(feature = "gkl-bgzf")]
     "dirichlet-keep-prior-in-count",
-    #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+    #[cfg(feature = "gkl-bgzf")]
     "pseudo-count-weight-decay-rate",
-    #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+    #[cfg(feature = "gkl-bgzf")]
     "enable-all-annotations",
-    #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+    #[cfg(feature = "gkl-bgzf")]
     "founder-id",
-    #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+    #[cfg(feature = "gkl-bgzf")]
     "denovo-parent-gq-threshold",
-    #[cfg(all(feature = "gkl-bgzf", not(feature = "htsjdk-jni")))]
+    #[cfg(feature = "gkl-bgzf")]
     "denovo-depth-threshold",
-    #[cfg(feature = "jvm-free")]
     "disable-tool-default-annotations",
     "include-non-variant-sites",
-    #[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
     "input-is-somatic",
-    #[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
     "tumor-lod-to-emit",
-    #[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
     "somatic-quality-threshold",
-    #[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
     "allele-fraction-error",
     "keep-combined-raw-annotations",
     "max-alternate-alleles",
@@ -747,11 +719,15 @@ fn parse_import(p: &ParsedArguments<'_>) -> Result<ImportOptions, ArgumentError>
 }
 
 fn parse_genotype(p: &ParsedArguments<'_>) -> Result<GenotypeOptions, ArgumentError> {
-    #[cfg(all(feature = "native-genotypes", feature = "jvm-free", not(feature = "htsjdk-jni")))]
+    let defaults = calculation_args::GenotypeCalculationArgumentCollection::default();
     {
         use crate::genotype_assignment_method::GenotypeAssignmentMethod;
-        integer(p, "num-reference-samples-if-no-call", 0)?;
-        let name = "genotype-assignment-method";
+        integer(
+            p,
+            calculation_args::NUM_REF_SAMPLES_LONG_NAME,
+            defaults.numRefIfMissing,
+        )?;
+        let name = calculation_args::GENOTYPE_ASSIGNMENT_METHOD_LONG_NAME;
         if let Some(raw) = p.get(name).filter(|s| *s != "null") {
             if GenotypeAssignmentMethod::valueOf(raw).is_none() {
                 let values = GenotypeAssignmentMethod::VALUES.map(|(_, value)| value);
@@ -771,9 +747,9 @@ fn parse_genotype(p: &ParsedArguments<'_>) -> Result<GenotypeOptions, ArgumentEr
             ));
         }
     }
-    let name = "standard-min-confidence-threshold-for-calling";
+    let name = calculation_args::CALL_CONFIDENCE_LONG_NAME;
     let standard_confidence_for_calling = match p.get(name) {
-        None => 30.0,
+        None => defaults.standardConfidenceForCalling,
         Some(raw) => parseDouble(&JStr::from(raw)).map_err(|_| {
             ArgumentError::bad(
                 name,
@@ -783,10 +759,22 @@ fn parse_genotype(p: &ParsedArguments<'_>) -> Result<GenotypeOptions, ArgumentEr
         })?,
     };
     let options = GenotypeOptions {
-        max_alternate_alleles: integer(p, "max-alternate-alleles", 6)?,
-        max_genotype_count: integer(p, "max-genotype-count", 1024)?,
+        max_alternate_alleles: integer(
+            p,
+            calculation_args::MAX_ALTERNATE_ALLELES_LONG_NAME,
+            defaults.maxAlternateAlleles,
+        )?,
+        max_genotype_count: integer(
+            p,
+            calculation_args::MAX_GENOTYPE_COUNT_LONG_NAME,
+            defaults.maxGenotypeCount,
+        )?,
         max_genomicsdb_alternate_alleles: integer(p, "genomicsdb-max-alternate-alleles", 50)?,
-        sample_ploidy: integer(p, "sample-ploidy", 2)?,
+        sample_ploidy: integer(
+            p,
+            calculation_args::SAMPLE_PLOIDY_LONG_NAME,
+            defaults.samplePloidy,
+        )?,
         standard_confidence_for_calling,
         use_bcf_codec: p.get("genomicsdb-use-bcf-codec") == Some("true"),
         include_non_variant_sites: p.get("include-non-variant-sites") == Some("true"),
@@ -825,12 +813,21 @@ pub fn parse(tool: &str, args: &[String]) -> Result<JointArguments, ArgumentErro
     let (tool, fields, allowed) = match tool {
         "GenomicsDBImport" => (
             "GenomicsDBImport",
-            IMPORT_FIELDS.get_or_init(|| [IMPORT, COMMON].concat()),
+            IMPORT_FIELDS.get_or_init(|| [IMPORT, COMMON, READ_FILTER_OPTIONS].concat()),
             IMPORT_OPTIONS,
         ),
         "GenotypeGVCFs" => (
             "GenotypeGVCFs",
-            GENOTYPE_FIELDS.get_or_init(|| [GENOTYPE, COMMON].concat()),
+            GENOTYPE_FIELDS.get_or_init(|| {
+                [
+                    GENOTYPE_BEFORE_CALCULATION,
+                    calculation_args::ARGUMENTS,
+                    GENOTYPE_AFTER_CALCULATION,
+                    COMMON,
+                    READ_FILTER_OPTIONS,
+                ]
+                .concat()
+            }),
             GENOTYPE_OPTIONS,
         ),
         other => return Err(ArgumentError::UnknownTool(other.into())),
@@ -838,34 +835,40 @@ pub fn parse(tool: &str, args: &[String]) -> Result<JointArguments, ArgumentErro
     let parsed = CommandLineArgumentParser::new(fields).parseArguments(args)?;
     let mut interval_padding = 0;
     let mut interval_exclusion_padding = 0;
-    let action = if parsed.get("help") == Some("true") {
+    let action = if parsed.get("help") == Some("true") || parsed.values("help").len() > 1 {
         Action::Help
     } else if parsed.get("version") == Some("true") {
         Action::Version
     } else {
-        if cfg!(feature = "jvm-free") {
-            check_supported(tool, &parsed, allowed, INTERVAL_OPTIONS)?;
-            interval_padding = integer(&parsed, "interval-padding", 0)?;
-            interval_exclusion_padding = integer(&parsed, "interval-exclusion-padding", 0)?;
-            for (name, kind, values) in [
-                ("interval-set-rule", "IntervalSetRule", ["UNION", "INTERSECTION"]),
-                ("interval-merging-rule", "IntervalMergingRule", ["ALL", "OVERLAPPING_ONLY"]),
-            ] {
-                if let Some(raw) = parsed.get(name).filter(|raw| !values.contains(raw)) {
-                    return Err(ArgumentError::bad(name, raw, format!(
-                        "'{raw}' is not a valid value for {kind}. Allowed values are Possible values: {{{}}} ",
-                        values.join(", ")
-                    )));
-                }
-            }
-        } else {
-            check_supported(tool, &parsed, allowed, &[])?;
+        let filters = crate::read_walker_native::library::has_header_arguments(&parsed);
+        if filters {
+            crate::read_walker_native::library::resolve_header_plugins(&parsed)
+                .map_err(|error| ArgumentError::invalid(error.1))?;
         }
-        if tool == "GenomicsDBImport" {
+        check_supported(tool, &parsed, allowed, INTERVAL_OPTIONS)?;
+        interval_padding = integer(&parsed, "interval-padding", 0)?;
+        interval_exclusion_padding = integer(&parsed, "interval-exclusion-padding", 0)?;
+        for (name, kind, values) in [
+            ("interval-set-rule", "IntervalSetRule", ["UNION", "INTERSECTION"]),
+            ("interval-merging-rule", "IntervalMergingRule", ["ALL", "OVERLAPPING_ONLY"]),
+        ] {
+            if let Some(raw) = parsed.get(name).filter(|raw| !values.contains(raw)) {
+                return Err(ArgumentError::bad(name, raw, format!(
+                    "'{raw}' is not a valid value for {kind}. Allowed values are Possible values: {{{}}} ",
+                    values.join(", ")
+                )));
+            }
+        }
+        let action = if tool == "GenomicsDBImport" {
             Action::Import(parse_import(&parsed)?)
         } else {
             Action::Genotype(parse_genotype(&parsed)?)
+        };
+        if filters {
+            crate::read_walker_native::library::check_header_arguments(&parsed)
+                .map_err(|error| ArgumentError::invalid(error.1))?;
         }
+        action
     };
     let verbosity = match parsed.get("verbosity") {
         _ if matches!(action, Action::Help | Action::Version) => "INFO",

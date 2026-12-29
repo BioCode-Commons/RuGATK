@@ -2,7 +2,7 @@
 #![allow(non_snake_case)]
 use crate::{
     failure::{Failure, HtsResult},
-    gatk_spark_tool::GATKSparkTool,
+    gatk_spark_tool::{bamPartitionSplitSize, GATKSparkTool},
     headerless_sam_record_coordinate_comparator::HeaderlessSAMRecordCoordinateComparator,
     mark_duplicates_spark_arguments::{
         DuplicateTaggingPolicy, MarkDuplicatesSparkArgumentCollection,
@@ -12,9 +12,9 @@ use crate::{
     read_query_name_comparator::ReadQueryNameComparator,
     read_walker_native::mapped,
     reads_spark_sink::{ReadsSparkSink, WriteArguments},
-    reads_spark_source::ReadsSparkSource,
+    reads_spark_source::{IndexedBamSplits, ReadsSparkSource},
     revert_sam_spark::putReadsWithTheSameNameInTheSamePartition,
-    spark_utils::{sortUsingElementsAsKeys, sortUsingPartitionedElementsAsKeys},
+    spark_utils::sortUsingPartitionedElementsAsKeys,
     variant_walker::native::user,
 };
 use ruhtsjdk::htsjdk::{
@@ -54,7 +54,7 @@ fn treatAsReadGroupOrdered(header: &SAMFileHeader, unsorted: bool) -> bool {
 }
 
 pub(crate) fn customCommandLineValidation(args: &ParsedArguments) -> HtsResult<Options> {
-    let md = MarkDuplicatesSparkArgumentCollection::parse(args)?;
+    let md = MarkDuplicatesSparkArgumentCollection::parse(args, true)?;
     let finder = optical_duplicates_arguments::finder(args)?;
     if args.values("input").len() > 1 {
         if args.get("allow-multiple-sort-orders-in-input") != Some("true") {
@@ -82,7 +82,7 @@ impl Options {
         // The pipeline exposes the marking arguments but no finder overrides.
         Ok(Self {
             finder: optical_duplicates_arguments::finder(args)?,
-            md: MarkDuplicatesSparkArgumentCollection::parse(args)?,
+            md: MarkDuplicatesSparkArgumentCollection::parse(args, false)?,
         })
     }
 }
@@ -188,29 +188,38 @@ pub(crate) fn runTool(
     settings: WriteArguments,
     mut options: Options,
 ) -> HtsResult<()> {
-    let source = ctx.reads.ok_or("Missing reads")?;
+    let mut source = ctx.reads.ok_or("Missing reads")?;
     let input = HtsPath::new(args.get("input").ok_or("Missing reads")?).map_err(user)?;
     if ctx.intervals.is_some() && !source.hasIndex() {
         let path = input.getURI().replacen("file:///", "file:/", 1);
         return Err(Failure(3,format!("java.lang.IllegalArgumentException: Intervals set but no index file found for {path}")));
     }
-    let reducers = settings.getRecommendedNumReducers(
-        input
-            .toPath()
-            .map_err(user)?
-            .metadata()
-            .map_err(user)?
-            .len(),
+    let path = input.toPath().map_err(user)?;
+    let length = path.metadata().map_err(user)?.len();
+    let reducers = settings.getRecommendedNumReducers(length);
+    let (split, count) = ReadsSparkSource::bamPartitionLayout(
+        length, bamPartitionSplitSize(args)?, args.get("use-nio") == Some("true"),
     );
-    if reducers > 1 && !input.isBam() {
+    if (reducers > 1 || count > 1) && !input.isBam() {
         return Err(Failure(
             69,
             "Range partitioning requires a local BAM input.".into(),
         ));
     }
-    let mut index = input.toPath().map_err(user)?.as_os_str().to_owned();
+    let mut index = path.as_os_str().to_owned();
     index.push(".sbi");
-    let hasSbi = reducers > 1 && std::path::Path::new(&index).is_file();
+    let index = std::path::Path::new(&index);
+    let hasSbi = (reducers > 1 || count > 1) && index.is_file();
+    // Spark samples each input partition independently, including empty
+    // splits. Only multi-split BAMs need the per-record virtual offsets.
+    if count > 1 {
+        source.includeFileSource()?;
+    }
+    let mut indexed = if count > 1 && hasSbi {
+        Some(IndexedBamSplits::open(index, length, split, count)?)
+    } else {
+        None
+    };
     let mut header = source.getHeader().tryClone().map_err(user)?;
     let treatUnsorted = args.get("treat-unsorted-as-querygroup-ordered") == Some("true");
     if treatUnsorted
@@ -221,12 +230,25 @@ pub(crate) fn runTool(
     {
         header.setGroupOrder(GroupOrder::query);
     }
+    let mut inputSizes = vec![0usize; count];
+    let mut previous = 0;
     let mut reads = Vec::new();
     source.forEachOwnedRead(
         ctx.filters,
         ctx.intervals.as_deref(),
         ctx.unmapped,
         |read| {
+            if count > 1 {
+                let partition = match indexed.as_mut() {
+                    Some(index) => index.partition(&read)?,
+                    None => ReadsSparkSource::bamPartitionIndex(&read, split, count)?,
+                };
+                if partition < previous {
+                    return Err(Failure(69, "Non-monotonic BAM split order.".into()));
+                }
+                inputSizes[partition] += 1;
+                previous = partition;
+            }
             reads.push(read);
             Ok(())
         },
@@ -236,14 +258,17 @@ pub(crate) fn runTool(
     // created by ReadsSparkSource for the same boundary transfer.
     let sortNames = !treatAsReadGroupOrdered(&header, treatUnsorted);
     let firstRdd = 14 - 2 * u32::from(hasSbi);
-    let mut partitions = if sortNames {
-        let sizes = sortUsingElementsAsKeys(&mut reads, reducers, firstRdd, |a, b| {
+    if count == 1 {
+        inputSizes[0] = reads.len();
+    }
+    let sizes = if sortNames {
+        sortUsingPartitionedElementsAsKeys(&mut reads, &inputSizes, reducers, firstRdd, |a, b| {
             ReadQueryNameComparator.compare(a, b).map(|i| i.cmp(&0))
-        })?;
-        putReadsWithTheSameNameInTheSamePartition(&reads, sizes)?
+        })?
     } else {
-        vec![reads.len()]
+        inputSizes
     };
+    let mut partitions = putReadsWithTheSameNameInTheSamePartition(&reads, sizes)?;
     if options.md.removeSequencingDuplicates
         && options.md.taggingPolicy == DuplicateTaggingPolicy::DontTag
     {
@@ -282,7 +307,7 @@ pub(crate) fn runTool(
         sortUsingPartitionedElementsAsKeys(&mut reads, &partitions, reducers, rddId, |a, b| {
             Ok(comparator.compare(a, b))
         })?;
-    ReadsSparkSink::writePreparedReads(
+    ReadsSparkSink::writeRepartitionedReads(
         reads,
         sizes,
         args,

@@ -17,7 +17,6 @@ pub(crate) fn decode(line: &str) -> HtsResult<Option<Feature>> {
     Ok(Some(Feature::point(t[0], pos)))
 }
 
-#[cfg(feature = "jvm-free")]
 pub(crate) mod native {
     use super::*;
     use crate::site_depth::SiteDepth;

@@ -1,130 +1,78 @@
-//! Shared PedigreeAnnotation inputs. A pedigree is opened lazily by the
-//! annotation engine, not when the command line is bound.
+//! PedigreeAnnotation for local INFO annotations in VariantAnnotator.
 #![allow(non_snake_case)]
-use crate::reference_types::HtsResult;
-use jni::{objects::JObject, JNIEnv};
+use crate::{
+    command_line_program_native::warnEnabled,
+    failure::HtsResult,
+    sample_db::{SampleDB, Trio},
+    variant_walker_base_native::internal,
+};
+use ruhtsjdk::htsjdk::variant::variantcontext::{Genotype, VariantContext};
 
-// GATKAnnotationPluginDescriptor renders examples in the discovery map's order.
-pub(crate) const ANNOTATIONS: &[&str] = &[
-    "InbreedingCoeff",
-    "ExcessHet",
-    "PossibleDeNovo",
-    "TransmittedSingleton",
-];
-
-#[derive(Default)]
-pub struct PedigreeAnnotation {
-    founderIds: Vec<String>,
+pub(crate) struct PedigreeAnnotation {
     pedigreeFile: Option<String>,
-    hasAddedPedigreeFounders: bool,
+    trios: Option<Vec<Trio>>,
 }
 
 impl PedigreeAnnotation {
-    pub fn setFounderIds(&mut self, ids: &[String]) {
-        self.founderIds = ids.to_vec();
-        self.hasAddedPedigreeFounders = false;
-    }
-    pub fn setPedigreeFile(&mut self, file: Option<String>) {
-        self.pedigreeFile = file;
-        self.hasAddedPedigreeFounders = false;
-    }
-    pub fn getPedigreeFile(&self) -> Option<&str> {
-        self.pedigreeFile.as_deref()
-    }
-    pub fn founderIds(&self) -> &[String] {
-        &self.founderIds
-    }
-    /// The caller supplies the strict SampleDBBuilder loader. Defer opening
-    /// a PED until the first variant and retry after a failed load.
-    fn initializeSampleDBAndSetFounders(
-        &mut self,
-        env: &mut JNIEnv,
-        load: impl FnOnce(&mut JNIEnv, &str) -> HtsResult<Vec<String>>,
-    ) -> HtsResult<()> {
-        if let Some(path) = self.pedigreeFile.as_deref() {
-            let founders = load(env, path)?;
-            self.founderIds.extend(founders);
-            self.hasAddedPedigreeFounders = true;
-        }
-        Ok(())
+    /// getFounderGenotypes passes new HashSet<>(founderIds) to HTSJDK.
+    /// Resolve that iteration order once per immutable command-line list.
+    /// Summation over PLs must not depend on the Rust hash seed or on the
+    /// order of arguments in a VCF header.
+    pub(crate) fn orderedFounderIds(names: &[String]) -> HtsResult<Vec<String>> {
+        use rupicard_jdk::java::util::hash_set::HashSet;
+        if names.is_empty() { return Ok(Vec::new()); }
+        let unsupported = || crate::failure::Failure(69,
+            "Unsupported Java hash set tree for founder IDs".into());
+        let set = HashSet::fromCollection(names.iter().cloned()).map_err(|_| unsupported())?;
+        let ordered = set.iter().map_err(|_| unsupported())?.cloned().collect();
+        Ok(ordered)
     }
 
-    pub fn getFounderGenotypes<'j>(
-        &mut self,
-        env: &mut JNIEnv<'j>,
-        vc: &JObject,
-        load: impl FnOnce(&mut JNIEnv, &str) -> HtsResult<Vec<String>>,
-    ) -> HtsResult<JObject<'j>> {
-        if self.pedigreeFile.is_some() && !self.hasAddedPedigreeFounders {
-            self.initializeSampleDBAndSetFounders(env, load)?;
-        }
-        Self::selectFounderGenotypes(env, vc, &self.founderIds)
+    pub fn new(pedigreeFile: Option<&str>) -> Self {
+        Self { pedigreeFile: pedigreeFile.map(str::to_owned), trios: None }
     }
 
-    pub(crate) fn selectFounderGenotypes<'j>(
-        env: &mut JNIEnv<'j>,
-        vc: &JObject,
-        idsToUse: &[String],
-    ) -> HtsResult<JObject<'j>> {
-        if idsToUse.is_empty() {
-            return Ok(env
-                .call_method(
-                    vc,
-                    "getGenotypes",
-                    "()Lhtsjdk/variant/variantcontext/GenotypesContext;",
-                    &[],
-                )?
-                .l()?);
-        }
-        env.with_local_frame_returning_local(8, |env| {
-            let ids = env.new_object("java/util/ArrayList", "()V", &[])?;
-            for id in idsToUse {
-                let value = env.new_string(id)?;
-                env.call_method(&ids, "add", "(Ljava/lang/Object;)Z", &[(&value).into()])?;
-                env.delete_local_ref(value)?;
-            }
-            let founders = env.new_object(
-                "java/util/HashSet",
-                "(Ljava/util/Collection;)V",
-                &[(&ids).into()],
-            )?;
-            Ok(env
-                .call_method(
-                    vc,
-                    "getGenotypes",
-                    "(Ljava/util/Set;)Lhtsjdk/variant/variantcontext/GenotypesContext;",
-                    &[(&founders).into()],
-                )?
-                .l()?)
-        })
-    }
-
-    pub(crate) fn supplied(&self) -> bool {
-        !self.founderIds.is_empty() || self.pedigreeFile.is_some()
-    }
-    pub fn validateArgumentsWhenPedigreeRequired(&self) -> Option<&'static str> {
-        match (self.pedigreeFile.is_some(), self.founderIds.is_empty()) {
-            (false,false)=>Some("PossibleDenovo annotation will not be calculated, must provide a valid PED file (-ped). Founder-id arguments cannot be used for this annotation"),
-            (false,true)=>Some("PossibleDenovo Annotation will not be calculated, must provide a valid PED file (-ped) from the command line."),
-            (true,false)=>Some("PossibleDenovo annotation does not take founder-id arguments, trio information will be extracted only from the provided PED file"),
-            (true,true)=>None,
-        }
-    }
-
-    pub fn validateArguments(&self, env: &mut JNIEnv, annotation: &str) -> HtsResult<()> {
-        let message = match annotation {
-            "PossibleDeNovo" | "TransmittedSingleton" => self.validateArgumentsWhenPedigreeRequired().map(str::to_owned),
-            _ if !self.supplied() => Some(format!("{annotation} annotation will not be calculated, no 'founder-id' or 'pedigree' arguments provided")),
-            _ => None,
+    pub fn validateArgumentsWhenPedigreeRequired(&self, name: &str, founders: bool) {
+        if !warnEnabled() { return; }
+        let message = match (self.pedigreeFile.as_deref(), founders) {
+            (None, true) => "PossibleDenovo annotation will not be calculated, must provide a valid PED file (-ped). Founder-id arguments cannot be used for this annotation",
+            (None, false) => "PossibleDenovo Annotation will not be calculated, must provide a valid PED file (-ped) from the command line.",
+            (Some(_), true) => "PossibleDenovo annotation does not take founder-id arguments, trio information will be extracted only from the provided PED file",
+            _ => return,
         };
-        if let Some(message) = message {
-            crate::logging_utils::log(
-                env,
-                &format!("org.broadinstitute.hellbender.tools.walkers.annotator.{annotation}"),
-                "warn",
-                &message,
-            )?;
-        }
-        Ok(())
+        eprintln!("WARN  {name} - {message}");
     }
+
+    pub fn getTrios(&mut self, singletons: bool) -> HtsResult<&[Trio]> {
+        if self.trios.is_none() {
+            let db = SampleDB::createSampleDBFromPedigree(self.pedigreeFile.as_deref())?;
+            let trios = db.getTrios()?;
+            if singletons && warnEnabled() {
+                if trios.is_empty() {
+                    eprintln!("WARN  TransmittedSingleton - Submitted pedigree has no trios. TransmittedSingleton annotation will not be calculated.");
+                } else if db.getFamilies(None).into_values().any(|family| {
+                    family.into_iter().filter(|child| db.getParents(child).is_some()).nth(1).is_some()
+                }) {
+                    // Like the original, only issue a warning. Do not discard children.
+                    eprintln!("WARN  TransmittedSingleton - Submitted pedigree has non-trio families. TransmittedSingleton annotation is only valid for trios. Non-trio families (such as quads) will be ignored.");
+                }
+            }
+            self.trios = Some(trios);
+        }
+        Ok(self.trios.as_deref().unwrap_or_default())
+    }
+}
+
+pub(crate) fn contextHasTrioGQs<'a>(
+    vc: &'a VariantContext,
+    trio: &Trio,
+) -> HtsResult<Option<[&'a Genotype; 3]>> {
+    let lookup = |name: &str| -> HtsResult<Option<&'a Genotype>> {
+        if name.is_empty() { return Ok(None); }
+        Ok(vc.getGenotype(name).map_err(internal)?.filter(|g| g.hasGQ()).map(|g| g.as_ref()))
+    };
+    let Some(mom) = lookup(trio.getMaternalID())? else { return Ok(None) };
+    let Some(dad) = lookup(trio.getPaternalID())? else { return Ok(None) };
+    let Some(child) = lookup(trio.getChildID())? else { return Ok(None) };
+    Ok(Some([mom, dad, child]))
 }

@@ -1,7 +1,3 @@
-#![allow(non_snake_case)]
-#[cfg(feature="htsjdk-jni")]
-use crate::reference_types::{Failure,HtsResult};
-#[cfg(not(feature="htsjdk-jni"))]
 use crate::failure::{Failure,HtsResult};
 
 pub struct AssemblyRegionArgumentCollection {
@@ -76,51 +72,5 @@ impl AssemblyRegionArgumentCollection {
             )));
         }
         Ok(())
-    }
-}
-
-#[cfg(all(feature="jdk-math",feature="htsjdk-jni"))]
-pub(crate) mod arguments {
-    use super::AssemblyRegionArgumentCollection;
-    use crate::{
-        command_line_program::{Argument, Cardinality::{Bool, Optional}},
-        haplotype_caller_argument_collection::Value,
-        reference_types::HtsResult,
-        variant_walker::arguments::arg,
-    };
-    pub(crate) const ARGUMENTS: &[Argument] = &[
-        arg("force-active", "", "Boolean", Bool),
-        arg("min-assembly-region-size", "", "Integer", Optional),
-        arg("max-assembly-region-size", "", "Integer", Optional),
-        arg("active-probability-threshold", "", "Double", Optional),
-        arg("max-prob-propagation-distance", "", "Integer", Optional),
-        arg("assembly-region-padding", "", "Integer", Optional),
-        arg("padding-around-indels", "", "Integer", Optional),
-        arg("padding-around-snps", "", "Integer", Optional),
-        arg("padding-around-strs", "", "Integer", Optional),
-        arg("max-extension-into-assembly-region-padding-legacy", "", "Integer", Optional),
-        arg("max-reads-per-alignment-start", "", "Integer", Optional),
-        arg("enable-legacy-assembly-region-trimming", "", "Boolean", Bool),
-    ];
-    impl AssemblyRegionArgumentCollection {
-        pub(crate) fn bind(&mut self, env:&mut jni::JNIEnv, field:&Argument, values:&[String])->HtsResult<bool> {
-            let value=Value{field,values};
-            match field.name {
-                "force-active" => self.forceActive = value.flag(env)?,
-                "min-assembly-region-size" => self.minAssemblyRegionSize = value.integer(env)?,
-                "max-assembly-region-size" => self.maxAssemblyRegionSize = value.integer(env)?,
-                "active-probability-threshold" => self.activeProbThreshold = value.double(env)?,
-                "max-prob-propagation-distance" => self.maxProbPropagationDistance = value.integer(env)?,
-                "assembly-region-padding" => self.assemblyRegionPadding = value.integer(env)?,
-                "padding-around-indels" => self.indelPaddingForGenotyping = value.integer(env)?,
-                "padding-around-snps" => self.snpPaddingForGenotyping = value.integer(env)?,
-                "padding-around-strs" => self.strPaddingForGenotyping = value.integer(env)?,
-                "max-extension-into-assembly-region-padding-legacy" => self.maxExtensionIntoRegionPadding = value.integer(env)?,
-                "max-reads-per-alignment-start" => self.maxReadsPerAlignmentStart = value.integer(env)?,
-                "enable-legacy-assembly-region-trimming" => self.enableLegacyAssemblyRegionTrimming = value.flag(env)?,
-                _=>return Ok(false),
-            }
-            Ok(true)
-        }
     }
 }

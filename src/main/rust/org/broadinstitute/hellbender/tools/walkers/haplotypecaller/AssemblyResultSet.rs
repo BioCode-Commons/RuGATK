@@ -1,132 +1,129 @@
-//! Ordered assembly results for ordinary haplotypes.
+//! AssemblyResultSet.trimTo for an existing assembly. The graph objects
+//! already satisfy the source set's one-result-per-k-mer constraint. Trim
+//! only transfers those associations, so the graph type is opaque here.
 #![allow(non_snake_case)]
 use crate::{
-    assembly_region::AssemblyRegion,
-    assembly_result::{AssemblyResult, SharedHaplotype},
-    haplotype::Haplotype,
-    haplotype_event::{invalid, Event},
-    haplotype_event_map::EventMap,
-    long_homopolymer_haplotype_collapsing_engine::LongHomopolymerHaplotypeCollapsingEngine,
-    instance_method::invoke,
-    read_threading_graph::ReadThreadingGraph,
-    reference_types::{Failure, HtsResult},
+    assembly_region_native::TrimmedRegion,
+    failure::{Failure, HtsResult},
+    haplotype_native::Haplotype,
     simple_interval::SimpleInterval,
 };
-use jni::JNIEnv;
-use std::{
-    cmp::Ordering,
-    collections::{BTreeMap, HashMap, HashSet},
-    rc::Rc,
-};
+use std::collections::HashMap;
 
 fn state(message: &str) -> Failure {
     Failure(3, format!("java.lang.IllegalStateException: {message}"))
 }
 
-// Haplotype.equals uses the three fields below. Its location, score and CIGAR
-// can change without affecting membership. Iteration always uses insertion order.
-#[derive(PartialEq, Eq, Hash)]
-struct Key(Rc<Vec<u8>>, bool, i32);
-impl Key {
-    fn of(h: &Haplotype) -> Self {
-        Self(h.sharedBases(), h.isReference(), h.getUniquenessValue())
-    }
+pub struct AssemblyResultSet<'a, A> {
+    /// Original getHaplotypeList insertion order, including the reference.
+    pub haplotypes: &'a [Haplotype],
+    pub refHaplotype: Option<&'a Haplotype>,
+    pub assemblyResultByHaplotype: &'a HashMap<&'a Haplotype, &'a A>,
+    pub fullReferenceWithPadding: Option<&'a [u8]>,
+    pub paddedReferenceLoc: Option<&'a SimpleInterval>,
 }
 
-#[derive(Default)]
-pub struct AssemblyResultSet {
-    assemblyResultByKmerSize: BTreeMap<i32, Rc<AssemblyResult>>,
-    haplotypes: Vec<SharedHaplotype>,
-    members: HashSet<Key>,
-    originalAssemblyHaps: Vec<SharedHaplotype>,
-    assemblyResultByHaplotype: HashMap<Key, Rc<AssemblyResult>>,
-    regionForGenotyping: Option<Rc<AssemblyRegion>>,
-    haplotypeCollapsingEngine: Option<LongHomopolymerHaplotypeCollapsingEngine>,
-    fullReferenceWithPadding: Option<Rc<[u8]>>,
-    paddedReferenceLoc: Option<Rc<SimpleInterval>>,
-    variationPresent: bool,
-    refHaplotype: Option<SharedHaplotype>,
-    variationEvents: Option<Rc<Vec<Rc<Event>>>>,
-    lastMaxMnpDistanceUsed: Option<i32>,
-    debug: bool,
-    isPartiallyDeterminedList: bool,
+pub struct TrimmedHaplotype<'a, A> {
+    pub haplotype: Haplotype,
+    pub original: &'a Haplotype,
+    pub assemblyResult: Option<&'a A>,
 }
-impl AssemblyResultSet {
-    pub fn new() -> Self {
-        Self::default()
+
+pub struct TrimmedAssemblyResultSet<'a, 'r, A> {
+    haplotypes: Vec<TrimmedHaplotype<'a, A>>,
+    refIndex: usize,
+    pub regionForGenotyping: &'r TrimmedRegion<'r>,
+    pub fullReferenceWithPadding: Option<&'a [u8]>,
+    pub paddedReferenceLoc: Option<&'a SimpleInterval>,
+    pub variationPresent: bool,
+}
+impl<'a, A> TrimmedAssemblyResultSet<'a, '_, A> {
+    pub fn getHaplotypeList(&self) -> &[TrimmedHaplotype<'a, A>] {
+        &self.haplotypes
     }
-    pub fn trimTo(
+    pub fn getHaplotypeCount(&self) -> usize {
+        self.haplotypes.len()
+    }
+    pub fn getReferenceHaplotype(&self) -> &Haplotype {
+        &self.haplotypes[self.refIndex].haplotype
+    }
+    pub fn isVariationPresent(&self) -> bool {
+        self.variationPresent && self.haplotypes.len() > 1
+    }
+}
+impl<'a, A> AssemblyResultSet<'a, A> {
+    pub fn trimTo<'r>(
         &self,
-        env: &mut JNIEnv,
-        trimmedAssemblyRegion: Rc<AssemblyRegion>,
-    ) -> HtsResult<Self> {
+        trimmedAssemblyRegion: &'r TrimmedRegion<'r>,
+    ) -> HtsResult<TrimmedAssemblyResultSet<'a, 'r, A>> {
         let originals =
-            self.calculateOriginalByTrimmedHaplotypes(env, trimmedAssemblyRegion.getPaddedSpan())?;
+            self.calculateOriginalByTrimmedHaplotypes(&trimmedAssemblyRegion.paddedSpan)?;
         if self.refHaplotype.is_none() {
             return Err(state("refHaplotype is null"));
         }
-        let mut result = Self::new();
-        for (trimmed, original) in originals {
-            let h = Rc::new(std::cell::RefCell::new(trimmed));
-            if let Some(ar) = self
-                .assemblyResultByHaplotype
-                .get(&Key::of(&original.borrow()))
-            {
-                result.addWithResult(h, ar.clone())?;
-            } else {
-                result.add(h)?;
+        let mut haplotypes = Vec::with_capacity(originals.len());
+        let mut refIndex = None;
+        for (haplotype, original) in originals {
+            if haplotype.isReference() && refIndex.replace(haplotypes.len()).is_some() {
+                return Err(state(
+                    "the assembly-result-set already have a reference haplotype that is different",
+                ));
             }
+            haplotypes.push(TrimmedHaplotype {
+                haplotype,
+                original,
+                assemblyResult: self.assemblyResultByHaplotype.get(original).copied(),
+            });
         }
-        result.setRegionForGenotyping(trimmedAssemblyRegion);
-        result.fullReferenceWithPadding = self.fullReferenceWithPadding.clone();
-        result.paddedReferenceLoc = self.paddedReferenceLoc.clone();
-        // The flag uses the untrimmed set, even when trimming removed an alternate.
-        result.variationPresent = self.haplotypes.iter().any(|h| !h.borrow().isReference());
-        if result.refHaplotype.is_none() {
-            return Err(state("missing reference haplotype in the trimmed set"));
-        }
-        Ok(result)
+        // As in the Java method this flag is computed on the untrimmed set.
+        let variationPresent = self.haplotypes.iter().any(|h| !h.isReference());
+        Ok(TrimmedAssemblyResultSet {
+            haplotypes,
+            refIndex: refIndex
+                .ok_or_else(|| state("missing reference haplotype in the trimmed set"))?,
+            regionForGenotyping: trimmedAssemblyRegion,
+            fullReferenceWithPadding: self.fullReferenceWithPadding,
+            paddedReferenceLoc: self.paddedReferenceLoc,
+            variationPresent,
+        })
     }
     fn calculateOriginalByTrimmedHaplotypes(
         &self,
-        env: &mut JNIEnv,
         span: &SimpleInterval,
-    ) -> HtsResult<Vec<(Haplotype, SharedHaplotype)>> {
-        let mut trimmed = self.trimDownHaplotypes(env, span)?;
-        // Keep each original attached to its key during the stable sort instead of
-        // reconstructing a second ordered map after looking up each original.
-        trimmed.sort_by(|(a, _), (b, _)| a.SIZE_AND_BASE_ORDER(b));
-        Ok(trimmed)
+    ) -> HtsResult<Vec<(Haplotype, &'a Haplotype)>> {
+        let mut pairs = self.trimDownHaplotypes(span)?;
+        // Equal sequences have already collapsed. Keep each original attached
+        // during sorting rather than copying it to a second linked map.
+        pairs.sort_by(|(a, _), (b, _)| a.SIZE_AND_BASE_ORDER(b));
+        Ok(pairs)
     }
     fn trimDownHaplotypes(
         &self,
-        env: &mut JNIEnv,
         span: &SimpleInterval,
-    ) -> HtsResult<Vec<(Haplotype, SharedHaplotype)>> {
-        use std::collections::hash_map::Entry;
-        let mut by_trimmed = HashMap::new();
-        for original in &self.haplotypes {
-            let h = original.borrow();
-            if let Some(trimmed) = h.trim(env, span, true)? {
-                match by_trimmed.entry(Key::of(&trimmed)) {
-                    Entry::Vacant(slot) => {
-                        slot.insert((trimmed, original.clone()));
-                    }
-                    Entry::Occupied(mut slot) if h.isReference() => {
-                        slot.insert((trimmed, original.clone()));
-                    }
-                    Entry::Occupied(_) => {}
+    ) -> HtsResult<Vec<(Haplotype, &'a Haplotype)>> {
+        let mut originalByTrimmedHaplotypes = HashMap::with_capacity(self.haplotypes.len());
+        for original in self.haplotypes {
+            if let Some(trimmed) = original.trim(span, true)? {
+                if original.isReference() {
+                    // A simple replacement retains the old key, and with it
+                    // the wrong CIGAR/score if the reference follows an alt.
+                    originalByTrimmedHaplotypes.remove(&trimmed);
+                    originalByTrimmedHaplotypes.insert(trimmed, original);
+                } else {
+                    originalByTrimmedHaplotypes
+                        .entry(trimmed)
+                        .or_insert(original);
                 }
-            } else if h.isReference() {
+            } else if original.isReference() {
                 return Err(state("trimming eliminates the reference haplotype"));
             }
         }
-        let mut pairs = Vec::with_capacity(by_trimmed.len());
-        for (mut trimmed, original) in by_trimmed.into_values() {
-            if original.borrow().isReference() {
-                // Rebuilding the reference resets its k-mer size, just as in GATK.
-                let mut fixed = Haplotype::new(env, trimmed.getBases(), true)?;
-                fixed.setCigar(trimmed.getCigar().expect("trim assigns a cigar"))?;
+        let mut pairs = Vec::with_capacity(originalByTrimmedHaplotypes.len());
+        for (mut trimmed, original) in originalByTrimmedHaplotypes {
+            if original.isReference() {
+                // Rebuilding the reference deliberately resets its k-mer size.
+                let mut fixed = Haplotype::new(trimmed.getBases(), true)?;
+                fixed.setCigar(trimmed.getCigar().expect("trim always sets the CIGAR"))?;
                 fixed.setGenomeLocation(span.clone());
                 fixed.setScore(trimmed.getScore());
                 fixed.setAlignmentStartHapwrtRef(trimmed.getAlignmentStartHapwrtRef());
@@ -136,294 +133,396 @@ impl AssemblyResultSet {
         }
         Ok(pairs)
     }
-    pub fn getReferenceHaplotype(&self) -> Option<&SharedHaplotype> {
-        self.refHaplotype.as_ref()
+}
+
+/// A source haplotype's events belong to its current alignment. As in GATK,
+/// an absent event map imposes no overlap restriction.
+pub fn makeHaplotypeWithInsertedEvent(
+    baseHaplotype: &Haplotype,
+    baseEvents: Option<&crate::haplotype_event_map_native::EventMap>,
+    refHaplotype: &Haplotype,
+    event: &crate::haplotype_event_native::Event,
+    haplotypeToReferenceSWParameters: crate::smith_waterman::Parameters,
+) -> HtsResult<Option<Haplotype>> {
+    use crate::{cigar_utils::calculateCigar, smith_waterman::OverhangStrategy};
+    if baseEvents.is_some_and(|map| {
+        map.getEvents().any(|other| {
+            event.getContig() == other.getContig()
+                && event.getStart() <= other.getEnd()
+                && other.getStart() <= event.getEnd()
+        })
+    }) {
+        return Ok(None);
+    }
+    let Some(mut inserted) =
+        baseHaplotype.insertAllele(event.refAllele(), event.altAllele(), event.getStart())?
+    else {
+        return Ok(None);
+    };
+    let cigar = calculateCigar(
+        refHaplotype.getBases(), inserted.getBases(),
+        haplotypeToReferenceSWParameters, OverhangStrategy::Indel,
+    )?.ok_or_else(|| Failure(3, "java.lang.NullPointerException: Cannot invoke \"java.lang.Iterable.iterator()\" because \"elements\" is null".into()))?;
+    inserted.setCigar(&cigar)?;
+    if let Some(loc) = refHaplotype.getGenomeLocation() {
+        inserted.setGenomeLocation(loc.clone());
+    }
+    inserted.setAlignmentStartHapwrtRef(refHaplotype.getAlignmentStartHapwrtRef());
+    Ok(Some(inserted))
+}
+
+use crate::{
+    haplotype_event_map_native::{EventMap, HaplotypeAlignment},
+    haplotype_event_native::{argument, Event},
+    smith_waterman::Parameters,
+};
+use ruhtsjdk::htsjdk::variant::variantcontext::Allele;
+use std::collections::HashSet;
+
+/// Ordinary assembled haplotypes after force calling. Each input stays
+/// borrowed, followed by unique additions in LinkedHashSet insertion order.
+pub struct GivenAlleleResult<'a> {
+    original: &'a [Haplotype],
+    added: Vec<Haplotype>,
+    eventMaps: Vec<EventMap>,
+    pub variationPresent: bool,
+}
+impl GivenAlleleResult<'_> {
+    pub fn getHaplotypeList(&self) -> impl Iterator<Item = (&Haplotype, &EventMap)> {
+        self.original
+            .iter()
+            .chain(self.added.iter())
+            .zip(&self.eventMaps)
+    }
+    pub fn getVariationEvents(&self) -> Vec<&Event> {
+        getAllVariantContexts(&self.eventMaps)
+    }
+}
+
+fn haplotypeEventComparator(a: &Event, b: &Event) -> std::cmp::Ordering {
+    a.getStart()
+        .cmp(&b.getStart())
+        .then_with(|| a.refAllele().length().cmp(&b.refAllele().length()))
+        .then_with(|| a.altAllele().cmp(b.altAllele()))
+}
+
+fn getAllVariantContexts(maps: &[EventMap]) -> Vec<&Event> {
+    // The TreeSet comparator differs from Event.equals. Stable sorting
+    // retains the first event when two different sources compare equal.
+    let mut events = maps
+        .iter()
+        .flat_map(EventMap::getEvents)
+        .collect::<Vec<_>>();
+    events.sort_by(|a, b| haplotypeEventComparator(a, b));
+    events.dedup_by(|a, b| haplotypeEventComparator(a, b).is_eq());
+    events
+}
+
+/// Event maps are aligned with the input haplotypes, including the reference.
+/// The ordered union retains the first event under HAPLOTYPE_EVENT_COMPARATOR.
+pub struct VariationEvents {
+    maxMnpDistance: i32,
+    eventMaps: Vec<EventMap>,
+    events: Vec<Event>,
+}
+
+impl VariationEvents {
+    pub fn eventMaps(&self) -> &[EventMap] {
+        &self.eventMaps
+    }
+    pub fn maxMnpDistance(&self) -> i32 {
+        self.maxMnpDistance
+    }
+    pub fn events(&self) -> &[Event] {
+        &self.events
+    }
+}
+
+fn buildEventMap(
+    h: &Haplotype,
+    reference: Option<&[u8]>,
+    loc: Option<&SimpleInterval>,
+    maxMnpDistance: i32,
+) -> HtsResult<EventMap> {
+    let missing = || Failure(3, "java.lang.NullPointerException".into());
+    EventMap::fromHaplotype(
+        HaplotypeAlignment {
+            bases: h.getBases(),
+            cigar: h.getCigar().ok_or_else(missing)?,
+            alignmentStartHapwrtRef: h.getAlignmentStartHapwrtRef(),
+            collapsed: h.isCollapsed(),
+        },
+        reference.ok_or_else(missing)?,
+        loc.ok_or_else(missing)?,
+        maxMnpDistance,
+    )
+}
+
+fn regenerateVariationEvents<'a>(
+    haplotypes: impl Iterator<Item = &'a Haplotype>,
+    reference: Option<&[u8]>,
+    loc: Option<&SimpleInterval>,
+    maxMnpDistance: i32,
+) -> HtsResult<VariationEvents> {
+    if maxMnpDistance < 0 {
+        return Err(argument("maxMnpDistance may not be negative."));
+    }
+    let eventMaps = haplotypes
+        .map(|h| buildEventMap(h, reference, loc, maxMnpDistance))
+        .collect::<HtsResult<Vec<_>>>()?;
+    let events = getAllVariantContexts(&eventMaps)
+        .into_iter()
+        .cloned()
+        .collect();
+    Ok(VariationEvents {
+        maxMnpDistance,
+        eventMaps,
+        events,
+    })
+}
+
+impl<A> AssemblyResultSet<'_, A> {
+    pub fn getVariationEvents(&self, maxMnpDistance: i32) -> HtsResult<VariationEvents> {
+        regenerateVariationEvents(
+            self.haplotypes.iter(),
+            self.fullReferenceWithPadding,
+            self.paddedReferenceLoc,
+            maxMnpDistance,
+        )
+    }
+}
+
+impl<A> TrimmedAssemblyResultSet<'_, '_, A> {
+    pub fn getVariationEvents(&self, maxMnpDistance: i32) -> HtsResult<VariationEvents> {
+        regenerateVariationEvents(
+            self.haplotypes.iter().map(|h| &h.haplotype),
+            self.fullReferenceWithPadding,
+            self.paddedReferenceLoc,
+            maxMnpDistance,
+        )
+    }
+}
+
+fn isSymbolic(a: &Allele) -> bool {
+    a == &Allele::NO_CALL || a.getDisplayBases() == b"-" || a == &Allele::SPAN_DEL || a.isSymbolic()
+}
+
+impl<'a, A> AssemblyResultSet<'a, A> {
+    /// Insert given alleles into fresh ordinary (non-PD) haplotypes, with
+    /// no debug output. None means Java returned before even inspecting the
+    /// source. A nonempty input refreshes maps at the given maxMnpDistance.
+    pub fn addGivenAlleles(
+        &self,
+        givenAlleles: &[Event],
+        maxMnpDistance: i32,
+        haplotypeToReferenceSWParameters: Parameters,
+    ) -> HtsResult<Option<GivenAlleleResult<'a>>> {
+        const NUM_HAPLOTYPES_TO_INJECT_FORCE_CALLING_ALLELES_INTO: usize = 5;
+        if givenAlleles.is_empty() {
+            return Ok(None);
+        }
+        if maxMnpDistance < 0 {
+            return Err(argument("maxMnpDistance may not be negative."));
+        }
+        let missing = || Failure(3, "java.lang.NullPointerException".into());
+        let build = |h: &Haplotype| {
+            buildEventMap(
+                h,
+                self.fullReferenceWithPadding,
+                self.paddedReferenceLoc,
+                maxMnpDistance,
+            )
+        };
+        let mut eventMaps = self
+            .haplotypes
+            .iter()
+            .map(build)
+            .collect::<HtsResult<Vec<_>>>()?;
+        let assembled = getAllVariantContexts(&eventMaps)
+            .into_iter()
+            .collect::<HashSet<_>>();
+
+        // Double.compare canonicalizes all NaNs and distinguishes signed zero.
+        let score = |h: &Haplotype| {
+            if h.getScore().is_nan() {
+                f64::NAN
+            } else {
+                h.getScore()
+            }
+        };
+        let mut baseHaplotypes = self.haplotypes.iter().zip(&eventMaps).collect::<Vec<_>>();
+        baseHaplotypes.sort_by(|(a, _), (b, _)| {
+            b.isReference()
+                .cmp(&a.isReference())
+                .then_with(|| score(b).total_cmp(&score(a)))
+        });
+        baseHaplotypes.truncate(NUM_HAPLOTYPES_TO_INJECT_FORCE_CALLING_ALLELES_INTO);
+
+        // Both membership tests and the list of sources are snapshots. In
+        // particular an insertion does not become a source for the next one.
+        let original = self.haplotypes.iter().collect::<HashSet<_>>();
+        let mut added = HashMap::new();
+        for given in givenAlleles {
+            if assembled.contains(given) || isSymbolic(given.altAllele()) {
+                continue;
+            }
+            for &(base, events) in &baseHaplotypes {
+                if let Some(inserted) = makeHaplotypeWithInsertedEvent(
+                    base,
+                    Some(events),
+                    self.refHaplotype.ok_or_else(missing)?,
+                    given,
+                    haplotypeToReferenceSWParameters,
+                )? {
+                    if !original.contains(&inserted) {
+                        let next = added.len();
+                        added.entry(inserted).or_insert(next);
+                    }
+                }
+            }
+        }
+        let mut additions = added.into_iter().collect::<Vec<_>>();
+        additions.sort_unstable_by_key(|(_, order)| *order);
+        let added = additions.into_iter().map(|(h, _)| h).collect::<Vec<_>>();
+        // regenerateVariationEvents uses the very same alignment, reference
+        // and maxMnpDistance for unchanged inputs, so retain those maps.
+        for h in &added {
+            eventMaps.push(build(h)?);
+        }
+        let variationPresent =
+            !added.is_empty() || self.haplotypes.iter().any(|h| !h.isReference());
+        Ok(Some(GivenAlleleResult {
+            original: self.haplotypes,
+            added,
+            eventMaps,
+            variationPresent,
+        }))
+    }
+}
+
+/// The event set used by HaplotypeCallerEngine.callRegion for trimming.
+/// Bad events only exclude assembled events. Both pileup and given alleles
+/// are then added, in that order, with the TreeSet comparator. With the
+/// ordinary empty inputs, reuse the existing ordered event slice.
+pub fn allVariationEvents<'a>(
+    assembled: &'a [Event],
+    goodPileupEvents: &[Event],
+    badPileupEvents: &HashSet<Event>,
+    givenAlleles: &[Event],
+) -> std::borrow::Cow<'a, [Event]> {
+    use std::borrow::Cow;
+    if goodPileupEvents.is_empty() && badPileupEvents.is_empty() && givenAlleles.is_empty() {
+        return Cow::Borrowed(assembled);
+    }
+    let mut events = assembled
+        .iter()
+        .filter(|e| !badPileupEvents.contains(*e))
+        .chain(goodPileupEvents)
+        .chain(givenAlleles)
+        .cloned()
+        .collect::<Vec<_>>();
+    events.sort_by(haplotypeEventComparator);
+    events.dedup_by(|a, b| haplotypeEventComparator(a, b).is_eq());
+    Cow::Owned(events)
+}
+
+impl<'a> AssemblyResultSet<'a, ()> {
+    /// The ordinary sequence-graph branch calls add(h), not add(h, result).
+    /// Its associations remain empty even when a variant was discovered.
+    pub(crate) fn fromSequenceGraph(
+        haplotypes: &'a [Haplotype],
+        refHaplotype: &'a Haplotype,
+        fullReferenceWithPadding: Option<&'a [u8]>,
+        paddedReferenceLoc: Option<&'a SimpleInterval>,
+    ) -> Self {
+        use std::sync::LazyLock;
+        static EMPTY: LazyLock<HashMap<&'static Haplotype, &'static ()>> =
+            LazyLock::new(HashMap::new);
+        Self {
+            haplotypes,
+            refHaplotype: Some(refHaplotype),
+            assemblyResultByHaplotype: &EMPTY,
+            fullReferenceWithPadding,
+            paddedReferenceLoc,
+        }
+    }
+}
+
+/// A contiguous list for the native likelihood calculators. The original
+/// region remains with the caller so its trimmed reads can be filtered
+/// independently without cloning either the reads or the haplotypes.
+pub struct GenotypingAssembly {
+    haplotypes: Vec<Haplotype>,
+    refIndex: usize,
+    variationPresent: bool,
+    eventMaps: Option<Vec<EventMap>>,
+    preRemovalEvents: Option<Vec<Event>>,
+    lastMaxMnpDistanceUsed: i32,
+}
+
+impl GenotypingAssembly {
+    pub fn getHaplotypeList(&self) -> &[Haplotype] {
+        &self.haplotypes
+    }
+    pub fn getReferenceHaplotype(&self) -> &Haplotype {
+        &self.haplotypes[self.refIndex]
     }
     pub fn isVariationPresent(&self) -> bool {
         self.variationPresent && self.haplotypes.len() > 1
     }
-    pub fn debugDump(&self, env: &mut JNIEnv, owner: &str) -> HtsResult<()> {
-        if self.haplotypes.is_empty() {
-            return Ok(());
-        }
-        let region = self
-            .getRegionForGenotyping()
-            .ok_or_else(|| Failure(3, "java.lang.NullPointerException".into()))?;
-        let first = self.haplotypes[0].borrow();
-        let coords = first
-            .getGenomeLocation()
-            .map_or_else(|| "null".into(), ToString::to_string);
-        let mut lines = vec![
-            format!("Active Region {}", region.getSpan()),
-            format!("Extended Act Region {}", region.getPaddedSpan()),
-            format!("Ref haplotype coords {coords}"),
-            format!("Haplotype count {}", self.getHaplotypeCount()),
-        ];
-        let mut counts = BTreeMap::<i32, usize>::new();
-        for ar in self.assemblyResultByHaplotype.values() {
-            *counts.entry(ar.getKmerSize()?).or_default() += 1;
-        }
-        lines.push(format!("Kmer sizes count {}", counts.len()));
-        lines.push(format!(
-            "Kmer sizes values {:?}",
-            counts.keys().collect::<Vec<_>>()
-        ));
-        for (size, n) in counts {
-            lines.push(format!("Kmer size {size} count {n}"));
-        }
-        for line in lines {
-            crate::logging_utils::log(env, owner, "debug", &line)?;
-        }
-        Ok(())
-    }
-    pub fn add(&mut self, h: SharedHaplotype) -> HtsResult<bool> {
-        if h.borrow().getGenomeLocation().is_none() {
-            return Err(invalid("haplotype genomeLocation cannot be null"));
-        }
-        if !self.members.insert(Key::of(&h.borrow())) {
-            return Ok(false);
-        }
-        self.haplotypes.push(h.clone());
-        self.updateReferenceHaplotype(&h)?;
-        Ok(true)
-    }
-    pub fn addWithResult(&mut self, h: SharedHaplotype, ar: Rc<AssemblyResult>) -> HtsResult<bool> {
-        if h.borrow().getGenomeLocation().is_none() {
-            return Err(invalid(
-                "the haplotype provided must have a genomic location",
-            ));
-        }
-        let added = self.addAssemblyResult(&ar)?;
-        let key = Key::of(&h.borrow());
-        if self.members.contains(&key) {
-            if let Some(prev) = self.assemblyResultByHaplotype.get(&key) {
-                if !Rc::ptr_eq(prev, &ar) {
-                    return Err(state(
-                        "there is already a different assembly result for the input haplotype",
-                    ));
-                }
-                return Ok(added);
-            }
-            self.assemblyResultByHaplotype.insert(key, ar);
-            return Ok(true);
-        }
-        self.members.insert(Key::of(&h.borrow()));
-        self.haplotypes.push(h.clone());
-        self.assemblyResultByHaplotype.insert(key, ar);
-        self.updateReferenceHaplotype(&h)?;
-        if !h.borrow().isReference() {
-            self.variationPresent = true;
-        }
-        Ok(true)
-    }
-    fn addAssemblyResult(&mut self, ar: &Rc<AssemblyResult>) -> HtsResult<bool> {
-        use std::collections::btree_map::Entry;
-        match self.assemblyResultByKmerSize.entry(ar.getKmerSize()?) {
-            Entry::Vacant(slot) => {
-                slot.insert(ar.clone());
-                Ok(true)
-            }
-            Entry::Occupied(slot) if Rc::ptr_eq(slot.get(), ar) => Ok(false),
-            _ => Err(state(
-                "a different assembly result with the same kmerSize was already added",
-            )),
-        }
-    }
-    pub fn getRegionForGenotyping(&self) -> Option<&AssemblyRegion> {
-        self.regionForGenotyping.as_deref()
-    }
-    /// Available while the trimmed genotyping region is still exclusively owned.
-    #[cfg(feature = "jdk-math")]
-    pub(crate) fn getRegionForGenotypingMut(&mut self) -> HtsResult<&mut AssemblyRegion> {
-        self.regionForGenotyping
-            .as_mut()
-            .and_then(Rc::get_mut)
-            .ok_or_else(|| state("missing or shared genotyping region"))
-    }
-    pub fn sharedRegionForGenotyping(&self) -> Option<Rc<AssemblyRegion>> {
-        self.regionForGenotyping.clone()
-    }
-    pub fn setRegionForGenotyping(&mut self, region: Rc<AssemblyRegion>) {
-        self.regionForGenotyping = Some(region);
-    }
-    pub fn getHaplotypeCollapsingEngine(&self) -> Option<&LongHomopolymerHaplotypeCollapsingEngine> {
-        self.haplotypeCollapsingEngine.as_ref()
-    }
-
-    pub fn setHaplotypeCollapsingEngine(
-        &mut self,
-        engine: Option<LongHomopolymerHaplotypeCollapsingEngine>,
-    ) {
-        self.haplotypeCollapsingEngine = engine;
-    }
-
-    pub fn getFullReferenceWithPadding(&self) -> Option<&[u8]> {
-        self.fullReferenceWithPadding.as_deref()
-    }
-    pub fn setFullReferenceWithPadding(&mut self, reference: Rc<[u8]>) {
-        self.fullReferenceWithPadding = Some(reference);
-    }
-    pub fn getPaddedReferenceLoc(&self) -> Option<&SimpleInterval> {
-        self.paddedReferenceLoc.as_deref()
-    }
-    pub fn setPaddedReferenceLoc(&mut self, loc: SimpleInterval) {
-        self.paddedReferenceLoc = Some(Rc::new(loc));
-    }
     pub fn getHaplotypeCount(&self) -> usize {
         self.haplotypes.len()
     }
-    pub fn getHaplotypeList(&self) -> &[SharedHaplotype] {
-        &self.haplotypes
-    }
-    pub fn getMaximumKmerSize(&self) -> HtsResult<i32> {
-        self.assemblyResultByKmerSize
-            .keys()
-            .next_back()
-            .copied()
-            .ok_or_else(|| state("there is yet no kmerSize in this assembly result set"))
-    }
-    pub fn hasMultipleKmerSizes(&self) -> bool {
-        self.assemblyResultByKmerSize.len() > 1
-    }
-    pub fn getMinimumKmerSize(&self) -> HtsResult<i32> {
-        self.assemblyResultByKmerSize
-            .keys()
-            .next()
-            .copied()
-            .ok_or_else(|| state("there is yet no kmerSize in this assembly result set"))
-    }
-    pub fn getUniqueReadThreadingGraph(&self, kmerSize: i32) -> Option<&ReadThreadingGraph> {
-        self.assemblyResultByKmerSize
-            .get(&kmerSize)?
-            .getThreadingGraph()
-    }
-    fn updateReferenceHaplotype(&mut self, h: &SharedHaplotype) -> HtsResult<()> {
-        if h.borrow().isReference() {
-            if self.refHaplotype.is_some() {
-                return Err(state(
-                    "the assembly-result-set already have a reference haplotype that is different",
-                ));
-            }
-            self.refHaplotype = Some(h.clone());
-        }
-        Ok(())
-    }
-    pub fn getVariationEvents(
-        &mut self,
-        env: &mut JNIEnv,
-        maxMnpDistance: i32,
-    ) -> HtsResult<Rc<Vec<Rc<Event>>>> {
-        if maxMnpDistance < 0 {
-            return Err(invalid("maxMnpDistance may not be negative."));
-        }
-        let same = self.lastMaxMnpDistanceUsed.replace(maxMnpDistance) == Some(maxMnpDistance);
-        if self.variationEvents.is_none()
-            || !same
-            || self.haplotypes.iter().any(|h| {
-                let h = h.borrow();
-                !h.isReference() && h.getEventMap().is_none()
-            })
-        {
-            self.regenerateVariationEvents(env, maxMnpDistance)?;
-        }
-        Ok(self
-            .variationEvents
-            .as_ref()
-            .expect("event map initialized")
-            .clone())
-    }
-    pub fn regenerateVariationEvents(
-        &mut self,
-        env: &mut JNIEnv,
-        maxMnpDistance: i32,
-    ) -> HtsResult<()> {
-        if maxMnpDistance < 0 {
-            return Err(invalid("maxMnpDistance may not be negative."));
-        }
-        if !self.haplotypes.is_empty() {
-            let missing = || Failure(3, "java.lang.NullPointerException".into());
-            EventMap::buildEventMapsForHaplotypes(
-                env,
-                self.haplotypes.iter().map(|h| h.borrow_mut()),
-                self.getFullReferenceWithPadding().ok_or_else(missing)?,
-                self.getPaddedReferenceLoc().ok_or_else(missing)?,
-                self.debug,
-                maxMnpDistance,
-            )?;
-        }
-        self.variationEvents = Some(Rc::new(Self::getAllVariantContexts(env, &self.haplotypes)?));
-        self.lastMaxMnpDistanceUsed = Some(maxMnpDistance);
-        self.variationPresent = self.haplotypes.iter().any(|h| !h.borrow().isReference());
-        Ok(())
-    }
-    /// The first two comparator keys are start and reference length. Only
-    /// alleles tied on those keys need HTSJDK's alternate-allele comparison.
-    fn getAllVariantContexts(
-        env: &mut JNIEnv,
-        haplotypes: &[SharedHaplotype],
-    ) -> HtsResult<Vec<Rc<Event>>> {
-        let mut groups = BTreeMap::<(i32, i32), Vec<Rc<Event>>>::new();
-        for h in haplotypes {
-            let h = h.borrow();
-            let map = h
-                .getEventMap()
-                .ok_or_else(|| Failure(3, "java.lang.NullPointerException".into()))?;
-            'event: for e in map.sharedEvents() {
-                let tied = groups
-                    .entry((e.getStart(), e.referenceLength()))
-                    .or_default();
-                let (mut left, mut right) = (0, tied.len());
-                while left < right {
-                    let mid = left + (right - left) / 2;
-                    let cmp = invoke!(
-                        env,
-                        e.altAllele(),
-                        "compareTo",
-                        "(Ljava/lang/Object;)I",
-                        &[tied[mid].altAllele().into()]
-                    )?
-                    .i()?;
-                    match cmp.cmp(&0) {
-                        Ordering::Equal => continue 'event,
-                        Ordering::Less => right = mid,
-                        Ordering::Greater => left = mid + 1,
-                    }
-                }
-                tied.insert(left, e.clone());
-            }
-        }
-        Ok(groups.into_values().flatten().collect())
-    }
-    pub fn setDebug(&mut self, debug: bool) {
-        self.debug = debug;
-    }
-    // Clearing the active set in GATK preserves k-mer associations and the
-    // previous event cache. Cache invalidation happens in getVariationEvents.
-    pub fn clearHaplotypes(&mut self) {
-        self.haplotypes.clear();
-        self.members.clear();
-        self.refHaplotype = None;
-    }
-    pub fn replaceAllHaplotypes(&mut self, list: &[SharedHaplotype]) -> HtsResult<()> {
-        self.clearHaplotypes();
-        for h in list {
-            self.add(h.clone())?;
-            if !h.borrow().isReference() {
-                self.variationPresent = true;
-            }
-        }
-        Ok(())
-    }
-    pub fn setPartiallyDeterminedMode(&mut self, mode: bool) {
-        self.isPartiallyDeterminedList = mode;
-    }
-    pub fn isPartiallyDeterminedList(&self) -> bool {
-        self.isPartiallyDeterminedList
-    }
-    pub fn storeAssemblyHaplotypes(&mut self) {
-        self.originalAssemblyHaps.clone_from(&self.haplotypes);
-    }
-    pub fn hasOverwrittenHaps(&self) -> bool {
-        !self.originalAssemblyHaps.is_empty()
+    pub fn eventMaps(&self) -> Option<&[EventMap]> {
+        self.eventMaps.as_deref()
     }
 }
+
+impl TrimmedAssemblyResultSet<'_, '_, ()> {
+    /// Complete ordinary sequence-graph trimming. This consumes the
+    /// correspondence to untrimmed haplotypes after trimTo has transferred
+    /// the reference and ordering. The original assembly remains unchanged.
+    pub fn addGivenAlleles(
+        self,
+        givenAlleles: &[Event],
+        maxMnpDistance: i32,
+        haplotypeToReferenceSWParameters: Parameters,
+    ) -> HtsResult<GenotypingAssembly> {
+        let mut result = GenotypingAssembly {
+            haplotypes: self.haplotypes.into_iter().map(|h| h.haplotype).collect(),
+            refIndex: self.refIndex,
+            variationPresent: self.variationPresent,
+            eventMaps: None,
+            preRemovalEvents: None,
+            lastMaxMnpDistanceUsed: maxMnpDistance,
+        };
+        if !givenAlleles.is_empty() {
+            let source = AssemblyResultSet::fromSequenceGraph(
+                &result.haplotypes,
+                result.getReferenceHaplotype(),
+                self.fullReferenceWithPadding,
+                self.paddedReferenceLoc,
+            );
+            if let Some(given) = source.addGivenAlleles(
+                givenAlleles,
+                maxMnpDistance,
+                haplotypeToReferenceSWParameters,
+            )? {
+                let GivenAlleleResult {
+                    added,
+                    eventMaps,
+                    variationPresent,
+                    ..
+                } = given;
+                result.haplotypes.extend(added);
+                result.eventMaps = Some(eventMaps);
+                result.variationPresent = variationPresent;
+            }
+        }
+        Ok(result)
+    }
+}
+
+#[path = "AssemblyResultSet/pileup.rs"]
+mod pileup;
+pub use pileup::HAPLOTYPE_DELETION_WARNING;

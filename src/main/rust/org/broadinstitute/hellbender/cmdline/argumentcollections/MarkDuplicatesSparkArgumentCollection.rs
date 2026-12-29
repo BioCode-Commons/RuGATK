@@ -38,7 +38,7 @@ pub(crate) struct MarkDuplicatesSparkArgumentCollection {
 }
 
 impl MarkDuplicatesSparkArgumentCollection {
-    pub(crate) fn parse(args: &ParsedArguments) -> HtsResult<Self> {
+    pub(crate) fn parse(args: &ParsedArguments, announceMode: bool) -> HtsResult<Self> {
         let strategy = MarkDuplicatesScoringStrategy::valueOf(
             args.get("duplicate-scoring-strategy")
                 .unwrap_or("SUM_OF_BASE_QUALITIES"),
@@ -68,7 +68,7 @@ impl MarkDuplicatesSparkArgumentCollection {
             }
         }
         Ok(Self {
-            flow: FlowArguments::parse(args)?,
+            flow: FlowArguments::parse(args, announceMode)?,
             duplicatesScoringStrategy: strategy,
             dontMarkUnmappedMates: args.get("do-not-mark-unmapped-mates") == Some("true"),
             taggingPolicy: policy,
@@ -88,25 +88,52 @@ pub(crate) struct FlowArguments {
 }
 
 impl FlowArguments {
-    // ModeArgumentUtils supplies defaults only. Preserve explicit false and zero.
-    fn parse(args: &ParsedArguments) -> HtsResult<Self> {
+    const fn getFlowModeArgValues() -> [(&'static str, &'static str); 4] {
+        [
+            ("single-end-reads-end-position-significant", "true"),
+            ("single-end-reads-clipping-is-end", "true"),
+            ("flow-end-pos-uncertainty", "1"),
+            ("flow-skip-start-homopolymers", "0"),
+        ]
+    }
+
+    fn parse(args: &ParsedArguments, announceMode: bool) -> HtsResult<Self> {
         use rupicard_jdk::java::lang::{integer::parseInt, j_str::JStr};
-        let mode = args.get("flowbased") == Some("true");
-        let integer = |name: &str, default: i32| -> HtsResult<i32> {
-            let Some(raw) = args.get(name) else { return Ok(default); };
-            parseInt(&JStr::from(raw)).map_err(|_| Failure(1, format!(
-                "Argument {name} has a bad value: {raw}. Failure constructing 'Integer' from the string '{raw}'."
-            )))
+        let integer = |name: &str, raw: &str| -> HtsResult<i32> {
+            // Avoid constructing a UTF-16 string for the two preset literals.
+            match raw {
+                "0" => Ok(0),
+                "1" => Ok(1),
+                _ => parseInt(&JStr::from(raw)).map_err(|_| Failure(1, format!(
+                    "Argument {name} has a bad value: {raw}. Failure constructing 'Integer' from the string '{raw}'."
+                ))),
+            }
         };
-        Ok(Self {
+        let number = |name: &str| args.get(name).map_or(Ok(0), |raw| integer(name, raw));
+        let mut fields = Self {
             qualitySum: args.get("flow-quality-sum-strategy") == Some("true"),
-            significantEnd: args.get("single-end-reads-end-position-significant")
-                .map_or(mode, |s| s == "true"),
-            uncertainty: integer("flow-end-pos-uncertainty", i32::from(mode))?,
-            clipped: args.get("single-end-reads-clipping-is-end").map_or(mode, |s| s == "true"),
-            skip: integer("flow-skip-start-homopolymers", 0)?,
+            significantEnd: args.get("single-end-reads-end-position-significant") == Some("true"),
+            uncertainty: number("flow-end-pos-uncertainty")?,
+            clipped: args.get("single-end-reads-clipping-is-end") == Some("true"),
+            skip: number("flow-skip-start-homopolymers")?,
             qKnown: args.get("flow-q-is-known-end") == Some("true"),
-        })
+        };
+        if args.get("flowbased") == Some("true") {
+            crate::mode_argument_utils::setArgValues(
+                args, &ARGUMENTS, &Self::getFlowModeArgValues(), announceMode.then_some("flowbased"),
+                |name, value| {
+                    match name {
+                        "single-end-reads-end-position-significant" => fields.significantEnd = value == "true",
+                        "single-end-reads-clipping-is-end" => fields.clipped = value == "true",
+                        "flow-end-pos-uncertainty" => fields.uncertainty = integer(name, value)?,
+                        "flow-skip-start-homopolymers" => fields.skip = integer(name, value)?,
+                        _ => return Err(Failure(3, format!("Unexpected flow mode argument: {name}"))),
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        Ok(fields)
     }
 
     pub(crate) fn isFlowEnabled(&self) -> bool {

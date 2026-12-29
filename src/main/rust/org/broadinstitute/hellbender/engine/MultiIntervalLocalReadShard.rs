@@ -1,75 +1,80 @@
+//! Immutable query bounds for one local read shard. The caller retains
+//! the shared read source. All padded intervals form a single query.
 #![allow(non_snake_case)]
 use crate::{
-    genome_loc::GenomeLoc,
-    interval_utils::{convertGenomeLocsToSimpleIntervals, selection::getIntervalsWithFlanks},
-    iupac_read_transformer::IUPACReadTransformer,
-    positional_downsampler::PositionalDownsampler,
-    read_filtering_iterator::{ReadFilteringIterator, ReadIterator},
-    read_transforming_iterator::ReadTransformingIterator,
-    reads_downsampling_iterator::ReadsDownsamplingIterator,
-    reference_types::{Failure, HtsResult},
+    failure::HtsResult, interval_utils::assembly::getIntervalsWithFlanks,
+    multi_interval_shard::MultiIntervalShard, queryname_sam::exception,
     simple_interval::SimpleInterval,
 };
-use jni::{
-    objects::{GlobalRef, JObject},
-    JNIEnv,
-};
-pub(crate) struct MultiIntervalLocalReadShard {
-    pub intervals: Vec<SimpleInterval>,
-    pub paddedIntervals: Vec<(String, i32, i32)>,
+use ruhtsjdk::htsjdk::samtools::{SAMRecord, SAMSequenceDictionary};
+
+pub struct MultiIntervalLocalReadShard<'a, F> {
+    readsSource: &'a F,
+    intervals: Vec<SimpleInterval>,
+    // No second allocation for a shard without padding.
+    paddedIntervals: Option<Vec<SimpleInterval>>,
 }
-impl MultiIntervalLocalReadShard {
+impl<'a, F> MultiIntervalLocalReadShard<'a, F> {
     pub fn new(
-        env: &mut JNIEnv,
-        locs: Vec<GenomeLoc>,
-        padding: i32,
-        dict: &JObject,
+        intervals: &[SimpleInterval],
+        intervalPadding: i32,
+        dictionary: &SAMSequenceDictionary,
+        readsSource: &'a F,
     ) -> HtsResult<Self> {
-        if padding < 0 {
-            return Err(Failure(
-                3,
-                "java.lang.IllegalArgumentException: intervalPadding must be >= 0".into(),
+        if intervalPadding < 0 {
+            return Err(exception(
+                "java.lang.IllegalArgumentException",
+                "intervalPadding must be >= 0",
             ));
         }
-        let regular = getIntervalsWithFlanks(env, locs.clone(), 0)?;
-        let extended = getIntervalsWithFlanks(env, locs, padding)?;
-        let intervals = convertGenomeLocsToSimpleIntervals(env, &regular, dict)?;
-        let paddedIntervals = convertGenomeLocsToSimpleIntervals(env, &extended, dict)?
-            .into_iter()
-            .map(|s| (s.getContig().to_owned(), s.getStart(), s.getEnd()))
-            .collect();
+        // Merge independently: padding can make initially disjoint loci abut.
+        let merged = getIntervalsWithFlanks(intervals, 0, dictionary)?;
+        let paddedIntervals = if intervalPadding == 0 {
+            None
+        } else {
+            Some(getIntervalsWithFlanks(
+                intervals,
+                intervalPadding,
+                dictionary,
+            )?)
+        };
         Ok(Self {
-            intervals,
+            readsSource,
+            intervals: merged,
             paddedIntervals,
         })
     }
 
-    pub fn iterator<'a>(
-        env: &mut JNIEnv,
-        it: GlobalRef,
-        mut transformer: IUPACReadTransformer,
-        filter: impl FnMut(&mut JNIEnv, &JObject) -> HtsResult<bool> + 'a,
-        downsampler: Option<PositionalDownsampler>,
-    ) -> HtsResult<Box<dyn ReadIterator + 'a>> {
-        let reads = ReadTransformingIterator::new(it, move |env, r| transformer.apply(env, r))?;
-        let filtered = ReadFilteringIterator::new(env, reads, filter)?;
-        if let Some(sampler) = downsampler {
-            Ok(Box::new(ReadsDownsamplingIterator::new(
-                env, filtered, sampler,
-            )?))
-        } else {
-            Ok(Box::new(filtered))
-        }
+    /// Invoke the reader factory anew on each traversal. It owns the pre-filter,
+    /// filter and post-filter transformer chain. Do not query each span separately.
+    pub fn iterator<I>(&self) -> I
+    where
+        F: Fn(&[SimpleInterval]) -> I,
+        I: Iterator<Item = HtsResult<SAMRecord>>,
+    {
+        (self.readsSource)(self.getPaddedIntervals())
     }
 }
-impl ReadIterator for Box<dyn ReadIterator + '_> {
-    fn hasNext(&mut self, env: &mut JNIEnv) -> HtsResult<bool> {
-        (**self).hasNext(env)
+impl<F, I> IntoIterator for MultiIntervalLocalReadShard<'_, F>
+where
+    F: Fn(&[SimpleInterval]) -> I,
+    I: Iterator<Item = HtsResult<SAMRecord>>,
+{
+    type Item = HtsResult<SAMRecord>;
+    type IntoIter = I;
+    fn into_iter(self) -> I {
+        self.iterator()
     }
-    fn next(&mut self, env: &mut JNIEnv) -> HtsResult<GlobalRef> {
-        (**self).next(env)
+}
+impl<F, I> MultiIntervalShard for MultiIntervalLocalReadShard<'_, F>
+where
+    F: Fn(&[SimpleInterval]) -> I,
+    I: Iterator<Item = HtsResult<SAMRecord>>,
+{
+    fn getIntervals(&self) -> &[SimpleInterval] {
+        &self.intervals
     }
-    fn isNull(&self) -> bool {
-        (**self).isNull()
+    fn getPaddedIntervals(&self) -> &[SimpleInterval] {
+        self.paddedIntervals.as_deref().unwrap_or(&self.intervals)
     }
 }

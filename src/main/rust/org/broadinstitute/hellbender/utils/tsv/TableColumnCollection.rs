@@ -1,41 +1,52 @@
 //! Ordered TSV column names and their indexes for GATK string-column writers.
 #![allow(non_snake_case)]
-use crate::java_stack_trace::Site;
-fn site(method: &'static str, line: i32) -> Site {
-    Site::new("org.broadinstitute.hellbender.utils.tsv.TableColumnCollection",method,"TableColumnCollection.java",line)
+pub use crate::failure::DetailedFailure as ColumnError;
+use crate::failure::{Failure, HtsResult};
+use std::{borrow::Cow, collections::HashMap};
+
+fn site(method: &'static str, line: i32, error: Failure) -> Failure {
+    crate::table_utils::atFrame(error, "TableColumnCollection", method, line)
 }
-fn valid_index(index: i32, length: i32) -> HtsResult<i32> {
+pub(crate) fn valid_index(index: i32, length: i32) -> HtsResult<i32> {
     crate::utils::validIndex(index,length).map_err(|e| {
         let crate::sample_list::SampleListError::IllegalArgumentException(message) = e else {
             unreachable!("validIndex only throws IllegalArgumentException");
         };
-        Site::new("org.broadinstitute.hellbender.utils.Utils","validIndex","Utils.java",if index < 0 {771} else {773})
-            .native(Failure(3,format!("java.lang.IllegalArgumentException: {message}")))
+        let line = if index < 0 { 771 } else { 773 };
+        Failure(3, format!("java.lang.IllegalArgumentException: {message}\n\tat org.broadinstitute.hellbender.utils.Utils.validIndex(Utils.java:{line})"))
     })
 }
-pub use crate::reference_types::DetailedFailure as ColumnError;
-use crate::reference_types::{Failure, HtsResult};
-use std::collections::HashMap;
 
 pub struct TableColumnCollection<'a> {
-    names: &'a [&'a str],
+    names: Cow<'a, [&'a str]>,
     index_by_name: HashMap<&'a str, usize>,
 }
 
 impl<'a> TableColumnCollection<'a> {
     pub fn new(names: &'a [&'a str]) -> Result<Self, ColumnError> {
         let index_by_name = Self::checkNames(names)
-            .map_err(|error| site("<init>", 58).native(error))?;
+            .map_err(|error| site("<init>", 58, error))?;
         Ok(Self {
-            names,
+            names: Cow::Borrowed(names),
             index_by_name,
         })
     }
 
+    // The reader has already checked the header. Reconstruct its order by
+    // column index while borrowing the actual strings from the header map.
+    pub(crate) fn fromIndex(index: &'a HashMap<String, usize>) -> Self {
+        let mut names = vec![""; index.len()];
+        let mut index_by_name = HashMap::with_capacity(index.len());
+        for (name, &i) in index {
+            names[i] = name.as_str();
+            index_by_name.insert(name.as_str(), i);
+        }
+        Self { names: Cow::Owned(names), index_by_name }
+    }
+
     fn checkNames(names: &'a [&'a str]) -> HtsResult<HashMap<&'a str, usize>> {
         let Some(first) = names.first() else {
-            return Err(site("checkNames", 332)
-                .native(Failure(
+            return Err(site("checkNames", 332, Failure(
                     3,
                     "java.lang.IllegalArgumentException: there must be at least one column".into(),
                 )));
@@ -43,13 +54,13 @@ impl<'a> TableColumnCollection<'a> {
         let mut index_by_name = HashMap::with_capacity(names.len());
         for (index, &name) in names.iter().enumerate() {
             if index_by_name.insert(name, index).is_some() {
-                return Err(site("checkNames", 338).native(Failure(
+                return Err(site("checkNames", 338, Failure(
                     3, format!("java.lang.IllegalArgumentException: more than one column have the same name: {name}"),
                 )));
             }
         }
         if first.starts_with(crate::table_utils::COMMENT_PREFIX) {
-            return Err(site("checkNames", 342).native(Failure(
+            return Err(site("checkNames", 342, Failure(
                 3, "java.lang.IllegalArgumentException: the first column name cannot start with the comment prefix".into(),
             )));
         }
@@ -57,12 +68,12 @@ impl<'a> TableColumnCollection<'a> {
     }
 
     pub fn names(&self) -> &[&str] {
-        self.names
+        self.names.as_ref()
     }
 
     pub fn nameAt(&self, index: i32) -> Result<&str, ColumnError> {
         let position = valid_index(index, self.columnCount())
-            .map_err(|e| site("nameAt", 139).native(e))?;
+            .map_err(|e| site("nameAt", 139, e))?;
         Ok(self.names[position as usize])
     }
 
@@ -89,7 +100,7 @@ impl<'a> TableColumnCollection<'a> {
             return Ok(false);
         }
         let index = valid_index(index, self.columnCount())
-            .map_err(|e| site("matches", 219).native(e))?;
+            .map_err(|e| site("matches", 219, e))?;
         Ok(self.names[index as usize] == name)
     }
 

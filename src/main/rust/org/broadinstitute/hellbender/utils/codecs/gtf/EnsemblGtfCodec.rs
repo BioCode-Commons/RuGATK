@@ -2,10 +2,6 @@
 #![allow(non_snake_case)]
 use super::{feature::GencodeGtfFeature, GtfSource};
 use crate::failure::HtsResult;
-#[cfg(feature = "htsjdk-jni")]
-use {super::gencode,crate::reference_types::text};
-#[cfg(feature = "htsjdk-jni")]
-use jni::{objects::JObject, JNIEnv};
 
 pub static GTF_FILE_TYPE_STRING: std::sync::LazyLock<std::sync::RwLock<String>> =
     std::sync::LazyLock::new(|| std::sync::RwLock::new(String::from("ENSEMBL")));
@@ -114,25 +110,4 @@ impl EnsemblGtfCodec {
                 .iter()
                 .all(|field| feature.attrs.contains_key(*field))
     }
-}
-
-#[cfg(feature = "htsjdk-jni")]
-fn passesFileNameCheck(env: &mut JNIEnv, path: &JObject) -> HtsResult<bool> {
-    let name = env
-        .call_method(path, "getFileName", "()Ljava/nio/file/Path;", &[])?
-        .l()?;
-    let name = env
-        .call_method(name, "toString", "()Ljava/lang/String;", &[])?
-        .l()?;
-    Ok(text(env, &name, "toLowerCase")?.ends_with(".gtf"))
-}
-
-#[cfg(feature = "htsjdk-jni")]
-pub(crate) fn canDecode(env: &mut JNIEnv, path: &JObject) -> HtsResult<bool> {
-    if gencode::canDecode(env, path)? || !passesFileNameCheck(env, path)? {
-        return Ok(false);
-    }
-    let codec = EnsemblGtfCodec::default();
-    let header = gencode::readHeaderPrefix(env, path, |line| codec.isLineCommented(line))?;
-    codec.validateHeader(&header, false)
 }

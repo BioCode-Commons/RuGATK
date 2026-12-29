@@ -74,6 +74,73 @@ impl Object {
     }
 }
 
+// Twice the symbol leaf and internal K values in the v0 superblock.
+const SYMBOL_LINKS: usize = 8;
+const TREE_CHILDREN: usize = 32;
+const TREE_BYTES: usize = 24 + (TREE_CHILDREN + 1) * 8 + TREE_CHILDREN * 8;
+
+// A level-zero TREE points to symbol nodes. Higher levels use the same
+// (address, inclusive upper name) pairs to index the next level down.
+// Keep the root in its original slot, even if another level is needed.
+fn symbol_tree(
+    v: &mut Vec<u8>,
+    root: usize,
+    mut children: usize,
+    mut write_leaf: impl FnMut(&mut Vec<u8>, usize) -> (usize, usize),
+) {
+    let mut level = 0u8;
+    let mut lower = Vec::<(usize, usize)>::new();
+    loop {
+        let nodes = children.div_ceil(TREE_CHILDREN);
+        let mut parents = if nodes > 1 {
+            Vec::with_capacity(nodes)
+        } else {
+            Vec::new()
+        };
+        let mut previous = None;
+        let mut boundary = 0;
+        let mut child = 0;
+        for index in 0..nodes {
+            let tree = if nodes == 1 {
+                root
+            } else {
+                alloc(v, TREE_BYTES)
+            };
+            let n = children / nodes + usize::from(index < children % nodes);
+            v[tree..tree + 4].copy_from_slice(b"TREE");
+            v[tree + 5] = level;
+            put16(v, tree + 6, n as u16);
+            v[tree + 8..tree + 24].fill(255);
+            if let Some(left) = previous {
+                put64(v, tree + 8, left);
+                put64(v, left + 16, tree);
+            }
+            // The exclusive low key is the previous sibling's high key,
+            // or the empty heap string for the leftmost node.
+            put64(v, tree + 24, boundary);
+            for i in 0..n {
+                let (address, high) = if level == 0 {
+                    write_leaf(v, child)
+                } else {
+                    lower[child]
+                };
+                put64(v, tree + 32 + i * 16, address);
+                put64(v, tree + 40 + i * 16, high);
+                boundary = high;
+                child += 1;
+            }
+            if nodes == 1 {
+                return;
+            }
+            previous = Some(tree);
+            parents.push((tree, boundary));
+        }
+        children = nodes;
+        lower = parents;
+        level += 1;
+    }
+}
+
 pub(crate) struct Writer {
     bytes: Vec<u8>,
     groups: BTreeMap<String, BTreeMap<String, Object>>,
@@ -95,14 +162,13 @@ impl Writer {
         }
     }
     fn group(&mut self, entries: BTreeMap<String, Object>) -> io::Result<Object> {
-        // The v0 tree has 32 child slots, each with up to 2*K=8 links.
-        // Distribute chunked matrices among leaves with at least K links.
+        // Balance entries across symbol nodes so non-root leaves have at least K links.
         let count = entries.len();
-        check((1..=256).contains(&count))?;
-        let leaves = count.div_ceil(8);
+        check(count != 0)?;
+        let leaves = count.div_ceil(SYMBOL_LINKS);
         let v = &mut self.bytes;
         let address = alloc(v, 40);
-        let tree = alloc(v, 24 + 33 * 8 + 32 * 8);
+        let tree = alloc(v, TREE_BYTES);
         let heap = alloc(v, 32);
         let names = 8 + entries.keys().map(|s| align(1 + s.len())).sum::<usize>();
         let data = alloc(v, names + 16);
@@ -114,9 +180,6 @@ impl Writer {
         put16(v, address + 18, 16);
         put64(v, address + 24, tree);
         put64(v, address + 32, heap);
-        v[tree..tree + 4].copy_from_slice(b"TREE");
-        put16(v, tree + 6, leaves as u16);
-        v[tree + 8..tree + 24].fill(255);
         v[heap..heap + 4].copy_from_slice(b"HEAP");
         put64(v, heap + 8, names + 16);
         put64(v, heap + 16, names);
@@ -125,20 +188,21 @@ impl Writer {
         put64(v, data + names + 8, 16);
         let mut offset = 8;
         let mut items = entries.into_iter();
-        for leaf in 0..leaves {
+        symbol_tree(v, tree, leaves, |v, leaf| {
             let n = count / leaves + usize::from(leaf < count % leaves);
-            let node = alloc(v, 8 + 8 * 40);
-            put64(v, tree + 32 + leaf * 16, node);
+            let node = alloc(v, 8 + SYMBOL_LINKS * 40);
+            let mut high = offset;
             v[node..node + 4].copy_from_slice(b"SNOD");
             v[node + 4] = 1;
             put16(v, node + 6, n as u16);
             for (i, (name, item)) in items.by_ref().take(n).enumerate() {
                 v[data + offset..data + offset + name.len()].copy_from_slice(name.as_bytes());
                 item.symbol(v, node + 8 + i * 40, offset);
-                put64(v, tree + 40 + leaf * 16, offset);
+                high = offset;
                 offset += align(name.len() + 1);
             }
-        }
+            (node, high)
+        });
         Ok(Object {
             address,
             group: Some((tree, heap)),
@@ -330,6 +394,11 @@ impl<'a> Block<'a> {
     fn signature(self, s: &[u8]) -> io::Result<()> {
         check(self.0.starts_with(s))
     }
+    fn symbol_name(self, offset: usize) -> io::Result<&'a [u8]> {
+        let tail = self.0.get(offset..).ok_or_else(invalid)?;
+        let len = tail.iter().position(|&b| b == 0).ok_or_else(invalid)?;
+        Ok(&tail[..len])
+    }
 }
 
 pub(crate) struct HDF5File(Vec<u8>);
@@ -370,24 +439,53 @@ impl HDF5File {
         let heap = file.slice(links.address(8)?, 32)?;
         heap.signature(b"HEAP\0")?;
         let names = file.slice(heap.address(24)?, heap.address(8)?)?;
-        let tree = file.slice(links.address(0)?, 32)?;
-        tree.signature(b"TREE\0\0")?;
-        let children = tree.short(6)?;
-        let links = file.slice(links.address(0)? + 32, 16 * children)?;
-        for child in 0..children {
-            let node = links.address(16 * child)?;
-            let h = file.slice(node, 8)?;
-            h.signature(b"SNOD\x01")?;
-            let entries = file.slice(node + 8, 40 * h.short(6)?)?;
-            for p in (0..entries.0.len()).step_by(40) {
-                let offset = entries.address(p)?;
-                let tail = names.0.get(offset..).ok_or_else(invalid)?;
-                if tail
-                    .strip_prefix(name.as_bytes())
-                    .is_some_and(|x| x.starts_with(&[0]))
-                {
-                    return entries.address(p + 8).map(Some);
+        let target = name.as_bytes();
+        let mut address = links.address(0)?;
+        let mut expected_level = None;
+        let node = loop {
+            let tree = file.slice(address, 32)?;
+            tree.signature(b"TREE\0")?;
+            let level = tree.0[5];
+            if let Some(expected) = expected_level {
+                check(level == expected)?;
+            }
+            let children = tree.short(6)?;
+            check(children <= 2 * file.short(18)?)?;
+            if children == 0 {
+                check(level == 0 && expected_level.is_none())?;
+                return Ok(None);
+            }
+            let pairs = file.slice(address + 32, 16 * children)?;
+            // Keys are heap offsets, ordered by the bytes of the names,
+            // not by their offsets or by the numeric suffix of chunk_N.
+            let (mut lo, mut hi) = (0, children);
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                let upper = names.symbol_name(pairs.address(16 * mid + 8)?)?;
+                if upper < target {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
                 }
+            }
+            if lo == children {
+                return Ok(None);
+            }
+            address = pairs.address(16 * lo)?;
+            if level == 0 {
+                break address;
+            }
+            // Requiring a one-level descent also bounds malformed cycles.
+            expected_level = Some(level - 1);
+        };
+        let h = file.slice(node, 8)?;
+        h.signature(b"SNOD\x01")?;
+        let count = h.short(6)?;
+        check(count <= 2 * file.short(16)?)?;
+        let entries = file.slice(node + 8, 40 * count)?;
+        for p in (0..entries.0.len()).step_by(40) {
+            if names.symbol_name(entries.address(p)?)? == target {
+                return entries.address(p + 8).map(Some);
             }
         }
         Ok(None)

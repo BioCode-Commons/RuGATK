@@ -1,39 +1,65 @@
-//! A read transformer runs only when a caller requests the next item.
+//! Apply the transformation only when the caller requests an element.
 #![allow(non_snake_case)]
+
 use crate::{
-    read_filtering_iterator::{exhausted, nonNull, ReadIterator},
-    reference_types::HtsResult,
+    close_at_end_iterator::Cursor,
+    failure::{Failure, HtsResult},
 };
-use jni::{objects::GlobalRef, JNIEnv};
+
 pub struct ReadTransformingIterator<I, F> {
     nestedIterator: I,
     readTransformer: F,
 }
-impl<I: ReadIterator, F: FnMut(&mut JNIEnv, GlobalRef) -> HtsResult<GlobalRef>>
-    ReadTransformingIterator<I, F>
+
+impl<I, F> ReadTransformingIterator<I, F>
+where
+    I: Cursor,
+    F: FnMut(I::Item) -> HtsResult<I::Item>,
 {
-    pub fn new(nestedIterator: I, readTransformer: F) -> HtsResult<Self> {
-        nonNull(&nestedIterator)?;
-        Ok(Self {
+    pub fn new(nestedIterator: I, readTransformer: F) -> Self {
+        Self {
             nestedIterator,
             readTransformer,
-        })
+        }
     }
+
+    pub fn newChecked(nestedIterator: Option<I>, readTransformer: Option<F>) -> HtsResult<Self> {
+        let null = || {
+            Failure(
+                3,
+                "java.lang.IllegalArgumentException: Null object is not allowed here.".into(),
+            )
+        };
+        Ok(Self::new(
+            nestedIterator.ok_or_else(null)?,
+            readTransformer.ok_or_else(null)?,
+        ))
+    }
+
     pub fn iterator(&mut self) -> &mut Self {
         self
     }
 }
-impl<I: ReadIterator, F: FnMut(&mut JNIEnv, GlobalRef) -> HtsResult<GlobalRef>> ReadIterator
-    for ReadTransformingIterator<I, F>
+
+impl<I, F> Cursor for ReadTransformingIterator<I, F>
+where
+    I: Cursor,
+    F: FnMut(I::Item) -> HtsResult<I::Item>,
 {
-    fn hasNext(&mut self, env: &mut JNIEnv) -> HtsResult<bool> {
-        self.nestedIterator.hasNext(env)
+    type Item = I::Item;
+
+    fn hasNext(&mut self) -> HtsResult<bool> {
+        self.nestedIterator.hasNext()
     }
-    fn next(&mut self, env: &mut JNIEnv) -> HtsResult<GlobalRef> {
-        if !self.hasNext(env)? {
-            return Err(exhausted());
+
+    fn next(&mut self) -> HtsResult<Self::Item> {
+        if !self.hasNext()? {
+            return Err(Failure(
+                3,
+                "java.util.NoSuchElementException: Iterator exhausted".into(),
+            ));
         }
-        let read = self.nestedIterator.next(env)?;
-        (self.readTransformer)(env, read)
+        let read = self.nestedIterator.next()?;
+        (self.readTransformer)(read)
     }
 }

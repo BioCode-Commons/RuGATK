@@ -1,145 +1,137 @@
-//! Reference versus alternate rank sums on read likelihoods.
+//! Rank-sum annotations on retained local-assembly reads.
 #![allow(non_snake_case)]
 use crate::{
-    allele_likelihoods::bestAllelesBreakingTies,
-    annotation_values::empty_map,
-    gatk_vcf_constants::{BASE_QUAL_RANK_SUM_KEY, MAP_QUAL_RANK_SUM_KEY, READ_POS_RANK_SUM_KEY},
-    instance_method::invoke,
-    per_allele_annotation::{isUsableRead, Likelihoods, Variant},
-    reference_types::{Failure, HtsResult},
+    allele_likelihoods_native::bestAllelesBreakingTies,
+    annotation_utils_native::formatThreeDecimals,
+    base_quality_rank_sum_test,
+    failure::HtsResult,
+    gatk_vcf_constants::{BASE_QUAL_RANK_SUM_KEY, READ_POS_RANK_SUM_KEY},
+    likelihood_matrix::LikelihoodMatrix,
+    mann_whitney_u::native::testFirstDominates,
+    read_pos_rank_sum_test::native as read_pos,
+    variant_annotator_engine_native::reads::{AnnotationRead, ReadEvidence},
+    variant_walker_base_native::internal,
 };
-use jni::{objects::JObject, JNIEnv};
+use ruhtsjdk::htsjdk::variant::variantcontext::VariantContext;
 
-pub fn annotate<'j>(env: &mut JNIEnv<'j>, vc: &JObject) -> HtsResult<JObject<'j>> {
-    // No likelihoods in GenotypeGVCFs, but preserve lazy genotype decoding.
-    hasGenotypes(env, vc)?;
-    Ok(empty_map(env)?)
-}
+#[path = "MappingQualityRankSumTest.rs"]
+mod mapping_quality;
 
-fn hasGenotypes(env: &mut JNIEnv, vc: &JObject) -> HtsResult<bool> {
-    if vc.is_null() {
-        return Err(Failure(
-            3,
-            "java.lang.IllegalArgumentException: vc is null".into(),
-        ));
-    }
-    let gs = invoke!(
-        env,
-        vc,
-        "getGenotypes",
-        "()Lhtsjdk/variant/variantcontext/GenotypesContext;",
-        &[]
-    )?
-    .l()?;
-    let gs = env.auto_local(gs);
-    Ok(!gs.is_null() && !invoke!(env, &*gs, "isEmpty", "()Z", &[])?.z()?)
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub enum RankSumTest {
+#[derive(Clone, Copy)]
+pub(crate) enum RankSumTest {
     BaseQuality,
     MappingQuality,
     ReadPosition,
-    Clipping,
-    Likelihood,
 }
-impl RankSumTest {
-    pub fn getKeyNames(self) -> [&'static str; 1] {
-        match self {
-            Self::BaseQuality => [BASE_QUAL_RANK_SUM_KEY],
-            Self::MappingQuality => [MAP_QUAL_RANK_SUM_KEY],
-            Self::ReadPosition => [READ_POS_RANK_SUM_KEY],
-            Self::Clipping => crate::clipping_rank_sum_test::getKeyNames(),
-            Self::Likelihood => crate::likelihood_rank_sum_test::getKeyNames(),
-        }
-    }
 
-    pub fn annotateWithLikelihoods<'j>(
-        self,
-        env: &mut JNIEnv<'j>,
-        vc: &JObject,
-        reads: Option<(&Variant, &Likelihoods)>,
-        test: &crate::mann_whitney_u::MannWhitneyU,
-    ) -> HtsResult<JObject<'j>> {
-        if !hasGenotypes(env, vc)? {
-            return Ok(empty_map(env)?);
-        }
-        let Some((variant, likelihoods)) = reads else {
-            return Ok(empty_map(env)?);
-        };
-        let (mut reference, mut alternate) =
-            self.fillQualsFromLikelihood(env, variant, likelihoods)?;
-        if reference.is_empty() && alternate.is_empty() {
-            return Ok(empty_map(env)?);
-        }
-        let result = test.testFirstDominates(env, &mut alternate, &mut reference)?;
-        if result.z.is_nan() {
-            return Ok(empty_map(env)?);
-        }
-        env.with_local_frame_returning_local(8, |env| {
-            crate::annotation_utils::formatInfoResult(env, self.getKeyNames()[0], result.z, "%.3f")
-        })
-    }
+#[derive(Clone, Copy)]
+enum Group {
+    Reference,
+    Alternate,
+    Filtered,
+}
 
-    /// Return reference values first, in evidence order within each group.
-    pub fn fillQualsFromLikelihood(
-        self,
-        env: &mut JNIEnv,
-        vc: &Variant,
-        likelihoods: &Likelihoods,
-    ) -> HtsResult<(Vec<f64>, Vec<f64>)> {
-        let (mut reference, mut alternate) = (vec![], vec![]);
-        for sample in likelihoods.samples {
-            let matrix = sample.likelihoods;
-            if matrix.numberOfAlleles() as usize != likelihoods.allele_count
-                || matrix.evidenceCount() as usize != sample.evidence.len()
-            {
-                return Err(Failure(
-                    3,
-                    "allele likelihood matrix dimensions do not match evidence".into(),
-                ));
-            }
-            let best = bestAllelesBreakingTies(
-                env,
-                matrix,
-                likelihoods.reference,
-                likelihoods.natural_log,
-            )?;
-            for (ba, read) in best.zip(sample.evidence) {
-                if !ba.isInformative() {
-                    continue;
+/// These annotations use the original likelihood allele order, even if
+/// the called VC contains a subset of the alleles. Resolve ties once per
+/// site. The annotations still evaluate each element in Java order.
+pub(crate) struct RankedReads<'a, R> {
+    reads: Vec<(&'a R, Group)>,
+}
+impl<'a, R: AnnotationRead> RankedReads<'a, R> {
+    pub(crate) fn new(vc: &VariantContext, evidence: &ReadEvidence<'a, R>) -> HtsResult<Self> {
+        let alleles = evidence.likelihoods.alleles;
+        let reference = alleles.iter().position(|a| a.isReference());
+        let mut reads = Vec::new();
+        if !vc.getGenotypes().isEmpty() {
+            for (&sample, likelihoods) in evidence.reads.iter().zip(evidence.likelihoods.matrices) {
+                if alleles.len() != likelihoods.values.len()
+                    || sample.len() != likelihoods.evidenceCount
+                {
+                    return Err(internal(
+                        "allele likelihood matrix dimensions do not match evidence",
+                    ));
                 }
-                let usable = if self == Self::ReadPosition {
-                    crate::read_pos_rank_sum_test::isUsableRead(read, vc)
-                } else {
-                    isUsableRead(read)
-                };
-                if !usable {
-                    continue;
-                }
-                let value = match self {
-                    Self::BaseQuality => {
-                        crate::base_quality::getBaseQuality(read, vc)?.map(f64::from)
-                    }
-                    Self::MappingQuality => Some(f64::from(read.mapping_quality)),
-                    Self::ReadPosition => crate::read_pos_rank_sum_test::getReadPosition(read, vc),
-                    Self::Clipping => Some(crate::clipping_rank_sum_test::getElementForRead(read)),
-                    Self::Likelihood => {
-                        Some(crate::likelihood_rank_sum_test::getElementForRead(&ba))
-                    }
-                };
-                if let (Some(row), Some(x)) = (ba.allele, value) {
-                    if x == f64::NEG_INFINITY {
+                let rows = likelihoods
+                    .values
+                    .iter()
+                    .map(|row| {
+                        row.get(..sample.len())
+                            .ok_or_else(|| internal("missing allele likelihood column"))
+                    })
+                    .collect::<HtsResult<Vec<_>>>()?;
+                let matrix = LikelihoodMatrix::new(&rows, sample.len() as i32).map_err(internal)?;
+                for (ba, read) in
+                    bestAllelesBreakingTies(matrix, reference, evidence.isNaturalLog).zip(sample)
+                {
+                    if !ba.isInformative() || matches!(read.getMappingQuality(), 0 | 255) {
                         continue;
                     }
-                    if Some(row) == likelihoods.reference {
-                        reference.push(x);
-                    } else if vc.allele_rows.contains(&row) {
-                        alternate.push(x);
+                    let allele = &alleles[ba.allele.expect("an informative read has an allele")];
+                    let group = if allele.isReference() {
+                        Group::Reference
+                    } else if vc.hasAllele(allele) {
+                        Group::Alternate
+                    } else {
+                        // The read accessor can still fail before hasAllele
+                        // discards the value. Do not remove this read early.
+                        Group::Filtered
+                    };
+                    reads.push((read, group));
+                }
+            }
+        }
+        Ok(Self { reads })
+    }
+
+    fn fillQualsFromLikelihood(
+        &self,
+        vc: &VariantContext,
+        test: RankSumTest,
+    ) -> HtsResult<(Vec<f64>, Vec<f64>)> {
+        let (mut reference, mut alternate) = (Vec::new(), Vec::new());
+        for &(read, group) in &self.reads {
+            let value = match test {
+                RankSumTest::BaseQuality => {
+                    base_quality_rank_sum_test::fromRead(read.alignment()?, vc)?
+                }
+                RankSumTest::MappingQuality => mapping_quality::getElementForRead(read, vc),
+                RankSumTest::ReadPosition => {
+                    let record = read.alignment()?;
+                    if !read_pos::isUsableRead(record, vc)? {
+                        continue;
                     }
+                    read_pos::getReadPosition(record, vc)?
+                }
+            };
+            if let Some(x) = value {
+                if x == f64::NEG_INFINITY {
+                    continue;
+                }
+                match group {
+                    Group::Reference => reference.push(x),
+                    Group::Alternate => alternate.push(x),
+                    Group::Filtered => {}
                 }
             }
         }
         Ok((reference, alternate))
+    }
+
+    pub(crate) fn annotate(
+        &self,
+        vc: &VariantContext,
+        test: RankSumTest,
+    ) -> HtsResult<Option<(&'static str, String)>> {
+        let (mut reference, mut alternate) = self.fillQualsFromLikelihood(vc, test)?;
+        if reference.is_empty() || alternate.is_empty() {
+            return Ok(None);
+        }
+        let z = testFirstDominates(&mut alternate, &mut reference).z;
+        let key = match test {
+            RankSumTest::BaseQuality => BASE_QUAL_RANK_SUM_KEY,
+            RankSumTest::MappingQuality => mapping_quality::getKeyNames()[0],
+            RankSumTest::ReadPosition => READ_POS_RANK_SUM_KEY,
+        };
+        Ok((!z.is_nan()).then(|| (key, formatThreeDecimals(z))))
     }
 }

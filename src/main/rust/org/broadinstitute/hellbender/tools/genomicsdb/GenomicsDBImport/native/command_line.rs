@@ -2,6 +2,7 @@
 //! The HTSJDK header writer handles quoting and ordering among older records.
 use super::{input_error, Failure, HtsResult, JointArguments};
 use crate::joint_arguments::ImportOptions;
+use crate::queryname_sam::getCommandLineWithPlugins;
 use ruhtsjdk::htsjdk::variant::vcf::{
     VCFHeaderFields, VCFHeaderLine, VCFMetadataLine, VCFSimpleHeaderLine,
 };
@@ -54,22 +55,11 @@ const DECLARATIONS: &[(&str, Option<&str>)] = &[
     ("disable-bam-index-caching", Some("false")),
     ("sites-only-vcf-output", Some("false")),
     ("tmp-dir", None),
-    ("help", Some("false")),
-    ("version", Some("false")),
-    ("arguments_file", None),
-    ("showHidden", Some("false")),
-    ("verbosity", Some("INFO")),
-    ("QUIET", Some("false")),
-    ("use-jdk-deflater", Some("false")),
-    ("use-jdk-inflater", Some("false")),
-    ("gcs-max-retries", Some("20")),
-    ("gcs-project-for-requester-pays", Some("")),
-    ("disable-tool-default-read-filters", Some("false")),
 ];
 
 fn get_command_line(args: &JointArguments, options: &ImportOptions) -> String {
     let mut command = args.tool.to_owned();
-    let mut defaults = String::new();
+    let mut defaults = Vec::with_capacity(DECLARATIONS.len());
     for &(name, default) in DECLARATIONS {
         if args.has(name) {
             // ArgumentDisplay keeps the original collection filename in
@@ -119,15 +109,13 @@ fn get_command_line(args: &JointArguments, options: &ImportOptions) -> String {
                     command.push_str(tag);
                 }
             }
-        } else if let Some(value) = default {
-            defaults.push_str(" --");
-            defaults.push_str(name);
-            defaults.push(' ');
-            defaults.push_str(value);
+        } else if default.is_some() {
+            defaults.push((name, default));
         }
     }
-    command.push_str(&defaults);
-    command
+    // Explicit special arguments and read filters precede even the
+    // importer's own defaults. The import tool has no annotation descriptor.
+    getCommandLineWithPlugins(&command, &args.parsed, &defaults, true, &[])
 }
 
 // Utils.getDateTimeForDisplay uses JDK FormatStyle.LONG with the GATK

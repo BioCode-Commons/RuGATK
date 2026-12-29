@@ -1,197 +1,179 @@
-//! Annotate each read with its original alignment and the original contig of its mate.
+//! AddOriginalAlignmentTags.java. Preserve the original alignment and mate contig.
 #![allow(non_snake_case)]
 use crate::{
-    gatk_tool::{
-        cli::{Options, ReadTool},
-        GATKTool,
-    },
-    reference_types::HtsResult as Result,
-    sam_file_gatk_read_writer::SAMFileGATKReadWriter,
-    sam_record_read::ReadData,
+    failure::HtsResult,
+    gatk_read_writer::GATKReadWriter,
+    queryname_sam::{exception, sam_error, unsupported},
+    read_walker_native::{mapped, sam::SAMWriterReadWalker},
 };
-use jni::{
-    objects::{JObject, JString},
-    JNIEnv,
-};
-use std::{fmt::Write, process::ExitCode};
-pub fn run_os(args: &[std::ffi::OsString]) -> ExitCode {
-    crate::gatk_tool::cli::run_with_args(ReadTool::AddOriginalAlignmentTags, args)
-}
-pub fn run(args: &[String]) -> ExitCode {
-    crate::gatk_tool::cli::run_with_args(ReadTool::AddOriginalAlignmentTags, args)
-}
-use crate::java_stack_trace::{AtJavaSite, Site};
-pub(crate) const SUMMARY: &str = "Adds Original Alignment tag and original mate contig tag";
+use ruhtsjdk::htsjdk::samtools::{SAMRecord, SAMTagValue};
+use rupicard_jdk::java::lang::double;
+
 pub(crate) const MATE_CONTIG_TAG_NAME: &str = "XM";
 pub(crate) const OA_TAG_NAME: &str = "OA";
-const OA_SEPARATOR: char = ',';
-const OWNER: &str = "org.broadinstitute.hellbender.tools.AddOriginalAlignmentTags";
 
-pub(crate) struct AddOriginalAlignmentTags;
-impl crate::gatk_tool::SAMWriterReadWalker for AddOriginalAlignmentTags {
-    const OWNER: &'static str = OWNER;
-    fn onTraversalStart<'j>(
-        env: &mut JNIEnv<'j>,
-        engine: &GATKTool<'j>,
-        opt: &Options,
-    ) -> Result<SAMFileGATKReadWriter> {
-        engine
-            .createSAMWriter(env, opt, "GATK AddOriginalAlignmentTags", true)
-            .at_pending(
-                env,
-                Site::new(
-                    OWNER,
-                    "onTraversalStart",
-                    "AddOriginalAlignmentTags.java",
-                    39,
-                ),
-            )
-    }
-    fn apply(read: &mut ReadData, output: &SAMFileGATKReadWriter) -> Result<()> {
-        addOATag(read).at_pending(read.env, site("apply", 43))?;
-        addMateContigTag(read).at_pending(read.env, site("apply", 44))?;
-        output.addRead(read).at_pending(
-            read.env,
-            Site::new(OWNER, "apply", "AddOriginalAlignmentTags.java", 45),
-        )
-    }
-    fn closeTool(env: &mut JNIEnv, output: &SAMFileGATKReadWriter) -> Result<()> {
-        output.close_at(env, site("closeTool", 50))
-    }
-}
-fn site(method: &'static str, line: i32) -> Site {
-    Site::new(OWNER, method, "AddOriginalAlignmentTags.java", line)
-}
-fn addMateContigTag(read: &mut ReadData) -> Result<()> {
-    let mapped = !read
-        .mateIsUnmapped()
-        .at_pending(read.env, site("addMateContigTag", 55))?;
-    let contig = if mapped {
-        read.mappedMateContig()?
-    } else {
-        JObject::from(read.env.new_string("*")?)
+/// First component of an already fetched OA tag. A comma is a single
+/// unit in both UTF-8 and UTF-16, so neither form requires transcoding.
+#[inline]
+pub(crate) fn getOAContig<Unit: Copy + Eq + From<u8>>(oa: &[Unit]) -> Result<&[Unit], &'static str> {
+    let separator = Unit::from(b',');
+    let Some(end) = oa.iter().position(|&unit| unit == separator) else {
+        return Ok(oa);
     };
-    read.setStringAttribute(MATE_CONTIG_TAG_NAME, &contig)
-        .at_pending(read.env, site("addMateContigTag", 55))
-}
-// Copy the actual Java strings in UTF-16. The SAMRecord owns its CIGAR
-// and attributes; no reference or formatted value is shared across reads.
-struct AlignmentText(Vec<u16>);
-
-impl Write for AlignmentText {
-    fn write_str(&mut self, text: &str) -> std::fmt::Result {
-        self.0.extend(text.encode_utf16());
-        Ok(())
+    // String.split(",") drops every trailing empty field. All separators
+    // leave no first field, while an empty input has no matches at all.
+    if end == 0 && oa.iter().all(|&unit| unit == separator) {
+        return Err("java.lang.ArrayIndexOutOfBoundsException: Index 0 out of bounds for length 0");
     }
+    Ok(&oa[..end])
 }
 
-impl AlignmentText {
-    fn append(&mut self, env: &mut JNIEnv, value: &JString) -> Result<()> {
-        use jni::errors::Error;
-        if value.is_null() {
-            return Err(Error::NullPtr("OA string").into());
-        }
-        let jni = env.get_native_interface();
-        let start = self.0.len();
-        // SAFETY: value is a live, non-null String. Reserve exactly its
-        // length in UTF-16 code units before copying the entire region.
-        unsafe {
-            let len =
-                (**jni)
-                    .GetStringLength
-                    .ok_or(Error::NullPtr("GetStringLength"))?(jni, value.as_raw());
-            if len == 0 {
-                return Ok(());
-            }
-            self.0.resize(start + len as usize, 0);
-            (**jni)
-                .GetStringRegion
-                .ok_or(Error::NullPtr("GetStringRegion"))?(
-                jni,
-                value.as_raw(),
-                0,
-                len,
-                self.0[start..].as_mut_ptr(),
-            );
-        }
-        if env.exception_check()? {
-            return Err(Error::JavaException.into());
-        }
-        Ok(())
+// Decimal rendering for the integer fields in OA. Write directly into the
+// reused string, including negative NM values and the full signed i32 range.
+fn appendInteger(value: &mut String, number: i32) {
+    if number < 0 {
+        value.push('-');
     }
-
-    fn finish<'j>(self, env: &mut JNIEnv<'j>) -> Result<JString<'j>> {
-        use jni::errors::Error;
-        let len = i32::try_from(self.0.len()).map_err(|_| "OA string too long")?;
-        let jni = env.get_native_interface();
-        // SAFETY: the slice is live for len units. NewString makes a copy
-        // and returns a fresh local reference, owned here on success.
-        let result = unsafe {
-            (**jni).NewString.ok_or(Error::NullPtr("NewString"))?(jni, self.0.as_ptr(), len)
-        };
-        if env.exception_check()? {
-            return Err(Error::JavaException.into());
-        }
-        if result.is_null() {
-            return Err(Error::NullPtr("NewString result").into());
-        }
-        Ok(unsafe { JString::from_raw(result) })
+    let mut n = number.unsigned_abs();
+    if n < 10 {
+        value.push(char::from(b'0' + n as u8));
+        return;
     }
+    let mut digits = [0u8; 10];
+    let mut first = digits.len();
+    while n != 0 {
+        first -= 1;
+        digits[first] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    value.push_str(std::str::from_utf8(&digits[first..]).expect("decimal digits"));
 }
 
-fn addOATag(read: &mut ReadData) -> Result<()> {
-    let oa = if read.mapped()? {
-        let mut value = AlignmentText(Vec::with_capacity(64));
-        let contig = JString::from(read.mappedContig()?);
-        value.append(read.env, &contig)?;
-        for unit in &mut value.0 {
-            if *unit == OA_SEPARATOR as u16 {
-                *unit = u16::from(b'_');
-            }
-        }
-        let start = read.getStart()?;
-        let strand = if read.flags() & 16 == 0 { "+" } else { "-" };
-        write!(value, ",{start},{strand},").expect("writing to AlignmentText");
-        // Keep Cigar.toString(), not the possibly noncanonical source text.
-        let cigar = read.cigarText()?;
-        value.append(read.env, &cigar)?;
-        let quality = read.mappingQualityValue()?;
-        write!(value, ",{quality},").expect("writing to AlignmentText");
-        let edits = JString::from(read.attribute_as_java_string("NM")?);
-        if edits.is_null() {
-            value.0.extend("null".encode_utf16());
+fn addOATag(read: &SAMRecord, value: &mut String) -> HtsResult<()> {
+    value.clear();
+    if mapped(read) {
+        let contig = read.getReferenceName();
+        if contig.contains(',') {
+            value.push_str(&contig.replace(',', "_"));
         } else {
-            value.append(read.env, &edits)?;
+            value.push_str(contig);
         }
-        value.0.push(u16::from(b';'));
-        value.finish(read.env)?
+        let start = read.getAlignmentStart();
+        let strand = if read.getReadNegativeStrandFlag() {
+            ",-,"
+        } else {
+            ",+,"
+        };
+        let cigar = read.getCigar().map_err(sam_error)?;
+        let quality = read.getMappingQuality();
+        // TextCigarCodec.encode, appended directly to the reusable OA field.
+        value.push(',');
+        appendInteger(value, start);
+        value.push_str(strand);
+        if cigar.isEmpty() {
+            value.push('*');
+        } else {
+            for element in cigar {
+                appendInteger(value, element.getLength());
+                value.push(char::from(element.getOperator().enumToCharacter()));
+            }
+        }
+        value.push(',');
+        appendInteger(value, quality);
+        value.push(',');
+        if let Some(nm) = read.pending_leading_byte_tag(i16::from_le_bytes(*b"NM")) {
+            appendInteger(value, nm);
+            value.push(';');
+            return Ok(());
+        }
+        // Java String.format("%s", null) writes the literal "null".
+        let nm = match read
+            .getAttribute("NM")
+            .map_err(|e| exception(e.className(), e))?
+        {
+            None => "null".to_owned(),
+            Some(SAMTagValue::String(s)) => s.clone(),
+            Some(SAMTagValue::Float(f)) => double::floatToString(*f),
+            Some(SAMTagValue::Character(c)) => String::from_utf16_lossy(&[*c]),
+            Some(SAMTagValue::ByteArray(b)) => {
+                String::from_utf8(b.toVec()).map_err(|_| unsupported("non-UTF-8 NM tag"))?
+            }
+            Some(n) => n
+                .asInteger()
+                .ok_or_else(|| unsupported("non-byte array NM tag"))?
+                .to_string(),
+        };
+        value.push_str(&nm);
+        value.push(';');
     } else {
-        read.env.new_string("*,0,*,*,0,0;")?
-    };
-    read.setStringAttribute(OA_TAG_NAME, &oa)
-        .at_pending(read.env, site("addOATag", 73))
+        value.push_str("*,0,*,*,0,0;");
+    }
+    Ok(())
 }
 
-/// Keep the attribute as a JDK String through split and comparison, including
-/// any unpaired UTF-16 surrogates.
-pub(crate) fn getOAContig<'j>(env: &mut JNIEnv<'j>, record: &JObject) -> Result<JObject<'j>> {
-    let value =
-        crate::sam_record_read::Attributes::new(env, record).getAttributeAsString(OA_TAG_NAME)?;
-    let frame = site("getOAContig", 77);
-    if value.is_null() {
-        env.throw_new("java/lang/NullPointerException",r#"Cannot invoke "String.split(String)" because the return value of "org.broadinstitute.hellbender.utils.read.GATKRead.getAttributeAsString(String)" is null"#)?;
-        return Err(frame.propagates(env, jni::errors::Error::JavaException));
+fn addMateContigTag(read: &SAMRecord, mate: &mut String) -> HtsResult<()> {
+    if !read.getReadPairedFlag() {
+        return Err(exception(
+            "java.lang.IllegalStateException",
+            "Cannot get mate information for an unpaired read",
+        ));
     }
-    let separator = env.new_string(",")?;
-    let parts = env
-        .call_method(
-            &value,
-            "split",
-            "(Ljava/lang/String;)[Ljava/lang/String;",
-            &[(&separator).into()],
+    mate.clear();
+    mate.push_str(
+        if read.getMateUnmappedFlag().map_err(sam_error)? || read.getMateAlignmentStart() == 0 {
+            "*"
+        } else {
+            read.getMateReferenceName()
+        },
+    );
+    Ok(())
+}
+
+#[derive(Default)]
+pub(crate) struct AddOriginalAlignmentTags {
+    oa: String,
+    mate: String,
+    encoded: Vec<u8>,
+}
+impl SAMWriterReadWalker for AddOriginalAlignmentTags {
+    const TOOL: &'static str = "AddOriginalAlignmentTags";
+    fn new(
+        _: &rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments<'_>,
+    ) -> HtsResult<Self> {
+        Ok(Self::default())
+    }
+
+    fn apply(
+        &mut self,
+        writer: &mut impl GATKReadWriter,
+        mut read: SAMRecord,
+    ) -> HtsResult<()> {
+        addOATag(&read, &mut self.oa)?;
+        // The Java OA setter precedes the exception on unpaired reads.
+        // Only stage both edits together when mate access cannot fail.
+        if read.getReadPairedFlag() {
+            addMateContigTag(&read, &mut self.mate)?;
+            let edits = [
+                (i16::from_le_bytes(*b"OA"), self.oa.as_str()),
+                (i16::from_le_bytes(*b"XM"), self.mate.as_str()),
+            ];
+            if read.try_insert_unordered_bam_strings(&edits, &mut self.encoded) {
+                return writer.addRead(read);
+            }
+        }
+        read.setAttribute(
+            OA_TAG_NAME,
+            SAMTagValue::String(std::mem::take(&mut self.oa)),
         )
-        .at_pending(env, frame)?
-        .l()?;
-    env.get_object_array_element(jni::objects::JObjectArray::from(parts), 0)
-        .at_pending(env, frame)
+        .map_err(|e| exception(e.className(), e))?;
+        if !read.getReadPairedFlag() {
+            addMateContigTag(&read, &mut self.mate)?;
+        }
+        read.setAttribute(
+            MATE_CONTIG_TAG_NAME,
+            SAMTagValue::String(std::mem::take(&mut self.mate)),
+        )
+        .map_err(|e| exception(e.className(), e))?;
+        writer.addRead(read)
+    }
 }

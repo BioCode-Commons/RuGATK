@@ -3,30 +3,16 @@
 //! at the same points as in HaplotypeCallerEngine.
 #![allow(non_snake_case)]
 
+use super::{ActiveRegionArguments, InitializationArguments};
 use crate::{
     failure::{Failure, HtsResult},
     homo_sapiens_constants::DEFAULT_PLOIDY,
     output_mode::OutputMode,
     quality_utils::MIN_USABLE_Q_SCORE,
-    reference_confidence_mode::ReferenceConfidenceMode,
 };
 use std::collections::HashMap;
 
-pub struct InitializationArguments {
-    pub samplePloidy: i32,
-    pub standardConfidenceForCalling: f64,
-    pub annotateAllSitesWithPLs: bool,
-    pub doNotRunPhysicalPhasing: bool,
-    pub dontGenotype: bool,
-    pub emitReferenceConfidence: ReferenceConfidenceMode,
-    pub floorBlocks: bool,
-    pub baseQualityScoreThreshold: i8,
-}
 impl InitializationArguments {
-    pub fn emitReferenceConfidence(&self) -> bool {
-        self.emitReferenceConfidence != ReferenceConfidenceMode::NONE
-    }
-
     /// Pass the caller's optional contamination-file loader. A failed load
     /// must preempt the quality, sample-count and block checks below.
     pub fn validateAndInitializeArgs(
@@ -112,15 +98,6 @@ impl InitializationArguments {
             ploidyToActiveEvaluationGenotyper,
         })
     }
-}
-
-pub struct ActiveRegionArguments {
-    pub samplePloidy: i32,
-    pub standardConfidenceForCalling: f64,
-    pub annotateAllSitesWithPLs: bool,
-    pub outputMode: OutputMode,
-    pub CONTAMINATION_FRACTION: f64,
-    pub CONTAMINATION_FRACTION_FILE: Option<std::path::PathBuf>,
 }
 
 pub struct ActiveGenotypers<T> {

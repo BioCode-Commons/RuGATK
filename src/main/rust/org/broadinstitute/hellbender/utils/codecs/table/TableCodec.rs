@@ -5,20 +5,6 @@ use crate::{
     feature_codec::{illegal, Feature},
     simple_interval::SimpleInterval,
 };
-#[cfg(feature = "htsjdk-jni")]
-pub(crate) fn readActualHeader(
-    env: &mut jni::JNIEnv,
-    lines: &mut crate::index_lines::Lines,
-) -> HtsResult<()> {
-    while let Some(row) = lines.peek() {
-        let header = isHeader(row)?;
-        lines.take(env)?;
-        if header {
-            return Ok(());
-        }
-    }
-    Ok(())
-}
 pub(crate) fn isHeader(row: &str) -> HtsResult<bool> {
     if row.starts_with("HEADER") {
         return Ok(true);

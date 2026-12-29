@@ -1,42 +1,47 @@
-//! Ordered GATK transformations over the original HTSJDK VariantContext objects.
+//! Ordered operations on an owned record. A transformer can replace the
+//! record in its slot, and identity never clones its fields.
 #![allow(non_snake_case)]
-use jni::{
-    errors::Result,
-    objects::{GlobalRef, JObject},
-    JNIEnv,
-};
-use std::rc::Rc;
-#[derive(Clone)]
-pub enum VariantTransformer {
-    Identity,
-    Function(GlobalRef),
-    Sequence(Rc<(Self, Self)>),
+use crate::failure::HtsResult;
+use ruhtsjdk::htsjdk::variant::variantcontext::VariantContext;
+
+pub trait VariantTransformer: Sized {
+    fn apply(&mut self, record: &mut VariantContext) -> HtsResult<()>;
+
+    fn andThen<T: VariantTransformer>(self, after: T) -> Chain<Self, T> {
+        Chain(self, after)
+    }
+
+    fn compose<T: VariantTransformer>(self, before: T) -> Chain<T, Self> {
+        Chain(before, self)
+    }
 }
-impl VariantTransformer {
-    pub fn identity() -> Self {
-        Self::Identity
+
+impl<F: FnMut(&mut VariantContext) -> HtsResult<()>> VariantTransformer for F {
+    #[inline]
+    fn apply(&mut self, record: &mut VariantContext) -> HtsResult<()> {
+        self(record)
     }
-    pub fn andThen(&self, after: &Self) -> Self {
-        Self::Sequence(Rc::new((self.clone(), after.clone())))
+}
+
+pub struct Chain<A, B>(A, B);
+
+impl<A: VariantTransformer, B: VariantTransformer> VariantTransformer for Chain<A, B> {
+    #[inline]
+    fn apply(&mut self, record: &mut VariantContext) -> HtsResult<()> {
+        self.0.apply(record)?;
+        self.1.apply(record)
     }
-    pub fn compose(&self, before: &Self) -> Self {
-        before.andThen(self)
-    }
-    pub fn apply<'j>(&self, env: &mut JNIEnv<'j>, vc: JObject<'j>) -> Result<JObject<'j>> {
-        match self {
-            Self::Identity => Ok(vc),
-            Self::Function(f) => env
-                .call_method(
-                    f,
-                    "apply",
-                    "(Ljava/lang/Object;)Ljava/lang/Object;",
-                    &[(&vc).into()],
-                )?
-                .l(),
-            Self::Sequence(pair) => {
-                let first = pair.0.apply(env, vc)?;
-                pair.1.apply(env, first)
-            }
-        }
+}
+
+pub struct Identity;
+
+pub fn identity() -> Identity {
+    Identity
+}
+
+impl VariantTransformer for Identity {
+    #[inline]
+    fn apply(&mut self, _: &mut VariantContext) -> HtsResult<()> {
+        Ok(())
     }
 }

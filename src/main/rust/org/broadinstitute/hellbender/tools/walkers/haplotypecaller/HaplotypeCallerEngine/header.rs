@@ -1,15 +1,14 @@
 //! Header construction after resolving HC arguments and sample selection.
 //! Block boundaries, MIN_DP and END are added later by GVCFWriter.
 #![allow(non_snake_case)]
+use super::HeaderArguments;
 use crate::{
     dragstr_variant_context_annotations,
     failure::HtsResult,
     gatk_vcf_constants::*,
     gatk_vcf_header_lines_native::{getFilterLine, getFormatLine, getInfoLine},
     genotype_assignment_method::GenotypeAssignmentMethod,
-    genotype_gvcfs_header_native::{getVCFAnnotationDescriptionsWithGenotypes, GenotypeAnnotations},
     reference_confidence_model::native::getVCFHeaderLines,
-    variant_annotator_engine_native::InfoFieldAnnotation,
     variant_walker_base_native::internal,
 };
 use ruhtsjdk::htsjdk::{
@@ -19,82 +18,6 @@ use ruhtsjdk::htsjdk::{
         VCFMetadataLine, VCFStandardHeaderLines,
     },
 };
-
-/// The writer receives the final flags, e.g. after physical phasing is
-/// disabled for non-diploid samples. The sample set is already selected.
-pub struct HeaderArguments {
-    pub annotateDiscovered: bool,
-    pub supportVariants: bool,
-    pub doNotRunPhysicalPhasing: bool,
-    pub flowAssemblyCollapseHKerSize: i32,
-    pub filterAlleles: bool,
-    pub emitReferenceConfidence: bool,
-    pub dragstrParams: bool,
-    pub genotypeAssignmentMethod: GenotypeAssignmentMethod,
-}
-
-pub fn getStandardHaplotypeCallerAnnotationGroups() -> &'static [&'static str] {
-    &["StandardAnnotation", "StandardHCAnnotation"]
-}
-
-/// Standard INFO and FORMAT annotations. Callers using plugins supply their
-/// own resolved descriptions to makeVCFHeader instead.
-pub fn standardAnnotationDescriptions(
-    args: &HeaderArguments,
-    disableToolDefaultAnnotations: bool,
-) -> HtsResult<Vec<VCFMetadataLine>> {
-    let emitReferenceConfidence = args.emitReferenceConfidence;
-    use InfoFieldAnnotation::*;
-    let mut annotations = if disableToolDefaultAnnotations {
-        Vec::new()
-    } else {
-        vec![
-            BaseQualityRankSumTest,
-            ChromosomeCounts,
-            Coverage,
-            ExcessHet,
-            FisherStrand,
-            InbreedingCoeff,
-            MappingQualityRankSumTest,
-            QualByDepth,
-            RMSMappingQuality,
-            ReadPosRankSumTest,
-            StrandOddsRatio,
-        ]
-    };
-    if emitReferenceConfidence {
-        filterReferenceConfidenceAnnotations(&mut annotations);
-    }
-    let mut lines = getVCFAnnotationDescriptionsWithGenotypes(
-        &annotations,
-        emitReferenceConfidence,
-        GenotypeAnnotations { alleleDepths: !disableToolDefaultAnnotations, ..Default::default() },
-    )?;
-    // HaplotypeCaller.makeVariantAnnotations adds HaplotypeFilteringAnnotation
-    // even if all optional annotations were disabled.
-    if args.filterAlleles {
-        for key in [HAPLOTYPES_BEFORE_FILTERING_KEY, HAPLOTYPES_FILTERED_KEY] {
-            lines.push(getInfoLine(key)?.into());
-        }
-    }
-    if emitReferenceConfidence {
-        // The reducible MQ annotation returns only the raw description
-        // when requested by HC. GenotypeGVCFs can request both.
-        lines.retain(|line| line.getID() != Some(VCFConstants::RMS_MAPPING_QUALITY_KEY));
-        lines.push(getFormatLine(STRAND_BIAS_BY_SAMPLE_KEY)?.into());
-    }
-    Ok(lines)
-}
-
-fn filterReferenceConfidenceAnnotations(info: &mut Vec<InfoFieldAnnotation>) {
-    use InfoFieldAnnotation::*;
-    info.retain(|a| {
-        !matches!(
-            a,
-            ChromosomeCounts | FisherStrand | StrandOddsRatio | QualByDepth
-        )
-    });
-}
 
 pub fn makeVCFHeader(
     sequenceDictionary: &SAMSequenceDictionary,

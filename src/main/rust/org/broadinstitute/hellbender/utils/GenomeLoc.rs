@@ -1,14 +1,14 @@
 //! Closed, one-based locations used by the local read-header interval traversal.
 #![allow(non_snake_case)]
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
-pub(crate) struct GenomeLoc {
+pub struct GenomeLoc {
     pub index: i32,
     pub start: i32,
     pub stop: i32,
     pub length: i32,
 }
 impl GenomeLoc {
-    pub(crate) const UNMAPPED: Self = Self {
+    pub const UNMAPPED: Self = Self {
         index: i32::MAX,
         start: 0,
         stop: 0,

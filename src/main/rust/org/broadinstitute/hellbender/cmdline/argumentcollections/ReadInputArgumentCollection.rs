@@ -1,203 +1,146 @@
-//! Input path, explicit index, and validation arguments common to read tools.
-#![allow(non_snake_case, non_upper_case_globals)]
-use crate::java_stack_trace::{AtJavaSite, Site};
+//! Shared named inputs, optional index paths and read validation policy.
+#![allow(non_snake_case)]
 use crate::{
-    command_line_program::{Argument, Cardinality},
-    reference_types::HtsResult,
+    failure::{Failure, HtsResult},
+    joint_arguments::SourcePath,
 };
-use jni::{
-    objects::{GlobalRef, JObject},
-    JNIEnv,
+use ruhtsjdk::htsjdk::{
+    io::{HtsPath, IOPath},
+    samtools::ValidationStringency,
 };
+use rupicard_barclay::argparser::command_line_argument_parser::{ArgumentSpec, ParsedArguments};
+use std::path::PathBuf;
 
-pub(crate) const readIndices:Argument=Argument{name:"read-index",short:"",kind:"GATKPath",cardinality:Cardinality::ManyOptional,doc:"Indices to use for the read inputs. If specified, an index must be provided for every read input and in the same order as the read inputs. If this argument is not specified, the path to the index for each input will be inferred automatically."};
-pub(crate) const readValidationStringency:Argument=Argument{name:"read-validation-stringency",short:"VS",kind:"ValidationStringency",cardinality:Cardinality::Stringency,doc:"Validation stringency for all SAM/BAM/CRAM/SRA files read by this program.  The default stringency value SILENT can improve performance when processing a BAM file in which variable-length data (read, qualities, tags) do not otherwise need to be decoded."};
+pub const READ_INDEX: ArgumentSpec<'static> =
+    ArgumentSpec::new("read-index", "read-index", false, true);
+pub const READ_VALIDATION_STRINGENCY: ArgumentSpec<'static> =
+    ArgumentSpec::new("read-validation-stringency", "VS", false, false);
 
-pub struct ReadInputArguments {
-    path_mapper: std::sync::OnceLock<GlobalRef>,
-    pub(crate) readIndices: Option<GlobalRef>,
-    readValidationStringency: Option<GlobalRef>,
+/// Barclay constructs the paths while binding arguments. The command opens
+/// readers later, only after loading its master dictionary and reference.
+pub(crate) struct BoundReadPaths<'a> {
+    pub(crate) sources: Vec<HtsPath>,
+    pub(crate) indices: &'a [String],
+    pub(crate) index_sources: Vec<HtsPath>,
 }
 
-pub fn collectPathSpecifiers(
-    env: &mut JNIEnv,
-    field: &str,
-    raw: &[String],
-    tags: &[Option<String>],
-) -> HtsResult<GlobalRef> {
-    let list = env.new_object("java/util/ArrayList", "()V", &[])?;
-    for (i, value) in raw.iter().enumerate() {
-        env.with_local_frame(16, |env| -> HtsResult<()> {
-            let path =
-                crate::gatk_path::parse(env, field, value, tags.get(i).and_then(Option::as_deref))?;
-            env.call_method(&list, "add", "(Ljava/lang/Object;)Z", &[(&path).into()])?;
-            Ok(())
-        })?;
+impl<'a> BoundReadPaths<'a> {
+    fn construct(name: &str, values: &[String]) -> HtsResult<Vec<HtsPath>> {
+        values.iter()
+            .map(|raw| HtsPath::new(raw).map_err(|_| crate::gatk_path::argumentFailure(name, raw)))
+            .collect()
     }
-    Ok(env.new_global_ref(list)?)
-}
-pub(crate) fn elements<'j>(env: &mut JNIEnv<'j>, list: &JObject) -> HtsResult<Vec<JObject<'j>>> {
-    let n = env.call_method(list, "size", "()I", &[])?.i()?;
-    (0..n)
-        .map(|i| {
-            Ok(env
-                .call_method(list, "get", "(I)Ljava/lang/Object;", &[i.into()])?
-                .l()?)
-        })
-        .collect()
-}
-fn path_mapper<'j>(env: &mut JNIEnv<'j>) -> HtsResult<JObject<'j>> {
-    crate::reference_types::MethodReference {
-        owner: crate::gatk_path::CLASS,
-        name: "toPath",
-        method: "()Ljava/nio/file/Path;",
-        sam: "apply",
-        factory: "()Ljava/util/function/Function;",
-        erased: "(Ljava/lang/Object;)Ljava/lang/Object;",
-        typed: "(Lorg/broadinstitute/hellbender/engine/GATKPath;)Ljava/nio/file/Path;",
+
+    pub(crate) fn bind(args: &'a ParsedArguments<'_>) -> HtsResult<Self> {
+        let sources = Self::construct("input", args.values("input"))?;
+        let indices = args.values(READ_INDEX.name);
+        let index_sources = Self::construct(READ_INDEX.name, indices)?;
+        Ok(Self { sources, indices, index_sources })
     }
-    .link(env, crate::gatk_path::CLASS, None)
-}
-fn paths<'j>(
-    env: &mut JNIEnv<'j>,
-    source: &JObject,
-    arguments: &ReadInputArguments,
-) -> HtsResult<JObject<'j>> {
-    let stream = env
-        .call_method(source, "stream", "()Ljava/util/stream/Stream;", &[])?
-        .l()?;
-    let mapper = match arguments.path_mapper.get() {
-        Some(mapper) => mapper,
-        None => {
-            let mapper = path_mapper(env)?;
-            let candidate = env.new_global_ref(mapper)?;
-            arguments.path_mapper.get_or_init(|| candidate)
+
+    // Construct discarded paths before applying a collection clear. Only an
+    // untagged null operand can clear a collection. A path from a list file or
+    // a tagged argument named "null" remains an ordinary input.
+    pub(crate) fn bindRequiredInputs(args: &ParsedArguments<'_>) -> HtsResult<Vec<HtsPath>> {
+        if let Some((prior, _)) = args.clearedGroups("input").next() {
+            // Reject the first clear of the required collection, without
+            // consulting any later occurrence that might refill the inputs.
+            for raw in prior {
+                HtsPath::new(raw).map_err(|_| crate::gatk_path::argumentFailure("input", raw))?;
+            }
+            if !prior.is_empty() || args.occurrences()
+                .find(|(key, _)| *key == "input")
+                .is_some_and(|(_, value)| value != Some("null"))
+            {
+                if let Some(warning) = args.warnings.iter().find(|s| s.ends_with(": I/input.")) {
+                    eprintln!("WARN  NamedArgumentDefinition - {warning}");
+                }
+            }
+            return Err(Failure(1, r#"Non "null" value must be provided for 'I/input'"#.into()));
         }
-    };
-    let mapped = env
-        .call_method(
-            stream,
-            "map",
-            "(Ljava/util/function/Function;)Ljava/util/stream/Stream;",
-            &[mapper.as_obj().into()],
-        )?
-        .l()?;
-    let collector = env
-        .call_static_method(
-            "java/util/stream/Collectors",
-            "toList",
-            "()Ljava/util/stream/Collector;",
-            &[],
-        )?
-        .l()?;
-    Ok(env
-        .call_method(
-            mapped,
-            "collect",
-            "(Ljava/util/stream/Collector;)Ljava/lang/Object;",
-            &[(&collector).into()],
-        )?
-        .l()?)
+        Self::construct("input", args.values("input"))
+    }
+
+    pub(crate) fn bindIndices(args: &ParsedArguments<'_>) -> HtsResult<Vec<HtsPath>> {
+        crate::gatk_path::validateClearedPaths(args, READ_INDEX.name, None)?;
+        Self::construct(READ_INDEX.name, args.values(READ_INDEX.name))
+    }
+
+    pub(crate) fn bindOptionalInputs(args: &ParsedArguments<'_>) -> HtsResult<Vec<HtsPath>> {
+        crate::gatk_path::validateClearedPaths(args, "input", None)?;
+        Self::construct("input", args.values("input"))
+    }
+
+    pub(crate) fn bindRemaining(args: &'a ParsedArguments<'_>, sources: Vec<HtsPath>) -> HtsResult<Self> {
+        let indices = args.values(READ_INDEX.name);
+        let index_sources = Self::bindIndices(args)?;
+        Ok(Self { sources, indices, index_sources })
+    }
+
+    /// The parser's option traversal depends on the tool's registered
+    /// arguments. This order concerns construction only, not opening files.
+    pub(crate) fn bindIndicesFirst(args: &'a ParsedArguments<'_>) -> HtsResult<Self> {
+        let index_sources = Self::bindIndices(args)?;
+        let indices = args.values(READ_INDEX.name);
+        let sources = Self::bindOptionalInputs(args)?;
+        Ok(Self { sources, indices, index_sources })
+    }
+}
+
+pub struct ReadInputArguments<'a> {
+    readIndices: &'a [String],
+    readValidationStringency: Option<ValidationStringency>,
+}
+
+/// Commands that expose only -VS do not need a full read input collection.
+/// An explicit null is checked only when a reader consumes this policy.
+pub(crate) fn bindReadValidationStringency(
+    args: &ParsedArguments<'_>,
+) -> HtsResult<Option<ValidationStringency>> {
+    Ok(match args.get(READ_VALIDATION_STRINGENCY.name).unwrap_or("SILENT") {
+        "SILENT" => Some(ValidationStringency::SILENT),
+        "LENIENT" => Some(ValidationStringency::LENIENT),
+        "STRICT" => Some(ValidationStringency::STRICT),
+        "null" => None,
+        raw => return Err(Failure(1, format!(
+            "Argument read-validation-stringency has a bad value: {raw}. '{raw}' is not a valid value for ValidationStringency. Allowed values are Possible values: {{STRICT, LENIENT, SILENT}} "
+        ))),
+    })
+}
+
+impl<'a> ReadInputArguments<'a> {
+    pub fn new(args: &'a ParsedArguments<'_>) -> HtsResult<Self> {
+        let policy = bindReadValidationStringency(args)?;
+        Ok(Self {
+            readIndices: args.values(READ_INDEX.name),
+            readValidationStringency: policy,
+        })
+    }
+}
+
+fn toPath(name: &str, raw: &str) -> HtsResult<PathBuf> {
+    let spec = HtsPath::new(raw).map_err(|_| crate::gatk_path::argumentFailure(name, raw))?;
+    spec.toPath()
+        .map(PathBuf::from)
+        .map_err(crate::gatk_path::inputPathFailure)
 }
 
 pub trait ReadInputArgumentCollection {
-    fn arguments(&self) -> &ReadInputArguments;
-    fn getReadPathSpecifiers<'j>(&self, env: &mut JNIEnv<'j>) -> HtsResult<JObject<'j>>;
-    fn getReadPaths<'j>(&self, env: &mut JNIEnv<'j>) -> HtsResult<JObject<'j>> {
-        let specs = self.getReadPathSpecifiers(env)?;
-        paths(env, &specs,self.arguments()).at(env,Site::new("org.broadinstitute.hellbender.cmdline.argumentcollections.ReadInputArgumentCollection","getReadPaths","ReadInputArgumentCollection.java",51))
-    }
-    fn getReadIndexPaths<'j>(&self, env: &mut JNIEnv<'j>) -> HtsResult<Option<JObject<'j>>> {
-        let Some(indices) = &self.arguments().readIndices else {
-            return Ok(None);
-        };
-        if env.call_method(indices, "isEmpty", "()Z", &[])?.z()? {
-            return Ok(None);
-        }
-        paths(env, indices,self.arguments()).at(env,Site::new("org.broadinstitute.hellbender.cmdline.argumentcollections.ReadInputArgumentCollection","getReadIndexPaths","ReadInputArgumentCollection.java",66)).map(Some)
-    }
-    fn getReadValidationStringency<'j>(&self, env: &mut JNIEnv<'j>) -> HtsResult<JObject<'j>> {
-        match &self.arguments().readValidationStringency {
-            Some(value) => Ok(env.new_local_ref(value)?),
-            None => Ok(JObject::null()),
-        }
-    }
-}
+    fn arguments(&self) -> &ReadInputArguments<'_>;
+    fn getReadPathSpecifiers(&self) -> impl ExactSizeIterator<Item = SourcePath<'_>>;
 
-impl ReadInputArguments {
-    pub fn new(env: &mut JNIEnv) -> HtsResult<Self> {
-        use crate::read_constants as constants;
-        static INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = INIT
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let class = match env.find_class(constants::CLASS) {
-            Ok(c) => c,
-            Err(e) => {
-                if crate::reference_types::exception_if(env, "java/lang/NoClassDefFoundError")?
-                    .is_none()
-                {
-                    return Err(e.into());
-                }
-                let loader = env
-                    .call_static_method(
-                        "java/lang/ClassLoader",
-                        "getSystemClassLoader",
-                        "()Ljava/lang/ClassLoader;",
-                        &[],
-                    )?
-                    .l()?;
-                env.define_class(
-                    constants::CLASS,
-                    &loader,
-                    include_bytes!(concat!(env!("OUT_DIR"), "/ReadConstants.class")),
-                )?
-            }
-        };
-        let default = env
-            .get_static_field(
-                class,
-                constants::DEFAULT_READ_VALIDATION_STRINGENCY,
-                "Lhtsjdk/samtools/ValidationStringency;",
-            )?
-            .l()?;
-        Ok(Self {
-            path_mapper: std::sync::OnceLock::new(),
-            readIndices: None,
-            readValidationStringency: if default.is_null() {
-                None
-            } else {
-                Some(env.new_global_ref(default)?)
-            },
-        })
+    fn getReadPaths(&self) -> HtsResult<Vec<PathBuf>> {
+        self.getReadPathSpecifiers().map(|s| toPath("input", s.raw)).collect()
     }
 
-    pub fn set_read_indices(
-        &mut self,
-        env: &mut JNIEnv,
-        raw: &[String],
-        tags: &[Option<String>],
-    ) -> HtsResult<()> {
-        self.readIndices = Some(collectPathSpecifiers(env, readIndices.name, raw, tags)?);
-        Ok(())
+    /// Callers resolve all explicit index paths before checking their count
+    /// or opening any reader, as in GATKTool.initializeReads.
+    fn getReadIndexPaths(&self) -> Option<impl ExactSizeIterator<Item = HtsResult<PathBuf>> + '_> {
+        let indices = self.arguments().readIndices;
+        (!indices.is_empty()).then(|| indices.iter().map(|s| toPath(READ_INDEX.name, s)))
     }
-    pub fn set_validation_stringency(
-        &mut self,
-        env: &mut JNIEnv,
-        name: Option<&str>,
-    ) -> HtsResult<()> {
-        self.readValidationStringency = name
-            .map(|name| -> HtsResult<GlobalRef> {
-                let value = env
-                    .get_static_field(
-                        "htsjdk/samtools/ValidationStringency",
-                        name,
-                        "Lhtsjdk/samtools/ValidationStringency;",
-                    )?
-                    .l()?;
-                Ok(env.new_global_ref(value)?)
-            })
-            .transpose()?;
-        Ok(())
+
+    fn getReadValidationStringency(&self) -> Option<ValidationStringency> {
+        self.arguments().readValidationStringency
     }
 }

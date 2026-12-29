@@ -1,67 +1,80 @@
-//! GATK's beta-binomial arithmetic. The caller supplies the release Commons Math methods.
+//! Beta-binomial probability for the somatic panel likelihood.
 #![allow(non_snake_case)]
+use crate::{
+    failure::HtsResult, queryname_sam::exception, variant_walker_base_native::internal,
+};
+use commons_math::{combinatorics::binomial_coefficient_log, special::log_beta_35};
+use rupicard_jdk::java::lang::math::exp_f64;
 
-pub struct BetaBinomialDistribution {
-    pub alpha: f64,
-    pub beta: f64,
-    pub n: i32,
+/// The trial count, observed successes and log coefficient are unchanged
+/// throughout a fit. Each optimizer step only changes the shape parameters.
+#[derive(Clone, Copy)]
+pub(crate) struct Observation {
+    k: i32,
+    n: i32,
+    coefficient: f64,
+}
+
+impl Observation {
+    pub(crate) fn new(n: i32, k: i32) -> HtsResult<Self> {
+        if n < 0 {
+            return Err(exception("java.lang.IllegalArgumentException",
+                "number of trials must be greater than (or equal to) zero."));
+        }
+        if k < 0 {
+            return Err(exception("java.lang.IllegalArgumentException",
+                "Number of successes must be greater than or equal to zero."));
+        }
+        let coefficient = if k > n { f64::NEG_INFINITY }
+            else { binomial_coefficient_log(n, k).map_err(internal)? };
+        Ok(Self { n, k, coefficient })
+    }
+}
+
+pub(crate) struct BetaBinomialDistribution {
+    alpha: f64,
+    beta: f64,
+    logBeta: f64,
 }
 
 impl BetaBinomialDistribution {
-    /// The public entry validates k before dispatching here, as in GATK.
-    pub fn logProbability<C, E>(
-        &self,
-        k: i32,
-        context: &mut C,
-        log_choose: impl FnOnce(&mut C, i32, i32) -> Result<f64, E>,
-        mut log_beta: impl FnMut(&mut C, f64, f64) -> Result<f64, E>,
-    ) -> Result<f64, E> {
-        if !Self::in_support(k, self.n) {
-            return Ok(f64::NEG_INFINITY);
+    pub(crate) fn new(alpha: f64, beta: f64) -> HtsResult<Self> {
+        for (name, value) in [("alpha", alpha), ("beta", beta)] {
+            if !(value > 0.) {
+                return Err(exception("java.lang.IllegalArgumentException",
+                    format!("{name} must be greater than zero.")));
+            }
         }
-        let coefficient = log_choose(context, self.n, k)?;
-        let posterior = log_beta(context, Self::alpha_at(k, self.alpha), Self::beta_at(self.n, k, self.beta))?;
-        Ok(Self::from_log_terms(coefficient, posterior, log_beta(context, self.alpha, self.beta)?))
+        Ok(Self { alpha, beta, logBeta: log_beta_35(alpha, beta) })
     }
 
-    // Both the Rust entry and the JVM binding use these operations. The JVM
-    // can then invoke the three release Commons Math functions directly.
-    pub fn in_support(k: i32, n: i32) -> bool {
-        k <= n
-    }
-
-    pub fn alpha_at(k: i32, alpha: f64) -> f64 {
-        f64::from(k) + alpha
-    }
-
-    pub fn beta_at(n: i32, k: i32, beta: f64) -> f64 {
-        f64::from(n.wrapping_sub(k)) + beta
-    }
-
-    pub fn from_log_terms(coefficient: f64, posterior: f64, prior: f64) -> f64 {
-        coefficient + posterior - prior
-    }
-
-    /// Invoke the original virtual probability method, including subclass overrides.
-    pub fn cumulativeProbability<E>(
-        k: i32, mut probability: impl FnMut(i32) -> Result<f64, E>,
-    ) -> Result<f64, E> {
-        let mut sum = 0.0;
-        let mut i: i32 = 0;
-        while i <= k {
-            sum += probability(i)?;
-            i = i.wrapping_add(1);
+    pub(crate) fn logProbability(&self, x: &Observation) -> f64 {
+        if x.k > x.n {
+            return f64::NEG_INFINITY;
         }
-        Ok(sum)
+        x.coefficient + log_beta_35(f64::from(x.k) + self.alpha,
+            f64::from(x.n - x.k) + self.beta) - self.logBeta
     }
 
-    pub fn getNumericalMean(&self) -> f64 {
-        (f64::from(self.n) * self.alpha) / (self.alpha + self.beta)
+    pub(crate) fn probability(&self, x: &Observation) -> f64 {
+        exp_f64(self.logProbability(x))
     }
+}
 
-    pub fn getNumericalVariance(&self) -> f64 {
-        let total = self.alpha + self.beta;
-        (f64::from(self.n) * self.alpha * self.beta) * (total + f64::from(self.n))
-            / (total * total * (total + 1.0))
+impl BetaBinomialDistribution {
+    /// GATK intentionally adds probabilities in ascending order, without
+    /// normalizing the sum or clamping values a few ULP beyond one.
+    pub(crate) fn cumulativeProbability(&self, n: i32, k: i32) -> HtsResult<f64> {
+        if k < 0 {
+            return Err(exception(
+                "java.lang.IllegalArgumentException",
+                "Number of successes must be greater than or equal to zero.",
+            ));
+        }
+        let mut result = 0.;
+        for i in 0..=k {
+            result += self.probability(&Observation::new(n, i)?);
+        }
+        Ok(result)
     }
 }

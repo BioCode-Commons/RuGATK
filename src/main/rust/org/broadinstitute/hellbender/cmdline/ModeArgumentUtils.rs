@@ -1,106 +1,75 @@
-//! Mode defaults are applied after the original command line has been captured.
+//! Apply mode defaults without changing Barclay's original command line.
 #![allow(non_snake_case)]
+
 use crate::{
-    command_line_program::Argument,
-    java_stack_trace::Site,
-    logging_utils,
-    reference_types::{Failure, HtsResult},
+    failure::{Failure, HtsResult},
+    logging_utils::LoggingUtils,
 };
-use jni::JNIEnv;
+use ruhtsjdk::htsjdk::samtools::util::LogLevel;
+use rupicard_barclay::argparser::command_line_argument_parser::{ArgumentSpec, ParsedArguments};
 
-const OWNER: &str = "org.broadinstitute.hellbender.cmdline.ModeArgumentUtils";
+const OWNER: &str = "ModeArgumentUtils";
 
-fn hasBeenSet(explicit: &[(&Argument, Vec<String>)], field: &Argument) -> bool {
-    explicit.iter().any(|(arg, _)| arg.name == field.name)
-}
-
-fn setValue(
-    env: &mut JNIEnv,
-    field: &Argument,
-    value: &str,
-    bind: &mut impl FnMut(&mut JNIEnv, &Argument, Vec<String>) -> HtsResult<()>,
+/// Bind only unset fields. A nested command can reuse the same defaults
+/// without a separate command-line validation notice by passing no mode name.
+pub fn setArgValues<const N: usize>(
+    args: &ParsedArguments<'_>,
+    fields: &[ArgumentSpec<'_>],
+    argValues: &[(&str, &str); N],
+    modeName: Option<&str>,
+    mut setValue: impl FnMut(&str, &str) -> HtsResult<()>,
 ) -> HtsResult<()> {
-    bind(env, field, vec![value.to_owned()])
-}
-
-pub(crate) fn setArgValues(
-    env: &mut JNIEnv,
-    fields: &[Argument],
-    explicit: &[(&Argument, Vec<String>)],
-    argValues: &[(&str, &str)],
-    modeName: &str,
-    mut bind: impl FnMut(&mut JNIEnv, &Argument, Vec<String>) -> HtsResult<()>,
-) -> HtsResult<()> {
-    // Iterate in preset order. Both the short and long aliases address the
-    // same definition, including values set earlier by the current preset.
-    let mut modifiedArgs = Vec::with_capacity(argValues.len());
-    let mut assigned = Vec::with_capacity(argValues.len());
-    for &(alias, value) in argValues {
-        let field = fields
-            .iter()
-            .find(|f| f.name == alias || f.short == alias)
-            .ok_or_else(|| {
-                Failure(
-                    3,
-                    format!("java.lang.IllegalArgumentException: alias not found: {alias}"),
-                )
-                .at_runtime(&[
-                    Site::new(OWNER, "setValue", "ModeArgumentUtils.java", 84),
-                    Site::new(OWNER, "setArgValues", "ModeArgumentUtils.java", 59),
-                ])
-            })?;
-        if hasBeenSet(explicit, field) || assigned.contains(&field.name) {
-            logging_utils::log(env, OWNER, "info", &format!(
-                "parameter not set by the '{modeName}' argument mode, as it was already set on the command line: {alias}"
-            ))?;
+    // Keep the canonical name at its original preset position. This also
+    // records assignments made through a short alias earlier in this call.
+    let mut assigned = [None; N];
+    for (i, &(alias, value)) in argValues.iter().enumerate() {
+        let field = fields.iter().rev()
+            .find(|f| f.name == alias || (!f.short.is_empty() && f.short == alias))
+            .ok_or_else(|| Failure(3, format!(
+                "java.lang.IllegalArgumentException: alias not found: {alias}"
+            )))?;
+        // Explicit false, zero and cleared collections are all present.
+        if args.has(field.name) || assigned[..i].contains(&Some(field.name)) {
+            if let Some(mode) = modeName {
+                LoggingUtils::logDuringParsing(LogLevel::INFO, OWNER, format_args!(
+                    "parameter not set by the '{mode}' argument mode, as it was already set on the command line: {alias}"
+                ));
+            }
         } else {
-            setValue(env, field, value, &mut bind)?;
-            modifiedArgs.push((alias, value));
-            assigned.push(field.name);
+            setValue(field.name, value)?;
+            assigned[i] = Some(field.name);
         }
     }
-    logModeNotice(env, &modifiedArgs, modeName)
+    if let Some(mode) = modeName {
+        logModeNotice(argValues, &assigned, mode);
+    }
+    Ok(())
 }
 
-fn logModeNotice(env: &mut JNIEnv, modified: &[(&str, &str)], modeName: &str) -> HtsResult<()> {
-    const BORDER: &str =
-        "*************************************************************************";
-    let warn = |env: &mut JNIEnv, message: &str| logging_utils::log(env, OWNER, "warn", message);
-    let padded = |env: &mut JNIEnv, message: String| {
-        env.with_local_frame(8, |env| -> HtsResult<()> {
-            let text = env.new_string(message)?;
-            let line = logging_utils::format(env, "* %-69s *", &[&text])?;
-            warn(env, &line)
-        })
+fn logModeNotice(values: &[(&str, &str)], assigned: &[Option<&str>], mode: &str) {
+    const BORDER: &str = "*************************************************************************";
+    let warn = |text: &str| {
+        LoggingUtils::logDuringParsing(LogLevel::WARNING, OWNER, format_args!("{text}"));
     };
-    warn(env, BORDER)?;
-    padded(env, format!("--{modeName} was enabled"))?;
-    warn(
-        env,
-        "* The following arguments have had their inputs overwritten:            *",
-    )?;
-    for (name, value) in modified {
-        padded(env, format!("--{name} {value}"))?;
+    let padded = |name: &str, value: &str| {
+        // Formatter's %-69s measures UTF-16 code units and never truncates.
+        let width = 66usize.saturating_sub(name.encode_utf16().count() + value.encode_utf16().count());
+        LoggingUtils::logDuringParsing(
+            LogLevel::WARNING, OWNER, format_args!("* --{name} {value}{:width$} *", ""),
+        );
+    };
+    warn(BORDER);
+    padded(mode, "was enabled");
+    warn("* The following arguments have had their inputs overwritten:            *");
+    for (&(alias, value), name) in values.iter().zip(assigned) {
+        if name.is_some() {
+            padded(alias, value);
+        }
     }
-    warn(
-        env,
-        "*                                                                       *",
-    )?;
-    warn(
-        env,
-        "* If you would like to run this mode with different inputs for any      *",
-    )?;
-    warn(
-        env,
-        "* of the above arguments please manually construct the command or       *",
-    )?;
-    warn(
-        env,
-        "* add your specific inputs after the mode argument. This mode           *",
-    )?;
-    warn(
-        env,
-        "* will not override inputs explicitly provided.                         *",
-    )?;
-    warn(env, BORDER)
+    warn("*                                                                       *");
+    warn("* If you would like to run this mode with different inputs for any      *");
+    warn("* of the above arguments please manually construct the command or       *");
+    warn("* add your specific inputs after the mode argument. This mode           *");
+    warn("* will not override inputs explicitly provided.                         *");
+    warn(BORDER);
 }

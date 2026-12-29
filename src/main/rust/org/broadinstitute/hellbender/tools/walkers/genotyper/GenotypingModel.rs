@@ -5,14 +5,11 @@ use crate::{
     failure::HtsResult, genotyping_data::GenotypingData,
     genotyping_likelihoods::GenotypingLikelihoods,
 };
-#[cfg(feature = "htsjdk-jni")]
-use jni::JNIEnv;
 
 pub trait GenotypingModel {
     type DragstrReferenceAnalyzer: ?Sized;
     fn calculateLikelihoods<'a>(
         &self,
-        #[cfg(feature = "htsjdk-jni")] env: &mut JNIEnv,
         genotypingAlleles: &'a [AlleleRef],
         data: &GenotypingData<'a>,
         paddedReference: &[u8],

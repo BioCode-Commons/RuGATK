@@ -1,185 +1,63 @@
-//! Build a covered-only or all-loci LIBS stream in SAM header sample order.
+//! Prepare optional empty intervals before tool startup, then configure the
+//! streaming iterator with the caller's header and reference.
 #![allow(non_snake_case)]
-use crate::{instance_method::invoke, java_stack_trace::Site, reference_types::HtsResult};
-pub(super) fn site(method: &'static str, line: i32) -> Site {
-    Site::new(
-        "org.broadinstitute.hellbender.utils.locusiterator.AlignmentContextIteratorBuilder",
-        method,
-        "AlignmentContextIteratorBuilder.java",
-        line,
-    )
-}
-use jni::{
-    objects::{JObject, JString},
-    JNIEnv,
-};
-
-/// Collectors.toSet() in the pinned JDK uses a HashSet, including for
-/// read groups with null SM. A sorted list would change pileup order.
-pub(crate) fn samplesFromHeader(
-    env: &mut JNIEnv,
-    header: &JObject,
-) -> HtsResult<Vec<Option<String>>> {
-    env.with_local_frame(12, |env| {
-        let set = env.new_object("java/util/HashSet", "()V", &[])?;
-        let groups = invoke!(env, header, "getReadGroups", "()Ljava/util/List;", &[])?.l()?;
-        let it = invoke!(env, &groups, "iterator", "()Ljava/util/Iterator;", &[])?.l()?;
-        while invoke!(env, &it, "hasNext", "()Z", &[])?.z()? {
-            let group = invoke!(env, &it, "next", "()Ljava/lang/Object;", &[])?.l()?;
-            let group = env.auto_local(group);
-            let sample = invoke!(env, &*group, "getSample", "()Ljava/lang/String;", &[])?.l()?;
-            let sample = env.auto_local(sample);
-            invoke!(
-                env,
-                &set,
-                "add",
-                "(Ljava/lang/Object;)Z",
-                &[(&*sample).into()]
-            )?;
-        }
-        let it = invoke!(env, &set, "iterator", "()Ljava/util/Iterator;", &[])?.l()?;
-        let mut result = Vec::new();
-        while invoke!(env, &it, "hasNext", "()Z", &[])?.z()? {
-            let name = invoke!(env, &it, "next", "()Ljava/lang/Object;", &[])?.l()?;
-            let name = env.auto_local(JString::from(name));
-            result.push(if name.is_null() {
-                None
-            } else {
-                Some(env.get_string(&name)?.into())
-            });
-        }
-        Ok(result)
-    })
-}
-
+use super::LocusWalker;
 use crate::{
-    interval_alignment_context_iterator::IntervalAlignmentContextIterator,
-    libs_downsampling_info::LIBSDownsamplingInfo, locus_iterator_by_state::LocusIteratorByState,
-    reference_types::Failure, simple_interval::SimpleInterval,
+    failure::HtsResult,
+    interval_alignment_context_iterator_native::IntervalAlignmentContextIterator,
+    locus_walker_context::ContextIterator,
+    reference_context_native::ReferenceContext,
+    simple_interval::SimpleInterval,
+    variant_walker::native::user,
 };
+use ruhtsjdk::htsjdk::samtools::{SAMFileHeader, SAMSequenceDictionary};
+use rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments;
 
-pub struct AlignmentContextIteratorBuilder {
-    isEmitEmptyLoci: bool,
-    isIncludeDeletions: bool,
-    isIncludeNs: bool,
-    downsamplingInfo: LIBSDownsamplingInfo,
+pub(super) struct AlignmentContextIteratorBuilder<'a> {
+    intervals: Option<&'a [SimpleInterval]>,
+    empty: Option<IntervalAlignmentContextIterator>,
 }
-impl Default for AlignmentContextIteratorBuilder {
-    fn default() -> Self {
-        Self {
-            isEmitEmptyLoci: false,
-            isIncludeDeletions: true,
-            isIncludeNs: false,
-            downsamplingInfo: LocusIteratorByState::NO_DOWNSAMPLING,
-        }
+
+impl<'a> AlignmentContextIteratorBuilder<'a> {
+    pub(super) fn new(intervals: &'a [SimpleInterval], unmapped: bool) -> Self {
+        // Some(empty) denotes an unmapped-only request, whereas None
+        // allows traversal of the full dictionary.
+        let bounded = !intervals.is_empty() || unmapped;
+        Self { intervals: bounded.then_some(intervals), empty: None }
     }
-}
-impl AlignmentContextIteratorBuilder {
-    pub fn new() -> Self {
-        Self::default()
-    }
-    pub fn setEmitEmptyLoci(&mut self, value: bool) {
-        self.isEmitEmptyLoci = value;
-    }
-    pub fn setIncludeDeletions(&mut self, value: bool) {
-        self.isIncludeDeletions = value;
-    }
-    pub fn setIncludeNs(&mut self, value: bool) {
-        self.isIncludeNs = value;
-    }
-    pub fn setDownsamplingInfo(&mut self, info: LIBSDownsamplingInfo) {
-        self.downsamplingInfo = info;
-    }
-    /// The returned iterator accepts filtered records through pushSAMRecord.
-    /// None means no interval selection; an explicitly empty list is distinct.
-    pub fn build(
-        &self,
-        env: &mut JNIEnv,
-        header: &JObject,
-        intervalsForTraversal: Option<Vec<SimpleInterval>>,
-        dictionary: Option<&JObject>,
-        isReference: bool,
-    ) -> HtsResult<LocusIteratorByState> {
-        if header.is_null() {
-            let err = Failure(
-                3,
-                "java.lang.IllegalArgumentException: Header cannot be null".into(),
-            );
-            let frame = Site::new(
-                "org.broadinstitute.hellbender.utils.Utils",
-                "nonNull",
-                "Utils.java",
-                643,
-            );
-            return Err(site("build", 68).native(frame.native(err)));
-        }
-        let dictionary = dictionary.filter(|d| !d.is_null());
-        self.createAlignmentContextIterator(
-            env,
-            header,
-            intervalsForTraversal,
-            dictionary,
-            dictionary.is_some() && isReference,
-        )
-    }
-    fn createAlignmentContextIterator(
-        &self,
-        env: &mut JNIEnv,
-        header: &JObject,
-        intervals: Option<Vec<SimpleInterval>>,
-        dictionary: Option<&JObject>,
-        isReference: bool,
-    ) -> HtsResult<LocusIteratorByState> {
-        let mut libs =
-            LocusIteratorByState::withDownsamplingInfo(env, header, self.downsamplingInfo, None)?;
-        libs.setIncludeDeletions(self.isIncludeDeletions);
-        libs.setIncludeNs(self.isIncludeNs);
-        if self.isEmitEmptyLoci {
-            let dict = Self::validateEmitEmptyLociParameters(
-                env,
-                dictionary,
-                intervals.is_some(),
-                isReference,
-            )?;
-            let intervals = match intervals {
-                Some(v) => v,
-                None => crate::interval_utils::getAllIntervalsForReference(env, dict)?,
+
+    pub(super) fn setEmitEmptyLoci(
+        &mut self, emit: bool, dictionary: &SAMSequenceDictionary,
+    ) -> HtsResult<()> {
+        self.empty = if emit {
+            let requested = if let Some(regions) = self.intervals {
+                regions.to_vec()
+            } else {
+                dictionary.getSequences().iter().map(|sequence| {
+                    SimpleInterval::new(sequence.getSequenceName(), 1, sequence.getSequenceLength())
+                        .map_err(user)
+                }).collect::<HtsResult<Vec<_>>>()?
             };
-            libs.emptyLoci = Some(IntervalAlignmentContextIterator::new(
-                env, header, intervals,
-            )?);
-        } else if let Some(intervals) = intervals {
-            libs.intervals = Some(
-                crate::interval_overlapping_iterator::IntervalOverlappingIterator::fromIntervals(
-                    env, header, intervals,
-                )?,
-            );
-        }
-        Ok(libs)
+            Some(IntervalAlignmentContextIterator::new(requested))
+        } else {
+            None
+        };
+        Ok(())
     }
-    fn validateEmitEmptyLociParameters<'a, 'j>(
-        env: &mut JNIEnv,
-        dictionary: Option<&'a JObject<'j>>,
-        specified: bool,
-        isReference: bool,
-    ) -> HtsResult<&'a JObject<'j>> {
-        let dict = dictionary.ok_or_else(|| {
-            Failure(2,concat!(
-             "No sequence dictionary nor reference specified.  Therefore, emitting empty loci is impossible ",
-             "and this tool cannot be run.  The easiest fix here is to specify a reference dictionary."
-            ).into()).with_java_trace(
-                "org.broadinstitute.hellbender.exceptions.UserException$MissingReference",
-                &[site("validateEmitEmptyLociParameters",138),site("createAlignmentContextIterator",110),site("build",71)])
-        })?;
-        if !isReference && !specified {
-            let warning=concat!("* Running this tool without a reference nor intervals can yield unexpected results, ",
-            "since it will emit results for loci with no reads.  A sequence dictionary has been found and ",
-            "the intervals will be derived from this.  The easiest way avoid this message is to specify a reference.");
-            let border = "****************************************";
-            for message in [border, warning, border] {
-                crate::logging_utils::log(env,"org.broadinstitute.hellbender.utils.locusiterator.AlignmentContextIteratorBuilder","warn",message)?;
-            }
+
+    pub(super) fn build<T: LocusWalker>(
+        self, args: &ParsedArguments<'_>, header: &SAMFileHeader, reference: Option<ReferenceContext>,
+    ) -> HtsResult<ContextIterator<'a>> {
+        let mut contexts = ContextIterator::new(
+            header, self.intervals, reference, T::needsReadNames(args), None,
+        )?;
+        if T::NEEDS_READ_GROUPS {
+            contexts.enableReadGroups(header);
         }
-        Ok(dict)
+        contexts.setEmitEmptyLoci(self.empty);
+        contexts.setIncludeNs(T::INCLUDE_NS);
+        contexts.setPileupCache(T::USE_PILEUP_CACHE);
+        contexts.setNeedsMateInformation(T::needsMateInformation(args));
+        Ok(contexts)
     }
 }

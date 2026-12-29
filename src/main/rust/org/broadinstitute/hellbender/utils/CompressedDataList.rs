@@ -50,6 +50,14 @@ impl<T: Ord> CompressedDataList<T> {
         }
     }
 
+    /// Java permits list.add(list). Each existing entry is visited once
+    /// and its count is replaced without removing the key, even on overflow.
+    pub fn addSelf(&mut self) {
+        for count in self.valueCounts.values_mut() {
+            *count = count.wrapping_add(*count);
+        }
+    }
+
     pub fn iterator(&self) -> CountIterator<'_, T> {
         let mut keys = self.valueCounts.iter();
         let current = keys.next();

@@ -1,36 +1,28 @@
-//! Chromosome counts for called genotypes, using the release HTSJDK implementation.
+//! GATK 4.7.0.0 ChromosomeCounts on the genotypes supplied by GenotypeGVCFs.
 #![allow(non_snake_case)]
-use crate::annotation_values::{array_list, empty_map, require_variant};
-use jni::{
-    errors::Result,
-    objects::{JObject, JObjectArray},
-    JNIEnv,
+
+use crate::failure::{Failure, HtsResult};
+use ruhtsjdk::htsjdk::variant::{
+    variantcontext::{VariantAttributes, VariantContext, VariantContextUtils},
+    vcf::VCFConstants,
 };
 
-/// Initial contents of the upstream public String array.
-pub const INITIAL_KEY_NAMES: [&str; 3] = ["AN", "AC", "AF"];
-
-pub fn getKeyNames<'a>(env: &mut JNIEnv<'a>, keyNames: &JObjectArray) -> Result<JObject<'a>> {
-    array_list(env, keyNames)
+pub fn getKeyNames() -> &'static [&'static str] {
+    &[
+        VCFConstants::ALLELE_NUMBER_KEY,
+        VCFConstants::ALLELE_COUNT_KEY,
+        VCFConstants::ALLELE_FREQUENCY_KEY,
+    ]
 }
 
-pub fn annotate<'a>(env: &mut JNIEnv<'a>, variant: &JObject) -> Result<JObject<'a>> {
-    require_variant(env, variant)?;
-    if !env.call_method(variant, "hasGenotypes", "()Z", &[])?.z()? {
-        return empty_map(env);
+pub fn annotate(vc: &VariantContext) -> HtsResult<VariantAttributes> {
+    // As in Java, remove stale counts only from this annotation's fresh map.
+    // An empty result leaves the input INFO fields untouched.
+    let mut counts = VariantAttributes::new();
+    if vc.hasGenotypes() {
+        // This overload supplies the empty founder set, including all samples.
+        VariantContextUtils::calculateChromosomeCounts(vc, &mut counts, true)
+            .map_err(|e| Failure(3, e.to_string()))?;
     }
-    let counts = env.new_object("java/util/LinkedHashMap", "()V", &[])?;
-    let founders = env
-        .call_static_method(
-            "java/util/Collections",
-            "emptySet",
-            "()Ljava/util/Set;",
-            &[],
-        )?
-        .l()?;
-    env.call_static_method(
-        "htsjdk/variant/variantcontext/VariantContextUtils", "calculateChromosomeCounts",
-        "(Lhtsjdk/variant/variantcontext/VariantContext;Ljava/util/Map;ZLjava/util/Set;)Ljava/util/Map;",
-        &[variant.into(), (&counts).into(), true.into(), (&founders).into()],
-    )?.l()
+    Ok(counts)
 }

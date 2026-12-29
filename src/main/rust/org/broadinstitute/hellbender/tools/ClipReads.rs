@@ -5,9 +5,10 @@ use crate::{
     clipping_op_native::ClippingOp,
     clipping_representation::ClippingRepresentation,
     failure::{Failure, HtsResult},
+    gatk_read::commonToString,
     queryname_sam::{createSAMWriter, exception, sam_error, unsupported, writer_error},
     read_clipper_native::ReadClipper,
-    read_walker_native::{mapped, sam::{run_sam, traverse_sam}},
+    read_walker_native::sam::{run_sam, traverse_sam},
 };
 use ruhtsjdk::htsjdk::{
     io::{HtsPath, IOPath},
@@ -137,15 +138,6 @@ fn log(level: &str, message: impl std::fmt::Display) {
     let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default().subsec_millis();
     eprintln!("{time}.{ms:03} {level}  ClipReads - {message}");
-}
-
-fn commonToString(read: &SAMRecord) -> HtsResult<String> {
-    let name = read.getReadName().unwrap_or("null");
-    if !mapped(read) || read.getCigar().map_err(sam_error)?.getCigarElements().is_empty() {
-        return Ok(format!("{name} UNMAPPED"));
-    }
-    Ok(format!("{name} {}:{}-{}", read.getReferenceName(), read.getAlignmentStart(),
-        read.getAlignmentEnd().map_err(sam_error)?))
 }
 
 fn path(raw: &str) -> HtsResult<std::path::PathBuf> {

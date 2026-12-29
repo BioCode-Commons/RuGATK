@@ -1,515 +1,197 @@
-//! CRAM metadata only. No reads or reference bases are decoded.
-use super::*;
-use crate::reference_types::text;
-use hts_analyzer::{asString, forEach, wrap, IO};
-use jni::objects::JObjectArray;
-use std::collections::HashMap;
+//! Container, slice and block metadata. No reference or read decoding is required.
+use super::{exception, HtsPath, HtsResult, IOPath, IO, RUNTIME};
+use crate::cram_issue8768_analyzer::{encode_id, file_error};
+use ruhtsjdk::htsjdk::samtools::cram::{
+    build::CramIO,
+    encoding::{CRAMEncoding, EncodingFactory, FactoryEncoding},
+    io::{CountingInputStream, CramInput, InputStreamUtils, ITF8},
+    structure::{
+        CompressionHeader, Container, CramHeader, DataSeries, DataSeriesType,
+        EncodingDescriptor, EncodingID, ReadTag, Slice,
+    },
+};
+use std::{collections::BTreeMap, fs::File, io::{self, BufReader, Write}};
 
-const CONTAINER: &str = "htsjdk/samtools/cram/structure/Container";
-const ITF8: &str = "htsjdk/samtools/cram/io/ITF8";
-const ENCODING_ID: &str = "htsjdk/samtools/cram/structure/EncodingID";
-pub(super) fn site(method: &'static str, n: i32) -> Site {
-    Site::new(
-        "org.broadinstitute.hellbender.tools.filediagnostics.CRAMAnalyzer",
-        method,
-        "CRAMAnalyzer.java",
-        n,
-    )
-}
+type SeriesById = BTreeMap<i32, DataSeries>;
 
-struct Series {
-    canonical: String,
-    label: String,
-}
-type SeriesById = HashMap<i32, Series>;
-struct CRAMAnalyzer<'a, 'j> {
-    fos: &'a JObject<'j>,
-    recordCount: i64,
-    coreBlocksDataSize: i64,
-    externalDataSeriesDataSizes: Vec<(String, i64)>,
+#[derive(Default)]
+struct CRAMAnalyzer {
+    // LinkedHashMap.merge retains the order of the first external block.
+    externalDataSeriesDataSizes: Vec<(DataSeries, i64)>,
     externalTagDataSizes: Vec<(i32, i64)>,
-}
-fn object<'j>(
-    env: &mut JNIEnv<'j>,
-    obj: &JObject,
-    name: &str,
-    signature: &str,
-) -> HtsResult<JObject<'j>> {
-    Ok(env.call_method(obj, name, signature, &[])?.l()?)
-}
-fn int(env: &mut JNIEnv, obj: &JObject, name: &str) -> HtsResult<i32> {
-    Ok(env.call_method(obj, name, "()I", &[])?.i()?)
-}
-fn merge<T: PartialEq>(entries: &mut Vec<(T, i64)>, key: T, increment: i32) {
-    if let Some((_, value)) = entries.iter_mut().find(|(k, _)| *k == key) {
-        *value = value.wrapping_add(i64::from(increment));
-    } else {
-        entries.push((key, i64::from(increment)));
-    }
-}
-pub(super) fn doAnalysis(
-    env: &mut JNIEnv,
-    input: &JObject,
-    fos: &JObject,
-    countLimit: i64,
-) -> HtsResult<()> {
-    let mut analyzer = CRAMAnalyzer {
-        fos,
-        recordCount: 0,
-        coreBlocksDataSize: 0,
-        externalDataSeriesDataSizes: Vec::new(),
-        externalTagDataSizes: Vec::new(),
-    };
-    let at = |n| site("doAnalysis", n);
-    let result = (|| {
-        let path = crate::gatk_path::toPath(env, input).at(env, at(69))?;
-        let stream = env
-            .new_object(
-                "htsjdk/samtools/seekablestream/SeekablePathStream",
-                "(Ljava/nio/file/Path;)V",
-                &[(&path).into()],
-            )
-            .at(env, at(69))?;
-        crate::java_stack_trace::with_close(env, &stream, (at(80), at(69)), |env| {
-            let version = analyzer
-                .analyzeCRAMHeader(env, &stream, input)
-                .at(env, at(70))?;
-            let mut count = 0i32;
-            while i64::from(count) < countLimit {
-                let eof = env.with_local_frame(64, |env| -> HtsResult<bool> {
-                    let offset = env
-                        .call_method(&stream, "position", "()J", &[])
-                        .at(env, at(73))?
-                        .j()?;
-                    let container = env
-                        .new_object(
-                            CONTAINER,
-                            "(Lhtsjdk/samtools/cram/common/CRAMVersion;Ljava/io/InputStream;J)V",
-                            &[(&version).into(), (&stream).into(), offset.into()],
-                        )
-                        .at(env, at(75))?;
-                    count = count.wrapping_add(1);
-                    analyzer
-                        .analyzeContainer(env, &container, count)
-                        .at(env, at(78))
-                })?;
-                if eof {
-                    break;
-                }
-            }
-            Ok(())
-        })
-    })();
-    wrap(env, result, "java/io/IOException", IO, at(82))?;
-    analyzer
-        .emitln(
-            env,
-            &format!("\nTotal Record Count: {}", analyzer.recordCount),
-        )
-        .at(env, at(85))?;
-    analyzer.emitDataDistribution(env).at(env, at(86))
+    coreBlocksDataSize: i64,
+    recordCount: i64,
 }
 
-impl CRAMAnalyzer<'_, '_> {
-    fn emitln(&self, env: &mut JNIEnv, line: &str) -> HtsResult<()> {
-        hts_analyzer::emitln(env, self.fos, line, site, 57)
-    }
-    fn analyzeCRAMHeader<'j>(
-        &self,
-        env: &mut JNIEnv<'j>,
-        stream: &JObject,
-        input: &JObject,
-    ) -> HtsResult<JObject<'j>> {
-        let at = |n| site("analyzeCRAMHeader", n);
-        let header = env
-            .call_static_method(
-                "htsjdk/samtools/cram/build/CramIO",
-                "readCramHeader",
-                "(Ljava/io/InputStream;)Lhtsjdk/samtools/cram/structure/CramHeader;",
-                &[stream.into()],
-            )
-            .at(env, at(94))?
-            .l()?;
-        let label = asString(env, input)?;
-        self.emitln(env, &format!("\nCRAM File: {label}"))
-            .at(env, at(95))?;
-        let version = object(
-            env,
-            &header,
-            "getCRAMVersion",
-            "()Lhtsjdk/samtools/cram/common/CRAMVersion;",
-        )?;
-        let name = asString(env, &version)?;
-        self.emitln(env, &format!("CRAM Version: {name}"))
-            .at(env, at(96))?;
-        let id = object(env, &header, "getId", "()[B")?;
-        let encoder = env
-            .call_static_method(
-                "java/util/Base64",
-                "getEncoder",
-                "()Ljava/util/Base64$Encoder;",
-                &[],
-            )?
-            .l()?;
-        let encoded = env
-            .call_method(
-                encoder,
-                "encodeToString",
-                "([B)Ljava/lang/String;",
-                &[(&id).into()],
-            )?
-            .l()?;
-        let encoded = asString(env, &encoded)?;
-        self.emitln(env, &format!("CRAM ID Contents: {encoded}"))
-            .at(env, at(97))?;
-        let raw = object(env, input, "getRawInputString", "()Ljava/lang/String;")?;
-        let sam=env.call_static_method(CONTAINER,"readSAMFileHeaderContainer","(Lhtsjdk/samtools/cram/common/CRAMVersion;Ljava/io/InputStream;Ljava/lang/String;)Lhtsjdk/samtools/SAMFileHeader;",&[(&version).into(),stream.into(),(&raw).into()]).at(env,at(99))?.l()?;
-        let line = asString(env, &sam)?;
-        self.emitln(env, &format!("\n{line}")).at(env, at(100))?;
-        let dict = object(
-            env,
-            &sam,
-            "getSequenceDictionary",
-            "()Lhtsjdk/samtools/SAMSequenceDictionary;",
-        )?;
-        let line = asString(env, &dict)?;
-        self.emitln(env, &line).at(env, at(102))?;
-        let seqs = object(env, &dict, "getSequences", "()Ljava/util/List;")?;
-        forEach(env, &seqs, |env, seq| {
-            let line = asString(env, seq)?;
-            self.emitln(env, &line)
-        })
-        .at(env, at(103))?;
-        Ok(version)
-    }
-    fn analyzeContainer(
-        &mut self,
-        env: &mut JNIEnv,
-        container: &JObject,
-        count: i32,
-    ) -> HtsResult<bool> {
-        let header = object(
-            env,
-            container,
-            "getContainerHeader",
-            "()Lhtsjdk/samtools/cram/structure/ContainerHeader;",
-        )?;
-        let line = asString(env, &header)?;
-        let offset = env
-            .call_method(container, "getContainerByteOffset", "()J", &[])?
-            .j()?;
-        self.emitln(
-            env,
-            &format!("\n***Container #:{count} {line} byteOffset={offset}"),
-        )?;
-        if env.call_method(container, "isEOF", "()Z", &[])?.z()? {
-            return Ok(true);
+pub(super) fn doAnalysis(input: &HtsPath, out: &mut impl Write, countLimit: i64) -> HtsResult<()> {
+    let path = input.toPath().map_err(|e| exception(IO, e))?;
+    let file = File::open(path).map_err(|e| file_error(IO, &path.to_string_lossy(), e))?;
+    let mut stream = CountingInputStream::new(InputStreamUtils::fromReader(BufReader::new(file)));
+    let mut analyzer = CRAMAnalyzer::default();
+    let header = analyzeCRAMHeader(&mut stream, input.getRawInputString(), out)
+        .map_err(|e| exception(RUNTIME, e))?;
+    let version = header.getCRAMVersion();
+    let mut count = 0_i32;
+    while i64::from(count) < countLimit {
+        let offset = stream.getCount();
+        let container = Container::fromInputStream(&version, &mut stream, offset)
+            .map_err(|e| exception(IO, e))?;
+        count = count.wrapping_add(1);
+        if analyzer.analyzeContainer(&container, count, out).map_err(|e| exception(RUNTIME, e))? {
+            break;
         }
-        let compression = object(
-            env,
-            container,
-            "getCompressionHeader",
-            "()Lhtsjdk/samtools/cram/structure/CompressionHeader;",
-        )?;
-        let by_id = self.analyzeCompressionHeader(env, &compression)?;
-        let slices = object(env, container, "getSlices", "()Ljava/util/List;")?;
-        let mut n = 0;
-        forEach(env, &slices, |env, slice| {
-            n += 1;
-            self.analyzeSlice(env, slice, n, &by_id)
-        })?;
+    }
+    writeln!(out, "\nTotal Record Count: {}", analyzer.recordCount).map_err(|e| exception(RUNTIME, e))?;
+    analyzer.emitDataDistribution(out).map_err(|e| exception(RUNTIME, e))
+}
+
+fn analyzeCRAMHeader(input: &mut impl CramInput, name: &str, out: &mut impl Write) -> io::Result<CramHeader> {
+    let header = CramIO::readCramHeader(input)?;
+    let version = header.getCRAMVersion();
+    writeln!(out, "\nCRAM File: {name}")?;
+    writeln!(out, "CRAM Version: {}", version.toString())?;
+    writeln!(out, "CRAM ID Contents: {}", encode_id(header.getId()))?;
+    let sam = Container::readSAMFileHeaderContainer(&version, input, Some(name))?;
+    writeln!(out, "\n{}", sam.toString())?;
+    let dictionary = sam.getSequenceDictionary();
+    writeln!(out, "{}", dictionary.toString().map_err(io::Error::other)?)?;
+    for sequence in dictionary.getSequences() {
+        writeln!(out, "{sequence}")?;
+    }
+    Ok(header)
+}
+
+impl CRAMAnalyzer {
+    fn analyzeContainer(&mut self, container: &Container, count: i32, out: &mut impl Write) -> io::Result<bool> {
+        writeln!(out, "\n***Container #:{count} {} byteOffset={}",
+            container.getContainerHeader().toString(), container.getContainerByteOffset())?;
+        if container.isEOF() { return Ok(true); }
+        let header = container.getCompressionHeader()
+            .ok_or_else(|| io::Error::other("Missing CRAM compression header"))?;
+        let byId = analyzeCompressionHeader(&header, out)?;
+        for (i, slice) in container.getSlices().iter().enumerate() {
+            self.analyzeSlice(slice, i + 1, &byId, out)?;
+        }
         Ok(false)
     }
-    fn analyzeCompressionHeader(
-        &self,
-        env: &mut JNIEnv,
-        header: &JObject,
-    ) -> HtsResult<SeriesById> {
-        self.analyzePreservationMap(env, header)?;
-        let by_id = self.analyzeDataSeriesEncodingMap(env, header)?;
-        self.analyzeTagEncodingMap(env, header)?;
-        Ok(by_id)
-    }
-    fn analyzePreservationMap(&self, env: &mut JNIEnv, header: &JObject) -> HtsResult<()> {
-        let reference = env
-            .call_method(header, "isReferenceRequired", "()Z", &[])?
-            .z()?;
-        let names = env
-            .call_method(header, "isPreserveReadNames", "()Z", &[])?
-            .z()?;
-        let delta = env.call_method(header, "isAPDelta", "()Z", &[])?.z()?;
-        self.emitln(env,&format!("Requires reference ({reference}); Preserved read names ({names}); APDelta ({delta})"))
-    }
-    fn analyzeDataSeriesEncodingMap(
-        &self,
-        env: &mut JNIEnv,
-        header: &JObject,
-    ) -> HtsResult<SeriesById> {
-        let mut by_id = HashMap::new();
-        self.emitln(env, "\nData Series Encodings:\n")?;
-        let map = object(
-            env,
-            header,
-            "getEncodingMap",
-            "()Lhtsjdk/samtools/cram/structure/CompressionHeaderEncodingMap;",
-        )?;
-        let series = JObjectArray::from(
-            env.call_static_method(
-                "htsjdk/samtools/cram/structure/DataSeries",
-                "values",
-                "()[Lhtsjdk/samtools/cram/structure/DataSeries;",
-                &[],
-            )?
-            .l()?,
-        );
-        for i in 0..env.get_array_length(&series)? {
-            env.with_local_frame(24,|env|->HtsResult<()>{
- let ds=env.get_object_array_element(&series,i)?;
- let descriptor=env.call_method(&map,"getEncodingDescriptorForDataSeries","(Lhtsjdk/samtools/cram/structure/DataSeries;)Lhtsjdk/samtools/cram/structure/EncodingDescriptor;",&[(&ds).into()])?.l()?;
- let canonical=text(env,&ds,"getCanonicalName")?;
- let name=text(env,&ds,"name")?;
- let key=format!("DataSeries ({canonical}/{name})");
- if descriptor.is_null(){return self.emitln(env,&format!("{key:<50} not present"));}
- let ty=object(env,&ds,"getType","()Lhtsjdk/samtools/cram/structure/DataSeriesType;")?;
- let (description,content)=encodingDescriptorAsString(env,&ty,&descriptor,true)?;
- if let Some(id)=content{by_id.insert(id,Series{canonical,label:asString(env,&ds)?});}
- self.emitln(env,&format!("{key:<50} {description}"))
- })?;
+
+    fn analyzeSlice(&mut self, slice: &Slice, count: usize, byId: &SeriesById, out: &mut impl Write) -> io::Result<()> {
+        writeln!(out, "\n******Slice #: {count} {}", slice.toString())?;
+        let header = slice.getSliceHeaderBlock().map_or_else(|| "null".into(), |b| b.toString());
+        writeln!(out, "{:<50} {header}", "Header block ")?;
+        let blocks = slice.getSliceBlocks();
+        let core = blocks.getCoreBlock();
+        writeln!(out, "{:<50} {}", "Core block ", core.toString())?;
+        let reference = slice.getEmbeddedReferenceContentID();
+        if reference != Slice::EMBEDDED_REFERENCE_ABSENT_CONTENT_ID {
+            writeln!(out, "Embedded reference block ID {reference}")?;
         }
-        Ok(by_id)
-    }
-    fn analyzeTagEncodingMap(&self, env: &mut JNIEnv, header: &JObject) -> HtsResult<()> {
-        self.emitln(env, "\nTag Encodings:")?;
-        let map = object(env, header, "getTagEncodingMap", "()Ljava/util/Map;")?;
-        let set = object(env, &map, "entrySet", "()Ljava/util/Set;")?;
-        let ty = env
-            .get_static_field(
-                "htsjdk/samtools/cram/structure/DataSeriesType",
-                "BYTE_ARRAY",
-                "Lhtsjdk/samtools/cram/structure/DataSeriesType;",
-            )?
-            .l()?;
-        forEach(env, &set, |env, entry| {
-            let key = object(env, entry, "getKey", "()Ljava/lang/Object;")?;
-            let id = int(env, &key, "intValue")?;
-            let descriptor = object(env, entry, "getValue", "()Ljava/lang/Object;")?;
-            let tag = decomposeTagNameAndType(env, id)?;
-            let key = format!("Content ID/Tag ({id}/{tag})");
-            let (description, _) = encodingDescriptorAsString(env, &ty, &descriptor, false)?;
-            self.emitln(env, &format!("{key:<50} {description}"))
-        })
-    }
-    fn analyzeSlice(
-        &mut self,
-        env: &mut JNIEnv,
-        slice: &JObject,
-        count: i32,
-        by_id: &SeriesById,
-    ) -> HtsResult<()> {
-        let line = asString(env, slice)?;
-        self.emitln(env, &format!("\n******Slice #: {count} {line}"))?;
-        let header = object(
-            env,
-            slice,
-            "getSliceHeaderBlock",
-            "()Lhtsjdk/samtools/cram/structure/block/Block;",
-        )?;
-        let blocks = object(
-            env,
-            slice,
-            "getSliceBlocks",
-            "()Lhtsjdk/samtools/cram/structure/SliceBlocks;",
-        )?;
-        let core = object(
-            env,
-            &blocks,
-            "getCoreBlock",
-            "()Lhtsjdk/samtools/cram/structure/block/Block;",
-        )?;
-        for (key, block) in [("Header block ", &header), ("Core block ", &core)] {
-            let line = asString(env, block)?;
-            self.emitln(env, &format!("{key:<50} {line}"))?;
+        self.coreBlocksDataSize = self.coreBlocksDataSize.wrapping_add(i64::from(core.getCompressedContentSize()));
+        for id in blocks.getExternalContentIDs() {
+            let series = byId.get(&id).copied();
+            let name = series.map_or_else(|| id.to_string(), |s| s.getCanonicalName().to_owned());
+            let block = blocks.getExternalBlock(id).ok_or_else(|| io::Error::other("Missing external block"))?;
+            writeln!(out, "{:<50} {}", format!("External Block ({name}):"), block.toString())?;
+            self.updateDataDistribution(series, id, block.getCompressedContentSize());
         }
-        let embedded = int(env, slice, "getEmbeddedReferenceContentID")?;
-        let absent = env
-            .get_static_field(
-                "htsjdk/samtools/cram/structure/Slice",
-                "EMBEDDED_REFERENCE_ABSENT_CONTENT_ID",
-                "I",
-            )?
-            .i()?;
-        if embedded != absent {
-            self.emitln(env, &format!("Embedded reference block ID {embedded}"))?;
-        }
-        let ids = object(env, &blocks, "getExternalContentIDs", "()Ljava/util/List;")?;
-        self.coreBlocksDataSize = self.coreBlocksDataSize.wrapping_add(i64::from(int(
-            env,
-            &core,
-            "getCompressedContentSize",
-        )?));
-        forEach(env, &ids, |env, key| {
-            let id = int(env, key, "intValue")?;
-            let ds = by_id.get(&id);
-            let label = ds
-                .map(|x| x.canonical.clone())
-                .unwrap_or_else(|| id.to_string());
-            let label = format!("External Block ({label}):");
-            let block = env
-                .call_method(
-                    &blocks,
-                    "getExternalBlock",
-                    "(Ljava/lang/Integer;)Lhtsjdk/samtools/cram/structure/block/Block;",
-                    &[key.into()],
-                )?
-                .l()?;
-            let line = asString(env, &block)?;
-            self.emitln(env, &format!("{label:<50} {line}"))?;
-            self.updateDataDistribution(env, &block, id, ds)
-        })?;
-        self.recordCount =
-            self.recordCount
-                .wrapping_add(i64::from(int(env, slice, "getNumberOfRecords")?));
+        self.recordCount = self.recordCount.wrapping_add(i64::from(slice.getNumberOfRecords()));
         Ok(())
     }
-    fn updateDataDistribution(
-        &mut self,
-        env: &mut JNIEnv,
-        block: &JObject,
-        id: i32,
-        ds: Option<&Series>,
-    ) -> HtsResult<()> {
-        let size = int(env, block, "getCompressedContentSize")?;
-        match ds {
-            Some(series) => merge(
-                &mut self.externalDataSeriesDataSizes,
-                series.label.clone(),
-                size,
-            ),
+
+    fn updateDataDistribution(&mut self, series: Option<DataSeries>, id: i32, size: i32) {
+        fn merge<K: Eq>(values: &mut Vec<(K, i64)>, key: K, size: i32) {
+            if let Some((_, total)) = values.iter_mut().find(|(k, _)| *k == key) {
+                *total = total.wrapping_add(i64::from(size));
+            } else {
+                values.push((key, i64::from(size)));
+            }
+        }
+        match series {
+            Some(s) => merge(&mut self.externalDataSeriesDataSizes, s, size),
             None => merge(&mut self.externalTagDataSizes, id, size),
         }
-        Ok(())
     }
-    fn emitDataDistribution(&self, env: &mut JNIEnv) -> HtsResult<()> {
-        let formatter = env
-            .call_static_method(
-                "java/text/NumberFormat",
-                "getIntegerInstance",
-                "()Ljava/text/NumberFormat;",
-                &[],
-            )?
-            .l()?;
-        let grouped = |env: &mut JNIEnv, n: i64| -> HtsResult<String> {
-            let formatted = env
-                .call_method(&formatter, "format", "(J)Ljava/lang/String;", &[n.into()])?
-                .l()?;
-            asString(env, &formatted)
-        };
-        let total = grouped(env, self.coreBlocksDataSize)?;
-        self.emitln(env, &format!("\nCore Block(s) Total: {total}\n"))?;
-        self.emitln(env,"External Data Series Totals (external block resolution - all core data encodings accrue to the core block):\n")?;
+
+    fn emitDataDistribution(&self, out: &mut impl Write) -> io::Result<()> {
+        writeln!(out, "\nCore Block(s) Total: {}\n", grouped(self.coreBlocksDataSize))?;
+        writeln!(out, "External Data Series Totals (external block resolution - all core data encodings accrue to the core block):\n")?;
         for (series, size) in &self.externalDataSeriesDataSizes {
-            let value = grouped(env, *size)?;
-            self.emitln(env, &format!("{series}: {value}"))?;
+            writeln!(out, "{}: {}", series.name(), grouped(*size))?;
         }
-        self.emitln(env, "\nTag Series Distribution:\n")?;
+        writeln!(out, "\nTag Series Distribution:\n")?;
         for &(id, size) in &self.externalTagDataSizes {
-            env.with_local_frame(8, |env| -> HtsResult<()> {
-                let tag = decomposeTagNameAndType(env, id)?;
-                let value = grouped(env, size)?;
-                self.emitln(env, &format!("{id} ({tag}): {value}"))
-            })?;
+            writeln!(out, "{id} ({}): {}", decomposeTagNameAndType(id), grouped(size))?;
         }
         Ok(())
     }
 }
-fn decomposeTagNameAndType(env: &mut JNIEnv, id: i32) -> HtsResult<String> {
-    let name = env
-        .call_static_method(
-            "htsjdk/samtools/cram/structure/ReadTag",
-            "intToNameType4Bytes",
-            "(I)Ljava/lang/String;",
-            &[id.into()],
-        )?
-        .l()?;
-    asString(env, &name)
+
+fn analyzeCompressionHeader(header: &CompressionHeader, out: &mut impl Write) -> io::Result<SeriesById> {
+    analyzePreservationMap(header, out)?;
+    let ids = analyzeDataSeriesEncodingMap(header, out)?;
+    analyzeTagEncodingMap(header, out)?;
+    Ok(ids)
 }
-fn encodingDescriptorAsString(
-    env: &mut JNIEnv,
-    ty: &JObject,
-    descriptor: &JObject,
-    track: bool,
-) -> HtsResult<(String, Option<i32>)> {
-    let id = object(
-        env,
-        descriptor,
-        "getEncodingID",
-        "()Lhtsjdk/samtools/cram/structure/EncodingID;",
-    )?;
-    let ids = JObjectArray::from(
-        env.call_static_method(
-            ENCODING_ID,
-            "values",
-            "()[Lhtsjdk/samtools/cram/structure/EncodingID;",
-            &[],
-        )?
-        .l()?,
-    );
-    let ordinal = int(env, &id, "getId")?;
-    let name = env.get_object_array_element(&ids, ordinal)?;
-    let name = asString(env, &name)?;
-    let params = object(env, descriptor, "getEncodingParameters", "()[B")?;
-    let encoding=env.call_static_method("htsjdk/samtools/cram/encoding/EncodingFactory","createCRAMEncoding","(Lhtsjdk/samtools/cram/structure/DataSeriesType;Lhtsjdk/samtools/cram/structure/EncodingID;[B)Lhtsjdk/samtools/cram/encoding/CRAMEncoding;",&[ty.into(),(&id).into(),(&params).into()])?.l()?;
-    let external = if track {
-        contentIDFromExternalDescriptor(env, &id, &encoding)?
-    } else {
-        None
-    };
-    let line = asString(env, &encoding)?;
-    Ok((format!("{name} ({line})"), external))
+
+fn analyzePreservationMap(header: &CompressionHeader, out: &mut impl Write) -> io::Result<()> {
+    writeln!(out, "Requires reference ({}); Preserved read names ({}); APDelta ({})",
+        header.isReferenceRequired(), header.isPreserveReadNames(), header.isAPDelta())
 }
-fn contentIDFromExternalDescriptor(
-    env: &mut JNIEnv,
-    id: &JObject,
-    encoding: &JObject,
-) -> HtsResult<Option<i32>> {
-    let kind = text(env, id, "name")?;
-    if !matches!(kind.as_str(), "EXTERNAL" | "BYTE_ARRAY_STOP") {
-        return Ok(None);
+
+fn analyzeDataSeriesEncodingMap(header: &CompressionHeader, out: &mut impl Write) -> io::Result<SeriesById> {
+    let mut ids = SeriesById::new();
+    writeln!(out, "\nData Series Encodings:\n")?;
+    let encodings = header.getEncodingMap();
+    for &series in DataSeries::values() {
+        let name = format!("DataSeries ({}/{})", series.getCanonicalName(), series.name());
+        if let Some(descriptor) = encodings.getEncodingDescriptorForDataSeries(series) {
+            let encoding = EncodingFactory::createCRAMEncoding(series.getType(), &descriptor)?;
+            if let Some(id) = contentIDFromExternalDescriptor(&descriptor, &encoding)? {
+                ids.insert(id, series);
+            }
+            writeln!(out, "{name:<50} {}", encodingDescriptorAsString(&descriptor, &encoding))?;
+        } else {
+            writeln!(out, "{name:<50} not present")?;
+        }
     }
-    let params = object(env, encoding, "toSerializedEncodingParams", "()[B")?;
-    let value = if kind == "EXTERNAL" {
-        env.call_static_method(ITF8, "readUnsignedITF8", "([B)I", &[(&params).into()])?
-            .i()?
-    } else {
-        let buffer = env
-            .call_static_method(
-                "java/nio/ByteBuffer",
-                "wrap",
-                "([B)Ljava/nio/ByteBuffer;",
-                &[(&params).into()],
-            )?
-            .l()?;
-        let little = env
-            .get_static_field(
-                "java/nio/ByteOrder",
-                "LITTLE_ENDIAN",
-                "Ljava/nio/ByteOrder;",
-            )?
-            .l()?;
-        env.call_method(
-            &buffer,
-            "order",
-            "(Ljava/nio/ByteOrder;)Ljava/nio/ByteBuffer;",
-            &[(&little).into()],
-        )?;
-        env.call_method(&buffer, "get", "()B", &[])?;
-        env.call_static_method(
-            ITF8,
-            "readUnsignedITF8",
-            "(Ljava/nio/ByteBuffer;)I",
-            &[(&buffer).into()],
-        )?
-        .i()?
+    Ok(ids)
+}
+
+fn analyzeTagEncodingMap(header: &CompressionHeader, out: &mut impl Write) -> io::Result<()> {
+    writeln!(out, "\nTag Encodings:")?;
+    for (&id, descriptor) in header.getTagEncodingMap() {
+        let name = format!("Content ID/Tag ({id}/{})", decomposeTagNameAndType(id));
+        let encoding = EncodingFactory::createCRAMEncoding(DataSeriesType::BYTE_ARRAY, descriptor)?;
+        writeln!(out, "{name:<50} {}", encodingDescriptorAsString(descriptor, &encoding))?;
+    }
+    Ok(())
+}
+
+fn encodingDescriptorAsString(descriptor: &EncodingDescriptor, encoding: &FactoryEncoding) -> String {
+    format!("{} ({})", descriptor.getEncodingID().name(), encoding.toString())
+}
+
+fn contentIDFromExternalDescriptor(descriptor: &EncodingDescriptor, encoding: &FactoryEncoding) -> io::Result<Option<i32>> {
+    let skip = match descriptor.getEncodingID() {
+        EncodingID::EXTERNAL => 0,
+        EncodingID::BYTE_ARRAY_STOP => 1,
+        _ => return Ok(None),
     };
-    Ok(Some(value))
+    let bytes = encoding.toSerializedEncodingParams()?;
+    let params = bytes.get(skip..).ok_or_else(|| io::Error::other("Missing byte array stop code"))?;
+    ITF8::readUnsignedITF8Bytes(params).map(Some)
+}
+
+fn decomposeTagNameAndType(id: i32) -> String { ReadTag::intToNameType4Bytes(id) }
+
+// String.format("%,d") for the US locale of the GATK command line.
+fn grouped(value: i64) -> String {
+    let digits = value.unsigned_abs().to_string();
+    let mut text = String::with_capacity(digits.len() + digits.len() / 3 + 1);
+    if value < 0 { text.push('-'); }
+    for (i, digit) in digits.bytes().enumerate() {
+        if i != 0 && (digits.len() - i) % 3 == 0 { text.push(','); }
+        text.push(digit as char);
+    }
+    text
 }

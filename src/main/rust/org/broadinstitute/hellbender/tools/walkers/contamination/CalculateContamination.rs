@@ -1,169 +1,82 @@
-//! Read pileup summaries, infer genotypes and write contamination and optional segment tables.
+//! CalculateContamination.java, native local pileup-summary input and report output.
 #![allow(non_snake_case)]
 use crate::{
-    contamination_math, contamination_model::ContaminationModel,
-    contamination_record::ContaminationRecord,
-    minor_allele_fraction_record::MinorAlleleFractionRecord, pileup_summary::PileupSummary,
-    reference_types::HtsResult,
+    contamination_model_native::ContaminationModel,
+    contamination_record_native as ContaminationRecord,
+    failure::{Failure, HtsResult},
+    minor_allele_fraction_record_native as MinorAlleleFractionRecord,
+    pileup_summary_native::PileupSummary,
+    queryname_sam::run_cli,
 };
-use jni::{
-    errors::{Error, Result},
-    objects::JObject,
-    JNIEnv,
+use commons_math::inference::{Mean, Percentile};
+use rupicard_barclay::argparser::command_line_argument_parser::{
+    ArgumentSpec as Spec, ParsedArguments,
 };
-use std::rc::Rc;
+use rupicard_jdk::java::lang::{double, j_str::JStr};
+use std::{ffi::OsStr, path::Path, process::ExitCode};
 
-fn filterSitesByCoverage(
-    env: &mut JNIEnv,
-    allSites: Vec<PileupSummary>,
-) -> HtsResult<Vec<PileupSummary>> {
-    let covered = allSites
-        .into_iter()
-        .filter(|s| s.getTotalCount() > 10)
-        .collect::<Vec<_>>();
-    let coverage = covered
-        .iter()
-        .map(|s| f64::from(s.getTotalCount()))
-        .collect::<Vec<_>>();
-    let median = contamination_math::evaluate(
-        env,
-        "org/apache/commons/math3/stat/descriptive/rank/Median",
-        None,
-        &coverage,
-    )?;
-    let mean = contamination_math::evaluate(
-        env,
-        "org/apache/commons/math3/stat/descriptive/moment/Mean",
-        None,
-        &coverage,
-    )?;
-    // The release bytecode inlines both final primitive fields in filterSitesByCoverage.
-    // Barclay still parses the corresponding arguments on the original command class.
-    let lo = median * 0.5;
-    let hi = mean * 3.0;
-    Ok(covered
-        .into_iter()
-        .filter(|s| {
-            let n = f64::from(s.getTotalCount());
-            n > lo && n < hi
-        })
-        .collect())
-}
-fn argument<'j>(env: &mut JNIEnv<'j>, tool: &JObject, name: &str) -> HtsResult<JObject<'j>> {
-    // getfield in the original class resolves the declaring field even when a subclass shadows it.
-    const OWNER: &str =
-        "org/broadinstitute/hellbender/tools/walkers/contamination/CalculateContamination";
-    let field = env.get_field_id(OWNER, name, "Ljava/io/File;")?;
-    Ok(env
-        .get_field_unchecked(tool, field, jni::signature::ReturnType::Object)?
-        .l()?)
+const LOW: &str = "low-coverage-ratio-threshold";
+const HIGH: &str = "high-coverage-ratio-threshold";
+const OPTIONS: &[Spec<'static>] = &[
+    Spec::new("input", "I", false, false).required(),
+    Spec::new("matched-normal", "matched", false, false),
+    Spec::new("output", "O", false, false).required(),
+    Spec::new("tumor-segmentation", "segments", false, false),
+    Spec::new(LOW, "", false, false),
+    Spec::new(HIGH, "", false, false),
+    Spec::new("verbosity", "verbosity", false, false),
+    Spec::new("QUIET", "", true, false),
+    Spec::new("tmp-dir", "", false, false),
+    Spec::new("use-jdk-deflater", "jdk-deflater", true, false),
+    Spec::new("use-jdk-inflater", "jdk-inflater", true, false),
+];
+
+fn filterSitesByCoverage(mut sites: Vec<PileupSummary>) -> Vec<PileupSummary> {
+    sites.retain(|site| site.getTotalCount() > 10);
+    let mut coverage: Vec<f64> = sites.iter().map(|site| f64::from(site.getTotalCount())).collect();
+    let high = Mean::evaluate(&coverage) * 3.0;
+    coverage.sort_unstable_by(f64::total_cmp);
+    let low = Percentile::new(50.).unwrap().evaluate_sorted(&coverage) * 0.5;
+    sites.retain(|site| {
+        let depth = f64::from(site.getTotalCount());
+        depth > low && depth < high
+    });
+    sites
 }
 
-pub(crate) fn calculate<'j>(
-    env: &mut JNIEnv<'j>,
-    mut argument: impl FnMut(&mut JNIEnv<'j>, &'static str) -> HtsResult<JObject<'j>>,
-    line: &mut i32,
-) -> HtsResult<()> {
-    let input = argument(env, "inputPileupSummariesTable")?;
-    let (sample, allSites) = PileupSummary::readFromFileObject(env, &input)?;
-    *line = 118;
-    let sites = Rc::new(filterSitesByCoverage(env, allSites)?);
-    let matched = argument(env, "matchedPileupSummariesTable")?;
-    let genotypingSites = if matched.is_null() {
-        sites.clone()
-    } else {
-        *line = 122;
-        let (_, normal) = PileupSummary::readFromFileObject(env, &matched)?;
-        Rc::new(filterSitesByCoverage(env, normal)?)
-    };
-    *line = 124;
-    let model = ContaminationModel::new(env, genotypingSites)?;
-    let outputSegments = argument(env, "outputTumorSegmentation")?;
-    if !outputSegments.is_null() {
-        *line = 127;
-        let records = if matched.is_null() {
-            model.segmentationRecords()?
-        } else {
-            ContaminationModel::new(env, sites.clone())?.segmentationRecords()?
-        };
-        *line = 128;
-        MinorAlleleFractionRecord::writeToFile(env, sample.as_deref(), &records, &outputSegments)?;
-    }
-    *line = 131;
-    let (c, error) = model.calculateContaminationFromHoms(env, &sites)?;
-    let output = argument(env, "outputTable")?;
-    *line = 132;
-    ContaminationRecord::writeToFile(env, &[ContaminationRecord::new(sample, c, error)], &output)
-}
-
-pub fn doWork<'j>(env: &mut JNIEnv<'j>, tool: &JObject) -> Result<JObject<'j>> {
-    let mut line = 116;
-    let result = calculate(env, |env, name| argument(env, tool, name), &mut line);
-    if let Err(failure) = result {
-        if !env.exception_check()? {
-            let trace = failure.2.as_deref().unwrap_or(&failure.1);
-            let (header, frames) = trace.split_once("\n\tat ").unwrap_or((trace, ""));
-            let (class, msg) = if let Some((kind, msg)) = header
-                .split_once(": ")
-                .filter(|(kind, _)| kind.starts_with("java.") || kind.starts_with("org."))
-            {
-                (kind.replace('.', "/"), msg)
-            } else if failure.0 == 2 && header.starts_with("Bad input: ") {
-                (
-                    "org/broadinstitute/hellbender/exceptions/UserException$BadInput".into(),
-                    header,
-                )
-            } else if failure.0 == 2 {
-                (
-                    "org/broadinstitute/hellbender/exceptions/UserException".into(),
-                    header,
-                )
-            } else {
-                ("java/lang/IllegalStateException".into(), header)
-            };
-            let msg = if class.ends_with("$BadInput") {
-                msg.strip_prefix("Bad input: ").unwrap_or(msg)
-            } else {
-                msg
-            };
-            env.throw_new(class, msg)?;
-            if !frames.is_empty() {
-                let throwable = env.exception_occurred()?;
-                env.exception_clear()?;
-                let frames = env.new_string(frames)?;
-                env.call_static_method(
-                    contamination_math::BINDINGS,
-                    "prependFrames",
-                    "(Ljava/lang/Throwable;Ljava/lang/String;)V",
-                    &[(&throwable).into(), (&frames).into()],
-                )?;
-                env.throw(throwable)?;
-            }
+fn doWork(args: &ParsedArguments<'_>) -> HtsResult<()> {
+    // Barclay parses both options, but javac inlined the final primitive
+    // fields in GATK 4.7.0.0 (filterSitesByCoverage offsets 78 and 86).
+    for name in [LOW, HIGH] {
+        if let Some(v) = args.get(name) {
+            double::parseDouble(&JStr::from(v)).map_err(|_| Failure(1, format!(
+                "Argument {name} has a bad value: {v}. Failure constructing 'Double' from the string '{v}'.")))?;
         }
-        const CLASS: &str =
-            "org.broadinstitute.hellbender.tools.walkers.contamination.CalculateContamination";
-        crate::annotation_trace::restore(
-            env,
-            CLASS,
-            "doWork",
-            "calculateContamination",
-            false,
-            |_| {
-                vec![crate::java_stack_trace::Site::new(
-                    CLASS,
-                    "doWork",
-                    "CalculateContamination.java",
-                    line,
-                )]
-            },
-        );
-        return Err(Error::JavaException);
     }
-    env.call_method(
-        env.new_string("SUCCESS")?,
-        "intern",
-        "()Ljava/lang/String;",
-        &[],
-    )?
-    .l()
+    let (sample, tumor) = PileupSummary::readWithSample(Path::new(args.get("input").unwrap()))?;
+    let sites = filterSitesByCoverage(tumor);
+    let matched = args.get("matched-normal")
+        .map(|name| PileupSummary::readFromFile(Path::new(name)))
+        .transpose()?.map(filterSitesByCoverage);
+    let model = ContaminationModel::new(matched.as_deref().unwrap_or(&sites))?;
+    if let Some(name) = args.get("tumor-segmentation") {
+        let tumorModel;
+        let source = if matched.is_some() {
+            tumorModel = ContaminationModel::new(&sites)?;
+            &tumorModel
+        } else {
+            &model
+        };
+        MinorAlleleFractionRecord::writeToFile(
+            sample.as_deref(), source.segmentationRecords(), Path::new(name),
+        )?;
+    }
+    let estimate = model.calculateContaminationFromHoms(&sites)?;
+    ContaminationRecord::writeToFile(sample.as_deref(), estimate, Path::new(args.get("output").unwrap()))?;
+    println!("Tool returned:\nSUCCESS");
+    Ok(())
+}
+
+pub fn run_os(args: &[impl AsRef<OsStr>]) -> ExitCode {
+    run_cli(args, OPTIONS, doWork)
 }

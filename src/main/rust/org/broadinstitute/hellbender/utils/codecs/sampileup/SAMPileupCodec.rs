@@ -28,6 +28,5 @@ pub(crate) fn decodeLoc(line: &str) -> HtsResult<Option<Feature>> {
     Ok(Some(Feature::point(&line[..end], pos)))
 }
 
-#[cfg(feature = "jvm-free")]
 #[path = "SAMPileupCodec/native.rs"]
 pub(crate) mod native;

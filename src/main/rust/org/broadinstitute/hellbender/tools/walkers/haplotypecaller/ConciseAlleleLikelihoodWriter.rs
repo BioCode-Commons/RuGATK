@@ -1,138 +1,59 @@
-//! Best haplotype and two score gaps for each active read.
+//! GATK's concise matrix overload. A reference score is recorded only when
+//! that allele first becomes the best-scoring allele in the scan.
 #![allow(non_snake_case)]
 use crate::{
-    allele_likelihood_writer::AlleleLikelihoodWriter,
-    allele_likelihoods::SampleEvidenceLikelihoods,
-    assembly_result::SharedHaplotype,
-    instance_method::invoke,
-    java_stack_trace::Site,
-    reference_types::{exception_if, Failure, HtsResult},
+    allele_likelihood_writer_native::AlleleLikelihoodWriter,
+    allele_likelihoods_native::SampleEvidenceLikelihoods,
+    annotation_utils_native::formatThreeDecimals, haplotype_native::Haplotype,
+    trimmed_reads_reader::TrimmedRead,
 };
-use jni::{
-    objects::{GlobalRef, JObject},
-    JNIEnv,
-};
+use std::io::{self, Write};
 
-pub struct ConciseAlleleLikelihoodWriter {
-    writer: AlleleLikelihoodWriter,
-}
-
+pub(crate) struct ConciseAlleleLikelihoodWriter(pub AlleleLikelihoodWriter);
 impl ConciseAlleleLikelihoodWriter {
-    pub fn new(env: &mut JNIEnv, outputPath: &JObject) -> HtsResult<Self> {
-        Ok(Self {
-            writer: AlleleLikelihoodWriter::new(env, outputPath, None)?,
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub fn writeAlleleLikelihoodsAsMatrix(
-        &self,
-        env: &mut JNIEnv,
-        haplotypes: &[SharedHaplotype],
-        reads: &[Vec<GlobalRef>],
-        likelihoods: &[SampleEvidenceLikelihoods],
-        haplotypeToNameMap: &JObject,
+        &mut self,
+        likelihoods: &SampleEvidenceLikelihoods,
+        reads: &[TrimmedRead],
+        names: &[String],
+        haplotypes: &[Haplotype],
         writeHeader: bool,
         _readCount: i32,
-    ) -> HtsResult<()> {
-        let result = (|| {
-            for (s, sample) in likelihoods.iter().enumerate() {
-                if writeHeader {
-                    for field in [
-                        "Read\t",
-                        "Best_hap\t",
-                        "Best_score\t",
-                        "Diff_from_second\t",
-                        "Diff_from_ref\n",
-                    ] {
-                        self.writer.label(env, field)?;
+    ) -> io::Result<()> {
+        let output = &mut self.0.output;
+        if writeHeader {
+            writeln!(
+                output,
+                "Read\tBest_hap\tBest_score\tDiff_from_second\tDiff_from_ref"
+            )?;
+        }
+        for (index, read) in reads.iter().enumerate() {
+            let mut bestHap = "";
+            let mut bestScore = f64::NEG_INFINITY;
+            let mut secondBestScore = f64::NEG_INFINITY;
+            let mut refScore = f64::NEG_INFINITY;
+            for (allele, row) in likelihoods.rows().iter().enumerate() {
+                let newScore = row[index];
+                if newScore > bestScore {
+                    secondBestScore = bestScore;
+                    bestScore = newScore;
+                    bestHap = &names[allele];
+                    if haplotypes[allele].isReference() {
+                        refScore = newScore;
                     }
-                }
-                for (read, &id) in sample.evidence().iter().enumerate() {
-                    env.with_local_frame(32, |env| -> HtsResult<()> {
-                        let record =
-                            reads.get(s).and_then(|pool| pool.get(id)).ok_or_else(|| {
-                                Failure(3, "java.lang.IndexOutOfBoundsException".into())
-                            })?;
-                        let name = invoke!(
-                            env,
-                            record.as_obj(),
-                            "getReadName",
-                            "()Ljava/lang/String;",
-                            &[]
-                        )?
-                        .l()?;
-                        self.writer.format(env, "%s\t", &[&name])?;
-                        let mut bestHap = env.auto_local(JObject::from(env.new_string("")?));
-                        let mut bestScore = f64::NEG_INFINITY;
-                        let mut secondBestScore = f64::NEG_INFINITY;
-                        let mut refScore = f64::NEG_INFINITY;
-                        for (allele, row) in sample.rows().iter().enumerate() {
-                            let newScore = row[read];
-                            if newScore > bestScore {
-                                secondBestScore = bestScore;
-                                bestScore = newScore;
-                                let h = haplotypes.get(allele).ok_or_else(|| {
-                                    Failure(3, "java.lang.IndexOutOfBoundsException".into())
-                                })?;
-                                let h = h.borrow();
-                                let sequence = h.toString(env)?;
-                                let key = env.auto_local(env.new_string(sequence)?);
-                                let value = invoke!(
-                                    env,
-                                    haplotypeToNameMap,
-                                    "get",
-                                    "(Ljava/lang/Object;)Ljava/lang/Object;",
-                                    &[(&*key).into()]
-                                )?
-                                .l()?;
-                                bestHap = env.auto_local(value);
-                                // The original updates refScore only for a new leader.
-                                if h.isReference() {
-                                    refScore = newScore;
-                                }
-                            } else if newScore > secondBestScore {
-                                secondBestScore = newScore;
-                            }
-                        }
-                        self.writer.format(env, "%s\t", &[&bestHap])?;
-                        for (pattern, value) in [
-                            ("%.03f\t", bestScore),
-                            ("%.03f\t", bestScore - secondBestScore),
-                            ("%.03f\n", bestScore - refScore),
-                        ] {
-                            let number = env
-                                .call_static_method(
-                                    "java/lang/Double",
-                                    "valueOf",
-                                    "(D)Ljava/lang/Double;",
-                                    &[value.into()],
-                                )?
-                                .l()?;
-                            self.writer.format(env, pattern, &[&number])?;
-                        }
-                        Ok(())
-                    })?;
+                } else if newScore > secondBestScore {
+                    secondBestScore = newScore;
                 }
             }
-            self.writer.flush(env)
-        })();
-        if result.is_err() && exception_if(env, "java/io/IOException")?.is_some() {
-            return Err(Failure(
-                3,
-                "java.lang.RuntimeException: Unable to write matrix to file".into(),
-            )
-            .at_runtime(&[Site::new(
-                "org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ConciseAlleleLikelihoodWriter",
-                "writeAlleleLikelihoodsAsMatrix",
-                "ConciseAlleleLikelihoodWriter.java",
-                67,
-            )]));
+            writeln!(
+                output,
+                "{}\t{bestHap}\t{}\t{}\t{}",
+                read.record.getReadName().unwrap_or("null"),
+                formatThreeDecimals(bestScore),
+                formatThreeDecimals(bestScore - secondBestScore),
+                formatThreeDecimals(bestScore - refScore)
+            )?;
         }
-        result
-    }
-
-    pub fn close(&self, env: &mut JNIEnv) -> HtsResult<()> {
-        self.writer.close(env)
+        output.flush()
     }
 }

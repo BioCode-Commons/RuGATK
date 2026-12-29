@@ -1,45 +1,15 @@
 //! SimpleCountCodec.readActualHeader and decode. The original HTSJDK parser
 //! validates the SAM header before MetadataUtils.readSampleName is applied.
-#![allow(non_snake_case)]
-#[cfg(feature = "htsjdk-jni")]
-use crate::index_lines::Lines;
 use crate::{
     failure::{Failure, HtsResult},
     feature_codec::{illegal, parseInt, Feature},
     simple_interval::SimpleInterval,
 };
-#[cfg(feature = "htsjdk-jni")]
-use jni::{
-    objects::{JObject, JString},
-    JNIEnv,
-};
 const COLUMNS: &str = "CONTIG\tSTART\tEND\tCOUNT";
 
-#[cfg(feature = "jvm-free")]
 pub(crate) fn encode(count: &crate::simple_count::SimpleCount, line: &mut String) {
     use std::fmt::Write;
     let _ = write!(line, "{}\t{}\t{}\t{}", count.getContig(), count.getStart(), count.getEnd(), count.getCount());
-}
-#[cfg(feature = "htsjdk-jni")]
-pub(crate) fn samHeader<'j>(env: &mut JNIEnv<'j>, lines: &[String]) -> HtsResult<JObject<'j>> {
-    let s = env.new_string(lines.join("\n"))?;
-    let reader = env
-        .call_static_method(
-            "htsjdk/samtools/util/BufferedLineReader",
-            "fromString",
-            "(Ljava/lang/String;)Lhtsjdk/samtools/util/BufferedLineReader;",
-            &[(&s).into()],
-        )?
-        .l()?;
-    let parser = env.new_object("htsjdk/samtools/SAMTextHeaderCodec", "()V", &[])?;
-    Ok(env
-        .call_method(
-            parser,
-            "decode",
-            "(Lhtsjdk/samtools/util/LineReader;Ljava/lang/String;)Lhtsjdk/samtools/SAMFileHeader;",
-            &[(&reader).into(), (&JObject::null()).into()],
-        )?
-        .l()?)
 }
 fn readHeaderLines(mut next: impl FnMut() -> HtsResult<Option<String>>) -> HtsResult<Vec<String>> {
     let mut header = Vec::new();
@@ -66,14 +36,12 @@ fn readHeaderLines(mut next: impl FnMut() -> HtsResult<Option<String>>) -> HtsRe
     Ok(header)
 }
 
-#[cfg(feature = "jvm-free")]
 pub(crate) fn readActualHeaderNative(
     source: &mut dyn ruhtsjdk::htsjdk::tribble::readers::LineIterator,
 ) -> HtsResult<()> {
     readSampleHeader(source).map(|_| ())
 }
 
-#[cfg(feature = "jvm-free")]
 pub(crate) fn readSampleHeader(
     source: &mut dyn ruhtsjdk::htsjdk::tribble::readers::LineIterator,
 ) -> HtsResult<(ruhtsjdk::htsjdk::samtools::SAMFileHeader, crate::simple_sample_metadata::SimpleSampleMetadata)> {
@@ -95,51 +63,6 @@ pub(crate) fn readSampleHeader(
     Ok((header, sample))
 }
 
-#[cfg(feature = "htsjdk-jni")]
-pub(crate) fn readActualHeader(env: &mut JNIEnv, lines: &mut Lines) -> HtsResult<()> {
-    let header = readHeaderLines(|| lines.take(env))?;
-    let h = samHeader(env, &header)?;
-    let groups = env
-        .call_method(&h, "getReadGroups", "()Ljava/util/List;", &[])?
-        .l()?;
-    let n = env.call_method(&groups, "size", "()I", &[])?.i()?;
-    if n == 0 {
-        return Err(illegal(
-            "The collection is empty: The input header does not contain any read groups.  Cannot determine a sample name.",
-        ));
-    }
-    let mut names = Vec::new();
-    for i in 0..n {
-        let group = env
-            .call_method(&groups, "get", "(I)Ljava/lang/Object;", &[i.into()])?
-            .l()?;
-        let s = env
-            .call_method(&group, "getSample", "()Ljava/lang/String;", &[])?
-            .l()?;
-        let name = if s.is_null() {
-            None
-        } else {
-            Some(String::from(env.get_string(&JString::from(s))?))
-        };
-        if !names.contains(&name) {
-            names.push(name)
-        }
-    }
-    if names.len() > 1 {
-        return Err(illegal(format!(
-            "The input header contains more than one unique sample name: {}",
-            names
-                .into_iter()
-                .map(Option::unwrap_or_default)
-                .collect::<Vec<_>>()
-                .join(", ")
-        )));
-    }
-    if names[0].is_none() {
-        return Err(illegal("Null object is not allowed here."));
-    }
-    Ok(())
-}
 pub(crate) fn decode(line: &str) -> HtsResult<Option<Feature>> {
     let Some((span, count)) = decode_fields(line)? else { return Ok(None); };
     // Indexing does not construct a SimpleCount, so perform its validation here.
@@ -149,7 +72,6 @@ pub(crate) fn decode(line: &str) -> HtsResult<Option<Feature>> {
     Ok(Some(span.into()))
 }
 
-#[cfg(feature = "jvm-free")]
 pub(crate) fn decodeCount(line: &str) -> HtsResult<Option<crate::simple_count::SimpleCount>> {
     decode_fields(line)?.map(|(span, count)| crate::simple_count::SimpleCount::new(Some(span), count)).transpose()
 }

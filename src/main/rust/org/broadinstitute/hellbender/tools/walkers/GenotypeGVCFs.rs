@@ -1,731 +1,942 @@
-//! Traversal intervals and per-locus output of GenotypeGVCFs.
+//! GenotypeGVCFs with a local GenomicsDB reader and indexed FASTA.
 #![allow(non_snake_case)]
 
-use crate::{
-    gatk_variant_context_utils::isSpanningDeletionOnly,
-    gatk_vcf_constants::SpanningDeletionAlleles, interval_utils::getSpanningIntervals,
-    reference_types::HtsResult, simple_interval::SimpleInterval,
-};
-use jni::{objects::JObject, JNIEnv};
+#[path = "GenotypeGVCFs/command_line.rs"]
+mod command_line;
 
-pub const PHASED_HOM_VAR_STRING: &str = "1|1";
-pub const ONLY_OUTPUT_CALLS_STARTING_IN_INTERVALS_FULL_NAME: &str =
-    "only-output-calls-starting-in-intervals";
-pub const ALL_SITES_LONG_NAME: &str = "include-non-variant-sites";
-pub const ALL_SITES_SHORT_NAME: &str = "all-sites";
-pub const KEEP_COMBINED_LONG_NAME: &str = "keep-combined-raw-annotations";
-pub const KEEP_COMBINED_SHORT_NAME: &str = "keep-combined";
-pub const FORCE_OUTPUT_INTERVALS_NAME: &str = "force-output-intervals";
-pub const SOMATIC_QUALITY_THRESHOLD_NAME: &str = "somatic-quality-threshold";
-
-pub fn transformTraversalIntervals(
-    env: &mut JNIEnv,
-    getIntervals: Vec<SimpleInterval>,
-    sequenceDictionary: &JObject,
-    mergeInputIntervals: bool,
-) -> HtsResult<Vec<SimpleInterval>> {
-    if mergeInputIntervals {
-        getSpanningIntervals(env, &getIntervals, sequenceDictionary)
-    } else {
-        Ok(getIntervals)
-    }
-}
-
-pub const fn requiresReference() -> bool {
-    true
-}
-pub const fn useVariantAnnotations() -> bool {
-    true
-}
-
-/// State retained between consecutive apply calls. None means the argument
-/// list was empty, even if a supplied interval file could itself be empty.
-pub struct GenotypeGVCFs<'a, 'j, W = JObject<'j>> {
-    pub includeNonVariants: bool,
-    pub forceOutputIntervals: Option<&'a JObject<'j>>,
-    pub vcfWriter: &'a W,
-    pub deletions: &'a SpanningDeletionAlleles<'j>,
-}
-
-impl<W: GenotypeWriter> GenotypeGVCFs<'_, '_, W> {
-    /// The caller binds the locus, source variants, contexts and genotyping
-    /// arguments to callRegion. Only the per-locus forceOutput flag is added here.
-    pub fn apply<'j>(
-        &self,
-        env: &mut JNIEnv<'j>,
-        loc: &JObject,
-        callRegion: impl FnOnce(&mut JNIEnv<'j>, bool) -> HtsResult<JObject<'j>>,
-    ) -> HtsResult<()> {
-        let inForceOutputIntervals = match self.forceOutputIntervals {
-            Some(detector) => env
-                .call_method(
-                    detector,
-                    "overlapsAny",
-                    "(Lhtsjdk/samtools/util/Locatable;)Z",
-                    &[loc.into()],
-                )?
-                .z()?,
-            None => false,
-        };
-        let forceOutput = self.includeNonVariants || inForceOutputIntervals;
-        let regenotypedVC = callRegion(env, forceOutput)?;
-        if !regenotypedVC.is_null()
-            && (forceOutput || !isSpanningDeletionOnly(env, &regenotypedVC, self.deletions)?)
-        {
-            self.vcfWriter.add(env, &regenotypedVC)?;
-        }
-        Ok(())
-    }
-
-    pub fn closeTool(&self, env: &mut JNIEnv) -> HtsResult<()> {
-        self.vcfWriter.close(env)
-    }
-}
-
-/// Support both a caller-owned HTSJDK writer and the GATKTool writer chain.
-pub trait GenotypeWriter {
-    fn writeHeader(&self, env: &mut JNIEnv, header: &JObject) -> HtsResult<()>;
-    fn add(&self, env: &mut JNIEnv, variant: &JObject) -> HtsResult<()>;
-    /// By default applyFailure receives the original Java list. The CLI
-    /// can also report a singleton failure directly from its driving VC.
-    fn acceptsDirectVariant(&self) -> bool {
-        false
-    }
-    fn applyFailure(&self, _: &mut JNIEnv, _: &JObject, error: Failure) -> Failure {
-        error
-    }
-    fn close(&self, env: &mut JNIEnv) -> HtsResult<()>;
-}
-
-impl GenotypeWriter for JObject<'_> {
-    fn writeHeader(&self, env: &mut JNIEnv, header: &JObject) -> HtsResult<()> {
-        env.call_method(self, "writeHeader", "(Lhtsjdk/variant/vcf/VCFHeader;)V", &[header.into()])?;
-        Ok(())
-    }
-
-    fn add(&self, env: &mut JNIEnv, variant: &JObject) -> HtsResult<()> {
-        env.call_method(self, "add", "(Lhtsjdk/variant/variantcontext/VariantContext;)V", &[variant.into()])?;
-        Ok(())
-    }
-
-    fn close(&self, env: &mut JNIEnv) -> HtsResult<()> {
-        if !self.is_null() {
-            env.call_method(self, "close", "()V", &[])?;
-        }
-        Ok(())
-    }
-}
-
-use crate::java_stack_trace::{self, Site};
-use jni::objects::{GlobalRef, JThrowable};
-use std::cell::RefCell;
-
-const TOOL: &str = "org.broadinstitute.hellbender.tools.walkers.GenotypeGVCFs";
-const WALKER: &str = "org.broadinstitute.hellbender.engine.VariantLocusWalker";
-
-struct ToolWriter {
-    inner: RefCell<Box<dyn crate::sharding_vcf_writer::VariantContextWriter>>,
-    byVariant: bool,
-    // Retain the actual primary throwable only on a failed write, so that
-    // the JVM can render any subsequent suppressed close and common frames.
-    primary: RefCell<Option<GlobalRef>>,
-}
-
-impl GenotypeWriter for ToolWriter {
-    fn acceptsDirectVariant(&self) -> bool {
-        self.byVariant
-    }
-    fn writeHeader(&self, env: &mut JNIEnv, header: &JObject) -> HtsResult<()> {
-        self.inner.borrow_mut().writeHeader(env, header)
-    }
-    fn add(&self, env: &mut JNIEnv, variant: &JObject) -> HtsResult<()> {
-        self.inner.borrow_mut().add(env, variant).map_err(|error| {
-            Site::new(TOOL, "apply", "GenotypeGVCFs.java", 338).propagates(env,error)
-        })
-    }
-    fn applyFailure(&self, env: &mut JNIEnv, variants: &JObject, error: Failure) -> Failure {
-        let (failure, captured) = java_stack_trace::capture_diagnostic(|| {
-            self.traversalFailure(env, variants, error)
-        });
-        *self.primary.borrow_mut() = captured.map(|(thrown, _)| thrown);
-        failure
-    }
-    fn close(&self, env: &mut JNIEnv) -> HtsResult<()> {
-        self.inner.borrow_mut().close(env)
-    }
-}
-
-impl ToolWriter {
-    fn traversalFailure(&self, env: &mut JNIEnv, variants: &JObject, error: Failure) -> Failure {
-        if !env.exception_check().unwrap_or(false) {
-            return error;
-        }
-        let walker = |name, line| Site::new(WALKER, name, "VariantLocusWalker.java", line);
-        let visit = if self.byVariant {
-            walker("lambda$traverse$0", 137)
-        } else {
-            walker("lambda$traverse$1", 168)
-        };
-        let mut failure = visit.propagates(env, error);
-        // VariantLocusWalker reports the first input, including a spanning
-        // record whose start can differ from the current output position.
-        let prepared = (|| -> HtsResult<_> {
-            let thrown = env.exception_occurred()?;
-            env.exception_clear()?;
-            let first = if self.byVariant && env.is_instance_of(
-                variants, "htsjdk/variant/variantcontext/VariantContext",
-            )? {
-                env.new_local_ref(variants)?
-            } else {
-                env.call_method(variants, "get", "(I)Ljava/lang/Object;", &[0.into()])?.l()?
-            };
-            let frames = crate::jexl_expression_read_tag_value_filter::ordered_apply_frames(
-                env, &first, self.byVariant,
-            ).unwrap_or_default();
-            if env.exception_check()? {
-                env.exception_clear()?;
-            }
-            let caught = if env.is_instance_of(&thrown,"java/lang/IllegalStateException")? {
-                let contig=crate::reference_types::text(env,&first,"getContig")?;
-                let start=env.call_method(&first,"getStart","()I",&[])?.i()?;
-                let description=crate::reference_types::text(env,&first,"toString")?;
-                let (prefix, site) = if self.byVariant {
-                    ("Exception thrown at",walker("lambda$traverse$0",144))
-                } else {
-                    ("Exception thrown at first variant start",walker("lambda$traverse$1",175))
-                };
-                let message=env.new_string(format!("{prefix} {contig}:{start} {description}"))?;
-                Some(java_stack_trace::wrap_native_cause(
-                    env,&thrown,&message,java_stack_trace::GATK_EXCEPTION,site,
-                )?)
-            } else {
-                env.throw(thrown)?;
-                None
-            };
-            Ok((frames,caught))
-        })();
-        let (frames,caught)=match prepared {
-            Ok(value)=>value,
-            Err(e)=>return crate::reference_types::pending(env,e),
-        };
-        if let Some(wrapped)=caught {
-            failure=wrapped;
-        }
-        for level in 0..if self.byVariant { 1 } else { 2 } {
-            if level == 1 {
-                failure = walker("lambda$traverse$2", 157).propagates(env, failure);
-            }
-            for frame in &frames {
-                if java_stack_trace::append_external(env, frame.as_obj()).is_err() {
-                    break;
-                }
-            }
-        }
-        let mut callers = crate::gatk_tool::variantWalkerCallers(false);
-        callers[0].line = 1126;
-        callers.insert(0, walker("traverse", if self.byVariant { 132 } else { 154 }));
-        java_stack_trace::diagnostic(env, failure, &callers)
-    }
-}
-
-/// Cache the export settings on first use, including the engine-specific
-/// genotype limits. A failed initialization leaves the cache uninitialized.
-pub fn getGenomicsDBOptions<'a, 'r>(
-    genomicsDBOptions: &'a mut Option<crate::genomicsdb_options::GenomicsDBOptions<'r>>,
-    reference: Option<&'r str>,
-    genomicsdbArgs: &mut crate::genomicsdb_options::GenomicsDBArgumentCollection,
-    maxAlternateAlleles: i32,
-    maxGenotypeCount: i32,
-) -> HtsResult<&'a crate::genomicsdb_options::GenomicsDBOptions<'r>> {
-    match genomicsDBOptions {
-        Some(options) => Ok(options),
-        None => Ok(genomicsDBOptions.insert(
-            crate::genomicsdb_options::GenomicsDBOptions::forGenotypeGVCFs(
-                reference,
-                genomicsdbArgs,
-                maxAlternateAlleles,
-                maxGenotypeCount,
-            )?,
-        )),
-    }
-}
-
-pub fn getDefaultVariantAnnotationGroups() -> &'static [&'static str] {
-    &["StandardAnnotation"]
-}
-
-/// Resolve requested names against the enabled annotations. Iterating the
-/// command line in order preserves the first missing name in an error.
-pub fn getAnnotationsToKeep(
-    pluginDescriptor: &crate::gatk_annotation_plugin_descriptor::GATKAnnotationPluginDescriptor,
-    genotypeGVCFsAnnotationArgs: &crate::genotype_gvcfs_annotation_argument_collection::GenotypeGVCFsAnnotationArgumentCollection,
-) -> HtsResult<std::collections::BTreeSet<&'static str>> {
-    use crate::genotype_gvcfs_annotation_argument_collection::KEEP_SPECIFIED_RAW_COMBINED_ANNOTATION_LONG_NAME;
-    let resolvedInstancesMap = pluginDescriptor.getResolvedInstancesMap();
-    genotypeGVCFsAnnotationArgs.getKeepSpecifiedCombinedAnnotationNames().iter().map(|name| {
-        resolvedInstancesMap.get(name.as_str()).copied().ok_or_else(||crate::reference_types::Failure(2,
-            format!("Requested --{KEEP_SPECIFIED_RAW_COMBINED_ANNOTATION_LONG_NAME}: {name} was not found in annotation list. Was it excluded with --annotations-to-exclude or not provided with --annotation?")
-        ))
-    }).collect()
-}
-
-pub(crate) struct PluginDescriptors {
-    pub readFilterDescriptor: crate::read_walker::filter_options::header::GATKReadFilterPluginDescriptor,
-    pub annotationDescriptor: crate::gatk_annotation_plugin_descriptor::GATKAnnotationPluginDescriptor,
-}
-
-/// GenotypeGVCFs always enables variant annotations and inherits the
-/// WellformedReadFilter default from GATKTool.
-pub(crate) fn getPluginDescriptors(
-    config: &crate::gatk_config::GATKConfig,
-) -> HtsResult<PluginDescriptors> {
-    use crate::read_walker::filter_options::header::{checkPluginConstructors, GATKReadFilterPluginDescriptor};
-    checkPluginConstructors(config.read_filter_packages())?;
-    Ok(PluginDescriptors {
-        readFilterDescriptor: GATKReadFilterPluginDescriptor {
-            discovered: config.discoveredReadFilters(),
-            tool_default: Some("WellformedReadFilter"),
-            ..Default::default()
-        },
-        annotationDescriptor: crate::gatk_annotation_plugin_descriptor::GATKAnnotationPluginDescriptor::withPackages(
-            getDefaultVariantAnnotationGroups(), config.get("annotation_packages"),
-        ),
-    })
-}
-
-/// Annotation initialization in onTraversalStart. The walker registers
-/// its side input with FeatureManager before constructing this engine.
-pub fn initializeAnnotationEngine(
-    plugin: &crate::gatk_annotation_plugin_descriptor::GATKAnnotationPluginDescriptor,
-    args: &crate::genotype_gvcfs_annotation_argument_collection::GenotypeGVCFsAnnotationArgumentCollection,
-    dbSNP: Option<(&str, Option<&str>)>,
-    keepCombined: bool,
-) -> HtsResult<crate::variant_annotator_engine::VariantAnnotatorEngine> {
-    let keep = getAnnotationsToKeep(plugin, args)?;
-    let mut engine = crate::variant_annotator_engine::VariantAnnotatorEngine::new(
-        plugin, false, false, keepCombined, &keep,
-    )?;
-    // Both branches of regenotypeVC pass null read likelihoods.
-    engine.noReadLikelihoods = true;
-    if let Some((path, tag)) = dbSNP {
-        engine.initializeOverlapAnnotator(path, tag);
-    }
-    Ok(engine)
-}
+#[cfg(feature = "gkl-bgzf")]
+use crate::tandem_repeat_native as tandem_repeat;
 
 use crate::{
-    feature_manager::FeatureManager,
-    genotype_calculation_argument_collection::GenotypeCalculationArgumentCollection,
-    genotype_gvcfs_engine::{GenotypeGVCFsEngine, GermlineCalls},
+    allele_frequency_calculator_native::AlleleFrequencyCalculator,
+    failure::{Failure, HtsResult},
+    gatk_annotation_argument_collection::GATKAnnotationArgumentCollection,
+    gatk_annotation_registry::annotation::{
+        Annotation, StandardAnnotation, StandardFlowBasedAnnotation, StandardHCAnnotation,
+        StandardMutectAnnotation, JumboGenotypeAnnotation, JumboInfoAnnotation,
+    },
+    gatk_tool_native,
+    gatk_variant_context_utils_native::isSpanningDeletionOnly,
     genomicsdb_options::{GenomicsDBArgumentCollection, GenomicsDBOptions},
-    reference_context::ReferenceContext,
-    reference_data_source::ReferenceDataSource,
-    reference_types::{text, Failure},
-    variant_locus_walker::VariantLocusWalker,
+    genotype_gvcfs_annotation_argument_collection::GenotypeGVCFsAnnotationArgumentCollection,
+    genotype_gvcfs_engine_native::getVariantSubsetToProcess,
+    genotype_gvcfs_header_native::{setupVCFWriterWithDbsnp, GenotypeAnnotations},
+    genotype_gvcfs_regenotype_native::{GenotypeGVCFsEngine, VariantAnnotatorEngine as Annotations},
+    genotyping_engine_native::GenotypingArguments,
+    interval_filtering_vcf_writer_native::{detector, IntervalFilteringVcfWriter, Mode},
+    joint_arguments::{Action, GenotypeOptions, JointArguments},
+    math_utils_native::{reciprocalEstimate, Log10Math},
+    reference_confidence_variant_context_merger_native::{
+        tryDiscardGenomicsDBBCFReference, tryDiscardGenomicsDBReference,
+        GenomicsDBBCFReferenceCache, ReferenceBlock, ReferenceConfidenceVariantContextMerger,
+    },
+    reference_context_native::ReferenceContext,
+    simple_interval::SimpleInterval,
+    variant_annotator_engine_native::{InfoFieldAnnotation as Info, VariantAnnotatorEngine},
+    variant_locus_walker_native::{Location, VariantLocusWalker},
 };
+use ruhtsjdk::htsjdk::{
+    samtools::{util::OverlapDetector, SAMSequenceDictionary},
+    variant::{
+        variantcontext::{
+            writer::{Options, VariantContextWriter, VariantContextWriterBuilder},
+            VariantContext,
+        },
+        vcf::VCFHeader,
+    },
+};
+use rupicard_jdk::java::lang::{double, j_str::JStr, math};
+use std::path::Path;
 
-/// Bind the feature context for one apply call. The two genotyping engines
-/// and their warning and spanning-deletion state live across these borrows.
-pub trait GermlineTraversal {
-    type Calls<'a>: for<'j> GermlineCalls<'j>
-    where
-        Self: 'a;
-
-    fn atLocus<'a>(
-        &'a mut self,
-        features: &'a mut FeatureManager,
-        loc: &'a SimpleInterval,
-    ) -> Self::Calls<'a>;
+fn unsupported(what: &str) -> Failure {
+    Failure(69, format!("Native GenotypeGVCFs cannot yet honor {what}"))
+}
+fn error(e: impl ToString) -> Failure {
+    Failure(3, e.to_string())
 }
 
-pub fn initializeDrivingVariants<'a, 'r>(
-    env: &mut JNIEnv,
-    features: &mut FeatureManager,
-    drivingVariantFile: &'a str,
-    genomicsDBOptions: &mut Option<GenomicsDBOptions<'r>>,
-    reference: Option<&'r str>,
-    genomicsdbArgs: &mut GenomicsDBArgumentCollection,
-    genotypeArgs: &GenotypeCalculationArgumentCollection,
-) -> HtsResult<VariantLocusWalker<'a>> {
-    let options = getGenomicsDBOptions(
-        genomicsDBOptions,
-        reference,
-        genomicsdbArgs,
-        genotypeArgs.maxAlternateAlleles,
-        genotypeArgs.maxGenotypeCount,
-    )?;
-    VariantLocusWalker::initializeDrivingVariants(env, features, drivingVariantFile, *options)
+fn writer_error(err: std::io::Error) -> Failure {
+    use ruhtsjdk::htsjdk::samtools::util::RuntimeIOException;
+    let Some(outer) = err.get_ref().and_then(|e| e.downcast_ref::<RuntimeIOException>()) else {
+        return error(err);
+    };
+    // An MD5 sidecar may fail while closing the stream, before the
+    // index writer runs. HTSJDK propagates that RuntimeIOException.
+    let cause = outer.getCause()
+        .and_then(|e| e.downcast_ref::<std::io::Error>())
+        .and_then(|e| e.get_ref())
+        .and_then(|e| e.downcast_ref::<RuntimeIOException>());
+    error(cause.unwrap_or(outer).toString())
 }
 
-fn sequenceName(env: &mut JNIEnv, dictionary: &JObject, index: i32) -> HtsResult<String> {
-    let sequence = env.call_method(
-        dictionary, "getSequence", "(I)Lhtsjdk/samtools/SAMSequenceRecord;", &[index.into()],
-    )?.l()?;
-    text(env, &sequence, "getSequenceName")
+fn number(args: &JointArguments, name: &str, default: f64) -> HtsResult<f64> {
+    let Some(raw) = args.get(name) else {
+        return Ok(default);
+    };
+    double::parseDouble(&JStr::from(raw)).map_err(|_| Failure(1, format!(
+        "Argument {name} has a bad value: {raw}. Failure constructing 'Double' from the string '{raw}'."
+    )))
 }
 
-/// Retain the distinction between no --force-output-intervals argument
-/// and an argument whose resolved interval list happens to be empty.
-pub fn initializeForceOutputIntervals<'j>(
-    env: &mut JNIEnv<'j>,
-    walker: &VariantLocusWalker,
-    forceOutputIntervalStrings: &[String],
-    includeNonVariants: bool,
-) -> HtsResult<Option<JObject<'j>>> {
-    use crate::java_stack_trace::Site;
-    let traversal = |line| Site::new(
-        "org.broadinstitute.hellbender.tools.walkers.GenotypeGVCFs",
-        "onTraversalStart", "GenotypeGVCFs.java", line,
-    );
-    let present = !forceOutputIntervalStrings.is_empty();
-    if includeNonVariants && present {
-        let mut frames = vec![traversal(284)];
-        frames.extend(crate::gatk_tool::variantWalkerCallers(false));
-        return Err(Failure(1, format!(
-            "Illegal argument value: Force output (--{FORCE_OUTPUT_INTERVALS_NAME}) is incompatible with including non-variants (--{ALL_SITES_LONG_NAME} and --{ALL_SITES_SHORT_NAME}).  Use the latter to force genotyping at all sites and the former to force genotyping only at given sites.In both cases, variant sites are genotyped as usual."
-        )).with_java_trace(
-            "org.broadinstitute.barclay.argparser.CommandLineException$BadArgumentValue", &frames,
-        ));
-    }
-    let dict = walker.getSequenceDictionaryForDrivingVariants().ok_or_else(|| {
-        let parser = |line| Site::new(
-            "org.broadinstitute.hellbender.utils.GenomeLocParser",
-            "<init>", "GenomeLocParser.java", line,
-        );
-        let mut frames = vec![parser(74), parser(62), traversal(290)];
-        frames.extend(crate::gatk_tool::variantWalkerCallers(false));
-        Failure(1, "Failed to load reference dictionary".into()).with_java_trace(
-            "org.broadinstitute.barclay.argparser.CommandLineException", &frames,
-        )
-    })?;
-    let regions = crate::interval_utils::loadIntervals(env, forceOutputIntervalStrings, dict, false, true, 0)?;
-    let list = env.new_object("java/util/ArrayList", "()V", &[])?;
-    for region in regions {
-        env.with_local_frame(10, |env| -> HtsResult<()> {
-            let name = sequenceName(env, dict, region.index)?;
-            let contig = env.new_string(name)?;
-            let interval = env.new_object(
-                "htsjdk/samtools/util/Interval", "(Ljava/lang/String;II)V",
-                &[(&contig).into(), region.start.into(), region.stop.into()],
-            )?;
-            env.call_method(&list, "add", "(Ljava/lang/Object;)Z", &[(&interval).into()])?;
-            Ok(())
-        })?;
-    }
-    let detector = env.call_static_method(
-        "htsjdk/samtools/util/OverlapDetector", "create",
-        "(Ljava/util/List;)Lhtsjdk/samtools/util/OverlapDetector;", &[(&list).into()],
-    )?.l()?;
-    Ok(present.then_some(detector))
-}
-
-fn referenceIntervals(env: &mut JNIEnv, reference: &dyn ReferenceDataSource) -> HtsResult<Vec<SimpleInterval>> {
-    let dictionary = reference.getSequenceDictionary(env)?;
-    crate::genome_loc_sorted_set::createSetFromSequenceDictionary(env, &dictionary)?
-        .into_iter()
-        .map(|loc| env.with_local_frame(8, |env| {
-            let name = sequenceName(env, &dictionary, loc.index)?;
-            SimpleInterval::new(Some(&name), loc.start, loc.stop).map_err(|err| Failure(3, err.to_string()))
-        }))
+fn sequences(dict: &SAMSequenceDictionary) -> HtsResult<Vec<(String, i32)>> {
+    dict.getSequences()
+        .iter()
+        .map(|record| {
+            let name = record
+                .getSequenceName()
+                .ok_or_else(|| error("Missing sequence name"))?;
+            Ok((name.to_owned(), record.getSequenceLength()))
+        })
         .collect()
 }
 
-impl<W: GenotypeWriter> GenotypeGVCFs<'_, '_, W> {
-    /// The caller owns the reference, manager and writer. User intervals have
-    /// already passed through transformTraversalIntervals. None selects the
-    /// entire input in variant mode and reference territory in locus mode.
-    #[allow(clippy::too_many_arguments)]
-    pub fn traverseGermline(
-        &self,
-        env: &mut JNIEnv,
-        walker: &mut VariantLocusWalker,
-        userIntervals: Option<&[SimpleInterval]>,
-        reference: &mut dyn ReferenceDataSource,
-        features: &mut FeatureManager,
-        engine: &GenotypeGVCFsEngine,
-        calls: &mut impl GermlineTraversal,
-    ) -> HtsResult<()> {
-        self.traverse(env, walker, userIntervals, reference, features, engine, calls, None)
-    }
+fn isSelected(
+    name: &str,
+    memberships: &[&str],
+    groups: &[String],
+    requested: &[String],
+    disabled: &[String],
+    disableDefaults: bool,
+    enableAll: bool,
+) -> bool {
+    (enableAll || (!disableDefaults && StandardAnnotation::isMember(memberships))
+        || groups.iter().any(|g| memberships.contains(&g.as_str()))
+        || requested.iter().any(|n| n == name))
+        && !disabled.iter().any(|n| n == name)
+}
 
-    #[allow(clippy::too_many_arguments)]
-    fn traverse(
-        &self,
-        env: &mut JNIEnv,
-        walker: &mut VariantLocusWalker,
-        userIntervals: Option<&[SimpleInterval]>,
-        reference: &mut dyn ReferenceDataSource,
-        features: &mut FeatureManager,
-        engine: &GenotypeGVCFsEngine,
-        calls: &mut impl GermlineTraversal,
-        mut meter: Option<&mut crate::progress_meter::ProgressMeter>,
-    ) -> HtsResult<()> {
-        let byVariant = !self.includeNonVariants && self.forceOutputIntervals.is_none();
-        let referenceSpans;
-        let intervals = match userIntervals {
-            Some(intervals) => intervals,
-            None if byVariant => &[],
-            None => {
-                referenceSpans = referenceIntervals(env, reference)?;
-                &referenceSpans
-            }
-        };
-        // The reader opens a fresh JNI local frame for each record. Pin
-        // traversal-owned handles once, so no per-site local can escape.
-        let input = env.new_global_ref(engine.inputVCFHeader)?;
-        let output = env.new_global_ref(engine.outputHeader)?;
-        let keys = env.new_global_ref(engine.requestedReducibleKeys)?;
-        let bound = GenotypeGVCFsEngine {
-            inputVCFHeader: input.as_obj(),
-            outputHeader: output.as_obj(),
-            requestedReducibleKeys: keys.as_obj(),
-            ..*engine
-        };
-        // Forced intervals change output at individual loci, not ownership
-        // of the driving DB records. callRegion chooses the mode per locus.
-        let privateDB =
-            crate::io_utils::getGenomicsDBPath(walker.getDrivingVariantsFeatureInput().0).is_some();
-        let direct = byVariant && privateDB && !engine.includeNonVariants
-            && engine.merger.somaticInput.is_none() && self.vcfWriter.acceptsDirectVariant();
-        let lastContigLength = RefCell::new(None);
-        let apply = |env: &mut JNIEnv, interval: &SimpleInterval, loc: &JObject, variants: &JObject| {
-            let mut context = ReferenceContext::new(Some(&mut *reference), Some(interval.clone()));
-            if direct {
-                context.useTraversalLength(&lastContigLength);
-            }
-            let mut current = calls.atLocus(features, interval);
-            self.apply(env, loc, |env, force| {
-                use crate::reference_confidence_variant_context_merger::MergeInput;
-                let input = if direct {
-                    MergeInput::DatabaseRecord
-                } else if !privateDB {
-                    MergeInput::External
-                } else if force || engine.includeNonVariants {
-                    MergeInput::DatabaseAllSites
-                } else {
-                    MergeInput::DatabaseVariants
-                };
-                bound.callRegionForTraversal(
-                    env, interval, variants, &mut context, &mut current, force, input,
-                ).map_err(|e| {
-                    if env.exception_check().unwrap_or(false) {
-                        Site::new(TOOL, "apply", "GenotypeGVCFs.java", 334).propagates(env,e)
-                    } else { e }
-                })
-            }).map_err(|error| self.vcfWriter.applyFailure(env, variants, error))?;
-            if let Some(progress) = meter.as_deref_mut() {
-                if loc.is_null() {
-                    // Only format the one-base interval on a polling boundary.
-                    progress.update(env, |_| {
-                        Ok(Some((interval.getContig().to_owned(), interval.getStart())))
-                    })?;
-                } else {
-                    progress.update_locatable(env, loc)?;
-                }
-            }
-            Ok(())
-        };
-        if byVariant {
-            walker.traverseRecords(env, intervals, direct, apply)
-        } else {
-            walker.traverseLoci(env, intervals, self.forceOutputIntervals.is_some(), apply)
+/// Resolve the germline annotation descriptor shared by GenotypeGVCFs
+/// and CombineGVCFs. Both default to StandardAnnotation.
+pub(crate) fn makeVariantAnnotations(
+    groups: &[String],
+    requested: &[String],
+    disabled: &[String],
+    disableDefaults: bool,
+    enableAll: bool,
+    unsupported: impl Fn(&str) -> Failure,
+) -> HtsResult<(Vec<Info>, GenotypeAnnotations)> {
+    use crate::as_standard_annotation::MEMBERS;
+    use Info::*;
+    crate::gatk_annotation_plugin_native::validateAndResolvePlugins(requested, disabled, groups)?;
+    for group in groups {
+        // Apply individual exclusions before deciding whether a requested
+        // group still contains annotations that need unavailable evidence.
+        if !matches!(group.as_str(), StandardAnnotation::NAME | "AS_StandardAnnotation"
+            | StandardHCAnnotation::NAME | StandardMutectAnnotation::NAME
+            | StandardFlowBasedAnnotation::NAME | JumboInfoAnnotation::NAME
+            | JumboGenotypeAnnotation::NAME | "ReducibleAnnotation" | "GenotypeAnnotation"
+            | "AlleleSpecificAnnotation" | "InfoFieldAnnotation" | "VariantAnnotation") {
+            return Err(unsupported(group));
         }
     }
-}
-
-pub struct GermlineArguments<'a> {
-    pub genotypeArgs: &'a GenotypeCalculationArgumentCollection<'a>,
-    pub plugin: &'a crate::gatk_annotation_plugin_descriptor::GATKAnnotationPluginDescriptor,
-    pub annotationArgs: &'a crate::genotype_gvcfs_annotation_argument_collection::GenotypeGVCFsAnnotationArgumentCollection,
-    /// Register this input in the feature manager before traversal.
-    pub dbSNP: Option<(&'a str, Option<&'a str>)>,
-    pub keepCombined: bool,
-    pub forceOutputIntervalStrings: &'a [String],
-    pub includeNonVariants: bool,
-}
-
-pub struct GermlineOutput<'a, 'j> {
-    pub path: &'a JObject<'j>,
-    pub dictionary: &'a JObject<'j>,
-    pub commandLine: &'a str,
-    pub(crate) settings: &'a crate::gatk_tool::WriterArguments,
-    pub(crate) intervals: &'a crate::optional_interval_argument_collection::OptionalIntervalArgumentCollection,
-    pub(crate) mode: crate::interval_filtering_vcf_writer::Mode,
-}
-
-/// Unfiltered single-file output for library callers. The CLI supplies
-/// its parsed writer arguments and filtering mode to onTraversalStart.
-#[allow(clippy::too_many_arguments)]
-pub fn openGermlineOutput<'j>(
-    env: &mut JNIEnv<'j>,
-    walker: &VariantLocusWalker,
-    args: &GermlineArguments,
-    path: &JObject,
-    dictionary: &JObject,
-    commandLine: &str,
-    createOutputVariantIndex: bool,
-    addOutputVCFCommandLine: bool,
-) -> HtsResult<GermlineRun<'j>> {
-    let settings = crate::gatk_tool::WriterArguments {
-        createOutputVariantIndex, addOutputVCFCommandLine, ..Default::default()
-    };
-    onTraversalStart(env, walker, args, &GermlineOutput {
-        path, dictionary, commandLine,
-        settings: &settings,
-        intervals: &Default::default(),
-        mode: Default::default(),
-    })
-}
-
-#[must_use = "call finish with the traversal result, including on errors"]
-pub struct GermlineRun<'j> {
-    includeNonVariants: bool,
-    forceOutputIntervals: Option<JObject<'j>>,
-    inputVCFHeader: JObject<'j>,
-    annotationEngine: crate::variant_annotator_engine::VariantAnnotatorEngine,
-    merger: crate::reference_confidence_variant_context_merger::ReferenceConfidenceVariantContextMerger,
-    engine: Option<crate::genotype_gvcfs_engine::InitializedEngine<'j>>,
-    deletions: SpanningDeletionAlleles<'j>,
-    writer: ToolWriter,
-}
-
-/// GATKTool checks the original output mode before onTraversalStart
-/// applies the deprecated only-output-calls-starting-in-intervals alias.
-pub fn missingOutputFilteringIntervals() -> Failure {
-    crate::gatk_tool::missingOutputFilteringIntervalsFor(crate::java_stack_trace::Site::new(
-        "org.broadinstitute.hellbender.engine.VariantLocusWalker",
-        "onStartup", "VariantLocusWalker.java", 63,
-    ))
-}
-
-pub fn onTraversalStart<'j>(
-    env: &mut JNIEnv<'j>,
-    walker: &VariantLocusWalker,
-    args: &GermlineArguments,
-    output: &GermlineOutput,
-) -> HtsResult<GermlineRun<'j>> {
-    let forceOutputIntervals = initializeForceOutputIntervals(
-        env, walker, args.forceOutputIntervalStrings, args.includeNonVariants,
-    )?;
-    let inputVCFHeader = walker.getHeaderForVariants(env)?;
-    let mut annotationEngine = initializeAnnotationEngine(
-        args.plugin, args.annotationArgs, args.dbSNP, args.keepCombined,
-    )?;
-    let merger = crate::reference_confidence_variant_context_merger::ReferenceConfidenceVariantContextMerger::new(true);
-    let lines = crate::gatk_tool::getDefaultToolVCFHeaderLines(
-        env, output.settings.addOutputVCFCommandLine, "GenotypeGVCFs", output.commandLine,
-    )?;
-    let inner = crate::gatk_tool::createVCFWriter(
-        env, "org.broadinstitute.hellbender.tools.walkers.GenotypeGVCFs",
-        output.path, output.dictionary, output.settings, output.intervals, output.mode,
-    ).map_err(|error| {
-        if error.0 != 3 {
-            return error;
+    let mut selected = Vec::new();
+    let mut genotypes = GenotypeAnnotations::default();
+    // The registry is in the same simple-class-name order as Java's
+    // TreeSet. Group membership is applied before individual exclusions.
+    for &(name, memberships) in crate::gatk_annotation_registry::ANNOTATIONS {
+        if !isSelected(name, memberships, groups, requested, disabled, disableDefaults, enableAll) {
+            continue;
         }
-        let mut sites = vec![crate::java_stack_trace::Site::new(
-            "org.broadinstitute.hellbender.tools.walkers.GenotypeGVCFs",
-            "onTraversalStart", "GenotypeGVCFs.java", 308,
-        )];
-        sites.extend(crate::gatk_tool::variantWalkerCallers(false));
-        crate::java_stack_trace::diagnostic(env, error, &sites)
-    })?;
-    let writer = ToolWriter {
-        inner: RefCell::new(inner),
-        byVariant: !args.includeNonVariants && forceOutputIntervals.is_none(),
-        primary: RefCell::new(None),
-    };
-    let setup = (|| -> HtsResult<_> {
-        let engine = crate::genotype_gvcfs_engine::initialize(
-            env, args, &mut annotationEngine, &inputVCFHeader, &lines, &writer,
-        )?;
-        let allele = env.find_class("htsjdk/variant/variantcontext/Allele")?;
-        Ok((engine, SpanningDeletionAlleles::new(env, &allele)?))
-    })();
-    let (engine, deletions) = setup.map_err(|error| {
-        let error = crate::reference_types::pending(env, error);
-        let _ = writer.close(env).map_err(|e| crate::reference_types::pending(env, e));
-        error
-    })?;
-    Ok(GermlineRun {
-        includeNonVariants: args.includeNonVariants,
-        forceOutputIntervals, inputVCFHeader, annotationEngine, merger,
-        engine: Some(engine), deletions, writer,
-    })
+        #[cfg(feature = "gkl-bgzf")]
+        if JumboInfoAnnotation::isMember(memberships) {
+            match name {
+                "AssemblyComplexity" => genotypes.assemblyComplexity = true,
+                "HaplotypeFilteringAnnotation" => genotypes.haplotypeFiltering = true,
+                _ => return Err(unsupported(name)),
+            }
+            continue;
+        }
+        #[cfg(feature = "gkl-bgzf")]
+        if StandardMutectAnnotation::isMember(memberships) {
+            let field = match name {
+                "AS_StrandBiasMutectAnnotation" => Some(&mut genotypes.asStrandBias),
+                "BaseQuality" => Some(&mut genotypes.baseQuality),
+                "FragmentDepthPerAlleleBySample" => Some(&mut genotypes.fragmentDepth),
+                "FragmentLength" => Some(&mut genotypes.fragmentLength),
+                "MappingQuality" => Some(&mut genotypes.mappingQuality),
+                "OrientationBiasReadCounts" => Some(&mut genotypes.orientationBias),
+                "ReadPosition" => Some(&mut genotypes.readPosition),
+                "StrandBiasBySample" => Some(&mut genotypes.keepSB),
+                "TandemRepeat" => Some(&mut genotypes.tandemRepeat),
+                _ => None,
+            };
+            if let Some(field) = field {
+                *field = true;
+                continue;
+            }
+        }
+        let info = match name {
+            "BaseQualityRankSumTest" => BaseQualityRankSumTest,
+            "ChromosomeCounts" => ChromosomeCounts,
+            "Coverage" => Coverage,
+            "DepthPerAlleleBySample" => {
+                genotypes.alleleDepths = true;
+                continue;
+            }
+            "DepthPerSampleHC" => {
+                // GenotypeGVCFs and CombineGVCFs supply null read likelihoods.
+                // DepthPerSampleHC.annotate then leaves the genotype unchanged.
+                genotypes.sampleDepth = true;
+                continue;
+            }
+            "ExcessHet" => ExcessHet,
+            "FisherStrand" => FisherStrand,
+            "InbreedingCoeff" => InbreedingCoeff,
+            #[cfg(feature = "gkl-bgzf")]
+            "IndelClassify" => IndelClassify,
+            #[cfg(feature = "gkl-bgzf")]
+            "IndelLength" => IndelLength,
+            #[cfg(feature = "gkl-bgzf")]
+            name if genotypes.flow.select(name) => continue,
+            #[cfg(feature = "gkl-bgzf")]
+            name if genotypes.extra.select(name) => continue,
+            "MappingQualityRankSumTest" => MappingQualityRankSumTest,
+            "QualByDepth" => QualByDepth,
+            "RMSMappingQuality" => RMSMappingQuality,
+            "RawGtCount" => RawGtCount,
+            "ReadPosRankSumTest" => ReadPosRankSumTest,
+            "StrandOddsRatio" => StrandOddsRatio,
+            _ => MEMBERS.iter().find(|(key, _)| *key == name)
+                .map(|(_, info)| *info)
+                .ok_or_else(|| unsupported(name))?,
+        };
+        selected.push(info);
+    }
+    Ok((selected, genotypes))
 }
 
-impl GermlineRun<'_> {
-    pub(crate) fn setSomaticInput(
-        &mut self,
-        thresholds: crate::genotype_gvcfs_engine::SomaticThresholds,
-        maxAlternateAlleles: i32,
-    ) {
-        self.merger.somaticInput = Some((thresholds, maxAlternateAlleles));
+/// Check the actual resolved annotations after exclusions. The return value
+/// indicates that a caller needs the founder subset for genotype statistics.
+#[cfg(feature = "gkl-bgzf")]
+pub(crate) fn validateFounders(
+    names: &[String], annotations: &[Info], genotypes: GenotypeAnnotations,
+) -> HtsResult<bool> {
+    if names.is_empty() { return Ok(false); }
+    let stats = annotations.iter().any(|a| matches!(a, Info::ExcessHet | Info::InbreedingCoeff));
+    if !genotypes.extra.validateFounderArguments() && !stats {
+        return Err(Failure(1, concat!(
+            "Pedigree argument \"pedigree\" or \"founder-id\" was specified without a pedigree annotation ",
+            "being requested, (eg: InbreedingCoeff, ExcessHet, PossibleDeNovo, TransmittedSingleton))"
+        ).into()));
     }
+    Ok(stats)
+}
 
-    pub fn traverse(
-        &mut self,
-        env: &mut JNIEnv,
-        walker: &mut VariantLocusWalker,
-        intervals: Option<&[SimpleInterval]>,
-        reference: &mut dyn ReferenceDataSource,
-        features: &mut FeatureManager,
-        meter: Option<&mut crate::progress_meter::ProgressMeter>,
-    ) -> HtsResult<()> {
-        let state = self.engine.take().ok_or("GenotypeGVCFs traversal already started")?;
-        let engine = GenotypeGVCFsEngine {
-            includeNonVariants: self.includeNonVariants,
-            dragStrMaximumLength: None,
-            dontUseDragstrPriors: state.dontUseDragstrPriors,
-            inputVCFHeader: &self.inputVCFHeader,
-            outputHeader: &state.outputHeader,
-            keepSB: state.keepSB,
-            requestedReducibleKeys: &state.requestedReducibleKeys,
-            merger: &self.merger,
-        };
-        let mut calls = crate::genotype_gvcfs_engine::GermlineGenotyping {
-            genotyping: state.genotyping,
-            annotations: &self.annotationEngine,
-            spanning: &self.deletions,
-        };
-        let tool = GenotypeGVCFs {
-            includeNonVariants: self.includeNonVariants,
-            forceOutputIntervals: self.forceOutputIntervals.as_ref(),
-            vcfWriter: &self.writer,
-            deletions: &self.deletions,
-        };
-        tool.traverse(env, walker, intervals, reference, features, &engine, &mut calls, meter)
-            .map_err(|error| crate::reference_types::pending(env, error))
+/// The joint callers have no read groups supplying likelihoods. The first
+/// unqualified order is used, falling back to the default at annotation time.
+#[cfg(feature = "gkl-bgzf")]
+pub(crate) fn establishFlowOrder<'a>(
+    orders: &'a [String], annotations: &[Info], genotypes: GenotypeAnnotations,
+) -> HtsResult<Option<&'a str>> {
+    if !orders.is_empty() && !genotypes.flow.needsRef() &&
+        !annotations.iter().any(|x| matches!(x, Info::IndelLength | Info::IndelClassify))
+    {
+        // FlowAnnotatorBase subclasses in GATKAnnotationPluginDescriptor
+        // discovery order (the same order used by FlowAnnotatorBase.rs).
+        let examples = [
+            "HmerIndelLength", "HmerMotifs", "GcContent", "IndelLength",
+            "VariantType", "IndelClassify", "HmerIndelNuc", "CycleSkipStatus",
+        ];
+        return Err(Failure(1, format!(
+            "Flow argument \"flow-order-for-annotations\" was specified without a flow based annotation being requested, (eg: {}))",
+            examples.join(", ")
+        )));
     }
+    // String.split(":") drops trailing empty components.
+    Ok(orders.iter().map(|s| s.trim_end_matches(':'))
+        .find(|s| !s.contains(':')))
+}
 
-    /// GATKTool.doWork closes the writer via try-with-resources. A
-    /// traversal failure stays primary even when closing a shard also fails.
-    pub fn finish(self, env: &mut JNIEnv, result: HtsResult<()>) -> HtsResult<()> {
-        let closed = self.writer.close(env);
-        let Err(error) = closed else { return result };
-        let mut callers = crate::gatk_tool::variantWalkerCallers(false);
-        callers[0].line = if result.is_err() { 1123 } else { 1131 };
-        callers.insert(0, Site::new(TOOL, "closeTool", "GenotypeGVCFs.java", 346));
-        let (closed, secondary) = java_stack_trace::capture_diagnostic(|| {
-            java_stack_trace::diagnostic(env, error, &callers)
+fn getAnnotationsToKeep(args: &GenotypeGVCFsAnnotationArgumentCollection<'_>) -> HtsResult<Vec<String>> {
+    use crate::gatk_vcf_constants::*;
+    use crate::per_allele_annotation::PerAlleleAnnotation;
+    use crate::variant_annotator_engine_native::{
+        clipping_rank_sum_test, hmer_indel_nuc, likelihood_rank_sum_test,
+    };
+    use ruhtsjdk::htsjdk::variant::vcf::VCFConstants;
+
+    let mut keys = Vec::new();
+    for name in args.getKeepSpecifiedCombinedAnnotationNames() {
+        // getResolvedInstancesMap filters the discovered annotations to
+        // those actually enabled, in particular after individual exclusions.
+        let selected = crate::gatk_annotation_registry::ANNOTATIONS.iter().any(|(known, groups)| {
+            *known == name && isSelected(
+                name, groups,
+                args.getUserEnabledAnnotationGroups(),
+                args.getUserEnabledAnnotationNames(),
+                args.getUserDisabledAnnotationNames(),
+                args.getDisableToolDefaultAnnotations(),
+                args.getEnableAllAnnotations(),
+            )
         });
-        let Err(original) = result else { return Err(closed) };
-        let (Some(primary), Some((other, _))) = (self.writer.primary.into_inner(), secondary) else {
-            return Err(original);
-        };
-        let attach = (|| -> HtsResult<()> {
-            env.call_method(&primary, "addSuppressed", "(Ljava/lang/Throwable;)V", &[other.as_obj().into()])?;
-            let thrown = env.new_local_ref(&primary)?;
-            env.throw(JThrowable::from(thrown))?;
-            Ok(())
-        })();
-        if attach.is_err() {
-            let _ = env.exception_clear();
-            return Err(original);
+        if !selected {
+            return Err(Failure(2, format!(
+                "Requested --keep-specific-combined-raw-annotation: {name} was not found in annotation list. Was it excluded with --annotations-to-exclude or not provided with --annotation?"
+            )));
         }
-        Err(java_stack_trace::diagnostic(env, original, &[]))
+        // VariantAnnotatorEngine asks each selected VariantAnnotation for
+        // getKeyNames(), not its raw keys. Even a FORMAT annotation can
+        // select an INFO value with the same name (for example AF or DP).
+        let names: &[&str] = match name.as_str() {
+            "AS_BaseQualityRankSumTest" => &[AS_BASE_QUAL_RANK_SUM_KEY],
+            "AS_FisherStrand" => &[AS_FISHER_STRAND_KEY],
+            "AS_InbreedingCoeff" => &[AS_INBREEDING_COEFFICIENT_KEY],
+            "AS_MappingQualityRankSumTest" => &[AS_MAP_QUAL_RANK_SUM_KEY],
+            "AS_QualByDepth" => &[AS_QUAL_BY_DEPTH_KEY],
+            "AS_RMSMappingQuality" => &[AS_RMS_MAPPING_QUALITY_KEY],
+            "AS_ReadPosRankSumTest" => &[AS_READ_POS_RANK_SUM_KEY],
+            "AS_StrandBiasMutectAnnotation" => &[AS_SB_TABLE_KEY],
+            "AS_StrandOddsRatio" => &[AS_STRAND_ODDS_RATIO_KEY],
+            "AlleleFraction" => &[ALLELE_FRACTION_KEY],
+            "AllelePseudoDepth" => &[PSEUDO_DEPTH_KEY, PSEUDO_FRACTION_KEY],
+            "AssemblyComplexity" => &[
+                HAPLOTYPE_EQUIVALENCE_COUNTS_KEY, HAPLOTYPE_COMPLEXITY_KEY, HAPLOTYPE_DOMINANCE_KEY,
+            ],
+            "BaseQuality" => PerAlleleAnnotation::BaseQuality.getKeyNames(),
+            "BaseQualityHistogram" => &[BASE_QUAL_HISTOGRAM_KEY],
+            "BaseQualityRankSumTest" => &[BASE_QUAL_RANK_SUM_KEY],
+            "ChromosomeCounts" => crate::chromosome_counts_native::getKeyNames(),
+            "ClippingRankSumTest" => clipping_rank_sum_test::getKeyNames(),
+            "CountNs" => &[N_COUNT_KEY],
+            "Coverage" | "DepthPerSampleHC" => &[VCFConstants::DEPTH_KEY],
+            "CycleSkipStatus" => &[FLOW_CYCLESKIP_STATUS],
+            "DepthPerAlleleBySample" => &[VCFConstants::GENOTYPE_ALLELE_DEPTHS],
+            "ExcessHet" => &[EXCESS_HET_KEY],
+            "FisherStrand" => &[FISHER_STRAND_KEY],
+            "FragmentDepthPerAlleleBySample" => &[FRAGMENT_ALLELE_DEPTHS],
+            "FragmentLength" => PerAlleleAnnotation::FragmentLength.getKeyNames(),
+            "GcContent" => &[FLOW_GC_CONTENT],
+            "GenotypeSummaries" => &[NOCALL_CHROM_KEY, GQ_MEAN_KEY, GQ_STDEV_KEY],
+            "HaplotypeFilteringAnnotation" => crate::haplotype_filtering_annotation::getKeyNames(),
+            "HmerIndelLength" => &[FLOW_HMER_INDEL_LENGTH],
+            "HmerIndelNuc" => hmer_indel_nuc::getKeyNames(),
+            "HmerMotifs" => &[FLOW_LEFT_MOTIF, FLOW_RIGHT_MOTIF],
+            "InbreedingCoeff" => &[INBREEDING_COEFFICIENT_KEY],
+            "IndelClassify" => &[FLOW_INDEL_CLASSIFY],
+            "IndelLength" => &[FLOW_INDEL_LENGTH],
+            "LikelihoodRankSumTest" => likelihood_rank_sum_test::getKeyNames(),
+            "MappingQuality" => PerAlleleAnnotation::MappingQuality.getKeyNames(),
+            "MappingQualityRankSumTest" => &[MAP_QUAL_RANK_SUM_KEY],
+            "MappingQualityZero" => &[VCFConstants::MAPPING_QUALITY_ZERO_KEY],
+            "OrientationBiasReadCounts" => &[F1R2_KEY, F2R1_KEY],
+            "OriginalAlignment" => &[ORIGINAL_CONTIG_MISMATCH_KEY],
+            "PossibleDeNovo" => &[HI_CONF_DENOVO_KEY, LO_CONF_DENOVO_KEY],
+            "QualByDepth" => &[QUAL_BY_DEPTH_KEY],
+            "RMSMappingQuality" => &[VCFConstants::RMS_MAPPING_QUALITY_KEY, RAW_MAPPING_QUALITY_WITH_DEPTH_KEY],
+            "RawGtCount" => &[RAW_GENOTYPE_COUNT_KEY],
+            "ReadPosRankSumTest" => &[READ_POS_RANK_SUM_KEY],
+            "ReadPosition" => PerAlleleAnnotation::ReadPosition.getKeyNames(),
+            "ReferenceBases" => &[REFERENCE_BASES_KEY],
+            "SampleList" => &[SAMPLE_LIST_KEY],
+            "StrandBiasBySample" => &[STRAND_BIAS_BY_SAMPLE_KEY],
+            "StrandOddsRatio" => &[STRAND_ODDS_RATIO_KEY],
+            "TandemRepeat" => &[STR_PRESENT_KEY, REPEAT_UNIT_KEY, REPEATS_PER_ALLELE_KEY],
+            "TransmittedSingleton" => &[TRANSMITTED_SINGLETON, NON_TRANSMITTED_SINGLETON],
+            "UniqueAltReadCount" => &[AS_UNIQUE_ALT_READ_SET_COUNT_KEY],
+            "VariantType" => &[FLOW_VARIANT_TYPE],
+            _ => return Err(unsupported(name)),
+        };
+        for &key in names {
+            if !keys.iter().any(|k| k == key) {
+                keys.push(key.to_owned());
+            }
+        }
+    }
+    Ok(keys)
+}
+
+fn getGenomicsDBOptions<'a>(
+    path: &'a str,
+    options: &GenotypeOptions,
+) -> HtsResult<GenomicsDBOptions<'a>> {
+    let mut db = GenomicsDBArgumentCollection {
+        maxDiploidAltAllelesThatCanBeGenotyped: options.max_genomicsdb_alternate_alleles,
+        useBCFCodec: options.use_bcf_codec,
+        ..Default::default()
+    };
+    GenomicsDBOptions::forGenotypeGVCFs(
+        Some(path),
+        &mut db,
+        options.max_alternate_alleles,
+        options.max_genotype_count,
+    )
+}
+
+pub(crate) fn log10(x: f64) -> f64 {
+    math::log10_with_reciprocal(x, reciprocalEstimate)
+}
+
+/// Overlaps are applied at the end of annotateContext, including for
+/// hom-ref sites, before the caller cleans up the polymorphic genotypes.
+struct GermlineAnnotations<'a, W: FnMut(&str)> {
+    founders: Vec<String>,
+    engine: VariantAnnotatorEngine<'a, W>,
+    reference: &'a mut ReferenceContext,
+    #[cfg(feature = "gkl-bgzf")]
+    flow: crate::variant_annotator::flow_annotator_base::window::Selection,
+    #[cfg(feature = "gkl-bgzf")]
+    flowOrder: Option<&'a str>,
+    #[cfg(feature = "gkl-bgzf")]
+    tandemRepeat: bool,
+    #[cfg(feature = "gkl-bgzf")]
+    extra: crate::variant_annotator::no_likelihoods::NoLikelihoods,
+    #[cfg(feature = "gkl-bgzf")]
+    locus: (i32, i32),
+    #[cfg(feature = "gkl-bgzf")]
+    overlaps: Option<crate::variant_annotator::VariantOverlapAnnotator>,
+}
+
+impl<W: FnMut(&str)> Annotations for GermlineAnnotations<'_, W> {
+    fn finalizeAnnotations(
+        &mut self,
+        call: VariantContext,
+        original: &VariantContext,
+    ) -> HtsResult<VariantContext> {
+        self.engine.finalizeAnnotations(call, original)
     }
 
-    pub fn closeTool(self, env: &mut JNIEnv) -> HtsResult<()> {
-        self.finish(env, Ok(()))
+    fn annotateContext(&mut self, vc: VariantContext, homRef: bool) -> HtsResult<VariantContext> {
+        #[cfg(feature = "gkl-bgzf")]
+        let vc = if homRef { vc } else { self.extra.annotateGenotypes(vc)? };
+        let annotated = self.engine.annotateContextWithFounders(vc, homRef, &self.founders)?;
+        #[cfg(feature = "gkl-bgzf")]
+        let annotated = if homRef {
+            annotated
+        } else {
+            self.extra.addInfoAnnotations(annotated, self.reference, self.locus)?
+        };
+        #[cfg(feature = "gkl-bgzf")]
+        let annotated = if !homRef && self.tandemRepeat {
+            tandem_repeat::annotate(self.reference, self.locus, annotated)?
+        } else {
+            annotated
+        };
+        #[cfg(feature = "gkl-bgzf")]
+        let annotated = if !homRef && self.flow.needsRef() {
+            self.flow.annotate(self.reference, self.locus, annotated, self.flowOrder)?
+        } else {
+            annotated
+        };
+        #[cfg(feature = "gkl-bgzf")]
+        if let Some(overlaps) = &mut self.overlaps {
+            return overlaps.annotateOverlaps(annotated);
+        }
+        Ok(annotated)
+    }
+}
+
+/// Keep the calling state, random generator, and one-shot warnings across
+/// intervals. Force-output and ordinary calls use separate deletion histories.
+struct Traversal<'a, W: FnMut(&str)> {
+    outputHeader: &'a VCFHeader,
+    somatic: Option<crate::genotype_gvcfs_regenotype_native::SomaticThresholds>,
+    merger: ReferenceConfidenceVariantContextMerger<'a>,
+    annotationEngine: GermlineAnnotations<'a, W>,
+    gvcfEngine: GenotypeGVCFsEngine,
+    writer: &'a mut dyn VariantContextWriter,
+    includeNonVariants: bool,
+    forceOutputIntervals: Option<OverlapDetector<Location<'a>>>,
+}
+
+impl<W: FnMut(&str)> Traversal<'_, W> {
+    fn callRegion(
+        &mut self,
+        loc: Location<'_>,
+        variants: &[VariantContext],
+        byLocus: Option<&VariantContext>,
+        base: u8,
+        force: bool,
+        warn: &mut impl FnMut(&str),
+    ) -> HtsResult<()> {
+        let Some(merged) = self.merger.merge(
+            variants,
+            loc.contig,
+            loc.start,
+            Some(base),
+            true,
+            false,
+            false,
+            warn,
+        )?
+        else {
+            return Ok(());
+        };
+        // setWindow(10, 10) is relative to the input interval, even if
+        // regenotyping trims the reference or alternate alleles.
+        #[cfg(feature = "gkl-bgzf")]
+        { self.annotationEngine.locus = (loc.start, loc.end); }
+        let mut germline = |vc| self.gvcfEngine.regenotypeVC(
+            vc, force, self.outputHeader, &mut self.annotationEngine, warn,
+        );
+        let result = if let Some(thresholds) = self.somatic {
+            self.gvcfEngine.regenotypeSomaticVC(merged, force, self.outputHeader, thresholds)
+        } else {
+            germline(merged)
+        };
+        if let Some(vc) = result? {
+            if force || !isSpanningDeletionOnly(&vc) {
+                self.writer.add(vc).map_err(|err| {
+                    // VariantLocusWalker.traverse wraps IllegalStateException
+                    // with the original driving record, not the merged call.
+                    use ruhtsjdk::htsjdk::variant::vcf::VCFEncoderError;
+                    let Some(cause) = err.get_ref()
+                        .and_then(|e| e.downcast_ref::<VCFEncoderError>())
+                        .filter(|e| e.className() == "java.lang.IllegalStateException")
+                    else { return error(err); };
+                    let Some(source) = byLocus.or_else(|| variants.first()) else {
+                        return error(err);
+                    };
+                    let what = if byLocus.is_some() { "first variant start " } else { "" };
+                    error(format!(
+                        "org.broadinstitute.hellbender.exceptions.GATKException: Exception thrown at {what}{}:{} {}\nCaused by: {}: {}",
+                        source.getContig(), source.getStart(), source, cause.className(), cause,
+                    ))
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn apply(
+        &mut self,
+        loc: Location<'_>,
+        variants: &[VariantContext],
+        warn: &mut impl FnMut(&str),
+    ) -> HtsResult<()> {
+        let force = self.includeNonVariants
+            || self.forceOutputIntervals.as_ref().is_some_and(|sites| sites.overlapsAny(&loc));
+        let first = variants.first();
+        let variants = getVariantSubsetToProcess(loc.start, variants, self.includeNonVariants)?;
+        let base = self.annotationEngine
+            .reference
+            .getBaseForInterval(loc.contig, loc.start, loc.end)?;
+        self.callRegion(loc, variants, first, base, force, warn)
+    }
+
+    fn traverse(
+        &mut self,
+        walker: &VariantLocusWalker,
+        intervals: &[SimpleInterval],
+        bcf: bool,
+        warn: &mut impl FnMut(&str),
+    ) -> HtsResult<()> {
+        if self.includeNonVariants || self.forceOutputIntervals.is_some() {
+            return walker.traverseByLocus(intervals, |loc, vars| self.apply(loc, vars, warn));
+        }
+        let mut cache = GenomicsDBBCFReferenceCache::default();
+        walker.traverseVariantSites(intervals, bcf, |loc, variant, header| {
+            let base = self.annotationEngine
+                .reference
+                .getBaseForInterval(loc.contig, loc.start, loc.end)?;
+            let Some(vc) = variant else { return Ok(()) };
+            if self.somatic.is_some() {
+                return self.callRegion(loc, std::slice::from_ref(&vc), None, base, false, warn);
+            }
+            // Only a non-emitting singleton can bypass the general merger.
+            // The codec must still validate its fields and compute depth.
+            let trial = if bcf {
+                tryDiscardGenomicsDBBCFReference(vc, &mut cache)
+            } else {
+                tryDiscardGenomicsDBReference(vc, header)
+            };
+            let Err(vc) = trial else { return Ok(()) };
+            if ReferenceBlock::prepare(&vc, header, false)?.is_some() {
+                return Ok(());
+            }
+            self.callRegion(loc, std::slice::from_ref(&vc), None, base, false, warn)
+        })
+    }
+}
+
+pub fn run(args: &JointArguments) -> HtsResult<()> {
+    GenotypeGVCFsAnnotationArgumentCollection::validateMutex(&args.parsed)?;
+    let mode = Mode::from_argument(args.get("variant-output-filtering").unwrap_or("ANYWHERE"))?;
+    if args.has("variant-output-filtering") && args.has("only-output-calls-starting-in-intervals") {
+        return Err(Failure(1, "Argument 'only-output-calls-starting-in-intervals' cannot be used in conjunction with argument(s) variant-output-filtering".into()));
+    }
+    // The launcher installs the same BGZF writer for a workspace and
+    // a local driving VCF. Keep the scope through TBI and MD5 close.
+    let temp = crate::command_line_program_native::checkedTempPath(args.get("tmp-dir"))?;
+    crate::gkl_bgzf::with_temp_path(
+        crate::gkl_bgzf::Level::Launcher,
+        args.get("use-jdk-deflater") == Some("true"),
+        temp.as_deref(),
+        || execute(args, temp.as_deref(), mode),
+    )
+}
+
+/// FeatureManager registers GenotypeCalculationArgumentCollection.supportVariants
+/// before dbSNP and the driving variants. GenotypeGVCFsEngine does not query
+/// its records (HaplotypeCallerEngine does), but its dictionary participates
+/// in GATKTool validation. The registration can release its reader after that
+/// header is captured.
+#[cfg(feature = "gkl-bgzf")]
+fn populationDictionary(
+    args: &JointArguments,
+    options: &GenotypeOptions,
+    reference: &Path,
+    temp: Option<&Path>,
+) -> HtsResult<Option<Vec<(String, i32)>>> {
+    use crate::{feature_data_source_native::variant_track::FeatureDataSource, variant_walker::native::user};
+    use ruhtsjdk::htsjdk::variant::vcf::VCFReader;
+    let name = "population-callset";
+    let tag = args.tags(name).first().and_then(Option::as_deref);
+    let Some(raw) = args.parsed.get(name).filter(|s| tag.is_some() || *s != "null") else {
+        return Ok(None);
+    };
+    let dictionary = if let Some(workspace) = raw.strip_prefix("gendb://") {
+        if workspace.is_empty() || workspace.contains("://") {
+            return Err(unsupported("non-local population-callset workspace"));
+        }
+        let workspace = Path::new(workspace);
+        if temp.is_some() && workspace.exists() {
+            crate::genomicsdb_import_native_cli::check_genomicsdb_tmp(temp)?;
+        }
+        let db = getGenomicsDBOptions(
+            reference.to_str().ok_or_else(|| error("Invalid reference path"))?, options,
+        )?;
+        let reader = VariantLocusWalker::initializeDrivingVariants(workspace, db)?;
+        let header = reader.getHeaderForVariants();
+        reader.close()?;
+        header?.getSequenceDictionary().map_err(user)?
+    } else {
+        if raw.contains("://") && !raw.starts_with("file://") {
+            return Err(unsupported("non-local population-callset"));
+        }
+        let mut source = FeatureDataSource::new(raw, tag)?;
+        let dictionary = source.reader.getFileHeader().getSequenceDictionary();
+        source.reader.close().map_err(user)?;
+        dictionary.map_err(user)?
+    };
+    dictionary.as_ref().map(gatk_tool_native::sequences).transpose()
+}
+
+fn execute(args: &JointArguments, temp: Option<&Path>, mut mode: Mode) -> HtsResult<()> {
+    let Action::Genotype(options) = &args.action else {
+        return Err(unsupported("a non-genotype action"));
+    };
+    let inputName = args.get("variant").ok_or_else(|| error("Missing variant input"))?;
+    let workspace = inputName.strip_prefix("gendb://");
+    if workspace.is_some_and(|v| v.is_empty() || v.contains("://"))
+        || (workspace.is_none() && inputName.contains("://") && !inputName.starts_with("file://"))
+    {
+        return Err(unsupported("remote inputs"));
+    }
+    let local = workspace.is_none();
+    let output = args.get("output").ok_or_else(|| error("Missing output"))?;
+    #[cfg(feature = "gkl-bgzf")]
+    let shardSize = crate::sharding_vcf_writer_native::maxVariantsPerShard(
+        args.parsed.get("max-variants-per-shard"),
+    )?;
+    #[cfg(not(feature = "gkl-bgzf"))]
+    let shardSize = 0;
+    let uri;
+    let pathOut = if output.starts_with("file:") {
+        use ruhtsjdk::htsjdk::io::{HtsPath, IOPath};
+        uri = HtsPath::new(output).map_err(error)?;
+        uri.toPath().map_err(error)?
+    } else if output.contains("://") {
+        return Err(unsupported("remote outputs"));
+    } else {
+        Path::new(output)
+    };
+    #[cfg(not(feature = "gkl-bgzf"))]
+    if !pathOut.to_string_lossy().ends_with(".vcf") {
+        return Err(unsupported("the requested variant output format or path"));
+    }
+    let enabled = |name: &str| args.get(name) == Some("true");
+    let somaticInput = enabled("input-is-somatic");
+    let somatic = somaticInput.then_some(crate::genotype_gvcfs_regenotype_native::SomaticThresholds {
+        tlodThreshold: number(args, "tumor-lod-to-emit", 3.5)?,
+        sqThreshold: number(args, "somatic-quality-threshold", 3.0)?,
+        afTolerance: number(args, "allele-fraction-error", 0.001)?,
+    });
+    crate::gatk_annotation_plugin_native::validateJointArguments(&args.parsed)?;
+    let annotationArgs = GenotypeGVCFsAnnotationArgumentCollection::fromParsed(&args.parsed);
+    let (annotations, genotypes) = makeVariantAnnotations(
+        annotationArgs.getUserEnabledAnnotationGroups(),
+        annotationArgs.getUserEnabledAnnotationNames(),
+        annotationArgs.getUserDisabledAnnotationNames(),
+        annotationArgs.getDisableToolDefaultAnnotations(),
+        annotationArgs.getEnableAllAnnotations(),
+        |name| unsupported(name),
+    )?;
+    #[cfg(feature = "gkl-bgzf")]
+    let founders = if validateFounders(args.values("founder-id"), &annotations, genotypes)? {
+        crate::pedigree_annotation_native::PedigreeAnnotation::orderedFounderIds(args.values("founder-id"))?
+    } else {
+        Vec::new()
+    };
+    #[cfg(not(feature = "gkl-bgzf"))]
+    let founders = Vec::new();
+    #[cfg(feature = "gkl-bgzf")]
+    let flowOrder = establishFlowOrder(
+        args.values("flow-order-for-annotations"), &annotations, genotypes,
+    )?;
+    let alleleSpecific = genotypes.asStrandBias || annotations.iter().any(|a| a.isAlleleSpecific());
+    let annotateDiscovered = enabled("annotate-with-num-discovered-alleles");
+    let math = genotypingMath();
+    let af = AlleleFrequencyCalculator::makeCalculator(
+        number(args, "heterozygosity", 0.001)?,
+        number(args, "heterozygosity-stdev", 0.01)?,
+        number(args, "indel-heterozygosity", 1.25e-4)?,
+        options.sample_ploidy,
+        math,
+    );
+    let mut opened = None;
+    let inputs = gatk_tool_native::open_input_headers_with(args, |path| {
+        let reference = ReferenceContext::new(path)?;
+        let dict = sequences(reference.getSequenceDictionary()?)?;
+        opened = Some((path.to_owned(), reference));
+        Ok(dict)
+    })?;
+    if args.read_paths().len() != 0 {
+        crate::read_walker_native::library::initialize_header_arguments(&args.parsed)?;
+    }
+    let (path, mut reference) = opened.ok_or_else(|| error("Missing reference"))?;
+    #[cfg(feature = "gkl-bgzf")]
+    let population = populationDictionary(args, options, &path, temp)?;
+    #[cfg(not(feature = "gkl-bgzf"))]
+    let population: Option<Vec<(String, i32)>> = None;
+    #[cfg(feature = "gkl-bgzf")]
+    let dbsnp = crate::joint_arguments::dbsnp_argument_collection::DbsnpArgumentCollection::new(&args.parsed)?;
+    let walker = if let Some(workspace) = workspace {
+        if temp.is_some() && Path::new(workspace).exists() {
+            crate::genomicsdb_import_native_cli::check_genomicsdb_tmp(temp)?;
+        }
+        let db = getGenomicsDBOptions(
+            path.to_str()
+                .ok_or_else(|| error("Invalid reference path"))?,
+            options,
+        )?;
+        VariantLocusWalker::initializeDrivingVariants(Path::new(workspace), db)?
+    } else {
+        VariantLocusWalker::initializeLocalDrivingVariants(
+            inputName,
+            args.has("intervals") || args.has("exclude-intervals"),
+        )?
+    };
+    let input = walker.getHeaderForVariants()?;
+    let dictionary = input.getSequenceDictionary().map_err(error)?;
+    let driving = dictionary.as_ref().map(sequences).transpose()?;
+    #[cfg(feature = "gkl-bgzf")]
+    let dbsnp_dictionary = dbsnp.getSequenceDictionary()?;
+    #[cfg(not(feature = "gkl-bgzf"))]
+    let dbsnp_dictionary: Option<Vec<(String, i32)>> = None;
+    let features: Vec<_> = population.as_deref().into_iter()
+        .chain(dbsnp_dictionary.as_deref()).chain(driving.as_deref()).collect();
+    inputs.validate_sequence_dictionaries(driving.as_deref(), &features)?;
+    let best = inputs
+        .best_available(driving.as_deref(), &features)
+        .ok_or_else(|| error("Missing sequence dictionary"))?;
+    let specified = args.has("intervals") || args.has("exclude-intervals");
+    let mut intervals = if specified {
+        let dict = dictionary.as_ref().filter(|_| driving.as_deref() == Some(best))
+            .unwrap_or(reference.getSequenceDictionary()?);
+        args.traversal_intervals(dict, false)?
+    } else {
+        Vec::new()
+    };
+    if !specified && mode != Mode::Anywhere {
+        return Err(Failure(1, "Argument -L or -XL was missing: Intervals are required if --variant-output-filtering was specified or if the tool uses interval filtering.".into()));
+    }
+    // onTraversalStart applies the deprecated flag after GATKTool's
+    // missing-interval check, before creating the unfiltered writer.
+    if enabled("only-output-calls-starting-in-intervals") {
+        if args.verbosity != "ERROR" {
+            eprintln!("The --only-output-calls-starting-in-intervals option is deprecated. Please use '--variant-output-filtering STARTS_IN' for an equivalent filtering.");
+        }
+        mode = Mode::StartsIn;
+    }
+    // The output filter sees the resolved intervals even when a traversal
+    // spans the gaps between them. Resolve each input file only once.
+    let spans = if specified && options.merge_input_intervals {
+        Some(JointArguments::spanning_intervals(&intervals)?)
+    } else {
+        None
+    };
+    let forced = args.values("force-output-intervals");
+    if options.include_non_variant_sites && !forced.is_empty() {
+        let message = concat!(
+            "Force output (--force-output-intervals) is incompatible with including non-variants ",
+            "(--include-non-variant-sites and --all-sites).  Use the latter to force genotyping at all sites ",
+            "and the former to force genotyping only at given sites.In both cases, variant sites are genotyped as usual."
+        );
+        return Err(Failure(1, format!("Illegal argument value: {message}")));
+    }
+    let force_present = !forced.is_empty();
+    let forced = if force_present {
+        // Force-output uses the driving dictionary and UNION, ALL, 0
+        // regardless of any -L, -XL or padding on the traversal itself.
+        let specs = forced.iter().map(String::as_str).collect::<Vec<_>>();
+        crate::required_interval_argument_collection::resolveIntervals(
+            &specs, &Default::default(),
+            dictionary.as_ref().unwrap_or(reference.getSequenceDictionary()?),
+        )?
+    } else {
+        Vec::new()
+    };
+    // Like onTraversalStart, build the interval index once and distinguish
+    // no force argument from a supplied file containing zero records.
+    let forceOutputIntervals = if force_present {
+        Some(detector(&forced)?)
+    } else {
+        None
+    };
+    if !specified && (options.include_non_variant_sites || force_present) {
+        for (name, length) in best {
+            intervals.push(SimpleInterval::new(Some(name), 1, *length).map_err(error)?);
+        }
+    }
+    let metadata = command_line::get_default_tool_vcf_header_lines(args, options)?;
+    let combined = options.keep_combined_raw_annotations;
+    let rawAnnotationsToKeep = getAnnotationsToKeep(&annotationArgs)?;
+    #[cfg(feature = "gkl-bgzf")]
+    let overlaps = dbsnp.dbsnp.map(|source| {
+        crate::variant_annotator::VariantOverlapAnnotator::new(&args.parsed, vec![source])
+    }).transpose()?;
+    let header = setupVCFWriterWithDbsnp(
+        &input, &annotations, combined, genotypes, annotateDiscovered, metadata, args.get("dbsnp").is_some(),
+    )?;
+    let mut builder = VariantContextWriterBuilder::new();
+    builder.clearOptions();
+    if shardSize == 0 {
+        use ruhtsjdk::htsjdk::variant::variantcontext::writer::OutputType;
+        builder.setOutputPath(pathOut).map_err(writer_error)?;
+        // GATKVariantContextUtils.createVCFWriter lets HTSJDK select BCF
+        // and block compression. Unrecognized suffixes default to text VCF.
+        // The two common suffixes already determine the type unambiguously.
+        if !output.ends_with(".vcf.gz") && !output.ends_with(".vcf") {
+            match VariantContextWriterBuilder::determineOutputTypeFromFile(pathOut).map_err(writer_error)? {
+                OutputType::UNSPECIFIED => {
+                    if !matches!(args.verbosity, "ERROR" | "OFF") {
+                        let suffix = pathOut.file_name().and_then(|n| n.to_str())
+                            .and_then(|n| n.rsplit_once('.')).map_or("", |(_, ext)| ext);
+                        eprintln!("WARN  GATKVariantContextUtils - Can't determine output variant file format from output file extension \"{suffix}\". Defaulting to VCF.");
+                    }
+                    builder.setOutputFileType(OutputType::VCF).map_err(writer_error)?;
+                }
+                OutputType::VCF_STREAM | OutputType::BCF_STREAM => return Err(unsupported("output streams")),
+                _ => {}
+            }
+        }
+    }
+    if args.get("create-output-variant-index") != Some("false") {
+        let dict = if driving.as_deref() == Some(best) {
+            dictionary
+        } else {
+            Some(reference.getSequenceDictionary()?.clone())
+        };
+        builder
+            .setReferenceDictionary(dict)
+            .setOption(Options::INDEX_ON_THE_FLY);
+    }
+    if enabled("lenient") {
+        builder.setOption(Options::ALLOW_MISSING_FIELDS_IN_HEADER);
+    }
+    if enabled("sites-only-vcf-output") {
+        builder.setOption(Options::DO_NOT_WRITE_GENOTYPES);
+    }
+    builder.setCreateMD5(enabled("create-output-variant-md5"));
+    #[cfg(feature = "gkl-bgzf")]
+    let mut unfiltered = crate::sharding_vcf_writer_native::build(
+        builder, pathOut, shardSize,
+    ).map_err(writer_error)?;
+    #[cfg(not(feature = "gkl-bgzf"))]
+    let mut unfiltered = builder.build().map_err(writer_error)?;
+    let mut filtered;
+    let writer: &mut dyn VariantContextWriter = if mode == Mode::Anywhere {
+        &mut unfiltered
+    } else {
+        if !specified {
+            return Err(error("org.broadinstitute.hellbender.exceptions.GATKException: Cannot call getTraversalParameters() without specifying either intervals to include or exclude."));
+        }
+        filtered = IntervalFilteringVcfWriter::new(
+            &mut unfiltered, &intervals, mode, matches!(args.verbosity, "INFO" | "DEBUG"),
+        )?;
+        &mut filtered
+    };
+    writer.writeHeader(&header).map_err(error)?;
+    let warn = |message: &str| {
+        if args.verbosity != "ERROR" {
+            eprintln!("{message}");
+        }
+    };
+    let mut rng = crate::utils::getRandomGenerator();
+    if somaticInput {
+        warn("Note that the Mutect2 reference confidence mode is in BETA -- the likelihoods model and output format are subject to change in subsequent versions.");
+    }
+    let mut traversal = Traversal {
+        outputHeader: &header,
+        somatic,
+        merger: ReferenceConfidenceVariantContextMerger::new(&input, &annotations)
+            .withSomaticMerge(somaticInput, false),
+        annotationEngine: GermlineAnnotations {
+            founders,
+            reference: &mut reference,
+            #[cfg(feature = "gkl-bgzf")]
+            flow: genotypes.flow,
+            #[cfg(feature = "gkl-bgzf")]
+            flowOrder,
+            #[cfg(feature = "gkl-bgzf")]
+            tandemRepeat: genotypes.tandemRepeat,
+            #[cfg(feature = "gkl-bgzf")]
+            extra: crate::variant_annotator::no_likelihoods::NoLikelihoods::new(genotypes.extra),
+            #[cfg(feature = "gkl-bgzf")]
+            locus: (0, 0),
+            engine: VariantAnnotatorEngine {
+                infoAnnotations: &annotations,
+                keepRawCombinedAnnotations: combined,
+                rawAnnotationsToKeep: &rawAnnotationsToKeep,
+                allowOlderRawKeyValues: enabled("allow-old-rms-mapping-quality-annotation-data"),
+                math,
+                random: &mut rng,
+                warnedInbreedingCoeff: false,
+                warn,
+            },
+            #[cfg(feature = "gkl-bgzf")]
+            overlaps,
+        },
+        gvcfEngine: GenotypeGVCFsEngine::new(
+            af,
+            GenotypingArguments {
+                maxAlternateAlleles: options.max_alternate_alleles,
+                doAlleleSpecificCalcs: alleleSpecific,
+                annotateDiscovered,
+            },
+            options.standard_confidence_for_calling,
+            genotypes.keepSB,
+        ),
+        writer,
+        includeNonVariants: options.include_non_variant_sites,
+        forceOutputIntervals,
+    };
+    // FeatureDataSource.setIntervalsForTraversal treats an empty list as
+    // unrestricted for by-variant iteration. By-locus traversal instead uses
+    // GATKTool.getTraversalIntervals, keeping an explicit empty list empty.
+    let status = traversal.traverse(
+        &walker, spans.as_deref().unwrap_or(&intervals), !local && options.use_bcf_codec,
+        &mut { warn },
+    );
+    #[cfg(feature = "gkl-bgzf")]
+    let status = status.and(traversal.annotationEngine.overlaps.as_mut()
+        .map_or(Ok(()), |resource| resource.close()));
+    let close = writer.close().map_err(|err| {
+        #[cfg(feature = "gkl-bgzf")]
+        if shardSize == 0 {
+            return writer_error(crate::sharding_vcf_writer_native::ShardingVCFWriter::fileError(
+                err, pathOut.display().to_string(), true,
+            ));
+        }
+        writer_error(err)
+    });
+    let close_reference = reference.close();
+    status.and(close).and(close_reference).and(walker.close())
+}
+
+pub(crate) fn genotypingMath() -> Log10Math {
+    Log10Math {
+        exp: math::exp_f64, log10, factorialLog: commons_math::combinatorics::factorial_log,
+        pow10: rupicard_core::picard::fingerprint::haplotype_probabilities_using_log_likelihoods::probability_pow10,
     }
 }

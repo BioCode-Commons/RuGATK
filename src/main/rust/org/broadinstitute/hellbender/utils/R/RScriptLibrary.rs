@@ -1,37 +1,14 @@
 //! R source archives embedded in GATK 4.7.0.0.
 #![allow(non_snake_case)]
 
-use crate::{
-    failure::HtsResult,
-    process_controller_base::{gatk, ioReason},
-};
-use std::{
-    fs::{self, OpenOptions},
-    io::{self, Write},
-    path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
-};
+use crate::failure::HtsResult;
+use crate::resource::{tempDirectory, Resource};
+pub use crate::resource::ResourceFile as LibraryFile;
+use std::path::Path;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RScriptLibrary {
     GSALIB,
-}
-
-/// Keep the archive alive through Rscript execution. The owning scope
-/// removes it on return, including errors, in place of Java deleteOnExit.
-#[derive(Debug)]
-pub struct LibraryFile(PathBuf);
-
-impl AsRef<Path> for LibraryFile {
-    fn as_ref(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for LibraryFile {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
 }
 
 impl RScriptLibrary {
@@ -49,21 +26,8 @@ impl RScriptLibrary {
         }
     }
 
-    fn getResourceContents(self) -> &'static [u8] {
-        match self {
-            Self::GSALIB => include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/src/main/resources/org/broadinstitute/hellbender/utils/R/gsalib.tar.gz"
-            )),
-        }
-    }
-
     pub fn writeTemp(self) -> HtsResult<LibraryFile> {
-        #[cfg(target_os = "linux")]
-        let tmp = PathBuf::from("/tmp");
-        #[cfg(not(target_os = "linux"))]
-        let tmp = std::env::temp_dir();
-        self.writeTempInDirectory(&tmp)
+        self.writeTempInDirectory(&tempDirectory())
     }
 
     pub fn writeTempInDirectory(self, targetDir: &Path) -> HtsResult<LibraryFile> {
@@ -78,31 +42,12 @@ impl RScriptLibrary {
     }
 
     fn writeArchive(self, targetDir: &Path, prefix: &str, suffix: &str) -> HtsResult<LibraryFile> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let mut options = OpenOptions::new();
-        options.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        loop {
-            let nonce = (u64::from(std::process::id()) << 32) | NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = targetDir.join(format!("{prefix}{nonce}{suffix}"));
-            let mut file = match options.open(&path) {
-                Ok(file) => file,
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(gatk(format!("Cannot create temp file: {}", ioReason(&error)))),
-            };
-            let archive = LibraryFile(path);
-            file.write_all(self.getResourceContents()).map_err(|_| {
-                gatk(format!(
-                    "Unable to copy resource '{}' to '{}'",
-                    self.getResourcePath(),
-                    archive.0.display()
-                ))
-            })?;
-            return Ok(archive);
-        }
+        let archive = Resource::new(
+            self.getResourcePath(),
+            Some("org.broadinstitute.hellbender.utils.R.RScriptLibrary"),
+        );
+        LibraryFile::write(
+            targetDir, prefix, suffix, archive.getPath(), archive.getResourceContentsAsStream()?,
+        )
     }
 }

@@ -7,41 +7,20 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus};
 
-// Keep upstream spacing, including trailing blanks, for the wrapper's own help.
-const HELP: &str = concat!(
-    "\n Usage template for all tools (uses --spark-runner LOCAL when used with a Spark tool)\n",
-    "    gatk AnyTool toolArgs\n",
-    "\n Usage template for Spark tools (will NOT work on non-Spark tools)\n",
-    "    gatk SparkTool toolArgs  [ -- --spark-runner <LOCAL | SPARK | GCS> sparkArgs ]\n",
-    "\n Getting help\n",
-    "    gatk --list       Print the list of available tools\n",
-    "\n    gatk Tool --help  Print help on a particular tool\n",
-    "\n Configuration File Specification\n",
-    "     --gatk-config-file                PATH/TO/GATK/PROPERTIES/FILE\n",
-    "\n gatk forwards commands to GATK and adds some sugar for submitting spark jobs\n",
-    "\n   --spark-runner <target>    controls how spark tools are run\n",
-    "     valid targets are:\n",
-    "     LOCAL:      run using the in-memory spark runner\n",
-    "     SPARK:      run using spark-submit on an existing cluster \n",
-    "                 --spark-master must be specified\n",
-    "                 --spark-submit-command may be specified to control the Spark submit command\n",
-    "                 arguments to spark-submit may optionally be specified after -- \n",
-    "     GCS:        run using Google cloud dataproc\n",
-    "                 commands after the -- will be passed to dataproc\n",
-    "                 --cluster <your-cluster> must be specified after the --\n",
-    "                 spark properties and some common spark-submit parameters will be translated \n",
-    "                 to dataproc equivalents\n",
-    "\n   --dry-run      may be specified to output the generated command line without running it\n",
-    "   --java-options 'OPTION1[ OPTION2=Y ... ]'   optional - pass the given string of options to the \n",
-    "                 java JVM at runtime.  \n",
-    "                 Java options MUST be passed inside a single string with space-separated values.\n",
-    "\n   --debug-port <number> sets up a Java VM debug agent to listen to debugger connections on a\n",
-    "                         particular port number. This in turn will add the necessary java VM arguments\n",
-    "                         so that you don't need to explicitly indicate these using --java-options.\n",
-    "   --debug-suspend       sets the Java VM debug agent up so that the run get immediatelly suspended\n",
-    "                         waiting for a debugger to connect. By default the port number is 5005 but\n",
-    "                         can be customized using --debug-port\n",
-);
+const HELP: &str = "
+Usage
+    gatk AnyTool toolArgs
+    gatk --list
+    gatk Tool --help
+
+Launcher options
+    --dry-run               Print the command without running it
+    --spark-runner LOCAL    Use the local runner for Spark tools
+
+Tool options
+    --gatk-config-file PATH
+    gatk SparkTool toolArgs -- --spark-master 'local[4]'
+";
 
 fn takeFlag(args: &mut Vec<OsString>, name: &str) -> bool {
     if let Some(i) = args.iter().position(|a| a == name) {
@@ -74,14 +53,22 @@ fn getSplitArgs(args: &mut Vec<OsString>) -> Result<Vec<OsString>, String> {
 }
 
 fn launcherArguments(args: &mut Vec<OsString>) -> Result<bool, String> {
+    for arg in args.iter() {
+        let name = arg
+            .as_encoded_bytes()
+            .split(|&b| b == b'=')
+            .next()
+            .unwrap_or_default();
+        if let Ok(name @ ("--java-options" | "--debug-port" | "--debug-suspend")) =
+            std::str::from_utf8(name)
+        {
+            return Err(format!("Unsupported launcher option: {name}"));
+        }
+    }
     if args.len() == 1 && args[0] == "--list" {
         args[0] = "--help".into();
     }
-    // The order matters when flags are repeated or a value itself looks like a flag.
     let dryRun = takeFlag(args, "--dry-run");
-    let debugPort = takeValueForArgument(args, "--debug-port")?;
-    let debugSuspend = takeFlag(args, "--debug-suspend");
-    let javaOptions = takeValueForArgument(args, "--java-options")?;
     let sparkRunner = takeValueForArgument(args, "--spark-runner")?;
     let sparkSubmitCommand = takeValueForArgument(args, "--spark-submit-command")?;
     let mut sparkArgs = getSplitArgs(args)?;
@@ -93,12 +80,17 @@ fn launcherArguments(args: &mut Vec<OsString>) -> Result<bool, String> {
         || sparkSubmitCommand.is_some()
         || !sparkArgs.is_empty()
     {
-        return Err("Spark is unavailable with the jvm-free backend".into());
-    }
-    if javaOptions.is_some() || debugPort.is_some() || debugSuspend {
-        return Err("JVM options are unavailable with the jvm-free backend".into());
+        return Err("Only local Spark execution is supported".into());
     }
     Ok(dryRun)
+}
+
+fn nativeProgram(launcher: &Path) -> PathBuf {
+    if let Some(program) = env::var_os("RUGATK_BIN") {
+        return PathBuf::from(program);
+    }
+    let name = format!("gatk-rs{}", env::consts::EXE_SUFFIX);
+    launcher.with_file_name(name)
 }
 
 // Resolve bare overrides before checking identity, including PATH aliases.
@@ -151,7 +143,11 @@ fn checkExecutable(launcher: &Path, target: &Path) -> io::Result<()> {
     if same {
         return Err(io::Error::other("RUGATK_BIN points to the gatk launcher itself"));
     }
-    if matches!(target.file_stem().and_then(OsStr::to_str), Some("java" | "javaw")) {
+    if target
+        .file_stem()
+        .and_then(OsStr::to_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("java") || s.eq_ignore_ascii_case("javaw"))
+    {
         return Err(io::Error::other("RUGATK_BIN must name the native gatk-rs executable"));
     }
     // Reject script wrappers before exec. On Linux an unrecognised text file
@@ -216,6 +212,7 @@ fn runCommand(
     let status = Command::new(target)
         .args(args)
         .env("SUPPRESS_GCLOUD_CREDS_WARNING", "true")
+        // Prevent a stale pre-migration binary from starting its compatibility runtime.
         .env("RUGATK_BACKEND", "jvm-free")
         .env_remove("RUGATK_LAUNCHER_JVM_OPTIONS")
         .status()?;
@@ -229,8 +226,7 @@ fn runGATK(mut args: Vec<OsString>) -> Result<ExitCode, String> {
     }
     let dryRun = launcherArguments(&mut args)?;
     let launcher = env::current_exe().map_err(|e| e.to_string())?;
-    let program = env::var_os("RUGATK_BIN").map(PathBuf::from)
-        .unwrap_or_else(|| launcher.with_file_name(format!("gatk-rs{}", env::consts::EXE_SUFFIX)));
+    let program = nativeProgram(&launcher);
     runCommand(&launcher, &program, &args, dryRun).map_err(|e| {
         let cause = if let Some(n) = e.raw_os_error() {
             let text = e.to_string();
@@ -239,13 +235,13 @@ fn runGATK(mut args: Vec<OsString>) -> Result<ExitCode, String> {
         } else {
             e.to_string()
         };
-        format!("Could not start the JVM-free RuGATK executable: {cause}")
+        format!("Could not start the native RuGATK executable: {cause}")
     })
 }
 
 fn main() -> ExitCode {
-    if env::var_os("RUGATK_BACKEND").is_some_and(|v| v != "jvm-free") {
-        eprintln!("This standalone gatk launcher requires RUGATK_BACKEND=jvm-free or no backend override");
+    if env::var_os("RUGATK_BACKEND").is_some_and(|v| v != "rust" && v != "jvm-free") {
+        eprintln!("Backend selection is unavailable. Unset RUGATK_BACKEND.");
         return ExitCode::FAILURE;
     }
     match runGATK(env::args_os().skip(1).collect()) {

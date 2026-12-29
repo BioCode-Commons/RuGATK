@@ -1,20 +1,3 @@
-#[cfg(feature = "htsjdk-jni")]
-use crate::{reference_types::HtsResult, sam_record_read::ReadData};
-
-#[cfg(feature = "htsjdk-jni")]
-pub(crate) fn test(read: &mut ReadData) -> HtsResult<bool> {
-    // MarkDuplicatesSparkUtils.OPTICAL_DUPLICATE_TOTAL_ATTRIBUTE_NAME.
-    use crate::java_stack_trace::{AtJavaSite, Site};
-    Ok(read
-        .getAttributeAsInteger("OD")
-        .at_pending(read.env, Site::new(
-            "org.broadinstitute.hellbender.engine.filters.NotOpticalDuplicateReadFilter",
-            "test", "NotOpticalDuplicateReadFilter.java", 19,
-        ))?
-        .is_none_or(|value| value == 0))
-}
-
-#[cfg(feature = "jvm-free")]
 pub(crate) fn test_native(
     read: &ruhtsjdk::htsjdk::samtools::SAMRecord,
 ) -> crate::failure::HtsResult<bool> {

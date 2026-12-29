@@ -1,61 +1,56 @@
-//! First occurrence order with HTSJDK Allele equality.
+//! Insertion-order list with the original HTSJDK equality and reference status.
 #![allow(non_snake_case)]
+
 use crate::{
-    allele_list::{invalid, AlleleList},
-    instance_method::invoke,
-    reference_types::HtsResult,
-};
-use jni::{
-    objects::{GlobalRef, JObject},
-    JNIEnv,
+    allele_list::{invalid, AlleleList, AlleleRef},
+    failure::{Failure, HtsResult},
+    indexed_set::InlineIndexedSet,
+    sample_list::{SampleListError, NULL_OBJECT},
 };
 
-#[derive(Default)]
 pub struct IndexedAlleleList {
-    alleles: Vec<GlobalRef>,
+    alleles: InlineIndexedSet<AlleleRef>,
 }
+
+fn invalidInput(error: SampleListError) -> Failure {
+    match error {
+        SampleListError::IllegalArgumentException(message) => invalid(message),
+        _ => unreachable!("indexed set validation uses IllegalArgumentException"),
+    }
+}
+
 impl IndexedAlleleList {
     pub fn new() -> Self {
-        Self::default()
+        Self { alleles: InlineIndexedSet::new(0).expect("zero is a valid capacity") }
     }
-    pub fn fromArray(env: &mut JNIEnv, values: &[GlobalRef]) -> HtsResult<Self> {
-        let mut result = Self::new();
-        for a in values {
-            if a.as_obj().is_null() {
-                return Err(invalid(format!(
-                    "null element not allowed: index == {}",
-                    result.numberOfAlleles()
-                )));
-            }
-            if !result.containsAllele(env, a.as_obj())? {
-                result.alleles.push(a.clone());
-            }
-        }
-        Ok(result)
+
+    pub fn fromArray(alleles: Option<&[Option<AlleleRef>]>) -> HtsResult<Self> {
+        Ok(Self { alleles: InlineIndexedSet::fromArray(alleles).map_err(invalidInput)? })
     }
-    pub fn fromCollection(env: &mut JNIEnv, alleles: &JObject) -> HtsResult<Self> {
-        if alleles.is_null() {
-            return Err(invalid("input values cannot be null"));
-        }
-        env.with_local_frame(8, |env| -> HtsResult<Self> {
-            let it = invoke!(env, alleles, "iterator", "()Ljava/util/Iterator;", &[])?.l()?;
-            let mut result = Self::new();
-            while invoke!(env, &it, "hasNext", "()Z", &[])?.z()? {
-                let a = invoke!(env, &it, "next", "()Ljava/lang/Object;", &[])?.l()?;
-                let a = env.auto_local(a);
-                if a.is_null() {
-                    return Err(invalid("values can't contain nulls"));
-                }
-                if !result.containsAllele(env, &a)? {
-                    result.alleles.push(env.new_global_ref(&*a)?);
-                }
-            }
-            Ok(result)
-        })
+
+    pub fn fromCollection(alleles: Option<&[Option<AlleleRef>]>) -> HtsResult<Self> {
+        Ok(Self { alleles: InlineIndexedSet::fromCollection(alleles).map_err(invalidInput)? })
+    }
+
+    pub fn indexOfAlleleChecked(&self, allele: Option<&AlleleRef>) -> HtsResult<i32> {
+        self.indexOfAllele(allele.ok_or_else(|| invalid(NULL_OBJECT))?)
     }
 }
+
+impl Default for IndexedAlleleList {
+    fn default() -> Self { Self::new() }
+}
+
 impl AlleleList for IndexedAlleleList {
-    fn asListOfAlleles(&self) -> &[GlobalRef] {
-        &self.alleles
+    fn asListOfAlleles(&self) -> &[AlleleRef] {
+        self.alleles.asList()
+    }
+
+    fn indexOfAllele(&self, allele: &AlleleRef) -> HtsResult<i32> {
+        self.alleles.indexOf(Some(allele)).map_err(invalidInput)
+    }
+
+    fn getAllele(&self, index: i32) -> HtsResult<&AlleleRef> {
+        self.alleles.get(index).map_err(invalidInput)
     }
 }

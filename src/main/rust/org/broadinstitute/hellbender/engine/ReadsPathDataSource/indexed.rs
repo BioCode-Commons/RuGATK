@@ -13,17 +13,97 @@ use crate::{
 use ruhtsjdk::htsjdk::{
     io::{HtsPath, IOPath},
     samtools::{
-        FactorySamReader, QueryInterval, SAMFileHeader, SAMRecord, SAMSequenceDictionary,
-        SamInputResource, SamReadIterator, SamReader, SamReaderFactory, SamReaderFactoryOption,
+        FactorySamReader, SAMFileHeader, SAMRecord, SAMSequenceDictionary,
+        SamInputResource, SamReader, SamReaderFactory, SamReaderFactoryOption,
         util::IOUtil, BAMIndexError, BAMFileReaderError, SamReaderError, ValidationStringency,
     },
 };
 use std::{ops::ControlFlow, path::{Path, PathBuf}, sync::Arc};
 
-#[path = "../../utils/iterators/SamReaderQueryingIterator/indexed.rs"]
+#[path = "../../utils/iterators/SamReaderQueryingIterator.rs"]
 pub mod sam_reader_querying_iterator_native;
-#[path = "../../utils/iterators/ReadFilteringIterator/native.rs"]
+#[path = "../../utils/iterators/SAMRecordToReadIterator.rs"]
+pub mod sam_record_to_read_iterator;
+#[path = "../../utils/iterators/ReadFilteringIterator.rs"]
 pub mod read_filtering_iterator_native;
+
+use sam_reader_querying_iterator_native::{
+    convertSimpleIntervalToQueryInterval, prepareMappedIntervals,
+};
+pub use sam_record_to_read_iterator::SAMRecordToReadIterator as Reads;
+
+/// ReadsPathDataSource wraps the path's readability check before opening
+/// the format reader. An existing directory is not a malformed SAM file.
+pub(crate) fn require_readable(path: &Path) -> HtsResult<()> {
+    IOUtil::assertFileIsReadable(path).map_err(|err| Failure(
+        2, format!("Couldn't read file. Error was: {} with exception: {err}", path.display()),
+    ))
+}
+
+// FileInputStream and NIO use different exception classes and messages
+// for the same lookup failure. Preserve the original operation's errno.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IndexLookupFailure {
+    Missing,
+    NonDirectory,
+    NameTooLong,
+    LinkLoop,
+}
+
+impl IndexLookupFailure {
+    fn from_io(error: &std::io::Error) -> Option<Self> {
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+        match error.kind() {
+            NotFound => Some(Self::Missing),
+            NotADirectory => Some(Self::NonDirectory),
+            // Linux x86-64 and arm64 use ENAMETOOLONG=36 and ELOOP=40.
+            #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+            _ => match error.raw_os_error() {
+                Some(36) => Some(Self::NameTooLong),
+                Some(40) => Some(Self::LinkLoop),
+                _ => None,
+            },
+            #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+            _ => None,
+        }
+    }
+
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Missing => "No such file or directory",
+            Self::NonDirectory => "Not a directory",
+            Self::NameTooLong => "File name too long",
+            Self::LinkLoop => "Too many levels of symbolic links",
+        }
+    }
+}
+
+/// Consult metadata only after the reader has attempted to open the source.
+fn unavailableIndex(index: &Path) -> Option<IndexLookupFailure> {
+    IndexLookupFailure::from_io(&index.metadata().err()?)
+}
+
+pub(crate) fn explicitCramIndexCause(
+    index: &Path,
+    error: &ruhtsjdk::htsjdk::samtools::SamReaderFactoryError,
+) -> Option<String> {
+    use ruhtsjdk::htsjdk::samtools::SamReaderFactoryError;
+    let SamReaderFactoryError::Reader(SamReaderError::Io(io)) = error else { return None };
+    let failure = IndexLookupFailure::from_io(io)?;
+    // Do not attribute an error opening the source to a valid index.
+    if unavailableIndex(index) != Some(failure) { return None; }
+    Some(format!("java.io.FileNotFoundException: {} ({})", index.display(), failure.reason()))
+}
+
+/// BAM opens the index lazily. File.lastModified() returns zero for
+/// either lookup failure, so an unbounded read can still succeed.
+pub(crate) fn warnUnavailableBamIndex(path: &Path, index: &Path) -> bool {
+    if unavailableIndex(index).is_none() { return false; }
+    if let (Ok(idx), Ok(bam)) = (std::path::absolute(index), std::path::absolute(path)) {
+        eprintln!("WARNING: BAM index file {} is older than BAM {}", idx.display(), bam.display());
+    }
+    true
+}
 
 pub struct IndexedBam {
     reader: FactorySamReader<'static>,
@@ -33,37 +113,6 @@ pub struct IndexedBam {
     traverseUnmapped: bool,
     closed: bool,
     preserveReaderExceptions: bool,
-}
-
-pub struct Reads<'a> {
-    inner: SamReadIterator<'a>,
-    preserveReaderExceptions: bool,
-}
-
-impl<'a> Reads<'a> {
-    fn open(
-        result: Result<SamReadIterator<'a>, SamReaderError>,
-        preserveReaderExceptions: bool,
-    ) -> HtsResult<Self> {
-        let inner = result.map_err(|err| {
-            if preserveReaderExceptions { crate::queryname_sam::reader_error(err) } else { user(err) }
-        })?;
-        Ok(Self { inner, preserveReaderExceptions })
-    }
-}
-
-impl Iterator for Reads<'_> {
-    type Item = HtsResult<SAMRecord>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next().map(|read| read.map_err(|err| {
-            if self.preserveReaderExceptions {
-                crate::queryname_sam::reader_error(err)
-            } else {
-                Failure(3, err.to_string())
-            }
-        }))
-    }
 }
 
 impl IndexedBam {
@@ -88,8 +137,14 @@ impl IndexedBam {
         index: Option<&str>,
         options: Option<(Option<&Path>, Option<ValidationStringency>, bool)>,
     ) -> HtsResult<Self> {
+        let index = index.map(HtsPath::new).transpose().map_err(user)?;
+        if options.is_some_and(|(reference, _, _)| reference.is_none()) && source.isCram() {
+            return Err(user("A reference file is required when using CRAM files.  A reference is specified with the -R command line argument."));
+        }
+        let path = source.toPath().map_err(crate::gatk_path::inputPathFailure)?;
+        let index = index.as_ref().map(IOPath::toPath).transpose()
+            .map_err(crate::gatk_path::inputPathFailure)?;
         let (reader, missingIndex) = Self::openReader(source, index, options)?;
-        let path = source.toPath().map_err(user)?;
         Ok(Self {
             reader,
             intervalsForTraversal: Vec::new(),
@@ -105,30 +160,15 @@ impl IndexedBam {
     // Merged queries retain each index path in ReadsPathDataSource instead.
     pub(crate) fn openReader(
         source: &HtsPath,
-        index: Option<&str>,
+        index: Option<&Path>,
         options: Option<(Option<&Path>, Option<ValidationStringency>, bool)>,
     ) -> HtsResult<(FactorySamReader<'static>, Option<PathBuf>)> {
         let preserveReaderExceptions = options.is_some();
         let (reference, stringency, cacheIndex) =
             options.unwrap_or((None, Some(ValidationStringency::SILENT), true));
         let cram = source.isCram();
-        if preserveReaderExceptions && cram && reference.is_none() {
-            return Err(user("A reference file is required when using CRAM files.  A reference is specified with the -R command line argument."));
-        }
-        let path = source.toPath().map_err(user)?;
-        if preserveReaderExceptions {
-            // ReadsPathDataSource translates only the input readability check
-            // to CouldNotReadInputFile. Reader exceptions keep their type.
-            IOUtil::assertFileIsReadable(path).map_err(|err| user(format!(
-                "Couldn't read file. Error was: {} with exception: {err}", path.display(),
-            )))?;
-        } else if !path.exists() {
-            let input = source.getRawInputString();
-            return Err(user(format!(
-                "Couldn't read file. Error was: {input} with exception: Cannot read non-existent file: {}",
-                source.getURIString()
-            )));
-        }
+        let path = source.toPath().map_err(crate::gatk_path::inputPathFailure)?;
+        require_readable(path)?;
         if !preserveReaderExceptions && !path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("bam"))
@@ -156,28 +196,21 @@ impl IndexedBam {
         let mut missingIndex = None;
         let reader = if let Some(index) = index {
             let mut resource = SamInputResource::ofPath(path);
-            let index = HtsPath::new(index).map_err(user)?;
-            let index = index.toPath().map_err(user)?;
             resource.indexPath(index);
             let opened = factory.openResource(resource);
             // HTSJDK opens an explicit CRAI immediately. Preserve the IO
             // cause only on an actual open failure, before output creation.
-            if cram && matches!(&opened, Err(ruhtsjdk::htsjdk::samtools::SamReaderFactoryError::Reader(
-                SamReaderError::Io(error))) if error.kind() == std::io::ErrorKind::NotFound)
-                && matches!(index.try_exists(), Ok(false))
-            {
-                let cause = format!("java.io.FileNotFoundException: {} (No such file or directory)", index.display());
-                return Err(crate::queryname_sam::exception(
-                    "htsjdk.samtools.util.RuntimeIOException", format!("{cause}\nCaused by: {cause}"),
-                ));
+            if cram {
+                if let Some(cause) = opened.as_ref().err().and_then(|e| explicitCramIndexCause(index, e)) {
+                    return Err(crate::queryname_sam::exception(
+                        "htsjdk.samtools.util.RuntimeIOException", format!("{cause}\nCaused by: {cause}"),
+                    ));
+                }
             }
             // An explicit BAI is opened lazily. A missing path can still
             // permit an empty traversal, just as File.lastModified() == 0.
-            if preserveReaderExceptions && source.isBam() && opened.is_ok() && index.try_exists().is_ok_and(|v| !v) {
+            if preserveReaderExceptions && source.isBam() && opened.is_ok() && warnUnavailableBamIndex(path, index) {
                 missingIndex = Some(index.to_owned());
-                if let (Ok(idx), Ok(bam)) = (std::path::absolute(index), std::path::absolute(path)) {
-                    eprintln!("WARNING: BAM index file {} is older than BAM {}", idx.display(), bam.display());
-                }
             }
             opened
         } else {
@@ -226,39 +259,16 @@ impl IndexedBam {
         Ok(())
     }
 
-    #[cfg(all(feature = "bwa-index", feature = "gkl-bgzf", not(feature = "htsjdk-jni"), target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(feature = "bwa-index", feature = "gkl-bgzf", target_os = "linux", target_arch = "x86_64"))]
     pub(crate) fn queryWithReadAhead(
         &mut self, interval: &SimpleInterval,
     ) -> HtsResult<sam_reader_querying_iterator_native::SamReaderQueryingIterator<'_>> {
         sam_reader_querying_iterator_native::SamReaderQueryingIterator::fromQuery(self.query(interval)?)
     }
 
-    fn convertSimpleIntervalToQueryInterval(
-        dictionary: &SAMSequenceDictionary,
-        interval: &SimpleInterval,
-    ) -> HtsResult<QueryInterval> {
-        let name = interval.getContig();
-        let index = dictionary.getSequenceIndex(name);
-        if index == -1 {
-            return Err(user(format!("Contig {name} not present in reads sequence dictionary")));
-        }
-        QueryInterval::new(index, interval.getStart(), interval.getEnd()).map_err(user)
-    }
-
-    fn prepareQueryIntervals<'a>(
-        dictionary: &SAMSequenceDictionary,
-        intervals: impl ExactSizeIterator<Item = &'a SimpleInterval>,
-    ) -> HtsResult<Vec<QueryInterval>> {
-        let mut raw = Vec::with_capacity(intervals.len());
-        for interval in intervals {
-            raw.push(Self::convertSimpleIntervalToQueryInterval(dictionary, interval)?);
-        }
-        Ok(QueryInterval::optimizeIntervals(&mut raw))
-    }
-
     pub(crate) fn queryIntervals(&mut self, intervals: &[&SimpleInterval]) -> HtsResult<Reads<'_>> {
         self.requireIndex()?;
-        let query = Self::prepareQueryIntervals(self.getSequenceDictionary()?, intervals.iter().copied())?;
+        let query = prepareMappedIntervals(self.getSequenceDictionary()?, intervals.iter().copied())?;
         Reads::open(self.reader.queryOverlapping(&query), self.preserveReaderExceptions)
     }
 }
@@ -268,7 +278,7 @@ impl GATKDataSource<SAMRecord> for IndexedBam {
 
     fn query(&mut self, interval: &SimpleInterval) -> HtsResult<Reads<'_>> {
         self.requireIndex()?;
-        let region = Self::convertSimpleIntervalToQueryInterval(self.getSequenceDictionary()?, interval)?;
+        let region = convertSimpleIntervalToQueryInterval(self.getSequenceDictionary()?, interval)?;
         let rows = self.reader.queryOverlapping(&[region]);
         if let (Some(index), Err(error)) = (&self.missingIndex, &rows) {
             if let Some(failure) = missingIndexError(index, error) {
@@ -291,8 +301,10 @@ impl GATKDataSource<SAMRecord> for IndexedBam {
                 }
             }
         } else {
+            // Keep the two passes separate here: a visitor can break on the
+            // last mapped record before an unmapped query is opened.
             if !self.intervalsForTraversal.is_empty() {
-                let intervals = Self::prepareQueryIntervals(
+                let intervals = prepareMappedIntervals(
                     self.getSequenceDictionary()?,
                     self.intervalsForTraversal.iter(),
                 )?;
@@ -375,18 +387,42 @@ impl ReadsDataSource for IndexedBam {
     }
 }
 
-
 /// Keep the original failure priority. A missing index need not be opened
 /// at all on an empty traversal, and a format error can precede I/O.
 pub(crate) fn missingIndexError(index: &std::path::Path, error: &SamReaderError) -> Option<Failure> {
-    let cause = match error {
+    let (cause, fromIndex) = match error {
+        // Both BAI cache modes use HTSJDK's memory-mapped file buffer.
+        // Linux rejects mapping a directory with ENODEV. The positional
+        // reader instead encounters EISDIR at the first read of the magic.
+        #[cfg(target_os = "linux")]
         SamReaderError::Bam(BAMFileReaderError::Index(BAMIndexError::Io(cause)))
-        | SamReaderError::Index(BAMIndexError::Io(cause))
-        | SamReaderError::Bam(BAMFileReaderError::Io(cause))
-        | SamReaderError::Io(cause) => cause,
+            if cause.kind() == std::io::ErrorKind::IsADirectory
+                && index.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("bai")) =>
+        {
+            return Some(crate::queryname_sam::exception(
+                error.className(), "No such device\nCaused by: java.io.IOException: No such device",
+            ));
+        }
+        SamReaderError::Bam(BAMFileReaderError::Index(BAMIndexError::Io(cause)))
+        | SamReaderError::Index(BAMIndexError::Io(cause)) => (cause, true),
+        SamReaderError::Bam(BAMFileReaderError::Io(cause))
+        | SamReaderError::Io(cause) => (cause, false),
         _ => return None,
     };
-    (cause.kind() == std::io::ErrorKind::NotFound).then(|| crate::queryname_sam::exception(
-        error.className(), format!("{0}\nCaused by: java.nio.file.NoSuchFileException: {0}", index.display()),
+    let failure = IndexLookupFailure::from_io(cause)?;
+    // An unqualified I/O failure can also come from the reads file.
+    // A typed index error already identifies the failing operation.
+    if !fromIndex && unavailableIndex(index) != Some(failure) {
+        return None;
+    }
+    let (class, message) = match failure {
+        IndexLookupFailure::Missing => ("NoSuchFileException", index.display().to_string()),
+        IndexLookupFailure::LinkLoop => ("FileSystemException", format!(
+            "{}: {} or unable to access attributes of symbolic link", index.display(), failure.reason(),
+        )),
+        _ => ("FileSystemException", format!("{}: {}", index.display(), failure.reason())),
+    };
+    Some(crate::queryname_sam::exception(
+        error.className(), format!("{message}\nCaused by: java.nio.file.{class}: {message}"),
     ))
 }

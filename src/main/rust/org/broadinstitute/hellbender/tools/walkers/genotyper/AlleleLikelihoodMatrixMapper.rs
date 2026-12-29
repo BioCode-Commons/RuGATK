@@ -21,9 +21,6 @@ impl<'a> AlleleLikelihoodMatrixMapper<'a> {
         'r: 'm,
     {
         rows.clear();
-        #[cfg(feature = "htsjdk-jni")]
-        let width = original.evidence.len();
-        #[cfg(feature = "jvm-free")]
         let width = original.evidenceCount;
         let active = |row: &'r Vec<f64>| {
             row.get(..width)

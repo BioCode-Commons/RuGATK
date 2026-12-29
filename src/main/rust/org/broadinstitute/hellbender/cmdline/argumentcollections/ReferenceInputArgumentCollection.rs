@@ -1,32 +1,29 @@
-//! Reference input getters shared by the optional and required argument collections.
+//! Shared reference argument accessors. The decoded URI path and the
+//! provider's file-system path can differ, especially for relative paths.
 #![allow(non_snake_case)]
-use crate::reference_types::HtsResult;
-use jni::{
-    objects::{JObject, JString},
-    JNIEnv,
-};
+use crate::failure::HtsResult;
+use ruhtsjdk::htsjdk::io::{HtsPath, IOPath};
+use std::path::Path;
 
 pub trait ReferenceInputArgumentCollection {
-    fn getReferenceSpecifier(&self) -> Option<&JObject<'static>>;
+    fn getReferenceSpecifier(&self) -> Option<&HtsPath>;
 
-    fn getReferenceFileName<'j>(&self, env: &mut JNIEnv<'j>) -> HtsResult<Option<JString<'j>>> {
-        let Some(specifier) = self.getReferenceSpecifier() else {
-            return Ok(None);
-        };
-        let uri = env
-            .call_method(specifier, "getURI", "()Ljava/net/URI;", &[])?
-            .l()?;
-        let name = env
-            .call_method(uri, "getPath", "()Ljava/lang/String;", &[])?
-            .l()?;
-        Ok((!name.is_null()).then(|| JString::from(name)))
+    fn getReferenceFileName(&self) -> Option<&str> {
+        self.getReferenceSpecifier().and_then(IOPath::getURIPath)
     }
 
-    fn getReferencePath<'j>(&self, env: &mut JNIEnv<'j>) -> HtsResult<Option<JObject<'j>>> {
-        use crate::java_stack_trace::{AtJavaSite, Site};
-        self.getReferenceSpecifier().map(|path| crate::gatk_path::toPath(env, path).at(env, Site::new(
-            "org.broadinstitute.hellbender.cmdline.argumentcollections.ReferenceInputArgumentCollection",
-            "getReferencePath", "ReferenceInputArgumentCollection.java", 36
-        ))).transpose()
+    fn getReferencePath(&self) -> HtsResult<Option<&Path>> {
+        self.getReferenceSpecifier()
+            .map(IOPath::toPath)
+            .transpose()
+            .map_err(crate::gatk_path::inputPathFailure)
     }
+}
+
+pub(crate) fn referenceSpecifier(raw: Option<&str>) -> HtsResult<Option<HtsPath>> {
+    // The caller has already applied its tagged-argument and null rules.
+    // Leave toPath until after the tool's startup checks.
+    raw.map(|value| HtsPath::new(value)
+        .map_err(|_| crate::gatk_path::argumentFailure("reference", value)))
+        .transpose()
 }

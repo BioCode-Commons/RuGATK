@@ -1,10 +1,6 @@
 //! Repeat counts at read boundaries used by DRAGstr PairHMM scoring.
 #![allow(non_snake_case)]
 use crate::failure::{Failure, HtsResult};
-#[cfg(feature = "htsjdk-jni")]
-use crate::pairhmm_input_score_imputator::PairHMMRead;
-#[cfg(feature = "htsjdk-jni")]
-use jni::JNIEnv;
 
 pub struct DragstrReadSTRAnalyzer {
     repeatsByPeriodAndPosition: Vec<Vec<i32>>,
@@ -18,15 +14,6 @@ fn outside() -> Failure {
 }
 
 impl DragstrReadSTRAnalyzer {
-    #[cfg(feature = "htsjdk-jni")]
-    pub fn ofRead(read: &mut PairHMMRead<'_, '_>, maxPeriod: i32) -> HtsResult<Self> {
-        let bases = read.0.getBasesNoCopy()?;
-        Self::of(read.0.env, &bases, maxPeriod)
-    }
-    #[cfg(feature = "htsjdk-jni")]
-    pub fn of(_env: &mut JNIEnv, bases: &[u8], maxPeriod: i32) -> HtsResult<Self> {
-        Self::ofBases(bases, maxPeriod)
-    }
     pub fn ofBases(bases: &[u8], maxPeriod: i32) -> HtsResult<Self> {
         if maxPeriod <= 0 {
             return Err(Failure(

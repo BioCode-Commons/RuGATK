@@ -16,17 +16,17 @@ use ruhtsjdk::htsjdk::variant::variantcontext::{
 };
 use rupicard_jdk::java::lang::{integer, j_str::JStr};
 
-struct Projection {
+pub(super) struct Projection {
     ploidy: i32,
     expected: usize,
-    indices: Vec<i32>,
+    pub(super) indices: Vec<i32>,
 }
 
 fn error(e: impl ToString) -> Failure {
     Failure(3, e.to_string())
 }
 
-fn subsettedPLIndices(ploidy: i32, n: i32, keep: &[i32]) -> HtsResult<Projection> {
+pub(super) fn subsettedPLIndices(ploidy: i32, n: i32, keep: &[i32]) -> HtsResult<Projection> {
     let size = GenotypeLikelihoods::numLikelihoods(keep.len() as i32, ploidy).map_err(error)?;
     // Preserve validation of the original space, but enumerate only the
     // retained genotypes. The allele map is injective on VariantContext alleles.
@@ -90,7 +90,6 @@ fn subsetSACAlleles(
 }
 
 /// Biallelic split overload with a single retained alternate.
-#[cfg(all(feature="jvm-free",not(feature="htsjdk-jni")))]
 pub(crate) fn addInfoFieldAnnotations(
     vc: &ruhtsjdk::htsjdk::variant::variantcontext::VariantContext,
     builder: &mut ruhtsjdk::htsjdk::variant::variantcontext::VariantContextBuilder,
@@ -118,7 +117,6 @@ pub(crate) fn addInfoFieldAnnotations(
     VariantContextUtils::calculateChromosomeCountsForBuilder(builder, true).map_err(error)
 }
 
-#[cfg(all(feature="jvm-free",not(feature="htsjdk-jni")))]
 pub(crate) fn subsetSomaticAlleles(
     outputHeader:&ruhtsjdk::htsjdk::variant::vcf::VCFHeader,
     originalGs:&GenotypesContext, allelesToKeep:&[Allele], relevantIndices:&[i32],
@@ -161,7 +159,6 @@ pub fn subsetAlleles(
     })
 }
 
-#[cfg(feature = "jvm-free")]
 pub fn subsetAllelesWithPriors(
     originalGs: &GenotypesContext,
     defaultPloidy: i32,

@@ -1,61 +1,34 @@
-//! HTSJDK type membership, optionally ignoring the symbolic NON_REF allele.
-use crate::{
-    counting_variant_filter::NamedVariantFilter,
-    variant_filter::{require_argument, VariantFilter},
-};
-use jni::{
-    errors::Result,
-    objects::{GlobalRef, JObject},
-    JNIEnv,
-};
+//! Membership in a set of HTSJDK record types.
+#![allow(non_snake_case)]
+use crate::{counting_variant_filter::NamedVariantFilter, variant_filter::VariantFilter};
+use ruhtsjdk::htsjdk::variant::variantcontext::{VariantContext, VariantType};
 
 pub struct VariantTypesVariantFilter {
-    sample_types: GlobalRef,
-    ignore_non_ref: bool,
+    sampleTypes: [bool; VariantType::values().len()],
+    ignoreNonRef: bool,
 }
 
 impl VariantTypesVariantFilter {
-    pub fn new(env: &mut JNIEnv, include_types: &JObject) -> Result<Self> {
-        Self::with_ignore_non_ref(env, include_types, false)
+    pub fn new(includeTypes: impl IntoIterator<Item = VariantType>) -> Self {
+        Self::with_ignore_non_ref(includeTypes, false)
     }
 
-    /// Retain the caller's set. Changes after construction affect later tests.
     pub fn with_ignore_non_ref(
-        env: &mut JNIEnv,
-        include_types: &JObject,
-        ignore_non_ref: bool,
-    ) -> Result<Self> {
-        require_argument(env, include_types)?;
-        Ok(Self {
-            sample_types: env.new_global_ref(include_types)?,
-            ignore_non_ref,
-        })
+        includeTypes: impl IntoIterator<Item = VariantType>,
+        ignoreNonRef: bool,
+    ) -> Self {
+        let mut sampleTypes = [false; VariantType::values().len()];
+        for ty in includeTypes {
+            sampleTypes[ty.ordinal() as usize] = true;
+        }
+        Self { sampleTypes, ignoreNonRef }
     }
 }
 
 impl VariantFilter for VariantTypesVariantFilter {
-    fn test(&self, env: &mut JNIEnv, vc: &JObject) -> Result<bool> {
-        if vc.is_null() {
-            env.throw_new("java/lang/NullPointerException",
-                r#"Cannot invoke "htsjdk.variant.variantcontext.VariantContext.getType(boolean)" because "vc" is null"#)?;
-            return Err(jni::errors::Error::JavaException);
-        }
-        let ty = env
-            .call_method(
-                vc,
-                "getType",
-                "(Z)Lhtsjdk/variant/variantcontext/VariantContext$Type;",
-                &[self.ignore_non_ref.into()],
-            )?
-            .l()?;
-        let ty = env.auto_local(ty);
-        env.call_method(
-            &self.sample_types,
-            "contains",
-            "(Ljava/lang/Object;)Z",
-            &[(&*ty).into()],
-        )?
-        .z()
+    fn test(&self, vc: &VariantContext) -> bool {
+        let ty = vc.getTypeIgnoringNonRef(self.ignoreNonRef);
+        self.sampleTypes[ty.ordinal() as usize]
     }
 }
 

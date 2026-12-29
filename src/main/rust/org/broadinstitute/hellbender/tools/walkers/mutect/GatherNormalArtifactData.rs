@@ -1,92 +1,35 @@
-//! Gather normal-artifact tables in input order, preserving duplicate input files.
+//! GatherNormalArtifactData.java. Preserve input order and duplicates.
 #![allow(non_snake_case)]
-use crate::normal_artifact_record::{NormalArtifactRecord, NormalArtifactWriter};
-use crate::record_table::{at, file_to_path, finish, translate_io};
 use crate::{
-    command_line_program::{
-        self as program,
-        file_collection::{file, FileCollectionProgram, Options},
-        Argument, Cardinality,
-    },
-    java_stack_trace::Site,
-    reference_types::HtsResult,
+    failure::HtsResult,
+    normal_artifact_record_native::{NormalArtifactRecord, NormalArtifactWriter},
+    queryname_sam::run_cli,
 };
-use jni::JNIEnv;
-use std::process::ExitCode;
-const TOOL: &str = "GatherNormalArtifactData";
-const OWNER: &str = "org.broadinstitute.hellbender.tools.walkers.mutect.GatherNormalArtifactData";
-const FIELDS: &[Argument] = &[
-    Argument {
-        name: "input",
-        short: "I",
-        kind: "File",
-        cardinality: Cardinality::ReadFilter(program::ReadFilterField {
-            owner: None,
-            member: "input",
-            default_value: "[]",
-            collection: true,
-            primitive: false,
-            optional: false,
-            expand: true,
-            advanced: false,
-            mutex: &[],
-            allowed: &[],
-        }),
-        doc: "an output of GetNormalArtifactData",
-    },
-    Argument {
-        name: "output",
-        short: "O",
-        kind: "File",
-        cardinality: Cardinality::Required,
-        doc: "output",
-    },
-    program::GATK_CONFIG_FILE,
-    program::VERBOSITY,
-    program::NIO_PROJECT_FOR_REQUESTER_PAYS,
-    program::NIO_MAX_REOPENS,
-    program::QUIET,
-    program::tmpDir,
-    program::useJdkDeflater,
-    program::useJdkInflater,
+use rupicard_barclay::argparser::command_line_argument_parser::{
+    ArgumentSpec as Spec, ParsedArguments,
+};
+use std::{ffi::OsStr, path::Path, process::ExitCode};
+
+const OPTIONS: &[Spec<'static>] = &[
+    Spec::new("input", "I", false, true).required(),
+    Spec::new("output", "O", false, false).required(),
+    Spec::new("verbosity", "verbosity", false, false),
+    Spec::new("QUIET", "", true, false),
+    Spec::new("tmp-dir", "", false, false),
+    Spec::new("use-jdk-deflater", "jdk-deflater", true, false),
+    Spec::new("use-jdk-inflater", "jdk-inflater", true, false),
 ];
-const PROGRAM: FileCollectionProgram = FileCollectionProgram {
-    tool: TOOL,
-    owner: OWNER,
-    fields: FIELDS,
-    doWork,
-};
 
-pub fn run_os(args: &[impl AsRef<std::ffi::OsStr>]) -> ExitCode {
-    PROGRAM.run_os(args)
+fn doWork(args: &ParsedArguments<'_>) -> HtsResult<()> {
+    let mut writer = NormalArtifactWriter::new(Path::new(args.get("output").unwrap()))?;
+    let result = args.values("input").iter().try_for_each(|name| {
+        writer.writeAllRecords(&NormalArtifactRecord::readFromFile(Path::new(name))?)
+    });
+    result.and(writer.close())?;
+    println!("Tool returned:\nSUCCESS");
+    Ok(())
 }
 
-pub fn run_worker_os(env: &mut JNIEnv, args: &[std::ffi::OsString]) -> ExitCode {
-    PROGRAM.run_worker_os(env, args)
-}
-
-fn site(line: i32) -> Site {
-    Site::new(OWNER, "doWork", "GatherNormalArtifactData.java", line)
-}
-
-fn doWork(env: &mut JNIEnv, options: &Options) -> HtsResult<&'static str> {
-    let output = options.output_file(env)?;
-    let result = (|| {
-        // Upstream opens the output before trying to open any of the inputs.
-        let path = file_to_path(env, &output)?;
-        let mut writer = NormalArtifactWriter::new(env, &path).map_err(|e| at(e, &[site(34)]))?;
-        let body = options.input.iter().try_for_each(|name| {
-            env.with_local_frame(16, |env| -> HtsResult<()> {
-                let input = file(env, name)?;
-                let records = NormalArtifactRecord::readFromFile(env, &input)
-                    .map_err(|e| at(e, &[site(36)]))?;
-                writer
-                    .writeAllRecords(env, &records)
-                    .map_err(|e| at(e, &[site(36)]))
-            })
-        });
-        finish(env, body, |env| writer.close(env))
-    })();
-    translate_io(env, result, &output, "writing to", site(39))?;
-    Ok("SUCCESS")
+pub fn run_os(args: &[impl AsRef<OsStr>]) -> ExitCode {
+    run_cli(args, OPTIONS, doWork)
 }

@@ -1,48 +1,50 @@
-//! Base-quality-dropout and foreign-read-detection likelihoods in genotype-index order.
+//! Genotype likelihood adjustments in the two original per-strand reduction orders.
 #![allow(non_snake_case, clippy::too_many_arguments)]
 use crate::{
-    allele_list::invalid,
+    allele_list::{invalid, AlleleRef},
     dragen_genotypes_model::DragenReadContainer,
+    failure::{Failure, HtsResult},
     frdbqd_utils::{self, Direction},
-    genotype_index_calculator::in_process as index,
+    genotype_index_calculator::native as index,
     likelihood_matrix::LikelihoodMatrix,
-    pairhmm::Log10Math,
-    reference_types::{Failure, HtsResult},
+    math_utils_native::approximateLog10SumLog10,
+    qual_quantizer::log10,
 };
-use jni::{
-    objects::{GlobalRef, JByteArray, JObjectArray},
-    JNIEnv,
-};
+use rupicard_core::picard::fingerprint::haplotype_probabilities_using_log_likelihoods::probability_pow10;
+use rupicard_jdk::java::lang::math::{max_f64, min_f64};
 
 const BQD_FIXED_ERROR_RATE: f64 = 0.5;
 const PHRED_SCALED_ADJUSTMENT_FOR_BQ_SCORE: f64 = 2.5;
 
-pub(crate) fn maximum(env: &mut JNIEnv, a: f64, b: f64) -> HtsResult<f64> {
-    Ok(env
-        .call_static_method("java/lang/Math", "max", "(DD)D", &[a.into(), b.into()])?
-        .d()?)
+fn bounds(index: i32, len: usize) -> Failure {
+    Failure(3,format!("java.lang.ArrayIndexOutOfBoundsException: Index {index} out of bounds for length {len}"))
 }
-fn length(env: &mut JNIEnv, allele: &GlobalRef) -> HtsResult<i32> {
-    Ok(env
-        .call_method(allele.as_obj(), "length", "()I", &[])?
-        .i()?)
+
+fn evidence_index(read: &DragenReadContainer, matrix: LikelihoodMatrix<'_>) -> HtsResult<usize> {
+    let i = read.getIndexInLikelihoodsObject();
+    if i < 0 || i >= matrix.evidenceCount() {
+        return Err(bounds(i, matrix.evidenceCount() as usize));
+    }
+    Ok(i as usize)
 }
-fn emptyArray(
-    env: &mut JNIEnv,
-    ploidy: i32,
-    matrix: LikelihoodMatrix,
-    alleles: &[GlobalRef],
-) -> HtsResult<Vec<f64>> {
+
+fn emptyArray(ploidy: i32, matrix: LikelihoodMatrix, alleles: &[AlleleRef]) -> HtsResult<Vec<f64>> {
     if alleles.len() != matrix.numberOfAlleles() as usize || alleles.is_empty() {
         return Err(invalid("alleleIndex"));
     }
     let count =
-        index::genotypeCount(env, ploidy, matrix.numberOfAlleles()).map_err(|e| Failure(3, e))?;
-    Ok(vec![f64::NEG_INFINITY; count as usize])
+        index::genotypeCount(ploidy, matrix.numberOfAlleles()).map_err(|e| Failure(3, e))?;
+    Ok(vec![
+        f64::NEG_INFINITY;
+        usize::try_from(count).map_err(|_| Failure(
+            3,
+            format!("java.lang.NegativeArraySizeException: {count}")
+        ))?
+    ])
 }
-fn homozygous(env: &mut JNIEnv, ploidy: i32, a: usize) -> HtsResult<usize> {
+fn homozygous(ploidy: i32, a: usize) -> HtsResult<usize> {
     Ok(
-        index::alleleCountsToIndex(env, ploidy, std::iter::once((a as i32, ploidy)))
+        index::alleleCountsToIndex(ploidy, std::iter::once((a as i32, ploidy)))
             .map_err(|e| Failure(3, e))? as usize,
     )
 }
@@ -69,52 +71,47 @@ fn homopolymerAdjustment(
 }
 
 pub fn calculateBQDLikelihoods(
-    env: &mut JNIEnv,
-    math: &Log10Math,
     ploidy: i32,
     sampleLikelihoods: LikelihoodMatrix,
-    alleles: &[GlobalRef],
+    alleles: &[AlleleRef],
     strandForward: &[DragenReadContainer],
     strandReverse: &[DragenReadContainer],
     paddedReference: &[u8],
     offsetForRefIntoEvent: i32,
 ) -> HtsResult<Vec<f64>> {
     let rates = [
-        math.ops.log10(BQD_FIXED_ERROR_RATE),
-        math.ops.log10(1.0 - BQD_FIXED_ERROR_RATE),
+        log10(BQD_FIXED_ERROR_RATE),
+        log10(1.0 - BQD_FIXED_ERROR_RATE),
     ];
-    let mut output = emptyArray(env, ploidy, sampleLikelihoods, alleles)?;
+    let mut output = emptyArray(ploidy, sampleLikelihoods, alleles)?;
     let reference = &alleles[0];
     for (gt, first) in alleles.iter().enumerate() {
-        let indexForGT = homozygous(env, ploidy, gt)?;
+        let indexForGT = homozygous(ploidy, gt)?;
+        if indexForGT >= output.len() {
+            return Err(bounds(indexForGT as i32, output.len()));
+        }
         for (error, second) in alleles.iter().enumerate() {
-            if env.is_same_object(first.as_obj(), second.as_obj())?
-                || length(env, first)? != length(env, reference)?
-                || length(env, second)? != length(env, reference)?
+            // Indexed allele lists reuse exactly one object per allele.
+            if gt == error
+                || first.length() != reference.length()
+                || second.length() != reference.length()
             {
                 continue;
             }
-            let b = env
-                .call_method(second.as_obj(), "getBases", "()[B", &[])?
-                .l()?;
-            let bases = env.auto_local(JByteArray::from(b));
-            let mut base = [0i8];
-            env.get_byte_array_region(&*bases, 0, &mut base)?;
+            let base = *second.getBases().first().ok_or_else(|| bounds(0, 0))? as i8;
             let f = homopolymerAdjustment(
                 Direction::Forward,
                 paddedReference,
                 offsetForRefIntoEvent,
-                base[0],
+                base,
             )?;
             let r = homopolymerAdjustment(
                 Direction::Reverse,
                 paddedReference,
                 offsetForRefIntoEvent,
-                base[0],
+                base,
             )?;
             let forwards = computeBQDModelForStrandData(
-                env,
-                math,
                 sampleLikelihoods,
                 strandForward,
                 f,
@@ -123,8 +120,6 @@ pub fn calculateBQDLikelihoods(
                 rates,
             )?;
             let reverse = computeBQDModelForStrandData(
-                env,
-                math,
                 sampleLikelihoods,
                 strandReverse,
                 r,
@@ -133,16 +128,13 @@ pub fn calculateBQDLikelihoods(
                 rates,
             )?;
             let score = (forwards + reverse) * -0.1;
-            output[indexForGT] = maximum(env, output[indexForGT], score)?;
+            output[indexForGT] = max_f64(output[indexForGT], score);
         }
     }
-    math.ops.check().map_err(|e| Failure(3, e.into()))?;
     Ok(output)
 }
 
 fn computeBQDModelForStrandData(
-    env: &mut JNIEnv,
-    math: &Log10Math,
     matrix: LikelihoodMatrix,
     reads: &[DragenReadContainer],
     homopolymerAdjustment: f64,
@@ -163,28 +155,27 @@ fn computeBQDModelForStrandData(
         let (g, e) = if item.wasFilteredByHMM() {
             (0.0, 0.0)
         } else {
-            let j = item.getIndexInLikelihoodsObject() as usize;
+            let j = evidence_index(item, matrix)?;
             (matrix.rows()[gt][j], matrix.rows()[error][j])
         };
         let contribution = if g == 0.0 && e == 0.0 {
             0.0
         } else {
-            -10.0 * math.approximateLog10SumLog10(e + rates[0], g + rates[1])
+            -10.0 * approximateLog10SumLog10(e + rates[0], g + rates[1])
         };
         cumulativeProbReadForErrorAllele[i] =
             cumulativeProbReadForErrorAllele[i - 1] + contribution;
         cumulativeProbGenotype[i] = cumulativeProbGenotype[i - 1] + -10.0 * g;
-        if item.hasValidBaseQuality() {
-            totalBaseQuality += f64::from(item.getBaseQuality(env)?);
+        if let Some(quality) = item.checkedBaseQuality()? {
+            totalBaseQuality += f64::from(quality);
             denominator += 1;
         }
         let count = if denominator == 0 { 1 } else { denominator };
-        adjusted[i] = maximum(
-            env,
+        adjusted[i] = max_f64(
             0.0,
             (totalBaseQuality / f64::from(count)) * PHRED_SCALED_ADJUSTMENT_FOR_BQ_SCORE
                 - homopolymerAdjustment,
-        )?;
+        );
     }
     let mut minScoreFound = f64::INFINITY;
     for i in 0..=n {
@@ -199,22 +190,20 @@ fn computeBQDModelForStrandData(
 }
 
 pub fn calculateFRDLikelihoods(
-    env: &mut JNIEnv,
-    math: &Log10Math,
     ploidy: i32,
     matrix: LikelihoodMatrix,
-    alleles: &[GlobalRef],
+    alleles: &[AlleleRef],
     baseline: &[f64],
     reads: &mut [DragenReadContainer],
     snipAprioriHet: f64,
     indelAprioriHet: f64,
     maxEffectiveDepthForHetAdjustment: i32,
 ) -> HtsResult<Vec<f64>> {
-    let mut output = emptyArray(env, ploidy, matrix, alleles)?;
+    let mut output = emptyArray(ploidy, matrix, alleles)?;
     let reference = &alleles[0];
     for (foreign, allele) in alleles.iter().enumerate() {
         // Deliberately include symbolic alleles, as in 4.7.0.0.
-        let isIndel = length(env, allele)? != length(env, reference)?;
+        let isIndel = allele.length() != reference.length();
         let adjustment = if foreign == 0 {
             0.0
         } else {
@@ -224,15 +213,16 @@ pub fn calculateFRDLikelihoods(
                 snipAprioriHet
             }) * -0.1
         };
-        let thresholds = computeCriticalValues(env, reads, adjustment)?;
+        let thresholds = computeCriticalValues(reads, adjustment)?;
         for gt in 0..alleles.len() {
             if gt == foreign {
                 continue;
             }
-            let indexForGT = homozygous(env, ploidy, gt)?;
+            let indexForGT = homozygous(ploidy, gt)?;
+            if indexForGT >= output.len() {
+                return Err(bounds(indexForGT as i32, output.len()));
+            }
             let mut best = computeFRDModelForStrandData(
-                env,
-                math,
                 matrix,
                 gt,
                 foreign,
@@ -242,8 +232,6 @@ pub fn calculateFRDLikelihoods(
             )?;
             for strand in [Some(true), None] {
                 let next = computeFRDModelForStrandData(
-                    env,
-                    math,
                     matrix,
                     gt,
                     foreign,
@@ -264,37 +252,27 @@ pub fn calculateFRDLikelihoods(
                     (foreign, gt)
                 };
                 let closest =
-                    index::alleleCountsToIndex(env, 2, [(x as i32, 1), (y as i32, 1)].into_iter())
+                    index::alleleCountsToIndex(2, [(x as i32, 1), (y as i32, 1)].into_iter())
                         .map_err(|e| Failure(3, e))? as usize;
                 let mixture = *baseline
                     .get(closest)
-                    .ok_or_else(|| Failure(3, "java.lang.ArrayIndexOutOfBoundsException".into()))?
-                    - -math.ops.log10(0.5);
+                    .ok_or_else(|| bounds(closest as i32, baseline.len()))?
+                    - -log10(0.5);
                 let depth = matrix.evidenceCount();
-                let cap = env
-                    .call_static_method(
-                        "java/lang/Math",
-                        "min",
-                        "(II)I",
-                        &[depth.into(), maxEffectiveDepthForHetAdjustment.into()],
-                    )?
-                    .i()?;
+                let cap = depth.min(maxEffectiveDepthForHetAdjustment);
                 let value =
                     mixture + (score - mixture) * ((f64::from(cap) * 1.0) / f64::from(depth));
                 value + best[1]
             } else {
                 best[0]
             };
-            output[indexForGT] = maximum(env, output[indexForGT], adjusted)?;
+            output[indexForGT] = max_f64(output[indexForGT], adjusted);
         }
     }
-    math.ops.check().map_err(|e| Failure(3, e.into()))?;
     Ok(output)
 }
 
 fn computeFRDModelForStrandData(
-    env: &mut JNIEnv,
-    math: &Log10Math,
     matrix: LikelihoodMatrix,
     gt: usize,
     foreign: usize,
@@ -321,39 +299,32 @@ fn computeFRDModelForStrandData(
             if c.wasFilteredByHMM() || !predicate(c) {
                 continue;
             }
-            let i = c.getIndexInLikelihoodsObject() as usize;
+            let i = evidence_index(c, matrix)?;
             let f = cutoff(c, i);
             let g = matrix.rows()[gt][i];
-            fAlleleProbRatio += math.ops.pow10(f - math.approximateLog10SumLog10(f, g));
+            fAlleleProbRatio += probability_pow10(f - approximateLog10SumLog10(f, g));
             fAlleleProbDenom += 1.0;
         }
         // An empty selected strand intentionally gives Math.min(NaN, 0.5).
-        let beta = env
-            .call_static_method(
-                "java/lang/Math",
-                "min",
-                "(DD)D",
-                &[(fAlleleProbRatio / fAlleleProbDenom).into(), 0.5f64.into()],
-            )?
-            .d()?;
-        let logBeta = math.ops.log10(beta);
-        let logOther = math.ops.log10(1.0 - beta);
+        let beta = min_f64(fAlleleProbRatio / fAlleleProbDenom, 0.5);
+        let logBeta = log10(beta);
+        let logOther = log10(1.0 - beta);
         let mut cumulative = 0.0;
         for c in reads {
             if c.wasFilteredByHMM() {
                 continue;
             }
-            let i = c.getIndexInLikelihoodsObject() as usize;
+            let i = evidence_index(c, matrix)?;
             let g = matrix.rows()[gt][i];
             cumulative += if predicate(c) {
-                math.approximateLog10SumLog10(logBeta + cutoff(c, i), logOther + g)
+                approximateLog10SumLog10(logBeta + cutoff(c, i), logOther + g)
             } else {
                 g
             };
         }
-        let local = maximum(env, f64::NEG_INFINITY, logProbFAllele + cumulative)?;
+        let local = max_f64(f64::NEG_INFINITY, logProbFAllele + cumulative);
         if local > best[0] {
-            best = [maximum(env, best[0], local)?, logProbFAllele];
+            best = [max_f64(best[0], local), logProbFAllele];
         }
     }
     Ok(best)
@@ -366,45 +337,21 @@ struct FRDCriticalThresholds {
 }
 
 fn computeCriticalValues(
-    env: &mut JNIEnv,
     reads: &mut [DragenReadContainer],
     adjustment: f64,
 ) -> HtsResult<FRDCriticalThresholds> {
-    env.with_local_frame(16, |env| {
-        let set = env.new_object("java/util/HashSet", "()V", &[])?;
-        for c in reads {
-            let value = c.getPhredScaledMappingQuality(env)? * -0.1 + adjustment;
-            c.setPhredPFValue(value);
-            let number = env
-                .call_static_method(
-                    "java/lang/Double",
-                    "valueOf",
-                    "(D)Ljava/lang/Double;",
-                    &[value.into()],
-                )?
-                .l()?;
-            let number = env.auto_local(number);
-            env.call_method(&set, "add", "(Ljava/lang/Object;)Z", &[(&*number).into()])?;
-        }
-        let array = JObjectArray::from(
-            env.call_method(&set, "toArray", "()[Ljava/lang/Object;", &[])?
-                .l()?,
-        );
-        env.call_static_method(
-            "java/util/Arrays",
-            "sort",
-            "([Ljava/lang/Object;)V",
-            &[(&array).into()],
-        )?;
-        let len = env.get_array_length(&array)?;
-        let mut values = Vec::with_capacity(len as usize);
-        for i in 0..len {
-            let obj = env.get_object_array_element(&array, i)?;
-            let obj = env.auto_local(obj);
-            values.push(env.call_method(&obj, "doubleValue", "()D", &[])?.d()?);
-        }
-        Ok(FRDCriticalThresholds {
-            criticalThresholdsTotal: values,
-        })
+    let mut criticalThresholdsTotal = Vec::with_capacity(reads.len());
+    for read in reads {
+        let value = read.getPhredScaledMappingQuality()? * -0.1 + adjustment;
+        read.setPhredPFValue(value);
+        criticalThresholdsTotal.push(value);
+    }
+    // HashSet<Double>.add keeps the first NaN, and distinguishes signed
+    // zeros. Arrays.sort orders all NaNs after positive infinity.
+    let key = |v: f64| if v.is_nan() { f64::NAN } else { v };
+    criticalThresholdsTotal.sort_by(|a, b| key(*a).total_cmp(&key(*b)));
+    criticalThresholdsTotal.dedup_by(|a, b| key(*a).to_bits() == key(*b).to_bits());
+    Ok(FRDCriticalThresholds {
+        criticalThresholdsTotal,
     })
 }

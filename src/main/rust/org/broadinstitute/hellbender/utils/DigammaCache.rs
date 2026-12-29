@@ -1,32 +1,51 @@
-//! The cache belongs to a traversal. Each value comes from the release Gamma.digamma.
+//! Cache the integer arguments of Commons Math Gamma.digamma.
 #![allow(non_snake_case)]
-use crate::{
-    cluster_math::ClusterMath, int_to_double_function_cache::IntToDoubleFunctionCache,
-    reference_types::HtsResult,
-};
-#[derive(Default)]
+
+use crate::{failure::HtsResult, int_to_double_function_cache::IntToDoubleFunctionCache};
+
 pub struct DigammaCache {
-    values: IntToDoubleFunctionCache,
+    values: IntToDoubleFunctionCache<fn(i32) -> HtsResult<f64>>,
 }
-impl DigammaCache {
-    pub fn maxSize(&self) -> usize {
-        100_000
+
+impl Default for DigammaCache {
+    fn default() -> Self {
+        Self::new()
     }
-    pub fn size(&self) -> usize {
+}
+
+impl DigammaCache {
+    const CACHE_SIZE: i32 = 100_000;
+
+    pub fn new() -> Self {
+        let compute: fn(i32) -> HtsResult<f64> = Self::compute;
+        Self {
+            values: IntToDoubleFunctionCache::new(Self::CACHE_SIZE, compute),
+        }
+    }
+
+    pub fn maxSize(&self) -> i32 {
+        Self::CACHE_SIZE
+    }
+
+    fn compute(n: i32) -> HtsResult<f64> {
+        // Every Java int is exactly representable as a double, including
+        // zero, whose digamma value is negative infinity.
+        Ok(commons_math::special::digamma(f64::from(n)))
+    }
+
+    pub fn get(&self, i: i32) -> HtsResult<f64> {
+        self.values.get(i)
+    }
+
+    pub fn expandCache(&self, newCapacity: i32) -> HtsResult<()> {
+        self.values.expandCache(newCapacity)
+    }
+
+    pub fn size(&self) -> i32 {
         self.values.size()
     }
-    pub(crate) fn compute(math: &mut ClusterMath, n: i32) -> HtsResult<f64> {
-        math.digamma(n as f64)
-    }
-    pub(crate) fn get(&mut self, math: &mut ClusterMath, i: i32) -> HtsResult<f64> {
-        self.getWith(i, |n| Self::compute(math, n))
-    }
-    pub(crate) fn getWith(
-        &mut self,
-        i: i32,
-        compute: impl FnMut(i32) -> HtsResult<f64>,
-    ) -> HtsResult<f64> {
-        let limit = self.maxSize();
-        self.values.get(i, limit, compute)
+
+    pub fn setDebugLogger(&mut self, logger: impl Fn(&str) + Send + Sync + 'static) {
+        self.values.setDebugLogger(logger);
     }
 }

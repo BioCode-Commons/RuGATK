@@ -11,7 +11,6 @@ pub(crate) fn decode(line: &str) -> HtsResult<Option<Feature>> {
     Ok(Some(Feature::point(t[0], start)))
 }
 
-#[cfg(feature = "jvm-free")]
 pub(crate) mod native {
     use super::*;
     use crate::split_read_evidence::SplitReadEvidence;

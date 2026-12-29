@@ -453,9 +453,19 @@ pub(super) mod variants {
                 info,
             })
         }
-        pub fn prepare(&mut self, vc: &VC, lookahead: i32) -> HtsResult<()> {
+        pub fn prepare<'a, 't: 'a>(
+            &mut self, vc: &VC, lookahead: i32,
+            rows: impl Iterator<Item = &'a GencodeFuncotation<'t>>,
+        ) -> HtsResult<()> {
+            let mut rows = rows;
             for table in &mut self.tables {
-                table.prepare(vc, lookahead)?
+                table.prepare(vc, lookahead)?;
+                if let Factory::Cosmic(factory) = table {
+                    for row in rows.by_ref() {
+                        factory.addGencode(row);
+                    }
+                    factory.createFuncotationsOnVariant(vc)?;
+                }
             }
             Ok(())
         }
@@ -502,7 +512,7 @@ pub(super) mod variants {
                 let table_values = self
                     .tables
                     .iter()
-                    .flat_map(|table| table.render(gene, alt).split('\t'));
+                    .flat_map(|table| table.render(id, gene, alt).split('\t'));
                 let Some(item) = selected.iter().find(|t| t.id() == id) else {
                     values.extend(self.missing_gencode.iter().map(String::as_str));
                     values.extend(table_values);

@@ -1,25 +1,14 @@
-//! LibraryReadFilter argument declarations for the GATK read filter descriptor.
+//! LibraryReadFilter.test resolves the library through the read group.
+use super::{read_group_record, rf, HtsResult, SAMRecord, Spec};
+use std::collections::HashSet;
 
-#[cfg(feature = "htsjdk-jni")]
-#[allow(non_upper_case_globals)]
-pub(crate) const libraryToKeep: crate::command_line_program::Argument =
-    crate::command_line_program::Argument {
-        name: "library",
-        short: "library",
-        kind: "String",
-        doc: "Name of the library to keep",
-        cardinality: crate::command_line_program::Cardinality::ReadFilter(
-            crate::command_line_program::ReadFilterField {
-                owner: Some("LibraryReadFilter"),
-                member: "libraryToKeep",
-                default_value: "null",
-                collection: true,
-                primitive: false,
-                optional: false,
-                expand: true,
-                advanced: false,
-                mutex: &[],
-                allowed: &[],
-            },
-        ),
-    };
+pub(super) const ARGUMENT: (Spec<'static>, &str) = (
+    Spec::new(rf::LIBRARY_NAME, rf::LIBRARY_NAME, false, true),
+    "LibraryReadFilter",
+);
+
+#[inline]
+pub(super) fn test(read: &SAMRecord, inverted: bool, libraries: &HashSet<&str>) -> HtsResult<bool> {
+    let library = read_group_record(read, inverted)?.and_then(|rg| rg.getLibrary());
+    Ok(library.is_some_and(|name| libraries.contains(name)))
+}

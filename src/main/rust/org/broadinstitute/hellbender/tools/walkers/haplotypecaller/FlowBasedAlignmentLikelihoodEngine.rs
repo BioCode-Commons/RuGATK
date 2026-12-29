@@ -1,702 +1,322 @@
-//! Flow likelihoods for aligned reads. Each score uses the pinned JDK and Commons Math.
+//! Flow-space alignment likelihoods with either an indexed region (recaller)
+//! or unlocated FASTA haplotypes (raw read-by-haplotype matrix).
 #![allow(non_snake_case)]
 use crate::{
-    allele_likelihoods::SampleEvidenceLikelihoods,
-    flow_based_alignment_argument_collection::FlowBasedAlignmentArgumentCollection,
-    flow_based_haplotype::FlowBasedHaplotype,
-    flow_based_read::{Direction, FlowBasedRead},
-    flow_based_read_utils::ReadGroupCache,
-    gatk_exception::GATKException,
-    haplotype::Haplotype,
-    instance_method::invoke,
-    java_stack_trace::{AtJavaSite, Site},
-    logging_utils,
-    math_utils::Log10Methods,
-    natural_log_utils::unary,
-    read_likelihood_calculation_engine::filterFlowEvidence,
-    read_utils::{getReadIndexForReferenceCoordinateInCigar, READ_INDEX_NOT_FOUND},
-    reference_types::{Failure, HtsResult},
+    allele_likelihoods_native::SampleEvidenceLikelihoods,
+    failure::{Failure, HtsResult},
+    flow_based_alignment_argument_collection_native::FlowBasedAlignmentArgumentCollection as Args,
+    flow_based_haplotype_native::FlowBasedHaplotype,
+    flow_based_read_native::FlowBasedRead,
+    flow_based_read_utils_native::{getReadGroupInfo, ReadGroupInfo},
+    haplotype_native::Haplotype,
+    haplotype_region_walker::RegionHaplotype,
+    qual_quantizer::log10,
+    queryname_sam::{exception, sam_error},
+    simple_interval::SimpleInterval,
+    trimmed_reads_reader::TrimmedRead,
 };
-use jni::{
-    objects::{GlobalRef, JByteArray, JObject},
-    JNIEnv, JavaVM,
-};
-use std::{
-    sync::{mpsc, Arc},
-    thread::{self, JoinHandle},
-};
+use ruhtsjdk::htsjdk::samtools::SAMFileHeader;
+use std::collections::HashMap;
 
-const OWNER: &str =
-    "org.broadinstitute.hellbender.tools.walkers.haplotypecaller.FlowBasedAlignmentLikelihoodEngine";
-const FILE: &str = "FlowBasedAlignmentLikelihoodEngine.java";
-pub const MAX_ERRORS_FOR_READ_CAP: f64 = 3.0;
-pub const MAX_CATASTROPHIC_ERRORS_FOR_READ_CAP: f64 = 2.0;
-pub const COMMON_PROB_VALUE_1: f64 = 0.988;
-pub const COMMON_PROB_VALUE_2: f64 = 0.001;
-const ALIGNMENT_UNCERTAINTY: i32 = 4;
-fn site(line: i32) -> Site {
-    Site::new(OWNER, "computeReadLikelihoods", FILE, line)
-}
-fn unreachableState(message: &str) -> Failure {
-    GATKException::ShouldNeverReachHereException(Some(message.to_owned())).into_failure()
-}
-fn max(env: &mut JNIEnv, a: f64, b: f64) -> HtsResult<f64> {
-    Ok(env
-        .call_static_method("java/lang/Math", "max", "(DD)D", &[a.into(), b.into()])?
-        .d()?)
-}
-
-pub struct FlowBasedAlignmentLikelihoodEngine {
-    scoring: Arc<Scoring>,
-    threadPool: Option<Vec<Worker>>,
+const ALIGNMENT_UNCERTAINTY: usize = 4;
+pub(crate) struct FlowBasedAlignmentLikelihoodEngine {
+    fbargs: Args,
     log10globalReadMismappingRate: f64,
-    expectedErrorRatePerBase: f64,
-    dynamicReadDisqualification: bool,
-    readDisqualificationScale: f64,
-    groups: ReadGroupCache,
 }
-
-// Only immutable scoring options and global JVM references cross threads.
-// The read-group cache and the writer stay on the traversal thread.
-struct Scoring {
-    fbargs: FlowBasedAlignmentArgumentCollection,
-    commonLog10: [f64; 2],
-    precision: std::sync::OnceLock<Precision>,
-    logger: GlobalRef,
+enum Matrix<'a> {
+    Decoded(FlowBasedRead),
+    Reused(&'a FlowBasedRead),
+}
+struct FlowRead<'a> {
+    matrix: Matrix<'a>,
+    length: i32,
+    start: i32,
+    end: i32,
+    order0: u8,
+    first: usize,
+    count: usize,
 }
 
 impl FlowBasedAlignmentLikelihoodEngine {
-    pub fn new(
-        env: &mut JNIEnv,
-        fbargs: &FlowBasedAlignmentArgumentCollection,
-        log10globalReadMismappingRate: f64,
-        expectedErrorRatePerBase: f64,
-        dynamicReadDisqualification: bool,
-        readDisqualificationScale: f64,
-    ) -> HtsResult<Self> {
-        env.with_local_frame(12, |env| {
-            let commonLog10 = [
-                unary(env, "log10", COMMON_PROB_VALUE_1)?,
-                unary(env, "log10", COMMON_PROB_VALUE_2)?,
-            ];
-            let logger = logging_utils::getLogger(env, OWNER)?;
-            if fbargs.flowLikelihoodParallelThreads > 0x7fff {
-                // Keep the JDK constructor's validation before the first sample is processed.
-                env.new_object(
-                    "java/util/concurrent/ForkJoinPool",
-                    "(I)V",
-                    &[fbargs.flowLikelihoodParallelThreads.into()],
-                )
-                .at_pending(env, Site::new(OWNER, "<init>", FILE, 70))?;
-            }
-            Ok(Self {
-                scoring: Arc::new(Scoring {
-                    fbargs: fbargs.clone(),
-                    commonLog10,
-                    precision: std::sync::OnceLock::new(),
-                    logger: env.new_global_ref(logger)?,
-                }),
-                threadPool: None,
-                log10globalReadMismappingRate,
-                expectedErrorRatePerBase,
-                dynamicReadDisqualification,
-                readDisqualificationScale,
-                groups: ReadGroupCache::default(),
-            })
+    pub fn new(fbargs: Args, log10globalReadMismappingRate: f64) -> HtsResult<Self> {
+        if fbargs.flowLikelihoodParallelThreads > 32767 {
+            return Err(Failure(
+                3,
+                format!(
+                    "java.lang.IllegalArgumentException\nRust source: {}:{}",
+                    file!(),
+                    line!()
+                ),
+            ));
+        }
+        Ok(Self {
+            fbargs,
+            log10globalReadMismappingRate,
         })
     }
 
-    // Opt in only for the stand-alone walker, which repeatedly sends 50 reads
-    // to the same engine. Grow lazily to match the existing column partition.
-    pub(crate) fn withReadBatchWorkers(mut self) -> Self {
-        if self.scoring.fbargs.flowLikelihoodParallelThreads > 0 {
-            self.threadPool = Some(Vec::new());
+    fn processRead<'a>(
+        &self,
+        input: &'a TrimmedRead,
+        groups: &mut HashMap<String, ReadGroupInfo>,
+        rg: &ReadGroupInfo,
+        left: i32,
+        right: i32,
+        reuse: bool,
+    ) -> HtsResult<Option<FlowRead<'a>>> {
+        let read = &input.record;
+        let start = read.getAlignmentStart();
+        let end = read.getAlignmentEnd().map_err(sam_error)?;
+        let length = read.getReadLength();
+        let trim = self.fbargs.trimToHaplotype;
+        let l = if trim { (left - start).max(0) } else { 0 };
+        let r = if trim { (end - right).max(0) } else { 0 };
+        let processed = |matrix, offset: usize, first, count| FlowRead {
+            matrix,
+            length,
+            start: start + l,
+            end: end - r,
+            order0: rg.flowOrder.as_bytes()[offset % rg.flowOrder.len()],
+            first,
+            count,
+        };
+        // TrimmedReadsReader already decoded the default matrix for this
+        // region. Reuse it only for the very same cycle and clip bounds.
+        if reuse {
+            if let Some((f, offset)) = input.alignedFlow() {
+                let own = getReadGroupInfo(groups, read, None)?;
+                if own.flowOrder == rg.flowOrder && own.maxClass == rg.maxClass {
+                    return Ok(Some(processed(Matrix::Reused(f), offset, 0, f.key.len())));
+                }
+            }
         }
-        self
+        let mut f = FlowBasedRead::default();
+        f.readFullFlowMatrix(read, rg, &self.fbargs.flow)?;
+        let (offset, first, count) = if trim {
+            let Some(offset) = f.applyAlignedBaseClipping(
+                length as usize,
+                l as usize,
+                r as usize,
+                self.fbargs.flow.fillingValue,
+            )?
+            else {
+                return Ok(None);
+            };
+            (offset, 0, f.key.len())
+        } else {
+            let Some(first) = f.key.iter().position(|&k| k != 0) else {
+                return Ok(None);
+            };
+            let end = f.key.iter().rposition(|&k| k != 0).unwrap() + 1;
+            (first, first, end - first)
+        };
+        Ok(Some(processed(Matrix::Decoded(f), offset, first, count)))
     }
-
-    pub fn getLog10globalReadMismappingRate(&self) -> f64 {
-        self.log10globalReadMismappingRate
-    }
-    pub fn getExpectedErrorRatePerBase(&self) -> f64 {
-        self.expectedErrorRatePerBase
-    }
-    pub fn isSymmetricallyNormalizeAllelesToReference(&self) -> bool {
-        true
-    }
-    pub fn close(self) {}
 
     pub fn computeReadLikelihoods(
-        &mut self,
-        env: &mut JNIEnv,
-        haplotypes: &[&Haplotype],
-        hdr: &JObject,
-        perSampleReadList: &[Vec<GlobalRef>],
-        filterPoorly: bool,
-        normalizeLikelihoods: bool,
-    ) -> HtsResult<Vec<SampleEvidenceLikelihoods>> {
-        let reference = haplotypes.iter().position(|h| h.isReference());
-        let mut results = Vec::with_capacity(perSampleReadList.len());
-        for reads in perSampleReadList {
-            let raw = self
-                .computeSample(env, haplotypes, hdr, reads)
-                .at(env, site(112));
-            let raw = if normalizeLikelihoods {
-                raw.at(env, site(85))?
-            } else {
-                raw?
-            };
-            results.push(SampleEvidenceLikelihoods::new(raw, reads.len(), reference)?);
-        }
-        if normalizeLikelihoods {
-            for result in &mut results {
-                result.normalizeLikelihoods(self.log10globalReadMismappingRate, true)?;
-            }
-        }
-        if filterPoorly {
-            let threshold = self.log10MinTrueLikelihood(
-                env,
-                self.expectedErrorRatePerBase,
-                !self.dynamicReadDisqualification,
-            )?;
-            filterFlowEvidence(
-                env,
-                &mut results,
-                perSampleReadList,
-                self.dynamicReadDisqualification,
-                self.readDisqualificationScale,
-                threshold,
-            )?;
-        }
-        Ok(results)
-    }
-
-    pub fn log10MinTrueLikelihood(
         &self,
-        env: &mut JNIEnv,
-        expectedErrorRate: f64,
-        capLikelihoods: bool,
-    ) -> HtsResult<impl Fn(&mut JNIEnv, i32) -> HtsResult<f64>> {
-        let log10ErrorRate = unary(env, "log10", expectedErrorRate)?;
-        let largeEventErrorRate = max(env, self.scoring.fbargs.fillingValue, 0.000001)?;
-        let log10catastrophicErrorRate = unary(env, "log10", largeEventErrorRate)?;
-        Ok(move |env: &mut JNIEnv, length: i32| {
-            let mut n = unary(env, "ceil", length as f64 * expectedErrorRate)?;
-            if capLikelihoods {
-                n = max(env, MAX_ERRORS_FOR_READ_CAP, n)?;
-            }
-            let mut k = unary(env, "ceil", length as f64 * largeEventErrorRate)?;
-            if capLikelihoods {
-                k = max(env, MAX_CATASTROPHIC_ERRORS_FOR_READ_CAP, k)?;
-            }
-            Ok(n * log10ErrorRate + k * log10catastrophicErrorRate)
-        })
-    }
-
-    fn computeSample(
-        &mut self,
-        env: &mut JNIEnv,
-        haplotypes: &[&Haplotype],
-        hdr: &JObject,
-        reads: &[GlobalRef],
-    ) -> HtsResult<Vec<Vec<f64>>> {
-        let (order, max_class) =
-            self.groups
-                .sampleFlowOrder(env, hdr, reads, &self.scoring.fbargs, site, 160)?;
-        let mut processedReads = Vec::with_capacity(reads.len());
-        for rd in reads {
-            let mut read =
-                FlowBasedRead::fromRead(env, rd.as_obj(), &order, max_class, &self.scoring.fbargs)
-                    .at(env, site(170))?;
-            read.applyAlignment(env)
-                .map_err(|e| e.at_runtime(&[site(171)]))?;
-            processedReads.push(read);
-        }
-        let processedHaplotypes = haplotypes
-            .iter()
-            .map(|h| {
-                FlowBasedHaplotype::new(env, h, &order).map_err(|e| e.at_runtime(&[site(177)]))
-            })
-            .collect::<HtsResult<Vec<_>>>()?;
-        if self.scoring.fbargs.trimToHaplotype {
-            let first = processedHaplotypes.first().ok_or_else(|| {
-                Failure(
-                    3,
-                    "java.lang.IndexOutOfBoundsException: Index 0 out of bounds for length 0"
-                        .into(),
-                )
-            })?;
-            let (start, end) = (first.getStart()?, first.getEnd()?);
-            for read in &mut processedReads {
-                let left = start.wrapping_sub(read.getTrimmedStart(env)?);
-                let right = read.getTrimmedEnd(env)?.wrapping_sub(end);
-                read.applyBaseClipping(env, left.max(0), right.max(0), true)
-                    .map_err(|e| e.at_runtime(&[site(193)]))?;
-            }
-        }
-        let mut result = vec![vec![0.0; processedReads.len()]; processedHaplotypes.len()];
-        let n = (self.scoring.fbargs.flowLikelihoodParallelThreads.max(0) as usize)
-            .min(processedReads.len());
-        if n == 0 {
-            let rows = result.iter_mut().map(Vec::as_mut_slice).collect();
-            self.scoring
-                .scoreColumns(env, &processedHaplotypes, &processedReads, rows)?;
-        } else {
-            // All flows of one read stay on the same thread. No parallel reduction
-            // or FP reassociation. Workers own disjoint ranges of read columns.
-            let width = processedReads.len().div_ceil(n);
-            if let Some(workers) = &mut self.threadPool {
-                let batch = Batch {
-                    haplotypes: processedHaplotypes,
-                    reads: processedReads,
-                };
-                batch.score(env, &self.scoring, workers, width, &mut result)?;
-                return Ok(result);
-            }
-            let mut chunks: Vec<_> = result.iter_mut().map(|row| row.chunks_mut(width)).collect();
-            let vm = env.get_java_vm()?;
-            let haplotypes = &processedHaplotypes;
-            let engine = &self.scoring;
-            std::thread::scope(|scope| -> HtsResult<()> {
-                let mut workers = Vec::with_capacity(n);
-                let vm = &vm;
-                for reads in processedReads.chunks(width) {
-                    let rows = chunks.iter_mut().filter_map(Iterator::next).collect();
-                    workers.push(scope.spawn(move || -> HtsResult<()> {
-                        let mut env = vm.attach_current_thread()?;
-                        engine.scoreColumns(&mut env, haplotypes, reads, rows)
-                    }));
-                }
-                for worker in workers {
-                    worker.join().map_err(|_| {
-                        Failure(
-                            3,
-                            "java.lang.RuntimeException: flow alignment worker failed".into(),
-                        )
-                    })??;
-                }
-                Ok(())
-            })?;
-        }
+        haplotypes: &[&RegionHaplotype],
+        header: &SAMFileHeader,
+        reads: &[TrimmedRead],
+        region: &SimpleInterval,
+    ) -> HtsResult<SampleEvidenceLikelihoods> {
+        let mut result = self.computeMatrix(
+            header,
+            reads,
+            Some((region, haplotypes.first().map(|h| &h.genomeLocation))),
+            haplotypes,
+            |hap, order| FlowBasedHaplotype::new(hap, order),
+        )?;
+        result.normalizeLikelihoods(self.log10globalReadMismappingRate, true)?;
         Ok(result)
     }
 
-    pub fn haplotypeReadMatching(
+    /// computeReadLikelihoods(..., filterPoorly=false, normalizeLikelihoods=false).
+    pub fn computeReadLikelihoodsForFasta(
         &self,
-        env: &mut JNIEnv,
-        haplotype: &FlowBasedHaplotype,
-        read: &FlowBasedRead,
-    ) -> HtsResult<f64> {
-        let math = Log10Methods::bind(env)?;
-        self.scoring.matchRead(env, &math, haplotype, read, false)
-    }
-    pub fn haplotypeReadMatchingExactLength(
-        &self,
-        env: &mut JNIEnv,
-        haplotype: &FlowBasedHaplotype,
-        read: &FlowBasedRead,
-    ) -> HtsResult<f64> {
-        let math = Log10Methods::bind(env)?;
-        self.scoring.matchRead(env, &math, haplotype, read, true)
-    }
-}
-
-impl Scoring {
-    fn scoreColumns(
-        &self,
-        env: &mut JNIEnv,
-        haplotypes: &[FlowBasedHaplotype],
-        reads: &[FlowBasedRead],
-        rows: Vec<&mut [f64]>,
-    ) -> HtsResult<()> {
-        let math = Log10Methods::bind(env)?;
-        self.scoreBoundColumns(env, &math, haplotypes, reads, rows)
+        haplotypes: &[Haplotype],
+        header: &SAMFileHeader,
+        reads: &[TrimmedRead],
+    ) -> HtsResult<SampleEvidenceLikelihoods> {
+        self.computeMatrix(header, reads, None, haplotypes, |hap, order| {
+            FlowBasedHaplotype::fromBases(hap.getBases(), order)
+        })
     }
 
-    fn scoreBoundColumns<'a>(
+    fn computeMatrix<T>(
         &self,
-        env: &mut JNIEnv,
-        math: &Log10Methods,
-        haplotypes: &[FlowBasedHaplotype],
-        reads: &[FlowBasedRead],
-        rows: impl IntoIterator<Item = &'a mut [f64]>,
-    ) -> HtsResult<()> {
-        for (hap, row) in haplotypes.iter().zip(rows) {
-            for (read, slot) in reads.iter().zip(row) {
-                *slot = self.matchRead(env, math, hap, read, self.fbargs.exactMatching)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn matchRead(
-        &self,
-        env: &mut JNIEnv,
-        math: &Log10Methods,
-        haplotype: &FlowBasedHaplotype,
-        read: &FlowBasedRead,
-        exact: bool,
-    ) -> HtsResult<f64> {
-        if read.getDirection() != Direction::REFERENCE {
-            return Err(unreachableState(
-                "Read should be aligned with the reference",
-            ));
-        }
-        if !read.isBaseClipped() && self.fbargs.trimToHaplotype {
-            return Err(unreachableState("Reads should be trimmed to the haplotype"));
-        }
-        if !read.isValid() {
-            return Ok(f64::NEG_INFINITY);
-        }
-        let originalLength = haplotype.getKeyLength();
-        let (left, right) = if exact {
-            (0, originalLength)
-        } else {
-            let start = haplotype.getStart()?;
-            let cigar = haplotype.getCigar().ok_or_else(|| {
-                Failure(
-                    3,
-                    "java.lang.NullPointerException: haplotype cigar is null".into(),
+        header: &SAMFileHeader,
+        reads: &[TrimmedRead],
+        bounds: Option<(&SimpleInterval, Option<&SimpleInterval>)>,
+        haplotypes: &[T],
+        convert: impl Fn(&T, &str) -> HtsResult<FlowBasedHaplotype>,
+    ) -> HtsResult<SampleEvidenceLikelihoods> {
+        let mut groups = HashMap::new();
+        let rg = Self::readGroupInfo(&self.fbargs, &mut groups, reads.first(), header)?;
+        let (left, right, reuse) = if let Some((region, first)) = bounds {
+            let first = first.ok_or_else(|| {
+                exception(
+                    "java.lang.IndexOutOfBoundsException",
+                    "Index 0 out of bounds for length 0",
                 )
             })?;
-            let index = |pos| {
-                getReadIndexForReferenceCoordinateInCigar(start, cigar, pos)
-                    .map_or(READ_INDEX_NOT_FOUND, |v| v.0)
-            };
-            let haplotypeStart = index(read.getTrimmedStart(env)?);
-            let haplotypeEnd = index(read.getTrimmedEnd(env)?);
-            let haplotypeLength = haplotypeEnd.wrapping_sub(haplotypeStart);
-            let bases = invoke!(env, read.asSAMRecord(), "getReadBases", "()[B", &[])?.l()?;
-            let bases = env.auto_local(JByteArray::from(bases));
-            let readLength = if bases.is_null() {
-                0
-            } else {
-                env.get_array_length(&*bases)?
-            };
-            let uncertainty = readLength.wrapping_sub(haplotypeLength).max(0);
-            let len = invoke!(env, haplotype.asAllele(), "length", "()I", &[])?.i()?;
-            let leftClip = haplotypeStart.wrapping_sub(uncertainty).max(0);
-            let rightClip = len
-                .wrapping_sub(haplotypeEnd)
-                .wrapping_sub(1)
-                .wrapping_sub(uncertainty)
-                .max(0);
-            if leftClip >= len || rightClip >= len {
-                return Ok(f64::NEG_INFINITY);
-            }
-            let [clipLeft, leftHmerClip] = haplotype.findLeftClipping(leftClip)?;
-            let [clipRight, rightHmerClip] = haplotype.findRightClipping(rightClip)?;
-            if clipLeft >= originalLength || clipRight >= originalLength {
-                return Ok(f64::NEG_INFINITY);
-            }
-            if leftHmerClip < 0 || rightHmerClip < 0 {
-                return Err(unreachableState("Negative hmer clips found. Check"));
-            }
-            (
-                (clipLeft - ALIGNMENT_UNCERTAINTY).max(0),
-                (originalLength - clipRight)
-                    .wrapping_add(ALIGNMENT_UNCERTAINTY)
-                    .min(originalLength),
-            )
-        };
-        if self.fbargs.flowLikelihoodOptimizedComp {
-            self.optimizedFlowLikelihoodScore(env, math, haplotype, read, left, right)
+            let reuse = self.fbargs.reuseReaderMatrix
+                && self.fbargs.trimToHaplotype
+                && first.getStart() == region.getStart()
+                && first.getEnd() == region.getEnd();
+            (first.getStart(), first.getEnd(), reuse)
         } else {
-            self.flowLikelihoodScore(env, math, haplotype, read, left, right)
+            debug_assert!(self.fbargs.exactMatching && !self.fbargs.trimToHaplotype);
+            (0, 0, false)
+        };
+        let processed = reads
+            .iter()
+            .map(|r| self.processRead(r, &mut groups, &rg, left, right, reuse))
+            .collect::<HtsResult<Vec<_>>>()?;
+        let n = self.fbargs.flowLikelihoodParallelThreads.max(1) as usize;
+        let mut values = Vec::with_capacity(haplotypes.len());
+        for source in haplotypes {
+            let hap = convert(source, &rg.flowOrder)?;
+            let mut row = vec![f64::NEG_INFINITY; reads.len()];
+            let calculate = |out: &mut [f64], offset: usize| {
+                for (v, r) in out.iter_mut().zip(&processed[offset..]) {
+                    if let Some(r) = r {
+                        *v = if self.fbargs.exactMatching {
+                            self.haplotypeReadMatchingExactLength(&hap, r)
+                        } else {
+                            self.haplotypeReadMatching(&hap, r)
+                        };
+                    }
+                }
+            };
+            if n == 1 || row.len() < 2 {
+                calculate(&mut row, 0);
+            } else {
+                let chunk = row.len().div_ceil(n);
+                std::thread::scope(|s| {
+                    for (i, slice) in row.chunks_mut(chunk).enumerate() {
+                        s.spawn(move || calculate(slice, i * chunk));
+                    }
+                });
+            }
+            values.push(row);
         }
+        SampleEvidenceLikelihoods::new(values, reads.len(), None)
+    }
+
+    fn haplotypeReadMatching(&self, h: &FlowBasedHaplotype, r: &FlowRead<'_>) -> f64 {
+        let start = h.readIndex(r.start);
+        let end = h.readIndex(r.end);
+        let uncertainty = (r.length - (end - start)).max(0);
+        let left = (start - uncertainty).max(0);
+        let right = (h.length - end - 1 - uncertainty).max(0);
+        if left >= h.length || right >= h.length {
+            return f64::NEG_INFINITY;
+        }
+        let l = h.findLeftClipping(left);
+        let t = h.findRightClipping(right);
+        if l >= h.key.len() || t >= h.key.len() {
+            return f64::NEG_INFINITY;
+        }
+        self.flowLikelihoodScore(
+            h,
+            r,
+            l.saturating_sub(ALIGNMENT_UNCERTAINTY),
+            h.key.len() - t.saturating_sub(ALIGNMENT_UNCERTAINTY),
+        )
+    }
+
+    fn haplotypeReadMatchingExactLength(&self, h: &FlowBasedHaplotype, r: &FlowRead<'_>) -> f64 {
+        self.flowLikelihoodScore(h, r, 0, h.key.len())
     }
 
     fn flowLikelihoodScore(
         &self,
-        env: &mut JNIEnv,
-        math: &Log10Methods,
         h: &FlowBasedHaplotype,
-        r: &FlowBasedRead,
-        l: i32,
-        u: i32,
-    ) -> HtsResult<f64> {
-        if l > u {
-            return Err(Failure(
-                3,
-                format!("java.lang.IllegalArgumentException: {l} > {u}"),
-            ));
-        }
-        self.score::<false>(env, math, h, r, l, u)
-    }
-    fn optimizedFlowLikelihoodScore(
-        &self,
-        env: &mut JNIEnv,
-        math: &Log10Methods,
-        h: &FlowBasedHaplotype,
-        r: &FlowBasedRead,
-        l: i32,
-        u: i32,
-    ) -> HtsResult<f64> {
-        self.score::<true>(env, math, h, r, l, u)
-    }
-
-    fn score<const OPT: bool>(
-        &self,
-        env: &mut JNIEnv,
-        math: &Log10Methods,
-        h: &FlowBasedHaplotype,
-        r: &FlowBasedRead,
-        l: i32,
-        u: i32,
-    ) -> HtsResult<f64> {
-        let len = u - l;
-        let mut start = 0;
-        if OPT || len > 0 {
-            let first = *r.getFlowOrderArray().first().ok_or_else(|| {
-                Failure(
-                    3,
-                    "java.lang.ArrayIndexOutOfBoundsException: Index 0 out of bounds for length 0"
-                        .into(),
-                )
-            })?;
-            if len > 0 {
-                start = h.getFlowOrderArray()[l as usize..u as usize]
-                    .iter()
-                    .position(|&base| base == first)
-                    .unwrap_or(0) as i32;
-            }
-        }
-        let n = r.getKeyLength();
-        let max = r.getMaxHmer().wrapping_add(1);
+        r: &FlowRead<'_>,
+        left: usize,
+        right: usize,
+    ) -> f64 {
         let mut best = f64::NEG_INFINITY;
-        let logger = self.logger.as_obj();
-        let debug = invoke!(env, logger, "isDebugEnabled", "()Z", &[])?.z()?;
-        while start <= len - n {
-            let mut score = 0.0;
-            let from = (start + l) as usize;
-            for (i, &count) in h.getKey()[from..from + n as usize].iter().enumerate() {
-                let location = (count & 0xff).min(max);
-                let p = r.getProb(i as i32, location)?;
-                let value = if OPT && self.precisionEquals(env, p, COMMON_PROB_VALUE_1)? {
-                    self.commonLog10[0]
-                } else if OPT && self.precisionEquals(env, p, COMMON_PROB_VALUE_2)? {
-                    self.commonLog10[1]
+        if right.saturating_sub(left) < r.count {
+            return best;
+        }
+        let first = h.flowOrderArray[left..right]
+            .iter()
+            .position(|&base| base == r.order0)
+            .unwrap_or(0);
+        let matrix = match &r.matrix {
+            Matrix::Decoded(f) => f,
+            Matrix::Reused(f) => *f,
+        };
+        let fast = self.fbargs.flowLikelihoodOptimizedComp;
+        for s in (left + first..=right - r.count).step_by(ALIGNMENT_UNCERTAINTY) {
+            let mut sum = 0.;
+            for (i, k) in h.key[s..s + r.count].iter().enumerate() {
+                // alignedProb applies getProb's maxHmer clamp.
+                let p = matrix
+                    .alignedProb(r.first + i, (k & 255) as usize)
+                    .expect("valid flow column");
+                // Precision.equals(p,c) allows one ULP around each common probability.
+                let normalized = if fast && p.to_bits().abs_diff(0.988f64.to_bits()) <= 1 {
+                    0.988
+                } else if fast && p.to_bits().abs_diff(0.001f64.to_bits()) <= 1 {
+                    0.001
                 } else {
-                    math.log10(env, p)?
+                    p
                 };
-                score += value;
-                if debug {
-                    env.with_local_frame(8, |env| -> HtsResult<()> {
-                        let name =
-                            crate::reference_types::text(env, r.asSAMRecord(), "getReadName")?;
-                        let prob = env
-                            .call_static_method(
-                                "java/lang/Double",
-                                "toString",
-                                "(D)Ljava/lang/String;",
-                                &[p.into()],
-                            )?
-                            .l()?;
-                        let prob: String =
-                            env.get_string(&jni::objects::JString::from(prob))?.into();
-                        let msg = env.new_string(format!("prob:{name} {i} {location} {prob}"))?;
-                        invoke!(
-                            env,
-                            logger,
-                            "debug",
-                            "(Ljava/lang/String;)V",
-                            &[(&msg).into()]
-                        )?;
-                        Ok(())
-                    })?;
-                }
-                if OPT && score < best {
+                sum += log10(normalized);
+                if fast && sum < best {
                     break;
                 }
             }
-            if score > best {
-                best = score;
+            if sum > best {
+                best = sum;
             }
-            start += ALIGNMENT_UNCERTAINTY;
         }
-        Ok(best)
+        best
     }
+}
 
-    // Resolve Commons Math on first use. Parallel workers share only the pinned
-    // class and method ID, with a thread-local JNIEnv for every invocation.
-    fn precisionEquals(&self, env: &mut JNIEnv, p: f64, expected: f64) -> HtsResult<bool> {
-        use jni::{
-            objects::JClass,
-            signature::{Primitive, ReturnType},
-            sys::jvalue,
-        };
-        let precision = if let Some(binding) = self.precision.get() {
-            binding
+impl FlowBasedAlignmentLikelihoodEngine {
+    pub(crate) fn readGroupInfo(
+        fbargs: &Args,
+        groups: &mut HashMap<String, ReadGroupInfo>,
+        first: Option<&TrimmedRead>,
+        header: &SAMFileHeader,
+    ) -> HtsResult<ReadGroupInfo> {
+        let cycle = fbargs.flowOrderCycleLength;
+        let (order, maxClass, mods) = if let Some(input) = first {
+            let group =
+                getReadGroupInfo(groups, &input.record, fbargs.flow.flowMatrixMods.as_deref())?;
+            (group.flowOrder.as_str(), group.maxClass, group.mods.clone())
         } else {
-            let class = env.find_class("org/apache/commons/math3/util/Precision")?;
-            let class = env.auto_local(class);
-            let equals = env.get_static_method_id(&*class, "equals", "(DD)Z")?;
-            let owner = env.new_global_ref(&*class)?;
-            self.precision.get_or_init(|| Precision { owner, equals })
+            let order = header
+                .getReadGroups()
+                .iter()
+                .filter_map(|rg| rg.getFlowOrder())
+                .find(|s| s.len() as i32 >= cycle)
+                .ok_or_else(|| {
+                    exception(
+                        "org.broadinstitute.hellbender.exceptions.GATKException",
+                        "Unable to perform flow based operations without the flow order",
+                    )
+                })?;
+            (order, 0, Vec::new())
         };
-        let class: &JClass = precision.owner.as_obj().into();
-        // SAFETY: the retained class owns this static equals(DD)Z method.
-        // The argument array and return type exactly match that descriptor.
-        Ok(unsafe {
-            env.call_static_method_unchecked(
-                class,
-                precision.equals,
-                ReturnType::Primitive(Primitive::Boolean),
-                &[jvalue { d: p }, jvalue { d: expected }],
-            )?
-            .z()?
+        let flowOrder = order
+            .get(..cycle as usize)
+            .ok_or_else(|| {
+                exception(
+                    "java.lang.StringIndexOutOfBoundsException",
+                    format!("begin 0, end {cycle}, length {}", order.len()),
+                )
+            })?
+            .to_owned();
+        Ok(ReadGroupInfo {
+            flowOrder,
+            maxClass,
+            mods,
         })
-    }
-}
-
-struct Precision {
-    owner: GlobalRef,
-    equals: jni::objects::JStaticMethodID,
-}
-
-// A batch owns its converted records until the last worker finishes. No borrowed
-// slices or local JNI references outlive the thread on which they were created.
-struct Batch {
-    haplotypes: Vec<FlowBasedHaplotype>,
-    reads: Vec<FlowBasedRead>,
-}
-
-struct Job {
-    batch: Arc<Batch>,
-    columns: std::ops::Range<usize>,
-    values: Vec<f64>,
-    completed: mpsc::Sender<(usize, HtsResult<Vec<f64>>)>,
-}
-
-struct Worker {
-    requests: mpsc::Sender<Option<Job>>,
-    handle: Option<JoinHandle<()>>,
-    values: Vec<f64>,
-}
-
-fn workerFailure() -> Failure {
-    Failure(
-        3,
-        "java.lang.RuntimeException: flow alignment worker failed".into(),
-    )
-}
-
-impl Batch {
-    fn score(
-        self,
-        env: &mut JNIEnv,
-        scoring: &Arc<Scoring>,
-        workers: &mut Vec<Worker>,
-        width: usize,
-        result: &mut [Vec<f64>],
-    ) -> HtsResult<()> {
-        let batch = Arc::new(self);
-        let count = batch.reads.len();
-        let jobs = count.div_ceil(width);
-        while workers.len() < jobs {
-            workers.push(Worker::start(env.get_java_vm()?, Arc::clone(scoring))?);
-        }
-        let (completed, responses) = mpsc::channel();
-        for (index, worker) in workers[..jobs].iter_mut().enumerate() {
-            let first = index * width;
-            let columns = first..(first + width).min(count);
-            let job = Job {
-                batch: Arc::clone(&batch),
-                columns,
-                values: std::mem::take(&mut worker.values),
-                completed: completed.clone(),
-            };
-            worker
-                .requests
-                .send(Some(job))
-                .map_err(|_| workerFailure())?;
-        }
-        drop(completed);
-        // Finishing order cannot reorder the output or select a later failed
-        // column over an earlier one. Copy the original f64 bits without a sum.
-        let mut firstError: Option<(usize, Failure)> = None;
-        for _ in 0..jobs {
-            let (first, response) = responses.recv().map_err(|_| workerFailure())?;
-            match response {
-                Ok(values) => {
-                    let end = (first + width).min(count);
-                    for (row, source) in result.iter_mut().zip(values.chunks_exact(end - first)) {
-                        row[first..end].copy_from_slice(source);
-                    }
-                    workers[first / width].values = values;
-                }
-                Err(error) if firstError.as_ref().is_none_or(|(i, _)| first < *i) => {
-                    firstError = Some((first, error));
-                }
-                Err(_) => {}
-            }
-        }
-        firstError.map_or(Ok(()), |(_, error)| Err(error))
-    }
-}
-
-impl Worker {
-    fn start(vm: JavaVM, scoring: Arc<Scoring>) -> HtsResult<Self> {
-        let (requests, queue) = mpsc::channel::<Option<Job>>();
-        let handle = thread::Builder::new()
-            .name("gatk-flow-align".into())
-            .spawn(move || {
-                // Attach once per worker and retain only the Math binding across jobs.
-                let fail_start = |error: Failure| {
-                    if let Ok(Some(job)) = queue.recv() {
-                        let _ = job.completed.send((job.columns.start, Err(error)));
-                    }
-                };
-                let mut env = match vm.attach_current_thread() {
-                    Ok(env) => env,
-                    Err(error) => return fail_start(error.into()),
-                };
-                let math = match Log10Methods::bind(&mut env) {
-                    Ok(math) => math,
-                    Err(error) => return fail_start(error.into()),
-                };
-                while let Ok(Some(job)) = queue.recv() {
-                    let Job {
-                        batch,
-                        columns,
-                        mut values,
-                        completed,
-                    } = job;
-                    let first = columns.start;
-                    let reads = &batch.reads[columns];
-                    values.resize(batch.haplotypes.len() * reads.len(), 0.0);
-                    let status = env.with_local_frame(32, |env| {
-                        scoring.scoreBoundColumns(
-                            env,
-                            &math,
-                            &batch.haplotypes,
-                            reads,
-                            values.chunks_mut(reads.len()),
-                        )
-                    });
-                    drop(batch);
-                    let failed = status.is_err();
-                    if completed.send((first, status.map(|()| values))).is_err() || failed {
-                        break;
-                    }
-                }
-            })
-            .map_err(|_| workerFailure())?;
-        Ok(Self {
-            requests,
-            handle: Some(handle),
-            values: Vec::new(),
-        })
-    }
-}
-
-impl Drop for Worker {
-    fn drop(&mut self) {
-        // The launcher destroys its JVM after the engine leaves scope, including
-        // error paths. Wait for the attachment guard to detach before then.
-        let _ = self.requests.send(None);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
     }
 }

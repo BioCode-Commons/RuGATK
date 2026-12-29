@@ -1,142 +1,104 @@
-//! Coordinate-sorted HTSJDK destination for HaplotypeBAMWriter.
+//! Local, coordinate-sorted output of HaplotypeBAMWriter.
 #![allow(non_snake_case)]
 use crate::{
-    haplotype_bam_destination::HaplotypeBAMDestination,
-    java_stack_trace::{AtJavaSite, CallerScope, Site},
-    read_utils::createCommonSAMWriter,
-    reference_types::{Failure, HtsResult},
-    sam_file_gatk_read_writer::SAMFileGATKReadWriter,
+    failure::{Failure, HtsResult},
+    gkl_bgzf::SAMJDK_COMPRESSION_LEVEL,
+    haplotype_bam_destination_native::{HaplotypeBAMDestination, HaplotypeReadSink},
+    haplotype_bam_writer_native::{
+        HaplotypeBAMWriter, WriterType, DEFAULT_HAPLOTYPE_READ_GROUP_ID,
+    },
+    queryname_sam::{exception, sam_error, writer_error},
 };
-use jni::{
-    objects::{GlobalRef, JClass, JObject},
-    JNIEnv,
+use ruhtsjdk::htsjdk::samtools::{
+    FactorySAMFileWriter, SAMFileHeader, SAMFileWriterFactory, SAMRecord,
 };
-
-fn site(method: &'static str, line: i32) -> Site {
-    Site::new(
-        "org.broadinstitute.hellbender.utils.haplotype.SAMFileDestination",
-        method,
-        "SAMFileDestination.java",
-        line,
-    )
-}
-
-fn read_utils(method: &'static str, line: i32) -> Site {
-    Site::new(
-        "org.broadinstitute.hellbender.utils.read.ReadUtils",
-        method,
-        "ReadUtils.java",
-        line,
-    )
-}
+use std::{borrow::Cow, path::Path, sync::Arc};
 
 pub struct SAMFileDestination {
     destination: HaplotypeBAMDestination,
-    samWriter: SAMFileGATKReadWriter,
-    samRecordClass: GlobalRef,
-}
-
-impl std::ops::Deref for SAMFileDestination {
-    type Target = HaplotypeBAMDestination;
-
-    fn deref(&self) -> &Self::Target {
-        &self.destination
-    }
+    writerHeader: Arc<SAMFileHeader>,
+    samWriter: FactorySAMFileWriter<'static>,
 }
 
 impl SAMFileDestination {
+    /// The enclosing tool installs the normal GATK BGZF policy, including
+    /// --use-jdk-deflater. This destination never chooses an alternate codec.
     pub fn new(
-        env: &mut JNIEnv,
-        outPath: &JObject,
+        outPath: &Path,
         createBamOutIndex: bool,
         createBamOutMD5: bool,
-        sourceHeader: &JObject,
+        sourceHeader: &SAMFileHeader,
         haplotypeReadGroupID: Option<&str>,
     ) -> HtsResult<Self> {
-        let destination = HaplotypeBAMDestination::new(env, sourceHeader, haplotypeReadGroupID)
-            .at(env, site("<init>", 35))?;
-        let overload = read_utils("createCommonSAMWriter", 957);
-        let caller = site("<init>", 36);
-        crate::utils::nonNull(outPath).map_err(|e| {
-            let utils = "org.broadinstitute.hellbender.utils.Utils";
-            e.at_runtime(&[
-                Site::new(utils, "nonNull", "Utils.java", 643),
-                Site::new(utils, "nonNull", "Utils.java", 631),
-                read_utils("createCommonSAMWriter", 976),
-                overload,
-                caller,
-            ])
-        })?;
-        env.with_local_frame(32, |env| {
-            let class = env.find_class("htsjdk/samtools/SAMRecord")?;
-            let samRecordClass = env.new_global_ref(class)?;
-            let samWriter = createCommonSAMWriter(
-                env,
-                outPath,
-                &JObject::null(),
-                destination.getBAMOutputHeader(),
-                false,
-                createBamOutIndex,
-                createBamOutMD5,
-                &JObject::null(),
-            )
-            .at_pending(env, overload)
-            .at_pending(env, caller)
-            .map_err(|e| {
-                // No reference is supplied to the Path overload. Preserve its
-                // MissingReference exception when a CRAM destination is requested.
-                if e.0 == 2 && e.1 == "A reference file is required for writing CRAM files" {
-                    let mut frames = vec![
-                        read_utils("createCommonSAMWriterFromFactory", 1054),
-                        read_utils("createCommonSAMWriter", 990),
-                        overload,
-                        caller,
-                    ];
-                    frames.extend(CallerScope::frames());
-                    e.with_java_trace(
-                        "org.broadinstitute.hellbender.exceptions.UserException$MissingReference",
-                        &frames,
-                    )
-                } else {
-                    e
-                }
-            })?;
-            Ok(Self {
-                destination,
-                samWriter,
-                samRecordClass,
-            })
-        })
-    }
-
-    pub fn close(&self, env: &mut JNIEnv) -> HtsResult<()> {
-        self.samWriter.close_at(env, site("close", 50))
-    }
-
-    pub fn add(&self, env: &mut JNIEnv, read: &JObject) -> HtsResult<()> {
-        if read.is_null() {
+        let destination = HaplotypeBAMDestination::new(sourceHeader, haplotypeReadGroupID);
+        let mut factory = SAMFileWriterFactory::new();
+        factory
+            .setCompressionLevel(SAMJDK_COMPRESSION_LEVEL)
+            .setCreateIndex(createBamOutIndex)
+            .setCreateMd5File(createBamOutMD5)
+            .setUseAsyncIo(true);
+        // ReadUtils.createCommonSAMWriterFromFactory receives a null reference
+        // for BAM-out, including when HC itself has a reference FASTA.
+        if outPath.as_os_str().as_encoded_bytes().ends_with(b".cram") {
             return Err(Failure(
-                3,
-                "java.lang.IllegalArgumentException: read cannot be null".into(),
-            )
-            .at_runtime(&[
-                Site::new(
-                    "org.broadinstitute.hellbender.utils.Utils",
-                    "nonNull",
-                    "Utils.java",
-                    643,
-                ),
-                site("add", 59),
-            ]));
-        }
-        let class: &JClass = self.samRecordClass.as_obj().into();
-        if !env.is_instance_of(read, class)? {
-            return Err(Failure(
-                3,
-                "java.lang.ClassCastException: expected htsjdk.samtools.SAMRecord".into(),
+                2,
+                "A reference file is required for writing CRAM files".into(),
             ));
         }
-        // SAFETY: checked against the SAMRecord class retained at writer creation.
-        unsafe { self.samWriter.addSAMRecord(env, read) }.at_pending(env, site("add", 60))
+        let writerHeader = Arc::new(
+            destination
+                .getBAMOutputHeader()
+                .tryClone()
+                .map_err(|e| exception(e.className(), e))?,
+        );
+        let samWriter = factory
+            .makeWriter(writerHeader.clone(), false, outPath, None)
+            .map_err(writer_error)?;
+        Ok(Self {
+            destination,
+            writerHeader,
+            samWriter,
+        })
+    }
+}
+
+impl HaplotypeReadSink for SAMFileDestination {
+    fn destination(&self) -> &HaplotypeBAMDestination {
+        &self.destination
+    }
+    fn add(&mut self, read: Cow<'_, SAMRecord>) -> HtsResult<()> {
+        // convertToSAMRecord binds the cloned writer header before enqueue.
+        // Validate sequence names on the caller's thread, not at close.
+        let mut record = read.into_owned();
+        record
+            .setHeaderStrict(self.writerHeader.clone())
+            .map_err(sam_error)?;
+        self.samWriter.addAlignment(record).map_err(writer_error)
+    }
+    fn close(&mut self) -> HtsResult<()> {
+        self.samWriter.close().map_err(writer_error)
+    }
+}
+
+impl HaplotypeBAMWriter<SAMFileDestination> {
+    pub fn new(
+        writerType: WriterType,
+        outputPath: &Path,
+        createBamOutIndex: bool,
+        createBamOutMD5: bool,
+        sourceHeader: &SAMFileHeader,
+    ) -> HtsResult<Self> {
+        let id =
+            (writerType != WriterType::NO_HAPLOTYPES).then_some(DEFAULT_HAPLOTYPE_READ_GROUP_ID);
+        Ok(Self::withDestination(
+            writerType,
+            SAMFileDestination::new(
+                outputPath,
+                createBamOutIndex,
+                createBamOutMD5,
+                sourceHeader,
+                id,
+            )?,
+        ))
     }
 }

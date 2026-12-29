@@ -2,7 +2,9 @@
 #![allow(non_snake_case)]
 use crate::{
     failure::{Failure, HtsResult},
+    gatk_exception::GATKException,
     process_settings::ProcessSettings,
+    user_exception::{UserException, BAD_INPUT},
 };
 use std::{
     io::{self, Read},
@@ -60,10 +62,7 @@ impl Drop for Running {
     }
 }
 pub(crate) fn gatk(message: impl std::fmt::Display) -> Failure {
-    Failure(
-        3,
-        format!("org.broadinstitute.hellbender.exceptions.GATKException: {message}"),
-    )
+    GATKException::new(message)
 }
 pub(crate) fn ioReason(e: &io::Error) -> String {
     let reason = e.to_string();
@@ -74,14 +73,7 @@ pub(crate) fn ioReason(e: &io::Error) -> String {
         .to_owned()
 }
 pub(crate) fn badInput(path: &std::path::Path, error: &io::Error) -> Failure {
-    Failure(
-        2,
-        format!(
-            "org.broadinstitute.hellbender.exceptions.UserException$BadInput: Bad input: {} ({})",
-            path.display(),
-            ioReason(error)
-        ),
-    )
+    UserException::new(format!("{BAD_INPUT}: Bad input: {} ({})", path.display(), ioReason(error)))
 }
 impl Default for ProcessControllerBase {
     fn default() -> Self {

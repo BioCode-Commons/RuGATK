@@ -1,25 +1,16 @@
-//! ReadNameReadFilter argument declarations for the GATK read filter descriptor.
+//! ReadNameReadFilter.test. Read names are matched exactly.
+use super::{bad_record, rf, HtsResult, SAMRecord, Spec};
+use std::collections::HashSet;
 
-#[cfg(feature = "htsjdk-jni")]
-#[allow(non_upper_case_globals)]
-pub(crate) const readNames: crate::command_line_program::Argument =
-    crate::command_line_program::Argument {
-        name: "read-name",
-        short: "",
-        kind: "String",
-        doc: "Keep only reads with this read name",
-        cardinality: crate::command_line_program::Cardinality::ReadFilter(
-            crate::command_line_program::ReadFilterField {
-                owner: Some("ReadNameReadFilter"),
-                member: "readNames",
-                default_value: "null",
-                collection: true,
-                primitive: false,
-                optional: false,
-                expand: true,
-                advanced: false,
-                mutex: &[],
-                allowed: &[],
-            },
-        ),
-    };
+pub(super) const ARGUMENT: (Spec<'static>, &str) = (
+    Spec::new(rf::READ_NAME_LONG_NAME, "", false, true),
+    "ReadNameReadFilter",
+);
+
+#[inline]
+pub(super) fn test(read: &SAMRecord, read_names: &HashSet<&str>) -> HtsResult<bool> {
+    Ok(read
+        .tryGetReadName()
+        .map_err(bad_record)?
+        .is_some_and(|name| read_names.contains(name)))
+}

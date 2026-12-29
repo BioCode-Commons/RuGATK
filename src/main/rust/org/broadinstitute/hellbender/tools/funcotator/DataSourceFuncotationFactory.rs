@@ -52,16 +52,18 @@ impl DataSourceFuncotationFactory {
     }
 }
 
-use super::{locatable, table::Format, vcf_source, xsv, HtsResult, VC};
+use super::{cosmic, locatable, table::Format, vcf_source, xsv, HtsResult, VC};
 use std::collections::HashSet;
 
 pub(in crate::funcotate_segments) enum Source {
+    Cosmic(cosmic::Config),
     Xsv(xsv::Config),
     Locatable(locatable::Config),
     Vcf(vcf_source::Config),
 }
 
 pub(in crate::funcotate_segments) enum Factory {
+    Cosmic(Box<cosmic::CosmicFuncotationFactory>),
     Xsv(xsv::SimpleKeyXsvFuncotationFactory),
     Locatable(Box<locatable::LocatableXsvFuncotationFactory>),
     Vcf(Box<vcf_source::VcfFuncotationFactory>),
@@ -74,6 +76,9 @@ impl Factory {
         format: Format,
     ) -> HtsResult<Self> {
         Ok(match source {
+            Source::Cosmic(config) => Self::Cosmic(Box::new(
+                cosmic::CosmicFuncotationFactory::new(config, overrides, exclude, format)?,
+            )),
             Source::Locatable(config) => Self::Locatable(Box::new(
                 locatable::LocatableXsvFuncotationFactory::new(config, overrides, exclude, format)?,
             )),
@@ -87,6 +92,7 @@ impl Factory {
     }
     pub(in crate::funcotate_segments) fn getInfoString(&self) -> &str {
         match self {
+            Self::Cosmic(f) => f.getInfoString(),
             Self::Xsv(f) => f.getInfoString(),
             Self::Locatable(f) => f.getInfoString(),
             Self::Vcf(f) => f.getInfoString(),
@@ -94,6 +100,7 @@ impl Factory {
     }
     pub(in crate::funcotate_segments) fn getSupportedFuncotationFields(&self) -> &[String] {
         match self {
+            Self::Cosmic(f) => f.getSupportedFuncotationFields(),
             Self::Xsv(f) => f.getSupportedFuncotationFields(),
             Self::Locatable(f) => f.getSupportedFuncotationFields(),
             Self::Vcf(f) => f.getSupportedFuncotationFields(),
@@ -105,13 +112,18 @@ impl Factory {
         lookahead: i32,
     ) -> HtsResult<()> {
         match self {
+            Self::Cosmic(f) => {
+                f.beginVariant();
+                Ok(())
+            }
             Self::Locatable(f) => f.createFuncotationsOnVariant(variant, lookahead),
             Self::Vcf(f) => f.createFuncotationsOnVariant(variant, lookahead),
             Self::Xsv(_) => Ok(()),
         }
     }
-    pub(in crate::funcotate_segments) fn render(&self, gene: &str, alt: usize) -> &str {
+    pub(in crate::funcotate_segments) fn render(&self, transcript: &str, gene: &str, alt: usize) -> &str {
         match self {
+            Self::Cosmic(f) => f.annotation(transcript).render(),
             Self::Xsv(f) => f.createFuncotationsOnVariant(gene).render(),
             Self::Vcf(f) => f.annotation(alt).render(),
             Self::Locatable(f) => f.annotation().render(),

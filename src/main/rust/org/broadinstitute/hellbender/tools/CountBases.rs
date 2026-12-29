@@ -1,39 +1,23 @@
-//! Rust translation of tools/CountBases.java, GATK 4.7.0.0.
+//! CountBases.java, GATK 4.7.0.0. Count the entire read even when only
+//! part of its alignment overlaps a requested interval.
+use crate::{
+    failure::HtsResult,
+    optional_text_output_argument_collection::OptionalTextOutputArgumentCollection,
+    read_walker_native::getLength,
+};
+use ruhtsjdk::htsjdk::samtools::SAMRecord;
 
-pub(crate) fn apply(
-    read: &mut crate::sam_record_read::ReadData,
-) -> crate::reference_types::HtsResult<i64> {
-    Ok(read.getLength()? as i64)
+pub(crate) fn apply(count: &mut i64, read: &SAMRecord) -> HtsResult<()> {
+    apply_length(count, getLength(read)?);
+    Ok(())
 }
 
-pub(crate) const SUMMARY: &str = "Count and print to standard output (and optionally to a file) the total number of bases in a SAM/BAM/CRAM file";
+pub(crate) fn apply_length(count: &mut i64, length: i32) {
+    *count = count.wrapping_add(i64::from(length));
+}
 
 #[allow(non_snake_case)]
-pub(crate) fn onTraversalSuccess(
-    env: &mut jni::JNIEnv,
-    output: Option<&str>,
-    count: i64,
-) -> crate::reference_types::HtsResult<()> {
-    crate::optional_text_output::print_on_traversal_success(
-        env,
-        output,
-        &count.to_string(),
-        crate::java_stack_trace::Site::new(
-            "org.broadinstitute.hellbender.tools.CountBases",
-            "onTraversalSuccess",
-            "CountBases.java",
-            50,
-        ),
-    )
-}
-
-pub fn run(args: &[String]) -> Result<(), String> {
-    crate::read_runtime::with_header_jvm(|env| {
-        crate::gatk_tool::cli::execute_in_jvm(
-            crate::gatk_tool::cli::ReadTool::CountBases,
-            args.to_vec(),
-            env,
-        )
-    })
-    .map_err(|e| e.1)
+pub(crate) fn onTraversalSuccess(count: i64, output: &OptionalTextOutputArgumentCollection<'_>, _info: bool) -> HtsResult<i64> {
+    output.print(count)?;
+    Ok(count)
 }

@@ -1,249 +1,98 @@
-//! Log4j's original console configuration and the loggers used by the native tool.
-use crate::reference_types::HtsResult;
-use jni::{objects::JObject, JNIEnv};
+//! One thread-local threshold for the native command and its HTSJDK calls.
+#![allow(non_snake_case)]
 
-pub(crate) fn initialize(env: &mut JNIEnv) -> HtsResult<()> {
-    let loader = env
-        .call_static_method(
-            "java/lang/ClassLoader",
-            "getSystemClassLoader",
-            "()Ljava/lang/ClassLoader;",
-            &[],
-        )?
-        .l()?;
-    let thread = env
-        .call_static_method(
-            "java/lang/Thread",
-            "currentThread",
-            "()Ljava/lang/Thread;",
-            &[],
-        )?
-        .l()?;
-    let previous = env
-        .call_method(
-            &thread,
-            "getContextClassLoader",
-            "()Ljava/lang/ClassLoader;",
-            &[],
-        )?
-        .l()?;
-    if previous.is_null() {
-        env.call_method(
-            &thread,
-            "setContextClassLoader",
-            "(Ljava/lang/ClassLoader;)V",
-            &[(&loader).into()],
-        )?;
-    }
-    // Let the release Log4j implementation discover its configuration on the classpath.
-    env.call_static_method(
-        "org/apache/logging/log4j/LogManager",
-        "getContext",
-        "(Ljava/lang/ClassLoader;Z)Lorg/apache/logging/log4j/spi/LoggerContext;",
-        &[(&loader).into(), false.into()],
-    )?;
-    Ok(())
-}
-pub(crate) fn log(env: &mut JNIEnv, owner: &str, level: &str, message: &str) -> HtsResult<()> {
-    env.with_local_frame(6, |env| {
-        let logger = getLogger(env, owner)?;
-        let msg = env.new_string(message)?;
-        env.call_method(logger, level, "(Ljava/lang/String;)V", &[(&msg).into()])?;
-        Ok(())
-    })
-}
+use crate::failure::{Failure, HtsResult};
+use ruhtsjdk::htsjdk::samtools::util::{Log, LogLevel};
 
-#[allow(non_snake_case)]
-pub(crate) fn getLogger<'j>(env: &mut JNIEnv<'j>, owner: &str) -> jni::errors::Result<JObject<'j>> {
-    let name = env.new_string(owner)?;
-    let loader = env
-        .call_static_method(
-            "java/lang/ClassLoader",
-            "getSystemClassLoader",
-            "()Ljava/lang/ClassLoader;",
-            &[],
-        )?
-        .l()?;
-    let ctx = env
-        .call_static_method(
-            "org/apache/logging/log4j/LogManager",
-            "getContext",
-            "(Ljava/lang/ClassLoader;Z)Lorg/apache/logging/log4j/spi/LoggerContext;",
-            &[(&loader).into(), false.into()],
-        )?
-        .l()?;
-    let logger = env
-        .call_method(
-            &ctx,
-            "getLogger",
-            "(Ljava/lang/String;)Lorg/apache/logging/log4j/core/Logger;",
-            &[(&name).into()],
-        )?
-        .l()?;
-    Ok(logger)
-}
+pub enum LoggingUtils {}
 
-/// Preserve the formatting of java.lang.String.format used by ProgressMeter.
-#[allow(dead_code)] // Retained for walkers that consume formatted Rust text.
-pub(crate) fn format(env: &mut JNIEnv, pattern: &str, args: &[&JObject]) -> HtsResult<String> {
-    let rendered = formatJava(env, pattern, args)?;
-    crate::reference_types::text(env, &rendered, "toString")
-}
-
-#[allow(non_snake_case)]
-pub(crate) fn formatJava<'j>(
-    env: &mut JNIEnv<'j>,
-    pattern: &str,
-    args: &[&JObject],
-) -> HtsResult<jni::objects::JString<'j>> {
-    let arr = env.new_object_array(args.len() as i32, "java/lang/Object", JObject::null())?;
-    for (i, o) in args.iter().enumerate() {
-        env.set_object_array_element(&arr, i as i32, *o)?;
-    }
-    let fmt = env.new_string(pattern)?;
-    let out = env
-        .call_static_method(
-            "java/lang/String",
-            "format",
-            "(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;",
-            &[(&fmt).into(), (&arr).into()],
-        )?
-        .l()?;
-    Ok(out.into())
-}
-
-/// Propagate the requested Picard/HTSJDK level to the logging frameworks used by the release.
-#[allow(non_snake_case)]
-pub(crate) fn setLoggingLevel(env: &mut JNIEnv, level: &str) -> HtsResult<()> {
-    let (log4j, jul, minlog) = match level {
-        "ERROR" => ("ERROR", "SEVERE", "ERROR"),
-        "" => ("", "", ""),
-        "WARNING" => ("WARN", "WARNING", "WARN"),
-        "INFO" => ("INFO", "INFO", "INFO"),
-        "DEBUG" => ("DEBUG", "FINEST", "DEBUG"),
-        _ => {
-            return Err(crate::reference_types::Failure(
-                3,
-                format!("This log level is not implemented properly: {level}"),
-            ))
-        }
-    };
-    let hlevel = if level.is_empty() {
-        JObject::null()
-    } else {
-        env.get_static_field(
-            "htsjdk/samtools/util/Log$LogLevel",
-            level,
-            "Lhtsjdk/samtools/util/Log$LogLevel;",
-        )?
-        .l()?
-    };
-    env.call_static_method(
-        "htsjdk/samtools/util/Log",
-        "setGlobalLogLevel",
-        "(Lhtsjdk/samtools/util/Log$LogLevel;)V",
-        &[(&hlevel).into()],
-    )?;
-    let loader = env
-        .call_static_method(
-            "java/lang/ClassLoader",
-            "getSystemClassLoader",
-            "()Ljava/lang/ClassLoader;",
-            &[],
-        )?
-        .l()?;
-    let ctx = env
-        .call_static_method(
-            "org/apache/logging/log4j/LogManager",
-            "getContext",
-            "(Ljava/lang/ClassLoader;Z)Lorg/apache/logging/log4j/spi/LoggerContext;",
-            &[(&loader).into(), false.into()],
-        )?
-        .l()?;
-    let config = env
-        .call_method(
-            &ctx,
-            "getConfiguration",
-            "()Lorg/apache/logging/log4j/core/config/Configuration;",
-            &[],
-        )?
-        .l()?;
-    let owner = env.new_string("org.broadinstitute.hellbender.utils.LoggingUtils")?;
-    let logger = env
-        .call_method(
-            config,
-            "getLoggerConfig",
-            "(Ljava/lang/String;)Lorg/apache/logging/log4j/core/config/LoggerConfig;",
-            &[(&owner).into()],
-        )?
-        .l()?;
-    let mapped = if log4j.is_empty() {
-        JObject::null()
-    } else {
-        env.get_static_field(
-            "org/apache/logging/log4j/Level",
-            log4j,
-            "Lorg/apache/logging/log4j/Level;",
-        )?
-        .l()?
-    };
-    env.call_method(
-        logger,
-        "setLevel",
-        "(Lorg/apache/logging/log4j/Level;)V",
-        &[(&mapped).into()],
-    )?;
-    env.call_method(ctx, "updateLoggers", "()V", &[])?;
-    let name = env.new_string("")?;
-    let manager = env
-        .call_static_method(
-            "java/util/logging/LogManager",
-            "getLogManager",
-            "()Ljava/util/logging/LogManager;",
-            &[],
-        )?
-        .l()?;
-    let root = env
-        .call_method(
-            &manager,
-            "getLogger",
-            "(Ljava/lang/String;)Ljava/util/logging/Logger;",
-            &[(&name).into()],
-        )?
-        .l()?;
-    let handlers = jni::objects::JObjectArray::from(
-        env.call_method(&root, "getHandlers", "()[Ljava/util/logging/Handler;", &[])?
-            .l()?,
-    );
-    let mut console = JObject::null();
-    for i in 0..env.get_array_length(&handlers)? {
-        let h = env.get_object_array_element(&handlers, i)?;
-        if env.is_instance_of(&h, "java/util/logging/ConsoleHandler")? {
-            console = h;
-            break;
+impl LoggingUtils {
+    pub fn levelFromLog4jLevel(level: &str) -> Option<LogLevel> {
+        match level {
+            "ERROR" => Some(LogLevel::ERROR),
+            "WARN" => Some(LogLevel::WARNING),
+            "INFO" => Some(LogLevel::INFO),
+            "DEBUG" => Some(LogLevel::DEBUG),
+            _ => None,
         }
     }
-    if console.is_null() {
-        console = env.new_object("java/util/logging/ConsoleHandler", "()V", &[])?;
-        env.call_method(
-            root,
-            "addHandler",
-            "(Ljava/util/logging/Handler;)V",
-            &[(&console).into()],
-        )?;
+
+    pub const fn levelToLog4jLevel(level: LogLevel) -> &'static str {
+        match level {
+            LogLevel::WARNING => "WARN",
+            other => other.name(),
+        }
     }
-    let mapped = if jul.is_empty() {
-        JObject::null()
-    } else {
-        env.get_static_field("java/util/logging/Level", jul, "Ljava/util/logging/Level;")?
-            .l()?
-    };
-    env.call_method(
-        console,
-        "setLevel",
-        "(Ljava/util/logging/Level;)V",
-        &[(&mapped).into()],
-    )?;
-    env.call_static_method("com/esotericsoftware/minlog/Log", minlog, "()V", &[])?;
-    Ok(())
+
+    pub const fn levelToJavaUtilLevel(level: LogLevel) -> &'static str {
+        match level {
+            LogLevel::ERROR => "SEVERE",
+            LogLevel::DEBUG => "FINEST",
+            other => other.name(),
+        }
+    }
+
+    /// The native logger restores the previous level on return and unwind.
+    /// Nested commands and parallel callers never change the process default.
+    pub fn setLoggingLevel<T>(verbosity: LogLevel, run: impl FnOnce() -> T) -> T {
+        Log::withLogLevel(verbosity, run)
+    }
+
+    /// Barclay validates command lines before applying the tool's verbosity.
+    pub(crate) fn logDuringParsing(level: LogLevel, source: &str, message: std::fmt::Arguments<'_>) {
+        use std::{io::Write, time::{SystemTime, UNIX_EPOCH}};
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        let seconds = now.as_secs() as i64;
+        let offset = rupicard_jdk::java::util::date::local_offset_seconds(seconds);
+        let local = (seconds + i64::from(offset)).rem_euclid(86_400);
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "{:02}:{:02}:{:02}.{:03} {:<5} {source} - {message}",
+            local / 3600, local / 60 % 60, local % 60, now.subsec_millis(),
+            Self::levelToLog4jLevel(level),
+        );
+    }
+}
+
+pub(crate) fn parseVerbosity(value: &str) -> HtsResult<LogLevel> {
+    LogLevel::valueOf(value).map_err(|_| Failure(1, format!(
+        "Argument verbosity has a bad value: {value}. '{value}' is not a valid value for LogLevel. Allowed values are Possible values: {{ERROR, WARNING, INFO, DEBUG}} "
+    )))
+}
+
+/// A cleared enum is distinct from an omitted option. It can be bound,
+/// but CommandLineProgram cannot apply it when starting the tool.
+pub(crate) fn bindVerbosity(value: Option<&str>) -> HtsResult<Option<LogLevel>> {
+    match value {
+        Some("null") => Ok(None),
+        value => parseVerbosity(value.unwrap_or("INFO")).map(Some),
+    }
+}
+
+pub(crate) fn withBoundVerbosity<T>(
+    level: Option<LogLevel>,
+    run: impl FnOnce() -> HtsResult<T>,
+) -> HtsResult<T> {
+    let level = level.ok_or_else(|| Failure(3, "java.lang.NullPointerException".into()))?;
+    LoggingUtils::setLoggingLevel(level, run)
+}
+
+pub(crate) fn withVerbosity<T>(
+    value: Option<&str>,
+    run: impl FnOnce() -> HtsResult<T>,
+) -> HtsResult<T> {
+    let level = parseVerbosity(value.unwrap_or("INFO"))?;
+    LoggingUtils::setLoggingLevel(level, run)
+}
+
+pub(crate) fn debugEnabled() -> bool {
+    Log::isEnabled(LogLevel::DEBUG)
+}
+
+pub(crate) fn infoEnabled() -> bool {
+    Log::isEnabled(LogLevel::INFO)
+}
+
+pub(crate) fn warnEnabled() -> bool {
+    Log::isEnabled(LogLevel::WARNING)
 }

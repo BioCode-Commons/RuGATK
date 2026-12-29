@@ -1,53 +1,70 @@
-//! Adapt an HTSJDK SAMRecord iterator to reads in the caller's JNI frames.
+//! The native ReadsDataSource carries the owned SAMRecord as the read.
+//! Move the record out of the reader without cloning its payload or header.
 #![allow(non_snake_case)]
 
 use crate::{
-    reference_types::{Failure, HtsResult},
-    sam_record_read::{callBoolean, callObject, Methods, ReadData},
+    failure::{Failure, HtsResult},
+    variant_walker::native::user,
 };
-use jni::{objects::{JMethodID, JObject}, JNIEnv};
+use ruhtsjdk::htsjdk::samtools::{SAMRecord, SamReadIterator, SamReaderError};
 
-/// The data source owns and closes the iterator. The method bindings live
-/// for the traversal, while each SAMRecord belongs to its own local frame.
-pub(crate) struct SAMRecordToReadIterator<'a, 'j> {
-    samIterator: &'a JObject<'j>,
-    methods: &'a Methods,
-    hasNext: JMethodID,
-    next: JMethodID,
+pub struct SAMRecordToReadIterator<'a> {
+    samIterator: SamReadIterator<'a>,
+    preserveReaderExceptions: bool,
 }
 
-impl<'a, 'j> SAMRecordToReadIterator<'a, 'j> {
-    pub(crate) fn new(
-        env: &mut JNIEnv,
-        samIterator: &'a JObject<'j>,
-        methods: &'a Methods,
+impl<'a> SAMRecordToReadIterator<'a> {
+    pub fn new(samIterator: SamReadIterator<'a>) -> Self {
+        Self { samIterator, preserveReaderExceptions: true }
+    }
+
+    pub(super) fn open(
+        result: Result<SamReadIterator<'a>, SamReaderError>,
+        preserveReaderExceptions: bool,
     ) -> HtsResult<Self> {
-        let hasNext = env.get_method_id("java/util/Iterator", "hasNext", "()Z")?;
-        let next = env.get_method_id("java/util/Iterator", "next", "()Ljava/lang/Object;")?;
-        Ok(Self { samIterator, methods, hasNext, next })
+        let samIterator = result.map_err(|err| {
+            if preserveReaderExceptions { crate::queryname_sam::reader_error(err) } else { user(err) }
+        })?;
+        Ok(Self { samIterator, preserveReaderExceptions })
     }
 
-    #[inline]
-    pub(crate) fn hasNext(&self, env: &mut JNIEnv) -> HtsResult<bool> {
-        // SAFETY: both single-reader and merging iterators implement
-        // java.util.Iterator. The cached zero-argument method returns boolean.
-        Ok(unsafe { callBoolean(env, self.samIterator, self.hasNext, &[]) }?)
+    pub fn hasNext(&mut self) -> bool {
+        self.samIterator.hasNext()
     }
 
-    #[inline]
-    pub(crate) fn next<'read, 'frame>(
-        &'read self,
-        env: &'read mut JNIEnv<'frame>,
-        onNextError: impl FnOnce(&mut JNIEnv<'frame>, Failure) -> Failure,
-    ) -> HtsResult<ReadData<'read, 'frame>> {
-        // SAFETY: the Iterator.next() method returns the SAMRecord as Object.
-        // The data source decorates only failures of next, before adaptation.
-        let record = unsafe { callObject(env, self.samIterator, self.next, &[]) }
-            .map_err(|error| onNextError(env, error.into()))?;
-        ReadData::new(env, self.methods, record)
-    }
-
-    pub(crate) fn iterator(&self) -> &Self {
+    pub fn iterator(&mut self) -> &mut Self {
         self
+    }
+
+    pub(super) fn close(&mut self) {
+        self.samIterator.close();
+    }
+}
+
+impl Iterator for SAMRecordToReadIterator<'_> {
+    type Item = HtsResult<SAMRecord>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.samIterator.next().map(|read| read.map_err(|err| {
+            if self.preserveReaderExceptions {
+                crate::queryname_sam::reader_error(err)
+            } else {
+                Failure(3, err.to_string())
+            }
+        }))
+    }
+}
+
+impl crate::close_at_end_iterator::Cursor for SAMRecordToReadIterator<'_> {
+    type Item = SAMRecord;
+
+    fn hasNext(&mut self) -> HtsResult<bool> {
+        Ok(SAMRecordToReadIterator::hasNext(self))
+    }
+
+    fn next(&mut self) -> HtsResult<SAMRecord> {
+        Iterator::next(self)
+            .unwrap_or_else(|| Err(Failure(3, "java.util.NoSuchElementException".into())))
     }
 }

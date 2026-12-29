@@ -2,38 +2,6 @@
 #![allow(non_snake_case)]
 use crate::genome_loc::GenomeLoc;
 use crate::failure::HtsResult;
-#[cfg(feature = "htsjdk-jni")]
-use jni::{objects::JObject, JNIEnv};
-#[cfg(feature = "htsjdk-jni")]
-pub(crate) fn createSetFromSequenceDictionary(
-    env: &mut JNIEnv,
-    dict: &JObject,
-) -> HtsResult<Vec<GenomeLoc>> {
-    let n = env.call_method(dict, "size", "()I", &[])?.i()?;
-    (0..n)
-        .map(|idx| {
-            env.with_local_frame(4, |env| -> HtsResult<_> {
-                let record = env
-                    .call_method(
-                        dict,
-                        "getSequence",
-                        "(I)Lhtsjdk/samtools/SAMSequenceRecord;",
-                        &[idx.into()],
-                    )?
-                    .l()?;
-                let length = env
-                    .call_method(&record, "getSequenceLength", "()I", &[])?
-                    .i()?;
-                Ok(GenomeLoc {
-                    index: idx,
-                    start: 1,
-                    stop: length,
-                    length,
-                })
-            })
-        })
-        .collect()
-}
 pub(crate) fn subtractRegions(included: Vec<GenomeLoc>, excluded: &[GenomeLoc]) -> Vec<GenomeLoc> {
     let mut output = Vec::new();
     let mut first = 0;

@@ -2,7 +2,8 @@
 use super::{
     unsupported, user,
     variant::{
-        factory::Source, locatable::Config as LocatableConfig, vcf_source::Config as VcfConfig,
+        cosmic::Config as CosmicConfig, factory::Source, locatable::Config as LocatableConfig,
+        vcf_source::Config as VcfConfig,
         xsv::Config as XsvConfig,
     },
     HtsResult,
@@ -66,6 +67,13 @@ pub(super) fn getGencodeSource(
                     };
                     properties.insert(k.trim(), v.trim());
                 }
+                if variant && properties.get("type") == Some(&"cosmic") {
+                    if !names.insert("Cosmic".to_owned()) {
+                        return Err(super::variant::unsupported("duplicate data source name"));
+                    }
+                    tables.push(Source::Cosmic(createCosmicDataSource(&parent, &properties)?));
+                    continue;
+                }
                 if variant && properties.get("type") == Some(&"locatableXSV") {
                     let config =
                         createLocatableXsvDataSource(&parent, &properties, contents.as_bytes())?;
@@ -93,7 +101,7 @@ pub(super) fn getGencodeSource(
                 }
                 if variant && properties.get("type") != Some(&"gencode") {
                     return Err(super::variant::unsupported(
-                        "expected GENCODE, gene-keyed simpleXSV, indexed locatableXSV or indexed VCF",
+                        "expected GENCODE, local COSMIC, gene-keyed simpleXSV, indexed locatableXSV or indexed VCF",
                     ));
                 }
                 if properties.get("type") != Some(&"gencode") {
@@ -146,6 +154,19 @@ pub(super) fn getGencodeSource(
     })?;
     result.tables = tables;
     Ok(result)
+}
+
+fn createCosmicDataSource(parent: &Path, properties: &BTreeMap<&str, &str>) -> HtsResult<CosmicConfig> {
+    use super::variant::unsupported;
+    let get = |key: &str| properties.get(key).copied().filter(|s| !s.is_empty())
+        .ok_or_else(|| unsupported("incomplete COSMIC configuration"));
+    let _name = get("name")?;
+    let version = get("version")?.to_owned();
+    let source = get("src_file")?;
+    if source.contains("://") {
+        return Err(unsupported("expected a local COSMIC database"));
+    }
+    Ok(CosmicConfig { file: parent.join(source), version })
 }
 
 fn createSimpleXsvDataSource(

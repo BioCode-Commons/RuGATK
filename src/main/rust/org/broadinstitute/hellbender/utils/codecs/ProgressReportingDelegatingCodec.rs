@@ -1,234 +1,241 @@
-//! GATK 4.7.0.0 ProgressReportingDelegatingCodec, attached to the original HTSJDK factory.
+//! Progress reporting around the original codec's record and location decoders.
 #![allow(non_snake_case)]
-use crate::{
-    progress_meter::ProgressMeter,
-    reference_types::{text, Failure, HtsResult},
-};
-use jni::{
-    objects::{GlobalRef, JFieldID, JMethodID, JObject, JObjectArray, JValue},
-    signature::{Primitive, ReturnType},
-    sys::jobject,
-    JNIEnv, NativeMethod,
+
+use crate::{command_line_program_native::infoEnabled, failure::Failure, progress_meter::ProgressMeter};
+use ruhtsjdk::htsjdk::{
+    samtools::util::{BlockCompressedInputStream, Locatable, LocationAware},
+    tribble::{
+        index::{tabix::TabixFormat, FactoryCodec},
+        CodecSource, FeatureCodec, FeatureCodecHeader, TribbleException,
+    },
 };
 use std::{
-    cell::{OnceCell, RefCell},
-    panic::{catch_unwind, AssertUnwindSafe},
+    cell::RefCell,
+    io::{self, Read, Write},
     rc::Rc,
 };
 
-const HANDLER: &str = "org/biocodecommons/rugatk/bridge/NativeIndexCodec";
-const HANDLER_BYTES: &[u8] = include_bytes!(concat!(
-    env!("OUT_DIR"),
-    "/org/biocodecommons/rugatk/bridge/NativeIndexCodec.class"
-));
+pub struct ProgressReportingDelegatingCodec<C> {
+    delegatee: Option<C>,
+    pm: Option<ProgressMeter<'static>>,
+}
 
-// IndexFactory invokes its codec synchronously on the indexing thread. Nested invocations
-// get independent meters, and the guard removes its meter even after a failed decode.
-thread_local! { static METERS: RefCell<Vec<ProgressMeter>> = const { RefCell::new(Vec::new()) }; }
-// Keep the Method objects from the active JDK Proxy along with their JNI method IDs.
-// A different Method object still follows the same name-based dispatch.
-struct CodecCalls {
-    delegate: JFieldID,
-    invoke: JMethodID,
-    boolean_value: JMethodID,
-    decode_loc: OnceCell<GlobalRef>,
-    is_done: OnceCell<GlobalRef>,
+impl<C: FeatureCodec> Default for ProgressReportingDelegatingCodec<C> {
+    fn default() -> Self {
+        Self::new()
+    }
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CodecMethod {
-    Decode,
-    IsDone,
-    PathToDataFile,
-    Other,
+
+#[cold]
+fn missing() -> Failure {
+    Failure(
+        3,
+        "java.lang.IllegalStateException: this codec cannot be used without a delegatee.".into(),
+    )
 }
-impl CodecCalls {
-    fn classify(&self, env: &mut JNIEnv, method: &JObject) -> HtsResult<CodecMethod> {
-        for (kind, slot) in [
-            (CodecMethod::Decode, &self.decode_loc),
-            (CodecMethod::IsDone, &self.is_done),
-        ] {
-            if let Some(cached) = slot.get() {
-                if env.is_same_object(method, cached.as_obj())? {
-                    return Ok(kind);
-                }
+
+impl<C: FeatureCodec> ProgressReportingDelegatingCodec<C> {
+    /// FeatureManager also constructs an unbound codec to call canDecode().
+    pub fn new() -> Self {
+        Self { delegatee: None, pm: None }
+    }
+
+    pub fn with_delegatee(
+        delegatee: Option<C>,
+        secondsBetweenUpdates: f64,
+    ) -> Result<Self, Failure> {
+        let mut pm = ProgressMeter::new(secondsBetweenUpdates)?;
+        pm.setLogger(|message| {
+            if infoEnabled() {
+                let _ = writeln!(io::stderr().lock(), "INFO  ProgressMeter - {message}");
+            }
+        });
+        Ok(Self { delegatee, pm: Some(pm) })
+    }
+
+    pub fn getDelegatee(&self) -> Option<&C> {
+        self.delegatee.as_ref()
+    }
+
+    fn delegate(&self) -> Result<&C, Failure> {
+        self.getDelegatee().ok_or_else(missing)
+    }
+
+    pub fn canDecode(&self, path: &str) -> bool {
+        self.getDelegatee().is_some_and(|c| c.canDecode(path))
+    }
+
+    pub fn getFeatureType(&self) -> Result<&'static str, Failure> {
+        Ok(self.delegate()?.getFeatureType())
+    }
+
+    pub fn getTabixFormat(&self) -> io::Result<TabixFormat> {
+        self.delegate().map_err(io::Error::other)?.getTabixFormat().map_err(io::Error::other)
+    }
+
+    pub fn makeSourceFromStream<R: Read>(&self, input: R) -> io::Result<C::Source<R>> {
+        self.delegate().map_err(io::Error::other)?.makeSourceFromStream(input)
+    }
+
+    pub fn makeIndexableSourceFromStream<R: Read>(
+        &self, input: R,
+    ) -> io::Result<C::IndexableSource<R>> {
+        self.delegate().map_err(io::Error::other)?.makeIndexableSourceFromStream(input)
+    }
+
+    pub fn readHeader<S: CodecSource<C>>(
+        &mut self, source: &mut S,
+    ) -> io::Result<FeatureCodecHeader<C::Header>> {
+        self.delegatee.as_mut().ok_or_else(missing).map_err(io::Error::other)?.readHeader(source)
+    }
+
+    pub fn decode<S: CodecSource<C>>(&mut self, source: &mut S) -> io::Result<Option<C::Record>> {
+        self.measured(|c| c.decode(source))
+    }
+
+    pub fn decodeLoc<S: CodecSource<C>>(&mut self, source: &mut S) -> io::Result<Option<C::Record>> {
+        self.measured(|c| c.decodeLoc(source))
+    }
+
+    fn measured(
+        &mut self, read: impl FnOnce(&mut C) -> io::Result<Option<C::Record>>,
+    ) -> io::Result<Option<C::Record>> {
+        let c = self.delegatee.as_mut().ok_or_else(missing).map_err(io::Error::other)?;
+        let pm = self.pm.as_mut().ok_or_else(missing).map_err(io::Error::other)?;
+        if !pm.started() {
+            pm.start().map_err(io::Error::other)?;
+        }
+        // A null return still counts as one successful decode. A failed
+        // decode does not. Resolve the location only at a time check.
+        let record = read(c)?;
+        pm.update(|| {
+            Ok(record.as_ref().map(|r| {
+                (r.getContig().unwrap_or("null").to_owned(), r.getStart())
+            }))
+        }).map_err(io::Error::other)?;
+        Ok(record)
+    }
+
+    pub fn isDone<S: CodecSource<C>>(&mut self, source: &mut S) -> io::Result<bool> {
+        let done = self.delegate().map_err(io::Error::other)?.isDone(source)?;
+        if done {
+            if let Some(pm) = self.pm.as_mut().filter(|pm| pm.started()) {
+                pm.stop().map_err(io::Error::other)?;
             }
         }
-        let role = match text(env, method, "getName")?.as_str() {
-            "decodeLoc" => {
-                if self.decode_loc.get().is_none() {
-                    let _ = self.decode_loc.set(env.new_global_ref(method)?);
-                }
-                CodecMethod::Decode
-            }
-            "decode" => CodecMethod::Decode,
-            "isDone" => {
-                if self.is_done.get().is_none() {
-                    let _ = self.is_done.set(env.new_global_ref(method)?);
-                }
-                CodecMethod::IsDone
-            }
-            "getPathToDataFile" => CodecMethod::PathToDataFile,
-            _ => CodecMethod::Other,
-        };
-        Ok(role)
+        Ok(done)
     }
-}
-thread_local! { static CALLS: RefCell<Vec<Rc<CodecCalls>>> = const { RefCell::new(Vec::new()) }; }
-struct MeterScope;
-impl Drop for MeterScope {
-    fn drop(&mut self) {
-        CALLS.with(|calls| {
-            calls.borrow_mut().pop();
-        });
-        METERS.with(|meters| {
-            meters.borrow_mut().pop();
-        });
+
+    pub fn close<S: CodecSource<C>>(&self, source: &mut S) -> Result<(), Failure> {
+        self.delegate()?.close(source);
+        Ok(())
     }
-}
-fn with_meter<T>(operation: impl FnOnce(&mut ProgressMeter) -> HtsResult<T>) -> HtsResult<T> {
-    METERS.with(|meters| {
-        let mut meters = meters
-            .try_borrow_mut()
-            .map_err(|_| Failure(3, "reentrant progress meter callback".into()))?;
-        operation(
-            meters
-                .last_mut()
-                .ok_or_else(|| Failure(3, "no active indexing progress meter".into()))?,
-        )
-    })
-}
-pub(crate) fn beforeDecode(env: &mut JNIEnv, meter: &mut ProgressMeter) -> HtsResult<()> {
-    if !meter.started() {
-        meter.start(env)?;
-    }
-    Ok(())
-}
-pub(crate) fn onEnd(env: &mut JNIEnv, meter: &mut ProgressMeter) -> HtsResult<()> {
-    if meter.started() {
-        meter.stop(env)?;
-    }
-    Ok(())
-}
-fn dispatch<'j>(
-    env: &mut JNIEnv<'j>,
-    handler: &JObject,
-    proxy: &JObject,
-    method: &JObject,
-    args: &JObjectArray,
-) -> HtsResult<JObject<'j>> {
-    let calls = CALLS
-        .with(|v| v.borrow().last().cloned())
-        .ok_or_else(|| Failure(3, "no active indexing codec".into()))?;
-    let role = calls.classify(env, method)?;
-    // The upstream wrapper inherits FeatureCodec.getPathToDataFile's default method.
-    if role == CodecMethod::PathToDataFile {
-        return Ok(env.call_static_method("java/lang/reflect/InvocationHandler","invokeDefault","(Ljava/lang/Object;Ljava/lang/reflect/Method;[Ljava/lang/Object;)Ljava/lang/Object;",&[proxy.into(),method.into(),args.into()])?.l()?);
-    }
-    let decoding = role == CodecMethod::Decode;
-    if decoding {
-        with_meter(|meter| beforeDecode(env, meter))?;
-    }
-    let target = env
-        .get_field_unchecked(handler, calls.delegate, ReturnType::Object)?
-        .l()?;
-    // invoke is Method.invoke(Object,Object[]); preserve its dispatch and exception path.
-    let value = match unsafe {
-        env.call_method_unchecked(
-            method,
-            calls.invoke,
-            ReturnType::Object,
-            &[
-                JValue::Object(&target).as_jni(),
-                JValue::Object(args.as_ref()).as_jni(),
-            ],
-        )
-    } {
-        Ok(value) => value.l()?,
-        Err(error) => {
-            if let Some(wrapper) = crate::reference_types::exception_if(
-                env,
-                "java/lang/reflect/InvocationTargetException",
-            )? {
-                let cause = env
-                    .call_method(wrapper, "getCause", "()Ljava/lang/Throwable;", &[])?
-                    .l()?;
-                env.throw(jni::objects::JThrowable::from(cause))?;
-            }
-            return Err(error.into());
-        }
-    };
-    if decoding {
-        with_meter(|meter| meter.update_locatable(env, &value))?;
-    }
-    if role == CodecMethod::IsDone
-        && unsafe {
-            // Reflection boxes the primitive boolean returned by FeatureCodec.isDone.
-            env.call_method_unchecked(
-                &value,
-                calls.boolean_value,
-                ReturnType::Primitive(Primitive::Boolean),
-                &[],
-            )
-        }?
-        .z()?
+
+    /// Only a bound codec can implement the infallible getFeatureType() and
+    /// close() signatures of RuHTSJDK. Check the invariant at this boundary.
+    pub fn intoFactoryCodec(
+        self,
+    ) -> Result<impl FactoryCodec<Record = C::Record, Header = C::Header>, Failure>
+    where
+        C: FactoryCodec,
     {
-        with_meter(|meter| onEnd(env, meter))?;
+        self.delegate()?;
+        Ok(IndexCodec(Rc::new(RefCell::new(self))))
     }
-    Ok(value)
 }
-extern "system" fn invoke<'j>(
-    mut env: JNIEnv<'j>,
-    handler: JObject<'j>,
-    proxy: JObject<'j>,
-    method: JObject<'j>,
-    args: JObjectArray<'j>,
-) -> jobject {
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        dispatch(&mut env, &handler, &proxy, &method, &args)
-    }));
-    let failure = match result {
-        Ok(Ok(value)) => return value.into_raw(),
-        Ok(Err(failure)) => failure.1,
-        Err(_) => "Index progress callback panicked".to_owned(),
-    };
-    if !env.exception_check().unwrap_or(true) {
-        let _ = env.throw_new("java/lang/IllegalStateException", failure);
+
+// CodecSource::sourceDone and closeSource receive no codec argument. Share
+// one state per index operation so those calls also reach the delegate,
+// including any records it still holds after the input stream reaches EOF.
+type Shared<C> = Rc<RefCell<ProgressReportingDelegatingCodec<C>>>;
+struct IndexCodec<C>(Shared<C>);
+struct Source<C, S> {
+    inner: S,
+    owner: Option<Shared<C>>,
+}
+
+impl<C> IndexCodec<C> {
+    fn bind<S>(&self, inner: S) -> Source<C, S> {
+        Source { inner, owner: Some(Rc::clone(&self.0)) }
     }
-    std::ptr::null_mut()
 }
-pub(crate) fn withCodec<'j, T>(
-    env: &mut JNIEnv<'j>,
-    delegate: &JObject,
-    use_codec: impl FnOnce(&mut JNIEnv<'j>, &JObject) -> HtsResult<T>,
-) -> HtsResult<T> {
-    let loader = env
-        .call_static_method(
-            "java/lang/ClassLoader",
-            "getSystemClassLoader",
-            "()Ljava/lang/ClassLoader;",
-            &[],
-        )?
-        .l()?;
-    let class = env.define_class(HANDLER, &loader, HANDLER_BYTES)?;
-    env.register_native_methods(&class,&[NativeMethod{name:"invoke".into(),sig:"(Ljava/lang/Object;Ljava/lang/reflect/Method;[Ljava/lang/Object;)Ljava/lang/Object;".into(),fn_ptr:invoke as *mut std::ffi::c_void}])?;
-    let calls = CodecCalls {
-        delegate: env.get_field_id(&class, "delegate", "Ljava/lang/Object;")?,
-        invoke: env.get_method_id(
-            "java/lang/reflect/Method",
-            "invoke",
-            "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
-        )?,
-        boolean_value: env.get_method_id("java/lang/Boolean", "booleanValue", "()Z")?,
-        decode_loc: OnceCell::new(),
-        is_done: OnceCell::new(),
-    };
-    let handler = env.new_object(class, "(Ljava/lang/Object;)V", &[delegate.into()])?;
-    let interface = env.find_class("htsjdk/tribble/FeatureCodec")?;
-    let interfaces = env.new_object_array(1, "java/lang/Class", interface)?;
-    let proxy=env.call_static_method("java/lang/reflect/Proxy","newProxyInstance","(Ljava/lang/ClassLoader;[Ljava/lang/Class;Ljava/lang/reflect/InvocationHandler;)Ljava/lang/Object;",&[(&loader).into(),(&interfaces).into(),(&handler).into()])?.l()?;
-    let meter = ProgressMeter::new(ProgressMeter::DEFAULT_SECONDS_BETWEEN_UPDATES)?;
-    CALLS.with(|items| items.borrow_mut().push(Rc::new(calls)));
-    METERS.with(|meters| meters.borrow_mut().push(meter));
-    let _scope = MeterScope;
-    use_codec(env, &proxy)
+
+impl<C, S: LocationAware> LocationAware for Source<C, S> {
+    fn getPosition(&self) -> i64 {
+        self.inner.getPosition()
+    }
+}
+
+impl<C: FeatureCodec, S: CodecSource<C>> CodecSource<IndexCodec<C>> for Source<C, S> {
+    type Input = S::Input;
+
+    fn fromStream(input: S::Input) -> io::Result<Self> {
+        Ok(Self { inner: S::fromStream(input)?, owner: None })
+    }
+
+    fn decodeRecord(&mut self, codec: &mut IndexCodec<C>) -> io::Result<Option<C::Record>> {
+        codec.0.borrow_mut().decode(&mut self.inner)
+    }
+
+    fn decodeLocation(&mut self, codec: &mut IndexCodec<C>) -> io::Result<Option<C::Record>> {
+        codec.0.borrow_mut().decodeLoc(&mut self.inner)
+    }
+
+    fn readSourceHeader(
+        &mut self, codec: &mut IndexCodec<C>,
+    ) -> io::Result<FeatureCodecHeader<C::Header>> {
+        codec.0.borrow_mut().readHeader(&mut self.inner)
+    }
+
+    fn sourceDone(&mut self) -> io::Result<bool> {
+        match &self.owner {
+            Some(owner) => owner.borrow_mut().isDone(&mut self.inner),
+            None => self.inner.sourceDone(),
+        }
+    }
+
+    fn closeSource(&mut self) {
+        match &self.owner {
+            Some(owner) => owner.borrow().close(&mut self.inner).expect("bound codec"),
+            None => self.inner.closeSource(),
+        }
+    }
+}
+
+impl<C: FeatureCodec> FeatureCodec for IndexCodec<C> {
+    type Record = C::Record;
+    type Header = C::Header;
+    type Source<R: Read> = Source<C, C::Source<R>>;
+    type IndexableSource<R: Read> = Source<C, C::IndexableSource<R>>;
+
+    fn getFeatureType(&self) -> &'static str {
+        self.0.borrow().getFeatureType().expect("bound codec")
+    }
+
+    fn canDecode(&self, path: &str) -> bool {
+        self.0.borrow().canDecode(path)
+    }
+
+    fn makeSourceFromStream<R: Read>(&self, input: R) -> io::Result<Self::Source<R>> {
+        Ok(self.bind(self.0.borrow().makeSourceFromStream(input)?))
+    }
+
+    fn makeIndexableSourceFromStream<R: Read>(&self, input: R) -> io::Result<Self::IndexableSource<R>> {
+        Ok(self.bind(self.0.borrow().makeIndexableSourceFromStream(input)?))
+    }
+
+    fn getTabixFormat(&self) -> Result<TabixFormat, TribbleException> {
+        self.0.borrow().getDelegatee().expect("bound codec").getTabixFormat()
+    }
+    // Like the original decorator, inherit FeatureCodec.getPathToDataFile().
+}
+
+type Bgzf = BlockCompressedInputStream<'static>;
+
+impl<C: FactoryCodec> FactoryCodec for IndexCodec<C> {
+    fn makeFactoryBgzfSource(&self, input: Bgzf) -> io::Result<Self::IndexableSource<Bgzf>> {
+        let codec = self.0.borrow();
+        let inner = codec.getDelegatee().expect("bound codec").makeFactoryBgzfSource(input)?;
+        Ok(self.bind(inner))
+    }
 }

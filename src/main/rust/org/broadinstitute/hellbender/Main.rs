@@ -18,43 +18,62 @@ fn printVersionInfo() {
 }
 
 /// Pinned per-tool usage text, with hidden arguments added on request.
-#[cfg(feature = "jvm-free")]
 #[derive(Clone, Copy)]
 pub(crate) enum ToolUsage {
     GermlineCNV(&'static str),
     CheckReferenceCompatibility,
+    CompareReferences,
     FlowPairHMMAlignReadsToHaplotypes,
     GroundTruthReadsBuilder,
     MergeMutect2CallsWithMC3,
-    #[cfg(all(feature = "preview-file-tools", not(feature = "htsjdk-jni")))]
+    #[cfg(feature = "preview-file-tools")]
     ExampleMultiFeatureWalker,
     CompareIntervalLists,
     CountBasesInReference,
+    FastaReferenceMaker,
+    CountVariants,
+    SplitIntervals,
+    VariantsToTable,
     CountReads,
     CountBases,
     FlagStat,
+    CountReadsSpark,
+    CountBasesSpark,
+    FlagStatSpark,
     GetSampleName,
     IndexFeatureFile,
-    #[cfg(all(feature = "jvm-free", feature = "bwa-index", feature = "gkl-bgzf", not(feature = "htsjdk-jni"), target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(feature = "bwa-index", feature = "gkl-bgzf", target_os = "linux", target_arch = "x86_64"))]
     FilterAlignmentArtifacts,
-    #[cfg(all(feature = "preview-file-tools", not(feature = "htsjdk-jni")))]
+    #[cfg(feature = "preview-file-tools")]
     HtsgetReader,
-    #[cfg(all(feature = "preview-file-tools", not(feature = "htsjdk-jni")))]
+    #[cfg(feature = "preview-file-tools")]
     DownsampleByDuplicateSet,
     PrintReadsHeader,
+    PrintReads,
+    SplitReads,
     #[cfg(feature = "preview-cloud-tools")]
     ParallelCopyGCSDirectoryIntoHDFSSpark,
     #[cfg(feature = "preview-cloud-tools")]
     FuncotatorDataSourceDownloader,
     PrintBGZFBlockInformation,
+    DumpTabixIndex,
+    PrintFileDiagnostics,
+    CRAMIssue8768Detector,
+    SplitCRAM,
+    CreateHadoopBamSplittingIndex,
+    GatherVcfsCloud,
     ConvertHeaderlessHadoopBamShardToBam,
     #[cfg(feature = "gkl-bgzf")]
     VariantAnnotator,
-    #[cfg(not(feature = "htsjdk-jni"))]
     VCFComparator,
+    GenomicsDBImport,
+    GenotypeGVCFs,
+    #[cfg(feature = "gkl-bgzf")]
+    CombineGVCFs,
+    #[cfg(feature = "gkl-bgzf")]
+    ReblockGVCF,
 }
 
-#[cfg(feature = "jvm-free")]
 impl ToolUsage {
     pub(crate) const DETERMINE_GERMLINE_CONTIG_PLOIDY: Self = Self::GermlineCNV(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -80,6 +99,10 @@ impl ToolUsage {
                 env!("CARGO_MANIFEST_DIR"),
                 "/src/main/resources/org/broadinstitute/hellbender/tools/reference/CheckReferenceCompatibility.usage.txt"
             )),
+            Self::CompareReferences => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/main/resources/org/broadinstitute/hellbender/tools/reference/CompareReferences.usage.txt"
+            )),
             Self::FlowPairHMMAlignReadsToHaplotypes => include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/src/main/resources/org/broadinstitute/hellbender/tools/walkers/featuremapping/FlowPairHMMAlignReadsToHaplotypes.usage.txt"
@@ -88,7 +111,7 @@ impl ToolUsage {
                 env!("CARGO_MANIFEST_DIR"),
                 "/src/main/resources/org/broadinstitute/hellbender/tools/walkers/validation/MergeMutect2CallsWithMC3.usage.txt"
             )),
-            #[cfg(all(feature = "preview-file-tools", not(feature = "htsjdk-jni")))]
+            #[cfg(feature = "preview-file-tools")]
             Self::ExampleMultiFeatureWalker => include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/src/main/resources/org/broadinstitute/hellbender/tools/examples/ExampleMultiFeatureWalker.usage.txt"
@@ -100,6 +123,22 @@ impl ToolUsage {
             Self::CountBasesInReference => include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/src/main/resources/org/broadinstitute/hellbender/tools/walkers/fasta/CountBasesInReference.usage.txt"
+            )),
+            Self::FastaReferenceMaker => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/main/resources/org/broadinstitute/hellbender/tools/walkers/fasta/FastaReferenceMaker.usage.txt"
+            )),
+            Self::CountVariants => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/main/resources/org/broadinstitute/hellbender/tools/walkers/CountVariants.usage.txt"
+            )),
+            Self::SplitIntervals => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/main/resources/org/broadinstitute/hellbender/tools/walkers/SplitIntervals.usage.txt"
+            )),
+            Self::VariantsToTable => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/main/resources/org/broadinstitute/hellbender/tools/walkers/variantutils/VariantsToTable.usage.txt"
             )),
             Self::CountReads => include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
@@ -113,6 +152,18 @@ impl ToolUsage {
                 env!("CARGO_MANIFEST_DIR"),
                 "/src/main/resources/org/broadinstitute/hellbender/tools/FlagStat.usage.txt"
             )),
+            Self::CountReadsSpark => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/main/resources/org/broadinstitute/hellbender/tools/spark/pipelines/CountReadsSpark.usage.txt"
+            )),
+            Self::CountBasesSpark => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/main/resources/org/broadinstitute/hellbender/tools/spark/pipelines/CountBasesSpark.usage.txt"
+            )),
+            Self::FlagStatSpark => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/main/resources/org/broadinstitute/hellbender/tools/spark/pipelines/FlagStatSpark.usage.txt"
+            )),
             Self::GetSampleName => include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/src/main/resources/org/broadinstitute/hellbender/tools/GetSampleName.usage.txt"
@@ -121,17 +172,17 @@ impl ToolUsage {
                 env!("CARGO_MANIFEST_DIR"),
                 "/src/main/resources/org/broadinstitute/hellbender/tools/IndexFeatureFile.usage.txt"
             )),
-            #[cfg(all(feature = "jvm-free", feature = "bwa-index", feature = "gkl-bgzf", not(feature = "htsjdk-jni"), target_os = "linux", target_arch = "x86_64"))]
+            #[cfg(all(feature = "bwa-index", feature = "gkl-bgzf", target_os = "linux", target_arch = "x86_64"))]
             Self::FilterAlignmentArtifacts => include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/src/main/resources/org/broadinstitute/hellbender/tools/walkers/realignmentfilter/FilterAlignmentArtifacts.usage.txt"
             )),
-            #[cfg(all(feature = "preview-file-tools", not(feature = "htsjdk-jni")))]
+            #[cfg(feature = "preview-file-tools")]
             Self::HtsgetReader => include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/src/main/resources/org/broadinstitute/hellbender/tools/HtsgetReader.usage.txt"
             )),
-            #[cfg(all(feature = "preview-file-tools", not(feature = "htsjdk-jni")))]
+            #[cfg(feature = "preview-file-tools")]
             Self::DownsampleByDuplicateSet => include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/src/main/resources/org/broadinstitute/hellbender/tools/walkers/consensus/DownsampleByDuplicateSet.usage.txt"
@@ -139,6 +190,14 @@ impl ToolUsage {
             Self::PrintReadsHeader => include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/src/main/resources/org/broadinstitute/hellbender/tools/PrintReadsHeader.usage.txt"
+            )),
+            Self::PrintReads => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/main/resources/org/broadinstitute/hellbender/tools/PrintReads.usage.txt"
+            )),
+            Self::SplitReads => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/main/resources/org/broadinstitute/hellbender/tools/SplitReads.usage.txt"
             )),
             #[cfg(feature = "preview-cloud-tools")]
             Self::ParallelCopyGCSDirectoryIntoHDFSSpark => include_str!(concat!(
@@ -154,6 +213,30 @@ impl ToolUsage {
                 env!("CARGO_MANIFEST_DIR"),
                 "/src/main/resources/org/broadinstitute/hellbender/tools/PrintBGZFBlockInformation.usage.txt"
             )),
+            Self::DumpTabixIndex => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/main/resources/org/broadinstitute/hellbender/tools/DumpTabixIndex.usage.txt"
+            )),
+            Self::PrintFileDiagnostics => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/main/resources/org/broadinstitute/hellbender/tools/PrintFileDiagnostics.usage.txt"
+            )),
+            Self::CRAMIssue8768Detector => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/main/resources/org/broadinstitute/hellbender/tools/CRAMIssue8768Detector.usage.txt"
+            )),
+            Self::SplitCRAM => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/main/resources/org/broadinstitute/hellbender/tools/SplitCRAM.usage.txt"
+            )),
+            Self::CreateHadoopBamSplittingIndex => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/main/resources/org/broadinstitute/hellbender/tools/spark/CreateHadoopBamSplittingIndex.usage.txt"
+            )),
+            Self::GatherVcfsCloud => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/main/resources/org/broadinstitute/hellbender/tools/GatherVcfsCloud.usage.txt"
+            )),
             Self::ConvertHeaderlessHadoopBamShardToBam => include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/src/main/resources/org/broadinstitute/hellbender/tools/ConvertHeaderlessHadoopBamShardToBam.usage.txt"
@@ -163,17 +246,138 @@ impl ToolUsage {
                 env!("CARGO_MANIFEST_DIR"),
                 "/src/main/resources/org/broadinstitute/hellbender/tools/walkers/annotator/VariantAnnotator.usage.txt"
             )),
-            #[cfg(not(feature = "htsjdk-jni"))]
             Self::VCFComparator => include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/src/main/resources/org/broadinstitute/hellbender/tools/walkers/variantutils/VCFComparator.usage.txt"
             )),
+            Self::GenomicsDBImport => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/main/resources/org/broadinstitute/hellbender/tools/genomicsdb/GenomicsDBImport.usage.txt"
+            )),
+            Self::GenotypeGVCFs => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/main/resources/org/broadinstitute/hellbender/tools/walkers/GenotypeGVCFs.usage.txt"
+            )),
+            #[cfg(feature = "gkl-bgzf")]
+            Self::CombineGVCFs => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/main/resources/org/broadinstitute/hellbender/tools/walkers/CombineGVCFs.usage.txt"
+            )),
+            #[cfg(feature = "gkl-bgzf")]
+            Self::ReblockGVCF => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/main/resources/org/broadinstitute/hellbender/tools/walkers/variantutils/ReblockGVCF.usage.txt"
+            )),
+        }
+    }
+
+    /// The release pages contain the defaults at tool construction. A
+    /// configured reader has already converted these properties before
+    /// Barclay sees the command line, even for help and parser errors.
+    #[cold]
+    fn current_text(self) -> std::borrow::Cow<'static, str> {
+        use crate::config_factory_native::{argumentDefault, getGATKConfig, restrictedReadFilters};
+        let page = self.text();
+        if !matches!(self, Self::CountReads | Self::CountBases | Self::FlagStat
+            | Self::PrintReads | Self::PrintReadsHeader | Self::GetSampleName | Self::FastaReferenceMaker
+            | Self::VariantsToTable)
+        {
+            return page.into();
+        }
+        let Some(config) = getGATKConfig() else { return page.into() };
+        let filters = restrictedReadFilters();
+        let (page, conditional) = match (filters.as_deref(), page.split_once(Self::FILTER_HEADING)) {
+            (Some(names), Some((common, groups))) => (common, Some((names, groups))),
+            _ => (page, None),
+        };
+        let mut out = String::with_capacity(page.len());
+        for block in page.split_inclusive("\n\n") {
+            // Only --read-filter lists all discovered classes. The disable
+            // option lists tool defaults, and the inverse option lists none.
+            if let Some(names) = filters.as_deref() {
+                if block.starts_with("--read-filter,") {
+                    if let Some((prefix, _)) = block.split_once("Possible values: {") {
+                        out.push_str(prefix);
+                        Self::append_filter_values(&mut out, names);
+                        out.push_str("\n\n");
+                        continue;
+                    }
+                }
+            }
+            let value = block.trim_start_matches('\n').strip_prefix("--")
+                .and_then(|key| key.split([',', ' ']).next())
+                .and_then(|key| argumentDefault(&config, key));
+            // The usage formatter can break the line between "Default"
+            // and "value:". Keep the surrounding indentation verbatim.
+            if let Some(value) = value {
+                if let Some((before, rest)) = block.rsplit_once("value: ") {
+                    if let Some((_, after)) = rest.split_once(". ") {
+                        out.push_str(before);
+                        out.push_str("value: ");
+                        out.push_str(value);
+                        out.push_str(". ");
+                        out.push_str(after);
+                        continue;
+                    }
+                }
+            }
+            out.push_str(block);
+        }
+        if let Some((names, groups)) = conditional {
+            Self::append_filter_groups(&mut out, groups, |name| names.contains(&name));
+        }
+        out.into()
+    }
+
+    const FILTER_HEADING: &'static str = "Conditional Arguments for readFilter:\n\n";
+
+    // Barclay wraps descriptions in columns 31..120. The released filter
+    // names are ASCII, already sorted ignoring case by the descriptor.
+    #[cold]
+    fn append_filter_values(out: &mut String, names: &[&str]) {
+        if names.is_empty() {
+            out.push_str("Any value allowed");
+            return;
+        }
+        const INDENT: &str = "                              ";
+        out.push_str("Possible values: {");
+        let mut column = out.rsplit_once('\n').map_or(out.len(), |(_, line)| line.len());
+        for (i, name) in names.iter().enumerate() {
+            if i != 0 {
+                if column + 1 + name.len() + 1 > 120 {
+                    out.push('\n');
+                    out.push_str(INDENT);
+                    column = INDENT.len();
+                } else {
+                    out.push(' ');
+                    column += 1;
+                }
+            }
+            out.push_str(name);
+            out.push(if i + 1 == names.len() { '}' } else { ',' });
+            column += name.len() + 1;
+        }
+        out.push(' ');
+    }
+
+    #[cold]
+    fn append_filter_groups(out: &mut String, groups: &str, include: impl Fn(&str) -> bool) {
+        const OWNER: &str = "Valid only if \"";
+        let mut heading = Self::FILTER_HEADING;
+        for group in groups.split(OWNER).skip(1) {
+            let Some((name, _)) = group.split_once('"') else { continue };
+            if include(name) {
+                out.push_str(heading);
+                heading = "";
+                out.push_str(OWNER);
+                out.push_str(group);
+            }
         }
     }
 
     pub(crate) fn print_parse_error_usage(self) {
         if !matches!(self, Self::GermlineCNV(_)) {
-            eprintln!("{}", self.text());
+            eprintln!("{}", self.current_text());
         }
     }
 
@@ -182,7 +386,7 @@ impl ToolUsage {
     #[cold]
     pub(crate) fn print_header_argument_error_usage(self, class: &str) {
         if class.ends_with("$MissingArgument") {
-            if let Some((common, _)) = self.text().split_once("Conditional Arguments for readFilter:\n\n") {
+            if let Some((common, _)) = self.current_text().split_once(Self::FILTER_HEADING) {
                 eprintln!("{common}");
                 return;
             }
@@ -210,15 +414,15 @@ impl ToolUsage {
         args: &rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments<'_>,
     ) {
         use crate::gatk_read_filter_argument_collection::GATKReadFilterArgumentCollection;
-        const FILTERS: &str = "Conditional Arguments for readFilter:\n\n";
-        const OWNER: &str = "Valid only if \"";
-        let Some((common, groups)) = self.text().split_once(FILTERS) else {
-            return self.print_parse_error_usage();
+        let page = self.current_text();
+        let Some((common, groups)) = page.split_once(Self::FILTER_HEADING) else {
+            eprintln!("{page}");
+            return;
         };
         let enabled = args.getUserEnabledReadFilterNames();
         let inverted = args.getUserEnabledInvertedReadFilterNames();
         let defaults: &[&str] = match self {
-            #[cfg(all(feature = "jvm-free", feature = "bwa-index", feature = "gkl-bgzf", not(feature = "htsjdk-jni"), target_os = "linux", target_arch = "x86_64"))]
+            #[cfg(all(feature = "bwa-index", feature = "gkl-bgzf", target_os = "linux", target_arch = "x86_64"))]
             Self::FilterAlignmentArtifacts if !args.getDisableToolDefaultReadFilters() => {
                 crate::filter_alignment_artifacts::getDefaultReadFilters()
             }
@@ -229,18 +433,10 @@ impl ToolUsage {
             return;
         }
         let mut text = common.to_owned();
-        let mut heading = FILTERS;
-        for group in groups.split(OWNER).skip(1) {
-            let Some((name, _)) = group.split_once('"') else { continue };
-            if enabled.iter().chain(inverted).any(|item| item == name)
+        Self::append_filter_groups(&mut text, groups, |name| {
+            enabled.iter().chain(inverted).any(|item| item == name)
                 || (defaults.contains(&name) && !args.getUserDisabledReadFilterNames().iter().any(|item| item == name))
-            {
-                text.push_str(heading);
-                heading = "";
-                text.push_str(OWNER);
-                text.push_str(group);
-            }
-        }
+        });
         eprintln!("{text}");
     }
 
@@ -251,6 +447,22 @@ impl ToolUsage {
         self,
         parsed: &rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments<'_>,
     ) -> crate::failure::HtsResult<bool> {
+        // Argument files can introduce a second explicit help operand
+        // after Main has scanned the original command line.
+        if matches!(self, Self::GenomicsDBImport | Self::GenotypeGVCFs
+            | Self::VCFComparator | Self::CountReads | Self::CountBases
+            | Self::CountReadsSpark | Self::CountBasesSpark | Self::FlagStatSpark
+            | Self::FlagStat | Self::PrintReads | Self::PrintReadsHeader | Self::GetSampleName | Self::SplitReads
+            | Self::CountBasesInReference | Self::CountVariants | Self::SplitIntervals | Self::VariantsToTable
+            | Self::CompareReferences | Self::CheckReferenceCompatibility | Self::FastaReferenceMaker)
+            || self.file_help_operands()
+        {
+            checkHelpOperands(parsed)?;
+        }
+        #[cfg(feature = "gkl-bgzf")]
+        if matches!(self, Self::CombineGVCFs | Self::ReblockGVCF) {
+            checkHelpOperands(parsed)?;
+        }
         let help = parsed.get("help") == Some("true");
         if !help && parsed.get("version") == Some("true") {
             eprintln!("Version:4.7.0.0");
@@ -277,7 +489,6 @@ impl ToolUsage {
                 println!("Tool returned:\n0");
                 return Ok(true);
             }
-            #[cfg(not(feature = "htsjdk-jni"))]
             if matches!(self, Self::VCFComparator) && parsed.get("showHidden") == Some("true") {
                 // VCFComparator has one @Hidden argument, between output and pedigree.
                 const HIDDEN: &str = "--output-warnings <GATKPath>  Output warnings to a file, useful for testing  Default value: null. \n\n";
@@ -287,41 +498,87 @@ impl ToolUsage {
                     return Ok(true);
                 }
             }
-            eprint!("{}", self.text());
+            eprint!("{}", self.current_text());
         }
         println!("Tool returned:\n0");
         Ok(true)
     }
 }
 
-#[cfg(feature = "jvm-free")]
 #[allow(non_snake_case)]
 pub fn getToolDeprecationMessage(toolName: &str) -> Option<String> {
     crate::deprecated_tools_registry::DeprecatedToolsRegistry::getToolDeprecationInfo(toolName)
 }
 
-#[cfg(feature = "htsjdk-jni")]
-pub(crate) fn print_version_to_system_out(env: &mut jni::JNIEnv) -> crate::reference_types::HtsResult<()> {
-    let out = env.get_static_field("java/lang/System", "out", "Ljava/io/PrintStream;")?.l()?;
-    use crate::runtime_utils;
-    let name = runtime_utils::getToolkitName(env)?;
-    let version = runtime_utils::getVersion(env)?;
-    let first = env.new_string(format!("{name} v{version}"))?;
-    env.call_method(&out, "println", "(Ljava/lang/String;)V", &[(&first).into()])?;
-    if let Some(attrs) = runtime_utils::getManifest(env)? {
-        for (label, key) in [("HTSJDK", "htsjdk-Version"), ("Picard", "Picard-Version")] {
-            let value = runtime_utils::attribute(env, &attrs, key)?;
-            let line = env.new_string(format!("{label} Version: {value}"))?;
-            env.call_method(&out, "println", "(Ljava/lang/String;)V", &[(&line).into()])?;
+#[allow(non_snake_case)]
+pub fn getUnknownCommandMessage<'a>(
+    classes: impl IntoIterator<Item = &'a str>,
+    command: &str,
+) -> Result<String, crate::failure::Failure> {
+    match getToolDeprecationMessage(command) {
+        Some(message) => Ok(message),
+        None => getSuggestedAlternateCommand(classes, command),
+    }
+}
+
+#[allow(non_snake_case)]
+pub fn getSuggestedAlternateCommand<'a>(
+    classes: impl IntoIterator<Item = &'a str>,
+    command: &str,
+) -> Result<String, crate::failure::Failure> {
+    use crate::failure::Failure;
+    use ruhtsjdk::htsjdk::samtools::util::StringUtil;
+    const HELP_SIMILARITY_FLOOR: i32 = 7;
+    const MINIMUM_SUBSTRING_LENGTH: usize = 5;
+
+    let allow_substring = command.encode_utf16().take(MINIMUM_SUBSTRING_LENGTH).count()
+        == MINIMUM_SUBSTRING_LENGTH;
+    let mut best_distance = HELP_SIMILARITY_FLOOR;
+    let mut candidates = Vec::new();
+    let mut total = 0;
+    for name in classes {
+        total += 1;
+        if name == command {
+            return Err(Failure(3, format!("java.lang.RuntimeException: Command matches: {command}")));
+        }
+        let distance = if name.starts_with(command) || allow_substring && name.contains(command) {
+            0
+        } else {
+            // StringUtil charges four per deleted byte. Two necessary deletions
+            // cannot beat the threshold, even with free adjacent swaps.
+            if name.is_ascii() && command.len().saturating_sub(name.len()) >= 2 {
+                continue;
+            }
+            StringUtil::levenshteinDistance(command, name, 0, 2, 1, 4).map_err(|error| {
+                Failure(3, format!("java.lang.ArrayIndexOutOfBoundsException: {error}"))
+            })?
+        };
+        if distance < best_distance {
+            best_distance = distance;
+            candidates.clear();
+        }
+        if distance == best_distance && distance < HELP_SIMILARITY_FLOOR {
+            candidates.push(name);
         }
     }
-    Ok(())
+    let mut message = format!("'{command}' is not a valid command.\n");
+    if !candidates.is_empty() && !(best_distance == 0 && candidates.len() == total) {
+        message.push_str(if candidates.len() == 1 {
+            "Did you mean this?\n"
+        } else {
+            "Did you mean one of these?\n"
+        });
+        for name in candidates {
+            message.push_str("        ");
+            message.push_str(name);
+        }
+    }
+    Ok(message)
 }
 
 /// Main.setupConfigAndExtractProgram initializes configuration even when
 /// the request returns before a tool is instantiated. Normal dispatch leaves
 /// the configuration scope to the tool so no file is loaded twice.
-#[cfg(feature = "jvm-free")]
 #[allow(non_snake_case)]
 pub(crate) fn globalRequest(
     argv: &[impl AsRef<std::ffi::OsStr>],
@@ -332,7 +589,6 @@ pub(crate) fn globalRequest(
 
 // A library call already has the command name separately. Its first option
 // is not the command, and --help there requests that tool's own usage.
-#[cfg(feature = "jvm-free")]
 #[allow(non_snake_case)]
 pub(crate) fn namedRequest(
     name: &str,
@@ -342,7 +598,6 @@ pub(crate) fn namedRequest(
 }
 
 /// Library callers pass the tool name separately from the command arguments.
-#[cfg(feature = "jvm-free")]
 pub(crate) fn run_named<T: AsRef<std::ffi::OsStr>>(
     name: &str,
     args: &[T],
@@ -354,7 +609,6 @@ pub(crate) fn run_named<T: AsRef<std::ffi::OsStr>>(
     }
 }
 
-#[cfg(feature = "jvm-free")]
 #[allow(non_snake_case)]
 fn globalRequestFor(
     first: Option<&str>,
@@ -387,7 +641,6 @@ fn globalRequestFor(
     Some(Ok(()))
 }
 
-#[cfg(feature = "jvm-free")]
 #[allow(non_snake_case)]
 pub(crate) fn handleGlobalRequest(argv: &[std::ffi::OsString]) -> Option<ExitCode> {
     globalRequest(argv).map(crate::variant_walker::native::report)
@@ -396,7 +649,6 @@ pub(crate) fn handleGlobalRequest(argv: &[std::ffi::OsString]) -> Option<ExitCod
 /// Ordinary command lines do not load the usage pages or parse arguments twice.
 /// A help request still goes through Barclay. An unknown switch must fail even
 /// when help is present, while a missing required input must not start a walker.
-#[cfg(feature = "jvm-free")]
 #[allow(non_snake_case)]
 pub(crate) fn toolHelp(
     name: &str,
@@ -408,7 +660,52 @@ pub(crate) fn toolHelp(
     renderToolHelp(name, args)
 }
 
-#[cfg(feature = "jvm-free")]
+impl ToolUsage {
+    pub(crate) fn file_help_operands(self) -> bool {
+        matches!(self, Self::DumpTabixIndex | Self::PrintFileDiagnostics
+            | Self::CreateHadoopBamSplittingIndex | Self::CompareIntervalLists
+            | Self::SplitCRAM | Self::CRAMIssue8768Detector
+            | Self::IndexFeatureFile | Self::PrintBGZFBlockInformation | Self::GatherVcfsCloud)
+    }
+}
+
+#[allow(non_snake_case)]
+fn checkHelpOperands(
+    parsed: &rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments<'_>,
+) -> crate::failure::HtsResult<()> {
+    if parsed.values("help").len() > 1 {
+        return Err(crate::failure::Failure(3, concat!(
+            "joptsimple.MultipleArgumentsForOptionException: Found multiple arguments ",
+            "for option h/help, but you asked for only one"
+        ).into()));
+    }
+    Ok(())
+}
+
+fn page(name: &str, show_hidden: bool) -> Option<&'static str> {
+    include!(concat!(env!("OUT_DIR"), "/tool_usage.rs"))
+}
+
+/// An arguments file can supply a special request after Main has dispatched
+/// the tool. Reuse the bundled page without reopening the arguments file.
+pub(crate) fn handle_file_request(
+    name: &str,
+    parsed: &rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments<'_>,
+) -> crate::failure::HtsResult<bool> {
+    checkHelpOperands(parsed)?;
+    if parsed.get("help") == Some("true") {
+        let text = page(name, parsed.get("showHidden") == Some("true"))
+            .ok_or_else(|| crate::failure::Failure(3, format!("Missing usage page for {name}")))?;
+        eprint!("{text}");
+    } else if parsed.get("version") == Some("true") {
+        eprintln!("Version:4.7.0.0");
+    } else {
+        return Ok(false);
+    }
+    println!("Tool returned:\n0");
+    Ok(true)
+}
+
 #[cold]
 #[allow(non_snake_case)]
 fn renderToolHelp(
@@ -417,26 +714,23 @@ fn renderToolHelp(
 ) -> Option<crate::failure::HtsResult<()>> {
     use rupicard_barclay::argparser::command_line_argument_parser::{ArgumentSpec, CommandLineArgumentParser};
 
-    fn page(name: &str, show_hidden: bool) -> Option<&'static str> {
-        include!(concat!(env!("OUT_DIR"), "/tool_usage.rs"))
+    let native_read_options = matches!(name, "CountReads" | "CountBases" | "FlagStat"
+        | "PrintReads" | "PrintReadsHeader" | "GetSampleName" | "FastaReferenceMaker");
+    // Reader configuration determines which filter options are registered.
+    // Leave configured help to the same reader parser, so the file is read
+    // once and unused annotation packages do not reject a valid request.
+    if (native_read_options || name == "VariantsToTable")
+        && (args.iter().any(|arg| arg.as_ref() == "--gatk-config-file")
+            || std::path::Path::new("GATKConfig.properties").exists())
+    {
+        return None;
     }
-
     let standard = page(name, false)?;
     let complete = page(name, true)?;
     let args = args.iter().map(|arg| arg.as_ref().to_str().map(str::to_owned)).collect::<Option<Vec<_>>>()?;
-    let _config = match crate::config_factory_native::initializeConfigurationsFromCommandLineArgs(&args) {
-        Ok(scope) => scope,
-        Err(error) => return Some(Err(error)),
-    };
-    if crate::config_factory_native::firstNonDefaultSetting().is_some() {
-        return None;
-    }
-
-    // Only option names, aliases and Boolean arity are needed before
-    // Barclay returns for help. Use the pinned release's unabridged option
-    // declarations, including hidden options, not examples in the preamble.
+    // Include hidden declarations, but not examples in the preamble.
     let (_, declarations) = complete.split_once("Version:4.7.0.0\n")?;
-    let specs: Vec<_> = declarations.lines().filter_map(|line| {
+    let mut specs: Vec<_> = declarations.lines().filter_map(|line| {
         let (aliases, rest) = line.strip_prefix("--")?.split_once(" <")?;
         if aliases.contains(' ') {
             return None;
@@ -444,13 +738,72 @@ fn renderToolHelp(
         let (long, short) = aliases.split_once(",-").unwrap_or((aliases, ""));
         Some(ArgumentSpec::new(long, short, rest.starts_with("Boolean>"), false))
     }).collect();
-    let parsed = match CommandLineArgumentParser::new(&specs).parseArguments(&args) {
+    let comparator = name == "VCFComparator";
+    if comparator {
+        // A help-shaped token can also be a value, or a flag set to false.
+        // The usage page omits repeated aliases and collection/tag metadata.
+        // Retain documented options for true help, but use the same binding
+        // rules as normal execution for the tool's registered options.
+        let native = crate::vcf_comparator::argumentSpecs();
+        for spec in &mut specs {
+            if let Some(field) = native.iter().find(|field| field.name == spec.name) {
+                *spec = *field;
+            }
+        }
+    }
+    let parser = CommandLineArgumentParser::new(&specs);
+    // A false or consumed help token falls through to the command. Leave
+    // configuration, nested argument files and list expansion to that one
+    // parse, including deduplication across repeated --arguments_file.
+    let file_command = matches!(name, "DumpTabixIndex" | "PrintFileDiagnostics"
+        | "CreateHadoopBamSplittingIndex" | "CompareIntervalLists"
+        | "SplitCRAM" | "CRAMIssue8768Detector"
+        | "IndexFeatureFile" | "PrintBGZFBlockInformation" | "GatherVcfsCloud");
+    let walker_command = native_read_options || matches!(name,
+        "CountReadsSpark" | "CountBasesSpark" | "FlagStatSpark"
+        | "CountBasesInReference" | "SplitReads"
+        | "CountVariants" | "SplitIntervals" | "VariantsToTable"
+        | "CompareReferences" | "CheckReferenceCompatibility");
+    let joint_command = matches!(name, "GenomicsDBImport" | "GenotypeGVCFs"
+        | "CombineGVCFs" | "ReblockGVCF");
+    let count_command = matches!(name,
+        "CollectReadCounts" | "CollectAllelicCounts" | "CollectAllelicCountsSpark");
+    let scan_only = comparator || file_command || walker_command || joint_command || count_command;
+    let scanned = scan_only.then(|| parser.parseOptionSet(&args));
+    // These commands bind all documented options. Their native parser
+    // retains aliases omitted by the help page in missing-value diagnostics.
+    if (file_command || native_read_options) && matches!(&scanned, Some(Err(_))) {
+        return None;
+    }
+    if let Some(Ok(parsed)) = &scanned {
+        // Let the count commands' Barclay parser check ambiguous flags in
+        // lookup order, before expanding argument files or opening inputs.
+        if count_command && (parsed.values("help").len() > 1 || parsed.values("showHidden").len() > 1) {
+            return None;
+        }
+        if parsed.values("help").len() <= 1 && parsed.get("help") != Some("true") {
+            return None;
+        }
+    }
+    let _config = match crate::config_factory_native::initializeConfigurationsFromCommandLineArgs(&args) {
+        Ok(scope) => scope,
+        Err(error) => return Some(Err(error)),
+    };
+    if crate::config_factory_native::firstNonDefaultSetting().is_some() {
+        return None;
+    }
+    let parsed = match scanned.unwrap_or_else(|| parser.parseArguments(&args)) {
         Ok(parsed) => parsed,
         Err(error) => {
             eprintln!("{standard}");
             return Some(Err(crate::failure::Failure(1, error.to_string())));
         }
     };
+    if scan_only {
+        if let Err(error) = checkHelpOperands(&parsed) {
+            return Some(Err(error));
+        }
+    }
     if parsed.get("help") != Some("true") {
         return None;
     }
@@ -462,7 +815,6 @@ fn renderToolHelp(
 
 /// The read worker and the main CLI share the same native commands. Their
 /// arguments still go through Main's version and help dispatch before use.
-#[cfg(feature = "jvm-free")]
 #[allow(non_snake_case)]
 pub(crate) fn readTool(name: &str) -> Option<fn(&[std::ffi::OsString]) -> ExitCode> {
     use crate::read_walker_native::sam::SAMWriterReadWalker;
@@ -471,7 +823,7 @@ pub(crate) fn readTool(name: &str) -> Option<fn(&[std::ffi::OsString]) -> ExitCo
         "CountBases" => |args| crate::read_walker_native::run_os("CountBases", args),
         "FlagStat" => |args| crate::read_walker_native::run_os("FlagStat", args),
         "GetSampleName" => crate::get_sample_name_native::run_os,
-        #[cfg(all(feature = "preview-file-tools", not(feature = "htsjdk-jni")))]
+        #[cfg(feature = "preview-file-tools")]
         "DownsampleByDuplicateSet" => crate::downsample_by_duplicate_set::run_os,
         "PrintReadsHeader" => |args| crate::print_reads_header_native::COMMAND.run_os(args),
         "PrintReads" => crate::print_reads_native::PrintReads::run_os,
@@ -486,13 +838,21 @@ pub(crate) fn readTool(name: &str) -> Option<fn(&[std::ffi::OsString]) -> ExitCo
 
 #[allow(non_snake_case)]
 pub fn mainEntry() -> ExitCode {
-    #[cfg(not(feature = "jvm-free"))]
-    if env::var_os("RUGATK_BACKEND").is_some_and(|backend| backend == "jvm-free") {
-        eprintln!("RUGATK_BACKEND=jvm-free requires a JVM-free RuGATK executable");
-        return ExitCode::from(69);
+    // Older launchers set these two native markers. Neither selects a backend.
+    if env::var_os("RUGATK_BACKEND").is_some_and(|v| v != "rust" && v != "jvm-free") {
+        eprintln!("Backend selection is unavailable. Unset RUGATK_BACKEND.");
+        return ExitCode::FAILURE;
     }
     let argv: Vec<_> = env::args_os().skip(1).collect();
-    #[cfg(feature = "jvm-free")]
+    for arg in &argv {
+        let name = arg.as_encoded_bytes().split(|&b| b == b'=').next().unwrap_or_default();
+        if let Ok(name @ ("--java-options" | "--debug-port" | "--debug-suspend")) =
+            std::str::from_utf8(name)
+        {
+            eprintln!("Unsupported launcher option: {name}");
+            return ExitCode::from(3);
+        }
+    }
     if let Some(status) = handleGlobalRequest(&argv) {
         return status;
     }
@@ -506,7 +866,6 @@ pub fn mainEntry() -> ExitCode {
     };
     // A JVM-free executable can only dispatch tools that have a native entry.
     // Use the same ordered registry for --list and for the dispatch guard.
-    #[cfg(feature = "jvm-free")]
     {
         use crate::read_walker_native::sam::SAMWriterReadWalker;
         use usage::{TOOLS, toolNames};
@@ -523,15 +882,20 @@ pub fn mainEntry() -> ExitCode {
             return crate::picard_command_line_program_executor::instanceMain(name, argv.into_iter().skip(1));
         }
         if !TOOLS.iter().any(|info| info.name == tool) {
-            if let Some(message) = getToolDeprecationMessage(tool) {
-                // Show only commands that can run in this build, as --help does.
-                eprintln!("{}", toolNames());
-                return crate::variant_walker::native::report(Err(
-                    crate::variant_walker::native::user(message),
-                ));
+            if usage::knownProgram(tool) {
+                eprintln!("{tool} is not available in the JVM-free build");
+                return ExitCode::from(69);
             }
-            eprintln!("{tool} is not available in the JVM-free build");
-            return ExitCode::from(69);
+            let _config = match crate::config_factory_native::initializeConfigurationsFromCommandLineArgs(&argv) {
+                Ok(scope) => scope,
+                Err(error) => return crate::variant_walker::native::report(Err(error)),
+            };
+            usage::printUsage(std::io::stderr());
+            let error = match getUnknownCommandMessage(usage::names(), tool) {
+                Ok(message) => crate::variant_walker::native::user(message),
+                Err(error) => error,
+            };
+            return crate::variant_walker::native::report(Err(error));
         }
         if let Some(result) = toolHelp(tool, args) {
             return crate::variant_walker::native::report(result);
@@ -540,7 +904,7 @@ pub fn mainEntry() -> ExitCode {
             return run(args);
         }
         match tool {
-            #[cfg(all(feature = "jvm-free", feature = "bwa-index", feature = "gkl-bgzf", not(feature = "htsjdk-jni"), target_os = "linux", target_arch = "x86_64"))]
+            #[cfg(all(feature = "bwa-index", feature = "gkl-bgzf", target_os = "linux", target_arch = "x86_64"))]
             "FilterAlignmentArtifacts" => return crate::filter_alignment_artifacts::run_os(args),
             "AnnotateIntervals" => return crate::annotate_intervals::run_os(args),
             "PreprocessIntervals" => return crate::preprocess_intervals::run_os(args),
@@ -613,11 +977,13 @@ pub fn mainEntry() -> ExitCode {
             #[cfg(feature = "gkl-bgzf")]
             "CombineGVCFs" => return crate::combine_gvcfs::run_os(args),
             #[cfg(feature = "gkl-bgzf")]
+            "ReblockGVCF" => return crate::reblock_gvcf::run_os(args),
+            #[cfg(feature = "gkl-bgzf")]
             "GnarlyGenotyper" => return crate::gnarly_genotyper::run_os(args),
             "BaseRecalibrator" => return crate::base_recalibrator::native::run_os(args),
             "GatherBQSRReports" => return crate::gather_bqsr_reports::run_os(args),
             "CheckReferenceCompatibility" => return crate::check_reference_compatibility::run_os(args),
-            #[cfg(all(feature = "preview-file-tools", not(feature = "htsjdk-jni")))]
+            #[cfg(feature = "preview-file-tools")]
             "ExampleMultiFeatureWalker" => return crate::example_multi_feature_walker::run_os(args),
             #[cfg(all(feature = "bwa-index", target_os = "linux", target_arch = "x86_64"))]
             "BwaSpark" => return crate::bwa_spark::run_os::<crate::bwa_spark::BwaSpark>(args),
@@ -694,7 +1060,7 @@ pub fn mainEntry() -> ExitCode {
             "CollectF1R2Counts" => return crate::collect_f1r2_counts::run_os(args),
             "VariantFiltration" => return crate::variant_filtration::run_os(args),
             "PrintFileDiagnostics" => return crate::print_file_diagnostics_native::run_os(args),
-            #[cfg(all(feature = "preview-file-tools", not(feature = "htsjdk-jni")))]
+            #[cfg(feature = "preview-file-tools")]
             "HtsgetReader" => return crate::htsget_reader::run_os(args),
             "CompareBaseQualities" => return crate::compare_base_qualities::run_cli_os(args),
             "PrintDistantMates" => return crate::print_distant_mates::run_cli_os(args),
@@ -706,52 +1072,7 @@ pub fn mainEntry() -> ExitCode {
             _ => {}
         }
     }
-    #[cfg(feature = "htsjdk-jni")]
-    if tool == "PrintBGZFBlockInformation" {
-        return crate::print_bgzf_block_information::run_os(args);
-    }
-    #[cfg(feature = "htsjdk-jni")]
-    if tool == "CalculateContamination" {
-        return crate::calculate_contamination_cli::run_os(args);
-    }
-    #[cfg(feature = "htsjdk-jni")]
-    if tool == "GetNormalArtifactData" {
-        return crate::get_normal_artifact_data_cli::run_os(args);
-    }
-    #[cfg(feature = "htsjdk-jni")]
-    if tool == "GetPileupSummaries" {
-        return crate::get_pileup_summaries_cli::run_os(args);
-    }
-    #[cfg(feature = "htsjdk-jni")]
-    if tool == "ReblockGVCF" {
-        return crate::reblock_gvcf::cli::run_os(args);
-    }
-    #[cfg(feature = "htsjdk-jni")]
-    if tool == "LearnReadOrientationModel" {
-        return crate::learn_read_orientation_model_cli::run_os(args);
-    }
-    #[cfg(all(feature = "htsjdk-jni",feature = "jdk-math"))]
-    if tool == "AddFlowSNVQuality" {
-        return crate::add_flow_snv_quality_cli::run_os(args);
-    }
-    #[cfg(all(feature = "htsjdk-jni", feature = "jdk-math"))]
-    if tool == "FlowPairHMMAlignReadsToHaplotypes" {
-        return crate::flow_pair_hmm_align_reads_to_haplotypes::cli::run_os(args);
-    }
-    #[cfg(all(feature = "htsjdk-jni", feature = "jdk-math"))]
-    if tool=="HaplotypeCaller" {
-        return crate::haplotype_caller_cli::run_os(args);
-    }
-    #[cfg(feature = "htsjdk-jni")]
-    if tool == "GenotypeGVCFs" {
-        return crate::genotype_gvcfs_cli::run_os(args);
-    }
-    #[cfg(feature = "htsjdk-jni")]
-    if tool == "GenomicsDBImport" {
-        return crate::genomicsdb_import_cli::run_os(args);
-    }
-    #[cfg(all(feature = "native-import-cli", not(feature = "htsjdk-jni")))]
-    if tool == "GenomicsDBImport" || (cfg!(feature = "jvm-free") && tool == "GenotypeGVCFs") {
+    if tool == "GenomicsDBImport" || (tool == "GenotypeGVCFs") {
         let user_error = |message: &str| {
             eprintln!("***********************************************************************\n\nA USER ERROR has occurred: {message}\n\n***********************************************************************\nSet the system property GATK_STACKTRACE_ON_USER_EXCEPTION (--java-options '-DGATK_STACKTRACE_ON_USER_EXCEPTION=true') to print the stack trace.");
         };
@@ -766,12 +1087,23 @@ pub fn mainEntry() -> ExitCode {
                 return ExitCode::from(error.exit_code());
             }
         };
+        // A true help switch introduced by a nested arguments file did
+        // not pass through toolHelp. Stop before opening any inputs.
+        if matches!(parsed.action, crate::joint_arguments::Action::Help) {
+            let usage = if tool == "GenotypeGVCFs" {
+                ToolUsage::GenotypeGVCFs
+            } else {
+                ToolUsage::GenomicsDBImport
+            };
+            return crate::variant_walker::native::report(
+                usage.handle_special_arguments(&parsed.parsed).map(|_| ()),
+            );
+        }
         if matches!(parsed.action, crate::joint_arguments::Action::Version) {
             printVersionInfo();
             return ExitCode::SUCCESS;
         }
         let result = match tool {
-            #[cfg(feature = "jvm-free")]
             "GenotypeGVCFs" => crate::genotype_gvcfs_native::run(&parsed),
             _ => crate::genomicsdb_import_native_cli::run(&parsed),
         };
@@ -789,83 +1121,8 @@ pub fn mainEntry() -> ExitCode {
             }
         };
     }
-    #[cfg(feature = "htsjdk-jni")]
-    if tool == "PrintFileDiagnostics" {
-        return crate::print_file_diagnostics::run_os(args);
-    }
-    #[cfg(feature = "htsjdk-jni")]
-    if tool == "DumpTabixIndex" { return crate::dump_tabix_index::run_os(args); }
-    #[cfg(feature = "htsjdk-jni")]
-    if tool == "SplitCRAM" { return crate::split_cram::run_os(args); }
-    #[cfg(feature = "htsjdk-jni")]
-    if tool == "CheckReferenceCompatibility" {
-        return crate::check_reference_compatibility::run_os(args);
-    }
-    #[cfg(feature = "htsjdk-jni")]
-    if tool == "GatherNormalArtifactData" {
-        return crate::gather_normal_artifact_data::run_os(args);
-    }
-    #[cfg(feature = "htsjdk-jni")]
-    if tool == "MergeMutectStats" { return crate::merge_mutect_stats::run_os(args); }
-    #[cfg(feature="htsjdk-jni")]
-    if tool == "GatherTranches" { return crate::gather_tranches::run_os(args); }
-    #[cfg(feature="htsjdk-jni")]
-    if tool == "GatherPileupSummaries" {
-        return crate::gather_pileup_summaries::run_os(args);
-    }
-    #[cfg(any(feature = "htsjdk-jni", feature = "jvm-free"))]
     if tool == "CountBasesInReference" {
         return crate::count_bases_in_reference::run_os(args);
-    }
-    #[cfg(feature = "htsjdk-jni")]
-    if tool == "ShiftFasta" {
-        return crate::shift_fasta::run_os(args);
-    }
-    #[cfg(feature = "htsjdk-jni")]
-    if matches!(
-        tool,
-        "AddOriginalAlignmentTags" | "PrintReadsHeader" | "PrintReads" | "SplitReads" | "UnmarkDuplicates"
-            | "FixMisencodedBaseQualityReads" | "RevertBaseQualityScores"
-            | "GetSampleName"
-            | "CountReads"
-            | "CountBases"
-            | "FlagStat"
-    ) {
-        let class = "org.broadinstitute.hellbender.Main";
-        let _calls = crate::java_stack_trace::CallerScope::enter(&[
-            crate::java_stack_trace::Site::new(class, "main", "Main.java", 306),
-            crate::java_stack_trace::Site::new(class, "mainEntry", "Main.java", 209),
-            crate::java_stack_trace::Site::new(class, "runCommandLineProgram", "Main.java", 166),
-        ]);
-        return match tool {
-            "CountReads" => crate::gatk_tool::cli::run_with_args(
-                crate::gatk_tool::cli::ReadTool::CountReads,
-                args,
-            ),
-            "CountBases" => crate::gatk_tool::cli::run_with_args(
-                crate::gatk_tool::cli::ReadTool::CountBases,
-                args,
-            ),
-            "FlagStat" => crate::gatk_tool::cli::run_with_args(
-                crate::gatk_tool::cli::ReadTool::FlagStat,
-                args,
-            ),
-            "GetSampleName" => crate::gatk_tool::cli::run_with_args(
-                crate::gatk_tool::cli::ReadTool::SampleName,
-                args,
-            ),
-            "PrintReads" => crate::print_reads::run_os(args),
-            "AddOriginalAlignmentTags" => crate::add_original_alignment_tags::run_os(args),
-            "UnmarkDuplicates" => crate::unmark_duplicates::run_os(args),
-            "RevertBaseQualityScores" => crate::revert_base_quality_scores::run_os(args),
-            "FixMisencodedBaseQualityReads" => crate::gatk_tool::cli::run_with_args(
-                crate::gatk_tool::cli::ReadTool::FixMisencodedBaseQualityReads, args,
-            ),
-            "SplitReads" => crate::gatk_tool::cli::run_with_args(
-                crate::gatk_tool::cli::ReadTool::SplitReads, args,
-            ),
-            _ => crate::print_reads_header::run_os(args),
-        };
     }
     match tool {
         "FilterVariantTranches" => return crate::filter_variant_tranches::run_cli_os(args),
@@ -877,39 +1134,18 @@ pub fn mainEntry() -> ExitCode {
         "UpdateVCFSequenceDictionary" => return crate::update_vcf_sequence_dictionary::run_cli_os(args),
         _ => {}
     }
-    #[cfg(not(feature = "jvm-free"))]
-    if !matches!(tool, "-h" | "--help")
-        && argv
-            .iter()
-            .any(|arg| arg == "-version" || arg == "--version")
-    {
-        #[cfg(feature = "htsjdk-jni")]
-        if let Some(class) = picard::registered_class(tool) {
-            return picard::run(class, args);
-        }
-        printVersionInfo();
-        return ExitCode::SUCCESS;
-    }
     match tool {
         "IndexFeatureFile" => return crate::index_feature_file::run_cli_os(args),
         "ValidateVariants" => return crate::validate_variants::run_cli_os(args),
         "SplitIntervals" => return crate::split_intervals::run_cli_os(args),
         "CalculateAverageCombinedAnnotations" => return crate::calculate_average_combined_annotations::run_cli_os(args),
         "CountFalsePositives" => return crate::count_false_positives::run_cli_os(args),
-        #[cfg(all(feature = "jvm-free", not(feature = "htsjdk-jni")))]
         "MergeMutect2CallsWithMC3" => return crate::merge_mutect2_calls_with_mc3::run_cli_os(args),
-        #[cfg(all(feature = "native-genotypes", not(feature = "htsjdk-jni")))]
         "Concordance" => return crate::concordance::run_cli_os(args),
-        #[cfg(all(feature = "native-genotypes", not(feature = "htsjdk-jni")))]
         "ReferenceBlockConcordance" => return crate::reference_block_concordance::run_cli_os(args),
-        #[cfg(all(feature = "native-genotypes", not(feature = "htsjdk-jni")))]
         "EvaluateInfoFieldConcordance" => return crate::evaluate_info_field_concordance::run_cli_os(args),
         "CountVariants" => return count_variants::run_cli_os(args),
         _ => {}
-    }
-    #[cfg(feature = "htsjdk-jni")]
-    if let Some(class) = picard::registered_class(tool) {
-        return picard::run(class, args);
     }
     let args: Vec<_> = env::args().skip(2).collect();
     let args = &args[..];
@@ -926,14 +1162,8 @@ pub fn mainEntry() -> ExitCode {
         "VariantsToTable" => return variants_to_table::run_cli(args),
         "--list" | "--help" | "-h" if args.is_empty() => {
             const TOOLS: &[&str] = &[
-                #[cfg(feature = "htsjdk-jni")]
-                "AddOriginalAlignmentTags",
                 "AnnotateVcfWithExpectedAlleleFraction",
                 "CalculateAverageCombinedAnnotations",
-                #[cfg(feature = "htsjdk-jni")]
-                "CalculateContamination",
-                #[cfg(feature = "htsjdk-jni")]
-                "CheckReferenceCompatibility",
                 "CompareIntervalLists",
                 "CountBases",
                 "CountBasesInReference",
@@ -941,74 +1171,21 @@ pub fn mainEntry() -> ExitCode {
                 "CountReads",
                 "CountVariants",
                 "CreateSomaticPanelOfNormals",
-                #[cfg(feature = "htsjdk-jni")]
-                "DumpTabixIndex",
                 "FastaAlternateReferenceMaker",
                 "FastaReferenceMaker",
                 "FilterVariantTranches",
                 "FlagStat",
-                #[cfg(feature = "htsjdk-jni")]
-                "GatherNormalArtifactData",
-                #[cfg(feature = "htsjdk-jni")]
-                "GatherPileupSummaries",
-                #[cfg(feature = "htsjdk-jni")]
-                "GatherTranches",
-                #[cfg(any(feature = "htsjdk-jni", feature = "native-import-cli"))]
                 "GenomicsDBImport",
-                #[cfg(feature = "htsjdk-jni")]
-                "GenotypeGVCFs",
-                #[cfg(all(feature = "htsjdk-jni",feature = "jdk-math"))]
-                "AddFlowSNVQuality",
-                #[cfg(all(feature = "htsjdk-jni", feature = "jdk-math"))]
-                "FlowPairHMMAlignReadsToHaplotypes",
-                #[cfg(all(feature = "htsjdk-jni", feature = "jdk-math"))]
-                "HaplotypeCaller",
-                #[cfg(feature = "htsjdk-jni")]
-                "LearnReadOrientationModel",
-                #[cfg(feature = "htsjdk-jni")]
-                "ReblockGVCF",
-                #[cfg(feature = "htsjdk-jni")]
-                "GetNormalArtifactData",
-                #[cfg(feature = "htsjdk-jni")]
-                "GetPileupSummaries",
                 "GetSampleName",
                 "IndexFeatureFile",
                 "MTLowHeteroplasmyFilterTool",
-                #[cfg(feature = "htsjdk-jni")]
-                "MergeMutectStats",
                 "NuMTFilterTool",
-                #[cfg(feature = "htsjdk-jni")]
-                "PrintBGZFBlockInformation",
-                #[cfg(feature = "htsjdk-jni")]
-                "FixMisencodedBaseQualityReads",
-                #[cfg(feature = "htsjdk-jni")]
-                "PrintFileDiagnostics",
-                #[cfg(feature = "htsjdk-jni")]
-                "PrintReads",
-                #[cfg(feature = "htsjdk-jni")]
-                "PrintReadsHeader",
-                #[cfg(feature = "htsjdk-jni")]
-                "RevertBaseQualityScores",
-                #[cfg(feature = "htsjdk-jni")]
-                "ShiftFasta",
-                #[cfg(feature = "htsjdk-jni")]
-                "SplitCRAM",
-                #[cfg(feature = "htsjdk-jni")]
-                "SplitIntervals",
-                #[cfg(feature = "htsjdk-jni")]
-                "SplitReads",
-                #[cfg(feature = "htsjdk-jni")]
-                "UnmarkDuplicates",
                 "RemoveNearbyIndels",
                 "UpdateVCFSequenceDictionary",
                 "ValidateVariants",
                 "VariantsToTable",
             ];
             println!("{}", TOOLS.join("\n"));
-            #[cfg(feature = "htsjdk-jni")]
-            for name in picard::registered_names() {
-                println!("{name}");
-            }
             Ok(())
         }
         _ if tool.starts_with('-') => {
@@ -1027,314 +1204,17 @@ pub fn mainEntry() -> ExitCode {
     }
 }
 
-// Main.extractCommandLineProgram asks the caller's context ClassLoader for the program packages.
-// The original empty package directory is retained in the locked JAR so a host's delegation
-// policy can expose or hide the native GATK namespace as it does the original Java namespace.
-#[cfg(feature = "htsjdk-jni")]
-#[allow(non_snake_case)]
-pub(crate) fn discoverProgramPackage(
-    env: &mut jni::JNIEnv,
-) -> crate::reference_types::HtsResult<bool> {
-    let finder = env.new_object(
-        "org/broadinstitute/barclay/argparser/ClassFinder",
-        "()V",
-        &[],
-    )?;
-    let system = env
-        .call_static_method(
-            "java/lang/ClassLoader",
-            "getSystemClassLoader",
-            "()Ljava/lang/ClassLoader;",
-            &[],
-        )?
-        .l()?;
-    let name = env.new_string("picard.cmdline.CommandLineProgram")?;
-    let base = env
-        .call_static_method(
-            "java/lang/Class",
-            "forName",
-            "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;",
-            &[(&name).into(), false.into(), (&system).into()],
-        )?
-        .l()?;
-    for package in ["org.broadinstitute.hellbender", "picard"] {
-        let package = env.new_string(package)?;
-        env.call_method(
-            &finder,
-            "find",
-            "(Ljava/lang/String;Ljava/lang/Class;)V",
-            &[(&package).into(), (&base).into()],
-        )?;
-    }
-
-    let thread = env
-        .call_static_method(
-            "java/lang/Thread",
-            "currentThread",
-            "()Ljava/lang/Thread;",
-            &[],
-        )?
-        .l()?;
-    let loader = env
-        .call_method(
-            thread,
-            "getContextClassLoader",
-            "()Ljava/lang/ClassLoader;",
-            &[],
-        )?
-        .l()?;
-    let package = env.new_string("org/broadinstitute/hellbender")?;
-    let urls = env
-        .call_method(
-            loader,
-            "getResources",
-            "(Ljava/lang/String;)Ljava/util/Enumeration;",
-            &[(&package).into()],
-        )?
-        .l()?;
-    Ok(env.call_method(urls, "hasMoreElements", "()Z", &[])?.z()?)
-}
-
-#[cfg(feature = "htsjdk-jni")]
-#[allow(non_snake_case)]
-pub(crate) fn unknownCommandInEmptyPackage(
-    env: &mut jni::JNIEnv,
-    name: &str,
-) -> crate::reference_types::HtsResult<()> {
-    // Main.printUsage with no discovered program groups, followed by getSuggestedAlternateCommand.
-    const BOLDRED: &str = "\x1b[1m\x1b[31m";
-    const GREEN: &str = "\x1b[32m";
-    const WHITE: &str = "\x1b[37m";
-    const KNRM: &str = "\x1b[0m";
-    let usage=format!("{BOLDRED}USAGE:  {GREEN}<program name>{BOLDRED} [-h]\n\n{KNRM}{BOLDRED}Available Programs:\n{KNRM}{WHITE}{}\n{KNRM}", "-".repeat(86));
-    crate::command_line_program::printErrorLine(env, &usage)?;
-    Err(crate::reference_types::Failure(
-        2,
-        format!("'{name}' is not a valid command.\n"),
-    ))
-}
-
-/// Finish the top-level native executable after all command calls have returned.
-/// Embedding callers retain the runtime across invocations.
-///
-/// # Safety
-/// The calling executable must own process termination, with no live or future
-/// attachments or callbacks to the shared read JVM.
+/// Preserve the CLI status for embedding callers of the previous entry point.
 #[doc(hidden)]
-pub unsafe fn finish_cli(status: ExitCode) -> ExitCode {
-    #[cfg(feature = "htsjdk-jni")]
-    if let Err(error) = unsafe { crate::read_runtime::shutdown_cli_vm() } {
-        eprintln!("{}", error.1);
-        if status == ExitCode::SUCCESS {
-            return ExitCode::from(error.0);
-        }
-    }
+pub fn finish_cli(status: ExitCode) -> ExitCode {
     status
 }
 
-#[cfg(feature = "htsjdk-jni")]
-#[allow(non_snake_case)]
-pub(crate) fn printStackTraceOnUserExceptions(
-    env: &mut jni::JNIEnv,
-) -> crate::reference_types::HtsResult<bool> {
-    let key = env.new_string("GATK_STACKTRACE_ON_USER_EXCEPTION")?;
-    let value = env
-        .call_static_method(
-            "java/lang/System",
-            "getenv",
-            "(Ljava/lang/String;)Ljava/lang/String;",
-            &[(&key).into()],
-        )?
-        .l()?;
-    let true_string = env.new_string("true")?;
-    if env
-        .call_method(
-            true_string,
-            "equals",
-            "(Ljava/lang/Object;)Z",
-            &[(&value).into()],
-        )?
-        .z()?
-    {
-        return Ok(true);
-    }
-    Ok(env
-        .call_static_method(
-            "java/lang/Boolean",
-            "getBoolean",
-            "(Ljava/lang/String;)Z",
-            &[(&key).into()],
-        )?
-        .z()?)
-}
-
-#[cfg(feature = "htsjdk-jni")]
-mod picard {
-    use crate::command_line_program::{platformArguments, printDecoratedUserException, printErrorLine};
-    use crate::java_stack_trace::Site;
-    use crate::picard_command_line_program_executor::PicardCommandLineProgramExecutor;
-    use crate::reference_types::{Failure, HtsResult};
-    use jni::objects::{JClass, JObject, JObjectArray};
-    use jni::JNIEnv;
-    use std::{ffi::OsString, process::ExitCode};
-
-    const CLASSES: &str = include_str!("../../../bridge/picard-tools.list");
-    const LOCK: &str = include_str!("../../../bridge/picard-release.sha256");
-
-    pub(super) fn registered_names() -> impl Iterator<Item = &'static str> {
-        CLASSES.lines().filter_map(|class| class.rsplit('/').next())
-    }
-
-    pub(super) fn registered_class(name: &str) -> Option<&'static str> {
-        CLASSES.lines().find(|class| class.rsplit('/').next() == Some(name))
-    }
-
-    fn extract_command_line_program<'a>(env: &mut JNIEnv<'a>, class: &str)
-        -> HtsResult<PicardCommandLineProgramExecutor<'a>> {
-        // Barclay uses the context loader during its package scan. In particular this
-        // preserves the lookup behavior when the launcher supplies a custom loader.
-        let finder = env.new_object("org/broadinstitute/barclay/argparser/ClassFinder", "()V", &[])?;
-        let base = env.find_class("picard/cmdline/CommandLineProgram")?;
-        for package in ["org.broadinstitute.hellbender", "picard"] {
-            let package = env.new_string(package)?;
-            env.call_method(&finder, "find", "(Ljava/lang/String;Ljava/lang/Class;)V",
-                &[(&package).into(), (&base).into()])?;
-        }
-        let classes = env.call_method(&finder, "getClasses", "()Ljava/util/Set;", &[])?.l()?;
-        let iter = env.call_method(classes, "iterator", "()Ljava/util/Iterator;", &[])?.l()?;
-        let wanted = class.replace('/', ".");
-        while env.call_method(&iter, "hasNext", "()Z", &[])?.z()? {
-            let found = env.with_local_frame_returning_local(12, |env| {
-                let found = env.call_method(&iter, "next", "()Ljava/lang/Object;", &[])?.l()?;
-                let name = jni::objects::JString::from(
-                    env.call_method(&found, "getName", "()Ljava/lang/String;", &[])?.l()?);
-                let name: String = env.get_string(&name)?.into();
-                Ok::<_, jni::errors::Error>(if name == wanted { found } else { JObject::null() })
-            })?;
-            if !found.is_null() {
-                let c = JClass::from(found);
-                return Ok(PicardCommandLineProgramExecutor::new(env.new_object(c, "()V", &[])?));
-            }
-        }
-        Err(Failure(2, format!("'{}' is not a valid command.\n", class.rsplit('/').next().unwrap_or(class))))
-    }
-
-    fn arguments<'a>(env: &mut JNIEnv<'a>, args: &[String]) -> HtsResult<JObjectArray<'a>> {
-        let values = env.new_object_array(i32::try_from(args.len()).map_err(|e| e.to_string())?,
-            "java/lang/String", JObject::null())?;
-        for (i, arg) in args.iter().enumerate() {
-            let value = env.auto_local(env.new_string(arg)?);
-            env.set_object_array_element(&values, i as i32, &value)?;
-        }
-        Ok(values)
-    }
-
-    fn instance_main(env: &mut JNIEnv, class: &str, args: &[OsString]) -> HtsResult<u8> {
-        crate::utils::forceJVMLocaleToUSEnglish(env)?;
-        let key = env.new_string("picard.useLegacyParser")?;
-        let value = env.new_string("false")?;
-        env.call_static_method("java/lang/System", "setProperty",
-            "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", &[(&key).into(), (&value).into()])?;
-        crate::logging_utils::initialize(env)?;
-        let args = platformArguments(env, args)?;
-        let _config = crate::config_factory::initializeConfigurationsFromCommandLineArgs(env, &args)?;
-        if args.iter().any(|value| matches!(value.as_str(), "-version" | "--version")) {
-            super::print_version_to_system_out(env)?;
-            return Ok(0);
-        }
-        let program = extract_command_line_program(env, class)?;
-        let args = arguments(env, &args)?;
-        let result = program.instanceMain(env, &args).map_err(|error| {
-            let main = "org.broadinstitute.hellbender.Main";
-            let mut failure = Failure::from(error);
-            for site in [
-                Site::new("org.broadinstitute.hellbender.cmdline.PicardCommandLineProgramExecutor",
-                    "instanceMain", "PicardCommandLineProgramExecutor.java", 37),
-                Site::new(main, "runCommandLineProgram", "Main.java", 166),
-                Site::new(main, "mainEntry", "Main.java", 209),
-                Site::new(main, "main", "Main.java", 306),
-            ] {
-                failure = site.propagates(env, failure);
-            }
-            failure
-        })?;
-        let (value, status) = match result {
-            Ok(value) => (value, 0),
-            Err(error) => (error.getToolReturnCode(), 4),
-        };
-        let output = env.get_static_field("java/lang/System", "out", "Ljava/io/PrintStream;")?.l()?;
-        let message = env.new_string(format!("Tool returned:\n{value}"))?;
-        env.call_method(output, "println", "(Ljava/lang/String;)V", &[(&message).into()])?;
-        Ok(status)
-    }
-
-    // Match Main.handleStorageException, including Java's rendering of nullable fields.
-    fn handle_storage_exception(env: &mut JNIEnv, exception: &JObject) -> HtsResult<()> {
-        let err = env.get_static_field("java/lang/System", "err", "Ljava/io/PrintStream;")?.l()?;
-        let code = env.call_method(exception, "getCode", "()I", &[])?.i()?;
-        printErrorLine(env, &format!("code:      {code}"))?;
-        for (label, method) in [
-            ("message:   ", "getMessage"),
-            ("reason:    ", "getReason"),
-            ("location:  ", "getLocation"),
-        ] {
-            let value = env.call_method(exception, method, "()Ljava/lang/String;", &[])?.l()?;
-            let prefix = env.new_string(label)?;
-            env.call_method(&err, "print", "(Ljava/lang/String;)V", &[(&prefix).into()])?;
-            env.call_method(&err, "println", "(Ljava/lang/String;)V", &[(&value).into()])?;
-        }
-        let retryable = env.call_method(exception, "isRetryable", "()Z", &[])?.z()?;
-        printErrorLine(env, &format!("retryable: {retryable}"))?;
-        env.call_method(exception, "printStackTrace", "()V", &[])?;
-        Ok(())
-    }
-
-    fn report_exception(env: &mut JNIEnv, failure: Failure) -> HtsResult<u8> {
-        if env.exception_check()? {
-            let exception = env.exception_occurred()?;
-            env.exception_clear()?;
-            if env.is_instance_of(&exception, "com/google/cloud/storage/StorageException")? {
-                handle_storage_exception(env, &exception)?;
-                return Ok(3);
-            }
-            let code = if env.is_instance_of(&exception, "java/lang/OutOfMemoryError")? {
-                137
-            } else if env.is_instance_of(&exception, "java/lang/Error")? {
-                1
-            } else {
-                3
-            };
-            env.call_method(exception, "printStackTrace", "()V", &[])?;
-            return Ok(code);
-        }
-        let message = if matches!(failure.0, 1 | 2) {
-            printDecoratedUserException(&failure.1)
-        } else { failure.1 };
-        printErrorLine(env, &message)?;
-        Ok(failure.0)
-    }
-
-    pub(super) fn run(class: &str, args: &[OsString]) -> ExitCode {
-        let result = crate::reference_jvm::with_tool_dependencies(LOCK, false, |env| {
-            instance_main(env, class, args).or_else(|error| report_exception(env, error))
-                .map_err(|error| crate::reference_types::pending(env, error).1)
-        });
-        match result {
-            Ok(code) => ExitCode::from(code),
-            Err(message) => {
-                eprintln!("{message}");
-                ExitCode::from(3)
-            }
-        }
-    }
-}
-
-#[cfg(feature = "jvm-free")]
 #[allow(non_snake_case)]
 mod usage {
     use crate::copy_number_program_group::CopyNumberProgramGroup;
     use crate::coverage_analysis_program_group::CoverageAnalysisProgramGroup;
-    #[cfg(all(feature = "preview-file-tools", not(feature = "htsjdk-jni")))]
+    #[cfg(feature = "preview-file-tools")]
     use crate::example_program_group::ExampleProgramGroup;
     use crate::flow_based_program_group::FlowBasedProgramGroup;
     use crate::methylation_program_group::MethylationProgramGroup;
@@ -1390,10 +1270,19 @@ mod usage {
         };
     }
 
-    // GATK 4.7.0.0 CommandLineProgramProperties for the native dispatch table.
-    // Grouping and display order are applied only when rendering usage.
+    // Keep names when a build option excludes their entry from the dispatch
+    // table. These names must neither run nor appear in native usage.
+    macro_rules! programs {
+        ($($(#[$condition:meta])* program!($name:literal, $group:ident, $stage:ident, $summary:literal),)*) => {
+            pub(super) const TOOLS: &[CommandLineProgramProperties] = &[
+                $($(#[$condition])* program!($name, $group, $stage, $summary),)*
+            ];
+            const KNOWN_GATK_PROGRAMS: &[&str] = &[$($name),*];
+        };
+    }
+
     #[rustfmt::skip]
-    pub(super) const TOOLS: &[CommandLineProgramProperties] = &[
+    programs! {
         program!("CountBases", CoverageAnalysisProgramGroup, Stable, "Count bases in a SAM/BAM/CRAM file"),
         program!("CountReads", CoverageAnalysisProgramGroup, Stable, "Count reads in a SAM/BAM/CRAM file"),
         program!("GenomicsDBImport", ShortVariantDiscoveryProgramGroup, Stable, "Import VCFs to GenomicsDB"),
@@ -1408,7 +1297,7 @@ mod usage {
         program!("GetSampleName", DiagnosticsAndQCProgramGroup, Stable, "Emit a single sample name"),
         program!("IndexFeatureFile", OtherProgramGroup, Stable, "Creates an index for a feature file, e.g. VCF or BED file."),
         program!("FlagStat", DiagnosticsAndQCProgramGroup, Stable, "Accumulate flag statistics given a BAM file"),
-        #[cfg(all(feature = "preview-file-tools", not(feature = "htsjdk-jni")))]
+        #[cfg(feature = "preview-file-tools")]
         program!("DownsampleByDuplicateSet", ReadDataManipulationProgramGroup, Beta, "Discard a set fraction of duplicate sets from a UMI-grouped bam"),
         program!("PrintReadsHeader", ReadDataManipulationProgramGroup, Stable, "Print the header from a SAM/BAM/CRAM file"),
         program!("EvaluateInfoFieldConcordance", VariantEvaluationProgramGroup, Beta, "Evaluate concordance of info fields in an input VCF against a validated truth VCF"),
@@ -1440,7 +1329,7 @@ mod usage {
         program!("MergeMutectStats", ShortVariantDiscoveryProgramGroup, Stable, "Merge the stats output by scatters of a single Mutect2 job"),
         program!("ShiftFasta", ReferenceProgramGroup, Beta, "Creates a shifted fasta file and shift_back file"),
         program!("GatherTranches", OtherProgramGroup, Beta, "Gathers scattered VQSLOD tranches into a single file"),
-        #[cfg(all(feature = "jvm-free", feature = "bwa-index", feature = "gkl-bgzf", not(feature = "htsjdk-jni"), target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(feature = "bwa-index", feature = "gkl-bgzf", target_os = "linux", target_arch = "x86_64"))]
         program!("FilterAlignmentArtifacts", VariantFilteringProgramGroup, Experimental, "Filter alignment artifacts from a vcf callset."),
         program!("FilterVariantTranches", VariantFilteringProgramGroup, Stable, "Apply tranche filtering"),
         program!("RemoveNearbyIndels", VariantManipulationProgramGroup, Stable, "(Internal) Remove indels from the VCF file that are close to each other."),
@@ -1459,7 +1348,7 @@ mod usage {
         program!("CollectF1R2Counts", CoverageAnalysisProgramGroup, Stable, "Collect F1R2 read counts for the Mutect2 orientation bias mixture model filter"),
         program!("VariantFiltration", VariantFilteringProgramGroup, Stable, "Filter variant calls based on INFO and/or FORMAT annotations"),
         program!("PrintFileDiagnostics", OtherProgramGroup, Experimental, "Print diagnostic information about a genomics file to stdout"),
-        #[cfg(all(feature = "preview-file-tools", not(feature = "htsjdk-jni")))]
+        #[cfg(feature = "preview-file-tools")]
         program!("HtsgetReader", ExampleProgramGroup, Experimental, "Download a file using htsget"),
         program!("GatherVcfsCloud", VariantManipulationProgramGroup, Stable, "Gathers multiple VCF files from a scatter operation into a single VCF file"),
         program!("TransferReadTags", ReadDataManipulationProgramGroup, Experimental, "Incorporate read tags in a SAM file to that of a matching SAM file"),
@@ -1536,6 +1425,8 @@ mod usage {
         #[cfg(feature = "gkl-bgzf")]
         program!("CombineGVCFs", ShortVariantDiscoveryProgramGroup, Stable, "Merges one or more HaplotypeCaller GVCF files into a single GVCF with appropriate annotations"),
         #[cfg(feature = "gkl-bgzf")]
+        program!("ReblockGVCF", OtherProgramGroup, Stable, "Condenses homRef blocks in a single-sample GVCF"),
+        #[cfg(feature = "gkl-bgzf")]
         program!("GnarlyGenotyper", ShortVariantDiscoveryProgramGroup, Beta, "Perform \"quick and dirty\" joint genotyping on one or more samples pre-called with HaplotypeCaller"),
         program!("BaseRecalibrator", ReadDataManipulationProgramGroup, Stable, "Generates recalibration table for Base Quality Score Recalibration (BQSR)"),
         program!("GatherBQSRReports", OtherProgramGroup, Stable, "Gathers scattered BQSR recalibration reports into a single file"),
@@ -1550,7 +1441,7 @@ mod usage {
         program!("GtfToBed", ShortVariantDiscoveryProgramGroup, Stable, "Gencode GTF to BED"),
         program!("CompareReferences", ReferenceProgramGroup, Experimental, "Display reference comparison as a tab-delimited table and summarize reference differences."),
         program!("CheckReferenceCompatibility", ReferenceProgramGroup, Experimental, "Check a BAM/VCF for compatibility against specified references."),
-        #[cfg(all(feature = "preview-file-tools", not(feature = "htsjdk-jni")))]
+        #[cfg(feature = "preview-file-tools")]
         program!("ExampleMultiFeatureWalker", ExampleProgramGroup, Stable, "Example of a MultiFeatureWalker subclass."),
         program!("GroundTruthScorer", FlowBasedProgramGroup, Experimental, "Score reads against a reference/ground truth"),
         program!("GroundTruthReadsBuilder", FlowBasedProgramGroup, Experimental, "Produces a flexible and robust ground truth set for base calling training"),
@@ -1590,7 +1481,61 @@ mod usage {
         program!("CollectBaseDistributionByCycleSpark", DiagnosticsAndQCProgramGroup, Beta, "Collects base distribution per cycle in SAM/BAM/CRAM file(s)."),
         program!("MergeAnnotatedRegions", CopyNumberProgramGroup, Experimental, "Merge annotated genomic regions based entirely on touching/overlapping intervals."),
         program!("MergeAnnotatedRegionsByAnnotation", CopyNumberProgramGroup, Experimental, "Merge annotated genomic regions within specified distance if annotation value(s) are exactly the same."),
-    ];
+    }
+
+    pub(super) fn knownProgram(name: &str) -> bool {
+        use rupicard_core::helpers::h_discover::PROGRAMS;
+        // Additional upstream 4.7.0.0 names without any native entry, including
+        // examples marked omitFromCommandLine. These are not alias targets.
+        const UNAVAILABLE: &[&str] = &[
+            "AnalyzeSaturationMutagenesis",
+            "CpxVariantReInterpreterSpark",
+            "DiscoverVariantsFromContigAlignmentsSAMSpark",
+            "FilterMutectCalls",
+            "FindBadGenomicKmersSpark",
+            "FindBreakpointEvidenceSpark",
+            "HaplotypeCaller",
+            "HaplotypeCallerSpark",
+            "LocalAssembler",
+            "Mutect2",
+            "PathSeqBuildKmers",
+            "PathSeqBuildReferenceTaxonomy",
+            "PathSeqBwaSpark",
+            "PathSeqFilterSpark",
+            "PathSeqPipelineSpark",
+            "PathSeqScoreSpark",
+            "RampedHaplotypeCaller",
+            "ReadsPipelineSpark",
+            #[cfg(not(feature = "gkl-bgzf"))]
+            "ReblockGVCF",
+            "StructuralVariantDiscoverer",
+            "StructuralVariationDiscoveryPipelineSpark",
+            "SvDiscoverFromLocalAssemblyContigAlignmentsSpark",
+            "ExampleAssemblyRegionWalker",
+            "ExampleAssemblyRegionWalkerSpark",
+            "ExampleCollectMultiMetricsSpark",
+            "ExampleCollectSingleMetricsSpark",
+            "ExampleFeatureWalker",
+            "ExampleIntervalWalker",
+            "ExampleIntervalWalkerSpark",
+            "ExampleLocusWalker",
+            "ExampleLocusWalkerSpark",
+            "ExamplePartialReadWalker",
+            "ExamplePostTraversalPythonExecutor",
+            "ExampleReadWalkerWithReference",
+            "ExampleReadWalkerWithReferenceSpark",
+            "ExampleReadWalkerWithVariants",
+            "ExampleReadWalkerWithVariantsSpark",
+            "ExampleReferenceWalker",
+            "ExampleStreamingPythonExecutor",
+            "ExampleTwoPassVariantWalker",
+            "ExampleVariantWalker",
+            "ExampleVariantWalkerSpark",
+        ];
+        KNOWN_GATK_PROGRAMS.contains(&name)
+            || UNAVAILABLE.contains(&name)
+            || PROGRAMS.iter().any(|program| program.name == name)
+    }
 
     #[cfg(feature = "native-picard")]
     pub(super) fn picardTool(name: &str) -> Option<&'static str> {
@@ -1621,11 +1566,15 @@ mod usage {
         })
     }
 
-    pub(super) fn toolNames() -> String {
+    pub(super) fn names() -> impl Iterator<Item = &'static str> {
         let names = TOOLS.iter().map(|tool| tool.name);
         #[cfg(feature = "native-picard")]
         let names = names.chain(picardTools().map(|tool| tool.name));
-        names.collect::<Vec<_>>().join("\n")
+        names
+    }
+
+    pub(super) fn toolNames() -> String {
+        names().collect::<Vec<_>>().join("\n")
     }
 
     fn getDisplaySummaryForTool(out: &mut String, tool: &CommandLineProgramProperties) {

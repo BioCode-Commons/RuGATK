@@ -1,19 +1,43 @@
-//! Allele retention and call source for the minimal engine used by GenotypeGVCFs.
-#![allow(non_snake_case)]
-use crate::genotyping_engine::GenotypingPolicy;
-use jni::objects::JObject;
+//! MinimalGenotypingEngine entry point and caller policy on the shared Rust
+//! engine. Its per-contig state is owned by the existing GenotypingEngine.
+use super::{
+    AFCalculationResult, Allele, AlleleFrequencyCalculator, GenotypingArguments,
+    GenotypingEngine, HtsResult, OutputAlleleSubset, VariantContext,
+};
 
-pub struct MinimalGenotypingEngine {
-    pub annotateAllSitesWithPLs: bool,
-}
-impl GenotypingPolicy for MinimalGenotypingEngine {
-    fn annotateAllSitesWithPLs(&self) -> bool {
+impl GenotypingEngine {
+    fn forceKeepAllele(&self, _allele: &Allele) -> bool {
         self.annotateAllSitesWithPLs
     }
-    fn forceKeepAllele(&self, _allele: &JObject) -> bool {
-        self.annotateAllSitesWithPLs
-    }
-    fn callSourceString(&self) -> &'static str {
+
+    pub(super) fn callSourceString(&self) -> &'static str {
         "UG_call"
+    }
+
+    /// The MinimalGenotypingEngine path used by GenotypeGVCFs, with no
+    /// externally supplied alleles. The same engine must see sites in order.
+    pub fn calculateGenotypes(
+        &mut self,
+        vc: &VariantContext,
+        calculator: &AlleleFrequencyCalculator,
+        args: &GenotypingArguments,
+        warn: &mut impl FnMut(&str),
+    ) -> HtsResult<Option<VariantContext>> {
+        self.calculateGenotypesForCaller(
+            vc,
+            calculator,
+            args,
+            warn,
+            None,
+        )
+    }
+
+    pub fn calculateOutputAlleleSubset<'a>(
+        &self,
+        result: &AFCalculationResult<'a>,
+        contig: &str,
+        start: i32,
+    ) -> HtsResult<OutputAlleleSubset<'a>> {
+        self.calculateOutputAlleleSubsetWithPolicy(result, contig, start, |allele| self.forceKeepAllele(allele))
     }
 }

@@ -40,13 +40,13 @@ pub(crate) const OPTIONS: &[Spec<'static>] = &[
     Spec::new("sequence-dictionary", "", false, false),
     Spec::new("disable-sequence-dictionary-validation", "", true, false),
     Spec::new("reference", "R", false, false).taggable(),
-    Spec::new("intervals", "L", false, true).suppress_file_expansion(),
+    crate::optional_interval_argument_collection::OptionalIntervalArgumentCollection::INTERVALS,
     Spec::new("exclude-intervals", "XL", false, true).suppress_file_expansion(),
     Spec::new("interval-set-rule", "isr", false, false),
     Spec::new("interval-merging-rule", "imr", false, false),
     Spec::new("interval-padding", "ip", false, false),
     Spec::new("interval-exclusion-padding", "ixp", false, false),
-    Spec::new("tmp-dir", "", false, false),
+    Spec::new("tmp-dir", "", false, false).taggable(),
     Spec::new("QUIET", "", true, false),
     Spec::new("verbosity", "", false, false),
 ];
@@ -103,7 +103,9 @@ impl FeatureWalker {
         let parsed = CommandLineArgumentParser::new(&specs)
             .parseArguments(&raw)
             .map_err(|e| Failure(1, e.message))?;
-        crate::command_line_program_native::checkTempDir(parsed.get("tmp-dir"))?;
+        crate::command_line_program_native::checkTempDir(
+            crate::queryname_sam::scalarGATKPath(&parsed, "tmp-dir")
+        )?;
         let level = integer(&parsed, "compression-level", 4)?;
         if !(0..=9).contains(&level) {
             return Err(Failure(

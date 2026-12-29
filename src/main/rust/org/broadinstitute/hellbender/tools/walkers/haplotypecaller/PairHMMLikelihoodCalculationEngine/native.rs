@@ -11,6 +11,8 @@ use crate::{
     pairhmm_likelihood_calculation_engine::ReadLikelihoodOptions,
     pairhmm_likelihood_calculation_engine::{PCRErrorModel, HMM_BASE_QUALITIES_TAG},
     pairhmm_native::PairHMM,
+    pairhmm_input_score_imputation::PairHMMInputScoreImputation,
+    standard_pairhmm_input_score_imputator::StandardPairHMMInputScoreImputator,
     pairhmm_native_argument_collection::PairHMMNativeArgumentCollection,
     quality_utils::MIN_USABLE_Q_SCORE,
     queryname_sam::{exception, sam_error},
@@ -19,7 +21,7 @@ use crate::{
     read_likelihood_calculation_engine_native::filterPoorlyModeledEvidence,
     vector_logless_pairhmm_native::{Haplotype, VectorLoglessPairHMM},
 };
-use ruhtsjdk::htsjdk::samtools::{CigarOperator, SAMRecord, SAMUtils};
+use ruhtsjdk::htsjdk::samtools::{CigarOperator, SAMRecord};
 use rupicard_jdk::java::lang::math::exp_f64;
 use std::borrow::Borrow;
 use std::sync::Arc;
@@ -75,15 +77,6 @@ fn initializePCRErrorModel(pcrErrorModel: PCRErrorModel) -> Option<[u8; MAX_REPE
     pcrErrorModel.hasRateFactor().then(|| {
         std::array::from_fn(|i| getErrorModelAdjustedQual(i, pcrErrorModel.getRateFactor()))
     })
-}
-
-fn indel_qualities(read: &SAMRecord, tag: &str, count: usize) -> HtsResult<Vec<u8>> {
-    let text = read
-        .getStringAttribute(tag)
-        .map_err(|e| exception(e.className(), e))?;
-    Ok(SAMUtils::fastqToPhred(text)
-        .map_err(|e| exception(e.className(), e))?
-        .unwrap_or_else(|| vec![45; count]))
 }
 
 impl ReadScoreModel {
@@ -162,6 +155,7 @@ impl ReadScoreModel {
         span: impl Fn(&SAMRecord) -> HtsResult<S>,
     ) -> HtsResult<Vec<QualityModifiedRead<S>>> {
         let mut result = Vec::with_capacity(reads.len());
+        let policy = StandardPairHMMInputScoreImputator::newInstance(self.constantGCP as i8);
         for read in reads {
             let read = read.borrow();
             let mut clipped;
@@ -183,8 +177,9 @@ impl ReadScoreModel {
             let bases = current.getReadBases().unwrap_or_default();
             let originalSpan = span(read)?;
             let mut quals = current.getBaseQualities().unwrap_or_default().to_vec();
-            let mut insertionGOP = indel_qualities(current, "BI", quals.len())?;
-            let mut deletionGOP = indel_qualities(current, "BD", quals.len())?;
+            let imputation = policy.imputeWithQualityCount(current, Some(quals.len()));
+            let mut insertionGOP = imputation.insOpenPenalties()?;
+            let mut deletionGOP = imputation.delOpenPenalties()?;
             self.applyPCRErrorModel(bases, &mut insertionGOP, &mut deletionGOP)?;
             self.capMinimumReadQualities(current, &mut quals, &mut insertionGOP, &mut deletionGOP)?;
             let quals = Arc::new(quals);

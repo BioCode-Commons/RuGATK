@@ -11,8 +11,6 @@ use std::{
     process::ExitCode,
 };
 
-// Only the compatibility build still uses the legacy interval command.
-
 fn dictionary(reference: &dyn ReferenceSequenceFile, out: &mut dyn Write) -> Result<(), String> {
     let dict = reference
         .getSequenceDictionary()

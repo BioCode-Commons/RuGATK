@@ -819,7 +819,7 @@ fn createSAMWriterAtPath(
     // GATKConfig.samjdk_compression_level() and the packaged launcher
     // choose 2 before HTSJDK initializes its static defaults.
     let compression = config.as_ref().map_or(crate::gkl_bgzf::SAMJDK_COMPRESSION_LEVEL,
-        |c| c.integer("samjdk.compression_level"));
+        |c| c.samjdk_compression_level());
     factory.setCompressionLevel(compression);
     // ReadUtils skips index creation for queryname-sorted outputs.
     let read_walker = isDuplicateSet(tool) || matches!(
@@ -865,7 +865,7 @@ fn createSAMWriterAtPath(
                 .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
         // ReadAnonymizer buffers records for sorting in its writer.
         // A second queue would transfer each record twice.
-        let asynchronous = config.as_ref().is_none_or(|c| c.get("samjdk.use_async_io_write_samtools") == "true");
+        let asynchronous = config.as_ref().is_none_or(|c| c.samjdk_use_async_io_write_samtools());
         factory.setUseAsyncIo(asynchronous && !direct_bam && tool != "ReadAnonymizer" && tool != "SplitNCigarReads" && (tool != "ClipReads" || presorted));
         // The ordered writer commits compressed blocks and index offsets
         // together. Only use its direct path for a new coordinate BAM.

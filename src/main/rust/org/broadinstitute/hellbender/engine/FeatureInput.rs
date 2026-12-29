@@ -5,7 +5,6 @@ pub const FEATURE_ARGUMENT_TAG_DELIMITER: &str = ":";
 
 pub use self::native::FeatureInput;
 
-/// Independent of the JVM, including when both backends are built.
 pub mod native {
     use super::FEATURE_ARGUMENT_TAG_DELIMITER;
     use crate::failure::{Failure, HtsResult};
@@ -344,5 +343,3 @@ pub mod native {
         Failure(3, format!("java.io.IOException: {error}"))
     }
 }
-
-// Existing callers use borrowed codec references and JVM filesystem providers.

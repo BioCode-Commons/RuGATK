@@ -7,6 +7,11 @@ license = "Apache-2.0"
 publish = false
 description = "Native Rust ports of individual GATK algorithms and tools"
 
+[workspace]
+members = ["GenomicsDB", "GenomicsDB/dependencies/TileDB"]
+default-members = ["."]
+resolver = "2"
+
 [lib]
 path = "src/main/rust/lib.rs"
 

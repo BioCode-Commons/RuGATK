@@ -11,8 +11,9 @@ use std::{
     ptr::{self, NonNull},
 };
 
-const GKL: &str = "libgkl_compression.so";
-const GKL_SHA: &str = "aa6e24bba8f3ee197c2c889d3eb6386e88938e045094ce8b24a7f6605c199a48";
+#[path = "release.rs"]
+mod release;
+use release::{GKL, GKL_SHA};
 
 #[link(name = "dl")]
 unsafe extern "C" {
@@ -23,30 +24,36 @@ unsafe extern "C" {
 
 struct Library(NonNull<c_void>);
 
-fn location(file: &str) -> io::Result<PathBuf> {
-    let adjacent = std::env::current_exe()?.with_file_name(file);
+fn location() -> io::Result<PathBuf> {
+    let adjacent = std::env::current_exe()?.with_file_name(GKL);
     #[cfg(feature = "gkl-bgzf")]
     if !adjacent.try_exists()? {
-        return Ok(std::path::Path::new(env!("RUGATK_GKL_LIB")).with_file_name(file));
+        if let Some(dir) = std::env::var_os("GKL_DIR") {
+            let dir = PathBuf::from(dir);
+            if !dir.is_absolute() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "GKL_DIR must be absolute"));
+            }
+            return Ok(dir.join(GKL));
+        }
     }
     Ok(adjacent)
 }
 
 #[cfg(not(feature = "gkl-bgzf"))]
 pub(super) fn installed() -> bool {
-    location(GKL).is_ok_and(|p| p.is_file())
+    location().is_ok_and(|p| p.is_file())
 }
 
 impl Library {
-    fn open(file: &str, hash: &str) -> io::Result<Self> {
-        let path = location(file)?;
-        BlockCompressedOutputStream::checkEncoderLibrary(&path, hash)?;
+    fn open() -> io::Result<Self> {
+        let path = location()?;
+        BlockCompressedOutputStream::checkEncoderLibrary(&path, GKL_SHA)?;
         let name = CString::new(path.as_os_str().as_encoded_bytes())?;
         // SAFETY: absolute path, NUL terminated. RTLD_NOW | RTLD_LOCAL |
         // RTLD_DEEPBIND keeps the release's zlib symbols private.
         NonNull::new(unsafe { dlopen(name.as_ptr(), 2 | 8) })
             .map(Self)
-            .ok_or_else(|| io::Error::other(format!("Cannot initialize {file}")))
+            .ok_or_else(|| io::Error::other(format!("Cannot initialize {GKL}")))
     }
 
     fn symbol(&self, name: &CStr) -> io::Result<*mut c_void> {
@@ -152,7 +159,7 @@ struct Gkl {
 
 impl Gkl {
     fn new() -> io::Result<Self> {
-        let lib = Library::open(GKL, GKL_SHA)?;
+        let lib = Library::open()?;
         Ok(Self {
             init: function!(lib, c"isal_deflate_stateless_init", Init),
             compress: function!(lib, c"isal_deflate_stateless", Compress),

@@ -293,7 +293,7 @@ impl HeaderCommand {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 if matches!(error.0, 1 | 2) {
-                    eprintln!("***********************************************************************\n\nA USER ERROR has occurred: {error}\n\n***********************************************************************\nSet the system property GATK_STACKTRACE_ON_USER_EXCEPTION (--java-options '-DGATK_STACKTRACE_ON_USER_EXCEPTION=true') to print the stack trace.");
+                    crate::main_program::handleUserException(&error.1);
                 } else {
                     eprintln!("{error}");
                 }

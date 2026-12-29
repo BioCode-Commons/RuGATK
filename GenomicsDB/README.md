@@ -1,6 +1,6 @@
 # GenomicsDB
 
-This Rust workspace implements the local storage subset used by
+This Rust crate implements the local storage subset used by
 RuGATK. The source layout follows GenomicsDB 1.5.5 at `addd795b` and its
 TileDB dependency at `86e72457`.
 
@@ -37,7 +37,12 @@ cargo build --locked --release --bins --lib
 
 See the [RuGATK build instructions](../README.md#build-and-run) for
 prerequisites and installation. To build only the storage libraries,
-run `cargo build --locked --release --workspace` from `GenomicsDB/`.
+run the following command from the same repository root. All three
+packages share the root `Cargo.lock` and target directory.
+
+```sh
+cargo build --locked --release -p rugatk-genomicsdb -p rugatk-tiledb
+```
 
 ## Supported workspaces
 
@@ -64,7 +69,7 @@ For new imports, `fast-deflate` uses the same libdeflater release as RuHTSJDK
 for selected columns. Fragments smaller than one full tile keep the
 original zlib levels on every stream. The `fast-inflate` option reuses a decoder for each
 column and checks both consumed and produced lengths for each tile.
-The separate storage workspace build leaves both features off and uses
+The storage-only command above leaves both features off and uses
 the original zlib compression settings. Rewrites retain the settings
 recorded in the source schema.
 
@@ -72,4 +77,4 @@ Both modes write independent zlib members. Compressed bytes and physical
 offsets can differ. Compare decoded fields, logical index contents and
 downstream genotypes. Size depends on the input, so compare complete
 workspaces when evaluating compression. For comparisons requiring the
-pinned zlib settings, build the storage workspace without `fast-deflate`.
+pinned zlib settings, build the storage crates without `fast-deflate`.

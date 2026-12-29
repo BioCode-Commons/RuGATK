@@ -298,17 +298,23 @@ impl<'a> ReadsPathDataSource<'a> {
         MergingSamRecordIterator::new(merger, streams, true).map_err(bad_record)
     }
 
-    // Length-only consumers can use the checked BAM projection if every
-    // projected row necessarily passes the sole active filter. Additional
-    // filters, merged headers and intervals need the ordinary traversal.
+    // A projected row necessarily passes Wellformed and AllowAll. A walker
+    // with disabled defaults installs AllowAll even when no filter was named.
+    // Do not bypass an inverted filter or any other delegate.
     pub(super) fn tryTraverseReadLengths(
         &mut self,
         filters: &mut [Predicate<'_>],
         mut accept: impl FnMut(ReadLengthInput, &SAMSequenceDictionary) -> HtsResult<()>,
     ) -> HtsResult<Option<u64>> {
         let [reader] = self.readers.as_mut_slice() else { return Ok(None); };
-        if !matches!(&*filters, [f] if !f.inverted && matches!(f.filter, super::Filter::Wellformed)) {
-            return Ok(None);
+        if filters.is_empty() { return Ok(None); }
+        let mut already_checked = false;
+        for predicate in filters.iter() {
+            match (&predicate.filter, predicate.inverted) {
+                (super::Filter::Wellformed, false) => already_checked = true,
+                (super::Filter::AllowAll, false) => {}
+                _ => return Ok(None),
+            }
         }
         let dict = self.headers[0].getSequenceDictionary();
         let mut filter = super::read_filter::ReadFilter::fromList(filters, dict)?;
@@ -323,6 +329,11 @@ impl<'a> ReadsPathDataSource<'a> {
             if let ReadLengthInput::Full(read) = &row {
                 if !filter.test(read)? {
                     return Ok(());
+                }
+                // Mirror ReadWalker::traverse for an unfiltered full row.
+                // A malformed mapped CIGAR must still fail before counting.
+                if !already_checked && super::mapped(read) {
+                    read.getAlignmentEnd().map_err(bad_record)?;
                 }
             }
             accept(row, dict)

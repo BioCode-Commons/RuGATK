@@ -14,7 +14,3 @@ fast-inflate = ["rugatk-tiledb/fast-inflate"]
 [dependencies]
 serde_json = "=1.0.157"
 rugatk-tiledb = { path = "dependencies/TileDB" }
-
-[workspace]
-members = ["dependencies/TileDB"]
-resolver = "2"

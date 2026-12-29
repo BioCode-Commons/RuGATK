@@ -1,7 +1,31 @@
 //! Native tool dispatch, corresponding to Main.java in GATK 4.7.0.0.
 use std::{env, process::ExitCode};
 
-use crate::{count_variants, variants_to_table};
+use crate::count_variants;
+
+#[allow(non_snake_case)]
+fn printDecoratedExceptionMessage(out: &mut impl std::io::Write, message: &str, prefix: &str) {
+    const RULE: &str = "***********************************************************************";
+    let _ = writeln!(out, "{RULE}\n\n{prefix}{message}\n\n{RULE}");
+}
+
+// Main checks the uppercase environment key independently of the properties file.
+#[allow(non_snake_case)]
+fn printStackTraceOnUserExceptions() -> bool {
+    env::var_os("GATK_STACKTRACE_ON_USER_EXCEPTION").as_deref()
+        == Some(std::ffi::OsStr::new("true"))
+}
+
+#[allow(non_snake_case)]
+pub(crate) fn handleUserException(message: &str) {
+    use std::io::Write;
+    let mut err = std::io::stderr().lock();
+    printDecoratedExceptionMessage(&mut err, message, "A USER ERROR has occurred: ");
+    // Keep the upstream hint for pipelines that compare error messages.
+    if !printStackTraceOnUserExceptions() {
+        let _ = writeln!(err, "Set the system property GATK_STACKTRACE_ON_USER_EXCEPTION (--java-options '-DGATK_STACKTRACE_ON_USER_EXCEPTION=true') to print the stack trace.");
+    }
+}
 
 /// Version fields from the checksum-locked GATK 4.7.0.0 release manifest.
 const VERSION_LINES: [&str; 3] = [
@@ -610,6 +634,14 @@ pub(crate) fn run_named<T: AsRef<std::ffi::OsStr>>(
 }
 
 #[allow(non_snake_case)]
+fn parseArgsForConfigSetup(
+    args: &[impl AsRef<std::ffi::OsStr>],
+) -> crate::failure::HtsResult<crate::config_factory_native::Scope> {
+    // Keep settings alive until the command or help request returns.
+    crate::config_factory_native::initializeConfigurationsFromCommandLineArgs(args)
+}
+
+#[allow(non_snake_case)]
 fn globalRequestFor(
     first: Option<&str>,
     argv: &[impl AsRef<std::ffi::OsStr>],
@@ -624,7 +656,7 @@ fn globalRequestFor(
     }
 
     use crate::variant_walker::native::user;
-    let _config = match crate::config_factory_native::initializeConfigurationsFromCommandLineArgs(argv) {
+    let _config = match parseArgsForConfigSetup(argv) {
         Ok(scope) => scope,
         Err(error) => return Some(Err(error)),
     };
@@ -785,7 +817,7 @@ fn renderToolHelp(
             return None;
         }
     }
-    let _config = match crate::config_factory_native::initializeConfigurationsFromCommandLineArgs(&args) {
+    let _config = match parseArgsForConfigSetup(&args) {
         Ok(scope) => scope,
         Err(error) => return Some(Err(error)),
     };
@@ -864,7 +896,6 @@ pub fn mainEntry() -> ExitCode {
         eprintln!("Unknown native tool");
         return ExitCode::FAILURE;
     };
-    // A JVM-free executable can only dispatch tools that have a native entry.
     // Use the same ordered registry for --list and for the dispatch guard.
     {
         use crate::read_walker_native::sam::SAMWriterReadWalker;
@@ -875,7 +906,7 @@ pub fn mainEntry() -> ExitCode {
         }
         #[cfg(feature = "native-picard")]
         if let Some(name) = usage::picardTool(tool) {
-            let _config = match crate::config_factory_native::initializeConfigurationsFromCommandLineArgs(&argv) {
+            let _config = match parseArgsForConfigSetup(&argv) {
                 Ok(scope) => scope,
                 Err(error) => return crate::variant_walker::native::report(Err(error)),
             };
@@ -886,7 +917,7 @@ pub fn mainEntry() -> ExitCode {
                 eprintln!("{tool} is not available in the JVM-free build");
                 return ExitCode::from(69);
             }
-            let _config = match crate::config_factory_native::initializeConfigurationsFromCommandLineArgs(&argv) {
+            let _config = match parseArgsForConfigSetup(&argv) {
                 Ok(scope) => scope,
                 Err(error) => return crate::variant_walker::native::report(Err(error)),
             };
@@ -1069,18 +1100,29 @@ pub fn mainEntry() -> ExitCode {
             "PostProcessReadsForRSEM" => return crate::post_process_reads_for_rsem::run_cli_os(args),
             "FastaReferenceMaker" => return crate::fasta_reference_maker::run_os(args),
             "FastaAlternateReferenceMaker" => return crate::fasta_alternate_reference_maker::run_os(args),
+            "IndexFeatureFile" => return crate::index_feature_file::run_cli_os(args),
+            "CountFalsePositives" => return crate::count_false_positives::run_cli_os(args),
+            "MergeMutect2CallsWithMC3" => return crate::merge_mutect2_calls_with_mc3::run_cli_os(args),
+            "Concordance" => return crate::concordance::run_cli_os(args),
+            "ReferenceBlockConcordance" => return crate::reference_block_concordance::run_cli_os(args),
+            "EvaluateInfoFieldConcordance" => return crate::evaluate_info_field_concordance::run_cli_os(args),
+            "CountVariants" => return count_variants::run_cli_os(args),
+            "CountBasesInReference" => return crate::count_bases_in_reference::run_os(args),
             _ => {}
         }
     }
-    if tool == "GenomicsDBImport" || (tool == "GenotypeGVCFs") {
-        let user_error = |message: &str| {
-            eprintln!("***********************************************************************\n\nA USER ERROR has occurred: {message}\n\n***********************************************************************\nSet the system property GATK_STACKTRACE_ON_USER_EXCEPTION (--java-options '-DGATK_STACKTRACE_ON_USER_EXCEPTION=true') to print the stack trace.");
+    if matches!(tool, "GenomicsDBImport" | "GenotypeGVCFs") {
+        let usage = if tool == "GenotypeGVCFs" {
+            ToolUsage::GenotypeGVCFs
+        } else {
+            ToolUsage::GenomicsDBImport
         };
         let parsed = match crate::joint_arguments::parse_os(tool, args) {
             Ok(parsed) => parsed,
             Err(error) => {
                 if matches!(error, crate::joint_arguments::ArgumentError::User(_)) {
-                    user_error(&error.to_string());
+                    usage.print_parse_error_usage();
+                    handleUserException(&error.to_string());
                 } else {
                     eprintln!("{error}");
                 }
@@ -1090,11 +1132,6 @@ pub fn mainEntry() -> ExitCode {
         // A true help switch introduced by a nested arguments file did
         // not pass through toolHelp. Stop before opening any inputs.
         if matches!(parsed.action, crate::joint_arguments::Action::Help) {
-            let usage = if tool == "GenotypeGVCFs" {
-                ToolUsage::GenotypeGVCFs
-            } else {
-                ToolUsage::GenomicsDBImport
-            };
             return crate::variant_walker::native::report(
                 usage.handle_special_arguments(&parsed.parsed).map(|_| ()),
             );
@@ -1113,95 +1150,16 @@ pub fn mainEntry() -> ExitCode {
                 // A GenomicsDB bootstrap I/O failure has exit code 1 like
                 // a command-line error, but has no UserException banner.
                 if matches!(error.0, 1 | 2) && !error.1.starts_with("java.io.IOException: ") {
-                    user_error(&error.1);
-                }else{
+                    handleUserException(&error.1);
+                } else {
                     eprintln!("{error}");
                 }
                 ExitCode::from(error.0)
             }
         };
     }
-    if tool == "CountBasesInReference" {
-        return crate::count_bases_in_reference::run_os(args);
-    }
-    match tool {
-        "FilterVariantTranches" => return crate::filter_variant_tranches::run_cli_os(args),
-        "MTLowHeteroplasmyFilterTool" => return crate::mt_low_heteroplasmy_filter_tool::run_cli_os(args),
-        "CreateSomaticPanelOfNormals" => return crate::create_somatic_panel_of_normals::run_cli_os(args),
-        "NuMTFilterTool" => return crate::numt_filter_tool::run_cli_os(args),
-        "AnnotateVcfWithExpectedAlleleFraction" => return crate::annotate_vcf_with_expected_allele_fraction::run_cli_os(args),
-        "RemoveNearbyIndels" => return crate::remove_nearby_indels::run_cli_os(args),
-        "UpdateVCFSequenceDictionary" => return crate::update_vcf_sequence_dictionary::run_cli_os(args),
-        _ => {}
-    }
-    match tool {
-        "IndexFeatureFile" => return crate::index_feature_file::run_cli_os(args),
-        "ValidateVariants" => return crate::validate_variants::run_cli_os(args),
-        "SplitIntervals" => return crate::split_intervals::run_cli_os(args),
-        "CalculateAverageCombinedAnnotations" => return crate::calculate_average_combined_annotations::run_cli_os(args),
-        "CountFalsePositives" => return crate::count_false_positives::run_cli_os(args),
-        "MergeMutect2CallsWithMC3" => return crate::merge_mutect2_calls_with_mc3::run_cli_os(args),
-        "Concordance" => return crate::concordance::run_cli_os(args),
-        "ReferenceBlockConcordance" => return crate::reference_block_concordance::run_cli_os(args),
-        "EvaluateInfoFieldConcordance" => return crate::evaluate_info_field_concordance::run_cli_os(args),
-        "CountVariants" => return count_variants::run_cli_os(args),
-        _ => {}
-    }
-    let args: Vec<_> = env::args().skip(2).collect();
-    let args = &args[..];
-    let result = match tool {
-        "CompareIntervalLists" => return crate::compare_interval_lists::run_cli(args),
-        "FastaReferenceMaker" => return crate::fasta_reference_maker::run_cli(args),
-        "FastaAlternateReferenceMaker" => {
-            return crate::fasta_alternate_reference_maker::run_cli(args)
-        }
-        "CountBasesInReference" => return crate::count_bases_in_reference::run_cli(args),
-        "CountReads" | "CountBases" | "FlagStat" | "GetSampleName" => {
-            return crate::run_read_cli(tool, args)
-        }
-        "VariantsToTable" => return variants_to_table::run_cli(args),
-        "--list" | "--help" | "-h" if args.is_empty() => {
-            const TOOLS: &[&str] = &[
-                "AnnotateVcfWithExpectedAlleleFraction",
-                "CalculateAverageCombinedAnnotations",
-                "CompareIntervalLists",
-                "CountBases",
-                "CountBasesInReference",
-                "CountFalsePositives",
-                "CountReads",
-                "CountVariants",
-                "CreateSomaticPanelOfNormals",
-                "FastaAlternateReferenceMaker",
-                "FastaReferenceMaker",
-                "FilterVariantTranches",
-                "FlagStat",
-                "GenomicsDBImport",
-                "GetSampleName",
-                "IndexFeatureFile",
-                "MTLowHeteroplasmyFilterTool",
-                "NuMTFilterTool",
-                "RemoveNearbyIndels",
-                "UpdateVCFSequenceDictionary",
-                "ValidateVariants",
-                "VariantsToTable",
-            ];
-            println!("{}", TOOLS.join("\n"));
-            Ok(())
-        }
-        _ if tool.starts_with('-') => {
-            let message = format!("'{tool}' is not a valid command.\n");
-            eprintln!("***********************************************************************\n\nA USER ERROR has occurred: {message}\n\n***********************************************************************\nSet the system property GATK_STACKTRACE_ON_USER_EXCEPTION (--java-options '-DGATK_STACKTRACE_ON_USER_EXCEPTION=true') to print the stack trace.");
-            return ExitCode::from(2);
-        }
-        _ => Err(format!("unknown native tool or option: {tool}")),
-    };
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(message) => {
-            eprintln!("{message}");
-            ExitCode::FAILURE
-        }
-    }
+    eprintln!("unknown native tool or option: {tool}");
+    ExitCode::FAILURE
 }
 
 /// Preserve the CLI status for embedding callers of the previous entry point.

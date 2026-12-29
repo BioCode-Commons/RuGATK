@@ -2,6 +2,15 @@
 
 RuGATK is a native Rust port of [GATK 4.7.0.0](https://github.com/broadinstitute/gatk/tree/0cde69eed30339f5978cbb1ac6e5cf3662f9e1f8). The command line covers a subset of the upstream tools, inputs and options. Both launchers run the Rust engine. They accept no Java runtime options and have no Java fallback.
 
+## Using a Linux binary package
+
+Keep the eight executables and the supplied compression library together.
+From the unpacked directory, run `./gatk --version`, `./gatk --list` or
+`./gatk-rs --list`. To use the launcher from another directory, add the
+unpacked directory to `PATH`. No JDK, JAR or source checkout is required.
+The package targets x86-64 GNU/Linux with system zlib. See the runtime
+requirements below for individual tools.
+
 ## Build and run
 
 On x86-64 Linux, install stable Rust with support for the 2024 edition, a C toolchain and zlib development files. Run these commands from the repository root.
@@ -12,9 +21,9 @@ cargo build --locked --release --bins --lib
 ./target/release/gatk-rs --list
 ```
 
-The default build enables `standalone`. It includes the Rust launcher, the engine, local workers, native RuPicard commands, Apache bzip2 and the fast [GenomicsDB storage codecs](GenomicsDB/README.md#compression). Cargo pins RuPicard and RuHTSJDK to specific Git revisions. Keep the executables together when installing them.
+The root Cargo workspace includes both local storage crates and uses one lockfile. The default build enables `standalone`. It includes the Rust launcher, the engine, local workers, native RuPicard commands, Apache bzip2 and the fast [GenomicsDB storage codecs](GenomicsDB/README.md#compression). Cargo pins RuPicard and RuHTSJDK to specific Git revisions. Keep the executables together when installing them.
 
-The compiled `gatk` launcher groups commands by category. `gatk-rs --list` prints plain command names. From the source tree, `python3 gatk --list` uses a thin Python wrapper for the same Rust engine. The compiled launcher works without Python. Some individual commands still run external scripts. Set `RUGATK_BIN` only to select a trusted native `gatk-rs` executable. The launcher's `--dry-run` prints the command and arguments without the environment.
+The compiled `gatk` launcher groups commands by category. `gatk-rs --list` prints plain command names. In a source checkout, `python3 gatk --list` runs `target/release/gatk-rs` relative to the checkout. For a custom Cargo target directory, set `RUGATK_BIN` to the absolute path of the built engine. The compiled launcher works without Python. Some individual commands still run external scripts. Set `RUGATK_BIN` only to select a trusted native `gatk-rs` executable. The launcher's `--dry-run` prints the command and arguments without the environment.
 
 ## Command coverage
 
@@ -30,6 +39,14 @@ A few diagnostics retain the upstream wording for pipeline compatibility. Refere
 
 ## Optional features
 
+To compile every registered command on x86-64 GNU/Linux, build the library and all eight executables together.
+
+```sh
+cargo build --locked --release --all-features --bins --lib
+```
+
+Keep the executables in the same directory. Install the pinned `libgkl_compression.so` there for GKL compression. The expanded build includes preview commands and still requires the runtime components described below.
+
 Add features to the default build with `--features`. For example, to include both preview groups, run the following command.
 
 ```sh
@@ -43,13 +60,13 @@ cargo build --locked --release --bins --lib --features preview-file-tools,previe
 
 The default `apache-bzip2` feature uses RuPicard's port of the Commons Compress 1.26.2 writer for CRAM output. On x86-64 GNU/Linux, `FastaReferenceMaker` and `gatk-reference-output` can also load the pinned `libgkl_compression.so` beside the executable. With RuHTSJDK's default encoder, compressed bytes, file size and offsets in the associated `.gzi` may differ from GATK.
 
-For the release BGZF encoders, set `GKL_DIR` to the absolute directory containing `libgkl_compression.so` from `com/intel/gkl/native/` in GATK 4.7.0.0.
+For the release BGZF encoders, use `libgkl_compression.so` from `com/intel/gkl/native/` in GATK 4.7.0.0. Place it beside the executables. For a separate installation, export `GKL_DIR` as the absolute directory containing it. Cargo verifies a configured library at build time without embedding its directory.
 
 ```sh
 cargo build --locked --release --bins --lib --features htsjdk-libdeflate
 ```
 
-This feature enables `gkl-bgzf` and additional commands including `SelectVariants`, `VariantAnnotator` and `AlleleFrequencyQC`. The build and loader verify the GKL library's SHA-256 digest. Keep it beside the executables or in the original build location. With `--use-jdk-deflater true`, the BGZF writer uses the same statically linked libdeflate as the RuHTSJDK reader.
+This feature enables `gkl-bgzf` and additional commands including `SelectVariants`, `VariantAnnotator` and `AlleleFrequencyQC`. The loader checks beside the executable first and verifies the library's SHA-256 digest before loading it. If the adjacent file is absent, the expanded build reads `GKL_DIR` at runtime. The adapter calls six C functions directly. The original library also exports unused JNI entry points. With `--use-jdk-deflater true`, the BGZF writer uses the same statically linked libdeflate as the RuHTSJDK reader.
 
 ### BWA and other native programs
 

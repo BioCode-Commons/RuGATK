@@ -20,10 +20,7 @@ pub(crate) fn report(result: HtsResult<()>) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             if matches!(err.0, 1 | 2) {
-                let rule =
-                    "***********************************************************************";
-                eprintln!("{rule}\n\nA USER ERROR has occurred: {}\n\n{rule}", err.1);
-                eprintln!("Set the system property GATK_STACKTRACE_ON_USER_EXCEPTION (--java-options '-DGATK_STACKTRACE_ON_USER_EXCEPTION=true') to print the stack trace.");
+                crate::main_program::handleUserException(&err.1);
             } else {
                 eprintln!("{}", err.1);
             }

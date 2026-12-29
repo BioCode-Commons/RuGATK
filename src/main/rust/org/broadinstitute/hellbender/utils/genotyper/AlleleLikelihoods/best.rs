@@ -1,4 +1,4 @@
-//! Shared score ordering for the JNI and native likelihood matrices.
+//! Shared score ordering for likelihood matrices.
 #![allow(non_snake_case)]
 pub const LOG_10_INFORMATIVE_THRESHOLD: f64 = 0.2;
 

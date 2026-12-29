@@ -4,7 +4,7 @@
 use crate::{
     custom_boolean_converter::CustomBooleanConverter,
     failure::{Failure, HtsResult},
-    gatk_config::{Field, FieldKind, GATKConfig, FIELDS},
+    gatk_config::{ConfigValue, Field, FieldKind, GATKConfig, FIELDS},
     resource::{Resource, DEFAULT_GATK_CONFIG},
     system_property::SystemProperty,
 };
@@ -32,6 +32,39 @@ impl Drop for Scope {
 
 pub(crate) fn getGATKConfig() -> Option<Rc<GATKConfig>> {
     CURRENT.with(|slot| slot.borrow().clone())
+}
+
+/// ConfigFactory.getConfigMap exposes a LinkedHashMap. Visit only the
+/// declared getters, in release order, without copying the underlying data.
+pub(crate) fn getConfigMap(
+    config: &GATKConfig,
+    onlySystemProperties: bool,
+) -> impl Iterator<Item = (&'static str, ConfigValue<'_>)> {
+    FIELDS.iter()
+        .filter(move |field| !onlySystemProperties || field.system)
+        .map(move |field| (field.key, (field.getter)(config)))
+}
+
+/// The no-file path does not allocate a configuration at startup. Materialize
+/// its release defaults only when the caller requests the DEBUG field list.
+#[cold]
+pub(crate) fn logConfigFields() {
+    use crate::logging_utils::LoggingUtils;
+    use ruhtsjdk::htsjdk::samtools::util::LogLevel;
+    let config = getGATKConfig().unwrap_or_else(|| {
+        let values = FIELDS.iter().map(|field| {
+            let value = match field.kind {
+                FieldKind::List => field.default.replace(',', ", "),
+                _ => field.default.to_owned(),
+            };
+            (field.key, value)
+        }).collect();
+        Rc::new(GATKConfig { values })
+    });
+    LoggingUtils::logDuringParsing(LogLevel::DEBUG, "ConfigFactory", format_args!("Configuration file values: "));
+    for (key, value) in getConfigMap(&config, false) {
+        LoggingUtils::logDuringParsing(LogLevel::DEBUG, "ConfigFactory", format_args!("\t{key} = {value}"));
+    }
 }
 
 fn getConfigFilenameFromArgs(args: &[impl AsRef<OsStr>]) -> HtsResult<Option<&str>> {
@@ -275,8 +308,26 @@ fn replace(props: &Properties, mut src: &str, visiting: &mut Vec<String>) -> Hts
     Ok(out)
 }
 
-fn convert(field: &Field, text: &JStr, reads_only: bool) -> HtsResult<String> {
-    let value = text.to_rust_string().map_err(|_| unsupported(field.key))?;
+fn convert(field: &Field, props: &Properties, reads_only: bool) -> HtsResult<String> {
+    let fallback;
+    let text = match props.getProperty(&JStr::from(field.key)) {
+        Some(text) => text,
+        None => {
+            fallback = JStr::from(field.default);
+            &fallback
+        }
+    };
+    // Decode strictly before substitution. Keep the UTF-16 representation for
+    // Java-compatible parsers and reuse the decoded or expanded string below.
+    let raw = text.to_rust_string().map_err(|_| unsupported(field.key))?;
+    let expanded;
+    let (text, value) = if raw.contains("${") {
+        let value = replace(props, &raw, &mut Vec::new())?;
+        expanded = JStr::from(value.as_str());
+        (&expanded, value)
+    } else {
+        (text, raw)
+    };
     match field.kind {
         FieldKind::String => Ok(value),
         FieldKind::Integer => parseInt(text).map(|v| v.to_string()).map_err(|_| {
@@ -309,6 +360,10 @@ fn convert(field: &Field, text: &JStr, reads_only: bool) -> HtsResult<String> {
 fn injectSystemPropertiesFromConfig(config: &GATKConfig) -> HtsResult<()> {
     for field in SystemProperty::annotated() {
         match field.key {
+            // ConfigFactory injects this validated key verbatim. Main checks
+            // a distinct, uppercase process setting when decorating an error.
+            // Retain the lowercase property in this command's configuration.
+            "gatk_stacktrace_on_user_exception" => {}
             "samjdk.compression_level" | "samjdk.use_async_io_write_samtools" | "samjdk.use_async_io_read_samtools" => {}
             _ if config.get(field.key) == field.default => {}
             _ => return Err(unsupported(field.key)),
@@ -348,15 +403,7 @@ fn initialize(args: &[impl AsRef<OsStr>], reads_only: bool) -> HtsResult<Scope> 
         let mut values = BTreeMap::new();
         // OWNER resolves the system properties before the tool is constructed.
         for field in SystemProperty::annotated().chain(FIELDS.iter().filter(|f| !f.system)) {
-            let fallback = JStr::from(field.default);
-            let text = props.getProperty(&JStr::from(field.key)).unwrap_or(&fallback);
-            let raw = text.to_rust_string().map_err(|_| unsupported(field.key))?;
-            let expanded;
-            let text = if raw.contains("${") {
-                expanded = JStr::from(replace(&props, &raw, &mut Vec::new())?.as_str());
-                &expanded
-            } else { text };
-            values.insert(field.key, convert(field, text, reads_only)?);
+            values.insert(field.key, convert(field, &props, reads_only)?);
         }
         let config = GATKConfig { values };
         injectSystemPropertiesFromConfig(&config)?;

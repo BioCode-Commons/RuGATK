@@ -1,4 +1,4 @@
-//! Shared tool status text for JNI and native command dispatch.
+//! Tool status warnings shared by command-line programs.
 #![allow(non_snake_case)]
 pub(crate) enum ToolStatus {
     #[allow(dead_code)]

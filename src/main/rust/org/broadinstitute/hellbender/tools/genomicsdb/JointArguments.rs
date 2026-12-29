@@ -839,6 +839,9 @@ pub fn parse(tool: &str, args: &[String]) -> Result<JointArguments, ArgumentErro
     } else if parsed.get("version") == Some("true") {
         Action::Version
     } else {
+        // Convert the supplied integer before plugin validation. A valid value
+        // still goes through the native option check below.
+        let _ = crate::command_line_program_native::bindGcsMaxRetries(&parsed)?;
         let filters = crate::read_walker_native::library::has_header_arguments(&parsed);
         if filters {
             crate::read_walker_native::library::resolve_header_plugins(&parsed)

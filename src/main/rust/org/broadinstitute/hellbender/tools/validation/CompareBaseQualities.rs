@@ -405,11 +405,19 @@ fn instanceMain(samFiles: &[&str], args: &ParsedArguments<'_>) -> HtsResult<i32>
         }
     }
     let common = PicardCommandLineProgram::parseArgs(args)?;
-    if samFiles.len() < 2 {
-        return Err("Argument Positional Argument was missing: At least 2 positional arguments must be specified.".into());
-    }
-    if samFiles.len() > 2 {
-        return Err("No more than 2 positional arguments may be specified.".into());
+    if samFiles.len() != 2 {
+        // Main.mainEntry prints the ordinary usage page before the command-line error.
+        const USAGE: &str = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/main/resources/org/broadinstitute/hellbender/tools/validation/CompareBaseQualities.usage.txt"
+        ));
+        eprintln!("{USAGE}");
+        let message = if samFiles.len() < 2 {
+            "Argument Positional Argument was missing: At least 2 positional arguments must be specified."
+        } else {
+            "No more than 2 positional arguments may be specified."
+        };
+        return Err(message.into());
     }
     common.instanceMain(|common| {
         doWork(samFiles, args, common, staticQuantizationQuals)
@@ -487,10 +495,7 @@ pub fn run_cli_os(args: &[impl AsRef<OsStr>]) -> ExitCode {
         }
         Err(error) => {
             if matches!(error.0, 1 | 2) {
-                let rule =
-                    "***********************************************************************";
-                eprintln!("{rule}\n\nA USER ERROR has occurred: {error}\n\n{rule}");
-                eprintln!("Set the system property GATK_STACKTRACE_ON_USER_EXCEPTION (--java-options '-DGATK_STACKTRACE_ON_USER_EXCEPTION=true') to print the stack trace.");
+                crate::main_program::handleUserException(&error.1);
             } else {
                 eprintln!("{error}");
             }

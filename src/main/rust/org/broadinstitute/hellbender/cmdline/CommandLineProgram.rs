@@ -9,8 +9,27 @@ use crate::standard_argument_definitions as names;
 use crate::user_exception::UserException;
 use ruhtsjdk::htsjdk::samtools::util::LogLevel;
 use rupicard_barclay::argparser::command_line_argument_parser::{
-    ArgumentSpec as Spec, ParsedArguments,
+    ArgumentSpec as Spec, CommandLineException, ParsedArguments,
 };
+
+/// The startup banner reaches printSettings only after resolving the
+/// local host. A lookup failure must not affect the command or its status.
+#[cold]
+pub(crate) fn logStartupConfigFields() {
+    // As in the native startup banner, use the local kernel name only.
+    // Keep logging when procfs is unavailable or the platform lacks it.
+    #[cfg(target_os = "linux")]
+    if let Ok(name) = std::fs::read_to_string("/proc/sys/kernel/hostname") {
+        use std::net::ToSocketAddrs;
+        let host = name.strip_suffix('\n').unwrap_or(&name);
+        if !host.is_empty() && host != "localhost"
+            && (host, 0).to_socket_addrs().ok().and_then(|mut ips| ips.next()).is_none()
+        {
+            return;
+        }
+    }
+    crate::config_factory_native::logConfigFields();
+}
 
 /// The local file utilities extend CommandLineProgram directly, without
 /// GATKTool's interval, reference, read or plugin arguments.
@@ -112,23 +131,37 @@ pub(crate) fn bindFileArguments(args: &ParsedArguments<'_>, fields: &[Spec<'_>])
     bindFileOptions(args, fields).map(|(_, retries)| retries)
 }
 
+pub(crate) fn bindGcsMaxRetries(
+    args: &ParsedArguments<'_>,
+) -> Result<Option<i32>, CommandLineException> {
+    use rupicard_jdk::java::lang::{integer::parseInt, j_str::JStr};
+    let Some(raw) = args.get(names::NIO_MAX_REOPENS_LONG_NAME) else {
+        return Ok(None);
+    };
+    let bad_value = |message: String| CommandLineException {
+        class_name: "org.broadinstitute.barclay.argparser.CommandLineException$BadArgumentValue",
+        message,
+    };
+    if raw == "null" {
+        return Err(bad_value(
+            "Illegal argument value: Argument 'gcs-retries/gcs-max-retries' is not a nullable argument type.".into(),
+        ));
+    }
+    parseInt(&JStr::from(raw)).map(Some).map_err(|_| bad_value(format!(
+        "Argument gcs-max-retries has a bad value: {raw}. Failure constructing 'Integer' from the string '{raw}'."
+    )))
+}
+
 fn bindFileOptions(
     args: &ParsedArguments<'_>,
     fields: &[Spec<'_>],
 ) -> HtsResult<(Option<LogLevel>, Option<i32>)> {
-    use rupicard_jdk::java::lang::{integer::parseInt, j_str::JStr};
     let verbosity = match args.get(names::VERBOSITY_NAME) {
         None => Some(LogLevel::INFO),
         Some("null") => None,
         Some(level) => Some(parseVerbosity(level)?),
     };
-    let retries = match args.get(names::NIO_MAX_REOPENS_LONG_NAME) {
-        None => None,
-        Some("null") => return Err(Failure(1, "Illegal argument value: Argument 'gcs-retries/gcs-max-retries' is not a nullable argument type.".into())),
-        Some(raw) => Some(parseInt(&JStr::from(raw)).map_err(|_| Failure(1, format!(
-            "Argument gcs-max-retries has a bad value: {raw}. Failure constructing 'Integer' from the string '{raw}'."
-        )))?),
-    };
+    let retries = bindGcsMaxRetries(args).map_err(|error| Failure(1, error.message))?;
     for field in fields.iter().filter(|field| field.required) {
         // An explicit null counts as a supplied scalar, but a required
         // collection cleared by null or an empty list needs another value.
@@ -155,7 +188,10 @@ pub(crate) fn checkTempDir(value: Option<&str>) -> HtsResult<()> {
 /// Preserve CommandLineProgram's distinction between the path checked by the
 /// filesystem and the value subsequently stored in java.io.tmpdir.
 pub(crate) fn checkedTempPath(value: Option<&str>) -> HtsResult<Option<std::path::PathBuf>> {
-    checkedTempPathWithLogger(value, None)
+    let source = tempPathArgument(value)?;
+    // Some tools check the path during binding, before required arguments
+    // have been validated. Leave the startup probe to the bound command.
+    validateTempPath(source.as_ref(), None)
 }
 
 pub(crate) fn checkedReadToolTempPath(
@@ -193,18 +229,17 @@ pub(crate) fn checkedReadToolTempPath(
         _ => return checkedTempPath(value),
     };
     let warn = matches!(verbosity, None | Some("DEBUG" | "INFO" | "WARNING"));
-    checkedTempPathWithLogger(value, warn.then_some(logger))
+    let source = tempPathArgument(value)?;
+    checkedBoundTempPath(source.as_ref(), warn.then_some(logger))
 }
 
-fn checkedTempPathWithLogger(
+fn tempPathArgument(
     value: Option<&str>,
-    logger: Option<&str>,
-) -> HtsResult<Option<std::path::PathBuf>> {
+) -> HtsResult<Option<ruhtsjdk::htsjdk::io::HtsPath>> {
     use ruhtsjdk::htsjdk::io::HtsPath;
-    let source = value.map(|raw| {
+    value.map(|raw| {
         HtsPath::new(raw).map_err(|_| crate::gatk_path::argumentFailure("tmp-dir", raw))
-    }).transpose()?;
-    checkedBoundTempPath(source.as_ref(), logger)
+    }).transpose()
 }
 
 /// Tools that already constructed --tmp-dir during argument binding must
@@ -213,13 +248,29 @@ pub(crate) fn checkedBoundTempPath(
     source: Option<&ruhtsjdk::htsjdk::io::HtsPath>,
     logger: Option<&str>,
 ) -> HtsResult<Option<std::path::PathBuf>> {
+    validateTempPath(source, Some(Startup { logger }))
+}
+
+struct Startup<'a> {
+    logger: Option<&'a str>,
+}
+
+fn validateTempPath(
+    source: Option<&ruhtsjdk::htsjdk::io::HtsPath>,
+    startup: Option<Startup<'_>>,
+) -> HtsResult<Option<std::path::PathBuf>> {
     use ruhtsjdk::htsjdk::io::{HtsPath, IOPath};
-    let Some(source) = source else {
-        return Ok(None);
-    };
     // CommandLineProgram resolves the URI before the BadTempDir I/O handler.
     // A malformed file URI is therefore a runtime argument exception.
-    let path = source.toPath().map_err(crate::gatk_path::inputPathFailure)?;
+    let default;
+    let path = match source {
+        Some(source) => source.toPath().map_err(crate::gatk_path::inputPathFailure)?,
+        None if startup.is_some() => {
+            default = std::env::temp_dir();
+            default.as_path()
+        }
+        None => return Ok(None),
+    };
     if let Err(err) = checkReadWrite(path) {
         let reason = match err.kind() {
             std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied =>
@@ -237,19 +288,14 @@ pub(crate) fn checkedBoundTempPath(
         };
         return Err(UserException::BadTempDir(absolute.display(), reason));
     }
-    // A regular file can pass checkAccess but cannot contain the POSIX
-    // executable probe. createTempFile fails before assigning tempFilePath,
-    // so the Java finally block also warns when deleteIfExists receives null.
-    if let Some(source) = logger.filter(|_| cfg!(unix) && path.is_file()) {
-        crate::gatk_annotation_plugin_native::warning(source, format_args!(concat!(
-            "Cannot create executable files within the configured temporary directory. It is possible ",
-            "this user does not have the proper permissions to execute files within this directory. ",
-            "This can cause issues for some GATK tools. You can specify a different directory using ",
-            "--tmp-dir"
-        )));
-        crate::gatk_annotation_plugin_native::warning(
-            source, format_args!("Failed to delete temp file for testing temp dir"),
-        );
+    #[cfg(unix)]
+    if let Some(startup) = startup {
+        tryToWriteAnExecutableFileAndWarnOnFailure(path, startup.logger);
+    }
+    // Keep the distinction between the default and a caller override for
+    // native consumers, even though both directories must pass the checks.
+    if source.is_none() {
+        return Ok(None);
     }
     // IOUtils.getAbsolutePathWithoutFileProtocol strips only the prefix of
     // Path.toAbsolutePath().toUri(). Percent escapes stay in the property.
@@ -259,17 +305,91 @@ pub(crate) fn checkedBoundTempPath(
 }
 
 #[cfg(unix)]
+fn tryToWriteAnExecutableFileAndWarnOnFailure(dir: &std::path::Path, logger: Option<&str>) {
+    use std::collections::hash_map::RandomState;
+    use std::fs::{self, OpenOptions, Permissions};
+    use std::hash::BuildHasher;
+    use std::io::ErrorKind;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    const CREATE_FAILED: &str = concat!(
+        "Cannot create executable files within the configured temporary directory. It is possible ",
+        "this user does not have the proper permissions to execute files within this directory. ",
+        "This can cause issues for some GATK tools. You can specify a different directory using ",
+        "--tmp-dir"
+    );
+    const DELETE_FAILED: &str = "Failed to delete temp file for testing temp dir";
+    const NOT_EXECUTABLE: &str = concat!(
+        "User has permissions to create executable files within the configured temporary directory, ",
+        "but cannot execute those files. It is possible the directory has been mounted using the ",
+        "'noexec' flag. This can cause issues for some GATK tools. You can specify a different ",
+        "directory using --tmp-dir"
+    );
+    let warn = |text: &str| {
+        if let Some(name) = logger {
+            LoggingUtils::logDuringParsing(LogLevel::WARNING, name, format_args!("{text}"));
+        }
+    };
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true).mode(0o600);
+    let (path, file) = loop {
+        let nonce = RandomState::new().hash_one(std::process::id());
+        let path = dir.join(format!("gatk_exec_test{nonce}.tmp"));
+        match options.open(&path) {
+            Ok(file) => break (path, file),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(_) => {
+                // The reference also warns when finally tries to delete a
+                // null path after createTempFile failed.
+                warn(CREATE_FAILED);
+                warn(DELETE_FAILED);
+                return;
+            }
+        }
+    };
+    // Add only the execute bits, using the open handle. The file stays empty
+    // and is never run. access(X_OK) accounts for a noexec mount.
+    let owned = file.metadata();
+    match &owned {
+        Ok(meta) if file.set_permissions(Permissions::from_mode((meta.mode() & 0o777) | 0o111)).is_ok() => {
+            const X_OK: i32 = 1;
+            if checkAccess(&path, X_OK).is_err() {
+                warn(NOT_EXECUTABLE);
+            }
+        }
+        _ => warn(CREATE_FAILED),
+    }
+    // Avoid unlinking a different file if the directory entry was replaced.
+    match (owned.or_else(|_| file.metadata()), path.symlink_metadata()) {
+        (_, Err(e)) if e.kind() == ErrorKind::NotFound => {}
+        (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()) => {
+            if let Err(e) = fs::remove_file(&path) {
+                if e.kind() != ErrorKind::NotFound {
+                    warn(DELETE_FAILED);
+                }
+            }
+        }
+        _ => warn(DELETE_FAILED),
+    }
+}
+
+#[cfg(unix)]
 fn checkReadWrite(path: &std::path::Path) -> std::io::Result<()> {
+    const R_OK: i32 = 4;
+    const W_OK: i32 = 2;
+    checkAccess(path, R_OK | W_OK)
+}
+
+#[cfg(unix)]
+fn checkAccess(path: &std::path::Path, mode: std::ffi::c_int) -> std::io::Result<()> {
     use std::ffi::{c_char, c_int, CString};
     use std::os::unix::ffi::OsStrExt;
     unsafe extern "C" {
         fn access(path: *const c_char, mode: c_int) -> c_int;
     }
-    const R_OK: c_int = 4;
-    const W_OK: c_int = 2;
     let name = CString::new(path.as_os_str().as_bytes())?;
     // SAFETY: name owns a NUL-terminated path for the duration of access.
-    if unsafe { access(name.as_ptr(), R_OK | W_OK) } == 0 {
+    if unsafe { access(name.as_ptr(), mode) } == 0 {
         Ok(())
     } else {
         Err(std::io::Error::last_os_error())

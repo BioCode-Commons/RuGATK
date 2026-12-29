@@ -31,9 +31,8 @@ pub(crate) fn with_compression<T>(mode: Level, use_jdk: bool, body: impl FnOnce(
     body()
 }
 
-/// GKL's native loader needs a directory at the java.io.tmpdir property.
-/// The Intel factory then constructs java.util.zip.Deflater, distinct from
-/// HTSJDK's explicit libdeflate option. Preserve the writer's BGZF boundary.
+/// Mirror the upstream fallback when the temporary path is not a directory.
+/// The Rust zlib port preserves the writer's BGZF boundary in this case.
 pub(crate) fn with_temp_path<T>(
     mode: Level,
     use_jdk: bool,

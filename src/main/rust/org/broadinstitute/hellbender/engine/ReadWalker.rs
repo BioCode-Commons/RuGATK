@@ -516,7 +516,7 @@ fn open_source(
     // their contents. Keep GATKTool's CRAM reference check above.
     let mut factory = SamReaderFactory::makeDefault();
     if let Some(config) = crate::config_factory_native::getGATKConfig() {
-        factory.setUseAsyncIo(config.get("samjdk.use_async_io_read_samtools") == "true");
+        factory.setUseAsyncIo(config.samjdk_use_async_io_read_samtools());
     }
     if let Some(reference) = reference {
         factory.referenceSequence(reference).map_err(input_error)?;
@@ -648,6 +648,9 @@ impl<T, Ref> ReadArguments<'_, T, Ref> {
             )?;
             if self.retries < 0 {
                 return Err(bad_record("java.lang.IllegalArgumentException: maxRetries must be >= 0"));
+            }
+            if crate::logging_utils::debugEnabled() && self.parsed.get("QUIET") != Some("true") {
+                crate::command_line_program_native::logStartupConfigFields();
             }
             run(self, temp.as_deref())
         })

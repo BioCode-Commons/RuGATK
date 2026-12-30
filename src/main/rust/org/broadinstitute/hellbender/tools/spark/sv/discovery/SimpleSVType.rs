@@ -44,7 +44,7 @@ impl ImpreciseDeletion {
             refAllele: reference,
             altAllele: alternate,
             svLen: svLength,
-            typeSpecificAttributes: vec![(IMPRECISE, true.into())],
+            typeSpecificAttributes: vec![(IMPRECISE.to_owned(), true.into())],
             typeName: SYMB_ALT_STRING_DEL,
             applicableEnd: true,
             applicableLength: true,

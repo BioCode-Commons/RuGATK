@@ -24,7 +24,7 @@ pub struct SvType {
     pub(super) refAllele: Allele,
     pub(super) altAllele: Allele,
     pub(super) svLen: i32,
-    pub(super) typeSpecificAttributes: Vec<(&'static str, VariantAttribute)>,
+    pub(super) typeSpecificAttributes: Vec<(String, VariantAttribute)>,
     pub(super) typeName: &'static str,
     pub(super) applicableEnd: bool,
     pub(super) applicableLength: bool,
@@ -47,7 +47,7 @@ impl SvType {
             builder.attribute(SVTYPE, self.typeName);
         }
         for (key, value) in &self.typeSpecificAttributes {
-            builder.attribute(*key, value.clone());
+            builder.attribute(key.as_str(), value.clone());
         }
         builder
     }
@@ -59,7 +59,7 @@ impl SvType {
     pub fn getRefAllele(&self) -> &Allele { &self.refAllele }
     pub fn getAltAllele(&self) -> &Allele { &self.altAllele }
     pub fn getSVLength(&self) -> i32 { self.svLen }
-    pub fn getTypeSpecificAttributes(&self) -> &[(&'static str, VariantAttribute)] {
+    pub fn getTypeSpecificAttributes(&self) -> &[(String, VariantAttribute)] {
         &self.typeSpecificAttributes
     }
     pub fn hasApplicableEnd(&self) -> bool { self.applicableEnd }

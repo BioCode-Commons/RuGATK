@@ -1,0 +1,213 @@
+{
+  "base_commit": "b49b7f0528a9269860c2d45729509127d91a30c6",
+  "gatk_commit": "0cde69eed30339f5978cbb1ac6e5cf3662f9e1f8",
+  "release_source_archive": "df93303286425f002104f6a5715d0ec8b5618b160aa1e2f0d7dfbb7bc25080d7",
+  "verified_sources": 2725,
+  "library_tests": 50,
+  "scope": "Components only. Debug and release replays use the same inputs and count once.",
+  "full_acceptance": false,
+  "groups": {
+    "type": {
+      "release_probe_sha256": "cc1092bb84c1b4d2c18c1f5ac12a8b1792a19aa56dc33a65ab591e1d674609c4",
+      "debug_probe_sha256": "c274017e9e7837bad01e0f3da7c4bd668ec9bfa457ce5c23d3927e5683f98a4a",
+      "original_jar_sha256": "882e180707e0e6887885853fc486fa54098620fe9a80bdcdaaa655c7e3861365",
+      "release_native_and_original_equal": true,
+      "release_and_debug_equal": true,
+      "successful_returns": 160,
+      "expected_rejections": 64,
+      "checks": [
+        {
+          "node": "w0",
+          "fixture_sha256": "cc1e91934c43c591ccc466286dca92981db679380cb2f1c2137a88c744b5375f",
+          "stdout_sha256_each": "edba77fa653421fffdc1bfa48c5b915e4f1606ed57857a84d96ac331dd9c9748",
+          "bytes_each": 18360,
+          "trace_sha256": "fe7c1b9c8768382b4cdd0321dc6b258dba90e9cfe2db112bf85872f96f1caf19",
+          "native_execs": 1,
+          "successful_returns": 20,
+          "expected_rejections": 8
+        },
+        {
+          "node": "w1",
+          "fixture_sha256": "d94fc622f74a7e7dab51739ab2603920a7bd1531a2e2c5fc0e48a4a0af03c4ca",
+          "stdout_sha256_each": "e49a472d901f23d45c12ca3b4b8e39deb02a0c095e438477a014be7775167e59",
+          "bytes_each": 18360,
+          "trace_sha256": "98670bfcd39d87ff4d981e940c2d8b379aa9e76cfb871f8aaddae2ddd9965e04",
+          "native_execs": 1,
+          "successful_returns": 20,
+          "expected_rejections": 8
+        },
+        {
+          "node": "w2",
+          "fixture_sha256": "5bc2346837b1d54b0c8f3564e49b19d29ee86090a2a2900b7d93750fb9b80ef9",
+          "stdout_sha256_each": "30c43c39ac5da2e921ba8ab15c2e8b253562f89bebad598101f818f3676f2932",
+          "bytes_each": 18360,
+          "trace_sha256": "c83d4c409458c1977d1f7dc8aa91fd2d89be0b17c48e4ea8faaa4ad6226c4e3b",
+          "native_execs": 1,
+          "successful_returns": 20,
+          "expected_rejections": 8
+        },
+        {
+          "node": "w3",
+          "fixture_sha256": "8a222f201af5ef8e1e57ff1c17bd7dd1b6f725a8d16a02eb6a82340dbb30ae81",
+          "stdout_sha256_each": "a50f497fb9bb4adff03be3c3f48853e09e50cb8cd55e3103b4dd88204b891ee3",
+          "bytes_each": 18360,
+          "trace_sha256": "a7c2914edc1912e0687446fb2d4b733c4fde3f7a8599d031358a20875401315a",
+          "native_execs": 1,
+          "successful_returns": 20,
+          "expected_rejections": 8
+        },
+        {
+          "node": "w4",
+          "fixture_sha256": "8425b9f304fd1b5e10118c8263434bb64a5e54efaa85c781edea805ad75154c5",
+          "stdout_sha256_each": "2a01757231bee49635eecb6aca2191d934b00e116f85d096873efb4eaad24f77",
+          "bytes_each": 18360,
+          "trace_sha256": "1cb233fdda3e78bd19fb5caffa0519fc426889c2dfaf03fb1a2017fee4e848eb",
+          "native_execs": 1,
+          "successful_returns": 20,
+          "expected_rejections": 8
+        },
+        {
+          "node": "w5",
+          "fixture_sha256": "fc6be86139a36873b0304d15b49dc192440729ff149021287d83ec1d9bc5a03e",
+          "stdout_sha256_each": "18892d2a3f407e75d79808e7bedafedb938def366ca2860200ec3fb83917f568",
+          "bytes_each": 18360,
+          "trace_sha256": "2bcf5cb2688ac4264ccccaa4fbf46b0c6ffb88c8666cca888830ec3164e7e160",
+          "native_execs": 1,
+          "successful_returns": 20,
+          "expected_rejections": 8
+        },
+        {
+          "node": "w6",
+          "fixture_sha256": "91d30903ca95b0b7727a4f91457f0ba3b3ad8a9d4658cbd230a3dda158e64654",
+          "stdout_sha256_each": "088f524164bb8b4f3fb14b3f1a9c388d35100388b087174ccdafac86640ac107",
+          "bytes_each": 18360,
+          "trace_sha256": "050f98a5b75eaf6c8732be9b98c39a1ef5b937d782004dfb826de398f5d5d4db",
+          "native_execs": 1,
+          "successful_returns": 20,
+          "expected_rejections": 8
+        },
+        {
+          "node": "w7",
+          "fixture_sha256": "49a4f0cd5e2a5df33838577c24baa51a271176c61b3d6010561335b54bccf83d",
+          "stdout_sha256_each": "ec24bd9a91cd8630c570674d8c5e1507b24c73cb0646c91b1d811e48a531d90c",
+          "bytes_each": 18360,
+          "trace_sha256": "1856c430c4604fae76ed7141458afa96b3e82838e662a805a7a898bc620cc63d",
+          "native_execs": 1,
+          "successful_returns": 20,
+          "expected_rejections": 8
+        }
+      ]
+    },
+    "geometry": {
+      "release_probe_sha256": "f4659e6606fde6522c1844fc9d31784dbd02186546669282b18a33aa49969623",
+      "debug_probe_sha256": "dc0e08f585ec33b6a88c5f16bca6ee8448e4f41c61e13c655f6c7969765e35dc",
+      "original_jar_sha256": "882e180707e0e6887885853fc486fa54098620fe9a80bdcdaaa655c7e3861365",
+      "release_native_and_original_equal": true,
+      "release_and_debug_equal": true,
+      "successful_returns": 240,
+      "expected_rejections": 64,
+      "checks": [
+        {
+          "node": "w0",
+          "fixture_sha256": "06594ff3a26d8a3e13442efd512b1b63653b9e375dbd61c7cd0d624341261e1a",
+          "stdout_sha256_each": "dc3e0b7be6b0d216eb2db0bb513ef3cf26133e99f951b14bdfc969e140ee649e",
+          "bytes_each": 113784,
+          "trace_sha256": "cf7e38c27367c19f68e7fedeab5520a394683ec687606866338ba7e2b081e25d",
+          "native_execs": 1,
+          "successful_returns": 30,
+          "expected_rejections": 8
+        },
+        {
+          "node": "w1",
+          "fixture_sha256": "b0b750d7eefd8530e1eb7119669171dd470d079825cbbf4ced0c04b8ed287369",
+          "stdout_sha256_each": "6e8f4d81e874706fb74f000bcc7f5d3f0ae741de74b9a62fc34674a1a01853a3",
+          "bytes_each": 117708,
+          "trace_sha256": "382b2ff8d00f4cbb333c159d394a33a2e6408ee8f2fdf9876d7ba922d44d6053",
+          "native_execs": 1,
+          "successful_returns": 30,
+          "expected_rejections": 8
+        },
+        {
+          "node": "w2",
+          "fixture_sha256": "de27b514aad03a70647204dbadb1d55b2a8cfe385162f944feda1a7f8cd3729e",
+          "stdout_sha256_each": "921883f84652c6e7256f28b4a9dfb94f517355da4f205ac538bfc79b75890eff",
+          "bytes_each": 117822,
+          "trace_sha256": "5bf7150f3a225315405ddb7e14dd26956628d3b9c56d04fca4f1a51ecae58ed1",
+          "native_execs": 1,
+          "successful_returns": 30,
+          "expected_rejections": 8
+        },
+        {
+          "node": "w3",
+          "fixture_sha256": "b36709e5d91ad25b8081baf4ffac9c8539b1ef9be6226c5205e09fd114e5ee96",
+          "stdout_sha256_each": "2ea0ee64378d00766b94173f546e6901492ad1e71d2191a2269eba2b22d815b4",
+          "bytes_each": 117782,
+          "trace_sha256": "2c253af14e77af1e45deafe8d35ba5814caba6299b1cba4710b78cb5f4c774f5",
+          "native_execs": 1,
+          "successful_returns": 30,
+          "expected_rejections": 8
+        },
+        {
+          "node": "w4",
+          "fixture_sha256": "192a96b844c7f7f6644577663bd63770595831a39357049744716ca713a03c98",
+          "stdout_sha256_each": "90ca8a695fc1dcff582c799ec4c21eb0eea47e3297e742a4a7530c2322cb0d30",
+          "bytes_each": 117788,
+          "trace_sha256": "201958ebd27222a89e1a1dfa6a514a7e83ec8b3536391d1f1d5687b23ca97937",
+          "native_execs": 1,
+          "successful_returns": 30,
+          "expected_rejections": 8
+        },
+        {
+          "node": "w5",
+          "fixture_sha256": "ff24db5dfe388c9177ef974b821b98f94127ef3974bf5b41653a6343a7b73950",
+          "stdout_sha256_each": "d01a68806011adb48d3b8ea5f2b302af831fdfd258b7534ac8e4c5d1e0c81e10",
+          "bytes_each": 117840,
+          "trace_sha256": "4f7e493b402ee5f06ac4d2583cea28e8bcd0198d37898bf53c0c4d26c65a0b8d",
+          "native_execs": 1,
+          "successful_returns": 30,
+          "expected_rejections": 8
+        },
+        {
+          "node": "w6",
+          "fixture_sha256": "a7e9fcb1caa0e94b528f00d2999381ef35a9e3adff5fe235f5cfd51699e29a36",
+          "stdout_sha256_each": "b40a4d7a79256330cdc161aa7cd9e5865d48c0c217ba6da5190614fb1ea737a8",
+          "bytes_each": 117840,
+          "trace_sha256": "f909a572901e5c03e22128dc938f0984c3db6fcedc2404948c2e4fa15d75e811",
+          "native_execs": 1,
+          "successful_returns": 30,
+          "expected_rejections": 8
+        },
+        {
+          "node": "w7",
+          "fixture_sha256": "94e2347526ba8d7cfba03432487008aa5b499e9f1b94311b1209b7db8d4e4537",
+          "stdout_sha256_each": "3c9b05065951963be7b94af380717a08d3fb0bbde17706d462d834c98a915960",
+          "bytes_each": 117781,
+          "trace_sha256": "4b837f3ce6b350988f76d92956f0cfa621e5858dde78f610434ba3b2936582d3",
+          "native_execs": 1,
+          "successful_returns": 30,
+          "expected_rejections": 8
+        }
+      ]
+    }
+  },
+  "production_sha256": {
+    "src/main/rust/lib.rs": "7d513d950a6ae72bc13f58905e14718704086850c835e1a872d124661f3df87c",
+    "src/main/rust/org/broadinstitute/hellbender/tools/spark/sv/discovery/SimpleSVType.rs": "0274424c20eb5256d562f4e959926e3a769507ee9d59d0113881e1c3f56e55e6",
+    "src/main/rust/org/broadinstitute/hellbender/tools/spark/sv/discovery/SvType.rs": "b7aa484cd49f4cc3b0ed176b45e2612550ebbab7c769705ebbc05bdb63088dc8",
+    "src/main/rust/org/broadinstitute/hellbender/tools/spark/sv/discovery/alignment/AssemblyContigWithFineTunedAlignments.rs": "46c96e0c27b120e0c2465fb54502fca57ff6fc3b4dbcb8bf3a8fa74f4acdebd2",
+    "src/main/rust/org/broadinstitute/hellbender/tools/spark/sv/discovery/inference/CpxVariantCanonicalRepresentation.rs": "070b12d63aaf4815b471b8872f570cdfbaba97eae4d5058f3ada8d069e19547a",
+    "src/main/rust/org/broadinstitute/hellbender/tools/spark/sv/discovery/inference/CpxVariantInducingAssemblyContig.rs": "65ebbf6f91832f2a7c8e044ebe005fcf72e60b2dec056f89be8556b674b08483",
+    "src/main/rust/org/broadinstitute/hellbender/tools/spark/sv/discovery/inference/CpxVariantType.rs": "8ba054a81f5178d9283a1e6dbb4ef15332789c4dc17d3076b0ceb0d5fc7ce698"
+  },
+  "file_mapping_counts": {
+    "exact": 1507,
+    "missing": 86,
+    "metadata": 1
+  },
+  "new_paths": [
+    "src/main/rust/org/broadinstitute/hellbender/tools/spark/sv/discovery/inference/CpxVariantCanonicalRepresentation.rs",
+    "src/main/rust/org/broadinstitute/hellbender/tools/spark/sv/discovery/inference/CpxVariantInducingAssemblyContig.rs",
+    "src/main/rust/org/broadinstitute/hellbender/tools/spark/sv/discovery/inference/CpxVariantType.rs"
+  ],
+  "visible_cli_entries_added": 0
+}

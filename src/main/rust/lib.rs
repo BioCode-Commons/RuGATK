@@ -218,6 +218,12 @@ pub mod sv_vcf_writer;
 pub mod sv_type;
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/discovery/SimpleSVType.rs"]
 pub mod simple_sv_type;
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/discovery/inference/CpxVariantType.rs"]
+pub mod cpx_variant_type;
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/discovery/inference/CpxVariantInducingAssemblyContig.rs"]
+pub mod cpx_inducing_contig;
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/discovery/inference/CpxVariantCanonicalRepresentation.rs"]
+pub mod cpx_canonical;
 #[cfg(feature = "gkl-bgzf")]
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/discovery/AnnotatedVariantProducer.rs"]
 pub mod annotated_variant_producer;

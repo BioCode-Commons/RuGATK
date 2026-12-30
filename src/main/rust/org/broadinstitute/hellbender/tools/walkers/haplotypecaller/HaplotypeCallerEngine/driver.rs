@@ -47,6 +47,7 @@ use std::{cell::RefCell, collections::BTreeSet, path::Path, rc::Rc};
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FileCaller {
     Ordinary,
+    Spark,
     #[cfg(feature = "gkl-bgzf")]
     Ramped,
 }
@@ -55,6 +56,7 @@ impl FileCaller {
     fn name(self) -> &'static str {
         match self {
             Self::Ordinary => "HaplotypeCaller",
+            Self::Spark => crate::haplotype_caller_spark::NAME,
             #[cfg(feature = "gkl-bgzf")]
             Self::Ramped => "RampedHaplotypeCaller",
         }
@@ -63,6 +65,7 @@ impl FileCaller {
     fn deterministic(self) -> bool {
         match self {
             Self::Ordinary => crate::assembly_region_walker_native::nonRandomDownsamplingMode(),
+            Self::Spark => false,
             #[cfg(feature = "gkl-bgzf")]
             Self::Ramped => crate::ramped_haplotype_caller::nonRandomDownsamplingMode(),
         }
@@ -80,6 +83,10 @@ impl FileCaller {
 
 pub(crate) fn run_cli_os(raw: &[std::ffi::OsString]) -> std::process::ExitCode {
     FileCaller::Ordinary.run_os(raw)
+}
+
+pub(crate) fn run_spark_cli_os(raw: &[std::ffi::OsString]) -> std::process::ExitCode {
+    FileCaller::Spark.run_os(raw)
 }
 
 #[cfg(feature = "gkl-bgzf")]
@@ -134,6 +141,7 @@ fn specs(caller: FileCaller) -> Vec<Spec<'static>> {
     ] { fields.push(Spec::new(name, "", true, false)); }
     match caller {
         FileCaller::Ordinary => {}
+        FileCaller::Spark => crate::haplotype_caller_spark::extendArguments(&mut fields),
         #[cfg(feature = "gkl-bgzf")]
         FileCaller::Ramped => fields.extend(crate::ramped_haplotype_caller::checkpoint_specs()),
     }
@@ -148,6 +156,9 @@ fn usage(caller: FileCaller, fields: &[Spec<'_>], hidden: bool) -> String {
          Version:4.7.0.0\n\nNative germline calling with local assembly.\n\
          Use -ERC GVCF or -ERC BP_RESOLUTION for reference confidence.\n"
     );
+    if caller == FileCaller::Spark {
+        text.push_str("Evaluation only. The local Spark backend supports ordered fast shards. Strict and shuffle modes are unavailable.\n");
+    }
     #[cfg(feature = "gkl-bgzf")]
     if caller == FileCaller::Ramped {
         text.push_str("Deterministic downsampling. Use --off-ramp-type PRE_ASSEMBLER_OFF with --off-ramp-file PATH to save pre-assembly regions.\n\
@@ -244,9 +255,18 @@ fn run_file(caller: FileCaller, raw: &[String]) -> HtsResult<()> {
         println!("Tool returned:\n0");
         return Ok(());
     }
+    let execute = || run_bound(caller, &args, &fields);
+    if caller == FileCaller::Spark {
+        crate::haplotype_caller_spark::runTool(&args, execute)
+    } else {
+        execute()
+    }
+}
+
+fn run_bound(caller: FileCaller, args: &ParsedArguments<'_>, fields: &[Spec<'_>]) -> HtsResult<()> {
     #[cfg(feature = "gkl-bgzf")]
     let checkpoint = match caller {
-        FileCaller::Ordinary => None,
+        FileCaller::Ordinary | FileCaller::Spark => None,
         FileCaller::Ramped => Some(crate::ramped_haplotype_caller::bind(&args)?),
     };
     let tool_name = caller.name();
@@ -339,6 +359,9 @@ fn run_file(caller: FileCaller, raw: &[String]) -> HtsResult<()> {
     let mut reads = ReadsPathDataSource::open(&args,Some(referencePath),false)?;
     let result = (|| {
         let header = reads.getSharedHeader();
+        if caller == FileCaller::Spark {
+            crate::haplotype_caller_spark::validateHeader(&header)?;
+        }
         if !enabled(&args,"disable-sequence-dictionary-validation",false) {
             let featureDictionary = alleles.borrow().as_ref()
                 .map(FeatureDataSource::getSequenceDictionary).transpose()?.flatten();
@@ -357,6 +380,9 @@ fn run_file(caller: FileCaller, raw: &[String]) -> HtsResult<()> {
         } else {
             crate::genome_loc_sorted_set_native::createSetFromSequenceDictionary(header.getSequenceDictionary())?
         };
+        let shardPlan = if caller == FileCaller::Spark {
+            Some(crate::haplotype_caller_spark::plan(args, &intervals, intervalDictionary)?)
+        } else { None };
         let selected = initializeSamples(&header,args.get("sample-name"))?;
         init.validateAndInitializeArgs(selected.samplesList.len(),None::<fn()->HtsResult<()>>,info)?;
         let sampleNames = selected.samplesList.iter().map(|s|Some(s.encode_utf16().collect::<Vec<_>>().into())).collect::<Vec<_>>();
@@ -462,9 +488,22 @@ fn run_file(caller: FileCaller, raw: &[String]) -> HtsResult<()> {
             if let Some(out)=regionOut.as_mut() {crate::assembly_region_walker_native::initializeAssemblyRegionOutputStreams(out).map_err(writerError)?;}
             let mut reference=ReferenceContext::new(referencePath)?;
             let called=(|| {
-                for group in groupIntervalsByContig(&intervals) {
+                // A Spark shard owns its call interval. Query its padded span for
+                // reads without emitting additional records for that padding.
+                let groups: Box<dyn Iterator<Item = _> + '_> = if let Some(plan) = &shardPlan {
+                    Box::new(plan.intervalShards().iter().map(|shard| {
+                        (std::slice::from_ref(shard.getInterval()), Some(shard.getPaddedSpan()))
+                    }))
+                } else {
+                    Box::new(groupIntervalsByContig(&intervals).map(|group| (group, None)))
+                };
+                for (group, shardPadding) in groups {
                     let spans=getIntervalsWithFlanks(group,0,header.getSequenceDictionary())?;
-                    let paddedSpans=getIntervalsWithFlanks(group,regionArgs.assemblyRegionPadding,header.getSequenceDictionary())?;
+                    let paddedSpans=if let Some(padded) = shardPadding {
+                        vec![padded.clone()]
+                    } else {
+                        getIntervalsWithFlanks(group,regionArgs.assemblyRegionPadding,header.getSequenceDictionary())?
+                    };
                     let mut query=paddedSpans.iter().map(|i|QueryInterval::new(header.getSequenceIndex(i.getContig()),i.getStart(),i.getEnd()).map_err(internal)).collect::<HtsResult<Vec<_>>>()?;
                     query=QueryInterval::optimizeIntervals(&mut query);
                     reads.setTraversalBounds(&query,false)?;
@@ -490,7 +529,7 @@ fn run_file(caller: FileCaller, raw: &[String]) -> HtsResult<()> {
                             } else {Ok(false)}
                         };
                         let mut activityAlleles:ActivityAlleles<'_>=&mut hasForcedAllele;
-                        let mut regions=AssemblyRegionIterator::fromSharedReads(&spans,input,header.clone(),Some(&mut activityReference),Some(&mut activityAlleles),evaluator,&regionArgs,true)?;
+                        let mut regions=AssemblyRegionIterator::fromSharedReads(&spans,input,header.clone(),Some(&mut activityReference),Some(&mut activityAlleles),evaluator,&regionArgs,shardPlan.is_none())?;
                         while regions.hasNext() {
                             let view=regions.tryNext()?;
                             let span=view.getSpan().clone();let padded=view.getPaddedSpan().clone();
@@ -579,6 +618,23 @@ mod command_tests {
 
     fn raw(fields: &[&str]) -> Vec<String> {
         fields.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn spark_shard_arguments_are_scoped_to_the_spark_command() {
+        let fields = specs(FileCaller::Spark);
+        let parser = CommandLineArgumentParser::new(&fields);
+        let argv = raw(&["-I", "unopened.bam", "-R", "unused.fa", "-O", "calls.vcf",
+                         "--read-shard-size", "113", "--read-shard-padding", "21",
+                         "--spark-master", "local[2]", "-OVI", "false"]);
+        let args = parser.parseArgumentsWithPlugins(&argv, |_| Ok(())).unwrap();
+        assert_eq!(args.get("read-shard-size"), Some("113"));
+        assert_eq!(args.get("read-shard-padding"), Some("21"));
+        assert_eq!(args.get("create-output-variant-index"), Some("false"));
+        assert!(crate::haplotype_caller_spark::validateOptions(&args).is_ok());
+        let ordinary = specs(FileCaller::Ordinary);
+        assert!(!ordinary.iter().any(|f| f.name == "read-shard-size"));
+        assert!(run_file(FileCaller::Spark, &raw(&["--help"])).is_ok());
     }
 
     #[test]

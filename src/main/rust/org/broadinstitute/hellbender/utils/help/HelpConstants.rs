@@ -31,6 +31,7 @@ pub const DOC_CAT_FLOW_ANNOTATORS: &str = "Flow Annotations";
 pub const DOC_CAT_READFILTERS: &str = "Read Filters";
 pub const DOC_CAT_EXAMPLE: &str = "Example Tools";
 pub const DOC_CAT_TEST: &str = "Test Tools";
+pub const DOC_CAT_TEST_SUMMARY: &str = "Tools for internal test purposes";
 
 /// Match the explicit membership of HelpConstants.getSuperCategoryMap.
 #[allow(non_snake_case)]

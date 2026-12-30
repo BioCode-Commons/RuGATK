@@ -1148,6 +1148,7 @@ pub fn mainEntry() -> ExitCode {
             "EvaluateInfoFieldConcordance" => return crate::evaluate_info_field_concordance::run_cli_os(args),
             "CountVariants" => return count_variants::run_cli_os(args),
             "HaplotypeCaller" => return crate::haplotype_caller_engine_native::run_cli_os(args),
+            "HaplotypeCallerSpark" => return crate::haplotype_caller_spark::run_cli_os(args),
             #[cfg(feature = "gkl-bgzf")]
             "RampedHaplotypeCaller" => return crate::ramped_haplotype_caller::run_cli_os(args),
             "FindBadGenomicKmersSpark" => return crate::find_bad_genomic_kmers_cli::run_os(args),
@@ -1305,6 +1306,7 @@ mod usage {
         program!("DiscoverVariantsFromContigAlignmentsSAMSpark", StructuralVariantDiscoveryProgramGroup, Beta, "(Internal) Examines aligned contigs from local assemblies and calls structural variants", help_only = NEEDS_BGZF),
         program!("FindBreakpointEvidenceSpark", StructuralVariantDiscoveryProgramGroup, Beta, "(Internal) Produces local assemblies of genomic regions that may harbor structural variants", help_only = Some("Evidence scanning is implemented. Local assembly and contig alignment output are unavailable.")),
         program!("HaplotypeCaller", ShortVariantDiscoveryProgramGroup, Stable, "Call germline SNPs and indels via local re-assembly of haplotypes"),
+        program!("HaplotypeCallerSpark", ShortVariantDiscoveryProgramGroup, Beta, "HaplotypeCaller on Spark"),
         program!("LocalAssembler", CoverageAnalysisProgramGroup, Beta, "Local assembler for SVs", help_only = Some("Buffered output is implemented. The graph traversal and scaffold writers are unavailable.")),
         program!("Mutect2", ShortVariantDiscoveryProgramGroup, Stable, "Call somatic SNVs and indels via local assembly of haplotypes", help_only = Some("Read filtering is implemented. Somatic assembly, genotyping and VCF output are unavailable.")),
         program!("RampedHaplotypeCaller", ShortVariantDiscoveryProgramGroup, Experimental, "Call germline SNPs and indels via local re-assembly of haplotypes (ramped version)", help_only = NEEDS_BGZF),
@@ -1544,7 +1546,6 @@ mod usage {
         // examples marked omitFromCommandLine. These are not alias targets.
         const UNAVAILABLE: &[&str] = &[
             "AnalyzeSaturationMutagenesis",
-            "HaplotypeCallerSpark",
             "PathSeqBwaSpark",
             "PathSeqFilterSpark",
             "PathSeqPipelineSpark",
@@ -1711,11 +1712,11 @@ mod partial_entry_tests {
 
     #[test]
     fn callers_have_distinct_file_routes_and_honor_build_features() {
-        for name in ["HaplotypeCaller", "FilterMutectCalls", "RampedHaplotypeCaller", "DiscoverVariantsFromContigAlignmentsSAMSpark",
+        for name in ["HaplotypeCaller", "HaplotypeCallerSpark", "FilterMutectCalls", "RampedHaplotypeCaller", "DiscoverVariantsFromContigAlignmentsSAMSpark",
                      "SvDiscoverFromLocalAssemblyContigAlignmentsSpark", "CpxVariantReInterpreterSpark"] {
             assert_eq!(names().filter(|n| *n == name).count(), 1);
             let item = TOOLS.iter().find(|x| x.name == name).unwrap();
-            let limited = !matches!(name, "HaplotypeCaller" | "FilterMutectCalls") && !cfg!(feature = "gkl-bgzf");
+            let limited = !matches!(name, "HaplotypeCaller" | "HaplotypeCallerSpark" | "FilterMutectCalls") && !cfg!(feature = "gkl-bgzf");
             assert_eq!(item.help_only.is_some(), limited);
             if let Some(reason) = item.help_only {
                 assert_eq!(component_request(item, &["-I".into(), "unused".into()], reason).unwrap_err().0, 69);

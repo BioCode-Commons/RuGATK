@@ -191,6 +191,7 @@ pub use writer::{defaultGQBands, HaplotypeCallerWriter};
 mod driver;
 pub use driver::runOrdinary;
 pub(crate) use driver::run_cli_os;
+pub(crate) use driver::run_spark_cli_os;
 #[cfg(feature = "gkl-bgzf")]
 pub(crate) use driver::run_ramped_cli_os;
 

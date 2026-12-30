@@ -1297,6 +1297,10 @@ pub(crate) mod persistence_optimizer;
 pub(crate) mod kernel_segmenter;
 #[path = "org/broadinstitute/hellbender/tools/copynumber/segmentation/MultisampleMultidimensionalKernelSegmenter.rs"]
 pub mod multisample_multidimensional_kernel_segmenter;
+#[path = "org/broadinstitute/hellbender/tools/copynumber/segmentation/CopyRatioKernelSegmenter.rs"]
+pub mod copy_ratio_kernel_segmenter;
+#[path = "org/broadinstitute/hellbender/tools/copynumber/segmentation/AlleleFractionKernelSegmenter.rs"]
+pub mod allele_fraction_kernel_segmenter;
 
 #[path = "org/broadinstitute/hellbender/tools/walkers/annotator/ExcessHet.rs"]
 pub mod excess_het_native;
@@ -1741,6 +1745,8 @@ pub mod haplotype_event_map_native;
 
 #[path = "org/broadinstitute/hellbender/tools/walkers/haplotypecaller/HaplotypeCallerEngine.rs"]
 pub mod haplotype_caller_engine_native;
+#[path = "org/broadinstitute/hellbender/tools/HaplotypeCallerSpark.rs"]
+pub mod haplotype_caller_spark;
 #[path = "org/broadinstitute/hellbender/utils/text/XReadLines.rs"]
 pub mod x_read_lines_native;
 #[path = "org/broadinstitute/hellbender/utils/downsampling/AlleleBiasedDownsamplingUtils.rs"]
@@ -2700,6 +2706,8 @@ pub mod allele_filtering;
 
 #[path = "org/broadinstitute/hellbender/tools/walkers/haplotypecaller/AlleleFilteringMutect.rs"]
 pub mod allele_filtering_mutect;
+#[path = "org/broadinstitute/hellbender/tools/walkers/haplotypecaller/AlleleFilteringHC.rs"]
+pub mod allele_filtering_hc;
 
 #[path = "org/broadinstitute/hellbender/tools/walkers/haplotypecaller/readthreading/ReadThreadingAssembler.rs"]
 pub mod read_threading_assembler_native;
@@ -3054,6 +3062,8 @@ pub mod set_size_utils;
 
 #[path = "org/broadinstitute/hellbender/cmdline/programgroups/ExampleProgramGroup.rs"]
 pub mod example_program_group;
+#[path = "org/broadinstitute/hellbender/cmdline/TestProgramGroup.rs"]
+pub mod test_program_group;
 
 #[path = "org/broadinstitute/hellbender/utils/mcmc/AdaptiveMetropolisSampler.rs"]
 pub mod adaptive_metropolis_sampler;

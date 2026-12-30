@@ -1,4 +1,4 @@
-//! GATK's non-junction read-threading graph.
+//! Read-threading storage shared by the ordinary and junction graph builders.
 #![allow(non_snake_case)]
 use crate::base_vertex::GraphContext;
 use crate::{
@@ -24,6 +24,7 @@ pub struct ReadThreadingGraph {
     pub(crate) referencePath: Option<Vec<usize>>,
     pub(crate) refSource: Option<Kmer>,
     pub(crate) alreadyBuilt: bool,
+    pub(crate) linked: bool,
     pub(crate) startThreadingOnlyAtExistingVertex: bool,
     nonUniqueKmers: HashSet<Kmer>,
 }
@@ -34,6 +35,20 @@ impl Deref for ReadThreadingGraph {
     }
 }
 impl ReadThreadingGraph {
+    pub fn getReferenceSourceVertex(&self) -> Option<usize> {
+        if self.linked {
+            self.referencePath()?.first().copied()
+        } else {
+            self.graph.getReferenceSourceVertex()
+        }
+    }
+    pub fn getReferenceSinkVertex(&self) -> Option<usize> {
+        if self.linked {
+            self.referencePath()?.last().copied()
+        } else {
+            self.graph.getReferenceSinkVertex()
+        }
+    }
     pub fn new(env: &mut GraphContext, kmerSize: i32) -> HtsResult<Self> {
         Self::withOptions(env, kmerSize, 6, 1)
     }
@@ -53,16 +68,23 @@ impl ReadThreadingGraph {
             referencePath: None,
             refSource: None,
             alreadyBuilt: false,
+            linked: false,
             startThreadingOnlyAtExistingVertex: false,
             nonUniqueKmers: HashSet::new(),
         })
     }
     pub(crate) fn preprocessReads(&mut self) -> HtsResult<()> {
+        if self.linked {
+            return Ok(());
+        }
         self.nonUniqueKmers =
             Self::determineNonUniques(self.kmerSize, self.pending.iter().flat_map(|(_, s)| s))?;
         Ok(())
     }
     pub fn isLowQualityGraph(&self) -> bool {
+        if self.linked {
+            return false;
+        }
         (self.nonUniqueKmers.len() as i32).wrapping_mul(4) > self.kmerToVertexMap.len() as i32
     }
     pub(crate) fn trackKmer(&mut self, kmer: Kmer, vertex: usize) {
@@ -75,6 +97,10 @@ impl ReadThreadingGraph {
         kmer: &Kmer,
         startThreadingOnlyAtExistingVertex: bool,
     ) -> bool {
+        // In the upstream linked graph the separate 'kmers' set is never populated.
+        if self.linked {
+            return !startThreadingOnlyAtExistingVertex;
+        }
         if startThreadingOnlyAtExistingVertex {
             self.kmerToVertexMap.contains_key(kmer)
         } else {
@@ -105,6 +131,12 @@ impl ReadThreadingGraph {
         Ok(out)
     }
     pub fn toSequenceGraph(&mut self, env: &mut GraphContext) -> HtsResult<BaseGraph<SeqVertex>> {
+        if self.linked {
+            return Err(Failure(
+                3,
+                "Cannot construct a sequence graph using JunctionTreeLinkedDeBruijnGraph".into(),
+            ));
+        }
         self.buildGraphIfNecessary(env)?;
         self.graph.toSequenceGraph(env)
     }
@@ -114,6 +146,9 @@ impl ReadThreadingGraph {
         isRef: bool,
         prev: usize,
     ) -> HtsResult<Option<usize>> {
+        if self.linked {
+            return Ok(self.findKmer(kmer));
+        }
         let target = self.getKmerVertex(kmer, false);
         if let (true, Some(i)) = (isRef, target) {
             return Err(Failure(3,format!("java.lang.IllegalStateException: Found a unique vertex to merge into the reference graph {} -> {}",self.vertices[prev],self.vertices[i])));

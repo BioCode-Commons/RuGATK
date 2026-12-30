@@ -1,5 +1,4 @@
 //! Sequence intake and construction shared by GATK read-threading graphs.
-//! This implementation targets the ReadThreadingGraph branch of the assembler.
 #![allow(non_snake_case)]
 use crate::base_vertex::GraphContext;
 use crate::{
@@ -164,6 +163,8 @@ impl ReadThreadingGraph {
                 e.weight.flushSingleSampleMultiplicity()
             }
         }
+        // Junction evidence is collected in a second pass after graph pruning.
+        if self.linked { self.pending = pending; }
         self.alreadyBuilt = true;
         // Each mapped vertex is updated independently. No graph traversal observes this loop's order.
         for &v in self.kmerToVertexMap.values() {
@@ -682,6 +683,9 @@ impl ReadThreadingGraph {
         upwards: bool,
         blacklistedEdge: Option<usize>,
     ) -> Vec<usize> {
+        if self.linked {
+            return self.linkedReferencePath(start, upwards, blacklistedEdge);
+        }
         let mut path = Vec::new();
         let mut current = Some(start);
         while let Some(v) = current {

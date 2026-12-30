@@ -241,4 +241,40 @@ mod correction_ownership_tests {
         assert!(prepared.correctedReads[0].is_clipped());
         assert_eq!(region.reads[0].getSAMString().unwrap(),before);
     }
+    #[test]
+    fn junction_tree_and_sequence_assembly_recover_the_same_substitution() -> HtsResult<()> {
+        use crate::assembly_based_caller_argument_collection::AssemblyBasedCallerArgumentCollection;
+        use crate::{base_vertex::GraphContext, cigar_utils::CigarElement};
+        let bases = b"AAACAAGGTTGGGTTCGAGCGGGGTTCTCTCGAAGTTCTTGGTAATATAGGGGGCCCC";
+        let mut alt=bases.to_vec();
+        alt[27]=b'A';
+        let len=bases.len() as i32;
+        let span=SimpleInterval::new(Some("chrSynthetic"),1,len).unwrap();
+        let mut header=SAMFileHeader::new();
+        header.addSequence(SAMSequenceRecord::new("chrSynthetic",1000).unwrap()).unwrap();
+        let header=Arc::new(header);
+        let cigar=format!("{len}M");
+        let reads=(0..12).map(|i|read(&header,&format!("pair{i}"),if i%2==0{&bases[..]}else{&alt},&cigar)).collect();
+        let region=AssemblyRegionReads{paddedSpan:&span,reads,hardClippedPileupReads:vec![],finalized:true};
+        for linked in [false,true]{
+            let mut args=AssemblyBasedCallerArgumentCollection::default();
+            args.assemblerArgs.useLinkedDeBruijnGraph=linked;
+            args.assemblerArgs.assemblerArgs.kmerSizes=vec![11];
+            let engine=args.createReadThreadingAssembler()?;
+            assert_eq!(engine.generateSeqGraph,!linked);
+            let mut ref_hap=Haplotype::new(bases,true)?;
+            ref_hap.setCigar(&[CigarElement{length:len,operator:b'M',consumes_read_bases:true,consumes_reference_bases:true}])?;
+            let reference=AssemblyReference{fullReferenceWithPadding:bases.to_vec(),paddedReferenceLoc:span.clone(),refHaplotype:ref_hap};
+            let result=engine.runLocalAssembly(&mut GraphContext::default(),&region,reference,&header,args.danglingEndSWParameters,args.haplotypeToReferenceSWParameters)?;
+            assert_eq!(result.getReferenceHaplotype().getBases(),&bases[..]);
+            assert_eq!(result.getHaplotypeCount(),2,"linked={linked}");
+            let recovered=result.getHaplotypeList().iter().find(|h|!h.isReference()).unwrap();
+            assert_eq!(recovered.getBases(),alt.as_slice());
+            assert_eq!(recovered.getKmerSize(),11);
+            assert!(recovered.getScore().is_finite());
+            assert_eq!(recovered.getGenomeLocation(),Some(&span));
+            assert!(recovered.getCigar().is_some());
+        }
+        Ok(())
+    }
 }

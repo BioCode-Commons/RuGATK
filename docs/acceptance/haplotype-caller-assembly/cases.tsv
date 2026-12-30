@@ -1,0 +1,30 @@
+suite	case	options	nodes	expected_exit	records	variant_records	indexed_queries	counted
+options	baseline		8	0	477	12	8	1
+options	kmers	--kmer-size 21 --kmer-size 11	8	0	477	12	8	1
+options	cycles	--dont-increase-kmer-sizes-for-cycles true	8	0	477	12	8	1
+options	nonunique	--allow-non-unique-kmers-in-ref true	8	0	477	12	8	1
+options	samples	--num-pruning-samples 2	8	0	477	0	8	1
+options	length	--min-dangling-branch-length 6	8	0	477	12	8	1
+options	recover	--recover-all-dangling-branches true	8	0	477	12	8	1
+options	population	--max-num-haplotypes-in-population 1	8	0	477	8	8	1
+options	support	--min-pruning 8	8	0	477	1	8	1
+options	adaptive	--adaptive-pruning true	8	0	476	22	8	1
+options	prob	--adaptive-pruning true --adaptive-pruning-initial-error-rate 0.02	8	0	476	22	8	1
+options	lod	--adaptive-pruning true --pruning-lod-threshold 3.5	8	0	476	19	8	1
+options	seed	--adaptive-pruning true --pruning-seeding-lod-threshold 8.1	8	0	476	22	8	1
+options	limit	--adaptive-pruning true --max-unpruned-variants 2	8	0	476	22	8	1
+options	legacy	--enable-legacy-graph-cycle-detection true	8	0	477	12	8	1
+options	matches	--num-matching-bases-in-dangling-end-to-recover 6	8	0	477	12	8	1
+options	norecovery	--do-not-recover-dangling-branches true	8	0	477	12	8	1
+options	obsolete	--recover-dangling-heads true	8	0	477	12	8	1
+options	linked	--linked-de-bruijn-graph true --adaptive-pruning true --kmer-size 15 --kmer-size 25	8	0	476	22	8	1
+options	badPopulation	--max-num-haplotypes-in-population 0	8	3	0	0	0	1
+options	badSupport	--min-pruning -1	8	3	0	0	0	1
+options	badRate	--adaptive-pruning true --adaptive-pruning-initial-error-rate 0	8	3	0	0	0	1
+options	badKmer	--kmer-size invalid	8	1	0	0	0	1
+options	badSample	--num-pruning-samples invalid	8	1	0	0	0	1
+options	badLod	--pruning-lod-threshold invalid	8	1	0	0	0	1
+regression	linked	--linked-de-bruijn-graph true	8	0	477	12	8	1
+regression	default		8	0	477	12	8	0
+regression	disabled	--disable-artificial-haplotype-recovery true	8	0	477	12	8	1
+regression	invalid	--disable-artificial-haplotype-recovery true --linked-de-bruijn-graph true	8	2	0	0	0	1

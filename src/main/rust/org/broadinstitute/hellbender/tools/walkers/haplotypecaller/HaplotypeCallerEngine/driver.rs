@@ -107,6 +107,7 @@ fn specs(caller: FileCaller) -> Vec<Spec<'static>> {
         Spec::new("sample-name", "ALIAS", false, false),
         Spec::new("sample-ploidy", "ploidy", false, false),
         Spec::new("standard-min-confidence-threshold-for-calling", "stand-call-conf", false, false),
+        Spec::new("kmer-size", "", false, true),
         Spec::new("gvcf-gq-bands", "GQB", false, true),
         Spec::new("max-mnp-distance", "mnp-dist", false, false),
         Spec::new("min-base-quality-score", "mbq", false, false),
@@ -128,6 +129,11 @@ fn specs(caller: FileCaller) -> Vec<Spec<'static>> {
         "heterozygosity", "indel-heterozygosity", "heterozygosity-stdev",
         "max-alternate-alleles", "max-genotype-count", "assembly-region-out",
         "kmer-length-for-read-error-correction", "min-observations-for-kmer-to-be-solid",
+        "num-pruning-samples", "min-dangling-branch-length",
+        "max-num-haplotypes-in-population", "min-pruning",
+        "adaptive-pruning-initial-error-rate", "pruning-lod-threshold",
+        "pruning-seeding-lod-threshold", "max-unpruned-variants",
+        "num-matching-bases-in-dangling-end-to-recover",
         "error-correction-log-odds",
     ] { fields.push(Spec::new(name, "", false, false)); }
     for name in [
@@ -138,6 +144,11 @@ fn specs(caller: FileCaller) -> Vec<Spec<'static>> {
         "native-pair-hmm-use-double-precision", "annotate-with-num-discovered-alleles",
         "disable-tool-default-annotations", "create-output-variant-index", "create-output-variant-md5",
         "sites-only-vcf-output", "lenient", "error-correct-reads",
+        "dont-increase-kmer-sizes-for-cycles", "allow-non-unique-kmers-in-ref",
+        "recover-all-dangling-branches", "enable-legacy-graph-cycle-detection",
+        "adaptive-pruning", "do-not-recover-dangling-branches",
+        "recover-dangling-heads",
+        "linked-de-bruijn-graph", "disable-artificial-haplotype-recovery",
     ] { fields.push(Spec::new(name, "", true, false)); }
     match caller {
         FileCaller::Ordinary => {}
@@ -169,7 +180,10 @@ fn usage(caller: FileCaller, fields: &[Spec<'_>], hidden: bool) -> String {
         for field in fields.iter().filter(|f| f.required == required) {
             if !hidden && matches!(field.name, "error-correct-reads" | "error-correction-log-odds"
                 | "kmer-length-for-read-error-correction" | "min-observations-for-kmer-to-be-solid"
-                | "ramps-debug-reads" | "ramps-debug-post-assembler-on") {
+                | "enable-legacy-graph-cycle-detection"
+                | "num-matching-bases-in-dangling-end-to-recover"
+                | "do-not-recover-dangling-branches"
+                | "disable-artificial-haplotype-recovery" | "ramps-debug-reads" | "ramps-debug-post-assembler-on") {
                 continue;
             }
             write!(text, "--{}", field.name).unwrap();
@@ -179,6 +193,7 @@ fn usage(caller: FileCaller, fields: &[Spec<'_>], hidden: bool) -> String {
             text.push_str(if field.flag { " <Boolean>" } else { " <value>" });
             if field.collection { text.push_str(" (repeatable)"); }
             match field.name {
+                "recover-dangling-heads" => text.push_str(" (deprecated, recovery is enabled by default)"),
                 "off-ramp-type" => text.push_str(" NONE or PRE_ASSEMBLER_OFF"),
                 "on-ramp-type" => text.push_str(" NONE only"),
                 "on-ramp-file" | "ramps-debug-post-assembler-on" => text.push_str(" (restore unavailable)"),
@@ -196,8 +211,41 @@ fn integer(args: &ParsedArguments<'_>, key: &str, default: i32) -> HtsResult<i32
 }
 fn double(args: &ParsedArguments<'_>, key: &str, default: f64) -> HtsResult<f64> {
     args.get(key).map_or(Ok(default), |s| rupicard_jdk::java::lang::double::parseDouble(&rupicard_jdk::java::lang::j_str::JStr::from(s))
-        .map_err(|_| Failure(1, format!("Argument {key} has a bad value: {s}. Cannot construct Double from the string '{s}'."))))
+        .map_err(|_| Failure(1, format!("Argument {key} has a bad value: {s}. Failure constructing 'Double' from the string '{s}'."))))
 }
+fn bindAssemblyOptions(args: &ParsedArguments<'_>, caller: &mut AssemblyBasedCallerArgumentCollection) -> HtsResult<()> {
+    let hc = &mut caller.assemblerArgs;
+    hc.useAdaptivePruning = enabled(args, "adaptive-pruning", hc.useAdaptivePruning);
+    hc.doNotRecoverDanglingBranches = enabled(args, "do-not-recover-dangling-branches", hc.doNotRecoverDanglingBranches);
+    hc.useLinkedDeBruijnGraph = enabled(args, "linked-de-bruijn-graph", hc.useLinkedDeBruijnGraph);
+    hc.disableArtificialHaplotypeRecovery = enabled(args, "disable-artificial-haplotype-recovery", hc.disableArtificialHaplotypeRecovery);
+    // GATK accepts the deprecated recover-dangling-heads flag without changing assembly.
+    let opts = &mut hc.assemblerArgs;
+    if args.has("kmer-size") {
+        opts.kmerSizes = args.values("kmer-size").iter()
+            .map(|s| crate::apply_bqsr_unique_arguments::integer("kmer-size", s))
+            .collect::<HtsResult<Vec<_>>>()?;
+    }
+    opts.dontIncreaseKmerSizesForCycles = enabled(args, "dont-increase-kmer-sizes-for-cycles", opts.dontIncreaseKmerSizesForCycles);
+    opts.allowNonUniqueKmersInRef = enabled(args, "allow-non-unique-kmers-in-ref", opts.allowNonUniqueKmersInRef);
+    opts.numPruningSamples = integer(args, "num-pruning-samples", opts.numPruningSamples)?;
+    opts.minDanglingBranchLength = integer(args, "min-dangling-branch-length", opts.minDanglingBranchLength)?;
+    opts.recoverAllDanglingBranches = enabled(args, "recover-all-dangling-branches", opts.recoverAllDanglingBranches);
+    opts.maxNumHaplotypesInPopulation = integer(args, "max-num-haplotypes-in-population", opts.maxNumHaplotypesInPopulation)?;
+    opts.minPruneFactor = integer(args, "min-pruning", opts.minPruneFactor)?;
+    opts.initialErrorRateForPruning = double(args, "adaptive-pruning-initial-error-rate", opts.initialErrorRateForPruning)?;
+    opts.pruningLogOddsThreshold = double(args, "pruning-lod-threshold", opts.pruningLogOddsThreshold)?;
+    opts.pruningSeedingLogOddsThreshold = double(args, "pruning-seeding-lod-threshold", opts.pruningSeedingLogOddsThreshold)?;
+    opts.maxUnprunedVariants = integer(args, "max-unpruned-variants", opts.maxUnprunedVariants)?;
+    opts.enableLegacyGraphCycleDetection = enabled(args, "enable-legacy-graph-cycle-detection", opts.enableLegacyGraphCycleDetection);
+    opts.minMatchingBasesToDanglingEndRecovery = integer(args, "num-matching-bases-in-dangling-end-to-recover", opts.minMatchingBasesToDanglingEndRecovery)?;
+    opts.errorCorrectReads = enabled(args, "error-correct-reads", opts.errorCorrectReads);
+    opts.pileupErrorCorrectionLogOdds = double(args, "error-correction-log-odds", opts.pileupErrorCorrectionLogOdds)?;
+    opts.kmerLengthForReadErrorCorrection = integer(args, "kmer-length-for-read-error-correction", opts.kmerLengthForReadErrorCorrection)?;
+    opts.minObservationsForKmerToBeSolid = integer(args, "min-observations-for-kmer-to-be-solid", opts.minObservationsForKmerToBeSolid)?;
+    Ok(())
+}
+
 fn log10(value: f64) -> f64 {
     rupicard_jdk::java::lang::math::log10_with_reciprocal(value, crate::math_utils_native::reciprocalEstimate)
 }
@@ -298,10 +346,7 @@ fn run_bound(caller: FileCaller, args: &ParsedArguments<'_>, fields: &[Spec<'_>]
     regionArgs.validate().map_err(|mut e| { e.0=1; e })?;
     crate::required_interval_argument_collection::ReadIntervalOptions::bind(&args)?;
     let mut callerArgs = AssemblyBasedCallerArgumentCollection::default();
-    callerArgs.assemblerArgs.assemblerArgs.errorCorrectReads = enabled(&args,"error-correct-reads",false);
-    callerArgs.assemblerArgs.assemblerArgs.pileupErrorCorrectionLogOdds = double(&args,"error-correction-log-odds",f64::NEG_INFINITY)?;
-    callerArgs.assemblerArgs.assemblerArgs.kmerLengthForReadErrorCorrection = integer(&args,"kmer-length-for-read-error-correction",25)?;
-    callerArgs.assemblerArgs.assemblerArgs.minObservationsForKmerToBeSolid = integer(&args,"min-observations-for-kmer-to-be-solid",20)?;
+    bindAssemblyOptions(args, &mut callerArgs)?;
     callerArgs.minBaseQualityScore = i8::try_from(integer(&args,"min-base-quality-score",10)?)
         .map_err(|_| badEnum("min-base-quality-score",args.get("min-base-quality-score").unwrap_or("")))?;
     let mut init = InitializationArguments {
@@ -452,6 +497,8 @@ fn run_bound(caller: FileCaller, args: &ParsedArguments<'_>, fields: &[Spec<'_>]
         crate::variant_walker_base_native::getDefaultToolVCFHeaderLines(&mut metadata,&args,tool_name,&defaults)?;
         let mut vcfHeader=makeVCFHeader(header.getSequenceDictionary(),&selected.samplesList,metadata,
             super::caller::resolvedAnnotationDescriptions(&headerArgs,&selection)?,&headerArgs)?;
+        // Validate assembly options before creating or truncating the output VCF.
+        let assembler=callerArgs.createReadThreadingAssembler()?;
         let output = HtsPath::new(args.get("output").expect("required output")).map_err(internal)?;
         let outputPath=output.toPath().map_err(crate::gatk_path::inputPathFailure)?;
         let mut builder=VariantContextWriterBuilder::new();builder.clearOptions();
@@ -474,7 +521,6 @@ fn run_bound(caller: FileCaller, args: &ParsedArguments<'_>, fields: &[Spec<'_>]
         let traversal=(|| {
             writer.writeHeader(&mut vcfHeader)?;
             let mut filters=HCReadFilters::new(&args,header.getSequenceDictionary())?;
-            let assembler=callerArgs.createReadThreadingAssembler()?;
             let trimmer=AssemblyRegionTrimmer::new(&regionArgs,Some(header.getSequenceDictionary()))?;
             let pileupArgs=PileupDetectionArgumentCollection::default();
             let assemblyOptions=AssemblyOptions {caller:&callerArgs,pileupDetectionArgs:&pileupArgs,maxMnpDistance:mnp,
@@ -621,6 +667,93 @@ mod command_tests {
     }
 
     #[test]
+    fn bind_assembly_arguments_and_preserve_repeated_kmers() {
+        for caller in [FileCaller::Ordinary, FileCaller::Spark] {
+            let fields = specs(caller);
+            let parser = CommandLineArgumentParser::new(&fields);
+            let argv = raw(&[
+                "-R", "ref.fa", "-I", "in.bam", "-O", "out.vcf",
+                "--kmer-size", "21", "--kmer-size", "11",
+                "--allow-non-unique-kmers-in-ref", "true", "--dont-increase-kmer-sizes-for-cycles",
+                "--num-pruning-samples", "2", "--min-dangling-branch-length", "6",
+                "--max-num-haplotypes-in-population", "3", "--min-pruning", "8",
+                "--adaptive-pruning", "true", "--adaptive-pruning-initial-error-rate", "0.02",
+                "--pruning-lod-threshold", "3.5", "--pruning-seeding-lod-threshold", "8.1",
+                "--max-unpruned-variants", "2", "--enable-legacy-graph-cycle-detection",
+                "--num-matching-bases-in-dangling-end-to-recover", "6",
+                "--do-not-recover-dangling-branches", "true", "--recover-all-dangling-branches",
+                "--recover-dangling-heads", "false",
+            ]);
+            let parsed = parser.parseArgumentsWithPlugins(&argv, |_| Ok(())).unwrap();
+            let mut args = AssemblyBasedCallerArgumentCollection::default();
+            bindAssemblyOptions(&parsed, &mut args).unwrap();
+            let hc = &args.assemblerArgs;
+            assert!(hc.useAdaptivePruning && hc.doNotRecoverDanglingBranches);
+            let a = &hc.assemblerArgs;
+            assert_eq!(a.kmerSizes, [21, 11]);
+            assert!(a.dontIncreaseKmerSizesForCycles && a.allowNonUniqueKmersInRef);
+            assert!(a.enableLegacyGraphCycleDetection && a.recoverAllDanglingBranches);
+            assert_eq!((a.numPruningSamples, a.minDanglingBranchLength, a.minPruneFactor), (2, 6, 8));
+            assert_eq!((a.maxNumHaplotypesInPopulation, a.maxUnprunedVariants), (3, 2));
+            assert_eq!(a.minMatchingBasesToDanglingEndRecovery, 6);
+            assert_eq!(a.initialErrorRateForPruning, 0.02);
+            assert_eq!((a.pruningLogOddsThreshold, a.pruningSeedingLogOddsThreshold), (3.5, 8.1));
+            let engine = args.createReadThreadingAssembler().unwrap();
+            assert_eq!(engine.kmerSizes, [11, 21]);
+            assert_eq!(engine.pruneFactor, 0);
+            assert!(!engine.pruneBeforeCycleCounting);
+            assert!(engine.recoverAllDanglingBranches && engine.recoverDanglingBranches);
+        }
+    }
+
+    #[test]
+    fn invalid_pruning_threshold_fails_before_input_access() {
+        let error = runOrdinary(&raw(&["-R", "ref.fa", "-I", "absent.bam", "-O", "out.vcf",
+            "--pruning-lod-threshold", "invalid"])).unwrap_err();
+        assert_eq!(error.0, 1);
+        assert_eq!(error.1, "Argument pruning-lod-threshold has a bad value: invalid. Failure constructing 'Double' from the string 'invalid'.");
+    }
+
+    #[test]
+    fn conflicting_assembly_options_do_not_create_or_truncate_output() {
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("rugatk-hc-{}-{stamp}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let reference = dir.join("ref.fa");
+        let reads = dir.join("input.sam");
+        let output = dir.join("calls.vcf");
+        let header = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:20\tLN:16\n";
+        fs::write(&reference, ">20\nACGTTAGCATGCTAGT\n").unwrap();
+        fs::write(dir.join("ref.fa.fai"), "20\t16\t4\t16\t17\n").unwrap();
+        fs::write(dir.join("ref.dict"), header).unwrap();
+        fs::write(&reads, format!("{header}@RG\tID:rg\tSM:sample\tPL:ILLUMINA\n")).unwrap();
+        let args = raw(&[
+            "-R", reference.to_str().unwrap(), "-I", reads.to_str().unwrap(),
+            "-O", output.to_str().unwrap(), "--linked-de-bruijn-graph", "true",
+            "--disable-artificial-haplotype-recovery", "true",
+            "--pair-hmm-implementation", "LOGLESS_CACHING",
+        ]);
+        for existing in [false, true] {
+            if existing {
+                fs::write(&output, b"unchanged").unwrap();
+            }
+            let error = runOrdinary(&args).unwrap_err();
+            let (code, message) = (error.0, error.1);
+            assert_eq!(code, 2, "{message}");
+            assert!(message.contains("--experimental-dangling-branch-recover"), "{message}");
+            assert!(!dir.join("calls.vcf.idx").exists());
+            if existing {
+                assert_eq!(fs::read(&output).unwrap(), b"unchanged");
+            } else {
+                assert!(!output.exists());
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn spark_shard_arguments_are_scoped_to_the_spark_command() {
         let fields = specs(FileCaller::Spark);
         let parser = CommandLineArgumentParser::new(&fields);
@@ -646,6 +779,15 @@ mod command_tests {
             assert!(fields.iter().any(|f| f.name == key && f.required));
         }
         assert!(normal.contains("--emit-ref-confidence,-ERC"));
+        assert!(normal.contains("--linked-de-bruijn-graph"));
+        assert!(!normal.contains("--disable-artificial-haplotype-recovery"));
+        assert!(complete.contains("--disable-artificial-haplotype-recovery"));
+        let parser = CommandLineArgumentParser::new(&fields);
+        for (value, expected) in [("true", true), ("false", false)] {
+            let input = raw(&["-R", "ref.fa", "-I", "reads.bam", "-O", "out.vcf", "--linked-de-bruijn-graph", value]);
+            let args = parser.parseArgumentsWithPlugins(&input, |_| Ok(())).unwrap();
+            assert_eq!(enabled(&args, "linked-de-bruijn-graph", false), expected);
+        }
         assert!(!normal.contains("--kmer-length-for-read-error-correction"));
         assert!(complete.contains("--kmer-length-for-read-error-correction"));
         assert!(!complete.contains("--off-ramp-type"));

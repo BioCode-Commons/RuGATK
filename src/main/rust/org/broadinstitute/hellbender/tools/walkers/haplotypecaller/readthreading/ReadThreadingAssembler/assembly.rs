@@ -1,4 +1,4 @@
-//! ReadThreadingAssembler's sequence graph path for finalized regions.
+//! ReadThreadingAssembler's sequence and linked graph paths for finalized regions.
 use super::{LocalAssembly, ReadThreadingAssembler, ThreadingRead};
 use crate::{
     assembly_based_caller_utils_native::{AssemblyReference, AssemblyRegionReads},
@@ -11,6 +11,10 @@ use crate::{
     queryname_sam::exception,
     seq_graph::SeqGraph,
     smith_waterman::{OverhangStrategy, Parameters, Workspace},
+};
+use crate::{
+    junction_tree_k_best_haplotype_finder::JunctionTreeKBestHaplotypeFinder as LinkedFinder,
+    junction_tree_linked_de_bruijn_graph::JunctionTreeLinkedDeBruijnGraph as LinkedGraph,
 };
 use ruhtsjdk::htsjdk::samtools::SAMFileHeader;
 const KMER_SIZE_ITERATION_INCREASE: i32 = 10;
@@ -57,8 +61,15 @@ impl ReadThreadingAssembler {
         danglingEndSWParameters: Parameters,
         haplotypeToReferenceSWParameters: Parameters,
     ) -> HtsResult<LocalAssembly<'a, 'span>> {
-        self.runLocalAssemblyWithCorrector(context, assemblyRegion, reference, None,
-            header, danglingEndSWParameters, haplotypeToReferenceSWParameters)
+        self.runLocalAssemblyWithCorrector(
+            context,
+            assemblyRegion,
+            reference,
+            None,
+            header,
+            danglingEndSWParameters,
+            haplotypeToReferenceSWParameters,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -72,15 +83,15 @@ impl ReadThreadingAssembler {
         danglingEndSWParameters: Parameters,
         haplotypeToReferenceSWParameters: Parameters,
     ) -> HtsResult<LocalAssembly<'a, 'span>> {
-        let mut prepared = self.prepareLocalAssemblyWithCorrector(assemblyRegion, reference, corrector)?;
-        if !self.generateSeqGraph
-            || self.debugGraphTransformations
+        let mut prepared =
+            self.prepareLocalAssemblyWithCorrector(assemblyRegion, reference, corrector)?;
+        if self.debugGraphTransformations
             || self.debugOutput.is_some()
             || self.graphOutputPath.is_some()
         {
             return Err(Failure(
                 3,
-                "Local assembly requires sequence graphs without debug outputs".into(),
+                "Local assembly does not support graph debug outputs".into(),
             ));
         }
         self.assembleKmerGraphsAndHaplotypeCall(
@@ -151,6 +162,11 @@ impl ReadThreadingAssembler {
         dangling: Parameters,
         parameters: Parameters,
     ) -> HtsResult<()> {
+        if !self.generateSeqGraph {
+            return self.assembleGraphsAndExpandKmersGivenHaplotypes(
+                context, reads, set, header, dangling, parameters,
+            );
+        }
         let results = self.assemble(
             context,
             reads,
@@ -165,21 +181,22 @@ impl ReadThreadingAssembler {
                     .getSeqGraph()
                     .ok_or_else(|| illegal("Missing assembled sequence graph"))?;
                 let (source, sink) = sanityCheckGraph(g, set.getReferenceHaplotype())?;
-                graphs.push((g, source, sink));
+                graphs.push(SearchGraph::Sequence(g, source, sink));
             }
         }
         self.findBestPaths(context, &graphs, set, parameters)
+            .map(|_| ())
     }
 
     fn findBestPaths(
         &self,
         context: &mut GraphContext,
-        graphs: &[(&SeqGraph, usize, usize)],
+        graphs: &[SearchGraph<'_>],
         set: &mut LocalAssembly<'_, '_>,
         params: Parameters,
-    ) -> HtsResult<()> {
+    ) -> HtsResult<bool> {
         if graphs.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let mut reference = set
             .haplotypes
@@ -198,16 +215,47 @@ impl ReadThreadingAssembler {
         // list only once. Keep the original reference's position on later
         // graphs, even when the reference-like nonreference path reappears.
         let mut refIndex = None;
-        for &(graph, source, sink) in graphs {
-            let finder = GraphBasedKBestHaplotypeFinder::new(context, graph, source, sink)?;
-            for path in finder.findBestHaplotypes(context, self.numBestHaplotypesPerGraph)? {
-                let mut h = path.haplotype()?;
-                h.setKmerSize(graph.getKmerSize());
+        for graph in graphs {
+            let (k, candidates) = match graph {
+                SearchGraph::Sequence(g, source, sink) => {
+                    let f = GraphBasedKBestHaplotypeFinder::new(context, g, *source, *sink)?;
+                    let paths = f.findBestHaplotypes(context, self.numBestHaplotypesPerGraph)?;
+                    (
+                        g.getKmerSize(),
+                        paths
+                            .iter()
+                            .map(|p| p.haplotype())
+                            .collect::<HtsResult<Vec<_>>>()?,
+                    )
+                }
+                SearchGraph::Linked(g) => {
+                    let f = LinkedFinder::withEndpoints(
+                        g,
+                        vec![g
+                            .getReferenceSourceVertex()
+                            .ok_or_else(|| illegal("Missing linked source"))?],
+                        vec![g
+                            .getReferenceSinkVertex()
+                            .ok_or_else(|| illegal("Missing linked sink"))?],
+                        self.recoverHaplotypesFromEdgesNotCoveredInJunctionTrees,
+                    )?;
+                    let paths = f.findBestHaplotypes(context, self.numBestHaplotypesPerGraph)?;
+                    (
+                        g.getKmerSize(),
+                        paths
+                            .iter()
+                            .map(|p| p.haplotype())
+                            .collect::<HtsResult<Vec<_>>>()?,
+                    )
+                }
+            };
+            for mut h in candidates {
+                h.setKmerSize(k);
                 if paths.contains(&h) || (refIndex.is_some() && h == reference) {
                     continue;
                 }
-                if path.isReference() {
-                    reference.setScore(path.score());
+                if h.isReference() {
+                    reference.setScore(h.getScore());
                 }
                 let mut calculate = |strategy| {
                     calculateCigarWithAligner(reference.getBases(), h.getBases(), |r, a| {
@@ -254,9 +302,92 @@ impl ReadThreadingAssembler {
                 refIndex.get_or_insert(paths.len());
             }
         }
-        set.referenceIndex = refIndex.unwrap_or(0);
+        set.referenceIndex = if self.generateSeqGraph {
+            refIndex.unwrap_or(0)
+        } else {
+            0
+        };
         paths.insert(set.referenceIndex, reference);
         set.haplotypes = paths;
+        Ok(refIndex.is_some())
+    }
+}
+
+enum SearchGraph<'g> {
+    Sequence(&'g SeqGraph, usize, usize),
+    Linked(&'g LinkedGraph),
+}
+
+impl ReadThreadingAssembler {
+    fn getExpandedKmerList(&self) -> HtsResult<Vec<i32>> {
+        let mut sizes = self.kmerSizes.clone();
+        if !self.dontIncreaseKmerSizesForCycles {
+            let mut k = *sizes.iter().max().ok_or_else(|| {
+                exception(
+                    "java.lang.IllegalArgumentException",
+                    "Array size cannot be 0!",
+                )
+            })?;
+            for _ in 0..MAX_KMER_ITERATIONS_TO_ATTEMPT {
+                k = k.wrapping_add(KMER_SIZE_ITERATION_INCREASE);
+                sizes.push(k);
+            }
+        }
+        Ok(sizes)
+    }
+    fn assembleGraphsAndExpandKmersGivenHaplotypes(
+        &self,
+        context: &mut GraphContext,
+        reads: &[ThreadingRead<'_>],
+        set: &mut LocalAssembly<'_, '_>,
+        header: &SAMFileHeader,
+        dangling: Parameters,
+        parameters: Parameters,
+    ) -> HtsResult<()> {
+        let sizes = self.getExpandedKmerList()?;
+        for (i, &k) in sizes.iter().enumerate() {
+            let last = i + 1 == sizes.len();
+            let Some(result) = self.createGraph(
+                context,
+                reads.iter().map(|r| &**r),
+                set.getReferenceHaplotype().getBases(),
+                k,
+                last || self.dontIncreaseKmerSizesForCycles,
+                last || self.allowNonUniqueKmersInRef,
+                header,
+                dangling,
+            )?
+            else {
+                continue;
+            };
+            match result.getStatus() {
+                Status::FAILED => continue,
+                Status::JUST_ASSEMBLED_REFERENCE => break,
+                Status::ASSEMBLED_SOME_VARIATION => {}
+            }
+            let mut g = LinkedGraph::fromThreadedGraph(
+                result
+                    .intoThreadingGraph()
+                    .ok_or_else(|| illegal("Missing linked read-threading graph"))?,
+            )?;
+            let source = g
+                .getReferenceSourceVertex()
+                .ok_or_else(|| illegal("Missing reference source"))?;
+            let sink = g
+                .getReferenceSinkVertex()
+                .ok_or_else(|| illegal("Missing reference sink"))?;
+            if g.getReferenceBytes(source, sink, true, true)?
+                != set.getReferenceHaplotype().getBases()
+            {
+                return Err(illegal("Mismatch between the reference haplotype and the reference assembly graph path."));
+            }
+            g.postProcessForHaplotypeFinding(context)?;
+            // In 4.7 the linked finder never invokes annotatePathBasedOnGraph,
+            // so no returned candidate is marked as poorly recovered.
+            if self.findBestPaths(context, &[SearchGraph::Linked(&g)], set, parameters)? {
+                break;
+            }
+        }
         Ok(())
     }
 }

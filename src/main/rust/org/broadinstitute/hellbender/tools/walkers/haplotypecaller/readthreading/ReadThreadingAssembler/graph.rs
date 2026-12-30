@@ -1,4 +1,4 @@
-//! Non-junction graph preparation in ReadThreadingAssembler.createGraph.
+//! Read-threading graph preparation in ReadThreadingAssembler.createGraph.
 //! Sequence-graph simplification and haplotype traversal follow this stage.
 use super::{ChainPruner, ReadThreadingAssembler};
 use crate::{
@@ -41,10 +41,10 @@ impl ReadThreadingAssembler {
         if (refBases.len() as i64) < i64::from(kmerSize) {
             return Ok(GraphAttempt::Failed);
         }
-        if !self.generateSeqGraph || self.debugGraphTransformations {
+        if self.debugGraphTransformations {
             return Err(Failure(
                 3,
-                "Read-threading requires a non-junction graph without graph debugging".into(),
+                "Read-threading graph debug output is unavailable".into(),
             ));
         }
         let reference: Rc<[u8]> = Rc::from(refBases);
@@ -67,6 +67,7 @@ impl ReadThreadingAssembler {
             self.minBaseQualityToUseInAssembly,
             self.numPruningSamples,
         )?;
+        graph.linked = !self.generateSeqGraph;
         graph.setThreadingStartOnlyAtExistingVertex(!self.recoverDanglingBranches);
         graph.addSequence("ref".into(), reference, 1, true)?;
         for read in reads {
@@ -118,7 +119,9 @@ impl ReadThreadingAssembler {
         if self.pruneBeforeCycleCounting {
             pruner.pruneLowWeightChains(context, &mut graph)?;
         }
-        if graph.hasCycles(context)? || (!allowLowComplexityGraphs && graph.isLowQualityGraph()) {
+        if (self.generateSeqGraph && graph.hasCycles(context)?)
+            || (!allowLowComplexityGraphs && graph.isLowQualityGraph())
+        {
             return Ok(GraphAttempt::Discarded);
         }
         if !self.pruneBeforeCycleCounting {
@@ -185,6 +188,19 @@ impl ReadThreadingAssembler {
         match attempt {
             GraphAttempt::Discarded => Ok(None),
             GraphAttempt::Failed => AssemblyResult::new(Status::FAILED, None, None).map(Some),
+            GraphAttempt::Cleaned(graph) if !self.generateSeqGraph => {
+                if self.recoverAllDanglingBranches && graph.hasCycles(context)? {
+                    return Ok(None);
+                }
+                let status = if self.justReturnRawGraph
+                    || graph.referencePath().is_some_and(|p| !p.is_empty())
+                {
+                    Status::ASSEMBLED_SOME_VARIATION
+                } else {
+                    Status::JUST_ASSEMBLED_REFERENCE
+                };
+                AssemblyResult::new(status, None, Some(*graph)).map(Some)
+            }
             GraphAttempt::Cleaned(mut graph) => {
                 let mut seq = graph.toSequenceGraph(context)?;
                 let status = if self.justReturnRawGraph {

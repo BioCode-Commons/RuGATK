@@ -30,6 +30,9 @@ pub struct AssemblyResult {
     containsSuspectHaplotypes: Cell<bool>,
 }
 impl AssemblyResult {
+    pub(crate) fn intoThreadingGraph(self) -> Option<ReadThreadingGraph> {
+        self.threadingGraph
+    }
     pub fn new(
         status: Status,
         graph: Option<BaseGraph<SeqVertex>>,

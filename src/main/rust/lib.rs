@@ -1853,6 +1853,15 @@ pub mod graph_utils;
 #[path = "org/broadinstitute/hellbender/tools/walkers/haplotypecaller/readthreading/ReadThreadingGraph.rs"]
 pub mod read_threading_graph;
 
+#[path = "org/broadinstitute/hellbender/tools/walkers/haplotypecaller/readthreading/JunctionTreeLinkedDeBruijnGraph.rs"]
+pub mod junction_tree_linked_de_bruijn_graph;
+
+#[path = "org/broadinstitute/hellbender/tools/walkers/haplotypecaller/graphs/JTBestHaplotype.rs"]
+pub mod jt_best_haplotype;
+
+#[path = "org/broadinstitute/hellbender/tools/walkers/haplotypecaller/graphs/JunctionTreeKBestHaplotypeFinder.rs"]
+pub mod junction_tree_k_best_haplotype_finder;
+
 #[path = "org/broadinstitute/hellbender/tools/walkers/haplotypecaller/readthreading/AbstractReadThreadingGraph.rs"]
 pub mod abstract_read_threading_graph;
 

@@ -1,0 +1,63 @@
+category	java_path
+Argument validation	org/broadinstitute/hellbender/CommandLineArgumentValidatorMain.java
+Argument validation	org/broadinstitute/hellbender/cmdline/CommandLineArgumentValidator.java
+Empty upstream files	org/broadinstitute/hellbender/engine/spark/AddContextDataToReadSpark.java
+Empty upstream files	org/broadinstitute/hellbender/engine/spark/AddContextDataToReadSparkOptimized.java
+Other tools	org/broadinstitute/hellbender/tools/AnalyzeSaturationMutagenesis.java
+Example sources	org/broadinstitute/hellbender/tools/examples/ExampleAssemblyRegionWalker.java
+Example sources	org/broadinstitute/hellbender/tools/examples/ExampleAssemblyRegionWalkerSpark.java
+Example sources	org/broadinstitute/hellbender/tools/examples/ExampleFeatureWalker.java
+Example sources	org/broadinstitute/hellbender/tools/examples/ExampleIntervalWalker.java
+Example sources	org/broadinstitute/hellbender/tools/examples/ExampleIntervalWalkerSpark.java
+Example sources	org/broadinstitute/hellbender/tools/examples/ExampleLocusWalker.java
+Example sources	org/broadinstitute/hellbender/tools/examples/ExampleLocusWalkerSpark.java
+Example sources	org/broadinstitute/hellbender/tools/examples/ExamplePartialReadWalker.java
+Example sources	org/broadinstitute/hellbender/tools/examples/ExamplePostTraversalPythonExecutor.java
+Example sources	org/broadinstitute/hellbender/tools/examples/ExampleReadWalkerWithReference.java
+Example sources	org/broadinstitute/hellbender/tools/examples/ExampleReadWalkerWithReferenceSpark.java
+Example sources	org/broadinstitute/hellbender/tools/examples/ExampleReadWalkerWithVariants.java
+Example sources	org/broadinstitute/hellbender/tools/examples/ExampleReadWalkerWithVariantsSpark.java
+Example sources	org/broadinstitute/hellbender/tools/examples/ExampleReferenceWalker.java
+Example sources	org/broadinstitute/hellbender/tools/examples/ExampleStreamingPythonExecutor.java
+Example sources	org/broadinstitute/hellbender/tools/examples/ExampleTwoPassVariantWalker.java
+Example sources	org/broadinstitute/hellbender/tools/examples/ExampleVariantWalker.java
+Example sources	org/broadinstitute/hellbender/tools/examples/ExampleVariantWalkerSpark.java
+Example sources	org/broadinstitute/hellbender/tools/examples/metrics/multi/ExampleCollectMultiMetricsSpark.java
+Example sources	org/broadinstitute/hellbender/tools/examples/metrics/multi/ExampleMultiMetrics.java
+Example sources	org/broadinstitute/hellbender/tools/examples/metrics/multi/ExampleMultiMetricsArgumentCollection.java
+Example sources	org/broadinstitute/hellbender/tools/examples/metrics/multi/ExampleMultiMetricsCollector.java
+Example sources	org/broadinstitute/hellbender/tools/examples/metrics/multi/ExampleMultiMetricsCollectorSpark.java
+Example sources	org/broadinstitute/hellbender/tools/examples/metrics/multi/PerUnitExampleMultiMetricsCollector.java
+Example sources	org/broadinstitute/hellbender/tools/examples/metrics/multi/PerUnitExampleMultiMetricsCollectorArgs.java
+Example sources	org/broadinstitute/hellbender/tools/examples/metrics/single/ExampleCollectSingleMetricsSpark.java
+Example sources	org/broadinstitute/hellbender/tools/examples/metrics/single/ExampleSingleMetrics.java
+Example sources	org/broadinstitute/hellbender/tools/examples/metrics/single/ExampleSingleMetricsArgumentCollection.java
+Example sources	org/broadinstitute/hellbender/tools/examples/metrics/single/ExampleSingleMetricsCollectorSpark.java
+PathSeq	org/broadinstitute/hellbender/tools/spark/pathseq/ContainsKmerReadFilter.java
+PathSeq	org/broadinstitute/hellbender/tools/spark/pathseq/ContainsKmerReadFilterSpark.java
+PathSeq	org/broadinstitute/hellbender/tools/spark/pathseq/HostAlignmentReadFilter.java
+PathSeq	org/broadinstitute/hellbender/tools/spark/pathseq/PSBwaAligner.java
+PathSeq	org/broadinstitute/hellbender/tools/spark/pathseq/PSBwaAlignerSpark.java
+PathSeq	org/broadinstitute/hellbender/tools/spark/pathseq/PSBwaArgumentCollection.java
+PathSeq	org/broadinstitute/hellbender/tools/spark/pathseq/PSBwaFilter.java
+PathSeq	org/broadinstitute/hellbender/tools/spark/pathseq/PSBwaUtils.java
+PathSeq	org/broadinstitute/hellbender/tools/spark/pathseq/PSFilter.java
+PathSeq	org/broadinstitute/hellbender/tools/spark/pathseq/PSFilterArgumentCollection.java
+PathSeq	org/broadinstitute/hellbender/tools/spark/pathseq/PSPairedUnpairedSplitterSpark.java
+PathSeq	org/broadinstitute/hellbender/tools/spark/pathseq/PSScoreArgumentCollection.java
+PathSeq	org/broadinstitute/hellbender/tools/spark/pathseq/PathSeqBwaSpark.java
+PathSeq	org/broadinstitute/hellbender/tools/spark/pathseq/PathSeqFilterSpark.java
+PathSeq	org/broadinstitute/hellbender/tools/spark/pathseq/PathSeqPipelineSpark.java
+PathSeq	org/broadinstitute/hellbender/tools/spark/pathseq/loggers/PSFilterEmptyLogger.java
+PathSeq	org/broadinstitute/hellbender/tools/spark/pathseq/loggers/PSFilterFileLogger.java
+PathSeq	org/broadinstitute/hellbender/tools/spark/pathseq/loggers/PSFilterLogger.java
+PathSeq	org/broadinstitute/hellbender/tools/spark/pathseq/loggers/PSFilterMetrics.java
+PathSeq	org/broadinstitute/hellbender/tools/spark/pathseq/loggers/PSScoreFileLogger.java
+PathSeq	org/broadinstitute/hellbender/tools/spark/pathseq/loggers/PSScoreLogger.java
+PathSeq	org/broadinstitute/hellbender/tools/spark/pathseq/loggers/PSScoreMetrics.java
+Other tools	org/broadinstitute/hellbender/tools/spark/pipelines/ReadsPipelineSpark.java
+Structural variants	org/broadinstitute/hellbender/tools/spark/sv/evidence/FermiLiteAssemblyHandler.java
+Empty upstream files	org/broadinstitute/hellbender/tools/walkers/genotyper/UnifiedArgumentCollection.java
+Artificial read utilities	org/broadinstitute/hellbender/utils/read/ArtificialBAMBuilder.java
+Artificial read utilities	org/broadinstitute/hellbender/utils/read/ArtificialReadIterator.java
+Artificial read utilities	org/broadinstitute/hellbender/utils/read/ArtificialReadQueryIterator.java

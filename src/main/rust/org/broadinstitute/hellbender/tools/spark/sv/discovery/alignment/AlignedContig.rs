@@ -595,6 +595,19 @@ mod configuration_tests {
     }
 
     #[test]
+    fn canonical_chr2_keeps_the_equally_scored_alt_as_an_annotation() {
+        let hits = intervals(&[
+            "chr2,1422222,-,139M56I75M,60,56,142",
+            "chr2_KI270774v1_alt,105288,-,127M1I27M1I114M,56,13,179",
+        ]);
+        let contig = AlignedContig::new("chr2-test".into(), vec![65; 270], Some(hits.clone())).unwrap();
+        let best = contig.pickBestConfigurations(&canonical(), 0.0).unwrap();
+        assert_eq!(best.len(), 1);
+        assert_eq!(best[0].good, hits[..1]);
+        assert_eq!(best[0].nonCanonical.as_ref(), Some(&hits[1]));
+    }
+
+    #[test]
     fn original_configuration_counts_include_the_one_ulp_tie() {
         // Geometry and expected counts from AssemblyContigAlignmentsRDDProcessorUnitTest.forMiscFunctions.
         // The scoring stage never reads the bases. Use synthetic sequences of the same lengths.
@@ -610,12 +623,17 @@ mod configuration_tests {
             (682, &["chr20,60230348,-,682M,57,68,342",
                     "chrUn_JTFH01001804v1_decoy,3674,+,627M55H,60,1,622"], 2),
         ];
+        // TestUtilsForAssemblyBasedSVDiscovery.b38_canonicalChromosomes
+        // comes from the two-chromosome reference, so neither chr2 hit is canonical.
+        let mut b38 = LinkedHashSet::withCapacity(2).unwrap();
+        b38.add("chr20");
+        b38.add("chr21");
         for &(size, tags, expected) in cases {
             let contig = AlignedContig::new("test".into(), vec![b'A';size], Some(intervals(tags))).unwrap();
-            let results = contig.pickBestConfigurations(&canonical(), 0.0).unwrap();
+            let results = contig.pickBestConfigurations(&b38, 0.0).unwrap();
             assert_eq!(results.len(), expected, "size={size}");
             if expected == 1 {
-                assert_eq!(contig.pickAndFilterConfigurations(&canonical(), 0.0).unwrap()[0].good.len(), 2);
+                assert_eq!(contig.pickAndFilterConfigurations(&b38, 0.0).unwrap()[0].good.len(), 2);
             }
         }
         let n = 1.0_f64.to_bits();

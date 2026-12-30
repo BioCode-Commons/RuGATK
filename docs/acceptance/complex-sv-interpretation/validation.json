@@ -1,0 +1,198 @@
+{
+  "base_commit": "5ac5a55e2ff9106cee550b377235bf7912d2367e",
+  "gatk_commit": "0cde69eed30339f5978cbb1ac6e5cf3662f9e1f8",
+  "release_source_archive": "a98be803f422a9753a538d28ac62e660e65fe1a6ad1d9e3c4d81e2cbfeacb2f3",
+  "verified_sources": 2727,
+  "library_tests": 54,
+  "scope": "Native overlap removal, single-contig interpretation, and in-memory grouping. No distributed Spark claim. Same fixtures for both build profiles.",
+  "full_acceptance": false,
+  "release": {
+    "probe_sha256": "d8b33303ff7e2225d73eaa7803d08ba65ca647d7f584eb1cd4fee043ebcd7e46",
+    "jar_sha256": "882e180707e0e6887885853fc486fa54098620fe9a80bdcdaaa655c7e3861365",
+    "checks": [
+      {
+        "node": "w0",
+        "fixture_sha256": "c05769cc9e861f982dd999ee93c6c08b65b179e0efbf92833c927fb0563dd070",
+        "dictionary_sequence_and_alignments_sha256": "45d9856f1a59b661696d63dc9f6f24d43506a52175d3a47266f557ceb709b22a",
+        "stdout_sha256_each": "8457e435ca8972025a8ae2dfd96fd0f15c125e6195a83654c41b83f1a2e1631c",
+        "bytes_each": 207298,
+        "trace_sha256": "0fa68b1e51a37f776a285b57febba32a66a2e03ed5057643f46b8dd0c6145f52",
+        "native_execs": 1,
+        "successful_returns": 94,
+        "expected_rejections": 26,
+        "observations": {
+          "clip_OK": 40,
+          "clip_ERR": 16,
+          "yield_OK": 16,
+          "yield_ERR": 3,
+          "group_OK": 38,
+          "evidence": 66,
+          "contexts": 42,
+          "group_ERR": 7
+        }
+      },
+      {
+        "node": "w1",
+        "fixture_sha256": "9e78e6c4ef3f3ecd6b6051875fb2732067c9537820c7ce1b8e12c7bb68e610ed",
+        "dictionary_sequence_and_alignments_sha256": "5b58a2b80a3db6f551cefd562401b5eccb9dbe7311228ff7ee97dc5287d4f6c3",
+        "stdout_sha256_each": "7141069fb02fe82a49fd8821e516209eaf8bd8a6a0ce8b4227f824cd3a72d686",
+        "bytes_each": 212552,
+        "trace_sha256": "7129380af8653f721ee8de1d24a4baf3a99541d2a7a54bffeb8e443651e5f501",
+        "native_execs": 1,
+        "successful_returns": 94,
+        "expected_rejections": 26,
+        "observations": {
+          "clip_OK": 40,
+          "clip_ERR": 16,
+          "yield_OK": 16,
+          "yield_ERR": 3,
+          "group_OK": 38,
+          "evidence": 66,
+          "contexts": 42,
+          "group_ERR": 7
+        }
+      },
+      {
+        "node": "w2",
+        "fixture_sha256": "0ced9e77cb51e090e193492e2c9e04f902cfe38ee83aa74450f528f48ff6403a",
+        "dictionary_sequence_and_alignments_sha256": "c2b5c92fd42f9d49048123c9a7eec2bfa9c2d4f45ecdeb331975ecbd7658d18c",
+        "stdout_sha256_each": "bcd954a756c6dea88d178388f2ad474d288afb094f9ef9d423018e4097a61bc4",
+        "bytes_each": 212592,
+        "trace_sha256": "d9e767fdba91ff1eea99a79523698705fc0658354ea7471ecaf0e4a6a44a3012",
+        "native_execs": 1,
+        "successful_returns": 94,
+        "expected_rejections": 26,
+        "observations": {
+          "clip_OK": 40,
+          "clip_ERR": 16,
+          "yield_OK": 16,
+          "yield_ERR": 3,
+          "group_OK": 38,
+          "evidence": 66,
+          "contexts": 42,
+          "group_ERR": 7
+        }
+      },
+      {
+        "node": "w3",
+        "fixture_sha256": "551dea74286d9df8283f874678b4b9c0142816ef9c3a01730df9c8d62160e046",
+        "dictionary_sequence_and_alignments_sha256": "e691e13ca80b5d62611bb59e1418f4a71f3822c0c8bd35f22e63ca9c0d6dbafa",
+        "stdout_sha256_each": "05a8cf7a57e54a39c12f067508eee546c27b69c0148326bb5f725eb5fe022ade",
+        "bytes_each": 212538,
+        "trace_sha256": "2b8019694c7d486f60b6ab60e5d8c7db08c00d1972e9541e1b52b9460a784d1e",
+        "native_execs": 1,
+        "successful_returns": 94,
+        "expected_rejections": 26,
+        "observations": {
+          "clip_OK": 40,
+          "clip_ERR": 16,
+          "yield_OK": 16,
+          "yield_ERR": 3,
+          "group_OK": 38,
+          "evidence": 66,
+          "contexts": 42,
+          "group_ERR": 7
+        }
+      },
+      {
+        "node": "w4",
+        "fixture_sha256": "56e4eafa02efacded557585942ca99f1a21c5a728f1b949a218b88c746627c7b",
+        "dictionary_sequence_and_alignments_sha256": "62f28706c7142aeb026ffd23bdb374e502875e92407b1b1786bf718a173cedc3",
+        "stdout_sha256_each": "9965fea28b56810b6353c24c7cee7d1338d4dc35c08f381de2a0cb68a11b0f4e",
+        "bytes_each": 212652,
+        "trace_sha256": "f505d5605c6d0325ac5e3386c4be5c3794fead3984f9055453f7d547e9da9b7d",
+        "native_execs": 1,
+        "successful_returns": 94,
+        "expected_rejections": 26,
+        "observations": {
+          "clip_OK": 40,
+          "clip_ERR": 16,
+          "yield_OK": 16,
+          "yield_ERR": 3,
+          "group_OK": 38,
+          "evidence": 66,
+          "contexts": 42,
+          "group_ERR": 7
+        }
+      },
+      {
+        "node": "w5",
+        "fixture_sha256": "f7eb6dc18d72c72dbad56dad3440ce2572bada36326d76718a00667973994577",
+        "dictionary_sequence_and_alignments_sha256": "cfc812a143f38449835acb1035bc62a621a453ce0cab5678e5966790f30082e1",
+        "stdout_sha256_each": "c5dfdffcc29f10fab42950f2fcb7546b6d90acb9f10d36e76411f41f6b508f20",
+        "bytes_each": 212614,
+        "trace_sha256": "40ed92e91c8b5c9b48d35511269ffd968b00aca168b99541a4876ddbedb96902",
+        "native_execs": 1,
+        "successful_returns": 94,
+        "expected_rejections": 26,
+        "observations": {
+          "clip_OK": 40,
+          "clip_ERR": 16,
+          "yield_OK": 16,
+          "yield_ERR": 3,
+          "group_OK": 38,
+          "evidence": 66,
+          "contexts": 42,
+          "group_ERR": 7
+        }
+      },
+      {
+        "node": "w6",
+        "fixture_sha256": "c8f078740780419c4af1e9532753196d107e9cc8e87e3d06209825b4dd67de04",
+        "dictionary_sequence_and_alignments_sha256": "04cc92fe8483b69ace6ba3a127f67a9beeb982b16612c9b31c7f0fd235a50a5c",
+        "stdout_sha256_each": "34b1dba30b1fcec3192e7ad857f237387c4e4dc9d64da09e4fba8f53a2d07ed4",
+        "bytes_each": 212616,
+        "trace_sha256": "1dab282baceb0ff4e41f382c9ab90b023304e2a23f80411740ff53b1d87aca6c",
+        "native_execs": 1,
+        "successful_returns": 94,
+        "expected_rejections": 26,
+        "observations": {
+          "clip_OK": 40,
+          "clip_ERR": 16,
+          "yield_OK": 16,
+          "yield_ERR": 3,
+          "group_OK": 38,
+          "evidence": 66,
+          "contexts": 42,
+          "group_ERR": 7
+        }
+      },
+      {
+        "node": "w7",
+        "fixture_sha256": "1b146f3cb48c3065e225e78a819a49eff04a51dcdfa9e63fd86fcfd597654f17",
+        "dictionary_sequence_and_alignments_sha256": "10ca0ca4d8851b2cdfae49493ab7e8bd5961481ef2a2c8a25f01d39dc8662244",
+        "stdout_sha256_each": "639b081c789d6e4b3981bde07856420adb293869c55820793f1d113cfdc35df2",
+        "bytes_each": 212506,
+        "trace_sha256": "fdb53d24248a2e997c58e87129a4b45e9dc8b2b743ceeef14bcf4232df68e0e0",
+        "native_execs": 1,
+        "successful_returns": 94,
+        "expected_rejections": 26,
+        "observations": {
+          "clip_OK": 40,
+          "clip_ERR": 16,
+          "yield_OK": 16,
+          "yield_ERR": 3,
+          "group_OK": 38,
+          "evidence": 66,
+          "contexts": 42,
+          "group_ERR": 7
+        }
+      }
+    ],
+    "successes": 752,
+    "expected_rejections": 208,
+    "total_bytes_each": 1695368,
+    "evidence": 528,
+    "contexts": 336,
+    "full_acceptance": false
+  },
+  "debug_probe_sha256": "ee6ebaed3f2e2549d134db6829295d7282457a28310dfc41d6527f358e8fd127",
+  "release_and_debug_equal": true,
+  "production_sha256": {
+    "src/main/rust/lib.rs": "44804b54e25e77e33591e9d5183fb2197e257456149d45e0d2c0fefbc602dfbe",
+    "src/main/rust/org/broadinstitute/hellbender/tools/spark/sv/discovery/alignment/ContigAlignmentsModifier.rs": "0b4d1be938dbe8ce102cc511762691a18d962f95e61415efdea9d3615abdf25a",
+    "src/main/rust/org/broadinstitute/hellbender/tools/spark/sv/discovery/inference/CpxVariantCanonicalRepresentation.rs": "9458010a7a6245f2835f89ee6102df7d1f27f5844e76899bc7914526deb6e9dc",
+    "src/main/rust/org/broadinstitute/hellbender/tools/spark/sv/discovery/inference/CpxVariantInterpreter.rs": "ef7932e97ae617a895dce0e5f6dc3a8152cbb1ec37fb1be4967cdc29939a4839"
+  },
+  "visible_cli_entries_added": 0
+}

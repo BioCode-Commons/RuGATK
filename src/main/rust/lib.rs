@@ -224,6 +224,8 @@ pub mod cpx_variant_type;
 pub mod cpx_inducing_contig;
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/discovery/inference/CpxVariantCanonicalRepresentation.rs"]
 pub mod cpx_canonical;
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/discovery/inference/CpxVariantInterpreter.rs"]
+pub mod cpx_interpreter;
 #[cfg(feature = "gkl-bgzf")]
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/discovery/AnnotatedVariantProducer.rs"]
 pub mod annotated_variant_producer;

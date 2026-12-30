@@ -151,3 +151,197 @@ pub fn splitGappedAlignment(
 ) -> HtsResult<Vec<AlignmentInterval>> {
     GapSplitter::default().splitGaps(oneRegion, sensitivity, unclippedContigLen)
 }
+
+fn invalidClip(message: impl fmt::Display) -> Failure {
+    Failure(3, format!("java.lang.IllegalArgumentException: {message}"))
+}
+fn clipFailure(message: impl fmt::Display) -> Failure {
+    Failure(
+        3,
+        format!("org.broadinstitute.hellbender.exceptions.GATKException: {message}"),
+    )
+}
+
+/// Split by query position, including terminal hard clips in the query coordinate system.
+pub fn splitCigarByLeftAndRightClipping(
+    input: &AlignmentInterval,
+) -> HtsResult<(&[CigarElement], &[CigarElement], &[CigarElement])> {
+    let all = input.cigarAlong5to3DirectionOfContig.getCigarElements();
+    let mut offset = 0_i32;
+    let (mut left, mut through) = (0, 0);
+    for elem in all {
+        if offset < input.startInAssembledContig - 1 {
+            left += 1;
+        }
+        if offset < input.endInAssembledContig {
+            through += 1;
+        }
+        let op = elem.getOperator();
+        if op.consumesReadBases() || op == CigarOperator::H {
+            offset = offset.wrapping_add(elem.getLength());
+        }
+    }
+    if through <= left {
+        return Err(clipFailure(format!(
+            "Logic error: cigar elements corresponding to alignment block is empty. {}",
+            input.toPackedString()
+        )));
+    }
+    Ok((&all[..left], &all[left..through], &all[through..]))
+}
+
+/// Keep terminal clips and consume the requested number of query bases from one end.
+/// A newly exposed deletion changes only the reference span, while an exposed
+/// insertion must be absorbed into the soft clip.
+pub fn computeNewRefSpanAndCigar(
+    input: &AlignmentInterval,
+    amount: i32,
+    fromEnd: bool,
+) -> HtsResult<(SimpleInterval, Cigar)> {
+    use crate::{cigar_builder::CigarBuilder, cigar_utils::operation};
+    if input
+        .cigarAlong5to3DirectionOfContig
+        .getCigarElements()
+        .iter()
+        .any(|e| matches!(e.getOperator(), CigarOperator::N | CigarOperator::P))
+    {
+        return Err(invalidClip(format!("Input alignment contains padding or skip operations, which is currently unsupported: {}",input.toPackedString())));
+    }
+    let (left, mid, right) = splitCigarByLeftAndRightClipping(input)?;
+    let mut ordered = mid.to_vec();
+    if fromEnd {
+        ordered.reverse();
+    }
+    let mut consumed = 0_i32;
+    let mut shift = 0_i32;
+    let mut kept = Vec::new();
+    let element = |len, op| CigarElement::new(len, op).map_err(invalidClip);
+    for (i, ce) in ordered.iter().enumerate() {
+        let op = ce.getOperator();
+        let length = ce.getLength();
+        if op.consumesReadBases() {
+            let total = consumed.wrapping_add(length);
+            if total >= amount {
+                if !op.isAlignment() && op != CigarOperator::I {
+                    let end = if fromEnd { "3" } else { "5" };
+                    return Err(Failure(3,format!("org.broadinstitute.hellbender.exceptions.GATKException$ShouldNeverReachHereException: Logic error, should not reach here: operation consumes read bases but is neither alignment nor insertion.\n Original cigar({})\tclipLengthOnRead({amount})\tclipFrom{end}PrimeEnd",input.cigarAlong5to3DirectionOfContig.toString())));
+                }
+                kept.push(element(amount, CigarOperator::S)?);
+                if total != amount {
+                    kept.push(element(
+                        total - amount,
+                        if op.isAlignment() {
+                            CigarOperator::M
+                        } else {
+                            CigarOperator::S
+                        },
+                    )?);
+                }
+                kept.extend_from_slice(&ordered[i + 1..]);
+                if op.isAlignment() {
+                    shift = shift.wrapping_add(amount - consumed);
+                }
+                break;
+            }
+            consumed = total;
+        }
+        if op.consumesReferenceBases() {
+            shift = shift.wrapping_add(length);
+        }
+    }
+    let context = || {
+        format!(
+            "{}\tclip length: {amount}\tclip from end: {} of read",
+            input.toPackedString(),
+            if fromEnd { 3 } else { 5 }
+        )
+    };
+    if kept.len() < 2 {
+        return Err(clipFailure(format!("The input alignment after clipping contains no or only one operation. This indicates a logic error or too large a clipping length (whole alignment being clipped away) or invalid input cigar.\n{}",context())));
+    }
+    if kept[1].getOperator().isIndel() {
+        if kept.len() < 3 {
+            return Err(clipFailure(format!("After clipping, the new cigar would contain NO aligned bases (i.e. either clipped or gap or mix), This indicates a logic error or too large a clipping length (whole alignment being clipped away) or invalid input cigar.\n{}",context())));
+        }
+        let next = kept.remove(1);
+        if next.getOperator() == CigarOperator::D {
+            shift = shift.wrapping_add(next.getLength());
+        } else {
+            kept[0] = element(amount.wrapping_add(next.getLength()), CigarOperator::S)?;
+        }
+    }
+    if fromEnd {
+        kept.reverse();
+    }
+    let mut builder = CigarBuilder::new(true);
+    for elem in left.iter().chain(&kept).chain(right) {
+        builder.add(operation(
+            elem.getOperator().enumToCharacter(),
+            elem.getLength(),
+        ))?;
+    }
+    let elements = builder
+        .make()?
+        .into_iter()
+        .map(|x| {
+            element(
+                x.length,
+                CigarOperator::characterToEnum(i32::from(x.operator)).map_err(invalidClip)?,
+            )
+        })
+        .collect::<HtsResult<Vec<_>>>()?;
+    let r = &input.referenceSpan;
+    let (start, end) = if fromEnd == input.forwardStrand {
+        (r.getStart(), r.getEnd().wrapping_sub(shift))
+    } else {
+        (r.getStart().wrapping_add(shift), r.getEnd())
+    };
+    let loc = SimpleInterval::new(Some(r.getContig()), start, end)
+        .map_err(|e| Failure(3, e.to_string()))?;
+    Ok((loc, Cigar::fromCigarElements(elements)))
+}
+pub fn clipAlignmentInterval(
+    input: &AlignmentInterval,
+    amount: i32,
+    fromEnd: bool,
+) -> HtsResult<AlignmentInterval> {
+    use crate::{
+        cigar_utils::{countClippedBasesForTail, countUnclippedReadBases},
+        tail::Tail,
+    };
+    if amount < 0 {
+        return Err(invalidClip(format!(
+            "requesting negative clip length: {amount} on {}",
+            input.toPackedString()
+        )));
+    }
+    if amount >= input.getSizeOnRead() {
+        return Err(invalidClip(format!(
+            "input alignment to be clipped away: {}\twith clip length: {amount}",
+            input.toPackedString()
+        )));
+    }
+    let (referenceSpan, cigar) = computeNewRefSpanAndCigar(input, amount, fromEnd)?;
+    let mut start = input.startInAssembledContig;
+    let mut end = input.endInAssembledContig;
+    let n = countClippedBasesForTail(&cigar, if fromEnd { Tail::RIGHT } else { Tail::LEFT })
+        .map_err(|e| Failure(3, e.to_string()))?;
+    if fromEnd {
+        end = end
+            .wrapping_sub(amount)
+            .min(countUnclippedReadBases(&cigar).wrapping_sub(n));
+    } else {
+        start = start.wrapping_add(amount).max(n.wrapping_add(1));
+    }
+    Ok(AlignmentInterval {
+        referenceSpan,
+        startInAssembledContig: start,
+        endInAssembledContig: end,
+        cigarAlong5to3DirectionOfContig: cigar,
+        forwardStrand: input.forwardStrand,
+        mapQual: input.mapQual,
+        mismatches: NO_NM,
+        alnScore: NO_AS,
+        alnModType: AlnModType::UNDERGONE_OVERLAP_REMOVAL,
+    })
+}

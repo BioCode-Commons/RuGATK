@@ -23,7 +23,7 @@ use std::{
     io::{self, Read, Write},
 };
 pub const UNMAPPED_INSERTION: &str = "UINS";
-fn unhandled(text: impl fmt::Display) -> Failure {
+pub(crate) fn unhandled(text: impl fmt::Display) -> Failure {
     Failure(3,format!("org.broadinstitute.hellbender.tools.spark.sv.discovery.inference.CpxVariantInterpreter$UnhandledCaseSeen: {text}"))
 }
 fn absent() -> Failure {

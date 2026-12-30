@@ -35,7 +35,44 @@ pub struct Result<'r, 'a> {
     assemblyRegionPadding: i32,
     spans: Option<(SimpleInterval, SimpleInterval)>,
 }
+
+/// Owned trimming geometry retained while assembly and genotyping proceed.
+/// Flank reads are still obtained lazily from the original finalized region,
+/// preserving the distinction between original flank and realigned center reads.
+#[derive(Clone)]
+pub struct TrimmingPlan {
+    originalSpan: SimpleInterval,
+    originalPaddedSpan: SimpleInterval,
+    assemblyRegionPadding: i32,
+    spans: Option<(SimpleInterval, SimpleInterval)>,
+}
+
+impl TrimmingPlan {
+    pub fn bind<'r, 'a>(&self, region: &'r AssemblyRegion<'a>) -> HtsResult<Result<'r, 'a>> {
+        if region.activeSpan != &self.originalSpan || region.paddedSpan != &self.originalPaddedSpan {
+            return Err(exception(
+                "java.lang.IllegalArgumentException",
+                "Trimming plan must be rebound to its original region spans",
+            ));
+        }
+        Ok(Result {
+            originalRegion: region,
+            assemblyRegionPadding: self.assemblyRegionPadding,
+            spans: self.spans.clone(),
+        })
+    }
+}
+
 impl<'r, 'a> Result<'r, 'a> {
+    pub fn toPlan(&self) -> TrimmingPlan {
+        TrimmingPlan {
+            originalSpan: self.originalRegion.activeSpan.clone(),
+            originalPaddedSpan: self.originalRegion.paddedSpan.clone(),
+            assemblyRegionPadding: self.assemblyRegionPadding,
+            spans: self.spans.clone(),
+        }
+    }
+
     fn new(
         region: &'r AssemblyRegion<'a>,
         args: &AssemblyRegionArgumentCollection,

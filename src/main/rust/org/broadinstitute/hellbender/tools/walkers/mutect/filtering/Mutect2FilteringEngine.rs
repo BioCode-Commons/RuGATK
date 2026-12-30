@@ -21,6 +21,20 @@ use ruhtsjdk::htsjdk::variant::{
 };
 use std::collections::HashSet;
 
+#[path = "Mutect2FilteringEngine/output.rs"]
+mod output;
+pub use output::applyFiltersAndAccumulateOutputStats;
+
+#[path = "Mutect2FilteringEngine/learning.rs"]
+mod learning;
+pub use learning::{FilteringPasses, ModelSource};
+
+#[path = "Mutect2FilteringEngine/filters.rs"]
+mod filters;
+pub use filters::buildFiltersList;
+
+pub const MIN_REPORTABLE_ERROR_PROBABILITY: f64 = 0.1;
+
 /// Header-dependent part of the engine used by filters that do not learn a model.
 #[derive(Debug)]
 pub struct Mutect2FilteringEngine {

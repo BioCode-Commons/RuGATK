@@ -144,3 +144,10 @@ impl Kmer {
     // Keep the JVM default charset and avoid materializing bases() in-place:
     // the backing array and start offset are observable in getDifferingPositions.
 }
+
+impl rupicard_jdk::java::lang::object::JavaHash for Kmer {
+    fn java_hash(&self) -> i32 { self.hashCode() }
+}
+impl rupicard_jdk::java::lang::object::JavaEq for Kmer {
+    fn java_equals(&self, other: &Self) -> bool { self == other }
+}

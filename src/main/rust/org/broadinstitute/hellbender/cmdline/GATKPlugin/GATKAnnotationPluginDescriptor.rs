@@ -124,6 +124,25 @@ pub(crate) fn validateAndResolvePlugins(
     validateWithDefaults(enabled, disabled, groups, &[StandardAnnotation::NAME])
 }
 
+/// Resolve the actual tool groups rather than assuming the joint caller's
+/// sole StandardAnnotation group. HC additionally defaults StandardHCAnnotation.
+pub(crate) fn annotationNamesWithDefaults(
+    args: &ParsedArguments<'_>, defaultGroups: &[&str],
+) -> HtsResult<Vec<&'static str>> {
+    let enabled = args.values("annotation");
+    let disabled = args.values("annotations-to-exclude");
+    let groups = args.values("annotation-group");
+    validateWithDefaults(enabled, disabled, groups, defaultGroups)?;
+    let all = args.get("enable-all-annotations") == Some("true");
+    let defaults = args.get("disable-tool-default-annotations") != Some("true");
+    Ok(ANNOTATIONS.iter().filter_map(|&(name, memberships)| {
+        ((all || enabled.iter().any(|n| n == name)
+            || groups.iter().any(|g| memberships.contains(&g.as_str()))
+            || (defaults && defaultGroups.iter().any(|g| memberships.contains(g))))
+            && !disabled.iter().any(|n| n == name)).then_some(name)
+    }).collect())
+}
+
 /// VariantAnnotator has neither individual defaults nor default groups.
 /// Barclay checks dependent argument owners before resolving exclusions.
 #[cfg(feature = "gkl-bgzf")]

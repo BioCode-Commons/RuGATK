@@ -11,7 +11,7 @@ use crate::{
     simple_interval::SimpleInterval,
 };
 use ruhtsjdk::htsjdk::samtools::{SAMFileHeader, SAMRecord};
-use std::collections::VecDeque;
+use std::{borrow::Borrow, collections::VecDeque};
 pub(crate) fn exhausted() -> Failure {
     Failure(
         3,
@@ -30,18 +30,18 @@ struct Observed {
     interval: SimpleInterval,
     elements: Vec<PileupElement>,
 }
-pub struct ActivityProfileStateIterator<'a, E, F = ()> {
+pub struct ActivityProfileStateIterator<'a, E, F = (), R = &'a SAMRecord> {
     reference: Option<&'a mut ReferenceContext>,
     features: Option<&'a mut F>,
     evaluator: E,
     locusIterator: Option<ContextIterator<'a>>,
-    reads: Box<dyn Iterator<Item = HtsResult<&'a SAMRecord>> + 'a>,
+    reads: Box<dyn Iterator<Item = HtsResult<R>> + 'a>,
     intervals: &'a [SimpleInterval],
     position: i32,
     remaining: usize,
     observed: VecDeque<Observed>,
     deferredFailure: Option<Failure>,
-    cache: Option<VecDeque<&'a SAMRecord>>,
+    cache: Option<VecDeque<R>>,
 }
 impl<'a, E: AssemblyRegionEvaluator<F>, F> ActivityProfileStateIterator<'a, E, F> {
     pub fn new<S: MultiIntervalShard>(
@@ -75,9 +75,13 @@ impl<'a, E: AssemblyRegionEvaluator<F>, F> ActivityProfileStateIterator<'a, E, F
             intervals, reads, readHeader, reference, features, evaluator, false,
         )
     }
+}
+impl<'a, E: AssemblyRegionEvaluator<F>, F, R: Borrow<SAMRecord> + Clone + 'a>
+    ActivityProfileStateIterator<'a, E, F, R>
+{
     pub(crate) fn withReadCache(
         intervals: &'a [SimpleInterval],
-        reads: impl Iterator<Item = HtsResult<&'a SAMRecord>> + 'a,
+        reads: impl Iterator<Item = HtsResult<R>> + 'a,
         readHeader: &SAMFileHeader,
         reference: Option<&'a mut ReferenceContext>,
         features: Option<&'a mut F>,
@@ -132,14 +136,14 @@ impl<'a, E: AssemblyRegionEvaluator<F>, F> ActivityProfileStateIterator<'a, E, F
             if let Some(read) = self.reads.next() {
                 let read = read?;
                 if let Some(cache) = &mut self.cache {
-                    cache.push_back(read);
+                    cache.push_back(read.clone());
                 }
-                if !crate::read_walker_native::mapped(read) {
+                if !crate::read_walker_native::mapped(read.borrow()) {
                     // ReadStateManager drains existing read states before comparing
                     // the null contig of the first unmapped read.
                     self.deferredFailure = iter.rejectUnmappedRead(&mut emit).err();
                 } else {
-                    iter.addRead(read, &mut emit)?;
+                    iter.addRead(read.borrow(), &mut emit)?;
                 }
             } else {
                 self.locusIterator
@@ -150,7 +154,7 @@ impl<'a, E: AssemblyRegionEvaluator<F>, F> ActivityProfileStateIterator<'a, E, F
         }
         Ok(())
     }
-    pub(crate) fn readCache(&mut self) -> &mut VecDeque<&'a SAMRecord> {
+    pub(crate) fn readCache(&mut self) -> &mut VecDeque<R> {
         self.cache
             .as_mut()
             .expect("AssemblyRegionIterator enables the read cache")
@@ -216,7 +220,7 @@ impl<'a, E: AssemblyRegionEvaluator<F>, F> ActivityProfileStateIterator<'a, E, F
         Ok((state, elements))
     }
 }
-impl<E: AssemblyRegionEvaluator<F>, F> Iterator for ActivityProfileStateIterator<'_, E, F> {
+impl<'a, E: AssemblyRegionEvaluator<F>, F, R: Borrow<SAMRecord> + Clone + 'a> Iterator for ActivityProfileStateIterator<'a, E, F, R> {
     type Item = HtsResult<State>;
     fn next(&mut self) -> Option<Self::Item> {
         if !self.hasNext() {

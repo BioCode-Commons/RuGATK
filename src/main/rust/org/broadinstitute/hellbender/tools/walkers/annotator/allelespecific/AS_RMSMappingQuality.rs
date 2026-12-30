@@ -13,6 +13,78 @@ fn error(e: impl ToString) -> Failure {
     Failure(3, e.to_string())
 }
 
+/// Read-backed accumulation uses the original likelihood allele identities,
+/// not the trimmed output alleles. Only informative reads with available MQ
+/// contribute; an observed zero MQ is distinct from a missing map entry.
+#[derive(Default)]
+pub(crate) struct ReadLikelihoods {
+    alleleWarning: bool,
+    genotypeWarning: bool,
+}
+
+impl ReadLikelihoods {
+    fn warnOnce(issued: &mut bool, text: &str, warn: &mut impl FnMut(&str)) {
+        if !*issued {
+            *issued = true;
+            warn(text);
+        }
+    }
+
+    pub(crate) fn annotate<R: crate::variant_annotator_engine_native::reads::AnnotationRead>(
+        &mut self,
+        vc: &VariantContext,
+        evidence: &crate::variant_annotator_engine_native::reads::ReadEvidence<'_, R>,
+        useRaw: bool,
+        warn: &mut impl FnMut(&str),
+    ) -> HtsResult<String> {
+        use crate::{allele_likelihoods_native::bestAllelesBreakingTies, likelihood_matrix::LikelihoodMatrix};
+        let alleles = evidence.likelihoods.alleles;
+        let reference = alleles.iter().position(Allele::isReference);
+        let mut squares = vec![None; alleles.len()];
+        for (&reads, sample) in evidence.reads.iter().zip(evidence.likelihoods.matrices) {
+            if sample.values.len() != alleles.len() || sample.evidenceCount != reads.len() {
+                return Err(error("allele likelihood matrix dimensions do not match evidence"));
+            }
+            let rows = sample.values.iter().map(|row| row.get(..reads.len())
+                .ok_or_else(|| error("missing allele likelihood column"))).collect::<HtsResult<Vec<_>>>()?;
+            let matrix = LikelihoodMatrix::new(&rows, reads.len() as i32).map_err(error)?;
+            for (best, read) in bestAllelesBreakingTies(matrix, reference, evidence.isNaturalLog).zip(reads) {
+                if !best.isInformative() { continue; }
+                let mq = read.getMappingQuality();
+                if mq == 255 { continue; }
+                let slot = &mut squares[best.allele.expect("an informative read has an allele")];
+                *slot = Some(slot.unwrap_or(0.0) + f64::from(mq.wrapping_mul(mq)));
+            }
+        }
+        let lookup = |allele: &Allele| alleles.iter().position(|candidate| candidate == allele)
+            .and_then(|index| squares[index]);
+        if useRaw {
+            return Ok(makeRawAnnotationString(vc.getAlleles().iter().map(lookup)));
+        }
+        // getADcounts executes before the missing-allele warnings. A null
+        // genotype map is dereferenced only for an ALT present in the sums.
+        let depths = if vc.getGenotypes().isEmpty() {
+            Self::warnOnce(&mut self.genotypeWarning,
+                "VC does not have genotypes -- annotations were calculated in wrong order", warn);
+            None
+        } else {
+            Some(getADcounts(vc,warn)?)
+        };
+        let mut result = String::new();
+        for (index, allele) in vc.getAlternateAlleles().iter().enumerate() {
+            if !result.is_empty() { result.push(','); }
+            if let Some(sum) = lookup(allele) {
+                let depths = depths.as_ref().ok_or_else(|| error("java.lang.NullPointerException"))?;
+                result.push_str(&formatTwoDecimals((sum/f64::from(depths[index+1])).sqrt()));
+            } else {
+                Self::warnOnce(&mut self.alleleWarning,
+                    "ERROR: VC allele is not found in annotation alleles -- maybe there was trimming?", warn);
+            }
+        }
+        Ok(result)
+    }
+}
+
 /// Separate one-shot warnings for the two loggers in AS_RMSMappingQuality.
 #[cfg(feature = "gkl-bgzf")]
 #[derive(Default)]

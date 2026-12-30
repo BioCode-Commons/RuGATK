@@ -8,7 +8,7 @@ use crate::{
         assembleReads, splitRecordsBySample, AssemblyRegionReads,
     },
     assembly_region_native::AssemblyRegion,
-    assembly_region_trimmer_native::AssemblyRegionTrimmer,
+    assembly_region_trimmer_native::{AssemblyRegionTrimmer, TrimmingPlan},
     assembly_result_set_native::{
         allVariationEvents, GenotypingAssembly, HAPLOTYPE_DELETION_WARNING,
     },
@@ -22,7 +22,7 @@ use crate::{
     sample_list::SampleList,
     simple_interval::SimpleInterval,
 };
-use ruhtsjdk::htsjdk::{samtools::SAMRecord, variant::variantcontext::VariantContext};
+use ruhtsjdk::htsjdk::{samtools::{SAMFileHeader, SAMRecord}, variant::variantcontext::VariantContext};
 use std::{borrow::Cow, collections::HashMap};
 
 pub struct AssemblyOptions<'a> {
@@ -47,6 +47,17 @@ pub enum AssembledRegion<'a> {
 
 pub struct GenotypingInput<'a> {
     pub VCpriors: Vec<VariantContext>,
+    /// Keep the original finalized region available for reference confidence.
+    /// These records precede trimming and HMM realignment and are not cloned.
+    pub originalHeader: &'a SAMFileHeader,
+    pub originalReads: &'a [SAMRecord],
+    pub originalSpan: SimpleInterval,
+    pub originalPaddedSpan: SimpleInterval,
+    pub originalIsActive: bool,
+    /// Preserve forced alleles through assembly for the event genotyper.
+    pub givenAlleles: Vec<Event>,
+    /// Rebind to the original finalized region before computing GVCF flanks.
+    pub trimmingPlan: TrimmingPlan,
     pub assemblyResult: GenotypingAssembly,
     pub fullReferenceWithPadding: Vec<u8>,
     pub paddedReferenceLoc: SimpleInterval,
@@ -266,6 +277,13 @@ impl<'span> RegionPreparation<'span> {
         let reads = splitRecordsBySample(samplesList, self.readsHeader, kept)?;
         Ok(AssembledRegion::Genotype(Box::new(GenotypingInput {
             VCpriors,
+            originalHeader: self.readsHeader,
+            originalReads: &original.reads,
+            originalSpan: self.span.clone(),
+            originalPaddedSpan: original.paddedSpan.clone(),
+            originalIsActive: self.isActive,
+            givenAlleles,
+            trimmingPlan: trim.toPlan(),
             assemblyResult: result,
             fullReferenceWithPadding: untrimmed.fullReferenceWithPadding,
             paddedReferenceLoc: untrimmed.paddedReferenceLoc,

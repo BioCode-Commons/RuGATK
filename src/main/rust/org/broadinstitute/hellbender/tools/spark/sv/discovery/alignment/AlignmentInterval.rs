@@ -37,6 +37,17 @@ fn invalid(message: impl fmt::Display) -> Failure {
     Failure(3, format!("java.lang.IllegalArgumentException: {message}"))
 }
 
+fn opaqueBwaIdentity(alignment: &crate::bwa_mem_alignment::BwaMemAlignment<'_>) -> u32 {
+    use std::{collections::hash_map::RandomState, hash::BuildHasher, sync::OnceLock};
+    static IDENTITIES: OnceLock<RandomState> = OnceLock::new();
+    // Java Object.toString uses a process-specific identity hash, not an
+    // address. Preserve its opaque hexadecimal form without printing a native
+    // pointer. Repeated observations of the same borrowed object are stable.
+    IDENTITIES
+        .get_or_init(RandomState::new)
+        .hash_one(alignment as *const _ as usize) as u32
+}
+
 fn parseInteger(value: &str) -> HtsResult<i32> {
     parseInt(&JStr::from_slice(&value.encode_utf16().collect::<Vec<_>>()))
         .map_err(|_| Failure(3, format!("java.lang.NumberFormatException: For input string: \"{value}\"")))
@@ -55,6 +66,42 @@ fn parseZeroOrPositiveInt(value: &str, defaultValue: i32, errorMessage: &str) ->
 }
 
 impl AlignmentInterval {
+    /// Translate the original zero-based BWA result into a one-based SV
+    /// interval, retaining the assembled-contig direction of its CIGAR.
+    pub fn fromBwaMemAlignment(
+        alignment: &crate::bwa_mem_alignment::BwaMemAlignment<'_>,
+        refNames: &[String],
+        unclippedContigLength: i32,
+    ) -> HtsResult<Self> {
+        let name = usize::try_from(alignment.refId).ok().and_then(|i| refNames.get(i))
+            .ok_or_else(|| Failure(3, format!("java.lang.IndexOutOfBoundsException: Index: {}, Size: {}", alignment.refId, refNames.len())))?;
+        let referenceSpan = SimpleInterval::new(Some(name), alignment.refStart.wrapping_add(1), alignment.refEnd)
+            .map_err(invalid)?;
+        let forwardStrand = alignment.samFlag & 0x10 == 0;
+        let cigar = alignment.cigar.ok_or_else(|| Failure(3, "java.lang.NullPointerException".into()))?;
+        let cigar = Cigar::fromCigarString(cigar).map_err(invalid)?;
+        let cigarAlong5to3DirectionOfContig = if forwardStrand { cigar } else { invertCigar(&cigar) };
+        let hard = cigarAlong5to3DirectionOfContig.getCigarElements().iter()
+            .filter(|e| e.getOperator() == CigarOperator::H)
+            .fold(0i32, |sum, e| sum.wrapping_add(e.getLength()));
+        if cigarAlong5to3DirectionOfContig.getReadLength().wrapping_add(hard) != unclippedContigLength {
+            // BwaMemAlignment has Object.toString in the pinned original.
+            // Its identity suffix cannot be compared across processes.
+            return Err(invalid(format!("contig length provided in constructor and inferred length by computation are different: {unclippedContigLength}\torg.broadinstitute.hellbender.utils.bwa.BwaMemAlignment@{:x}", opaqueBwaIdentity(alignment))));
+        }
+        let (startInAssembledContig, endInAssembledContig) = if forwardStrand {
+            (alignment.seqStart.wrapping_add(1), alignment.seqEnd)
+        } else {
+            (unclippedContigLength.wrapping_sub(alignment.seqEnd).wrapping_add(1), unclippedContigLength.wrapping_sub(alignment.seqStart))
+        };
+        Ok(Self {
+            referenceSpan, startInAssembledContig, endInAssembledContig,
+            cigarAlong5to3DirectionOfContig, forwardStrand,
+            mapQual: alignment.mapQual.max(0), mismatches: alignment.nMismatches,
+            alnScore: alignment.alignerScore, alnModType: AlnModType::NONE,
+        })
+    }
+
     pub fn hashCode(&self) -> i32 {
         self.hashCodeWithOperatorHashes(&[0, 1, 2, 3, 4, 5, 6, 7, 8])
     }
@@ -316,5 +363,51 @@ impl AlignmentInterval {
 impl fmt::Display for AlignmentInterval {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.toSATagString())
+    }
+}
+
+#[cfg(test)]
+mod bwa_conversion_tests {
+    use super::*;
+    use crate::bwa_mem_alignment::BwaMemAlignment;
+    fn alignment() -> BwaMemAlignment<'static> {
+        BwaMemAlignment { samFlag: 0, refId: 0, refStart: 100, refEnd: 110,
+            seqStart: 3, seqEnd: 13, mapQual: 60, nMismatches: 2,
+            alignerScore: 7, suboptimalScore: 0, cigar: Some("3S10M7S"),
+            mdTag: None, xaTag: None, mateRefId: -1, mateRefStart: -1, templateLen: 0 }
+    }
+    #[test]
+    fn single_sequence_forward_bwa_coordinates_and_annotations() {
+        let a = AlignmentInterval::fromBwaMemAlignment(&alignment(), &["chrSynthetic".into()], 20).unwrap();
+        assert_eq!(a.referenceSpan.toString(), "chrSynthetic:101-110");
+        assert_eq!((a.startInAssembledContig, a.endInAssembledContig), (4, 13));
+        assert_eq!(a.cigarAlong5to3DirectionOfContig.toString(), "3S10M7S");
+        assert!(a.forwardStrand);
+        assert_eq!((a.mapQual, a.mismatches, a.alnScore, a.alnModType), (60, 2, 7, AlnModType::NONE));
+    }
+    #[test]
+    fn single_sequence_reverse_hard_clips_keep_unclipped_contig_frame() {
+        let mut raw = alignment();raw.samFlag = 0x10;raw.cigar = Some("2H3S10M7S1H");raw.mapQual = -3;
+        let a = AlignmentInterval::fromBwaMemAlignment(&raw, &["chrSynthetic".into()], 23).unwrap();
+        assert_eq!((a.startInAssembledContig, a.endInAssembledContig), (11, 20));
+        assert_eq!(a.cigarAlong5to3DirectionOfContig.toString(), "1H7S10M3S2H");
+        assert!(!a.forwardStrand);assert_eq!(a.mapQual, 0);
+        assert_eq!(a.referenceSpan.toString(), "chrSynthetic:101-110");
+    }
+    #[test]
+    fn single_sequence_length_disagreement_is_rejected() {
+        let error = AlignmentInterval::fromBwaMemAlignment(&alignment(), &["chrSynthetic".into()], 19).unwrap_err();
+        assert_eq!(error.0, 3);
+        assert!(error.1.starts_with("java.lang.IllegalArgumentException: contig length provided in constructor and inferred length by computation are different: 19\torg.broadinstitute.hellbender.utils.bwa.BwaMemAlignment@"));
+    }
+    #[test]
+    fn single_sequence_error_identity_is_opaque_and_stable() {
+        let raw = alignment();
+        let first = AlignmentInterval::fromBwaMemAlignment(&raw, &["chrSynthetic".into()], 19).unwrap_err();
+        let second = AlignmentInterval::fromBwaMemAlignment(&raw, &["chrSynthetic".into()], 19).unwrap_err();
+        assert_eq!(first.1, second.1);
+        let suffix = first.1.rsplit_once('@').unwrap().1;
+        assert!(!suffix.is_empty() && suffix.len() <= 8);
+        assert_eq!(u32::from_str_radix(suffix, 16).unwrap(), opaqueBwaIdentity(&raw));
     }
 }

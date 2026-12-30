@@ -80,6 +80,13 @@ pub fn getRandomGenerator() -> SharedRandom {
     SharedRandom
 }
 
+/// Borrow the same invocation stream for one bounded reservoir operation.
+/// The lock is released before returning a read or evaluating annotations.
+#[allow(non_snake_case)]
+pub fn withRandomGenerator<T>(f: impl FnOnce(&mut rupicard_jdk::java::util::random::Random) -> T) -> T {
+    f(&mut SharedRandom::stream())
+}
+
 impl SharedRandom {
     fn stream() -> std::sync::MutexGuard<'static, rupicard_jdk::java::util::random::Random> {
         // Keep bounded draws and the cached second Gaussian on the same

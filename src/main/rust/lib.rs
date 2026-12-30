@@ -74,6 +74,8 @@ pub(crate) mod transmitted_singleton;
 #[cfg(feature = "gkl-bgzf")]
 #[path = "org/broadinstitute/hellbender/tools/walkers/annotator/VariantAnnotator.rs"]
 pub(crate) mod variant_annotator;
+#[path = "org/broadinstitute/hellbender/tools/walkers/annotator/VariantOverlapAnnotator.rs"]
+pub(crate) mod variant_overlap_annotator_native;
 #[cfg(feature = "gkl-bgzf")]
 pub use variant_annotator::allele_pseudo_depth;
 #[path = "org/broadinstitute/hellbender/cmdline/argumentcollections/MultiVariantInputArgumentCollection.rs"]
@@ -207,6 +209,12 @@ pub mod structural_variation_discovery_pipeline_spark;
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/discovery/DiscoverVariantsFromContigAlignmentsSAMSpark.rs"]
 pub mod discover_variants_from_contig_alignments_sam_spark;
 #[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/discovery/SvDiscoverFromLocalAssemblyContigAlignmentsSpark.rs"]
+pub mod sv_discover_from_local_assembly;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/discovery/inference/CpxVariantReInterpreterSpark.rs"]
+pub mod cpx_variant_reinterpreter;
+#[cfg(feature = "gkl-bgzf")]
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/utils/SVContext.rs"]
 pub mod sv_context;
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/utils/GATKSVVCFHeaderLines.rs"]
@@ -226,6 +234,10 @@ pub mod cpx_inducing_contig;
 pub mod cpx_canonical;
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/discovery/inference/CpxVariantInterpreter.rs"]
 pub mod cpx_interpreter;
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/discovery/inference/SegmentedCpxVariantSimpleVariantExtractor.rs"]
+pub mod segmented_cpx_extractor;
+#[path = "org/broadinstitute/hellbender/utils/NumberUtils.rs"]
+pub(crate) mod number_utils;
 #[cfg(feature = "gkl-bgzf")]
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/discovery/AnnotatedVariantProducer.rs"]
 pub mod annotated_variant_producer;
@@ -1199,6 +1211,9 @@ pub mod reference_sequence_table;
 mod bwa_mem_index;
 #[cfg(all(feature = "bwa-index", target_os = "linux", target_arch = "x86_64"))]
 pub use bwa_mem_index::aligner as bwa_mem_aligner;
+#[cfg(all(feature = "bwa-index", target_os = "linux", target_arch = "x86_64"))]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/utils/SingleSequenceReferenceAligner.rs"]
+pub mod single_sequence_reference_aligner;
 #[cfg(all(feature = "bwa-index", target_os = "linux", target_arch = "x86_64"))]
 #[path = "org/broadinstitute/hellbender/utils/bwa/BwaMemIndexCache.rs"]
 pub mod bwa_mem_index_cache;
@@ -2471,12 +2486,23 @@ pub mod sv_fine_tuned_alignments;
 pub mod sv_inferred_type;
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/discovery/inference/SimpleChimera.rs"]
 pub mod sv_simple_chimera;
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/discovery/inference/BreakpointComplications.rs"]
+pub mod sv_breakpoint_complications;
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/discovery/inference/BreakpointsInference.rs"]
+pub mod sv_breakpoints_inference;
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/discovery/inference/NovelAdjacencyAndAltHaplotype.rs"]
+pub mod sv_novel_adjacency;
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/discovery/BreakEndVariantType.rs"]
+pub mod sv_break_end_type;
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/discovery/alignment/AlignedContig.rs"]
 pub mod sv_aligned_contig;
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/discovery/inference/ContigChimericAlignmentIterativeInterpreter.rs"]
 pub mod sv_contig_chimeric_alignment_interpreter;
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/discovery/inference/SimpleNovelAdjacencyAndChimericAlignmentEvidence.rs"]
 pub mod sv_chimeric_alignment_evidence;
+#[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/discovery/inference/SimpleNovelAdjacencyInterpreter.rs"]
+pub mod sv_simple_novel_adjacency_interpreter;
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/utils/SVFastqUtils.rs"]
 pub mod sv_fastq_utils;
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/evidence/KSWindowFinder.rs"]
@@ -3094,3 +3120,16 @@ pub mod qnames_for_kmers_finder;
 
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/evidence/KmerCleaner.rs"]
 pub mod kmer_cleaner;
+
+#[path = "org/broadinstitute/hellbender/tools/walkers/haplotypecaller/KMerCounter.rs"]
+pub mod hc_kmer_counter_native;
+#[path = "org/broadinstitute/hellbender/tools/walkers/haplotypecaller/ReadErrorCorrector.rs"]
+pub mod read_error_corrector_native;
+#[path = "org/broadinstitute/hellbender/tools/walkers/haplotypecaller/NearbyKmerErrorCorrector.rs"]
+pub mod nearby_kmer_error_corrector_native;
+
+#[path = "org/broadinstitute/hellbender/tools/walkers/haplotypecaller/PileupReadErrorCorrector.rs"]
+pub mod pileup_read_error_corrector_native;
+
+#[path = "org/broadinstitute/hellbender/tools/walkers/mutect/filtering/FilterMutectCalls.rs"]
+pub mod filter_mutect_calls_native;

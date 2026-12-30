@@ -46,8 +46,8 @@ fn sanityCheckGraph(graph: &SeqGraph, reference: &Haplotype) -> HtsResult<(usize
 }
 
 impl ReadThreadingAssembler {
-    /// Sequence graphs with fixed chain pruning, without read correction or
-    /// homopolymer collapsing. The input reads belong to the finalized region.
+    /// Backward-compatible entry without a read corrector. The input reads
+    /// belong to the finalized region and remain the genotyping input.
     pub fn runLocalAssembly<'a, 'span>(
         &self,
         context: &mut GraphContext,
@@ -57,7 +57,22 @@ impl ReadThreadingAssembler {
         danglingEndSWParameters: Parameters,
         haplotypeToReferenceSWParameters: Parameters,
     ) -> HtsResult<LocalAssembly<'a, 'span>> {
-        let mut prepared = self.prepareLocalAssembly(assemblyRegion, reference)?;
+        self.runLocalAssemblyWithCorrector(context, assemblyRegion, reference, None,
+            header, danglingEndSWParameters, haplotypeToReferenceSWParameters)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn runLocalAssemblyWithCorrector<'a, 'span>(
+        &self,
+        context: &mut GraphContext,
+        assemblyRegion: &'a AssemblyRegionReads<'span>,
+        reference: AssemblyReference,
+        corrector: Option<&mut dyn crate::read_error_corrector_native::ReadErrorCorrector>,
+        header: &SAMFileHeader,
+        danglingEndSWParameters: Parameters,
+        haplotypeToReferenceSWParameters: Parameters,
+    ) -> HtsResult<LocalAssembly<'a, 'span>> {
+        let mut prepared = self.prepareLocalAssemblyWithCorrector(assemblyRegion, reference, corrector)?;
         if !self.generateSeqGraph
             || self.debugGraphTransformations
             || self.debugOutput.is_some()

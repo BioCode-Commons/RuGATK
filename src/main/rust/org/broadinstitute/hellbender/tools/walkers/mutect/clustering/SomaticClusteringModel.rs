@@ -235,6 +235,15 @@ impl SomaticClusteringModel {
         nonSomaticProbabilities: &[f64],
         vc: &VariantContext,
     ) -> HtsResult<()> {
+        self.recordOptional(tumorADs, Some(tumorLogOdds), Some(artifactProbabilities), Some(nonSomaticProbabilities), vc)
+    }
+    /// Nullable adapter preserving the original lazy list access and validation
+    /// order. Existing non-null component callers retain the record API.
+    pub fn recordOptional(
+        &mut self, tumorADs: &mut [i32], tumorLogOdds: Option<&[f64]>,
+        artifactProbabilities: Option<&[f64]>, nonSomaticProbabilities: Option<&[f64]>,
+        vc: &VariantContext,
+    ) -> HtsResult<()> {
         if tumorADs.len() != vc.getAlleles().len() {
             return Err(exception(
                 "java.lang.IllegalArgumentException",
@@ -248,6 +257,10 @@ impl SomaticClusteringModel {
             }
         }
         let total = tumorADs.iter().copied().map(i64::from).sum::<i64>() as i32;
+        let tumorLogOdds = tumorLogOdds.ok_or_else(|| exception(
+            "java.lang.NullPointerException",
+            "Cannot read the array length because \"tumorLogOdds\" is null",
+        ))?;
         for (i, &lod) in tumorLogOdds.iter().enumerate() {
             let get = |array: &[f64]| {
                 array.get(i).copied().ok_or_else(|| {
@@ -273,12 +286,18 @@ impl SomaticClusteringModel {
             {
                 continue;
             }
-            let artifact = get(artifactProbabilities)?;
+            let artifact = get(artifactProbabilities.ok_or_else(|| exception(
+                "java.lang.NullPointerException",
+                "Cannot invoke \"java.util.List.get(int)\" because \"artifactProbabilities\" is null",
+            ))?)?;
             if artifact > OBVIOUS_ARTIFACT_PROBABILITY_THRESHOLD {
                 self.obviousArtifactCount = self.obviousArtifactCount.wrapping_add(1);
                 continue;
             }
-            let nonSomatic = get(nonSomaticProbabilities)?;
+            let nonSomatic = get(nonSomaticProbabilities.ok_or_else(|| exception(
+                "java.lang.NullPointerException",
+                "Cannot invoke \"java.util.List.get(int)\" because \"nonSomaticProbabilities\" is null",
+            ))?)?;
             if nonSomatic > OBVIOUS_ARTIFACT_PROBABILITY_THRESHOLD {
                 continue;
             }

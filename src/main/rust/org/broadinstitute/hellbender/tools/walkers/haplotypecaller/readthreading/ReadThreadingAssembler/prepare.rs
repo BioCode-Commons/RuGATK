@@ -9,17 +9,19 @@ use crate::{
     haplotype_native::Haplotype,
     queryname_sam::{exception, sam_error},
     read_clipper_native::ReadClipper,
+    read_error_corrector_native::{CorrectedRead, ReadErrorCorrector},
     simple_interval::SimpleInterval,
 };
 use ruhtsjdk::htsjdk::samtools::{CigarOperator, SAMRecord};
 use std::ops::Deref;
 
 /// SAMRecord has inline caches and is large. Keep the common, unmodified
-/// case to a single borrowed pointer plus the discriminant. Only clipped
-/// records require storage owned by the threading input.
+/// case to a single borrowed pointer plus the discriminant. Corrected or
+/// clipped records use storage owned only by the threading input.
 pub enum ThreadingRead<'a> {
     Original(&'a SAMRecord),
     HardClipped(Box<SAMRecord>),
+    Corrected(Box<SAMRecord>),
 }
 
 impl Deref for ThreadingRead<'_> {
@@ -28,7 +30,7 @@ impl Deref for ThreadingRead<'_> {
     fn deref(&self) -> &Self::Target {
         match self {
             Self::Original(record) => record,
-            Self::HardClipped(record) => record.as_ref(),
+            Self::HardClipped(record) | Self::Corrected(record) => record.as_ref(),
         }
     }
 }
@@ -136,6 +138,15 @@ impl ReadThreadingAssembler {
         assemblyRegion: &'a AssemblyRegionReads<'span>,
         reference: AssemblyReference,
     ) -> HtsResult<LocalAssemblyInput<'a, 'span>> {
+        self.prepareLocalAssemblyWithCorrector(assemblyRegion, reference, None)
+    }
+
+    pub fn prepareLocalAssemblyWithCorrector<'a, 'span>(
+        &self,
+        assemblyRegion: &'a AssemblyRegionReads<'span>,
+        reference: AssemblyReference,
+        corrector: Option<&mut dyn ReadErrorCorrector>,
+    ) -> HtsResult<LocalAssemblyInput<'a, 'span>> {
         if reference.fullReferenceWithPadding.len() != reference.paddedReferenceLoc.size() as usize
         {
             return Err(exception(
@@ -149,28 +160,85 @@ impl ReadThreadingAssembler {
                 "Pruning factor cannot be negative",
             ));
         }
-        let mut correctedReads = Vec::with_capacity(assemblyRegion.reads.len());
-        for original in &assemblyRegion.reads {
-            let read = if original.getReadLength() != 0
-                && original
-                    .getCigar()
-                    .map_err(sam_error)?
-                    .getCigarElements()
-                    .iter()
-                    .any(|e| e.getOperator() == CigarOperator::S)
-            {
-                let mut copy = Box::new(original.clone());
-                ReadClipper::hardClipSoftClippedBases(&mut copy)?;
-                ThreadingRead::HardClipped(copy)
+        let corrected = if let Some(corrector) = corrector {
+            corrector.correctReads(&assemblyRegion.reads)?
+        } else {
+            assemblyRegion.reads.iter().map(CorrectedRead::Original).collect()
+        };
+        let mut correctedReads = Vec::with_capacity(corrected.len());
+        for read in corrected {
+            let needsClip = read.getReadLength() != 0 && read.getCigar().map_err(sam_error)?
+                .getCigarElements().iter().any(|e| e.getOperator() == CigarOperator::S);
+            let threaded = if needsClip {
+                let mut owned = match read {
+                    CorrectedRead::Original(original) => Box::new(original.clone()),
+                    CorrectedRead::Changed(owned) => owned,
+                };
+                ReadClipper::hardClipSoftClippedBases(&mut owned)?;
+                ThreadingRead::HardClipped(owned)
             } else {
-                ThreadingRead::Original(original)
+                match read {
+                    CorrectedRead::Original(original) => ThreadingRead::Original(original),
+                    CorrectedRead::Changed(owned) => ThreadingRead::Corrected(owned),
+                }
             };
-            correctedReads.push(read);
+            correctedReads.push(threaded);
         }
         let resultSet = self.generateEmptyLLocalAssemblyResult(assemblyRegion, reference);
         Ok(LocalAssemblyInput {
             resultSet,
             correctedReads,
         })
+    }
+}
+
+#[cfg(test)]
+mod correction_ownership_tests {
+    use super::*;
+    use crate::{nearby_kmer_error_corrector_native::NearbyKmerErrorCorrector,
+        read_threading_assembler_argument_collection::ReadThreadingAssemblerArgumentCollection};
+    use ruhtsjdk::htsjdk::samtools::{SAMFileHeader, SAMSequenceRecord};
+    use std::sync::Arc;
+
+    fn read(header: &Arc<SAMFileHeader>, name: &str, bases: &[u8], cigar: &str) -> SAMRecord {
+        let mut record = SAMRecord::new(header.clone());
+        record.setReadName(Some(name)); record.setReadBases(bases.to_vec());
+        record.setBaseQualities(vec![20; bases.len()]); record.setReferenceName("chrSynthetic").unwrap();
+        record.setAlignmentStart(1); record.setCigarString(cigar); record
+    }
+    fn reference(span: &SimpleInterval) -> AssemblyReference {
+        AssemblyReference { fullReferenceWithPadding: b"ACGTACGT".to_vec(),
+            paddedReferenceLoc: span.clone(), refHaplotype: Haplotype::new(b"ACGTACGT",true).unwrap() }
+    }
+    #[test]
+    fn hc_corrected_threading_keeps_genotyping_reads_unchanged() {
+        let span=SimpleInterval::new(Some("chrSynthetic"),1,8).unwrap();
+        let mut header=SAMFileHeader::new();header.addSequence(SAMSequenceRecord::new("chrSynthetic",1000).unwrap()).unwrap();let header=Arc::new(header);
+        let reads=vec![read(&header,"solid1",b"ACG","3M"),read(&header,"solid2",b"ACG","3M"),read(&header,"solid3",b"ACG","3M"),read(&header,"error",b"ATG","3M")];
+        let before:Vec<_>=reads.iter().map(|r|r.getSAMString().unwrap()).collect();
+        let region=AssemblyRegionReads { paddedSpan:&span,reads,hardClippedPileupReads:vec![],finalized:true };
+        let mut corrector=NearbyKmerErrorCorrector::new(3,6,3,false,b"ACGTACGT").unwrap();corrector.addReadsToKmers(&region.reads).unwrap();
+        let assembler=ReadThreadingAssembler::new(&ReadThreadingAssemblerArgumentCollection::default(),2,false,false,|_|{}).unwrap();
+        let prepared=assembler.prepareLocalAssemblyWithCorrector(&region,reference(&span),Some(&mut corrector)).unwrap();
+        assert!(std::ptr::eq(prepared.resultSet.regionForGenotyping,&region));
+        assert_eq!(prepared.correctedReads[3].getReadBases().unwrap(),b"ACG");
+        assert_eq!(prepared.correctedReads[3].getBaseQualities().unwrap(),&[20,30,20]);
+        assert!(matches!(prepared.correctedReads[3],ThreadingRead::Corrected(_)));
+        assert!(!prepared.correctedReads[3].is_clipped());
+        assert_eq!(region.reads.iter().map(|r|r.getSAMString().unwrap()).collect::<Vec<_>>(),before);
+    }
+    #[test]
+    fn hc_read_correction_precedes_threading_soft_clip_removal() {
+        let span=SimpleInterval::new(Some("chrSynthetic"),1,8).unwrap();
+        let mut header=SAMFileHeader::new();header.addSequence(SAMSequenceRecord::new("chrSynthetic",1000).unwrap()).unwrap();let header=Arc::new(header);
+        let original=read(&header,"soft",b"TACGT","1S3M1S");let before=original.getSAMString().unwrap();
+        let region=AssemblyRegionReads {paddedSpan:&span,reads:vec![original],hardClippedPileupReads:vec![],finalized:true};
+        let mut corrector=NearbyKmerErrorCorrector::new(3,6,20,false,b"ACGTACGT").unwrap();
+        let assembler=ReadThreadingAssembler::new(&ReadThreadingAssemblerArgumentCollection::default(),2,false,false,|_|{}).unwrap();
+        let prepared=assembler.prepareLocalAssemblyWithCorrector(&region,reference(&span),Some(&mut corrector)).unwrap();
+        assert_eq!(corrector.readErrorCorrectionStats.numBasesCorrected,5);
+        assert_eq!(prepared.correctedReads[0].getReadBases().unwrap(),b"ACG");
+        assert!(prepared.correctedReads[0].is_clipped());
+        assert_eq!(region.reads[0].getSAMString().unwrap(),before);
     }
 }

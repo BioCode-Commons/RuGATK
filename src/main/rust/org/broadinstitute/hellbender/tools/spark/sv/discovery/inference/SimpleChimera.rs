@@ -14,7 +14,7 @@ use std::{cmp::Ordering, fmt};
 const SPLIT_PAIR_MIN_ALIGNMENT_LENGTH: i32 = 30;
 const SPLIT_PAIR_MIN_ALIGNMENT_MQ: i32 = 20;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SimpleChimera {
     pub sourceContigName: String,
     pub regionWithLowerCoordOnContig: AlignmentInterval,
@@ -37,6 +37,25 @@ fn compareContigs(first: &SimpleInterval, second: &SimpleInterval, dict: &SAMSeq
 }
 
 impl SimpleChimera {
+    pub fn hashCodeWithOperatorHashes(&self, hashes: &[i32; 9]) -> i32 {
+        use rupicard_jdk::java::lang::j_str::JStr;
+        let step = |a: i32, b: i32| a.wrapping_mul(31).wrapping_add(b);
+        let string = |s: &str| JStr::from(s).hashCode();
+        let list = self.insertionMappings.iter().fold(1, |h, s| step(h, string(s)));
+        [
+            self.regionWithLowerCoordOnContig.hashCodeWithOperatorHashes(hashes),
+            self.regionWithHigherCoordOnContig.hashCodeWithOperatorHashes(hashes),
+            self.strandSwitch as i32,
+            i32::from(self.isForwardStrandRepresentation),
+            list,
+            string(&self.goodNonCanonicalMappingSATag),
+        ].into_iter().fold(string(&self.sourceContigName), step)
+    }
+
+    pub fn hashCode(&self) -> i32 {
+        self.hashCodeWithOperatorHashes(&[0, 1, 2, 3, 4, 5, 6, 7, 8])
+    }
+
     pub fn new(
         regionWithLowerCoordOnContig: AlignmentInterval,
         regionWithHigherCoordOnContig: AlignmentInterval,

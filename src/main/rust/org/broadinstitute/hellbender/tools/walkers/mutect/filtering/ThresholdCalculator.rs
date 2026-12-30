@@ -10,7 +10,7 @@ pub enum Strategy {
 }
 
 pub struct ThresholdCalculator {
-    strategy: Strategy,
+    strategy: Option<Strategy>,
     maxFalseDiscoveryRate: f64,
     fScoreBeta: f64,
     threshold: f64,
@@ -48,6 +48,14 @@ impl ThresholdCalculator {
         maxFalseDiscoveryRate: f64,
         fScoreBeta: f64,
     ) -> Self {
+        Self::newNullable(Some(strategy), initialThreshold, maxFalseDiscoveryRate, fScoreBeta)
+    }
+    /// Barclay permits an explicitly cleared enum. Preserve the original
+    /// failure when relearning first dereferences it, after model updates.
+    pub fn newNullable(
+        strategy: Option<Strategy>, initialThreshold: f64,
+        maxFalseDiscoveryRate: f64, fScoreBeta: f64,
+    ) -> Self {
         Self {
             strategy,
             threshold: initialThreshold,
@@ -66,7 +74,10 @@ impl ThresholdCalculator {
         self.threshold
     }
     pub fn relearnThresholdAndClearAcumulatedProbabilities(&mut self) -> HtsResult<()> {
-        match self.strategy {
+        match self.strategy.ok_or_else(|| exception(
+            "java.lang.NullPointerException",
+            "Cannot invoke \"org.broadinstitute.hellbender.tools.walkers.mutect.filtering.ThresholdCalculator$Strategy.ordinal()\" because \"this.strategy\" is null",
+        ))? {
             Strategy::CONSTANT => {}
             Strategy::FALSE_DISCOVERY_RATE => {
                 self.threshold = Self::calculateThresholdBasedOnFalseDiscoveryRate(

@@ -14,11 +14,16 @@ use crate::{
 use ruhtsjdk::htsjdk::variant::variantcontext::VariantContext;
 pub struct TumorEvidenceFilter<'a> {
     engine: &'a Mutect2FilteringEngine,
-    model: &'a SomaticClusteringModel,
+    model: crate::mutect2_filtering_engine_native::ModelSource<'a>,
 }
 impl<'a> TumorEvidenceFilter<'a> {
     pub fn new(engine: &'a Mutect2FilteringEngine, model: &'a SomaticClusteringModel) -> Self {
-        Self { engine, model }
+        Self { engine, model: crate::mutect2_filtering_engine_native::ModelSource::Borrowed(model) }
+    }
+}
+impl<'a> TumorEvidenceFilter<'a> {
+    pub fn withLearningModel(engine: &'a Mutect2FilteringEngine, model: &'a std::cell::RefCell<SomaticClusteringModel>) -> Self {
+        Self { engine, model: crate::mutect2_filtering_engine_native::ModelSource::Learning(model) }
     }
 }
 impl Mutect2Filter for TumorEvidenceFilter<'_> {

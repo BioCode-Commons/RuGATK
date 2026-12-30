@@ -23,7 +23,7 @@ pub struct PolymeraseSlippageFilter<'a> {
     minSlippageLength: i32,
     slippageRate: f64,
     engine: &'a Engine,
-    model: &'a Model,
+    model: crate::mutect2_filtering_engine_native::ModelSource<'a>,
 }
 impl<'a> PolymeraseSlippageFilter<'a> {
     pub fn new(
@@ -36,8 +36,16 @@ impl<'a> PolymeraseSlippageFilter<'a> {
             minSlippageLength,
             slippageRate,
             engine,
-            model,
+            model: crate::mutect2_filtering_engine_native::ModelSource::Borrowed(model),
         }
+    }
+}
+
+impl<'a> PolymeraseSlippageFilter<'a> {
+    pub fn withLearningModel(minSlippageLength: i32, slippageRate: f64,
+        engine: &'a Engine, model: &'a std::cell::RefCell<Model>) -> Self {
+        Self { minSlippageLength, slippageRate, engine,
+            model: crate::mutect2_filtering_engine_native::ModelSource::Learning(model) }
     }
 }
 

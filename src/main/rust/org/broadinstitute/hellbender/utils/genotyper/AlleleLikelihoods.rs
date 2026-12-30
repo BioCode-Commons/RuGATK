@@ -510,9 +510,9 @@ impl MarginalizedReads<'_> {
     /// HC supplies evidence in sample order, with each ID referring to the
     /// full read slice for this sample. Only a nonempty addition causes Java
     /// to resolve the active reads' hash codes and equality.
-    pub fn addEvidence(
+    pub fn addEvidence<R: std::borrow::Borrow<SAMRecord>>(
         &mut self,
-        reads: &[SAMRecord],
+        reads: &[R],
         newSampleEvidence: &[usize],
         initialLikelihood: f64,
     ) -> HtsResult<()> {
@@ -530,9 +530,9 @@ impl MarginalizedReads<'_> {
         Ok(())
     }
 
-    fn appendEvidence(
+    fn appendEvidence<R: std::borrow::Borrow<SAMRecord>>(
         &mut self,
-        reads: &[SAMRecord],
+        reads: &[R],
         newSampleEvidence: &[usize],
     ) -> HtsResult<()> {
         let oldEvidenceCount = self.evidence.len();
@@ -542,7 +542,7 @@ impl MarginalizedReads<'_> {
         let mut head = HashMap::<i32, usize>::with_capacity(capacity);
         let mut previous = Vec::with_capacity(capacity);
         let readAt = |id: usize| {
-            reads.get(id).ok_or_else(|| {
+            reads.get(id).map(|read| read.borrow()).ok_or_else(|| {
                 crate::failure::Failure(3, "Missing read for sample likelihood".into())
             })
         };

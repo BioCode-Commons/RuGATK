@@ -156,7 +156,8 @@ pub use caller_arguments::{ActiveRegionArguments, HeaderArguments, Initializatio
 
 #[path = "HaplotypeCaller.rs"]
 mod caller;
-pub use caller::{getStandardHaplotypeCallerAnnotationGroups, standardAnnotationDescriptions};
+pub use caller::{getStandardHaplotypeCallerAnnotationGroups, standardAnnotationDescriptions,
+    standardCallAnnotations, OrdinaryAnnotationSelection};
 
 #[path = "HaplotypeCallerEngine/header.rs"]
 mod header;
@@ -173,3 +174,29 @@ pub use activity::{ActiveRegionEvaluationGenotyper, SampleLikelihoods};
 #[path = "HaplotypeCallerEngine/evaluator.rs"]
 mod evaluator;
 pub use evaluator::{ActivityAlleles, HaplotypeCallerActivityEvaluator};
+
+#[path = "HaplotypeCallerEngine/genotype.rs"]
+mod genotype;
+pub use genotype::GenotypedCalls;
+
+#[path = "HaplotypeCallerEngine/confidence.rs"]
+mod confidence;
+pub use confidence::OrdinaryReferenceConfidenceOptions;
+
+#[path = "HaplotypeCallerEngine/writer.rs"]
+mod writer;
+pub use writer::{defaultGQBands, HaplotypeCallerWriter};
+
+#[path = "HaplotypeCallerEngine/driver.rs"]
+mod driver;
+pub use driver::runOrdinary;
+pub(crate) use driver::run_cli_os;
+#[cfg(feature = "gkl-bgzf")]
+pub(crate) use driver::run_ramped_cli_os;
+
+/// Format parser and user errors with the same status and decoration as
+/// the other native variant walkers. Keep the fallible library entry separate.
+#[allow(non_snake_case)]
+pub fn runOrdinaryCli(args: &[String]) -> std::process::ExitCode {
+    crate::variant_walker::native::report(runOrdinary(args))
+}

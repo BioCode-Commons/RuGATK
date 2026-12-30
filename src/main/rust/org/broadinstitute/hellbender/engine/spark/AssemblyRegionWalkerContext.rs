@@ -1,7 +1,7 @@
 //! Reference and feature lookups are relative to the padded span.
 #![allow(non_snake_case)]
 use crate::{
-    assembly_region::AssemblyRegionWithReads, assembly_region_evaluator::FeatureContext,
+    assembly_region::ReadBackedAssemblyRegion, assembly_region_evaluator::FeatureContext,
     failure::HtsResult, reference_context_native::ReferenceContext,
     simple_interval::SimpleInterval,
 };
@@ -21,14 +21,16 @@ impl PaddedReferenceContext<'_> {
         }
     }
 }
-pub struct AssemblyRegionWalkerContext<'a, 'r, F> {
-    assemblyRegion: AssemblyRegionWithReads<'a>,
+pub type AssemblyRegionWalkerContext<'a, 'r, F> = ReadBackedAssemblyRegionWalkerContext<'r, F, &'a ruhtsjdk::htsjdk::samtools::SAMRecord>;
+
+pub struct ReadBackedAssemblyRegionWalkerContext<'r, F, R> {
+    assemblyRegion: ReadBackedAssemblyRegion<R>,
     referenceContext: Option<&'r mut ReferenceContext>,
     featureContext: Option<&'r mut F>,
 }
-impl<'a, 'r, F> AssemblyRegionWalkerContext<'a, 'r, F> {
+impl<'r, F, R: std::borrow::Borrow<ruhtsjdk::htsjdk::samtools::SAMRecord>> ReadBackedAssemblyRegionWalkerContext<'r, F, R> {
     pub fn new(
-        assemblyRegion: AssemblyRegionWithReads<'a>,
+        assemblyRegion: ReadBackedAssemblyRegion<R>,
         referenceContext: Option<&'r mut ReferenceContext>,
         featureContext: Option<&'r mut F>,
     ) -> Self {
@@ -38,7 +40,7 @@ impl<'a, 'r, F> AssemblyRegionWalkerContext<'a, 'r, F> {
             featureContext,
         }
     }
-    pub fn getAssemblyRegion(&self) -> &AssemblyRegionWithReads<'a> {
+    pub fn getAssemblyRegion(&self) -> &ReadBackedAssemblyRegion<R> {
         &self.assemblyRegion
     }
     pub fn getReferenceContext(&mut self) -> PaddedReferenceContext<'_> {

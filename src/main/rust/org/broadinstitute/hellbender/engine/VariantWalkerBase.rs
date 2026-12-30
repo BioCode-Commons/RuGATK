@@ -95,7 +95,7 @@ pub(crate) fn getCommandLine(
     let mut defaults = Vec::new();
     // MultiVariantWalker declares variant before the VariantWalkerBase
     // output interval mode. Preserve the ordering of both explicit options.
-    let outputMode = (tool == "FilterAlignmentArtifacts")
+    let outputMode = matches!(tool, "FilterAlignmentArtifacts" | "FilterMutectCalls")
         .then_some(("variant-output-filtering", None));
     for (name, default) in options.iter().copied().chain([("variant", None)]).chain(outputMode) {
         if !args.has(name) {
@@ -188,7 +188,10 @@ pub(crate) fn getCommandLine(
                     let path = HtsPath::new(value).map_err(user)?;
                     command.push_str(path.getURIPath().unwrap_or(value));
                 }
-                "snp-calibration-sensitivity-threshold" | "indel-calibration-sensitivity-threshold"
+                "f-score-beta" | "false-discovery-rate" | "initial-threshold" | "max-n-ratio"
+                | "min-allele-fraction" | "contamination-estimate" | "log-snv-prior" | "log-indel-prior"
+                | "log-artifact-prior" | "normal-p-value-threshold" | "pcr-slippage-rate"
+                | "snp-calibration-sensitivity-threshold" | "indel-calibration-sensitivity-threshold"
                 | "snp-tranche" | "indel-tranche" | "max-germline-probability" | "truth-sensitivity-filter-level" | "lod-score-cutoff"
                 | "standard-deviation-threshold" | "shrinkage" | "dirichlet" | "prior-counts" | "bad-lod-score-cutoff"
                 | "mq-jitter" | "target-titv" | "truth-sensitivity-tranche" | "vqslod-tranche"
@@ -202,7 +205,11 @@ pub(crate) fn getCommandLine(
                         .map_err(|e| Failure(1, e.to_string()))?;
                     command.push_str(&double::toString(number));
                 }
-                "max-gaussians" | "max-negative-gaussians" | "max-iterations" | "k-means-iterations"
+                "max-events-in-region" | "max-events-in-haplotype" | "max-alt-allele-count"
+                | "unique-alt-read-count" | "min-median-mapping-quality" | "min-median-base-quality"
+                | "max-median-fragment-length-difference" | "min-median-read-position" | "min-reads-per-strand"
+                | "min-slippage-length" | "distance-on-haplotype" | "long-indel-length"
+                | "max-gaussians" | "max-negative-gaussians" | "max-iterations" | "k-means-iterations"
                 | "maximum-training-variants" | "minimum-bad-variants" | "mq-cap-for-logit-jitter-transform"
                 | "sample-every-Nth-variant" | "replicate" | "max-attempts"
                 | "min-indel-spacing" | "cluster-size" | "cluster-window-size" | "mask-extension"

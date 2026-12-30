@@ -308,10 +308,13 @@ impl<'a> BwaMemAligner<'a> {
         }
         let mut capacity = 4usize;
         for &s in sequences {
-            if s.is_empty() || !s.is_ascii() || s.contains(&0) {
+            // The pinned BWA codec represents an empty read by its terminating
+            // NUL alone. Pass it through the real backend, which emits the
+            // unmapped alignment and preserves its position in mixed batches.
+            if !s.is_ascii() || s.contains(&0) {
                 return Err(Failure(
                     69,
-                    "BWA expects nonempty ASCII sequences without embedded NUL bytes".into(),
+                    "BWA expects ASCII sequences without embedded NUL bytes".into(),
                 ));
             }
             capacity = capacity

@@ -20,7 +20,7 @@ use ruhtsjdk::htsjdk::{
     samtools::{SAMFileHeader, SAMRecord},
     variant::variantcontext::VariantContext,
 };
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 
 /// A read likelihood projection for one sample. The evidence in this
 /// region has already been realigned to haplotypes, unlike the reads that
@@ -56,12 +56,12 @@ pub fn containsCalls(calls: &[VariantContext]) -> HtsResult<bool> {
 /// Called after containsCalls returned true. Without any called genotypes
 /// HC runs referenceModelForNoVariation on the original, untrimmed region
 /// instead, independently of the trimmed variant span.
-pub fn referenceModelForCalledRegion<'v>(
+pub fn referenceModelForCalledRegion<'v, R: Borrow<SAMRecord>>(
     model: &mut ReferenceConfidenceModel,
     snps: &mut RefVsAnyModel,
     referenceReader: &mut ReferenceContext,
     trimmingResult: &TrimmingResult<'_, '_>,
-    input: GenotypedRegion<'_, 'v>,
+    input: GenotypedRegion<'_, 'v, R>,
     mappingQualityThreshold: i32,
     keepRG: Option<&str>,
 ) -> Result<Vec<Cow<'v, VariantContext>>, ConfidenceError> {

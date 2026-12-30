@@ -29,7 +29,7 @@ pub struct ContaminationFilter<'a> {
     contaminationBySample: HashMap<String, f64>,
     defaultContamination: f64,
     engine: &'a Engine,
-    model: &'a Model,
+    model: crate::mutect2_filtering_engine_native::ModelSource<'a>,
 }
 impl<'a> ContaminationFilter<'a> {
     pub fn new(
@@ -38,6 +38,16 @@ impl<'a> ContaminationFilter<'a> {
         engine: &'a Engine,
         model: &'a Model,
     ) -> HtsResult<Self> {
+        Self::withModel(tables, defaultContamination, engine,
+            crate::mutect2_filtering_engine_native::ModelSource::Borrowed(model))
+    }
+    pub fn withLearningModel(tables: &[PathBuf], defaultContamination: f64,
+        engine: &'a Engine, model: &'a std::cell::RefCell<Model>) -> HtsResult<Self> {
+        Self::withModel(tables, defaultContamination, engine,
+            crate::mutect2_filtering_engine_native::ModelSource::Learning(model))
+    }
+    fn withModel(tables: &[PathBuf], defaultContamination: f64, engine: &'a Engine,
+        model: crate::mutect2_filtering_engine_native::ModelSource<'a>) -> HtsResult<Self> {
         let mut by_sample = HashMap::new();
         for path in tables {
             let (sample, value, _) = contamination_record_native::readFromFile(path)?

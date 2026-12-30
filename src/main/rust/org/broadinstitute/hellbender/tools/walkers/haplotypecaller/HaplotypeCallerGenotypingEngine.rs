@@ -473,10 +473,10 @@ fn composeReadQualifiesForGenotypingPredicate(
 /// The caller keeps the expanded overlap as variantCallingSubsetUsed.
 /// Each read slice is indexed by the corresponding sample's original IDs.
 /// Project all samples before any changes to their shared filtered lists.
-pub fn marginalizeForGenotyping<'a>(
+pub fn marginalizeForGenotyping<'a, R: std::borrow::Borrow<SAMRecord>>(
     source: &'a mut [SampleEvidenceLikelihoods],
     map: &AlleleIndexMap,
-    reads: &[&[SAMRecord]],
+    reads: &[&[R]],
     variantCallingRelevantOverlap: &SimpleInterval,
     applyBQD: bool,
     applyFRD: bool,
@@ -498,7 +498,7 @@ pub fn marginalizeForGenotyping<'a>(
             let read = group.get(id).ok_or_else(|| {
                 crate::failure::Failure(3, "Missing read for sample likelihood".into())
             })?;
-            qualifies(read, variantCallingRelevantOverlap)
+            qualifies(read.borrow(), variantCallingRelevantOverlap)
         })?;
     }
     Ok(projected)
@@ -508,11 +508,11 @@ pub fn marginalizeForGenotyping<'a>(
 /// list is the mapper's key order, with the optional <NON_REF> row added by
 /// the caller. Reads and pre-genotyping exclusions use the same per-sample
 /// indices as marginalizeForGenotyping, in the likelihoods' sample order.
-pub fn prepareReadAlleleLikelihoodsForAnnotation<'a>(
+pub fn prepareReadAlleleLikelihoodsForAnnotation<'a, R: std::borrow::Borrow<SAMRecord>>(
     mut samples: Vec<MarginalizedReads<'a>>,
     mut alleles: Vec<Allele>,
     alleleMapper: &AlleleIndexMap,
-    reads: &[&[SAMRecord]],
+    reads: &[&[R]],
     perSampleFilteredReadList: &[&[usize]],
     callAlleles: &[Allele],
     relevantReadsOverlap: &SimpleInterval,
@@ -550,7 +550,7 @@ pub fn prepareReadAlleleLikelihoodsForAnnotation<'a>(
                 let read = group.get(id).ok_or_else(|| {
                     crate::failure::Failure(3, "Missing read for sample likelihood".into())
                 })?;
-                overlaps(read, relevantReadsOverlap)
+                overlaps(read.borrow(), relevantReadsOverlap)
             })?;
         }
         if emitReferenceConfidence {
@@ -568,8 +568,8 @@ pub fn prepareReadAlleleLikelihoodsForAnnotation<'a>(
     Ok((alleles, samples))
 }
 
-fn overlappingFilteredReads(
-    reads: &[&[SAMRecord]],
+fn overlappingFilteredReads<R: std::borrow::Borrow<SAMRecord>>(
+    reads: &[&[R]],
     perSampleFilteredReadList: &[&[usize]],
     loc: &SimpleInterval,
 ) -> HtsResult<Vec<(usize, Vec<usize>)>> {
@@ -581,7 +581,7 @@ fn overlappingFilteredReads(
             let read = reads[s].get(id).ok_or_else(|| {
                 crate::failure::Failure(3, "Missing read for sample likelihood".into())
             })?;
-            if overlaps(read, loc)? {
+            if overlaps(read.borrow(), loc)? {
                 newList.push(id);
             }
         }
@@ -764,6 +764,11 @@ pub fn makeAnnotatedCall(
 
 /// Complete the post-genotyping part of assignGenotypeLikelihoods for
 /// standard read-based annotations. The returned calls are VCF-bound.
-/// Fragment, pedigree, overlap, and BAM-out annotations are separate paths.
+/// Native overlap annotations run before reverse trimming. Fragment,
+/// pedigree and BAM-output annotations require their separate paths.
 #[path = "HaplotypeCallerGenotypingEngine/annotations.rs"]
 pub mod annotations;
+
+/// Ordered ordinary HC event coordination, retaining real read/haplotype identity.
+#[path = "HaplotypeCallerGenotypingEngine/call_events.rs"]
+pub mod call_events;

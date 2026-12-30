@@ -72,9 +72,11 @@ impl<'a> ErrorProbabilities<'a> {
             return Err(dimensionError());
         }
         let mut combined = vec![1.; width];
-        // The current filters are binary, for which type iteration order is
-        // immaterial. Three distinct non-binary probabilities would require
-        // the running JVM's enum-key HashMap iteration order.
+        // Preserve deterministic first-filter category order. The original
+        // reduces a JVM enum-key HashMap whose iteration order can vary with
+        // runtime initialization. Three learned non-binary categories can
+        // therefore differ in the final bits; this known parity gap is tracked
+        // separately and must not be hidden with rounding or input-specific order.
         for (_, values) in &groups {
             for (total, p) in combined.iter_mut().zip(values) {
                 *total *= 1. - p;

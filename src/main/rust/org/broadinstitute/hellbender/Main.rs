@@ -35,7 +35,7 @@ const VERSION_LINES: [&str; 3] = [
 ];
 
 #[allow(non_snake_case)]
-fn printVersionInfo() {
+pub(crate) fn printVersionInfo() {
     for line in VERSION_LINES {
         println!("{line}");
     }
@@ -58,6 +58,7 @@ pub(crate) enum ToolUsage {
     PathSeqBuildKmers,
     FindBadGenomicKmersSpark,
     PathSeqScoreSpark,
+    FilterMutectCalls,
     FastaReferenceMaker,
     CountVariants,
     SplitIntervals,
@@ -298,6 +299,10 @@ impl ToolUsage {
                 env!("CARGO_MANIFEST_DIR"),
                 "/src/main/resources/org/broadinstitute/hellbender/tools/genomicsdb/GenomicsDBImport.usage.txt"
             )),
+            Self::FilterMutectCalls => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/main/resources/org/broadinstitute/hellbender/tools/walkers/mutect/filtering/FilterMutectCalls.usage.txt"
+            )),
             Self::GenotypeGVCFs => include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/src/main/resources/org/broadinstitute/hellbender/tools/walkers/GenotypeGVCFs.usage.txt"
@@ -497,7 +502,7 @@ impl ToolUsage {
             | Self::VCFComparator | Self::CountReads | Self::CountBases
             | Self::CountReadsSpark | Self::CountBasesSpark | Self::FlagStatSpark
             | Self::FlagStat | Self::PrintReads | Self::PrintReadsHeader | Self::GetSampleName | Self::SplitReads
-            | Self::CountBasesInReference | Self::CountVariants | Self::SplitIntervals | Self::VariantsToTable
+            | Self::CountBasesInReference | Self::CountVariants | Self::SplitIntervals | Self::VariantsToTable | Self::FilterMutectCalls
             | Self::CompareReferences | Self::CheckReferenceCompatibility | Self::FastaReferenceMaker)
             || self.file_help_operands()
         {
@@ -932,7 +937,7 @@ pub fn mainEntry() -> ExitCode {
             };
             return crate::picard_command_line_program_executor::instanceMain(name, argv.into_iter().skip(1));
         }
-        if !TOOLS.iter().any(|info| info.name == tool) {
+        let Some(entry) = TOOLS.iter().find(|info| info.name == tool) else {
             if usage::knownProgram(tool) {
                 eprintln!("{tool} is not available in the JVM-free build");
                 return ExitCode::from(69);
@@ -947,6 +952,11 @@ pub fn mainEntry() -> ExitCode {
                 Err(error) => error,
             };
             return crate::variant_walker::native::report(Err(error));
+        };
+        if let Some(reason) = entry.help_only {
+            return crate::variant_walker::native::report(
+                usage::component_request(entry, args, reason),
+            );
         }
         if let Some(result) = toolHelp(tool, args) {
             return crate::variant_walker::native::report(result);
@@ -957,6 +967,7 @@ pub fn mainEntry() -> ExitCode {
         match tool {
             #[cfg(all(feature = "bwa-index", feature = "gkl-bgzf", target_os = "linux", target_arch = "x86_64"))]
             "FilterAlignmentArtifacts" => return crate::filter_alignment_artifacts::run_os(args),
+            "FilterMutectCalls" => return crate::filter_mutect_calls_native::run_os(args),
             "AnnotateIntervals" => return crate::annotate_intervals::run_os(args),
             "PreprocessIntervals" => return crate::preprocess_intervals::run_os(args),
             "ApplyVQSR" => return crate::apply_vqsr::run_os(args),
@@ -1057,6 +1068,14 @@ pub fn mainEntry() -> ExitCode {
             #[cfg(feature = "preview-cloud-tools")]
             "FuncotatorDataSourceDownloader" => return crate::funcotator_data_source_downloader::run_os(args),
             "CollectAllelicCountsSpark" => return crate::collect_allelic_counts_spark::run_os(args),
+            #[cfg(feature = "gkl-bgzf")]
+            "DiscoverVariantsFromContigAlignmentsSAMSpark" =>
+                return crate::discover_variants_from_contig_alignments_sam_spark::run_cli_os(args),
+            #[cfg(feature = "gkl-bgzf")]
+            "SvDiscoverFromLocalAssemblyContigAlignmentsSpark" =>
+                return crate::sv_discover_from_local_assembly::run_cli_os(args),
+            #[cfg(feature = "gkl-bgzf")]
+            "CpxVariantReInterpreterSpark" => return crate::cpx_variant_reinterpreter::run_cli_os(args),
             "CountReadsSpark" | "CountBasesSpark" | "CountVariantsSpark" | "FlagStatSpark" | "PrintVariantsSpark"
             | "PrintReadsSpark" | "SortSamSpark" | "RevertSamSpark"
             | "MarkDuplicatesSpark" | "CompareDuplicatesSpark" | "PileupSpark"
@@ -1128,6 +1147,9 @@ pub fn mainEntry() -> ExitCode {
             "ReferenceBlockConcordance" => return crate::reference_block_concordance::run_cli_os(args),
             "EvaluateInfoFieldConcordance" => return crate::evaluate_info_field_concordance::run_cli_os(args),
             "CountVariants" => return count_variants::run_cli_os(args),
+            "HaplotypeCaller" => return crate::haplotype_caller_engine_native::run_cli_os(args),
+            #[cfg(feature = "gkl-bgzf")]
+            "RampedHaplotypeCaller" => return crate::ramped_haplotype_caller::run_cli_os(args),
             "FindBadGenomicKmersSpark" => return crate::find_bad_genomic_kmers_cli::run_os(args),
             "PathSeqBuildKmers" => return crate::pathseq_build_kmers::run_os(args),
             "PathSeqScoreSpark" => return crate::pathseq_score_spark::run_os(args),
@@ -1235,18 +1257,30 @@ mod usage {
         description: &'static str,
         stage: Stage,
         oneLineSummary: &'static str,
+        // A named entry can describe a partial library implementation without
+        // accepting file arguments until the end-to-end driver is connected.
+        pub(super) help_only: Option<&'static str>,
         #[cfg(feature = "native-picard")]
         picard: bool,
     }
 
+    const NEEDS_BGZF: Option<&str> = if cfg!(feature = "gkl-bgzf") {
+        None
+    } else {
+        Some("File processing requires the gkl-bgzf build feature.")
+    };
+
     macro_rules! program {
-        ($name:literal,$group:ident,$stage:ident,$summary:literal) => {
+        (@gap) => { None };
+        (@gap $reason:expr) => { $reason };
+        ($name:literal,$group:ident,$stage:ident,$summary:literal $(, help_only = $gap:expr)?) => {
             CommandLineProgramProperties {
                 name: $name,
                 group: $group::getName(),
                 description: $group::getDescription(),
                 stage: Stage::$stage,
                 oneLineSummary: $summary,
+                help_only: program!(@gap $($gap)?),
                 #[cfg(feature = "native-picard")]
                 picard: false,
             }
@@ -1256,9 +1290,9 @@ mod usage {
     // Keep names when a build option excludes their entry from the dispatch
     // table. These names must neither run nor appear in native usage.
     macro_rules! programs {
-        ($($(#[$condition:meta])* program!($name:literal, $group:ident, $stage:ident, $summary:literal),)*) => {
+        ($($(#[$condition:meta])* program!($name:literal, $group:ident, $stage:ident, $summary:literal $(, help_only = $gap:expr)?),)*) => {
             pub(super) const TOOLS: &[CommandLineProgramProperties] = &[
-                $($(#[$condition])* program!($name, $group, $stage, $summary),)*
+                $($(#[$condition])* program!($name, $group, $stage, $summary $(, help_only = $gap)?),)*
             ];
             const KNOWN_GATK_PROGRAMS: &[&str] = &[$($name),*];
         };
@@ -1266,6 +1300,15 @@ mod usage {
 
     #[rustfmt::skip]
     programs! {
+        program!("CpxVariantReInterpreterSpark", StructuralVariantDiscoveryProgramGroup, Beta, "(Internal) Tries to extract simple variants from a provided GATK-SV CPX.vcf", help_only = NEEDS_BGZF),
+        program!("SvDiscoverFromLocalAssemblyContigAlignmentsSpark", StructuralVariantDiscoveryProgramGroup, Beta, "(Internal) Examines aligned contigs from local assemblies and calls structural variants or their breakpoints", help_only = NEEDS_BGZF),
+        program!("DiscoverVariantsFromContigAlignmentsSAMSpark", StructuralVariantDiscoveryProgramGroup, Beta, "(Internal) Examines aligned contigs from local assemblies and calls structural variants", help_only = NEEDS_BGZF),
+        program!("FindBreakpointEvidenceSpark", StructuralVariantDiscoveryProgramGroup, Beta, "(Internal) Produces local assemblies of genomic regions that may harbor structural variants", help_only = Some("Evidence scanning is implemented. Local assembly and contig alignment output are unavailable.")),
+        program!("HaplotypeCaller", ShortVariantDiscoveryProgramGroup, Stable, "Call germline SNPs and indels via local re-assembly of haplotypes"),
+        program!("LocalAssembler", CoverageAnalysisProgramGroup, Beta, "Local assembler for SVs", help_only = Some("Buffered output is implemented. The graph traversal and scaffold writers are unavailable.")),
+        program!("Mutect2", ShortVariantDiscoveryProgramGroup, Stable, "Call somatic SNVs and indels via local assembly of haplotypes", help_only = Some("Read filtering is implemented. Somatic assembly, genotyping and VCF output are unavailable.")),
+        program!("RampedHaplotypeCaller", ShortVariantDiscoveryProgramGroup, Experimental, "Call germline SNPs and indels via local re-assembly of haplotypes (ramped version)", help_only = NEEDS_BGZF),
+        program!("StructuralVariationDiscoveryPipelineSpark", StructuralVariantDiscoveryProgramGroup, Beta, "Runs the structural variation discovery workflow on a single sample", help_only = Some("Evidence annotation and VCF writing are implemented. End-to-end discovery is unavailable.")),
         program!("FindBadGenomicKmersSpark", ReferenceProgramGroup, Beta, "Identifies sequences that occur at high frequency in a reference"),
         program!("PathSeqBuildKmers", MetagenomicsProgramGroup, Stable, "Builds set of host reference k-mers"),
         program!("PathSeqScoreSpark", MetagenomicsProgramGroup, Stable, "Step 3: Classifies pathogen-aligned reads and generates abundance scores"),
@@ -1318,6 +1361,7 @@ mod usage {
         program!("GatherTranches", OtherProgramGroup, Beta, "Gathers scattered VQSLOD tranches into a single file"),
         #[cfg(all(feature = "bwa-index", feature = "gkl-bgzf", target_os = "linux", target_arch = "x86_64"))]
         program!("FilterAlignmentArtifacts", VariantFilteringProgramGroup, Experimental, "Filter alignment artifacts from a vcf callset."),
+        program!("FilterMutectCalls", VariantFilteringProgramGroup, Stable, "Filter somatic SNVs and indels called by Mutect2"),
         program!("FilterVariantTranches", VariantFilteringProgramGroup, Stable, "Apply tranche filtering"),
         program!("RemoveNearbyIndels", VariantManipulationProgramGroup, Stable, "(Internal) Remove indels from the VCF file that are close to each other."),
         program!("UpdateVCFSequenceDictionary", VariantManipulationProgramGroup, Stable, "Updates the sequence dictionary in a variant file."),
@@ -1470,30 +1514,44 @@ mod usage {
         program!("MergeAnnotatedRegionsByAnnotation", CopyNumberProgramGroup, Experimental, "Merge annotated genomic regions within specified distance if annotation value(s) are exactly the same."),
     }
 
+    // No data paths are opened by an entry that only exposes help.
+    // Parsing special flags avoids mistaking --help false for a help request.
+    pub(super) fn component_request(
+        entry: &CommandLineProgramProperties,
+        args: &[std::ffi::OsString],
+        reason: &str,
+    ) -> crate::failure::HtsResult<()> {
+        use crate::failure::Failure;
+        use rupicard_barclay::argparser::command_line_argument_parser::CommandLineArgumentParser;
+        let name = entry.name;
+        if args.iter().any(|s| matches!(s.to_str(), Some("-h" | "--h" | "-help" | "--help"))) {
+            let raw = args.iter().map(|s| s.to_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| Failure(1, format!("{name} requires UTF-8 command arguments.")))?;
+            let parser = CommandLineArgumentParser::new(&[]);
+            let special = parser.parseOptionSet(&raw).map_err(|e| Failure(1, e.message))?;
+            if special.get("help") == Some("true") {
+                eprintln!("USAGE: {name} --help\n{}\nVersion:4.7.0.0\n\nHelp only. {reason}\nData requests exit with status 69.", entry.oneLineSummary);
+                return Ok(());
+            }
+        }
+        Err(Failure(69, format!("{name} is registered for help only. {reason}")))
+    }
+
     pub(super) fn knownProgram(name: &str) -> bool {
         use rupicard_core::helpers::h_discover::PROGRAMS;
         // Additional upstream 4.7.0.0 names without any native entry, including
         // examples marked omitFromCommandLine. These are not alias targets.
         const UNAVAILABLE: &[&str] = &[
             "AnalyzeSaturationMutagenesis",
-            "CpxVariantReInterpreterSpark",
-            "DiscoverVariantsFromContigAlignmentsSAMSpark",
-            "FilterMutectCalls",
-            "FindBreakpointEvidenceSpark",
-            "HaplotypeCaller",
             "HaplotypeCallerSpark",
-            "LocalAssembler",
-            "Mutect2",
             "PathSeqBwaSpark",
             "PathSeqFilterSpark",
             "PathSeqPipelineSpark",
-            "RampedHaplotypeCaller",
             "ReadsPipelineSpark",
             #[cfg(not(feature = "gkl-bgzf"))]
             "ReblockGVCF",
             "StructuralVariantDiscoverer",
-            "StructuralVariationDiscoveryPipelineSpark",
-            "SvDiscoverFromLocalAssemblyContigAlignmentsSpark",
             "ExampleAssemblyRegionWalker",
             "ExampleAssemblyRegionWalkerSpark",
             "ExampleCollectMultiMetricsSpark",
@@ -1544,6 +1602,7 @@ mod usage {
                     Feature::Stable => Stage::Stable,
                 },
                 oneLineSummary: p.summary,
+                help_only: None,
                 picard: true,
             })
         })
@@ -1581,6 +1640,9 @@ mod usage {
             Stage::Beta => write!(out, "{RED}(BETA Tool) ").unwrap(),
             Stage::Stable => {}
         }
+        if tool.help_only.is_some() {
+            write!(out, "{RED}(HELP ONLY) ").unwrap();
+        }
         writeln!(out, "{CYAN}{}{KNRM}", tool.oneLineSummary).unwrap();
     }
 
@@ -1609,5 +1671,55 @@ mod usage {
             out.push('\n');
         }
         let _ = writeln!(destination, "{out}{WHITE}{RULE}\n{KNRM}");
+    }
+}
+
+#[cfg(test)]
+mod partial_entry_tests {
+    use super::usage::{component_request, names, printUsage, TOOLS};
+    use std::ffi::OsString;
+
+    const PARTIAL: [&str; 4] = [
+        "FindBreakpointEvidenceSpark",
+        "LocalAssembler",
+        "Mutect2",
+        "StructuralVariationDiscoveryPipelineSpark",
+    ];
+
+    #[test]
+    fn each_component_has_one_marked_entry_and_cannot_accept_data() {
+        let mut output = Vec::new();
+        printUsage(&mut output);
+        let usage = String::from_utf8(output).unwrap();
+        for name in PARTIAL {
+            assert_eq!(names().filter(|n| *n == name).count(), 1);
+            assert!(usage.lines().any(|line| line.contains(name) && line.contains("(HELP ONLY)")));
+            let item = TOOLS.iter().find(|x| x.name == name).unwrap();
+            let reason = item.help_only.unwrap();
+            assert!(component_request(item, &["--help".into()], reason).is_ok());
+            for args in [
+                vec![],
+                vec![OsString::from("-I"), "input.bam".into(), "-O".into(), "output.vcf".into()],
+                vec!["--help".into(), "false".into()],
+            ] {
+                let err = component_request(item, &args, reason).unwrap_err();
+                assert_eq!(err.0, 69);
+                assert!(err.1.contains(reason) && err.1.contains(name));
+            }
+        }
+    }
+
+    #[test]
+    fn callers_have_distinct_file_routes_and_honor_build_features() {
+        for name in ["HaplotypeCaller", "FilterMutectCalls", "RampedHaplotypeCaller", "DiscoverVariantsFromContigAlignmentsSAMSpark",
+                     "SvDiscoverFromLocalAssemblyContigAlignmentsSpark", "CpxVariantReInterpreterSpark"] {
+            assert_eq!(names().filter(|n| *n == name).count(), 1);
+            let item = TOOLS.iter().find(|x| x.name == name).unwrap();
+            let limited = !matches!(name, "HaplotypeCaller" | "FilterMutectCalls") && !cfg!(feature = "gkl-bgzf");
+            assert_eq!(item.help_only.is_some(), limited);
+            if let Some(reason) = item.help_only {
+                assert_eq!(component_request(item, &["-I".into(), "unused".into()], reason).unwrap_err().0, 69);
+            }
+        }
     }
 }

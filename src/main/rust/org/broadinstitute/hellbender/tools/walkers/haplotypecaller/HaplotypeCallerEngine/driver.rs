@@ -1,0 +1,640 @@
+//! Shared file traversal for ordinary and ramped calling. Ramped execution
+//! has its own region preparation, downsampling and checkpoint lifecycle.
+#![allow(non_snake_case)]
+
+use super::*;
+use crate::{
+    assembly_based_caller_argument_collection::AssemblyBasedCallerArgumentCollection,
+    assembly_based_caller_utils_native::{AssemblyRegionReads, FinalizationOptions},
+    assembly_region_argument_collection::AssemblyRegionArgumentCollection,
+    assembly_region_iterator::AssemblyRegionIterator,
+    assembly_region_trimmer_native::AssemblyRegionTrimmer,
+    failure::{Failure, HtsResult},
+    feature_data_source_native::variant_track::FeatureDataSource,
+    genotype_assignment_method::GenotypeAssignmentMethod,
+    genotyping_engine_native::GenotypingEngine,
+    haplotype_caller_genotyping_engine_native::{
+        annotations::CallAnnotations, call_events::OrdinaryGenotypingOptions,
+        HaplotypeCallerGenotypingEngine,
+    },
+    homogeneous_ploidy_model::HomogeneousPloidyModel,
+    independent_sample_genotypes_model::IndependentSampleGenotypesModel,
+    indexed_sample_list::IndexedSampleList,
+    interval_utils::assembly::{getIntervalsWithFlanks, groupIntervalsByContig},
+    math_utils_native::Log10Math,
+    output_mode::OutputMode,
+    pairhmm_likelihood_calculation_engine::{PCRErrorModel, ReadLikelihoodOptions},
+    pairhmm_likelihood_calculation_engine_native::PairHMMLikelihoodCalculationEngine,
+    pileup_detection_argument_collection::PileupDetectionArgumentCollection,
+    read_walker_native::ReadsPathDataSource,
+    reference_confidence_mode::ReferenceConfidenceMode,
+    reference_context_native::ReferenceContext,
+    variant_annotator_engine_native::reads::VariantAnnotatorEngine,
+    variant_overlap_annotator_native::VariantOverlapAnnotator,
+    variant_walker_base_native::{enabled, internal, writerError},
+};
+use ruhtsjdk::htsjdk::{
+    io::{HtsPath, IOPath},
+    samtools::{QueryInterval, SAMRecord},
+    variant::variantcontext::writer::{Options, OutputType, VariantContextWriterBuilder},
+    variant::vcf::VCFReader,
+};
+use rupicard_barclay::argparser::command_line_argument_parser::{
+    ArgumentSpec as Spec, CommandLineArgumentParser, ParsedArguments,
+};
+use std::{cell::RefCell, collections::BTreeSet, path::Path, rc::Rc};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileCaller {
+    Ordinary,
+    #[cfg(feature = "gkl-bgzf")]
+    Ramped,
+}
+
+impl FileCaller {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Ordinary => "HaplotypeCaller",
+            #[cfg(feature = "gkl-bgzf")]
+            Self::Ramped => "RampedHaplotypeCaller",
+        }
+    }
+
+    fn deterministic(self) -> bool {
+        match self {
+            Self::Ordinary => crate::assembly_region_walker_native::nonRandomDownsamplingMode(),
+            #[cfg(feature = "gkl-bgzf")]
+            Self::Ramped => crate::ramped_haplotype_caller::nonRandomDownsamplingMode(),
+        }
+    }
+
+    fn run_os(self, raw: &[std::ffi::OsString]) -> std::process::ExitCode {
+        let args = raw.iter().map(|s| s.to_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>();
+        crate::variant_walker::native::report(match args {
+            Some(args) => run_file(self, &args),
+            None => Err(Failure(1, format!("{} requires UTF-8 command arguments.", self.name()))),
+        })
+    }
+}
+
+pub(crate) fn run_cli_os(raw: &[std::ffi::OsString]) -> std::process::ExitCode {
+    FileCaller::Ordinary.run_os(raw)
+}
+
+#[cfg(feature = "gkl-bgzf")]
+pub(crate) fn run_ramped_cli_os(raw: &[std::ffi::OsString]) -> std::process::ExitCode {
+    FileCaller::Ramped.run_os(raw)
+}
+
+fn specs(caller: FileCaller) -> Vec<Spec<'static>> {
+    let mut fields = crate::read_walker_native::ARGS.iter().copied()
+        .filter(|s| s.name != "add-output-sam-program-record").collect::<Vec<_>>();
+    for spec in &mut fields {
+        if matches!(spec.name, "output" | "reference") { spec.required = true; }
+    }
+    fields.push(crate::read_walker_native::SEQUENCE_DICTIONARY);
+    fields.push(crate::joint_arguments::dbsnp_argument_collection::ARGUMENT);
+    fields.extend([
+        Spec::new("emit-ref-confidence", "ERC", false, false),
+        Spec::new("sample-name", "ALIAS", false, false),
+        Spec::new("sample-ploidy", "ploidy", false, false),
+        Spec::new("standard-min-confidence-threshold-for-calling", "stand-call-conf", false, false),
+        Spec::new("gvcf-gq-bands", "GQB", false, true),
+        Spec::new("max-mnp-distance", "mnp-dist", false, false),
+        Spec::new("min-base-quality-score", "mbq", false, false),
+        Spec::new("alleles", "", false, false).taggable(),
+        Spec::new("force-call-filtered-alleles", "genotype-filtered-alleles", true, false),
+        Spec::new("comparison", "comp", false, true).taggable(),
+        Spec::new("annotation", "A", false, true),
+        Spec::new("annotation-group", "G", false, true),
+        Spec::new("annotations-to-exclude", "AX", false, true),
+        Spec::new("enable-all-annotations", "", true, false),
+    ]);
+    for name in [
+        "max-reads-per-alignment-start", "min-assembly-region-size", "max-assembly-region-size",
+        "assembly-region-padding", "active-probability-threshold", "max-prob-propagation-distance",
+        "padding-around-indels", "padding-around-snps", "padding-around-strs",
+        "max-extension-into-assembly-region-padding-legacy", "indel-size-to-eliminate-in-ref-model",
+        "mapping-quality-threshold-for-genotyping", "keep-rg", "activeregion-alt-multiplier",
+        "native-pair-hmm-threads", "pair-hmm-implementation", "pcr-indel-model",
+        "heterozygosity", "indel-heterozygosity", "heterozygosity-stdev",
+        "max-alternate-alleles", "max-genotype-count", "assembly-region-out",
+        "kmer-length-for-read-error-correction", "min-observations-for-kmer-to-be-solid",
+        "error-correction-log-odds",
+    ] { fields.push(Spec::new(name, "", false, false)); }
+    for name in [
+        "floor-blocks", "force-active", "enable-legacy-assembly-region-trimming",
+        "disable-optimizations", "do-not-run-physical-phasing", "dont-genotype",
+        "just-determine-active-regions", "do-not-correct-overlapping-quality",
+        "use-filtered-reads-for-annotations", "disable-spanning-event-genotyping",
+        "native-pair-hmm-use-double-precision", "annotate-with-num-discovered-alleles",
+        "disable-tool-default-annotations", "create-output-variant-index", "create-output-variant-md5",
+        "sites-only-vcf-output", "lenient", "error-correct-reads",
+    ] { fields.push(Spec::new(name, "", true, false)); }
+    match caller {
+        FileCaller::Ordinary => {}
+        #[cfg(feature = "gkl-bgzf")]
+        FileCaller::Ramped => fields.extend(crate::ramped_haplotype_caller::checkpoint_specs()),
+    }
+    fields
+}
+
+fn usage(caller: FileCaller, fields: &[Spec<'_>], hidden: bool) -> String {
+    use std::fmt::Write;
+    let name = caller.name();
+    let mut text = format!(
+        "USAGE: {name} -R reference.fasta -I reads.bam -O calls.vcf [arguments]\n\
+         Version:4.7.0.0\n\nNative germline calling with local assembly.\n\
+         Use -ERC GVCF or -ERC BP_RESOLUTION for reference confidence.\n"
+    );
+    #[cfg(feature = "gkl-bgzf")]
+    if caller == FileCaller::Ramped {
+        text.push_str("Deterministic downsampling. Use --off-ramp-type PRE_ASSEMBLER_OFF with --off-ramp-file PATH to save pre-assembly regions.\n\
+                       Checkpoint restore, post-assembly and pre-filter checkpoints are unavailable.\n");
+    }
+    for required in [true, false] {
+        text.push_str(if required { "\nRequired Arguments:\n" } else { "\nOptional Arguments:\n" });
+        for field in fields.iter().filter(|f| f.required == required) {
+            if !hidden && matches!(field.name, "error-correct-reads" | "error-correction-log-odds"
+                | "kmer-length-for-read-error-correction" | "min-observations-for-kmer-to-be-solid"
+                | "ramps-debug-reads" | "ramps-debug-post-assembler-on") {
+                continue;
+            }
+            write!(text, "--{}", field.name).unwrap();
+            if !field.short.is_empty() && field.short != field.name {
+                write!(text, ",-{}", field.short).unwrap();
+            }
+            text.push_str(if field.flag { " <Boolean>" } else { " <value>" });
+            if field.collection { text.push_str(" (repeatable)"); }
+            match field.name {
+                "off-ramp-type" => text.push_str(" NONE or PRE_ASSEMBLER_OFF"),
+                "on-ramp-type" => text.push_str(" NONE only"),
+                "on-ramp-file" | "ramps-debug-post-assembler-on" => text.push_str(" (restore unavailable)"),
+                _ => {}
+            }
+            text.push('\n');
+        }
+    }
+    text.push_str("--help,-h\n--version\n--arguments_file <path>\n--showHidden <Boolean>\n");
+    text
+}
+
+fn integer(args: &ParsedArguments<'_>, key: &str, default: i32) -> HtsResult<i32> {
+    args.get(key).map_or(Ok(default), |s| crate::apply_bqsr_unique_arguments::integer(key, s))
+}
+fn double(args: &ParsedArguments<'_>, key: &str, default: f64) -> HtsResult<f64> {
+    args.get(key).map_or(Ok(default), |s| rupicard_jdk::java::lang::double::parseDouble(&rupicard_jdk::java::lang::j_str::JStr::from(s))
+        .map_err(|_| Failure(1, format!("Argument {key} has a bad value: {s}. Cannot construct Double from the string '{s}'."))))
+}
+fn log10(value: f64) -> f64 {
+    rupicard_jdk::java::lang::math::log10_with_reciprocal(value, crate::math_utils_native::reciprocalEstimate)
+}
+fn badEnum(key: &str, raw: &str) -> Failure {
+    Failure(1, format!("Argument {key} has a bad value: {raw}"))
+}
+
+fn warn(message: &str) {
+    if crate::command_line_program_native::warnEnabled() { eprintln!("{message}"); }
+}
+fn info(message: &str) {
+    if crate::command_line_program_native::infoEnabled() { eprintln!("{message}"); }
+}
+
+fn confidenceFailure(error: ConfidenceError) -> Failure {
+    use crate::alignment_utils::AlignmentError;
+    match error {
+        ConfidenceError::Failure(error) => error,
+        ConfidenceError::Alignment(error) => {
+            let class = match &error {
+                AlignmentError::IllegalArgument(_) => "java.lang.IllegalArgumentException",
+                AlignmentError::NegativeArraySize(_) => "java.lang.NegativeArraySizeException",
+                AlignmentError::ArrayIndexOutOfBounds(_) => "java.lang.ArrayIndexOutOfBoundsException",
+                AlignmentError::OutOfMemory => "java.lang.OutOfMemoryError",
+            };
+            crate::queryname_sam::exception(class,error)
+        }
+        ConfidenceError::Evidence(error) => Failure(3,format!("Reference-confidence evidence error: {error:?}")),
+    }
+}
+
+/// Parse genuine file arguments, run native activity/assembly/PairHMM/genotyping,
+/// and close the VCF writer even if traversal reports an error. Unsupported
+/// arguments remain parser errors until their actual engines are connected.
+pub fn runOrdinary(raw: &[String]) -> HtsResult<()> {
+    run_file(FileCaller::Ordinary, raw)
+}
+
+fn run_file(caller: FileCaller, raw: &[String]) -> HtsResult<()> {
+    // Main handles an explicit raw version token before tool parsing. An
+    // argument-file version request still uses the Barclay branch below.
+    if raw.iter().any(|arg| matches!(arg.as_str(), "--version" | "-version")) {
+        crate::main_program::printVersionInfo();
+        return Ok(());
+    }
+    let fields = specs(caller);
+    let args = CommandLineArgumentParser::new(&fields).parseArgumentsWithPlugins(raw, |_| Ok(()))
+        .map_err(|e| Failure(1, e.message))?;
+    if args.get("help") == Some("true") {
+        eprint!("{}", usage(caller, &fields, args.get("showHidden") == Some("true")));
+        return Ok(());
+    }
+    if args.get("version") == Some("true") {
+        eprintln!("Version:4.7.0.0");
+        println!("Tool returned:\n0");
+        return Ok(());
+    }
+    #[cfg(feature = "gkl-bgzf")]
+    let checkpoint = match caller {
+        FileCaller::Ordinary => None,
+        FileCaller::Ramped => Some(crate::ramped_haplotype_caller::bind(&args)?),
+    };
+    let tool_name = caller.name();
+    let deterministic = caller.deterministic();
+    let verbosity = crate::logging_utils::bindVerbosity(args.get("verbosity"))?;
+    // Barclay converts this field even for a non-vector PairHMM branch.
+    let nativeThreads = integer(&args,"native-pair-hmm-threads",4)?;
+    let mode = match args.get("emit-ref-confidence").unwrap_or("NONE") {
+        "NONE" => ReferenceConfidenceMode::NONE,
+        "GVCF" => ReferenceConfidenceMode::GVCF,
+        "BP_RESOLUTION" => ReferenceConfidenceMode::BP_RESOLUTION,
+        other => return Err(badEnum("emit-ref-confidence", other)),
+    };
+    let emit = mode != ReferenceConfidenceMode::NONE;
+    let selection = super::caller::resolveCallAnnotations(&args,emit)?;
+    let mut regionArgs = AssemblyRegionArgumentCollection::default();
+    regionArgs.maxReadsPerAlignmentStart = integer(&args,"max-reads-per-alignment-start",50)?;
+    regionArgs.minAssemblyRegionSize = integer(&args,"min-assembly-region-size",50)?;
+    regionArgs.maxAssemblyRegionSize = integer(&args,"max-assembly-region-size",300)?;
+    regionArgs.assemblyRegionPadding = integer(&args,"assembly-region-padding",100)?;
+    regionArgs.activeProbThreshold = double(&args,"active-probability-threshold",0.002)?;
+    regionArgs.maxProbPropagationDistance = integer(&args,"max-prob-propagation-distance",50)?;
+    regionArgs.indelPaddingForGenotyping = integer(&args,"padding-around-indels",75)?;
+    regionArgs.snpPaddingForGenotyping = integer(&args,"padding-around-snps",20)?;
+    regionArgs.strPaddingForGenotyping = integer(&args,"padding-around-strs",75)?;
+    regionArgs.maxExtensionIntoRegionPadding = integer(&args,"max-extension-into-assembly-region-padding-legacy",25)?;
+    regionArgs.enableLegacyAssemblyRegionTrimming = enabled(&args,"enable-legacy-assembly-region-trimming",false);
+    regionArgs.forceActive = enabled(&args,"force-active",false);
+    regionArgs.validate().map_err(|mut e| { e.0=1; e })?;
+    crate::required_interval_argument_collection::ReadIntervalOptions::bind(&args)?;
+    let mut callerArgs = AssemblyBasedCallerArgumentCollection::default();
+    callerArgs.assemblerArgs.assemblerArgs.errorCorrectReads = enabled(&args,"error-correct-reads",false);
+    callerArgs.assemblerArgs.assemblerArgs.pileupErrorCorrectionLogOdds = double(&args,"error-correction-log-odds",f64::NEG_INFINITY)?;
+    callerArgs.assemblerArgs.assemblerArgs.kmerLengthForReadErrorCorrection = integer(&args,"kmer-length-for-read-error-correction",25)?;
+    callerArgs.assemblerArgs.assemblerArgs.minObservationsForKmerToBeSolid = integer(&args,"min-observations-for-kmer-to-be-solid",20)?;
+    callerArgs.minBaseQualityScore = i8::try_from(integer(&args,"min-base-quality-score",10)?)
+        .map_err(|_| badEnum("min-base-quality-score",args.get("min-base-quality-score").unwrap_or("")))?;
+    let mut init = InitializationArguments {
+        samplePloidy: integer(&args,"sample-ploidy",2)?,
+        standardConfidenceForCalling: double(&args,"standard-min-confidence-threshold-for-calling",30.0)?,
+        annotateAllSitesWithPLs: false,
+        doNotRunPhysicalPhasing: enabled(&args,"do-not-run-physical-phasing",false),
+        dontGenotype: enabled(&args,"dont-genotype",false),
+        emitReferenceConfidence: mode,
+        floorBlocks: enabled(&args,"floor-blocks",false),
+        baseQualityScoreThreshold: 18,
+    };
+    let mnp = integer(&args,"max-mnp-distance",0)?;
+    let mq = integer(&args,"mapping-quality-threshold-for-genotyping",20)?;
+    let indelSize = integer(&args,"indel-size-to-eliminate-in-ref-model",10)?;
+    let maxAlt = integer(&args,"max-alternate-alleles",6)?;
+    let maxGenotypes = integer(&args,"max-genotype-count",1024)?;
+    let heterozygosity = double(&args,"heterozygosity",0.001)?;
+    let indelHeterozygosity = double(&args,"indel-heterozygosity",0.000125)?;
+    let heterozygosityStdev = double(&args,"heterozygosity-stdev",0.01)?;
+    let altMultiplier = double(&args,"activeregion-alt-multiplier",1.0)?;
+    let correctOverlap = !enabled(&args,"do-not-correct-overlapping-quality",false);
+    let forceCallFiltered = enabled(&args,"force-call-filtered-alleles",false);
+    let bands = if args.has("gvcf-gq-bands") {
+        args.values("gvcf-gq-bands").iter().map(|s| crate::apply_bqsr_unique_arguments::integer("gvcf-gq-bands",s)).collect::<HtsResult<Vec<_>>>()?
+    } else { defaultGQBands() };
+    // Preserve the user ordering: GVCFWriter validates it; never sort or dedup.
+    let referenceInput = crate::required_reference_input_argument_collection::RequiredReferenceInputArgumentCollection::new(args.get("reference"))?;
+    use crate::reference_input_argument_collection::ReferenceInputArgumentCollection;
+    let referencePath = referenceInput.getReferenceSpecifier().expect("required reference")
+        .toPath().map_err(crate::gatk_path::inputPathFailure)?;
+    crate::logging_utils::withBoundVerbosity(verbosity, ||
+        crate::queryname_sam::withCommandLineStartup(&args,crate::gkl_bgzf::Level::Launcher,None,|_temp| {
+    let master = crate::gatk_tool_native::load_master_for_reads(&args)?;
+    let referenceDictionary = crate::gatk_tool_native::with_reference_dictionary(referencePath,|d|Ok(d.clone()))?;
+    let alleleTag = args.tags("alleles").first().and_then(Option::as_deref);
+    let alleleSource = args.get("alleles").filter(|value| alleleTag.is_some() || *value != "null")
+        .map(|path| FeatureDataSource::new(path,alleleTag)).transpose()?;
+    // Activity lookahead and region calling share the feature source, as in
+    // FeatureManager. A callback borrows it only for a single synchronous query;
+    // no cached VariantContext reference survives the borrow or a cache refill.
+    let mut alleles = RefCell::new(alleleSource);
+    let mut overlapSources = VariantOverlapAnnotator::tracks(&args)?;
+    let dbTag = args.tags("dbsnp").first().and_then(Option::as_deref);
+    if let Some(path) = args.get("dbsnp").filter(|value| dbTag.is_some() || *value != "null") {
+        overlapSources.push(FeatureDataSource::new(path,dbTag)?);
+    }
+    let overlapDictionaries = overlapSources.iter().map(FeatureDataSource::getSequenceDictionary)
+        .collect::<HtsResult<Vec<_>>>()?.into_iter().flatten().collect::<Vec<_>>();
+    let overlaps = VariantOverlapAnnotator::new(&args,overlapSources)?.withQueryLookahead(1000);
+    let mut annotationEngine = VariantAnnotatorEngine::default().withOverlaps(overlaps);
+    let mut overlapHeaderLines = Vec::new();
+    annotationEngine.overlapHeaderLines(&mut overlapHeaderLines)?;
+    let featureResult = (|| {
+    let mut reads = ReadsPathDataSource::open(&args,Some(referencePath),false)?;
+    let result = (|| {
+        let header = reads.getSharedHeader();
+        if !enabled(&args,"disable-sequence-dictionary-validation",false) {
+            let featureDictionary = alleles.borrow().as_ref()
+                .map(FeatureDataSource::getSequenceDictionary).transpose()?.flatten();
+            let featureSequences = featureDictionary.as_ref().map(crate::gatk_tool_native::sequences).transpose()?;
+            let overlapSequences = overlapDictionaries.iter().map(crate::gatk_tool_native::sequences).collect::<HtsResult<Vec<_>>>()?;
+            let features = featureSequences.as_deref().into_iter().chain(overlapSequences.iter().map(Vec::as_slice)).collect::<Vec<_>>();
+            crate::gatk_tool_native::InputHeaders::for_reads(master.as_ref(),
+                Some(crate::gatk_tool_native::sequences(&referenceDictionary)?),
+                header.getSequenceDictionary(),reads.has_cram)?.validate_sequence_dictionaries(None,&features)?;
+        }
+        let intervalDictionary = master.as_ref().unwrap_or(&referenceDictionary);
+        let suppliedIntervals = !args.values("intervals").is_empty() || !args.values("exclude-intervals").is_empty();
+        let intervals = if suppliedIntervals {
+            let specs=args.values("intervals").iter().map(String::as_str).collect::<Vec<_>>();
+            crate::required_interval_argument_collection::resolveIntervals(&specs,&args,intervalDictionary)?
+        } else {
+            crate::genome_loc_sorted_set_native::createSetFromSequenceDictionary(header.getSequenceDictionary())?
+        };
+        let selected = initializeSamples(&header,args.get("sample-name"))?;
+        init.validateAndInitializeArgs(selected.samplesList.len(),None::<fn()->HtsResult<()>>,info)?;
+        let sampleNames = selected.samplesList.iter().map(|s|Some(s.encode_utf16().collect::<Vec<_>>().into())).collect::<Vec<_>>();
+        let samples = IndexedSampleList::fromArray(Some(&sampleNames)).map_err(crate::genotyping_data::sampleError)?;
+        let ploidy = HomogeneousPloidyModel::new(Some(&samples),init.samplePloidy).map_err(crate::genotyping_data::sampleError)?;
+        let assumedSingleSample = (selected.samplesList.len()==1).then(||selected.samplesList[0]);
+        let math = Log10Math {exp:rupicard_jdk::java::lang::math::exp_f64,log10,
+            pow10:rupicard_core::picard::fingerprint::haplotype_probabilities_using_log_likelihoods::probability_pow10,
+            factorialLog:commons_math::combinatorics::factorial_log};
+        let af = AlleleFrequencyCalculator::makeCalculator(heterozygosity,heterozygosityStdev,indelHeterozygosity,init.samplePloidy,math);
+        let mut genotyping = GenotypingEngine::new(OutputMode::EMIT_VARIANTS_ONLY,init.standardConfidenceForCalling,init.annotateAllSitesWithPLs);
+        let model = IndependentSampleGenotypesModel::new();
+        let annotateDiscovered = enabled(&args,"annotate-with-num-discovered-alleles",false);
+        let mut caller = HaplotypeCallerGenotypingEngine {genotypingEngine:&mut genotyping,
+            alleleFrequencyCalculator:&af,genotypingModel:&model,maxAlternateAlleles:maxAlt,annotateDiscovered,
+            genotypeAssignmentMethod:GenotypeAssignmentMethod::USE_PLS_TO_ASSIGN,
+            usePosteriorProbabilitiesToCalculateQual:false,referenceConfidenceMode:mode,
+            snpHeterozygosity:heterozygosity,indelHeterozygosity,dragstrParams:None,dontUseDragstrPriors:false,dragstrHetHomRatio:2};
+        let mut random = crate::utils::getRandomGenerator();
+        let mut annotations = CallAnnotations {annotationEngine:&mut annotationEngine,
+            genotypeAnnotations:&selection.genotypes,infoAnnotations:&selection.info,useRawAnnotations:selection.useRawAnnotations,
+            sequenceDictionary:header.getSequenceDictionary(),math:&math,random:&mut random};
+        let genotypingOptions = OrdinaryGenotypingOptions {samplePloidy:init.samplePloidy,
+            maxGenotypeCountToEnumerate:maxGenotypes,informativeReadOverlapMargin:2,
+            disableSpanningEventGenotyping:enabled(&args,"disable-spanning-event-genotyping",false),
+            emitReferenceConfidence:emit,useFilteredReadMapForAnnotations:enabled(&args,"use-filtered-reads-for-annotations",false),
+            doPhysicalPhasing:!init.doNotRunPhysicalPhasing};
+        let ploidyRegions = PloidyRegions::default();
+        let mut activeGenotypers = init.initializeActiveRegionEvaluationGenotyperEngine(&ploidyRegions,|active|
+            ActiveRegionEvaluationGenotyper::new(&active,heterozygosity,heterozygosityStdev,indelHeterozygosity,maxAlt,annotateDiscovered,math))?;
+        let mut activityModel = RefVsAnyModel::new(30,false);
+        let mut snps = RefVsAnyModel::new(30,false);
+        let mut referenceModel = crate::reference_confidence_model::native::ReferenceConfidenceModel::new();
+        let pcr = match args.get("pcr-indel-model").unwrap_or("CONSERVATIVE") {
+            "NONE"=>PCRErrorModel::NONE,"HOSTILE"=>PCRErrorModel::HOSTILE,
+            "AGGRESSIVE"=>PCRErrorModel::AGGRESSIVE,"CONSERVATIVE"=>PCRErrorModel::CONSERVATIVE,
+            value=>return Err(badEnum("pcr-indel-model",value)),
+        };
+        let mut hmm = PairHMMLikelihoodCalculationEngine::new(10,ReadLikelihoodOptions::default(),pcr,18,false,true)?;
+        hmm = match args.get("pair-hmm-implementation").unwrap_or("FASTEST_AVAILABLE") {
+            "LOGLESS_CACHING"=>hmm,
+            "EXACT"=>hmm.withLog10PairHMM(true),"ORIGINAL"=>hmm.withLog10PairHMM(false),
+            value @ ("FASTEST_AVAILABLE"|"AVX_LOGLESS_CACHING"|"AVX_LOGLESS_CACHING_OMP")=>hmm.withNativeArguments(
+                crate::pairhmm_native_argument_collection::PairHMMNativeArgumentCollection {
+                    pairHmmNativeThreads:nativeThreads,
+                    useDoublePrecision:enabled(&args,"native-pair-hmm-use-double-precision",false),
+                },value!="AVX_LOGLESS_CACHING")?,
+            value=>return Err(badEnum("pair-hmm-implementation",value)),
+        };
+        // HaplotypeCallerEngine.initialize rejects ordinary AS annotations
+        // in NONE mode, even though their annotation class has a finalized
+        // value method. GVCF and BP_RESOLUTION use the raw annotation path.
+        if !emit && selection.info.iter().any(|annotation| {
+            use crate::variant_annotator_engine_native::InfoFieldAnnotation::*;
+            matches!(annotation, ASInbreedingCoeff | ASRMSMappingQuality
+                | ASBaseQualityRankSumTest | ASMappingQualityRankSumTest
+                | ASReadPosRankSumTest | ASFisherStrand | ASStrandOddsRatio | ASQualByDepth)
+        }) {
+            return Err(Failure(2,"Allele-specific annotations are not yet supported in the VCF mode".into()));
+        }
+        let headerArgs = HeaderArguments {annotateDiscovered,supportVariants:false,
+            doNotRunPhysicalPhasing:init.doNotRunPhysicalPhasing,flowAssemblyCollapseHKerSize:0,
+            filterAlleles:false,emitReferenceConfidence:emit,dragstrParams:false,
+            genotypeAssignmentMethod:GenotypeAssignmentMethod::USE_PLS_TO_ASSIGN};
+        let mut metadata=overlapHeaderLines;
+        let defaults=fields.iter().map(|f|(f.name,None)).collect::<Vec<_>>();
+        crate::variant_walker_base_native::getDefaultToolVCFHeaderLines(&mut metadata,&args,tool_name,&defaults)?;
+        let mut vcfHeader=makeVCFHeader(header.getSequenceDictionary(),&selected.samplesList,metadata,
+            super::caller::resolvedAnnotationDescriptions(&headerArgs,&selection)?,&headerArgs)?;
+        let output = HtsPath::new(args.get("output").expect("required output")).map_err(internal)?;
+        let outputPath=output.toPath().map_err(crate::gatk_path::inputPathFailure)?;
+        let mut builder=VariantContextWriterBuilder::new();builder.clearOptions();
+        builder.setOutputPath(outputPath).map_err(writerError)?;
+        if VariantContextWriterBuilder::determineOutputTypeFromFile(outputPath).map_err(writerError)?==OutputType::UNSPECIFIED {
+            builder.setOutputFileType(OutputType::VCF).map_err(writerError)?;
+        }
+        builder.setReferenceDictionary(Some(header.getSequenceDictionary().clone()));
+        if enabled(&args,"create-output-variant-index",true) {builder.setOption(Options::INDEX_ON_THE_FLY);}
+        if enabled(&args,"sites-only-vcf-output",false) {builder.setOption(Options::DO_NOT_WRITE_GENOTYPES);}
+        if enabled(&args,"lenient",false) {builder.setOption(Options::ALLOW_MISSING_FIELDS_IN_HEADER);}
+        builder.setCreateMD5(enabled(&args,"create-output-variant-md5",false));
+        #[cfg(feature = "gkl-bgzf")]
+        let mut ramps = checkpoint.as_ref().map(|options| {
+            let temp = _temp.map(Path::to_owned).unwrap_or_else(std::env::temp_dir);
+            crate::ramped_haplotype_caller::buildHaplotypeCallerEngine(options, &temp)
+        }).transpose()?;
+        let produced = (|| {
+        let mut writer=HaplotypeCallerWriter::new(builder.build().map_err(writerError)?,mode,&bands,init.floorBlocks)?;
+        let traversal=(|| {
+            writer.writeHeader(&mut vcfHeader)?;
+            let mut filters=HCReadFilters::new(&args,header.getSequenceDictionary())?;
+            let assembler=callerArgs.createReadThreadingAssembler()?;
+            let trimmer=AssemblyRegionTrimmer::new(&regionArgs,Some(header.getSequenceDictionary()))?;
+            let pileupArgs=PileupDetectionArgumentCollection::default();
+            let assemblyOptions=AssemblyOptions {caller:&callerArgs,pileupDetectionArgs:&pileupArgs,maxMnpDistance:mnp,
+                mappingQualityThreshold:mq,keepRG:args.get("keep-rg"),doNotCorrectOverlappingBaseQualities:!correctOverlap,
+                dontGenotype:init.dontGenotype,disableOptimizations:enabled(&args,"disable-optimizations",false)};
+            let finalization=FinalizationOptions {errorCorrectReads:callerArgs.assemblerArgs.assemblerArgs.errorCorrectReads,dontUseSoftClippedBases:callerArgs.dontUseSoftClippedBases,
+                minTailQuality:callerArgs.minBaseQualityScore.wrapping_sub(1),correctOverlappingBaseQualities:correctOverlap,
+                softClipLowQualityEnds:callerArgs.softClipLowQualityEnds,overrideSoftclipFragmentCheck:callerArgs.overrideSoftclipFragmentCheck,
+                trackHardclippedReads:true};
+            let mut regionOut=args.get("assembly-region-out").map(|path|std::fs::File::create(Path::new(path)).map_err(writerError)).transpose()?;
+            if let Some(out)=regionOut.as_mut() {crate::assembly_region_walker_native::initializeAssemblyRegionOutputStreams(out).map_err(writerError)?;}
+            let mut reference=ReferenceContext::new(referencePath)?;
+            let called=(|| {
+                for group in groupIntervalsByContig(&intervals) {
+                    let spans=getIntervalsWithFlanks(group,0,header.getSequenceDictionary())?;
+                    let paddedSpans=getIntervalsWithFlanks(group,regionArgs.assemblyRegionPadding,header.getSequenceDictionary())?;
+                    let mut query=paddedSpans.iter().map(|i|QueryInterval::new(header.getSequenceIndex(i.getContig()),i.getStart(),i.getEnd()).map_err(internal)).collect::<HtsResult<Vec<_>>>()?;
+                    query=QueryInterval::optimizeIntervals(&mut query);
+                    reads.setTraversalBounds(&query,false)?;
+                    let input=reads.iteratorForIntervals(&query)?;
+                    let transformed=filters.getTransformedReadStream(input,warn);
+                    let shared=transformed.map(|r|r.map(Rc::new));
+                    let downsampler=crate::assembly_region_walker_native::createDownsampler(&regionArgs,&header,deterministic)?;
+                    let input:Box<dyn Iterator<Item=HtsResult<Rc<SAMRecord>>>+'_>=if let Some(sampler)=downsampler {
+                        let mut pull=crate::utils::withRandomGenerator(|random|crate::push_to_pull_iterator_native::PushToPullIterator::new(shared,sampler,random))?;
+                        Box::new(std::iter::from_fn(move ||pull.hasNext().then(||crate::utils::withRandomGenerator(|random|pull.next(random)))))
+                    } else {Box::new(shared)};
+                    let mut activityReference=ReferenceContext::new(referencePath)?;
+                    let shard=(|| {
+                        let mut activityWarn=warn;
+                        let evaluator=HaplotypeCallerActivityEvaluator {genotypers:&mut activeGenotypers,ploidyRegions:&ploidyRegions,
+                            referenceConfidenceModel:&mut activityModel,assumedSingleSample,minBaseQualityScore:callerArgs.minBaseQualityScore,
+                            activeRegionAltMultiplier:altMultiplier,warn:&mut activityWarn};
+                        let mut hasForcedAllele=|locus:&crate::simple_interval::SimpleInterval| {
+                            let mut source=alleles.borrow_mut();
+                            if let Some(source)=source.as_mut() {
+                                Ok(source.getValues(locus.getContig(),locus.getStart(),locus.getEnd(),1000)?
+                                    .any(|vc| forceCallFiltered || !vc.isFiltered()))
+                            } else {Ok(false)}
+                        };
+                        let mut activityAlleles:ActivityAlleles<'_>=&mut hasForcedAllele;
+                        let mut regions=AssemblyRegionIterator::fromSharedReads(&spans,input,header.clone(),Some(&mut activityReference),Some(&mut activityAlleles),evaluator,&regionArgs,true)?;
+                        while regions.hasNext() {
+                            let view=regions.tryNext()?;
+                            let span=view.getSpan().clone();let padded=view.getPaddedSpan().clone();
+                            let active=view.isActive()||regionArgs.forceActive;
+                            if let Some(out)=regionOut.as_mut() {crate::assembly_region_walker_native::writeAssemblyRegion(out,&span,active).map_err(writerError)?;}
+                            let records=view.getReads().iter().map(|r|r.as_ref().clone()).collect();
+                            let mut region=AssemblyRegionReads {paddedSpan:&padded,reads:records,hardClippedPileupReads:vec![],finalized:false};
+                            let preparation=RegionPreparation {span:&span,isActive:active,readsHeader:&header,sampleNameToUse:selected.sampleNameToUse,
+                                justDetermineActiveRegions:enabled(&args,"just-determine-active-regions",false),forceCallFiltered};
+                            let query_alleles = || {
+                                let mut source=alleles.borrow_mut();
+                                source.as_mut().map_or(Ok(Vec::new()),|source|
+                                    source.getValues(padded.getContig(),padded.getStart(),padded.getEnd(),1000)
+                                        .map(|records|records.cloned().collect()))
+                            };
+                            #[cfg(feature = "gkl-bgzf")]
+                            let decision = if let Some(options) = checkpoint.as_ref() {
+                                use crate::ramped_haplotype_caller_engine::RampedHaplotypeCallerEngine as Engine;
+                                Engine::logCallRegion(options, &preparation, &region.reads, info)?;
+                                let decision = Engine::prepare(&preparation, &mut region.reads, || Ok(vec![]), query_alleles)?;
+                                if matches!(&decision, RegionDecision::Assemble { .. }) {
+                                    if let Some(archive) = ramps.as_mut().and_then(|r| r.preAssemblerOffRamp.as_mut()) {
+                                        archive.add(&span, None, None, None)?;
+                                        continue;
+                                    }
+                                }
+                                decision
+                            } else {
+                                preparation.prepareCallRegion(&mut region.reads, || Ok(vec![]), query_alleles)?
+                            };
+                            #[cfg(not(feature = "gkl-bgzf"))]
+                            let decision = preparation.prepareCallRegion(&mut region.reads, || Ok(vec![]), query_alleles)?;
+                            let mut graphs=crate::base_vertex::GraphContext::default();
+                            let assembled=preparation.callRegionToAssembly(decision,&mut region,&samples,&assemblyOptions,&mut reference,&padded,&assembler,&trimmer,&mut graphs,||Ok((vec![],vec![])),warn)?;
+                            let output=match assembled {
+                                AssembledRegion::Genotype(mut input)=>{
+                                    let called=input.genotypeOrdinary(&mut hmm,&callerArgs,&mut caller,&samples,&ploidy,mnp,&BTreeSet::new(),&genotypingOptions,&mut annotations,&mut warn)?;
+                                    if emit {
+                                        let options=OrdinaryReferenceConfidenceOptions {sample:assumedSingleSample.expect("reference confidence requires one sample"),ploidy:init.samplePloidy,
+                                            mappingQualityThreshold:mq,keepRG:args.get("keep-rg"),useSoftClippedBases:!callerArgs.dontUseSoftClippedBases,indelInformativeDepthIndelSize:indelSize};
+                                        input.referenceConfidenceOrdinary(&called,&mut referenceModel,&mut snps,&mut reference,&options).map_err(confidenceFailure)?
+                                    } else {called.calls}
+                                },
+                                AssembledRegion::ReferenceModelForNoVariation{needsFinalization,..}=>{
+                                    if emit {referenceModelForNoVariationWithFinalization(&mut referenceModel,&mut snps,&mut reference,
+                                        NoVariationRegion {region:&mut region,header:&header,span:&span,sample:assumedSingleSample.expect("reference confidence requires one sample"),
+                                            ploidy:init.samplePloidy,mappingQualityThreshold:mq,keepRG:args.get("keep-rg"),indelInformativeDepthIndelSize:indelSize,finalization:&finalization},needsFinalization,true).map_err(confidenceFailure)?}
+                                    else {Vec::new()}
+                                },
+                                AssembledRegion::NoCalls=>Vec::new(),
+                            };
+                            for vc in output {writer.add(vc)?;}
+                        }
+                        Ok(())
+                    })();
+                    let close=activityReference.close();
+                    shard.and(close)?;
+                }
+                Ok(())
+            })();
+            let close=reference.close();
+            called.and(close)
+        })();
+        let close=writer.close();
+        traversal.and(close)
+        })();
+        #[cfg(feature = "gkl-bgzf")]
+        if let Some(engine) = ramps {
+            return produced.and(engine.tearRamps());
+        }
+        produced
+    })();
+    let close=reads.close();
+    result.and(close)
+    })();
+    let featureClose=alleles.get_mut().as_mut().map_or(Ok(()),|source|
+        source.reader.close().map_err(crate::variant_walker::native::user));
+    let annotationClose=annotationEngine.close();
+    featureResult.and(featureClose).and(annotationClose)
+    }))
+}
+
+#[cfg(test)]
+mod command_tests {
+    use super::*;
+
+    fn raw(fields: &[&str]) -> Vec<String> {
+        fields.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn parser_drives_help_and_hides_experimental_fields() {
+        let fields = specs(FileCaller::Ordinary);
+        let normal = usage(FileCaller::Ordinary, &fields, false);
+        let complete = usage(FileCaller::Ordinary, &fields, true);
+        for key in ["input", "output", "reference"] {
+            assert!(fields.iter().any(|f| f.name == key && f.required));
+        }
+        assert!(normal.contains("--emit-ref-confidence,-ERC"));
+        assert!(!normal.contains("--kmer-length-for-read-error-correction"));
+        assert!(complete.contains("--kmer-length-for-read-error-correction"));
+        assert!(!complete.contains("--off-ramp-type"));
+        assert!(!FileCaller::Ordinary.deterministic());
+        assert!(runOrdinary(&raw(&["--help"])).is_ok());
+        assert!(runOrdinary(&raw(&["-h", "--showHidden"])).is_ok());
+        assert_eq!(runOrdinary(&raw(&["--help", "false"])).unwrap_err().0, 1);
+        assert_eq!(runOrdinary(&raw(&["--help", "--bad-option"])).unwrap_err().0, 1);
+        assert_eq!(runOrdinary(&raw(&["--off-ramp-type", "NONE"])).unwrap_err().0, 1);
+    }
+
+    #[cfg(feature = "gkl-bgzf")]
+    #[test]
+    fn ramp_requests_do_not_fall_through_to_the_ordinary_caller() {
+        let mode = FileCaller::Ramped;
+        assert!(mode.deterministic());
+        assert!(usage(mode, &specs(mode), true).contains("--off-ramp-file"));
+        assert!(run_file(mode, &raw(&["-h"])).is_ok());
+        for (flag, value, code) in [
+            ("--on-ramp-type", "POST_FILTER_ON", 69),
+            ("--off-ramp-type", "PRE_FILTER_OFF", 69),
+            ("--off-ramp-type", "unknown", 1),
+        ] {
+            let result = run_file(mode, &raw(&["-R", "ref.fa", "-I", "reads.bam", "-O", "out.vcf", flag, value]));
+            let error = result.unwrap_err();
+            assert_eq!(error.0, code);
+            assert!(error.1.contains(value));
+        }
+    }
+
+    #[cfg(feature = "gkl-bgzf")]
+    #[test]
+    fn preassembly_checkpoint_binds_only_to_ramped_caller() {
+        use crate::ramped_haplotype_caller_argument_collection::OffRampTypeEnum;
+        let fields = specs(FileCaller::Ramped);
+        let parser = CommandLineArgumentParser::new(&fields);
+        let params = |dest: &str| raw(&["-R", "ref.fa", "-I", "in.bam", "-O", "out.vcf",
+            "--off-ramp-type", "PRE_ASSEMBLER_OFF", "--off-ramp-file", dest]);
+        let args = parser.parseArguments(&params("regions.zip")).unwrap();
+        let ramp = crate::ramped_haplotype_caller::bind(&args).unwrap();
+        assert_eq!(ramp.offRampType, Some(OffRampTypeEnum::PRE_ASSEMBLER_OFF));
+        assert_eq!(ramp.offRampFile.as_deref(), Some(Path::new("regions.zip")));
+        for dest in ["in.bam", "ref.fa", "out.vcf"] {
+            let args = parser.parseArguments(&params(dest)).unwrap();
+            assert_eq!(crate::ramped_haplotype_caller::bind(&args).unwrap_err().0, 1);
+        }
+    }
+}

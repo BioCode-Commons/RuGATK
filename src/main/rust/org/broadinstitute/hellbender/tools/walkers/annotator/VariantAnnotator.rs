@@ -42,9 +42,7 @@ mod reference_bases;
 #[path = "GenotypeSummaries.rs"]
 mod genotype_summaries;
 use info_field_annotation::InfoFieldAnnotation;
-#[path = "VariantOverlapAnnotator.rs"]
-mod variant_overlap_annotator;
-pub(crate) use variant_overlap_annotator::VariantOverlapAnnotator;
+pub(crate) use crate::variant_overlap_annotator_native::VariantOverlapAnnotator;
 
 #[path = "flow/FlowAnnotatorBase.rs"]
 pub(crate) mod flow_annotator_base;

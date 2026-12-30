@@ -224,6 +224,10 @@ impl<'a> ReadsPathDataSource<'a> {
             .map_or(self.headers[0].as_ref(), |m| m.getMergedHeader())
     }
 
+    pub(crate) fn getSharedHeader(&self) -> Arc<SAMFileHeader> {
+        self.merger.as_ref().map_or_else(|| Arc::clone(&self.headers[0]), |m| m.sharedHeader())
+    }
+
     pub(crate) fn setTraversalBounds(
         &self,
         regions: &[QueryInterval],
@@ -250,6 +254,48 @@ impl<'a> ReadsPathDataSource<'a> {
             }
         }
         Ok(())
+    }
+
+    /// One optimized interval query per source for a complete assembly shard.
+    /// Keep the input readers and RG/PG merger alive while the caller pulls
+    /// records. Equal input paths remain independent contributing streams.
+    pub(crate) fn iteratorForIntervals(
+        &mut self,
+        regions: &[QueryInterval],
+    ) -> HtsResult<Box<dyn Iterator<Item = HtsResult<SAMRecord>> + '_>> {
+        let Self { readers, indices, merger, headers, interval_reference, .. } = self;
+        let dictionary = merger.as_ref()
+            .map_or(headers[0].as_ref(), |m| m.getMergedHeader())
+            .getSequenceDictionary();
+        let mut streams = Vec::with_capacity(readers.len());
+        for (i, (reader, header)) in readers.iter_mut().zip(headers.iter()).enumerate() {
+            let records = if regions.is_empty() {
+                reader.iterator().map_err(bad_record)?
+            } else {
+                let local = getIntervalsOverlappingReader(
+                    dictionary, interval_reference.as_deref(), header.getSequenceDictionary(),
+                    regions, merger.is_some(),
+                )?;
+                if local.is_empty() { continue; }
+                reader.query(&local, false).map_err(|error| {
+                    if let Some(path) = indices.get(i) {
+                        if let Some(failure) = crate::indexed_bam_source::missingIndexError(path, &error) {
+                            return failure;
+                        }
+                    }
+                    crate::queryname_sam::reader_error(error)
+                })?
+            };
+            streams.push((Arc::clone(header), records));
+        }
+        if streams.is_empty() { return Ok(Box::new(std::iter::empty())); }
+        if let Some(merger) = merger.as_ref() {
+            let records = MergingSamRecordIterator::new(merger, streams, true).map_err(bad_record)?;
+            Ok(Box::new(records.map(|record| record.map_err(bad_record))))
+        } else {
+            let (_, records) = streams.pop().expect("one unmerged input stream");
+            Ok(Box::new(records.map(|record| record.map_err(bad_record))))
+        }
     }
 
     /// ReadsPathDataSource.query for multiple BAMs. The same readers and

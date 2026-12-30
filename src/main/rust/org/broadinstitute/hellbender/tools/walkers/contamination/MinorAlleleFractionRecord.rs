@@ -39,11 +39,38 @@ pub(crate) fn readFromFile(path:&Path)->HtsResult<(Option<String>,Vec<MinorAllel
         let end=line.getInt("end")?;
         let minorAlleleFraction=line.getDouble("minor_allele_fraction")?;
         crate::simple_interval::SimpleInterval::new(Some(contig),start,end)
-            .map_err(|e|exception("java.lang.IllegalArgumentException",e))?;
+            .map_err(|e|exception(e.class,e.message))?;
         Ok(MinorAlleleFractionRecord{
             interval:ruhtsjdk::htsjdk::samtools::util::Interval::new(contig,start,end),
             minorAlleleFraction
         })
     })?;
     Ok((reader.getMetadata("SAMPLE").map(str::to_owned),records))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segment_table_preserves_interval_error_class_once() {
+        let path = std::env::temp_dir().join(format!(
+            "rugatk-maf-table-{}-{}.tsv", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let header = "#<METADATA>SAMPLE=TUMOR\ncontig\tstart\tend\tminor_allele_fraction\n";
+        std::fs::write(&path, format!("{header}chrSynthetic\t1\t20\t0.25\n")).unwrap();
+        let (sample, rows) = readFromFile(&path).unwrap();
+        assert_eq!(sample.as_deref(), Some("TUMOR"));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].minorAlleleFraction, 0.25);
+        std::fs::write(&path, format!("{header}chrSynthetic\t0\t20\t0.25\n")).unwrap();
+        let error = match readFromFile(&path) {
+            Ok(_) => panic!("invalid interval unexpectedly accepted"), Err(error) => error,
+        };
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(error.0, 3);
+        assert_eq!(error.1.lines().next(), Some("java.lang.IllegalArgumentException: Invalid interval. Contig:chrSynthetic start:0 end:20"));
+        assert_eq!(error.1.matches("java.lang.IllegalArgumentException").count(), 1);
+    }
 }

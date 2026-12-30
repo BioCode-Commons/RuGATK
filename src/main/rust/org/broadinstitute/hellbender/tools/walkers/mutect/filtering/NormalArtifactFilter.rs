@@ -21,7 +21,7 @@ const IMPUTED_NORMAL_BASE_QUALITY: i32 = 30;
 pub struct NormalArtifactFilter<'a> {
     normalPileupPValueThreshold: f64,
     engine: &'a Engine,
-    model: &'a crate::somatic_clustering_model::SomaticClusteringModel,
+    model: crate::mutect2_filtering_engine_native::ModelSource<'a>,
 }
 impl<'a> NormalArtifactFilter<'a> {
     pub fn new(
@@ -32,8 +32,15 @@ impl<'a> NormalArtifactFilter<'a> {
         Self {
             normalPileupPValueThreshold,
             engine,
-            model,
+            model: crate::mutect2_filtering_engine_native::ModelSource::Borrowed(model),
         }
+    }
+}
+impl<'a> NormalArtifactFilter<'a> {
+    pub fn withLearningModel(normalPileupPValueThreshold: f64, engine: &'a Engine,
+        model: &'a std::cell::RefCell<crate::somatic_clustering_model::SomaticClusteringModel>) -> Self {
+        Self { normalPileupPValueThreshold, engine,
+            model: crate::mutect2_filtering_engine_native::ModelSource::Learning(model) }
     }
 }
 impl Mutect2Filter for NormalArtifactFilter<'_> {

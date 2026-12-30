@@ -143,6 +143,11 @@ impl<'a> CalledHaplotypes<'a> {
         Self::new(calls, ordered)
     }
 
+    /// Transfer calls and the original support identities to the region owner.
+    pub fn intoParts(self) -> (Vec<VariantContext>, Vec<MappedHaplotype<'a>>) {
+        (self.calls, self.calledHaplotypes)
+    }
+
     pub fn getCalls(&self) -> &[VariantContext] {
         &self.calls
     }

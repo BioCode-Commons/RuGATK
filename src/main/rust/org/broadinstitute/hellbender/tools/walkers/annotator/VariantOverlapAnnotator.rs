@@ -1,17 +1,21 @@
-//! DB and named comparison INFO flags for VariantAnnotator.
-use super::{internal, user, Builder, HtsResult, Line, ParsedArguments, VC};
+//! DB and named comparison INFO flags shared by variant and read-backed callers.
 use crate::{
+    failure::HtsResult,
     feature_data_source_native::variant_track::FeatureDataSource,
     gatk_variant_context_utils_native::splitVariantContextToBiallelics,
     genotype_assignment_method::GenotypeAssignmentMethod,
     queryname_sam::exception,
-    variant_walker_base_native::{featureTagName, DEFAULT_DRIVING_VARIANTS_LOOKAHEAD_BASES},
+    variant_walker::native::user,
+    variant_walker_base_native::{internal, featureTagName, DEFAULT_DRIVING_VARIANTS_LOOKAHEAD_BASES},
 };
 use ruhtsjdk::htsjdk::{
     io::{HtsPath, IOPath},
-    variant::vcf::{VCFHeaderLineType, VCFInfoHeaderLine, VCFReader, VCFStandardHeaderLines},
+    variant::{
+        variantcontext::{VariantContext as VC, VariantContextBuilder as Builder},
+        vcf::{VCFMetadataLine as Line, VCFHeaderLineType, VCFInfoHeaderLine, VCFReader, VCFStandardHeaderLines},
+    },
 };
-use rupicard_barclay::argparser::tagged_argument_parser::ParsedArgument;
+use rupicard_barclay::argparser::{command_line_argument_parser::ParsedArguments, tagged_argument_parser::ParsedArgument};
 
 use crate::haplotype_event_native::EventKey as Event;
 
@@ -21,13 +25,14 @@ pub(crate) struct VariantOverlapAnnotator {
     source: Vec<Event>,
     matches: Vec<usize>,
     rsID: String,
+    queryLookahead: i32,
 }
 
 const DB: &str = "DB";
 const COMP: &str = "comparison";
 
 impl VariantOverlapAnnotator {
-    pub(super) fn tracks(args: &ParsedArguments) -> HtsResult<Vec<FeatureDataSource>> {
+    pub(crate) fn tracks(args: &ParsedArguments) -> HtsResult<Vec<FeatureDataSource>> {
         let mut inputs = Vec::new();
         for (raw, tag) in args.values(COMP).iter().zip(args.tags(COMP)) {
             inputs.push(FeatureDataSource::new(raw, tag.as_deref().map(featureTagName))?);
@@ -51,14 +56,21 @@ impl VariantOverlapAnnotator {
             }
             names.push(name);
         }
-        if args.has("dbsnp") { names.push(DB.to_owned()); }
+        if args.get("dbsnp").is_some_and(|raw| raw != "null" || args.tags("dbsnp").first().is_some_and(Option::is_some)) {
+            names.push(DB.to_owned());
+        }
         if names.len() != inputs.len() {
             return Err(internal("Incorrect number of comparison VCF tracks"));
         }
-        Ok(Self { tracks: names.into_iter().zip(inputs).collect(), target: Vec::new(), source: Vec::new(), matches: Vec::new(), rsID: String::new() })
+        Ok(Self { tracks: names.into_iter().zip(inputs).collect(), target: Vec::new(), source: Vec::new(), matches: Vec::new(), rsID: String::new(), queryLookahead: DEFAULT_DRIVING_VARIANTS_LOOKAHEAD_BASES })
     }
 
-    pub(super) fn getOverlapNames(&self, lines: &mut Vec<Line>) -> HtsResult<()> {
+    pub(crate) fn withQueryLookahead(mut self, bases: i32) -> Self {
+        self.queryLookahead = bases;
+        self
+    }
+
+    pub(crate) fn getOverlapNames(&self, lines: &mut Vec<Line>) -> HtsResult<()> {
         for (name, _) in &self.tracks {
             let line = if let Some(standard) = VCFStandardHeaderLines::getInfoLineWithPolicy(name, false)
                 .map_err(internal)? {
@@ -84,7 +96,7 @@ impl VariantOverlapAnnotator {
         for index in db.then_some(count - 1).into_iter().chain(0..count - usize::from(db)) {
             let (key, track) = &mut self.tracks[index];
             let mut matches = false;
-            for other in track.getValues(vc.getContig(), vc.getStart(), vc.getEnd(), DEFAULT_DRIVING_VARIANTS_LOOKAHEAD_BASES)? {
+            for other in track.getValues(vc.getContig(), vc.getStart(), vc.getEnd(), self.queryLookahead)? {
                 if other.getStart() != vc.getStart() || other.isFiltered() { continue; }
                 Self::splitVariantContextToEvents(other, &mut self.source)?;
                 if self.source.iter().any(|candidate| self.target.contains(candidate)) {

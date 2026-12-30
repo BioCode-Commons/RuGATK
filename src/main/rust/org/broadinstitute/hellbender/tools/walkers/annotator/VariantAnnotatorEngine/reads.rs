@@ -1,6 +1,7 @@
 //! Read-backed HC annotations, in the order resolved by the command line.
-//! The supplied sites have no external overlaps, annotation expressions,
-//! fragment annotations or founder restriction. Other INFO requests fail
+//! Optional native overlap tracks are applied before HC reverse trimming.
+//! Annotation expressions, fragment annotations and founder restriction
+//! require separate support. Other INFO requests fail
 //! explicitly instead of silently using the no-read genotyping logic.
 #![allow(non_snake_case)]
 
@@ -138,9 +139,24 @@ pub struct VariantAnnotatorEngine {
     depth: DepthPerSampleHC,
     strands: StrandBiasBySample,
     warnedInbreedingCoeff: bool,
+    overlaps: Option<crate::variant_overlap_annotator_native::VariantOverlapAnnotator>,
+    asMappingQuality: crate::as_rms_mapping_quality_native::ReadLikelihoods,
 }
 
 impl VariantAnnotatorEngine {
+    pub(crate) fn withOverlaps(mut self, overlaps: crate::variant_overlap_annotator_native::VariantOverlapAnnotator) -> Self {
+        self.overlaps = Some(overlaps);
+        self
+    }
+
+    pub(crate) fn overlapHeaderLines(&self, lines: &mut Vec<ruhtsjdk::htsjdk::variant::vcf::VCFMetadataLine>) -> HtsResult<()> {
+        self.overlaps.as_ref().map_or(Ok(()), |overlaps| overlaps.getOverlapNames(lines))
+    }
+
+    pub(crate) fn close(&mut self) -> HtsResult<()> {
+        self.overlaps.as_mut().map_or(Ok(()), |overlaps| overlaps.close())
+    }
+
     fn annotateGenotypes<R: AnnotationRead>(
         &mut self,
         vc: &VariantContext,
@@ -338,6 +354,16 @@ impl VariantAnnotatorEngine {
                         mq::annotate(qualities).map(|s| (VCFConstants::RMS_MAPPING_QUALITY_KEY, s))
                     }
                 }
+                Info::ASRMSMappingQuality => {
+                    let value = self.asMappingQuality.annotate(&vc,likelihoods,useRawAnnotations,warn)?;
+                    let key = if useRawAnnotations {crate::gatk_vcf_constants::AS_RAW_RMS_MAPPING_QUALITY_KEY}
+                        else {crate::gatk_vcf_constants::AS_RMS_MAPPING_QUALITY_KEY};
+                    Some((key,value))
+                }
+                // In fixed GATK 4.7 RawGtCount.annotate and annotateRawData
+                // both return null. Its header/reduction role is intentional;
+                // do not synthesize counts from this read-backed call.
+                Info::RawGtCount => None,
                 other => {
                     return Err(Failure(
                         69,
@@ -349,13 +375,20 @@ impl VariantAnnotatorEngine {
                 info.push((k.to_string(), VariantAttribute::String(v)));
             }
         }
-        if info.is_empty() {
-            return Ok(vc);
+        let annotated = if info.is_empty() {
+            vc
+        } else {
+            let mut builder = VariantContextBuilder::fromOwnedVariant(vc);
+            for (k, v) in info {
+                builder.attribute(k, v);
+            }
+            builder.makeOwned().map_err(failure)?
+        };
+        // GATK annotates overlaps after INFO/genotypes and before HC reverse
+        // trimming. Do not annotate finalized reference-confidence blocks.
+        match self.overlaps.as_mut() {
+            Some(overlaps) => overlaps.annotateOverlaps(annotated),
+            None => Ok(annotated),
         }
-        let mut builder = VariantContextBuilder::fromOwnedVariant(vc);
-        for (k, v) in info {
-            builder.attribute(k, v);
-        }
-        builder.makeOwned().map_err(failure)
     }
 }

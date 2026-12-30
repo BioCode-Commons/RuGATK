@@ -82,18 +82,21 @@ pub type RegionAlignmentData =
 
 /// Read-backed view for a region formed after sharding. The records remain
 /// owned by the partition and are never converted to a second SAMRecord.
-pub struct AssemblyRegionWithReads<'a> {
+pub type AssemblyRegionWithReads<'a> = ReadBackedAssemblyRegion<&'a ruhtsjdk::htsjdk::samtools::SAMRecord>;
+
+/// Shared handles permit streaming ownership without copying SAM records.
+pub struct ReadBackedAssemblyRegion<R> {
     region: AssemblyRegion,
     alignmentData: Vec<RegionAlignmentData>,
-    reads: Vec<&'a ruhtsjdk::htsjdk::samtools::SAMRecord>,
+    reads: Vec<R>,
 }
-impl std::ops::Deref for AssemblyRegionWithReads<'_> {
+impl<R> std::ops::Deref for ReadBackedAssemblyRegion<R> {
     type Target = AssemblyRegion;
     fn deref(&self) -> &Self::Target {
         &self.region
     }
 }
-impl<'a> AssemblyRegionWithReads<'a> {
+impl<R: std::borrow::Borrow<ruhtsjdk::htsjdk::samtools::SAMRecord>> ReadBackedAssemblyRegion<R> {
     pub(crate) fn new(region: AssemblyRegion) -> Self {
         Self {
             region,
@@ -103,17 +106,18 @@ impl<'a> AssemblyRegionWithReads<'a> {
     }
     pub(crate) fn addAll(
         &mut self,
-        reads: impl IntoIterator<Item = HtsResult<&'a ruhtsjdk::htsjdk::samtools::SAMRecord>>,
+        reads: impl IntoIterator<Item = HtsResult<R>>,
     ) -> HtsResult<()> {
         for read in reads {
             self.add(read?)?;
         }
         Ok(())
     }
-    pub(crate) fn add(&mut self, read: &'a ruhtsjdk::htsjdk::samtools::SAMRecord) -> HtsResult<()> {
+    pub(crate) fn add(&mut self, record: R) -> HtsResult<()> {
         use crate::{
             activity_profile_state::invalid, positional_downsampler_native::commonToString,
         };
+        let read = record.borrow();
         let start = read.getAlignmentStart();
         let contig = read.getReferenceName();
         let end = read
@@ -124,6 +128,7 @@ impl<'a> AssemblyRegionWithReads<'a> {
             return Err(invalid(format!("Read location {contig}:{start}-{end} doesn't overlap with active region padded span {padded}")));
         }
         if let Some(last) = self.reads.last() {
+            let last = last.borrow();
             if last.getReferenceName() != contig {
                 return Err(invalid(format!("Attempting to add a read to ActiveRegion not on the same contig as other reads: lastRead {} attempting to add {}",commonToString(last)?,commonToString(read)?)));
             }
@@ -131,10 +136,10 @@ impl<'a> AssemblyRegionWithReads<'a> {
                 return Err(invalid(format!("Attempting to add a read to ActiveRegion out of order w.r.t. other reads: lastRead {} at {} attempting to add {} at {start}",commonToString(last)?,last.getAlignmentStart(),commonToString(read)?)));
             }
         }
-        self.reads.push(read);
+        self.reads.push(record);
         Ok(())
     }
-    pub fn getReads(&self) -> &[&'a ruhtsjdk::htsjdk::samtools::SAMRecord] {
+    pub fn getReads(&self) -> &[R] {
         &self.reads
     }
     pub fn size(&self) -> usize {
@@ -153,8 +158,8 @@ impl<'a> AssemblyRegionWithReads<'a> {
 
 /// A region may own its read records or refer to the records in the state
 /// iterator. Trimming uses the same implementation for either storage form.
-impl<'a> AssemblyRegionWithReads<'a> {
-    pub fn asTrimInput(&self) -> trim::AssemblyRegion<'_, &'a ruhtsjdk::htsjdk::samtools::SAMRecord> {
+impl<R: std::borrow::Borrow<ruhtsjdk::htsjdk::samtools::SAMRecord>> ReadBackedAssemblyRegion<R> {
+    pub fn asTrimInput(&self) -> trim::AssemblyRegion<'_, R> {
         trim::AssemblyRegion {
             activeSpan: self.getSpan(),
             paddedSpan: self.getPaddedSpan(),

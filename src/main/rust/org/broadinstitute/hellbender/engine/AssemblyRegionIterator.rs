@@ -5,11 +5,11 @@ use crate::{
     activity_profile_state_iterator::{exhausted, unsupported, ActivityProfileStateIterator},
     alignment_and_reference_context::AlignmentAndReferenceContext,
     assembly_region::{
-        AssemblyRegion, AssemblyRegionWithReads, RegionAlignmentContext, RegionAlignmentData,
+        AssemblyRegion, ReadBackedAssemblyRegion, RegionAlignmentContext, RegionAlignmentData,
     },
     assembly_region_argument_collection::AssemblyRegionArgumentCollection,
     assembly_region_evaluator::AssemblyRegionEvaluator,
-    assembly_region_walker_context::AssemblyRegionWalkerContext,
+    assembly_region_walker_context::ReadBackedAssemblyRegionWalkerContext,
     band_pass_activity_profile::{BandPassActivityProfile, DEFAULT_SIGMA, MAX_FILTER_SIZE},
     failure::{Failure, HtsResult},
     multi_interval_shard::MultiIntervalShard,
@@ -17,13 +17,13 @@ use crate::{
     simple_interval::SimpleInterval,
 };
 use ruhtsjdk::htsjdk::samtools::{SAMFileHeader, SAMRecord};
-use std::{collections::VecDeque, rc::Rc, sync::Arc};
-pub struct AssemblyRegionIterator<'a, E, F = ()> {
+use std::{borrow::Borrow, collections::VecDeque, rc::Rc, sync::Arc};
+pub struct AssemblyRegionIterator<'a, E, F = (), R = &'a SAMRecord> {
     readHeader: Arc<SAMFileHeader>,
     assemblyRegionArgs: &'a AssemblyRegionArgumentCollection,
-    readyRegion: Option<AssemblyRegionWithReads<'a>>,
+    readyRegion: Option<ReadBackedAssemblyRegion<R>>,
     pendingRegions: VecDeque<AssemblyRegion>,
-    locusIterator: ActivityProfileStateIterator<'a, E, F>,
+    locusIterator: ActivityProfileStateIterator<'a, E, F, R>,
     activityProfile: BandPassActivityProfile,
     pendingAlignmentData: Option<VecDeque<RegionAlignmentData>>,
 }
@@ -52,10 +52,51 @@ impl<'a, E: AssemblyRegionEvaluator<F>, F> AssemblyRegionIterator<'a, E, F> {
             trackPileups,
         )
     }
+    /// Read the source lazily. Shared handles preserve record identity across
+    /// the lookahead queue and overlapping regions; no whole-contig collection
+    /// or SAMRecord cloning is required.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fromOwnedReads(
+        intervals: &'a [SimpleInterval],
+        reads: impl Iterator<Item = HtsResult<SAMRecord>> + 'a,
+        header: Arc<SAMFileHeader>,
+        reference: Option<&'a mut ReferenceContext>,
+        features: Option<&'a mut F>,
+        evaluator: E,
+        args: &'a AssemblyRegionArgumentCollection,
+        trackPileups: bool,
+    ) -> HtsResult<AssemblyRegionIterator<'a, E, F, Rc<SAMRecord>>> {
+        AssemblyRegionIterator::withReads(
+            intervals, reads.map(|read| read.map(Rc::new)), header,
+            reference, features, evaluator, args, trackPileups,
+        )
+    }
+
+    /// A positional downsampler already owns shared records. Preserve those
+    /// handles directly instead of cloning or wrapping the SAM objects again.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fromSharedReads(
+        intervals: &'a [SimpleInterval],
+        reads: impl Iterator<Item = HtsResult<Rc<SAMRecord>>> + 'a,
+        header: Arc<SAMFileHeader>,
+        reference: Option<&'a mut ReferenceContext>,
+        features: Option<&'a mut F>,
+        evaluator: E,
+        args: &'a AssemblyRegionArgumentCollection,
+        trackPileups: bool,
+    ) -> HtsResult<AssemblyRegionIterator<'a, E, F, Rc<SAMRecord>>> {
+        AssemblyRegionIterator::withReads(
+            intervals, reads, header, reference, features, evaluator, args, trackPileups,
+        )
+    }
+}
+impl<'a, E: AssemblyRegionEvaluator<F>, F, R: Borrow<SAMRecord> + Clone + 'a>
+    AssemblyRegionIterator<'a, E, F, R>
+{
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn withReads(
         intervals: &'a [SimpleInterval],
-        reads: impl Iterator<Item = HtsResult<&'a SAMRecord>> + 'a,
+        reads: impl Iterator<Item = HtsResult<R>> + 'a,
         header: Arc<SAMFileHeader>,
         reference: Option<&'a mut ReferenceContext>,
         features: Option<&'a mut F>,
@@ -89,15 +130,15 @@ impl<'a, E: AssemblyRegionEvaluator<F>, F> AssemblyRegionIterator<'a, E, F> {
     pub fn hasNext(&self) -> bool {
         self.readyRegion.is_some()
     }
-    pub fn tryNext(&mut self) -> HtsResult<AssemblyRegionWithReads<'a>> {
+    pub fn tryNext(&mut self) -> HtsResult<ReadBackedAssemblyRegion<R>> {
         let current = self.readyRegion.take().ok_or_else(exhausted)?;
         self.readyRegion = self.loadNextAssemblyRegion(current.getReads())?;
         Ok(current)
     }
-    pub fn nextContext(&mut self) -> HtsResult<AssemblyRegionWalkerContext<'a, '_, F>> {
+    pub fn nextContext(&mut self) -> HtsResult<ReadBackedAssemblyRegionWalkerContext<'_, F, R>> {
         let ar = self.tryNext()?;
         let (reference, features) = self.locusIterator.contextSources();
-        Ok(AssemblyRegionWalkerContext::new(ar, reference, features))
+        Ok(ReadBackedAssemblyRegionWalkerContext::new(ar, reference, features))
     }
     fn queue(&mut self, force: bool) -> HtsResult<()> {
         let a = self.assemblyRegionArgs;
@@ -112,8 +153,8 @@ impl<'a, E: AssemblyRegionEvaluator<F>, F> AssemblyRegionIterator<'a, E, F> {
     }
     fn loadNextAssemblyRegion(
         &mut self,
-        previous: &[&'a SAMRecord],
-    ) -> HtsResult<Option<AssemblyRegionWithReads<'a>>> {
+        previous: &[R],
+    ) -> HtsResult<Option<ReadBackedAssemblyRegion<R>>> {
         let mut next = None;
         while self.locusIterator.hasNext() {
             if let Some(end) = self.activityProfile.getEnd() {
@@ -155,15 +196,15 @@ impl<'a, E: AssemblyRegionEvaluator<F>, F> AssemblyRegionIterator<'a, E, F> {
             }
         }
         let Some(region) = next else { return Ok(None) };
-        let mut result = AssemblyRegionWithReads::new(region);
+        let mut result = ReadBackedAssemblyRegion::new(region);
         self.fillNextAssemblyRegionWithReads(&mut result, previous)?;
         self.fillNextAssemblyRegionWithPileupData(&mut result);
         Ok(Some(result))
     }
     fn fillNextAssemblyRegionWithReads(
         &mut self,
-        region: &mut AssemblyRegionWithReads<'a>,
-        previous: &[&'a SAMRecord],
+        region: &mut ReadBackedAssemblyRegion<R>,
+        previous: &[R],
     ) -> HtsResult<()> {
         let overlaps = |read: &SAMRecord, span: &SimpleInterval| -> HtsResult<bool> {
             Ok(span.getContig() == read.getReferenceName()
@@ -173,29 +214,30 @@ impl<'a, E: AssemblyRegionEvaluator<F>, F> AssemblyRegionIterator<'a, E, F> {
                     .map_err(|e| Failure(3, e.to_string()))?
                     >= span.getStart())
         };
-        for &read in previous {
-            if overlaps(read, region.getPaddedSpan())? {
-                region.add(read)?;
+        for read in previous {
+            if overlaps(read.borrow(), region.getPaddedSpan())? {
+                region.add(read.clone())?;
             }
         }
         let cache = self.locusIterator.readCache();
         let index = self
             .readHeader
             .getSequenceIndex(region.getPaddedSpan().getContig());
-        while let Some(&read) = cache.front() {
+        while let Some(record) = cache.front() {
+            let read = record.borrow();
             let span = region.getPaddedSpan();
             let ri = self.readHeader.getSequenceIndex(read.getReferenceName());
             if ri > index || ri == index && read.getAlignmentStart() > span.getEnd() {
                 break;
             }
-            cache.pop_front();
-            if overlaps(read, span)? {
-                region.add(read)?;
+            let record = cache.pop_front().expect("observed cached read");
+            if overlaps(record.borrow(), span)? {
+                region.add(record)?;
             }
         }
         Ok(())
     }
-    fn fillNextAssemblyRegionWithPileupData(&mut self, region: &mut AssemblyRegionWithReads<'a>) {
+    fn fillNextAssemblyRegionWithPileupData(&mut self, region: &mut ReadBackedAssemblyRegion<R>) {
         let Some(data) = self.pendingAlignmentData.as_mut() else {
             return;
         };
@@ -219,8 +261,8 @@ impl<'a, E: AssemblyRegionEvaluator<F>, F> AssemblyRegionIterator<'a, E, F> {
         Err(unsupported())
     }
 }
-impl<'a, E: AssemblyRegionEvaluator<F>, F> Iterator for AssemblyRegionIterator<'a, E, F> {
-    type Item = HtsResult<AssemblyRegionWithReads<'a>>;
+impl<'a, E: AssemblyRegionEvaluator<F>, F, R: Borrow<SAMRecord> + Clone + 'a> Iterator for AssemblyRegionIterator<'a, E, F, R> {
+    type Item = HtsResult<ReadBackedAssemblyRegion<R>>;
     fn next(&mut self) -> Option<Self::Item> {
         self.hasNext().then(|| self.tryNext())
     }

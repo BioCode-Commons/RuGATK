@@ -1,0 +1,187 @@
+{
+  "directory": "/home/jiapengz/rugatk-acceptance-20261229-f5410fb/gap-candidate20/bin",
+  "passed": true,
+  "errors": [],
+  "native_files": [
+    {
+      "path": "find_bad_kmers_probe",
+      "sha256": "7e3eb60e56dd5fa42e37feb70f49cab2ebd010e0d69207745c9d25b8093585a3",
+      "needed": [
+        "libgcc_s.so.1",
+        "libc.so.6",
+        "ld-linux-x86-64.so.2"
+      ],
+      "java_exports": []
+    },
+    {
+      "path": "gatk",
+      "sha256": "47fa3735657157f5a51b360946c51d35d093aa8a889a04317d575a5e411f27a0",
+      "needed": [
+        "libgcc_s.so.1",
+        "libc.so.6",
+        "ld-linux-x86-64.so.2"
+      ],
+      "java_exports": []
+    },
+    {
+      "path": "gatk-feature-index",
+      "sha256": "154e91e758ec494c69b9d24e91a498c577a7e2fbd292a91023c5e5915c0ac968",
+      "needed": [
+        "libgcc_s.so.1",
+        "libc.so.6",
+        "ld-linux-x86-64.so.2"
+      ],
+      "java_exports": []
+    },
+    {
+      "path": "gatk-genotype-math",
+      "sha256": "7264f2caedb037950271ec1537c9776d02db33cbd8e77ea696babf7a1d57eff7",
+      "needed": [
+        "libgcc_s.so.1",
+        "libm.so.6",
+        "libc.so.6",
+        "ld-linux-x86-64.so.2"
+      ],
+      "java_exports": []
+    },
+    {
+      "path": "gatk-read-input",
+      "sha256": "cc3a9e4c672c8a4eda8180c50798dfa89656239217a187b2e1606cf319d93303",
+      "needed": [
+        "libgcc_s.so.1",
+        "libm.so.6",
+        "libc.so.6",
+        "ld-linux-x86-64.so.2"
+      ],
+      "java_exports": []
+    },
+    {
+      "path": "gatk-reference-input",
+      "sha256": "f29eecc51a993751caf48d92aabab47e14645aa3ee316b8a1d454ceac90dbbff",
+      "needed": [
+        "libz.so.1",
+        "libgcc_s.so.1",
+        "libm.so.6",
+        "libc.so.6",
+        "ld-linux-x86-64.so.2"
+      ],
+      "java_exports": []
+    },
+    {
+      "path": "gatk-reference-output",
+      "sha256": "f7f5e19a65e8ad9157f702a594c8dbe5a0bbf0917da51e0a7a6ddefb1b2d73f3",
+      "needed": [
+        "libgcc_s.so.1",
+        "libc.so.6",
+        "ld-linux-x86-64.so.2"
+      ],
+      "java_exports": []
+    },
+    {
+      "path": "gatk-rs",
+      "sha256": "1a45da874e90fd4b62164bb11eed549784abcaad8bb91406798592926b7b98f5",
+      "needed": [
+        "libz.so.1",
+        "libgcc_s.so.1",
+        "libm.so.6",
+        "libc.so.6",
+        "ld-linux-x86-64.so.2"
+      ],
+      "java_exports": []
+    },
+    {
+      "path": "gatk-variant-input",
+      "sha256": "88d46dad886c8c031afba67989029d40a4a98fa8850acbf7b8dad08b9ed687d0",
+      "needed": [
+        "libz.so.1",
+        "libgcc_s.so.1",
+        "libm.so.6",
+        "libc.so.6",
+        "ld-linux-x86-64.so.2"
+      ],
+      "java_exports": []
+    },
+    {
+      "path": "librugatk_bwa.so",
+      "sha256": "f3d682bd708d62faad19f5066aa7906176b3d0a938300ccf5338573cf47225ec",
+      "needed": [
+        "libm.so.6",
+        "libz.so.1",
+        "libc.so.6"
+      ],
+      "java_exports": []
+    },
+    {
+      "path": "librugatk_deflate.so",
+      "sha256": "d39ca573c8794e7eeb1665fd0466882bafbb3213487b0ed0fa0c17c75887048d",
+      "needed": [
+        "libc.so.6"
+      ],
+      "java_exports": []
+    },
+    {
+      "path": "pathseq_kmer_reader",
+      "sha256": "26f1325657b9e74e3fbfb542ab9530de08854c37928877caa501d9c078cacc81",
+      "needed": [
+        "libgcc_s.so.1",
+        "libc.so.6",
+        "ld-linux-x86-64.so.2"
+      ],
+      "java_exports": []
+    },
+    {
+      "path": "pathseq_score_header_probe",
+      "sha256": "ff34b0ae1ddeb347bc39031e8b0baa9f8d82b24c93b4c06db6b32b005c098e38",
+      "needed": [
+        "libgcc_s.so.1",
+        "libm.so.6",
+        "libc.so.6",
+        "ld-linux-x86-64.so.2"
+      ],
+      "java_exports": []
+    },
+    {
+      "path": "pathseq_score_io_probe",
+      "sha256": "d0f9af6e244b15c839ff7e517b949bd6bce7ea69d66529bf0c960e24788996b4",
+      "needed": [
+        "libgcc_s.so.1",
+        "libm.so.6",
+        "libc.so.6",
+        "ld-linux-x86-64.so.2"
+      ],
+      "java_exports": []
+    },
+    {
+      "path": "pathseq_score_probe",
+      "sha256": "2ddb64d2dd8aac20d2ec9e7985d23c35763502bf8150ec27aa320e4a9905846b",
+      "needed": [
+        "libgcc_s.so.1",
+        "libc.so.6",
+        "ld-linux-x86-64.so.2"
+      ],
+      "java_exports": []
+    },
+    {
+      "path": "pathseq_score_reads_probe",
+      "sha256": "b06afed59729a6318fe282121a20cd8cd7ce15ad6e95b8b47dc4f63ac1ce7614",
+      "needed": [
+        "libgcc_s.so.1",
+        "libm.so.6",
+        "libc.so.6",
+        "ld-linux-x86-64.so.2"
+      ],
+      "java_exports": []
+    },
+    {
+      "path": "pathseq_taxonomy_reader",
+      "sha256": "285d2d60e48883ca81fbc12a47521867b44c0126355f2b4ca09406fc4d9d7635",
+      "needed": [
+        "libgcc_s.so.1",
+        "libc.so.6",
+        "ld-linux-x86-64.so.2"
+      ],
+      "java_exports": []
+    }
+  ],
+  "scope": "Package contents, native entry points, exported JNI symbols and ELF dependencies. Static libraries and unexecuted optional process paths require source/dependency review and data-run traces."
+}

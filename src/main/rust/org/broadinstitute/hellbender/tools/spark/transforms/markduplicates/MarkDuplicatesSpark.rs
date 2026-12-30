@@ -27,6 +27,12 @@ use rupicard_barclay::argparser::command_line_argument_parser::{
 use rupicard_core::picard::sam::markduplicates::util::optical_duplicate_finder::OpticalDuplicateFinder;
 use std::sync::Arc;
 
+#[path = "MarkDuplicatesSparkMultiInput.rs"]
+mod multi_input;
+#[path = "../../bwa/SamTextPartitions.rs"]
+mod sam_text_partitions;
+pub(crate) use multi_input::run as runMultipleInputs;
+
 pub(crate) const ARGUMENTS: [Spec<'static>; 3] = [
     Spec::new("metrics-file", "M", false, false),
     Spec::new("allow-multiple-sort-orders-in-input", "", true, false),
@@ -56,24 +62,6 @@ fn treatAsReadGroupOrdered(header: &SAMFileHeader, unsorted: bool) -> bool {
 pub(crate) fn customCommandLineValidation(args: &ParsedArguments) -> HtsResult<Options> {
     let md = MarkDuplicatesSparkArgumentCollection::parse(args, true)?;
     let finder = optical_duplicates_arguments::finder(args)?;
-    if args.values("input").len() > 1 {
-        if args.get("allow-multiple-sort-orders-in-input") != Some("true") {
-            for path in args.values("input") {
-                let reader = ReadsSparkSource::new(path, args, None, 1, 0)?;
-                let header = reader.getInputHeader()?;
-                if !treatAsReadGroupOrdered(
-                    header,
-                    args.get("treat-unsorted-as-querygroup-ordered") == Some("true"),
-                ) {
-                    return Err(user(format!("Multiple inputs to MarkDuplicatesSpark detected. MarkDuplicatesSpark requires all inputs to be queryname sorted or querygroup-sorted for multi-input processing but input {path} was sorted in {} order",header.toString())));
-                }
-            }
-        }
-        return Err(Failure(
-            69,
-            "Local duplicate marking requires a single input file.".into(),
-        ));
-    }
     Ok(Options { finder, md })
 }
 
@@ -261,6 +249,21 @@ pub(crate) fn runTool(
     if count == 1 {
         inputSizes[0] = reads.len();
     }
+    finish(reads, inputSizes, header, args, settings, options, reducers, firstRdd, sortNames, false)
+}
+
+fn finish(
+    mut reads: Vec<SAMRecord>,
+    inputSizes: Vec<usize>,
+    mut header: SAMFileHeader,
+    args: &ParsedArguments,
+    settings: WriteArguments,
+    mut options: Options,
+    reducers: usize,
+    firstRdd: u32,
+    sortNames: bool,
+    alreadyGrouped: bool,
+) -> HtsResult<()> {
     let sizes = if sortNames {
         sortUsingPartitionedElementsAsKeys(&mut reads, &inputSizes, reducers, firstRdd, |a, b| {
             ReadQueryNameComparator.compare(a, b).map(|i| i.cmp(&0))
@@ -268,7 +271,11 @@ pub(crate) fn runTool(
     } else {
         inputSizes
     };
-    let mut partitions = putReadsWithTheSameNameInTheSamePartition(&reads, sizes)?;
+    let mut partitions = if alreadyGrouped && !sortNames {
+        sizes
+    } else {
+        putReadsWithTheSameNameInTheSamePartition(&reads, sizes)?
+    };
     if options.md.removeSequencingDuplicates
         && options.md.taggingPolicy == DuplicateTaggingPolicy::DontTag
     {

@@ -1,0 +1,23 @@
+[package]
+name = "rupicard-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+commons-math = { path = "../../third_party/Commons Math" }
+rupicard-barclay = { path = "../../third_party/Barclay" }
+rupicard-boundary = { path = "../boundary" }
+rupicard-commons-io = { path = "../../third_party/Commons IO" }
+rupicard-commons-lang = { path = "../../third_party/Commons Lang" }
+rupicard-gcs-nio = { path = "../../third_party/Google Cloud Storage NIO" }
+rupicard-htsjdk = { path = "../../third_party/HTSJDK" }
+rupicard-jdk = { path = "../../third_party/JDK" }
+rupicard-zlib = { path = "../../third_party/zlib" }
+rupicard-spi = { path = "../spi" }
+roxmltree = "=0.21.3"
+ruhtsjdk = { git = "https://github.com/BioCode-Commons/RuHTSJDK.git", rev = "d503df096ea1d17891faf7327d144603645556a0" }

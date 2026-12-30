@@ -54,7 +54,12 @@ use rupicard_barclay::argparser::command_line_argument_parser::{
 };
 use std::{process::ExitCode, sync::Arc};
 
-/// Local BAM executor. The resolver must supply an
+#[path = "SamTextPartitions.rs"]
+mod sam_text_partitions;
+#[path = "../transforms/markduplicates/MarkDuplicatesSparkCramPartitions.rs"]
+mod cram_partitions;
+
+/// Local BAM/SAM/CRAM executor. The resolver must supply an
 /// already trusted BWA image. This layer never opens a caller-supplied
 /// binary image as a native index or invokes Spark workers.
 pub fn run_local(
@@ -171,22 +176,28 @@ pub(crate) fn instanceMain<T: LocalAlignmentJob>(
         }
         let input = args.get("input").ok_or("Missing reads")?;
         let path = HtsPath::new(input).map_err(user)?;
+        let sam = path.isSam();
+        let cram = path.isCram();
         let split = bamPartitionSplitSize(&args)?;
-        let mut source =
-            ReadsSparkSource::new(input, &args, Some(referencePath), context.workers, split)?;
+        // GATKSparkTool's Disq traversal discovers default BAI/CRAI files;
+        // it does not forward the explicit read-index argument.
+        let mut source = ReadsSparkSource::withIndex(
+            input, &args, Some(referencePath), context.workers, split, None,
+        )?;
         let length = path.toPath().map_err(user)?.metadata().map_err(user)?.len();
         let (limit, parts) = ReadsSparkSource::bamPartitionLayout(
             length,
             split,
-            args.get("use-nio") == Some("true"),
+            // Disq's SAM source always uses Hadoop TextInputFormat.
+            !sam && args.get("use-nio") == Some("true"),
         );
-        if !path.isBam() {
-            return Err(Failure(69, "Local BWA alignment requires BAM input.".into()));
+        if !path.isBam() && !sam && !cram {
+            return Err(Failure(69, "Local BWA alignment requires BAM, SAM or CRAM input.".into()));
         }
         let mut sbi = path.toPath().map_err(user)?.as_os_str().to_owned();
         sbi.push(".sbi");
-        let hasSbi = std::path::Path::new(&sbi).is_file();
-        if parts > 1 {
+        let hasSbi = path.isBam() && std::path::Path::new(&sbi).is_file();
+        if path.isBam() && parts > 1 {
             source.includeFileSource()?;
         }
         let mut indexed = if hasSbi && parts > 1 {
@@ -200,7 +211,19 @@ pub(crate) fn instanceMain<T: LocalAlignmentJob>(
         let reducers = settings.getRecommendedNumReducers(length);
         // BwaSpark selects NoValidationCollection because unaligned
         // inputs need not have a matching sequence dictionary.
-        let (intervals, unmapped) = GATKSparkTool::initializeIntervals(&args, Some(&dict))?;
+        let (intervals, mut unmapped) = GATKSparkTool::initializeIntervals(&args, Some(&dict))?;
+        if !sam && intervals.is_some() && !source.hasIndex() {
+            let uri = path.getURI().replacen("file:///", "file:/", 1);
+            return Err(Failure(3, format!("java.lang.IllegalArgumentException: Intervals set but no index file found for {uri}")));
+        }
+        let unplacedPartition = if cram && unmapped {
+            cram_unplaced_partition(&path, referencePath, &args, limit, parts)?
+        } else { None };
+        if cram && unmapped && unplacedPartition.is_none() {
+            // Disq does not run queryUnmapped when the converted CRAI has
+            // no last mapped linear bin, even for an all-unmapped file.
+            unmapped = false;
+        }
         let header = BwaSparkEngine::prepareHeader(source.sharedHeader(), Some(&dict))?;
         let mut filters = read_walker_native::sam::spark_filters(
             &args,
@@ -214,7 +237,10 @@ pub(crate) fn instanceMain<T: LocalAlignmentJob>(
         // RangePartitioner samples the keys of the pair RDD. Relative to
         // ReadsSparkSink, alignment adds a mapPartitions and duplicate
         // marking adds its own shuffle stages before the output sort.
-        let keyRdd = 15 - 2 * u32::from(hasSbi)
+        // Relative to unindexed BAM, Disq allocates one fewer RDD for
+        // CRAM/indexed BAM and two fewer for SAM, for both header loading
+        // and the read traversal. Preserve the sampling seed for shards.
+        let keyRdd = 15 - 2 * u32::from(hasSbi || cram) - 4 * u32::from(sam)
             + 4 * u32::from(source.readNameGrouped) + 1
             + 13 * u32::from(T::ALWAYS_PAIRED);
         let compute = || -> HtsResult<(Vec<SAMRecord>, Vec<usize>)> {
@@ -252,18 +278,14 @@ pub(crate) fn instanceMain<T: LocalAlignmentJob>(
                 Ok(())
             };
             let mut current = 0;
-            source.forEachOwnedRead(Vec::new(), intervals.as_deref(), unmapped, |read| {
-                let mut id = match indexed.as_mut() {
-                    Some(index) => index.partition(&read)?,
-                    None => ReadsSparkSource::bamPartitionIndex(&read, limit, parts)?,
-                };
+            let mut accept = |read: SAMRecord, mut id: usize| -> HtsResult<()> {
                 // Spark shifts each split's leading query-name group to
                 // its predecessor before running any read filters.
                 if let Some(groups) = grouped.as_mut() {
                     id = groups.putReadsWithTheSameNameInTheSamePartition(id, read.getReadName());
                 }
                 if id < current {
-                    return Err(Failure(69, "Non-monotonic BWA BAM split order.".into()));
+                    return Err(Failure(69, "Non-monotonic BWA input split order.".into()));
                 }
                 while current < id {
                     align(&mut input)?;
@@ -273,7 +295,65 @@ pub(crate) fn instanceMain<T: LocalAlignmentJob>(
                     input.push(read);
                 }
                 Ok(())
-            })?;
+            };
+            if sam {
+                use ruhtsjdk::htsjdk::samtools::{SAMLineParser, ValidationStringency};
+                use std::{fs::File, io::BufReader};
+                let parser = SAMLineParser::withStringency(
+                    source.sharedHeader(),
+                    ValidationStringency::valueOf(args.get("read-validation-stringency").unwrap_or("SILENT"))
+                        .map_err(user)?,
+                );
+                let file = File::open(path.toPath().map_err(user)?).map_err(user)?;
+                let mut lines = sam_text_partitions::SamTextPartitions::new(BufReader::new(file), limit, parts);
+                while let Some((partition, line)) = lines.next_line().map_err(user)? {
+                    // This is Disq's SAM source filter, not a second SAM parser.
+                    if line.starts_with('@') {
+                        continue;
+                    }
+                    let read = parser.parseLine(&line).map_err(|error| {
+                        Failure(3, format!("{}: {error}", error.className()))
+                    })?;
+                    if read_overlaps_traversal(&read, intervals.as_deref(), unmapped)? {
+                        accept(read, partition)?;
+                    }
+                }
+            } else if cram && parts > 1 {
+                let mut containers = cram_partitions::CramRecordPartitions::open(
+                    path.toPath().map_err(user)?, limit, parts,
+                )?;
+                let mut batches: Vec<Vec<SAMRecord>> = (0..parts).map(|_| Vec::new()).collect();
+                // A CRAM record has no BAM virtual offset. Pair the decoded
+                // stream with each container's record count, preserving
+                // physical batches before query-group transfer and filters.
+                source.forEachOwnedRead(Vec::new(), None, false, |read| {
+                    let partition = containers.next_partition()?;
+                    if read_overlaps_traversal(&read, intervals.as_deref(), unmapped)? {
+                        // Disq appends queryUnmapped to the partition holding
+                        // the last linear-bin pointer, not the physical offset
+                        // of each unplaced record. Buffer before batch alignment
+                        // because that pointer may precede later mapped reads.
+                        let partition = if read.getReadUnmappedFlag() && read.getAlignmentStart() == 0 {
+                            unplacedPartition.unwrap_or(partition)
+                        } else { partition };
+                        batches[partition].push(read);
+                    }
+                    Ok(())
+                })?;
+                containers.finish()?;
+                for (partition, batch) in batches.into_iter().enumerate() {
+                    for read in batch { accept(read, partition)?; }
+                }
+            } else {
+                source.forEachOwnedRead(Vec::new(), intervals.as_deref(), unmapped, |read| {
+                    let id = match indexed.as_mut() {
+                        Some(index) => index.partition(&read)?,
+                        None => ReadsSparkSource::bamPartitionIndex(&read, limit, parts)?,
+                    };
+                    accept(read, id)
+                })?;
+            }
+            drop(accept);
             while current < parts {
                 align(&mut input)?;
                 current += 1;
@@ -294,4 +374,42 @@ pub(crate) fn instanceMain<T: LocalAlignmentJob>(
             ReadsSparkSink::writeLazyPartitions(&args, header.clone(), settings, output, compute)
         }
     })
+}
+
+fn cram_unplaced_partition(
+    path: &HtsPath,
+    reference: &std::path::Path,
+    args: &ParsedArguments,
+    split: u64,
+    count: usize,
+) -> HtsResult<Option<usize>> {
+    use ruhtsjdk::htsjdk::samtools::SamReader;
+    let mut reader = read_walker_native::open_bound_reader(
+        path, None, Some(reference),
+        args.get("read-validation-stringency").unwrap_or("SILENT"), true,
+    )?;
+    let offset = reader.indexing().getIndex().map_err(user)?
+        .getStartOfLastLinearBin().map_err(user)?;
+    reader.close().map_err(user)?;
+    Ok((offset >= 0).then(|| (((offset as u64 >> 16) / split) as usize).min(count - 1)))
+}
+
+/// Disq filters parsed records before moving leading query-name groups across
+/// physical partition boundaries. CRAM still requires a CRAI for intervals.
+fn read_overlaps_traversal(
+    read: &SAMRecord,
+    intervals: Option<&[crate::simple_interval::SimpleInterval]>,
+    unmapped: bool,
+) -> HtsResult<bool> {
+    let Some(intervals) = intervals else { return Ok(true); };
+    if unmapped && read.getReadUnmappedFlag() && read.getAlignmentStart() == 0 {
+        return Ok(true);
+    }
+    let Some(contig) = read.getContig() else { return Ok(false); };
+    let end = read.getAlignmentEnd().map_err(|error| Failure(3, error.to_string()))?;
+    Ok(intervals.iter().any(|interval| {
+        interval.getContig() == contig
+            && read.getAlignmentStart() <= interval.getEnd()
+            && end >= interval.getStart()
+    }))
 }

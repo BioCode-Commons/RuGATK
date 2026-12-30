@@ -16,6 +16,8 @@ pub struct QueryMetadata {
     pub(crate) workspace: std::path::PathBuf,
     /// Complete VCF text header including the newline after the sample names.
     pub header: String,
+    // Retain this after GenomicsDBQueryStream moves the header into its buffer.
+    pub(crate) info_depth_declared: bool,
     pub samples: usize,
     /// TileDB column of the first base (VCF position 1).
     pub contig_offset: i64,
@@ -24,6 +26,46 @@ pub struct QueryMetadata {
 
 const PASS: &str = "##FILTER=<ID=PASS,Description=\"All filters passed\">";
 const COLUMNS: &str = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO";
+
+#[cfg(test)]
+mod header_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn multidimensional_info_uses_string_and_preserves_quoted_description() {
+        let fields = vec![json!({"name":"AS_RAW_MQ", "type":["float"],
+            "vcf_field_class":["INFO"], "length":[{},{}]})];
+        let original = r##"##INFO=<ID=AS_RAW_MQ,Number=A,Type=Float,Description="Raw, with \"quotes\"",IDX=7>"##;
+        assert_eq!(string_field_header(original, &fields).unwrap().unwrap(),
+            r##"##INFO=<ID=AS_RAW_MQ,Number=1,Type=String,Description="Raw, with \"quotes\"">"##);
+    }
+
+    #[test]
+    fn tuple_field_is_string_even_with_one_dimension() {
+        let fields = vec![json!({"name":"CUSTOM", "type":["float","Integer"],
+            "vcf_field_class":["INFO"], "length":[{}]})];
+        assert_eq!(string_field_header("##INFO=<ID=CUSTOM,Number=R,Type=Float>", &fields).unwrap().unwrap(),
+            "##INFO=<ID=CUSTOM,Number=1,Type=String,Description=\"CUSTOM\">");
+    }
+
+    #[test]
+    fn scalar_float_and_different_field_class_are_unchanged() {
+        let fields = vec![json!({"name":"RAW_MQ", "type":["Float"],
+            "vcf_field_class":["INFO"], "length":[{}]}),
+            json!({"name":"AS_RAW_MQ", "type":["float"],
+            "vcf_field_class":["INFO"], "length":[{},{}]})];
+        assert!(string_field_header("##INFO=<ID=RAW_MQ,Number=1,Type=Float>", &fields).unwrap().is_none());
+        assert!(string_field_header("##FORMAT=<ID=AS_RAW_MQ,Number=A,Type=Float>", &fields).unwrap().is_none());
+    }
+
+    #[test]
+    fn info_depth_detection_uses_parsed_id_in_any_field_order() {
+        assert!(declares_info_depth("##INFO=<Number=1,Type=Integer,ID=DP,Description=\"Depth\">").unwrap());
+        assert!(declares_info_depth("##INFO=<Description=\"Other, ID=x\",ID=DP,Number=1,Type=Integer>").unwrap());
+        assert!(!declares_info_depth("##INFO=<ID=OTHER,Number=1,Type=String,Description=\"Example,ID=DP,other\">\n##FORMAT=<ID=DP,Number=1,Type=Integer>").unwrap());
+    }
+}
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, message.into())
@@ -133,10 +175,71 @@ fn parse_contigs(
     })
 }
 
+/// Split only outside quotes: descriptions may contain commas and escapes.
+fn header_parts(body: &str) -> io::Result<Vec<&str>> {
+    let body = body.strip_suffix('>').ok_or_else(|| invalid("Invalid VCF field header"))?;
+    let mut parts = Vec::new();
+    let (mut quoted, mut escaped, mut start) = (false, false, 0);
+    for (i, byte) in body.bytes().enumerate() {
+        if escaped { escaped = false; continue; }
+        match byte {
+            b'\\' if quoted => escaped = true,
+            b'"' => quoted = !quoted,
+            b',' if !quoted => { parts.push(&body[start..i]); start = i + 1; }
+            _ => {}
+        }
+    }
+    if quoted || escaped { return Err(invalid("Unterminated quoted VCF header value")); }
+    parts.push(&body[start..]);
+    Ok(parts)
+}
+
+fn header_value<'a>(parts: &[&'a str], key: &str) -> Option<&'a str> {
+    parts.iter().find_map(|part| {
+        let (name, value) = part.split_once('=')?;
+        (name == key).then_some(value)
+    })
+}
+
+fn declares_info_depth(template: &str) -> io::Result<bool> {
+    for line in template.lines() {
+        if let Some(body) = line.strip_prefix("##INFO=<") {
+            if header_value(&header_parts(body)?, "ID") == Some("DP") {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// VCFAdapter::add_field_to_hdr_if_missing replaces multidimensional or
+/// tuple-valued fields with one String, retaining the quoted description.
+fn string_field_header(line: &str, fields: &[Value]) -> io::Result<Option<String>> {
+    let (class, body) = if let Some(body) = line.strip_prefix("##INFO=<") {
+        ("INFO", body)
+    } else if let Some(body) = line.strip_prefix("##FORMAT=<") {
+        ("FORMAT", body)
+    } else {
+        return Ok(None);
+    };
+    let parts = header_parts(body)?;
+    let Some(id) = header_value(&parts, "ID") else { return Err(invalid("Missing VCF field ID")); };
+    let multidimensional = fields.iter().any(|field| {
+        field["name"] == id
+            && field["vcf_field_class"].as_array().is_some_and(|v| v.iter().any(|v| v == class))
+            && (field["length"].as_array().is_some_and(|v| v.len() > 1)
+                || field["type"].as_array().is_some_and(|v| v.len() > 1))
+    });
+    if !multidimensional { return Ok(None); }
+    let description = header_value(&parts, "Description").map(str::to_owned)
+        .unwrap_or_else(|| format!("\"{id}\""));
+    Ok(Some(format!("##{class}=<ID={id},Number=1,Type=String,Description={description}>")))
+}
+
 /// The GATK writer supplies a sites-only template. HTSlib inserts PASS
 /// immediately after fileformat and omits the internal trailing BCF IDX.
 /// Leave descriptions, command lines and other metadata in input order.
-fn read_template<'a>(template: &'a str, header: &mut String) -> io::Result<HashSet<&'a str>> {
+fn read_template<'a>(template: &'a str, fields: &[Value], header: &mut String) -> io::Result<HashSet<&'a str>> {
     let mut lines = template.lines();
     let version = lines
         .next()
@@ -166,6 +269,11 @@ fn read_template<'a>(template: &'a str, header: &mut String) -> io::Result<HashS
             if id.is_empty() || !contigs.insert(id) {
                 return Err(invalid(format!("Invalid or duplicate VCF contig {id}")));
             }
+        }
+        if let Some(normalized) = string_field_header(line, fields)? {
+            header.push_str(&normalized);
+            header.push('\n');
+            continue;
         }
         if let Some((record, idx)) = line.strip_suffix('>').and_then(|s| s.rsplit_once(",IDX=")) {
             if record.contains("=<") && idx.parse::<u32>().is_ok() {
@@ -294,7 +402,7 @@ fn parse_query_metadata(
         None => fs::read_to_string(workspace.join("vcfheader.vcf"))?,
     };
     let mut header = String::with_capacity(template.len() + PASS.len());
-    let present = read_template(&template, &mut header)?;
+    let present = read_template(&template, fields, &mut header)?;
     let (contig_offset, contig_length) = parse_contigs(&vid, contig, &present, &mut header)?;
     drop(present);
     if let Some(f) = files {
@@ -307,6 +415,7 @@ fn parse_query_metadata(
         header.push_str(sample);
     }
     header.push('\n');
+    let info_depth_declared = declares_info_depth(&header)?;
     Ok(QueryMetadata {
         fields: super::vid_mapper::QueryFields::parse(fields)?,
         batch_ends: check_row_range(&workspace.join(array_name), rows.len())?,
@@ -314,6 +423,7 @@ fn parse_query_metadata(
         contig: contig.to_owned(),
         workspace: workspace.to_owned(),
         header,
+        info_depth_declared,
         samples: rows.len(),
         contig_offset,
         contig_length,

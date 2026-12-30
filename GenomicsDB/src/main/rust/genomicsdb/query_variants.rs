@@ -5,7 +5,7 @@ use super::{
     variant_storage_manager::{VariantArray, VariantStorageManager},
 };
 use crate::query_operations::{
-    broad_combined_gvcf::{bcf::BcfWriter, write_record},
+    broad_combined_gvcf::{bcf::BcfWriter, write_record_with_info_depth},
     variant_operations::{contains_deletion_or_mnv, merge_with_fields, MergeScratch, Site},
 };
 use std::{
@@ -587,6 +587,7 @@ impl ExportConfiguration {
         let mut out = Vec::with_capacity(2048);
         let mut scratch = MergeScratch::default();
         let mut previous = false;
+        let info_depth_declared = meta.info_depth_declared;
         scan_and_operate::<false>(&array, meta, start, end, compact, |pos, stop, calls| {
             if compact {
                 let carry = previous;
@@ -612,7 +613,7 @@ impl ExportConfiguration {
                 writer.write_record(&mut out, pos, stop, calls, merged)?;
                 return apply(Record::Bcf(&out));
             }
-            write_record(&mut out, contig, pos, stop, calls, merged)?;
+            write_record_with_info_depth(&mut out, contig, pos, stop, calls, merged, info_depth_declared)?;
             apply(Record::Vcf(&out))
         })
     }

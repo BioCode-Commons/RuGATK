@@ -45,3 +45,15 @@ pub fn readIntervalsFile(
     }
     Ok(intervals)
 }
+
+/// Write the caller's complete ordered collection, one canonical k-mer per line.
+pub fn writeKmersFile<K: crate::sv_kmer::SVKmer>(path: &str, kSize: i32, kmers: impl IntoIterator<Item=K>) -> HtsResult<()> {
+    use std::io::{BufWriter, Write};
+    let file = crate::bucket_utils_native::createFile(path)?;
+    let mut out = BufWriter::new(file);
+    let error = |e: std::io::Error| gatk(format!("Unable to write kmers to {path}: {e}"));
+    for kmer in kmers { writeln!(out, "{}", kmer.toString(kSize)).map_err(error)?; }
+    out.flush().map_err(error)?;
+    let file = out.into_inner().map_err(|e| error(e.into_error()))?;
+    crate::bucket_utils_native::closeFile(file).map_err(error)
+}

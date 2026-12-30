@@ -605,6 +605,7 @@ pub(crate) fn getCommandLineWithPlugins(
                     }
                 }
                 if ((realignment || tool == "PrintReads") && key == "seconds-between-progress-updates")
+                    || (tool == "PathSeqScoreSpark" && matches!(key, "min-score-identity" | "identity-margin"))
                     || (duplicateSet && matches!(key, "fraction-to-keep" | "seconds-between-progress-updates")) || matches!(
                     key,
                     "histogram-plot-deviations-tolerance"
@@ -1130,7 +1131,7 @@ pub(crate) fn withParsedArguments(
                 // These tools discover read filters, including optional ones
                 // on reference and variant walkers, without constructing annotations.
                 if matches!(usage, Some(ToolUsage::PrintReads | ToolUsage::FastaReferenceMaker
-                    | ToolUsage::VariantsToTable))
+                    | ToolUsage::VariantsToTable | ToolUsage::FindBadGenomicKmersSpark))
                 {
                     crate::config_factory_native::initializeReadConfigurations(&tokens)
                 } else {

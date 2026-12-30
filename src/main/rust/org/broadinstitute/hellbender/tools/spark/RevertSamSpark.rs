@@ -5,21 +5,25 @@ use crate::{
     failure::{Failure, HtsResult},
     gatk_spark_tool::GATKSparkTool,
     read_utils_native::getOriginalBaseQualities,
+    read_walker_native::read_filter::ReadFilter,
     reads_spark_sink::{ReadsSparkSink, WriteArguments},
+    reads_spark_source::{IndexedBamSplits, ReadsSparkSource},
+    table_codec::TableCodec,
     variant_walker::native::user,
 };
 use ruhtsjdk::htsjdk::samtools::{SAMFileHeader, SAMRecord, SAMTag, SortOrder};
 use ruhtsjdk::htsjdk::{
     io::{HtsPath, IOPath},
     samtools::util::{
-        FastqQualityFormat, FileContext, QualityEncodingDetector, SamQualityRecord,
+        FastqQualityFormat, FileContext, IOUtil, QualityEncodingDetector, SamQualityRecord,
         SolexaQualityConverter,
     },
 };
 use rupicard_barclay::argparser::command_line_argument_parser::{
     ArgumentSpec as Spec, ParsedArguments,
 };
-use std::{collections::HashMap, path::Path, sync::Arc};
+use rupicard_jdk::java::{lang::j_str::JStr, util::hash_map::StringValueMap};
+use std::{collections::HashMap, io::{BufRead, BufReader}, path::{Path, PathBuf}, sync::Arc};
 
 pub(crate) const ARGUMENTS: [Spec<'static>; 12] = [
     Spec::new("output-map", "", false, false),
@@ -71,13 +75,46 @@ pub(crate) fn customCommandLineValidation(args: &ParsedArguments) -> HtsResult<(
                 .into(),
         ));
     }
-    if args.has("output-map") {
-        return Err(Failure(
-            69,
-            "RevertSamSpark output maps are unavailable.".into(),
-        ));
-    }
     Ok(())
+}
+
+struct ReadGroupOutputs {
+    paths: HashMap<String, PathBuf>,
+    order: Vec<String>,
+}
+
+impl ReadGroupOutputs {
+    fn new(entries: impl IntoIterator<Item = (String, PathBuf)>) -> Self {
+        let mut map = StringValueMap::default();
+        for (id, path) in entries {
+            map.put(Some(JStr::from(id.as_str())), (id, path));
+        }
+        let entries = map.values().cloned().collect::<Vec<_>>();
+        Self {
+            paths: entries.iter().cloned().collect(),
+            order: entries.into_iter().map(|(id, _)| id).collect(),
+        }
+    }
+}
+
+fn createOutputMapFromFile(raw: &str) -> HtsResult<ReadGroupOutputs> {
+    let input = HtsPath::new(raw).map_err(user)?;
+    let stream = IOUtil::openFileForReading(input.toPath().map_err(user)?)
+        .map_err(|_| user("Encountered an error reading output map file"))?;
+    let lines = BufReader::new(stream).lines().collect::<std::io::Result<Vec<_>>>()
+        .map_err(|_| user("Encountered an error reading output map file"))?;
+    let mut codec = TableCodec::new(None)?;
+    codec.readActualHeader(&mut lines.clone().into_iter().peekable())?;
+    let mut output = Vec::new();
+    // FeatureReader's iterator starts at the header again. TableCodec(None)
+    // consumes that first line before decoding the named columns in each row.
+    for line in &lines {
+        if let Some(row) = codec.decode(line)? {
+            let path = HtsPath::new(row.get("OUTPUT")?).map_err(user)?;
+            output.push((row.get("READ_GROUP_ID")?.to_owned(), path.toPath().map_err(user)?.to_owned()));
+        }
+    }
+    Ok(ReadGroupOutputs::new(output))
 }
 
 fn validateHeaderOverrides(
@@ -303,6 +340,7 @@ pub(crate) fn putReadsWithTheSameNameInTheSamePartition(
 
 fn sanitize(
     mut records: Vec<SAMRecord>,
+    mut inputSizes: Vec<usize>,
     input: &SAMFileHeader,
     grouped: bool,
     keepFirst: bool,
@@ -310,17 +348,23 @@ fn sanitize(
     rddId: u32,
 ) -> HtsResult<(Vec<SAMRecord>, Vec<usize>)> {
     let formats = createReadGroupFormatMap(&records, input)?;
-    records
-        .retain(|r| r.getReadLength() as usize == r.getBaseQualities().unwrap_or_default().len());
+    let mut originalPartitions = inputSizes.clone().into_iter().enumerate()
+        .flat_map(|(partition, count)| std::iter::repeat_n(partition, count));
+    records.retain(|r| {
+        let partition = originalPartitions.next().expect("input partition sizes match reads");
+        let keep = r.getReadLength() as usize == r.getBaseQualities().unwrap_or_default().len();
+        if !keep { inputSizes[partition] -= 1; }
+        keep
+    });
     let sizes = if !grouped {
         let key = crate::read_query_name_comparator::ReadQueryNameComparator;
         let sizes =
-            crate::spark_utils::sortUsingElementsAsKeys(&mut records, reducers, rddId, |a, b| {
+            crate::spark_utils::sortUsingPartitionedElementsAsKeys(&mut records, &inputSizes, reducers, rddId, |a, b| {
                 key.compare(a, b).map(|n| n.cmp(&0))
             })?;
         putReadsWithTheSameNameInTheSamePartition(&records, sizes)?
     } else {
-        vec![records.len()]
+        inputSizes
     };
     let mut emitted = vec![0usize; sizes.len()];
     let mut partition = 0;
@@ -329,16 +373,19 @@ fn sanitize(
     let mut result = Vec::new();
     let mut group = Vec::new();
     while let Some(read) = records.next() {
+        while remaining == 0 {
+            partition += 1;
+            remaining = sizes[partition];
+        }
         group.push(read);
-        while records
+        // SparkUtils.spanByKey groups within mapPartitionsToPair. A
+        // physical empty split can leave mates in distinct partitions;
+        // sanitize then treats each local group according to its flags.
+        while group.len() < remaining && records
             .peek()
             .is_some_and(|r| r.getReadName() == group[0].getReadName())
         {
             group.push(records.next().unwrap());
-        }
-        while remaining == 0 {
-            partition += 1;
-            remaining = sizes[partition];
         }
         remaining = remaining
             .checked_sub(group.len())
@@ -422,9 +469,6 @@ pub(crate) fn runTool(
     source.transform = Some(Box::new(revertReads(args)?));
     let byGroup = enabled(args, "output-by-readgroup");
     let clean = enabled(args, "sanitize");
-    if !byGroup && !clean {
-        return ReadsSparkSink::writeReads(ctx, args, Arc::new(header), false, settings);
-    }
     let input = HtsPath::new(args.get("input").ok_or("Missing input")?).map_err(user)?;
     let length = input
         .toPath()
@@ -432,21 +476,77 @@ pub(crate) fn runTool(
         .metadata()
         .map_err(user)?
         .len();
-    if length > 32 << 20 || crate::gatk_spark_tool::bamPartitionSplitSize(args)? > 0 {
+    let (split, count) = ReadsSparkSource::bamPartitionLayout(
+        length, crate::gatk_spark_tool::bamPartitionSplitSize(args)?,
+        enabled(args, "use-nio") && !input.isSam(),
+    );
+    if !byGroup && !clean && count == 1 && length <= split {
+        return ReadsSparkSink::writeReads(ctx, args, Arc::new(header), false, settings);
+    }
+    if count > 1 && !input.isBam() {
         return Err(Failure(
             69,
-            "Grouped RevertSamSpark output requires a single local input partition.".into(),
+            "Grouped RevertSamSpark physical partitions currently require a BAM input.".into(),
         ));
     }
-    let output = args.get("output").ok_or("Missing output")?;
-    let source = ctx.reads.take().ok_or("Missing reads")?;
+    let output = args.get("output");
+    let outputMap = if byGroup {
+        let map = if let Some(path) = args.get("output-map") {
+            createOutputMapFromFile(path)?
+        } else {
+            let output = output.ok_or("Missing output")?;
+            let extension = getDefaultExtension(&input, args)?;
+            ReadGroupOutputs::new(header.getReadGroups().iter().map(|group| {
+                let id = group.getReadGroupId().ok_or("Missing read-group ID")?;
+                Ok((id.to_owned(), Path::new(output).join(format!("{id}{extension}"))))
+            }).collect::<HtsResult<Vec<_>>>()?)
+        };
+        for group in header.getReadGroups() {
+            let id = group.getReadGroupId().ok_or("Missing read-group ID")?;
+            if !map.paths.contains_key(id) {
+                let entries = map.order.iter().map(|key| format!("{key}={}", map.paths[key].display())).collect::<Vec<_>>().join(", ");
+                return Err(Failure(3, format!("org.broadinstitute.hellbender.exceptions.GATKException: Read group id {id} not found in outputMap {{{entries}}}")));
+            }
+        }
+        Some(map)
+    } else { None };
+    let mut source = ctx.reads.take().ok_or("Missing reads")?;
     let grouped = source.readNameGrouped;
+    let mut groupedPartitions = source.fixPartitionsIfQueryGrouped();
+    let mut index = input.toPath().map_err(user)?.as_os_str().to_owned();
+    index.push(".sbi");
+    let index = Path::new(&index);
+    let hasSbi = input.isBam() && index.is_file();
+    if count > 1 { source.includeFileSource()?; }
+    let mut indexed = if count > 1 && hasSbi {
+        Some(IndexedBamSplits::open(index, length, split, count)?)
+    } else { None };
+    let mut transform = source.transform.take();
+    let mut filters = ctx.filters;
+    let inputHeader = source.sharedHeader();
+    let mut filter = ReadFilter::fromList(&mut filters, inputHeader.getSequenceDictionary())?;
+    let mut inputSizes = vec![0usize; count];
+    let mut previous = 0;
     let mut records = Vec::new();
     source.forEachOwnedRead(
-        ctx.filters,
+        Vec::new(),
         ctx.intervals.as_deref(),
         ctx.unmapped,
-        |read| {
+        |mut read| {
+            let mut partition = match indexed.as_mut() {
+                Some(indexed) => indexed.partition(&read)?,
+                None => ReadsSparkSource::bamPartitionIndex(&read, split, count)?,
+            };
+            // ReadsSparkSource transfers query-name boundary groups before
+            // GATKSparkTool applies read filters and RevertSam maps records.
+            if let Some(grouped) = groupedPartitions.as_mut() {
+                partition = grouped.putReadsWithTheSameNameInTheSamePartition(partition, read.getReadName());
+            }
+            if partition < previous { return Err(Failure(69, "Non-monotonic BAM split order.".into())); }
+            previous = partition;
+            if !filter.test(&read)? { return Ok(()); }
+            if let Some(map) = transform.as_mut() { map(&mut read)?; }
+            inputSizes[partition] += 1;
             records.push(read);
             Ok(())
         },
@@ -459,15 +559,14 @@ pub(crate) fn runTool(
         // RDD creation through GATKSparkTool.getReads, the selected maps
         // in revertReads, one quality detector filter per group, followed
         // by the length filter, mapToPair, and the sortByKey sample map.
-        let mut index = input.toPath().map_err(user)?.as_os_str().to_owned();
-        index.push(".sbi");
-        let rddId = 15 - 2 * u32::from(Path::new(&index).is_file())
+        let rddId = 15 - 2 * u32::from(hasSbi)
             + u32::from(!enabled(args, "dont-restore-original-qualities"))
             + u32::from(!enabled(args, "remove-duplicate-information"))
             + u32::from(!enabled(args, "keep-alignment-information"))
             + header.getReadGroups().len() as u32;
         let (cleaned, sizes) = sanitize(
             records,
+            inputSizes,
             &header,
             grouped,
             enabled(args, "keep-first-duplicate"),
@@ -477,26 +576,26 @@ pub(crate) fn runTool(
         records = cleaned;
         sizes
     } else {
-        vec![records.len()]
+        inputSizes
     };
     if !byGroup {
-        return ReadsSparkSink::writePreparedReads(
+        return ReadsSparkSink::writeRepartitionedReads(
             records,
             sizes,
             args,
             Arc::new(header),
             settings,
-            output,
+            output.ok_or("Missing output")?,
         );
     }
     if header.getReadGroups().is_empty() {
         return Err(user("The header is missing its read group map"));
     }
-    let extension = getDefaultExtension(&input, args)?;
+    let outputMap = outputMap.ok_or("Missing output map")?;
     let mut groups: HashMap<&str, (Vec<SAMRecord>, Vec<usize>)> = HashMap::new();
     for rg in header.getReadGroups() {
         let id = rg.getReadGroupId().ok_or("Missing read-group ID")?;
-        if id.contains('/') {
+        if !args.has("output-map") && id.contains('/') {
             return Err(Failure(
                 69,
                 "Only a file name may be used as a read-group ID.".into(),
@@ -513,17 +612,18 @@ pub(crate) fn runTool(
             }
         }
     }
-    for rg in header.getReadGroups() {
-        let id = rg.getReadGroupId().ok_or("Missing read-group ID")?;
-        let path = Path::new(output).join(format!("{id}{extension}"));
+    for id in &outputMap.order {
+        let rg = header.getReadGroups().iter().find(|rg| rg.getReadGroupId() == Some(id.as_str()))
+            .ok_or_else(|| Failure(3, "java.lang.NullPointerException: Missing output read-group header".into()))?;
+        let path = outputMap.paths.get(id).ok_or("Missing output read-group path")?;
         let mut part = createOutHeader(
             &header,
             header.getSortOrder(),
             !enabled(args, "keep-alignment-information"),
         );
         part.addReadGroup(rg.clone()).map_err(user)?;
-        let (records, sizes) = groups.remove(id).ok_or("Missing output read group")?;
-        ReadsSparkSink::writePreparedReads(
+        let (records, sizes) = groups.remove(id.as_str()).ok_or("Missing output read group")?;
+        ReadsSparkSink::writeRepartitionedReads(
             records,
             sizes,
             args,

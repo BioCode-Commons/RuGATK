@@ -296,7 +296,7 @@ pub(crate) fn addCommandLine(
 }
 
 pub(crate) struct VariantWalkerBase {
-    reader: VCFFileReader,
+    reader: Box<dyn VCFReader>,
     dictionary: Option<SAMSequenceDictionary>,
     ranges: Vec<SimpleInterval>,
 }
@@ -454,19 +454,34 @@ impl VariantWalkerBase {
                 ));
             }
         }
-        let path = input.toPath().map_err(user)?;
-        match &intervalAccess {
-            IntervalAccess::Traversal { temp, .. } =>
-                crate::feature_manager_native::checkFeatureInput(*temp, path, input.getURI())?,
-            IntervalAccess::Query if !path.try_exists().map_err(user)? =>
-                return Err(user(format!("Couldn't read file {}. Error was: It doesn't exist.", input.getURI()))),
-            IntervalAccess::Query => {}
-        }
-        let mut reader = VCFFileReader::withRequirement(path, false).map_err(|e| reader_error(path, e))?;
+        let workspace = name.strip_prefix("gendb://");
+        let path = if workspace.is_some() { None } else { Some(input.toPath().map_err(user)?) };
+        let mut reader: Box<dyn VCFReader> = if let Some(workspace) = workspace {
+            let reference = args.get("reference").map(HtsPath::new).transpose().map_err(user)?
+                .ok_or_else(|| user("You must provide a reference if you want to load from GenomicsDB"))?;
+            let reference = reference.toPath().map_err(user)?.to_str()
+                .ok_or_else(|| user("Non-UTF-8 reference path"))?;
+            let options = crate::genomicsdb_options::GenomicsDBOptions::withArguments(
+                Some(reference), Default::default(),
+            )?;
+            crate::feature_data_source_native::getGenomicsDBVariantReader(
+                std::path::Path::new(workspace), options,
+            )?
+        } else {
+            let path = path.expect("local variant path");
+            match &intervalAccess {
+                IntervalAccess::Traversal { temp, .. } =>
+                    crate::feature_manager_native::checkFeatureInput(*temp, path, input.getURI())?,
+                IntervalAccess::Query if !path.try_exists().map_err(user)? =>
+                    return Err(user(format!("Couldn't read file {}. Error was: It doesn't exist.", input.getURI()))),
+                IntervalAccess::Query => {}
+            }
+            Box::new(VCFFileReader::withRequirement(path, false).map_err(|e| reader_error(path, e))?)
+        };
         let indexed = reader.isQueryable().map_err(user)?;
         checkIndex(name, drivingName.or(tag), indexed)?;
         let mut variantDictionary = reader.getHeader().getSequenceDictionary().map_err(user)?;
-        if indexed && variantDictionary.as_ref().is_none_or(|d| d.getSequences().is_empty()) {
+        if let Some(path) = path.filter(|_| indexed && variantDictionary.as_ref().is_none_or(|d| d.getSequences().is_empty())) {
             variantDictionary = crate::index_utils_native::createSequenceDictionaryFromFeatureIndex(
                 path, input.getURIString(),
             )?;
@@ -770,8 +785,8 @@ pub(crate) fn run_with_tool_usage<T>(
 
 
 impl VariantWalkerBase {
-    pub(crate) fn drivingReader(&mut self) -> &mut VCFFileReader {
-        &mut self.reader
+    pub(crate) fn drivingReader(&mut self) -> &mut dyn VCFReader {
+        self.reader.as_mut()
     }
     pub(crate) fn installMergedDictionary(&mut self, dictionary: SAMSequenceDictionary) {
         self.dictionary = Some(dictionary);

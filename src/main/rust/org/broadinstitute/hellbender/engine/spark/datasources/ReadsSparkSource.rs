@@ -257,6 +257,24 @@ impl ReadsSparkSource {
             .map_err(user)
     }
 
+    /// Read one physical BAM span, allowing a consumer to stop after its first
+    /// query-name group. The SDK iterator retains its normal one-record
+    /// lookahead; later groups are not eagerly decoded by this adapter.
+    pub(crate) fn readBamSpanUntil(
+        &mut self,
+        span: &ruhtsjdk::htsjdk::samtools::BAMFileSpan,
+        mut accept: impl FnMut(SAMRecord) -> HtsResult<bool>,
+    ) -> HtsResult<()> {
+        let mut stream = self.reader.indexing().iteratorForSpan(span)
+            .map_err(|e| Failure(3, format!("{}: {e}", e.className())))?;
+        for result in stream.by_ref() {
+            let read = result.map_err(|e| Failure(3, format!("{}: {e}", e.className())))?;
+            if !accept(read)? { break; }
+        }
+        stream.close();
+        Ok(())
+    }
+
     pub(crate) fn getParallelReads(
         self,
         filters: Vec<(Filter<'_>, bool)>,

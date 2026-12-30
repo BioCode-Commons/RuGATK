@@ -131,6 +131,12 @@ fn float(old: Option<f32>, chunk: [u8; 4]) -> io::Result<Option<f32>> {
     Ok(Some(old.map_or(n, |v| v + n)))
 }
 
+// The scalar C++ get_valid_sum starts at positive zero and performs each
+// addition in DataType (float), unlike an f64 accumulator cast at the end.
+fn scalar_float(old: Option<f32>, chunk: [u8; 4]) -> io::Result<Option<f32>> {
+    Ok(float(None, chunk)?.map(|n| old.unwrap_or(0.0) + n))
+}
+
 /// HistogramFieldHandler<float, int, int64_t>. Keep each allele's bins
 /// sorted by numeric value, preserving the first key on a signed-zero tie.
 #[derive(Default)]
@@ -188,6 +194,7 @@ enum Accumulator {
 impl Accumulator {
     fn new(kind: Combine) -> Self {
         match kind {
+            Combine::FloatSum => Self::Floats(Sum::default()),
             Combine::AlleleSpecific {
                 values: AlleleValues::Float,
                 ..
@@ -207,6 +214,7 @@ pub(super) struct CombinedInfo<'a> {
 }
 pub(crate) enum CombinedValue {
     Integers(Vec<Option<i64>>),
+    Floats(Vec<Option<f32>>),
     Text(Vec<u8>),
 }
 pub(crate) type AdditionalInfo = Vec<(std::sync::Arc<str>, CombinedValue)>;
@@ -240,9 +248,16 @@ impl<'a> CombinedInfo<'a> {
                 }
                 continue;
             }
-            if !matches!(field.kind, Combine::AlleleSpecific { .. })
-                && call.ints(field.slot).all(|v| v == i32::MAX)
-            {
+            // Fixed float attributes have a different TileDB fill sentinel
+            // from integers. Do not interpret f32::MAX as an enormous value.
+            let absent = match field.kind {
+                Combine::FloatSum => raw == f32::MAX.to_le_bytes(),
+                Combine::Sum | Combine::ElementWise => {
+                    call.ints(field.slot).all(|v| v == i32::MAX)
+                }
+                Combine::AlleleSpecific { .. } => false,
+            };
+            if absent {
                 continue;
             }
             if self.sums.len() <= index {
@@ -250,6 +265,15 @@ impl<'a> CombinedInfo<'a> {
             }
             let sum = self.sums[index].get_or_insert_with(|| Accumulator::new(field.kind));
             match field.kind {
+                Combine::FloatSum => {
+                    if raw.len() != 4 {
+                        return Err(invalid());
+                    }
+                    let Accumulator::Floats(s) = sum else {
+                        return Err(invalid());
+                    };
+                    s.add(0, raw, scalar_float)?;
+                }
                 Combine::Sum | Combine::ElementWise => {
                     let Accumulator::Integers(s) = sum else {
                         return Err(invalid());
@@ -309,13 +333,14 @@ impl<'a> CombinedInfo<'a> {
                         CombinedValue::Integers(s.rows.pop().unwrap())
                     }
                 }
-                Accumulator::Floats(s) if s.valid => {
-                    let Combine::AlleleSpecific { separators, .. } = field.kind else {
-                        unreachable!()
-                    };
-                    CombinedValue::Text(
-                        s.stringify(separators, |out, n| write!(out, "{n:.3}").unwrap()),
-                    )
+                Accumulator::Floats(mut s) if s.valid => {
+                    if let Combine::AlleleSpecific { separators, .. } = field.kind {
+                        CombinedValue::Text(
+                            s.stringify(separators, |out, n| write!(out, "{n:.3}").unwrap()),
+                        )
+                    } else {
+                        CombinedValue::Floats(s.rows.pop().unwrap())
+                    }
                 }
                 // The C++ histogram handler emits empty allele slots even
                 // when all bins were missing, if a field was present.
@@ -330,5 +355,39 @@ impl<'a> CombinedInfo<'a> {
             entries.push((field.name.clone(), value));
         }
         entries
+    }
+}
+
+#[cfg(test)]
+mod scalar_float_tests {
+    use super::*;
+
+    #[test]
+    fn scalar_sum_rounds_after_each_sample_instead_of_accumulating_in_double() {
+        let mut sum = Sum::<f32>::default();
+        for value in [16_777_216.0_f32, 1.0, 1.0] {
+            sum.add(0, &value.to_le_bytes(), scalar_float).unwrap();
+        }
+        assert!(sum.valid);
+        assert_eq!(sum.rows[0][0], Some(16_777_216.0));
+        assert_ne!(sum.rows[0][0], Some((16_777_216.0_f64 + 1.0 + 1.0) as f32));
+    }
+
+    #[test]
+    fn scalar_sum_skips_bcf_missing_and_vector_end_without_adding_nan() {
+        let mut sum = Sum::<f32>::default();
+        sum.add(0, &0x7f80_0001_u32.to_le_bytes(), scalar_float).unwrap();
+        sum.add(0, &0x7f80_0002_u32.to_le_bytes(), scalar_float).unwrap();
+        assert!(!sum.valid);
+        sum.add(0, &12.5_f32.to_le_bytes(), scalar_float).unwrap();
+        sum.add(0, &0x7f80_0001_u32.to_le_bytes(), scalar_float).unwrap();
+        sum.add(0, &0.25_f32.to_le_bytes(), scalar_float).unwrap();
+        assert_eq!(sum.rows[0][0], Some(12.75));
+    }
+
+    #[test]
+    fn scalar_sum_starts_at_positive_zero_as_the_upstream_accumulator_does() {
+        let value = scalar_float(None, (-0.0_f32).to_le_bytes()).unwrap().unwrap();
+        assert_eq!(value.to_bits(), 0.0_f32.to_bits());
     }
 }

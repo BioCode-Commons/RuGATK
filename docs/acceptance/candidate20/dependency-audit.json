@@ -1,0 +1,19 @@
+{
+  "sdk_packages": [
+    {
+      "name": "ruhtsjdk",
+      "version": "0.1.0",
+      "source": "git+https://github.com/BioCode-Commons/RuHTSJDK.git?rev=d503df096ea1d17891faf7327d144603645556a0#d503df096ea1d17891faf7327d144603645556a0"
+    }
+  ],
+  "package_count": 210,
+  "forbidden_java_package_matches": [],
+  "source_java_artifact_matches": [],
+  "upstream_commit": "8dccd9b704d9469a63f36fe22609107725d3767b",
+  "workspace_test_summaries": [
+    "ok. 43 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s",
+    "ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+    "ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+  ],
+  "scope": "Resolved all-features target metadata, source Java artifacts, native ELF package. Existing permitted C/assembly dependencies are not relabeled Rust."
+}

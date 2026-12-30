@@ -1,5 +1,7 @@
 //! Dense MLlib RowMatrix operations needed for GATK's local Spark SVD.
 #![allow(non_snake_case)]
+#[path = "arpack.rs"]
+mod arpack;
 use crate::{failure::Failure, spark_converter::{SparkContext, SparkFactors}};
 
 // Breeze selects the reduction by the *backing-array offset* of the
@@ -87,16 +89,52 @@ impl SparkContext for LocalSparkContext {
             || k == 0 || k > n || rows.iter().any(|r| r.len() != n) {
             return Err(Failure(3, "Invalid RowMatrix dimensions or partition count.".into()));
         }
-        if n > 15000 || (n >= 100 && k <= n / 2) || k < n / 3 {
-            return Err(Failure(69, "The selected Spark ARPACK strategy is not available.".into()));
-        }
-        if n > rupicard_lapack::SMLSIZ {
-            return Err(Failure(69, "The selected Spark SVD requires DBDSDC divide-and-conquer.".into()));
-        }
-        let gram = computeGramianMatrix(rows, n, numSlices);
-        let (mut s, mut V) = rupicard_lapack::dgesdd_left(n, gram)
-            .map_err(|message| Failure(3, message.into()))?;
-        if s.len() != n || V.len() != n * n {
+        // Match Spark 3.5.0 auto selection. Iterative requests keep their
+        // requested rank, NCV, tolerance, iteration bound and operator mode.
+        let local = n < 100 || (k > n / 2 && n <= 15000);
+        let (mut s, mut V) = if local && k >= n / 3 {
+            let gram = computeGramianMatrix(rows, n, numSlices);
+            rupicard_lapack::dgesdd_left(n, gram)
+                .map_err(|message| Failure(3, message.into()))?
+        } else {
+            let max_iterations = k.checked_mul(3).unwrap_or(usize::MAX).max(300);
+            let factors = if local {
+                let gram = computeGramianMatrix(rows, n, numSlices);
+                arpack::symmetric_eigs(n, k, 1e-10, max_iterations, |x| {
+                    let mut y = vec![0.0; n];
+                    for j in 0..n {
+                        for i in 0..n {
+                            y[i] += gram[j * n + i] * x[j];
+                        }
+                    }
+                    Ok(y)
+                })
+            } else {
+                arpack::symmetric_eigs(n, k, 1e-10, max_iterations, |x| {
+                    // Spark's distributed mode evaluates A^T(Ax) per
+                    // partition without materializing an n-by-n Gramian.
+                    let mut total = vec![0.0; n];
+                    let mut task = vec![0.0; n];
+                    for slice in 0..numSlices {
+                        let begin = rows.len() * slice / numSlices;
+                        let end = rows.len() * (slice + 1) / numSlices;
+                        task.fill(0.0);
+                        for row in &rows[begin..end] {
+                            let weight = dot(row, x, 0);
+                            for (value, &entry) in task.iter_mut().zip(row) {
+                                *value += weight * entry;
+                            }
+                        }
+                        for (value, &entry) in total.iter_mut().zip(&task) {
+                            *value += entry;
+                        }
+                    }
+                    Ok(total)
+                })
+            }.map_err(|message| Failure(3, message))?;
+            (factors.values, factors.vectors)
+        };
+        if s.is_empty() || V.len() != n * s.len() {
             return Err(Failure(3, "Unexpected Gramian decomposition shape.".into()));
         }
         for sigma in &mut s {

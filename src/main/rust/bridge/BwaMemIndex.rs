@@ -1,6 +1,6 @@
-//! gatk-bwamem-jni 1.0.4, BwaMemIndex image creation, mapping and lifetime.
-//! Calls the original Linux x86-64 binary. It contains BWA commit
-//! cb950614ce7217788780b9a8d445c64cd4d8f62e. No BWA algorithm is reimplemented.
+//! BWA image creation, mapping and lifetime through the pinned plain C library.
+//! librugatk_bwa.so contains BWA cb950614ce7217788780b9a8d445c64cd4d8f62e
+//! and the 1.0.4 image codec, with no Java/JNI translation unit or runtime.
 #![allow(non_snake_case)]
 use crate::{
     failure::{Failure, HtsResult},
@@ -15,6 +15,10 @@ use std::{
     path::{Path, PathBuf},
     sync::Mutex,
 };
+
+mod release {
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/integrations/bwa/release.rs"));
+}
 
 pub struct BwaMemIndex {
     indexImageFile: String,
@@ -148,8 +152,8 @@ impl BwaMemIndex {
             .lock()
             .map_err(|_| Failure(69, "BWA indexing failed".into()))?;
         let lib = Library::open()?;
-        let build = lib.symbol(c"bwa_idx_build")?;
-        let create = lib.symbol(c"jnibwa_createIndexFile")?;
+        let build = lib.symbol(c"rugatk_bwa_index_build")?;
+        let create = lib.symbol(c"rugatk_bwa_image_create")?;
         // SAFETY: the runtime digest pins both exported C signatures. Strings,
         // the private temporary directory, and the loaded library live through
         // both calls. Algorithm.AUTO maps to zero in the upstream JNI binding.
@@ -179,23 +183,31 @@ struct Library {
 
 impl Library {
     fn open() -> HtsResult<Self> {
-        const HASH: &str = "91454971318dc1b7890926964ee7cf12c2933a5267e233f4eabe96ab764c7e41";
         let rejected = || {
-            Failure(69, "Set RUGATK_BWA_LIB to the absolute path of GATK 4.7.0.0's original libbwa.Linux.so (gatk-bwamem-jni 1.0.4).".into())
+            Failure(69, "Keep the pinned librugatk_bwa.so beside gatk-rs, or set RUGATK_BWA_LIB to its absolute path. Build it with integrations/bwa/build-native.sh (no Java/JNI).".into())
         };
-        let path = std::env::var_os("RUGATK_BWA_LIB")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .ok_or_else(rejected)?;
+        let path = match std::env::var_os("RUGATK_BWA_LIB") {
+            Some(path) => {
+                let path = PathBuf::from(path);
+                if !path.is_absolute() {
+                    return Err(rejected());
+                }
+                path
+            }
+            None => std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|dir| dir.join("librugatk_bwa.so")))
+                .ok_or_else(rejected)?,
+        };
         let file = File::open(path).map_err(|_| rejected())?;
         let info = file.metadata().map_err(|_| rejected())?;
-        if !info.is_file() || info.len() != 744135 {
+        if !info.is_file() || info.len() != release::BWA_BYTES {
             return Err(rejected());
         }
         // Reuse RuHTSJDK's library digest check on the same open file, not
         // another lookup of the user-provided pathname.
         let fd = format!("/proc/self/fd/{}", file.as_raw_fd());
-        BlockCompressedOutputStream::checkEncoderLibrary(Path::new(&fd), HASH)
+        BlockCompressedOutputStream::checkEncoderLibrary(Path::new(&fd), release::BWA_SHA256)
             .map_err(|_| rejected())?;
         let fd = CString::new(fd).expect("numeric file descriptor");
         // SAFETY: the verified file and C string are live. RTLD_NOW | RTLD_LOCAL.
@@ -327,7 +339,7 @@ impl RefContigNames {
 
 impl BwaMemIndex {
     /// Load the CLI image from a sealed snapshot. The deployment pins the
-    /// SHA-256 of a known-good image produced by gatk-bwamem-jni 1.0.4.
+    /// SHA-256 of a known-good image in the compatible BWA 1.0.4 codec format.
     /// Never take this digest from a sidecar next to an untrusted input.
     pub(crate) fn openPinnedImage(path: &str) -> HtsResult<Self> {
         use sha2::{Digest, Sha256};
@@ -354,7 +366,7 @@ impl BwaMemIndex {
         }
         let pin = std::env::var("RUGATK_BWA_INDEX_SHA256").ok()
             .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-            .ok_or_else(|| Failure(69, "RUGATK_BWA_INDEX_SHA256 must pin a trusted gatk-bwamem-jni 1.0.4 image.".into()))?;
+            .ok_or_else(|| Failure(69, "RUGATK_BWA_INDEX_SHA256 must pin a trusted BWA 1.0.4-compatible image.".into()))?;
         let snapshot_error = |err: std::io::Error| Failure(69, format!("BWA image snapshot: {err}"));
         // SAFETY: a static NUL-terminated name and supported Linux flags.
         let fd = unsafe { memfd_create(c"bwa-index".as_ptr(), MFD_CLOEXEC | MFD_ALLOW_SEALING) };
@@ -414,9 +426,9 @@ impl BwaMemIndex {
         // SAFETY: Library::open pins the library SHA, platform and ABI.
         let (open, destroy, names): (OpenIndex, DestroyIndex, ContigNames) = unsafe {
             (
-                std::mem::transmute(library.symbol(c"jnibwa_openIndex")?),
-                std::mem::transmute(library.symbol(c"jnibwa_destroyIndex")?),
-                std::mem::transmute(library.symbol(c"jnibwa_getRefContigNames")?),
+                std::mem::transmute(library.symbol(c"rugatk_bwa_image_open")?),
+                std::mem::transmute(library.symbol(c"rugatk_bwa_image_close")?),
+                std::mem::transmute(library.symbol(c"rugatk_bwa_contig_names")?),
             )
         };
         let fd = file.into_raw_fd();

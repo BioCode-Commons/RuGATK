@@ -1,4 +1,4 @@
-//! Streaming IOUtils.extractTarGz for regular files in a private local directory.
+//! Streaming IOUtils.extractTarGz in a private local directory.
 //! The caller must own the destination and exclude concurrent writers.
 #![allow(non_snake_case)]
 
@@ -43,6 +43,7 @@ fn number(field: &[u8]) -> io::Result<u64> {
 #[derive(Default)]
 struct Overrides {
     path: Option<String>,
+    link: Option<String>,
     size: Option<u64>,
 }
 
@@ -64,6 +65,7 @@ impl Overrides {
                 .map_err(|_| invalid("Invalid PAX value"));
             match &item[..split] {
                 b"path" => self.path = Some(value()?.into()),
+                b"linkpath" => self.link = Some(value()?.into()),
                 b"size" => self.size = Some(value()?.parse().map_err(|_| invalid("Invalid PAX size"))?),
                 key if key.starts_with(b"GNU.sparse.") || key == b"SCHILY.realsize" => {
                     return Err(invalid("Sparse TAR members are unsupported"));
@@ -78,6 +80,7 @@ impl Overrides {
 
 struct Entry {
     name: String,
+    link: String,
     kind: u8,
     size: u64,
 }
@@ -120,7 +123,7 @@ impl<R: Read> Archive<R> {
                 padding(&mut self.input, size)?;
                 match kind {
                     b'L' => local.path = Some(text(&payload)?.into()),
-                    b'K' => return Err(invalid("Unsupported TAR link metadata")),
+                    b'K' => local.link = Some(text(&payload)?.into()),
                     b'g' => self.global.parsePax(&payload)?,
                     _ => local.parsePax(&payload)?,
                 }
@@ -139,7 +142,9 @@ impl<R: Read> Archive<R> {
                 }
             };
             let size = local.size.or(self.global.size).unwrap_or(size);
-            return Ok(Some(Entry { name, kind, size }));
+            let link = local.link.or_else(|| self.global.link.clone())
+                .unwrap_or(text(&h[157..257])?.into());
+            return Ok(Some(Entry { name, link, kind, size }));
         }
     }
 
@@ -228,6 +233,61 @@ fn copyFile<R: Read>(
     }).map_err(io::Error::other)
 }
 
+// Links may refer to members of this extraction, including a not-yet-written
+// symbolic-link target. Retain the same confined destination as regular files.
+fn linkTarget(root: &Path, parent: &Path, name: &str) -> io::Result<PathBuf> {
+    let named = Path::new(name);
+    let absolute = if named.is_absolute() { named.to_path_buf() } else { parent.join(named) };
+    let relative = absolute.strip_prefix(root)
+        .map_err(|_| invalid("TAR link outside destination"))?;
+    let relative = relativePath(relative.to_str().ok_or_else(|| invalid("Invalid TAR link text"))?)?;
+    let mut current = root.to_path_buf();
+    for part in relative.iter() {
+        current.push(part);
+        if metadata(&current)?.is_some_and(|info| info.is_symlink()) {
+            return Err(invalid("TAR link target traverses a symbolic link"));
+        }
+    }
+    Ok(root.join(relative))
+}
+
+fn removeLinkOutput(path: &Path, existing: Option<&fs::Metadata>) -> io::Result<()> {
+    if let Some(info) = existing {
+        if info.is_dir() { return Err(invalid("Cannot replace a TAR output directory with a link")); }
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn symbolicLink(target: &str, path: &Path) -> io::Result<()> {
+    std::os::unix::fs::symlink(target, path)
+}
+
+#[cfg(not(unix))]
+fn symbolicLink(_target: &str, _path: &Path) -> io::Result<()> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "TAR symbolic links require Unix"))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn createFifoFile(path: &Path) -> io::Result<()> {
+    use std::{ffi::{c_char, c_int, CString}, os::unix::ffi::OsStrExt};
+    #[cfg(target_os = "linux")]
+    type Mode = u32;
+    #[cfg(target_os = "macos")]
+    type Mode = u16;
+    unsafe extern "C" { fn mkfifo(path: *const c_char, mode: Mode) -> c_int; }
+    let path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| invalid("Invalid FIFO path"))?;
+    // Match the upstream mkfifo utility's default mode, subject to the umask.
+    if unsafe { mkfifo(path.as_ptr(), 0o666) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn createFifoFile(_path: &Path) -> io::Result<()> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "TAR FIFOs require Linux or macOS"))
+}
+
 fn extractFilesFromArchiveStream<R: Read>(
     archive: &mut Archive<R>, source: &Path, destDir: &Path, overwrite: bool,
 ) -> HtsResult<()> {
@@ -242,8 +302,7 @@ fn extractFilesFromArchiveStream<R: Read>(
         if infoEnabled() {
             eprintln!("INFO  IOUtils - Extracting file: {}", entry.name);
         }
-        // Do not create links, pipes, devices or directories for their parents.
-        if !matches!(entry.kind, 0 | b'0' | b'5' | b'7') {
+        if !matches!(entry.kind, 0 | b'0' | b'1' | b'2' | b'5' | b'6' | b'7') {
             return Err(Failure(69, format!(
                 "Unsupported TAR entry type {} for {}", entry.kind, entry.name
             )));
@@ -260,13 +319,40 @@ fn extractFilesFromArchiveStream<R: Read>(
             ensureParents(&root, parent).map_err(failure)?;
         }
         let existing = metadata(&path).map_err(failure)?;
-        if existing.as_ref().is_some_and(|info| info.is_symlink()) {
+        if existing.as_ref().is_some_and(|info| info.is_symlink())
+            && !matches!(entry.kind, b'1' | b'2' | b'6') {
             return Err(failure(invalid("Refusing to traverse TAR output symlink")));
         }
         ensurePathIsOkForOutput(&path, overwrite, existing.is_some())?;
         if entry.kind == b'5' {
             ensureParents(&root, &rel).map_err(failure)?;
             archive.copyEntry(entry.size, &mut io::sink()).map_err(failure)?;
+        } else if matches!(entry.kind, b'1' | b'2' | b'6') {
+            if entry.size != 0 {
+                return Err(failure(invalid("Unexpected TAR link data")));
+            }
+            let hardTarget = if entry.kind == b'1' {
+                // Java Files.createLink resolves relative targets against the
+                // working directory, not against the link's parent directory.
+                let target = linkTarget(&root, &std::env::current_dir().map_err(failure)?, &entry.link)
+                    .map_err(failure)?;
+                if !fs::symlink_metadata(&target).map_err(failure)?.is_file() || target == input {
+                    return Err(failure(invalid("Invalid TAR hard-link target")));
+                }
+                Some(target)
+            } else {
+                if entry.kind == b'2' {
+                    linkTarget(&root, path.parent().unwrap(), &entry.link).map_err(failure)?;
+                }
+                None
+            };
+            removeLinkOutput(&path, existing.as_ref()).map_err(failure)?;
+            match entry.kind {
+                b'1' => fs::hard_link(hardTarget.unwrap(), &path).map_err(failure)?,
+                b'2' => symbolicLink(&entry.link, &path).map_err(failure)?,
+                b'6' => createFifoFile(&path).map_err(failure)?,
+                _ => unreachable!(),
+            }
         } else {
             copyFile(archive, entry.size, &input, &path, overwrite, existing).map_err(failure)?;
         }
@@ -274,9 +360,10 @@ fn extractFilesFromArchiveStream<R: Read>(
     Ok(())
 }
 
-/// Extract regular files and directories into an existing private directory.
+/// Extract files, directories, confined links and FIFOs into a private directory.
 /// The caller must prevent concurrent writes to the destination. This
-/// implementation rejects links, special files and sparse tar members.
+/// implementation rejects device and sparse tar members, and links that leave
+/// the destination or traverse an existing symbolic link.
 pub fn extractTarGz(source: &Path, destination: &Path, overwrite: bool) -> HtsResult<()> {
     let uri = path_uri(source).unwrap_or_else(|_| source.display().to_string());
     if infoEnabled() {
@@ -289,4 +376,17 @@ pub fn extractTarGz(source: &Path, destination: &Path, overwrite: bool) -> HtsRe
         global: Overrides::default(),
     };
     extractFilesFromArchiveStream(&mut archive, source, destination, overwrite)
+}
+
+/// Stream the first exactly named TAR member without extracting any filesystem entries.
+/// The taxonomy reader uses the same native gzip/TAR decoding as archive extraction.
+pub(crate) fn readTarGzMember(source: &Path, name: &str) -> io::Result<Option<Box<dyn Read>>> {
+    let stream = IOUtil::openGzipFileForReading(source)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    let mut archive = Archive { input: BufReader::with_capacity(128 * 1024, stream), global: Overrides::default() };
+    while let Some(entry) = archive.nextEntry()? {
+        if entry.name == name { return Ok(Some(Box::new(archive.input.take(entry.size)))); }
+        archive.copyEntry(entry.size, &mut io::sink())?;
+    }
+    Ok(None)
 }

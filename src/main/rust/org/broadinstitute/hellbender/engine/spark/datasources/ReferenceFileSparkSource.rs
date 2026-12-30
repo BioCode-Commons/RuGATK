@@ -37,6 +37,28 @@ impl<'p> ReferenceFileSparkSource<'p> {
         self.referencePath
     }
 
+    /// LinkedHashMap order is FASTA order, including replacement in place for
+    /// a repeated name. This order also determines serialized hopscotch layout.
+    pub fn getAllReferenceBases(&self) -> HtsResult<Vec<(String, ReferenceBases<'static>)>> {
+        self.withReference(|file| {
+            let mut records: Vec<(String, ReferenceBases<'static>)> = Vec::new();
+            let mut indices = std::collections::HashMap::<String, usize>::new();
+            while let Some(sequence) = file.nextSequence().map_err(|e| Failure(3, e.toString()))? {
+                let name = sequence.getName().to_owned();
+                let interval = SimpleInterval::new(Some(&name), 1, sequence.getBases().len() as i32)
+                    .map_err(|e| Failure(3, e.to_string()))?;
+                let bases = ReferenceBases::withInterval(sequence, std::borrow::Cow::Owned(interval))?;
+                if let Some(&index) = indices.get(&name) {
+                    records[index].1 = bases;
+                } else {
+                    indices.insert(name.clone(), records.len());
+                    records.push((name, bases));
+                }
+            }
+            Ok(records)
+        })
+    }
+
     fn withReference<T>(
         &self,
         read: impl FnOnce(&mut dyn ReferenceSequenceFile) -> HtsResult<T>,

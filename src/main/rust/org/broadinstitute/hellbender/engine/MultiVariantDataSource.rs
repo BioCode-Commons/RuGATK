@@ -467,7 +467,7 @@ impl MultiVariantDataSource {
             let previous = i.checked_sub(1).and_then(|p| ranges.get(p));
             let mut inputs = Vec::with_capacity(self.names.len());
             for (driver, r) in std::iter::once(base.drivingReader())
-                .chain(self.additional.iter_mut())
+                .chain(self.additional.iter_mut().map(|reader| reader as &mut dyn VCFReader))
                 .enumerate()
             {
                 let cursor = match ranges.get(i) {

@@ -53,7 +53,11 @@ pub(crate) enum ToolUsage {
     #[cfg(feature = "preview-file-tools")]
     ExampleMultiFeatureWalker,
     CompareIntervalLists,
+    PathSeqBuildReferenceTaxonomy,
     CountBasesInReference,
+    PathSeqBuildKmers,
+    FindBadGenomicKmersSpark,
+    PathSeqScoreSpark,
     FastaReferenceMaker,
     CountVariants,
     SplitIntervals,
@@ -143,6 +147,22 @@ impl ToolUsage {
             Self::CompareIntervalLists => include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/src/main/resources/org/broadinstitute/hellbender/tools/CompareIntervalLists.usage.txt"
+            )),
+            Self::FindBadGenomicKmersSpark => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/main/resources/org/broadinstitute/hellbender/tools/spark/sv/evidence/FindBadGenomicKmersSpark.usage.txt"
+            )),
+            Self::PathSeqBuildKmers => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/main/resources/org/broadinstitute/hellbender/tools/spark/pathseq/PathSeqBuildKmers.usage.txt"
+            )),
+            Self::PathSeqScoreSpark => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/main/resources/org/broadinstitute/hellbender/tools/spark/pathseq/PathSeqScoreSpark.usage.txt"
+            )),
+            Self::PathSeqBuildReferenceTaxonomy => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/main/resources/org/broadinstitute/hellbender/tools/spark/pathseq/PathSeqBuildReferenceTaxonomy.usage.txt"
             )),
             Self::CountBasesInReference => include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
@@ -694,7 +714,7 @@ pub(crate) fn toolHelp(
 
 impl ToolUsage {
     pub(crate) fn file_help_operands(self) -> bool {
-        matches!(self, Self::DumpTabixIndex | Self::PrintFileDiagnostics
+        matches!(self, Self::FindBadGenomicKmersSpark | Self::PathSeqScoreSpark | Self::PathSeqBuildKmers | Self::PathSeqBuildReferenceTaxonomy | Self::DumpTabixIndex | Self::PrintFileDiagnostics
             | Self::CreateHadoopBamSplittingIndex | Self::CompareIntervalLists
             | Self::SplitCRAM | Self::CRAMIssue8768Detector
             | Self::IndexFeatureFile | Self::PrintBGZFBlockInformation | Self::GatherVcfsCloud)
@@ -787,7 +807,7 @@ fn renderToolHelp(
     // A false or consumed help token falls through to the command. Leave
     // configuration, nested argument files and list expansion to that one
     // parse, including deduplication across repeated --arguments_file.
-    let file_command = matches!(name, "DumpTabixIndex" | "PrintFileDiagnostics"
+    let file_command = matches!(name, "FindBadGenomicKmersSpark" | "PathSeqScoreSpark" | "PathSeqBuildKmers" | "PathSeqBuildReferenceTaxonomy" | "DumpTabixIndex" | "PrintFileDiagnostics"
         | "CreateHadoopBamSplittingIndex" | "CompareIntervalLists"
         | "SplitCRAM" | "CRAMIssue8768Detector"
         | "IndexFeatureFile" | "PrintBGZFBlockInformation" | "GatherVcfsCloud");
@@ -1065,6 +1085,7 @@ pub fn mainEntry() -> ExitCode {
             "MergeAnnotatedRegionsByAnnotation" => return crate::merge_annotated_regions_by_annotation::run_os(args),
             "CRAMIssue8768Detector" => return crate::cram_issue8768_detector::run_cli_os(args),
             "SplitCRAM" => return crate::split_cram_native::run_os(args),
+            "PathSeqBuildReferenceTaxonomy" => return crate::pathseq_build_reference_taxonomy::run_os(args),
             "DumpTabixIndex" => return crate::dump_tabix_index_native::run_os(args),
             "GetPileupSummaries" => return crate::get_pileup_summaries_native::run_os(args),
             "GatherPileupSummaries" => return crate::gather_pileup_summaries_native::run_os(args),
@@ -1107,6 +1128,9 @@ pub fn mainEntry() -> ExitCode {
             "ReferenceBlockConcordance" => return crate::reference_block_concordance::run_cli_os(args),
             "EvaluateInfoFieldConcordance" => return crate::evaluate_info_field_concordance::run_cli_os(args),
             "CountVariants" => return count_variants::run_cli_os(args),
+            "FindBadGenomicKmersSpark" => return crate::find_bad_genomic_kmers_cli::run_os(args),
+            "PathSeqBuildKmers" => return crate::pathseq_build_kmers::run_os(args),
+            "PathSeqScoreSpark" => return crate::pathseq_score_spark::run_os(args),
             "CountBasesInReference" => return crate::count_bases_in_reference::run_os(args),
             _ => {}
         }
@@ -1176,6 +1200,7 @@ mod usage {
     use crate::example_program_group::ExampleProgramGroup;
     use crate::flow_based_program_group::FlowBasedProgramGroup;
     use crate::methylation_program_group::MethylationProgramGroup;
+    use crate::metagenomics_program_group::MetagenomicsProgramGroup;
     use crate::short_variant_discovery_program_group::ShortVariantDiscoveryProgramGroup;
     use crate::structural_variant_discovery_program_group::StructuralVariantDiscoveryProgramGroup;
     use rupicard_core::picard::cmdline::programgroups::diagnostics_and_qc_program_group::DiagnosticsAndQCProgramGroup;
@@ -1241,6 +1266,9 @@ mod usage {
 
     #[rustfmt::skip]
     programs! {
+        program!("FindBadGenomicKmersSpark", ReferenceProgramGroup, Beta, "Identifies sequences that occur at high frequency in a reference"),
+        program!("PathSeqBuildKmers", MetagenomicsProgramGroup, Stable, "Builds set of host reference k-mers"),
+        program!("PathSeqScoreSpark", MetagenomicsProgramGroup, Stable, "Step 3: Classifies pathogen-aligned reads and generates abundance scores"),
         program!("CountBases", CoverageAnalysisProgramGroup, Stable, "Count bases in a SAM/BAM/CRAM file"),
         program!("CountReads", CoverageAnalysisProgramGroup, Stable, "Count reads in a SAM/BAM/CRAM file"),
         program!("GenomicsDBImport", ShortVariantDiscoveryProgramGroup, Stable, "Import VCFs to GenomicsDB"),
@@ -1248,6 +1276,7 @@ mod usage {
         program!("CountVariants", VariantEvaluationProgramGroup, Stable, "Counts variant records in a VCF file, regardless of filter status."),
         program!("MergeMutect2CallsWithMC3", VariantEvaluationProgramGroup, Experimental, "UNSUPPORTED.  FOR EVALUATION ONLY. Merge M2 calls with MC"),
         program!("Concordance", VariantEvaluationProgramGroup, Stable, "Evaluate concordance of an input VCF against a validated truth VCF"),
+        program!("PathSeqBuildReferenceTaxonomy", MetagenomicsProgramGroup, Stable, "Builds a taxonomy datafile of the microbe reference"),
         program!("CountBasesInReference", ReferenceProgramGroup, Stable, "Count the numbers of each base in a reference file"),
         program!("CountFalsePositives", VariantEvaluationProgramGroup, Beta, "Count PASS variants"),
         program!("FastaReferenceMaker", ReferenceProgramGroup, Stable, "Create snippets of a fasta file"),
@@ -1450,18 +1479,14 @@ mod usage {
             "CpxVariantReInterpreterSpark",
             "DiscoverVariantsFromContigAlignmentsSAMSpark",
             "FilterMutectCalls",
-            "FindBadGenomicKmersSpark",
             "FindBreakpointEvidenceSpark",
             "HaplotypeCaller",
             "HaplotypeCallerSpark",
             "LocalAssembler",
             "Mutect2",
-            "PathSeqBuildKmers",
-            "PathSeqBuildReferenceTaxonomy",
             "PathSeqBwaSpark",
             "PathSeqFilterSpark",
             "PathSeqPipelineSpark",
-            "PathSeqScoreSpark",
             "RampedHaplotypeCaller",
             "ReadsPipelineSpark",
             #[cfg(not(feature = "gkl-bgzf"))]

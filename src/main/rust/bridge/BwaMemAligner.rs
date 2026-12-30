@@ -1,4 +1,4 @@
-//! Direct C ABI used by gatk-bwamem-jni 1.0.4's BwaMemAligner.
+//! Plain C ABI for the pinned BWA implementation and 1.0.4 alignment codec.
 //! BWA itself and all scoring defaults come from the pinned native library.
 #![allow(non_snake_case)]
 
@@ -355,8 +355,8 @@ impl<'a> BwaMemAligner<'a> {
                 // a bwaidx_t*, a mem_opt_t*, a mutable char*, and size_t*.
                 unsafe {
                     (
-                        std::mem::transmute(lib.symbol(c"mem_opt_init")?),
-                        std::mem::transmute(lib.symbol(c"jnibwa_createAlignments")?),
+                        std::mem::transmute(lib.symbol(c"rugatk_bwa_options_init")?),
+                        std::mem::transmute(lib.symbol(c"rugatk_bwa_align")?),
                     )
                 }
             };

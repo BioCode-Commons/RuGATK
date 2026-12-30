@@ -300,6 +300,12 @@ impl BcfWriter {
             enc_int1(out, *key);
             match value {
                 CombinedValue::Text(data) => enc_vchar(out, data)?,
+                CombinedValue::Floats(numbers) => {
+                    enc_size(out, numbers.len(), FLOAT)?;
+                    for n in numbers {
+                        out.extend_from_slice(&n.map(f32::to_bits).unwrap_or(MISSING_FLOAT).to_le_bytes());
+                    }
+                }
                 CombinedValue::Integers(numbers) => {
                     self.integers.clear();
                     for &n in numbers {

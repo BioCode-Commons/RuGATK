@@ -158,3 +158,11 @@ pub(crate) fn fnvLong64(start: i64, toHash: i64) -> i64 {
         (hash ^ i64::from(byte)).wrapping_mul(1_099_511_628_211)
     })
 }
+
+/// Preserve the same hopscotch-set traversal as the original high-copy union.
+pub fn uniquify(left: &[crate::sv_kmer_long::SVKmerLong], right: &[crate::sv_kmer_long::SVKmerLong])
+    -> HtsResult<Vec<crate::sv_kmer_long::SVKmerLong>> {
+    let mut set = crate::hopscotch_set_spark::HopscotchSetSpark::new((left.len() as i32).wrapping_add(right.len() as i32));
+    for &kmer in left.iter().chain(right) { set.add(kmer)?; }
+    Ok(set.iterator().copied().collect())
+}

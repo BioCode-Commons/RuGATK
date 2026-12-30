@@ -1,0 +1,77 @@
+{
+  "candidate": "C20",
+  "full_acceptance": false,
+  "raw_evidence_location": "Versioned local acceptance archive and Sphere; these are report/archive identifiers, not public download URLs.",
+  "files": [
+    {
+      "archive_path": "outputs/candidate20-build-gate.md",
+      "sha256": "7d293d9d4409ab5b7fad08dc54a240f9a643b3d0ed7d5cf40a4f8765e561cbce",
+      "bytes": 2357
+    },
+    {
+      "archive_path": "outputs/pathseq-score-candidate20-w0-validation.md",
+      "sha256": "a9a716cfa05a8700b7d42911822638f8d784b6f1019baa01a750a8549d298232",
+      "bytes": 2196
+    },
+    {
+      "archive_path": "outputs/pathseq-score-candidate20-eight-validation.md",
+      "sha256": "e3f530403765548477aa9a897af43851352aae39982c62248ab3c99abfb48215",
+      "bytes": 5227
+    },
+    {
+      "archive_path": "outputs/pathseq-score-candidate20-sam-positive-validation.md",
+      "sha256": "7ccfa775d5cb1e65cdef646588e55e49c8cbeaf8ad8d31b91ce69264be105f58",
+      "bytes": 4135
+    },
+    {
+      "archive_path": "outputs/candidate20-shared-io-validation.md",
+      "sha256": "706f832b6eae8de41b2bf3e6e1654da819be9daad45997d2526a9a78208d32c8",
+      "bytes": 3187
+    },
+    {
+      "archive_path": "outputs/evidence/gap-candidate20/frozen-build.json",
+      "sha256": "8beb8b7d30a4cc3d65cdbfaadacc135888e8fdd1d0edf7506350b5434fbae5d6",
+      "bytes": 437418
+    },
+    {
+      "archive_path": "outputs/evidence/gap-candidate20/deployment.json",
+      "sha256": "5874926deb2f9fc9232c024cbc8bf6d37597537a376314650cdb38370f6a1fba",
+      "bytes": 58228
+    },
+    {
+      "archive_path": "outputs/evidence/gap-candidate20/eight-leaf-audit.json",
+      "sha256": "5428331572dd44ece52c5164bb95d6c2d232080beeda9a1d9fbaa7265b655c83",
+      "bytes": 35785
+    },
+    {
+      "archive_path": "outputs/evidence/gap-candidate20/eight-controller-recovery.json",
+      "sha256": "57e06922259cc2bf2504100f93c8f84793504315b8e8951edc6448c8e7e3d873",
+      "bytes": 1451
+    },
+    {
+      "archive_path": "outputs/evidence/gap-candidate20/sam-positive-v2-freeze.json",
+      "sha256": "e0c1b0a862dab82604615c5783229ec4c1c29567d75606e84ef8abd5a48c75e8",
+      "bytes": 9199
+    },
+    {
+      "archive_path": "outputs/evidence/gap-candidate20/sam-positive-v2-leaf-audit.json",
+      "sha256": "567ed19b54dffb9872d43161a504fb5632bb23bb4f20630f1440cba7124b31bb",
+      "bytes": 21791
+    },
+    {
+      "archive_path": "outputs/evidence/gap-candidate20/sam-positive-v1-preserved-assessment.json",
+      "sha256": "e5581d3532a47b8062f007c19f1e90ab5027e0ec22e5dbcef4ace7da4a738a34",
+      "bytes": 1916
+    },
+    {
+      "archive_path": "outputs/evidence/pathseq-score-public-candidate20-aggregate.json",
+      "sha256": "3c9f0fffd940bce67b8125393334e07082dcea23fa938bd9ed5b6b7ccaf4913d",
+      "bytes": 6164
+    },
+    {
+      "archive_path": "outputs/evidence/shared-io-candidate20-assessment.json",
+      "sha256": "8dddf3db9ec99dd5fe6cfefeb4e619ea5a50ecedf1ab2fb38688a2c26f107392",
+      "bytes": 887
+    }
+  ]
+}

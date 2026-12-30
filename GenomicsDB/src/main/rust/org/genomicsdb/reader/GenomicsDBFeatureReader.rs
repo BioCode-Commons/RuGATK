@@ -1,5 +1,7 @@
 //! Ordered GenomicsDB 1.5.5 workspace partitions and interval queries.
 #![allow(non_snake_case)]
+#[path = "GenomicsDBFeatureReader/variant_reader.rs"]
+mod variant_reader;
 
 use crate::{
     genomicsdb_export::createExportConfiguration,
@@ -46,6 +48,12 @@ pub struct GenomicsDBFeatureReader {
 }
 
 impl GenomicsDBFeatureReader {
+    /// Full VariantContext traversal for ordinary VariantWalkers, including
+    /// the default no-call GT export. No intermediate files are created.
+    pub(crate) fn intoVCFReader(self) -> io::Result<Box<dyn ruhtsjdk::htsjdk::variant::vcf::VCFReader>> {
+        Ok(Box::new(variant_reader::Reader::new(self)?))
+    }
+
     pub fn new(workspace: &Path, options: GenomicsDBOptions<'_>) -> io::Result<Self> {
         for name in [
             names::DEFAULT_CALLSETMAP_FILE_NAME,

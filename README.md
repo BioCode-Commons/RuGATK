@@ -2,6 +2,11 @@
 
 RuGATK is a native Rust port of [GATK 4.7.0.0](https://github.com/broadinstitute/gatk/tree/0cde69eed30339f5978cbb1ac6e5cf3662f9e1f8). The command line covers a subset of the upstream tools, inputs and options. Both launchers run the Rust engine. They accept no Java runtime options and have no Java fallback.
 
+The [C20 acceptance report](docs/acceptance/candidate20/README.md) records the
+published source and dependency pins, bounded eight-node results, and open
+gaps. Its tested full-feature binary registers 295 of 312 visible upstream
+tools; registration is not complete functional acceptance.
+
 ## Using a Linux binary package
 
 Keep the eight executables and the supplied compression library together.
@@ -21,7 +26,7 @@ cargo build --locked --release --bins --lib
 ./target/release/gatk-rs --list
 ```
 
-The root Cargo workspace includes both local storage crates and uses one lockfile. The default build enables `standalone`. It includes the Rust launcher, the engine, local workers, native RuPicard commands, Apache bzip2 and the fast [GenomicsDB storage codecs](GenomicsDB/README.md#compression). Cargo pins RuPicard and RuHTSJDK to specific Git revisions. Keep the executables together when installing them.
+The root Cargo workspace includes both local storage crates and uses one lockfile. The default build enables `standalone`. It includes the Rust launcher, the engine, local workers, native RuPicard commands, Apache bzip2 and the fast [GenomicsDB storage codecs](GenomicsDB/README.md#compression). RuPicard is included as a native source snapshot under `third_party/RuPicard`; all 710 vendored Rust files match commit `8dccd9b704d9469a63f36fe22609107725d3767b`. The obsolete Java launcher and JVM/JAR configuration are excluded; [snapshot provenance](third_party/RuPicard/PROVENANCE.md) records the original foundation and current integration. Cargo pins RuHTSJDK to `d503df096ea1d17891faf7327d144603645556a0`. Keep the executables together when installing them.
 
 The compiled `gatk` launcher groups commands by category. `gatk-rs --list` prints plain command names. In a source checkout, `python3 gatk --list` runs `target/release/gatk-rs` relative to the checkout. For a custom Cargo target directory, set `RUGATK_BIN` to the absolute path of the built engine. The compiled launcher works without Python. Some individual commands still run external scripts. Set `RUGATK_BIN` only to select a trusted native `gatk-rs` executable. The launcher's `--dry-run` prints the command and arguments without the environment.
 
@@ -31,7 +36,7 @@ Use `./target/release/gatk --list` to see the commands registered in your build.
 
 - The `gkl-bgzf` feature enables native `ReblockGVCF` for local, single-sample GVCFs. Some annotations and combinations of arguments still require validation.
 - The full `HaplotypeCaller`, `Mutect2` and `FilterMutectCalls` commands remain unavailable.
-- The default `native-picard` feature includes `IlluminaBasecallsToFastq` and `IlluminaBasecallsToSam` from RuPicard. Their end-to-end behavior through RuGATK still needs validation. `BaitDesigner` remains unavailable.
+- The default `native-picard` feature includes `IlluminaBasecallsToFastq`, `IlluminaBasecallsToSam`, and `BaitDesigner` from RuPicard. Their full end-to-end behavior through RuGATK still needs validation.
 - `GenomicsDBImport` and `GenotypeGVCFs` support [selected local workspaces](GenomicsDB/README.md). `IndexFeatureFile` uses RuHTSJDK index writers for local paths and supported codecs.
 - The supported Spark commands run locally. Cluster execution is unavailable. Local Spark read output uses the Hadoop umask, which defaults to `022`. Use `--conf spark.hadoop.fs.permissions.umask-mode=077` for private BAM files and indexes.
 
@@ -72,7 +77,7 @@ This feature enables `gkl-bgzf` and additional commands including `SelectVariant
 
 ### BWA and other native programs
 
-On x86-64 Linux, `BwaMemIndexImageCreator` requires `bwa-index`. For `BwaSpark` and `BwaAndMarkDuplicatesPipelineSpark`, build with `--features bwa-index,htsjdk-libdeflate` and the GKL library described above. Set `RUGATK_BWA_LIB` to the absolute path of `libbwa.Linux.so` from version 1.0.4 of the BWA-MEM bindings bundled with GATK 4.7.0.0.
+On x86-64 Linux, `BwaMemIndexImageCreator` requires `bwa-index`. For `BwaSpark` and `BwaAndMarkDuplicatesPipelineSpark`, build with `--features bwa-index,htsjdk-libdeflate` and the GKL library described above. Keep the pinned `librugatk_bwa.so` beside `gatk-rs`; this is the default lookup path. To use a separate installation, optionally set `RUGATK_BWA_LIB` to its absolute path. Build it with [`integrations/bwa/build-native.sh`](integrations/bwa/README.md) from the fixed BWA C sources and the 1.0.4 pure C image codec. This library has seven C entry points and contains no JNI wrapper. Its build, package and runtime need no JDK, JAR, `jni.h` or Java process. The old `libbwa.Linux.so` is not accepted by the runtime.
 
 Set `RUGATK_BWA_INDEX_SHA256` to the digest recorded by the trusted producer of the exact index image. A checksum computed from an untrusted download cannot establish its origin. The reader verifies a sealed in-memory copy and needs extra memory for that copy.
 
@@ -90,3 +95,18 @@ Some commands run original GATK scripts. Install the corresponding GATK 4.7.0.0 
 ## Source correspondence
 
 A matching source path does not guarantee that every overload, option or error case has been ported. To locate a ported class, replace `src/main/java` with `src/main/rust` and `.java` with `.rs`. Keep the package path, file stem, capitalization and upstream method names. Identify overloads in source comments by their upstream parameter types. Constructors use `new` and trait methods follow Rust trait signatures. Some earlier ports use Rust-style names.
+
+## Checking a native installation
+
+The native distribution contains no Java launcher, JVM/JRE, JAR, or JNI entry
+points. Official GATK belongs to a separate differential-test environment.
+After assembling a Linux package, check its files and ELF dependencies:
+
+```sh
+python3 scripts/check-native-package.py /absolute/path/to/package --require-bwa
+```
+
+The audit requires `readelf` and `nm` from binutils. They and Python are audit
+tools, not requirements of the compiled `gatk` launcher. Keep the source
+review and actual-data process traces with this package audit: `DT_NEEDED`
+alone does not enumerate static libraries or every runtime-loaded module.

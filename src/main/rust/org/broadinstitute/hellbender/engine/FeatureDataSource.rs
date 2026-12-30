@@ -35,6 +35,14 @@ pub(crate) fn getGenomicsDBFeatureReader(
     })
 }
 
+pub(crate) fn getGenomicsDBVariantReader(
+    workspace: &Path,
+    options: GenomicsDBOptions<'_>,
+) -> HtsResult<Box<dyn ruhtsjdk::htsjdk::variant::vcf::VCFReader>> {
+    getGenomicsDBFeatureReader(workspace, options)?.intoVCFReader()
+        .map_err(|error| Failure(3, error.to_string()))
+}
+
 /// Common queryAndPrefetch state for both indexed reader implementations.
 /// Keep the original input name for errors and render the tag only for DEBUG.
 struct QueryCache<F> {

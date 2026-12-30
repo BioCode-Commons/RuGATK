@@ -18,6 +18,7 @@ pub(crate) struct InfoField {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Combine {
     Sum,
+    FloatSum,
     ElementWise,
     AlleleSpecific {
         separators: [u8; 2],
@@ -105,7 +106,14 @@ impl QueryFields {
                     .and_then(|dim| dim["variable_length_descriptor"].as_str())
             };
             let length = descriptor(0).ok_or_else(|| unsupported(name))?;
-            let operation = spec["VCF_field_combine_operation"].as_str().unwrap_or("");
+            // GenomicsDB KnownFieldInitializer gives RAW_MQ a default sum.
+            // Official workspaces normally omit that default from vidmap.json.
+            let operation = spec["VCF_field_combine_operation"]
+                .as_str()
+                .unwrap_or(if name == "RAW_MQ" { "sum" } else { "" });
+            if name == "RAW_MQ" && (ty != Float32 || dimensions.len() != 1 || length != "1") {
+                return Err(unsupported(name));
+            }
             let histogram = operation == "histogram_sum";
             if histogram {
                 if !is_info
@@ -149,7 +157,7 @@ impl QueryFields {
                     "PL" => (Int32, "G"),
                     "PGT" | "PID" => (Char, "var"),
                     "SB" => (Int32, "4"),
-                    "DP_FORMAT" | "GQ" | "MIN_DP" | "PS" => (Int32, "1"),
+                    "DP" | "DP_FORMAT" | "GQ" | "MIN_DP" | "PS" => (Int32, "1"),
                     _ => return Err(unsupported(name)),
                 };
                 if dimensions.len() != 1 || (ty, length) != expected {
@@ -227,6 +235,7 @@ impl QueryFields {
             }
             let kind = match (operation, dimensions.len(), length) {
                 ("sum", 1, "1") if ty == Int32 => Combine::Sum,
+                ("sum", 1, "1") if ty == Float32 => Combine::FloatSum,
                 ("element_wise_sum", 1, _) if ty == Int32 && shape.1.is_some() => {
                     Combine::ElementWise
                 }
@@ -454,5 +463,99 @@ impl ImportLayout {
         // before any partition can reuse the validated schema.
         projection.bind(&schema)?;
         Ok((layout, schema))
+    }
+}
+
+#[cfg(test)]
+mod raw_mq_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn official_raw_mq_without_explicit_operation_keeps_a_float_sum_slot() {
+        let mapping = json!([{
+            "name": "RAW_MQ", "type": ["Float"], "vcf_field_class": ["INFO"],
+            "length": [{"variable_length_descriptor": "1"}]
+        }]);
+        let fields = QueryFields::parse(mapping.as_array().unwrap()).unwrap();
+        assert_eq!(fields.shapes["RAW_MQ"], (FieldType::Float32, Some(1)));
+        assert_eq!(fields.extra.len(), 1);
+        assert!(matches!(fields.extra[0].kind, Combine::FloatSum));
+        assert_eq!(fields.slots[fields.extra[0].slot], "RAW_MQ");
+    }
+
+    #[test]
+    fn raw_mq_does_not_silently_accept_integer_or_vector_storage() {
+        for (ty, length) in [("Integer", "1"), ("Float", "2")] {
+            let mapping = json!([{
+                "name": "RAW_MQ", "type": [ty], "vcf_field_class": ["INFO"],
+                "length": [{"variable_length_descriptor": length}]
+            }]);
+            assert!(QueryFields::parse(mapping.as_array().unwrap()).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod depth_layout_tests {
+    use super::*;
+    use super::super::variant_array_schema::{build_tiledb_array_schema, Field};
+    use serde_json::json;
+
+    #[test]
+    fn format_only_dp_keeps_its_physical_known_field_name() {
+        let mapping = json!([{"name":"DP", "type":["Integer"],
+            "vcf_field_class":["FORMAT"], "length":[{"variable_length_descriptor":"1"}]}]);
+        let fields = QueryFields::parse(mapping.as_array().unwrap()).unwrap();
+        let dp = Field { name: "DP", data_type: FieldType::Int32, length: Some(1) };
+        let schema = build_tiledb_array_schema(Path::new("/array"), false, &[], &[dp]).unwrap();
+        let bindings = fields.bind(&schema).unwrap();
+        let physical = schema.attributes().iter().position(|name| name == "DP");
+        let slot = |name| fields.slots.iter().position(|field| field == name).unwrap();
+        assert_eq!(bindings[slot("DP")], physical);
+        // GenomicsDB only creates DP_FORMAT when INFO and FORMAT share DP.
+        // Rebinding a FORMAT-only physical DP to DP_FORMAT changes exports.
+        assert_eq!(bindings[slot("DP_FORMAT")], None);
+        assert_eq!(fields.shapes.len(), schema.attributes().len());
+    }
+
+    #[test]
+    fn shared_dp_keeps_distinct_info_and_format_columns() {
+        let mapping = json!([{"name":"DP", "type":["Integer"],
+            "vcf_field_class":["INFO","FORMAT"], "length":[{"variable_length_descriptor":"1"}]}]);
+        let fields = QueryFields::parse(mapping.as_array().unwrap()).unwrap();
+        let dp = Field { name: "DP", data_type: FieldType::Int32, length: Some(1) };
+        let schema = build_tiledb_array_schema(Path::new("/array"), false, &[dp], &[dp]).unwrap();
+        let bindings = fields.bind(&schema).unwrap();
+        for name in ["DP", "DP_FORMAT"] {
+            let logical = fields.slots.iter().position(|field| field == name).unwrap();
+            assert_eq!(bindings[logical], schema.attributes().iter().position(|field| field == name));
+        }
+    }
+
+    #[test]
+    fn imported_cells_preserve_format_only_depth_values_and_missing_sentinel() {
+        use crate::vcf::vcf2binary::{ProjectedCell, ProjectedScratch, VCF2Binary};
+        let mapping = json!({"fields":[
+            {"name":"ID","type":["String"],"vcf_field_class":[],"length":[{"variable_length_descriptor":"var"}]},
+            {"name":"AD","type":["Integer"],"vcf_field_class":["FORMAT"],"length":[{"variable_length_descriptor":"R"}]},
+            {"name":"DP","type":["Integer"],"vcf_field_class":["FORMAT"],"length":[{"variable_length_descriptor":"1"}]},
+            {"name":"GT","type":["Integer"],"vcf_field_class":["FORMAT"],"length":[{"variable_length_descriptor":"PP"}]},
+            {"name":"PL","type":["Integer"],"vcf_field_class":["FORMAT"],"length":[{"variable_length_descriptor":"G"}]}
+        ]});
+        let (layout, schema) = ImportLayout::from_vid_map(Path::new("/array"), &mapping.to_string()).unwrap();
+        let dp = schema.attributes().iter().position(|name| name == "DP").unwrap();
+        assert!(!schema.attributes().iter().any(|name| name == "DP_FORMAT"));
+        let converter = VCF2Binary::new(0, true).unwrap();
+        let mut scratch = ProjectedScratch::default();
+        let mut cell = ProjectedCell::default();
+        for (row, (value, expected)) in [("10", 10_i32), ("20", 20), ("0", 0), (".", i32::MAX)].into_iter().enumerate() {
+            let line = format!("test\t10\t.\tA\tC,<NON_REF>\t.\tPASS\t.\tGT:AD:DP:PL\t0/1:8,2,0:{value}:100,0,100,110,110,110");
+            converter.convert_projected_record(row as i64, b"test", line.as_bytes(), &layout, &mut scratch, &mut cell).unwrap();
+            // END is emitted separately by the loader; all other attributes
+            // retain physical schema order in the pending cell payload.
+            assert_eq!(cell.fields().len() + 1, schema.attributes().len());
+            assert_eq!(cell.fields().nth(dp - 1).unwrap(), expected.to_le_bytes());
+        }
     }
 }

@@ -5,6 +5,8 @@ use crate::{
     hdf5_file::{HDF5File, Writer},
     hdf5_utils::{self, NUMBER_OF_ROWS_SUB_PATH},
     simple_interval::SimpleInterval,
+    spark_converter::SparkConverter,
+    spark_row_matrix::LocalSparkContext,
     svd_denoising_utils::{preprocessAndStandardizePanel, PanelPreprocessing},
     svd_read_count_panel_of_normals::SVDReadCountPanelOfNormals,
     variant_walker::native::user,
@@ -119,10 +121,51 @@ impl HDF5SVDReadCountPanelOfNormals {
         let numPanelSamples = result.preprocessedStandardizedValues.len();
         let numEigensamples = numEigensamplesRequested.min(numPanelSamples);
         if numPanelSamples > 1 && numEigensamples > 0 {
-            return Err(Failure(
-                69,
-                "Nonzero-rank panels require the Spark-compatible SVD.".into(),
-            ));
+            // GATK decomposes intervals x samples, with 100 contiguous
+            // partitions. Retain the RowMatrix Gramian reduction and its
+            // explicit unsupported-strategy errors instead of changing rank.
+            let numPanelIntervals = result.preprocessedStandardizedValues[0].len();
+            let transposed = (0..numPanelIntervals)
+                .map(|interval| {
+                    result.preprocessedStandardizedValues
+                        .iter()
+                        .map(|sample| sample[interval])
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            let context = LocalSparkContext;
+            let decomposition = SparkConverter::convertRealMatrixToSparkRowMatrix(
+                &context,
+                &transposed,
+                100,
+            )?
+            .computeSVD(numEigensamples, true, 1.0e-9)
+            .map_err(|error| {
+                if error.0 == 69 { error } else { creationFailure(error) }
+            })?;
+            if decomposition.s.is_empty()
+                || !decomposition.s.iter().any(|&value| value > 1.0e-9)
+            {
+                return Err(creationFailure(Failure(3,
+                    "org.broadinstitute.hellbender.exceptions.UserException: No non-zero singular values were found.  It may be necessary to use stricter parameters for filtering.  For example, use a larger value of minimum-interval-median-percentile.".into(),
+                )));
+            }
+            if decomposition.U.len() != numPanelIntervals
+                || decomposition.U.iter().any(|row| row.len() != decomposition.s.len())
+            {
+                return Err(creationFailure(user("Inconsistent panel SVD dimensions.")));
+            }
+            file.makeDoubleArray(PANEL_SINGULAR_VALUES_PATH, &decomposition.s)
+                .map_err(user)?;
+            let transposedEigensamples = (0..decomposition.s.len())
+                .map(|sample| decomposition.U.iter().map(|row| row[sample]).collect())
+                .collect::<Vec<Vec<f64>>>();
+            hdf5_utils::writeChunkedDoubleMatrix(
+                &mut file,
+                PANEL_EIGENSAMPLE_VECTORS_PATH,
+                &transposedEigensamples,
+                maximumChunkSize,
+            )?;
         }
         file.close(outFile).map_err(user)
     }

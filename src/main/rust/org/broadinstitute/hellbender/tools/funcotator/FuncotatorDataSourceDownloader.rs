@@ -1,11 +1,12 @@
-//! Stream a fixed public release archive and optionally check its SHA-256.
-//! No credentials, arbitrary download URLs or automatic extraction.
+//! Stream a fixed public release archive, validate it, and optionally extract it.
+//! Upstream testing overrides also accept local archive and checksum files.
 #![allow(non_snake_case)]
 
 use crate::{
     bucket_utils_native::bucketPathToPublicHttpUrl,
     command_line_program_native::{infoEnabled, runFileCommandWithSetup},
     failure::{Failure, HtsResult},
+    io_utils::extractTarGz,
     main_program::ToolUsage,
     nio_file_copier_with_progress_meter::NioFileCopierWithProgressMeter,
     nio_file_copier_with_progress_meter_results::NioFileCopierWithProgressMeterResults,
@@ -19,6 +20,7 @@ use rupicard_barclay::argparser::command_line_argument_parser::{
 };
 use std::{
     ffi::OsStr,
+    fs::File,
     io::{self, BufRead, BufReader, Read},
     path::{Path, PathBuf},
     process::ExitCode,
@@ -32,6 +34,8 @@ const OVERWRITE_ARG_LONG_NAME: &str = "overwrite-output-file";
 const EXTRACT_AFTER_DOWNLOAD: &str = "extract-after-download";
 const HG38_ARG_LONG_NAME: &str = "hg38";
 const HG19_ARG_LONG_NAME: &str = "hg19";
+const TESTING_DATA_SOURCES: &str = "testing-override-path-for-datasources";
+const TESTING_DATA_SOURCES_SHA256: &str = "testing-override-path-for-datasources-sha256";
 
 // GATK 4.7.0.0 DataSourceUtils release constants. The command selects
 // from four known basenames and never forwards a user-supplied URL.
@@ -55,6 +59,8 @@ struct FuncotatorDataSourceDownloader {
     extractDataSourcesAfterDownload: bool,
     getHg38Datasources: bool,
     getHg19Datasources: bool,
+    testingDataSources: Option<PathBuf>,
+    testingDataSourcesSha256: Option<PathBuf>,
 }
 
 // Only the public, versioned release names constructed below use this adapter.
@@ -76,12 +82,31 @@ fn openRelease(path: &Path) -> io::Result<(Box<dyn Read + Send>, i64)> {
     Ok((response.body, size))
 }
 
+fn openSource(path: &Path) -> io::Result<(Box<dyn Read + Send>, i64)> {
+    if path.to_str().is_some_and(|s| s.starts_with(DATA_SOURCES_BUCKET_PATH)) {
+        return openRelease(path);
+    }
+    if path.to_str().is_some_and(|s| s.contains("://")) {
+        return Err(io::Error::other("Testing overrides require local files or a public Funcotator release path"));
+    }
+    let input = File::open(path)?;
+    let size = i64::try_from(input.metadata()?.len())
+        .map_err(|_| io::Error::other("Input file is too large"))?;
+    Ok((Box::new(input), size))
+}
+
 impl FuncotatorDataSourceDownloader {
     fn fromArguments(args: &ParsedArguments<'_>) -> HtsResult<Self> {
         // Barclay mutexes apply to explicitly set arguments, even a boolean false.
         for (first, second) in [
             (SOMATIC_ARG_LONG_NAME, GERMLINE_ARG_LONG_NAME),
             (HG38_ARG_LONG_NAME, HG19_ARG_LONG_NAME),
+            (SOMATIC_ARG_LONG_NAME, TESTING_DATA_SOURCES),
+            (GERMLINE_ARG_LONG_NAME, TESTING_DATA_SOURCES),
+            (SOMATIC_ARG_LONG_NAME, TESTING_DATA_SOURCES_SHA256),
+            (GERMLINE_ARG_LONG_NAME, TESTING_DATA_SOURCES_SHA256),
+            (HG38_ARG_LONG_NAME, TESTING_DATA_SOURCES_SHA256),
+            (HG19_ARG_LONG_NAME, TESTING_DATA_SOURCES_SHA256),
         ] {
             if args.has(first) && args.has(second) {
                 return Err(Failure(1, format!(
@@ -99,15 +124,20 @@ impl FuncotatorDataSourceDownloader {
             extractDataSourcesAfterDownload: enabled(EXTRACT_AFTER_DOWNLOAD),
             getHg38Datasources: enabled(HG38_ARG_LONG_NAME),
             getHg19Datasources: enabled(HG19_ARG_LONG_NAME),
+            testingDataSources: args.get(TESTING_DATA_SOURCES).filter(|&p| p != "null").map(PathBuf::from),
+            testingDataSourcesSha256: args.get(TESTING_DATA_SOURCES_SHA256).filter(|&p| p != "null").map(PathBuf::from),
         })
     }
 
     fn onStartup(&self) -> HtsResult<()> {
-        if !self.getSomaticDataSources && !self.getGermlineDataSources {
+        if !self.getSomaticDataSources && !self.getGermlineDataSources && self.testingDataSources.is_none() {
             return Err(user("Must select either somatic or germline datasources."));
         }
-        if !self.getHg38Datasources && !self.getHg19Datasources {
+        if !self.getHg38Datasources && !self.getHg19Datasources && self.testingDataSources.is_none() {
             return Err(user("Must select either HG19 or HG38 datasources."));
+        }
+        if self.testingDataSources.is_some() != self.testingDataSourcesSha256.is_some() {
+            return Err(user("Must specify both a test data sources path and a test data sources sha256sum path."));
         }
         if self.overwriteOutputFile && infoEnabled() {
             eprintln!("INFO  {LOGGER} - Overwrite ENABLED.  Will overwrite existing data sources download.");
@@ -116,11 +146,12 @@ impl FuncotatorDataSourceDownloader {
     }
 
     fn doWork(&self) -> HtsResult<bool> {
-        if self.extractDataSourcesAfterDownload {
-            return Err(Failure(69, "Automatic extraction is unavailable. Download the archive without --extract-after-download.".into()));
-        }
         if self.outputFile.as_ref().and_then(|p| p.to_str()).is_some_and(|s| s.contains("://")) {
             return Err(Failure(69, "The downloader requires a local output file path.".into()));
+        }
+        if let (Some(source), Some(checksum)) = (&self.testingDataSources, &self.testingDataSourcesSha256) {
+            self.downloadAndValidateDataSources("TESTING", source, checksum)?;
+            return Ok(true);
         }
         let reference = if self.getHg38Datasources { 38 } else { 19 };
         let (kind, modifier) = if self.getSomaticDataSources {
@@ -140,9 +171,13 @@ impl FuncotatorDataSourceDownloader {
 
     fn createNioDownloader(&self, dsPath: &Path) -> HtsResult<NioFileCopierWithProgressMeter> {
         let destination = self.getOutputLocation(dsPath);
-        NioFileCopierWithProgressMeter::createWithProvider(
-            dsPath, openRelease, destination, self.overwriteOutputFile,
-        )
+        if dsPath.to_str().is_some_and(|s| s.contains("://")) {
+            NioFileCopierWithProgressMeter::createWithProvider(
+                dsPath, openSource, destination, self.overwriteOutputFile,
+            )
+        } else {
+            NioFileCopierWithProgressMeter::createWithOverwrite(dsPath, destination, self.overwriteOutputFile)
+        }
     }
 
     fn downloadAndValidateDataSources(
@@ -156,7 +191,12 @@ impl FuncotatorDataSourceDownloader {
         if self.doValidateIntegrity {
             Self::validateIntegrity(&results)?;
         }
-        if infoEnabled() {
+        if self.extractDataSourcesAfterDownload {
+            let destination = results.getDestination();
+            let directory = destination.parent().filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            extractTarGz(destination, directory, self.overwriteOutputFile)?;
+        } else if infoEnabled() {
             eprintln!("INFO  {LOGGER} - IMPORTANT: You must unzip the downloaded data sources prior to using them with Funcotator.");
         }
         Ok(())
@@ -190,7 +230,7 @@ impl FuncotatorDataSourceDownloader {
             eprintln!("INFO  {LOGGER} - Collecting expected checksum...");
         }
         let failure = |_| user(format!("Could not read in sha256sum from file: {}", path.display()));
-        let (input, _) = openRelease(path).map_err(failure)?;
+        let (input, _) = openSource(path).map_err(failure)?;
         let mut line = String::new();
         let mut reader = BufReader::new(input.take(65537));
         let bytes = reader.read_line(&mut line).map_err(failure)?;
@@ -228,6 +268,8 @@ pub fn run_os(args: &[impl AsRef<OsStr>]) -> ExitCode {
         flag(EXTRACT_AFTER_DOWNLOAD),
         flag(HG38_ARG_LONG_NAME),
         flag(HG19_ARG_LONG_NAME),
+        Spec::new(TESTING_DATA_SOURCES, TESTING_DATA_SOURCES, false, false),
+        Spec::new(TESTING_DATA_SOURCES_SHA256, TESTING_DATA_SOURCES_SHA256, false, false),
     ];
     runFileCommandWithSetup(args, &options, ToolUsage::FuncotatorDataSourceDownloader, None,
         FuncotatorDataSourceDownloader::fromArguments, |args, tool| {

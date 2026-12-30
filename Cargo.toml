@@ -10,6 +10,7 @@ description = "Native Rust ports of individual GATK algorithms and tools"
 [workspace]
 members = ["GenomicsDB", "GenomicsDB/dependencies/TileDB"]
 default-members = ["."]
+exclude = ["third_party/RuPicard"]
 resolver = "2"
 
 [lib]
@@ -40,18 +41,18 @@ htsjdk-libdeflate = ["gkl-bgzf", "dep:libdeflate-sys"]
 libdeflate-sys = { version = "=1.27.1", default-features = false, optional = true }
 num-bigint = { version = "=0.5.1", default-features = false }
 roxmltree = "=0.21.3"
-rupicard-hipparchus = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "d25f29fd82c492f09a0d154c47cb438384d418b7" }
-rupicard-commons-compress = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "d25f29fd82c492f09a0d154c47cb438384d418b7", optional = true }
+rupicard-hipparchus = { path = "third_party/RuPicard/third_party/Hipparchus" }
+rupicard-commons-compress = { path = "third_party/RuPicard/third_party/Commons Compress", optional = true }
 rugatk-genomicsdb = { path = "GenomicsDB" }
-commons-math = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "d25f29fd82c492f09a0d154c47cb438384d418b7" }
-rupicard-barclay = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "d25f29fd82c492f09a0d154c47cb438384d418b7" }
-rupicard = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "d25f29fd82c492f09a0d154c47cb438384d418b7", optional = true }
-rupicard-core = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "d25f29fd82c492f09a0d154c47cb438384d418b7" }
-rupicard-jdk = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "d25f29fd82c492f09a0d154c47cb438384d418b7" }
-rupicard-lapack = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "d25f29fd82c492f09a0d154c47cb438384d418b7" }
-rupicard-ojalgo = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "d25f29fd82c492f09a0d154c47cb438384d418b7" }
-rupicard-zlib = { git = "https://github.com/BioCode-Commons/RuPicard.git", rev = "d25f29fd82c492f09a0d154c47cb438384d418b7" }
-ruhtsjdk = { features = ["scoped-bgzf"], git = "https://github.com/BioCode-Commons/RuHTSJDK.git", rev = "06d184991089159d138d8b4004b6d6d4bddb8437" }
+commons-math = { path = "third_party/RuPicard/third_party/Commons Math" }
+rupicard-barclay = { path = "third_party/RuPicard/third_party/Barclay" }
+rupicard = { path = "third_party/RuPicard/crates/rupicard", optional = true }
+rupicard-core = { path = "third_party/RuPicard/crates/core" }
+rupicard-jdk = { path = "third_party/RuPicard/third_party/JDK" }
+rupicard-lapack = { path = "third_party/RuPicard/third_party/LAPACK" }
+rupicard-ojalgo = { path = "third_party/RuPicard/third_party/ojAlgo" }
+rupicard-zlib = { path = "third_party/RuPicard/third_party/zlib" }
+ruhtsjdk = { features = ["scoped-bgzf"], git = "https://github.com/BioCode-Commons/RuHTSJDK.git", rev = "d503df096ea1d17891faf7327d144603645556a0" }
 sha2 = { version = "=0.10.9" }
 
 [build-dependencies]

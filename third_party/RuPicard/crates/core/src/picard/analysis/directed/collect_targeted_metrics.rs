@@ -1,0 +1,195 @@
+//! Port of picard/analysis/directed/CollectTargetedMetrics.java (owner: T18).
+#![allow(non_snake_case, clippy::too_many_arguments)]
+use super::target_metrics_collector::TargetMetricsCollector;
+use crate::{
+    helpers::hts_records::AlignmentIo,
+    picard::{
+        analysis::{
+            collect_quality_yield_metrics::metrics_file,
+            metric_accumulation_level::MetricAccumulationLevel,
+            theoretical_sensitivity::TheoreticalSensitivity,
+        },
+        cmdline::command_line_program::NativeResult,
+        metrics::multilevel_metrics::MetricBean,
+        util::sequence_dictionary_utils::SequenceDictionaryUtils,
+    },
+};
+use ruhtsjdk::htsjdk::samtools::{
+    SAMReadGroupRecord, SamReader,
+    reference::{ReferenceSequenceFile, ReferenceSequenceFileFactory},
+    util::{IOUtil, IntervalList},
+};
+use std::{
+    cell::RefCell,
+    path::{Path, PathBuf},
+    rc::Rc,
+    time::SystemTime,
+};
+pub struct PanelOptions {
+    pub INPUT: PathBuf,
+    pub OUTPUT: PathBuf,
+    pub REFERENCE_SEQUENCE: Option<PathBuf>,
+    pub TARGET_INTERVALS: Vec<PathBuf>,
+    pub METRIC_ACCUMULATION_LEVEL: Vec<MetricAccumulationLevel>,
+    pub PER_TARGET_COVERAGE: Option<PathBuf>,
+    pub PER_BASE_COVERAGE: Option<PathBuf>,
+    pub NEAR_DISTANCE: i32,
+    pub MINIMUM_MAPPING_QUALITY: i32,
+    pub MINIMUM_BASE_QUALITY: i32,
+    pub CLIP_OVERLAPPING_READS: bool,
+    pub INCLUDE_INDELS: bool,
+    pub COVERAGE_CAP: i32,
+    pub SAMPLE_SIZE: i32,
+    pub THEORETICAL_SENSITIVITY_OUTPUT: Option<PathBuf>,
+    pub ALLELE_FRACTION: Vec<f64>,
+    pub policy: String,
+}
+impl Default for PanelOptions {
+    fn default() -> Self {
+        Self {
+            INPUT: PathBuf::new(),
+            OUTPUT: PathBuf::new(),
+            REFERENCE_SEQUENCE: None,
+            TARGET_INTERVALS: Vec::new(),
+            METRIC_ACCUMULATION_LEVEL: vec![MetricAccumulationLevel::ALL_READS],
+            PER_TARGET_COVERAGE: None,
+            PER_BASE_COVERAGE: None,
+            NEAR_DISTANCE: super::target_metrics_collector::NEAR_PROBE_DISTANCE_DEFAULT,
+            MINIMUM_MAPPING_QUALITY: 1,
+            MINIMUM_BASE_QUALITY: 0,
+            CLIP_OVERLAPPING_READS: false,
+            INCLUDE_INDELS: false,
+            COVERAGE_CAP: 200,
+            SAMPLE_SIZE: 10000,
+            THEORETICAL_SENSITIVITY_OUTPUT: None,
+            ALLELE_FRACTION: vec![0.001, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.3, 0.5],
+            policy: "STRICT".to_owned(),
+        }
+    }
+}
+pub trait CollectTargetedMetrics {
+    fn options(&self) -> &PanelOptions;
+    fn getProbeIntervals(&self) -> NativeResult<IntervalList>;
+    fn getProbeSetName(&self) -> String;
+    fn makeCollector(
+        &self,
+        accumulation: &[MetricAccumulationLevel],
+        groups: &[SAMReadGroupRecord],
+        reference: Option<&mut dyn ReferenceSequenceFile>,
+        per_target: Option<PathBuf>,
+        per_base: Option<PathBuf>,
+        targets: &IntervalList,
+        probes: &IntervalList,
+        name: Option<String>,
+        near: i32,
+    ) -> NativeResult<TargetMetricsCollector>;
+    fn doWork(&self, command: &str, started: SystemTime) -> NativeResult<i32> {
+        let p = self.options();
+        for path in &p.TARGET_INTERVALS {
+            IOUtil::assertFileIsReadable(path)?
+        }
+        IOUtil::assertFileIsReadable(&p.INPUT)?;
+        IOUtil::assertFileIsWritable(&p.OUTPUT)?;
+        if let Some(path) = &p.PER_TARGET_COVERAGE {
+            IOUtil::assertFileIsWritable(path)?
+        }
+        let io = AlignmentIo {
+            reference: p.REFERENCE_SEQUENCE.clone(),
+            policy: p.policy.clone(),
+            ..Default::default()
+        };
+        let mut reader = io.reader(p.INPUT.to_str().ok_or("Invalid input file name")?)?;
+        let header = reader.getSharedFileHeader().ok_or("Missing SAM header")?;
+        let targets = IntervalList::fromFiles(&p.TARGET_INTERVALS)?;
+        let label = std::path::absolute(&p.INPUT)?
+            .to_string_lossy()
+            .into_owned();
+        let dict = Some(header.getSequenceDictionary());
+        SequenceDictionaryUtils::assertSequenceDictionariesEqual(
+            dict,
+            &label,
+            Some(targets.getHeader().getSequenceDictionary()),
+            "target intervals",
+        )?;
+        SequenceDictionaryUtils::assertSequenceDictionariesEqual(
+            dict,
+            &label,
+            Some(
+                self.getProbeIntervals()?
+                    .getHeader()
+                    .getSequenceDictionary(),
+            ),
+            "probe intervals",
+        )?;
+        let mut reference = if let Some(f) = &p.REFERENCE_SEQUENCE {
+            IOUtil::assertFileIsReadable(f)?;
+            let r = ReferenceSequenceFileFactory::getReferenceSequenceFile(f)?;
+            SequenceDictionaryUtils::assertSequenceDictionariesEqual(
+                dict,
+                &label,
+                r.getSequenceDictionary(),
+                &std::path::absolute(f)?.to_string_lossy(),
+            )?;
+            Some(r)
+        } else {
+            None
+        };
+        // Picard reads the probe interval file a second time after checking dictionaries.
+        let mut collector = self.makeCollector(
+            &p.METRIC_ACCUMULATION_LEVEL,
+            header.getReadGroups(),
+            reference
+                .as_mut()
+                .map(|r| r.as_mut() as &mut dyn ReferenceSequenceFile),
+            p.PER_TARGET_COVERAGE.clone(),
+            p.PER_BASE_COVERAGE.clone(),
+            &targets,
+            &self.getProbeIntervals()?,
+            Some(self.getProbeSetName()),
+            p.NEAR_DISTANCE,
+        )?;
+        for rec in reader.iterator()? {
+            collector.acceptRecord(Rc::new(RefCell::new(rec?)))?;
+        }
+        let mut metrics = metrics_file(command, started)?;
+        collector.finish()?;
+        collector.addAllLevelsToFile(&mut metrics)?;
+        metrics.writeFile(&p.OUTPUT)?;
+        if let Some(path) = &p.THEORETICAL_SENSITIVITY_OUTPUT {
+            let mut file = metrics_file(command, started)?;
+            let values = TheoreticalSensitivity::calculateSensitivities(
+                p.SAMPLE_SIZE,
+                &collector.getDepthHistogram(),
+                &collector.getBaseQualityHistogram(),
+                &p.ALLELE_FRACTION,
+            )?;
+            for v in values {
+                file.addMetric(v.to_metric_base());
+            }
+            file.writeFile(path)?;
+        }
+        drop(reader);
+        Ok(0)
+    }
+    fn renderProbeNameFromFile(path: &Path) -> String
+    where
+        Self: Sized,
+    {
+        let s = path.file_name().unwrap_or_default().to_string_lossy();
+        s.split('.').next().unwrap_or_default().to_owned()
+    }
+    fn customCommandLineValidation(&self) -> Option<Vec<String>> {
+        let p = self.options();
+        if p.PER_TARGET_COVERAGE.is_some() {
+            if p.METRIC_ACCUMULATION_LEVEL != [MetricAccumulationLevel::ALL_READS] {
+                return Some(vec!["PER_TARGET_COVERAGE can be specified only when METRIC_ACCUMULATION_LEVEL is set to ALL_READS.".into()]);
+            }
+            if p.REFERENCE_SEQUENCE.is_none() {
+                return Some(vec![
+                    "Must supply REFERENCE_SEQUENCE when supplying PER_TARGET_COVERAGE".into(),
+                ]);
+            }
+        }
+        None
+    }
+}

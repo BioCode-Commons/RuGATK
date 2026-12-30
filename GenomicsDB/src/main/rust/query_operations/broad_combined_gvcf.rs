@@ -268,6 +268,18 @@ impl Info {
             out.push(b'=');
             match value {
                 CombinedValue::Text(data) => out.extend_from_slice(data),
+                CombinedValue::Floats(numbers) => {
+                    for (i, n) in numbers.iter().enumerate() {
+                        if i > 0 {
+                            out.push(b',');
+                        }
+                        if let Some(n) = n {
+                            kputd(out, *n)?;
+                        } else {
+                            out.push(b'.');
+                        }
+                    }
+                }
                 CombinedValue::Integers(numbers) => {
                     for (i, n) in numbers.iter().enumerate() {
                         if i > 0 {
@@ -391,6 +403,21 @@ pub fn write_record(
     calls: &[Option<Call>],
     merged: &Merged,
 ) -> io::Result<()> {
+    write_record_with_info_depth(out, contig, pos, end, calls, merged, true)
+}
+
+/// HTSlib cannot add INFO/DP when the template declares DP only in FORMAT.
+/// Keep the stored known DP field and its reduction, but mirror that header
+/// constraint in text output, as BcfWriter already does via keys[DP].
+pub(crate) fn write_record_with_info_depth(
+    out: &mut Vec<u8>,
+    contig: &str,
+    pos: i64,
+    end: i64,
+    calls: &[Option<Call>],
+    merged: &Merged,
+    info_depth_declared: bool,
+) -> io::Result<()> {
     if calls.len() != merged.samples.len() || calls.is_empty() || pos < 1 || end < pos {
         return Err(invalid("Invalid combined gVCF position or sample count"));
     }
@@ -419,6 +446,7 @@ pub fn write_record(
             present[SB] = call.ints(SB).any(|v| v != i32::MAX);
         }
     }
+    info.have_dp &= info_depth_declared;
     let id = merge_id_field(calls)?;
     let start = out.len();
     out.extend_from_slice(contig.as_bytes());

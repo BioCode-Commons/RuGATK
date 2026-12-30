@@ -72,6 +72,14 @@ pub(crate) struct WriteArguments {
     reducers: i32,
     pub(crate) precedingRdds: u32,
 }
+
+/// A real upstream RDD assembled outside GATKSparkTool's inherited -I inputs.
+/// Its caller has already preserved and sorted the physical partition stream.
+/// The default ReadsSparkSink overload enables both BAM indexes.
+#[derive(Clone, Copy)]
+pub(crate) struct PreparedReadSource {
+    pub(crate) reducers: usize,
+}
 impl WriteArguments {
     pub(crate) fn getRecommendedNumReducers(&self, length: u64) -> usize {
         if self.reducers == 0 {
@@ -134,6 +142,12 @@ enum Input<'a> {
     // ReadsSparkSink's overload without explicit index booleans writes
     // both indexes when permitted by the output format and sort order.
     LazyPartitions(Box<dyn FnOnce() -> HtsResult<(Vec<SAMRecord>, Vec<usize>)> + 'a>),
+    // Range sampling is a separate action before the writer creates its
+    // staging directory; evaluating the final source belongs to the write.
+    CustomPartitions(
+        Box<dyn FnOnce() -> HtsResult<()> + 'a>,
+        Box<dyn FnOnce() -> HtsResult<(Vec<SAMRecord>, Vec<usize>)> + 'a>,
+    ),
 }
 impl Partitions<'_> {
     fn nextPartition(
@@ -405,6 +419,7 @@ impl ReadsSparkSink {
             sort,
             settings,
             args.get("output").ok_or("Missing output")?,
+            None,
         )
     }
 
@@ -423,6 +438,7 @@ impl ReadsSparkSink {
             false,
             settings,
             output,
+            None,
         )
     }
 
@@ -434,7 +450,7 @@ impl ReadsSparkSink {
         settings: WriteArguments,
         output: &str,
     ) -> HtsResult<()> {
-        Self::write(Input::Repartitioned(records, sizes), args, header, false, settings, output)
+        Self::write(Input::Repartitioned(records, sizes), args, header, false, settings, output, None)
     }
 
     pub(crate) fn writeLazyPartitions(
@@ -444,7 +460,21 @@ impl ReadsSparkSink {
         output: &str,
         records: impl FnOnce() -> HtsResult<(Vec<SAMRecord>, Vec<usize>)>,
     ) -> HtsResult<()> {
-        Self::write(Input::LazyPartitions(Box::new(records)), args, header, false, settings, output)
+        Self::write(Input::LazyPartitions(Box::new(records)), args, header, false, settings, output, None)
+    }
+
+    /// Write a caller-owned partitioned source without inventing an inherited
+    /// input path or deriving reducer settings from an unrelated file.
+    pub(crate) fn writePreparedSource(
+        args: &ParsedArguments,
+        header: Arc<SAMFileHeader>,
+        settings: WriteArguments,
+        output: &str,
+        source: PreparedReadSource,
+        sample: impl FnOnce() -> HtsResult<()>,
+        records: impl FnOnce() -> HtsResult<(Vec<SAMRecord>, Vec<usize>)>,
+    ) -> HtsResult<()> {
+        Self::write(Input::CustomPartitions(Box::new(sample),Box::new(records)), args, header, false, settings, output, Some(source))
     }
 
     fn write(
@@ -454,6 +484,7 @@ impl ReadsSparkSink {
         sort: bool,
         settings: WriteArguments,
         output: &str,
+        prepared: Option<PreparedReadSource>,
     ) -> HtsResult<()> {
         if let Input::Prepared(records, sizes) | Input::Repartitioned(records, sizes) = &source {
             if sizes.is_empty() || sizes.iter().sum::<usize>() != records.len() {
@@ -463,6 +494,11 @@ impl ReadsSparkSink {
         let destination = HtsPath::new(output).map_err(user)?;
         let path = destination.toPath().map_err(user)?;
         if destination.isCram() {
+            // This overload has no reference argument. An inherited -R must
+            // not silently become a reference for a custom-source driver.
+            if prepared.is_some() {
+                return Err(user("A reference is required for CRAM input"));
+            }
             if args.get("output-cram-version") == Some("3.0") {
                 return Err(user("CRAM 3.0 output is not supported by GATK Spark tools.\nThe Spark CRAM writer can only produce CRAM 3.1, but '3.0' was requested via --output-cram-version.\nTo write CRAM 3.0, use the equivalent non-Spark tool (e.g. PrintReads instead of PrintReadsSpark); otherwise omit --output-cram-version (or set it to 3.1) to write CRAM 3.1."));
             }
@@ -471,11 +507,13 @@ impl ReadsSparkSink {
             }
             return Err(Failure(69, "CRAM 3.1 Spark output is unavailable.".into()));
         }
-        let input = HtsPath::new(args.get("input").ok_or("Missing reads")?).map_err(user)?;
-        let inputPath = input.toPath().map_err(user)?;
-        let length = inputPath.metadata().map_err(user)?.len();
-        let reducers = settings.getRecommendedNumReducers(length);
-        if sort && reducers > 1 && !input.isBam() {
+        let input = if prepared.is_none() {
+            Some(HtsPath::new(args.get("input").ok_or("Missing reads")?).map_err(user)?)
+        } else { None };
+        let inputPath = input.as_ref().map(|input| input.toPath().map_err(user)).transpose()?;
+        let length = inputPath.map(|path|path.metadata().map(|m|m.len()).map_err(user)).transpose()?.unwrap_or(0);
+        let reducers = prepared.map_or_else(||settings.getRecommendedNumReducers(length), |source|source.reducers);
+        if sort && reducers > 1 && input.as_ref().is_some_and(|input| !input.isBam()) {
             return Err(Failure(
                 69,
                 "Range partitioning requires a local BAM input.".into(),
@@ -493,7 +531,7 @@ impl ReadsSparkSink {
         } else {
             32 << 20
         };
-        if length > limit && !matches!(&source, Input::LazyPartitions(_) | Input::Repartitioned(..)) {
+        if prepared.is_none() && length > limit && !matches!(&source, Input::LazyPartitions(_) | Input::Repartitioned(..)) {
             return Err(Failure(
                 69,
                 "Local Spark read output requires one input partition.".into(),
@@ -511,6 +549,10 @@ impl ReadsSparkSink {
                 "Spark BAM output requires the GKL BGZF encoder.".into(),
             ));
         }
+        let source=match source {
+            Input::CustomPartitions(sample,records)=>{sample()?;Input::LazyPartitions(records)},
+            source=>source,
+        };
         // With one reducer the transformed RDD is evaluated by the write
         // stage itself. With range sampling evaluation precedes staging.
         let automaticIndexes = matches!(&source, Input::LazyPartitions(_));
@@ -519,6 +561,7 @@ impl ReadsSparkSink {
             && matches!(&source,Input::Original(ctx) if ctx.reads.as_ref().is_some_and(|reads| reads.transform.is_some()));
         let prepare = || -> HtsResult<_> {
             Ok(match source {
+                Input::CustomPartitions(..)=>unreachable!("custom sampling was evaluated"),
                 Input::LazyPartitions(materialize) => {
                     let (records, sizes) = materialize()?;
                     if sizes.is_empty() || sizes.iter().sum::<usize>() != records.len() {
@@ -540,7 +583,7 @@ impl ReadsSparkSink {
                     &header,
                     sort,
                     reducers,
-                    sort && reducers > 1 && suffix(inputPath, ".sbi").is_file(),
+                    sort && reducers > 1 && inputPath.is_some_and(|path|suffix(path, ".sbi").is_file()),
                     settings.precedingRdds,
                 )?,
             })

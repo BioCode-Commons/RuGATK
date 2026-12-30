@@ -9,6 +9,7 @@ use std::{
 #[path = "IOUtils/extract.rs"]
 mod extract;
 pub use extract::extractTarGz;
+pub(crate) use extract::readTarGzMember;
 
 struct Pending {
     target: PathBuf,

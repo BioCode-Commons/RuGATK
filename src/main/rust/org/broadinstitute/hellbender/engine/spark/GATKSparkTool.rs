@@ -63,6 +63,13 @@ pub(crate) struct GATKSparkTool<'a> {
     pub(crate) filters: Vec<(Filter<'a>, bool)>,
 }
 
+/// Inputs for a reference pipeline that uses only the optional alignment
+/// header. The caller owns the bound path for the lifetime of the source.
+pub(crate) struct ReferenceSparkInputs<'p> {
+    pub(crate) reference: Option<ReferenceMultiSparkSource<'p, IdentityFunction>>,
+    pub(crate) reads: Option<ReadsSparkSource>,
+}
+
 struct CounterPaths<'a> {
     input: HtsPath,
     reference: Option<HtsPath>,
@@ -169,6 +176,41 @@ impl CycleChart<'_> {
 }
 
 impl<'a> GATKSparkTool<'a> {
+    pub(crate) fn initializeReferenceInputs<'p>(
+        context: &crate::spark_context_factory::LocalSparkContext,
+        args: &ParsedArguments<'_>,
+        referencePath: Option<&'p HtsPath>,
+        inputs: &[HtsPath],
+        policy: ValidationStringency,
+    ) -> HtsResult<ReferenceSparkInputs<'p>> {
+        let reference = referencePath.map(|path| ReferenceMultiSparkSource::new(path, IDENTITY_FUNCTION)).transpose()?;
+        let dictionary = reference.as_ref().zip(referencePath).map(|(source, path)| {
+            source.getReferenceSequenceDictionary(None)?.ok_or_else(|| user(format!(
+                "Fasta dict file for reference {} does not exist. Please see https://gatk.broadinstitute.org/hc/articles/360035531652-FASTA-Reference-genome-format for help creating it.",
+                path.getRawInputString()
+            )))
+        }).transpose()?;
+        if inputs.len() > 1 {
+            return Err(user("Sorry, we only support a single reads input for for this spark tool."));
+        }
+        // Header loading does not consume traversal splits or explicit index
+        // operands. Their path/type construction belongs to argument binding.
+        let reads = inputs.first().map(|input| ReadsSparkSource::withSource(
+            input, policy.name(), reference.as_ref().map(|source| source.getReferencePath()), context.workers, 0, None,
+        )).transpose()?;
+        let intervalDictionary = dictionary.as_ref().or_else(|| reads.as_ref().map(|r| r.getHeader().getSequenceDictionary()));
+        Self::initializeIntervals(args, intervalDictionary)?;
+        if let (Some(dictionary), Some(reads)) = (&dictionary, &reads) {
+            if args.get("disable-sequence-dictionary-validation") != Some("true") {
+                validateDictionaries(
+                    "reference", &sequences(dictionary)?,
+                    "reads", &sequences(reads.getHeader().getSequenceDictionary())?, reads.isCram,
+                )?;
+            }
+        }
+        Ok(ReferenceSparkInputs { reference, reads })
+    }
+
     pub(crate) fn cycleChart<'b>(&self, args: &'b ParsedArguments) -> Option<CycleChart<'b>> {
         let output = args.get("chart")?;
         let groups = self.reads.as_ref()?.getHeader().getReadGroups();
@@ -591,6 +633,12 @@ fn instanceMain(tool: &str, argv: &[impl AsRef<OsStr>]) -> HtsResult<()> {
             }
             if mark {
                 let options = crate::mark_duplicates_spark::customCommandLineValidation(&args)?;
+                let textOrCram = args.get("input").is_some_and(|raw| {
+                    HtsPath::new(raw).is_ok_and(|path| path.isSam() || path.isCram())
+                });
+                if args.values("input").len() > 1 || textOrCram {
+                    return crate::mark_duplicates_spark::runMultipleInputs(&context, &args, settings, options);
+                }
                 let ctx = initialize(
                     crate::mark_duplicates_spark::getDefaultReadFilters(),
                 )?;

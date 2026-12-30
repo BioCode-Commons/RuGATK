@@ -1,0 +1,30 @@
+[workspace]
+resolver = "3"
+members = [
+    "third_party/Barclay",
+    "third_party/Commons Compress",
+    "third_party/Commons IO",
+    "third_party/Commons Lang",
+    "third_party/Commons Math",
+    "third_party/Google Cloud Storage NIO",
+    "third_party/Hipparchus",
+    "third_party/HTSJDK",
+    "third_party/JDK",
+    "third_party/LAPACK",
+    "third_party/ojAlgo",
+    "third_party/zlib",
+    "crates/boundary",
+    "crates/core",
+    "crates/model",
+    "crates/rupicard",
+    "crates/spi",
+]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"

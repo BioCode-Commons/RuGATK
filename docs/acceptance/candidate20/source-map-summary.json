@@ -1,0 +1,35 @@
+{
+  "original_commit": "0cde69eed30339f5978cbb1ac6e5cf3662f9e1f8",
+  "candidate": "C20",
+  "source_archive_sha256": "d049271676207b11c41023003e7533224350ec861922e34b64accdd3d8905eb1",
+  "source_hashes_verified": 2720,
+  "file_status_counts": {
+    "EXACT_PATH_EXISTS": 1504,
+    "EXACT_PATH_MISSING": 89,
+    "PACKAGE_METADATA_NO_RUST_FILE": 1
+  },
+  "production_java_files": 1594,
+  "excluded_testutils": [
+    "src/main/java/org/broadinstitute/hellbender/testutils/TestingReadThreadingGraph.java"
+  ],
+  "metadata": [
+    {
+      "java_path": "src/main/java/org/broadinstitute/hellbender/utils/tsv/package-info.java",
+      "java_sha256": "3b0fb11586e83e138692c6bc769772a0c40b3cf9cf1f2af8fb88cacfd61da167",
+      "expected_rust_path": "src/main/rust/org/broadinstitute/hellbender/utils/tsv/package-info.rs",
+      "status": "PACKAGE_METADATA_NO_RUST_FILE",
+      "same_stem_candidates": "[]",
+      "semantic_equivalence": "NOT_VERIFIED"
+    }
+  ],
+  "same_stem_candidates_require_review": {},
+  "method_mapping_rerun": false,
+  "full_acceptance": false,
+  "strict_case_sensitive_path_set_verified": true,
+  "new_exact_paths_since_C19": [
+    "PSPathogenAlignmentHit.rs",
+    "PSPathogenTaxonScore.rs",
+    "PSScorer.rs",
+    "PathSeqScoreSpark.rs"
+  ]
+}

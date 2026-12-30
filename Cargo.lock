@@ -287,7 +287,6 @@ dependencies = [
 [[package]]
 name = "commons-math"
 version = "0.1.0"
-source = "git+https://github.com/BioCode-Commons/RuPicard.git?rev=d25f29fd82c492f09a0d154c47cb438384d418b7#d25f29fd82c492f09a0d154c47cb438384d418b7"
 
 [[package]]
 name = "concurrent-queue"
@@ -1216,7 +1215,7 @@ dependencies = [
 [[package]]
 name = "ruhtsjdk"
 version = "0.1.0"
-source = "git+https://github.com/BioCode-Commons/RuHTSJDK.git?rev=06d184991089159d138d8b4004b6d6d4bddb8437#06d184991089159d138d8b4004b6d6d4bddb8437"
+source = "git+https://github.com/BioCode-Commons/RuHTSJDK.git?rev=d503df096ea1d17891faf7327d144603645556a0#d503df096ea1d17891faf7327d144603645556a0"
 dependencies = [
  "base64 0.22.1",
  "boa_engine",
@@ -1243,17 +1242,13 @@ dependencies = [
 [[package]]
 name = "rupicard"
 version = "0.0.0"
-source = "git+https://github.com/BioCode-Commons/RuPicard.git?rev=d25f29fd82c492f09a0d154c47cb438384d418b7#d25f29fd82c492f09a0d154c47cb438384d418b7"
 dependencies = [
- "rupicard-boundary",
  "rupicard-core",
- "rupicard-spi",
 ]
 
 [[package]]
 name = "rupicard-barclay"
 version = "0.0.0"
-source = "git+https://github.com/BioCode-Commons/RuPicard.git?rev=d25f29fd82c492f09a0d154c47cb438384d418b7#d25f29fd82c492f09a0d154c47cb438384d418b7"
 dependencies = [
  "rupicard-jdk",
 ]
@@ -1261,27 +1256,22 @@ dependencies = [
 [[package]]
 name = "rupicard-boundary"
 version = "0.0.0"
-source = "git+https://github.com/BioCode-Commons/RuPicard.git?rev=d25f29fd82c492f09a0d154c47cb438384d418b7#d25f29fd82c492f09a0d154c47cb438384d418b7"
 
 [[package]]
 name = "rupicard-commons-compress"
 version = "0.0.0"
-source = "git+https://github.com/BioCode-Commons/RuPicard.git?rev=d25f29fd82c492f09a0d154c47cb438384d418b7#d25f29fd82c492f09a0d154c47cb438384d418b7"
 
 [[package]]
 name = "rupicard-commons-io"
 version = "0.0.0"
-source = "git+https://github.com/BioCode-Commons/RuPicard.git?rev=d25f29fd82c492f09a0d154c47cb438384d418b7#d25f29fd82c492f09a0d154c47cb438384d418b7"
 
 [[package]]
 name = "rupicard-commons-lang"
 version = "0.0.0"
-source = "git+https://github.com/BioCode-Commons/RuPicard.git?rev=d25f29fd82c492f09a0d154c47cb438384d418b7#d25f29fd82c492f09a0d154c47cb438384d418b7"
 
 [[package]]
 name = "rupicard-core"
 version = "0.0.0"
-source = "git+https://github.com/BioCode-Commons/RuPicard.git?rev=d25f29fd82c492f09a0d154c47cb438384d418b7#d25f29fd82c492f09a0d154c47cb438384d418b7"
 dependencies = [
  "commons-math",
  "roxmltree",
@@ -1300,12 +1290,10 @@ dependencies = [
 [[package]]
 name = "rupicard-gcs-nio"
 version = "0.0.0"
-source = "git+https://github.com/BioCode-Commons/RuPicard.git?rev=d25f29fd82c492f09a0d154c47cb438384d418b7#d25f29fd82c492f09a0d154c47cb438384d418b7"
 
 [[package]]
 name = "rupicard-hipparchus"
 version = "0.1.0"
-source = "git+https://github.com/BioCode-Commons/RuPicard.git?rev=d25f29fd82c492f09a0d154c47cb438384d418b7#d25f29fd82c492f09a0d154c47cb438384d418b7"
 dependencies = [
  "commons-math",
 ]
@@ -1313,7 +1301,6 @@ dependencies = [
 [[package]]
 name = "rupicard-htsjdk"
 version = "0.0.0"
-source = "git+https://github.com/BioCode-Commons/RuPicard.git?rev=d25f29fd82c492f09a0d154c47cb438384d418b7#d25f29fd82c492f09a0d154c47cb438384d418b7"
 dependencies = [
  "commons-math",
  "rupicard-jdk",
@@ -1322,22 +1309,18 @@ dependencies = [
 [[package]]
 name = "rupicard-jdk"
 version = "0.0.0"
-source = "git+https://github.com/BioCode-Commons/RuPicard.git?rev=d25f29fd82c492f09a0d154c47cb438384d418b7#d25f29fd82c492f09a0d154c47cb438384d418b7"
 
 [[package]]
 name = "rupicard-lapack"
 version = "0.1.0"
-source = "git+https://github.com/BioCode-Commons/RuPicard.git?rev=d25f29fd82c492f09a0d154c47cb438384d418b7#d25f29fd82c492f09a0d154c47cb438384d418b7"
 
 [[package]]
 name = "rupicard-ojalgo"
 version = "0.1.0"
-source = "git+https://github.com/BioCode-Commons/RuPicard.git?rev=d25f29fd82c492f09a0d154c47cb438384d418b7#d25f29fd82c492f09a0d154c47cb438384d418b7"
 
 [[package]]
 name = "rupicard-spi"
 version = "0.0.0"
-source = "git+https://github.com/BioCode-Commons/RuPicard.git?rev=d25f29fd82c492f09a0d154c47cb438384d418b7#d25f29fd82c492f09a0d154c47cb438384d418b7"
 dependencies = [
  "commons-math",
  "rupicard-boundary",
@@ -1346,7 +1329,6 @@ dependencies = [
 [[package]]
 name = "rupicard-zlib"
 version = "0.0.0"
-source = "git+https://github.com/BioCode-Commons/RuPicard.git?rev=d25f29fd82c492f09a0d154c47cb438384d418b7#d25f29fd82c492f09a0d154c47cb438384d418b7"
 
 [[package]]
 name = "rustc-hash"

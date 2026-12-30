@@ -1076,6 +1076,8 @@ pub fn mainEntry() -> ExitCode {
                 return crate::sv_discover_from_local_assembly::run_cli_os(args),
             #[cfg(feature = "gkl-bgzf")]
             "CpxVariantReInterpreterSpark" => return crate::cpx_variant_reinterpreter::run_cli_os(args),
+            #[cfg(feature = "gkl-bgzf")]
+            "StructuralVariantDiscoverer" => return crate::structural_variant_discoverer::run_cli_os(args),
             "CountReadsSpark" | "CountBasesSpark" | "CountVariantsSpark" | "FlagStatSpark" | "PrintVariantsSpark"
             | "PrintReadsSpark" | "SortSamSpark" | "RevertSamSpark"
             | "MarkDuplicatesSpark" | "CompareDuplicatesSpark" | "PileupSpark"
@@ -1303,6 +1305,7 @@ mod usage {
     programs! {
         program!("CpxVariantReInterpreterSpark", StructuralVariantDiscoveryProgramGroup, Beta, "(Internal) Tries to extract simple variants from a provided GATK-SV CPX.vcf", help_only = NEEDS_BGZF),
         program!("SvDiscoverFromLocalAssemblyContigAlignmentsSpark", StructuralVariantDiscoveryProgramGroup, Beta, "(Internal) Examines aligned contigs from local assemblies and calls structural variants or their breakpoints", help_only = NEEDS_BGZF),
+        program!("StructuralVariantDiscoverer", StructuralVariantDiscoveryProgramGroup, Beta, "(Internal) Examines aligned contigs from local assemblies and calls structural variants or their breakpoints", help_only = NEEDS_BGZF),
         program!("DiscoverVariantsFromContigAlignmentsSAMSpark", StructuralVariantDiscoveryProgramGroup, Beta, "(Internal) Examines aligned contigs from local assemblies and calls structural variants", help_only = NEEDS_BGZF),
         program!("FindBreakpointEvidenceSpark", StructuralVariantDiscoveryProgramGroup, Beta, "(Internal) Produces local assemblies of genomic regions that may harbor structural variants", help_only = Some("Evidence scanning is implemented. Local assembly and contig alignment output are unavailable.")),
         program!("HaplotypeCaller", ShortVariantDiscoveryProgramGroup, Stable, "Call germline SNPs and indels via local re-assembly of haplotypes"),
@@ -1552,7 +1555,6 @@ mod usage {
             "ReadsPipelineSpark",
             #[cfg(not(feature = "gkl-bgzf"))]
             "ReblockGVCF",
-            "StructuralVariantDiscoverer",
             "ExampleAssemblyRegionWalker",
             "ExampleAssemblyRegionWalkerSpark",
             "ExampleCollectMultiMetricsSpark",
@@ -1713,7 +1715,7 @@ mod partial_entry_tests {
     #[test]
     fn callers_have_distinct_file_routes_and_honor_build_features() {
         for name in ["HaplotypeCaller", "HaplotypeCallerSpark", "FilterMutectCalls", "RampedHaplotypeCaller", "DiscoverVariantsFromContigAlignmentsSAMSpark",
-                     "SvDiscoverFromLocalAssemblyContigAlignmentsSpark", "CpxVariantReInterpreterSpark"] {
+                     "SvDiscoverFromLocalAssemblyContigAlignmentsSpark", "CpxVariantReInterpreterSpark", "StructuralVariantDiscoverer"] {
             assert_eq!(names().filter(|n| *n == name).count(), 1);
             let item = TOOLS.iter().find(|x| x.name == name).unwrap();
             let limited = !matches!(name, "HaplotypeCaller" | "HaplotypeCallerSpark" | "FilterMutectCalls") && !cfg!(feature = "gkl-bgzf");

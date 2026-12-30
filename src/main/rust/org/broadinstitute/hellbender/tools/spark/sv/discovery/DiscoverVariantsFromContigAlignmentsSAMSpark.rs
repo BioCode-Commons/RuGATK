@@ -66,24 +66,27 @@ use rupicard_barclay::argparser::command_line_argument_parser::{
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Mode { Iterative, LocalAssembly, Reinterpret }
+pub(crate) enum Mode { Iterative, LocalAssembly, Reinterpret, Walker }
 
 impl Mode {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
+            Self::Walker => "StructuralVariantDiscoverer",
             Self::Iterative => "DiscoverVariantsFromContigAlignmentsSAMSpark",
             Self::LocalAssembly => "SvDiscoverFromLocalAssemblyContigAlignmentsSpark",
             Self::Reinterpret => "CpxVariantReInterpreterSpark",
         }
     }
 
-    fn options(self) -> Vec<(&'static str, Option<&'static str>)> {
+    pub(crate) fn options(self) -> Vec<(&'static str, Option<&'static str>)> {
         let mut options = DISCOVERY.to_vec();
         if self != Self::Iterative {
             options.push(("non-canonical-contig-names-file", None));
         }
         if self == Self::Reinterpret {
             options.extend([("cpx-vcf", None), ("prefix-out-vcf", None)]);
+        } else if self == Self::Walker {
+            options.push(("outputVCFName", None));
         } else {
             options.push(("output", None));
         }
@@ -108,8 +111,8 @@ const DISCOVERY: [(&str, Option<&str>); 9] = [
 
 fn specs(mode: Mode) -> Vec<Spec<'static>> {
     let mut fields = read_walker_native::ARGS.iter().copied()
-        .filter(|spec| !matches!(spec.name, "disable-bam-index-caching" | "add-output-sam-program-record"))
-        .filter(|spec| mode != Mode::Reinterpret || spec.name != "output")
+        .filter(|spec| mode == Mode::Walker || !matches!(spec.name, "disable-bam-index-caching" | "add-output-sam-program-record"))
+        .filter(|spec| !matches!(mode, Mode::Reinterpret | Mode::Walker) || spec.name != "output")
         .collect::<Vec<_>>();
     for field in &mut fields {
         if matches!(field.name, "reference" | "input" | "output") {
@@ -120,22 +123,27 @@ fn specs(mode: Mode) -> Vec<Spec<'static>> {
         let short = match name {
             "min-mq" => "mq",
             "non-canonical-contig-names-file" => "alt-tigs",
+            "outputVCFName" => "O",
             "output" => continue,
             _ => "",
         };
         let mut spec = Spec::new(name, short, matches!(name, "write-sam" | "debug-mode"), false);
-        spec.required = matches!(name, "cpx-vcf" | "prefix-out-vcf");
+        spec.required = matches!(name, "cpx-vcf" | "prefix-out-vcf" | "outputVCFName");
         fields.push(spec);
     }
-    fields.extend_from_slice(crate::spark_command_line_argument_collection::ARGUMENTS);
-    fields.extend(crate::reads_spark_sink::ARGUMENTS);
+    if mode != Mode::Walker {
+        fields.extend_from_slice(crate::spark_command_line_argument_collection::ARGUMENTS);
+        fields.extend(crate::reads_spark_sink::ARGUMENTS);
+        fields.extend([
+            Spec::new(crate::spark_command_line_program::SPARK_PROGRAM_NAME_LONG_NAME, "", false, false),
+            Spec::new("bam-partition-size", "", false, false),
+            Spec::new("use-nio", "", true, false),
+        ]);
+    }
     fields.extend(read_walker_native::library::ARGUMENTS.iter().map(|(spec, _)| *spec));
     fields.extend([
-        Spec::new(crate::spark_command_line_program::SPARK_PROGRAM_NAME_LONG_NAME, "", false, false),
         Spec::new("use-jdk-inflater", "jdk-inflater", true, false),
         Spec::new("use-jdk-deflater", "jdk-deflater", true, false),
-        Spec::new("bam-partition-size", "", false, false),
-        Spec::new("use-nio", "", true, false),
         Spec::new("create-output-variant-index", "OVI", true, false),
     ]);
     fields
@@ -145,10 +153,15 @@ fn usage(mode: Mode, fields: &[Spec<'_>]) -> String {
     let tool = mode.name();
     let tail = if mode == Mode::Reinterpret {
         "--cpx-vcf <vcf> --prefix-out-vcf <prefix>"
-    } else { "-O <prefix>" };
+    } else if mode == Mode::Walker { "-O <vcf>" } else { "-O <prefix>" };
+    let description = if mode == Mode::Walker {
+        "Call structural variants from queryname-sorted assembly contig alignments."
+    } else {
+        "Call structural variants from assembled contig alignments on the local Spark backend."
+    };
     let mut text = format!(
         "USAGE: {tool} -I <alignments> -R <reference> {tail}\n\
-         Call structural variants from assembled contig alignments on the local Spark backend.\n\
+         {description}\n\
          Version:4.7.0.0\n"
     );
     for required in [true, false] {
@@ -169,7 +182,7 @@ fn usage(mode: Mode, fields: &[Spec<'_>]) -> String {
     text
 }
 
-fn validateParams(mode: Mode, args: &ParsedArguments<'_>) -> HtsResult<(Args, i32)> {
+pub(crate) fn validateParams(mode: Mode, args: &ParsedArguments<'_>) -> HtsResult<(Args, i32)> {
     let integer = |key: &str, default: i32| {
         args.get(key).map_or(Ok(default), |raw| crate::apply_bqsr_unique_arguments::integer(key, raw))
     };
@@ -189,8 +202,8 @@ fn validateParams(mode: Mode, args: &ParsedArguments<'_>) -> HtsResult<(Args, i3
         ("truthIntervalPadding", padding),
         ("maxCallableImpreciseVariantDeletionSize", length),
     ] {
-        // The standalone CPX tool binds the same fields without calling validate().
-        if mode != Mode::Reinterpret && value <= 0 {
+        // The standalone CPX tool and ReadWalker bind these fields without calling validate().
+        if matches!(mode, Mode::Iterative | Mode::LocalAssembly) && value <= 0 {
             return Err(Failure(3, format!("java.lang.IllegalArgumentException: invalid value provided to {name}: {value}")));
         }
     }
@@ -204,6 +217,7 @@ fn runTool(mode: Mode, ctx: GATKSparkTool<'_>, args: &ParsedArguments<'_>) -> Ht
     let cnv = if mode == Mode::Reinterpret { None }
               else { broadcastCNVCalls(&header, args.get("cnv-calls"))? };
     let output = match mode {
+        Mode::Walker => unreachable!("ReadWalker uses its own traversal"),
         Mode::Iterative => getVcfOutputPath(args.get("output").ok_or("Missing output")?, &header)?,
         Mode::LocalAssembly => getOutputPrefix(args.get("output").ok_or("Missing output")?, &header)?,
         Mode::Reinterpret => args.get("prefix-out-vcf").ok_or("Missing prefix-out-vcf")?.to_owned(),
@@ -232,6 +246,7 @@ fn runTool(mode: Mode, ctx: GATKSparkTool<'_>, args: &ParsedArguments<'_>) -> Ht
     })?;
     let truth = args.get("truth-vcf").map(|vcf| TruthEvaluation { vcf, padding });
     match mode {
+        Mode::Walker => unreachable!("ReadWalker uses its own traversal"),
         Mode::Iterative => {
             let contigs = SAMFormattedContigAlignmentParser::new(&records, true).getAlignedContigs()?;
             drop(records);
@@ -249,7 +264,7 @@ fn runTool(mode: Mode, ctx: GATKSparkTool<'_>, args: &ParsedArguments<'_>) -> Ht
     }
 }
 
-fn instanceMain(mode: Mode, raw: &[String]) -> HtsResult<()> {
+pub(crate) fn instanceMain(mode: Mode, raw: &[String]) -> HtsResult<()> {
     let fields = specs(mode);
     let args = CommandLineArgumentParser::new(&fields).parseArgumentsWithPlugins(raw, |_| Ok(()))
         .map_err(|e| Failure(1, e.message))?;
@@ -262,6 +277,9 @@ fn instanceMain(mode: Mode, raw: &[String]) -> HtsResult<()> {
         return Ok(());
     }
     crate::command_line_program_native::checkTempDir(crate::queryname_sam::scalarGATKPath(&args, "tmp-dir"))?;
+    if mode == Mode::Walker {
+        return crate::structural_variant_discoverer::traverse(&args);
+    }
     crate::reads_spark_sink::validateArguments(&args)?;
     SparkCommandLineProgram::new(mode.name(), &args).doWork(&args, |context| {
         let ctx = GATKSparkTool::initializeInputs(context, &args, &["MappedReadFilter"])?;

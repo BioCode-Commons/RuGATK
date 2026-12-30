@@ -209,6 +209,9 @@ pub mod structural_variation_discovery_pipeline_spark;
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/discovery/DiscoverVariantsFromContigAlignmentsSAMSpark.rs"]
 pub mod discover_variants_from_contig_alignments_sam_spark;
 #[cfg(feature = "gkl-bgzf")]
+#[path = "org/broadinstitute/hellbender/tools/StructuralVariantDiscoverer.rs"]
+pub mod structural_variant_discoverer;
+#[cfg(feature = "gkl-bgzf")]
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/discovery/SvDiscoverFromLocalAssemblyContigAlignmentsSpark.rs"]
 pub mod sv_discover_from_local_assembly;
 #[cfg(feature = "gkl-bgzf")]

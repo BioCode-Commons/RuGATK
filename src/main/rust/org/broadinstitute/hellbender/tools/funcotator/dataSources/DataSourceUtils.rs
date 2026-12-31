@@ -152,6 +152,7 @@ pub(super) fn getGencodeSource(
             "ERROR: Could not find any data sources for given reference: {version}"
         ))
     })?;
+    crate::cached_reference_native::checkFastaPath(&result.fasta)?;
     result.tables = tables;
     Ok(result)
 }

@@ -4,11 +4,13 @@
 use crate::{
     apply_bqsr_unique_arguments::integer,
     command_line_program_native::warnEnabled,
-    failure::HtsResult,
+    failure::{Failure, HtsResult},
     gatk_tool_native::sequences,
     gatk_variant_context_utils_native::isProperlyPolymorphic,
     gatk_vcf_constants::*,
     genomicsdb_options::{GenomicsDBArgumentCollection, GenomicsDBOptions},
+    genotype_assignment_method::GenotypeAssignmentMethod,
+    genotype_calculation_argument_collection as calculation,
     genotype_gvcfs_header_native::getVCFAnnotationDescriptions,
     gnarly_genotyper_engine::GnarlyGenotyperEngine,
     joint_arguments::dbsnp_argument_collection::{DbsnpArgumentCollection, ARGUMENT, DBSNP_LONG_NAME},
@@ -32,6 +34,7 @@ use ruhtsjdk::htsjdk::variant::{
 use rupicard_barclay::argparser::command_line_argument_parser::{
     ArgumentSpec as Spec, ParsedArguments,
 };
+use rupicard_jdk::java::lang::{double, j_str::JStr};
 use std::{ffi::OsStr, path::Path, process::ExitCode};
 
 const FIELDS: &[Spec<'static>] = &[
@@ -47,8 +50,6 @@ const FIELDS: &[Spec<'static>] = &[
     Spec::new("only-output-calls-starting-in-intervals", "", true, false),
     Spec::new("merge-input-intervals", "", true, false),
     Spec::new("strip-allele-specific-annotations", "strip-as", true, false),
-    Spec::new("max-alternate-alleles", "", false, false),
-    Spec::new("max-genotype-count", "", false, false),
     Spec::new("genomicsdb-use-bcf-codec", "", true, false),
     ARGUMENT,
 ];
@@ -221,19 +222,69 @@ impl GnarlyGenotyper<'_> {
         Ok(())
     }
 }
+fn calculationFields() -> impl Iterator<Item = Spec<'static>> {
+    // Restrict the shared collection to scalar arguments declared by this CLI.
+    calculation::ARGUMENTS
+        .iter()
+        .copied()
+        .filter(|field| field.name != calculation::SUPPORTING_CALLSET_LONG_NAME)
+}
+
+fn parseCalculationArguments(args: &ParsedArguments) -> HtsResult<(i32, i32)> {
+    // Barclay constructs the entire argument collection. GnarlyGenotyper
+    // only forwards maxAlternateAlleles and maxGenotypeCount. In particular,
+    // standardConfidenceForCalling is recorded, not a second filter.
+    let mut maxAlt = calculation::DEFAULT_MAX_ALTERNATE_ALLELES;
+    let mut maxCount = calculation::DEFAULT_MAX_GENOTYPE_COUNT;
+    for field in calculationFields() {
+        let key = field.name;
+        let Some(raw) = args.get(key) else {
+            continue;
+        };
+        if raw == "null" {
+            if matches!(key, "heterozygosity" | calculation::GENOTYPE_ASSIGNMENT_METHOD_LONG_NAME) {
+                continue;
+            }
+            let label = if field.short.is_empty() {
+                key.to_string()
+            } else {
+                format!("{}/{key}", field.short)
+            };
+            return Err(Failure(1, format!(
+                "Illegal argument value: Argument '{label}' is not a nullable argument type."
+            )));
+        }
+        match key {
+            "heterozygosity" | "indel-heterozygosity" | "heterozygosity-stdev"
+            | calculation::CALL_CONFIDENCE_LONG_NAME => {
+                double::parseDouble(&JStr::from(raw)).map_err(|_| Failure(1, format!(
+                    "Argument {key} has a bad value: {raw}. Failure constructing 'Double' from the string '{raw}'."
+                )))?;
+            }
+            calculation::MAX_ALTERNATE_ALLELES_LONG_NAME => maxAlt = integer(key, raw)?,
+            calculation::MAX_GENOTYPE_COUNT_LONG_NAME => maxCount = integer(key, raw)?,
+            calculation::SAMPLE_PLOIDY_LONG_NAME | calculation::NUM_REF_SAMPLES_LONG_NAME => {
+                integer(key, raw)?;
+            }
+            calculation::GENOTYPE_ASSIGNMENT_METHOD_LONG_NAME => {
+                if GenotypeAssignmentMethod::valueOf(raw).is_none() {
+                    let values = GenotypeAssignmentMethod::VALUES.map(|(_, value)| value);
+                    return Err(Failure(1, format!(
+                        "Argument {key} has a bad value: {raw}. '{raw}' is not a valid value for GenotypeAssignmentMethod. Allowed values are Possible values: {{{}}} ",
+                        values.join(", ")
+                    )));
+                }
+            }
+            _ => {} // Boolean flags are already converted by Barclay.
+        }
+    }
+    Ok((maxAlt, maxCount))
+}
+
 fn execute(args: &ParsedArguments) -> HtsResult<()> {
+    let (maxAlt, maxCount) = parseCalculationArguments(args)?;
     let referenceName = args.get("reference").ok_or("Missing reference")?;
     let inputName = args.get("variant").ok_or("Missing variant")?;
-    let maxAlt = args
-        .get("max-alternate-alleles")
-        .map(|s| integer("max-alternate-alleles", s))
-        .transpose()?
-        .unwrap_or(6);
-    let maxCount = args
-        .get("max-genotype-count")
-        .map(|s| integer("max-genotype-count", s))
-        .transpose()?
-        .unwrap_or(1024);
     let reference = ReferenceContext::new(Path::new(referenceName))?;
     let dict = reference.getSequenceDictionary()?.clone();
     let dbsnp = DbsnpArgumentCollection::new(args)?;
@@ -260,18 +311,19 @@ fn execute(args: &ParsedArguments) -> HtsResult<()> {
         VariantLocusWalker::initializeLocalDrivingVariants(inputName, limited)?
     };
     let input = walker.getHeaderForVariants()?;
+    let drivingDictionary = input.getSequenceDictionary().map_err(internal)?;
     if !enabled(args, "disable-sequence-dictionary-validation", false) {
         if let Some(features) = dbsnp.getSequenceDictionary()? {
             crate::sequence_dictionary_utils::validateDictionaries(
                 "reference", &sequences(&dict)?, "features", &features, false,
             )?;
         }
-        if let Some(d) = input.getSequenceDictionary().map_err(internal)? {
+        if let Some(d) = &drivingDictionary {
             crate::sequence_dictionary_utils::validateDictionaries(
                 "reference",
                 &sequences(&dict)?,
                 "variant",
-                &sequences(&d)?,
+                &sequences(d)?,
                 false,
             )?;
         }
@@ -287,15 +339,20 @@ fn execute(args: &ParsedArguments) -> HtsResult<()> {
         .then(|| transformTraversalIntervals(&intervals))
         .transpose()?;
     let (header, dbHeader) = setupVCFWriter(&input, args, &dbsnp)?;
+    // Both outputs use VariantWalkerBase's best available dictionary.
+    // A reference can have a very different contig list from the input.
+    let writerDictionary = || {
+        VariantWalkerBase::defaultDictionary(drivingDictionary.as_ref(), Some(&dict))
+    };
     let mut writer = VariantWalkerBase::createVCFWriterWithDictionary(
         args,
-        &mut Some(dict.clone()),
+        &mut writerDictionary()?,
         args.get("output").unwrap(),
     )?;
     let db = args
         .get("output-database-name")
         .map(|path| {
-            VariantWalkerBase::createVCFWriterWithDictionary(args, &mut Some(dict.clone()), path)
+            VariantWalkerBase::createVCFWriterWithDictionary(args, &mut writerDictionary()?, path)
         })
         .transpose()?;
     let mut tool = GnarlyGenotyper {
@@ -338,5 +395,7 @@ fn execute(args: &ParsedArguments) -> HtsResult<()> {
 }
 
 pub fn run_os(args: &[impl AsRef<OsStr>]) -> ExitCode {
-    run_cli(args, FIELDS, execute)
+    let mut fields = FIELDS.to_vec();
+    fields.extend(calculationFields());
+    run_cli(args, &fields, execute)
 }

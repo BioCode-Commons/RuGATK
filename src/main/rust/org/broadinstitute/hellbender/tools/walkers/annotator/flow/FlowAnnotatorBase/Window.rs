@@ -72,7 +72,18 @@ impl Selection {
         order: Option<&str>,
     ) -> HtsResult<VC> {
         let start = (locus.0 - 10).max(1);
-        let bases = reference.getBases(vc.getContig(), start, locus.1.saturating_add(10))?;
+        self.annotateWindow(reference, start, locus.1.saturating_add(10), vc, order)
+    }
+
+    pub(crate) fn annotateWindow(
+        self,
+        reference: &mut ReferenceContext,
+        start: i32,
+        end: i32,
+        vc: VC,
+        order: Option<&str>,
+    ) -> HtsResult<VC> {
+        let bases = reference.getBases(vc.getContig(), start, end)?;
         let window = Window { bases: &bases, start };
         let mut result = VariantContextBuilder::fromVariant(&vc);
         if self.gc {

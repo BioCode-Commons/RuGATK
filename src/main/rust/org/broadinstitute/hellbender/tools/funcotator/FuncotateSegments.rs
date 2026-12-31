@@ -144,11 +144,6 @@ fn execute(args: &ParsedArguments<'_>) -> HtsResult<()> {
     roots.sort();
     let (gtf, gencode) =
         sources::getAndValidateDataSourcesFromPaths(arg(REFERENCE_VERSION_LONG_NAME), &roots)?;
-    if arg(REFERENCE_VERSION_LONG_NAME) != "hg38" {
-        return Err(unsupported(
-            "only hg38 is supported for local segment annotation",
-        ));
-    }
     let mappings = field(args, MAPPING_FULL_NAME);
     let aliases = engine::splitAnnotationArgsIntoMap(if mappings.is_empty() {
         MAPPING_DEFAULT
@@ -172,7 +167,9 @@ fn execute(args: &ParsedArguments<'_>) -> HtsResult<()> {
         let is_segment = record.getEnd() - record.getStart() + 1 > min;
         renderer.write(
             &seg,
-            is_segment.then(|| factory.createSegmentFuncotations(record, &selection)),
+            is_segment
+                .then(|| factory.createSegmentFuncotations(record, &selection))
+                .transpose()?,
         )
     });
     let closed = renderer.close();

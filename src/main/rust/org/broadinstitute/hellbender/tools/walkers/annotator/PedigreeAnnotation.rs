@@ -28,6 +28,13 @@ impl PedigreeAnnotation {
         Ok(ordered)
     }
 
+    pub(crate) fn initializeSampleDBAndSetFounders(&self, ids: &mut Vec<String>) -> HtsResult<()> {
+        let db = SampleDB::createSampleDBFromPedigree(self.pedigreeFile.as_deref())?;
+        ids.extend(db.getFounderIds().map(str::to_owned));
+        *ids = Self::orderedFounderIds(ids)?;
+        Ok(())
+    }
+
     pub fn new(pedigreeFile: Option<&str>) -> Self {
         Self { pedigreeFile: pedigreeFile.map(str::to_owned), trios: None }
     }

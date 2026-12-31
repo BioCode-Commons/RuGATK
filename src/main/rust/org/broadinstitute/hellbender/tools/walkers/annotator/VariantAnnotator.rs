@@ -82,6 +82,8 @@ const OPTIONS: &[Spec<'static>] = &[
     Spec::new("denovo-depth-threshold", "", false, false),
 ];
 
+const REFERENCE_PADDING: i32 = 100;
+
 struct VariantAnnotator {
     pedigree: PedigreeAnnotation,
     annotations: Vec<Box<dyn InfoFieldAnnotation>>,
@@ -91,8 +93,9 @@ struct VariantAnnotator {
     chromosomeCounts: bool,
     standard: Vec<StandardInfo>,
     headerOnly: no_likelihoods::Selection,
-    alleleDepths: bool,
+    siteAnnotations: GenotypeAnnotations,
     founders: Vec<String>,
+    loadPedigreeFounders: bool,
     asMQ: crate::as_rms_mapping_quality_native::EmptyLikelihoods,
     needsGenotypeOrCustomAnnotations: bool,
 }
@@ -177,6 +180,7 @@ impl VariantAnnotator {
         let names = descriptor::variantAnnotationNames(args)?;
         let requested = |key: &str| names.contains(&key);
         let mut standard = Vec::new();
+        let mut siteAnnotations = GenotypeAnnotations::default();
         let mut headerOnly = no_likelihoods::Selection::default();
         for &name in &names {
             // Preserve the descriptor's order when the joint and standalone
@@ -190,6 +194,9 @@ impl VariantAnnotator {
                     headerOnly.select(name);
                 }
                 "Coverage" => standard.push(StandardInfo::Coverage),
+                "RawGtCount" => standard.push(StandardInfo::RawGtCount),
+                "TandemRepeat" => siteAnnotations.tandemRepeat = true,
+                "VariantType" => { siteAnnotations.flow.select(name); }
                 "ExcessHet" => standard.push(StandardInfo::ExcessHet),
                 "FisherStrand" => standard.push(StandardInfo::FisherStrand),
                 "InbreedingCoeff" => standard.push(StandardInfo::InbreedingCoeff),
@@ -223,10 +230,10 @@ impl VariantAnnotator {
         let deNovo = requested("PossibleDeNovo").then_some(PossibleDeNovo { parentGQThreshold, depthThreshold });
         let singleton = requested("TransmittedSingleton");
         let stats = requested("InbreedingCoeff") || requested("ExcessHet");
-        if stats && args.has("pedigree") {
-            return Err(Failure(69, "Native VariantAnnotator cannot yet derive founder IDs from a pedigree for genotype statistics".into()));
-        }
-        let founders = if stats {
+        let loadPedigreeFounders = stats && args.has("pedigree");
+        let founders = if loadPedigreeFounders {
+            args.values("founder-id").to_vec()
+        } else if stats {
             PedigreeAnnotation::orderedFounderIds(args.values("founder-id"))?
         } else {
             Vec::new()
@@ -260,13 +267,15 @@ impl VariantAnnotator {
             annotations.push(Box::new(sample_list::SampleList));
         }
         let chromosomeCounts = requested("ChromosomeCounts");
-        let alleleDepths = requested("DepthPerAlleleBySample");
-        let needsGenotypeOrCustomAnnotations = alleleDepths || chromosomeCounts || singleton
+        siteAnnotations.alleleDepths = requested("DepthPerAlleleBySample");
+        let needsGenotypeOrCustomAnnotations = siteAnnotations.alleleDepths
+            || siteAnnotations.tandemRepeat || siteAnnotations.flow.needsRef()
+            || chromosomeCounts || singleton
             || deNovo.is_some() || !genotypes.is_empty() || !annotations.is_empty();
         Ok(Self {
-            deNovo, singleton, chromosomeCounts, alleleDepths,
+            deNovo, singleton, chromosomeCounts, siteAnnotations,
             needsGenotypeOrCustomAnnotations, asMQ: Default::default(),
-            standard, headerOnly, founders, pedigree, annotations, genotypes,
+            standard, headerOnly, founders, loadPedigreeFounders, pedigree, annotations, genotypes,
         })
     }
 
@@ -274,12 +283,9 @@ impl VariantAnnotator {
         let input = walker.getHeaderForVariants();
         let mut lines = Vec::new();
         self.headerOnly.getDescriptions(&mut lines)?;
-        if self.alleleDepths || !self.standard.is_empty() {
-            lines.extend(getVCFAnnotationDescriptionsWithGenotypes(
-                &self.standard, false,
-                GenotypeAnnotations { alleleDepths: self.alleleDepths, ..Default::default() },
-            )?);
-        }
+        lines.extend(getVCFAnnotationDescriptionsWithGenotypes(
+            &self.standard, false, self.siteAnnotations,
+        )?);
         if self.deNovo.is_some() {
             for key in PossibleDeNovo::getKeyNames() { lines.push(getInfoLine(key)?.into()); }
         }
@@ -320,7 +326,33 @@ impl VariantAnnotator {
         if !self.needsGenotypeOrCustomAnnotations && standard.is_none() {
             return Ok(vc);
         }
-        let vc = annotateGenotypes(vc, &mut self.genotypes, self.alleleDepths)?;
+        let site = self.siteAnnotations;
+        let mut vc = annotateGenotypes(vc, &mut self.genotypes, site.alleleDepths)?;
+        if site.tandemRepeat || site.flow.needsRef() {
+            // VariantAnnotator.apply supplies its own expanded reference
+            // interval, clipped by ReferenceContext at either contig edge.
+            let start = (vc.getStart() - REFERENCE_PADDING).max(1);
+            let end = vc.getEnd().saturating_add(REFERENCE_PADDING);
+            if site.tandemRepeat && vc.isIndel() {
+                let context = reference.as_deref_mut().ok_or_else(|| {
+                    // The unbacked ReferenceContext has no bases after the leading base.
+                    crate::queryname_sam::exception("java.lang.IllegalArgumentException", "1 > 0")
+                })?;
+                vc = crate::tandem_repeat_native::annotateWindow(context, start, end, vc)?;
+            }
+            if site.flow.needsRef() {
+                let context = reference.as_deref_mut().ok_or_else(|| {
+                    crate::queryname_sam::exception("java.lang.IllegalStateException", "-R (reference) argument must be provided")
+                })?;
+                vc = site.flow.annotateWindow(context, start, end, vc, None)?;
+            }
+        }
+        // getFounderGenotypes opens the PED on first use, after the VCF
+        // header has been emitted. An empty traversal never opens the file.
+        if self.loadPedigreeFounders {
+            self.pedigree.initializeSampleDBAndSetFounders(&mut self.founders)?;
+            self.loadPedigreeFounders = false;
+        }
         let vc = match standard {
             Some(engine) => engine.annotateWithEmptyLikelihoods(vc, &self.founders, &mut self.asMQ)?,
             None => vc,
@@ -364,14 +396,14 @@ fn execute(args: &ParsedArguments, mut tool: VariantAnnotator) -> HtsResult<()> 
     let mut overlaps = VariantOverlapAnnotator::new(args, tracks)?;
     let header = tool.onTraversalStart(args, &walker, reference.as_ref(), &overlaps)?;
     let mut writer = walker.createVCFWriter(args)?;
-    // Rank sums, Coverage and RMSMappingQuality contribute header lines but
+    // Rank sums, Coverage, RawGtCount and RMSMappingQuality contribute header lines but
     // no values when the VCF traversal has no reads. Skip them at every site.
     let mut standard = std::mem::take(&mut tool.standard);
     standard.retain(|annotation| !matches!(annotation,
         StandardInfo::BaseQualityRankSumTest | StandardInfo::MappingQualityRankSumTest
         | StandardInfo::ReadPosRankSumTest | StandardInfo::Coverage | StandardInfo::RMSMappingQuality
         | StandardInfo::ASBaseQualityRankSumTest | StandardInfo::ASMappingQualityRankSumTest
-        | StandardInfo::ASReadPosRankSumTest
+        | StandardInfo::ASReadPosRankSumTest | StandardInfo::RawGtCount
     ));
     let mut rng = crate::utils::getRandomGenerator();
     let mut engine = if standard.is_empty() { None } else {

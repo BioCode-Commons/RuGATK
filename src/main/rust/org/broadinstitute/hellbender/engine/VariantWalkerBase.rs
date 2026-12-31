@@ -144,6 +144,12 @@ pub(crate) fn getCommandLine(
                 command.push(' ');
                 continue;
             }
+            if tool == "GnarlyGenotyper" && value == "null"
+                && matches!(name, "heterozygosity" | "genotype-assignment-method")
+            {
+                command.push(' ');
+                continue;
+            }
             let tag = tag.as_ref().map(|s| ParsedArgument::of(name, s)).transpose()
                 .map_err(|e| Failure(1, e.to_string()))?;
             command.push_str(" --");
@@ -154,6 +160,17 @@ pub(crate) fn getCommandLine(
             }
             command.push(' ');
             match name {
+                "standard-min-confidence-threshold-for-calling" | "heterozygosity"
+                | "indel-heterozygosity" | "heterozygosity-stdev" if tool == "GnarlyGenotyper" => {
+                    let number = double::parseDouble(&JStr::from(value.as_str()))
+                        .map_err(|e| Failure(1, e.to_string()))?;
+                    command.push_str(&double::toString(number));
+                }
+                "sample-ploidy" if tool == "GnarlyGenotyper" => {
+                    let number = rupicard_jdk::java::lang::integer::parseInt(&JStr::from(value.as_str()))
+                        .map_err(|e| Failure(1, e.to_string()))?;
+                    command.push_str(&number.to_string());
+                }
                 "drop-ratio" | "seed-split-factor" | "min-aligner-score-difference-per-base"
                 | "min-mismatch-difference-per-base" if tool == "FilterAlignmentArtifacts" => {
                     let number = double::parseDouble(&JStr::from(value.as_str()))
@@ -373,7 +390,7 @@ impl VariantWalkerBase {
             .map(|(walker, _)| walker)
     }
 
-    fn defaultDictionary(
+    pub(crate) fn defaultDictionary(
         driving: Option<&SAMSequenceDictionary>,
         reference: Option<&SAMSequenceDictionary>,
     ) -> HtsResult<Option<SAMSequenceDictionary>> {

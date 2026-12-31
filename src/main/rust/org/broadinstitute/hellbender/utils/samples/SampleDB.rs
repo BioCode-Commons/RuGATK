@@ -19,7 +19,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
 pub(crate) struct SampleDB {
-    samples: BTreeMap<String, Sample>,
+    // Preserve the insertion order of SampleDB's LinkedHashMap for
+    // getFounderIds without changing sorted traversal in getFamilies.
+    samples: BTreeMap<String, (usize, Sample)>,
 }
 impl SampleDB {
     pub(crate) fn createSampleDBFromPedigree(path: Option<&str>) -> HtsResult<Self> {
@@ -44,14 +46,27 @@ impl SampleDB {
     }
 
     fn addSample(&mut self, sample: Sample) -> HtsResult<()> {
-        if let Some(existing) = self.samples.get_mut(&sample.id) {
+        if let Some((_, existing)) = self.samples.get_mut(&sample.id) {
             existing.mergeSamples(sample)?;
         } else {
-            self.samples.insert(sample.id.clone(), sample);
+            self.samples.insert(sample.id.clone(), (self.samples.len(), sample));
         }
         Ok(())
     }
-    pub(crate) fn getSample(&self, id: &str) -> Option<&Sample> { self.samples.get(id) }
+    pub(crate) fn getSample(&self, id: &str) -> Option<&Sample> {
+        self.samples.get(id).map(|(_, sample)| sample)
+    }
+    pub(crate) fn getFounderIds(&self) -> impl Iterator<Item = &str> {
+        // getParents requires both parents for a trio. A single known
+        // parent also excludes a sample from getFounderIds.
+        let mut founders: Vec<_> = self.samples.values().filter(|(_, sample)| {
+            [&sample.maternalID, &sample.paternalID].into_iter().all(|id| {
+                id.as_deref().and_then(|id| self.getSample(id)).is_none()
+            })
+        }).collect();
+        founders.sort_unstable_by_key(|(index, _)| *index);
+        founders.into_iter().map(|(_, sample)| sample.id.as_str())
+    }
     pub(crate) fn getParents(&self, child: &Sample) -> Option<(&Sample, &Sample)> {
         let mother = self.getSample(child.maternalID.as_deref()?)?;
         let father = self.getSample(child.paternalID.as_deref()?)?;
@@ -59,7 +74,7 @@ impl SampleDB {
     }
     pub(crate) fn getFamilies(&self, ids: Option<&BTreeSet<&str>>) -> BTreeMap<&str, Vec<&Sample>> {
         let mut families = BTreeMap::new();
-        for sample in self.samples.values() {
+        for (_, sample) in self.samples.values() {
             if ids.is_some_and(|s| !s.contains(sample.id.as_str())) { continue; }
             if let Some(family) = &sample.familyID {
                 families.entry(family.as_str()).or_insert_with(Vec::new).push(sample);

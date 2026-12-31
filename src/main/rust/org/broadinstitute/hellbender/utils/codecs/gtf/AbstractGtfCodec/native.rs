@@ -42,6 +42,12 @@ pub(crate) struct GtfIndexCodec {
 impl GtfIndexCodec {
     pub(crate) fn forFile(uri: &str) -> Option<Self> {
         let path = IOUtil::getPath(uri).ok()?;
+        Self::forPath(&path)
+    }
+    pub(crate) fn isGencode(&self) -> bool {
+        self.gencode
+    }
+    pub(crate) fn forPath(path: &std::path::Path) -> Option<Self> {
         let name = path.file_name()?.to_str()?.to_lowercase();
         if !name.ends_with(".gtf") {
             return None;

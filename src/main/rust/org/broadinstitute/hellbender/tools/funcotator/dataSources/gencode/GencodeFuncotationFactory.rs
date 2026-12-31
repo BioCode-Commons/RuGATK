@@ -1,6 +1,7 @@
 use super::{
-    exon::determineSegmentExonPosition, selection::Selection, unsupported, user, AnnotatedInterval,
-    HtsResult,
+    exon::{determineSegmentExonPosition, NO_EXON_NUMBER},
+    selection::Selection,
+    unsupported, user, AnnotatedInterval, HtsResult,
 };
 use crate::gtf_codec::GencodeGtfFeature;
 use ruhtsjdk::htsjdk::tribble::index::{Index, IndexFactory};
@@ -73,6 +74,14 @@ pub(super) struct GencodeFuncotationFactory {
     // field overrides need to distinguish a gene hit from a transcript hit.
     genes: Vec<(i32, i32)>,
 }
+#[derive(Clone, Copy)]
+enum TranscriptFilter {
+    Segment,
+    Basic,
+    BasicOrMane,
+    All,
+}
+
 impl GencodeFuncotationFactory {
     pub fn new(source: &Path, segments: &[AnnotatedInterval]) -> HtsResult<Self> {
         let mut ranges = BTreeMap::<&str, (i32, i32)>::new();
@@ -85,7 +94,7 @@ impl GencodeFuncotationFactory {
         }
         let index = Self::loadIndex(source)?;
         let mut input = File::open(source).map_err(user)?;
-        Self::readRanges(&mut input, &index, ranges, false, false)
+        Self::readRanges(&mut input, &index, ranges, TranscriptFilter::Segment, false)
     }
 
     fn loadIndex(source: &Path) -> HtsResult<impl Index> {
@@ -95,9 +104,10 @@ impl GencodeFuncotationFactory {
         input: &mut File,
         index: &impl Index,
         ranges: BTreeMap<&str, (i32, i32)>,
-        variants: bool,
+        filter: TranscriptFilter,
         retain_genes: bool,
     ) -> HtsResult<Self> {
+        let variants = !matches!(filter, TranscriptFilter::Segment);
         let mut genes = Vec::new();
         let mut transcripts = BTreeMap::<String, Vec<Tx>>::new();
         for (contig, (lo, hi)) in ranges {
@@ -149,7 +159,12 @@ impl GencodeFuncotationFactory {
                     }
                     if kind == "transcript" {
                         let row = GencodeGtfFeature::create(raw.trim_end(), list.len() + 1)?;
-                        if !row.hasBasicTag || row.pos.getStart() > hi || row.pos.getEnd() < lo {
+                        if row.pos.getStart() > hi || row.pos.getEnd() < lo {
+                            continue;
+                        }
+                        if matches!(filter, TranscriptFilter::Basic | TranscriptFilter::Segment)
+                            && !row.hasBasicTag
+                        {
                             continue;
                         }
                         let attr = |name: &str| {
@@ -160,6 +175,9 @@ impl GencodeFuncotationFactory {
                             return Err(unsupported("GENCODE transcript with no transcript ID"));
                         }
                         let tx = Tx::create(&row, id, getApprisRank(&raw));
+                        if matches!(filter, TranscriptFilter::BasicOrMane) && !tx.basic && !tx.mane {
+                            continue;
+                        }
                         current = Some(list.len());
                         list.push(tx);
                     } else if let Some(which) = current {
@@ -176,11 +194,11 @@ impl GencodeFuncotationFactory {
                             return Err(unsupported("non-grouped GENCODE transcript"));
                         }
                         if kind == "exon" {
-                            let number = row
-                                .attrs
-                                .get("exon_number")
-                                .and_then(|n| n.parse().ok())
-                                .ok_or_else(|| user("Missing GENCODE exon_number"))?;
+                            let number = match row.attrs.get("exon_number").map(String::as_str) {
+                                None | Some("-1") if !variants => NO_EXON_NUMBER,
+                                Some(n) => n.parse().map_err(|_| user("Missing GENCODE exon_number"))?,
+                                None => return Err(user("Missing GENCODE exon_number")),
+                            };
                             tx.addExon(&row, number);
                         } else {
                             leaves.push(Leaf::create(&row));
@@ -199,7 +217,7 @@ impl GencodeFuncotationFactory {
         &self,
         segment: &AnnotatedInterval,
         mode: &Selection,
-    ) -> [String; 5] {
+    ) -> HtsResult<[String; 5]> {
         let txs = self
             .transcripts
             .get(segment.getContig())
@@ -223,15 +241,15 @@ impl GencodeFuncotationFactory {
                 right = Some(tx);
             }
         }
-        let l = left.map(|t| determineSegmentExonPosition(t, segment).segmentStartExonOverlap);
-        let r = right.map(|t| determineSegmentExonPosition(t, segment).segmentEndExonOverlap);
-        [
+        let l = left.map(|t| determineSegmentExonPosition(t, segment)).transpose()?;
+        let r = right.map(|t| determineSegmentExonPosition(t, segment)).transpose()?;
+        Ok([
             genes.into_iter().collect::<Vec<_>>().join(","),
             left.map(|t| t.name.clone()).unwrap_or_default(),
             right.map(|t| t.name.clone()).unwrap_or_default(),
-            l.unwrap_or_default(),
-            r.unwrap_or_default(),
-        ]
+            l.map(|o| o.segmentStartExonOverlap).unwrap_or_default(),
+            r.map(|o| o.segmentEndExonOverlap).unwrap_or_default(),
+        ])
     }
 }
 
@@ -240,14 +258,27 @@ impl GencodeFuncotationFactory {
 pub(super) struct VariantCache<I> {
     input: File,
     index: I,
+    filter: TranscriptFilter,
     low: i32,
     high: i32,
     cache: GencodeFuncotationFactory,
 }
 
-pub(super) fn open(source: &Path) -> HtsResult<VariantCache<impl Index>> {
+pub(super) fn open(source: &Path, prefer_mane: bool) -> HtsResult<VariantCache<impl Index>> {
     let index = IndexFactory::loadIndex(&format!("{}.idx", source.display())).map_err(user)?;
+    // The data source type alone does not identify the GTF dialect.
+    // Use the same file name and header checks as the feature indexer.
+    let codec = crate::gtf_codec::native::GtfIndexCodec::forPath(source)
+        .ok_or_else(|| user(format!("Cannot determine GTF codec for {}", source.display())))?;
+    let filter = if prefer_mane {
+        TranscriptFilter::BasicOrMane
+    } else if codec.isGencode() {
+        TranscriptFilter::Basic
+    } else {
+        TranscriptFilter::All
+    };
     Ok(VariantCache {
+        filter,
         input: File::open(source).map_err(user)?,
         index,
         low: 1,
@@ -275,7 +306,7 @@ impl<I: Index> VariantCache<I> {
                 &mut self.input,
                 &self.index,
                 BTreeMap::from([(contig, (self.low, self.high))]),
-                true,
+                self.filter,
                 retain_genes,
             )?;
             if !self.cache.transcripts.contains_key(contig) {

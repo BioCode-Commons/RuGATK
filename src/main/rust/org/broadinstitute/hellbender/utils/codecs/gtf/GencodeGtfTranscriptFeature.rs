@@ -48,6 +48,7 @@ pub(crate) struct GencodeGtfTranscriptFeature {
     pub(crate) coding: bool,
     pub(crate) length: i32,
     pub(crate) appris: usize,
+    pub(crate) basic: bool,
     pub(crate) mane: bool,
     pub(crate) gene_coding: bool,
     pub(crate) lincrna: bool,
@@ -72,6 +73,7 @@ impl GencodeGtfTranscriptFeature {
             lincrna: matches!(attr("gene_type"), "lincRNA" | "macro_lncRNA"),
             length: 0,
             appris,
+            basic: row.hasBasicTag,
             mane: row.line.contains("tag \"MANE_Select\"")
                 || row.line.contains("tag \"MANE_Plus_Clinical\""),
             utrs: Vec::new(),

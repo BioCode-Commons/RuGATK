@@ -203,6 +203,11 @@ fn createGencodeFuncotationsByAllTranscripts<'a>(
     let mut values = Vec::new();
     let selection = &settings.strategy;
     for tx in txs {
+        // A cached window can span many sites. Non-basic MANE records must
+        // contain the current site, not just intersect the look-ahead window.
+        if selection.prefer_mane && !tx.basic && (site.start < tx.start || site.end > tx.end) {
+            continue;
+        }
         if let Some(v) = GencodeFuncotation::createGencodeFuncotationOnSingleTranscript(
             tx,
             site,
@@ -371,10 +376,7 @@ fn execute(args: &ParsedArguments<'_>) -> HtsResult<()> {
     let mut roots = field(args, options::DATA_SOURCES_PATH_LONG_NAME);
     roots.sort();
     let source = sources::getGencodeSource(raw("ref-version"), &roots, true)?;
-    if raw("ref-version") != "hg38" {
-        return Err(unsupported("only hg38 annotations are enabled"));
-    }
-    let mut db = gencode::open(&source.gtf)?;
+    let mut db = gencode::open(&source.gtf, config.strategy.prefer_mane)?;
     let mut fasta = TranscriptFasta::open(&source.fasta)?;
     if config.output_format == "MAF" {
         let mut renderer = super::maf::variants::Renderer::new(

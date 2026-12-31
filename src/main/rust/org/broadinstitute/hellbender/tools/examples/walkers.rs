@@ -18,13 +18,29 @@ mod locus;
 #[path = "ExampleReferenceWalker.rs"]
 mod reference;
 use locus::ExampleLocusWalker;
+#[path = "ExampleAssemblyRegionWalker.rs"]
+mod assembly;
+#[path = "ExampleAssemblyRegionWalkerSpark.rs"]
+mod assembly_spark;
 
 pub(crate) fn run_os(name: &str, args: &[OsString]) -> Option<ExitCode> {
     if matches!(
         name,
-        "ExampleIntervalWalkerSpark" | "ExampleLocusWalkerSpark"
+        "ExampleIntervalWalkerSpark" | "ExampleLocusWalkerSpark" | "ExampleAssemblyRegionWalkerSpark"
     ) {
         return Some(run_spark(name, args));
+    }
+    if name == "ExampleAssemblyRegionWalker" {
+        let mut specs = sam_specs(true, ReadToolOptions::ARGUMENTS);
+        assembly::specs(&mut specs, false);
+        return Some(crate::queryname_sam::run_cli(args, &specs, |a| {
+            if crate::main_program::handle_file_request(name, a)? {
+                return Ok(());
+            }
+            ReadToolOptions::validate_shard_limit(a)?;
+            ReadToolOptions::parse_numeric(a)?;
+            assembly::run(a)
+        }));
     }
     let by_reference = match name {
         "ExampleReferenceWalker" => true,
@@ -113,6 +129,10 @@ fn close_tracks(tracks: &mut [FeatureDataSource]) -> HtsResult<()> {
 }
 
 fn open_tracks(args: &ParsedArguments) -> HtsResult<Vec<FeatureDataSource>> {
+    if let Some(path) = crate::queryname_sam::scalarGATKPath(args, "knownVariants") {
+        let tag = args.tags("knownVariants").first().and_then(Option::as_deref);
+        return Ok(vec![FeatureDataSource::new(path, tag)?]);
+    }
     let sources = args
         .values("variant")
         .iter()
@@ -129,45 +149,18 @@ mod interval_spark;
 mod locus_spark;
 fn run_spark(name: &str, args: &[OsString]) -> ExitCode {
     use crate::{
-        gatk_spark_tool::GATKSparkTool,
-        read_walker_native::{library, ARGS},
-        spark_command_line_program::{SparkCommandLineProgram, SPARK_PROGRAM_NAME_LONG_NAME},
+        gatk_spark_tool::GATKSparkTool, spark_command_line_program::SparkCommandLineProgram,
     };
     let intervals = name == "ExampleIntervalWalkerSpark";
-    let mut specs = ARGS.to_vec();
-    specs.retain(|s| {
-        !matches!(
-            s.name,
-            "disable-bam-index-caching" | "add-output-sam-program-record"
-        )
-    });
-    for s in &mut specs {
-        match s.name {
-            "intervals" => s.required = intervals,
-            "input" => s.required = !intervals,
-            _ => {}
-        }
-        if matches!(s.name, "input" | "reference" | "read-index" | "tmp-dir") {
-            s.taggable = true;
-        }
+    let assembly = name == "ExampleAssemblyRegionWalkerSpark";
+    let mut specs = spark_specs(intervals);
+    if assembly {
+        assembly::specs(&mut specs, true);
+    } else {
+        specs.extend_from_slice(ExampleLocusWalker::ARGUMENTS);
     }
-    specs.extend(library::ARGUMENTS.iter().map(|(s, _)| *s));
-    specs.extend(crate::reads_spark_sink::ARGUMENTS);
-    specs.extend_from_slice(crate::spark_command_line_argument_collection::ARGUMENTS);
-    specs.extend_from_slice(ExampleLocusWalker::ARGUMENTS);
-    specs.extend([
-        Spec::new(SPARK_PROGRAM_NAME_LONG_NAME, "", false, false),
-        Spec::new("use-jdk-inflater", "jdk-inflater", true, false),
-        Spec::new("use-jdk-deflater", "jdk-deflater", true, false),
-        Spec::new("bam-partition-size", "", false, false),
-        Spec::new("use-nio", "", true, false),
-        Spec::new("shuffle", "shuffle", true, false),
-        Spec::new("create-output-variant-index", "OVI", true, false),
-        Spec::new("gatk-config-file", "", false, false),
-        Spec::new("gcs-max-retries", "gcs-retries", false, false),
-        Spec::new("gcs-project-for-requester-pays", "", false, false),
-    ]);
-    if !intervals {
+    specs.push(Spec::new("shuffle", "shuffle", true, false));
+    if !intervals && !assembly {
         specs.push(Spec::new(
             MAX_DEPTH_PER_SAMPLE_NAME,
             MAX_DEPTH_PER_SAMPLE_NAME,
@@ -195,9 +188,12 @@ fn run_spark(name: &str, args: &[OsString]) -> ExitCode {
                 let permissions =
                     crate::non_checksum_local_file_system::OutputPermissions::getUMask(mask)
                         .map_err(|e| crate::failure::Failure(3, e))?;
-                let ctx = GATKSparkTool::initializeInputs(context, a, &["WellformedReadFilter"])?;
+                let defaults = if assembly { assembly::FILTERS } else { &["WellformedReadFilter"] };
+                let ctx = GATKSparkTool::initializeInputs(context, a, defaults)?;
                 let mut variants = open_tracks(a)?;
-                let result = if intervals {
+                let result = if assembly {
+                    assembly_spark::run(ctx, a, &mut variants, permissions)
+                } else if intervals {
                     interval_spark::run(ctx, a, &mut variants, permissions)
                 } else {
                     locus_spark::run(ctx, a, &mut variants, permissions)
@@ -206,4 +202,44 @@ fn run_spark(name: &str, args: &[OsString]) -> ExitCode {
             },
         )
     })
+}
+
+pub(crate) fn spark_specs(intervals: bool) -> Vec<Spec<'static>> {
+    use crate::{
+        read_walker_native::{library, ARGS},
+        spark_command_line_program::SPARK_PROGRAM_NAME_LONG_NAME,
+    };
+    let mut specs = ARGS.to_vec();
+    specs.retain(|s| {
+        !matches!(
+            s.name,
+            "disable-bam-index-caching" | "add-output-sam-program-record"
+        )
+    });
+    for s in &mut specs {
+        match s.name {
+            "intervals" => s.required = intervals,
+            "input" => s.required = !intervals,
+            _ => {}
+        }
+        if matches!(s.name, "input" | "reference" | "read-index" | "tmp-dir") {
+            s.taggable = true;
+        }
+    }
+    specs.extend(library::ARGUMENTS.iter().map(|(s, _)| *s));
+    specs.extend(crate::reads_spark_sink::ARGUMENTS);
+    specs.extend_from_slice(crate::spark_command_line_argument_collection::ARGUMENTS);
+
+    specs.extend([
+        Spec::new(SPARK_PROGRAM_NAME_LONG_NAME, "", false, false),
+        Spec::new("use-jdk-inflater", "jdk-inflater", true, false),
+        Spec::new("use-jdk-deflater", "jdk-deflater", true, false),
+        Spec::new("bam-partition-size", "", false, false),
+        Spec::new("use-nio", "", true, false),
+        Spec::new("create-output-variant-index", "OVI", true, false),
+        Spec::new("gatk-config-file", "", false, false),
+        Spec::new("gcs-max-retries", "gcs-retries", false, false),
+        Spec::new("gcs-project-for-requester-pays", "", false, false),
+    ]);
+    specs
 }

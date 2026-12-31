@@ -101,8 +101,6 @@ fn arguments() -> Vec<Spec<'static>> {
     fields.extend([
         Spec::new("bam-output", "bamout", false, false),
         Spec::new("bam-writer-type", "", false, false),
-        Spec::new("create-output-bam-index", "OBI", true, false),
-        Spec::new("create-output-bam-md5", "OBM", true, false),
     ]);
     for name in [
         crate::sharding_vcf_writer_native::MAX_VARIANTS_PER_SHARD,
@@ -131,19 +129,8 @@ fn arguments() -> Vec<Spec<'static>> {
     for spec in crate::flow_based_alignment_argument_collection_native::FlowBasedAlignmentArgumentCollection::arguments() {
         if !fields.iter().any(|x|x.name==spec.name){fields.push(spec);}
     }
+    crate::read_walker_native::sam::ReadToolOptions::assembly_writer_options(&mut fields);
     fields
-}
-fn bamKind(
-    args: &ParsedArguments<'_>,
-) -> HtsResult<crate::haplotype_bam_writer_native::WriterType> {
-    use crate::haplotype_bam_writer_native::WriterType::*;
-    Ok(match args.get("bam-writer-type").unwrap_or("CALLED_HAPLOTYPES"){
- "ALL_POSSIBLE_HAPLOTYPES"=>ALL_POSSIBLE_HAPLOTYPES,
- "CALLED_HAPLOTYPES"=>CALLED_HAPLOTYPES,
- "NO_HAPLOTYPES"=>NO_HAPLOTYPES,
- "CALLED_HAPLOTYPES_NO_READS"=>CALLED_HAPLOTYPES_NO_READS,
- v=>return Err(badEnum("bam-writer-type",v,"WriterType","ALL_POSSIBLE_HAPLOTYPES, CALLED_HAPLOTYPES, NO_HAPLOTYPES, CALLED_HAPLOTYPES_NO_READS")),
- })
 }
 fn parse<'a>(fields: &'a [Spec<'static>], raw: &[String]) -> HtsResult<ParsedArguments<'a>> {
     CommandLineArgumentParser::new(fields)
@@ -278,7 +265,7 @@ pub(crate) fn validate_args(raw: &[String]) -> HtsResult<bool> {
     crate::smith_waterman::Implementation::from_cli(args.get("smith-waterman"))?;
     assemblyOptions(&args)?;
     pairOptions(&args)?;
-    bamKind(&args)?;
+    crate::haplotype_bam_writer_native::WriterType::from_cli(args.get("bam-writer-type"))?;
     AssemblyRegionArgumentCollection::fromArguments(&args)?;
     M2ArgumentCollection::bindTraversalOptions(&args)?;
     crate::collect_f1r2_counts_argument_collection::CollectF1R2CountsArgumentCollection::new(
@@ -429,7 +416,7 @@ impl Output {
             let path = HtsPath::new(name).map_err(crate::variant_walker::native::user)?;
             let output = path.toPath().map_err(crate::gatk_path::inputPathFailure)?;
             engine.bam = Some(crate::haplotype_bam_writer_native::HaplotypeBAMWriter::new(
-                bamKind(args)?,
+                crate::haplotype_bam_writer_native::WriterType::from_cli(args.get("bam-writer-type"))?,
                 output,
                 enabled(args, "create-output-bam-index", true),
                 enabled(args, "create-output-bam-md5", false),
@@ -551,7 +538,7 @@ fn run(raw: &[String]) -> HtsResult<()> {
     crate::smith_waterman::Implementation::from_cli(args.get("smith-waterman"))?;
     assemblyOptions(&args)?;
     pairOptions(&args)?;
-    bamKind(&args)?;
+    crate::haplotype_bam_writer_native::WriterType::from_cli(args.get("bam-writer-type"))?;
     drive(
         &args,
         |input| Output::begin(input, &args, &fields),

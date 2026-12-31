@@ -78,6 +78,12 @@ fn validateOrder(g: &Graph, order: &[i32]) -> io::Result<()> {
 }
 /// Visit each orientation independently and share cycle membership by canonical ID.
 pub fn markCycles(g: &Graph) -> io::Result<HashSet<i32>> {
+    mark_cycles_with(g, |_| {})
+}
+pub(super) fn mark_cycles_with(
+    g: &Graph,
+    mut visit_id: impl FnMut(i32),
+) -> io::Result<HashSet<i32>> {
     struct Frame {
         id: i32,
         low: usize,
@@ -99,6 +105,7 @@ pub fn markCycles(g: &Graph) -> io::Result<HashSet<i32>> {
         }
         let visit = seen.len();
         seen.insert(root, visit);
+        visit_id(root);
         active.push(root);
         let mut stack = vec![frame(root, visit)?];
         while let Some(top) = stack.last_mut() {
@@ -108,6 +115,7 @@ pub fn markCycles(g: &Graph) -> io::Result<HashSet<i32>> {
                 } else {
                     let v = seen.len();
                     seen.insert(y, v);
+                    visit_id(y);
                     active.push(y);
                     stack.push(frame(y, v)?);
                 }
@@ -147,11 +155,11 @@ fn output(
 ) -> Result<(), Failure> {
     let mut w = createBufferedWriter(path)?;
     let result = write(&mut w);
-    result.and(w.close()).map_err(|e| {
-        Failure::from(format!(
-            "Failed to write {kind}-file {}: {e}",
-            path.getRawInputString()
-        ))
+    result.and(w.close()).map_err(|_| {
+        Failure(
+            2,
+            format!("Failed to write {kind}-file {}", path.getRawInputString()),
+        )
     })
 }
 pub fn writeGFA(path: &GATKPath<'_>, g: &Graph, paths: &[Traversal]) -> Result<(), Failure> {
@@ -296,8 +304,42 @@ pub fn writeAssembly(
     opts: WalkOptions,
 ) -> Result<WalkOutput, Failure> {
     let cycles = markCycles(g).map_err(|e| Failure::from(e.to_string()))?;
+    write_with_cycles(
+        g,
+        order,
+        paths,
+        hash,
+        gfa,
+        fasta,
+        name,
+        opts,
+        cycles,
+        &|_| {},
+    )
+}
+#[allow(clippy::too_many_arguments)]
+pub(super) fn write_with_cycles(
+    g: &Graph,
+    order: &[i32],
+    paths: &[PathIds],
+    hash: &dyn Fn(i32) -> i32,
+    gfa: &GATKPath<'_>,
+    fasta: &GATKPath<'_>,
+    name: Option<&str>,
+    opts: WalkOptions,
+    cycles: HashSet<i32>,
+    on_walk: &dyn Fn(WalkEvent),
+) -> Result<WalkOutput, Failure> {
     let err = |e| Failure::from(format!("LocalAssembler traversal failed: {e:?}"));
-    let mut all = match traverseAllPaths(g, order, paths, &cycles, opts.too_many_traversals, hash) {
+    let mut all = match walk::traverse_with_cycles(
+        g,
+        order,
+        paths,
+        &cycles,
+        opts.too_many_traversals,
+        hash,
+        on_walk,
+    ) {
         Ok(p) => p,
         Err(WalkError::TooManyTraversals) => {
             let single: Vec<Traversal> = order.iter().map(|&x| vec![x]).collect();
@@ -329,7 +371,12 @@ pub fn writeAssembly(
     Ok(result)
 }
 
-fn findCuts(g: &Graph, order: &[i32], marks: &mut HashSet<i32>) -> io::Result<()> {
+fn findCuts(
+    g: &Graph,
+    order: &[i32],
+    marks: &mut HashSet<i32>,
+    visit_id: &mut impl FnMut(i32),
+) -> io::Result<()> {
     struct Frame {
         id: i32,
         low: usize,
@@ -357,6 +404,7 @@ fn findCuts(g: &Graph, order: &[i32], marks: &mut HashSet<i32>) -> io::Result<()
         }
         let visit = seen.len();
         seen.insert(root, visit);
+        visit_id(root);
         let mut stack = vec![frame(root, visit)?];
         while !stack.is_empty() {
             let i = stack.len() - 1;
@@ -369,6 +417,7 @@ fn findCuts(g: &Graph, order: &[i32], marks: &mut HashSet<i32>) -> io::Result<()
                 } else {
                     let v = seen.len();
                     seen.insert(y, v);
+                    visit_id(y);
                     stack[i].children += 1;
                     stack.push(frame(y, v)?);
                 }
@@ -438,13 +487,21 @@ pub fn removeThinContigs(
     order: &mut Vec<i32>,
     min: i32,
 ) -> io::Result<Vec<(i32, Contig)>> {
+    remove_thin_with(g, order, min, |_| {})
+}
+pub(super) fn remove_thin_with(
+    g: &mut Graph,
+    order: &mut Vec<i32>,
+    min: i32,
+    mut visit_id: impl FnMut(i32),
+) -> io::Result<Vec<(i32, Contig)>> {
     validateOrder(g, order)?;
     validateLinks(g)?;
     order.sort_by_key(|x| g[x].max_observations);
     let mut marks = HashSet::new();
     let mut removed = Vec::new();
     loop {
-        findCuts(g, order, &mut marks)?;
+        findCuts(g, order, &mut marks, &mut visit_id)?;
         let Some(i) = order
             .iter()
             .position(|x| g[x].max_observations < min && !marks.contains(x))

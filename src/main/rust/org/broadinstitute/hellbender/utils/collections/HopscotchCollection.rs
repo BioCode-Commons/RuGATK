@@ -22,6 +22,11 @@ pub trait HopscotchEntry {
     type Key: ?Sized + Eq;
     fn toKey(&self) -> &Self::Key;
     fn keyHash(key: &Self::Key) -> i32;
+    fn bucket(key: &Self::Key, capacity: usize) -> usize {
+        bucketForHash(Self::keyHash(key), capacity)
+    }
+    // findOrAdd rehashes after a resize, whereas add reuses the old slot.
+    const REHASH_RETRY: bool = false;
 }
 
 fn illegalState(message: impl std::fmt::Display) -> Failure {
@@ -57,7 +62,7 @@ impl<T: HopscotchEntry> HopscotchCollection<T> {
         self.status.fill(0);
     }
     fn hashToIndex(&self, key: &T::Key) -> usize {
-        bucketForHash(T::keyHash(key), self.capacity())
+        T::bucket(key, self.capacity())
     }
     fn isChainHead(&self, index: usize) -> bool { self.status[index] & HEAD != 0 }
     fn getOffset(&self, index: usize) -> usize { usize::from(self.status[index] & !HEAD) }
@@ -102,7 +107,7 @@ impl<T: HopscotchEntry> HopscotchCollection<T> {
             Err(error) if error.0 == 69 => return Err(error),
             Err(_) => {
                 self.resize()?;
-                // GATK 4.7.0.0 add retries with the original bucket index.
+                let bucket = if T::REHASH_RETRY { self.hashToIndex(entry.toKey()) } else { bucket };
                 self.insert(&entry, bucket, self.entryCollides)?
             }
         };

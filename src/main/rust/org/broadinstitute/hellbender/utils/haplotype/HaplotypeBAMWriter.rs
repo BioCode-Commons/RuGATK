@@ -29,6 +29,20 @@ pub enum WriterType {
     CALLED_HAPLOTYPES_NO_READS,
 }
 
+impl WriterType {
+    pub(crate) fn from_cli(value: Option<&str>) -> HtsResult<Self> {
+        Ok(match value.unwrap_or("CALLED_HAPLOTYPES") {
+            "ALL_POSSIBLE_HAPLOTYPES" => Self::ALL_POSSIBLE_HAPLOTYPES,
+            "CALLED_HAPLOTYPES" => Self::CALLED_HAPLOTYPES,
+            "NO_HAPLOTYPES" => Self::NO_HAPLOTYPES,
+            "CALLED_HAPLOTYPES_NO_READS" => Self::CALLED_HAPLOTYPES_NO_READS,
+            v => return Err(crate::failure::Failure(1, format!(
+                "Argument bam-writer-type has a bad value: {v}. '{v}' is not a valid value for WriterType. Allowed values are Possible values: {{ALL_POSSIBLE_HAPLOTYPES, CALLED_HAPLOTYPES, NO_HAPLOTYPES, CALLED_HAPLOTYPES_NO_READS}} "
+            ))),
+        })
+    }
+}
+
 pub struct HaplotypeBAMWriter<D> {
     uniqueNameCounter: i64,
     addSpecialTag: bool,

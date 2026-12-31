@@ -2,7 +2,7 @@
 
 RuGATK is a native Rust port of [GATK 4.7.0.0](https://github.com/broadinstitute/gatk/tree/0cde69eed30339f5978cbb1ac6e5cf3662f9e1f8). The command line covers a subset of the upstream tools, inputs and options. Both launchers run the Rust engine. They accept no Java runtime options and have no Java fallback.
 
-The Linux x86-64 all-features build registers 308 of the 312 public GATK 4.7.0.0 tools. Of those, 307 accept data requests and LocalAssembler currently provides help only. Coverage varies by tool and option.
+The Linux x86-64 all-features build registers 308 of the 312 public GATK 4.7.0.0 tools. All 308 accept data requests. Coverage varies by tool and option.
 
 ## Using a Linux binary package
 
@@ -36,7 +36,7 @@ Use `./target/release/gatk --list` to see the commands registered in your build.
 - FindBreakpointEvidenceSpark supports local interval and default recruitment with native BWA on Linux x86-64. Evidence directory output remains unavailable.
 - StructuralVariationDiscoveryPipelineSpark links the native assembly stage to variant discovery, evidence annotation and VCF writing on Linux x86-64 with `bwa-index` and `gkl-bgzf`. Its optional outputs and error paths still need coverage.
 - Mutect2 supports tumor-only, paired tumor and normal, mitochondrial, and Flow calling. Available outputs include VCF, BAM, orientation counts, and Permutect data. The default Permutect downsampling can select different reads across runs. Exhaustive option coverage remains open.
-- LocalAssembler currently shows help and rejects data requests with exit code 69.
+- LocalAssembler processes paired reads in local intervals, writes GFA 2.0 and FASTA, and supports traversal and scaffold limits. The native implementation uses a deterministic traversal order modeled on GATK 4.7.0.0 running on Temurin 17 with a fixed local host mapping. Upstream uses object identity when traversing the graph. Even repeated GATK runs can select or order paths differently, so a single run may give a different set of sequences. RuGATK needs no JVM or host lookup for this ordering.
 - AnalyzeSaturationMutagenesis, PathSeqBwaSpark, PathSeqFilterSpark and PathSeqPipelineSpark remain unregistered.
 - The default `native-picard` feature includes `IlluminaBasecallsToFastq`, `IlluminaBasecallsToSam`, and `BaitDesigner` from RuPicard. Their full end-to-end behavior through RuGATK still needs validation.
 - `GenomicsDBImport` and `GenotypeGVCFs` support [selected local workspaces](GenomicsDB/README.md). `IndexFeatureFile` uses RuHTSJDK index writers for local paths and supported codecs.

@@ -105,6 +105,7 @@ pub(crate) fn validate_args(tool: &str, raw: &[String]) -> HtsResult<bool> {
 pub(crate) fn validate_caller_options(args: &ParsedArguments<'_>) -> HtsResult<()> {
     integer(args, "native-pair-hmm-threads", 4)?;
     integer(args, "sample-ploidy", 2)?;
+    if args.has("bam-writer-type") { crate::haplotype_bam_writer_native::WriterType::from_cli(args.get("bam-writer-type"))?; }
     if let Some(value) = args.get("emit-ref-confidence") {
         if !matches!(value, "NONE" | "GVCF" | "BP_RESOLUTION") { return Err(badEnum("emit-ref-confidence",value)); }
     }
@@ -177,7 +178,13 @@ fn specs(caller: FileCaller) -> Vec<Spec<'static>> {
         "linked-de-bruijn-graph", "disable-artificial-haplotype-recovery",
     ] { fields.push(Spec::new(name, "", true, false)); }
     match caller {
-        FileCaller::Ordinary => {}
+        FileCaller::Ordinary => {
+            crate::read_walker_native::sam::ReadToolOptions::assembly_writer_options(&mut fields);
+            fields.extend([
+                Spec::new("bam-output", "bamout", false, false),
+                Spec::new("bam-writer-type", "", false, false),
+            ]);
+        }
         FileCaller::Spark => crate::haplotype_caller_spark::extendArguments(&mut fields),
         #[cfg(feature = "gkl-bgzf")]
         FileCaller::Ramped => fields.extend(crate::ramped_haplotype_caller::checkpoint_specs()),
@@ -219,6 +226,7 @@ fn usage(caller: FileCaller, fields: &[Spec<'_>], hidden: bool) -> String {
             text.push_str(if field.flag { " <Boolean>" } else { " <value>" });
             if field.collection { text.push_str(" (repeatable)"); }
             match field.name {
+                "bam-writer-type" => text.push_str(" ALL_POSSIBLE_HAPLOTYPES, CALLED_HAPLOTYPES (default), NO_HAPLOTYPES, or CALLED_HAPLOTYPES_NO_READS"),
                 "recover-dangling-heads" => text.push_str(" (deprecated, recovery is enabled by default)"),
                 "off-ramp-type" => text.push_str(" NONE or PRE_ASSEMBLER_OFF"),
                 "on-ramp-type" => text.push_str(" NONE only"),
@@ -320,6 +328,9 @@ fn run_bound(caller: FileCaller, args: &ParsedArguments<'_>, fields: &[Spec<'_>]
         FileCaller::Ramped => Some(crate::ramped_haplotype_caller::bind(&args)?),
     };
     let tool_name = caller.name();
+    let bamKind = if caller == FileCaller::Ordinary {
+        Some(crate::haplotype_bam_writer_native::WriterType::from_cli(args.get("bam-writer-type"))?)
+    } else { None };
     let spark_output = caller == FileCaller::Spark;
     let deterministic = caller.deterministic();
     let verbosity = crate::logging_utils::bindVerbosity(args.get("verbosity"))?;
@@ -368,6 +379,9 @@ fn run_bound(caller: FileCaller, args: &ParsedArguments<'_>, fields: &[Spec<'_>]
     use crate::reference_input_argument_collection::ReferenceInputArgumentCollection;
     let referencePath = referenceInput.getReferenceSpecifier().expect("required reference")
         .toPath().map_err(crate::gatk_path::inputPathFailure)?;
+    let _inflater = rupicard_core::helpers::hts_records::native_inflater(
+            args.get("use-jdk-inflater") == Some("true"),
+        ).map_err(|err| crate::failure::Failure(3, err.to_string()))?;
     crate::logging_utils::withBoundVerbosity(verbosity, ||
         crate::queryname_sam::withCommandLineStartup(&args,crate::gkl_bgzf::Level::Launcher,None,|_temp| {
     let master = crate::gatk_tool_native::load_master_for_reads(&args)?;
@@ -520,6 +534,7 @@ fn run_bound(caller: FileCaller, args: &ParsedArguments<'_>, fields: &[Spec<'_>]
             crate::ramped_haplotype_caller::buildHaplotypeCallerEngine(options, &temp)
         }).transpose()?;
         let produced = (|| {
+        let written = super::bamout::withOutput(args, &header, bamKind, |mut bam| {
         #[cfg(feature = "gkl-bgzf")]
         let spark_dictionary;
         #[cfg(feature = "gkl-bgzf")]
@@ -632,7 +647,8 @@ fn run_bound(caller: FileCaller, args: &ParsedArguments<'_>, fields: &[Spec<'_>]
                             let assembled=preparation.callRegionWithEventOutput(decision,&mut region,&samples,&assemblyOptions,&mut reference,&padded,&assembler,&trimmer,&mut graphs,||Ok((vec![],vec![])),warn,eventOutput.as_mut())?;
                             let output=match assembled {
                                 AssembledRegion::Genotype(mut input)=>{
-                                    let called=input.genotypeOrdinary(&mut hmm,&callerArgs,&mut caller,&samples,&ploidy,mnp,&BTreeSet::new(),&genotypingOptions,&mut annotations,&mut warn)?;
+                                    let called=input.genotypeOrdinaryWithBam(&mut hmm,&callerArgs,&mut caller,&samples,&ploidy,mnp,&BTreeSet::new(),&genotypingOptions,&mut annotations,&mut warn,
+                                        bam.as_deref_mut().map(|writer| (writer, assemblyOptions.disableOptimizations)))?;
                                     if emit {
                                         let options=OrdinaryReferenceConfidenceOptions {sample:assumedSingleSample.expect("reference confidence requires one sample"),ploidy:init.samplePloidy,
                                             mappingQualityThreshold:mq,keepRG:args.get("keep-rg"),useSoftClippedBases:!callerArgs.dontUseSoftClippedBases,indelInformativeDepthIndelSize:indelSize};
@@ -659,10 +675,11 @@ fn run_bound(caller: FileCaller, args: &ParsedArguments<'_>, fields: &[Spec<'_>]
             let close=reference.close();
             called.and(close)
         })();
-        let close=writer.close();
+        traversal.and(writer.close())
+        });
         let events = eventOutput.map_or(Ok(()), |writer| writer.close());
         let histograms = assembler.printDebugHistograms();
-        traversal.and(close).and(events).and(histograms)
+        written.and(events).and(histograms)
         })();
         #[cfg(feature = "gkl-bgzf")]
         if let Some(engine) = ramps {

@@ -1130,7 +1130,7 @@ pub(crate) fn withParsedArguments(
                 use crate::main_program::ToolUsage;
                 // These tools discover read filters, including optional ones
                 // on reference and variant walkers, without constructing annotations.
-                if matches!(usage, Some(ToolUsage::PrintReads | ToolUsage::FastaReferenceMaker
+                if matches!(usage, Some(ToolUsage::PrintReads | ToolUsage::LocalAssembler | ToolUsage::FastaReferenceMaker
                     | ToolUsage::VariantsToTable | ToolUsage::FilterMutectCalls | ToolUsage::FindBadGenomicKmersSpark))
                 {
                     crate::config_factory_native::initializeReadConfigurations(&tokens)
@@ -1226,7 +1226,8 @@ pub(crate) fn withCommandLineStartup(
             | crate::main_program::ToolUsage::DownsampleByDuplicateSet)) => read_tool_temp(tool)?,
         #[cfg(all(feature = "bwa-index", feature = "gkl-bgzf", target_os = "linux", target_arch = "x86_64"))]
         Some(tool @ crate::main_program::ToolUsage::FilterAlignmentArtifacts) => read_tool_temp(tool)?,
-        Some(tool @ (crate::main_program::ToolUsage::GroundTruthReadsBuilder
+        Some(tool @ (crate::main_program::ToolUsage::LocalAssembler
+            | crate::main_program::ToolUsage::GroundTruthReadsBuilder
             | crate::main_program::ToolUsage::FlowPairHMMAlignReadsToHaplotypes
             | crate::main_program::ToolUsage::MergeMutect2CallsWithMC3
             | crate::main_program::ToolUsage::CompareIntervalLists

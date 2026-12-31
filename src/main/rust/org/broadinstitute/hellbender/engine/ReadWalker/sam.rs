@@ -535,6 +535,20 @@ impl ReadToolOptions {
         }));
     }
 
+    /// Preserve inherited short names on local assembly callers.
+    pub(crate) fn assembly_writer_options(fields: &mut Vec<Spec<'static>>) {
+        for spec in Self::ARGUMENTS.iter().filter(|s| matches!(s.name,
+            "create-output-variant-index" | "create-output-variant-md5" | "lenient"))
+            .chain(Self::WRITER_ARGUMENTS.iter()).chain(ARGS.iter().filter(|s|
+                s.name == "add-output-sam-program-record")) {
+            if let Some(old) = fields.iter_mut().find(|s| s.name == spec.name) {
+                old.short = spec.short;
+            } else {
+                fields.push(*spec);
+            }
+        }
+    }
+
     pub(crate) const WRITER_ARGUMENTS: &'static [Spec<'static>] = &[
         Spec::new("create-output-bam-index", "OBI", true, false),
         Spec::new("create-output-bam-md5", "OBM", true, false),
@@ -606,6 +620,12 @@ impl ReadToolOptions {
     }
 
     pub(crate) fn bind(args: &ParsedArguments<'_>) -> HtsResult<Self> {
+        Self::bind_with_defaults(args, &["WellformedReadFilter"])
+    }
+
+    pub(crate) fn bind_with_defaults(
+        args: &ParsedArguments<'_>, defaults: &'static [&'static str],
+    ) -> HtsResult<Self> {
         Self::validate_shard_limit(args)?;
         let (retries, seconds) = Self::parse_numeric(args)?;
         let intervals = ReadIntervalOptions::bind(args)?;
@@ -617,7 +637,7 @@ impl ReadToolOptions {
         }
         let filters = resolveReadFiltersWithStringency(
             args,
-            &["WellformedReadFilter"],
+            defaults,
             0,
             None,
             args.get("read-validation-stringency")
@@ -654,6 +674,20 @@ impl ReadToolOptions {
         self,
         args: &'a ParsedArguments<'_>,
         usage: ToolUsage,
+    ) -> HtsResult<ReadTraversal<'a>> {
+        self.open_with_intervals(args, usage, |intervals, _| Ok(intervals))
+    }
+
+    // Pair walkers keep the requested ranges for membership checks but query
+    // the input over padded, merged ranges using this same dictionary.
+    pub(crate) fn open_with_intervals<'a>(
+        self,
+        args: &'a ParsedArguments<'_>,
+        usage: ToolUsage,
+        transform: impl FnOnce(
+            Vec<crate::simple_interval::SimpleInterval>,
+            &ruhtsjdk::htsjdk::samtools::SAMSequenceDictionary,
+        ) -> HtsResult<Vec<crate::simple_interval::SimpleInterval>>,
     ) -> HtsResult<ReadTraversal<'a>> {
         use crate::gatk_tool_native::{initialize_reference, load_master_for_reads, InputHeaders};
         use ruhtsjdk::htsjdk::samtools::{SAMSequenceDictionary, SAMSequenceRecord};
@@ -696,6 +730,7 @@ impl ReadToolOptions {
                 .intervals
                 .resolve(args, best)
                 .inspect_err(|e| usage.print_read_interval_error_usage(args, e))?;
+            let intervals = transform(intervals, best)?;
             unmapped = useUnmapped;
             for range in intervals {
                 regions.push(

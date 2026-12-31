@@ -190,7 +190,7 @@ impl Groups {
     // Spark's HashPartitioner uses nonNegativeMod on the original
     // ShardBoundary hash. Each nonempty reduce partition then owns
     // an independent AppendOnlyMap with its own bucket traversal.
-    fn insert(&mut self, key: ShardBoundary) {
+    pub(crate) fn insert(&mut self, key: ShardBoundary) {
         let i = if self.keys.len() == 1 {
             0
         } else {

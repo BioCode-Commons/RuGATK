@@ -343,6 +343,9 @@ pub(super) fn drive<S>(
         .map_err(crate::gatk_path::inputPathFailure)?;
     let verbosity = crate::logging_utils::bindVerbosity(args.get("verbosity"))?;
     crate::logging_utils::withBoundVerbosity(verbosity, || {
+        let _inflater = rupicard_core::helpers::hts_records::native_inflater(
+            args.get("use-jdk-inflater") == Some("true"),
+        ).map_err(|err| crate::failure::Failure(3, err.to_string()))?;
         crate::queryname_sam::withCommandLineStartup(
             &args,
             crate::gkl_bgzf::Level::Launcher,

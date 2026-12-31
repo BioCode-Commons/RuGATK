@@ -188,19 +188,26 @@ impl<T: PartialEq> JavaEq for Hashed<T> {
         self.0 == x.0
     }
 }
+#[derive(Clone, Copy)]
+pub(crate) enum WalkEvent {
+    FirstCycle,
+    CompareReverse,
+}
 struct PathSet<'a> {
     data: ComparableHashMap<i32, Vec<(usize, Traversal)>>,
     count: usize,
     limit: i32,
     hash: Identity<'a>,
+    on_walk: &'a dyn Fn(WalkEvent),
 }
 impl<'a> PathSet<'a> {
-    fn new(limit: i32, hash: Identity<'a>) -> Self {
+    fn new(limit: i32, hash: Identity<'a>, on_walk: &'a dyn Fn(WalkEvent)) -> Self {
         Self {
             data: ComparableHashMap::new(),
             count: 0,
             limit,
             hash,
+            on_walk,
         }
     }
     fn code(&self, p: &[i32]) -> i32 {
@@ -210,10 +217,20 @@ impl<'a> PathSet<'a> {
     }
     fn add(&mut self, p: Traversal) -> Result<(), WalkError> {
         let rev = rc(&p);
-        if self
-            .data
-            .get(&self.code(&rev))
-            .is_some_and(|bin| bin.iter().any(|(_, v)| v == &rev))
+        // An empty HashSet has no allocated table. Java skips hashing the
+        // reverse path in that case, which preserves first-use order.
+        if self.count != 0
+            && self.data.get(&self.code(&rev)).is_some_and(|bin| {
+                bin.iter().any(|(_, v)| {
+                    if v.len() != rev.len() {
+                        return false;
+                    }
+                    // AbstractList.equals obtains an iterator over the stored
+                    // forward list when the hash and path lengths match.
+                    (self.on_walk)(WalkEvent::CompareReverse);
+                    v == &rev
+                })
+            })
         {
             return Ok(());
         }
@@ -394,6 +411,9 @@ impl Walk<'_> {
             let prev = last(&p);
             p.push(x);
             if cyclic(x) {
+                if self.extensions.is_empty() && !self.paths.is_empty() {
+                    (out.on_walk)(WalkEvent::FirstCycle);
+                }
                 let paths = self
                     .extensions
                     .entry((prev, x))
@@ -427,6 +447,11 @@ impl Walk<'_> {
             if depth >= self.graph.len().saturating_mul(2) {
                 return Err(WalkError::InvalidGraph);
             }
+            // Even an unsuccessful lookup in a populated transit map
+            // requests the orientation's identity before adding its path.
+            if !self.links.by_node.is_empty() {
+                (out.hash)(x);
+            }
             let mut head = None;
             if let Some(ts) = self.links.by_node.get(&x) {
                 for t in ts.iter().rev() {
@@ -457,6 +482,17 @@ pub fn traverseAllPaths(
     limit: i32,
     hash: Identity<'_>,
 ) -> Result<Vec<Traversal>, WalkError> {
+    traverse_with_cycles(g, order, paths, cycles, limit, hash, &|_| {})
+}
+pub(super) fn traverse_with_cycles(
+    g: &Graph,
+    order: &[i32],
+    paths: &[PathIds],
+    cycles: &HashSet<i32>,
+    limit: i32,
+    hash: Identity<'_>,
+    on_walk: &dyn Fn(WalkEvent),
+) -> Result<Vec<Traversal>, WalkError> {
     let known = |&x: &i32| g.contains_key(&canonical(x));
     validateOrder(g, order).map_err(|_| WalkError::InvalidGraph)?;
     if order.iter().any(|&x| !valid(g, x))
@@ -475,7 +511,7 @@ pub fn traverseAllPaths(
         links,
         extensions: HashMap::new(),
     };
-    let mut out = PathSet::new(limit, hash);
+    let mut out = PathSet::new(limit, hash, on_walk);
     for &x in order {
         if ctx.links.by_node.contains_key(&x) {
             continue;
@@ -507,9 +543,9 @@ pub fn traverseAllPaths(
                     ctx.traverse(vec![t.prev, x], t.next, &mut out)?;
                     ctx.traverse(vec![!t.next, !x], !t.prev, &mut out)?;
                 } else {
-                    let mut fwd = PathSet::new(limit, hash);
+                    let mut fwd = PathSet::new(limit, hash, on_walk);
                     ctx.traverse(vec![x], t.next, &mut fwd)?;
-                    let mut rev = PathSet::new(limit, hash);
+                    let mut rev = PathSet::new(limit, hash, on_walk);
                     ctx.traverse(vec![!x], !t.prev, &mut rev)?;
                     let right = fwd.paths()?;
                     for r in rev.paths()? {

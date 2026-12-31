@@ -26,6 +26,55 @@ use std::{
 };
 #[path = "ExamplePartialReadWalker.rs"]
 mod partial;
+#[path = "ExamplePostTraversalPythonExecutor.rs"]
+mod post;
+#[path = "ExampleStreamingPythonExecutor.rs"]
+mod streaming;
+
+fn example_file(a: &ParsedArguments<'_>, name: &str) -> HtsResult<String> {
+    let value = a.get(name).ok_or_else(|| {
+        crate::failure::Failure(
+            1,
+            format!("Argument {name} was missing: Argument '{name}' is required"),
+        )
+    })?;
+    let path = std::path::absolute(value).map_err(crate::variant_walker_base_native::internal)?;
+    Ok(path.to_string_lossy().into_owned())
+}
+fn check_python_environment() -> HtsResult<()> {
+    crate::script_executor::ScriptExecutor::checkIfRunningInGatkLiteDocker(concat!(
+        "It appears that you are running the GATK Lite docker image. This is a ",
+        "reduced size image which doesn't contain the necessary Python and R ",
+        "libraries for some of the tools. If you need to generate plots or run ",
+        "tools that are based on Python, please use the full GATK docker image."
+    ))
+    .map_err(|mut e| {
+        if let Some((_, message)) = e.1.split_once(": ") {
+            e.1 = message.to_owned();
+        }
+        e
+    })
+}
+// These examples construct their executor before parsing the command line.
+// Keep the outer diagnostic and the missing program's actual cause together.
+enum ExamplePython {
+    Post(crate::python_script_executor::PythonScriptExecutor),
+    Stream(Box<crate::streaming_python_script_executor::StreamingPythonScriptExecutor<Vec<u8>>>),
+}
+fn python_example(usage: ToolUsage) -> HtsResult<Option<ExamplePython>> {
+    let init = match usage {
+        ToolUsage::ExamplePostTraversalPythonExecutor => {
+            crate::python_script_executor::PythonScriptExecutor::new(true).map(ExamplePython::Post)
+        }
+        ToolUsage::ExampleStreamingPythonExecutor => {
+            crate::streaming_python_script_executor::StreamingPythonScriptExecutor::new(true)
+                .map(|s| ExamplePython::Stream(Box::new(s)))
+        }
+        _ => return Ok(None),
+    };
+    init.map(Some).map_err(|e|crate::failure::Failure(3,format!("java.lang.RuntimeException: java.lang.reflect.InvocationTargetException\nCaused by: {}",e.1)))
+}
+
 #[cfg(feature = "preview-file-tools")]
 #[path = "ExampleReadWalkerWithVariants.rs"]
 mod variants;
@@ -44,7 +93,7 @@ fn open_output(args: &ParsedArguments<'_>) -> HtsResult<Output> {
     };
     Ok(BufWriter::new(stream))
 }
-fn write_read(out: &mut Output, read: &SAMRecord, prefix: Arguments<'_>) -> HtsResult<()> {
+fn write_read(out: &mut impl Write, read: &SAMRecord, prefix: Arguments<'_>) -> HtsResult<()> {
     let (contig, start, end) = if mapped(read) {
         (
             read.getReferenceName(),
@@ -76,22 +125,7 @@ impl ExampleReadWalkerWithReference {
         })
     }
     fn apply(&mut self, read: SAMRecord) -> HtsResult<()> {
-        write_read(&mut self.output, &read, format_args!("Read"))?;
-        if let Some(reference) = &mut self.reference {
-            // A supplied reference still produces an empty context line for unmapped reads.
-            let interval = getReadInterval(&read)?;
-            let mut context = ReadReferenceContext {
-                interval: interval.as_ref(),
-                reference: Some(reference),
-            };
-            let bases = context.getBases()?;
-            self.output
-                .write_all(b"Reference Context:\n")
-                .map_err(write_error)?;
-            self.output.write_all(bases.as_ref()).map_err(write_error)?;
-            self.output.write_all(b"\n").map_err(write_error)?;
-        }
-        self.output.write_all(b"\n").map_err(write_error)
+        write_reference_read(&mut self.output, &read, self.reference.as_mut())
     }
     fn close(&mut self) -> HtsResult<()> {
         let written = self.output.flush().map_err(write_error);
@@ -132,10 +166,15 @@ fn bind(args: &ParsedArguments<'_>, early: bool) -> HtsResult<ReadToolOptions> {
 }
 pub(crate) fn run_os(tool: &str, args: &[OsString]) -> Option<ExitCode> {
     let usage = match tool {
+        "ExampleReadWalkerWithReferenceSpark" => return Some(spark::run(tool, args, false)),
+        #[cfg(feature = "preview-file-tools")]
+        "ExampleReadWalkerWithVariantsSpark" => return Some(spark::run(tool, args, true)),
         "ExampleReadWalkerWithReference" => ToolUsage::ExampleReadWalkerWithReference,
         "ExamplePartialReadWalker" => ToolUsage::ExamplePartialReadWalker,
         #[cfg(feature = "preview-file-tools")]
         "ExampleReadWalkerWithVariants" => ToolUsage::ExampleReadWalkerWithVariants,
+        "ExamplePostTraversalPythonExecutor" => ToolUsage::ExamplePostTraversalPythonExecutor,
+        "ExampleStreamingPythonExecutor" => ToolUsage::ExampleStreamingPythonExecutor,
         _ => return None,
     };
     let early = matches!(usage, ToolUsage::ExamplePartialReadWalker);
@@ -168,6 +207,16 @@ pub(crate) fn run_os(tool: &str, args: &[OsString]) -> Option<ExitCode> {
     if early {
         specs.push(Spec::new(partial::STOP_ON_READ_NAME, "", false, false));
     }
+    let post = matches!(usage, ToolUsage::ExamplePostTraversalPythonExecutor);
+    let stream = matches!(usage, ToolUsage::ExampleStreamingPythonExecutor);
+    if post {
+        let mut spec = Spec::new("pythonOutputFile", "P", false, false);
+        spec.required = true;
+        specs.push(spec);
+    }
+    if stream {
+        specs.push(Spec::new("batchSize", "", false, false));
+    }
     for spec in &mut specs {
         ReadToolOptions::preserve_flag_alias(spec);
         if matches!(spec.name, "input" | "output") {
@@ -180,6 +229,18 @@ pub(crate) fn run_os(tool: &str, args: &[OsString]) -> Option<ExitCode> {
             spec.taggable = true;
         }
     }
+    let python = match python_example(usage) {
+        Ok(x) => x,
+        Err(e) => return Some(crate::variant_walker::native::report(Err(e))),
+    };
+    if post || stream {
+        let spec = specs
+            .iter_mut()
+            .find(|s| s.name == "output")
+            .expect("read report output");
+        spec.required = true;
+        spec.taggable = false;
+    }
     Some(crate::main_program::run_named(tool, args, |argv| {
         run_cli_with_usage(
             argv,
@@ -187,11 +248,29 @@ pub(crate) fn run_os(tool: &str, args: &[OsString]) -> Option<ExitCode> {
             crate::gkl_bgzf::Level::Writer,
             Some(usage),
             |parsed| {
+                let batch_size = if stream {
+                    crate::flow_based_argument_collection_native::integerArg(
+                        parsed,
+                        "batchSize",
+                        1000,
+                    )
+                    .inspect_err(|_| usage.print_parse_error_usage())?
+                } else {
+                    0
+                };
                 bind(parsed, early)
+                    .map(|opts| (opts, batch_size))
                     .inspect_err(|e| ReadToolOptions::binding_error(parsed, usage, e))
             },
-            |parsed, _temp, opts| {
+            |parsed, _temp, (opts, batch_size)| {
                 let reads = opts.open(parsed, usage)?;
+                match python {
+                    Some(ExamplePython::Post(p)) => return post::run(parsed, reads, p),
+                    Some(ExamplePython::Stream(s)) => {
+                        return streaming::run(parsed, reads, *s, batch_size)
+                    }
+                    None => (),
+                }
                 #[cfg(feature = "preview-file-tools")]
                 if tool == "ExampleReadWalkerWithVariants" {
                     return variants::traverse(reads, parsed, _temp);
@@ -205,3 +284,30 @@ pub(crate) fn run_os(tool: &str, args: &[OsString]) -> Option<ExitCode> {
         )
     }))
 }
+
+fn write_reference_read(
+    out: &mut impl Write,
+    read: &SAMRecord,
+    reference: Option<&mut ReferenceContext>,
+) -> HtsResult<()> {
+    write_read(out, read, format_args!("Read"))?;
+    if let Some(reference) = reference {
+        // A supplied reference still produces an empty context line for unmapped reads.
+        let interval = getReadInterval(read)?;
+        let mut context = ReadReferenceContext {
+            interval: interval.as_ref(),
+            reference: Some(reference),
+        };
+        let bases = context.getBases()?;
+        out.write_all(b"Reference Context:\n")
+            .map_err(write_error)?;
+        out.write_all(bases.as_ref()).map_err(write_error)?;
+        out.write_all(b"\n").map_err(write_error)?;
+    }
+    out.write_all(b"\n").map_err(write_error)
+}
+#[path = "ExampleReadWalkerWithReferenceSpark.rs"]
+mod spark;
+#[cfg(feature = "preview-file-tools")]
+#[path = "ExampleReadWalkerWithVariantsSpark.rs"]
+mod spark_variants;

@@ -29,6 +29,7 @@ impl CommandLineArgumentValidatorMain {
             "CountReads" | "CountBases" | "FlagStat" => Validator::new(tool, |raw| {
                 crate::read_walker_native::validate_counter(tool, raw)
             }),
+            "LocalAssembler" => Validator::new(tool, crate::local_assembler::validate_args),
             "Mutect2" => Validator::new(tool, crate::mutect2::validate_args),
             "ReadsPipelineSpark" => {
                 Validator::new(tool, crate::reads_pipeline_spark::validate_args)

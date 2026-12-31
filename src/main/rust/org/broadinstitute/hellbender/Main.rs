@@ -44,6 +44,7 @@ pub(crate) fn printVersionInfo() {
 /// Pinned per-tool usage text, with hidden arguments added on request.
 #[derive(Clone, Copy)]
 pub(crate) enum ToolUsage {
+    LocalAssembler,
     SparkExample(&'static str, &'static str),
     GermlineCNV(&'static str),
     CheckReferenceCompatibility,
@@ -75,6 +76,8 @@ pub(crate) enum ToolUsage {
     SplitIntervals,
     VariantsToTable,
     ExampleReadWalkerWithReference,
+    ExamplePostTraversalPythonExecutor,
+    ExampleStreamingPythonExecutor,
     ExamplePartialReadWalker,
     CountReads,
     CountBases,
@@ -134,6 +137,7 @@ impl ToolUsage {
         match self {
             Self::SparkExample(standard, _) => standard,
             Self::GermlineCNV(text) => text,
+            Self::LocalAssembler => page("LocalAssembler", false).expect("embedded usage"),
             Self::GroundTruthReadsBuilder => include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/src/main/resources/org/broadinstitute/hellbender/tools/walkers/groundtruth/GroundTruthReadsBuilder.usage.txt"
@@ -213,6 +217,8 @@ impl ToolUsage {
                 env!("CARGO_MANIFEST_DIR"),
                 "/src/main/resources/org/broadinstitute/hellbender/tools/examples/ExampleReadWalkerWithReference.usage.txt"
             )),
+            Self::ExamplePostTraversalPythonExecutor => page("ExamplePostTraversalPythonExecutor", false).expect("embedded usage"),
+            Self::ExampleStreamingPythonExecutor => page("ExampleStreamingPythonExecutor", false).expect("embedded usage"),
             Self::ExamplePartialReadWalker => include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/src/main/resources/org/broadinstitute/hellbender/tools/examples/ExamplePartialReadWalker.usage.txt"
@@ -361,7 +367,8 @@ impl ToolUsage {
         let page = self.text();
         if !matches!(self, Self::CountReads | Self::CountBases | Self::FlagStat
             | Self::ExampleReadWalkerWithReference | Self::ExamplePartialReadWalker
-            | Self::PrintReads | Self::PrintReadsHeader | Self::GetSampleName | Self::FastaReferenceMaker
+            | Self::ExamplePostTraversalPythonExecutor | Self::ExampleStreamingPythonExecutor
+            | Self::PrintReads | Self::LocalAssembler | Self::PrintReadsHeader | Self::GetSampleName | Self::FastaReferenceMaker
             | Self::VariantsToTable)
         {
             return page.into();
@@ -542,8 +549,9 @@ impl ToolUsage {
         if matches!(self, Self::GenomicsDBImport | Self::GenotypeGVCFs
             | Self::VCFComparator | Self::CountReads | Self::CountBases
             | Self::ExampleReadWalkerWithReference | Self::ExamplePartialReadWalker
+            | Self::ExamplePostTraversalPythonExecutor | Self::ExampleStreamingPythonExecutor
             | Self::CountReadsSpark | Self::CountBasesSpark | Self::FlagStatSpark
-            | Self::FlagStat | Self::PrintReads | Self::PrintReadsHeader | Self::GetSampleName | Self::SplitReads
+            | Self::FlagStat | Self::LocalAssembler | Self::PrintReads | Self::PrintReadsHeader | Self::GetSampleName | Self::SplitReads
             | Self::CountBasesInReference | Self::CountVariants | Self::SplitIntervals | Self::VariantsToTable | Self::FilterMutectCalls
             | Self::CompareReferences | Self::CheckReferenceCompatibility | Self::FastaReferenceMaker)
             || self.file_help_operands()
@@ -889,7 +897,7 @@ fn renderToolHelp(
     use rupicard_barclay::argparser::command_line_argument_parser::{ArgumentSpec, CommandLineArgumentParser};
 
     let native_read_options = matches!(name, "CountReads" | "CountBases" | "FlagStat"
-        | "PrintReads" | "PrintReadsHeader" | "GetSampleName" | "FastaReferenceMaker");
+        | "PrintReads" | "LocalAssembler" | "PrintReadsHeader" | "GetSampleName" | "FastaReferenceMaker");
     // Reader configuration determines which filter options are registered.
     // Leave configured help to the same reader parser, so the file is read
     // once and unused annotation packages do not reject a valid request.
@@ -1030,6 +1038,30 @@ pub(crate) fn validation_known_tool(tool: &str) -> bool { usage::knownProgram(to
 #[cfg(feature = "native-picard")]
 pub(crate) fn validation_picard_tool(tool: &str) -> Option<&'static str> { usage::picardTool(tool) }
 
+/// Only inspect special flags for an unavailable command. Argument files
+/// must stay unopened, and an unknown option can consume the next token.
+fn unavailable_help(args: &[std::ffi::OsString]) -> crate::failure::HtsResult<bool> {
+    use rupicard_barclay::argparser::command_line_argument_parser::CommandLineArgumentParser;
+    if !args.iter().any(|a| matches!(a.to_str(), Some("-h" | "--h" | "-help" | "--help"))) {
+        return Ok(false);
+    }
+    let Some(raw) = args.iter().map(|a| a.to_str().map(str::to_owned)).collect::<Option<Vec<_>>>() else {
+        return Ok(false);
+    };
+    let Ok(options) = CommandLineArgumentParser::new(&[]).parseOptionSet(&raw) else {
+        return Ok(false);
+    };
+    if options.names().any(|name| !matches!(name, "help" | "showHidden")) {
+        return Ok(false);
+    }
+    let consumed = options.occurrences().map(|(_, value)| 1 + usize::from(value.is_some())).sum::<usize>();
+    if consumed != raw.len() {
+        return Ok(false);
+    }
+    checkHelpOperands(&options)?;
+    Ok(options.get("help") == Some("true"))
+}
+
 #[allow(non_snake_case)]
 pub fn mainEntry() -> ExitCode {
     // Older launchers set these two native markers. Neither selects a backend.
@@ -1093,7 +1125,15 @@ pub fn mainEntry() -> ExitCode {
         }
         let Some(entry) = TOOLS.iter().find(|info| info.name == tool) else {
             if usage::knownProgram(tool) {
+                let help = match unavailable_help(args) {
+                    Ok(help) => help,
+                    Err(error) => return crate::variant_walker::native::report(Err(error)),
+                };
                 eprintln!("{tool} is not available in the JVM-free build");
+                if help {
+                    eprintln!("{}", VERSION_LINES[0]);
+                    eprintln!("Use --list to see registered commands.");
+                }
                 return ExitCode::from(69);
             }
             let _config = match parseArgsForConfigSetup(&argv) {
@@ -1121,6 +1161,7 @@ pub fn mainEntry() -> ExitCode {
         match tool {
             #[cfg(all(feature = "bwa-index", feature = "gkl-bgzf", target_os = "linux", target_arch = "x86_64"))]
             "FilterAlignmentArtifacts" => return crate::filter_alignment_artifacts::run_os(args),
+            "LocalAssembler" => return crate::local_assembler::run_os(args),
             "FilterMutectCalls" => return crate::filter_mutect_calls_native::run_os(args),
             "AnnotateIntervals" => return crate::annotate_intervals::run_os(args),
             "PreprocessIntervals" => return crate::preprocess_intervals::run_os(args),
@@ -1460,7 +1501,7 @@ mod usage {
         program!("HaplotypeCaller", ShortVariantDiscoveryProgramGroup, Stable, "Call germline SNPs and indels via local re-assembly of haplotypes"),
         program!("HaplotypeCallerSpark", ShortVariantDiscoveryProgramGroup, Beta, "HaplotypeCaller on Spark"),
         program!("ReadsPipelineSpark", ShortVariantDiscoveryProgramGroup, Beta, "Runs BWA (if specified), MarkDuplicates, BQSR, and HaplotypeCaller on unaligned or aligned reads to generate a VCF."),
-        program!("LocalAssembler", CoverageAnalysisProgramGroup, Beta, "Local assembler for SVs", help_only = Some("Buffered output is implemented. The graph traversal and scaffold writers are unavailable.")),
+        program!("LocalAssembler", CoverageAnalysisProgramGroup, Beta, "Local assembler for SVs"),
         program!("Mutect2", ShortVariantDiscoveryProgramGroup, Stable, "Call somatic SNVs and indels via local assembly of haplotypes"),
         program!("RampedHaplotypeCaller", ShortVariantDiscoveryProgramGroup, Experimental, "Call germline SNPs and indels via local re-assembly of haplotypes (ramped version)", help_only = NEEDS_BGZF),
         program!("StructuralVariationDiscoveryPipelineSpark", StructuralVariantDiscoveryProgramGroup, Beta, "Runs the structural variation discovery workflow on a single sample", help_only = if NEEDS_SV_ASSEMBLY.is_some() { NEEDS_SV_ASSEMBLY } else { NEEDS_BGZF }),
@@ -1704,18 +1745,14 @@ mod usage {
             "PathSeqPipelineSpark",
             #[cfg(not(feature = "gkl-bgzf"))]
             "ReblockGVCF",
-            "ExampleAssemblyRegionWalker",
-            "ExampleAssemblyRegionWalkerSpark",
             #[cfg(not(feature = "preview-file-tools"))]
             "ExampleFeatureWalker",
             #[cfg(not(feature = "preview-file-tools"))]
             "ExampleIntervalWalker",
-            "ExamplePostTraversalPythonExecutor",
-            "ExampleReadWalkerWithReferenceSpark",
             #[cfg(not(feature = "preview-file-tools"))]
             "ExampleReadWalkerWithVariants",
+            #[cfg(not(feature = "preview-file-tools"))]
             "ExampleReadWalkerWithVariantsSpark",
-            "ExampleStreamingPythonExecutor",
             #[cfg(not(feature = "preview-file-tools"))]
             "ExampleTwoPassVariantWalker",
             #[cfg(not(feature = "preview-file-tools"))]
@@ -1724,6 +1761,7 @@ mod usage {
             "ExampleVariantWalkerSpark",
         ];
         KNOWN_GATK_PROGRAMS.contains(&name)
+            || matches!(name, "ExampleAssemblyRegionWalker" | "ExampleAssemblyRegionWalkerSpark")
             || UNAVAILABLE.contains(&name)
             || PROGRAMS.iter().any(|program| program.name == name)
     }
@@ -1829,7 +1867,11 @@ mod partial_entry_tests {
     use super::usage::{component_request, names, printUsage, TOOLS};
     use std::ffi::OsString;
 
-    const PARTIAL: [&str; 1] = ["LocalAssembler"];
+    #[test]
+    fn local_assembler_has_a_single_data_route() {
+        assert_eq!(names().filter(|name| *name == "LocalAssembler").count(), 1);
+        assert!(TOOLS.iter().find(|t| t.name == "LocalAssembler").unwrap().help_only.is_none());
+    }
 
     #[test]
     fn assembly_dispatch_requires_native_index_support(){
@@ -1848,7 +1890,7 @@ mod partial_entry_tests {
         let mut output = Vec::new();
         printUsage(&mut output);
         let usage = String::from_utf8(output).unwrap();
-        for name in PARTIAL {
+        for name in TOOLS.iter().filter(|t| t.help_only.is_some()).map(|t| t.name) {
             assert_eq!(names().filter(|n| *n == name).count(), 1);
             assert!(usage.lines().any(|line| line.contains(name) && line.contains("(HELP ONLY)")));
             let item = TOOLS.iter().find(|x| x.name == name).unwrap();

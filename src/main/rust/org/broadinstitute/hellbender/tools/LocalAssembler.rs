@@ -1,4 +1,21 @@
-//! Buffered output and oriented graph operations for LocalAssembler.
+//! Human structural variant assembly over local genomic intervals.
+#[path = "LocalAssembler/identity.rs"]
+mod identity;
+#[path = "LocalAssembler/assembly.rs"]
+mod assembly;
+#[path = "LocalAssembler/paths.rs"]
+mod paths;
+#[path = "LocalAssembler/reads.rs"]
+mod reads;
+#[path = "LocalAssembler/cli.rs"]
+mod cli;
+pub(crate) use cli::{run_os, validate_args};
+
+struct Read {
+    bases: Vec<u8>,
+    quals: Vec<u8>,
+}
+
 use crate::{failure::Failure, gatk_path::GATKPath, user_exception::UserException};
 use rupicard_jdk::java::lang::j_str::JStr;
 use rupicard_zlib::gzip::GzipWriter;

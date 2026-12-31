@@ -110,6 +110,32 @@ impl HaplotypeCallerGenotypingEngine<'_, IndependentSampleGenotypesModel> {
         annotations: &mut CallAnnotations<'_>,
         warn: &mut impl FnMut(&str),
     ) -> HtsResult<CalledHaplotypes<'h>> {
+        self.assignOrdinaryGenotypeLikelihoodsWithBam(
+            haplotypes, readLikelihoods, reads, perSampleFilteredReadList, samples, ploidyModel,
+            reference, refLoc, activeRegionWindow, givenAlleles, suspiciousLocations,
+            options, annotations, warn, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn assignOrdinaryGenotypeLikelihoodsWithBam<'h, R: std::borrow::Borrow<SAMRecord>>(
+        &mut self,
+        haplotypes: &[MappedHaplotype<'h>],
+        readLikelihoods: &mut [SampleEvidenceLikelihoods],
+        reads: &[&[R]],
+        perSampleFilteredReadList: &[&[usize]],
+        samples: &dyn SampleList,
+        ploidyModel: &dyn PloidyModel,
+        reference: &[u8],
+        refLoc: &SimpleInterval,
+        activeRegionWindow: &SimpleInterval,
+        givenAlleles: &[Event],
+        suspiciousLocations: &BTreeSet<i32>,
+        options: &OrdinaryGenotypingOptions,
+        annotations: &mut CallAnnotations<'_>,
+        warn: &mut impl FnMut(&str),
+        mut bamReads: Option<&mut [&mut [SAMRecord]]>,
+    ) -> HtsResult<CalledHaplotypes<'h>> {
         if haplotypes.is_empty() {
             return Err(invalid("haplotypes input should be non-empty and non-null"));
         }
@@ -197,6 +223,13 @@ impl HaplotypeCallerGenotypingEngine<'_, IndependentSampleGenotypesModel> {
                 likelihoods: BorrowedReadLikelihoods { alleles: &alleles, matrices: &matrices },
                 sampleNames: &sampleNames, reads: &readSlices, isNaturalLog: false,
             };
+            // XA uses the original call before annotateCalledEvent consumes it.
+            // Only the private BAM copies are modified.
+            if let Some(records) = bamReads.as_deref_mut() {
+                crate::assembly_based_caller_utils_native::annotateReadLikelihoodsWithSupportedAlleles(
+                    &call, &alleles, &projected, records, false,
+                )?;
+            }
             calls.push(annotations.annotateCalledEvent(
                 call, &evidence, reference, refLoc, loc, &event.mergedVC,
                 event.mergedAllelesListSizeBeforePossibleTrimming, suspiciousLocations.contains(&loc),

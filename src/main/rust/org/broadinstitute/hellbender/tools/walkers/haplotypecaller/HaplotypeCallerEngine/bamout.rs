@@ -67,3 +67,31 @@ pub fn writeBamOutput<D: HaplotypeReadSink>(
         Some(regionForGenotyping),
     )
 }
+
+pub(super) type FileWriter = HaplotypeBAMWriter<crate::sam_file_destination_native::SAMFileDestination>;
+
+/// Open once per invocation and finish the sorted BAM even on a VCF error.
+pub(super) fn withOutput(
+    args: &rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments<'_>,
+    header: &ruhtsjdk::htsjdk::samtools::SAMFileHeader,
+    kind: Option<crate::haplotype_bam_writer_native::WriterType>,
+    run: impl FnOnce(Option<&mut FileWriter>) -> HtsResult<()>,
+) -> HtsResult<()> {
+    use crate::variant_walker_base_native::enabled;
+    use ruhtsjdk::htsjdk::io::{HtsPath, IOPath};
+    let Some(kind) = kind else { return run(None); };
+    let Some(name) = args.get("bam-output").filter(|v| *v != "null") else {
+        return run(None);
+    };
+    let path = HtsPath::new(name).map_err(crate::variant_walker::native::user)?;
+    let mut writer = FileWriter::new(
+        kind,
+        path.toPath().map_err(crate::gatk_path::inputPathFailure)?,
+        enabled(args, "create-output-bam-index",
+            crate::config_factory_native::getGATKConfig().is_none_or(|c| c.createOutputBamIndex())),
+        enabled(args, "create-output-bam-md5", false),
+        header,
+    )?;
+    let result = run(Some(&mut writer));
+    result.and(writer.close())
+}

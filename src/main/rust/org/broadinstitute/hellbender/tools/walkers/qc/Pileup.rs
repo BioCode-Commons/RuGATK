@@ -39,6 +39,34 @@ impl Pileup {
         Ok(())
     }
 
+    // ReadPileup converts each complete byte array to a String. Decode
+    // after collecting the field so a multibyte sequence can span reads.
+    fn appendTextField(line: &mut Vec<u8>, bytes: impl Iterator<Item = u8>) {
+        let start = line.len();
+        line.extend(bytes);
+        let mut pending = &line[start..];
+        let mut decoded = Vec::new();
+        while let Err(error) = std::str::from_utf8(pending) {
+            let (valid, bad) = pending.split_at(error.valid_up_to());
+            decoded.extend_from_slice(valid);
+            decoded.extend_from_slice("\u{fffd}".as_bytes());
+            // The JDK treats a UTF-8 encoded surrogate, including a
+            // truncated prefix, as one malformed unit. Rust rejects the
+            // leading ED separately. Other errors use Rust's unit length.
+            let skip = match bad {
+                [0xed, 0xa0..=0xbf, 0x80..=0xbf, ..] => 3,
+                [0xed, 0xa0..=0xbf, ..] => 2,
+                _ => error.error_len().unwrap_or(bad.len()),
+            };
+            pending = &bad[skip..];
+        }
+        if !decoded.is_empty() {
+            decoded.extend_from_slice(pending);
+            line.truncate(start);
+            line.extend_from_slice(&decoded);
+        }
+    }
+
     fn insertLengthOutput(line: &mut Vec<u8>, rows: &[PileupElement]) -> io::Result<()> {
         for (i, p) in rows.iter().filter(|p| !p.deletion).enumerate() {
             if i != 0 {
@@ -72,6 +100,7 @@ impl Pileup {
 }
 
 impl LocusWalker for Pileup {
+    const VALIDATE_SAMPLE_MEMBERSHIP: bool = true;
     const ARGUMENTS: &'static [Spec<'static>] = &[
         Spec::new("show-verbose", "verbose", true, false),
         Spec::new("metadata", "metadata", false, true).taggable(),
@@ -138,9 +167,10 @@ impl LocusWalker for Pileup {
             char::from(context.getReferenceContext().unwrap_or(b'N'))
         )
         .map_err(writerError)?;
-        line.extend(rows.iter().filter(|p| !p.deletion).map(|p| p.base));
+        Self::appendTextField(line, rows.iter().filter(|p| !p.deletion).map(|p| p.base));
         line.push(b' ');
-        line.extend(
+        Self::appendTextField(
+            line,
             rows.iter()
                 .filter(|p| !p.deletion)
                 .map(|p| p.quality.wrapping_add(33)),

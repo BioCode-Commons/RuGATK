@@ -73,6 +73,7 @@ fn execute(args: &[impl AsRef<OsStr>]) -> HtsResult<()> {
             collection.argument(name, value)?;
         }
     }
+    crate::command_line_program_native::checkCommandLineHeader(&parsed)?;
     withVerbosity(parsed.get("verbosity"), || {
         checkTempDir(scalarGATKPath(&parsed, "tmp-dir"))?;
         let mut tool = CountVariants::default();

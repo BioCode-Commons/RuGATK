@@ -12,7 +12,7 @@ use crate::{
     queryname_sam::exception,
     sample_db::SampleDB,
     variant_filter_library::ALLOW_ALL_VARIANTS,
-    variant_filtration::{initializeSiteExpressions, expressionError},
+    variant_filtration::{expressionError, FilterExpression, Predicate},
     variant_ids_variant_filter::VariantIDsVariantFilter,
     variant_types_variant_filter::VariantTypesVariantFilter,
     variant_walker::native::user,
@@ -25,7 +25,7 @@ use ruhtsjdk::htsjdk::{
     variant::{
         variantcontext::{
             writer::VariantContextWriter, Allele, Genotype, GenotypeBuilder, GenotypesContext,
-            JexlMissingValueTreatment, JexlVCMatchExp, VariantAttribute as Value,
+            JexlMissingValueTreatment, VariantAttribute as Value,
             VariantContext as VC, VariantContextBuilder as Builder, VariantContextUtils, VariantType,
         },
         vcf::{
@@ -307,12 +307,12 @@ fn createVCFHeaderLineList(args: &ParsedArguments, header: &VCFHeader) -> HtsRes
     Ok(lines)
 }
 
-struct SelectVariants {
+struct SelectVariants<'a> {
     samples: Vec<String>,
     noSamplesSpecified: bool,
     variantFilter: CountingVariantFilter,
-    infoJexls: Vec<JexlVCMatchExp>,
-    genotypeJexls: Vec<JexlVCMatchExp>,
+    infoJexls: Vec<FilterExpression<'a>>,
+    genotypeJexls: Vec<FilterExpression<'a>>,
     applyJexlFiltersBeforeFilteringGenotypes: bool,
     invertSelect: bool,
     mv: Option<MendelianViolation>,
@@ -345,9 +345,9 @@ struct SelectVariants {
     concordance: Option<FeatureDataSource>,
 }
 
-impl SelectVariants {
+impl<'a> SelectVariants<'a> {
     fn onTraversalStart(
-        args: &ParsedArguments,
+        args: &'a ParsedArguments,
         input: &VCFHeader,
         context: Option<crate::reference_context_native::ReferenceContext>,
         discordance: Option<FeatureDataSource>,
@@ -367,12 +367,10 @@ impl SelectVariants {
         let mut lines = createVCFHeaderLineList(args, input)?;
         let expressions = args.values("select");
         let selectNames = (0..expressions.len()).map(|i| format!("select-{i}")).collect::<Vec<_>>();
-        let infoJexls = initializeSiteExpressions(&selectNames, expressions)?;
+        let infoJexls = FilterExpression::compile(&selectNames, expressions, false)?;
         let genotypes = args.values("select-genotype-expressions");
         let genotypeNames = (0..genotypes.len()).map(|i| format!("genotype-select-{i}")).collect::<Vec<_>>();
-        let genotypeJexls = VariantContextUtils::initializeMatchExpsFromLists(
-            &genotypeNames, genotypes,
-        ).map_err(expressionError)?;
+        let genotypeJexls = FilterExpression::compile(&genotypeNames, genotypes, true)?;
         let (samples, noSamplesSpecified) = createSampleNameInclusionList(args, input)?;
         let selectedTypes = createSampleTypeInclusionList(args)?;
         let threshold = number(args, "mendelian-violation-qual-threshold", 0.)?;
@@ -531,7 +529,11 @@ impl SelectVariants {
     }
     fn passesJexlFilters(&self, vc: &VC) -> HtsResult<bool> {
         if self.infoJexls.is_empty() && self.genotypeJexls.is_empty() { return Ok(true); }
-        let matches = |exp: &JexlVCMatchExp, g| {
+        let matches = |exp: &FilterExpression<'_>, g| {
+            let exp = match &exp.predicate {
+                Predicate::Numeric(exp) => exp,
+                Predicate::Record(expr) => return Ok(expr.evaluate(vc, g)?.unwrap_or(false)),
+            };
             VariantContextUtils::matchRecord(vc, g, exp, JexlMissingValueTreatment::TREAT_AS_MISMATCH)
                 .map(|b| b != self.invertSelect).map_err(|e| {
                     if matches!(e, ruhtsjdk::htsjdk::variant::variantcontext::ExpressionError::UnsupportedValue { field: "INFO" }) {

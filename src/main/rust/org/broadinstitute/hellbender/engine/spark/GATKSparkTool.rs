@@ -546,7 +546,6 @@ fn execute(tool: &str, argv: &[impl AsRef<OsStr>], reads_pipeline: bool, validat
         Spec::new("bam-partition-size", "", false, false),
         Spec::new("use-nio", "", true, false),
     ]);
-    #[cfg(feature = "htsjdk-libdeflate")]
     if writesReads {
         specs.push(Spec::new("use-jdk-deflater", "jdk-deflater", true, false));
     }
@@ -612,6 +611,15 @@ fn execute(tool: &str, argv: &[impl AsRef<OsStr>], reads_pipeline: bool, validat
             "Generating a chart file requires R, which is not available in the GATK Lite Docker image."
         ).map_err(crate::r_script_executor::RScriptExecutor::messageOnly)?;
     }
+    // Apply the same inflater policy while reading headers and records,
+    // then restore the embedding application's configuration.
+    let _inflater = if writesReads {
+        Some(rupicard_core::helpers::hts_records::native_inflater(
+            args.get("use-jdk-inflater") == Some("true"),
+        ).map_err(|error| Failure(3, error.to_string()))?)
+    } else {
+        None
+    };
     let program = crate::spark_command_line_program::SparkCommandLineProgram::new(tool, &args);
     let run = || program.doWorkWithProperties(&args, |properties| {
         if writesReads {

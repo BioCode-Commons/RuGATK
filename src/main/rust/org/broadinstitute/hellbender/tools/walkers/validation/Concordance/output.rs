@@ -272,6 +272,7 @@ impl Output {
         truth: &str,
         eval: &str,
         intervals: &[&str],
+        reference: Option<&str>,
     ) {
         if !self.requested() || !self.enabled("add-output-vcf-command-line", true) {
             return;
@@ -296,6 +297,9 @@ impl Output {
         append(&mut command, "evaluation", eval);
         for i in intervals {
             append(&mut command, "intervals", i);
+        }
+        if let Some(path) = reference {
+            append(&mut command, "reference", path);
         }
         self.command = Some(appendWalkerArguments(command, args, &mut self.parameters));
     }

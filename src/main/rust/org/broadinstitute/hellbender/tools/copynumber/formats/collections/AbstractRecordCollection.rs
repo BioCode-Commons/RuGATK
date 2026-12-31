@@ -85,6 +85,10 @@ pub(crate) fn readNumberedRecords<T>(
     required: &[&str],
     decode: impl Fn(&[&str], &[usize], i32) -> HtsResult<T>,
 ) -> HtsResult<(SAMFileHeader, Option<SimpleSampleMetadata>, Vec<T>)> {
+    // RecordCollectionReader first parses the table, including SAM
+    // comments. A quoted field can continue across physical header lines.
+    // Decode the SAM metadata separately, as RecordCollectionReader.getHeader does.
+    let mut table = TableReader::withCommentPrefix(path, '@')?;
     let mut reader = BufferedLineReader::new(IOUtil::openFileForReading(path).map_err(user)?);
     let header = SAMTextHeaderCodec::new()
         .decode(&mut reader, path.to_str())
@@ -92,9 +96,6 @@ pub(crate) fn readNumberedRecords<T>(
     let sample = sampleRequired
         .then(|| SimpleSampleMetadata::fromHeader(&header))
         .transpose()?;
-    // The header decoder has consumed the leading SAM records. Continue
-    // from its buffered stream for quoted fields and embedded newlines.
-    let mut table = TableReader::fromBufferedReader(Some(path), reader, '@')?;
     let indices = table.mandatoryColumnIndices(required)?;
     let mut records = Vec::new();
     while let Some(record) = table.readRecord(|line| {

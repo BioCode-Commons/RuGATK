@@ -1,5 +1,4 @@
-// Unlike the multiplexed readers, this worker receives just the tool's
-// arguments. Preserve the OS strings through argument-file processing.
+//! Use the same argument decoding as the native command dispatcher.
 fn main() -> std::process::ExitCode {
-    gatk_rs::index_feature_file::worker_os(&std::env::args_os().skip(1).collect::<Vec<_>>())
+    gatk_rs::index_feature_file::worker_os(&gatk_rs::main_program::command_line_arguments().collect::<Vec<_>>())
 }

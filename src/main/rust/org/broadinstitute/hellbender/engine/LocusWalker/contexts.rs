@@ -27,6 +27,7 @@ pub(crate) trait LocusWalker: Sized {
     const OUTPUT_LEVEL: crate::gkl_bgzf::Level = crate::gkl_bgzf::Level::Writer;
     const REQUIRES_INTERVALS: bool = false;
     const NEEDS_READ_GROUPS: bool = false;
+    const VALIDATE_SAMPLE_MEMBERSHIP: bool = false;
     const REJECT_UNMAPPED: bool = false;
     const USE_PILEUP_CACHE: bool = false;
     const EMIT_EMPTY_LOCI: bool = false;
@@ -99,6 +100,9 @@ pub(crate) trait LocusWalker: Sized {
                 )));
             }
             let mut contexts = builder.build::<Self>(args, source.getHeader(), reference)?;
+            if Self::VALIDATE_SAMPLE_MEMBERSHIP {
+                contexts.validateSampleMembership();
+            }
             if depth > 0 {
                 let manager = crate::read_state_manager_native::ReadStateManager::new(
                     contexts.sampleCount(), depth,

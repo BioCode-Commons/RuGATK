@@ -2,7 +2,7 @@
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let mut argv = std::env::args_os().skip(1);
+    let mut argv = gatk_rs::main_program::command_line_arguments();
     let Some(tool) = argv.next() else {
         return ExitCode::FAILURE;
     };

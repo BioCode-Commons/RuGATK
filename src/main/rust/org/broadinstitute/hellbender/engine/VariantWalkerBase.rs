@@ -483,11 +483,13 @@ impl VariantWalkerBase {
                     return Err(user(format!("Couldn't read file {}. Error was: It doesn't exist.", input.getURI()))),
                 IntervalAccess::Query => {}
             }
+            crate::feature_manager_native::checkDrivingVariantCodec(path, input.getURIString())?;
             Box::new(VCFFileReader::withRequirement(path, false).map_err(|e| reader_error(path, e))?)
         };
         let indexed = reader.isQueryable().map_err(user)?;
         checkIndex(name, drivingName.or(tag), indexed)?;
-        let mut variantDictionary = reader.getHeader().getSequenceDictionary().map_err(user)?;
+        let mut variantDictionary =
+            crate::variant_walker::native::drivingSequenceDictionary(reader.getHeader())?;
         if let Some(path) = path.filter(|_| indexed && variantDictionary.as_ref().is_none_or(|d| d.getSequences().is_empty())) {
             variantDictionary = crate::index_utils_native::createSequenceDictionaryFromFeatureIndex(
                 path, input.getURIString(),
@@ -731,6 +733,10 @@ impl VariantWalkerBase {
                 preTransformer.apply(&mut vc)?;
                 if filter.test(&vc) {
                     postTransformer.apply(&mut vc)?;
+                    // The original walker constructs a one-based SimpleInterval
+                    // for each transformed record delivered to the tool.
+                    SimpleInterval::validatePositions(Some(vc.getContig()), vc.getStart(), vc.getEnd())
+                        .map_err(|e| Failure(3, e.to_string()))?;
                     apply(vc)?;
                 }
             }

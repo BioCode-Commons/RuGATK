@@ -30,7 +30,10 @@ use ruhtsjdk::htsjdk::variant::{
 use rupicard_barclay::argparser::command_line_argument_parser::{
     ArgumentSpec as Spec, ParsedArguments,
 };
-use rupicard_jdk::java::lang::{double, j_str::JStr};
+use rupicard_jdk::java::{
+    lang::{double, j_str::JStr},
+    util::formatter::DoubleFormat,
+};
 use std::{ffi::OsStr, process::ExitCode};
 
 const LOW_VQSLOD: &str = "LOW_VQSLOD";
@@ -132,6 +135,16 @@ impl ApplyVQSR<'_> {
             let path=args.get("tranches-file").ok_or_else(||exception("java.lang.NullPointerException",
                 "Cannot invoke \"org.broadinstitute.hellbender.engine.GATKPath.toPath()\" because \"f\" is null"))?;
             self.tranches = readTranches(path)?;
+            // Java eagerly formats the log message for every tranche, including
+            // discarded rows. Only the name can contain '%'. The closing ']'
+            // of TruthSensitivityTranche.toString matters for a trailing '%'.
+            for entry in &self.tranches {
+                if entry.name.contains('%') {
+                    DoubleFormat::parse(&format!("{}]", entry.name))
+                        .and_then(|pattern| pattern.validate_no_arguments())
+                        .map_err(|e| exception(e.class, e.message))?;
+                }
+            }
             self.tranches
                 .retain(|t| t.tranche.targetTruthSensitivity >= ts);
             self.tranches.reverse();

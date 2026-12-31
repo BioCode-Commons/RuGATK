@@ -48,6 +48,7 @@ mod read_strand;
 mod read_tag;
 #[path = "JexlExpressionReadTagValueFilter.rs"]
 mod jexl_read_tag;
+pub(crate) use jexl_read_tag::RecordExpression;
 #[path = "SampleReadFilter.rs"]
 mod sample;
 #[path = "SoftClippedReadFilter.rs"]

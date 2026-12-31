@@ -31,6 +31,42 @@ pub(crate) fn with_compression<T>(mode: Level, use_jdk: bool, body: impl FnOnce(
     body()
 }
 
+/// Spark writes the BAM header and records in separate streams. Select one
+/// encoder for both so their virtual offsets refer to the actual BGZF blocks.
+/// HTSJDK 5's default deflater uses raw libdeflate when GKL is not selected.
+pub(crate) fn with_spark_compression<T>(use_jdk: bool, body: impl FnOnce() -> T) -> T {
+    use ruhtsjdk::htsjdk::samtools::util::{zip::LibdeflateDeflater, BlockCompressedOutputStream};
+    use std::{cell::RefCell, io};
+
+    #[cfg(any(
+        feature = "gkl-bgzf",
+        all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")
+    ))]
+    if !use_jdk && native::installed() {
+        // A present library must still pass the pinned release check.
+        return native::with_encoder::<false, _>(Level::Launcher, body);
+    }
+
+    fn encode(_: i32, src: &[u8], dst: &mut [u8]) -> io::Result<usize> {
+        thread_local! {
+            static CODEC: RefCell<Option<LibdeflateDeflater>> = const { RefCell::new(None) };
+        }
+        CODEC.with_borrow_mut(|slot| {
+            let encoder = match slot {
+                Some(encoder) => encoder,
+                None => slot.insert(
+                    LibdeflateDeflater::new(SAMJDK_COMPRESSION_LEVEL, true)
+                        .map_err(io::Error::other)?,
+                ),
+            };
+            encoder.reset();
+            encoder.finish();
+            encoder.deflate(src, dst)
+        })
+    }
+    BlockCompressedOutputStream::withScopedBgzfEncoder(encode, body)
+}
+
 /// Mirror the upstream fallback when the temporary path is not a directory.
 /// The Rust zlib port preserves the writer's BGZF boundary in this case.
 pub(crate) fn with_temp_path<T>(

@@ -1214,6 +1214,7 @@ pub(crate) fn withCommandLineStartup(
     usage: Option<crate::main_program::ToolUsage>,
     execute: impl FnOnce(Option<&Path>) -> HtsResult<()>,
 ) -> HtsResult<()> {
+    crate::command_line_program_native::checkCommandLineHeader(parsed)?;
     let read_tool_temp = |tool| crate::command_line_program_native::checkedReadToolTempPath(
         scalarGATKPath(parsed, "tmp-dir"), tool, parsed.get("verbosity"),
     );

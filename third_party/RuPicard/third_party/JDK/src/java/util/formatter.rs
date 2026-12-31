@@ -1,4 +1,5 @@
-//! Java 17 US-locale Formatter for one boxed Double.
+//! Java 17 US-locale Formatter for one boxed Double, with validation
+//! of String and Double argument types without rendering.
 //! Validate the format before substituting any arguments. Conversion failures
 //! occur in argument order, after syntax and flag validation.
 use crate::java::lang::double;
@@ -25,6 +26,13 @@ pub struct DoubleFormat<'a> {
 enum Part<'a> {
     Text(&'a str),
     Field(Field<'a>),
+}
+
+#[derive(Clone, Copy)]
+enum Operation {
+    RenderDouble(f64),
+    CheckDouble,
+    CheckString,
 }
 
 #[derive(Debug)]
@@ -255,6 +263,23 @@ impl<'a> Field<'a> {
 }
 
 impl<'a> DoubleFormat<'a> {
+    /// Check String.format(pattern) with no arguments, without allocating
+    /// the formatted text. Only %% and %n consume no argument.
+    pub fn validate_no_arguments(&self) -> Result<()> {
+        for part in &self.parts {
+            if let Part::Field(field) = part {
+                if field.date.is_some() || !matches!(field.conversion, '%' | 'n') {
+                    fail!(
+                        "MissingFormatArgumentException",
+                        "Format specifier '{}'",
+                        field.specifier()
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn parse(mut pattern: &'a str) -> Result<Self> {
         let mut parts = Vec::new();
         while let Some((text, after)) = pattern.split_once('%') {
@@ -271,16 +296,39 @@ impl<'a> DoubleFormat<'a> {
     }
 
     pub fn format(&self, value: f64) -> Result<String> {
+        self.process(Operation::RenderDouble(value))
+    }
+
+    /// Validate argument references and conversions without allocating output
+    /// proportional to an input format's requested width or precision.
+    pub fn validate_double_argument(&self) -> Result<()> {
+        self.process(Operation::CheckDouble).map(drop)
+    }
+
+    pub fn validate_string_argument(&self) -> Result<()> {
+        self.process(Operation::CheckString).map(drop)
+    }
+
+    fn process(&self, op: Operation) -> Result<String> {
+        let render = matches!(op, Operation::RenderDouble(_));
         let mut previous = false;
         let mut implicit = false;
         let mut out = String::new();
         for part in &self.parts {
             match part {
-                Part::Text(s) => out.push_str(s),
+                Part::Text(s) => {
+                    if render {
+                        out.push_str(s);
+                    }
+                }
                 Part::Field(field) => {
                     if field.date.is_none() && matches!(field.conversion, '%' | 'n') {
-                        field
-                            .write_text(&mut out, if field.conversion == '%' { "%" } else { "\n" });
+                        if render {
+                            field.write_text(
+                                &mut out,
+                                if field.conversion == '%' { "%" } else { "\n" },
+                            );
+                        }
                         continue;
                     }
                     let available = if field.has('<') {
@@ -298,7 +346,10 @@ impl<'a> DoubleFormat<'a> {
                         );
                     }
                     previous = true;
-                    field.write_double(&mut out, value)?;
+                    field.check_argument(op)?;
+                    if let Operation::RenderDouble(value) = op {
+                        field.write_double(&mut out, value);
+                    }
                 }
             }
         }
@@ -326,9 +377,13 @@ impl Field<'_> {
             pad(out, ' ', width);
         }
     }
-    fn write_double(&self, out: &mut String, value: f64) -> Result<()> {
+    fn check_argument(&self, op: Operation) -> Result<()> {
         let c = self.conversion.to_ascii_lowercase();
-        if self.date.is_some() || matches!(c, 'd' | 'x' | 'o' | 'c') {
+        let (class, compatible) = match op {
+            Operation::CheckString => ("String", matches!(c, 's' | 'b' | 'h')),
+            _ => ("Double", !matches!(c, 'd' | 'x' | 'o' | 'c')),
+        };
+        if self.date.is_some() || !compatible {
             let conversion = if self.date.is_some() {
                 self.conversion
             } else {
@@ -336,12 +391,18 @@ impl Field<'_> {
             };
             fail!(
                 "IllegalFormatConversionException",
-                "{conversion} != java.lang.Double"
+                "{conversion} != java.lang.{class}"
             );
         }
+        if c == 's' {
+            self.reject("#")?;
+        }
+        Ok(())
+    }
+    fn write_double(&self, out: &mut String, value: f64) {
+        let c = self.conversion.to_ascii_lowercase();
         match c {
             's' => {
-                self.reject("#")?;
                 self.write_text(out, &double::toString(value));
             }
             'b' => self.write_text(out, "true"),
@@ -356,7 +417,6 @@ impl Field<'_> {
             }
             _ => self.write_number(out, value, c),
         }
-        Ok(())
     }
     fn write_number(&self, out: &mut String, value: f64, c: char) {
         let upper = self.conversion.is_ascii_uppercase();

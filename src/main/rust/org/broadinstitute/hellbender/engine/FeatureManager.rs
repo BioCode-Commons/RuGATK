@@ -83,6 +83,19 @@ pub(crate) fn checkFeatureInput(
     Ok(())
 }
 
+/// Driving VCF inputs must pass codec discovery before a VCF reader
+/// is selected. In particular its permissive header parser is not a probe.
+/// Binary input keeps its own decoder and validation.
+pub(crate) fn checkDrivingVariantCodec(path: &std::path::Path, uri: &str) -> HtsResult<()> {
+    use ruhtsjdk::htsjdk::variant::vcf::VCFFileReader;
+    if path.is_file() && !VCFFileReader::isBCF(path)
+        && !VCFCodec::new().canDecode(uri) && !VCF3Codec::new().canDecode(uri)
+    {
+        return Err(user(format!("Cannot read {uri} because no suitable codecs found")));
+    }
+    Ok(())
+}
+
 pub(crate) fn getCodecForFile(uri: &str) -> HtsResult<Codec> {
     let mut choices = Vec::new();
     macro_rules! consider {

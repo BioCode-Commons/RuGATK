@@ -152,18 +152,29 @@ impl Concordance {
 
 fn execute(args: &[impl AsRef<OsStr>]) -> HtsResult<()> {
     let (mut truth, mut eval, mut summary, mut filters) = (None, None, None, None);
+    let mut reference = None;
     let mut output = output::Output::default();
     let intervals = arguments(args, |name, value| match name {
         "truth" => set_once(&mut truth, name, value),
         "eval" | "evaluation" => set_once(&mut eval, name, value),
         "S" | "summary" => set_once(&mut summary, name, value),
         "filter-analysis" => set_once(&mut filters, name, value),
+        "R" | "reference" => set_once(&mut reference, "reference", value).map_err(|_| {
+            Failure(1, "Illegal argument value: Argument 'R/reference' cannot be specified more than once.".into())
+        }),
         _ => output.set(name, value),
     })?;
     let summary = summary.ok_or("Argument summary was missing")?;
     let truth = truth.ok_or("Argument truth was missing")?;
     let eval = eval.ok_or("Argument evaluation was missing")?;
-    output.commandLine(args, summary, filters, truth, eval, &intervals);
+    let reference = reference.filter(|&value| value != "null");
+    output.commandLine(args, summary, filters, truth, eval, &intervals, reference);
+    // GATK initializes and closes the optional reference even though
+    // Concordance obtains its comparison dictionary from the truth file.
+    let path = reference.map(crate::gatk_path::GATKPath::new).transpose()?;
+    let context = path.as_ref().map(|path| {
+        crate::reference_context_native::ReferenceContext::new(path.toPath()?)
+    }).transpose()?;
     let use_jdk = output.enabled("use-jdk-deflater", false);
     // Both the VCF and its Tabix index use the launcher's compression
     // level. The index stream is only created when closing the writer.
@@ -177,7 +188,10 @@ fn execute(args: &[impl AsRef<OsStr>]) -> HtsResult<()> {
         tool.onTraversalSuccess(summary)
     };
     let result =
-        crate::gkl_bgzf::with_compression(crate::gkl_bgzf::Level::Launcher, use_jdk, write)?;
+        crate::gkl_bgzf::with_compression(crate::gkl_bgzf::Level::Launcher, use_jdk, write);
+    let close = context.map(crate::reference_context_native::ReferenceContext::close).transpose();
+    let result = result?;
+    close?;
     println!("Tool returned:\n{result}");
     Ok(())
 }

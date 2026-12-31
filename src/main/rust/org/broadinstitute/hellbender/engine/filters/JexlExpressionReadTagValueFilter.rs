@@ -5,6 +5,10 @@
 use super::{unsupported, Failure, HtsResult, SAMRecord};
 use num_bigint::{BigInt, Sign};
 use ruhtsjdk::htsjdk::samtools::{SAMTag, SAMTagValue};
+use ruhtsjdk::htsjdk::variant::variantcontext::{
+    Genotype, GenotypeJEXLContext, JexlRecordContext, JexlRecordValue, VariantAttribute,
+    VariantContext, VariantJEXLContext,
+};
 use rupicard_jdk::java::{
     lang::{double, j_str::JStr, jls, throwable::JResult},
     util::regex::pattern::Pattern,
@@ -39,7 +43,8 @@ impl<'a> JexlExpressionReadTagValueFilter<'a> {
             .map_err(|e| Failure(e.0, e.1.clone()))?;
         for expr in list {
             let context = GATKReadJexlContext {
-                read,
+                input: Input::Read(read),
+                missing: Cell::new(false),
                 source: expr.source,
                 last: Cell::new(None),
             };
@@ -74,8 +79,124 @@ impl<'a> TagRef<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Input<'a> {
+    Read(&'a SAMRecord),
+    Record(JexlRecordContext<'a>),
+}
+
+/// A read-only JEXL predicate over the same typed records as HTSJDK.
+/// The source and literal nodes borrow the argument for the whole traversal.
+pub(crate) struct RecordExpression<'a>(Expression<'a>);
+
+impl<'a> RecordExpression<'a> {
+    pub(crate) fn compile(raw: &'a str) -> HtsResult<Self> {
+        Expression::parse_source(raw, true).map(Self)
+    }
+
+    pub(crate) fn evaluate(
+        &self,
+        site: &VariantContext,
+        sample: Option<&Genotype>,
+    ) -> HtsResult<Option<bool>> {
+        let record = match sample {
+            Some(g) => GenotypeJEXLContext::forRecord(site, g),
+            None => VariantJEXLContext::forRecord(site),
+        };
+        let context = GATKReadJexlContext {
+            input: Input::Record(record),
+            source: self.0.source,
+            last: Cell::new(None),
+            missing: Cell::new(false),
+        };
+        let result = self.0.root.evaluate(&context);
+        // A missing lookup aborts the current expression. The caller chooses
+        // the policy once, after evaluation of any short-circuiting branches.
+        if context.missing.get() {
+            return Ok(None);
+        }
+        match result? {
+            Value::Bool(value) => Ok(Some(value)),
+            Value::Null => Ok(None),
+            _ => Err(Failure(3, "JEXL predicate must evaluate to a Boolean".into())),
+        }
+    }
+}
+
+fn attribute(value: VariantAttribute) -> HtsResult<Value<'static>> {
+    use VariantAttribute as A;
+    Ok(match value {
+        A::Null => Value::Null,
+        A::Missing => Value::Text(Cow::Borrowed(".")),
+        A::Integer(i) => Value::Integer(i64::from(i)),
+        A::Long(i) => Value::Long(i),
+        A::Float(n) => Value::Single(FloatLiteral::new(n)?),
+        A::Double(n) => Value::Real(n),
+        A::String(text) => Value::Text(Cow::Owned(text)),
+        A::Character(c) => Value::Text(Cow::Owned(c.to_string())),
+        A::Boolean(b) => Value::Bool(b),
+        A::List(items) => Value::Array(items.into_iter().map(attribute).collect::<HtsResult<_>>()?),
+        A::Integers(items) => Value::Array(
+            items.into_iter().map(|i| Value::Integer(i64::from(i))).collect(),
+        ),
+        A::Doubles(items) => Value::Array(items.into_iter().map(Value::Real).collect()),
+        _ => return Err(Failure(69, "Unsupported JEXL attribute type".into())),
+    })
+}
+
+fn record_lookup<'a>(
+    record: JexlRecordContext<'a>,
+    name: &str,
+) -> HtsResult<Option<JexlRecordValue<'a>>> {
+    record.get(name).map_err(|e| crate::queryname_sam::exception(e.className(), &e))
+}
+
+// Resolve untrusted method names at compile time, before opening the VCF.
+// Only an explicit, read-only accessor can become an executable node.
+enum RecordAccessor {
+    Sample(fn(&Genotype) -> bool),
+    Quality,
+    Filtered,
+}
+
+impl RecordAccessor {
+    fn resolve(key: &str, name: &str) -> HtsResult<Self> {
+        Ok(match (key, name) {
+            ("g", "isHet") => Self::Sample(Genotype::isHet),
+            ("g", "isHom") => Self::Sample(Genotype::isHom),
+            ("g", "isHomRef") => Self::Sample(Genotype::isHomRef),
+            ("g", "isHomVar") => Self::Sample(Genotype::isHomVar),
+            ("g", "isNoCall") => Self::Sample(Genotype::isNoCall),
+            ("g", "isCalled") => Self::Sample(Genotype::isCalled),
+            ("g", "isMixed") => Self::Sample(Genotype::isMixed),
+            ("g", "isAvailable") => Self::Sample(Genotype::isAvailable),
+            ("g", "isFiltered") => Self::Sample(Genotype::isFiltered),
+            ("vc", "getPhredScaledQual") => Self::Quality,
+            ("vc", "isFiltered") => Self::Filtered,
+            _ => return Err(Failure(69, format!("Unsupported JEXL accessor {key}.{name}"))),
+        })
+    }
+
+    fn read(&self, ctx: &GATKReadJexlContext<'_>) -> HtsResult<Value<'static>> {
+        let Input::Record(record) = ctx.input else {
+            return Err(unsupported("JEXL record accessor"));
+        };
+        let key = if matches!(self, Self::Sample(_)) { "g" } else { "vc" };
+        Ok(match (self, record_lookup(record, key)?) {
+            (Self::Sample(read), Some(JexlRecordValue::Sample(g))) => Value::Bool(read(g)),
+            (Self::Quality, Some(JexlRecordValue::Site(vc))) => Value::Real(vc.getPhredScaledQual()),
+            (Self::Filtered, Some(JexlRecordValue::Site(vc))) => Value::Bool(vc.isFiltered()),
+            _ => {
+                ctx.missing.set(true);
+                return Err(Failure(3, "Missing JEXL method receiver".into()));
+            }
+        })
+    }
+}
+
 struct GATKReadJexlContext<'a> {
-    read: &'a SAMRecord,
+    input: Input<'a>,
+    missing: Cell<bool>,
     source: &'a str,
     // Tags form a linked list. Reuse only the last raw lookup in this
     // record and expression. Each occurrence still chooses its own view.
@@ -84,13 +205,21 @@ struct GATKReadJexlContext<'a> {
 impl<'a> GATKReadJexlContext<'a> {
     fn lookup(&self, tag: TagRef<'_>) -> HtsResult<Value<'a>> {
         let name = tag.name;
+        let read = match self.input {
+            Input::Read(read) => read,
+            Input::Record(record) => return match record_lookup(record, name)? {
+                None => Ok(Value::Null),
+                Some(JexlRecordValue::Attribute(v)) => attribute(v),
+                _ => Err(Failure(69, "JEXL record requires an explicit accessor".into())),
+            },
+        };
         let Some(key) = tag.key else {
             return Err(Failure(3, format!("java.lang.IllegalArgumentException: Read attribute {name} invalid: attribute names must be non-null two-character Strings matching the pattern /[A-Za-z][A-Za-z0-9]/")));
         };
         let value = match self.last.get() {
             Some((previous, value)) if previous == key => value,
             _ => {
-                let value = self.read.getAttribute(key)
+                let value = read.getAttribute(key)
                     .map_err(|e| crate::queryname_sam::exception(e.className(), e))?;
                 self.last.set(Some((key, value)));
                 value
@@ -115,6 +244,10 @@ impl<'a> GATKReadJexlContext<'a> {
         let value = self.lookup(tag)?;
         if !matches!(value, Value::Null) {
             return Ok(value);
+        }
+        if let Input::Record(_) = self.input {
+            self.missing.set(true);
+            return Err(Failure(3, "Missing JEXL variable".into()));
         }
         let TagRef { name, pos, .. } = tag;
         let where_ = self.location(pos, pos + name.len());
@@ -1002,6 +1135,7 @@ enum PatternSource<'a> {
 }
 enum Node<'a> {
     Tag(TagRef<'a>),
+    Accessor(RecordAccessor),
     Literal(Value<'a>),
     Array(Vec<Node<'a>>),
     Index(Child<'a>, Vec<IndexKey<'a>>),
@@ -1199,6 +1333,7 @@ impl<'a> Node<'a> {
         use Value::*;
         match self {
             Self::Tag(tag) => ctx.get(*tag),
+            Self::Accessor(accessor) => accessor.read(ctx),
             Self::Literal(v) => Ok(match v {
                 Text(x) => Text(Cow::Borrowed(x.as_ref())),
                 Units(x) => Units(Cow::Borrowed(x.as_ref())),
@@ -1499,6 +1634,7 @@ struct Parser<'a> {
     at: usize,
     nodes: usize,
     last_token: usize,
+    record: bool,
 }
 
 // The JDK UTF-8 encoder replaces an isolated surrogate with an ASCII '?'.
@@ -1510,6 +1646,10 @@ fn diagnostic_text(s: &JStr) -> String {
 }
 impl<'a> Expression<'a> {
     fn compile(raw: &'a str) -> HtsResult<Self> {
+        Self::parse_source(raw, false)
+    }
+
+    fn parse_source(raw: &'a str, record: bool) -> HtsResult<Self> {
         // JexlEngine.cleanExpression strips U+0020 only. A trailing tab
         // still affects the token position, and a non-breaking space is
         // not legal whitespace in an expression. Diagnostics quote raw.
@@ -1518,7 +1658,7 @@ impl<'a> Expression<'a> {
             Some(x) => x.trim_end_matches(';').trim_end_matches(' '),
             None => clean,
         };
-        let mut p = Parser { original: raw, ..Parser::new(source, 0) };
+        let mut p = Parser { original: raw, record, ..Parser::new(source, 0) };
         p.space();
         let root = if p.at == source.len() {
             Node::Literal(Value::Null)
@@ -1527,7 +1667,9 @@ impl<'a> Expression<'a> {
         };
         p.space();
         if p.at != source.len() {
-            if p.rest().starts_with(char::is_whitespace) {
+            if p.rest().starts_with(char::is_whitespace)
+                || (p.record && p.rest().starts_with(['@', '#', '\\']))
+            {
                 return Err(p.error(true));
             }
             // JEXL2 lexes e.g. 1e2 as an integer followed by an identifier
@@ -1559,7 +1701,7 @@ impl<'a> Parser<'a> {
     const UNARY_PRECEDENCE: u8 = 12;
 
     fn new(src: &'a str, at: usize) -> Self {
-        Self { src, original: src, at, nodes: 0, last_token: at }
+        Self { src, original: src, at, nodes: 0, last_token: at, record: false }
     }
 
     /// Reuse the lexer on the original tokens so explicit parentheses are
@@ -1744,7 +1886,16 @@ impl<'a> Parser<'a> {
         &self.src[self.at..]
     }
     fn space(&mut self) {
-        self.at = self.src.len() - self.rest().trim_start_matches([' ', '\t', '\r', '\n']).len();
+        loop {
+            let rest = self.rest().trim_start_matches([' ', '\t', '\r', '\n']);
+            self.at = self.src.len() - rest.len();
+            // Only consume comments between tokens. Both comment markers
+            // remain literal inside quoted strings and regular expressions.
+            if !(rest.starts_with("##") || rest.starts_with("//")) {
+                break;
+            }
+            self.at += rest.find(['\r', '\n']).unwrap_or(rest.len());
+        }
     }
     fn take(&mut self, s: &str) -> bool {
         self.space();
@@ -2124,6 +2275,18 @@ impl<'a> Parser<'a> {
                 }
                 let method = self.word();
                 let start = self.at - method.len();
+                // A dotted decimal property is an integer subscript in JEXL.
+                // Reuse the bounded array accessor, never object introspection.
+                if self.record && !method.is_empty() && method.bytes().all(|b| b.is_ascii_digit()) {
+                    let index = method.parse::<i32>().map_err(|_| self.error(false))?;
+                    let property = IndexKey {
+                        expr: Node::Literal(Value::Integer(i64::from(index))),
+                        span: SourceSpan { start, end: self.at },
+                        kind: IndexKind::IntLiteral,
+                    };
+                    lhs = Node::Index(Box::new(lhs), vec![property]);
+                    continue;
+                }
                 self.expect("(")?;
                 let mut last = None;
                 let arg = if self.take(")") {
@@ -2138,6 +2301,34 @@ impl<'a> Parser<'a> {
                     self.expect(")")?;
                     Some(Box::new(expr))
                 };
+                if self.record {
+                    if let Node::Tag(tag) = &lhs {
+                        if matches!(tag.name, "vc" | "g") {
+                            if arg.is_some() {
+                                return Err(Failure(69, "JEXL accessor arguments unsupported".into()));
+                            }
+                            lhs = Node::Accessor(RecordAccessor::resolve(tag.name, method)?);
+                            continue;
+                        }
+                    }
+                    // The record profile allows only these existing scalar methods.
+                    let permitted = match (arg.is_some(), last.is_some()) {
+                        (false, false) => matches!(method,
+                            "length" | "isEmpty" | "isBlank" | "trim" | "toString" | "size"
+                            | "booleanValue" | "byteValue" | "shortValue" | "intValue"
+                            | "longValue" | "floatValue" | "doubleValue" | "isInfinite" | "isNaN"),
+                        (true, false) => matches!(method,
+                            "matches" | "equalsIgnoreCase" | "equals" | "contentEquals"
+                            | "contains" | "startsWith" | "endsWith" | "substring"
+                            | "indexOf" | "lastIndexOf"),
+                        (true, true) => matches!(method,
+                            "substring" | "indexOf" | "lastIndexOf" | "startsWith"),
+                        _ => false,
+                    };
+                    if !permitted {
+                        return Err(Failure(69, format!("Unsupported JEXL scalar method {method}")));
+                    }
+                }
                 let span = SourceSpan { start, end: self.at };
                 lhs = match (method, arg) {
                     ("matches", arg) => {

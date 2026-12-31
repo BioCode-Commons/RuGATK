@@ -543,12 +543,6 @@ impl ReadsSparkSink {
             ReadsWriteFormat::SINGLE
         };
         let sam = format == ReadsWriteFormat::SINGLE && destination.isSam();
-        if !sam && !cfg!(feature = "gkl-bgzf") {
-            return Err(Failure(
-                69,
-                "Spark BAM output requires the GKL BGZF encoder.".into(),
-            ));
-        }
         let source=match source {
             Input::CustomPartitions(sample,records)=>{sample()?;Input::LazyPartitions(records)},
             source=>source,
@@ -604,8 +598,7 @@ impl ReadsSparkSink {
         if format == ReadsWriteFormat::SHARDED {
             permissions.mkdir(path).map_err(user)?;
             let reads = materialize()?;
-            return crate::gkl_bgzf::with_compression(
-                crate::gkl_bgzf::Level::Launcher,
+            return crate::gkl_bgzf::with_spark_compression(
                 settings.useJdkDeflater,
                 || Self::writeSharded(permissions, reads, header, path),
             );
@@ -632,7 +625,7 @@ impl ReadsSparkSink {
         let result = if sam {
             Self::writeSam(permissions, reads, header, &part)
         } else {
-            crate::gkl_bgzf::with_compression(crate::gkl_bgzf::Level::Launcher, settings.useJdkDeflater, || {
+            crate::gkl_bgzf::with_spark_compression(settings.useJdkDeflater, || {
                 Self::writeBam(permissions, reads, header, &part, bai, sbi, settings.granularity)
             })
         };

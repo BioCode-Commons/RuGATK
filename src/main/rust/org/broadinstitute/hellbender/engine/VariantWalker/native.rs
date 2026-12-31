@@ -108,6 +108,15 @@ fn openLocal(path: &Path, indexed: bool, uri: Option<&str>) -> HtsResult<VCFStre
             absolute.display()
         )));
     }
+    let local;
+    let uri = match uri {
+        Some(uri) => uri,
+        None => {
+            local = rupicard_jdk::java::io::file::path_uri(path).map_err(user)?;
+            &local
+        }
+    };
+    crate::feature_manager_native::checkDrivingVariantCodec(path, uri)?;
     VCFStreamReader::openWithRequirement(path, None, indexed).map_err(user)
 }
 
@@ -195,10 +204,7 @@ pub(crate) fn traverse(
         .map(crate::reference_context_native::ReferenceContext::new)
         .transpose()?;
     let reader = open(input, specs.intervalsSpecified())?;
-    if let Some(reference) = &reference {
-        validateReference(reference, reader.getHeader())?;
-    }
-    let ranges = specs.parseIntervals(reader.getHeader())?;
+    let ranges = drivingIntervals(reader.getHeader(), specs, reference.as_ref())?;
     traverseLocal(reader, ranges, reference, apply)
 }
 
@@ -241,10 +247,7 @@ pub(crate) fn traversePaths(
     // GATKTool resolves intervals and validates dictionaries before
     // VariantWalker.onStartup calls setIntervalsForTraversal. Plain VCF
     // needs a queryable reader only for nonempty traversal intervals.
-    let ranges = specs.parseIntervals(reader.getHeader())?;
-    if let Some(reference) = &reference {
-        validateReference(reference, reader.getHeader())?;
-    }
+    let ranges = drivingIntervals(reader.getHeader(), specs, reference.as_ref())?;
     if !ranges.is_empty() && !indexed {
         return Err(user(format!("Input {name} must support random access to enable traversal by intervals. If it's a file, please index it using the bundled tool IndexFeatureFile")));
     }
@@ -262,6 +265,8 @@ fn traverseLocal(
         for row in cursor(&mut reader, ranges.get(i))? {
             let variant = row.map_err(user)?;
             if !overlaps_previous(previous, &variant) {
+                SimpleInterval::validatePositions(variant.getContig(), variant.getStart(), variant.getEnd())
+                    .map_err(|e| Failure(3, e.to_string()))?;
                 apply(VariantSite::Local(&variant)).map_err(user)?;
             }
         }
@@ -274,21 +279,57 @@ fn traverseLocal(
     Ok(ranges)
 }
 
+/// GATK materializes the driving dictionary even without a reference
+/// or interval arguments. Invalid contig names and lengths surface here.
+pub(crate) fn drivingSequenceDictionary(
+    header: &VCFHeader,
+) -> HtsResult<Option<ruhtsjdk::htsjdk::samtools::SAMSequenceDictionary>> {
+    use ruhtsjdk::htsjdk::variant::vcf::VCFHeaderLineError;
+    header.getSequenceDictionary().map_err(|e| match e {
+        VCFHeaderLineError::NumberFormat(_) | VCFHeaderLineError::Sam(_) =>
+            crate::queryname_sam::exception(e.className(), e),
+        _ => user(e),
+    })
+}
+
+fn drivingIntervals(
+    header: &VCFHeader,
+    specs: &crate::interval_argument_collection_native::IntervalArgumentCollection<'_>,
+    reference: Option<&crate::reference_context_native::ReferenceContext>,
+) -> HtsResult<Vec<SimpleInterval>> {
+    let dictionary = drivingSequenceDictionary(header)?;
+    let ranges = match dictionary.as_ref() {
+        Some(dict) if specs.intervalsSpecified() => specs.getTraversalParameters(dict)?,
+        _ => specs.parseIntervals(header)?,
+    };
+    if let (Some(reference), Some(dict)) = (reference, dictionary.as_ref()) {
+        validateReferenceDictionary(reference, dict)?;
+    }
+    Ok(ranges)
+}
+
 fn validateReference(
     reference: &crate::reference_context_native::ReferenceContext,
     header: &VCFHeader,
 ) -> HtsResult<()> {
-    use crate::{gatk_tool_native::sequences, sequence_dictionary_utils::validateDictionaries};
     if let Some(dict) = header.getSequenceDictionary().map_err(user)? {
-        validateDictionaries(
-            "reference",
-            &sequences(reference.getSequenceDictionary()?)?,
-            "features",
-            &sequences(&dict)?,
-            false,
-        )?;
+        validateReferenceDictionary(reference, &dict)?;
     }
     Ok(())
+}
+
+fn validateReferenceDictionary(
+    reference: &crate::reference_context_native::ReferenceContext,
+    dict: &ruhtsjdk::htsjdk::samtools::SAMSequenceDictionary,
+) -> HtsResult<()> {
+    use crate::{gatk_tool_native::sequences, sequence_dictionary_utils::validateDictionaries};
+    validateDictionaries(
+        "reference",
+        &sequences(reference.getSequenceDictionary()?)?,
+        "features",
+        &sequences(dict)?,
+        false,
+    )
 }
 
 /// One visit per combined gVCF range, including reference blocks.

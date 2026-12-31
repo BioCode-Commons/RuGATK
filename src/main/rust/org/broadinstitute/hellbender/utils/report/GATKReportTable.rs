@@ -302,36 +302,85 @@ impl GATKReportTable {
                 .next()
                 .ok_or_else(|| user("Unexpected end of GATK report."))
         };
-        let layout = next()?;
-        let label: Vec<_> = next()?.splitn(4, ':').collect();
+        // String.split(":") discards trailing empty fields, not interior ones.
+        let fields = |line: &'a str| {
+            let mut parts: Vec<_> = line.split(':').collect();
+            if !line.is_empty() {
+                while parts.last() == Some(&"") {
+                    parts.pop();
+                }
+            }
+            parts
+        };
+        let layout = fields(next()?);
+        let label = fields(next()?);
         let name = label
             .get(TableNameHeaderFields::NAME.index())
-            .ok_or_else(|| user("Missing report table name."))?;
+            .ok_or_else(|| array_bounds(TableNameHeaderFields::NAME.index(), label.len()))?;
         let description = label
             .get(TableNameHeaderFields::DESCRIPTION.index())
             .copied()
             .unwrap_or_default();
-        let layout: Vec<_> = layout.split(':').collect();
-        let width = count(layout.get(TableDataHeaderFields::COLS.index()).copied())?;
-        let n = count(layout.get(TableDataHeaderFields::ROWS.index()).copied())?;
+        let field = |i: usize| {
+            layout
+                .get(i)
+                .copied()
+                .ok_or_else(|| array_bounds(i, layout.len()))
+        };
+        let number = |key: TableDataHeaderFields| {
+            parseInt(&JStr::from(field(key.index())?)).map_err(|e| Failure(3, e.to_string()))
+        };
+        let capacity = |n: i32| {
+            usize::try_from(n).map_err(|_| {
+                Failure(
+                    3,
+                    format!("java.lang.IllegalArgumentException: Illegal Capacity: {n}"),
+                )
+            })
+        };
+        let width = number(TableDataHeaderFields::COLS)?;
+        let n = capacity(number(TableDataHeaderFields::ROWS)?)?;
+        let width = capacity(width)?;
         let header = JStr::from(next()?);
         let starts = getWordStarts(&header);
         let names = splitFixedWidth(&header, &starts)?;
-        if names.len() != width {
-            return Err(user("GATK report column count mismatch."));
+        // Do not allocate based only on an untrusted declared width.
+        let mut table = Self::empty(
+            name,
+            description,
+            width.min(names.len()),
+            Sorting::DO_NOT_SORT,
+        );
+        let name_count = names.len();
+        let mut names = names.into_iter();
+        for i in 0..width {
+            let format = field(TableDataHeaderFields::FORMAT_START.index() + i)?;
+            let column = names.next().ok_or_else(|| array_bounds(i, name_count))?;
+            table.pushColumn(column, format);
         }
-        let mut table = Self::empty(name, description, width, Sorting::DO_NOT_SORT);
-        let mut formats = layout
-            .into_iter()
-            .skip(TableDataHeaderFields::FORMAT_START.index());
-        for name in names {
-            let format = formats
-                .next()
-                .ok_or_else(|| user("Missing GATK column format"))?;
-            table.pushColumn(name, format);
-        }
+        let mut checked = vec![false; width];
         for _ in 0..n {
-            table.addRow(splitFixedWidth(&JStr::from(next()?), &starts)?);
+            let mut values = splitFixedWidth(&JStr::from(next()?), &starts)?;
+            values.truncate(width);
+            // Java parses each fixed-width field before GATKReportColumn
+            // formats it, even in columns ignored by downstream consumers.
+            // String cells may legitimately contain embedded whitespace.
+            for (i, text) in values.iter().enumerate() {
+                let value = table.types[i].Parse(text)?;
+                if !checked[i] && !matches!(value, Value::Decimal(n) if !n.is_finite()) {
+                    DoubleFormat::parse(&table.formats[i])
+                        .and_then(|pattern| match value {
+                            Value::Decimal(_) => pattern.validate_double_argument(),
+                            Value::String(_) => pattern.validate_string_argument(),
+                            // The other types only have single, exact format
+                            // tokens, all checked during parsing.
+                            _ => Ok(()),
+                        })
+                        .map_err(|e| Failure(3, format!("{}: {}", e.class, e.message)))?;
+                    checked[i] = true;
+                }
+            }
+            table.addRow(values);
         }
         let _ = lines.next();
         Ok(table)

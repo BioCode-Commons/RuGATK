@@ -1,4 +1,4 @@
-//! VariantFiltration.java, using RuHTSJDK's numeric JEXL profile.
+//! VariantFiltration.java, using the numeric and read-only record JEXL profiles.
 #![allow(non_snake_case)]
 use crate::{
     allele_filter_utils_native::addAlleleAndSiteFilters,
@@ -7,6 +7,7 @@ use crate::{
     feature_data_source_native::{bed_track, variant_track::FeatureDataSource},
     gatk_variant_context_utils_native::{addChromosomeCountsToHeader, applyGenotypeFilters, setFilteredGenotypeToNocall, trimAlleles},
     queryname_sam::exception,
+    read_walker_native::library::RecordExpression,
     variant_walker::native::user,
     variant_walker_base_native::{
         enabled, getDefaultToolVCFHeaderLines, internal, run_cli, writerError, VariantWalkerBase,
@@ -63,9 +64,67 @@ const HEADER_OPTIONS: &[(&str, Option<&str>)] = &[
     ("apply-allele-specific-filters", Some("false")), ("mask-description", None),
 ];
 
-struct VariantFiltration {
-    filterExps: Vec<JexlVCMatchExp>,
-    genotypeFilterExps: Vec<JexlVCMatchExp>,
+pub(crate) enum Predicate<'a> {
+    Numeric(JexlVCMatchExp),
+    Record(RecordExpression<'a>),
+}
+
+pub(crate) struct FilterExpression<'a> {
+    name: String,
+    source: &'a str,
+    pub(crate) predicate: Predicate<'a>,
+}
+
+impl<'a> FilterExpression<'a> {
+    fn name(&self) -> &str { &self.name }
+    fn source(&self) -> &str { self.source }
+
+    pub(crate) fn compile(names: &[String], expressions: &'a [String], sample: bool) -> HtsResult<Vec<Self>> {
+        if names.len() != expressions.len() {
+            return Err(expressionError(ExpressionError::LengthMismatch {
+                names: names.to_vec(),
+                expressions: expressions.to_vec(),
+            }));
+        }
+        // HTSJDK's list overload puts the arguments in a Java HashMap first.
+        // A repeated key keeps its place but takes the last expression.
+        let mut ordered = rupicard_jdk::java::util::hash_map::StringValueMap::default();
+        for (name, source) in names.iter().zip(expressions) {
+            ordered.put(Some(JStr::from(name.as_str())), (name, source));
+        }
+        let mut compiled = Vec::with_capacity(names.len());
+        for (name, source) in ordered.values().copied() {
+            let keys = std::slice::from_ref(name);
+            let sources = std::slice::from_ref(source);
+            let numeric = if sample {
+                VariantContextUtils::initializeMatchExpsFromLists(keys, sources)
+                    .map_err(expressionError)
+            } else {
+                initializeSiteExpressions(keys, sources)
+            };
+            let predicate = match numeric {
+                Ok(mut list) => Predicate::Numeric(list.remove(0)),
+                Err(e) if e.0 == 69 || source.contains("##") || source.contains("//") => {
+                    let expr = RecordExpression::compile(source).map_err(|err| {
+                        if err.0 == 3 {
+                            exception("java.lang.IllegalArgumentException", format!(
+                                "Argument {name}has a bad value. Invalid expression used ({source}). Please see the JEXL docs for correct syntax."
+                            ))
+                        } else { err }
+                    })?;
+                    Predicate::Record(expr)
+                }
+                Err(error) => return Err(error),
+            };
+            compiled.push(Self { name: name.clone(), source, predicate });
+        }
+        Ok(compiled)
+    }
+}
+
+struct VariantFiltration<'a> {
+    filterExps: Vec<FilterExpression<'a>>,
+    genotypeFilterExps: Vec<FilterExpression<'a>>,
     howToTreatMissingValues: JexlMissingValueTreatment,
     invertFilterExpression: bool,
     invertGenotypeFilterExpression: bool,
@@ -151,9 +210,9 @@ fn parseNumericInfo(text: &str, decimal: bool) -> Result<f64, ExpressionError> {
     }
 }
 
-impl VariantFiltration {
+impl<'a> VariantFiltration<'a> {
     fn onTraversalStart(
-        args: &ParsedArguments<'_>, mask: Option<FeatureDataSource>,
+        args: &'a ParsedArguments<'_>, mask: Option<FeatureDataSource>,
         bed: Option<bed_track::FeatureDataSource>,
     ) -> HtsResult<Self> {
         let clusterSize = integer(args, "cluster-size", 3)?;
@@ -177,12 +236,12 @@ impl VariantFiltration {
                 }
             }
         }
-        let filterExps = initializeSiteExpressions(
-            args.values("filter-name"), args.values("filter-expression"),
+        let filterExps = FilterExpression::compile(
+            args.values("filter-name"), args.values("filter-expression"), false,
         )?;
-        let genotypeFilterExps = VariantContextUtils::initializeMatchExpsFromLists(
-            args.values("genotype-filter-name"), args.values("genotype-filter-expression"),
-        ).map_err(expressionError)?;
+        let genotypeFilterExps = FilterExpression::compile(
+            args.values("genotype-filter-name"), args.values("genotype-filter-expression"), true,
+        )?;
         let driving = if clusterWindow > 0 {
             Some(FeatureDataSource::new(args.get("variant").unwrap(),
                 args.tags("variant").first().and_then(Option::as_deref))?)
@@ -272,11 +331,20 @@ impl VariantFiltration {
         &self,
         vc: &VariantContext,
         genotype: Option<&Genotype>,
-        exp: &JexlVCMatchExp,
+        exp: &FilterExpression<'_>,
         invert: bool,
     ) -> HtsResult<bool> {
-        VariantContextUtils::matchRecord(vc, genotype, exp, self.howToTreatMissingValues)
-            .map(|result| result != invert).map_err(expressionError)
+        let matched = match &exp.predicate {
+            Predicate::Numeric(numeric) =>
+                VariantContextUtils::matchRecord(vc, genotype, numeric, self.howToTreatMissingValues)
+                    .map_err(expressionError)?,
+            Predicate::Record(expr) => match expr.evaluate(vc, genotype)? {
+                Some(value) => value,
+                None => self.howToTreatMissingValues.getMissingValueOrExplode()
+                    .map_err(expressionError)?,
+            },
+        };
+        Ok(matched != invert)
     }
 
     fn getGenotypeFilters(&self, vc: &VariantContext, g: &Genotype) -> HtsResult<Vec<String>> {

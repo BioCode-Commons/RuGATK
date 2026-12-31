@@ -1062,6 +1062,39 @@ fn unavailable_help(args: &[std::ffi::OsString]) -> crate::failure::HtsResult<bo
     Ok(options.get("help") == Some("true"))
 }
 
+/// The UTF-8 launcher converts OS arguments to strings before dispatch.
+/// Keep the original allocation for valid arguments. In particular, a
+/// malformed argument is still a value and must not shift option binding.
+#[doc(hidden)]
+pub fn command_line_arguments() -> impl Iterator<Item = std::ffi::OsString> {
+    env::args_os().skip(1).map(|arg| decode_argument(arg).into())
+}
+
+#[cfg(feature = "native-picard")]
+use rupicard::cli::decode_argument;
+
+#[cfg(not(feature = "native-picard"))]
+fn decode_argument(arg: std::ffi::OsString) -> String {
+    arg.into_string().unwrap_or_else(|raw| {
+        let mut input = raw.as_encoded_bytes();
+        let mut text = String::with_capacity(input.len());
+        while let Err(error) = std::str::from_utf8(input) {
+            let (valid, tail) = input.split_at(error.valid_up_to());
+            text.push_str(std::str::from_utf8(valid).expect("valid UTF-8 prefix"));
+            text.push('\u{fffd}');
+            // The JDK consumes a surrogate encoding as one malformed unit.
+            let width = match tail {
+                [0xed, 0xa0..=0xbf, 0x80..=0xbf, ..] => 3,
+                [0xed, 0xa0..=0xbf, ..] => 2,
+                _ => error.error_len().unwrap_or(tail.len()),
+            };
+            input = &tail[width..];
+        }
+        text.push_str(std::str::from_utf8(input).expect("valid UTF-8 suffix"));
+        text
+    })
+}
+
 #[allow(non_snake_case)]
 pub fn mainEntry() -> ExitCode {
     // Older launchers set these two native markers. Neither selects a backend.
@@ -1069,7 +1102,7 @@ pub fn mainEntry() -> ExitCode {
         eprintln!("Backend selection is unavailable. Unset RUGATK_BACKEND.");
         return ExitCode::FAILURE;
     }
-    let argv: Vec<_> = env::args_os().skip(1).collect();
+    let argv: Vec<_> = command_line_arguments().collect();
     for arg in &argv {
         let name = arg.as_encoded_bytes().split(|&b| b == b'=').next().unwrap_or_default();
         if let Ok(name @ ("--java-options" | "--debug-port" | "--debug-suspend")) =

@@ -39,7 +39,6 @@ fn location() -> io::Result<PathBuf> {
     Ok(adjacent)
 }
 
-#[cfg(not(feature = "gkl-bgzf"))]
 pub(super) fn installed() -> bool {
     location().is_ok_and(|p| p.is_file())
 }

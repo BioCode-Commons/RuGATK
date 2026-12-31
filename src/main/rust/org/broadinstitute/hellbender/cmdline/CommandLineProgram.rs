@@ -12,6 +12,19 @@ use rupicard_barclay::argparser::command_line_argument_parser::{
     ArgumentSpec as Spec, CommandLineException, ParsedArguments,
 };
 
+/// CommandLineProgram.instanceMainPostParseArgs constructs a StringHeader
+/// before opening outputs. Check parsed operands, including argument files,
+/// after help, version and argument errors have had their normal priority.
+pub(crate) fn checkCommandLineHeader(args: &ParsedArguments<'_>) -> HtsResult<()> {
+    if args.occurrences().any(|(_, value)| value.is_some_and(|s| s.contains('\n'))) {
+        return Err(Failure(
+            3,
+            "java.lang.IllegalArgumentException: Supplied String contains illegal character '\n'.".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// The startup banner reaches printSettings only after resolving the
 /// local host. A lookup failure must not affect the command or its status.
 #[cold]

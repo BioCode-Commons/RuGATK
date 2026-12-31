@@ -863,6 +863,7 @@ fn run_tool(args: &[impl AsRef<OsStr>]) -> HtsResult<()> {
         let bound = TableArguments::bind(parsed).inspect_err(|_| usage.print_parse_error_usage())?;
         library::check_header_arguments(parsed)
             .inspect_err(|e| usage.print_read_interval_error_usage(parsed, e))?;
+        crate::command_line_program_native::checkCommandLineHeader(parsed)?;
         withBoundVerbosity(bound.verbosity, || {
             let start = (!enabled(parsed, "QUIET", false)).then(Instant::now);
             let stamp = (start.is_some() && infoEnabled()).then(displayTime);

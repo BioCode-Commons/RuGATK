@@ -4,6 +4,7 @@ use super::{LocusWalkerContext, PileupElement, ReadDetails};
 use crate::{
     failure::{Failure, HtsResult},
     interval_alignment_context_iterator_native::IntervalAlignmentContextIterator,
+    queryname_sam::exception,
     read_utils_native::{getAdaptorBoundary, isBaseInsideAdaptor},
     read_walker_native::mapped,
     reference_context_native::ReferenceContext,
@@ -18,6 +19,7 @@ use std::{
 
 pub(crate) struct LocusIteratorByState<'a> {
     samples: HashMap<String, usize>,
+    validateSamples: bool,
     readGroups: Option<HashMap<String, (usize, usize)>>,
     intervals: Option<HashMap<&'a str, Vec<(i32, i32)>>>,
     pending: BTreeMap<i32, Vec<PileupElement>>,
@@ -70,6 +72,7 @@ impl<'a> LocusIteratorByState<'a> {
         });
         Ok(Self {
             samples,
+            validateSamples: false,
             readGroups: None,
             intervals,
             reference,
@@ -182,6 +185,10 @@ impl<'a> LocusIteratorByState<'a> {
         Ok(())
     }
 
+    pub(crate) fn validateSampleMembership(&mut self) {
+        self.validateSamples = true;
+    }
+
     pub(crate) fn sampleCount(&self) -> usize {
         self.samples.len().max(1)
     }
@@ -191,13 +198,26 @@ impl<'a> LocusIteratorByState<'a> {
     }
 
     fn sampleInfo<'r>(&self, read: &'r SAMRecord) -> HtsResult<(Option<&'r str>, usize)> {
-        if self.samples.len() <= 1 {
+        // Check the first read that passed the filters, not the header
+        // alone. An empty input can legitimately have no samples.
+        if self.validateSamples && self.samples.is_empty() {
+            return Err(exception("java.lang.IllegalArgumentException", "samples list must not be empty"));
+        }
+        if !self.validateSamples && self.samples.len() <= 1 {
             return Ok((None, 0));
         }
         let rg = read.getReadGroup().map_err(|e| Failure(3, e.to_string()))?;
         let name = rg.and_then(|rg| rg.getSample());
-        let index = self.samples.get(name.unwrap_or(""))
-            .ok_or_else(|| Failure(3, "Missing sample in reads header".into()))?;
+        let index = self.samples.get(name.unwrap_or("")).ok_or_else(|| {
+            if self.validateSamples {
+                exception("java.lang.IllegalStateException", format!(
+                    "Offered read with sample name {} to SamplePartitioner but this sample wasn't provided as one of possible samples at construction",
+                    name.unwrap_or("null")
+                ))
+            } else {
+                Failure(3, "Missing sample in reads header".into())
+            }
+        })?;
         Ok((name, *index))
     }
 

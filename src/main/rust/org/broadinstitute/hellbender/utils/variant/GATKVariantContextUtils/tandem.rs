@@ -49,7 +49,6 @@ pub fn getNumTandemRepeatUnitsForBases(
     (counts, unit)
 }
 
-#[cfg(feature = "gkl-bgzf")]
 pub(crate) fn getNumTandemRepeatUnits(
     vc: &ruhtsjdk::htsjdk::variant::variantcontext::VariantContext,
     remaining: &[u8],

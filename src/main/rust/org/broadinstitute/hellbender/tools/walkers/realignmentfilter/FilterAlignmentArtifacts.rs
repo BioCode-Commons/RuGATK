@@ -545,9 +545,7 @@ impl<W: VariantContextWriter> FilterAlignmentArtifacts<W> {
         smithWatermanImplementation: Implementation,
     ) -> HtsResult<Self> {
         // GATK selects the aligner before opening the BWA image or VCF.
-        if !smithWatermanImplementation.supported() {
-            return Err(Failure(2, Implementation::HARDWARE_ERROR.to_owned()));
-        }
+        smithWatermanImplementation.checked()?;
         let realignmentEngine = RealignmentEngine::new(&realignmentArgumentCollection)?;
         let mut vcfWriter = createVCFWriter()?;
         let initialized = (|| -> HtsResult<_> {
@@ -796,14 +794,7 @@ impl ToolArguments {
         if let Some(value) = args.get(KMER_SIZE_LONG_NAME) {
             integer(KMER_SIZE_LONG_NAME, value)?;
         }
-        let smithWatermanImplementation = match args.get("smith-waterman") {
-            None | Some("FASTEST_AVAILABLE") => Implementation::FASTEST_AVAILABLE,
-            Some("AVX_ENABLED") => Implementation::AVX_ENABLED,
-            Some("JAVA") => Implementation::JAVA,
-            Some(value) => return Err(Failure(1, format!(
-                "Argument smith-waterman has a bad value: {value}. '{value}' is not a valid value for Implementation. Allowed values are Possible values: {{FASTEST_AVAILABLE, AVX_ENABLED, JAVA}} "
-            ))),
-        };
+        let smithWatermanImplementation = Implementation::from_cli(args.get("smith-waterman"))?;
         let realignment = RealignmentArgumentCollection::new(args)?;
         Ok(Self { grouping, indelStartTolerance, smithWatermanImplementation, realignment })
     }

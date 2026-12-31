@@ -23,6 +23,16 @@ use ruhtsjdk::htsjdk::{
 
 use std::io::{self, Read};
 
+pub(crate) fn bedFeatureLabel() -> String {
+    // FullBEDFeature inherits Object.toString. The identity belongs to
+    // the decoded object, not the genomic coordinates. Reuse its label
+    // throughout one query cache and never expose memory addresses.
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed) & 0x7fff_ffff;
+    format!("htsjdk.tribble.bed.FullBEDFeature@{id:x}")
+}
+
 pub(crate) enum Codec {
     Text(GatkTextCodec),
     Gtf(crate::gtf_codec::native::GtfIndexCodec),

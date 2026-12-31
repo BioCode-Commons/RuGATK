@@ -1,8 +1,13 @@
+#[cfg(feature = "bwa-index")]
+#[path = "integrations/fermilite/build.rs"]
+mod fermilite;
 #[cfg(feature = "gkl-bgzf")]
 #[path = "integrations/gkl-bgzf/build.rs"]
 mod gkl_bgzf;
 
 fn main() {
+    #[cfg(feature = "bwa-index")]
+    fermilite::build();
     emit_tool_usage().expect("embed tool help");
     #[cfg(feature = "gkl-bgzf")]
     gkl_bgzf::build();

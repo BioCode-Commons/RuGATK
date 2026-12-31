@@ -1,4 +1,4 @@
-//! HC overlapping mates with the original empty PCR quality overrides.
+//! Shared overlap adjustment for HaplotypeCaller and Mutect2.
 #![allow(non_snake_case)]
 use crate::{
     failure::{Failure, HtsResult},
@@ -22,6 +22,8 @@ pub(crate) fn adjustQualsOfOverlappingPairedFragments(
     left: &mut SAMRecord,
     right: &mut SAMRecord,
     setConflictingToZero: bool,
+    halfOfPcrSnvQual: Option<i32>,
+    halfOfPcrIndelQual: Option<i32>,
 ) -> HtsResult<()> {
     let l = getSoftStart(left)?;
     let r = getSoftStart(right)?;
@@ -62,6 +64,7 @@ pub(crate) fn adjustQualsOfOverlappingPairedFragments(
         .wrapping_sub(offset)
         .min(secondEnd.wrapping_sub(secondOffset))
         .wrapping_add(1);
+    let snvLimit = halfOfPcrSnvQual.unwrap_or(i32::from(HALF_OF_DEFAULT_PCR_SNV_ERROR_QUAL));
     let a = first.getReadBases().unwrap_or_default();
     let b = second.getReadBases().unwrap_or_default();
     // GATKRead.getBaseQualities returns an independent array. Do not
@@ -79,7 +82,7 @@ pub(crate) fn adjustQualsOfOverlappingPairedFragments(
                 let n = q.len();
                 let slot = q.get_mut(idx as usize).ok_or_else(|| bounds(idx, n))?;
                 *slot = if agree {
-                    (*slot as i8).min(HALF_OF_DEFAULT_PCR_SNV_ERROR_QUAL) as u8
+                    i32::from(*slot as i8).min(snvLimit) as u8
                 } else {
                     0
                 };
@@ -91,5 +94,25 @@ pub(crate) fn adjustQualsOfOverlappingPairedFragments(
     }
     first.setBaseQualities(aq);
     second.setBaseQualities(bq);
+    if let Some(limit) = halfOfPcrIndelQual {
+        use crate::read_utils_native::{getBaseDeletionQualities, getBaseInsertionQualities};
+        let mut ai = getBaseInsertionQualities(first, None)?;
+        let mut ad = getBaseDeletionQualities(first, None)?;
+        let mut bi = getBaseInsertionQualities(second, None)?;
+        let mut bd = getBaseDeletionQualities(second, None)?;
+        for i in 0..length {
+            let x = offset.wrapping_add(i);
+            let y = secondOffset.wrapping_add(i);
+            for (array, index) in [(&mut ad, x), (&mut ai, x), (&mut bd, y), (&mut bi, y)] {
+                let n = array.len();
+                let slot = array.get_mut(index as usize).ok_or_else(|| bounds(index, n))?;
+                *slot = i32::from(*slot as i8).min(limit) as u8;
+            }
+        }
+        for (read, del, ins) in [(first, ad, ai), (second, bd, bi)] {
+            crate::read_utils_native::setDeletionBaseQualities(read, &del)?;
+            crate::read_utils_native::setInsertionBaseQualities(read, &ins)?;
+        }
+    }
     Ok(())
 }

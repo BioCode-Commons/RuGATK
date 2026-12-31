@@ -32,7 +32,7 @@ use ruhtsjdk::htsjdk::{
     samtools::SAMRecord,
     variant::{
         variantcontext::{
-            GenotypeBuilder, GenotypesContext, VariantAttribute, VariantContext,
+            Genotype, GenotypeBuilder, GenotypesContext, VariantAttribute, VariantContext,
             VariantContextBuilder,
         },
         vcf::VCFConstants,
@@ -144,17 +144,27 @@ pub struct VariantAnnotatorEngine {
 }
 
 impl VariantAnnotatorEngine {
-    pub(crate) fn withOverlaps(mut self, overlaps: crate::variant_overlap_annotator_native::VariantOverlapAnnotator) -> Self {
+    pub(crate) fn withOverlaps(
+        mut self,
+        overlaps: crate::variant_overlap_annotator_native::VariantOverlapAnnotator,
+    ) -> Self {
         self.overlaps = Some(overlaps);
         self
     }
 
-    pub(crate) fn overlapHeaderLines(&self, lines: &mut Vec<ruhtsjdk::htsjdk::variant::vcf::VCFMetadataLine>) -> HtsResult<()> {
-        self.overlaps.as_ref().map_or(Ok(()), |overlaps| overlaps.getOverlapNames(lines))
+    pub(crate) fn overlapHeaderLines(
+        &self,
+        lines: &mut Vec<ruhtsjdk::htsjdk::variant::vcf::VCFMetadataLine>,
+    ) -> HtsResult<()> {
+        self.overlaps
+            .as_ref()
+            .map_or(Ok(()), |overlaps| overlaps.getOverlapNames(lines))
     }
 
     pub(crate) fn close(&mut self) -> HtsResult<()> {
-        self.overlaps.as_mut().map_or(Ok(()), |overlaps| overlaps.close())
+        self.overlaps
+            .as_mut()
+            .map_or(Ok(()), |overlaps| overlaps.close())
     }
 
     fn annotateGenotypes<R: AnnotationRead>(
@@ -355,10 +365,18 @@ impl VariantAnnotatorEngine {
                     }
                 }
                 Info::ASRMSMappingQuality => {
-                    let value = self.asMappingQuality.annotate(&vc,likelihoods,useRawAnnotations,warn)?;
-                    let key = if useRawAnnotations {crate::gatk_vcf_constants::AS_RAW_RMS_MAPPING_QUALITY_KEY}
-                        else {crate::gatk_vcf_constants::AS_RMS_MAPPING_QUALITY_KEY};
-                    Some((key,value))
+                    let value = self.asMappingQuality.annotate(
+                        &vc,
+                        likelihoods,
+                        useRawAnnotations,
+                        warn,
+                    )?;
+                    let key = if useRawAnnotations {
+                        crate::gatk_vcf_constants::AS_RAW_RMS_MAPPING_QUALITY_KEY
+                    } else {
+                        crate::gatk_vcf_constants::AS_RMS_MAPPING_QUALITY_KEY
+                    };
+                    Some((key, value))
                 }
                 // In fixed GATK 4.7 RawGtCount.annotate and annotateRawData
                 // both return null. Its header/reduction role is intentional;
@@ -392,3 +410,72 @@ impl VariantAnnotatorEngine {
         }
     }
 }
+
+pub(crate) fn annotateGenotypesWith(
+    vc: VariantContext,
+    mut annotate: impl FnMut(&VariantContext, &Genotype, &mut GenotypeBuilder) -> HtsResult<()>,
+) -> HtsResult<VariantContext> {
+    use crate::variant_walker_base_native::internal;
+    use std::sync::Arc;
+    let mut genotypes = Vec::with_capacity(vc.getNSamples() as usize);
+    for gt in vc.getGenotypes().iterator().map_err(internal)? {
+        let mut gb = GenotypeBuilder::fromGenotype(gt);
+        annotate(&vc, gt, &mut gb)?;
+        genotypes.push(Arc::new(gb.make()));
+    }
+    let mut builder = VariantContextBuilder::fromOwnedVariant(vc);
+    builder.genotypes(GenotypesContext::fromGenotypes(genotypes));
+    builder.makeOwned().map_err(internal)
+}
+
+/// Apply the selected jumbo annotations to the trimmed allele matrix. Sample
+/// indices follow the likelihood matrix and need not match genotype order.
+pub fn annotateFragments(
+    vc: VariantContext,
+    samples: &[&str],
+    fragments: &[crate::allele_likelihoods_native::MarginalizedEvidence<'_, '_>],
+    fragmentDepth: bool,
+    orientationBias: bool,
+) -> HtsResult<VariantContext> {
+    use crate::{
+        gatk_annotation_registry::annotation::{
+            fragment_depth_per_allele_by_sample as depth,
+            orientation_bias_read_counts as orientation,
+        },
+        genotyping_data::SampleMatrix,
+    };
+    if !fragmentDepth && !orientationBias {
+        return Ok(vc);
+    }
+    if samples.len() != fragments.len()
+        || fragments
+            .iter()
+            .any(|f| f.rows().len() != vc.getAlleles().len())
+    {
+        return Err(failure(
+            "Fragment likelihoods do not match the genotyped alleles and samples",
+        ));
+    }
+    annotateGenotypesWith(vc, |vc, gt, gb| {
+        let index = samples
+            .iter()
+            .position(|s| Some(*s) == gt.getSampleName())
+            .ok_or_else(|| failure("Missing fragment sample"))?;
+        let f = &fragments[index];
+        if fragmentDepth {
+            let site = AlleleDepths::new(vc, vc.getAlleles(), f.isNaturalLog);
+            let lh = SampleMatrix {
+                values: f.rows(),
+                evidenceCount: f.evidence().len(),
+            };
+            depth::annotate(&site.sample(gt, Some(lh)), gb)?;
+        }
+        if orientationBias {
+            orientation::annotate(vc, f, gb)?;
+        }
+        Ok(())
+    })
+}
+
+#[path = "somatic.rs"]
+mod somatic;

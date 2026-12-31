@@ -33,6 +33,137 @@ fn writer(path: &Path, header: &VCFHeader) -> HtsResult<Box<dyn VariantContextWr
     Ok(writer)
 }
 
+/// A single ordered Disq partition. Flush the header as its own BGZF block
+/// and merge the partition index with the actual compressed header offset.
+#[cfg(feature = "gkl-bgzf")]
+pub(crate) struct PartitionWriter<'a> {
+    stream: BlockCompressedOutputStream<'static>,
+    index: Option<(std::path::PathBuf, AllRefsTabixIndexCreator<'a>)>,
+    header_end: i64,
+    name: String,
+    line: String,
+    encoder: Option<VCFEncoder>,
+    closed: bool,
+    exclusive: bool,
+}
+
+#[cfg(feature = "gkl-bgzf")]
+impl<'a> PartitionWriter<'a> {
+    pub(crate) fn open(
+        path: &Path,
+        index: Option<&Path>,
+        dictionary: Option<&'a ruhtsjdk::htsjdk::samtools::SAMSequenceDictionary>,
+        exclusive: bool,
+    ) -> std::io::Result<Self> {
+        let index = match index {
+            Some(path) => {
+                let dictionary =
+                    dictionary.ok_or_else(|| std::io::Error::other("Missing Tabix dictionary"))?;
+                Some((
+                    path.to_owned(),
+                    AllRefsTabixIndexCreator::new(dictionary, TabixFormat::VCF),
+                ))
+            }
+            None => None,
+        };
+        let out = if exclusive {
+            fs::File::create_new(path)?
+        } else {
+            fs::File::create(path)?
+        };
+        Ok(Self {
+            stream: BlockCompressedOutputStream::new(out, Some(path))?,
+            index,
+            header_end: 0,
+            name: path.display().to_string(),
+            line: String::new(),
+            encoder: None,
+            closed: false,
+            exclusive,
+        })
+    }
+
+    fn emit(&mut self) -> std::io::Result<()> {
+        if self.line.is_ascii() {
+            self.stream.write(self.line.as_bytes())
+        } else {
+            let latin = self
+                .line
+                .chars()
+                .map(|c| u8::try_from(c as u32).unwrap_or(b'?'))
+                .collect::<Vec<_>>();
+            self.stream.write(&latin)
+        }
+    }
+}
+
+#[cfg(feature = "gkl-bgzf")]
+impl VariantContextWriter for PartitionWriter<'_> {
+    fn setHeader(&mut self, header: &VCFHeader) -> std::io::Result<()> {
+        if self.encoder.is_some() {
+            return Err(std::io::Error::other("Header already installed"));
+        }
+        self.encoder = Some(VCFEncoder::new(header.clone(), false, false));
+        Ok(())
+    }
+    fn writeHeader(&mut self, header: &VCFHeader) -> std::io::Result<()> {
+        self.setHeader(header)?;
+        VCFWriter::writeHeaderTo(
+            header,
+            &mut self.line,
+            VCFWriter::getVersionLine(),
+            &self.name,
+        )
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+        self.emit()?;
+        self.stream.flush()?;
+        self.header_end = self.stream.getFilePointer();
+        Ok(())
+    }
+    fn add(
+        &mut self,
+        variant: ruhtsjdk::htsjdk::variant::variantcontext::VariantContext,
+    ) -> std::io::Result<()> {
+        let encoder = self
+            .encoder
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("Missing VCF header"))?;
+        if let Some((_, tbi)) = &mut self.index {
+            tbi.addFeature(&variant, self.stream.getFilePointer() - self.header_end)?;
+        }
+        self.line.clear();
+        encoder
+            .write(&mut self.line, &variant)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        self.line.push('\n');
+        self.emit()
+    }
+    fn checkError(&self) -> bool {
+        false
+    }
+    fn close(&mut self) -> std::io::Result<()> {
+        if self.closed {
+            return Ok(());
+        }
+        self.closed = true;
+        self.stream.flush()?;
+        let last = self.stream.getFilePointer();
+        self.stream.close()?;
+        if let Some((path, mut creator)) = self.index.take() {
+            let index = creator.finalizeIndex(last - self.header_end)?;
+            let file = if self.exclusive {
+                fs::File::create_new(path)?
+            } else {
+                fs::File::create(path)?
+            };
+            let mut merger = TabixIndexMerger::new(file, self.header_end >> 16)?;
+            merger.processIndex(&index, (last - self.header_end) >> 16)?;
+            merger.finish(last >> 16)?;
+        }
+        Ok(())
+    }
+}
+
 impl VariantsSparkSink {
     // Disq emits a BGZF header independently of the partition body.
     // The Tabix index covers the full sequence dictionary and its final
@@ -44,71 +175,14 @@ impl VariantsSparkSink {
         walker: &mut VariantWalkerSpark,
         header: &VCFHeader,
     ) -> HtsResult<()> {
-        let writeLine = |stream: &mut BlockCompressedOutputStream, line: &str| {
-            if line.is_ascii() {
-                stream.write(line.as_bytes()).map_err(user)
-            } else {
-                let latin = line
-                    .chars()
-                    .map(|c| u8::try_from(c as u32).unwrap_or(b'?'))
-                    .collect::<Vec<_>>();
-                stream.write(&latin).map_err(user)
-            }
-        };
         let dict = header.getSequenceDictionary().map_err(user)?;
-        let mut tbi = match index {
-            Some(_) => Some(AllRefsTabixIndexCreator::new(
-                dict.as_ref().ok_or("Missing Tabix dictionary")?,
-                TabixFormat::VCF,
-            )),
-            None => None,
-        };
-        let out = fs::File::create_new(part).map_err(user)?;
-        let mut stream = BlockCompressedOutputStream::new(out, Some(part)).map_err(user)?;
-        let mut line = String::new();
-        VCFWriter::writeHeaderTo(
-            header,
-            &mut line,
-            VCFWriter::getVersionLine(),
-            &part.display().to_string(),
-        )
-        .map_err(user)?;
-        writeLine(&mut stream, &line)?;
-        stream.flush().map_err(user)?;
-        let headerEnd = stream.getFilePointer();
-        let encoder = VCFEncoder::new(header.clone(), false, false);
-        walker.getVariants(|ctx| {
-            let variant = ctx.getVariant();
-            if let Some(tbi) = &mut tbi {
-                tbi.addFeature(&variant, stream.getFilePointer() - headerEnd)
-                    .map_err(user)?;
-            }
-            line.clear();
-            encoder.write(&mut line, &variant).map_err(user)?;
-            line.push('\n');
-            writeLine(&mut stream, &line)
-        })?;
-        stream.flush().map_err(user)?;
-        let last = stream.getFilePointer();
-        stream.close().map_err(user)?;
+        let mut writer = PartitionWriter::open(part, index, dict.as_ref(), true).map_err(user)?;
+        writer.writeHeader(header).map_err(user)?;
+        walker.getVariants(|ctx| writer.add(ctx.getVariant()).map_err(user))?;
         if walker.noPartitions() {
-            // No partition exists to produce a partial Tabix index.
-            return Ok(());
+            writer.index = None;
         }
-        if let (Some(path), Some(mut creator)) = (index, tbi) {
-            // Disq builds the index on a headerless partition, then
-            // shifts it by the compressed header length. This also
-            // adjusts empty linear bins and absent reference entries.
-            let index = creator.finalizeIndex(last - headerEnd).map_err(user)?;
-            let mut merger =
-                TabixIndexMerger::new(fs::File::create_new(path).map_err(user)?, headerEnd >> 16)
-                    .map_err(user)?;
-            merger
-                .processIndex(&index, (last - headerEnd) >> 16)
-                .map_err(user)?;
-            merger.finish(last >> 16).map_err(user)?;
-        }
-        Ok(())
+        writer.close().map_err(user)
     }
 
     pub(crate) fn writeVariants(

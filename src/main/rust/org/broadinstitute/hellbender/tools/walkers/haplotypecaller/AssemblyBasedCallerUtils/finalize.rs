@@ -108,14 +108,17 @@ pub(super) fn finalizeRegionForSamples(
         }
     }
     finalizeRegionWith(region, args, readsHeader, |reads| {
-        cleanOverlappingReadPairs(reads, samples, readsHeader)
+        cleanOverlappingReadPairs(reads, samples, readsHeader, true, None, None)
     })
 }
 
-fn cleanOverlappingReadPairs(
+pub(crate) fn cleanOverlappingReadPairs(
     reads: &mut [SAMRecord],
     samples: &impl crate::sample_list::SampleList,
     header: &SAMFileHeader,
+    setConflictingToZero: bool,
+    halfOfPcrSnvQual: Option<i32>,
+    halfOfPcrIndelQual: Option<i32>,
 ) -> HtsResult<()> {
     let mut groups = vec![Vec::new(); samples.numberOfSamples() as usize];
     let mut name = Vec::new();
@@ -140,7 +143,9 @@ fn cleanOverlappingReadPairs(
             super::fragment_utils::adjustQualsOfOverlappingPairedFragments(
                 &mut first[i],
                 &mut second[0],
-                true,
+                setConflictingToZero,
+                halfOfPcrSnvQual,
+                halfOfPcrIndelQual,
             )?;
         }
     }

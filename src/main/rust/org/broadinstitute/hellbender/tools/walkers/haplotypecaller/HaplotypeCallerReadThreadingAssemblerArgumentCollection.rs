@@ -12,6 +12,7 @@ pub struct HaplotypeCallerReadThreadingAssemblerArgumentCollection {
     pub useLinkedDeBruijnGraph: bool,
     pub disableArtificialHaplotypeRecovery: bool,
     pub doNotRecoverDanglingBranches: bool,
+    pub haplotypeHistogramOutput: Option<std::path::PathBuf>,
 }
 impl HaplotypeCallerReadThreadingAssemblerArgumentCollection {
     pub fn makeReadThreadingAssembler(&self) -> HtsResult<ReadThreadingAssembler> {
@@ -32,6 +33,9 @@ impl HaplotypeCallerReadThreadingAssemblerArgumentCollection {
         assembler.setRecoverAllDanglingBranches(opts.recoverAllDanglingBranches);
         assembler.setMinDanglingBranchLength(opts.minDanglingBranchLength);
         assembler.setArtificialHaplotypeRecoveryMode(self.disableArtificialHaplotypeRecovery)?;
+        if let Some(path) = &self.haplotypeHistogramOutput {
+            assembler.setDebugHistogramOutput(path.clone());
+        }
         Ok(assembler)
     }
 }

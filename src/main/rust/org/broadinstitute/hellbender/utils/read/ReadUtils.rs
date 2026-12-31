@@ -25,7 +25,12 @@ pub(crate) fn getAttributeAsString<'a>(
         _ => read.getAttribute(tag),
     }
     .map_err(|e| exception(e.className(), e))?;
-    mapAttributeAsString(value, tag, |s| s, |n| std::borrow::Cow::Owned(n.to_string()))
+    mapAttributeAsString(
+        value,
+        tag,
+        |s| s,
+        |n| std::borrow::Cow::Owned(n.to_string()),
+    )
 }
 
 // An integral attribute renders as canonical decimal text. Allow a caller
@@ -56,7 +61,8 @@ pub(crate) fn mapAttributeAsString<'a, T>(
         // Short[], int[] and float[] produce identity-dependent Java
         // strings. Never substitute an invented quality sequence.
         Some(v) => {
-            let n = v.asInteger()
+            let n = v
+                .asInteger()
                 .ok_or_else(|| unsupported(&format!("non-byte array {tag} tag")))?;
             return Ok(Some(decimal(n)));
         }
@@ -87,20 +93,44 @@ fn indelQualities(
     use crate::queryname_sam::exception;
     use ruhtsjdk::htsjdk::samtools::SAMUtils;
     let text = getAttributeAsString(read, tag)?;
-    let qualities = SAMUtils::fastqToPhred(text.as_deref())
-        .map_err(|e| exception(e.className(), e))?;
+    let qualities =
+        SAMUtils::fastqToPhred(text.as_deref()).map_err(|e| exception(e.className(), e))?;
     Ok(qualities.unwrap_or_else(|| {
         let count = knownCount.unwrap_or_else(|| read.getBaseQualities().unwrap_or_default().len());
         vec![DEFAULT_INSERTION_DELETION_QUAL; count]
     }))
 }
 
-pub(crate) fn getBaseInsertionQualities(read: &SAMRecord, count: Option<usize>) -> HtsResult<Vec<u8>> {
+pub(crate) fn getBaseInsertionQualities(
+    read: &SAMRecord,
+    count: Option<usize>,
+) -> HtsResult<Vec<u8>> {
     indelQualities(read, "BI", count)
 }
 
-pub(crate) fn getBaseDeletionQualities(read: &SAMRecord, count: Option<usize>) -> HtsResult<Vec<u8>> {
+pub(crate) fn getBaseDeletionQualities(
+    read: &SAMRecord,
+    count: Option<usize>,
+) -> HtsResult<Vec<u8>> {
     indelQualities(read, "BD", count)
+}
+
+fn setIndelQualities(read: &mut SAMRecord, tag: &'static str, qualities: &[u8]) -> HtsResult<()> {
+    use crate::queryname_sam::{exception, sam_error};
+    use ruhtsjdk::htsjdk::samtools::SAMUtils;
+    let text = SAMUtils::phredToFastq(qualities)
+        .map_err(|e| exception(e.className(), e))?
+        .unwrap_or_default();
+    read.setAttribute(tag, SAMTagValue::String(text))
+        .map_err(|e| sam_error(e.into()))
+}
+
+pub(crate) fn setDeletionBaseQualities(read: &mut SAMRecord, qualities: &[u8]) -> HtsResult<()> {
+    setIndelQualities(read, "BD", qualities)
+}
+
+pub(crate) fn setInsertionBaseQualities(read: &mut SAMRecord, qualities: &[u8]) -> HtsResult<()> {
+    setIndelQualities(read, "BI", qualities)
 }
 
 pub const CANNOT_COMPUTE_ADAPTOR_BOUNDARY: i32 = i32::MIN;
@@ -214,7 +244,13 @@ pub(crate) fn getSoftEnd(read: &SAMRecord) -> HtsResult<i32> {
     use ruhtsjdk::htsjdk::samtools::CigarOperator as Op;
     let end = read.getAlignmentEnd().map_err(sam_error)?;
     let mut stop = end;
-    for e in read.getCigar().map_err(sam_error)?.getCigarElements().iter().rev() {
+    for e in read
+        .getCigar()
+        .map_err(sam_error)?
+        .getCigarElements()
+        .iter()
+        .rev()
+    {
         match e.getOperator() {
             Op::S => stop = stop.wrapping_add(e.getLength()),
             Op::H => {}
@@ -227,22 +263,54 @@ pub(crate) fn getSoftEnd(read: &SAMRecord) -> HtsResult<i32> {
 /// Quality at an aligned reference base. Deletions and reference skips
 /// have a read offset but no corresponding quality.
 pub(crate) fn getReadBaseQualityAtReferenceCoordinate(
-    read:&SAMRecord, refCoord:i32,
+    read: &SAMRecord,
+    refCoord: i32,
 ) -> HtsResult<Option<i8>> {
     use crate::queryname_sam::sam_error;
-    if refCoord < read.getAlignmentStart() || read.getAlignmentEnd().map_err(sam_error)? < refCoord {
+    if refCoord < read.getAlignmentStart() || read.getAlignmentEnd().map_err(sam_error)? < refCoord
+    {
         return Ok(None);
     }
-    let offset=getReadIndexForReferenceCoordinate(getSoftStart(read)?, read.getCigar().map_err(sam_error)?,refCoord);
+    let offset = getReadIndexForReferenceCoordinate(
+        getSoftStart(read)?,
+        read.getCigar().map_err(sam_error)?,
+        refCoord,
+    );
     match offset {
-        Some((index,op)) if op.consumesReadBases() => {
-            let qualities=read.getBaseQualities().unwrap_or_default();
+        Some((index, op)) if op.consumesReadBases() => {
+            let qualities = read.getBaseQualities().unwrap_or_default();
             let quality=qualities.get(index as usize).ok_or_else(||Failure(3,format!(
                 "java.lang.ArrayIndexOutOfBoundsException: Index {index} out of bounds for length {}",
                 qualities.len()
             )))?;
             Ok(Some(*quality as i8))
         }
-        _ => Ok(None)
+        _ => Ok(None),
+    }
+}
+
+/// ReadUtils.isF2R1. An unpaired read is never first of pair.
+pub(crate) fn isF2R1(read: &ruhtsjdk::htsjdk::samtools::SAMRecord) -> bool {
+    let flags = read.getFlags();
+    (flags & 0x10 != 0) == (flags & 0x41 == 0x41)
+}
+
+/// SAM floating-point fields cannot use the metrics-file placeholders.
+pub(crate) fn parseFloatAttribute(text: &str) -> Option<f32> {
+    if matches!(text, "?" | "-?") {
+        return None;
+    }
+    ruhtsjdk::htsjdk::samtools::util::FormatUtil::new()
+        .parseFloat(text)
+        .ok()
+}
+pub(crate) fn asFloatAttribute(value: &SAMTagValue) -> Option<f32> {
+    match value {
+        SAMTagValue::Float(x) => Some(*x),
+        SAMTagValue::String(s) => parseFloatAttribute(s),
+        SAMTagValue::Character(c) if (48..=57).contains(c) => Some(f32::from(*c - 48)),
+        // Direct integer rounding agrees with parsing its exact
+        // decimal expansion as a Java float.
+        other => other.asInteger().map(|v| v as f32),
     }
 }

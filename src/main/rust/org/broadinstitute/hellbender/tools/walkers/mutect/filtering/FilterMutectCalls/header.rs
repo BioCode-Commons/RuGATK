@@ -5,7 +5,7 @@ pub(super) fn outputHeader(input:&VCFHeader,command:Vec<VCFMetadataLine>)->HtsRe
  let mut lines=input.getMetaDataInSortedOrder().map_err(internal)?;
  lines.retain(|line|line.getKey()!="filtering_status");
  lines.push(VCFHeaderLine::new("filtering_status","These calls have been filtered by FilterMutectCalls to label false positives with a list of failed filters and true positives with PASS.").map_err(internal)?.into());
- lines.push(VCFInfoHeaderLine::new("STRQ",1,VCFHeaderLineType::Integer,"Phred-scaled quality that alt alleles in STRs are not polymerase slippage errors").map_err(internal)?.into());
+ lines.push(crate::gatk_vcf_header_lines_native::getInfoLine(crate::gatk_vcf_constants::POLYMERASE_SLIPPAGE_QUAL_KEY)?.into());
  for(name,description)in [
   ("PASS","Site contains at least one allele that passes filters"),
   ("slippage","Site filtered due to contraction of short tandem repeat region"),

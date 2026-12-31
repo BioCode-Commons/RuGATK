@@ -133,6 +133,8 @@ pub struct M2ArgumentCollection {
     pub germlineResource: Option<String>,
     pub afOfAllelesNotInGermlineResource: f64,
     pub mitochondria: bool,
+    /// Resolved after command-line validation. None denotes the standard set.
+    pub somaticAnnotations: Option<Vec<&'static str>>,
     pub maxPermutectRefCount: i32,
     pub maxPermutectAltCount: i32,
     pub permutectNonArtifactRatio: i32,
@@ -172,6 +174,7 @@ impl Default for M2ArgumentCollection {
             germlineResource: None,
             afOfAllelesNotInGermlineResource: -1.,
             mitochondria: false,
+            somaticAnnotations: None,
             maxPermutectRefCount: DEFAULT_PERMUTECT_REF_DOWNSAMPLE,
             maxPermutectAltCount: DEFAULT_PERMUTECT_ALT_DOWNSAMPLE,
             permutectNonArtifactRatio: DEFAULT_PERMUTECT_NON_ARTIFACT_RATIO,
@@ -202,6 +205,12 @@ impl Default for M2ArgumentCollection {
 }
 
 impl M2ArgumentCollection {
+    pub(crate) fn usesAnnotation(&self, name: &str) -> bool {
+        self.somaticAnnotations.as_ref().map_or_else(
+            || name != "OriginalAlignment" || self.mitochondria,
+            |selected| selected.contains(&name),
+        )
+    }
     pub fn getDefaultMaxMnpDistance(&self) -> i32 {
         1
     }

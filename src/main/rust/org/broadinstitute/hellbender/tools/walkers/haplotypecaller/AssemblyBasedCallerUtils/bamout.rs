@@ -40,11 +40,28 @@ pub fn annotateReadLikelihoodsWithRegions(
     isNaturalLog: bool,
     callableRegion: &SimpleInterval,
 ) -> HtsResult<()> {
+    annotateSelectedReadRegions(
+        &haplotypes.iter().collect::<Vec<_>>(),
+        samples,
+        reads,
+        isNaturalLog,
+        callableRegion,
+    )
+}
+
+pub(crate) fn annotateSelectedReadRegions(
+    haplotypes: &[&Haplotype],
+    samples: &[SampleEvidenceLikelihoods],
+    reads: &mut [&mut [SAMRecord]],
+    isNaturalLog: bool,
+    callableRegion: &SimpleInterval,
+) -> HtsResult<()> {
     if reads.len() != samples.len() {
         return Err(internal("Read and likelihood sample counts differ"));
     }
     let priorities = haplotypes
         .iter()
+        .copied()
         .map(haplotypeAlignmentTiebreakingPriority)
         .collect::<Vec<_>>();
     let mut bestHaplotypes = Vec::new();
@@ -81,7 +98,7 @@ pub fn annotateReadLikelihoodsWithRegions(
 
 pub const SUPPORTED_ALLELES_TAG: &str = "XA";
 
-fn appendSupportedAllele(read: &mut SAMRecord, allele: &str) -> HtsResult<()> {
+pub(crate) fn appendSupportedAllele(read: &mut SAMRecord, allele: &str) -> HtsResult<()> {
     use crate::queryname_sam::unsupported;
 
     // SAMRecordToGATKReadAdapter.getAttributeAsString permits old numeric

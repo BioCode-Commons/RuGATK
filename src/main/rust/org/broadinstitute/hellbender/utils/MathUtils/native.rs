@@ -182,3 +182,17 @@ pub fn approximateLog10SumLog10(a: f64, b: f64) -> f64 {
         0.0
     }
 }
+
+// MathUtils.normalizeSumToOne preserves input order, and the all-zero
+// case produces NaN for each entry, just as division by zero does in Java.
+pub(crate) fn normalizeSumToOne(values: &mut [f64]) -> crate::failure::HtsResult<()> {
+    let sum = values.iter().fold(0., |a, b| a + b);
+    if !(sum >= 0.) {
+        return Err(crate::queryname_sam::exception("java.lang.IllegalArgumentException", format!(
+            "Values in probability array sum to a negative number {}",
+            rupicard_jdk::java::lang::double::toString(sum)
+        )));
+    }
+    for v in values { *v /= sum; }
+    Ok(())
+}

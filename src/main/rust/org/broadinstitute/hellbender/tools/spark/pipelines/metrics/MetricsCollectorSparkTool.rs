@@ -54,7 +54,7 @@ pub(crate) fn getDefaultHeaders(
         declarations.push(("tmp-dir", None));
     }
     Ok([
-        getCommandLineWithSpecialArguments(tool, args, &declarations, tool == "MarkDuplicatesSpark"),
+        getCommandLineWithSpecialArguments(tool, args, &declarations, matches!(tool, "MarkDuplicatesSpark" | "ExampleCollectSingleMetricsSpark" | "ExampleCollectMultiMetricsSpark")),
         format!("Started on: {}", getDateTimeForDisplay()?),
     ])
 }

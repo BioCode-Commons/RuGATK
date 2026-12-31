@@ -259,6 +259,7 @@ mod correction_ownership_tests {
         for linked in [false,true]{
             let mut args=AssemblyBasedCallerArgumentCollection::default();
             args.assemblerArgs.useLinkedDeBruijnGraph=linked;
+            args.assemblerArgs.haplotypeHistogramOutput=Some("counts.txt".into());
             args.assemblerArgs.assemblerArgs.kmerSizes=vec![11];
             let engine=args.createReadThreadingAssembler()?;
             assert_eq!(engine.generateSeqGraph,!linked);
@@ -268,6 +269,9 @@ mod correction_ownership_tests {
             let result=engine.runLocalAssembly(&mut GraphContext::default(),&region,reference,&header,args.danglingEndSWParameters,args.haplotypeToReferenceSWParameters)?;
             assert_eq!(result.getReferenceHaplotype().getBases(),&bases[..]);
             assert_eq!(result.getHaplotypeCount(),2,"linked={linked}");
+            let stats=engine.debugOutput.as_ref().unwrap();
+            assert_eq!(stats.haplotypeHistogram.borrow().toString()?,"2,1");
+            assert_eq!(stats.kmersUsedHistogram.borrow().toString()?,"11,1");
             let recovered=result.getHaplotypeList().iter().find(|h|!h.isReference()).unwrap();
             assert_eq!(recovered.getBases(),alt.as_slice());
             assert_eq!(recovered.getKmerSize(),11);

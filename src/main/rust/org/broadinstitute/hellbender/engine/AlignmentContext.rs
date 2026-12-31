@@ -63,3 +63,34 @@ impl AlignmentContext<'_> {
         self.elements.iter().map(PileupElement)
     }
 }
+
+impl<'a> AlignmentContext<'a> {
+    /// Resolve the shared read view at the current CIGAR operation once per
+    /// pileup entry. Both assembly callers use the same reference offsets.
+    pub(crate) fn activityElements(
+        &self,
+    ) -> HtsResult<
+        Vec<
+            crate::pileup_element::PileupElement<
+                'a,
+                crate::locus_read_native::LocusRead<'static, ()>,
+            >,
+        >,
+    > {
+        use crate::failure::Failure;
+        self.elements
+            .iter()
+            .map(|row| {
+                let details = row
+                    .read
+                    .as_ref()
+                    .ok_or_else(|| Failure(3, "Missing activity read".into()))?;
+                let read = details
+                    .activity
+                    .as_deref()
+                    .ok_or_else(|| Failure(3, "Missing activity CIGAR".into()))?;
+                read.atReferenceOffset(row.offset, self.getStart().wrapping_sub(details.start))
+            })
+            .collect()
+    }
+}

@@ -100,3 +100,27 @@ pub fn onStartup<'a, F>(
     };
     makeReadShards(intervals, assemblyRegionArgs, dictionary, readsSource)
 }
+
+/// Merge intersecting padded intervals before opening a shared indexed stream.
+pub(crate) fn readsForShard<'a>(
+    reads: &'a mut crate::read_walker_native::ReadsPathDataSource<'_>,
+    header: &ruhtsjdk::htsjdk::samtools::SAMFileHeader,
+    paddedSpans: &[crate::simple_interval::SimpleInterval],
+) -> HtsResult<Box<dyn Iterator<Item = HtsResult<ruhtsjdk::htsjdk::samtools::SAMRecord>> + 'a>> {
+    use crate::variant_walker_base_native::internal;
+    use ruhtsjdk::htsjdk::samtools::QueryInterval;
+    let mut query = paddedSpans
+        .iter()
+        .map(|i| {
+            QueryInterval::new(
+                header.getSequenceIndex(i.getContig()),
+                i.getStart(),
+                i.getEnd(),
+            )
+            .map_err(internal)
+        })
+        .collect::<HtsResult<Vec<_>>>()?;
+    query = QueryInterval::optimizeIntervals(&mut query);
+    reads.setTraversalBounds(&query, false)?;
+    reads.iteratorForIntervals(&query)
+}

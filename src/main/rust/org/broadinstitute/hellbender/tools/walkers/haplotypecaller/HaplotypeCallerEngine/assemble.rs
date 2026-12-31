@@ -95,16 +95,26 @@ impl GenotypingInput<'_> {
         readLikelihoods: &[crate::allele_likelihoods_native::SampleEvidenceLikelihoods],
         caller: &AssemblyBasedCallerArgumentCollection,
     ) -> HtsResult<()> {
+        self.realignWithLogScale(readLikelihoods, caller, false)
+    }
+
+    pub(crate) fn realignWithLogScale(
+        &mut self,
+        readLikelihoods: &[crate::allele_likelihoods_native::SampleEvidenceLikelihoods],
+        caller: &AssemblyBasedCallerArgumentCollection,
+        isNaturalLog: bool,
+    ) -> HtsResult<()> {
         let params = caller.getReadToHaplotypeSWParameters()?;
         let reads: Vec<_> = self.reads.iter().map(Vec::as_slice).collect();
-        let replacements = crate::assembly_based_caller_utils_native::realignRecordsToTheirBestHaplotype(
+        let replacements = crate::assembly_based_caller_utils_native::realignRecordsToTheirBestHaplotypeWithAligner(
             self.assemblyResult.getHaplotypeList(),
             readLikelihoods,
             &reads,
-            false,
+            isNaturalLog,
             self.assemblyResult.getReferenceHaplotype(),
             &self.paddedReferenceLoc,
             params,
+            caller.smithWatermanImplementation,
         )?;
         let mut records: Vec<_> = self.reads.iter_mut().map(Vec::as_mut_slice).collect();
         crate::allele_likelihoods_native::changeEvidenceRecords(
@@ -116,7 +126,7 @@ impl GenotypingInput<'_> {
     }
 }
 
-const MINIMUM_READ_LENGTH_AFTER_TRIMMING: i32 = 10;
+use crate::assembly_based_caller_utils_native::MINIMUM_READ_LENGTH_AFTER_TRIMMING;
 
 /// LinkedHashSet semantics for the rejected records. A hash collision
 /// must not discard a distinct read. Records with equal SAM fields always
@@ -177,12 +187,38 @@ impl<'span> RegionPreparation<'span> {
         trimmer: &AssemblyRegionTrimmer<'_>,
         graphs: &mut GraphContext,
         goodAndBadPileupEvents: impl FnOnce() -> HtsResult<(Vec<Event>, Vec<Event>)>,
-        mut warnOnce: impl FnMut(&str),
+        warnOnce: impl FnMut(&str),
     ) -> HtsResult<AssembledRegion<'r>>
     where
         'span: 'r,
     {
-        let (VCpriors, givenAlleles) = match decision {
+        self.callRegionWithEventOutput(
+            decision, region, samplesList, args, referenceContext, window, engine, trimmer,
+            graphs, goodAndBadPileupEvents, warnOnce, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn callRegionWithEventOutput<'r>(
+        &self,
+        decision: RegionDecision,
+        region: &'r mut AssemblyRegionReads<'_>,
+        samplesList: &impl SampleList,
+        args: &AssemblyOptions<'_>,
+        referenceContext: &mut ReferenceContext,
+        window: &SimpleInterval,
+        engine: &ReadThreadingAssembler,
+        trimmer: &AssemblyRegionTrimmer<'_>,
+        graphs: &mut GraphContext,
+        goodAndBadPileupEvents: impl FnOnce() -> HtsResult<(Vec<Event>, Vec<Event>)>,
+        mut warnOnce: impl FnMut(&str),
+        eventOutput: Option<&mut super::assembly_events::AssemblyEventWriter>,
+    ) -> HtsResult<AssembledRegion<'r>>
+    where
+        'span: 'r,
+    {
+        let (VCpriors, givenAlleles, somatic) = match decision {
+            RegionDecision::AssembleSomatic { givenAlleles } => (Vec::new(), givenAlleles, true),
             RegionDecision::NoCalls => return Ok(AssembledRegion::NoCalls),
             RegionDecision::ReferenceModelForNoVariation { VCpriors } => {
                 return Ok(AssembledRegion::ReferenceModelForNoVariation {
@@ -193,7 +229,7 @@ impl<'span> RegionPreparation<'span> {
             RegionDecision::Assemble {
                 VCpriors,
                 givenAlleles,
-            } => (VCpriors, givenAlleles),
+            } => (VCpriors, givenAlleles, false),
         };
         if args.pileupDetectionArgs.generatePDHaplotypes
             || args.pileupDetectionArgs.debugPileupStdout
@@ -212,9 +248,12 @@ impl<'span> RegionPreparation<'span> {
             referenceContext,
             engine,
             graphs,
-            !args.doNotCorrectOverlappingBaseQualities,
+            !somatic && !args.doNotCorrectOverlappingBaseQualities,
             false,
         )?;
+        if let Some(writer) = eventOutput {
+            writer.addAssembledVariantsToEventMapOutput(untrimmed.getVariationEvents(args.maxMnpDistance)?)?;
+        }
         let original = untrimmed.regionForGenotyping;
         let active = AssemblyRegion {
             activeSpan: self.span,
@@ -225,28 +264,40 @@ impl<'span> RegionPreparation<'span> {
         };
         let (good, bad) = goodAndBadPileupEvents()?;
         let bad = bad.into_iter().collect();
+        let noExclusions = std::collections::HashSet::new();
         let events = allVariationEvents(
             untrimmed.getVariationEvents(args.maxMnpDistance)?,
             &good,
-            &bad,
+            // Mutect2 includes bad assembled events when computing the trim span.
+            if somatic { &noExclusions } else { &bad },
             &givenAlleles,
         );
         let trim = trimmer.trim(&active, &events, referenceContext, window)?;
-        if !trim.isVariationPresent() && !args.disableOptimizations {
+        if !trim.isVariationPresent() && (somatic || !args.disableOptimizations) {
             return Ok(AssembledRegion::ReferenceModelForNoVariation {
                 VCpriors,
                 needsFinalization: false,
             });
         }
         let region = trim.getVariantRegion()?;
-        let sw = args.caller.getHaplotypeToReferenceSWParameters();
-        let mut result = untrimmed
-            .asAssemblyResultSet()
-            .trimTo(&region)?
-            .addGivenAlleles(&givenAlleles, args.maxMnpDistance, sw)?;
-        if result.removeHaplotypesWithBadAlleles(&bad)? {
-            warnOnce(HAPLOTYPE_DELETION_WARNING);
-        }
+        let sw = crate::assembly_result_set_native::ReferenceAlignment(
+            args.caller.getHaplotypeToReferenceSWParameters(),
+            args.caller.smithWatermanImplementation,
+        );
+        let trimmed = untrimmed.asAssemblyResultSet().trimTo(&region)?;
+        let mut filter = |result: &mut GenotypingAssembly| -> HtsResult<()> {
+            if result.removeHaplotypesWithBadAlleles(&bad)? {
+                warnOnce(HAPLOTYPE_DELETION_WARNING);
+            }
+            Ok(())
+        };
+        let mut result = if somatic {
+            trimmed.addGivenAllelesWithPreparation(&givenAlleles, args.maxMnpDistance, sw, filter)?
+        } else {
+            let mut result = trimmed.addGivenAlleles(&givenAlleles, args.maxMnpDistance, sw)?;
+            filter(&mut result)?;
+            result
+        };
         result.injectPileupEvents(
             &original.hardClippedPileupReads,
             args.pileupDetectionArgs,
@@ -256,7 +307,19 @@ impl<'span> RegionPreparation<'span> {
             args.maxMnpDistance,
             sw,
         )?;
-        let (kept, filtered) = filterNonPassingReads(region.reads, self, args)?;
+        let (kept, filtered) = if somatic {
+            if !result.isVariationPresent() {
+                return Ok(AssembledRegion::ReferenceModelForNoVariation {
+                    VCpriors,
+                    needsFinalization: false,
+                });
+            }
+            let mut reads = region.reads;
+            crate::mutect2_engine::removeReadStubs(&mut reads);
+            (reads, Vec::new())
+        } else {
+            filterNonPassingReads(region.reads, self, args)?
+        };
         let perSampleFilteredReadList =
             splitRecordsBySample(samplesList, self.readsHeader, filtered)?;
         if !result.isVariationPresent() && !args.disableOptimizations {
@@ -265,10 +328,10 @@ impl<'span> RegionPreparation<'span> {
                 needsFinalization: false,
             });
         }
-        if args.dontGenotype {
+        if !somatic && args.dontGenotype {
             return Ok(AssembledRegion::NoCalls);
         }
-        if kept.is_empty() && !args.disableOptimizations {
+        if !somatic && kept.is_empty() && !args.disableOptimizations {
             return Ok(AssembledRegion::ReferenceModelForNoVariation {
                 VCpriors,
                 needsFinalization: false,

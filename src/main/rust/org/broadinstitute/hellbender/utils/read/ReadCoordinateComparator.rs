@@ -3,19 +3,13 @@
 #![allow(non_snake_case)]
 use crate::{
     headerless_sam_record_coordinate_comparator::HeaderlessSAMRecordCoordinateComparator,
-    read_walker_native::mapped,
+    read_walker_native::{library::mate_unmapped as mateIsUnmapped, mapped},
 };
 use ruhtsjdk::htsjdk::samtools::{SAMFileHeader, SAMRecord, SAMRecordQueryNameComparator};
 use std::cmp::Ordering;
 
 pub(crate) struct ReadCoordinateComparator<'a> {
     pub(crate) header: &'a SAMFileHeader,
-}
-
-fn mateIsUnmapped(read: &SAMRecord) -> bool {
-    read.getFlags() & 8 != 0
-        || read.getMateReferenceName() == "*"
-        || read.getMateAlignmentStart() == 0
 }
 
 fn getSAMFlagsForRead(read: &SAMRecord) -> i32 {

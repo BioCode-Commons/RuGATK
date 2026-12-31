@@ -10,7 +10,8 @@ use crate::{
 use ruhtsjdk::htsjdk::samtools::SAMRecord;
 use rupicard_jdk::java::{
     lang::object::{JavaEq, JavaHash},
-    util::hash_map::HashMap as JavaMap,
+    lang::j_str::JStr,
+    util::hash_map::{HashMap as JavaMap, StringValueMap},
 };
 use std::collections::HashMap;
 
@@ -101,6 +102,18 @@ pub fn groupEvidence<'a>(
     matrix: LikelihoodMatrix<'_>,
     isNaturalLog: bool,
     independentMates: bool,
+    warn: impl FnMut(&str),
+) -> HtsResult<GroupedEvidence<'a>> {
+    groupSelectedEvidence(&reads.iter().collect::<Vec<_>>(), matrix, isNaturalLog, independentMates, warn)
+}
+
+/// Selected reads stay in the original likelihood-column order. This also
+/// accepts clipped and borrowed reads from the same assembled region.
+pub(crate) fn groupSelectedEvidence<'a>(
+    reads: &[&'a SAMRecord],
+    matrix: LikelihoodMatrix<'_>,
+    isNaturalLog: bool,
+    independentMates: bool,
     mut warn: impl FnMut(&str),
 ) -> HtsResult<GroupedEvidence<'a>> {
     if reads.len() != matrix.evidenceCount() as usize {
@@ -118,15 +131,21 @@ pub fn groupEvidence<'a>(
         byRead = byKey(keys.iter().copied())?;
         byRead.values().map_err(internal)?.collect()
     } else {
-        if reads.iter().any(|r| r.getReadName().is_none()) {
-            return Err(exception(
-                "java.lang.NullPointerException",
-                "element cannot be mapped to a null key",
-            ));
+        // Name keys have a JVM string ordering even in a tree bin. Keep
+        // insertion and iteration order identical to Collectors.groupingBy.
+        let mut names = StringValueMap::<Vec<usize>>::default();
+        for (i, read) in reads.iter().enumerate() {
+            let name = read.getReadName().ok_or_else(|| {
+                exception(
+                    "java.lang.NullPointerException",
+                    "element cannot be mapped to a null key",
+                )
+            })?;
+            names.compute_if_absent(Some(JStr::from(name)), |_| Vec::new()).push(i);
         }
-        byName = byKey(reads.iter().map(|r| r.getReadName().expect("non-null key")))?;
+        byName = names;
         (keys, latest) = identify(reads)?;
-        byName.values().map_err(internal)?.collect()
+        byName.values().collect()
     };
     let mut likelihoods = vec![vec![0.0; groups.len()]; matrix.rows().len()];
     for (j, indices) in groups.iter().enumerate() {
@@ -142,7 +161,7 @@ pub fn groupEvidence<'a>(
     let mut members = Vec::with_capacity(2);
     for indices in groups {
         members.clear();
-        members.extend(indices.iter().map(|&i| &reads[i]));
+        members.extend(indices.iter().map(|&i| reads[i]));
         fragments.push(Fragment::createAndAvoidFailure(&members, &mut warn)?);
     }
     Ok(GroupedEvidence {
@@ -245,6 +264,15 @@ impl<'read> GroupedEvidence<'read> {
 }
 
 impl<'group, 'read> MarginalizedEvidence<'group, 'read> {
+    pub(crate) fn marginalize(&self, map: &AlleleIndexMap) -> HtsResult<Self> {
+        let likelihoods = marginalLikelihoodsDirect(&self.likelihoods, self.fragments.len(), map)?;
+        Ok(Self {
+            fragments: self.fragments.clone(),
+            likelihoods,
+            isNaturalLog: self.isNaturalLog,
+        })
+    }
+
     pub fn evidence(&self) -> &[&'group Fragment<'read>] {
         &self.fragments
     }
@@ -386,8 +414,30 @@ use ruhtsjdk::htsjdk::variant::variantcontext::Allele;
 
 /// The single-candidate addMissingAlleles path used by HaplotypeCaller.
 /// Alleles and likelihood rows are in the same order for every sample.
+/// Both read and fragment matrices use the same NON_REF likelihood rule.
+pub trait AlleleProjection {
+    fn values(&self) -> &[Vec<f64>];
+    fn values_mut(&mut self) -> &mut Vec<Vec<f64>>;
+    fn count(&self) -> usize;
+    fn project(&mut self, map: &AlleleIndexMap) -> HtsResult<()> {
+        let values = marginalLikelihoodsDirect(self.values(), self.count(), map)?;
+        *self.values_mut() = values;
+        Ok(())
+    }
+}
+impl AlleleProjection for MarginalizedReads<'_> {
+    fn values(&self) -> &[Vec<f64>] { &self.values }
+    fn values_mut(&mut self) -> &mut Vec<Vec<f64>> { &mut self.values }
+    fn count(&self) -> usize { self.evidence.len() }
+}
+impl AlleleProjection for MarginalizedEvidence<'_, '_> {
+    fn values(&self) -> &[Vec<f64>] { &self.likelihoods }
+    fn values_mut(&mut self) -> &mut Vec<Vec<f64>> { &mut self.likelihoods }
+    fn count(&self) -> usize { self.fragments.len() }
+}
+
 pub fn addNonReferenceAllele(
-    samples: &mut [MarginalizedReads<'_>],
+    samples: &mut [impl AlleleProjection],
     alleles: &mut Vec<Allele>,
     nonRefAllele: &Allele,
 ) -> HtsResult<()> {
@@ -402,7 +452,7 @@ pub fn addNonReferenceAllele(
     }
     if samples
         .iter()
-        .any(|sample| sample.values.len() != alleles.len())
+        .any(|sample| sample.values().len() != alleles.len())
     {
         return Err(crate::failure::Failure(
             3,
@@ -412,9 +462,8 @@ pub fn addNonReferenceAllele(
     let index = alleles.len();
     alleles.push(nonRefAllele.clone());
     for sample in samples.iter_mut() {
-        sample
-            .values
-            .push(vec![f64::NEG_INFINITY; sample.evidence.len()]);
+        let count = sample.count();
+        sample.values_mut().push(vec![f64::NEG_INFINITY; count]);
     }
     updateNonRefValues(samples, index, alleles, None);
     Ok(())
@@ -444,7 +493,7 @@ pub fn updateNonRefAlleleLikelihoods(
 }
 
 fn updateNonRefValues(
-    samples: &mut [MarginalizedReads<'_>],
+    samples: &mut [impl AlleleProjection],
     nonRefAlleleIndex: usize,
     alleles: &[Allele],
     allelesToConsider: Option<&[Allele]>,
@@ -459,8 +508,9 @@ fn updateNonRefValues(
         })
         .collect::<Vec<_>>();
     for sample in samples {
-        let rows = &mut sample.values;
-        for r in 0..sample.evidence.len() {
+        let count = sample.count();
+        let rows = sample.values_mut();
+        for r in 0..count {
             // searchBestAllele(s,r,true) starts at row zero with strict
             // comparisons. An initial NaN survives, as do signed-zero ties.
             let mut best = rows[0][r];

@@ -115,3 +115,93 @@ impl SomaticReferenceConfidenceModel {
     ) {
     }
 }
+
+// Match Mutect2Engine's three regions. The two flanks retain finalized
+// reads, whereas only evidence retained by the HMM enters the center.
+use crate::{
+    assembly_based_caller_utils_native::{getPileupsOverReference, ReferenceEvidence},
+    clipping_op_native::elements,
+    gatk_variant_context_utils_native::getOverlappingVariantContext,
+    queryname_sam::sam_error,
+    reference_confidence_model::native::ReferenceRead,
+    reference_context_native::ReferenceContext,
+    simple_interval::SimpleInterval,
+};
+use ruhtsjdk::htsjdk::{
+    samtools::{SAMFileHeader, SAMRecord},
+    variant::variantcontext::{VariantContext, VariantContextBuilder},
+};
+use std::borrow::Borrow;
+
+impl SomaticReferenceConfidenceModel {
+    pub(crate) fn calculateRefConfidence<R: Borrow<SAMRecord>>(
+        &mut self,
+        sample: &str,
+        header: &SAMFileHeader,
+        span: &SimpleInterval,
+        reference: &mut ReferenceContext,
+        reads: &[R],
+        calls: &[VariantContext],
+    ) -> HtsResult<Vec<VariantContext>> {
+        let contig = span.getContig();
+        let bases = reference.getBases(contig, span.getStart(), span.getEnd())?;
+        let cigars = reads
+            .iter()
+            .map(|r| r.borrow().getCigar().map(elements).map_err(sam_error))
+            .collect::<HtsResult<Vec<_>>>()?;
+        let evidence = reads
+            .iter()
+            .zip(&cigars)
+            .map(|(r, cigar)| {
+                let r = r.borrow();
+                ReferenceEvidence::new(
+                    r,
+                    ReferenceRead::new(
+                        r.getReadBases().unwrap_or_default(),
+                        r.getBaseQualities().unwrap_or_default(),
+                        cigar,
+                    ),
+                )
+            })
+            .collect::<HtsResult<Vec<_>>>()?;
+        let pileups = getPileupsOverReference(header, span, &evidence)?;
+        if bases.len() != pileups.len() {
+            return Err(internal(
+                "Inconsistent somatic reference and pileup lengths",
+            ));
+        }
+        let mut result = Vec::with_capacity(bases.len());
+        for (offset, (&base, pile)) in bases.iter().zip(&pileups).enumerate() {
+            let pos = span.getStart() + offset as i32;
+            if let Some(call) =
+                getOverlappingVariantContext(contig, pos, calls).filter(|c| c.getStart() == pos)
+            {
+                result.push(call.clone());
+                continue;
+            }
+            let pileup = ReadPileup::new(pile);
+            let site = self.calcGenotypeLikelihoodsOfRefVsAny(
+                2,
+                &pileup,
+                base,
+                crate::reference_confidence_model::BASE_QUAL_THRESHOLD,
+                true,
+            )?;
+            let allele = Allele::createByte(base, true).map_err(internal)?;
+            let mut gb = GenotypeBuilder::withAlleles(sample, vec![allele.clone(); 2]);
+            gb.AD(site.counts.getAD());
+            gb.DP(site.counts.getDP());
+            self.addGenotypeData(&site, &mut gb)?;
+            let mut v = VariantContextBuilder::withLocation(
+                "HC",
+                contig,
+                i64::from(pos),
+                i64::from(pos),
+                [allele, Allele::NON_REF_ALLELE],
+            );
+            v.genotypeList([gb.into_genotype()]);
+            result.push(v.makeOwned().map_err(internal)?);
+        }
+        Ok(result)
+    }
+}

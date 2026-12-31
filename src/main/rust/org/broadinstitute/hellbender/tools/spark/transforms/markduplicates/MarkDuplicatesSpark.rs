@@ -66,6 +66,15 @@ pub(crate) fn customCommandLineValidation(args: &ParsedArguments) -> HtsResult<O
 }
 
 impl Options {
+    /// ReadsPipelineSpark calls mark directly. The removal step belongs to
+    /// standalone MarkDuplicatesSpark and runs after duplicate marking.
+    pub(crate) fn for_reads_pipeline(args: &ParsedArguments<'_>) -> HtsResult<Self> {
+        let mut options = Self::forAlignment(args)?;
+        options.md.removeAllDuplicates = false;
+        options.md.removeSequencingDuplicates = false;
+        Ok(options)
+    }
+
     pub(crate) fn forAlignment(args: &ParsedArguments<'_>) -> HtsResult<Self> {
         // The pipeline exposes the marking arguments but no finder overrides.
         Ok(Self {
@@ -322,4 +331,23 @@ fn finish(
         settings,
         args.get("output").ok_or("Missing output")?,
     )
+}
+
+#[cfg(test)]
+mod pipeline_tests {
+    use super::*;
+    use rupicard_barclay::argparser::command_line_argument_parser::CommandLineArgumentParser;
+
+    #[test]
+    fn only_standalone_removes_marked_reads() {
+        let fields = crate::mark_duplicates_spark_arguments::ARGUMENTS;
+        let parser = CommandLineArgumentParser::new(&fields);
+        for flag in ["remove-all-duplicates", "remove-sequencing-duplicates"] {
+            let args = parser.parseArguments(&[format!("--{flag}"), "true".into()]).unwrap();
+            let standalone = customCommandLineValidation(&args).unwrap().md;
+            let pipeline = Options::for_reads_pipeline(&args).unwrap().md;
+            assert!(standalone.removeAllDuplicates || standalone.removeSequencingDuplicates);
+            assert!(!pipeline.removeAllDuplicates && !pipeline.removeSequencingDuplicates);
+        }
+    }
 }

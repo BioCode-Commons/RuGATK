@@ -61,7 +61,8 @@ pub(crate) fn runPipeline(args: &ParsedArguments, maxTaskFailures: i32) -> HtsRe
             "The local Spark variant walker does not load a BAM source.".into(),
         ));
     }
-    let mut walker = VariantWalkerSpark::initializeVariants(args, shardSize, maxTaskFailures)?;
+    let mut walker =
+        VariantWalkerSpark::initializeVariants(args, shardSize, maxTaskFailures, None)?;
     let result = walker
         .computePartitionReadExtents()
         .and_then(|_| crate::print_variants_spark::processVariants(&mut walker, args));
@@ -74,6 +75,7 @@ impl VariantWalkerSpark {
         args: &ParsedArguments,
         variantShardSize: i32,
         maxTaskFailures: i32,
+        readDictionary: Option<&SAMSequenceDictionary>,
     ) -> HtsResult<Self> {
         let drivingVariantFile = args.get("variant").ok_or("Missing variant input")?;
         let spec = args
@@ -86,7 +88,10 @@ impl VariantWalkerSpark {
             .map(|spec| GATKSparkTool::initializeReference(spec).map(|(_, dictionary)| dictionary))
             .transpose()?;
         let (mut reader, header) = VariantsSparkSource::getHeader(drivingVariantFile)?;
-        let dictionary = Self::getBestAvailableSequenceDictionary(&header, reference)?;
+        let dictionary = Self::getBestAvailableSequenceDictionary(
+            &header,
+            reference.or_else(|| readDictionary.cloned()),
+        )?;
         let (intervals, unmapped) = GATKSparkTool::initializeIntervals(args, Some(&dictionary))?;
         if unmapped {
             return Err(Failure(
@@ -99,7 +104,7 @@ impl VariantWalkerSpark {
         // addReferenceFilesForSpark still asks HTSJDK for a FASTA suffix.
         if let Some(spec) = spec {
             ReferenceSequenceFileFactory::getDefaultDictionaryForReferenceSequence(
-                spec.toPath().map_err(user)?
+                spec.toPath().map_err(user)?,
             )
             .map_err(|error| Failure(3, error.toString()))?;
         }
@@ -378,3 +383,7 @@ impl VariantWalkerSpark {
         Ok(())
     }
 }
+
+#[cfg(feature = "preview-file-tools")]
+#[path = "../../tools/examples/ExampleVariantWalkerSpark.rs"]
+pub(crate) mod example;

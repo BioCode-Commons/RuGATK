@@ -203,6 +203,8 @@ pub struct BwaMemAligner<'a> {
     minSeedLength: Option<i32>,
     splitFactor: Option<f32>,
     dropRatio: Option<f32>,
+    intraCtg: bool,
+    zDrop: Option<i32>,
     closed: bool,
 }
 impl BwaMemAligner<'static> {
@@ -237,6 +239,8 @@ impl<'a> BwaMemAligner<'a> {
             minSeedLength: None,
             splitFactor: None,
             dropRatio: None,
+            intraCtg: false,
+            zDrop: None,
             closed: false,
         })
     }
@@ -291,6 +295,17 @@ impl<'a> BwaMemAligner<'a> {
     pub(crate) fn setDropRatioOption(&mut self, ratio: f32) -> HtsResult<()> {
         self.ensureOpen()?;
         self.dropRatio = Some(ratio);
+        Ok(())
+    }
+
+    pub(crate) fn setIntraCtgOptions(&mut self) -> HtsResult<()> {
+        self.ensureOpen()?;
+        self.intraCtg = true;
+        Ok(())
+    }
+    pub(crate) fn setZDropOption(&mut self, z: i32) -> HtsResult<()> {
+        self.ensureOpen()?;
+        self.zDrop = Some(z);
         Ok(())
     }
 
@@ -375,6 +390,15 @@ impl<'a> BwaMemAligner<'a> {
             // exactly the count-prefixed, NUL-terminated sequences above.
             let p = unsafe {
                 let options = opts.0.as_ptr();
+                // Pinned mem_opt_t fields b, o_del, o_ins, pen_clip5 and pen_clip3.
+                if self.intraCtg {
+                    for (offset, value) in [(4, 9), (8, 16), (16, 16), (28, 5), (32, 5)] {
+                        options.add(offset).cast::<i32>().write(value);
+                    }
+                }
+                if let Some(z) = self.zDrop {
+                    options.add(40).cast::<i32>().write(z);
+                }
                 let flags = options.add(60).cast::<i32>();
                 if self.replaceFlags {
                     *flags = self.flags;

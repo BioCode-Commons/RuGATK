@@ -36,6 +36,58 @@ pub(crate) fn getInfoLine(name: &str) -> HtsResult<ruhtsjdk::htsjdk::variant::vc
         AS_UNIQUE_ALT_READ_SET_COUNT_KEY, ORIGINAL_CONTIG_MISMATCH_KEY,
     };
     let description = match name {
+        crate::gatk_vcf_constants::NORMAL_LOG_10_ODDS_KEY => return VCFInfoHeaderLine::new(
+            name, VCFHeaderLineCount::A, VCFHeaderLineType::Float,
+            "Normal log 10 likelihood ratio of diploid het or hom alt genotypes",
+        ).map_err(internal),
+        crate::gatk_vcf_constants::TUMOR_LOG_10_ODDS_KEY => return VCFInfoHeaderLine::new(
+            name, VCFHeaderLineCount::A, VCFHeaderLineType::Float,
+            "Log 10 likelihood ratio score of variant existing versus not existing",
+        ).map_err(internal),
+        crate::gatk_vcf_constants::NORMAL_ARTIFACT_LOG_10_ODDS_KEY => return VCFInfoHeaderLine::new(
+            name, VCFHeaderLineCount::A, VCFHeaderLineType::Float,
+            "Log 10 odds of artifact in normal with same allele fraction as tumor",
+        ).map_err(internal),
+        crate::gatk_vcf_constants::EVENT_COUNT_IN_REGION_KEY => return VCFInfoHeaderLine::new(
+            name, 1, VCFHeaderLineType::Integer,
+            "Number of potential somatic events in the assembly region",
+        ).map_err(internal),
+        crate::gatk_vcf_constants::EVENT_COUNT_IN_HAPLOTYPE_KEY => return VCFInfoHeaderLine::new(
+            name, VCFHeaderLineCount::A, VCFHeaderLineType::Integer,
+            "Number of somatic events in best supporting haplotype for each alt allele",
+        ).map_err(internal),
+        crate::gatk_vcf_constants::IN_PON_KEY => return VCFInfoHeaderLine::new(
+            name, 0, VCFHeaderLineType::Flag,
+            "site found in panel of normals",
+        ).map_err(internal),
+        crate::gatk_vcf_constants::POPULATION_AF_KEY => return VCFInfoHeaderLine::new(
+            name, VCFHeaderLineCount::A, VCFHeaderLineType::Float,
+            "negative log 10 population allele frequencies of alt alleles",
+        ).map_err(internal),
+        crate::gatk_vcf_constants::GERMLINE_QUAL_KEY => return VCFInfoHeaderLine::new(
+            name, 1, VCFHeaderLineType::Integer,
+            "Phred-scaled quality that alt alleles are not germline variants",
+        ).map_err(internal),
+        crate::gatk_vcf_constants::CONTAMINATION_QUAL_KEY => return VCFInfoHeaderLine::new(
+            name, 1, VCFHeaderLineType::Float,
+            "Phred-scaled qualities that alt allele are not due to contamination",
+        ).map_err(internal),
+        crate::gatk_vcf_constants::SEQUENCING_QUAL_KEY => return VCFInfoHeaderLine::new(
+            name, 1, VCFHeaderLineType::Integer,
+            "Phred-scaled quality that alt alleles are not sequencing errors",
+        ).map_err(internal),
+        crate::gatk_vcf_constants::POLYMERASE_SLIPPAGE_QUAL_KEY => return VCFInfoHeaderLine::new(
+            name, 1, VCFHeaderLineType::Integer,
+            "Phred-scaled quality that alt alleles in STRs are not polymerase slippage errors",
+        ).map_err(internal),
+        crate::gatk_vcf_constants::READ_ORIENTATION_QUAL_KEY => return VCFInfoHeaderLine::new(
+            name, 1, VCFHeaderLineType::Float,
+            "Phred-scaled qualities that alt allele are not due to read orientation artifact",
+        ).map_err(internal),
+        crate::gatk_vcf_constants::STRAND_QUAL_KEY => return VCFInfoHeaderLine::new(
+            name, 1, VCFHeaderLineType::Integer,
+            "Phred-scaled quality of strand bias artifact",
+        ).map_err(internal),
         crate::gatk_vcf_constants::UNITIG_SIZES_KEY => return VCFInfoHeaderLine::new(name,
             VCFHeaderLineCount::UNBOUNDED, VCFHeaderLineType::Integer, "Sizes of reassembled unitigs").map_err(internal),
         crate::gatk_vcf_constants::JOINT_ALIGNMENT_COUNT_KEY => return VCFInfoHeaderLine::new(name, 1,
@@ -116,6 +168,14 @@ pub(crate) fn getFormatLine(name: &str) -> HtsResult<ruhtsjdk::htsjdk::variant::
     use crate::gatk_vcf_constants::{F1R2_KEY, F2R1_KEY, FRAGMENT_ALLELE_DEPTHS, STRAND_BIAS_BY_SAMPLE_KEY};
     use ruhtsjdk::htsjdk::variant::vcf::{VCFFormatHeaderLine, VCFHeaderLineCount, VCFHeaderLineType, VCFHeaderLineType::Integer};
     let description = match name {
+        crate::gatk_vcf_constants::ALLELE_FRACTION_KEY => return VCFFormatHeaderLine::new(
+            name, VCFHeaderLineCount::A, VCFHeaderLineType::Float,
+            "Allele fractions of alternate alleles in the tumor",
+        ).map_err(internal),
+        crate::gatk_vcf_constants::TUMOR_LOG_10_ODDS_KEY => return VCFFormatHeaderLine::new(
+            name, VCFHeaderLineCount::A, VCFHeaderLineType::Float,
+            "Log 10 likelihood ratio score of variant existing versus not existing",
+        ).map_err(internal),
         crate::gatk_vcf_constants::HAPLOTYPE_CALLER_PHASING_ID_KEY => return VCFFormatHeaderLine::new(
             name, 1, VCFHeaderLineType::String,
             "Physical phasing ID information, where each unique ID within a given sample (but not across samples) connects records within a phasing group",

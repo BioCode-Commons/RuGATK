@@ -112,16 +112,10 @@ impl Record {
     }
 
     fn bed(feature: FullBEDFeature) -> Self {
-        // FullBEDFeature inherits Object.toString. The identity belongs to
-        // the decoded object, not the genomic coordinates. Reuse its label
-        // throughout one query cache and never expose memory addresses.
-        use std::sync::atomic::{AtomicU32, Ordering};
-        static NEXT: AtomicU32 = AtomicU32::new(1);
-        let id = NEXT.fetch_add(1, Ordering::Relaxed) & 0x7fff_ffff;
         Self {
             start: feature.getStart(),
             end: feature.getEnd(),
-            value: Feature::Text(format!("htsjdk.tribble.bed.FullBEDFeature@{id:x}")),
+            value: Feature::Text(crate::feature_manager_native::bedFeatureLabel()),
         }
     }
 }

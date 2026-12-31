@@ -461,3 +461,50 @@ mod tests {
         Ok(())
     }
 }
+
+impl JunctionTreeLinkedDeBruijnGraph {
+    pub(crate) fn writeJunctionTrees(
+        &self,
+        out: &mut impl std::io::Write,
+        graphIndex: usize,
+    ) -> std::io::Result<()> {
+        // Identity is local to a forest. Avoid collisions across k-mer sizes.
+        let name =
+            |id: usize| format!("TreadingNode_{:x}", ((graphIndex as u64) << 32) | id as u64);
+        for tree in self.getReadThreadingJunctionTrees(false) {
+            let root = tree.getRootNode();
+            writeln!(
+                out,
+                "\t{} -> {} [color=blue];",
+                self.vertexSet()[tree.vertex],
+                name(root)
+            )?;
+            writeln!(out, "\t{} [shape=point];", name(root))?;
+            let mut stack = vec![(root, 0usize)];
+            while let Some((parent, i)) = stack.pop() {
+                let Some(&(edge, child)) = self.node(parent).getChildrenNodes().get(i) else {
+                    continue;
+                };
+                let sequence = self.vertexSet()[self.getEdgeTarget(edge)]
+                    .getAdditionalSequence(false)
+                    .map_err(std::io::Error::other)?;
+                writeln!(
+                    out,
+                    "\t{} -> {}[color=blue,label=\"{}\"]; ",
+                    name(parent),
+                    name(child),
+                    self.node(child).getEvidenceCount()
+                )?;
+                writeln!(
+                    out,
+                    "\t{} [label=\"{}\",shape=plaintext]",
+                    name(child),
+                    String::from_utf8_lossy(sequence)
+                )?;
+                stack.push((parent, i + 1));
+                stack.push((child, 0));
+            }
+        }
+        Ok(())
+    }
+}

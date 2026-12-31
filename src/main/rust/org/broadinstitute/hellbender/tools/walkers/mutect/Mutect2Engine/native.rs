@@ -338,7 +338,7 @@ impl<'a> ActivityEvaluator<'a> {
         if depth >= self.mtac.callableDepth {
             self.callableSites = self.callableSites.wrapping_add(1);
         }
-        let hasNormal = !self.mtac.normalSamples.is_empty();
+        let hasNormal = self.mtac.hasNormal();
         let mut tumorElements = Vec::new();
         let tumor = if hasNormal {
             for pe in pileup.elements() {
@@ -438,27 +438,9 @@ use crate::palindrome_artifact_clip_read_transformer::PalindromeArtifactClipRead
 use crate::reference_context_native::ReferenceContext;
 
 pub const MIN_PALINDROME_SIZE: i32 = 5;
-const READ_QUALITY_FILTER_THRESHOLD: i32 = 20;
-const MIN_READ_LENGTH: i32 = 30;
-const STANDARD_MUTECT2_READ_FILTERS: &[&str] = &[
-    "MappingQualityReadFilter",
-    "MappingQualityAvailableReadFilter",
-    "MappingQualityNotZeroReadFilter",
-    "MappedReadFilter",
-    "NotSecondaryAlignmentReadFilter",
-    "NotDuplicateReadFilter",
-    "PassesVendorQualityCheckReadFilter",
-    "NonChimericOriginalAlignmentReadFilter",
-    "NonZeroReferenceLengthAlignmentReadFilter",
-    "ReadLengthReadFilter",
-    "GoodCigarReadFilter",
-    "WellformedReadFilter",
-];
-
-pub fn makeStandardMutect2ReadFilters() -> &'static [&'static str] {
-    STANDARD_MUTECT2_READ_FILTERS
-}
+pub use crate::mutect2_engine::makeStandardMutect2ReadFilters;
 pub(crate) fn readFilterDefaults() -> (i32, i32) {
+    use crate::mutect2_engine::{READ_QUALITY_FILTER_THRESHOLD, MIN_READ_LENGTH};
     (READ_QUALITY_FILTER_THRESHOLD, MIN_READ_LENGTH)
 }
 pub fn makeStandardMutect2PostFilterReadTransformer(
@@ -477,3 +459,7 @@ pub fn makeStandardMutect2PostFilterReadTransformer(
 pub fn getStandardMutect2AnnotationGroups() -> &'static [&'static str] {
     &["StandardMutectAnnotation"]
 }
+
+#[path = "traversal.rs"]
+mod traversal;
+pub use traversal::{SomaticFeatures, CALLABLE_SITES_NAME};

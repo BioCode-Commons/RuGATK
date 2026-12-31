@@ -47,6 +47,7 @@ impl Mutect2<'_> {
         dictionary: &'a SAMSequenceDictionary,
     ) -> HtsResult<MutectReadFilter<'a>> {
         let (mq, length) = engine::readFilterDefaults();
+        let mq=if matches!(self.mtac.flowMode, crate::m2_argument_collection::FlowMode::ADVANCED) {1} else {mq};
         let mut filters =
             withReadLengthDefault(args, self.getDefaultReadFilters(), mq, Some(length))?;
         for filter in &mut filters {
@@ -80,3 +81,10 @@ impl Mutect2<'_> {
         self.usePileupDetection
     }
 }
+
+#[path = "Mutect2/driver.rs"]
+mod driver;
+pub use driver::{traverse, Traversal, RegionContext};
+#[path = "Mutect2/cli.rs"]
+mod cli;
+pub(crate) use cli::{run_cli_os,validate_args};

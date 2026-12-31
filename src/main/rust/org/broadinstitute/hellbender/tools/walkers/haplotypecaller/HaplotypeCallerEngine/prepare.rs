@@ -88,7 +88,7 @@ pub fn removeReadsFromAllSamplesExcept<R: Borrow<SAMRecord>>(
 
 /// Events from the padded span. Ordinary HC discards split events to the
 /// left of the active span. Ramped HC keeps them, as well as right flanks.
-pub(super) fn eventsForRegion<'a>(
+pub(crate) fn eventsForRegion<'a>(
     lowerBound: Option<i32>,
     features: impl IntoIterator<Item = &'a VariantContext>,
     forceCallFiltered: bool,
@@ -108,6 +108,9 @@ pub(super) fn eventsForRegion<'a>(
 }
 
 pub enum RegionDecision {
+    /// Mutect2 cleans pairs before evaluating activity. The given events
+    /// cover the whole padded interval and are not germline priors.
+    AssembleSomatic { givenAlleles: Vec<Event> },
     NoCalls,
     ReferenceModelForNoVariation {
         VCpriors: Vec<VariantContext>,

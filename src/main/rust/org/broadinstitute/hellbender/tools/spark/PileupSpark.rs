@@ -241,12 +241,62 @@ impl CoalescedPartitions {
     }
 }
 
+use crate::non_checksum_local_file_system::OutputPermissions;
+// GATKRead returns a null contig even for a positioned unmapped record.
+// The first read in each split is validated during extent construction.
+pub(crate) fn compareUnmapped(first: bool) -> Failure {
+    if first {
+        Failure(
+            3,
+            "java.lang.IllegalStateException: Contig not found in sequence dictionary: null".into(),
+        )
+    } else {
+        Failure(3, "java.lang.IllegalArgumentException: Can't do comparison because Locatables' contigs not found in sequence dictionary".into())
+    }
+}
+
+pub(crate) fn createOutput(
+    args: &ParsedArguments,
+    permissions: OutputPermissions,
+) -> HtsResult<std::path::PathBuf> {
+    let dest = HtsPath::new(args.get("output").ok_or("Missing output")?).map_err(user)?;
+    let output = dest.toPath().map_err(user)?;
+    if let Some(parent) = output.parent() {
+        permissions.mkdirs(parent).map_err(failure)?;
+    }
+    if let Err(e) = permissions.mkdir(output) {
+        if e.kind() == io::ErrorKind::AlreadyExists {
+            let path = std::path::absolute(output).map_err(failure)?;
+            return Err(Failure(3,format!("org.apache.hadoop.mapred.FileAlreadyExistsException: Output directory file:{} already exists",path.display())));
+        }
+        return Err(failure(e));
+    }
+    Ok(output.to_owned())
+}
+
 pub(crate) fn processAlignments(ctx: GATKSparkTool, args: &ParsedArguments) -> HtsResult<()> {
+    processRows(ctx, args, OutputPermissions::PROCESS, None)
+}
+
+// Both walkers use the same partition ownership, shuffle and cleanup logic.
+// The example maps records directly; only PileupSpark coalesces reducers.
+pub(crate) fn processRows(
+    ctx: GATKSparkTool,
+    args: &ParsedArguments,
+    permissions: OutputPermissions,
+    mut format: Option<&mut dyn FnMut(&mut Vec<u8>, LocusWalkerContext<'_>) -> HtsResult<()>>,
+) -> HtsResult<()> {
     let shardSize = integer(args, "read-shard-size", 10_000)?;
     let depth = integer(args, "max-depth-per-sample", 0)?;
-    let reducers = integer(args, "num-reducers", 0)?;
+    let reducers = if format.is_some() {
+        0
+    } else {
+        integer(args, "num-reducers", 0)?
+    };
     let walker = LocusWalkerSpark::new(args, shardSize, ctx.workers);
-    walker.getDownsamplingInfo(depth)?;
+    if format.is_none() || depth <= 0 {
+        walker.getDownsamplingInfo(depth)?;
+    }
     let mut reads = ctx.reads.ok_or("Missing reads")?;
     crate::shard::validateSparseIntervals(
         ctx.intervals.as_deref(),
@@ -340,18 +390,8 @@ pub(crate) fn processAlignments(ctx: GATKSparkTool, args: &ParsedArguments) -> H
         showVerbose,
         (!shuffle).then_some(shardSize),
     )?;
-    let dest = HtsPath::new(args.get("output").ok_or("Missing output")?).map_err(user)?;
-    let output = dest.toPath().map_err(user)?;
-    if let Some(parent) = output.parent() {
-        fs::create_dir_all(parent).map_err(failure)?;
-    }
-    if let Err(e) = fs::create_dir(output) {
-        if e.kind() == io::ErrorKind::AlreadyExists {
-            let path = std::path::absolute(output).map_err(failure)?;
-            return Err(Failure(3,format!("org.apache.hadoop.mapred.FileAlreadyExistsException: Output directory file:{} already exists",path.display())));
-        }
-        return Err(failure(e));
-    }
+    let dest = createOutput(args, permissions)?;
+    let output = dest.as_path();
     let part = output.join("part-00000");
     let path = if shuffle {
         output.join("_temporary")
@@ -359,24 +399,30 @@ pub(crate) fn processAlignments(ctx: GATKSparkTool, args: &ParsedArguments) -> H
         part.clone()
     };
     let mut writer =
-        BufWriter::with_capacity(128 * 1024, File::create_new(&path).map_err(failure)?);
+        BufWriter::with_capacity(128 * 1024, permissions.createNew(&path).map_err(failure)?);
     let mut line = Vec::new();
     let mut features = String::new();
     let mut seen = false;
     let partPath = |n: usize| output.join(format!("part-{n:05}"));
     let mut active = 0usize;
     let mut previous: Option<crate::simple_interval::SimpleInterval> = None;
+    let check_contigs = format.is_some() && !shuffle;
+    let mut previous_part = None;
     let mut emit = |context: LocusWalkerContext, plan: &mut Option<PartitionReadExtents>| {
-        getFeaturesString(&context, &mut metadata, &mut features)?;
         let (contig, start) = (context.contig, context.start);
-        pileupFunction(
-            &mut line,
-            context,
-            &features,
-            outputInsertLength,
-            showVerbose,
-        )
-        .map_err(failure)?;
+        if let Some(write) = format.as_mut() {
+            write(&mut line, context)?;
+        } else {
+            getFeaturesString(&context, &mut metadata, &mut features)?;
+            pileupFunction(
+                &mut line,
+                context,
+                &features,
+                outputInsertLength,
+                showVerbose,
+            )
+            .map_err(failure)?;
+        }
         if let Some(map) = &sharder {
             if let Some(plan) = plan {
                 if previous
@@ -399,7 +445,9 @@ pub(crate) fn processAlignments(ctx: GATKSparkTool, args: &ParsedArguments) -> H
                             writer.flush().map_err(failure)?;
                             writer = BufWriter::with_capacity(
                                 128 * 1024,
-                                File::create_new(partPath(active + 1)).map_err(failure)?,
+                                permissions
+                                    .createNew(partPath(active + 1))
+                                    .map_err(failure)?,
                             );
                             active += 1;
                         }
@@ -412,16 +460,35 @@ pub(crate) fn processAlignments(ctx: GATKSparkTool, args: &ParsedArguments) -> H
         }
         writer.write_all(&line).map_err(failure)
     };
+    let mut sampler = (depth > 0).then(|| {
+        crate::read_state_manager_native::ReadStateManager::new(contexts.sampleCount(), depth)
+    });
     let result = reads
-        .forEachRead(ctx.filters, intervals, ctx.unmapped, |read| {
+        .forEachOwnedRead(ctx.filters, intervals, ctx.unmapped, |read| {
+            if check_contigs {
+                let owner = crate::reads_spark_source::ReadsSparkSource::bamPartitionIndex(
+                    &read, partition, partitions,
+                )?;
+                if !crate::read_walker_native::mapped(&read) {
+                    return Err(compareUnmapped(previous_part != Some(owner)));
+                }
+                previous_part = Some(owner);
+            }
             seen = true;
             if let (Some(map), Some(keys)) = (&sharder, &mut groups) {
-                map.groupByKey(keys, read)?;
+                map.groupByKey(keys, &read)?;
             }
             if let Some(plan) = &mut extents {
-                plan.computePartitionReadExtents(read)?;
+                plan.computePartitionReadExtents(&read)?;
             }
-            contexts.addRead(read, &mut |ctx| emit(ctx, &mut extents))
+            match &mut sampler {
+                Some(s) => s.submitRead(read, &mut contexts, &mut |ctx| emit(ctx, &mut extents)),
+                None => contexts.addRead(&read, &mut |ctx| emit(ctx, &mut extents)),
+            }
+        })
+        .and_then(|()| match &mut sampler {
+            Some(s) => s.collectPendingReads(&mut contexts, &mut |ctx| emit(ctx, &mut extents)),
+            None => Ok(()),
         })
         .and_then(|()| contexts.finish(&mut |ctx| emit(ctx, &mut extents)))
         .and_then(|()| match &mut coalesced {
@@ -464,12 +531,12 @@ pub(crate) fn processAlignments(ctx: GATKSparkTool, args: &ParsedArguments) -> H
     if let Some(layout) = coalesced {
         for (n, opened) in layout.opened.into_iter().enumerate() {
             if !opened {
-                File::create_new(partPath(n)).map_err(failure)?;
+                permissions.createNew(partPath(n)).map_err(failure)?;
             }
         }
     } else if multiple {
         for n in active + 1..partitions {
-            File::create_new(partPath(n)).map_err(failure)?;
+            permissions.createNew(partPath(n)).map_err(failure)?;
         }
     }
     if let Some(groups) = groups {
@@ -481,7 +548,7 @@ pub(crate) fn processAlignments(ctx: GATKSparkTool, args: &ParsedArguments) -> H
         };
         let mut created = 0;
         let result = SparkSharder::shard(groups, ranges, input, outputs, |n| {
-            let file = File::create_new(partPath(n))?;
+            let file = permissions.createNew(partPath(n))?;
             created += 1;
             Ok(BufWriter::new(file))
         });
@@ -493,6 +560,8 @@ pub(crate) fn processAlignments(ctx: GATKSparkTool, args: &ParsedArguments) -> H
             return Err(failure(e));
         }
     }
-    File::create_new(output.join("_SUCCESS")).map_err(failure)?;
+    permissions
+        .createNew(output.join("_SUCCESS"))
+        .map_err(failure)?;
     Ok(())
 }

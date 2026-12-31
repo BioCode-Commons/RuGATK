@@ -139,6 +139,7 @@ impl LongHomopolymerHaplotypeCollapsingEngine {
         bases: &[u8],
         reference: &[u8],
         reverseRef: &[u8],
+        limitToHmerSizeThreshold: bool,
     ) -> HtsResult<(Vec<u8>, bool, Alignment)> {
         let original = self.align(reference, bases)?;
         let (mut expanded, mut collapsed) = self.uncollapseByRef(bases, reference, &original);
@@ -151,7 +152,9 @@ impl LongHomopolymerHaplotypeCollapsingEngine {
             expanded = other;
             collapsed = otherFlag;
         }
-        self.collapseBases(&mut expanded);
+        if limitToHmerSizeThreshold {
+            self.collapseBases(&mut expanded);
+        }
         let realigned = if expanded == bases {
             original
         } else {
@@ -177,20 +180,8 @@ impl LongHomopolymerHaplotypeCollapsingEngine {
         };
         for hap in haplotypes {
             let (bases, collapsed, alignment) =
-                self.uncollapseSingleHaplotype(&hap.bases, reference, &reverse)?;
-            let cigar = alignment
-                .cigar
-                .into_iter()
-                .map(|e| {
-                    let op = match e.operator {
-                        Operator::Match => b'M',
-                        Operator::Insertion => b'I',
-                        Operator::Deletion => b'D',
-                        Operator::SoftClip => b'S',
-                    };
-                    operation(op, e.length as i32)
-                })
-                .collect();
+                self.uncollapseSingleHaplotype(&hap.bases, reference, &reverse, true)?;
+            let cigar = Self::restoredCigar(&alignment);
             result.haplotypes.push(RegionHaplotype {
                 genomeLocation: hap.genomeLocation.clone(),
                 bases,
@@ -201,5 +192,143 @@ impl LongHomopolymerHaplotypeCollapsingEngine {
                 .push((alignment.alignment_offset, collapsed));
         }
         Ok(Some(result))
+    }
+}
+
+// Somatic calling restores sequence after realignment. Unlike the recaller,
+// it keeps expanded runs and combines equal sequences before allele filtering.
+impl LongHomopolymerHaplotypeCollapsingEngine {
+    pub(crate) fn restoreSomatic(
+        &self,
+        haps: &[crate::haplotype_native::Haplotype],
+        full: &[u8],
+        padded: &crate::simple_interval::SimpleInterval,
+        original: &crate::simple_interval::SimpleInterval,
+        samples: &mut [crate::allele_likelihoods_native::SampleEvidenceLikelihoods],
+    ) -> HtsResult<Option<Vec<crate::haplotype_native::Haplotype>>> {
+        use crate::{
+            allele_likelihoods_native::{newToOldAlleleIndexMap, SampleEvidenceLikelihoods},
+            haplotype_native::Haplotype,
+            variant_walker_base_native::internal,
+        };
+        let slice = |location: &crate::simple_interval::SimpleInterval| -> HtsResult<&[u8]> {
+            if location.getContig() != padded.getContig()
+                || location.getStart() < padded.getStart()
+                || location.getEnd() > padded.getEnd()
+            {
+                return Err(internal("Haplotype outside its reference interval"));
+            }
+            let a = (location.getStart() - padded.getStart()) as usize;
+            let b = (location.getEnd() - padded.getStart()) as usize;
+            full.get(a..=b)
+                .ok_or_else(|| internal("Reference slice out of bounds"))
+        };
+        if self.hmerSizeThreshold == 0
+            || !Self::needsCollapsing(slice(original)?, self.hmerSizeThreshold)
+        {
+            return Ok(None);
+        }
+        let reference = haps
+            .iter()
+            .find(|h| h.isReference())
+            .ok_or_else(|| internal("Missing reference haplotype for flow alignment"))?;
+        let mut restored = Vec::with_capacity(haps.len());
+        for (i, h) in haps.iter().enumerate() {
+            let region = h
+                .getGenomeLocation()
+                .ok_or_else(|| internal("Missing haplotype interval for flow alignment"))?;
+            let mut new = if h.isReference() {
+                let mut item = Haplotype::new(h.getBases(), true)?;
+                item.setCigar(
+                    h.getCigar()
+                        .ok_or_else(|| internal("Missing reference haplotype CIGAR"))?,
+                )?;
+                item.setAlignmentStartHapwrtRef(h.getAlignmentStartHapwrtRef());
+                item.setKmerSize(h.getKmerSize());
+                item.setCollapsed(h.isCollapsed());
+                item
+            } else {
+                let local = slice(region)?;
+                let mut reverse = local.to_vec();
+                SequenceUtil::reverseComplementInPlace(&mut reverse);
+                let (bases, collapsed, alignment) =
+                    self.uncollapseSingleHaplotype(h.getBases(), local, &reverse, false)?;
+                let alignment = if local == reference.getBases() {
+                    alignment
+                } else {
+                    self.align(reference.getBases(), &bases)?
+                };
+                let mut item = Haplotype::new(&bases, false)?;
+                item.setAlignmentStartHapwrtRef(
+                    alignment
+                        .alignment_offset
+                        .wrapping_add(reference.getAlignmentStartHapwrtRef()),
+                );
+                item.setCollapsed(collapsed);
+                item.setCigar(&Self::restoredCigar(&alignment))?;
+                item
+            };
+            new.setScore(h.getScore());
+            new.setGenomeLocation(region.clone());
+            new.setUniquenessValue(i as i32);
+            restored.push(new);
+        }
+        let (representatives, groups) = Self::identicalBySequence(restored);
+        let referenceIndex = representatives.iter().position(Haplotype::isReference);
+        let map = newToOldAlleleIndexMap(haps.len(), groups, |&i| Some(i), |i| i.to_string())?;
+        for sample in samples {
+            let merged = sample.marginalize(&map, true)?;
+            *sample = SampleEvidenceLikelihoods::fromEvidence(
+                merged.rows().to_vec(),
+                merged.evidence().to_vec(),
+                merged.filteredEvidence().to_vec(),
+                referenceIndex,
+            )?;
+        }
+        Ok(Some(representatives))
+    }
+
+    // Match the insertion order of the original LinkedHashMap. A reference
+    // sequence supersedes an earlier non-reference entry for the same bases.
+    fn identicalBySequence(
+        haps: Vec<crate::haplotype_native::Haplotype>,
+    ) -> (Vec<crate::haplotype_native::Haplotype>, Vec<Vec<usize>>) {
+        let mut byBases = std::collections::HashMap::<Vec<u8>, usize>::new();
+        let mut reps = Vec::new();
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        let mut moved = None;
+        for (id, h) in haps.into_iter().enumerate() {
+            if let Some(&j) = byBases.get(h.getBases()) {
+                groups[j].push(id);
+                if h.isReference() {
+                    reps[j] = h;
+                    moved = Some(j);
+                }
+            } else {
+                byBases.insert(h.getBases().to_vec(), reps.len());
+                reps.push(h);
+                groups.push(vec![id]);
+            }
+        }
+        if let Some(j) = moved {
+            reps[j..].rotate_left(1);
+            groups[j..].rotate_left(1);
+        }
+        (reps, groups)
+    }
+    fn restoredCigar(alignment: &Alignment) -> Vec<crate::cigar_utils::CigarElement> {
+        alignment
+            .cigar
+            .iter()
+            .map(|e| {
+                let op = match e.operator {
+                    Operator::Match => b'M',
+                    Operator::Insertion => b'I',
+                    Operator::Deletion => b'D',
+                    Operator::SoftClip => b'S',
+                };
+                operation(op, e.length as i32)
+            })
+            .collect()
     }
 }

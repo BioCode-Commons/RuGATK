@@ -7,7 +7,6 @@ use super::{
 use crate::gatk_vcf_constants::ALLELE_FRACTION_KEY;
 use ruhtsjdk::htsjdk::variant::{
     variantcontext::{Genotype, GenotypeBuilder, VariantAttribute},
-    vcf::{VCFFormatHeaderLine, VCFHeaderLineCount, VCFHeaderLineType},
 };
 
 pub(super) struct AlleleFraction;
@@ -16,10 +15,7 @@ impl VariantAnnotation for AlleleFraction {
     fn getKeyNames(&self) -> &'static [&'static str] { &[ALLELE_FRACTION_KEY] }
 
     fn getDescriptions(&self) -> HtsResult<Vec<Line>> {
-        let header = VCFFormatHeaderLine::new(
-            ALLELE_FRACTION_KEY, VCFHeaderLineCount::A, VCFHeaderLineType::Float,
-            "Allele fractions of alternate alleles in the tumor",
-        ).map_err(internal)?;
+        let header = crate::gatk_vcf_header_lines_native::getFormatLine(ALLELE_FRACTION_KEY)?;
         Ok(vec![header.into()])
     }
 }

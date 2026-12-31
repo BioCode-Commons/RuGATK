@@ -8,6 +8,16 @@ const SPREADER: i32 = 241;
 const HEAD: u8 = 0x80;
 const MAX_HOP: usize = 127;
 
+pub(crate) fn capacityForHint(capacity: i32) -> usize {
+    let augmented = (f64::from(capacity) / LOAD_FACTOR) as i32;
+    legalSizes.iter().copied().find(|&s| s as i32 >= augmented)
+        .unwrap_or(legalSizes[legalSizes.len()-1])
+}
+
+pub(crate) fn bucketForHash(hash: i32, capacity: usize) -> usize {
+    hash.wrapping_mul(SPREADER).rem_euclid(capacity as i32) as usize
+}
+
 pub trait HopscotchEntry {
     type Key: ?Sized + Eq;
     fn toKey(&self) -> &Self::Key;
@@ -32,9 +42,7 @@ impl<T: HopscotchEntry> HopscotchCollection<T> {
         Self::withCollisionTest(capacity, |_, _| false)
     }
     pub(crate) fn withCollisionTest(capacity: i32, entryCollides: fn(&T,&T)->bool) -> Self {
-        let augmented = (f64::from(capacity) / LOAD_FACTOR) as i32;
-        let capacity = legalSizes.iter().copied().find(|&s| s as i32 >= augmented)
-            .unwrap_or(legalSizes[legalSizes.len()-1]);
+        let capacity = capacityForHint(capacity);
         Self::withCapacity(capacity, entryCollides)
     }
     fn withCapacity(capacity: usize, entryCollides: fn(&T,&T)->bool) -> Self {
@@ -49,7 +57,7 @@ impl<T: HopscotchEntry> HopscotchCollection<T> {
         self.status.fill(0);
     }
     fn hashToIndex(&self, key: &T::Key) -> usize {
-        T::keyHash(key).wrapping_mul(SPREADER).rem_euclid(self.capacity() as i32) as usize
+        bucketForHash(T::keyHash(key), self.capacity())
     }
     fn isChainHead(&self, index: usize) -> bool { self.status[index] & HEAD != 0 }
     fn getOffset(&self, index: usize) -> usize { usize::from(self.status[index] & !HEAD) }

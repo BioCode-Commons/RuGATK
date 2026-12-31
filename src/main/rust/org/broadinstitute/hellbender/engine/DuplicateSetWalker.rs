@@ -62,12 +62,7 @@ impl DuplicateSetWalker {
         };
         // A literal null clears a required input collection before plugin
         // resolution. A tagged null or a list-file entry is a path.
-        let nulls = args.occurrences().filter(|item| *item == ("input", Some("null"))).count();
-        if nulls != 0 && nulls > args.values("input").iter().zip(args.tags("input"))
-            .filter(|(path, tag)| path.as_str() == "null" && tag.is_some()).count()
-        {
-            return Err(Failure(1, "Non \"null\" value must be provided for 'I/input'".into()));
-        }
+        crate::gatk_path::validateClearedPaths(args, "input", Some("I/input"))?;
         // A required filter collection rejects a literal null at bind time.
         // Do not reject a text entry named "null" expanded from a list file.
         for (key, value) in args.occurrences() {

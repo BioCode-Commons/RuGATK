@@ -44,6 +44,18 @@ pub(crate) struct ReadPileup {
 }
 
 impl ReadPileup {
+    fn countBase(&mut self, base: u8, mapQual: i32, f1r2: bool, threshold: i32) {
+        self.addMappingQuality(mapQual, threshold);
+        let idx = simpleBaseToBaseIndex(base);
+        if idx >= 0 {
+            let i = idx as usize;
+            self.counts[i] = self.counts[i].wrapping_add(1);
+            if f1r2 && Nucleotide::decode(base) == Nucleotide::STANDARD_BASES[i] {
+                self.f1r2[i] = self.f1r2[i].wrapping_add(1);
+            }
+        }
+    }
+
     // The median is needed only for one threshold. A tied partition
     // compares the average of its two central values, without rounding.
     fn addMappingQuality(&mut self, quality: i32, threshold: i32) {
@@ -74,10 +86,8 @@ struct ContextCounts {
 pub(crate) struct F1R2CountsCollector<'a> {
     reference: &'a mut ReferenceContext,
     args: CollectF1R2CountsArgumentCollection,
-    sample: String,
     groups: HashSet<String>,
-    contexts: HashMap<String, ContextCounts>,
-    records: String,
+    counts: SampleCounts,
     cigar: Vec<CigarElement>,
     events: Vec<usize>,
     include: bool,
@@ -103,39 +113,17 @@ impl<'a> F1R2CountsCollector<'a> {
             ));
         }
         let sample = samples.into_iter().next().unwrap().to_owned();
-        if sample.contains(['\n', '\r', '"', '\t', '\\']) {
-            return Err(Failure(
-                69,
-                "Quoted sample names are not supported for F1R2 counts.".into(),
-            ));
-        }
         let groups = header
             .getReadGroups()
             .iter()
             .filter(|rg| rg.getSample() == Some(sample.as_str()))
             .filter_map(|rg| rg.getReadGroupId().map(str::to_owned))
             .collect();
-        let mut contexts = HashMap::new();
-        for k in SequenceUtil::generateAllKmers(REFERENCE_CONTEXT_SIZE as i32).map_err(internal)? {
-            let context = String::from_utf8(k).map_err(internal)?;
-            let reference = createRefHistogram(&context, args.maxDepth);
-            let alternate = DepthOneHistograms::new(&context, args.maxDepth);
-            contexts.insert(
-                context,
-                ContextCounts {
-                    reference,
-                    alternate,
-                },
-            );
-        }
-        let records=format!("#<METADATA>SAMPLE={sample}\ncontext\tref_count\talt_count\tref_f1r2\talt_f1r2\tdepth\talt\n");
         Ok(Self {
             reference,
             args,
-            sample,
             groups,
-            contexts,
-            records,
+            counts: SampleCounts::new(sample, args)?,
             cigar: Vec::new(),
             events: Vec::new(),
             include: false,
@@ -151,16 +139,62 @@ impl<'a> F1R2CountsCollector<'a> {
         let context = self
             .reference
             .getBases(contig, pos - 1, pos.saturating_add(1))?;
+        self.counts.record(&context, pileup).map(|_| ())
+    }
+    pub(crate) fn closeAndArchiveFiles(self, output: &Path, success: bool) -> HtsResult<()> {
+        let tables = self.counts.tables(success)?;
+        writeCountsTarGz(output, &tables).map_err(|_| user("Could not create tar.gz file"))
+    }
+}
+
+struct SampleCounts {
+    args: CollectF1R2CountsArgumentCollection,
+    sample: String,
+
+    contexts: HashMap<String, ContextCounts>,
+    records: String,
+}
+impl SampleCounts {
+    fn new(sample: String, args: CollectF1R2CountsArgumentCollection) -> HtsResult<Self> {
+        if sample.contains(['\n', '\r', '"', '\t', '\\']) {
+            return Err(Failure(
+                69,
+                "Quoted sample names are not supported for F1R2 counts.".into(),
+            ));
+        }
+        let mut contexts = HashMap::new();
+        for k in SequenceUtil::generateAllKmers(REFERENCE_CONTEXT_SIZE as i32).map_err(internal)? {
+            let context = String::from_utf8(k).map_err(internal)?;
+            let reference = createRefHistogram(&context, args.maxDepth);
+            let alternate = DepthOneHistograms::new(&context, args.maxDepth);
+            contexts.insert(
+                context,
+                ContextCounts {
+                    reference,
+                    alternate,
+                },
+            );
+        }
+        let records=format!("#<METADATA>SAMPLE={sample}\ncontext\tref_count\talt_count\tref_f1r2\talt_f1r2\tdepth\talt\n");
+        Ok(Self {
+            args,
+            sample,
+            contexts,
+            records,
+        })
+    }
+    /// True only when the upstream loop advances to the next sample.
+    fn record(&mut self, context: &[u8], pileup: &ReadPileup) -> HtsResult<bool> {
         if context.len() != REFERENCE_CONTEXT_SIZE || context.contains(&b'N') {
-            return Ok(());
+            return Ok(false);
         }
         let reference = Nucleotide::decode(context[MIDDLE_INDEX]);
         let refIndex = reference.ordinal();
         let depth = pileup.counts.into_iter().fold(0i32, i32::wrapping_add);
         if !pileup.isPileupGood(depth, self.args.minMedianMapQual) {
-            return Ok(());
+            return Ok(false);
         }
-        let context = std::str::from_utf8(&context).map_err(internal)?;
+        let context = std::str::from_utf8(context).map_err(internal)?;
         let bins = self
             .contexts
             .get_mut(context)
@@ -171,7 +205,7 @@ impl<'a> F1R2CountsCollector<'a> {
         let altCount = pileup.counts[altIndex];
         if altCount == 0 {
             bins.reference.increment(depth.min(self.args.maxDepth));
-            return Ok(());
+            return Ok(false);
         }
         let alt = Nucleotide::STANDARD_BASES[altIndex];
         let altF1R2 = pileup.f1r2[altIndex];
@@ -195,10 +229,10 @@ impl<'a> F1R2CountsCollector<'a> {
             )
             .unwrap();
         }
-        Ok(())
+        Ok(altCount > 1)
     }
 
-    pub(crate) fn closeAndArchiveFiles(mut self, output: &Path, success: bool) -> HtsResult<()> {
+    fn tables(mut self, success: bool) -> HtsResult<Vec<(String, String)>> {
         let encoded = urlEncode(&self.sample);
         let mut tables = Vec::with_capacity(3);
         if success {
@@ -244,10 +278,9 @@ impl<'a> F1R2CountsCollector<'a> {
             }
         }
         tables.push((format!("{encoded}.alt_table"), self.records));
-        writeCountsTarGz(output, &tables).map_err(|_| user("Could not create tar.gz file"))
+        Ok(tables)
     }
 }
-
 impl LocusWalker for F1R2CountsCollector<'_> {
     type Pileup = ReadPileup;
     const INCLUDE_DELETIONS: bool = true;
@@ -260,8 +293,7 @@ impl LocusWalker for F1R2CountsCollector<'_> {
         if !self.include {
             return Ok(());
         }
-        let flags = read.getFlags();
-        self.f1r2 = (flags & 0x10 != 0) != (flags & 0x41 == 0x41);
+        self.f1r2 = !crate::read_utils_native::isF2R1(read);
         self.mapQual = read.getMappingQuality();
         self.events.clear();
         let cigar = read.getCigar().map_err(sam_error)?;
@@ -318,15 +350,7 @@ impl LocusWalker for F1R2CountsCollector<'_> {
         self.addBase(pileup, base, quality);
     }
     fn addBase(&self, pileup: &mut ReadPileup, base: u8, _quality: i8) {
-        pileup.addMappingQuality(self.mapQual, self.args.minMedianMapQual);
-        let idx = simpleBaseToBaseIndex(base);
-        if idx >= 0 {
-            let i = idx as usize;
-            pileup.counts[i] = pileup.counts[i].wrapping_add(1);
-            if self.f1r2 && Nucleotide::decode(base) == Nucleotide::STANDARD_BASES[i] {
-                pileup.f1r2[i] = pileup.f1r2[i].wrapping_add(1);
-            }
-        }
+        pileup.countBase(base, self.mapQual, self.f1r2, self.args.minMedianMapQual);
     }
     fn apply(
         &mut self,
@@ -336,5 +360,104 @@ impl LocusWalker for F1R2CountsCollector<'_> {
         pileup: &ReadPileup,
     ) -> HtsResult<()> {
         self.process(contig, pos, pileup)
+    }
+}
+
+// Mutect2 has already clipped, downsampled and removed normal samples.
+// Feed that pileup to the same histograms as CollectF1R2Counts.
+type TumorRead = crate::locus_read_native::LocusRead<'static, ()>;
+pub(crate) struct TumorCounts {
+    output: std::path::PathBuf,
+    samples: Vec<SampleCounts>,
+}
+impl TumorCounts {
+    pub(crate) fn new(
+        output: &Path,
+        names: &[&str],
+        mtac: &crate::m2_argument_collection::M2ArgumentCollection,
+        args: CollectF1R2CountsArgumentCollection,
+    ) -> HtsResult<Self> {
+        let samples = names
+            .iter()
+            .filter(|s| mtac.isTumorSample(s))
+            .map(|s| SampleCounts::new((*s).to_owned(), args))
+            .collect::<HtsResult<Vec<_>>>()?;
+        Ok(Self {
+            output: output.to_owned(),
+            samples,
+        })
+    }
+    pub(crate) fn process(
+        &mut self,
+        pileup: &crate::read_pileup::ReadPileup<'_, TumorRead>,
+        reference: &mut ReferenceContext,
+        contig: &str,
+        pos: i32,
+        assumed: Option<&str>,
+    ) -> HtsResult<()> {
+        if pos <= 1 || pileup.elements().is_empty() {
+            return Ok(());
+        }
+        let context = reference.getBases(contig, pos - 1, pos.saturating_add(1))?;
+        if let [sample] = self.samples.as_mut_slice() {
+            sample.collect(&context, pileup.elements().iter(), assumed)?;
+        } else {
+            for group in pileup.splitBySample(None)? {
+                let sample = self
+                    .samples
+                    .iter_mut()
+                    .find(|s| s.sample == group.name)
+                    .ok_or_else(|| internal("Unexpected F1R2 tumor sample"))?;
+                if !sample.collect(&context, group.elements.iter(), None)? {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn finish(self) -> HtsResult<()> {
+        let mut tables = Vec::new();
+        for sample in self.samples {
+            tables.extend(sample.tables(true)?);
+        }
+        writeCountsTarGz(&self.output, &tables).map_err(|_| user("Could not create tar.gz file"))
+    }
+}
+impl SampleCounts {
+    fn collect<'a, 'b: 'a>(
+        &mut self,
+        context: &[u8],
+        elements: impl Iterator<Item = &'a PileupElement<'b, TumorRead>>,
+        assumed: Option<&str>,
+    ) -> HtsResult<bool> {
+        let mut p = ReadPileup::default();
+        let bounds = |e| exception("java.lang.IndexOutOfBoundsException", e);
+        use crate::read_pileup::SampleRead;
+        for element in elements {
+            if element.getRead().getSampleName().or(assumed) != Some(self.sample.as_str()) {
+                continue;
+            }
+            if i32::from(element.getQual().map_err(bounds)?) <= self.args.minBaseQuality {
+                continue;
+            }
+            let read = element.getRead();
+            if element.isDeletion() {
+                p.addMappingQuality(read.mappingQuality, self.args.minMedianMapQual);
+                p.indels += 1;
+                continue;
+            }
+            if element.isAfterInsertion().map_err(bounds)?
+                || element.isBeforeDeletionStart().map_err(bounds)?
+            {
+                p.indels += 1;
+            }
+            p.countBase(
+                element.getBase().map_err(bounds)?,
+                read.mappingQuality,
+                read.f1r2,
+                self.args.minMedianMapQual,
+            );
+        }
+        self.record(context, &p)
     }
 }

@@ -23,8 +23,7 @@ use crate::{
     interval_utils::assembly::{getIntervalsWithFlanks, groupIntervalsByContig},
     math_utils_native::Log10Math,
     output_mode::OutputMode,
-    pairhmm_likelihood_calculation_engine::{PCRErrorModel, ReadLikelihoodOptions},
-    pairhmm_likelihood_calculation_engine_native::PairHMMLikelihoodCalculationEngine,
+    pairhmm_likelihood_calculation_engine::PCRErrorModel,
     pileup_detection_argument_collection::PileupDetectionArgumentCollection,
     read_walker_native::ReadsPathDataSource,
     reference_confidence_mode::ReferenceConfidenceMode,
@@ -35,7 +34,7 @@ use crate::{
 };
 use ruhtsjdk::htsjdk::{
     io::{HtsPath, IOPath},
-    samtools::{QueryInterval, SAMRecord},
+    samtools::SAMRecord,
     variant::variantcontext::writer::{Options, OutputType, VariantContextWriterBuilder},
     variant::vcf::VCFReader,
 };
@@ -94,6 +93,32 @@ pub(crate) fn run_ramped_cli_os(raw: &[std::ffi::OsString]) -> std::process::Exi
     FileCaller::Ramped.run_os(raw)
 }
 
+pub(crate) fn validate_args(tool: &str, raw: &[String]) -> HtsResult<bool> {
+    let fields = specs(if tool == "HaplotypeCallerSpark" { FileCaller::Spark } else { FileCaller::Ordinary });
+    let args = CommandLineArgumentParser::new(&fields).parseArgumentsWithPlugins(raw, |_| Ok(()))
+        .map_err(|e| Failure(1, e.message))?;
+    if args.get("help") == Some("true") || args.get("version") == Some("true") { return Ok(false); }
+    validate_caller_options(&args)?;
+    Ok(true)
+}
+
+pub(crate) fn validate_caller_options(args: &ParsedArguments<'_>) -> HtsResult<()> {
+    integer(args, "native-pair-hmm-threads", 4)?;
+    integer(args, "sample-ploidy", 2)?;
+    if let Some(value) = args.get("emit-ref-confidence") {
+        if !matches!(value, "NONE" | "GVCF" | "BP_RESOLUTION") { return Err(badEnum("emit-ref-confidence",value)); }
+    }
+    Ok(())
+}
+
+pub(crate) fn spark_fields() -> Vec<Spec<'static>> {
+    specs(FileCaller::Spark)
+}
+
+pub(crate) fn run_spark_stage(raw: &[String]) -> HtsResult<()> {
+    run_file(FileCaller::Spark, raw)
+}
+
 fn specs(caller: FileCaller) -> Vec<Spec<'static>> {
     let mut fields = crate::read_walker_native::ARGS.iter().copied()
         .filter(|s| s.name != "add-output-sam-program-record").collect::<Vec<_>>();
@@ -101,6 +126,7 @@ fn specs(caller: FileCaller) -> Vec<Spec<'static>> {
         if matches!(spec.name, "output" | "reference") { spec.required = true; }
     }
     fields.push(crate::read_walker_native::SEQUENCE_DICTIONARY);
+    fields.extend(AssemblyBasedCallerArgumentCollection::smithWatermanArguments());
     fields.push(crate::joint_arguments::dbsnp_argument_collection::ARGUMENT);
     fields.extend([
         Spec::new("emit-ref-confidence", "ERC", false, false),
@@ -133,8 +159,8 @@ fn specs(caller: FileCaller) -> Vec<Spec<'static>> {
         "max-num-haplotypes-in-population", "min-pruning",
         "adaptive-pruning-initial-error-rate", "pruning-lod-threshold",
         "pruning-seeding-lod-threshold", "max-unpruned-variants",
-        "num-matching-bases-in-dangling-end-to-recover",
-        "error-correction-log-odds",
+        "haplotype-debug-histogram-output", "num-matching-bases-in-dangling-end-to-recover",
+        "error-correction-log-odds", "debug-assembly-variants-out",
     ] { fields.push(Spec::new(name, "", false, false)); }
     for name in [
         "floor-blocks", "force-active", "enable-legacy-assembly-region-trimming",
@@ -181,7 +207,7 @@ fn usage(caller: FileCaller, fields: &[Spec<'_>], hidden: bool) -> String {
             if !hidden && matches!(field.name, "error-correct-reads" | "error-correction-log-odds"
                 | "kmer-length-for-read-error-correction" | "min-observations-for-kmer-to-be-solid"
                 | "enable-legacy-graph-cycle-detection"
-                | "num-matching-bases-in-dangling-end-to-recover"
+                | "debug-assembly-variants-out" | "haplotype-debug-histogram-output" | "num-matching-bases-in-dangling-end-to-recover"
                 | "do-not-recover-dangling-branches"
                 | "disable-artificial-haplotype-recovery" | "ramps-debug-reads" | "ramps-debug-post-assembler-on") {
                 continue;
@@ -206,50 +232,26 @@ fn usage(caller: FileCaller, fields: &[Spec<'_>], hidden: bool) -> String {
     text
 }
 
-fn integer(args: &ParsedArguments<'_>, key: &str, default: i32) -> HtsResult<i32> {
-    args.get(key).map_or(Ok(default), |s| crate::apply_bqsr_unique_arguments::integer(key, s))
-}
-fn double(args: &ParsedArguments<'_>, key: &str, default: f64) -> HtsResult<f64> {
-    args.get(key).map_or(Ok(default), |s| rupicard_jdk::java::lang::double::parseDouble(&rupicard_jdk::java::lang::j_str::JStr::from(s))
-        .map_err(|_| Failure(1, format!("Argument {key} has a bad value: {s}. Failure constructing 'Double' from the string '{s}'."))))
-}
+use crate::assembly_region_argument_collection::{integer, double};
 fn bindAssemblyOptions(args: &ParsedArguments<'_>, caller: &mut AssemblyBasedCallerArgumentCollection) -> HtsResult<()> {
+    caller.bindSmithWatermanArguments(args)?;
     let hc = &mut caller.assemblerArgs;
+    hc.haplotypeHistogramOutput = args.get("haplotype-debug-histogram-output").map(std::path::PathBuf::from);
     hc.useAdaptivePruning = enabled(args, "adaptive-pruning", hc.useAdaptivePruning);
     hc.doNotRecoverDanglingBranches = enabled(args, "do-not-recover-dangling-branches", hc.doNotRecoverDanglingBranches);
     hc.useLinkedDeBruijnGraph = enabled(args, "linked-de-bruijn-graph", hc.useLinkedDeBruijnGraph);
     hc.disableArtificialHaplotypeRecovery = enabled(args, "disable-artificial-haplotype-recovery", hc.disableArtificialHaplotypeRecovery);
     // GATK accepts the deprecated recover-dangling-heads flag without changing assembly.
-    let opts = &mut hc.assemblerArgs;
-    if args.has("kmer-size") {
-        opts.kmerSizes = args.values("kmer-size").iter()
-            .map(|s| crate::apply_bqsr_unique_arguments::integer("kmer-size", s))
-            .collect::<HtsResult<Vec<_>>>()?;
-    }
-    opts.dontIncreaseKmerSizesForCycles = enabled(args, "dont-increase-kmer-sizes-for-cycles", opts.dontIncreaseKmerSizesForCycles);
-    opts.allowNonUniqueKmersInRef = enabled(args, "allow-non-unique-kmers-in-ref", opts.allowNonUniqueKmersInRef);
-    opts.numPruningSamples = integer(args, "num-pruning-samples", opts.numPruningSamples)?;
-    opts.minDanglingBranchLength = integer(args, "min-dangling-branch-length", opts.minDanglingBranchLength)?;
-    opts.recoverAllDanglingBranches = enabled(args, "recover-all-dangling-branches", opts.recoverAllDanglingBranches);
-    opts.maxNumHaplotypesInPopulation = integer(args, "max-num-haplotypes-in-population", opts.maxNumHaplotypesInPopulation)?;
-    opts.minPruneFactor = integer(args, "min-pruning", opts.minPruneFactor)?;
-    opts.initialErrorRateForPruning = double(args, "adaptive-pruning-initial-error-rate", opts.initialErrorRateForPruning)?;
-    opts.pruningLogOddsThreshold = double(args, "pruning-lod-threshold", opts.pruningLogOddsThreshold)?;
-    opts.pruningSeedingLogOddsThreshold = double(args, "pruning-seeding-lod-threshold", opts.pruningSeedingLogOddsThreshold)?;
-    opts.maxUnprunedVariants = integer(args, "max-unpruned-variants", opts.maxUnprunedVariants)?;
-    opts.enableLegacyGraphCycleDetection = enabled(args, "enable-legacy-graph-cycle-detection", opts.enableLegacyGraphCycleDetection);
-    opts.minMatchingBasesToDanglingEndRecovery = integer(args, "num-matching-bases-in-dangling-end-to-recover", opts.minMatchingBasesToDanglingEndRecovery)?;
-    opts.errorCorrectReads = enabled(args, "error-correct-reads", opts.errorCorrectReads);
-    opts.pileupErrorCorrectionLogOdds = double(args, "error-correction-log-odds", opts.pileupErrorCorrectionLogOdds)?;
-    opts.kmerLengthForReadErrorCorrection = integer(args, "kmer-length-for-read-error-correction", opts.kmerLengthForReadErrorCorrection)?;
-    opts.minObservationsForKmerToBeSolid = integer(args, "min-observations-for-kmer-to-be-solid", opts.minObservationsForKmerToBeSolid)?;
-    Ok(())
+    hc.assemblerArgs.bindAssemblyOptions(args)
 }
 
 fn log10(value: f64) -> f64 {
     rupicard_jdk::java::lang::math::log10_with_reciprocal(value, crate::math_utils_native::reciprocalEstimate)
 }
 fn badEnum(key: &str, raw: &str) -> Failure {
+    if key == "emit-ref-confidence" {
+        return Failure(1, format!("Argument {key} has a bad value: {raw}. '{raw}' is not a valid value for ReferenceConfidenceMode. Allowed values are Possible values: {{NONE, BP_RESOLUTION, GVCF}} "));
+    }
     Failure(1, format!("Argument {key} has a bad value: {raw}"))
 }
 
@@ -318,6 +320,7 @@ fn run_bound(caller: FileCaller, args: &ParsedArguments<'_>, fields: &[Spec<'_>]
         FileCaller::Ramped => Some(crate::ramped_haplotype_caller::bind(&args)?),
     };
     let tool_name = caller.name();
+    let spark_output = caller == FileCaller::Spark;
     let deterministic = caller.deterministic();
     let verbosity = crate::logging_utils::bindVerbosity(args.get("verbosity"))?;
     // Barclay converts this field even for a non-vector PairHMM branch.
@@ -330,20 +333,7 @@ fn run_bound(caller: FileCaller, args: &ParsedArguments<'_>, fields: &[Spec<'_>]
     };
     let emit = mode != ReferenceConfidenceMode::NONE;
     let selection = super::caller::resolveCallAnnotations(&args,emit)?;
-    let mut regionArgs = AssemblyRegionArgumentCollection::default();
-    regionArgs.maxReadsPerAlignmentStart = integer(&args,"max-reads-per-alignment-start",50)?;
-    regionArgs.minAssemblyRegionSize = integer(&args,"min-assembly-region-size",50)?;
-    regionArgs.maxAssemblyRegionSize = integer(&args,"max-assembly-region-size",300)?;
-    regionArgs.assemblyRegionPadding = integer(&args,"assembly-region-padding",100)?;
-    regionArgs.activeProbThreshold = double(&args,"active-probability-threshold",0.002)?;
-    regionArgs.maxProbPropagationDistance = integer(&args,"max-prob-propagation-distance",50)?;
-    regionArgs.indelPaddingForGenotyping = integer(&args,"padding-around-indels",75)?;
-    regionArgs.snpPaddingForGenotyping = integer(&args,"padding-around-snps",20)?;
-    regionArgs.strPaddingForGenotyping = integer(&args,"padding-around-strs",75)?;
-    regionArgs.maxExtensionIntoRegionPadding = integer(&args,"max-extension-into-assembly-region-padding-legacy",25)?;
-    regionArgs.enableLegacyAssemblyRegionTrimming = enabled(&args,"enable-legacy-assembly-region-trimming",false);
-    regionArgs.forceActive = enabled(&args,"force-active",false);
-    regionArgs.validate().map_err(|mut e| { e.0=1; e })?;
+    let regionArgs = AssemblyRegionArgumentCollection::fromArguments(args)?;
     crate::required_interval_argument_collection::ReadIntervalOptions::bind(&args)?;
     let mut callerArgs = AssemblyBasedCallerArgumentCollection::default();
     bindAssemblyOptions(args, &mut callerArgs)?;
@@ -466,17 +456,15 @@ fn run_bound(caller: FileCaller, args: &ParsedArguments<'_>, fields: &[Spec<'_>]
             "AGGRESSIVE"=>PCRErrorModel::AGGRESSIVE,"CONSERVATIVE"=>PCRErrorModel::CONSERVATIVE,
             value=>return Err(badEnum("pcr-indel-model",value)),
         };
-        let mut hmm = PairHMMLikelihoodCalculationEngine::new(10,ReadLikelihoodOptions::default(),pcr,18,false,true)?;
-        hmm = match args.get("pair-hmm-implementation").unwrap_or("FASTEST_AVAILABLE") {
-            "LOGLESS_CACHING"=>hmm,
-            "EXACT"=>hmm.withLog10PairHMM(true),"ORIGINAL"=>hmm.withLog10PairHMM(false),
-            value @ ("FASTEST_AVAILABLE"|"AVX_LOGLESS_CACHING"|"AVX_LOGLESS_CACHING_OMP")=>hmm.withNativeArguments(
-                crate::pairhmm_native_argument_collection::PairHMMNativeArgumentCollection {
-                    pairHmmNativeThreads:nativeThreads,
-                    useDoublePrecision:enabled(&args,"native-pair-hmm-use-double-precision",false),
-                },value!="AVX_LOGLESS_CACHING")?,
-            value=>return Err(badEnum("pair-hmm-implementation",value)),
-        };
+        let mut hmm = crate::assembly_based_caller_utils_native::createLikelihoodCalculationEngine(
+            pcr,
+            args.get("pair-hmm-implementation").unwrap_or("FASTEST_AVAILABLE"),
+            crate::pairhmm_native_argument_collection::PairHMMNativeArgumentCollection {
+                pairHmmNativeThreads:nativeThreads,
+                useDoublePrecision:enabled(&args,"native-pair-hmm-use-double-precision",false),
+            },
+            |value| badEnum("pair-hmm-implementation", value),
+        )?;
         // HaplotypeCallerEngine.initialize rejects ordinary AS annotations
         // in NONE mode, even though their annotation class has a finalized
         // value method. GVCF and BP_RESOLUTION use the raw annotation path.
@@ -494,11 +482,21 @@ fn run_bound(caller: FileCaller, args: &ParsedArguments<'_>, fields: &[Spec<'_>]
             genotypeAssignmentMethod:GenotypeAssignmentMethod::USE_PLS_TO_ASSIGN};
         let mut metadata=overlapHeaderLines;
         let defaults=fields.iter().map(|f|(f.name,None)).collect::<Vec<_>>();
-        crate::variant_walker_base_native::getDefaultToolVCFHeaderLines(&mut metadata,&args,tool_name,&defaults)?;
+        // Spark passes an empty metadata set to makeVCFHeader, including when
+        // called by ReadsPipelineSpark with a private intermediate input.
+        if !spark_output {
+            crate::variant_walker_base_native::getDefaultToolVCFHeaderLines(&mut metadata,&args,tool_name,&defaults)?;
+        }
         let mut vcfHeader=makeVCFHeader(header.getSequenceDictionary(),&selected.samplesList,metadata,
             super::caller::resolvedAnnotationDescriptions(&headerArgs,&selection)?,&headerArgs)?;
         // Validate assembly options before creating or truncating the output VCF.
         let assembler=callerArgs.createReadThreadingAssembler()?;
+        let mut eventOutput = args.get("debug-assembly-variants-out").map(|path| {
+            let dict = header.getSequenceDictionary();
+            let eventHeader = makeVCFHeader(dict, &selected.samplesList, Vec::new(),
+                super::caller::resolvedAnnotationDescriptions(&headerArgs, &selection)?, &headerArgs)?;
+            super::assembly_events::AssemblyEventWriter::open(path, dict, eventHeader)
+        }).transpose()?;
         let output = HtsPath::new(args.get("output").expect("required output")).map_err(internal)?;
         let outputPath=output.toPath().map_err(crate::gatk_path::inputPathFailure)?;
         let mut builder=VariantContextWriterBuilder::new();builder.clearOptions();
@@ -507,7 +505,12 @@ fn run_bound(caller: FileCaller, args: &ParsedArguments<'_>, fields: &[Spec<'_>]
             builder.setOutputFileType(OutputType::VCF).map_err(writerError)?;
         }
         builder.setReferenceDictionary(Some(header.getSequenceDictionary().clone()));
-        if enabled(&args,"create-output-variant-index",true) {builder.setOption(Options::INDEX_ON_THE_FLY);}
+        // VariantsSparkSink only indexes block-compressed VCFs.
+        let indexable = !spark_output || args.get("output")
+            .is_some_and(|p| p.ends_with(".vcf.gz") || p.ends_with(".vcf.bgz"));
+        if indexable && enabled(&args,"create-output-variant-index",true) {
+            builder.setOption(Options::INDEX_ON_THE_FLY);
+        }
         if enabled(&args,"sites-only-vcf-output",false) {builder.setOption(Options::DO_NOT_WRITE_GENOTYPES);}
         if enabled(&args,"lenient",false) {builder.setOption(Options::ALLOW_MISSING_FIELDS_IN_HEADER);}
         builder.setCreateMD5(enabled(&args,"create-output-variant-md5",false));
@@ -517,7 +520,27 @@ fn run_bound(caller: FileCaller, args: &ParsedArguments<'_>, fields: &[Spec<'_>]
             crate::ramped_haplotype_caller::buildHaplotypeCallerEngine(options, &temp)
         }).transpose()?;
         let produced = (|| {
-        let mut writer=HaplotypeCallerWriter::new(builder.build().map_err(writerError)?,mode,&bands,init.floorBlocks)?;
+        #[cfg(feature = "gkl-bgzf")]
+        let spark_dictionary;
+        #[cfg(feature = "gkl-bgzf")]
+        let sink: Box<dyn ruhtsjdk::htsjdk::variant::variantcontext::writer::VariantContextWriter + '_> =
+            if spark_output && indexable && !["lenient", "sites-only-vcf-output", "create-output-variant-md5"]
+                .iter().any(|key| enabled(&args,key,false)) {
+                spark_dictionary = vcfHeader.getSequenceDictionary().map_err(internal)?;
+                let index = enabled(&args,"create-output-variant-index",true).then(|| {
+                    let mut path = outputPath.as_os_str().to_os_string();
+                    path.push(".tbi");
+                    std::path::PathBuf::from(path)
+                });
+                Box::new(crate::variants_spark_sink::PartitionWriter::open(
+                    outputPath, index.as_deref(), spark_dictionary.as_ref(), false,
+                ).map_err(writerError)?)
+            } else {
+                builder.build().map_err(writerError)?
+            };
+        #[cfg(not(feature = "gkl-bgzf"))]
+        let sink = builder.build().map_err(writerError)?;
+        let mut writer=HaplotypeCallerWriter::new(sink,mode,&bands,init.floorBlocks)?;
         let traversal=(|| {
             writer.writeHeader(&mut vcfHeader)?;
             let mut filters=HCReadFilters::new(&args,header.getSequenceDictionary())?;
@@ -550,10 +573,7 @@ fn run_bound(caller: FileCaller, args: &ParsedArguments<'_>, fields: &[Spec<'_>]
                     } else {
                         getIntervalsWithFlanks(group,regionArgs.assemblyRegionPadding,header.getSequenceDictionary())?
                     };
-                    let mut query=paddedSpans.iter().map(|i|QueryInterval::new(header.getSequenceIndex(i.getContig()),i.getStart(),i.getEnd()).map_err(internal)).collect::<HtsResult<Vec<_>>>()?;
-                    query=QueryInterval::optimizeIntervals(&mut query);
-                    reads.setTraversalBounds(&query,false)?;
-                    let input=reads.iteratorForIntervals(&query)?;
+                    let input=crate::assembly_region_walker_native::readsForShard(&mut reads, &header, &paddedSpans)?;
                     let transformed=filters.getTransformedReadStream(input,warn);
                     let shared=transformed.map(|r|r.map(Rc::new));
                     let downsampler=crate::assembly_region_walker_native::createDownsampler(&regionArgs,&header,deterministic)?;
@@ -609,7 +629,7 @@ fn run_bound(caller: FileCaller, args: &ParsedArguments<'_>, fields: &[Spec<'_>]
                             #[cfg(not(feature = "gkl-bgzf"))]
                             let decision = preparation.prepareCallRegion(&mut region.reads, || Ok(vec![]), query_alleles)?;
                             let mut graphs=crate::base_vertex::GraphContext::default();
-                            let assembled=preparation.callRegionToAssembly(decision,&mut region,&samples,&assemblyOptions,&mut reference,&padded,&assembler,&trimmer,&mut graphs,||Ok((vec![],vec![])),warn)?;
+                            let assembled=preparation.callRegionWithEventOutput(decision,&mut region,&samples,&assemblyOptions,&mut reference,&padded,&assembler,&trimmer,&mut graphs,||Ok((vec![],vec![])),warn,eventOutput.as_mut())?;
                             let output=match assembled {
                                 AssembledRegion::Genotype(mut input)=>{
                                     let called=input.genotypeOrdinary(&mut hmm,&callerArgs,&mut caller,&samples,&ploidy,mnp,&BTreeSet::new(),&genotypingOptions,&mut annotations,&mut warn)?;
@@ -640,7 +660,9 @@ fn run_bound(caller: FileCaller, args: &ParsedArguments<'_>, fields: &[Spec<'_>]
             called.and(close)
         })();
         let close=writer.close();
-        traversal.and(close)
+        let events = eventOutput.map_or(Ok(()), |writer| writer.close());
+        let histograms = assembler.printDebugHistograms();
+        traversal.and(close).and(events).and(histograms)
         })();
         #[cfg(feature = "gkl-bgzf")]
         if let Some(engine) = ramps {
@@ -683,6 +705,7 @@ mod command_tests {
                 "--num-matching-bases-in-dangling-end-to-recover", "6",
                 "--do-not-recover-dangling-branches", "true", "--recover-all-dangling-branches",
                 "--recover-dangling-heads", "false",
+                "--haplotype-debug-histogram-output", "counts.txt",
             ]);
             let parsed = parser.parseArgumentsWithPlugins(&argv, |_| Ok(())).unwrap();
             let mut args = AssemblyBasedCallerArgumentCollection::default();
@@ -700,6 +723,11 @@ mod command_tests {
             assert_eq!((a.pruningLogOddsThreshold, a.pruningSeedingLogOddsThreshold), (3.5, 8.1));
             let engine = args.createReadThreadingAssembler().unwrap();
             assert_eq!(engine.kmerSizes, [11, 21]);
+            assert_eq!(engine.debugOutput.as_ref().unwrap().graphHaplotypeHistogramPath, std::path::Path::new("counts.txt"));
+            assert!(!usage(caller, &fields, false).contains("haplotype-debug-histogram-output"));
+            assert!(usage(caller, &fields, true).contains("haplotype-debug-histogram-output"));
+            assert!(!usage(caller, &fields, false).contains("debug-assembly-variants-out"));
+            assert!(usage(caller, &fields, true).contains("debug-assembly-variants-out"));
             assert_eq!(engine.pruneFactor, 0);
             assert!(!engine.pruneBeforeCycleCounting);
             assert!(engine.recoverAllDanglingBranches && engine.recoverDanglingBranches);

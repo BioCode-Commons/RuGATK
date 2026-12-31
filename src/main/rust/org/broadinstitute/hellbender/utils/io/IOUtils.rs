@@ -217,3 +217,20 @@ pub(crate) fn getLocalPath(raw: &str) -> std::io::Result<std::borrow::Cow<'_, st
     let name = path.to_str().ok_or_else(|| invalid("Non-UTF8 local file URI"))?;
     Ok(Cow::Owned(name.to_owned()))
 }
+
+/// Decode a single UTF-8 form value with RuHTSJDK's URLDecoder. Protect
+/// literal delimiters and whitespace against GFF3 splitting and trimming.
+#[allow(non_snake_case)]
+pub(crate) fn urlDecode(value: &str) -> crate::failure::HtsResult<String> {
+    use ruhtsjdk::htsjdk::tribble::gff::Gff3Codec;
+    use std::fmt::Write;
+    let mut encoded=String::with_capacity(value.len());
+    for c in value.chars() {
+        if c == ',' || c <= ' ' {
+            write!(&mut encoded, "%{:02X}", c as u8).unwrap();
+        } else { encoded.push(c); }
+    }
+    let mut parts=Gff3Codec::decodeAttributeValue(&encoded)
+        .map_err(|e| crate::queryname_sam::exception("java.lang.IllegalArgumentException",e))?;
+    Ok(parts.pop().expect("split of a single value is nonempty"))
+}

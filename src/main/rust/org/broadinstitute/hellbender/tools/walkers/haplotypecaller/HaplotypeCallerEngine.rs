@@ -107,6 +107,9 @@ fn activityState(
     Ok(output)
 }
 
+#[path = "HaplotypeCallerEngine/assembly_events.rs"]
+mod assembly_events;
+
 #[path = "HaplotypeCallerEngine/assemble.rs"]
 mod assemble;
 pub use assemble::{AssembledRegion, AssemblyOptions, GenotypingInput};
@@ -140,6 +143,7 @@ pub use bamout::{calledHaplotypeSet, writeBamOutput};
 
 #[path = "HaplotypeCallerEngine/prepare.rs"]
 mod prepare;
+pub(crate) use prepare::eventsForRegion;
 pub use prepare::{initializeSamples, removeReadsFromAllSamplesExcept, RegionDecision, RegionPreparation, SampleSelection};
 
 #[path = "HaplotypeCallerEngine/ploidy.rs"]
@@ -191,7 +195,7 @@ pub use writer::{defaultGQBands, HaplotypeCallerWriter};
 mod driver;
 pub use driver::runOrdinary;
 pub(crate) use driver::run_cli_os;
-pub(crate) use driver::run_spark_cli_os;
+pub(crate) use driver::{run_spark_cli_os, run_spark_stage, spark_fields, validate_args, validate_caller_options};
 #[cfg(feature = "gkl-bgzf")]
 pub(crate) use driver::run_ramped_cli_os;
 

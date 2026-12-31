@@ -22,6 +22,10 @@ pub struct LocusRead<'h, R = RefCell<SAMRecord>> {
     cigar: Vec<CigarElement>,
     bases: Option<SAMRecordBuffer>,
     quals: Option<SAMRecordBuffer>,
+    pub(crate) mappingQuality:i32,
+    pub(crate) f1r2:bool,
+    properlyPaired: bool,
+    mateStart: i32,
 }
 
 impl<'h> LocusRead<'h> {
@@ -47,6 +51,10 @@ impl<'h> LocusRead<'h> {
             cigar: view.cigar,
             bases: view.bases,
             quals: view.quals,
+            mappingQuality:view.mappingQuality,
+            f1r2:view.f1r2,
+            properlyPaired: view.properlyPaired,
+            mateStart: view.mateStart,
         })
     }
 
@@ -79,6 +87,16 @@ impl<'h> LocusRead<'h, ()> {
             cigar,
             bases: read.getReadBasesBuffer(),
             quals: read.getBaseQualitiesBuffer(),
+            mappingQuality:read.getMappingQuality(),
+            f1r2:!crate::read_utils_native::isF2R1(read),
+            properlyPaired: read.getFlags() & 3 == 3,
+            mateStart: if read.getReadPairedFlag()
+                && !crate::read_walker_native::library::mate_unmapped(read)
+            {
+                read.getMateAlignmentStart()
+            } else {
+                0
+            },
             record: (),
         })
     }
@@ -191,5 +209,20 @@ impl DetectionRead for LocusRead<'_> {
     }
     fn getFragmentLength(&self) -> i32 {
         self.record.borrow().getInferredInsertSize()
+    }
+}
+
+impl<R> crate::mutect2_engine_native::ActivityRead for LocusRead<'_, R> {
+    fn isProperlyPaired(&self) -> bool {
+        self.properlyPaired
+    }
+    fn mateIsUnmapped(&self) -> bool {
+        self.mateStart == 0
+    }
+    fn getMateStart(&self) -> i32 {
+        self.mateStart
+    }
+    fn getLength(&self) -> i32 {
+        self.bases.as_ref().map_or(0, |b| b.as_slice().len() as i32)
     }
 }

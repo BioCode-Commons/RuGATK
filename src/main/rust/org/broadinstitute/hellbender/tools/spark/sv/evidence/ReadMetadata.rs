@@ -254,6 +254,15 @@ impl ReadMetadata {
             libraries,
         })
     }
+    pub(crate) fn getMedianPartitionSpan(&self) -> i32 {
+        let mut spans: Vec<_> = self.partitions.iter().map(|p| p.span).collect();
+        let mid = spans.len() / 2;
+        *spans.select_nth_unstable(mid).1
+    }
+    pub(crate) fn getAccurateKmerCoverage(&self, k: i32) -> f32 {
+        let error = 10.0_f64.powf(self.meanBaseQuality as f64 / -10.0);
+        self.coverage * ((k as f64 * (-error).ln_1p()).exp() as f32)
+    }
     pub(crate) fn getMaxMedianFragmentSize(&self) -> i32 {
         self.libraries.iter().map(|(_, stats)| stats.median).max().unwrap_or(0)
     }

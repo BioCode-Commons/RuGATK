@@ -100,7 +100,7 @@ pub struct CalledHaplotypes<'a> {
 }
 
 impl<'a> CalledHaplotypes<'a> {
-    fn new(
+    pub(crate) fn new(
         calls: Vec<VariantContext>,
         calledHaplotypes: Vec<MappedHaplotype<'a>>,
     ) -> HtsResult<Self> {

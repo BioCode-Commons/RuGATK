@@ -14,8 +14,6 @@ pub use pileup_haplotypes::{filterPileupHaplotypes,getKmerReadCounts};
 #[path = "AssemblyBasedCallerUtils/realign.rs"]
 mod realign;
 pub use realign::realignReadsToTheirBestHaplotype;
-pub(crate) use realign::realignRecordsToTheirBestHaplotype;
-#[cfg(all(feature = "bwa-index", feature = "gkl-bgzf", target_os = "linux", target_arch = "x86_64"))]
 pub(crate) use realign::realignRecordsToTheirBestHaplotypeWithAligner;
 
 #[path = "AssemblyBasedCallerUtils/split_reads.rs"]
@@ -315,7 +313,7 @@ pub fn cleanOverlappingReadPairs(
     for (i, j) in crate::fragment_collection_native::createFromReads(reads)? {
         let (a, b) = reads.split_at_mut(j);
         fragment_utils::adjustQualsOfOverlappingPairedFragments(
-            &mut a[i], &mut b[0], setConflictingToZero,
+            &mut a[i], &mut b[0], setConflictingToZero, None, None,
         )?;
     }
     Ok(())
@@ -323,6 +321,8 @@ pub fn cleanOverlappingReadPairs(
 
 #[path = "AssemblyBasedCallerUtils/finalize.rs"]
 mod finalize;
+pub(crate) use finalize::cleanOverlappingReadPairs as cleanOverlappingReadPairsForSamples;
+pub(crate) const MINIMUM_READ_LENGTH_AFTER_TRIMMING: i32 = 10;
 pub use finalize::{finalizeRegion, AssemblyRegionReads, FinalizationOptions};
 
 /// Compare against the original merged site's alternates. A caller may
@@ -357,6 +357,7 @@ fn allelesAreConsistent(ref1: &Allele, alt1: &Allele, ref2: &Allele, alt2: &Alle
 
 #[path = "AssemblyBasedCallerUtils/bamout.rs"]
 mod bamout;
+pub(crate) use bamout::{appendSupportedAllele, annotateSelectedReadRegions};
 pub use bamout::{
     annotateReadLikelihoodsWithRegions, annotateReadLikelihoodsWithSupportedAlleles,
     haplotypeAlignmentTiebreakingPriority, SUPPORTED_ALLELES_TAG,
@@ -373,3 +374,35 @@ pub use reference::{
 #[path = "AssemblyBasedCallerUtils/assemble.rs"]
 mod assemble;
 pub use assemble::assembleReads;
+
+/// PairHMM branch shared by the ordinary assembly callers. The bare engine
+/// constructor selects scalar logless arithmetic. FASTEST_AVAILABLE selects
+/// the Rust vector implementation when supported by the host.
+pub fn createLikelihoodCalculationEngine(
+    pcr: crate::pairhmm_likelihood_calculation_engine::PCRErrorModel,
+    implementation: &str,
+    native: crate::pairhmm_native_argument_collection::PairHMMNativeArgumentCollection,
+    invalid: impl FnOnce(&str) -> crate::failure::Failure,
+) -> HtsResult<crate::pairhmm_likelihood_calculation_engine_native::PairHMMLikelihoodCalculationEngine> {
+    use crate::pairhmm_likelihood_calculation_engine_native::PairHMMLikelihoodCalculationEngine;
+    let engine = PairHMMLikelihoodCalculationEngine::new(10, Default::default(), pcr, 18, false, true)?;
+    configurePairHMM(engine, implementation, native, invalid)
+}
+
+pub(crate) fn configurePairHMM(
+    engine: crate::pairhmm_likelihood_calculation_engine_native::PairHMMLikelihoodCalculationEngine,
+    implementation: &str,
+    native: crate::pairhmm_native_argument_collection::PairHMMNativeArgumentCollection,
+    invalid: impl FnOnce(&str) -> crate::failure::Failure,
+) -> HtsResult<crate::pairhmm_likelihood_calculation_engine_native::PairHMMLikelihoodCalculationEngine> {
+    let implementation = crate::pairhmm_native_argument_collection::resolve_implementation(implementation);
+    match implementation {
+        "LOGLESS_CACHING" => Ok(engine),
+        "EXACT" => Ok(engine.withLog10PairHMM(true)),
+        "ORIGINAL" => Ok(engine.withLog10PairHMM(false)),
+        "AVX_LOGLESS_CACHING" | "AVX_LOGLESS_CACHING_OMP" => {
+            engine.withNativeArguments(native, implementation != "AVX_LOGLESS_CACHING")
+        }
+        value => Err(invalid(value)),
+    }
+}

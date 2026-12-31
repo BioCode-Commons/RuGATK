@@ -169,3 +169,22 @@ impl<R: Borrow<SAMRecord>> MutectDownsampler<R> {
     }
     pub fn resetStats(&mut self) {}
 }
+
+// The final stride can also require reservoir sampling. Borrow the shared RNG
+// separately at submission and end of input, never while the caller is scoring.
+impl<R: Borrow<SAMRecord>> crate::push_pull_transformer_native::PushPullTransformer<R, ()>
+    for MutectDownsampler<R>
+{
+    fn submit(&mut self, read: R, _: &mut ()) -> HtsResult<()> {
+        crate::utils::withRandomGenerator(|rng| self.submit(read, rng))
+    }
+    fn signalEndOfInput(&mut self) -> HtsResult<()> {
+        crate::utils::withRandomGenerator(|rng| self.signalEndOfInput(rng))
+    }
+    fn hasFinalizedItems(&self) -> bool {
+        self.hasFinalizedItems()
+    }
+    fn consumeFinalizedItems(&mut self) -> Vec<R> {
+        self.consumeFinalizedItems()
+    }
+}

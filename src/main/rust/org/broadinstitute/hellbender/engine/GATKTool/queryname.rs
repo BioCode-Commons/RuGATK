@@ -1166,7 +1166,11 @@ pub(crate) fn withParsedArguments(
                     return Failure(3, format!("{}: {}", e.class_name, e.message));
                 }
                 if let Some(usage) = usage {
-                    usage.print_parse_error_usage();
+                    if matches!(usage, crate::main_program::ToolUsage::SparkExample(..)) {
+                        usage.print_header_argument_error_usage(e.class_name);
+                    } else {
+                        usage.print_parse_error_usage();
+                    }
                 }
                 let message = e.to_string();
                 if usage.is_some_and(|tool| !matches!(tool, crate::main_program::ToolUsage::GermlineCNV(_))) {

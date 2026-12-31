@@ -95,7 +95,7 @@ impl GenotypingAssembly {
         fullReferenceWithPadding: &[u8],
         paddedReferenceLoc: &SimpleInterval,
         maxMnpDistance: i32,
-        haplotypeToReferenceSWParameters: Parameters,
+        haplotypeToReferenceSWParameters: impl Into<ReferenceAlignment> + Copy,
     ) -> HtsResult<()> {
         if goodPileupEvents.is_empty() {
             return Ok(());

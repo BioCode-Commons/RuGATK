@@ -291,13 +291,18 @@ pub struct VectorLoglessPairHMM {
 }
 
 impl VectorLoglessPairHMM {
-    /// This entrypoint models the vector implementation only. The original
-    /// FASTEST_AVAILABLE fallback to LOGLESS_CACHING belongs in the caller.
-    pub fn new(args: PairHMMNativeArgumentCollection, openMP: bool) -> HtsResult<Self> {
+    pub(crate) fn is_supported() -> bool {
         #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         let supported = std::is_x86_feature_detected!("avx");
         #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
         let supported = false;
+        supported
+    }
+
+    /// This entrypoint models the vector implementation only. The original
+    /// FASTEST_AVAILABLE fallback to LOGLESS_CACHING belongs in the caller.
+    pub fn new(args: PairHMMNativeArgumentCollection, openMP: bool) -> HtsResult<Self> {
+        let supported = Self::is_supported();
         if !supported {
             return Err(exception(
                 "org.broadinstitute.hellbender.exceptions.UserException$HardwareFeatureException",

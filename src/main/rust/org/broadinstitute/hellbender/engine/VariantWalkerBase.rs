@@ -609,7 +609,6 @@ impl VariantWalkerBase {
         Self::writerWithOptions(args, dictionary, output, false, false, None)
     }
 
-    #[cfg(feature = "gkl-bgzf")]
     pub(crate) fn createVCFWriterWithShardLimit(
         args: &ParsedArguments<'_>,
         dictionary: &mut Option<SAMSequenceDictionary>,
@@ -660,12 +659,17 @@ impl VariantWalkerBase {
             }
         }
         if enabled(args, "create-output-variant-index", true) {
-            builder.setReferenceDictionary(dictionary.take()).setOption(Options::INDEX_ON_THE_FLY);
+            if dictionary.is_some() {
+                builder.setReferenceDictionary(dictionary.take()).setOption(Options::INDEX_ON_THE_FLY);
+            } else if crate::command_line_program_native::warnEnabled() {
+                crate::gatk_annotation_plugin_native::warning("GATKTool", format_args!(
+                    "A variant index will not be created - a sequence dictionary is required to create an output index"
+                ));
+            }
         }
         if enabled(args, "sites-only-vcf-output", false) { builder.setOption(Options::DO_NOT_WRITE_GENOTYPES); }
         if enabled(args, "lenient", false) { builder.setOption(Options::ALLOW_MISSING_FIELDS_IN_HEADER); }
         builder.setCreateMD5(enabled(args, "create-output-variant-md5", false));
-        #[cfg(feature = "gkl-bgzf")]
         if let Some(limit) = shardLimit {
             return crate::sharding_vcf_writer_native::build(builder, path, limit).map_err(internal);
         }

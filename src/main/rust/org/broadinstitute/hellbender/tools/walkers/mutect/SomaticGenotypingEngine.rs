@@ -284,3 +284,136 @@ impl SomaticGenotypingEngine {
         })
     }
 }
+
+use ruhtsjdk::htsjdk::variant::variantcontext::{Genotype, GenotypeBuilder};
+
+/// The likelihood columns and evidence identifiers must remain in the same order.
+pub struct SomaticSample<'a, E> {
+    pub name: &'a str,
+    pub normal: bool,
+    pub matrix: LikelihoodMatrix<'a>,
+    pub evidence: &'a [E],
+}
+
+impl SomaticGenotypingEngine {
+    /// Project each sample to the alleles emitted at the site before computing
+    /// depths and posterior fractions. The AF prior is flat even for minAF > 0.
+    pub fn addGenotypes<E>(
+        samples: &[SomaticSample<'_, E>],
+        original: &[Allele],
+        emitted: &[Allele],
+    ) -> HtsResult<Vec<Genotype>> {
+        use crate::{
+            gatk_vcf_constants::ALLELE_FRACTION_KEY, math_utils_native::normalizeSumToOne,
+            somatic_likelihoods_engine::alleleFractionsPosterior,
+            variant_walker_base_native::internal,
+        };
+        let reference = &emitted[Self::getRefIndex(emitted)?];
+        samples
+            .iter()
+            .map(|s| {
+                let subset = SubsettedLikelihoodMatrix::new(
+                    s.matrix,
+                    original,
+                    s.evidence,
+                    emitted.to_vec(),
+                )?;
+                let rows = subset.borrowedRows();
+                let matrix = LikelihoodMatrix::new(&rows, subset.evidenceCount())
+                    .map_err(illegalArgument)?;
+                let counts = Self::getEffectiveCounts(matrix)?;
+                let prior = vec![1.0; emitted.len()];
+                let mut posterior = if matrix.evidenceCount() == 0 {
+                    prior
+                } else {
+                    alleleFractionsPosterior(matrix, &prior, None)?
+                };
+                normalizeSumToOne(&mut posterior)?;
+                let alleles = if s.normal {
+                    vec![reference.clone(); 2]
+                } else {
+                    emitted.to_vec()
+                };
+                let mut builder = GenotypeBuilder::withAlleles(s.name, alleles);
+                builder.AD(counts
+                    .into_iter()
+                    .map(crate::math_utils::fastRound)
+                    .collect::<Vec<_>>());
+                builder
+                    .attribute(
+                        ALLELE_FRACTION_KEY,
+                        VariantAttribute::Doubles(posterior[1..].to_vec()),
+                    )
+                    .map_err(internal)?;
+                Ok(builder.make())
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod genotype_tests {
+    use super::*;
+    #[test]
+    fn subsets_before_rounding_depths_and_uses_hom_ref_for_normal() {
+        let alleles = [
+            Allele::createByte(b'A', true).unwrap(),
+            Allele::createByte(b'C', false).unwrap(),
+            Allele::createByte(b'T', false).unwrap(),
+        ];
+        // The first two scores give a count one float below 0.5. FastMath
+        // adds 0.5 before flooring. f64::round would produce two zeroes.
+        let rows: [&[f64]; 3] = [&[-3.125], &[-3.125], &[-4.]];
+        let matrix = LikelihoodMatrix::new(&rows, 1).unwrap();
+        let samples = [
+            SomaticSample {
+                name: "N0",
+                normal: true,
+                matrix,
+                evidence: &[0],
+            },
+            SomaticSample {
+                name: "T0",
+                normal: false,
+                matrix,
+                evidence: &[0],
+            },
+        ];
+        let gs = SomaticGenotypingEngine::addGenotypes(&samples, &alleles, &alleles[..2]).unwrap();
+        assert_eq!(gs.len(), 2);
+        assert_eq!(
+            gs[0].getAlleles(),
+            &[alleles[0].clone(), alleles[0].clone()]
+        );
+        assert_eq!(gs[1].getAlleles(), &alleles[..2]);
+        for g in gs {
+            assert_eq!(g.getAD().unwrap(), &[1, 1]);
+            assert!(
+                matches!(g.getExtendedAttribute("AF"), Some(VariantAttribute::Doubles(v)) if v.as_slice()==[0.5])
+            );
+        }
+    }
+    #[test]
+    fn empty_sample_has_flat_prior_and_no_depths() {
+        let alleles = [
+            Allele::createByte(b'A', true).unwrap(),
+            Allele::NON_REF_ALLELE,
+        ];
+        let rows: [&[f64]; 2] = [&[], &[]];
+        let sample = SomaticSample::<usize> {
+            name: "T1",
+            normal: false,
+            matrix: LikelihoodMatrix::new(&rows, 0).unwrap(),
+            evidence: &[],
+        };
+        let gs = SomaticGenotypingEngine::addGenotypes(&[sample], &alleles, &alleles).unwrap();
+        assert_eq!(gs[0].getAD().unwrap(), &[0, 0]);
+        assert!(
+            matches!(gs[0].getExtendedAttribute("AF"),Some(VariantAttribute::Doubles(v)) if v.as_slice()==[0.5])
+        );
+    }
+}
+
+#[path = "SomaticGenotypingEngine/call_mutations.rs"]
+mod call_mutations;
+pub use call_mutations::SomaticRegion;

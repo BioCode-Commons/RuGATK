@@ -381,6 +381,7 @@ pub fn calcNReadsWithNoPlausibleIndelsReads<'a, R: IndelPileupRead + ?Sized + 'a
     Ok(n_informative)
 }
 
+pub(crate) use active_region::BASE_QUAL_THRESHOLD;
 mod active_region {
     use crate::{
         alignment_utils::{countHighQualitySoftClips, AlignmentError},
@@ -390,7 +391,7 @@ mod active_region {
         read_pileup::ReadPileup,
         ref_vs_any_result::RefVsAnyResult,
     };
-    pub(super) const BASE_QUAL_THRESHOLD: i8 = 6;
+    pub(crate) const BASE_QUAL_THRESHOLD: i8 = 6;
     const HQ_BASE_QUALITY_SOFTCLIP_THRESHOLD: i8 = 28;
     fn bounds(e: CigarIndexError) -> AlignmentError {
         AlignmentError::ArrayIndexOutOfBounds(e.to_string())

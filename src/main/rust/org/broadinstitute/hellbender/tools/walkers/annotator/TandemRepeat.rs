@@ -43,13 +43,11 @@ pub fn getNumTandemRepeatUnits(
     Ok((!lengths.contains(&0)).then_some((lengths, unit)))
 }
 
-#[cfg(feature = "gkl-bgzf")]
 use crate::{
     failure::Failure,
     gatk_vcf_constants::{REPEATS_PER_ALLELE_KEY, REPEAT_UNIT_KEY, STR_PRESENT_KEY},
     reference_context_native::ReferenceContext,
 };
-#[cfg(feature = "gkl-bgzf")]
 use ruhtsjdk::htsjdk::variant::variantcontext::{
     VariantAttribute, VariantContext, VariantContextBuilder,
 };
@@ -61,11 +59,21 @@ pub(crate) fn annotate(
     locus: (i32, i32),
     vc: VariantContext,
 ) -> HtsResult<VariantContext> {
+    let start = (locus.0 - 10).max(1);
+    annotateWindow(reference, start, locus.1.saturating_add(10), vc)
+}
+
+/// The somatic caller supplies the padded assembly window directly.
+pub(crate) fn annotateWindow(
+    reference: &mut ReferenceContext,
+    start: i32,
+    end: i32,
+    vc: VariantContext,
+) -> HtsResult<VariantContext> {
     if !vc.isIndel() {
         return Ok(vc);
     }
-    let start = (locus.0 - 10).max(1);
-    let bases = reference.getBases(vc.getContig(), start, locus.1.saturating_add(10))?;
+    let bases = reference.getBases(vc.getContig(), start, end)?;
     // The common first base is not part of the repeat unit.
     let index = (vc.getStart() + 1 - start) as usize;
     let remaining = bases.get(index..).ok_or_else(|| {

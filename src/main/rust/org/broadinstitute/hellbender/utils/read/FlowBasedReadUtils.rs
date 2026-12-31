@@ -202,17 +202,31 @@ pub(crate) fn readEndMarkedUnclipped(tm: &str, qKnown: bool) -> bool {
 }
 pub(crate) fn hasFlowTags(read: &SAMRecord) -> HtsResult<bool> {
     for tag in ["tp", "kr", "ti"] {
-        if read.hasAttribute(tag).map_err(|e| exception(e.className(), e))? {
+        if read
+            .hasAttribute(tag)
+            .map_err(|e| exception(e.className(), e))?
+        {
             return Ok(true);
         }
     }
     Ok(false)
 }
-fn getReadFlowOrder<'a>(header: &'a SAMFileHeader, read: &SAMRecord) -> HtsResult<Option<&'a [u8]>> {
-    let id = read.getStringAttribute(SAMTag::RG).map_err(|e| exception(e.className(), e))?;
-    Ok(id.and_then(|key| header.getReadGroup(key))
+fn getReadFlowOrder<'a>(
+    header: &'a SAMFileHeader,
+    read: &SAMRecord,
+) -> HtsResult<Option<&'a [u8]>> {
+    let id = read
+        .getStringAttribute(SAMTag::RG)
+        .map_err(|e| exception(e.className(), e))?;
+    Ok(id
+        .and_then(|key| header.getReadGroup(key))
         .and_then(|rg| rg.getFlowOrder())
-        .or_else(|| header.getReadGroups().iter().find_map(|rg| rg.getFlowOrder()))
+        .or_else(|| {
+            header
+                .getReadGroups()
+                .iter()
+                .find_map(|rg| rg.getFlowOrder())
+        })
         .map(str::as_bytes))
 }
 
@@ -229,10 +243,12 @@ pub(crate) fn flowSumInRange(read: &SAMRecord, begin: usize, end: usize) -> HtsR
     let mut sum = 0i32;
     for i in begin..end {
         if bases[i] != last {
-            quality = *quals.get(i).ok_or_else(|| exception(
-                "java.lang.ArrayIndexOutOfBoundsException",
-                format!("Index {i} out of bounds for length {}", quals.len())
-            ))? as i8;
+            quality = *quals.get(i).ok_or_else(|| {
+                exception(
+                    "java.lang.ArrayIndexOutOfBoundsException",
+                    format!("Index {i} out of bounds for length {}", quals.len()),
+                )
+            })? as i8;
             last = bases[i];
         }
         if quality >= 15 {
@@ -243,35 +259,57 @@ pub(crate) fn flowSumInRange(read: &SAMRecord, begin: usize, end: usize) -> HtsR
 }
 
 fn skipFlows<const REVERSE: bool>(
-    bases: &[u8], order: Option<&[u8]>, mut remaining: i32,
+    bases: &[u8],
+    order: Option<&[u8]>,
+    mut remaining: i32,
 ) -> HtsResult<i32> {
     if bases.is_empty() || order == Some(&[]) {
-        return Err(exception("java.lang.ArrayIndexOutOfBoundsException", "Empty read or flow order"));
+        return Err(exception(
+            "java.lang.ArrayIndexOutOfBoundsException",
+            "Empty read or flow order",
+        ));
     }
-    let base = |i: usize| if REVERSE { bases[bases.len()-1-i] } else { bases[i] };
+    let base = |i: usize| {
+        if REVERSE {
+            bases[bases.len() - 1 - i]
+        } else {
+            bases[i]
+        }
+    };
     let mut offset = 0;
     let mut last = base(0);
     for i in 0..bases.len() {
         let current = base(i);
         if i != 0 {
-            if current == last { continue; }
+            if current == last {
+                continue;
+            }
             remaining = remaining.wrapping_sub(1);
-            if remaining <= 0 { return Ok(i as i32); }
+            if remaining <= 0 {
+                return Ok(i as i32);
+            }
         }
         if let Some(cycle) = order {
-            if i != 0 { offset = (offset + 1) % cycle.len(); }
+            if i != 0 {
+                offset = (offset + 1) % cycle.len();
+            }
             let initial = offset;
             while cycle[offset] != current {
                 offset = (offset + 1) % cycle.len();
                 remaining = remaining.wrapping_sub(1);
                 if offset == initial {
                     // Do not spin forever when a read contains a base absent from FO.
-                    return Err(crate::failure::Failure(69, "Read base absent from flow order".into()));
+                    return Err(crate::failure::Failure(
+                        69,
+                        "Read base absent from flow order".into(),
+                    ));
                 }
             }
             // GATK always consumes the first homopolymer, including when
             // the leading empty flows have already exhausted the budget.
-            if i != 0 && remaining <= 0 { return Ok(i as i32); }
+            if i != 0 && remaining <= 0 {
+                return Ok(i as i32);
+            }
         }
         last = current;
     }
@@ -279,8 +317,12 @@ fn skipFlows<const REVERSE: bool>(
 }
 
 pub(crate) fn getStrandedUnclippedStartForFlow(
-    read: &SAMRecord, header: &SAMFileHeader, args: &FlowArguments, tm: &str,
-    unclipped: i32, reverse: bool,
+    read: &SAMRecord,
+    header: &SAMFileHeader,
+    args: &FlowArguments,
+    tm: &str,
+    unclipped: i32,
+    reverse: bool,
 ) -> HtsResult<i32> {
     let mut start = unclipped;
     if args.skip != 0 {
@@ -294,7 +336,9 @@ pub(crate) fn getStrandedUnclippedStartForFlow(
     } else if readEndMarkedUnclipped(tm, args.qKnown) {
         return Ok(start);
     }
-    if !args.clipped { return Ok(start); }
+    if !args.clipped {
+        return Ok(start);
+    }
     if reverse {
         Ok(start.min(read.getAlignmentEnd().map_err(sam_error)?))
     } else {
@@ -303,7 +347,11 @@ pub(crate) fn getStrandedUnclippedStartForFlow(
 }
 
 pub(crate) fn getStrandedUnclippedEndForFlow(
-    read: &SAMRecord, args: &FlowArguments, tm: &str, unclipped: i32, reverse: bool,
+    read: &SAMRecord,
+    args: &FlowArguments,
+    tm: &str,
+    unclipped: i32,
+    reverse: bool,
 ) -> HtsResult<i32> {
     if readEndMarkedUnclipped(tm, args.qKnown) {
         Ok(unclipped)
@@ -316,4 +364,35 @@ pub(crate) fn getStrandedUnclippedEndForFlow(
     } else {
         read.getAlignmentEnd().map_err(sam_error)
     }
+}
+
+/// Choose the maximum homopolymer class across flow read groups.
+pub(crate) fn determineFlowAssemblyCollapseHmer(
+    header: &ruhtsjdk::htsjdk::samtools::SAMFileHeader,
+) -> HtsResult<usize> {
+    use crate::ngs_platform::NGSPlatform;
+    let mut threshold = 0;
+    for rg in header.getReadGroups().iter() {
+        match NGSPlatform::fromReadGroupPL(rg.getPlatform()) {
+            NGSPlatform::ULTIMA if rg.getFlowOrder().is_none() => {
+                return Err(exception(
+                    "java.lang.RuntimeException",
+                    format!(
+                        "Malformed Ultima read group identified, aborting: {}",
+                        rg.getReadGroupId().unwrap_or_default()
+                    ),
+                ))
+            }
+            NGSPlatform::ULTIMA | NGSPlatform::LS454 => {
+                let mc = rg
+                    .getAttribute("mc")
+                    .map(parseNumber)
+                    .transpose()?
+                    .unwrap_or(12);
+                threshold = threshold.max(mc);
+            }
+            _ => {}
+        }
+    }
+    Ok(threshold as usize)
 }

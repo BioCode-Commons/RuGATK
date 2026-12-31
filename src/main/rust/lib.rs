@@ -349,6 +349,8 @@ pub(crate) mod apply_bqsr_spark;
 pub(crate) mod base_recalibrator_spark;
 #[path = "org/broadinstitute/hellbender/tools/spark/pipelines/BQSRPipelineSpark.rs"]
 pub(crate) mod bqsr_pipeline_spark;
+#[path = "org/broadinstitute/hellbender/tools/spark/pipelines/ReadsPipelineSpark.rs"]
+pub(crate) mod reads_pipeline_spark;
 #[path = "org/broadinstitute/hellbender/tools/spark/transforms/BaseRecalibratorSparkFn.rs"]
 pub(crate) mod base_recalibrator_spark_fn;
 #[path = "org/broadinstitute/hellbender/utils/spark/JoinReadsWithVariants.rs"]
@@ -430,6 +432,8 @@ pub mod print_reads_header_native;
 pub use print_reads_header_native as print_reads_header;
 #[path = "org/broadinstitute/hellbender/tools/CountBases.rs"]
 pub mod count_bases_native;
+#[path = "org/broadinstitute/hellbender/tools/examples/ExampleReadWalkerWithReference.rs"]
+pub(crate) mod example_read_walkers;
 #[path = "org/broadinstitute/hellbender/engine/ReadWalker.rs"]
 pub mod read_walker_native;
 #[path = "org/broadinstitute/hellbender/engine/filters/VariantFilter.rs"]
@@ -520,6 +524,12 @@ pub mod read_query_name_comparator;
 pub mod queryname_sam;
 #[path = "org/broadinstitute/hellbender/utils/read/ArtificialReadUtils.rs"]
 pub mod artificial_read_utils;
+#[path = "org/broadinstitute/hellbender/utils/read/ArtificialBAMBuilder.rs"]
+pub mod artificial_bam_builder;
+#[path = "org/broadinstitute/hellbender/utils/read/ArtificialReadIterator.rs"]
+pub mod artificial_read_iterator;
+#[path = "org/broadinstitute/hellbender/utils/read/ArtificialReadQueryIterator.rs"]
+pub mod artificial_read_query_iterator;
 #[path = "org/broadinstitute/hellbender/utils/read/GATKReadWriter.rs"]
 pub(crate) mod gatk_read_writer;
 #[path = "org/broadinstitute/hellbender/utils/read/SAMFileGATKReadWriter.rs"]
@@ -641,6 +651,10 @@ pub mod likelihood_matrix;
 #[cfg(feature = "native-picard")]
 #[path = "org/broadinstitute/hellbender/cmdline/PicardCommandLineProgramExecutor.rs"]
 pub mod picard_command_line_program_executor;
+#[path = "org/broadinstitute/hellbender/cmdline/CommandLineArgumentValidator.rs"]
+pub mod command_line_argument_validator;
+#[path = "org/broadinstitute/hellbender/CommandLineArgumentValidatorMain.rs"]
+pub mod command_line_argument_validator_main;
 #[path = "org/broadinstitute/hellbender/exceptions/PicardNonZeroExitException.rs"]
 pub mod picard_non_zero_exit_exception;
 #[path = "org/broadinstitute/hellbender/Main.rs"]
@@ -1278,7 +1292,6 @@ pub mod gather_pileup_summaries {
 #[path = "org/broadinstitute/hellbender/utils/pileup/ReadPileup.rs"]
 pub mod read_pileup;
 
-#[cfg(feature = "gkl-bgzf")]
 #[path = "org/broadinstitute/hellbender/utils/variant/writers/ShardingVCFWriter.rs"]
 pub(crate) mod sharding_vcf_writer_native;
 #[path = "org/broadinstitute/hellbender/utils/variant/writers/IntervalFilteringVcfWriter.rs"]
@@ -2417,6 +2430,11 @@ pub(crate) mod mark_duplicates_spark;
 pub(crate) mod extract_original_alignment_records_by_name_spark;
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/evidence/AlignedAssemblyOrExcuse.rs"]
 pub mod aligned_assembly_or_excuse;
+#[path = "org/broadinstitute/hellbender/tools/spark/sv/evidence/FermiLiteAssemblyHandler.rs"]
+pub mod fermi_lite_assembly_handler;
+#[cfg(all(feature = "bwa-index", target_os = "linux", target_arch = "x86_64"))]
+#[path = "bridge/FermiLite.rs"]
+mod fermi_lite_native;
 
 #[path = "org/broadinstitute/hellbender/tools/spark/sv/evidence/ReadMetadata.rs"]
 pub(crate) mod sv_read_metadata;
@@ -2587,6 +2605,23 @@ mod multi_feature_walker;
 #[cfg(feature = "preview-file-tools")]
 #[path = "org/broadinstitute/hellbender/tools/examples/ExampleMultiFeatureWalker.rs"]
 pub mod example_multi_feature_walker;
+#[path = "org/broadinstitute/hellbender/tools/examples/walkers.rs"]
+mod example_walkers;
+#[cfg(feature = "preview-file-tools")]
+#[path = "org/broadinstitute/hellbender/tools/examples/ExampleIntervalWalker.rs"]
+mod example_interval_walker;
+#[cfg(feature = "preview-file-tools")]
+#[path = "org/broadinstitute/hellbender/tools/examples/ExampleFeatureWalker.rs"]
+mod example_feature_walker;
+#[cfg(feature = "preview-file-tools")]
+#[path = "org/broadinstitute/hellbender/tools/examples/ExampleTwoPassVariantWalker.rs"]
+mod example_two_pass_variant_walker;
+#[cfg(feature = "preview-file-tools")]
+#[path = "org/broadinstitute/hellbender/tools/examples/ExampleVariantWalker.rs"]
+mod example_variant_walker;
+
+#[path = "org/broadinstitute/hellbender/tools/examples/metrics/mod.rs"]
+pub(crate) mod example_metrics;
 #[path = "org/broadinstitute/hellbender/tools/sv/DepthEvidenceSortMerger.rs"]
 mod depth_evidence_sort_merger;
 #[path = "org/broadinstitute/hellbender/tools/sv/PrintSVEvidence.rs"]

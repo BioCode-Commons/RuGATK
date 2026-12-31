@@ -3,7 +3,7 @@
 use crate::{
     failure::{Failure, HtsResult},
     m2_argument_collection::PermutectDatasetMode,
-    queryname_sam::{exception, sam_error, unsupported},
+    queryname_sam::{exception, sam_error},
     read_utils_native::{getReadIndexForReferenceCoordinate, getSoftStart},
     simple_interval::SimpleInterval,
     smith_waterman::{self, Operator, OverhangStrategy, ALIGNMENT_TO_BEST_HAPLOTYPE_SW_PARAMETERS},
@@ -113,7 +113,38 @@ pub fn featurize(
             result[8] = Some(vc.getStart().wrapping_sub(start));
             result[9] = Some(start.wrapping_add(fragmentLength).wrapping_sub(vc.getEnd()));
         }
-        PermutectDatasetMode::ULTIMA => return Err(unsupported("Permutect ULTIMA read features")),
+        PermutectDatasetMode::ULTIMA => {
+            // A missing si stays null in the vector. The floating-point rq
+            // is unboxed and multiplied in single precision before narrowing.
+            use crate::gatk_exception::GATKException;
+            use ruhtsjdk::htsjdk::samtools::SAMTagValue as Tag;
+            use rupicard_jdk::java::lang::{integer::parseInt, j_str::JStr};
+            let attr = |tag: &str| {
+                read.getAttribute(tag)
+                    .map_err(|e| exception(e.className(), e))
+            };
+            let mismatch = |tag| GATKException::ReadAttributeTypeMismatch(tag, "integer");
+            result[8] = match attr("si")? {
+                None => None,
+                Some(Tag::String(text)) => {
+                    Some(parseInt(&JStr::from(text.as_str())).map_err(|_| mismatch("si"))?)
+                }
+                Some(Tag::Character(c)) => Some(
+                    parseInt(&JStr::from(String::from_utf16_lossy(&[*c]).as_str()))
+                        .map_err(|_| mismatch("si"))?,
+                ),
+                Some(n) => Some(
+                    n.asInteger()
+                        .and_then(|x| i32::try_from(x).ok())
+                        .ok_or_else(|| mismatch("si"))?,
+                ),
+            };
+            let rq = match attr("rq")? {
+                None => return Err(exception("java.lang.NullPointerException", "Cannot invoke \"java.lang.Float.floatValue()\" because the return value of \"org.broadinstitute.hellbender.utils.read.GATKRead.getAttributeAsFloat(String)\" is null")),
+                Some(x) => crate::read_utils_native::asFloatAttribute(x).ok_or_else(||mismatch("rq"))?,
+            };
+            result[9] = Some((1000.0_f32 * rq) as i32);
+        }
     }
     if let Some(haplotype) = bestHaplotype {
         let values = rangedFeatures(read, haplotype, readPositionOfVariantStart)?;

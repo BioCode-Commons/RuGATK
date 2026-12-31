@@ -2,7 +2,7 @@
 
 pub(crate) mod native {
     use crate::failure::{Failure, HtsResult};
-    use ruhtsjdk::htsjdk::samtools::{util::FormatUtil, SAMRecord, SAMTagValue};
+    use ruhtsjdk::htsjdk::samtools::SAMRecord;
 
     enum Operator {
         Less, LessOrEqual, Greater, GreaterOrEqual, Equal, NotEqual,
@@ -13,12 +13,7 @@ pub(crate) mod native {
         op: Operator,
     }
 
-    fn parse_float(value: &str) -> Option<f32> {
-        // FormatUtil also accepts these two metrics-file placeholders.
-        // Float.parseFloat, as used for SAM attributes, rejects both.
-        if matches!(value, "?" | "-?") { return None; }
-        FormatUtil::new().parseFloat(value).ok()
-    }
+    use crate::read_utils_native::parseFloatAttribute as parse_float;
 
     impl<'a> ReadTagValueFilter<'a> {
         pub(crate) fn new(name: &'a str, comparison: Option<&str>, op: Option<&str>) -> HtsResult<Self> {
@@ -67,14 +62,7 @@ pub(crate) mod native {
             let Some(value) = read.getAttribute(self.name).map_err(|e| Failure(3, e.to_string()))? else {
                 return Ok(false);
             };
-            let x = match value {
-                SAMTagValue::Float(x) => Some(*x),
-                SAMTagValue::String(s) => parse_float(s),
-                SAMTagValue::Character(c) if (48..=57).contains(c) => Some(f32::from(*c - 48)),
-                // Direct integer rounding agrees with parsing its exact
-                // decimal expansion as a Java float.
-                other => other.asInteger().map(|v| v as f32),
-            }.ok_or_else(|| Failure(3, format!(
+            let x = crate::read_utils_native::asFloatAttribute(value).ok_or_else(|| Failure(3, format!(
                 "org.broadinstitute.hellbender.exceptions.GATKException$ReadAttributeTypeMismatch: Attribute {} not of (or convertible to) type integer", self.name
             )))?;
             let y = self.comparison;

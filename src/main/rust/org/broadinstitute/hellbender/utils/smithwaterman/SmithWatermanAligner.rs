@@ -45,6 +45,25 @@ pub enum Implementation {
 }
 
 impl Implementation {
+    pub(crate) fn from_cli(raw: Option<&str>) -> crate::failure::HtsResult<Self> {
+        Ok(match raw {
+            None | Some("FASTEST_AVAILABLE") => Self::FASTEST_AVAILABLE,
+            Some("AVX_ENABLED") => Self::AVX_ENABLED,
+            Some("JAVA") => Self::JAVA,
+            Some(value) => return Err(crate::failure::Failure(1, format!(
+                "Argument smith-waterman has a bad value: {value}. '{value}' is not a valid value for Implementation. Allowed values are Possible values: {{FASTEST_AVAILABLE, AVX_ENABLED, JAVA}} "
+            ))),
+        })
+    }
+
+    pub(crate) fn checked(self) -> crate::failure::HtsResult<Self> {
+        if self.supported() {
+            Ok(self)
+        } else {
+            Err(crate::failure::Failure(2, Self::HARDWARE_ERROR.to_owned()))
+        }
+    }
+
     pub const HARDWARE_ERROR: &'static str = "Machine does not support AVX SmithWaterman.";
 
     pub fn supported(self) -> bool {

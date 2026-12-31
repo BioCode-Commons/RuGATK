@@ -18,6 +18,9 @@ pub struct QNameFinder<'a> {
 }
 
 impl<'a> QNameFinder<'a> {
+    pub(crate) fn forScan(header:&'a SAMFileHeader, intervals:&[SVInterval], high:&SVIntervalTree)->Self {
+        Self {header,intervals:intervals.to_vec(),highCoverageSubIntervals:high.clone(),intervalsIndex:0}
+    }
     // Only the contig dictionary from ReadMetadata is needed by this stage.
     // Preserve caller order, including overlapping intervals. Only the first
     // remaining interval is tested by the original QNameFinder.

@@ -142,9 +142,9 @@ pub fn makeHaplotypeWithInsertedEvent(
     baseEvents: Option<&crate::haplotype_event_map_native::EventMap>,
     refHaplotype: &Haplotype,
     event: &crate::haplotype_event_native::Event,
-    haplotypeToReferenceSWParameters: crate::smith_waterman::Parameters,
+    haplotypeToReferenceSWParameters: impl Into<ReferenceAlignment> + Copy,
 ) -> HtsResult<Option<Haplotype>> {
-    use crate::{cigar_utils::calculateCigar, smith_waterman::OverhangStrategy};
+    use crate::{cigar_utils::calculateCigarWithAligner, smith_waterman::OverhangStrategy};
     if baseEvents.is_some_and(|map| {
         map.getEvents().any(|other| {
             event.getContig() == other.getContig()
@@ -159,10 +159,11 @@ pub fn makeHaplotypeWithInsertedEvent(
     else {
         return Ok(None);
     };
-    let cigar = calculateCigar(
-        refHaplotype.getBases(), inserted.getBases(),
-        haplotypeToReferenceSWParameters, OverhangStrategy::Indel,
-    )?.ok_or_else(|| Failure(3, "java.lang.NullPointerException: Cannot invoke \"java.lang.Iterable.iterator()\" because \"elements\" is null".into()))?;
+    let ReferenceAlignment(costs, sw) = haplotypeToReferenceSWParameters.into();
+    let cigar = calculateCigarWithAligner(refHaplotype.getBases(), inserted.getBases(), |r, a| {
+        sw.align(r, a, costs, OverhangStrategy::Indel)
+            .map_err(|msg| Failure(3, format!("java.lang.IllegalArgumentException: {msg}")))
+    })?.ok_or_else(|| Failure(3, "java.lang.NullPointerException: Cannot invoke \"java.lang.Iterable.iterator()\" because \"elements\" is null".into()))?;
     inserted.setCigar(&cigar)?;
     if let Some(loc) = refHaplotype.getGenomeLocation() {
         inserted.setGenomeLocation(loc.clone());
@@ -315,7 +316,7 @@ impl<'a, A> AssemblyResultSet<'a, A> {
         &self,
         givenAlleles: &[Event],
         maxMnpDistance: i32,
-        haplotypeToReferenceSWParameters: Parameters,
+        haplotypeToReferenceSWParameters: impl Into<ReferenceAlignment> + Copy,
     ) -> HtsResult<Option<GivenAlleleResult<'a>>> {
         const NUM_HAPLOTYPES_TO_INJECT_FORCE_CALLING_ALLELES_INTO: usize = 5;
         if givenAlleles.is_empty() {
@@ -486,7 +487,19 @@ impl TrimmedAssemblyResultSet<'_, '_, ()> {
         self,
         givenAlleles: &[Event],
         maxMnpDistance: i32,
-        haplotypeToReferenceSWParameters: Parameters,
+        haplotypeToReferenceSWParameters: impl Into<ReferenceAlignment> + Copy,
+    ) -> HtsResult<GenotypingAssembly> {
+        self.addGivenAllelesWithPreparation(givenAlleles, maxMnpDistance, haplotypeToReferenceSWParameters, |_| Ok(()))
+    }
+
+    /// Mutect2 removes bad haplotypes before introducing forced alleles,
+    /// whereas HaplotypeCaller does this after introducing them.
+    pub(crate) fn addGivenAllelesWithPreparation(
+        self,
+        givenAlleles: &[Event],
+        maxMnpDistance: i32,
+        haplotypeToReferenceSWParameters: impl Into<ReferenceAlignment> + Copy,
+        prepare: impl FnOnce(&mut GenotypingAssembly) -> HtsResult<()>,
     ) -> HtsResult<GenotypingAssembly> {
         let mut result = GenotypingAssembly {
             haplotypes: self.haplotypes.into_iter().map(|h| h.haplotype).collect(),
@@ -496,6 +509,7 @@ impl TrimmedAssemblyResultSet<'_, '_, ()> {
             preRemovalEvents: None,
             lastMaxMnpDistanceUsed: maxMnpDistance,
         };
+        prepare(&mut result)?;
         if !givenAlleles.is_empty() {
             let source = AssemblyResultSet::fromSequenceGraph(
                 &result.haplotypes,
@@ -526,3 +540,12 @@ impl TrimmedAssemblyResultSet<'_, '_, ()> {
 #[path = "AssemblyResultSet/pileup.rs"]
 mod pileup;
 pub use pileup::HAPLOTYPE_DELETION_WARNING;
+
+/// Carry the selected kernel through forced alleles and pileup events.
+#[derive(Clone, Copy)]
+pub struct ReferenceAlignment(pub Parameters, pub crate::smith_waterman::Implementation);
+impl From<Parameters> for ReferenceAlignment {
+    fn from(p: Parameters) -> Self {
+        Self(p, Default::default())
+    }
+}

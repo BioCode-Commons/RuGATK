@@ -369,6 +369,20 @@ fn writeResult(result: &str, output: Option<&str>) -> HtsResult<()> {
 }
 
 fn instanceMain(tool: &str, argv: &[impl AsRef<OsStr>]) -> HtsResult<()> {
+    execute(tool, argv, false, None)
+}
+
+pub(crate) fn run_reads_stage(tool: &str, argv: &[String]) -> HtsResult<()> {
+    execute(tool, argv, true, None)
+}
+
+pub(crate) fn validate_args(tool: &str, argv: &[String]) -> HtsResult<bool> {
+    let mut valid = false;
+    execute(tool, argv, false, Some(&mut valid))?;
+    Ok(valid)
+}
+
+fn execute(tool: &str, argv: &[impl AsRef<OsStr>], reads_pipeline: bool, validation: Option<&mut bool>) -> HtsResult<()> {
     let raw = argv
         .iter()
         .map(|arg| {
@@ -395,7 +409,8 @@ fn instanceMain(tool: &str, argv: &[impl AsRef<OsStr>]) -> HtsResult<()> {
     let mark = tool == "MarkDuplicatesSpark";
     let extract = tool == "ExtractOriginalAlignmentRecordsByNameSpark";
     let metadata = tool == "CalcMetadataSpark";
-    let svEvidence = tool == "ExtractSVEvidenceSpark";
+    let findEvidence = tool == "FindBreakpointEvidenceSpark";
+    let svEvidence = tool == "ExtractSVEvidenceSpark" || findEvidence;
     let bqsr = tool == "ApplyBQSRSpark";
     let pipeline = tool == "BQSRPipelineSpark";
     let recalibrate = pipeline || tool == "BaseRecalibratorSpark";
@@ -432,6 +447,8 @@ fn instanceMain(tool: &str, argv: &[impl AsRef<OsStr>]) -> HtsResult<()> {
         specs.push(Spec::new("write-as-binary", "", true, false));
         specs.extend(crate::reads_spark_sink::ARGUMENTS);
     }
+    #[cfg(all(feature = "bwa-index", target_os = "linux", target_arch = "x86_64"))]
+    if findEvidence {crate::find_breakpoint_evidence_spark::assembly::extendArguments(&mut specs);}
     if svEvidence {
         specs.extend(crate::structural_variation_discovery_arguments::ARGUMENTS);
         specs.extend(crate::reads_spark_sink::ARGUMENTS);
@@ -560,6 +577,7 @@ fn instanceMain(tool: &str, argv: &[impl AsRef<OsStr>]) -> HtsResult<()> {
     let args = CommandLineArgumentParser::new(&specs)
         .parseArguments(&raw)
         .inspect_err(|_| {
+            if validation.is_some() { return; }
             if let Some(usage) = readCounter {
                 usage.print_parse_error_usage();
             }
@@ -567,6 +585,17 @@ fn instanceMain(tool: &str, argv: &[impl AsRef<OsStr>]) -> HtsResult<()> {
         .map_err(|e| Failure(1, e.message))?;
     // Argument files can request help before any input is bound or a local
     // Spark context is created. Never open a reader for these requests.
+    if let Some(valid) = validation {
+        if args.get("help") == Some("true") || args.get("version") == Some("true") { return Ok(()); }
+        if readCounter.is_some() { CounterPaths::bind(&args)?; }
+        if mark { crate::mark_duplicates_spark::customCommandLineValidation(&args)?; }
+        if recalibrate { crate::recalibration_arguments::RecalibrationArgumentCollection::new(&args)?; }
+        if pipeline { crate::apply_bqsr_unique_arguments::ApplyBQSRUniqueArgumentCollection::new(&args)?; }
+        if bqsr { crate::apply_bqsr_arguments::ApplyBQSRArgumentCollection::new(&args)?; }
+        bamPartitionSplitSize(&args)?;
+        *valid = true;
+        return Ok(());
+    }
     let bound = if let Some(usage) = readCounter {
         if usage.handle_special_arguments(&args)? {
             return Ok(());
@@ -615,6 +644,8 @@ fn instanceMain(tool: &str, argv: &[impl AsRef<OsStr>]) -> HtsResult<()> {
             crate::reads_spark_sink::validateArguments(&args)?;
             let params = crate::structural_variation_discovery_arguments::FindBreakpointEvidenceSparkArgumentCollection::new(&args)?;
             let ctx = initialize(&["WellformedReadFilter"])?;
+            #[cfg(all(feature = "bwa-index", target_os = "linux", target_arch = "x86_64"))]
+            if findEvidence {return crate::find_breakpoint_evidence_spark::assembly::runTool(context,ctx,&args,params);}
             return crate::extract_sv_evidence_spark::runTool(context, ctx, &args, params);
         }
         if writesReads {
@@ -632,16 +663,22 @@ fn instanceMain(tool: &str, argv: &[impl AsRef<OsStr>]) -> HtsResult<()> {
                 );
             }
             if mark {
-                let options = crate::mark_duplicates_spark::customCommandLineValidation(&args)?;
+                let options = if reads_pipeline {
+                    crate::mark_duplicates_spark::Options::for_reads_pipeline(&args)?
+                } else {
+                    crate::mark_duplicates_spark::customCommandLineValidation(&args)?
+                };
                 let textOrCram = args.get("input").is_some_and(|raw| {
                     HtsPath::new(raw).is_ok_and(|path| path.isSam() || path.isCram())
                 });
                 if args.values("input").len() > 1 || textOrCram {
                     return crate::mark_duplicates_spark::runMultipleInputs(&context, &args, settings, options);
                 }
-                let ctx = initialize(
-                    crate::mark_duplicates_spark::getDefaultReadFilters(),
-                )?;
+                let ctx = initialize(if reads_pipeline {
+                    &["WellformedReadFilter"]
+                } else {
+                    crate::mark_duplicates_spark::getDefaultReadFilters()
+                })?;
                 return crate::mark_duplicates_spark::runTool(ctx, &args, settings, options);
             }
             if compare {

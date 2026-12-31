@@ -1,4 +1,4 @@
-//! Buffered file output only.
+//! Buffered output and oriented graph operations for LocalAssembler.
 use crate::{failure::Failure, gatk_path::GATKPath, user_exception::UserException};
 use rupicard_jdk::java::lang::j_str::JStr;
 use rupicard_zlib::gzip::GzipWriter;
@@ -126,3 +126,7 @@ pub fn createBufferedWriter(path: &GATKPath<'_>) -> Result<BufferedWriter, Failu
         closed: false,
     })
 }
+
+#[path = "LocalAssembler/graph.rs"]
+mod graph;
+pub use graph::*;

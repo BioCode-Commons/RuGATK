@@ -85,10 +85,7 @@ impl ReadThreadingAssembler {
     ) -> HtsResult<LocalAssembly<'a, 'span>> {
         let mut prepared =
             self.prepareLocalAssemblyWithCorrector(assemblyRegion, reference, corrector)?;
-        if self.debugGraphTransformations
-            || self.debugOutput.is_some()
-            || self.graphOutputPath.is_some()
-        {
+        if self.debugGraphTransformations {
             return Err(Failure(
                 3,
                 "Local assembly does not support graph debug outputs".into(),
@@ -102,6 +99,12 @@ impl ReadThreadingAssembler {
             danglingEndSWParameters,
             haplotypeToReferenceSWParameters,
         )?;
+        if let Some(stats) = &self.debugOutput {
+            stats
+                .haplotypeHistogram
+                .borrow_mut()
+                .add(prepared.resultSet.getHaplotypeCount() as f64)?;
+        }
         Ok(prepared.resultSet)
     }
 
@@ -182,10 +185,11 @@ impl ReadThreadingAssembler {
                     .ok_or_else(|| illegal("Missing assembled sequence graph"))?;
                 let (source, sink) = sanityCheckGraph(g, set.getReferenceHaplotype())?;
                 graphs.push(SearchGraph::Sequence(g, source, sink));
+                self.recordKmerSize(g.getKmerSize())?;
             }
         }
-        self.findBestPaths(context, &graphs, set, parameters)
-            .map(|_| ())
+        self.findBestPaths(context, &graphs, set, parameters)?;
+        self.printGraphs(&graphs)
     }
 
     fn findBestPaths(
@@ -345,6 +349,7 @@ impl ReadThreadingAssembler {
         parameters: Parameters,
     ) -> HtsResult<()> {
         let sizes = self.getExpandedKmerList()?;
+        let mut outputGraphs = Vec::new();
         for (i, &k) in sizes.iter().enumerate() {
             let last = i + 1 == sizes.len();
             let Some(result) = self.createGraph(
@@ -382,12 +387,70 @@ impl ReadThreadingAssembler {
                 return Err(illegal("Mismatch between the reference haplotype and the reference assembly graph path."));
             }
             g.postProcessForHaplotypeFinding(context)?;
+            self.recordKmerSize(g.getKmerSize())?;
             // In 4.7 the linked finder never invokes annotatePathBasedOnGraph,
             // so no returned candidate is marked as poorly recovered.
-            if self.findBestPaths(context, &[SearchGraph::Linked(&g)], set, parameters)? {
+            let found = self.findBestPaths(context, &[SearchGraph::Linked(&g)], set, parameters)?;
+            if self.graphOutputPath.is_some() {
+                outputGraphs.push(g);
+            }
+            if found {
                 break;
             }
         }
-        Ok(())
+        self.printGraphs(
+            &outputGraphs
+                .iter()
+                .map(SearchGraph::Linked)
+                .collect::<Vec<_>>(),
+        )
+    }
+}
+
+impl ReadThreadingAssembler {
+    fn printGraphs(&self, graphs: &[SearchGraph<'_>]) -> HtsResult<()> {
+        use std::io::{self, Write};
+        let Some(path) = &self.graphOutputPath else {
+            return Ok(());
+        };
+        // GATK reopens the destination for every assembly, retaining the last.
+        let write = || -> io::Result<()> {
+            let mut out = io::BufWriter::new(std::fs::File::create(path)?);
+            writeln!(out, "digraph assemblyGraphs {{")?;
+            for (index, graph) in graphs.iter().enumerate() {
+                match graph {
+                    SearchGraph::Sequence(g, _, _) => {
+                        g.printGraph(&mut out, self.pruneFactor, |v, source| {
+                            Ok(format!(
+                                "{} ({}) {}",
+                                String::from_utf8_lossy(v.getAdditionalSequence(source)),
+                                v.hashCode(),
+                                v.getAdditionalInfo()
+                            ))
+                        })?
+                    }
+                    SearchGraph::Linked(g) => {
+                        g.printGraph(&mut out, self.pruneFactor, |v, source| {
+                            let seq = v.getAdditionalSequence(source).map_err(io::Error::other)?;
+                            Ok(format!(
+                                "{} ({}) {}",
+                                String::from_utf8_lossy(seq),
+                                v.hashCode(),
+                                v.getAdditionalInfo()
+                            ))
+                        })?;
+                        g.writeJunctionTrees(&mut out, index)?;
+                    }
+                }
+            }
+            writeln!(out, "}}")?;
+            out.flush()
+        };
+        write().map_err(|e| {
+            Failure(
+                2,
+                format!("Could not create output file {}: {e}", path.display()),
+            )
+        })
     }
 }

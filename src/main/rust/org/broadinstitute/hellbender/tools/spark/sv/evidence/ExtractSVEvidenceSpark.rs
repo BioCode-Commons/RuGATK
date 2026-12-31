@@ -202,6 +202,7 @@ pub(crate) fn runTool(
         metadata,
         coverage,
         reads,
+        partition_sizes: counts,
         replay,
         summaries,
     } = buildMetadata(ctx, args, &filter, layout, limit)?;
@@ -223,7 +224,7 @@ pub(crate) fn runTool(
         if let Some(index) = summaries {
             classifySummaries(args, &metadata, &filter, &ignore, index, directory, &tmp)?;
         }
-        if let Some(counts) = replay {
+        if replay {
             classifyPartitions(context, args, &metadata, &filter, &ignore, &counts, directory, &tmp)?;
         }
         for (id, partition) in reads.into_iter().enumerate() {

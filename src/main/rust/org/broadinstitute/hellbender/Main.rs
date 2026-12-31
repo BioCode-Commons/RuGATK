@@ -44,12 +44,23 @@ pub(crate) fn printVersionInfo() {
 /// Pinned per-tool usage text, with hidden arguments added on request.
 #[derive(Clone, Copy)]
 pub(crate) enum ToolUsage {
+    SparkExample(&'static str, &'static str),
     GermlineCNV(&'static str),
     CheckReferenceCompatibility,
     CompareReferences,
     FlowPairHMMAlignReadsToHaplotypes,
     GroundTruthReadsBuilder,
     MergeMutect2CallsWithMC3,
+    #[cfg(feature = "preview-file-tools")]
+    ExampleIntervalWalker,
+    #[cfg(feature = "preview-file-tools")]
+    ExampleVariantWalker,
+    #[cfg(feature = "preview-file-tools")]
+    ExampleTwoPassVariantWalker,
+    #[cfg(feature = "preview-file-tools")]
+    ExampleReadWalkerWithVariants,
+    #[cfg(feature = "preview-file-tools")]
+    ExampleFeatureWalker,
     #[cfg(feature = "preview-file-tools")]
     ExampleMultiFeatureWalker,
     CompareIntervalLists,
@@ -63,6 +74,8 @@ pub(crate) enum ToolUsage {
     CountVariants,
     SplitIntervals,
     VariantsToTable,
+    ExampleReadWalkerWithReference,
+    ExamplePartialReadWalker,
     CountReads,
     CountBases,
     FlagStat,
@@ -119,6 +132,7 @@ impl ToolUsage {
 
     pub(crate) fn text(self) -> &'static str {
         match self {
+            Self::SparkExample(standard, _) => standard,
             Self::GermlineCNV(text) => text,
             Self::GroundTruthReadsBuilder => include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
@@ -140,6 +154,16 @@ impl ToolUsage {
                 env!("CARGO_MANIFEST_DIR"),
                 "/src/main/resources/org/broadinstitute/hellbender/tools/walkers/validation/MergeMutect2CallsWithMC3.usage.txt"
             )),
+            #[cfg(feature = "preview-file-tools")]
+            Self::ExampleIntervalWalker => page("ExampleIntervalWalker", false).expect("embedded usage"),
+            #[cfg(feature = "preview-file-tools")]
+            Self::ExampleVariantWalker => page("ExampleVariantWalker", false).expect("embedded usage"),
+            #[cfg(feature = "preview-file-tools")]
+            Self::ExampleTwoPassVariantWalker => page("ExampleTwoPassVariantWalker", false).expect("embedded usage"),
+            #[cfg(feature = "preview-file-tools")]
+            Self::ExampleReadWalkerWithVariants => page("ExampleReadWalkerWithVariants", false).expect("embedded usage"),
+            #[cfg(feature = "preview-file-tools")]
+            Self::ExampleFeatureWalker => page("ExampleFeatureWalker", false).expect("embedded usage"),
             #[cfg(feature = "preview-file-tools")]
             Self::ExampleMultiFeatureWalker => include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
@@ -184,6 +208,14 @@ impl ToolUsage {
             Self::VariantsToTable => include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/src/main/resources/org/broadinstitute/hellbender/tools/walkers/variantutils/VariantsToTable.usage.txt"
+            )),
+            Self::ExampleReadWalkerWithReference => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/main/resources/org/broadinstitute/hellbender/tools/examples/ExampleReadWalkerWithReference.usage.txt"
+            )),
+            Self::ExamplePartialReadWalker => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/main/resources/org/broadinstitute/hellbender/tools/examples/ExamplePartialReadWalker.usage.txt"
             )),
             Self::CountReads => include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
@@ -328,6 +360,7 @@ impl ToolUsage {
         use crate::config_factory_native::{argumentDefault, getGATKConfig, restrictedReadFilters};
         let page = self.text();
         if !matches!(self, Self::CountReads | Self::CountBases | Self::FlagStat
+            | Self::ExampleReadWalkerWithReference | Self::ExamplePartialReadWalker
             | Self::PrintReads | Self::PrintReadsHeader | Self::GetSampleName | Self::FastaReferenceMaker
             | Self::VariantsToTable)
         {
@@ -496,10 +529,19 @@ impl ToolUsage {
         self,
         parsed: &rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments<'_>,
     ) -> crate::failure::HtsResult<bool> {
+        if let Self::SparkExample(_, full) = self {
+            checkHelpOperands(parsed)?;
+            if parsed.get("help") == Some("true") && parsed.get("showHidden") == Some("true") {
+                eprint!("{full}");
+                println!("Tool returned:\n0");
+                return Ok(true);
+            }
+        }
         // Argument files can introduce a second explicit help operand
         // after Main has scanned the original command line.
         if matches!(self, Self::GenomicsDBImport | Self::GenotypeGVCFs
             | Self::VCFComparator | Self::CountReads | Self::CountBases
+            | Self::ExampleReadWalkerWithReference | Self::ExamplePartialReadWalker
             | Self::CountReadsSpark | Self::CountBasesSpark | Self::FlagStatSpark
             | Self::FlagStat | Self::PrintReads | Self::PrintReadsHeader | Self::GetSampleName | Self::SplitReads
             | Self::CountBasesInReference | Self::CountVariants | Self::SplitIntervals | Self::VariantsToTable | Self::FilterMutectCalls
@@ -659,7 +701,7 @@ pub(crate) fn run_named<T: AsRef<std::ffi::OsStr>>(
 }
 
 #[allow(non_snake_case)]
-fn parseArgsForConfigSetup(
+pub(crate) fn parseArgsForConfigSetup(
     args: &[impl AsRef<std::ffi::OsStr>],
 ) -> crate::failure::HtsResult<crate::config_factory_native::Scope> {
     // Keep settings alive until the command or help request returns.
@@ -737,6 +779,81 @@ fn checkHelpOperands(
         ).into()));
     }
     Ok(())
+}
+
+/// Bind Spark example arguments before starting a Spark context.
+pub(crate) fn run_spark_example(
+    name: &str,
+    argv: &[impl AsRef<std::ffi::OsStr>],
+    specs: &[rupicard_barclay::argparser::command_line_argument_parser::ArgumentSpec<'static>],
+    run: impl FnOnce(
+        &rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments<'_>,
+    ) -> crate::failure::HtsResult<()>,
+) -> std::process::ExitCode {
+    use crate::flow_based_argument_collection_native::{integerArg, non_nullable};
+    let usage = page(name, false)
+        .zip(page(name, true))
+        .map(|(s, h)| ToolUsage::SparkExample(s, h));
+    crate::queryname_sam::run_cli_with_usage(
+        argv,
+        specs,
+        crate::gkl_bgzf::Level::Writer,
+        usage,
+        |a| {
+            (|| -> crate::failure::HtsResult<_> {
+                let level = crate::logging_utils::bindVerbosity(a.get("verbosity"))?;
+                let retries = crate::read_walker_native::bindReadRetries(a)?;
+                crate::read_input_argument_collection::bindReadValidationStringency(a)?;
+                for raw in a.values("metric-accumulation-level") {
+                    crate::metric_accumulation_level::MetricAccumulationLevel::parse(raw)?;
+                }
+                for field in [
+                    "num-reducers",
+                    "bam-partition-size",
+                    "splitting-index-granularity",
+                ] {
+                    if a.get(field) == Some("null") {
+                        return Err(non_nullable(field));
+                    }
+                }
+                crate::gatk_spark_tool::bamPartitionSplitSize(a)?;
+                crate::reads_spark_sink::validateArguments(a)?;
+                for field in [
+                    "read-shard-size",
+                    "max-depth-per-sample",
+                    "variantShardSize",
+                ] {
+                    if a.get(field) == Some("null") {
+                        return Err(non_nullable(&format!("{field}/{field}")));
+                    }
+                    integerArg(a, field, 0)?;
+                }
+                Ok((level, retries))
+            })()
+            .inspect_err(|e| {
+                if e.0 == 1 {
+                    if let Some(u) = usage {
+                        if a.has("sharded-output") && a.has("output-shard-tmp-dir") {
+                            u.print_read_interval_error_usage(a, e);
+                        } else {
+                            u.print_parse_error_usage();
+                        }
+                    }
+                }
+            })
+        },
+        |a, _, (level, retries)| {
+            crate::logging_utils::withBoundVerbosity(level, || {
+                if retries < 0 {
+                    return Err(crate::failure::Failure(
+                        3,
+                        "java.lang.IllegalArgumentException: maxRetries must be >= 0".into(),
+                    ));
+                }
+                run(a)
+            })
+        },
+    )
 }
 
 fn page(name: &str, show_hidden: bool) -> Option<&'static str> {
@@ -893,6 +1010,26 @@ pub(crate) fn readTool(name: &str) -> Option<fn(&[std::ffi::OsString]) -> ExitCo
     })
 }
 
+pub(crate) fn uses_spark_driver(tool: &str) -> bool {
+    matches!(tool, "CountReadsSpark" | "CountBasesSpark" | "CountVariantsSpark" | "FlagStatSpark" | "PrintVariantsSpark"
+            | "PrintReadsSpark" | "SortSamSpark" | "RevertSamSpark"
+            | "MarkDuplicatesSpark" | "CompareDuplicatesSpark" | "PileupSpark"
+            | "ExtractOriginalAlignmentRecordsByNameSpark"
+
+            | "CalcMetadataSpark" | "ExtractSVEvidenceSpark" | "FindBreakpointEvidenceSpark"
+            | "ApplyBQSRSpark"
+            | "BaseRecalibratorSpark"
+            | "BQSRPipelineSpark"
+            | "CollectQualityYieldMetricsSpark" | "CollectInsertSizeMetricsSpark" | "CollectMultipleMetricsSpark"
+            | "MeanQualityByCycleSpark"
+            | "QualityScoreDistributionSpark" | "CollectBaseDistributionByCycleSpark")
+}
+
+pub(crate) fn validation_known_tool(tool: &str) -> bool { usage::knownProgram(tool) }
+
+#[cfg(feature = "native-picard")]
+pub(crate) fn validation_picard_tool(tool: &str) -> Option<&'static str> { usage::picardTool(tool) }
+
 #[allow(non_snake_case)]
 pub fn mainEntry() -> ExitCode {
     // Older launchers set these two native markers. Neither selects a backend.
@@ -936,6 +1073,23 @@ pub fn mainEntry() -> ExitCode {
                 Err(error) => return crate::variant_walker::native::report(Err(error)),
             };
             return crate::picard_command_line_program_executor::instanceMain(name, argv.into_iter().skip(1));
+        }
+        if let Some(status) = crate::example_walkers::run_os(tool, args) {
+            return status;
+        }
+        if let Some(status) = crate::example_read_walkers::run_os(tool, args) {
+            return status;
+        }
+        #[cfg(feature = "preview-file-tools")]
+        if tool == "ExampleVariantWalkerSpark" {
+            return crate::variant_walker_spark::example::run_os(args);
+        }
+        if let Some(status) = crate::example_metrics::run_os(tool, args) {
+            return status;
+        }
+        #[cfg(feature = "preview-file-tools")]
+        if let Some(status) = crate::example_interval_walker::run_os(tool, args) {
+            return status;
         }
         let Some(entry) = TOOLS.iter().find(|info| info.name == tool) else {
             if usage::knownProgram(tool) {
@@ -1068,6 +1222,9 @@ pub fn mainEntry() -> ExitCode {
             #[cfg(feature = "preview-cloud-tools")]
             "FuncotatorDataSourceDownloader" => return crate::funcotator_data_source_downloader::run_os(args),
             "CollectAllelicCountsSpark" => return crate::collect_allelic_counts_spark::run_os(args),
+            #[cfg(all(feature = "gkl-bgzf", feature = "bwa-index", target_os = "linux", target_arch = "x86_64"))]
+            "StructuralVariationDiscoveryPipelineSpark" =>
+                return crate::structural_variation_discovery_pipeline_spark::assembly::run_cli_os(args),
             #[cfg(feature = "gkl-bgzf")]
             "DiscoverVariantsFromContigAlignmentsSAMSpark" =>
                 return crate::discover_variants_from_contig_alignments_sam_spark::run_cli_os(args),
@@ -1078,18 +1235,7 @@ pub fn mainEntry() -> ExitCode {
             "CpxVariantReInterpreterSpark" => return crate::cpx_variant_reinterpreter::run_cli_os(args),
             #[cfg(feature = "gkl-bgzf")]
             "StructuralVariantDiscoverer" => return crate::structural_variant_discoverer::run_cli_os(args),
-            "CountReadsSpark" | "CountBasesSpark" | "CountVariantsSpark" | "FlagStatSpark" | "PrintVariantsSpark"
-            | "PrintReadsSpark" | "SortSamSpark" | "RevertSamSpark"
-            | "MarkDuplicatesSpark" | "CompareDuplicatesSpark" | "PileupSpark"
-            | "ExtractOriginalAlignmentRecordsByNameSpark"
-
-            | "CalcMetadataSpark" | "ExtractSVEvidenceSpark"
-            | "ApplyBQSRSpark"
-            | "BaseRecalibratorSpark"
-            | "BQSRPipelineSpark"
-            | "CollectQualityYieldMetricsSpark" | "CollectInsertSizeMetricsSpark" | "CollectMultipleMetricsSpark"
-            | "MeanQualityByCycleSpark"
-            | "QualityScoreDistributionSpark" | "CollectBaseDistributionByCycleSpark" =>
+            _ if uses_spark_driver(tool) =>
                 return crate::gatk_spark_tool::run_os(tool,args),
             "ConvertCountsToDepthFile" => return crate::convert_counts_to_depth_file::run_os(args),
             "PrintReadCounts" => return crate::print_read_counts::run_os(args),
@@ -1149,8 +1295,10 @@ pub fn mainEntry() -> ExitCode {
             "ReferenceBlockConcordance" => return crate::reference_block_concordance::run_cli_os(args),
             "EvaluateInfoFieldConcordance" => return crate::evaluate_info_field_concordance::run_cli_os(args),
             "CountVariants" => return count_variants::run_cli_os(args),
+            "Mutect2" => return crate::mutect2::run_cli_os(args),
             "HaplotypeCaller" => return crate::haplotype_caller_engine_native::run_cli_os(args),
             "HaplotypeCallerSpark" => return crate::haplotype_caller_spark::run_cli_os(args),
+            "ReadsPipelineSpark" => return crate::reads_pipeline_spark::run_os(args),
             #[cfg(feature = "gkl-bgzf")]
             "RampedHaplotypeCaller" => return crate::ramped_haplotype_caller::run_cli_os(args),
             "FindBadGenomicKmersSpark" => return crate::find_bad_genomic_kmers_cli::run_os(args),
@@ -1267,6 +1415,7 @@ mod usage {
         picard: bool,
     }
 
+    const NEEDS_SV_ASSEMBLY: Option<&str> = if cfg!(all(feature = "bwa-index", target_os = "linux", target_arch = "x86_64")) {None} else {Some("Local assembly requires the Linux x86-64 bwa-index build feature.")};
     const NEEDS_BGZF: Option<&str> = if cfg!(feature = "gkl-bgzf") {
         None
     } else {
@@ -1307,13 +1456,14 @@ mod usage {
         program!("SvDiscoverFromLocalAssemblyContigAlignmentsSpark", StructuralVariantDiscoveryProgramGroup, Beta, "(Internal) Examines aligned contigs from local assemblies and calls structural variants or their breakpoints", help_only = NEEDS_BGZF),
         program!("StructuralVariantDiscoverer", StructuralVariantDiscoveryProgramGroup, Beta, "(Internal) Examines aligned contigs from local assemblies and calls structural variants or their breakpoints", help_only = NEEDS_BGZF),
         program!("DiscoverVariantsFromContigAlignmentsSAMSpark", StructuralVariantDiscoveryProgramGroup, Beta, "(Internal) Examines aligned contigs from local assemblies and calls structural variants", help_only = NEEDS_BGZF),
-        program!("FindBreakpointEvidenceSpark", StructuralVariantDiscoveryProgramGroup, Beta, "(Internal) Produces local assemblies of genomic regions that may harbor structural variants", help_only = Some("Evidence scanning is implemented. Local assembly and contig alignment output are unavailable.")),
+        program!("FindBreakpointEvidenceSpark", StructuralVariantDiscoveryProgramGroup, Beta, "(Internal) Produces local assemblies of genomic regions that may harbor structural variants", help_only = NEEDS_SV_ASSEMBLY),
         program!("HaplotypeCaller", ShortVariantDiscoveryProgramGroup, Stable, "Call germline SNPs and indels via local re-assembly of haplotypes"),
         program!("HaplotypeCallerSpark", ShortVariantDiscoveryProgramGroup, Beta, "HaplotypeCaller on Spark"),
+        program!("ReadsPipelineSpark", ShortVariantDiscoveryProgramGroup, Beta, "Runs BWA (if specified), MarkDuplicates, BQSR, and HaplotypeCaller on unaligned or aligned reads to generate a VCF."),
         program!("LocalAssembler", CoverageAnalysisProgramGroup, Beta, "Local assembler for SVs", help_only = Some("Buffered output is implemented. The graph traversal and scaffold writers are unavailable.")),
-        program!("Mutect2", ShortVariantDiscoveryProgramGroup, Stable, "Call somatic SNVs and indels via local assembly of haplotypes", help_only = Some("Read filtering is implemented. Somatic assembly, genotyping and VCF output are unavailable.")),
+        program!("Mutect2", ShortVariantDiscoveryProgramGroup, Stable, "Call somatic SNVs and indels via local assembly of haplotypes"),
         program!("RampedHaplotypeCaller", ShortVariantDiscoveryProgramGroup, Experimental, "Call germline SNPs and indels via local re-assembly of haplotypes (ramped version)", help_only = NEEDS_BGZF),
-        program!("StructuralVariationDiscoveryPipelineSpark", StructuralVariantDiscoveryProgramGroup, Beta, "Runs the structural variation discovery workflow on a single sample", help_only = Some("Evidence annotation and VCF writing are implemented. End-to-end discovery is unavailable.")),
+        program!("StructuralVariationDiscoveryPipelineSpark", StructuralVariantDiscoveryProgramGroup, Beta, "Runs the structural variation discovery workflow on a single sample", help_only = if NEEDS_SV_ASSEMBLY.is_some() { NEEDS_SV_ASSEMBLY } else { NEEDS_BGZF }),
         program!("FindBadGenomicKmersSpark", ReferenceProgramGroup, Beta, "Identifies sequences that occur at high frequency in a reference"),
         program!("PathSeqBuildKmers", MetagenomicsProgramGroup, Stable, "Builds set of host reference k-mers"),
         program!("PathSeqScoreSpark", MetagenomicsProgramGroup, Stable, "Step 3: Classifies pathogen-aligned reads and generates abundance scores"),
@@ -1552,28 +1702,25 @@ mod usage {
             "PathSeqBwaSpark",
             "PathSeqFilterSpark",
             "PathSeqPipelineSpark",
-            "ReadsPipelineSpark",
             #[cfg(not(feature = "gkl-bgzf"))]
             "ReblockGVCF",
             "ExampleAssemblyRegionWalker",
             "ExampleAssemblyRegionWalkerSpark",
-            "ExampleCollectMultiMetricsSpark",
-            "ExampleCollectSingleMetricsSpark",
+            #[cfg(not(feature = "preview-file-tools"))]
             "ExampleFeatureWalker",
+            #[cfg(not(feature = "preview-file-tools"))]
             "ExampleIntervalWalker",
-            "ExampleIntervalWalkerSpark",
-            "ExampleLocusWalker",
-            "ExampleLocusWalkerSpark",
-            "ExamplePartialReadWalker",
             "ExamplePostTraversalPythonExecutor",
-            "ExampleReadWalkerWithReference",
             "ExampleReadWalkerWithReferenceSpark",
+            #[cfg(not(feature = "preview-file-tools"))]
             "ExampleReadWalkerWithVariants",
             "ExampleReadWalkerWithVariantsSpark",
-            "ExampleReferenceWalker",
             "ExampleStreamingPythonExecutor",
+            #[cfg(not(feature = "preview-file-tools"))]
             "ExampleTwoPassVariantWalker",
+            #[cfg(not(feature = "preview-file-tools"))]
             "ExampleVariantWalker",
+            #[cfg(not(feature = "preview-file-tools"))]
             "ExampleVariantWalkerSpark",
         ];
         KNOWN_GATK_PROGRAMS.contains(&name)
@@ -1682,12 +1829,19 @@ mod partial_entry_tests {
     use super::usage::{component_request, names, printUsage, TOOLS};
     use std::ffi::OsString;
 
-    const PARTIAL: [&str; 4] = [
-        "FindBreakpointEvidenceSpark",
-        "LocalAssembler",
-        "Mutect2",
-        "StructuralVariationDiscoveryPipelineSpark",
-    ];
+    const PARTIAL: [&str; 1] = ["LocalAssembler"];
+
+    #[test]
+    fn assembly_dispatch_requires_native_index_support(){
+        let workflow=TOOLS.iter().find(|x|x.name=="StructuralVariationDiscoveryPipelineSpark").unwrap();
+        assert_eq!(workflow.help_only.is_none(),cfg!(all(feature="bwa-index",feature="gkl-bgzf",target_os="linux",target_arch="x86_64")));
+        let name="FindBreakpointEvidenceSpark";
+        assert_eq!(names().filter(|n|*n==name).count(),1);
+        assert!(super::uses_spark_driver(name));
+        let item=TOOLS.iter().find(|x|x.name==name).unwrap();
+        assert_eq!(item.help_only.is_none(),cfg!(all(feature = "bwa-index", target_os = "linux", target_arch = "x86_64")));
+        if let Some(reason)=item.help_only{assert_eq!(component_request(item,&["-I".into(),"reads.bam".into()],reason).unwrap_err().0,69);}
+    }
 
     #[test]
     fn each_component_has_one_marked_entry_and_cannot_accept_data() {

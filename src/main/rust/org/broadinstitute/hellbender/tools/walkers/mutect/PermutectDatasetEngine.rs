@@ -1,4 +1,4 @@
-//! Permutect Illumina dataset records for already called Mutect2 variants.
+//! Permutect dataset records for already called Mutect2 variants.
 //! The native assembly and read feature routines operate on borrowed evidence.
 #![allow(non_snake_case)]
 
@@ -64,7 +64,7 @@ pub struct DatasetEvidence<'a> {
 }
 
 pub struct PermutectDatasetEngine<'a> {
-    sequenceDictionary: &'a SAMSequenceDictionary,
+    sequenceDictionary: std::borrow::Cow<'a, SAMSequenceDictionary>,
     readGroupIndices: HashMap<String, i32>,
     readGroupOrder: JavaMap<String, ()>,
     maxRefCount: i32,
@@ -190,6 +190,28 @@ impl<'a> PermutectDatasetEngine<'a> {
         normalSamples: HashSet<String>,
         header: &SAMFileHeader,
         sequenceDictionary: &'a SAMSequenceDictionary,
+    ) -> HtsResult<Self> {
+        Self::withDictionary(
+            datasetFile,
+            trainingMode,
+            maxRefCount,
+            maxAltCount,
+            nonArtifactPerArtifact,
+            normalSamples,
+            header,
+            std::borrow::Cow::Borrowed(sequenceDictionary),
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn withDictionary(
+        datasetFile: &Path,
+        trainingMode: bool,
+        maxRefCount: i32,
+        maxAltCount: i32,
+        nonArtifactPerArtifact: i32,
+        normalSamples: HashSet<String>,
+        header: &SAMFileHeader,
+        sequenceDictionary: std::borrow::Cow<'a, SAMSequenceDictionary>,
     ) -> HtsResult<Self> {
         let printWriter = createWriter(datasetFile)?;
         let contigPrintWriter = createWriter(&datasetFile.with_file_name("contigs.table"))?;
@@ -465,3 +487,7 @@ impl<'a> PermutectDatasetEngine<'a> {
         Ok(())
     }
 }
+
+#[path = "PermutectDatasetEngine/writers.rs"]
+mod writers;
+pub(crate) use writers::Datasets;

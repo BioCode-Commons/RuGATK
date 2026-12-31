@@ -230,9 +230,10 @@ impl HaplotypeBasedVariantRecaller {
                 if let Some(params)=crate::dragstr_param_utils_native::parse(args.get("dragstr-params-path"))?{engine=engine.withDragstrParams(params);}
             }
             let implementation=args.get("pair-hmm-implementation").unwrap_or("FASTEST_AVAILABLE");
+            let implementation=crate::pairhmm_native_argument_collection::resolve_implementation(implementation);
             match implementation{
                 "LOGLESS_CACHING"=>{},
-                "FASTEST_AVAILABLE"|"AVX_LOGLESS_CACHING"|"AVX_LOGLESS_CACHING_OMP"=>{
+                "AVX_LOGLESS_CACHING"|"AVX_LOGLESS_CACHING_OMP"=>{
                     engine=engine.withNativeArguments(PairHMMNativeArgumentCollection{
                         pairHmmNativeThreads:int("native-pair-hmm-threads",4)?,
                         useDoublePrecision:flag("native-pair-hmm-use-double-precision")

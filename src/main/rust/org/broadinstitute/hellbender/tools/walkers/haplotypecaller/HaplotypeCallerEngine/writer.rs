@@ -1,9 +1,11 @@
-//! HC output-mode wrapper. BP_RESOLUTION emits individual records; only GVCF
+//! Output-mode wrapper for germline and somatic callers. BP_RESOLUTION emits individual records; only GVCF
 //! combines reference blocks. The underlying writer owns format/index/MD5 I/O.
 use crate::{
     failure::{Failure, HtsResult},
-    gvcf_writer_native::GVCFWriter,
+    gvcf_block_combiner_native::{HomRefBlock, ReferenceBlock, TLODBlock},
+    gvcf_writer_native::{BlockWriter, GVCFWriter},
     reference_confidence_mode::ReferenceConfidenceMode,
+    somatic_gvcf_writer_native::SomaticGVCFWriter,
     variant_walker_base_native::writerError,
 };
 use ruhtsjdk::htsjdk::variant::{
@@ -15,9 +17,9 @@ pub fn defaultGQBands() -> Vec<i32> {
     (1..=60).chain([70, 80, 90, 99]).collect()
 }
 
-pub enum HaplotypeCallerWriter<W: VariantContextWriter> {
+pub enum HaplotypeCallerWriter<W: VariantContextWriter, B: ReferenceBlock = HomRefBlock> {
     Plain(W),
-    Blocks(GVCFWriter<W>),
+    Blocks(BlockWriter<W, B>),
 }
 
 impl<W: VariantContextWriter> HaplotypeCallerWriter<W> {
@@ -30,13 +32,32 @@ impl<W: VariantContextWriter> HaplotypeCallerWriter<W> {
         if mode != ReferenceConfidenceMode::GVCF {
             return Ok(Self::Plain(writer));
         }
-        GVCFWriter::new(writer, gqBands, floorBlocks).map(Self::Blocks).map_err(|error| {
-            let message = error.1.strip_prefix("java.lang.IllegalArgumentException: ")
-                .unwrap_or(&error.1);
-            Failure(1, format!("Argument GQBands has a bad value: are malformed: {message}"))
-        })
+        GVCFWriter::new(writer, gqBands, floorBlocks)
+            .map(Self::Blocks)
+            .map_err(malformedBands)
     }
-
+}
+fn malformedBands(error: Failure) -> Failure {
+    let message = error
+        .1
+        .strip_prefix("java.lang.IllegalArgumentException: ")
+        .unwrap_or(&error.1);
+    Failure(
+        1,
+        format!("Argument GQBands has a bad value: are malformed: {message}"),
+    )
+}
+impl<W: VariantContextWriter> HaplotypeCallerWriter<W, TLODBlock> {
+    pub fn somatic(writer: W, mode: ReferenceConfidenceMode, bands: &[f64]) -> HtsResult<Self> {
+        if mode != ReferenceConfidenceMode::GVCF {
+            return Ok(Self::Plain(writer));
+        }
+        SomaticGVCFWriter::new(writer, bands)
+            .map(Self::Blocks)
+            .map_err(malformedBands)
+    }
+}
+impl<W: VariantContextWriter, B: ReferenceBlock> HaplotypeCallerWriter<W, B> {
     pub fn writeHeader(&mut self, header: &mut VCFHeader) -> HtsResult<()> {
         match self {
             Self::Plain(writer) => writer.writeHeader(header).map_err(writerError),

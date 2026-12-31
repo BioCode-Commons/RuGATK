@@ -4,12 +4,13 @@
 use crate::{
     command_line_program_native::withVerbosity,
     failure::{Failure, HtsResult},
+    feature_input::native::FeatureInput,
     gatk_annotation_plugin_native::warning,
     main_program::ToolUsage,
     multi_feature_walker::variants::{VariantFeatures, WalkedFeature},
-    queryname_sam::run_cli_with_usage,
+    queryname_sam::{withCommandLineStartup, withParsedArguments},
     read_walker_native::sam::{resolveReadFiltersWithStringency, sam_specs},
-    variant_walker::native::user,
+    variant_walker::native::{report, user},
 };
 use ruhtsjdk::htsjdk::variant::variantcontext::VariantContext;
 use rupicard_barclay::argparser::command_line_argument_parser::{
@@ -49,6 +50,7 @@ impl PrintableFeature for WalkedFeature {
     fn print(&self, out: &mut impl Write) -> HtsResult<()> {
         match self {
             Self::Variant(v) => v.print(out),
+            Self::Bed(_, label) => writeln!(out, "{label}").map_err(user),
             Self::Interval(i) => writeln!(out, "{i}").map_err(user),
         }
     }
@@ -67,8 +69,12 @@ impl<F: PrintableFeature> ExampleMultiFeatureWalker<F> {
 }
 
 impl ExampleMultiFeatureWalker<WalkedFeature> {
-    fn run(args: &ParsedArguments<'_>) -> HtsResult<()> {
-        let mut sources = VariantFeatures::onStartup(args, USAGE)?;
+    fn run<'a>(
+        args: &'a ParsedArguments<'_>,
+        inputs: Vec<FeatureInput<'a>>,
+        temp: Option<&std::path::Path>,
+    ) -> HtsResult<()> {
+        let mut sources = VariantFeatures::onStartup(args, inputs, USAGE, temp)?;
         let mut walker = Self::default();
         let mut out = BufWriter::new(io::stdout().lock());
         let traversal = sources.traverse(|feature| walker.apply(feature, &mut out));
@@ -78,25 +84,31 @@ impl ExampleMultiFeatureWalker<WalkedFeature> {
     }
 }
 
-fn bind(args: &ParsedArguments<'_>) -> HtsResult<()> {
+fn bind<'a>(args: &'a ParsedArguments<'_>) -> HtsResult<Vec<FeatureInput<'a>>> {
+    // Bind each expanded path before the first untagged clear, without opening it.
+    let cleared = args.clearedGroups("feature").next();
+    let (values, tags) = cleared.unwrap_or_else(|| (args.values("feature"), args.tags("feature")));
+    let mut inputs = Vec::with_capacity(values.len());
+    for (raw, tag) in values.iter().zip(tags) {
+        let input = FeatureInput::from_argument(raw, tag.as_deref()).map_err(|_| {
+            USAGE.print_parse_error_usage();
+            Failure(1, format!(
+                "Argument feature has a bad value: {raw}. Failure constructing 'FeatureInput' from the string '{raw}'."
+            ))
+        })?;
+        inputs.push(input);
+    }
+    // A later clear cannot issue a second warning on a required collection.
     for message in &args.warnings {
+        if message.ends_with(": F/feature.") {
+            if args.originalCommandLineValues("feature").next() != Some("null") {
+                warning("NamedArgumentDefinition", format_args!("{message}"));
+            }
+            break;
+        }
         warning("NamedArgumentDefinition", format_args!("{message}"));
     }
-    // A required collection rejects an untagged null even if more inputs
-    // follow. Bind it here so warnings emitted before rejection are retained.
-    // Tagged null paths survive collection binding as literal file names.
-    let nulls = args
-        .occurrences()
-        .filter(|&(k, v)| k == "feature" && v == Some("null"))
-        .count();
-    if nulls != 0
-        && nulls
-            > args
-                .values("feature")
-                .iter()
-                .filter(|v| *v == "null")
-                .count()
-    {
+    if cleared.is_some() {
         USAGE.print_parse_error_usage();
         return Err(Failure(
             1,
@@ -123,7 +135,7 @@ fn bind(args: &ParsedArguments<'_>) -> HtsResult<()> {
         value => withVerbosity(value, validate),
     }
     .inspect_err(|_| USAGE.print_parse_error_usage())?;
-    if args.values("feature").is_empty() {
+    if inputs.is_empty() {
         let error = Failure(
             1,
             "Argument feature was missing: Argument 'feature' is required".into(),
@@ -131,7 +143,7 @@ fn bind(args: &ParsedArguments<'_>) -> HtsResult<()> {
         USAGE.print_read_interval_error_usage(args, &error);
         return Err(error);
     }
-    Ok(())
+    Ok(inputs)
 }
 
 pub fn run_os(args: &[impl AsRef<OsStr>]) -> ExitCode {
@@ -162,17 +174,15 @@ pub fn run_os(args: &[impl AsRef<OsStr>]) -> ExitCode {
         Spec::new("max-variants-per-shard", "", false, false),
         Spec::new("sites-only-vcf-output", "", true, false),
     ]);
-    run_cli_with_usage(
-        args,
-        &specs,
-        crate::gkl_bgzf::Level::Writer,
-        Some(USAGE),
-        bind,
-        |parsed, _, ()| {
+    report(withParsedArguments(args, &specs, Some(USAGE), |parsed| {
+        let inputs = bind(parsed)?;
+        withCommandLineStartup(parsed, crate::gkl_bgzf::Level::Writer, Some(USAGE), |temp| {
             if parsed.get("verbosity") == Some("null") {
                 return Err(Failure(3, "java.lang.NullPointerException".into()));
             }
-            withVerbosity(parsed.get("verbosity"), || ExampleMultiFeatureWalker::run(parsed))
-        },
-    )
+            withVerbosity(parsed.get("verbosity"), || {
+                ExampleMultiFeatureWalker::run(parsed, inputs, temp)
+            })
+        })
+    }))
 }

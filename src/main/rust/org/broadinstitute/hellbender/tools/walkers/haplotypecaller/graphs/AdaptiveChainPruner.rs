@@ -101,7 +101,11 @@ impl AdaptiveChainPruner {
         // chain encounter order of ArrayListMultimap, including duplicates.
         let graph = chains[0].getGraph();
         let mut vertices = std::collections::HashMap::<usize, Incident>::new();
-        let mut seeds = Vec::new();
+        // ArrayListMultimap visits a key once, after all insertions. Its keys
+        // have identity hashes in the original implementation. Record first
+        // encounter to give equal-priority entries a reproducible seed order
+        // independent of the process allocator and of Rust HashMap iteration.
+        let mut seed_keys = Vec::new();
         let mut model = ConstantErrorModel::new(cache, errorRate);
         for (i, chain) in chains.iter().enumerate() {
             let (left, right) = Self::chainLogOdds(chain, &mut model)?;
@@ -118,13 +122,14 @@ impl AdaptiveChainPruner {
                 for v in [start, end] {
                     let vertex = vertices.entry(v).or_default();
                     vertex.seedable += 1;
-                    if vertex.seedable == 3 {
-                        seeds.push(v);
+                    if vertex.seedable == 1 {
+                        seed_keys.push(v);
                     }
                 }
             }
         }
-        self.grow(chains, seeds, |q, v| {
+        seed_keys.retain(|v| vertices[v].seedable > 2);
+        self.grow(chains, seed_keys, |q, v| {
             if let Some(vertex) = vertices.get(&v) {
                 for &(i, score) in vertex.outgoing.iter().chain(&vertex.incoming) {
                     q.add(i, score)?;
@@ -151,9 +156,6 @@ impl AdaptiveChainPruner {
             }
             Ok(())
         };
-        let mut trackTies = seeds.len() > 1
-            && (chains.len() as i64) > i64::from(self.maxUnprunedVariants) + 1;
-        let mut ambiguous = false;
         for v in seeds {
             enqueue(&mut queue, v)?;
         }
@@ -161,10 +163,6 @@ impl AdaptiveChainPruner {
         let mut hasOutgoing = vec![false; nVertices];
         let mut variantCount = 0i32;
         while variantCount <= self.maxUnprunedVariants {
-            if trackTies && queue.hasTiedCandidates(&error)? {
-                ambiguous = true;
-                trackTies = false;
-            }
             let Some(i) = queue.poll()? else { break };
             if !error[i] {
                 continue;
@@ -175,12 +173,6 @@ impl AdaptiveChainPruner {
             if hasOutgoing[start] {
                 variantCount = variantCount.wrapping_add(1);
                 if variantCount > self.maxUnprunedVariants {
-                    if ambiguous {
-                        return Err(crate::failure::Failure(
-                            69,
-                            "Adaptive pruning depends on JVM vertex order at a tied chain limit".into(),
-                        ));
-                    }
                     continue;
                 }
             }
@@ -231,8 +223,7 @@ impl ChainPruner for AdaptiveChainPruner {
     }
 }
 
-// The pinned Guava implementation supplies iteration order for both vertex
-// keys and their incident chains. Keys are the exact objects used by JGraphT.
+// Compare the first vertex sequence before comparing the full path bases.
 fn compareStarts(x: &Path, y: &Path) -> Ordering {
     let a = x.getGraph().vertexSet()[x.getFirstVertex()].getSequence();
     let b = y.getGraph().vertexSet()[y.getFirstVertex()].getSequence();
@@ -245,30 +236,6 @@ struct ChainQueue<'a, 'g> {
     heap: Vec<(usize, f64)>,
 }
 impl ChainQueue<'_, '_> {
-    // Guava's seed-key order can depend on JVM identity hashes. It cannot
-    // change the result while the queue has a unique best unprocessed chain,
-    // or when the traversal finishes without hitting the variant limit.
-    fn hasTiedCandidates(&self, pending: &[bool]) -> HtsResult<bool> {
-        let Some(&(first, _)) = self.heap.first() else { return Ok(false) };
-        if !pending[first] {
-            return Ok(false);
-        }
-        Ok(self.tiedDescendant(1, pending)? || self.tiedDescendant(2, pending)?)
-    }
-
-    fn tiedDescendant(&self, i: usize, pending: &[bool]) -> HtsResult<bool> {
-        let Some(&entry) = self.heap.get(i) else { return Ok(false) };
-        let head = self.heap[0];
-        if self.compare(head, entry)? != Ordering::Equal {
-            return Ok(false);
-        }
-        if entry.0 != head.0 && pending[entry.0] {
-            return Ok(true);
-        }
-        Ok(self.tiedDescendant(2 * i + 1, pending)?
-            || self.tiedDescendant(2 * i + 2, pending)?)
-    }
-
     fn compare(&self, a: (usize, f64), b: (usize, f64)) -> HtsResult<Ordering> {
         let order = crate::tranche::doubleCompare(-a.1, -b.1);
         if order != Ordering::Equal || a.0 == b.0 {

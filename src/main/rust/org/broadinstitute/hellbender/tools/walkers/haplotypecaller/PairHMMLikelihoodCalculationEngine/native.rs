@@ -8,17 +8,17 @@ use crate::{
     failure::{Failure, HtsResult},
     logless_pairhmm_native::Read,
     math_utils::fastRound,
+    pairhmm_input_score_imputation::PairHMMInputScoreImputation,
     pairhmm_likelihood_calculation_engine::ReadLikelihoodOptions,
     pairhmm_likelihood_calculation_engine::{PCRErrorModel, HMM_BASE_QUALITIES_TAG},
     pairhmm_native::PairHMM,
-    pairhmm_input_score_imputation::PairHMMInputScoreImputation,
-    standard_pairhmm_input_score_imputator::StandardPairHMMInputScoreImputator,
     pairhmm_native_argument_collection::PairHMMNativeArgumentCollection,
     quality_utils::MIN_USABLE_Q_SCORE,
     queryname_sam::{exception, sam_error},
     read_clipper_native::ReadClipper,
     read_likelihood_calculation_engine::{findTandemRepeatUnits, MAX_REPEAT_LENGTH},
     read_likelihood_calculation_engine_native::filterPoorlyModeledEvidence,
+    standard_pairhmm_input_score_imputator::StandardPairHMMInputScoreImputator,
     vector_logless_pairhmm_native::{Haplotype, VectorLoglessPairHMM},
 };
 use ruhtsjdk::htsjdk::samtools::{CigarOperator, SAMRecord};
@@ -231,6 +231,7 @@ enum Implementation {
 pub struct PairHMMLikelihoodCalculationEngine {
     scoring: ReadScoreModel,
     pairHMM: Implementation,
+    results: Option<Results>,
 }
 impl PairHMMLikelihoodCalculationEngine {
     pub fn new(
@@ -253,6 +254,7 @@ impl PairHMMLikelihoodCalculationEngine {
         Ok(Self {
             scoring,
             pairHMM: Implementation::Logless(PairHMM::default()),
+            results: None,
         })
     }
 
@@ -333,14 +335,18 @@ impl PairHMMLikelihoodCalculationEngine {
             Implementation::Log10(model) => {
                 self.scoring
                     .computeSamples(reference, perSampleReadList, |input| {
-                        model.computeLog10Likelihoods(alleles, input)
+                        let rows = model.computeLog10Likelihoods(alleles, input)?;
+                        recordResults(&mut self.results, input, |j| alleles[j], &rows)?;
+                        Ok(rows)
                     })
             }
             Implementation::Logless(model) => {
                 Self::initializePairHMM(model, alleles, perSampleReadList)?;
                 self.scoring
                     .computeSamples(reference, perSampleReadList, |input| {
-                        model.computeLog10Likelihoods(alleles, input)
+                        let rows = model.computeLog10Likelihoods(alleles, input)?;
+                        recordResults(&mut self.results, input, |j| alleles[j], &rows)?;
+                        Ok(rows)
                     })
             }
             Implementation::Vector(_) => {
@@ -388,12 +394,19 @@ impl PairHMMLikelihoodCalculationEngine {
                 let initialized = model.initialize(alleles);
                 self.scoring
                     .computeSamples(reference, perSampleReadList, |input| {
-                        model.computeLog10Likelihoods(&initialized, alleles, input)
+                        let rows = model.computeLog10Likelihoods(&initialized, alleles, input)?;
+                        recordResults(&mut self.results, input, |j| alleles[j].bases, &rows)?;
+                        Ok(rows)
                     })
             }
             Implementation::Logless(_) | Implementation::Log10(_) => {
                 let bases: Vec<_> = alleles.iter().map(|a| a.bases).collect();
-                self.computeReadLikelihoodsForRecords(&bases, reference, perSampleReadList, filterPoorly)
+                self.computeReadLikelihoodsForRecords(
+                    &bases,
+                    reference,
+                    perSampleReadList,
+                    filterPoorly,
+                )
             }
         }
     }
@@ -478,4 +491,67 @@ impl ReadScoreModel {
         self.normalizeAndFilter(&mut result, perSampleReadList)?;
         Ok(result)
     }
+}
+
+use rupicard_jdk::java::util::formatter::DoubleFormat;
+use std::io::{BufWriter, Write};
+type Results = BufWriter<Box<dyn Write + Send>>;
+fn resultsError(e: std::io::Error) -> Failure {
+    exception(
+        "org.broadinstitute.hellbender.exceptions.GATKException",
+        format!("Error writing to specified HMM results output stream: {e}"),
+    )
+}
+impl PairHMMLikelihoodCalculationEngine {
+    pub(crate) fn startResults(&mut self, stream: Box<dyn Write + Send>) -> HtsResult<()> {
+        let mut out = BufWriter::new(stream);
+        out.write_all(
+            b"# hap-bases read-bases read-qual read-ins-qual read-del-qual gcp expected-result",
+        )
+        .map_err(resultsError)?;
+        self.results = Some(out);
+        Ok(())
+    }
+    pub(crate) fn closeResults(&mut self) -> HtsResult<()> {
+        if let Some(mut out) = self.results.take() {
+            out.flush().map_err(resultsError)?;
+        }
+        Ok(())
+    }
+}
+
+/// Both kernels report read-major, unnormalized scores with the exact
+/// quality vectors passed to the implementation, including imputed gaps.
+fn recordResults<'a>(
+    out: &mut Option<Results>,
+    input: &[Read<'_>],
+    hap: impl Fn(usize) -> &'a [u8],
+    rows: &[Vec<f64>],
+) -> HtsResult<()> {
+    let Some(w) = out else { return Ok(()) };
+    static FORMAT: std::sync::LazyLock<DoubleFormat<'static>> =
+        std::sync::LazyLock::new(|| DoubleFormat::parse("%e").expect("fixed HMM format"));
+    let fq = |q: &[u8]| {
+        ruhtsjdk::htsjdk::samtools::SAMUtils::phredToFastq(q)
+            .map_err(|e| exception(e.className(), e))
+            .map(Option::unwrap_or_default)
+    };
+    for (i, read) in input.iter().enumerate() {
+        let text = format!(
+            "{} {} {} {} {}",
+            String::from_utf8_lossy(read.bases),
+            fq(read.quals)?,
+            fq(read.insertionGOP)?,
+            fq(read.deletionGOP)?,
+            fq(read.overallGCP)?
+        );
+        for (j, row) in rows.iter().enumerate() {
+            let score = FORMAT
+                .format(row[i])
+                .map_err(|e| exception(e.class, e.message))?;
+            write!(w, "\n{} {text} {score}", String::from_utf8_lossy(hap(j)))
+                .map_err(resultsError)?;
+        }
+    }
+    Ok(())
 }

@@ -2,7 +2,7 @@
 
 RuGATK is a native Rust port of [GATK 4.7.0.0](https://github.com/broadinstitute/gatk/tree/0cde69eed30339f5978cbb1ac6e5cf3662f9e1f8). The command line covers a subset of the upstream tools, inputs and options. Both launchers run the Rust engine. They accept no Java runtime options and have no Java fallback.
 
-The Linux x86-64 all-features build registers 307 of 312 visible upstream tools. Four of the 307 currently provide help only. See the [HaplotypeCaller assembly results](docs/acceptance/haplotype-caller-assembly/README.md) for the latest bounded eight-node checks and source inventory. The [C20 report](docs/acceptance/candidate20/README.md) describes an earlier release.
+The Linux x86-64 all-features build registers 308 of the 312 public GATK 4.7.0.0 tools. Of those, 307 accept data requests and LocalAssembler currently provides help only. Coverage varies by tool and option.
 
 ## Using a Linux binary package
 
@@ -33,8 +33,11 @@ Use `./target/release/gatk --list` to see the commands registered in your build.
 
 - The `gkl-bgzf` feature enables native `ReblockGVCF` for local, single-sample GVCFs. Some annotations and combinations of arguments still require validation.
 - HaplotypeCaller supports local assembly and selected gVCF workflows. FilterMutectCalls has native data processing. Both still have open coverage gaps.
-- FindBreakpointEvidenceSpark, LocalAssembler, Mutect2 and StructuralVariationDiscoveryPipelineSpark currently show help and reject data requests with exit code 69.
-- AnalyzeSaturationMutagenesis, PathSeqBwaSpark, PathSeqFilterSpark, PathSeqPipelineSpark and ReadsPipelineSpark remain unregistered.
+- FindBreakpointEvidenceSpark supports local interval and default recruitment with native BWA on Linux x86-64. Evidence directory output remains unavailable.
+- StructuralVariationDiscoveryPipelineSpark links the native assembly stage to variant discovery, evidence annotation and VCF writing on Linux x86-64 with `bwa-index` and `gkl-bgzf`. Its optional outputs and error paths still need coverage.
+- Mutect2 supports tumor-only, paired tumor and normal, mitochondrial, and Flow calling. Available outputs include VCF, BAM, orientation counts, and Permutect data. The default Permutect downsampling can select different reads across runs. Exhaustive option coverage remains open.
+- LocalAssembler currently shows help and rejects data requests with exit code 69.
+- AnalyzeSaturationMutagenesis, PathSeqBwaSpark, PathSeqFilterSpark and PathSeqPipelineSpark remain unregistered.
 - The default `native-picard` feature includes `IlluminaBasecallsToFastq`, `IlluminaBasecallsToSam`, and `BaitDesigner` from RuPicard. Their full end-to-end behavior through RuGATK still needs validation.
 - `GenomicsDBImport` and `GenotypeGVCFs` support [selected local workspaces](GenomicsDB/README.md). `IndexFeatureFile` uses RuHTSJDK index writers for local paths and supported codecs.
 - The supported Spark commands run locally. Cluster execution is unavailable. Local Spark read output uses the Hadoop umask, which defaults to `022`. Use `--conf spark.hadoop.fs.permissions.umask-mode=077` for private BAM files and indexes.

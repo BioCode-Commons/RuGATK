@@ -5,7 +5,8 @@ use crate::{
     queryname_sam::exception,
     read_threading_assembler_argument_collection::ReadThreadingAssemblerArgumentCollection as Arguments,
 };
-use std::{collections::BTreeMap, path::PathBuf};
+use crate::histogram::Histogram;
+use std::{cell::RefCell, path::PathBuf};
 
 #[derive(Clone, Debug)]
 pub enum ChainPruner {
@@ -21,11 +22,11 @@ pub enum ChainPruner {
 }
 
 /// Histogram(1.0) stores the counts for integral haplotype counts and k values.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct DebugHistograms {
     pub graphHaplotypeHistogramPath: PathBuf,
-    pub haplotypeHistogram: BTreeMap<i32, i32>,
-    pub kmersUsedHistogram: BTreeMap<i32, i32>,
+    pub haplotypeHistogram: RefCell<Histogram>,
+    pub kmersUsedHistogram: RefCell<Histogram>,
 }
 
 pub struct ReadThreadingAssembler {
@@ -150,9 +151,30 @@ impl ReadThreadingAssembler {
     pub fn setDebugHistogramOutput(&mut self, file: PathBuf) {
         self.debugOutput = Some(DebugHistograms {
             graphHaplotypeHistogramPath: file,
-            haplotypeHistogram: BTreeMap::new(),
-            kmersUsedHistogram: BTreeMap::new(),
+            haplotypeHistogram: RefCell::new(Histogram::withBinSize(1.0)),
+            kmersUsedHistogram: RefCell::new(Histogram::withBinSize(1.0)),
         });
+    }
+    fn recordKmerSize(&self, size: i32) -> HtsResult<()> {
+        if let Some(stats) = &self.debugOutput {
+            stats.kmersUsedHistogram.borrow_mut().add(f64::from(size))?;
+        }
+        Ok(())
+    }
+    pub fn printDebugHistograms(&self) -> HtsResult<()> {
+        let Some(stats) = &self.debugOutput else { return Ok(()) };
+        let path = &stats.graphHaplotypeHistogramPath;
+        let text = format!(
+            "Histogram over the number of haplotypes recovered per active region:\n{}\n\nHistogram over the average kmer size used for assembly:\n{}\n",
+            stats.haplotypeHistogram.borrow().toString()?,
+            stats.kmersUsedHistogram.borrow().toString()?,
+        );
+        std::fs::write(path, text).map_err(|error| {
+            let absolute = std::path::absolute(path).unwrap_or_else(|_| path.clone());
+            let reason = error.to_string();
+            let reason = reason.split(" (os error ").next().unwrap_or(&reason);
+            Failure(2, format!("Couldn't write file {} because exception {} ({reason})", absolute.display(), path.display()))
+        })
     }
 }
 

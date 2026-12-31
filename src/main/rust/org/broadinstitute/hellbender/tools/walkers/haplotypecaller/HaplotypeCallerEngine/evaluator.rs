@@ -69,22 +69,7 @@ impl AssemblyRegionEvaluator<ActivityAlleles<'_>> for HaplotypeCallerActivityEva
                 },
                 locusPileup.elements.is_empty(),
                 |model, locus| {
-                    let mut elements = Vec::with_capacity(locusPileup.elements.len());
-                    for row in locusPileup.elements {
-                        let details = row.read.as_ref().ok_or_else(|| {
-                            ConfidenceError::Failure(Failure(3, "Missing activity read".into()))
-                        })?;
-                        let read = details.activity.as_deref().ok_or_else(|| {
-                            ConfidenceError::Failure(Failure(3, "Missing activity CIGAR".into()))
-                        })?;
-                        elements.push(
-                            read.atReferenceOffset(
-                                row.offset,
-                                locus.getStart().wrapping_sub(details.start),
-                            )
-                            .map_err(ConfidenceError::Failure)?,
-                        );
-                    }
+                    let elements = locusPileup.activityElements().map_err(ConfidenceError::Failure)?;
                     let mut base = None;
                     let mut reference = reference;
                     model.isActiveWithAnnotations(

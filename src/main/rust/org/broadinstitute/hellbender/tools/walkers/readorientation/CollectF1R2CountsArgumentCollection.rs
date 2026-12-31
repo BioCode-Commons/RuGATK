@@ -8,6 +8,7 @@ use rupicard_barclay::argparser::command_line_argument_parser::{
     ArgumentSpec as Spec, ParsedArguments,
 };
 
+#[derive(Clone,Copy)]
 pub(crate) struct CollectF1R2CountsArgumentCollection {
     pub(crate) minMedianMapQual: i32,
     pub(crate) minBaseQuality: i32,

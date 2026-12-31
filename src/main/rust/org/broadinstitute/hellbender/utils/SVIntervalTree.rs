@@ -2,6 +2,7 @@
 //! In this case sorting by start also sorts by end.
 #![allow(non_snake_case)]
 use crate::sv_interval::SVInterval;
+#[derive(Clone)]
 pub(crate) struct SVIntervalTree(Vec<SVInterval>);
 impl SVIntervalTree {
     pub(crate) fn fromDisjoint(regions: Vec<SVInterval>) -> Self {

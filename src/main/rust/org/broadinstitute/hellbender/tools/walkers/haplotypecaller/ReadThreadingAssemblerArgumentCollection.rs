@@ -49,3 +49,94 @@ impl Default for ReadThreadingAssemblerArgumentCollection {
         Self::withLog10(std::f64::consts::LN_10)
     }
 }
+
+impl ReadThreadingAssemblerArgumentCollection {
+    /// Keep the tool-specific pruning policy on each caller. All common
+    /// numerical, collection and error correction options have one binder.
+    pub(crate) fn bindAssemblyOptions(
+        &mut self,
+        args: &rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments<'_>,
+    ) -> crate::failure::HtsResult<()> {
+        use crate::{
+            assembly_region_argument_collection::{double, integer},
+            failure::HtsResult,
+            variant_walker_base_native::enabled,
+        };
+        let opts = self;
+        if args.has("kmer-size") {
+            opts.kmerSizes = args
+                .values("kmer-size")
+                .iter()
+                .map(|s| crate::apply_bqsr_unique_arguments::integer("kmer-size", s))
+                .collect::<HtsResult<Vec<_>>>()?;
+        }
+        opts.dontIncreaseKmerSizesForCycles = enabled(
+            args,
+            "dont-increase-kmer-sizes-for-cycles",
+            opts.dontIncreaseKmerSizesForCycles,
+        );
+        opts.allowNonUniqueKmersInRef = enabled(
+            args,
+            "allow-non-unique-kmers-in-ref",
+            opts.allowNonUniqueKmersInRef,
+        );
+        opts.numPruningSamples = integer(args, "num-pruning-samples", opts.numPruningSamples)?;
+        opts.minDanglingBranchLength = integer(
+            args,
+            "min-dangling-branch-length",
+            opts.minDanglingBranchLength,
+        )?;
+        opts.recoverAllDanglingBranches = enabled(
+            args,
+            "recover-all-dangling-branches",
+            opts.recoverAllDanglingBranches,
+        );
+        opts.maxNumHaplotypesInPopulation = integer(
+            args,
+            "max-num-haplotypes-in-population",
+            opts.maxNumHaplotypesInPopulation,
+        )?;
+        opts.minPruneFactor = integer(args, "min-pruning", opts.minPruneFactor)?;
+        opts.initialErrorRateForPruning = double(
+            args,
+            "adaptive-pruning-initial-error-rate",
+            opts.initialErrorRateForPruning,
+        )?;
+        opts.pruningLogOddsThreshold =
+            double(args, "pruning-lod-threshold", opts.pruningLogOddsThreshold)?;
+        opts.pruningSeedingLogOddsThreshold = double(
+            args,
+            "pruning-seeding-lod-threshold",
+            opts.pruningSeedingLogOddsThreshold,
+        )?;
+        opts.maxUnprunedVariants =
+            integer(args, "max-unpruned-variants", opts.maxUnprunedVariants)?;
+        opts.enableLegacyGraphCycleDetection = enabled(
+            args,
+            "enable-legacy-graph-cycle-detection",
+            opts.enableLegacyGraphCycleDetection,
+        );
+        opts.minMatchingBasesToDanglingEndRecovery = integer(
+            args,
+            "num-matching-bases-in-dangling-end-to-recover",
+            opts.minMatchingBasesToDanglingEndRecovery,
+        )?;
+        opts.errorCorrectReads = enabled(args, "error-correct-reads", opts.errorCorrectReads);
+        opts.pileupErrorCorrectionLogOdds = double(
+            args,
+            "error-correction-log-odds",
+            opts.pileupErrorCorrectionLogOdds,
+        )?;
+        opts.kmerLengthForReadErrorCorrection = integer(
+            args,
+            "kmer-length-for-read-error-correction",
+            opts.kmerLengthForReadErrorCorrection,
+        )?;
+        opts.minObservationsForKmerToBeSolid = integer(
+            args,
+            "min-observations-for-kmer-to-be-solid",
+            opts.minObservationsForKmerToBeSolid,
+        )?;
+        Ok(())
+    }
+}

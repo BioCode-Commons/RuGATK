@@ -1,5 +1,4 @@
 //! Directed assembly graph with insertion-ordered adjacency lists.
-//! The JNI build delegates edge admission and cycle detection to JGraphT.
 #![allow(non_snake_case)]
 use crate::{
     base_edge::BaseEdge,
@@ -470,7 +469,6 @@ impl<V: VertexKey> BaseGraph<V> {
             .map(|&e| self.getEdgeSource(e))
             .find(|&u| self.isReferenceNode(u))
     }
-
 }
 
 impl<V: VertexKey> BaseGraph<V> {
@@ -663,3 +661,38 @@ impl BaseGraph<SeqVertex> {
 
 #[path = "BaseGraph/native.rs"]
 mod native;
+
+impl<V: VertexKey + std::fmt::Display> BaseGraph<V> {
+    pub(crate) fn printGraph(
+        &self,
+        out: &mut impl std::io::Write,
+        pruneFactor: i32,
+        label: impl Fn(&V, bool) -> std::io::Result<String>,
+    ) -> std::io::Result<()> {
+        for e in self.edgeSet() {
+            let arrow = format!(
+                "\t{} -> {} ",
+                self.vertices[e.source], self.vertices[e.target]
+            );
+            let n = e.weight.getMultiplicity();
+            let style = if n > 0 && n < pruneFactor {
+                "style=dotted,color=grey,"
+            } else {
+                ""
+            };
+            // GATK omits the line break after a non-reference edge.
+            write!(out, "{arrow}[{style}label=\"{}\"];", e.weight.getDotLabel())?;
+            if e.weight.isRef() {
+                writeln!(out, "{arrow} [color=red];")?;
+            }
+        }
+        for (i, v) in self.vertexSet().iter().enumerate() {
+            writeln!(
+                out,
+                "\t{v} [label=\"{}\",shape=box]",
+                label(v, self.isSource(i))?
+            )?;
+        }
+        Ok(())
+    }
+}

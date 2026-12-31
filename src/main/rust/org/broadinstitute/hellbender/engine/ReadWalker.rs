@@ -975,6 +975,16 @@ fn run<'a, T: Default, R: Display>(
 }
 
 fn execute(tool: &str, args: &[String]) -> HtsResult<()> {
+    process_counter(tool, args, None)
+}
+
+pub(crate) fn validate_counter(tool: &str, args: &[String]) -> HtsResult<bool> {
+    let mut valid = false;
+    process_counter(tool, args, Some(&mut valid))?;
+    Ok(valid)
+}
+
+fn process_counter(tool: &str, args: &[String], validation: Option<&mut bool>) -> HtsResult<()> {
     use crate::main_program::ToolUsage;
     let usage = match tool {
         "CountReads" => ToolUsage::CountReads,
@@ -1008,14 +1018,14 @@ fn execute(tool: &str, args: &[String]) -> HtsResult<()> {
     let parsed = CommandLineArgumentParser::new(&specs)
         .parseArguments(args)
         .map_err(|e| {
-            usage.print_parse_error_usage();
+            if validation.is_none() { usage.print_parse_error_usage(); }
             Failure(1, e.to_string())
         })?;
     if usage.handle_special_arguments(&parsed)? {
         return Ok(());
     }
     let arguments = bindReadPaths(&parsed, || OptionalTextOutputArgumentCollection::fromArguments(&parsed))
-        .inspect_err(|_| usage.print_parse_error_usage())?;
+        .inspect_err(|_| { if validation.is_none() { usage.print_parse_error_usage(); } })?;
     let bind = || {
         let resolved = sam::ResolvedReadFilters::from_bound(
             &parsed, &["WellformedReadFilter"], arguments.mapping,
@@ -1027,7 +1037,11 @@ fn execute(tool: &str, args: &[String]) -> HtsResult<()> {
         resolved.predicates(&parsed)
     };
     let filters = bind()
-        .inspect_err(|e| sam::ReadToolOptions::binding_error(&parsed, usage, e))?;
+        .inspect_err(|e| { if validation.is_none() { sam::ReadToolOptions::binding_error(&parsed, usage, e); } })?;
+    if let Some(valid) = validation {
+        *valid = true;
+        return Ok(());
+    }
     arguments.start(tool, |ReadArguments { reads, reference, master, output, seconds, intervals, .. }, _| {
         let bound = TraversalPaths { reads, reference: &reference, master, seconds, intervals };
         // Errors after binding retain only the active read-filter arguments.

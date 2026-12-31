@@ -1,5 +1,8 @@
 //! Metadata and high-depth intervals shared with ExtractSVEvidenceSpark.
 #![allow(non_snake_case)]
+#[cfg(all(feature = "bwa-index", target_os = "linux", target_arch = "x86_64"))]
+#[path = "FindBreakpointEvidenceSpark/assembly.rs"]
+pub(crate) mod assembly;
 use crate::{
     evidence_target_link::EvidenceTargetLink,
     evidence_target_link_clusterer::EvidenceTargetLinkClusterer,
@@ -168,7 +171,8 @@ pub(crate) struct EvidenceInput {
     pub(crate) reads: Vec<Vec<(SAMRecord, i32, i32)>>,
     // For streaming classification keep the exact post-filter lengths of
     // all input partitions, including empty ones, instead of the reads.
-    pub(crate) replay: Option<Vec<usize>>,
+    pub(crate) partition_sizes: Vec<usize>,
+    pub(crate) replay: bool,
     pub(crate) summaries: Option<ReadSummaries>,
 }
 
@@ -308,7 +312,8 @@ pub(crate) fn buildMetadata(
         metadata,
         coverage,
         reads,
-        replay: (streaming && summaries.is_none()).then_some(counts),
+        partition_sizes: counts,
+        replay: streaming && summaries.is_none(),
         summaries,
     })
 }

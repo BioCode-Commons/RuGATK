@@ -109,7 +109,7 @@ const DISCOVERY: [(&str, Option<&str>); 9] = [
     ("debug-mode", Some("false")),
 ];
 
-fn specs(mode: Mode) -> Vec<Spec<'static>> {
+pub(crate) fn specs(mode: Mode) -> Vec<Spec<'static>> {
     let mut fields = read_walker_native::ARGS.iter().copied()
         .filter(|spec| mode == Mode::Walker || !matches!(spec.name, "disable-bam-index-caching" | "add-output-sam-program-record"))
         .filter(|spec| !matches!(mode, Mode::Reinterpret | Mode::Walker) || spec.name != "output")
@@ -182,7 +182,20 @@ fn usage(mode: Mode, fields: &[Spec<'_>]) -> String {
     text
 }
 
+pub(crate) struct DiscoverySettings {
+    pub thresholds: Args,
+    pub padding: i32,
+    pub uncertainty: i32,
+    pub evidence: i32,
+    pub length: i32,
+}
+
 pub(crate) fn validateParams(mode: Mode, args: &ParsedArguments<'_>) -> HtsResult<(Args, i32)> {
+    let settings = discoverySettings(mode, args)?;
+    Ok((settings.thresholds, settings.padding))
+}
+
+pub(crate) fn discoverySettings(mode: Mode, args: &ParsedArguments<'_>) -> HtsResult<DiscoverySettings> {
     let integer = |key: &str, default: i32| {
         args.get(key).map_or(Ok(default), |raw| crate::apply_bqsr_unique_arguments::integer(key, raw))
     };
@@ -207,7 +220,7 @@ pub(crate) fn validateParams(mode: Mode, args: &ParsedArguments<'_>) -> HtsResul
             return Err(Failure(3, format!("java.lang.IllegalArgumentException: invalid value provided to {name}: {value}")));
         }
     }
-    Ok((thresholds, padding))
+    Ok(DiscoverySettings { thresholds, padding, uncertainty, evidence, length })
 }
 
 fn runTool(mode: Mode, ctx: GATKSparkTool<'_>, args: &ParsedArguments<'_>) -> HtsResult<()> {

@@ -292,7 +292,7 @@ pub(crate) mod variants {
     use crate::{
         failure::{Failure, HtsResult},
         feature_input::native::FeatureInput,
-        feature_interval_iterator_native::queryFeatures,
+        feature_interval_iterator_native::{queryFailure, queryFeatures},
         feature_manager_native::{getCodecForFile, Codec},
         feature_walker::FeatureWalker,
         gatk_tool_native::{load_master_for_reads, InputHeaders},
@@ -311,7 +311,7 @@ pub(crate) mod variants {
             util::{Interval, Locatable},
             SAMFileHeader,
         },
-        tribble::{AbstractFeatureReader, Feature, FeatureReader},
+        tribble::{bed::FullBEDFeature, AbstractFeatureReader, Feature, FeatureReader},
         variant::{variantcontext::VariantContext, vcf::VCFHeader},
     };
     use rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments;
@@ -319,6 +319,7 @@ pub(crate) mod variants {
 
     pub enum WalkedFeature {
         Variant(VariantContext),
+        Bed(FullBEDFeature, String),
         Interval(Interval),
     }
 
@@ -326,6 +327,7 @@ pub(crate) mod variants {
         fn location(&self) -> &dyn Locatable {
             match self {
                 Self::Variant(v) => v,
+                Self::Bed(feature, _) => feature,
                 Self::Interval(i) => i,
             }
         }
@@ -336,6 +338,7 @@ pub(crate) mod variants {
 
     enum Reader {
         Variants(Tribble<VariantContext, Arc<VCFHeader>>),
+        Bed(Tribble<FullBEDFeature, ()>),
         Intervals(Tribble<Interval, SAMFileHeader>),
     }
 
@@ -401,23 +404,20 @@ pub(crate) mod variants {
         intervals: Option<Vec<SimpleInterval>>,
     }
 
-    fn initializeFeatures<'a>(args: &'a ParsedArguments<'_>) -> HtsResult<Vec<Source<'a>>> {
-        let files = args.values("feature");
-        let mut sources: Vec<Source<'a>> = Vec::with_capacity(files.len());
-        for (raw, tag) in files.iter().zip(args.tags("feature")) {
-            let input = FeatureInput::from_argument(raw, tag.as_deref())?;
+    fn initializeFeatures<'a>(
+        inputs: Vec<FeatureInput<'a>>,
+        temp: Option<&std::path::Path>,
+    ) -> HtsResult<Vec<Source<'a>>> {
+        let mut sources: Vec<Source<'a>> = Vec::with_capacity(inputs.len());
+        for input in inputs {
             if sources.iter().any(|source| source.input == input) {
                 continue;
             }
             let file = input.asHtsPath();
             let path = file.toPath().map_err(user)?;
-            if !path.try_exists().map_err(user)? {
-                return Err(user(format!(
-                    "Couldn't read file {}. Error was: It doesn't exist.",
-                    file.getURIString()
-                )));
-            }
             let uri = file.getURIString();
+            let codec_temp = if sources.is_empty() { temp } else { None };
+            crate::feature_manager_native::checkFeatureInput(codec_temp, path, uri)?;
             let on_error = |err| {
                 #[cfg(feature = "gkl-bgzf")]
                 {
@@ -437,6 +437,12 @@ pub(crate) mod variants {
                     AbstractFeatureReader::getFeatureReaderWithRequirement(uri, codec, false)
                         .map_err(on_error)?,
                 ),
+                Codec::Bed(codec) => Reader::Bed(
+                    AbstractFeatureReader::getFeatureReaderWithRequirement(
+                        input.getRawInputString(), codec, false,
+                    )
+                    .map_err(on_error)?,
+                ),
                 Codec::IntervalList(codec) => Reader::Intervals(
                     AbstractFeatureReader::getFeatureReaderWithRequirement(uri, codec, false)
                         .map_err(on_error)?,
@@ -444,13 +450,14 @@ pub(crate) mod variants {
                 _ => {
                     return Err(Failure(
                         69,
-                        "ExampleMultiFeatureWalker supports local VCF and interval lists."
+                        "ExampleMultiFeatureWalker supports local VCF, BED and interval lists."
                             .into(),
                     ))
                 }
             };
             let indexed = match &mut reader {
                 Reader::Variants(r) => r.hasIndex(),
+                Reader::Bed(r) => r.hasIndex(),
                 Reader::Intervals(r) => r.hasIndex(),
             }
             .map_err(user)?;
@@ -463,7 +470,7 @@ pub(crate) mod variants {
                     .ok_or_else(|| user("No VCF header found"))?
                     .getSequenceDictionary()
                     .map_err(user)?,
-                Reader::Intervals(_) => None,
+                Reader::Bed(_) | Reader::Intervals(_) => None,
             };
             sources.push(Source {
                 input,
@@ -479,7 +486,9 @@ pub(crate) mod variants {
     impl<'a> VariantFeatures<'a> {
         pub(crate) fn onStartup(
             args: &'a ParsedArguments<'_>,
+            inputs: Vec<FeatureInput<'a>>,
             usage: ToolUsage,
+            temp: Option<&std::path::Path>,
         ) -> HtsResult<Self> {
             let master = load_master_for_reads(args)?;
             let file = scalarGATKPath(args, "reference")
@@ -495,7 +504,7 @@ pub(crate) mod variants {
             let mut reads = (!args.values("input").is_empty())
                 .then(|| ReadsPathDataSource::open(args, path, true))
                 .transpose()?;
-            let sources = initializeFeatures(args)?;
+            let sources = initializeFeatures(inputs, temp)?;
             let referenceDict = reference
                 .as_ref()
                 .map(ReferenceContext::getSequenceDictionary)
@@ -604,11 +613,14 @@ pub(crate) mod variants {
                     Reader::Variants(r) => {
                         stream(r, self.intervals.as_deref(), WalkedFeature::Variant)
                     }
+                    Reader::Bed(r) => stream(r, self.intervals.as_deref(), |feature| {
+                        WalkedFeature::Bed(feature, crate::feature_manager_native::bedFeatureLabel())
+                    }),
                     Reader::Intervals(r) => {
                         stream(r, self.intervals.as_deref(), WalkedFeature::Interval)
                     }
                 }
-                .map_err(user)?;
+                .map_err(queryFailure)?;
                 let mut context = PQContext {
                     iterator,
                     next: None,
@@ -634,6 +646,10 @@ pub(crate) mod variants {
                         )));
                     }
                 }
+                // The walker constructs its interval after advancing the queue.
+                let loc = current.location();
+                SimpleInterval::validatePositions(loc.getContig(), loc.getStart(), loc.getEnd())
+                    .map_err(|e| crate::queryname_sam::exception(e.class, e.message))?;
                 apply(current)?;
             }
             Ok(())
@@ -643,6 +659,7 @@ pub(crate) mod variants {
             for source in &mut self.sources {
                 match &mut source.reader {
                     Reader::Variants(r) => r.close(),
+                    Reader::Bed(r) => r.close(),
                     Reader::Intervals(r) => r.close(),
                 }
                 .map_err(user)?;
@@ -658,7 +675,7 @@ pub(crate) mod variants {
 
     impl PQContext<'_> {
         fn advance(&mut self, dictionary: &Dictionary) -> HtsResult<Option<Key>> {
-            self.next = self.iterator.next().transpose().map_err(user)?;
+            self.next = self.iterator.next().transpose().map_err(queryFailure)?;
             Ok(self.next.as_ref().map(|f| {
                 let f = f.location();
                 (

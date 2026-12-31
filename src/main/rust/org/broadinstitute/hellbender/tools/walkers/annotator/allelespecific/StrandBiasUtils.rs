@@ -22,3 +22,22 @@ pub(crate) fn getSBsForAlleles(vc:&VariantContext)->HtsResult<Vec<Vec<i32>>> {
 pub(crate) fn encode(values:&[i32])->String {
     values.iter().map(i32::to_string).collect::<Vec<_>>().join(",")
 }
+
+/// GATK applies the strict minimum to each sample before merging its counts.
+pub(crate) fn combineSample(totals:&mut [[i32;2]],sample:&[[i32;2]]) {
+ if sample.iter().flatten().sum::<i32>()>2{
+ for (a,b) in totals.iter_mut().zip(sample){a[0]+=b[0];a[1]+=b[1];}
+ }
+}
+pub(crate) fn makeRawAnnotationString(table:&[[i32;2]])->String {
+ table.iter().map(|v|encode(v)).collect::<Vec<_>>().join("|")
+}
+#[cfg(test)]
+mod somatic_tests {
+ use super::*;
+ #[test]
+ fn strand_minimum_applies_before_pooling(){
+ let mut sum=[[0,0];3];combineSample(&mut sum,&[[1,0],[0,1],[0,0]]);combineSample(&mut sum,&[[0,2],[0,0],[1,0]]);
+ assert_eq!(makeRawAnnotationString(&sum),"0,2|0,0|1,0");
+ }
+}

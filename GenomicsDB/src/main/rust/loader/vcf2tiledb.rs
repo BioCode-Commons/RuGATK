@@ -352,10 +352,10 @@ impl ImportPlan {
                     return Ok(None);
                 }
             }
-            let bytes = &src.block.as_bytes()[src.cursor..];
-            let n = bytes
-                .iter()
-                .position(|&c| c == b'\n')
+            let rem = &src.block[src.cursor..];
+            let bytes = rem.as_bytes();
+            let n = rem
+                .find('\n')
                 .ok_or_else(|| invalid("Incomplete VCF block"))?;
             let (col, end) = convert(row as i64, &bytes[..n], &mut src.cell)?;
             if col > self.end || src.last.is_some_and(|p| p >= col) {
@@ -408,10 +408,7 @@ impl ImportPlan {
         for (col, row, end, cell) in keep {
             writer.operate(row as i64, col, end, cell, &mut sink)?;
         }
-        // A new record for this row can only move down the heap. Updating
-        // the root sifts once, and only EOF actually removes a sample.
-        while let Some(mut head) = queue.peek_mut() {
-            let Reverse((col, row)) = *head;
+        let mut emit_and_read = |col, row: usize| -> io::Result<Option<i64>> {
             let src = &mut input[row];
             let retired = writer.operate_reusing(
                 row as i64,
@@ -425,10 +422,22 @@ impl ImportPlan {
             if let Some(cell) = retired {
                 src.cell = cell;
             }
-            if let Some(p) = next(row, src)? {
+            next(row, src)
+        };
+        // The root can only move down. Once a single input remains there
+        // is nothing left to reorder, including in one-sample batches.
+        while queue.len() > 1 {
+            let mut head = queue.peek_mut().unwrap();
+            let Reverse((col, row)) = *head;
+            if let Some(p) = emit_and_read(col, row)? {
                 *head = Reverse((p, row));
             } else {
                 PeekMut::pop(head);
+            }
+        }
+        if let Some(Reverse((mut col, row))) = queue.pop() {
+            while let Some(p) = emit_and_read(col, row)? {
+                col = p;
             }
         }
         writer.finish(&mut sink)

@@ -152,27 +152,54 @@ fn decimal(bytes: &[u8]) -> Option<i32> {
     Some(value)
 }
 
-impl ReferenceBlock {
-    fn parse(reference: u8, sample: &[u8]) -> Option<Self> {
-        let mut fields = sample.strip_prefix(b"0/0:")?.split(|&c| c == b':');
-        let dp = decimal(fields.next()?)?.to_le_bytes();
-        let gq = decimal(fields.next()?)?.to_le_bytes();
-        let min_dp = decimal(fields.next()?)?.to_le_bytes();
-        let mut likelihoods = fields.next()?.split(|&c| c == b',');
-        let mut pl = [[0; 4]; 3];
-        for slot in &mut pl {
-            *slot = decimal(likelihoods.next()?)?.to_le_bytes();
+// Scan a decimal and consume its separator in one pass. Longer, signed,
+// missing or differently separated values stay with the general decoder.
+#[inline]
+fn decimal_before(bytes: &mut &[u8], separator: u8) -> Option<i32> {
+    let mut value = 0;
+    for (i, &b) in bytes.iter().take(10).enumerate() {
+        if b == separator && i > 0 {
+            *bytes = &bytes[i + 1..];
+            return Some(value);
         }
-        if likelihoods.next().is_some() || fields.next().is_some() {
+        let digit = b.wrapping_sub(b'0');
+        if digit > 9 || i == 9 {
             return None;
         }
-        Some(Self {
-            reference,
-            dp,
-            gq,
-            min_dp,
-            pl,
-        })
+        value = value * 10 + i32::from(digit);
+    }
+    None
+}
+
+impl ReferenceBlock {
+    #[inline]
+    fn parse(reference: u8, sample: &[u8]) -> Option<Self> {
+        let mut rest = sample.strip_prefix(b"0/0:")?;
+        let dp = decimal_before(&mut rest, b':')?.to_le_bytes();
+        let gq = decimal_before(&mut rest, b':')?.to_le_bytes();
+        let min_dp = decimal_before(&mut rest, b':')?.to_le_bytes();
+        let pl = [
+            decimal_before(&mut rest, b',')?.to_le_bytes(),
+            decimal_before(&mut rest, b',')?.to_le_bytes(),
+            decimal(rest)?.to_le_bytes(),
+        ];
+        Some(Self { reference, dp, gq, min_dp, pl })
+    }
+
+    // Match the exact wire representation before splitting every VCF
+    // column. Any deviation falls through to the existing checked parser.
+    #[inline]
+    fn from_line(contig: &[u8], line: &[u8]) -> Option<(i32, i32, Self)> {
+        let mut rest = line.strip_prefix(contig)?.strip_prefix(b"\t")?;
+        let position = decimal_before(&mut rest, b'\t')?;
+        let (&base, tail) = rest.strip_prefix(b".\t")?.split_first()?;
+        if !matches!(base, b'A' | b'C' | b'G' | b'T' | b'N') {
+            return None;
+        }
+        rest = tail.strip_prefix(b"\t<NON_REF>\t.\t.\tEND=")?;
+        let end = decimal_before(&mut rest, b'\t')?;
+        let sample = rest.strip_prefix(b"GT:DP:GQ:MIN_DP:PL\t")?;
+        Some((position, end, Self::parse(base, sample)?))
     }
 }
 
@@ -214,6 +241,17 @@ impl VCF2Binary {
         scratch: &mut RecordScratch,
         cell: &mut EncodedCell,
     ) -> io::Result<(i64, i64)> {
+        if row >= 0 && !contig.is_empty() && !contig.contains(&b'\t') {
+            if let Some((start, stop, block)) = ReferenceBlock::from_line(contig, line) {
+                let start = self.column(start)?;
+                let stop = self.column(stop)?;
+                if stop < start {
+                    return Err(invalid("END precedes POS"));
+                }
+                cell.0 = CellData::Block(block);
+                return Ok((start, stop));
+            }
+        }
         let mut it = line.split(|&c| c == b'\t');
         let mut cols = [&[][..]; 10];
         for dst in &mut cols {
@@ -303,12 +341,12 @@ pub(crate) struct ProjectedCell {
     data: Vec<u8>,
     ends: Vec<u32>,
     // Boundaries and constant bytes may be reused only for this exact
-    // validated template. An ordinary write clears this association.
-    template_offsets: Option<std::sync::Arc<[usize; 4]>>,
+    // validated template. Dynamic field indices include the leading END.
+    pub(crate) block_fields: Option<std::sync::Arc<[usize; 5]>>,
 }
 impl ProjectedCell {
-    pub(crate) fn template_bytes(&self) -> Option<(&std::sync::Arc<[usize; 4]>, &[u8])> {
-        Some((self.template_offsets.as_ref()?, &self.data))
+    pub(crate) fn field(&self, attribute: usize) -> &[u8] {
+        &self.data[self.ends[attribute - 1] as usize..self.ends[attribute] as usize]
     }
     pub(crate) fn fields(&self) -> impl ExactSizeIterator<Item = &[u8]> {
         self.ends
@@ -329,38 +367,33 @@ impl ProjectedCell {
 // rows of that exact shape vary only in the reference byte and four values.
 struct BlockTemplate {
     cell: ProjectedCell,
-    offsets: std::sync::Arc<[usize; 4]>,
+    positions: [usize; 4],
+    fields: std::sync::Arc<[usize; 5]>,
 }
 
 impl BlockTemplate {
     fn capture(layout: &ImportLayout, cell: &ProjectedCell) -> Option<Self> {
         let mut positions = [0; 4];
+        let mut fields = [1; 5];
         for (slot, (field, width)) in [(1, 4), (2, 4), (4, 4), (7, 12)].into_iter().enumerate() {
-            let mut index = layout.format.iter().enumerate().filter(|(_, n)| **n == field);
-            let i = 5 + layout.info.len() + index.next()?.0;
-            if index.next().is_some() {
-                return None;
-            }
-            if cell.ends.get(i + 1)?.checked_sub(*cell.ends.get(i)?)? != width {
+            let i = 5 + layout.info.len() + layout.format.iter().position(|&n| n == field)?;
+            if cell.ends[i + 1] - cell.ends[i] != width {
                 return None;
             }
             positions[slot] = cell.ends[i] as usize;
+            fields[slot + 1] = i + 1;
         }
-        Some(Self { cell: cell.clone(), offsets: std::sync::Arc::new(positions) })
+        Some(Self { cell: cell.clone(), positions, fields: std::sync::Arc::new(fields) })
     }
 
     fn encode(&self, dst: &mut ProjectedCell, block: &ReferenceBlock) {
-        if !dst
-            .template_offsets
-            .as_ref()
-            .is_some_and(|offsets| std::sync::Arc::ptr_eq(offsets, &self.offsets))
-        {
+        if !dst.block_fields.as_ref().is_some_and(|f| std::sync::Arc::ptr_eq(f, &self.fields)) {
             dst.data.clone_from(&self.cell.data);
             dst.ends.clone_from(&self.cell.ends);
-            dst.template_offsets = Some(self.offsets.clone());
+            dst.block_fields = Some(self.fields.clone());
         }
         dst.data[0] = block.reference;
-        let [dp, gq, min_dp, pl] = *self.offsets;
+        let [dp, gq, min_dp, pl] = self.positions;
         dst.data[dp..dp + 4].copy_from_slice(&block.dp);
         dst.data[gq..gq + 4].copy_from_slice(&block.gq);
         dst.data[min_dp..min_dp + 4].copy_from_slice(&block.min_dp);
@@ -520,6 +553,19 @@ impl VCF2Binary {
         scratch: &mut ProjectedScratch,
         cell: &mut ProjectedCell,
     ) -> io::Result<(i64, i64)> {
+        if let Some(template) = &scratch.template {
+            if row >= 0 && !contig.is_empty() && !contig.contains(&b'\t') {
+                if let Some((start, stop, block)) = ReferenceBlock::from_line(contig, line) {
+                    let start = self.column(start)?;
+                    let stop = self.column(stop)?;
+                    if stop < start {
+                        return Err(invalid("END precedes POS"));
+                    }
+                    template.encode(cell, &block);
+                    return Ok((start, stop));
+                }
+            }
+        }
         let mut columns = line.split(|&b| b == b'\t');
         let mut entry = [&[][..]; 10];
         for field in &mut entry {
@@ -636,7 +682,7 @@ impl VCF2Binary {
         if loc.end < loc.column {
             return Err(invalid("END precedes POS"));
         }
-        cell.template_offsets = None;
+        cell.block_fields = None;
         cell.data.clear();
         cell.ends.clear();
         cell.data.reserve(192);

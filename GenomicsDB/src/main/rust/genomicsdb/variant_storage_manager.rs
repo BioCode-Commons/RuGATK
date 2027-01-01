@@ -226,6 +226,7 @@ pub struct VariantArrayCellWriter<F> {
     offsets: [u64; 25],
     widths: [usize; 25],
     cells: usize,
+    pending_blocks: usize,
     capacity: usize,
     sink: F,
     failed: bool,
@@ -260,6 +261,7 @@ where
             offsets: [0; 25],
             widths,
             cells: 0,
+            pending_blocks: 0,
             capacity,
             sink,
             failed: false,
@@ -278,7 +280,7 @@ where
         self.failed = true;
         self.fixed[0].extend_from_slice(&end.to_le_bytes());
         match &cell.0 {
-            CellData::Block(block) => self.write_reference_block(block)?,
+            CellData::Block(block) => self.write_reference_block(block),
             CellData::General(fields) => self.write_fields(fields)?,
             CellData::Empty => return Err(invalid("Missing cell payload")),
         }
@@ -294,40 +296,67 @@ where
 
     /// The full schema comparison in new() guarantees this field order.
     /// Fixed nulls use TileDB max values, variable nulls advance no offsets.
-    fn write_reference_block(&mut self, block: &ReferenceBlock) -> io::Result<()> {
-        const INT: [u8; 4] = i32::MAX.to_le_bytes();
-        const FLOAT: [u8; 4] = f32::MAX.to_le_bytes();
-        for i in [1, 2, 3, 5, 10, 11, 15, 18, 20, 21, 22] {
-            self.fixed[i].extend_from_slice(&self.offsets[i].to_le_bytes());
-        }
-        for (i, delta) in [(1, 1), (2, 1), (18, 12), (22, 12)] {
-            self.offsets[i] = self.offsets[i]
-                .checked_add(delta)
-                .ok_or_else(|| invalid("Variable attribute offset overflow"))?;
-        }
+    fn write_reference_block(&mut self, block: &ReferenceBlock) {
+        self.pending_blocks += 1;
         self.payloads[1].push(block.reference);
-        self.payloads[2].push(b'&');
-        self.payloads[18].extend_from_slice(&[0; 12]); // GT 0/0
         for value in &block.pl {
             self.payloads[22].extend_from_slice(value);
         }
-        for i in [4, 7, 8, 9, 12, 14] {
-            self.fixed[i].extend_from_slice(&FLOAT);
-        }
-        self.fixed[6].extend_from_slice(&INT); // INFO DP
-        self.fixed[13].extend_from_slice(&INT); // RAW_MQandDP
-        self.fixed[13].extend_from_slice(&INT);
         self.fixed[16].extend_from_slice(&block.dp);
         self.fixed[17].extend_from_slice(&block.gq);
         self.fixed[19].extend_from_slice(&block.min_dp);
-        self.fixed[23].extend_from_slice(&INT);
-        for _ in 0..4 {
-            self.fixed[24].extend_from_slice(&INT);
+    }
+
+    // Consecutive blocks use the same missing values and regular offsets.
+    // Flush the deferred columns before writing an irregular cell or ending
+    // a tile, including a partial tile at the end of a fragment.
+    fn flush_blocks(&mut self) -> io::Result<()> {
+        let n = std::mem::take(&mut self.pending_blocks);
+        if n == 0 {
+            return Ok(());
         }
+        fn repeat<const W: usize>(dest: &mut Vec<u8>, value: [u8; W], count: usize) {
+            dest.reserve(count * W);
+            // Eight values per copy, with no temporary heap allocation.
+            let batch = [value; 8];
+            for _ in 0..count / 8 {
+                dest.extend_from_slice(batch.as_flattened());
+            }
+            dest.extend_from_slice(&batch.as_flattened()[..(count % 8) * W]);
+        }
+        let n64 = n as u64;
+        for (i, delta) in [(1, 1u64), (2, 1), (18, 12), (22, 12)] {
+            let base = self.offsets[i];
+            self.offsets[i] = n64
+                .checked_mul(delta)
+                .and_then(|len| base.checked_add(len))
+                .ok_or_else(|| invalid("Variable attribute offset overflow"))?;
+            let buf = &mut self.fixed[i];
+            buf.reserve(n * 8);
+            for j in 0..n64 {
+                buf.extend_from_slice(&(base + j * delta).to_le_bytes());
+            }
+        }
+        for i in [3, 5, 10, 11, 15, 20, 21] {
+            repeat(&mut self.fixed[i], self.offsets[i].to_le_bytes(), n);
+        }
+        const INT: [u8; 4] = i32::MAX.to_le_bytes();
+        const FLOAT: [u8; 4] = f32::MAX.to_le_bytes();
+        for i in [4, 7, 8, 9, 12, 14] {
+            repeat(&mut self.fixed[i], FLOAT, n);
+        }
+        for (i, count) in [(6, n), (13, n * 2), (23, n), (24, n * 4)] {
+            repeat(&mut self.fixed[i], INT, count);
+        }
+        let alt = &mut self.payloads[2];
+        alt.resize(alt.len() + n, b'&');
+        let gt = &mut self.payloads[18];
+        gt.resize(gt.len() + 12 * n, 0);
         Ok(())
     }
 
     fn write_fields(&mut self, cell: &Fields) -> io::Result<()> {
+        self.flush_blocks()?;
         for (i, field) in (1..25).zip(cell.fields()) {
             let dest = &mut self.fixed[i];
             if self.widths[i] == 0 {
@@ -345,6 +374,7 @@ where
         Ok(())
     }
     fn flush(&mut self) -> io::Result<()> {
+        self.flush_blocks()?;
         (self.sink)(&mut self.fixed, &self.payloads)?;
         for v in self.fixed.iter_mut().chain(&mut self.payloads) {
             v.clear();
@@ -367,9 +397,8 @@ where
 // widths. Derive them from the first validated row, then append constant
 // columns in runs. Coordinate and changing payload columns stay in order.
 struct ProjectedRun {
-    identity: std::sync::Arc<[usize; 4]>,
-    // Column, variable width, start and end in a validated template.
-    varying: [(usize, bool, usize, usize); 5],
+    identity: std::sync::Arc<[usize; 5]>,
+    varying: [(usize, bool); 5],
     fixed: Vec<(usize, Vec<u8>)>,
     payloads: Vec<(usize, Vec<u8>)>,
     strides: Vec<(usize, u64)>,
@@ -380,44 +409,27 @@ impl ProjectedRun {
     fn new(
         widths: &[usize],
         cell: &crate::vcf::vcf2binary::ProjectedCell,
-        identity: &std::sync::Arc<[usize; 4]>,
+        identity: &std::sync::Arc<[usize; 5]>,
     ) -> io::Result<Self> {
         let mut run = Self {
             identity: identity.clone(),
-            varying: [(0, false, 0, 0); 5],
+            varying: identity.map(|i| (i, widths[i] == 0)),
             fixed: Vec::new(),
             payloads: Vec::new(),
             strides: Vec::new(),
             count: 0,
         };
-        let mut cursor = 0usize;
-        let mut varying = 0;
         for (i, value) in (1..widths.len()).zip(cell.fields()) {
-            let start = cursor;
-            cursor = cursor
-                .checked_add(value.len())
-                .ok_or_else(|| invalid("Projected field overflow"))?;
             let variable = widths[i] == 0;
             if variable {
                 run.strides.push((i, value.len() as u64));
             } else if widths[i] != value.len() {
                 return Err(invalid("Incorrect fixed field size"));
             }
-            if value.is_empty() {
-                continue;
-            }
-            if i == 1 || identity.contains(&start) {
-                let slot = run.varying.get_mut(varying)
-                    .ok_or_else(|| invalid("Invalid projected template field"))?;
-                *slot = (i, variable, start, cursor);
-                varying += 1;
-            } else {
+            if !identity.contains(&i) && !value.is_empty() {
                 let constant = if variable { &mut run.payloads } else { &mut run.fixed };
                 constant.push((i, value.to_vec()));
             }
-        }
-        if varying != run.varying.len() {
-            return Err(invalid("Incomplete projected template"));
         }
         Ok(run)
     }
@@ -467,9 +479,8 @@ impl ProjectedCellWriter {
             return Ok(());
         }
         fn copies(dst: &mut Vec<u8>, value: &[u8], count: usize) -> io::Result<()> {
-            let total = value.len().checked_mul(count)
-                .ok_or_else(|| invalid("Tile length overflow"))?;
-            dst.try_reserve(total).map_err(|_| invalid("Tile allocation failed"))?;
+            let total = value.len().checked_mul(count).ok_or_else(|| invalid("Tile length overflow"))?;
+            dst.reserve(total);
             let start = dst.len();
             dst.extend_from_slice(value);
             let mut written = value.len();
@@ -517,17 +528,15 @@ impl ProjectedCellWriter {
             return Err(invalid("Incorrect projected cell width"));
         }
         self.fixed[0].extend_from_slice(&end.to_le_bytes());
-        if let Some((identity, bytes)) = cell.template_bytes() {
+        if let Some(identity) = &cell.block_fields {
             if !self.run.as_ref().is_some_and(|r| std::sync::Arc::ptr_eq(&r.identity, identity)) {
                 self.flush_run()?;
                 self.run = Some(ProjectedRun::new(&self.widths, cell, identity)?);
             }
-            let run = self.run.as_mut().ok_or_else(|| invalid("Missing projected run"))?;
-            for &(i, variable, start, stop) in &run.varying {
+            let run = self.run.as_mut().expect("projected run was initialized");
+            for &(i, variable) in &run.varying {
                 let column = if variable { &mut self.payloads[i] } else { &mut self.fixed[i] };
-                let value = bytes.get(start..stop)
-                    .ok_or_else(|| invalid("Invalid projected field boundary"))?;
-                column.extend_from_slice(value);
+                column.extend_from_slice(cell.field(i));
             }
             run.count += 1;
         } else {

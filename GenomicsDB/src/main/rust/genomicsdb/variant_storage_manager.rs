@@ -10,6 +10,10 @@ use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+#[path = "compatible_export.rs"]
+mod compatible_export;
+pub use compatible_export::export_compatible_workspace;
+
 fn invalid(msg: &'static str) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, msg)
 }
@@ -188,6 +192,10 @@ impl VariantArray {
     /// Rebuild the fragment using decoded cells. The output writer constructs
     /// fresh bounds, offsets and index entries. No source index is copied.
     pub fn rewrite_fragment(&self, destination: &Path) -> io::Result<()> {
+        self.rebuild(destination, false)
+    }
+
+    fn rebuild(&self, destination: &Path, _export: bool) -> io::Result<()> {
         let n = self.schema.attributes().len();
         let mut fixed = (0..=n)
             .map(|i| self.begin(i, false))
@@ -205,6 +213,13 @@ impl VariantArray {
             }
             for (i, reader) in &mut variable {
                 reader.read_tile(tile, &mut payloads[*i])?;
+            }
+            // Coordinates are present in every tile. The first read identifies
+            // the compact writer without opening or decompressing a tile twice.
+            // The legacy encoder selected levels by the batch sample count.
+            #[cfg(feature = "fast-deflate")]
+            if _export && tile == 0 && fixed[n].has_read_compact() {
+                writer.enable_fast_deflate(self.rows.len())?;
             }
             writer.write_tile(&mut values, &payloads)?;
         }

@@ -33,5 +33,5 @@ pub(crate) fn runTool(
         copy.setSortOrder(order);
         std::sync::Arc::new(copy)
     };
-    ReadsSparkSink::writeReads(ctx, args, header, true, settings)
+    ReadsSparkSink::writeReads(ctx, args, header, true, settings.withBamPartitions())
 }

@@ -180,12 +180,13 @@ impl Host {
 // GATK's launcher sets samjdk.compression_level before constructing Picard.
 const GATK_COMPRESSION: &str = "2";
 
-/// Estimate Runtime.maxMemory for the 64-bit G1 defaults used by GATK 4.7.
+/// Estimate Runtime.maxMemory for the 64-bit HotSpot defaults used by GATK 4.7.
 /// Only the tool whose constructor uses the heap size requests this value.
 fn gatk_max_heap() -> Option<u64> {
     use crate::routing::{JvmOption, classify_jvm_option};
     let mut initial = 0;
-    if let Some(raw) = std::env::var_os("RUGATK_LAUNCHER_JVM_OPTIONS") {
+    let launcher = std::env::var_os("RUGATK_LAUNCHER_JVM_OPTIONS");
+    if let Some(raw) = &launcher {
         for token in raw.to_string_lossy().lines().rev() {
             if token.starts_with("-Xmx") || token.starts_with("-Xms") {
                 match classify_jvm_option(std::ffi::OsStr::new(token)) {
@@ -200,6 +201,10 @@ fn gatk_max_heap() -> Option<u64> {
     if !cfg!(all(target_os = "linux", target_pointer_width = "64")) {
         return None;
     }
+    gatk_linux_heap(initial, launcher.is_none())
+}
+
+fn gatk_linux_heap(initial: u64, native_defaults: bool) -> Option<u64> {
     let physical = fs::read_to_string("/proc/meminfo")
         .ok()?
         .lines()
@@ -225,8 +230,25 @@ fn gatk_max_heap() -> Option<u64> {
     if limit < 2 * GIB {
         return None;
     }
-    let cap = 32 * GIB - 2 * GIB - 32 * MIB;
-    let bytes = (limit.min(128 * GIB) / 4).min(cap).max(initial);
+    let compressed_limit = 32 * GIB - 2 * GIB;
+    let target = limit.min(128 * GIB) / 4;
+    if native_defaults
+        && cfg!(target_arch = "x86_64")
+        && std::thread::available_parallelism().is_ok_and(|cpus| cpus.get() == 1)
+    {
+        // HotSpot 17 selects Serial GC with a single available processor.
+        // Its maximum capacity excludes one survivor space. With NewRatio=2
+        // the young generation gets a third of the heap, and SurvivorRatio=8
+        // splits it into Eden and two equal survivor spaces (8:1:1).
+        const HEAP_ALIGNMENT: u64 = 2 * MIB;
+        const SPACE_ALIGNMENT: u64 = 64 << 10;
+        let heap = target
+            .min(compressed_limit - HEAP_ALIGNMENT)
+            .next_multiple_of(HEAP_ALIGNMENT);
+        let survivor = heap / 3 / 10 / SPACE_ALIGNMENT * SPACE_ALIGNMENT;
+        return Some(heap - survivor);
+    }
+    let bytes = target.min(compressed_limit - 32 * MIB).max(initial);
     let alignment = (bytes / 2048).next_power_of_two().clamp(2 * MIB, 32 * MIB);
     Some(bytes.next_multiple_of(alignment))
 }
@@ -470,6 +492,7 @@ fn mate_null_error(field: &ArgDef, legacy: bool) -> String {
         _ if key.starts_with("FLOW_") => {
             "picard.sam.markduplicates.MarkDuplicatesForFlowArgumentCollection"
         }
+        _ if field.tool == "DownsampleSam" => "picard.sam.DownsampleSam",
         _ if field.tool == ELC => "picard.sam.markduplicates.EstimateLibraryComplexity",
         _ => "picard.sam.markduplicates.MarkDuplicates",
     };
@@ -511,6 +534,9 @@ fn check_mate_value(field: &ArgDef, raw: &str, legacy: bool) -> NativeResult<()>
         "FLOW_DUP_STRATEGY" => &["FLOW_QUALITY_SUM_STRATEGY", "FLOW_END_QUALITY_STRATEGY"],
         "TAGGING_POLICY" => &["DontTag", "OpticalOnly", "All"],
         "VALIDATION_STRINGENCY" => &["STRICT", "LENIENT", "SILENT"],
+        "STRATEGY" if field.tool == "DownsampleSam" => {
+            &["HighAccuracy", "ConstantMemory", "Chained"]
+        }
         "VERBOSITY" => &["ERROR", "WARNING", "INFO", "DEBUG"],
         _ => return Ok(()),
     };
@@ -557,7 +583,7 @@ fn legacy_file_requirements(tool: &str) -> &'static [(&'static str, Option<usize
         }
         "IntervalListTools" => &[("INPUT", Some(1))],
         "CompareMetrics" => &[("INPUT", Some(2))],
-        "AddCommentsToBam" => &[("INPUT", None), ("OUTPUT", None)],
+        "AddCommentsToBam" | "DownsampleSam" => &[("INPUT", None), ("OUTPUT", None)],
         TO_TAGS => &[("SEQUENCE_TAG_GROUP", Some(1)), ("INPUT", None)],
         _ => &[],
     }
@@ -617,7 +643,14 @@ fn legacy_file_usage(tool: &str, common: bool) -> NativeResult<String> {
     let mut text = preamble.replace("{tool}", tool);
     text.push_str(summary);
     text.push_str(&heading.replace("{version}", version));
-    text.push_str(options);
+    // DownsampleSam declares its own reference field. The short help includes
+    // it, and the long help puts it in place of the inherited -R field.
+    let own_reference = if common && tool == "DownsampleSam" {
+        options.split_once("REFERENCE_SEQUENCE=")
+    } else {
+        None
+    };
+    text.push_str(own_reference.map_or(options, |(local, _)| local));
     if common {
         let (before, after) = parts("common")?;
         let (no_index, index) = parts("index")?;
@@ -627,7 +660,21 @@ fn legacy_file_usage(tool: &str, common: bool) -> NativeResult<String> {
         } else {
             no_index
         });
-        text.push_str(after);
+        if let Some((_, reference)) = own_reference {
+            let (head, rest) = after
+                .split_once("REFERENCE_SEQUENCE=")
+                .ok_or("Missing reference help")?;
+            let (_, tail) = rest
+                .split_once("USE_JDK_DEFLATER=")
+                .ok_or("Missing deflater help")?;
+            text.push_str(head);
+            text.push_str("REFERENCE_SEQUENCE=");
+            text.push_str(reference);
+            text.push_str("USE_JDK_DEFLATER=");
+            text.push_str(tail);
+        } else {
+            text.push_str(after);
+        }
     }
     Ok(text.replace("\\n", "\n").replace("\\t", "\t"))
 }
@@ -772,6 +819,9 @@ fn legacy_arguments<'a>(
                     name.to_ascii_uppercase()
                 ))
             } else if raw == "null" {
+                if field.tool == "DownsampleSam" && matches!(key, "PROBABILITY" | "ACCURACY") {
+                    return Err(mate_null_error(field, true).into());
+                }
                 legacy_file_requirements(&field.tool)
                     .contains(&(key, None))
                     .then(|| format!("non-null value must be provided for '{}'.", name.to_ascii_uppercase()))
@@ -785,6 +835,12 @@ fn legacy_arguments<'a>(
                     }
                     None => Some(mate_number_error(key, "Integer", &raw, true)),
                 }
+            } else if field.tool == "DownsampleSam" && matches!(key, "PROBABILITY" | "ACCURACY") {
+                parse_native_double(&raw)
+                    .err()
+                    .map(|_| mate_number_error(key, "Double", &raw, true))
+            } else if field.tool == "DownsampleSam" && key == "STRATEGY" {
+                check_mate_value(field, &raw, true).err().map(|e| e.to_string())
             } else if field.tool == "MergeSamFiles" && key == "SORT_ORDER" {
                 use rupicard_core::picard::sam::merge_bam_alignment::SortOrder as HeaderOrder;
                 HeaderOrder::valueOf(&raw)
@@ -1825,6 +1881,25 @@ impl Options {
             {
                 parsed.supplied.insert(key.clone(), Vec::new());
                 continue;
+            }
+            if tool == "DownsampleSam" && host == Host::Gatk && !legacy {
+                match key.as_str() {
+                    "PROBABILITY" | "ACCURACY" => {
+                        if raw == "null" {
+                            let label = field.aliases.first().map_or_else(
+                                || key.clone(),
+                                |alias| format!("{alias}/{key}"),
+                            );
+                            return Err(format!("Illegal argument value: Argument '{label}' is not a nullable argument type.").into());
+                        }
+                        parse_native_double(&raw)
+                            .map_err(|_| mate_number_error(key, "Double", &raw, false))?;
+                    }
+                    "STRATEGY" if raw != "null" => {
+                        check_mate_value(field, &raw, false).map_err(|e| format!("{e} "))?;
+                    }
+                    _ => {}
+                }
             }
             if raw == "null" && tool == "DownsampleSam" && key == "RANDOM_SEED" {
                 parsed
@@ -2959,6 +3034,9 @@ impl Options {
     }
     fn program_version(&self, name: &str, command: &str) -> String {
         match self.host {
+            Host::Gatk if self.legacy && name == "DownsampleSam" => {
+                self.host.version().trim_start_matches("Version:")
+            }
             Host::Gatk => self.host.version(),
             Host::Picard => NativeCommandLine {
                 name,
@@ -4737,6 +4815,7 @@ where
             "SplitSamByNumberOfReads"
                 | "ValidateSamFile"
                 | "MergeSamFiles"
+                | "DownsampleSam"
                 | "FixVcfHeader"
                 | "CollectMultipleMetrics"
                 | "CollectInsertSizeMetrics"
@@ -4775,6 +4854,14 @@ where
                 opts.insert_size_minimum()?,
                 opts.opt("Histogram_FILE"),
             );
+        }
+        if self.cli.tool == "DownsampleSam" {
+            // As in Picard, range validation follows parser errors and is
+            // reported through usage before any input or output is opened.
+            let probability = parse_native_double(opts.opt("PROBABILITY").unwrap_or("1"))?;
+            return Ok(DownsampleSam::validate_probability(probability)
+                .err()
+                .map(|error| vec![error.to_string()]));
         }
         if self.cli.tool == "FixVcfHeader" {
             if opts.legacy {
@@ -4823,6 +4910,7 @@ where
             "SplitSamByNumberOfReads"
                 | "ValidateSamFile"
                 | "MergeSamFiles"
+                | "DownsampleSam"
                 | "FixVcfHeader"
                 | "CollectMultipleMetrics"
                 | "CollectInsertSizeMetrics"
@@ -4844,10 +4932,9 @@ where
             .as_ref()
             .ok_or("Missing parsed arguments")?;
         let use_jdk = options.flag("USE_JDK_DEFLATER", false);
-        let report_failure = matches!(
-            self.cli.tool,
-            "MergeSamFiles" | "ValidateSamFile" | "SplitSamByNumberOfReads" | "AddCommentsToBam"
-        ) && !options.flag("QUIET", false);
+        // All commands in this registry are in the documented picard package.
+        // CommandLineProgram.instanceMain checks QUIET for every one of them.
+        let report_failure = !options.flag("QUIET", false);
         let encoder = self.encoder.take().ok_or("Command has already run")?;
         encoder(use_jdk, &mut || {
             let result = self.cli.doWork(state);

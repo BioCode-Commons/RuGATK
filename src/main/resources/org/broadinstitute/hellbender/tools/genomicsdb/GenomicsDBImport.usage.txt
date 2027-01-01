@@ -96,6 +96,12 @@ Optional Arguments:
                               One or more genomic intervals to exclude from processing  This argument may be specified 0
                               or more times. Default value: null. 
 
+--export-compatible-workspace <String>
+                              Write a new local workspace in the original zlib format. Use with
+                              --genomicsdb-update-workspace-path SOURCE. The destination must not already exist.
+                              Reads all partitions and row batches. The source must remain unchanged during export.
+                              This RuGATK option cannot be combined with import or interval export arguments.
+
 --gatk-config-file <String>   A configuration file to use with the GATK.  Default value: null. 
 
 --gcs-max-retries,-gcs-retries <Integer>

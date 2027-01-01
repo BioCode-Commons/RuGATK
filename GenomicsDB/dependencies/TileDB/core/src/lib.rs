@@ -7,6 +7,7 @@ pub mod codec {
     pub mod codec_deflate;
     pub mod codec_filter_delta_encode;
     pub mod codec_gzip;
+    pub(crate) mod codec_zstd;
     #[cfg(feature = "fast-inflate")]
     pub(crate) mod codec_inflate;
 }

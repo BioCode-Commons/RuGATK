@@ -131,7 +131,19 @@ impl FilterSamReads<'_> {
     }
     pub fn doWork(&self) -> i32 {
         if let Err(e) = self.run() {
-            eprintln!("Failed to filter {}: {e}", self.input);
+            use ruhtsjdk::htsjdk::samtools::{filter::FilteringIteratorError, util::Log};
+            if let Some(cause) = e.downcast_ref::<FilteringIteratorError>()
+                && cause.className() == "htsjdk.samtools.SAMException"
+            {
+                let name = Path::new(self.input)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(self.input);
+                Log::getInstance("FilterSamReads").error([format!("Failed to filter {name}")]);
+                eprintln!("{}: {cause}", cause.className());
+            } else {
+                eprintln!("Failed to filter {}: {e}", self.input);
+            }
             // The original catch also removes a pre-existing output on setup errors.
             let path = Path::new(self.output);
             if path.exists() {

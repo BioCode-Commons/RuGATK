@@ -230,6 +230,9 @@ pub fn run_os(args: &[impl AsRef<OsStr>]) -> ExitCode {
         |parsed, _, (level, retries, offsets, width)| {
             crate::logging_utils::withBoundVerbosity(level, || {
                 crate::command_line_program_native::validateGcsMaxRetries(retries)?;
+                if crate::logging_utils::warnEnabled() {
+                    crate::tool_status::warnOnToolStatus("ShiftFasta", crate::tool_status::ToolStatus::Beta);
+                }
                 doWork(parsed, &offsets, width)
             })
         },

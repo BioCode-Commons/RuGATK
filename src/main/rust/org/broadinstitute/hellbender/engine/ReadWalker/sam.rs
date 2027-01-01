@@ -220,6 +220,10 @@ pub(crate) fn sparkFiltersWithStringency<'a>(
         .collect())
 }
 
+fn experimental_writer(tool: &str) -> bool {
+    matches!(tool, "AddOriginalAlignmentTags" | "ReadAnonymizer")
+}
+
 pub(crate) trait SAMWriterReadWalker: Sized {
     const TOOL: &'static str;
     const DEFAULT_READ_FILTERS: &'static [&'static str] = &["WellformedReadFilter"];
@@ -278,6 +282,7 @@ pub(crate) trait SAMWriterReadWalker: Sized {
             paths,
             output,
             Self::DEFAULT_READ_FILTERS,
+            experimental_writer(Self::TOOL).then_some(Self::TOOL),
             |header| {
                 let tool = Self::new(args)?;
                 let writer = if let Some(reference) = bound_reference {
@@ -432,7 +437,7 @@ pub(crate) fn traverse_with_mapping_quality<T>(
     minimum: Option<i32>,
 ) -> HtsResult<()> {
     traverse_partial(
-        args, args.get("reference"), None, None, defaults, start, pre, apply, close, minimum, |_, _| false,
+        args, args.get("reference"), None, None, defaults, None, start, pre, apply, close, minimum, |_, _| false,
     )
 }
 
@@ -443,6 +448,7 @@ pub(crate) fn traverse_partial<'a, T>(
     paths: Option<(super::TraversalPaths<'a>, ResolvedReadFilters)>,
     output: Option<&crate::gatk_path::GATKPath<'_>>,
     defaults: &'static [&'static str],
+    experimental: Option<&str>,
     start: impl FnOnce(&SAMFileHeader) -> HtsResult<T>,
     pre: impl Fn(&mut SAMRecord) -> HtsResult<()> + Copy,
     apply: impl Fn(&mut T, SAMRecord) -> HtsResult<()> + Copy,
@@ -455,6 +461,10 @@ pub(crate) fn traverse_partial<'a, T>(
         Some((paths, resolved)) => (Some(paths), resolved.predicates(args)?),
         None => (None, makeReadFilter(args, defaults)?),
     };
+    // The status banner follows plugin checks but precedes opening the inputs.
+    if let Some(tool) = experimental.filter(|_| crate::logging_utils::warnEnabled()) {
+        crate::tool_status::warnOnToolStatus(tool, crate::tool_status::ToolStatus::Experimental);
+    }
     if let Some(value) = minimum {
         for predicate in &mut filters {
             if let Filter::MappingQuality(min, _) = &mut predicate.filter {
@@ -848,9 +858,19 @@ pub(crate) fn run_writer_cli(
             spec.required = false;
         }
     }
-    crate::queryname_sam::run_cli_with_usage(
-        args, &specs, crate::gkl_bgzf::Level::Writer, usage,
-        |parsed| {
+    crate::variant_walker::native::report(crate::queryname_sam::withParsedArguments(
+        args, &specs, usage, |parsed| {
+            let experimental = experimental_writer(tool);
+            let verbosity = if experimental {
+                crate::logging_utils::bindVerbosity(parsed.get("verbosity"))
+                    .inspect_err(|_| {
+                        if let Some(page) = usage {
+                            page.print_parse_error_usage();
+                        }
+                    })?
+            } else {
+                None
+            };
             for (key, needed) in keys.into_iter().zip(required) {
                 if needed && !parsed.has(key) {
                     validate(parsed).inspect_err(|e| {
@@ -868,14 +888,30 @@ pub(crate) fn run_writer_cli(
                     )));
                 }
             }
-            Ok(())
-        },
-        |parsed, _, ()| execute(parsed).inspect_err(|e| {
-            if let Some(page) = usage {
-                ReadToolOptions::binding_error(parsed, page, e);
+            // A cleared level binds successfully. Reject invalid plugins before
+            // applying that level, and never start a writer after a null clear.
+            if experimental && verbosity.is_none() {
+                validate(parsed).inspect_err(|e| {
+                    if let Some(page) = usage {
+                        ReadToolOptions::binding_error(parsed, page, e);
+                    }
+                })?;
             }
-        }),
-    )
+            let start = || crate::queryname_sam::withCommandLineStartup(
+                parsed, crate::gkl_bgzf::Level::Writer, usage,
+                |_| execute(parsed).inspect_err(|e| {
+                    if let Some(page) = usage {
+                        ReadToolOptions::binding_error(parsed, page, e);
+                    }
+                }),
+            );
+            if experimental {
+                crate::logging_utils::withBoundVerbosity(verbosity, start)
+            } else {
+                start()
+            }
+        },
+    ))
 }
 
 pub(crate) fn run_sam(

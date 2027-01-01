@@ -128,6 +128,7 @@ pub(crate) const READ_FILTER_OPTIONS: &[Spec] = &[
 const IMPORT: &[Spec] = &[
     value("genomicsdb-workspace-path", ""),
     value("genomicsdb-update-workspace-path", ""),
+    value("export-compatible-workspace", ""),
     value("genomicsdb-segment-size", ""),
     list("variant", "V"),
     value("genomicsdb-vcf-buffer-size", ""),
@@ -421,6 +422,7 @@ const IMPORT_OPTIONS: &[&str] = &[
     "genomicsdb-shared-posixfs-optimizations",
     "genomicsdb-workspace-path",
     "genomicsdb-update-workspace-path",
+    "export-compatible-workspace",
     "output-interval-list-to-file",
     "overwrite-existing-genomicsdb-workspace",
     "header",
@@ -652,6 +654,23 @@ fn parse_import(p: &ParsedArguments<'_>) -> Result<ImportOptions, ArgumentError>
     }
     // GenomicsDBImport.onStartup checks these in order, before opening any inputs.
     let incremental = !matches!(p.get(UPDATE), None | Some("" | "null"));
+    let compatible_export = p.has("export-compatible-workspace");
+    if compatible_export {
+        if !incremental || matches!(p.get("export-compatible-workspace"), None | Some("" | "null")) {
+            return Err(ArgumentError::invalid(
+                "Compatible export requires --genomicsdb-update-workspace-path SOURCE and --export-compatible-workspace DESTINATION".into(),
+            ));
+        }
+        for name in p.names() {
+            if !matches!(name, UPDATE | "export-compatible-workspace" | "arguments_file"
+                | "help" | "version" | "showHidden" | "verbosity" | "QUIET" | "tmp-dir")
+            {
+                return Err(ArgumentError::invalid(format!(
+                    "Cannot use --{name} with --export-compatible-workspace"
+                )));
+            }
+        }
+    }
     let get_intervals_from_existing_workspace = incremental
         && !matches!(
             p.get("output-interval-list-to-file"),
@@ -660,6 +679,7 @@ fn parse_import(p: &ParsedArguments<'_>) -> Result<ImportOptions, ArgumentError>
     if p.values("variant").is_empty()
         && matches!(p.get(MAP), None | Some("null"))
         && !get_intervals_from_existing_workspace
+        && !compatible_export
     {
         return Err(ArgumentError::missing(
             "variant",

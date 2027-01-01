@@ -5,6 +5,7 @@ use crate::codec::codec_filter_delta_encode::CodecDeltaEncode;
 use crate::codec::codec_gzip::{CodecGzip, Wrapper};
 #[cfg(feature = "fast-inflate")]
 use crate::codec::codec_inflate::Inflater;
+use crate::codec::codec_zstd::{Decoder, Transform};
 use crate::fragment::book_keeping::BookKeeping;
 use std::fs::File;
 #[cfg(feature = "fast-inflate")]
@@ -85,6 +86,38 @@ pub fn load_book_keeping(
     Ok(bk)
 }
 
+/// Each column creates only the decoder it actually needs. The member
+/// header selects the format, including when seeking between tiles.
+struct TileDecoder {
+    kind: Transform,
+    compact: Option<Decoder>,
+    #[cfg(feature = "fast-inflate")]
+    legacy: Option<Inflater>,
+    #[cfg(not(feature = "fast-inflate"))]
+    legacy: Option<CodecGzip>,
+    #[cfg(not(feature = "fast-inflate"))]
+    level: i32,
+}
+
+impl TileDecoder {
+    fn do_decompress_tile(&mut self, input: &[u8], out: &mut [u8]) -> io::Result<(usize, usize)> {
+        if matches!(input.first(), Some(0x90..=0x9f)) {
+            if self.compact.is_none() {
+                self.compact = Some(Decoder::new()?);
+            }
+            return self.compact.as_mut().unwrap().decode(self.kind, input, out);
+        }
+        if self.legacy.is_none() {
+            #[cfg(feature = "fast-inflate")]
+            let codec = Inflater::new()?;
+            #[cfg(not(feature = "fast-inflate"))]
+            let codec = CodecGzip::new(Wrapper::Tile, self.level)?;
+            self.legacy = Some(codec);
+        }
+        self.legacy.as_mut().unwrap().do_decompress_tile(input, out)
+    }
+}
+
 pub struct ReadState<'a> {
     book: &'a BookKeeping,
     attribute_id: usize,
@@ -94,15 +127,17 @@ pub struct ReadState<'a> {
     next: usize,
     var: bool,
     filter: Option<CodecDeltaEncode>,
-    #[cfg(not(feature = "fast-inflate"))]
-    codec: CodecGzip,
-    #[cfg(feature = "fast-inflate")]
-    codec: Inflater,
+    codec: TileDecoder,
     compressed: Vec<u8>,
     max_tile_bytes: usize,
 }
 
 impl<'a> ReadState<'a> {
+    /// True once this cursor has decoded a RuGATK compact member.
+    pub fn has_read_compact(&self) -> bool {
+        self.codec.compact.is_some()
+    }
+
     /// Open a single file under the selected fragment. For a variable
     /// field, var=false addresses its offsets and var=true its payload.
     pub fn open(
@@ -134,15 +169,13 @@ impl<'a> ReadState<'a> {
         } else {
             None
         };
-        #[cfg(not(feature = "fast-inflate"))]
-        let codec = CodecGzip::new(
-            Wrapper::Tile,
-            schema.compression_level(id, schema.var_size(id) && !var)?,
-        )?;
-        // ArraySchema already validates compression levels on load. The
-        // libdeflate decoder requires no knowledge of the encoder level.
-        #[cfg(feature = "fast-inflate")]
-        let codec = Inflater::new()?;
+        let codec = TileDecoder {
+            kind: Transform::select(name, filter, var),
+            compact: None,
+            legacy: None,
+            #[cfg(not(feature = "fast-inflate"))]
+            level: schema.compression_level(id, schema.var_size(id) && !var)?,
+        };
         Ok(Self {
             book,
             attribute_id,

@@ -3,6 +3,7 @@
 use crate::array::array_schema::ArraySchema;
 use crate::codec::codec_filter_delta_encode::CodecDeltaEncode;
 use crate::codec::codec_gzip::{CodecGzip, Wrapper};
+use crate::codec::codec_zstd::{Encoder, Transform};
 use crate::fragment::book_keeping::BookKeeping;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, ErrorKind, Write};
@@ -16,6 +17,7 @@ struct Field {
     file: BufWriter<File>,
     pos: usize,
     filter: Option<CodecDeltaEncode>,
+    compact: Option<Transform>,
     level: i32,
     #[cfg(feature = "fast-deflate")]
     fast_level: Option<usize>,
@@ -41,6 +43,9 @@ impl Field {
     }
 
     fn same_encoder(&self, other: &Field) -> bool {
+        if self.compact.is_some() || other.compact.is_some() {
+            return self.compact == other.compact;
+        }
         #[cfg(feature = "fast-deflate")]
         if self.fast_level != other.fast_level {
             return false;
@@ -54,6 +59,7 @@ impl Field {
             file,
             pos: 0,
             filter,
+            compact: None,
             level,
             #[cfg(feature = "fast-deflate")]
             fast_level: None,
@@ -66,24 +72,42 @@ impl Field {
 
 #[derive(Default)]
 struct Encoders {
+    compact: Option<Encoder>,
     zlib: [Option<CodecGzip>; 11],
     #[cfg(feature = "fast-deflate")]
     fast: [Option<crate::codec::codec_deflate::Deflater>; 8],
+    #[cfg(feature = "fast-deflate")]
+    window: usize,
 }
 impl Encoders {
     fn encode(&mut self, field: &Field, bytes: &[u8], buffer: &mut Vec<u8>) -> io::Result<usize> {
+        if let Some(kind) = field.compact {
+            if self.compact.is_none() {
+                self.compact = Some(Encoder::new()?);
+            }
+            return self.compact.as_mut().unwrap().encode(kind, bytes, buffer);
+        }
         #[cfg(feature = "fast-deflate")]
         if let Some(level) = field.fast_level {
             let codec = &mut self.fast[level];
             if codec.is_none() {
                 *codec = Some(crate::codec::codec_deflate::Deflater::new(level as i32)?);
             }
-            return codec.as_mut().unwrap().encode(bytes, buffer);
+            return codec.as_mut().unwrap().encode(bytes, buffer, &mut self.window);
         }
         let codec = &mut self.zlib[(field.level + 1) as usize];
         if codec.is_none() {
             *codec = Some(CodecGzip::new(Wrapper::Tile, field.level)?);
         }
+        #[cfg(feature = "fast-deflate")]
+        {
+            // Retain the initialized part of the mixed-codec scratch buffer.
+            // Only the written prefix belongs to this member.
+            let written = codec.as_mut().unwrap().encode_prefix(bytes, buffer)?;
+            self.window = written;
+            Ok(written)
+        }
+        #[cfg(not(feature = "fast-deflate"))]
         codec.as_mut().unwrap().do_compress_tile(bytes, buffer)
     }
 }
@@ -141,6 +165,22 @@ impl<'a> WriteState<'a> {
             buffer: Vec::new(),
             failed: false,
         })
+    }
+
+    /// Only newly imported fragments opt in. Materializing a compatible
+    /// copy through WriteState::create retains the original zlib settings.
+    pub fn enable_compact(&mut self) -> io::Result<()> {
+        if self.failed || self.book.tile_num() != 0 {
+            return Err(invalid("Cannot change compression after writing"));
+        }
+        for (id, field) in self.fixed.iter_mut().enumerate() {
+            let name = self.schema.attributes().get(id).map_or("__coords", String::as_str);
+            field.compact = Some(Transform::select(name, field.filter, false));
+        }
+        for field in self.payloads.iter_mut().flatten() {
+            field.compact = Some(Transform::Plain);
+        }
+        Ok(())
     }
 
     /// Select levels once per stream, before writing the first tile. Keep
@@ -217,10 +257,13 @@ impl<'a> WriteState<'a> {
         // levels here: in small partitions the faster encoder can increase
         // the size of the many short attribute streams. Decide before any
         // field is written, so cached members never span an encoder change.
-        #[cfg(feature = "fast-deflate")]
         if cells < self.schema.capacity() && self.book.tile_num() == 0 {
             for field in self.fixed.iter_mut().chain(self.payloads.iter_mut().flatten()) {
-                field.fast_level = None;
+                field.compact = None;
+                #[cfg(feature = "fast-deflate")]
+                {
+                    field.fast_level = None;
+                }
             }
         }
         let mut rect = [i64::MAX, i64::MIN, i64::MAX, i64::MIN];
@@ -254,9 +297,11 @@ impl<'a> WriteState<'a> {
             if self.schema.cell_size(id)?.checked_mul(cells) != Some(data.len()) {
                 return Err(invalid("Incorrect fixed attribute length"));
             }
+            let mut same_start = false;
             if id < n {
                 if let Some(field) = &mut self.payloads[id] {
                     let mut current = self.var_position[id];
+                    same_start = self.var_position.get(id + 1) == Some(&current);
                     let end = current
                         .checked_add(payloads[id].len() as u64)
                         .ok_or_else(|| invalid("Offset overflow"))?;
@@ -276,6 +321,7 @@ impl<'a> WriteState<'a> {
                             &payloads[id],
                             &mut self.codecs,
                             &mut self.buffer,
+                            false,
                         )?;
                     }
                 } else if !payloads[id].is_empty() {
@@ -283,7 +329,7 @@ impl<'a> WriteState<'a> {
                 }
             }
             let (prior, tail) = self.fixed.split_at_mut(id);
-            let field = &mut tail[0];
+            let (field, right) = tail.split_first_mut().unwrap();
             self.book.tile_offsets[id].push(field.pos);
             if let Some(filter) = field.filter {
                 filter.code(data)?;
@@ -297,7 +343,12 @@ impl<'a> WriteState<'a> {
                     }
                 }
             }
-            if compress_and_write_tile(field, data, &mut self.codecs, &mut self.buffer)? {
+            // A matching start only justifies keeping a candidate. The next
+            // column must still pass the full transformed-byte comparison.
+            let offer = same_start && right.first().is_some_and(|next| {
+                matches!(next.filter, Some(CodecDeltaEncode::Offsets)) && field.same_encoder(next)
+            });
+            if compress_and_write_tile(field, data, &mut self.codecs, &mut self.buffer, offer)? {
                 adjacent = Some(data);
             }
         }
@@ -340,6 +391,7 @@ fn compress_and_write_tile(
     bytes: &[u8],
     codecs: &mut Encoders,
     buffer: &mut Vec<u8>,
+    offer: bool,
 ) -> io::Result<bool> {
     // Return true only when field.member belongs to this tile. The next
     // column can then compare against the original transformed slice.
@@ -350,11 +402,18 @@ fn compress_and_write_tile(
     let size = codecs.encode(field, bytes, buffer)?;
     let encoded = &buffer[..size];
     write_member(&mut field.file, &mut field.pos, encoded)?;
-    if size > 256 || !(256..=262144).contains(&bytes.len()) {
+    if !(256..=262144).contains(&bytes.len())
+        || (size > 256 && (!offer || size > 1024 || !field.previous.is_empty()))
+    {
         return Ok(false);
     }
     field.member.clear();
     field.member.extend_from_slice(encoded);
+    if size > 256 {
+        // Adjacent only. Never displace an existing self-cache entry or
+        // retain another uncompressed tile for this larger member.
+        return Ok(true);
+    }
     field.previous.clear();
     field.previous_len = bytes.len();
     if size <= 96 && bytes.len() <= 32768 {

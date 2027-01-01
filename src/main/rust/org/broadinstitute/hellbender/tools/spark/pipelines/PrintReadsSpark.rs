@@ -9,5 +9,5 @@ pub(crate) fn runTool(
     settings: crate::reads_spark_sink::WriteArguments,
 ) -> HtsResult<()> {
     let header = ctx.reads.as_ref().ok_or("Missing reads")?.sharedHeader();
-    ReadsSparkSink::writeReads(ctx, args, header, false, settings)
+    ReadsSparkSink::writeReads(ctx, args, header, false, settings.withBamPartitions())
 }

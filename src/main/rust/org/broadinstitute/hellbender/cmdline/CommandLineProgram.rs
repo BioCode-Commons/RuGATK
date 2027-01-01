@@ -146,8 +146,17 @@ pub(crate) fn runCommandWithSetup<T>(
                 }
             }
             let state = bind(args).inspect_err(|_| usage.print_parse_error_usage())?;
-            let (verbosity, retries) = bindFileOptions(args, fields)
+            let (verbosity, retries) = bindFileOptions(args)
                 .inspect_err(|_| usage.print_parse_error_usage())?;
+            // Required arguments are checked after Barclay resolves plugins.
+            // Binding and explicit clear errors above still show the full help.
+            checkRequiredFileArguments(args, fields).inspect_err(|_| {
+                if matches!(usage, ToolUsage::Embedded(..)) {
+                    usage.print_read_filter_usage(args);
+                } else {
+                    usage.print_parse_error_usage();
+                }
+            })?;
             // instanceMainPostParseArgs applies the validated level to the
             // reader library before checking the temporary directory.
             withBoundVerbosity(verbosity, || {
@@ -168,7 +177,9 @@ pub(crate) fn runCommandWithSetup<T>(
 
 #[cfg(feature = "preview-cloud-tools")]
 pub(crate) fn bindFileArguments(args: &ParsedArguments<'_>, fields: &[Spec<'_>]) -> HtsResult<Option<i32>> {
-    bindFileOptions(args, fields).map(|(_, retries)| retries)
+    let (_, retries) = bindFileOptions(args)?;
+    checkRequiredFileArguments(args, fields)?;
+    Ok(retries)
 }
 
 /// BucketUtils validates the count only after the temporary directory check.
@@ -200,12 +211,13 @@ pub(crate) fn bindGcsMaxRetries(
     )))
 }
 
-fn bindFileOptions(
-    args: &ParsedArguments<'_>,
-    fields: &[Spec<'_>],
-) -> HtsResult<(Option<LogLevel>, Option<i32>)> {
+fn bindFileOptions(args: &ParsedArguments<'_>) -> HtsResult<(Option<LogLevel>, Option<i32>)> {
     let verbosity = bindVerbosity(args.get(names::VERBOSITY_NAME))?;
     let retries = bindGcsMaxRetries(args).map_err(|error| Failure(1, error.message))?;
+    Ok((verbosity, retries))
+}
+
+fn checkRequiredFileArguments(args: &ParsedArguments<'_>, fields: &[Spec<'_>]) -> HtsResult<()> {
     for field in fields.iter().filter(|field| field.required) {
         // An explicit null counts as a supplied scalar, but a required
         // collection cleared by null or an empty list needs another value.
@@ -219,7 +231,7 @@ fn bindFileOptions(
             return Err(Failure(1, format!("Argument {name} was missing: Argument '{name}' is required")));
         }
     }
-    Ok((verbosity, retries))
+    Ok(())
 }
 
 /// CommandLineProgram.instanceMainPostParseArgs checks the explicit temporary

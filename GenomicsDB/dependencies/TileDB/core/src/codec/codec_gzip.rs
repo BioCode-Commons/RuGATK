@@ -135,6 +135,15 @@ impl CodecGzip {
 
     /// Each tile starts with a fresh history. Retain scratch allocations only.
     pub fn do_compress_tile(&mut self, tile: &[u8], out: &mut Vec<u8>) -> io::Result<usize> {
+        self.compress::<false>(tile, out)
+    }
+
+    #[cfg(feature = "fast-deflate")]
+    pub(crate) fn encode_prefix(&mut self, tile: &[u8], out: &mut Vec<u8>) -> io::Result<usize> {
+        self.compress::<true>(tile, out)
+    }
+
+    fn compress<const KEEP: bool>(&mut self, tile: &[u8], out: &mut Vec<u8>) -> io::Result<usize> {
         let len = c_uint::try_from(tile.len()).map_err(|_| invalid("Oversized tile"))?;
         // A read cursor opens one stream for each attribute. Leave zlib's
         // compression history unallocated until this codec actually writes.
@@ -169,8 +178,11 @@ impl CodecGzip {
             }
             let bound = c_uint::try_from(deflateBound(e, len.into()))
                 .map_err(|_| invalid("Oversized compressed tile"))?;
-            out.clear();
-            out.try_reserve(bound as usize).map_err(io::Error::other)?;
+            if !KEEP {
+                out.clear();
+            }
+            out.try_reserve((bound as usize).saturating_sub(out.len()))
+                .map_err(io::Error::other)?;
             e.next_in = tile.as_ptr();
             e.avail_in = len;
             e.next_out = out.as_mut_ptr();
@@ -181,10 +193,14 @@ impl CodecGzip {
             if status != Z_STREAM_END || e.avail_in != 0 || e.avail_out > bound {
                 return Err(invalid("Incomplete TileDB deflate output"));
             }
-            // Z_STREAM_END and avail_out identify the exact prefix written
-            // by zlib. Never initialize or expose the unused bound-sized tail.
+            // The prefix up to written is initialized by zlib. An existing
+            // longer initialized suffix is scratch space for the next encoder.
+            // The public entry point cleared the vector, so it still returns
+            // exactly the compressed bytes. Never expose uninitialized space.
             let written = (bound - e.avail_out) as usize;
-            out.set_len(written);
+            if written > out.len() {
+                out.set_len(written);
+            }
             Ok(written)
         }
     }

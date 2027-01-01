@@ -64,17 +64,28 @@ locus and ambiguous signed-zero medians can return unsupported errors.
 
 ## Compression
 
-The default RuGATK build enables both `fast-deflate` and `fast-inflate`.
-For new imports, `fast-deflate` uses the same libdeflater release as RuHTSJDK
-for selected columns. Fragments smaller than one full tile keep the
-original zlib levels on every stream. The `fast-inflate` option reuses a decoder for each
-column and checks both consumed and produced lengths for each tile.
-The storage-only command above leaves both features off and uses
-the original zlib compression settings. Rewrites retain the settings
-recorded in the source schema.
+New imports in a default build use the RuGATK compact workspace format.
+Use the current RuGATK to read these workspaces. Before opening a compact
+workspace with Java GATK or an older RuGATK, export a compatible copy.
 
-Both modes write independent zlib members. Compressed bytes and physical
-offsets can differ. Compare decoded fields, logical index contents and
-downstream genotypes. Size depends on the input, so compare complete
-workspaces when evaluating compression. For comparisons requiring the
-pinned zlib settings, build the storage crates without `fast-deflate`.
+```sh
+./target/release/gatk GenomicsDBImport \
+    --genomicsdb-update-workspace-path ./compact \
+    --export-compatible-workspace ./compatible
+```
+
+Supply an existing local source directory and a new destination in an
+existing directory on Linux. Close writers first. The exporter leaves
+the source unchanged and rebuilds the data and indexes in the legacy
+format. With `fast-deflate`, it uses the original per-column compression
+levels for each compact fragment's sample count. It rejects linked files,
+an existing destination and a destination inside the source.
+
+The default build enables both `fast-deflate` and `fast-inflate`.
+Each compact tile stores a transform tag, the Adler-32 of its original
+bytes and an independent Zstandard frame with a checksum. Short fragments
+with fewer than one full tile keep the original zlib encoding. Readers
+recognize both formats. Bookkeeping remains gzip compressed.
+The storage-only build above uses the original zlib settings for writes.
+All builds require zlib and Zstandard. These settings affect the internal
+workspace only. BAM, VCF and index formats remain unchanged.

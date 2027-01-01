@@ -10,12 +10,13 @@ Keep the eight executables and the supplied compression library together.
 From the unpacked directory, run `./gatk --version`, `./gatk --list` or
 `./gatk-rs --list`. To use the launcher from another directory, add the
 unpacked directory to `PATH`. No JDK, JAR or source checkout is required.
-The package targets x86-64 GNU/Linux with system zlib. See the runtime
+The package targets x86-64 GNU/Linux with system zlib and Zstandard
+(`libzstd.so.1`, version 1.4.0 or later). See the runtime
 requirements below for individual tools.
 
 ## Build and run
 
-On x86-64 Linux, install stable Rust with support for the 2024 edition, a C toolchain and zlib development files. Run these commands from the repository root.
+On x86-64 Linux, install stable Rust with support for the 2024 edition, a C toolchain, zlib development files and the Zstandard runtime. Run these commands from the repository root.
 
 ```sh
 cargo build --locked --release --bins --lib
@@ -23,7 +24,7 @@ cargo build --locked --release --bins --lib
 ./target/release/gatk-rs --list
 ```
 
-The root Cargo workspace includes both local storage crates and uses one lockfile. The default build enables `standalone`. It includes the Rust launcher, the engine, local workers, native RuPicard commands, Apache bzip2 and the fast [GenomicsDB storage codecs](GenomicsDB/README.md#compression). RuPicard is included as a native source snapshot under `third_party/RuPicard`; its 710-file base comes from commit `8dccd9b704d9469a63f36fe22609107725d3767b`, with local changes for streaming I/O and command compatibility. The obsolete Java launcher and JVM/JAR configuration are excluded; [snapshot provenance](third_party/RuPicard/PROVENANCE.md) records the original foundation and current integration. Cargo pins RuHTSJDK to `8c15614460b134ea4aee0f325e095e571c76f2fc`. Keep the executables together when installing them.
+The root Cargo workspace includes both local storage crates and uses one lockfile. The default build enables `standalone`. It includes the Rust launcher, the engine, local workers, native RuPicard commands, Apache bzip2 and the fast [GenomicsDB storage codecs](GenomicsDB/README.md#compression). RuPicard is included as a native source snapshot under `third_party/RuPicard`; its 710-file base comes from commit `8dccd9b704d9469a63f36fe22609107725d3767b`, with local changes for streaming I/O and command compatibility. The obsolete Java launcher and JVM/JAR configuration are excluded; [snapshot provenance](third_party/RuPicard/PROVENANCE.md) records the original foundation and current integration. Cargo pins RuHTSJDK to `f4ef52a7f3293ed61e0843fcb551f6720d46dd70`. Keep the executables together when installing them.
 
 The compiled `gatk` launcher groups commands by category. `gatk-rs --list` prints plain command names. In a source checkout, `python3 gatk --list` runs `target/release/gatk-rs` relative to the checkout. For a custom Cargo target directory, set `RUGATK_BIN` to the absolute path of the built engine. The compiled launcher works without Python. Some individual commands still run external scripts. Set `RUGATK_BIN` only to select a trusted native `gatk-rs` executable. The launcher's `--dry-run` prints the command and arguments without the environment.
 

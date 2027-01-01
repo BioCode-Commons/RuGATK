@@ -50,6 +50,50 @@ pub(crate) fn isPrintReadsTaggedPath(tool: &str, key: &str) -> bool {
     )
 }
 
+// java.io.File.getAbsolutePath collapses redundant separators on Unix
+// but preserves "." and "..". Only render diagnostics with this spelling.
+// The original path is still passed to the writer, including through symlinks.
+fn transferDiagnosticPath(path: &Path) -> Option<std::path::PathBuf> {
+    #[cfg(unix)]
+    if let Some(raw) = path.to_str() {
+        let mut result = if path.is_absolute() {
+            std::path::PathBuf::from("/")
+        } else {
+            std::env::current_dir().ok()?
+        };
+        for part in raw.split('/').filter(|part| !part.is_empty()) {
+            result.push(part);
+        }
+        return Some(result);
+    }
+    std::path::absolute(path).ok()
+}
+
+// In the Linux C locale, the launcher decodes non-ASCII argument bytes as
+// replacement characters. File.getAbsolutePath() preserves them, but the
+// subsequent GATKPath conversion fails before ReadUtils can open the writer.
+#[cfg(target_os = "linux")]
+fn validateTransferOutput(output: &str) -> HtsResult<()> {
+    let locale = ["LC_ALL", "LC_CTYPE", "LANG"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .find(|value| !value.is_empty());
+    if locale.is_some_and(|value| value != "C" && value != "POSIX") {
+        return Ok(());
+    }
+    let path = Path::new(output);
+    let absolute = transferDiagnosticPath(path);
+    // The ASCII diagnostic stream prints one '?' per unmappable input byte.
+    let display: String = absolute.as_deref().unwrap_or(path)
+        .as_os_str().as_encoded_bytes().iter()
+        .map(|&b| if b.is_ascii() { char::from(b) } else { '?' })
+        .collect();
+    Err(exception(
+        "java.nio.file.InvalidPathException",
+        format_args!("Malformed input or input contains unmappable characters: {display}"),
+    ))
+}
+
 #[cold]
 fn samOpenFailure(tool: &str, path: &Path, err: SAMWriterError) -> Failure {
     use std::{error::Error, io::{Error as IoError, ErrorKind}};
@@ -69,8 +113,12 @@ fn samOpenFailure(tool: &str, path: &Path, err: SAMWriterError) -> Failure {
                     ErrorKind::PermissionDenied => ("AccessDeniedException", ""),
                     _ => { source = cause.source(); continue; }
                 };
+                // ReadUtils uses an absolute output path for TransferReadTags.
+                // Preserve nonexistent components without opening the file a second time.
+                let absolute = if tool == "TransferReadTags" { transferDiagnosticPath(path) } else { None };
+                let diagnostic_path = absolute.as_deref().unwrap_or(path);
                 return exception(err.className(), format_args!(
-                    "{err}\nCaused by: java.nio.file.{class}: {}{reason}", path.display(),
+                    "{err}\nCaused by: java.nio.file.{class}: {}{reason}", diagnostic_path.display(),
                 ));
             }
             source = cause.source();
@@ -722,6 +770,10 @@ pub(crate) fn createSAMWriterWithPaths(
     temp: Option<&Path>,
 ) -> HtsResult<FactorySAMFileWriter<'static>> {
     let output = args.get("output").expect("required output");
+    #[cfg(target_os = "linux")]
+    if tool == "TransferReadTags" && !output.is_ascii() {
+        validateTransferOutput(output)?;
+    }
     // GATKTool.createSAMWriter skips the isCram() check when a reference
     // was supplied. Both paths dereference the output before opening a file.
     if output == "null" && scalarGATKPath(args, "output").is_none() {
@@ -897,7 +949,7 @@ fn createSAMWriterAtPath(
     // ReadUtils.createCommonSAMWriter reports a skipped index before opening
     // the output, including for SAM targets and failed open attempts.
     if requested && !coordinate && args.get("verbosity") != Some("ERROR") {
-        let absolute = if transfer { std::path::absolute(path).ok() } else { None };
+        let absolute = if transfer { transferDiagnosticPath(path) } else { None };
         crate::gatk_annotation_plugin_native::warning("ReadUtils", format_args!(
             "Skipping index file creation for: {}. Index file creation requires reads in coordinate sorted order.",
             absolute.as_deref().unwrap_or(path).display()

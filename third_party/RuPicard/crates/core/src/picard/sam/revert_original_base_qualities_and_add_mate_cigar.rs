@@ -127,6 +127,13 @@ impl RevertOriginalBaseQualitiesAndAddMateCigar {
                 } else {
                     fix_mates(items, true, false, |rec| Ok(writer.addAlignment(rec)?))
                 }
+            })
+            .map_err(|err| {
+                use ruhtsjdk::htsjdk::samtools::SamPairError;
+                match err.downcast_ref::<SamPairError>() {
+                    Some(SamPairError::Sam(cause)) => cause.toString().into(),
+                    _ => err,
+                }
             })?;
         writer.close()?;
         if self.log {

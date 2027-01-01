@@ -278,7 +278,9 @@ impl ImportPlan {
             return finish_batch(&self.path, self.begin, self.end, base, rows);
         }
         let mut fragment = FragmentWriter::create(&directory, &self.schema)?;
-        #[cfg(feature = "fast-deflate")]
+        #[cfg(all(feature = "fast-deflate", feature = "fast-inflate"))]
+        fragment.enable_compact()?;
+        #[cfg(all(feature = "fast-deflate", not(feature = "fast-inflate")))]
         fragment.enable_fast_deflate(rows)?;
         if let Some(layout) = &self.projection {
             let mut batch = ProjectedCellWriter::new(&self.schema)?;

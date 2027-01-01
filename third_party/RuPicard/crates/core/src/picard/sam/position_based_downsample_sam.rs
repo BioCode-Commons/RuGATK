@@ -7,9 +7,9 @@ use crate::{
 };
 use ruhtsjdk::htsjdk::samtools::{
     SAMRecord, SamReader, SamReaderError, SamReaderFactoryError,
-    util::{Histogram, IOUtil},
+    util::{Histogram, IOUtil, Log},
 };
-use rupicard_jdk::java::lang::math;
+use rupicard_jdk::java::{lang::math, util::formatter::DoubleFormat};
 use std::collections::BTreeMap;
 
 const PROGRAM: &str = "PositionBasedDownsampleSam";
@@ -75,19 +75,25 @@ impl<'a> PositionBasedDownsampleSam<'a> {
         self.outputSamRecords(input, output, io, version)
             .map_err(read_failure)?;
         let finalP = self.kept as f64 / self.total as f64;
+        let number = |pattern, value| {
+            DoubleFormat::parse(pattern)
+                .and_then(|format| format.format(value))
+                .expect("fixed floating-point format")
+        };
         if (finalP - self.FRACTION).abs() / (finalP.min(self.FRACTION) + 1e-10) > 0.2
             && self.verbosity != "ERROR"
         {
-            eprintln!(
-                "WARNING\t{PROGRAM}\tRequested FRACTION={}, observed rate {finalP}.",
-                self.FRACTION
-            );
+            Log::getInstance(PROGRAM).warn([format!(
+                "You've requested FRACTION={}, the resulting downsampling resulted in a rate of {}.",
+                number("%g", self.FRACTION),
+                number("%f", finalP)
+            )]);
         }
         if matches!(self.verbosity, "INFO" | "DEBUG") {
-            eprintln!(
-                "INFO\t{PROGRAM}\tFinished! Kept {} out of {} reads (P={finalP}).",
-                self.kept, self.total
-            );
+            Log::getInstance(PROGRAM).info([format!(
+                "Finished! Kept {} out of {} reads (P={}).",
+                self.kept, self.total, number("%g", finalP)
+            )]);
         }
         Ok(0)
     }

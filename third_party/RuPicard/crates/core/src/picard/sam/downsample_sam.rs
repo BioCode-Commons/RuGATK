@@ -75,11 +75,14 @@ impl DownsampleSam<'_> {
         DownsampleReference(path)
     }
     pub fn customCommandLineValidation(&self) -> NativeResult<()> {
+        Self::validate_probability(self.probability)
+    }
+    pub fn validate_probability(value: f64) -> NativeResult<()> {
         // The separate comparisons preserve Picard's handling of NaN.
-        if self.probability < 0.0 || self.probability > 1.0 {
+        if value < 0.0 || value > 1.0 {
             return Err(format!(
                 "Downsampling requires 0<=PROBABILITY<=1. Found invalid value: {}",
-                self.probability
+                crate::picard::cmdline::command_line_program::native_double_text(value)
             )
             .into());
         }
@@ -93,7 +96,26 @@ impl DownsampleSam<'_> {
     ) -> NativeResult<()> {
         let strategy = DownsamplingStrategy::valueOf(self.strategy)?;
         self.customCommandLineValidation()?;
-        io.check_conversion(input, output)?;
+        io.check_conversion(input, output).map_err(|err| {
+            use ruhtsjdk::htsjdk::samtools::util::IOUtilError;
+            match err.downcast_ref::<IOUtilError>() {
+                Some(cause) if cause.className() == "htsjdk.samtools.SAMException" => {
+                    format!("{}: {}", cause.className(), cause.getMessage()).into()
+                }
+                _ => err,
+            }
+        })?;
+        // Picard warns only once both paths have passed their I/O checks.
+        use ruhtsjdk::htsjdk::samtools::util::Log;
+        if self.probability == 1.0 {
+            Log::getInstance("DownsampleSam").warn([
+                "Running DownsampleSam with PROBABILITY=1! This will likely just recreate the input file.",
+            ]);
+        } else if self.probability == 0.0 {
+            Log::getInstance("DownsampleSam").warn([
+                "Running DownsampleSam with PROBABILITY=0! This will create an empty file.",
+            ]);
+        }
         let mut reader = io.reader(input)?;
         let mut header = reader
             .getFileHeader()

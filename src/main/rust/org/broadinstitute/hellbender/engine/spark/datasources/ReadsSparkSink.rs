@@ -5,6 +5,8 @@ use crate::{
     failure::{Failure, HtsResult},
     gatk_spark_tool::{bamPartitionSplitSize, GATKSparkTool},
     headerless_sam_record_coordinate_comparator::HeaderlessSAMRecordCoordinateComparator,
+    read_walker_native::read_filter::ReadFilter,
+    reads_spark_source::{IndexedBamSplits, ReadsSparkSource},
     reads_write_format::ReadsWriteFormat,
     spark_utils::sortUsingPartitionedElementsAsKeys,
     variant_walker::native::user,
@@ -70,6 +72,7 @@ pub(crate) struct WriteArguments {
     useJdkDeflater: bool,
     granularity: i64,
     reducers: i32,
+    useBamPartitions: bool,
     pub(crate) precedingRdds: u32,
 }
 
@@ -81,6 +84,12 @@ pub(crate) struct PreparedReadSource {
     pub(crate) reducers: usize,
 }
 impl WriteArguments {
+    // Only tools handing us the original read stream can use its file offsets.
+    pub(crate) fn withBamPartitions(mut self) -> Self {
+        self.useBamPartitions = true;
+        self
+    }
+
     pub(crate) fn getRecommendedNumReducers(&self, length: u64) -> usize {
         if self.reducers == 0 {
             1 + (length / (10 * 1024 * 1024)) as usize
@@ -124,11 +133,71 @@ pub(crate) fn validateArguments(args: &ParsedArguments) -> HtsResult<WriteArgume
         useJdkDeflater: false,
         reducers,
         granularity: splittingIndexGranularity(args)?,
+        useBamPartitions: false,
         precedingRdds: 0,
     })
 }
 
+struct BamPartitions {
+    split: u64,
+    count: usize,
+    length: u64,
+    index: Option<PathBuf>,
+}
+
+impl BamPartitions {
+    fn visit(
+        self,
+        ctx: GATKSparkTool,
+        mut accept: impl FnMut(usize, SAMRecord) -> HtsResult<()>,
+    ) -> HtsResult<()> {
+        let mut reads = ctx.reads.ok_or("Missing reads")?;
+        reads.includeFileSource()?;
+        let mut index = self.index.as_deref()
+            .map(|path| IndexedBamSplits::open(path, self.length, self.split, self.count))
+            .transpose()?;
+        let mut owner = |read: &SAMRecord| match index.as_mut() {
+            Some(index) => index.partition(read),
+            None => ReadsSparkSource::bamPartitionIndex(read, self.split, self.count),
+        };
+        let mut previous = 0;
+        let mut publish = |partition: usize, mut read: SAMRecord| {
+            if partition < previous || partition >= self.count {
+                return Err(Failure(69, "Non-monotonic BAM split order.".into()));
+            }
+            previous = partition;
+            // Virtual offsets identify the input split only. The output
+            // writer creates new spans relative to each fragment.
+            read.setFileSource(None);
+            accept(partition, read)
+        };
+        let Some(mut groups) = reads.fixPartitionsIfQueryGrouped() else {
+            return reads.forEachOwnedRead(
+                ctx.filters, ctx.intervals.as_deref(), ctx.unmapped,
+                |read| publish(owner(&read)?, read),
+            );
+        };
+        // Disq moves a leading read-name group before GATK applies its
+        // filters, even if the first read in the group is later removed.
+        let mut transform = reads.transform.take();
+        let header = reads.sharedHeader();
+        let mut filters = ctx.filters;
+        let mut filter = ReadFilter::fromList(&mut filters, header.getSequenceDictionary())?;
+        reads.forEachOwnedRead(Vec::new(), ctx.intervals.as_deref(), ctx.unmapped, |mut read| {
+            let p = groups.putReadsWithTheSameNameInTheSamePartition(owner(&read)?, read.getReadName());
+            if !filter.test(&read)? {
+                return Ok(());
+            }
+            if let Some(map) = transform.as_mut() {
+                map(&mut read)?;
+            }
+            publish(p, read)
+        })
+    }
+}
+
 struct Partitions<'a> {
+    physical: Option<BamPartitions>,
     input: Option<GATKSparkTool<'a>>,
     sorted: std::vec::IntoIter<SAMRecord>,
     sizes: std::vec::IntoIter<usize>,
@@ -150,6 +219,40 @@ enum Input<'a> {
     ),
 }
 impl Partitions<'_> {
+    fn forEachPartition(
+        &mut self,
+        mut write: impl FnMut(usize, &mut Self) -> HtsResult<()>,
+    ) -> HtsResult<()> {
+        let Some(physical) = self.physical.take() else {
+            for i in 0..self.sizes.len() {
+                write(i, self)?;
+            }
+            return Ok(());
+        };
+        // Keep at most one input split for PrintReadsSpark. Empty splits
+        // still produce a fragment, including those skipped by a sparse SBI.
+        let count = physical.count;
+        let ctx = self.input.take().ok_or("Missing reads")?;
+        let mut current = 0;
+        let mut batch = Vec::new();
+        let mut drain = |end: usize, batch: &mut Vec<SAMRecord>| -> HtsResult<()> {
+            while current < end {
+                self.sizes = vec![batch.len()].into_iter();
+                self.sorted = std::mem::take(batch).into_iter();
+                write(current, self)?;
+                current += 1;
+            }
+            Ok(())
+        };
+        physical.visit(ctx, |partition, read| {
+            drain(partition, &mut batch)?;
+            batch.push(read);
+            Ok(())
+        })?;
+        drain(count, &mut batch)
+    }
+
+
     fn nextPartition(
         &mut self,
         header: &Arc<SAMFileHeader>,
@@ -224,15 +327,17 @@ impl ReadsSparkSink {
         reducers: usize,
         hasSbi: bool,
         precedingRdds: u32,
+        physical: Option<BamPartitions>,
     ) -> HtsResult<Partitions<'a>> {
         if !sort {
             return Ok(Partitions {
+                physical,
                 input: Some(ctx),
                 sorted: Vec::new().into_iter(),
                 sizes: vec![0].into_iter(),
             });
         }
-        let reads = ctx.reads.ok_or("Missing reads")?;
+        let reads = ctx.reads.as_ref().ok_or("Missing reads")?;
         // The RangePartitioner seed uses the key RDD id, allocated by the
         // original GATK 4.7.0.0 standalone Spark/Disq BAM pipeline. An SBI
         // skips the two BGZF discovery RDDs. Grouped inputs add four RDDs
@@ -244,17 +349,26 @@ impl ReadsSparkSink {
             + u32::from(reads.transform.is_some())
             + precedingRdds;
         let mut records = Vec::new();
-        reads.forEachOwnedRead(
-            ctx.filters,
-            ctx.intervals.as_deref(),
-            ctx.unmapped,
-            |read| {
+        let sizes = if let Some(plan) = physical {
+            let mut inputSizes = vec![0; plan.count];
+            plan.visit(ctx, |owner, read| {
+                inputSizes[owner] += 1;
                 records.push(read);
                 Ok(())
-            },
-        )?;
-        let sizes = Self::sortSamRecordsToMatchHeader(&mut records, header, reducers, rddId)?;
+            })?;
+            Self::sortPartitionedReads(&mut records, &inputSizes, header, reducers, rddId)?
+        } else {
+            ctx.reads.ok_or("Missing reads")?.forEachOwnedRead(
+                ctx.filters, ctx.intervals.as_deref(), ctx.unmapped,
+                |read| {
+                    records.push(read);
+                    Ok(())
+                },
+            )?;
+            Self::sortSamRecordsToMatchHeader(&mut records, header, reducers, rddId)?
+        };
         Ok(Partitions {
+            physical: None,
             input: None,
             sorted: records.into_iter(),
             sizes: sizes.into_iter(),
@@ -267,7 +381,7 @@ impl ReadsSparkSink {
         header: Arc<SAMFileHeader>,
         path: &Path,
     ) -> HtsResult<()> {
-        for i in 0..reads.sizes.len() {
+        reads.forEachPartition(|i, reads| {
             let part = path.join(format!("part-r-{i:05}.bam"));
             let mut stream = BlockCompressedOutputStream::new(
                 permissions.createNew(&part).map_err(user)?,
@@ -296,8 +410,8 @@ impl ReadsSparkSink {
                 let _ = fs::remove_file(&part);
                 return Err(err);
             }
-            stream.close().map_err(internal)?;
-        }
+            stream.close().map_err(internal)
+        })?;
         permissions.createNew(path.join("_SUCCESS")).map_err(user)?;
         Ok(())
     }
@@ -308,11 +422,11 @@ impl ReadsSparkSink {
         SAMTextHeaderCodec::new()
             .encodeWithVersion(&mut output, &header, true)
             .map_err(internal)?;
-        for _ in 0..reads.sizes.len() {
+        reads.forEachPartition(|_, reads| {
             reads.nextPartition(&header, |read| {
                 writeln!(output, "{}", read.getSAMString().map_err(internal)?).map_err(internal)
-            })?;
-        }
+            })
+        })?;
         output.flush().map_err(internal)
     }
 
@@ -355,7 +469,7 @@ impl ReadsSparkSink {
             .map(|out| SBIIndexMerger::new(out, length))
             .transpose()
             .map_err(internal)?;
-        for _ in 0..reads.sizes.len() {
+        reads.forEachPartition(|_, reads| {
             let mut baiFragment = Vec::new();
             let mut sbiFragment = Vec::new();
             let mut writer = BAMStreamWriter::new(
@@ -388,7 +502,8 @@ impl ReadsSparkSink {
                     .map_err(internal)?;
             }
             length = next;
-        }
+            Ok(())
+        })?;
         file.write_all(&BlockCompressedStreamConstants::EMPTY_GZIP_BLOCK)
             .map_err(internal)?;
         length += BlockCompressedStreamConstants::EMPTY_GZIP_BLOCK.len() as i64;
@@ -520,18 +635,11 @@ impl ReadsSparkSink {
             ));
         }
         let split = bamPartitionSplitSize(args)?;
-        let limit = if args.get("use-nio") == Some("true") {
-            if split > 0 {
-                split as u64
-            } else {
-                128 << 20
-            }
-        } else if split > 0 {
-            (split as u64).min(32 << 20)
-        } else {
-            32 << 20
-        };
-        if prepared.is_none() && length > limit && !matches!(&source, Input::LazyPartitions(_) | Input::Repartitioned(..)) {
+        let (limit, count) = ReadsSparkSource::bamPartitionLayout(
+            length, split, args.get("use-nio") == Some("true"),
+        );
+        let partitioned = settings.useBamPartitions && input.as_ref().is_some_and(|i| i.isBam());
+        if !partitioned && prepared.is_none() && length > limit && !matches!(&source, Input::LazyPartitions(_) | Input::Repartitioned(..)) {
             return Err(Failure(
                 69,
                 "Local Spark read output requires one input partition.".into(),
@@ -562,24 +670,35 @@ impl ReadsSparkSink {
                         return Err(Failure(3, "Invalid local Spark partition size.".into()));
                     }
                     Partitions {
+                        physical: None,
                         input: None,
                         sizes: sizes.into_iter(),
                         sorted: records.into_iter(),
                     }
                 }
                 Input::Repartitioned(records, sizes) | Input::Prepared(records, sizes) => Partitions {
+                    physical: None,
                     input: None,
                     sizes: sizes.into_iter(),
                     sorted: records.into_iter(),
                 },
-                Input::Original(ctx) => Self::records(
-                    ctx,
-                    &header,
-                    sort,
-                    reducers,
-                    sort && reducers > 1 && inputPath.is_some_and(|path|suffix(path, ".sbi").is_file()),
-                    settings.precedingRdds,
-                )?,
+                Input::Original(ctx) => {
+                    let multiple = partitioned && count > 1;
+                    let index = if multiple || sort && reducers > 1 {
+                        inputPath.map(|p| suffix(p, ".sbi")).filter(|p| p.is_file())
+                    } else {
+                        None
+                    };
+                    Self::records(
+                        ctx,
+                        &header,
+                        sort,
+                        reducers,
+                        index.is_some(),
+                        settings.precedingRdds,
+                        multiple.then_some(BamPartitions { split: limit, count, length, index }),
+                    )?
+                }
             })
         };
         let (ready, deferred) = if duringWrite {

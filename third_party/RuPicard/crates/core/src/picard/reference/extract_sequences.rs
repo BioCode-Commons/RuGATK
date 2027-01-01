@@ -22,7 +22,20 @@ impl ExtractSequences {
         check_files(&[input, fasta], Some(output))?;
         let list = IntervalList::fromFile(input)?;
         let mut reference = ReferenceSequenceFileFactory::getReferenceSequenceFile(fasta)?;
-        crate::picard::util::sequence_dictionary_utils::SequenceDictionaryUtils::assertSequenceDictionariesEqual(list.getHeader().getSequenceDictionary().into(),input,reference.getSequenceDictionary(),fasta)?;
+        if let Err(cause) = SequenceUtil::assertSequenceDictionariesEqual(
+            list.getHeader().getSequenceDictionary(),
+            reference.getSequenceDictionary(),
+        ) {
+            // File.getAbsolutePath keeps dot components. Only format the paths
+            // on failure, without opening or resolving either file again.
+            use rupicard_jdk::java::io::file::absolute;
+            let intervals = absolute(std::path::Path::new(input))?;
+            let reference = absolute(std::path::Path::new(fasta))?;
+            return Err(format!(
+                "picard.PicardException: Sequence dictionary for ({intervals}) does not match sequence dictionary for ({reference})\nCaused by: {}: {}",
+                cause.className(), cause.getMessage(),
+            ).into());
+        }
         let mut writer = IOUtil::openFileForBufferedWriting(output)?;
         for interval in list.iterator() {
             let mut seq = reference

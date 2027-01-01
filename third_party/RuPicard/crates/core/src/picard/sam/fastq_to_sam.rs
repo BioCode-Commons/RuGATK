@@ -484,14 +484,15 @@ impl FastqToSam<'_> {
     ) -> NativeResult<i32> {
         let mut count = 0_i32;
         let (mut reuse1, mut reuse2) = (None, None);
+        let forward = matches!(self.quality, Some(Quality::Standard))
+            && self.min == 0 && self.max == SAMUtils::MAX_PHRED_SCORE;
         while reader1.hasNext() && reader2.hasNext() {
             if let Output::Unsorted(out) = writer {
-                if matches!(self.quality, Some(Quality::Standard)) && self.min == 0
-                    && self.max == SAMUtils::MAX_PHRED_SCORE
-                {
+                if forward {
                     let n = Reader::visitBufferedPairs(reader1, reader2, |a, b| -> NativeResult<bool> {
+                        // SequenceUtil already strips all trailing /1 and /2 tokens.
                         let name = SequenceUtil::getSamReadNameFromFastqHeader(a[0]);
-                        if name.is_empty() || name.ends_with("/1") || name.ends_with("/2")
+                        if name.is_empty()
                             || name != SequenceUtil::getSamReadNameFromFastqHeader(b[0])
                             || !Self::canForward(a[1], a[2]) || !Self::canForward(b[1], b[2])
                         {

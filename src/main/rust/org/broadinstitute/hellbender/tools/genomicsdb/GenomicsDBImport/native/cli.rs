@@ -53,6 +53,7 @@ pub fn run(args: &JointArguments) -> HtsResult<()> {
     args.require_supported(&[
         "genomicsdb-workspace-path",
         "genomicsdb-update-workspace-path",
+        "export-compatible-workspace",
         "output-interval-list-to-file",
         "genomicsdb-vcf-buffer-size",
         "genomicsdb-segment-size",
@@ -84,6 +85,21 @@ pub fn run(args: &JointArguments) -> HtsResult<()> {
         "tmp-dir",
     ])
     .map_err(|e| Failure(e.exit_code(), e.to_string()))?;
+
+    if let Some(destination) = args.get("export-compatible-workspace") {
+        let source = args.get("genomicsdb-update-workspace-path")
+            .ok_or_else(|| input_error("Missing source workspace"))?;
+        if source.contains(':') || destination.contains(':') {
+            return Err(unsupported("URI paths"));
+        }
+        let temp = crate::command_line_program_native::checkedTempPath(args.get("tmp-dir"))?;
+        check_genomicsdb_tmp(temp.as_deref())?;
+        rugatk_genomicsdb::genomicsdb::variant_storage_manager::export_compatible_workspace(
+            Path::new(source), Path::new(destination),
+        ).map_err(input_error)?;
+        println!("Tool returned:\ntrue");
+        return Ok(());
+    }
 
     // Export and incremental import share --genomicsdb-update-workspace-path.
     // Never route an update through the new-workspace importer.

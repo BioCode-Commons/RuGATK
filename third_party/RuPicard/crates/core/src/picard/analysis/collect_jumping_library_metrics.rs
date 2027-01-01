@@ -86,7 +86,10 @@ impl CollectJumpingLibraryMetrics<'_> {
             }
             for item in reader.iterator()? {
                 let r = item?;
-                if !r.getFirstOfPairFlag()? {
+                if !r
+                    .getFirstOfPairFlag()
+                    .map_err(|e| format!("{}: {}", e.className(), e.getMessage()))?
+                {
                     continue;
                 }
                 if r.getReadUnmappedFlag() {
@@ -166,7 +169,10 @@ impl CollectJumpingLibraryMetrics<'_> {
                     break;
                 }
                 let r = item?;
-                if !r.getFirstOfPairFlag()? {
+                if !r
+                    .getFirstOfPairFlag()
+                    .map_err(|e| format!("{}: {}", e.className(), e.getMessage()))?
+                {
                     continue;
                 }
                 if r.getReadUnmappedFlag()

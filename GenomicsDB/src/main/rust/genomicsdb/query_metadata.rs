@@ -469,9 +469,15 @@ pub(super) fn check_column_bounds(
     Ok(())
 }
 
+/// Count and validate the shared row mapping once for local export.
+pub(super) fn export_sample_count(workspace: &Path) -> io::Result<usize> {
+    let mapping = read_mapping(&workspace.join("callset.json"))?;
+    Ok(parse_callsets(&mapping)?.len())
+}
+
 /// Every batch of a fresh import writes one cumulative row bound,
 /// including batches without any cells. UUID order is immaterial.
-fn check_row_range(dir: &Path, samples: usize) -> io::Result<Vec<usize>> {
+pub(super) fn check_row_range(dir: &Path, samples: usize) -> io::Result<Vec<usize>> {
     let mut ends = Vec::new();
     for file in fs::read_dir(dir.join("genomicsdb_meta_dir"))? {
         let file = file?;

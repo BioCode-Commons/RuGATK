@@ -245,7 +245,10 @@ impl Inputs<'_> {
         let (contig, start, end) = &self.intervals[rank as usize];
         let mut readers=entries.iter().map(|(sample,path)|{
             let index=self.indices.get(sample);
-            let result = VCFStreamReader::open(Path::new(path), index.map(Path::new));
+            // This reader belongs to exactly one partition and one contig.
+            let result = VCFStreamReader::openForChromosome(
+                Path::new(path), index.map(Path::new), contig,
+            );
             result.map_err(|e| {
                 // Preserve the Tribble cause. Re-checking index paths here can
                 // misclassify malformed data and races with file creation.

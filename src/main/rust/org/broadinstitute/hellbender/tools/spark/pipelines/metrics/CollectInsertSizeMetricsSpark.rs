@@ -17,6 +17,7 @@ pub(crate) fn runTool(
     mut ctx: GATKSparkTool,
     args: &ParsedArguments,
     inputArgs: InsertSizeMetricsArgumentCollection,
+    limit: Option<u64>,
 ) -> HtsResult<()> {
     crate::read_walker_native::Filter::combineInsertSizeFilters(&mut ctx.filters);
     metrics_collector_spark_tool::runTool::<InsertSizeMetricsCollectorSpark>(
@@ -24,6 +25,7 @@ pub(crate) fn runTool(
         ctx,
         args,
         inputArgs,
+        limit,
         &[
             ("histogram-plot-file", None),
             ("histogram-plot-deviations-tolerance", Some("10.0")),

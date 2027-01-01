@@ -1,9 +1,8 @@
 use super::abstract_alignment_merger::AbstractAlignmentMerger;
-use crate::helpers::hts_records::{self as hts, AlignmentIo, OnInputError};
+use crate::helpers::hts_records::{self as hts, AlignmentIo, OnInputError, null_log_error};
 use crate::picard::cmdline::command_line_program::{Clp, NativeResult, Program};
 use ruhtsjdk::htsjdk::samtools::SamReader;
 use rupicard_boundary::channel::{Fault, Transport};
-use rupicard_jdk::java::lang::throwable::JavaException;
 const CLASS: &str = "picard.sam.CleanSam";
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CleanSam;
@@ -34,7 +33,7 @@ impl CleanSam {
         let mut reader = config.reader(input)?;
         let header = reader.getSharedFileHeader().ok_or("Missing SAM header")?;
         if NULL_LOG {
-            check_null_log_output(output)?;
+            hts::check_null_log_output(output)?;
         }
         if config.policy == "SILENT"
             && input.ends_with(".bam")
@@ -75,34 +74,6 @@ impl<T: Transport> Program<T> for CleanSam {
             .map(|_| 0)
             .map_err(|e| Fault::InvalidInput(e.to_string()))
     }
-}
-
-fn null_log_error() -> JavaException {
-    const MESSAGE: &str = concat!(
-        r#"Cannot invoke "htsjdk.samtools.util.Log$LogLevel.ordinal()" because "#,
-        r#""htsjdk.samtools.util.Log.globalLogLevel" is null"#,
-    );
-    JavaException {
-        class: "java.lang.NullPointerException",
-        message: Some(MESSAGE.into()),
-    }
-}
-
-fn check_null_log_output(output: &str) -> NativeResult<()> {
-    // The BAM writer opens/truncates the destination before the block stream
-    // logs. check_conversion has already protected input/reference aliases.
-    if output.ends_with(".bam") {
-        std::fs::File::create(output)?;
-        return Err(null_log_error().into());
-    }
-    // A SAM writer does not log merely because a destination or MD5 already
-    // exists. Its ordinary writer owns overwrites, sidecars and close errors.
-    // Unknown extensions warn before opening their fallback BAM writer.
-    if !output.ends_with(".sam") {
-        return Err(null_log_error().into());
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]

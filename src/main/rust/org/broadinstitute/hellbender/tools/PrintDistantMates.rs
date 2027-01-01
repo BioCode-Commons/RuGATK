@@ -3,7 +3,7 @@
 use crate::{
     failure::{Failure, HtsResult},
     queryname_sam::{
-        createSAMWriter, exception, openAligned, reader_error, run_cli, sam_error, writer_error,
+        createSAMWriter, exception, openAligned, reader_error, sam_error, writer_error,
     },
     read_walker_native::{mapped, setReadTraversalBounds, Filter},
 };
@@ -192,14 +192,15 @@ struct ReadFilter<'a> {
     inverted: bool,
     rejected: u64,
 }
+const DEFAULT: &[&str] = &[
+    "WellformedReadFilter",
+    "PairedReadFilter",
+    "PrimaryLineReadFilter",
+    "NotDuplicateReadFilter",
+    "MateDistantReadFilter",
+];
+
 fn getDefaultReadFilters<'a>(args: &'a ParsedArguments<'_>) -> HtsResult<Vec<ReadFilter<'a>>> {
-    const DEFAULT: &[&str] = &[
-        "WellformedReadFilter",
-        "PairedReadFilter",
-        "PrimaryLineReadFilter",
-        "NotDuplicateReadFilter",
-        "MateDistantReadFilter",
-    ];
     use crate::read_walker_native::filter_options::native::{validateAndResolvePlugins, warning};
     let mut distance = 1000;
     let (mut min, mut max) = (10, i32::MAX);
@@ -365,5 +366,8 @@ fn execute(args: &ParsedArguments<'_>) -> HtsResult<()> {
     reader.close().map_err(reader_error)
 }
 pub fn run_cli_os(args: &[impl AsRef<OsStr>]) -> ExitCode {
-    run_cli(args, OPTIONS, execute)
+    crate::read_walker_native::sam::run_writer_cli(
+        "PrintDistantMates", args, OPTIONS.to_vec(), DEFAULT,
+        |args| getDefaultReadFilters(args).map(|_| ()), execute,
+    )
 }

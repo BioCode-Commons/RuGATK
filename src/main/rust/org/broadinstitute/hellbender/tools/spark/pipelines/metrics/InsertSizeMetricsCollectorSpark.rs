@@ -3,7 +3,7 @@ use crate::{
     failure::{Failure, HtsResult},
     insert_size_metrics_argument_collection::InsertSizeMetricsArgumentCollection,
     insert_size_metrics_collector::InsertSizeMetricsCollector,
-    metrics_collector_spark::MetricsCollectorSpark,
+    metrics_collector_spark::{MetricsCollectorSpark, TaskResults},
 };
 use ruhtsjdk::htsjdk::samtools::{
     metrics::{MetricsFile, StringHeader},
@@ -38,8 +38,20 @@ impl<'a> MetricsCollectorSpark for InsertSizeMetricsCollectorSpark<'a> {
     }
 
     fn acceptRecord(&mut self, read: &SAMRecord) -> HtsResult<()> {
+        self.acceptRecordWithResults(read, None)
+    }
+
+    fn acceptRecordWithResults(
+        &mut self,
+        read: &SAMRecord,
+        results: Option<&mut TaskResults>,
+    ) -> HtsResult<()> {
         self.empty = false;
-        self.collector.acceptRecord(read)
+        let args = self.collector.acceptRecord(read)?;
+        if let Some(results) = results {
+            results.observe(read, &args)?;
+        }
+        Ok(())
     }
 
     fn saveMetrics(mut self, inputBaseName: &str) -> HtsResult<()> {

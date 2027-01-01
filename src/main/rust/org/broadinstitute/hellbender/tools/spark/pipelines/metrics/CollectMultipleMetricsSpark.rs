@@ -129,10 +129,14 @@ fn acceptInsert(
 }
 
 pub(crate) fn runTool(
-    ctx: GATKSparkTool,
+    mut ctx: GATKSparkTool,
     args: &ParsedArguments,
     selection: Selection,
+    limit: Option<u64>,
 ) -> HtsResult<()> {
+    let mut results = crate::metrics_collector_spark::TaskResults::prepare(
+        limit, &mut ctx, args, selection.collectors.contains(&CollectInsertSizeMetrics), true,
+    )?;
     let reads = ctx.reads.ok_or_else(||Failure(3,
         "java.lang.NullPointerException: Cannot invoke \"java.util.LinkedHashMap.keySet()\" because \"this.readInputs\" is null".into()))?;
     let header = reads.getHeader();
@@ -207,7 +211,9 @@ pub(crate) fn runTool(
             for state in &mut collectors {
                 let result = match state {
                     Ok(Collector::Quality(q)) => q.acceptRecord(read),
-                    Ok(Collector::Insert(i)) if selected == Some(true) => i.acceptRecord(read),
+                    Ok(Collector::Insert(i)) if selected == Some(true) => {
+                        i.acceptRecordWithResults(read, results.as_mut())
+                    }
                     _ => continue,
                 };
                 if let Err(e) = result {
@@ -218,7 +224,11 @@ pub(crate) fn runTool(
         })?;
     }
     for state in collectors {
-        match state? {
+        let collector = state?;
+        if let Some(result) = results.as_ref() {
+            result.check(matches!(&collector, Collector::Insert(_)))?;
+        }
+        match collector {
             Collector::Insert(i) => i.saveMetrics(input)?,
             Collector::Quality(q) => q.saveMetricsCopies(qualityCopies)?,
         }

@@ -45,7 +45,7 @@ pub(crate) fn printVersionInfo() {
 #[derive(Clone, Copy)]
 pub(crate) enum ToolUsage {
     LocalAssembler,
-    SparkExample(&'static str, &'static str),
+    Embedded(&'static str, &'static str),
     GermlineCNV(&'static str),
     CheckReferenceCompatibility,
     CompareReferences,
@@ -133,9 +133,13 @@ impl ToolUsage {
         "/src/main/resources/org/broadinstitute/hellbender/tools/copynumber/PostprocessGermlineCNVCalls.usage.txt"
     )));
 
+    pub(crate) fn from_pages(name: &str) -> Option<Self> {
+        Some(Self::Embedded(page(name, false)?, page(name, true)?))
+    }
+
     pub(crate) fn text(self) -> &'static str {
         match self {
-            Self::SparkExample(standard, _) => standard,
+            Self::Embedded(standard, _) => standard,
             Self::GermlineCNV(text) => text,
             Self::LocalAssembler => page("LocalAssembler", false).expect("embedded usage"),
             Self::GroundTruthReadsBuilder => include_str!(concat!(
@@ -470,8 +474,8 @@ impl ToolUsage {
         }
     }
 
-    /// After plugin resolution, neither header command has an active read
-    /// filter with conditional arguments.
+    /// After plugin resolution these commands have no active read filter
+    /// with conditional arguments when a required argument is missing.
     #[cold]
     pub(crate) fn print_header_argument_error_usage(self, class: &str) {
         if class.ends_with("$MissingArgument") {
@@ -498,9 +502,28 @@ impl ToolUsage {
     }
 
     #[cold]
-    fn print_read_filter_usage(
+    pub(crate) fn print_read_filter_usage(
         self,
         args: &rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments<'_>,
+    ) {
+        use crate::gatk_read_filter_argument_collection::GATKReadFilterArgumentCollection;
+        let defaults: &[&str] = match self {
+            #[cfg(all(feature = "bwa-index", feature = "gkl-bgzf", target_os = "linux", target_arch = "x86_64"))]
+            Self::FilterAlignmentArtifacts if !args.getDisableToolDefaultReadFilters() => {
+                crate::filter_alignment_artifacts::getDefaultReadFilters()
+            }
+            _ => &[],
+        };
+        self.print_filter_usage(args, |name| {
+            defaults.contains(&name) && !args.getUserDisabledReadFilterNames().iter().any(|item| item == name)
+        });
+    }
+
+    #[cold]
+    pub(crate) fn print_filter_usage(
+        self,
+        args: &rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments<'_>,
+        include_default: impl Fn(&str) -> bool,
     ) {
         use crate::gatk_read_filter_argument_collection::GATKReadFilterArgumentCollection;
         let page = self.current_text();
@@ -510,21 +533,10 @@ impl ToolUsage {
         };
         let enabled = args.getUserEnabledReadFilterNames();
         let inverted = args.getUserEnabledInvertedReadFilterNames();
-        let defaults: &[&str] = match self {
-            #[cfg(all(feature = "bwa-index", feature = "gkl-bgzf", target_os = "linux", target_arch = "x86_64"))]
-            Self::FilterAlignmentArtifacts if !args.getDisableToolDefaultReadFilters() => {
-                crate::filter_alignment_artifacts::getDefaultReadFilters()
-            }
-            _ => &[],
-        };
-        if enabled.is_empty() && inverted.is_empty() && defaults.is_empty() {
-            eprintln!("{common}");
-            return;
-        }
         let mut text = common.to_owned();
         Self::append_filter_groups(&mut text, groups, |name| {
             enabled.iter().chain(inverted).any(|item| item == name)
-                || (defaults.contains(&name) && !args.getUserDisabledReadFilterNames().iter().any(|item| item == name))
+                || include_default(name)
         });
         eprintln!("{text}");
     }
@@ -536,7 +548,7 @@ impl ToolUsage {
         self,
         parsed: &rupicard_barclay::argparser::command_line_argument_parser::ParsedArguments<'_>,
     ) -> crate::failure::HtsResult<bool> {
-        if let Self::SparkExample(_, full) = self {
+        if let Self::Embedded(_, full) = self {
             checkHelpOperands(parsed)?;
             if parsed.get("help") == Some("true") && parsed.get("showHidden") == Some("true") {
                 eprint!("{full}");
@@ -799,9 +811,7 @@ pub(crate) fn run_spark_example(
     ) -> crate::failure::HtsResult<()>,
 ) -> std::process::ExitCode {
     use crate::flow_based_argument_collection_native::{integerArg, non_nullable};
-    let usage = page(name, false)
-        .zip(page(name, true))
-        .map(|(s, h)| ToolUsage::SparkExample(s, h));
+    let usage = ToolUsage::from_pages(name);
     crate::queryname_sam::run_cli_with_usage(
         argv,
         specs,

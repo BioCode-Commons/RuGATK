@@ -80,9 +80,40 @@ struct CounterPaths<'a> {
     splitSize: i32,
 }
 
+// GATKSparkTool binds the numeric writer options before resolving plugins,
+// even for counters and metrics that do not create a reads sink.
+fn bindReadOnlyOptions(args: &ParsedArguments) -> HtsResult<(i32, i32)> {
+    use crate::flow_based_argument_collection_native::{integerArg, non_nullable};
+    let retries = read_walker_native::bindReadRetries(args)?;
+    integerArg(args, "num-reducers", 0)?;
+    if args.get("bam-partition-size") == Some("null") {
+        return Err(non_nullable("bam-partition-size"));
+    }
+    let splitSize = bamPartitionSplitSize(args)?;
+    if args.get("splitting-index-granularity") == Some("null") {
+        return Err(non_nullable("splitting-index-granularity"));
+    }
+    crate::reads_spark_sink::splittingIndexGranularity(args)?;
+    Ok((retries, splitSize))
+}
+
+#[cold]
+fn printMetricsUsage(tool: &str, resolved: Option<&ParsedArguments>) {
+    let Some(usage) = ToolUsage::from_pages(tool) else { return };
+    if let Some(args) = resolved {
+        let defaults = if tool == "CollectInsertSizeMetricsSpark" {
+            crate::insert_size_metrics_collector::getDefaultReadFilters()
+        } else {
+            &[]
+        };
+        usage.print_filter_usage(args, |name| defaults.contains(&name));
+    } else {
+        usage.print_parse_error_usage();
+    }
+}
+
 impl<'a> CounterPaths<'a> {
     fn bind(args: &'a ParsedArguments<'_>) -> HtsResult<Self> {
-        use crate::flow_based_argument_collection_native::{integerArg, non_nullable};
         use crate::read_input_argument_collection::{bindReadValidationStringency, BoundReadPaths};
         let verbosity = crate::logging_utils::bindVerbosity(args.get("verbosity"))?;
         // Omitted means GATK's SILENT. With an explicit clear, Disq skips
@@ -95,16 +126,7 @@ impl<'a> CounterPaths<'a> {
         )?;
         // The counter still converts inherited options before checking the
         // temporary path, explicit indices and missing required arguments.
-        let retries = read_walker_native::bindReadRetries(args)?;
-        integerArg(args, "num-reducers", 0)?;
-        if args.get("bam-partition-size") == Some("null") {
-            return Err(non_nullable("bam-partition-size"));
-        }
-        let splitSize = bamPartitionSplitSize(args)?;
-        if args.get("splitting-index-granularity") == Some("null") {
-            return Err(non_nullable("splitting-index-granularity"));
-        }
-        crate::reads_spark_sink::splittingIndexGranularity(args)?;
+        let (retries, splitSize) = bindReadOnlyOptions(args)?;
         let temp = crate::gatk_path::GATKPath::fromArguments(args, "tmp-dir")?;
         BoundReadPaths::bindIndices(args)?;
         // Barclay warns about discarded collection values before the
@@ -267,7 +289,7 @@ impl<'a> GATKSparkTool<'a> {
         args: &'a ParsedArguments,
         defaults: &'static [&'static str],
     ) -> HtsResult<Self> {
-        Self::initializeWithPaths(context, args, defaults, None)
+        Self::initializeWithPaths(context, args, defaults, None, None)
     }
 
     fn initializeWithPaths(
@@ -275,9 +297,10 @@ impl<'a> GATKSparkTool<'a> {
         args: &'a ParsedArguments,
         defaults: &'static [&'static str],
         bound: Option<&CounterPaths<'_>>,
+        metricsSplitSize: Option<i32>,
     ) -> HtsResult<Self> {
-        let splitSize = match bound {
-            Some(paths) => paths.splitSize,
+        let splitSize = match bound.map(|paths| paths.splitSize).or(metricsSplitSize) {
+            Some(n) => n,
             None => bamPartitionSplitSize(args)?,
         };
         let filters = match bound {
@@ -403,6 +426,7 @@ fn execute(tool: &str, argv: &[impl AsRef<OsStr>], reads_pipeline: bool, validat
     let yieldMetrics = tool == "CollectQualityYieldMetricsSpark";
     let insertMetrics = tool == "CollectInsertSizeMetricsSpark";
     let multiple = tool == "CollectMultipleMetricsSpark";
+    let collectorMetrics = yieldMetrics || insertMetrics || multiple;
     let pileup = tool == "PileupSpark";
     let compare = tool == "CompareDuplicatesSpark";
     let revert = tool == "RevertSamSpark";
@@ -422,6 +446,7 @@ fn execute(tool: &str, argv: &[impl AsRef<OsStr>], reads_pipeline: bool, validat
             | "QualityScoreDistributionSpark"
             | "CollectBaseDistributionByCycleSpark"
     );
+    let metrics = collectorMetrics || chartMetrics;
     let mut specs = Vec::new();
     if recalibrate {
         specs.extend(crate::base_recalibrator_spark::ARGUMENTS);
@@ -453,7 +478,7 @@ fn execute(tool: &str, argv: &[impl AsRef<OsStr>], reads_pipeline: bool, validat
         specs.extend(crate::structural_variation_discovery_arguments::ARGUMENTS);
         specs.extend(crate::reads_spark_sink::ARGUMENTS);
     }
-    if writesReads || readCounter.is_some() {
+    if writesReads || readCounter.is_some() || metrics {
         specs.extend(crate::reads_spark_sink::ARGUMENTS);
     }
     if pileup {
@@ -510,7 +535,7 @@ fn execute(tool: &str, argv: &[impl AsRef<OsStr>], reads_pipeline: bool, validat
         {
             spec.required = true;
         }
-        if (yieldMetrics || insertMetrics || multiple) && spec.name == "output" {
+        if collectorMetrics && spec.name == "output" {
             continue;
         }
         if matches!(
@@ -552,10 +577,10 @@ fn execute(tool: &str, argv: &[impl AsRef<OsStr>], reads_pipeline: bool, validat
     if !variants {
         specs.extend(library::ARGUMENTS.iter().map(|(spec, _)| *spec));
     }
-    let _config = if readCounter.is_some() {
+    let _config = if readCounter.is_some() || metrics {
         use crate::standard_argument_definitions as names;
-        // The counters inherit GATKSparkTool's writer flags even though
-        // their output is plain text. Do not create a sink or change umask.
+        // Counters and metrics inherit GATKSparkTool's writer flags even for
+        // plain text reports. No read sink is created or umask changed.
         specs.extend([
             Spec::new("help", "h", true, true),
             Spec::new(names::CREATE_OUTPUT_VARIANT_INDEX_LONG_NAME, names::CREATE_OUTPUT_VARIANT_INDEX_SHORT_NAME, true, false),
@@ -573,15 +598,32 @@ fn execute(tool: &str, argv: &[impl AsRef<OsStr>], reads_pipeline: bool, validat
     } else {
         None
     };
-    let args = CommandLineArgumentParser::new(&specs)
-        .parseArguments(&raw)
-        .inspect_err(|_| {
+    let parser = CommandLineArgumentParser::new(&specs);
+    let args = parser.parseArguments(&raw)
+        .inspect_err(|err| {
             if validation.is_some() { return; }
             if let Some(usage) = readCounter {
                 usage.print_parse_error_usage();
+            } else if metrics {
+                // Only a missing required operand occurs after plugin resolution.
+                // Inspect direct options without expanding or reopening argument files.
+                let resolved = err.class_name.ends_with("$MissingArgument")
+                    .then(|| parser.parseOptionSet(&raw).unwrap_or_default());
+                printMetricsUsage(tool, resolved.as_ref());
             }
         })
         .map_err(|e| Failure(1, e.message))?;
+    let metricsSplitSize = if metrics && args.get("help") != Some("true") && args.get("version") != Some("true") {
+        let (_, splitSize) = bindReadOnlyOptions(&args).inspect_err(|_| {
+            if validation.is_none() { printMetricsUsage(tool, None); }
+        })?;
+        crate::reads_spark_sink::validateShardOptions(&args).inspect_err(|_| {
+            if validation.is_none() { printMetricsUsage(tool, Some(&args)); }
+        })?;
+        Some(splitSize)
+    } else {
+        None
+    };
     // Argument files can request help before any input is bound or a local
     // Spark context is created. Never open a reader for these requests.
     if let Some(valid) = validation {
@@ -591,7 +633,7 @@ fn execute(tool: &str, argv: &[impl AsRef<OsStr>], reads_pipeline: bool, validat
         if recalibrate { crate::recalibration_arguments::RecalibrationArgumentCollection::new(&args)?; }
         if pipeline { crate::apply_bqsr_unique_arguments::ApplyBQSRUniqueArgumentCollection::new(&args)?; }
         if bqsr { crate::apply_bqsr_arguments::ApplyBQSRArgumentCollection::new(&args)?; }
-        bamPartitionSplitSize(&args)?;
+        if metricsSplitSize.is_none() { bamPartitionSplitSize(&args)?; }
         *valid = true;
         return Ok(());
     }
@@ -622,13 +664,19 @@ fn execute(tool: &str, argv: &[impl AsRef<OsStr>], reads_pipeline: bool, validat
     };
     let program = crate::spark_command_line_program::SparkCommandLineProgram::new(tool, &args);
     let run = || program.doWorkWithProperties(&args, |properties| {
-        if writesReads {
-            crate::reads_spark_sink::takeUMask(properties)
+        let mask = if writesReads {
+            crate::reads_spark_sink::takeUMask(properties)?
         } else {
-            Ok(None)
-        }
-    }, |context, mask| {
-        let initialize = |defaults| GATKSparkTool::initializeWithPaths(context, &args, defaults, bound.as_ref());
+            None
+        };
+        let limit = if collectorMetrics {
+            crate::spark_context_factory::SparkContextFactory::takeMetricsResultSize(properties)?
+        } else {
+            None
+        };
+        Ok((mask, limit))
+    }, |context, (mask, limit)| {
+        let initialize = |defaults| GATKSparkTool::initializeWithPaths(context, &args, defaults, bound.as_ref(), metricsSplitSize);
         if recalibrate {
             let options = crate::recalibration_arguments::RecalibrationArgumentCollection::new(&args)?;
             if pipeline {
@@ -714,13 +762,13 @@ fn execute(tool: &str, argv: &[impl AsRef<OsStr>], reads_pipeline: bool, validat
         if multiple {
             let selection = crate::collect_multiple_metrics_spark::getCollectorsToRun(&args)?;
             let ctx = initialize(&["WellformedReadFilter"])?;
-            return crate::collect_multiple_metrics_spark::runTool(ctx, &args, selection);
+            return crate::collect_multiple_metrics_spark::runTool(ctx, &args, selection, limit);
         }
         if insertMetrics {
             let input = crate::collect_insert_size_metrics_spark::getInputArguments(&args)?;
             let defaults = crate::insert_size_metrics_collector::getDefaultReadFilters();
             let ctx = initialize(defaults)?;
-            return crate::collect_insert_size_metrics_spark::runTool(ctx, &args, input);
+            return crate::collect_insert_size_metrics_spark::runTool(ctx, &args, input, limit);
         }
         let defaults = match tool {
             "PileupSpark" => crate::pileup_spark::getDefaultReadFilters(),
@@ -748,7 +796,7 @@ fn execute(tool: &str, argv: &[impl AsRef<OsStr>], reads_pipeline: bool, validat
                 return crate::collect_base_distribution_by_cycle_spark::runTool(ctx, &args)
             }
             "CollectQualityYieldMetricsSpark" => {
-                return crate::collect_quality_yield_metrics_spark::runTool(ctx, &args)
+                return crate::collect_quality_yield_metrics_spark::runTool(ctx, &args, limit)
             }
             "CountReadsSpark" => crate::count_reads_spark::runTool(ctx)?.to_string(),
             "CountBasesSpark" => crate::count_bases_spark::runTool(ctx)?.to_string(),

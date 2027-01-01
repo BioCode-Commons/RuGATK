@@ -1836,7 +1836,13 @@ impl Options {
                 match key.as_str() {
                     // These options are boxed and resolved after ordinary argument checks.
                     "VALIDATION_STRINGENCY" | "VERBOSITY" | "MAX_RECORDS_IN_RAM"
-                        if raw == "null" && matches!(tool, "CleanSam" | "ValidateSamFile") =>
+                        if raw == "null"
+                            && matches!(
+                                tool,
+                                "CleanSam" | "ValidateSamFile" | "BuildBamIndex"
+                                    | "BamIndexStats" | "CheckTerminatorBlock" | "SortSam"
+                                    | "SamFormatConverter" | "ReplaceSamHeader"
+                            ) =>
                     {
                         parsed.supplied.insert(key.clone(), Vec::new());
                         continue;
@@ -2810,11 +2816,17 @@ impl Options {
         }
         // Apply File semantics to each element after list expansion. The
         // String inputs of MergeSamFiles retain IOUtil.getPaths URI handling.
-        // CleanSam uses java.io.File. A "file:" prefix remains part of the filename.
+        // File operands keep a literal "file:" prefix, unlike BuildBamIndex's HtsPath.
         let value = if self.host == Host::Gatk
-            && tool == "CleanSam"
-            && matches!(field.long.as_str(), "INPUT" | "OUTPUT")
             && field.java_type == "java.io.File"
+            && match tool {
+                "CleanSam" => matches!(field.long.as_str(), "INPUT" | "OUTPUT"),
+                "SamFormatConverter" | "ReplaceSamHeader" => {
+                    matches!(field.long.as_str(), "INPUT" | "OUTPUT" | "HEADER")
+                }
+                "BamIndexStats" | "CheckTerminatorBlock" => field.long == "INPUT",
+                _ => false,
+            }
         {
             native_file_name(raw)
         } else if (sam_sort_fix_or_merge(tool)
@@ -3559,6 +3571,26 @@ fn merge_bam_alignment(opts: &Options, policy: &str) -> NativeResult<i32> {
         return Err(r#"java.lang.NullPointerException: Cannot invoke "java.lang.Boolean.booleanValue()" because "this.ADD_MATE_CIGAR" is null"#.into());
     }
     job.doWork()
+}
+
+/// Keep standalone behavior and the existing local-file preflight. If the
+/// native operation fails, distinguish an unreadable File from a format error
+/// using the same IOUtil check that Picard applies before reading the header.
+fn bam_file_command<T>(
+    opts: &Options,
+    null_error: &'static str,
+    command: impl FnOnce(&str) -> NativeResult<T>,
+) -> NativeResult<T> {
+    if opts.host != Host::Gatk {
+        return command(opts.req("INPUT")?);
+    }
+    let input = opts.opt("INPUT").ok_or(null_error)?;
+    command(input).map_err(|cause| {
+        match rupicard_core::picard::cmdline::command_line_program::check_files(&[input], None) {
+            Err(unreadable) => format!("htsjdk.samtools.SAMException: {unreadable}").into(),
+            Ok(()) => cause,
+        }
+    })
 }
 
 fn run_check(path: &str) -> NativeResult<i32> {
@@ -4799,11 +4831,13 @@ fn run_tool(
     .then(|| {
         rupicard_core::picard::util::r_executor::ScriptDirectory::for_command(opts.all("TMP_DIR"))
     });
-    let null_log_level = alignment_options(tool)
+    let conversion =
+        opts.host == Host::Gatk && matches!(tool, "SamFormatConverter" | "ReplaceSamHeader");
+    let null_log_level = (alignment_options(tool) || conversion)
         && opts.supplied.contains_key("VERBOSITY")
         && opts.opt("VERBOSITY").is_none();
     let log_error = r#"java.lang.NullPointerException: Cannot invoke "htsjdk.samtools.util.Log$LogLevel.ordinal()" because "htsjdk.samtools.util.Log.globalLogLevel" is null"#;
-    if alignment_options(tool) {
+    if alignment_options(tool) || conversion {
         let is_null = |key: &str| opts.supplied.contains_key(key) && opts.opt(key).is_none();
         for key in [
             "CREATE_INDEX",
@@ -4815,27 +4849,31 @@ fn run_tool(
                 return Err(format!(r#"java.lang.NullPointerException: Cannot invoke "java.lang.Boolean.booleanValue()" because "this.{key}" is null"#).into());
             }
         }
-        if opts.host == Host::Gatk
-            && tool == "CleanSam"
-            && (is_null("VALIDATION_STRINGENCY") || is_null("OUTPUT"))
+        if (conversion || (opts.host == Host::Gatk && matches!(tool, "CleanSam" | "SortSam")))
+            && (is_null("VALIDATION_STRINGENCY") || is_null("HEADER") || is_null("OUTPUT"))
         {
-            // CleanSam checks both files before constructing the reader.
+            // Picard validates file arguments before constructing the reader.
             use rupicard_core::picard::cmdline::command_line_program::check_files;
             let null_file =
                 "java.lang.IllegalArgumentException: Cannot check readability of null file.";
-            let input = opts.opt("INPUT").ok_or(null_file)?;
-            check_files(&[input], None)
-                .map_err(|err| format!("htsjdk.samtools.SAMException: {err}"))?;
+            for key in ["INPUT", "HEADER"] {
+                if key == "HEADER" && tool != "ReplaceSamHeader" {
+                    continue;
+                }
+                let name = opts.opt(key).ok_or(null_file)?;
+                check_files(&[name], None)
+                    .map_err(|e| format!("htsjdk.samtools.SAMException: {e}"))?;
+            }
             let output = opts.opt("OUTPUT").ok_or(null_file)?;
             check_files(&[], Some(output))
-                .map_err(|err| format!("htsjdk.samtools.SAMException: {err}"))?;
+                .map_err(|e| format!("htsjdk.samtools.SAMException: {e}"))?;
         }
         if is_null("VALIDATION_STRINGENCY") {
             return Err(
                 "java.lang.IllegalArgumentException: null validationStringency not allowed".into(),
             );
         }
-        if (matches!(tool, "SortSam" | "CleanSam") && is_null("INPUT"))
+        if ((conversion || matches!(tool, "SortSam" | "CleanSam")) && is_null("INPUT"))
             || (tool != "BuildBamIndex" && is_null("OUTPUT"))
             || is_null("METRICS_FILE")
         {
@@ -6175,7 +6213,13 @@ fn run_tool(
             c.headers = state.getMetricsFile();
             return c.doWork();
         }
-        "CheckTerminatorBlock" => return run_check(opts.req("INPUT")?),
+        "CheckTerminatorBlock" => {
+            return bam_file_command(
+                &opts,
+                "java.lang.IllegalArgumentException: Cannot check readability of null file.",
+                run_check,
+            );
+        }
         "NormalizeFasta" => NormalizeFasta::doWork(
             opts.req("INPUT")?,
             opts.req("OUTPUT")?,
@@ -7470,7 +7514,12 @@ fn run_tool(
                     );
                 }
                 "ReplaceSamHeader" => {
-                    ReplaceSamHeader::doWork(input, opts.req("HEADER")?, output, &io)?
+                    let source = opts.req("HEADER")?;
+                    if null_log_level {
+                        ReplaceSamHeader::doWorkWithNullLog(input, source, output, &io)?;
+                    } else {
+                        ReplaceSamHeader::doWork(input, source, output, &io)?;
+                    }
                 }
                 "SplitSamByNumberOfReads" => {
                     SplitSamByNumberOfReads::doWork(input, output, opts.split_options()?, &io)?;
@@ -7512,10 +7561,17 @@ fn run_tool(
                     }
                     SortSam::doWork(input, output, order, &io)?
                 }
+                "SamFormatConverter" if null_log_level => {
+                    SamFormatConverter::doWorkWithNullLog(input, output, &io)?
+                }
                 _ => SamFormatConverter::doWork(input, output, &io)?,
             }
         }
-        "BamIndexStats" => BamIndexStats::doWork(opts.req("INPUT")?)?,
+        "BamIndexStats" => bam_file_command(
+            &opts,
+            r#"java.lang.NullPointerException: Cannot invoke "java.io.File.getName()" because "this.INPUT" is null"#,
+            BamIndexStats::doWork,
+        )?,
         _ => return Err(format!("Unsupported standalone command {tool}").into()),
     }
     Ok(0)

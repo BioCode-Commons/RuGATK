@@ -308,6 +308,11 @@ pub(crate) trait SAMWriterReadWalker: Sized {
         )
     }
 
+    fn validate_incomplete(args: &ParsedArguments<'_>) -> HtsResult<()> {
+        Self::validate(args)?;
+        validateWalkerPlugins(args, Self::DEFAULT_READ_FILTERS, true)
+    }
+
     fn run_os(args: &[OsString]) -> ExitCode {
         if matches!(
             Self::TOOL,
@@ -374,7 +379,15 @@ pub(crate) trait SAMWriterReadWalker: Sized {
                     },
                 ));
             }
-            return run_cli(args, &specs, Self::execute);
+            return run_writer_cli(
+                Self::TOOL, args, specs, Self::DEFAULT_READ_FILTERS, Self::validate_incomplete, Self::execute,
+            );
+        }
+        if Self::TOOL == "ReadAnonymizer" {
+            return run_writer_cli(
+                Self::TOOL, args, sam_specs(Self::REQUIRES_REFERENCE, Self::EXTRA_ARGS),
+                Self::DEFAULT_READ_FILTERS, Self::validate_incomplete, Self::execute,
+            );
         }
         run_sam(
             args,
@@ -814,6 +827,55 @@ pub(crate) fn report_filter_counts(args: &ParsedArguments<'_>, filters: &[Predic
     if matches!(args.get("verbosity").unwrap_or("INFO"), "INFO" | "DEBUG") {
         Predicate::report(filters, total);
     }
+}
+
+/// Barclay converts supplied values and resolves filter names before it checks
+/// required operands. Only the latter errors show the selected filter groups.
+pub(crate) fn run_writer_cli(
+    tool: &str,
+    args: &[impl AsRef<std::ffi::OsStr>],
+    mut specs: Vec<Spec<'static>>,
+    defaults: &[&str],
+    validate: impl FnOnce(&ParsedArguments<'_>) -> HtsResult<()>,
+    execute: impl FnOnce(&ParsedArguments<'_>) -> HtsResult<()>,
+) -> ExitCode {
+    let usage = ToolUsage::from_pages(tool);
+    let mut required = [false; 3];
+    let keys = ["output", "input", "reference"];
+    for spec in &mut specs {
+        if let Some(i) = keys.iter().position(|name| *name == spec.name) {
+            required[i] = spec.required;
+            spec.required = false;
+        }
+    }
+    crate::queryname_sam::run_cli_with_usage(
+        args, &specs, crate::gkl_bgzf::Level::Writer, usage,
+        |parsed| {
+            for (key, needed) in keys.into_iter().zip(required) {
+                if needed && !parsed.has(key) {
+                    validate(parsed).inspect_err(|e| {
+                        if let Some(page) = usage {
+                            ReadToolOptions::binding_error(parsed, page, e);
+                        }
+                    })?;
+                    if let Some(page) = usage {
+                        // The descriptor checks the declared defaults here, before
+                        // it removes disabled filters from the traversal set.
+                        page.print_filter_usage(parsed, |name| defaults.contains(&name));
+                    }
+                    return Err(Failure(1, format!(
+                        "Argument {key} was missing: Argument '{key}' is required"
+                    )));
+                }
+            }
+            Ok(())
+        },
+        |parsed, _, ()| execute(parsed).inspect_err(|e| {
+            if let Some(page) = usage {
+                ReadToolOptions::binding_error(parsed, page, e);
+            }
+        }),
+    )
 }
 
 pub(crate) fn run_sam(

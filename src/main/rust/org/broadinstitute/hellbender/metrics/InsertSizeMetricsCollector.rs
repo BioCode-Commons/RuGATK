@@ -73,7 +73,11 @@ impl<'a> InsertSizeMetricsCollector<'a> {
         Ok(InsertSizeMetricsCollectorArgs::new(insertSize, orientation))
     }
 
-    pub(crate) fn acceptRecord(&mut self, read: &SAMRecord) -> HtsResult<()> {
+    // Reuse the histogram key for Spark task accounting.
+    pub(crate) fn acceptRecord(
+        &mut self,
+        read: &SAMRecord,
+    ) -> HtsResult<InsertSizeMetricsCollectorArgs> {
         let arg = Self::makeArg(read)?;
         // Borrow the RG string from an intact, checked BAM tag table. Use
         // the record's own header, as SAMRecord::getReadGroup does. Leave
@@ -86,7 +90,8 @@ impl<'a> InsertSizeMetricsCollector<'a> {
         };
         self.collectors.acceptRecord(&arg, group, |level| {
             Self::makeChildCollector(&self.inputArgs, level)
-        })
+        })?;
+        Ok(arg)
     }
 
     pub(crate) fn finish(self, file: &mut MetricsFile<i32>, inputName: &str) -> HtsResult<()> {

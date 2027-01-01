@@ -322,6 +322,7 @@ pub(crate) fn getCommandLineWithPlugins(
     if specialArgumentsFirst || matches!(
         tool,
         "PrintReads" | "UnmarkDuplicates" | "AddOriginalAlignmentTags"
+            | "PrintDistantMates" | "ReadAnonymizer" | "SplitReads"
             | "FixMisencodedBaseQualityReads" | "RevertBaseQualityScores"
     ) {
         leading.rotate_left(2);
@@ -1169,7 +1170,7 @@ pub(crate) fn withParsedArguments(
                     return Failure(3, format!("{}: {}", e.class_name, e.message));
                 }
                 if let Some(usage) = usage {
-                    if matches!(usage, crate::main_program::ToolUsage::SparkExample(..)) {
+                    if matches!(usage, crate::main_program::ToolUsage::Embedded(..)) {
                         usage.print_header_argument_error_usage(e.class_name);
                     } else {
                         usage.print_parse_error_usage();

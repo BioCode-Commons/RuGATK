@@ -18,9 +18,26 @@ impl SamFormatConverter {
         io: &AlignmentIo,
         create_index: bool,
     ) -> NativeResult<()> {
+        Self::convert_inner::<false>(input, output, io, create_index)
+            .map_err(|e| hts::alignment_error(e, io.md5.then_some(output)))
+    }
+    #[doc(hidden)]
+    pub fn doWorkWithNullLog(input: &str, output: &str, io: &AlignmentIo) -> NativeResult<()> {
+        Self::convert_inner::<true>(input, output, io, io.index)
+            .map_err(|e| hts::alignment_error(e, io.md5.then_some(output)))
+    }
+    fn convert_inner<const NULL_LOG: bool>(
+        input: &str,
+        output: &str,
+        io: &AlignmentIo,
+        create_index: bool,
+    ) -> NativeResult<()> {
         io.check_conversion(input, output)?;
         let mut reader = io.reader(input)?;
         let header = reader.getSharedFileHeader().ok_or("Missing SAM header")?;
+        if NULL_LOG {
+            hts::check_null_log_output(output)?;
+        }
         let mut writer = io.writer(header, true, output)?;
         if create_index
             && writer

@@ -39,28 +39,29 @@ pub(crate) fn getDefaultHeaders(
         ("disable-sequence-dictionary-validation", Some("false")),
         ("add-output-vcf-command-line", Some("true")),
         ("sharded-output", Some("false")),
+        ("output-shard-tmp-dir", None),
         ("num-reducers", Some("0")),
         ("create-output-bam-index", Some("true")),
         ("output-cram-version", Some("3.1")),
         ("create-output-bam-splitting-index", Some("true")),
         ("splitting-index-granularity", Some("4096")),
         ("create-output-variant-index", Some("true")),
+        ("program-name", None),
         ("spark-master", Some("local[*]")),
     ]);
     let collector = matches!(
         tool,
         "CollectMultipleMetricsSpark" | "CollectQualityYieldMetricsSpark" | "CollectInsertSizeMetricsSpark"
     );
-    if collector {
+    let chart = matches!(tool, "CollectBaseDistributionByCycleSpark"
+        | "MeanQualityByCycleSpark" | "QualityScoreDistributionSpark");
+    if collector || chart {
         declarations.extend([("conf", None), ("spark-verbosity", None), ("tmp-dir", None)]);
-    } else if matches!(tool,
-        "CollectBaseDistributionByCycleSpark" | "MeanQualityByCycleSpark" |
-        "QualityScoreDistributionSpark" | "MarkDuplicatesSpark"
-    ) {
+    } else if tool == "MarkDuplicatesSpark" {
         declarations.push(("tmp-dir", None));
     }
     Ok([
-        getCommandLineWithSpecialArguments(tool, args, &declarations, collector || matches!(tool, "MarkDuplicatesSpark" | "ExampleCollectSingleMetricsSpark" | "ExampleCollectMultiMetricsSpark")),
+        getCommandLineWithSpecialArguments(tool, args, &declarations, collector || chart || matches!(tool, "MarkDuplicatesSpark" | "ExampleCollectSingleMetricsSpark" | "ExampleCollectMultiMetricsSpark")),
         format!("Started on: {}", getDateTimeForDisplay()?),
     ])
 }
@@ -122,9 +123,10 @@ pub(crate) fn collectCycleMetrics<K: MetricHistogramKey>(
 
 pub(crate) fn runTool<C: MetricsCollectorSpark>(
     tool: &str,
-    ctx: GATKSparkTool,
+    mut ctx: GATKSparkTool,
     args: &ParsedArguments,
     inputArgs: C::Inputs,
+    limit: Option<u64>,
     declarations: &[(&str, Option<&str>)],
 ) -> HtsResult<()> {
     let header = ctx.reads.as_ref().ok_or("Missing reads")?.getHeader();
@@ -135,7 +137,14 @@ pub(crate) fn runTool<C: MetricsCollectorSpark>(
         header,
         &getDefaultHeaders(tool, args, declarations)?,
     )?;
-    collector.collectMetrics(ctx)?;
+    let insert = tool == "CollectInsertSizeMetricsSpark";
+    let mut results = crate::metrics_collector_spark::TaskResults::prepare(
+        limit, &mut ctx, args, insert, false,
+    )?;
+    collector.collectMetrics(ctx, results.as_mut())?;
+    if let Some(results) = results {
+        results.check(insert)?;
+    }
     collector.saveMetrics(inputName)
 }
 

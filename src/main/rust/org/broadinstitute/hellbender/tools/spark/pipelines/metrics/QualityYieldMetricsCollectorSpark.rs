@@ -66,7 +66,12 @@ impl<'a> MetricsCollectorSpark for QualityYieldMetricsCollectorSpark<'a> {
         self.metrics.addRead(read)
     }
 
-    fn collectMetrics(&mut self, ctx: crate::gatk_spark_tool::GATKSparkTool<'_>) -> HtsResult<()> {
+    fn collectMetrics(
+        &mut self,
+        ctx: crate::gatk_spark_tool::GATKSparkTool<'_>,
+        _results: Option<&mut crate::metrics_collector_spark::TaskResults>,
+    ) -> HtsResult<()> {
+        // Quality results have fixed size per partition, checked after traversal.
         let reads = ctx.reads.ok_or("Missing reads")?;
         reads.forEachQuality(ctx.filters, ctx.intervals.as_deref(), ctx.unmapped, |view| {
             self.acceptQualityView(view)

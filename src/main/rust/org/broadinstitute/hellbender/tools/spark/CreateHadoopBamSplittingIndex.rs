@@ -225,12 +225,20 @@ fn getOutputFile(
 }
 
 pub fn run_cli_os(args: &[impl AsRef<OsStr>]) -> ExitCode {
+    let usage = crate::main_program::ToolUsage::CreateHadoopBamSplittingIndex;
     crate::command_line_program_native::runFileCommandWithSetup(
         args,
         ARGUMENTS,
-        crate::main_program::ToolUsage::CreateHadoopBamSplittingIndex,
+        usage,
         Some(("CreateHadoopBamSplittingIndex", crate::tool_status::ToolStatus::Beta)),
         bind,
-        doWorkBound,
+        |args, bound| {
+            // Granularity is checked in doWork, after startup and the beta warning.
+            doWorkBound(args, bound).inspect_err(|error| {
+                if error.0 == 1 {
+                    usage.print_parse_error_usage();
+                }
+            })
+        },
     )
 }

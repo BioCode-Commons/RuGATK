@@ -1,5 +1,5 @@
 //! Replace the header using Picard's distinct BAM and record-copy paths.
-use crate::helpers::hts_records::AlignmentIo;
+use crate::helpers::hts_records::{self as hts, AlignmentIo};
 use crate::picard::cmdline::command_line_program::{NativeResult, check_files, check_output_alias};
 use ruhtsjdk::htsjdk::samtools::{
     BamFileIoUtils, SAMFileHeader, SamReader, SamReaderFactory, SamReaderType,
@@ -14,6 +14,25 @@ pub struct ReplaceSamHeader;
 #[allow(non_snake_case)]
 impl ReplaceSamHeader {
     pub fn doWork(input: &str, source: &str, output: &str, io: &AlignmentIo) -> NativeResult<()> {
+        Self::reheader::<false>(input, source, output, io)
+            .map_err(|e| hts::alignment_error(e, io.md5.then_some(output)))
+    }
+    #[doc(hidden)]
+    pub fn doWorkWithNullLog(
+        input: &str,
+        source: &str,
+        output: &str,
+        io: &AlignmentIo,
+    ) -> NativeResult<()> {
+        Self::reheader::<true>(input, source, output, io)
+            .map_err(|e| hts::alignment_error(e, io.md5.then_some(output)))
+    }
+    fn reheader<const NULL_LOG: bool>(
+        input: &str,
+        source: &str,
+        output: &str,
+        io: &AlignmentIo,
+    ) -> NativeResult<()> {
         check_files(&[input, source], Some(output))?;
         let block_copy = BamFileIoUtils::isBamFile(Some(Path::new(input)));
         if io.md5 {
@@ -29,13 +48,13 @@ impl ReplaceSamHeader {
             if io.index {
                 check_output_alias(&[input, source], &format!("{output}.bai"))?;
             }
-            Self::blockCopyReheader(input, output, io, &header)
+            Self::blockCopyReheader::<NULL_LOG>(input, output, io, &header)
         } else {
             io.check(input, output)?;
-            Self::standardReheader(input, output, io, header)
+            Self::standardReheader::<NULL_LOG>(input, output, io, header)
         }
     }
-    fn standardReheader(
+    fn standardReheader<const NULL_LOG: bool>(
         input: &str,
         output: &str,
         io: &AlignmentIo,
@@ -56,6 +75,9 @@ impl ReplaceSamHeader {
             .into());
         }
         let header = Arc::new(header);
+        if NULL_LOG {
+            hts::check_null_log_output(output)?;
+        }
         let mut writer = io.writer(header.clone(), true, output)?;
         for item in reader.iterator()? {
             let mut rec = item?;
@@ -66,14 +88,29 @@ impl ReplaceSamHeader {
         let _ = reader.close();
         Ok(())
     }
-    fn blockCopyReheader(
+    fn blockCopyReheader<const NULL_LOG: bool>(
         input: &str,
         output: &str,
         io: &AlignmentIo,
         header: &SAMFileHeader,
     ) -> NativeResult<()> {
-        BamFileIoUtils::reheaderBamFileWithOptions(header, input, output, io.md5, io.index)?;
-        Ok(())
+        // The BAM shortcut writes a compressed header even for a .sam destination.
+        let result = if NULL_LOG {
+            BamFileIoUtils::reheaderBamFileWithHeaderCheck(header, input, output, io.md5, io.index, || {
+                Err(std::io::Error::other(hts::null_log_error().to_string()))
+            })
+        } else {
+            BamFileIoUtils::reheaderBamFileWithOptions(header, input, output, io.md5, io.index)
+        };
+        result.map_err(|e| {
+            if let Some(sam) = e.get_ref().and_then(|cause| {
+                cause.downcast_ref::<ruhtsjdk::htsjdk::samtools::SAMException>()
+            }) {
+                format!("{}: {sam}", sam.getClassName()).into()
+            } else {
+                e.into()
+            }
+        })
     }
     fn getHeaderFromFile(file: &str, io: &AlignmentIo) -> NativeResult<SAMFileHeader> {
         if SamReaderType::CRAM_TYPE.hasValidFileExtension(Some(file)) {

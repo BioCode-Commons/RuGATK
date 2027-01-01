@@ -125,12 +125,75 @@ impl SparkContextFactory {
                 k if !k.starts_with("spark.") => (),
                 k if lookup(MANDATORY_PROPERTIES, k) == Some(value)
                     || lookup(DEFAULT_PROPERTIES, k) == Some(value) => (),
+                "spark.driver.maxResultSize" => {
+                    // Spark checks the serialized task payload only for positive limits.
+                    // Never silently ignore such a limit on the local execution path.
+                    if Self::parseDriverResultSize(value)? > 0 {
+                        return Err(Failure(69, format!("Unsupported local Spark property: {key}")));
+                    }
+                }
                 "spark.serializer" => return Err(Failure(69, format!("Unsupported Spark serializer: {value}"))),
                 _ => return Err(Failure(69, format!("Unsupported local Spark property: {key}"))),
             }
         }
         let (workers, maxTaskFailures) = Self::localWorkers(conf.get("spark.master").unwrap_or(master))?;
         Ok(LocalSparkContext { workers, javaSerializer, maxTaskFailures })
+    }
+
+    /// Only collectors that account for serialized results can take a positive limit.
+    pub(crate) fn takeMetricsResultSize(properties: &mut Vec<(&str, &str)>) -> HtsResult<Option<u64>> {
+        let Some(pos) = properties.iter().position(|p| p.0 == "spark.driver.maxResultSize") else {
+            return Ok(None);
+        };
+        let limit = Self::parseDriverResultSize(properties.remove(pos).1)?;
+        Ok((limit > 0).then_some(limit as u64))
+    }
+
+    // Spark's ConfigHelpers takes the sign before JavaUtils trims the
+    // magnitude. ByteUnit scales whole binary units, rejecting overflow.
+    fn parseDriverResultSize(raw: &str) -> HtsResult<i64> {
+        let (negative, magnitude) = match raw.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, raw),
+        };
+        let normalized = magnitude.trim_matches(|c: char| c <= ' ').to_lowercase();
+        let text = normalized.as_str();
+        let invalid = |reason: String| Failure(3, format!(
+            "java.lang.NumberFormatException: Size must be specified as bytes (b), kibibytes (k), \
+             mebibytes (m), gibibytes (g), tebibytes (t), or pebibytes(p). E.g. 50b, 100k, or 250m.\n{reason}"
+        ));
+        let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
+        let letters = |s: &str| s.bytes().all(|b| b.is_ascii_lowercase());
+        let n = digits(text);
+        let (whole, suffix) = text.split_at(n);
+        if n > 0 {
+            if let Some(tail) = suffix.strip_prefix('.') {
+                let end = digits(tail);
+                if end > 0 && letters(&tail[end..]) {
+                    let fraction = &text[..n + 1 + end];
+                    return Err(invalid(format!("Fractional values are not supported. Input was: {fraction}")));
+                }
+            }
+        }
+        if whole.is_empty() || !letters(suffix) {
+            return Err(invalid(format!("Failed to parse byte string: {magnitude}")));
+        }
+        let value = whole.parse::<i64>()
+            .map_err(|_| invalid(format!("For input string: \"{whole}\"")))?;
+        let (bits, unit) = match suffix {
+            "" | "b" => (0, "BYTE"),
+            "k" | "kb" => (10, "KiB"),
+            "m" | "mb" => (20, "MiB"),
+            "g" | "gb" => (30, "GiB"),
+            "t" | "tb" => (40, "TiB"),
+            "p" | "pb" => (50, "PiB"),
+            _ => return Err(invalid(format!("Invalid suffix: \"{suffix}\""))),
+        };
+        let bytes = value.checked_mul(1_i64 << bits).ok_or_else(|| Failure(3, format!(
+            "java.lang.IllegalArgumentException: Conversion of {value} exceeds Long.MAX_VALUE in {unit}. \
+             Try a larger unit (e.g. MiB instead of KiB)"
+        )))?;
+        Ok(if negative { -bytes } else { bytes })
     }
 
     fn localWorkers(master: &str) -> HtsResult<(usize, i32)> {

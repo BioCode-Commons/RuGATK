@@ -10,13 +10,14 @@ pub(crate) fn getDefaultReadFilters() -> &'static [&'static str] {
     &["AllowAllReadsReadFilter"]
 }
 
-pub(crate) fn runTool(ctx: GATKSparkTool, args: &ParsedArguments) -> HtsResult<()> {
+pub(crate) fn runTool(ctx: GATKSparkTool, args: &ParsedArguments, limit: Option<u64>) -> HtsResult<()> {
     let inputArgs = QualityYieldMetricsArgumentCollection::new(args)?;
     metrics_collector_spark_tool::runTool::<QualityYieldMetricsCollectorSpark>(
         "CollectQualityYieldMetricsSpark",
         ctx,
         args,
         inputArgs,
+        limit,
         &[("use-original-qualities", Some("true")), ("output", None)],
     )
 }

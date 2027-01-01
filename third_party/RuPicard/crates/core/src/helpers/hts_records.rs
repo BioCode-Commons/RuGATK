@@ -333,6 +333,36 @@ enum OutputCheck {
     AliasesOnly,
 }
 
+use rupicard_jdk::java::lang::throwable::JavaException;
+
+pub(crate) fn null_log_error() -> JavaException {
+    const MESSAGE: &str = concat!(
+        r#"Cannot invoke "htsjdk.samtools.util.Log$LogLevel.ordinal()" because "#,
+        r#""htsjdk.samtools.util.Log.globalLogLevel" is null"#,
+    );
+    JavaException {
+        class: "java.lang.NullPointerException",
+        message: Some(MESSAGE.into()),
+    }
+}
+
+pub(crate) fn check_null_log_output(output: &str) -> NativeResult<()> {
+    // The BAM writer opens/truncates the destination before the block stream
+    // logs. check_conversion has already protected input/reference aliases.
+    if output.ends_with(".bam") {
+        std::fs::File::create(output)?;
+        return Err(null_log_error().into());
+    }
+    // A SAM writer does not log merely because a destination or MD5 already
+    // exists. Its ordinary writer owns overwrites, sidecars and close errors.
+    // Unknown extensions warn before opening their fallback BAM writer.
+    if !output.ends_with(".sam") {
+        return Err(null_log_error().into());
+    }
+
+    Ok(())
+}
+
 // These native commands surface the exception class as well as its detail.
 // Keep unrelated errors and previously wrapped Java exceptions unchanged.
 pub(crate) fn alignment_error(
@@ -340,7 +370,6 @@ pub(crate) fn alignment_error(
     md5_output: Option<&str>,
 ) -> Box<dyn std::error::Error> {
     use ruhtsjdk::htsjdk::samtools::{SAMException, util::IOUtilError};
-    use rupicard_jdk::java::lang::throwable::JavaException;
 
     let (class, detail) = if let Some(v) = e.downcast_ref::<IOUtilError>() {
         (v.className(), Some(v.getMessage().to_owned()))

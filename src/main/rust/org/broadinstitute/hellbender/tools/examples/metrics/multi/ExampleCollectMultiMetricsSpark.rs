@@ -10,6 +10,7 @@ pub(super) fn runTool(ctx: GATKSparkTool<'_>, args: &ParsedArguments<'_>) -> Hts
         ctx,
         args,
         input,
+        None,
         &[
             ("metric-accumulation-level", Some("ALL_READS")),
             ("output", None),

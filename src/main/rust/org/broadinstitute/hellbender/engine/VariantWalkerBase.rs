@@ -321,6 +321,7 @@ pub(crate) fn addCommandLine(
 
 pub(crate) struct VariantWalkerBase {
     reader: Box<dyn VCFReader>,
+    driving_path: Option<std::path::PathBuf>,
     dictionary: Option<SAMSequenceDictionary>,
     ranges: Vec<SimpleInterval>,
 }
@@ -374,7 +375,7 @@ impl VariantWalkerBase {
         // or index-only dictionary falls back to GATKTool's master first.
         Self::openWithDictionary(args, resources, Some(DRIVING_VARIANT_FILE), master,
             IntervalAccess::Traversal { intervals, variant, reference, reads, temp },
-            |_, e| user(e), |driving, reference| {
+            crate::feature_interval_iterator_native::drivingHeaderError, |driving, reference| {
                 Self::defaultDictionary(driving, master.or(reference).or_else(|| reads.map(|r| r.0)))
             })
             .map(|(walker, _)| walker)
@@ -590,7 +591,8 @@ impl VariantWalkerBase {
         if !indexed && !query && !ranges.is_empty() {
             return Err(user(format!("Input {name} must support random access to enable traversal by intervals. If it's a file, please index it using the bundled tool IndexFeatureFile")));
         }
-        Ok((Self { reader, dictionary, ranges }, context))
+        let driving_path = if query { None } else { path.map(std::path::Path::to_owned) };
+        Ok((Self { reader, dictionary, ranges, driving_path }, context))
     }
 
     pub(crate) fn getBestAvailableSequenceDictionary(&self) -> Option<&SAMSequenceDictionary> {
@@ -739,9 +741,9 @@ impl VariantWalkerBase {
             let mut cursor = match ranges.get(i) {
                 Some(region) => self.reader.query(region.getContig(), region.getStart(), region.getEnd()),
                 None => self.reader.iterator(),
-            }.map_err(user)?;
+            }.map_err(|e| crate::feature_interval_iterator_native::drivingRecordError(self.driving_path.as_deref(), e))?;
             for row in cursor.by_ref() {
-                let mut vc = row.map_err(user)?;
+                let mut vc = row.map_err(|e| crate::feature_interval_iterator_native::drivingRecordError(self.driving_path.as_deref(), e))?;
                 if i > 0 {
                     let prev = &ranges[i-1];
                     if prev.getContig() == vc.getContig() && prev.getStart() <= vc.getEnd()

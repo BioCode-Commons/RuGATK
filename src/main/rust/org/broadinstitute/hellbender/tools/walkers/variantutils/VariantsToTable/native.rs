@@ -494,7 +494,231 @@ impl SampleColumn {
     fn label(&self) -> &str { self.display.as_deref().unwrap_or(&self.name) }
 }
 
+// A dense, ordered sample table can borrow decimal fields from a deferred
+// text record. Only accept tokens whose ordinary parse and formatting are
+// exact inverses. All other cases use the regular codec on the original row.
+struct TableFormat {
+    selected: Vec<usize>,
+    samples: usize,
+    // The ten possible field indices fit in ten bytes. A small, owned
+    // layout keeps repeated one-sample rows inexpensive.
+    firstLayout: Option<(String, [u8; 10], usize, bool)>,
+}
+
+impl TableFormat {
+    fn field(key: &str) -> Option<usize> {
+        Some(match key {
+            "GT" => 0,
+            "AD" => 1,
+            "DP" => 2,
+            "GQ" => 3,
+            "PL" => 4,
+            // Extended attributes are string-valued. Only accept numeric
+            // tokens for which both VCF text decoders leave the bytes intact.
+            "PS" => 5,
+            "ADALL" => 6,
+            "MIN_DP" => 7,
+            _ => return None,
+        })
+    }
+
+    fn ordered(
+        header: &VCFHeader, samples: &[SampleColumn], keys: &[String],
+    ) -> Option<Self> {
+        if samples.is_empty() || keys.is_empty() || !header.samplesWereAlreadySorted()
+            || samples.len() != header.getGenotypeSamples().len()
+            || samples.iter().enumerate().any(|(i, s)| {
+                s.offset != Some(i) || s.name != header.getGenotypeSamples()[i]
+            })
+        {
+            return None;
+        }
+        let selected = keys.iter().map(|key| Self::field(key)).collect::<Option<_>>()?;
+        Some(Self { selected, samples: samples.len(), firstLayout: None })
+    }
+
+    // Find the end of each value while checking the decimal spelling.
+    // The caller has already consumed GT and its first colon. A missing
+    // suffix is legal, whereas a trailing colon introduces an empty token.
+    #[inline]
+    fn numeric<'a, const EXTENDED: bool>(
+        text: &'a str, fields: &[u8], values: &mut [&'a str; 8],
+    ) -> Option<&'a str> {
+        let bytes = text.as_bytes();
+        let mut at = 0;
+        for &key in fields {
+            let index = usize::from(key);
+            let start = at;
+            if EXTENDED && index >= values.len() {
+                // Unselected extended text does not affect the primary
+                // fields. Leave escapes, empty values and non-ASCII on
+                // the original parser, including any diagnostics.
+                while let Some(&b) = bytes.get(at) {
+                    if !b.is_ascii_alphanumeric() && !matches!(b, b'_' | b'.' | b'-' | b'|' | b'/') { break; }
+                    at += 1;
+                }
+                if at == start { return None; }
+            } else if bytes.get(at) == Some(&b'.') {
+                at += 1;
+            } else {
+                loop {
+                    let first = *bytes.get(at)?;
+                    if !first.is_ascii_digit() { return None; }
+                    let begin = at;
+                    at += 1;
+                    while bytes.get(at).is_some_and(u8::is_ascii_digit) { at += 1; }
+                    // Every nine-digit unsigned value fits in i32.
+                    // Signs, leading zeros, escapes and fractions need
+                    // the complete codec and its normal formatting.
+                    if at - begin > 9 || (first == b'0' && at - begin > 1) { return None; }
+                    if !matches!(index, 1 | 4 | 6) || bytes.get(at) != Some(&b',') { break; }
+                    at += 1;
+                }
+                values[index] = &text[start..at];
+            }
+            match bytes.get(at) {
+                None | Some(b'\t') => return Some(&text[at..]),
+                Some(b':') => at += 1,
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    // Only the column names and order are reusable. Every value and
+    // allele index still belongs to one specific row.
+    fn layout(&mut self, schema: &str) -> Option<([u8; 10], usize, bool)> {
+        if let Some((text, order, width, extended)) = &self.firstLayout {
+            if text == schema { return Some((*order, *width, *extended)); }
+        }
+        let mut order = [0; 10];
+        let mut seen = [false; 10];
+        let mut width = 0;
+        for key in schema.split(':') {
+            // These two extended strings are safe to skip only when not
+            // requested. An explicit selection cannot pass field() above.
+            let index = match key {
+                "PGT" => 8,
+                "PID" => 9,
+                _ => Self::field(key)?,
+            };
+            if seen[index] { return None; }
+            seen[index] = true;
+            order[width] = index as u8;
+            width += 1;
+        }
+        if width == 0 || order[0] != 0 { return None; }
+        let extended = seen[8] || seen[9];
+        if self.firstLayout.is_none() {
+            self.firstLayout = Some((schema.to_owned(), order, width, extended));
+        }
+        Some((order, width, extended))
+    }
+
+    fn append(&mut self, vc: &VariantContext, record: &mut Record) -> Option<()> {
+        let raw = vc.getGenotypes().getUnparsedGenotypeData::<String>()?;
+        if vc.getNSamples() as usize != self.samples { return None; }
+        // The numeric scanner leaves the next tab unconsumed. Avoid
+        // searching a second time for the end of every sample. A missing,
+        // empty or extra column must still reach the regular decoder.
+        let (schema, tail) = raw.split_once('\t')?;
+        let (order, width, extended) = self.layout(schema)?;
+        let fields = &order[1..width];
+        // The FORMAT declaration applies to every sample in the row.
+        // Select the scanner once so the decimal-only path does not
+        // check for unused text on every token of every sample.
+        if extended {
+            self.appendSamples::<true>(vc, record, tail, fields)
+        } else {
+            self.appendSamples::<false>(vc, record, tail, fields)
+        }
+    }
+
+    #[inline]
+    fn appendCall(cell: &mut String, first: &str, pair: Option<(u8, &str)>) {
+        let Some((separator, second)) = pair else {
+            cell.push_str(first);
+            return;
+        };
+        // A valid single-byte str is ASCII. Append both bytes and the
+        // checked slash or pipe without two variable-size string copies.
+        if let ([a], [b]) = (first.as_bytes(), second.as_bytes()) {
+            cell.reserve(3);
+            cell.push(char::from(*a));
+            cell.push(char::from(separator));
+            cell.push(char::from(*b));
+        } else {
+            cell.push_str(first);
+            cell.push(char::from(separator));
+            cell.push_str(second);
+        }
+    }
+
+    fn appendSamples<const EXTENDED: bool>(
+        &self, vc: &VariantContext, record: &mut Record, mut tail: &str, fields: &[u8],
+    ) -> Option<()> {
+        // Genotype fields reuse a small set of immutable display strings.
+        // Keep this lookup local to the record. An index outside the table
+        // or a non-UTF-8 allele still requires the ordinary codec.
+        let mut display = [None; 10];
+        for (slot, allele) in display.iter_mut().zip(vc.getAlleles()) {
+            *slot = Some(if allele.isNoCall() {
+                "."
+            } else {
+                std::str::from_utf8(allele.getBases()).ok()?
+            });
+        }
+        let bases = |b: u8| {
+            if b == b'.' { Some(".") }
+            else { *display.get(usize::from(b.wrapping_sub(b'0')))? }
+        };
+        // This terminal renderer is used only for ordinary (non-molten)
+        // table rows. The caller restores the checkpoint on any fallback.
+        if record.cells.is_some() { return None; }
+        let mut separate = record.used != 0;
+        // Resolve the common GT-first selection once for the whole row.
+        // Reordered or repeated GT still follows the general ordered loop.
+        let after_call = self.selected.strip_prefix(&[0]).filter(|rest| !rest.contains(&0));
+        let cell = &mut record.text;
+        for i in 0..self.samples {
+            let sample = if i == 0 { tail } else { tail.strip_prefix('\t')? };
+            let (first, pair, consumed) = match sample.as_bytes() {
+                [a, sep @ (b'/' | b'|'), b, ..] => (bases(*a)?, Some((*sep, bases(*b)?)), 3),
+                [a, ..] => (bases(*a)?, None, 1),
+                _ => return None,
+            };
+            let mut cells = [MISSING_DATA; 8];
+            tail = match sample.as_bytes().get(consumed) {
+                None | Some(b'\t') => &sample[consumed..],
+                Some(b':') => Self::numeric::<EXTENDED>(&sample[consumed + 1..], fields, &mut cells)?,
+                _ => return None,
+            };
+            if let Some(fields) = after_call {
+                if separate { cell.push('\t'); } else { separate = true; }
+                Self::appendCall(cell, first, pair);
+                for &index in fields {
+                    cell.push('\t');
+                    cell.push_str(cells[index]);
+                }
+            } else {
+                for &index in &self.selected {
+                    if separate { cell.push('\t'); } else { separate = true; }
+                    if index == 0 {
+                        Self::appendCall(cell, first, pair);
+                    } else {
+                        cell.push_str(cells[index]);
+                    }
+                }
+            }
+        }
+        if !tail.is_empty() { return None; }
+        record.used += self.samples * self.selected.len();
+        Some(())
+    }
+}
+
 struct VariantsToTable {
+    tableFormat: Option<TableFormat>,
     fieldsToTake: Vec<String>,
     asFieldsToTake: Vec<(String, Option<VCFHeaderLineCount>)>,
     genotypeFieldsToTake: Vec<String>,
@@ -570,11 +794,16 @@ impl VariantsToTable {
             let count = header.getInfoHeaderLine(&key).map(|line| line.getCountType());
             (key, count)
         }).collect();
-        let asGenotypeFieldsToTake = specificGenotype.into_iter().map(|key| {
+        let asGenotypeFieldsToTake: Vec<_> = specificGenotype.into_iter().map(|key| {
             let count = header.getFormatHeaderLine(&key).map(|line| line.getCountType());
             (key, count)
         }).collect();
         Ok(Self {
+            tableFormat: if !split && !molten && asGenotypeFieldsToTake.is_empty()
+                && !enabled(args, "error-if-missing-data", false)
+            {
+                TableFormat::ordered(header, &samples, &genotype)
+            } else { None },
             fieldsToTake: fields, asFieldsToTake,
             genotypeFieldsToTake: genotype, asGenotypeFieldsToTake, samples,
             splitMultiAllelic: split, moltenizeOutput: molten,
@@ -622,6 +851,16 @@ impl VariantsToTable {
             } else {
                 handleMissingData(self.errorIfMissingData, key, records, vc)?;
             }
+        }
+        if let (Some(format), [record]) = (&mut self.tableFormat, &mut *records) {
+            let checkpoint = (record.text.len(), record.used);
+            if format.append(vc, record).is_some() {
+                record.text.push('\n');
+                return out.write_all(record.text.as_bytes()).map_err(internal);
+            }
+            // Never emit a partial row. The normal decoder owns all diagnostics.
+            record.text.truncate(checkpoint.0);
+            record.used = checkpoint.1;
         }
         // Resolve a lazy row only when a genotype field was requested. BCF and VCF
         // may expose different orders. Use the header offset only on a name match.

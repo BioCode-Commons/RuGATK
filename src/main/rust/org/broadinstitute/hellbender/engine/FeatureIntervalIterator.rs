@@ -54,6 +54,33 @@ pub(crate) fn recordFailure(error: &std::io::Error) -> Option<Failure> {
     Some(failure)
 }
 
+/// A malformed header reaches FeatureDataSource during reader construction.
+/// File discovery and index lookup still use their ordinary user diagnostics.
+#[cold]
+pub(crate) fn drivingHeaderError(path: &Path, error: std::io::Error) -> Failure {
+    use ruhtsjdk::htsjdk::tribble::TribbleException;
+    if error.get_ref().is_some_and(|cause| cause.is::<TribbleException>())
+        && error.to_string().starts_with("Unable to parse header with error:")
+    {
+        crate::multi_variant_walker_native::featureReaderError(path, error)
+    } else {
+        user(error)
+    }
+}
+
+/// Propagate unchecked decoding failures from local VCF traversal.
+/// The reader internally uses a URI. The driving feature reports a path.
+#[cold]
+pub(crate) fn drivingRecordError(path: Option<&Path>, mut error: std::io::Error) -> Failure {
+    use ruhtsjdk::htsjdk::tribble::TribbleException;
+    if let (Some(path), Some(cause)) = (path, error.get_mut().and_then(|e| e.downcast_mut::<TribbleException>())) {
+        let source = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+        cause.setSource(Some(&source.to_string_lossy()));
+        return queryFailure(error);
+    }
+    user(error)
+}
+
 #[cold]
 pub(crate) fn queryFailure(error: std::io::Error) -> Failure {
     recordFailure(&error).unwrap_or_else(|| user(error))

@@ -350,13 +350,59 @@ impl<'a> ReadsPathDataSource<'a> {
         MergingSamRecordIterator::new(merger, streams, true).map_err(bad_record)
     }
 
+
+    /// A quiet unfiltered counter consumes neither read groups nor progress
+    /// coordinates. Use the reader's checked quality view when a header lacks
+    /// groups. The usual length visitor is cheaper for grouped alignments.
+    pub(super) fn tryTraverseQuietLengths<T>(
+        &mut self,
+        filters: &mut [Predicate<'_>],
+        count: &mut T,
+        add: fn(&mut T, i32),
+        apply: impl Fn(&mut T, &SAMRecord) -> HtsResult<()>,
+    ) -> HtsResult<Option<u64>> {
+        use ruhtsjdk::htsjdk::samtools::{MetricQualityView, ValidationStringency};
+        let [reader] = self.readers.as_mut_slice() else { return Ok(None); };
+        if filters.is_empty()
+            || filters.iter().any(|p| p.inverted || !matches!(&p.filter, super::Filter::AllowAll))
+            || !self.sources[0].isBam()
+            || !self.headers[0].getReadGroups().is_empty()
+            || reader.isAsynchronous()
+            || reader.underlyingReader().getValidationStringency() != ValidationStringency::SILENT
+        {
+            return Ok(None);
+        }
+        let dict = self.headers[0].getSequenceDictionary();
+        let mut filter = super::read_filter::ReadFilter::fromList(filters, dict)?;
+        reader.prepare_packed_bam_scan(0);
+        let mut total = 0;
+        for item in reader.iterator().map_err(bad_record)?.into_metric_qualities() {
+            let row = item.map_err(bad_record)?;
+            total += 1;
+            match row.metric_quality_view().expect("metric iterator only returns packed or full reads") {
+                // The reader has established exact base and quality counts
+                // and checked the CIGAR and reference span for this layout.
+                MetricQualityView::Packed { qualities, .. } => add(count, qualities.len() as i32),
+                MetricQualityView::Full(read) => {
+                    if !filter.test(read)? { continue; }
+                    if super::mapped(read) {
+                        read.getAlignmentEnd().map_err(super::alignment_end_failure)?;
+                    }
+                    apply(count, read)?;
+                }
+            }
+        }
+        reader.close().map_err(bad_record)?;
+        Ok(Some(total))
+    }
+
     // A projected row necessarily passes Wellformed and AllowAll. A walker
     // with disabled defaults installs AllowAll even when no filter was named.
     // Do not bypass an inverted filter or any other delegate.
     pub(super) fn tryTraverseReadLengths(
         &mut self,
         filters: &mut [Predicate<'_>],
-        mut accept: impl FnMut(ReadLengthInput, &SAMSequenceDictionary) -> HtsResult<()>,
+        mut accept: impl FnMut(&ReadLengthInput, &SAMSequenceDictionary) -> HtsResult<()>,
     ) -> HtsResult<Option<u64>> {
         let [reader] = self.readers.as_mut_slice() else { return Ok(None); };
         if filters.is_empty() { return Ok(None); }
@@ -384,11 +430,19 @@ impl<'a> ReadsPathDataSource<'a> {
                 }
                 // Mirror ReadWalker::traverse for an unfiltered full row.
                 // A malformed mapped CIGAR must still fail before counting.
-                if !already_checked && super::mapped(read) {
-                    read.getAlignmentEnd().map_err(bad_record)?;
+                // Counts discard the end. A verified single full-length M
+                // has a valid CIGAR and no CG extension. Reuse the filter's
+                // SILENT-frame check without requiring qualities to exist.
+                // Any unproven layout must still run the ordinary decoder.
+                if !already_checked && super::mapped(read)
+                    && super::wellformed::single_match_quality_count(read).is_none()
+                {
+                    read.getAlignmentEnd().map_err(super::alignment_end_failure)?;
                 }
             }
-            accept(row, dict)
+            // Both counters finish using a row synchronously. Leave the
+            // full fallback record in its original visitor until it drops.
+            accept(&row, dict)
         }, bad_record)?;
         if !consumed {
             return Ok(None);

@@ -26,7 +26,7 @@ pub(super) fn has_read_group(read: &SAMRecord) -> HtsResult<bool> {
 // reference bases, contains no skipped region, and cannot be a CG sentinel.
 // Use this only while the local BAM frame is still intact. Avoid decoding a
 // Cigar and discarding it on records rejected by subsequent mate filters.
-fn single_match_quality_count(read: &SAMRecord) -> Option<bool> {
+pub(super) fn single_match_quality_count(read: &SAMRecord) -> Option<bool> {
     use ruhtsjdk::htsjdk::samtools::ValidationStringency;
     if read.getValidationStringency() != ValidationStringency::SILENT {
         return None;
@@ -66,7 +66,7 @@ pub(super) fn test(read: &SAMRecord, dict: &SAMSequenceDictionary) -> HtsResult<
             || single.is_none()
                 && read
                     .getAlignmentEnd()
-                    .map_err(bad_record)?
+                    .map_err(super::alignment_end_failure)?
                     .wrapping_sub(start)
                     .wrapping_add(1)
                     < 0

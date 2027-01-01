@@ -97,6 +97,15 @@ fn input_error(reason: impl Display) -> Failure {
 fn bad_record(reason: impl Display) -> Failure {
     Failure(3, reason.to_string())
 }
+// Lazy BAM decoding can fail while a filter or counter asks for the end.
+// Keep the exception class reported by the reader for an illegal CIGAR.
+fn alignment_end_failure(err: ruhtsjdk::htsjdk::samtools::SAMRecordError) -> Failure {
+    if matches!(err, ruhtsjdk::htsjdk::samtools::SAMRecordError::IllegalArgument(_)) {
+        bad_record(format!("{}: {err}", err.className()))
+    } else {
+        bad_record(err)
+    }
+}
 fn unsupported(reason: &str) -> Failure {
     Failure(69, format!("Native ReadWalker cannot yet honor {reason}"))
 }
@@ -419,7 +428,7 @@ fn traverse<T, E: Display>(
         // ReadWalker.getReadInterval checks the alignment even if every
         // filter is disabled. These tools do not consume a reference context.
         if !already_checked && wellformed::mapped(&read) {
-            read.getAlignmentEnd().map_err(bad_record)?;
+            read.getAlignmentEnd().map_err(alignment_end_failure)?;
         }
         apply(count, read)?;
     }
@@ -894,18 +903,19 @@ impl ReadProgress {
     }
 
     #[inline]
-    fn apply(&mut self, read: SAMRecord, apply: impl FnOnce(SAMRecord) -> HtsResult<()>) -> HtsResult<()> {
+    fn apply<R: std::borrow::Borrow<SAMRecord>>(&mut self, record: R, apply: impl FnOnce(R) -> HtsResult<()>) -> HtsResult<()> {
         if !self.timeToCheck() {
-            return apply(read);
+            return apply(record);
         }
-        let locus = if mapped(&read) && SimpleInterval::isValid(
-            Some(read.getReferenceName()), read.getAlignmentStart(), read.getAlignmentEnd().map_err(bad_record)?,
+        let read = record.borrow();
+        let locus = if mapped(read) && SimpleInterval::isValid(
+            Some(read.getReferenceName()), read.getAlignmentStart(), read.getAlignmentEnd().map_err(alignment_end_failure)?,
         ) {
             Some((read.getReferenceName().to_owned(), read.getAlignmentStart()))
         } else {
             None
         };
-        apply(read)?;
+        apply(record)?;
         self.update(locus)
     }
 
@@ -932,21 +942,29 @@ fn run<'a, T: Default, R: Display>(
     filter_options::native::checkResolvedInstances(args)?;
     let mut count = T::default();
     let mut progress = info.then(|| ReadProgress::start(seconds)).transpose()?;
-    let scanned = if let Some(add) = applyLength.filter(|_| regions.is_empty() && !unmapped) {
+    let lengths = applyLength.filter(|_| regions.is_empty() && !unmapped);
+    let quiet = if let Some(add) = lengths.filter(|_| !info) {
+        source.tryTraverseQuietLengths(&mut filters, &mut count, add, apply)?
+    } else {
+        None
+    };
+    let scanned = if quiet.is_some() {
+        quiet
+    } else if let Some(add) = lengths {
         source.tryTraverseReadLengths(&mut filters, |row, dict| match row {
             ReadLengthInput::Full(read) => match &mut progress {
-                Some(meter) => meter.apply(read, |read| apply(&mut count, &read)),
-                None => apply(&mut count, &read),
+                Some(meter) => meter.apply(read, |read| apply(&mut count, read)),
+                None => apply(&mut count, read),
             },
             ReadLengthInput::GroupedMatch { reference_index, start, length } => {
-                add(&mut count, length);
+                add(&mut count, *length);
                 if let Some(meter) = &mut progress {
                     if meter.timeToCheck() {
                         // The compact row already checked its full span and
                         // reference. Resolve the name only at a meter tick.
-                        let locus = dict.getSequenceByIndex(reference_index)
+                        let locus = dict.getSequenceByIndex(*reference_index)
                             .and_then(|s| s.getSequenceName())
-                            .map(|name| (name.to_owned(), start));
+                            .map(|name| (name.to_owned(), *start));
                         meter.update(locus)?;
                     }
                 }
@@ -961,7 +979,7 @@ fn run<'a, T: Default, R: Display>(
             Some(total) => total,
             None => source.traverse_owned(
                 &regions, unmapped, &mut filters, &mut (&mut count, &mut progress),
-                |(state, meter), read| meter.apply(read, |read| apply(state, &read)),
+                |(state, meter), read| meter.apply(&read, |read| apply(state, read)),
             )?,
         };
         Predicate::report(&filters, total);

@@ -108,6 +108,7 @@ fn openLocal(path: &Path, indexed: bool, uri: Option<&str>) -> HtsResult<VCFStre
             absolute.display()
         )));
     }
+    let driving = uri.is_some();
     let local;
     let uri = match uri {
         Some(uri) => uri,
@@ -117,7 +118,10 @@ fn openLocal(path: &Path, indexed: bool, uri: Option<&str>) -> HtsResult<VCFStre
         }
     };
     crate::feature_manager_native::checkDrivingVariantCodec(path, uri)?;
-    VCFStreamReader::openWithRequirement(path, None, indexed).map_err(user)
+    VCFStreamReader::openWithRequirement(path, None, indexed).map_err(|e| {
+        if driving { crate::feature_interval_iterator_native::drivingHeaderError(path, e) }
+        else { user(e) }
+    })
 }
 
 pub(crate) fn invalid_interval(spec: &str, lengths: &BTreeMap<String, i32>) -> Failure {
@@ -169,11 +173,19 @@ pub(crate) fn cursor<'a>(
     reader: &'a mut VCFStreamReader,
     range: Option<&SimpleInterval>,
 ) -> HtsResult<Cursor<'a>> {
+    cursorWithSource(reader, range, None)
+}
+
+fn cursorWithSource<'a>(
+    reader: &'a mut VCFStreamReader,
+    range: Option<&SimpleInterval>,
+    path: Option<&Path>,
+) -> HtsResult<Cursor<'a>> {
     match range {
         Some(i) => reader.query(i.getContig(), i.getStart(), i.getEnd()),
         None => reader.iterator(),
     }
-    .map_err(user)
+    .map_err(|e| crate::feature_interval_iterator_native::drivingRecordError(path, e))
 }
 
 pub(crate) fn overlaps_previous(previous: Option<&SimpleInterval>, vc: &VCFStreamRecord) -> bool {
@@ -205,7 +217,7 @@ pub(crate) fn traverse(
         .transpose()?;
     let reader = open(input, specs.intervalsSpecified())?;
     let ranges = drivingIntervals(reader.getHeader(), specs, reference.as_ref())?;
-    traverseLocal(reader, ranges, reference, apply)
+    traverseLocal(reader, ranges, reference, None, apply)
 }
 
 /// Only callers declaring a scalar GATKPath use this entry. Other walkers
@@ -238,7 +250,8 @@ pub(crate) fn traversePaths(
     }
     // FeatureDataSource opens the reader before asking it about the index.
     // The same reader retains any discovered index for subsequent queries.
-    let mut reader = openLocal(input.toPath()?, false, Some(input.getURIString()))?;
+    let path = input.toPath()?;
+    let mut reader = openLocal(path, false, Some(input.getURIString()))?;
     let indexed = reader.isQueryable().map_err(user)?;
     let name = input.getRawInputString();
     crate::required_interval_argument_collection::checkIndex(
@@ -251,22 +264,33 @@ pub(crate) fn traversePaths(
     if !ranges.is_empty() && !indexed {
         return Err(user(format!("Input {name} must support random access to enable traversal by intervals. If it's a file, please index it using the bundled tool IndexFeatureFile")));
     }
-    traverseLocal(reader, ranges, reference, apply)
+    traverseLocal(reader, ranges, reference, Some(path), apply)
 }
 
 fn traverseLocal(
     mut reader: VCFStreamReader,
     ranges: Vec<SimpleInterval>,
     reference: Option<crate::reference_context_native::ReferenceContext>,
+    path: Option<&Path>,
     mut apply: impl FnMut(VariantSite<'_>) -> std::io::Result<()>,
 ) -> HtsResult<Vec<SimpleInterval>> {
     let mut previous = None;
     for i in 0..ranges.len().max(1) {
-        for row in cursor(&mut reader, ranges.get(i))? {
-            let variant = row.map_err(user)?;
+        for row in cursorWithSource(&mut reader, ranges.get(i), path)? {
+            let variant = row.map_err(|e| crate::feature_interval_iterator_native::drivingRecordError(path, e))?;
             if !overlaps_previous(previous, &variant) {
-                SimpleInterval::validatePositions(variant.getContig(), variant.getStart(), variant.getEnd())
-                    .map_err(|e| Failure(3, e.to_string()))?;
+                // Both text decoders construct an immutable ReferenceBlock
+                // only after checking the contig, positive start and end >=
+                // start. Every other row, including BCF, still needs validation.
+                match &variant {
+                    VCFStreamRecord::ReferenceBlock { .. } => debug_assert!(
+                        SimpleInterval::isValid(variant.getContig(), variant.getStart(), variant.getEnd())
+                    ),
+                    VCFStreamRecord::Parsed(_) => {
+                        SimpleInterval::validatePositions(variant.getContig(), variant.getStart(), variant.getEnd())
+                            .map_err(|e| Failure(3, e.to_string()))?;
+                    }
+                }
                 apply(VariantSite::Local(&variant)).map_err(user)?;
             }
         }

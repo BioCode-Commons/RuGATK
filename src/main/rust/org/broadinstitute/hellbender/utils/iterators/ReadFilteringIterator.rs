@@ -23,13 +23,7 @@ where
     }
 
     pub fn newChecked(nestedIterator: Option<I>, readFilter: Option<F>) -> HtsResult<Self> {
-        let null = || {
-            Failure(
-                3,
-                "java.lang.IllegalArgumentException: Null object is not allowed here.".into(),
-            )
-        };
-        Self::new(nestedIterator.ok_or_else(null)?, readFilter.ok_or_else(null)?)
+        Self::new(crate::utils::nonNull(nestedIterator)?, crate::utils::nonNull(readFilter)?)
     }
 
     pub fn hasNext(&self) -> bool {

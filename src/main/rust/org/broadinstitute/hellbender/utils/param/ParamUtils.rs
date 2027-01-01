@@ -5,6 +5,7 @@
 
 use crate::failure::{Failure, HtsResult};
 use crate::gatk_exception::GATKException;
+use crate::utils::{nonNull, nonNullWithMessage, validateArg};
 use rupicard_jdk::java::{
     lang::{double, j_str::JStr},
     util::formatter::DoubleFormat,
@@ -22,14 +23,6 @@ pub const INV_LOG_2: f64 = 1.0 / std::f64::consts::LN_2;
 
 fn illegal(message: impl Display) -> Failure {
     Failure(3, format!("java.lang.IllegalArgumentException: {message}"))
-}
-
-fn validateArg(condition: bool, message: impl Display) -> HtsResult<()> {
-    if condition {
-        Ok(())
-    } else {
-        Err(illegal(message))
-    }
 }
 
 pub fn inRange<T: PartialOrd>(val: T, min: T, max: T, message: impl Display) -> HtsResult<T> {
@@ -114,7 +107,7 @@ pub fn writeStringListToFile<'a>(
     stringIterator: Option<impl IntoIterator<Item = Option<&'a str>>>,
     outputFile: &Path,
 ) -> HtsResult<()> {
-    let strings = stringIterator.ok_or_else(|| illegal("String list cannot be null"))?;
+    let strings = nonNullWithMessage(stringIterator, "String list cannot be null")?;
     write_file(outputFile, |writer| {
         for s in strings {
             writeln!(writer, "{}", s.unwrap_or("null"))?;
@@ -124,7 +117,7 @@ pub fn writeStringListToFile<'a>(
 }
 
 pub fn writeValuesToFile(data: Option<&[f64]>, outputFile: &Path) -> HtsResult<()> {
-    let data = data.ok_or_else(|| illegal("input data cannot be null"))?;
+    let data = nonNullWithMessage(data, "input data cannot be null")?;
     let separator = if cfg!(windows) { "\r\n" } else { "\n" };
     write_file(outputFile, |writer| {
         for &value in data {
@@ -135,7 +128,7 @@ pub fn writeValuesToFile(data: Option<&[f64]>, outputFile: &Path) -> HtsResult<(
 }
 
 pub fn readValuesFromFile(inputFile: Option<&Path>) -> HtsResult<Vec<f64>> {
-    let path = inputFile.ok_or_else(|| illegal("input file cannot be null"))?;
+    let path = nonNullWithMessage(inputFile, "input file cannot be null")?;
     let mut reader = BufReader::new(File::open(path).map_err(io_failure)?);
     let mut result = Vec::new();
     let mut bytes = Vec::new();
@@ -180,8 +173,7 @@ pub fn inRangeDoubleRange(
     value: f64,
     definition: Option<&str>,
 ) -> HtsResult<f64> {
-    let (mut min, mut max) =
-        validRange.ok_or_else(|| illegal("Null object is not allowed here."))?;
+    let (mut min, mut max) = nonNull(validRange)?;
     if double_order(min, max).is_gt() {
         std::mem::swap(&mut min, &mut max);
     }
@@ -208,7 +200,7 @@ pub fn inRangeIntRange(
     value: i32,
     definition: Option<&str>,
 ) -> HtsResult<i32> {
-    let (a, b) = validRange.ok_or_else(|| illegal("Null object is not allowed here."))?;
+    let (a, b) = nonNull(validRange)?;
     let (min, max) = (a.min(b), a.max(b));
     if !(min..=max).contains(&value) {
         let prefix = definition.map_or_else(

@@ -24,15 +24,9 @@ where
     }
 
     pub fn newChecked(nestedIterator: Option<I>, readTransformer: Option<F>) -> HtsResult<Self> {
-        let null = || {
-            Failure(
-                3,
-                "java.lang.IllegalArgumentException: Null object is not allowed here.".into(),
-            )
-        };
         Ok(Self::new(
-            nestedIterator.ok_or_else(null)?,
-            readTransformer.ok_or_else(null)?,
+            crate::utils::nonNull(nestedIterator)?,
+            crate::utils::nonNull(readTransformer)?,
         ))
     }
 

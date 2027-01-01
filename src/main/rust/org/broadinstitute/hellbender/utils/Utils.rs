@@ -1,6 +1,120 @@
-//! Shared runtime settings from GATK Utils.
+//! Shared argument checks and runtime settings from GATK Utils.
 
+use crate::failure::{Failure, HtsResult};
+use std::fmt::Display;
 use std::sync::{Mutex, OnceLock};
+
+fn illegal_argument(message: impl Display) -> Failure {
+    Failure(3, format!("java.lang.IllegalArgumentException: {message}"))
+}
+
+#[allow(non_snake_case)]
+pub fn nonNull<T>(object: Option<T>) -> HtsResult<T> {
+    nonNullWithMessage(object, "Null object is not allowed here.")
+}
+
+/// Utils.nonNull(T, String). Format diagnostics only on the error path.
+#[allow(non_snake_case)]
+pub fn nonNullWithMessage<T>(object: Option<T>, message: impl Display) -> HtsResult<T> {
+    object.ok_or_else(|| illegal_argument(message))
+}
+
+/// Utils.nonNull(T, Supplier<String>). The supplier must not run on success.
+#[allow(non_snake_case)]
+pub fn nonNullWithSupplier<T, S: Display>(
+    object: Option<T>,
+    message: impl FnOnce() -> S,
+) -> HtsResult<T> {
+    object.ok_or_else(|| illegal_argument(message()))
+}
+
+#[allow(non_snake_case)]
+pub fn nonEmpty<T>(collection: Option<&[T]>) -> HtsResult<&[T]> {
+    nonEmptyWithMessage(collection, "collection must not be null or empty.")
+}
+
+/// Utils.nonEmpty(Collection, String). Return a view of the original collection.
+#[allow(non_snake_case)]
+pub fn nonEmptyWithMessage<'a, T>(
+    collection: Option<&'a [T]>,
+    message: &str,
+) -> HtsResult<&'a [T]> {
+    let values = nonNullWithMessage(collection, format_args!("The collection is null: {message}"))?;
+    if values.is_empty() {
+        return Err(illegal_argument(format_args!("The collection is empty: {message}")));
+    }
+    Ok(values)
+}
+
+#[allow(non_snake_case)]
+pub fn isNonEmpty<T>(collection: Option<&[T]>) -> bool {
+    collection.is_some_and(|values| !values.is_empty())
+}
+
+/// Utils.nonEmpty(String). An empty string and a null reference have distinct diagnostics.
+#[allow(non_snake_case)]
+pub fn nonEmptyString(string: Option<&str>) -> HtsResult<&str> {
+    nonEmptyStringWithMessage(string, "string must not be null or empty")
+}
+
+#[allow(non_snake_case)]
+pub fn nonEmptyStringWithMessage<'a>(string: Option<&'a str>, message: &str) -> HtsResult<&'a str> {
+    let value = nonNullWithMessage(string, format_args!("The string is null: {message}"))?;
+    if value.is_empty() {
+        return Err(illegal_argument(format_args!("The string is empty: {message}")));
+    }
+    Ok(value)
+}
+
+#[allow(non_snake_case)]
+pub fn containsNoNull<T>(collection: Option<&[Option<T>]>, message: &str) -> HtsResult<()> {
+    let values = nonNullWithMessage(collection, message)?;
+    if values.iter().any(Option::is_none) {
+        return Err(illegal_argument(message));
+    }
+    Ok(())
+}
+
+#[allow(non_snake_case)]
+pub fn validateArg(condition: bool, message: impl Display) -> HtsResult<()> {
+    if condition {
+        Ok(())
+    } else {
+        Err(illegal_argument(message))
+    }
+}
+
+#[allow(non_snake_case)]
+pub fn validateArgWithSupplier<S: Display>(
+    condition: bool,
+    message: impl FnOnce() -> S,
+) -> HtsResult<()> {
+    if condition {
+        Ok(())
+    } else {
+        Err(illegal_argument(message()))
+    }
+}
+
+pub fn validate(condition: bool, message: impl Display) -> HtsResult<()> {
+    if condition {
+        Ok(())
+    } else {
+        Err(Failure(3, format!("java.lang.IllegalStateException: {message}")))
+    }
+}
+
+#[allow(non_snake_case)]
+pub fn validateWithSupplier<S: Display>(
+    condition: bool,
+    message: impl FnOnce() -> S,
+) -> HtsResult<()> {
+    if condition {
+        Ok(())
+    } else {
+        Err(Failure(3, format!("java.lang.IllegalStateException: {}", message())))
+    }
+}
 
 /// Utils.getDuplicatedItems for command-line names. Collectors.toSet()
 /// grows a new set as duplicates arrive. Presizing it with the number of
@@ -48,6 +162,20 @@ pub(crate) fn validIndex(index: i32, length: i32) -> crate::sample_list::SampleR
         )));
     }
     Ok(index)
+}
+
+/// Utils.validIndex(int, int, String) uses the supplied diagnostic at either bound.
+#[allow(non_snake_case)]
+pub fn validIndexWithMessage(
+    index: i32,
+    length: i32,
+    error_message: &str,
+) -> crate::sample_list::SampleResult<i32> {
+    if index < 0 || index >= length {
+        Err(crate::sample_list::illegal(error_message))
+    } else {
+        Ok(index)
+    }
 }
 
 const GATK_RANDOM_SEED: i64 = 47_382_911;

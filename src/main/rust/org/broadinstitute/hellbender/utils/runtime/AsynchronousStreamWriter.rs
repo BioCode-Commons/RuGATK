@@ -97,12 +97,8 @@ impl<T: Send + 'static> AsynchronousStreamWriter<T> {
     }
 
     pub fn startBatchWrite(&mut self, batchList: impl Into<Option<Vec<T>>>) -> HtsResult<()> {
-        let batchList = batchList.into().ok_or_else(|| {
-            Failure(3, "java.lang.IllegalArgumentException: Null object is not allowed here.".into())
-        })?;
-        if batchList.is_empty() {
-            return Err(Failure(3, "java.lang.IllegalArgumentException: The collection is empty: collection must not be null or empty.".into()));
-        }
+        let batchList = crate::utils::nonNull(batchList.into())?;
+        crate::utils::nonEmpty(Some(batchList.as_slice()))?;
         if self.previousBatch.is_some() {
             return Err(Failure(
                 3,

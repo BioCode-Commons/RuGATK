@@ -1,7 +1,7 @@
 //! Borrow the argument list from the script executor until the process exits.
 #![allow(non_snake_case)]
 use crate::{
-    failure::{Failure, HtsResult},
+    failure::HtsResult,
     input_stream_settings::InputStreamSettings,
     output_stream_settings::OutputStreamSettings,
 };
@@ -53,20 +53,8 @@ impl<'a> ProcessSettings<'a> {
     /// Validate arguments at a nullable language boundary. A Rust slice of
     /// strings already enforces both non-null constraints in the normal path.
     pub fn checkCommand(command: Option<&[Option<String>]>) -> HtsResult<()> {
-        let c = command.ok_or_else(|| {
-            Failure(
-                3,
-                "java.lang.IllegalArgumentException: Null object is not allowed here.".into(),
-            )
-        })?;
-        if c.iter().any(Option::is_none) {
-            return Err(Failure(
-                3,
-                "java.lang.IllegalArgumentException: Command is not allowed to contain nulls"
-                    .into(),
-            ));
-        }
-        Ok(())
+        let args = crate::utils::nonNull(command)?;
+        crate::utils::containsNoNull(Some(args), "Command is not allowed to contain nulls")
     }
     pub fn getCommand(&self) -> &[String] {
         &self.command

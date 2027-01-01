@@ -42,11 +42,7 @@ impl<I: Iterator<Item = AlignmentContext>> AllLocusIterator<I> {
         interval: Option<SimpleInterval>,
         nestedLocusIterator: Option<I>,
     ) -> HtsResult<Self> {
-        let null = || Failure(
-            3,
-            "java.lang.IllegalArgumentException: Null object is not allowed here.".into(),
-        );
-        Self::new(interval.ok_or_else(null)?, nestedLocusIterator.ok_or_else(null)?)
+        Self::new(crate::utils::nonNull(interval)?, crate::utils::nonNull(nestedLocusIterator)?)
     }
 
     pub fn hasNext(&self) -> bool {

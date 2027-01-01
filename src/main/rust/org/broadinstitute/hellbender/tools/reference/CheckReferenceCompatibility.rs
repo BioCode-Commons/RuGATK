@@ -47,7 +47,7 @@ mod native {
         queryname_sam::{exception, scalarGATKPath, withParsedArguments},
         read_input_argument_collection::{bindReadValidationStringency, BoundReadPaths},
         required_interval_argument_collection::ReadIntervalOptions,
-        read_walker_native::ReadsPathDataSource,
+        read_walker_native::{sam::ReadToolOptions, ReadsPathDataSource},
         reference_context_native::ReferenceContext,
         reference_input_argument_collection::ReferenceInputArgumentCollection,
         reference_pair::{ReferencePair, Status},
@@ -79,6 +79,7 @@ mod native {
         comparisons: Vec<GATKPath<'a>>,
         variant: Option<GATKPath<'a>>,
         master: Option<GATKPath<'a>>,
+        seconds: f64,
     }
 
     fn reference_path(path: PathBuf) -> HtsResult<Reference> {
@@ -164,6 +165,7 @@ mod native {
                 Ok(())
             };
             validate_intervals(reads.as_ref().map(|r| r.getHeader().getSequenceDictionary()))?;
+            crate::progress_meter::ProgressMeter::validateSeconds(paths.seconds)?;
             Self::initializeSequenceDictionaryForInput(
                 paths.variant.as_ref(), reads, supplied_reference, paths.comparisons,
             )
@@ -365,7 +367,7 @@ mod native {
         }
     }
     pub fn run_os(args: &[impl AsRef<OsStr>]) -> ExitCode {
-        let fields = [
+        let mut fields = vec![
             Spec::new("help", "h", true, true),
             Spec::new("references-to-compare", "refcomp", false, true).taggable(),
             Spec::new("variant", "V", false, false).taggable(),
@@ -384,8 +386,13 @@ mod native {
             Spec::new("output", "O", false, false).taggable(),
             Spec::new("tmp-dir", "", false, false).taggable(),
             Spec::new("QUIET", "", true, false),
-            Spec::new("verbosity", "", false, false),
+            Spec::new("verbosity", "verbosity", false, false),
+            Spec::new("add-output-sam-program-record", "add-output-sam-program-record", true, false),
+            Spec::new("add-output-vcf-command-line", "add-output-vcf-command-line", true, false),
         ];
+        // This command disables dictionary validation through NoValidationCollection.
+        ReadToolOptions::extend_inherited(&mut fields);
+        fields.extend_from_slice(ReadToolOptions::WRITER_ARGUMENTS);
         let usage = ToolUsage::CheckReferenceCompatibility;
         crate::variant_walker::native::report(withParsedArguments(args, &fields, Some(usage), |args| {
             // NamedArgumentDefinition warns before --verbosity or --QUIET
@@ -393,30 +400,38 @@ mod native {
             for message in &args.warnings {
                 warning("NamedArgumentDefinition", format_args!("{message}"));
             }
-            let bind = || {
+            let bind = || -> HtsResult<_> {
                 let verbosity = crate::logging_utils::bindVerbosity(args.get("verbosity"))?;
                 bindReadValidationStringency(args)?;
+                ReadToolOptions::validate_shard_limit(args)?;
+                let options = ReadIntervalOptions::bind_set(args)?;
                 // Construct argument values without opening any providers. A
                 // malformed argument precedes even an inaccessible input URI.
                 let comparisons = comparisonReferences(args)?;
                 let sources = BoundReadPaths::bindOptionalInputs(args)?;
+                let seconds = ReadToolOptions::parse_seconds(args)?;
+                let options = options.bind_merge(args)?;
                 let reference = OptionalReferenceInputArgumentCollection::new(scalarGATKPath(args, "reference"))?;
+                let retries = crate::read_walker_native::bindReadRetries(args)?;
                 let variant = GATKPath::fromArguments(args, "variant")?;
                 let master = GATKPath::fromArguments(args, "sequence-dictionary")?;
+                let options = options.bind_exclusion(args)?.bind_padding(args)?;
                 let output = GATKPath::fromArguments(args, "output")?;
                 let tmp = GATKPath::fromArguments(args, "tmp-dir")?;
                 let reads = BoundReadPaths::bindRemaining(args, sources)?;
-                let options = ReadIntervalOptions::bind(args)?;
-                if comparisons.is_empty() {
-                    return Err(Failure(1, "Argument references-to-compare was missing: Argument 'references-to-compare' is required".into()));
-                }
-                let paths = InputPaths { reads, reference, comparisons, variant, master };
-                Ok((options, paths, output, tmp, verbosity))
+                let paths = InputPaths { reads, reference, comparisons, variant, master, seconds };
+                Ok((options, paths, output, tmp, verbosity, retries))
             };
-            let (options, paths, output, tmp, verbosity) = bind()
+            let (options, paths, output, tmp, verbosity, retries) = bind()
                 .inspect_err(|_| usage.print_parse_error_usage())?;
+            if paths.comparisons.is_empty() {
+                let error = Failure(1, "Argument references-to-compare was missing: Argument 'references-to-compare' is required".into());
+                usage.print_read_interval_error_usage(args, &error);
+                return Err(error);
+            }
             let temp = tmp.as_ref().map(GATKPath::asHtsPath);
             withReferenceStartup(args, super::TOOL, verbosity, temp, |_| {
+                crate::command_line_program_native::validateGcsMaxRetries(retries)?;
                 CheckReferenceCompatibility::onTraversalStart(args, options, paths)?.traverse(args, output.as_ref())
             })
         }))

@@ -40,12 +40,27 @@ impl FixVcfHeader {
         check_first: i32,
         enforce: bool,
     ) -> NativeResult<i32> {
+        Self::do_work_with_paths(Some(input), Some(output), header, check_first, enforce)
+    }
+
+    /// A cleared path fails when Picard first uses it. In particular, an
+    /// unreadable input or incompatible replacement header precedes a null output.
+    pub fn do_work_with_paths(
+        input: Option<&str>,
+        output: Option<&str>,
+        header: Option<&str>,
+        check_first: i32,
+        enforce: bool,
+    ) -> NativeResult<i32> {
         Self::customCommandLineValidation(header, check_first)?;
+        let input = input.ok_or(
+            r#"java.lang.NullPointerException: Cannot invoke "picard.nio.PicardHtsPath.toPath()" because "this.INPUT" is null"#,
+        )?;
         let input = local_path(input)?;
-        IOUtil::assertFileIsReadable(&input)?;
+        IOUtil::assertFileIsReadable(&input).map_err(|e| format!("{}: {e}", e.className()))?;
         let header = header.map(local_path).transpose()?;
         if let Some(path) = &header {
-            IOUtil::assertFileIsReadable(path)?;
+            IOUtil::assertFileIsReadable(path).map_err(|e| format!("{}: {e}", e.className()))?;
         }
 
         // The original reader remains untouched until the output pass.
@@ -76,6 +91,9 @@ impl FixVcfHeader {
 
         // Delay the output check until discovery and sample validation have
         // succeeded. Protect the input files if OUTPUT names an existing alias.
+        let output = output.ok_or(
+            r#"java.lang.NullPointerException: Cannot invoke "java.nio.file.Path.toRealPath(java.nio.file.LinkOption[])" because "path" is null"#,
+        )?;
         if Path::new(output).exists() {
             let files = std::iter::once(&input)
                 .chain(&header)

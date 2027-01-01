@@ -7,7 +7,7 @@ use crate::{
     queryname_sam::exception,
     variant_walker::native::user,
     variant_walker_base_native::{
-        enabled, getDefaultToolVCFHeaderLines, internal, run_cli, writerError, VariantWalkerBase,
+        enabled, getDefaultToolVCFHeaderLines, internal, run_cli_with_usage, writerError, VariantWalkerBase,
     },
 };
 use ruhtsjdk::htsjdk::{
@@ -27,6 +27,7 @@ use std::{ffi::OsStr, fs::File, process::ExitCode};
 const DICTIONARY_ARGUMENT_NAME: &str = "source-dictionary";
 const REPLACE_ARGUMENT_NAME: &str = "replace";
 const OPTIONS: &[Spec<'static>] = &[
+    crate::read_input_argument_collection::READ_VALIDATION_STRINGENCY,
     Spec::new("output", "O", false, false).required().taggable(),
     Spec::new(DICTIONARY_ARGUMENT_NAME, "", false, false).taggable(),
     Spec::new(REPLACE_ARGUMENT_NAME, "", true, false),
@@ -134,5 +135,5 @@ fn execute(args: &ParsedArguments<'_>) -> HtsResult<()> {
 }
 
 pub fn run_os(args: &[impl AsRef<OsStr>]) -> ExitCode {
-    run_cli(args, OPTIONS, execute)
+    run_cli_with_usage("UpdateVCFSequenceDictionary", args, OPTIONS, execute)
 }

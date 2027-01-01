@@ -16,7 +16,7 @@ use crate::{
 use ruhtsjdk::htsjdk::{
     io::{HtsPath, IOPath},
     samtools::{
-        QueryInterval, ReadLengthInput, SAMRecord, SAMSequenceDictionary, SamInputResource, SamReaderFactory,
+        QueryInterval, ReadLengthProjection, SAMRecord, SAMSequenceDictionary, SamInputResource, SamReaderFactory,
         SamReaderFactoryOption, ValidationStringency,
     },
 };
@@ -471,6 +471,7 @@ pub(crate) fn open_bound_reader(
         stringency,
         cache_index,
         true,
+        false,
     )
 }
 
@@ -516,6 +517,7 @@ fn open_source(
     stringency: &str,
     cache_index: bool,
     warn_index_resolution: bool,
+    local_regions: bool,
 ) -> HtsResult<ruhtsjdk::htsjdk::samtools::FactorySamReader<'static>> {
     // Both callers check for a required CRAM reference before resolving
     // the input and index paths.
@@ -528,7 +530,11 @@ fn open_source(
         factory.setUseAsyncIo(config.samjdk_use_async_io_read_samtools());
     }
     if let Some(reference) = reference {
-        factory.referenceSequence(reference).map_err(input_error)?;
+        if local_regions && source.isCram() {
+            factory.localReferenceRegions(reference).map_err(input_error)?;
+        } else {
+            factory.referenceSequence(reference).map_err(input_error)?;
+        }
     }
     if cache_index {
         factory.enable([SamReaderFactoryOption::CACHE_FILE_BASED_INDEXES]);
@@ -779,6 +785,15 @@ fn openReadTraversal<'a>(
     reference: Option<&str>,
     bound: Option<TraversalPaths<'a>>,
 ) -> HtsResult<(ReadsPathDataSource<'a>, Vec<QueryInterval>, bool)> {
+    openReadTraversalForCounts(args, reference, bound, false)
+}
+
+fn openReadTraversalForCounts<'a>(
+    args: &'a ParsedArguments<'_>,
+    reference: Option<&str>,
+    bound: Option<TraversalPaths<'a>>,
+    local_regions: bool,
+) -> HtsResult<(ReadsPathDataSource<'a>, Vec<QueryInterval>, bool)> {
     let unbound;
     let (reads, reference, master, seconds, intervals) = match bound {
         Some(paths) => (
@@ -792,7 +807,7 @@ fn openReadTraversal<'a>(
     let master = master.as_ref().map(crate::reference_utils_native::loadFastaDictionaryPath).transpose()?;
     let path = reference.getReferencePath()?;
     let open = || match reads {
-        Some(paths) => ReadsPathDataSource::openBound(args, path, false, paths),
+        Some(paths) => ReadsPathDataSource::openBoundWithRegions(args, path, false, paths, local_regions),
         None => ReadsPathDataSource::new(args, path),
     };
     // getBestAvailableSequenceDictionary prefers the master, then the
@@ -938,7 +953,7 @@ fn run<'a, T: Default, R: Display>(
 ) -> HtsResult<()> {
     let info = crate::command_line_program_native::infoEnabled();
     let seconds = bound.seconds;
-    let (mut source, regions, unmapped) = openReadTraversal(args, None, Some(bound))?;
+    let (mut source, regions, unmapped) = openReadTraversalForCounts(args, None, Some(bound), applyLength.is_some())?;
     filter_options::native::checkResolvedInstances(args)?;
     let mut count = T::default();
     let mut progress = info.then(|| ReadProgress::start(seconds)).transpose()?;
@@ -952,11 +967,11 @@ fn run<'a, T: Default, R: Display>(
         quiet
     } else if let Some(add) = lengths {
         source.tryTraverseReadLengths(&mut filters, |row, dict| match row {
-            ReadLengthInput::Full(read) => match &mut progress {
+            ReadLengthProjection::Full(read) => match &mut progress {
                 Some(meter) => meter.apply(read, |read| apply(&mut count, read)),
                 None => apply(&mut count, read),
             },
-            ReadLengthInput::GroupedMatch { reference_index, start, length } => {
+            ReadLengthProjection::SingleMatch { reference_index, start, length, .. } => {
                 add(&mut count, *length);
                 if let Some(meter) = &mut progress {
                     if meter.timeToCheck() {

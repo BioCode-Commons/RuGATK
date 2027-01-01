@@ -326,9 +326,17 @@ pub(crate) struct VariantWalkerBase<R = Box<dyn VCFReader>> {
     ranges: Vec<SimpleInterval>,
 }
 
+pub(crate) enum TableProjection<'a> {
+    Columns(&'a [String]),
+    InfoColumns(&'a [String], bool),
+    Default,
+    Wildcard,
+}
+
 enum IntervalAccess<'a> {
     Query,
     Traversal {
+        table: Option<TableProjection<'a>>,
         intervals: ReadIntervalOptions,
         variant: Option<&'a HtsPath>,
         reference: Option<&'a ReferenceContext>,
@@ -371,7 +379,7 @@ impl VariantWalkerBase {
         reads: Option<(&SAMSequenceDictionary, bool)>,
         temp: Option<&std::path::Path>,
     ) -> HtsResult<Self> {
-        Self::prepareTraversal(args, resources, intervals, variant, reference, master, reads, temp)
+        Self::prepareTraversal(args, resources, intervals, variant, reference, master, reads, temp, None)
     }
 
     // MultiVariantWalker constructs FeatureInput(path), even for a single -V.
@@ -467,11 +475,12 @@ impl<R: DrivingInput> VariantWalkerBase<R> {
         master: Option<&SAMSequenceDictionary>,
         reads: Option<(&SAMSequenceDictionary, bool)>,
         temp: Option<&std::path::Path>,
+        table: Option<TableProjection<'_>>,
     ) -> HtsResult<Self> {
         // VariantWalkerBase prefers a full driving dictionary. An absent
         // or index-only dictionary falls back to GATKTool's master first.
         Self::openWithDictionary(args, resources, Some(DRIVING_VARIANT_FILE), master,
-            IntervalAccess::Traversal { intervals, variant, reference, reads, temp },
+            IntervalAccess::Traversal { table, intervals, variant, reference, reads, temp },
             crate::feature_interval_iterator_native::drivingHeaderError, |driving, reference| {
                 VariantWalkerBase::defaultDictionary(driving, master.or(reference).or_else(|| reads.map(|r| r.0)))
             })
@@ -566,7 +575,19 @@ impl<R: DrivingInput> VariantWalkerBase<R> {
                 IntervalAccess::Query => {}
             }
             crate::feature_manager_native::checkDrivingVariantCodec(path, input.getURIString())?;
-            R::local(path).map_err(|e| reader_error(path, e))?
+            if let IntervalAccess::Traversal { table: Some(projection), .. } = &intervalAccess {
+                let table = match projection {
+                    TableProjection::Columns(keys) => VCFFileReader::withTableColumns(path, false, keys),
+                    TableProjection::InfoColumns(keys, site_only) =>
+                        VCFFileReader::withCachedTableColumns(path, false, keys, *site_only),
+                    TableProjection::Default => VCFFileReader::withDefaultTable(path, false),
+                    TableProjection::Wildcard => VCFFileReader::withWildcardTable(path, false),
+                };
+                let reader: Box<dyn VCFReader> = Box::new(table.map_err(|e| reader_error(path, e))?);
+                reader.into()
+            } else {
+                R::local(path).map_err(|e| reader_error(path, e))?
+            }
         };
         let indexed = reader.indexed().map_err(user)?;
         checkIndex(name, drivingName.or(tag), indexed)?;
@@ -844,6 +865,30 @@ pub(crate) fn run_cli(
     run_cli_with_plugins(args, specific, |_| Ok(()), |parsed, ()| execute(parsed))
 }
 
+pub(crate) fn run_cli_with_usage(
+    name: &str,
+    args: &[impl AsRef<OsStr>],
+    specific: &[Spec<'static>],
+    execute: impl FnOnce(&ParsedArguments<'_>) -> HtsResult<()>,
+) -> ExitCode {
+    let usage = crate::main_program::ToolUsage::from_pages(name);
+    crate::variant_walker::native::report(run_with_tool_usage(
+        args,
+        specific,
+        usage,
+        |parsed| {
+            crate::read_input_argument_collection::bindReadValidationStringency(parsed)
+                .inspect_err(|_| {
+                    if let Some(tool) = usage {
+                        tool.print_parse_error_usage();
+                    }
+                })?;
+            Ok(())
+        },
+        |parsed, ()| execute(parsed),
+    ))
+}
+
 pub(crate) fn run_cli_with_plugins<T>(
     args: &[impl AsRef<OsStr>],
     specific: &[Spec<'static>],
@@ -877,7 +922,13 @@ pub(crate) fn run_with_tool_usage<T>(
         options.extend_from_slice(crate::joint_arguments::READ_FILTER_OPTIONS);
     }
     run_with_usage(args, &options, crate::gkl_bgzf::Level::Launcher, usage, setup, |parsed, _, state| {
-        crate::command_line_program_native::withVerbosity(parsed.get("verbosity"), || {
+        let level = if let Some(tool @ crate::main_program::ToolUsage::Embedded(..)) = usage {
+            crate::logging_utils::bindVerbosity(parsed.get("verbosity"))
+                .inspect_err(|_| tool.print_parse_error_usage())?
+        } else {
+            Some(crate::logging_utils::parseVerbosity(parsed.get("verbosity").unwrap_or("INFO"))?)
+        };
+        crate::logging_utils::withBoundVerbosity(level, || {
             for warning in &parsed.warnings {
                 eprintln!("WARN  NamedArgumentDefinition - {warning}");
             }
@@ -917,16 +968,16 @@ impl TextTraversal {
         reads: Option<(&SAMSequenceDictionary, bool)>,
         temp: Option<&std::path::Path>,
         encoded: bool,
+        table: Option<TableProjection<'_>>,
     ) -> HtsResult<Self> {
-
         if !encoded {
-            return VariantWalkerBase::newForTraversal(
-                args, resources, intervals, variant, reference, master, reads, temp,
+            return VariantWalkerBase::prepareTraversal(
+                args, resources, intervals, variant, reference, master, reads, temp, table,
             ).map(Self::Ordinary);
         }
         let VariantWalkerBase { reader, dictionary, ranges, driving_path } =
             VariantWalkerBase::<TextInput>::prepareTraversal(
-                args, resources, intervals, variant, reference, master, reads, temp,
+                args, resources, intervals, variant, reference, master, reads, temp, None,
             )?;
         Ok(match reader {
             TextInput::Ordinary(reader) => Self::Ordinary(VariantWalkerBase {

@@ -19,7 +19,7 @@ use crate::{
     reference_context_native::ReferenceContext,
     required_interval_argument_collection::ReadIntervalOptions,
     variant_walker::native::user,
-    variant_walker_base_native::{enabled, internal, TextTraversal, OPTIONS as WALKER_OPTIONS},
+    variant_walker_base_native::{enabled, internal, TableProjection, TextTraversal, OPTIONS as WALKER_OPTIONS},
 };
 use ruhtsjdk::htsjdk::{io::IOPath, samtools::util::LogLevel};
 use ruhtsjdk::htsjdk::variant::{
@@ -136,11 +136,6 @@ impl<'a> TableArguments<'a> {
         if has_filters {
             validateWalkerPlugins(args, &["WellformedReadFilter"], true)?;
         }
-        for name in ["output", "variant"] {
-            if !args.has(name) {
-                return Err(Failure(1, format!("Argument {name} was missing: Argument '{name}' is required")));
-            }
-        }
         Ok(Self { variant, reference, master, temp, reads, verbosity, intervals, mode, retries, seconds })
     }
 }
@@ -238,6 +233,7 @@ impl Record {
         self.used = 0;
     }
 
+    #[inline]
     fn next(&mut self) -> &mut String {
         let i = self.used;
         self.used += 1;
@@ -258,6 +254,7 @@ fn scalar(records: &mut [Record], value: impl Display) {
     }
 }
 
+#[inline]
 fn text(records: &mut [Record], value: &str) {
     for record in records {
         record.next().push_str(value);
@@ -396,33 +393,121 @@ fn utf16order(a: &String, b: &String) -> std::cmp::Ordering {
     a.encode_utf16().cmp(b.encode_utf16())
 }
 
-fn site(
+// Quality rendering is an exact JDK conversion. The IEEE bits include
+// the sign of zero. Keep the first value outside the map for uniform data,
+// and cap the cache for streams with many distinct values.
+#[derive(Default)]
+struct QualityText {
+    primary: Option<(u64, String)>,
+    more: std::collections::HashMap<u64, String>,
+}
+
+impl QualityText {
+    fn render(&mut self, value: f64) -> &str {
+        let bits = value.to_bits();
+        let first = self.primary.get_or_insert_with(|| (bits, double::toString(value)));
+        if first.0 == bits { return &first.1; }
+        if self.more.len() < 16_384 {
+            return self.more.entry(bits).or_insert_with(|| double::toString(value));
+        }
+        if let Some(text) = self.more.get(&bits) { return text; }
+        *first = (bits, double::toString(value));
+        &first.1
+    }
+}
+
+// Compile the fixed columns once. Both the single-row hot path and
+// mixed field lists use the same rendering and splitting logic.
+#[derive(Clone, Copy)]
+enum FixedColumn { Chrom, Pos, Id, Ref, Alt, Qual, Filter }
+
+impl FixedColumn {
+    fn parse(field: &str) -> Option<Self> {
+        Some(match field {
+            "CHROM" => Self::Chrom,
+            "POS" => Self::Pos,
+            "ID" => Self::Id,
+            "REF" => Self::Ref,
+            "ALT" => Self::Alt,
+            "QUAL" => Self::Qual,
+            "FILTER" => Self::Filter,
+            _ => return None,
+        })
+    }
+}
+
+#[inline]
+fn fixedSite(
     vc: &VariantContext,
-    field: &str,
+    column: FixedColumn,
     records: &mut [Record],
     split: bool,
-    error: bool,
-    lastQual: &mut Option<(u64, String)>,
-) -> HtsResult<()> {
+    qualityText: &mut QualityText,
+) {
     let info = vc.getCommonInfo();
-    match field {
-        "CHROM" => text(records, vc.getContig()),
-        "POS" => scalar(records, vc.getStart()),
-        "REF" => {
+    match column {
+        FixedColumn::Chrom => text(records, vc.getContig()),
+        FixedColumn::Pos => scalar(records, vc.getStart()),
+        FixedColumn::Ref => {
             let reference = vc.getReference();
             match std::str::from_utf8(reference.getDisplayBases()) {
                 Ok(bases) => text(records, bases),
                 Err(_) => text(records, &reference.getDisplayString()),
             }
         }
-        "ALT" => {
+        FixedColumn::Alt => {
             let alleles = vc.getAlternateAlleles();
             if alleles.is_empty() && !split {
                 text(records, ".");
+            } else if let [allele] = alleles {
+                // The display representation is the stored token except for
+                // no-call or reference markers. Keep Display for those cases.
+                match std::str::from_utf8(allele.getDisplayBases()) {
+                    Ok(s) if !allele.isNoCall() && !allele.isReference() => text(records, s),
+                    _ => scalar(records, allele),
+                }
             } else {
                 addList(records, alleles, appendDisplay);
             }
         }
+        FixedColumn::Qual => {
+            // Long runs of reference records have identical missing QUAL.
+            // Compare bits so the JDK spelling of -0.0 survives a cache hit.
+            let value = info.getPhredScaledQual();
+            text(records, qualityText.render(value));
+        }
+        FixedColumn::Filter if !info.isFiltered() => text(records, "PASS"),
+        FixedColumn::Filter => textList(records, vc.filtersInIterationOrder()),
+        FixedColumn::Id => text(records, vc.getID()),
+    }
+}
+
+#[inline]
+fn site(
+    vc: &VariantContext,
+    field: &str,
+    records: &mut [Record],
+    split: bool,
+    error: bool,
+    qualityText: &mut QualityText,
+) -> HtsResult<bool> {
+    if let Some(column) = FixedColumn::parse(field) {
+        fixedSite(vc, column, records, split, qualityText);
+        return Ok(false);
+    }
+    variableSite(vc, field, records, error)
+}
+
+// Keep the fixed fields inline without duplicating the dynamic INFO
+// lookup, wildcard expansion or the computed-value diagnostics.
+fn variableSite(
+    vc: &VariantContext,
+    field: &str,
+    records: &mut [Record],
+    error: bool,
+) -> HtsResult<bool> {
+    let info = vc.getCommonInfo();
+    match field {
         "EVENTLENGTH" => {
             let mut maxLength = 0i32;
             for a in vc.getAlternateAlleles() {
@@ -431,25 +516,12 @@ fn site(
             }
             scalar(records, maxLength);
         }
-        "QUAL" => {
-            // Long runs of reference records have identical missing QUAL.
-            // Compare bits so the JDK spelling of -0.0 survives a cache hit.
-            let value = info.getPhredScaledQual();
-            let bits = value.to_bits();
-            if lastQual.as_ref().is_none_or(|(key, _)| *key != bits) {
-                *lastQual = Some((bits, double::toString(value)));
-            }
-            text(records, &lastQual.as_ref().unwrap().1);
-        }
         "TRANSITION" => {
             let result = if vc.isSNP() && vc.isBiallelic() {
                 i32::from(isTransition(vc.getReference().getBases()[0], vc.getAlternateAlleles()[0].getBases()[0]))
             } else { -1 };
             scalar(records, result);
         }
-        "FILTER" if !info.isFiltered() => text(records, "PASS"),
-        "FILTER" => textList(records, vc.filtersInIterationOrder()),
-        "ID" => text(records, vc.getID()),
         "HET" => scalar(records, vc.getHetCount().map_err(decode)?),
         "HOM-REF" => scalar(records, vc.getHomRefCount().map_err(decode)?),
         "HOM-VAR" => scalar(records, vc.getHomVarCount().map_err(decode)?),
@@ -479,9 +551,12 @@ fn site(
             } else {
                 handleMissingData(error, field, records, vc)?;
             }
+            // Only values from the INFO branch are independent of the
+            // current alleles, calls, ID, position and quality.
+            return Ok(true);
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 struct SampleColumn {
@@ -492,6 +567,24 @@ struct SampleColumn {
 
 impl SampleColumn {
     fn label(&self) -> &str { self.display.as_deref().unwrap_or(&self.name) }
+}
+
+fn fixedColumn(field: &str) -> bool {
+    FixedColumn::parse(field).is_some()
+}
+
+// Built-ins are computed from the record even if an INFO declaration
+// has the same name. The renderer also checks independence before storing.
+fn recordColumn(field: &str) -> bool {
+    fixedColumn(field) || matches!(field,
+        "EVENTLENGTH" | "TRANSITION" | "HET" | "HOM-REF" | "HOM-VAR" | "NO-CALL"
+        | "TYPE" | "VAR" | "NSAMPLES" | "NCALLED" | "MULTI-ALLELIC" | "SAMPLE_NAME")
+}
+
+fn infoRange(fields: &[String]) -> std::ops::Range<usize> {
+    let start = fields.iter().take_while(|f| recordColumn(f)).count();
+    let trailing = fields[start..].iter().rev().take_while(|f| recordColumn(f)).count();
+    start..fields.len() - trailing
 }
 
 // A dense, ordered sample table can borrow decimal fields from a deferred
@@ -717,8 +810,11 @@ impl TableFormat {
     }
 }
 
+
 struct VariantsToTable {
     tableFormat: Option<TableFormat>,
+    infoColumns: std::ops::Range<usize>,
+    fixedColumns: Option<Vec<FixedColumn>>,
     fieldsToTake: Vec<String>,
     asFieldsToTake: Vec<(String, Option<VCFHeaderLineCount>)>,
     genotypeFieldsToTake: Vec<String>,
@@ -730,7 +826,7 @@ struct VariantsToTable {
     showFiltered: bool,
     nRecords: i64,
     records: Vec<Record>,
-    lastQual: Option<(u64, String)>,
+    qualityText: QualityText,
 }
 
 impl VariantsToTable {
@@ -804,12 +900,14 @@ impl VariantsToTable {
             {
                 TableFormat::ordered(header, &samples, &genotype)
             } else { None },
+            infoColumns: infoRange(&fields),
+            fixedColumns: fields.iter().map(|field| FixedColumn::parse(field)).collect(),
             fieldsToTake: fields, asFieldsToTake,
             genotypeFieldsToTake: genotype, asGenotypeFieldsToTake, samples,
             splitMultiAllelic: split, moltenizeOutput: molten,
             errorIfMissingData: enabled(args, "error-if-missing-data", false),
             showFiltered: enabled(args, "show-filtered", false),
-            nRecords: 0, records: Vec::new(), lastQual: None,
+            nRecords: 0, records: Vec::new(), qualityText: QualityText::default(),
         })
     }
 
@@ -824,10 +922,6 @@ impl VariantsToTable {
         let id = next()?;
         let reference = next()?;
         let alternate = next()?;
-        let bits = (VariantContext::NO_LOG10_PERROR * -10.0 + 0.0).to_bits();
-        if self.lastQual.as_ref().is_none_or(|(k, _)| *k != bits) {
-            self.lastQual = Some((bits, double::toString(f64::from_bits(bits))));
-        }
         self.nRecords = self.nRecords.wrapping_add(1);
         if self.records.is_empty() { self.records.push(Record::new(false)); }
         let record = &mut self.records[0];
@@ -839,7 +933,7 @@ impl VariantsToTable {
                 "ID" => id,
                 "REF" => reference,
                 "ALT" => alternate,
-                "QUAL" => &self.lastQual.as_ref().unwrap().1,
+                "QUAL" => self.qualityText.render(VariantContext::NO_LOG10_PERROR * -10.0 + 0.0),
                 "FILTER" => "PASS",
                 _ => return Err(internal("Unexpected field in encoded text projection")),
             };
@@ -864,8 +958,39 @@ impl VariantsToTable {
         }
         let records = &mut self.records[..n];
         for record in records.iter_mut() { record.clear(); }
-        for field in &self.fieldsToTake {
-            site(vc, field, records, self.splitMultiAllelic, self.errorIfMissingData, &mut self.lastQual)?;
+        if let (Some(columns), [record]) = (&self.fixedColumns, &mut *records) {
+            for &column in columns {
+                fixedSite(vc, column, std::slice::from_mut(record), self.splitMultiAllelic, &mut self.qualityText);
+            }
+        } else if let Some(slot) = vc.tableInfoCell() {
+            // Render the row-specific prefix and suffix in their original
+            // order. Reuse only a contiguous run of independent INFO cells.
+            let (before, rest) = self.fieldsToTake.split_at(self.infoColumns.start);
+            let (info, after) = rest.split_at(self.infoColumns.len());
+            for field in before {
+                site(vc, field, records, false, false, &mut self.qualityText)?;
+            }
+            if let Some(cells) = slot.get() {
+                records[0].text.push_str(cells);
+                records[0].used += info.len();
+            } else {
+                let start = records[0].text.len();
+                let mut independent = true;
+                for field in info {
+                    independent &= site(vc, field, records, false, false, &mut self.qualityText)?;
+                }
+                let suffix = &records[0].text[start..];
+                if independent && suffix.len() <= 2048 {
+                    let _ = slot.set(suffix.to_owned());
+                }
+            }
+            for field in after {
+                site(vc, field, records, false, false, &mut self.qualityText)?;
+            }
+        } else {
+            for field in &self.fieldsToTake {
+                site(vc, field, records, self.splitMultiAllelic, self.errorIfMissingData, &mut self.qualityText)?;
+            }
         }
         for (key, count) in &self.asFieldsToTake {
             if let Some(value) = vc.getCommonInfo().getAttribute(key) {
@@ -973,8 +1098,8 @@ impl VariantsToTable {
                     }
                 }
             } else {
+                record.text.push('\n');
                 out.write_all(record.text.as_bytes()).map_err(internal)?;
-                out.write_all(b"\n").map_err(internal)?;
             }
         }
         Ok(())
@@ -1067,10 +1192,54 @@ fn execute(
         let inputs = reads.as_ref().map(|source| {
             (source.getHeader().getSequenceDictionary(), source.has_cram)
         });
+        // Empty fields trigger header expansion and may consume arbitrary INFO.
+        let fields = args.values("fields");
+        let site_columns = !fields.is_empty()
+            && args.values("genotype-fields").is_empty()
+            && args.values("asFieldsToTake").is_empty()
+            && args.values("asGenotypeFieldsToTake").is_empty()
+            && fields.iter().all(|field| fixedColumn(field));
+        // Wildcards need all matching keys. A missing-field error also
+        // renders the complete record, including unrequested attributes.
+        let table = if site_columns {
+            Some(&[][..])
+        } else if !fields.is_empty() && fields.len() <= 8
+            && args.values("asFieldsToTake").is_empty()
+            && !enabled(args, "error-if-missing-data", false)
+            && !fields.iter().any(|f| f.ends_with('*'))
+        {
+            Some(&fields[..])
+        } else {
+            None
+        };
+        // Wildcards also read the whole INFO map. An exact raw token
+        // can reuse the fully sorted, de-duplicated rendering after the
+        // first successful row. Strict errors retain the original map.
+        let wildcard = fields.iter().any(|f| f.ends_with('*'))
+            && fields.iter().all(|f| fixedColumn(f) || f.ends_with('*'));
+        let reusable = args.values("asFieldsToTake").is_empty()
+            && args.values("asGenotypeFieldsToTake").is_empty()
+            && !enabled(args, SPLIT_MULTI_ALLELIC_LONG_NAME, false)
+            && !enabled(args, "moltenize", false)
+            && !enabled(args, "error-if-missing-data", false);
+        // A single contiguous INFO run is independent of site columns on
+        // either side. Keep genotype data for all computed fields.
+        let selected = &fields[infoRange(fields)];
+        let no_calls = args.values("genotype-fields").is_empty();
+        let projection = if reusable && (table.is_some() || wildcard)
+            && !selected.is_empty() && selected.iter().all(|f| !recordColumn(f))
+        {
+            let site_only = no_calls && fields.iter().all(|f| !recordColumn(f) || fixedColumn(f));
+            Some(TableProjection::InfoColumns(selected, site_only))
+        } else if reusable && no_calls && (fields.is_empty() || wildcard) {
+            Some(if wildcard { TableProjection::Wildcard } else { TableProjection::Default })
+        } else {
+            table.map(TableProjection::Columns)
+        };
         let active = walker.insert(TextTraversal::newForTraversal(
             args, &mut Vec::new(), bound.intervals,
             bound.variant.as_ref().map(GATKPath::asHtsPath),
-            reference.as_ref(), master.as_ref(), inputs, temp, supportsEncodedText(args),
+            reference.as_ref(), master.as_ref(), inputs, temp, supportsEncodedText(args), projection,
         )?);
         writeTable(args, active, bound.mode, bound.seconds, reads.is_some())
     })();
@@ -1156,6 +1325,14 @@ fn run_tool(args: &[impl AsRef<OsStr>]) -> HtsResult<()> {
             eprintln!("WARN  NamedArgumentDefinition - {warning}");
         }
         let bound = TableArguments::bind(parsed).inspect_err(|_| usage.print_parse_error_usage())?;
+        // Required fields are checked after binding and plugin resolution.
+        // Only the active read filters contribute conditional arguments.
+        for name in ["output", "variant"] {
+            if !parsed.has(name) {
+                usage.print_read_filter_usage(parsed);
+                return Err(Failure(1, format!("Argument {name} was missing: Argument '{name}' is required")));
+            }
+        }
         library::check_header_arguments(parsed)
             .inspect_err(|e| usage.print_read_interval_error_usage(parsed, e))?;
         crate::command_line_program_native::checkCommandLineHeader(parsed)?;

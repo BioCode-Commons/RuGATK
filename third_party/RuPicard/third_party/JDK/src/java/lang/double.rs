@@ -432,7 +432,9 @@ mod rendering {
                 used: 1 + twos as usize / 64,
             };
             x.limbs[x.used - 1] = n;
-            x.multiply(1u64 << (twos % 64));
+            if twos % 64 != 0 {
+                x.multiply(1u64 << (twos % 64));
+            }
             while fives > 0 {
                 let k = fives.min(27);
                 x.multiply(5u64.pow(k as u32));
@@ -442,6 +444,17 @@ mod rendering {
         }
 
         fn multiply(&mut self, v: u64) {
+            // Most digit iterations fit one limb. Keep the full product
+            // and promote on the same carry as the general loop below.
+            if self.used == 1 {
+                let value = self.limbs[0] as u128 * v as u128;
+                self.limbs[0] = value as u64;
+                if value >> 64 != 0 {
+                    self.limbs[1] = (value >> 64) as u64;
+                    self.used = 2;
+                }
+                return;
+            }
             let mut carry = 0;
             for limb in &mut self.limbs[..self.used] {
                 let value = *limb as u128 * v as u128 + carry;
@@ -455,6 +468,9 @@ mod rendering {
         }
 
         fn compare(&self, other: &Self) -> Ordering {
+            if self.used == 1 && other.used == 1 {
+                return self.limbs[0].cmp(&other.limbs[0]);
+            }
             self.used.cmp(&other.used).then_with(|| {
                 self.limbs[..self.used]
                     .iter()
@@ -566,11 +582,22 @@ mod rendering {
         let mut places = 0u32;
         let mut first = true;
         loop {
-            let mut digit = 0;
-            while !numerator.compare(&denominator).is_lt() {
-                numerator.subtract(&denominator);
-                digit += 1;
-            }
+            let digit = if numerator.used == 1 && denominator.used == 1 {
+                // The positive divisor and remainder both fit a single
+                // limb. One exact division replaces up to nine wide
+                // subtractions without changing the rounding tests.
+                let n = numerator.limbs[0];
+                let d = denominator.limbs[0];
+                numerator.limbs[0] = n % d;
+                n / d
+            } else {
+                let mut digit = 0;
+                while !numerator.compare(&denominator).is_lt() {
+                    numerator.subtract(&denominator);
+                    digit += 1;
+                }
+                digit
+            };
             debug_assert!(digit < 10);
             let (low, high) = endpoints(&numerator, &denominator, &margin, width);
             if first && digit == 0 && !high {
@@ -624,20 +651,30 @@ mod rendering {
             return format!("{sign}0.0");
         }
         let (significand, exponent) = digits(v.abs().to_bits(), precision);
+        if (0..7).contains(&exponent) {
+            use std::fmt::Write as _;
+            // The usual non-scientific decimal fits one small allocation.
+            // Keep the JDK digit and rounding decisions unchanged.
+            let mut text = String::with_capacity(24);
+            text.push_str(sign);
+            write!(&mut text, "{significand}").unwrap();
+            let point = sign.len() + exponent as usize + 1;
+            text.truncate(text.trim_end_matches('0').len());
+            if point < text.len() {
+                text.insert(point, '.');
+            } else {
+                while text.len() < point { text.push('0'); }
+                text.push_str(".0");
+            }
+            return text;
+        }
         let s = significand.to_string();
         let s = s.trim_end_matches('0');
         if !(-3..7).contains(&exponent) {
             let rest = if s.len() == 1 { "0" } else { &s[1..] };
             format!("{sign}{}.{rest}E{exponent}", &s[..1])
-        } else if exponent < 0 {
-            format!("{sign}0.{}{s}", "0".repeat((-exponent - 1) as usize))
         } else {
-            let point = (exponent + 1) as usize;
-            if point >= s.len() {
-                format!("{sign}{s}{}.0", "0".repeat(point - s.len()))
-            } else {
-                format!("{sign}{}.{}", &s[..point], &s[point..])
-            }
+            format!("{sign}0.{}{s}", "0".repeat((-exponent - 1) as usize))
         }
     }
 }

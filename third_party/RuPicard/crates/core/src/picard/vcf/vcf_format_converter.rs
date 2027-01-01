@@ -74,6 +74,10 @@ impl VcfFormatConverter {
     }
 
     pub fn doWork(&self, input: &str, output: &str, require_index: bool) -> NativeResult<i32> {
+        self.run(input, output, require_index).map_err(command_failure)
+    }
+
+    fn run(&self, input: &str, output: &str, require_index: bool) -> NativeResult<i32> {
         check_files(&[input], Some(output))?;
         enum Input {
             Ordinary(CopyInput),

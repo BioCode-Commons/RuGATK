@@ -995,6 +995,40 @@ impl Write for SamStream {
             .flush()
     }
 }
+/// An unsorted SAM stream that can accept either validated text fields or
+/// ordinary records. Both paths share the header, buffer and failure boundary.
+pub(crate) struct FastqTextWriter {
+    writer: ruhtsjdk::htsjdk::samtools::SAMTextWriter<SamStream>,
+    stream: SamStream,
+}
+impl Drop for FastqTextWriter {
+    fn drop(&mut self) {
+        self.stream.0.borrow_mut().take();
+    }
+}
+impl FastqTextWriter {
+    pub(crate) fn open(io: &AlignmentIo, header: SAMFileHeader, path: &str) -> NativeResult<Self> {
+        use ruhtsjdk::htsjdk::samtools::SAMTextWriter;
+        let stream = SamStream(Rc::new(RefCell::new(Some(SamSink {
+            file: File::create(path)?, digest: None,
+        }))));
+        let mut writer = SAMTextWriter::withFlagField(stream.clone(), Defaults::SAM_FLAG_FIELD_FORMAT)?;
+        writer.setSortOrder(header.getSortOrder(), false)?;
+        if let Some(limit) = io.max_records {
+            writer.setMaxRecordsInRam(limit)?;
+        }
+        writer.setTempDirectory(io.tmp.as_deref());
+        writer.setSharedHeader(std::sync::Arc::new(header))?;
+        Ok(Self { writer, stream })
+    }
+    pub(crate) fn records(&mut self) -> &mut dyn SAMFileWriter {
+        &mut self.writer
+    }
+    pub(crate) fn fields<const N: usize>(&mut self, fields: [&str; N]) -> NativeResult<()> {
+        self.writer.getWriter().writeStrings(fields)?;
+        Ok(())
+    }
+}
 struct TextWriter {
     writer: FactorySAMFileWriter<'static>,
     stream: SamStream,

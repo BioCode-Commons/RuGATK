@@ -18,6 +18,10 @@ impl<'a> CountingReadFilter<'a> {
         Self { name, filter, inverted, filteredCount: 0 }
     }
 
+    pub(super) fn addProjectedRejections(&mut self, count: u64) {
+        self.filteredCount += count;
+    }
+
     pub(super) fn getFilteredCount(&self) -> u64 {
         self.filteredCount
     }

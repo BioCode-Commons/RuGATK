@@ -1,7 +1,8 @@
 //! CountVariants.java, local indexed or whole-file traversal.
 #![allow(non_snake_case)]
 use crate::{
-    command_line_program_native::{checkTempDir, withVerbosity},
+    command_line_program_native::checkTempDir,
+    logging_utils::{bindVerbosity, withBoundVerbosity},
     failure::{Failure, HtsResult},
     gatk_path::GATKPath,
     interval_argument_collection_native::IntervalArgumentCollection,
@@ -50,12 +51,18 @@ impl CountVariants {
     }
 }
 
-fn execute(args: &[impl AsRef<OsStr>]) -> HtsResult<()> {
+fn execute(args: &[impl AsRef<OsStr>], show_usage: bool) -> HtsResult<()> {
     let raw = args.iter()
         .map(|arg| arg.as_ref().to_str().map(str::to_owned).ok_or("Invalid UTF-8 argument"))
         .collect::<Result<Vec<_>, _>>()?;
     let parsed = CommandLineArgumentParser::new(OPTIONS)
         .parseArguments(&raw)
+        .inspect_err(|error| {
+            if show_usage {
+                crate::main_program::ToolUsage::CountVariants
+                    .print_header_argument_error_usage(error.class_name);
+            }
+        })
         .map_err(|error| Failure(1, error.message))?;
     if crate::main_program::ToolUsage::CountVariants.handle_special_arguments(&parsed)? {
         return Ok(());
@@ -63,8 +70,14 @@ fn execute(args: &[impl AsRef<OsStr>]) -> HtsResult<()> {
     let input = GATKPath::fromArguments(&parsed, "variant")?;
     let reference = GATKPath::fromArguments(&parsed, "reference")?;
     let output = OptionalTextOutputArgumentCollection::fromArguments(&parsed)?;
-    ReadInputArguments::new(&parsed)?;
-    let seconds = crate::read_walker_native::sam::ReadToolOptions::parse_seconds(&parsed)?;
+    let show_error = |_: &Failure| {
+        if show_usage {
+            crate::main_program::ToolUsage::CountVariants.print_parse_error_usage();
+        }
+    };
+    ReadInputArguments::new(&parsed).inspect_err(show_error)?;
+    let seconds = crate::read_walker_native::sam::ReadToolOptions::parse_seconds(&parsed).inspect_err(show_error)?;
+    let verbosity = bindVerbosity(parsed.get("verbosity")).inspect_err(show_error)?;
     let mut collection = IntervalArgumentCollection::default();
     collection.intervalStrings = parsed.values("intervals").iter().map(String::as_str).collect();
     for name in [
@@ -76,7 +89,7 @@ fn execute(args: &[impl AsRef<OsStr>]) -> HtsResult<()> {
         }
     }
     crate::command_line_program_native::checkCommandLineHeader(&parsed)?;
-    withVerbosity(parsed.get("verbosity"), || {
+    withBoundVerbosity(verbosity, || {
         checkTempDir(scalarGATKPath(&parsed, "tmp-dir"))?;
         let mut tool = CountVariants::default();
         let progress = Some(("variants", seconds));
@@ -94,9 +107,9 @@ fn execute(args: &[impl AsRef<OsStr>]) -> HtsResult<()> {
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
-    execute(args).map_err(|e| e.to_string())
+    execute(args, false).map_err(|e| e.to_string())
 }
 
 pub fn run_cli_os(args: &[impl AsRef<OsStr>]) -> ExitCode {
-    report(execute(args))
+    report(execute(args, true))
 }

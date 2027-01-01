@@ -17,7 +17,7 @@ use crate::{
     variant_types_variant_filter::VariantTypesVariantFilter,
     variant_walker::native::user,
     variant_walker_base_native::{
-        enabled, getDefaultToolVCFHeaderLines, internal, run_cli, writerError, VariantWalkerBase,
+        enabled, getDefaultToolVCFHeaderLines, internal, run_cli_with_usage, writerError, VariantWalkerBase,
     },
 };
 use ruhtsjdk::htsjdk::{
@@ -42,6 +42,7 @@ use rupicard_jdk::java::lang::{double, j_str::JStr};
 use std::{ffi::OsStr, process::ExitCode};
 
 const OPTIONS: &[Spec<'static>] = &[
+    crate::read_input_argument_collection::READ_VALIDATION_STRINGENCY,
     Spec::new("discordance", "disc", false, false).taggable(),
     Spec::new("concordance", "conc", false, false).taggable(),
     Spec::new("output", "O", false, false).required().taggable(),
@@ -746,5 +747,5 @@ fn execute(args: &ParsedArguments) -> HtsResult<()> {
 }
 
 pub fn run_os(args: &[impl AsRef<OsStr>]) -> ExitCode {
-    run_cli(args, OPTIONS, execute)
+    run_cli_with_usage("SelectVariants", args, OPTIONS, execute)
 }

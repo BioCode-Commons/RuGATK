@@ -926,12 +926,20 @@ impl NativeCommandLine<'_> {
         &self,
         header: &ruhtsjdk::htsjdk::samtools::SAMFileHeader,
     ) -> ruhtsjdk::htsjdk::samtools::SAMProgramRecord {
+        self.getPGRecordWithVersion(header, self.getVersion())
+    }
+    // An embedded command records the version reported by its launcher.
+    pub(crate) fn getPGRecordWithVersion(
+        &self,
+        header: &ruhtsjdk::htsjdk::samtools::SAMFileHeader,
+        version: &str,
+    ) -> ruhtsjdk::htsjdk::samtools::SAMProgramRecord {
         use ruhtsjdk::htsjdk::samtools::{PgIdGenerator, SAMProgramRecord};
         let mut record =
             SAMProgramRecord::new(PgIdGenerator::new(header).getNonCollidingId(self.name));
         record.setProgramName(Some(self.name));
         record.setCommandLine(Some(self.command));
-        record.setProgramVersion(Some(self.getVersion()));
+        record.setProgramVersion(Some(version));
         record
     }
 }

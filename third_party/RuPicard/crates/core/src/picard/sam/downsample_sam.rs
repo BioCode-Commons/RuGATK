@@ -86,6 +86,11 @@ impl DownsampleSam<'_> {
         Ok(())
     }
     pub fn doWork(&self, input: &str, output: &str, io: &AlignmentIo) -> NativeResult<()> {
+        self.doWorkWithVersion(input, output, io, self.program.getVersion())
+    }
+    pub fn doWorkWithVersion(
+        &self, input: &str, output: &str, io: &AlignmentIo, version: &str,
+    ) -> NativeResult<()> {
         let strategy = DownsamplingStrategy::valueOf(self.strategy)?;
         self.customCommandLineValidation()?;
         io.check_conversion(input, output)?;
@@ -95,7 +100,7 @@ impl DownsampleSam<'_> {
             .ok_or("Missing SAM header")?
             .tryClone()?;
         let seed = next_seed(&header, strategy, self.seed)?;
-        let mut pg = self.program.getPGRecord(&header);
+        let mut pg = self.program.getPGRecordWithVersion(&header, version);
         pg.setAttribute("rs", Some(&seed.to_string()));
         header.addProgramRecord(pg)?;
         let mut writer = io.writer(header, true, output)?;

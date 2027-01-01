@@ -126,8 +126,8 @@ pub(crate) fn runFileCommandWithSetup<T>(
             LoggingUtils::setLoggingLevel(verbosity, || {
                 withCommandLineStartup(args, level, Some(usage), |_| {
                     // BucketUtils sets its defaults after temporary directory checks.
-                    if retries.is_some_and(|value| value < 0) {
-                        return Err(Failure(3, "java.lang.IllegalArgumentException: maxRetries must be >= 0".into()));
+                    if let Some(retries) = retries {
+                        validateGcsMaxRetries(retries)?;
                     }
                     if let Some((name, status)) = warning.filter(|_| warnEnabled()) {
                         crate::tool_status::warnOnToolStatus(name, status);
@@ -142,6 +142,14 @@ pub(crate) fn runFileCommandWithSetup<T>(
 #[cfg(feature = "preview-cloud-tools")]
 pub(crate) fn bindFileArguments(args: &ParsedArguments<'_>, fields: &[Spec<'_>]) -> HtsResult<Option<i32>> {
     bindFileOptions(args, fields).map(|(_, retries)| retries)
+}
+
+/// BucketUtils validates the count only after the temporary directory check.
+pub(crate) fn validateGcsMaxRetries(retries: i32) -> HtsResult<()> {
+    if retries < 0 {
+        return Err(Failure(3, "java.lang.IllegalArgumentException: maxRetries must be >= 0".into()));
+    }
+    Ok(())
 }
 
 pub(crate) fn bindGcsMaxRetries(

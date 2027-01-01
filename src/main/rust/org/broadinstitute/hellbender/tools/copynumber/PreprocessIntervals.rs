@@ -9,7 +9,7 @@ use crate::{
     reference_context_native::ReferenceContext,
     required_interval_argument_collection::resolveIntervals,
     simple_interval::SimpleInterval,
-    variant_walker::native::{report, user},
+    variant_walker::native::user,
 };
 use ruhtsjdk::htsjdk::{
     io::{HtsPath, IOPath},
@@ -19,7 +19,7 @@ use ruhtsjdk::htsjdk::{
     },
 };
 use rupicard_barclay::argparser::command_line_argument_parser::{
-    ArgumentSpec as Spec, CommandLineArgumentParser, ParsedArguments,
+    ArgumentSpec as Spec, ParsedArguments,
 };
 use std::{ffi::OsStr, path::Path, process::ExitCode};
 
@@ -40,11 +40,16 @@ const FIELDS: &[Spec<'static>] = &[
         .required()
         .taggable(),
     Spec::new("QUIET", "", true, false),
-    Spec::new("verbosity", "", false, false),
+    Spec::new("verbosity", "verbosity", false, false),
+    Spec::new("tmp-dir", "", false, false).taggable(),
+    Spec::new("use-jdk-deflater", "jdk-deflater", true, false),
+    Spec::new("use-jdk-inflater", "jdk-inflater", true, false),
+    Spec::new("gcs-max-retries", "gcs-retries", false, false),
+    Spec::new("gcs-project-for-requester-pays", "", false, false),
 ];
 
 fn nonnegative(args: &ParsedArguments, name: &str, default: i32) -> HtsResult<i32> {
-    let value = integer(args, name, default)?;
+    let value = crate::flow_based_argument_collection_native::integerArg(args, name, default)?;
     if value < 0 {
         return Err(Failure(
             1,
@@ -180,21 +185,7 @@ fn onTraversalSuccess(
         .map_err(|e| Failure(3, format!("htsjdk.samtools.SAMException: {e}")))
 }
 
-fn instanceMain(args: &[impl AsRef<OsStr>]) -> HtsResult<()> {
-    let raw = args
-        .iter()
-        .map(|arg| {
-            arg.as_ref()
-                .to_str()
-                .map(str::to_owned)
-                .ok_or("Invalid UTF-8 argument")
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let args = CommandLineArgumentParser::new(FIELDS)
-        .parseArguments(&raw)
-        .map_err(|e| Failure(1, e.message))?;
-    let binLength = nonnegative(&args, BIN_LENGTH_LONG_NAME, 1000)?;
-    let padding = nonnegative(&args, PADDING_LONG_NAME, 250)?;
+fn doWork(args: &ParsedArguments, binLength: i32, padding: i32) -> HtsResult<()> {
     let output = Path::new(
         args.get("output")
             .ok_or("Argument output was missing: Argument 'output' is required")?,
@@ -210,11 +201,37 @@ fn instanceMain(args: &[impl AsRef<OsStr>]) -> HtsResult<()> {
         .iter()
         .map(String::as_str)
         .collect::<Vec<_>>();
-    let intervals = resolveIntervals(&specs, &args, reference.getSequenceDictionary()?)?;
-    validateArguments(&args, output)?;
+    let intervals = resolveIntervals(&specs, args, reference.getSequenceDictionary()?)?;
+    validateArguments(args, output)?;
     onTraversalSuccess(reference, intervals, binLength, padding, output)
 }
 
 pub fn run_os(args: &[impl AsRef<OsStr>]) -> ExitCode {
-    report(instanceMain(args))
+    let usage = crate::main_program::ToolUsage::from_pages("PreprocessIntervals");
+    let bind = |parsed: &ParsedArguments| -> HtsResult<_> {
+        let binLength = nonnegative(parsed, BIN_LENGTH_LONG_NAME, 1000)?;
+        let padding = nonnegative(parsed, PADDING_LONG_NAME, 250)?;
+        let level = crate::logging_utils::bindVerbosity(parsed.get("verbosity"))?;
+        let retries = crate::read_walker_native::bindReadRetries(parsed)?;
+        Ok((level, retries, binLength, padding))
+    };
+    crate::queryname_sam::run_cli_with_usage(
+        args,
+        FIELDS,
+        crate::gkl_bgzf::Level::Launcher,
+        usage,
+        |parsed| bind(parsed).inspect_err(|err| {
+            if err.0 == 1 {
+                if let Some(page) = usage {
+                    page.print_parse_error_usage();
+                }
+            }
+        }),
+        |parsed, _, (level, retries, binLength, padding)| {
+            crate::logging_utils::withBoundVerbosity(level, || {
+                crate::command_line_program_native::validateGcsMaxRetries(retries)?;
+                doWork(parsed, binLength, padding)
+            })
+        },
+    )
 }

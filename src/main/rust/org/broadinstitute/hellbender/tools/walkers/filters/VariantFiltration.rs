@@ -10,7 +10,7 @@ use crate::{
     read_walker_native::library::RecordExpression,
     variant_walker::native::user,
     variant_walker_base_native::{
-        enabled, getDefaultToolVCFHeaderLines, internal, run_cli, writerError, VariantWalkerBase,
+        enabled, getDefaultToolVCFHeaderLines, internal, run_cli_with_usage, writerError, VariantWalkerBase,
         DEFAULT_DRIVING_VARIANTS_LOOKAHEAD_BASES,
     },
 };
@@ -32,6 +32,7 @@ use std::{ffi::OsStr, process::ExitCode};
 
 const CLUSTERED_SNP_FILTER_NAME: &str = "SnpCluster";
 const OPTIONS: &[Spec<'static>] = &[
+    crate::read_input_argument_collection::READ_VALIDATION_STRINGENCY,
     Spec::new("mask", "mask", false, false).taggable(),
     Spec::new("output", "O", false, false).required().taggable(),
     Spec::new("filter-expression", "filter", false, true),
@@ -480,5 +481,5 @@ fn execute(args: &ParsedArguments<'_>) -> HtsResult<()> {
 }
 
 pub fn run_os(args: &[impl AsRef<OsStr>]) -> ExitCode {
-    run_cli(args, OPTIONS, execute)
+    run_cli_with_usage("VariantFiltration", args, OPTIONS, execute)
 }

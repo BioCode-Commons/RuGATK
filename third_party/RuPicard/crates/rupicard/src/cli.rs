@@ -4662,7 +4662,7 @@ where
     ) -> NativeResult<Option<Vec<String>>> {
         if !matches!(
             self.cli.tool,
-            "SplitSamByNumberOfReads" | "ValidateSamFile" | "MergeSamFiles"
+            "SplitSamByNumberOfReads" | "ValidateSamFile" | "MergeSamFiles" | "FixVcfHeader"
         ) {
             return self.cli.customCommandLineValidation(state);
         }
@@ -4671,6 +4671,19 @@ where
             .options
             .as_ref()
             .ok_or("Missing parsed arguments")?;
+        if self.cli.tool == "FixVcfHeader" {
+            if opts.legacy {
+                return Ok(None);
+            }
+            // Report mutually exclusive options through the GATK usage path,
+            // before opening either VCF. File failures still belong to doWork.
+            return Ok(FixVcfHeader::customCommandLineValidation(
+                opts.opt("HEADER"),
+                opts.int("CHECK_FIRST_N_RECORDS", -1)?,
+            )
+            .err()
+            .map(|error| vec![error.to_string()]));
+        }
         if self.cli.tool == "MergeSamFiles" {
             // Check only after parsing all arguments, before opening any input.
             if opts.supplied.contains_key("CREATE_INDEX") && opts.opt("CREATE_INDEX").is_none() {
@@ -4702,7 +4715,7 @@ where
     fn usage(&self) -> NativeResult<String> {
         if !matches!(
             self.cli.tool,
-            "SplitSamByNumberOfReads" | "ValidateSamFile" | "MergeSamFiles"
+            "SplitSamByNumberOfReads" | "ValidateSamFile" | "MergeSamFiles" | "FixVcfHeader"
         ) {
             return self.cli.usage();
         }
@@ -6250,10 +6263,10 @@ fn run_tool(
                 return Err(log_error.into());
             }
         }
-        "ScatterIntervalsByNs" => ScatterIntervalsByNs::doWork(
+        "ScatterIntervalsByNs" => ScatterIntervalsByNs::doWorkWithOutputType(
             opts.req("REFERENCE")?,
             opts.req("OUTPUT")?,
-            opts.opt("OUTPUT_TYPE").unwrap_or("BOTH"),
+            if opts.supplied.contains_key("OUTPUT_TYPE") { opts.opt("OUTPUT_TYPE") } else { Some("BOTH") },
             opts.int("MAX_TO_MERGE", 1)?,
         )?,
         "IntervalListTools" => {
@@ -7066,12 +7079,23 @@ fn run_tool(
             return base.doWork();
         }
         "FixVcfHeader" => {
+            let header = opts.opt("HEADER");
+            let limit = opts.int("CHECK_FIRST_N_RECORDS", -1)?;
+            let enforce = opts.flag("ENFORCE_SAME_SAMPLES", true);
+            if opts.host == Host::Gatk && !opts.legacy {
+                // An explicit null is bound, unlike an omitted required option.
+                let paths = (opts.opt("INPUT"), opts.opt("OUTPUT"));
+                if let (Some(input), Some(output)) = paths {
+                    return FixVcfHeader::doWork(input, output, header, limit, enforce);
+                }
+                return FixVcfHeader::do_work_with_paths(paths.0, paths.1, header, limit, enforce);
+            }
             return FixVcfHeader::doWork(
                 opts.req("INPUT")?,
                 opts.req("OUTPUT")?,
-                opts.opt("HEADER"),
-                opts.int("CHECK_FIRST_N_RECORDS", -1)?,
-                opts.flag("ENFORCE_SAME_SAMPLES", true),
+                header,
+                limit,
+                enforce,
             );
         }
         "GatherVcfs" => {
@@ -7349,7 +7373,9 @@ fn run_tool(
                 {
                     io.max_records = None;
                 }
-                return command.doWork(input, opts.req("OUTPUT")?, &io);
+                return command.doWorkWithVersion(
+                    input, opts.req("OUTPUT")?, &io, &opts.program_version(tool, &line),
+                );
             }
             if to_fastq(tool) {
                 let boxed = |k: &str| {
@@ -7427,7 +7453,9 @@ fn run_tool(
                         legacy: opts.legacy,
                     },
                 };
-                job.doWork(input, opts.req("OUTPUT")?, &io)?;
+                job.doWorkWithVersion(
+                    input, opts.req("OUTPUT")?, &io, &opts.program_version(tool, &line),
+                )?;
                 return Ok(0);
             }
             if tool == "MergeSamFiles" {

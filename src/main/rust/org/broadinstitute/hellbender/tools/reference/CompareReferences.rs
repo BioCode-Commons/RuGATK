@@ -6,7 +6,9 @@ use crate::{
     gatk_path::{argumentFailure, inputPathFailure, GATKPath},
     logging_utils::{bindVerbosity, warnEnabled, withBoundVerbosity},
     queryname_sam::{exception, scalarGATKPath, withCheckedTempPath, withParsedArguments},
+    read_walker_native::sam::ReadToolOptions,
     reference_context_native::ReferenceContext,
+    required_interval_argument_collection::ReadIntervalOptions,
     reference_pair::{ReferencePair, Status},
     reference_sequence_table::{
         Dictionaries, MD5CalculationMode, Reference, ReferenceSequenceTable, TableRow,
@@ -82,7 +84,10 @@ struct ReferenceArguments<'a> {
     additional: Vec<GATKPath<'a>>,
     output: Option<HtsPath>,
     directory: Option<HtsPath>,
-    mode: MD5CalculationMode,
+    mode: Option<MD5CalculationMode>,
+    intervals: ReadIntervalOptions,
+    seconds: f64,
+    retries: i32,
     baseComparisonMode: BaseComparisonMode,
 }
 
@@ -91,23 +96,32 @@ impl<'a> ReferenceArguments<'a> {
         // Bind in the command parser's option order. Finish argument
         // conversion before required checks and filesystem access.
         let verbosity = bindVerbosity(args.get("verbosity"))?;
+        ReadToolOptions::validate_shard_limit(args)?;
+        let intervals = ReadIntervalOptions::bind_set(args)?;
         let additional = comparisonReferences(args)?;
+        let seconds = ReadToolOptions::parse_seconds(args)?;
+        let intervals = intervals.bind_merge(args)?;
         let primary = GATKPath::fromArguments(args, "reference")?;
+        let retries = crate::read_walker_native::bindReadRetries(args)?;
+        let intervals = intervals.bind_exclusion(args)?.bind_padding(args)?;
         let destination = |name| {
             scalarGATKPath(args, name)
                 .map(|raw| HtsPath::new(raw).map_err(|_| argumentFailure(name, raw)))
                 .transpose()
         };
         let output = destination("output")?;
-        let mode = Self::md5_mode(args)?;
+        let mode = if args.get("md5-calculation-mode") == Some("null") {
+            None
+        } else {
+            Some(Self::md5_mode(args)?)
+        };
         let temp = destination("tmp-dir")?;
         let directory = destination("base-comparison-output")?;
         let baseComparisonMode = Self::base_mode(args)?;
-        if additional.is_empty() || !args.has("reference") {
-            let name = if additional.is_empty() { "references-to-compare" } else { "reference" };
-            return Err(Failure(1, format!("Argument {name} was missing: Argument '{name}' is required")));
-        }
-        let paths = Self { primary, additional, output, directory, mode, baseComparisonMode };
+        let paths = Self {
+            primary, additional, output, directory, mode, baseComparisonMode,
+            intervals, seconds, retries,
+        };
         Ok((paths, verbosity, temp))
     }
 }
@@ -201,11 +215,13 @@ impl CompareReferences {
     fn onTraversalStart(
         args: &ParsedArguments<'_>, tmp: Option<&Path>, paths: ReferenceArguments<'_>,
     ) -> HtsResult<Self> {
+        crate::command_line_program_native::validateGcsMaxRetries(paths.retries)?;
         let baseComparisonMode = paths.baseComparisonMode;
         // directlyAccessEngineReferenceDataSource rejects an explicitly
         // cleared primary reference before opening any additional paths.
         let reference = paths.primary
             .ok_or_else(|| GATKException::new("Attempted to retrieve null reference!"))?;
+        let mut intervals = Some(paths.intervals);
         let mut dictionaries = Dictionaries::new();
         let mut keys = Vec::with_capacity(1 + paths.additional.len());
         for source in std::iter::once(reference).chain(paths.additional) {
@@ -213,6 +229,14 @@ impl CompareReferences {
             let ctx = ReferenceContext::new(&path)?;
             let dict = ctx.getSequenceDictionary()?.clone();
             ctx.close()?;
+            // GATKTool resolves intervals against the primary dictionary.
+            // CompareReferences still compares complete dictionaries.
+            if let Some(bound) = intervals.take() {
+                if args.has("intervals") || args.has("exclude-intervals") {
+                    bound.resolve(args, &dict)?;
+                }
+                crate::progress_meter::ProgressMeter::validateSeconds(paths.seconds)?;
+            }
             // LinkedHashMap uses the GATKPath key, including its tag and
             // unordered attributes. Replacing a key preserves its position.
             if let Some(i) = keys.iter().position(|key| key == &source) {
@@ -246,8 +270,13 @@ impl CompareReferences {
             }
             directory = Some(path);
         }
+        // An explicitly cleared enum first fails when the table needs its MD5 mode.
+        let mode = paths.mode.ok_or_else(|| exception(
+            "java.lang.NullPointerException",
+            r#"Cannot invoke "org.broadinstitute.hellbender.tools.reference.CompareReferences$MD5CalculationMode.ordinal()" because "this.md5Mode" is null"#,
+        ))?;
         Ok(Self {
-            table: ReferenceSequenceTable::new(dictionaries, paths.mode),
+            table: ReferenceSequenceTable::new(dictionaries, mode),
             output: paths.output,
             displaySequencesByName: args.get("display-sequences-by-name") == Some("true"),
             onlyDisplayDifferingSequences: args.get("display-only-differing-sequences")
@@ -454,7 +483,7 @@ impl CompareReferences {
 }
 
 pub fn run_os(args: &[impl AsRef<OsStr>]) -> ExitCode {
-    let fields = [
+    let mut fields = vec![
         Spec::new("help", "h", true, true),
         Spec::new("reference", "R", false, false).taggable(),
         Spec::new("references-to-compare", "refcomp", false, true).taggable(),
@@ -464,18 +493,37 @@ pub fn run_os(args: &[impl AsRef<OsStr>]) -> ExitCode {
         Spec::new("display-only-differing-sequences", "", true, false),
         Spec::new("base-comparison", "", false, false),
         Spec::new("base-comparison-output", "", false, false).taggable(),
-        Spec::new("create-output-variant-index", "OVI", true, false),
-        Spec::new("create-output-variant-md5", "OVM", true, false),
+        crate::optional_interval_argument_collection::OptionalIntervalArgumentCollection::INTERVALS,
+        Spec::new("exclude-intervals", "XL", false, true).suppress_file_expansion(),
+        Spec::new("interval-set-rule", "isr", false, false),
+        Spec::new("interval-merging-rule", "imr", false, false),
+        Spec::new("interval-padding", "ip", false, false),
+        Spec::new("interval-exclusion-padding", "ixp", false, false),
+        Spec::new("disable-sequence-dictionary-validation", "disable-sequence-dictionary-validation", true, false),
+        Spec::new("disable-bam-index-caching", "DBIC", true, false),
+        Spec::new("add-output-sam-program-record", "add-output-sam-program-record", true, false),
+        Spec::new("add-output-vcf-command-line", "add-output-vcf-command-line", true, false),
         Spec::new("tmp-dir", "", false, false).taggable(),
         Spec::new("QUIET", "", true, false),
         Spec::new("verbosity", "verbosity", false, false),
     ];
+    ReadToolOptions::extend_inherited(&mut fields);
+    fields.extend_from_slice(ReadToolOptions::WRITER_ARGUMENTS);
     let usage = crate::main_program::ToolUsage::CompareReferences;
     crate::variant_walker::native::report(withParsedArguments(args, &fields, Some(usage), |args| {
         let (paths, verbosity, temp) = ReferenceArguments::bind(args)
             .inspect_err(|_| usage.print_parse_error_usage())?;
+        // Required checks and interval resolution run after plugin selection.
+        if paths.additional.is_empty() || !args.has("reference") {
+            let name = if paths.additional.is_empty() { "references-to-compare" } else { "reference" };
+            let error = Failure(1, format!("Argument {name} was missing: Argument '{name}' is required"));
+            usage.print_read_interval_error_usage(args, &error);
+            return Err(error);
+        }
         withReferenceStartup(args, "CompareReferences", verbosity, temp.as_ref(), |tmp| {
-            CompareReferences::onTraversalStart(args, tmp, paths)?.traverse()
+            CompareReferences::onTraversalStart(args, tmp, paths)
+                .inspect_err(|error| usage.print_read_interval_error_usage(args, error))?
+                .traverse()
         })
     }))
 }

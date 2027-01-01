@@ -117,15 +117,25 @@ impl ScatterIntervalsByNs {
         ScatterIntervalsByNReferenceArgumentCollection { reference }
     }
     pub fn doWork(input: &str, output: &str, kind: &str, limit: i32) -> NativeResult<()> {
+        Self::doWorkWithOutputType(input, output, Some(kind), limit)
+    }
+    pub fn doWorkWithOutputType(
+        input: &str,
+        output: &str,
+        kind: Option<&str>,
+        limit: i32,
+    ) -> NativeResult<()> {
         let category = match kind {
-            "BOTH" => OutputType::new(&[NS, BASES]),
-            "ACGT" => OutputType::new(&[BASES]),
-            "N" => OutputType::new(&[NS]),
+            Some("BOTH") => Some(OutputType::new(&[NS, BASES])),
+            Some("ACGT") => Some(OutputType::new(&[BASES])),
+            Some("N") => Some(OutputType::new(&[NS])),
+            None => None,
             _ => return Err("Expected N, ACGT, or BOTH".into()),
         };
         let arguments = Self::makeReferenceArgumentCollection(input);
         let input = arguments.getReferenceFile();
-        check_files(&[input], Some(output))?;
+        check_files(&[input], Some(output))
+            .map_err(|e| crate::helpers::hts_records::alignment_error(e, None))?;
         let mut reference = ReferenceSequenceFileFactory::getReferenceSequenceFile(input)?;
         if !reference.isIndexed() {
             return Err("Reference file must be indexed, but no index file was found".into());
@@ -138,6 +148,10 @@ impl ScatterIntervalsByNs {
         let intervals = Self::segregateReference(reference.as_mut(), limit)?;
         let mut out = IntervalList::new(intervals.getHeader().tryClone()?);
         for run in intervals.iterator() {
+            // Picard validates the reference before using the nullable enum.
+            let category = category.as_ref().ok_or(
+                r#"java.lang.NullPointerException: Cannot invoke "picard.util.ScatterIntervalsByNs$OutputType.accepts(String)" because "this.OUTPUT_TYPE" is null"#,
+            )?;
             if category.accepts(run.getName().unwrap_or("")) {
                 out.add(run.clone())?;
             }

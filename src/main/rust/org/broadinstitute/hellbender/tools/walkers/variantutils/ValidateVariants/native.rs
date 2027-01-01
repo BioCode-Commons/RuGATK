@@ -12,7 +12,7 @@ use crate::{
     update_vcf_sequence_dictionary_native::getMasterSequenceDictionary,
     variant_walker::native::{cursor, overlaps_previous, user},
     variant_walker_base_native::{
-        enabled, internal, run_cli, VariantWalkerBase, DEFAULT_DRIVING_VARIANTS_LOOKAHEAD_BASES,
+        enabled, internal, run_cli_with_usage, VariantWalkerBase, DEFAULT_DRIVING_VARIANTS_LOOKAHEAD_BASES,
     },
 };
 use ruhtsjdk::htsjdk::{
@@ -32,6 +32,7 @@ const CONCRETE_TYPES: [&str; 4] = ["REF", "IDS", "ALLELES", "CHR_COUNTS"];
 const GVCF_VALIDATE: &str = "validate-GVCF";
 const DO_NOT_VALIDATE_FILTERED_RECORDS: &str = "do-not-validate-filtered-records";
 const OPTIONS: &[Spec<'static>] = &[
+    crate::read_input_argument_collection::READ_VALIDATION_STRINGENCY,
     Spec::new("dbsnp", "D", false, false).taggable(),
     Spec::new("validation-type-to-exclude", "Xtype", false, true),
     Spec::new(DO_NOT_VALIDATE_FILTERED_RECORDS, DO_NOT_VALIDATE_FILTERED_RECORDS, true, false),
@@ -426,5 +427,5 @@ fn execute(args: &ParsedArguments<'_>) -> HtsResult<()> {
 }
 
 pub fn run_os(args: &[impl AsRef<OsStr>]) -> ExitCode {
-    run_cli(args, OPTIONS, execute)
+    run_cli_with_usage("ValidateVariants", args, OPTIONS, execute)
 }

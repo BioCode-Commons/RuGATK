@@ -3,7 +3,7 @@
 use crate::{
     failure::{Failure, HtsResult},
     gatk_tool_native::sequences,
-    queryname_sam::{exception, run_cli_with_level},
+    queryname_sam::exception,
     reference_context_native::ReferenceContext,
     required_interval_argument_collection::resolveIntervals,
     variant_walker::native::user,
@@ -38,6 +38,8 @@ const OPTIONS: &[Spec<'static>] = &[
     Spec::new("tmp-dir", "", false, false).taggable(),
     Spec::new("use-jdk-deflater", "jdk-deflater", true, false),
     Spec::new("use-jdk-inflater", "jdk-inflater", true, false),
+    Spec::new("gcs-max-retries", "gcs-retries", false, false),
+    Spec::new("gcs-project-for-requester-pays", "", false, false),
 ];
 
 struct ShiftFasta {
@@ -186,11 +188,7 @@ impl ShiftFasta {
     }
 }
 
-fn doWork(args: &ParsedArguments<'_>) -> HtsResult<()> {
-    let offsets = args.values("shift-offset-list").iter()
-        .map(|value| number("shift-offset-list", value)).collect::<HtsResult<Vec<_>>>()?;
-    let width = args.get("line-width").map(|s| number("line-width", s))
-        .transpose()?.unwrap_or(FastaReferenceWriter::DEFAULT_BASES_PER_LINE);
+fn doWork(args: &ParsedArguments<'_>, offsets: &[i32], width: i32) -> HtsResult<()> {
     let path = HtsPath::new(args.get("reference").unwrap()).map_err(user)?;
     let mut reference = ReferenceContext::new(path.toPath().map_err(user)?)?;
     let result = (|| -> HtsResult<()> {
@@ -199,13 +197,41 @@ fn doWork(args: &ParsedArguments<'_>) -> HtsResult<()> {
         let specs: Vec<_> = args.values("intervals").iter().map(String::as_str).collect();
         resolveIntervals(&specs, args, reference.getSequenceDictionary()?)?;
         let mut tool = ShiftFasta::onTraversalStart(args, width)?;
-        let result = tool.traverse(&mut reference, &offsets);
+        let result = tool.traverse(&mut reference, offsets);
         result.and(tool.closeTool())
     })();
     result.and(reference.close())
 }
 
 pub fn run_os(args: &[impl AsRef<OsStr>]) -> ExitCode {
-    // FastaReferenceWriterBuilder does not explicitly set a deflater level.
-    run_cli_with_level(args, OPTIONS, crate::gkl_bgzf::Level::Launcher, doWork)
+    let usage = crate::main_program::ToolUsage::from_pages("ShiftFasta");
+    let bind = |parsed: &ParsedArguments| -> HtsResult<_> {
+        let offsets = parsed.values("shift-offset-list").iter()
+            .map(|value| number("shift-offset-list", value)).collect::<HtsResult<Vec<_>>>()?;
+        let width = crate::flow_based_argument_collection_native::integerArg(
+            parsed, "line-width", FastaReferenceWriter::DEFAULT_BASES_PER_LINE,
+        )?;
+        let level = crate::logging_utils::bindVerbosity(parsed.get("verbosity"))?;
+        let retries = crate::read_walker_native::bindReadRetries(parsed)?;
+        Ok((level, retries, offsets, width))
+    };
+    crate::queryname_sam::run_cli_with_usage(
+        args,
+        OPTIONS,
+        crate::gkl_bgzf::Level::Launcher,
+        usage,
+        |parsed| bind(parsed).inspect_err(|err| {
+            if err.0 == 1 {
+                if let Some(page) = usage {
+                    page.print_parse_error_usage();
+                }
+            }
+        }),
+        |parsed, _, (level, retries, offsets, width)| {
+            crate::logging_utils::withBoundVerbosity(level, || {
+                crate::command_line_program_native::validateGcsMaxRetries(retries)?;
+                doWork(parsed, &offsets, width)
+            })
+        },
+    )
 }

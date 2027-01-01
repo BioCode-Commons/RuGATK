@@ -59,6 +59,11 @@ impl<'a> PositionBasedDownsampleSam<'a> {
         Ok(())
     }
     pub fn doWork(&mut self, input: &str, output: &str, io: &AlignmentIo) -> NativeResult<i32> {
+        self.doWorkWithVersion(input, output, io, self.program.getVersion())
+    }
+    pub fn doWorkWithVersion(
+        &mut self, input: &str, output: &str, io: &AlignmentIo, version: &str,
+    ) -> NativeResult<i32> {
         self.customCommandLineValidation()?;
         IOUtil::assertFileIsReadable(input)
             .map_err(|e| format!("{}: {}", e.className(), e.getMessage()))?;
@@ -67,7 +72,7 @@ impl<'a> PositionBasedDownsampleSam<'a> {
         self.checkProgramRecords(input, io).map_err(read_failure)?;
         self.readNameParser = ReadNameParser::with_regex(self.READ_NAME_REGEX);
         self.fillTileMinMaxCoord(input, io).map_err(read_failure)?;
-        self.outputSamRecords(input, output, io)
+        self.outputSamRecords(input, output, io, version)
             .map_err(read_failure)?;
         let finalP = self.kept as f64 / self.total as f64;
         if (finalP - self.FRACTION).abs() / (finalP.min(self.FRACTION) + 1e-10) > 0.2
@@ -91,13 +96,14 @@ impl<'a> PositionBasedDownsampleSam<'a> {
         input: &str,
         output: &str,
         io: &AlignmentIo,
+        version: &str,
     ) -> NativeResult<()> {
         let mut reader = io.reader(input)?;
         let mut header = reader
             .getFileHeader()
             .ok_or("Missing SAM header")?
             .tryClone()?;
-        let record = self.program.getPGRecord(&header);
+        let record = self.program.getPGRecordWithVersion(&header, version);
         header.addProgramRecord(record)?;
         let mut writer = io.writer(header, true, output)?;
         let selector = CircleSelector::new(self.FRACTION)?;

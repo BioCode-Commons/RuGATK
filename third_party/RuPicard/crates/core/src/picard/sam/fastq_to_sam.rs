@@ -1,7 +1,7 @@
 //! Direct FASTQ to unaligned SAM, BAM or CRAM conversion.
 #![allow(non_snake_case)]
 use crate::{
-    helpers::hts_records::AlignmentIo, picard::cmdline::command_line_program::NativeResult,
+    helpers::hts_records::{AlignmentIo, FastqTextWriter}, picard::cmdline::command_line_program::NativeResult,
 };
 use ruhtsjdk::htsjdk::samtools::{
     SAMFileHeader, SAMFileWriter, SAMReadGroupRecord, SAMRecord, SAMTag, SAMTagValue, SAMUtils,
@@ -19,6 +19,18 @@ use std::{
 };
 pub type Reader = FastqReader<BufReader<Box<dyn Read>>>;
 
+enum Output<'a> {
+    Records(&'a mut dyn SAMFileWriter),
+    Unsorted(&'a mut FastqTextWriter),
+}
+impl Output<'_> {
+    fn records(&mut self) -> &mut dyn SAMFileWriter {
+        match self {
+            Output::Records(w) => *w,
+            Output::Unsorted(w) => w.records(),
+        }
+    }
+}
 pub struct FastqToSam<'a> {
     pub fastq: &'a str,
     pub mate: Option<&'a str>,
@@ -122,7 +134,7 @@ impl FastqToSam<'_> {
     fn fileToFastqReader(&self, path: &Path) -> NativeResult<Reader> {
         Ok(FastqReader::withReader(
             None,
-            IOUtil::openFileForBufferedReading(path)?,
+            IOUtil::openFileForSequentialReading(path)?,
             self.skip,
         )?)
     }
@@ -136,7 +148,19 @@ impl FastqToSam<'_> {
         }
         IOUtil::assertFileIsWritable(self.output)?;
         // Create the writer before probing the first record. Failures must leave the same partial output as Picard.
-        let mut writer = io.writer(self.createSamFileHeader()?, false, self.output)?;
+        use ruhtsjdk::htsjdk::samtools::{Defaults, SamFlagField};
+        let header = self.createSamFileHeader()?;
+        let mut records;
+        let mut text;
+        let mut writer = if self.order == SortOrder::unsorted && self.output.ends_with(".sam")
+            && !io.index && !io.md5 && Defaults::SAM_FLAG_FIELD_FORMAT == SamFlagField::DECIMAL
+        {
+            text = FastqTextWriter::open(io, header, self.output)?;
+            Output::Unsorted(&mut text)
+        } else {
+            records = io.writer(header, false, self.output)?;
+            Output::Records(records.as_mut())
+        };
         let mut first = self.fileToFastqReader(path)?;
         if first.hasNext() {
             if regular {
@@ -184,12 +208,12 @@ impl FastqToSam<'_> {
             }
         }
         for (i, l) in left.iter_mut().enumerate() {
-            self.makeItSo(l, right.get_mut(i), writer.as_mut())?;
+            self.process(l, right.get_mut(i), &mut writer)?;
         }
         for reader in left.iter_mut().chain(&mut right) {
             reader.close();
         }
-        writer.close()?;
+        writer.records().close()?;
         Ok(0)
     }
     pub fn makeItSo(
@@ -198,8 +222,11 @@ impl FastqToSam<'_> {
         b: Option<&mut Reader>,
         writer: &mut dyn SAMFileWriter,
     ) -> NativeResult<()> {
+        self.process(a, b, &mut Output::Records(writer))
+    }
+    fn process(&self, a: &mut Reader, b: Option<&mut Reader>, writer: &mut Output<'_>) -> NativeResult<()> {
         let header = Arc::new(
-            writer
+            writer.records()
                 .getFileHeader()
                 .ok_or("Missing SAM header")?
                 .tryClone()?,
@@ -370,19 +397,80 @@ impl FastqToSam<'_> {
         let raw=read.getReadName().ok_or("java.lang.NullPointerException: Cannot invoke \"String.indexOf(String)\" because \"fastqHeader\" is null")?;
         Ok(SequenceUtil::getSamReadNameFromFastqHeader(raw))
     }
+    fn canForward(bases: &str, quals: &str) -> bool {
+        !bases.is_empty() && bases != "*" && bases.len() == quals.len()
+            && bases.bytes().map(|b| b.wrapping_sub(b'A')).max().unwrap_or(0) <= b'Z' - b'A'
+            && quals.bytes().map(|q| q.wrapping_sub(33)).max().unwrap_or(0) <= 93
+    }
+
+    fn forward(&self, writer: &mut FastqTextWriter, name: &str, bases: &str,
+               quals: &str, first: Option<bool>) -> NativeResult<()> {
+        let fixed = match first {
+            None => "\t4\t*\t0\t0\t*\t*\t0\t0\t",
+            Some(true) => "\t77\t*\t0\t0\t*\t*\t0\t0\t",
+            Some(false) => "\t141\t*\t0\t0\t*\t*\t0\t0\t",
+        };
+        writer.fields([name, fixed, bases, "\t", quals, "\tRG:Z:", self.rg, "\n"])
+    }
+
+    /// Standard FASTQ already uses SAM text quality encoding. Only forward
+    /// bases that SAMRecord.setReadString would leave unchanged. Other bases,
+    /// encodings, bounds and errors go through createSamRecord in input order.
+    fn write_read(
+        &self, out: &mut Output<'_>, header: &Arc<SAMFileHeader>,
+        name: &str, read: &FastqRecord, first: Option<bool>,
+    ) -> NativeResult<()> {
+        if let Output::Unsorted(writer) = out {
+            if matches!(self.quality, Some(Quality::Standard)) && self.min == 0
+                && self.max == SAMUtils::MAX_PHRED_SCORE
+            {
+                let bases = read.getReadString().unwrap_or_default();
+                let quals = read.getBaseQualityString().unwrap_or_default();
+                if Self::canForward(bases, quals) {
+                    return self.forward(writer, name, bases, quals, first);
+                }
+            }
+        }
+        let mut rec = self.createSamRecord(header, name, read, first.is_some())?;
+        if let Some(first) = first {
+            rec.setFirstOfPairFlag(first);
+            rec.setSecondOfPairFlag(!first);
+        } else {
+            rec.setReadPairedFlag(false);
+        }
+        out.records().addAlignment(rec)?;
+        Ok(())
+    }
     fn doUnpaired(
         &self,
         reader: &mut Reader,
-        writer: &mut dyn SAMFileWriter,
+        writer: &mut Output<'_>,
         header: &Arc<SAMFileHeader>,
     ) -> NativeResult<i32> {
         let mut count = 0_i32;
+        let mut reuse = None;
+        let forward = matches!(self.quality, Some(Quality::Standard))
+            && self.min == 0 && self.max == SAMUtils::MAX_PHRED_SCORE;
         while reader.hasNext() {
-            let read = reader.nextRecord()?;
+            if let Output::Unsorted(out) = writer {
+                if forward {
+                    let n = reader.visitBufferedReads(|raw, bases, quals| -> NativeResult<bool> {
+                        if raw.is_empty() || !Self::canForward(bases, quals) {
+                            return Ok(false);
+                        }
+                        let name = SequenceUtil::getSamReadNameFromFastqHeader(raw);
+                        self.forward(out, name, bases, quals, None)?;
+                        Ok(true)
+                    })?;
+                    count = count.wrapping_add(n);
+                }
+            }
+            // A lookahead remains for the ordinary reader, including any
+            // split record, uncommon encoding or final record in the file.
+            let read = reader.nextRecordReusing(reuse)?;
             let name = Self::sam_read_name(&read)?;
-            let mut rec = self.createSamRecord(header, name, &read, false)?;
-            rec.setReadPairedFlag(false);
-            writer.addAlignment(rec)?;
+            self.write_read(writer, header, name, &read, None)?;
+            reuse = Some(read);
             count = count.wrapping_add(1);
         }
         Ok(count)
@@ -391,24 +479,40 @@ impl FastqToSam<'_> {
         &self,
         reader1: &mut Reader,
         reader2: &mut Reader,
-        writer: &mut dyn SAMFileWriter,
+        writer: &mut Output<'_>,
         header: &Arc<SAMFileHeader>,
     ) -> NativeResult<i32> {
         let mut count = 0_i32;
+        let (mut reuse1, mut reuse2) = (None, None);
         while reader1.hasNext() && reader2.hasNext() {
-            let read1 = reader1.nextRecord()?;
-            let read2 = reader2.nextRecord()?;
+            if let Output::Unsorted(out) = writer {
+                if matches!(self.quality, Some(Quality::Standard)) && self.min == 0
+                    && self.max == SAMUtils::MAX_PHRED_SCORE
+                {
+                    let n = Reader::visitBufferedPairs(reader1, reader2, |a, b| -> NativeResult<bool> {
+                        let name = SequenceUtil::getSamReadNameFromFastqHeader(a[0]);
+                        if name.is_empty() || name.ends_with("/1") || name.ends_with("/2")
+                            || name != SequenceUtil::getSamReadNameFromFastqHeader(b[0])
+                            || !Self::canForward(a[1], a[2]) || !Self::canForward(b[1], b[2])
+                        {
+                            return Ok(false);
+                        }
+                        self.forward(out, name, a[1], a[2], Some(true))?;
+                        self.forward(out, name, b[1], b[2], Some(false))?;
+                        Ok(true)
+                    })?;
+                    count = count.wrapping_add(n);
+                }
+            }
+            let read1 = reader1.nextRecordReusing(reuse1)?;
+            let read2 = reader2.nextRecordReusing(reuse2)?;
             let name1 = Self::sam_read_name(&read1)?;
             let name2 = Self::sam_read_name(&read2)?;
             let base = self.getBaseName(name1, name2, reader1, reader2)?;
-            let mut rec1 = self.createSamRecord(header, base, &read1, true)?;
-            rec1.setFirstOfPairFlag(true);
-            rec1.setSecondOfPairFlag(false);
-            writer.addAlignment(rec1)?;
-            let mut rec2 = self.createSamRecord(header, base, &read2, true)?;
-            rec2.setFirstOfPairFlag(false);
-            rec2.setSecondOfPairFlag(true);
-            writer.addAlignment(rec2)?;
+            self.write_read(writer, header, base, &read1, Some(true))?;
+            self.write_read(writer, header, base, &read2, Some(false))?;
+            reuse1 = Some(read1);
+            reuse2 = Some(read2);
             count = count.wrapping_add(1);
         }
         if reader1.hasNext() || reader2.hasNext() {

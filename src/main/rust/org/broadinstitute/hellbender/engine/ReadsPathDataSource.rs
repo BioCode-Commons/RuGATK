@@ -6,7 +6,7 @@ use crate::read_input_argument_collection::BoundReadPaths;
 use ruhtsjdk::htsjdk::{
     io::{HtsPath, IOPath},
     samtools::{
-        FactorySamReader, MergingSamRecordIterator, QueryInterval, ReadLengthInput, SAMFileHeader, SAMRecord,
+        FactorySamReader, MergingSamRecordIterator, QueryInterval, ReadLengthProjection, SAMFileHeader, SAMRecord,
         SAMSequenceDictionary, SamFileHeaderMerger, SamReader,
     },
 };
@@ -82,6 +82,16 @@ impl<'a> ReadsPathDataSource<'a> {
         nullable_cram: bool,
         bound: BoundReadPaths<'a>,
     ) -> HtsResult<Self> {
+        Self::openBoundWithRegions(args, ref_path, nullable_cram, bound, false)
+    }
+
+    pub(crate) fn openBoundWithRegions(
+        args: &ParsedArguments<'_>,
+        ref_path: Option<&Path>,
+        nullable_cram: bool,
+        bound: BoundReadPaths<'a>,
+        local_regions: bool,
+    ) -> HtsResult<Self> {
         // GATKTool.bamIndexCachingShouldBeEnabled requires an inclusion
         // or exclusion interval. A plain scan leaves the factory default.
         let intervals = !args.values("intervals").is_empty()
@@ -104,6 +114,7 @@ impl<'a> ReadsPathDataSource<'a> {
                 },
                 cache_index,
                 warn_index_resolution,
+                local_regions,
             )
         })
     }
@@ -396,13 +407,13 @@ impl<'a> ReadsPathDataSource<'a> {
         Ok(Some(total))
     }
 
-    // A projected row necessarily passes Wellformed and AllowAll. A walker
-    // with disabled defaults installs AllowAll even when no filter was named.
-    // Do not bypass an inverted filter or any other delegate.
+    // Checked local frames establish the length, alignment and quality
+    // predicates. A missing group is still a normal Wellformed rejection.
+    // Other filters and inverted conditions use the ordinary traversal.
     pub(super) fn tryTraverseReadLengths(
         &mut self,
         filters: &mut [Predicate<'_>],
-        mut accept: impl FnMut(&ReadLengthInput, &SAMSequenceDictionary) -> HtsResult<()>,
+        mut accept: impl FnMut(&ReadLengthProjection, &SAMSequenceDictionary) -> HtsResult<()>,
     ) -> HtsResult<Option<u64>> {
         let [reader] = self.readers.as_mut_slice() else { return Ok(None); };
         if filters.is_empty() { return Ok(None); }
@@ -417,14 +428,14 @@ impl<'a> ReadsPathDataSource<'a> {
         let dict = self.headers[0].getSequenceDictionary();
         let mut filter = super::read_filter::ReadFilter::fromList(filters, dict)?;
         let mut total = 0;
-        let consumed = reader.try_read_lengths(|row| {
+        let mut missing = 0;
+        let consumed = reader.try_length_projection(|row| {
             total += 1;
-            // GroupedMatch is wholly on the input reference with a single
-            // full-length M, a string RG tag and matching qualities. These
-            // are precisely the successful single_match_quality_count and
-            // has_read_group checks in WellformedReadFilter. Unproven rows
-            // still use the real filter and its rejection counter.
-            if let ReadLengthInput::Full(read) = &row {
+            if already_checked && matches!(&row, ReadLengthProjection::SingleMatch { grouped: false, .. }) {
+                missing += 1;
+                return Ok(());
+            }
+            if let ReadLengthProjection::Full(read) = &row {
                 if !filter.test(read)? {
                     return Ok(());
                 }
@@ -446,6 +457,13 @@ impl<'a> ReadsPathDataSource<'a> {
         }, bad_record)?;
         if !consumed {
             return Ok(None);
+        }
+        if missing != 0 {
+            // Earlier AllowAll leaves accept every row. As with a fully
+            // decoded record only the first Wellformed filter rejects it.
+            if let Some(first) = filters.iter_mut().find(|p| matches!(p.filter, super::Filter::Wellformed)) {
+                first.addProjectedRejections(missing);
+            }
         }
         reader.close().map_err(bad_record)?;
         Ok(Some(total))

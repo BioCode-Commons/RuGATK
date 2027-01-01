@@ -12,10 +12,6 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, message)
 }
 
-#[cfg(feature = "fast-deflate")]
-#[path = "sparse.rs"]
-mod sparse;
-
 struct Field {
     file: BufWriter<File>,
     pos: usize,
@@ -23,10 +19,6 @@ struct Field {
     level: i32,
     #[cfg(feature = "fast-deflate")]
     fast_level: Option<usize>,
-    #[cfg(feature = "fast-deflate")]
-    sparse_stride: usize,
-    #[cfg(feature = "fast-deflate")]
-    multi_row_coordinates: bool,
     // A repeated field tile can reuse its own last member. Keep at most
     // one highly compressible tile per field, after any delta transform.
     previous: Vec<u8>,
@@ -65,10 +57,6 @@ impl Field {
             level,
             #[cfg(feature = "fast-deflate")]
             fast_level: None,
-            #[cfg(feature = "fast-deflate")]
-            sparse_stride: 0,
-            #[cfg(feature = "fast-deflate")]
-            multi_row_coordinates: false,
             previous: Vec::new(),
             previous_len: 0,
             member: Vec::new(),
@@ -81,43 +69,22 @@ struct Encoders {
     zlib: [Option<CodecGzip>; 11],
     #[cfg(feature = "fast-deflate")]
     fast: [Option<crate::codec::codec_deflate::Deflater>; 8],
-    // The sparse writer appends and truncates, whereas the general codecs
-    // write into an initialized slice. A failed sparse probe must not force
-    // the dense encoder to reinitialize a full tile's worth of output.
-    #[cfg(feature = "fast-deflate")]
-    sparse: Vec<u8>,
 }
 impl Encoders {
-    fn encode<'a>(
-        &'a mut self,
-        field: &Field,
-        bytes: &[u8],
-        buffer: &'a mut Vec<u8>,
-    ) -> io::Result<&'a [u8]> {
+    fn encode(&mut self, field: &Field, bytes: &[u8], buffer: &mut Vec<u8>) -> io::Result<usize> {
         #[cfg(feature = "fast-deflate")]
         if let Some(level) = field.fast_level {
-            if field.multi_row_coordinates {
-                if let Some(size) = sparse::row_pairs(bytes, &mut self.sparse) {
-                    return Ok(&self.sparse[..size]);
-                }
-            } else if field.sparse_stride != 0 {
-                if let Some(size) = sparse::compress(bytes, &mut self.sparse, field.sparse_stride) {
-                    return Ok(&self.sparse[..size]);
-                }
-            }
             let codec = &mut self.fast[level];
             if codec.is_none() {
                 *codec = Some(crate::codec::codec_deflate::Deflater::new(level as i32)?);
             }
-            let size = codec.as_mut().unwrap().encode(bytes, buffer)?;
-            return Ok(&buffer[..size]);
+            return codec.as_mut().unwrap().encode(bytes, buffer);
         }
         let codec = &mut self.zlib[(field.level + 1) as usize];
         if codec.is_none() {
             *codec = Some(CodecGzip::new(Wrapper::Tile, field.level)?);
         }
-        let size = codec.as_mut().unwrap().do_compress_tile(bytes, buffer)?;
-        Ok(&buffer[..size])
+        codec.as_mut().unwrap().do_compress_tile(bytes, buffer)
     }
 }
 
@@ -184,50 +151,46 @@ impl<'a> WriteState<'a> {
         if self.failed || self.book.tile_num() != 0 {
             return Err(invalid("Cannot change compression after writing"));
         }
-        // Sparse fixed-width values and offset deltas often repeat at a
-        // short stride. A failed compression attempt falls back to the
-        // same general encoder as dense values, preserving the zlib format.
+        // Narrow cohorts have less repetition across adjacent cells.
+        // Give their numeric columns and coordinates a longer search.
+        let narrow = rows < 8;
         for (id, name) in self.schema.attributes().iter().enumerate() {
+            // Even a large cohort can have sparse annotations. Keep zlib on
+            // those streams and select offset and payload codecs separately.
+            if narrow
+                && !matches!(
+                    name.as_str(),
+                    "END" | "REF" | "GQ" | "DP_FORMAT" | "MIN_DP" | "PL" | "AD"
+                )
+            {
+                continue;
+            }
             let fixed = &mut self.fixed[id];
             if fixed.level == -1 {
-                if !matches!(name.as_str(), "END" | "DP_FORMAT" | "MIN_DP" | "GQ") {
-                    fixed.sparse_stride = if self.schema.var_size(id) { 8 } else { 4 };
-                }
-                // Interleaved multi-value cells have comparatively few
-                // single-stride copies in single-input fragments.
-                if rows == 1 && name == "SB" {
-                    fixed.sparse_stride = 0;
-                }
-                fixed.fast_level = Some(match name.as_str() {
-                    "SB" if rows == 1 => 2,
-                    "AD" | "MLEAC" | "MLEAF" | "PID" | "PGT" => 2,
-                    _ => 1,
-                });
+                fixed.fast_level = match name.as_str() {
+                    "DP_FORMAT" | "MIN_DP" | "GQ" | "END" if narrow => Some(7),
+                    "DP_FORMAT" | "MIN_DP" => Some(2),
+                    "END" | "SB" => Some(4),
+                    "GQ" => Some(5),
+                    "RAW_MQandDP" => Some(1),
+                    _ if self.schema.var_size(id) => Some(if narrow { 6 } else { 7 }),
+                    _ => None,
+                };
             }
             if let Some(field) = self.payloads[id].as_mut() {
                 if field.level == -1 {
-                    if name == "GT" {
-                        field.sparse_stride = 12;
-                    }
-                    field.fast_level = Some(match name.as_str() {
-                        "GT" => 2,
-                        "PL" if rows > 1 => 2,
-                        _ => 1,
-                    });
+                    field.fast_level = match name.as_str() {
+                        "PL" => Some(if narrow { 7 } else { 6 }),
+                        "AD" | "GT" => Some(7),
+                        "REF" => Some(3),
+                        _ => None,
+                    };
                 }
             }
         }
         let coords = self.fixed.last_mut().unwrap();
         if coords.level == -1 {
-            // A one-row fragment has a constant row coordinate. Use a
-            // deeper search on its interleaved deltas, while keeping
-            // the cheaper encoder for variable sample rows.
-            if rows == 1 {
-                coords.sparse_stride = 16;
-            } else {
-                coords.multi_row_coordinates = true;
-            }
-            coords.fast_level = Some(if rows == 1 { 3 } else { 1 });
+            coords.fast_level = Some(if narrow { 7 } else { 6 });
         }
         Ok(())
     }
@@ -384,8 +347,8 @@ fn compress_and_write_tile(
         write_member(&mut field.file, &mut field.pos, &field.member)?;
         return Ok(true);
     }
-    let encoded = codecs.encode(field, bytes, buffer)?;
-    let size = encoded.len();
+    let size = codecs.encode(field, bytes, buffer)?;
+    let encoded = &buffer[..size];
     write_member(&mut field.file, &mut field.pos, encoded)?;
     if size > 256 || !(256..=262144).contains(&bytes.len()) {
         return Ok(false);

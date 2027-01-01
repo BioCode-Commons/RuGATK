@@ -48,7 +48,7 @@ use ruhtsjdk::htsjdk::samtools::{
     SAMFileHeader, SAMRecord,
     metrics::MetricsFile,
     reference::ReferenceSequence,
-    util::{Histogram, IOUtil},
+    util::{Histogram, IOUtil, Log},
 };
 use rupicard_jdk::java::lang::{
     j_str::JStr,
@@ -154,6 +154,13 @@ impl PackedCollector for CollectAlignmentSummaryMetrics<'_> {
     }
 }
 impl SinglePassCollector for CollectAlignmentSummaryMetrics<'_> {
+    fn warnOnMissingReference(&self) {
+        if self.COLLECT_ALIGNMENT_INFORMATION {
+            Log::getInstance("CollectAlignmentSummaryMetrics").warn([
+                "Without a REFERENCE_SEQUENCE, metrics pertaining to mismatch rates will not be collected!",
+            ]);
+        }
+    }
     fn quality_projection(&mut self) -> Option<QualityProjection<'_>> {
         if !self.COLLECT_ALIGNMENT_INFORMATION {
             return None;

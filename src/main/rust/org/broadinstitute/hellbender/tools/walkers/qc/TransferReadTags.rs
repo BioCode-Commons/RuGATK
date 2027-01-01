@@ -3,7 +3,8 @@
 use crate::{
     failure::{Failure, HtsResult},
     queryname_sam::{
-        createSAMWriter, exception, openAligned, reader_error, run_cli, unsupported, writer_error,
+        createSAMWriter, exception, openAligned, reader_error, scalarGATKPath, unsupported,
+        writer_error,
     },
     read_query_name_comparator::ReadQueryNameComparator,
     read_walker_native::open_reader,
@@ -18,7 +19,7 @@ use rupicard_barclay::argparser::command_line_argument_parser::{
 use rupicard_jdk::java::lang::double;
 use std::{ffi::OsStr, process::ExitCode};
 const OPTIONS: &[Spec<'static>] = &[
-    Spec::new("unmapped-sam", "", false, false).required(),
+    Spec::new("unmapped-sam", "", false, false).taggable().required(),
     Spec::new("output", "O", false, false).required(),
     Spec::new("read-tags", "", false, true).required(),
     Spec::new("input", "I", false, true),
@@ -35,11 +36,6 @@ const OPTIONS: &[Spec<'static>] = &[
     ),
     Spec::new("disable-sequence-dictionary-validation", "", true, false),
     Spec::new("disable-bam-index-caching", "", true, false),
-    Spec::new("verbosity", "verbosity", false, false),
-    Spec::new("QUIET", "", true, false),
-    Spec::new("tmp-dir", "", false, false),
-    Spec::new("use-jdk-deflater", "jdk-deflater", true, false),
-    Spec::new("use-jdk-inflater", "jdk-inflater", true, false),
 ];
 
 fn getAttributeAsString(record: &SAMRecord, tag: &str) -> HtsResult<String> {
@@ -110,26 +106,34 @@ impl<'a> TransferReadTags<'a> {
         args: &'a ParsedArguments<'_>,
     ) -> HtsResult<Self> {
         let currentUnmappedRead = origin.next().transpose().map_err(reader_error)?;
-        if currentUnmappedRead.is_none() && has_target {
-            return Err(Failure(
-                2,
-                "Unmapped sam iterator is empty and aligned sam iterator is not.".into(),
-            ));
+        if currentUnmappedRead.is_none() {
+            if has_target {
+                return Err(Failure(
+                    2,
+                    "Unmapped sam iterator is empty and aligned sam iterator is not.".into(),
+                ));
+            }
+            if crate::logging_utils::warnEnabled() {
+                crate::gatk_annotation_plugin_native::warning(
+                    "TransferReadTags",
+                    format_args!("Input data contains no reads.  Output will also contain no reads."),
+                );
+            }
         }
+        // The output field is a File. Java calls getAbsolutePath before
+        // constructing the GATKPath passed to the shared SAM writer.
+        let output = args.get("output").filter(|&s| s != "null").ok_or_else(|| {
+            exception(
+                "java.lang.NullPointerException",
+                r#"Cannot invoke "java.io.File.getAbsolutePath()" because "this.outSamFile" is null"#,
+            )
+        })?;
         let writer = createSAMWriter("TransferReadTags", false, header, args)?;
         let readTags = args.values("read-tags");
-        let transfer_group_to_sam = matches!(readTags, [tag] if tag == "RG")
-            && args.get("output").is_some_and(|p| {
-                std::path::Path::new(p)
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("sam"))
-            });
-        let transfer_group_to_bam = matches!(readTags, [tag] if tag == "RG")
-            && args.get("output").is_some_and(|p| {
-                std::path::Path::new(p)
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("bam"))
-            });
+        let ext = std::path::Path::new(output).extension();
+        let rg_only = matches!(readTags, [tag] if tag == "RG");
+        let transfer_group_to_sam = rg_only && ext.is_some_and(|e| e.eq_ignore_ascii_case("sam"));
+        let transfer_group_to_bam = rg_only && ext.is_some_and(|e| e.eq_ignore_ascii_case("bam"));
         Ok(Self {
             writer,
             readTags,
@@ -221,19 +225,14 @@ fn execute(args: &ParsedArguments<'_>) -> HtsResult<()> {
             "aligned sam must be sorted by queryname",
         ));
     }
-    let mut unmapped = open_reader(
-        args.get("unmapped-sam").expect("required unmapped-sam"),
-        None,
-        None,
-        "SILENT",
-        false,
-    )?;
-    crate::queryname_sam::prepareSAMInput(
-        &mut unmapped,
-        args,
-        args.get("unmapped-sam").expect("required unmapped-sam"),
-        2,
-    );
+    let path = scalarGATKPath(args, "unmapped-sam").ok_or_else(|| {
+        exception(
+            "java.lang.NullPointerException",
+            r#"Cannot invoke "org.broadinstitute.hellbender.engine.GATKPath.toPath()" because "this.unmappedSamFile" is null"#,
+        )
+    })?;
+    let mut unmapped = open_reader(path, None, None, "SILENT", false)?;
+    crate::queryname_sam::prepareSAMInput(&mut unmapped, args, path, 2);
     let mut unmapped_reads = unmapped.iterator().map_err(reader_error)?;
     let mut tool = TransferReadTags::onTraversalStart(
         header,
@@ -246,5 +245,14 @@ fn execute(args: &ParsedArguments<'_>) -> HtsResult<()> {
 }
 
 pub fn run_cli_os(args: &[impl AsRef<OsStr>]) -> ExitCode {
-    run_cli(args, OPTIONS, execute)
+    const NAME: &str = "TransferReadTags";
+    crate::command_line_program_native::runCommandWithSetup(
+        args,
+        OPTIONS,
+        crate::main_program::ToolUsage::from_pages(NAME).expect("embedded usage"),
+        crate::gkl_bgzf::Level::Writer,
+        Some((NAME, crate::tool_status::ToolStatus::Experimental)),
+        |_| Ok(()),
+        |parsed, ()| execute(parsed),
+    )
 }

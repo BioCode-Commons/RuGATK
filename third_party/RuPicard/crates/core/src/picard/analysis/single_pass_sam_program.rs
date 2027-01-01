@@ -358,6 +358,7 @@ pub trait SinglePassCollector {
         true
     }
     fn setup(&mut self, header: &SAMFileHeader, input: &str) -> NativeResult<()>;
+    fn warnOnMissingReference(&self) {}
     fn acceptRead(
         &mut self,
         record: &SAMRecord,
@@ -541,6 +542,9 @@ impl SinglePassSamProgram<'_> {
         let mut all_records = false;
         for collector in collectors.iter_mut() {
             collector.setup(&header, self.input)?;
+            if walker.is_none() {
+                collector.warnOnMissingReference();
+            }
             all_records |= collector.usesNoRefReads();
         }
         // Preserve the disposable-record path, including its tag iterator.

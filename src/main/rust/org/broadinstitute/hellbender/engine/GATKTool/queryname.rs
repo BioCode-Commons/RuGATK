@@ -886,15 +886,19 @@ fn createSAMWriterAtPath(
         }
     }
     let coordinate = header.getSortOrder() == ruhtsjdk::htsjdk::samtools::SortOrder::coordinate;
-    let requested = read_walker && (coordinate || isDuplicateSet(tool))
+    // TransferReadTags passes an absolute File to ReadUtils. It only accepts
+    // queryname input, and must still report a requested but skipped index.
+    let transfer = !coordinate && tool == "TransferReadTags";
+    let requested = (transfer || (read_walker && (coordinate || isDuplicateSet(tool))))
         && args.get("create-output-bam-index").map_or_else(
             || config.as_ref().is_none_or(|c| c.createOutputBamIndex()), |v| v != "false");
     // ReadUtils.createCommonSAMWriter reports a skipped index before opening
     // the output, including for SAM targets and failed open attempts.
     if requested && !coordinate && args.get("verbosity") != Some("ERROR") {
+        let absolute = if transfer { std::path::absolute(path).ok() } else { None };
         crate::gatk_annotation_plugin_native::warning("ReadUtils", format_args!(
             "Skipping index file creation for: {}. Index file creation requires reads in coordinate sorted order.",
-            path.display()
+            absolute.as_deref().unwrap_or(path).display()
         ));
     }
     factory

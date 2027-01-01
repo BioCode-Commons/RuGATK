@@ -1,7 +1,7 @@
 //! Shared command-line validation and native command startup.
 #![allow(non_snake_case)]
 use crate::failure::{Failure, HtsResult};
-use crate::logging_utils::{parseVerbosity, LoggingUtils};
+use crate::logging_utils::{bindVerbosity, withBoundVerbosity};
 pub(crate) use crate::logging_utils::{debugEnabled, infoEnabled, warnEnabled, withVerbosity};
 use crate::main_program::ToolUsage;
 use crate::queryname_sam::{withCommandLineStartup, withParsedArguments};
@@ -69,6 +69,25 @@ pub(crate) fn runFileCommandWithSetup<T>(
     bind: impl FnOnce(&ParsedArguments<'_>) -> HtsResult<T>,
     doWork: impl FnOnce(&ParsedArguments<'_>, T) -> HtsResult<()>,
 ) -> std::process::ExitCode {
+    let level = match usage {
+        ToolUsage::SplitCRAM | ToolUsage::DumpTabixIndex | ToolUsage::CreateHadoopBamSplittingIndex
+        | ToolUsage::CompareIntervalLists => crate::gkl_bgzf::Level::Writer,
+        _ => crate::gkl_bgzf::Level::Launcher,
+    };
+    runCommandWithSetup(args, fields, usage, level, warning, bind, doWork)
+}
+
+/// Share CommandLineProgram's field binding and startup order while letting
+/// SAM writers select their existing compression scope.
+pub(crate) fn runCommandWithSetup<T>(
+    args: &[impl AsRef<std::ffi::OsStr>],
+    fields: &[Spec<'static>],
+    usage: ToolUsage,
+    level: crate::gkl_bgzf::Level,
+    warning: Option<(&str, crate::tool_status::ToolStatus)>,
+    bind: impl FnOnce(&ParsedArguments<'_>) -> HtsResult<T>,
+    doWork: impl FnOnce(&ParsedArguments<'_>, T) -> HtsResult<()>,
+) -> std::process::ExitCode {
     const COMMON: &[Spec<'static>] = &[
         Spec::new(names::TMP_DIR_NAME, "", false, false).taggable(),
         // The upstream field declares the same long and short name.
@@ -96,11 +115,6 @@ pub(crate) fn runFileCommandWithSetup<T>(
         // until ToolUsage checks OptionSet.valueOf, before binding any paths.
         specs.push(Spec::new("help", "h", true, true));
     }
-    let level = match usage {
-        ToolUsage::SplitCRAM | ToolUsage::DumpTabixIndex | ToolUsage::CreateHadoopBamSplittingIndex
-        | ToolUsage::CompareIntervalLists => crate::gkl_bgzf::Level::Writer,
-        _ => crate::gkl_bgzf::Level::Launcher,
-    };
     crate::variant_walker::native::report(withParsedArguments(
         args, &specs, Some(usage), |args| {
             // Required checks are deferred until the typed fields are bound.
@@ -122,8 +136,7 @@ pub(crate) fn runFileCommandWithSetup<T>(
                 .inspect_err(|_| usage.print_parse_error_usage())?;
             // instanceMainPostParseArgs applies the validated level to the
             // reader library before checking the temporary directory.
-            let verbosity = verbosity.ok_or_else(|| Failure(3, "java.lang.NullPointerException".into()))?;
-            LoggingUtils::setLoggingLevel(verbosity, || {
+            withBoundVerbosity(verbosity, || {
                 withCommandLineStartup(args, level, Some(usage), |_| {
                     // BucketUtils sets its defaults after temporary directory checks.
                     if let Some(retries) = retries {
@@ -177,11 +190,7 @@ fn bindFileOptions(
     args: &ParsedArguments<'_>,
     fields: &[Spec<'_>],
 ) -> HtsResult<(Option<LogLevel>, Option<i32>)> {
-    let verbosity = match args.get(names::VERBOSITY_NAME) {
-        None => Some(LogLevel::INFO),
-        Some("null") => None,
-        Some(level) => Some(parseVerbosity(level)?),
-    };
+    let verbosity = bindVerbosity(args.get(names::VERBOSITY_NAME))?;
     let retries = bindGcsMaxRetries(args).map_err(|error| Failure(1, error.message))?;
     for field in fields.iter().filter(|field| field.required) {
         // An explicit null counts as a supplied scalar, but a required

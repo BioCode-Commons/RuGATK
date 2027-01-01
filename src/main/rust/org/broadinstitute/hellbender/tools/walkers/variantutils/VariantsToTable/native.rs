@@ -19,7 +19,7 @@ use crate::{
     reference_context_native::ReferenceContext,
     required_interval_argument_collection::ReadIntervalOptions,
     variant_walker::native::user,
-    variant_walker_base_native::{enabled, internal, VariantWalkerBase, OPTIONS as WALKER_OPTIONS},
+    variant_walker_base_native::{enabled, internal, TextTraversal, OPTIONS as WALKER_OPTIONS},
 };
 use ruhtsjdk::htsjdk::{io::IOPath, samtools::util::LogLevel};
 use ruhtsjdk::htsjdk::variant::{
@@ -813,6 +813,42 @@ impl VariantsToTable {
         })
     }
 
+    // The pinned codec only emits a reference block for canonical text with
+    // a decimal position, one reference base, a single alternate, missing
+    // quality and an unfiltered record. All other rows use apply().
+    fn applyEncoded(&mut self, line: &str, out: &mut impl Write) -> HtsResult<()> {
+        let mut cells = line.split('\t');
+        let mut next = || cells.next().ok_or_else(|| internal("Incomplete validated text record"));
+        let chrom = next()?;
+        let pos = next()?;
+        let id = next()?;
+        let reference = next()?;
+        let alternate = next()?;
+        let bits = (VariantContext::NO_LOG10_PERROR * -10.0 + 0.0).to_bits();
+        if self.lastQual.as_ref().is_none_or(|(k, _)| *k != bits) {
+            self.lastQual = Some((bits, double::toString(f64::from_bits(bits))));
+        }
+        self.nRecords = self.nRecords.wrapping_add(1);
+        if self.records.is_empty() { self.records.push(Record::new(false)); }
+        let record = &mut self.records[0];
+        record.clear();
+        for key in &self.fieldsToTake {
+            let value = match key.as_str() {
+                "CHROM" => chrom,
+                "POS" => pos,
+                "ID" => id,
+                "REF" => reference,
+                "ALT" => alternate,
+                "QUAL" => &self.lastQual.as_ref().unwrap().1,
+                "FILTER" => "PASS",
+                _ => return Err(internal("Unexpected field in encoded text projection")),
+            };
+            record.next().push_str(value);
+        }
+        out.write_all(record.text.as_bytes()).map_err(internal)?;
+        out.write_all(b"\n").map_err(internal)
+    }
+
     fn apply(
         &mut self,
         vc: &VariantContext,
@@ -999,6 +1035,17 @@ fn addGenotypeField(records: &mut [Record], g: &Genotype, key: &str) -> bool {
     true
 }
 
+fn supportsEncodedText(args: &ParsedArguments<'_>) -> bool {
+    let fields = args.values("fields");
+    !fields.is_empty()
+        && fields.iter().all(|key| matches!(key.as_str(), "CHROM" | "POS" | "ID" | "REF" | "ALT" | "QUAL" | "FILTER"))
+        && args.values("genotype-fields").is_empty()
+        && args.values("asFieldsToTake").is_empty()
+        && args.values("asGenotypeFieldsToTake").is_empty()
+        && !enabled(args, "moltenize", false)
+        && !enabled(args, SPLIT_MULTI_ALLELIC_LONG_NAME, false)
+}
+
 fn execute(
     args: &ParsedArguments<'_>, bound: TableArguments<'_>, temp: Option<&std::path::Path>,
 ) -> HtsResult<()> {
@@ -1020,10 +1067,10 @@ fn execute(
         let inputs = reads.as_ref().map(|source| {
             (source.getHeader().getSequenceDictionary(), source.has_cram)
         });
-        let active = walker.insert(VariantWalkerBase::newForTraversal(
+        let active = walker.insert(TextTraversal::newForTraversal(
             args, &mut Vec::new(), bound.intervals,
             bound.variant.as_ref().map(GATKPath::asHtsPath),
-            reference.as_ref(), master.as_ref(), inputs, temp,
+            reference.as_ref(), master.as_ref(), inputs, temp, supportsEncodedText(args),
         )?);
         writeTable(args, active, bound.mode, bound.seconds, reads.is_some())
     })();
@@ -1032,12 +1079,12 @@ fn execute(
     info(format_args!("Shutting down engine"));
     let closeReference = reference.map_or(Ok(()), ReferenceContext::close);
     let closeReads = reads.as_mut().map_or(Ok(()), |source| source.close());
-    let closeFeatures = walker.map_or(Ok(()), VariantWalkerBase::close);
+    let closeFeatures = walker.map_or(Ok(()), TextTraversal::close);
     run.and(closeReference).and(closeReads).and(closeFeatures)
 }
 
 fn writeTable(
-    args: &ParsedArguments<'_>, walker: &mut VariantWalkerBase, mode: Mode, seconds: f64,
+    args: &ParsedArguments<'_>, walker: &mut TextTraversal, mode: Mode, seconds: f64,
     hasReads: bool,
 ) -> HtsResult<()> {
     // GATKTool enforces this after initializing the inputs, even when
@@ -1074,14 +1121,23 @@ fn writeTable(
         checkResolvedInstances(args)?;
         library::initialize_header_arguments(args)?;
     }
-    let status = walker.traverse(|vc| {
-        tool.apply(&vc, &mut out)?;
-        if progress {
-            // ProgressMeter asks for coordinates only at a time check.
-            meter.update(|| Ok(Some((vc.getContig().to_owned(), vc.getStart()))))?;
-        }
-        Ok(())
-    }).and_then(|()| meter.stop());
+    let status = walker.traverse(
+        &mut (&mut tool, &mut out, &mut meter),
+        |(tool, out, meter), vc| {
+            tool.apply(vc, *out)?;
+            if progress {
+                meter.update(|| Ok(Some((vc.getContig().to_owned(), vc.getStart()))))?;
+            }
+            Ok(())
+        },
+        |(tool, out, meter), line, contig, start| {
+            tool.applyEncoded(line, *out)?;
+            if progress {
+                meter.update(|| Ok(Some((contig.to_owned(), start))))?;
+            }
+            Ok(())
+        },
+    ).and_then(|()| meter.stop());
     status.and(out.flush().map_err(internal))
 }
 

@@ -21,6 +21,7 @@ pub(crate) struct ReadsSparkSource {
     reader: FactorySamReader<'static>,
     header: Arc<SAMFileHeader>,
     pub(crate) isCram: bool,
+    isBam: bool,
     pub(crate) readNameGrouped: bool,
     tasks: usize,
     pub(crate) transform: Option<Box<dyn FnMut(&mut SAMRecord) -> HtsResult<()> + Send>>,
@@ -177,6 +178,7 @@ impl ReadsSparkSource {
             reader,
             header,
             isCram: spec.isCram(),
+            isBam: spec.isBam(),
             readNameGrouped,
             tasks,
             transform: None,
@@ -288,6 +290,39 @@ impl ReadsSparkSource {
             Ok(())
         })?;
         Ok(count)
+    }
+
+    // The quality-only traversal does not expose the records after the
+    // callback. Keep the full iterator for queries, filters and transforms.
+    pub(crate) fn forEachQuality(
+        mut self,
+        filters: Vec<(Filter<'_>, bool)>,
+        intervals: Option<&[SimpleInterval]>,
+        unmapped: bool,
+        mut accept: impl FnMut(ruhtsjdk::htsjdk::samtools::MetricQualityView<'_>) -> HtsResult<()>,
+    ) -> HtsResult<()> {
+        use ruhtsjdk::htsjdk::samtools::{MetricQualityView, ValidationStringency};
+        // The compact view only supports synchronous SILENT scans. Prefer
+        // the ordinary iterator for read-group data, where trying to project
+        // complex tag tables can duplicate work on every record.
+        if !self.isBam || self.tasks > 1 || intervals.is_some() || unmapped
+            || self.transform.is_some()
+            || !self.header.getReadGroups().is_empty()
+            || self.reader.isAsynchronous()
+            || self.reader.underlyingReader().getValidationStringency() != ValidationStringency::SILENT
+            || filters.iter().any(|(f, inverted)| *inverted || !matches!(f, Filter::AllowAll))
+        {
+            return self.forEachRead(filters, intervals, unmapped, |read| {
+                accept(MetricQualityView::Full(read))
+            });
+        }
+        self.reader.prepare_packed_bam_scan(0);
+        let stream = self.reader.iterator().map_err(user)?.into_metric_qualities();
+        for result in stream {
+            let read = result.map_err(|e| Failure(3, e.to_string()))?;
+            accept(read.metric_quality_view().ok_or("Missing metric quality fields")?)?;
+        }
+        self.reader.close().map_err(user)
     }
 
     pub(crate) fn forEachRead(

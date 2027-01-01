@@ -47,14 +47,20 @@ pub(crate) fn getDefaultHeaders(
         ("create-output-variant-index", Some("true")),
         ("spark-master", Some("local[*]")),
     ]);
-    if matches!(tool,
+    let collector = matches!(
+        tool,
+        "CollectMultipleMetricsSpark" | "CollectQualityYieldMetricsSpark" | "CollectInsertSizeMetricsSpark"
+    );
+    if collector {
+        declarations.extend([("conf", None), ("spark-verbosity", None), ("tmp-dir", None)]);
+    } else if matches!(tool,
         "CollectBaseDistributionByCycleSpark" | "MeanQualityByCycleSpark" |
-        "QualityScoreDistributionSpark" | "MarkDuplicatesSpark" | "CollectInsertSizeMetricsSpark"
+        "QualityScoreDistributionSpark" | "MarkDuplicatesSpark"
     ) {
         declarations.push(("tmp-dir", None));
     }
     Ok([
-        getCommandLineWithSpecialArguments(tool, args, &declarations, matches!(tool, "MarkDuplicatesSpark" | "ExampleCollectSingleMetricsSpark" | "ExampleCollectMultiMetricsSpark")),
+        getCommandLineWithSpecialArguments(tool, args, &declarations, collector || matches!(tool, "MarkDuplicatesSpark" | "ExampleCollectSingleMetricsSpark" | "ExampleCollectMultiMetricsSpark")),
         format!("Started on: {}", getDateTimeForDisplay()?),
     ])
 }

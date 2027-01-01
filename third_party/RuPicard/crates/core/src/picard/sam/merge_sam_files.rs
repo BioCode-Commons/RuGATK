@@ -20,7 +20,12 @@ pub struct MergeSamFiles<'a> {
 #[allow(non_snake_case)]
 impl MergeSamFiles<'_> {
     pub fn doWork(&self, inputs: &[String], output: &str, io: &AlignmentIo) -> NativeResult<()> {
-        let order = SortOrder::valueOf(self.sort_order)?;
+        // An explicitly null order fails only when Picard assigns the output
+        // header. Input and header errors still take precedence in that case.
+        let order = match self.sort_order {
+            "null" => SortOrder::unsorted,
+            raw => SortOrder::valueOf(raw)?,
+        };
         self.customCommandLineValidation(io.index, order)?;
         let intervals = self
             .intervals
@@ -36,7 +41,7 @@ impl MergeSamFiles<'_> {
         let mut readers = Vec::with_capacity(paths.len());
         let mut matched = true;
         for path in &paths {
-            IOUtil::assertFileIsReadable(path)?;
+            IOUtil::assertFileIsReadable(path).map_err(|e| path_error(&e))?;
             let reader = io.reader(path.to_str().ok_or("Invalid input path")?)?;
             if intervals.is_some() && !reader.hasIndex() {
                 return Err(JavaException {
@@ -88,6 +93,28 @@ impl MergeSamFiles<'_> {
             self.merge_sequence_dictionaries,
         )
         .map_err(merge_error)?;
+        if self.sort_order == "null" {
+            return Err(r#"java.lang.NullPointerException: Cannot invoke "htsjdk.samtools.SAMFileHeader$SortOrder.name()" because "so" is null"#.into());
+        }
+        // On a private, coordinate-presorted BAM pass, the writer can reuse
+        // the original variable fields. Keep strict validation, lookahead and
+        // error order on this thread. Any tag translation uses the normal reader.
+        if paths.len() == 1
+            && intervals.is_none()
+            && matched
+            && order == SortOrder::coordinate
+            && io.policy == "STRICT"
+            && !self.use_threading
+            && !merger.hasReadGroupCollisions()
+            && !merger.hasProgramGroupCollisions()
+            && paths[0].extension().is_some_and(|ext| ext == "bam")
+            && output.ends_with(".bam")
+            && std::fs::metadata(&paths[0]).is_ok_and(|m| m.is_file())
+            && std::fs::symlink_metadata(output)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            readers[0].prepare_packed_bam_scan(0);
+        }
         let mut records = if let Some(list) = intervals {
             // The indexed branch of SamRecordIntervalIteratorFactory calls
             // queryOverlapping directly. Keep the reader's fallible iterator
@@ -153,13 +180,17 @@ impl MergeSamFiles<'_> {
         writer.close().map_err(write_error)?;
         Ok(())
     }
+    pub fn index_validation_error(create_index: bool, coordinate: bool) -> Option<&'static str> {
+        (create_index && !coordinate).then_some("Can't CREATE_INDEX unless SORT_ORDER is coordinate")
+    }
+
     pub fn customCommandLineValidation(
         &self,
         create_index: bool,
         order: SortOrder,
     ) -> NativeResult<()> {
-        if create_index && order != SortOrder::coordinate {
-            return Err("Can't CREATE_INDEX unless SORT_ORDER is coordinate".into());
+        if let Some(message) = Self::index_validation_error(create_index, order == SortOrder::coordinate) {
+            return Err(message.into());
         }
         Ok(())
     }

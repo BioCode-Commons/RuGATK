@@ -9,7 +9,7 @@ use crate::{
     optional_text_output_argument_collection::{OptionalTextOutputArgumentCollection, OUTPUT},
     queryname_sam::scalarGATKPath,
     read_input_argument_collection::{ReadInputArguments, READ_VALIDATION_STRINGENCY},
-    variant_walker::native::{report, traversePaths},
+    variant_walker::native::{report, traversePaths, RecordProjection},
 };
 use rupicard_barclay::argparser::command_line_argument_parser::{
     ArgumentSpec as Spec, CommandLineArgumentParser,
@@ -29,6 +29,7 @@ const OPTIONS: &[Spec<'static>] = &[
     Spec::new("interval-merging-rule", "imr", false, false),
     Spec::new("interval-padding", "ip", false, false),
     Spec::new("interval-exclusion-padding", "ixp", false, false),
+    Spec::new("seconds-between-progress-updates", "seconds-between-progress-updates", false, false),
     Spec::new("QUIET", "", true, false),
     Spec::new("verbosity", "verbosity", false, false),
 ];
@@ -63,6 +64,7 @@ fn execute(args: &[impl AsRef<OsStr>]) -> HtsResult<()> {
     let reference = GATKPath::fromArguments(&parsed, "reference")?;
     let output = OptionalTextOutputArgumentCollection::fromArguments(&parsed)?;
     ReadInputArguments::new(&parsed)?;
+    let seconds = crate::read_walker_native::sam::ReadToolOptions::parse_seconds(&parsed)?;
     let mut collection = IntervalArgumentCollection::default();
     collection.intervalStrings = parsed.values("intervals").iter().map(String::as_str).collect();
     for name in [
@@ -77,10 +79,14 @@ fn execute(args: &[impl AsRef<OsStr>]) -> HtsResult<()> {
     withVerbosity(parsed.get("verbosity"), || {
         checkTempDir(scalarGATKPath(&parsed, "tmp-dir"))?;
         let mut tool = CountVariants::default();
-        traversePaths(input.as_ref(), &collection, reference.as_ref(), |_| {
-            tool.apply();
-            Ok(())
-        })?;
+        let progress = Some(("variants", seconds));
+        traversePaths(
+            input.as_ref(), &collection, reference.as_ref(), RecordProjection::Coordinates, progress,
+            |_| {
+                tool.apply();
+                Ok(())
+            },
+        )?;
         let count = tool.onTraversalSuccess(&output)?;
         println!("Tool returned:\n{count}");
         Ok(())

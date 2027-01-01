@@ -14,6 +14,7 @@ use PairOrientation::{FR, RF, TANDEM};
 pub(crate) struct PerUnitInsertSizeMetricsCollector {
     level: MultiLevelMetrics,
     histograms: [Histogram<i32>; 3],
+    shortFr: Option<Box<[f64; 512]>>,
     minimumPct: f64,
     histogramWidth: Option<i32>,
     deviations: f64,
@@ -37,6 +38,7 @@ impl PerUnitInsertSizeMetricsCollector {
         Self {
             level,
             histograms,
+            shortFr: None,
             minimumPct,
             histogramWidth,
             deviations,
@@ -135,11 +137,28 @@ impl PerUnitMetricCollector for PerUnitInsertSizeMetricsCollector {
             TANDEM => 1,
             RF => 2,
         };
-        self.histograms[index].increment(args.getInsertSize());
+        let length = args.getInsertSize();
+        // Common FR lengths can use a direct index. Negative values (including
+        // abs(MIN_VALUE)) and larger lengths keep their original signed keys.
+        if index == 0 && (length as usize) < 512 {
+            let counts = self.shortFr.get_or_insert_with(|| Box::new([0.; 512]));
+            counts[length as usize] += 1.;
+        } else {
+            self.histograms[index].increment(length);
+        }
     }
 
     fn addMetricsToFile(mut self, file: &mut MetricsFile<i32>) -> HtsResult<()> {
         let internal = |error: String| Failure(3, error);
+        // Each key is incremented in one place only. Transfer nonempty bins
+        // before any ordered traversal, preserving f64 increments and zero gaps.
+        if let Some(counts) = self.shortFr.take() {
+            for (length, &count) in counts.iter().enumerate() {
+                if count != 0. {
+                    self.histograms[0].incrementBy(length as i32, count);
+                }
+            }
+        }
         let counts = self.histograms.each_ref().map(Histogram::getCount);
         let totalInserts = counts.iter().sum::<f64>();
         for ((orientation, mut histogram), total) in [FR, TANDEM, RF]

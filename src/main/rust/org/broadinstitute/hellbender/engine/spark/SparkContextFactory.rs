@@ -1,7 +1,7 @@
 //! GATK 4.7.0.0 Spark properties and local worker selection.
 #![allow(non_snake_case)]
 use crate::failure::{Failure, HtsResult};
-use rupicard_jdk::java::lang::{integer::parseInt, j_str::JStr};
+use rupicard_jdk::java::lang::{double, integer::parseInt, j_str::JStr};
 use std::{borrow::Cow, thread};
 
 pub const MANDATORY_PROPERTIES: &[(&str, &str)] = &[
@@ -91,6 +91,34 @@ impl SparkContextFactory {
         for &(key, value) in overrides {
             match key {
                 "spark.app.name" | "spark.master" | "spark.ui.enabled" => (),
+                "spark.memory.fraction" => {
+                    // Native collectors stream records and have no Spark block cache.
+                    // Spark still validates the configured fraction before running a job.
+                    let raw = value.trim_matches(|c: char| c <= '\u{20}');
+                    let fraction = double::parseDouble(&JStr::from(raw)).map_err(|_| {
+                        let reason = if raw.is_empty() {
+                            "empty String".to_owned()
+                        } else {
+                            format!("For input string: \"{raw}\"")
+                        };
+                        Failure(3, format!(
+                            "java.lang.NumberFormatException: Illegal value for config key {key}: {reason}"
+                        ))
+                    })?;
+                    // Spark's two comparisons let NaN reach the allocation check.
+                    if fraction < 0.0 || fraction > 1.0 {
+                        return Err(Failure(3, format!(
+                            "java.lang.IllegalArgumentException: {key} should be between 0 and 1 (was '{}').",
+                            double::toString(fraction)
+                        )));
+                    }
+                    // No signed-long heap size can give even one byte in this case.
+                    if (fraction * i64::MAX as f64) as i64 == 0 {
+                        return Err(Failure(3,
+                            "java.lang.IllegalArgumentException: requirement failed: onHeapExecutionMemory must be > 0".into()
+                        ));
+                    }
+                }
                 "spark.serializer" if value == "org.apache.spark.serializer.JavaSerializer" => {
                     javaSerializer = true;
                 }

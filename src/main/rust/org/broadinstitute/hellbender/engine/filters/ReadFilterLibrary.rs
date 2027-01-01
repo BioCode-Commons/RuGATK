@@ -530,9 +530,32 @@ pub(crate) enum Filter<'a> {
     FlowBasedTPAttributeSymetric,
     FlowBasedTPAttributeValid(super::tp_valid::FlowBasedTPAttributeValidReadFilter),
     WellformedFlowBased(bool),
+    InsertSizeDefaults(i32, i32),
 }
 
 impl<'a> Filter<'a> {
+    // Collapse only the exact, non-inverted insert-size chain. Custom
+    // filters retain their order, header initialization and diagnostics.
+    pub(crate) fn combineInsertSizeFilters(filters: &mut Vec<(Self, bool)>) {
+        if let [
+            (Self::Wellformed, false),
+            (Self::Mapped, false),
+            (Self::Paired, false),
+            (Self::NonZeroFragmentLength, false),
+            (Self::FirstOfPair, false),
+            (Self::ProperlyPaired, false),
+            (Self::NotDuplicate, false),
+            (Self::NotSecondaryAlignment, false),
+            (Self::NotSupplementaryAlignment, false),
+            (Self::MappingQuality(min, max), false),
+        ] = filters.as_slice()
+        {
+            let combined = Self::InsertSizeDefaults(*min, *max);
+            filters.clear();
+            filters.push((combined, false));
+        }
+    }
+
     pub(crate) fn parse(
         name: &str,
         args: &'a ParsedArguments<'_>,
@@ -698,6 +721,18 @@ impl<'a> Filter<'a> {
                 return Err(bad_record(r#"java.lang.NullPointerException: Cannot invoke "org.broadinstitute.hellbender.engine.filters.ReadFilter.test(org.broadinstitute.hellbender.utils.read.GATKRead)" because "this.wellFormedFilter" is null"#));
             }
             Self::Wellformed => return wellformed::test(read, dictionary),
+            Self::InsertSizeDefaults(min, max) => {
+                // Evaluate the fallible predicate first, even on reads
+                // rejected by a later flag. FirstOfPair (0x41) and
+                // ProperlyPaired (0x03) both require the paired bit.
+                wellformed::test(read, dictionary)?
+                    && wellformed::mapped(read)
+                    && flags & 0x43 == 0x43
+                    && read.getInferredInsertSize() != 0
+                    && !read.getDuplicateReadFlag()
+                    && !read.isSecondaryOrSupplementary()
+                    && mapping_quality::test(read, *min, *max)
+            }
             Self::AllowAll => true,
             Self::Mapped => wellformed::mapped(read),
             Self::NotDuplicate => !read.getDuplicateReadFlag(),

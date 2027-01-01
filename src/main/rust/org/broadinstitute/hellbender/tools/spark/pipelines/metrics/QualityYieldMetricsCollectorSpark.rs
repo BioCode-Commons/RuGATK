@@ -8,13 +8,35 @@ use crate::{
 };
 use ruhtsjdk::htsjdk::samtools::{
     metrics::{MetricsFile, StringHeader},
-    SAMFileHeader, SAMRecord,
+    MetricQualityView, SAMFileHeader, SAMRecord,
 };
 
 pub(crate) struct QualityYieldMetricsCollectorSpark<'a> {
     args: QualityYieldMetricsArgumentCollection<'a>,
     metricsFile: MetricsFile<i32>,
     metrics: QualityYieldMetrics,
+}
+
+impl QualityYieldMetricsCollectorSpark<'_> {
+    // Reopen and close the destination for every requested write, even
+    // when the same immutable metrics and headers are written again.
+    pub(crate) fn saveMetricsCopies(mut self, copies: usize) -> HtsResult<()> {
+        self.metricsFile.addMetric(self.metrics.finish());
+        for _ in 0..copies {
+            saveMetrics(&self.metricsFile, self.args.base.output)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn acceptQualityView(&mut self, view: MetricQualityView<'_>) -> HtsResult<()> {
+        match view {
+            MetricQualityView::Full(read) => self.acceptRecord(read),
+            MetricQualityView::Packed { flags, qualities, .. } => {
+                self.metrics.addPackedRead(flags, qualities);
+                Ok(())
+            }
+        }
+    }
 }
 
 impl<'a> MetricsCollectorSpark for QualityYieldMetricsCollectorSpark<'a> {
@@ -44,8 +66,14 @@ impl<'a> MetricsCollectorSpark for QualityYieldMetricsCollectorSpark<'a> {
         self.metrics.addRead(read)
     }
 
-    fn saveMetrics(mut self, _inputBaseName: &str) -> HtsResult<()> {
-        self.metricsFile.addMetric(self.metrics.finish());
-        saveMetrics(&self.metricsFile, self.args.base.output)
+    fn collectMetrics(&mut self, ctx: crate::gatk_spark_tool::GATKSparkTool<'_>) -> HtsResult<()> {
+        let reads = ctx.reads.ok_or("Missing reads")?;
+        reads.forEachQuality(ctx.filters, ctx.intervals.as_deref(), ctx.unmapped, |view| {
+            self.acceptQualityView(view)
+        })
+    }
+
+    fn saveMetrics(self, _inputBaseName: &str) -> HtsResult<()> {
+        self.saveMetricsCopies(1)
     }
 }

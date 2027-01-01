@@ -2,7 +2,8 @@
 use crate::helpers::hts_records::AlignmentIo;
 use crate::picard::cmdline::command_line_program::{NativeResult, check_files, check_output_alias};
 use ruhtsjdk::htsjdk::samtools::{
-    BamFileIoUtils, SamReader, SamReaderFactory, ValidationStringency, util::IOUtil,
+    BAMIndexer, BamFileIoUtils, SAMFileHeader, SamReader, SamReaderFactory, ValidationStringency,
+    util::IOUtil,
 };
 use std::path::{Path, PathBuf};
 
@@ -25,6 +26,13 @@ impl GatherBamFiles {
             if io.index {
                 let index = Path::new(output).with_extension("bai");
                 check_output_alias(&names, index.to_str().ok_or("Non-UTF8 index path")?)?;
+                if files.is_empty() {
+                    // A terminator-only stream has no BAM header for the streaming
+                    // indexer. Picard closes an empty index with a default header.
+                    BamFileIoUtils::gatherWithBlockCopying(&files, output, false, io.md5)?;
+                    BAMIndexer::fromFile(index, &SAMFileHeader::new())?.finish()?;
+                    return Ok(());
+                }
             }
             BamFileIoUtils::gatherWithBlockCopying(&files, output, io.index, io.md5)?;
         } else {

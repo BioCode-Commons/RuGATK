@@ -417,7 +417,10 @@ pub(crate) fn getCommandLineWithPlugins(
                 command.push_str(&rupicard_jdk::java::io::file::file_name(file));
             }
         }
-        let display_collection = (tool == "PrintReads" && matches!(key, "input" | "read-index"))
+        // Spark conf is a repeatable Barclay argument. A cleared list
+        // still occupies one field in the serialized command header.
+        let display_collection = key == "conf"
+            || (tool == "PrintReads" && matches!(key, "input" | "read-index"))
             || ((tool == "PrintReads" || variant_plugins) && matches!(key,
             "read-filter" | "inverted-read-filter"
             | "disable-read-filter" | "read-filter-expression" | "read-name"

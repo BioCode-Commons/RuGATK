@@ -298,6 +298,19 @@ const TO_TAGS: &str = "SamToFastqWithTags";
 fn to_fastq(tool: &str) -> bool {
     matches!(tool, TO_FASTQ | TO_TAGS)
 }
+// Required, repeatable file arguments use Barclay collection diagnostics
+// when launched by GATK. Keep Picard's standalone and legacy parsers separate.
+fn required_file_collection(tool: &str) -> Option<&'static str> {
+    match tool {
+        "GatherBamFiles" | "GatherVcfs" | "MergeSamFiles" | "MergeVcfs" | "SortVcf"
+        | "IntervalListTools" | "CompareMetrics" | "AccumulateQualityYieldMetrics"
+        | "FixMateInformation" => Some("INPUT"),
+        "AddCommentsToBam" => Some("COMMENT"),
+        TO_TAGS => Some("SEQUENCE_TAG_GROUP"),
+        _ => None,
+    }
+}
+
 const SIMPLE_MATE: &str = "SimpleMarkDuplicatesWithMateCigar";
 const UMI_MATE: &str = "UmiAwareMarkDuplicatesWithMateCigar";
 
@@ -531,25 +544,118 @@ fn lookup<'a>(fields: &[&'a ArgDef], name: &str, legacy: bool) -> Option<&'a Arg
     })
 }
 
+// The legacy Barclay parser uses @Argument.minElements, independently
+// of the modern required flag. A scalar has no collection minimum.
+fn legacy_file_requirements(tool: &str) -> &'static [(&'static str, Option<usize>)] {
+    match tool {
+        "GatherBamFiles" | "GatherVcfs" | "SortVcf" => &[("OUTPUT", None)],
+        "MergeSamFiles" | "MergeVcfs" | "AccumulateQualityYieldMetrics" => {
+            &[("INPUT", Some(1)), ("OUTPUT", None)]
+        }
+        "IntervalListTools" => &[("INPUT", Some(1))],
+        "CompareMetrics" => &[("INPUT", Some(2))],
+        "AddCommentsToBam" => &[("INPUT", None), ("OUTPUT", None)],
+        TO_TAGS => &[("SEQUENCE_TAG_GROUP", Some(1)), ("INPUT", None)],
+        _ => &[],
+    }
+}
+
+fn legacy_file_command(tool: &str) -> bool {
+    tool == "FixMateInformation" || !legacy_file_requirements(tool).is_empty()
+}
+
+#[derive(Debug)]
+enum LegacyFileArgumentError {
+    Argument {
+        message: String,
+        option_file_depth: usize,
+        include_common: bool,
+    },
+    MalformedLine {
+        file: String,
+        line: String,
+        option_file_depth: usize,
+    },
+    UnreadableFile(String),
+}
+
+impl std::fmt::Display for LegacyFileArgumentError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Argument { message, .. } => f.write_str(message),
+            Self::MalformedLine { file, line, .. } => {
+                write!(f, "Strange line in OPTIONS_FILE {file}: {line}")
+            }
+            Self::UnreadableFile(file) => write!(f, "I/O error loading OPTIONS_FILE={file}"),
+        }
+    }
+}
+
+impl std::error::Error for LegacyFileArgumentError {}
+
+const LEGACY_HIDDEN_WARNING: &str =
+    "WARN  LegacyCommandLineArgumentParser - Hidden arguments are always \
+     printed in LegacyCommandLineArgumentParser";
+
+fn legacy_file_usage(tool: &str, common: bool) -> NativeResult<String> {
+    // The legacy display uses inherited declaration order and different
+    // wrapping than the modern help resource. Resolve it only on errors.
+    const HELP: &str = include_str!("../../../layout/legacy-file-help.tsv");
+    let parts = |key: &str| {
+        HELP.lines()
+            .filter_map(|row| row.split_once('\t'))
+            .find(|(name, _)| *name == key)
+            .and_then(|(_, body)| body.split_once('\t'))
+            .ok_or_else(|| format!("Missing legacy Picard help section: {key}"))
+    };
+    let (preamble, heading) = parts("preamble")?;
+    let (summary, options) = parts(tool)?;
+    let version = Host::Gatk.version().trim_start_matches("Version:");
+    let mut text = preamble.replace("{tool}", tool);
+    text.push_str(summary);
+    text.push_str(&heading.replace("{version}", version));
+    text.push_str(options);
+    if common {
+        let (before, after) = parts("common")?;
+        let (no_index, index) = parts("index")?;
+        text.push_str(before);
+        text.push_str(if matches!(tool, "GatherVcfs" | "MergeVcfs" | "SortVcf") {
+            index
+        } else {
+            no_index
+        });
+        text.push_str(after);
+    }
+    Ok(text.replace("\\n", "\n").replace("\\t", "\t"))
+}
+
 // The legacy parser expands the file exactly where its option appears. Unknown
 // fields in a shared options file are allowed, and explicit values override it.
 fn legacy_arguments<'a>(
     fields: &[&'a ArgDef],
     tokens: &[String],
     files: &mut Vec<String>,
+    host: Host,
 ) -> NativeResult<Vec<Argument<'a>>> {
+    // Store each file's original spelling alongside its canonical cycle key.
+    // The last file in the history may be an already completed nested file.
     let mut stack = vec![(
-        None,
+        None::<(std::path::PathBuf, usize)>,
         tokens
             .iter()
             .cloned()
             .collect::<std::collections::VecDeque<_>>(),
     )];
+    // Legacy Barclay validates each token before moving to the next.
+    // A later, unknown option must not mask an earlier duplicate or bad value.
+    let file_tool = host == Host::Gatk
+        && fields.first().is_some_and(|f| legacy_file_command(&f.tool));
+    let mut file_scalars = HashSet::new();
     let mut active = HashSet::new();
     let mut result = Vec::new();
     while let Some((file, lines)) = stack.last_mut() {
         let Some(token) = lines.pop_front() else {
-            if let Some(path) = file.take() {
+            if let Some((path, _)) = file.take() {
                 active.remove(&path);
             }
             stack.pop();
@@ -571,7 +677,24 @@ fn legacy_arguments<'a>(
             });
             continue;
         }
-        let (name, raw) = token.split_once('=').ok_or_else(|| {
+        let pair = token.split_once('=');
+        if file_tool && pair.is_none() {
+            if let Some((_, index)) = file.as_ref() {
+                return Err(LegacyFileArgumentError::MalformedLine {
+                    file: files[*index].clone(),
+                    line: token,
+                    option_file_depth: active.len(),
+                }
+                .into());
+            }
+            return Err(LegacyFileArgumentError::Argument {
+                message: format!("Invalid argument '{token}'."),
+                option_file_depth: 0,
+                include_common: false,
+            }
+            .into());
+        }
+        let (name, raw) = pair.ok_or_else(|| {
             if from_file && fields.iter().any(|f| f.long == "SAM_FILES") {
                 format!(
                     "Strange line in OPTIONS_FILE {}: {token}",
@@ -583,23 +706,32 @@ fn legacy_arguments<'a>(
                 format!("Expected NAME=value, got {token:?}")
             }
         })?;
-        let raw = if raw.is_empty() && !from_file {
+        let mut raw = if raw.is_empty() && !from_file {
             lines.pop_front().unwrap_or_default()
         } else {
             raw.to_owned()
         };
         if name.eq_ignore_ascii_case("OPTIONS_FILE") {
-            let path = fs::canonicalize(&raw)
-                .map_err(|e| format!("I/O error loading OPTIONS_FILE={raw}: {e}"))?;
+            let path = match fs::canonicalize(&raw) {
+                Ok(path) => path,
+                Err(_) if file_tool => {
+                    return Err(LegacyFileArgumentError::UnreadableFile(raw).into());
+                }
+                Err(e) => return Err(format!("I/O error loading OPTIONS_FILE={raw}: {e}").into()),
+            };
             if !active.insert(path.clone()) {
                 return Err(format!("Recursive OPTIONS_FILE {raw}").into());
             }
-            let nested = fs::read_to_string(&path)?
-                .lines()
-                .map(str::to_owned)
-                .collect::<std::collections::VecDeque<_>>();
+            let text = match fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(e) if file_tool && e.kind() != std::io::ErrorKind::InvalidData => {
+                    return Err(LegacyFileArgumentError::UnreadableFile(raw).into());
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let nested = text.lines().map(str::to_owned).collect();
+            stack.push((Some((path, files.len())), nested));
             files.push(raw);
-            stack.push((Some(path), nested));
             continue;
         }
         let Some(field) = lookup(fields, name, true) else {
@@ -612,8 +744,63 @@ fn legacy_arguments<'a>(
             {
                 return Err(format!("ERROR: Unrecognized option: {name}").into());
             }
+            if file_tool {
+                return Err(LegacyFileArgumentError::Argument {
+                    message: format!("Unrecognized option: {}", name.to_ascii_uppercase()),
+                    option_file_depth: 0,
+                    include_common: true,
+                }
+                .into());
+            }
             return Err(format!("Unrecognized option: {name}").into());
         };
+        if file_tool && !field.collection {
+            let key = field.long.as_str();
+            // A file value can be overridden. An explicit command-line
+            // value rejects every later occurrence, including one in a file.
+            let duplicate = if from_file {
+                file_scalars.contains(key)
+            } else {
+                !file_scalars.insert(key)
+            };
+            let issue = if duplicate {
+                Some(format!(
+                    "Option '{}' cannot be specified more than once.",
+                    name.to_ascii_uppercase()
+                ))
+            } else if raw == "null" {
+                legacy_file_requirements(&field.tool)
+                    .contains(&(key, None))
+                    .then(|| format!("non-null value must be provided for '{}'.", name.to_ascii_uppercase()))
+            } else if field.java_type == "java.lang.Integer" {
+                // Use the same UTF-16 decimal and overflow rules as Integer.parseInt.
+                // Retain the converted value so the assignment pass need not parse it again.
+                match parse_native_integer(&raw) {
+                    Some(value) => {
+                        raw = value.to_string();
+                        None
+                    }
+                    None => Some(mate_number_error(key, "Integer", &raw, true)),
+                }
+            } else if field.tool == "MergeSamFiles" && key == "SORT_ORDER" {
+                use rupicard_core::picard::sam::merge_bam_alignment::SortOrder as HeaderOrder;
+                HeaderOrder::valueOf(&raw)
+                    .err()
+                    .map(|_| format!("'{raw}' is not a valid value for SortOrder."))
+            } else if matches!(key, "VERBOSITY" | "VALIDATION_STRINGENCY") {
+                check_mate_value(field, &raw, true).err().map(|e| e.to_string())
+            } else {
+                None
+            };
+            if let Some(message) = issue {
+                return Err(LegacyFileArgumentError::Argument {
+                    message,
+                    option_file_depth: active.len(),
+                    include_common: true,
+                }
+                .into());
+            }
+        }
         if field.tool == "BuildBamIndex" && raw == "null" && field.long == "INPUT" {
             return Err(format!(
                 "non-null value must be provided for '{}'.",
@@ -784,8 +971,17 @@ fn modern_arguments<'a>(
             } else {
                 token
             };
-            let field = lookup(fields, name, false)
-                .ok_or_else(|| format!("{display} is not a recognized option"))?;
+            let field = lookup(fields, name, false).ok_or_else(|| {
+                let unknown = if host == Host::Gatk
+                    && !token.starts_with("--")
+                    && required_file_collection(tool).is_some()
+                {
+                    token
+                } else {
+                    display
+                };
+                format!("{unknown} is not a recognized option")
+            })?;
             if alignment_options(tool)
                 && host == Host::Picard
                 && field.flag
@@ -821,7 +1017,10 @@ fn modern_arguments<'a>(
                                 .chain(std::iter::once(&field.long))
                                 .map(String::as_str)
                                 .collect::<Vec<_>>();
-                            if ordered_options {
+                            if ordered_options
+                                || (host == Host::Gatk
+                                    && required_file_collection(tool) == Some(field.long.as_str()))
+                            {
                                 // jopt-simple lists one-character options first.
                                 names.sort_unstable_by_key(|name| (name.len() != 1, *name));
                             }
@@ -947,7 +1146,23 @@ fn modern_arguments<'a>(
                             )
                     })
                 {
-                    return Err(format!("Illegal argument value: Positional arguments were provided ',{}}}' but no positional argument is defined for this tool.", positional.iter().map(|s|s.as_str()).collect::<Vec<_>>().join(",")).into());
+                    let delimiter = if host == Host::Gatk
+                        && fields.first().is_some_and(|f| legacy_file_command(&f.tool))
+                    {
+                        // Barclay constructs StringJoiner with "{" as the delimiter.
+                        "{"
+                    } else {
+                        ","
+                    };
+                    let text = positional
+                        .iter()
+                        .map(|s| s.as_str())
+                        .collect::<Vec<_>>()
+                        .join(delimiter);
+                    return Err(format!(
+                        "Illegal argument value: Positional arguments were provided ',{text}}}' but no positional argument is defined for this tool."
+                    )
+                    .into());
                 }
                 return Err(format!("Unexpected positional arguments {positional:?}").into());
             }
@@ -1107,7 +1322,7 @@ impl Options {
         let mut positional_error = None;
         let mut duplicate = None;
         let arguments = if legacy {
-            legacy_arguments(&fields, args, &mut parsed.options_files)?
+            legacy_arguments(&fields, args, &mut parsed.options_files, host)?
         } else {
             let mut values = modern_arguments(tool, &fields, args, host, &mut positional_error)?;
             if tool == BCL_SAM || (host == Host::Picard && alignment_options(tool)) {
@@ -1863,8 +2078,14 @@ impl Options {
                 continue;
             }
             if raw == "null" && key != "SAM_FILES" {
-                if vcf_order_command(tool)
-                    && matches!(key.as_str(), "CREATE_INDEX" | "MAX_RECORDS_IN_RAM")
+                if host == Host::Gatk && tool == "MergeSamFiles" && key == "COMPRESSION_LEVEL" {
+                    return Err(mate_null_error(field, legacy).into());
+                }
+                if (vcf_order_command(tool)
+                    && matches!(key.as_str(), "CREATE_INDEX" | "MAX_RECORDS_IN_RAM"))
+                    || (host == Host::Gatk
+                        && tool == "MergeSamFiles"
+                        && matches!(key.as_str(), "SORT_ORDER" | "CREATE_INDEX"))
                 {
                     parsed.values.remove(key);
                     parsed
@@ -1971,6 +2192,21 @@ impl Options {
                     continue;
                 }
                 if field.collection {
+                    if host == Host::Gatk
+                        && !legacy
+                        && required_file_collection(tool) == Some(key.as_str())
+                    {
+                        let mut names = field.aliases.clone();
+                        names.push(field.long.clone());
+                        let label = names.join("/");
+                        // Barclay warns before rejecting a reset of a required collection.
+                        if parsed.supplied.contains_key(key) {
+                            eprintln!(
+                                r#"WARN  NamedArgumentDefinition - A "null" value was detected for an option after values for that option were already set. Clobbering previously set values for this option: {label}."#
+                            );
+                        }
+                        return Err(format!(r#"Non "null" value must be provided for '{label}'"#).into());
+                    }
                     if !legacy && key == "INPUT" {
                         if mate_command(tool) {
                             return Err(r#"Non "null" value must be provided for 'I/INPUT'"#.into());
@@ -2061,6 +2297,14 @@ impl Options {
             } else if tool == "CollectInsertSizeMetrics" && key == "DEVIATIONS" {
                 parse_native_double(&raw)
                     .map_err(|_| mate_number_error(key, "Double", &raw, legacy))?;
+                raw
+            } else if field.java_type == "java.lang.Integer"
+                && legacy
+                && host == Host::Gatk
+                && !field.collection
+                && legacy_file_command(tool)
+            {
+                // legacy_arguments already validated and converted this scalar in token order.
                 raw
             } else if field.java_type == "java.lang.Integer"
                 && (sam_sort_fix_or_merge(tool)
@@ -2240,10 +2484,38 @@ impl Options {
                 }
             }
         }
+        if legacy
+            && host == Host::Gatk
+            && !parsed.flag("help", false)
+            && !parsed.flag("version", false)
+        {
+            for &(name, minimum) in legacy_file_requirements(tool) {
+                let message = match minimum {
+                    Some(limit) if parsed.all(name).len() < limit => {
+                        format!("Option '{name}' must be specified at least {limit} times.")
+                    }
+                    None if parsed.opt(name).is_none() => format!("Option '{name}' is required."),
+                    _ => continue,
+                };
+                return Err(LegacyFileArgumentError::Argument {
+                    message,
+                    option_file_depth: 0,
+                    include_common: false,
+                }
+                .into());
+            }
+        }
         if to_fastq(tool) && !parsed.flag("help", false) && !parsed.flag("version", false) {
             let present = |k: &str| parsed.supplied.contains_key(k);
             if tool == TO_TAGS && parsed.all("SEQUENCE_TAG_GROUP").is_empty() {
-                return Err(if legacy{"Option 'SEQUENCE_TAG_GROUP' must be specified at least 1 times."}else{"Argument SEQUENCE_TAG_GROUP was missing: Argument 'SEQUENCE_TAG_GROUP' must be specified at least once."}.into());
+                return Err(if legacy {
+                    "Option 'SEQUENCE_TAG_GROUP' must be specified at least 1 times."
+                } else if host == Host::Gatk {
+                    "Argument SEQUENCE_TAG_GROUP was missing: Argument 'SEQUENCE_TAG_GROUP' is required"
+                } else {
+                    "Argument SEQUENCE_TAG_GROUP was missing: Argument 'SEQUENCE_TAG_GROUP' must be specified at least once."
+                }
+                .into());
             }
             if !present("INPUT") {
                 return Err(if legacy {
@@ -2381,6 +2653,11 @@ impl Options {
                 continue;
             }
             if field.collection && self.all(key).is_empty() {
+                if required_file_collection(tool) == Some(key) {
+                    return Err(
+                        format!("Argument {key} was missing: Argument '{key}' is required").into(),
+                    );
+                }
                 return Err(format!(
                     "Argument {key} was missing: Argument '{key}' must be specified at least once."
                 )
@@ -2401,7 +2678,10 @@ impl Options {
                 return Err(if self.legacy { error } else { format!("Argument DESIGN_STRATEGY has a bad value: {raw}. {error} Allowed values are Possible values: {{CenteredConstrained, FixedOffset, Simple}} ") }.into());
             }
         }
-        if field.long == "SORT_ORDER" && matches!(tool, "SortSam" | "FixMateInformation") {
+        if field.long == "SORT_ORDER"
+            && (matches!(tool, "SortSam" | "FixMateInformation")
+                || (self.host == Host::Gatk && !self.legacy && tool == "MergeSamFiles"))
+        {
             use rupicard_core::picard::sam::merge_bam_alignment::SortOrder as HeaderOrder;
 
             let sort = tool == "SortSam";
@@ -2427,7 +2707,8 @@ impl Options {
                         .map(|order| order.name())
                         .collect::<Vec<_>>()
                         .join(", ");
-                    format!("Possible values: {{{names}}}")
+                    let suffix = if tool == "MergeSamFiles" { " " } else { "" };
+                    format!("Possible values: {{{names}}}{suffix}")
                 };
                 return Err(format!(
                     "Argument SORT_ORDER has a bad value: {raw}. {reason} Allowed values are {choices}"
@@ -3083,6 +3364,16 @@ impl Options {
         }
         Ok([supplied.join(" "), defaults.join(" ")].join(if legacy { "    " } else { " " }))
     }
+    fn merge_sort_order(&self) -> &str {
+        self.opt("SORT_ORDER").unwrap_or_else(|| {
+            if self.supplied.contains_key("SORT_ORDER") {
+                "null"
+            } else {
+                "coordinate"
+            }
+        })
+    }
+
     fn index_validation_mode(&self) -> &str {
         self.opt("INDEX_VALIDATION_STRINGENCY").unwrap_or_else(|| {
             if self.supplied.contains_key("INDEX_VALIDATION_STRINGENCY") {
@@ -4284,6 +4575,39 @@ where
             Err(err) => {
                 // Only argument errors become Picard's nonzero return. Runtime
                 // failures, including those from doWork, propagate to GATK.
+                if let Some(issue) = err.downcast_ref::<LegacyFileArgumentError>() {
+                    let (common, depth) = match issue {
+                        LegacyFileArgumentError::Argument {
+                            include_common,
+                            option_file_depth,
+                            ..
+                        } => (*include_common, *option_file_depth),
+                        LegacyFileArgumentError::MalformedLine { option_file_depth, .. } => {
+                            (true, *option_file_depth)
+                        }
+                        LegacyFileArgumentError::UnreadableFile(_) => (true, 0),
+                    };
+                    let usage = legacy_file_usage(tool, common)?;
+                    match issue {
+                        LegacyFileArgumentError::Argument { .. } => {
+                            eprint!("ERROR: {issue}\n\n{usage}");
+                        }
+                        LegacyFileArgumentError::MalformedLine { .. } => {
+                            eprint!("{issue}\n{usage}");
+                        }
+                        LegacyFileArgumentError::UnreadableFile(_) => {
+                            eprintln!("{LEGACY_HIDDEN_WARNING}\n{usage}\n{issue}");
+                        }
+                    }
+                    // Each enclosing OPTIONS_FILE parser also prints usage on failure.
+                    for _ in 0..depth {
+                        eprint!("\n{usage}");
+                    }
+                    return Ok(ParsedLaunch {
+                        run: false,
+                        ..ParsedLaunch::default()
+                    });
+                }
                 let message = err.to_string();
                 if legacy || message.starts_with("java.") || err.is::<std::io::Error>() {
                     return Err(err);
@@ -4304,7 +4628,10 @@ where
         &mut self,
         state: &CommandLineProgram,
     ) -> NativeResult<Option<Vec<String>>> {
-        if !matches!(self.cli.tool, "SplitSamByNumberOfReads" | "ValidateSamFile") {
+        if !matches!(
+            self.cli.tool,
+            "SplitSamByNumberOfReads" | "ValidateSamFile" | "MergeSamFiles"
+        ) {
             return self.cli.customCommandLineValidation(state);
         }
         let opts = self
@@ -4312,8 +4639,16 @@ where
             .options
             .as_ref()
             .ok_or("Missing parsed arguments")?;
-        if opts.legacy {
-            return Ok(None);
+        if self.cli.tool == "MergeSamFiles" {
+            // Check only after parsing all arguments, before opening any input.
+            if opts.supplied.contains_key("CREATE_INDEX") && opts.opt("CREATE_INDEX").is_none() {
+                return Err(r#"java.lang.NullPointerException: Cannot invoke "java.lang.Boolean.booleanValue()" because "this.CREATE_INDEX" is null"#.into());
+            }
+            let error = MergeSamFiles::index_validation_error(
+                opts.flag("CREATE_INDEX", false),
+                opts.merge_sort_order() == "coordinate",
+            );
+            return Ok(error.map(|message| vec![message.to_owned()]));
         }
         if self.cli.tool == "ValidateSamFile" {
             use rupicard_core::picard::sam::validate_sam_file::ValidateSamFile;
@@ -4333,8 +4668,15 @@ where
     }
 
     fn usage(&self) -> NativeResult<String> {
-        if !matches!(self.cli.tool, "SplitSamByNumberOfReads" | "ValidateSamFile") {
+        if !matches!(
+            self.cli.tool,
+            "SplitSamByNumberOfReads" | "ValidateSamFile" | "MergeSamFiles"
+        ) {
             return self.cli.usage();
+        }
+        if self.cli.options.as_ref().is_some_and(|opts| opts.legacy) {
+            let usage = legacy_file_usage(self.cli.tool, true)?;
+            return Ok(format!("{LEGACY_HIDDEN_WARNING}\n{usage}"));
         }
         let schema = self.cli.schema.as_ref().ok_or("Missing argument schema")?;
         command_help_for(schema, self.cli.tool, false, Host::Gatk)
@@ -4347,9 +4689,15 @@ where
             .as_ref()
             .ok_or("Missing parsed arguments")?;
         let use_jdk = options.flag("USE_JDK_DEFLATER", false);
+        let report_failure = self.cli.tool == "MergeSamFiles" && !options.flag("QUIET", false);
         let encoder = self.encoder.take().ok_or("Command has already run")?;
         encoder(use_jdk, &mut || {
-            self.cli.doWork(state).map_err(|err| err.to_string())
+            let result = self.cli.doWork(state);
+            // Picard prints its FAQ after failed work, never on a parse or validation error.
+            if report_failure && !matches!(&result, Ok(0)) {
+                eprintln!("{}", CommandLineProgram::getFaqLink());
+            }
+            result.map_err(|err| err.to_string())
         })
         .map_err(Into::into)
     }
@@ -6851,11 +7199,25 @@ fn run_tool(
         | "FastqToSam"
         | "SortSam"
         | "SamFormatConverter" => {
-            let input = opts.req(if tool == "FastqToSam" {
-                "FASTQ"
-            } else {
-                "INPUT"
-            })?;
+            let input = match tool {
+                "GatherBamFiles" => {
+                    // Legacy Picard declares this as a collection with minElements = 0.
+                    if opts.host != Host::Gatk || !opts.legacy {
+                        opts.req("INPUT")?;
+                    }
+                    None
+                }
+                "FixMateInformation"
+                    if opts.host == Host::Gatk
+                        && opts.legacy
+                        && opts.opt("OUTPUT").is_none()
+                        && opts.all("INPUT").len() != 1 =>
+                {
+                    return Err("picard.PicardException: Must specify either an explicit OUTPUT file or a single INPUT file to be overridden.".into());
+                }
+                "FastqToSam" => Some(opts.req("FASTQ")?),
+                _ => Some(opts.req("INPUT")?),
+            };
 
             let tmp_dirs = opts.values.get("TMP_DIR").into_iter().flatten();
             for dir in tmp_dirs.clone() {
@@ -6877,6 +7239,10 @@ fn run_tool(
                 compression: opts.int("COMPRESSION_LEVEL", 5)?,
                 max_records: Some(opts.int("MAX_RECORDS_IN_RAM", 500000)?),
                 tmp: tmp_dirs.last().map(Into::into),
+            };
+            let Some(input) = input else {
+                GatherBamFiles::doWork(opts.all("INPUT"), opts.req("OUTPUT")?, &io)?;
+                return Ok(0);
             };
             if tool == "FastqToSam" {
                 return FastqToSam {
@@ -7022,7 +7388,7 @@ fn run_tool(
             }
             if tool == "MergeSamFiles" {
                 MergeSamFiles {
-                    sort_order: opts.opt("SORT_ORDER").unwrap_or("coordinate"),
+                    sort_order: opts.merge_sort_order(),
                     assume_sorted: opts.flag("ASSUME_SORTED", false),
                     merge_sequence_dictionaries: opts.flag("MERGE_SEQUENCE_DICTIONARIES", false),
                     use_threading: opts.flag("USE_THREADING", false),
@@ -7103,7 +7469,6 @@ fn run_tool(
                         &io,
                     );
                 }
-                "GatherBamFiles" => GatherBamFiles::doWork(&opts.values["INPUT"], output, &io)?,
                 "ReplaceSamHeader" => {
                     ReplaceSamHeader::doWork(input, opts.req("HEADER")?, output, &io)?
                 }

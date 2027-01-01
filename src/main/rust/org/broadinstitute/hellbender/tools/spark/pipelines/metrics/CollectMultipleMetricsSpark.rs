@@ -116,11 +116,11 @@ impl SparkCollectors {
 }
 
 fn acceptInsert(
-    filters: &mut [Filter],
+    filters: &[(Filter, bool)],
     read: &SAMRecord,
     dict: &SAMSequenceDictionary,
 ) -> HtsResult<bool> {
-    for filter in filters {
+    for (filter, _) in filters {
         if !filter.test(read, dict, false)? {
             return Ok(false);
         }
@@ -157,14 +157,23 @@ pub(crate) fn runTool(
         for name in getDefaultReadFilters() {
             let mut filter = Filter::parse(name, args, 0, i32::MAX)?;
             filter.set_header(false)?;
-            filters.push(filter);
+            filters.push((filter, false));
         }
+        Filter::combineInsertSizeFilters(&mut filters);
         Some(header.getSequenceDictionary().clone())
     } else {
         None
     };
     let mut collectors = Vec::new();
+    let mut qualityCopies = 1;
     for provider in selection.collectors {
+        // When every request is for quality, the options and destination
+        // are identical. Validate each request but accumulate only once.
+        if dict.is_none() && !collectors.is_empty() {
+            provider.validateCollector(header)?;
+            qualityCopies += 1;
+            continue;
+        }
         let collector = provider.createCollector(
             &insertPath,
             &qualityPath,
@@ -177,27 +186,41 @@ pub(crate) fn runTool(
     }
     // Defer per-collector failures until that collector's turn to save.
     // Earlier files must survive e.g. an empty insert-size traversal.
-    reads.forEachRead(Vec::new(), ctx.intervals.as_deref(), ctx.unmapped, |read| {
-        let selected = dict
-            .as_ref()
-            .map(|dict| acceptInsert(&mut filters, read, dict))
-            .transpose()?;
-        for state in &mut collectors {
-            let result = match state {
-                Ok(Collector::Quality(q)) => q.acceptRecord(read),
-                Ok(Collector::Insert(i)) if selected == Some(true) => i.acceptRecord(read),
-                _ => continue,
-            };
-            if let Err(e) = result {
-                *state = Err(e);
+    if let [Ok(Collector::Quality(quality))] = collectors.as_mut_slice() {
+        // With no insert-size collector, use the same checked projection as
+        // CollectQualityYieldMetricsSpark. A later read error still takes
+        // precedence over a pending collector error.
+        let mut result = Ok(());
+        reads.forEachQuality(Vec::new(), ctx.intervals.as_deref(), ctx.unmapped, |view| {
+            if result.is_ok() {
+                result = quality.acceptQualityView(view);
             }
-        }
-        Ok(())
-    })?;
+            Ok(())
+        })?;
+        result?;
+    } else {
+        reads.forEachRead(Vec::new(), ctx.intervals.as_deref(), ctx.unmapped, |read| {
+            let selected = dict
+                .as_ref()
+                .map(|dict| acceptInsert(&filters, read, dict))
+                .transpose()?;
+            for state in &mut collectors {
+                let result = match state {
+                    Ok(Collector::Quality(q)) => q.acceptRecord(read),
+                    Ok(Collector::Insert(i)) if selected == Some(true) => i.acceptRecord(read),
+                    _ => continue,
+                };
+                if let Err(e) = result {
+                    *state = Err(e);
+                }
+            }
+            Ok(())
+        })?;
+    }
     for state in collectors {
         match state? {
             Collector::Insert(i) => i.saveMetrics(input)?,
-            Collector::Quality(q) => q.saveMetrics(input)?,
+            Collector::Quality(q) => q.saveMetricsCopies(qualityCopies)?,
         }
     }
     Ok(())

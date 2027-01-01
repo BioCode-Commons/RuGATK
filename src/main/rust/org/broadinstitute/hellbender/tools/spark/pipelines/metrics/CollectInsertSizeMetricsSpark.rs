@@ -14,10 +14,11 @@ pub(crate) fn getInputArguments<'a>(
 }
 
 pub(crate) fn runTool(
-    ctx: GATKSparkTool,
+    mut ctx: GATKSparkTool,
     args: &ParsedArguments,
     inputArgs: InsertSizeMetricsArgumentCollection,
 ) -> HtsResult<()> {
+    crate::read_walker_native::Filter::combineInsertSizeFilters(&mut ctx.filters);
     metrics_collector_spark_tool::runTool::<InsertSizeMetricsCollectorSpark>(
         "CollectInsertSizeMetricsSpark",
         ctx,

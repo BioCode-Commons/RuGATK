@@ -75,9 +75,15 @@ impl<'a> InsertSizeMetricsCollector<'a> {
 
     pub(crate) fn acceptRecord(&mut self, read: &SAMRecord) -> HtsResult<()> {
         let arg = Self::makeArg(read)?;
-        let group = read
-            .getReadGroup()
-            .map_err(|e| Failure(3, format!("{}: {e}", e.className())))?;
+        // Borrow the RG string from an intact, checked BAM tag table. Use
+        // the record's own header, as SAMRecord::getReadGroup does. Leave
+        // non-scalar or already decoded tags to the original checked getter.
+        let group = match read.pending_group_and_program() {
+            Some((id, _)) => id.and_then(|id| read.getHeader()?.getReadGroup(id)),
+            None => read
+                .getReadGroup()
+                .map_err(|e| Failure(3, format!("{}: {e}", e.className())))?,
+        };
         self.collectors.acceptRecord(&arg, group, |level| {
             Self::makeChildCollector(&self.inputArgs, level)
         })

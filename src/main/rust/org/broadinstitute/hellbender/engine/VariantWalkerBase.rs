@@ -25,7 +25,7 @@ use ruhtsjdk::htsjdk::{
         },
         vcf::{
             VCFFileReader, VCFHeader, VCFHeaderFields, VCFHeaderLine, VCFMetadataLine,
-            VCFReader, VCFSimpleHeaderLine,
+            VCFReader, VCFSimpleHeaderLine, VCFStreamReader, VCFStreamRecord,
         },
     },
 };
@@ -319,8 +319,8 @@ pub(crate) fn addCommandLine(
     Ok(())
 }
 
-pub(crate) struct VariantWalkerBase {
-    reader: Box<dyn VCFReader>,
+pub(crate) struct VariantWalkerBase<R = Box<dyn VCFReader>> {
+    reader: R,
     driving_path: Option<std::path::PathBuf>,
     dictionary: Option<SAMSequenceDictionary>,
     ranges: Vec<SimpleInterval>,
@@ -371,14 +371,7 @@ impl VariantWalkerBase {
         reads: Option<(&SAMSequenceDictionary, bool)>,
         temp: Option<&std::path::Path>,
     ) -> HtsResult<Self> {
-        // VariantWalkerBase prefers a full driving dictionary. An absent
-        // or index-only dictionary falls back to GATKTool's master first.
-        Self::openWithDictionary(args, resources, Some(DRIVING_VARIANT_FILE), master,
-            IntervalAccess::Traversal { intervals, variant, reference, reads, temp },
-            crate::feature_interval_iterator_native::drivingHeaderError, |driving, reference| {
-                Self::defaultDictionary(driving, master.or(reference).or_else(|| reads.map(|r| r.0)))
-            })
-            .map(|(walker, _)| walker)
+        Self::prepareTraversal(args, resources, intervals, variant, reference, master, reads, temp)
     }
 
     // MultiVariantWalker constructs FeatureInput(path), even for a single -V.
@@ -411,6 +404,77 @@ impl VariantWalkerBase {
     ) -> HtsResult<Self> {
         Self::openWithDictionary(args, resources, Some(DRIVING_VARIANT_FILE), master,
             IntervalAccess::Query, |_, e| user(e), best)
+            .map(|(walker, _)| walker)
+    }
+
+}
+
+// Both reader types use the same header, dictionary, index, and interval
+// checks. Select the local codec before opening the file, never by reopening it.
+pub(crate) trait DrivingInput: From<Box<dyn VCFReader>> {
+    fn local(path: &std::path::Path) -> std::io::Result<Self>;
+    fn header(&self) -> &VCFHeader;
+    fn indexed(&mut self) -> std::io::Result<bool>;
+}
+
+impl DrivingInput for Box<dyn VCFReader> {
+    fn local(path: &std::path::Path) -> std::io::Result<Self> {
+        Ok(Box::new(VCFFileReader::withRequirement(path, false)?))
+    }
+    fn header(&self) -> &VCFHeader { self.getHeader() }
+    fn indexed(&mut self) -> std::io::Result<bool> { self.isQueryable() }
+}
+
+enum TextInput {
+    Ordinary(Box<dyn VCFReader>),
+    Encoded(VCFStreamReader),
+}
+
+impl From<Box<dyn VCFReader>> for TextInput {
+    fn from(reader: Box<dyn VCFReader>) -> Self { Self::Ordinary(reader) }
+}
+
+impl DrivingInput for TextInput {
+    fn local(path: &std::path::Path) -> std::io::Result<Self> {
+        if VCFFileReader::isBCF(path) {
+            return Box::<dyn VCFReader>::local(path).map(Self::Ordinary);
+        }
+        VCFStreamReader::openText(path, None, false).map(Self::Encoded)
+    }
+
+    fn header(&self) -> &VCFHeader {
+        match self {
+            Self::Ordinary(reader) => reader.getHeader(),
+            Self::Encoded(reader) => reader.getHeader(),
+        }
+    }
+
+    fn indexed(&mut self) -> std::io::Result<bool> {
+        match self {
+            Self::Ordinary(reader) => reader.isQueryable(),
+            Self::Encoded(reader) => reader.isQueryable(),
+        }
+    }
+}
+
+impl<R: DrivingInput> VariantWalkerBase<R> {
+    fn prepareTraversal(
+        args: &ParsedArguments<'_>,
+        resources: &mut Vec<FeatureDataSource>,
+        intervals: ReadIntervalOptions,
+        variant: Option<&HtsPath>,
+        reference: Option<&ReferenceContext>,
+        master: Option<&SAMSequenceDictionary>,
+        reads: Option<(&SAMSequenceDictionary, bool)>,
+        temp: Option<&std::path::Path>,
+    ) -> HtsResult<Self> {
+        // VariantWalkerBase prefers a full driving dictionary. An absent
+        // or index-only dictionary falls back to GATKTool's master first.
+        Self::openWithDictionary(args, resources, Some(DRIVING_VARIANT_FILE), master,
+            IntervalAccess::Traversal { intervals, variant, reference, reads, temp },
+            crate::feature_interval_iterator_native::drivingHeaderError, |driving, reference| {
+                VariantWalkerBase::defaultDictionary(driving, master.or(reference).or_else(|| reads.map(|r| r.0)))
+            })
             .map(|(walker, _)| walker)
     }
 
@@ -481,7 +545,7 @@ impl VariantWalkerBase {
         }
         let workspace = name.strip_prefix("gendb://");
         let path = if workspace.is_some() { None } else { Some(input.toPath().map_err(user)?) };
-        let mut reader: Box<dyn VCFReader> = if let Some(workspace) = workspace {
+        let mut reader = if let Some(workspace) = workspace {
             let reference = args.get("reference").map(HtsPath::new).transpose().map_err(user)?
                 .ok_or_else(|| user("You must provide a reference if you want to load from GenomicsDB"))?;
             let reference = reference.toPath().map_err(user)?.to_str()
@@ -491,7 +555,7 @@ impl VariantWalkerBase {
             )?;
             crate::feature_data_source_native::getGenomicsDBVariantReader(
                 std::path::Path::new(workspace), options,
-            )?
+            )?.into()
         } else {
             let path = path.expect("local variant path");
             match &intervalAccess {
@@ -502,12 +566,12 @@ impl VariantWalkerBase {
                 IntervalAccess::Query => {}
             }
             crate::feature_manager_native::checkDrivingVariantCodec(path, input.getURIString())?;
-            Box::new(VCFFileReader::withRequirement(path, false).map_err(|e| reader_error(path, e))?)
+            R::local(path).map_err(|e| reader_error(path, e))?
         };
-        let indexed = reader.isQueryable().map_err(user)?;
+        let indexed = reader.indexed().map_err(user)?;
         checkIndex(name, drivingName.or(tag), indexed)?;
         let mut variantDictionary =
-            crate::variant_walker::native::drivingSequenceDictionary(reader.getHeader())?;
+            crate::variant_walker::native::drivingSequenceDictionary(reader.header())?;
         if let Some(path) = path.filter(|_| indexed && variantDictionary.as_ref().is_none_or(|d| d.getSequences().is_empty())) {
             variantDictionary = crate::index_utils_native::createSequenceDictionaryFromFeatureIndex(
                 path, input.getURIString(),
@@ -595,6 +659,9 @@ impl VariantWalkerBase {
         Ok((Self { reader, dictionary, ranges, driving_path }, context))
     }
 
+}
+
+impl VariantWalkerBase {
     pub(crate) fn getBestAvailableSequenceDictionary(&self) -> Option<&SAMSequenceDictionary> {
         self.dictionary.as_ref()
     }
@@ -826,5 +893,103 @@ impl VariantWalkerBase {
     }
     pub(crate) fn installMergedDictionary(&mut self, dictionary: SAMSequenceDictionary) {
         self.dictionary = Some(dictionary);
+    }
+}
+
+/// Table projection is opt-in and never changes the regular walker API.
+pub(crate) enum TextTraversal {
+    Ordinary(VariantWalkerBase),
+    Encoded {
+        reader: VCFStreamReader,
+        ranges: Vec<SimpleInterval>,
+        driving_path: Option<std::path::PathBuf>,
+    },
+}
+
+impl TextTraversal {
+    pub(crate) fn newForTraversal(
+        args: &ParsedArguments<'_>,
+        resources: &mut Vec<FeatureDataSource>,
+        intervals: ReadIntervalOptions,
+        variant: Option<&HtsPath>,
+        reference: Option<&ReferenceContext>,
+        master: Option<&SAMSequenceDictionary>,
+        reads: Option<(&SAMSequenceDictionary, bool)>,
+        temp: Option<&std::path::Path>,
+        encoded: bool,
+    ) -> HtsResult<Self> {
+
+        if !encoded {
+            return VariantWalkerBase::newForTraversal(
+                args, resources, intervals, variant, reference, master, reads, temp,
+            ).map(Self::Ordinary);
+        }
+        let VariantWalkerBase { reader, dictionary, ranges, driving_path } =
+            VariantWalkerBase::<TextInput>::prepareTraversal(
+                args, resources, intervals, variant, reference, master, reads, temp,
+            )?;
+        Ok(match reader {
+            TextInput::Ordinary(reader) => Self::Ordinary(VariantWalkerBase {
+                reader, dictionary, ranges, driving_path,
+            }),
+            TextInput::Encoded(reader) => Self::Encoded { reader, ranges, driving_path },
+        })
+    }
+
+    pub(crate) fn getHeaderForVariants(&self) -> &VCFHeader {
+        match self {
+            Self::Ordinary(w) => w.getHeaderForVariants(),
+            Self::Encoded { reader, .. } => reader.getHeader(),
+        }
+    }
+
+    // Dispatch ordinary traversal once. Keep validated text and parsed
+    // records in their native representation throughout each loop.
+    pub(crate) fn traverse<S>(
+        &mut self,
+        state: &mut S,
+        mut parsed: impl FnMut(&mut S, &VariantContext) -> HtsResult<()>,
+        mut encoded: impl FnMut(&mut S, &str, &str, i32) -> HtsResult<()>,
+    ) -> HtsResult<()> {
+        use crate::variant_walker::native::overlaps_previous;
+        use ruhtsjdk::htsjdk::samtools::util::Locatable;
+
+        let (reader, ranges, path) = match self {
+            Self::Ordinary(w) => return w.traverse(|v| parsed(state, &v)),
+            Self::Encoded { reader, ranges, driving_path } => (reader, ranges, driving_path),
+        };
+        let failure = |e| crate::feature_interval_iterator_native::drivingRecordError(path.as_deref(), e);
+        let mut previous = None;
+        for i in 0..ranges.len().max(1) {
+            let mut cursor = match ranges.get(i) {
+                Some(region) => reader.query(region.getContig(), region.getStart(), region.getEnd()),
+                None => reader.iterator(),
+            }.map_err(failure)?;
+            for row in cursor.by_ref() {
+                let row = row.map_err(failure)?;
+                if overlaps_previous(previous, &row) { continue; }
+                let contig = row.getContig();
+                let start = row.getStart();
+                SimpleInterval::validatePositions(contig, start, row.getEnd())
+                    .map_err(|e| Failure(3, e.to_string()))?;
+                match &row {
+                    VCFStreamRecord::Parsed(vc) => parsed(state, vc)?,
+                    VCFStreamRecord::ReferenceBlock { line, .. } => {
+                        let contig = contig.ok_or_else(|| internal("Missing contig in validated text"))?;
+                        encoded(state, line, contig, start)?;
+                    }
+                }
+            }
+            cursor.close();
+            previous = ranges.get(i);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn close(self) -> HtsResult<()> {
+        match self {
+            Self::Ordinary(w) => w.close(),
+            Self::Encoded { mut reader, .. } => reader.close().map_err(user),
+        }
     }
 }

@@ -94,10 +94,17 @@ pub(crate) fn set_once<'a>(
 }
 
 pub(crate) fn open(path: &str, indexed: bool) -> HtsResult<VCFStreamReader> {
-    openLocal(Path::new(path), indexed, None)
+    openLocal(Path::new(path), indexed, None, RecordProjection::Full)
 }
 
-fn openLocal(path: &Path, indexed: bool, uri: Option<&str>) -> HtsResult<VCFStreamReader> {
+pub(crate) enum RecordProjection {
+    Full,
+    Coordinates,
+}
+
+fn openLocal(
+    path: &Path, indexed: bool, uri: Option<&str>, projection: RecordProjection,
+) -> HtsResult<VCFStreamReader> {
     if !path.exists() {
         if let Some(uri) = uri {
             return Err(user(format!("Couldn't read file {uri}. Error was: It doesn't exist.")));
@@ -118,7 +125,15 @@ fn openLocal(path: &Path, indexed: bool, uri: Option<&str>) -> HtsResult<VCFStre
         }
     };
     crate::feature_manager_native::checkDrivingVariantCodec(path, uri)?;
-    VCFStreamReader::openWithRequirement(path, None, indexed).map_err(|e| {
+    let reader = match projection {
+        RecordProjection::Full => VCFStreamReader::openWithRequirement(path, None, indexed),
+        // The codec always retains END, validates primary fields, and
+        // preserves ordinary BCF decoding. Skip unused attribute copies.
+        RecordProjection::Coordinates => {
+            VCFStreamReader::openProjectedVCF(path, None, indexed, |_| false, &[])
+        }
+    };
+    reader.map_err(|e| {
         if driving { crate::feature_interval_iterator_native::drivingHeaderError(path, e) }
         else { user(e) }
     })
@@ -217,7 +232,7 @@ pub(crate) fn traverse(
         .transpose()?;
     let reader = open(input, specs.intervalsSpecified())?;
     let ranges = drivingIntervals(reader.getHeader(), specs, reference.as_ref())?;
-    traverseLocal(reader, ranges, reference, None, apply)
+    traverseLocal(reader, ranges, reference, None, None, apply)
 }
 
 /// Only callers declaring a scalar GATKPath use this entry. Other walkers
@@ -226,6 +241,8 @@ pub(crate) fn traversePaths(
     input: Option<&GATKPath<'_>>,
     specs: &crate::interval_argument_collection_native::IntervalArgumentCollection<'_>,
     reference: Option<&GATKPath<'_>>,
+    projection: RecordProjection,
+    progress: Option<(&str, f64)>,
     apply: impl FnMut(VariantSite<'_>) -> std::io::Result<()>,
 ) -> HtsResult<Vec<SimpleInterval>> {
     let reference = reference.map(GATKPath::toPath).transpose()?;
@@ -251,7 +268,7 @@ pub(crate) fn traversePaths(
     // FeatureDataSource opens the reader before asking it about the index.
     // The same reader retains any discovered index for subsequent queries.
     let path = input.toPath()?;
-    let mut reader = openLocal(path, false, Some(input.getURIString()))?;
+    let mut reader = openLocal(path, false, Some(input.getURIString()), projection)?;
     let indexed = reader.isQueryable().map_err(user)?;
     let name = input.getRawInputString();
     crate::required_interval_argument_collection::checkIndex(
@@ -264,7 +281,7 @@ pub(crate) fn traversePaths(
     if !ranges.is_empty() && !indexed {
         return Err(user(format!("Input {name} must support random access to enable traversal by intervals. If it's a file, please index it using the bundled tool IndexFeatureFile")));
     }
-    traverseLocal(reader, ranges, reference, Some(path), apply)
+    traverseLocal(reader, ranges, reference, Some(path), progress, apply)
 }
 
 fn traverseLocal(
@@ -272,8 +289,26 @@ fn traverseLocal(
     ranges: Vec<SimpleInterval>,
     reference: Option<crate::reference_context_native::ReferenceContext>,
     path: Option<&Path>,
+    progress: Option<(&str, f64)>,
     mut apply: impl FnMut(VariantSite<'_>) -> std::io::Result<()>,
 ) -> HtsResult<Vec<SimpleInterval>> {
+    use crate::progress_meter::ProgressMeter;
+    // Start only after the reader, intervals and dictionary are validated.
+    let mut meter = match progress {
+        Some((label, seconds)) if crate::command_line_program_native::infoEnabled() => {
+            let mut meter = ProgressMeter::new(seconds)?;
+            meter.setRecordLabel(label)?;
+            meter.start()?;
+            Some(meter)
+        }
+        Some((_, seconds)) => {
+            // Logging level does not suppress argument validation.
+            ProgressMeter::validateSeconds(seconds)?;
+            None
+        }
+        None => None,
+    };
+    let mut pending = 0;
     let mut previous = None;
     for i in 0..ranges.len().max(1) {
         for row in cursorWithSource(&mut reader, ranges.get(i), path)? {
@@ -292,9 +327,27 @@ fn traverseLocal(
                     }
                 }
                 apply(VariantSite::Local(&variant)).map_err(user)?;
+                if let Some(meter) = &mut meter {
+                    // Java checks the clock and retains a locus once per
+                    // thousand accepted rows. Do not copy every contig.
+                    pending += 1;
+                    if pending == ProgressMeter::DEFAULT_RECORDS_BETWEEN_TIME_CHECKS {
+                        meter.update_by(
+                            || Ok(variant.getContig().map(|c| (c.to_owned(), variant.getStart()))),
+                            pending,
+                        )?;
+                        pending = 0;
+                    }
+                }
             }
         }
         previous = ranges.get(i);
+    }
+    if let Some(mut meter) = meter {
+        if pending != 0 {
+            meter.update_by(|| Ok(None), pending)?;
+        }
+        meter.stop()?;
     }
     reader.close().map_err(user)?;
     if let Some(reference) = reference {

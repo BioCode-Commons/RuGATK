@@ -298,15 +298,8 @@ impl<'a> ReadsPathDataSource<'a> {
         }
     }
 
-    /// ReadsPathDataSource.query for multiple BAMs. The same readers and
-    /// merger stay open for the next site. Never deduplicate equal paths:
-    /// each contributes a separate sorted stream and its own RG/PG mapping.
-    #[cfg(all(feature = "bwa-index", feature = "gkl-bgzf", target_os = "linux", target_arch = "x86_64"))]
-    pub(crate) fn queryMerged(
-        &mut self,
-        interval: &crate::simple_interval::SimpleInterval,
-    ) -> HtsResult<MergingSamRecordIterator<'_>> {
-        let merger = self.merger.as_ref().ok_or("Missing header merger")?;
+    /// Check lazily on the first interval query, not when opening a reader.
+    pub(crate) fn requireIndexForQuery(&self) -> HtsResult<()> {
         let mut missing = String::new();
         for (reader, file) in self.readers.iter().zip(&self.sources) {
             if !reader.hasIndex() {
@@ -319,6 +312,19 @@ impl<'a> ReadsPathDataSource<'a> {
                 "Cannot query reads data source by interval unless all files are indexed\nPlease index all input files:\n{missing}\n"
             )));
         }
+        Ok(())
+    }
+
+    /// ReadsPathDataSource.query for multiple BAMs. The same readers and
+    /// merger stay open for the next site. Never deduplicate equal paths:
+    /// each contributes a separate sorted stream and its own RG/PG mapping.
+    #[cfg(all(feature = "bwa-index", feature = "gkl-bgzf", target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn queryMerged(
+        &mut self,
+        interval: &crate::simple_interval::SimpleInterval,
+    ) -> HtsResult<MergingSamRecordIterator<'_>> {
+        let merger = self.merger.as_ref().ok_or("Missing header merger")?;
+        self.requireIndexForQuery()?;
         let mut streams = Vec::with_capacity(self.readers.len());
         for (i, (reader, header)) in self.readers.iter_mut().zip(&self.headers).enumerate() {
             // getIntervalsOverlappingReader uses the local sequence index

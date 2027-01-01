@@ -1,4 +1,4 @@
-//! VariantAnnotator for INFO and FORMAT fields in a traversal without reads.
+//! VariantAnnotator for VCF annotation and validation of optional read inputs.
 #![allow(non_snake_case)]
 use crate::{
     apply_bqsr_unique_arguments::integer,
@@ -8,6 +8,8 @@ use crate::{
     gatk_vcf_header_lines_native::getInfoLine,
     genotype_gvcfs_header_native::{getVCFAnnotationDescriptionsWithGenotypes, GenotypeAnnotations},
     main_program::ToolUsage,
+    optional_read_input_argument_collection::{INPUT, READ_INDEX, READ_VALIDATION_STRINGENCY},
+    read_walker_native::ReadsPathDataSource,
     pedigree_annotation_native::PedigreeAnnotation,
     possible_de_novo::PossibleDeNovo,
     reference_context_native::ReferenceContext,
@@ -17,7 +19,8 @@ use crate::{
     variant_walker_base_native::{internal, writerError, VariantWalkerBase},
 };
 use ruhtsjdk::htsjdk::{
-    io::HtsPath,
+    io::{HtsPath, IOPath},
+    samtools::{QueryInterval, SAMRecord},
     variant::{
         variantcontext::{writer::VariantContextWriter, VariantContext as VC, VariantContextBuilder as Builder},
         vcf::{VCFHeader, VCFMetadataLine as Line, VCFStandardHeaderLines},
@@ -62,6 +65,10 @@ mod allele_fraction;
 use genotype_annotation::{GenotypeAnnotation, annotateGenotypes};
 
 const OPTIONS: &[Spec<'static>] = &[
+    INPUT,
+    READ_INDEX,
+    READ_VALIDATION_STRINGENCY,
+    Spec::new("min-base-quality-score", "", false, false),
     Spec::new("dbsnp", "D", false, false).taggable(),
     Spec::new("comparison", "comp", false, true).taggable(),
     // Requiredness is checked after descriptor validation in parseArguments.
@@ -85,6 +92,7 @@ const OPTIONS: &[Spec<'static>] = &[
 const REFERENCE_PADDING: i32 = 100;
 
 struct VariantAnnotator {
+    minBaseQualityScore: i8,
     pedigree: PedigreeAnnotation,
     annotations: Vec<Box<dyn InfoFieldAnnotation>>,
     genotypes: Vec<Box<dyn GenotypeAnnotation>>,
@@ -177,7 +185,30 @@ impl VariantAnnotator {
                 return Err(Failure(1, format!("Argument \"/{key}\" is only valid when the argument \"{owner}\" is specified")));
             }
         }
+        crate::read_input_argument_collection::bindReadValidationStringency(args)?;
+        let minBaseQualityScore = match args.get("min-base-quality-score") {
+            Some(s) => s.parse::<i8>().map_err(|_| Failure(1, format!(
+                "Argument min-base-quality-score has a bad value: {s}. Failure constructing 'Byte' from the string '{s}'."
+            )))?,
+            None => 10,
+        };
         let names = descriptor::variantAnnotationNames(args)?;
+        if !args.values("input").is_empty() {
+            for &name in &names {
+                match name {
+                    "Coverage" | "QualByDepth"
+                    | "DepthPerAlleleBySample" | "FisherStrand" | "StrandOddsRatio"
+                    | "BaseQualityRankSumTest" | "MappingQualityRankSumTest" | "ReadPosRankSumTest"
+                    | "RMSMappingQuality"
+                    | "VariantType" | "TandemRepeat" | "SampleList" | "GenotypeSummaries"
+                    | "ReferenceBases" | "GcContent" | "IndelClassify" | "IndelLength"
+                    | "ChromosomeCounts" | "PossibleDeNovo" | "TransmittedSingleton" => (),
+                    _ => return Err(Failure(69, format!(
+                        "Native VariantAnnotator cannot yet compute annotation {name} with read inputs"
+                    ))),
+                }
+            }
+        }
         let requested = |key: &str| names.contains(&key);
         let mut standard = Vec::new();
         let mut siteAnnotations = GenotypeAnnotations::default();
@@ -273,7 +304,7 @@ impl VariantAnnotator {
             || chromosomeCounts || singleton
             || deNovo.is_some() || !genotypes.is_empty() || !annotations.is_empty();
         Ok(Self {
-            deNovo, singleton, chromosomeCounts, siteAnnotations,
+            minBaseQualityScore, deNovo, singleton, chromosomeCounts, siteAnnotations,
             needsGenotypeOrCustomAnnotations, asMQ: Default::default(),
             standard, headerOnly, founders, loadPedigreeFounders, pedigree, annotations, genotypes,
         })
@@ -390,6 +421,212 @@ impl VariantAnnotator {
     }
 }
 
+// The columns follow the encounter order within each sample, including reads
+// that overlap the interval but start after its first base. The upstream
+// pileup fills a compact prefix. Unfilled columns retain their initial zeroes.
+fn makeLikelihoods(
+    vc: &VC,
+    reads: &[Vec<SAMRecord>],
+    min_quality: i32,
+) -> HtsResult<Vec<Vec<Vec<f64>>>> {
+    use crate::{
+        gatk_variant_context_utils_native::pileup::chooseAlleleForRead,
+        read_pileup::variant::Element,
+    };
+    let (reference, alts) = vc.getAlleles().split_first()
+        .ok_or_else(|| internal("Missing reference allele"))?;
+    let mut cigar = Vec::new();
+    let mut values = Vec::with_capacity(reads.len());
+    for sample in reads {
+        if sample.is_empty() {
+            values.push(Vec::new());
+            continue;
+        }
+        let mut rows = vec![vec![0.0; sample.len()]; vc.getAlleles().len()];
+        let mut column = 0;
+        for read in sample {
+            let Some(pe) = Element::new(read, vc.getStart(), &mut cigar)? else { continue };
+            // GATK validates at the first pileup element. Empty intervals and
+            // records with no overlapping reads never perform this check.
+            if min_quality < 0 {
+                return Err(crate::queryname_sam::exception(
+                    "java.lang.IllegalArgumentException",
+                    "Minimum base quality must be positive or zero.",
+                ));
+            }
+            let chosen = chooseAlleleForRead(&pe, reference, alts, min_quality)?;
+            for (row, allele) in rows.iter_mut().zip(vc.getAlleles()) {
+                if chosen != Some(allele) {
+                    row[column] = f64::NEG_INFINITY;
+                }
+            }
+            column += 1;
+        }
+        values.push(rows);
+    }
+    Ok(values)
+}
+
+// Traverse the indexed inputs even for site-only annotations. Coverage needs
+// the total count, while QualByDepth may need a count for each sample.
+fn traverseWithReads(
+    args: &ParsedArguments<'_>,
+    mut tool: VariantAnnotator,
+    temp: Option<&std::path::Path>,
+) -> HtsResult<()> {
+    use crate::{gatk_path::GATKPath, required_interval_argument_collection::ReadIntervalOptions};
+    use crate::{
+        genotyping_data::{BorrowedReadLikelihoods, SampleMatrix},
+        variant_annotator_engine_native::reads::{self as backed, ReadEvidence},
+    };
+    let variant = GATKPath::fromArguments(args, "variant")?;
+    let reference = GATKPath::fromArguments(args, "reference")?;
+    let reference_path = reference.as_ref().map(|p| p.asHtsPath().toPath())
+        .transpose().map_err(user)?;
+    let mut reference = reference_path.map(ReferenceContext::new).transpose()?;
+    let mut reads = ReadsPathDataSource::open(args, reference_path, true)?;
+    let mut active = None;
+    let run = (|| {
+        let mut tracks = VariantOverlapAnnotator::tracks(args)?;
+        let walker = active.insert(VariantWalkerBase::newForTraversal(
+            args, &mut tracks, ReadIntervalOptions::bind_set(args)?,
+            variant.as_ref().map(GATKPath::asHtsPath), reference.as_ref(), None,
+            Some((reads.getHeader().getSequenceDictionary(), reads.has_cram)), temp,
+        )?);
+        let samples = walker.getHeaderForVariants().getGenotypeSamples();
+        for group in reads.getHeader().getReadGroups() {
+            let sample = group.getSample();
+            if !sample.is_some_and(|name| samples.iter().any(|s| s.as_str() == name)) {
+                return Err(user(format!(
+                    "Reads sample '{}' from readgroups tags does not match any sample in the variant genotypes",
+                    sample.unwrap_or("null")
+                )));
+            }
+        }
+        let mut overlaps = VariantOverlapAnnotator::new(args, tracks)?;
+        let header = tool.onTraversalStart(args, walker, reference.as_ref(), &overlaps)?;
+        let mut writer = walker.createVCFWriter(args)?;
+        let coverage = tool.standard.iter().any(|a| matches!(a, StandardInfo::Coverage));
+        let qd = tool.standard.iter().any(|a| matches!(a, StandardInfo::QualByDepth));
+        let allele_depths = std::mem::take(&mut tool.siteAnnotations.alleleDepths);
+        let full = tool.minBaseQualityScore < 0 || allele_depths || tool.standard.iter()
+            .any(|a| !matches!(a, StandardInfo::Coverage | StandardInfo::QualByDepth));
+        let genotype_annotations: &[backed::GenotypeAnnotation] = if allele_depths {
+            &[backed::GenotypeAnnotation::DepthPerAlleleBySample]
+        } else {
+            &[]
+        };
+        let mut engine = backed::VariantAnnotatorEngine::default();
+        let math = crate::genotype_gvcfs_native::genotypingMath();
+        let sample_names: Vec<_> = header.getGenotypeSamples().iter().map(|s| s.as_str()).collect();
+        let sample_indices: std::collections::HashMap<_, _> = if full {
+            sample_names.iter().copied().enumerate().map(|(i, s)| (s, i)).collect()
+        } else {
+            Default::default()
+        };
+        let mut groups = if full { (0..sample_names.len()).map(|_| Vec::new()).collect::<Vec<_>>() } else { Vec::new() };
+        let mut sample_counts = std::collections::HashMap::<&str, i32>::new();
+        let mut random = crate::utils::getRandomGenerator();
+        let read_header = reads.getSharedHeader();
+        let dictionary = read_header.getSequenceDictionary();
+        let mut checked = false;
+        let result = writer.writeHeader(&header).map_err(writerError).and_then(|_| {
+            walker.traverse(|vc| {
+                if let Some(reference) = reference.as_mut() {
+                    let bases = reference.getBases(vc.getContig(), vc.getStart(), vc.getEnd())?;
+                    if bases.first().is_some_and(|b| !matches!(b.to_ascii_uppercase(), b'A' | b'C' | b'G' | b'T')) {
+                        return writer.add(vc).map_err(writerError);
+                    }
+                }
+                if !checked {
+                    reads.requireIndexForQuery()?;
+                    checked = true;
+                }
+                let mut depth = 0_i32;
+                for group in &mut groups { group.clear(); }
+                sample_counts.clear();
+                let index = dictionary.getSequenceIndex(vc.getContig());
+                if index >= 0 {
+                    let query = QueryInterval::new(index, vc.getStart(), vc.getEnd()).map_err(user)?;
+                    for record in reads.iteratorForIntervals(&[query])? {
+                        let read = record?;
+                        if (full || coverage || qd) && crate::read_walker_native::wellformedReadFilter(&read, dictionary)?
+                            && !read.getDuplicateReadFlag()
+                            && !read.isSecondaryOrSupplementary()
+                            && !read.getReadFailsVendorQualityCheckFlag()
+                            && crate::read_walker_native::mapped(&read)
+                        {
+                            depth = depth.wrapping_add(1);
+                            if full || qd {
+                                let id = crate::read_walker_native::library::read_group(&read)?;
+                                let sample = read_header.getReadGroup(id).and_then(|rg| rg.getSample())
+                                    .ok_or_else(|| crate::queryname_sam::exception(
+                                        "java.lang.NullPointerException",
+                                        "Cannot invoke \"java.util.List.add(Object)\" because the return value of \"java.util.Map.get(Object)\" is null",
+                                    ))?;
+                                if full {
+                                    let idx = sample_indices.get(sample)
+                                        .ok_or_else(|| internal("Missing sample in read likelihoods"))?;
+                                    groups[*idx].push(read);
+                                } else {
+                                    let count = sample_counts.entry(sample).or_default();
+                                    *count = count.wrapping_add(1);
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut result = tool.annotateContext(vc, reference.as_mut(), None)?;
+                if full {
+                    let rows = makeLikelihoods(&result, &groups, i32::from(tool.minBaseQualityScore))?;
+                    let alleles = result.getAlleles().to_vec();
+                    let empty = vec![Vec::new(); alleles.len()];
+                    let matrices: Vec<_> = rows.iter().zip(&groups).map(|(rows, reads)| SampleMatrix {
+                        values: if reads.is_empty() { &empty } else { rows },
+                        evidenceCount: reads.len(),
+                    }).collect();
+                    let slices: Vec<_> = groups.iter().map(Vec::as_slice).collect();
+                    let evidence = ReadEvidence {
+                        likelihoods: BorrowedReadLikelihoods { alleles: &alleles, matrices: &matrices },
+                        sampleNames: &sample_names, reads: &slices, isNaturalLog: false,
+                    };
+                    result = engine.annotateContext(
+                        result, &evidence, genotype_annotations, &tool.standard,
+                        false, &math, &mut random, &mut warnInbreeding,
+                    )?;
+                    return writer.add(overlaps.annotateOverlaps(result)?).map_err(writerError);
+                }
+                let dp = crate::coverage_native::fromEvidenceCount(if coverage { depth } else { 0 });
+                // An absent sample has zero evidence, not a null likelihood
+                // matrix. In particular, QD must not fall back to FORMAT/DP.
+                let quality = if qd {
+                    crate::qual_by_depth_native::annotateWithEvidence(&result, &mut random, |sample| {
+                        Ok(Some(sample.and_then(|s| sample_counts.get(s)).copied().unwrap_or(0)))
+                    })?
+                } else {
+                    None
+                };
+                if dp.is_some() || quality.is_some() {
+                    let mut builder = Builder::fromOwnedVariant(result);
+                    if let Some(value) = dp {
+                        builder.attribute(ruhtsjdk::htsjdk::variant::vcf::VCFConstants::DEPTH_KEY, value);
+                    }
+                    if let Some(value) = quality {
+                        builder.attribute(crate::gatk_vcf_constants::QUAL_BY_DEPTH_KEY, value);
+                    }
+                    result = builder.makeOwned().map_err(internal)?;
+                }
+                writer.add(overlaps.annotateOverlaps(result)?).map_err(writerError)
+            })
+        });
+        result.and(writer.close().map_err(internal)).and(overlaps.close())
+    })();
+    let close_reference = reference.map_or(Ok(()), ReferenceContext::close);
+    let close_reads = reads.close();
+    let close_walker = active.map_or(Ok(()), VariantWalkerBase::close);
+    run.and(close_reference).and(close_reads).and(close_walker)
+}
+
 fn execute(args: &ParsedArguments, mut tool: VariantAnnotator) -> HtsResult<()> {
     let mut tracks = VariantOverlapAnnotator::tracks(args)?;
     let (mut walker, mut reference) = VariantWalkerBase::newWithReference(args, &mut tracks)?;
@@ -438,8 +675,14 @@ pub fn run_os(args: &[impl AsRef<OsStr>]) -> ExitCode {
         args, &options, crate::gkl_bgzf::Level::Launcher,
         Some(ToolUsage::VariantAnnotator),
         VariantAnnotator::parseArguments,
-        |parsed, _, tool| crate::command_line_program_native::withVerbosity(
-            parsed.get("verbosity"), || execute(parsed, tool),
+        |parsed, temp, tool| crate::command_line_program_native::withVerbosity(
+            parsed.get("verbosity"), || {
+                if parsed.values("input").is_empty() {
+                    execute(parsed, tool)
+                } else {
+                    traverseWithReads(parsed, tool, temp)
+                }
+            },
         ),
     )
 }

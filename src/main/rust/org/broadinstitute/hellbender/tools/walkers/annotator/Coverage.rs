@@ -8,5 +8,11 @@ pub fn annotate(likelihoods: Option<&dyn ReadLikelihoods>) -> Option<String> {
     let depth = (0..likelihoods.sampleCount()).fold(0_i32, |sum, i| {
         sum.wrapping_add(likelihoods.sampleMatrix(i).evidenceCount as i32)
     });
+    fromEvidenceCount(depth)
+}
+
+/// Coverage depends only on the number of retained reads. A zero count
+/// leaves any existing INFO value untouched.
+pub(crate) fn fromEvidenceCount(depth: i32) -> Option<String> {
     (depth != 0).then(|| depth.to_string())
 }

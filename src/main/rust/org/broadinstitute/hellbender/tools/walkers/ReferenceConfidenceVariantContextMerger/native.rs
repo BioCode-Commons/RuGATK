@@ -633,7 +633,7 @@ impl<'a> ReferenceConfidenceVariantContextMerger<'a> {
             .alleles(targets)
             .genotypes(GenotypesContext::fromGenotypes(genotypes))
             .unfiltered()
-            .attributes(&attributes)
+            .attributesOwned(attributes)
             .log10PError(1.0);
         if self.doSomaticMerge {
             somatic::aggregateFilters(vcs, &mut builder);

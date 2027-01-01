@@ -36,8 +36,8 @@ pub fn addGenotypingAnnotations(
     originalAttributes: &VariantAttributes,
     newVC: &VariantContext,
 ) -> HtsResult<VariantContext> {
-    let mut builder = VariantContextBuilder::fromVariant(newVC);
-    builder.attributes(originalAttributes);
+    let mut builder =
+        VariantContextBuilder::fromVariantWithAttributes(newVC, originalAttributes);
     // MLE keys are written even if the call has no alternate alleles.
     for key in [MLE_ALLELE_COUNT_KEY, MLE_ALLELE_FREQUENCY_KEY] {
         builder.attribute(key, newVC.getAttribute(key).cloned().unwrap_or(Value::Null));

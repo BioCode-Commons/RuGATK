@@ -142,13 +142,44 @@ pub struct VariantAnnotatorEngine<'a, W: FnMut(&str)> {
     pub warn: W,
 }
 
+// Readers continue to see the original attributes throughout a pass.
+// Preserve edit order, including repeated writes and removals. Once all
+// readers are done, transfer ownership of the original map and key order
+// to the ordinary checked builder.
+#[derive(Default)]
+struct PendingAttributes(Vec<(String, Option<VariantAttribute>)>);
+
+impl PendingAttributes {
+    fn attribute(&mut self, key: impl Into<String>, value: VariantAttribute) {
+        self.0.push((key.into(), Some(value)));
+    }
+
+    fn rmAttribute(&mut self, key: &str) {
+        self.0.push((key.to_owned(), None));
+    }
+
+    fn finish(self, vc: VariantContext) -> HtsResult<VariantContext> {
+        let mut builder = VariantContextBuilder::fromOwnedVariant(vc);
+        for (key, value) in self.0 {
+            if let Some(value) = value {
+                builder.attribute(key, value);
+            } else {
+                builder.rmAttribute(&key);
+            }
+        }
+        builder
+            .makeOwned()
+            .map_err(|e| crate::failure::Failure(3, e.to_string()))
+    }
+}
+
 impl<W: FnMut(&str)> Annotations for VariantAnnotatorEngine<'_, W> {
     fn finalizeAnnotations(
         &mut self,
         vc: VariantContext,
         originalVC: &VariantContext,
     ) -> HtsResult<VariantContext> {
-        let mut builder = VariantContextBuilder::fromVariant(&vc);
+        let mut builder = PendingAttributes::default();
         for &annotation in self.infoAnnotations {
             match annotation {
                 InfoFieldAnnotation::ASRMSMappingQuality => {
@@ -238,9 +269,7 @@ impl<W: FnMut(&str)> Annotations for VariantAnnotatorEngine<'_, W> {
                 builder.attribute(key, value.clone());
             }
         }
-        builder
-            .makeOwned()
-            .map_err(|e| crate::failure::Failure(3, e.to_string()))
+        builder.finish(vc)
     }
 
     fn annotateContext(&mut self, vc: VariantContext, homRef: bool) -> HtsResult<VariantContext> {
@@ -276,7 +305,7 @@ impl<W: FnMut(&str)> VariantAnnotatorEngine<'_, W> {
         if homRef {
             return Ok(vc);
         }
-        let mut builder = None;
+        let mut builder = PendingAttributes::default();
         let mut fractional = None;
         let mut strand_tables = None;
         let mut hasSampleSB = None;
@@ -440,9 +469,7 @@ impl<W: FnMut(&str)> VariantAnnotatorEngine<'_, W> {
                     let mut fields = counts::annotate(&vc)?;
                     for &key in counts::getKeyNames() {
                         if let Some(value) = fields.remove(key) {
-                            builder
-                                .get_or_insert_with(|| VariantContextBuilder::fromVariant(&vc))
-                                .attribute(key, value);
+                            builder.attribute(key, value);
                         }
                     }
                     continue;
@@ -463,16 +490,13 @@ impl<W: FnMut(&str)> VariantAnnotatorEngine<'_, W> {
                 }
             };
             if let Some((key, value)) = result {
-                builder
-                    .get_or_insert_with(|| VariantContextBuilder::fromVariant(&vc))
-                    .attribute(key, value);
+                builder.attribute(key, value);
             }
         }
-        match builder {
-            None => Ok(vc),
-            Some(b) => b
-                .makeOwned()
-                .map_err(|e| crate::failure::Failure(3, e.to_string())),
+        if builder.0.is_empty() {
+            Ok(vc)
+        } else {
+            builder.finish(vc)
         }
     }
 }

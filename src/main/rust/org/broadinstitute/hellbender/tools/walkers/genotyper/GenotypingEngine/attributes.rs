@@ -85,7 +85,7 @@ pub(super) fn composeCallAttributes(
         );
     }
     // With optional fields the builder's bulk map size affects INFO order.
-    builder.attributes(&attributes);
+    builder.attributesOwned(attributes);
     Ok(())
 }
 

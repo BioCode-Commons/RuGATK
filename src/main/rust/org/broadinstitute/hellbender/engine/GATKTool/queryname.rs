@@ -323,7 +323,7 @@ pub(crate) fn getCommandLineWithPlugins(
         tool,
         "PrintReads" | "UnmarkDuplicates" | "AddOriginalAlignmentTags"
             | "PrintDistantMates" | "ReadAnonymizer" | "SplitReads"
-            | "FixMisencodedBaseQualityReads" | "RevertBaseQualityScores"
+            | "FixMisencodedBaseQualityReads" | "RevertBaseQualityScores" | "TransferReadTags"
     ) {
         leading.rotate_left(2);
     }
@@ -1135,6 +1135,7 @@ pub(crate) fn withParsedArguments(
                 // These tools discover read filters, including optional ones
                 // on reference and variant walkers, without constructing annotations.
                 if matches!(usage, Some(ToolUsage::PrintReads | ToolUsage::LocalAssembler | ToolUsage::FastaReferenceMaker
+                    | ToolUsage::CountBasesInReference
                     | ToolUsage::VariantsToTable | ToolUsage::FilterMutectCalls | ToolUsage::FindBadGenomicKmersSpark))
                 {
                     crate::config_factory_native::initializeReadConfigurations(&tokens)

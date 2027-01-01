@@ -54,9 +54,15 @@ pub struct ValidateSamFile {
 #[allow(non_snake_case)]
 impl ValidateSamFile {
     pub fn customCommandLineValidation(&self) -> Option<Vec<String>> {
-        let check = self.validate_index;
-        let policy = &self.index_validation_stringency;
-        (check==(policy=="NONE")).then(||vec![format!("VALIDATE_INDEX and INDEX_VALIDATION_STRINGENCY must be consistent: VALIDATE_INDEX is {check} and INDEX_VALIDATION_STRINGENCY is {policy}")])
+        Self::validate_index_arguments(self.validate_index, &self.index_validation_stringency)
+    }
+
+    pub fn validate_index_arguments(check: bool, policy: &str) -> Option<Vec<String>> {
+        (check == (policy == "NONE")).then(|| {
+            vec![format!(
+                "VALIDATE_INDEX and INDEX_VALIDATION_STRINGENCY must be consistent: VALIDATE_INDEX is {check} and INDEX_VALIDATION_STRINGENCY is {policy}"
+            )]
+        })
     }
     /// Convert enum arguments at parse time, before TMP_DIR is prepared.
     pub fn check_enum(key: &str, value: &str, legacy: bool) -> NativeResult<()> {

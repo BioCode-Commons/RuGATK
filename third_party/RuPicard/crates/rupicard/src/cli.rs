@@ -1619,6 +1619,19 @@ impl Options {
             }
             if host == Host::Gatk && !legacy {
                 match key.as_str() {
+                    // These options are boxed and resolved after ordinary argument checks.
+                    "VALIDATION_STRINGENCY" | "VERBOSITY" | "MAX_RECORDS_IN_RAM"
+                        if raw == "null" && matches!(tool, "CleanSam" | "ValidateSamFile") =>
+                    {
+                        parsed.supplied.insert(key.clone(), Vec::new());
+                        continue;
+                    }
+                    "MAX_OPEN_TEMP_FILES" if tool == "ValidateSamFile" && raw == "null" => {
+                        return Err(format!(
+                            "Illegal argument value: Argument '{key}' is not a nullable argument type."
+                        )
+                        .into());
+                    }
                     "COMPRESSION_LEVEL" if raw == "null" => {
                         return Err(mate_null_error(field, false).into());
                     }
@@ -2516,7 +2529,14 @@ impl Options {
         }
         // Apply File semantics to each element after list expansion. The
         // String inputs of MergeSamFiles retain IOUtil.getPaths URI handling.
-        let value = if (sam_sort_fix_or_merge(tool)
+        // CleanSam uses java.io.File. A "file:" prefix remains part of the filename.
+        let value = if self.host == Host::Gatk
+            && tool == "CleanSam"
+            && matches!(field.long.as_str(), "INPUT" | "OUTPUT")
+            && field.java_type == "java.io.File"
+        {
+            native_file_name(raw)
+        } else if (sam_sort_fix_or_merge(tool)
             && matches!(field.long.as_str(), "INPUT" | "OUTPUT" | "INTERVALS")
             || vcf_order_command(tool)
                 && matches!(
@@ -3063,6 +3083,16 @@ impl Options {
         }
         Ok([supplied.join(" "), defaults.join(" ")].join(if legacy { "    " } else { " " }))
     }
+    fn index_validation_mode(&self) -> &str {
+        self.opt("INDEX_VALIDATION_STRINGENCY").unwrap_or_else(|| {
+            if self.supplied.contains_key("INDEX_VALIDATION_STRINGENCY") {
+                "null"
+            } else {
+                "EXHAUSTIVE"
+            }
+        })
+    }
+
     fn opt(&self, key: &str) -> Option<&str> {
         self.values.get(key)?.first().map(String::as_str)
     }
@@ -4274,7 +4304,7 @@ where
         &mut self,
         state: &CommandLineProgram,
     ) -> NativeResult<Option<Vec<String>>> {
-        if self.cli.tool != "SplitSamByNumberOfReads" {
+        if !matches!(self.cli.tool, "SplitSamByNumberOfReads" | "ValidateSamFile") {
             return self.cli.customCommandLineValidation(state);
         }
         let opts = self
@@ -4284,6 +4314,14 @@ where
             .ok_or("Missing parsed arguments")?;
         if opts.legacy {
             return Ok(None);
+        }
+        if self.cli.tool == "ValidateSamFile" {
+            use rupicard_core::picard::sam::validate_sam_file::ValidateSamFile;
+            // Picard checks this pair before opening the report or resolving the input path.
+            return Ok(ValidateSamFile::validate_index_arguments(
+                opts.flag("VALIDATE_INDEX", true),
+                opts.index_validation_mode(),
+            ));
         }
         // Picard prints usage and returns 1 for these validation messages.
         // Reader and writer exceptions must still propagate from doWork.
@@ -4295,7 +4333,7 @@ where
     }
 
     fn usage(&self) -> NativeResult<String> {
-        if self.cli.tool != "SplitSamByNumberOfReads" {
+        if !matches!(self.cli.tool, "SplitSamByNumberOfReads" | "ValidateSamFile") {
             return self.cli.usage();
         }
         let schema = self.cli.schema.as_ref().ok_or("Missing argument schema")?;
@@ -4428,6 +4466,21 @@ fn run_tool(
             if is_null(key) {
                 return Err(format!(r#"java.lang.NullPointerException: Cannot invoke "java.lang.Boolean.booleanValue()" because "this.{key}" is null"#).into());
             }
+        }
+        if opts.host == Host::Gatk
+            && tool == "CleanSam"
+            && (is_null("VALIDATION_STRINGENCY") || is_null("OUTPUT"))
+        {
+            // CleanSam checks both files before constructing the reader.
+            use rupicard_core::picard::cmdline::command_line_program::check_files;
+            let null_file =
+                "java.lang.IllegalArgumentException: Cannot check readability of null file.";
+            let input = opts.opt("INPUT").ok_or(null_file)?;
+            check_files(&[input], None)
+                .map_err(|err| format!("htsjdk.samtools.SAMException: {err}"))?;
+            let output = opts.opt("OUTPUT").ok_or(null_file)?;
+            check_files(&[], Some(output))
+                .map_err(|err| format!("htsjdk.samtools.SAMException: {err}"))?;
         }
         if is_null("VALIDATION_STRINGENCY") {
             return Err(
@@ -6221,6 +6274,12 @@ fn run_tool(
         }
         "ValidateSamFile" => {
             use rupicard_core::picard::sam::validate_sam_file::{ReturnTypes, ValidateSamFile};
+            if opts.host == Host::Gatk
+                && opts.supplied.contains_key("VERBOSITY")
+                && opts.opt("VERBOSITY").is_none()
+            {
+                return Err(log_error.into());
+            }
             let Some(input) = opts.opt("INPUT") else {
                 eprintln!(
                     r#"Cannot invoke "picard.nio.PicardHtsPath.toPath()" because "this.INPUT" is null"#
@@ -6230,16 +6289,23 @@ fn run_tool(
             let mode = opts
                 .opt("MODE")
                 .or_else(|| (!opts.supplied.contains_key("MODE")).then_some("VERBOSE"));
-            let index = opts.opt("INDEX_VALIDATION_STRINGENCY").unwrap_or_else(|| {
-                if opts.supplied.contains_key("INDEX_VALIDATION_STRINGENCY") {
-                    "null"
-                } else {
-                    "EXHAUSTIVE"
-                }
+            // PicardHtsPath resolves these inside doWork. A resolution error
+            // is a failed validation, just like a missing local file.
+            let paths = validation_path(input).and_then(|input| {
+                let output = opts.opt("OUTPUT").map(validation_path).transpose()?;
+                Ok((input, output))
             });
+            let (input, output) = match paths {
+                Ok(paths) => paths,
+                Err(e) if opts.host == Host::Gatk => {
+                    eprintln!("{e}");
+                    return Ok(ReturnTypes::FAILED.value());
+                }
+                Err(e) => return Err(e),
+            };
             let mut job = ValidateSamFile {
-                input: validation_path(input)?,
-                output: opts.opt("OUTPUT").map(validation_path).transpose()?,
+                input,
+                output,
                 reference: opts.opt("REFERENCE_SEQUENCE").map(local_path).transpose()?,
                 summary: mode == Some("SUMMARY"),
                 ignore: ValidateSamFile::ignored(opts.all("IGNORE"))?,
@@ -6252,7 +6318,7 @@ fn run_tool(
                 },
                 ignore_warnings: opts.flag("IGNORE_WARNINGS", false),
                 validate_index: opts.flag("VALIDATE_INDEX", true),
-                index_validation_stringency: index.to_owned(),
+                index_validation_stringency: opts.index_validation_mode().to_owned(),
                 bisulfite: opts.flag("IS_BISULFITE_SEQUENCED", false),
                 max_temp_files: opts.int("MAX_OPEN_TEMP_FILES", 8000)?,
                 skip_mate: opts.flag("SKIP_MATE_VALIDATION", false),

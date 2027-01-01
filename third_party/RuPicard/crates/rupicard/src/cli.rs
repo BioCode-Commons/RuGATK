@@ -1328,9 +1328,11 @@ impl Options {
             legacy_arguments(&fields, args, &mut parsed.options_files, host)?
         } else {
             let mut values = modern_arguments(tool, &fields, args, host, &mut positional_error)?;
-            if tool == BCL_SAM || (host == Host::Picard && alignment_options(tool)) {
+            let ordered_gatk = host == Host::Gatk
+                && matches!(tool, "ScatterIntervalsByNs" | "FixVcfHeader");
+            if ordered_gatk || tool == BCL_SAM || (host == Host::Picard && alignment_options(tool)) {
                 // Stable grouping preserves occurrence order for collections.
-                if alignment_options(tool) {
+                if ordered_gatk || alignment_options(tool) {
                     values.sort_by_cached_key(|v| alignment_option_order(&fields, v.field));
                 } else {
                     values
@@ -1342,7 +1344,7 @@ impl Options {
                     // Barclay checks the number of explicit scalar values
                     // before converting the first one, in declaration order.
                     let field = group[0].field;
-                    if host == Host::Picard
+                    if (ordered_gatk || host == Host::Picard)
                         && group.len() > 1
                         && !field.collection
                         && duplicate.is_none()
@@ -1856,6 +1858,12 @@ impl Options {
                         )
                         .into());
                     }
+                    "CHECK_FIRST_N_RECORDS" if tool == "FixVcfHeader" && raw == "null" => {
+                        return Err(format!(
+                            "Illegal argument value: Argument 'N/{key}' is not a nullable argument type."
+                        )
+                        .into());
+                    }
                     "COMPRESSION_LEVEL" if raw == "null" => {
                         return Err(mate_null_error(field, false).into());
                     }
@@ -2085,6 +2093,24 @@ impl Options {
                     .supplied
                     .insert(key.clone(), if legacy { vec![raw] } else { Vec::new() });
                 continue;
+            }
+            if host == Host::Gatk && !legacy && tool == "ScatterIntervalsByNs" {
+                match key.as_str() {
+                    "MAX_TO_MERGE" if raw == "null" => {
+                        return Err("Illegal argument value: Argument 'N/MAX_TO_MERGE' is not a nullable argument type.".into());
+                    }
+                    "OUTPUT_TYPE" if raw == "null" => {
+                        // Clearing the enum is legal during argument binding.
+                        parsed.supplied.insert(key.clone(), Vec::new());
+                        continue;
+                    }
+                    "OUTPUT_TYPE" if !matches!(raw.as_str(), "N" | "ACGT" | "BOTH") => {
+                        return Err(format!(
+                            "Argument OUTPUT_TYPE has a bad value: {raw}. '{raw}' is not a valid value for OutputType. Allowed values are Possible values: {{N, ACGT, BOTH}} "
+                        ).into());
+                    }
+                    _ => {}
+                }
             }
             if raw == "null" && key != "SAM_FILES" {
                 if host == Host::Gatk && tool == "MergeSamFiles" && key == "COMPRESSION_LEVEL" {

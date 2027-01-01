@@ -52,7 +52,7 @@ rupicard-jdk = { path = "third_party/RuPicard/third_party/JDK" }
 rupicard-lapack = { path = "third_party/RuPicard/third_party/LAPACK" }
 rupicard-ojalgo = { path = "third_party/RuPicard/third_party/ojAlgo" }
 rupicard-zlib = { path = "third_party/RuPicard/third_party/zlib" }
-ruhtsjdk = { features = ["scoped-bgzf"], git = "https://github.com/BioCode-Commons/RuHTSJDK.git", rev = "28b792cc8f0f5245a3a1101d7e81803e5a192460" }
+ruhtsjdk = { features = ["scoped-bgzf"], git = "https://github.com/BioCode-Commons/RuHTSJDK.git", rev = "ecec05d79e1bb332de7008f3b89deead726a3aa1" }
 sha2 = { version = "=0.10.9" }
 
 [build-dependencies]

@@ -29,9 +29,13 @@ impl AddCommentsToBam {
     ) -> NativeResult<()> {
         let mut inputs = vec![input];
         inputs.extend(reference);
-        check_files(&inputs, Some(output))?;
+        check_files(&inputs, Some(output)).map_err(|e| hts::alignment_error(e, None))?;
         if input.ends_with(".sam") {
-            return Err("SAM files are not supported".into());
+            return Err(format!(
+                "{}: SAM files are not supported",
+                crate::picard::picard_exception::CLASS
+            )
+            .into());
         }
         if md5 {
             check_output_alias(&inputs, &format!("{output}.md5"))?;
@@ -49,8 +53,18 @@ impl AddCommentsToBam {
             }
             header.addComment(comment);
         }
-        BamFileIoUtils::reheaderBamFileWithOptions(&header, input, output, md5, index)?;
-        Ok(())
+        BamFileIoUtils::reheaderBamFileWithOptions(&header, input, output, md5, index).map_err(
+            |e| {
+                // The block-copy path wraps SAMException in an io::Error.
+                if let Some(cause) = e.get_ref().and_then(|cause| {
+                    cause.downcast_ref::<ruhtsjdk::htsjdk::samtools::SAMException>()
+                }) {
+                    cause.toString().into()
+                } else {
+                    e.into()
+                }
+            },
+        )
     }
 }
 

@@ -4426,6 +4426,9 @@ impl CliProgram<'_> {
         }
         // CommandLineProgram.instanceMain constructs a StringHeader before starting any tool.
         if tool != HISEQ_COMMAND && args.iter().any(|arg| arg.contains('\n')) {
+            if host == Host::Gatk && tool == "AddCommentsToBam" {
+                return Err("java.lang.IllegalArgumentException: Supplied String contains illegal character '\n'.".into());
+            }
             return Err("Supplied String contains illegal character '\n'.".into());
         }
         if (mate_command(tool) && tool != MARK_DUPLICATES) || tool == TILE_SAMPLE || to_fastq(tool)
@@ -4811,7 +4814,7 @@ where
         let use_jdk = options.flag("USE_JDK_DEFLATER", false);
         let report_failure = matches!(
             self.cli.tool,
-            "MergeSamFiles" | "ValidateSamFile" | "SplitSamByNumberOfReads"
+            "MergeSamFiles" | "ValidateSamFile" | "SplitSamByNumberOfReads" | "AddCommentsToBam"
         ) && !options.flag("QUIET", false);
         let encoder = self.encoder.take().ok_or("Command has already run")?;
         encoder(use_jdk, &mut || {

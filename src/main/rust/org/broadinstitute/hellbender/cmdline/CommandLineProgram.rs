@@ -123,6 +123,10 @@ pub(crate) fn runCommandWithSetup<T>(
             for field in fields.iter().filter(|f| f.collection && f.required && !f.taggable) {
                 if args.occurrences().any(|(k, v)| k == field.name && v == Some("null")) {
                     usage.print_parse_error_usage();
+                    // Barclay reports an invalid verbosity enum before a
+                    // cleared required collection, in either argument order.
+                    // This path always exits before bindFileOptions.
+                    bindVerbosity(args.get(names::VERBOSITY_NAME))?;
                     let display = if field.short.is_empty() {
                         field.name.to_owned()
                     } else {

@@ -36,6 +36,11 @@ pub(crate) enum AlleleValues {
     Histogram,
 }
 
+// Optional scalar medians in GenomicsDB's KnownFieldInitializer. They use
+// the same Float32 representation as the required median fields, but need
+// logical slots only. Never insert an absent column in the physical schema.
+pub(crate) const OPTIONAL_MEDIANS: [&str; 2] = ["ClippingRankSum", "MQ"];
+
 #[derive(Debug)]
 pub(crate) struct QueryFields {
     // Expected name, storage type and shape after VidMapper flattening.
@@ -55,6 +60,10 @@ fn unsupported(name: &str) -> io::Error {
 }
 
 impl QueryFields {
+    pub(super) fn has_optional_medians(&self) -> bool {
+        OPTIONAL_MEDIANS.iter().any(|&key| self.shapes.contains_key(key))
+    }
+
     pub(super) fn parse(fields: &[Value]) -> io::Result<Self> {
         use FieldType::{Char, Float32, Int32, Int64};
         let mut shapes = HashMap::from([
@@ -68,6 +77,7 @@ impl QueryFields {
         // and the VCF/BCF writers, not physical indices in the input file.
         let canonical = germline_array_schema(Path::new("/array"))?;
         let mut slots = canonical.attributes().to_vec();
+        slots.extend(OPTIONAL_MEDIANS.map(str::to_owned));
         let mut extra = Vec::new();
         for spec in fields {
             let name = spec["name"]
@@ -94,6 +104,7 @@ impl QueryFields {
                 Some("int" | "Integer") => Int32,
                 Some("Float" | "float") => Float32,
                 Some("String" | "char") => Char,
+                Some("Flag") if is_info && !is_format => Char,
                 _ => return Err(unsupported(name)),
             };
             let dimensions = spec["length"]
@@ -112,6 +123,10 @@ impl QueryFields {
                 .as_str()
                 .unwrap_or(if name == "RAW_MQ" { "sum" } else { "" });
             if name == "RAW_MQ" && (ty != Float32 || dimensions.len() != 1 || length != "1") {
+                return Err(unsupported(name));
+            }
+            let flag = types[0] == "Flag";
+            if flag && (!operation.is_empty() || dimensions.len() != 1 || length != "1") {
                 return Err(unsupported(name));
             }
             let histogram = operation == "histogram_sum";
@@ -203,8 +218,20 @@ impl QueryFields {
                 }
                 continue;
             }
-            // BroadCombinedGVCFOperator excludes annotations without a
-            // combine operation. Unknown mappings are never passed through.
+            if OPTIONAL_MEDIANS.contains(&name) {
+                if (ty, length) != (Float32, "1")
+                    || dimensions.len() != 1
+                    || !matches!(operation, "" | "median")
+                {
+                    return Err(unsupported(name));
+                }
+                continue;
+            }
+            // The physical schema still includes these columns. For fields
+            // with no operation BroadCombinedGVCFOperator emits no aggregate.
+            if flag {
+                continue;
+            }
             if operation.is_empty()
                 && dimensions.len() == 1
                 && matches!(
@@ -212,7 +239,7 @@ impl QueryFields {
                     "AC" | "AF"
                         | "AN"
                         | "FS"
-                        | "MQ"
+                        | "HaplotypeScore"
                         | "QD"
                         | "SOR"
                         | "AS_BaseQRankSum"
@@ -427,15 +454,17 @@ impl ImportLayout {
                 format.push(field);
             }
             if class("INFO") {
-                let missing = match kind {
-                    FieldType::Int32 => i32::MAX.to_le_bytes(),
-                    FieldType::Float32 => f32::MAX.to_le_bytes(),
-                    FieldType::Char if matrix.is_some() => [0; 4],
-                    _ => return Err(unsupported(name)),
-                };
                 if length.is_some_and(|n| n > 1 << 16) {
                     return Err(unsupported(name));
                 }
+                let missing = match kind {
+                    FieldType::Int32 => i32::MAX.to_le_bytes().repeat(length.unwrap_or(0)),
+                    FieldType::Float32 => f32::MAX.to_le_bytes().repeat(length.unwrap_or(0)),
+                    FieldType::Char if matrix.is_some() => Vec::new(),
+                    // TileDB's null sentinel for one signed char.
+                    FieldType::Char if spec["type"][0] == "Flag" => vec![i8::MAX as u8],
+                    _ => return Err(unsupported(name)),
+                };
                 let alt_count = spec["length"][0]["variable_length_descriptor"] == "A";
                 layout
                     .indices
@@ -445,7 +474,7 @@ impl ImportLayout {
                     length,
                     alt_count,
                     matrix: matrix.map(|(separators, values, _)| (separators, values)),
-                    missing: missing.repeat(length.unwrap_or(0)),
+                    missing,
                 });
                 info.push(field);
             }

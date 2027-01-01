@@ -27,9 +27,14 @@ pub fn build_tiledb_array_schema(
 ) -> io::Result<ArraySchema> {
     use FieldType::{Char, Float32, Int32, Int64};
 
-    // GenomicsDBImporter.addExplicitValuesToImportConfiguration overrides
-    // the native loader's default capacity and enables field compression.
-    const CAPACITY: usize = 1000;
+    // A larger physical tile amortizes zlib member and index overhead.
+    // The schema records the capacity. Readers still use the stored value,
+    // including for existing workspaces created with 1,000-cell tiles.
+    const CAPACITY: usize = if cfg!(feature = "fast-deflate") {
+        16_000
+    } else {
+        1_000
+    };
     const DOMAIN: [i64; 4] = [0, i64::MAX - 1, 0, i64::MAX - 1];
     let mut fields = vec![
         ("END".to_owned(), Int64, Some(1)),

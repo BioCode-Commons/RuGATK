@@ -282,10 +282,10 @@ impl BcfWriter {
                 widths[SB] = 4;
             }
         }
-        let id = merge_id_field(calls)?;
+        let id = merge_id_field(calls);
         let start = out.len();
         out.extend_from_slice(&[0; 32]);
-        enc_vchar(out, if id == b"." { b"" } else { id })?;
+        enc_vchar(out, if id.as_ref() == b"." { b"" } else { &id })?;
         enc_vchar(out, &merged.reference)?;
         for alt in &merged.alternates {
             enc_vchar(out, alt)?;
@@ -369,26 +369,9 @@ impl BcfWriter {
                 continue;
             };
             // The wire value is the original float, never rounded via VCF.
-            let mid = values.len() / 2;
-            let cmp = |a: &f32, b: &f32| a.partial_cmp(b).unwrap(); // Info::add rejects NaN
-            if values.len() <= 3 {
-                values.sort_by(cmp);
-            } else {
-                values.select_nth_unstable_by(mid, cmp);
-                if values[mid] == 0.0
-                    && values.iter().any(|v| {
-                        *v == 0.0 && v.is_sign_negative() != values[mid].is_sign_negative()
-                    })
-                {
-                    return Err(io::Error::new(
-                        ErrorKind::Unsupported,
-                        "Ambiguous signed-zero median",
-                    ));
-                }
-            }
             enc_int1(out, key);
             out.push(0x10 | FLOAT);
-            out.extend_from_slice(&values[mid].to_le_bytes());
+            out.extend_from_slice(&super::upper_median(values).to_le_bytes());
             count += 1;
         }
         if let Some(key) = self.keys[DP].filter(|_| self.info.have_dp && self.info.depth > 0) {

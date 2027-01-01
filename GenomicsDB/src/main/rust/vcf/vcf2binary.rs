@@ -20,13 +20,24 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, message)
 }
 
-// For a shorter, literal ALT, HTSlib recognizes a simple deletion when
-// ALT ends inside REF after case-insensitive common-prefix trimming.
-// Overlapping '*' and symbolic alleles are distinct variant types.
+// GenomicsDB 1.5.5 uses its pinned HTSlib classification when END is
+// missing. For a shorter literal, remove a common prefix, then check that
+// the remaining ALT matches the entire suffix of REF. The unshared span
+// can be at the left edge, in the middle, or at the right edge.
 fn deletion(reference: &[u8], alt: &[u8]) -> bool {
-    alt.len() < reference.len()
-        && (alt == b"*"
-            || (!alt.starts_with(b"<") && reference[..alt.len()].eq_ignore_ascii_case(alt)))
+    if alt.len() >= reference.len() || alt.starts_with(b"<") {
+        return false;
+    }
+    if alt == b"*" {
+        return true;
+    }
+    let prefix = reference
+        .iter()
+        .zip(alt)
+        .take_while(|(r, a)| r.eq_ignore_ascii_case(a))
+        .count();
+    let rest = &alt[prefix..];
+    reference[reference.len() - rest.len()..].eq_ignore_ascii_case(rest)
 }
 
 impl VCF2Binary {
@@ -494,10 +505,21 @@ impl VCF2Binary {
         }
         if info != b"." {
             for field in info.split(|&b| b == b';') {
-                let at = field
-                    .iter()
-                    .position(|&b| b == b'=')
-                    .ok_or_else(|| invalid("Unsupported VCF INFO flag"))?;
+                let Some(at) = field.iter().position(|&b| b == b'=') else {
+                    let i = *layout
+                        .indices
+                        .get(field)
+                        .ok_or_else(|| invalid("Undeclared INFO flag"))?;
+                    let declaration = &layout.info[i];
+                    if declaration.kind != FieldType::Char || declaration.length != Some(1) {
+                        return Err(invalid("Expected an INFO field value"));
+                    }
+                    if !scratch.info[i].is_empty() {
+                        return Err(invalid("Duplicate INFO field"));
+                    }
+                    scratch.info[i].push(1);
+                    continue;
+                };
                 let (name, value) = (&field[..at], &field[at + 1..]);
                 if value == b"." {
                     continue;

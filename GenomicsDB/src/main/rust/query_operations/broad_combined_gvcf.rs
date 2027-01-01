@@ -4,7 +4,7 @@
 pub mod bcf;
 use super::variant_field_handler::{AdditionalInfo, CombinedValue};
 use super::variant_operations::{spanning, Merged};
-use crate::genomicsdb::query_variants::Call;
+use crate::genomicsdb::{query_variants::Call, vid_mapper::OPTIONAL_MEDIANS};
 use std::io::{self, ErrorKind};
 
 const ID: usize = 3;
@@ -20,12 +20,14 @@ const PID: usize = 21;
 const PL: usize = 22;
 const PS: usize = 23;
 const SB: usize = 24;
-const CORE_FIELDS: usize = SB + 1;
+const CORE_FIELDS: usize = SB + 1 + OPTIONAL_MEDIANS.len();
 const MISSING: i32 = i32::MIN;
 const VECTOR_END: i32 = i32::MIN + 1;
-const MEDIANS: [(usize, &[u8]); 4] = [
+const MEDIANS: [(usize, &[u8]); 4 + OPTIONAL_MEDIANS.len()] = [
     (7, b"BaseQRankSum="),
+    (SB + 1, b"ClippingRankSum="),
     (8, b"ExcessHet="),
+    (SB + 2, b"MQ="),
     (12, b"MQRankSum="),
     (14, b"ReadPosRankSum="),
 ];
@@ -120,6 +122,101 @@ fn kputd(out: &mut Vec<u8>, value: f32) -> io::Result<()> {
     Ok(())
 }
 
+// The release reader selects the upper middle with libstdc++ nth_element.
+// Numeric ordering equates the two signed zeros. Their sign still reaches
+// both text and binary outputs, so preserve the selector's tie order.
+fn upper_median(values: &mut [f32]) -> f32 {
+    let mid = values.len() / 2;
+    let compare = |a: &f32, b: &f32| a.partial_cmp(b).unwrap(); // Info::add rejects NaN.
+    if values.len() <= 3 {
+        values.sort_by(compare);
+        return values[mid];
+    }
+    if values.iter().any(|x| x.to_bits() == (-0.0f32).to_bits())
+        && values.iter().any(|x| x.to_bits() == 0)
+    {
+        return select_with_zero_ties(values, mid);
+    }
+    *values.select_nth_unstable_by(mid, compare).1
+}
+
+fn select_with_zero_ties(mut a: &mut [f32], mut k: usize) -> f32 {
+    let mut budget = 2 * a.len().ilog2();
+    while a.len() > 3 {
+        if budget == 0 {
+            // A max heap of the k + 1 smallest elements exposes the kth at its root.
+            let (heap, rest) = a.split_at_mut(k + 1);
+            for i in (0..heap.len() / 2).rev() {
+                let item = heap[i];
+                adjust_heap(heap, i, item);
+            }
+            for &item in rest.iter() {
+                if item < heap[0] {
+                    adjust_heap(heap, 0, item);
+                }
+            }
+            return heap[0];
+        }
+        budget -= 1;
+        let (x, y, z) = (1, a.len() / 2, a.len() - 1);
+        let (lo, hi) = if a[x] < a[y] { (x, y) } else { (y, x) };
+        let pivot = if a[hi] < a[z] {
+            hi
+        } else if a[lo] < a[z] {
+            z
+        } else {
+            lo
+        };
+        a.swap(0, pivot);
+        let (mut left, mut right) = (1, a.len() - 1);
+        loop {
+            while a[left] < a[0] {
+                left += 1;
+            }
+            while a[right] > a[0] {
+                right -= 1;
+            }
+            if left >= right {
+                break;
+            }
+            a.swap(left, right);
+            left += 1;
+            right -= 1;
+        }
+        if k < left {
+            a = &mut a[..left];
+        } else {
+            k -= left;
+            a = &mut a[left..];
+        }
+    }
+    a.sort_by(|x, y| x.partial_cmp(y).unwrap());
+    a[k]
+}
+
+fn adjust_heap(heap: &mut [f32], root: usize, item: f32) {
+    let mut hole = root;
+    while hole < heap.len() / 2 {
+        let left = 2 * hole + 1;
+        let child = if left + 1 == heap.len() || heap[left] > heap[left + 1] {
+            left
+        } else {
+            left + 1
+        };
+        heap[hole] = heap[child];
+        hole = child;
+    }
+    while hole > root {
+        let parent = (hole - 1) / 2;
+        if heap[parent] >= item {
+            break;
+        }
+        heap[hole] = heap[parent];
+        hole = parent;
+    }
+    heap[hole] = item;
+}
+
 fn text(value: &[u8]) -> Option<&[u8]> {
     match value {
         b"" | b"\x7f" | b"\0" | b"\x07" => None,
@@ -127,28 +224,77 @@ fn text(value: &[u8]) -> Option<&[u8]> {
     }
 }
 
-fn merge_id_field(calls: &[Option<Call>]) -> io::Result<&[u8]> {
-    let mut id = None;
-    for call in calls.iter().flatten() {
-        if let Some(ids) = text(call.field(ID)) {
-            for part in ids.split(|&c| c == b';').filter(|s| !s.is_empty()) {
-                if id.is_some_and(|old| old != part) {
-                    // Non-debug builds iterate a C++ unordered_set.
-                    return Err(io::Error::new(
-                        ErrorKind::Unsupported,
-                        "Multiple distinct VCF IDs",
-                    ));
-                }
-                id = Some(part);
-            }
+// The release GenomicsDB writer emits IDs in libstdc++ unordered_set order.
+// Match its 64-bit string bucket selection without linking another runtime.
+fn id_hash(id: &[u8]) -> u64 {
+    const M: u64 = 0xc6a4_a793_5bd1_e995;
+    let mut hash = 0xc70f_6907 ^ (id.len() as u64).wrapping_mul(M);
+    let mut words = id.chunks_exact(8);
+    for word in &mut words {
+        let x = u64::from_le_bytes(word.try_into().unwrap()).wrapping_mul(M);
+        hash ^= (x ^ (x >> 47)).wrapping_mul(M);
+        hash = hash.wrapping_mul(M);
+    }
+    if !words.remainder().is_empty() {
+        let mut tail = [0; 8];
+        tail[..words.remainder().len()].copy_from_slice(words.remainder());
+        hash = (hash ^ u64::from_le_bytes(tail)).wrapping_mul(M);
+    }
+    hash = (hash ^ (hash >> 47)).wrapping_mul(M);
+    hash ^ (hash >> 47)
+}
+
+fn order_id_fields(ids: &mut [&[u8]]) {
+    // At each rehash the previous iteration order becomes the insertion order.
+    // New buckets go to the front, as does each new entry within a bucket.
+    const BUCKETS: &[usize] = &[
+        13, 29, 59, 127, 257, 541, 1109, 2357, 5087, 10273, 20753, 42043, 85229,
+        172933, 351061, 712697, 1447153, 2938679, 5967347, 12117689, 24607243,
+        49969847, 101473717, 206062531, 418451333, 849749479, 1725587117, 3504151727,
+    ];
+    for &capacity in BUCKETS {
+        let len = ids.len().min(capacity);
+        let bucket = |id: &[u8]| id_hash(id) as usize % capacity;
+        let mut first = vec![usize::MAX; capacity];
+        for (i, id) in ids[..len].iter().enumerate() {
+            let b = bucket(id);
+            first[b] = first[b].min(i);
+        }
+        ids[..len].reverse();
+        ids[..len].sort_by_cached_key(|id| std::cmp::Reverse(first[bucket(id)]));
+        if len == ids.len() {
+            break;
         }
     }
-    Ok(id.unwrap_or(b"."))
+}
+
+fn distinct_ids<'a>(mut parts: impl Iterator<Item = &'a [u8]>) -> std::borrow::Cow<'a, [u8]> {
+    use std::borrow::Cow;
+    let Some(first) = parts.next() else {
+        return Cow::Borrowed(b".");
+    };
+    let Some(second) = parts.find(|&s| s != first) else {
+        return Cow::Borrowed(if first.is_empty() { b"." } else { first });
+    };
+    // For two values the second precedes the first regardless of the bucket.
+    let Some(third) = parts.find(|&s| s != first && s != second) else {
+        return Cow::Owned([second, first].join(&b';'));
+    };
+    let mut ids = vec![first, second, third];
+    let mut seen = std::collections::HashSet::from([first, second, third]);
+    ids.extend(parts.filter(|&s| seen.insert(s)));
+    order_id_fields(&mut ids);
+    Cow::Owned(ids.join(&b';'))
+}
+
+fn merge_id_field(calls: &[Option<Call>]) -> std::borrow::Cow<'_, [u8]> {
+    let ids = calls.iter().flatten().filter_map(|call| text(call.field(ID)));
+    distinct_ids(ids.flat_map(|s| s.strip_suffix(b";").unwrap_or(s).split(|&c| c == b';')))
 }
 
 #[derive(Default)]
 struct Info {
-    medians: [Vec<f32>; 4],
+    medians: [Vec<f32>; MEDIANS.len()],
     raw: Option<[Option<i64>; 2]>,
     depth: i64,
     have_dp: bool,
@@ -241,26 +387,8 @@ impl Info {
                 }
             }
             if !values.is_empty() {
-                // get_valid_median selects the upper middle, even for two calls.
-                let middle = values.len() / 2;
-                let compare = |a: &f32, b: &f32| a.partial_cmp(b).unwrap();
-                if values.len() <= 3 {
-                    values.sort_by(compare);
-                } else {
-                    values.select_nth_unstable_by(middle, compare);
-                    if values[middle] == 0.0
-                        && values.iter().any(|v| {
-                            *v == 0.0 && v.is_sign_negative() != values[middle].is_sign_negative()
-                        })
-                    {
-                        return Err(io::Error::new(
-                            ErrorKind::Unsupported,
-                            "Ambiguous signed-zero median",
-                        ));
-                    }
-                }
                 key(out, name);
-                kputd(out, values[middle])?;
+                kputd(out, upper_median(values))?;
             }
         }
         for (name, value) in extra {
@@ -447,13 +575,13 @@ pub(crate) fn write_record_with_info_depth(
         }
     }
     info.have_dp &= info_depth_declared;
-    let id = merge_id_field(calls)?;
+    let id = merge_id_field(calls);
     let start = out.len();
     out.extend_from_slice(contig.as_bytes());
     out.push(b'\t');
     integer(out, pos);
     out.push(b'\t');
-    out.extend_from_slice(id);
+    out.extend_from_slice(&id);
     out.push(b'\t');
     out.extend_from_slice(&merged.reference);
     out.push(b'\t');

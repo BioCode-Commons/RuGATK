@@ -583,7 +583,8 @@ impl ExportConfiguration {
         };
         let mut reference = Reference::open(&self.reference, contig, meta.contig_length)?;
         let extra = &meta.fields.extra;
-        let compact = compact && extra.is_empty();
+        // Coordinate-only spans cannot encode optional INFO values.
+        let compact = compact && extra.is_empty() && !meta.fields.has_optional_medians();
         let mut out = Vec::with_capacity(2048);
         let mut scratch = MergeScratch::default();
         let mut previous = false;

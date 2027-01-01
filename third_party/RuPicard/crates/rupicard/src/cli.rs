@@ -11,6 +11,7 @@ use rupicard_core::picard::analysis::{
     collect_gc_bias_metrics::CollectGcBiasMetrics,
     collect_insert_size_metrics::CollectInsertSizeMetrics,
     collect_jumping_library_metrics::CollectJumpingLibraryMetrics,
+    collect_multiple_metrics::CollectMultipleMetrics,
     collect_quality_yield_metrics::{CollectQualityYieldMetrics, metrics_file},
     collect_quality_yield_metrics_flow::CollectQualityYieldMetricsFlow,
     collect_quality_yield_metrics_snvq::CollectQualityYieldMetricsSNVQ,
@@ -248,6 +249,8 @@ struct Options {
     legacy: bool,
     // Carry the validated HiSeq command through the two phases of instanceMain.
     hiseq: Option<Box<CollectHiSeqXPfFailMetrics>>,
+    // Keep the validated program list through doWork, including its order.
+    multiple_metrics: Option<Box<CollectMultipleMetrics>>,
     run_start_date: Option<i64>,
 }
 
@@ -3414,6 +3417,40 @@ impl Options {
             .transpose()?
             .unwrap_or(default))
     }
+    fn multiple_metrics_options(&self) -> NativeResult<Box<CollectMultipleMetrics>> {
+        use rupicard_core::picard::analysis::collect_multiple_metrics::Program as Multiple;
+        let mut job = Box::<CollectMultipleMetrics>::default();
+        job.use_legacy_parser = self.legacy;
+        job.INPUT = self.req("INPUT")?.to_owned();
+        job.OUTPUT = self.req("OUTPUT")?.to_owned();
+        job.REFERENCE_SEQUENCE = self.opt("REFERENCE_SEQUENCE").map(str::to_owned);
+        job.ASSUME_SORTED = self.flag("ASSUME_SORTED", true);
+        job.STOP_AFTER = self.int("STOP_AFTER", 0)?;
+        job.FILE_EXTENSION = self.opt("FILE_EXTENSION").map(str::to_owned);
+        job.INTERVALS = self.opt("INTERVALS").map(str::to_owned);
+        job.DB_SNP = self.opt("DB_SNP").map(str::to_owned);
+        job.REF_FLAT = self.opt("REF_FLAT").map(str::to_owned);
+        job.INCLUDE_UNPAIRED = self.flag("INCLUDE_UNPAIRED", false);
+        job.DO_NOT_CREATE_PLOTS = self.flag("DO_NOT_CREATE_PLOTS", false);
+        job.IGNORE_SEQUENCE = self.all("IGNORE_SEQUENCE").to_vec();
+        job.EXTRA_ARGUMENT = Some(self.all("EXTRA_ARGUMENT").to_vec());
+        job.PROGRAM = self
+            .all("PROGRAM")
+            .iter()
+            .map(|s| Multiple::valueOf(s))
+            .collect::<NativeResult<_>>()?;
+        job.METRIC_ACCUMULATION_LEVEL = self
+            .all("METRIC_ACCUMULATION_LEVEL")
+            .iter()
+            .map(|v| MetricAccumulationLevel::valueOf(v))
+            .collect::<Result<_, _>>()?;
+        Ok(job)
+    }
+
+    fn insert_size_minimum(&self) -> NativeResult<f32> {
+        Ok(self.opt("MINIMUM_PCT").unwrap_or("0.05").parse()?)
+    }
+
     fn split_options(&self) -> NativeResult<SplitOptions<'_>> {
         if self.opt("SPLIT_TO_N_READS").is_some() && self.opt("SPLIT_TO_N_FILES").is_some() {
             return Err("SPLIT_TO_N_READS and SPLIT_TO_N_FILES cannot be used together".into());
@@ -4662,15 +4699,48 @@ where
     ) -> NativeResult<Option<Vec<String>>> {
         if !matches!(
             self.cli.tool,
-            "SplitSamByNumberOfReads" | "ValidateSamFile" | "MergeSamFiles" | "FixVcfHeader"
+            "SplitSamByNumberOfReads"
+                | "ValidateSamFile"
+                | "MergeSamFiles"
+                | "FixVcfHeader"
+                | "CollectMultipleMetrics"
+                | "CollectInsertSizeMetrics"
         ) {
             return self.cli.customCommandLineValidation(state);
         }
         let opts = self
             .cli
             .options
-            .as_ref()
+            .as_mut()
             .ok_or("Missing parsed arguments")?;
+        if opts.legacy
+            && matches!(self.cli.tool, "CollectMultipleMetrics" | "CollectInsertSizeMetrics")
+        {
+            return Ok(None);
+        }
+        if self.cli.tool == "CollectMultipleMetrics" {
+            // Validate before opening files. R is checked only when plots are enabled.
+            let _directory = rupicard_core::picard::util::r_executor::ScriptDirectory::for_command(
+                opts.all("TMP_DIR"),
+            );
+            let mut job = opts.multiple_metrics_options()?;
+            if let Some(errors) = job.customCommandLineValidation()? {
+                return Ok(Some(errors));
+            }
+            opts.multiple_metrics = Some(job);
+            return Ok(None);
+        }
+        if self.cli.tool == "CollectInsertSizeMetrics" {
+            // Picard probes R only for a requested chart, before setting the
+            // execution log level or opening the files in doWork.
+            let _directory = rupicard_core::picard::util::r_executor::ScriptDirectory::for_command(
+                opts.all("TMP_DIR"),
+            );
+            return CollectInsertSizeMetrics::validate_options(
+                opts.insert_size_minimum()?,
+                opts.opt("Histogram_FILE"),
+            );
+        }
         if self.cli.tool == "FixVcfHeader" {
             if opts.legacy {
                 return Ok(None);
@@ -4715,7 +4785,12 @@ where
     fn usage(&self) -> NativeResult<String> {
         if !matches!(
             self.cli.tool,
-            "SplitSamByNumberOfReads" | "ValidateSamFile" | "MergeSamFiles" | "FixVcfHeader"
+            "SplitSamByNumberOfReads"
+                | "ValidateSamFile"
+                | "MergeSamFiles"
+                | "FixVcfHeader"
+                | "CollectMultipleMetrics"
+                | "CollectInsertSizeMetrics"
         ) {
             return self.cli.usage();
         }
@@ -5451,38 +5526,17 @@ fn run_tool(
             return wgs.doWork(&command, started);
         }
         "CollectMultipleMetrics" => {
-            use rupicard_core::picard::analysis::collect_multiple_metrics::{
-                CollectMultipleMetrics, Program as Multiple,
+            let mut job = match opts.multiple_metrics {
+                Some(job) => job,
+                None => {
+                    let mut job = opts.multiple_metrics_options()?;
+                    if let Some(errors) = job.customCommandLineValidation()? {
+                        return Err(errors.join("\n").into());
+                    }
+                    job
+                }
             };
-            let mut job = CollectMultipleMetrics::default();
-            job.use_legacy_parser = opts.legacy;
-            job.INPUT = opts.req("INPUT")?.to_owned();
-            job.OUTPUT = opts.req("OUTPUT")?.to_owned();
-            job.REFERENCE_SEQUENCE = opts.opt("REFERENCE_SEQUENCE").map(str::to_owned);
-            job.ASSUME_SORTED = opts.flag("ASSUME_SORTED", true);
-            job.STOP_AFTER = opts.int("STOP_AFTER", 0)?;
-            job.FILE_EXTENSION = opts.opt("FILE_EXTENSION").map(str::to_owned);
-            job.INTERVALS = opts.opt("INTERVALS").map(str::to_owned);
-            job.DB_SNP = opts.opt("DB_SNP").map(str::to_owned);
-            job.REF_FLAT = opts.opt("REF_FLAT").map(str::to_owned);
-            job.INCLUDE_UNPAIRED = opts.flag("INCLUDE_UNPAIRED", false);
-            job.DO_NOT_CREATE_PLOTS = opts.flag("DO_NOT_CREATE_PLOTS", false);
-            job.IGNORE_SEQUENCE = opts.all("IGNORE_SEQUENCE").to_vec();
-            job.EXTRA_ARGUMENT = Some(opts.all("EXTRA_ARGUMENT").to_vec());
-            job.PROGRAM = opts
-                .all("PROGRAM")
-                .iter()
-                .map(|s| Multiple::valueOf(s))
-                .collect::<NativeResult<_>>()?;
-            job.METRIC_ACCUMULATION_LEVEL = opts
-                .all("METRIC_ACCUMULATION_LEVEL")
-                .iter()
-                .map(|v| MetricAccumulationLevel::valueOf(v))
-                .collect::<Result<_, _>>()?;
             job.io.policy = policy.to_owned();
-            if let Some(errors) = job.customCommandLineValidation()? {
-                return Err(errors.join("\n").into());
-            }
             job.headers = state.getMetricsFile();
             return job.doWork();
         }
@@ -5754,7 +5808,7 @@ fn run_tool(
                     .opt("MIN_HISTOGRAM_WIDTH")
                     .map(str::parse)
                     .transpose()?,
-                MINIMUM_PCT: opts.opt("MINIMUM_PCT").unwrap_or("0.05").parse::<f32>()?,
+                MINIMUM_PCT: opts.insert_size_minimum()?,
                 METRIC_ACCUMULATION_LEVEL: opts
                     .all("METRIC_ACCUMULATION_LEVEL")
                     .iter()
@@ -5764,7 +5818,10 @@ fn run_tool(
                 multiCollector: None,
                 headers: state.getMetricsFile(),
             };
-            if let Some(errors) = job.customCommandLineValidation()? {
+            // Modern GATK already validated in parseArgs. Do not run R twice.
+            if (opts.host != Host::Gatk || opts.legacy)
+                && let Some(errors) = job.customCommandLineValidation()?
+            {
                 return Err(errors.join("\n").into());
             }
             scan.doWork(&mut job)?;

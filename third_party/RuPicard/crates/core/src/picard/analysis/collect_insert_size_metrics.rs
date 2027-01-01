@@ -62,11 +62,22 @@ impl CollectInsertSizeMetrics<'_> {
         rupicard_jdk::java::lang::double::floatToString(value)
     }
     pub fn customCommandLineValidation(&self) -> NativeResult<Option<Vec<String>>> {
+        Self::validate_options(self.MINIMUM_PCT, self.Histogram_FILE)
+    }
+
+    /// Check the parsed arguments before the command opens its inputs or writers.
+    pub fn validate_options(
+        minimum_pct: f32,
+        histogram_file: Option<&str>,
+    ) -> NativeResult<Option<Vec<String>>> {
         let mut errors = Vec::new();
-        if self.MINIMUM_PCT < 0.0 || self.MINIMUM_PCT > 0.5 {
-            errors.push(format!("MINIMUM_PCT was set to {}. It must be between 0 and 0.5 so all data categories don't get discarded.",Self::minimum_text(self.MINIMUM_PCT)));
+        if minimum_pct < 0.0 || minimum_pct > 0.5 {
+            errors.push(format!(
+                "MINIMUM_PCT was set to {}. It must be between 0 and 0.5 so all data categories don't get discarded.",
+                Self::minimum_text(minimum_pct)
+            ));
         }
-        if self.Histogram_FILE.is_some() {
+        if histogram_file.is_some() {
             let executor = RExecutor::default();
             if executor
                 .runningInGatkLiteDocker()

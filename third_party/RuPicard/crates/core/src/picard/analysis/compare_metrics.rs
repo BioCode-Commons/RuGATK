@@ -689,8 +689,13 @@ impl CompareMetrics {
             }
         })
     }
-    fn run(&mut self, first: &Path, second: &Path) -> R<i32> {
+    fn run(&mut self, first: &Path, second: &Path, null_log_level: bool) -> R<i32> {
         let code = self.compareMetricsFiles(first, second)?;
+        // Log.info checks the level after comparing inputs and before either writer opens.
+        if null_log_level {
+            let cause = crate::helpers::hts_records::null_log_error();
+            return Err(ThrowableRef::message(cause.class, cause.message.map(Arc::new)));
+        }
         let status = if code == 0 { "equal" } else { "NOT equal" };
         let log = Log::getInstance("CompareMetrics");
         log.info([format_args!(
@@ -735,6 +740,9 @@ impl CompareMetrics {
         Ok(code)
     }
     pub fn doWork(&mut self) -> R<i32> {
+        self.doWorkWithLogLevel(false)
+    }
+    pub fn doWorkWithLogLevel(&mut self, null_log_level: bool) -> R<i32> {
         let files = self.INPUT.as_deref().ok_or_else(|| {
             error(
                 NPE,
@@ -743,7 +751,7 @@ impl CompareMetrics {
         })?;
         IOUtil::assertFilesAreReadable(files).map_err(|e| error(e.className(), e.getMessage()))?;
         let ret = match files {
-            [first, second, ..] => self.run(&first.clone(), &second.clone()),
+            [first, second, ..] => self.run(&first.clone(), &second.clone(), null_log_level),
             _ if !self.immutable_input => Err(error(
                 "java.lang.IndexOutOfBoundsException",
                 &format!(

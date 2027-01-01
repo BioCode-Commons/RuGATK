@@ -121,17 +121,27 @@ pub(crate) fn runCommandWithSetup<T>(
             // An explicit clear on a required list is itself a binding error,
             // even when the caller subsequently supplies another value.
             for field in fields.iter().filter(|f| f.collection && f.required && !f.taggable) {
-                if args.occurrences().any(|(k, v)| k == field.name && v == Some("null")) {
-                    usage.print_parse_error_usage();
-                    // Barclay reports an invalid verbosity enum before a
-                    // cleared required collection, in either argument order.
+                if let Some((prior, _)) = args.clearedGroups(field.name).next() {
+                    // A bad enum takes precedence in either argument order.
                     // This path always exits before bindFileOptions.
-                    bindVerbosity(args.get(names::VERBOSITY_NAME))?;
+                    bindVerbosity(args.get(names::VERBOSITY_NAME))
+                        .inspect_err(|_| usage.print_parse_error_usage())?;
                     let display = if field.short.is_empty() {
                         field.name.to_owned()
                     } else {
                         format!("{}/{}", field.short, field.name)
                     };
+                    // Only the first clear is reached for a required argument.
+                    // A list file counts as an operand even if it expanded to no items.
+                    if !prior.is_empty() || args.originalCommandLineValues(field.name)
+                        .next().is_some_and(|v| v != "null")
+                    {
+                        let suffix = format!(": {display}.");
+                        if let Some(warning) = args.warnings.iter().find(|w| w.ends_with(&suffix)) {
+                            eprintln!("WARN  NamedArgumentDefinition - {warning}");
+                        }
+                    }
+                    usage.print_parse_error_usage();
                     return Err(Failure(1, format!(r#"Non "null" value must be provided for '{display}'"#)));
                 }
             }

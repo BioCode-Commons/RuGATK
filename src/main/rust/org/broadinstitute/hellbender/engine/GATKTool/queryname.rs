@@ -54,7 +54,9 @@ pub(crate) fn isPrintReadsTaggedPath(tool: &str, key: &str) -> bool {
 fn samOpenFailure(tool: &str, path: &Path, err: SAMWriterError) -> Failure {
     use std::{error::Error, io::{Error as IoError, ErrorKind}};
 
-    if isDuplicateSet(tool) && err.to_string().starts_with("Error opening file: ") {
+    if (isDuplicateSet(tool) || tool == "TransferReadTags")
+        && err.to_string().starts_with("Error opening file: ")
+    {
         // SAMFileWriterFactory retains the OS error inside RuntimeIOException.
         // Inspect that cause rather than probing the path again after failure.
         let mut source = err.source();

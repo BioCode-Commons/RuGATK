@@ -374,7 +374,18 @@ pub(crate) fn alignment_error(
     let (class, detail) = if let Some(v) = e.downcast_ref::<IOUtilError>() {
         (v.className(), Some(v.getMessage().to_owned()))
     } else if let Some(v) = e.downcast_ref::<SamReaderFactoryError>() {
-        let detail = v.getMessage();
+        let mut detail = v.getMessage();
+        // The reference reader retains the original open failure. Use its
+        // cause and path even if the filesystem changed after the open.
+        if let SamReaderFactoryError::Reader(SamReaderError::Indexing(error)) = v
+            && let Some(open) = error.getCause().and_then(|e| e.downcast_ref::<IOUtilError>())
+            && open.getCause().is_some_and(|io| io.kind() == io::ErrorKind::NotFound)
+            && let Some(path) = open.getMessage().strip_prefix("Error opening file: ")
+            && let Some(message) = &mut detail
+        {
+            message.push_str("\nCaused by: java.nio.file.NoSuchFileException: ");
+            message.push_str(path);
+        }
         let class = if matches!(
             v,
             SamReaderFactoryError::Reader(SamReaderError::Indexing(_))

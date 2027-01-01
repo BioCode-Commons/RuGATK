@@ -1832,6 +1832,12 @@ impl Options {
                     .insert(key.clone(), if legacy { vec![raw] } else { vec![] });
                 continue;
             }
+            // A null CompareMetrics level is valid until the first log call.
+            if raw == "null" && host == Host::Gatk && tool == "CompareMetrics" && key == "VERBOSITY" {
+                parsed.values.remove(key);
+                parsed.supplied.insert(key.clone(), if legacy { vec![raw] } else { Vec::new() });
+                continue;
+            }
             if raw == "null" && tool == "CheckDuplicateMarking" && key == "MODE" {
                 parsed.values.remove(key);
                 parsed.supplied.insert(key.clone(), vec![raw]);
@@ -4953,7 +4959,9 @@ fn run_tool(
     });
     let conversion =
         opts.host == Host::Gatk && matches!(tool, "SamFormatConverter" | "ReplaceSamHeader");
-    let null_log_level = (alignment_options(tool) || conversion)
+    let null_log_level = (alignment_options(tool)
+        || conversion
+        || (opts.host == Host::Gatk && tool == "CompareMetrics"))
         && opts.supplied.contains_key("VERBOSITY")
         && opts.opt("VERBOSITY").is_none();
     let log_error = r#"java.lang.NullPointerException: Cannot invoke "htsjdk.samtools.util.Log$LogLevel.ordinal()" because "htsjdk.samtools.util.Log.globalLogLevel" is null"#;
@@ -5426,13 +5434,32 @@ fn run_tool(
                     .to_rust_string()
                     .unwrap_or_else(|_| e.class().into())
             })? {
+                if null_log_level {
+                    // Validation failures return Picard's status before any metrics logging.
+                    if opts.legacy {
+                        eprint!("{LEGACY_HIDDEN_WARNING}\n{}", legacy_file_usage(tool, true)?);
+                    } else {
+                        eprint!("{}", command_help_for(&schema, tool, false, Host::Gatk)?);
+                    }
+                    for error in errors {
+                        eprintln!("{error}");
+                    }
+                    return Ok(1);
+                }
                 return Err(errors.join("\n").into());
             }
             command.headers = state.getMetricsFile();
-            let code = command.doWork().map_err(|e| {
-                e.toString()
+            let code = command.doWorkWithLogLevel(null_log_level).map_err(|e| {
+                let mut message = e.toString()
                     .to_rust_string()
-                    .unwrap_or_else(|_| e.class().into())
+                    .unwrap_or_else(|_| e.class().into());
+                if null_log_level && let Some(cause) = e.getCause() {
+                    message.push_str("\nCaused by: ");
+                    message.push_str(&cause.toString()
+                        .to_rust_string()
+                        .unwrap_or_else(|_| cause.class().into()));
+                }
+                message
             })?;
             return Ok(code);
         }

@@ -10,9 +10,9 @@ The upstream build/bootstrap scripts and oracle configurations are not part of t
 
 ## Current upstream source integration
 
-This C19-based candidate adopts the native production Rust sources from RuPicard
+This distribution builds on the native production Rust sources from RuPicard
 `8dccd9b704d9469a63f36fe22609107725d3767b` and pins all active RuHTSJDK manifests and locks to
-`d503df096ea1d17891faf7327d144603645556a0`. The baseline snapshot matched all 710 vendored Rust files at that revision.
+`bb29ef7554bd8d983ecd1249d11433ee67aabc12`. The baseline snapshot matched all 710 vendored Rust files at that revision.
 The current snapshot also exposes the shared native GATK argument validator in
 `crates/rupicard/src/cli.rs` so callers can validate options without running a tool. The historical foundation above describes deliberate
 Java launcher and distribution removals; upstream repository assets are not

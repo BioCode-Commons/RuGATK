@@ -1,7 +1,11 @@
 //! Keep adjacent reads with the same name together at shard boundaries.
 use crate::helpers::hts_records::AlignmentIo;
 use crate::picard::cmdline::command_line_program::{NativeResult, check_files};
-use ruhtsjdk::htsjdk::samtools::{SamReader, util::IOUtil};
+use ruhtsjdk::htsjdk::samtools::{
+    SAMFileHeader, SamReader, SortOrder,
+    util::{IOUtil, Log},
+};
+use rupicard_jdk::java::lang::throwable::JavaException;
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -30,11 +34,29 @@ impl SplitSamByNumberOfReads {
                 "If TOTAL_READS_IN_INPUT is not supplied, INPUT cannot be a stream.".into(),
             );
         }
-        IOUtil::assertDirectoryIsWritable(output)?;
+        IOUtil::assertDirectoryIsWritable(output).map_err(|e| JavaException {
+            class: e.className(),
+            message: Some(e.getMessage().into()),
+        })?;
         let mut reader = io.reader(input)?;
         let ext = reader.r#type()?.fileExtension();
         let header = reader.getSharedFileHeader().ok_or("Missing SAM header")?;
+        let log = Log::getInstance("SplitSamByNumberOfReads");
+        if header.getSortOrder() == SortOrder::coordinate {
+            log.warn(["Splitting a coordinate sorted bam may result in invalid bams that do not always contain each read's mate in the same bam."]);
+        }
+        let version = header.getVersion();
+        if version != Some(SAMFileHeader::CURRENT_VERSION) {
+            log.warnLazy(|| {
+                format!(
+                    "Input file's version is {}, but the current SAM format version is {}. Outputs will be written with current version.",
+                    version.unwrap_or("null"),
+                    SAMFileHeader::CURRENT_VERSION,
+                )
+            });
+        }
         let total = if options.total == 0 {
+            log.info(["First pass traversal to count number of reads is beginning. If number of reads is known, use TOTAL_READS_IN_INPUT to skip first traversal."]);
             let mut first = io.reader(input)?;
             let mut count = 0i64;
             for item in first.iterator()? {
@@ -42,6 +64,11 @@ impl SplitSamByNumberOfReads {
                 count = count.wrapping_add(1);
             }
             let _ = first.close();
+            log.infoLazy(|| {
+                format!(
+                    "First pass traversal to count number of reads ended, found {count} total reads."
+                )
+            });
             count
         } else {
             options.total
@@ -85,9 +112,11 @@ impl SplitSamByNumberOfReads {
         writer.close()?;
         let _ = reader.close();
         if actual != total {
-            eprintln!(
-                "The totalReads ({total}) provided does not match the reads found in the input file ({actual}). Generated {index} files."
-            );
+            log.warnLazy(|| {
+                format!(
+                    "The totalReads ({total}) provided does not match the reads found in the input file ({actual}). Files may not be split evenly or number of files may not match what was requested. There were {index} files generated each with around {per_file} reads except the last file which contained {written} reads."
+                )
+            });
         }
         Ok(())
     }

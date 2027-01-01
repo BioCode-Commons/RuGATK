@@ -8,7 +8,7 @@ use ruhtsjdk::htsjdk::samtools::{
     SamReaderFactory, SamReaderFactoryOption, SamReaderType, SamValidationHooks,
     ValidationStringency,
     reference::{ReferenceSequenceFile, ReferenceSequenceFileFactory},
-    util::IOUtil,
+    util::{IOUtil, Log},
 };
 use rupicard_jdk::java::{
     lang::{double::floatToString, j_str::JStr},
@@ -113,7 +113,7 @@ impl ValidateSamFile {
         match self.validate(summary) {
             Ok(result) => result.value(),
             Err(e) => {
-                eprintln!("{e}");
+                Log::getInstance("ValidateSamFile").error([e]);
                 ReturnTypes::FAILED.value()
             }
         }
@@ -134,6 +134,9 @@ impl ValidateSamFile {
                 path,
             )?)
         } else {
+            Log::getInstance("ValidateSamFile").warn([
+                "NM validation cannot be performed without the reference. All other validations will still occur.",
+            ]);
             None
         };
         let mut out = Report(match &self.output {

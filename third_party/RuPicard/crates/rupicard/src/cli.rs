@@ -4809,7 +4809,10 @@ where
             .as_ref()
             .ok_or("Missing parsed arguments")?;
         let use_jdk = options.flag("USE_JDK_DEFLATER", false);
-        let report_failure = self.cli.tool == "MergeSamFiles" && !options.flag("QUIET", false);
+        let report_failure = matches!(
+            self.cli.tool,
+            "MergeSamFiles" | "ValidateSamFile" | "SplitSamByNumberOfReads"
+        ) && !options.flag("QUIET", false);
         let encoder = self.encoder.take().ok_or("Command has already run")?;
         encoder(use_jdk, &mut || {
             let result = self.cli.doWork(state);

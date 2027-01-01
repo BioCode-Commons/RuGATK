@@ -1,7 +1,7 @@
 //! Shared command-line validation and native command startup.
 #![allow(non_snake_case)]
 use crate::failure::{Failure, HtsResult};
-use crate::logging_utils::{bindVerbosity, withBoundVerbosity};
+use crate::logging_utils::{LoggingUtils, bindVerbosity, withBoundVerbosity};
 pub(crate) use crate::logging_utils::{debugEnabled, infoEnabled, warnEnabled, withVerbosity};
 use crate::main_program::ToolUsage;
 use crate::queryname_sam::{withCommandLineStartup, withParsedArguments};

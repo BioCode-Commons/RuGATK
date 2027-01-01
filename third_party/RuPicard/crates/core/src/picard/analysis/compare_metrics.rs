@@ -5,7 +5,7 @@ use crate::helpers::hts_batch::{SCHEMAS, register};
 use crate::picard::util::graph_utils::{map_order, map_order_with_capacity};
 use ruhtsjdk::htsjdk::samtools::{
     metrics::{MetricBase, MetricField, MetricHistogramKey, MetricsFile},
-    util::{FormatType, FormatValue as Cell, Histogram, IOUtil},
+    util::{FormatType, FormatValue as Cell, Histogram, IOUtil, Log},
 };
 use rupicard_jdk::java::{
     io::file::{absolute, file_name},
@@ -692,6 +692,14 @@ impl CompareMetrics {
     fn run(&mut self, first: &Path, second: &Path) -> R<i32> {
         let code = self.compareMetricsFiles(first, second)?;
         let status = if code == 0 { "equal" } else { "NOT equal" };
+        let log = Log::getInstance("CompareMetrics");
+        log.info([format_args!(
+            "{} Metric files {} and {} are {status}",
+            self.metricClassName, first.display(), second.display()
+        )]);
+        for difference in &self.differences {
+            log.error([difference]);
+        }
         if let Some(path) = &self.OUTPUT {
             let header = format!(
                 "Comparison of {} metrics between files {} and {}\n\nMetrics are {status}",

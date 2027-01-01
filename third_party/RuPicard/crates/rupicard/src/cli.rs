@@ -5434,16 +5434,6 @@ fn run_tool(
                     .to_rust_string()
                     .unwrap_or_else(|_| e.class().into())
             })?;
-            if matches!(opts.opt("VERBOSITY").unwrap_or("INFO"), "INFO" | "DEBUG") {
-                let status = if code == 0 { "equal" } else { "NOT equal" };
-                eprintln!(
-                    "{} Metric files {} and {} are {status}",
-                    command.metricClassName, inputs[0], inputs[1]
-                );
-            }
-            for line in command.differences {
-                eprintln!("{line}");
-            }
             return Ok(code);
         }
         "AccumulateQualityYieldMetrics" => {

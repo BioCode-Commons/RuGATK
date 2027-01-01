@@ -22,10 +22,24 @@ struct Field {
     // A repeated field tile can reuse its own last member. Keep at most
     // one highly compressible tile per field, after any delta transform.
     previous: Vec<u8>,
+    previous_len: usize,
     member: Vec<u8>,
 }
 
 impl Field {
+    // Offset streams can start with an absolute value, then repeat one
+    // word. Check every byte of the suffix against the preceding word.
+    fn repeated_tail(bytes: &[u8]) -> bool {
+        bytes.len() >= 16 && bytes[16..] == bytes[8..bytes.len() - 8]
+    }
+
+    fn matches(&self, bytes: &[u8]) -> bool {
+        !self.previous.is_empty()
+            && self.previous_len == bytes.len()
+            && bytes.starts_with(&self.previous)
+            && (bytes.len() == self.previous.len() || Self::repeated_tail(bytes))
+    }
+
     fn same_encoder(&self, other: &Field) -> bool {
         #[cfg(feature = "fast-deflate")]
         if self.fast_level != other.fast_level {
@@ -44,6 +58,7 @@ impl Field {
             #[cfg(feature = "fast-deflate")]
             fast_level: None,
             previous: Vec::new(),
+            previous_len: 0,
             member: Vec::new(),
         })
     }
@@ -233,7 +248,9 @@ impl<'a> WriteState<'a> {
         if rect[0] < d[0] || rect[1] > d[1] || rect[2] < d[2] || rect[3] > d[3] {
             return Err(invalid("Coordinates outside sparse domain"));
         }
+        let mut adjacent: Option<&[u8]> = None;
         for (id, data) in fixed.iter_mut().enumerate() {
+            let prior_bytes = adjacent.take();
             if self.schema.cell_size(id)?.checked_mul(cells) != Some(data.len()) {
                 return Err(invalid("Incorrect fixed attribute length"));
             }
@@ -274,16 +291,15 @@ impl<'a> WriteState<'a> {
                 // Compare the entire transformed tile, including its first
                 // absolute offset. The two output files keep independent cursors.
                 if let Some(left) = prior.last() {
-                    if !left.member.is_empty()
-                        && field.same_encoder(left)
-                        && data.as_slice() == left.previous.as_slice()
-                    {
+                    if field.same_encoder(left) && prior_bytes == Some(data.as_slice()) {
                         write_member(&mut field.file, &mut field.pos, &left.member)?;
                         continue;
                     }
                 }
             }
-            compress_and_write_tile(field, data, &mut self.codecs, &mut self.buffer)?;
+            if compress_and_write_tile(field, data, &mut self.codecs, &mut self.buffer)? {
+                adjacent = Some(data);
+            }
         }
         self.book.mbrs.push(rect);
         self.book.bounding_coords.push(pair);
@@ -324,23 +340,33 @@ fn compress_and_write_tile(
     bytes: &[u8],
     codecs: &mut Encoders,
     buffer: &mut Vec<u8>,
-) -> io::Result<()> {
-    // A full byte comparison is essential. A digest or an attribute's
-    // missing-value pattern alone cannot establish equality.
-    let output = if !field.member.is_empty() && bytes == field.previous.as_slice() {
-        field.member.as_slice()
+) -> io::Result<bool> {
+    // Return true only when field.member belongs to this tile. The next
+    // column can then compare against the original transformed slice.
+    if field.matches(bytes) {
+        write_member(&mut field.file, &mut field.pos, &field.member)?;
+        return Ok(true);
+    }
+    let size = codecs.encode(field, bytes, buffer)?;
+    let encoded = &buffer[..size];
+    write_member(&mut field.file, &mut field.pos, encoded)?;
+    if size > 256 || !(256..=262144).contains(&bytes.len()) {
+        return Ok(false);
+    }
+    field.member.clear();
+    field.member.extend_from_slice(encoded);
+    field.previous.clear();
+    field.previous_len = bytes.len();
+    if size <= 96 && bytes.len() <= 32768 {
+        field.previous.extend_from_slice(bytes);
+    } else if Field::repeated_tail(bytes) {
+        field.previous.extend_from_slice(&bytes[..16]);
     } else {
-        let size = codecs.encode(field, bytes, buffer)?;
-        let encoded = &buffer[..size];
-        if size <= 96 && (256..=32768).contains(&bytes.len()) {
-            field.previous.clear();
-            field.previous.extend_from_slice(bytes);
-            field.member.clear();
-            field.member.extend_from_slice(encoded);
-        }
-        encoded
-    };
-    write_member(&mut field.file, &mut field.pos, output)
+        // Available to the adjacent column only. Never reuse a prefix
+        // without checking the entire original input.
+        field.previous_len = 0;
+    }
+    Ok(true)
 }
 fn write_member(file: &mut BufWriter<File>, pos: &mut usize, output: &[u8]) -> io::Result<()> {
     let size = output.len();

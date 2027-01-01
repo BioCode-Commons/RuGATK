@@ -60,8 +60,20 @@ fn unsupported(name: &str) -> io::Error {
 }
 
 impl QueryFields {
-    pub(super) fn has_optional_medians(&self) -> bool {
-        OPTIONAL_MEDIANS.iter().any(|&key| self.shapes.contains_key(key))
+    // The compact reader may skip only fixed-width floating-point nulls.
+    // Unknown and variable-width layouts keep the full encoding.
+    pub(super) fn nullable_float_slots(&self) -> Option<Vec<usize>> {
+        if self.extra.iter().any(|f| !matches!(f.kind, Combine::FloatSum)) {
+            return None;
+        }
+        let mut slots = Vec::new();
+        for name in OPTIONAL_MEDIANS {
+            if self.shapes.contains_key(name) {
+                slots.push(self.slots.iter().position(|key| key == name)?);
+            }
+        }
+        slots.extend(self.extra.iter().map(|f| f.slot));
+        Some(slots)
     }
 
     pub(super) fn parse(fields: &[Value]) -> io::Result<Self> {

@@ -363,6 +363,66 @@ where
     }
 }
 
+// A projected template has schema-specific missing values and byte
+// widths. Derive them from the first validated row, then append constant
+// columns in runs. Coordinate and changing payload columns stay in order.
+struct ProjectedRun {
+    identity: std::sync::Arc<[usize; 4]>,
+    // Column, variable width, start and end in a validated template.
+    varying: [(usize, bool, usize, usize); 5],
+    fixed: Vec<(usize, Vec<u8>)>,
+    payloads: Vec<(usize, Vec<u8>)>,
+    strides: Vec<(usize, u64)>,
+    count: usize,
+}
+
+impl ProjectedRun {
+    fn new(
+        widths: &[usize],
+        cell: &crate::vcf::vcf2binary::ProjectedCell,
+        identity: &std::sync::Arc<[usize; 4]>,
+    ) -> io::Result<Self> {
+        let mut run = Self {
+            identity: identity.clone(),
+            varying: [(0, false, 0, 0); 5],
+            fixed: Vec::new(),
+            payloads: Vec::new(),
+            strides: Vec::new(),
+            count: 0,
+        };
+        let mut cursor = 0usize;
+        let mut varying = 0;
+        for (i, value) in (1..widths.len()).zip(cell.fields()) {
+            let start = cursor;
+            cursor = cursor
+                .checked_add(value.len())
+                .ok_or_else(|| invalid("Projected field overflow"))?;
+            let variable = widths[i] == 0;
+            if variable {
+                run.strides.push((i, value.len() as u64));
+            } else if widths[i] != value.len() {
+                return Err(invalid("Incorrect fixed field size"));
+            }
+            if value.is_empty() {
+                continue;
+            }
+            if i == 1 || identity.contains(&start) {
+                let slot = run.varying.get_mut(varying)
+                    .ok_or_else(|| invalid("Invalid projected template field"))?;
+                *slot = (i, variable, start, cursor);
+                varying += 1;
+            } else {
+                let constant = if variable { &mut run.payloads } else { &mut run.fixed };
+                constant.push((i, value.to_vec()));
+            }
+        }
+        if varying != run.varying.len() {
+            return Err(invalid("Incomplete projected template"));
+        }
+        Ok(run)
+    }
+}
+
 /// Attribute-major batch writer for a resolved VidMapper projection.
 /// The original germline writer retains its specialized block fast path.
 pub(crate) struct ProjectedCellWriter {
@@ -372,6 +432,7 @@ pub(crate) struct ProjectedCellWriter {
     offsets: Vec<u64>,
     count: usize,
     capacity: usize,
+    run: Option<ProjectedRun>,
 }
 
 impl ProjectedCellWriter {
@@ -396,8 +457,52 @@ impl ProjectedCellWriter {
             offsets: vec![0; n],
             count: 0,
             capacity,
+            run: None,
         })
     }
+    fn flush_run(&mut self) -> io::Result<()> {
+        let Some(run) = &mut self.run else { return Ok(()) };
+        let count = std::mem::take(&mut run.count);
+        if count == 0 {
+            return Ok(());
+        }
+        fn copies(dst: &mut Vec<u8>, value: &[u8], count: usize) -> io::Result<()> {
+            let total = value.len().checked_mul(count)
+                .ok_or_else(|| invalid("Tile length overflow"))?;
+            dst.try_reserve(total).map_err(|_| invalid("Tile allocation failed"))?;
+            let start = dst.len();
+            dst.extend_from_slice(value);
+            let mut written = value.len();
+            while written < total {
+                let size = written.min(total - written);
+                dst.extend_from_within(start..start + size);
+                written += size;
+            }
+            Ok(())
+        }
+        for &(i, stride) in &run.strides {
+            let base = self.offsets[i];
+            if stride == 0 {
+                copies(&mut self.fixed[i], &base.to_le_bytes(), count)?;
+                continue;
+            }
+            self.offsets[i] = (count as u64)
+                .checked_mul(stride)
+                .and_then(|size| base.checked_add(size))
+                .ok_or_else(|| invalid("Variable attribute offset overflow"))?;
+            for k in 0..count as u64 {
+                self.fixed[i].extend_from_slice(&(base + k * stride).to_le_bytes());
+            }
+        }
+        for (i, bytes) in &run.fixed {
+            copies(&mut self.fixed[*i], bytes, count)?;
+        }
+        for (i, bytes) in &run.payloads {
+            copies(&mut self.payloads[*i], bytes, count)?;
+        }
+        Ok(())
+    }
+
     pub fn write_cell_sorted(
         &mut self,
         row: i64,
@@ -412,17 +517,33 @@ impl ProjectedCellWriter {
             return Err(invalid("Incorrect projected cell width"));
         }
         self.fixed[0].extend_from_slice(&end.to_le_bytes());
-        for (i, value) in (1..n).zip(fields) {
-            if self.widths[i] == 0 {
-                self.fixed[i].extend_from_slice(&self.offsets[i].to_le_bytes());
-                self.offsets[i] = self.offsets[i]
-                    .checked_add(value.len() as u64)
-                    .ok_or_else(|| invalid("Variable attribute offset overflow"))?;
-                self.payloads[i].extend_from_slice(value);
-            } else if self.widths[i] == value.len() {
-                self.fixed[i].extend_from_slice(value);
-            } else {
-                return Err(invalid("Incorrect fixed field size"));
+        if let Some((identity, bytes)) = cell.template_bytes() {
+            if !self.run.as_ref().is_some_and(|r| std::sync::Arc::ptr_eq(&r.identity, identity)) {
+                self.flush_run()?;
+                self.run = Some(ProjectedRun::new(&self.widths, cell, identity)?);
+            }
+            let run = self.run.as_mut().ok_or_else(|| invalid("Missing projected run"))?;
+            for &(i, variable, start, stop) in &run.varying {
+                let column = if variable { &mut self.payloads[i] } else { &mut self.fixed[i] };
+                let value = bytes.get(start..stop)
+                    .ok_or_else(|| invalid("Invalid projected field boundary"))?;
+                column.extend_from_slice(value);
+            }
+            run.count += 1;
+        } else {
+            self.flush_run()?;
+            for (i, value) in (1..n).zip(fields) {
+                if self.widths[i] == 0 {
+                    self.fixed[i].extend_from_slice(&self.offsets[i].to_le_bytes());
+                    self.offsets[i] = self.offsets[i]
+                        .checked_add(value.len() as u64)
+                        .ok_or_else(|| invalid("Variable attribute offset overflow"))?;
+                    self.payloads[i].extend_from_slice(value);
+                } else if self.widths[i] == value.len() {
+                    self.fixed[i].extend_from_slice(value);
+                } else {
+                    return Err(invalid("Incorrect fixed field size"));
+                }
             }
         }
         self.fixed[n].extend_from_slice(&row.to_le_bytes());
@@ -436,6 +557,7 @@ impl ProjectedCellWriter {
 
     pub fn flush(&mut self, writer: &mut FragmentWriter<'_>) -> io::Result<()> {
         if self.count > 0 {
+            self.flush_run()?;
             writer.write_tile(&mut self.fixed, &self.payloads)?;
             for bytes in self.fixed.iter_mut().chain(&mut self.payloads) {
                 bytes.clear();

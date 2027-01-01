@@ -168,7 +168,7 @@ impl Active {
         cols: &[Column],
         slots: &[Option<usize>],
         i: usize,
-        compact: bool,
+        compact: Option<&[usize]>,
     ) -> io::Result<()> {
         let slot = self
             .calls
@@ -186,16 +186,33 @@ impl Active {
         // Site-only visitors need END, REF and ALT for spanning deletions.
         // Keep tile integrity checks on every column, but omit INFO and FORMAT.
         let projected = if LOCI_ONLY { &slots[..3] } else { slots };
-        call.offsets.clear();
-        call.offsets.push(0);
-        for &id in projected {
+        // A recycled call has the same projection for this scan. Keep
+        // the initial zero and overwrite every subsequent field boundary.
+        if call.offsets.len() != projected.len() + 1 {
+            call.offsets.resize(projected.len() + 1, 0);
+        }
+        for (end, &id) in call.offsets[1..].iter_mut().zip(projected) {
             if let Some(id) = id {
-                call.data.extend_from_slice(cols[id].get(i));
+                let data = cols[id].get(i);
+                // Inline the common small copies. Offsets still include
+                // empty values and missing slots, in projection order.
+                match data.len() {
+                    4 => call.data.extend_from_slice(&data[..4]),
+                    8 => call.data.extend_from_slice(&data[..8]),
+                    1 => call.data.push(data[0]),
+                    0 => {}
+                    12 => call.data.extend_from_slice(&data[..12]),
+                    _ => call.data.extend_from_slice(data),
+                }
             }
-            call.offsets.push(call.data.len());
+            *end = call.data.len();
         }
         call.deletion = contains_deletion_or_mnv(call);
-        call.simple = !LOCI_ONLY && compact && call.reference_depth().is_some();
+        call.simple = !LOCI_ONLY
+            && compact.is_some_and(|fields| {
+                call.reference_depth().is_some()
+                    && fields.iter().all(|&id| call.field(id) == f32::MAX.to_le_bytes())
+            });
         Ok(())
     }
     fn handle_gvcf_ranges(
@@ -341,7 +358,7 @@ fn scan_and_operate<const LOCI_ONLY: bool>(
     meta: &QueryMetadata,
     start: i64,
     end: i64,
-    compact: bool,
+    compact: Option<&[usize]>,
     mut emit: impl FnMut(i64, i64, &[Option<Call>]) -> io::Result<()>,
 ) -> io::Result<()> {
     let Some(first) = arrays.first() else {
@@ -583,14 +600,16 @@ impl ExportConfiguration {
         };
         let mut reference = Reference::open(&self.reference, contig, meta.contig_length)?;
         let extra = &meta.fields.extra;
-        // Coordinate-only spans cannot encode optional INFO values.
-        let compact = compact && extra.is_empty() && !meta.fields.has_optional_medians();
+        // A coordinate-only span cannot carry additional values. Plan the
+        // optional slots once and check their exact missing bytes on each row.
+        let slots = compact.then(|| meta.fields.nullable_float_slots()).flatten();
+        let compact = slots.as_deref().filter(|ids| ids.is_empty() || bcf.is_none());
         let mut out = Vec::with_capacity(2048);
         let mut scratch = MergeScratch::default();
         let mut previous = false;
         let info_depth_declared = meta.info_depth_declared;
         scan_and_operate::<false>(&array, meta, start, end, compact, |pos, stop, calls| {
-            if compact {
+            if compact.is_some() {
                 let carry = previous;
                 previous = is_reference_span(calls, pos);
                 if previous && carry {
@@ -646,7 +665,7 @@ impl ExportConfiguration {
         let Some((array, start, end)) = self.query_range(meta, contig, start, end)? else {
             return Ok(());
         };
-        scan_and_operate::<true>(&array, meta, start, end, false, |pos, stop, calls| {
+        scan_and_operate::<true>(&array, meta, start, end, None, |pos, stop, calls| {
             apply(Site {
                 calls,
                 start: pos,

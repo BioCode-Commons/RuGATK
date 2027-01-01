@@ -298,12 +298,18 @@ use crate::genomicsdb::{
     vid_mapper::{AlleleValues, ImportField, ImportLayout},
 };
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ProjectedCell {
     data: Vec<u8>,
     ends: Vec<u32>,
+    // Boundaries and constant bytes may be reused only for this exact
+    // validated template. An ordinary write clears this association.
+    template_offsets: Option<std::sync::Arc<[usize; 4]>>,
 }
 impl ProjectedCell {
+    pub(crate) fn template_bytes(&self) -> Option<(&std::sync::Arc<[usize; 4]>, &[u8])> {
+        Some((self.template_offsets.as_ref()?, &self.data))
+    }
     pub(crate) fn fields(&self) -> impl ExactSizeIterator<Item = &[u8]> {
         self.ends
             .windows(2)
@@ -317,8 +323,54 @@ impl ProjectedCell {
     }
 }
 
+// A scratch buffer belongs to one projected layout for the life of an
+// import batch. Capture its first fully validated canonical row, including
+// each schema-specific null representation and field boundary. Subsequent
+// rows of that exact shape vary only in the reference byte and four values.
+struct BlockTemplate {
+    cell: ProjectedCell,
+    offsets: std::sync::Arc<[usize; 4]>,
+}
+
+impl BlockTemplate {
+    fn capture(layout: &ImportLayout, cell: &ProjectedCell) -> Option<Self> {
+        let mut positions = [0; 4];
+        for (slot, (field, width)) in [(1, 4), (2, 4), (4, 4), (7, 12)].into_iter().enumerate() {
+            let mut index = layout.format.iter().enumerate().filter(|(_, n)| **n == field);
+            let i = 5 + layout.info.len() + index.next()?.0;
+            if index.next().is_some() {
+                return None;
+            }
+            if cell.ends.get(i + 1)?.checked_sub(*cell.ends.get(i)?)? != width {
+                return None;
+            }
+            positions[slot] = cell.ends[i] as usize;
+        }
+        Some(Self { cell: cell.clone(), offsets: std::sync::Arc::new(positions) })
+    }
+
+    fn encode(&self, dst: &mut ProjectedCell, block: &ReferenceBlock) {
+        if !dst
+            .template_offsets
+            .as_ref()
+            .is_some_and(|offsets| std::sync::Arc::ptr_eq(offsets, &self.offsets))
+        {
+            dst.data.clone_from(&self.cell.data);
+            dst.ends.clone_from(&self.cell.ends);
+            dst.template_offsets = Some(self.offsets.clone());
+        }
+        dst.data[0] = block.reference;
+        let [dp, gq, min_dp, pl] = *self.offsets;
+        dst.data[dp..dp + 4].copy_from_slice(&block.dp);
+        dst.data[gq..gq + 4].copy_from_slice(&block.gq);
+        dst.data[min_dp..min_dp + 4].copy_from_slice(&block.min_dp);
+        dst.data[pl..pl + 12].copy_from_slice(block.pl.as_flattened());
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ProjectedScratch {
+    template: Option<BlockTemplate>,
     alt: Vec<u8>,
     filters: Vec<u8>,
     info: Vec<Vec<u8>>,
@@ -481,6 +533,29 @@ impl VCF2Binary {
             return Err(invalid("Unexpected gVCF callset or contig"));
         }
         let position = integer(pos)?;
+        let mut capture = false;
+        if id == b"."
+            && reference.len() == 1
+            && alts == b"<NON_REF>"
+            && qual == b"."
+            && filter == b"."
+            && format == b"GT:DP:GQ:MIN_DP:PL"
+        {
+            if let Some(stop) = info.strip_prefix(b"END=").and_then(decimal) {
+                if let Some(block) = ReferenceBlock::parse(reference[0], sample) {
+                    if let Some(template) = &scratch.template {
+                        let column = self.column(position)?;
+                        let end = self.column(stop)?;
+                        if end < column {
+                            return Err(invalid("END precedes POS"));
+                        }
+                        template.encode(cell, &block);
+                        return Ok((column, end));
+                    }
+                    capture = true;
+                }
+            }
+        }
         let alternates = alts.split(|&b| b == b',');
         let count = alternates.clone().count();
         if alternates.clone().any(|a| a == b".") {
@@ -561,6 +636,7 @@ impl VCF2Binary {
         if loc.end < loc.column {
             return Err(invalid("END precedes POS"));
         }
+        cell.template_offsets = None;
         cell.data.clear();
         cell.ends.clear();
         cell.data.reserve(192);
@@ -586,6 +662,9 @@ impl VCF2Binary {
         let values = scratch.format.fields();
         for &i in &layout.format {
             cell.push(values[i])?;
+        }
+        if capture {
+            scratch.template = BlockTemplate::capture(layout, cell);
         }
         Ok((loc.column, loc.end))
     }

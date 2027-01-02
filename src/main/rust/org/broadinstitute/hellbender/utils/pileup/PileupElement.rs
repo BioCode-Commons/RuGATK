@@ -53,6 +53,9 @@ pub struct PileupElement<'a, R: PileupRead + ?Sized = [CigarElement]> {
     current_cigar_element: &'a CigarElement,
     current_cigar_offset: i32,
     offset_in_current_cigar: i32,
+    // The immutable locus iterator has already checked these two bytes
+    // at this offset. Other pileups still read from the underlying record.
+    alignedBase: Option<(u8, i8)>,
 }
 
 impl<'a, R: PileupRead + ?Sized> PileupElement<'a, R> {
@@ -69,6 +72,7 @@ impl<'a, R: PileupRead + ?Sized> PileupElement<'a, R> {
             current_cigar_element: current_element,
             current_cigar_offset,
             offset_in_current_cigar,
+            alignedBase: None,
         }
     }
 
@@ -196,6 +200,8 @@ impl<R: PileupReadBases + ?Sized> PileupElement<'_, R> {
     pub fn getBase(&self) -> Result<u8, CigarIndexError> {
         if self.isDeletion() {
             Ok(b'D')
+        } else if let Some((base, _)) = self.alignedBase {
+            Ok(base)
         } else {
             self.read.getBase(self.offset)
         }
@@ -236,9 +242,17 @@ impl<R: PileupReadQualities + ?Sized> PileupElement<'_, R> {
     pub fn getQual(&self) -> Result<i8, CigarIndexError> {
         if self.isDeletion() {
             Ok(Self::DELETION_QUAL)
+        } else if let Some((_, quality)) = self.alignedBase {
+            Ok(quality)
         } else {
             self.read.getBaseQuality(self.offset)
         }
+    }
+}
+impl PileupElement<'_, crate::locus_read_native::LocusRead<'static, ()>> {
+    pub(crate) fn withAlignedBase(mut self, base: u8, quality: u8) -> Self {
+        self.alignedBase = Some((base, quality as i8));
+        self
     }
 }
 impl<R: PileupRead + ?Sized> Copy for PileupElement<'_, R> {}

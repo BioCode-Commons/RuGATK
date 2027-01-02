@@ -171,6 +171,43 @@ impl AssemblyRegionEvaluator<SomaticFeatures> for ActivityEvaluator<'_> {
             args: self.mtac,
             germline: Vec::new(),
         };
+        // LocusIteratorByState emits consecutive sample indices in stable
+        // order. For one tumor and one normal the boundary identifies both
+        // slices. Only build the normal CIGAR views if the score needs them.
+        let rows = pileup.elements;
+        if self.mtac.hasNormal() && ctx.features.singleSample.is_none() && !rows.is_empty() {
+            let first = &rows[0];
+            let last = &rows[rows.len() - 1];
+            if first.sample.checked_add(1) == Some(last.sample) {
+                let role = |row: &crate::locus_walker_context::PileupElement| {
+                    row.read.as_ref()?.activity.as_deref()?.getSampleName()
+                        .filter(|name| !name.is_empty())
+                        .map(|name| self.mtac.isNormalSample(name))
+                };
+                if let (Some(a), Some(b)) = (role(first), role(last)) {
+                    if a != b {
+                        let boundary = rows.partition_point(|row| row.sample == first.sample);
+                        let (left, right) = rows.split_at(boundary);
+                        let (tumor, normal) = if a { (right, left) } else { (left, right) };
+                        let interval = pileup.interval;
+                        let tumor = AlignmentContext { interval, elements: tumor }.activityElements()?;
+                        if ctx.forceCall()? {
+                            return ActivityProfileState::new(interval.clone(), 1.);
+                        }
+                        let refBase = ctx.getBase()?;
+                        let depth = rows.len() as i32;
+                        if depth >= self.mtac.callableDepth {
+                            self.callableSites = self.callableSites.wrapping_add(1);
+                        }
+                        return self.evaluateEvidence(
+                            interval.clone(), refBase, depth, ReadPileup::new(&tumor), &mut ctx,
+                            |_| AlignmentContext { interval, elements: normal }
+                                .activityElements().map(std::borrow::Cow::Owned),
+                        );
+                    }
+                }
+            }
+        }
         let elements = pileup.activityElements()?;
         ActivityEvaluator::isActive(
             self,

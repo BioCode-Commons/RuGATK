@@ -785,15 +785,6 @@ fn openReadTraversal<'a>(
     reference: Option<&str>,
     bound: Option<TraversalPaths<'a>>,
 ) -> HtsResult<(ReadsPathDataSource<'a>, Vec<QueryInterval>, bool)> {
-    openReadTraversalForCounts(args, reference, bound, false)
-}
-
-fn openReadTraversalForCounts<'a>(
-    args: &'a ParsedArguments<'_>,
-    reference: Option<&str>,
-    bound: Option<TraversalPaths<'a>>,
-    local_regions: bool,
-) -> HtsResult<(ReadsPathDataSource<'a>, Vec<QueryInterval>, bool)> {
     let unbound;
     let (reads, reference, master, seconds, intervals) = match bound {
         Some(paths) => (
@@ -807,7 +798,7 @@ fn openReadTraversalForCounts<'a>(
     let master = master.as_ref().map(crate::reference_utils_native::loadFastaDictionaryPath).transpose()?;
     let path = reference.getReferencePath()?;
     let open = || match reads {
-        Some(paths) => ReadsPathDataSource::openBoundWithRegions(args, path, false, paths, local_regions),
+        Some(paths) => ReadsPathDataSource::openBound(args, path, false, paths),
         None => ReadsPathDataSource::new(args, path),
     };
     // getBestAvailableSequenceDictionary prefers the master, then the
@@ -953,7 +944,7 @@ fn run<'a, T: Default, R: Display>(
 ) -> HtsResult<()> {
     let info = crate::command_line_program_native::infoEnabled();
     let seconds = bound.seconds;
-    let (mut source, regions, unmapped) = openReadTraversalForCounts(args, None, Some(bound), applyLength.is_some())?;
+    let (mut source, regions, unmapped) = openReadTraversal(args, None, Some(bound))?;
     filter_options::native::checkResolvedInstances(args)?;
     let mut count = T::default();
     let mut progress = info.then(|| ReadProgress::start(seconds)).transpose()?;

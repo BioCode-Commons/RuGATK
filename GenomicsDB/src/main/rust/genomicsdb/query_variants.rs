@@ -586,7 +586,20 @@ impl ExportConfiguration {
         start: i64,
         end: i64,
         compact: bool,
+        bcf: Option<BcfWriter>,
+        apply: impl FnMut(Record<'_>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.visit_encoded_with_gt(meta, contig, start, end, compact, bcf, true, apply)
+    }
+    pub fn visit_encoded_with_gt(
+        &self,
+        meta: &QueryMetadata,
+        contig: &str,
+        start: i64,
+        end: i64,
+        compact: bool,
         mut bcf: Option<BcfWriter>,
+        produce_gt: bool,
         mut apply: impl FnMut(Record<'_>) -> io::Result<()>,
     ) -> io::Result<()> {
         if bcf.is_some() && meta.samples > 0x000f_ffff {
@@ -626,8 +639,18 @@ impl ExportConfiguration {
                 self.max_alt,
                 self.max_genotypes,
                 extra,
+                &meta.fields.format_extra,
                 &mut scratch,
             )?;
+            // Mask called alleles before the decoder gets the record. This
+            // preserves each sample's ploidy, phase and lazy FORMAT payload.
+            if !produce_gt {
+                for sample in &mut merged.samples {
+                    for allele in sample.gt.iter_mut().step_by(2) {
+                        *allele = -1;
+                    }
+                }
+            }
             out.clear();
             if let Some(writer) = bcf.as_mut() {
                 writer.write_record(&mut out, pos, stop, calls, merged)?;

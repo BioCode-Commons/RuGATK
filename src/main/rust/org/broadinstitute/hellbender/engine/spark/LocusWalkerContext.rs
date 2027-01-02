@@ -51,15 +51,20 @@ pub(crate) struct LocusWalkerContext<'a> {
     pub(crate) start: i32,
     reference: Option<u8>,
     referenceReader: Option<&'a mut ReferenceContext>,
-    elements: &'a [PileupElement],
+    elements: Option<&'a mut Vec<PileupElement>>,
 }
 
 impl LocusWalkerContext<'_> {
     pub(crate) fn empty(contig: &str, start: i32, reference: Option<u8>) -> LocusWalkerContext<'_> {
-        LocusWalkerContext { contig, start, reference, referenceReader: None, elements: &[] }
+        LocusWalkerContext { contig, start, reference, referenceReader: None, elements: None }
     }
     pub(crate) fn getAlignmentContext(&self) -> &[PileupElement] {
-        self.elements
+        self.elements.as_deref().map_or(&[], Vec::as_slice)
+    }
+    // The activity iterator queues the entire locus while it reads ahead.
+    // Transfer the allocation, including all retained reads, exactly once.
+    pub(crate) fn intoAlignmentContext(self) -> Vec<PileupElement> {
+        self.elements.map(std::mem::take).unwrap_or_default()
     }
     pub(crate) fn getReferenceContext(&self) -> Option<u8> {
         self.reference

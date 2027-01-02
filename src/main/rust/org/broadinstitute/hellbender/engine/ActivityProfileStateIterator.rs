@@ -129,7 +129,7 @@ impl<'a, E: AssemblyRegionEvaluator<F>, F, R: Borrow<SAMRecord> + Clone + 'a>
                     .map_err(|e| Failure(3, e.to_string()))?;
                 pending.push_back(Observed {
                     interval,
-                    elements: ctx.getAlignmentContext().to_vec(),
+                    elements: ctx.intoAlignmentContext(),
                 });
                 Ok(())
             };
@@ -174,7 +174,14 @@ impl<'a, E: AssemblyRegionEvaluator<F>, F, R: Borrow<SAMRecord> + Clone + 'a>
         (self.reference.as_deref_mut(), self.features.as_deref_mut())
     }
     pub fn tryNext(&mut self) -> HtsResult<State> {
-        self.nextWithPileup().map(|(state, _)| state)
+        let (state, pileup) = self.nextWithPileup()?;
+        self.recyclePileup(pileup);
+        Ok(state)
+    }
+    pub(crate) fn recyclePileup(&mut self, pileup: Vec<PileupElement>) {
+        if let Some(iterator) = self.locusIterator.as_mut() {
+            iterator.recyclePileup(pileup);
+        }
     }
     pub(crate) fn nextWithPileup(&mut self) -> HtsResult<(State, Vec<PileupElement>)> {
         let Some(span) = self.intervals.first() else {

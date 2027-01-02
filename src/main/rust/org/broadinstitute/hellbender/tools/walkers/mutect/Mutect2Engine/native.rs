@@ -294,6 +294,40 @@ pub trait ActivityContext<R: ActivityRead + ?Sized> {
     fn inPanelOfNormals(&mut self) -> HtsResult<bool>;
 }
 
+/// Pileups are normally grouped by sample. Borrow a single run directly.
+/// Multiple tumors or normals can be interleaved, so fall back to copying
+/// in encounter order once a second run is observed.
+fn sampleElements<'a, R: ActivityRead + ?Sized>(
+    elements: &'a [PileupElement<'a, R>],
+    ctx: &impl ActivityContext<R>,
+    normal: bool,
+) -> HtsResult<std::borrow::Cow<'a, [PileupElement<'a, R>]>> {
+    use std::borrow::Cow;
+    let mut range = 0..0;
+    let mut selected = Vec::new();
+    for (index, pe) in elements.iter().enumerate() {
+        if ctx.isNormalSample(pe.getRead())? != normal {
+            continue;
+        }
+        if range.is_empty() {
+            range.start = index;
+            range.end = index + 1;
+        } else if index == range.end {
+            range.end += 1;
+        } else {
+            if selected.is_empty() {
+                selected.extend_from_slice(&elements[range.clone()]);
+            }
+            selected.push(*pe);
+        }
+    }
+    Ok(if selected.is_empty() {
+        Cow::Borrowed(&elements[range])
+    } else {
+        Cow::Owned(selected)
+    })
+}
+
 /// Active-region evaluation before local assembly. The owning engine provides
 /// the same per-sample pileups, resources, and statistics as Mutect2Engine.
 pub struct ActivityEvaluator<'a> {
@@ -333,19 +367,14 @@ impl<'a> ActivityEvaluator<'a> {
             return ActivityProfileState::new(interval, 0.);
         };
         ctx.addMismatchPercentageToReads(pileup)?;
-        let position = interval.getStart();
         let depth = pileup.elements().len() as i32;
         if depth >= self.mtac.callableDepth {
             self.callableSites = self.callableSites.wrapping_add(1);
         }
         let hasNormal = self.mtac.hasNormal();
-        let mut tumorElements = Vec::new();
+        let tumorElements;
         let tumor = if hasNormal {
-            for pe in pileup.elements() {
-                if !ctx.isNormalSample(pe.getRead())? {
-                    tumorElements.push(*pe);
-                }
-            }
+            tumorElements = sampleElements(pileup.elements(), ctx, false)?;
             ReadPileup::new(&tumorElements)
         } else {
             // With no normal sample declared every read belongs to the tumor.
@@ -355,6 +384,21 @@ impl<'a> ActivityEvaluator<'a> {
             }
             ReadPileup::new(pileup.elements())
         };
+        self.evaluateEvidence(interval, refBase, depth, tumor, ctx, |ctx| {
+            sampleElements(pileup.elements(), ctx, true)
+        })
+    }
+
+    fn evaluateEvidence<'r, R: ActivityRead + ?Sized + 'r, C: ActivityContext<R>>(
+        &mut self,
+        interval: SimpleInterval,
+        refBase: u8,
+        depth: i32,
+        tumor: ReadPileup<'_, R>,
+        ctx: &mut C,
+        normal: impl FnOnce(&C) -> HtsResult<std::borrow::Cow<'r, [PileupElement<'r, R>]>>,
+    ) -> HtsResult<ActivityProfileState> {
+        let position = interval.getStart();
         ctx.processF1R2(&tumor)?;
         let bounds = |e: CigarIndexError| {
             exception("java.lang.ArrayIndexOutOfBoundsException", e.to_string())
@@ -373,13 +417,8 @@ impl<'a> ActivityEvaluator<'a> {
         }
 
         if !self.mtac.genotypeGermlineSites {
-            if hasNormal {
-                let mut normalElements = Vec::new();
-                for pe in pileup.elements() {
-                    if ctx.isNormalSample(pe.getRead())? {
-                        normalElements.push(*pe);
-                    }
-                }
+            if self.mtac.hasNormal() {
+                let normalElements = normal(ctx)?;
                 let normal = ReadPileup::new(&normalElements);
                 self.normalPileupQualBuffer
                     .accumulateQuals(&normal, position, refBase, self.mtac.pcrSnvQual)

@@ -2,7 +2,10 @@
 //! BroadCombinedGVCFOperator::handle_deletions. Calls are in TileDB row order.
 use super::variant_field_handler::{AdditionalInfo, CombinedInfo};
 use crate::genomicsdb::query_variants::Call;
-use crate::genomicsdb::vid_mapper::InfoField;
+use crate::genomicsdb::{
+    variant_array_schema::FieldType,
+    vid_mapper::{Cardinality, FormatField, InfoField},
+};
 use std::io::{self, ErrorKind};
 
 const REF: usize = 1;
@@ -25,9 +28,69 @@ pub struct Sample {
 #[derive(Default)]
 pub struct Merged {
     pub(crate) additional_info: AdditionalInfo,
+    pub(crate) formats: Vec<FormatColumn>,
     pub reference: Vec<u8>,
     pub alternates: Vec<Vec<u8>>,
     pub samples: Vec<Sample>,
+}
+
+// One reusable set of buffers per query. Keep IEEE-754 words intact until
+// serialization, including negative zero and the BCF missing sentinel.
+pub(crate) struct FormatColumn {
+    pub field: FormatField,
+    pub width: usize,
+    data: Vec<i32>,
+    ends: Vec<usize>,
+}
+
+impl FormatColumn {
+    pub fn row(&self, row: usize) -> &[i32] {
+        &self.data[self.ends[row]..self.ends[row + 1]]
+    }
+
+    fn append(
+        &mut self,
+        call: &Call,
+        reverse: Option<&[usize]>,
+        ploidy: usize,
+        include_genotypes: bool,
+        max_genotypes: usize,
+    ) -> io::Result<()> {
+        let spec = &self.field;
+        let raw = call.field(spec.slot);
+        if raw.is_empty() || (spec.cardinality == Cardinality::Genotype && !include_genotypes) {
+            return Ok(());
+        }
+        if spec.kind == FieldType::Char {
+            self.data.extend(raw.iter().copied().map(i32::from));
+            return Ok(());
+        }
+        if raw.len() % 4 != 0 || spec.width.is_some_and(|w| w != raw.len() / 4) {
+            return Err(invalid("Invalid GenomicsDB FORMAT vector size"));
+        }
+        let (null, missing) = match spec.kind {
+            FieldType::Float32 => (f32::MAX.to_bits() as i32, 0x7f80_0001),
+            FieldType::Int32 => (i32::MAX, MISSING),
+            _ => return Err(invalid("Unsupported GenomicsDB FORMAT vector type")),
+        };
+        if call.ints(spec.slot).all(|v| v == null) {
+            return Ok(());
+        }
+        match (spec.cardinality, reverse) {
+            (Cardinality::Genotype, Some(map)) => {
+                remap_data_based_on_genotype(raw, map, ploidy, max_genotypes, missing, &mut self.data);
+            }
+            (Cardinality::Allele | Cardinality::Alternate, Some(map)) => {
+                let offset = usize::from(spec.cardinality == Cardinality::Alternate);
+                for &src in &map[offset..] {
+                    let word = src.checked_sub(offset).and_then(|n| element(raw, n));
+                    self.data.push(word.unwrap_or(missing));
+                }
+            }
+            _ => self.data.extend(call.ints(spec.slot)),
+        }
+        Ok(())
+    }
 }
 
 // One workspace per active scan. The borrowed result is valid through the
@@ -319,6 +382,7 @@ fn remap_data_based_on_genotype(
     reverse: &[usize],
     ploidy: usize,
     max_genotypes: usize,
+    missing: i32,
     out: &mut Vec<i32>,
 ) {
     let Some(count) = genotype_count(reverse.len() - 1, ploidy).filter(|&n| n <= max_genotypes)
@@ -328,10 +392,10 @@ fn remap_data_based_on_genotype(
     out.reserve(count);
     match ploidy {
         // The upstream zero-ploidy remapper leaves the resized copy intact.
-        0 => out.push(element(pl, 0).unwrap_or(MISSING)),
+        0 => out.push(element(pl, 0).unwrap_or(missing)),
         1 => {
             for &index in reverse {
-                out.push(element(pl, index).unwrap_or(MISSING));
+                out.push(element(pl, index).unwrap_or(missing));
             }
         }
         2 => {
@@ -342,7 +406,7 @@ fn remap_data_based_on_genotype(
                         .checked_add(1)
                         .and_then(|n| hi.checked_mul(n))
                         .and_then(|n| (n / 2).checked_add(a.min(b)));
-                    out.push(index.and_then(|k| element(pl, k)).unwrap_or(MISSING));
+                    out.push(index.and_then(|k| element(pl, k)).unwrap_or(missing));
                 }
             }
         }
@@ -357,7 +421,7 @@ fn remap_data_based_on_genotype(
                 let index = source.iter().enumerate().try_fold(0usize, |sum, (i, &a)| {
                     sum.checked_add(choose(a.checked_add(i)?, i + 1)?)
                 });
-                out.push(index.and_then(|k| element(pl, k)).unwrap_or(MISSING));
+                out.push(index.and_then(|k| element(pl, k)).unwrap_or(missing));
                 let mut i = 0;
                 while i + 1 < ploidy && gt[i] == gt[i + 1] {
                     i += 1;
@@ -377,7 +441,7 @@ pub fn merge(
     max_genotypes: usize,
 ) -> io::Result<Merged> {
     let mut scratch = MergeScratch::default();
-    merge_with_fields(calls, pos, base, max_alt, max_genotypes, &[], &mut scratch)?;
+    merge_with_fields(calls, pos, base, max_alt, max_genotypes, &[], &[], &mut scratch)?;
     Ok(scratch.merged)
 }
 
@@ -388,10 +452,27 @@ pub(crate) fn merge_with_fields<'a>(
     max_alt: usize,
     max_genotypes: usize,
     extra: &[InfoField],
+    format_extra: &[FormatField],
     scratch: &'a mut MergeScratch,
-) -> io::Result<&'a Merged> {
+) -> io::Result<&'a mut Merged> {
     let MergeScratch { merged, forward, ends, reverse, non_ref } = scratch;
-    let Merged { reference, alternates, samples, additional_info } = merged;
+    let Merged { reference, alternates, samples, additional_info, formats } = merged;
+    // Scratch and schema both live for the duration of a single scan.
+    if formats.is_empty() && !format_extra.is_empty() {
+        formats.extend(format_extra.iter().map(|field| FormatColumn {
+            field: field.clone(),
+            width: 0,
+            data: Vec::new(),
+            ends: Vec::with_capacity(calls.len() + 1),
+        }));
+        formats.sort_by(|a, b| a.field.name.cmp(&b.field.name));
+    }
+    for col in formats.iter_mut() {
+        col.width = 0;
+        col.data.clear();
+        col.ends.clear();
+        col.ends.push(0);
+    }
     merge_reference_allele(calls, pos, reference)?;
     if alternates.last().is_some_and(|a| a.as_slice() == NON_REF) {
         *non_ref = alternates.pop();
@@ -435,6 +516,9 @@ pub(crate) fn merge_with_fields<'a>(
         sample.ad.clear();
         sample.pl.clear();
         let Some(call) = call else {
+            for col in formats.iter_mut() {
+                col.ends.push(col.data.len());
+            }
             continue;
         };
         let gt = vector(call, GT)?;
@@ -448,7 +532,7 @@ pub(crate) fn merge_with_fields<'a>(
         // The same LUT remaps AD, PL and multi-dimensional Number=R
         // annotations. Fill a fallback only when an input lacks a given ALT.
         let have_info = !extra.is_empty() && !spanning(call, pos);
-        if have_info || (!reference_block && (!ad.is_empty() || !pl.is_empty())) {
+        if have_info || (!reference_block && (!ad.is_empty() || !pl.is_empty() || !formats.is_empty())) {
             reverse.fill(UNMAPPED);
             for (source, &target) in map.iter().enumerate() {
                 match target {
@@ -488,9 +572,22 @@ pub(crate) fn merge_with_fields<'a>(
                     reverse,
                     sample.gt.len().div_ceil(2),
                     max_genotypes,
+                    MISSING,
                     &mut sample.pl,
                 );
             }
+        }
+        for col in formats.iter_mut() {
+            let start = col.data.len();
+            col.append(
+                call,
+                (!reference_block).then_some(reverse.as_slice()),
+                sample.gt.len().div_ceil(2),
+                last <= max_alt,
+                max_genotypes,
+            )?;
+            col.width = col.width.max(col.data.len() - start);
+            col.ends.push(col.data.len());
         }
         // BroadCombinedGVCFOperator::handle_FORMAT_fields resets GT after
         // remapping. Missing or suppressed PL must not trigger this rule.

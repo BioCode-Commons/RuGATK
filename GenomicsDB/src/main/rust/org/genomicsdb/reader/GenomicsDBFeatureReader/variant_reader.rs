@@ -98,7 +98,11 @@ impl Cursor {
         loop {
             if let Some(current) = &mut self.current {
                 if let Some(row) = current.next() {
-                    let result = if self.produce_gt { row } else { row.and_then(no_call_genotypes) };
+                    let result = if self.bcf && !self.produce_gt {
+                        row.and_then(no_call_genotypes)
+                    } else {
+                        row
+                    };
                     if result.is_err() { self.close(); }
                     return Some(result);
                 }
@@ -106,8 +110,10 @@ impl Cursor {
                 self.current = None;
             }
             let plan = self.plans.next()?;
-            let stream = GenomicsDBQueryStream::open(&plan.config,
-                Some((&plan.contig, plan.start, plan.end)), self.bcf)
+            // VCF must keep the raw sample column order through the lazy
+            // decoder. The BCF codec instead returns decoded genotypes.
+            let stream = GenomicsDBQueryStream::open_with_gt(&plan.config,
+                Some((&plan.contig, plan.start, plan.end)), self.bcf, self.produce_gt || self.bcf)
                 .and_then(|stream| VCFIteratorBuilder::new().open(stream));
             match stream {
                 Ok(current) => self.current = Some(current),

@@ -15,6 +15,25 @@ pub(crate) struct InfoField {
     pub slot: usize,
     pub kind: Combine,
 }
+
+// Retain the VCF cardinality as well as the physical array width. A, R
+// and G all have variable storage, but need different query projections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cardinality {
+    Alternate,
+    Allele,
+    Genotype,
+    Unmapped,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct FormatField {
+    pub name: std::sync::Arc<str>,
+    pub slot: usize,
+    pub kind: FieldType,
+    pub width: Option<usize>,
+    pub cardinality: Cardinality,
+}
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Combine {
     Sum,
@@ -47,6 +66,7 @@ pub(crate) struct QueryFields {
     shapes: HashMap<String, (FieldType, Option<usize>)>,
     slots: Vec<String>,
     pub extra: Vec<InfoField>,
+    pub format_extra: Vec<FormatField>,
 }
 
 fn invalid(message: impl ToString) -> io::Error {
@@ -63,7 +83,9 @@ impl QueryFields {
     // The compact reader may skip only fixed-width floating-point nulls.
     // Unknown and variable-width layouts keep the full encoding.
     pub(super) fn nullable_float_slots(&self) -> Option<Vec<usize>> {
-        if self.extra.iter().any(|f| !matches!(f.kind, Combine::FloatSum)) {
+        if !self.format_extra.is_empty()
+            || self.extra.iter().any(|f| !matches!(f.kind, Combine::FloatSum))
+        {
             return None;
         }
         let mut slots = Vec::new();
@@ -91,6 +113,7 @@ impl QueryFields {
         let mut slots = canonical.attributes().to_vec();
         slots.extend(OPTIONAL_MEDIANS.map(str::to_owned));
         let mut extra = Vec::new();
+        let mut format_extra = Vec::new();
         for spec in fields {
             let name = spec["name"]
                 .as_str()
@@ -159,7 +182,7 @@ impl QueryFields {
             }
             let shape = if dimensions.len() == 1 {
                 let width = match length {
-                    "A" | "R" | "G" | "PP" | "var" => None,
+                    "A" | "R" | "G" | "PP" | "var" | "VAR" => None,
                     _ => Some(
                         length
                             .parse::<usize>()
@@ -185,7 +208,35 @@ impl QueryFields {
                     "PGT" | "PID" => (Char, "var"),
                     "SB" => (Int32, "4"),
                     "DP" | "DP_FORMAT" | "GQ" | "MIN_DP" | "PS" => (Int32, "1"),
-                    _ => return Err(unsupported(name)),
+                    _ => {
+                        if dimensions.len() != 1
+                            || !operation.is_empty()
+                            || length == "PP"
+                            || (ty == Char && !matches!(length, "var" | "VAR"))
+                            || shape.1.is_some_and(|n| n > 1 << 16)
+                            || spec["disable_remap_missing_with_non_ref"] == true
+                            || spec.get("vcf_name").is_some()
+                            || slots.contains(&physical)
+                            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
+                        {
+                            return Err(unsupported(name));
+                        }
+                        let cardinality = match length {
+                            "A" => Cardinality::Alternate,
+                            "R" => Cardinality::Allele,
+                            "G" => Cardinality::Genotype,
+                            _ => Cardinality::Unmapped,
+                        };
+                        format_extra.push(FormatField {
+                            name: name.into(),
+                            slot: slots.len(),
+                            kind: ty,
+                            width: shape.1,
+                            cardinality,
+                        });
+                        slots.push(physical.clone());
+                        (ty, length)
+                    }
                 };
                 if dimensions.len() != 1 || (ty, length) != expected {
                     return Err(unsupported(name));
@@ -249,6 +300,15 @@ impl QueryFields {
                 && matches!(
                     name,
                     "AC" | "AF"
+                        | "ALLELE_ID"
+                        | "EVENT"
+                        | "EVENTTYPE"
+                        | "FractionInformativeReads"
+                        | "JIDS"
+                        | "RPA"
+                        | "RU"
+                        | "SoftClipRatio"
+                        | "TargetedCaller"
                         | "AN"
                         | "FS"
                         | "HaplotypeScore"
@@ -322,6 +382,7 @@ impl QueryFields {
             shapes,
             slots,
             extra,
+            format_extra,
         })
     }
 
@@ -359,6 +420,8 @@ pub(crate) struct ImportLayout {
     pub filters: HashMap<Vec<u8>, i32>,
     pub format: Vec<usize>,
     pub allowed_format: u16,
+    pub format_extra: Vec<FormatField>,
+    pub format_indices: HashMap<Vec<u8>, usize>,
 }
 
 pub(crate) struct ImportField {
@@ -383,6 +446,8 @@ impl ImportLayout {
             filters: HashMap::new(),
             format: Vec::new(),
             allowed_format: 0,
+            format_extra: Vec::new(),
+            format_indices: HashMap::new(),
         };
         let mut info = Vec::new();
         let mut format = Vec::new();
@@ -457,12 +522,18 @@ impl ImportLayout {
                 length,
             };
             if class("FORMAT") {
-                let index = format_names
-                    .iter()
-                    .position(|&n| n == name)
-                    .ok_or_else(|| unsupported(name))?;
-                layout.format.push(index);
-                layout.allowed_format |= 1 << index;
+                if let Some(index) = format_names.iter().position(|&n| n == name) {
+                    layout.format.push(index);
+                    layout.allowed_format |= 1 << index;
+                } else {
+                    let index = layout.format_extra.len();
+                    let spec = projection.format_extra.get(index)
+                        .filter(|f| &*f.name == name)
+                        .ok_or_else(|| unsupported(name))?;
+                    layout.format_extra.push(spec.clone());
+                    layout.format_indices.insert(name.as_bytes().to_vec(), index);
+                    layout.format.push(format_names.len() + index);
+                }
                 format.push(field);
             }
             if class("INFO") {
@@ -472,7 +543,7 @@ impl ImportLayout {
                 let missing = match kind {
                     FieldType::Int32 => i32::MAX.to_le_bytes().repeat(length.unwrap_or(0)),
                     FieldType::Float32 => f32::MAX.to_le_bytes().repeat(length.unwrap_or(0)),
-                    FieldType::Char if matrix.is_some() => Vec::new(),
+                    FieldType::Char if length.is_none() => Vec::new(),
                     // TileDB's null sentinel for one signed char.
                     FieldType::Char if spec["type"][0] == "Flag" => vec![i8::MAX as u8],
                     _ => return Err(unsupported(name)),

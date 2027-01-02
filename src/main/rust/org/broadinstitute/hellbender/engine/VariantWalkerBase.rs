@@ -559,8 +559,15 @@ impl<R: DrivingInput> VariantWalkerBase<R> {
                 .ok_or_else(|| user("You must provide a reference if you want to load from GenomicsDB"))?;
             let reference = reference.toPath().map_err(user)?.to_str()
                 .ok_or_else(|| user("Non-UTF-8 reference path"))?;
+            let mut db = crate::genomicsdb_options::GenomicsDBArgumentCollection::default();
+            db.useBCFCodec = enabled(args, "genomicsdb-use-bcf-codec", false);
+            db.callGenotypes = enabled(args, "call-genotypes", false);
+            if let Some(raw) = args.get("genomicsdb-max-alternate-alleles") {
+                db.maxDiploidAltAllelesThatCanBeGenotyped =
+                    crate::apply_bqsr_unique_arguments::integer("genomicsdb-max-alternate-alleles", raw)?;
+            }
             let options = crate::genomicsdb_options::GenomicsDBOptions::withArguments(
-                Some(reference), Default::default(),
+                Some(reference), db,
             )?;
             crate::feature_data_source_native::getGenomicsDBVariantReader(
                 std::path::Path::new(workspace), options,

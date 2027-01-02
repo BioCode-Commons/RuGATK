@@ -179,6 +179,8 @@ impl<'a, E: AssemblyRegionEvaluator<F>, F, R: Borrow<SAMRecord> + Clone + 'a>
                 );
                 ctx.setActivityScore(state.getOriginalActiveProb());
                 data.push_back(Rc::new(ctx));
+            } else {
+                self.locusIterator.recyclePileup(pileup);
             }
             self.activityProfile.add(state)?;
             if after {

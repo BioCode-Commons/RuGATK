@@ -28,6 +28,14 @@ impl GenomicsDBQueryStream {
         interval: Option<(&str, i64, i64)>,
         bcf: bool,
     ) -> io::Result<Self> {
+        Self::open_with_gt(config, interval, bcf, true)
+    }
+    pub(crate) fn open_with_gt(
+        config: &ExportConfiguration,
+        interval: Option<(&str, i64, i64)>,
+        bcf: bool,
+        produce_gt: bool,
+    ) -> io::Result<Self> {
         let contig = interval
             .map(|v| v.0)
             .or_else(|| config.array_name.split_once('$').map(|s| s.0))
@@ -65,7 +73,7 @@ impl GenomicsDBQueryStream {
                     send.send(std::mem::take(b))
                         .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
                 };
-                config.visit_encoded(&meta, &contig, start, end, false, encoder, |row| {
+                config.visit_encoded_with_gt(&meta, &contig, start, end, false, encoder, produce_gt, |row| {
                     let (Record::Vcf(line) | Record::Bcf(line)) = row else {
                         return Err(io::Error::other("Unexpected compact record"));
                     };

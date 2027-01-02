@@ -44,15 +44,17 @@ pub(crate) struct ReadPileup {
 }
 
 impl ReadPileup {
+    #[inline]
     fn countBase(&mut self, base: u8, mapQual: i32, f1r2: bool, threshold: i32) {
         self.addMappingQuality(mapQual, threshold);
         let idx = simpleBaseToBaseIndex(base);
         if idx >= 0 {
             let i = idx as usize;
             self.counts[i] = self.counts[i].wrapping_add(1);
-            if f1r2 && Nucleotide::decode(base) == Nucleotide::STANDARD_BASES[i] {
-                self.f1r2[i] = self.f1r2[i].wrapping_add(1);
-            }
+            // Only '*' has a simple index (A) but decodes to a different
+            // nucleotide (X). It contributes to depth, never to orientation.
+            let oriented = i32::from(f1r2 && base != b'*');
+            self.f1r2[i] = self.f1r2[i].wrapping_add(oriented);
         }
     }
 

@@ -22,7 +22,7 @@ pub(crate) struct LocusIteratorByState<'a> {
     validateSamples: bool,
     readGroups: Option<HashMap<String, (usize, usize)>>,
     intervals: Option<HashMap<&'a str, Vec<(i32, i32)>>>,
-    pending: BTreeMap<i32, Vec<PileupElement>>,
+    pending: [BTreeMap<i32, Vec<PileupElement>>; 2],
     recycled: Option<Vec<Vec<PileupElement>>>,
     reference: Option<ReferenceContext>,
     contig: String,
@@ -36,6 +36,51 @@ pub(crate) struct LocusIteratorByState<'a> {
     activityReads: bool,
     downsampling: bool,
     maxLength: Option<i32>,
+}
+
+// Fields shared by every aligned position of a read. Keep the element
+// constructor in the insertion loop so the result can go straight into
+// the destination vector.
+struct PileupSource<'r> {
+    bases: &'r [u8],
+    quals: &'r [u8],
+    sample: usize,
+    reverse: bool,
+    mappingQuality: u8,
+    fragmentLength: i32,
+    details: Option<Rc<ReadDetails>>,
+}
+
+impl PileupSource<'_> {
+    #[cold]
+    fn bounds(index: i32, len: usize) -> Failure {
+        Failure(3, format!(
+            "java.lang.ArrayIndexOutOfBoundsException: Index {index} out of bounds for length {len}"
+        ))
+    }
+
+    #[inline(always)]
+    fn element(&self, offset: i32, pos: i32, locus: i32, deletion: bool) -> HtsResult<PileupElement> {
+        let (i, base, quality) = if deletion {
+            (offset - 1, b'D', 16)
+        } else {
+            let i = offset + (locus - pos);
+            let base = *self.bases.get(i as usize).ok_or_else(|| Self::bounds(i, self.bases.len()))?;
+            let quality = *self.quals.get(i as usize).ok_or_else(|| Self::bounds(i, self.quals.len()))?;
+            (i, base, quality)
+        };
+        Ok(PileupElement {
+            sample: self.sample,
+            base,
+            quality,
+            deletion,
+            reverse: self.reverse,
+            mappingQuality: self.mappingQuality,
+            offset: i,
+            fragmentLength: self.fragmentLength,
+            read: self.details.clone(),
+        })
+    }
 }
 
 impl<'a> LocusIteratorByState<'a> {
@@ -81,7 +126,7 @@ impl<'a> LocusIteratorByState<'a> {
             activityReads: false,
             downsampling: false,
             maxLength,
-            pending: BTreeMap::new(),
+            pending: Default::default(),
             recycled: None,
             contig: String::new(),
             previous: None,
@@ -114,8 +159,47 @@ impl<'a> LocusIteratorByState<'a> {
         self.recycled = enabled.then(Vec::new);
     }
 
+    pub(crate) fn recyclePileup(&mut self, mut elements: Vec<PileupElement>) {
+        if let Some(pool) = &mut self.recycled {
+            if (1..=256).contains(&elements.capacity()) && pool.len() < 64 {
+                elements.clear();
+                pool.push(elements);
+            }
+        }
+    }
+
     pub(crate) fn setIncludeNs(&mut self, enabled: bool) {
         self.includeNs = enabled;
+    }
+
+    fn separateSamples(&self) -> bool {
+        self.activityReads && !self.includeNs && self.samples.len() == 2
+    }
+
+    // The JDK sample order is fixed at construction. Append reads in encounter
+    // order within each sample and merge only loci present in both streams.
+    fn takeBefore(&mut self, start: i64) -> Option<(i32, Vec<PileupElement>)> {
+        let [first, second] = &mut self.pending;
+        let a = first.first_key_value().map(|(&p, _)| p);
+        let b = second.first_key_value().map(|(&p, _)| p);
+        let pos = match (a, b) {
+            (Some(x), Some(y)) => x.min(y),
+            (Some(x), None) | (None, Some(x)) => x,
+            (None, None) => return None,
+        };
+        if i64::from(pos) >= start {
+            return None;
+        }
+        if a != Some(pos) {
+            return second.pop_first();
+        }
+        let (_, mut rows) = first.pop_first()?;
+        if b == Some(pos) {
+            let (_, mut tail) = second.pop_first()?;
+            rows.append(&mut tail);
+            self.recyclePileup(tail);
+        }
+        Some((pos, rows))
     }
 
     fn flushBefore(
@@ -123,19 +207,12 @@ impl<'a> LocusIteratorByState<'a> {
         start: i64,
         emit: &mut impl FnMut(LocusWalkerContext) -> HtsResult<()>,
     ) -> HtsResult<()> {
-        while self
-            .pending
-            .first_key_value()
-            .is_some_and(|(&p, _)| i64::from(p) < start)
-        {
-            let Some((pos, mut elements)) = self.pending.pop_first() else {
-                break;
-            };
+        while let Some((pos, mut elements)) = self.takeBefore(start) {
             if self.includeNs {
                 if let Some(spans) = self.skips.remove(&pos) {
                     for (until, element) in spans {
                         if pos < until {
-                            self.pending.entry(pos + 1).or_default();
+                            self.pending[0].entry(pos + 1).or_default();
                             self.skips.entry(pos + 1).or_default().push((until, element.clone()));
                         }
                         elements.push(element);
@@ -153,7 +230,7 @@ impl<'a> LocusIteratorByState<'a> {
                     continue;
                 }
             }
-            if self.samples.len() > 1 {
+            if self.samples.len() > 1 && !self.separateSamples() {
                 elements.sort_by_key(|p| p.sample);
             }
             if let Some(gaps) = &mut self.emptyLoci {
@@ -171,16 +248,9 @@ impl<'a> LocusIteratorByState<'a> {
                 start: pos,
                 reference,
                 referenceReader: self.reference.as_mut(),
-                elements: &elements,
+                elements: Some(&mut elements),
             })?;
-            if let Some(pool) = &mut self.recycled {
-                // Reuse only empty vectors of bounded size. Never retain reads
-                // or reserve memory in proportion to the length of a contig.
-                if elements.capacity() <= 256 && pool.len() < 64 {
-                    elements.clear();
-                    pool.push(elements);
-                }
-            }
+            self.recyclePileup(elements);
         }
         Ok(())
     }
@@ -326,12 +396,33 @@ impl<'a> LocusIteratorByState<'a> {
         });
         let reverse = read.getFlags() & 0x10 != 0;
         let boundary = getAdaptorBoundary(read)?;
+        let source = PileupSource {
+            bases: &bases,
+            quals: &quals,
+            sample,
+            reverse,
+            mappingQuality: read.getMappingQuality() as u8,
+            fragmentLength: read.getInferredInsertSize(),
+            details,
+        };
+        // The adapter test is inclusive on one side of the boundary.
+        // Testing the boundary itself keeps ReadUtils' signed-length and
+        // missing-boundary rules. A clipped read can have no positions.
+        let (firstKept, lastKept) = if !isBaseInsideAdaptor(read, boundary, boundary) {
+            (i32::MIN, i32::MAX)
+        } else if reverse {
+            boundary.checked_add(1).map_or((1, 0), |lo| (lo, i32::MAX))
+        } else {
+            boundary.checked_sub(1).map_or((1, 0), |hi| (i32::MIN, hi))
+        };
         let full = [(1, i32::MAX)];
         let ranges = match &self.intervals {
             Some(byContig) => byContig.get(name).map(Vec::as_slice).unwrap_or_default(),
             None => &full[..],
         };
         let mut region = ranges.partition_point(|&(_, end)| end < start);
+        let stream = if self.separateSamples() { sample } else { 0 };
+        let pending = &mut self.pending[stream];
         let (mut pos, mut offset) = (start, 0i32);
         for element in read
             .getCigar()
@@ -374,9 +465,9 @@ impl<'a> LocusIteratorByState<'a> {
                                     sample, base, quality, reverse, deletion: false, offset: i,
                                     mappingQuality: read.getMappingQuality() as u8,
                                     fragmentLength: read.getInferredInsertSize(),
-                                    read: details.clone(),
+                                    read: source.details.clone(),
                                 };
-                                self.pending.entry(lo).or_default();
+                                pending.entry(lo).or_default();
                                 self.skips.entry(lo).or_default().push((hi, element));
                             }
                             if to > last {
@@ -385,54 +476,20 @@ impl<'a> LocusIteratorByState<'a> {
                             region += 1;
                             continue;
                         }
-                        let make = |locus: i32| -> HtsResult<PileupElement> {
-                            let i = if deletion {
-                                offset - 1
-                            } else {
-                                offset + (locus - pos)
-                            };
-                            let bounds = |len: usize| {
-                                Failure(3,format!(
-                                "java.lang.ArrayIndexOutOfBoundsException: Index {i} out of bounds for length {len}"))
-                            };
-                            let (base, quality) = if deletion {
-                                (b'D', 16)
-                            } else {
-                                (
-                                    *bases.get(i as usize).ok_or_else(|| bounds(bases.len()))?,
-                                    *quals.get(i as usize).ok_or_else(|| bounds(quals.len()))?,
-                                )
-                            };
-                            Ok(PileupElement {
-                                sample,
-                                base,
-                                quality,
-                                deletion,
-                                reverse,
-                                mappingQuality: read.getMappingQuality() as u8,
-                                offset: i,
-                                fragmentLength: read.getInferredInsertSize(),
-                                read: details.clone(),
-                            })
-                        };
-                        let mut loci = pos.max(from)..=last.min(to);
+                        let mut loci = pos.max(from).max(firstKept)..=last.min(to).min(lastKept);
                         if self.recycled.is_some() && !loci.is_empty() {
                             // An aligned run usually overlaps a populated prefix.
                             // Seek once, stopping at the first gap. The sparse
-                            // suffix uses ordinary lookups, including skipped
-                            // adaptor bases and spliced alignments.
-                            for (&locus, pileup) in self.pending.range_mut(loci.clone()) {
+                            // suffix uses ordinary lookups.
+                            for (&locus, pileup) in pending.range_mut(loci.clone()) {
                                 if *loci.start() != locus { break; }
                                 loci.next();
-                                if !isBaseInsideAdaptor(read, boundary, locus) {
-                                    pileup.push(make(locus)?);
-                                }
+                                pileup.push(source.element(offset, pos, locus, deletion)?);
                             }
                         }
                         for locus in loci {
-                            if isBaseInsideAdaptor(read, boundary, locus) { continue; }
-                            let element = make(locus)?;
-                            self.pending.entry(locus).or_insert_with(|| {
+                            let element = source.element(offset, pos, locus, deletion)?;
+                            pending.entry(locus).or_insert_with(|| {
                                 self.recycled.as_mut().and_then(Vec::pop).unwrap_or_default()
                             }).push(element);
                         }

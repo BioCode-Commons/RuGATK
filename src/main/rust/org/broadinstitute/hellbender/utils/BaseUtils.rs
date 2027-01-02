@@ -29,6 +29,7 @@ pub fn isNBase(base: u8) -> bool {
 }
 
 /// The wildcard has the same index as A in the upstream simple base map.
+#[inline]
 pub fn simpleBaseToBaseIndex(base: u8) -> i32 {
     match base.to_ascii_uppercase() {
         b'A' | b'*' => Base::A as i32,

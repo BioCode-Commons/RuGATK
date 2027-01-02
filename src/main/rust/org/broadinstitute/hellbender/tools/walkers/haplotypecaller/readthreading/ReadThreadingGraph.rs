@@ -5,7 +5,7 @@ use crate::{
     abstract_read_threading_graph::SequenceForKmers,
     base_graph::BaseGraph,
     failure::{Failure, HtsResult},
-    kmer::Kmer,
+    kmer::{byteHash, Kmer},
     multi_de_bruijn_vertex::MultiDeBruijnVertex,
     seq_vertex::SeqVertex,
 };
@@ -120,9 +120,46 @@ impl ReadThreadingGraph {
     pub fn determineNonUniqueKmers(seq: &SequenceForKmers, kmerSize: i32) -> HtsResult<Vec<Kmer>> {
         // The upstream loop begins at zero even if a low-quality prefix was skipped by addRead.
         // Iteration order comes exclusively from the scan, never from the hash table.
+        let last = seq.stop.wrapping_sub(kmerSize);
+        if kmerSize > 0 && (0..256).contains(&last) && seq.stop as usize <= seq.sequence.len() {
+            // At most 256 windows in 512 slots. Store offsets, comparing
+            // the actual bytes on collision. Only repeats escape the scan.
+            let mut slots = [0u16; 512];
+            let mut out = Vec::new();
+            let bases = &seq.sequence[..seq.stop as usize];
+            let len = kmerSize as usize;
+            let factor = 31i32.wrapping_pow(kmerSize as u32);
+            let mut hash = byteHash(&bases[..len], 0);
+            for (i, window) in bases.windows(len).enumerate() {
+                if i != 0 {
+                    // Java byteHash uses signed bytes and wraps at 32 bits.
+                    let old = bases[i - 1] as i8 as i32;
+                    hash = hash.wrapping_mul(31)
+                        .wrapping_sub(old.wrapping_mul(factor))
+                        .wrapping_add(window[len - 1] as i8 as i32);
+                }
+                let mut slot = ((hash as u32).wrapping_mul(0x9e37_79b9) >> 23) as usize;
+                loop {
+                    let entry = slots[slot];
+                    if entry == 0 {
+                        slots[slot] = (i + 1) as u16;
+                        break;
+                    }
+                    let start = usize::from(entry) - 1;
+                    if window == &bases[start..start + len] {
+                        out.push(Kmer::new(seq.sequence.clone(), i as i32, kmerSize)?);
+                        break;
+                    }
+                    slot = (slot + 1) & 511;
+                }
+            }
+            return Ok(out);
+        }
+        // Preserve constructor checks for invalid ranges and use the
+        // unbounded set for long reads and reference sequences.
         let mut seen = HashSet::new();
         let mut out = vec![];
-        for i in 0..=seq.stop.wrapping_sub(kmerSize) {
+        for i in 0..=last {
             let k = Kmer::new(seq.sequence.clone(), i, kmerSize)?;
             if !seen.insert(k.clone()) {
                 out.push(k);

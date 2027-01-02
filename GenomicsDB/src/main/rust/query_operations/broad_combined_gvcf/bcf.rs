@@ -5,6 +5,7 @@ use super::{
     MIN_DP, MISSING, PGT, PID, PL, PS, RAW_MQ_AND_DP, SB, VECTOR_END,
 };
 use super::{CombinedValue, CORE_FIELDS};
+use crate::genomicsdb::variant_array_schema::FieldType;
 use std::collections::HashMap;
 use std::io::{self, ErrorKind};
 
@@ -116,6 +117,7 @@ pub struct BcfWriter {
     samples: usize,
     keys: [Option<i32>; CORE_FIELDS],
     additional_keys: HashMap<String, i32>,
+    format_keys: HashMap<String, i32>,
     info: Info,
     integers: Vec<i32>,
 }
@@ -133,6 +135,7 @@ impl BcfWriter {
         let mut ids = HashMap::from([("PASS", 0i32)]);
         let mut keys = [None; CORE_FIELDS];
         let mut additional_keys = HashMap::new();
+        let mut format_keys = HashMap::new();
         let mut rid = None;
         let mut contigs = 0usize;
         let mut samples = 0;
@@ -186,6 +189,8 @@ impl BcfWriter {
                 keys[field] = Some(index);
             } else if kind == "INFO" {
                 additional_keys.insert(id.to_owned(), index);
+            } else if kind == "FORMAT" {
+                format_keys.insert(id.to_owned(), index);
             }
         }
         if samples == 0 || samples > 0x00ff_ffff {
@@ -206,6 +211,7 @@ impl BcfWriter {
             samples,
             keys,
             additional_keys,
+            format_keys,
             info: Info::default(),
             integers: Vec::new(),
         })
@@ -447,6 +453,56 @@ impl BcfWriter {
                 ints.resize(limit, MISSING);
             }
             enc_vint(out, width, ints)?;
+        }
+        for col in merged.formats.iter().filter(|c| c.width > 0) {
+            let key = self.format_keys.get(&*col.field.name)
+                .ok_or_else(|| invalid("Missing BCF FORMAT declaration"))?;
+            let width = col.width;
+            let total = width.checked_mul(self.samples)
+                .filter(|&n| n <= i32::MAX as usize)
+                .ok_or_else(|| invalid("GenomicsDB BCF FORMAT field too large"))?;
+            enc_int1(out, *key);
+            count += 1;
+            if count > u8::MAX as u32 {
+                return Err(invalid("Too many BCF FORMAT fields"));
+            }
+            match col.field.kind {
+                FieldType::Int32 => {
+                    let ints = &mut self.integers;
+                    ints.clear();
+                    ints.try_reserve(total).map_err(io::Error::other)?;
+                    for row in 0..self.samples {
+                        let end = ints.len() + width;
+                        ints.extend_from_slice(col.row(row));
+                        ints.resize(end, MISSING);
+                    }
+                    enc_vint(out, width, ints)?;
+                }
+                FieldType::Float32 => {
+                    enc_size(out, width, FLOAT)?;
+                    out.try_reserve(total.checked_mul(4).ok_or_else(|| invalid("BCF float overflow"))?)
+                        .map_err(io::Error::other)?;
+                    for row in 0..self.samples {
+                        let values = col.row(row);
+                        for v in values {
+                            out.extend_from_slice(&v.to_le_bytes());
+                        }
+                        for _ in values.len()..width {
+                            out.extend_from_slice(&MISSING_FLOAT.to_le_bytes());
+                        }
+                    }
+                }
+                FieldType::Char => {
+                    enc_size(out, width, CHAR)?;
+                    out.try_reserve(total).map_err(io::Error::other)?;
+                    for row in 0..self.samples {
+                        let values = col.row(row);
+                        out.extend(values.iter().map(|&v| v as u8));
+                        out.resize(out.len() + width - values.len(), 0);
+                    }
+                }
+                _ => return Err(invalid("Unsupported BCF FORMAT storage type")),
+            }
         }
         Ok(count)
     }

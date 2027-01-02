@@ -31,6 +31,18 @@ pub(super) mod double {
     pub(crate) const LANES: usize = 8;
 }
 
+// Boundary state of the first stream at one column of one read stripe.
+// Only equal-length inputs with identical masks up to that column may
+// share it. The two terminal sums must remain separate until the end.
+#[derive(Clone, Copy)]
+pub(super) struct Checkpoint<R> {
+    pub(super) left: [R; 3],
+    pub(super) diag: [R; 3],
+    pub(super) hap: std::arch::x86_64::__m512i,
+    pub(super) sum_m: R,
+    pub(super) sum_x: R,
+}
+
 macro_rules! pack {
     (single, $f:ident, $x:ident) => {
         $f(
@@ -44,34 +56,13 @@ macro_rules! pack {
 }
 macro_rules! stripes {
     ($name:ident) => {
+        // These lanes depend only on the read. Prepare them on first use in
+        // each precision and reuse them across all haplotypes of that read.
         #[target_feature(enable = "avx512f")]
-        pub(super) fn computeAVX512<const W: usize>(
-            &mut self,
-            h: [&[u8]; W],
-            shared: usize,
-        ) -> [T; W] {
+        fn packPrior(&mut self) {
             use super::avx512::$name::*;
-            use std::arch::x86_64::{_mm512_setzero_si512, _CMP_NLT_UQ};
-            const SHIFT: i32 = (LANES - 1) as i32;
-            let minimum = splat(T::MIN_POSITIVE);
-            macro_rules! flush {
-                ($v:expr) => {{
-                    let v = $v;
-                    keep(compare::<_CMP_NLT_UQ>(v, minimum), v)
-                }};
-            }
-            let z = zero();
-            // W is two for adjacent haplotypes, one for the remainder or a
-            // double-precision retry. The shorter suffix stops independently.
-            let max = h.iter().map(|s| s.len()).max().unwrap();
-            let init = h.map(|row| splat(INITIAL_CONSTANT / row.len() as T));
-            if self.stripe.len() < (max + LANES) * W {
-                self.stripe.resize((max + LANES) * W, [z; 3]);
-            }
-            let n = self.prior.len();
-            for (index, chunk) in self.prior.chunks(LANES).enumerate() {
-                let active = chunk.len();
-                let last = index * LANES + active == n;
+            self.packed.reserve(self.prior.len().div_ceil(LANES));
+            for chunk in self.prior.chunks(LANES) {
                 let mut values = [[0.0 as T; LANES]; 7];
                 let mut bases = [0 as Int; LANES];
                 for (j, t) in chunk.iter().enumerate() {
@@ -84,14 +75,65 @@ macro_rules! stripes {
                     values[6][j] = t.values[1];
                     bases[j] = Int::from(t.base);
                 }
-                let [mm, toMatch, ins, del, gap, non, yes] = values.map(|v| pack!($name, load, v));
-                let read = pack!($name, load_int, bases);
+                self.packed.push((
+                    values.map(|v| pack!($name, load, v)),
+                    pack!($name, load_int, bases),
+                ));
+            }
+        }
+
+        #[target_feature(enable = "avx512f")]
+        pub(super) fn computeAVX512<const W: usize>(
+            &mut self,
+            h: [&[u8]; W],
+            prefix: PairPrefix,
+        ) -> [T; W] {
+            use super::avx512::$name::*;
+            use std::arch::x86_64::{_mm512_setzero_si512, _CMP_NLT_UQ};
+            const SHIFT: i32 = (LANES - 1) as i32;
+            let minimum = splat(T::MIN_POSITIVE);
+            macro_rules! flush {
+                ($v:expr) => {{
+                    let v = $v;
+                    keep(compare::<_CMP_NLT_UQ>(v, minimum), v)
+                }};
+            }
+            let z = zero();
+            let shared = prefix.common;
+            debug_assert!(prefix.save == 0 || prefix.resume < prefix.save);
+            debug_assert!(prefix.save.max(prefix.resume) <= shared);
+            // W is two for adjacent haplotypes, one for the remainder or a
+            // double-precision retry. The shorter suffix stops independently.
+            let max = h.iter().map(|s| s.len()).max().unwrap();
+            let init = h.map(|row| splat(INITIAL_CONSTANT / row.len() as T));
+            if self.stripe.len() < (max + LANES) * W {
+                self.stripe.resize((max + LANES) * W, [z; 3]);
+            }
+            let n = self.prior.len();
+            if self.packed.is_empty() {
+                self.packPrior();
+            }
+            if prefix.save != 0 && prefix.resume == 0 {
+                self.checkpoints.clear();
+                self.checkpoints.reserve(self.packed.len());
+            }
+            for (index, &(values, read)) in self.packed.iter().enumerate() {
+                let active = (n - index * LANES).min(LANES);
+                let last = index * LANES + active == n;
+                let [mm, toMatch, ins, del, gap, non, yes] = values;
 
                 let mut hap = [_mm512_setzero_si512(); W];
                 let (mut sumM, mut sumX) = ([z; W], [z; W]);
                 let mut left = [[z; 3]; W];
                 let mut diag = [[z; 3]; W];
-                if index == 0 {
+                if prefix.resume != 0 {
+                    let cp = self.checkpoints[index];
+                    left[0] = cp.left;
+                    diag[0] = cp.diag;
+                    hap[0] = cp.hap;
+                    sumM[0] = cp.sum_m;
+                    sumX[0] = cp.sum_x;
+                } else if index == 0 {
                     for k in 0..W {
                         diag[k][2] = keep(1, init[k]);
                     }
@@ -134,7 +176,29 @@ macro_rules! stripes {
                         }
                     }};
                 }
-                for j in 1..=shared {
+                // On resume, top[j] for j > resume was regenerated at
+                // j + LANES - 1 in the preceding stripe of this pair.
+                // No stripe buffer from the previous pair is needed.
+                if prefix.save != 0 {
+                    for j in prefix.resume + 1..=prefix.save {
+                        advance!(j, 0);
+                    }
+                    let next = super::avx512::Checkpoint {
+                        left: left[0],
+                        diag: diag[0],
+                        hap: hap[0],
+                        sum_m: sumM[0],
+                        sum_x: sumX[0],
+                    };
+                    // Only this stripe's checkpoint was consumed. The next
+                    // stripe must still resume from its own earlier column.
+                    if prefix.resume == 0 {
+                        self.checkpoints.push(next);
+                    } else {
+                        self.checkpoints[index] = next;
+                    }
+                }
+                for j in prefix.save.max(prefix.resume) + 1..=shared {
                     advance!(j, 0);
                 }
                 if shared != 0 {

@@ -28,6 +28,7 @@ use rupicard_barclay::argparser::command_line_argument_parser::{
 };
 use rupicard_jdk::java::lang::{integer::parseInt, j_str::JStr};
 use std::{
+    cell::RefCell,
     fmt::Display,
     fs::{self, File},
     io::{BufWriter, Write},
@@ -219,39 +220,43 @@ enum Input<'a> {
     ),
 }
 impl Partitions<'_> {
-    fn forEachPartition(
+    fn forEachPartition<W>(
         &mut self,
-        mut write: impl FnMut(usize, &mut Self) -> HtsResult<()>,
+        header: &Arc<SAMFileHeader>,
+        mut open: impl FnMut(usize) -> HtsResult<W>,
+        mut write: impl FnMut(&mut W, SAMRecord) -> HtsResult<()>,
+        mut finish: impl FnMut(W) -> HtsResult<()>,
     ) -> HtsResult<()> {
         let Some(physical) = self.physical.take() else {
             for i in 0..self.sizes.len() {
-                write(i, self)?;
+                let mut output = open(i)?;
+                self.nextPartition(header, |read| write(&mut output, read))?;
+                finish(output)?;
             }
             return Ok(());
         };
-        // Keep at most one input split for PrintReadsSpark. Empty splits
-        // still produce a fragment, including those skipped by a sparse SBI.
+        // The split owner never moves backwards. Stream each alignment
+        // directly into its fragment and close even the empty splits that
+        // a sparse SBI may skip. Only a single writer is live at a time.
         let count = physical.count;
         let ctx = self.input.take().ok_or("Missing reads")?;
         let mut current = 0;
-        let mut batch = Vec::new();
-        let mut drain = |end: usize, batch: &mut Vec<SAMRecord>| -> HtsResult<()> {
-            while current < end {
-                self.sizes = vec![batch.len()].into_iter();
-                self.sorted = std::mem::take(batch).into_iter();
-                write(current, self)?;
+        let mut output = Some(open(0)?);
+        physical.visit(ctx, |partition, mut read| {
+            while current < partition {
+                finish(output.take().ok_or("Missing BAM fragment")?)?;
                 current += 1;
+                output = Some(open(current)?);
             }
-            Ok(())
-        };
-        physical.visit(ctx, |partition, read| {
-            drain(partition, &mut batch)?;
-            batch.push(read);
-            Ok(())
+            read.setHeaderStrict(header.clone()).map_err(internal)?;
+            write(output.as_mut().ok_or("Missing BAM fragment")?, read)
         })?;
-        drain(count, &mut batch)
+        finish(output.ok_or("Missing BAM fragment")?)?;
+        for i in current + 1..count {
+            finish(open(i)?)?;
+        }
+        Ok(())
     }
-
 
     fn nextPartition(
         &mut self,
@@ -274,6 +279,21 @@ impl Partitions<'_> {
         for read in self.sorted.by_ref().take(size) {
             publish(read)?;
         }
+        Ok(())
+    }
+}
+
+// An index sink is shared by successive, non-overlapping writers. The
+// merger takes the completed bytes only after the writer has been consumed.
+#[derive(Default)]
+struct IndexFragment(RefCell<Vec<u8>>);
+
+impl Write for &IndexFragment {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.0.borrow_mut().write(data)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
 }
@@ -381,37 +401,43 @@ impl ReadsSparkSink {
         header: Arc<SAMFileHeader>,
         path: &Path,
     ) -> HtsResult<()> {
-        reads.forEachPartition(|i, reads| {
-            let part = path.join(format!("part-r-{i:05}.bam"));
-            let mut stream = BlockCompressedOutputStream::new(
-                permissions.createNew(&part).map_err(user)?,
-                Some(&part),
-            )
-            .map_err(internal)?;
-            BAMFileWriter::writeBinaryHeader(
-                &mut BinaryCodec::fromOutputStream(&mut stream),
-                &header,
-            )
-            .map_err(internal)?;
-            let mut codec = BAMRecordCodec::new(header.clone());
-            let order = header.getSortOrder();
-            let mut checker = SAMSortOrderChecker::<SAMRecord>::new(order);
-            let result=reads.nextPartition(&header, |mut read| {
-                codec.encodeTo(&mut read, &mut stream).map_err(internal)?;
+        let order = header.getSortOrder();
+        let mut active = None;
+        let result = reads.forEachPartition(
+            &header,
+            |i| {
+                active = None;
+                let part = path.join(format!("part-r-{i:05}.bam"));
+                let file = permissions.createNew(&part).map_err(user)?;
+                active = Some(part);
+                let mut stream = BlockCompressedOutputStream::new(file, active.as_deref())
+                    .map_err(internal)?;
+                BAMFileWriter::writeBinaryHeader(
+                    &mut BinaryCodec::fromOutputStream(&mut stream),
+                    &header,
+                )
+                .map_err(internal)?;
+                let codec = BAMRecordCodec::new(header.clone());
+                let checker = SAMSortOrderChecker::<SAMRecord>::new(order);
+                Ok((stream, codec, checker))
+            },
+            |(stream, codec, checker), mut read| {
+                codec.encodeTo(&mut read, stream).map_err(internal)?;
                 if !checker.isSorted(read).map_err(internal)? {
-                    let current=checker.getPreviousRecord().ok_or("Missing out-of-order read")?;
-                    let key=checker.getSortKey(current).map_err(internal)?.unwrap_or_else(||"null".into());
+                    let current = checker.getPreviousRecord().ok_or("Missing out-of-order read")?;
+                    let key = checker.getSortKey(current).map_err(internal)?.unwrap_or_else(|| "null".into());
                     return Err(Failure(3,format!("java.lang.IllegalArgumentException: Alignments added out of order in SAMFileWriterImpl.addAlignment for null. Sort order is {order}. Offending records are at [{key}] and [{key}]")));
                 }
                 Ok(())
-            });
-            if let Err(err) = result {
-                drop(stream);
-                let _ = fs::remove_file(&part);
-                return Err(err);
+            },
+            |(mut stream, _, _)| stream.close().map_err(internal),
+        );
+        if let Err(err) = result {
+            if let Some(part) = active {
+                let _ = fs::remove_file(part);
             }
-            stream.close().map_err(internal)
-        })?;
+            return Err(err);
+        }
         permissions.createNew(path.join("_SUCCESS")).map_err(user)?;
         Ok(())
     }
@@ -422,11 +448,12 @@ impl ReadsSparkSink {
         SAMTextHeaderCodec::new()
             .encodeWithVersion(&mut output, &header, true)
             .map_err(internal)?;
-        reads.forEachPartition(|_, reads| {
-            reads.nextPartition(&header, |read| {
-                writeln!(output, "{}", read.getSAMString().map_err(internal)?).map_err(internal)
-            })
-        })?;
+        reads.forEachPartition(
+            &header,
+            |_| Ok(()),
+            |_, read| writeln!(output, "{}", read.getSAMString().map_err(internal)?).map_err(internal),
+            |_| Ok(()),
+        )?;
         output.flush().map_err(internal)
     }
 
@@ -469,41 +496,44 @@ impl ReadsSparkSink {
             .map(|out| SBIIndexMerger::new(out, length))
             .transpose()
             .map_err(internal)?;
-        reads.forEachPartition(|_, reads| {
-            let mut baiFragment = Vec::new();
-            let mut sbiFragment = Vec::new();
-            let mut writer = BAMStreamWriter::new(
-                &mut file,
-                bai.then(|| Box::new(&mut baiFragment) as Box<dyn Write + '_>),
-                sbi.then(|| Box::new(&mut sbiFragment) as Box<dyn Write + '_>),
-                granularity,
-                header.clone(),
-            )
-            .map_err(internal)?;
-            reads.nextPartition(&header, |read| {
-                writer.writeOwnedAlignment(read).map_err(internal)
-            })?;
-            writer.finish(false).map_err(internal)?;
-            let next = file.metadata().map_err(internal)?.len() as i64;
-            if let Some(merger) = baiMerger.as_mut() {
-                let index = BAMIndexMerger::openIndex(
-                    SeekableMemoryStream::new(baiFragment, None),
-                    header.getSequenceDictionary(),
+        let baiFragment = IndexFragment::default();
+        let sbiFragment = IndexFragment::default();
+        reads.forEachPartition(
+            &header,
+            |_| {
+                BAMStreamWriter::new(
+                    &file,
+                    bai.then(|| Box::new(&baiFragment) as Box<dyn Write + '_>),
+                    sbi.then(|| Box::new(&sbiFragment) as Box<dyn Write + '_>),
+                    granularity,
+                    header.clone(),
                 )
-                .map_err(internal)?;
-                merger
-                    .processIndex(&index, next - length)
+                .map_err(internal)
+            },
+            |writer, read| writer.writeOwnedAlignment(read).map_err(internal),
+            |writer| {
+                writer.finish(false).map_err(internal)?;
+                let next = file.metadata().map_err(internal)?.len() as i64;
+                if let Some(merger) = baiMerger.as_mut() {
+                    let index = BAMIndexMerger::openIndex(
+                        SeekableMemoryStream::new(baiFragment.0.take(), None),
+                        header.getSequenceDictionary(),
+                    )
                     .map_err(internal)?;
-            }
-            if let Some(merger) = sbiMerger.as_mut() {
-                let index = SBIIndex::loadFrom(sbiFragment.as_slice()).map_err(internal)?;
-                merger
-                    .processIndex(&index, next - length)
-                    .map_err(internal)?;
-            }
-            length = next;
-            Ok(())
-        })?;
+                    merger
+                        .processIndex(&index, next - length)
+                        .map_err(internal)?;
+                }
+                if let Some(merger) = sbiMerger.as_mut() {
+                    let index = SBIIndex::loadFrom(sbiFragment.0.take().as_slice()).map_err(internal)?;
+                    merger
+                        .processIndex(&index, next - length)
+                        .map_err(internal)?;
+                }
+                length = next;
+                Ok(())
+            },
+        )?;
         file.write_all(&BlockCompressedStreamConstants::EMPTY_GZIP_BLOCK)
             .map_err(internal)?;
         length += BlockCompressedStreamConstants::EMPTY_GZIP_BLOCK.len() as i64;

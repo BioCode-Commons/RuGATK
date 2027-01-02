@@ -82,16 +82,6 @@ impl<'a> ReadsPathDataSource<'a> {
         nullable_cram: bool,
         bound: BoundReadPaths<'a>,
     ) -> HtsResult<Self> {
-        Self::openBoundWithRegions(args, ref_path, nullable_cram, bound, false)
-    }
-
-    pub(crate) fn openBoundWithRegions(
-        args: &ParsedArguments<'_>,
-        ref_path: Option<&Path>,
-        nullable_cram: bool,
-        bound: BoundReadPaths<'a>,
-        local_regions: bool,
-    ) -> HtsResult<Self> {
         // GATKTool.bamIndexCachingShouldBeEnabled requires an inclusion
         // or exclusion interval. A plain scan leaves the factory default.
         let intervals = !args.values("intervals").is_empty()
@@ -114,7 +104,10 @@ impl<'a> ReadsPathDataSource<'a> {
                 },
                 cache_index,
                 warn_index_resolution,
-                local_regions,
+                // Each reader owns its reference. Multi-reference CRAM
+                // slices can request a span without materializing a contig.
+                // RuHTSJDK keeps whole-sequence fallback for other layouts.
+                true,
             )
         })
     }

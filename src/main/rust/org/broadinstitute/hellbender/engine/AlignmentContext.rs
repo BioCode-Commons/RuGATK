@@ -78,19 +78,30 @@ impl<'a> AlignmentContext<'a> {
         >,
     > {
         use crate::failure::Failure;
-        self.elements
-            .iter()
-            .map(|row| {
-                let details = row
-                    .read
-                    .as_ref()
-                    .ok_or_else(|| Failure(3, "Missing activity read".into()))?;
-                let read = details
-                    .activity
-                    .as_deref()
-                    .ok_or_else(|| Failure(3, "Missing activity CIGAR".into()))?;
-                read.atReferenceOffset(row.offset, self.getStart().wrapping_sub(details.start))
-            })
-            .collect()
+        // Each row contributes exactly one view. Collecting an iterator of
+        // Results loses the lower bound and repeatedly grows deep pileups.
+        let mut elements = Vec::with_capacity(self.elements.len());
+        let start = self.getStart();
+        for row in self.elements {
+            let details = row
+                .read
+                .as_ref()
+                .ok_or_else(|| Failure(3, "Missing activity read".into()))?;
+            let read = details
+                .activity
+                .as_deref()
+                .ok_or_else(|| Failure(3, "Missing activity CIGAR".into()))?;
+            let pe = read.atReferenceOffset(row.offset, start.wrapping_sub(details.start))?;
+            // Reuse the immutable aligned base for both orientation counts
+            // and activity scoring. Skips and deletions retain their own rules.
+            elements.push(if !row.deletion
+                && matches!(pe.getCurrentCigarElement().operator, b'M' | b'=' | b'X')
+            {
+                pe.withAlignedBase(row.base, row.quality)
+            } else {
+                pe
+            });
+        }
+        Ok(elements)
     }
 }

@@ -3,7 +3,8 @@
 //! VariantOperations supplies remapped GT, AD and PL, including GT no-calls.
 pub mod bcf;
 use super::variant_field_handler::{AdditionalInfo, CombinedValue};
-use super::variant_operations::{spanning, Merged};
+use super::variant_operations::{spanning, FormatColumn, Merged};
+use crate::genomicsdb::variant_array_schema::FieldType;
 use crate::genomicsdb::{query_variants::Call, vid_mapper::OPTIONAL_MEDIANS};
 use std::io::{self, ErrorKind};
 
@@ -471,15 +472,60 @@ fn write_integers(out: &mut Vec<u8>, values: impl Iterator<Item = i32>) {
     }
 }
 
+fn write_format_value(out: &mut Vec<u8>, column: &FormatColumn, row: usize) -> io::Result<()> {
+    let values = column.row(row);
+    if values.is_empty() {
+        out.push(b'.');
+        return Ok(());
+    }
+    match column.field.kind {
+        FieldType::Int32 => write_integers(out, values.iter().copied()),
+        FieldType::Float32 => {
+            for (i, &value) in values.iter().enumerate() {
+                if i != 0 {
+                    out.push(b',');
+                }
+                if value == 0x7f80_0001 {
+                    out.push(b'.');
+                } else {
+                    kputd(out, f32::from_bits(value as u32))?;
+                }
+            }
+        }
+        FieldType::Char => out.extend(values.iter().map(|&v| v as u8)),
+        _ => return Err(invalid("Unsupported VCF FORMAT storage type")),
+    }
+    Ok(())
+}
+
 fn handle_format_fields(
     out: &mut Vec<u8>,
     calls: &[Option<Call>],
     merged: &Merged,
     present: &[bool; CORE_FIELDS],
 ) -> io::Result<()> {
-    let mut fields = [0usize; FORMAT.len()];
+    let mut core = [0usize; FORMAT.len()];
+    let mut extended;
+    let fields = if merged.formats.is_empty() {
+        &mut core[..]
+    } else {
+        extended = vec![0usize; FORMAT.len() + merged.formats.len()];
+        &mut extended[..]
+    };
     let mut count = 0;
+    // GT is first, shared DP is last. Merge the other fields by name,
+    // omitting columns that are missing for every sample at this locus.
+    let mut extra = merged.formats.iter().enumerate().filter(|(_, col)| col.width != 0).peekable();
     for (field, name) in FORMAT {
+        while field != GT && extra.peek().is_some_and(|(_, col)| {
+            field == DP_FORMAT || col.field.name.as_bytes() < name
+        }) {
+            let (index, col) = extra.next().unwrap();
+            fields[count] = CORE_FIELDS + index;
+            out.push(if count == 0 { b'\t' } else { b':' });
+            out.extend_from_slice(col.field.name.as_bytes());
+            count += 1;
+        }
         if present[field] {
             fields[count] = field;
             out.push(if count == 0 { b'\t' } else { b':' });
@@ -490,7 +536,7 @@ fn handle_format_fields(
     if count == 0 {
         out.extend_from_slice(b"\t.");
     }
-    for (call, sample) in calls.iter().zip(&merged.samples) {
+    for (row, (call, sample)) in calls.iter().zip(&merged.samples).enumerate() {
         out.push(b'\t');
         if count == 0 {
             out.push(b'.');
@@ -505,6 +551,7 @@ fn handle_format_fields(
                 continue;
             };
             match field {
+                n if n >= CORE_FIELDS => write_format_value(out, &merged.formats[n - CORE_FIELDS], row)?,
                 GT => write_gt(out, &sample.gt)?,
                 AD => write_integers(out, sample.ad.iter().copied()),
                 PL => write_integers(out, sample.pl.iter().copied()),

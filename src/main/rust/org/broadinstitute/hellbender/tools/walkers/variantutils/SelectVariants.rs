@@ -87,6 +87,9 @@ const OPTIONS: &[Spec<'static>] = &[
     Spec::new("allow-nonoverlapping-command-line-samples", "", true, false),
     Spec::new("suppress-reference-path", "", true, false),
     Spec::new("fail-on-unsorted-genotype", "", true, false),
+    Spec::new("genomicsdb-use-bcf-codec", "", true, false),
+    Spec::new("call-genotypes", "", true, false),
+    Spec::new("genomicsdb-max-alternate-alleles", "", false, false),
 ];
 const DEFAULTS: &[(&str, Option<&str>)] = &[
     ("discordance", None),

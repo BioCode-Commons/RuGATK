@@ -526,6 +526,13 @@ fn parse_column(
         return matrix(output, value, separators, values, alts + 1, offsets);
     }
     let out = &mut output[0];
+    if field.kind == FieldType::Char && field.length.is_none() {
+        if !value.iter().all(u8::is_ascii_graphic) {
+            return Err(invalid("Unsupported INFO string character"));
+        }
+        out.extend_from_slice(value);
+        return Ok(());
+    }
     for v in value.split(|&b| b == b',') {
         let word = match (field.kind, v) {
             (FieldType::Int32, b".") => i32::MIN.to_le_bytes(),
@@ -667,7 +674,7 @@ impl VCF2Binary {
         }
         scratch
             .format
-            .parse_projected::<true>(format, sample, count + 1, layout.allowed_format)?;
+            .parse_projected(format, sample, count + 1, Some(layout))?;
         let loc = self
             .convert_vcf_to_binary_for_callset(
                 row,
@@ -707,7 +714,11 @@ impl VCF2Binary {
         }
         let values = scratch.format.fields();
         for &i in &layout.format {
-            cell.push(values[i])?;
+            cell.push(if i < values.len() {
+                values[i]
+            } else {
+                &scratch.format.extra[i - values.len()]
+            })?;
         }
         if capture {
             scratch.template = BlockTemplate::capture(layout, cell);
